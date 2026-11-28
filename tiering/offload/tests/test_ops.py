@@ -570,3 +570,29 @@ def test_offload_needs_nzb_path(env):
     r = ops.offload(env.db, {**env.row, "nzb_path": None, "nzb_path2": "/n/r.nzb"}, **env.kw())
     assert not r.ok and "nzb_path" in r.reason
     assert not os.path.islink(env.lib)
+
+
+def test_punch_released_allows_small_fs_overhead():
+    # a 15.6 GB movie on XFS kept a few MiB of extent-map blocks past head and tail
+    size = 15_600_000_000
+    lay = ops.plan_layout("x.mkv", size)
+    head, tail = lay.head_len, lay.tail_len
+    assert ops._punch_released(head + tail + 5 * MIB, size, head, tail)
+    assert ops._punch_released(head + tail + ops.PUNCH_SLACK, size, head, tail)
+    assert not ops._punch_released(head + tail + ops.PUNCH_SLACK + 1, size, head, tail)
+    assert not ops._punch_released(size, size, head, tail)  # nothing freed
+
+
+def test_punch_released_small_middle_still_catches_a_failed_punch():
+    head, tail = 10 * MIB, 32 * MIB
+    size = head + tail + 8 * MIB  # the env file: an 8 MiB middle
+    assert ops._punch_released(head + tail + 4 * MIB, size, head, tail)
+    assert not ops._punch_released(size, size, head, tail)
+
+
+def test_offload_raises_when_punch_frees_nothing(env, monkeypatch):
+    monkeypatch.setattr(ops, "punch_hole", lambda *a: None)
+    with pytest.raises(ops.OpsError, match="did not release space"):
+        env.offload()
+    assert st.get(env.db, ID)["state"] == "offloading"
+    assert os.stat(env.stub).st_blocks * 512 >= len(env.data)

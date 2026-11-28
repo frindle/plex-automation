@@ -42,6 +42,7 @@ MIB = 1024 * 1024
 TAIL_BASE = 32 * MIB
 CHUNK = 8 * MIB
 CHUNK_SIZE = 4 * MIB  # granularity of the chunk list
+PUNCH_SLACK = 64 * MIB  # most a punched stub may use past its kept head and tail
 TMP_SUFFIX = ".tierfs-tmp"
 
 FALLOC_FL_KEEP_SIZE = 0x01
@@ -1014,6 +1015,18 @@ def _wait_for(pred, timeout, poll=0.2) -> bool:
         time.sleep(poll)
 
 
+def _punch_released(used: int, size: int, head_len: int, tail_len: int) -> bool:
+    """True when `used` allocated bytes show the middle of the stub was freed.
+
+    Filesystems can keep some blocks past the kept head and tail. XFS counts
+    its extent-map blocks in st_blocks, which comes to a few MiB on a large
+    file. So allow up to PUNCH_SLACK over, but never more than half of the
+    punched range, so that a punch which freed nothing still fails."""
+    punched = size - head_len - tail_len
+    slack = max(MIB, min(PUNCH_SLACK, punched // 2))
+    return used <= head_len + tail_len + slack
+
+
 def _punch_and_verify(db, id, cur, stub) -> str:
     """Returns "" on success or a refusal reason (nothing punched)."""
     size, head_len, tail_len = cur["size"], cur["head_len"], cur["tail_len"]
@@ -1032,7 +1045,7 @@ def _punch_and_verify(db, id, cur, stub) -> str:
     s = os.stat(stub)
     if s.st_size != size:
         raise OpsError("stub size changed while punching")
-    if s.st_blocks * 512 > head_len + tail_len + MIB:
+    if not _punch_released(s.st_blocks * 512, size, head_len, tail_len):
         raise OpsError("hole punching did not release space")
     if (_b3_range(stub, 0, head_len) != cur["head_b3"]
             or _b3_range(stub, size - tail_len, tail_len) != cur["tail_b3"]):
