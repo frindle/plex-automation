@@ -287,6 +287,132 @@ def test_events_carry_no_secret_shaped_text(e):
     assert "apikey" not in blob.lower() and "http" not in blob.lower()
 
 
+def test_a_short_zero_run_across_a_chunk_boundary_is_caught(e):
+    # 384,000 zero bytes (well under the old 1 MiB bar), split by a read boundary
+    holey = bytearray(e.new)
+    holey[MIB - 192000:MIB + 192000] = bytes(384000)
+    before = snap(e)
+    res = restore(e, remote=Remote(bytes(holey)), chunk=MIB)
+    assert not res.ok and "zero" in res.reason
+    assert snap(e) == before
+
+
+def test_missing_articles_of_the_restore_nzb_stop_before_the_import(e):
+    before = snap(e)
+    imp, rd = Importer(), Remote(e.new)
+    res = restore(e, importer=imp, remote=rd, stat_nzb=lambda p: "missing")
+    assert not res.ok and "missing" in res.reason
+    assert imp.calls == [] and rd.reads == []
+    assert snap(e) == before and os.path.islink(e.lib)
+    assert st.get(e.db, ID)["state"] == "offloaded"
+
+
+def test_an_unchecked_restore_nzb_stops_too_and_an_ok_one_proceeds(e):
+    imp = Importer()
+    assert not restore(e, importer=imp, stat_nzb=lambda p: "unknown").ok
+    assert imp.calls == [] and os.path.islink(e.lib)
+    seen = []
+    res = restore(e, importer=imp, stat_nzb=lambda p: seen.append(p) or "ok")
+    assert res.ok and seen == [st.get(e.db, ID)["nzb_path2"]]
+
+
+def test_l_replaced_before_the_link_leaves_no_extra_file(e, monkeypatch):
+    def point(name):
+        if name == "restore.verified":
+            os.unlink(e.lib)
+            with open(e.lib, "wb") as f:
+                f.write(b"arr upgrade")
+    monkeypatch.setattr(ops, "_point", point)
+    res = restore(e)  # a different name: the restored file is linked beside L
+    assert not res.ok and "no longer the tierfs symlink" in res.reason
+    assert os.listdir(e.root / "lib") == ["Movie (2020).mkv"]
+    assert e.read_lib() == b"arr upgrade"
+
+
+def test_l_replaced_after_the_link_removes_the_restored_file(e, monkeypatch):
+    real = ops._point
+
+    def crash(name):
+        if name == "restore.linked":
+            raise Crash(name)
+    monkeypatch.setattr(ops, "_point", crash)
+    with pytest.raises(Crash):
+        restore(e)
+    os.unlink(e.lib)
+    with open(e.lib, "wb") as f:
+        f.write(b"arr upgrade")
+    monkeypatch.setattr(ops, "_point", real)
+    res = restore(e)
+    assert not res.ok
+    assert os.listdir(e.root / "lib") == ["Movie (2020).mkv"]
+    assert e.read_lib() == b"arr upgrade"
+
+
+def test_a_dir_fsync_error_after_the_swap_keeps_the_marker_and_the_next_run_finishes(e, monkeypatch):
+    real = ops._fsync_dir
+
+    def flaky(d):
+        if os.path.lexists(e.lib) and not os.path.islink(e.lib):
+            raise OSError(5, "io")
+        return real(d)
+    monkeypatch.setattr(ops, "_fsync_dir", flaky)
+    imp = Importer()
+    res = restore(e, keep_name=True, importer=imp)
+    assert not res.ok
+    assert st.kv_get(e.db, f"restore:{ID}") is not None
+    assert e.read_lib() == e.new  # the swap itself held
+    monkeypatch.setattr(ops, "_fsync_dir", real)
+    res = restore(e, keep_name=True, importer=imp)
+    assert res.ok and len(imp.calls) == 1
+    assert st.get(e.db, ID)["restore_note"] == ops.RESTORED_NOTE
+    assert st.kv_get(e.db, f"restore:{ID}") is None
+
+
+def test_promote_drops_the_leftovers_of_a_stopped_restore(e, monkeypatch):
+    monkeypatch.setattr(ops, "RESTORE_SYNC_EVERY", MIB)
+    monkeypatch.setattr(ops, "_sleep", lambda s: None)
+    bad = Remote(e.new)
+    real = bad.read_range
+
+    def flaky(remote, off, n):
+        if off >= 8 * MIB:
+            raise ConnectionError("down")
+        return real(remote, off, n)
+    bad.read_range = flaky
+    assert not restore(e, remote=bad, chunk=MIB).ok
+    tmp = e.lib + ops.RESTORE_TMP_SUFFIX
+    assert os.path.exists(tmp) and st.kv_get(e.db, f"restore:{ID}") is not None
+    res = e.promote()
+    assert res.ok
+    assert not os.path.lexists(tmp)
+    assert st.kv_get(e.db, f"restore:{ID}") is None
+    assert e.read_lib() == e.data
+
+
+def test_a_crash_between_the_row_and_the_notify_still_notifies(e, monkeypatch):
+    real = ops._point
+
+    def crash(name):
+        if name == "restore.final_row":
+            raise Crash(name)
+    monkeypatch.setattr(ops, "_point", crash)
+    got = []
+
+    def notify(row, p):
+        got.append((row["id"], p))
+        return {"arr": "ok"}
+    imp = Importer()
+    with pytest.raises(Crash):
+        restore(e, importer=imp, notify=notify)
+    assert got == []
+    monkeypatch.setattr(ops, "_point", real)
+    res = restore(e, importer=imp, notify=notify)
+    new = os.path.join(os.path.dirname(e.lib), "Other.Release.2020.1080p.mkv")
+    assert res.ok and got == [(ID, new)] and len(imp.calls) == 1
+    assert st.kv_get(e.db, f"restore:{ID}") is None
+    assert st.get(e.db, ID)["restore_note"] == ops.RESTORED_NOTE
+
+
 def test_a_promote_during_a_restore_is_busy_and_leaves_the_step_alone(e):
     """A player that starts a promote while the restore copies gets busy: the two never
     write the row's step at the same time, and the restore still finishes."""

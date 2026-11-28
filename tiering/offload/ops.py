@@ -44,6 +44,7 @@ CHUNK = 8 * MIB
 CHUNK_SIZE = 4 * MIB  # granularity of the chunk list
 PUNCH_SLACK = 64 * MIB  # most a punched stub may use past its kept head and tail
 TMP_SUFFIX = ".tierfs-tmp"
+OFFLOAD_PUNCH_STEP = 6  # the offload step that punches the stub; before it the stub is whole
 
 FALLOC_FL_KEEP_SIZE = 0x01
 FALLOC_FL_PUNCH_HOLE = 0x02
@@ -1243,10 +1244,18 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                  "exchange over %s", id, head_len, size - tail_len, lib)
         return Result(True, state, step, "dry run", dry_run=True)
 
+    # An offload that has not punched yet: the stub still holds every byte, so there is
+    # nothing to fetch. A recorded step below 6 is not proof (a crash between the punch
+    # and its record leaves step 5 on a punched stub), so the stub's sha256 decides; a
+    # punched stub does not match and is filled from the remote as usual.
+    stub_whole = state == "offloading" and step < OFFLOAD_PUNCH_STEP and _stub_is_whole(stub, row)
+
     if state != "promoting":
-        step = 0
-        st.set_state(db, id, "promoting", step=0)
-        st.log_event(db, id, "promote_start", {"from": state})
+        # fill (1) and hash (2) are done for a whole stub: go on at the mtime
+        step = 2 if stub_whole else 0
+        st.set_state(db, id, "promoting", step=step)
+        st.log_event(db, id, "promote_start", {"from": state, **({"stub_whole": True}
+                                                                  if stub_whole else {})})
         state = "promoting"
 
     # ---- step 1: fill the middle (only that range, chunk by chunk), fsync
@@ -1328,9 +1337,36 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     st.set_state(db, id, "whole", step=0, stub_path=None, head_b3=None, tail_b3=None,
                  last_ok_ts=time.time())
     st.log_event(db, id, "promoted", {})
+    _drop_restore_leftovers(db, id, lib)
     if after_step:
         after_step(5)
     return Result(True, "whole", 5)
+
+
+def _stub_is_whole(stub, row) -> bool:
+    """The stub is a regular file of the row's size whose bytes hash to the row's sha256."""
+    try:
+        s = os.lstat(stub)
+        if not stat_mod.S_ISREG(s.st_mode) or s.st_size != row["size"]:
+            return False
+        return _sha256_file(stub) == row["sha256"]
+    except OSError:
+        return False
+
+
+def _drop_restore_leftovers(db, id, lib) -> None:
+    """A restore that stopped leaves L.restore-tmp (up to a whole file) and its marker. Once
+    the row is whole again the restore is moot. The caller holds the id's lock, which a
+    running restore of this row holds too, so none is running now."""
+    try:
+        with contextlib.suppress(OSError):
+            tmp = lib + RESTORE_TMP_SUFFIX
+            if stat_mod.S_ISREG(os.lstat(tmp).st_mode) and not _same_regular(tmp, lib):
+                os.unlink(tmp)
+        if st.kv_get(db, _restore_key(id)):
+            st.kv_set(db, _restore_key(id), None)
+    except Exception as e:  # the promote is done; this is only tidying
+        log.warning("%s: could not remove the restore leftovers: %s", id, type(e).__name__)
 
 
 def _promote_swap(db, row, lib, stub, tmp, ours_symlink):
@@ -1531,6 +1567,42 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None):
             raise ChunkMismatch(off)
 
 
+def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
+    """True when the chunk of the middle that holds `offset` reads right from the exact
+    copy now: one read after each pause, checked against the chunk list. A bad_chunk from
+    tierfs can be a passing fault (AltMount serves wrong bytes for a while, then right
+    again), so the caller asks this before it gives the copy up. False when it cannot be
+    told (no usable offset or chunk list) or no read came right."""
+    try:
+        off = int(offset)
+        id, start = row["id"], row["head_len"]
+        end = row["size"] - row["tail_len"]
+        with open(manifest_path(manifest_dir, id)) as f:
+            man = json.load(f)
+        with open(chunks_path(manifest_dir, id), "rb") as f:
+            blob = f.read()
+        chunk_size = int(man.get("chunk_size") or 0)
+        if (chunk_size <= 0 or not start <= off < end
+                or blake3.blake3(blob).hexdigest() != man.get("chunks_b3")):
+            return False
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    idx = (off - start) // chunk_size
+    if (idx + 1) * 32 > len(blob):
+        return False
+    cstart = start + idx * chunk_size
+    n = min(chunk_size, end - cstart)
+    for pause in pauses:
+        if pause:
+            _sleep(pause)
+        try:
+            _fetch_from(reader, row["remote_path"], cstart, n, blob[idx * 32:idx * 32 + 32], 0.0)
+            return True
+        except Exception:  # a read error, a short read or a mismatch: wait and try again
+            continue
+    return False
+
+
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
                  urgent=None, pause=None):
     start, end = row["head_len"], row["size"] - row["tail_len"]
@@ -1643,7 +1715,7 @@ RESTORED_NOTE = "restored from the restore path"
 RESTORE_TMP_SUFFIX = ".restore-tmp"
 RESTORE_IMPORTED, RESTORE_COPIED, RESTORE_VERIFIED, RESTORE_SWAPPED = 101, 102, 103, 104
 RESTORE_SYNC_EVERY = 128 * MIB  # the copy is fsynced and its offset noted this often
-RESTORE_ZERO_RUN = 512 * 1024  # a run of zeros this long is a zero-filled hole
+RESTORE_ZERO_RUN = 64 * 1024  # a run of zeros this long is a zero-filled hole (as in qualify)
 RESTORE_SPACE_MARGIN = 1024 * MIB
 RESTORE_READ_TRIES = 3
 _RESTORE_STATES = ("offloaded", "failed")
@@ -1687,10 +1759,12 @@ def _restore_name_ok(name, lib) -> str:
 
 def restore_from_path(db, id, importer, reader, *, apply: bool = False, path_map=None,
                       keep_name: bool = True, notify=None, after_step=None,
-                      chunk: int = CHUNK) -> Result:
+                      chunk: int = CHUNK, stat_nzb=None) -> Result:
     """Replace an offloaded file by its restore path: the different release in `nzb_path2`.
 
-    1. import `nzb_path2` through AltMount (`importer.import_nzb`), find its media file;
+    1. STAT the articles of `nzb_path2` (`stat_nzb(path)` -> "ok", "missing" or "unchecked",
+       qualify's check; None skips it), then import it through AltMount
+       (`importer.import_nzb`), find its media file;
     2. copy it through the WebDAV `reader` into `<L>.restore-tmp` (same directory, so the
        same file system), fsynced, its offset noted every 128 MiB so a crash resumes;
     3. verify: the local file is the remote size, holds no long run of zeros (a segment
@@ -1717,7 +1791,7 @@ def restore_from_path(db, id, importer, reader, *, apply: bool = False, path_map
         if not mine:
             return Result(False, None, 0, _BUSY)
         return _restore(db, id, importer, reader, apply, path_map, keep_name, notify,
-                        after_step, chunk)
+                        after_step, chunk, stat_nzb)
 
 
 def _restore_fail(db, id, row, reason, hard=True, **detail):
@@ -1726,7 +1800,8 @@ def _restore_fail(db, id, row, reason, hard=True, **detail):
     return Result(False, row["state"], int(row.get("step") or 0), reason)
 
 
-def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after_step, chunk):
+def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after_step, chunk,
+             stat_nzb=None):
     row = st.get(db, id)
     if row is None:
         return Result(False, None, 0, "unknown id")
@@ -1748,6 +1823,12 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
 
     def ours():
         return os.path.islink(lib) and os.path.basename(os.readlink(lib)) == f"{id}{ext}"
+
+    if marker and marker.get("final"):  # swapped and the row written: only the notify is left
+        if not apply:
+            log.info("dry run: would finish the notify of the restore of %s", id)
+            return Result(True, state, step, "dry run", dry_run=True)
+        return _restore_final(db, id, row, share, marker, notify, after_step)
 
     # from verified on, L may already have been swapped; the swap checks for itself
     done_swap = bool(marker) and step >= RESTORE_VERIFIED
@@ -1784,6 +1865,16 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
         if step < RESTORE_SWAPPED:
             # ---- import (a crash before the path is noted imports once more: harmless)
             if step < RESTORE_IMPORTED or not marker.get("remote"):
+                if stat_nzb is not None:  # nothing is imported or copied for a release that is gone
+                    try:
+                        verdict = stat_nzb(nzb2)
+                    except Exception:
+                        verdict = "unchecked"
+                    if verdict == "missing":
+                        raise _RestoreStop("articles of the restore NZB are missing; not used")
+                    if verdict != "ok":
+                        raise _RestoreStop("articles of the restore NZB could not be checked",
+                                           hard=False)
                 try:
                     with open(nzb2, "rb") as f:
                         raw = f.read()
@@ -1835,22 +1926,34 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
                 st.update_if(db, id, cur["state"], step=marker.get("orig_step", 0))
         return _restore_fail(db, id, st.get(db, id) or row, e.reason, hard=e.hard, **e.detail)
 
-    # ---- final: the row, then the arr and Plex
+    return _restore_final(db, id, row, share, marker, notify, after_step)
+
+
+def _restore_final(db, id, row, share, marker, notify, after_step) -> Result:
+    """The row, then the arr and Plex. The marker stays until the notify is done, flagged
+    `final`, so a crash in between is finished by the next run (a second rescan, if the crash
+    came after the notify, is harmless) instead of losing the rescan."""
     final = marker
     new_share = os.path.join(os.path.dirname(share), final["name"])
+    first = not final.get("final")
+    if first:
+        final["final"] = True
+        st.kv_set(db, _restore_key(id), final)
     for cur_state in _RESTORE_STATES:
         if st.update_if(db, id, cur_state, state="failed", restore_note=RESTORED_NOTE, step=0):
             break
-    st.kv_set(db, _restore_key(id), None)
-    st.log_event(db, id, "restore_done", {"name": final["name"], "size": final["size"],
-                                          "same_name": new_share == share})
-    log.warning("%s: restored from the restore path as %s", id, final["name"])
+    _point("restore.final_row")
+    if first:
+        st.log_event(db, id, "restore_done", {"name": final["name"], "size": final["size"],
+                                              "same_name": new_share == share})
+        log.warning("%s: restored from the restore path as %s", id, final["name"])
     if notify is not None:
         try:
             res = notify(st.get(db, id) or row, new_share)
         except Exception as e:
             res = {"error": type(e).__name__}
         st.log_event(db, id, "restore_notify", dict(res or {}))
+    st.kv_set(db, _restore_key(id), None)
     if after_step:
         after_step(105)
     return Result(True, "failed", RESTORE_SWAPPED, RESTORED_NOTE)
@@ -1998,6 +2101,9 @@ def _restore_swap(db, id, lib, tmp, ext, marker) -> None:
                 if os.path.lexists(target) and not is_new(target):
                     raise _RestoreStop(f"{marker['name']} appeared beside L; not overwriting")
                 if not is_new(target):
+                    if not (ours(lib) or not os.path.lexists(lib)):  # an arr upgrade landed
+                        raise _RestoreStop("L is no longer the tierfs symlink; not linking "
+                                           "the restored file beside it")
                     os.link(tmp, target)
                     _point("restore.linked")
                 os.unlink(tmp)
@@ -2006,6 +2112,15 @@ def _restore_swap(db, id, lib, tmp, ext, marker) -> None:
             if ours(lib):
                 os.unlink(lib)
             elif os.path.lexists(lib):
-                raise _RestoreStop("L is no longer the tierfs symlink; restored file left "
-                                   "beside it, nothing removed")
-        _fsync_dir(os.path.dirname(lib) or ".")
+                # L changed after the link: the file this restore made must not stay beside the
+                # arr's file (unless L itself is that file)
+                if not _same_regular(lib, target):
+                    os.unlink(target)
+                raise _RestoreStop("L is no longer the tierfs symlink; the restored file was "
+                                   "removed, nothing else touched")
+        try:
+            _fsync_dir(os.path.dirname(lib) or ".")
+        except OSError as e:
+            # the swap is done: a stop here must keep the marker, so the next run finishes
+            raise _RestoreStop(f"directory fsync failed after the swap ({type(e).__name__}); "
+                               "the next run finishes the restore", hard=False) from None

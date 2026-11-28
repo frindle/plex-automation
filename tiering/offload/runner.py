@@ -43,6 +43,7 @@ GB = 10**9
 PASS_INTERVAL = 60.0
 RETRY_DELAY = 300.0
 ACTIVE_STATES = ("offloaded", "promoting", "offloading")  # rows a promote can act on
+PUNCH_STEP = 6  # ops.OFFLOAD_PUNCH_STEP: an offload before this step still has a whole stub
 STUCK_AFTER = 3 * 3600.0  # a promote running this long is reported as stuck
 REGISTER_LEAD = 3600.0  # register this long before the demote window opens
 PROTECTED_COLUMNS = ("id", "state", "created_ts", "updated_ts", "lib_path")
@@ -325,6 +326,10 @@ class Deps:
     # restore(db, row, apply, keep_name) -> ops Result: brings the file back as the restore path's
     # release (ops.restore_from_path). None: no restore (the auto trigger only logs).
     restore: Callable | None = None
+    # recheck(db, row, offset) -> bool: the chunk at `offset` of the exact copy reads right now
+    # (after the pauses qualify uses for a passing AltMount fault). None: a bad chunk fails the
+    # row at once.
+    recheck: Callable | None = None
 
 
 def _http_gate(cfg: Config):
@@ -414,10 +419,26 @@ def load_deps(cfg: Config) -> Deps:
         importer = altmount.ImportClient(reader=reader)
         return ops.restore_from_path(db, row["id"], importer, reader, apply=apply,
                                      path_map=cfg.path_map, keep_name=keep_name,
-                                     notify=notify_mod.notify_from_env())
+                                     notify=notify_mod.notify_from_env(),
+                                     stat_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
+                                     else stat_nzb)
+
+    def stat_nzb(path):
+        # qualify's own check of a restore candidate: every article on every provider. A custom
+        # qualify factory has its own clients, so there the restore skips it.
+        qmod = importlib.import_module(f"{__package__}.qualify")
+        c = importlib.import_module(f"{__package__}.wiring").clients()
+        return qmod.stat_status(path, qmod.present(
+            (("secondary", c.stat_secondary), ("primary", c.stat_primary))))
+
+    def recheck(db, row, offset):
+        # the pauses qualify waits out an AltMount fault with; the first read is at once
+        qmod = importlib.import_module(f"{__package__}.qualify")
+        return ops.recheck_chunk(row, reader, offset, cfg.manifests,
+                                 pauses=(0.0, *qmod.HASH_FAULT_PAUSES))
 
     return Deps(st, promote, demote, qualify, _http_gate(cfg), register, weekly, open_holders,
-                relink, restore)
+                relink, restore, recheck)
 
 
 # --------------------------------------------------------------------------
@@ -489,6 +510,7 @@ class Runner:
         self.complete = False
         self.last_block: str | None = None  # the demote skip reason last logged
         self.pending_bad: dict = {}
+        self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
         self.restore_tried: set = set()  # ids the auto restore has tried (once per id and process)
@@ -1260,18 +1282,95 @@ class Runner:
                 ev["held"] = True  # and its later updated_ts must not drop this event
                 continue
             del self.pending_bad[id]
-            note = f"bad_chunk at offset {ev['offset']}"
-            self._note_failure(now, f"bad chunk on {id[:8]}")
-            if not self.cfg.apply:
-                log.error("dry run: would fail %s: %s", id, note)
+            if id in self.rechecking:  # its chunk is being read again: that read decides
                 continue
-            if not self.state.update_if(db, id, row["state"], state="failed", restore_note=note):
-                ev["held"] = True  # the row moved on under us: look again next pass
+            if row["state"] == "offloading" and int(row.get("step") or 0) < PUNCH_STEP:
+                self._bad_before_punch(id, ev)
+                continue
+            if self.deps.recheck is not None and self.cfg.apply:
+                # a passing fault (two failed reads) must not cost the exact release: read the
+                # chunk again, after pauses, off the pass thread
+                with self.mu:
+                    self.rechecking.add(id)
+                self._spawn(lambda id=id, ev=ev: self._recheck_then_fail(id, ev))
+                continue
+            self._fail_bad_chunk(db, id, row, ev, now)
+
+    def _fail_bad_chunk(self, db, id, row, ev, now):
+        note = f"bad_chunk at offset {ev['offset']}"
+        self._note_failure(now, f"bad chunk on {id[:8]}")
+        if not self.cfg.apply:
+            log.error("dry run: would fail %s: %s", id, note)
+            return
+        if not self.state.update_if(db, id, row["state"], state="failed", restore_note=note):
+            ev["held"] = True  # the row moved on under us: look again next pass
+            self.pending_bad[id] = ev
+            return
+        self.state.log_event(db, id, "bad_chunk", {"offset": ev["offset"]})
+        self._alert("bad_chunk", id, offset=ev["offset"], lib_path=row.get("lib_path"))
+        self._auto_restore(id, "bad_chunk")
+
+    def _recheck_then_fail(self, id, ev):
+        """Read the chunk again; only when that fails too is the row failed (and, with
+        auto-restore, swapped for the restore path's release)."""
+        try:
+            db = self._open()
+            row = self.state.get(db, id)
+            if row is None or row["state"] not in ("offloaded", "promoting"):
+                return
+            try:
+                good = bool(self.deps.recheck(db, row, ev.get("offset")))
+            except Exception as e:  # cannot tell: the old behaviour, fail
+                log.error("recheck %s raised %s: %s", id, type(e).__name__, e)
+                good = False
+            if good:
+                log.warning("%s: bad chunk at offset %s reads right again; the row stays", id,
+                            ev.get("offset"))
+                self.state.log_event(db, id, "bad_chunk_recovered", {"offset": ev.get("offset")})
+                return
+            row = self.state.get(db, id)  # it may have moved in the pauses
+            if row is None or row["state"] not in ("offloaded", "promoting"):
+                return
+            if id in self.promote_running or id in self.demote_running:
+                ev["held"] = True  # their writes would race ours: look again next pass
                 self.pending_bad[id] = ev
-                continue
-            self.state.log_event(db, id, "bad_chunk", {"offset": ev["offset"]})
-            self._alert("bad_chunk", id, offset=ev["offset"], lib_path=row.get("lib_path"))
-            self._auto_restore(id, "bad_chunk")
+                return
+            self._fail_bad_chunk(db, id, row, ev, self.clock())
+        except Exception as e:
+            log.error("bad chunk recheck of %s died: %s: %s", id, type(e).__name__, e)
+        finally:
+            with self.mu:
+                self.rechecking.discard(id)
+
+    def _bad_before_punch(self, id, ev):
+        """A bad chunk on an offload that has not punched yet: the stub still holds every byte,
+        so the row is neither failed nor restored (a restore would swap the file for another
+        release and the orphan cleanup would later delete the intact stub). It is promoted:
+        ops swaps the whole stub back in without fetching from the remote, and the offload
+        cannot go on to punch the only good copy."""
+        log.warning("%s: bad chunk at offset %s before the punch; swapping the whole stub back",
+                    id, ev.get("offset"))
+        if not self.cfg.apply:
+            log.error("dry run: would promote %s from its whole stub", id)
+            return
+        with self.mu:
+            if id in self.promote_running or id in self.demote_running:
+                ev["held"] = True
+                self.pending_bad[id] = ev
+                return
+            self.promote_running.add(id)
+            self.promote_started[id] = self.clock()
+        self.state.log_event(self.db(), id, "bad_chunk_before_punch", {"offset": ev.get("offset")})
+        self._spawn(lambda: self._stub_back_worker(id))
+
+    def _stub_back_worker(self, id):
+        try:
+            self._promote_one(self._open(), id, None)
+        except Exception as e:
+            log.error("promote of %s from its stub died: %s: %s", id, type(e).__name__, e)
+            with self.mu:
+                self.promote_running.discard(id)
+                self.promote_started.pop(id, None)
 
     # ---- nightly register
 
