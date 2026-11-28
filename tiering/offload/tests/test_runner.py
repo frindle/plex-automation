@@ -510,6 +510,62 @@ def test_bad_chunk_fails_row_alerts_and_does_not_promote(tmp_path, monkeypatch, 
     assert len(open(w.cfg.alerts).readlines()) == 1
 
 
+def _bad_event(ev, id, offset=5 << 20):
+    ev.write_text(json.dumps({"ts": NIGHT - 5, "id": id, "ev": "bad_chunk", "offset": offset}) + "\n")
+
+
+def _settle(w):
+    """The recheck and the stub-back promote run on their own threads."""
+    t0 = time.monotonic()
+    while (w.runner.rechecking or w.runner.promote_running) and time.monotonic() - t0 < 5:
+        time.sleep(0.005)
+
+
+def test_bad_chunk_before_the_punch_is_not_failed_but_promoted_from_the_stub(tmp_path, monkeypatch):
+    ev = tmp_path / "events.jsonl"
+    w = World(tmp_path, monkeypatch, events=str(ev), auto_restore=True)
+    restored = []
+    w.runner.deps = dataclasses.replace(w.runner.deps,
+                                        restore=lambda *a, **k: restored.append(a))
+    w.row("early", 1, w.movie(1), "offloading", step=3)
+    _bad_event(ev, "early")
+    w.run()
+    _settle(w)
+    assert w.state.rows["early"]["state"] != "failed"
+    assert w.ops("promote") == ["early"]
+    assert restored == []
+    assert not os.path.exists(w.cfg.alerts) or \
+        all(json.loads(x)["kind"] != "bad_chunk" for x in open(w.cfg.alerts))
+
+
+def test_bad_chunk_that_reads_fine_again_does_not_fail_the_row(tmp_path, monkeypatch):
+    ev = tmp_path / "events.jsonl"
+    w = World(tmp_path, monkeypatch, events=str(ev))
+    seen = []
+    w.runner.deps = dataclasses.replace(
+        w.runner.deps, recheck=lambda db, row, offset: seen.append((row["id"], offset)) or True)
+    w.row("blip", 1, w.movie(1), "offloaded")
+    _bad_event(ev, "blip", 4096)
+    w.run()
+    _settle(w)
+    assert seen == [("blip", 4096)]
+    assert w.state.rows["blip"]["state"] == "offloaded"
+    assert not os.path.exists(w.cfg.alerts)
+    assert "bad_chunk_recovered" in [k for _, k, _ in w.state.evlog]
+
+
+def test_bad_chunk_that_still_fails_the_recheck_fails_the_row(tmp_path, monkeypatch):
+    ev = tmp_path / "events.jsonl"
+    w = World(tmp_path, monkeypatch, events=str(ev))
+    w.runner.deps = dataclasses.replace(w.runner.deps, recheck=lambda db, row, offset: False)
+    w.row("bad", 1, w.movie(1), "offloaded")
+    _bad_event(ev, "bad", 4096)
+    w.run()
+    _settle(w)
+    assert w.state.rows["bad"]["state"] == "failed"
+    assert json.loads(open(w.cfg.alerts).readline())["kind"] == "bad_chunk"
+
+
 def test_reconcile_replaced_l_marks_failed_and_deletes_nothing(w):
     p = w.movie(1)
     w.row("gone", 1, p, "offloaded", symlink=False)
