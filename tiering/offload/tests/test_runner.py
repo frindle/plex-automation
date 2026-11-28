@@ -1230,3 +1230,29 @@ def test_relink_at_start_not_in_a_dry_run_or_without_the_dep(tmp_path, monkeypat
     w.runner.cfg.apply = True
     w.runner.deps.relink = None
     assert w.runner.relink_moved_mount() == {}
+
+
+def test_a_night_failure_says_what_failed_and_keeps_it_across_a_restart(tmp_path, monkeypatch):
+    # Any failure stops the night's demotes. The skip line once said "a hash check failed tonight" for every kind,
+    # a refused hole punch included, which read as data going bad when no hash had failed.
+    w = World(tmp_path, monkeypatch)
+    w.runner.complete = True
+    w.runner._note_failure(w.clock(), "demote 0123abcd raised OpsError: hole punching did not release space")
+    w.runner._note_failure(w.clock(), "a later failure the same night")
+    block = w.runner._demote_block(w.clock())
+    assert block == ("a demote or promote failed tonight "
+                     "(demote 0123abcd raised OpsError: hole punching did not release space)")
+    assert "hash" not in block
+    w.runner.night = w.runner._load_night()
+    assert "hole punching" in w.runner._demote_block(w.clock())
+
+
+def test_the_demote_skip_reason_is_logged_when_it_changes_not_every_pass(tmp_path, monkeypatch, caplog):
+    w = World(tmp_path, monkeypatch)
+    _two_whole(w)
+    w.runner._note_failure(w.clock(), "demote 0123abcd failed: refused")
+    with caplog.at_level(logging.INFO, logger="tiering.runner"):
+        for _ in range(3):
+            w.run()
+    assert caplog.text.count("demotes skipped: a demote or promote failed tonight (demote 0123abcd failed: refused)") == 1
+    assert w.ops("demote") == []

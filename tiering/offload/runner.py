@@ -487,6 +487,7 @@ class Runner:
         self.retry_after: dict = {}
         self.desired_rks: set = set()
         self.complete = False
+        self.last_block: str | None = None  # the demote skip reason last logged
         self.pending_bad: dict = {}
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
@@ -622,7 +623,7 @@ class Runner:
             with open(self._night_file()) as fh:
                 d = json.load(fh)
             return {"start": float(d["start"]), "bytes": int(d["bytes"]),
-                    "failed": bool(d["failed"])}
+                    "failed": bool(d["failed"]), "why": str(d.get("why") or "")}
         except (OSError, ValueError, KeyError, TypeError):
             return {"start": None, "bytes": 0, "failed": False}
 
@@ -654,11 +655,15 @@ class Runner:
         except OSError as e:
             log.error("cannot write alerts file: %s", type(e).__name__)
 
-    def _note_failure(self, now):
+    def _note_failure(self, now, why: str = ""):
+        """Any demote or promote failure stops the night's demotes. why: what failed, kept
+        (the first one of the night) so the skip line says what it was."""
         n = self._tonight(now)
         if n is not None:
             with self.mu:
                 n["failed"] = True
+                if why and not n.get("why"):
+                    n["why"] = why[:160]
                 self._save_night()
 
     def _kv_get(self, db, key, default=None):
@@ -703,7 +708,7 @@ class Runner:
             return "a Plex read failed this pass"
         n = self._tonight(now)
         if n["failed"]:
-            return "a hash check failed tonight"
+            return "a demote or promote failed tonight" + (f" ({n['why']})" if n.get("why") else "")
         if not self.history_ok:
             return "the Plex play history looks wiped or truncated"
         if promotes_planned or self.promote_todo or self.promote_running:
@@ -1256,7 +1261,7 @@ class Runner:
                 continue
             del self.pending_bad[id]
             note = f"bad_chunk at offset {ev['offset']}"
-            self._note_failure(now)
+            self._note_failure(now, f"bad chunk on {id[:8]}")
             if not self.cfg.apply:
                 log.error("dry run: would fail %s: %s", id, note)
                 continue
@@ -1538,8 +1543,14 @@ class Runner:
         n = self._tonight(now)
         tried = n.setdefault("tried", []) if n is not None else []
         todo = [] if block else [r for r in dcands if r["id"] not in tried]
-        if block:
-            log.info("demotes skipped: %s", block)
+        # Said once when the reason changes, not on every pass (a failure early in the night
+        # otherwise repeats its line every minute until morning).
+        if block != self.last_block:
+            if block:
+                log.info("demotes skipped: %s", block)
+            elif self.last_block is not None:
+                log.info("demotes may run again (was: %s)", self.last_block)
+            self.last_block = block
         heads, skipped = {}, collections.Counter()
         for r in todo:
             if r["state"] == "offloading":
@@ -1697,7 +1708,7 @@ class Runner:
             self._after(db, id, "promote", res)
         except Exception as e:
             log.error("promote %s raised %s: %s", id, type(e).__name__, e)
-            self._note_failure(self.clock())
+            self._note_failure(self.clock(), f"promote {id[:8]} raised {type(e).__name__}: {e}")
             self._alert("promote_failed", id, reason=f"{type(e).__name__}: {e}")
             self._backoff(id, "promote", f"{type(e).__name__}")
         finally:
@@ -1720,7 +1731,7 @@ class Runner:
         log.warning("%s %s not done: %s (state=%s)", what, id, res.reason, res.state)
         self._backoff(id, what, res.reason)
         if res.state == "failed":
-            self._note_failure(self.clock())
+            self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}")
             self._alert(f"{what}_failed", id, reason=res.reason)
 
     def _spawn_demote_worker(self):
@@ -1859,7 +1870,7 @@ class Runner:
                 res = self.deps.demote(db, row, True)
         except Exception as e:
             log.error("demote %s raised %s: %s", id, type(e).__name__, e)
-            self._note_failure(self.clock())  # no more demotes tonight
+            self._note_failure(self.clock(), f"demote {id[:8]} raised {type(e).__name__}: {e}")  # no more demotes tonight
             self._alert("demote_failed", id, reason=f"{type(e).__name__}: {e}")
             return
         finally:
