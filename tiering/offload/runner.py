@@ -421,7 +421,9 @@ def load_deps(cfg: Config) -> Deps:
                                      path_map=cfg.path_map, keep_name=keep_name,
                                      notify=notify_mod.notify_from_env(),
                                      stat_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
-                                     else stat_nzb)
+                                     else stat_nzb,
+                                     fix_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
+                                     else fix_nzb)
 
     def stat_nzb(path):
         # qualify's own check of a restore candidate: every article on every provider. A custom
@@ -430,6 +432,27 @@ def load_deps(cfg: Config) -> Deps:
         c = importlib.import_module(f"{__package__}.wiring").clients()
         return qmod.stat_status(path, qmod.present(
             (("secondary", c.stat_secondary), ("primary", c.stat_primary))))
+
+    def fix_nzb(raw):
+        # a RAR set whose labels disagree with its volume headers: read the headers from the
+        # provider and put the volumes in true order (unchanged unless every header reads)
+        nntp = importlib.import_module(f"{__package__}.nntp_stat")
+        ur = importlib.import_module(f"{__package__}.usenet_read")
+        nzo = importlib.import_module(f"{__package__}.nzb_order")
+        pcfg = nntp.ProviderCfg.from_env("primary")
+        if pcfg is None:
+            return raw, {"changed": False, "why": "no provider"}
+        conn = nntp._Conn(pcfg)
+        try:
+            conn.open()
+
+            def fetch(mid):
+                lines = conn.body(mid)
+                return None if lines is None else ur.ydecode(lines)[1]
+
+            return nzo.fix_rar_order(raw, fetch)
+        finally:
+            conn.close()
 
     def recheck(db, row, offset):
         # the pauses qualify waits out an AltMount fault with; the first read is at once
