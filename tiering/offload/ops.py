@@ -15,6 +15,7 @@ import contextlib
 import ctypes
 import errno
 import fcntl
+import gzip
 import hashlib
 import json
 import logging
@@ -1757,6 +1758,14 @@ def _restore_name_ok(name, lib) -> str:
     return ""
 
 
+def _read_restore_nzb(path: str) -> bytes:
+    """The restore NZB as AltMount takes it: plain XML. The archive keeps NZBs gzipped
+    (``<name>.<sha256>.nzb.gz``), and AltMount reads gzip bytes as broken XML."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+
+
 def restore_from_path(db, id, importer, reader, *, apply: bool = False, path_map=None,
                       keep_name: bool = True, notify=None, after_step=None,
                       chunk: int = CHUNK, stat_nzb=None) -> Result:
@@ -1876,8 +1885,7 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
                         raise _RestoreStop("articles of the restore NZB could not be checked",
                                            hard=False)
                 try:
-                    with open(nzb2, "rb") as f:
-                        raw = f.read()
+                    raw = _read_restore_nzb(nzb2)
                     name = (row.get("release_name") or row.get("title") or "restore") + " restore"
                     remote = importer.import_nzb(raw, name)
                 except Exception as e:
