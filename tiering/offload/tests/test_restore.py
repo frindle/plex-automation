@@ -1,5 +1,6 @@
 """ops.restore_from_path: a file comes back as a different release (the restore path).
 Fakes for AltMount's importer and the WebDAV reader; synthetic paths only."""
+import gzip
 import hashlib
 import json
 import os
@@ -104,6 +105,23 @@ def test_happy_path_other_name_and_size(e):
     assert notified == [(ID, os.path.join(os.path.dirname(e.lib), new.name))]
     assert kinds(e)[-3:] == ["restore_start", "restore_done", "restore_notify"]
     assert st.kv_get(e.db, f"restore:{ID}") is None
+
+
+def test_archived_gzip_nzb_is_sent_to_altmount_as_plain_xml(e, tmp_path):
+    # the archive stores NZBs as <name>.<sha256>.nzb.gz; AltMount must get the XML, not gzip bytes
+    xml = b'<?xml version="1.0"?><nzb><file subject="x"/></nzb>'
+    gz = tmp_path / "Other.Release.2020.1080p.0123abcd.nzb.gz"
+    gz.write_bytes(gzip.compress(xml))
+    st.upsert(e.db, {"id": ID, "nzb_path2": str(gz)})
+    imp = Importer()
+    assert restore(e, importer=imp).ok
+    assert [raw for raw, _ in imp.calls] == [xml]
+
+
+def test_plain_nzb_is_sent_unchanged(e):
+    imp = Importer()
+    assert restore(e, importer=imp).ok
+    assert [raw for raw, _ in imp.calls] == [b"<nzb/>"]
 
 
 def test_keep_name_same_extension_replaces_l_atomically(e):
