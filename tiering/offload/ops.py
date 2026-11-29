@@ -1768,9 +1768,11 @@ def _read_restore_nzb(path: str) -> bytes:
 
 def restore_from_path(db, id, importer, reader, *, apply: bool = False, path_map=None,
                       keep_name: bool = True, notify=None, after_step=None,
-                      chunk: int = CHUNK, stat_nzb=None) -> Result:
+                      chunk: int = CHUNK, stat_nzb=None, fix_nzb=None) -> Result:
     """Replace an offloaded file by its restore path: the different release in `nzb_path2`.
 
+    0. `fix_nzb(raw)` -> (raw, info), when given, puts a mislabelled RAR set in header order
+       before the import; it never stops a restore.
     1. STAT the articles of `nzb_path2` (`stat_nzb(path)` -> "ok", "missing" or "unchecked",
        qualify's check; None skips it), then import it through AltMount
        (`importer.import_nzb`), find its media file;
@@ -1800,7 +1802,7 @@ def restore_from_path(db, id, importer, reader, *, apply: bool = False, path_map
         if not mine:
             return Result(False, None, 0, _BUSY)
         return _restore(db, id, importer, reader, apply, path_map, keep_name, notify,
-                        after_step, chunk, stat_nzb)
+                        after_step, chunk, stat_nzb, fix_nzb)
 
 
 def _restore_fail(db, id, row, reason, hard=True, **detail):
@@ -1810,7 +1812,7 @@ def _restore_fail(db, id, row, reason, hard=True, **detail):
 
 
 def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after_step, chunk,
-             stat_nzb=None):
+             stat_nzb=None, fix_nzb=None):
     row = st.get(db, id)
     if row is None:
         return Result(False, None, 0, "unknown id")
@@ -1886,6 +1888,12 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
                                            hard=False)
                 try:
                     raw = _read_restore_nzb(nzb2)
+                    if fix_nzb is not None:  # a failure here never stops the restore
+                        try:
+                            raw, info = fix_nzb(raw)
+                        except Exception as e:
+                            info = {"changed": False, "why": type(e).__name__}
+                        st.log_event(db, id, "restore_nzb_order", dict(info))
                     name = (row.get("release_name") or row.get("title") or "restore") + " restore"
                     remote = importer.import_nzb(raw, name)
                 except Exception as e:
