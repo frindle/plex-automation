@@ -117,6 +117,12 @@ services:
       NNTP_SECONDARY_PASS: "${NNTP_SECONDARY_PASS:-}"
       # 1 = run with the primary provider alone (no secondary set up): every STAT runs on it only.
       TIERING_SINGLE_PROVIDER: "${TIERING_SINGLE_PROVIDER:-0}"
+      # Optional. With all three set, indexer answers that cannot be read at all are counted and reported to the
+      # queue (POST /api/escalations): the answer's structure only, never its values (offload/escalate.py).
+      # ESCALATION_REPO is this repository as owner/name. Any unset: nothing is sent.
+      ESCALATION_QUEUE_URL: "${ESCALATION_QUEUE_URL:-}"
+      ESCALATION_QUEUE_TOKEN: "${ESCALATION_QUEUE_TOKEN:-}"
+      ESCALATION_REPO: "${ESCALATION_REPO:-}"
     # Both /healthz endpoints (tierfs and the runner); a paused runner counts as healthy.
     healthcheck:
       test: ["CMD", "python", "-m", "offload.supervise", "--health"]
