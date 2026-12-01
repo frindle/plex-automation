@@ -421,7 +421,7 @@ def _classify(res):
     return "no_player_control"
 
 
-def auto_switch(db, row, plex, *, apply, restore, **kw):
+def auto_switch(db, row, plex, *, apply, restore, search=False, **kw):
     """The automatic trigger: a chunk of the row cannot be repaired, so move whoever watches it
     onto the restore-path release. Returns {"outcome": one of OUTCOMES or None, "detail": str,
     "switched": [machines]}. Outcome None means there was nothing to decide (no session is
@@ -430,7 +430,9 @@ def auto_switch(db, row, plex, *, apply, restore, **kw):
     the order (restore, metadata wait, offset mapping, playMedia) and the rule "never a wrong
     offset" are the same as by hand. Never raises for a Plex or player problem.
 
-    No restore path (`nzb_path2` empty and the row not restored already) and no controllable
+    With `search` (the restore is `substitute.make_restore`) a row with no planned alternative
+    is not given up on here: the substitute searches the indexers live, and says why when it
+    finds nothing. No restore path (`nzb_path2` empty and the row not restored already) and no controllable
     player are decided before anything is restored. A dry run changes nothing."""
     id = row["id"]
 
@@ -449,7 +451,7 @@ def auto_switch(db, row, plex, *, apply, restore, **kw):
     if not sess:
         return {"outcome": None, "detail": "no session is playing this row", "switched": []}
     already = row.get("state") == "failed" and row.get("restore_note") == ops.RESTORED_NOTE
-    if not already and not row.get("nzb_path2"):
+    if not already and not row.get("nzb_path2") and not search:
         return done("no_restore_path", "the row has no restore-path release")
     try:
         ctl = [s for s in sess if player_control(plex, s["machine"])[0]]

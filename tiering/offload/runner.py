@@ -351,6 +351,11 @@ class Deps:
     restore: Callable | None = None
     # switch_plex() -> switch_live.Plex and switch_mapper (switch_live.default_map's shape): the
     # automatic live switch builds them on use when None.
+    # substitute(db, row, apply, keep_name) -> ops Result: the live switch target with no local copy
+    # (substitute.make_restore). None: the live switch falls back to `restore`.
+    substitute: Callable | None = None
+    # hash_resume(db, id) -> bool: finish a substitute's hash build that a restart cut short.
+    hash_resume: Callable | None = None
     switch_plex: Callable | None = None
     switch_mapper: Callable | None = None
     # recheck(db, row, offset) -> bool: the chunk at `offset` of the exact copy reads right now
@@ -515,13 +520,27 @@ def load_deps(cfg: Config) -> Deps:
         return ops.recheck_chunk(row, reader, offset, cfg.manifests,
                                  pauses=(0.0, *qmod.HASH_FAULT_PAUSES))
 
+    substitute = None
+    if not os.environ.get("TIERING_QUALIFY_FACTORY"):
+        def substitute(db, row, apply, keep_name=True):
+            # clients and the substitute's deps are built on use, like restore's
+            from . import substitute as sub
+            return sub.make_restore(wiring.substitute_deps(cfg))(db, row, apply, keep_name)
+
+    hash_resume = None
+    if not os.environ.get("TIERING_QUALIFY_FACTORY"):
+        def hash_resume(db, id):
+            from . import substitute as sub
+            return sub.hash_build(db, id, wiring.substitute_deps(cfg))
+
     arrs = altmount_ok = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
         arrs = _arrs_from_env(cfg)
         altmount_ok = wiring.altmount_ok_from_env()
     return Deps(st, promote, demote, qualify, _http_gate(cfg), register, weekly,
                 open_holders=open_holders, arrs=arrs, altmount_ok=altmount_ok,
-                relink=relink, restore=restore, recheck=recheck)
+                relink=relink, restore=restore, recheck=recheck, substitute=substitute,
+                hash_resume=hash_resume)
 
 
 # --------------------------------------------------------------------------
@@ -596,6 +615,8 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
+        self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
+        self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
         self.switching: set = set()  # ids with an automatic live switch running
         self.restore_tried: set = set()  # ids the auto restore has tried (once per id and process)
         self.unsure_retry: dict = {}  # id -> (night start, qualify tries, not before): nzb_/import_unsure retries
@@ -1335,6 +1356,8 @@ class Runner:
         unset: logs what it would do and changes nothing."""
         if not self.cfg.auto_switch or self.deps.restore is None:
             return None
+        if not self.cfg.apply and id in self.dry_switched:
+            return None  # the dry-run decision for this row was logged already
         from . import switch_live
         with self.mu:
             if id in self.switching or id in self.demote_running \
@@ -1351,8 +1374,9 @@ class Runner:
                   "server_url": os.environ.get("TIERING_PLEX_PLAYER_URL") or None}
             if self.deps.switch_mapper:
                 kw["mapper"] = self.deps.switch_mapper
+            sub = self.deps.substitute
             res = switch_live.auto_switch(db, row, plex, apply=self.cfg.apply,
-                                          restore=self.deps.restore, **kw)
+                                          restore=sub or self.deps.restore, search=bool(sub), **kw)
         except switch_live.PlexRCError as e:
             log.warning("auto switch %s: %s", id, e)
             return None
@@ -1363,6 +1387,8 @@ class Runner:
             with self.mu:
                 self.switching.discard(id)
         out = res["outcome"]
+        if out == "dry_run":
+            self.dry_switched.add(id)
         if out in ("no_player_control", "no_restore_path", "mapping_failed"):
             self._once(f"auto_switch_{out}", id, why=why, reason=res["detail"][:200])
         elif out == "switched":
@@ -1427,6 +1453,36 @@ class Runner:
             return
         self.ops_alerted.add((kind, str(id)))
         self._alert(kind, id, **detail)
+
+    def _resume_hashes(self):
+        """A substitute whose hash build a restart cut short leaves a `pending` manifest. Start
+        the build again, once per id per process (the build itself refuses a second run)."""
+        if not self.cfg.apply or not self.deps.hash_resume or not self.cfg.manifests:
+            return
+        try:
+            names = sorted(os.listdir(self.cfg.manifests))
+        except OSError:
+            return
+        for n in names:
+            id = n[:-5]
+            if not n.endswith(".json") or id in self.hash_resumed:
+                continue
+            try:
+                with open(os.path.join(self.cfg.manifests, n)) as f:
+                    pending = json.load(f).get("pending") is True
+            except (OSError, ValueError, AttributeError):
+                continue
+            if not pending:
+                continue
+            self.hash_resumed.add(id)
+
+            def run(id=id):
+                try:
+                    self.deps.hash_resume(self._open(), id)
+                except Exception as e:
+                    log.error("hash resume %s raised %s", id, type(e).__name__)
+            log.info("resuming the hash build of %s", id)
+            self._spawn(run)
 
     def _follow_once(self):
         """Read new tierfs events. A `want` starts its promote now; the rest wait
@@ -1813,6 +1869,7 @@ class Runner:
         cfg, st = self.cfg, self.state
         self.refresh_only_paths()
         self._load_persisted(db)
+        self._resume_hashes()
         self.skipped_paths = set()
         self._register(db, now)
         self._weekly(db, now)

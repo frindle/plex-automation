@@ -32,6 +32,11 @@ type Manifest struct {
 	TailB3     string `json:"tail_b3,omitempty"`
 	ChunkSize  int64  `json:"chunk_size"`
 	ChunksB3   string `json:"chunks_b3"`
+	// Pending marks a manifest whose chunk list is still being built (a live
+	// release switch): the middle is served from the remote, checked only for
+	// the zero runs a provider-less segment leaves, until the manifest is
+	// rewritten with chunks_b3 and without this flag.
+	Pending bool `json:"pending,omitempty"`
 }
 
 var (
@@ -64,7 +69,9 @@ func (m *Manifest) Validate() error {
 		return errors.New("reserved id")
 	case m.ChunkSize <= 0 || m.ChunkSize > 16<<20:
 		return errors.New("bad chunk_size")
-	case len(m.ChunksB3) != 64:
+	case m.Pending && m.ChunksB3 != "":
+		return errors.New("pending manifest has chunks_b3")
+	case !m.Pending && len(m.ChunksB3) != 64:
 		return errors.New("bad chunks_b3")
 	case !filepath.IsAbs(m.StubPath):
 		return errors.New("stub_path must be absolute")
@@ -216,6 +223,11 @@ func scanManifests(dir string, roots []string, prev map[string]*cached) (good ma
 		m := c.m
 		if !stubAllowed(roots, m) {
 			bad[n] = "stub_path is not <stub root>/<id><ext>"
+			continue
+		}
+		if m.Pending {
+			c.sums, c.chunksB3 = nil, ""
+			good[m.Name()] = loaded{m, fmt.Sprintf("%v|pending", c.jsonKey), nil}
 			continue
 		}
 		cfi, err := os.Stat(filepath.Join(dir, m.ID+".chunks"))

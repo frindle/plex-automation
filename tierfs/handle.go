@@ -60,7 +60,7 @@ func (s *Server) openHandle(e *entry) (*handle, error) {
 		f.Close()
 		return nil, errors.New("stub is not a regular file of the manifest's size")
 	}
-	h := &handle{srv: s, m: m, stub: f, ck: &chunkCheck{base: m.HeadLen, size: m.ChunkSize, sums: e.sums},
+	h := &handle{srv: s, m: m, stub: f, ck: &chunkCheck{base: m.HeadLen, size: m.ChunkSize, sums: e.sums, pending: m.Pending},
 		fill: newFillView(filepath.Join(s.cfg.Manifests, m.ID+".fill"))}
 	s.m.OpenHandles.Add(1)
 	s.ev.Emit(m.ID, "open", 0, 0)
@@ -79,7 +79,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 	}
 	for _, sg := range segs {
 		p := dest[sg.Off-off : sg.Off-off+sg.N]
-		if sg.Kind == Mid && !background {
+		if sg.Kind == Mid && !background && !m.Pending {
 			if err := h.readPlayerMid(ctx, p, sg.Off); err != nil {
 				if ctx.Err() != nil {
 					return nil, syscall.EINTR

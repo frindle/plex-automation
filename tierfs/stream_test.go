@@ -428,3 +428,40 @@ func TestStreamVerifiedBadChunkFailsAfterOneRefetch(t *testing.T) {
 		t.Errorf("%d requests, want 2 (original and one refetch)", rs.reqCount())
 	}
 }
+
+func TestStreamPendingServesGoodAndRefusesZeroRun(t *testing.T) {
+	const cs = 1 << 20
+	data := randomData(streamTestSize, 11)
+	rs := newRangeServer(t, data)
+	rs.zero(2*cs, 3*cs, 1000)
+	r := newTestRemote(t, rs, nil)
+	ck := &chunkCheck{base: 0, size: cs, pending: true}
+	s := r.newVerifiedStream("x", testRemote, 0, streamTestSize, ck)
+	defer s.Close()
+	p := make([]byte, 1000)
+	if err := s.readAt(context.Background(), p, cs); err != nil || !bytes.Equal(p, data[cs:cs+1000]) {
+		t.Fatalf("good chunk before its hash exists: %v", err)
+	}
+	err := s.readAt(context.Background(), p, 2*cs+5)
+	var zr *zeroRunError
+	var bc *badChunkError
+	if !errors.As(err, &zr) || errors.As(err, &bc) {
+		t.Fatalf("got %v, want a zero run error and no bad chunk", err)
+	}
+}
+
+func TestPendingManifestNeedsNoChunkList(t *testing.T) {
+	m := buildManifest(256<<20, "/stub/"+testID+".mkv")
+	m.Pending = true
+	if err := m.Validate(); err != nil {
+		t.Fatalf("pending manifest: %v", err)
+	}
+	m.ChunksB3 = strings.Repeat("0", 64)
+	if err := m.Validate(); err == nil {
+		t.Fatal("pending manifest with chunks_b3 accepted")
+	}
+	m.Pending, m.ChunksB3 = false, ""
+	if err := m.Validate(); err == nil {
+		t.Fatal("final manifest without chunks_b3 accepted")
+	}
+}

@@ -1,0 +1,315 @@
+"""The live substitute (offload.substitute): a release that is not the planned one, switched to
+with no local copy. Fakes for the indexers, AltMount, the providers and Plex; real files for the
+stub, the manifest and the library link."""
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import blake3  # noqa: E402
+import pytest  # noqa: E402
+
+MIB = 1 << 20
+KIB = 1 << 10
+SIZE = 64 * MIB
+BLOCK = bytes(range(1, 256))
+DATA = (BLOCK * (SIZE // len(BLOCK) + 1))[:SIZE]  # no zero byte anywhere
+NEW_REMOTE = "/new/Movie.mkv"
+
+
+@pytest.fixture(autouse=True)
+def _forget_lazy_imports():
+    import offload
+    had = {k for k in sys.modules if k.startswith("offload.")}
+    attrs = set(vars(offload))
+    yield
+    for k in [k for k in sys.modules if k.startswith("offload.") and k not in had]:
+        sys.modules.pop(k, None)
+    for name in set(vars(offload)) - attrs:
+        delattr(offload, name)
+
+
+class Reader:
+    def __init__(self, files):
+        self.files, self.reads = files, []
+
+    def size(self, remote):
+        return len(self.files[remote])
+
+    def read_range(self, remote, off, n):
+        self.reads.append((remote, off, n))
+        return self.files[remote][off:off + n]
+
+
+class Importer:
+    def __init__(self, remote=NEW_REMOTE):
+        self.remote, self.calls = remote, []
+
+    def import_nzb(self, raw, title):
+        self.calls.append((raw, title))
+        return self.remote
+
+
+def ids(raw):
+    return frozenset(raw.decode().split(","))
+
+
+class W:
+    pass
+
+
+def world(tmp_path, monkeypatch, *, planned=b"p1,p2", planned_stat="ok", found=b"n1,n2",
+          found_stat="ok", data=DATA, spawn_now=False):
+    from offload import ops, state as st, substitute as sub
+    monkeypatch.setattr(ops, "_fs_type", lambda p: "xfs")
+    w = W()
+    w.tmp = tmp_path
+    for d in ("lib", "stubs", "man", "arch"):
+        (tmp_path / d).mkdir()
+    monkeypatch.setenv("TIERFS_STUB_ROOTS", str(tmp_path / "stubs"))
+    w.db = st.open_db(str(tmp_path / "t.db"))
+    w.lib = str(tmp_path / "lib" / "Movie.mkv")
+    old = tmp_path / "stubs" / "aaaaaaaaaaaaaaaa.mkv"
+    old.write_bytes(b"old")
+    os.symlink(str(old), w.lib)
+    nzbs = {"own.nzb": b"o1,o2"}
+    if planned is not None:
+        nzbs["plan.nzb"] = planned
+    w.nzbs, w.stat = nzbs, {}
+    if planned is not None:
+        w.stat[planned] = planned_stat
+    w.stat[found] = found_stat
+    st.upsert(w.db, {"id": "aaaaaaaaaaaaaaaa", "lib_path": w.lib, "stub_path": str(old),
+                     "state": "offloaded", "size": 1000, "nzb_path": "own.nzb",
+                     "nzb_path2": "plan.nzb" if planned is not None else None,
+                     "release_name": "Movie", "title": "Movie", "year": 2000, "kind": "movie"})
+    w.row = st.get(w.db, "aaaaaaaaaaaaaaaa")
+    w.reader, w.importer = Reader({NEW_REMOTE: data}), Importer()
+    w.scored, w.bg, w.t = [], [], [1000.0]
+
+    def read_nzb(p):
+        return w.nzbs[p]
+
+    def score(row, indexers, own_ids, stop_at=None, verify=None):
+        w.scored.append(frozenset(own_ids))
+        if found is None:
+            return {"candidate": None, "note": "no alternative release found", "unsure": False}
+        v = verify(found)
+        if v is None:
+            return {"candidate": None, "note": "restore path unchecked", "unsure": True}
+        if not v:
+            return {"candidate": None, "note": "alternatives found but none can be restored",
+                    "unsure": False}
+        return {"candidate": {"title": "Movie.Other.Upload", "nzb": found}, "note": "1"}
+
+    def archive(raw, title):
+        p = str(tmp_path / "arch" / f"{title}.nzb.gz")
+        w.nzbs[p] = raw
+        return p
+
+    w.deps = sub.Deps(
+        indexers=object(), importer=w.importer, reader=w.reader,
+        stat_raw=lambda raw: w.stat[raw], read_nzb=read_nzb, archive=archive, ids_of=ids,
+        score=score, manifest_dir=str(tmp_path / "man"), tierfs_mount="",
+        clock=lambda: w.t[0], spawn=(lambda f: f()) if spawn_now else w.bg.append)
+    w.sub = sub
+    w.st = st
+    return w
+
+
+def new_row(w):
+    return w.st.by_path(w.db, w.lib)
+
+
+def man(w, id):
+    with open(os.path.join(str(w.tmp / "man"), f"{id}.json")) as f:
+        return json.load(f)
+
+
+def test_planned_alternative_goes_live_with_no_local_copy(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert r.ok
+    assert w.scored == []  # the planned release was good: nothing was searched
+    row = new_row(w)
+    assert row["id"] != "aaaaaaaaaaaaaaaa" and row["nzb_path"] == "plan.nzb"
+    assert row["state"] == "offloaded" and row["size"] == SIZE
+    old = w.st.get(w.db, "aaaaaaaaaaaaaaaa")
+    assert old["state"] == "failed" and old["restore_note"] == "restored from the restore path"
+    assert old["lib_path"] != w.lib
+    # the library name points at the new stub; its middle is a hole (no full copy)
+    assert os.path.basename(os.readlink(w.lib)) == f"{row['id']}.mkv"
+    stub = row["stub_path"]
+    with open(stub, "rb") as f:
+        assert f.read(1024) == DATA[:1024]
+        f.seek(row["head_len"] + 5 * MIB)
+        assert f.read(4096) == b"\0" * 4096
+    assert os.stat(stub).st_blocks * 512 < SIZE
+    m = man(w, row["id"])
+    assert m["pending"] is True and "chunks_b3" not in m
+    kinds = [e["kind"] for e in w.st.events(w.db, "aaaaaaaaaaaaaaaa")]
+    assert "release_dead" in kinds and "restore_done" in kinds
+    # the middle was not read by the build step (only head and tail)
+    assert all(off < row["head_len"] or off >= SIZE - row["tail_len"]
+               for _, off, _ in w.reader.reads)
+
+
+def test_planned_dead_then_unplanned_found(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch, planned_stat="missing")
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert r.ok and len(w.scored) == 1
+    assert {"o1", "o2", "p1", "p2"} <= w.scored[0]  # not our upload, not the dead planned one
+    row = new_row(w)
+    assert row["nzb_path"].endswith("Movie.Other.Upload.nzb.gz")
+    ev = [e for e in w.st.events(w.db, "aaaaaaaaaaaaaaaa") if e["kind"] == "release_dead"][0]
+    assert ev["detail"]["source"] == "unplanned" and ev["detail"]["nzb_path2"] == "plan.nzb"
+    assert w.importer.calls and w.importer.calls[0][0] == b"n1,n2"
+
+
+def test_planned_file_gone_is_dead_too(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    del w.nzbs["plan.nzb"]
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    assert len(w.scored) == 1
+
+
+def test_planned_sharing_ids_with_our_nzb_is_not_an_alternative(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch, planned=b"o2,x9")
+    w.stat[b"o2,x9"] = "ok"
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    assert len(w.scored) == 1  # searched: the planned one was the same upload
+
+
+def test_none_found_leaves_everything_alone(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch, planned_stat="missing", found=None)
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and "no usable release" in r.reason
+    assert not w.importer.calls
+    assert os.path.basename(os.readlink(w.lib)) == "aaaaaaaaaaaaaaaa.mkv"
+    assert w.st.get(w.db, "aaaaaaaaaaaaaaaa")["state"] == "offloaded"
+    assert os.listdir(str(tmp_path / "man")) == []
+
+
+def test_found_but_not_all_segments_is_not_used(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch, planned_stat="missing", found_stat="missing")
+    assert not w.sub.substitute_release(w.db, w.row, w.deps).ok
+    assert not w.importer.calls
+
+
+def test_unchecked_planned_never_guesses(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch, planned_stat="unchecked")
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and "could not be checked" in r.reason
+    assert w.scored == [] and not w.importer.calls
+
+
+def test_unchecked_candidate_never_guesses(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch, planned_stat="missing", found_stat="unchecked")
+    assert not w.sub.substitute_release(w.db, w.row, w.deps).ok
+    assert not w.importer.calls
+
+
+def test_search_error_leaves_the_player_alone(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch, planned_stat="missing")
+
+    def boom(*a, **k):
+        raise RuntimeError("no indexer answered")
+    w.deps.score = boom
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and "live search failed" in r.reason and not w.importer.calls
+
+
+def test_a_miss_is_not_searched_again_soon(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch, planned_stat="missing", found=None)
+    w.sub.substitute_release(w.db, w.row, w.deps)
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert len(w.scored) == 1 and "not asking again" in r.reason
+    w.t[0] += w.deps.cooldown_s + 1
+    w.sub.substitute_release(w.db, w.row, w.deps)
+    assert len(w.scored) == 2
+
+
+def test_dry_run_changes_nothing(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    r = w.sub.substitute_release(w.db, w.row, w.deps, apply=False)
+    assert r.ok and r.dry_run and not w.importer.calls
+    assert os.path.basename(os.readlink(w.lib)) == "aaaaaaaaaaaaaaaa.mkv"
+
+
+def test_missing_segments_in_the_head_stop_before_any_change(tmp_path, monkeypatch):
+    bad = bytearray(DATA)
+    bad[2 * MIB:2 * MIB + 200 * KIB] = b"\0" * (200 * KIB)
+    w = world(tmp_path, monkeypatch, data=bytes(bad))
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and "missing segments" in r.reason
+    assert os.path.basename(os.readlink(w.lib)) == "aaaaaaaaaaaaaaaa.mkv"
+    assert os.listdir(str(tmp_path / "man")) == []
+
+
+def test_hash_build_writes_the_chunk_list_and_drops_pending(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    row = new_row(w)
+    assert man(w, row["id"])["pending"] is True and len(w.bg) == 1
+    w.bg[0]()
+    m = man(w, row["id"])
+    assert "pending" not in m
+    blob = open(os.path.join(str(tmp_path / "man"), f"{row['id']}.chunks"), "rb").read()
+    assert m["chunks_b3"] == blake3.blake3(blob).hexdigest()
+    head, tail = row["head_len"], row["tail_len"]
+    n = -(-(SIZE - tail - head) // (4 * MIB))
+    assert len(blob) == 32 * n
+    assert blob[:32] == blake3.blake3(DATA[head:head + 4 * MIB]).digest()
+
+
+def test_hash_build_stops_on_a_zero_run_and_stays_pending(tmp_path, monkeypatch):
+    bad = bytearray(DATA)
+    bad[30 * MIB:30 * MIB + 200 * KIB] = b"\0" * (200 * KIB)  # in the middle
+    w = world(tmp_path, monkeypatch, data=bytes(bad))
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    row = new_row(w)
+    w.bg[0]()
+    assert man(w, row["id"])["pending"] is True
+    assert not os.path.exists(os.path.join(str(tmp_path / "man"), f"{row['id']}.chunks"))
+    assert [e for e in w.st.events(w.db, row["id"]) if e["kind"] == "substitute_hash_failed"]
+
+
+def test_switch_happens_while_the_hash_is_still_being_built(tmp_path, monkeypatch):
+    import test_auto_switch as A
+    from offload import switch_live as sl
+    monkeypatch.setattr(A, "NEW_SIZE", SIZE)
+    monkeypatch.setattr(sl, "SCAN_POLL_S", 0.0)
+    w = world(tmp_path, monkeypatch)
+    fp = A.FakePlex(w.lib)
+    seen = {}
+
+    def mapper(t, old, new, od, nd):
+        row = new_row(w)
+        seen["pending"] = man(w, row["id"]).get("pending")
+        seen["chunks"] = os.path.exists(os.path.join(str(tmp_path / "man"), f"{row['id']}.chunks"))
+        return {"ok": True, "new_s": t + 3.0, "why": ""}
+
+    clock = A.Clock()
+    res = sl.auto_switch(w.db, w.row, fp.plex, apply=True, restore=w.sub.make_restore(w.deps),
+                         search=True, tierfs_mount="/mnt/tfs", mapper=mapper,
+                         sleep=clock.sleep, clock=clock.now, scan_timeout=20, confirm_timeout=6)
+    assert res["outcome"] == "switched" and len(fp.sent("/player/playback/playMedia")) == 1
+    assert seen == {"pending": True, "chunks": False}  # the player moved before any hash existed
+    w.bg[0]()  # now the background read finishes
+    assert "pending" not in man(w, new_row(w)["id"])
+
+
+def test_auto_switch_with_nothing_found_alerts_and_leaves_the_player(tmp_path, monkeypatch):
+    import test_auto_switch as A
+    from offload import switch_live as sl
+    w = world(tmp_path, monkeypatch, planned_stat="missing", found=None)
+    fp = A.FakePlex(w.lib)
+    clock = A.Clock()
+    res = sl.auto_switch(w.db, w.row, fp.plex, apply=True, restore=w.sub.make_restore(w.deps),
+                         search=True, tierfs_mount="/mnt/tfs", mapper=A.ok_map,
+                         sleep=clock.sleep, clock=clock.now, scan_timeout=20, confirm_timeout=6)
+    assert res["outcome"] == "no_restore_path"
+    assert not fp.sent("/player/playback/playMedia") and not w.importer.calls
