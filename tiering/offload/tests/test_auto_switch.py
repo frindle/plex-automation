@@ -71,6 +71,8 @@ class FakePlex:
         if path == "/clients":
             caps = "timeline,playback" if self.playback else "timeline"
             return 200, j({"Server": [{"machineIdentifier": PLAYER, "protocolCapabilities": caps}]})
+        if path == "/player/timeline/poll":
+            return (200 if self.playback else 500), b""
         if path.startswith("/library/metadata/"):
             parts = [{"size": OLD_SIZE}] + ([{"size": NEW_SIZE, "duration": 7_260_000}]
                                             if self.scan else [])
