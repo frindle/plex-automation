@@ -133,3 +133,24 @@ def altmount_ok_from_env(env=None):
         except Exception:  # noqa: BLE001
             return False
     return ok
+
+
+def substitute_deps(cfg, env=None):
+    """The live substitute's dependencies (`substitute.Deps`) on the shared clients."""
+    e = dict(os.environ if env is None else env)
+    c = clients(e)
+    qualify, sub, nz, ops, notify = (_mod(n) for n in
+                                     ("qualify", "substitute", "newznab", "ops", "notify"))
+    providers = qualify.present((("secondary", c.stat_secondary), ("primary", c.stat_primary)))
+    dead: dict = {}
+
+    def stat_raw(raw):
+        return qualify.stat_nzb_bytes(raw, providers, c.archive, dead)
+
+    return sub.Deps(
+        indexers=c.indexers, importer=c.importer, reader=c.reader, stat_raw=stat_raw,
+        read_nzb=ops._read_restore_nzb,
+        archive=lambda raw, title: nz.archive_nzb(raw, c.archive, title),
+        ids_of=nz.nzb_segment_ids, score=qualify.score_restore,
+        notify=notify.notify_from_env(), manifest_dir=cfg.manifests,
+        tierfs_mount=cfg.tierfs_mount, path_map=cfg.path_map)

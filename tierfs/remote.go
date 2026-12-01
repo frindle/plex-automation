@@ -47,6 +47,34 @@ func getBuf(n int) *[]byte {
 type chunkCheck struct {
 	base, size int64
 	sums       [][32]byte
+	pending    bool // no sums yet: only a zero run is refused
+}
+
+// zeroRun is the shortest run of zero bytes taken as a provider-less segment
+// (AltMount zero-fills what it cannot fetch).
+const zeroRun = 4096
+
+// hasZeroRun reports whether b holds zeroRun or more zero bytes in a row.
+func hasZeroRun(b []byte) bool {
+	run := 0
+	for _, c := range b {
+		if c != 0 {
+			run = 0
+			continue
+		}
+		if run++; run >= zeroRun {
+			return true
+		}
+	}
+	return false
+}
+
+// zeroRunError means a chunk served before its hash existed holds a zero run.
+// It is an I/O error, never a bad-chunk event: the bytes are missing, not wrong.
+type zeroRunError struct{ Offset int64 }
+
+func (e *zeroRunError) Error() string {
+	return fmt.Sprintf("chunk at offset %d holds a zero run (missing segments)", e.Offset)
 }
 
 // alignDown moves off to the start of the chunk that contains it.
@@ -520,7 +548,14 @@ func (s *stream) run() {
 			}
 			continue
 		}
-		if s.ck != nil {
+		if s.ck != nil && s.ck.pending {
+			if hasZeroRun((*bp)[:n]) {
+				chunkPool.Put(bp)
+				closeBody()
+				s.finish(&zeroRunError{Offset: end})
+				return
+			}
+		} else if s.ck != nil {
 			k := (end - s.ck.base) / s.ck.size
 			if k < 0 || k >= int64(len(s.ck.sums)) || blake3.Sum256((*bp)[:n]) != s.ck.sums[k] {
 				chunkPool.Put(bp)

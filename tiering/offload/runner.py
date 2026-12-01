@@ -351,6 +351,9 @@ class Deps:
     restore: Callable | None = None
     # switch_plex() -> switch_live.Plex and switch_mapper (switch_live.default_map's shape): the
     # automatic live switch builds them on use when None.
+    # substitute(db, row, apply, keep_name) -> ops Result: the live switch target with no local copy
+    # (substitute.make_restore). None: the live switch falls back to `restore`.
+    substitute: Callable | None = None
     switch_plex: Callable | None = None
     switch_mapper: Callable | None = None
     # recheck(db, row, offset) -> bool: the chunk at `offset` of the exact copy reads right now
@@ -515,13 +518,20 @@ def load_deps(cfg: Config) -> Deps:
         return ops.recheck_chunk(row, reader, offset, cfg.manifests,
                                  pauses=(0.0, *qmod.HASH_FAULT_PAUSES))
 
+    substitute = None
+    if not os.environ.get("TIERING_QUALIFY_FACTORY"):
+        def substitute(db, row, apply, keep_name=True):
+            # clients and the substitute's deps are built on use, like restore's
+            from . import substitute as sub
+            return sub.make_restore(wiring.substitute_deps(cfg))(db, row, apply, keep_name)
+
     arrs = altmount_ok = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
         arrs = _arrs_from_env(cfg)
         altmount_ok = wiring.altmount_ok_from_env()
     return Deps(st, promote, demote, qualify, _http_gate(cfg), register, weekly,
                 open_holders=open_holders, arrs=arrs, altmount_ok=altmount_ok,
-                relink=relink, restore=restore, recheck=recheck)
+                relink=relink, restore=restore, recheck=recheck, substitute=substitute)
 
 
 # --------------------------------------------------------------------------
@@ -1351,8 +1361,9 @@ class Runner:
                   "server_url": os.environ.get("TIERING_PLEX_PLAYER_URL") or None}
             if self.deps.switch_mapper:
                 kw["mapper"] = self.deps.switch_mapper
+            sub = self.deps.substitute
             res = switch_live.auto_switch(db, row, plex, apply=self.cfg.apply,
-                                          restore=self.deps.restore, **kw)
+                                          restore=sub or self.deps.restore, search=bool(sub), **kw)
         except switch_live.PlexRCError as e:
             log.warning("auto switch %s: %s", id, e)
             return None
