@@ -148,13 +148,97 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
     return None
 
 
-def choose(db, row, d: Deps) -> dict:
+IMPORTS_KEY = "substitute_imports"
+SWEEP_MAX = 5  # refused imports retried per choose()
+
+
+def _imports(db) -> dict:
+    v = st.kv_get(db, IMPORTS_KEY, {})
+    return v if isinstance(v, dict) else {}
+
+
+def _note_import(db, d: Deps, remote, row_id):
+    """Record an import this code made for a candidate (AltMount's job id and the path it
+    gave back), so a refused one can be removed again by that id and no other way. None when
+    the importer does not tell its job ids."""
+    job = (getattr(d.importer, "job_of", None) or (lambda _r: None))(remote)
+    if not job:
+        return None
+    imp = _imports(db)
+    imp[str(job)] = {"remote": remote, "row": row_id, "ts": d.clock()}
+    st.kv_set(db, IMPORTS_KEY, imp)
+    return str(job)
+
+
+def forget_import(db, remote) -> None:
+    """The release at `remote` became a row's file: its records are not candidates any more."""
+    try:
+        imp = _imports(db)
+        keep = {j: r for j, r in imp.items() if r.get("remote") != remote}
+        if len(keep) != len(imp):
+            st.kv_set(db, IMPORTS_KEY, keep)
+    except Exception as e:  # noqa: BLE001
+        log.warning("substitute: import records not updated (%s)", type(e).__name__)
+
+
+def _drop_import(db, d: Deps, job) -> bool:
+    """Remove the import recorded under `job` through AltMount's own API, when it was refused
+    and no row uses its path. True when it is gone (or never was). A failure keeps the record
+    so a later pass tries again. Only a recorded job id is ever removed, never a name."""
+    imp = _imports(db)
+    rec = imp.get(job)
+    if not rec:
+        return True
+    rm = getattr(d.importer, "remove", None)
+    if rm is None:
+        return False
+    remote = rec.get("remote")
+    if db.execute("SELECT 1 FROM files WHERE remote_path=? OR twin_remote_path=? LIMIT 1",
+                  (remote, remote)).fetchone():
+        imp.pop(job, None)  # a row holds this path: it is no candidate now, and stays
+        st.kv_set(db, IMPORTS_KEY, imp)
+        return True
+    if any(j != job and r.get("remote") == remote and not r.get("refused") for j, r in imp.items()):
+        return False  # another candidate was imported to the same path and is not refused
+    try:
+        rm(job)
+    except Exception as e:  # noqa: BLE001  # AltMount down, or the call failed
+        log.warning("substitute: a refused import could not be removed (%s)", type(e).__name__)
+        return False
+    imp.pop(job, None)
+    st.kv_set(db, IMPORTS_KEY, imp)
+    return True
+
+
+def _refuse_import(db, d: Deps, job) -> None:
+    if not job:
+        return
+    imp = _imports(db)
+    if job in imp:
+        imp[job]["refused"] = True
+        st.kv_set(db, IMPORTS_KEY, imp)
+    _drop_import(db, d, job)
+
+
+def sweep_imports(db, d: Deps) -> int:
+    """Retry the removal of refused candidates an earlier try could not remove."""
+    n = 0
+    for job, rec in list(_imports(db).items()):
+        if rec.get("refused") and n < SWEEP_MAX:
+            n += 1
+            _drop_import(db, d, job)
+    return n
+
+
+def choose(db, row, d: Deps, apply=True) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
     "facts": what the pick was measured as, "why", "rejected"} or {"ok": False, "reason": str,
     "why", "rejected"}. "why" counts the dropped candidates by reason and "rejected" names
     them ({title, why}), so the caller can say why each one was not taken."""
     id = row["id"]
+    if apply:
+        sweep_imports(db, d)
     try:
         own = d.ids_of(d.read_nzb(row["nzb_path"])) if row.get("nzb_path") else None
     except Exception as e:  # noqa: BLE001  # unreadable archive: nothing can be proved disjoint
@@ -168,16 +252,24 @@ def choose(db, row, d: Deps) -> dict:
     taken: dict = {}
 
     def accept(rel, raw):
-        """Import the candidate and probe its first bytes beside our own: None, or why not."""
+        """Import the candidate and probe its first bytes beside our own: None, or why not.
+        A dry run imports nothing, so it cannot probe: its pick is unproven."""
+        if not apply:
+            return None
         title = (rel.title if rel is not None else row.get("release_name")) or "release"
+        remote = job = None
         try:
             remote = d.importer.import_nzb(raw, title)
+            job = _note_import(db, d, remote, id)
             n = min(d.probe_len, int(d.reader.size(remote)))
             head = _read_region(d.reader, remote, 0, n, "start")
             new = d.probe(head)
         except Exception as e:  # noqa: BLE001  # import, read or probe fault, missing segments
+            _refuse_import(db, d, job)
             return f"it cannot be imported or read ({type(e).__name__})"
         no = same_cut(mine, new, d)
+        if no is not None:
+            _refuse_import(db, d, job)
         if no is None:
             taken.update(remote=remote, facts={
                 "run_s": [mine.get("duration_s"), new.get("duration_s")],
@@ -374,6 +466,13 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
                                   time.time(), id))
         db.execute("UPDATE files SET lib_path=?, updated_ts=? WHERE id=?",
                    (new_share, time.time(), nid))
+    if new_share != share:  # another extension: the allowlist entry follows the row to its new path
+        try:
+            st.note_only_follow(db, share, new_share)
+        except Exception as e:  # noqa: BLE001  # the row is switched; only a later re-offload is held back
+            log.warning("%s: substitute: the allowlist could not follow the row (%s)", id,
+                        type(e).__name__)
+    forget_import(db, remote)
     st.log_event(db, id, "release_dead", {"nzb_path": row.get("nzb_path"),
                                           "nzb_path2": row.get("nzb_path2"),
                                           "replaced_by": nid, "source": pick["source"]})
@@ -539,7 +638,7 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
     """The one switch target: pick the release, import it, make it the row's file. This is the
     `restore` callable `switch_live` and `auto_switch` take (signature `(db, row, apply, keep_name)`
     via `make_restore`). A failure changes nothing and its reason says why the player was left."""
-    pick = choose(db, row, d)
+    pick = choose(db, row, d, apply)
     said = {"why": pick.get("why") or {}, "rejected": (pick.get("rejected") or [])[:MAX_NAMED]}
     if not pick["ok"]:
         st.log_event(db, row["id"], "substitute_failed", {"reason": pick["reason"], **said})
@@ -549,7 +648,7 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
         **(pick.get("facts") or {}), **said})
     if not apply:
         return ops.Result(True, row["state"], 0, f"dry run: would switch to the {pick['source']} "
-                          "release", dry_run=True)
+                          "release (nothing was imported, so its cut is not proved)", dry_run=True)
     return build(db, row, pick, d)
 
 

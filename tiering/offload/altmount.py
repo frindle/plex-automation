@@ -33,6 +33,7 @@ import json
 import os
 import re
 import ssl
+import threading
 import time
 import urllib.parse
 import uuid
@@ -262,6 +263,33 @@ class ImportClient:
         self._timeout = timeout
         self._sleep = sleep
         self._clock = clock
+        self._jobs: dict = {}  # path an import returned -> the job id this client made for it
+        self._jobs_mu = threading.Lock()
+
+    def job_of(self, remote_path: str):
+        """The job id this client used for the import that returned `remote_path`, or None."""
+        with self._jobs_mu:
+            return self._jobs.get(remote_path)
+
+    def remove(self, job_id: str) -> bool:
+        """Remove one import by the job id this client made, through AltMount's SABnzbd
+        history delete (the same endpoint and key as the import). Only a job id this client
+        made is accepted (the caller keeps the record of it, so it survives a restart). AltMount
+        answers true even for an id it does not know."""
+        if not re.fullmatch(r"[0-9a-f]{32}", str(job_id)):
+            raise AltMountError("not a job id of ours")
+        q = urllib.parse.urlencode({"name": "delete", "value": job_id, "del_files": "1"})
+        body = urllib.parse.urlencode({"mode": "history", "output": "json",
+                                       "apikey": self._key}).encode()
+        conn, resp = self._http.open(
+            "POST", f"/sabnzbd/api?{q}",
+            {"Content-Type": "application/x-www-form-urlencoded"}, body)
+        if not self._json(resp, conn).get("status"):
+            raise AltMountError("altmount refused the removal")
+        with self._jobs_mu:
+            for k in [k for k, v in self._jobs.items() if v == job_id]:
+                del self._jobs[k]
+        return True
 
     def _json(self, resp, conn):
         try:
@@ -329,7 +357,10 @@ class ImportClient:
             if slot:
                 st = (slot.get("status") or "").lower()
                 if st == "completed":
-                    return self._remote_path(slot)
+                    path = self._remote_path(slot)
+                    with self._jobs_mu:
+                        self._jobs[path] = job_id
+                    return path
                 if st == "failed":
                     raise ImportFailed("altmount import failed")
             if self._clock() >= deadline:

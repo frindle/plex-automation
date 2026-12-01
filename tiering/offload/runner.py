@@ -60,9 +60,14 @@ UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 ORPHAN_NOTES = ("L replaced", RESTORED_NOTE)  # failed rows whose stub the orphan cleanup may remove
+GONE_NOTE = "L gone: removed by the arr or the user"  # kept apart from ORPHAN_NOTES: its stub is not removed
+GONE_DAYS = 7.0  # L missing this long, with the arr saying it has no file for the item (TIERING_L_GONE_DAYS; 0: never)
+GONE_LOOKUP_EVERY = 3600.0  # a row whose L is missing is looked up in the arrs this often
+GONE_LOOKUPS_PER_PASS = 10  # arr lookups for missing L per pass: a few calls each, never a sweep
+GONE_MASS = 25  # this many rows past the grace at once look like an unmounted disk, not deletions: act on none
 # ops events, alerted once per id
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed")
-ONCE_KINDS = ALERT_EVENTS + ("l_missing", "promote_stuck", "lost_file")  # alerted once per id, ever
+ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file")  # alerted once per id, ever
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
 REGISTER_KEYS = ("listed", "missing_local", "ambiguous", "errors")  # required in the result
@@ -224,6 +229,7 @@ class Config:
     check_max_h: float = CHECK_MAX_H
     auto_redownload: bool = True  # TIERING_AUTO_REDOWNLOAD (only acts with apply)
     redownload_max: int = REDOWNLOAD_MAX
+    l_gone_days: float = GONE_DAYS
     auto_switch: bool = True  # TIERING_AUTO_SWITCH: move watchers to the restore path on an unrepairable chunk
 
     @classmethod
@@ -299,6 +305,7 @@ class Config:
             auto_switch=e.get("TIERING_AUTO_SWITCH", "1").strip().lower()
             not in ("0", "false", "no", "off"),
             redownload_max=max(1, int(e.get("TIERING_REDOWNLOAD_MAX_PER_NIGHT") or REDOWNLOAD_MAX)),
+            l_gone_days=max(0.0, float(e.get("TIERING_L_GONE_DAYS") or GONE_DAYS)),
         )
 
 
@@ -675,6 +682,12 @@ class Runner:
         self.errors = 0
         self.counts: dict = {}
         self.only_blocked = False
+        self._gone_verdict: dict = {}  # id -> the arrs' last answer for a row whose L is missing
+        self._gone_due: list = []
+        self._gone_overdue = 0  # rows this pass whose L has been missing past the grace, asked or not
+        self._gone_cache = None
+        self.gone_next: dict = {}  # id -> when its missing L is looked up in the arrs again
+        self.only_follow: dict = {}  # path -> allowlist entry it descends from (state.note_only_follow)
         self.heartbeat_path = cfg.db + ".heartbeat"
 
     # ---- small helpers
@@ -684,13 +697,26 @@ class Runner:
         if self.only_blocked:  # the allowlist file could not be read this pass: no demotes
             return False
         only = self.cfg.only_paths
-        return not only or _norm_only(str(row.get("lib_path") or "")) in only
+        if not only:
+            return True
+        p = _norm_only(str(row.get("lib_path") or ""))
+        # a row that moved (a substitute with another extension, an arr rename) keeps the
+        # entry of the path it came from; the entry must still be on the list
+        return p in only or self.only_follow.get(p) in only
 
     def refresh_only_paths(self):
         """Start of each pass: an `@file` allowlist is read again. A file that cannot be read,
         or that holds no paths, blocks every demote this pass (never opens them up). The log
         holds the count only, never a path."""
         self.only_blocked = False
+        if not self.cfg.only_spec and not self.cfg.only_paths:
+            return
+        try:
+            f = getattr(self.state, "only_follow", None)
+            self.only_follow = dict(f(self.db())) if f else {}
+        except Exception as e:  # noqa: BLE001  # no pairs: only the listed paths count
+            self.only_follow = {}
+            log.warning("TIERING_ONLY_PATHS: moved paths not readable (%s)", type(e).__name__)
         if not self.cfg.only_spec:
             return
         try:
@@ -1192,14 +1218,164 @@ class Runner:
 
     # ---- reconcile and bad chunks
 
+    def _arrs(self):
+        """The arr clients (redownload.Arrs), or None when none are set or one cannot be built."""
+        if self.deps.arrs is None:
+            return None
+        try:
+            return self.deps.arrs()
+        except Exception as e:  # noqa: BLE001
+            log.error("arr clients not usable: %s", type(e).__name__)
+            return None
+
+    def _gone_clear(self, db, id):
+        """L is back (or the row moved on): its missing-since mark goes."""
+        self.gone_next.pop(id, None)
+        if self.cfg.apply and id in self._gone_load(db):
+            g = dict(self._gone_load(db))
+            g.pop(id, None)
+            self._kv_set(db, "l_gone_since", g)
+            self._gone_cache = g
+
+    def _gone_load(self, db) -> dict:
+        if getattr(self, "_gone_cache", None) is None:
+            g = self._kv_get(db, "l_gone_since", {})
+            self._gone_cache = {str(k): float(v) for k, v in g.items()} if isinstance(g, dict) else {}
+        return self._gone_cache
+
+    def _l_gone(self, db, row, now, budget) -> bool:
+        """An offloaded row whose L is missing from its recorded path. Asks the arrs where
+        they have the item now (by its identity, never a guess at a name): if the file
+        there is the tierfs symlink of this id, the row's lib_path follows it. Else, with
+        the arr answering that it has no file and nothing queued, the row is marked gone
+        once L has been missing for TIERING_L_GONE_DAYS. Nothing else is touched: no stub,
+        no remote data, no link. Returns True when it used one of the pass's lookups."""
+        id, cfg = row["id"], self.cfg
+        arrs = self._arrs()
+        if arrs is None or not hasattr(arrs, "locate"):
+            self._once("l_missing", id, lib_path=row.get("lib_path"))
+            return False
+        gone = self._gone_load(db)
+        if id not in gone:
+            gone[id] = now
+            self._kv_set(db, "l_gone_since", gone)  # (a dry run keeps it in memory only)
+        since = gone.get(id, now)
+        used = False
+        if cfg.l_gone_days > 0 and now - since >= cfg.l_gone_days * DAY:
+            self._gone_overdue += 1  # counted before the lookup budget, for the mass guard
+        if now >= self.gone_next.get(id, 0.0):
+            if budget[0] <= 0:
+                return False  # this pass's lookups are spent; the next pass goes on
+            self.gone_next[id] = now + GONE_LOOKUP_EVERY
+            used = True
+            try:
+                loc = arrs.locate(row)
+            except Exception as e:  # noqa: BLE001  # an arr that does not answer says nothing
+                log.warning("%s: L is missing and an arr did not answer (%s)", id, type(e).__name__)
+                loc = None
+            if loc is not None and self._l_moved(db, row, loc):
+                self._gone_clear(db, id)
+                return used
+            self._gone_verdict[id] = loc  # kept for the grace check below
+        self._once("l_missing", id, lib_path=row.get("lib_path"))
+        loc = self._gone_verdict.get(id)
+        days = cfg.l_gone_days
+        if (days > 0 and loc is not None and not loc["paths"] and not loc["has_file"]
+                and not loc["queued"] and now - since >= days * DAY):
+            self._gone_due.append((row, since, loc))
+        return used
+
+    def _l_moved(self, db, row, loc) -> bool:
+        """The arr's file for this row is a tierfs symlink of this id at another path: follow it."""
+        id = row["id"]
+        for share in loc["paths"]:
+            if share == row.get("lib_path"):
+                continue
+            found = self._find_disk({"lib_path": share})
+            if len(found) != 1:
+                continue
+            try:
+                got = os.readlink(found[0])
+            except OSError:
+                continue
+            ext = os.path.splitext(share)[1]
+            if os.path.basename(got) != f"{id}{ext}":
+                continue
+            other = self.state.by_path(db, share)
+            if other is not None and other["id"] != id:
+                log.warning("%s: its link is at a path another row holds; not moving it", id)
+                return False
+            if not self.cfg.apply:
+                log.warning("dry run: would point %s at the path the arr has its link at", id)
+                return True
+            old = row.get("lib_path")
+            if not self.state.update_if(db, id, "offloaded", lib_path=share):
+                return False
+            self.state.log_event(db, id, "l_moved", {"from": old, "to": share})
+            log.warning("%s: the arr moved its link; lib_path follows", id)
+            try:
+                self.state.note_only_follow(db, old, share)
+            except Exception as e:  # noqa: BLE001
+                log.warning("%s: the allowlist could not follow the row (%s)", id, type(e).__name__)
+            return True
+        return False
+
+    def _gone_finish(self, db, now):
+        """The rows `_l_gone` found past the grace: mark them gone, once each, and alert. Many
+        at once is not a set of deletions (a disk that is not mounted looks the same): none."""
+        due, self._gone_due = self._gone_due, []
+        overdue, self._gone_overdue = self._gone_overdue, 0
+        if not due:
+            return
+        # counted over every row past the grace, not only the ones the arrs were asked about
+        # this pass: after a restart the lookups come back 10 a pass, and a guard on `due`
+        # alone would mark a missing disk's rows 10 at a time
+        if max(overdue, len(due)) >= GONE_MASS:
+            self._once("l_gone_mass", "all", rows=max(overdue, len(due)))
+            log.error("%d rows have had no L for over %g days; this looks like a missing "
+                      "disk, not deletions: none is marked", max(overdue, len(due)),
+                      self.cfg.l_gone_days)
+            return
+        for row, since, _loc in due:
+            id = row["id"]
+            if id in self.promote_running or id in self.demote_running:
+                continue
+            arrs = self._arrs()  # the verdict is asked again now, not taken from an hour ago
+            try:
+                loc = arrs.locate(row)
+            except Exception as e:  # noqa: BLE001
+                log.warning("%s: not marked gone: an arr did not answer (%s)", id, type(e).__name__)
+                continue
+            self._gone_verdict[id] = loc  # the fresh answer stands until the next hourly lookup
+            if (loc is None or loc["paths"] or loc["has_file"] or loc["queued"]
+                    or self._find_disk(row)):
+                continue
+            if not self.cfg.apply:
+                log.warning("dry run: would mark %s gone, no L for %.1f days", id,
+                            (now - since) / DAY)
+                continue
+            if self.state.update_if(db, id, "offloaded", state="failed", restore_note=GONE_NOTE):
+                self.state.log_event(db, id, "l_gone", {
+                    "since": since, "days": round((now - since) / DAY, 1),
+                    "reason": "no link for this id in the arr's path and the arr has no file "
+                              "or queue entry for the item"})
+                self._once("l_gone", id, days=round((now - since) / DAY, 1))
+                self._gone_clear(db, id)
+                log.warning("%s: its L is gone; no longer managed (stub and remote data kept)", id)
+
     def _reconcile(self, db, rows, now):
+        budget = [GONE_LOOKUPS_PER_PASS]
+        self._gone_due: list = []
+        self._gone_overdue = 0
         for row in rows:
             if row["state"] != "offloaded" or row["id"] in self.promote_running:
                 continue
             found = self._find_disk(row)
             if not found:  # L is gone from every disk: alert, never fail the row for it
-                self._once("l_missing", row["id"], lib_path=row.get("lib_path"))
+                if self._l_gone(db, row, now, budget):
+                    budget[0] -= 1
                 continue
+            self._gone_clear(db, row["id"])
             if len(found) > 1:
                 self._log_skip(row, found)
                 continue
@@ -1219,6 +1395,10 @@ class Runner:
                                     restore_note="L replaced"):
                 self.state.log_event(db, row["id"], "l_replaced", {"lib_path": row.get("lib_path")})
                 log.warning("%s: L replaced, no longer managed", row["id"])
+        self._gone_finish(db, now)
+        live = {r["id"] for r in rows if r["state"] == "offloaded"}
+        for id in [i for i in self._gone_load(db) if i not in live]:
+            self._gone_clear(db, id)  # the row moved on (promoted, failed, gone): no mark
 
     # ---- orphan stub cleanup
 
