@@ -885,7 +885,7 @@ def test_load_deps_passes_path_map_and_no_stub_root(tmp_path, monkeypatch):
 def test_register_unhealthy_results_block_demotes_and_alert(tmp_path, monkeypatch):
     def r(**kw):
         return {"listed": 100, "missing_local": 0, "ambiguous": 0, "errors": 0, **kw}
-    cases = [(r(errors=1), True), (r(missing_local=6), True),
+    cases = [(r(missing_local=6), True),
              (r(missing_local=3, ambiguous=3), True), (r(missing_local=5), False),
              (r(), False), ({"new": 2}, True), ({}, True), (r(listed=0), True),
              ({"missing_local": 1}, True), (None, True), (r(errors=[1]), True),
@@ -949,6 +949,70 @@ def test_register_failure_skips_the_nights_demotes(tmp_path, monkeypatch, caplog
         w.run()
     assert w.ops("demote") == [] and w.ops("qualify") == []
     assert any("register failed" in r.getMessage() for r in caplog.records)
+
+
+def _register_alerts(w):
+    if not os.path.exists(w.cfg.alerts):
+        return 0
+    return sum(1 for line in open(w.cfg.alerts) if json.loads(line)["kind"] == "register_failed")
+
+
+def test_register_an_arr_did_not_answer_is_tried_again(tmp_path, monkeypatch):
+    t0 = datetime(2026, 3, 11, 1, 30).timestamp()
+    w = World(tmp_path, monkeypatch, clock_t=t0)
+    results = [dict(GOOD_REGISTER, errors=2), dict(GOOD_REGISTER, errors=1), dict(GOOD_REGISTER)]
+    calls = []
+    w.runner.deps.register = lambda db, apply: calls.append(apply) or results[len(calls) - 1]
+    w.row("a", 1, w.movie(1), "whole")
+    w.run()
+    w.run()  # before the retry delay: no second try
+    assert len(calls) == 1 and _register_alerts(w) == 0
+    w.clock.t = t0 + runner.REGISTER_RETRY
+    w.run()
+    w.clock.t = t0 + 2 * runner.REGISTER_RETRY
+    w.run()
+    w.run()
+    assert len(calls) == 3 and _register_alerts(w) == 0
+    w.clock.t = datetime(2026, 3, 11, 3, 0).timestamp()
+    w.run()
+    assert len(calls) == 3 and w.ops("demote") == ["a"]
+
+
+def test_register_alerts_when_the_last_try_fails(tmp_path, monkeypatch):
+    t0 = datetime(2026, 3, 11, 1, 30).timestamp()
+    w = World(tmp_path, monkeypatch, clock_t=t0)
+    calls = []
+
+    def boom(db, apply):
+        calls.append(apply)
+        raise RuntimeError("arr down")
+    w.runner.deps.register = boom
+    w.row("a", 1, w.movie(1), "whole")
+    for i in range(runner.REGISTER_TRIES):
+        w.clock.t = t0 + i * runner.REGISTER_RETRY
+        w.run()
+        assert _register_alerts(w) == (1 if i == runner.REGISTER_TRIES - 1 else 0)
+    w.clock.t = t0 + runner.REGISTER_TRIES * runner.REGISTER_RETRY
+    w.run()
+    assert len(calls) == runner.REGISTER_TRIES and _register_alerts(w) == 1
+    w.clock.t = datetime(2026, 3, 11, 3, 0).timestamp()
+    w.run()
+    assert w.ops("demote") == []
+
+
+def test_register_missing_files_are_not_tried_again(tmp_path, monkeypatch):
+    t0 = datetime(2026, 3, 11, 1, 30).timestamp()
+    w = World(tmp_path, monkeypatch, clock_t=t0)
+    calls = []
+    w.runner.deps.register = lambda db, apply: calls.append(apply) or dict(GOOD_REGISTER, missing_local=50)
+    w.row("a", 1, w.movie(1), "whole")
+    w.run()
+    assert len(calls) == 1 and _register_alerts(w) == 1
+    w.clock.t = t0 + runner.REGISTER_RETRY
+    w.run()
+    w.clock.t = datetime(2026, 3, 11, 3, 0).timestamp()
+    w.run()
+    assert len(calls) == 1 and _register_alerts(w) == 1 and w.ops("demote") == []
 
 
 def test_register_dry_run_passes_apply_false(tmp_path, monkeypatch):
