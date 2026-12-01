@@ -1,0 +1,5 @@
+{"player_name": "e2e-headless", "http_port": "3000", "client_uuid": "e2e00000-0000-4000-8000-00000000e2e0",
+ "enable_gui": false, "enable_osc": false, "menu_mouse": false, "fullscreen": false,
+ "mpv_log_level": "warn", "always_transcode": false, "auto_transcode": true, "allow_http": true,
+ "shader_pack_enable": false, "sanitize_output": true, "enable_play_queue": true,
+ "skip_intro_prompt": false, "skip_intro_always": false, "enable_gui_unused": false}
