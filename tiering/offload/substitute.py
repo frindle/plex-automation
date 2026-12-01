@@ -446,13 +446,13 @@ def hash_build(db, nid, d: Deps, *, stop: threading.Event | None = None) -> bool
     list and the final manifest are written and it returns True: the row can be promoted like
     any other. On a zero run or a read fault the manifest stays pending (tierfs keeps checking
     for zero runs), the row keeps no `sha256` and an event `substitute_hash_failed` says why.
-    One build per id at a time: False when this process is already building it, None when
-    another process is (a by-hand switch beside the runner) or the row is not `offloaded` now
-    (retired by a later substitute, or failed by hand): nothing is read, and the caller may ask
-    again later."""
+    One build per id at a time: None when this process or another one (a by-hand switch beside
+    the runner) is already building it, or when the row is not `offloaded` now (retired by a
+    later substitute, or failed by hand): nothing is read, and the caller may ask again later.
+    False means the build ran and stopped (a zero run, a read fault, a stop request)."""
     with _hashing_mu:
         if nid in _hashing:
-            return False  # already being built in this process
+            return None  # already being built in this process: not a stopped build
         _hashing.add(nid)
     try:
         with ops._id_lock(db, f"{nid}.hash") as mine:
