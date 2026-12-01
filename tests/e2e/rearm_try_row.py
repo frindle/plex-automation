@@ -17,6 +17,9 @@ What it changes, only with REARM_APPLY=1, and how each is put back:
 Nothing else is written: no library file, no state DB row, no indexer budget file (searches use a
 private copy of the runner's budget state).
 
+The try row is the one pick.json names, or the row a live substitute put in its place (the chain of
+`restore_done` events is followed to its newest row).
+
 When it writes nothing: the try row is still offloaded or busy (it is still armed), it waits for its
 first demote and Plex shows no play of it, it is failed (put that right by hand first), no candidate
 passes, or the allowlist would grow. A whole try row that was played before its first demote is
@@ -118,6 +121,28 @@ def sample_ids(nzb):
     return list(dict.fromkeys(firsts + alls[::step])), len(alls), len(firsts)
 
 
+def newest_try(db, old):
+    """(the try entry as it is now, substitutes that took its place). A live substitute retires a
+    row (it stays as `failed`, its file renamed) and makes a new row for the same library file, so
+    the entry pick.json names is followed to the last row of that chain."""
+    cur, seen = dict(old), {old.get("id")}
+    while len(seen) < 20:
+        nid = ""
+        for (d,) in db.execute("SELECT detail FROM events WHERE id=? AND kind='restore_done' ORDER BY seq DESC", (cur.get("id"),)):
+            try:
+                nid = str((json.loads(d) or {}).get("substitute") or "")
+            except (ValueError, AttributeError):
+                nid = ""
+            if nid:
+                break
+        r = db.execute("SELECT id, lib_path FROM files WHERE id=?", (nid,)).fetchone() if nid and nid not in seen else None
+        if r is None:
+            break
+        seen.add(nid)
+        cur = {**cur, "id": r["id"], "lib_path": r["lib_path"]}
+    return cur, len(seen) - 1
+
+
 def old_try_verdict(db, old):
     """retire | keep:<why> | abort:<why> | wait:<why> for the try row pick.json names now. `wait` is a whole row
     that was never offloaded: the caller keeps it, unless Plex shows a play of it (then it is retired)."""
@@ -173,9 +198,12 @@ def main():
     db = sqlite3.connect(f"file:{cfg.db}?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
 
-    old = pick.get("try") if isinstance(pick.get("try"), dict) else None
+    named = pick.get("try") if isinstance(pick.get("try"), dict) else None
+    old, subs = newest_try(db, named) if named else (None, 0)
     retired = waiting = None
     if old:
+        if subs:
+            say("INFO", f"substitutes that took the try row's place: {subs}; the verdict is about the newest row")
         verdict = old_try_verdict(db, old)
         if verdict.startswith("keep:"):
             say("SKIP", f"old try row verdict: keep ({verdict[5:]}); nothing written")
@@ -236,12 +264,15 @@ def main():
         pass
     dead = pick.get("dead") if isinstance(pick.get("dead"), list) else []
     taken = {v.get("id") for v in pick.values() if isinstance(v, dict)} | {d.get("id") for d in dead if isinstance(d, dict)}
+    taken |= {old.get("id")} if old else set()
     lines = open(allow).read().splitlines()
     stamp = time.strftime("%Y%m%d-%H%M%S")
     have0 = {x.strip() for x in lines if x.strip() and not x.lstrip().startswith("#")}
     if retired:
-        gone = [x for x in lines if x.strip() == retired.get("lib_path")]
-        lines = [x for x in lines if x.strip() != retired.get("lib_path")] + [f"# e2e re-arm {stamp}: retired a consumed try row"]
+        # the path pick.json names and the newest row's (a substitute with another extension has another path)
+        out = {retired.get("lib_path"), named.get("lib_path")} - {None, ""}
+        gone = [x for x in lines if x.strip() in out]
+        lines = [x for x in lines if x.strip() not in out] + [f"# e2e re-arm {stamp}: retired a consumed try row"]
         say("INFO", f"old try row's path in the allowlist: {len(gone)} line(s), to be removed")
     have = {x.strip() for x in lines if x.strip() and not x.lstrip().startswith("#")}
 
@@ -424,6 +455,8 @@ def main():
         if not isinstance(pick.get("dead"), list):
             pick["dead"] = []
         pick["dead"].append({"id": retired.get("id"), "role": "try", "why": "consumed by an e2e scenario", "ts": now})
+        if named.get("id") != retired.get("id"):  # the row a substitute retired: never picked again either
+            pick["dead"].append({"id": named.get("id"), "role": "try", "why": "replaced by a substitute", "ts": now})
         detail(f"retired try row: id={retired.get('id')}")
     pick["try"] = new
     pick["ts_rearm"] = now

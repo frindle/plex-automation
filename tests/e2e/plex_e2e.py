@@ -11,13 +11,20 @@ it through GDM and then proxies remote-control commands to it, exactly as it doe
 Output: lines `PASS|FAIL|SKIP|INFO <scenario> <text>` carry counts and states only. Lines that
 start with `DETAIL ` hold ids and are sent to syslog by the job, never to the runner log.
 
-Scenarios: up, AB (A + B), I, stop, C, D, E, F, G, H, state, and the other ways Plex and the arrs use a
+Scenarios: up, AB (A + B), I, stop, C, state; the live substitute (the release cannot be fetched, the
+next best copy takes its place and the viewer does not notice): D (the play waits), G (nothing
+qualifies), E (the planned alternative), F (a live search), H (a paused player), N (the new row is a
+normal row), fail and unfail (steps for a job); and the other ways Plex and the arrs use a
 file: T (server transcode), S (seek past the head and back), Z (long pause, resume), M (two streams at
 once), P (Plex's own analysis and scan), R (arr refresh and rescan), K (audio and subtitle tracks),
 W (demotes hold while a watched file is fetched), audit (nothing left dangling).
 Environment: PLEX_URL, PLEX_TOKEN (container), TIERING_DB, TIERFS_EVENTS, TIERING_ALERTS (container);
 E2E_SERVER_URL (the server address the PLAYER can reach), E2E_PLAYER_ID, E2E_SUBSTITUTE=1 (the
-substitute PR is deployed; D to H skip without it), E2E_WAIT_S (longest wait for bytes that are not
+substitute PR is deployed; D to H and N skip without it), E2E_SWAP_BUDGET_S (longest time a switch may
+take before the picture moves again, default 900: the wait tierfs gives a read), E2E_GAP_S (longest
+time the server may list no session during a switch, default 45), E2E_SUB_MAX (substitutes allowed in
+20 hours, default 3), E2E_D_WATCH_S (how long D watches the waiting play, default 150), E2E_N_WAIT_S
+(how long N waits for the hash build and the promote, default 2400), E2E_WAIT_S (longest wait for bytes that are not
 local, default 600), E2E_PAUSE_S (pause length in Z, default 960), E2E_SECOND_MB (bytes the second
 stream reads in M, default 64), E2E_SECOND_ROLE (a pick.json role whose row M may read as a second file),
 E2E_WINDOW_S (how long W samples the runner, default 120), E2E_ATTACH_S (how long W waits for another
@@ -30,6 +37,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -124,7 +132,8 @@ def dbro():
     return db
 
 
-def try_id():
+def picked_id():
+    """The id pick.json names as the try row."""
     try:
         return (json.load(open("/state/sync-test/pick.json")).get("try") or {}).get("id", "")
     except (OSError, ValueError):
@@ -134,6 +143,59 @@ def try_id():
 def row_of(id):
     r = dbro().execute("select * from files where id=?", (id,)).fetchone()
     return dict(r) if r else None
+
+
+def _substitute_of(id):
+    """The id of the row a substitute put in the place of `id`, or ""."""
+    for (d,) in dbro().execute("select detail from events where id=? and kind='restore_done' order by seq desc", (id,)):
+        try:
+            nid = str((json.loads(d) or {}).get("substitute") or "")
+        except (ValueError, AttributeError):
+            nid = ""
+        if nid:
+            return nid
+    return ""
+
+
+def try_chain():
+    """The try row's ids, oldest first: the one pick.json names, then each row a substitute put
+    in its place (a substitute retires the row and makes a new one for the same library file)."""
+    out = [picked_id()]
+    while out[-1] and len(out) < 20:
+        nid = _substitute_of(out[-1])
+        if not nid or nid in out or not row_of(nid):
+            break
+        out.append(nid)
+    return out
+
+
+def try_id():
+    """The try row as it is now: the last row of the chain."""
+    return try_chain()[-1]
+
+
+def events_of(id, since_ts):
+    """[(kind, detail)] of the row's events since `since_ts`, oldest first."""
+    out = []
+    for k, d in dbro().execute("select kind, detail from events where id=? and ts>=? order by seq", (id, since_ts)):
+        try:
+            j = json.loads(d) if d else {}
+        except ValueError:
+            j = {}
+        out.append((k, j if isinstance(j, dict) else {}))
+    return out
+
+
+def manifest_of(id):
+    """The row's tierfs manifest, or None."""
+    d = os.environ.get("TIERFS_MANIFESTS", "")
+    if not d or not id:
+        return None
+    try:
+        with open(os.path.join(d, f"{id}.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def event_kinds(id, since_ts):
@@ -164,9 +226,10 @@ def events_size():
     return os.path.getsize(p) if p and os.path.exists(p) else 0
 
 
-def alert_kinds_since(ts):
+def alerts_since(ts):
+    """The lines the runner wrote to the owner's alerts file since `ts` (each has kind and id)."""
     p = os.environ.get("TIERING_ALERTS", "")
-    out = {}
+    out = []
     if not p or not os.path.exists(p):
         return out
     with open(p, "rb") as f:
@@ -175,11 +238,18 @@ def alert_kinds_since(ts):
             try:
                 j = json.loads(ln)
                 t = float(j.get("ts") or 0)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, AttributeError):
                 continue
             if t >= ts:
-                k = str(j.get("kind") or j.get("type") or "?")[:30]
-                out[k] = out.get(k, 0) + 1
+                out.append(j)
+    return out
+
+
+def alert_kinds_since(ts):
+    out = {}
+    for j in alerts_since(ts):
+        k = str(j.get("kind") or j.get("type") or "?")[:30]
+        out[k] = out.get(k, 0) + 1
     return out
 
 
@@ -344,6 +414,11 @@ def sc_state():
     say("INFO", "state", f"try row state={row['state']} size_gb={round((row['size'] or 0) / 1e9, 1)} "
         f"nzb_path={'yes' if row.get('nzb_path') else 'no'} nzb_path2={'yes' if row.get('nzb_path2') else 'no'} "
         f"twin={'yes' if row.get('twin_nzb_path') else 'no'} rating_key={'yes' if row.get('rating_key') else 'no'}")
+    man = manifest_of(id)
+    say("INFO", "state", f"substitutes that took the try row's place so far: {len(try_chain()) - 1}; "
+        f"note={'by hand' if row.get('restore_note') == HAND_NOTE else ('yes' if row.get('restore_note') else 'none')} "
+        f"sha256={'yes' if row.get('sha256') else 'no'} "
+        f"manifest={'none' if man is None else ('waits for the hash build' if man.get('pending') else 'final')}")
     plex = Plex()
     say("INFO", "state", f"player listed: {'yes' if player_client(plex) else 'no'}; "
         f"sessions on the server: {len(plex.mc('/status/sessions').get('Metadata') or [])}")
@@ -501,9 +576,24 @@ def sc_c():
     say("INFO", "C", f"alerts during the run: {alert_kinds_since(t0) or 'none'}")
 
 
-# ---- scenarios that need the substitute PR --------------------------------------------------
+# ---- the live substitute: D, G, E, F, H, N -----------------------------------------------------
+#
+# What they prove: when the release behind an offloaded file cannot be fetched, the next best copy
+# takes its place and the viewer does not notice. Each one makes the release unobtainable the way
+# the owner does it (`--mark-failed`: the row is failed, so nothing fetches it), plays the row on
+# the real player and then runs the by-hand `--switch-live`, which is the automatic switch's own
+# code path. The checks are numbered as in the README: 1 the play goes on, 2 Plex keeps the item,
+# 3 the arr keeps its file and grabs nothing, 4 the pick is the same cut, 5 the new row is a
+# normal row, 6 only the owner is told, 7 with no candidate nothing changes.
+# What they change: the try row only. A swap retires the row and puts a new one (a new id, the
+# same library path) in its place: that is the product's result and is not undone. A scenario in
+# which no swap happens puts the row back with `--mark-failed --undo`, after stopping the play.
 
-def _sub_common(scn, need_alt):
+HAND_NOTE = "marked failed by hand"
+SWAP_NOTE = "restored from the restore path"
+
+
+def _sub_common(scn, mode):
     if os.environ.get("E2E_SUBSTITUTE") != "1":
         say("SKIP", scn, "waits for the substitute PR (set E2E_SUBSTITUTE=1 once it is deployed)")
         return None
@@ -511,12 +601,23 @@ def _sub_common(scn, need_alt):
     if not s:
         return None
     plex, id, row = s
-    if row["state"] != "offloaded":
-        say("SKIP", scn, f"the try row is {row['state']}, not offloaded (re-arm a try row first)")
+    held = row["state"] == "failed" and row.get("restore_note") == HAND_NOTE
+    if row["state"] != "offloaded" and not held:
+        say("SKIP", scn, f"the try row is {row['state']}, not offloaded (offload or re-arm a try row first)")
         return None
-    if need_alt and not row.get("nzb_path2"):
-        say("SKIP", scn, "the try row has no planned alternative (nzb_path2)")
+    if mode == "E" and not row.get("nzb_path2"):
+        say("SKIP", scn, "the try row has no planned alternative (nzb_path2); F covers the live search")
         return None
+    if mode == "F" and row.get("nzb_path2"):
+        say("SKIP", scn, "the try row has a planned alternative, so no live search would run: run E first (the row it leaves has none)")
+        return None
+    if mode in ("E", "F", "H"):
+        n = dbro().execute("select count(*) from events where kind='substituted' and ts>=?",
+                           (time.time() - 20 * 3600,)).fetchone()[0]
+        cap = _int(os.environ.get("E2E_SUB_MAX"), 3)
+        if n >= cap:
+            say("SKIP", scn, f"{n} substitutes in the last 20 hours: the cap of {cap} is reached")
+            return None
     return plex, id, row
 
 
@@ -530,129 +631,461 @@ def _play_near_head_end(plex, row):
     return st, ses, off
 
 
-def _switch_and_check(scn, plex, id, row, ses, expect_switch=True, extra_env=None):
-    before = row_of(id)
-    t0 = time.time()
-    sizes0 = ses["sizes"]
-    rc, out = runner_cmd(["--switch-live", id], extra_env)
-    detail(f"{scn}: switch-live exit {rc}: {out[-800:]}")
-    s2 = None
-    end = time.time() + 120
-    while time.time() < end:
-        s2 = my_session(plex)
-        if s2 and s2["sizes"] != sizes0:
-            break
+def _stop_and_wait(plex, timeout=40):
+    """Stop the play and wait until the server lists no session of the player."""
+    player_cmd(plex, "/player/playback/stop", {"type": "video"})
+    end = time.time() + timeout
+    while time.time() < end and my_session(plex):
         time.sleep(3)
-    after = row_of(id)
-    if expect_switch:
-        check(scn, s2 is not None and s2["sizes"] != sizes0, "the session shows the new part (size changed)")
-        if s2 and s2["sizes"] != sizes0:
-            a, b, adv = advancing(plex, row["rating_key"])
-            check(scn, adv, f"viewOffset keeps advancing on the substitute ({a['vo'] // 1000}s -> {b['vo'] // 1000}s)")
-        sib = [f for f in os.listdir(os.path.dirname(row["lib_path"]))] if os.path.isdir(os.path.dirname(row["lib_path"] or "")) else None
-        if sib is not None:
-            big = [f for f in sib if os.path.getsize(os.path.join(os.path.dirname(row["lib_path"]), f)) > _int(row["size"]) // 2
-                   and os.path.join(os.path.dirname(row["lib_path"]), f) != row["lib_path"]]
-            check(scn, not big, f"no full local copy was written beside the library file ({len(big)} large extra files)")
-        changed = [k for k in ("nzb_path", "remote_path", "size", "release_name") if before.get(k) != after.get(k)]
-        check(scn, bool(changed), f"the row carries the new release (fields changed: {changed})")
-    else:
-        check(scn, s2 is not None and s2["sizes"] == sizes0, "the player was left alone (same part)")
-        al = alert_kinds_since(t0)
-        check(scn, bool(al), f"an alert was raised: {al or 'none'}")
-        check(scn, not [k for k in event_kinds(id, t0) if k.startswith("restore_done")], "no release was substituted")
+    time.sleep(5)  # the server closes the file a moment after the session ends
+    return my_session(plex) is None
 
 
-def _scn_sub(scn, mode):
-    s = _sub_common(scn, need_alt=(mode in ("E", "H")))
+def _mark_failed(scn, id):
+    row = row_of(id)
+    if row["state"] == "failed":
+        say("INFO", scn, "the row was already failed by hand when the scenario began")
+        return True
+    rc, out = runner_cmd(["--mark-failed", id])
+    detail(f"{scn}: mark-failed exit {rc}: {out[-300:]}")
+    return check(scn, rc == 0 and row_of(id)["state"] == "failed",
+                 "the release is made unobtainable: the row is failed by hand (--mark-failed), so nothing fetches it")
+
+
+def _put_back(scn, plex, id):
+    """After a scenario in which no substitute took the row's place: stop the play first (a reader
+    that still waits would make the runner fetch the whole file), then undo the mark."""
+    cur = row_of(id)
+    if not cur or cur["state"] != "failed" or cur.get("restore_note") != HAND_NOTE:
+        return
+    gone = _stop_and_wait(plex)
+    rc, _ = runner_cmd(["--mark-failed", id, "--undo"])
+    say("INFO", scn, f"put back: play stopped ({'no session left' if gone else 'a session is still listed'}), "
+        f"--mark-failed --undo exit {rc}, row state {row_of(id)['state']}")
+
+
+def _plex_facts(plex, rk):
+    """What Plex holds for the item, from its own analysis of the file."""
+    md = _meta(plex, rk, checkFiles=1)
+    medias = md.get("Media") or []
+    parts = [p for m in medias for p in m.get("Part") or []]
+    audio = [s for p in parts for s in p.get("Stream") or [] if _int(s.get("streamType")) == 2]
+    m0 = medias[0] if medias else {}
+    return {"found": bool(md), "medias": len(medias), "parts": len(parts), "sizes": [_int(p.get("size")) for p in parts],
+            "missing": sum(1 for p in parts if p.get("exists") in (False, 0, "0") or p.get("accessible") in (False, 0, "0")),
+            "duration": _int(m0.get("duration")), "height": _int(m0.get("height")),
+            "audio": str((audio[0].get("languageCode") or audio[0].get("languageTag") or "") if audio else ""),
+            "views": _int(md.get("viewCount")), "guid": md.get("guid") or "", "section": md.get("librarySectionID"),
+            "title": md.get("title") or "", "year": md.get("year")}
+
+
+def _same_items(plex, facts):
+    """How many library items Plex holds for this title: 1 unless a scan made a duplicate."""
+    if facts.get("section") is None:
+        return -1
+    q = {"guid": facts["guid"]} if facts.get("guid") else {"title": facts["title"], "year": facts.get("year") or ""}
+    return len(plex.mc(f"/library/sections/{facts['section']}/all", dict(q, type=1)).get("Metadata") or [])
+
+
+def _arr_of(row):
+    """(client, movie id) of the Radarr movie that holds the row's library file, or None."""
+    mods = _offload_mods()
+    if not mods:
+        return None
+    paths, register, redownload = mods
+    e = os.environ
+    try:
+        radarrs, sonarrs = register.clients_from_env()
+        arrs = redownload.Arrs(radarrs, sonarrs, paths.parse_path_map(e.get("TIERING_ARR_PATH_MAP")),
+                               paths.parse_path_map(e.get("TIERING_PATH_MAP")))
+        hit = arrs.find(row["lib_path"])
+    except Exception:
+        return None
+    if not hit or hit.get("kind") != "radarr":
+        return None
+    return arrs.radarrs[hit["client"]], hit["ids"][0]
+
+
+def _arr_facts(c, mid):
+    """The arr's file record for the movie, what it has queued and how often it grabbed."""
+    try:
+        m = c.get(f"/api/v3/movie/{mid}") or {}
+        f = m.get("movieFile") or {}
+        q = c.get("/api/v3/queue/details", movieId=mid) or []
+        h = c.get("/api/v3/history/movie", movieId=mid, eventType=1) or []
+    except Exception as ex:
+        return {"error": type(ex).__name__}
+    return {"has": bool(m.get("hasFile")), "path": f.get("path") or "", "size": _int(f.get("size")),
+            "cutoff_unmet": bool(f.get("qualityCutoffNotMet")), "queued": len(q) if isinstance(q, list) else -1,
+            "grabbed": len(h) if isinstance(h, list) else -1}
+
+
+def _switch_watch(plex, id, extra_env, budget):
+    """Run `--switch-live <id>` and sample the player's session every 3 s while it runs.
+    (exit code or None when it was killed at the budget, output, [(seconds, session or None)])."""
+    env = dict(os.environ)
+    env.update(extra_env or {})
+    t0, samples = time.time(), []
+    with tempfile.TemporaryFile(mode="w+") as log:
+        p = subprocess.Popen([sys.executable, "-m", "offload.runner", "--switch-live", id], stdout=log,
+                             stderr=subprocess.STDOUT, env=env, cwd="/app" if os.path.isdir("/app") else None)
+        while p.poll() is None and time.time() - t0 < budget:
+            samples.append((time.time() - t0, my_session(plex)))
+            time.sleep(3)
+        rc = p.poll()
+        if rc is None:
+            p.kill()
+            p.wait()
+        log.seek(0)
+        return rc, log.read(), samples
+
+
+def _longest_gap(samples):
+    """The longest time (s) the server listed no session of the player."""
+    worst, start, last = 0.0, None, 0.0
+    for t, s in samples:
+        if s is None and start is None:
+            start = last
+        if s is not None and start is not None:
+            worst, start = max(worst, t - start), None
+        last = t
+    return max(worst, last - start) if start is not None else worst
+
+
+def _reasons(why):
+    return ", ".join(f"{n}x {k[:60]}" for k, n in sorted((why or {}).items())) or "none"
+
+
+def _swap(scn, mode):
+    s = _sub_common(scn, mode)
     if not s:
         return
     plex, id, row = s
-    st, ses, off = _play_near_head_end(plex, row)
-    if not check(scn, ses is not None, f"playing near the end of the head (playMedia HTTP {st})"):
+    rk, mods = str(row["rating_key"]), _offload_mods()
+    budget = _int(os.environ.get("E2E_SWAP_BUDGET_S"), 900)
+    gap_ok = _int(os.environ.get("E2E_GAP_S"), 45)
+    arr = _arr_of(row)
+    p0, a0 = _plex_facts(plex, rk), (_arr_facts(*arr) if arr else None)
+    dup0 = _same_items(plex, p0)
+    man0 = manifest_of(id)
+    if not _mark_failed(scn, id):
         return
-    saved = row.get("nzb_path2")
-    rc, out = runner_cmd(["--mark-failed", id])
-    check(scn, rc == 0, "row marked failed by hand (the state a bad chunk leaves)")
+    marked = row_of(id)
     try:
+        st, ses, off = _play_near_head_end(plex, row)
+        if not check(scn, ses is not None, f"playing near the end of the local head (playMedia HTTP {st}, offset {off // 1000}s)"):
+            return
         if mode == "H":
-            check(scn, player_cmd(plex, "/player/playback/pause") == 200, "player paused through the proxy")
-            time.sleep(4)
-            ses = my_session(plex)
+            check(scn, player_cmd(plex, "/player/playback/pause", {"type": "video"}) == 200, "player paused through the proxy")
+            ses = wait_session(plex, rk, 30, want_state="paused") or my_session(plex)
+            say("INFO", scn, f"player state before the switch: {(ses or {}).get('state') or 'no session'}")
+            if not ses:
+                say("FAIL", scn, "the session was lost on the pause")
+                return
         extra = None
         if mode == "G":
-            extra = {"NEWZNAB_INDEXERS": "http://127.0.0.1:9/|none"}  # no indexer answers: no unplanned release
-        if mode in ("F", "G"):
-            db = sqlite3.connect(os.environ.get("TIERING_DB", "/state/tiering.db"))
-            db.execute("update files set nzb_path2=? where id=?", ("/nonexistent/e2e-dead.nzb.gz" if mode == "F" else "", id))
-            db.commit()
-            db.close()
-        _switch_and_check(scn, plex, id, row, ses, expect_switch=(mode != "G"), extra_env=extra)
+            # the one made-up condition: no release may count as the same cut, so every real
+            # candidate of the real search is dropped and nothing qualifies
+            extra = {"SUBSTITUTE_RUNTIME_TOL_S": "-1", "SUBSTITUTE_RUNTIME_TOL_FRAC": "-1"}
+        t0, vo0, sizes0 = time.time(), ses["vo"], ses["sizes"]
+        rc, out, samples = _switch_watch(plex, id, extra, budget)
+        detail(f"{scn}: switch-live exit {rc}: {out[-900:]}")
+        states = {}
+        for _, x in samples:
+            k = (x or {}).get("state") or "none"
+            states[k] = states.get(k, 0) + 1
+        say("INFO", scn, f"--switch-live ran {int(time.time() - t0)} s, exit {rc}; player states seen meanwhile: {states}")
+        if mode == "G":
+            _no_candidate_checks(scn, plex, id, row, marked, t0, rc, sizes0, p0, a0, arr, man0, mods)
+        else:
+            _swapped_checks(scn, mode, plex, id, row, t0, rc, vo0, sizes0, samples, p0, a0, dup0, arr, mods, budget, gap_ok)
     finally:
-        if mode in ("F", "G") and saved is not None and row_of(id).get("nzb_path2") in ("", "/nonexistent/e2e-dead.nzb.gz"):
-            db = sqlite3.connect(os.environ.get("TIERING_DB", "/state/tiering.db"))
-            db.execute("update files set nzb_path2=? where id=? and nzb_path2 in ('', '/nonexistent/e2e-dead.nzb.gz')", (saved, id))
-            db.commit()
-            db.close()
-        if row_of(id)["state"] == "failed":
-            runner_cmd(["--mark-failed", id, "--undo"])
+        _put_back(scn, plex, id)
+        if mode == "G":
+            # the search G made found nothing by design: its "searched recently" mark would stop the next scenario
+            try:
+                db = sqlite3.connect(os.environ.get("TIERING_DB", "/state/tiering.db"), timeout=30)
+                n = db.execute("delete from kv where key=?", (f"substitute_search:{id}",)).rowcount
+                db.commit()
+                db.close()
+                say("INFO", scn, f"put back: the row's search cooldown mark removed ({n})")
+            except sqlite3.Error as ex:
+                say("INFO", scn, f"the search cooldown mark could not be removed ({type(ex).__name__})")
+
+
+def _swapped_checks(scn, mode, plex, id, row, t0, rc, vo0, sizes0, samples, p0, a0, dup0, arr, mods, budget, gap_ok):
+    rk = str(row["rating_key"])
+    new_id = _substitute_of(id)
+    new = row_of(new_id) if new_id else None
+    if not check(scn, rc == 0 and new is not None, "the switch ended well and a new row took the try row's place"):
+        ev = [d for k, d in events_of(id, t0) if k in ("substitute_failed", "auto_switch")]
+        say("INFO", scn, f"why not: {[str(d.get('detail') or d.get('reason') or '')[:120] for d in ev][-2:]}; "
+            f"dropped candidates: {_reasons((ev[0] if ev else {}).get('why'))}")
+        return
+    detail(f"{scn}: try row {id} -> {new_id}")
+    # 1: the play goes on
+    s2, end = my_session(plex), time.time() + 60
+    while time.time() < end and not (s2 and s2["rk"] == rk and s2["sizes"] != sizes0):
+        time.sleep(3)
+        s2 = my_session(plex)
+        samples.append((time.time() - t0, s2))
+    on_new = bool(s2 and s2["rk"] == rk and _int(new["size"]) in s2["sizes"])
+    check(scn, on_new, "1: the session shows the new file (same item, the part has the new size)")
+    wait = wait_advancing(plex, rk, 120) if on_new and mode != "H" else None
+    first = int(time.time() - t0)
+    gap = _longest_gap(samples)
+    if mode == "H":
+        s3 = my_session(plex)
+        check(scn, s3 is not None and s3["rk"] == rk, f"1: the paused player holds the new file (state {(s3 or {}).get('state') or 'no session'})")
+    else:
+        check(scn, wait is not None, f"1: the picture moves on the new file {first} s after the switch began")
+    check(scn, first <= budget, f"1: that is inside the wait a player gets before a read fails ({first} s of {budget} s)")
+    check(scn, gap <= gap_ok, f"1: the server never lost the session for long (longest gap {int(gap)} s, allowed {gap_ok} s)")
+    ev = [d for k, d in events_of(id, t0) if k == "auto_switch"]
+    say("INFO", scn, f"1: the switch itself took {(ev[-1] if ev else {}).get('took_s', '?')} s by its own event; outcome {(ev[-1] if ev else {}).get('outcome')}")
+    # 2: Plex keeps the item
+    s3 = my_session(plex)
+    vo, slack = (s3 or {}).get("vo", -1), 120_000 + int((time.time() - t0) * 1000)
+    check(scn, s3 is not None and vo0 - 120_000 <= vo <= vo0 + slack, f"2: the play position was kept ({vo0 // 1000}s before, {vo // 1000}s now)")
+    p1, end = _plex_facts(plex, rk), time.time() + 120
+    while time.time() < end and p1["sizes"] != [_int(new["size"])]:
+        time.sleep(10)
+        p1 = _plex_facts(plex, rk)
+    check(scn, p1["found"] and p1["medias"] == 1 and p1["parts"] == 1 and p1["sizes"] == [_int(new["size"])],
+          f"2: the same rating key holds one file, the new one ({p1['medias']} media, {p1['parts']} parts)")
+    check(scn, p1["missing"] == 0, f"2: Plex reports no missing or unreadable file ({p1['missing']})")
+    check(scn, p1["views"] == p0["views"] and p1["guid"] == p0["guid"], f"2: the watched count and the match are unchanged (views {p0['views']} -> {p1['views']})")
+    dup1 = _same_items(plex, p1)
+    check(scn, dup1 == dup0 and dup1 <= 1, f"2: no second item for the title ({dup0} before, {dup1} now)")
+    # 4: the pick, by the substitute's own record and by Plex's analysis of the new file
+    pk = next((d for k, d in events_of(id, t0) if k == "substitute_pick"), None)
+    if not check(scn, pk is not None, "4: the pick was recorded (substitute_pick)"):
+        pk = {}
+    run, aud, hgt = pk.get("run_s") or [None, None], pk.get("audio") or [None, None], pk.get("height") or [None, None]
+    detail(f"{scn}: picked {str(pk.get('title'))[:120]} from {pk.get('source')}; dropped: {[(str(r.get('title'))[:80], r.get('why')) for r in pk.get('rejected') or []]}")
+    same_run = bool(run[0] and run[1]) and abs(run[0] - run[1]) <= max(20.0, run[0] * 0.005)
+    check(scn, same_run, f"4: the same cut by the first bytes of both files (run time {run[0]} s and {run[1]} s)")
+    check(scn, bool(aud[0]) and aud[0] == aud[1], f"4: the same language on the first sound track ({aud[0]} and {aud[1]})")
+    say("INFO", scn, f"4: source {pk.get('source')}; picture height {hgt[0]} -> {hgt[1]}; dropped before it: {_reasons(pk.get('why'))}")
+    d0, d1 = p0["duration"] / 1000.0, p1["duration"] / 1000.0
+    check(scn, d0 > 0 and d1 > 0 and abs(d0 - d1) <= max(20.0, d0 * 0.005), f"4: Plex's own analysis agrees on the run time ({int(d0)} s -> {int(d1)} s)")
+    check(scn, p0["audio"] == p1["audio"], f"4: Plex lists the same first sound language ({p0['audio'] or '?'} -> {p1['audio'] or '?'})")
+    say("INFO", scn, f"4: Plex's picture height {p0['height']} -> {p1['height']} ({'equal or better' if p1['height'] >= p0['height'] else 'lower'})")
+    # 5: the new row is a normal offloaded row (its hash is the runner's work: scenario N)
+    old = row_of(id)
+    man = manifest_of(new_id) or {}
+    stub = new.get("stub_path") or ""
+    local = os.stat(stub).st_blocks * 512 if os.path.exists(stub) else -1
+    check(scn, new["state"] == "offloaded" and bool(new.get("nzb_path")) and new.get("nzb_path") != row.get("nzb_path"),
+          f"5: the new row is offloaded on another release (state {new['state']})")
+    check(scn, 0 <= local < _int(new["size"]) // 2, f"5: no full local copy was made ({local * 100 // max(_int(new['size']), 1)}% of the file is on local disk)")
+    check(scn, bool(man) and (man.get("pending") is True or bool(new.get("sha256"))),
+          f"5: its manifest is {'waiting for the hash build' if man.get('pending') else 'final'} (sha256 on the row: {'yes' if new.get('sha256') else 'not yet'})")
+    if mods:
+        link = _link_state(new, mods)
+        check(scn, link == "ours", f"5: the library path is the new row's link ({link}); name {'kept' if new.get('lib_path') == row.get('lib_path') else 'changed (another extension)'}")
+    check(scn, old["state"] == "failed" and old.get("restore_note") == SWAP_NOTE and os.path.basename(old.get("lib_path") or "").startswith(".dead-"),
+          "5: the old row is retired (failed, restore note, no library path)")
+    # 3: the arr keeps its file and grabs nothing
+    if not arr or not a0 or a0.get("error"):
+        say("SKIP", scn, "3: no Radarr movie holds the try row's file, or the arr did not answer")
+    else:
+        a1, end = _arr_facts(*arr), time.time() + 150
+        while time.time() < end and not (a1.get("has") and a1.get("size") == _int(new["size"])):
+            time.sleep(10)
+            a1 = _arr_facts(*arr)
+        check(scn, a1.get("has") and a1.get("size") == _int(new["size"]), "3: after its rescan the arr holds a file of the new size")
+        check(scn, os.path.dirname(a1.get("path") or "") == os.path.dirname(a0["path"]), f"3: in the same folder (file name {'kept' if a1.get('path') == a0['path'] else 'changed'})")
+        check(scn, a1.get("queued") == 0 and a1.get("grabbed") == a0["grabbed"], f"3: the arr queued nothing and grabbed nothing (queue {a1.get('queued')}, grabs {a0['grabbed']} -> {a1.get('grabbed')})")
+        check(scn, not a1.get("cutoff_unmet") or a0["cutoff_unmet"], f"3: the new file does not make the arr want an upgrade (cutoff unmet {a0['cutoff_unmet']} -> {a1.get('cutoff_unmet')})")
+    # 6: only the owner is told
+    al = alerts_since(t0)
+    mine = [a for a in al if a.get("id") in (id, new_id)]
+    kinds = sorted({str(a.get("kind")) for a in mine})
+    check(scn, any(a.get("kind") == "auto_switch" and a.get("id") == id for a in mine), f"6: the owner's alert file has the switch (kinds for this row: {kinds})")
+    check(scn, kinds == ["auto_switch"], f"6: and nothing else about it ({len(al)} alert lines in all since the start)")
+
+
+def _no_candidate_checks(scn, plex, id, row, marked, t0, rc, sizes0, p0, a0, arr, man0, mods):
+    # 7: nothing qualifies: the owner is told, and nothing is changed
+    check(scn, rc == 1, f"7: --switch-live says it did not switch (exit {rc})")
+    fl = next((d for k, d in events_of(id, t0) if k == "substitute_failed"), None)
+    if check(scn, fl is not None, "7: the refusal was recorded (substitute_failed)"):
+        detail(f"{scn}: dropped: {[(str(r.get('title'))[:80], r.get('why')) for r in fl.get('rejected') or []]}")
+        n = sum((fl.get("why") or {}).values())
+        if n:
+            say("PASS", scn, f"4: every candidate was dropped with its reason ({n} dropped: {_reasons(fl.get('why'))})")
+        else:
+            say("SKIP", scn, "4: the search offered no candidate at all, so there was no reason to record")
+    mine = [a for a in alerts_since(t0) if a.get("id") == id]
+    check(scn, any(a.get("kind") == "auto_switch_no_restore_path" for a in mine), f"7: the owner's alert file says so (kinds for this row: {sorted({str(a.get('kind')) for a in mine})})")
+    now = row_of(id)
+    diff = [k for k in now if k != "updated_ts" and now.get(k) != marked.get(k)]
+    check(scn, not diff and not _substitute_of(id), f"7: the row is as it was (fields changed: {diff or 'none'})")
+    check(scn, manifest_of(id) == man0 and os.path.exists(row.get("stub_path") or ""), "7: its manifest and stub are untouched")
+    if mods:
+        back = dict(now, state="offloaded")
+        check(scn, _link_state(back, mods) == "ours", "7: the library path is still the row's own link")
+    s2 = my_session(plex)
+    check(scn, s2 is not None and s2["sizes"] == sizes0, f"7: the player was left on its file, waiting (state {(s2 or {}).get('state') or 'no session'})")
+    p1 = _plex_facts(plex, str(row["rating_key"]))
+    check(scn, p1["sizes"] == p0["sizes"] and p1["medias"] == p0["medias"], "7: Plex holds the same file as before")
+    if arr and a0 and not a0.get("error"):
+        a1 = _arr_facts(*arr)
+        check(scn, {k: a1.get(k) for k in ("has", "path", "size", "queued", "grabbed")} == {k: a0.get(k) for k in ("has", "path", "size", "queued", "grabbed")},
+              "7: the arr holds the same file record and grabbed nothing")
 
 
 def sc_d():
-    """D: a bad chunk ahead of the play position. The player gets EIO or a stall, never bad bytes; the trigger fires."""
-    s = _sub_common("D", need_alt=False)
+    """D: the release cannot be fetched and nothing has taken its place yet. A play that runs past
+    the local head waits: it gets no zero-filled bytes and its session does not end.
+    Changes: the try row is failed by hand for the length of D, and a play starts. Put back: the
+    play is stopped, then `--mark-failed --undo`."""
+    s = _sub_common("D", "D")
     if not s:
         return
     plex, id, row = s
-    st, ses, off = _play_near_head_end(plex, row)
-    if not check("D", ses is not None, f"playing near the end of the head (playMedia HTTP {st})"):
+    rk = str(row["rating_key"])
+    if not _mark_failed("D", id):
         return
-    t0 = time.time()
-    runner_cmd(["--mark-failed", id])
+    t0, ev0 = time.time(), events_size()
     try:
+        st, ses, off = _play_near_head_end(plex, row)
+        if not check("D", ses is not None, f"playing near the end of the local head (playMedia HTTP {st}, offset {off // 1000}s)"):
+            return
         head = _int(row["head_len"])
+        part = _part(_meta(plex, rk))
         u = urllib.parse.urlparse(plex.base)
-        md = (plex.mc(f"/library/metadata/{row['rating_key']}").get("Metadata") or [{}])[0]
-        part = next(p for m in md.get("Media") or [] for p in m.get("Part") or [])
         conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=25)
-        got = b""
+        got, status = b"", 0
         try:
-            conn.request("GET", part["key"], headers={"X-Plex-Token": plex.token, "Range": f"bytes={head}-{head + (1 << 20) - 1}"})
+            conn.request("GET", part["key"], headers={"X-Plex-Token": plex.token, "Range": f"bytes={head}-{head + MIB - 1}"})
             r = conn.getresponse()
-            got = r.read(1 << 20) if r.status in (200, 206) else b""
             status = r.status
+            got = r.read(MIB) if r.status in (200, 206) else b""
         except (OSError, http.client.HTTPException):
-            status = 0
-        bad = bool(got) and not any(got)
-        check("D", not bad and not (got and not any(got)), f"a read at the first middle byte returned no zero-filled data (HTTP {status}, {len(got)} bytes)")
-        p = os.environ.get("TIERFS_EVENTS", "")
-        if p:
-            with open(p, "a") as f:
-                f.write(json.dumps({"ts": time.time(), "id": id, "ev": "bad_chunk", "offset": head}) + "\n")
-        time.sleep(90)
+            pass
+        finally:
+            conn.close()
+        check("D", not (got and not any(got)), f"a read of the first byte past the head got no zero-filled data (HTTP {status}, {len(got)} bytes in 25 s)")
+        watch, seen, lost = _int(os.environ.get("E2E_D_WATCH_S"), 150), {}, 0
+        end = time.time() + watch
+        while time.time() < end:
+            x = my_session(plex)
+            lost += x is None
+            k = (x or {}).get("state") or "none"
+            seen[k] = seen.get(k, 0) + 1
+            time.sleep(5)
+        check("D", lost == 0, f"the play ran past the head and its session never ended in {watch} s (player states: {seen})")
         kinds = event_kinds(id, t0)
-        say("INFO", "D", f"events after the injected bad chunk: {sorted(set(kinds))}; alerts {alert_kinds_since(t0) or 'none'}")
-        check("D", any(k.startswith(("switch", "restore")) or k == "bad_chunk" for k in kinds),
-              "the automatic trigger reacted to the bad chunk (an event was logged)")
+        check("D", "promote_start" not in kinds and row_of(id)["state"] == "failed", "nothing fetched the failed row")
+        say("INFO", "D", f"tierfs events: {tail_events(ev0, id)}; alerts: {alert_kinds_since(t0) or 'none'}")
     finally:
-        if row_of(id)["state"] == "failed":
-            runner_cmd(["--mark-failed", id, "--undo"])
+        _put_back("D", plex, id)
 
 
 def sc_e():
-    _scn_sub("E", "E")
+    """E: the planned alternative takes the row's place during a play. Checks 1 to 6."""
+    _swap("E", "E")
 
 
 def sc_f():
-    _scn_sub("F", "F")
+    """F: no planned alternative: the indexers are searched live. Checks 1 to 6."""
+    _swap("F", "F")
 
 
 def sc_g():
-    _scn_sub("G", "G")
+    """G: nothing qualifies (check 7): the real search runs, and every candidate is dropped
+    because G sets a run-time tolerance no file can meet. No download beyond each candidate's
+    first bytes."""
+    _swap("G", "G")
 
 
 def sc_h():
-    _scn_sub("H", "H")
+    """H: the switch while the player is paused. Checks 1 to 6."""
+    _swap("H", "H")
+
+
+def sc_fail():
+    """fail: mark the try row failed by hand, for a job that then lets the runner run: a failed
+    row is never fetched. `unfail` (or the scenario that follows) puts it back."""
+    s = setup("fail", need_player=False)
+    if s and s[2]["state"] == "offloaded":
+        gone = _stop_and_wait(s[0])
+        say("INFO", "fail", f"play stopped first ({'no session left' if gone else 'a session is still listed'})")
+        _mark_failed("fail", s[1])
+    elif s:
+        say("SKIP", "fail", f"the try row is {s[2]['state']}, not offloaded")
+
+
+def sc_unfail():
+    """unfail: undo `fail` (the play is stopped first)."""
+    s = setup("unfail", need_player=False)
+    if s:
+        _put_back("unfail", s[0], s[1])
+        say("INFO", "unfail", f"try row state {row_of(s[1])['state']}")
+
+
+def sc_n():
+    """N: the row a substitute left is a normal row (check 5). The live runner builds its hash
+    (one read of the whole file), then promotes it like any row (a second read), while the play
+    goes on. Changes: one play of the try row; the row ends whole. Nothing to put back."""
+    if os.environ.get("E2E_SUBSTITUTE") != "1":
+        say("SKIP", "N", "waits for the substitute PR (set E2E_SUBSTITUTE=1 once it is deployed)")
+        return
+    s = setup("N")
+    if not s:
+        return
+    plex, id, row = s
+    born = dbro().execute("select ts from events where id=? and kind='substituted' order by seq limit 1", (id,)).fetchone()
+    if not born:
+        say("SKIP", "N", "no substitute has taken the try row's place")
+        return
+    if health() is None:
+        say("SKIP", "N", "the runner does not answer (paused?): the hash build and the promote are its work")
+        return
+    t0, wait = float(born[0]), _int(os.environ.get("E2E_N_WAIT_S"), 2400)
+    if row["state"] != "whole" and not my_session(plex):
+        st, ses, off = _play_near_head_end(plex, row)
+        check("N", ses is not None, f"a play of the new file (playMedia HTTP {st})")
+    first, lost, n, hashed, bad = my_session(plex), 0, 0, None, None
+    end = time.time() + wait
+    while time.time() < end:
+        kinds = event_kinds(id, t0)
+        if hashed is None and "substitute_hashed" in kinds:
+            hashed = int(time.time() - t0)
+            say("INFO", "N", f"hash build done {hashed} s after the substitute")
+        bad = next((k for k in kinds if k in ("substitute_hash_failed", "failed")), None)
+        if bad or row_of(id)["state"] == "whole":
+            break
+        n += 1
+        lost += my_session(plex) is None
+        time.sleep(10)
+    last, cur, kinds = my_session(plex), row_of(id), event_kinds(id, t0)
+    if bad or (hashed is None and "substitute_hashed" not in kinds and cur["state"] != "whole"):
+        if bad:
+            say("FAIL", "N", f"5: the row's {bad} event")
+        else:
+            say("SKIP", "N", f"the hash build did not end within {wait} s (row state {cur['state']}): run N again")
+        return
+    man = manifest_of(id) or {}
+    check("N", bool(cur.get("sha256")) and "pending" not in man and bool(man.get("chunks_b3")),
+          "5: the row has its SHA-256, and its manifest is final with a chunk list")
+    if cur["state"] != "whole":
+        say("SKIP", "N", f"the promote did not end within {wait} s (row state {cur['state']}, promote started: {'yes' if 'promote_start' in kinds else 'no'}): run N again")
+        return
+    check("N", "promote_start" in kinds and "promoted" in kinds, "5: the runner promoted it like any row (promote_start, promoted)")
+    lp = cur.get("lib_path") or ""
+    mods = _offload_mods()
+    if mods:
+        d = mods[0].disk_paths(lp, mods[0].parse_path_map(os.environ.get("TIERING_PATH_MAP")))
+        ok = len(d) == 1 and os.path.isfile(d[0]) and not os.path.islink(d[0]) and os.path.getsize(d[0]) == _int(cur["size"])
+        check("N", ok, "5: the library file is a regular file of the row's size")
+    al = sorted({str(a.get("kind")) for a in alerts_since(t0) if a.get("id") == id})
+    check("N", not [k for k in al if k != "auto_switch"], f"6: no alert about the new row ({al or 'none'})")
+    if first and n:
+        check("N", lost == 0 and last is not None and last["vo"] > first["vo"],
+              f"1: the play went on through the hash build and the promote ({first['vo'] // 1000}s -> {(last or {}).get('vo', 0) // 1000}s, session missing in {lost} of {n} samples)")
 
 
 # ---- the other ways Plex and the arrs use a file ----------------------------------------------
@@ -1395,7 +1828,7 @@ def sc_audit():
 
 
 SCEN = {"diag": sc_diag, "up": sc_up, "state": sc_state, "AB": sc_ab, "I": sc_i, "stop": sc_stop, "C": sc_c,
-        "D": sc_d, "E": sc_e, "F": sc_f, "G": sc_g, "H": sc_h,
+        "D": sc_d, "E": sc_e, "F": sc_f, "G": sc_g, "H": sc_h, "N": sc_n, "fail": sc_fail, "unfail": sc_unfail,
         "T": sc_t, "S": sc_s, "Z": sc_z, "M": sc_m, "K": sc_k, "W": sc_w, "P": sc_p, "R": sc_r, "audit": sc_audit}
 
 

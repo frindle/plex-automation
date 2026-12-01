@@ -13,6 +13,10 @@ server's own token (inside the tiering container); it never touches plex.tv.
 - `rearm_try_row.py` (in the tiering container) retires a consumed try row and picks a new one. Its header says what it
   writes and how to put it back. Without `REARM_APPLY=1` it stops before the first search; with `REARM_VERDICT_ONLY=1` it
   only says what it would do with the old try row (`old try row verdict: retire|keep|abort|none`).
+- `offload_try_row.py` (in the tiering container, only while the runner is paused) offloads the try row now through the
+  runner's own single-demote code, so a used row is cold again without waiting for a night. Its header lists the rules
+  that still apply (the allowlist, the glacier gate, the full qualify) and the three that do not (the hot set, the rules
+  of a pass, the night record outside the window). Without `OFFLOAD_APPLY=1` it stops after its checks.
 - `llm_shadow_check.py` (in the arr-webhook container) is scenario L, read-only.
 
 Scenarios run only on the real server, through runner jobs. They are never run in CI and never against made-up data.
@@ -26,11 +30,13 @@ Scenarios run only on the real server, through runner jobs. They are never run i
 | B | `--switch-live <id> --check` during the play, read-only | player | unchanged |
 | I | control port closed: player left alone, no restore | player | unchanged |
 | C | whole-file download of the offloaded try row via the part endpoint: want events, promote, SHA-256 equals the manifest | offloaded try row | whole |
-| D | bad chunk ahead of the play position: EIO or stall, never bad bytes; the trigger fires | substitute PR | used |
-| E | planned alternative live: player moves to the usenet substitute, offset keeps advancing, no full local copy, row carries the new release | substitute PR | used |
-| F | planned alternative dead: unplanned release found by a live search | substitute PR | used |
-| G | no alternative: player left alone, alert raised (simulated, nothing real broken) | substitute PR | used |
-| H | the same switch while paused | substitute PR | used |
+| D | the release cannot be fetched (the row is failed by hand) and nothing has taken its place: a play past the head waits, gets no zero-filled bytes, and its session does not end | substitute PR, offloaded try row | offloaded (put back) |
+| G | nothing qualifies: the real search runs, every candidate is dropped (G sets a run-time tolerance no file meets). Check 7 | substitute PR, offloaded try row | offloaded (put back) |
+| E | the planned alternative takes the row's place during the play. Checks 1 to 6 | substitute PR, a row with a planned alternative | a new offloaded row |
+| F | no planned alternative: a live indexer search finds the copy. Checks 1 to 6 | substitute PR, a row without a planned alternative (the one E leaves) | a new offloaded row |
+| H | the same switch while the player is paused. Checks 1 to 6 | substitute PR | a new offloaded row |
+| N | the row a substitute left is a normal row: the live runner builds its hash, then promotes it, while the play goes on. Check 5 | a substituted try row, the runner running | whole |
+| fail, unfail | steps for a job: mark the try row failed by hand (so a live runner fetches nothing), and undo it | offloaded try row | failed / offloaded |
 | P | Plex's own tasks: media analysis of the item, then a scan of its folder. No reader may ask for the whole file; the row stays offloaded; Plex keeps the item under the same key | offloaded try row | offloaded |
 | R | the arr refreshes and rescans the item: it still lists the same file at full size, the link is still ours, nothing is fetched | offloaded try row, Radarr | offloaded |
 | audit | every row that is not whole has its link, stub and manifest; no manifest lacks a row | nothing | unchanged |
@@ -42,7 +48,38 @@ Scenarios run only on the real server, through runner jobs. They are never run i
 | T | server transcode pulled as an HLS client: a forced lower bitrate (video re-encoded), then another container with the streams copied | nothing (no player) | whole |
 | L | `llm_shadow_check.py`: the LLM layer is in shadow mode and every decision written during the run is a shadow row | arr-webhook | unchanged |
 
-D to H skip unless `E2E_SUBSTITUTE=1`. Never run `--switch-live` without `--check` except on the try row.
+D to H and N skip unless `E2E_SUBSTITUTE=1`. Never run `--switch-live` without `--check` except on the try row.
+
+## The live substitute: what "the viewer does not notice" means
+
+When the release behind an offloaded file cannot be fetched back, the next best copy takes its place. D, G, E, F, H and N
+check that on the real stack. Nothing is made up: the release is made unobtainable the way the owner does it
+(`runner --mark-failed <id>`: the row is failed, so nothing fetches it), the real player plays it, and the by-hand
+`runner --switch-live <id>` runs. That command and the automatic switch are one code path (`Runner._switch`), so the
+scenarios exercise the code a viewer hits. The numbered checks, as the scenarios print them:
+
+1. The play goes on: the session moves to the new file, the picture moves again, and the time from the start of the
+   switch to that moment is printed and must be inside `E2E_SWAP_BUDGET_S` (900 s, the wait tierfs gives a read before
+   it fails). The server may not lose the session for longer than `E2E_GAP_S`. In D, with no copy yet, the play waits.
+2. Plex keeps the item: the same rating key, one media with one part of the new size, nothing reported missing, the
+   watched count, the match and the play position kept, and no second item for the title.
+3. The arr keeps its file: after its rescan it holds a file of the new size in the same folder, with nothing queued,
+   no new grab in its history and no cutoff newly unmet.
+4. The pick is the same cut: the run times of both files (from their first bytes) agree, the first sound track has the
+   same language, Plex's own analysis of the new file agrees on both, and the picture height is printed (equal or
+   better is preferred). Every dropped candidate carries its reason (counts on the PASS line, titles on DETAIL).
+5. The new row is a normal row: offloaded on another release, no full local copy, its link in place, the old row
+   retired; then (N) a SHA-256, a final manifest, and a promote like any row.
+6. Only the owner is told: the alerts file has the `auto_switch` line for the row and nothing else about it.
+7. With no candidate (G): exit 1, a `substitute_failed` event with the reasons, an `auto_switch_no_restore_path` alert,
+   and the row, its manifest, its stub, its link, Plex's file and the arr's record all as they were. The player is left
+   waiting on its file.
+
+Order, on one offloaded try row: D, G, E, H with the runner paused (a paused runner cannot fetch the file back between
+the steps), then `fail`, un-pause, F and N with the runner running. E uses the planned alternative; the row it leaves
+has none, so H and F search live. A later switch may pick the release the first one left: any release that passes
+check 4 is a valid pick. Each of E, H and F retires a row; the rows E and H leave are retired before anything read
+them in full, and only the last one is hashed and promoted. `E2E_SUB_MAX` (3) caps the substitutes in 20 hours.
 
 ## One fetch per try row
 
@@ -55,16 +92,21 @@ stays whole for 60 days. So one offloaded try row serves, in this order:
 
 Only the first scenario after a re-arm starts on the offloaded row. S goes first because it needs the middle not yet
 fetched; the others then run during or after the fetch. T may also run right after the play group without a new row:
-it then proves a transcode during or after the fetch. For Z or T from cold, re-arm again (one night and one fetch each).
-After step 2, run `rearm_try_row.py` and wait for the runner's nightly window to offload the new row.
+it then proves a transcode during or after the fetch. For Z or T from cold, the row must be cold again (one fetch each).
+After step 2 the row is whole. Either run `offload_try_row.py` on it (with the runner paused: it is offloaded again within
+minutes), or run `rearm_try_row.py` and wait for the runner's nightly window to offload the new row.
 
 Never play a try row between its re-arm and its first demote: the runner keeps a played row whole for the idle window, so
 that row would never be offloaded. The re-arm retires such a row like a consumed one. The scenarios that play (A, I, C,
 S, W, M, K, Z, T) belong on an offloaded row, or on a used one that is about to be retired.
 
-What each costs on Usenet: P, R, audit, L, up, A on a whole row, B, I: nothing. C, the play group, T from cold, D to H:
-one fetch of the try file each (count it against the nightly re-download budget). F adds one live indexer search.
-A re-arm: up to 6 searches and 3 NZB grabs, no article download.
+What each costs on Usenet: P, R, audit, L, up, A on a whole row, B, I, D, fail, unfail: nothing. C, the play group and
+T from cold: one fetch of the try file each (count it against the nightly re-download budget). G: one search per
+indexer and up to 3 NZB grabs (the first bytes of each candidate, nothing more). E: the planned alternative's NZB is
+already kept, so no search and no grab. H and F: one search per indexer and 1 to 4 grabs each. A switch itself reads
+only what the player reads; the two reads of the whole file come afterwards, for the last row only (N: the hash build,
+then the promote). `offload_try_row.py`: what one nightly demote costs (one search per indexer, the grabs of the restore
+path, one read of the whole file). A re-arm: up to 6 searches and 3 NZB grabs, no article download.
 
 ## What should happen, per use
 
