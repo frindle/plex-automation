@@ -76,7 +76,7 @@ _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 _LIMIT = 256 * 1024 * 1024
 STALE = ("sha256", "head_b3", "tail_b3", "head_len", "tail_len", "nzb_path", "nzb_path2",
          "twin_nzb_path", "twin_remote_path", "restore_score", "restore_note", "remote_path")
-IDENTITY = ("title", "year", "imdb_id", "tvdb_id", "season", "episode", "release_name")
+IDENTITY = ("title", "year", "imdb_id", "tvdb_id", "season", "episode", "release_name", "kind")
 REFRESHED = IDENTITY + ("play_ms",)  # refreshed on a whole row when the arr has a value
 
 
@@ -194,7 +194,7 @@ def _movie_files(client: ArrClient):
         if not f or not f.get("path"):
             continue
         yield {"path": f["path"], "size": f.get("size"), "scene": f.get("sceneName"),
-               "play_ms": play_ms(f),
+               "play_ms": play_ms(f), "kind": "movie",
                "title": m.get("title"), "year": m.get("year") or None,
                "imdb_id": m.get("imdbId") or None, "tvdb_id": None,
                "season": None, "episode": None}
@@ -216,7 +216,7 @@ def _episode_files(client: ArrClient):
                 seen[f["path"]] = (key, ep, f)
         for _, ep, f in seen.values():
             yield {"path": f["path"], "size": f.get("size"), "scene": f.get("sceneName"),
-                   "play_ms": play_ms(f),
+                   "play_ms": play_ms(f), "kind": "episode",
                    "title": s.get("title"), "year": s.get("year") or None,
                    "imdb_id": s.get("imdbId") or None, "tvdb_id": s.get("tvdbId") or None,
                    "season": ep.get("seasonNumber"), "episode": ep.get("episodeNumber")}
@@ -310,7 +310,8 @@ def _entry_row(ent: dict, local: str, size: int, mtime_ns: int) -> dict:
     return {"title": ent.get("title"), "year": ent.get("year"), "imdb_id": ent.get("imdb_id"),
             "tvdb_id": ent.get("tvdb_id"), "season": ent.get("season"),
             "episode": ent.get("episode"), "release_name": release,
-            "play_ms": ent.get("play_ms"), "size": size, "mtime_ns": mtime_ns}
+            "play_ms": ent.get("play_ms"), "kind": ent.get("kind"),
+            "size": size, "mtime_ns": mtime_ns}
 
 
 def _disk_map(env=None) -> list[tuple[str, str]]:
@@ -438,7 +439,7 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
     out = {"new": 0, "updated": 0, "unchanged": 0, "skipped_state": 0, "listed": 0,
            "missing_local": 0, "on_pool": 0, "ambiguous": 0, "disk_path": 0,
            "disk_path_mapped": 0, "unlisted": 0, "errors": 0, "renamed": 0,
-           "renamed_skipped": 0, "lost_replaced": 0,
+           "renamed_skipped": 0, "lost_replaced": 0, "kind_filled": 0,
            "applied": bool(apply)}
 
     listed: set[str] = set()
@@ -507,6 +508,13 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
                                       **want})
                 continue
             if have.get("state") != "whole":
+                # only an empty kind is filled in: which arr lists the file is not a fact
+                # about its bytes, and notify needs it to tell the arr after a restore
+                if have.get("kind") is None and want.get("kind"):
+                    out["kind_filled"] += 1
+                    if apply and not state.update_if(db, have["id"], have["state"],
+                                                     kind=want["kind"]):
+                        out["kind_filled"] -= 1
                 out["skipped_state"] += 1
                 continue
             change = {k: v for k, v in want.items()

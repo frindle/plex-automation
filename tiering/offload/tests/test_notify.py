@@ -66,6 +66,28 @@ def test_falls_back_to_a_unique_imdb_id():
     assert r.posts[0][1]["movieId"] == 9
 
 
+def test_a_row_without_a_kind_asks_radarr_then_sonarr_by_folder():
+    r = Fake([{"id": 3, "path": "/data/movies/Other (2019)"}])
+    s = Fake([{"id": 8, "path": "/data/tv/Show"}])
+    out = notify.notify_from_env({}, radarrs=[r], sonarrs=[s])(
+        {"id": "x", "kind": None}, "/data/tv/Show/S01/e.mkv")
+    assert r.posts == [] and s.posts == [("/api/v3/command", {"name": "RescanSeries", "seriesId": 8})]
+    assert out["arr"] == "RescanSeries 8"
+    r = Fake([{"id": 5, "path": "/data/movies/Movie (2020)"}])
+    s = Fake([])
+    out = notify.notify_from_env({}, radarrs=[r], sonarrs=[s])(
+        {"id": "y"}, "/data/movies/Movie (2020)/File.mkv")
+    assert out["arr"] == "RescanMovie 5" and s.gets == []
+
+
+def test_a_row_without_a_kind_but_with_an_episode_number_asks_sonarr_only():
+    r = Fake([{"id": 5, "path": "/data/tv/Show"}])
+    s = Fake([{"id": 8, "path": "/data/tv/Show"}])
+    out = notify.notify_from_env({}, radarrs=[r], sonarrs=[s])(
+        {"id": "x", "season": 1, "episode": 2}, "/data/tv/Show/S01/e.mkv")
+    assert r.gets == [] and out["arr"] == "RescanSeries 8"
+
+
 def test_no_owner_means_no_rescan():
     r = Fake([{"id": 3, "path": "/other"}])
     out = notify.notify_from_env({}, radarrs=[r], sonarrs=[])(

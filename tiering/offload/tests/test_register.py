@@ -194,6 +194,47 @@ def test_rows_not_whole_are_left_alone(tmp_path, arrs):
     assert out["skipped_state"] == 1 and row["title"] == "Movie"
 
 
+def test_rows_get_the_kind_of_the_arr_that_lists_them(tmp_path, arrs):
+    mk(tmp_path, "m.mkv")
+    mk(tmp_path, "e.mkv")
+    r = arrs(movies=[movie("/data/m.mkv")])
+    s = arrs(series=[{"id": 7, "title": "Show", "tvdbId": 55}],
+             episodes={7: [{"seasonNumber": 1, "episodeNumber": 1,
+                            "episodeFile": {"path": "/data/e.mkv", "size": 100}}]})
+    st = FakeState()
+    run(st, [r], [s], tmp_path=tmp_path)
+    by = {os.path.basename(x["lib_path"]): x["kind"] for x in st.rows.values()}
+    assert by == {"m.mkv": "movie", "e.mkv": "episode"}
+
+
+def test_an_empty_kind_is_filled_on_a_whole_row(tmp_path, arrs):
+    mk(tmp_path, "m.mkv")
+    r = arrs(movies=[movie("/data/m.mkv")])
+    st = FakeState()
+    run(st, [r], tmp_path=tmp_path)
+    (row,) = st.rows.values()
+    row["kind"] = None  # registered before register filled kind
+    out = run(st, [r], tmp_path=tmp_path)
+    assert out["updated"] == 1 and row["kind"] == "movie" and row.get("sha256") is None
+
+
+def test_an_empty_kind_is_filled_on_a_row_that_is_not_whole_and_nothing_else(tmp_path, arrs):
+    mk(tmp_path, "m.mkv")
+    r = arrs(movies=[movie("/data/m.mkv")])
+    st = FakeState()
+    run(st, [r], tmp_path=tmp_path)
+    (row,) = st.rows.values()
+    row.update(state="offloaded", kind=None)
+    r.movies[0]["title"] = "Changed"
+    out = run(st, [r], apply=False, tmp_path=tmp_path)
+    assert out["kind_filled"] == 1 and row["kind"] is None  # a dry run writes nothing
+    out = run(st, [r], tmp_path=tmp_path)
+    assert out["kind_filled"] == 1 and out["skipped_state"] == 1
+    assert row["kind"] == "movie" and row["title"] == "Movie" and row["state"] == "offloaded"
+    out = run(st, [r], tmp_path=tmp_path)
+    assert out["kind_filled"] == 0  # once
+
+
 def test_update_lost_to_a_state_change_is_counted_not_written(tmp_path, arrs):
     mk(tmp_path, "m.mkv")
     r = arrs(movies=[movie("/data/m.mkv")])
