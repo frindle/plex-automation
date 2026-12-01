@@ -17,9 +17,9 @@ What it changes, only with REARM_APPLY=1, and how each is put back:
 Nothing else is written: no library file, no state DB row, no indexer budget file (searches use a
 private copy of the runner's budget state).
 
-When it does nothing: the try row is still offloaded or busy (it is still armed), it waits for its
-first demote, or it is failed (put that right by hand first). Without REARM_APPLY=1 it stops
-before the first search and prints what it would do.
+When it writes nothing: the try row is still offloaded or busy (it is still armed), it waits for its
+first demote, it is failed (put that right by hand first), no candidate passes, or the allowlist
+would grow. Without REARM_APPLY=1 it stops before the first search and prints what it would do.
 
 Usenet use, at most: REARM_MAX_SEARCH indexer searches (default 6), REARM_MAX_GRAB NZB grabs
 (default 3), about 300 article STAT checks per grab. No article is downloaded. The candidate's
@@ -388,18 +388,23 @@ def main():
     finally:
         pool.close()
 
-    if new is None and not retired:
-        say("FAIL", "no candidate passed; nothing written")
+    if new is None:
+        say("FAIL", "no candidate passed; nothing written" + (" (the consumed try row stays named as it is)" if retired else ""))
+        return done(0, searches, grabs, 1)
+    lines = lines + [f"# e2e re-arm {stamp}: try row (STAT-checked, no zeroed hole in the local file)", new["lib_path"]]
+    after = {x.strip() for x in lines if x.strip() and not x.lstrip().startswith("#")}
+    if len(after) > len(have0) + (0 if retired else 1):
+        say("FAIL", f"the allowlist would grow from {len(have0)} to {len(after)} path(s) (the old try row's path is not in "
+            "it); nothing written")
         return done(0, searches, grabs, 1)
     if retired:
-        pick.pop("try", None)
-        pick.setdefault("dead", []).append({"id": retired.get("id"), "role": "try", "why": "consumed by an e2e scenario", "ts": now})
+        if not isinstance(pick.get("dead"), list):
+            pick["dead"] = []
+        pick["dead"].append({"id": retired.get("id"), "role": "try", "why": "consumed by an e2e scenario", "ts": now})
         detail(f"retired try row: id={retired.get('id')}")
-    if new is not None:
-        pick["try"] = new
-        pick["ts_rearm"] = now
-        lines = lines + [f"# e2e re-arm {stamp}: try row (STAT-checked, no zeroed hole in the local file)", new["lib_path"]]
-        detail(f"new try row: id={new['id']} {new['title']} ({new['year']}) {new['size'] / GB:.1f} GB")
+    pick["try"] = new
+    pick["ts_rearm"] = now
+    detail(f"new try row: id={new['id']} {new['title']} ({new['year']}) {new['size'] / GB:.1f} GB")
     shutil.copyfile(allow, f"{allow}.bak-{stamp}")
     with open(allow + ".tmp-rearm", "w") as f:
         f.write("\n".join(lines) + "\n")
@@ -409,14 +414,9 @@ def main():
     with open(PICK + ".tmp-rearm", "w") as f:
         json.dump(pick, f, indent=1)
     os.replace(PICK + ".tmp-rearm", PICK)
-    after = {x.strip() for x in lines if x.strip() and not x.lstrip().startswith("#")}
-    ok = len(after) <= len(have0) + (0 if retired else 1)
-    say("PASS" if ok else "FAIL", f"allowlist: {len(have0)} path(s) before, {len(after)} now (one test row out, one in)")
-    if new is None:
-        say("FAIL", "the old try row is retired but no candidate passed: there is no try row now")
-        return done(0, searches, grabs, 1)
+    say("PASS", f"allowlist: {len(have0)} path(s) before, {len(after)} now ({'one test row out, one in' if retired else 'one test row in'})")
     say("PASS", f"new try row picked ({new['size'] / GB:.1f} GB); the runner offloads it in its nightly window")
-    return done(1, searches, grabs, 0 if ok else 1)
+    return done(1, searches, grabs)
 
 
 if __name__ == "__main__":

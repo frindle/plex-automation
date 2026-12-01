@@ -19,7 +19,8 @@ Environment: PLEX_URL, PLEX_TOKEN (container), TIERING_DB, TIERFS_EVENTS, TIERIN
 E2E_SERVER_URL (the server address the PLAYER can reach), E2E_PLAYER_ID, E2E_SUBSTITUTE=1 (the
 substitute PR is deployed; D to H skip without it), E2E_WAIT_S (longest wait for bytes that are not
 local, default 600), E2E_PAUSE_S (pause length in Z, default 780), E2E_SECOND_MB (bytes the second
-stream reads in M, default 64), E2E_SECOND_ROLE (a pick.json role whose row M may read as a second file).
+stream reads in M, default 64), E2E_SECOND_ROLE (a pick.json role whose row M may read as a second file),
+E2E_WINDOW_S (how long W samples the runner, default 120).
 """
 import hashlib
 import http.client
@@ -1342,19 +1343,26 @@ def sc_audit():
         return
     rows = [dict(r) for r in dbro().execute(
         "select id, lib_path, stub_path, state, restore_note, updated_ts from files where state not in ('whole', 'never')")]
-    n, bad = {}, {"link missing": [], "link replaced": [], "stub missing": [], "manifest missing": []}
+    n, bad, moved = {}, {"link missing": [], "link replaced": [], "stub missing": [], "manifest missing": []}, 0
     for r in rows:
         n[r["state"]] = n.get(r["state"], 0) + 1
         if r["state"] not in ("offloaded", "promoting"):
             continue
+        found = []
         link = _link_state(r, mods)
         if link != "ours":
-            bad["link " + link].append(r["id"])
+            found.append("link " + link)
         if not (r.get("stub_path") and os.path.exists(r["stub_path"])):
-            bad["stub missing"].append(r["id"])
+            found.append("stub missing")
         if cfg.manifests and not os.path.exists(ops.manifest_path(cfg.manifests, r["id"])):
-            bad["manifest missing"].append(r["id"])
-    say("INFO", "audit", f"rows that are not whole: {n or 'none'}")
+            found.append("manifest missing")
+        if found and (row_of(r["id"]) or {}).get("state") != r["state"]:
+            moved += 1  # the runner finished a step on this row while it was looked at
+            continue
+        for k in found:
+            bad[k].append(r["id"])
+    say("INFO", "audit", f"rows that are not whole: {n or 'none'}"
+        + (f"; {moved} changed state during the audit and were not judged" if moved else ""))
     for k, ids in bad.items():
         check("audit", not ids, f"{k}: {len(ids)} of {n.get('offloaded', 0) + n.get('promoting', 0)} offloaded rows")
         if ids:
