@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 import xml.etree.ElementTree as ET
 from xml.etree.ElementTree import ParseError
 
-from .altmount import AltMountError
+from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
 from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches)
 from .nntp_stat import NntpUnavailable, ProviderCfg
@@ -771,6 +771,12 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     # 2. import
     try:
         remote_path = importer.import_nzb(nzb_bytes, name)
+    except (ImportFailed, ImportTimeout, AltMountAuthError) as e:
+        return fail("import", "import_failed", error=type(e).__name__)
+    except (AltMountError, OSError) as e:
+        # AltMount did not answer (connection refused, a 5xx, bad json, mid-restart): its
+        # trouble, not the release's, so "try later", not a failed qualify
+        return fail("import", "import_unsure", why="altmount unreachable", error=type(e).__name__)
     except _ERRORS as e:
         return fail("import", "import_failed", error=type(e).__name__)
     steps["import"] = {"ok": True}

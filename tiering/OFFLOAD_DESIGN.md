@@ -390,6 +390,7 @@ Swaps are automatic. One long-running process applies the hot set.
   - A flagged row is promoted whether or not the hot set wants it. Its flag is cleared only when its promote finishes.
 - **Qualify results:**
   - `nzb_unsure` (a partial search, a spent budget, or every indexer erroring) means "try later". The file stays whole and nothing is recorded. When it came from the exact-NZB step (and is not `grab_failed`, which counts the row's own failed nights), the row is tried again `UNSURE_RETRY` (45 minutes) later the same night, up to `UNSURE_TRIES` (3) qualifies a night; after that, or for any other `_unsure`, it is tried the next night.
+  - `import_unsure` (AltMount did not answer the import: connection refused, a 5xx, bad JSON) is retried the same way. AltMount answering that the import failed, or not finishing it in time, stays `import_failed`. When AltMount still does not answer on a row's last try of the night, the runner alerts `altmount_unreachable`, once a night.
   - Only `no_exact_nzb` means it is not on usenet.
   - The runner keeps one `NewznabClient` for its whole life, built with `state_path=${TIERING_NEWZNAB_STATE}` (default `newznab_state.json` next to `TIERING_DB`), so budgets survive restarts.
 - **Demotes run only at night:**
