@@ -11,7 +11,8 @@ server's own token (inside the tiering container); it never touches plex.tv.
   It prints `PASS|FAIL|SKIP|INFO <scenario> text` (counts and states) and `DETAIL` lines (ids; send these to syslog, never to a public log).
 - `test_plex_e2e.py` is a unit test against a fake Plex (`python3 -m unittest test_plex_e2e`, sandbox or CI only).
 - `rearm_try_row.py` (in the tiering container) retires a consumed try row and picks a new one. Its header says what it
-  writes and how to put it back. Without `REARM_APPLY=1` it stops before the first search.
+  writes and how to put it back. Without `REARM_APPLY=1` it stops before the first search; with `REARM_VERDICT_ONLY=1` it
+  only says what it would do with the old try row (`old try row verdict: retire|keep|abort|none`).
 - `llm_shadow_check.py` (in the arr-webhook container) is scenario L, read-only.
 
 Scenarios run only on the real server, through runner jobs. They are never run in CI and never against made-up data.
@@ -56,6 +57,10 @@ Only the first scenario after a re-arm starts on the offloaded row. S goes first
 fetched; the others then run during or after the fetch. T may also run right after the play group without a new row:
 it then proves a transcode during or after the fetch. For Z or T from cold, re-arm again (one night and one fetch each).
 After step 2, run `rearm_try_row.py` and wait for the runner's nightly window to offload the new row.
+
+Never play a try row between its re-arm and its first demote: the runner keeps a played row whole for the idle window, so
+that row would never be offloaded. The re-arm retires such a row like a consumed one. The scenarios that play (A, I, C,
+S, W, M, K, Z, T) belong on an offloaded row, or on a used one that is about to be retired.
 
 What each costs on Usenet: P, R, audit, L, up, A on a whole row, B, I: nothing. C, the play group, T from cold, D to H:
 one fetch of the try file each (count it against the nightly re-download budget). F adds one live indexer search.

@@ -18,8 +18,11 @@ Nothing else is written: no library file, no state DB row, no indexer budget fil
 private copy of the runner's budget state).
 
 When it writes nothing: the try row is still offloaded or busy (it is still armed), it waits for its
-first demote, it is failed (put that right by hand first), no candidate passes, or the allowlist
-would grow. Without REARM_APPLY=1 it stops before the first search and prints what it would do.
+first demote and Plex shows no play of it, it is failed (put that right by hand first), no candidate
+passes, or the allowlist would grow. A whole try row that was played before its first demote is
+retired like a consumed one: the runner keeps a played row whole for the idle window. Without
+REARM_APPLY=1 it stops before the first search and prints what it would do; with
+REARM_VERDICT_ONLY=1 it stops after the line `old try row verdict: retire|keep|abort|none`.
 
 Usenet use, at most: REARM_MAX_SEARCH indexer searches (default 6), REARM_MAX_GRAB NZB grabs
 (default 3), about 300 article STAT checks per grab. No article is downloaded. The candidate's
@@ -116,7 +119,8 @@ def sample_ids(nzb):
 
 
 def old_try_verdict(db, old):
-    """retire | keep:<why> | abort:<why> for the try row pick.json names now."""
+    """retire | keep:<why> | abort:<why> | wait:<why> for the try row pick.json names now. `wait` is a whole row
+    that was never offloaded: the caller keeps it, unless Plex shows a play of it (then it is retired)."""
     r = db.execute("SELECT state FROM files WHERE id=?", (old.get("id"),)).fetchone()
     if r is None:
         return "retire"  # its row is gone (replaced by a substitute or an upgrade): nothing left to arm
@@ -136,7 +140,7 @@ def old_try_verdict(db, old):
         reasons = set()
     if reasons & {"hash_mismatch", "local_damaged"}:
         return "retire"  # it can never qualify
-    return "keep:the try row is whole and waits for its first demote in the nightly window"
+    return "wait:the try row is whole and waits for its first demote in the nightly window"
 
 
 def main():
@@ -170,19 +174,53 @@ def main():
     db.row_factory = sqlite3.Row
 
     old = pick.get("try") if isinstance(pick.get("try"), dict) else None
-    retired = None
+    retired = waiting = None
     if old:
         verdict = old_try_verdict(db, old)
         if verdict.startswith("keep:"):
-            say("SKIP", verdict[5:] + "; nothing written")
+            say("SKIP", f"old try row verdict: keep ({verdict[5:]}); nothing written")
             return done(0, 0, 0)
         if verdict.startswith("abort:"):
-            say("FAIL", verdict[6:] + "; nothing written")
+            say("FAIL", f"old try row verdict: abort ({verdict[6:]}); nothing written")
             return done(0, 0, 0, 1)
-        retired = old
-        say("INFO", "the old try row was consumed; it will be retired")
+        if verdict.startswith("wait:"):
+            waiting = verdict[5:]
+        else:
+            retired = old
+            say("INFO", "old try row verdict: retire (it was consumed, or it can never qualify)")
     else:
-        say("INFO", "pick.json names no try row; one will be picked")
+        say("INFO", "old try row verdict: none (pick.json names no try row; one will be picked)")
+
+    try:
+        own = {str(k): float(ts or 0) for (k, ts) in db.execute("SELECT rating_key, last_ts FROM last_plays")}
+    except sqlite3.Error:
+        own = {}
+    try:
+        items = pw.library_items()
+        hist = pw.play_history(0)
+        busy = {str(x.get("ratingKey")) for x in list(pw.in_progress()) + list(pw.on_deck()) + list(pw.sessions())}
+    except Exception as ex:
+        say("FAIL", f"Plex read failed ({type(ex).__name__}); nothing written")
+        return done(0, 0, 0, 1)
+    ever = {str(h.get("ratingKey")) for h in hist} | set(own)
+    recent = {str(h.get("ratingKey")) for h in hist if float(h.get("viewedAt") or 0) > now - idle_s}
+    recent |= {k for k, ts in own.items() if ts > now - idle_s}
+    by_rk = {str(it["ratingKey"]): it for it in items if it.get("ratingKey") is not None}
+    if waiting is not None:
+        # A play (history, in progress, on deck, a session) keeps a row whole for the idle window, exactly as the
+        # runner's hot set sees it: a try row played before its first demote will not be demoted, so it is used up.
+        r = db.execute("SELECT rating_key FROM files WHERE id=?", (old.get("id"),)).fetchone()
+        rk = str(r["rating_key"]) if r is not None and r["rating_key"] is not None else ""
+        if rk and (rk in busy or rk in recent):
+            retired = old
+            say("INFO", "old try row verdict: retire (it was played before its first demote; a played row stays whole "
+                "for the idle window)")
+        else:
+            say("SKIP", f"old try row verdict: keep ({waiting}); nothing written")
+            return done(0, 0, 0)
+    if e.get("REARM_VERDICT_ONLY") == "1":
+        say("SKIP", "REARM_VERDICT_ONLY is 1: stopped after the verdict; nothing written")
+        return done(0, 0, 0)
 
     prov = S.ProviderCfg.from_env("primary")
     radarrs, _ = register.clients_from_env()
@@ -216,21 +254,6 @@ def main():
         r = db.execute("SELECT size, state FROM files WHERE id=?", (lost.get("id"),)).fetchone()
         if r is not None and r["state"] in ("whole", "offloading"):
             held += r["size"] or 0
-    try:
-        own = {str(k): float(ts or 0) for (k, ts) in db.execute("SELECT rating_key, last_ts FROM last_plays")}
-    except sqlite3.Error:
-        own = {}
-    try:
-        items = pw.library_items()
-        hist = pw.play_history(0)
-        busy = {str(x.get("ratingKey")) for x in list(pw.in_progress()) + list(pw.on_deck()) + list(pw.sessions())}
-    except Exception as ex:
-        say("FAIL", f"Plex read failed ({type(ex).__name__}); nothing written")
-        return done(0, 0, 0, 1)
-    ever = {str(h.get("ratingKey")) for h in hist} | set(own)
-    recent = {str(h.get("ratingKey")) for h in hist if float(h.get("viewedAt") or 0) > now - idle_s}
-    recent |= {k for k, ts in own.items() if ts > now - idle_s}
-    by_rk = {str(it["ratingKey"]): it for it in items if it.get("ratingKey") is not None}
 
     by_path, grabs_by_movie = {}, {}
     try:
