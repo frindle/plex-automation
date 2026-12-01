@@ -132,9 +132,6 @@ class ArrClient:
     def get(self, path: str, **params):
         return self._send("GET", path, params)
 
-    def post(self, path: str, body):
-        return self._send("POST", path, None, body)
-
     def put(self, path: str, body):
         return self._send("PUT", path, None, body)
 
