@@ -47,6 +47,8 @@ ACTIVE_STATES = ("offloaded", "promoting", "offloading")  # rows a promote can a
 PUNCH_STEP = 6  # ops.OFFLOAD_PUNCH_STEP: an offload before this step still has a whole stub
 STUCK_AFTER = 3 * 3600.0  # a promote running this long is reported as stuck
 REGISTER_LEAD = 3600.0  # register this long before the demote window opens
+REGISTER_RETRY = 600.0  # a register an arr or Plex did not answer is tried again this much later
+REGISTER_TRIES = 4  # tries a night for that case; the alert goes out when the last one fails
 PROTECTED_COLUMNS = ("id", "state", "created_ts", "updated_ts", "lib_path")
 REGISTER_BAD_FRAC = 0.05  # missing_local + ambiguous over this share of listed fails register (on_pool is not counted)
 RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
@@ -566,7 +568,7 @@ class Runner:
         self.history_alerted: set = set()  # night starts
         self._loaded = False
         self.slot_timeouts = 0  # seen this pass
-        self.register_state = {"start": None, "ok": False}
+        self.register_state = {"start": None, "ok": False, "tries": 0, "retry_at": 0.0}
         self.skipped_paths: set = set()
         self.disk: dict = {}
         self.scanner = BadChunkScanner(cfg.events)
@@ -1399,29 +1401,50 @@ class Runner:
     # ---- nightly register
 
     def _register(self, db, now):
-        """Run register once per night, before the demote window opens. A
-        failure is logged and blocks that night's demotes."""
+        """Run register once per night, before the demote window opens. Until a run
+        succeeds, that night's demotes are blocked.
+
+        A run that raised, or that an arr did not answer (errors > 0), is tried again
+        REGISTER_RETRY later, up to REGISTER_TRIES a night: after a restart the arrs and
+        Plex can still be starting. Any other unhealthy result (files missing, nothing
+        listed) is not retried. The alert goes out when no try is left."""
         reg = self.deps.register
         if reg is None:
             return
         start = next_night_start(now, self.cfg.window)
-        if self.register_state["start"] == start or now < start - REGISTER_LEAD:
+        if now < start - REGISTER_LEAD:
             return
-        self.register_state = {"start": start, "ok": False}
+        st = self.register_state
+        if st["start"] != start:
+            st = self.register_state = {"start": start, "ok": False, "tries": 0, "retry_at": 0.0}
+        elif st["ok"] or st["tries"] >= REGISTER_TRIES or now < st["retry_at"]:
+            return
+        st["tries"] += 1
+        st["retry_at"] = now + REGISTER_RETRY
+        last = st["tries"] >= REGISTER_TRIES
+        again = "no demotes tonight" if last else f"trying again in {int(REGISTER_RETRY // 60)} min"
         try:
             res = reg(db, self.cfg.apply)
         except Exception as e:
-            log.error("register failed (%s: %s); no demotes tonight", type(e).__name__, e)
-            self._register_alert(f"{type(e).__name__}: {e}")
+            log.error("register failed (%s: %s); %s", type(e).__name__, e, again)
+            if last:
+                self._register_alert(f"{type(e).__name__}: {e}")
             return
         bad = self._register_verdict(res)
         if bad:
-            log.error("register unhealthy (%s); no demotes tonight: %s", bad,
+            transient = isinstance(res, dict) and isinstance(res.get("errors"), int) \
+                and not isinstance(res["errors"], bool) and res["errors"] > 0
+            if not transient:
+                st["tries"] = REGISTER_TRIES
+            log.error("register unhealthy (%s); %s: %s", bad,
+                      again if transient else "no demotes tonight",
                       json.dumps(res, sort_keys=True, default=str))
-            self._register_alert(bad, result=res)
+            if last or not transient:
+                self._register_alert(bad, result=res)
             return
-        self.register_state["ok"] = True
-        log.info("register done: %s", json.dumps(res, sort_keys=True, default=str))
+        st["ok"] = True
+        log.info("register done%s: %s", f" on try {st['tries']}" if st["tries"] > 1 else "",
+                 json.dumps(res, sort_keys=True, default=str))
 
     @staticmethod
     def _register_verdict(res) -> str:
