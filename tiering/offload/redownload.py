@@ -150,8 +150,11 @@ class Redownload:
     """
 
     def __init__(self, *, state, arrs, l_ok, busy, healthy, alert, kv_get, kv_set,
-                 enabled=True, max_per_night=3, clock=time.time):
+                 enabled=True, max_per_night=3, clock=time.time, detach_l=None):
         self.state, self.arrs = state, arrs
+        # detach_l(row) -> restore() or None: remove L (the tierfs symlink) so the arr has no file to
+        # move to its recycle bin; restore() puts it back. None: not available.
+        self.detach_l = detach_l
         self.l_ok, self.busy, self.healthy, self.alert = l_ok, busy, healthy, alert
         self.kv_get, self.kv_set = kv_get, kv_set
         self.enabled, self.max_per_night, self.clock = enabled, max(1, int(max_per_night)), clock
@@ -362,7 +365,7 @@ class Redownload:
                                         restore_note=NOTE_PENDING):
                 return "wait"
         try:
-            self.arrs.delete_file(item)
+            self._delete_file(db, id, row, item)
         except ArrError as e:
             return self._arr_failed(db, id, f"arr delete: {e}")
         ent = {**item, "searches": 0, "last_search": None, "requested_ts": now,
@@ -378,6 +381,31 @@ class Redownload:
         self.kv_set(db, "redownloads", tracked)
         self.alert("redownload_requested", id, title=item.get("title"), arr=item["kind"])
         return "requested"
+
+    def _delete_file(self, db, id, row, item) -> None:
+        """Delete the arr's file record. An arr with a recycle bin tries to move the file and answers
+        500 when it cannot (the bin is on another or a read-only filesystem, and L is a symlink into
+        the tierfs mount). Then L is detached (the arr has no file left to recycle) and the delete is
+        tried once more; if it fails again, L is put back."""
+        try:
+            self.arrs.delete_file(item)
+            return
+        except ArrError as first:
+            if self.detach_l is None or "status 500" not in str(first):
+                raise
+            restore = self.detach_l(row)
+            if restore is None:
+                raise
+            log.warning("redownload %s: arr delete failed (%s); retrying with L detached", id, first)
+            self.state.log_event(db, id, "redownload_detach_retry", {"reason": str(first)})
+        try:
+            self.arrs.delete_file(item)
+        except ArrError:
+            try:
+                restore()
+            except OSError as e:
+                log.error("redownload %s: could not put L back: %s", id, e)
+            raise
 
     def _arr_failed(self, db, id, reason) -> str:
         log.error("redownload %s: %s", id, reason)

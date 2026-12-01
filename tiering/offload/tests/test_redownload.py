@@ -320,3 +320,41 @@ def test_reset_clears_the_mass_loss_list_and_the_mark():
         assert w.rd.pending(None) == {} and w.kv["redownload_night"] == {}
     finally:
         a.close()
+
+
+def test_recycle_bin_500_is_retried_with_l_detached(radarr):
+    """Live 0301/0302: Radarr answered 500 to the file delete (recycle bin on a read-only filesystem
+    while L is the tierfs symlink). The orchestrator detaches L and retries; it does not loop on 500."""
+    state = {"l": True, "restored": 0}
+    radarr.delete_fails_if = lambda: state["l"]
+
+    def detach(row):
+        state["l"] = False
+
+        def restore():
+            state["l"] = True
+            state["restored"] += 1
+        return restore
+
+    w = W(arrs_for(radarr), detach_l=detach)
+    w.process(LOST_A)
+    assert radarr.deleted == ["/api/v3/moviefile/10"]
+    assert radarr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
+    assert w.state.rows["a"]["restore_note"].startswith("lost: re-download requested")
+    assert "redownload_detach_retry" in w.kinds() and "redownload_error" not in w.kinds()
+    assert state["restored"] == 0
+
+
+def test_recycle_bin_500_without_detach_stays_an_error(radarr):
+    radarr.delete_fails_if = lambda: True
+    w = W(arrs_for(radarr))
+    w.process(LOST_A)
+    assert radarr.deleted == [] and "redownload_error" in w.kinds()
+
+
+def test_failed_retry_puts_l_back(radarr):
+    state = {"restored": 0}
+    radarr.delete_fails_if = lambda: True
+    w = W(arrs_for(radarr), detach_l=lambda row: lambda: state.__setitem__("restored", 1))
+    w.process(LOST_A)
+    assert state["restored"] == 1 and "redownload_error" in w.kinds()

@@ -903,6 +903,24 @@ class Runner:
             return False
         return os.path.basename(got) == f"{row['id']}{ext}"
 
+    def _detach_l(self, row):
+        """Remove L (checked: exactly the tierfs symlink for this row) and return a function that
+        puts it back, or None when it cannot be done."""
+        if not self._l_is_symlink_ours(row):
+            return None
+        path = self._find_disk(row)[0]
+        try:
+            target = os.readlink(path)
+            os.unlink(path)
+        except OSError as e:
+            log.warning("re-download: could not detach L for %s: %s", row.get("id"), e)
+            return None
+
+        def restore():
+            if not os.path.lexists(path):
+                os.symlink(target, path)
+        return restore
+
     def redownloader(self):
         """The re-download orchestrator, or None when it cannot act (dry run, no arr
         wiring). Built on first use so a missing arr setting never stops the runner."""
@@ -922,7 +940,7 @@ class Runner:
             busy=lambda id: id in self.promote_running or id in self.demote_running,
             healthy=ok, alert=self._alert, kv_get=self._kv_get, kv_set=self._kv_set,
             enabled=self.cfg.auto_redownload, max_per_night=self.cfg.redownload_max,
-            clock=self.clock)
+            clock=self.clock, detach_l=self._detach_l)
         return self._redl
 
     def _on_lost(self, db, lost, info):
