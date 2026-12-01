@@ -220,7 +220,7 @@ def test_enforce_off_and_deluge_failure_never_raise(monkeypatch):
 
 
 def test_retire_always_keeps_files(monkeypatch):
-    # Penn 11-15: "we're linking them, so we need to keep them". Imports are
+    # The owner 11-15: "we're linking them, so we need to keep them". Imports are
     # hardlinks, so deleting the download copy frees nothing; files stay even
     # when the library verifiably has every video.
     monkeypatch.setattr(aw, 'SEED_RETIRE_DAYS', 180)

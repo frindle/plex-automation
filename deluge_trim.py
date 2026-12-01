@@ -3,7 +3,7 @@ retirement of long-seeded torrents. No I/O here; arr-webhook.py fetches the
 torrents, calls these, and does the removals through remove_torrent (which
 keeps its own seed floor and library guards).
 
-Upgrade-lane cap (added 2026-11-15 at Penn's request: "cap the backlog at 30
+Upgrade-lane cap (added 2026-11-15 at the owner's request: "cap the backlog at 30
 torrents"). The lane is every unfinished torrent carrying an upgrade label.
 A torrent that has downloaded anything is never dropped: it may already be
 announced with data, so dropping it could leave a partial on a tracker. Only
@@ -17,7 +17,7 @@ A finished torrent that has seeded at least `min_days` on a label we manage,
 in a swarm that already has more than `min_swarm` other seeds, has paid its
 dues (TorrentLeech's hit-and-run rule is 10 days or 1:1) and can stop seeding.
 
-Idle rule (Penn, 11-15: "can we do variable based on seeding activity?"). A
+Idle rule (the owner, 11-15: "can we do variable based on seeding activity?"). A
 torrent nobody has downloaded from in `idle_days` retires as soon as it has
 seeded `idle_min_days`, instead of waiting out `min_days`; a torrent that is
 still uploading keeps seeding until `min_days`. Activity is Deluge's
@@ -94,7 +94,7 @@ def seed_retire_rule(t, labels, min_days, min_swarm, idle_days=0, idle_min_days=
     the idle rule. Unknown seed time, swarm size or activity never qualifies.
 
     With the idle rule on, a torrent still uploading is never retired, however
-    long it has seeded (Penn, 11-15: "if its seeding actively i want to leave
+    long it has seeded (the owner, 11-15: "if its seeding actively i want to leave
     it, just torrents that aren't doing anything"): the age rule then only
     puts idle torrents that are past min_days first in line."""
     if (t.get('label') or '') not in labels:
@@ -122,7 +122,7 @@ def top_earners(torrents, n, labels=None):
     0), ties broken by hash. labels=None means any non-empty label; unlabeled
     torrents never count. n <= 0 gives none.
 
-    Penn, 11-21: keep the top earners seeding (ratio and bonus points), on top
+    The owner, 11-21: keep the top earners seeding (ratio and bonus points), on top
     of the 21-day minimum that remove_torrent's SEED_DAYS floor enforces."""
     if not n or n <= 0:
         return frozenset()
