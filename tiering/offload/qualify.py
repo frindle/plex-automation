@@ -705,6 +705,11 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             except IndexersUnavailable:
                 note_attempt("keep")
                 return fail("nzb", "nzb_unsure", why="indexers unavailable")
+            except NewznabError:
+                # every indexer answered with an error (a timeout, a 5xx, bad xml): their
+                # trouble, not the row's, so "try later", not a failed qualify
+                note_attempt("keep")
+                return fail("nzb", "nzb_unsure", why="indexers failed")
             unsure = bool(getattr(found, "partial", False))  # an indexer was not asked
             others = unsure  # trouble that is not the row's
             for rel in _find_exact(found, name, local_size):
@@ -836,8 +841,16 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         return _stat_ok(raw, providers, archive_dir, dead_providers)
 
     try:
+        found = searched()
+    except IndexersUnavailable:
+        return fail("restore", "restore_check_unsure", why="indexers unavailable")
+    except NewznabError:  # every indexer errored: not the row's trouble
+        return fail("restore", "restore_check_unsure", why="indexers failed")
+    except _ERRORS as e:
+        return fail("restore", "restore_check_failed", error=type(e).__name__)
+    try:
         sc = score_restore(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1,
-                           found=searched(), verify=verify)
+                           found=found, verify=verify)
     except IndexersUnavailable:
         return fail("restore", "restore_check_unsure", why="indexers unavailable")
     except _ERRORS as e:
