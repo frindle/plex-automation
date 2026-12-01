@@ -15,6 +15,10 @@ Environment (all read by the client constructors, none logged):
   TIERING_NEWZNAB_STATE                 indexer budgets, kept across restarts
                                         (default: "newznab_state.json" next to TIERING_DB)
   TIERING_WEEKLY_REPORT                 weekly report (default: "weekly_report.md" next to TIERING_DB)
+  ESCALATION_QUEUE_URL, ESCALATION_QUEUE_TOKEN, ESCALATION_REPO
+                                        optional, all three or none: an indexer answer the client
+                                        cannot read is reported to the queue as a count and the
+                                        answer's structure, never its values (see escalate.py)
 """
 from __future__ import annotations
 
@@ -60,8 +64,11 @@ class Clients:
         self.archive = e.get("TIERING_NZB_DIR") or _beside_db(e, "nzb")
         self.report = e.get("TIERING_WEEKLY_REPORT") or _beside_db(e, "weekly_report.md")
         state_path = e.get("TIERING_NEWZNAB_STATE") or _beside_db(e, "newznab_state.json")
-        self.indexers = newznab.NewznabClient(newznab.load_indexers(e.get("NEWZNAB_INDEXERS", "")),
-                                              state_path=state_path)
+        reporter = _mod("escalate").from_env("newznab", e)
+        # only passed when reporting is configured: without it the client is built exactly as before
+        report = {} if reporter is None else {"on_unreadable": lambda signal, raw: reporter.note("schema", signal, raw)}
+        self.indexers = newznab.NewznabClient(
+            newznab.load_indexers(e.get("NEWZNAB_INDEXERS", "")), state_path=state_path, **report)
         self.reader = altmount.WebDavReader()
         self.importer = altmount.ImportClient(reader=self.reader)
         self.stat_primary = nntp.Checker(cfgs["primary"])
