@@ -401,3 +401,73 @@ def switch_live(db, row, plex, *, apply, restore, path_map=None, tierfs_mount=No
             log.warning("switch %s: player %s was sent the command but is not seen on the new "
                         "file yet; check the player", id, m)
     return res
+
+
+# ---- the automatic trigger -------------------------------------------------------------------
+
+OUTCOMES = ("switched", "no_player_control", "no_restore_path", "mapping_failed", "dry_run")
+
+
+def _classify(res):
+    """The outcome of a switch_live run that moved nobody, from its notes."""
+    why = " ".join([res.get("note", "")] + list(res.get("left", {}).values()))
+    if "restore failed" in why or "new file unknown" in why:
+        return "no_restore_path"
+    if "mapping" in why or "scan timeout" in why or "did not show" in why \
+            or "files unavailable" in why or "cannot find" in why:
+        return "mapping_failed"
+    if "session ended" in why and "no remote control" not in why:
+        return None
+    return "no_player_control"
+
+
+def auto_switch(db, row, plex, *, apply, restore, **kw):
+    """The automatic trigger: a chunk of the row cannot be repaired, so move whoever watches it
+    onto the restore-path release. Returns {"outcome": one of OUTCOMES or None, "detail": str,
+    "switched": [machines]}. Outcome None means there was nothing to decide (no session is
+    playing the row, or the restore is busy): no event, nothing changed. Otherwise one event
+    row `auto_switch` with the outcome is written. Reuses `switch_live` for the whole flow, so
+    the order (restore, metadata wait, offset mapping, playMedia) and the rule "never a wrong
+    offset" are the same as by hand. Never raises for a Plex or player problem.
+
+    No restore path (`nzb_path2` empty and the row not restored already) and no controllable
+    player are decided before anything is restored. A dry run changes nothing."""
+    id = row["id"]
+
+    def done(outcome, detail, switched=()):
+        if outcome:
+            st.log_event(db, id, "auto_switch", {"outcome": outcome, "detail": detail,
+                                                 "switched": len(switched)})
+            log.info("auto switch %s: %s (%s)", id, outcome, detail)
+        return {"outcome": outcome, "detail": detail, "switched": list(switched)}
+
+    try:
+        sess = find_sessions(plex, row.get("lib_path"))
+    except PlexRCError as e:
+        log.warning("auto switch %s: cannot read the sessions: %s", id, e)
+        return {"outcome": None, "detail": "sessions unreadable", "switched": []}
+    if not sess:
+        return {"outcome": None, "detail": "no session is playing this row", "switched": []}
+    already = row.get("state") == "failed" and row.get("restore_note") == ops.RESTORED_NOTE
+    if not already and not row.get("nzb_path2"):
+        return done("no_restore_path", "the row has no restore-path release")
+    try:
+        ctl = [s for s in sess if player_control(plex, s["machine"])[0]]
+    except PlexRCError as e:
+        return done("no_player_control", f"cannot probe the players ({e})")
+    if not ctl:
+        return done("no_player_control", "no playing client accepts remote control")
+    if not apply:
+        log.info("dry run auto switch %s: would switch %d player(s) to the restore path", id,
+                 len(ctl))
+        return done("dry_run", f"would switch {len(ctl)} player(s)")
+    try:
+        res = switch_live(db, row, plex, apply=True, restore=restore, **kw)
+    except PlexRCError as e:
+        return done("no_player_control", f"plex call failed ({e})")
+    if res["switched"]:
+        return done("switched", res["note"] or "players moved", res["switched"])
+    why = "; ".join([res.get("note", "")] + sorted(res["left"].values())).strip("; ")
+    if ops._BUSY in why:
+        return {"outcome": None, "detail": "busy", "switched": []}
+    return done(_classify(res), why or "nobody was switched")

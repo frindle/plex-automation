@@ -218,6 +218,7 @@ class Config:
     check_max_h: float = CHECK_MAX_H
     auto_redownload: bool = True  # TIERING_AUTO_REDOWNLOAD (only acts with apply)
     redownload_max: int = REDOWNLOAD_MAX
+    auto_switch: bool = True  # TIERING_AUTO_SWITCH: move watchers to the restore path on an unrepairable chunk
 
     @classmethod
     def from_env(cls, env=None) -> "Config":
@@ -289,6 +290,8 @@ class Config:
             check_max_h=max(0.01, float(e.get("TIERING_CHECK_MAX_H") or CHECK_MAX_H)),
             auto_redownload=e.get("TIERING_AUTO_REDOWNLOAD", "1").strip().lower()
             not in ("0", "false", "no", "off"),
+            auto_switch=e.get("TIERING_AUTO_SWITCH", "1").strip().lower()
+            not in ("0", "false", "no", "off"),
             redownload_max=max(1, int(e.get("TIERING_REDOWNLOAD_MAX_PER_NIGHT") or REDOWNLOAD_MAX)),
         )
 
@@ -346,6 +349,10 @@ class Deps:
     # restore(db, row, apply, keep_name) -> ops Result: brings the file back as the restore path's
     # release (ops.restore_from_path). None: no restore (the auto trigger only logs).
     restore: Callable | None = None
+    # switch_plex() -> switch_live.Plex and switch_mapper (switch_live.default_map's shape): the
+    # automatic live switch builds them on use when None.
+    switch_plex: Callable | None = None
+    switch_mapper: Callable | None = None
     # recheck(db, row, offset) -> bool: the chunk at `offset` of the exact copy reads right now
     # (after the pauses qualify uses for a passing AltMount fault). None: a bad chunk fails the
     # row at once.
@@ -589,6 +596,7 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
+        self.switching: set = set()  # ids with an automatic live switch running
         self.restore_tried: set = set()  # ids the auto restore has tried (once per id and process)
         self.unsure_retry: dict = {}  # id -> (night start, qualify tries, not before): nzb_/import_unsure retries
         self.orphan_logged: set = set()  # (id, what): orphan cleanup notes, logged once per id
@@ -1317,6 +1325,66 @@ class Runner:
 
     # ---- restore path
 
+    def _auto_switch(self, id, why, from_promote=False):
+        """An unrepairable chunk (every copy failed): when a Plex session plays the row and it has
+        a restore-path release, move the viewers onto it (switch_live). Returns the outcome
+        (switched, no_player_control, no_restore_path, mapping_failed, dry_run) or None when
+        nothing was decided (off, no session, busy, row not switchable). Never raises. One switch
+        per id at a time; a row with a running demote, or a promote other than the one
+        that is calling (`from_promote`), is left alone. TIERING_APPLY
+        unset: logs what it would do and changes nothing."""
+        if not self.cfg.auto_switch or self.deps.restore is None:
+            return None
+        from . import switch_live
+        with self.mu:
+            if id in self.switching or id in self.demote_running \
+                    or (id in self.promote_running and not from_promote):
+                return None
+            self.switching.add(id)
+        try:
+            db = self._open()
+            row = self.state.get(db, id)
+            if row is None or row["state"] not in ("offloaded", "failed"):
+                return None
+            plex = self.deps.switch_plex() if self.deps.switch_plex else switch_live.Plex()
+            kw = {"path_map": self.cfg.path_map, "tierfs_mount": self.cfg.tierfs_mount,
+                  "server_url": os.environ.get("TIERING_PLEX_PLAYER_URL") or None}
+            if self.deps.switch_mapper:
+                kw["mapper"] = self.deps.switch_mapper
+            res = switch_live.auto_switch(db, row, plex, apply=self.cfg.apply,
+                                          restore=self.deps.restore, **kw)
+        except switch_live.PlexRCError as e:
+            log.warning("auto switch %s: %s", id, e)
+            return None
+        except Exception as e:
+            log.error("auto switch %s raised %s: %s", id, type(e).__name__, e)
+            return None
+        finally:
+            with self.mu:
+                self.switching.discard(id)
+        out = res["outcome"]
+        if out in ("no_player_control", "no_restore_path", "mapping_failed"):
+            self._once(f"auto_switch_{out}", id, why=why, reason=res["detail"][:200])
+        elif out == "switched":
+            self._alert("auto_switch", id, why=why, outcome=out)
+            if id in self.flagged:
+                self.flagged.discard(id)
+                self._kv_set(self._open(), "flagged", sorted(self.flagged))
+        return out
+
+    def _spawn_switch_or(self, id, why, otherwise):
+        """Run the automatic switch for `id` in its own thread (the pass must not wait for a
+        restore); when it does not switch, call `otherwise` (the plain auto restore, or None)."""
+        if not self.cfg.auto_switch or self.deps.restore is None:
+            if otherwise:
+                otherwise()
+            return
+
+        def run():
+            if self._auto_switch(id, why) != "switched" and otherwise:
+                otherwise()
+        self._spawn(run)
+
     def _auto_restore(self, id, why):
         """The exact copy is bad (bad_chunk, or a remote that is permanently short): when
         TIERING_AUTO_RESTORE is on, bring the file back as the restore path's release, in
@@ -1504,6 +1572,7 @@ class Runner:
             self._note_failure(now, f"bad chunk on {id[:8]}")
             if not self.cfg.apply:
                 log.error("dry run: would fail %s: %s", id, note)
+                self._spawn_switch_or(id, "bad_chunk", None)  # logs what it would do
                 return
             if not self.state.update_if(db, id, row["state"], state="failed", restore_note=note):
                 ev["held"] = True  # the row moved on under us: look again next pass
@@ -1511,12 +1580,14 @@ class Runner:
                 return
             self.state.log_event(db, id, "bad_chunk", {"offset": ev["offset"]})
             self._alert("bad_chunk", id, offset=ev["offset"], lib_path=row.get("lib_path"))
-            self._auto_restore(id, "bad_chunk")
+            self._spawn_switch_or(id, "bad_chunk", lambda: self._auto_restore(id, "bad_chunk"))
             return
         note = f"bad_chunk at offset {ev['offset']}; promote requested"
         self._note_failure(now, f"bad chunk on {id[:8]}")
         if not self.cfg.apply:
             log.error("dry run: would flag %s for promote: %s", id, note)
+            if not row.get("twin_nzb_path"):
+                self._spawn_switch_or(id, "bad_chunk", None)
             return
         if not self.state.update_if(db, id, row["state"], restore_note=note):
             ev["held"] = True  # the row moved on under us: look again next pass
@@ -1526,6 +1597,8 @@ class Runner:
         self.flagged.add(id)
         self._kv_set(db, "flagged", sorted(self.flagged))
         self._alert("bad_chunk", id, offset=ev["offset"], lib_path=row.get("lib_path"))
+        if not row.get("twin_nzb_path"):  # with a twin the promote tries it first and decides
+            self._spawn_switch_or(id, "bad_chunk", None)
 
     def _recheck_then_fail(self, id, ev):
         """Read the chunk again; only when that fails too is the row failed (and, with
@@ -2075,7 +2148,11 @@ class Runner:
             self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}")
             self._alert(f"{what}_failed", id, reason=res.reason)
             if what == "promote" and res.reason == "chunk mismatch":
-                # every copy (upload and twin) gave a bad chunk: the exact file is lost
+                # every copy (upload and twin) gave a bad chunk: if someone is watching and a
+                # restore-path release exists, move them onto it before the viewer reaches the
+                # bad spot; any other outcome falls through to the lost-file flow
+                if self._auto_switch(id, "promote chunk mismatch", from_promote=True) == "switched":
+                    return
                 rd = self.redownloader()
                 if rd is not None:
                     rd.mark_lost(db, id, "a", "chunk mismatch on every copy")
