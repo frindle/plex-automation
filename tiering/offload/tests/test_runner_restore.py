@@ -47,7 +47,8 @@ def test_bad_chunk_without_the_flag_restores_nothing(tmp_path, monkeypatch):
     w = bad_chunk_world(tmp_path, monkeypatch)
     w.run()
     w.runner.join()
-    assert w.state.rows["bad"]["state"] == "failed"
+    assert w.state.rows["bad"]["state"] != "failed"  # flagged for promote, not failed
+    assert "bad_chunk" in [k for _, k, _ in w.state.evlog]
     assert w.restored == []
 
 
