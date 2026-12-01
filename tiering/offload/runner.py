@@ -54,6 +54,11 @@ UNSURE_TRIES = 3  # qualify tries a night for that case, so one indexer blip doe
 PROTECTED_COLUMNS = ("id", "state", "created_ts", "updated_ts", "lib_path")
 REGISTER_BAD_FRAC = 0.05  # missing_local + ambiguous over this share of listed fails register (on_pool is not counted)
 RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
+# ops.UNOBTAINABLE_REASONS: a promote that ends failed with one of these cannot get the exact remote copy
+UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
+                "remote permanently short": "remote permanently short on every copy",
+                "remote unreadable": "remote unreadable on every copy"}
+HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 ORPHAN_NOTES = ("L replaced", RESTORED_NOTE)  # failed rows whose stub the orphan cleanup may remove
 GONE_NOTE = "L gone: removed by the arr or the user"  # kept apart from ORPHAN_NOTES: its stub is not removed
 GONE_DAYS = 7.0  # L missing this long, with the arr saying it has no file for the item (TIERING_L_GONE_DAYS; 0: never)
@@ -628,6 +633,8 @@ class Runner:
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
+        self.hash_fails: dict = {}  # id -> stopped hash builds this process
+        self.hash_retry_at: dict = {}  # id -> not before (clock), after a stopped hash build
         self.hash_waiting: set = set()  # ids whose promote waits for the hash build (logged once)
         self.switching: set = set()  # ids with an automatic live switch running
         self.restore_tried: set = set()  # ids the auto restore has tried (once per id and process)
@@ -1668,6 +1675,8 @@ class Runner:
             id = n[:-5]
             if not n.endswith(".json") or id in self.hash_resumed:
                 continue
+            if self.hash_retry_at.get(id, 0.0) > self.clock():
+                continue  # a build that stopped waits out its back-off
             try:
                 with open(os.path.join(self.cfg.manifests, n)) as f:
                     pending = json.load(f).get("pending") is True
@@ -1685,13 +1694,32 @@ class Runner:
 
             def run(id=id):
                 try:
-                    if self.deps.hash_resume(self._open(), id) is None:
+                    out = self.deps.hash_resume(self._open(), id)
+                    if out is None:
                         # another process is building it (a by-hand switch): look again later
                         self.hash_resumed.discard(id)
+                    elif out is True:
+                        self.hash_fails.pop(id, None)
+                        self.hash_retry_at.pop(id, None)
+                    else:
+                        self._hash_stopped(id)
                 except Exception as e:
                     log.error("hash resume %s raised %s", id, type(e).__name__)
+                    self._hash_stopped(id)
             log.info("resuming the hash build of %s", id)
             self._spawn(run)
+
+    def _hash_stopped(self, id):
+        """A hash build stopped (a read fault, a zero run): the manifest is still pending, so ask
+        again after the same capped doubling delay promotes use, at most HASH_RETRY_MAX times
+        per process. Every try reads the whole file from the remote, so the cap, not the
+        delay, is what bounds the reads; after it only a restart (or a by-hand switch) tries."""
+        with self.mu:
+            n = self.hash_fails[id] = self.hash_fails.get(id, 0) + 1
+            if n >= HASH_RETRY_MAX:
+                return
+            self.hash_retry_at[id] = self.clock() + min(RETRY_DELAY * 2 ** (n - 1), BACKOFF_MAX)
+            self.hash_resumed.discard(id)
 
     def _hash_pending(self, id) -> bool:
         """A substitute whose hash build has not ended: its manifest says `pending`, so there is
@@ -2431,17 +2459,26 @@ class Runner:
         if res.state == "failed":
             self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}")
             self._alert(f"{what}_failed", id, reason=res.reason)
-            if what == "promote" and res.reason == "chunk mismatch":
-                # every copy (upload and twin) gave a bad chunk: if someone is watching and a
-                # restore-path release exists, move them onto it before the viewer reaches the
-                # bad spot; any other outcome falls through to the lost-file flow
-                if self._auto_switch(id, "promote chunk mismatch", from_promote=True) == "switched":
+            if what == "promote" and res.reason in UNOBTAINABLE:
+                # the exact remote copy cannot be had (a bad chunk on every copy, a remote that
+                # stays short, a remote that cannot be read): if someone is watching, move them
+                # onto the next best copy (the planned substitute, else a live search) before
+                # the viewer reaches the bad spot; any other outcome falls through to the
+                # lost-file flow
+                why = UNOBTAINABLE[res.reason]
+                if self._auto_switch(id, "promote " + res.reason, from_promote=True) == "switched":
+                    self.restore_tried.add(id)  # the row is retired: nothing left to restore
                     return
                 rd = self.redownloader()
-                if rd is not None:
-                    rd.mark_lost(db, id, "a", "chunk mismatch on every copy")
+                if (res.reason == "remote permanently short" and self.cfg.auto_restore
+                        and self.deps.restore is not None and id not in self.restore_tried):
+                    # its promote_short_remote event starts the auto restore this pass: a
+                    # nightly re-download of the same row as well would fetch it twice
+                    log.info("%s: left to the auto restore, not marked lost", id)
+                elif rd is not None:
+                    rd.mark_lost(db, id, "a", why)
                 else:
-                    self._once("lost_file", id, reason="chunk mismatch on every copy")
+                    self._once("lost_file", id, reason=why)
                 if id in self.flagged:
                     self.flagged.discard(id)
                     self._kv_set(db, "flagged", sorted(self.flagged))

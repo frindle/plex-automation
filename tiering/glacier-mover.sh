@@ -237,7 +237,7 @@ resume_call() {
 # other data disks instead and writes much faster, but every array disk
 # spins while it copies. A live run turns it on just before its first copy and
 # sets it back to read/modify/write when the run ends (Unraid's help text: Auto
-# selects read/modify/write). Already on (Penn set it) = left alone both ways.
+# selects read/modify/write). Already on (the owner set it) = left alone both ways.
 # The value to restore waits in TURBO_STATE, so a run that was killed before it
 # could set it back is undone by the next run.
 TURBO_TRIED=0; TURBO_ON=0

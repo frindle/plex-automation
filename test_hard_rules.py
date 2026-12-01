@@ -202,7 +202,7 @@ def test_one_name_ending_the_other_needs_a_matching_year():
 
 
 def test_confirmed_alias_is_the_matched_show():
-    # Penn 2026-11-14: Sonarr's 'Has Fallen' is the show released as 'Apollo Has Fallen'.
+    # The owner 2026-11-14: Sonarr's 'Has Fallen' is the show released as 'Apollo Has Fallen'.
     assert _spin('Apollo.Has.Fallen.S02E04.1080p.WEB.h264-GRP', 'Has Fallen') == ('match', None)
     assert ld.confirmed_alias('Apollo Has Fallen S01E01 1080p', 'Has Fallen')
     # Only that exact pair: other names, or the alias against a different show, still go through the guards.
