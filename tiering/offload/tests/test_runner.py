@@ -1074,6 +1074,25 @@ def _fake_intake(monkeypatch, calls):
     mk("qualify", qualify=lambda row, **kw: (calls.append((row, kw)), "result")[1])
 
 
+def test_wiring_reports_unreadable_feeds_only_when_configured(tmp_path, monkeypatch):
+    from offload import wiring
+    import types
+    _fake_intake(monkeypatch, [])
+    got = []
+    nz = types.ModuleType(f"{runner.__package__}.newznab")
+    nz.load_indexers = lambda raw: []
+    nz.NewznabClient = lambda ix, state_path=None, **kw: got.append(kw) or "indexers"
+    monkeypatch.setitem(sys.modules, f"{runner.__package__}.newznab", nz)
+    env = {"TIERING_DB": str(tmp_path / "t.db"), "NEWZNAB_INDEXERS": "[]"}
+    wiring.check(env)
+    assert got == [{}]  # off by default: the client is built exactly as before
+    wiring.check({**env, "ESCALATION_QUEUE_URL": "http://queue.example.test:8080", "ESCALATION_QUEUE_TOKEN": "t" * 32})
+    assert got == [{}, {}]  # all three settings or nothing
+    wiring.check({**env, "ESCALATION_QUEUE_URL": "http://queue.example.test:8080", "ESCALATION_QUEUE_TOKEN": "t" * 32,
+                  "ESCALATION_REPO": "owner/repo"})
+    assert list(got[2]) == ["on_unreadable"] and callable(got[2]["on_unreadable"])
+
+
 def test_wiring_builds_clients_from_env(tmp_path, monkeypatch):
     from offload import wiring
     calls = []

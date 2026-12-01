@@ -280,8 +280,10 @@ class NewznabClient:
                  grab_interval: float | None = None, sleep=time.sleep, clock=time.monotonic,
                  grab_budget: int | None = None, search_budget: int | None = None,
                  min_interval: float | None = None, state_path: str | None = None,
-                 wall=time.time):
+                 wall=time.time, on_unreadable=None):
         self.indexers = list(indexers)
+        # called with (signal, raw answer) when a feed cannot be read at all (see escalate.py)
+        self._on_unreadable = on_unreadable
         self.timeout = timeout
         if grab_interval is None:
             grab_interval = _env_num("NEWZNAB_GRAB_INTERVAL", 1.0)
@@ -706,21 +708,33 @@ class NewznabClient:
         except ET.ParseError:
             root = None
         if root is None:
+            self._unreadable("feed-not-xml", raw)
             raise NewznabError("indexer sent bad xml")
         if root.tag == "error":
             err = _error_for(root.get("code", ""))
             if isinstance(err, ItemFailed):  # a search is not about one item
                 err = NewznabError("indexer error 300")
             raise err
-        out = []
+        out, items = [], 0
         for it in root.iter("item"):
+            items += 1
             try:
                 rel = self._item(ix, it)
             except (ValueError, TypeError, AttributeError):
                 continue  # one bad item does not spoil the rest
             if rel is not None:
                 out.append(rel)
+        if items and not out:  # a feed with items and not one of them usable: the format moved
+            self._unreadable("feed-items-unreadable", raw)
         return out
+
+    def _unreadable(self, signal: str, raw: bytes) -> None:
+        if self._on_unreadable is None:
+            return
+        try:
+            self._on_unreadable(signal, raw)
+        except Exception:  # a report must never fail a search
+            pass
 
     @staticmethod
     def _item(ix: Indexer, it) -> Release | None:
