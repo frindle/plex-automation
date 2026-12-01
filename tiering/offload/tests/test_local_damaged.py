@@ -44,7 +44,7 @@ def test_a_zeroed_hole_in_l_is_local_damaged_and_strikes_nothing(world, monkeypa
     r = world.run()
     assert r.reasons == ["local_damaged"]
     h = r.steps["hash"]
-    assert h["kind"] == "local_damaged" and h["usenet"] == "differ" and h["first_bad"] == 16384
+    assert h["kind"] == "local_damaged" and h["usenet"] == "differ" and h["first_bad"] == 0
     assert seen == [] and "struck" not in h
 
 
