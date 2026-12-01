@@ -17,8 +17,9 @@ install)
 start)
   "$0" stop >/dev/null 2>&1
   rm -f "$S/block"
-  ( cd "$S" && XDG_CONFIG_HOME="$S/cfg" E2E_STATE="$S" setsid nohup "$S/v/bin/python" "$S/run_shim.py" >"$S/shim.log" 2>&1 </dev/null 9>&- & echo $! >"$S/shim.pid" )
-  if [ -n "${2:-}" ]; then ( setsid nohup "$S/v/bin/python" "$S/hello.py" "$2" >/dev/null 2>&1 </dev/null 9>&- & echo $! >"$S/hello.pid" ); fi
+  ( cd "$S" && XDG_CONFIG_HOME="$S/cfg" E2E_STATE="$S" exec setsid nohup "$S/v/bin/python" "$S/run_shim.py" ) >"$S/shim.log" 2>&1 </dev/null 9>&- &
+  echo $! >"$S/shim.pid"
+  if [ -n "${2:-}" ]; then ( exec setsid nohup "$S/v/bin/python" "$S/hello.py" "$2" ) >/dev/null 2>&1 </dev/null 9>&- & echo $! >"$S/hello.pid"; fi
   sleep 3; "$0" status ;;
 stop)
   for f in shim hello; do [ -f "$S/$f.pid" ] && kill "$(cat "$S/$f.pid")" 2>/dev/null; rm -f "$S/$f.pid"; done
