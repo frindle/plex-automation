@@ -1468,10 +1468,25 @@ class Runner:
             self._fail_bad_chunk(db, id, row, ev, now)
 
     def _fail_bad_chunk(self, db, id, row, ev, now):
-        """The row is not failed here: a bad read may be one bad copy only. A promote (first in
-        line, whether or not the hot set wants the file) verifies every chunk and uses failover
-        and the twin. Only a promote that ends `failed` (mismatch on every copy) makes the file
-        lost (see `_after`)."""
+        """With TIERING_AUTO_RESTORE the row is failed and swapped for the restore path's
+        release at once. Without it the row is not failed here: a bad read may be one bad copy
+        only. A promote (first in line, whether or not the hot set wants the file) verifies
+        every chunk and uses failover and the twin. Only a promote that ends `failed`
+        (mismatch on every copy) makes the file lost (see `_after`)."""
+        if self.cfg.auto_restore:
+            note = f"bad_chunk at offset {ev['offset']}"
+            self._note_failure(now, f"bad chunk on {id[:8]}")
+            if not self.cfg.apply:
+                log.error("dry run: would fail %s: %s", id, note)
+                return
+            if not self.state.update_if(db, id, row["state"], state="failed", restore_note=note):
+                ev["held"] = True  # the row moved on under us: look again next pass
+                self.pending_bad[id] = ev
+                return
+            self.state.log_event(db, id, "bad_chunk", {"offset": ev["offset"]})
+            self._alert("bad_chunk", id, offset=ev["offset"], lib_path=row.get("lib_path"))
+            self._auto_restore(id, "bad_chunk")
+            return
         note = f"bad_chunk at offset {ev['offset']}; promote requested"
         self._note_failure(now, f"bad chunk on {id[:8]}")
         if not self.cfg.apply:
@@ -2011,16 +2026,11 @@ class Runner:
             self._alert(f"{what}_failed", id, reason=res.reason)
             if what == "promote" and res.reason == "chunk mismatch":
                 # every copy (upload and twin) gave a bad chunk: the exact file is lost
-                if self.cfg.auto_restore:
-                    # the restore path's release is the repair; it replaces the file, so the
-                    # arr re-download does not also run
-                    self._auto_restore(id, "bad_chunk")
+                rd = self.redownloader()
+                if rd is not None:
+                    rd.mark_lost(db, id, "a", "chunk mismatch on every copy")
                 else:
-                    rd = self.redownloader()
-                    if rd is not None:
-                        rd.mark_lost(db, id, "a", "chunk mismatch on every copy")
-                    else:
-                        self._once("lost_file", id, reason="chunk mismatch on every copy")
+                    self._once("lost_file", id, reason="chunk mismatch on every copy")
                 if id in self.flagged:
                     self.flagged.discard(id)
                     self._kv_set(db, "flagged", sorted(self.flagged))

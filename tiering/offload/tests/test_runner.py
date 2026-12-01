@@ -556,8 +556,9 @@ def test_bad_chunk_that_reads_fine_again_does_not_fail_the_row(tmp_path, monkeyp
 
 
 def test_bad_chunk_that_still_fails_the_recheck_fails_the_row(tmp_path, monkeypatch):
+    # with auto-restore on the row fails at once; without it the row is flagged for promote
     ev = tmp_path / "events.jsonl"
-    w = World(tmp_path, monkeypatch, events=str(ev))
+    w = World(tmp_path, monkeypatch, events=str(ev), auto_restore=True)
     w.runner.deps = dataclasses.replace(w.runner.deps, recheck=lambda db, row, offset: False)
     w.row("bad", 1, w.movie(1), "offloaded")
     _bad_event(ev, "bad", 4096)
