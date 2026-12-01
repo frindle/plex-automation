@@ -49,6 +49,8 @@ STUCK_AFTER = 3 * 3600.0  # a promote running this long is reported as stuck
 REGISTER_LEAD = 3600.0  # register this long before the demote window opens
 REGISTER_RETRY = 600.0  # a register an arr or Plex did not answer is tried again this much later
 REGISTER_TRIES = 4  # tries a night for that case; the alert goes out when the last one fails
+UNSURE_RETRY = 2700.0  # a demote the indexers could not answer for (nzb_unsure) is tried again this much later
+UNSURE_TRIES = 3  # qualify tries a night for that case, so one indexer blip does not cost the night
 PROTECTED_COLUMNS = ("id", "state", "created_ts", "updated_ts", "lib_path")
 REGISTER_BAD_FRAC = 0.05  # missing_local + ambiguous over this share of listed fails register (on_pool is not counted)
 RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
@@ -588,6 +590,7 @@ class Runner:
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
         self.restore_tried: set = set()  # ids the auto restore has tried (once per id and process)
+        self.unsure_retry: dict = {}  # id -> (night start, qualify tries, not before): nzb_unsure retries
         self.orphan_logged: set = set()  # (id, what): orphan cleanup notes, logged once per id
         self._seed_alerted()
         self.demote_running: set = set()
@@ -1875,7 +1878,10 @@ class Runner:
         block = self._demote_block(now, promotes_planned=bool(pjobs))
         n = self._tonight(now)
         tried = n.setdefault("tried", []) if n is not None else []
-        todo = [] if block else [r for r in dcands if r["id"] not in tried]
+        with self.mu:  # nzb_unsure rows wait out their retry delay
+            waiting = {i for i, (s, _, t) in self.unsure_retry.items()
+                       if n is not None and s == n["start"] and t > now}
+        todo = [] if block else [r for r in dcands if r["id"] not in tried and r["id"] not in waiting]
         # Said once when the reason changes, not on every pass (a failure early in the night
         # otherwise repeats its line every minute until morning).
         if block != self.last_block:
@@ -2118,6 +2124,28 @@ class Runner:
             if read:
                 self._rebase_atime(db, id)  # qualify read the whole file itself
 
+    def _retry_unsure(self, n, id, q, now):
+        """The indexers could not answer for the row's NZB (an error, a 429, a spent budget):
+        not the row's trouble, so it is tried again UNSURE_RETRY later tonight, up to
+        UNSURE_TRIES qualifies a night, not a whole night later. Only the NZB step: a later
+        step's unsure has already read the whole file, and a grab_failed counts the row's
+        own failed nights, which a second try the same night would inflate."""
+        nzb = (getattr(q, "steps", None) or {}).get("nzb") or {}
+        if n is None or list(q.reasons) != ["nzb_unsure"] or nzb.get("why") == "grab_failed":
+            return
+        with self.mu:
+            start, tries, _ = self.unsure_retry.get(id, (n["start"], 0, 0.0))
+            tries = (tries if start == n["start"] else 0) + 1
+            if tries >= UNSURE_TRIES:
+                self.unsure_retry[id] = (n["start"], tries, 0.0)
+                return  # stays tried: the next night tries it again
+            self.unsure_retry[id] = (n["start"], tries, now + UNSURE_RETRY)
+            if id in n.get("tried", []):
+                n["tried"].remove(id)
+                self._save_night()
+        log.info("demote %s: indexers could not answer (%s); trying again in %d min (try %d of %d tonight)",
+                 id, nzb.get("why") or "partial search", UNSURE_RETRY // 60, tries + 1, UNSURE_TRIES)
+
     def _demote_inner(self, db, id, now):
         cfg, st = self.cfg, self.state
         n = self._tonight(now)
@@ -2165,6 +2193,7 @@ class Runner:
             if not q.ok and any(str(r).endswith("_unsure") for r in q.reasons):
                 # a partial search or a spent budget: not tonight, and nothing is recorded
                 log.info("demote %s not tonight: %s", id, ",".join(q.reasons))
+                self._retry_unsure(n, id, q, now)
                 hs = (getattr(q, "steps", None) or {}).get("hash")
                 if isinstance(hs, dict) and hs.get("kind") == "read_fault":
                     # the upload is L but AltMount served other bytes: playback would too
