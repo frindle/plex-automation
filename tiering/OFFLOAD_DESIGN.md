@@ -443,4 +443,13 @@ Carries a player that is watching the offloaded file onto the restore-path relea
 
 A paused session is switched at once, like a playing one. `TIERING_APPLY` unset or 0: every read-only step runs and the log says what would be sent; nothing is restored or sent. The Plex token is only in the `X-Plex-Token` header; no URL or token is logged.
 
+**Automatic trigger (`TIERING_AUTO_SWITCH`, default on).** `switch_live.auto_switch` is run by the runner, without anyone typing `--switch-live`, when a chunk cannot be repaired:
+- a promote ends `failed` with a chunk mismatch on every copy (the promote runs ahead of the viewer, so this is before the viewer reaches the bad spot), or tierfs reports a `bad_chunk` for a row with no twin (with a twin the promote tries it first and decides);
+- it checks `/status/sessions` for a session on the row. None: nothing happens and nothing is recorded;
+- it then reuses `switch_live` as it is (restore, metadata wait, offset mapping, `playMedia`); a mapping that fails never falls back to the old offset;
+- one switch per row at a time (in-process guard, plus the id lock the restore takes). A row with a running promote (other than the one that just ended) or a running demote is skipped, the same rule that keeps `--mark-failed` rows out of promotes;
+- every attempt that found a session writes an `auto_switch` event with `outcome` (`switched`, `no_player_control`, `no_restore_path`, `mapping_failed`, `dry_run`) and a `detail`, so a read-only job can count them. `no_restore_path` also covers a restore that failed;
+- any outcome but `switched` leaves today's behaviour: the row fails and the automatic re-download takes it, plus the one-time alert `auto_switch_<outcome>` with the reason. `switched` raises the alert `auto_switch`, and the row is not marked lost;
+- `TIERING_APPLY` unset or 0: the read-only steps run, the log says what would happen, outcome `dry_run`, nothing is restored or sent. `TIERING_AUTO_SWITCH=0` turns the trigger off.
+
 Honest limits: the player reopens the file (a few seconds of rebuffer, and its audio and subtitle choice may reset); which apps honour a proxied `playMedia` is unverified, as is the exact offset unit and `containerKey` behaviour per app; the offset mapping can fail on quiet or very different cuts, and then the player is left alone; the address the player is told must be reachable from the player (`TIERING_PLEX_PLAYER_URL`). Only the fakes in `tests/test_switch_live.py` have exercised the Plex side.
