@@ -107,7 +107,9 @@ one_live_mount || fail "the host does not see one live FUSE mount at $F: $(host_
 until_ 10 "the mount in the probe container" probe_has_mount
 docker exec "$PROBE" ls "$F" >/dev/null || fail "the probe container cannot list $F"
 [ "$(docker exec tiering python -m offload.supervise --health)" = ok ] || fail "--health is not ok"
-docker logs tiering 2>&1 | grep -q "runner starting (dry run)" || fail "the runner did not start as a dry run"
+# grep without -q reads to the end: with pipefail, -q exits at the first match and docker logs, still writing, dies of
+# SIGPIPE, which fails the pipeline even though the line is there.
+docker logs tiering 2>&1 | grep -F "runner starting (dry run)" >/dev/null || fail "the runner did not start as a dry run"
 ok "healthy; the mount reaches the host and a container started before it"
 # A container created while the mount is up, the way a Plex or arr update recreates one. Step 6 checks it
 # gets the new mount after a tierfs restart.
