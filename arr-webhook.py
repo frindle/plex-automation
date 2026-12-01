@@ -636,7 +636,7 @@ UPGRADE_STATE_PATH = os.environ.get('UPGRADE_STATE_PATH', '/data/upgrade_batch_s
 # (/run-stalled-seeds, dry-run by default) still works regardless of this
 # flag — this only gates the automatic weekly background removal.
 STALL_AUTOMATION_ENABLED = os.environ.get('STALL_AUTOMATION_ENABLED', 'false').lower() in ('1', 'true', 'yes')
-# Upgrade-lane cap. Penn, 2026-11-15: first "cap the backlog at 30 torrents",
+# Upgrade-lane cap. The owner, 2026-11-15: first "cap the backlog at 30 torrents",
 # then "remove the standing queue in deluge and just add an upgrade when one
 # finishes". So the default is Deluge's 10 active-download slots: untouched
 # upgrade torrents beyond it are dropped (anything with progress is always
@@ -647,7 +647,7 @@ UPGRADE_LANE_MAX = int(os.environ.get('UPGRADE_LANE_MAX', '10'))
 # torrents on these labels that have seeded SEED_RETIRE_DAYS, in a swarm with
 # more than SEED_RETIRE_MIN_SWARM other seeds, stop seeding (download copy
 # deleted only when the library verifiably holds every video). 0 days = off.
-# 180 matches Penn's earlier six-month target for unseeding (STALL_SEED_MIN_DAYS).
+# 180 matches the owner's earlier six-month target for unseeding (STALL_SEED_MIN_DAYS).
 SEED_RETIRE_DAYS = int(os.environ.get('SEED_RETIRE_DAYS', '180'))
 SEED_RETIRE_MIN_SWARM = int(os.environ.get('SEED_RETIRE_MIN_SWARM', str(STALL_MIN_SWARM_SEEDS)))
 SEED_RETIRE_PER_RUN = int(os.environ.get('SEED_RETIRE_PER_RUN', '100'))
@@ -657,16 +657,16 @@ SEED_RETIRE_INTERVAL = int(os.environ.get('SEED_RETIRE_INTERVAL', str(86400)))
 # updates two hours apart retired two batches of 100).
 SEED_RETIRE_STATE = os.environ.get('SEED_RETIRE_STATE', '/data/seed_retire_state.json')
 SEED_RETIRE_FIRST_DELAY = 900
-# Idle rule (Penn, 11-15: "can we do variable based on seeding activity?"): a
+# Idle rule (the owner, 11-15: "can we do variable based on seeding activity?"): a
 # managed torrent that has uploaded nothing for SEED_IDLE_DAYS retires once it
 # has seeded SEED_IDLE_MIN_DAYS. One still uploading keeps seeding at any age
-# (Penn, 11-15: "if its seeding actively i want to leave it"): with the idle
+# (the owner, 11-15: "if its seeding actively i want to leave it"): with the idle
 # rule on, SEED_RETIRE_DAYS only puts idle torrents past it first in line. The
 # idle floor never drops below SEED_DAYS (remove_torrent would only defer it).
 # 0 idle days = idle rule off (then SEED_RETIRE_DAYS alone retires by age).
 SEED_IDLE_DAYS = int(os.environ.get('SEED_IDLE_DAYS', '14'))
 SEED_IDLE_MIN_DAYS = max(int(os.environ.get('SEED_IDLE_MIN_DAYS', str(SEED_DAYS))), SEED_DAYS)
-# Earner set (Penn, 11-21: keep the top earners seeding, yes). The labeled torrents
+# Earner set (the owner, 11-21: keep the top earners seeding, yes). The labeled torrents
 # with the most total_uploaded are never retired or unseeded as stalled. 0 = off.
 SEED_KEEP_TOP_EARNERS = int(os.environ.get('SEED_KEEP_TOP_EARNERS', '30'))
 UPGRADE_LANE_LABELS = (SONARR_UPG_LABEL, RADARR_UPG_LABEL, SONARR_UPG_PRIORITY_LABEL, RADARR_UPG_PRIORITY_LABEL)
@@ -1207,7 +1207,7 @@ def _torrent_inflight_state(torrent_hash):
 
 def release_inflight_superseded(torrent_hash, state, progress, resume=True):
     """A superseded torrent that has NOT finished must be allowed to finish,
-    never removed (Penn's policy: the label is `superseded`, lift the speed
+    never removed (the owner's policy: the label is `superseded`, lift the speed
     limit, let it download to 100% and seed; cleanup_superseded reaps it after
     SEED_DAYS). The radarr-upgrade/sonarr-upgrade lanes carry a per-torrent
     max_download_speed that PERSISTS after relabel (the `superseded` label has
@@ -1562,7 +1562,7 @@ def _arr_tracker_of(local_path, cache):
 
 
 def rar_set_action(rset, cache=None, contents=None):
-    """Unpack or delete one library RAR set (Penn, 2026-11-07).
+    """Unpack or delete one library RAR set (the owner, 2026-11-07).
     -> {'action': 'unpack'|'delete'|'skip'|'error', 'reason': str, 'arr': title}
     delete: the owning Sonarr series has a file for every episode in the set,
             or the owning Radarr movie has a file.
@@ -3564,7 +3564,7 @@ def cleanup_stalled_seeds(dry_run=False):
             if prev is None:
                 continue
             if h in earners:
-                continue  # top earner: keeps seeding (Penn, 11-21)
+                continue  # top earner: keeps seeding (the owner, 11-21)
             if info.get('seeding_time', 0) < STALL_SEED_MIN_DAYS * 86400:
                 continue
             gained = uploaded - prev.get('total_uploaded', 0)
@@ -6387,7 +6387,7 @@ def monthly_search_scheduler():
     key so neither starves), and no pass starts once WEEKLY_UPGRADE_QUOTA
     confirmed upgrades have been queued in the rolling 7-day window.
 
-    With the lane cap on, this is a refill, not a standing queue (Penn,
+    With the lane cap on, this is a refill, not a standing queue (the owner,
     2026-11-15): a pass runs only while the lane has free slots, and it
     searches at most that many items, so a finished upgrade frees a slot and
     the next poll adds one. If Deluge can't report the lane, the poll is
@@ -6575,7 +6575,7 @@ def retire_old_seeds(dry_run=False):
     (deluge_trim.seed_retire_picks): seeded SEED_RETIRE_DAYS ('age'), or seeded
     SEED_IDLE_MIN_DAYS with no upload for SEED_IDLE_DAYS ('idle'). At most
     SEED_RETIRE_PER_RUN per run, aged-out first. Files are always kept
-    (11-15, Penn: "we're linking them, so we need to keep them"): Sonarr and
+    (11-15, the owner: "we're linking them, so we need to keep them"): Sonarr and
     Radarr import by hardlink (their logs show it), so deleting the download
     copy frees no space and only loses the chance to seed it again. The link
     count can't tell a hardlink from a copy here (shfs on /mnt/user always
@@ -6677,7 +6677,7 @@ def seed_retire_scheduler():
 def refresh_metadata_on_grab(data, source):
     """Best-effort metadata refresh on Grab.
 
-    Penn hit this live: an episode downloaded but Sonarr refused to import
+    The owner hit this live: an episode downloaded but Sonarr refused to import
     because the episode title in its DB was still 'TBA' (metadata never
     refreshed after grab). Pulling fresh metadata at grab time via a
     RefreshSeries/RefreshMovie command fixes it. Best-effort only — any
@@ -8315,7 +8315,7 @@ def _find_torrent_by_filepath(torrents, filepath):
     return None, None
 
 
-# Check before the duplicate cleanup removes a copy (Penn 11-15: have the model confirm correct matches).
+# Check before the duplicate cleanup removes a copy (the owner 11-15: have the model confirm correct matches).
 # Code guards (llm_decide.dupe_conflict: episodes, years, edition tags, running times) keep both files in every
 # mode. Then the model (kind dupe_confirm, free layers only) is asked whether the two files are the same media:
 # LLM_DUPE_CONFIRM = off | shadow (default: ask and log, change nothing) | enforce (remove a copy only on a
@@ -8354,7 +8354,7 @@ def _dupe_facts(entry, keeper, loser):
     return facts
 
 
-# Pairs a check kept, or (in shadow) the model doubted, listed in the report so Penn can look at each one
+# Pairs a check kept, or (in shadow) the model doubted, listed in the report so the owner can look at each one
 # ("never keeping dupes of the exact same media": a kept pair is not left quietly). Capped per run.
 DUPE_REVIEW_MAX = 200
 
@@ -8527,7 +8527,7 @@ def plex_dupe_fix():
             })
             continue
         media_list = present
-        # Score each Media: (HEVC, resolution_rank, size_gb). Higher wins. Penn always keeps HEVC over any
+        # Score each Media: (HEVC, resolution_rank, size_gb). Higher wins. The owner always keeps HEVC over any
         # other codec, even a higher-resolution one.
         res_rank = {'4k': 4, '2160': 4, '1080': 3, '720': 2, '576': 1, '480': 1, None: 0}
         def score(m):

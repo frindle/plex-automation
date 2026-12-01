@@ -96,7 +96,7 @@ CACHE_KINDS = frozenset({'import_identity', 'dupe_confirm', 'torrent_error', 'un
 # Per-kind answer lifetime in hours (LLM_ANSWER_TTL_H_<KIND> overrides). Two files' names don't change, so a
 # dupe answer holds for a month; the rest use LLM_ANSWER_TTL_H.
 ANSWER_TTL_H = {'dupe_confirm': 720.0, 'torrent_error': 24.0, 'unregistered_triage': 24.0, 'stuck_import': 24.0, 'stuck_upgrade_tag': 24.0, 'duplicate_folder': 24.0, 'audit_findings': 24.0, 'arr_health': 24.0}
-# Kinds that never use a paid layer, in any mode (Penn 11-15: paid services only for time-sensitive work such as
+# Kinds that never use a paid layer, in any mode (the owner 11-15: paid services only for time-sensitive work such as
 # grab-time decisions and upgrades). They wait for the free layers, then fall back to the caller's rules action.
 FREE_ONLY_KINDS = frozenset({'dupe_confirm', 'torrent_error', 'unregistered_triage', 'stuck_import', 'stuck_upgrade_tag', 'duplicate_folder', 'audit_findings', 'arr_health'})
 UNRAID_MODEL = 'qwen3:14b'
@@ -842,7 +842,7 @@ def build_layers(kind, env, transport=None, http=None, claude_client=None, now=t
 
 MODES = ('off', 'shadow', 'enforce')
 # Kinds added after the first three: off unless LLM_MODE_<KIND> is set, so a deploy never starts them before
-# their back-test (Penn 11-19: back-test first).
+# their back-test (the owner 11-19: back-test first).
 OPT_IN_KINDS = frozenset({'torrent_error', 'unregistered_triage', 'stuck_import', 'stuck_upgrade_tag', 'duplicate_folder', 'audit_findings', 'arr_health'})
 
 
@@ -1337,7 +1337,7 @@ def run_chain(kind, facts, layers, store, now, wait_min, env, hold_http=None):
             return res
     co = claude_only(env)
     if local is None and unraid is None and not (co and 'claude' in layers):
-        # Paid layers are only a backup for the free ones (Penn, 2026-11-16). With no free layer configured,
+        # Paid layers are only a backup for the free ones (the owner, 2026-11-16). With no free layer configured,
         # nothing is asked and the rules stand. The queue layer alone never opens the paid layers either.
         if res['decision'] is None:
             res['error'] = ('queue ' + str(res['queue'].get('pass') or 'failed')) if res['queue'] is not None \

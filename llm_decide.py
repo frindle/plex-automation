@@ -22,7 +22,7 @@ KINDS = {
 MIN_CONFIDENCE = 0.75
 MIN_SEEDERS = 10
 
-# Penn's standing preferences, shown to the model. Advisory only: apply_hard_rules() enforces the
+# The owner's standing preferences, shown to the model. Advisory only: apply_hard_rules() enforces the
 # non-negotiable ones in code. Edit here, not in the prompts.
 POLICY = {
     'upgrade_gate': (
@@ -41,18 +41,18 @@ POLICY = {
         'the candidate has 5.1 or more audio channels, the existing file has fewer, and hdr_surround_available is '
         'false (no HDR release with 5.1 audio is available). '
         'Also reject a candidate that is not x265 (x264, AV1 or any other codec) replacing an x265 file, even at a '
-        'higher resolution, a better source tier or with HDR: Penn always keeps HEVC over any other codec. '
+        'higher resolution, a better source tier or with HDR: the owner always keeps HEVC over any other codec. '
         '2. Allow, even when the candidate is much bigger: a higher resolution; a better source tier (Bluray or '
         'Remux over a WEB-DL, WEBRip or HDTV file); HDR10 or disc Dolby Vision (Bluray/Remux) over SDR; lossless '
         'or Atmos audio over lossy; replacing an AV1 file (many Plex clients cannot play AV1 directly); a PROPER '
         'or REPACK (it fixes a broken release); a replacement of a poor release group. '
         '3. Allow: an x265 candidate replacing a file that is not x265, whatever its size, resolution or source '
-        'tier: Penn always prefers HEVC. A re-encode of a WEB-DL counts. '
+        'tier: the owner always prefers HEVC. A re-encode of a WEB-DL counts. '
         '4. Allow at the same resolution and source tier: a candidate at least 1.4 times the existing size (a '
         'higher-bitrate encode is better quality); or a smaller candidate with '
         'the same codec (saves space). '
         '5. Throttle: same resolution and source tier from a different release group when no rule above '
-        'applies. Sonarr and Radarr rank release groups by Penn\'s preferences, which these facts do not show. '
+        'applies. Sonarr and Radarr rank release groups by the owner\'s preferences, which these facts do not show. '
         '6. Anything else is a sidegrade (for example the same group at about the same size): reject it. '
         'Private-tracker ratio matters: prefer freeleech. freeleech is full, partial or no. '
         'For a season pack, episodes is how many episodes it holds, size_gb is the whole pack and '
@@ -63,7 +63,7 @@ POLICY = {
     'import_identity': (
         'Answer match only when title AND year both agree with the matched item. A different year, a remake, a '
         'reboot or a different series is a mismatch. Doubled year tokens (Title.2015.2015) are not a mismatch. '
-        'Use unsure whenever the evidence is thin; unsure sends Penn a notification instead of importing. '
+        'Use unsure whenever the evidence is thin; unsure sends the owner a notification instead of importing. '
         "For Sonarr, queue titles usually carry no year and matched_year is the series' first-air year: judge the "
         'series name (and season/episode if present); a missing year is not a mismatch. A later season (S02, S03...) '
         'can air in the first-air year or any year after it. '
@@ -73,7 +73,7 @@ POLICY = {
         'release, a late-December premiere).'),
     'dupe_confirm': (
         'Plex lists two files under one library item. The duplicate cleanup keeps the keeper file and removes the '
-        'other file, because Penn never keeps two copies of exactly the same media. Answer same only when both '
+        'other file, because the owner never keeps two copies of exactly the same media. Answer same only when both '
         'files hold the same film, or the same episode(s) of the same show, in the same cut: a different '
         'resolution, codec, size, release group or source is still the same media. Answer different when they '
         'are different films or episodes, a remake or another year, or a different cut or edition (Extended, '
@@ -329,7 +329,7 @@ def sdr_over_hdr(facts):
 
 
 def non_hevc_over_hevc(facts):
-    """A candidate of a known codec other than HEVC that would replace an HEVC file. Penn always keeps HEVC.
+    """A candidate of a known codec other than HEVC that would replace an HEVC file. The owner always keeps HEVC.
     An unknown codec on either side means no (the model decides)."""
     if not isinstance(facts, dict):
         return False
@@ -341,7 +341,7 @@ def non_hevc_over_hevc(facts):
 
 
 def sdr_surround_exception_possible(facts):
-    """Penn's one exception to keeping HDR: the SDR candidate brings 5.1 audio the HDR file lacks. True when the
+    """The owner's one exception to keeping HDR: the SDR candidate brings 5.1 audio the HDR file lacks. True when the
     channel facts allow it, so the caller should look for an HDR release with 5.1 audio (hdr_surround_available)."""
     if not sdr_over_hdr(facts):
         return False
@@ -366,8 +366,8 @@ def upgrade_comparison(context):
         parts.append('source tier %s (%s vs %s)' % (word, _TIER_NAME[t_new], _TIER_NAME[t_old]))
     c_new, c_old = _codec_family(context.get('codec')), _codec_family(context.get('existing_codec'))
     if c_new and c_old:
-        note = ' (loses HEVC: Penn always keeps HEVC)' if c_old == 'x265' and c_new != 'x265' else \
-            ' (gains HEVC: Penn always prefers HEVC)' if c_new == 'x265' and c_old != 'x265' else ''
+        note = ' (loses HEVC: the owner always keeps HEVC)' if c_old == 'x265' and c_new != 'x265' else \
+            ' (gains HEVC: the owner always prefers HEVC)' if c_new == 'x265' and c_old != 'x265' else ''
         parts.append('codec %s -> %s%s' % (c_old, c_new, note))
     ratio = _size_ratio(context)
     if ratio is None and context.get('size_gb') is None and _num_or_none(context.get('existing_size_gb')):
@@ -631,15 +631,15 @@ _ARTICLES = frozenset(('the', 'a', 'an'))
 _LOOKALIKE = str.maketrans('013457', 'oieast')
 
 
-# Release names Penn confirmed are the matched title, for pairs no general rule can safely accept:
+# Release names the owner confirmed are the matched title, for pairs no general rule can safely accept:
 # (release show name, matched title), both as _title_tokens joined by spaces.
 _CONFIRMED_ALIASES = frozenset((
-    ('apollo has fallen', 'has fallen'),  # Penn 2026-11-14: Sonarr's 'Has Fallen' is released as 'Apollo Has Fallen'
+    ('apollo has fallen', 'has fallen'),  # the owner 2026-11-14: Sonarr's 'Has Fallen' is released as 'Apollo Has Fallen'
 ))
 
 
 def confirmed_alias(queue_title, matched_title):
-    """True when Penn has confirmed this release name is the matched title."""
+    """True when the owner has confirmed this release name is the matched title."""
     return (release_show_name(queue_title), ' '.join(_title_tokens(str(matched_title or '')))) in _CONFIRMED_ALIASES
 
 

@@ -185,7 +185,7 @@ def test_exhausted_chain_returns_rules(tmp_path):
 
 
 def test_no_free_layer_never_pays(tmp_path):
-    # Paid is only a backup for the free layers (Penn, 2026-11-16): with none configured the rules stand.
+    # Paid is only a backup for the free layers (the owner, 2026-11-16): with none configured the rules stand.
     http = FakeHttp({'api.darkbloom.dev': chat('reject')})
     claude = FakeClaude('reject')
     out, info, rows = run(tmp_path, Clock(), http, env={'DARKBLOOM_CLOUD_API_KEY': KEY, 'ANTHROPIC_API_KEY': 'sk-fake'},

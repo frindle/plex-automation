@@ -4,7 +4,7 @@ Bug: is_upgrade_radarr() used to return 'old_gap' for a first-time grab of an
 old catalog movie (no file on disk, release year older than a rolling cutoff),
 which the Grab handler then labeled 'radarr-upgrade'. So brand-new grabs of old
 films (e.g. "10 Things I Hate About You" 1999, "Save the Last Dance" 2001) were
-mislabeled as upgrades. Penn: "upgrade should only go to upgrade."
+mislabeled as upgrades. The owner: "upgrade should only go to upgrade."
 
 Fix: is_upgrade_radarr() returns 'upgrade' iff the movie already has a file,
 else None. No-file grabs -- of ANY release year -- are new downloads and keep

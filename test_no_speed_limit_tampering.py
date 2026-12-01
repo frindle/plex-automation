@@ -1,5 +1,5 @@
 """Regression: background jobs must never change a torrent's per-torrent speed
-limit except the superseded-release path (Penn's policy). 2026-10-13: a stray
+limit except the superseded-release path (the owner's policy). 2026-10-13: a stray
 maintain_unlimited_upgrade_slots() (30s loop) set max_download_speed=-1 on the
 top 2 upgrade-lane torrents in the queue, silently un-throttling them.
 

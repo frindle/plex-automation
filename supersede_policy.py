@@ -1,4 +1,4 @@
-"""supersede_policy.py -- Penn's rule for torrent supersede decisions."""
+"""supersede_policy.py -- the owner's rule for torrent supersede decisions."""
 
 
 def _check_upgrade_completes(new_torrent):

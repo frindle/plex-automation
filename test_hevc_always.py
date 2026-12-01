@@ -1,4 +1,4 @@
-"""Penn always keeps HEVC over any other codec: the upgrade gate rejects a non-HEVC candidate replacing an HEVC
+"""The owner always keeps HEVC over any other codec: the upgrade gate rejects a non-HEVC candidate replacing an HEVC
 file (hard rule), and /plex-dupe-fix keeps the HEVC copy of a duplicate even when another copy is bigger or
 higher resolution."""
 import llm_decide as ld
@@ -40,7 +40,7 @@ def test_comparison_and_policy_say_hevc():
     assert '(gains HEVC' in ld.upgrade_comparison(dict(BASE, codec='x265', existing_codec='x264'))
     assert 'HEVC' not in ld.upgrade_comparison(dict(BASE, codec='x265', existing_codec='x265'))
     pol = ld.POLICY['upgrade_gate']
-    assert 'Penn always keeps HEVC' in pol and 'whatever its size' in pol
+    assert 'the owner always keeps HEVC' in pol and 'whatever its size' in pol
     assert 'unless it is x264 replacing x265' not in pol
 
 

@@ -1,4 +1,4 @@
-"""Earner set (Penn, 11-21: keep the top earners seeding). The labeled torrents
+"""Earner set (the owner, 11-21: keep the top earners seeding). The labeled torrents
 with the most total_uploaded are never retired (retire_old_seeds) and never
 unseeded as stalled (cleanup_stalled_seeds)."""
 import importlib.util

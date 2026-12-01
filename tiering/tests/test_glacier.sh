@@ -157,7 +157,7 @@ check "source intact after short copy" src disk2 data/Media/a.mkv
 check "short copy removed" gone data/Media/a.mkv
 
 setup skip_list
-NEVER="Downloads Incomplete InfluxDB Docker Documents Sandbox ollama-models appdata system domains Vault bloom-ledger GC timemachine-penn resell-tracker .hidden"
+NEVER="Downloads Incomplete InfluxDB Docker Documents Sandbox ollama-models appdata system domains Vault bloom-ledger GC timemachine-mac resell-tracker .hidden"
 for d in $NEVER; do
   mkf disk2 "data/$d/x.mkv" 1000 300
   mkf disk2 "data/Media/deep/$d/y.mkv" 1000 300
