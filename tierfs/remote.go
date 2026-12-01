@@ -52,7 +52,7 @@ type chunkCheck struct {
 
 // zeroRun is the shortest run of zero bytes taken as a provider-less segment
 // (AltMount zero-fills what it cannot fetch).
-const zeroRun = 4096
+const zeroRun = 128 << 10
 
 // hasZeroRun reports whether b holds zeroRun or more zero bytes in a row.
 func hasZeroRun(b []byte) bool {

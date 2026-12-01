@@ -43,13 +43,19 @@ from . import state as st
 
 log = logging.getLogger(__name__)
 
-ZERO_RUN = 4096  # AltMount zero-fills a segment no provider has; this many zeros in a row is that
+# AltMount zero-fills a whole missing article (about 384-768 KB decoded). Real media holds zero runs
+# of tens of KB (digital silence in LPCM audio), so the threshold is well above that and below
+# half of the smallest article: an article cut by a chunk boundary leaves one side of >= 192 KB.
+ZERO_RUN = 128 * 1024
 SEARCH_COOLDOWN_S = 6 * 3600.0  # a row whose live search found nothing is not searched again sooner
 DEAD_PREFIX = ".dead-"
 
 
+_ZEROS = b"\x00" * ZERO_RUN
+
+
 def has_zero_run(b: bytes, n: int = ZERO_RUN) -> bool:
-    return b"\x00" * n in b
+    return (_ZEROS if n == ZERO_RUN else b"\x00" * n) in b
 
 
 @dataclass
@@ -297,11 +303,27 @@ def _swap_link(lib, new_lib, old_name, target):
     ops._fsync_dir(os.path.dirname(new_lib) or ".")
 
 
+_hashing: set = set()
+_hashing_mu = threading.Lock()
+
+
 def hash_build(db, nid, d: Deps, *, stop: threading.Event | None = None) -> bool:
     """Read the whole middle once, record each chunk's BLAKE3 and refuse any chunk with a zero
     run. On success write the chunk list and the final manifest and return True. On a zero run or
     a read fault the manifest stays pending (tierfs keeps checking for zero runs) and an event
     `substitute_hash_failed` says why."""
+    with _hashing_mu:
+        if nid in _hashing:
+            return False  # already being built in this process
+        _hashing.add(nid)
+    try:
+        return _hash_build(db, nid, d, stop)
+    finally:
+        with _hashing_mu:
+            _hashing.discard(nid)
+
+
+def _hash_build(db, nid, d, stop):
     row = st.get(db, nid)
     if row is None:
         return False

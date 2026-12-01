@@ -13,6 +13,7 @@ import blake3  # noqa: E402
 import pytest  # noqa: E402
 
 MIB = 1 << 20
+KIB = 1 << 10
 SIZE = 64 * MIB
 BLOCK = bytes(range(1, 256))
 DATA = (BLOCK * (SIZE // len(BLOCK) + 1))[:SIZE]  # no zero byte anywhere
@@ -240,7 +241,7 @@ def test_dry_run_changes_nothing(tmp_path, monkeypatch):
 
 def test_missing_segments_in_the_head_stop_before_any_change(tmp_path, monkeypatch):
     bad = bytearray(DATA)
-    bad[2 * MIB:2 * MIB + 8192] = b"\0" * 8192
+    bad[2 * MIB:2 * MIB + 200 * KIB] = b"\0" * (200 * KIB)
     w = world(tmp_path, monkeypatch, data=bytes(bad))
     r = w.sub.substitute_release(w.db, w.row, w.deps)
     assert not r.ok and "missing segments" in r.reason
@@ -266,7 +267,7 @@ def test_hash_build_writes_the_chunk_list_and_drops_pending(tmp_path, monkeypatc
 
 def test_hash_build_stops_on_a_zero_run_and_stays_pending(tmp_path, monkeypatch):
     bad = bytearray(DATA)
-    bad[30 * MIB:30 * MIB + 5000] = b"\0" * 5000  # in the middle
+    bad[30 * MIB:30 * MIB + 200 * KIB] = b"\0" * (200 * KIB)  # in the middle
     w = world(tmp_path, monkeypatch, data=bytes(bad))
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
     row = new_row(w)
