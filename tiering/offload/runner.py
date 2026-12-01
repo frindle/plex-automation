@@ -598,6 +598,7 @@ class Runner:
         self.worker_deaths = 0
         self.promote_started: dict = {}  # id -> start time of a running promote
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
+        self.damaged: dict = {}  # id -> [size, mtime_ns] of an L qualify found damaged (kept in kv)
         self.ops_seq = 0  # last events row read for alerts
         self.flag_seq = 0  # last events row read for weekly flags
         self.want_last: dict = {}  # id -> start of the last wanted attempt (kept in kv)
@@ -798,6 +799,7 @@ class Runner:
         with self.mu:
             self.want_last = {**{str(k): float(v) for k, v in saved.items()}, **self.want_last}
         self.flagged = set(self._kv_get(db, "flagged", []))
+        self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
 
     def _demote_block(self, now, promotes_planned: bool = False) -> str:
         """Why demotes may not run right now, or "" when they may. promotes_planned:
@@ -2196,6 +2198,15 @@ class Runner:
             if os.path.islink(disk) or ls.st_nlink != 1:
                 log.info("demote %s skipped: L is a symlink or has other hardlinks", id)
                 return
+            seen = self.damaged.get(str(id))
+            if seen is not None:
+                if seen == [ls.st_size, ls.st_mtime_ns]:
+                    # the same damaged file: reading 20 GB again every night proves nothing
+                    log.info("demote %s skipped: L is damaged (alerted), waits for a new file", id)
+                    return
+                with self.mu:  # L was replaced: qualify it afresh
+                    self.damaged.pop(str(id), None)
+                self._kv_set(db, "local_damaged", self.damaged)
             g = self.deps.gate(disk)
             if g != "free":
                 log.info("demote %s skipped: glacier gate says %s", id, g)
@@ -2220,6 +2231,15 @@ class Runner:
                        if isinstance(v, dict) and not v.get("ok", True)}
                 st.log_event(db, id, "qualify_failed", {"reasons": list(q.reasons), **(
                     {"steps": bad} if bad else {})})
+                if "local_damaged" in q.reasons:
+                    # L itself has a zeroed hole the upload does not: the library copy plays
+                    # wrong there. One alert; the row waits until L changes (a re-download).
+                    hs = bad.get("hash") or {}
+                    with self.mu:
+                        self.damaged[str(id)] = [ls.st_size, ls.st_mtime_ns]
+                    self._kv_set(db, "local_damaged", self.damaged)
+                    self._once("local_file_damaged", id, first_bad=hs.get("first_bad"),
+                               usenet=hs.get("usenet"))
                 return
             cols = set(getattr(st, "COLUMNS", None) or FALLBACK_COLUMNS) - set(PROTECTED_COLUMNS)
             fields = {k: v for k, v in (q.fields or {}).items() if k in cols}
