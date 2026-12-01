@@ -152,23 +152,28 @@ def session_of(plex, machine, rating_key):
 
 
 def player_control(plex, machine):
-    """(ok, why): can this player take a proxied playMedia? It must be listed by the server
-    (`/clients`) with the `playback` capability; failing that, a proxied timeline poll that
-    the player answers counts. Read-only."""
+    """(ok, why): can this player take a proxied playMedia? It must answer a proxied timeline poll: the
+    server forwards that to the player's control port, as it would a playMedia. Being listed by the server
+    (`/clients`) with `playback` is not enough, since a player whose control port is closed stays listed
+    (the timeline it sends is outbound). A listed player without `playback` is refused without a poll.
+    Read-only."""
+    listed = False
     try:
         for c in plex.get("/clients").get("Server") or []:
             if c.get("machineIdentifier") == machine:
                 caps = str(c.get("protocolCapabilities") or "")
-                if "playback" in caps.split(","):
-                    return True, "advertises playback"
-                return False, "listed but does not advertise playback"
+                if "playback" not in caps.split(","):
+                    return False, "listed but does not advertise playback"
+                listed = True
+                break
         status, _ = plex.call("GET", "/player/timeline/poll",
                               {"wait": 0, "commandID": plex.next_command_id()}, target=machine)
     except PlexRCError as e:
         return False, str(e)
+    where = "advertises playback" if listed else "not listed"
     if status == 200:
-        return True, "not listed, but answers a proxied timeline poll"
-    return False, f"not listed, proxied poll gave HTTP {status}"
+        return True, f"{where} and answers a proxied timeline poll"
+    return False, f"{where}, but a proxied timeline poll gave HTTP {status}"
 
 
 def new_part(plex, rating_key, size):
