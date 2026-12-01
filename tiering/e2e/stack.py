@@ -428,15 +428,38 @@ class Stack:
 
     def start(self, kill_at="", **over):
         assert self.runner is None or self.runner.poll() is not None, "runner already running"
-        self.http_port = free_port()  # a fresh one each start: the last may be taken by now
-        env = self.env(E2E_KILL_AT=kill_at, **over)
-        log = open(self.log_path, "ab")
-        self.runner = subprocess.Popen(
-            [sys.executable, os.path.join(HERE, "runner_shim.py")] + (
-                ["--once"] if over.get("E2E_ONCE") else []),
-            cwd=os.path.join(REPO, "tiering"), env=env, stdout=log, stderr=log)
-        self.procs.append(self.runner)
+        # free_port() closes its socket before the runner binds, so a parallel test worker can take the
+        # port in between. When the runner dies on that bind, start it again on a fresh port.
+        for _ in range(3):
+            self.http_port = free_port()
+            env = self.env(E2E_KILL_AT=kill_at, **over)
+            mark = os.path.getsize(self.log_path) if os.path.exists(self.log_path) else 0
+            log = open(self.log_path, "ab")
+            self.runner = subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "runner_shim.py")] + (
+                    ["--once"] if over.get("E2E_ONCE") else []),
+                cwd=os.path.join(REPO, "tiering"), env=env, stdout=log, stderr=log)
+            self.procs.append(self.runner)
+            if not self._lost_port_race(mark):
+                break
         return self.runner
+
+    def _lost_port_race(self, mark, timeout=15):
+        """True when the runner exited because its health port was taken before it could bind."""
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.runner.poll() is not None:
+                break
+            try:
+                socket.create_connection(("127.0.0.1", self.http_port), timeout=0.5).close()
+                return False  # bound and serving
+            except OSError:
+                time.sleep(0.1)
+        if self.runner.poll() != 1:
+            return False
+        with open(self.log_path, "rb") as fh:
+            fh.seek(mark)
+            return b"Address already in use" in fh.read()
 
     def stop(self, sig=signal.SIGTERM):
         p = self.runner
