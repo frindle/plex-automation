@@ -1,0 +1,122 @@
+"""L itself is the damaged copy: its download zero-filled an article the upload still holds.
+
+Seen live: a 20 GB try row failed the hash compare at 99.2%. Its CRC-checked upload parts held
+data where the file on disk had a 114 KB run of zeros. Striking the listing would have thrown
+away a good upload, and reading 20 GB every night would never change the answer."""
+import json
+import os
+
+import pytest
+
+from test_qualify import IDS, World
+from test_runner_contract import Rig
+from test_usenet_read import post
+from tiering.offload import newznab as nz
+from tiering.offload import qualify as q
+from tiering.offload import state as st
+from tiering.offload import usenet_read as ur
+
+
+@pytest.fixture
+def world(tmp_path):
+    w = World(tmp_path)
+    yield w
+    w.close()
+
+
+def _no_strikes(monkeypatch):
+    seen = []
+    monkeypatch.setattr(nz.NewznabClient, "strike", lambda self, rel: seen.append(rel.guid))
+    return seen
+
+
+def _hole(world, at, n):
+    """L loses n bytes at ``at`` to zeros; the upload and AltMount's copy keep them."""
+    b = bytearray(world.content)
+    b[at:at + n] = b"\0" * n
+    world.lib.write_bytes(bytes(b))
+
+
+def test_a_zeroed_hole_in_l_is_local_damaged_and_strikes_nothing(world, monkeypatch):
+    post(world.prim, world.content, IDS)
+    _hole(world, 20_000, 8192)
+    seen = _no_strikes(monkeypatch)
+    r = world.run()
+    assert r.reasons == ["local_damaged"]
+    h = r.steps["hash"]
+    assert h["kind"] == "local_damaged" and h["usenet"] == "differ" and h["first_bad"] == 0
+    assert seen == [] and "struck" not in h
+
+
+def test_without_the_upload_the_same_bytes_every_read_still_put_the_hole_in_l(world, monkeypatch):
+    _hole(world, 20_000, 8192)
+
+    def no(self, off, n):
+        raise ur.CannotTell("article not on the provider")
+    monkeypatch.setattr(ur.UsenetFile, "read", no)
+    seen = _no_strikes(monkeypatch)
+    r = world.run()
+    assert r.reasons == ["local_damaged"]
+    assert r.steps["hash"]["usenet_why"] == "article not on the provider" and seen == []
+
+
+def test_a_short_zero_run_is_not_enough_to_blame_l(world, monkeypatch):
+    post(world.prim, world.content, IDS)
+    _hole(world, 20_000, q.HOLE_MIN - 1)
+    r = world.run()
+    assert r.reasons == ["hash_mismatch"] and r.steps["hash"]["kind"] == "mismatch"
+
+
+def test_an_upload_with_its_own_zeros_is_still_a_mismatch(world, monkeypatch):
+    bad = bytearray(world.content)
+    bad[20_000:20_000 + 8192] = b"\0" * 8192  # the upload, not L, has the hole
+    post(world.prim, bytes(bad), IDS)
+    world.dav.files[next(iter(world.dav.files))] = bytes(bad)
+    r = world.run()
+    assert r.reasons == ["hash_mismatch"] and r.steps["hash"]["kind"] == "mismatch"
+
+
+def test_hole_in_l():
+    a = bytes(range(1, 256)) * 64
+    holed = a[:100] + b"\0" * 5000 + a[5100:]
+    assert q.hole_in_l(holed, a)
+    assert not q.hole_in_l(a, holed)  # the zeros are on the other side
+    assert not q.hole_in_l(holed[:-1] + b"\1", a)  # one byte L holds that the upload does not
+    assert not q.hole_in_l(holed, a[:-1])  # another length
+    assert not q.hole_in_l(a, a)
+
+
+def test_runner_alerts_once_and_leaves_a_damaged_l_alone_until_it_changes(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    try:
+        row = {"id": "e" * 16, "state": "whole", "lib_path": str(tmp_path / "f.mkv"),
+               "release_name": "X", "size": 5, "sha256": "x"}
+        with open(row["lib_path"], "wb") as fh:
+            fh.write(b"12345")
+        st.upsert(rig.db, row)
+        calls = []
+
+        class Q:
+            ok, reasons, fields = False, ["local_damaged"], {}
+            steps = {"hash": {"ok": False, "kind": "local_damaged", "first_bad": 16384,
+                              "usenet": "differ"}}
+        rig.deps.qualify = lambda r: (calls.append(r["id"]), Q)[1]
+        rig.runner.disk[row["id"]] = row["lib_path"]
+        rig.runner.durations[row["id"]] = 2 * 3600 * 1000
+
+        rig.runner._demote_one(rig.db, row["id"], rig.clock())
+        rig.runner._demote_one(rig.db, row["id"], rig.clock())  # the next night
+        assert len(calls) == 1  # the same damaged file is not read again
+        alerts = [json.loads(x) for x in open(rig.cfg.alerts)]
+        assert [a["kind"] for a in alerts] == ["local_file_damaged"]
+        assert alerts[0]["first_bad"] == 16384 and alerts[0]["id"] == row["id"]
+        assert [e["kind"] for e in st.events(rig.db, row["id"])].count("qualify_failed") == 1
+        assert rig.runner._kv_get(rig.db, "local_damaged", {})[row["id"]]
+
+        with open(row["lib_path"], "wb") as fh:  # a re-download replaced L
+            fh.write(b"123456")
+        os.utime(row["lib_path"], ns=(1, 1))
+        rig.runner._demote_one(rig.db, row["id"], rig.clock())
+        assert len(calls) == 2
+    finally:
+        rig.close()

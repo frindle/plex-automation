@@ -218,12 +218,13 @@ def test_cannot_tell_keeps_the_old_verdict(lib):
         raise ur.CannotTell("packed")
     r, naps = cmp(Reader(data, {CH: 99}), path, no)
     assert r["result"] == "mismatch" and r["usenet"] is None and 30.0 not in naps
+    assert r["usenet_why"] == "packed"
 
 
 def test_a_broken_arbiter_is_never_a_verdict(lib):
     path, data = lib
     r, _ = cmp(Reader(data, {CH: 99}), path, lambda o, n: 1 / 0)
-    assert r["result"] == "mismatch" and r["usenet"] is None
+    assert r["result"] == "mismatch" and r["usenet"] is None and r["usenet_why"] == "error"
 
 
 def test_only_a_few_chunks_are_waited_out(lib, monkeypatch):

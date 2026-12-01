@@ -79,6 +79,7 @@ HASH_FAULT_MAX = 2  # chunks one compare waits out like that; more is a read fau
 # edition (a much larger or smaller encode) falls outside and is skipped.
 SIZE_RATIO_MIN = 0.98
 SIZE_RATIO_MAX = 1.25
+HOLE_MIN = 4096  # zeroed bytes in L, where the upload holds data, that make L the damaged side
 _ZEROS = b"\0" * (64 << 10)  # a run this long in the remote chunk, not in L: zero-filled
 
 
@@ -400,8 +401,8 @@ def _same_samples(reader, remote_path: str, lib_path: str, size: int) -> bool:
 
 
 def _strike(indexers, rel) -> None:
-    """A bad NZB is a strike against its release (it counts only once it repeats on a later
-    night), when the client keeps such marks."""
+    """An unusable NZB (bad byte counts, the wrong size, an upload that is not L) marks its
+    listing bad at once, until BAD_TTL_S passes, when the client keeps such marks."""
     fn = getattr(indexers, "strike", None)
     if fn:
         fn(rel)
@@ -481,6 +482,25 @@ def _pread_all(fd: int, n: int, off: int) -> bytes:
     return bytes(out)
 
 
+def hole_in_l(want: bytes, theirs: bytes) -> bool:
+    """Does ``want`` (L) differ from ``theirs`` (the upload) only where L is zero, in at
+    least HOLE_MIN bytes? Then L is the damaged side: its download zero-filled what the
+    upload holds. Stops at the first byte where L holds data the upload does not."""
+    if len(want) != len(theirs):
+        return False
+    hit, blk = 0, 4096
+    for i in range(0, len(want), blk):
+        a, b = want[i:i + blk], theirs[i:i + blk]
+        if a == b:
+            continue
+        for x, y in zip(a, b):
+            if x != y:
+                if x:
+                    return False
+                hit += 1
+    return hit >= HOLE_MIN
+
+
 def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None = None,
                    rereads: int | None = None, workers: int | None = None,
                    sleep=time.sleep, usenet=None, fault_pauses=None) -> dict:
@@ -507,13 +527,17 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
       "size"        the remote size is not L's;
       "mismatch"    a chunk came back the same wrong bytes on every read, or the upload
                     itself differs from L: the copy is not L;
+      "local_damaged" the upload differs from L only where L is zeroed (HOLE_MIN bytes or
+                    more) and the copy AltMount serves is the upload's bytes: L is the
+                    damaged side, a download that zero-filled lost articles;
       "unstable"    a chunk came back different on each read and never right: a flaky
                     read path, not proof that the copy is bad;
       "read_fault"  the upload is L, but AltMount kept serving other bytes for a chunk:
                     not proof that the copy is bad either.
     The first chunk that cannot be made to match ends the compare (``first_bad`` is its
     offset; ``zero_filled`` says whether the remote bytes hold a zero run that L lacks;
-    ``usenet`` is what the upload said for it: "same", "differ" or None).
+    ``usenet`` is what the upload said for it: "same", "differ" or None, and ``usenet_why``
+    why it said nothing: the CannotTell reason, or "error").
     Read errors that outlast the rereads raise AltMountError.
     """
     chunk = chunk or HASH_CHUNK
@@ -524,7 +548,7 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
     remote_size = reader.size(remote_path)
     out = {"result": "ok", "chunks": 0, "rereads": 0, "fixed": 0, "first_bad": None,
            "zero_filled": False, "remote_size": remote_size, "local_size": local_size,
-           "read_faults": 0, "usenet": None}
+           "read_faults": 0, "usenet": None, "usenet_why": None}
     if remote_size != local_size:
         out["result"] = "size"
         return out
@@ -533,17 +557,18 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
     fmu = threading.Lock()
 
     def upload_says(off, n, want):
-        """"same" when the upload holds L's bytes here, "differ" when not, None when it
-        cannot be asked."""
+        """("same", None, bytes) when the upload holds L's bytes here, ("differ", None,
+        bytes) when not, (None, why, None) when it cannot be asked (why: the CannotTell
+        reason, or "error")."""
         if usenet is None:
-            return None
+            return None, None, None
         try:
             theirs = usenet(off, n)
-        except CannotTell:
-            return None
+        except CannotTell as e:
+            return None, str(e)[:80] or "cannot tell", None
         except Exception:  # best effort: a fault in here is never a verdict on the copy
-            return None
-        return "same" if theirs == want else "differ"
+            return None, "error", None
+        return ("same" if theirs == want else "differ"), None, theirs
 
     def wait_out(off, n, want, done):
         """Read a chunk the upload has right again after each pause. True when it comes
@@ -587,10 +612,13 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
             seen.append(got)
         z = _ZEROS[:max(1, min(len(_ZEROS), n))]
         zero = any(z in g and z not in want for g in seen)
-        says = upload_says(off, n, want)
+        says, why, theirs = upload_says(off, n, want)
         if says == "differ":
-            return {"off": off, "rereads": rereads, "bad": "mismatch", "zero": zero,
-                    "usenet": says}
+            # L zeroed where the upload's CRC-checked bytes hold data: the hole is in L (a
+            # download that zero-filled a lost article), not in the upload
+            hole = hole_in_l(want, theirs)
+            return {"off": off, "rereads": rereads, "bad": "local_damaged" if hole else "mismatch",
+                    "zero": zero, "usenet": says}
         if says == "same":
             done = [0]
             if wait_out(off, n, want, done):
@@ -602,8 +630,10 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
         # the same wrong bytes twice is a bad copy; one wrong read among errors is not
         same = len({hashlib.sha256(g).digest() for g in seen}) == 1 and \
             (len(seen) >= 2 or rereads == 0)
-        return {"off": off, "rereads": rereads, "bad": "mismatch" if same else "unstable",
-                "zero": zero}
+        # with no word from the upload, the same bytes on every read that differ from L
+        # only where L is zeroed still put the hole in L: another upload differs elsewhere
+        bad = ("local_damaged" if hole_in_l(want, seen[0]) else "mismatch") if same else "unstable"
+        return {"off": off, "rereads": rereads, "bad": bad, "zero": zero, "usenet_why": why}
 
     fd = os.open(lib_path, os.O_RDONLY)
     try:
@@ -617,7 +647,7 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
                     out["rereads"] += r["rereads"]
                     if r["bad"]:
                         out.update(result=r["bad"], first_bad=r["off"], zero_filled=r["zero"],
-                                   usenet=r.get("usenet"))
+                                   usenet=r.get("usenet"), usenet_why=r.get("usenet_why"))
                         stop.set()
                         break
                     out["chunks"] += 1
@@ -689,6 +719,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     nzb_path = row.get("nzb_path")
     nzb_bytes = None
     own_link = None  # the listing our NZB was grabbed from this time
+    grabbed = None  # and that listing itself
     try:
         if nzb_path and os.path.exists(nzb_path):
             nzb_bytes = read_archived(nzb_path)
@@ -698,7 +729,6 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 return res
         else:
             fails = 0
-            grabbed = None
             items = 0  # candidates that failed as items: no NZB behind the listing
             try:
                 found = searched()
@@ -806,6 +836,8 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     info = {k: cmp[k] for k in ("chunks", "rereads", "fixed", "first_bad", "zero_filled")}
     if cmp.get("read_faults"):
         info["read_faults"] = cmp["read_faults"]
+    if cmp.get("usenet_why"):
+        info["usenet_why"] = cmp["usenet_why"]
     if cmp["result"] == "unstable":
         # different wrong bytes on every read: the read path is flaky tonight, which
         # proves nothing about the copy. Not tonight, and nothing is recorded.
@@ -814,7 +846,20 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         # the articles are L's bytes, but AltMount kept serving others: its fault, not the
         # copy's. Not tonight; the runner raises an alert.
         return fail("hash", "hash_unsure", kind="read_fault", usenet=cmp["usenet"], **info)
+    if cmp["result"] == "local_damaged":
+        # L is the damaged copy (zeroed where the upload holds data): no listing is to
+        # blame and none is struck. Offloading would keep the damage; the runner raises one
+        # alert and leaves the row alone until L changes.
+        return fail("hash", "local_damaged", kind="local_damaged",
+                    **({"usenet": cmp["usenet"]} if cmp.get("usenet") else {}), **info)
     if cmp["result"] != "ok":
+        # the same wrong bytes on every read, or another size: this upload is not L. Its
+        # listing is struck, so the next qualify grabs the next exact listing instead of
+        # reading this one in full every night. With none left, the grab-failed nights run
+        # out to no_exact_nzb; the strike lapses after BAD_TTL_S and the listing is tried again.
+        if grabbed is not None:
+            _strike(indexers, grabbed)
+            info["struck"] = True
         return fail("hash", "hash_mismatch", kind=cmp["result"], remote_size=cmp["remote_size"],
                     local_size=cmp["local_size"],
                     **({"usenet": cmp["usenet"]} if cmp.get("usenet") else {}), **info)
