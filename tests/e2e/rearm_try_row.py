@@ -420,4 +420,10 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as ex:  # a crash must not put a title, a path or a URL on the result lines
+        say("FAIL", f"harness error: {type(ex).__name__} (the message is on the DETAIL line); check pick.json and the "
+            "allowlist against their newest .bak copies before a new run")
+        detail(f"error: {str(ex)[:300]}")
+        sys.exit(done(0, 0, 0, 1))

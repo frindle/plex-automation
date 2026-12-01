@@ -84,4 +84,8 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as ex:  # a crash shows as a FAIL with the error's type only
+        say("FAIL", f"harness error: {type(ex).__name__}")
+        sys.exit(1)
