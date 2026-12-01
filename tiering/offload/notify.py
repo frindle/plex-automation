@@ -4,7 +4,8 @@
 ``ops.restore_from_path``. It never raises: each part reports what it did in the dict
 (``arr``, ``plex``), so a missing setting only means that part is skipped.
 
-* Radarr (``row.kind == "movie"``) gets ``RescanMovie``, Sonarr (episodes) ``RescanSeries``,
+* Radarr (``row.kind == "movie"``) gets ``RescanMovie``, Sonarr (episodes) ``RescanSeries``
+  (a row with no kind: see ``_kinds``),
   through ``POST /api/v3/command``. The id comes from the arr's own list: the item whose
   folder (mapped by ``TIERING_ARR_PATH_MAP``) holds the file, else the one with the row's
   ``imdb_id`` (movies) or ``tvdb_id`` (episodes) when exactly one matches.
@@ -44,6 +45,18 @@ def find_item(client, kind: str, share_path: str, row: dict, pairs):
     return None
 
 
+def _kinds(row: dict) -> list:
+    """The arr kinds to ask, in order. Rows registered before register filled ``kind``
+    have none: an episode number means Sonarr, otherwise Radarr first, then Sonarr
+    (the arr's own folder list decides which one owns the path)."""
+    kind = row.get("kind")
+    if kind in ("movie", "episode"):
+        return [kind]
+    if row.get("season") is not None or row.get("episode") is not None:
+        return ["episode"]
+    return ["movie", "episode"]
+
+
 def rescan(clients, kind: str, share_path: str, row: dict, pairs) -> str:
     cmd, idk = ("RescanMovie", "movieId") if kind == "movie" else ("RescanSeries", "seriesId")
     for c in clients:
@@ -71,13 +84,17 @@ def notify_from_env(env=None, *, radarrs=None, sonarrs=None, plex_scan=None):
 
     def notify(row, new_share_path):
         out = {}
-        kind = row.get("kind")
-        cl = radarrs if kind == "movie" else sonarrs if kind == "episode" else []
-        if not cl:
+        kinds = _kinds(row)
+        tries = [(k, radarrs if k == "movie" else sonarrs) for k in kinds]
+        tries = [(k, cl) for k, cl in tries if cl]
+        if not tries:
             out["arr"] = "skipped: no arr client for this kind"
         else:
             try:
-                out["arr"] = rescan(cl, kind, new_share_path, row, pairs)
+                for k, cl in tries:
+                    out["arr"] = rescan(cl, k, new_share_path, row, pairs)
+                    if not out["arr"].startswith("skipped"):
+                        break
             except Exception as ex:
                 out["arr"] = f"failed: {type(ex).__name__}"
         if not (e.get("PLEX_URL") and e.get("PLEX_TOKEN")) and plex_scan is None:
