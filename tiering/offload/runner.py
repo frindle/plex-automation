@@ -55,7 +55,8 @@ PROTECTED_COLUMNS = ("id", "state", "created_ts", "updated_ts", "lib_path")
 REGISTER_BAD_FRAC = 0.05  # missing_local + ambiguous over this share of listed fails register (on_pool is not counted)
 RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
 ORPHAN_NOTES = ("L replaced", RESTORED_NOTE)  # failed rows whose stub the orphan cleanup may remove
-ALERT_EVENTS = ("promote_short_remote", "takeover_orphan")  # ops events, alerted once per id
+# ops events, alerted once per id
+ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "promote_stuck", "lost_file")  # alerted once per id, ever
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
@@ -428,8 +429,10 @@ def _arrs_from_env(cfg: Config):
     return arrs
 
 
-def load_deps(cfg: Config) -> Deps:
-    """Wire the real modules. Imported here so the runner imports without them."""
+def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
+    """Wire the real modules. Imported here so the runner imports without them.
+    `short_lived`: a by-hand command that ends soon; a substitute it makes leaves its hash
+    build to the runner."""
     from . import altmount, ops
     from . import state as st
 
@@ -525,7 +528,8 @@ def load_deps(cfg: Config) -> Deps:
         def substitute(db, row, apply, keep_name=True):
             # clients and the substitute's deps are built on use, like restore's
             from . import substitute as sub
-            return sub.make_restore(wiring.substitute_deps(cfg))(db, row, apply, keep_name)
+            d = wiring.substitute_deps(cfg, short_lived=short_lived)
+            return sub.make_restore(d)(db, row, apply, keep_name)
 
     hash_resume = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
@@ -617,6 +621,7 @@ class Runner:
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
+        self.hash_waiting: set = set()  # ids whose promote waits for the hash build (logged once)
         self.switching: set = set()  # ids with an automatic live switch running
         self.restore_tried: set = set()  # ids the auto restore has tried (once per id and process)
         self.unsure_retry: dict = {}  # id -> (night start, qualify tries, not before): nzb_/import_unsure retries
@@ -1354,9 +1359,21 @@ class Runner:
         per id at a time; a row with a running demote, or a promote other than the one
         that is calling (`from_promote`), is left alone. TIERING_APPLY
         unset: logs what it would do and changes nothing."""
-        if not self.cfg.auto_switch or self.deps.restore is None:
+        res = self._switch(id, why, from_promote=from_promote)
+        return res["outcome"] if res else None
+
+    def _switch(self, id, why, from_promote=False, by_hand=False, plex=None, **more):
+        """The one live-switch path: the automatic trigger (`_auto_switch`) and `--switch-live`
+        by hand (`switch_main`, `by_hand`) both end here, so both use the substitute (the
+        planned alternative, else a live search), write the same `auto_switch` event and send
+        the owner the same alerts. By hand the TIERING_AUTO_SWITCH switch and the once-only
+        dry-run note do not apply. Returns `switch_live.auto_switch`'s result, or None when
+        nothing was decided before it was asked (off, busy, row not switchable, a fault)."""
+        if (self.deps.substitute if by_hand else None) is None and self.deps.restore is None:
             return None
-        if not self.cfg.apply and id in self.dry_switched:
+        if not by_hand and not self.cfg.auto_switch:
+            return None
+        if not by_hand and not self.cfg.apply and id in self.dry_switched:
             return None  # the dry-run decision for this row was logged already
         from . import switch_live
         with self.mu:
@@ -1369,11 +1386,13 @@ class Runner:
             row = self.state.get(db, id)
             if row is None or row["state"] not in ("offloaded", "failed"):
                 return None
-            plex = self.deps.switch_plex() if self.deps.switch_plex else switch_live.Plex()
+            plex = plex or (self.deps.switch_plex() if self.deps.switch_plex
+                            else switch_live.Plex())
             kw = {"path_map": self.cfg.path_map, "tierfs_mount": self.cfg.tierfs_mount,
                   "server_url": os.environ.get("TIERING_PLEX_PLAYER_URL") or None}
             if self.deps.switch_mapper:
                 kw["mapper"] = self.deps.switch_mapper
+            kw.update(more)
             sub = self.deps.substitute
             res = switch_live.auto_switch(db, row, plex, apply=self.cfg.apply,
                                           restore=sub or self.deps.restore, search=bool(sub), **kw)
@@ -1392,11 +1411,12 @@ class Runner:
         if out in ("no_player_control", "no_restore_path", "mapping_failed"):
             self._once(f"auto_switch_{out}", id, why=why, reason=res["detail"][:200])
         elif out == "switched":
-            self._alert("auto_switch", id, why=why, outcome=out)
+            took = {k: res[k] for k in ("took_s",) if k in res}
+            self._alert("auto_switch", id, why=why, outcome=out, **took)
             if id in self.flagged:
                 self.flagged.discard(id)
                 self._kv_set(self._open(), "flagged", sorted(self.flagged))
-        return out
+        return res
 
     def _spawn_switch_or(self, id, why, otherwise):
         """Run the automatic switch for `id` in its own thread (the pass must not wait for a
@@ -1455,8 +1475,9 @@ class Runner:
         self._alert(kind, id, **detail)
 
     def _resume_hashes(self):
-        """A substitute whose hash build a restart cut short leaves a `pending` manifest. Start
-        the build again, once per id per process (the build itself refuses a second run)."""
+        """A substitute whose hash build a restart cut short, or that a by-hand switch left to
+        the runner, has a `pending` manifest. Start the build, once per id per process (the
+        build itself refuses a second run), and only for a row that is `offloaded`."""
         if not self.cfg.apply or not self.deps.hash_resume or not self.cfg.manifests:
             return
         try:
@@ -1474,15 +1495,34 @@ class Runner:
                 continue
             if not pending:
                 continue
+            try:
+                cur = self.state.get(self.db(), id)
+            except Exception:  # noqa: BLE001  # asked again at the next pass
+                continue
+            if not cur or cur["state"] != "offloaded":
+                continue  # retired by a later substitute, or failed: its file is not fetched
             self.hash_resumed.add(id)
 
             def run(id=id):
                 try:
-                    self.deps.hash_resume(self._open(), id)
+                    if self.deps.hash_resume(self._open(), id) is None:
+                        # another process is building it (a by-hand switch): look again later
+                        self.hash_resumed.discard(id)
                 except Exception as e:
                     log.error("hash resume %s raised %s", id, type(e).__name__)
             log.info("resuming the hash build of %s", id)
             self._spawn(run)
+
+    def _hash_pending(self, id) -> bool:
+        """A substitute whose hash build has not ended: its manifest says `pending`, so there is
+        no chunk list and no sha256 for a promote to check against yet."""
+        if not self.cfg.manifests:
+            return False
+        try:
+            with open(os.path.join(self.cfg.manifests, f"{id}.json")) as f:
+                return json.load(f).get("pending") is True
+        except (OSError, ValueError, AttributeError):
+            return False
 
     def _follow_once(self):
         """Read new tierfs events. A `want` starts its promote now; the rest wait
@@ -2171,6 +2211,13 @@ class Runner:
             if cur is None or cur["state"] not in (ACTIVE_STATES if not wanted
                                                   else ("offloaded", "promoting")):
                 return
+            if cur["state"] == "offloaded" and self._hash_pending(id):
+                # a substitute still being hashed: tierfs serves its middle from the remote,
+                # and the promote starts once the build has written its records. No failure.
+                if id not in self.hash_waiting:
+                    self.hash_waiting.add(id)
+                    log.info("promote %s waits for the substitute's hash build", id)
+                return
             log.info("promote start %s%s", id, " (wanted)" if wanted else "")
             kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._is_watched(id),
                   "pause": lambda: self._yield_to_watched(id)}
@@ -2578,14 +2625,17 @@ def mark_failed_main(args, env=None, deps=None) -> int:
 
 
 def switch_main(args, env=None, deps=None, plex=None, **kw) -> int:
-    """`--switch-live ID [--check]`: move the players watching row ID onto the restore-path
-    release (see switch_live.py). `--check` only lists the sessions and whether each player
-    accepts remote control. Otherwise a dry run unless TIERING_APPLY=1. Like --restore it does
-    not take the runner lock."""
+    """`--switch-live ID [--check]`: move the players watching row ID onto another release of
+    it. This is the automatic switch run by hand (`Runner._switch`): the same substitute (the
+    planned alternative, else a live search; no local copy), the same `auto_switch` event and
+    the same owner alerts. `--check` only lists the sessions and whether each player accepts
+    remote control. Otherwise a dry run unless TIERING_APPLY=1. Like --restore it does not take
+    the runner lock. Exit 0: switched, a dry run, or nobody plays the row. 1: nobody could be
+    switched (the log and the alert say why). 2: settings or usage."""
     from . import switch_live
     try:
         cfg = Config.from_env(env)
-        deps = deps or load_deps(cfg)
+        deps = deps or load_deps(cfg, short_lived=True)
     except Exception as e:
         log.error("settings: %s: %s", type(e).__name__, e)
         return 2
@@ -2604,22 +2654,27 @@ def switch_main(args, env=None, deps=None, plex=None, **kw) -> int:
         if "--check" in args:
             switch_live.check(row, plex, out=print)
             return 0
-        if deps.restore is None:
-            log.error("switch: restore is not available")
-            return 2
-        e = os.environ if env is None else env
-        res = switch_live.switch_live(
-            db, row, plex, apply=cfg.apply, restore=deps.restore, path_map=cfg.path_map,
-            tierfs_mount=cfg.tierfs_mount, server_url=e.get("TIERING_PLEX_PLAYER_URL") or None,
-            **kw)
     except switch_live.PlexRCError as e:
         log.error("switch %s: %s", id, e)
         return 1
-    log.info("switch %s: switched=%d left=%d %s", id, len(res["switched"]), len(res["left"]),
-             res["note"])
-    for m, why in res["left"].items():
-        log.warning("switch %s: player %s left on the old file: %s", id, m, why)
-    return 0 if res["switched"] or not res["left"] else 1
+    if getattr(deps, "substitute", None) is None and getattr(deps, "restore", None) is None:
+        log.error("switch: restore is not available")
+        return 2
+    if row["state"] not in ("offloaded", "failed"):
+        log.error("switch %s: the row is %s; only an offloaded or failed row is switched", id,
+                  row["state"])
+        return 1
+    e = os.environ if env is None else env
+    kw.setdefault("server_url", e.get("TIERING_PLEX_PLAYER_URL") or None)
+    res = Runner(cfg, deps)._switch(id, "by hand", by_hand=True, plex=plex, **kw)
+    if res is None:
+        log.error("switch %s: nothing was done (busy, or a fault: see the lines above)", id)
+        return 1
+    out = res["outcome"]
+    log.info("switch %s: %s (%s)", id, out or "nothing to do", res["detail"])
+    if out in ("switched", "dry_run"):
+        return 0
+    return 0 if out is None and "no session" in res["detail"] else 1
 
 
 def main(argv=None, env=None, deps=None) -> int:

@@ -220,6 +220,62 @@ def title_matches(release_title: str, title: str, year: int | None = None,
     return rest == "" or _STOP.match(rest.split(" ", 1)[0]) is not None
 
 
+# Words after the title that name the cut. Two names with different sets are different cuts.
+_EDITIONS = (
+    ("extended", r"extended"),
+    ("unrated", r"unrated|uncensored"),
+    ("uncut", r"uncut"),
+    ("directors cut", r"directors (?:cut|edition)"),
+    ("theatrical", r"theatrical"),
+    ("final cut", r"final cut"),
+    ("ultimate", r"ultimate (?:cut|edition)"),
+    ("special edition", r"special edition"),
+    ("collectors", r"collectors (?:cut|edition)"),
+    ("anniversary", r"anniversary"),
+    ("imax", r"imax"),
+    ("open matte", r"open matte"),
+    ("remastered", r"remastered|restored"),
+    ("redux", r"redux"),
+    ("rogue cut", r"rogue cut"),
+    ("despecialized", r"despecialized"),
+    ("workprint", r"workprint"),
+    ("3d", r"3d|hsbs|hou|sbs"),
+)
+_EDITION_RES = tuple((k, re.compile(rf"(?<![a-z0-9])(?:{p})(?![a-z0-9])")) for k, p in _EDITIONS)
+# Words after the title that say the sound is not the original language alone
+_LANG_SAME = {"truefrench": "french", "vff": "french", "vfq": "french", "vostfr": "french",
+              "ita": "italian", "espanol": "spanish", "castellano": "spanish",
+              "latino": "spanish", "dublado": "portuguese", "flemish": "dutch",
+              "mandarin": "chinese", "cantonese": "chinese", "hardsub": "hc", "korsub": "hc"}
+_LANG_RE = re.compile(
+    r"(?<![a-z0-9])(german|french|truefrench|vostfr|vff|vfq|italian|ita|spanish|espanol"
+    r"|castellano|latino|dutch|flemish|nordic|danish|swedish|norwegian|finnish|polish|czech"
+    r"|hungarian|russian|ukrainian|turkish|hindi|tamil|telugu|korean|japanese|chinese|mandarin"
+    r"|cantonese|portuguese|dublado|multi|dual|dubbed|subbed|korsub|hardsub|hc)(?![a-z0-9])")
+
+
+def _after_title(name: str, title: str | None) -> str:
+    """The cleaned name without the title in front: a title word ("Uncut ...") is no tag."""
+    rel, want = _clean(name), _clean(title or "")
+    if want and (rel == want or rel.startswith(want + " ")):
+        return rel[len(want):].strip()
+    return rel
+
+
+def edition_of(name: str, title: str | None = None) -> frozenset:
+    """The cut a release name says it is (extended, unrated, IMAX, 3D, ...); empty for the
+    plain cut. `title` is taken off the front first."""
+    rest = _after_title(name, title)
+    return frozenset(k for k, rx in _EDITION_RES if rx.search(rest))
+
+
+def language_tags(name: str, title: str | None = None) -> frozenset:
+    """The language words of a release name (GERMAN, MULTi, DUBBED, hardcoded subtitles, ...);
+    empty when the name says nothing, which is the original sound."""
+    rest = _after_title(name, title)
+    return frozenset(_LANG_SAME.get(w, w) for w in _LANG_RE.findall(rest))
+
+
 class SearchResult(list):
     """A list of releases that also says how complete the search was.
 
