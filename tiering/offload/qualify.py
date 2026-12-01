@@ -53,7 +53,7 @@ from xml.etree.ElementTree import ParseError
 
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
 from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, archive_nzb, nzb_segment_ids, parse_resolution,
-                      read_archived, title_matches)
+                      read_archived, title_matches, edition_of, language_tags)
 from .nntp_stat import NntpUnavailable, ProviderCfg
 from .usenet_read import CannotTell, UsenetFile
 
@@ -212,8 +212,49 @@ def _stat_ok(raw: bytes, providers, tmp_dir: str, dead: dict):
     return True if r == "ok" else (False if r == "missing" else None)
 
 
+MAX_REJECTED = 40  # how many dropped candidates a result names (the counts hold all of them)
+
+
+@dataclass
+class Fit:
+    """The stricter rules of a live substitute (`substitute.py`): the pick must be the same cut
+    with the same sound, because a viewer is moved onto it without being asked. With a `Fit`,
+    `score_restore` also drops a candidate whose name says another cut (`edition_of`) or other
+    language words (`language_tags`) than ours, and tries the candidates nearest to the
+    source's resolution first: the same, then the next higher, then the next lower.
+    `accept(rel, raw)` is asked last, for a candidate whose articles are all there: None takes
+    it, a string says why not (the substitute probes the file's run time and sound there). Each
+    refusal costs an import, so after `max_refused` of them no more are tried."""
+    accept: object = None
+    max_refused: int = 3
+
+
+def name_tags(row: dict, tags) -> frozenset:
+    """`tags` (edition_of or language_tags) of what the row's file is called: its release name
+    and its library name together."""
+    title = row.get("title")
+    out = set()
+    for k in ("release_name", "lib_path"):
+        if row.get(k):
+            out |= tags(os.path.splitext(os.path.basename(str(row[k])))[0], title)
+    return frozenset(out)
+
+
+def _nearest_first(src: int):
+    """Sort key part: the source's resolution first, then higher ones from the nearest up,
+    then lower ones from the nearest down. An unknown source keeps highest first."""
+    def key(res: int):
+        if not src:
+            return (0, -res)
+        if res == src:
+            return (0, 0)
+        return (1, res - src) if res > src else (2, src - res)
+    return key
+
+
 def score_restore(row: dict, indexers, own_ids: frozenset | None,
-                  stop_at: int | None = None, found=None, verify=None) -> dict:
+                  stop_at: int | None = None, found=None, verify=None,
+                  fit: Fit | None = None) -> dict:
     """Count releases that could replace this file if the exact upload dies.
 
     ``own_ids`` is the set of message-ids of our NZB. A candidate whose NZB shares
@@ -233,10 +274,14 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     spent grab budget, an indexer that cannot be asked or a failed transport also make it
     unsure. None of these is a "no".
 
+    ``fit`` adds the live substitute's rules (see `Fit`); without it nothing here changes.
+
     Returns {count, floor, best, downgrade, below_floor, dead, partial, unsure, note,
-    candidate}. ``downgrade`` is True when the best verified alternative is below the
-    source's resolution (a 4K source with only 1080p left).
-    ``candidate`` is {title, nzb} of the first verified alternative (its NZB bytes), or None.
+    candidate, rejected, why}. ``downgrade`` is True when the best verified alternative is
+    below the source's resolution (a 4K source with only 1080p left).
+    ``candidate`` is {title, nzb, resolution} of the first verified alternative (its NZB
+    bytes), or None. ``why`` counts every dropped candidate by reason and ``rejected`` names
+    the first ``MAX_REJECTED`` of them as {title, why} (other titles are counted, not named).
     ``partial`` means some indexer did not answer; ``unsure`` means ``partial`` or
     some candidate's NZB could not be checked, or ``own_ids`` was not given.
     With ``unsure``, a count of 0 means "not checked", not "no restore path".
@@ -249,13 +294,33 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     partial = bool(getattr(found, "partial", False))
     unsure = partial or own_ids is None
     own_name = _clean(release_name_of(row))
-    cands, below = [], 0
+    why: dict = {}
+    rejected: list = []
+
+    def drop(rel, reason, named=True):
+        why[reason] = why.get(reason, 0) + 1
+        if named and len(rejected) < MAX_REJECTED:
+            rejected.append({"title": rel.title, "why": reason})
+
+    own_cut = name_tags(row, edition_of) if fit else frozenset()
+    own_lang = name_tags(row, language_tags) if fit else frozenset()
+    cands, below, unfit = [], 0, 0
     for rel in found:
         if not title_matches(rel.title, ident["title"] or "", ident["year"],
                              ident["season"], ident["episode"]):
+            drop(rel, "another title", named=False)
             continue
         if rel.resolution < floor:
             below += 1
+            drop(rel, "below the quality floor")
+            continue
+        if fit and edition_of(rel.title, ident["title"]) != own_cut:
+            unfit += 1
+            drop(rel, "another cut by its name")
+            continue
+        if fit and language_tags(rel.title, ident["title"]) != own_lang:
+            unfit += 1
+            drop(rel, "other language words in its name")
             continue
         cands.append(rel)
     # highest resolution first: upgrade or keep, never downgrade while another option is
@@ -263,10 +328,14 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     # name that differs from ours is the better bet for a different upload; the name never
     # decides, only the message-ids do
     cands.sort(key=lambda r: (-r.resolution, _clean(r.title) == own_name, _clean(r.title), r.link))
+    if fit:  # a viewer is moved onto the pick: the nearest picture first (the sort is stable)
+        near = _nearest_first(source_resolution(row))
+        cands.sort(key=lambda r: near(r.resolution))
     counted: list[frozenset] = []
     best = 0
     fails = 0
     dead = 0
+    refused = 0
     candidate = None
     for rel in cands if own_ids is not None else ():
         if stop_at and len(counted) >= stop_at:
@@ -275,17 +344,21 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             ids, raw = indexers.fetch_nzb_ids(rel)
         except GrabBudgetSpent:
             unsure = True
+            drop(rel, "not checked: the grab budget is spent")
             continue
         except BadRelease:
             dead += 1  # known to have no NZB: no restore path, and no grab was spent
+            drop(rel, "no NZB behind the listing")
             continue
         except NotNzb:
             # one page that is no NZB may be a maintenance page: only a strike, so the
             # path is unchecked. Dead once the strike confirms (no NZB on two nights)
             if indexers.is_bad(rel):
                 dead += 1
+                drop(rel, "no NZB behind the listing")
             else:
                 unsure = True
+                drop(rel, "not checked: the indexer sent no NZB")
             fails += 1
             if fails >= MAX_FAILED_GRABS:
                 unsure = True  # the rest were not asked
@@ -293,6 +366,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             continue
         except ItemFailed:
             dead += 1  # the indexer says the item is gone (300, 404, 410): a dead one
+            drop(rel, "the indexer says it is gone")
             fails += 1
             if fails >= MAX_FAILED_GRABS:
                 unsure = True  # the rest were not asked
@@ -300,11 +374,13 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             continue
         except _ERRORS:
             unsure = True
+            drop(rel, "not checked: the NZB could not be fetched")
             fails += 1
             if fails >= MAX_FAILED_GRABS:
                 break
             continue
         if not ids or ids & own_ids:
+            drop(rel, "the same upload as ours")
             continue  # the same upload (or nothing to compare)
         if any(ids & c for c in counted):
             continue  # the same upload as one already counted
@@ -312,14 +388,25 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             v = verify(raw)
             if v is None:
                 unsure = True  # a provider could not be asked: more tries would not help
+                drop(rel, "not checked: a provider did not answer")
                 break
             if not v:
                 dead += 1  # an alternative whose articles are gone is no restore path
+                drop(rel, "articles gone")
+                continue
+        if fit and fit.accept is not None:
+            no = fit.accept(rel, raw)
+            if no:
+                unfit += 1
+                refused += 1
+                drop(rel, str(no))
+                if refused >= fit.max_refused:
+                    break  # each refusal cost an import: the rest are not tried
                 continue
         counted.append(ids)
         best = max(best, rel.resolution)
         if candidate is None:
-            candidate = {"title": rel.title, "nzb": raw}
+            candidate = {"title": rel.title, "nzb": raw, "resolution": rel.resolution}
     count = len(counted)
     src_res = source_resolution(row)
     downgrade = bool(count) and 0 < best < src_res
@@ -331,13 +418,16 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         note = "restore path unchecked (an indexer or NZB did not answer)"
     elif dead:
         note = f"alternatives found but none can be restored: no NZB or articles gone ({dead})"
+    elif unfit:
+        note = f"alternatives found but none is the same cut with the same sound ({unfit})"
     elif below:
         note = f"only below-floor alternatives ({below}), floor {floor}p"
     else:
         note = "no alternative release found"
     return {"count": count, "floor": floor, "best": best, "downgrade": downgrade,
             "below_floor": below, "dead": dead,
-            "partial": partial, "unsure": unsure, "note": note, "candidate": candidate}
+            "partial": partial, "unsure": unsure, "note": note, "candidate": candidate,
+            "rejected": rejected, "why": why}
 
 
 def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, importer,

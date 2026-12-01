@@ -281,9 +281,8 @@ def test_check_lists_sessions_and_control(env):
 
 
 def test_cli_check_and_dry_run(env, tmp_path, capsys):
-    deps = type("D", (), {})()
-    deps.state = st
-    deps.restore = env.restore
+    # by hand is the automatic switch's own path: the runner's deps, with the substitute
+    deps = runner.Deps(st, None, None, None, None, restore=env.restore, substitute=env.restore)
     e = {"TIERING_DB": str(tmp_path / "t.db")}
     st.upsert(env.db, {"id": "abc", "lib_path": LIB, "state": "offloaded", "size": OLD_SIZE})
     fp = FakePlex()

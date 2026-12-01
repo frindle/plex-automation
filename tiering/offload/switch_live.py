@@ -285,7 +285,9 @@ def check(row, plex, out=print):
 def switch_live(db, row, plex, *, apply, restore, path_map=None, tierfs_mount=None, server_url=None,
                 mapper=default_map, sleep=time.sleep, clock=time.monotonic,
                 scan_timeout=SCAN_TIMEOUT_S, confirm_timeout=CONFIRM_TIMEOUT_S):
-    """Returns {'switched': [machine...], 'left': {machine: reason}, 'note': str}. Never raises
+    """Returns {'switched': [machine...], 'left': {machine: reason}, 'note': str} and, once a
+    player is seen on the new file, 'took_s': the seconds from the start of the restore to that
+    sighting (the longest of the players) with 'confirmed': how many were seen. Never raises
     for a Plex or player problem; a player that is not switched stays on the old file."""
     id = row["id"]
     res = {"switched": [], "left": {}, "note": ""}
@@ -326,6 +328,7 @@ def switch_live(db, row, plex, *, apply, restore, path_map=None, tierfs_mount=No
         lib, why = ops._resolve_lib(row["lib_path"], path_map)
         if not why and os.path.islink(lib):
             old_path = os.readlink(lib)
+    t0 = clock()
     if not already:
         r = restore(db, row, True, True)
         if not r.ok:
@@ -400,6 +403,8 @@ def switch_live(db, row, plex, *, apply, restore, path_map=None, tierfs_mount=No
             except PlexRCError:
                 now = None
             if now and size in now["part_sizes"]:
+                res["took_s"] = round(clock() - t0, 1)
+                res["confirmed"] = res.get("confirmed", 0) + 1
                 break
             sleep(2.0)
         else:
@@ -429,7 +434,8 @@ def _classify(res):
 def auto_switch(db, row, plex, *, apply, restore, search=False, **kw):
     """The automatic trigger: a chunk of the row cannot be repaired, so move whoever watches it
     onto the restore-path release. Returns {"outcome": one of OUTCOMES or None, "detail": str,
-    "switched": [machines]}. Outcome None means there was nothing to decide (no session is
+    "switched": [machines]} and, for a switch a player confirmed, "took_s" and "confirmed" as
+    `switch_live` gives them (they are in the event too). Outcome None means there was nothing to decide (no session is
     playing the row, or the restore is busy): no event, nothing changed. Otherwise one event
     row `auto_switch` with the outcome is written. Reuses `switch_live` for the whole flow, so
     the order (restore, metadata wait, offset mapping, playMedia) and the rule "never a wrong
@@ -441,12 +447,12 @@ def auto_switch(db, row, plex, *, apply, restore, search=False, **kw):
     player are decided before anything is restored. A dry run changes nothing."""
     id = row["id"]
 
-    def done(outcome, detail, switched=()):
+    def done(outcome, detail, switched=(), **timing):
         if outcome:
             st.log_event(db, id, "auto_switch", {"outcome": outcome, "detail": detail,
-                                                 "switched": len(switched)})
+                                                 "switched": len(switched), **timing})
             log.info("auto switch %s: %s (%s)", id, outcome, detail)
-        return {"outcome": outcome, "detail": detail, "switched": list(switched)}
+        return {"outcome": outcome, "detail": detail, "switched": list(switched), **timing}
 
     try:
         sess = find_sessions(plex, row.get("lib_path"))
@@ -473,7 +479,8 @@ def auto_switch(db, row, plex, *, apply, restore, search=False, **kw):
     except PlexRCError as e:
         return done("no_player_control", f"plex call failed ({e})")
     if res["switched"]:
-        return done("switched", res["note"] or "players moved", res["switched"])
+        timing = {k: res[k] for k in ("took_s", "confirmed") if k in res}
+        return done("switched", res["note"] or "players moved", res["switched"], **timing)
     why = "; ".join([res.get("note", "")] + sorted(res["left"].values())).strip("; ")
     if ops._BUSY in why:
         return {"outcome": None, "detail": "busy", "switched": []}

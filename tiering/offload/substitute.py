@@ -5,11 +5,17 @@ This module does not. It is the switch target of `switch_live` (the `restore` ca
 given), and it keeps nothing on local disk but a head, a tail and a hole, like any offloaded row:
 
 1. `choose`: the planned alternative (`nzb_path2`) when every article is on every provider;
-   else, when it is missing, dead or its check fails, a live search of the indexers with the
-   qualify rules (`qualify.score_restore`: at or above the quality floor, a different upload with
-   no message-id shared with `nzb_path` or the dead planned one, every segment STATed on every
-   provider). A search that finds nothing, or could not be checked, changes nothing: the caller
-   leaves the player alone and alerts. It never guesses.
+   else, when it is missing, dead, not the same cut or its check fails, a live search of the
+   indexers with the qualify rules (`qualify.score_restore`: at or above the quality floor, a
+   different upload with no message-id shared with `nzb_path` or the planned one, every segment
+   STATed on every provider) and the rules of `qualify.Fit`, because the viewer is not asked:
+   the same cut and language words by its name, the nearest resolution first (the same, then
+   higher, then lower). Last, the pick is imported and its first bytes are probed (`probe.py`)
+   beside those of our own stub: the run time must agree within `runtime_tol` and the first
+   sound track must be in the same language, or it is dropped as another cut. What cannot be
+   proved is dropped too. A search that finds nothing, or could not be checked, changes
+   nothing: the caller leaves the player alone and alerts, and the events `substitute_pick` and
+   `substitute_failed` say why each candidate was dropped. It never guesses.
 2. `build`: import the NZB through AltMount, make a remote-backed stub (head and tail read from
    the remote, the middle a hole) and a *pending* manifest (no chunk list yet), point the library
    path at the new tierfs entry, and move the row's identity over: the new release gets a new id
@@ -20,14 +26,21 @@ given), and it keeps nothing on local disk but a head, a tail and a hole, like a
    as soon as it can place it (about a minute), long before any hash exists.
 3. the hash build: one background read of the new release at line rate, like promote's read-ahead.
    Until it ends tierfs serves the middle from the remote and checks each chunk for a zero run
-   (AltMount zero-fills a missing segment): a zero run is EIO, never bad bytes. When every chunk
-   is hashed the chunk list is written and the manifest is rewritten without `pending`.
+   (AltMount zero-fills a missing segment): a zero run is EIO, never bad bytes. The same read
+   feeds the whole file's SHA-256 (the stub's head, each chunk, the stub's tail). When every
+   chunk is hashed the row gets that `sha256`, the chunk list is written and the manifest is
+   rewritten without `pending`: from then on it is a row like any other, and promote checks
+   what it fetches against these records (each chunk's BLAKE3, then the whole file's SHA-256).
+   A substitute has no earlier copy to be compared with, so the records say "the bytes this
+   release served when it was taken, with no missing segment", and a promote that reads
+   anything else fails as it does for every row.
 
 `restore_from_path` stays for the non-live "bring it back" case only. Everything the module
 talks to (indexers, AltMount, providers, the NZB archive) is passed in, so tests use fakes.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -48,7 +61,12 @@ log = logging.getLogger(__name__)
 # half of the smallest article: an article cut by a chunk boundary leaves one side of >= 192 KB.
 ZERO_RUN = 128 * 1024
 SEARCH_COOLDOWN_S = 6 * 3600.0  # a row whose live search found nothing is not searched again sooner
+SEARCH_FAULT_RETRY_S = 600.0  # a search that could not be done or checked may be tried again this soon
 DEAD_PREFIX = ".dead-"
+PROBE_LEN = 8 * 1024 * 1024  # the first bytes of a file that are probed for its run time and sound
+RUNTIME_TOL_S = 20.0  # two files of the same cut differ by less than this, or by RUNTIME_TOL_FRAC
+RUNTIME_TOL_FRAC = 0.005
+MAX_NAMED = 20  # dropped candidates named in one event
 
 
 _ZEROS = b"\x00" * ZERO_RUN
@@ -63,7 +81,10 @@ class Deps:
     """What the substitute talks to. `stat_raw(raw)` is qualify's STAT of NZB bytes on every
     provider ("ok", "missing" or "unchecked"); `read_nzb(path)` gives the NZB as AltMount takes it;
     `archive(raw, title)` stores it and returns its path; `ids_of(raw)` its message-ids;
-    `score(row, indexers, own_ids, stop_at, verify)` is `qualify.score_restore`."""
+    `score(row, indexers, own_ids, stop_at, verify)` is `qualify.score_restore`. With `fit`
+    (`qualify.Fit`) the search uses the substitute's name and nearest-resolution rules, and with
+    `probe` (`probe.probe_bytes`) a pick's run time and sound are compared with our own file's
+    before it is taken; without them neither check runs."""
     indexers: object
     importer: object
     reader: object
@@ -81,15 +102,58 @@ class Deps:
     clock: Callable = time.time
     spawn: Callable = None  # spawn(fn): run the hash build; default: a daemon thread
     cooldown_s: float = SEARCH_COOLDOWN_S
+    fit: Callable | None = None
+    probe: Callable | None = None
+    probe_len: int = PROBE_LEN
+    runtime_tol_s: float = RUNTIME_TOL_S
+    runtime_tol_frac: float = RUNTIME_TOL_FRAC
 
 
 def _fail(reason, **kw):
     return {"ok": False, "reason": reason, **kw}
 
 
+def _first(langs):
+    return langs[0] if langs else None
+
+
+def own_facts(row, d: Deps) -> dict:
+    """What our own file is, from the head its stub holds: {"duration_s", "audio", "height"}.
+    The run time falls back to the one the arr measured (`play_ms`)."""
+    facts = {"duration_s": None, "audio": [], "height": None}
+    try:
+        with open(row["stub_path"], "rb") as f:
+            facts = d.probe(f.read(min(d.probe_len, int(row.get("head_len") or 0))))
+    except Exception as e:  # noqa: BLE001  # no stub, no ffmpeg: the fallback decides
+        log.warning("%s: our own file cannot be probed (%s)", row.get("id"), type(e).__name__)
+    if not facts.get("duration_s") and row.get("play_ms"):
+        facts = {**facts, "duration_s": int(row["play_ms"]) / 1000.0}
+    return facts
+
+
+def same_cut(own: dict, new: dict, d: Deps) -> str | None:
+    """None when `new` is the same cut with the same sound as `own`, else why not. A fact that
+    cannot be read counts as a difference: nothing is taken on a guess."""
+    a, b = own.get("duration_s"), new.get("duration_s")
+    if not b:
+        return "its run time cannot be read, so the same cut cannot be proved"
+    if not a:
+        return "our own run time is not known, so the same cut cannot be proved"
+    if abs(a - b) > max(d.runtime_tol_s, a * d.runtime_tol_frac):
+        return f"another cut: its run time differs by {int(abs(a - b))} s"
+    if not new.get("audio"):
+        return "no sound track was found in it"
+    if _first(own.get("audio")) != _first(new.get("audio")):
+        return "its first sound track is in another language, or one of the two is not labelled"
+    return None
+
+
 def choose(db, row, d: Deps) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
-    "path" (planned only), "dead_planned": bool} or {"ok": False, "reason": str}."""
+    "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
+    "facts": what the pick was measured as, "why", "rejected"} or {"ok": False, "reason": str,
+    "why", "rejected"}. "why" counts the dropped candidates by reason and "rejected" names
+    them ({title, why}), so the caller can say why each one was not taken."""
     id = row["id"]
     try:
         own = d.ids_of(d.read_nzb(row["nzb_path"])) if row.get("nzb_path") else None
@@ -97,6 +161,30 @@ def choose(db, row, d: Deps) -> dict:
         return _fail(f"the row's own NZB cannot be read ({type(e).__name__})")
     if not own:
         return _fail("the row's own NZB has no message-ids to compare with")
+    why: dict = {}
+    rejected: list = []
+    own = frozenset(own)
+    mine = own_facts(row, d) if d.probe else None
+    taken: dict = {}
+
+    def accept(rel, raw):
+        """Import the candidate and probe its first bytes beside our own: None, or why not."""
+        title = (rel.title if rel is not None else row.get("release_name")) or "release"
+        try:
+            remote = d.importer.import_nzb(raw, title)
+            n = min(d.probe_len, int(d.reader.size(remote)))
+            head = _read_region(d.reader, remote, 0, n, "start")
+            new = d.probe(head)
+        except Exception as e:  # noqa: BLE001  # import, read or probe fault, missing segments
+            return f"it cannot be imported or read ({type(e).__name__})"
+        no = same_cut(mine, new, d)
+        if no is None:
+            taken.update(remote=remote, facts={
+                "run_s": [mine.get("duration_s"), new.get("duration_s")],
+                "audio": [_first(mine.get("audio")), _first(new.get("audio"))],
+                "height": [mine.get("height"), new.get("height")]})
+        return no
+
     dead_planned, planned_ids = False, frozenset()
     p2 = row.get("nzb_path2")
     if p2:
@@ -111,34 +199,57 @@ def choose(db, row, d: Deps) -> dict:
                 dead_planned = True  # no ids, or the same upload: not an alternative
             else:
                 v = d.stat_raw(raw)
-                if v == "ok":
+                no = accept(None, raw) if v == "ok" and d.probe else None
+                if v == "ok" and no is None:
                     return {"ok": True, "source": "planned", "nzb": raw, "path": p2,
-                            "title": row.get("release_name") or "", "dead_planned": False}
+                            "title": row.get("release_name") or "", "dead_planned": False,
+                            "why": why, "rejected": rejected, **taken}
                 if v == "unchecked":
                     return _fail("the planned alternative could not be checked (a provider did "
                                  "not answer); leaving the player alone")
-                dead_planned = True
+                dead_planned = True  # its articles are gone, or it is not the same cut
+                no = no or "articles gone"
+                why[no] = 1
+                rejected.append({"title": "the planned alternative", "why": no})
     # unplanned: ask the indexers
     key = f"substitute_search:{id}"
     last = st.kv_get(db, key)
     if last and d.clock() - float(last) < d.cooldown_s:
-        return _fail("a live search for this row found nothing recently; not asking again yet")
+        return _fail("a live search for this row found nothing recently; not asking again yet",
+                     why=why, rejected=rejected)
     st.kv_set(db, key, d.clock())
+
+    def soon():
+        """The search could not be done or checked: that is no miss, so it may be tried again
+        after SEARCH_FAULT_RETRY_S, not after the whole cooldown."""
+        st.kv_set(db, key, d.clock() - max(0.0, d.cooldown_s - SEARCH_FAULT_RETRY_S))
 
     def verify(raw):
         v = d.stat_raw(raw)
         return True if v == "ok" else (False if v == "missing" else None)
 
+    kw = {}
+    if d.fit is not None:
+        kw["fit"] = d.fit(accept=accept if d.probe else None)
     try:
-        sc = d.score(row, d.indexers, frozenset(own | planned_ids), stop_at=1, verify=verify)
+        sc = d.score(row, d.indexers, frozenset(own | planned_ids), stop_at=1, verify=verify, **kw)
     except Exception as e:  # noqa: BLE001  # no indexer answered, or any other fault
-        return _fail(f"live search failed ({type(e).__name__}); leaving the player alone")
+        soon()
+        return _fail(f"live search failed ({type(e).__name__}); leaving the player alone",
+                     why=why, rejected=rejected)
+    for k, n in (sc.get("why") or {}).items():
+        why[k] = why.get(k, 0) + n
+    rejected += list(sc.get("rejected") or [])[:MAX_NAMED]
     cand = sc.get("candidate")
     if not cand:
-        return _fail(f"no usable release found: {sc.get('note')}", unsure=bool(sc.get("unsure")))
+        if sc.get("unsure"):
+            soon()
+        return _fail(f"no usable release found: {sc.get('note')}", unsure=bool(sc.get("unsure")),
+                     why=why, rejected=rejected)
     st.kv_set(db, key, 0)  # found one: the cooldown is for misses
     return {"ok": True, "source": "unplanned", "nzb": cand["nzb"], "title": cand["title"],
-            "path": None, "dead_planned": dead_planned}
+            "resolution": cand.get("resolution"), "path": None, "dead_planned": dead_planned,
+            "why": why, "rejected": rejected, **taken}
 
 
 def _read_piece(reader, remote, off, n, what):
@@ -194,7 +305,7 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
     st.log_event(db, id, "substitute_start", {"source": pick["source"], "title": title})
     nzb_path = pick["path"] or d.archive(pick["nzb"], title)
     try:
-        remote = d.importer.import_nzb(pick["nzb"], title)
+        remote = pick.get("remote") or d.importer.import_nzb(pick["nzb"], title)
         size = int(d.reader.size(remote))
         lay = ops.plan_layout(share, size, d.head_frac) if d.head_frac is not None \
             else ops.plan_layout(share, size)
@@ -276,8 +387,29 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
             d.notify(st.get(db, nid), new_share)
         except Exception as e:  # noqa: BLE001  # best effort, like a restore's
             log.warning("%s: substitute notify failed: %s", id, type(e).__name__)
-    (d.spawn or _thread)(lambda: hash_build(db, nid, d))
+    dbfile = _db_file(db)
+
+    def hashing():
+        # the build runs on another thread, and an sqlite3 connection belongs to the thread
+        # that made it: it gets its own
+        own = st.open_db(dbfile) if dbfile else db
+        try:
+            hash_build(own, nid, d)
+        finally:
+            if own is not db:
+                own.close()
+    (d.spawn or _thread)(hashing)
     return ops.Result(True, "failed", 0, ops.RESTORED_NOTE)
+
+
+def _db_file(db) -> str:
+    r = db.execute("PRAGMA database_list").fetchone()
+    return (r["file"] if r else "") or ""
+
+
+def no_spawn(fn):
+    """`Deps.spawn` for a process that ends soon (a by-hand switch): the hash build is not
+    started here. The manifest stays `pending` and the runner builds it (`_resume_hashes`)."""
 
 
 def _thread(fn):
@@ -307,31 +439,61 @@ _hashing: set = set()
 _hashing_mu = threading.Lock()
 
 
-def hash_build(db, nid, d: Deps, *, stop: threading.Event | None = None) -> bool:
+def hash_build(db, nid, d: Deps, *, stop: threading.Event | None = None) -> bool | None:
     """Read the whole middle once, record each chunk's BLAKE3 and refuse any chunk with a zero
-    run. On success write the chunk list and the final manifest and return True. On a zero run or
-    a read fault the manifest stays pending (tierfs keeps checking for zero runs) and an event
-    `substitute_hash_failed` says why."""
+    run; the same pass makes the whole file's SHA-256 (the stub's head and tail are read from
+    disk and must still be what was written). On success the row gets its `sha256`, the chunk
+    list and the final manifest are written and it returns True: the row can be promoted like
+    any other. On a zero run or a read fault the manifest stays pending (tierfs keeps checking
+    for zero runs), the row keeps no `sha256` and an event `substitute_hash_failed` says why.
+    One build per id at a time: False when this process is already building it, None when
+    another process is (a by-hand switch beside the runner) or the row is not `offloaded` now
+    (retired by a later substitute, or failed by hand): nothing is read, and the caller may ask
+    again later."""
     with _hashing_mu:
         if nid in _hashing:
             return False  # already being built in this process
         _hashing.add(nid)
     try:
-        return _hash_build(db, nid, d, stop)
+        with ops._id_lock(db, f"{nid}.hash") as mine:
+            if not mine:
+                return None
+            return _hash_build(db, nid, d, stop)
     finally:
         with _hashing_mu:
             _hashing.discard(nid)
+
+
+def _stub_part(stub, off, n, want_b3, sha, what):
+    """Feed [off, off+n) of the stub to `sha`. It must still be what the build wrote."""
+    b3 = blake3.blake3()
+    with open(stub, "rb") as f:
+        f.seek(off)
+        left = n
+        while left:
+            b = f.read(min(ops.CHUNK, left))
+            if not b:
+                raise ops.OpsError(f"the stub's {what} is short")
+            b3.update(b)
+            sha.update(b)
+            left -= len(b)
+    if b3.hexdigest() != want_b3:
+        raise ops.OpsError(f"the stub's {what} is not what was written")
 
 
 def _hash_build(db, nid, d, stop):
     row = st.get(db, nid)
     if row is None:
         return False
+    if row["state"] != "offloaded":
+        return None  # a retired row is never read again: its whole file would be fetched for nothing
     remote, size = row["remote_path"], int(row["size"])
     head, tail, cs = int(row["head_len"]), int(row["tail_len"]), ops.CHUNK_SIZE
     mid_end = size - tail
     sums, off = [], head
+    sha = hashlib.sha256()
     try:
+        _stub_part(row["stub_path"], 0, head, row["head_b3"], sha, "head")
         while off < mid_end:
             if stop is not None and stop.is_set():
                 return False
@@ -342,12 +504,22 @@ def _hash_build(db, nid, d, stop):
             if has_zero_run(raw):
                 raise ops.OpsError(f"missing segments at {off}")
             sums.append(blake3.blake3(raw).digest())
+            sha.update(raw)
             off += n
+        _stub_part(row["stub_path"], mid_end, tail, row["tail_b3"], sha, "tail")
     except Exception as e:  # noqa: BLE001
         log.error("%s: substitute hash build stopped: %s", nid, e)
         st.log_event(db, nid, "substitute_hash_failed", {"reason": str(e)[:200], "offset": off})
         return False
     blob = b"".join(sums)
+    # the row's sha256 first, the manifest last: a stop in between leaves the manifest pending,
+    # so the build runs again; a row never has a final manifest without its sha256
+    with db:
+        cur = db.execute("UPDATE files SET sha256=?, updated_ts=? WHERE id=?",
+                         (sha.hexdigest(), time.time(), nid))
+    if cur.rowcount != 1:
+        st.log_event(db, nid, "substitute_hash_failed", {"reason": "the row is gone"})
+        return False
     ops.write_chunks(d.manifest_dir, nid, blob)
     try:
         with open(ops.manifest_path(d.manifest_dir, nid)) as f:
@@ -358,7 +530,7 @@ def _hash_build(db, nid, d, stop):
     man.pop("pending", None)
     man["chunks_b3"] = blake3.blake3(blob).hexdigest()
     ops.write_manifest(d.manifest_dir, man)
-    st.log_event(db, nid, "substitute_hashed", {"chunks": len(sums)})
+    st.log_event(db, nid, "substitute_hashed", {"chunks": len(sums), "sha256": True})
     log.info("%s: substitute hash build done (%d chunks)", nid, len(sums))
     return True
 
@@ -368,9 +540,13 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
     `restore` callable `switch_live` and `auto_switch` take (signature `(db, row, apply, keep_name)`
     via `make_restore`). A failure changes nothing and its reason says why the player was left."""
     pick = choose(db, row, d)
+    said = {"why": pick.get("why") or {}, "rejected": (pick.get("rejected") or [])[:MAX_NAMED]}
     if not pick["ok"]:
-        st.log_event(db, row["id"], "substitute_failed", {"reason": pick["reason"]})
+        st.log_event(db, row["id"], "substitute_failed", {"reason": pick["reason"], **said})
         return ops.Result(False, row["state"], int(row.get("step") or 0), pick["reason"])
+    st.log_event(db, row["id"], "substitute_pick", {
+        "source": pick["source"], "title": pick["title"], "resolution": pick.get("resolution"),
+        **(pick.get("facts") or {}), **said})
     if not apply:
         return ops.Result(True, row["state"], 0, f"dry run: would switch to the {pick['source']} "
                           "release", dry_run=True)
