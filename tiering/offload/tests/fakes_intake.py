@@ -542,6 +542,11 @@ def _arr_write(self, verb):
         out = cur
     elif verb == "DELETE" and (u.path.startswith("/api/v3/moviefile/")
                                or u.path.startswith("/api/v3/episodefile/")):
+        if o.delete_fails_if is not None and o.delete_fails_if():
+            o.requests.append(("DELETE-500", u.path, None))
+            self.send_response(500)
+            self.end_headers()
+            return
         fid = int(u.path.rsplit("/", 1)[1])
         o.deleted.append(u.path)
         if "moviefile" in u.path:
@@ -580,6 +585,7 @@ class FakeArr(_Server):
         self.commands, self.grabs, self.puts, self.deleted = [], [], [], []
         self.fail = False
         self.fail_code, self.retry_after = 500, None
+        self.delete_fails_if = None  # callable -> True: a file DELETE answers 500 (recycle bin)
         super().__init__(_ArrHandler)
 
     def item(self, path):
