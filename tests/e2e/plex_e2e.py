@@ -18,7 +18,7 @@ W (demotes hold while a watched file is fetched), audit (nothing left dangling).
 Environment: PLEX_URL, PLEX_TOKEN (container), TIERING_DB, TIERFS_EVENTS, TIERING_ALERTS (container);
 E2E_SERVER_URL (the server address the PLAYER can reach), E2E_PLAYER_ID, E2E_SUBSTITUTE=1 (the
 substitute PR is deployed; D to H skip without it), E2E_WAIT_S (longest wait for bytes that are not
-local, default 600), E2E_PAUSE_S (pause length in Z, default 780), E2E_SECOND_MB (bytes the second
+local, default 600), E2E_PAUSE_S (pause length in Z, default 960), E2E_SECOND_MB (bytes the second
 stream reads in M, default 64), E2E_SECOND_ROLE (a pick.json role whose row M may read as a second file),
 E2E_WINDOW_S (how long W samples the runner, default 120).
 """
@@ -914,13 +914,14 @@ def sc_s():
 # ---- Z: long pause ----------------------------------------------------------------------------
 
 def sc_z():
-    """Z: pause a play for longer than the timeouts on the way (the unused-stream slot, the watched
-    window, the read wait), then resume. The play must go on from where it stopped."""
+    """Z: pause a play for longer than the timeouts on the way (the stream slot wait, the watched
+    window of 600 s, the 900 s after which a want or a waiting read is given up), then resume. The
+    play must go on from where it stopped."""
     s = setup("Z")
     if not s:
         return
     plex, id, row = s
-    rk, pause_s = row.get("rating_key"), _int(os.environ.get("E2E_PAUSE_S"), 780)
+    rk, pause_s = row.get("rating_key"), _int(os.environ.get("E2E_PAUSE_S"), 960)
     t0, ev0 = time.time(), events_size()
     if not _begin("Z", plex, row):
         return

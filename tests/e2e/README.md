@@ -37,7 +37,7 @@ Scenarios run only on the real server, through runner jobs. They are never run i
 | W | while the watched file is fetched, no demote starts (read-only; says whether it ran inside the window with a demote pending) | player | whole |
 | M | two streams at once: the player plays while a second client reads 64 MiB elsewhere in the same file; with `E2E_SECOND_ROLE` a second file too | player | whole |
 | K | switch the audio track, turn on an embedded and an external subtitle during a play; the selection found is put back | player, a file with the tracks | whole |
-| Z | pause for `E2E_PAUSE_S` (default 780 s, past the slot, watched and read-wait timeouts), resume at the same place | player | whole |
+| Z | pause for `E2E_PAUSE_S` (default 960 s: past the watched window of 600 s and the 900 s after which a want or a waiting read is given up), resume at the same place | player | whole |
 | T | server transcode pulled as an HLS client: a forced lower bitrate (video re-encoded), then another container with the streams copied | nothing (no player) | whole |
 | L | `llm_shadow_check.py`: the LLM layer is in shadow mode and every decision written during the run is a shadow row | arr-webhook | unchanged |
 
@@ -52,7 +52,9 @@ stays whole for 60 days. So one offloaded try row serves, in this order:
 2. one of: C, or one of D to H, or the play group S W M K Z (they share the one fetch; each prints the row state it
    started on, and a run on a whole row says that it proves the Plex side only), or T from cold.
 
-T may also run right after the play group without a new row: it then proves a transcode during or after the fetch.
+Only the first scenario after a re-arm starts on the offloaded row. S goes first because it needs the middle not yet
+fetched; the others then run during or after the fetch. T may also run right after the play group without a new row:
+it then proves a transcode during or after the fetch. For Z or T from cold, re-arm again (one night and one fetch each).
 After step 2, run `rearm_try_row.py` and wait for the runner's nightly window to offload the new row.
 
 What each costs on Usenet: P, R, audit, L, up, A on a whole row, B, I: nothing. C, the play group, T from cold, D to H:
