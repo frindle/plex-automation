@@ -242,4 +242,10 @@ def offload(R, pw, cfg, apply, t0):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    _t0 = time.time()
+    try:
+        sys.exit(main())
+    except Exception as ex:  # a crash must not put a title, a path or a URL on the result lines
+        say("FAIL", f"harness error: {type(ex).__name__} (the message is on the DETAIL line); look at the try row's state before a new run")
+        detail(f"error: {str(ex)[:300]}")
+        sys.exit(done("unknown", _t0, 1))
