@@ -35,7 +35,7 @@ Scenarios run only on the real server, through runner jobs. They are never run i
 | R | the arr refreshes and rescans the item: it still lists the same file at full size, the link is still ours, nothing is fetched | offloaded try row, Radarr | offloaded |
 | audit | every row that is not whole has its link, stub and manifest; no manifest lacks a row | nothing | unchanged |
 | S | seek far past the head, back to the middle before the first fetch point, back into the head, forward again: each time the play goes on | offloaded or promoting try row, player | whole |
-| W | while the watched file is fetched, no demote starts (read-only; says whether it ran inside the window with a demote pending) | player | whole |
+| W | while the watched file is fetched, no demote starts (read-only; says whether it ran inside the window with a demote pending). Run it beside S with `E2E_ATTACH_S` set: it then watches S's play and starts none of its own | player | whole |
 | M | two streams at once: the player plays while a second client reads 64 MiB elsewhere in the same file; with `E2E_SECOND_ROLE` a second file too | player | whole |
 | K | switch the audio track, turn on an embedded and an external subtitle during a play; the selection found is put back | player, a file with the tracks | whole |
 | Z | pause for `E2E_PAUSE_S` (default 960 s: past the watched window of 600 s and the 900 s after which a want or a waiting read is given up), resume at the same place | player | whole |

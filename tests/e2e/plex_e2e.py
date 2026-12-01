@@ -20,7 +20,8 @@ E2E_SERVER_URL (the server address the PLAYER can reach), E2E_PLAYER_ID, E2E_SUB
 substitute PR is deployed; D to H skip without it), E2E_WAIT_S (longest wait for bytes that are not
 local, default 600), E2E_PAUSE_S (pause length in Z, default 960), E2E_SECOND_MB (bytes the second
 stream reads in M, default 64), E2E_SECOND_ROLE (a pick.json role whose row M may read as a second file),
-E2E_WINDOW_S (how long W samples the runner, default 120).
+E2E_WINDOW_S (how long W samples the runner, default 120), E2E_ATTACH_S (how long W waits for another
+scenario's play of the try row before it starts its own, default 0: set it when W runs beside S).
 """
 import hashlib
 import http.client
@@ -1152,6 +1153,10 @@ def sc_w():
         return
     t0, ev0 = time.time(), events_size()
     cur = my_session(plex)
+    attach_end = time.time() + _int(os.environ.get("E2E_ATTACH_S"), 0)
+    while not (cur and cur["rk"] == str(rk)) and time.time() < attach_end:
+        time.sleep(5)  # another scenario (S, started beside this one) begins the play; W only watches the runner
+        cur = my_session(plex)
     if not (cur and cur["rk"] == str(rk)) and not _begin("W", plex, row):
         return
     seen = {"promoting": 0, "blocked": 0, "window": 0, "planned": 0, "samples": 0}
