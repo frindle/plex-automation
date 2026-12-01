@@ -405,6 +405,11 @@ def _adopt_renamed(state, db, apply, local, cand, resolve, mount, out) -> bool:
     if apply and not state.update_if(db, id, row["state"], lib_path=local):
         out["renamed"] -= 1
         out["renamed_skipped"] += 1
+    elif apply and getattr(state, "note_only_follow", None) and row.get("lib_path"):
+        try:  # a TIERING_ONLY_PATHS entry follows the row to its new path (and only that one)
+            state.note_only_follow(db, row["lib_path"], local)
+        except Exception as e:  # noqa: BLE001
+            log.warning("register: the allowlist could not follow row %s (%s)", id, type(e).__name__)
     return True
 
 

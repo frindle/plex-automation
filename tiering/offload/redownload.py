@@ -98,6 +98,43 @@ class Arrs:
                             "unmonitored": [e["id"] for e in hit if not e.get("monitored")]}
         return None
 
+    def locate(self, row):
+        """Where the arrs themselves put the row's media item now, by its identity (never by
+        the path it used to have): {"paths": [share paths of its file], "has_file": bool,
+        "queued": bool}. None when the row has no identity to ask by. Raises ArrError when an
+        arr cannot answer (what an arr did not say is not "no file"). A movie is asked by its
+        imdb id, an episode by its series' tvdb id with its season and episode number."""
+        kind = row.get("kind")
+        out = {"paths": [], "has_file": False, "queued": False}
+        if kind == "movie" and row.get("imdb_id"):
+            for c in self.radarrs:
+                for m in c.get("/api/v3/movie", imdbId=str(row["imdb_id"])) or []:
+                    f = m.get("movieFile") if isinstance(m, dict) else None
+                    if f and f.get("path"):
+                        out["paths"].append(self._local(f["path"]))
+                    out["has_file"] = out["has_file"] or bool(m.get("hasFile"))
+                    if c.get("/api/v3/queue/details", movieId=int(m["id"])):
+                        out["queued"] = True
+            return out
+        if (kind == "episode" and row.get("tvdb_id") and row.get("season") is not None
+                and row.get("episode") is not None):
+            for c in self.sonarrs:
+                for sr in c.get("/api/v3/series", tvdbId=str(row["tvdb_id"])) or []:
+                    eps = c.get("/api/v3/episode", seriesId=sr["id"],
+                                seasonNumber=int(row["season"]), includeEpisodeFile="true")
+                    for e in eps or []:
+                        if e.get("episodeNumber") != int(row["episode"]):
+                            continue
+                        f = e.get("episodeFile")
+                        if isinstance(f, dict) and f.get("path"):
+                            out["paths"].append(self._local(f["path"]))
+                        out["has_file"] = out["has_file"] or bool(e.get("hasFile"))
+                        if c.get("/api/v3/queue/details", seriesId=sr["id"],
+                                  episodeIds=int(e["id"])):
+                            out["queued"] = True
+            return out
+        return None
+
     def _client(self, item):
         pool = self.radarrs if item["kind"] == "radarr" else self.sonarrs
         try:

@@ -272,6 +272,30 @@ def kv_set(db, key, value) -> None:
                    (key, json.dumps(value, sort_keys=True)))
 
 
+def _only_norm(p) -> str:
+    p = str(p or "").strip()
+    return p.rstrip("/") if len(p) > 1 else p
+
+
+def only_follow(db) -> dict:
+    """{library path: the TIERING_ONLY_PATHS entry it descends from}, for a row whose library
+    path changed (a substitute with another extension, an arr rename). It grants nothing by
+    itself: the runner honours a pair only while its entry is still on the allowlist."""
+    d = kv_get(db, "only_follow", {})
+    return d if isinstance(d, dict) else {}
+
+
+def note_only_follow(db, old, new) -> None:
+    """The row at `old` now lives at `new`: the allowlist entry that covered `old` covers `new`
+    (and only `new`). A chain of moves keeps pointing at the first path."""
+    old, new = _only_norm(old), _only_norm(new)
+    if not old or not new or old == new:
+        return
+    d = only_follow(db)
+    d[new] = d.get(old, old)
+    kv_set(db, "only_follow", d)
+
+
 def last_plays(db) -> dict:
     """{rating_key: last play time} the runner has seen, kept so a wiped Plex history
     cannot make a played file look idle."""
