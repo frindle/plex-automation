@@ -287,6 +287,31 @@ def sc_up():
     check("up", st == 200, f"proxied timeline poll answered HTTP {st}")
 
 
+def sc_diag():
+    """Why does a proxied command fail: the client entry the server holds, and a direct call to the player."""
+    plex = Plex()
+    c = player_client(plex)
+    if not c:
+        say("FAIL", "diag", "player not listed")
+        return
+    say("INFO", "diag", "client entry keys: " + ",".join(sorted(c)))
+    addr, port = c.get("address") or c.get("host") or "", c.get("port") or "3000"
+    say("INFO", "diag", f"listed port={port} address_is_private={'yes' if str(addr).startswith(('10.', '192.168.', '172.')) else 'no'}")
+    for path in ("/player/timeline/poll?wait=0", "/resources"):
+        try:
+            req = urllib.request.Request(f"http://{addr}:{port}{path}", headers={
+                "X-Plex-Client-Identifier": "e2e-harness", "X-Plex-Device-Name": "e2e-harness"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                say("INFO", "diag", f"direct GET {path.split('?')[0]} from the server container: HTTP {r.status}")
+        except urllib.error.HTTPError as e:
+            say("INFO", "diag", f"direct GET {path.split('?')[0]}: HTTP {e.code}")
+        except Exception as e:
+            say("INFO", "diag", f"direct GET {path.split('?')[0]}: {type(e).__name__}")
+    for tgt_path in ("/player/timeline/poll", "/player/playback/pause", "/player/timeline/subscribe"):
+        st = player_cmd(plex, tgt_path, {"wait": 0} if "poll" in tgt_path else None)
+        say("INFO", "diag", f"proxied {tgt_path}: HTTP {st}")
+
+
 def sc_state():
     id = try_id()
     row = row_of(id) if id else None
@@ -607,7 +632,7 @@ def sc_h():
     _scn_sub("H", "H")
 
 
-SCEN = {"up": sc_up, "state": sc_state, "AB": sc_ab, "I": sc_i, "stop": sc_stop, "C": sc_c,
+SCEN = {"diag": sc_diag, "up": sc_up, "state": sc_state, "AB": sc_ab, "I": sc_i, "stop": sc_stop, "C": sc_c,
         "D": sc_d, "E": sc_e, "F": sc_f, "G": sc_g, "H": sc_h}
 
 
