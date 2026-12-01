@@ -1,6 +1,16 @@
 """llm_advisor.py -- glue between arr-webhook seams and llm_decide: mode, layered transport, hard rules, logging.
 
 Decision chain (each layer is skipped when its env is unset):
+  Q. ollama queue (LAN)      LLM_QUEUE_URL + LLM_QUEUE_TOKEN (the queue's prompt-jobs API and its own token). Off
+                             unless both are set. The queue picks a free local lane and reports the model that
+                             answered; it never uses a paid model. Asked first, only for kinds with an approved
+                             model (QUEUE_APPROVED, or LLM_QUEUE_APPROVED_<KIND> as a comma list; 'none' turns a
+                             kind off, as does leaving it out of LLM_QUEUE_KINDS). Its answer is
+                             kept only when an approved model gave it and, after hard rules, it is decisive at
+                             confidence >= MIN_CONFIDENCE. Anything else (no answer in LLM_QUEUE_WAIT_S, another
+                             model, unsure, weak, an error) passes on and the layers below run as they do without
+                             it. A failure backs the layer off for LLM_QUEUE_BACKOFF_MIN minutes (default 10).
+                             On its own it is not a free layer for the paid backup: it never opens Claude or paid.
   0. Unraid Ollama (LAN)     UNRAID_OLLAMA_URL, model LLM_UNRAID_MODEL (default qwen3:14b), only for
                              LLM_UNRAID_KINDS (default import_identity,dupe_confirm,upgrade_gate,torrent_error,unregistered_triage,stuck_import,stuck_upgrade_tag,duplicate_folder,audit_findings,arr_health). Asked only when the GPU is free
                              (nothing loaded, or its own model loaded) and LLM_UNRAID_HOLD_URL isn't holding.
@@ -33,6 +43,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -102,6 +113,29 @@ UNRAID_DECISIVE = {'import_identity': frozenset({'match', 'mismatch'}),
                    'duplicate_folder': frozenset({'leave', 'merge'}),
                    'audit_findings': frozenset({'fix', 'ignore'}),
                    'arr_health': frozenset({'notify', 'hold', 'self_heals'})}
+
+# Queue layer: the ollama queue's prompt-jobs API (POST /api/prompt-jobs, then GET /api/prompt-jobs/<id>). The queue
+# picks a free local lane and names the model that answered; it never spends a paid model. Off unless LLM_QUEUE_URL and
+# LLM_QUEUE_TOKEN are both set. Only an answer from a model in QUEUE_APPROVED[kind] is kept (LLM_QUEUE_APPROVED_<KIND>
+# overrides the list); anything else passes on to the next layer, like an Unraid pass-on. A model is listed here
+# for a kind only after a back-test of that kind on logged questions met the /llm-stats bars.
+QUEUE_APP = 'plex'
+QUEUE_SYSTEM = 'You make one media-library decision from the facts given. Follow the policy in the message exactly.'
+QUEUE_MAX_TOKENS = 600
+QUEUE_TEXT_MAX = 16000        # the API's cap on the text, in bytes
+QUEUE_WAIT_S = 90.0           # how long one ask waits for the queue's answer (kinds not asked inline)
+QUEUE_INLINE_WAIT_S = 20.0    # the same for kinds asked inline
+QUEUE_POLL_S = 2.0
+QUEUE_BACKOFF_MIN = 10.0
+_QUEUE_HEALTH = {}
+_QUEUE_ID = re.compile(r'^[0-9a-f]{6,64}$')
+# Back-test of 2026-11-30, asked through the queue's JSON runner (logged questions + known-answer control rows):
+#   import_identity  qwen3:8b and qwen3:14b: 25/25 answered, 24/25 agree with the rules action, controls 10/10
+#   dupe_confirm     qwen3:8b and qwen3:14b: 15/15 answered, 15/15 agree, controls 10/10
+#   upgrade_gate     NOT approved: both models answered allow on all 10 control rows the policy rejects (fewer than
+#                    10 seeders, WEB Dolby Vision); only the hard rules caught them.
+QUEUE_APPROVED = {'import_identity': ('qwen3:8b', 'qwen3:14b'),
+                  'dupe_confirm': ('qwen3:8b', 'qwen3:14b')}
 
 # What a seam does while a decision is pending in enforce mode (shadow always keeps the rules action).
 PENDING_ACTION = {'import_identity': 'unsure', 'dupe_confirm': 'unsure', 'torrent_error': 'wait',
@@ -328,6 +362,126 @@ def _unraid_gate(base, model, env, http, state=None, now=time.time):
             ok_at = health['ok_at']
             state['cold'] = not loaded or ok_at is None or now() - ok_at > UNRAID_WARM_S
         return None
+    return gate
+
+
+class QueueTimeout(TimeoutError):
+    """No answer from the queue inside the wait."""
+
+
+def _queue_health(base):
+    return _QUEUE_HEALTH.setdefault(base.rstrip('/'), {'fails': 0, 'until': 0.0})
+
+
+def _queue_float(env, name, default):
+    try:
+        return max(0.0, float(env.get(name) or default))
+    except (TypeError, ValueError):
+        return default
+
+
+def queue_approved(kind, env):
+    """Models whose queue answer this kind may keep: LLM_QUEUE_APPROVED_<KIND> (comma list; empty = the default,
+    'none' = no model), else QUEUE_APPROVED."""
+    raw = (env.get('LLM_QUEUE_APPROVED_' + str(kind).upper()) or '').strip()
+    if raw.lower() == 'none':
+        return ()
+    names = raw.split(',') if raw else QUEUE_APPROVED.get(kind, ())
+    return tuple(n.strip() for n in names if n.strip())
+
+
+def queue_on(kind, env):
+    """True when the queue layer is configured, the kind is one it is asked for (LLM_QUEUE_KINDS, a comma list;
+    empty = every kind) and the kind has an approved model."""
+    if not (env.get('LLM_QUEUE_URL') or '').strip() or not (env.get('LLM_QUEUE_TOKEN') or '').strip():
+        return False
+    kinds = {k.strip() for k in (env.get('LLM_QUEUE_KINDS') or '').split(',') if k.strip()}
+    return (not kinds or kind in kinds) and bool(queue_approved(kind, env))
+
+
+def queue_wait(kind, env):
+    """Seconds one ask waits for the queue: LLM_QUEUE_WAIT_S, else the long wait for the kinds that are not asked
+    inline (UNRAID_COLD_KINDS) and the short one for the rest."""
+    return _queue_float(env, 'LLM_QUEUE_WAIT_S', QUEUE_WAIT_S if kind in UNRAID_COLD_KINDS else QUEUE_INLINE_WAIT_S)
+
+
+def _queue_fn(base, token, kind, http, state, env=None, now=time.time):
+    """One prompt job: submit, then poll until it is done or failed or the wait is spent. Returns the model's JSON
+    as text and records the model and lane that answered in state. A job with no answer when the wait is spent is
+    cancelled (best effort: the queue refuses to cancel a running one). A queue that can't be reached, a lost job
+    and a spent wait start the layer's back-off; a model answer that is not JSON does not."""
+    env = env or {}
+    root = base.rstrip('/') + '/api/prompt-jobs'
+    headers = {'Authorization': 'Bearer ' + token}
+    health = _queue_health(base)
+    wait = queue_wait(kind, env)
+    poll = max(0.2, _queue_float(env, 'LLM_QUEUE_POLL_S', QUEUE_POLL_S))
+    polls = max(1, int(wait / poll))
+
+    def failed():
+        health['fails'] += 1
+        mins = _queue_float(env, 'LLM_QUEUE_BACKOFF_MIN', QUEUE_BACKOFF_MIN)
+        health['until'] = now() + mins * 60.0 * min(2 ** max(0, health['fails'] - 1), UNRAID_BACKOFF_MAX_X)
+
+    def fn(prompt):
+        state.update(model=None, lane=None)
+        text = prompt.encode('utf-8')
+        if len(text) > QUEUE_TEXT_MAX:
+            raise ValueError('prompt too large for a queue job')
+        body = {'app': (env.get('LLM_QUEUE_APP') or '').strip() or QUEUE_APP,
+                'ref': '%s:%s' % (kind, hashlib.sha256(text).hexdigest()[:24]),
+                'system': QUEUE_SYSTEM, 'text': prompt, 'json': True, 'max_tokens': QUEUE_MAX_TOKENS}
+        t0 = time.monotonic()
+        try:
+            r = http.post(root, json=body, headers=headers, timeout=(2.0, 10.0))
+            r.raise_for_status()
+            jid = str(r.json().get('id') or '')
+            if not _QUEUE_ID.match(jid):
+                raise ValueError('queue gave no job id')
+        except Exception:
+            failed()
+            raise
+        row = None
+        for _ in range(polls):
+            if time.monotonic() - t0 >= wait:
+                break
+            time.sleep(poll)
+            try:
+                g = http.get(root + '/' + jid, headers=headers, timeout=(2.0, 5.0))
+                g.raise_for_status()
+                got = g.json()
+            except Exception:  # noqa: BLE001
+                continue    # one bad poll is not an answer; the wait still ends the ask
+            if isinstance(got, dict) and got.get('status') in ('done', 'failed'):
+                row = got
+                break
+        if row is None:
+            try:
+                http.delete(root + '/' + jid, headers=headers, timeout=(2.0, 5.0))
+            except Exception:  # noqa: BLE001
+                pass
+            failed()
+            raise QueueTimeout('no answer in %ds' % wait)
+        state.update(model=row.get('model'), lane=row.get('lane'))
+        meta = {'queue_lane': row.get('lane')}
+        if row['status'] == 'failed':
+            code = str(row.get('error') or 'E_FAILED')[:24]
+            if code in ('E_NOT_JSON', 'E_EMPTY'):
+                return Meta('', meta)    # the model answered, but not with JSON: unparseable, no back-off
+            failed()
+            raise RuntimeError('queue job failed: ' + code)
+        health.update(fails=0, until=0.0)
+        result = row.get('result')
+        return Meta(result if isinstance(result, str) else json.dumps(result), meta)
+    return fn
+
+
+def _queue_gate(base, now=time.time):
+    """'backoff' while a recent failure's back-off runs, else None."""
+    health = _queue_health(base)
+
+    def gate():
+        return 'backoff' if now() < health['until'] else None
     return gate
 
 
@@ -628,6 +782,10 @@ def build_layers(kind, env, transport=None, http=None, claude_client=None, now=t
     if http is None:
         import requests as http
     layers = {}
+    if queue_on(kind, env):
+        qbase, qstate = env['LLM_QUEUE_URL'].strip(), {}
+        layers['queue'] = Layer('queue', _queue_fn(qbase, env['LLM_QUEUE_TOKEN'].strip(), kind, http, qstate, env, now),
+                                lambda: qstate.get('model'), _queue_gate(qbase, now))
     ubase = (env.get('UNRAID_OLLAMA_URL') or '').strip()
     ukinds = {k.strip() for k in (env.get('LLM_UNRAID_KINDS') or UNRAID_KINDS).split(',') if k.strip()}
     if ubase and kind in ukinds:
@@ -727,10 +885,14 @@ def layer_status(env):
         if local:
             names.append('local')
         free = bool(names)
+        if queue_on(kind, env):
+            names.insert(0, 'queue')
         if free and kmode == 'enforce' and kind not in FREE_ONLY_KINDS:
             names += [n for n, on in (('claude', claude), ('paid', paid)) if on]
         kinds[kind] = names
     return {'mode': mode, 'modes': modes, 'kinds': kinds, 'claude_only': only,
+            'queue_models': {k: list(queue_approved(k, env)) for k in sorted(llm_decide.KINDS)
+                             if not only and queue_on(k, env)},
             'unraid_model': ((env.get('LLM_UNRAID_MODEL') or '').strip() or UNRAID_MODEL) if unraid else None,
             'local_model': ((env.get('LLM_LOCAL_MODEL') or '').strip() or 'auto') if local else None,
             'paid_model': ((env.get('DARKBLOOM_CLOUD_MODEL') or '').strip() or PAID_MODEL) if paid else None,
@@ -1061,7 +1223,7 @@ def run_chain(kind, facts, layers, store, now, wait_min, env, hold_http=None):
     key = pending_key(kind, facts)
     res = {'decision': None, 'layer': None, 'model': None, 'latency_ms': None, 'pending': False,
            'pending_min': None, 'escalations': [], 'calls': [], 'hold_cause': None, 'error': None, 'first_pending': False,
-           'unraid': None, 'local_skip': None, 'claude_skip': None}
+           'unraid': None, 'queue': None, 'local_skip': None, 'claude_skip': None}
 
     def answered(layer, dec, lat):
         store.remove(key)
@@ -1070,8 +1232,40 @@ def run_chain(kind, facts, layers, store, now, wait_min, env, hold_http=None):
     def weak(dec):
         return dec['confidence'] < llm_decide.MIN_CONFIDENCE
 
+    queue = layers.get('queue')
+    if queue is not None:
+        # First free try, through the ollama queue. A pass-on (no approved model answered, unsure, weak, failed)
+        # leaves the rest of the chain exactly as it runs without this layer.
+        step = {'model': None, 'latency_ms': None, 'pass': None}
+        res['queue'] = step
+        try:
+            skip = queue.gate() if queue.gate is not None else None
+        except Exception:  # noqa: BLE001
+            skip = 'error'
+        if skip:
+            step['pass'] = skip
+        else:
+            dec, err, lat = _ask(kind, prompt, queue)
+            step['latency_ms'] = lat
+            step['model'] = queue.model()
+            if dec is None:
+                kind_of = (err or '').split(':', 1)[0].lower()
+                step['pass'] = ('timeout' if 'timeout' in kind_of else
+                                'unparseable' if kind_of.startswith('unparseable') else 'error')
+                step['error'] = err
+            elif _model_key(step['model']) not in {_model_key(m) for m in queue_approved(kind, env)}:
+                step['pass'] = 'model-not-approved'
+            else:
+                ruled, _ = llm_decide.apply_hard_rules(kind, dec['action'], facts)
+                if ruled not in UNRAID_DECISIVE.get(kind, ()):
+                    step['pass'] = 'unsure'
+                elif weak(dec):
+                    step['pass'] = 'weak'
+                else:
+                    answered(queue, dec, lat)
+
     unraid = layers.get('unraid')
-    if unraid is not None:
+    if unraid is not None and res['decision'] is None:
         # Free first try. Its pass-ons don't touch the pending clock, which stays keyed to local Darkbloom,
         # and a weak answer goes to local, never straight to Claude.
         step = {'model': unraid.model(), 'latency_ms': None, 'pass': None}
@@ -1144,8 +1338,10 @@ def run_chain(kind, facts, layers, store, now, wait_min, env, hold_http=None):
     co = claude_only(env)
     if local is None and unraid is None and not (co and 'claude' in layers):
         # Paid layers are only a backup for the free ones (Penn, 2026-11-16). With no free layer configured,
-        # nothing is asked and the rules stand.
-        res['error'] = 'no free layer configured'
+        # nothing is asked and the rules stand. The queue layer alone never opens the paid layers either.
+        if res['decision'] is None:
+            res['error'] = ('queue ' + str(res['queue'].get('pass') or 'failed')) if res['queue'] is not None \
+                else 'no free layer configured'
         return res
     def try_claude(why):
         """Ask claude unless its gate says to sit out (month cap, API spend limit, back-off)."""
@@ -1268,6 +1464,8 @@ def advise(kind, facts, rules_action, mode=None, transport=None, log_path=None, 
             extra['error'] = res['error']
         if res['unraid'] is not None:
             extra['unraid'] = res['unraid']
+        if res.get('queue') is not None:
+            extra['queue'] = res['queue']
         if res.get('local_skip'):
             extra['local_skip'] = res['local_skip']
         if res.get('claude_skip'):
@@ -1394,6 +1592,11 @@ def _unanswered_cause(row):
     un = row.get('unraid') if isinstance(row.get('unraid'), dict) else None
     if err == 'no free layer configured':
         return 'no_layer'
+    qu = row.get('queue') if isinstance(row.get('queue'), dict) else None
+    if qu is not None and qu.get('pass') and err.startswith('queue '):
+        # The queue was the only free layer and passed on.
+        return {'timeout': 'warm_timeout', 'backoff': 'backoff', 'model-not-approved': 'other_model_loaded',
+                'unparseable': 'unparseable', 'error': 'layer_down'}.get(qu['pass'], 'other')
     if un is not None and un.get('pass') and (not err or err.startswith('unraid ')):
         p = un['pass']
         if p == 'timeout':
