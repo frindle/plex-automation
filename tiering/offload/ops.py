@@ -74,6 +74,17 @@ class ShortRead(ConnectionError):
 
 
 SHORT_LIMIT = 3  # consecutive attempts that end short at the same offset
+# Consecutive promotes that end on a reader error. Each one has already spent the whole
+# per-chunk retry budget (TIERING_PROMOTE_RETRY_S, 10 min by default), so three in a row is
+# half an hour of the same copy answering nothing, over the runner's growing back-off: the
+# same count as SHORT_LIMIT, and too few to call a short outage permanent.
+READ_ERROR_LIMIT = 3
+# Fixed `Result.reason` strings for "this remote copy cannot be had": the runner compares
+# on these, never on prose (the long text goes to restore_note and the events).
+REASON_CHUNK_MISMATCH = "chunk mismatch"
+REASON_SHORT_REMOTE = "remote permanently short"
+REASON_UNREADABLE = "remote unreadable"
+UNOBTAINABLE_REASONS = (REASON_CHUNK_MISMATCH, REASON_SHORT_REMOTE, REASON_UNREADABLE)
 WANT_SPAN = 64 * MIB  # a want inside the next 64 MiB does not move the fill cursor
 DEFAULT_RETRY_S = 600.0
 DEFAULT_STREAM_FETCHES = 6  # chunks fetched at once while someone is watching the file
@@ -1111,7 +1122,29 @@ def _short_remote(db, id, offset, step):
               "promote cannot finish, use the restore path")
     _fail(db, id, reason, offset=offset)
     st.log_event(db, id, "promote_short_remote", {"offset": offset, "attempts": run})
-    return Result(False, "failed", step, reason)
+    return Result(False, "failed", step, REASON_SHORT_REMOTE)
+
+
+def _read_error(db, id, e, step):
+    """A reader fault that is not a bad chunk or a short read (the release is gone, the
+    server answers EIO). Transient the first times; READ_ERROR_LIMIT promotes in a row
+    that end on one means the remote cannot be read: stop (state=failed)."""
+    detail = f"{type(e).__name__}: {e}"
+    st.log_event(db, id, "promote_read_error", {"reason": detail})
+    run = 0
+    for ev in reversed(st.events(db, id)):
+        if ev["kind"] == "promote_read_error":
+            run += 1
+        else:
+            break
+    if run < READ_ERROR_LIMIT:
+        log.warning("%s: %s", id, detail)
+        return Result(False, "promoting", step, detail)
+    reason = (f"the remote cannot be read ({run} promotes in a row ended on a read error, "
+              f"last {detail}); promote cannot finish, use the restore path")
+    _fail(db, id, reason, attempts=run)
+    st.log_event(db, id, "promote_unreadable_remote", {"attempts": run})
+    return Result(False, "failed", step, REASON_UNREADABLE)
 
 
 def _swapped(lib, stub, state, step) -> bool:
@@ -1267,7 +1300,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         except ChunkMismatch as e:
             _fail(db, id, f"chunk mismatch from the remote at offset {e.offset}; nothing swapped",
                   offset=e.offset)
-            return Result(False, "failed", step, "chunk mismatch")
+            return Result(False, "failed", step, REASON_CHUNK_MISMATCH)
         except OpsError as e:  # a refusal about the stub itself: retrying cannot help
             _mark_failed(fpath, head_len)
             _fail(db, id, f"fill refused: {e}")
@@ -1284,9 +1317,12 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             # off again after FAILED_HOLD_S, or a later read would fail at once and never
             # ask for the file (tierfs sends no `want` while a failed line stands).
             _mark_failed(fpath, head_len)
+            res = _read_error(db, id, e, step)
+            if res.state == "failed":  # permanent: the line stays, as for a short remote
+                return res
             _sleep(FAILED_HOLD_S)
             _drop_failed_lines(fpath)
-            return _stall(db, id, "promote_read_error", f"{type(e).__name__}: {e}", "promoting", step)
+            return res
         _record(db, id, 1, "promoting", after_step)
         step = 1
 
