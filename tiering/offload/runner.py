@@ -677,6 +677,7 @@ class Runner:
         self.only_blocked = False
         self._gone_verdict: dict = {}  # id -> the arrs' last answer for a row whose L is missing
         self._gone_due: list = []
+        self._gone_overdue = 0  # rows this pass whose L has been missing past the grace, asked or not
         self._gone_cache = None
         self.gone_next: dict = {}  # id -> when its missing L is looked up in the arrs again
         self.only_follow: dict = {}  # path -> allowlist entry it descends from (state.note_only_follow)
@@ -1253,6 +1254,8 @@ class Runner:
             self._kv_set(db, "l_gone_since", gone)  # (a dry run keeps it in memory only)
         since = gone.get(id, now)
         used = False
+        if cfg.l_gone_days > 0 and now - since >= cfg.l_gone_days * DAY:
+            self._gone_overdue += 1  # counted before the lookup budget, for the mass guard
         if now >= self.gone_next.get(id, 0.0):
             if budget[0] <= 0:
                 return False  # this pass's lookups are spent; the next pass goes on
@@ -1314,12 +1317,17 @@ class Runner:
         """The rows `_l_gone` found past the grace: mark them gone, once each, and alert. Many
         at once is not a set of deletions (a disk that is not mounted looks the same): none."""
         due, self._gone_due = self._gone_due, []
+        overdue, self._gone_overdue = self._gone_overdue, 0
         if not due:
             return
-        if len(due) >= GONE_MASS:
-            self._once("l_gone_mass", "all", rows=len(due))
+        # counted over every row past the grace, not only the ones the arrs were asked about
+        # this pass: after a restart the lookups come back 10 a pass, and a guard on `due`
+        # alone would mark a missing disk's rows 10 at a time
+        if max(overdue, len(due)) >= GONE_MASS:
+            self._once("l_gone_mass", "all", rows=max(overdue, len(due)))
             log.error("%d rows have had no L for over %g days; this looks like a missing "
-                      "disk, not deletions: none is marked", len(due), self.cfg.l_gone_days)
+                      "disk, not deletions: none is marked", max(overdue, len(due)),
+                      self.cfg.l_gone_days)
             return
         for row, since, _loc in due:
             id = row["id"]
@@ -1331,6 +1339,7 @@ class Runner:
             except Exception as e:  # noqa: BLE001
                 log.warning("%s: not marked gone: an arr did not answer (%s)", id, type(e).__name__)
                 continue
+            self._gone_verdict[id] = loc  # the fresh answer stands until the next hourly lookup
             if (loc is None or loc["paths"] or loc["has_file"] or loc["queued"]
                     or self._find_disk(row)):
                 continue
@@ -1350,6 +1359,7 @@ class Runner:
     def _reconcile(self, db, rows, now):
         budget = [GONE_LOOKUPS_PER_PASS]
         self._gone_due: list = []
+        self._gone_overdue = 0
         for row in rows:
             if row["state"] != "offloaded" or row["id"] in self.promote_running:
                 continue
