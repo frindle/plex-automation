@@ -2290,7 +2290,12 @@ class Runner:
                     self.restore_tried.add(id)  # the row is retired: nothing left to restore
                     return
                 rd = self.redownloader()
-                if rd is not None:
+                if (res.reason == "remote permanently short" and self.cfg.auto_restore
+                        and self.deps.restore is not None and id not in self.restore_tried):
+                    # its promote_short_remote event starts the auto restore this pass: a
+                    # nightly re-download of the same row as well would fetch it twice
+                    log.info("%s: left to the auto restore, not marked lost", id)
+                elif rd is not None:
                     rd.mark_lost(db, id, "a", why)
                 else:
                     self._once("lost_file", id, reason=why)
