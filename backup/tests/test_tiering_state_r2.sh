@@ -116,7 +116,7 @@ except Exception as e: print('missing')")" missing
 eq "snapshot has WAL rows" "$(python3 -c "import sqlite3;print(sqlite3.connect('$WORK/x/tiering.db').execute('select count(*) from files').fetchone()[0])")" 3
 eq "snapshot integrity" "$(python3 -c "import sqlite3;print(sqlite3.connect('$WORK/x/tiering.db').execute('pragma quick_check').fetchone()[0])")" ok
 eq "nzb intact" "$(cat "$WORK/x/nzb/a1.nzb")" "nzb-one"
-eq "local archive kept" "$(ls "$(LOCAL_DIR)")" "$A"
+eq "local archive kept" "$(ls "$(LOCAL_DIR)" | grep -v counts.last)" "$A"
 eq "local folder private" "$(stat -c %a "$(LOCAL_DIR)")" "700"
 eq "archive private" "$(stat -c %a "$(LOCAL_DIR)/$A")" "600"
 eq "no notification" "$(cat "$R/notify.log")" ""
@@ -193,7 +193,7 @@ has "logged skip" "prune skipped" "$(LOGF)"
 setup prune_local
 mkdir -p "$(LOCAL_DIR)"; for d in 10 11 12; do : >"$(LOCAL_DIR)/tiering-state_202611${d}_0615.tar.gz"; done
 run; eq "exit" "$RC" 0
-eq "local keeps 2" "$(ls "$(LOCAL_DIR)" | tr '\n' ' ')" "tiering-state_20261112_0615.tar.gz tiering-state_20261113_0615.tar.gz "
+eq "local keeps 2" "$(ls "$(LOCAL_DIR)" | grep -v counts.last | tr '\n' ' ')" "tiering-state_20261112_0615.tar.gz tiering-state_20261113_0615.tar.gz "
 
 # --- restore: back up, wipe the state folder, restore the newest, compare
 setup restore_roundtrip
