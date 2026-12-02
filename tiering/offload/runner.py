@@ -1529,10 +1529,8 @@ class Runner:
             except OSError as e:
                 log.error("orphan %s: cannot remove %s: %s", id, os.path.basename(m),
                           type(e).__name__)
-        after = {"restore_note": "orphan cleaned"}
-        if row.get("restore_note") == RESTORED_NOTE:
-            after["lib_path"] = None  # the path belongs to the restored file now: register may take it
-        self.state.update_if(db, id, "failed", **after)
+        # the path belongs to the file at L now (restored, or an arr's upgrade): register may take it
+        self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None)
         self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": ls.st_size})
         log.warning("orphan %s: stub and manifest removed (%d bytes)", id, ls.st_size)
         return ls.st_size
