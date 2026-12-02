@@ -433,7 +433,7 @@ func TestReaderClassFromProc(t *testing.T) {
 	for _, tc := range []struct {
 		pid  uint32
 		want readerKind
-	}{{10, readerBackground}, {11, readerBackground}, {12, readerOther}, {13, readerOther}, {14, readerOther},
+	}{{10, readerBackground}, {11, readerBackground}, {12, readerStream}, {13, readerStream}, {14, readerOther},
 		{15, readerBackground}, {16, readerOther}, {777, readerOther}, {0, readerPlayer}} {
 		if got := c.kind(ctxPid(tc.pid)); got != tc.want {
 			t.Errorf("pid %d: kind = %v, want %v", tc.pid, got, tc.want)
@@ -443,7 +443,7 @@ func TestReaderClassFromProc(t *testing.T) {
 		t.Error("a request with no caller is a player")
 	}
 	d := newClassifier(proc, DefaultBackgroundComms)
-	if d.kind(ctxPid(11)) != readerBackground || d.kind(ctxPid(13)) != readerOther {
+	if d.kind(ctxPid(11)) != readerBackground || d.kind(ctxPid(13)) != readerStream {
 		t.Error("default comms wrong")
 	}
 	if newClassifier(proc, []string{}).kind(ctxPid(10)) != readerOther {
@@ -469,7 +469,7 @@ func TestReaderClassResolvesThreadToProcess(t *testing.T) {
 	for _, tc := range []struct {
 		tid  uint32
 		want readerKind
-	}{{11, readerBackground}, {21, readerBackground}, {31, readerOther}} {
+	}{{11, readerBackground}, {21, readerBackground}, {31, readerStream}} {
 		if got := c.kind(ctxPid(tc.tid)); got != tc.want {
 			t.Errorf("tid %d: kind = %v, want %v", tc.tid, got, tc.want)
 		}
