@@ -38,7 +38,11 @@ const (
 func (h *handle) holeIn(off, n int64) bool {
 	h.seekMu.Lock()
 	defer h.seekMu.Unlock()
-	fd := int(h.stub.Fd())
+	stub, err := h.freshStub()
+	if err != nil {
+		return true
+	}
+	fd := int(stub.Fd())
 	end := off + n
 	for pos := off; pos < end; {
 		d, err := syscall.Seek(fd, pos, seekData)
@@ -132,7 +136,11 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) error {
 			return err
 		}
 	}
-	_, err := h.stub.ReadAt(p, off)
+	stub, err := h.freshStub() // the promote may have rebuilt the stub since open
+	if err != nil {
+		return err
+	}
+	_, err = stub.ReadAt(p, off)
 	return err
 }
 
