@@ -527,6 +527,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         return ops.restore_from_path(db, row["id"], importer, reader, apply=apply,
                                      path_map=cfg.path_map, keep_name=keep_name,
                                      notify=notify_mod.notify_from_env(),
+                                     tierfs_mount=cfg.tierfs_mount or None,
                                      stat_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
                                      else stat_nzb,
                                      fix_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
