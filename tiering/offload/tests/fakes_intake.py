@@ -413,7 +413,7 @@ COLUMNS = (
     "twin_remote_path", "play_ms", "title", "year", "imdb_id",
     "tvdb_id", "season", "episode", "release_name", "rating_key", "kind", "is4k", "state",
     "step", "restore_score", "restore_note", "last_check_ts", "last_stat_ok_ts", "last_ok_ts",
-    "created_ts", "updated_ts")
+    "created_ts", "updated_ts", "imported_ts")
 
 
 class FakeState:
