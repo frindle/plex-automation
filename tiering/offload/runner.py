@@ -66,6 +66,8 @@ GONE_NOTE = "L gone: removed by the arr or the user"  # kept apart from ORPHAN_N
 GONE_DAYS = 7.0  # L missing this long, with the arr saying it has no file for the item (TIERING_L_GONE_DAYS; 0: never)
 GONE_LOOKUP_EVERY = 3600.0  # a row whose L is missing is looked up in the arrs this often
 GONE_LOOKUPS_PER_PASS = 10  # arr lookups for missing L per pass: a few calls each, never a sweep
+WANT_LOCATE_SPACING = 120.0  # a want on a row whose L is missing asks the arrs about that row this often at most
+WANT_LOCATE_PER_HOUR = 20  # ... and in all this many times an hour, so a bad path cannot hammer the arrs
 GONE_MASS = 25  # this many rows past the grace at once look like an unmounted disk, not deletions: act on none
 # ops events, alerted once per id
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
@@ -730,6 +732,8 @@ class Runner:
         self._gone_due: list = []
         self._gone_overdue = 0  # rows this pass whose L has been missing past the grace, asked or not
         self._gone_cache = None
+        self.want_locate_next: dict = {}  # id -> earliest next arr lookup a want may start
+        self.want_locate_log: deque = deque()  # when the recent want lookups ran (the hourly cap)
         self.gone_next: dict = {}  # id -> when its missing L is looked up in the arrs again
         self.only_follow: dict = {}  # path -> allowlist entry it descends from (state.note_only_follow)
         self.heartbeat_path = cfg.db + ".heartbeat"
@@ -1340,6 +1344,39 @@ class Runner:
             self._gone_due.append((row, since, loc))
         return used
 
+    def _want_relocate(self, db, id) -> bool:
+        """A player waits on `id` and its L is not at the row's lib_path: the arr probably
+        renamed or moved it, and the hourly lookup has not seen that yet. Ask the arrs about
+        this one row now (`locate`, the same call `_l_gone` makes) and let `_l_moved` follow
+        the link, so the promote that follows starts from the right path. Bounded: once per
+        row per WANT_LOCATE_SPACING, WANT_LOCATE_PER_HOUR in all; never a sweep. Returns True
+        when lib_path moved. Never raises."""
+        try:
+            row = self.state.get(db, id)
+            if (not row or row["state"] != "offloaded" or not row.get("lib_path")
+                    or not self.cfg.apply or self._find_disk(row)):
+                return False
+            now = self.clock()
+            with self.mu:
+                while self.want_locate_log and now - self.want_locate_log[0] > 3600.0:
+                    self.want_locate_log.popleft()
+                if (now < self.want_locate_next.get(id, 0.0)
+                        or len(self.want_locate_log) >= WANT_LOCATE_PER_HOUR):
+                    return False
+                self.want_locate_next[id] = now + WANT_LOCATE_SPACING
+                self.want_locate_log.append(now)
+            arrs = self._arrs()
+            if arrs is None or not hasattr(arrs, "locate"):
+                return False
+            loc = arrs.locate(row)
+            if loc is not None and self._l_moved(db, row, loc):
+                self._gone_clear(db, id)
+                log.warning("%s: a player waited on a moved file; lib_path followed the arr", id)
+                return True
+        except Exception as e:  # noqa: BLE001  # the promote goes on as it would have
+            log.warning("%s: looking up the moved file failed (%s)", id, type(e).__name__)
+        return False
+
     def _l_moved(self, db, row, loc) -> bool:
         """The arr's file for this row is a tierfs symlink of this id at another path: follow it."""
         id = row["id"]
@@ -1417,6 +1454,14 @@ class Runner:
                 self._once("l_gone", id, days=round((now - since) / DAY, 1))
                 self._gone_clear(db, id)
                 log.warning("%s: its L is gone; no longer managed (stub and remote data kept)", id)
+
+    def _retry_scans(self):
+        """Plex scans notify deferred because tierfs was not healthy: tried again now."""
+        try:
+            from . import notify as notify_mod
+            notify_mod.retry_pending_scans()
+        except Exception as e:  # noqa: BLE001
+            log.warning("deferred Plex scans: %s", type(e).__name__)
 
     def _reconcile(self, db, rows, now):
         budget = [GONE_LOOKUPS_PER_PASS]
@@ -1993,6 +2038,7 @@ class Runner:
                 saved = {k: v for k, v in self.want_last.items() if self.clock() - v < DAY}
                 self.want_last = dict(saved)
             self._kv_set(db, "want_last", saved)
+            self._want_relocate(db, id)
             self._promote_one(db, id, None, wanted=True)
         except Exception as e:
             log.error("wanted promote %s died: %s: %s", id, type(e).__name__, e)
@@ -2321,6 +2367,7 @@ class Runner:
 
         rows = st.list_files(db)
         self._reconcile(db, rows, now)
+        self._retry_scans()
         self._orphans(db, rows, now)
         self._bad_chunks(db, now)
         self._ops_events(db)
