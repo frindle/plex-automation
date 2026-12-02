@@ -145,62 +145,26 @@ class Arrs:
 
     _IMPORT_STATES = ("importPending", "importBlocked", "importFailed")
 
-    def _queue_records(self):
-        """Every queue record of every arr as (instance index, kind, record, row key or None)."""
-        for i, c in enumerate(self.radarrs):
+    def import_waiting(self) -> set:
+        """The items with a finished download waiting in an arr's queue to be imported (an
+        upgrade that is about to replace a file), as keys: ("movie", imdb) and
+        ("episode", tvdb, season, episode). Raises ArrError when an arr cannot answer."""
+        out = set()
+        for c in self.radarrs:
             for rec in self._queue(c, includeMovie="true"):
                 m = rec.get("movie") or {}
-                key = ("movie", str(m["imdbId"]).lower()) if m.get("imdbId") else None
-                yield ("r", i), "movie", rec, key
-        for i, c in enumerate(self.sonarrs):
+                if rec.get("trackedDownloadState") in self._IMPORT_STATES and m.get("imdbId"):
+                    out.add(("movie", str(m["imdbId"]).lower()))
+        for c in self.sonarrs:
             for rec in self._queue(c, includeSeries="true", includeEpisode="true"):
+                if rec.get("trackedDownloadState") not in self._IMPORT_STATES:
+                    continue
                 sr, ep = rec.get("series") or {}, rec.get("episode") or {}
-                key = None
                 if sr.get("tvdbId") and ep.get("seasonNumber") is not None \
                         and ep.get("episodeNumber") is not None:
-                    key = ("episode", str(sr["tvdbId"]), int(ep["seasonNumber"]),
-                           int(ep["episodeNumber"]))
-                yield ("s", i), "episode", rec, key
-
-    def queued_keys(self) -> set:
-        """The items with any entry in an arr's queue (a grab on its way, a download, an import
-        waiting), as row keys: one read of each queue. Raises ArrError when an arr cannot answer."""
-        return {key for _inst, _k, _rec, key in self._queue_records() if key is not None}
-
-    def import_waiting(self) -> list:
-        """The finished downloads waiting in an arr's queue to be imported (an upgrade that is
-        about to replace a file): a list of {"inst", "key", "item", "dl", "state", "path"}. `key`
-        is ("movie", imdb) or ("episode", tvdb, season, episode); `inst` names the arr instance,
-        `item` its movie or episode id, `dl` the download id (or "<inst>:<item>"), and `path` the
-        local path of the file THAT instance has for the item now (None when it has none or the
-        lookup failed). Raises ArrError when an arr cannot answer the queue."""
-        out, files = [], {}
-        for inst, kind, rec, key in self._queue_records():
-            if rec.get("trackedDownloadState") not in self._IMPORT_STATES or key is None:
-                continue
-            item = rec.get("movieId") if kind == "movie" else rec.get("episodeId")
-            path = None
-            if item is not None:
-                if (inst, item) not in files:
-                    files[(inst, item)] = self._item_file(inst, kind, item)
-                path = files[(inst, item)]
-            out.append({"inst": inst, "key": key, "item": item, "state": rec["trackedDownloadState"],
-                        "dl": str(rec.get("downloadId") or f"{inst[0]}{inst[1]}:{item}"),
-                        "path": path})
+                    out.add(("episode", str(sr["tvdbId"]), int(ep["seasonNumber"]),
+                             int(ep["episodeNumber"])))
         return out
-
-    def _item_file(self, inst, kind, item):
-        """The local path of the file an arr instance holds for one movie or episode, or None."""
-        try:
-            if kind == "movie":
-                m = self.radarrs[inst[1]].get(f"/api/v3/movie/{int(item)}")
-                f = m.get("movieFile") if isinstance(m, dict) else None
-            else:
-                e = self.sonarrs[inst[1]].get(f"/api/v3/episode/{int(item)}", includeEpisodeFile="true")
-                f = e.get("episodeFile") if isinstance(e, dict) else None
-        except Exception:  # noqa: BLE001  # no answer: no detach
-            return None
-        return self._local(f["path"]) if isinstance(f, dict) and f.get("path") else None
 
     @staticmethod
     def _queue(client, **params) -> list:

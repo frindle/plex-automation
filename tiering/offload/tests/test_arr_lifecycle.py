@@ -400,7 +400,7 @@ def test_a_lingering_import_entry_detaches_l_only_once(w, arr, monkeypatch):
     assert os.path.islink(p)
     assert [e[1] for e in w.state.evlog].count("arr_import_detach") == 1
     assert away <= R.ARR_RELINK_GIVE_UP // R.ARR_IMPORT_EVERY + 2
-    assert w.state.kv["arr_import_stuck"] == {"dl1": pytest.approx(w.state.kv["arr_import_stuck"]["dl1"])}
+    assert list(w.state.kv["arr_import_stuck"]) == ["dl1"]
     arr.queue = []  # the entry went: a later one may be handled again
     w.clock.t += R.ARR_IMPORT_EVERY
     w.run()
@@ -561,7 +561,8 @@ def test_demote_reads_the_arr_queue_once_for_all_candidates(w, arr, monkeypatch)
     w.runner.deps = dataclasses.replace(w.runner.deps, arrs=lambda: w.arrs)
     w.run()
     reads = [r for r in arr.requests if r[0] == "/api/v3/queue"]
-    assert len(reads) == 1
+    # one read serves every candidate's first check; each qualified one asks again, fresh
+    assert len(reads) == 1 + len(w.ops("qualify"))
     assert "m2" not in w.ops("demote") and "m2" not in w.ops("qualify")
     assert w.ops("demote")  # the others went on
 
