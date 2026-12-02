@@ -414,11 +414,11 @@ Swaps are automatic. One long-running process applies the hot set.
 - **Config from env:**
   - `TIERING_MAX_STREAM_KBPS` gives `Cfg.max_stream_kbps`; `TIERING_KEEP_4K` gives `Cfg.keep_4k`;
   - `TIERING_NEVER_SECTIONS` is a comma list (default `Adult`).
-  - `TIERING_ONLY_PATHS` (optional) is an opt-in demote allowlist, for a first live test on one file:
+  - `TIERING_ONLY_PATHS` (required) is the demote allowlist, for a first live test on one file:
     - comma- or newline-separated library paths, exactly as the runner stores them (the share path, after `TIERING_PATH_MAP` mapping); a value starting with `@` names a file with one path per line. `#` lines and blank lines are ignored. Each path is stripped and loses a trailing slash;
-    - when set, only a row whose `lib_path` is listed may be demoted. Any other row is dropped from the demote plan before the disk path, `qualify` or any remote or indexer call, and `_demote_inner` checks again before `qualify`. A half-done offload of an unlisted row is not resumed;
+    - only a row whose `lib_path` is listed may be demoted. Any other row is dropped from the demote plan before the disk path, `qualify` or any remote or indexer call, and `_demote_inner` checks again before `qualify`. A half-done offload of an unlisted row is not resumed;
     - promotes, reconcile, the weekly check, wants and the idle clocks are untouched: the allowlist never blocks a promote;
-    - matching is exact: no globs, no prefixes, so a typo cannot widen it. Unset or empty means no allowlist. An unreadable `@` file, or a value or file with no paths (only commas or `#` lines), stops the start. An `@` file is read again at the start of each pass; if it is unreadable or holds no paths then, that pass demotes nothing (a warning with no paths, never an open allowlist), and the next pass tries again;
+    - matching is exact: no globs, no prefixes, so a typo cannot widen it. The value `all` means no allowlist; unset or blank is an error and the runner demotes nothing (fail closed; the compose file also refuses to start). An unreadable `@` file, or a value or file with no paths (only commas or `#` lines), stops the start. An `@` file is read again at the start of each pass; if it is unreadable or holds no paths then, that pass demotes nothing (a warning with no paths, never an open allowlist), and the next pass tries again;
     - at start the runner logs the number of paths (never the paths) and, when some match no row, one warning with that count. In a dry run each skipped demote is logged at debug level and the count at info level.
 - **Safety:**
   - dry run unless `TIERING_APPLY=1`, in which case it logs each planned action and changes nothing;

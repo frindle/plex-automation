@@ -177,9 +177,11 @@ def _norm_only(p: str) -> str:
 def parse_only_paths(spec) -> frozenset:
     """TIERING_ONLY_PATHS: library paths (as stored, share paths) that may be offloaded.
     Comma or newline separated; `@file` names a file with one path per line. `#` lines
-    and blanks are ignored. Empty means no allowlist. Errors never name a path."""
+    and blanks are ignored. `all` means no allowlist. A blank value also parses to the empty
+    set, but Config.only_unset marks it and the runner then refuses to demote. Errors never
+    name a path."""
     spec = (spec or "").strip()
-    if not spec:
+    if not spec or spec.lower() == "all":
         return frozenset()
     if spec.startswith("@"):
         try:
@@ -222,6 +224,7 @@ class Config:
     head_min_s: float = HEAD_MIN_S
     min_play_s: float = MIN_PLAY_S
     only_paths: frozenset = frozenset()  # empty: no allowlist; else only these may be demoted
+    only_unset: bool = False  # TIERING_ONLY_PATHS blank or missing: demotes refused (`all` lifts the limit)
     only_spec: str = ""  # "@file" form of TIERING_ONLY_PATHS: re-read at the start of each pass
     orphan_grace_days: float = 7.0  # 0 turns the orphan stub cleanup off
     auto_restore: bool = False  # TIERING_AUTO_RESTORE: restore from the restore path when the exact copy is bad
@@ -292,6 +295,7 @@ class Config:
             head_min_s=max(0.0, float(e.get("TIERING_HEAD_MIN_S") or HEAD_MIN_S)),
             min_play_s=max(0.0, float(e.get("TIERING_MIN_PLAY_S") or MIN_PLAY_S)),
             only_paths=parse_only_paths(e.get("TIERING_ONLY_PATHS")),
+            only_unset=not (e.get("TIERING_ONLY_PATHS") or "").strip(),
             only_spec=(e.get("TIERING_ONLY_PATHS") or "").strip()
             if (e.get("TIERING_ONLY_PATHS") or "").strip().startswith("@") else "",
             orphan_grace_days=max(0.0, float(
@@ -709,6 +713,11 @@ class Runner:
         or that holds no paths, blocks every demote this pass (never opens them up). The log
         holds the count only, never a path."""
         self.only_blocked = False
+        if self.cfg.only_unset:  # fail closed: a lost .env line must not mean "all files"
+            self.only_blocked = True
+            log.error("TIERING_ONLY_PATHS is empty or unset; demotes are refused "
+                      "(set paths, @file, or `all`)")
+            return
         if not self.cfg.only_spec and not self.cfg.only_paths:
             return
         try:
