@@ -92,21 +92,25 @@ def _zip_sweep():
 threading.Thread(target=_zip_sweep, daemon=True).start()
 
 
+def _folder_files(full_path):
+    """Every file under full_path as (abs_path, relpath_to_full_path, size).
+
+    Raises OSError when a file cannot be read (a dangling offload link while the tierfs
+    mount is down): a folder copy or zip must fail then, never silently drop the file."""
+    out = []
+    for dirpath, _, filenames in os.walk(full_path):
+        for fn in sorted(filenames):
+            abs_path = os.path.join(dirpath, fn)
+            out.append((abs_path, os.path.relpath(abs_path, full_path), os.path.getsize(abs_path)))
+    return out
+
+
 def _zip_worker(token, full_path, label):
     tmp_path = None
     try:
-        all_files = []
-        bytes_total = 0
-        for dirpath, _, filenames in os.walk(full_path):
-            for fn in sorted(filenames):
-                abs_path = os.path.join(dirpath, fn)
-                try:
-                    size = os.path.getsize(abs_path)
-                except OSError:
-                    continue
-                arc_name = os.path.relpath(abs_path, os.path.dirname(full_path))
-                all_files.append((abs_path, arc_name, size))
-                bytes_total += size
+        base = os.path.dirname(full_path)
+        all_files = [(a, os.path.relpath(a, base), size) for a, _r, size in _folder_files(full_path)]
+        bytes_total = sum(size for _a, _n, size in all_files)
 
         with _zip_jobs_lock:
             if token not in _zip_jobs:
@@ -313,7 +317,7 @@ def safe_join(root, rel_path):
         raise ValueError('Path traversal attempt')
     full = os.path.join(parent, os.path.basename(lexical))
     target = os.path.realpath(full)
-    if target.startswith(root_n.rstrip(os.sep) + os.sep):
+    if _inside(target, root_n):
         return target
     if os.path.islink(full) and any(_inside(target, r) for r in _offload_roots()):
         return full
@@ -591,10 +595,7 @@ def perform_upload(upload_id, friend_cfg, local_root, rel_path):
     try:
         full_path = safe_join(local_root, rel_path)
         if os.path.isdir(full_path):
-            files = [
-                (os.path.join(dp, fn), os.path.relpath(os.path.join(dp, fn), full_path))
-                for dp, _, fns in os.walk(full_path) for fn in fns
-            ]
+            files = [(a, rel) for a, rel, _size in _folder_files(full_path)]
         else:
             files = [(full_path, os.path.basename(full_path))]
 
@@ -1479,11 +1480,13 @@ def share_upload():
     if not os.path.exists(full):
         return 'Not found', 404
 
-    if os.path.isdir(full):
-        bytes_total = sum(os.path.getsize(os.path.join(r, f))
-                         for r, _, fs in os.walk(full) for f in fs)
-    else:
-        bytes_total = os.path.getsize(full)
+    try:
+        if os.path.isdir(full):
+            bytes_total = sum(size for _a, _r, size in _folder_files(full))
+        else:
+            bytes_total = os.path.getsize(full)
+    except OSError:
+        return 'A file in this title cannot be read right now', 503
 
     db = sqlite3.connect(DB_PATH)
     cur = db.execute(

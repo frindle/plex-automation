@@ -196,5 +196,8 @@ services:
   # The webhook container reads library files too (audits, duplicate cleanup), so
   # it needs the mount at the same path to follow the symlinks.
   arr-webhook:
+    environment:
+      # media_share follows an offloaded title's symlink only into this root.
+      TIERFS_MOUNT: "${TIERFS_MOUNT:?set TIERFS_MOUNT in .env}"
     volumes:
       - "${TIERFS_MOUNT:?set TIERFS_MOUNT in .env}:${TIERFS_MOUNT:?set TIERFS_MOUNT in .env}:ro,rslave"
