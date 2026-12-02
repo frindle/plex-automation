@@ -125,19 +125,33 @@ func TestClassifierStreamsAndOtherPlayers(t *testing.T) {
 		101: {"Plex DLNA Serve", "100"},
 		102: {"ffprobe", "1"},   // an arr reading the media info
 		103: {"ffprobe", "100"}, // a child of the server that is not the transcoder
+		106: {"rsync", "1"},     // a backup job
+		107: {"ffsubsync", "1"}, // a subtitle sync
+		108: {"vlc", "1"},       // a player the operator listed
 		104: {"Plex Media Scan", "100"},
 		105: {"Plex Transcoder", "104"}, // the scanner's transcoder
 	})
 	c := newClassifier(proc, DefaultBackgroundComms)
-	for pid, want := range map[uint32]readerKind{100: readerStream, 101: readerStream, 102: readerPlayer,
-		103: readerPlayer, 104: readerBackground, 105: readerBackground, 999: readerPlayer} {
+	// Only the listed streams wait for and ask for a promote. Every other reader, and a pid that cannot
+	// be read (999), is read from the remote and never asks for one.
+	for pid, want := range map[uint32]readerKind{100: readerStream, 101: readerStream, 102: readerOther,
+		103: readerOther, 104: readerBackground, 105: readerBackground, 106: readerOther,
+		107: readerOther, 108: readerOther, 999: readerOther} {
 		if got := c.kind(ctxPid(pid)); got != want {
 			t.Errorf("pid %d: kind = %v, want %v", pid, got, want)
 		}
 	}
-	// TIERFS_STREAM_COMMS replaces the list; an empty list makes every reader a plain player.
+	// TIERFS_PLAYER_COMMS lists the other players that do wait.
+	c = newClassifier(proc, DefaultBackgroundComms).withPlayers([]string{"vlc", "ffprobe"})
+	for pid, want := range map[uint32]readerKind{108: readerPlayer, 102: readerPlayer, 106: readerOther,
+		104: readerBackground, 100: readerStream} {
+		if got := c.kind(ctxPid(pid)); got != want {
+			t.Errorf("listed players, pid %d: kind = %v, want %v", pid, got, want)
+		}
+	}
+	// TIERFS_STREAM_COMMS replaces the list; an empty list leaves nobody to promote.
 	c = newClassifier(proc, DefaultBackgroundComms).withStreams([]string{})
-	if got := c.kind(ctxPid(100)); got != readerPlayer {
+	if got := c.kind(ctxPid(100)); got != readerOther {
 		t.Errorf("no stream names: kind = %v", got)
 	}
 	c = newClassifier(proc, nil).withStreams([]string{"ffprobe"})
