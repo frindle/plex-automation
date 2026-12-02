@@ -2427,7 +2427,8 @@ class Runner:
             synced[rk] = max(synced.get(rk, 0.0), ts)
         plays = list(data["plays"] or [])
         for p in data["progress"] or []:
-            plays.append({**p, "viewedAt": p.get("viewedAt") or now})
+            # in progress is active now, however long ago it was last viewed: it is never idle
+            plays.append({**p, "viewedAt": now})
         plays = self._own_plays(db, now, data, plays, synced)
 
         desired = hotset.desired_whole(items, plays, data["sessions"] or [],
@@ -2609,10 +2610,18 @@ class Runner:
             eps.sort(key=lambda e: (e.get("index") is None, e.get("index") or 0,
                                     str(e["ratingKey"])))
             at = it.get("index")
-            # the playing episode (taken above), then the ones after it, then the earlier ones
+            # the playing episode (taken above), then the ones after it, then the next season
+            # (the finale plays into it), then the earlier ones
             if at is not None:
+                nxt = []
+                if isinstance(sn, int) and sn > 0:
+                    nxt = [e for e in by_rk.values() if e.get("type") == "episode"
+                           and e.get("grandparentRatingKey") == show
+                           and e.get("parentIndex") == sn + 1]
+                    nxt.sort(key=lambda e: (e.get("index") is None, e.get("index") or 0,
+                                            str(e["ratingKey"])))
                 eps = [e for e in eps if e.get("index") is not None and e["index"] >= at] + \
-                      [e for e in eps if e.get("index") is None or e["index"] < at]
+                      nxt + [e for e in eps if e.get("index") is None or e["index"] < at]
             for e in eps:
                 take(str(e["ratingKey"]))
         for a in acts:

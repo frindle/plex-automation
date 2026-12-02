@@ -6,12 +6,17 @@ header and is never printed or logged.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from urllib.parse import quote, urlencode
 
+from .register import _NoRedirect
+
+log = logging.getLogger(__name__)
 PAGE = 200
 TIMEOUT = 30
 
@@ -55,8 +60,8 @@ def _paged(path, params=None, token=None):
             return out
 
 
-def _sections():
-    return _get("/library/sections").get("Directory") or []
+def _sections(token=None):
+    return _get("/library/sections", token=token).get("Directory") or []
 
 
 def _s(v):
@@ -149,41 +154,66 @@ def accounts():
     return out
 
 
+TOKEN_TTL = 3600.0  # plex.tv is asked for the user tokens about once an hour
+TOKEN_RETRY = 300.0  # and again after this long when it was unreachable
+_clock = time.time  # injectable
+_tok_cache: dict = {}
+_NOREDIR = urllib.request.build_opener(_NoRedirect())
+
+
+def _reset_cache():
+    _tok_cache.clear()
+
+
+def _discover():
+    """Access tokens plex.tv lists for the users this server is shared with. Returns
+    (tokens, ok). A failure is logged by type only and reads as ok=False."""
+    owner = os.environ.get("PLEX_TOKEN", "")
+    try:
+        mid = _get("/").get("machineIdentifier")
+        tv = os.environ.get("PLEX_TV_URL", "https://plex.tv").rstrip("/")
+        if not mid:
+            return [], False
+        req = urllib.request.Request(
+            f"{tv}/api/servers/{quote(str(mid), safe='')}/shared_servers",
+            headers={"X-Plex-Token": owner})
+        with _NOREDIR.open(req, timeout=TIMEOUT) as r:  # the owner token never follows a redirect
+            root = ET.fromstring(r.read(4 * 1024 * 1024))
+        return [el.get("accessToken") for el in root.iter("SharedServer")
+                if el.get("accessToken")], True
+    except (urllib.error.URLError, OSError, ValueError, ET.ParseError, PlexError) as e:
+        log.warning("plex user discovery failed: %s", type(e).__name__)
+        return [], False
+
+
 def _user_tokens():
     """Tokens of the accounts other than the owner's: PLEX_USER_TOKENS (comma list), plus
-    the access tokens plex.tv lists for the users this server is shared with. On Deck and
-    in-progress are per account and the server only answers for the token it is given, so
-    every user needs a token. Raises PlexError when the server has more than one account
-    and no token for the others could be had: a partial answer must not read as 'idle'."""
+    the access tokens plex.tv lists for the users this server is shared with (cached for an
+    hour). On Deck and in-progress are per account and the server only answers for the token
+    it is given, so every account needs a token. Raises PlexError when the server has more
+    accounts than tokens (PLEX_IGNORE_ACCOUNTS lists ids to leave out): a partial answer must
+    not read as 'idle'."""
     owner = os.environ.get("PLEX_TOKEN", "")
-    toks = [t.strip() for t in os.environ.get("PLEX_USER_TOKENS", "").split(",") if t.strip()]
-    found_remote = False
+    env = [t.strip() for t in os.environ.get("PLEX_USER_TOKENS", "").split(",") if t.strip()]
+    toks = list(env)
     if os.environ.get("PLEX_DISCOVER_USERS", "1") != "0":
-        try:
-            mid = _get("/").get("machineIdentifier")
-            tv = os.environ.get("PLEX_TV_URL", "https://plex.tv").rstrip("/")
-            if mid:
-                req = urllib.request.Request(
-                    f"{tv}/api/servers/{quote(str(mid), safe='')}/shared_servers",
-                    headers={"X-Plex-Token": owner})
-                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                    root = ET.fromstring(r.read(4 * 1024 * 1024))
-                for el in root.iter("SharedServer"):
-                    t = el.get("accessToken")
-                    if t:
-                        toks.append(t)
-                        found_remote = True
-        except (urllib.error.URLError, OSError, ValueError, ET.ParseError, PlexError):
-            pass
+        key = (os.environ.get("PLEX_URL", ""), owner)
+        hit = _tok_cache.get(key)
+        now = _clock()
+        if hit is None or hit[0] < now:
+            found, ok = _discover()
+            hit = _tok_cache[key] = (now + (TOKEN_TTL if ok else TOKEN_RETRY), found)
+        toks += hit[1]
     seen, out = {owner}, []
     for t in toks:
         if t not in seen:
             seen.add(t)
             out.append(t)
-    n = len(accounts())
-    if n > 1 and not out:
-        raise PlexError("the server has several accounts but no per-user tokens "
-                        "(set PLEX_USER_TOKENS)" if not found_remote else "no usable user tokens")
+    ignore = {i.strip() for i in os.environ.get("PLEX_IGNORE_ACCOUNTS", "").split(",") if i.strip()}
+    need = [a for a in accounts() if a not in ignore]
+    if len(need) > 1 + len(out):
+        raise PlexError(f"the server has {len(need)} accounts but only {1 + len(out)} tokens "
+                        "(set PLEX_USER_TOKENS, or PLEX_IGNORE_ACCOUNTS for accounts to skip)")
     return out
 
 
@@ -207,9 +237,8 @@ def in_progress():
     """Items with a resume point for any account: each token's `inProgress` listing, merged
     per item (the latest play, the largest offset)."""
     got = {}
-    toks = _all_tokens()
-    for t in toks:
-        for sec in _sections():
+    for t in _all_tokens():
+        for sec in _sections(token=t):  # the sections this account can see
             typ = {"movie": 1, "show": 4}.get(sec.get("type"))  # 4 = episodes, not shows
             if typ is None:
                 continue

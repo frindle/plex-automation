@@ -86,6 +86,9 @@ class ArrError(Exception):
     pass
 
 
+_now = time.time  # injectable clock
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **kw):  # the key header must not follow a redirect
         return None
@@ -511,12 +514,14 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
             want = _entry_row(ent, local, size, st.st_mtime_ns)
             imported = ent.get("imported")
             have = state.by_path(db, local)
+            lost_replaced = False
             if (have is not None and have.get("state") == "failed"
                     and str(have.get("restore_note") or "").startswith("lost:")
                     and not os.path.islink(cands[0])):
                 # a lost row (its file was re-requested from the arr) and a real file is at
                 # its path now: release the path; the file is a normal new row
                 out["lost_replaced"] += 1
+                lost_replaced = True
                 if apply:
                     if not state.update_if(db, have["id"], "failed", lib_path=None,
                                            restore_note="lost: re-downloaded"):
@@ -529,7 +534,8 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
                 out["new"] += 1
                 if apply:
                     state.upsert(db, {"id": new_id(), "lib_path": local, "state": "whole",
-                                      "imported_ts": imported, **want})
+                                      "imported_ts": imported if imported is not None
+                                      else (_now() if lost_replaced else None), **want})
                 continue
             if have.get("state") != "whole":
                 # only an empty kind is filled in: which arr lists the file is not a fact
@@ -549,7 +555,7 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
                 change.update(size=size, mtime_ns=st.st_mtime_ns, **{k: None for k in STALE})
                 change["play_ms"] = want["play_ms"]  # the new file's, or none
                 # a new file is a new import: the arr's date for it, else the time we saw it
-                change["imported_ts"] = imported if imported is not None else time.time()
+                change["imported_ts"] = imported if imported is not None else _now()
             elif imported is not None and imported > float(have.get("imported_ts") or 0):
                 change["imported_ts"] = imported  # re-imported under the same size and mtime
             if not change:

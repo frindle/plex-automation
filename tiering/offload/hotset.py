@@ -159,15 +159,32 @@ def with_imports(items, imported):
 def share_file(desired, groups):
     """Items that share one file (two Plex items on a path, or the episodes of a multi-episode
     file) are one file to the tier: whatever protects one protects all. `groups` is a list
-    of sets of ratingKeys; each member takes the group's latest expiry (and its reason)."""
-    out = dict(desired)
+    of sets of ratingKeys. Groups that overlap (items 1:[f1], 2:[f1,f2], 3:[f2]) are one
+    chain, so protection travels along it; each member takes the chain's latest expiry (and
+    its reason)."""
+    parent = {}
+
+    def find(k):
+        while parent.setdefault(k, k) != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
     for g in groups:
-        ks = [(out[k][1], k) for k in g if k in out]
-        if not ks:
+        ks = [str(k) for k in g]
+        for k in ks[1:]:
+            parent[find(k)] = find(ks[0])
+    comps = {}
+    for k in list(parent):
+        comps.setdefault(find(k), []).append(k)
+    out = dict(desired)
+    for ks in comps.values():
+        have = [(desired[k][1], k) for k in ks if k in desired]
+        if not have:
             continue
-        _until, best = max(ks)
-        for k in g:
-            out[k] = out[best]
+        _until, best = max(have)
+        for k in ks:
+            out[k] = desired[best]
     return out
 
 
