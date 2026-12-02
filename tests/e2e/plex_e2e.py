@@ -641,12 +641,15 @@ def _stop_and_wait(plex, timeout=40):
     return my_session(plex) is None
 
 
-def _mark_failed(scn, id):
+def _mark_failed(scn, id, marker=True):
+    """`marker` False: the fill file gets no `failed` line from --mark-failed (the runner's own switch
+    holds the row before any marker is written, so a player waits for the switch; --switch-live
+    writes the line itself when it leaves the row failed)."""
     row = row_of(id)
     if row["state"] == "failed":
         say("INFO", scn, "the row was already failed by hand when the scenario began")
         return True
-    rc, out = runner_cmd(["--mark-failed", id])
+    rc, out = runner_cmd(["--mark-failed", id], None if marker else {"TIERFS_MANIFESTS": ""})
     detail(f"{scn}: mark-failed exit {rc}: {out[-300:]}")
     return check(scn, rc == 0 and row_of(id)["state"] == "failed",
                  "the release is made unobtainable: the row is failed by hand (--mark-failed), so nothing fetches it")
@@ -768,7 +771,7 @@ def _swap(scn, mode):
     p0, a0 = _plex_facts(plex, rk), (_arr_facts(*arr) if arr else None)
     dup0 = _same_items(plex, p0)
     man0 = manifest_of(id)
-    if not _mark_failed(scn, id):
+    if not _mark_failed(scn, id, marker=False):
         return
     marked = row_of(id)
     try:
