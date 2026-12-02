@@ -418,3 +418,35 @@ def test_locate_picks_the_movie_by_its_own_imdb_id_not_the_whole_library():
         a.close()
     assert out == {"paths": [], "has_file": False, "queued": False}
     assert hit["paths"] == ["/share/C/c.mkv"] and hit["has_file"] is True
+
+
+def test_arr_item_of_another_title_at_the_path_is_not_deleted():
+    """Insurance on the destructive call: the path matches but the movie's imdb id is not the row's."""
+    a = FakeArr(movies=[{**movie(), "imdbId": "tt9"}])
+    try:
+        w = W(arrs_for(a))
+        w.state.rows["a"]["imdb_id"] = "tt1"
+        w.process(LOST_A)
+        assert a.deleted == [] and a.commands == []
+        assert "redownload_skipped" in w.kinds() and ("redownload_failed", "a") in w.alerts
+        assert w.state.rows["a"]["state"] == "offloaded"
+    finally:
+        a.close()
+
+
+def test_matching_imdb_id_deletes_as_before():
+    a = FakeArr(movies=[{**movie(), "imdbId": "TT1"}])
+    try:
+        w = W(arrs_for(a))
+        w.state.rows["a"]["imdb_id"] = "tt1"
+        w.process(LOST_A)
+        assert a.deleted == ["/api/v3/moviefile/10"]
+    finally:
+        a.close()
+
+
+def test_episode_of_another_season_is_not_deleted():
+    item = {"kind": "sonarr", "tvdb": 5, "episodes": [(1, 2)]}
+    assert rd.Arrs.identity_mismatch(item, {"tvdb_id": 5, "season": 1, "episode": 2}) == ""
+    assert rd.Arrs.identity_mismatch(item, {"tvdb_id": 6, "season": 1, "episode": 2}) == "tvdb id differs"
+    assert rd.Arrs.identity_mismatch(item, {"tvdb_id": 5, "season": 1, "episode": 3}) == "season or episode differs"

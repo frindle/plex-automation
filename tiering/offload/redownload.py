@@ -81,7 +81,7 @@ class Arrs:
                 f = m.get("movieFile") if isinstance(m, dict) else None
                 if f and f.get("path") and self._local(f["path"]) == lib:
                     return {"kind": "radarr", "client": i, "file_id": f.get("id"),
-                            "ids": [m["id"]], "title": m.get("title"),
+                            "ids": [m["id"]], "title": m.get("title"), "imdb": m.get("imdbId"),
                             "unmonitored": [] if m.get("monitored") else [m["id"]]}
         for i, c in enumerate(self.sonarrs):
             for s in c.get("/api/v3/series") or []:
@@ -97,6 +97,8 @@ class Arrs:
                     return {"kind": "sonarr", "client": i,
                             "file_id": hit[0]["episodeFile"].get("id"),
                             "ids": [e["id"] for e in hit], "title": s.get("title"),
+                            "tvdb": s.get("tvdbId"),
+                            "episodes": [(e.get("seasonNumber"), e.get("episodeNumber")) for e in hit],
                             "unmonitored": [e["id"] for e in hit if not e.get("monitored")]}
         return None
 
@@ -140,6 +142,23 @@ class Arrs:
                             out["queued"] = True
             return out
         return None
+
+    @staticmethod
+    def identity_mismatch(item, row) -> str:
+        """Why the arr item found by path is not this row's title, or "". Only an id both sides
+        have is compared (an arr or a row without one says nothing): a movie by imdb id, an
+        episode by its series' tvdb id and its season and episode number."""
+        def differs(a, b):
+            return a not in (None, "") and b not in (None, "") and str(a).lower() != str(b).lower()
+        if item["kind"] == "radarr":
+            return "imdb id differs" if differs(item.get("imdb"), row.get("imdb_id")) else ""
+        if differs(item.get("tvdb"), row.get("tvdb_id")):
+            return "tvdb id differs"
+        sn, ep = row.get("season"), row.get("episode")
+        if sn is not None and ep is not None and item.get("episodes") \
+                and (int(sn), int(ep)) not in [(a, b) for a, b in item["episodes"]]:
+            return "season or episode differs"
+        return ""
 
     def _client(self, item):
         pool = self.radarrs if item["kind"] == "radarr" else self.sonarrs
@@ -414,6 +433,12 @@ class Redownload:
             self.state.log_event(db, id, "redownload_skipped",
                                  {"reason": "L changed during the lookup"})
             return "dropped"
+        bad = self.arrs.identity_mismatch(item, row)
+        if bad:  # the path matched but the arr's title is not the row's: delete nothing
+            self.state.log_event(db, id, "redownload_skipped", {"reason": f"arr item mismatch: {bad}"})
+            self._once(db, "redownload_failed", id, reason=f"arr item mismatch: {bad}")
+            log.error("redownload %s: the arr item at this path is another title (%s); nothing deleted", id, bad)
+            return "wait"
         if row["state"] != "failed":
             if not self.state.update_if(db, id, row["state"], state="failed",
                                         restore_note=NOTE_PENDING):
