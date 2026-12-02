@@ -103,6 +103,15 @@ class ChunkMismatch(OpsError):
         self.offset = offset
 
 
+class LocalWriteError(Exception):
+    """A write to the local stub or the fill file failed (disk full, I/O error). The
+    remote is not at fault, so it is never counted as a read error."""
+
+    def __init__(self, e: OSError):
+        super().__init__(f"{type(e).__name__}: {e}")
+        self.errno = e.errno
+
+
 @dataclass
 class Result:
     ok: bool
@@ -1294,6 +1303,12 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
 
     # ---- step 1: fill the middle (only that range, chunk by chunk), fsync
     if step < 1:
+        # the chunks still to write must fit, with the restore's margin (a full disk stops here)
+        todo = len(chunk_digests) - len(_read_fill(fpath, head_len, chunk_size, len(chunk_digests)))
+        free = shutil.disk_usage(os.path.dirname(stub) or ".").free
+        if todo and free < todo * chunk_size + RESTORE_SPACE_MARGIN:
+            return _stall(db, id, "promote_disk_full",
+                          "not enough free space beside the stub to fill the middle", "promoting", step)
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
                          urgent, pause)
@@ -1310,6 +1325,9 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             if res.state == "failed":  # permanent: waiting players must not hang
                 _mark_failed(fpath, e.offset)
             return res
+        except LocalWriteError as e:  # the local disk, not the reader: stay resumable
+            kind = "promote_disk_full" if e.errno in (errno.ENOSPC, errno.EDQUOT) else "promote_write_error"
+            return _stall(db, id, kind, f"cannot write the stub, promote waits: {e}", "promoting", step)
         except Exception as e:  # reader trouble: stay resumable, but tell the waiting players
             # The retry budget for this chunk is spent. A player is waiting at most
             # TIERFS_WAIT_S; give it its error now. The row stays `promoting`, so the
@@ -1728,14 +1746,20 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     if isinstance(e, ChunkMismatch):
                         os.write(ffd, f"failed {off}\n".encode())
                     raise
-                view = memoryview(data)
-                w_ = 0
-                while w_ < n:
-                    w_ += os.pwrite(fd, view[w_:], off + w_)
-                os.fdatasync(fd)
-                os.write(ffd, f"{off}\n".encode())
+                try:
+                    view = memoryview(data)
+                    w_ = 0
+                    while w_ < n:
+                        w_ += os.pwrite(fd, view[w_:], off + w_)
+                    os.fdatasync(fd)
+                    os.write(ffd, f"{off}\n".encode())
+                except OSError as e:  # the local stub or fill file, not the reader
+                    raise LocalWriteError(e) from e
                 done.add(idx)
-        os.fsync(fd)
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            raise LocalWriteError(e) from e
     finally:
         abort.set()  # fetches still running stop at their next retry; their data is dropped
         if pool is not None:
