@@ -188,3 +188,21 @@ def test_config_env_default_and_zero():
                             "TIERING_ORPHAN_GRACE_DAYS": "0"}).orphan_grace_days == 0.0
     assert Config.from_env({"TIERING_DB": "/x/t.db",
                             "TIERING_ORPHAN_GRACE_DAYS": "14"}).orphan_grace_days == 14.0
+
+
+@pytest.mark.parametrize("how", ["missing", "empty", "dangling"])
+def test_incomplete_l_keeps_stub_and_manifest(w, how):
+    """The stub and manifest are all that is left of the exact copy: they stay when L is
+    missing, empty or a foreign symlink, and one alert says so."""
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
+    os.unlink(lib)
+    if how == "empty":
+        open(lib, "w").close()
+    elif how == "dangling":
+        os.symlink("/nonexistent/other", lib)
+    w.run()
+    w.clock.t += 60
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)
+    assert events(w) == [] and orphan_alerts(w) == []
+    assert [a["kind"] for a in alerts(w)].count("orphan_l_incomplete") == 1
