@@ -243,7 +243,9 @@ class Stack:
         self.db_path = os.path.join(self.state, "tiering.db")
         self.zero_file = os.path.join(self.state, "zeros.json")
         self.log_path = os.path.join(self.state, "runner.log")
+        self.ctl_file = os.path.join(self.state, "dav-ctl.json")
         os.environ["FAKE_DAV_ZERO_FILE"] = self.zero_file
+        os.environ["FAKE_DAV_CTL_FILE"] = self.ctl_file
 
         self.dav = fake_webdav.make_server(self.remote, 0, "dav", "davpass")
         self.dav_port = self.dav.server_address[1]
@@ -329,14 +331,15 @@ class Stack:
     def add(self, key, rel, *, section="Movies", kind="movie", size=48 * MIB, disk=0,
             show=None, season=None, episode=None, alt=True, added=None, resolution="1080",
             in_arr=True, in_remote=True, src=None, minutes=120, twin=False,
-            arr_minutes=None):
+            arr_minutes=None, pack=None):
         """One library file with every stand-in told about it. `rel` is the path under
         Media/. `alt` adds a second, different upload (the restore path). `src` copies a
         real media file instead of writing `size` random bytes. `minutes` is the play time
         Plex reports (it sizes the head); None: Plex reports none. `arr_minutes` is the play
         time the arr measured from the file (``mediaInfo.runTime``). `twin` lists a second
         upload of the same bytes under the same name, which AltMount serves from
-        `<release>-twin/`."""
+        `<release>-twin/`. `pack` is the remote folder of a season pack's release: the
+        file is served from `<pack>/` next to the other episodes."""
         disk_path = os.path.join(self.disks[disk], "Media", rel)
         os.makedirs(os.path.dirname(disk_path), exist_ok=True)
         if src:
@@ -356,18 +359,20 @@ class Stack:
              "arr": f"{ARR}/{rel}", "release": release, "size": size,
              "sha256": sha256_file(disk_path), "mtime_ns": os.lstat(disk_path).st_mtime_ns,
              "ino": os.lstat(disk_path).st_ino, "rk": str(100 + len(self.files)),
-             "remote": f"{release}/{os.path.basename(rel)}"}
+             "remote": f"{pack or release}/{os.path.basename(rel)}"}
         self.files[key] = f
         if in_remote:
-            os.makedirs(os.path.join(self.remote, release), exist_ok=True)
+            os.makedirs(os.path.join(self.remote, pack or release), exist_ok=True)
             shutil.copyfile(disk_path, os.path.join(self.remote, f["remote"]))
         f["ids"] = [f"{release}.p{i}@standin" for i in range(6)]
         # Segment byte counts that add up to the file, as a real NZB's do: qualify refuses an NZB whose size is
         # out of ratio with the local file (nzb_problem).
         seg = max(1, -(-size // 6))
         f["alt_ids"] = [f"{release}.alt{i}@standin" for i in range(6)]
-        self.indexer.releases[f"{key}-exact"] = {"title": release,
-                                                 "nzb": fk.make_nzb(f["ids"], release, seg)}
+        exact_nzb = fk.make_nzb(f["ids"], release, seg)
+        self.indexer.releases[f"{key}-exact"] = {"title": release, "nzb": exact_nzb}
+        if pack:
+            self.alt.storage_by_nzb[exact_nzb] = pack
         for n in (self.nntp1, self.nntp2):
             n.ids |= set(f["ids"])
         if twin:
@@ -537,6 +542,12 @@ class Stack:
             got = {f["key"]: self.state_of(f) for f in fs}
             raise AssertionError(f"{e}; states {got}\n{self.log_tail()}") from None
 
+    def age_weekly(self, days=8):
+        """Make the weekly article check due on the runner's next start."""
+        db = st.open_db(self.db_path)
+        st.kv_set(db, "weekly_last_ts", time.time() - days * 86400)
+        db.close()
+
     def alerts(self):
         p = os.path.join(self.state, "alerts.jsonl")
         if not os.path.exists(p):
@@ -565,6 +576,14 @@ class Stack:
         remote root) with zeros (dead articles)."""
         with open(self.zero_file, "w") as fh:
             json.dump({rel or f["remote"]: [[start, end]]}, fh)
+
+    def dav(self, **ctl):
+        """How the whole remote behaves from now on (see fake_webdav): rate_bps, down. No
+        arguments: back to normal."""
+        tmp = self.ctl_file + ".new"
+        with open(tmp, "w") as fh:
+            json.dump(ctl, fh)
+        os.replace(tmp, self.ctl_file)
 
     # ---- what a reader sees
 
@@ -733,6 +752,29 @@ class Stack:
         self.tierfs = subprocess.Popen([TIERFS_BIN], env=env, stdout=log, stderr=log)
         self.procs.append(self.tierfs)
         wait_until(lambda: os.path.ismount(self.mount), 20, what="the tierfs mount")
+
+    @property
+    def can_restart_tierfs(self):
+        """A tierfs binary the stack itself runs (not the container stand-in, which the compose test covers)."""
+        return self.real and not TIERFS_BIN.endswith(".sh")
+
+    def stop_tierfs(self, sig=signal.SIGKILL):
+        """End tierfs the way a crash (SIGKILL) or a stop (SIGTERM) does, and clear the dead mount."""
+        self.tierfs.send_signal(sig)
+        try:
+            self.tierfs.wait(20)
+        except subprocess.TimeoutExpired:
+            self.tierfs.kill()
+            self.tierfs.wait(10)
+        for cmd in (["fusermount3", "-u", "-z", self.mount], ["fusermount", "-u", "-z", self.mount]):
+            if subprocess.run(cmd, capture_output=True).returncode == 0:
+                break
+
+    def restart_tierfs(self):
+        assert self.can_restart_tierfs
+        if self.tierfs.poll() is None:
+            self.stop_tierfs()
+        self._start_tierfs()
 
     def close(self):
         self.stop(signal.SIGKILL)
