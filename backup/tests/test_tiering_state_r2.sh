@@ -122,7 +122,7 @@ has "alert" "not running" "$R/notify.log"
 eq "nothing uploaded" "$(ls "$R/remote")" ""
 
 setup missing_nzb_dir
-rmdir "$ST/nzb"; run; eq "exit" "$RC" 1
+rm -r "$ST/nzb"; run; eq "exit" "$RC" 1
 has "alert" "no nzb/" "$R/notify.log"
 eq "nothing uploaded" "$(ls "$R/remote")" ""
 
