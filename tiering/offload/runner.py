@@ -17,6 +17,7 @@ reached through a `Deps` object (see `load_deps`), so tests can inject fakes.
 from __future__ import annotations
 
 import collections
+import contextlib
 import fcntl
 import importlib
 import inspect
@@ -81,6 +82,7 @@ REDOWNLOAD_MAX = 3  # lost rows acted on per night (TIERING_REDOWNLOAD_MAX_PER_N
 WEEKLY_RETRY = 3600.0  # after a failed weekly check, wait this long before trying again
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
+MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker checked at most this often
 WATCHED_TTL = 600.0  # a file counts as watched this long after its last want or live-session sighting
 YIELD_POLL = 0.5  # a paused promote or demote looks this often for the watched promotes to end
 HEAD_FRAC = 0.20  # the head kept on disk is at least this share of the file ...
@@ -383,6 +385,13 @@ class Deps:
     # (after the pauses qualify uses for a passing AltMount fault). None: a bad chunk fails the
     # row at once.
     recheck: Callable | None = None
+    # fill_marker(db, id, terminal, offset, recheck) -> str: writes (terminal True) or takes out
+    # (False) the `failed` line tierfs ends a waiting player read on (ops.sync_fill_failed).
+    # None: no marker; a player waits TIERFS_WAIT_S on a row nothing will fetch.
+    fill_marker: Callable | None = None
+    # grab(db, id) -> context manager held while a switch, substitute or restore works on the
+    # row (ops.grab_lock): no marker is written meanwhile, in this process or another.
+    grab: Callable | None = None
 
 
 def _http_gate(cfg: Config):
@@ -428,6 +437,15 @@ def _accepts(fn, name) -> bool:
     except (TypeError, ValueError):
         return False
     return name in ps or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
+
+
+def _stat_key(path):
+    """(inode, size, mtime) of a file, None when it is not there: enough to see a change."""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return None
+    return (s.st_ino, s.st_size, s.st_mtime_ns)
 
 
 def _arrs_from_env(cfg: Config):
@@ -566,10 +584,17 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
         arrs = _arrs_from_env(cfg)
         altmount_ok = wiring.altmount_ok_from_env()
+
+    def fill_marker(db, id, terminal, offset=0, recheck=None):
+        return ops.sync_fill_failed(db, cfg.manifests, id, terminal, offset, recheck)
+
+    def grab(db, id):
+        return ops.grab_lock(db, id)
+
     return Deps(st, promote, demote, qualify, _http_gate(cfg), register, weekly,
                 open_holders=open_holders, arrs=arrs, altmount_ok=altmount_ok,
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
-                hash_resume=hash_resume)
+                hash_resume=hash_resume, fill_marker=fill_marker, grab=grab)
 
 
 # --------------------------------------------------------------------------
@@ -651,6 +676,9 @@ class Runner:
         self.hash_retry_at: dict = {}  # id -> not before (clock), after a stopped hash build
         self.hash_waiting: set = set()  # ids whose promote waits for the hash build (logged once)
         self.switching: set = set()  # ids with an automatic live switch running
+        self.grabbing: dict = {}  # id -> switches, substitutes and restores at work on it (no marker meanwhile)
+        self.marker_seen: dict = {}  # id -> (terminal, fill file stat) when the marker was last synced
+        self.want_checked: dict = {}  # id -> when a want inside the spacing last had its marker checked
         self.restore_tried: set = set()  # ids the auto restore has tried (once per id and process)
         self.unsure_retry: dict = {}  # id -> (night start, qualify tries, not before): nzb_/import_unsure retries
         self.orphan_logged: set = set()  # (id, what): orphan cleanup notes, logged once per id
@@ -1558,6 +1586,119 @@ class Runner:
         log.warning("orphan %s: stub and manifest removed (%d bytes)", id, ls.st_size)
         return ls.st_size
 
+    # ---- the marker that ends a player's wait
+
+    @staticmethod
+    def _unservable(row):
+        """True: no promote will fill this row's stub (a failed row: failed by hand, lost,
+        unobtainable on every copy, restored or replaced), so a player waiting on a chunk
+        that is not on disk must get an error now, as for a missing local file. False: a
+        promote can still fill it. None: the row has no stub a player waits on."""
+        if row is None:
+            return None
+        if row["state"] == "failed":
+            return True
+        if row["state"] in ("offloaded", "promoting"):
+            return False
+        return None
+
+    def _on_its_way(self, id, mine=False):
+        """A promote, demote or live switch is at work on `id`: its players keep waiting and
+        the marker is left as it is. `mine`: the caller is that promote."""
+        with self.mu:
+            return ((id in self.promote_running and not mine) or id in self.demote_running
+                    or self.grabbing.get(id, 0) > 0)
+
+    def _fill_marker(self, db, row, mine=False):
+        """Bring the row's `failed` fill line in step with `_unservable` (ops.sync_fill_failed):
+        written for a failed row, so tierfs ends its players' waits at once; taken out for a row
+        that can be fetched again. Skipped while the row is on its way. The fill file's stat is
+        remembered, so a row nothing changed on costs one stat a pass. Never raises."""
+        fm = self.deps.fill_marker
+        if fm is None or not self.cfg.apply or not self.cfg.manifests or row is None:
+            return ""
+        id = row["id"]
+        terminal = self._unservable(row)
+        if terminal is None or self._on_its_way(id, mine):
+            return ""
+        fpath = os.path.join(self.cfg.manifests, f"{id}.fill")
+        if self.marker_seen.get(id) == (terminal, _stat_key(fpath)):
+            return ""
+        moving = []
+
+        def recheck():  # under the id lock: the row and the runner must still say the same
+            cur = self.state.get(db, id)
+            if self._on_its_way(id, mine):
+                moving.append(True)
+                return None
+            return self._unservable(cur)
+        try:
+            res = fm(db, id, terminal, self.want_off.get(id) or 0, recheck)
+        except Exception as e:
+            log.error("fill marker %s: %s: %s", id, type(e).__name__, e)
+            return ""
+        if res == "marked":
+            log.warning("%s is %s: nothing will fetch it, so tierfs ends its players' waits now",
+                        id, row.get("restore_note") or row["state"])
+        elif res == "cleared":
+            log.info("%s can be fetched again: tierfs's players wait for its promote", id)
+        if res not in ("busy", "grab") and not moving:
+            self.marker_seen[id] = (terminal, _stat_key(fpath))
+        return res
+
+    def _sync_markers(self, db, rows):
+        """Each pass: every failed, offloaded or promoting row's marker, so a row failed or put
+        back by any path (another process, a restart) is in step within a pass."""
+        for r in rows:
+            if r.get("state") in ("failed", "offloaded", "promoting"):
+                self._fill_marker(db, r)
+
+    def _mark_check(self, id):
+        """A player still waits on `id` inside the want spacing: if nothing will fetch the
+        row, end its wait now instead of at the next pass."""
+        try:
+            db = self._open()
+            self._fill_marker(db, self.state.get(db, id))
+        except Exception as e:
+            log.error("marker check %s: %s: %s", id, type(e).__name__, e)
+
+    def _hold(self, id):
+        with self.mu:
+            self.grabbing[id] = self.grabbing.get(id, 0) + 1
+
+    def _release(self, id, mine=False):
+        """End one `_hold`; after the last, the marker is brought in step with what the
+        switch left (a row still failed gets it, so a reader it did not move stops waiting)."""
+        with self.mu:
+            n = self.grabbing.get(id, 0) - 1
+            if n > 0:
+                self.grabbing[id] = n
+            else:
+                self.grabbing.pop(id, None)
+        if n > 0 or self.deps.fill_marker is None or not self.cfg.apply:
+            return
+        try:
+            db = self._open()
+            self._fill_marker(db, self.state.get(db, id), mine=mine)
+        except Exception as e:
+            log.error("fill marker %s after its switch: %s: %s", id, type(e).__name__, e)
+
+    @contextlib.contextmanager
+    def _grab(self, db, id, mine=False):
+        """Around a live switch of `id`: it may still move the row's players onto another
+        file, so they keep waiting on the stub and no marker is written meanwhile, by this
+        runner (`grabbing`) or another process (`deps.grab`, the flock ops.grab_running
+        checks). `mine`: the switch runs inside the promote of `id`."""
+        self._hold(id)
+        try:
+            if self.cfg.apply and self.deps.grab is not None:
+                with self.deps.grab(db, id):
+                    yield
+            else:
+                yield
+        finally:
+            self._release(id, mine)
+
     # ---- restore path
 
     def _auto_switch(self, id, why, from_promote=False):
@@ -1603,8 +1744,10 @@ class Runner:
                 kw["mapper"] = self.deps.switch_mapper
             kw.update(more)
             sub = self.deps.substitute
-            res = switch_live.auto_switch(db, row, plex, apply=self.cfg.apply,
-                                          restore=sub or self.deps.restore, search=bool(sub), **kw)
+            with self._grab(db, id, mine=from_promote):
+                res = switch_live.auto_switch(db, row, plex, apply=self.cfg.apply,
+                                              restore=sub or self.deps.restore, search=bool(sub),
+                                              **kw)
         except switch_live.PlexRCError as e:
             log.warning("auto switch %s: %s", id, e)
             return None
@@ -1638,9 +1781,13 @@ class Runner:
             return
 
         def run():
-            # unconfirmed: the file was already restored and the player sent the switch
-            if self._auto_switch(id, why) not in ("switched", "unconfirmed") and otherwise:
-                otherwise()
+            try:
+                # unconfirmed: the file was already restored and the player sent the switch
+                if self._auto_switch(id, why) not in ("switched", "unconfirmed") and otherwise:
+                    otherwise()
+            finally:
+                self._release(id)
+        self._hold(id)  # from now: a player waiting on the row waits for the switch, not a marker
         self._spawn(run)
 
     def _auto_restore(self, id, why):
@@ -1783,13 +1930,24 @@ class Runner:
             if off is not None:
                 self.want_off[id] = off
             # a player waits: the retry backoff does not apply, only the 60 s spacing
-            if not self.cfg.apply or id in self.promote_running or id in self.demote_running \
-                    or now - self.want_last.get(id, -WANT_SPACING) < WANT_SPACING:
+            if not self.cfg.apply or id in self.promote_running or id in self.demote_running:
                 return
-            self.want_last[id] = now
-            self.promote_running.add(id)
-            self.promote_started[id] = now
-        self._spawn(lambda: self._want_worker(id))
+            if now - self.want_last.get(id, -WANT_SPACING) < WANT_SPACING:
+                # no new attempt yet, but the row may have been failed since the last one
+                if self.deps.fill_marker is None or now - self.want_checked.get(
+                        id, -MARK_CHECK_SPACING) < MARK_CHECK_SPACING:
+                    return
+                self.want_checked[id] = now
+                check = True
+            else:
+                check = False
+                self.want_last[id] = now
+                self.promote_running.add(id)
+                self.promote_started[id] = now
+        if check:
+            self._spawn(lambda: self._mark_check(id))
+        else:
+            self._spawn(lambda: self._want_worker(id))
 
     def _is_watched(self, id, now=None) -> bool:
         """Someone is watching this file (call with self.mu held or not: a dict read)."""
@@ -2164,6 +2322,7 @@ class Runner:
         self._bad_chunks(db, now)
         self._ops_events(db)
         rows = st.list_files(db)
+        self._sync_markers(db, rows)
 
         path_rk = {}
         by_rk_item = {}
@@ -2442,9 +2601,15 @@ class Runner:
 
     def _promote_one(self, db, id, row, wanted=False):
         """Promote one row (already in promote_running). A wanted promote only runs for
-        a row that is still offloaded or promoting."""
+        a row that is still offloaded or promoting; for a failed row the want writes the
+        marker that ends the player's wait instead."""
         try:
             cur = self.state.get(db, id) or row
+            if wanted and self._unservable(cur):
+                # a player waits on a row no promote will fill: end the wait now (the marker),
+                # not after TIERFS_WAIT_S
+                self._fill_marker(db, cur, mine=True)
+                return
             if cur is None or cur["state"] not in (ACTIVE_STATES if not wanted
                                                   else ("offloaded", "promoting")):
                 return
@@ -2846,10 +3011,14 @@ HAND_FAILED_NOTE = "marked failed by hand"
 def mark_failed_main(args, env=None, deps=None) -> int:
     """`--mark-failed ID [--undo]`: mark one offloaded row failed, the state a bad chunk
     leaves, so no promote runs for it (a want never promotes a failed row). tierfs keeps
-    serving its stub, so it still plays, and --restore or --switch-live can run while it does.
-    `--undo` puts a row marked this way back to offloaded. A dry run unless TIERING_APPLY=1.
-    The state change is a compare-and-set, so a row a promote or demote holds is left alone.
-    Only TIERING_DB and TIERING_APPLY are read: it touches the state DB and nothing else."""
+    serving the stub's local head and tail; a read past them gets an error at once, as for a
+    missing local file, because the `failed` line goes into the row's fill file (when
+    TIERFS_MANIFESTS is set; the runner writes it too, at the next want or pass). --restore
+    or --switch-live can still run. `--undo` puts a row marked this way back to offloaded
+    and takes the line out again, so a read waits for the promote. A dry run unless
+    TIERING_APPLY=1. The state change is a compare-and-set, so a row a promote or demote holds
+    is left alone. Reads TIERING_DB, TIERING_APPLY and TIERFS_MANIFESTS: it touches the state
+    DB and the row's fill file, nothing else."""
     e = os.environ if env is None else env
     dbpath, apply = e.get("TIERING_DB", ""), e.get("TIERING_APPLY") == "1"
     if not dbpath:
@@ -2890,7 +3059,32 @@ def mark_failed_main(args, env=None, deps=None) -> int:
         return 1
     state.log_event(db, id, "unmarked_failed" if undo else "marked_failed", {})
     log.info("%s: %s -> %s", id, frm, to["state"])
+    _hand_marker(db, id, not undo, e, deps)
     return 0
+
+
+def _hand_marker(db, id, terminal, env, deps) -> None:
+    """The fill-file marker for `--mark-failed` (terminal) and its `--undo`. Best effort: a
+    lock held elsewhere (a switch, a promote) leaves it to the runner's next want or pass."""
+    fm = getattr(deps, "fill_marker", None) if deps is not None else None
+    manifests = env.get("TIERFS_MANIFESTS", "")
+    if fm is None and deps is None and manifests:
+        from . import ops
+
+        def fm(db, id, terminal, offset=0, recheck=None):
+            return ops.sync_fill_failed(db, manifests, id, terminal, offset, recheck)
+    if fm is None:
+        return
+    try:
+        res = fm(db, id, terminal, 0, None)
+    except Exception as ex:
+        log.error("mark-failed %s: fill marker: %s: %s", id, type(ex).__name__, ex)
+        return
+    if res in ("marked", "cleared"):
+        log.info("%s: fill marker %s", id, res)
+    elif res:
+        log.warning("%s: fill marker not changed (%s); the runner does it at its next pass",
+                    id, res)
 
 
 def switch_main(args, env=None, deps=None, plex=None, **kw) -> int:

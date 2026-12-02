@@ -554,14 +554,19 @@ def _no_exchange() -> str:
     return "" if exchange_available() else "renameat2 is unavailable; refusing to swap"
 
 
-@contextlib.contextmanager
-def _id_lock(db, id):
-    """Non-blocking per-id flock, kept beside the state db. Yields True if held."""
+def _lock_dir(db) -> str:
+    """The per-id lock files' directory, beside the state db."""
     row = db.execute("PRAGMA database_list").fetchone()
     dbfile = row["file"] if row and row["file"] else ""
     base = os.path.join(os.path.dirname(dbfile) if dbfile else tempfile.gettempdir(), "locks")
     os.makedirs(base, exist_ok=True)
-    fd = os.open(os.path.join(base, f"{id}.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    return base
+
+
+@contextlib.contextmanager
+def _id_lock(db, id):
+    """Non-blocking per-id flock, kept beside the state db. Yields True if held."""
+    fd = os.open(os.path.join(_lock_dir(db), f"{id}.lock"), os.O_RDWR | os.O_CREAT, 0o644)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -579,6 +584,88 @@ def _id_lock(db, id):
 
 
 _BUSY = "busy: another operation holds the lock for this id"
+
+
+@contextlib.contextmanager
+def grab_lock(db, id):
+    """Held (shared, so several at once) while a live switch, substitute or restore works
+    on `id` and may still move its players onto another file: `sync_fill_failed` writes
+    no `failed` line meanwhile, so a player waiting on the stub keeps waiting for it. Any
+    process can hold it; the runner checks it with `grab_running`."""
+    fd = os.open(os.path.join(_lock_dir(db), f"{id}.grab"), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def grab_running(db, id) -> bool:
+    """True while some process (this one included) holds `grab_lock` for `id`."""
+    try:
+        fd = os.open(os.path.join(_lock_dir(db), f"{id}.grab"), os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                return True
+            raise
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def fill_has_failed(path) -> bool:
+    """The fill file holds a whole `failed` line (tierfs skips a torn last line)."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return False
+    return any(ln.startswith(b"failed") for ln in raw.split(b"\n")[:-1])
+
+
+def sync_fill_failed(db, manifest_dir, id, terminal, offset=0, recheck=None) -> str:
+    """Make the fill file say what the runner knows about the row. `terminal` True: nothing
+    will fetch it (failed, lost), so a `failed` line goes in and tierfs answers a player
+    read of a chunk that is not on disk with EIO at once, as for a missing local file,
+    instead of waiting TIERFS_WAIT_S for a promote that never comes. False: it can be
+    fetched again (a mark undone, a lost row taken back), so every `failed` line goes out;
+    the file is rewritten whole, a new inode, so tierfs's view of it starts over. None:
+    nothing to do.
+
+    Only for a row whose manifest is there (no tierfs reader can open one without it, and
+    an orphan the cleanup removed is not brought back), and under the id lock, so never
+    beside a promote, demote, restore or substitute build of the same id. A `failed` line
+    is not written while `grab_lock` is held. `recheck()`, called under the lock, must
+    still return `terminal`. Returns "marked", "cleared", "busy" (the id lock is taken),
+    "grab" (a switch is moving the players), or "" (nothing changed)."""
+    if terminal is None or not manifest_dir:
+        return ""
+    mpath, fpath = manifest_path(manifest_dir, id), fill_path(manifest_dir, id)
+    if fill_has_failed(fpath) == bool(terminal) or not os.path.exists(mpath):
+        return ""
+    with _id_lock(db, id) as mine:
+        if not mine:
+            return "busy"
+        if not os.path.exists(mpath) or fill_has_failed(fpath) == bool(terminal):
+            return ""
+        if terminal and grab_running(db, id):
+            return "grab"
+        if recheck is not None and recheck() != terminal:
+            return ""
+        if terminal:
+            _mark_failed(fpath, offset)
+            return "marked" if fill_has_failed(fpath) else ""
+        _drop_failed_lines(fpath)
+        return "cleared"
 
 
 # --------------------------------------------------------------------------
