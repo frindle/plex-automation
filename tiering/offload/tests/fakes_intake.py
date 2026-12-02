@@ -260,6 +260,8 @@ class _NzHandler(_Quiet):
             return
         items = []
         shown = [(g, r) for g, r in o.releases.items() if not r.get("hidden")]
+        if o.match is not None and not o.match({k: v[0] for k, v in q.items()}):
+            shown = []  # an indexer that finds releases only for some queries
         off = int(q.get("offset", ["0"])[0])
         lim = int(q.get("limit", ["100000"])[0])
         for gid, rel in shown[off:off + lim]:
@@ -286,6 +288,7 @@ class FakeNewznab(_Server):
         self.fail_code = 500
         self.retry_after = None
         self.fail_body = None
+        self.match = None  # query dict -> bool: releases are listed only when true
         self.truncate = False
         self.extra_items = ""  # raw XML put in front of the items
         super().__init__(_NzHandler)

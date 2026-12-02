@@ -29,11 +29,66 @@ def test_movie_with_imdb_id_searches_by_imdbid_alone():
     s = FakeNewznab({})
     try:
         client(s).search(title="Movie", imdb_id="tt1234567")
-        client(s).search(title="Movie")
     finally:
         s.close()
     assert "q" not in s.queries[0] and s.queries[0]["imdbid"] == "1234567"
-    assert s.queries[1]["q"] == "Movie" and "imdbid" not in s.queries[1]
+
+
+def test_movie_search_falls_back_to_title_when_imdbid_finds_nothing():
+    rel = {"g1": {"title": "Movie.2020.1080p.WEB-A", "nzb": make_nzb(["a@x"])}}
+    s = FakeNewznab(rel)
+    s.match = lambda q: "imdbid" not in q  # the indexer does not know this id
+    try:
+        c = client(s)
+        got = c.search(title="Movie", imdb_id="tt1234567")
+        spent = c.searches
+    finally:
+        s.close()
+    assert [r.title for r in got] == ["Movie.2020.1080p.WEB-A"]
+    assert "imdbid" in s.queries[0] and "q" not in s.queries[0]
+    assert s.queries[1]["q"] == "Movie" and "imdbid" not in s.queries[1] and "offset" not in s.queries[1]
+    assert spent == 2
+
+
+def test_no_fallback_when_imdbid_finds_releases_or_there_is_no_title():
+    rel = {"g1": {"title": "Movie.A", "nzb": make_nzb(["a@x"])}}
+    s = FakeNewznab(rel)
+    try:
+        client(s).search(title="Movie", imdb_id="tt1")
+        assert len(s.queries) == 1
+        s2 = FakeNewznab({})
+        try:
+            client(s2).search(imdb_id="tt1")
+            assert len(s2.queries) == 1  # no title to fall back on
+            client(s2).search(title="Show", tvdb_id=5, season=1, episode=1)
+            assert len(s2.queries) == 2  # a tv search is never retried
+        finally:
+            s2.close()
+    finally:
+        s.close()
+
+
+def test_search_budget_spent_on_a_later_page_keeps_the_pages_read():
+    rel = {f"g{i}": {"title": f"Movie.{i}", "nzb": make_nzb([f"{i}@x"])} for i in range(5)}
+    s = FakeNewznab(rel)
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")], search_budget=2)
+        got = c.search(title="Movie", imdb_id="tt1", limit=2)
+        spent = c.searches
+    finally:
+        s.close()
+    assert [r.title for r in got] == [f"Movie.{i}" for i in range(4)]
+    assert spent == 2 and not getattr(got, "failed", 0)
+
+
+def test_search_budget_spent_on_the_first_page_still_raises():
+    s = FakeNewznab({})
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")], search_budget=0)
+        with pytest.raises(nz.IndexersUnavailable):
+            c.search(title="Movie", imdb_id="tt1")
+    finally:
+        s.close()
 
 
 def test_search_reads_the_next_page_when_a_page_is_full():
