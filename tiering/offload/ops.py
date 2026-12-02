@@ -1266,7 +1266,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         return Result(False, state, step, reason)
 
     # the chunk list is needed only while filling
-    chunk_digests, chunk_size = None, CHUNK_SIZE
+    chunk_digests, chunk_size, man = None, CHUNK_SIZE, {}
     if not swapped and (state != "promoting" or step < 1):
         try:
             with open(mpath) as f:
@@ -1303,6 +1303,12 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
 
     # ---- step 1: fill the middle (only that range, chunk by chunk), fsync
     if step < 1:
+        # the stub's own head and tail must match the manifest before a whole-file fill is spent
+        bad = _stub_ends_problem(stub, man, size)
+        if bad:
+            res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step)
+            if res is not None:
+                return res
         # the chunks still to write must fit, with the restore's margin (a full disk stops here)
         todo = len(chunk_digests) - len(_read_fill(fpath, head_len, chunk_size, len(chunk_digests)))
         free = shutil.disk_usage(os.path.dirname(stub) or ".").free
@@ -1396,6 +1402,48 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     if after_step:
         after_step(5)
     return Result(True, "whole", 5)
+
+
+def _stub_ends_problem(stub, man, size) -> str:
+    """"" when the stub's head and tail hash to the manifest's, else which end differs. A
+    stub that cannot be read is left to the fill, which reports it."""
+    try:
+        hl, tl = int(man["head_len"]), int(man["tail_len"])
+        if _b3_range(stub, 0, hl) != man["head_b3"]:
+            return "head"
+        if _b3_range(stub, size - tl, tl) != man["tail_b3"]:
+            return "tail"
+    except (KeyError, TypeError, ValueError, OSError, OpsError):
+        return ""
+    return ""
+
+
+def _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step):
+    """The stub's head or tail was changed on disk: rebuild both from the remote (restub's
+    build), drop the fill file (the rebuilt stub has no middle) and go on. None when
+    repaired, else the Result that ends this call."""
+    from . import restub
+    id = row["id"]
+    sources = [man["remote_path"]]
+    if row.get("twin_remote_path") and row["twin_remote_path"] not in sources:
+        sources.append(row["twin_remote_path"])
+    st.log_event(db, id, "promote_stub_damaged", {"part": bad})
+    try:
+        kind, why = restub.rebuild_ends(reader, man, stub, sources)
+    except OSError as e:
+        return _stall(db, id, "promote_write_error", f"cannot rebuild the stub, promote waits: {e}",
+                      "promoting", step)
+    if kind == "down":
+        return _stall(db, id, "promote_repair_wait",
+                      f"stub {bad} is damaged and the remote is down; promote waits", "promoting", step)
+    if kind != "ok":
+        reason = f"stub {bad} is damaged and cannot be rebuilt from the remote: {why}"
+        st.log_event(db, id, "promote_stub_unrepairable", {"reason": reason})
+        _fail(db, id, reason[:500])
+        return Result(False, "failed", step, REASON_UNREADABLE)
+    _rm(fpath)
+    st.log_event(db, id, "promote_stub_rebuilt", {"part": bad})
+    return None
 
 
 def _stub_is_whole(stub, row) -> bool:

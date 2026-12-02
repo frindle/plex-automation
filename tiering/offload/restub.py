@@ -300,6 +300,19 @@ def _build_stub(reader, plan) -> None:
     ops._fsync_dir(os.path.dirname(stub))
 
 
+def rebuild_ends(reader, man, stub, sources) -> tuple[str, str]:
+    """Rebuild the stub's head and tail from the remote (for a promote that found them
+    damaged); the middle is left sparse. The caller holds the id's lock. Returns
+    ("ok", ""), ("down", why) or ("unreadable", why); nothing is replaced unless it is ok."""
+    try:
+        _build_stub(reader, {"man": man, "stub": stub, "sources": list(sources)})
+    except _Down as e:
+        return "down", str(e)
+    except _Unreadable as e:
+        return "unreadable", str(e)
+    return "ok", ""
+
+
 def _restore_l(plan) -> None:
     """Symlink L to the tierfs entry. os.symlink fails if anything appeared at L since
     the check, so nothing is ever replaced."""
