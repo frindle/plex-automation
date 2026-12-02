@@ -88,7 +88,8 @@ SIZE_RATIO_MAX = 1.25
 # does not grab a new guess every night); struck ones are skipped, and of the rest at most
 # LOOSE_GRABS are tried in one qualify. A guess shown not to be L (another size, other bytes)
 # is struck for LOOSE_REFUTED_TTL_S, one AltMount cannot import for BAD_TTL_S. With every one
-# struck the row is a plain no_exact_nzb again, which the runner searches again in a week.
+# struck the row is a plain no_exact_nzb again, which the runner searches again in a week; so
+# is the qualify that refutes the last one (``refuted``), and one whose guesses were not grabbed.
 LOOSE_GRABS = 2
 LOOSE_POOL = 4
 LOOSE_REFUTED_TTL_S = 30 * 86400.0  # its NZB does not change: it would fail the same way
