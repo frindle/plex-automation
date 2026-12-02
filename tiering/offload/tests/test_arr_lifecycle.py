@@ -329,10 +329,6 @@ def test_import_waiting_reads_radarr_and_sonarr_queues(arr):
 # ---------------------------------------------------------------- round 2: the review's repros
 
 
-def two_arrs(w, tmp_path_factory_dirs, monkeypatch):
-    pass
-
-
 @pytest.fixture
 def arr4k():
     a = FakeArr(movies=[{"id": 7, "imdbId": IMDB, "title": "x", "hasFile": True,
@@ -409,7 +405,7 @@ def test_a_lingering_import_entry_detaches_l_only_once(w, arr, monkeypatch):
 
 def test_the_detach_is_recorded_before_l_is_unlinked(w, arr, monkeypatch):
     """R5: the record exists when the unlink happens; a failure after it cannot strand L."""
-    p = movie_row(w, "a1", "old.mkv")
+    movie_row(w, "a1", "old.mkv")
     wire(w, arr, monkeypatch)
     seen = []
     real = w.runner._detach_l
