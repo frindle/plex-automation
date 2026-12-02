@@ -4,6 +4,7 @@ import glob
 import os
 import posixpath
 import re
+import stat
 import json as _json
 import time
 import logging
@@ -11935,9 +11936,18 @@ class ArrHealthIO:
 
     def is_offloaded(self, path):
         """True when the library file is a symlink: the tiering offload swaps an offloaded item's file for a
-        symlink into tierfs, and nothing else puts a symlink there. arr_health leaves those to tiering."""
+        symlink into tierfs, and nothing else puts a symlink there. arr_health leaves those to tiering.
+        None means unknown (path not under /data, library root not mounted, or a stat error other than
+        'missing'); arr_health treats unknown as offloaded, so nothing is deleted."""
         local = _relink_path(path)
-        return bool(local) and os.path.islink(local)
+        if not local or not os.path.isdir(RELINK_DATA_ROOT):
+            return None
+        try:
+            return stat.S_ISLNK(os.lstat(local).st_mode)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
 
     def file_mtime(self, path):
         local = _relink_path(path)   # arr '/data/X' -> RELINK_DATA_ROOT/X inside this container
