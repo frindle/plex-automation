@@ -76,7 +76,9 @@ _FAIL_TABLE = (
     ("passworded", ("password", "encrypted")),
     ("rar_unreadable", ("rardecode", "bad volume", "iterate rar", "rar archive", "unrar")),
     ("missing_articles", ("missing segment", "missing article", "article not found",
-                          "segments missing", "430 no such", "incomplete", "not enough segments")),
+                          "segments missing", "430 no such", "incomplete", "not enough segments",
+                          "fast-fail segment check", "failed validation", "no data",
+                          "no regular files were successfully processed")),
     ("no_media", ("no media", "no video", "no valid files", "no files", "no playable")),
 )
 

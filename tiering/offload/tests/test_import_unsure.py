@@ -53,7 +53,7 @@ def test_altmount_refusing_connections_is_import_unsure(tmp_path):
 def test_altmount_saying_failed_is_still_import_failed(tmp_path):
     w = World(tmp_path)
     try:
-        w.am.fail = True
+        w.am.fail, w.am.fail_message = True, "no media files found"
         r = w.run()
     finally:
         w.close()

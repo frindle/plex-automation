@@ -61,6 +61,7 @@ from .usenet_read import CannotTell, UsenetFile
 _ERRORS = (AltMountError, NewznabError, NntpUnavailable, OSError, ParseError,
            EOFError, zlib.error, ValueError)
 MAX_IMPORT_TRIES = 3  # exact NZBs one qualify grabs and imports before the row is called not importable
+RELEASE_FAULT = ("passworded", "no_media")  # import failures that are the release's own, whatever our providers say
 MAX_FAILED_GRABS = 3  # failed NZB grabs for one row before it is called unsure
 GRAB_FAILED_NIGHTS = 3  # nights in a row a row's own grabs fail before it is called a miss
 _READ = 1 << 20
@@ -1110,6 +1111,20 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             return raw, rel
         return None, None
 
+    def own_check(path) -> str:
+        """Our own providers on the NZB AltMount failed: "missing" when one says an article
+        is gone, "present" when every provider asked has them all, else "unknown"."""
+        ran = 0
+        for _label, fn in present((("secondary", stat_secondary), ("primary", stat_primary))):
+            try:
+                res = fn(path)
+            except _ERRORS:
+                return "unknown"
+            if res["missing"] or res["total"] == 0:
+                return "missing"
+            ran += 1
+        return "present" if ran else "unknown"
+
     while True:
         try:
             remote_path = importer.import_nzb(nzb_bytes, name)
@@ -1130,6 +1145,12 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 # AltMount cannot import this exact upload (the release's fault, not
                 # AltMount's): struck, and the next exact listing is tried, up to
                 # MAX_IMPORT_TRIES in all
+                if word not in RELEASE_FAULT and own_check(nzb_path) != "missing":
+                    # AltMount's own segment/RAR/validation failure, and our providers do not
+                    # see the articles missing (or cannot say): AltMount's fetch may be what is
+                    # broken, so nothing is struck and the row is tried later
+                    return fail("import", "import_unsure", why="altmount failed, articles seem present",
+                                altmount_suspect=True, error=type(e).__name__, **tell)
                 _strike(indexers, grabbed)
                 raw, rel = next_exact()
                 if raw is not None:

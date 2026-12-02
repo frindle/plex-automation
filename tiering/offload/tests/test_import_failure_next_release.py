@@ -36,6 +36,13 @@ def another_upload(w, guid, prefix):
     return nzb
 
 
+def articles_gone(w, *prefixes):
+    """Our own providers no longer hold the articles of the uploads with these id prefixes
+    (the World's own upload is "s")."""
+    for n in (w.prim, w.sec):
+        n.ids = [i for i in n.ids if not i.startswith(prefixes)]
+
+
 @pytest.fixture
 def world(tmp_path):
     w = World(tmp_path, alt_title=None)
@@ -75,6 +82,7 @@ def test_provider_message_is_altmount_error_not_import_failed(world):
 def test_first_exact_fails_import_second_imports(world, tmp_path):
     another_upload(world, "exact2", "two")
     world.am.fail_by_nzb = {world.nzb: RAR_MSG}  # the first listing's upload
+    articles_gone(world, "s")  # and our own providers agree it is not all there
     r = run_keeping_strikes(world, tmp_path)
     assert world.nz.gets == ["exact", "exact2"]
     assert r.steps["import"] == {"ok": True, "import_tries": 2, "import_fails": ["rar_unreadable"]}
@@ -85,6 +93,7 @@ def test_first_exact_fails_import_second_imports(world, tmp_path):
 def test_all_candidates_fail_import_is_no_importable_nzb(world, tmp_path):
     another_upload(world, "exact2", "two")
     world.am.fail, world.am.fail_message = True, RAR_MSG
+    articles_gone(world, "s", "two")
     r = run_keeping_strikes(world, tmp_path)
     assert r.reasons == ["no_importable_nzb"]
     imp = r.steps["import"]
@@ -97,9 +106,43 @@ def test_tries_are_bounded(world, tmp_path):
     for i in range(5):
         another_upload(world, f"x{i}", f"x{i}_")
     world.am.fail, world.am.fail_message = True, RAR_MSG
+    articles_gone(world, "s", "x")
     r = run_keeping_strikes(world, tmp_path)
     assert r.reasons == ["no_importable_nzb"]
     assert len(world.am.uploads) == q.MAX_IMPORT_TRIES == r.steps["import"]["import_tries"]
+
+
+@pytest.mark.parametrize("msg", [
+    RAR_MSG,
+    "fast-fail segment check failed: no regular files were successfully processed "
+    "(all files failed validation)",
+    "First segment has no data"])
+def test_altmount_failure_with_articles_present_is_unsure_not_struck(world, tmp_path, msg):
+    """Our own providers hold every article: AltMount's fetch is what failed, not the release."""
+    another_upload(world, "exact2", "two")
+    world.am.fail, world.am.fail_message = True, msg
+    r = run_keeping_strikes(world, tmp_path)
+    assert r.reasons == ["import_unsure"]
+    imp = r.steps["import"]
+    assert imp["altmount_suspect"] is True and imp["import_fail"] in ("rar_unreadable", "missing_articles")
+    assert "struck" not in imp and len(world.am.uploads) == 1
+    run_keeping_strikes(world, tmp_path)
+    assert world.nz.gets == ["exact", "exact"]  # nothing struck: the same listing again
+
+
+def test_segment_wording_is_missing_articles():
+    c = am.classify_fail
+    assert c("fast-fail segment check failed: no regular files were successfully processed "
+             "(all files failed validation)") == "missing_articles"
+    assert c("First segment has no data") == "missing_articles"
+
+
+def test_passworded_import_failure_is_struck_whatever_our_providers_say(world, tmp_path):
+    another_upload(world, "exact2", "two")
+    world.am.fail_by_nzb = {world.nzb: "archive is password protected"}
+    r = run_keeping_strikes(world, tmp_path)  # every article is present on our providers
+    assert world.nz.gets == ["exact", "exact2"]
+    assert r.steps["import"]["import_fails"] == ["passworded"]
 
 
 def test_provider_trouble_is_import_unsure_and_not_struck(world, tmp_path):
