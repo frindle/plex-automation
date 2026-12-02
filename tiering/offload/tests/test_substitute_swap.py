@@ -37,7 +37,7 @@ def once(monkeypatch, obj, name):
     monkeypatch.setattr(obj, name, boom)
 
 
-def coherent(w, expect):
+def coherent(w, expect, retired=False):
     """After recovery L, the rows and the journal agree. expect: "old" or "new"."""
     owner = w.st.by_path(w.db, w.lib)
     assert w.sub._kv_dict(w.db, w.sub.JOURNAL_KEY) == {}
@@ -46,7 +46,7 @@ def coherent(w, expect):
     assert os.path.exists(owner["stub_path"])
     if expect == "old":
         assert owner["id"] == OLD and owner["state"] == "offloaded"
-        assert not [r for r in w.st.list_files(w.db) if r["id"] != OLD]
+        assert retired or not [r for r in w.st.list_files(w.db) if r["id"] != OLD]
     else:
         assert owner["id"] != OLD and owner["state"] == "offloaded"
         old = w.st.get(w.db, OLD)
@@ -112,7 +112,7 @@ def test_undo_restores_the_original_and_is_resumable(tmp_path, monkeypatch):
     with pytest.raises(Crash):
         w.sub.undo_substitute(w.db, nid, w.deps)
     assert w.sub.recover_swaps(w.db, w.deps)["forward"] == 1
-    owner = coherent(w, "old")
+    owner = coherent(w, "old", retired=True)
     assert owner["restore_note"] is None
     assert w.st.get(w.db, nid)["state"] == "failed"
     assert [e for e in w.st.events(w.db, OLD) if e["kind"] == "substitute_undone"]
