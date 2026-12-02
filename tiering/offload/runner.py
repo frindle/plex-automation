@@ -68,7 +68,8 @@ GONE_MASS = 25  # this many rows past the grace at once look like an unmounted d
 # ops events, alerted once per id
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
                 "promote_disk_full", "promote_write_error", "promote_stub_unrepairable")
-ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file")  # alerted once per id, ever
+ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
+                             "substitute_hash_gave_up")  # alerted once per id, ever
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
 REGISTER_KEYS = ("listed", "missing_local", "ambiguous", "errors")  # required in the result
@@ -1594,11 +1595,13 @@ class Runner:
         out = res["outcome"]
         if out == "dry_run":
             self.dry_switched.add(id)
-        if out in ("no_player_control", "no_restore_path", "mapping_failed"):
+        if out in ("no_player_control", "no_restore_path", "mapping_failed", "unconfirmed"):
             self._once(f"auto_switch_{out}", id, why=why, reason=res["detail"][:200])
         elif out == "switched":
             took = {k: res[k] for k in ("took_s",) if k in res}
             self._alert("auto_switch", id, why=why, outcome=out, **took)
+            if res.get("unconfirmed"):
+                self._alert("auto_switch_unconfirmed", id, why=why, unconfirmed=res["unconfirmed"])
             if id in self.flagged:
                 self.flagged.discard(id)
                 self._kv_set(self._open(), "flagged", sorted(self.flagged))
@@ -1613,7 +1616,8 @@ class Runner:
             return
 
         def run():
-            if self._auto_switch(id, why) != "switched" and otherwise:
+            # unconfirmed: the file was already restored and the player sent the switch
+            if self._auto_switch(id, why) not in ("switched", "unconfirmed") and otherwise:
                 otherwise()
         self._spawn(run)
 
@@ -1716,6 +1720,7 @@ class Runner:
         with self.mu:
             n = self.hash_fails[id] = self.hash_fails.get(id, 0) + 1
             if n >= HASH_RETRY_MAX:
+                self._once("substitute_hash_gave_up", id, failures=n)
                 return
             self.hash_retry_at[id] = self.clock() + min(RETRY_DELAY * 2 ** (n - 1), BACKOFF_MAX)
             self.hash_resumed.discard(id)
