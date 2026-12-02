@@ -95,7 +95,14 @@ func startFuse(t *testing.T, mod func(*Config)) *fuseEnv {
 		t.Fatal(err)
 	}
 	e.srv = srv
+	// Read the connection id while the mount answers; a hung one cannot be stat'ed.
+	connID, haveID := uint64(0), false
+	if id, err := mountConnID(cfg.Mount); err == nil {
+		connID, haveID = id, true
+	}
+	stopWatchdog := startFuseWatchdog(t, cfg.Mount, connID, haveID, watchdogDelay(t))
 	t.Cleanup(func() {
+		stopWatchdog()
 		var err error
 		for i := 0; i < 20; i++ {
 			if err = srv.Close(); err == nil {
@@ -104,6 +111,7 @@ func startFuse(t *testing.T, mod func(*Config)) *fuseEnv {
 			time.Sleep(250 * time.Millisecond)
 		}
 		t.Errorf("unmount: %v", err)
+		t.Logf("fallback: %s", abortAndDetach(cfg.Mount, connID, haveID))
 	})
 	e.path = filepath.Join(e.mnt, e.m.Name())
 	return e
