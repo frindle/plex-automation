@@ -1259,6 +1259,10 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     if not swapped:
         if not os.path.isfile(stub) or os.path.islink(stub):
             return Result(False, state, step, "stub is missing")
+        if apply and state == "promoting" and step >= 4 and not ours_symlink():
+            # the swap is recorded, yet L is gone or is not the stub's inode: it was
+            # replaced or deleted since; no retry can change that
+            return _promote_takeover(db, id, lib, stub, fpath, head_len, step)
         if not ours_symlink():
             return Result(False, state, step, "L is not the tierfs symlink for this id")
     reason = _no_exchange() if not swapped else ""
@@ -1381,12 +1385,17 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         step = 4
 
     # ---- step 5: drop the stub's extra link, the manifest, the chunk list and the fill file
-    ls = os.lstat(lib)
+    try:
+        ls = os.lstat(lib)
+    except FileNotFoundError:
+        if os.path.lexists(stub):  # L went away after the swap
+            return _promote_takeover(db, id, lib, stub, fpath, head_len, step)
+        raise
     if not stat_mod.S_ISREG(ls.st_mode):
         raise OpsError("L is not a regular file after the swap")
     if os.path.lexists(stub):
-        if not _same_inode(os.lstat(stub), ls):
-            raise OpsError("stub is not the same inode as L; refusing to unlink it")
+        if not _same_inode(os.lstat(stub), ls):  # L is another file now; the stub is not ours to unlink
+            return _promote_takeover(db, id, lib, stub, fpath, head_len, step)
         os.unlink(stub)
         _point("promote.stub_unlinked")
     _fsync_dir(os.path.dirname(stub) or ".")  # the unlink is durable before state=whole
@@ -1444,6 +1453,17 @@ def _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step):
     _rm(fpath)
     st.log_event(db, id, "promote_stub_rebuilt", {"part": bad})
     return None
+
+
+def _promote_takeover(db, id, lib, stub, fpath, head_len, step):
+    """L was replaced or deleted after the swap was recorded, before the stub was unlinked.
+    The row fails with the note the orphan cleanup looks for; the stub is left for it."""
+    reason = "L replaced"
+    st.log_event(db, id, "takeover_orphan",
+                 {"stub": stub, "lib": lib, "reason": f"{reason} after the swap, before the stub was unlinked"})
+    _mark_failed(fpath, head_len)
+    _fail(db, id, reason, orphan_stub=stub)
+    return Result(False, "failed", step, reason)
 
 
 def _stub_is_whole(stub, row) -> bool:

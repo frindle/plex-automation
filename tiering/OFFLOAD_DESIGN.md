@@ -301,7 +301,7 @@ The inputs are plain dicts shaped like Plex's JSON: `ratingKey`, `grandparentRat
 2. Hash the whole stub with SHA-256. If it does not match the manifest, stop: set `state=failed`, keep the symlink, and alert. Nothing is swapped.
 3. Restore the stub's mtime.
 4. Link the stub to `L.tierfs-tmp`, then `rename` it over `L`.
-5. Unlink the stub path, remove the manifest, the chunk list and the fill file, and set `state=whole`.
+5. Unlink the stub path, remove the manifest, the chunk list and the fill file, and set `state=whole`. If `L` is gone or no longer the stub's inode by then (an arr upgraded or deleted it after step 4 was recorded), the stub is not unlinked: the row becomes `failed` with `restore_note="L replaced"` and `takeover_orphan` is logged, so the orphan cleanup handles the stub.
 
 ### Restore path (`ops.restore_from_path`)
 
