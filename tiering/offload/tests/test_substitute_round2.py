@@ -11,7 +11,6 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
 import pytest  # noqa: E402
 import test_substitute as TS  # noqa: E402
-import test_substitute_swap as SW  # noqa: E402
 from test_substitute_swap import OLD, Crash, coherent, facts, keep_original, once  # noqa: E402
 
 
