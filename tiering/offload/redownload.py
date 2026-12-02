@@ -46,6 +46,8 @@ LOST_PREFIX = "lost:"
 NOTE_PENDING = "lost: re-download pending"
 NOTE_REQUESTED = "lost: re-download requested"
 NOTE_DONE = "lost: re-downloaded"
+BACKOFF_BASE = 600.0  # after an arr error the row is left alone this long, doubling each time
+BACKOFF_CAP = DAY
 
 
 def is_lost_note(note) -> bool:
@@ -79,7 +81,7 @@ class Arrs:
                 f = m.get("movieFile") if isinstance(m, dict) else None
                 if f and f.get("path") and self._local(f["path"]) == lib:
                     return {"kind": "radarr", "client": i, "file_id": f.get("id"),
-                            "ids": [m["id"]], "title": m.get("title"),
+                            "ids": [m["id"]], "title": m.get("title"), "imdb": m.get("imdbId"),
                             "unmonitored": [] if m.get("monitored") else [m["id"]]}
         for i, c in enumerate(self.sonarrs):
             for s in c.get("/api/v3/series") or []:
@@ -95,6 +97,8 @@ class Arrs:
                     return {"kind": "sonarr", "client": i,
                             "file_id": hit[0]["episodeFile"].get("id"),
                             "ids": [e["id"] for e in hit], "title": s.get("title"),
+                            "tvdb": s.get("tvdbId"),
+                            "episodes": [(e.get("seasonNumber"), e.get("episodeNumber")) for e in hit],
                             "unmonitored": [e["id"] for e in hit if not e.get("monitored")]}
         return None
 
@@ -108,7 +112,11 @@ class Arrs:
         out = {"paths": [], "has_file": False, "queued": False}
         if kind == "movie" and row.get("imdb_id"):
             for c in self.radarrs:
-                for m in c.get("/api/v3/movie", imdbId=str(row["imdb_id"])) or []:
+                # Radarr v3 ignores an imdbId filter on /movie (it filters by tmdbId only) and answers
+                # with the whole library: pick the movie by its own imdbId here.
+                for m in c.get("/api/v3/movie") or []:
+                    if str(m.get("imdbId") or "").lower() != str(row["imdb_id"]).lower():
+                        continue
                     f = m.get("movieFile") if isinstance(m, dict) else None
                     if f and f.get("path"):
                         out["paths"].append(self._local(f["path"]))
@@ -135,6 +143,23 @@ class Arrs:
             return out
         return None
 
+    @staticmethod
+    def identity_mismatch(item, row) -> str:
+        """Why the arr item found by path is not this row's title, or "". Only an id both sides
+        have is compared (an arr or a row without one says nothing): a movie by imdb id, an
+        episode by its series' tvdb id and its season and episode number."""
+        def differs(a, b):
+            return a not in (None, "") and b not in (None, "") and str(a).lower() != str(b).lower()
+        if item["kind"] == "radarr":
+            return "imdb id differs" if differs(item.get("imdb"), row.get("imdb_id")) else ""
+        if differs(item.get("tvdb"), row.get("tvdb_id")):
+            return "tvdb id differs"
+        sn, ep = row.get("season"), row.get("episode")
+        if sn is not None and ep is not None and item.get("episodes") \
+                and (int(sn), int(ep)) not in [(a, b) for a, b in item["episodes"]]:
+            return "season or episode differs"
+        return ""
+
     def _client(self, item):
         pool = self.radarrs if item["kind"] == "radarr" else self.sonarrs
         try:
@@ -148,6 +173,15 @@ class Arrs:
             raise ArrError("no file id")
         path = "/api/v3/moviefile/" if item["kind"] == "radarr" else "/api/v3/episodefile/"
         self._client(item).delete(f"{path}{int(item['file_id'])}")
+
+    def file_gone(self, item) -> bool:
+        """True only when the arr itself answers 404 for the file record (it is already gone)."""
+        path = "/api/v3/moviefile/" if item["kind"] == "radarr" else "/api/v3/episodefile/"
+        try:
+            self._client(item).get(f"{path}{int(item['file_id'])}")
+        except ArrError as e:
+            return "status 404" in str(e)
+        return False
 
     def ensure_monitored(self, item) -> list:
         """Set the items (only these) monitored; returns the ids that were changed."""
@@ -311,6 +345,7 @@ class Redownload:
             n = len(self.pending(db))
             self._save_pending(db, {})
             self.kv_set(db, "redownload_night", {})
+            self.kv_set(db, "redownload_backoff", {})
             return n
 
     # ---- acting
@@ -376,6 +411,8 @@ class Redownload:
             return "dropped"
         if self.busy(id):
             return "wait"
+        if now < float((self._backoff(db).get(id) or {}).get("next") or 0):
+            return "wait"  # an arr error: not again before its back-off ends
         if not self.l_ok(row):
             self.state.log_event(db, id, "redownload_skipped",
                                  {"reason": "L is not the tierfs symlink for this row"})
@@ -385,7 +422,7 @@ class Redownload:
         try:
             item = self.arrs.find(row.get("lib_path") or "")
         except ArrError as e:
-            return self._arr_failed(db, id, f"arr lookup: {e}")
+            return self._arr_failed(db, id, f"arr lookup: {e}", now)
         if item is None:
             self.state.log_event(db, id, "redownload_skipped", {"reason": "no arr item has it"})
             self._once(db, "redownload_failed", id, reason="no arr item holds this file")
@@ -397,6 +434,14 @@ class Redownload:
             self.state.log_event(db, id, "redownload_skipped",
                                  {"reason": "L changed during the lookup"})
             return "dropped"
+        bad = self.arrs.identity_mismatch(item, row)
+        if bad:  # the path matched but the arr's title is not the row's: delete nothing
+            n, delay = self._bump(db, id, now)  # the same back-off as an arr error: one event a window
+            self.state.log_event(db, id, "redownload_skipped",
+                                 {"reason": f"arr item mismatch: {bad}", "try": n, "retry_in_s": delay})
+            self._once(db, "redownload_failed", id, reason=f"arr item mismatch: {bad}")
+            log.error("redownload %s: the arr item at this path is another title (%s); nothing deleted", id, bad)
+            return "wait"
         if row["state"] != "failed":
             if not self.state.update_if(db, id, row["state"], state="failed",
                                         restore_note=NOTE_PENDING):
@@ -404,7 +449,23 @@ class Redownload:
         try:
             self._delete_file(db, id, row, item)
         except ArrError as e:
-            return self._arr_failed(db, id, f"arr delete: {e}")
+            # the file record already gone (a 404, or a 500 for a record the arr no longer has) is what
+            # the delete wanted: go on to the search
+            try:
+                gone = "status 404" in str(e) or self.arrs.file_gone(item)
+            except ArrError:
+                gone = False
+            if not gone:
+                return self._arr_failed(db, id, f"arr delete: {e}", now)
+            self.state.log_event(db, id, "redownload_file_already_gone", {"reason": str(e)})
+            # the arr's delete would have removed L; here nothing did, and a dead symlink at the path would make
+            # the import land beside it or fail on the name. The row is lost anyway: L is not put back.
+            if self.detach_l is not None:
+                try:
+                    self.detach_l(row)
+                except OSError as oe:
+                    log.error("redownload %s: could not detach L: %s", id, oe)
+        self._backoff_clear(db, id)
         ent = {**item, "searches": 0, "last_search": None, "requested_ts": now,
                "stalled": False}
         tracked = self._tracked(db)
@@ -444,9 +505,28 @@ class Redownload:
                 log.error("redownload %s: could not put L back: %s", id, e)
             raise
 
-    def _arr_failed(self, db, id, reason) -> str:
-        log.error("redownload %s: %s", id, reason)
-        self.state.log_event(db, id, "redownload_error", {"reason": reason})
+    def _backoff(self, db) -> dict:
+        return dict(self.kv_get(db, "redownload_backoff", {}) or {})
+
+    def _backoff_clear(self, db, id) -> None:
+        b = self._backoff(db)
+        if b.pop(id, None) is not None:
+            self.kv_set(db, "redownload_backoff", b)
+
+    def _bump(self, db, id, now) -> tuple:
+        """Record one more failed try for the row: it is left alone for 10 min, doubling to a day."""
+        b = self._backoff(db)
+        n = int((b.get(id) or {}).get("n") or 0) + 1
+        delay = min(BACKOFF_BASE * 2 ** (n - 1), BACKOFF_CAP)
+        b[id] = {"n": n, "next": now + delay}
+        self.kv_set(db, "redownload_backoff", b)
+        return n, delay
+
+    def _arr_failed(self, db, id, reason, now=None) -> str:
+        now = self.clock() if now is None else now
+        n, delay = self._bump(db, id, now)
+        log.error("redownload %s: %s (try %d, next in %d min)", id, reason, n, delay // 60)
+        self.state.log_event(db, id, "redownload_error", {"reason": reason, "try": n, "retry_in_s": delay})
         self._once(db, "redownload_failed", id, reason=reason)
         return "wait"
 

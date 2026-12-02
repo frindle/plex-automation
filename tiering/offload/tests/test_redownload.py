@@ -358,3 +358,137 @@ def test_failed_retry_puts_l_back(radarr):
     w = W(arrs_for(radarr), detach_l=lambda row: lambda: state.__setitem__("restored", 1))
     w.process(LOST_A)
     assert state["restored"] == 1 and "redownload_error" in w.kinds()
+
+
+def test_arr_error_backs_off_exponentially_to_a_cap_and_alerts_once(radarr):
+    """Live 12-01: a recycle-bin 500 on the file delete was retried every runner pass (150 errors in 27 h)."""
+    radarr.delete_fails_if = lambda: True
+    w = W(arrs_for(radarr))
+    w.process(LOST_A)
+    assert w.kinds().count("redownload_error") == 1
+    for minute in (1, 5, 9):  # inside the first 10-minute back-off: no call at all
+        w.rd.retry_pending(None, NOW + minute * 60)
+    assert w.kinds().count("redownload_error") == 1
+    assert [r for r in radarr.requests if r[0] == "DELETE-500"] == [("DELETE-500", "/api/v3/moviefile/10", None)]
+    t = NOW + rd.BACKOFF_BASE + 1
+    w.kv["redownload_guard_day"] = w.rd._day(t)
+    w.rd.retry_pending(None, t)
+    assert w.kinds().count("redownload_error") == 2
+    assert w.kv["redownload_backoff"]["a"]["n"] == 2
+    assert w.kv["redownload_backoff"]["a"]["next"] == t + 2 * rd.BACKOFF_BASE
+    for _ in range(12):  # the delay stops doubling at the cap
+        t = w.kv["redownload_backoff"]["a"]["next"] + 1
+        w.kv["redownload_guard_day"] = w.rd._day(t)
+        w.rd.retry_pending(None, t)
+    b = w.kv["redownload_backoff"]["a"]
+    assert b["next"] - t == rd.BACKOFF_CAP
+    assert [a for a in w.alerts if a[0] == "redownload_failed"] == [("redownload_failed", "a")]
+
+
+def test_file_record_already_gone_goes_on_to_the_search(radarr):
+    """The delete answers 500 but the arr no longer has the file record: that is the goal, so monitor and search."""
+    radarr.delete_fails_if = lambda: True
+    radarr.movies[0]["movieFile"]["id"] = 10
+    radarr.deleted.append("/api/v3/moviefile/10")  # the record is gone (the fake's GET then answers 404)
+    w = W(arrs_for(radarr))
+    w.process(LOST_A)
+    assert radarr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
+    assert "redownload_file_already_gone" in w.kinds() and "redownload_error" not in w.kinds()
+    assert w.state.rows["a"]["restore_note"].startswith("lost: re-download requested")
+
+
+def test_a_500_on_a_file_the_arr_still_has_stays_an_error(radarr):
+    radarr.delete_fails_if = lambda: True
+    w = W(arrs_for(radarr))
+    w.process(LOST_A)
+    assert radarr.commands == [] and "redownload_error" in w.kinds()
+
+
+def test_locate_picks_the_movie_by_its_own_imdb_id_not_the_whole_library():
+    """Radarr v3 ignores an imdbId filter on /movie and answers with every movie (the fake does too)."""
+    a = FakeArr(movies=[{**movie(1, 10, "/share/A/a.mkv"), "imdbId": "tt1"},
+                        {**movie(2, 20, "/share/B/b.mkv"), "imdbId": "tt2", "hasFile": False,
+                         "movieFile": None},
+                        {**movie(3, 30, "/share/C/c.mkv"), "imdbId": "tt3"}])
+    try:
+        arrs = arrs_for(a)
+        out = arrs.locate({"kind": "movie", "imdb_id": "tt2"})
+        hit = arrs.locate({"kind": "movie", "imdb_id": "TT3"})
+    finally:
+        a.close()
+    assert out == {"paths": [], "has_file": False, "queued": False}
+    assert hit["paths"] == ["/share/C/c.mkv"] and hit["has_file"] is True
+
+
+def test_arr_item_of_another_title_at_the_path_is_not_deleted():
+    """Insurance on the destructive call: the path matches but the movie's imdb id is not the row's."""
+    a = FakeArr(movies=[{**movie(), "imdbId": "tt9"}])
+    try:
+        w = W(arrs_for(a))
+        w.state.rows["a"]["imdb_id"] = "tt1"
+        w.process(LOST_A)
+        assert a.deleted == [] and a.commands == []
+        assert "redownload_skipped" in w.kinds() and ("redownload_failed", "a") in w.alerts
+        assert w.state.rows["a"]["state"] == "offloaded"
+    finally:
+        a.close()
+
+
+def test_matching_imdb_id_deletes_as_before():
+    a = FakeArr(movies=[{**movie(), "imdbId": "TT1"}])
+    try:
+        w = W(arrs_for(a))
+        w.state.rows["a"]["imdb_id"] = "tt1"
+        w.process(LOST_A)
+        assert a.deleted == ["/api/v3/moviefile/10"]
+    finally:
+        a.close()
+
+
+def test_episode_of_another_season_is_not_deleted():
+    item = {"kind": "sonarr", "tvdb": 5, "episodes": [(1, 2)]}
+    assert rd.Arrs.identity_mismatch(item, {"tvdb_id": 5, "season": 1, "episode": 2}) == ""
+    assert rd.Arrs.identity_mismatch(item, {"tvdb_id": 6, "season": 1, "episode": 2}) == "tvdb id differs"
+    assert rd.Arrs.identity_mismatch(item, {"tvdb_id": 5, "season": 1, "episode": 3}) == "season or episode differs"
+
+
+def test_identity_mismatch_is_logged_once_per_back_off_window():
+    a = FakeArr(movies=[{**movie(), "imdbId": "tt9"}])
+    try:
+        w = W(arrs_for(a))
+        w.state.rows["a"]["imdb_id"] = "tt1"
+        w.process(LOST_A)
+        looked = len(a.requests)
+        for minute in (1, 3, 8):  # three more passes inside the first 10 minutes
+            w.rd.retry_pending(None, NOW + minute * 60)
+        assert w.kinds().count("redownload_skipped") == 1
+        assert len(a.requests) == looked  # and not one more arr call
+        assert w.kinds().count("redownload_error") == 0
+        assert w.kv["redownload_backoff"]["a"]["n"] == 1
+    finally:
+        a.close()
+
+
+def test_file_record_already_gone_detaches_l_without_restoring_it(radarr):
+    """The failed first delete detaches L and the failed retry puts it back; on the gone path L is detached
+    once more and is not put back, so the import does not meet a dead symlink."""
+    radarr.delete_fails_if = lambda: True
+    radarr.deleted.append("/api/v3/moviefile/10")
+    order = []
+
+    def detach(row):
+        order.append("detach")
+        return lambda: order.append("restore")
+
+    w = W(arrs_for(radarr), detach_l=detach)
+    w.process(LOST_A)
+    assert radarr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
+    assert order == ["detach", "restore", "detach"]
+    assert "redownload_file_already_gone" in w.kinds()
+
+
+def test_reset_also_clears_the_back_off():
+    w = W(None)
+    w.kv["redownload_backoff"] = {"a": {"n": 3, "next": NOW + 99}}
+    w.rd.reset(None)
+    assert w.kv["redownload_backoff"] == {}
