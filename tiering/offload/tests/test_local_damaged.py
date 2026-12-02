@@ -120,3 +120,35 @@ def test_runner_alerts_once_and_leaves_a_damaged_l_alone_until_it_changes(tmp_pa
         assert len(calls) == 2
     finally:
         rig.close()
+
+
+def test_runner_does_not_search_again_every_night_for_a_row_with_no_exact_nzb(tmp_path, monkeypatch):
+    """Seen live: a row the indexers had no exact NZB for failed qualify with no_exact_nzb. It
+    kept no record, so every night's demote searched for it again."""
+    rig = Rig(tmp_path, monkeypatch)
+    try:
+        row = {"id": "f" * 16, "state": "whole", "lib_path": str(tmp_path / "g.mkv"),
+               "release_name": "X", "size": 5, "sha256": "x"}
+        with open(row["lib_path"], "wb") as fh:
+            fh.write(b"12345")
+        st.upsert(rig.db, row)
+        calls = []
+
+        class Q:
+            ok, reasons, fields = False, ["no_exact_nzb"], {}
+            steps = {"nzb": {"ok": False}}
+        rig.deps.qualify = lambda r: (calls.append(r["id"]), Q)[1]
+        rig.runner.disk[row["id"]] = row["lib_path"]
+        rig.runner.durations[row["id"]] = 2 * 3600 * 1000
+        day = 86400.0
+
+        rig.runner._demote_one(rig.db, row["id"], rig.clock())
+        rig.runner._demote_one(rig.db, row["id"], rig.clock() + day)  # the next night
+        assert len(calls) == 1
+        assert rig.runner._kv_get(rig.db, "nzb_miss", {})[row["id"]]
+        assert [e["kind"] for e in st.events(rig.db, row["id"])].count("qualify_failed") == 1
+
+        rig.runner._demote_one(rig.db, row["id"], rig.clock() + 8 * day)  # a week on: asked again
+        assert len(calls) == 2
+    finally:
+        rig.close()

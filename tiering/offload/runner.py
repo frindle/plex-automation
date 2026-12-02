@@ -59,6 +59,7 @@ RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
 UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote permanently short": "remote permanently short on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
+NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 ORPHAN_NOTES = ("L replaced", RESTORED_NOTE)  # failed rows whose stub the orphan cleanup may remove
 GONE_NOTE = "L gone: removed by the arr or the user"  # kept apart from ORPHAN_NOTES: its stub is not removed
@@ -688,6 +689,7 @@ class Runner:
         self.worker_deaths = 0
         self.promote_started: dict = {}  # id -> start time of a running promote
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
+        self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.damaged: dict = {}  # id -> [size, mtime_ns] of an L qualify found damaged (kept in kv)
         self.ops_seq = 0  # last events row read for alerts
         self.flag_seq = 0  # last events row read for weekly flags
@@ -916,6 +918,7 @@ class Runner:
             self.want_last = {**{str(k): float(v) for k, v in saved.items()}, **self.want_last}
         self.flagged = set(self._kv_get(db, "flagged", []))
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
+        self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
 
     def _demote_block(self, now, promotes_planned: bool = False) -> str:
         """Why demotes may not run right now, or "" when they may. promotes_planned:
@@ -2817,6 +2820,13 @@ class Runner:
             if g != "free":
                 log.info("demote %s skipped: glacier gate says %s", id, g)
                 return
+            miss = self.nzb_miss.get(str(id))
+            if miss is not None and now < miss + NZB_MISS_DAYS * DAY:
+                # a complete search found no exact NZB: searching again every night spends the
+                # indexers' searches for the same answer
+                log.info("demote %s skipped: no exact NZB found %.1f days ago, searched again after %d days",
+                         id, (now - miss) / DAY, NZB_MISS_DAYS)
+                return
             used = self.reads.used()  # a peek: qualify takes its own count at its whole-file read
             if used is not None and used >= cfg.max_bg_reads:
                 log.info("demote %s not tonight: whole-file read cap reached (%d in 20 h)", id, used)
@@ -2846,6 +2856,10 @@ class Runner:
                        if isinstance(v, dict) and not v.get("ok", True)}
                 st.log_event(db, id, "qualify_failed", {"reasons": list(q.reasons), **(
                     {"steps": bad} if bad else {})})
+                if list(q.reasons) == ["no_exact_nzb"]:
+                    with self.mu:
+                        self.nzb_miss[str(id)] = now
+                    self._kv_set(db, "nzb_miss", self.nzb_miss)
                 if "local_damaged" in q.reasons:
                     # L itself has a zeroed hole the upload does not: the library copy plays
                     # wrong there. One alert; the row waits until L changes (a re-download).
