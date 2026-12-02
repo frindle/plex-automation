@@ -19,6 +19,12 @@ class Crash(BaseException):
     """The process dies here: not an Exception, so no handler in the code under test sees it."""
 
 
+def keep_original(w):
+    """An offloaded row has a manifest beside its stub; the world's old row gets one."""
+    from offload import ops
+    ops.write_manifest(str(w.tmp / "man"), {"v": 1, "id": OLD, "stub_path": w.row["stub_path"]})
+
+
 def once(monkeypatch, obj, name):
     real = getattr(obj, name)
     hit = []
@@ -99,6 +105,7 @@ def test_a_failed_link_puts_the_rows_back(tmp_path, monkeypatch):
 
 def test_undo_restores_the_original_and_is_resumable(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch)
+    keep_original(w)
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
     nid = TS.new_row(w)["id"]
     once(monkeypatch, w.sub, "_swap_link")
@@ -116,6 +123,9 @@ def test_undo_restores_the_original_and_is_resumable(tmp_path, monkeypatch):
 def test_undo_by_command(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch)
     h = RP.hand(tmp_path, monkeypatch, w)
+    keep_original(w)
+    from offload import wiring
+    monkeypatch.setattr(wiring, "substitute_deps", lambda cfg, env=None, short_lived=False: w.deps)
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
     nid = TS.new_row(w)["id"]
     h.deps.state = w.st
@@ -150,6 +160,7 @@ def test_failed_hash_verification_keeps_the_original_held(tmp_path, monkeypatch)
     bad = bytearray(TS.DATA)
     bad[30 * TS.MIB:30 * TS.MIB + 200 * TS.KIB] = b"\0" * (200 * TS.KIB)
     w = TS.world(tmp_path, monkeypatch, data=bytes(bad))
+    keep_original(w)
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
     w.bg[0]()
     assert w.sub.original_held(w.db, OLD) is True
@@ -196,19 +207,18 @@ def test_same_cut_demands_every_audio_language_we_have(tmp_path, monkeypatch):
 
 
 def test_a_pick_with_fewer_subtitles_is_dropped_before_any_change(tmp_path, monkeypatch):
-    w = TS.world(tmp_path, monkeypatch)
-    w.deps.probe = lambda data: facts(subs=[]) if len(data) else facts()
+    w = TS.world(tmp_path, monkeypatch, found=None)  # only the planned alternative exists
+    stub = str(tmp_path / "stubs" / f"{OLD}.mkv")
+    row = {**w.row, "head_len": 1}
     calls = []
 
     def probe(data):
         calls.append(1)
         return facts() if len(calls) == 1 else facts(subs=[])  # ours, then the pick's
     w.deps.probe = probe
-    w.deps.read_nzb = w.deps.read_nzb
-    open(str(tmp_path / "stubs" / OLD) + ".mkv", "wb").write(b"x")
-    r = w.sub.substitute_release(w.db, {**w.row, "stub_path": str(tmp_path / "stubs" / f"{OLD}.mkv"),
-                                        "head_len": 1}, w.deps)
+    r = w.sub.substitute_release(w.db, row, w.deps)
     assert not r.ok
+    assert stub and len(calls) == 2
     coherent(w, "old")
 
 
