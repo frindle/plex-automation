@@ -473,7 +473,8 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
            "new_lib": new_lib, "share": share, "new_share": new_share,
            "old_name": os.path.basename(old_stub), "target": target, "stub": stub, "ext": ext,
            "remote": remote, "name": name, "size": size, "source": pick["source"],
-           "nzb_path": nzb_path, "old_state": state, "old_note": row.get("restore_note"),
+           "nzb_path": nzb_path, "old_nzb": row.get("nzb_path"),
+           "old_nzb2": row.get("nzb_path2"), "old_state": state, "old_note": row.get("restore_note"),
            "dead": os.path.join(os.path.dirname(share), dead), "ts": d.clock(),
            "watch": _watch_snapshot(d, row)}
     # the journal comes first: a crash from here on is rolled back or forward by recover_swaps
@@ -641,7 +642,9 @@ def _complete(db, rec, d: Deps) -> str | None:
     forget_import(db, rec["remote"])
     if not any(e["kind"] == "restore_done" and e["detail"].get("substitute") == nid
                for e in st.events(db, id)):
-        st.log_event(db, id, "release_dead", {"replaced_by": nid, "source": rec["source"]})
+        st.log_event(db, id, "release_dead", {"nzb_path": rec.get("old_nzb"),
+                                              "nzb_path2": rec.get("old_nzb2"),
+                                              "replaced_by": nid, "source": rec["source"]})
         st.log_event(db, id, "restore_done", {"name": rec["name"], "size": rec["size"],
                                               "substitute": nid})
         st.log_event(db, nid, "substituted", {"replaces": id, "source": rec["source"],
