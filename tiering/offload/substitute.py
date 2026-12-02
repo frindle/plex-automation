@@ -107,6 +107,7 @@ class Deps:
     probe_len: int = PROBE_LEN
     runtime_tol_s: float = RUNTIME_TOL_S
     runtime_tol_frac: float = RUNTIME_TOL_FRAC
+    reads: object = None  # bgreads.ReadCounter: the hash build's whole-file read takes one first
 
 
 def _fail(reason, **kw):
@@ -630,6 +631,8 @@ def _hash_build(db, nid, d, stop):
         return False
     if row["state"] != "offloaded":
         return None  # a retired row is never read again: its whole file would be fetched for nothing
+    if d.reads is not None and not d.reads.take():
+        return None  # the rolling cap on background whole-file reads: asked again later
     remote, size = row["remote_path"], int(row["size"])
     head, tail, cs = int(row["head_len"]), int(row["tail_len"]), ops.CHUNK_SIZE
     mid_end = size - tail

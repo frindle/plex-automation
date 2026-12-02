@@ -89,6 +89,7 @@ class QualifyResult:
     reasons: list[str] = field(default_factory=list)
     fields: dict = field(default_factory=dict)  # files columns only
     steps: dict = field(default_factory=dict)   # per-step detail, for logs
+    read_bytes: int = 0  # whole-file remote read this qualify started (the file's size), whatever the verdict
 
 
 def resolution_floor(src_res: int) -> int:
@@ -751,14 +752,15 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
 
 
 def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_secondary,
-            archive_dir: str, clock=time.time) -> QualifyResult:
+            archive_dir: str, clock=time.time, reads=None) -> QualifyResult:
     """Run the five steps. Every call records an attempt for the row (so ``oldest_first``
-    rotates it), whichever way it ends."""
+    rotates it), whichever way it ends. ``reads`` (a ``bgreads.ReadCounter``): step 3's
+    whole-file read takes one from it first and is not started when it is empty."""
     noted: list = []
     try:
         return _qualify(row, noted, reader=reader, importer=importer, indexers=indexers,
                         stat_primary=stat_primary, stat_secondary=stat_secondary,
-                        archive_dir=archive_dir, clock=clock)
+                        archive_dir=archive_dir, clock=clock, reads=reads)
     finally:
         if not noted:
             fn = getattr(indexers, "note_attempt", None)
@@ -767,11 +769,12 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
 
 
 def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary,
-             stat_secondary, archive_dir: str, clock=time.time) -> QualifyResult:
+             stat_secondary, archive_dir: str, clock=time.time, reads=None) -> QualifyResult:
     fields: dict = {}
     steps: dict = {}
     name = release_name_of(row)
     memo: list = []
+    read = [0]  # bytes of the whole-file read step 3 started
 
     def searched():
         """The one search of this qualify, shared by the exact-NZB and restore steps."""
@@ -787,7 +790,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
 
     def fail(step: str, reason: str, **info) -> QualifyResult:
         steps[step] = {"ok": False, **info}
-        return QualifyResult(False, [reason], fields, steps)
+        return QualifyResult(False, [reason], fields, steps, read[0])
 
     try:
         local_size = os.path.getsize(str(row.get("lib_path") or ""))
@@ -902,10 +905,24 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     steps["import"] = {"ok": True}
     fields["remote_path"] = remote_path
 
+    # 2b. the whole-file read below costs a night's byte budget: first make sure the
+    # indexers can answer step 5. With a stored NZB step 1 searched nothing, so the first
+    # search of this qualify would come after the read. It is memoized: step 5 reuses it.
+    try:
+        searched()
+    except IndexersUnavailable:
+        return fail("restore", "restore_check_unsure", why="indexers unavailable")
+    except NewznabError:
+        return fail("restore", "restore_check_unsure", why="indexers failed")
+    except _ERRORS as e:
+        return fail("restore", "restore_check_failed", error=type(e).__name__)
+
     # 3. the local file and the remote copy, both read in full now
     lib_path = row.get("lib_path")
     if not lib_path:
         return fail("hash", "no_lib_path")
+    if reads is not None and not reads.take():  # the rolling cap on background whole-file reads
+        return fail("hash", "hash_unsure", kind="read_budget")
     try:
         local = sha256_file(str(lib_path))
     except OSError as e:
@@ -915,6 +932,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     cfg = next((getattr(c, "cfg", None) for c in (stat_primary, stat_secondary)
                 if isinstance(getattr(c, "cfg", None), ProviderCfg)), None)
     usenet = UsenetFile(nzb_bytes, cfg, local_size_of(lib_path)) if cfg and nzb_bytes else None
+    read[0] = max(0, local_size or 0)
     try:
         cmp = compare_remote(reader, remote_path, str(lib_path),
                              usenet=usenet.read if usenet else None)
@@ -1039,7 +1057,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         if tpath and tpath != nzb_path:
             fields["twin_nzb_path"], fields["twin_remote_path"] = tpath, twin["remote_path"]
     steps["twin"] = {"ok": True, "found": bool(fields["twin_remote_path"])}
-    return QualifyResult(True, [], fields, steps)
+    return QualifyResult(True, [], fields, steps, read[0])
 
 
 def oldest_first(rows, indexers) -> list:

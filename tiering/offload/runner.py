@@ -35,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import hotset, paths, plex_watch
+from . import bgreads, hotset, paths, plex_watch
 
 log = logging.getLogger("tiering.runner")
 
@@ -179,9 +179,11 @@ def _norm_only(p: str) -> str:
 def parse_only_paths(spec) -> frozenset:
     """TIERING_ONLY_PATHS: library paths (as stored, share paths) that may be offloaded.
     Comma or newline separated; `@file` names a file with one path per line. `#` lines
-    and blanks are ignored. Empty means no allowlist. Errors never name a path."""
+    and blanks are ignored. `all` means no allowlist. A blank value also parses to the empty
+    set, but Config.only_unset marks it and the runner then refuses to demote. Errors never
+    name a path."""
     spec = (spec or "").strip()
-    if not spec:
+    if not spec or spec.lower() == "all":
         return frozenset()
     if spec.startswith("@"):
         try:
@@ -224,7 +226,9 @@ class Config:
     head_min_s: float = HEAD_MIN_S
     min_play_s: float = MIN_PLAY_S
     only_paths: frozenset = frozenset()  # empty: no allowlist; else only these may be demoted
+    only_unset: bool = False  # TIERING_ONLY_PATHS blank or missing: demotes refused (`all` lifts the limit)
     only_spec: str = ""  # "@file" form of TIERING_ONLY_PATHS: re-read at the start of each pass
+    max_bg_reads: int = bgreads.DEFAULT_MAX  # TIERING_MAX_BG_READS: whole-file remote reads per rolling 20 h
     orphan_grace_days: float = 7.0  # 0 turns the orphan stub cleanup off
     auto_restore: bool = False  # TIERING_AUTO_RESTORE: restore from the restore path when the exact copy is bad
     check_every_h: float = CHECK_EVERY_H
@@ -294,8 +298,10 @@ class Config:
             head_min_s=max(0.0, float(e.get("TIERING_HEAD_MIN_S") or HEAD_MIN_S)),
             min_play_s=max(0.0, float(e.get("TIERING_MIN_PLAY_S") or MIN_PLAY_S)),
             only_paths=parse_only_paths(e.get("TIERING_ONLY_PATHS")),
+            only_unset=not (e.get("TIERING_ONLY_PATHS") or "").strip(),
             only_spec=(e.get("TIERING_ONLY_PATHS") or "").strip()
             if (e.get("TIERING_ONLY_PATHS") or "").strip().startswith("@") else "",
+            max_bg_reads=bgreads.max_from_env(e),
             orphan_grace_days=max(0.0, float(
                 7.0 if e.get("TIERING_ORPHAN_GRACE_DAYS") in (None, "")
                 else e["TIERING_ORPHAN_GRACE_DAYS"])),
@@ -451,8 +457,11 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     from . import state as st
 
     reader = altmount.WebDavReader()
+    reads = bgreads.ReadCounter(cfg.db, cfg.max_bg_reads)
 
     def promote(db, row, apply, want=None, urgent=None, pause=None):
+        if apply:
+            reads.note()  # a whole-file read for a viewer: counted, never refused
         kw = {k: v for k, v in (("want", want), ("urgent", urgent), ("pause", pause))
               if v is not None and _takes(ops.promote, k)}
         return ops.promote(db, row["id"], reader, apply=apply, manifest_dir=cfg.manifests,
@@ -494,6 +503,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         # neither AltMount's API key nor the arr and Plex settings
         from . import notify as notify_mod
         importer = altmount.ImportClient(reader=reader)
+        if apply:
+            reads.note()  # the restore reads the whole file twice for its hash: counted, never refused
         return ops.restore_from_path(db, row["id"], importer, reader, apply=apply,
                                      path_map=cfg.path_map, keep_name=keep_name,
                                      notify=notify_mod.notify_from_env(),
@@ -616,6 +627,7 @@ class Runner:
     def __init__(self, cfg: Config, deps: Deps, clock=time.time, sleep=time.sleep):
         self.cfg, self.deps, self.clock, self.sleep = cfg, deps, clock, sleep
         self.state = deps.state
+        self.reads = bgreads.ReadCounter(cfg.db, cfg.max_bg_reads, clock=clock)
         self.stop = threading.Event()
         self.mu = threading.Lock()
         self.promote_todo: deque = deque()
@@ -711,6 +723,13 @@ class Runner:
         or that holds no paths, blocks every demote this pass (never opens them up). The log
         holds the count only, never a path."""
         self.only_blocked = False
+        if self.cfg.only_unset:  # fail closed: a lost .env line must not mean "all files"
+            self.only_blocked = True
+            if not getattr(self, "_only_unset_logged", False):  # once per process, not every pass
+                self._only_unset_logged = True
+                log.error("TIERING_ONLY_PATHS is empty or unset; demotes are refused "
+                          "(set paths, @file, or `all`)")
+            return
         if not self.cfg.only_spec and not self.cfg.only_paths:
             return
         try:
@@ -881,6 +900,8 @@ class Runner:
         n = self._tonight(now)
         if n["failed"]:
             return "a demote or promote failed tonight" + (f" ({n['why']})" if n.get("why") else "")
+        if now < n.get("indexers_hold", 0.0):
+            return "the indexers could not answer a qualify"
         if not self.history_ok:
             return "the Plex play history looks wiped or truncated"
         if promotes_planned or self.promote_todo or self.promote_running:
@@ -945,7 +966,8 @@ class Runner:
             if summary.get("finished") is False:
                 log.warning("nightly check stopped at its time budget; %d rows go first tomorrow",
                             len(summary.get("unreached") or []))
-            log.info("nightly check done")
+            log.info("nightly check done; whole-file remote reads in the last %d h: %s of %d",
+                     int(bgreads.WINDOW_S // 3600), self.reads.used(), self.cfg.max_bg_reads)
         except Exception as e:
             self._alert("weekly_failed", "-", reason=f"{type(e).__name__}: {e}")
             self.weekly_retry_at = self.clock() + WEEKLY_RETRY  # demotes stay blocked meanwhile
@@ -1699,7 +1721,9 @@ class Runner:
                 try:
                     out = self.deps.hash_resume(self._open(), id)
                     if out is None:
-                        # another process is building it (a by-hand switch): look again later
+                        # another process is building it (a by-hand switch), or the whole-file
+                        # read counter is empty: look again later, not at every pass
+                        self.hash_retry_at[id] = self.clock() + UNSURE_RETRY
                         self.hash_resumed.discard(id)
                     elif out is True:
                         self.hash_fails.pop(id, None)
@@ -2306,6 +2330,7 @@ class Runner:
                        "demotes_planned": len(todo), "demote_blocked": block,
                        "plex_complete": complete, "night_bytes": (n or {}).get("bytes", 0),
                        "slot_timeouts": self.slot_timeouts,
+                       "whole_reads_20h": self.reads.used(),
                        "paths_skipped": len(self.skipped_paths)}
         if complete:
             self.last_ok = now
@@ -2540,6 +2565,15 @@ class Runner:
         reasons = list(q.reasons)
         if n is None:
             return
+        rwhy = str((steps.get("restore") or {}).get("why") or "")
+        if reasons == ["restore_check_unsure"] and rwhy.startswith("indexers"):
+            # the indexers could not answer after the NZB was found: no retry (the row stays
+            # tried), but no other candidate is started for a while either
+            with self.mu:
+                n["indexers_hold"] = now + UNSURE_RETRY
+                self._save_night()
+            log.info("demotes paused %d min: the indexers could not answer (%s)", UNSURE_RETRY // 60, rwhy)
+            return
         if reasons == ["nzb_unsure"] and (steps.get("nzb") or {}).get("why") != "grab_failed":
             who, why = "indexers", (steps.get("nzb") or {}).get("why") or "partial search"
         elif reasons == ["import_unsure"]:
@@ -2550,6 +2584,10 @@ class Runner:
             start, tries, _ = self.unsure_retry.get(id, (n["start"], 0, 0.0))
             tries = (tries if start == n["start"] else 0) + 1
             last = tries >= UNSURE_TRIES
+            if who == "indexers":  # the other candidates would meet the same indexers: wait
+                # out the retry delay, and after the last try tonight, the rest of the night
+                n["indexers_hold"] = n["start"] + 86400.0 if last else now + UNSURE_RETRY
+                self._save_night()
             if last:
                 self.unsure_retry[id] = (n["start"], tries, 0.0)
             else:
@@ -2587,6 +2625,7 @@ class Runner:
             log.info("demote %s skipped: would pass the night's cap", id)
             return
         head_frac = None
+        read = 0  # bytes qualify already read and counted against the night's cap
         if not resume:
             head_frac, why = self._head_frac(row)
             if head_frac is None:
@@ -2613,10 +2652,19 @@ class Runner:
             if g != "free":
                 log.info("demote %s skipped: glacier gate says %s", id, g)
                 return
+            used = self.reads.used()  # a peek: qualify takes its own count at its whole-file read
+            if used is not None and used >= cfg.max_bg_reads:
+                log.info("demote %s not tonight: whole-file read cap reached (%d in 20 h)", id, used)
+                return
             # qualify reads the file, so it gets the disk path; the DB row keeps the share path
             with self.mu:
                 self.own_read.add(id)
             q = self.deps.qualify({**row, "lib_path": disk})
+            read = int(getattr(q, "read_bytes", 0) or 0)
+            if read:  # a whole-file read counts against the night's cap, whatever the verdict
+                with self.mu:
+                    n["bytes"] += read
+                    self._save_night()
             if not q.ok and any(str(r).endswith("_unsure") for r in q.reasons):
                 # a partial search or a spent budget: not tonight, and nothing is recorded
                 log.info("demote %s not tonight: %s", id, ",".join(q.reasons))
@@ -2687,7 +2735,7 @@ class Runner:
         self._after(db, id, "demote", res)
         if res.ok:
             with self.mu:
-                n["bytes"] += size
+                n["bytes"] += max(0, size - read)  # the part qualify's read did not count yet
                 self._save_night()
 
     # ---- liveness

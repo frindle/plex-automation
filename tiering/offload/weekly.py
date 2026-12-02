@@ -140,12 +140,14 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                sample_frac: float = 0.05, now: float | None = None,
                alert=None, on_promote=None, attempts_path: str | None = None,
                budget_s: float | None = None, clock=time.time, summary: dict | None = None,
-               lost_hook=None) -> list[dict]:
+               lost_hook=None, reads=None) -> list[dict]:
     """The nightly check. ``budget_s``: stop starting rows once this many seconds have
     passed (rows are taken oldest check first, so the rows not reached go first the next
     night). ``summary`` (a dict) is filled with ``finished``, ``unreached`` (ids),
     ``provider_trouble`` and ``lost`` (rows whose exact file cannot be rebuilt).
-    ``lost_hook(lost, info)`` is called once, before the report is written."""
+    ``lost_hook(lost, info)`` is called once, before the report is written. ``reads`` (a
+    ``bgreads.ReadCounter``): each whole-file read of the monthly sample takes one first; a
+    row it cannot be taken for is left for the next rotation."""
     if state is None:
         from . import state as _state
         state = _state
@@ -387,7 +389,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 continue
 
         # monthly full read
-        if rid in picked:
+        if rid in picked and reads is not None and not reads.take():
+            r["unchecked"].append("bg_read_budget")  # the rolling cap on whole-file reads
+        elif rid in picked:
             att["read_ts"] = now  # recorded before the read: a failure still moves the rotation on
             _save_attempts(attempts_path, attempts)
             try:
@@ -406,6 +410,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     r["unchecked"].append("no_sha256")
                 elif got == row["sha256"]:
                     write(r, last_ok_ts=now)
+                elif reads is not None and not reads.take():
+                    # no second read to tell a fluke from a bad copy: not proof, next rotation
+                    r["unchecked"].append("bg_read_budget")
                 elif (again := _read_again(reader, row["remote_path"])) == row["sha256"]:
                     # AltMount zero-fills a segment it could not fetch in time and still
                     # answers: one wrong read is a fluke until a second read agrees with it
