@@ -110,6 +110,10 @@ services:
       ALTMOUNT_CATEGORY: "${ALTMOUNT_CATEGORY:-}"
       # JSON list: [{"name": "...", "url": "...", "apikey": "..."}]
       NEWZNAB_INDEXERS: "${NEWZNAB_INDEXERS:-}"
+      # Per-indexer caps in any rolling 24 h; the defaults are the product's own. Raise them in .env to match the account.
+      NEWZNAB_GRAB_BUDGET: "${NEWZNAB_GRAB_BUDGET:-10}"
+      NEWZNAB_SEARCH_BUDGET: "${NEWZNAB_SEARCH_BUDGET:-30}"
+      NEWZNAB_MIN_INTERVAL_S: "${NEWZNAB_MIN_INTERVAL_S:-2}"
       NNTP_PRIMARY_HOST: "${NNTP_PRIMARY_HOST:-}"
       NNTP_PRIMARY_PORT: "${NNTP_PRIMARY_PORT:-563}"
       NNTP_PRIMARY_USER: "${NNTP_PRIMARY_USER:-}"
