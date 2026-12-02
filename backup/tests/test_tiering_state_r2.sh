@@ -6,7 +6,7 @@
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/tiering-state-r2.sh"
 PASS=0; FAIL=0; CUR=""
 WORK="$(mktemp -d)"; WPID=""
-stop_writer() { [ -n "$WPID" ] && kill -9 "$WPID" 2>/dev/null; WPID=""; }
+stop_writer() { [ -n "$WPID" ] && { kill -9 "$WPID"; wait "$WPID"; } 2>/dev/null; WPID=""; }
 trap 'stop_writer; rm -rf "$WORK"' EXIT
 REALTAR="$(command -v tar)"
 
@@ -60,6 +60,7 @@ case "$1" in
     case "$code" in
       *VACUUM*) [ "${FAIL_SNAP:-0}" = 1 ] && exit 1; python3 -c "$code" "${args[@]}" ;;
       *quick_check*) if [ -n "${QC:-}" ]; then echo "$QC"; else python3 -c "$code" "${args[@]}"; fi ;;
+      *"SELECT count"*) [ -n "${COUNT_FAIL:-}" ] && exit 1; python3 -c "$code" "${args[@]}" ;;
       *) exit 9 ;;
     esac ;;
   run)
