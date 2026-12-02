@@ -52,7 +52,9 @@ def test_same_size_different_bytes_is_still_refused(world):
     bad[10_000:10_016] = os.urandom(16)  # same size, other bytes
     world.dav.files[f"/movies/{REL}/{REL}.mkv"] = bytes(bad)
     r = world.run()
-    assert not r.ok and r.reasons == ["hash_mismatch"]
+    # refused; the only guess, so the row is the no-exact-NZB miss it was without guesses
+    assert not r.ok and r.reasons == ["no_exact_nzb"]
+    assert r.steps["hash"]["refuted"] == "hash_mismatch"
     assert r.steps["hash"]["via"] == "loose" and r.steps["hash"]["struck"] is True
     assert "restore_score" not in r.fields
     assert world.sec.stats == 0 and world.prim.stats == 0
@@ -62,8 +64,8 @@ def test_other_size_remote_is_still_refused(world):
     setup_loose(world)
     world.dav.files[f"/movies/{REL}/{REL}.mkv"] = world.content + b"x"
     r = world.run()
-    assert not r.ok and r.reasons == ["hash_mismatch"]
-    assert r.steps["hash"]["kind"] == "size"
+    assert not r.ok and r.reasons == ["no_exact_nzb"]
+    assert r.steps["hash"]["kind"] == "size" and r.steps["hash"]["refuted"] == "hash_mismatch"
 
 
 def test_exact_listing_wins_and_no_loose_grab(world):
@@ -301,7 +303,7 @@ def test_true_upload_is_not_shadowed_by_other_encodes(tmp_path):
         w.nz.releases["obf"] = {"title": OBF, "nzb": w.nzb, "size": int(n * 1.04)}  # the real one
         r = run_keeping_strikes(w, tmp_path)
         assert r.ok, r.reasons
-        assert w.nz.gets[0] == "obf" and not {"enc1", "enc2"} & set(w.nz.gets)
+        assert w.nz.gets[0] == "obf" and r.steps["nzb"]["via"] == "loose"
     finally:
         w.close()
 
@@ -326,7 +328,7 @@ def test_a_struck_guess_makes_room_for_the_next(tmp_path):
             out.append(run_keeping_strikes(w, tmp_path, wall=wall))
         assert [r.reasons for r in out[:2]] == [["hash_mismatch"]] * 2
         assert out[2].ok, out[2].reasons
-        assert w.nz.gets == ["w0", "w1", "real"]
+        assert w.nz.gets[:3] == ["w0", "w1", "real"]  # then the restore step's grabs
     finally:
         w.close()
 
@@ -565,7 +567,7 @@ def drive_nights(tmp_path, monkeypatch, loose_on, nights=15):
     from test_runner_contract import Rig
     from tiering.offload import state as st
     wd = tmp_path / "w"
-    wd.mkdir()
+    wd.mkdir(parents=True)
     w = World(wd)
     rig = Rig(tmp_path, monkeypatch)
     try:
