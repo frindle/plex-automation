@@ -275,13 +275,49 @@ def _is_admin(email):
     return bool(ADMIN_EMAIL) and email == ADMIN_EMAIL
 
 
+def _offload_roots():
+    """Directories a library symlink may point into besides the library itself.
+
+    An offloaded file is a symlink from the library to a file on the tierfs mount.
+    SHARE_OFFLOAD_ROOTS (colon separated) names them; TIERFS_MOUNT is always one.
+    """
+    roots = [r for r in os.environ.get('SHARE_OFFLOAD_ROOTS', '').split(':') if r]
+    if os.environ.get('TIERFS_MOUNT'):
+        roots.append(os.environ['TIERFS_MOUNT'])
+    return [os.path.realpath(r) for r in roots]
+
+
+def _inside(path, root):
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
 def safe_join(root, rel_path):
+    """Join rel_path under root and refuse anything that leaves it.
+
+    Only the last component may be a symlink that leaves the library, and only into an
+    offload root (the tierfs mount): an offloaded title is a library symlink to a file
+    there, and realpath-ing it would reject every one. The link path itself is returned,
+    so a download keeps the library file name and reads through the link.
+    """
     rel_path = rel_path or ''
-    full = os.path.realpath(os.path.join(root, rel_path))
     root_n = os.path.realpath(root)
-    if full != root_n and not full.startswith(root_n + os.sep):
+    lexical = os.path.normpath(os.path.join(root, rel_path))
+    root_l = os.path.normpath(root)
+    if not _inside(lexical, root_l):
         raise ValueError('Path traversal attempt')
-    return full
+    if lexical == root_l:
+        return root_n
+    # Every directory on the way must really be inside the library.
+    parent = os.path.realpath(os.path.dirname(lexical))
+    if not _inside(parent, root_n):
+        raise ValueError('Path traversal attempt')
+    full = os.path.join(parent, os.path.basename(lexical))
+    target = os.path.realpath(full)
+    if _inside(target, root_n):
+        return target
+    if os.path.islink(full) and any(_inside(target, r) for r in _offload_roots()):
+        return full
+    raise ValueError('Path traversal attempt')
 
 
 def _allowed_libraries(email):
