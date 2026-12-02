@@ -143,6 +143,35 @@ class Arrs:
             return out
         return None
 
+    _IMPORT_STATES = ("importPending", "importBlocked", "importFailed")
+
+    def import_waiting(self) -> set:
+        """The items with a finished download waiting in an arr's queue to be imported (an
+        upgrade that is about to replace a file), as keys: ("movie", imdb) and
+        ("episode", tvdb, season, episode). Raises ArrError when an arr cannot answer."""
+        out = set()
+        for c in self.radarrs:
+            for rec in self._queue(c, includeMovie="true"):
+                m = rec.get("movie") or {}
+                if rec.get("trackedDownloadState") in self._IMPORT_STATES and m.get("imdbId"):
+                    out.add(("movie", str(m["imdbId"]).lower()))
+        for c in self.sonarrs:
+            for rec in self._queue(c, includeSeries="true", includeEpisode="true"):
+                if rec.get("trackedDownloadState") not in self._IMPORT_STATES:
+                    continue
+                sr, ep = rec.get("series") or {}, rec.get("episode") or {}
+                if sr.get("tvdbId") and ep.get("seasonNumber") is not None \
+                        and ep.get("episodeNumber") is not None:
+                    out.add(("episode", str(sr["tvdbId"]), int(ep["seasonNumber"]),
+                             int(ep["episodeNumber"])))
+        return out
+
+    @staticmethod
+    def _queue(client, **params) -> list:
+        page = client.get("/api/v3/queue", pageSize=1000, **params)
+        recs = page.get("records") if isinstance(page, dict) else page
+        return [r for r in recs or [] if isinstance(r, dict)]
+
     @staticmethod
     def identity_mismatch(item, row) -> str:
         """Why the arr item found by path is not this row's title, or "". Only an id both sides

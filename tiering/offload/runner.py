@@ -61,8 +61,11 @@ UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
-ORPHAN_NOTES = ("L replaced", RESTORED_NOTE)  # failed rows whose stub the orphan cleanup may remove
-GONE_NOTE = "L gone: removed by the arr or the user"  # kept apart from ORPHAN_NOTES: its stub is not removed
+GONE_NOTE = "L gone: removed by the arr or the user"  # its stub goes after the orphan grace, once the arr is asked again
+ORPHAN_NOTES = ("L replaced", RESTORED_NOTE, GONE_NOTE)  # failed rows whose stub the orphan cleanup may remove
+ARR_IMPORT_EVERY = 600.0  # the arrs' queues are read for finished downloads awaiting import this often
+ARR_RELINK_AFTER = 1800.0  # L detached for an import that did not happen is put back after this long
+ARR_RELINK_GIVE_UP = 6 * 3600.0  # ... or this long, whatever the arr says
 GONE_DAYS = 7.0  # L missing this long, with the arr saying it has no file for the item (TIERING_L_GONE_DAYS; 0: never)
 GONE_LOOKUP_EVERY = 3600.0  # a row whose L is missing is looked up in the arrs this often
 GONE_LOOKUPS_PER_PASS = 10  # arr lookups for missing L per pass: a few calls each, never a sweep
@@ -235,6 +238,7 @@ class Config:
     only_spec: str = ""  # "@file" form of TIERING_ONLY_PATHS: re-read at the start of each pass
     max_bg_reads: int = bgreads.DEFAULT_MAX  # TIERING_MAX_BG_READS: whole-file remote reads per rolling 20 h
     orphan_grace_days: float = 7.0  # 0 turns the orphan stub cleanup off
+    nzb_dir: str = ""  # TIERING_NZB_DIR: the NZB archive; "nzb" beside the database when empty
     auto_restore: bool = False  # TIERING_AUTO_RESTORE: restore from the restore path when the exact copy is bad
     check_every_h: float = CHECK_EVERY_H
     check_max_h: float = CHECK_MAX_H
@@ -307,6 +311,8 @@ class Config:
             only_spec=(e.get("TIERING_ONLY_PATHS") or "").strip()
             if (e.get("TIERING_ONLY_PATHS") or "").strip().startswith("@") else "",
             max_bg_reads=bgreads.max_from_env(e),
+            nzb_dir=e.get("TIERING_NZB_DIR") or os.path.join(
+                os.path.dirname(os.path.abspath(db)), "nzb"),
             orphan_grace_days=max(0.0, float(
                 7.0 if e.get("TIERING_ORPHAN_GRACE_DAYS") in (None, "")
                 else e["TIERING_ORPHAN_GRACE_DAYS"])),
@@ -713,6 +719,7 @@ class Runner:
         self.reading: set = set()  # ids this runner is reading itself (qualify, offload)
         self.own_read: set = set()  # of those, the ones whose file was really read
         self.read_failed: set = set()
+        self.arr_import_next = 0.0  # earliest next read of the arrs' queues for imports
         self.history_alerted: set = set()  # night starts
         self._loaded = False
         self.slot_timeouts = 0  # seen this pass
@@ -1335,6 +1342,9 @@ class Runner:
             if loc is not None and self._l_moved(db, row, loc):
                 self._gone_clear(db, id)
                 return used
+            if loc is not None and self._l_superseded(db, row, loc):
+                self._gone_clear(db, id)
+                return used
             self._gone_verdict[id] = loc  # kept for the grace check below
         self._once("l_missing", id, lib_path=row.get("lib_path"))
         loc = self._gone_verdict.get(id)
@@ -1412,6 +1422,151 @@ class Runner:
             return True
         return False
 
+    def _l_superseded(self, db, row, loc) -> bool:
+        """An arr upgrade at another file name: L is missing from the row's path and the arr's
+        file for the item is a real local file elsewhere (not a link of tierfs). The row can
+        never be promoted back over it, so it is retired at once: failed / "L replaced", then its
+        stub, manifest, chunk list and NZB are removed (`_orphan_one`; whatever it keeps, the grace
+        loop retries). The new file is never touched; register adds it as a row of its own."""
+        id = row["id"]
+        if id in self.promote_running or id in self.demote_running:
+            return False
+        for share in loc["paths"]:
+            if share == row.get("lib_path"):
+                continue
+            found = self._find_disk({"lib_path": share})
+            if len(found) != 1:
+                continue
+            try:
+                ls = os.lstat(found[0])
+            except OSError:
+                continue
+            if not stat_mod.S_ISREG(ls.st_mode) or ls.st_size <= 0:
+                continue  # a link, a directory or an empty file is no replacement
+            if not self.cfg.apply:
+                log.warning("dry run: would retire %s, the arr upgraded it to another file", id)
+                return True
+            if not self.state.update_if(db, id, "offloaded", state="failed",
+                                        restore_note="L replaced"):
+                return False
+            self.state.log_event(db, id, "l_superseded", {"size": int(ls.st_size)})
+            log.warning("%s: the arr upgraded it to another file; row retired", id)
+            cur = self.state.get(db, id)
+            try:
+                if cur is not None:
+                    self._orphan_one(db, cur)
+            except Exception as e:  # noqa: BLE001  # the grace loop tries again
+                log.error("orphan %s: cleanup failed: %s", id, type(e).__name__)
+            return True
+        return False
+
+    # ---- arr imports of an offloaded file (the arr's recycle bin)
+
+    @staticmethod
+    def _row_key(row):
+        if row.get("kind") == "movie" and row.get("imdb_id"):
+            return ("movie", str(row["imdb_id"]).lower())
+        if (row.get("kind") == "episode" and row.get("tvdb_id") and row.get("season") is not None
+                and row.get("episode") is not None):
+            return ("episode", str(row["tvdb_id"]), int(row["season"]), int(row["episode"]))
+        return None
+
+    def _tierfs_ok(self) -> bool:
+        try:
+            from . import notify as notify_mod
+            return bool(notify_mod.tierfs_healthy())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _detached_load(self, db) -> dict:
+        d = self._kv_get(db, "arr_detached", {})
+        return dict(d) if isinstance(d, dict) else {}
+
+    def _arr_imports(self, db, rows, now):
+        """A finished download waits in an arr's queue to replace an offloaded file. The arr
+        moves the old file into its recycle bin first, and for a link into the tierfs mount that
+        answers 500 (or reads the whole file back through tierfs). So L is taken away before the
+        import (it is only a link; stub, manifest and NZB stay) and put back when no import came:
+        the arr still lists the old file and nothing waits any more, after ARR_RELINK_AFTER, or
+        after ARR_RELINK_GIVE_UP whatever the arr says. Works the same with the bin off. One
+        queue read per arr per ARR_IMPORT_EVERY; never raises."""
+        if not self.cfg.apply:
+            return
+        try:
+            self._arr_imports_inner(db, rows, now)
+        except Exception as e:  # noqa: BLE001
+            log.warning("arr import check failed: %s", type(e).__name__)
+
+    def _arr_imports_inner(self, db, rows, now):
+        arrs = self._arrs()
+        det = self._detached_load(db)
+        if arrs is None or not hasattr(arrs, "import_waiting"):
+            return
+        if now < self.arr_import_next:
+            return
+        try:
+            waiting = arrs.import_waiting()
+        except Exception as e:  # noqa: BLE001  # an arr that does not answer says nothing
+            log.warning("arr import queue unreadable (%s)", type(e).__name__)
+            return
+        self.arr_import_next = now + ARR_IMPORT_EVERY
+        by_id = {r["id"]: r for r in rows}
+        changed = False
+        for row in rows:
+            id = row["id"]
+            if (row["state"] != "offloaded" or id in det or id in self.promote_running
+                    or id in self.demote_running or self._on_its_way(id)):
+                continue
+            key = self._row_key(row)
+            if key is None or key not in waiting or not self._l_is_symlink_ours(row):
+                continue
+            path = self._find_disk(row)[0]
+            try:
+                target = os.readlink(path)
+            except OSError:
+                continue
+            if self._detach_l(row) is None:
+                continue
+            det[id] = {"path": path, "target": target, "ts": now}
+            changed = True
+            self.state.log_event(db, id, "arr_import_detach", {})
+            log.warning("%s: an arr import waits for it; L taken away until the import ran", id)
+        for id, ent in list(det.items()):
+            row = by_id.get(id) or self.state.get(db, id)
+            drop = False
+            if row is None or row["state"] != "offloaded":
+                drop = True
+            elif os.path.lexists(ent["path"]):
+                drop = True  # the arr's file (or L itself) is there: reconcile deals with it
+            elif now - ent["ts"] >= ARR_RELINK_AFTER and (
+                    self._row_key(row) not in waiting or now - ent["ts"] >= ARR_RELINK_GIVE_UP):
+                age = now - ent["ts"]
+                try:
+                    loc = arrs.locate(row)
+                except Exception as e:  # noqa: BLE001
+                    loc = None
+                    log.warning("%s: detached L: the arr did not answer (%s)", id, type(e).__name__)
+                if loc is not None and any(p != row.get("lib_path") for p in loc["paths"]):
+                    drop = True  # the import ran at another name: _l_gone retires the row
+                elif loc is not None and not loc["has_file"] and not loc["queued"]:
+                    drop = True  # the arr has no file and no queue: the delete flow takes it
+                elif (loc is not None or age >= ARR_RELINK_GIVE_UP) and self._tierfs_ok() \
+                        and os.path.isdir(os.path.dirname(ent["path"])):
+                    try:
+                        os.symlink(ent["target"], ent["path"])
+                        self.state.log_event(db, id, "arr_import_relinked", {})
+                        log.warning("%s: no import came; L put back", id)
+                        drop = True
+                    except FileExistsError:
+                        drop = True
+                    except OSError as e:
+                        log.error("%s: could not put L back: %s", id, type(e).__name__)
+            if drop:
+                det.pop(id, None)
+                changed = True
+        if changed:
+            self._kv_set(db, "arr_detached", det)
+
     def _gone_finish(self, db, now):
         """The rows `_l_gone` found past the grace: mark them gone, once each, and alert. Many
         at once is not a set of deletions (a disk that is not mounted looks the same): none."""
@@ -1464,12 +1619,15 @@ class Runner:
             log.warning("deferred Plex scans: %s", type(e).__name__)
 
     def _reconcile(self, db, rows, now):
+        self._arr_imports(db, rows, now)
         budget = [GONE_LOOKUPS_PER_PASS]
         self._gone_due: list = []
         self._gone_overdue = 0
         for row in rows:
             if row["state"] != "offloaded" or row["id"] in self.promote_running:
                 continue
+            if row["id"] in self._detached_load(db):
+                continue  # L was taken away for an arr import (`_arr_imports` puts it back or lets go)
             found = self._find_disk(row)
             if not found:  # L is gone from every disk: alert, never fail the row for it
                 if self._l_gone(db, row, now, budget):
@@ -1570,6 +1728,43 @@ class Runner:
         if n and self.cfg.apply:
             self._alert("orphan_stubs_removed", "orphans", count=n, bytes_freed=freed)
 
+    def _still_gone(self, row) -> bool:
+        """The arr is asked again before a deleted title's stub goes: no file, no queue entry, no
+        path. An arr that does not answer, or none set, says "not sure" (False)."""
+        arrs = self._arrs()
+        if arrs is None or not hasattr(arrs, "locate"):
+            return False
+        try:
+            loc = arrs.locate(row)
+        except Exception:  # noqa: BLE001
+            return False
+        return loc is not None and not loc["paths"] and not loc["has_file"] and not loc["queued"]
+
+    def _orphan_nzbs(self, db, row):
+        """Remove the row's archived NZBs (nzb_path, nzb_path2, twin_nzb_path): only regular files
+        directly in the NZB archive, and never one another row still names."""
+        nzb_dir = self.cfg.nzb_dir or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "nzb")
+        nzb_dir = os.path.normpath(nzb_dir)
+        cols = ("nzb_path", "nzb_path2", "twin_nzb_path")
+        mine = [row.get(c) for c in cols if row.get(c)]
+        if not mine:
+            return
+        others = set()
+        for r in self.state.list_files(db):
+            if r.get("id") != row.get("id"):
+                others.update(os.path.normpath(r[c]) for c in cols if r.get(c))
+        for p in mine:
+            p = os.path.normpath(p)
+            if os.path.dirname(p) != nzb_dir or p in others:
+                continue
+            try:
+                if stat_mod.S_ISREG(os.lstat(p).st_mode):
+                    os.unlink(p)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log.error("orphan %s: cannot remove an NZB: %s", row.get("id"), type(e).__name__)
+
     def _orphan_one(self, db, row):
         """Clean one row; returns the stub's size in bytes if it was (or, in a dry run,
         would be) removed, else None."""
@@ -1590,6 +1785,9 @@ class Runner:
             return None
         if self._orphan_l_is_ours(row, ext):
             self._orphan_note(id, "keep", "kept: L is (or may be) a tierfs symlink for this id")
+            return None
+        if row.get("restore_note") == GONE_NOTE and not self._still_gone(row):
+            self._orphan_note(id, "keep", "kept: the arr did not confirm the item has no file")
             return None
         if self.deps.open_holders is None:
             self._orphan_note(id, "keep", "kept: no open-file check available")
@@ -1628,8 +1826,11 @@ class Runner:
             except OSError as e:
                 log.error("orphan %s: cannot remove %s: %s", id, os.path.basename(m),
                           type(e).__name__)
+        self._orphan_nzbs(db, row)
         # the path belongs to the file at L now (restored, or an arr's upgrade): register may take it
-        self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None)
+        cols = set(getattr(self.state, "COLUMNS", None) or FALLBACK_COLUMNS)
+        drop = {k: None for k in ("nzb_path", "nzb_path2", "twin_nzb_path") if k in cols}
+        self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None, **drop)
         self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": ls.st_size})
         log.warning("orphan %s: stub and manifest removed (%d bytes)", id, ls.st_size)
         return ls.st_size
@@ -2817,6 +3018,20 @@ class Runner:
         log.info("demote %s: %s could not answer (%s); trying again in %d min (try %d of %d tonight)",
                  id, who, why, UNSURE_RETRY // 60, tries + 1, UNSURE_TRIES)
 
+    def _grab_pending(self, row) -> bool:
+        """The arr has a grab or an import queued for the item (an upgrade on its way: the file
+        about to replace L would be offloaded for nothing, and the import would meet a stub).
+        An arr that does not answer counts as pending: not tonight. No arr set: not pending."""
+        arrs = self._arrs()
+        if arrs is None or not hasattr(arrs, "locate"):
+            return False
+        try:
+            loc = arrs.locate(row)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: the arr did not answer for its queue (%s)", row.get("id"), type(e).__name__)
+            return True
+        return bool(loc and loc.get("queued"))
+
     def _demote_inner(self, db, id, now):
         cfg, st = self.cfg, self.state
         n = self._tonight(now)
@@ -2866,6 +3081,9 @@ class Runner:
             g = self.deps.gate(disk)
             if g != "free":
                 log.info("demote %s skipped: glacier gate says %s", id, g)
+                return
+            if self._grab_pending(row):
+                log.info("demote %s skipped: the arr has a grab or an import queued for it", id)
                 return
             miss = self.nzb_miss.get(str(id))
             if miss is not None and now < miss + NZB_MISS_DAYS * DAY:
@@ -2941,6 +3159,9 @@ class Runner:
             g = self.deps.gate(disk)
             if g != "free":
                 log.info("demote %s dropped after qualify: glacier gate says %s", id, g)
+                return
+            if self._grab_pending(row):  # qualify took minutes: a grab may have been queued since
+                log.info("demote %s dropped after qualify: the arr queued a grab for it", id)
                 return
         log.info("demote start %s", id)
         with self.mu:
