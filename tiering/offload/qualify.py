@@ -57,6 +57,7 @@ from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFail
 from .newznab import _after_title, _clean as _nz_clean
 from .nntp_stat import NntpUnavailable, ProviderCfg
 from .usenet_read import CannotTell, UsenetFile
+from . import rar_peek
 
 _ERRORS = (AltMountError, NewznabError, NntpUnavailable, OSError, ParseError,
            EOFError, zlib.error, ValueError)
@@ -972,7 +973,25 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     via = None  # "loose" when the listing was not named like the local release
     grabbed = None  # and that listing itself
     pending: list = []  # exact listings not grabbed yet, for the next try after a failed import
-    pw_info: dict = {}  # passworded listings skipped before any grab
+    pw_info: dict = {}  # passworded listings skipped before any import
+    peeked = ["unknown"]  # what the RAR peek said of the NZB now in hand
+
+    def peek_cfg():
+        return next((getattr(c, "cfg", None) for c in (stat_primary, stat_secondary)
+                     if isinstance(getattr(c, "cfg", None), ProviderCfg)), None)
+
+    def encrypted_nzb(raw, rel) -> bool:
+        """Peek at the first RAR volume's first article: an encrypted set is struck and never
+        sent to AltMount. Fails open ("unknown" imports as before)."""
+        peeked[0] = rar_peek.peek(raw, peek_cfg())
+        if peeked[0] != "encrypted":
+            return False
+        _strike(indexers, rel)
+        pw_info["passworded"] = pw_info.get("passworded", 0) + 1
+        pw_info.setdefault("rejected", [])
+        if len(pw_info["rejected"]) < MAX_REJECTED:
+            pw_info["rejected"].append({"why": "passworded"})
+        return True
     try:
         if nzb_path and os.path.exists(nzb_path):
             nzb_bytes = read_archived(nzb_path)
@@ -1011,11 +1030,14 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             cands = [r for r in (exact or loose) if not getattr(r, "passworded", False)]
             if len(cands) < len(exact or loose):
                 skipped = len(exact or loose) - len(cands)
-                pw_info = {"passworded": skipped,
-                           "rejected": [{"why": "passworded"}] * min(skipped, MAX_REJECTED)}
+                pw_info.update(passworded=skipped,
+                               rejected=[{"why": "passworded"}] * min(skipped, MAX_REJECTED))
             for i, rel in enumerate(cands):
                 try:
                     nzb_bytes = indexers.fetch_nzb(rel)
+                    if encrypted_nzb(nzb_bytes, rel):
+                        nzb_bytes = None
+                        continue
                     own_link = rel.link
                     grabbed = rel
                     pending = cands[i + 1:] if via is None else []
@@ -1074,7 +1096,8 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             if (res := bad_nzb(nzb_bytes, grabbed)) is not None:
                 return res
             nzb_path = archive_nzb(nzb_bytes, archive_dir, name)
-            steps["nzb"] = {"ok": True, "reused": False, **({"via": via} if via else {}), **pw_info}
+            steps["nzb"] = {"ok": True, "reused": False, **({"via": via} if via else {}), **pw_info,
+                              "peek": peeked[0]}
     except _ERRORS as e:
         return fail("nzb", "nzb_error", error=type(e).__name__)
     fields["nzb_path"] = nzb_path
@@ -1108,6 +1131,8 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             if bad is not None:
                 _strike(indexers, rel)
                 continue
+            if encrypted_nzb(raw, rel):
+                continue
             return raw, rel
         return None, None
 
@@ -1133,7 +1158,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             word = e.reason if isinstance(e, ImportFailed) else None
             if word:
                 import_fails.append(word)
-            tell = {"import_tries": tries, **({"import_fail": word, "import_fails": import_fails}
+            tell = {"peek": peeked[0], "import_tries": tries, **({"import_fail": word, "import_fails": import_fails}
                                               if word else {})}
             if via == "loose" and grabbed is not None and not isinstance(e, AltMountAuthError):
                 # a guess AltMount cannot import (a passworded or broken set, no media file in

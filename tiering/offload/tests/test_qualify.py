@@ -134,8 +134,8 @@ def test_no_exact_nzb_stops_before_import(world):
     assert world.am.uploads == []
 
 
+def test_import_failure(world):
     world.am.fail, world.am.fail_message = True, "no media files found"
-    world.am.fail = True
     r = world.run()
     assert not r.ok and r.reasons == ["no_importable_nzb"]
     assert world.dav.range_requests == 0

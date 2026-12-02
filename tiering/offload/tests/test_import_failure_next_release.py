@@ -14,11 +14,13 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", ".."))
 
 from fakes_intake import make_nzb  # noqa: E402
+from test_usenet_read import yenc  # noqa: E402
 from test_import_unsure import _rig  # noqa: E402
 from test_loose_candidates import run_keeping_strikes  # noqa: E402
 from test_qualify import APIKEY, IDS, REL, World  # noqa: E402
 from tiering.offload import altmount as am  # noqa: E402
 from tiering.offload import qualify as q  # noqa: E402
+from tiering.offload import rar_peek  # noqa: E402
 from tiering.offload import runner  # noqa: E402
 
 DAY = 86400.0
@@ -84,7 +86,7 @@ def test_first_exact_fails_import_second_imports(world, tmp_path):
     world.am.fail_by_nzb = {world.nzb: RAR_MSG}  # the first listing's upload
     articles_gone(world, "s")  # and our own providers agree it is not all there
     r = run_keeping_strikes(world, tmp_path)
-    assert world.nz.gets == ["exact", "exact2"]
+    assert world.nz.gets[:2] == ["exact", "exact2"]  # (later grabs are restore alternatives)
     assert r.steps["import"] == {"ok": True, "import_tries": 2, "import_fails": ["rar_unreadable"]}
     assert r.steps["hash"]["ok"] is True  # qualify went on past the import
     assert len(world.am.uploads) == 2
@@ -141,7 +143,7 @@ def test_passworded_import_failure_is_struck_whatever_our_providers_say(world, t
     another_upload(world, "exact2", "two")
     world.am.fail_by_nzb = {world.nzb: "archive is password protected"}
     r = run_keeping_strikes(world, tmp_path)  # every article is present on our providers
-    assert world.nz.gets == ["exact", "exact2"]
+    assert world.nz.gets[:2] == ["exact", "exact2"]
     assert r.steps["import"]["import_fails"] == ["passworded"]
 
 
@@ -159,7 +161,7 @@ def test_passworded_listing_is_skipped_before_any_grab(world, tmp_path):
     world.nz.releases["exact"]["attrs"] = {"password": 1}
     another_upload(world, "exact2", "two")
     r = run_keeping_strikes(world, tmp_path)
-    assert world.nz.gets == ["exact2"]
+    assert "exact" not in world.nz.gets and world.nz.gets[0] == "exact2"
     assert r.steps["nzb"]["passworded"] == 1
     assert r.steps["nzb"]["rejected"] == [{"why": "passworded"}]
 
@@ -185,3 +187,115 @@ def test_runner_retries_no_importable_nzb_weekly(tmp_path, monkeypatch):
         assert calls == [id, id]
     finally:
         rig.close()
+
+
+# ---------------------------------------------------------------- the RAR peek
+
+def vint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def r4(typ, flags, size=13):
+    return (b"\0\0" + bytes([typ]) + flags.to_bytes(2, "little") + size.to_bytes(2, "little")
+            ).ljust(size, b"\0")
+
+
+def rar4(file_flags=0, main_flags=0):
+    return rar_peek.RAR4 + r4(0x73, main_flags) + r4(0x74, file_flags, 40) + b"\0" * 64
+
+
+def r5(typ, flags=0, rest=b"", extra=b""):
+    body = vint(typ) + vint(flags | (1 if extra else 0)) + (vint(len(extra)) if extra else b"") + rest
+    return b"\0\0\0\0" + vint(len(body) + len(extra)) + body + extra
+
+
+FILE5 = vint(0) + vint(0) + vint(0) + vint(0) + vint(0) + vint(1) + b"a"  # file flags .. name
+
+
+def rar5(encrypted_file=False, encrypted_headers=False):
+    out = rar_peek.RAR5 + r5(1, 0, vint(0))
+    if encrypted_headers:
+        return out + r5(4, 0, vint(0) + b"\0" * 20) + b"\0" * 64
+    rec = bytes([2, 1, 0]) if encrypted_file else bytes([2, 5, 0])
+    return out + r5(2, 0, FILE5, extra=rec) + b"\0" * 64
+
+
+@pytest.mark.parametrize("head,want", [
+    (rar4(), "clear"), (rar4(file_flags=0x0004), "encrypted"), (rar4(main_flags=0x0080), "encrypted"),
+    (rar5(), "clear"), (rar5(encrypted_file=True), "encrypted"),
+    (rar5(encrypted_headers=True), "encrypted"), (b"not a rar", "unknown"), (rar_peek.RAR5, "unknown")])
+def test_rar_header_classifier(head, want):
+    assert rar_peek.classify(head) == want
+
+
+def test_first_volume_is_the_lowest_part():
+    def nzb(*names):
+        files = "".join(f'<file subject="x &quot;{n}&quot; yEnc"><segments>'
+                        f'<segment bytes="1" number="1">{n}@t</segment></segments></file>' for n in names)
+        return f'<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">{files}</nzb>'.encode()
+    assert rar_peek.first_volume(nzb("a.part02.rar", "a.part01.rar", "a.nfo")) == "a.part01.rar@t"
+    assert rar_peek.first_volume(nzb("a.r00", "a.rar")) == "a.rar@t"
+    assert rar_peek.first_volume(nzb("a.mkv")) is None
+
+
+def encrypted_world(world, head):
+    """The first exact listing is a RAR set whose first volume has this header."""
+    name = "&quot;a.part01.rar&quot;"
+    nzb = make_nzb(IDS, name=name, seg_bytes=len(world.content) * 21 // 20 // len(IDS) + 1)
+    world.nz.releases["exact"]["nzb"] = nzb
+    world.prim.bodies[IDS[0]] = yenc(head, 1, 1, 1, len(head))
+    return nzb
+
+
+def test_encrypted_rar_is_struck_and_never_sent_to_altmount(world, tmp_path):
+    encrypted_world(world, rar5(encrypted_file=True))
+    another_upload(world, "exact2", "two")
+    r = run_keeping_strikes(world, tmp_path)
+    assert world.nz.gets[:2] == ["exact", "exact2"]
+    assert len(world.am.uploads) == 1  # only the second went to AltMount
+    assert r.steps["nzb"]["passworded"] == 1
+    assert r.steps["nzb"]["rejected"] == [{"why": "passworded"}]
+    run_keeping_strikes(world, tmp_path)  # struck: not grabbed again
+    assert world.nz.gets.count("exact") == 1
+
+
+def test_only_encrypted_candidate_is_no_exact_nzb(world, tmp_path):
+    encrypted_world(world, rar4(file_flags=0x0004))
+    r = run_keeping_strikes(world, tmp_path)
+    assert world.am.uploads == [] and r.reasons == ["no_exact_nzb"]
+    assert r.steps["nzb"]["rejected"] == [{"why": "passworded"}]
+
+
+def test_clear_rar_is_imported_and_peek_recorded(world, tmp_path):
+    encrypted_world(world, rar4())
+    r = run_keeping_strikes(world, tmp_path)
+    assert r.steps["nzb"]["peek"] == "clear" and len(world.am.uploads) == 1
+
+
+def test_peek_fails_open_when_the_article_cannot_be_fetched(world, tmp_path):
+    encrypted_world(world, rar4(file_flags=0x0004))
+    world.prim.bodies.clear()  # the provider answers 430 for the article
+    r = run_keeping_strikes(world, tmp_path)
+    assert r.steps["nzb"]["peek"] == "unknown" and len(world.am.uploads) == 1
+
+
+def test_peek_fails_open_on_a_connection_error():
+    class Boom:
+        def __init__(self, cfg):
+            pass
+
+        def open(self):
+            raise OSError("down")
+
+        def close(self):
+            pass
+    nzb = make_nzb(["a@t"], name="&quot;a.rar&quot;")
+    from tiering.offload.nntp_stat import ProviderCfg
+    assert rar_peek.peek(nzb, ProviderCfg("127.0.0.1", tls=False), conn_factory=Boom) == "unknown"
+    assert rar_peek.peek(nzb, None) == "unknown"

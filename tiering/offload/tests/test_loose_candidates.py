@@ -262,7 +262,7 @@ def test_altmount_trouble_strikes_nothing(tmp_path):
 def test_exact_listing_import_failure_is_struck_and_not_grabbed_again(tmp_path):
     w = World(tmp_path)
     try:
-        w.am.fail = True
+        w.am.fail, w.am.fail_message = True, "archive is password protected"
         r = run_keeping_strikes(w, tmp_path)
         assert r.reasons == ["no_importable_nzb"] and r.steps["import"]["struck"] is True
         run_keeping_strikes(w, tmp_path)
