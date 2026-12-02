@@ -1,0 +1,183 @@
+#!/bin/bash
+# tiering-state-r2.sh -- nightly Unraid User Script: the offload tier's state -> encrypted R2.
+#
+# Why: every restore of an offloaded file depends on TIERING_STATE_DIR: tiering.db (the
+# row for each file), nzb/ (the NZBs the bytes come back from), manifests/ (<id>.json and
+# <id>.chunks, which tierfs checks every read against) and events/. Without them an
+# offloaded file cannot be rebuilt from Usenet. plex-db-r2.sh covers only the Plex DB.
+#
+# What: a consistent SQLite snapshot of tiering.db (VACUUM INTO inside the tiering
+# container, one read transaction, the runner keeps running; PRAGMA quick_check on the
+# copy), tarred with nzb/, manifests/ and events/, then uploaded to the SAME rclone crypt
+# remote as plex-db-r2.sh, under its own prefix (default r2crypt:tiering-state).
+#
+# Only the state folder is read, from its host path. Never the tierfs mount and never a
+# stub or library file: reading those through tierfs would pull bytes from Usenet, and a
+# stub archived as if it were the media would be a silent loss. tar stays on one
+# filesystem and does not follow symlinks; the script refuses a state folder that is on a
+# FUSE mount.
+#
+#   tiering-state-r2.sh [--dry-run]              snapshot, archive, upload, prune
+#   tiering-state-r2.sh --restore DEST [NAME]    download (newest, or NAME), verify, unpack into DEST
+#
+# Every host path hangs off ROOT (default empty = the real host) so tests can run
+# against a fake tree with stub docker/notify commands. See backup/README.md.
+
+set -uo pipefail
+
+ROOT="${ROOT:-}"
+CONTAINER="${CONTAINER:-tiering}"
+STATE_MOUNT="${STATE_MOUNT:-/state}"               # the state folder inside the container
+DB_NAME="${DB_NAME:-tiering.db}"
+DIRS="${DIRS:-nzb manifests events}"               # folders archived whole (must exist)
+LOCAL="${LOCAL:-$ROOT/mnt/user/appdata/homelab-scripts/tiering-state}"
+RCLONE_CONFIG_DIR="${RCLONE_CONFIG_DIR:-$ROOT/mnt/user/appdata/rclone}"
+RCLONE_IMAGE="${RCLONE_IMAGE:-rclone/rclone}"
+REMOTE="${REMOTE:-r2crypt:tiering-state}"          # must be a crypt remote (checked)
+KEEP_REMOTE="${KEEP_REMOTE:-14}"
+KEEP_LOCAL="${KEEP_LOCAL:-2}"
+STEP_TIMEOUT="${STEP_TIMEOUT:-1800}"
+LOG="${LOG:-$ROOT/mnt/user/appdata/homelab-scripts/tiering-state-r2.log}"
+LOCK_FILE="${LOCK_FILE:-$ROOT/var/run/tiering-state-r2.lock}"
+NOTIFY_CMD="${NOTIFY_CMD:-$ROOT/usr/local/emhttp/webGui/scripts/notify}"
+DOCKER="${DOCKER:-docker}"
+STAMP="${STAMP:-$(date +%Y%m%d_%H%M)}"
+NAME_RE='^tiering-state_[0-9]{8}_[0-9]{4}\.tar\.gz$'
+
+MODE=backup; DRY=0; RESTORE_DEST=""; RESTORE_NAME=""
+case "${1:-}" in
+  --dry-run) DRY=1 ;;
+  --restore) MODE=restore; RESTORE_DEST="${2:-}"; RESTORE_NAME="${3:-}"
+             [ -n "$RESTORE_DEST" ] || { echo "usage: $0 --restore DEST [NAME]" >&2; exit 64; } ;;
+  "") ;;
+  *) echo "usage: $0 [--dry-run | --restore DEST [NAME]]" >&2; exit 64 ;;
+esac
+
+STAGE=""
+log()    { echo "$(date -u +%FT%TZ) $*"; }
+notify() { [ -x "$NOTIFY_CMD" ] && "$NOTIFY_CMD" -e "Tiering state backup" -s "$1" -d "$2" -i "$3"; return 0; }
+fail()   { log "FAIL: $1"; notify "Tiering state backup failed" "$1" alert; exit 1; }
+
+rc() { # rclone in a throwaway container; LOCAL is mounted at /data (read-only unless RC_RW=1)
+  local mode=ro; [ "${RC_RW:-0}" = 1 ] && mode=rw
+  timeout "$STEP_TIMEOUT" "$DOCKER" run --rm \
+    -v "$RCLONE_CONFIG_DIR:/config/rclone" -v "$LOCAL:/data:$mode" \
+    "$RCLONE_IMAGE" --config /config/rclone/rclone.conf "$@"
+}
+snapshot() { # SRC DST (container paths): consistent copy of the live database
+  timeout "$STEP_TIMEOUT" "$DOCKER" exec "$CONTAINER" python3 -c \
+    'import sqlite3,sys
+c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True,timeout=30)
+c.execute("VACUUM INTO ?",(sys.argv[2],)); c.close()' "$1" "$2"
+}
+quick_check() { # DB (container path)
+  timeout "$STEP_TIMEOUT" "$DOCKER" exec "$CONTAINER" python3 -c \
+    'import sqlite3,sys
+c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True)
+print("\n".join(r[0] for r in c.execute("PRAGMA quick_check")))' "$1" 2>&1
+}
+require_crypt() {
+  local rname="${REMOTE%%:*}" rtype
+  rtype=$(rc listremotes --long 2>/dev/null | awk -v n="$rname:" '$1==n {print $2}')
+  [ "$rtype" = "crypt" ] && return 0
+  log "remote $rname is ${rtype:-missing}, not crypt: nothing transferred (see backup/README.md)"
+  notify "Tiering state backup not set up" "rclone remote $rname is ${rtype:-missing}; it must be a crypt remote" warning
+  exit 2
+}
+
+backup() {
+  log "=== start (dry=$DRY)"
+  [ "$("$DOCKER" inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = "true" ] \
+    || fail "container $CONTAINER is not running"
+
+  local src
+  src=$("$DOCKER" inspect -f "{{range .Mounts}}{{if eq .Destination \"$STATE_MOUNT\"}}{{.Source}}{{end}}{{end}}" "$CONTAINER" 2>/dev/null)
+  src="$ROOT$src"
+  [ -n "$src" ] && [ -d "$src" ] || fail "no host folder for $STATE_MOUNT in $CONTAINER"
+  [ -f "$src/$DB_NAME" ] || fail "$DB_NAME not found in the state folder"
+  case "$(stat -f -c %T "$src" 2>/dev/null)" in
+    *fuse*) fail "state folder is on a FUSE mount; refusing to read through tierfs" ;;
+  esac
+  local d
+  for d in $DIRS; do [ -d "$src/$d" ] || fail "state folder has no $d/"; done
+
+  [ "$DRY" -eq 1 ] || require_crypt
+
+  STAGE="$src/.offsite-state-tmp"
+  rm -rf "$STAGE"; mkdir -p "$STAGE" || fail "cannot create $STAGE"
+  trap 'rm -rf "$STAGE"' EXIT
+  local cstage="$STATE_MOUNT/.offsite-state-tmp" out
+  snapshot "$STATE_MOUNT/$DB_NAME" "$cstage/$DB_NAME" || fail "snapshot of $DB_NAME failed"
+  [ -s "$STAGE/$DB_NAME" ] || fail "snapshot of $DB_NAME is empty"
+  out=$(quick_check "$cstage/$DB_NAME")
+  [ "$out" = "ok" ] || fail "snapshot of $DB_NAME failed quick_check: $(echo "$out" | head -c 200)"
+  log "snapshot $DB_NAME $(du -h "$STAGE/$DB_NAME" | cut -f1)"
+
+  mkdir -p "$LOCAL" && chmod 700 "$LOCAL" || fail "cannot create $LOCAL"
+  local f="tiering-state_${STAMP}.tar.gz" trc=0
+  # Snapshot first, then the folders: a manifest newer than the snapshot is harmless
+  # (tierfs ignores ids the database does not know), one older would not be.
+  ( umask 077; tar --one-file-system -C "$STAGE" -czf "$LOCAL/$f.part" "$DB_NAME" \
+      -C "$src" $DIRS ) || trc=$?
+  # tar exits 1 when a file changed while it was read (the runner is live): the archive
+  # is still good, and the listing check below catches a truncated one.
+  [ "$trc" -le 1 ] || { rm -f "$LOCAL/$f.part"; fail "tar failed (exit $trc)"; }
+  [ "$trc" -eq 0 ] || log "warning: files changed while archiving"
+  gzip -t "$LOCAL/$f.part" || { rm -f "$LOCAL/$f.part"; fail "archive check failed"; }
+  tar -tzf "$LOCAL/$f.part" | sed 's|^\./||' | grep -qx "$DB_NAME" \
+    || { rm -f "$LOCAL/$f.part"; fail "archive has no $DB_NAME"; }
+  mv "$LOCAL/$f.part" "$LOCAL/$f"
+  log "archived $f $(du -h "$LOCAL/$f" | cut -f1) ($(tar -tzf "$LOCAL/$f" | wc -l) entries)"
+
+  ls -1 "$LOCAL"/tiering-state_*.tar.gz 2>/dev/null | sort | head -n -"$KEEP_LOCAL" | xargs -r rm -f
+
+  if [ "$DRY" -eq 1 ]; then
+    log "dry run: would upload $f to $REMOTE and keep $KEEP_REMOTE remote copies"
+    log "=== done (dry)"; return 0
+  fi
+
+  rc copyto "/data/$f" "$REMOTE/$f" --s3-no-check-bucket --log-level INFO \
+    || fail "$f not uploaded to $REMOTE"
+
+  # Never prune on an empty listing or one that lacks the file just uploaded.
+  local listing old o
+  listing=$(rc lsf "$REMOTE" --files-only 2>/dev/null | grep -E "$NAME_RE" | sort)
+  if ! grep -qx "$f" <<<"$listing"; then
+    log "prune skipped: $f not in the remote listing"
+  else
+    old=$(head -n -"$KEEP_REMOTE" <<<"$listing")
+    for o in $old; do log "prune $o"; rc deletefile "$REMOTE/$o" || log "prune of $o failed"; done
+  fi
+  log "=== ok"
+}
+
+restore() {
+  # Prints to the terminal (and the log). Never overwrites a live state folder.
+  log "=== restore into $RESTORE_DEST"
+  [ "$("$DOCKER" inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = "true" ] \
+    && { log "container $CONTAINER is running: stop it first (docker stop $CONTAINER)"; exit 1; }
+  [ -e "$RESTORE_DEST/$DB_NAME" ] && { log "$RESTORE_DEST/$DB_NAME exists: move it away first"; exit 1; }
+  require_crypt
+  local name="$RESTORE_NAME" listing
+  if [ -z "$name" ]; then
+    listing=$(rc lsf "$REMOTE" --files-only 2>/dev/null | grep -E "$NAME_RE" | sort)
+    name=$(tail -n 1 <<<"$listing")
+    [ -n "$name" ] || { log "no archive in $REMOTE"; exit 1; }
+  fi
+  grep -qE "$NAME_RE" <<<"$name" || { log "bad archive name: $name"; exit 64; }
+  mkdir -p "$LOCAL" "$RESTORE_DEST" && chmod 700 "$LOCAL" || { log "cannot create folders"; exit 1; }
+  RC_RW=1 rc copyto "$REMOTE/$name" "/data/restore-$name" --s3-no-check-bucket || { log "download of $name failed"; exit 1; }
+  local a="$LOCAL/restore-$name"
+  gzip -t "$a" || { log "downloaded archive is corrupt"; rm -f "$a"; exit 1; }
+  tar -xzf "$a" -C "$RESTORE_DEST" || { log "unpack failed"; exit 1; }
+  rm -f "$a" "$RESTORE_DEST/$DB_NAME-wal" "$RESTORE_DEST/$DB_NAME-shm"
+  [ -s "$RESTORE_DEST/$DB_NAME" ] || { log "restored $DB_NAME missing"; exit 1; }
+  log "restored $name into $RESTORE_DEST. Check ownership (chown --reference), then start $CONTAINER."
+  log "=== ok"
+}
+
+mkdir -p "$(dirname "$LOG")" "$(dirname "$LOCK_FILE")"
+exec 9>"$LOCK_FILE"
+flock -n 9 || { echo "already running" >&2; exit 0; }
+if [ "$MODE" = restore ]; then restore 2>&1 | tee -a "$LOG"; exit "${PIPESTATUS[0]}"; fi
+backup >>"$LOG" 2>&1
