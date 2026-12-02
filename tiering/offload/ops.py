@@ -1526,7 +1526,7 @@ def _promote_swap(db, row, lib, stub, tmp, ours_symlink):
     reason = (f"L was replaced during the swap; swap undone; the original is kept at {stub}, "
               "and the file at L is unmanaged")
     st.log_event(db, id, "takeover_orphan", {"stub": stub, "lib": lib, "reason": reason})
-    _fail(db, id, reason, orphan_stub=stub)
+    _fail(db, id, "L replaced", reason=reason, orphan_stub=stub)  # the note the orphan cleanup matches
     return Result(False, "failed", 3, "L replaced during the swap")
 
 
