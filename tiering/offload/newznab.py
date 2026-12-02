@@ -733,6 +733,13 @@ class NewznabClient:
             p = {k: v for k, v in p.items() if k not in ("imdbid", "offset")}
             p["q"] = title
             out = self._read_pages(ix, p, limit)
+        elif not out and tv and tvdb_id and title and season is not None and episode is not None:
+            # tvdbid+season+ep found nothing (an indexer that does not know the id, or maps
+            # the episode another way): ask by title once, the episode twin of the movie
+            # fallback above. Costs one search only when the first returned nothing.
+            p = {k: v for k, v in p.items() if k not in ("tvdbid", "offset")}
+            p["q"] = title
+            out = self._read_pages(ix, p, limit)
         return out
 
     def _read_pages(self, ix: Indexer, p: dict, limit: int) -> list[Release]:

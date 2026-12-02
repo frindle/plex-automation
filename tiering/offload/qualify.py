@@ -54,6 +54,7 @@ from xml.etree.ElementTree import ParseError
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
 from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches, edition_of, language_tags)
+from .newznab import _clean as _nz_clean
 from .nntp_stat import NntpUnavailable, ProviderCfg
 from .usenet_read import CannotTell, UsenetFile
 
@@ -79,6 +80,16 @@ HASH_FAULT_MAX = 2  # chunks one compare waits out like that; more is a read fau
 # edition (a much larger or smaller encode) falls outside and is skipped.
 SIZE_RATIO_MIN = 0.98
 SIZE_RATIO_MAX = 1.25
+# Loose candidates: when no listing carries the local release's name (an obfuscated upload,
+# a renamed re-post), a few listings of about the right size are tried anyway. The name was
+# only ever a filter; the byte-for-byte compare after import is the proof, so a wrong guess
+# costs one grab and an early-failing import. At most LOOSE_GRABS candidates are ever
+# considered for a row (struck ones included, so a struck pair is not replaced for
+# BAD_TTL_S), which bounds the grabs spent on guesses.
+LOOSE_GRABS = 2
+LOOSE_RATIO_MIN = 0.99
+LOOSE_RATIO_MAX = 1.15
+LOOSE_RATIO_TYPICAL = 1.03  # yEnc plus a little par2: listings nearest this rank first
 HOLE_MIN = 4096  # zeroed bytes in L, where the upload holds data, that make L the damaged side
 _ZEROS = b"\0" * (64 << 10)  # a run this long in the remote chunk, not in L: zero-filled
 
@@ -510,10 +521,51 @@ def size_in_ratio(size: int, local_size: int | None) -> bool:
 def _find_exact(found, name: str, local_size: int | None = None):
     """Listings with the exact cleaned title and, when the local size is known, a listing
     size within the sane ratio of it (same title, other edition: skipped)."""
-    want = _clean(name)
+    want = _nz_clean(name)
     for rel in found:
-        if _clean(rel.title) == want and size_in_ratio(getattr(rel, "size", 0), local_size):
+        if _nz_clean(rel.title) == want and size_in_ratio(getattr(rel, "size", 0), local_size):
             yield rel
+
+
+def _looks_obfuscated(title: str) -> bool:
+    """A listing name that is one long token with digits (a hash, a random string): it says
+    nothing about the release, so only its size can place it."""
+    parts = _nz_clean(title).split()
+    return len(parts) == 1 and len(parts[0]) >= 16 and any(c.isdigit() for c in parts[0])
+
+
+def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: int = LOOSE_GRABS):
+    """Up to ``limit`` listings that are not named like the local release but could be it,
+    best first. Needs a known local size and a known listing size near it (0.99-1.15, where
+    NZB overhead puts a real upload). Ranked: the same title (and cut, language) first, then
+    obfuscated names; nearest the typical overhead first inside a tier. A listing with a
+    different, readable name (another title, another cut) is never a candidate. This only
+    chooses what to grab; identity is proven after import, as for any candidate."""
+    if not local_size or local_size <= 0:
+        return []
+    want = _nz_clean(name)
+    title = ident.get("title")
+    own_ed = edition_of(name, title)
+    own_lang = language_tags(name, title)
+    ranked = []
+    for rel in found:
+        size = getattr(rel, "size", 0) or 0
+        if size <= 0 or not LOOSE_RATIO_MIN <= size / local_size <= LOOSE_RATIO_MAX:
+            continue
+        if _nz_clean(rel.title) == want:
+            continue  # an exact listing: the exact pass owns it
+        if (title and title_matches(rel.title, title, ident.get("year"),
+                                    ident.get("season"), ident.get("episode"))
+                and edition_of(rel.title, title) == own_ed
+                and language_tags(rel.title, title) == own_lang):
+            tier = 0
+        elif _looks_obfuscated(rel.title):
+            tier = 1
+        else:
+            continue
+        ranked.append((tier, abs(size / local_size - LOOSE_RATIO_TYPICAL), rel))
+    ranked.sort(key=lambda t: (t[0], t[1]))
+    return [r for _, _, r in ranked[:limit]]
 
 
 def nzb_problem(raw: bytes, local_size: int | None) -> str | None:
@@ -812,6 +864,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     nzb_path = row.get("nzb_path")
     nzb_bytes = None
     own_link = None  # the listing our NZB was grabbed from this time
+    via = None  # "loose" when the listing was not named like the local release
     grabbed = None  # and that listing itself
     try:
         if nzb_path and os.path.exists(nzb_path):
@@ -835,7 +888,11 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 return fail("nzb", "nzb_unsure", why="indexers failed")
             unsure = bool(getattr(found, "partial", False))  # an indexer was not asked
             others = unsure  # trouble that is not the row's
-            for rel in _find_exact(found, name, local_size):
+            exact = list(_find_exact(found, name, local_size))
+            loose = [] if exact else _find_loose(found, name, identity(row), local_size)
+            if loose:
+                via = "loose"
+            for rel in exact or loose:
                 try:
                     nzb_bytes = indexers.fetch_nzb(rel)
                     own_link = rel.link
@@ -886,7 +943,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             if (res := bad_nzb(nzb_bytes, grabbed)) is not None:
                 return res
             nzb_path = archive_nzb(nzb_bytes, archive_dir, name)
-            steps["nzb"] = {"ok": True, "reused": False}
+            steps["nzb"] = {"ok": True, "reused": False, **({"via": via} if via else {})}
     except _ERRORS as e:
         return fail("nzb", "nzb_error", error=type(e).__name__)
     fields["nzb_path"] = nzb_path
@@ -942,6 +999,8 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         if usenet:
             usenet.close()
     info = {k: cmp[k] for k in ("chunks", "rereads", "fixed", "first_bad", "zero_filled")}
+    if via:
+        info["via"] = via
     if cmp.get("read_faults"):
         info["read_faults"] = cmp["read_faults"]
     if cmp.get("usenet_why"):

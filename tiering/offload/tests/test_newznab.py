@@ -61,7 +61,9 @@ def test_no_fallback_when_imdbid_finds_releases_or_there_is_no_title():
             client(s2).search(imdb_id="tt1")
             assert len(s2.queries) == 1  # no title to fall back on
             client(s2).search(title="Show", tvdb_id=5, season=1, episode=1)
-            assert len(s2.queries) == 2  # a tv search is never retried
+            assert len(s2.queries) == 3  # a tv search is retried once by title (see test_loose_candidates)
+            client(s2).search(tvdb_id=5, season=1, episode=1)
+            assert len(s2.queries) == 4  # but not without a title to ask by
         finally:
             s2.close()
     finally:
