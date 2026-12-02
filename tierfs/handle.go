@@ -18,6 +18,11 @@ import (
 // for this long instead of each waiting out their own retry window.
 const failCooldown = 2 * time.Second
 
+// secondaryKeep is how long a stream that a read moved away from is kept for
+// a read that comes back to it. A real seek leaves it unused and it is then
+// cancelled, so a stale request does not hold a slot or keep fetching.
+var secondaryKeep = time.Second
+
 var errHandleClosed = errors.New("handle closed")
 
 // handle is one open file. It owns the stub descriptor and at most one remote
@@ -26,14 +31,20 @@ type handle struct {
 	srv  *Server
 	m    *Manifest
 	ck   *chunkCheck
-	stub *os.File
+	stub *os.File // current stub fd; swapped by freshStub, guarded by stubMu
 
-	mu         sync.Mutex // guards st, lastErr
+	stubMu   sync.RWMutex
+	oldStubs []*os.File // fds replaced by freshStub, closed on Release
+
+	mu         sync.Mutex // guards st, st2, lastErr
 	st         *stream
+	st2        *stream // previous stream, kept so two read positions on one fd do not thrash
 	lastErr    error
 	lastErrAt0 int64 // start of the chunk the last remote error hit
 	lastErrAt  time.Time
 	cur        atomic.Pointer[stream] // mirror of st, so close can cancel without mu
+	cur2       atomic.Pointer[stream] // mirror of st2
+	st2Timer   *time.Timer            // expires st2; guarded by mu
 	closed     atomic.Bool
 	local      atomic.Int64
 	remote     atomic.Int64
@@ -48,17 +59,66 @@ type handle struct {
 	lastW   int64
 }
 
-func (s *Server) openHandle(e *entry) (*handle, error) {
-	m := e.m
+// openStub opens the stub by path. The path is a name in an admin-controlled
+// directory, but check what it really is: a regular file of the size the
+// manifest promises.
+func openStub(m *Manifest) (*os.File, error) {
 	f, err := os.OpenFile(m.StubPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	// The path is a name in an admin-controlled directory, but check what it
-	// really is: a regular file of the size the manifest promises.
 	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() || fi.Size() != m.Size {
 		f.Close()
 		return nil, errors.New("stub is not a regular file of the manifest's size")
+	}
+	return f, nil
+}
+
+// stubFile returns the current stub fd.
+func (h *handle) stubFile() *os.File {
+	h.stubMu.RLock()
+	defer h.stubMu.RUnlock()
+	return h.stub
+}
+
+// freshStub returns the stub fd, first reopening the path if it is no longer
+// the inode the fd was opened on. The promote can rebuild a damaged stub
+// (rename of a new sparse file over the path); the chunks it then lists in the
+// fill file are in the new inode, and the old fd would serve its holes as
+// zeros. If the path cannot be examined the current fd is kept.
+func (h *handle) freshStub() (*os.File, error) {
+	cur := h.stubFile()
+	fi, err := cur.Stat()
+	if err != nil {
+		return cur, nil
+	}
+	pi, err := os.Lstat(h.m.StubPath)
+	if err != nil || os.SameFile(fi, pi) {
+		return cur, nil
+	}
+	h.stubMu.Lock()
+	defer h.stubMu.Unlock()
+	if h.closed.Load() {
+		return nil, errHandleClosed
+	}
+	if h.stub != cur { // another reader already swapped
+		return h.stub, nil
+	}
+	f, err := openStub(h.m)
+	if err != nil {
+		return nil, err
+	}
+	// Keep the old fd open: a concurrent reader may still be on it.
+	h.oldStubs = append(h.oldStubs, cur)
+	h.stub = f
+	return f, nil
+}
+
+func (s *Server) openHandle(e *entry) (*handle, error) {
+	m := e.m
+	f, err := openStub(m)
+	if err != nil {
+		return nil, err
 	}
 	h := &handle{srv: s, m: m, stub: f, ck: &chunkCheck{base: m.HeadLen, size: m.ChunkSize, sums: e.sums, pending: m.Pending},
 		fill: newFillView(filepath.Join(s.cfg.Manifests, m.ID+".fill"))}
@@ -111,7 +171,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 				h.srv.ev.Emit(m.ID, "remote_read", h.local.Load(), h.remote.Load())
 			}
 		} else {
-			if _, err := h.stub.ReadAt(p, sg.Off); err != nil {
+			if _, err := h.stubFile().ReadAt(p, sg.Off); err != nil {
 				log.Printf("read %s: stub offset %d: %v", m.ID, sg.Off, err)
 				return nil, syscall.EIO
 			}
@@ -150,6 +210,57 @@ func (h *handle) dropStream() {
 	}
 }
 
+// demoteStream keeps the current stream as the secondary one (closing the
+// previous secondary) so a read at a distant second position can come back to
+// it. h.mu must be held.
+func (h *handle) demoteStream() {
+	if h.st2 != nil {
+		h.st2.Close()
+	}
+	h.st2 = h.st
+	h.cur2.Store(h.st)
+	h.st = nil
+	h.cur.Store(nil)
+	h.armSecondary()
+}
+
+// armSecondary (re)starts the expiry of the secondary stream. h.mu must be held.
+func (h *handle) armSecondary() {
+	if h.st2Timer != nil {
+		h.st2Timer.Stop()
+		h.st2Timer = nil
+	}
+	s := h.st2
+	if s == nil {
+		return
+	}
+	h.st2Timer = time.AfterFunc(secondaryKeep, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.st2 == s {
+			s.Close()
+			h.st2 = nil
+			h.cur2.Store(nil)
+		}
+	})
+}
+
+// pickStream makes the stream that covers off the current one, if either does.
+// h.mu must be held.
+func (h *handle) pickStream(off int64) bool {
+	if h.st != nil && h.st.covers(off) {
+		return true
+	}
+	if h.st2 != nil && h.st2.covers(off) {
+		h.st, h.st2 = h.st2, h.st
+		h.cur.Store(h.st)
+		h.cur2.Store(h.st2)
+		h.armSecondary()
+		return true
+	}
+	return false
+}
+
 // maybeWarm starts the remote stream at head_len once a head read gets within
 // the last quarter of the head, so the middle is already flowing when the
 // reader gets there.
@@ -166,10 +277,10 @@ func (h *handle) maybeWarm(readEnd int64) {
 	// is left alone.
 	// An evicted stream that still holds the start of the middle is kept:
 	// restarting it would refetch the read-ahead for nothing.
-	if h.st != nil && h.st.covers(h.m.HeadLen) {
+	if h.pickStream(h.m.HeadLen) {
 		return
 	}
-	h.dropStream()
+	h.demoteStream()
 	h.startStream(h.m.HeadLen, true)
 }
 
@@ -183,8 +294,8 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64) error {
 		return h.lastErr // only the region that just failed fails fast
 	}
 	for attempt := 0; attempt < 4; attempt++ {
-		if h.st == nil || !h.st.covers(off) {
-			h.dropStream() // cancels the old request at once
+		if !h.pickStream(off) {
+			h.demoteStream() // keep the old one for a second read position
 			h.newStream(off)
 		}
 		err := h.st.readAt(ctx, p, off)
@@ -220,10 +331,26 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	if s := h.cur.Load(); s != nil {
 		s.Close()
 	}
+	if s := h.cur2.Load(); s != nil {
+		s.Close()
+	}
 	h.mu.Lock()
 	h.dropStream()
+	if h.st2 != nil {
+		h.st2.Close()
+		h.st2 = nil
+	}
+	if h.st2Timer != nil {
+		h.st2Timer.Stop()
+	}
 	h.mu.Unlock()
+	h.stubMu.Lock()
 	h.stub.Close()
+	for _, f := range h.oldStubs {
+		f.Close()
+	}
+	h.oldStubs = nil
+	h.stubMu.Unlock()
 	h.srv.m.OpenHandles.Add(-1)
 	h.srv.ev.Emit(h.m.ID, "close", h.local.Load(), h.remote.Load())
 	return 0
