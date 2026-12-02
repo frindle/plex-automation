@@ -57,6 +57,7 @@ REGISTER_BAD_FRAC = 0.05  # missing_local + ambiguous over this share of listed 
 RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
 # ops.UNOBTAINABLE_REASONS: a promote that ends failed with one of these cannot get the exact remote copy
 BUSY_PREFIX = "busy:"  # ops._BUSY: another operation holds the id's lock
+BUSY_ALERT_S = 6 * 3600  # a lock held this long (a hung restore elsewhere) is worth one alert
 UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote permanently short": "remote permanently short on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
@@ -676,6 +677,7 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
+        self.busy_since: dict = {}  # id -> first time a promote or demote found its lock held (until it does not)
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
         self.hash_fails: dict = {}  # id -> stopped hash builds this process
@@ -2695,6 +2697,8 @@ class Runner:
                 self.watched.pop(id, None)
 
     def _after(self, db, id, what, res):
+        if not str(res.reason or "").startswith(BUSY_PREFIX):
+            self.busy_since.pop(id, None)
         if res.ok:
             log.info("%s %s done: state=%s", what, id, res.state)
             self.fails.pop(id, None)
@@ -2708,6 +2712,11 @@ class Runner:
             # another worker holds this id's lock (a switch, a restore, a second promote): that is
             # busy, not a failure. No backoff, no failure count, no alert; the next pass asks again.
             log.info("%s %s skipped: another operation holds its lock", what, id)
+            now = self.clock()
+            first = self.busy_since.setdefault(id, now)
+            if now - first >= BUSY_ALERT_S and (what + "_lock_held", str(id)) not in self.ops_alerted:
+                self.ops_alerted.add((what + "_lock_held", str(id)))
+                self._alert(what + "_lock_held", id, held_hours=round((now - first) / 3600, 1))
             return
         log.warning("%s %s not done: %s (state=%s)", what, id, res.reason, res.state)
         self._backoff(id, what, res.reason)

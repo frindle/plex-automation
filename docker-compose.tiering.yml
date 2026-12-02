@@ -132,8 +132,8 @@ services:
       ESCALATION_REPO: "${ESCALATION_REPO:-}"
       # off | dry | on. With the three above set, the default is dry: count and log, send nothing.
       ESCALATION_MODE: "${ESCALATION_MODE:-}"
-      # Where alerts (TIERING_ALERTS lines) are delivered, as a JSON POST: a Home Assistant webhook, an ntfy
-      # topic, any endpoint. Unset: alerts reach only the alerts file and the log, and the runner says so loudly.
+      # Alerts go to $TIERING_API/tiering/alert (arr-webhook's /digest) with no setting. Set this to POST them
+      # somewhere else as well-formed JSON (Home Assistant, a private ntfy topic); the body then has no paths.
       TIERING_ALERT_WEBHOOK_URL: "${TIERING_ALERT_WEBHOOK_URL:-}"
       TIERING_ALERT_WEBHOOK_TOKEN: "${TIERING_ALERT_WEBHOOK_TOKEN:-}"
     # Both /healthz endpoints (tierfs and the runner); a paused runner counts as healthy.

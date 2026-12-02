@@ -16,8 +16,13 @@ private.
 
 A report is posted when its count reaches 1, 3, 10, 30 or 100 (not before the lane's
 ``min_count``), so one bad night costs a handful of small requests at most.  The count is
-kept in a state file, so a restart does not start it again, and a fingerprint the queue
-refused (422, private) is never sent again.  Nothing here raises: a failed report must
+kept in a state file (read, merged and written under a file lock), so a restart does not start it
+again, and a fingerprint the queue refused (422, private) is never sent again.  A network error
+or 5xx is retried later (10 minutes, doubling to a day); 400, 401 and 422 are not
+retried until the next count step.  ``first_day`` never goes back more than 59 days.  Rows not
+seen for 59 days expire, and a component keeps 20 live fingerprints (the least recently seen goes).
+Only a code-fixable report in a local lane carries a pointer and a fixture; a needs-a-person
+report never asks for a fix task.  Nothing here raises: a failed report must
 never fail the work that noticed the problem.
 
 Components (the intake registers the same names):
@@ -45,11 +50,20 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
+try:
+    import fcntl
+except ImportError:  # not POSIX: no file lock
+    fcntl = None
+
 log = logging.getLogger(__name__)
 
 ROUTE = "/api/escalations"
 POST_AT = (1, 3, 10, 30, 100)
-MAX_KINDS = 20
+MAX_KINDS = 20  # live (not refused) fingerprints kept per component; the least recently seen goes first
+MAX_REFUSED = 200  # fingerprints the queue refused (422), kept so they are never sent again
+WINDOW_DAYS = 59  # the intake takes first_day and last_day within 60 days; rows older than this expire
+BACKOFF_S = 600.0  # after a network error or 5xx, the next try waits this, doubling, up to a day
+BACKOFF_MAX_S = 86400.0
 MAX_SHAPE_LINES = 60
 MAX_DEPTH = 6
 
@@ -65,6 +79,23 @@ ATTR_NAMES = frozenset("""
 size category guid files grabs usenetdate password imdb imdbid tvdbid tmdbid rageid season episode
 resolution video audio poster group nfo coverurl
 """.split())
+# Key names a JSON shape may keep (arr and Plex field names); any other key is written ``x``, so a map keyed
+# by a title, a path or an id leaks nothing.
+JSON_KEYS = frozenset("""
+id title name path size year status state type message version records page pageSize totalRecords sortKey
+sortDirection error errors level time source added monitored hasFile movieFile episodeFile series season
+seasonNumber episodeNumber episode seasons statistics quality quality_ revision resolution mediaInfo videoCodec
+audioCodec runTime relativePath folder tmdbId tvdbId imdbId qualityProfileId profileId rootFolderPath
+languages language customFormats episodeFileCount sizeOnDisk releaseGroup sceneName dateAdded overview
+downloadId protocol indexer seeders leechers age ageHours approved rejected rejections MediaContainer
+Metadata Media Part Stream Directory Video Location key ratingKey guid librarySectionID librarySectionTitle
+duration container file bitrate width height videoResolution audioChannels codec streamType index
+addedAt updatedAt viewCount lastViewedAt originallyAvailableAt summary tagline studio contentRating
+rating audienceRating size_ identifier machineIdentifier friendlyName platform platformVersion
+product productVersion sessions Session Player User Part Genre Role Director Writer Country Collection
+allowSync Hub Setting hubKey totalSize offset limit data results items records_ count
+""".split())
+_JSON_KEY = re.compile(r"\A[A-Za-z][A-Za-z0-9_]{0,31}\Z")
 _LOCAL = re.compile(r"\A(?:\{[^}]*\})?(.*)\Z", re.S)
 
 
@@ -117,6 +148,12 @@ def shape_of(raw: bytes) -> str:
     return "\n".join(lines) + "\n"
 
 
+def json_key(k) -> str:
+    """A JSON key as it may appear in a shape: only a known field name, else ``x``."""
+    k = str(k)
+    return k if k in JSON_KEYS and _JSON_KEY.match(k) else "x"
+
+
 def shape_of_json(raw: bytes) -> str:
     """The structure of a JSON answer with every value left out: key names (clipped, sanitized)
     and value types only."""
@@ -135,8 +172,14 @@ def shape_of_json(raw: bytes) -> str:
             return
         pad = "  " * depth
         if isinstance(v, dict):
-            for k in sorted(v)[:12]:
-                lines.append("%s%s: %s" % (pad, sanitize(str(k))[:32], type(v[k]).__name__))
+            seen_x = set()
+            for k in sorted(v, key=str)[:12]:
+                name = json_key(k)
+                if name == "x":  # one line per value type for the keys that are not field names
+                    if type(v[k]).__name__ in seen_x:
+                        continue
+                    seen_x.add(type(v[k]).__name__)
+                lines.append("%s%s: %s" % (pad, name, type(v[k]).__name__))
                 if depth < 3 and isinstance(v[k], (dict, list)):
                     walk(v[k], depth + 1)
         elif isinstance(v, list) and v:
@@ -242,58 +285,117 @@ def fingerprint(*parts: str) -> str:
     return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 
+_OPENER = urllib.request.build_opener(type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), {
+    "redirect_request": lambda self, *a, **kw: None}))  # the Bearer header must not follow a redirect
+
+
 class Reporter:
     """Counts failures by signal and shape and posts the ones that are due.
 
     ``mode``: ``on`` posts, ``dry`` counts, persists and logs what would be posted, ``off`` does nothing.
-    ``state_path``: where counts and refused fingerprints are kept across restarts (None: in memory only)."""
+    ``state_path``: where counts and refused fingerprints are kept across restarts (None: in memory only).
+    The file is shared by components and processes: every write holds a file lock and merges what is on disk."""
 
     def __init__(self, repo: str, component: str, url: str, token: str, *, opener=None,
                  today=lambda: dt.date.today().isoformat(), timeout: float = 5.0, mode: str = "on",
-                 state_path: str | None = None, retries: int = 2, sleep=time.sleep):
+                 state_path: str | None = None, retries: int = 2, sleep=time.sleep, now=time.time):
         self.repo, self.component = repo, component
         self.url, self.token = url.rstrip("/") + ROUTE, token
         self.mode = mode if mode in ("on", "dry", "off") else "dry"
-        self._open = opener or urllib.request.urlopen
-        self._today, self._timeout = today, timeout
+        self._open = opener or _OPENER.open
+        self._today, self._timeout, self._now = today, timeout, now
         self._path, self._retries, self._sleep = state_path, max(0, retries), sleep
         self._mu = threading.Lock()
         self._rows: dict = {}
+        self._dropped: set = set()  # rows this process expired or evicted: not to be merged back from disk
+        self._inflight: set = set()
         self._load()
 
     # ---- persistence
+    @staticmethod
+    def _merge(a: dict, b: dict) -> dict:
+        """Two views of one fingerprint (this process and the file): the larger count, a refusal kept."""
+        out = dict(a)
+        out["count"] = max(int(a.get("count", 0)), int(b.get("count", 0)))
+        if "posted" in a or "posted" in b:
+            out["posted"] = max(int(a.get("posted", 0)), int(b.get("posted", 0)))
+        out["first"] = min(a.get("first") or b.get("first") or "", b.get("first") or a.get("first") or "")
+        out["last"] = max(a.get("last") or "", b.get("last") or "")
+        if a.get("refused") or b.get("refused"):
+            out["refused"] = True
+            out.pop("pending", None)
+            out.pop("retry_at", None)
+        return out
+
+    def _day_ago(self, days: int) -> str:
+        return (dt.date.fromisoformat(self._today()) - dt.timedelta(days=days)).isoformat()
+
+    def _expire(self) -> None:
+        """Drop rows not seen for the intake's window, and the oldest refused ones past MAX_REFUSED."""
+        try:
+            cut = self._day_ago(WINDOW_DAYS)
+            for k in [k for k, r in self._rows.items() if not r.get("refused") and (r.get("last") or "") < cut]:
+                self._rows.pop(k)
+                self._dropped.add(k)
+            refused = sorted((k for k, r in self._rows.items() if r.get("refused")),
+                             key=lambda k: self._rows[k].get("last") or "")
+            for k in refused[: max(0, len(refused) - MAX_REFUSED)]:
+                self._rows.pop(k)
+                self._dropped.add(k)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _own(self, rows) -> dict:
+        return {k: v for k, v in (rows or {}).items() if isinstance(v, dict) and isinstance(v.get("count"), int)
+                and k.startswith(self.component + ":")}
+
     def _load(self) -> None:
         if not self._path:
             return
         try:
             with open(self._path) as fh:
                 data = json.load(fh)
-            rows = data.get("rows") if isinstance(data, dict) else None
-            if isinstance(rows, dict):
-                self._rows = {k: v for k, v in rows.items() if isinstance(v, dict) and isinstance(v.get("count"), int)
-                              and k.startswith(self.component + ":")}
+            self._rows = self._own(data.get("rows") if isinstance(data, dict) else None)
         except (OSError, ValueError):
             self._rows = {}
+        self._expire()
 
     def _save(self) -> None:
+        """Read, merge and replace the state file under an exclusive lock (other components and processes
+        write it too).  Called with ``self._mu`` held."""
         if not self._path:
             return
+        lock = None
         try:
+            d = os.path.dirname(os.path.abspath(self._path))
+            if fcntl is not None:
+                lock = open(self._path + ".lock", "a")
+                fcntl.flock(lock, fcntl.LOCK_EX)
             keep: dict = {}
+            disk: dict = {}
             try:
-                with open(self._path) as fh:  # other components share the file
+                with open(self._path) as fh:
                     cur = json.load(fh)
-                keep = {k: v for k, v in (cur.get("rows") or {}).items() if not k.startswith(self.component + ":")}
+                rows = cur.get("rows") or {}
+                keep = {k: v for k, v in rows.items() if not k.startswith(self.component + ":")}
+                disk = self._own(rows)
             except (OSError, ValueError, AttributeError):
                 pass
+            for k, v in disk.items():  # another process of this component wrote it: take its view in
+                if k in self._rows:
+                    self._rows[k] = self._merge(self._rows[k], v)
+                elif k not in self._dropped:
+                    self._rows[k] = v
             keep.update(self._rows)
-            d = os.path.dirname(os.path.abspath(self._path))
             fd, tmp = tempfile.mkstemp(prefix=".esc", dir=d)
             with os.fdopen(fd, "w") as fh:
                 json.dump({"rows": keep}, fh, sort_keys=True)
             os.replace(tmp, self._path)
         except Exception as exc:  # noqa: BLE001
             log.info("escalation: state not saved (%s)", type(exc).__name__)
+        finally:
+            if lock is not None:
+                lock.close()  # closing releases the flock
 
     # ---- entry points
     def note_status(self, status: int, signal: str | None = None, raw: bytes = b"") -> bool:
@@ -301,6 +403,17 @@ class Reporter:
         try:
             c = classify_status(int(status))
             return bool(c) and self.note(c[0], signal or c[1], raw or _Label("status %d" % int(status)))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def note_not_json(self, raw: bytes, fn: str | None = None) -> bool:
+        """An app answered something that is not JSON.  A login page (an auth proxy in front) needs a
+        person; anything else is a code-fixable schema fault."""
+        try:
+            raw = bytes(raw or b"")
+            if shape_of_json(raw).startswith("not json: html page"):
+                return self.note(NEEDS_PERSON, "auth-refused", _Label("login page"))
+            return self.note("schema", "answer-not-json", raw, fn=fn)
         except Exception:  # noqa: BLE001
             return False
 
@@ -347,25 +460,33 @@ class Reporter:
         with self._mu:
             row = self._rows.get(key)
             if row is None:
-                if len(self._rows) >= MAX_KINDS:
-                    return False
+                self._expire()
+                live = sorted((k for k, r in self._rows.items() if not r.get("refused")),
+                              key=lambda k: self._rows[k].get("last") or "")
+                for k in live[: max(0, len(live) - MAX_KINDS + 1)]:  # make room: the least recently seen goes
+                    self._rows.pop(k)
+                    self._dropped.add(k)
                 row = self._rows[key] = {"count": 0, "first": self._today()}
+                self._dropped.discard(key)
             if row.get("refused"):  # the queue answered 422 once: never again
                 return False
             row["count"] += 1
             row["last"] = self._today()
             n = row["count"]
-            due = n >= min_count(self.component) and (n in POST_AT or row.get("pending"))
+            retry_due = bool(row.get("pending")) and self._now() >= float(row.get("retry_at") or 0)
+            due = n >= min_count(self.component) and (n in POST_AT or retry_due) and key not in self._inflight
             if not due:
                 self._save()
                 return False
+            # the intake takes days within 60 of today: a row older than that is sent as if it began 59 days ago
+            first = max(row["first"], self._day_ago(WINDOW_DAYS))
             body = {"repo": self.repo, "component": self.component, "error_class": cls,
                     "signal": signal, "fingerprint": fp, "count": n,
-                    "first_day": row["first"], "last_day": row["last"],
+                    "first_day": first, "last_day": row["last"],
                     "fields": {"answer": sanitize(shape.split("\n", 1)[0])[:160]}}
             if kind:
                 body["fields"]["kind"] = kind
-            ptr = self._pointer(fn, files)
+            ptr = self._pointer(fn, files) if cls == CODE_FIXABLE else None  # a person acts on the rest: no task
             if ptr is not None:
                 body["pointer"] = ptr
                 body["fixture"] = {"name": "%s-%s.txt" % (signal, fp[:8]), "text": shape[:16000]}
@@ -373,19 +494,37 @@ class Reporter:
                 log.info("escalation (dry): component=%s signal=%s count=%d class=%s", self.component, signal, n, cls)
                 self._save()
                 return False
-            ok, refused = self._post(body)
-            row["pending"] = not ok and not refused
-            if ok:
-                row["posted"] = n
-            if refused:
-                row["refused"] = True
+            self._inflight.add(key)
             self._save()
+        # the POST (and its retries) runs outside the lock: other threads keep counting meanwhile
+        try:
+            ok, refused, retry = self._post(body)
+        finally:
+            with self._mu:
+                self._inflight.discard(key)
+        with self._mu:
+            row = self._rows.get(key)
+            if row is not None:
+                if ok:
+                    row["posted"] = n
+                if retry:  # network error or 5xx: try again later, backing off up to a day
+                    fails = int(row.get("fails", 0)) + 1
+                    row.update(pending=True, fails=fails,
+                               retry_at=self._now() + min(BACKOFF_S * 2 ** (fails - 1), BACKOFF_MAX_S))
+                else:  # accepted, or an answer a retry cannot change (400, 401, 422)
+                    for k in ("pending", "fails", "retry_at"):
+                        row.pop(k, None)
+                if refused:
+                    row["refused"] = True
+                self._save()
         log.info("escalation: component=%s signal=%s count=%d sent=%s", self.component, signal, n, ok)
         return ok
 
     def _post(self, body: dict):
-        """(accepted, refused).  Retries only network errors and 5xx; 400, 401, 422 and 503 are final for now."""
+        """(accepted, refused, retry_later).  Retries within the call only network errors and 5xx; 400, 401,
+        422 are final (retry_later False) and a later note does not send again until the next count step."""
         data = json.dumps(body).encode()
+        status = 0
         for attempt in range(self._retries + 1):
             req = urllib.request.Request(self.url, data=data, method="POST", headers={
                 "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
@@ -398,14 +537,14 @@ class Reporter:
                 status = 0
                 log.info("escalation: post failed (%s)", type(exc).__name__)
             if 200 <= status < 300:
-                return True, False
+                return True, False, False
             if status == 422:
-                return False, True
-            if 0 < status < 500 or status == 503:
-                return False, False  # 400, 401, 503: retrying cannot help
+                return False, True, False
+            if 0 < status < 500:
+                return False, False, False
             if attempt < self._retries:
                 self._sleep(0.5 * 2 ** attempt)
-        return False, False
+        return False, False, True
 
 
 def from_env(component: str, env=None, **kw) -> Reporter | None:

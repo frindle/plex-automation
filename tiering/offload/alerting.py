@@ -1,18 +1,25 @@
-"""Where tiering alerts go: the alerts file plus one outbound webhook.
+"""Where tiering alerts go: the alerts file plus one outbound POST.
 
 ``Runner._alert`` and ``restub._alert`` always append a JSON line to ``TIERING_ALERTS``, but
 nothing reads that file, and the Pushover path in ``arr-webhook.py`` has no credentials in
-production.  An alert nobody sees is not an alert.  This module is the one documented
-delivery path: with ``TIERING_ALERT_WEBHOOK_URL`` set, every alert is also POSTed to it as
-JSON (point it at a Home Assistant webhook, an ntfy topic, or any endpoint that takes JSON).
+production.  This module is the one documented delivery path, and it works in production
+without a new secret: every alert is POSTed as JSON to the arr-webhook that the runner
+already requires (``TIERING_API``), at ``/tiering/alert``.  arr-webhook writes it to its
+activity log, so it shows in ``/digest`` (the page Penn reviews), and pushes it through
+Pushover when ``PUSHOVER_TOKEN`` and ``PUSHOVER_USER`` are ever set there.  That is a page to
+look at, not a push, until one of those is provisioned.
 
 Environment:
-  TIERING_ALERT_WEBHOOK_URL    http(s) URL to POST to.  Unset: alerts reach the file and the log only,
-                               and the process logs that loudly at start-up and on every alert.
-  TIERING_ALERT_WEBHOOK_TOKEN  optional, sent as ``Authorization: Bearer <token>``.
+  TIERING_API                  already required: the arr-webhook URL.  Alerts go to ``$TIERING_API/tiering/alert``.
+  TIERING_ALERT_WEBHOOK_URL    optional: POST here instead (Home Assistant, ntfy, any JSON endpoint).  Such a
+                               body carries no ``lib_path``/path fields.  A public ntfy topic is world-readable:
+                               use a private one.
+  TIERING_ALERT_WEBHOOK_TOKEN  optional, sent as ``Authorization: Bearer <token>`` (never followed to a redirect).
+Neither set: alerts reach the file and the log only, and the process logs that loudly at start-up and on alerts.
 
 The body is ``{"title", "message", "kind", "id", "detail"}``; ``message`` is a short plain-text line.
-Delivery never raises and never blocks the caller (a short daemon thread does the POST).
+Delivery never raises and never blocks the caller: a short thread does the POST.  The thread is not a
+daemon, so a short-lived process (restub, --switch-live) waits for it (at most the timeout) before it exits.
 """
 from __future__ import annotations
 
@@ -25,10 +32,21 @@ import urllib.request
 log = logging.getLogger(__name__)
 
 URL_VAR = "TIERING_ALERT_WEBHOOK_URL"
+API_VAR = "TIERING_API"
+API_ROUTE = "/tiering/alert"
+PATH_KEYS = ("lib_path", "path", "paths", "stub", "dest")
 TOKEN_VAR = "TIERING_ALERT_WEBHOOK_TOKEN"
 TIMEOUT_S = 8.0
 MAX_VALUE = 300
 LOUD_EVERY_S = 3600.0  # the "no channel" error repeats at most this often
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):  # the Bearer header must not follow a redirect to another host
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _clip(v):
@@ -38,13 +56,15 @@ def _clip(v):
 
 class Sender:
     def __init__(self, url: str, token: str = "", *, opener=None, timeout: float = TIMEOUT_S,
-                 background: bool = True):
+                 background: bool = True, include_paths: bool = True):
         self.url, self.token = url, token
-        self._open = opener or urllib.request.urlopen
+        self._open = opener or _OPENER.open
         self._timeout, self._background = timeout, background
+        self.include_paths = include_paths  # False for an outside endpoint: no library paths leave the host
 
     def body(self, kind: str, id, detail: dict) -> dict:
-        d = {str(k): _clip(v) for k, v in (detail or {}).items()}
+        d = {str(k): _clip(v) for k, v in (detail or {}).items()
+             if self.include_paths or str(k) not in PATH_KEYS}
         why = d.get("reason")
         return {"title": "plex tiering: " + kind, "message": "%s id=%s%s" % (
             kind, id, " (%s)" % why if why else ""), "kind": kind, "id": str(id), "detail": d}
@@ -71,7 +91,7 @@ class Sender:
             body = self.body(kind, id, detail or {})
             if not self._background:
                 return self._post(body)
-            threading.Thread(target=self._post, args=(body,), daemon=True).start()
+            threading.Thread(target=self._post, args=(body,), daemon=False, name="alert-post").start()
             return True
         except Exception as exc:
             log.error("alert webhook failed kind=%s (%s)", kind, type(exc).__name__)
@@ -80,11 +100,15 @@ class Sender:
 
 def from_env(env) -> Sender | None:
     url = (env.get(URL_VAR) or "").strip()
-    if not url.startswith(("http://", "https://")):
-        if url:
-            log.error("%s is not an http(s) URL: alerts are NOT delivered anywhere", URL_VAR)
-        return None
-    return Sender(url, (env.get(TOKEN_VAR) or "").strip())
+    if url:
+        if not url.startswith(("http://", "https://")):
+            log.error("%s is not an http(s) URL: using %s if set", URL_VAR, API_VAR)
+        else:
+            return Sender(url, (env.get(TOKEN_VAR) or "").strip(), include_paths=False)
+    api = (env.get(API_VAR) or "").strip().rstrip("/")
+    if api.startswith(("http://", "https://")):
+        return Sender(api + API_ROUTE, "")
+    return None
 
 
 class Channel:
@@ -97,14 +121,14 @@ class Channel:
         if self.sender is None:
             self._loud(force=True)
         else:
-            log.info("alerts are delivered to the webhook in %s", URL_VAR)
+            log.info("alerts are delivered to %s", URL_VAR if not self.sender.include_paths else API_VAR + API_ROUTE)
 
     def _loud(self, force=False) -> None:
         now = self._clock()
         if force or self._last_loud is None or now - self._last_loud >= LOUD_EVERY_S:
             self._last_loud = now
-            log.error("NO ALERT CHANNEL: %s is not set, so alerts reach only the alerts file and this log. "
-                      "Nobody will be told. Set %s (see tiering/README.md).", URL_VAR, URL_VAR)
+            log.error("NO ALERT CHANNEL: neither %s nor %s is set, so alerts reach only the alerts file and this log. "
+                      "Nobody will be told (see tiering/README.md).", API_VAR, URL_VAR)
 
     def deliver(self, kind: str, id, detail: dict | None = None) -> bool:
         if self.sender is None:

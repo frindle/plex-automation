@@ -212,6 +212,21 @@ def removed_tick(io, state, who, items):
 
 # ── 3. broken library files ───────────────────────────────────────────────────
 
+def _escalate(component, error_class, signal, raw, fn):
+    """Tell the escalation reporter (off unless ESCALATION_* is set, see tiering/offload/escalate.py).
+    Never raises, so a failed report cannot fail the work that noticed the problem."""
+    try:
+        try:
+            import escalate as mod  # copied beside the app in the image
+        except ImportError:
+            from tiering.offload import escalate as mod
+        rep = mod.shared(component)
+        if rep is not None:
+            rep.note(error_class, signal, raw, fn=fn)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def mediainfo_error_paths(records):
     """{path: newest error time} from arr log records."""
     out = {}
@@ -346,6 +361,7 @@ def broken_files_pass(io, state, now, apply=False):
                 continue   # already found readable after this error; no new error since
             if path not in broken:
                 broken[path] = {'who': who, 'first_error': err_time, 'state': 'new'}
+                _escalate('mediainfo', 'parse', 'mediainfo-unparsed', b'mediainfo error', 'mediainfo_error_paths')
             broken[path]['last_error'] = err_time
     state['fine'] = fine = {p: t for p, t in fine.items() if p in seen_paths}
     # Entries no longer in either log and never confirmed are dropped; confirmed ones are kept until fixed.
