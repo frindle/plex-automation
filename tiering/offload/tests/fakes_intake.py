@@ -507,6 +507,12 @@ class _ArrHandler(_Quiet):
                 return
         elif u.path == "/api/v3/series":
             data = o.series
+        elif u.path == "/api/v3/queue/details":
+            # the download queue, narrowed like the arr does by movieId, or seriesId and episodeIds
+            want = {k: int(v[0]) for k, v in q.items() if k in ("movieId", "seriesId", "episodeIds")}
+            want["episodeId"] = want.pop("episodeIds", None)
+            data = [e for e in o.queue
+                    if all(e.get(k) == v for k, v in want.items() if v is not None)]
         elif u.path == "/api/v3/episode":
             data = o.episodes.get(int(q["seriesId"][0]), [])
         else:
@@ -599,6 +605,7 @@ class FakeArr(_Server):
         self.fail = False
         self.fail_code, self.retry_after = 500, None
         self.delete_fails_if = None  # callable -> True: a file DELETE answers 500 (recycle bin)
+        self.queue = []  # download queue entries: {"movieId"} or {"seriesId", "episodeId"}
         super().__init__(_ArrHandler)
 
     def item(self, path):

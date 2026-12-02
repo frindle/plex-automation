@@ -1,24 +1,41 @@
 name: Tiering
 
+# offload-tests is a required check on main, so it runs on every PR and reports success
+# straight away when nothing under tiering/ changed (a required check that never runs
+# would block the PR forever).
 on:
   push:
     branches: [main]
     paths: ["tiering/**", ".github/workflows/tiering.yml"]
   pull_request:
     branches: [main]
-    paths: ["tiering/**", ".github/workflows/tiering.yml"]
 
 jobs:
   offload-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+        with:
+          fetch-depth: 0
+      - id: changed
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -z "$BASE" ] || git diff --name-only "$BASE"...HEAD | grep -qE '^(tiering/|\.github/workflows/tiering\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "nothing under tiering/ changed: offload tests skipped"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changed.outputs.run == 'true'
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
-      - run: pip install pytest ruff blake3
+      - if: steps.changed.outputs.run == 'true'
+        run: pip install pytest ruff blake3
       # Exit code 5 means no tests were collected yet.
-      - run: |
+      - if: steps.changed.outputs.run == 'true'
+        run: |
           if [ -d tiering/offload ]; then
             ruff check tiering/offload
             python -m pytest -q tiering/offload || [ $? -eq 5 ]

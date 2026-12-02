@@ -410,6 +410,7 @@ def test_locate_picks_the_movie_by_its_own_imdb_id_not_the_whole_library():
                         {**movie(2, 20, "/share/B/b.mkv"), "imdbId": "tt2", "hasFile": False,
                          "movieFile": None},
                         {**movie(3, 30, "/share/C/c.mkv"), "imdbId": "tt3"}])
+    a.queue = [{"movieId": 3}]  # only movie 3 is downloading
     try:
         arrs = arrs_for(a)
         out = arrs.locate({"kind": "movie", "imdb_id": "tt2"})
@@ -417,7 +418,7 @@ def test_locate_picks_the_movie_by_its_own_imdb_id_not_the_whole_library():
     finally:
         a.close()
     assert out == {"paths": [], "has_file": False, "queued": False}
-    assert hit["paths"] == ["/share/C/c.mkv"] and hit["has_file"] is True
+    assert hit["paths"] == ["/share/C/c.mkv"] and hit["has_file"] is True and hit["queued"] is True
 
 
 def test_arr_item_of_another_title_at_the_path_is_not_deleted():
