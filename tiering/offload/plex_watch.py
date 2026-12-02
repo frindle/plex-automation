@@ -9,6 +9,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from urllib.parse import quote, urlencode
 
 PAGE = 200
@@ -19,9 +20,9 @@ class PlexError(RuntimeError):
     pass
 
 
-def _get(path, params=None, start=None, size=None):
+def _get(path, params=None, start=None, size=None, token=None):
     base = os.environ.get("PLEX_URL", "").rstrip("/")
-    token = os.environ.get("PLEX_TOKEN", "")
+    token = token or os.environ.get("PLEX_TOKEN", "")
     if not base or not token:
         raise PlexError("PLEX_URL and PLEX_TOKEN must be set")
     url = base + path
@@ -41,10 +42,10 @@ def _get(path, params=None, start=None, size=None):
         raise PlexError(f"GET {path} failed: {type(e).__name__}") from None
 
 
-def _paged(path, params=None):
+def _paged(path, params=None, token=None):
     out, start = [], 0
     while True:
-        mc = _get(path, params, start, PAGE)
+        mc = _get(path, params, start, PAGE, token=token)
         rows = mc.get("Metadata") or []
         out.extend(rows)
         total = mc.get("totalSize")
@@ -123,7 +124,8 @@ def play_history(since_ts):
             gp = str(r["grandparentKey"]).rstrip("/").rsplit("/", 1)[-1] or None  # history rows carry grandparentKey
         out.append({"ratingKey": _s(r.get("ratingKey")),
                     "grandparentRatingKey": _s(gp),
-                    "viewedAt": ts, "type": r.get("type")})
+                    "viewedAt": ts, "type": r.get("type"),
+                    "accountID": _s(r.get("accountID"))})
     return out
 
 
@@ -136,23 +138,93 @@ def sessions():
     return out
 
 
+def accounts():
+    """The server's accounts (`GET /accounts`), as a list of account ids. The system account
+    (id 0) is left out. History rows carry the id of the account that played them."""
+    out = []
+    for a in _get("/accounts").get("Account") or []:
+        i = _s(a.get("id"))
+        if i is not None and i != "0":
+            out.append(i)
+    return out
+
+
+def _user_tokens():
+    """Tokens of the accounts other than the owner's: PLEX_USER_TOKENS (comma list), plus
+    the access tokens plex.tv lists for the users this server is shared with. On Deck and
+    in-progress are per account and the server only answers for the token it is given, so
+    every user needs a token. Raises PlexError when the server has more than one account
+    and no token for the others could be had: a partial answer must not read as 'idle'."""
+    owner = os.environ.get("PLEX_TOKEN", "")
+    toks = [t.strip() for t in os.environ.get("PLEX_USER_TOKENS", "").split(",") if t.strip()]
+    found_remote = False
+    if os.environ.get("PLEX_DISCOVER_USERS", "1") != "0":
+        try:
+            mid = _get("/").get("machineIdentifier")
+            tv = os.environ.get("PLEX_TV_URL", "https://plex.tv").rstrip("/")
+            if mid:
+                req = urllib.request.Request(
+                    f"{tv}/api/servers/{quote(str(mid), safe='')}/shared_servers",
+                    headers={"X-Plex-Token": owner})
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                    root = ET.fromstring(r.read(4 * 1024 * 1024))
+                for el in root.iter("SharedServer"):
+                    t = el.get("accessToken")
+                    if t:
+                        toks.append(t)
+                        found_remote = True
+        except (urllib.error.URLError, OSError, ValueError, ET.ParseError, PlexError):
+            pass
+    seen, out = {owner}, []
+    for t in toks:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    n = len(accounts())
+    if n > 1 and not out:
+        raise PlexError("the server has several accounts but no per-user tokens "
+                        "(set PLEX_USER_TOKENS)" if not found_remote else "no usable user tokens")
+    return out
+
+
+def _all_tokens():
+    return [None] + _user_tokens()  # None = the owner token from the environment
+
+
 def on_deck():
-    return [{"ratingKey": _s(r.get("ratingKey"))} for r in _paged("/library/onDeck")]
+    """On Deck of every account: the union of each token's `/library/onDeck`."""
+    out, seen = [], set()
+    for t in _all_tokens():
+        for r in _paged("/library/onDeck", token=t):
+            rk = _s(r.get("ratingKey"))
+            if rk not in seen:
+                seen.add(rk)
+                out.append({"ratingKey": rk})
+    return out
 
 
 def in_progress():
-    out = []
-    for sec in _sections():
-        typ = {"movie": 1, "show": 4}.get(sec.get("type"))  # 4 = episodes, not shows
-        if typ is None:
-            continue
-        path = f"/library/sections/{sec['key']}/all"
-        for r in _paged(path, urlencode({"type": typ, "inProgress": 1})):
-            if (r.get("viewOffset") or 0) > 0:
-                out.append({"ratingKey": _s(r.get("ratingKey")),
-                            "viewedAt": r.get("lastViewedAt"),
-                            "viewOffset": r["viewOffset"]})
-    return out
+    """Items with a resume point for any account: each token's `inProgress` listing, merged
+    per item (the latest play, the largest offset)."""
+    got = {}
+    toks = _all_tokens()
+    for t in toks:
+        for sec in _sections():
+            typ = {"movie": 1, "show": 4}.get(sec.get("type"))  # 4 = episodes, not shows
+            if typ is None:
+                continue
+            path = f"/library/sections/{sec['key']}/all"
+            for r in _paged(path, urlencode({"type": typ, "inProgress": 1}), token=t):
+                if (r.get("viewOffset") or 0) > 0:
+                    rk = _s(r.get("ratingKey"))
+                    cur = got.get(rk)
+                    row = {"ratingKey": rk, "viewedAt": r.get("lastViewedAt"),
+                           "viewOffset": r["viewOffset"]}
+                    if cur is not None:
+                        row["viewedAt"] = max(row["viewedAt"] or 0, cur["viewedAt"] or 0) or None
+                        row["viewOffset"] = max(row["viewOffset"], cur["viewOffset"])
+                    got[rk] = row
+    return list(got.values())
 
 
 def scan_path(folder):

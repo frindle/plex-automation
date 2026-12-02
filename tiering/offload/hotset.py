@@ -141,6 +141,36 @@ def desired_whole(items, plays, sessions, on_deck, synced_rks, now, cfg=Cfg()):
     return out
 
 
+def with_imports(items, imported):
+    """Items with ``addedAt`` raised to the arr's import time of their file. ``imported`` is
+    {ratingKey: ts}. Plex keeps a ratingKey and its addedAt when the arr replaces the file
+    (an upgrade, a restore re-import), so the new-import protection keys on the file's import
+    instead: the later of the two."""
+    out = []
+    for it in items:
+        ts = _num(imported.get(_rk(it.get("ratingKey"))))
+        cur = _num(it.get("addedAt"))
+        if ts is not None and (cur is None or ts > cur):
+            it = {**it, "addedAt": ts}
+        out.append(it)
+    return out
+
+
+def share_file(desired, groups):
+    """Items that share one file (two Plex items on a path, or the episodes of a multi-episode
+    file) are one file to the tier: whatever protects one protects all. `groups` is a list
+    of sets of ratingKeys; each member takes the group's latest expiry (and its reason)."""
+    out = dict(desired)
+    for g in groups:
+        ks = [(out[k][1], k) for k in g if k in out]
+        if not ks:
+            continue
+        _until, best = max(ks)
+        for k in g:
+            out[k] = out[best]
+    return out
+
+
 def plan_actions(desired, offloaded_rks, whole_rks, now):
     """Promote offloaded items that are desired; demote eligible whole items
     that are not. `whole_rks` holds only offload-eligible whole items."""

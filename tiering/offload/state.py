@@ -17,6 +17,7 @@ COLUMNS = (
     "rating_key", "kind", "is4k",
     "state", "step", "restore_score", "restore_note",
     "last_check_ts", "last_stat_ok_ts", "last_ok_ts", "created_ts", "updated_ts",
+    "imported_ts",
 )
 
 _SCHEMA = """
@@ -58,7 +59,8 @@ CREATE TABLE IF NOT EXISTS files (
     last_stat_ok_ts REAL,
     last_ok_ts REAL,
     created_ts REAL NOT NULL,
-    updated_ts REAL NOT NULL
+    updated_ts REAL NOT NULL,
+    imported_ts REAL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS files_lib_path ON files(lib_path) WHERE lib_path IS NOT NULL;
 CREATE INDEX IF NOT EXISTS files_rating_key ON files(rating_key);
@@ -106,10 +108,10 @@ def _migrate(db) -> None:
             info = {r[1]: (r[2] or "").upper() for r in db.execute("PRAGMA table_info(files)")}
             ctype = {"year": "INTEGER", "season": "INTEGER", "episode": "INTEGER",
                      "dev": "INTEGER", "ino": "INTEGER", "last_stat_ok_ts": "REAL",
-                     "play_ms": "INTEGER"}
+                     "play_ms": "INTEGER", "imported_ts": "REAL"}
             for c in ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
                       "release_name", "dev", "ino", "last_stat_ok_ts",
-                      "twin_nzb_path", "twin_remote_path", "play_ms"):
+                      "twin_nzb_path", "twin_remote_path", "play_ms", "imported_ts"):
                 if c not in info:  # databases created before these columns existed
                     db.execute(f"ALTER TABLE files ADD COLUMN {c} {ctype.get(c, 'TEXT')}")
                     info[c] = ctype.get(c, "TEXT")
