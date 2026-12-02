@@ -40,7 +40,7 @@ def once(monkeypatch, obj, name):
 def coherent(w, expect, retired=False):
     """After recovery L, the rows and the journal agree. expect: "old" or "new"."""
     owner = w.st.by_path(w.db, w.lib)
-    assert w.sub._kv_dict(w.db, w.sub.JOURNAL_KEY) == {}
+    assert w.sub.journal_all(w.db) == {}
     base = os.path.basename(os.readlink(w.lib))
     assert owner is not None and base == os.path.basename(owner["stub_path"])
     assert os.path.exists(owner["stub_path"])
@@ -125,7 +125,7 @@ def test_undo_by_command(tmp_path, monkeypatch):
     h = RP.hand(tmp_path, monkeypatch, w)
     keep_original(w)
     from offload import wiring
-    monkeypatch.setattr(wiring, "substitute_deps", lambda cfg, env=None, short_lived=False: w.deps)
+    monkeypatch.setattr(wiring, "undo_deps", lambda cfg, env=None: w.deps)
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
     nid = TS.new_row(w)["id"]
     h.deps.state = w.st
