@@ -51,12 +51,16 @@ DEFAULT_VERIFY_BYTES = 1024 ** 3  # verify-only: bytes read per call
 TRANSIENT_STOP = 3  # this many unfinished promotes in a row: the remote is down, stop
 FAIL_KEEP = 200  # failed ids kept in the progress record
 
-_PATHISH = re.compile(r"\S*[/\\]\S*")
+_PATHISH = re.compile(r"\S*[/\\]")
 
 
 def clean(reason, limit=120) -> str:
-    """A reason for a report: path-like tokens and long text removed."""
-    s = _PATHISH.sub("<path>", str(reason or ""))
+    """A reason for a report. A path can hold spaces (a title), so nothing from the first
+    path-like token on is kept; a marker stands in for it."""
+    s = str(reason or "")
+    m = _PATHISH.search(s)
+    if m:
+        s = s[:m.start()] + "<path>"
     return s[:limit]
 
 

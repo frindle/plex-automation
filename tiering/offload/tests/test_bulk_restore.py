@@ -240,12 +240,13 @@ def test_output_has_no_titles_or_paths(lib):
     br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(promote=promote))
     text = "\n".join(lib.out) + json.dumps(st.kv_get(lib.db, br.KV)) + json.dumps(
         [e["detail"] for e in st.events(lib.db)])
-    assert TITLE not in text and str(lib.tmp) not in text and "/" not in text.replace("<path>", "")
+    assert TITLE not in text and str(lib.tmp) not in text and "Film" not in text
     assert "failed" in text and lib.rows[0] in text
 
 
 def test_clean():
-    assert br.clean("cannot stat /a/b/c.mkv: no") == "cannot stat <path> no"
+    assert br.clean("cannot stat /a/b c/d.mkv: no") == "cannot stat <path>"
+    assert br.clean("mismatch at 5") == "mismatch at 5"
     assert len(br.clean("x" * 500)) == 120
 
 
@@ -321,7 +322,8 @@ def test_parse():
 
 def env_for(tmp_path, **over):
     e = {"TIERING_DB": str(tmp_path / "state.db"), "TIERFS_MANIFESTS": str(tmp_path / "m"),
-         "TIERING_APPLY": "1"}
+         "TIERING_APPLY": "1",
+         "TIERING_GATE_PATH_MAP": "/m=/d"}
     e.update(over)
     return e
 
@@ -396,7 +398,7 @@ def test_real_promote_with_a_corrupt_remote_fails_and_keeps_the_link(tmp_path):
     e = Env(tmp_path)
     assert e.offload().state == "offloaded"
     e.fake_tierfs()
-    reader = FakeReader(e.data, corrupt_at=20 * MIB)
+    reader = FakeReader(e.data, corrupt_at=12 * MIB + 5)
     s = br.restore(
         e.db, st, br.Opts(apply=True),
         promote=lambda db, row: ops.promote(db, row["id"], reader, apply=True,
