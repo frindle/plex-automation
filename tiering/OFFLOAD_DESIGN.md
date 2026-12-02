@@ -435,6 +435,12 @@ Swaps are automatic. One long-running process applies the hot set.
 - The tests run in GitHub Actions or the sandbox, never against the live library.
 - No unverified remote byte is ever served or written: tierfs and promote both check every chunk against the chunk list.
 
+### Substitute swap: crash safety, proof and undo (`substitute.py`)
+
+A swap is journaled (`kv` key `substitute_swaps`) before anything is made: phase `prepared` (stub, manifest, new row; L untouched) then `linking` (the rows move, then the link). `recover_swaps` runs at every runner pass: a swap that never reached `linking` is rolled back, one that did is rolled forward, every step idempotent, so the row never ends with L pointing at a manifest nothing manages (C13). The pick must have the same run time and resolution, and sound and subtitle tracks that cover ours. The original's stub and manifest are kept until the substitute's hash build has recorded its sha256 (`original_held`; the orphan grace days start then). Plex keeps the item by path, so the ratingKey and watch state stay; if the key changed, the state taken before the swap is put on the new item (`settle_plex`). A hash build that gave up is asked again every 12 hours, bounded by the whole-file read budget (U6).
+
+Undo: `TIERING_APPLY=1 python -m offload.runner --undo-substitute <new id>` (the new id is in the `substituted` event) points L back at the original and retires the substitute. Without `TIERING_APPLY` it is a dry run.
+
 ### Live release switch (`switch_live.py`, `--switch-live <id> [--check]`)
 
 Carries a player that is watching the offloaded file onto another release of it, at the same scene. By hand and automatic are one code path (`Runner._switch`): `--switch-live <id>` is the automatic switch started by a person. Order, chosen so that nothing is ever fetched at switch time and a failure leaves the player where it was:
