@@ -34,6 +34,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -49,6 +50,12 @@ PLAYER = os.environ.get("E2E_PLAYER_ID", "e2e00000-0000-4000-8000-00000000e2e0")
 PROVIDER = "com.plexapp.plugins.library"
 RESULTS = []
 MIB = 1 << 20
+
+
+def mask_paths(text):
+    """`text` with every path-like run (a slash and what follows it) replaced, so an OSError's message never
+    puts a media path in the report."""
+    return re.sub(r"(?:[A-Za-z]:)?(?:/[^\s'\"():,;]+)+", "<path>", str(text))
 
 
 def say(kind, scn, text):
@@ -1887,7 +1894,7 @@ def main(argv):
         except SystemExit:
             raise
         except Exception as e:  # a harness bug must show as a FAIL, not a silent end
-            say("FAIL", name, f"harness error: {type(e).__name__}: {str(e)[:120]}")
+            say("FAIL", name, f"harness error: {type(e).__name__}: {mask_paths(e)[:120]}")
     p = sum(1 for k, _ in RESULTS if k == "PASS")
     f = sum(1 for k, _ in RESULTS if k == "FAIL")
     s = sum(1 for k, _ in RESULTS if k == "SKIP")
