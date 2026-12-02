@@ -168,5 +168,6 @@ def substitute_deps(cfg, env=None, short_lived=False):
         tierfs_mount=cfg.tierfs_mount, path_map=cfg.path_map,
         fit=qualify.Fit, probe=probe.probe_bytes, spawn=sub.no_spawn if short_lived else None,
         reads=read_counter(e),
+        plex=_mod("plex_watch").WatchState() if e.get("PLEX_URL") and e.get("PLEX_TOKEN") else None,
         runtime_tol_s=float(e.get("SUBSTITUTE_RUNTIME_TOL_S") or sub.RUNTIME_TOL_S),
         runtime_tol_frac=float(e.get("SUBSTITUTE_RUNTIME_TOL_FRAC") or sub.RUNTIME_TOL_FRAC))

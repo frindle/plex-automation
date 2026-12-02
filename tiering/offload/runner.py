@@ -61,6 +61,7 @@ UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
+HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
 ORPHAN_NOTES = ("L replaced", RESTORED_NOTE)  # failed rows whose stub the orphan cleanup may remove
 GONE_NOTE = "L gone: removed by the arr or the user"  # kept apart from ORPHAN_NOTES: its stub is not removed
 GONE_DAYS = 7.0  # L missing this long, with the arr saying it has no file for the item (TIERING_L_GONE_DAYS; 0: never)
@@ -382,6 +383,12 @@ class Deps:
     substitute: Callable | None = None
     # hash_resume(db, id) -> bool: finish a substitute's hash build that a restart cut short.
     hash_resume: Callable | None = None
+    # swap_recover(db): finish or undo a substitute swap a crash cut short (its journal);
+    # settle_plex(db): carry the watch state over; original_held(db, id): keep a swapped-out
+    # original's stub until its substitute is proven (substitute.py)
+    swap_recover: Callable | None = None
+    settle_plex: Callable | None = None
+    original_held: Callable | None = None
     switch_plex: Callable | None = None
     switch_mapper: Callable | None = None
     # recheck(db, row, offset) -> bool: the chunk at `offset` of the exact copy reads right now
@@ -583,6 +590,24 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
             from . import substitute as sub
             return sub.hash_build(db, id, wiring.substitute_deps(cfg))
 
+    swap_recover = settle_plex = original_held = None
+    if not os.environ.get("TIERING_QUALIFY_FACTORY"):
+        def swap_recover(db):
+            from . import substitute as sub
+            if not (sub._kv_dict(db, sub.JOURNAL_KEY)):
+                return None  # nothing journaled: no clients are built
+            return sub.recover_swaps(db, wiring.substitute_deps(cfg))
+
+        def settle_plex(db):
+            from . import substitute as sub
+            if not (sub._kv_dict(db, sub.PLEX_KEY)):
+                return None
+            return sub.settle_plex(db, wiring.substitute_deps(cfg))
+
+        def original_held(db, id):
+            from . import substitute as sub
+            return sub.original_held(db, id)
+
     arrs = altmount_ok = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
         arrs = _arrs_from_env(cfg)
@@ -597,7 +622,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     return Deps(st, promote, demote, qualify, _http_gate(cfg), register, weekly,
                 open_holders=open_holders, arrs=arrs, altmount_ok=altmount_ok,
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
-                hash_resume=hash_resume, fill_marker=fill_marker, grab=grab)
+                hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
+                original_held=original_held, fill_marker=fill_marker, grab=grab)
 
 
 # --------------------------------------------------------------------------
@@ -1591,6 +1617,9 @@ class Runner:
         if self._orphan_l_is_ours(row, ext):
             self._orphan_note(id, "keep", "kept: L is (or may be) a tierfs symlink for this id")
             return None
+        if self.deps.original_held is not None and self.deps.original_held(db, id):
+            self._orphan_note(id, "keep", "kept: the substitute that replaced it is not proven yet")
+            return None
         if self.deps.open_holders is None:
             self._orphan_note(id, "keep", "kept: no open-file check available")
             return None
@@ -1881,6 +1910,20 @@ class Runner:
         self.ops_alerted.add((kind, str(id)))
         self._alert(kind, id, **detail)
 
+    def _swaps(self):
+        """Finish or undo a substitute swap a crash cut short, and carry Plex's watch state over
+        to a swapped file. Both are no-ops with nothing journaled."""
+        if not self.cfg.apply:
+            return
+        for name, fn in (("swap_recover", self.deps.swap_recover),
+                         ("settle_plex", self.deps.settle_plex)):
+            if fn is None:
+                continue
+            try:
+                fn(self._open())
+            except Exception as e:  # noqa: BLE001  # asked again at the next pass
+                log.error("%s raised %s", name, type(e).__name__)
+
     def _resume_hashes(self):
         """A substitute whose hash build a restart cut short, or that a by-hand switch left to
         the runner, has a `pending` manifest. Start the build, once per id per process (the
@@ -1939,7 +1982,11 @@ class Runner:
         with self.mu:
             n = self.hash_fails[id] = self.hash_fails.get(id, 0) + 1
             if n >= HASH_RETRY_MAX:
+                # alerted once, but not abandoned: a pending row can neither be promoted nor
+                # restored, so it is asked again, seldom (the whole-file read budget bounds it)
                 self._once("substitute_hash_gave_up", id, failures=n)
+                self.hash_retry_at[id] = self.clock() + HASH_GAVE_UP_RETRY
+                self.hash_resumed.discard(id)
                 return
             self.hash_retry_at[id] = self.clock() + min(RETRY_DELAY * 2 ** (n - 1), BACKOFF_MAX)
             self.hash_resumed.discard(id)
@@ -2352,6 +2399,7 @@ class Runner:
         cfg, st = self.cfg, self.state
         self.refresh_only_paths()
         self._load_persisted(db)
+        self._swaps()
         self._resume_hashes()
         self.skipped_paths = set()
         self._register(db, now)
@@ -3201,6 +3249,29 @@ def switch_main(args, env=None, deps=None, plex=None, **kw) -> int:
     return 0 if out is None and "no session" in res["detail"] else 1
 
 
+def undo_main(args, env=None, deps=None) -> int:
+    """`--undo-substitute NEW_ID`: put the original release back where a substitute swap replaced
+    it (the new id is in the `substituted` event). A dry run unless TIERING_APPLY=1. Possible
+    while the original's stub and manifest are kept. Does not take the runner lock."""
+    try:
+        cfg = Config.from_env(env)
+        deps = deps or load_deps(cfg, short_lived=True)
+    except Exception as e:
+        log.error("settings: %s: %s", type(e).__name__, e)
+        return 2
+    i = args.index("--undo-substitute")
+    if i + 1 >= len(args) or args[i + 1].startswith("-"):
+        log.error("--undo-substitute needs the new row id")
+        return 2
+    from . import substitute as sub
+    from . import wiring as wiring_mod
+    db = deps.state.open_db(cfg.db)
+    res = sub.undo_substitute(db, args[i + 1],
+                              wiring_mod.substitute_deps(cfg, short_lived=True), apply=cfg.apply)
+    log.info("undo %s: %s", args[i + 1], res.reason)
+    return 0 if res.ok else 1
+
+
 def main(argv=None, env=None, deps=None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if args[:1] == ["restub"]:
@@ -3219,6 +3290,8 @@ def main(argv=None, env=None, deps=None) -> int:
         return restore_main(args, env, deps)
     if "--switch-live" in args:
         return switch_main(args, env, deps)
+    if "--undo-substitute" in args:
+        return undo_main(args, env, deps)
     if "--mark-failed" in args:
         return mark_failed_main(args, env, deps)
     try:

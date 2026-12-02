@@ -7,7 +7,7 @@ decoded and no file is opened, so tierfs is not involved. A Matroska file carrie
 its first megabytes. A container that keeps its index at the end (some MP4s) cannot be read this
 way: the result then has no play time, and the caller treats that as "cannot be proved".
 
-`parse` is the text reader on its own: {"duration_s": float | None, "audio": [language, ...],
+`parse` is the text reader on its own: {"duration_s": float | None, "audio": [language, ...], "subs": [language, ...],
 "height": int | None}. Languages are ISO 639-2 codes as ffmpeg prints them, mapped to one spelling
 (`ger` and `deu` are the same); an untagged track is None.
 """
@@ -19,7 +19,7 @@ import subprocess
 
 TIMEOUT_S = 60
 _DUR = re.compile(r"Duration:\s*(\d+):(\d\d):(\d\d(?:\.\d+)?)")
-_STREAM = re.compile(r"Stream #\d+:\d+(?:\[[^\]]*\])?(?:\(([A-Za-z-]+)\))?: (Audio|Video): (.*)")
+_STREAM = re.compile(r"Stream #\d+:\d+(?:\[[^\]]*\])?(?:\(([A-Za-z-]+)\))?: (Audio|Video|Subtitle): (.*)")
 _DIM = re.compile(r"(?<![0-9])(\d{3,5})x(\d{3,5})(?![0-9])")
 # ISO 639-2 has two codes for some languages; one spelling here
 _SAME = {"ger": "deu", "fre": "fra", "dut": "nld", "chi": "zho", "cze": "ces", "gre": "ell",
@@ -36,13 +36,15 @@ def language(tag) -> str | None:
 
 
 def parse(text: str) -> dict:
-    out = {"duration_s": None, "audio": [], "height": None}
+    out = {"duration_s": None, "audio": [], "subs": [], "height": None}
     m = _DUR.search(text)
     if m:
         out["duration_s"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
     for lang, kind, rest in _STREAM.findall(text):
         if kind == "Audio":
             out["audio"].append(language(lang))
+        elif kind == "Subtitle":
+            out["subs"].append(language(lang))
         elif out["height"] is None and "attached pic" not in rest:
             d = _DIM.search(rest)
             if d:
