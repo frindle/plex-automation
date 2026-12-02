@@ -63,3 +63,21 @@ R2 bills $0.015 per GB-month above the free 10 GB, and `appdata-backup` already 
 
 ## Tests
 `bash backup/tests/test_plex_db_r2.sh` runs against stub `docker`/`rclone`/`notify` commands and a fake tree (CI runs it). Never run it on the Mac.
+
+# Offload state offsite backup
+
+`tiering-state-r2.sh` is a second nightly User Script. Every restore of an offloaded file depends on the tiering state folder (`TIERING_STATE_DIR`), and the Plex DB backup does not cover it.
+
+**What it saves:** a consistent snapshot of `tiering.db` (`VACUUM INTO` run by the tiering container's Python while the runner keeps going, then `PRAGMA quick_check`), plus `nzb/`, `manifests/` (each `<id>.json` and `<id>.chunks`) and `events/`. It is uploaded to the same crypt remote and bucket as the Plex DB backup, under `r2crypt:tiering-state`, as `tiering-state_YYYYMMDD_HHMM.tar.gz`. Newest 14 kept remotely, newest 2 locally in `/mnt/user/appdata/homelab-scripts/tiering-state`. Same rules as the Plex script: nothing leaves the box unless the remote is `crypt`, a bad remote listing never prunes, `--dry-run` uploads nothing.
+
+**Stubs:** it reads only the state folder by its host path. It never reads the tierfs mount, a stub or a library file (that would pull bytes from Usenet, or archive a stub as if it were media), and refuses a state folder on a FUSE mount. Stubs are rebuilt from the database, not backed up.
+
+**Install:** `mkdir -p /boot/config/plugins/user.scripts/scripts/tiering-state-r2 && cp backup/tiering-state-r2.sh /boot/config/plugins/user.scripts/scripts/tiering-state-r2/script`, dry run first, then cron `45 5 * * *`. The crypt remote is the one made for the Plex DB backup; no new setup.
+
+## Restore
+1. `docker stop tiering` (the script refuses to restore while it runs).
+2. Move the damaged state folder contents away, so `DEST/tiering.db` does not exist.
+3. `bash tiering-state-r2.sh --restore "$TIERING_STATE_DIR"` for the newest archive, or add an archive name as a third argument. It downloads, checks the gzip, unpacks and removes any stale `-wal`/`-shm`.
+4. Match ownership (`chown -R --reference=<state folder> ...`), then `docker start tiering`.
+
+Test: `bash backup/tests/test_tiering_state_r2.sh` (CI runs it). Never run it on the Mac.
