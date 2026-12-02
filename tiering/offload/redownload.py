@@ -377,9 +377,8 @@ class Redownload:
         p = self.pending(db)
         if id in p:
             return False
-        if row["state"] == "failed" and not is_lost_note(row.get("restore_note")) \
-                and row.get("restore_note"):
-            return False  # failed for another reason (a restored row, a plain failure): not a lost row
+        if row["state"] == "failed" and str(row.get("restore_note") or "").startswith("restored"):
+            return False  # a restored row has its way back: not a lost row
         p[id] = {"kind": kind, "since": self.clock()}
         self._save_pending(db, p)
         self.state.log_event(db, id, "lost_exact_file", {"how": kind, "why": why})
@@ -491,6 +490,11 @@ class Redownload:
             return
         tracked = self._tracked(db)
         for id, ent in list(tracked.items()):
+            if (ent.get("deleted") is True and not ent.get("searches") and ent.get("last_search") is None
+                    and now - float(ent.get("requested_ts") or 0) >= 30.0
+                    and self.state.get(db, id) is not None):
+                self._requested(db, id, ent, now)  # a run ended between the delete and the search
+                continue
             if ent.get("deleted") is not False:
                 continue
             try:
@@ -619,7 +623,9 @@ class Redownload:
         if first is None:
             self._pend_set(db, id, gone_since=now)
             self.state.log_event(db, id, "lost_unconfirmed", {"again_after_s": self.confirm_delay_s})
-            return "wait"
+            if self.confirm_delay_s > 0:
+                return "wait"
+            first = now
         if now - float(first) < self.confirm_delay_s:
             return "wait"
         # 2. a way back that deletes nothing: the restore path
@@ -765,6 +771,7 @@ class Redownload:
     def _requested(self, db, id, ent, now) -> str:
         """The arr's file record is gone: note it, search, alert."""
         self._backoff_clear(db, id)
+        self._save_unacted(db, {id})
         ent["deleted"] = True
         tracked = self._tracked(db)
         tracked[id] = ent

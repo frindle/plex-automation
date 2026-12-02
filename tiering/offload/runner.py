@@ -1077,15 +1077,18 @@ class Runner:
         return restore
 
     def _l_missing(self, row) -> bool:
-        """Nothing is at L on any disk (the stub and the manifest may still be here)."""
-        lib = row.get("lib_path")
-        return bool(lib) and not self._find_disk(row) and (
-            not self.cfg.path_map or not any(os.path.lexists(p) for p in self._disk_candidates(row)))
+        """Nothing is at L on any disk, and its folder is there on exactly one (so a link can go back)."""
+        return bool(row.get("lib_path")) and not self._find_disk(row) and len(self._disk_candidates(row)) == 1
 
     def _disk_candidates(self, row):
-        """Where L would be on disk (mapped), whether or not it exists; [] when not exactly one."""
-        lib, err = ops._resolve_lib(row.get("lib_path") or "", self.cfg.path_map)
-        return [] if err or not lib else [lib]
+        """Where L would be on disk, whether or not it exists: paths whose folder exists."""
+        lib = row.get("lib_path") or ""
+        if not lib:
+            return []
+        have_dir = lambda p: os.path.isdir(os.path.dirname(p))  # noqa: E731
+        if self.cfg.path_map:
+            return paths.disk_paths(lib, self.cfg.path_map, exists=have_dir)
+        return [lib] if have_dir(lib) else []
 
     def _l_link(self, row):
         """(path, target) of L as it is now, for the record written before a detach."""
@@ -1659,7 +1662,7 @@ class Runner:
                 continue
             if stat_mod.S_ISREG(ls.st_mode) and ls.st_size > 0:
                 return True
-        if row.get("restore_note") == ops.RESTORED_NOTE:
+        if str(row.get("restore_note") or "").startswith("restored from the restore path"):
             # a restored row: the restore path's release took L's place, maybe under another name
             # in the same folder; a complete media file with L's stem there counts
             stem = os.path.splitext(os.path.basename(row.get("lib_path") or ""))[0]
@@ -2840,8 +2843,12 @@ class Runner:
         t.start()
 
     def join(self):
-        for t in list(self.threads):
-            t.join()
+        while True:  # a thread may start another (the lost pass starts a restore)
+            alive = [t for t in list(self.threads) if t.is_alive()]
+            if not alive:
+                return
+            for t in alive:
+                t.join()
 
     def _spawn_promote_workers(self):
         with self.mu:
@@ -2953,7 +2960,7 @@ class Runner:
                     self.restore_tried.add(id)  # the row is retired: nothing left to restore
                     return
                 rd = self.redownloader()
-                if rd is not None and rd.enabled:
+                if rd is not None and getattr(rd, "enabled", True):
                     # the lost flow confirms the copy, restores from the restore path when there is
                     # one, and deletes the arr's file only for a replacement the arr offers
                     rd.mark_lost(db, id, "a", why)

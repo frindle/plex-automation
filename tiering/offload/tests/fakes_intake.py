@@ -610,7 +610,7 @@ class FakeArr(_Server):
         self.fail = False
         self.fail_code, self.retry_after = 500, None
         self.delete_fails_if = None  # callable -> True: a file DELETE answers 500 (recycle bin)
-        self.releases = [{"guid": "g1", "title": "release"}]  # GET /api/v3/release: what an arr search finds
+        self.releases = [{"guid": "g1", "title": "release", "rejected": False}]  # GET /api/v3/release: what an arr search finds
         self.queue = []  # download queue entries: {"movieId"} or {"seriesId", "episodeId"}
         super().__init__(_ArrHandler)
 
