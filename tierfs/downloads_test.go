@@ -147,8 +147,8 @@ func TestDownloadsAndStreamTogether(t *testing.T) {
 // is served from the remote, with the same bytes. This pins that known behaviour.
 func TestDownloadOfPendingRowReadsRemote(t *testing.T) {
 	w := dlEnv(t)
-	w.m.Pending = true
 	h := w.open(t)
+	h.m.Pending = true
 	off := w.m.HeadLen + 100
 	b, errno := w.readAs(ctxPid(shareA), h, off, 4096)
 	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
