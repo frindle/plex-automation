@@ -508,3 +508,44 @@ def test_tick_persists_state_and_runs_broken_pass_on_its_own_interval():
     assert st['broken'][EP_PATH]['state'] == 'confirmed' and io.deletes == []
     assert aw._arr_health_load()['broken'][EP_PATH]['outcome'] == 'dry run'
     assert 'Broken library files: 1' in aw._digest_arr_health_html()
+
+
+class OffloadedIO(FakeIO):
+    """Every library file is an offloaded symlink into tierfs (the probe fails when tierfs is unhealthy)."""
+
+    def is_offloaded(self, path):
+        return True
+
+
+def test_offloaded_broken_file_is_never_deleted_in_apply_mode():
+    io, st = OffloadedIO(), {}
+    io.logs['Sonarr'], io.logs['Radarr'] = [err(EP_PATH)], [err(MOVIE_PATH)]
+    _pass(io, st, T0, apply=True)
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    _pass(io, st, T0 + 9 * 3600, apply=True)
+    assert io.deletes == []
+    assert not [p for p in io.posts if p[2]['name'] in ('EpisodeSearch', 'MoviesSearch')]
+    assert st['broken'][EP_PATH]['outcome'] == 'offloaded: left to tiering'
+    assert st['broken'][MOVIE_PATH]['outcome'] == 'offloaded: left to tiering'
+
+
+def test_is_offloaded_that_raises_fails_closed():
+    class Boom(FakeIO):
+        def is_offloaded(self, path):
+            raise OSError('io error')
+    io, st = Boom(services=['Sonarr']), {}
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    _pass(io, st, T0, apply=True)
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    assert io.deletes == []
+
+
+def test_regular_file_is_still_replaced_when_io_says_not_offloaded():
+    class Regular(FakeIO):
+        def is_offloaded(self, path):
+            return False
+    io, st = Regular(services=['Sonarr']), {}
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    _pass(io, st, T0, apply=True)
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    assert io.deletes == [('Sonarr', '/api/v3/episodefile/50')]

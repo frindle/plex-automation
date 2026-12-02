@@ -11933,6 +11933,12 @@ class ArrHealthIO:
     def busy(self, path):
         return stream_busy([path])
 
+    def is_offloaded(self, path):
+        """True when the library file is a symlink: the tiering offload swaps an offloaded item's file for a
+        symlink into tierfs, and nothing else puts a symlink there. arr_health leaves those to tiering."""
+        local = _relink_path(path)
+        return bool(local) and os.path.islink(local)
+
     def file_mtime(self, path):
         local = _relink_path(path)   # arr '/data/X' -> RELINK_DATA_ROOT/X inside this container
         if not local:

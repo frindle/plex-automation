@@ -297,6 +297,18 @@ def _rescan(io, rec):
         io.post('Radarr', '/api/v3/command', {'name': 'RescanMovie', 'movieId': rec['owner_id']})
 
 
+def _is_offloaded(io, path):
+    """True when `path` is an offloaded item (a library symlink into tierfs). Fails closed: if the
+    io cannot tell and says so by raising, treat the file as offloaded and leave it alone."""
+    fn = getattr(io, 'is_offloaded', None)
+    if fn is None:
+        return False
+    try:
+        return bool(fn(path))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def _replace(io, rec):
     """Delete the broken file through the arr (its recycle bin applies) and search for a new copy."""
     fid = rec['file']['id']
@@ -355,6 +367,13 @@ def broken_files_pass(io, state, now, apply=False):
             if b.get('last_error'):
                 fine[path] = b['last_error']
             broken.pop(path)
+            continue
+        if _is_offloaded(io, path):
+            # An offloaded file is a symlink into tierfs: a failed probe there is a tierfs/usenet
+            # problem, not a bad file, and the arr's delete would remove the only local pointer
+            # (the library symlink). Tiering owns it; never rescan-delete-search.
+            b.update(state='offloaded', note='offloaded file: left to tiering',
+                     outcome='offloaded: left to tiering', would='nothing: offloaded files are tiering\'s')
             continue
         mtime = io.file_mtime(path)
         if mtime is not None and now - mtime < COPY_GRACE:
