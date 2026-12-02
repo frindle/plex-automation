@@ -1313,10 +1313,12 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step)
             if res is not None:
                 return res
-        # the chunks still to write must fit, with the restore's margin (a full disk stops here)
+        # the chunks still to write must fit, with a margin (a full disk stops here): the
+        # restore's 1 GiB, or 1% of the volume when that is smaller, so a small disk can still
+        # take a promote that fits it
         todo = len(chunk_digests) - len(_read_fill(fpath, head_len, chunk_size, len(chunk_digests)))
-        free = shutil.disk_usage(os.path.dirname(stub) or ".").free
-        if todo and free < todo * chunk_size + RESTORE_SPACE_MARGIN:
+        du = shutil.disk_usage(os.path.dirname(stub) or ".")
+        if todo and du.free < todo * chunk_size + min(RESTORE_SPACE_MARGIN, du.total // 100):
             return _stall(db, id, "promote_disk_full",
                           "not enough free space beside the stub to fill the middle", "promoting", step)
         try:
