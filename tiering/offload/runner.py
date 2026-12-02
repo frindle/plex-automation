@@ -2903,7 +2903,7 @@ class Runner:
                        if isinstance(v, dict) and not v.get("ok", True)}
                 st.log_event(db, id, "qualify_failed", {"reasons": list(q.reasons), **(
                     {"steps": bad} if bad else {})})
-                if list(q.reasons) == ["no_exact_nzb"]:
+                if list(q.reasons) in (["no_exact_nzb"], ["no_importable_nzb"]):
                     with self.mu:
                         self.nzb_miss[str(id)] = now
                     self._kv_set(db, "nzb_miss", self.nzb_miss)

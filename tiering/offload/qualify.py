@@ -60,6 +60,7 @@ from .usenet_read import CannotTell, UsenetFile
 
 _ERRORS = (AltMountError, NewznabError, NntpUnavailable, OSError, ParseError,
            EOFError, zlib.error, ValueError)
+MAX_IMPORT_TRIES = 3  # exact NZBs one qualify grabs and imports before the row is called not importable
 MAX_FAILED_GRABS = 3  # failed NZB grabs for one row before it is called unsure
 GRAB_FAILED_NIGHTS = 3  # nights in a row a row's own grabs fail before it is called a miss
 _READ = 1 << 20
@@ -330,6 +331,11 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             continue
         if getattr(rel, "fallback", False):
             drop(rel, "found by a title search only")  # maybe a same-named show
+            continue
+        if getattr(rel, "passworded", False):
+            drop(rel, "passworded", named=False)
+            if len(rejected) < MAX_REJECTED:
+                rejected.append({"why": "passworded"})  # no title
             continue
         if not _same_show(rel, ident):
             drop(rel, "another show by its year or the indexer's attributes")
@@ -964,6 +970,8 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     own_link = None  # the listing our NZB was grabbed from this time
     via = None  # "loose" when the listing was not named like the local release
     grabbed = None  # and that listing itself
+    pending: list = []  # exact listings not grabbed yet, for the next try after a failed import
+    pw_info: dict = {}  # passworded listings skipped before any grab
     try:
         if nzb_path and os.path.exists(nzb_path):
             nzb_bytes = read_archived(nzb_path)
@@ -999,11 +1007,17 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                                                   is_bad=getattr(indexers, "is_bad", None))
             if loose:
                 via = "loose"
-            for rel in exact or loose:
+            cands = [r for r in (exact or loose) if not getattr(r, "passworded", False)]
+            if len(cands) < len(exact or loose):
+                skipped = len(exact or loose) - len(cands)
+                pw_info = {"passworded": skipped,
+                           "rejected": [{"why": "passworded"}] * min(skipped, MAX_REJECTED)}
+            for i, rel in enumerate(cands):
                 try:
                     nzb_bytes = indexers.fetch_nzb(rel)
                     own_link = rel.link
                     grabbed = rel
+                    pending = cands[i + 1:] if via is None else []
                     break
                 except GrabBudgetSpent:
                     unsure = others = True
@@ -1043,7 +1057,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                     # count as the row's own failing nights
                     note_attempt("reset")
                     return fail("nzb", "no_exact_nzb", why="loose candidates not grabbed",
-                                candidates=len(loose))
+                                candidates=len(loose), **pw_info)
                 if unsure and items and not others:
                     # every candidate failed as an item: the row's own trouble. A few nights
                     # of it and the release is called gone, so the row is not retried for ever
@@ -1054,34 +1068,89 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                     return fail("nzb", "nzb_unsure", why="grab_failed", nights=n)
                 note_attempt("keep" if unsure else "reset")
                 # "not on any indexer" only after a complete search; else try again later
-                return fail("nzb", "nzb_unsure" if unsure else "no_exact_nzb")
+                return fail("nzb", "nzb_unsure" if unsure else "no_exact_nzb", **pw_info)
             note_attempt("reset")
             if (res := bad_nzb(nzb_bytes, grabbed)) is not None:
                 return res
             nzb_path = archive_nzb(nzb_bytes, archive_dir, name)
-            steps["nzb"] = {"ok": True, "reused": False, **({"via": via} if via else {})}
+            steps["nzb"] = {"ok": True, "reused": False, **({"via": via} if via else {}), **pw_info}
     except _ERRORS as e:
         return fail("nzb", "nzb_error", error=type(e).__name__)
     fields["nzb_path"] = nzb_path
 
     # 2. import
-    try:
-        remote_path = importer.import_nzb(nzb_bytes, name)
-    except (ImportFailed, ImportTimeout, AltMountAuthError) as e:
-        if via == "loose" and grabbed is not None and not isinstance(e, AltMountAuthError):
-            # a guess AltMount cannot import (a passworded or broken set, no media file in
-            # it): struck, so it is not grabbed and imported again every night
-            _strike(indexers, grabbed)
-            return refuted("import", "import_failed", error=type(e).__name__, via=via,
-                           struck=True)
-        return fail("import", "import_failed", error=type(e).__name__)
-    except (AltMountError, OSError) as e:
-        # AltMount did not answer (connection refused, a 5xx, bad json, mid-restart): its
-        # trouble, not the release's, so "try later", not a failed qualify
-        return fail("import", "import_unsure", why="altmount unreachable", error=type(e).__name__)
-    except _ERRORS as e:
-        return fail("import", "import_failed", error=type(e).__name__)
-    steps["import"] = {"ok": True}
+    import_fails: list = []  # classified reasons of the imports AltMount failed, in order
+    tries = 1  # imports started
+
+    def next_exact():
+        """Grab the next exact listing after a failed import: (bytes, listing) or
+        (None, why) when the tries are spent or one could not be grabbed, (None, None) when
+        no listing is left."""
+        trouble = 0
+        while pending and tries < MAX_IMPORT_TRIES:
+            rel = pending.pop(0)
+            try:
+                raw = indexers.fetch_nzb(rel)
+            except GrabBudgetSpent:
+                return None, "grab budget spent"
+            except ItemFailed:
+                trouble += 1  # no NZB behind that listing: the next one
+                if trouble >= MAX_FAILED_GRABS:
+                    return None, "grabs failed"
+                continue
+            except NewznabError:
+                return None, "indexer failed"
+            try:
+                bad = nzb_problem(raw, local_size)
+            except ParseError:
+                bad = "unparsable"
+            if bad is not None:
+                _strike(indexers, rel)
+                continue
+            return raw, rel
+        return None, None
+
+    while True:
+        try:
+            remote_path = importer.import_nzb(nzb_bytes, name)
+            break
+        except (ImportFailed, ImportTimeout, AltMountAuthError) as e:
+            word = e.reason if isinstance(e, ImportFailed) else None
+            if word:
+                import_fails.append(word)
+            tell = {"import_tries": tries, **({"import_fail": word, "import_fails": import_fails}
+                                              if word else {})}
+            if via == "loose" and grabbed is not None and not isinstance(e, AltMountAuthError):
+                # a guess AltMount cannot import (a passworded or broken set, no media file in
+                # it): struck, so it is not grabbed and imported again every night
+                _strike(indexers, grabbed)
+                return refuted("import", "import_failed", error=type(e).__name__, via=via,
+                               struck=True, **tell)
+            if isinstance(e, ImportFailed) and via is None and grabbed is not None:
+                # AltMount cannot import this exact upload (the release's fault, not
+                # AltMount's): struck, and the next exact listing is tried, up to
+                # MAX_IMPORT_TRIES in all
+                _strike(indexers, grabbed)
+                raw, rel = next_exact()
+                if raw is not None:
+                    nzb_bytes, grabbed, own_link, tries = raw, rel, rel.link, tries + 1
+                    nzb_path = archive_nzb(nzb_bytes, archive_dir, name)
+                    fields["nzb_path"] = nzb_path
+                    continue
+                if rel is None:  # every listing there was (or the tries allowed) is spent
+                    return fail("import", "no_importable_nzb", error=type(e).__name__,
+                                struck=True, **tell)
+                return fail("import", "import_unsure", why=rel, error=type(e).__name__, **tell)
+            return fail("import", "import_failed", error=type(e).__name__, **tell)
+        except (AltMountError, OSError) as e:
+            # AltMount did not answer (connection refused, a 5xx, bad json, mid-restart): its
+            # trouble, not the release's, so "try later", not a failed qualify
+            return fail("import", "import_unsure", why="altmount unreachable",
+                        error=type(e).__name__, **({"import_tries": tries} if tries > 1 else {}))
+        except _ERRORS as e:
+            return fail("import", "import_failed", error=type(e).__name__)
+    steps["import"] = {"ok": True, **({"import_tries": tries, "import_fails": import_fails}
+                                      if import_fails else {})}
     fields["remote_path"] = remote_path
     # a listing shown not to be L is struck: the next qualify tries the next candidate. A
     # loose guess stays struck longer, its NZB would fail the same way

@@ -166,6 +166,12 @@ class Release:
     # Found by the episode search's title fallback (the indexer did not know the tvdbid): a
     # same-named show may be in it, so it is never a restore path or a twin
     fallback: bool = field(default=False, compare=False, repr=False)
+    # The indexer's own "password" attribute: 1 or 2 means it says the set is passworded
+    password: int | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def passworded(self) -> bool:
+        return self.password in (1, 2)
 
 
 def load_indexers(raw: str | None = None) -> list[Indexer]:
@@ -875,18 +881,22 @@ class NewznabClient:
             link = enc.get("url") or link
             size = int(enc.get("length") or 0)
         said: dict = {}
+        password = None
         for a in it:
             if a.tag.endswith("}attr"):
                 if a.get("name") == "size":
                     size = int(a.get("value") or size)
                 elif a.get("name") == "guid" and not guid:
                     guid = a.get("value") or ""
+                elif a.get("name") == "password":
+                    v = (a.get("value") or "").strip()
+                    password = int(v) if v.isdigit() else None
                 elif a.get("name") in _SAID:
                     said[a.get("name")] = _said_int(a.get("name"), a.get("value"))
         # the link holds the API key: it is never a fallback for the guid
         return Release(title, guid, size, ix.name, parse_resolution(title), link,
                        tvdbid=said.get("tvdbid"), season=said.get("season"),
-                       episode=said.get("episode"))
+                       episode=said.get("episode"), password=password)
 
     # -- fetch
     def fetch_nzb(self, rel: Release) -> bytes:

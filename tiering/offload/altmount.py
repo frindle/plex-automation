@@ -53,11 +53,44 @@ class AltMountAuthError(AltMountError):
 
 
 class ImportFailed(AltMountError):
-    pass
+    """AltMount could not import this release. ``reason`` is one word from FAIL_REASONS (never
+    AltMount's own message, which carries release names)."""
+
+    def __init__(self, msg: str = "", reason: str = "other"):
+        super().__init__(msg)
+        self.reason = reason
 
 
 class ImportTimeout(AltMountError):
     pass
+
+
+# What AltMount's failed history slot says (``fail_message``), as one word. Table-driven and
+# conservative: the first row with a matching fragment wins, no match is "other". Wording that
+# is AltMount's own trouble (a provider, a connection, a timeout) is not the release's fault.
+FAIL_REASONS = ("rar_unreadable", "passworded", "missing_articles", "no_media", "other")
+_OWN_TROUBLE = ("provider", "connection", "connect:", "timeout", "timed out", "deadline exceeded",
+                "no such host", "dial tcp", "i/o timeout", "temporarily unavailable",
+                "too many connections", "unreachable", "eof", "shutting down", "context canceled")
+_FAIL_TABLE = (
+    ("passworded", ("password", "encrypted")),
+    ("rar_unreadable", ("rardecode", "bad volume", "iterate rar", "rar archive", "unrar")),
+    ("missing_articles", ("missing segment", "missing article", "article not found",
+                          "segments missing", "430 no such", "incomplete", "not enough segments")),
+    ("no_media", ("no media", "no video", "no valid files", "no files", "no playable")),
+)
+
+
+def classify_fail(message) -> str | None:
+    """One word from FAIL_REASONS for a failed slot's message, or None when the message is
+    AltMount's own trouble (not the release's fault)."""
+    m = str(message or "").lower()
+    if any(w in m for w in _OWN_TROUBLE):
+        return None
+    for word, frags in _FAIL_TABLE:
+        if any(f in m for f in frags):
+            return word
+    return "other"
 
 
 class _Http:
@@ -230,7 +263,7 @@ class WebDavReader:
         files = [e for e in self.listdir(remote_path)
                  if not e["is_dir"] and e["name"].lower().endswith(MEDIA_EXTS)]
         if not files:
-            raise ImportFailed("no media file in imported folder")
+            raise ImportFailed("no media file in imported folder", "no_media")
         return max(files, key=lambda e: e["size"])["path"]
 
 
@@ -372,7 +405,10 @@ class ImportClient:
                         self._jobs[path] = job_id
                     return path
                 if st == "failed":
-                    raise ImportFailed("altmount import failed")
+                    word = classify_fail(slot.get("fail_message"))
+                    if word is None:
+                        raise AltMountError("altmount trouble while importing")
+                    raise ImportFailed("altmount import failed", word)
             if self._clock() >= deadline:
                 raise ImportTimeout("altmount import not done in time")
             self._sleep(self._poll)

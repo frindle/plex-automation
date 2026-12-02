@@ -137,7 +137,7 @@ def test_no_exact_nzb_stops_before_import(world):
 def test_import_failure(world):
     world.am.fail = True
     r = world.run()
-    assert not r.ok and r.reasons == ["import_failed"]
+    assert not r.ok and r.reasons == ["no_importable_nzb"]
     assert world.dav.range_requests == 0
 
 

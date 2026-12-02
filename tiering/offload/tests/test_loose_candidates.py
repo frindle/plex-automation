@@ -259,14 +259,14 @@ def test_altmount_trouble_strikes_nothing(tmp_path):
         w.close()
 
 
-def test_exact_listing_import_failure_is_not_struck(tmp_path):
+def test_exact_listing_import_failure_is_struck_and_not_grabbed_again(tmp_path):
     w = World(tmp_path)
     try:
         w.am.fail = True
         r = run_keeping_strikes(w, tmp_path)
-        assert r.reasons == ["import_failed"] and "struck" not in r.steps["import"]
+        assert r.reasons == ["no_importable_nzb"] and r.steps["import"]["struck"] is True
         run_keeping_strikes(w, tmp_path)
-        assert w.nz.gets == ["exact", "exact"]
+        assert w.nz.gets == ["exact"]
     finally:
         w.close()
 
