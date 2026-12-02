@@ -1617,7 +1617,8 @@ class Runner:
             return
 
         def run():
-            if self._auto_switch(id, why) != "switched" and otherwise:
+            # unconfirmed: the file was already restored and the player sent the switch
+            if self._auto_switch(id, why) not in ("switched", "unconfirmed") and otherwise:
                 otherwise()
         self._spawn(run)
 

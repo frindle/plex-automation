@@ -491,7 +491,7 @@ def auto_switch(db, row, plex, *, apply, restore, search=False, **kw):
     if res["unconfirmed"]:
         return done("unconfirmed", f"{len(res['unconfirmed'])} player(s) were sent the switch "
                     "but never showed the new file")
-    why ="; ".join([res.get("note", "")] + sorted(res["left"].values())).strip("; ")
+    why = "; ".join([res.get("note", "")] + sorted(res["left"].values())).strip("; ")
     if ops._BUSY in why:
         return {"outcome": None, "detail": "busy", "switched": []}
     return done(_classify(res), why or "nobody was switched")
