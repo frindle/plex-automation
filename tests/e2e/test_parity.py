@@ -6,6 +6,7 @@ import struct
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -13,6 +14,16 @@ sys.path.insert(0, os.path.dirname(__file__))
 import parity as p  # noqa: E402
 
 GOOD, BAD = p.Outcome(True, 5), p.Outcome(False)
+
+
+def write_text(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def read_text(path):
+    with open(path) as f:
+        return f.read()
 
 
 class Verdicts(unittest.TestCase):
@@ -151,20 +162,23 @@ class Plexy(unittest.TestCase):
     def test_sidecar_path(self):
         self.assertEqual(p.sidecar_path("/a/b/Movie (2000).mkv"), "/a/b/Movie (2000).en.srt")
 
-    def test_safe_to_remove(self):
-        class L:
-            st_mode, st_ino, st_size = stat.S_IFREG | 0o644, 7, 100
-        c = {"path": "/x.srt", "ino": 7}
-        self.assertTrue(p.safe_to_remove("/x.srt", c, L))
-        self.assertFalse(p.safe_to_remove("/y.srt", c, L))
-        self.assertFalse(p.safe_to_remove("/x.srt", None, L))
-        self.assertFalse(p.safe_to_remove("/x.srt", c, None))
-        L.st_ino = 8
-        self.assertFalse(p.safe_to_remove("/x.srt", c, L))
-        L.st_ino, L.st_mode = 7, stat.S_IFLNK | 0o777
-        self.assertFalse(p.safe_to_remove("/x.srt", c, L))
-        L.st_mode, L.st_size = stat.S_IFREG, 2 << 20
-        self.assertFalse(p.safe_to_remove("/x.srt", c, L))
+    def test_our_srt_needs_our_cue_a_regular_small_file_and_the_recorded_inode(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        mine, plain, big, ln = (os.path.join(tmp, n) for n in ("a.srt", "b.srt", "c.srt", "d.srt"))
+        write_text(mine, p.make_srt(30_000))
+        write_text(plain, "1\n00:00:01,000 --> 00:00:02,000\nhello\n")
+        write_text(big, p.MARKER + "x" * (2 << 20))
+        os.symlink(mine, ln)
+        ino = os.lstat(mine).st_ino
+        self.assertTrue(p._our_srt(mine, ino))
+        self.assertTrue(p._our_srt(mine))  # no inode recorded: the cue alone
+        self.assertFalse(p._our_srt(mine, ino + 1))
+        self.assertFalse(p._our_srt(plain, os.lstat(plain).st_ino))  # the same inode, but not our cue
+        self.assertFalse(p._our_srt(big, os.lstat(big).st_ino))
+        self.assertFalse(p._our_srt(ln, ino))  # a link is never followed
+        self.assertFalse(p._our_srt(os.path.join(tmp, "missing.srt")))
+        self.assertTrue(stat.S_ISLNK(os.lstat(ln).st_mode))
 
 
 class Lifecycle(unittest.TestCase):
@@ -514,6 +528,15 @@ class Pure(unittest.TestCase):
                 self.assertNotIn(word, m, raw)
         self.assertEqual(plex_e2e.mask_paths("no path here"), "no path here")
 
+    def test_mask_paths_masks_a_quoted_path_whose_name_holds_the_quote(self):
+        import plex_e2e
+        for raw in ("[Errno 2] No such file: '/srv/lib/Alpha 'n' Beta (2001)/x.mkv'",
+                    "[Errno 2] No such file: '/srv/lib/Alpha 'n' Beta (2001)/x.mkv' (while scanning)"):
+            m = plex_e2e.mask_paths(raw)
+            for word in ("Alpha", "Beta", "2001", "srv", "mkv"):
+                self.assertNotIn(word, m, raw)
+            self.assertIn("No such file", m)
+
     def test_client_id_is_stable_and_per_role(self):
         import plex_e2e
         self.assertEqual(plex_e2e.client_id("parity-sync"), plex_e2e.client_id("parity-sync"))
@@ -522,12 +545,17 @@ class Pure(unittest.TestCase):
 
 
 class FakePlex:
-    """A Plex that keeps one item's watched state. `fail` is the path whose call answers 500; a stuck clock
-    (`last` always the same) stands in for lastViewedAt, which no real call can set."""
+    """A Plex that keeps one item's watched state. `fail` is the path whose call answers 500. A play or a scrobble
+    sets lastViewedAt to the time now (whole seconds), as Plex does, or to `clock` when one is given; no call
+    sets it otherwise, and an unscrobble clears it."""
 
-    def __init__(self, count=0, offset=0, last=0, fail=None, clock=100):
+    def __init__(self, count=0, offset=0, last=0, fail=None, clock=None):
         self.st = {"count": count, "offset": offset, "last": last}
-        self.fail, self.clock, self.calls = fail, clock, []
+        self.fail, self._clock, self.calls = fail, clock, []
+
+    @property
+    def clock(self):
+        return int(time.time()) if self._clock is None else self._clock
 
     def md(self):
         d = {"duration": 7_200_000}
@@ -553,6 +581,71 @@ class FakePlex:
 
     def mc(self, path, params=None):
         return {}
+
+
+def offload_modules():
+    """The runner's own offload modules (paths, register, redownload), imported from the repo without leaving
+    them in sys.modules."""
+    import importlib
+    root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tiering"))
+    with mock.patch.object(sys, "path", [root] + sys.path), mock.patch.dict(sys.modules):
+        return tuple(importlib.import_module(f"offload.{n}") for n in ("paths", "register", "redownload"))
+
+
+class FakeRadarr:
+    """The Radarr v3 API of one movie, as the runner's ArrClient gives it: get/post/put, and its ArrError when
+    the arr does not answer (`down`) or a route is unknown. It knows a file only by the exact path it recorded. A
+    RescanMovie drops the record of a file that is no longer at its path and imports the first video in the
+    movie's folder as a NEW file record, with an unknown quality and no release group, as Radarr does."""
+
+    def __init__(self, err, folder, path, record):
+        self.err, self.folder, self.down, self.cmds, self.next_id = err, folder, False, [], 41
+        self.movie = {"id": 5, "tmdbId": 101, "imdbId": "tt0000101", "monitored": True, "path": folder}
+        self.file = dict(record, id=40, path=path, size=1000)
+
+    def _answer(self):
+        if self.down:
+            raise self.err("the arr did not answer")
+
+    def _movie(self):
+        return dict(self.movie, hasFile=bool(self.file), **({"movieFile": dict(self.file)} if self.file else {}))
+
+    def get(self, path, **params):
+        self._answer()
+        if path == "/api/v3/movie":
+            return [self._movie()]
+        if path == "/api/v3/movie/5":
+            return self._movie()
+        if self.file and path == f"/api/v3/moviefile/{self.file['id']}":
+            return dict(self.file)
+        if path.startswith("/api/v3/command/"):
+            return {"id": int(path.rsplit("/", 1)[1]), "status": "completed"}
+        raise self.err("HTTP 404")
+
+    def put(self, path, body):
+        self._answer()
+        if self.file and path == f"/api/v3/moviefile/{self.file['id']}":
+            self.file.update({k: body[k] for k in ("quality", "releaseGroup") if k in body})
+            return dict(self.file)
+        if path == "/api/v3/movie/5":
+            self.movie["monitored"] = body.get("monitored")
+            return self._movie()
+        raise self.err("HTTP 404")
+
+    def post(self, path, body):
+        self._answer()
+        if path != "/api/v3/command":
+            raise self.err("HTTP 404")
+        self.cmds.append(body.get("name"))
+        if body.get("name") == "RescanMovie":
+            if self.file and not os.path.lexists(self.file["path"]):
+                self.file = None
+            vids = sorted(n for n in os.listdir(self.folder) if n.endswith(".mkv"))
+            if self.file is None and vids:
+                self.file = {"id": self.next_id, "path": os.path.join(self.folder, vids[0]), "size": 1000,
+                             "quality": {"quality": {"name": "Unknown"}}, "releaseGroup": None}
+                self.next_id += 1
+        return {"id": len(self.cmds)}
 
 
 class Live(unittest.TestCase):
@@ -589,19 +682,34 @@ class Live(unittest.TestCase):
         pt.start()
         self.addCleanup(pt.stop)
 
+    @staticmethod
+    def window(before=60, after=60):
+        now = time.time()
+        return now - before, now + after
+
     # -- _restore_state
     def test_restore_state_puts_back_an_unwatched_snapshot(self):
-        plex = FakePlex(count=1, offset=900_000, last=555, clock=0)
+        plex = FakePlex(count=1, offset=900_000, last=int(time.time()) - 5)
         self.patch_meta(plex)
         snap = {"count": 0, "offset": 0, "last": 0}
-        self.assertEqual(p._restore_state(plex, "7", snap), (True, ""))
+        self.assertEqual(p._restore_state(plex, "7", snap, self.window()), (True, ""))
         self.assertEqual(plex.st, snap)
+
+    def test_restore_state_leaves_a_change_from_outside_the_runs_window(self):
+        # watched by the account holder an hour before this run (or with no lastViewedAt at all): not this run's
+        for last in (int(time.time()) - 3600, 0):
+            plex = FakePlex(count=1, offset=0, last=last)
+            self.patch_meta(plex)
+            ok, why = p._restore_state(plex, "7", {"count": 0, "offset": 0, "last": 0}, self.window())
+            self.assertIsNone(ok)
+            self.assertIn("not this run's change", why)
+            self.assertEqual((plex.calls, plex.st["count"]), ([], 1), "nothing was sent to Plex")
 
     def test_restore_state_never_scrobbles_a_watched_snapshot(self):
         for snap in ({"count": 0, "offset": 3_000_000, "last": 100}, {"count": 3, "offset": 0, "last": 100}):
             plex = FakePlex(count=0, offset=0, last=0)
             self.patch_meta(plex)
-            ok, why = p._restore_state(plex, "7", snap)
+            ok, why = p._restore_state(plex, "7", snap, self.window())
             self.assertFalse(ok)
             self.assertIn("not scrobbled", why)
             self.assertEqual(plex.calls, [], "nothing was sent to Plex")
@@ -612,13 +720,13 @@ class Live(unittest.TestCase):
         plex = FakePlex(count=5, offset=0, last=100)
         snap = {"count": 5, "offset": 0, "last": 100}
         self.patch_meta(plex)
-        self.assertEqual(p._restore_state(plex, "7", snap), (True, ""))
+        self.assertEqual(p._restore_state(plex, "7", snap, self.window()), (True, ""))
         self.assertEqual(plex.calls, [])  # nothing to change: nothing was touched
 
     def test_restore_state_fails_on_a_non_2xx(self):
-        plex = FakePlex(count=1, offset=0, last=100, fail="/:/unscrobble")
+        plex = FakePlex(count=1, offset=0, last=int(time.time()), fail="/:/unscrobble")
         self.patch_meta(plex)
-        ok, why = p._restore_state(plex, "7", {"count": 0, "offset": 0, "last": 0})
+        ok, why = p._restore_state(plex, "7", {"count": 0, "offset": 0, "last": 0}, self.window())
         self.assertFalse(ok)
         self.assertIn("500", why)
 
@@ -683,12 +791,33 @@ class Live(unittest.TestCase):
         self.assertTrue(k)
         self.assertTrue(p.journal_update(k, extra=1))
         self.assertEqual([e["extra"] for e in p.journal_read()], [1])
-        plex = FakePlex(count=1, offset=5, last=3, clock=0)
+        plex = FakePlex(count=1, offset=5, last=int(time.time()))
         self.patch_meta(plex)
         with mock.patch.object(self.m, "Plex", lambda: plex):
             self.assertTrue(p.replay_pending())
         self.assertEqual((plex.st, p.journal_read()), ({"count": 0, "offset": 0, "last": 0}, []))
         self.assertTrue(p.journal_clear(None))
+
+    def test_replay_drops_a_watched_record_whose_change_is_not_the_runs_and_unscrobbles_nothing(self):
+        # the killed run's window ended (its record's `until`); the title was then watched by its owner
+        k = p.journal_add({"type": "watched", "rk": "7", "snap": {"count": 0, "offset": 0, "last": 0}})
+        p.journal_update(k, ts=time.time() - 4 * 3600, until=time.time() - 3 * 3600)
+        plex = FakePlex(count=1, offset=0, last=int(time.time()) - 60)
+        self.patch_meta(plex)
+        with mock.patch.object(self.m, "Plex", lambda: plex):
+            self.assertTrue(p.replay_pending())
+        self.assertEqual((plex.calls, plex.st["count"], p.journal_read()), ([], 1, []))
+        self.assertEqual(self.kinds(), ["INFO", "INFO"])
+        self.assertIn("not this run's change", self.said[-1][2])
+
+    def test_replay_undoes_a_watched_record_whose_change_is_inside_the_runs_window(self):
+        p.journal_add({"type": "watched", "rk": "7", "snap": {"count": 0, "offset": 0, "last": 0},
+                       "until": time.time() + 600})
+        plex = FakePlex(count=1, offset=0, last=int(time.time()))
+        self.patch_meta(plex)
+        with mock.patch.object(self.m, "Plex", lambda: plex):
+            self.assertTrue(p.replay_pending())
+        self.assertEqual((plex.calls, plex.st["count"], p.journal_read()), (["/:/unscrobble"], 0, []))
 
     def test_a_corrupt_pending_undo_file_stops_the_run(self):
         with open(self.jfile, "w") as f:
@@ -706,12 +835,19 @@ class Live(unittest.TestCase):
         self.assertEqual([e["key"] for e in p.journal_read()], [k])
         self.assertIn("FAIL", self.kinds())
 
-    def test_replay_removes_our_srt_by_inode_and_leaves_another_file(self):
+    def _srts(self, *texts):
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
-        mine, other = os.path.join(tmp, "a.srt"), os.path.join(tmp, "b.srt")
-        for f in (mine, other):
-            open(f, "w").write("x")
+        out = []
+        for i, text in enumerate(texts):
+            f = os.path.join(tmp, f"{i}.srt")
+            with open(f, "w") as fh:
+                fh.write(text)
+            out.append(f)
+        return out
+
+    def test_replay_removes_our_srt_by_inode_and_leaves_another_file(self):
+        mine, other = self._srts(p.make_srt(60_000), p.make_srt(60_000))
         p.journal_add({"type": "srt", "path": mine, "ino": os.lstat(mine).st_ino})
         p.journal_add({"type": "srt", "path": other, "ino": os.lstat(other).st_ino + 12345})
         with mock.patch.object(self.m, "Plex", lambda: FakePlex()):
@@ -719,6 +855,31 @@ class Live(unittest.TestCase):
         self.assertFalse(os.path.exists(mine))
         self.assertTrue(os.path.exists(other))
         self.assertEqual(len(p.journal_read()), 1)
+
+    def test_replay_leaves_a_file_with_the_recorded_inode_that_is_not_our_subtitle(self):
+        # the inode was reused by a file someone else made at that path: no cue of ours in it
+        theirs, = self._srts("1\n00:00:01,000 --> 00:00:03,000\nsomeone's own subtitle\n")
+        p.journal_add({"type": "srt", "path": theirs, "ino": os.lstat(theirs).st_ino})
+        with mock.patch.object(self.m, "Plex", lambda: FakePlex()):
+            self.assertFalse(p.replay_pending())
+        self.assertTrue(os.path.exists(theirs))
+        self.assertEqual(len(p.journal_read()), 1)
+
+    def test_replay_of_a_subtitle_waits_while_tierfs_is_down_and_needs_the_scan_to_clear(self):
+        mine, = self._srts(p.make_srt(60_000))
+        p.journal_add({"type": "srt", "path": mine, "ino": os.lstat(mine).st_ino, "rk": "7", "sec": 1,
+                       "folder": os.path.dirname(mine)})
+        plex = FakePlex()
+        self.tfs[0] = False
+        with mock.patch.object(self.m, "Plex", lambda: plex):
+            self.assertFalse(p.replay_pending())
+        self.assertTrue(os.path.exists(mine), "no file goes while no scan may tell Plex")
+        self.assertEqual((plex.calls, len(p.journal_read())), ([], 1))
+        self.tfs[0] = True
+        with mock.patch.object(self.m, "Plex", lambda: plex):
+            self.assertTrue(p.replay_pending())
+        self.assertFalse(os.path.exists(mine))
+        self.assertEqual((plex.calls, p.journal_read()), (["/library/sections/1/refresh", "/library/metadata/7/refresh"], []))
 
     def test_replay_puts_a_selection_back_with_none_selected(self):
         sel = {"v": "55"}
@@ -737,11 +898,12 @@ class Live(unittest.TestCase):
         self.assertEqual((sel["v"], p.journal_read()), ("0", []))
 
     def test_put_selection_checks_status_and_reads_back(self):
-        sel = {"v": "55"}
+        sel, puts = {"v": "55"}, []
 
         def run(status, stick=True):
             class P(FakePlex):
                 def call(s, method, path, params=None, **kw):
+                    puts.append(path)
                     if stick and status == 200:
                         sel["v"] = str(params["audioStreamID"])
                     return status, None
@@ -749,6 +911,7 @@ class Live(unittest.TestCase):
                     mock.patch.object(self.m, "_selected", lambda ss: sel["v"]):
                 return p._put_selection(P(), "9", "7", "audio", "0")
         self.assertEqual(run(200), (True, ""))
+        sel["v"] = "55"
         ok, why = run(500)
         self.assertFalse(ok)
         self.assertIn("500", why)
@@ -756,25 +919,76 @@ class Live(unittest.TestCase):
         ok, why = run(200, stick=False)  # 200 but the selection did not change
         self.assertFalse(ok)
         self.assertIn("read back", why)
+        # already as wanted: no PUT, which would store the choice as the account's lasting preference
+        sel["v"], puts[:] = "0", []
+        self.assertEqual((run(200), puts), ((True, ""), []))
 
     def test_guarded_restores_after_a_failing_run_and_says_fail(self):
-        plex = FakePlex(count=0, offset=0, last=0, clock=0)
+        plex = FakePlex(count=0, offset=0, last=0)
         self.patch_meta(plex)
 
         def play():
-            plex.st.update(offset=1_000_000, last=9)
+            plex.st.update(offset=1_000_000, last=int(time.time()))
             raise RuntimeError("boom")
         t = p.Title("offload", "7")
         with mock.patch.object(p, "_stop", lambda pl: None):
             with self.assertRaises(RuntimeError):
                 p._guarded(plex, "scn", t, play, True)
         self.assertEqual(plex.st, {"count": 0, "offset": 0, "last": 0})
-        plex2 = FakePlex(count=0, last=0, clock=9, fail="/:/unscrobble")
+        plex2 = FakePlex(count=0, last=0, fail="/:/unscrobble")
         self.patch_meta(plex2)
         self.said.clear()
         with mock.patch.object(p, "_stop", lambda pl: None):
-            p._guarded(plex2, "scn", t, lambda: plex2.st.update(last=9) or {}, True)
+            p._guarded(plex2, "scn", t, lambda: plex2.st.update(last=int(time.time())) or {}, True)
         self.assertIn("FAIL", self.kinds())
+
+    def test_a_kill_during_one_cleanup_step_still_runs_the_next_and_is_raised_after(self):
+        plex = FakePlex()
+        self.patch_meta(plex)
+
+        def stop(pl):
+            raise KeyboardInterrupt()  # a kill (or ^C) that lands in the stop of the play
+        with mock.patch.object(p, "_stop", stop), self.assertRaises(KeyboardInterrupt):
+            p._guarded(plex, "scn", p.Title("offload", "7"),
+                       lambda: plex.st.update(offset=5_000, last=int(time.time())) or {}, True)
+        self.assertEqual((plex.st, p.journal_read()), ({"count": 0, "offset": 0, "last": 0}, []))
+
+    def test_a_replay_record_that_is_interrupted_does_not_stop_the_others(self):
+        p.journal_add({"type": "selection", "rk": "7", "pid": "9", "audio": "1"})
+        p.journal_add({"type": "watched", "rk": "7", "snap": {"count": 0, "offset": 0, "last": 0}})
+        plex = FakePlex(count=1, last=int(time.time()))
+        self.patch_meta(plex)
+
+        def put(*a):
+            raise KeyboardInterrupt()
+        with mock.patch.object(self.m, "Plex", lambda: plex), mock.patch.object(p, "_put_selection", put), \
+                self.assertRaises(KeyboardInterrupt):
+            p.replay_pending()
+        self.assertEqual(plex.st["count"], 0)  # the watched record after it was still replayed
+        self.assertEqual([e["type"] for e in p.journal_read()], ["selection"])
+
+    def test_a_read_only_scenario_reports_a_watched_change_and_never_reverts_it(self):
+        # the owner watches the title on another device while a read-only scenario runs on it
+        plex = FakePlex(count=0, offset=0, last=0)
+        self.patch_meta(plex)
+        t = p.Title("offload", "7")
+        with mock.patch.object(p, "_stop", lambda pl: None):
+            out = p._guarded(plex, "scn", t, lambda: plex.call("GET", "/:/scrobble") and {"x": 1}, True, strict=False)
+        self.assertEqual(out, {"x": 1})
+        self.assertNotIn("/:/unscrobble", plex.calls)
+        self.assertEqual((plex.st["count"], p.journal_read()), (1, []))
+        self.assertEqual(self.kinds(), ["INFO"])
+        self.assertIn("left as it is", self.said[0][2])
+
+    def test_guarded_records_the_end_of_the_runs_window(self):
+        plex = FakePlex()
+        self.patch_meta(plex)
+        seen = []
+        with mock.patch.object(p, "_stop", lambda pl: None):
+            p._guarded(plex, "scn", p.Title("offload", "7"), lambda: seen.extend(p.journal_read()) or {}, True,
+                       until=time.time() + 1000)
+        self.assertEqual(len(seen), 1)
+        self.assertAlmostEqual(seen[0]["until"], time.time() + 1000 + p.UNDO_MARGIN_S, delta=30)
 
     # -- _scan_folder
     def test_scan_folder_that_never_ran_is_distinct(self):
@@ -851,6 +1065,38 @@ class Live(unittest.TestCase):
         self.assertEqual(os.listdir(tmp), [])
         self.assertEqual(p.journal_read(), [])
         self.assertEqual(self.kinds(), ["SKIP"])
+
+    def test_the_written_subtitle_stays_with_its_record_when_tierfs_goes_down_during_the_run(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        media = os.path.join(tmp, "Film.mkv")
+        cfg = {"scn": "parity-subtitle", "kind": "movie", "end": time.time() + 1000, "shared": {}}
+        looks = []
+
+        def ext_subs(pl, rk):  # Plex never lists the new file; tierfs goes down after the write
+            looks.append(1)
+            if len(looks) > 1:
+                self.tfs[0] = False
+            return "9", []
+        plex = FakePlex()
+        with mock.patch.object(p, "_ext_subs", ext_subs), \
+                mock.patch.object(self.m, "_streams", lambda pl, rk: (None, [], [])), \
+                mock.patch.object(self.m, "_selected", lambda ss: "0"), \
+                mock.patch.object(p, "_meta", lambda *a, **k: {"duration": 60_000, "librarySectionID": 1}), \
+                mock.patch.object(p, "_stop", lambda pl: None), \
+                mock.patch.object(p, "_disk_file", lambda pl, t: media):
+            out = p._subtitle(plex, p.Title("control", "7"), cfg)
+        srt = os.path.join(tmp, "Film.en.srt")
+        self.assertTrue(os.path.exists(srt), "no file goes while no scan may tell Plex")
+        self.assertFalse(out["cleanup"].ok)
+        recs = p.journal_read()
+        self.assertEqual([(e["type"], e["path"], e["ino"]) for e in recs], [("srt", srt, os.lstat(srt).st_ino)])
+        self.assertEqual(plex.calls, ["/library/sections/1/refresh", "/library/metadata/7/refresh"])  # the add only
+        self.tfs[0] = True  # the next run removes it and scans
+        with mock.patch.object(self.m, "Plex", lambda: plex):
+            self.assertTrue(p.replay_pending())
+        self.assertEqual((os.path.exists(srt), p.journal_read()), (False, []))
+        self.assertEqual(plex.calls[2:], ["/library/sections/1/refresh", "/library/metadata/7/refresh"])
 
     def test_arr_row_skips_while_tierfs_is_down(self):
         self.tfs[0] = False
@@ -970,7 +1216,7 @@ class Live(unittest.TestCase):
                 state["path"] = "/arr/Film.mkv"
                 return "completed"
 
-            def file(self):
+            def file(self, strict=False):
                 return 1, state["path"], 5
         mods = mock.patch.object(self.m, "_offload_mods", lambda: (None, self.Reg, None))
         mods.start()
@@ -1000,11 +1246,11 @@ class Live(unittest.TestCase):
         self.assertFalse(ok)
         self.assertFalse(os.path.lexists(link))
         self.assertTrue(os.path.islink(dst))
-        open(link, "w").write("a real file")  # not a link at all
+        write_text(link, "a real file")  # not a link at all
         ok, why = p._undo_replace(FakePlex(), item, {"id": "r"}, link, dst, "/arr/Film.mkv", {})
         self.assertFalse(ok)
         self.assertIn("left alone", why)
-        self.assertEqual(open(link).read(), "a real file")
+        self.assertEqual(read_text(link), "a real file")
 
     def test_undo_does_not_rescan_the_arr_while_tierfs_is_down_and_keeps_the_record(self):
         link, dst, item = self._undo_world()
@@ -1014,8 +1260,37 @@ class Live(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("tierfs", why)
         self.assertEqual(self.state["cmds"], [])
-        self.assertTrue(os.path.islink(link))  # the link itself is back
+        # the link is not moved back either: the arr, which lists the moved name, could not be told
+        self.assertTrue(os.path.islink(dst))
+        self.assertFalse(os.path.lexists(link))
         self.assertEqual(len(p.journal_read()), 1)
+
+    def test_move_link_never_replaces_what_stands_at_the_new_name(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        src, dst = os.path.join(tmp, "a.mkv"), os.path.join(tmp, "b.mkv")
+        os.symlink("/tier/0123456789abcdef.mkv", src)
+        write_text(dst, "made in between")
+        with self.assertRaises(FileExistsError):
+            p._move_link(src, dst)
+        self.assertEqual((os.readlink(src), read_text(dst)), ("/tier/0123456789abcdef.mkv", "made in between"))
+        os.unlink(dst)
+        p._move_link(src, dst)
+        self.assertEqual((os.path.lexists(src), os.readlink(dst)), (False, "/tier/0123456789abcdef.mkv"))
+
+    def test_the_move_does_not_overwrite_a_file_made_at_the_new_name(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        link, dst = os.path.join(tmp, "Film.mkv"), os.path.join(tmp, "Film.e2e.mkv")
+        os.symlink("/tier/0123456789abcdef.mkv", link)
+        write_text(dst, "made after the check")
+
+        class Item:
+            def command(s, *a, **k):
+                self.fail("the arr was commanded")
+        self.assertFalse(p._replace("s", None, Item(), "move", [], link, dst, 1, "/arr/Film.mkv", {}))
+        self.assertEqual((os.path.islink(link), read_text(dst)), (True, "made after the check"))
+        self.assertEqual(self.kinds(), ["FAIL"])
 
     def test_undo_restores_the_arr_record_it_snapshotted(self):
         link, dst, item = self._undo_world()
@@ -1048,7 +1323,117 @@ class Live(unittest.TestCase):
         self.assertFalse(ok)
         self.assertNotIn("/", why)
 
-    def _replace_scn(self, play, undo, mode="rename", kind="movie", report=None, order=None):
+    # -- the replay of a link record, against the runner's own modules and an arr that knows files by path only
+    ID = "0123456789abcdef"
+    FILE = {"quality": {"quality": {"name": "Bluray-1080p"}}, "releaseGroup": "GRP"}  # the arr's record of it
+
+    def _arr_world(self):
+        """A movie folder holding the test row's tierfs link, a fake Radarr that lists it, and the runner's real
+        offload modules (path maps empty: an arr path is the path here)."""
+        paths, register, redownload = offload_modules()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        link = os.path.join(tmp, "Film (2001).mkv")
+        os.symlink(f"/tier/{self.ID}.mkv", link)
+        arr = FakeRadarr(register.ArrError, tmp, link, dict(self.FILE))
+        reg = types.SimpleNamespace(_tierfs_link_id=register._tierfs_link_id, clients_from_env=lambda: ([arr], []))
+        env = {k: v for k, v in os.environ.items() if k not in ("TIERING_ARR_PATH_MAP", "TIERING_PATH_MAP")}
+        for patcher in (mock.patch.object(self.m, "_offload_mods", lambda: (paths, reg, redownload)),
+                        mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch.object(self.m, "row_of", lambda id: None)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        rec = {"type": "link", "id": self.ID, "link": link, "dst": p.moved_name(link), "path0": link,
+               "lib_path": link, "arr": {"monitored": True, "file": dict(self.FILE)},
+               "arr_ref": {"kind": "movie", "client": 0, "ids": [5], "series": None,
+                           "ident": {"tmdb": 101, "imdb": "tt0000101"}},
+               "sec": 1, "folder": tmp}
+        return arr, link, rec["dst"], rec
+
+    def _replay(self, plex=None):
+        with mock.patch.object(self.m, "Plex", lambda: plex or FakePlex()):
+            return p.replay_pending()
+
+    def test_the_arr_item_found_by_path_gives_a_reference_that_finds_it_again(self):
+        arr, link, dst, rec = self._arr_world()
+        item = p._arr_item({"lib_path": link})
+        self.assertEqual(p._arr_ref(item), rec["arr_ref"])
+        p._move_link(link, dst)
+        arr.post("/api/v3/command", {"name": "RescanMovie", "movieId": 5})  # the arr follows the move
+        self.assertIsNone(p._arr_item({"lib_path": link}), "an exact-path lookup finds nothing now")
+        again, why = p._arr_item_by_ref(rec["arr_ref"])
+        self.assertEqual((again.kind, again.ids, again.file()[1]), ("movie", [5], dst))
+
+    def test_replay_of_a_link_record_after_the_arr_followed_the_move(self):
+        arr, link, dst, rec = self._arr_world()
+        p.journal_add(rec)
+        p._move_link(link, dst)  # the move, then the arr's rescan: it now lists the new name, as a new import
+        arr.post("/api/v3/command", {"name": "RescanMovie", "movieId": 5})
+        self.assertEqual((arr.file["path"], arr.file["releaseGroup"]), (dst, None))
+        plex = FakePlex()  # the run is killed here; the next one replays
+        self.assertTrue(self._replay(plex))
+        self.assertTrue(os.path.islink(link))
+        self.assertFalse(os.path.lexists(dst))
+        self.assertEqual((arr.file["path"], arr.file["quality"], arr.file["releaseGroup"]),
+                         (link, self.FILE["quality"], "GRP"))
+        self.assertEqual(plex.calls, ["/library/sections/1/refresh"])
+        self.assertEqual(p.journal_read(), [])
+
+    def test_replay_after_a_kill_that_came_after_the_undos_rescan(self):
+        for rescanned in (True, False):  # the arr re-imported the file already, or not yet
+            if os.path.exists(self.jfile):
+                os.unlink(self.jfile)
+            arr, link, dst, rec = self._arr_world()
+            p.journal_add(rec)
+            p._move_link(link, dst)
+            arr.post("/api/v3/command", {"name": "RescanMovie", "movieId": 5})
+            p._move_link(dst, link)  # the undo put the link back and sent the rescan; the kill came then
+            if rescanned:
+                arr.post("/api/v3/command", {"name": "RescanMovie", "movieId": 5})
+                self.assertEqual((arr.file["path"], arr.file["releaseGroup"]), (link, None))
+            self.assertTrue(self._replay())
+            self.assertEqual((arr.file["path"], arr.file["quality"], arr.file["releaseGroup"]),
+                             (link, self.FILE["quality"], "GRP"), rescanned)
+            self.assertEqual(p.journal_read(), [])
+
+    def test_replay_leaves_the_link_where_it_is_while_the_arr_cannot_be_told(self):
+        for why in ("arr down", "tierfs down", "another item"):
+            if os.path.exists(self.jfile):
+                os.unlink(self.jfile)
+            self.tfs[0] = True
+            arr, link, dst, rec = self._arr_world()
+            p.journal_add(rec)
+            p._move_link(link, dst)
+            arr.post("/api/v3/command", {"name": "RescanMovie", "movieId": 5})
+            n = len(arr.cmds)
+            if why == "arr down":
+                arr.down = True
+            elif why == "tierfs down":
+                self.tfs[0] = False
+            else:  # the arrs were set up again: another movie sits at the recorded place
+                arr.movie.update(tmdbId=999, imdbId="tt0000999")
+            plex = FakePlex()
+            self.assertFalse(self._replay(plex), why)
+            self.assertTrue(os.path.islink(dst), why)
+            self.assertFalse(os.path.lexists(link), why)
+            self.assertEqual((len(arr.cmds), plex.calls, len(p.journal_read())), (n, [], 1), why)
+            arr.down, self.tfs[0] = False, True
+            arr.movie.update(tmdbId=101, imdbId="tt0000101")
+            self.assertTrue(self._replay(), why)  # the next run, with the arr and tierfs back, does it all
+            self.assertTrue(os.path.islink(link), why)
+            self.assertEqual((arr.file["path"], arr.file["releaseGroup"], p.journal_read()), (link, "GRP", []), why)
+
+    def test_a_link_record_from_an_older_harness_is_kept_and_left(self):
+        arr, link, dst, rec = self._arr_world()
+        p.journal_add({k: v for k, v in rec.items() if k != "arr_ref"})
+        p._move_link(link, dst)
+        self.assertFalse(self._replay())
+        self.assertTrue(os.path.islink(dst))
+        self.assertIn("discard-undo", self.said[-1][2])
+
+    REF = {"kind": "movie", "client": 0, "ids": [1], "series": None, "ident": {"tmdb": 1, "imdb": None}}
+
+    def _replace_scn(self, play, undo, mode="rename", kind="movie", report=None, order=None, ref=REF):
         class Item:
             def file(self):
                 return 1, "/arr/Film.mkv", 5
@@ -1078,6 +1463,7 @@ class Live(unittest.TestCase):
                 pl(p, "_our_link", lambda r: "/tmp/x-link"), \
                 pl(p, "_read_state", lambda *a: {"count": 0, "offset": 0, "last": 0}), \
                 pl(p, "_arr_record", lambda it: {"monitored": True, "file": {}}), \
+                pl(p, "_arr_ref", lambda it: ref), \
                 pl(p, "_replace_play", play), pl(p, "_stop", lambda pl_: None), \
                 pl(p, "_restore_report", report_rec), pl(p, "_undo_replace", undo_rec), \
                 pl(p.os.path, "lexists", lambda x: False):
@@ -1124,6 +1510,13 @@ class Live(unittest.TestCase):
         calls, err = self._replace_scn(play, (True, ""))
         self.assertEqual(seen, [["link", "watched"]])
         self.assertNotIn("watched", [e["type"] for e in p.journal_read()])
+        link = next(e for e in p.journal_read() if e["type"] == "link")  # the stubbed undo does not clear it
+        self.assertEqual((link["arr_ref"]["kind"], link["arr_ref"]["ids"]), ("movie", [1]))
+        self.assertNotIn("lib_path", link)  # an exact path finds nothing once the arr followed the move
+
+    def test_the_replace_is_not_started_without_the_arr_items_identity(self):
+        calls, err = self._replace_scn(lambda *a: self.fail("ran"), (True, ""), ref=None)
+        self.assertEqual((calls, err, self.kinds(), p.journal_read()), ([], None, ["SKIP"], []))
 
     def test_a_replace_on_an_episode_skips_unless_a_series_rescan_is_allowed(self):
         with mock.patch.dict(os.environ, {"E2E_ALLOW_SERIES_RESCAN": ""}):
@@ -1171,6 +1564,54 @@ class Live(unittest.TestCase):
             p._finish_queue(None, 4, None, {}, out, k)  # never raises; the record stays for the next run
         self.assertFalse(out["queue removed"].ok)
         self.assertIn(k, [e["key"] for e in p.journal_read()])
+
+    class Queue:
+        """A server's download queue 3 holding item 11. Its items go only by their own DELETE (`item_delete` the
+        status it answers; anything but 2xx removes nothing); the queue itself has no DELETE call (404)."""
+
+        def __init__(self, item_delete=200):
+            self.items, self.item_delete = [11], item_delete
+
+        def req(self, plex, method, path, params=None, headers=None, timeout=30):
+            if path == "/downloadQueue/3/items" and method == "GET":
+                return 200, {"MediaContainer": {"DownloadQueueItem": [{"id": i} for i in self.items]}}
+            if path.startswith("/downloadQueue/3/items/"):
+                i = int(path.rsplit("/", 1)[1])
+                if i not in self.items:
+                    return 404, None
+                if method == "DELETE":
+                    if 200 <= self.item_delete < 300:
+                        self.items.remove(i)
+                    return self.item_delete, None
+                return 200, {"MediaContainer": {"DownloadQueueItem": [{"id": i, "status": "available"}]}}
+            return 404, None
+
+    def test_a_queue_record_without_an_item_id_removes_every_item_the_queue_lists(self):
+        q = self.Queue()
+        p.journal_add({"type": "queue", "qid": 3, "hdr": {}})  # a kill before the item id was recorded
+        with mock.patch.object(p, "_req", q.req), mock.patch.object(self.m, "Plex", lambda: FakePlex()):
+            self.assertTrue(p.replay_pending())
+        self.assertEqual((q.items, p.journal_read()), ([], []))
+
+    def test_a_queue_record_stays_while_its_item_is_not_shown_gone(self):
+        for rec in ({"type": "queue", "qid": 3, "hdr": {}, "item": 11}, {"type": "queue", "qid": 3, "hdr": {}}):
+            if os.path.exists(self.jfile):
+                os.unlink(self.jfile)
+            q = self.Queue(item_delete=405)  # the item's DELETE is refused, and a read shows it still there
+            p.journal_add(rec)
+            with mock.patch.object(p, "_req", q.req), mock.patch.object(self.m, "Plex", lambda: FakePlex()):
+                self.assertFalse(p.replay_pending())
+            self.assertEqual((q.items, len(p.journal_read())), ([11], 1))
+            out = {}
+            k = p.journal_read()[0]["key"]
+            with mock.patch.object(p, "_req", q.req):
+                p._finish_queue(None, 3, rec.get("item"), {}, out, k)
+            self.assertFalse(out["queue item removed"].ok)
+            self.assertEqual(len(p.journal_read()), 1)
+            q.item_delete = 200
+            with mock.patch.object(p, "_req", q.req):
+                p._finish_queue(None, 3, rec.get("item"), {}, out, k)
+            self.assertEqual((q.items, p.journal_read()), ([], []))
 
     # -- skips
     def test_play_scenarios_skip_on_a_whole_try_row(self):
@@ -1239,9 +1680,7 @@ class Harness(unittest.TestCase):
         old = self.m.install_signal_handlers()
         self.addCleanup(lambda: [signal.signal(k, v) for k, v in old.items()])
         self.assertEqual(signal.getsignal(signal.SIGPIPE), signal.SIG_IGN)
-        real = sys.stdout
-        self.addCleanup(lambda: setattr(sys, "stdout", real))
-        self.addCleanup(lambda: self.m._PIPE.update(broken=False))
+        self.restore_stdout()
 
         class Broken:
             def write(self, s):
@@ -1254,10 +1693,18 @@ class Harness(unittest.TestCase):
         self.m.emit("another")
         self.assertTrue(self.m._PIPE["broken"])
 
-    def test_say_survives_a_broken_pipe_and_still_counts_the_result(self):
+    def restore_stdout(self):
         real = sys.stdout
-        self.addCleanup(lambda: setattr(sys, "stdout", real))
+
+        def put_back():
+            if sys.stdout is not real and hasattr(sys.stdout, "close"):
+                sys.stdout.close()  # the devnull emit swapped in
+            sys.stdout = real
+        self.addCleanup(put_back)
         self.addCleanup(lambda: self.m._PIPE.update(broken=False))
+
+    def test_say_survives_a_broken_pipe_and_still_counts_the_result(self):
+        self.restore_stdout()
         n = len(self.m.RESULTS)
 
         class Broken:
@@ -1274,6 +1721,89 @@ class Harness(unittest.TestCase):
     def test_register_hooks_the_replay_of_pending_undos(self):
         p.register(self.m, {})
         self.assertIs(self.m.PRE_RUN, p.replay_pending)
+        self.assertEqual(self.m.UNDO_CMDS, {"pending-undo": p.cmd_pending_undo, "discard-undo": p.cmd_discard_undo})
+
+
+class RunLock(unittest.TestCase):
+    """plex_e2e.main: one run at a time, the replay of a killed run's undos on every start, and the commands that
+    list and drop them."""
+
+    def setUp(self):
+        os.environ.setdefault("PLEX_URL", "http://127.0.0.1:1")
+        os.environ.setdefault("PLEX_TOKEN", "t")
+        import plex_e2e
+        self.m = m = plex_e2e
+        jd = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(jd, ignore_errors=True))
+        self.jfile = os.path.join(jd, "pending.json")
+        self.out, self.ran = [], []
+        for patcher in (mock.patch.dict(os.environ, {"E2E_PENDING_UNDO_FILE": self.jfile}),
+                        mock.patch.object(m, "install_signal_handlers", lambda: {}),
+                        mock.patch.object(m, "emit", self.out.append),
+                        mock.patch.object(m, "PRE_RUN", None), mock.patch.object(m, "UNDO_CMDS", {}),
+                        mock.patch.dict(m.SCEN, {"noop": lambda: self.ran.append("noop")}),
+                        mock.patch.object(m, "RESULTS", [])):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def records(self, *types):
+        import json
+        with open(self.jfile, "w") as f:
+            json.dump([{"key": f"k{i}", "type": t, "ts": time.time()} for i, t in enumerate(types)], f)
+
+    def test_a_second_run_exits_at_once_and_never_replays_the_live_runs_records(self):
+        import fcntl
+        replays = []
+        self.m.PRE_RUN = lambda: replays.append(1) or True
+        with mock.patch.object(self.m, "_load_extras", lambda quiet=False: None):
+            held = os.open(self.jfile + ".lock", os.O_RDWR | os.O_CREAT)  # the live run's lock
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                self.assertEqual(self.m.main(["noop"]), 4)
+            finally:
+                os.close(held)
+            self.assertEqual((replays, self.ran), ([], []))
+            self.assertTrue(self.out[-1].startswith("BUSY"))
+            self.assertEqual(self.m.main(["noop"]), 0)  # the live run ended: the lock is free
+            self.assertEqual((replays, self.ran), ([1], ["noop"]))
+            self.assertEqual(self.m.main(["noop"]), 0)  # and a run gives it back when it ends
+        self.assertIsNone(self.m._LOCK["fd"])
+
+    def test_a_run_of_built_in_scenarios_replays_the_pending_undos_first(self):
+        self.records("an unknown kind")  # cannot be replayed: the run must stop before its scenarios
+        self.assertEqual(self.m.main(["noop"]), 3)
+        self.assertEqual(self.ran, [])
+        self.assertIn("RESTORE FAILED", self.out[-1])
+        self.assertTrue(any(ln.startswith("FAIL pending-undo") for ln in self.out))
+
+    def test_without_the_module_that_replays_them_a_run_with_pending_undos_refuses(self):
+        self.records("watched")
+        with mock.patch.object(self.m, "_load_extras", lambda quiet=False: None):
+            self.assertEqual(self.m.main(["noop"]), 3)
+            self.assertEqual(self.ran, [])
+            self.assertIn("RESTORE FAILED", self.out[-1])
+            os.unlink(self.jfile)
+            self.assertEqual(self.m.main(["noop"]), 0)  # nothing pending: nothing to replay
+        self.assertEqual(self.ran, ["noop"])
+
+    def test_pending_undo_lists_and_discard_undo_drops_without_replaying(self):
+        import json
+        self.records("an unknown kind", "watched")
+        self.assertEqual(self.m.main(["pending-undo"]), 0)
+        self.assertEqual(sum("k0 an unknown kind written" in ln for ln in self.out), 1)
+        self.assertEqual(self.m.main(["discard-undo", "k0"]), 0)
+        self.assertEqual([e["key"] for e in json.loads(read_text(self.jfile))], ["k1"])
+        self.assertEqual(self.m.main(["discard-undo", "nope"]), 1)
+        self.assertEqual(self.m.main(["discard-undo"]), 2)
+        self.assertEqual(self.m.main(["discard-undo", "all"]), 0)
+        self.assertEqual(json.loads(read_text(self.jfile)), [])
+        self.assertEqual(self.ran, [])
+        with open(self.jfile, "w") as f:
+            f.write("{broken")
+        self.assertEqual(self.m.main(["pending-undo"]), 3)
+        self.assertEqual(self.m.main(["discard-undo", "all"]), 0)  # moved aside, kept
+        self.assertFalse(os.path.exists(self.jfile))
+        self.assertEqual(len([n for n in os.listdir(os.path.dirname(self.jfile)) if ".discarded-" in n]), 1)
 
 
 class Registration(unittest.TestCase):
