@@ -210,6 +210,20 @@ def test_hold_state_for_the_status_page_tells_unreadable_from_free():
     assert la.unraid_hold_now(UENV, world(ollama('match'))) is None      # no hold configured
 
 
+def test_an_unreadable_hold_check_warns_once_without_the_address_or_token(caplog):
+    env = dict(UENV, LLM_UNRAID_HOLD_URL='http://hold.invalid/u', LLM_UNRAID_HOLD_TOKEN='tok-secret')
+    la._ONCE.discard('hold-LLM_UNRAID_HOLD')
+    with caplog.at_level('WARNING'):
+        for _ in range(3):
+            assert la.hold_active(env, world(ollama('match'), extra={'hold.invalid/u': Resp(401, {})}),
+                                  'LLM_UNRAID_HOLD') == (False, None)
+        la.hold_active(env, world(ollama('match'), extra={'hold.invalid/u': Resp(200, {'hold': False})}),
+                       'LLM_UNRAID_HOLD')
+    said = [r.getMessage() for r in caplog.records if 'LLM_UNRAID_HOLD_URL' in r.getMessage()]
+    assert len(said) == 1 and 'hold.invalid' not in said[0] and 'tok-secret' not in said[0]
+    la._ONCE.discard('hold-LLM_UNRAID_HOLD')
+
+
 def test_ps_failure_and_timeout_skip(tmp_path):
     for err, reason in ((ConnectionError('refused'), 'error'), (Timeout('slow'), 'timeout')):
         http = world(ollama('match', 0.95), chat('match', 0.9), extra={'unraid.invalid:11434/api/ps': err})

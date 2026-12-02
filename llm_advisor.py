@@ -1043,8 +1043,11 @@ def hold_probe(env, http=None, prefix='LLM_LOCAL_HOLD'):
 
 def hold_active(env, http=None, prefix='LLM_LOCAL_HOLD'):
     """(held, cause) from {prefix}_URL / {prefix}_TOKEN. Held only on a 200 whose JSON has hold exactly true;
-    anything else fails open."""
+    anything else fails open, with one warning per process when a configured check gives no usable answer."""
     state, cause = hold_probe(env, http, prefix)
+    if state == 'unreadable':
+        _log_once('hold-' + prefix, '%s_URL gave no usable answer: the layer goes ahead as if nothing is held '
+                  '(check its address and token)' % prefix)
     return state == 'hold', cause
 
 
