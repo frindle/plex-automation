@@ -75,7 +75,7 @@ def test_busy_prefix_matches_the_ops_constant():
 def test_a_lock_held_for_hours_alerts_once_not_forever_silent(w):
     w.row("a", 1, w.movie(1), "offloaded")
     w.deck = [{"ratingKey": "1"}]
-    w.promote_result["a"] = Res(False, None, reason=ops._BUSY)
+    w.promote_result["a"] = Res(False, "offloaded", reason=ops._BUSY)
     w.run()
     assert kinds(w) == []  # a short busy spell is not an alert
     w.clock.t += runner_mod.BUSY_ALERT_S + 60
