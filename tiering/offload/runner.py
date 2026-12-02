@@ -1455,13 +1455,17 @@ class Runner:
                 self._gone_clear(db, id)
                 log.warning("%s: its L is gone; no longer managed (stub and remote data kept)", id)
 
-    def _retry_scans(self):
-        """Plex scans notify deferred because tierfs was not healthy: tried again now."""
+    def _retry_scans(self, db=None):
+        """Arr commands and Plex scans that notify deferred because tierfs or AltMount was not
+        healthy (kept in the state db too): tried again now, before Plex is read."""
         try:
             from . import notify as notify_mod
-            notify_mod.retry_pending_scans()
+            res = notify_mod.retry_pending_scans(db=db)
+            if res:
+                log.info("deferred scans: %s", ", ".join(  # never a folder name: it holds a title
+                    f"{'plex folder' if k.startswith('/') else k} {v}" for k, v in res.items()))
         except Exception as e:  # noqa: BLE001
-            log.warning("deferred Plex scans: %s", type(e).__name__)
+            log.warning("deferred scans: %s", type(e).__name__)
 
     def _reconcile(self, db, rows, now):
         budget = [GONE_LOOKUPS_PER_PASS]
@@ -2348,9 +2352,9 @@ class Runner:
             self._heartbeat(now)
 
     def _arr_guard(self, db, hold=False):
-        """Radarr/Sonarr refresh must not rescan while tierfs or AltMount is down (arr_guard)."""
-        if not self.cfg.apply:
-            return
+        """Radarr/Sonarr refresh must not rescan while tierfs or AltMount is down (arr_guard).
+        Whatever the apply setting: a dry run or a --once pass must still put back a setting a
+        stopped runner held, and guard links that already exist."""
         try:
             from . import arr_guard
             (arr_guard.hold if hold else arr_guard.tick)(db)
@@ -2361,6 +2365,7 @@ class Runner:
         db = self.db()
         cfg, st = self.cfg, self.state
         self._arr_guard(db)
+        self._retry_scans(db)
         self.refresh_only_paths()
         self._load_persisted(db)
         self._resume_hashes()
@@ -2378,7 +2383,6 @@ class Runner:
 
         rows = st.list_files(db)
         self._reconcile(db, rows, now)
-        self._retry_scans()
         self._orphans(db, rows, now)
         self._bad_chunks(db, now)
         self._ops_events(db)

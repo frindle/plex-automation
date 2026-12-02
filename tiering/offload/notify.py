@@ -90,54 +90,150 @@ def _wait_healthy(env, healthy, sleep) -> bool:
     except ValueError:
         limit = HEALTH_WAIT_S
     waited = 0.0
+    start = time.monotonic()
     while True:
         if healthy(env):
             return True
-        if waited >= limit:
+        # the health calls take time too (timeouts): count the real clock as well as the sleeps
+        if max(waited, time.monotonic() - start) >= limit:
             return False
         sleep(HEALTH_POLL_S)
         waited += HEALTH_POLL_S
 
 
-def retry_pending_scans(env=None, *, plex_scan=None, healthy=None, now=None) -> dict:
+PENDING_KV = "notify_pending"
+
+
+def _open_db(env, db):
+    """The state db, or None (no TIERING_DB, e.g. a test or a bare call)."""
+    if db is not None:
+        return db
+    path = (env or {}).get("TIERING_DB")
+    if not path:
+        return None
+    try:
+        from . import state as st
+        return st.open_db(path)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _load(db) -> dict:
+    out = {"arr": {}, "plex": {}}
+    if db is None:
+        return out
+    try:
+        from . import state as st
+        v = st.kv_get(db, PENDING_KV, {}) or {}
+        out["arr"], out["plex"] = dict(v.get("arr") or {}), dict(v.get("plex") or {})
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _save(db, store) -> None:
+    if db is None:
+        return
+    try:
+        from . import state as st
+        st.kv_set(db, PENDING_KV, store)
+    except Exception:  # noqa: BLE001
+        log.warning("notify: could not save the deferred scans")
+
+
+def _cmd_key(c, body) -> str:
+    return f"{register.client_id(c)}|{body['name']}|{body.get('movieId', body.get('seriesId'))}"
+
+
+def _defer(db, c, body, folder, now) -> None:
+    """Remember a deferred arr command and Plex folder (in memory and in the state db)."""
+    with _pending_mu:
+        if c is not None:
+            _pending_arr.setdefault(_cmd_key(c, body), (now, c, body))
+        if folder is not None:
+            _pending.setdefault(folder, now)
+    if db is not None:
+        store = _load(db)
+        if c is not None:
+            store["arr"].setdefault(_cmd_key(c, body), {"ts": now, "body": body})
+        if folder is not None:
+            store["plex"].setdefault(folder, now)
+        _save(db, store)
+
+
+def retry_pending_scans(env=None, *, plex_scan=None, healthy=None, now=None, db=None) -> dict:
+    e = os.environ if env is None else env
+    own = db is None and bool(e.get("TIERING_DB"))
+    d = _open_db(e, db)
+    try:
+        return _retry(e, d, plex_scan, healthy, now)
+    finally:
+        if own and d is not None:
+            d.close()
+
+
+def _retry(e, db, plex_scan, healthy, now) -> dict:
     """Run the arr commands and Plex folder scans that were deferred, but only while the stack
-    (tierfs and AltMount) is healthy. Never raises. Returns {folder or command: result} for what
-    it handled; nothing pending is no call."""
+    (tierfs and AltMount) is healthy. Never raises. Returns {command and item id, or folder:
+    result} for what it handled; nothing pending is no call. Commands and folders kept in the
+    state db by an earlier process are run too."""
+    store = _load(db)
     with _pending_mu:
         folders = dict(_pending)
         cmds = dict(_pending_arr)
-    if not folders and not cmds:
+    for f, ts in store["plex"].items():
+        folders.setdefault(f, ts)
+    stored_only = {k: v for k, v in store["arr"].items() if k not in cmds}
+    if not folders and not cmds and not stored_only:
         return {}
-    e = os.environ if env is None else env
     t = time.time() if now is None else now
     out = {}
+    if stored_only:
+        try:
+            by_id = {register.client_id(c): c for _n, c in register.named_clients(e)}
+        except Exception:  # noqa: BLE001
+            by_id = {}
+        for k, v in stored_only.items():
+            c = by_id.get(k.split("|", 1)[0])
+            if c is not None:
+                cmds[k] = (v.get("ts", t), c, v["body"])
+    label = lambda body: f"{body['name']} {body.get('movieId', body.get('seriesId'))}"  # noqa: E731
+
+    def forget(k=None, folder=None):
+        with _pending_mu:
+            _pending_arr.pop(k, None)
+            _pending.pop(folder, None)
+        if db is not None:
+            s2 = _load(db)
+            s2["arr"].pop(k, None)
+            s2["plex"].pop(folder, None)
+            _save(db, s2)
+
     if not (healthy or stack_healthy)(e):
         for f, ts in folders.items():
             if t - ts > PENDING_MAX_AGE:
-                with _pending_mu:
-                    _pending.pop(f, None)
-                out[f] = "dropped: tierfs not healthy for a day"
-        for k, (ts, _c, body) in cmds.items():
-            if t - ts > PENDING_MAX_AGE:
-                with _pending_mu:
-                    _pending_arr.pop(k, None)
-                out[body["name"]] = "dropped: stack not healthy for a day"
+                forget(folder=f)
+                out[f] = "dropped: stack not healthy for a day"
+        aged = set(k for k, (ts, _c, _b) in cmds.items() if t - ts > PENDING_MAX_AGE)
+        aged |= {k for k, v in stored_only.items() if t - v.get("ts", t) > PENDING_MAX_AGE}
+        for k in aged:
+            forget(k)
+            body = (cmds.get(k) or (0, 0, store["arr"].get(k, {}).get("body") or {"name": "?"}))[2]
+            out[label(body)] = "dropped: stack not healthy for a day"
         return out
     for k, (_ts, c, body) in cmds.items():
         try:
             c.post("/api/v3/command", body)
-            out[body["name"]] = "posted"
-            with _pending_mu:
-                _pending_arr.pop(k, None)
+            out[label(body)] = "posted"
+            forget(k)
         except Exception as ex:  # noqa: BLE001  # kept: tried again next pass
-            out[body["name"]] = f"failed: {type(ex).__name__}"
+            out[label(body)] = f"failed: {type(ex).__name__}"
     scan = plex_scan or plex_watch.scan_path
     for f in folders:
         try:
             scan(f)
             out[f] = "scanned folder"
-            with _pending_mu:
-                _pending.pop(f, None)
+            forget(folder=f)
         except Exception as ex:  # noqa: BLE001  # kept: tried again next pass
             out[f] = f"failed: {type(ex).__name__}"
     return out
@@ -200,7 +296,7 @@ def rescan(clients, kind: str, share_path: str, row: dict, pairs) -> str:
 
 
 def notify_from_env(env=None, *, radarrs=None, sonarrs=None, plex_scan=None, healthy=None,
-                    sleep=time.sleep):
+                    sleep=time.sleep, db=None):
     e = os.environ if env is None else env
     if radarrs is None and sonarrs is None:
         try:
@@ -241,18 +337,19 @@ def notify_from_env(env=None, *, radarrs=None, sonarrs=None, plex_scan=None, hea
         except Exception:  # noqa: BLE001
             ok = False
         if not ok:
-            with _pending_mu:
-                if job is not None:
-                    c, body, _l = job
-                    _pending_arr.setdefault((id(c), body["name"], body.get("movieId", body.get("seriesId"))),
-                                            (time.time(), c, body))
-                if plex_on:
-                    _pending.setdefault(folder, time.time())
+            c, body = (job[0], job[1]) if job is not None else (None, None)
+            own = db is None and bool(e.get("TIERING_DB"))
+            d = _open_db(e, db)
+            try:
+                _defer(d, c, body, folder if plex_on else None, time.time())
+            finally:
+                if own and d is not None:
+                    d.close()
             log.warning("restore: tierfs or AltMount is not healthy; the arr and Plex scans are deferred")
             if job is not None:
                 out["arr"] = "deferred: stack is not healthy"
             if plex_on:
-                out["plex"] = "deferred: tierfs is not healthy"
+                out["plex"] = "deferred: stack is not healthy"
             return out
         if job is not None:
             c, body, label = job

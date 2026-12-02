@@ -304,6 +304,25 @@ def clients_from_env(env=None) -> tuple[list[ArrClient], list[ArrClient]]:
     return build("RADARR_URL", "RADARR_API_KEY"), build("SONARR_URL", "SONARR_API_KEY")
 
 
+def client_id(c) -> str:
+    """A stable short id of an arr client: a hash of its normalized URL (no URL, no key)."""
+    import hashlib
+    base = getattr(c, "_base", None) or f"obj{id(c)}"
+    return hashlib.sha256(str(base).lower().encode()).hexdigest()[:10]
+
+
+def named_clients(env=None) -> list:
+    """[(name, client)] for every configured Radarr and Sonarr. The name is a hash of the
+    normalized URL, so reordering or adding an arr in the env list never moves a saved record to
+    another instance. It holds no URL and no key."""
+    radarrs, sonarrs = clients_from_env(env)
+    out = []
+    for kind, cl in (("radarr", radarrs), ("sonarr", sonarrs)):
+        for c in cl:
+            out.append((f"{kind}-{client_id(c)}", c))
+    return out
+
+
 def _entry_row(ent: dict, local: str, size: int, mtime_ns: int) -> dict:
     scene = (ent.get("scene") or "").strip()
     release = scene or os.path.splitext(os.path.basename(local))[0]
