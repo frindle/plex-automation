@@ -259,9 +259,10 @@ class _NzHandler(_Quiet):
             self.end_headers()
             return
         items = []
-        for gid, rel in o.releases.items():
-            if rel.get("hidden"):
-                continue
+        shown = [(g, r) for g, r in o.releases.items() if not r.get("hidden")]
+        off = int(q.get("offset", ["0"])[0])
+        lim = int(q.get("limit", ["100000"])[0])
+        for gid, rel in shown[off:off + lim]:
             items.append(
                 f"<item><title>{escape(rel['title'])}</title><guid>{gid}</guid>"
                 f'<enclosure url="{o.url}/get/{gid}?apikey={o.key}" length="{len(rel["nzb"])}"/>'
