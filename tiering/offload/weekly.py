@@ -65,7 +65,7 @@ from datetime import datetime, timezone
 
 from .newznab import NewznabError, archive_nzb, nzb_segment_ids, read_archived
 from .nntp_stat import NntpUnavailable
-from .qualify import _SOFT, present, score_restore, score_with_packs, stat_nzb_bytes, stat_status
+from .qualify import _SOFT, present, score_with_packs, stat_nzb_bytes, stat_status
 
 STALE_DAYS = 3  # an offloaded row without a complete STAT check this long raises an alert
 STREAK = 3
