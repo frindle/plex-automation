@@ -67,7 +67,8 @@ GONE_LOOKUPS_PER_PASS = 10  # arr lookups for missing L per pass: a few calls ea
 GONE_MASS = 25  # this many rows past the grace at once look like an unmounted disk, not deletions: act on none
 # ops events, alerted once per id
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed")
-ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file")  # alerted once per id, ever
+ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
+                                      "substitute_hash_gave_up")  # alerted once per id, ever
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
 REGISTER_KEYS = ("listed", "missing_local", "ambiguous", "errors")  # required in the result
@@ -1717,6 +1718,7 @@ class Runner:
         with self.mu:
             n = self.hash_fails[id] = self.hash_fails.get(id, 0) + 1
             if n >= HASH_RETRY_MAX:
+                self._once("substitute_hash_gave_up", id, failures=n)
                 return
             self.hash_retry_at[id] = self.clock() + min(RETRY_DELAY * 2 ** (n - 1), BACKOFF_MAX)
             self.hash_resumed.discard(id)
