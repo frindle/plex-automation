@@ -46,8 +46,12 @@ arr-orphans also runs on an episode as `<name>-episode`, with the episode try ro
                      The rename and the move are undone at the end (RESTORE FAILED and a non-zero exit if not)
   arr-rename, arr-upgrade, arr-delete   arr lifecycle on a disposable test row (OFF unless E2E_ARR_LIFECYCLE=1);
                      arr-delete only runs on an item with one Media and one Part
-  Every title a scenario runs on has its watched state snapshotted first and restored and read back after (a FAIL
-  when it cannot be put back exactly). The head-crossing play scenarios (directplay, transcode, resume,
+  Safety, for the owner's real server and files: a scenario that changes watched state is a SKIP on a title that is
+  already watched or in progress (its history cannot be put back exactly) and, for an episode, on a show or
+  library that deletes episodes after playing. Every title it runs on has its watched state snapshotted first and
+  restored and read back after (a FAIL when it cannot be put back exactly). Nothing scans or rescans while tierfs is
+  not healthy (a SKIP). A kill (SIGTERM, SIGHUP) runs every cleanup; each change with an undo is also recorded
+  in E2E_PENDING_UNDO_FILE before it is made, and the next run replays what is left before it does anything else. The head-crossing play scenarios (directplay, transcode, resume,
   two-streams, first-frame) are a SKIP on a whole try row.
   arr-orphans        read-only: the orphan cleanup respected its grace on every "L replaced" row
 
@@ -72,6 +76,9 @@ Environment (besides the harness's own):
   E2E_ARR_UPGRADE_WAIT_S  how long an upgrade waits for the arr to replace the file (default 3600)
   E2E_REPLACE_MODE      parity-replace-during-play: auto (rename when the arr lists one, else move), rename, move
                         or upgrade (default auto)
+  E2E_ALLOW_SERIES_RESCAN=1  let parity-replace-during-play's rename and move run on an episode: their undo needs
+                        an arr rescan, which Sonarr can only do for the whole series (SKIP without it)
+  E2E_PENDING_UNDO_FILE where the pending undos are recorded (default /state/sync-test/e2e-pending-undo.json)
   E2E_REPLACE_BUDGET_S  parity-replace-during-play's budget from the start of the play (default 840); an upgrade's
                         wait for the arr's download comes on top (E2E_ARR_UPGRADE_WAIT_S)
 """
@@ -897,12 +904,14 @@ def _report(scn, off, ctl, worse=None, optional=()):
 
 
 def _run_pair(scn, fn, worse=None, need_player=True, kind="movie", optional=(), split=0.55, cap=None,
-              remote=False):
+              remote=False, touches=True):
     """The A/B run: `fn(plex, title, cfg)` on the offloaded row, then on the control, inside the cap (the
     offload side may use `split` of it). `cfg["shared"]` carries what the offload side chose to the control.
     Each title's watched state is snapshotted first and put back (and read back) after. `remote` marks a
     scenario that only proves something when the try row is not whole (its bytes are partly remote): on a whole
-    row it is a SKIP."""
+    row it is a SKIP. `touches` (the default) is a scenario that changes watched state: it is a SKIP, before
+    anything runs on either title, when a title is already watched or in progress or an episode's show deletes
+    episodes after playing."""
     p = _pair(scn, need_player, _cfg(kind))
     if not p:
         return
@@ -911,12 +920,16 @@ def _run_pair(scn, fn, worse=None, need_player=True, kind="movie", optional=(), 
         H.say("SKIP", scn, "the try row is whole: nothing of it is remote, so the run would prove the Plex side only "
               "(offload the try row first)")
         return
+    why = _touch_blocker(plex, [off, ctl], cfg["kind"]) if touches else ""
+    if why:
+        H.say("SKIP", scn, why)
+        return
     cap = cap or cfg["cap_s"]
     t0, ev0, shared, res = time.time(), H.events_size(), {}, {}
     H.say("INFO", scn, f"try row state at the start: {off.row['state']}")
     for t, end in ((off, t0 + cap * split), (ctl, t0 + cap - 90)):
         res[t.label] = _guarded(plex, scn, t, lambda t=t, end=end: fn(plex, t, dict(cfg, scn=scn, shared=shared, end=end)),
-                                need_player)
+                                need_player, strict=touches)
         if res[t.label] is None:  # the function said SKIP itself (or the state could not be read)
             return
     _report(scn, res["offload"], res["control"], worse, optional)
@@ -930,7 +943,7 @@ def _say_all(scn, out, optional=()):
         H.say(kind, scn, f"{name}: {_fmt(o)}")
 
 
-def _run_single(scn, fn, kind="movie", need_player=False, cap=None, optional=()):
+def _run_single(scn, fn, kind="movie", need_player=False, cap=None, optional=(), touches=True):
     """`fn` on the offloaded row alone (no control), inside its own cap."""
     cfg = _cfg(kind)
     s = _setup(scn, cfg, need_player)
@@ -940,11 +953,16 @@ def _run_single(scn, fn, kind="movie", need_player=False, cap=None, optional=())
     if not row.get("rating_key"):
         H.say("FAIL", scn, "the try row has no Plex rating key")
         return
+    why = _touch_blocker(plex, [Title("offload", row["rating_key"], row)], cfg["kind"]) if touches else ""
+    if why:
+        H.say("SKIP", scn, why)
+        return
     cap = cap or cfg["cap_s"]
     t0, ev0 = time.time(), H.events_size()
     H.say("INFO", scn, f"try row state at the start: {row['state']}")
     t = Title("offload", row["rating_key"], row)
-    out = _guarded(plex, scn, t, lambda: fn(plex, t, dict(cfg, scn=scn, shared={}, end=t0 + cap - 60)), need_player)
+    out = _guarded(plex, scn, t, lambda: fn(plex, t, dict(cfg, scn=scn, shared={}, end=t0 + cap - 60)), need_player,
+                   strict=touches)
     if out is None:
         return
     _say_all(scn, out, optional)
@@ -1129,30 +1147,276 @@ def _replace_facts(plex, rk, kind):
 
 
 SCAN_DID_NOT_RUN = -1
+SCAN_TIERFS_DOWN = -2
+SCAN_WHY = {SCAN_DID_NOT_RUN: "another scan of the section is running, or the scan cannot be shown to have run, or "
+                              "no time was left",
+            SCAN_TIERFS_DOWN: "tierfs is not healthy (a scan while it is down marks items unavailable)"}
+
+
+def _section_dir(plex, sec):
+    return next((x for x in plex.mc("/library/sections").get("Directory") or [] if str(x.get("key")) == str(sec)), {})
 
 
 def _refreshing(plex, sec):
-    d = next((x for x in plex.mc("/library/sections").get("Directory") or [] if str(x.get("key")) == str(sec)), {})
-    return bool(d.get("refreshing"))
+    return bool(_section_dir(plex, sec).get("refreshing"))
+
+
+def _tierfs_ok(scn, what):
+    """True when tierfs is healthy. Else a SKIP line naming what was not run, and False: the repo rule is that
+    nothing scans or rescans while tierfs is unhealthy (the links dangle, Plex marks the items unavailable and an
+    empty-trash would delete them with their watched state)."""
+    if H.tierfs_healthy():
+        return True
+    H.say("SKIP", scn, f"tierfs is not healthy: {what} was not run")
+    return False
+
+
+def _plex_refresh(plex, sec, folder, rk=None):
+    """Ask Plex to scan one folder (and refresh the item `rk`), only while tierfs is healthy. False, with nothing
+    sent, when it is not."""
+    if not H.tierfs_healthy():
+        return False
+    if sec and folder:
+        plex.call("GET", f"/library/sections/{sec}/refresh", {"path": folder}, timeout=60)
+    if rk:
+        plex.call("PUT", f"/library/metadata/{rk}/refresh")
+    return True
 
 
 def _scan_folder(plex, sec, folder, timeout):
     """Ask Plex to scan one folder of a section and wait (at most `timeout` s) for the scan to end. The HTTP
-    status, or SCAN_DID_NOT_RUN when the scan cannot be shown to have run: no time left, another scan of the
-    section already running (ours would be folded into it), or `refreshing` never cleared."""
-    if timeout <= 0 or _refreshing(plex, sec):
+    status, SCAN_TIERFS_DOWN when tierfs is not healthy (nothing is sent), or SCAN_DID_NOT_RUN when the scan
+    cannot be shown to have run: no time left, another scan of the section already running (ours would be
+    folded into it), `refreshing` never cleared, or no proof of a scan at all. The proof is `refreshing` seen
+    true, or the section's `scannedAt` moving past its value before the request: a request queued behind another
+    section's scan, or dropped, shows neither and is not a scan."""
+    if timeout <= 0:
         return SCAN_DID_NOT_RUN
+    if not H.tierfs_healthy():
+        return SCAN_TIERFS_DOWN
+    d0 = _section_dir(plex, sec)
+    if d0.get("refreshing"):
+        return SCAN_DID_NOT_RUN
+    before = H._int(d0.get("scannedAt"))
     st = plex.call("GET", f"/library/sections/{sec}/refresh", {"path": folder}, timeout=60)[0]
     if st != 200:
         return st
-    end = time.time() + timeout
-    time.sleep(min(15, timeout))
-    while _refreshing(plex, sec):
+    end, seen = time.time() + timeout, False
+    while True:
+        d = _section_dir(plex, sec)
+        ref = bool(d.get("refreshing"))
+        seen = seen or ref
+        if not ref and (seen or H._int(d.get("scannedAt")) > before):
+            break
         if time.time() >= end:
             return SCAN_DID_NOT_RUN
-        time.sleep(10)
+        time.sleep(3)
     time.sleep(20)
     return st
+
+
+# ---- safety: the pending-undo record, the titles a scenario may touch, replaying a killed run ---------------
+#
+# A kill (the watchdog's SIGTERM, a closed docker exec) must not leave real data changed. plex_e2e turns SIGTERM
+# and SIGHUP into an exception so every `finally` here runs; as a second line, each change that has an undo
+# writes that undo to a file under /state/sync-test/ BEFORE it is made and clears it after the undo is read
+# back. The next run replays whatever is left, before it does anything else (and stops if it cannot).
+
+AUTODEL = ("autoDeletionItemPolicyWatchedLibrary", "autoDeletionItemPolicyUnwatchedLibrary")
+
+
+def _journal_file():
+    return os.environ.get("E2E_PENDING_UNDO_FILE") or "/state/sync-test/e2e-pending-undo.json"
+
+
+def journal_read():
+    """The pending undos. [] when there is no file; ValueError when the file is there and unreadable (a run must
+    not go on past a record it cannot read)."""
+    try:
+        with open(_journal_file()) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise ValueError("the pending-undo file cannot be read") from e
+    if not isinstance(d, list):
+        raise ValueError("the pending-undo file is not a list")
+    return [e for e in d if isinstance(e, dict) and e.get("key")]
+
+
+def _journal_save(entries):
+    path = _journal_file()
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(entries, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def journal_add(entry):
+    """Record an undo before the change it undoes. The record's key, or None when it could not be written: the
+    caller then must not make the change."""
+    try:
+        es = journal_read()
+        key = uuid.uuid4().hex[:12]
+        es.append(dict(entry, key=key, ts=time.time()))
+        _journal_save(es)
+        return key
+    except (OSError, ValueError):
+        return None
+
+
+def journal_update(key, **fields):
+    try:
+        _journal_save([dict(e, **fields) if e.get("key") == key else e for e in journal_read()])
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def journal_clear(key):
+    if not key:
+        return True
+    try:
+        _journal_save([e for e in journal_read() if e.get("key") != key])
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _on(v):
+    return v is not None and str(v).strip().lower() not in ("", "0", "false", "none")
+
+
+def autodelete_on(show, settings):
+    """Why Plex may delete episodes after they are watched: a show setting (`show`, its metadata) or a library
+    setting (`settings`, the section's prefs) among AUTODEL that is not off. "" when none is on."""
+    bad = [f"show {k}" for k in AUTODEL if _on((show or {}).get(k))]
+    bad += [f"library {x['id']}" for x in settings or []
+            if isinstance(x, dict) and x.get("id") in AUTODEL and _on(x.get("value"))]
+    return ", ".join(bad)
+
+
+def _autodelete_reason(plex, md):
+    """Why an episode's show or library may delete episodes after playing, or where that cannot be read (both
+    block a run: marking a real episode watched could then delete its file). "" when it is off."""
+    gp, sec = md.get("grandparentRatingKey"), md.get("librarySectionID")
+    if not gp or sec is None:
+        return "show or library is not known: whether Plex deletes episodes after playing cannot be checked"
+    show = _meta(plex, gp)
+    st, doc = plex.call("GET", f"/library/sections/{sec}/prefs")
+    settings = ((doc or {}).get("MediaContainer") or {}).get("Setting") if st == 200 else None
+    if not show or settings is None:
+        return "show or library settings cannot be read: whether Plex deletes episodes after playing is not known"
+    why = autodelete_on(show, settings)
+    return f"has 'Delete episodes after playing' on ({why}): marking an episode watched could delete its file" if why else ""
+
+
+def _touch_blocker(plex, titles, kind):
+    """Why a scenario that changes watched state must not run on `titles` ("" when it may). A title already
+    watched or in progress cannot be put back exactly (Plex sets no lastViewedAt, and each restore adds scrobbles
+    to its plex.tv-synced history), and an episode whose show deletes episodes after playing could lose its file."""
+    for t in titles:
+        snap = _read_state(plex, t.rk)
+        if snap is None:
+            return f"the {t.label} title's watched state cannot be read: nothing was run"
+        if snap["count"] or snap["offset"] or snap["last"]:
+            return (f"the {t.label} title is already watched or in progress: its history cannot be put back exactly, "
+                    "so it is never touched (pick an unwatched title)")
+        if kind == "episode":
+            why = _autodelete_reason(plex, _meta(plex, t.rk))
+            if why:
+                return f"the {t.label} episode {why}"
+    return ""
+
+
+def _put_selection(plex, pid, rk, which, sid):
+    """Put a part's audio or subtitle selection (`which` "audio" | "subtitle"; "0" is none) back, check the
+    status and read it back. (ok, why)."""
+    if not pid:
+        return False, "no part id"
+    field, idx = ("audioStreamID", 1) if which == "audio" else ("subtitleStreamID", 2)
+    st = plex.call("PUT", f"/library/parts/{pid}", {field: sid, "allParts": 1})[0]
+    back = _poll(lambda: H._selected(H._streams(plex, rk)[idx]) == str(sid), 20)
+    if 200 <= st < 300 and back:
+        return True, ""
+    return False, (f"HTTP {st}" if not 200 <= st < 300 else "") + ("" if back else "; the selection read back differs")
+
+
+def replay_pending():
+    """Replay the undos an earlier, killed run left, before anything else. True when none is left."""
+    try:
+        entries = journal_read()
+    except ValueError:
+        H.say("FAIL", "pending-undo", "the pending-undo file cannot be read: nothing was run")
+        return False
+    if not entries:
+        return True
+    plex, ok_all = H.Plex(), True
+    H.say("INFO", "pending-undo", f"{len(entries)} undo(s) left by an earlier run: replayed first")
+    for e in entries:
+        try:
+            ok, why = _replay_one(plex, e)
+        except Exception as x:  # one broken record must not stop the others
+            ok, why = False, type(x).__name__
+        if ok:
+            journal_clear(e["key"])
+            H.say("INFO", "pending-undo", f"replayed {e.get('type')}")
+        else:
+            ok_all = False
+            H.say("FAIL", "pending-undo", f"{e.get('type')} NOT replayed: {why}")
+    return ok_all
+
+
+def _remove_srt(e):
+    """Delete the subtitle file a killed run wrote, only when it is that file (same inode, or no inode recorded
+    and it holds our cue), never a link or a big file. (ok, why)."""
+    path = e.get("path") or ""
+    try:
+        ls = os.lstat(path)
+    except OSError:
+        return True, ""
+    import stat
+    if e.get("ino") is not None:
+        ours = safe_to_remove(path, {"path": path, "ino": e["ino"]}, ls)
+    else:
+        try:
+            with open(path, "rb") as f:
+                ours = stat.S_ISREG(ls.st_mode) and ls.st_size <= 1 << 20 and MARKER.encode() in f.read(4096)
+        except OSError:
+            ours = False
+    if not ours:
+        return False, "the file at the subtitle path is not the one this harness wrote: left alone"
+    os.unlink(path)
+    return True, ""
+
+
+def _replay_one(plex, e):
+    kind = e.get("type")
+    if kind == "watched":
+        return _restore_state(plex, e["rk"], e["snap"])
+    if kind == "selection":
+        bad = []
+        for which in ("audio", "subtitle"):
+            if e.get(which) is not None:
+                ok, why = _put_selection(plex, e.get("pid"), e["rk"], which, e[which])
+                if not ok:
+                    bad.append(f"{which}: {why}")
+        return (not bad), "; ".join(bad)
+    if kind == "srt":
+        ok, why = _remove_srt(e)
+        if ok and e.get("sec") and not _plex_refresh(plex, e["sec"], e.get("folder"), e.get("rk")):
+            H.say("INFO", "pending-undo", "the subtitle file is gone; Plex is told at its next scan (tierfs is not healthy)")
+        return ok, why
+    if kind == "queue":
+        st = _req(plex, "DELETE", f"/downloadQueue/{e['qid']}", headers=e.get("hdr") or {})[0]
+        return (200 <= st < 300 or st in (404, 405, 501)), f"HTTP {st}"
+    if kind == "link":
+        row = H.row_of(e["id"]) or {"id": e["id"]}
+        item = _arr_item({"lib_path": e.get("lib_path") or ""})
+        return _undo_replace(plex, item, row, e["link"], e.get("dst"), e["path0"], None, ctx=e, key=e["key"])
+    return False, "an unknown record"
 
 
 # -- parity-watched
@@ -1188,6 +1452,10 @@ def _restore_state(plex, rk, snap):
     now = _read_state(plex, rk)
     if not state_diff(snap, now):
         return True, ""
+    if snap["count"] or snap["offset"] or snap["last"]:
+        # Plex cannot set lastViewedAt and each scrobble lands in the plex.tv-synced history: a title that was
+        # watched or in progress is never scrobbled to be put back (the scenarios refuse such titles first)
+        return False, "the title was watched or in progress when found: it is not scrobbled to put that back"
     bad = []
 
     def sent(st):
@@ -1195,21 +1463,7 @@ def _restore_state(plex, rk, snap):
             bad.append(st)
         return 200 <= st < 300
 
-    if not now or now["count"] or now["offset"] or now["last"]:
-        sent(_mark(plex, "/:/unscrobble", rk))
-    for _ in range(snap["count"]):
-        sent(_mark(plex, "/:/scrobble", rk))
-        time.sleep(1)
-    if snap["offset"] > 0:
-        dur = H._int(_meta(plex, rk).get("duration"))
-        ways = ({"/:/progress": {"key": rk, "identifier": H.PROVIDER, "time": snap["offset"], "state": "stopped"}},
-                {"/:/timeline": {"ratingKey": rk, "key": f"/library/metadata/{rk}", "identifier": H.PROVIDER,
-                                 "state": "stopped", "time": snap["offset"], "duration": dur}})
-        for way in ways:
-            for path, params in way.items():
-                sent(plex.call("GET", path, params)[0])
-            if _poll(lambda: (_read_state(plex, rk) or {}).get("offset") == snap["offset"], 10, gap=2):
-                break
+    sent(_mark(plex, "/:/unscrobble", rk))
     _poll(lambda: not state_diff(snap, _read_state(plex, rk)), 15, gap=2)
     diff = state_diff(snap, _read_state(plex, rk))
     if bad or diff:
@@ -1228,20 +1482,40 @@ def _restore_report(scn, plex, label, rk, snap):
     return ok
 
 
-def _guarded(plex, scn, t, fn, need_stop):
+def _guarded(plex, scn, t, fn, need_stop, strict=True):
     """`fn()` on the title `t` with its watched state snapshotted before and restored (and read back) after,
-    whatever `fn` did (a play leaves a viewOffset and a Continue Watching entry). None, with a FAIL line,
-    when the state cannot be read first."""
+    whatever `fn` did (a play leaves a viewOffset and a Continue Watching entry). None, with a FAIL or SKIP line,
+    when the state cannot be read first, or (`strict`, a scenario that changes watched state) when the title is
+    already watched or in progress or the undo cannot be recorded. The undo is on disk while `fn` runs, so a run
+    that is killed leaves it for the next one; each cleanup step has its own try."""
     snap = _read_state(plex, t.rk)
     if snap is None:
         H.say("FAIL", scn, f"the {t.label} title's watched state cannot be read: nothing was run on it")
         return None
+    key = None
+    if strict:
+        if snap["count"] or snap["offset"] or snap["last"]:
+            H.say("SKIP", scn, f"the {t.label} title is already watched or in progress: it is never touched")
+            return None
+        key = journal_add({"type": "watched", "rk": t.rk, "snap": snap})
+        if key is None:
+            H.say("SKIP", scn, "the pending-undo record cannot be written: nothing was run")
+            return None
     try:
         return fn()
     finally:
         if need_stop:
-            _stop(plex)
-        _restore_report(scn, plex, t.label, t.rk, snap)
+            try:
+                _stop(plex)
+            except Exception as e:
+                H.say("INFO", scn, f"the stop of the play failed ({type(e).__name__})")
+        try:
+            ok = _restore_report(scn, plex, t.label, t.rk, snap)
+        except Exception as e:
+            ok = False
+            H.say("FAIL", scn, f"the {t.label} title's watched state was NOT put back ({type(e).__name__})")
+        if ok:
+            journal_clear(key)
 
 
 def _watched(plex, t, cfg):
@@ -1291,9 +1565,14 @@ def _audio(plex, t, cfg):
     a0 = H._selected(audio)
     other = next(str(x.get("id")) for x in audio if str(x.get("id")) != a0)
     out = {}
-    if not _begin(scn, plex, t):
-        return {"play": Outcome(False, note="no session")}
+    key = journal_add({"type": "selection", "rk": rk, "pid": pid, "audio": a0}) if pid else None
+    if key is None:
+        H.say("SKIP", scn, "the selection cannot be put back after a kill (no part id, or the pending-undo record "
+              "cannot be written): nothing was changed")
+        return None
     try:
+        if not _begin(scn, plex, t):
+            return {"play": Outcome(False, note="no session")}
         before = H.my_session(plex)
         t_cmd = time.time()
         st = H.player_cmd(plex, "/player/playback/setStreams", {"audioStreamID": other, "type": "video"})
@@ -1318,8 +1597,19 @@ def _audio(plex, t, cfg):
             ok, err = within_tolerance(before["vo"], after["vo"], (time.time() - t_cmd) * 1000, cfg["tol_ms"])
             out["position kept"] = Outcome(ok, f"error {err // 1000}s")
     finally:
-        if pid and a0 != "0":
-            plex.call("PUT", f"/library/parts/{pid}", {"audioStreamID": a0, "allParts": 1})
+        try:
+            _stop(plex)
+        except Exception:
+            pass
+        try:
+            ok, why = _put_selection(plex, pid, rk, "audio", a0)  # a0 "0" is none selected: put back as well
+        except Exception as e:
+            ok, why = False, type(e).__name__
+        out["cleanup"] = Outcome(ok, "audio selection back" if ok else why, "status checked, read back")
+        if not ok:
+            H.say("FAIL", scn, f"the {t.label} title's audio selection was NOT put back ({why})")
+        else:
+            journal_clear(key)
     return out
 
 
@@ -1346,6 +1636,10 @@ def _subtitle_existing(plex, t, cfg, pid, sub, s0):
     """An external subtitle already beside the title: select it, fetch it, play with it. Writes no file."""
     scn, rk, sid = cfg["scn"], t.rk, str(sub.get("id"))
     out = {"external subtitle listed": Outcome(True, "already there", f"codec {sub.get('codec') or '?'}")}
+    key = journal_add({"type": "selection", "rk": rk, "pid": pid, "subtitle": s0})
+    if key is None:
+        H.say("SKIP", scn, "the pending-undo record cannot be written: the selection was not changed")
+        return None
     try:
         st = plex.call("PUT", f"/library/parts/{pid}", {"subtitleStreamID": sid, "allParts": 1})[0]
         out["part PUT"] = Outcome(st == 200, f"HTTP {st}")
@@ -1355,10 +1649,19 @@ def _subtitle_existing(plex, t, cfg, pid, sub, s0):
                                  f"HTTP {code}, {len(body)} bytes")
         out["play goes on with it"] = _play_with_sub(scn, plex, t, sid, cfg)
     finally:
-        _stop(plex)
-        st = plex.call("PUT", f"/library/parts/{pid}", {"subtitleStreamID": s0, "allParts": 1})[0] if pid else 0
-        back = _poll(lambda: H._selected(H._streams(plex, rk)[2]) == s0, 20)
-        out["cleanup"] = Outcome(bool(back), f"HTTP {st}", "the selection found is back")
+        try:
+            _stop(plex)
+        except Exception:
+            pass
+        try:
+            ok, why = _put_selection(plex, pid, rk, "subtitle", s0)  # status checked, read back ("0" is none)
+        except Exception as e:
+            ok, why = False, type(e).__name__
+        out["cleanup"] = Outcome(ok, "selection back" if ok else why, "the selection found is back")
+        if ok:
+            journal_clear(key)
+        else:
+            H.say("FAIL", scn, f"the {t.label} title's subtitle selection was NOT put back ({why})")
     return out
 
 
@@ -1378,18 +1681,26 @@ def _subtitle(plex, t, cfg):
         H.say("SKIP", scn, f"a file already sits at the {t.label} title's subtitle path and Plex does not list it; "
               "nothing is overwritten")
         return None
+    if not _tierfs_ok(scn, "the scan that makes Plex list the written subtitle (nothing was written)"):
+        return None
     known = {str(x.get("id")) for x in ext0}
-    dur = H._int(_meta(plex, rk).get("duration"))
+    md0 = _meta(plex, rk)
+    dur, sec = H._int(md0.get("duration")), md0.get("librarySectionID")
+    ksel = journal_add({"type": "selection", "rk": rk, "pid": pid, "subtitle": s0})
+    ksrt = journal_add({"type": "srt", "path": srt, "ino": None, "rk": rk, "sec": sec, "folder": os.path.dirname(srt)})
+    if ksel is None or ksrt is None:
+        journal_clear(ksel)
+        journal_clear(ksrt)
+        H.say("SKIP", scn, "the pending-undo record cannot be written: nothing was written")
+        return None
     created, out = None, {}
     try:
         fd = os.open(srt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         with os.fdopen(fd, "w") as f:
             f.write(make_srt(dur or 7_200_000))
         created = {"path": srt, "ino": os.lstat(srt).st_ino}
-        sec = _meta(plex, rk).get("librarySectionID")
-        if sec:
-            plex.call("GET", f"/library/sections/{sec}/refresh", {"path": os.path.dirname(srt)})
-        plex.call("PUT", f"/library/metadata/{rk}/refresh")
+        journal_update(ksrt, ino=created["ino"])
+        _plex_refresh(plex, sec, os.path.dirname(srt), rk)
         new = _poll(lambda: [x for x in _ext_subs(plex, rk)[1] if str(x.get("id")) not in known], 90)
         out["external subtitle listed"] = Outcome(bool(new), "added", "new external stream listed after the refresh")
         if not new:
@@ -1403,22 +1714,42 @@ def _subtitle(plex, t, cfg):
         out["renders"] = Outcome(code == 200 and MARKER.encode() in body, f"HTTP {code}, {len(body)} bytes")
         out["play goes on with it"] = _play_with_sub(scn, plex, t, sid, cfg)
     finally:
-        _stop(plex)
         try:
-            ls = os.lstat(srt)
-        except OSError:
-            ls = None
-        if safe_to_remove(srt, created, ls):
-            os.unlink(srt)
-        if pid:
-            plex.call("PUT", f"/library/parts/{pid}", {"subtitleStreamID": s0, "allParts": 1})
+            _stop(plex)
+        except Exception:
+            pass
+        gone_ok = True
+        try:
+            try:
+                ls = os.lstat(srt)
+            except OSError:
+                ls = None
+            if safe_to_remove(srt, created, ls):
+                os.unlink(srt)
+            gone_ok = not os.path.lexists(srt)
+        except Exception as e:
+            gone_ok = False
+            H.say("FAIL", scn, f"the written subtitle file was NOT removed ({type(e).__name__})")
+        try:
+            ok, why = _put_selection(plex, pid, rk, "subtitle", s0)
+        except Exception as e:
+            ok, why = False, type(e).__name__
+        if not ok:
+            H.say("FAIL", scn, f"the {t.label} title's subtitle selection was NOT put back ({why})")
+        if gone_ok:
+            journal_clear(ksrt)
+        if ok:
+            journal_clear(ksel)
         if created:
-            sec = _meta(plex, rk).get("librarySectionID")
-            if sec:
-                plex.call("GET", f"/library/sections/{sec}/refresh", {"path": os.path.dirname(srt)})
-            plex.call("PUT", f"/library/metadata/{rk}/refresh")
-            gone = _poll(lambda: not [x for x in _ext_subs(plex, rk)[1] if str(x.get("id")) not in known], 90)
-            out["cleanup"] = Outcome(bool(gone) and not os.path.lexists(srt), note="file deleted, stream gone after refresh")
+            try:
+                if _plex_refresh(plex, sec, os.path.dirname(srt), rk):
+                    gone = _poll(lambda: not [x for x in _ext_subs(plex, rk)[1] if str(x.get("id")) not in known], 90)
+                    out["cleanup"] = Outcome(bool(gone) and gone_ok, note="file deleted, stream gone after refresh")
+                else:
+                    out["cleanup"] = Outcome(gone_ok, "file deleted", "no scan: tierfs is not healthy, Plex drops the "
+                                             "stream at its next scan")
+            except Exception as e:
+                out["cleanup"] = Outcome(False, type(e).__name__)
     return out
 
 
@@ -1608,7 +1939,7 @@ def _two_streams(plex, t, cfg):
         return {"player goes on": Outcome(False, note="the play never advanced")}
     res = {}
     th = threading.Thread(target=H._range_read, args=(plex, part["key"], start, length, res,
-                                                      "e2e-parity-second-" + uuid.uuid4().hex[:8]), daemon=True)
+                                                      H.client_id("parity-second")), daemon=True)
     th.start()
     samples = _sample(plex, rk, _w(cfg, 300), done=lambda s: not th.is_alive() and s[-1][0] - s[0][0] >= 45)
     th.join(5)
@@ -1759,9 +2090,8 @@ def _scan_intact(plex, t, cfg):
     f0, items0 = H._plex_facts(plex, rk), _items(plex, md, cfg["kind"])
     ev0, t0 = H.events_size(), time.time()
     st = _scan_folder(plex, sec, folder, min(240, _w(cfg)))
-    if st == SCAN_DID_NOT_RUN:
-        H.say("SKIP", cfg["scn"], f"the {t.label} scan did not run (another scan of the section is running, or it "
-              "never finished, or no time was left): nothing was shown")
+    if st < 0:
+        H.say("SKIP", cfg["scn"], f"the {t.label} scan did not run ({SCAN_WHY.get(st, 'unknown')}): nothing was shown")
         return None
     out = {"scan asked": Outcome(st == 200, f"HTTP {st}")}
     diff = scan_diff(f0, H._plex_facts(plex, rk))
@@ -1803,7 +2133,7 @@ def _other_fetches(own_id, since_ts):
 def sc_parity_scan_intact(kind="movie"):
     """A Plex scan of the item's folder, offloaded row against the control: the item keeps its key, part, size,
     duration, match and watched count, no duplicate appears, and the scan fetches nothing."""
-    _run_pair(_name("parity-scan-intact", kind), _scan_intact, need_player=False, kind=kind)
+    _run_pair(_name("parity-scan-intact", kind), _scan_intact, need_player=False, kind=kind, touches=False)
 
 
 # -- parity-thumbs-markers
@@ -1840,7 +2170,7 @@ def sc_parity_thumbs_markers(kind="movie"):
     """Read-only: the markers, preview thumbnails and poster Plex made, offloaded row against the control. A
     feature the server prefs turn off is not expected; one missing on both sides is an INFO line."""
     _run_pair(_name("parity-thumbs-markers", kind), _thumbs_markers, need_player=False, kind=kind,
-              optional=("credits marker", "intro marker", "preview thumbnails", "poster"))
+              optional=("credits marker", "intro marker", "preview thumbnails", "poster"), touches=False)
 
 
 # -- parity-download-original
@@ -1851,7 +2181,7 @@ def _download_original(plex, t, cfg):
     part = (H._part(md, H._int(row["size"])) if row else None) or H._part(md)
     if not part or not part.get("key"):
         return {"answers": Outcome(False, note="no part in Plex")}
-    psize, cid = H._int(part.get("size")), "e2e-parity-download-" + uuid.uuid4().hex[:8]
+    psize, cid = H._int(part.get("size")), H.client_id("parity-download")
     src = str((row or {}).get("sha256") or "")
     if row is not None and (row.get("state") != "whole" or src):
         # the whole file, compared with the row's recorded SHA-256: the one proof that the bytes are the source's.
@@ -1880,11 +2210,15 @@ def _download_original(plex, t, cfg):
                                                 == psize for r in rs), f"{len(rs)} range(s) of {n // H.MIB} MiB")}
         same = all(r["complete"] and (H._local_sha(row, at, n) in (None, r["sha"])) for at, r in zip(offs, rs))
         j = judge_bytes("", "", bool(rs) and all(r["complete"] for r in rs), sum(r["zero"] for r in rs))
-        out["bytes equal the source"] = (j if not j.ok or not same else
-                                         Outcome(True, "no zero-filled block", "sampled past the head, in the middle "
-                                                 "and at the end; the row has no recorded hash"))
-        if j.ok and not same:
+        if not j.ok:
+            out["bytes equal the source"] = j
+        elif not same:
             out["bytes equal the source"] = Outcome(False, "differ", "a sampled range differs from the local file")
+        else:  # Plex serves this very local file: equal to it proves nothing about the source
+            out["bytes equal the source"] = Outcome(True, NOT_COMPARED, "the row is whole and has no recorded hash: "
+                                                    "Plex and the local file are the same bytes, so there is nothing "
+                                                    "to compare with the source")
+            out["no zero-filled block"] = Outcome(True, "none", "sampled past the head, in the middle and at the end")
         return out
     n = min(256 * H.MIB, psize) if psize else 256 * H.MIB
     r = _download(plex, part["key"], {"download": 1}, rng=(0, n - 1), limit=n, budget=_w(cfg, 600), client=cid)
@@ -1906,7 +2240,8 @@ def sc_parity_download_original(kind="movie"):
     run: a sampled read could not be checked against a whole-file hash. A whole row with no recorded hash is
     sampled past its head, in the middle and at the end for zero-filled blocks (weaker, and says so); the
     control is read by its first 256 MiB against its local file."""
-    _run_pair(_name("parity-download-original", kind), _download_original, need_player=False, kind=kind, split=0.85)
+    _run_pair(_name("parity-download-original", kind), _download_original, need_player=False, kind=kind, split=0.85,
+              touches=False)
 
 
 # -- parity-download-transcoded
@@ -1933,6 +2268,17 @@ def _drop_queue(plex, qid, item, hdr, out):
     st = _req(plex, "DELETE", f"/downloadQueue/{qid}", headers=hdr)[0]
     out["queue removed"] = Outcome(200 <= st < 300 or st in (404, 405, 501), f"HTTP {st}",
                                    "" if 200 <= st < 300 else "the server has no call to remove a queue")
+
+
+def _finish_queue(plex, qid, item, hdr, out, qkey):
+    """Drop the queue (each call checked); the pending-undo record goes once the queue is gone. Never raises."""
+    try:
+        _drop_queue(plex, qid, item, hdr, out)
+    except Exception as e:
+        out["queue removed"] = Outcome(False, type(e).__name__)
+        return
+    if out["queue removed"].ok:
+        journal_clear(qkey)
 
 
 def _plays_through(path, scn=None):
@@ -1976,7 +2322,7 @@ def _download_transcoded(plex, t, cfg):
         H.say("SKIP", scn, f"not enough free space for the download ({free // H.MIB} MiB free, about {est // H.MIB} MiB "
               "needed): set E2E_TDL_DIR to a larger folder")
         return None
-    cid = "e2e-parity-sync-" + uuid.uuid4().hex[:12]
+    cid = H.client_id("parity-sync")
     hdr = {"X-Plex-Client-Identifier": cid, "X-Plex-Product": "Plex for Android", "X-Plex-Platform": "Android",
            "X-Plex-Device": "Android", "X-Plex-Device-Name": "e2e-harness", "X-Plex-Provides": "player,sync-target"}
     st, doc = _req(plex, "POST", "/downloadQueue", headers=hdr)
@@ -1987,6 +2333,11 @@ def _download_transcoded(plex, t, cfg):
     out = {"queue": Outcome(st == 200 and qid is not None, f"HTTP {st}")}
     if qid is None:
         return out
+    qkey = journal_add({"type": "queue", "qid": qid, "hdr": hdr})  # hdr holds no token
+    if qkey is None:
+        _drop_queue(plex, qid, None, hdr, out)
+        H.say("SKIP", scn, "the pending-undo record cannot be written: the queue was removed again")
+        return None
     params = {"keys": f"/library/metadata/{rk}", "directPlay": 0, "directStream": 1, "videoBitrate": kbps,
               "peakBitrate": kbps, "maxVideoBitrate": kbps, "videoResolution": "1280x720", "videoQuality": 60,
               "protocol": "http", "location": "lan"}
@@ -1994,7 +2345,7 @@ def _download_transcoded(plex, t, cfg):
     item = ((((doc or {}).get("MediaContainer") or {}).get("AddedQueueItems") or [{}])[0]).get("id")
     out["queued"] = Outcome(st == 200 and item is not None, f"HTTP {st}")
     if item is None:
-        _drop_queue(plex, qid, None, hdr, out)
+        _finish_queue(plex, qid, None, hdr, out, qkey)
         return out
     try:
         t1 = last = time.time()
@@ -2043,7 +2394,7 @@ def _download_transcoded(plex, t, cfg):
                                                          f"{int(probe['video_kbps'] or 0)} kbps", "; ".join(why))
             out["plays end to end"] = _plays_through(f.name, scn)
     finally:
-        _drop_queue(plex, qid, item, hdr, out)
+        _finish_queue(plex, qid, item, hdr, out, qkey)
     return out
 
 
@@ -2054,9 +2405,10 @@ def sc_parity_download_transcoded(kind="movie"):
     The offloaded row only, unless E2E_TDL_CONTROL=1. The offloaded row is fetched whole by the transcode."""
     scn, cfg = _name("parity-download-transcoded", kind), _cfg(kind)
     if cfg["tdl_control"]:
-        _run_pair(scn, _download_transcoded, need_player=False, kind=kind, split=0.5, cap=2 * cfg["tdl_budget_s"] + 60)
+        _run_pair(scn, _download_transcoded, need_player=False, kind=kind, split=0.5, cap=2 * cfg["tdl_budget_s"] + 60,
+                  touches=False)
     else:
-        _run_single(scn, _download_transcoded, kind=kind, cap=cfg["tdl_budget_s"])
+        _run_single(scn, _download_transcoded, kind=kind, cap=cfg["tdl_budget_s"], touches=False)
 
 
 # -- arr lifecycle and the replace during a play
@@ -2127,6 +2479,8 @@ def _arr_row(scn, kind="movie"):
         return None
     if not cfg["arr_id"] or not cfg["arr_disposable"]:
         H.say("SKIP", scn, f"pick.json has no '{cfg['arr_role']}' entry with an id and \"disposable\": true")
+        return None
+    if not _tierfs_ok(scn, "the arr commands (they rescan the library)"):
         return None
     row = H.row_of(cfg["arr_id"])
     if not row or row["state"] != "offloaded":
@@ -2299,6 +2653,8 @@ def _our_link(row):
 
 def _replace(scn, plex, item, mode, pend, link, dst, fid, path0, cfg):
     """Do the replace while the play runs. True when it took place, False after a FAIL line, None after a SKIP."""
+    if mode in ("rename", "move") and not _tierfs_ok(scn, f"the {mode} (the arr rescans after it)"):
+        return None
     if mode == "rename":
         st = item.command("rename", pend)
         if not H.check(scn, st == "completed", f"rename: the arr's RenameFiles ended {st}"):
@@ -2328,36 +2684,122 @@ def _replace(scn, plex, item, mode, pend, link, dst, fid, path0, cfg):
     return True
 
 
-def _undo_replace(plex, item, row, link, dst, path0, md):
-    """Put the library link back at its original name (the rename and the move), tell the arr with a rescan and
-    wait until the row's library path exists again and the arr lists the original path. (ok, why); `why` holds
-    no names. The new name is only renamed back once it is found to be a link, and nothing is deleted."""
-    id = row["id"]
+ARR_FILE_KEYS = ("quality", "releaseGroup", "sceneName", "edition", "languages", "indexerFlags")
 
-    def back():
-        r = H.row_of(id) or {}
-        return _our_link(r) is not None and item.file()[1] == path0
 
+def _arr_record(item):
+    """What the arr holds about the item's file (its quality, release group, scene name, languages) and whether
+    the item is monitored, for putting back after a rescan re-imports the file under a new record. None when it
+    cannot be read."""
     try:
-        if back():
-            return True, ""
-        if not os.path.lexists(link):
-            now = item.file()[1]
-            cands = [dst, os.path.join(os.path.dirname(link), os.path.basename(now)) if now else None,
-                     _our_link(H.row_of(id) or {})]
-            cur = next((c for c in cands if c and c != link and os.path.islink(c)), None)
+        if item.kind == "movie":
+            mv = item.c.get(f"/api/v3/movie/{item.ids[0]}") or {}
+            f, mon = mv.get("movieFile") or {}, mv.get("monitored")
+        else:
+            ep = item.c.get(f"/api/v3/episode/{item.ids[0]}") or {}
+            fid = ep.get("episodeFileId") if ep.get("hasFile") else None
+            f, mon = ((item.c.get(f"/api/v3/episodefile/{fid}") or {}) if fid else {}), ep.get("monitored")
+    except Exception:
+        return None
+    if not f.get("id"):
+        return None
+    return {"monitored": mon, "file": {k: f[k] for k in ARR_FILE_KEYS if k in f}}
+
+
+def _arr_restore(item, snap):
+    """Put the arr's record of the file (see _arr_record) and the monitored flag back on the file it lists now,
+    through its own API (no re-import), and read both back. (ok, why); `why` names fields only."""
+    try:
+        fid = item.file()[0]
+        if not fid:
+            return False, "the arr lists no file"
+        mov = item.kind == "movie"
+        fbase, ibase = ("/api/v3/moviefile", "/api/v3/movie") if mov else ("/api/v3/episodefile", "/api/v3/episode")
+        iid = item.ids[0]
+        want = snap.get("file") or {}
+        cur = item.c.get(f"{fbase}/{fid}") or {}
+        if any(cur.get(k) != v for k, v in want.items()):
+            item.c.put(f"{fbase}/{fid}", dict(cur, **want))
+        mon = snap.get("monitored")
+        if mon is not None:
+            res = item.c.get(f"{ibase}/{iid}") or {}
+            if res.get("monitored") != mon:
+                item.c.put(f"{ibase}/{iid}", dict(res, monitored=mon))
+        now, bad = _arr_record(item), []
+        if now is None:
+            return False, "the arr's record cannot be read back"
+        bad += [k for k, v in want.items() if now["file"].get(k) != v]
+        if mon is not None and now["monitored"] != mon:
+            bad.append("monitored")
+        return (not bad), ("the arr's record differs in " + ", ".join(bad) if bad else "")
+    except Exception as e:
+        return False, f"the arr's record could not be put back ({type(e).__name__})"
+
+
+def _find_our_link(folder, id, register, prefer=()):
+    """The one symlink in `folder` that is row `id`'s tierfs link (first among `prefer`, else the only one in the
+    folder), or None. A link of another row, or a file that is not a link, is never returned."""
+    def ours(path):
+        return bool(path) and os.path.islink(path) and register._tierfs_link_id(path) == id
+    for c in prefer:
+        if ours(c):
+            return c
+    try:
+        found = [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if ours(os.path.join(folder, n))]
+    except OSError:
+        return None
+    return found[0] if len(found) == 1 else None
+
+
+def _undo_replace(plex, item, row, link, dst, path0, md, ctx=None, key=None):
+    """Put the library link back at its original name by itself (no help from the runner, which re-points a row's
+    path only once an hour): the link found must be THIS row's tierfs link and nothing is overwritten. Then tell
+    the arr with a rescan (only while tierfs is healthy), wait until it lists the original path, put its record
+    of the file back (quality, release group, monitored) and ask Plex for a scan of the folder. (ok, why); `why`
+    holds no names. The pending-undo record `key` goes when all of it is read back."""
+    id, ctx = row["id"], ctx or {}
+    reg = (H._offload_mods() or (None, None, None))[1]
+    if reg is None:
+        return False, "the runner's modules are not importable here"
+
+    def ours(path):
+        return bool(path) and os.path.islink(path) and reg._tierfs_link_id(path) == id
+    try:
+        if not ours(link):
+            if os.path.lexists(link):
+                return False, "something that is not this row's link stands at the original name: left alone"
+            now = item.file()[1] if item is not None else None
+            prefer = [dst, os.path.join(os.path.dirname(link), os.path.basename(now)) if now else None]
+            cur = _find_our_link(os.path.dirname(link), id, reg, [c for c in prefer if c and c != link])
             if cur is None:
-                return False, "the renamed link was not found"
+                return False, "the renamed link was not found (or is not the only link of this row in the folder)"
             os.rename(cur, link)
-        item.command("rescan")
-        sec, folder = (md or {}).get("librarySectionID"), os.path.dirname((H._part(md or {}) or {}).get("file") or "")
-        if sec and folder:
-            plex.call("GET", f"/library/sections/{sec}/refresh", {"path": folder}, timeout=60)
+        if not ours(link):
+            return False, "the link at the original name is not this row's"
     except OSError as e:
         return False, type(e).__name__
-    if _poll(back, 300, gap=10):
-        return True, ""
-    return False, "the row's library path or the arr's file did not return to the original within 300 s"
+    if item is None:
+        return False, "the arr item that holds the file cannot be found"
+    if item.file()[1] != path0:
+        if not H.tierfs_healthy():
+            return False, "the link is back, but tierfs is not healthy: the arr rescan was not run (the next run does it)"
+        item.command("rescan")
+        if not _poll(lambda: item.file()[1] == path0, 300, gap=10):
+            return False, "the arr did not list the original path again within 300 s"
+        snap = ctx.get("arr")
+        if snap:
+            ok, why = _arr_restore(item, snap)
+            if not ok:
+                return False, why
+    sec = (md or {}).get("librarySectionID") or ctx.get("sec")
+    folder = os.path.dirname((H._part(md or {}) or {}).get("file") or "") or ctx.get("folder")
+    try:
+        _plex_refresh(plex, sec, folder)  # skipped, not failed, while tierfs is not healthy
+    except Exception:
+        pass
+    if key:
+        journal_clear(key)
+    return True, ""
 
 
 def sc_parity_replace_during_play(kind="movie"):
@@ -2405,26 +2847,67 @@ def sc_parity_replace_during_play(kind="movie"):
             H.say("SKIP", scn, f"the test row's library path is not our tierfs link on exactly one disk: the {mode} "
                   "could not be undone, so it is not started")
             return
+        if kind == "episode" and os.environ.get("E2E_ALLOW_SERIES_RESCAN") != "1":
+            H.say("SKIP", scn, f"the {mode}'s undo needs an arr rescan, and Sonarr can only rescan a whole series (every "
+                  "episode's link): set E2E_ALLOW_SERIES_RESCAN=1 to allow it")
+            return
     if mode == "move":
         dst = moved_name(link)
         if os.path.lexists(dst):
             H.say("SKIP", scn, "a file already sits at the moved name; nothing is overwritten")
             return
+    why = _touch_blocker(plex, [Title("test row", rk, row)], kind)
+    if why:
+        H.say("SKIP", scn, why)
+        return
     snap = _read_state(plex, rk)
     if snap is None:
         H.say("FAIL", scn, "the test row's watched state cannot be read: nothing was run")
         return
+    arrsnap = _arr_record(item) if link else None
+    if link and arrsnap is None:
+        H.say("SKIP", scn, "the arr's record of the test row's file cannot be read, so it could not be put back: "
+              "the " + mode + " is not started")
+        return
+    kw = journal_add({"type": "watched", "rk": rk, "snap": snap})
+    kl = None
+    if link:  # on disk BEFORE the first change: a kill after it leaves the next run what it needs to undo it
+        kl = journal_add({"type": "link", "id": row["id"], "link": link, "dst": dst, "path0": path0,
+                          "lib_path": row.get("lib_path") or "", "arr": arrsnap, "sec": md.get("librarySectionID"),
+                          "folder": os.path.dirname((H._part(md) or {}).get("file") or "")})
+    if kw is None or (link and kl is None):
+        journal_clear(kw)
+        journal_clear(kl)
+        H.say("SKIP", scn, "the pending-undo record cannot be written: nothing was changed")
+        return
+    failed = False
     try:
         _replace_play(scn, plex, row, item, cfg, kind, md, mode, pend, link, dst, fid, path0, target)
     finally:
-        _stop(plex)
-        _restore_report(scn, plex, "test row", rk, snap)
+        # the undo of the file first (the report may fail: a closed pipe, a Plex that does not answer), then the
+        # report; every step in its own try, so one that raises does not skip the rest
+        try:
+            _stop(plex)
+        except Exception:
+            pass
         if link:
-            ok, why = _undo_replace(plex, item, row, link, dst, path0, md)
-            H.say("INFO" if ok else "FAIL", scn, f"{mode} undone: {'the original name is back' if ok else why}")
-            if not ok:
-                print(f"RESTORE FAILED row {row['id']}", flush=True)
-                raise SystemExit(3)
+            try:
+                ok, why = _undo_replace(plex, item, row, link, dst, path0, md, ctx={"arr": arrsnap}, key=kl)
+            except Exception as e:
+                ok, why = False, type(e).__name__
+            failed = not ok
+            try:
+                H.say("INFO" if ok else "FAIL", scn, f"{mode} undone: {'the original name is back' if ok else why}")
+            except Exception:
+                pass
+        try:
+            if _restore_report(scn, plex, "test row", rk, snap):
+                journal_clear(kw)
+        except Exception as e:
+            H.say("FAIL", scn, f"the test row's watched state was NOT put back ({type(e).__name__})")
+        if failed:
+            H.emit(f"RESTORE FAILED row {row['id']}")
+            raise SystemExit(3)
 
 
 def _replace_play(scn, plex, row, item, cfg, kind, md, mode, pend, link, dst, fid, path0, target):
@@ -2452,8 +2935,10 @@ def _replace_play(scn, plex, row, item, cfg, kind, md, mode, pend, link, dst, fi
         new_base = os.path.basename(nf[1]) if nf[1] and nf[1] != path0 else os.path.basename(dst or path0)
         new_size = nf[2] if mode == "upgrade" else None
         sec, folder = md.get("librarySectionID"), os.path.dirname((H._part(md) or {}).get("file") or "")
-        if sec and folder:  # what the arr's notify or Plex's own watcher asks for after a rename
-            plex.call("GET", f"/library/sections/{sec}/refresh", {"path": folder}, timeout=60)
+        if sec and folder and not _plex_refresh(plex, sec, folder):  # what the arr's notify or Plex asks for
+            H.say("SKIP", scn, "tierfs is not healthy: the scan Plex needs to follow the new name was not run (the "
+                  "link is put back next)")
+            return
         early = len(H.want_offsets(ev0, row["id"]))
         H.say("INFO", scn, f"fetch requests (wants) before the seek: {early}"
               + (" (the play left the head before the replace ended: the fetch began on the old name)" if early else ""))
@@ -2522,4 +3007,5 @@ def register(host, scen):
     """Called by plex_e2e: keep the host's helpers and add the scenarios to its table."""
     global H
     H = host
+    host.PRE_RUN = replay_pending  # the host replays what a killed run left before it runs anything
     scen.update(SCENARIOS)

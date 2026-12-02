@@ -35,6 +35,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -53,19 +54,95 @@ MIB = 1 << 20
 
 
 def mask_paths(text):
-    """`text` with every path-like run (a slash and what follows it) replaced, so an OSError's message never
-    puts a media path in the report."""
-    return re.sub(r"(?:[A-Za-z]:)?(?:/[^\s'\"():,;]+)+", "<path>", str(text))
+    """`text` with every path-like run replaced, so an OSError's message never puts a media path in the report.
+    A quoted run that holds a slash goes whole (spaces and parentheses included); an unquoted one goes to the
+    end of its line, since a name may hold spaces and nothing tells where it stops (over-masking is the safe side)."""
+    t = re.sub(r"(['\"])(?:[A-Za-z]:)?[\\/][^\n]*?\1(?=[\s,;:)\].]|$)", "<path>", str(text))
+    return re.sub(r"(?:[A-Za-z]:)?/[^\n]*", "<path>", t)
+
+
+_PIPE = {"broken": False}
+
+
+def emit(text):
+    """Print one line. A closed stdout (the docker exec client was killed) must not stop the run: the cleanups
+    after it still have to happen, so the line is dropped and the rest of the run goes on."""
+    if _PIPE["broken"]:
+        return
+    try:
+        print(text, flush=True)
+    except (BrokenPipeError, OSError, ValueError):
+        _PIPE["broken"] = True
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+
+
+class Interrupted(BaseException):
+    """A SIGTERM or SIGHUP (the watchdog's kill, a closed terminal) turned into an exception, so the `finally`
+    blocks of the running scenario put things back. A BaseException: no `except Exception` swallows it."""
+
+
+_SIG = {"hit": False}
+
+
+def _on_signal(signum, frame):
+    if _SIG["hit"]:  # the cleanups the first one started must not be cut short by a second
+        return
+    _SIG["hit"] = True
+    raise Interrupted(signal.Signals(signum).name)
+
+
+def install_signal_handlers():
+    """SIGTERM and SIGHUP raise Interrupted in the main thread; SIGPIPE is ignored (a write to a closed pipe
+    then raises BrokenPipeError, which `emit` survives). Returns the previous handlers."""
+    old = {}
+    _SIG["hit"] = False
+    for name, h in (("SIGTERM", _on_signal), ("SIGHUP", _on_signal), ("SIGPIPE", signal.SIG_IGN)):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            old[sig] = signal.signal(sig, h)
+    return old
+
+
+def tierfs_healthy():
+    """True when tierfs answers on its /healthz: the runner's own probe (offload.notify.tierfs_healthy), else
+    the same GET here. Never raises; any doubt is False (a scan or an arr rescan is never run on a doubt: links
+    that dangle make Plex mark items unavailable)."""
+    try:
+        mods = _offload_mods()
+        if mods:
+            from offload import notify
+            return bool(notify.tierfs_healthy())
+        spec = os.environ.get("TIERFS_HTTP") or "127.0.0.1:9109"
+        host, _, port = spec.rpartition(":")
+        if host in ("", "0.0.0.0", "::", "[::]"):
+            host = "127.0.0.1"
+        with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def client_id(role):
+    """A client identifier that is the same on every run of this install (one Plex Devices entry per role, not
+    one per run): derived from the Plex address and the player id, never random."""
+    h = hashlib.sha1((os.environ.get("PLEX_URL", "") + "|" + PLAYER).encode()).hexdigest()[:8]
+    return f"e2e-{role}-{h}"
+
+
+PRE_RUN = None  # set by parity.register: replays the undos a killed run left (see parity.replay_pending)
 
 
 def say(kind, scn, text):
-    print(f"{kind} {scn} {text}", flush=True)
+    emit(f"{kind} {scn} {text}")
     if kind in ("PASS", "FAIL", "SKIP"):
         RESULTS.append((kind, scn))
 
 
 def detail(text):
-    print(f"DETAIL {text}", flush=True)
+    emit(f"DETAIL {text}")
 
 
 def check(scn, ok, text):
@@ -1883,23 +1960,40 @@ def _load_extras():
 
 
 def main(argv):
+    install_signal_handlers()
+    interrupted = None
     if any(n not in SCEN for n in argv):
         _load_extras()
+    if PRE_RUN is not None:
+        try:
+            if not PRE_RUN():
+                emit("RESTORE FAILED: an undo left by an earlier run could not be replayed; nothing was run")
+                return 3
+        except Interrupted as e:
+            emit(f"INFO pending-undo run interrupted ({e}) while replaying earlier undos")
+            return 143
+        except Exception as e:
+            say("FAIL", "pending-undo", f"harness error: {type(e).__name__}: {mask_paths(e)[:120]}")
+            return 3
     for name in argv or ["state"]:
         if name not in SCEN:
-            print(f"unknown scenario {name}")
+            emit(f"unknown scenario {name}")
             return 2
         try:
             SCEN[name]()
         except SystemExit:
             raise
+        except Interrupted as e:  # the scenario's `finally` blocks have run by now
+            say("FAIL", name, f"interrupted by {e}: the cleanups ran")
+            interrupted = e
+            break
         except Exception as e:  # a harness bug must show as a FAIL, not a silent end
             say("FAIL", name, f"harness error: {type(e).__name__}: {mask_paths(e)[:120]}")
     p = sum(1 for k, _ in RESULTS if k == "PASS")
     f = sum(1 for k, _ in RESULTS if k == "FAIL")
     s = sum(1 for k, _ in RESULTS if k == "SKIP")
-    print(f"SUMMARY pass={p} fail={f} skip={s}", flush=True)
-    return 1 if f else 0
+    emit(f"SUMMARY pass={p} fail={f} skip={s}")
+    return 143 if interrupted else (1 if f else 0)
 
 
 if __name__ == "__main__":
