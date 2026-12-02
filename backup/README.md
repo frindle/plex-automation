@@ -68,16 +68,18 @@ R2 bills $0.015 per GB-month above the free 10 GB, and `appdata-backup` already 
 
 `tiering-state-r2.sh` is a second nightly User Script. Every restore of an offloaded file depends on the tiering state folder (`TIERING_STATE_DIR`), and the Plex DB backup does not cover it.
 
-**What it saves:** a consistent snapshot of `tiering.db` (`VACUUM INTO` run by the tiering container's Python while the runner keeps going, then `PRAGMA quick_check`), plus `nzb/`, `manifests/` (each `<id>.json` and `<id>.chunks`) and `events/`. It is uploaded to the same crypt remote and bucket as the Plex DB backup, under `r2crypt:tiering-state`, as `tiering-state_YYYYMMDD_HHMM.tar.gz`. Newest 14 kept remotely, newest 2 locally in `/mnt/user/appdata/homelab-scripts/tiering-state`. Same rules as the Plex script: nothing leaves the box unless the remote is `crypt`, a bad remote listing never prunes, `--dry-run` uploads nothing.
+**What it saves:** a consistent snapshot of `tiering.db` (`VACUUM INTO` run by the tiering container's Python while the runner keeps going, then `PRAGMA quick_check`), plus `nzb/`, `manifests/` (each `<id>.json` and `<id>.chunks`), `events/`, and `only-paths.txt` and `newznab_state.json` when they exist. It is uploaded to the same crypt remote and bucket as the Plex DB backup, under `r2crypt:tiering-state`, as `tiering-state_YYYYMMDD_HHMM.tar.gz`. Newest 14 kept remotely plus one copy per week for 8 older weeks (`KEEP_WEEKLY`), newest 2 locally in `/mnt/user/appdata/homelab-scripts/tiering-state`. Same rules as the Plex script: nothing leaves the box unless the remote is `crypt`, a bad remote listing never prunes, a sharp drop in offloaded rows or manifests (under half of the last good run) uploads but never prunes and raises an alert (clear it by deleting `counts.last` in the local folder once understood), `--dry-run` uploads nothing.
 
-**Stubs:** it reads only the state folder by its host path. It never reads the tierfs mount, a stub or a library file (that would pull bytes from Usenet, or archive a stub as if it were media), and refuses a state folder on a FUSE mount. Stubs are rebuilt from the database, not backed up.
+**Stubs:** it reads only the state folder by its host path. It never reads the tierfs mount, a stub or a library file (that would pull bytes from Usenet, or archive a stub as if it were media), and refuses a state folder on a FUSE mount. That includes Unraid's `/mnt/user` (shfs): set `TIERING_STATE_DIR` to its `/mnt/cache/...` or `/mnt/diskN/...` path. Stubs are rebuilt from the database, not backed up.
 
-**Install:** `mkdir -p /boot/config/plugins/user.scripts/scripts/tiering-state-r2 && cp backup/tiering-state-r2.sh /boot/config/plugins/user.scripts/scripts/tiering-state-r2/script`, dry run first, then cron `45 5 * * *`. The crypt remote is the one made for the Plex DB backup; no new setup.
+**Install:** `mkdir -p /boot/config/plugins/user.scripts/scripts/tiering-state-r2 && cp backup/tiering-state-r2.sh /boot/config/plugins/user.scripts/scripts/tiering-state-r2/script`, dry run first, then cron `30 6 * * *`: after the demote window (`TIERING_DEMOTE_WINDOW`, default 02:00-06:00) so the run does not overlap live demotes.
+
+**Recovery point:** the archive is a night old. A file demoted after the snapshot has its manifest and NZB only in the live state folder, so keep the damaged folder (below). Files demoted in the window are covered by the 06:30 run the same morning. The crypt remote is the one made for the Plex DB backup; no new setup.
 
 ## Restore
 1. `docker stop tiering` (the script refuses to restore while it runs).
-2. Move the damaged state folder contents away, so `DEST/tiering.db` does not exist.
-3. `bash tiering-state-r2.sh --restore "$TIERING_STATE_DIR"` for the newest archive, or add an archive name as a third argument. It downloads, checks the gzip, unpacks and removes any stale `-wal`/`-shm`.
+2. Move the damaged state folder contents to a side folder and KEEP it. Files demoted after the archive have their manifests and NZBs only there, and their library symlinks dangle after the restore until you copy those `nzb/` and `manifests/` files back. `DEST/tiering.db` must not exist.
+3. `bash tiering-state-r2.sh --restore "$TIERING_STATE_DIR"` for the newest archive, or add an archive name as a third argument. It downloads, checks the gzip, unpacks without overwriting files already in DEST (`--skip-old-files`) and removes any stale `-wal`/`-shm`. A failed unpack deletes the download.
 4. Match ownership (`chown -R --reference=<state folder> ...`), then `docker start tiering`.
 
 Test: `bash backup/tests/test_tiering_state_r2.sh` (CI runs it). Never run it on the Mac.

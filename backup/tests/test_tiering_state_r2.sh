@@ -5,7 +5,10 @@
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/tiering-state-r2.sh"
 PASS=0; FAIL=0; CUR=""
-WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+WORK="$(mktemp -d)"; WPID=""
+stop_writer() { [ -n "$WPID" ] && kill -9 "$WPID" 2>/dev/null; WPID=""; }
+trap 'stop_writer; rm -rf "$WORK"' EXIT
+REALTAR="$(command -v tar)"
 
 ok()  { PASS=$((PASS + 1)); }
 bad() { FAIL=$((FAIL + 1)); echo "  FAIL [$CUR] $*"; }
@@ -16,16 +19,24 @@ setup() { # name
   CUR="$1"; echo "- $1"
   R="$WORK/$1"; rm -rf "$R"; mkdir -p "$R/bin" "$R/remote" "$R/usr/local/emhttp/webGui/scripts" "$R/var/run"
   ST="$R/appdata/tiering"; mkdir -p "$ST/nzb" "$ST/manifests" "$ST/events"
-  python3 - "$ST/tiering.db" <<'PY'
-import sqlite3, sys
-c = sqlite3.connect(sys.argv[1]); c.execute("PRAGMA journal_mode=WAL")
+  stop_writer
+  # A live writer, as the runner is: WAL with autocheckpoint off so committed rows stay only in
+  # the -wal, plus an open write transaction with a row that is never committed. It stays alive
+  # for the whole run (killed with -9, so nothing checkpoints); a plain file copy of tiering.db
+  # misses the committed rows, and a snapshot must hold them but not the open row.
+  python3 - "$ST/tiering.db" "$R/writer.ready" <<'PY' &
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA wal_autocheckpoint=0")
 c.execute("CREATE TABLE files (id TEXT PRIMARY KEY, state TEXT)")
 c.executemany("INSERT INTO files VALUES (?,?)", [("a1", "offloaded"), ("b2", "whole")])
-c.commit()
-# leave the connection open with an uncheckpointed WAL: a plain file copy would miss rows
-c.execute("INSERT INTO files VALUES ('c3','offloaded')"); c.commit()
-
+c.execute("INSERT INTO files VALUES ('c3','offloaded')")
+c.execute("BEGIN IMMEDIATE"); c.execute("INSERT INTO files VALUES ('u4','offloaded')")
+open(sys.argv[2], "w").close()
+time.sleep(600)
 PY
+  WPID=$!
+  for _ in $(seq 100); do [ -e "$R/writer.ready" ] && break; sleep 0.1; done
   echo "nzb-one" >"$ST/nzb/a1.nzb"; echo '{"id":"a1"}' >"$ST/manifests/a1.json"; echo "chunks" >"$ST/manifests/a1.chunks"
   echo '{}' >"$ST/events/events.jsonl"
   mkdir -p "$ST/.stubs-not-state"; : >"$ST/runner.paused"
@@ -40,7 +51,7 @@ case "$1" in
   inspect)
     case "$3" in
       *Running*) echo "${RUNNING:-true}" ;;
-      *Mounts*)  echo "/appdata/tiering" ;;
+      *Mounts*)  echo "${MNT:-/appdata/tiering}" ;;
     esac ;;
   exec)
     # exec tiering python3 -c CODE ARG...
@@ -75,7 +86,7 @@ case "$1" in
 esac
 EOF2
   chmod +x "$R/bin/docker"
-  unset RUNNING FAIL_SNAP QC CRYPT_TYPE FAIL_UPLOAD EMPTY_LIST
+  unset RUNNING FAIL_SNAP QC CRYPT_TYPE FAIL_UPLOAD EMPTY_LIST MNT KEEP_WEEKLY
 }
 
 run() { # args...
@@ -95,6 +106,12 @@ eq "archive contents" "$(members "$R/remote/$A")" \
   "events/events.jsonl manifests/a1.chunks manifests/a1.json nzb/a1.nzb tiering.db "
 eq "no stubs-not-state or pause file" "$(tar -tzf "$R/remote/$A" | grep -c 'stubs\|paused\|offsite')" 0
 mkdir "$WORK/x"; tar -xzf "$R/remote/$A" -C "$WORK/x"
+[ -s "$ST/tiering.db-wal" ] && ok || bad "fixture left no -wal: the snapshot test proves nothing"
+eq "snapshot has the committed WAL rows only" "$(python3 -c "import sqlite3;print(','.join(r[0] for r in sqlite3.connect('$WORK/x/tiering.db').execute('select id from files order by id')))")" "a1,b2,c3"
+eq "plain cp would miss them" "$(cp "$ST/tiering.db" "$WORK/plain.db"; python3 -c "
+import sqlite3
+try: print(sqlite3.connect('$WORK/plain.db').execute('select count(*) from files').fetchone()[0])
+except Exception as e: print('missing')")" missing
 eq "snapshot has WAL rows" "$(python3 -c "import sqlite3;print(sqlite3.connect('$WORK/x/tiering.db').execute('select count(*) from files').fetchone()[0])")" 3
 eq "snapshot integrity" "$(python3 -c "import sqlite3;print(sqlite3.connect('$WORK/x/tiering.db').execute('pragma quick_check').fetchone()[0])")" ok
 eq "nzb intact" "$(cat "$WORK/x/nzb/a1.nzb")" "nzb-one"
@@ -104,6 +121,8 @@ eq "archive private" "$(stat -c %a "$(LOCAL_DIR)/$A")" "600"
 eq "no notification" "$(cat "$R/notify.log")" ""
 eq "live db untouched" "$(python3 -c "import sqlite3;print(sqlite3.connect('$ST/tiering.db').execute('select count(*) from files').fetchone()[0])")" 3
 has "logged ok" "=== ok" "$(LOGF)"
+has "counts logged" "offloaded rows: 2, manifests: 1" "$(LOGF)"
+eq "counts remembered" "$(cat "$(LOCAL_DIR)/counts.last")" "2 1"
 stage_gone
 
 setup no_crypt_remote
@@ -155,6 +174,7 @@ run --apply; eq "exit" "$RC" 64
 run --restore; eq "restore needs dest" "$RC" 64
 
 setup prune_remote
+export KEEP_WEEKLY=0
 for d in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15; do : >"$R/remote/tiering-state_202611${d}_0615.tar.gz"; done
 : >"$R/remote/notes.txt"
 STAMP=20261116_0615 run; eq "exit" "$RC" 0
@@ -210,6 +230,84 @@ has "says none" "no archive" "$(LOGF)"
 
 setup restore_bad_name
 export RUNNING=false; run --restore "$R/r5" "../../etc/passwd"; eq "exit" "$RC" 64
+
+# --- weekly keepers, and the guard against a state folder that came back empty
+setup prune_weekly
+for d in 03 04 05 06 07 08 09 10 11 12 13 14 15; do : >"$R/remote/tiering-state_202611${d}_0615.tar.gz"; done
+for d in 20261027 20261028 20261020 20261013 20261006; do : >"$R/remote/tiering-state_${d}_0615.tar.gz"; done
+export KEEP_WEEKLY=2; STAMP=20261116_0615 run; eq "exit" "$RC" 0
+eq "weekly keepers stay" "$(ls "$R/remote" | grep -c 'tiering-state_2026102[08]')" 2
+eq "other old copies pruned" "$(ls "$R/remote" | grep -c 'tiering-state_2026102[7]\|tiering-state_2026100\|tiering-state_2026101')" 0
+eq "recent 14 kept" "$(ls "$R/remote" | grep -c 'tiering-state_202611')" 14
+
+setup prune_refused_on_count_drop
+mkdir -p "$(LOCAL_DIR)"; echo "20 10" >"$(LOCAL_DIR)/counts.last"
+for d in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15; do : >"$R/remote/tiering-state_202611${d}_0615.tar.gz"; done
+export KEEP_WEEKLY=0; STAMP=20261116_0615 run; eq "exit" "$RC" 0
+eq "new copy still uploaded" "$(ls "$R/remote" | grep -c 20261116)" 1
+eq "nothing pruned" "$(ls "$R/remote" | grep -c '^tiering-state_')" 16
+has "alert" "counts dropped" "$R/notify.log"
+has "logged" "prune skipped: counts dropped" "$(LOGF)"
+eq "baseline kept" "$(cat "$(LOCAL_DIR)/counts.last")" "20 10"
+
+setup single_files_archived
+echo "/media/tv" >"$ST/only-paths.txt"; echo '{"budget":1}' >"$ST/newznab_state.json"
+run; eq "exit" "$RC" 0
+eq "members" "$(members "$R/remote/$A")" \
+  "events/events.jsonl manifests/a1.chunks manifests/a1.json newznab_state.json nzb/a1.nzb only-paths.txt tiering.db "
+
+# --- safety behaviours
+setup refuses_fuse
+printf '#!/bin/sh\n[ "$1" = "-f" ] && { echo fuseblk; exit 0; }\nexec stat "$@"\n' >"$R/bin/stat"; chmod +x "$R/bin/stat"
+run; eq "exit" "$RC" 1
+has "alert" "FUSE" "$R/notify.log"
+eq "nothing uploaded" "$(ls "$R/remote")" ""
+eq "no local archive" "$(ls "$(LOCAL_DIR)" 2>/dev/null)" ""
+
+setup refuses_shfs_with_a_clear_message
+printf '#!/bin/sh\n[ "$1" = "-f" ] && { echo fuseblk; exit 0; }\nexec stat "$@"\n' >"$R/bin/stat"; chmod +x "$R/bin/stat"
+mkdir -p "$R/mnt/user/appdata"; ln -s "$ST" "$R/mnt/user/appdata/tiering"; export MNT=/mnt/user/appdata/tiering
+run; eq "exit" "$RC" 1
+has "says shfs and the way out" "/mnt/cache" "$R/notify.log"
+if grep -q tierfs "$R/notify.log"; then bad "misleading tierfs message"; else ok; fi
+
+mktar() { # TAR_RC / TAR_X_RC force the exit status of create / extract runs
+  printf '#!/bin/bash\n"%s" "$@"; rc=$?\ncase "$*" in\n *-czf*) [ -n "${TAR_RC:-}" ] && exit $TAR_RC ;;\n *-xzf*) [ -n "${TAR_X_RC:-}" ] && exit $TAR_X_RC ;;\nesac\nexit $rc\n' "$REALTAR" >"$R/bin/tar"
+  chmod +x "$R/bin/tar"
+}
+setup tar_exit_1_is_accepted
+mktar; export TAR_RC=1; run; eq "exit" "$RC" 0
+eq "uploaded" "$(ls "$R/remote")" "$A"
+has "warning logged" "files changed while archiving" "$(LOGF)"
+
+setup tar_exit_2_fails
+mktar; export TAR_RC=2; run; eq "exit" "$RC" 1
+has "alert" "tar failed" "$R/notify.log"
+eq "nothing uploaded" "$(ls "$R/remote")" ""
+eq "no partial archive" "$(ls "$(LOCAL_DIR)" 2>/dev/null)" ""
+unset TAR_RC
+
+setup restore_removes_stale_wal
+run; export RUNNING=false
+mkdir -p "$R/rw"; echo junk >"$R/rw/tiering.db-wal"; echo junk >"$R/rw/tiering.db-shm"
+run --restore "$R/rw"; eq "exit" "$RC" 0
+[ ! -e "$R/rw/tiering.db-wal" ] && [ ! -e "$R/rw/tiering.db-shm" ] && ok || bad "stale -wal/-shm left beside the restored database"
+eq "rows" "$(python3 -c "import sqlite3;print(','.join(r[0] for r in sqlite3.connect('$R/rw/tiering.db').execute('select id from files order by id')))")" "a1,b2,c3"
+
+setup restore_keeps_existing_files
+run; export RUNNING=false
+mkdir -p "$R/rk/nzb"; echo "newer" >"$R/rk/nzb/a1.nzb"
+run --restore "$R/rk"; eq "exit" "$RC" 0
+eq "existing nzb kept" "$(cat "$R/rk/nzb/a1.nzb")" "newer"
+eq "manifest restored" "$(cat "$R/rk/manifests/a1.json")" '{"id":"a1"}'
+
+setup restore_unpack_failure_removes_download
+run; export RUNNING=false
+mktar; export TAR_X_RC=2
+run --restore "$R/ru"; eq "exit" "$RC" 1
+has "logged" "unpack failed" "$(LOGF)"
+eq "download removed" "$(ls "$(LOCAL_DIR)" | grep -c '^restore-')" 0
+unset TAR_X_RC
 
 echo "passed $PASS, failed $FAIL"
 [ "$FAIL" -eq 0 ]

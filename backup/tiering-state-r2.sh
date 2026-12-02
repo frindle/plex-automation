@@ -11,11 +11,20 @@
 # copy), tarred with nzb/, manifests/ and events/, then uploaded to the SAME rclone crypt
 # remote as plex-db-r2.sh, under its own prefix (default r2crypt:tiering-state).
 #
+# Also archived when present: only-paths.txt (the promote allowlist the compose file points at)
+# and newznab_state.json (the indexer budgets).
+#
 # Only the state folder is read, from its host path. Never the tierfs mount and never a
 # stub or library file: reading those through tierfs would pull bytes from Usenet, and a
 # stub archived as if it were the media would be a silent loss. tar stays on one
 # filesystem and does not follow symlinks; the script refuses a state folder that is on a
-# FUSE mount.
+# FUSE mount. That includes Unraid's /mnt/user (shfs): use the /mnt/cache or /mnt/diskN path.
+#
+# Retention: newest KEEP_REMOTE copies plus one per week for KEEP_WEEKLY older weeks. The
+# offloaded-row and manifest counts are logged each run; when either falls below half of the
+# last good run's, the run still uploads but never prunes and raises an alert (a state
+# folder recreated empty must not push every good copy out). Clear it by deleting
+# $LOCAL/counts.last once the drop is understood.
 #
 #   tiering-state-r2.sh [--dry-run]              snapshot, archive, upload, prune
 #   tiering-state-r2.sh --restore DEST [NAME]    download (newest, or NAME), verify, unpack into DEST
@@ -30,11 +39,13 @@ CONTAINER="${CONTAINER:-tiering}"
 STATE_MOUNT="${STATE_MOUNT:-/state}"               # the state folder inside the container
 DB_NAME="${DB_NAME:-tiering.db}"
 DIRS="${DIRS:-nzb manifests events}"               # folders archived whole (must exist)
+FILES="${FILES:-only-paths.txt newznab_state.json}" # single files archived when present
 LOCAL="${LOCAL:-$ROOT/mnt/user/appdata/homelab-scripts/tiering-state}"
 RCLONE_CONFIG_DIR="${RCLONE_CONFIG_DIR:-$ROOT/mnt/user/appdata/rclone}"
 RCLONE_IMAGE="${RCLONE_IMAGE:-rclone/rclone}"
 REMOTE="${REMOTE:-r2crypt:tiering-state}"          # must be a crypt remote (checked)
-KEEP_REMOTE="${KEEP_REMOTE:-14}"
+KEEP_REMOTE="${KEEP_REMOTE:-14}"                   # newest nightly copies
+KEEP_WEEKLY="${KEEP_WEEKLY:-8}"                    # plus the newest copy of each of this many older weeks
 KEEP_LOCAL="${KEEP_LOCAL:-2}"
 STEP_TIMEOUT="${STEP_TIMEOUT:-1800}"
 LOG="${LOG:-$ROOT/mnt/user/appdata/homelab-scripts/tiering-state-r2.log}"
@@ -76,6 +87,29 @@ quick_check() { # DB (container path)
 c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True)
 print("\n".join(r[0] for r in c.execute("PRAGMA quick_check")))' "$1" 2>&1
 }
+count_offloaded() { # DB (container path)
+  timeout "$STEP_TIMEOUT" "$DOCKER" exec "$CONTAINER" python3 -c \
+    'import sqlite3,sys
+c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True)
+print(c.execute("SELECT count(*) FROM files WHERE state=?",("offloaded",)).fetchone()[0])' "$1"
+}
+dropped() { # OFFLOADED MANIFESTS: true when either is under half of counts.last
+  local po pm
+  read -r po pm <"$LOCAL/counts.last" 2>/dev/null || return 1
+  [ $(( $1 * 2 )) -lt "${po:-0}" ] || [ $(( $2 * 2 )) -lt "${pm:-0}" ]
+}
+prune_list() { # sorted listing on stdin-as-arg: names to delete = not newest KEEP_REMOTE, not weekly keepers
+  local listing="$1" old o wk last="" keep=""
+  old=$(head -n -"$KEEP_REMOTE" <<<"$listing")
+  # newest first: the first copy seen of each week is that week's keeper, up to KEEP_WEEKLY weeks
+  for o in $(sort -r <<<"$old"); do
+    wk=$(date -d "$(echo "$o" | sed -E 's/^tiering-state_([0-9]{4})([0-9]{2})([0-9]{2}).*/\1-\2-\3/')" +%G%V 2>/dev/null) || continue
+    [ "$wk" = "$last" ] && continue
+    last="$wk"
+    [ "$(wc -w <<<"$keep")" -lt "$KEEP_WEEKLY" ] && keep="$keep $o"
+  done
+  for o in $old; do grep -qw -- "$o" <<<"$keep" || echo "$o"; done
+}
 require_crypt() {
   local rname="${REMOTE%%:*}" rtype
   rtype=$(rc listremotes --long 2>/dev/null | awk -v n="$rname:" '$1==n {print $2}')
@@ -96,7 +130,11 @@ backup() {
   [ -n "$src" ] && [ -d "$src" ] || fail "no host folder for $STATE_MOUNT in $CONTAINER"
   [ -f "$src/$DB_NAME" ] || fail "$DB_NAME not found in the state folder"
   case "$(stat -f -c %T "$src" 2>/dev/null)" in
-    *fuse*) fail "state folder is on a FUSE mount; refusing to read through tierfs" ;;
+    *fuse*)
+      case "$src" in
+        "$ROOT"/mnt/user/*) fail "state folder is on /mnt/user (shfs, a FUSE mount): use its /mnt/cache or /mnt/diskN path" ;;
+        *) fail "state folder is on a FUSE mount; refusing to read it (it could be tierfs, which pulls from Usenet)" ;;
+      esac ;;
   esac
   local d
   for d in $DIRS; do [ -d "$src/$d" ] || fail "state folder has no $d/"; done
@@ -112,13 +150,19 @@ backup() {
   out=$(quick_check "$cstage/$DB_NAME")
   [ "$out" = "ok" ] || fail "snapshot of $DB_NAME failed quick_check: $(echo "$out" | head -c 200)"
   log "snapshot $DB_NAME $(du -h "$STAGE/$DB_NAME" | cut -f1)"
+  local n_off n_man
+  n_off=$(count_offloaded "$cstage/$DB_NAME") || fail "cannot count offloaded rows in the snapshot"
+  n_man=$(find "$src/manifests" -maxdepth 1 -name '*.json' | wc -l)
+  log "offloaded rows: $n_off, manifests: $n_man"
 
   mkdir -p "$LOCAL" && chmod 700 "$LOCAL" || fail "cannot create $LOCAL"
   local f="tiering-state_${STAMP}.tar.gz" trc=0
-  # Snapshot first, then the folders: a manifest newer than the snapshot is harmless
-  # (tierfs ignores ids the database does not know), one older would not be.
+  # Snapshot first, then the folders: a manifest or NZB newer than the snapshot is a harmless
+  # extra file, but a row newer than its manifest would point at nothing.
+  local extra="" x
+  for x in $FILES; do [ -f "$src/$x" ] && extra="$extra $x"; done
   ( umask 077; tar --one-file-system -C "$STAGE" -czf "$LOCAL/$f.part" "$DB_NAME" \
-      -C "$src" $DIRS ) || trc=$?
+      -C "$src" $DIRS $extra ) || trc=$?
   # tar exits 1 when a file changed while it was read (the runner is live): the archive
   # is still good, and the listing check below catches a truncated one.
   [ "$trc" -le 1 ] || { rm -f "$LOCAL/$f.part"; fail "tar failed (exit $trc)"; }
@@ -145,8 +189,15 @@ backup() {
   if ! grep -qx "$f" <<<"$listing"; then
     log "prune skipped: $f not in the remote listing"
   else
-    old=$(head -n -"$KEEP_REMOTE" <<<"$listing")
-    for o in $old; do log "prune $o"; rc deletefile "$REMOTE/$o" || log "prune of $o failed"; done
+    if dropped "$n_off" "$n_man"; then
+      log "prune skipped: counts dropped (offloaded $n_off, manifests $n_man; last good $(cat "$LOCAL/counts.last"))"
+      notify "Tiering state backup: counts dropped" \
+        "offloaded rows $n_off / manifests $n_man fell below half of the last good run; nothing pruned. Check the state folder, then delete counts.last" alert
+    else
+      echo "$n_off $n_man" >"$LOCAL/counts.last"
+      old=$(prune_list "$listing")
+      for o in $old; do log "prune $o"; rc deletefile "$REMOTE/$o" || log "prune of $o failed"; done
+    fi
   fi
   log "=== ok"
 }
@@ -156,7 +207,7 @@ restore() {
   log "=== restore into $RESTORE_DEST"
   [ "$("$DOCKER" inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = "true" ] \
     && { log "container $CONTAINER is running: stop it first (docker stop $CONTAINER)"; exit 1; }
-  [ -e "$RESTORE_DEST/$DB_NAME" ] && { log "$RESTORE_DEST/$DB_NAME exists: move it away first"; exit 1; }
+  [ -e "$RESTORE_DEST/$DB_NAME" ] && { log "$RESTORE_DEST/$DB_NAME exists: move it away (and keep it) first"; exit 1; }
   require_crypt
   local name="$RESTORE_NAME" listing
   if [ -z "$name" ]; then
@@ -169,7 +220,8 @@ restore() {
   RC_RW=1 rc copyto "$REMOTE/$name" "/data/restore-$name" --s3-no-check-bucket || { log "download of $name failed"; exit 1; }
   local a="$LOCAL/restore-$name"
   gzip -t "$a" || { log "downloaded archive is corrupt"; rm -f "$a"; exit 1; }
-  tar -xzf "$a" -C "$RESTORE_DEST" || { log "unpack failed"; exit 1; }
+  # --skip-old-files: never overwrite an nzb/ or manifest already in DEST
+  tar -xzf "$a" --skip-old-files -C "$RESTORE_DEST" || { log "unpack failed"; rm -f "$a"; exit 1; }
   rm -f "$a" "$RESTORE_DEST/$DB_NAME-wal" "$RESTORE_DEST/$DB_NAME-shm"
   [ -s "$RESTORE_DEST/$DB_NAME" ] || { log "restored $DB_NAME missing"; exit 1; }
   log "restored $name into $RESTORE_DEST. Check ownership (chown --reference), then start $CONTAINER."
