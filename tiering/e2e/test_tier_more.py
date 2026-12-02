@@ -97,16 +97,16 @@ def _share_download(stack, f, monkeypatch):
     import media_share as ms
     monkeypatch.setenv("TIERFS_MOUNT", stack.mount)
     monkeypatch.delenv("SHARE_OFFLOAD_ROOTS", raising=False)
-    monkeypatch.setitem(ms.LIBRARIES, "e2e", os.path.join(stack.disks[0], "Media"))
+    monkeypatch.setitem(ms.LIBRARIES, "movies", os.path.join(stack.disks[0], "Media"))
     monkeypatch.setattr(ms, "_require_auth", lambda: ("admin", None))
     monkeypatch.setattr(ms, "_is_admin", lambda e: True)
     app = flask.Flask("e2e-share")
     app.register_blueprint(ms.share_bp)
     c = app.test_client()
-    r = c.get("/share/download/e2e", query_string={"path": f["rel"]})
+    r = c.get("/share/download/movies", query_string={"path": f["rel"]})
     assert r.status_code == 200, r.data[:200]
     got = hashlib.sha256(r.data).hexdigest()
-    r2 = c.get("/share/download/e2e", query_string={"path": f["rel"]},
+    r2 = c.get("/share/download/movies", query_string={"path": f["rel"]},
                headers={"Range": f"bytes={f['size'] - 1000}-"})
     assert r2.status_code == 206 and len(r2.data) == 1000
     return got
