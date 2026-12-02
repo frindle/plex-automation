@@ -91,11 +91,11 @@ def test_a_lock_held_for_hours_alerts_once_not_forever_silent(w):
 
 
 def _fake_opener(sent):
-    class O:
+    class Opener:
         def open(self, req, timeout=None):
             sent.append((req.full_url, json.loads(req.data), dict(req.header_items())))
             return _Res()
-    return O()
+    return Opener()
 
 
 def _join_alert_threads():
