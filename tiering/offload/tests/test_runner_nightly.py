@@ -153,6 +153,9 @@ def test_l_check_is_strict(tmp_path, monkeypatch):
 def test_nightly_check_finds_a_gone_article_and_the_arr_is_asked(tmp_path, monkeypatch):
     r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
     try:
+        # no restore path to be found: the arr is the only way back (with one, nothing is deleted: next test)
+        monkeypatch.setattr(weekly, "score_restore", lambda *a, **k: {
+            "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
         mid = ids_for("Alpha")[3]
         r.e.prim.ids.discard(mid)
         r.e.sec.ids.discard(mid)
@@ -163,6 +166,22 @@ def test_nightly_check_finds_a_gone_article_and_the_arr_is_asked(tmp_path, monke
         assert row["state"] == "failed" and row["restore_note"].startswith("lost: re-download requested")
         kinds = [e["kind"] for e in st.events(r.db, rid)]
         assert "redownload_requested" in kinds
+    finally:
+        arr.close()
+        r.close()
+
+
+def test_gone_article_with_a_verified_restore_path_deletes_nothing(tmp_path, monkeypatch):
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
+    try:
+        mid = ids_for("Alpha")[3]
+        r.e.prim.ids.discard(mid)
+        r.e.sec.ids.discard(mid)
+        r.run()
+        row = st.get(r.db, rid)
+        assert row["nzb_path2"] and (row["restore_score"] or 0) > 0, "the weekly check found a restore path"
+        assert arr.deleted == [] and arr.commands == []
+        assert row["state"] == "offloaded"
     finally:
         arr.close()
         r.close()

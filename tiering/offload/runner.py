@@ -395,6 +395,9 @@ class Deps:
     # grab(db, id) -> context manager held while a switch, substitute or restore works on the
     # row (ops.grab_lock): no marker is written meanwhile, in this process or another.
     grab: Callable | None = None
+    # id_lock(db, id) -> context manager yielding True when the row's per-id flock (ops._id_lock, the
+    # one promote and restore hold) is taken: the re-download deletes nothing while it is held elsewhere.
+    id_lock: Callable | None = None
 
 
 def _http_gate(cfg: Config):
@@ -594,10 +597,13 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     def grab(db, id):
         return ops.grab_lock(db, id)
 
+    def id_lock(db, id):
+        return ops._id_lock(db, id)
+
     return Deps(st, promote, demote, qualify, _http_gate(cfg), register, weekly,
                 open_holders=open_holders, arrs=arrs, altmount_ok=altmount_ok,
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
-                hash_resume=hash_resume, fill_marker=fill_marker, grab=grab)
+                hash_resume=hash_resume, fill_marker=fill_marker, grab=grab, id_lock=id_lock)
 
 
 # --------------------------------------------------------------------------
@@ -1071,7 +1077,8 @@ class Runner:
             busy=lambda id: id in self.promote_running or id in self.demote_running,
             healthy=ok, alert=self._alert, kv_get=self._kv_get, kv_set=self._kv_set,
             enabled=self.cfg.auto_redownload, max_per_night=self.cfg.redownload_max,
-            clock=self.clock, detach_l=self._detach_l)
+            clock=self.clock, detach_l=self._detach_l,
+            id_lock=getattr(self.deps, "id_lock", None) if self.cfg.apply else None)
         return self._redl
 
     def _on_lost(self, db, lost, info):

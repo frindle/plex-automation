@@ -493,3 +493,129 @@ def test_reset_also_clears_the_back_off():
     w.kv["redownload_backoff"] = {"a": {"n": 3, "next": NOW + 99}}
     w.rd.reset(None)
     assert w.kv["redownload_backoff"] == {}
+
+
+# ---- guards before the delete (a lost row must always keep a way back)
+
+
+def test_no_release_in_the_arr_means_no_delete(radarr):
+    radarr.releases = []
+    w = W(arrs_for(radarr))
+    w.process(LOST_A)
+    assert radarr.deleted == [] and radarr.commands == []
+    assert w.state.rows["a"]["state"] == "offloaded"
+    assert "a" in w.rd.pending(None), "kept: tried again after the back-off"
+    assert ("redownload_failed", "a") in w.alerts
+    radarr.releases = [{"guid": "g"}]
+    w.process([], now=NOW + 700)
+    assert radarr.deleted == ["/api/v3/moviefile/10"], "acted on once a release exists"
+
+
+def test_release_lookup_error_means_no_delete(radarr):
+    w = W(arrs_for(radarr))
+    orig = rd.Arrs.releases
+
+    def boom(self, item):
+        raise rd.ArrError("arr unreachable")
+    rd.Arrs.releases = boom
+    try:
+        w.process(LOST_A)
+    finally:
+        rd.Arrs.releases = orig
+    assert radarr.deleted == [] and w.state.rows["a"]["state"] == "offloaded"
+    assert "redownload_error" in w.kinds()
+
+
+def test_episode_needs_a_release_for_every_episode():
+    eps = [{"id": 7, "monitored": True, "hasFile": True, "seasonNumber": 1, "episodeNumber": 1,
+            "episodeFile": {"id": 70, "path": LIB}},
+           {"id": 8, "monitored": True, "hasFile": True, "seasonNumber": 1, "episodeNumber": 2,
+            "episodeFile": {"id": 70, "path": LIB}}]
+    s = FakeArr(series=[{"id": 1, "title": "Show", "path": "/share/Movies/Film (2020)"}], episodes={1: eps})
+    try:
+        arrs = arrs_for(s, sonarr=True)
+        item = arrs.find(LIB)
+        assert arrs.releases(item) == 1
+        s.releases = []
+        assert arrs.releases(item) == 0
+    finally:
+        s.close()
+
+
+def test_verified_restore_path_means_no_delete(radarr):
+    w = W(arrs_for(radarr))
+    w.state.rows["a"].update(nzb_path2="/nzb/restore.nzb", restore_score=0.9)
+    w.process(LOST_A)
+    assert radarr.deleted == [] and radarr.commands == []
+    assert w.state.rows["a"]["state"] == "offloaded"
+    assert ("redownload_failed", "a") in w.alerts
+    w.state.rows["a"]["restore_score"] = 0  # the restore path went bad: the re-download is the way back
+    w.process([], now=NOW + DAY)
+    assert radarr.deleted == ["/api/v3/moviefile/10"]
+
+
+def test_pending_row_marked_after_the_nightly_pass_rechecks_the_guards(radarr):
+    w = W(arrs_for(radarr))
+    w.process([])  # a clean night: redownload_guard_day = today
+    w.healthy = False
+    w.rd.mark_lost(None, "a", "a", "remote unreadable")
+    w.rd.retry_pending(None, NOW + 3600)
+    assert radarr.deleted == [] and "a" in w.rd.pending(None)
+    w.healthy = True
+    w.rd.retry_pending(None, NOW + 7200)
+    assert radarr.deleted == ["/api/v3/moviefile/10"]
+
+
+def test_failed_arr_delete_leaves_the_row_offloaded(radarr):
+    radarr.delete_fails_if = lambda: True
+    w = W(arrs_for(radarr))
+    w.process(LOST_A)
+    assert "redownload_error" in w.kinds()
+    assert w.state.rows["a"]["state"] == "offloaded"
+    assert "a" not in w.kv.get("redownloads", {}), "no request exists for a delete that did not happen"
+
+
+def test_crash_after_the_delete_still_ends_in_a_search(radarr):
+    w = W(arrs_for(radarr))
+    real = w.state.log_event
+
+    def crash(db, id, kind, detail=None):
+        if kind == "redownload_requested":
+            raise RuntimeError("disk full")
+        return real(db, id, kind, detail)
+    w.state.log_event = crash
+    with pytest.raises(RuntimeError):
+        w.process(LOST_A)
+    assert radarr.deleted == ["/api/v3/moviefile/10"]
+    assert "a" in w.kv["redownloads"], "the request was written before the delete"
+    w.state.log_event = real
+    w.l_ok_ids.discard("a")  # the arr removed L with the file record
+    w.rd.run_pending(None, NOW + 60)
+    assert radarr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
+    assert w.state.rows["a"]["restore_note"] == rd.NOTE_REQUESTED
+    assert "a" not in w.rd.pending(None)
+
+
+def test_unconfirmed_request_is_not_taken_for_done_by_track(radarr):
+    w = W(arrs_for(radarr))
+    w.kv["redownloads"] = {"a": {"kind": "radarr", "client": 0, "ids": [1], "title": "t",
+                                 "deleted": False, "searches": 0, "last_search": None}}
+    w.rd.track(None, NOW)
+    assert w.kv["redownloads"]["a"]["deleted"] is False and "redownload_done" not in w.kinds()
+
+
+def test_id_lock_held_elsewhere_means_no_delete(radarr):
+    import contextlib
+
+    held = {"v": False}
+
+    @contextlib.contextmanager
+    def lock(db, id):
+        yield not held["v"]
+    w = W(arrs_for(radarr), id_lock=lock)
+    held["v"] = True  # a promote holds the row
+    w.process(LOST_A)
+    assert radarr.deleted == [] and w.state.rows["a"]["state"] == "offloaded"
+    held["v"] = False
+    w.process([], now=NOW + 60)
+    assert radarr.deleted == ["/api/v3/moviefile/10"]
