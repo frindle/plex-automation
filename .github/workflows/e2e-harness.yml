@@ -1,0 +1,21 @@
+name: e2e-harness
+
+on:
+  push:
+    branches: [main]
+    paths: ["tests/e2e/**", ".github/workflows/e2e-harness.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["tests/e2e/**", ".github/workflows/e2e-harness.yml"]
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: pip install ruff
+      - run: ruff check tests/e2e/parity.py tests/e2e/test_parity.py
+      - run: python -m unittest discover -s tests/e2e -p "test_*.py" -v
