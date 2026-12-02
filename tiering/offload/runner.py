@@ -66,9 +66,10 @@ GONE_LOOKUP_EVERY = 3600.0  # a row whose L is missing is looked up in the arrs 
 GONE_LOOKUPS_PER_PASS = 10  # arr lookups for missing L per pass: a few calls each, never a sweep
 GONE_MASS = 25  # this many rows past the grace at once look like an unmounted disk, not deletions: act on none
 # ops events, alerted once per id
-ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed")
+ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
+                "promote_disk_full", "promote_write_error", "promote_stub_unrepairable")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
-                                      "substitute_hash_gave_up")  # alerted once per id, ever
+                             "substitute_hash_gave_up")  # alerted once per id, ever
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
 REGISTER_KEYS = ("listed", "missing_local", "ambiguous", "errors")  # required in the result
@@ -1529,10 +1530,8 @@ class Runner:
             except OSError as e:
                 log.error("orphan %s: cannot remove %s: %s", id, os.path.basename(m),
                           type(e).__name__)
-        after = {"restore_note": "orphan cleaned"}
-        if row.get("restore_note") == RESTORED_NOTE:
-            after["lib_path"] = None  # the path belongs to the restored file now: register may take it
-        self.state.update_if(db, id, "failed", **after)
+        # the path belongs to the file at L now (restored, or an arr's upgrade): register may take it
+        self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None)
         self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": ls.st_size})
         log.warning("orphan %s: stub and manifest removed (%d bytes)", id, ls.st_size)
         return ls.st_size
