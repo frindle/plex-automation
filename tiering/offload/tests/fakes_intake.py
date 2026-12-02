@@ -268,7 +268,10 @@ class _NzHandler(_Quiet):
             items.append(
                 f"<item><title>{escape(rel['title'])}</title><guid>{gid}</guid>"
                 f'<enclosure url="{o.url}/get/{gid}?apikey={o.key}" length="{len(rel["nzb"])}"/>'
-                f'<newznab:attr name="size" value="{rel.get("size", 0)}"/></item>')
+                f'<newznab:attr name="size" value="{rel.get("size", 0)}"/>'
+                + "".join(f'<newznab:attr name="{k}" value="{escape(str(v))}"/>'
+                          for k, v in (rel.get("attrs") or {}).items())
+                + "</item>")
         body = ('<?xml version="1.0"?><rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">'
                 f"<channel>{o.extra_items}{''.join(items)}</channel></rss>").encode()
         self.send_response(200)
@@ -281,7 +284,7 @@ class _NzHandler(_Quiet):
 class FakeNewznab(_Server):
     def __init__(self, releases=None, key="nzkey"):
         self.key = key
-        self.releases = dict(releases or {})  # guid -> {title, nzb, size?}
+        self.releases = dict(releases or {})  # guid -> {title, nzb, size?, attrs?}
         self.queries, self.gets = [], []
         self.agents = []  # User-Agent of every request, in order
         self.fail = False

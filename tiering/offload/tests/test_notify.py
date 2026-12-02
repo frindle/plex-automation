@@ -11,6 +11,13 @@ sys.path.insert(0, os.path.join(HERE, "..", ".."))
 
 from offload import notify, plex_watch, register  # noqa: E402
 
+@pytest.fixture(autouse=True)
+def _tierfs_up(monkeypatch):
+    """The scan guard asks tierfs's /healthz; these tests have no tierfs."""
+    monkeypatch.setattr(notify, "tierfs_healthy", lambda env=None: True)
+
+
+_REAL_HEALTHY = notify.tierfs_healthy
 KEY = "k-secret-123"
 TOKEN = "t-secret-456"
 
@@ -190,3 +197,73 @@ def test_plex_scan_path_needs_settings(monkeypatch):
     monkeypatch.delenv("PLEX_TOKEN", raising=False)
     with pytest.raises(plex_watch.PlexError):
         plex_watch.scan_path("/data/x")
+
+
+# ---- the tierfs health guard: never a Plex scan while tierfs is down
+
+def _scan_log():
+    calls = []
+    return calls, lambda folder: (calls.append(folder), "Movies")[1]
+
+
+@pytest.fixture
+def clean_pending():
+    notify._pending.clear()
+    yield
+    notify._pending.clear()
+
+
+def test_healthy_tierfs_scans(clean_pending):
+    calls, scan = _scan_log()
+    n = notify.notify_from_env({}, radarrs=[], sonarrs=[], plex_scan=scan, healthy=lambda e: True)
+    out = n(MOVIE_ROW, "/data/movies/Movie (2020)/File.mkv")
+    assert out["plex"] == "scanned folder" and calls == ["/data/movies/Movie (2020)"]
+
+
+def test_unhealthy_tierfs_skips_the_scan_and_defers_it(clean_pending):
+    calls, scan = _scan_log()
+    sleeps = []
+    n = notify.notify_from_env({"TIERING_NOTIFY_HEALTH_WAIT_S": "6"}, radarrs=[], sonarrs=[],
+                               plex_scan=scan, healthy=lambda e: False, sleep=sleeps.append)
+    out = n(MOVIE_ROW, "/data/movies/Movie (2020)/File.mkv")
+    assert calls == []
+    assert out["plex"].startswith("deferred")
+    assert sleeps == [notify.HEALTH_POLL_S] * 2  # waited, bounded by the wait setting
+    assert list(notify._pending) == ["/data/movies/Movie (2020)"]
+
+
+def test_tierfs_that_comes_back_inside_the_wait_scans(clean_pending):
+    calls, scan = _scan_log()
+    answers = iter([False, False, True])
+    n = notify.notify_from_env({}, radarrs=[], sonarrs=[], plex_scan=scan,
+                               healthy=lambda e: next(answers), sleep=lambda s: None)
+    assert n(MOVIE_ROW, "/m/A/F.mkv")["plex"] == "scanned folder"
+    assert calls == ["/m/A"] and notify._pending == {}
+
+
+def test_retry_pending_waits_for_health_then_scans_once(clean_pending):
+    calls, scan = _scan_log()
+    notify._pending["/m/A"] = 1000.0
+    assert notify.retry_pending_scans({}, plex_scan=scan, healthy=lambda e: False, now=1100.0) == {}
+    assert calls == [] and "/m/A" in notify._pending
+    out = notify.retry_pending_scans({}, plex_scan=scan, healthy=lambda e: True, now=1200.0)
+    assert out == {"/m/A": "scanned folder"} and calls == ["/m/A"] and notify._pending == {}
+    assert notify.retry_pending_scans({}, plex_scan=scan, healthy=lambda e: True) == {}
+
+
+def test_retry_pending_keeps_a_failed_scan_and_drops_a_day_old_one(clean_pending):
+    def boom(folder):
+        raise plex_watch.PlexError("down")
+    notify._pending["/m/A"] = 0.0
+    out = notify.retry_pending_scans({}, plex_scan=boom, healthy=lambda e: True, now=10.0)
+    assert out["/m/A"].startswith("failed") and "/m/A" in notify._pending
+    out = notify.retry_pending_scans({}, plex_scan=lambda f: 1, healthy=lambda e: False,
+                                     now=notify.PENDING_MAX_AGE + 1)
+    assert out["/m/A"].startswith("dropped") and notify._pending == {}
+
+
+def test_tierfs_healthy_reads_the_healthz_of_tierfs_http(monkeypatch):
+    seen = []
+    monkeypatch.setattr(notify.supervise, "healthy", lambda url: (seen.append(url), True)[1])
+    assert _REAL_HEALTHY({"TIERFS_HTTP": "127.0.0.1:9200"}) is True
+    assert seen == ["http://127.0.0.1:9200/healthz"]

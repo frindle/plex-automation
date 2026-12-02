@@ -241,6 +241,13 @@ def _safe_name(name: str) -> str:
     return n[:150]
 
 
+def _refused_key(data: dict) -> None:
+    """AltMount answers a wrong API key with a 200 and ``status: false``: that is its
+    set-up, not the NZB's fault, so it is an auth error, never a failed import."""
+    if "api key" in str(data.get("error") or "").lower():
+        raise AltMountAuthError("altmount auth refused (api key)")
+
+
 class ImportClient:
     """Import an NZB through AltMount and wait for the WebDAV path."""
 
@@ -323,6 +330,7 @@ class ImportClient:
             {"Content-Type": f"multipart/form-data; boundary={boundary}"}, b"".join(parts))
         data = self._json(resp, conn)
         if not data.get("status"):
+            _refused_key(data)
             raise ImportFailed("altmount refused the nzb")
         if job_id not in (data.get("nzo_ids") or []):
             raise ImportFailed("altmount did not echo the job id")
@@ -338,6 +346,8 @@ class ImportClient:
             "POST", f"/sabnzbd/api?{q}",
             {"Content-Type": "application/x-www-form-urlencoded"}, body)
         data = self._json(resp, conn)
+        if data.get("status") is False:
+            _refused_key(data)
         for s in (data.get("history") or {}).get("slots") or []:
             if s.get("nzo_id") == job_id:
                 return s
