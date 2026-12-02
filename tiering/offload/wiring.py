@@ -15,6 +15,8 @@ Environment (all read by the client constructors, none logged):
   TIERING_NEWZNAB_STATE                 indexer budgets, kept across restarts
                                         (default: "newznab_state.json" next to TIERING_DB)
   TIERING_WEEKLY_REPORT                 weekly report (default: "weekly_report.md" next to TIERING_DB)
+  TIERING_MAX_BG_READS                  whole-file remote reads per rolling 20 h (default 25), counted in
+                                        TIERING_DB; background reads wait when it is spent (see bgreads.py)
   ESCALATION_QUEUE_URL, ESCALATION_QUEUE_TOKEN, ESCALATION_REPO
                                         optional, all three or none: an indexer answer the client
                                         cannot read is reported to the queue as a count and the
@@ -77,6 +79,15 @@ class Clients:
             log.warning("TIERING_SINGLE_PROVIDER: no secondary NNTP provider; every STAT runs on the primary alone")
 
 
+def read_counter(e):
+    """The rolling counter of whole-file remote reads (bgreads), in the state DB; None
+    without TIERING_DB. The limit is TIERING_MAX_BG_READS."""
+    if not e.get("TIERING_DB"):
+        return None
+    bg = _mod("bgreads")
+    return bg.ReadCounter(e["TIERING_DB"], bg.max_from_env(e))
+
+
 def clients(env=None) -> Clients:
     e = os.environ if env is None else env
     key = tuple(sorted(e.items()))
@@ -104,7 +115,7 @@ def qualify_from_env(env=None):
         c = clients(e)
         return qualify.qualify(row, reader=c.reader, importer=c.importer, indexers=c.indexers,
                                stat_primary=c.stat_primary, stat_secondary=c.stat_secondary,
-                               archive_dir=c.archive)
+                               archive_dir=c.archive, reads=read_counter(e))
     return run
 
 
@@ -118,7 +129,7 @@ def weekly_from_env(env=None):
         c = clients(e)
         return weekly.run_weekly(db, stat_primary=c.stat_primary, stat_secondary=c.stat_secondary,
                                  indexers=c.indexers, report_path=c.report, reader=c.reader,
-                                 **kw)
+                                 reads=read_counter(e), **kw)
     return run
 
 
@@ -156,5 +167,6 @@ def substitute_deps(cfg, env=None, short_lived=False):
         notify=notify.notify_from_env(), manifest_dir=cfg.manifests,
         tierfs_mount=cfg.tierfs_mount, path_map=cfg.path_map,
         fit=qualify.Fit, probe=probe.probe_bytes, spawn=sub.no_spawn if short_lived else None,
+        reads=read_counter(e),
         runtime_tol_s=float(e.get("SUBSTITUTE_RUNTIME_TOL_S") or sub.RUNTIME_TOL_S),
         runtime_tol_frac=float(e.get("SUBSTITUTE_RUNTIME_TOL_FRAC") or sub.RUNTIME_TOL_FRAC))

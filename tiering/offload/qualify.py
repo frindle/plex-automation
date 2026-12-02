@@ -752,14 +752,15 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
 
 
 def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_secondary,
-            archive_dir: str, clock=time.time) -> QualifyResult:
+            archive_dir: str, clock=time.time, reads=None) -> QualifyResult:
     """Run the five steps. Every call records an attempt for the row (so ``oldest_first``
-    rotates it), whichever way it ends."""
+    rotates it), whichever way it ends. ``reads`` (a ``bgreads.ReadCounter``): step 3's
+    whole-file read takes one from it first and is not started when it is empty."""
     noted: list = []
     try:
         return _qualify(row, noted, reader=reader, importer=importer, indexers=indexers,
                         stat_primary=stat_primary, stat_secondary=stat_secondary,
-                        archive_dir=archive_dir, clock=clock)
+                        archive_dir=archive_dir, clock=clock, reads=reads)
     finally:
         if not noted:
             fn = getattr(indexers, "note_attempt", None)
@@ -768,7 +769,7 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
 
 
 def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary,
-             stat_secondary, archive_dir: str, clock=time.time) -> QualifyResult:
+             stat_secondary, archive_dir: str, clock=time.time, reads=None) -> QualifyResult:
     fields: dict = {}
     steps: dict = {}
     name = release_name_of(row)
@@ -920,6 +921,8 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     lib_path = row.get("lib_path")
     if not lib_path:
         return fail("hash", "no_lib_path")
+    if reads is not None and not reads.take():  # the rolling cap on background whole-file reads
+        return fail("hash", "hash_unsure", kind="read_budget")
     try:
         local = sha256_file(str(lib_path))
     except OSError as e:

@@ -1,0 +1,90 @@
+"""One rolling counter of whole-file remote reads, kept in the state DB (kv `bg_reads`).
+
+Every whole-file read of the remote copy is entered with its time: qualify's step 3, the
+monthly sample, a substitute's hash build (background: `take()` first, no read when it
+answers False) and a promote or a restore (a viewer is waiting: `note()`, never refused).
+The limit, TIERING_MAX_BG_READS, is the most whole-file reads in the last WINDOW_S seconds
+after which a background read may no longer start; the viewer-driven ones count toward it
+too. A counter that cannot be read or written refuses a background read and never a
+viewer's.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+import time
+
+log = logging.getLogger(__name__)
+
+KEY = "bg_reads"
+WINDOW_S = 20 * 3600.0  # a night's demote window plus slack, so one night cannot spend twice
+DEFAULT_MAX = 25  # whole-file reads per window; a night's byte cap holds fewer files than this
+
+
+def max_from_env(env) -> int:
+    raw = (env.get("TIERING_MAX_BG_READS") or "").strip()
+    return max(0, int(raw)) if raw else DEFAULT_MAX
+
+
+class ReadCounter:
+    def __init__(self, db_path, limit: int = DEFAULT_MAX, window_s: float = WINDOW_S,
+                 clock=time.time):
+        self.path, self.limit, self.window_s, self.clock = str(db_path), limit, window_s, clock
+        self.mu = threading.Lock()
+
+    def _update(self, add: str | None, check_limit: bool) -> tuple[bool, int]:
+        """Prune, then (if `add`) enter a read unless `check_limit` and the window is full.
+        Returns (entered, reads in the window)."""
+        now = self.clock()
+        db = sqlite3.connect(self.path, timeout=30)
+        try:
+            with self.mu:
+                db.execute("BEGIN IMMEDIATE")
+                r = db.execute("SELECT value FROM kv WHERE key=?", (KEY,)).fetchone()
+                rows = [e for e in (json.loads(r[0]) if r else []) if now - float(e[0]) < self.window_s]
+                ok = add is not None and not (check_limit and len(rows) >= self.limit)
+                if ok:
+                    rows.append([now, add])
+                if ok or r:
+                    db.execute("INSERT INTO kv (key, value) VALUES (?, ?) "
+                               "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               (KEY, json.dumps(rows)))
+                db.commit()
+                return ok, len(rows)
+        finally:
+            db.close()
+
+    def take(self) -> bool:
+        """A background whole-file read is about to start: True and it is counted, or False
+        (the counter is empty, or cannot be used) and it must not start."""
+        try:
+            ok, n = self._update("bg", True)
+        except (sqlite3.Error, ValueError, TypeError, IndexError) as e:
+            log.error("whole-file read counter unusable (%s): background read refused", type(e).__name__)
+            return False
+        if not ok:
+            log.info("background whole-file read skipped: %d of %d used in the last %d h",
+                     n, self.limit, int(self.window_s // 3600))
+        return ok
+
+    def note(self) -> None:
+        """A viewer-driven whole-file read (promote, restore) starts: counted, never refused."""
+        try:
+            self._update("viewer", False)
+        except (sqlite3.Error, ValueError, TypeError, IndexError) as e:
+            log.warning("whole-file read counter unusable (%s)", type(e).__name__)
+
+    def used(self) -> int | None:
+        """Whole-file reads in the window, or None when the counter cannot be read."""
+        try:
+            return self._update(None, False)[1]
+        except (sqlite3.Error, ValueError, TypeError, IndexError):
+            return None
+
+    def available(self) -> bool:
+        """A peek: would `take()` succeed now (nothing is counted). A counter that cannot be
+        read is not "available"."""
+        n = self.used()
+        return n is not None and n < self.limit

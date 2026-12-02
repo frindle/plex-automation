@@ -35,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import hotset, paths, plex_watch
+from . import bgreads, hotset, paths, plex_watch
 
 log = logging.getLogger("tiering.runner")
 
@@ -226,6 +226,7 @@ class Config:
     only_paths: frozenset = frozenset()  # empty: no allowlist; else only these may be demoted
     only_unset: bool = False  # TIERING_ONLY_PATHS blank or missing: demotes refused (`all` lifts the limit)
     only_spec: str = ""  # "@file" form of TIERING_ONLY_PATHS: re-read at the start of each pass
+    max_bg_reads: int = bgreads.DEFAULT_MAX  # TIERING_MAX_BG_READS: whole-file remote reads per rolling 20 h
     orphan_grace_days: float = 7.0  # 0 turns the orphan stub cleanup off
     auto_restore: bool = False  # TIERING_AUTO_RESTORE: restore from the restore path when the exact copy is bad
     check_every_h: float = CHECK_EVERY_H
@@ -298,6 +299,7 @@ class Config:
             only_unset=not (e.get("TIERING_ONLY_PATHS") or "").strip(),
             only_spec=(e.get("TIERING_ONLY_PATHS") or "").strip()
             if (e.get("TIERING_ONLY_PATHS") or "").strip().startswith("@") else "",
+            max_bg_reads=bgreads.max_from_env(e),
             orphan_grace_days=max(0.0, float(
                 7.0 if e.get("TIERING_ORPHAN_GRACE_DAYS") in (None, "")
                 else e["TIERING_ORPHAN_GRACE_DAYS"])),
@@ -453,8 +455,11 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     from . import state as st
 
     reader = altmount.WebDavReader()
+    reads = bgreads.ReadCounter(cfg.db, cfg.max_bg_reads)
 
     def promote(db, row, apply, want=None, urgent=None, pause=None):
+        if apply:
+            reads.note()  # a whole-file read for a viewer: counted, never refused
         kw = {k: v for k, v in (("want", want), ("urgent", urgent), ("pause", pause))
               if v is not None and _takes(ops.promote, k)}
         return ops.promote(db, row["id"], reader, apply=apply, manifest_dir=cfg.manifests,
@@ -496,6 +501,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         # neither AltMount's API key nor the arr and Plex settings
         from . import notify as notify_mod
         importer = altmount.ImportClient(reader=reader)
+        if apply:
+            reads.note()  # the restore reads the whole file twice for its hash: counted, never refused
         return ops.restore_from_path(db, row["id"], importer, reader, apply=apply,
                                      path_map=cfg.path_map, keep_name=keep_name,
                                      notify=notify_mod.notify_from_env(),
@@ -618,6 +625,7 @@ class Runner:
     def __init__(self, cfg: Config, deps: Deps, clock=time.time, sleep=time.sleep):
         self.cfg, self.deps, self.clock, self.sleep = cfg, deps, clock, sleep
         self.state = deps.state
+        self.reads = bgreads.ReadCounter(cfg.db, cfg.max_bg_reads, clock=clock)
         self.stop = threading.Event()
         self.mu = threading.Lock()
         self.promote_todo: deque = deque()
@@ -954,7 +962,8 @@ class Runner:
             if summary.get("finished") is False:
                 log.warning("nightly check stopped at its time budget; %d rows go first tomorrow",
                             len(summary.get("unreached") or []))
-            log.info("nightly check done")
+            log.info("nightly check done; whole-file remote reads in the last %d h: %s of %d",
+                     int(bgreads.WINDOW_S // 3600), self.reads.used(), self.cfg.max_bg_reads)
         except Exception as e:
             self._alert("weekly_failed", "-", reason=f"{type(e).__name__}: {e}")
             self.weekly_retry_at = self.clock() + WEEKLY_RETRY  # demotes stay blocked meanwhile
@@ -1707,7 +1716,9 @@ class Runner:
                 try:
                     out = self.deps.hash_resume(self._open(), id)
                     if out is None:
-                        # another process is building it (a by-hand switch): look again later
+                        # another process is building it (a by-hand switch), or the whole-file
+                        # read counter is empty: look again later, not at every pass
+                        self.hash_retry_at[id] = self.clock() + UNSURE_RETRY
                         self.hash_resumed.discard(id)
                     elif out is True:
                         self.hash_fails.pop(id, None)
@@ -2313,6 +2324,7 @@ class Runner:
                        "demotes_planned": len(todo), "demote_blocked": block,
                        "plex_complete": complete, "night_bytes": (n or {}).get("bytes", 0),
                        "slot_timeouts": self.slot_timeouts,
+                       "whole_reads_20h": self.reads.used(),
                        "paths_skipped": len(self.skipped_paths)}
         if complete:
             self.last_ok = now
@@ -2633,6 +2645,10 @@ class Runner:
             g = self.deps.gate(disk)
             if g != "free":
                 log.info("demote %s skipped: glacier gate says %s", id, g)
+                return
+            used = self.reads.used()  # a peek: qualify takes its own count at its whole-file read
+            if used is not None and used >= cfg.max_bg_reads:
+                log.info("demote %s not tonight: whole-file read cap reached (%d in 20 h)", id, used)
                 return
             # qualify reads the file, so it gets the disk path; the DB row keeps the share path
             with self.mu:
