@@ -1596,11 +1596,13 @@ class Runner:
         out = res["outcome"]
         if out == "dry_run":
             self.dry_switched.add(id)
-        if out in ("no_player_control", "no_restore_path", "mapping_failed"):
+        if out in ("no_player_control", "no_restore_path", "mapping_failed", "unconfirmed"):
             self._once(f"auto_switch_{out}", id, why=why, reason=res["detail"][:200])
         elif out == "switched":
             took = {k: res[k] for k in ("took_s",) if k in res}
             self._alert("auto_switch", id, why=why, outcome=out, **took)
+            if res.get("unconfirmed"):
+                self._alert("auto_switch_unconfirmed", id, why=why, unconfirmed=res["unconfirmed"])
             if id in self.flagged:
                 self.flagged.discard(id)
                 self._kv_set(self._open(), "flagged", sorted(self.flagged))
