@@ -1100,10 +1100,11 @@ def prune_undo(db) -> int:
 
 
 def _plex_matches(saved: dict, cur: dict | None) -> bool:
-    """The item shows at least what the watch state taken before the swap had."""
+    """The item shows what the watch state taken before the swap had: watched when it was (the
+    API can only mark an item watched, once, not set a play count), and the resume point."""
     if not cur:
         return False
-    if int(cur.get("viewCount") or 0) < int(saved.get("viewCount") or 0):
+    if int(saved.get("viewCount") or 0) > 0 and int(cur.get("viewCount") or 0) < 1:
         return False
     return not saved.get("viewOffset") or abs(
         int(cur.get("viewOffset") or 0) - int(saved["viewOffset"])) <= PLEX_OFFSET_TOL_MS

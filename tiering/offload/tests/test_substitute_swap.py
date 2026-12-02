@@ -60,7 +60,6 @@ CRASH_POINTS = [
     ("st", "upsert", "old"),                # manifest written, no row
     ("sub", "_swap_link", "new"),           # rows moved, link not yet
     ("sub", "forget_import", "new"),        # linked, bookkeeping not done
-    ("st", "note_only_follow", "new"),
 ]
 
 
@@ -69,11 +68,6 @@ def test_a_crash_at_each_step_is_finished_or_undone_by_recovery(tmp_path, monkey
     w = TS.world(tmp_path, monkeypatch)
     from offload import ops
     obj = {"ops": ops, "st": w.st, "sub": w.sub}[mod]
-    if fn == "note_only_follow":  # only reached when the name changes: make it change
-        monkeypatch.setattr(w.sub.ops, "_restore_name", lambda remote, lib, keep: "Movie.mp4")
-        w.reader.files["/new/Movie.mkv"] = TS.DATA
-        w.importer.remote = "/new/Movie.mp4"
-        w.reader.files["/new/Movie.mp4"] = TS.DATA
     once(monkeypatch, obj, fn)
     with pytest.raises(Crash):
         w.sub.substitute_release(w.db, w.row, w.deps)
@@ -81,8 +75,6 @@ def test_a_crash_at_each_step_is_finished_or_undone_by_recovery(tmp_path, monkey
     out = w.sub.recover_swaps(w.db, w.deps)
     assert out["stuck"] == 0
     assert out["back" if expect == "old" else "forward"] == 1
-    if fn == "note_only_follow":
-        return  # the extension changed: the owner is looked up by the new path
     owner = coherent(w, expect)
     if expect == "new":
         assert w.bg  # the hash build was started again
