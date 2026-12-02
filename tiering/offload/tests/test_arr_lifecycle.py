@@ -32,7 +32,7 @@ class FakeArrs:
         return self.loc
 
     def import_waiting(self):
-        return set(self.waiting)
+        return list(self.waiting)
 
 
 def loc(*paths, has_file=True, queued=False):
@@ -239,7 +239,8 @@ def wire(w, arr, monkeypatch, healthy=True):
 
 
 def waiting_entry(state="importPending"):
-    return {"movieId": 1, "trackedDownloadState": state, "movie": {"imdbId": IMDB}}
+    return {"movieId": 1, "trackedDownloadState": state, "downloadId": "dl1",
+            "movie": {"imdbId": IMDB}}
 
 
 @pytest.mark.parametrize("bin_on", [True, False])
@@ -320,4 +321,259 @@ def test_a_row_without_a_waiting_import_keeps_its_l(w, arr, monkeypatch):
 
 def test_import_waiting_reads_radarr_and_sonarr_queues(arr):
     arr.queue = [waiting_entry(), waiting_entry("downloading")]
-    assert real_arrs(arr).import_waiting() == {("movie", IMDB)}
+    got = real_arrs(arr).import_waiting()
+    assert [(g["key"], g["item"], g["dl"], g["path"]) for g in got] == [
+        (("movie", IMDB), 1, "dl1", "/share/lib/old.mkv")]
+
+
+# ---------------------------------------------------------------- round 2: the review's repros
+
+
+def two_arrs(w, tmp_path_factory_dirs, monkeypatch):
+    pass
+
+
+@pytest.fixture
+def arr4k():
+    a = FakeArr(movies=[{"id": 7, "imdbId": IMDB, "title": "x", "hasFile": True,
+                         "movieFile": {"id": 70, "path": "/share/4k/film.mkv"}}])
+    yield a
+    a.close()
+
+
+def test_a_second_arr_instance_having_a_real_file_never_retires_the_row(w):
+    """R1: L is briefly missing, one instance lists the row's own path, another a real file."""
+    old, *_ = offloaded(w, "a1", "Film.720p.mkv")
+    other = str(w.tmp / "lib" / "Film.2160p.mkv")
+    open(other, "w").write("4k bytes")
+    os.unlink(old)
+    w.arrs.loc = loc(old, other)
+    w.runner._l_gone(db(w), w.state.get(None, "a1"), NIGHT, [10])
+    assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+
+
+def test_an_import_waiting_in_the_other_instance_does_not_detach_this_l(w, arr, arr4k, monkeypatch):
+    """R2: the 4K arr has the import; the HD arr's file is L. L stays, and nothing is dropped later."""
+    p = movie_row(w, "a1", "old.mkv")
+    arr.movies[0]["movieFile"]["path"] = p
+    arr4k.movies[0]["movieFile"]["path"] = str(w.tmp / "lib" / "film.4k.mkv")
+    arr4k.queue = [dict(waiting_entry(), movieId=7)]
+    w.arrs = RD.Arrs([ArrClient(arr.url, arr.key, allow_http=True),
+                      ArrClient(arr4k.url, arr4k.key, allow_http=True)], [])
+    w.runner.deps = dataclasses.replace(w.runner.deps, arrs=lambda: w.arrs)
+    monkeypatch.setattr(w.runner, "_tierfs_ok", lambda: True)
+    for _ in range(4):
+        w.run()
+        w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    assert os.path.islink(p) and "a1" not in (w.state.kv.get("arr_detached") or {})
+    assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+
+
+def test_a_detached_l_is_put_back_when_an_arr_rescan_cleared_the_file(w, arr, monkeypatch):
+    """R3: the arr lost its file record while L was away. 20 days on, the row is intact."""
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    arr.queue = [waiting_entry()]
+    w.run()
+    assert not os.path.lexists(p)
+    arr.queue = []
+    arr.movies[0].update(hasFile=False, movieFile=None)  # the rescan found nothing at L
+    w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    w.run()
+    assert os.path.islink(p)
+    for _ in range(20):
+        w.clock.t += DAY
+        w.run()
+    assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+
+
+def test_a_lingering_import_entry_detaches_l_only_once(w, arr, monkeypatch):
+    """R4: an importBlocked entry that never goes away: one detach, one put back, then an alert."""
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    arr.queue = [waiting_entry("importBlocked")]
+    away = 0
+    for _ in range(60):
+        w.run()
+        away += not os.path.lexists(p)
+        w.clock.t += R.ARR_IMPORT_EVERY
+    assert os.path.islink(p)
+    assert [e[1] for e in w.state.evlog].count("arr_import_detach") == 1
+    assert away <= R.ARR_RELINK_GIVE_UP // R.ARR_IMPORT_EVERY + 2
+    assert w.state.kv["arr_import_stuck"] == {"dl1": pytest.approx(w.state.kv["arr_import_stuck"]["dl1"])}
+    arr.queue = []  # the entry went: a later one may be handled again
+    w.clock.t += R.ARR_IMPORT_EVERY
+    w.run()
+    assert w.state.kv["arr_import_stuck"] == {}
+
+
+def test_the_detach_is_recorded_before_l_is_unlinked(w, arr, monkeypatch):
+    """R5: the record exists when the unlink happens; a failure after it cannot strand L."""
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    seen = []
+    real = w.runner._detach_l
+
+    def spy(row):
+        seen.append(dict(w.state.kv.get("arr_detached") or {}))
+        return real(row)
+    monkeypatch.setattr(w.runner, "_detach_l", spy)
+    arr.queue = [waiting_entry()]
+    w.run()
+    assert "a1" in seen[0]
+
+
+def test_l_comes_back_when_logging_the_detach_raises(w, arr, monkeypatch):
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    orig = w.state.log_event
+
+    def boom(db, id, kind, d):
+        if kind == "arr_import_detach":
+            raise RuntimeError("db locked")
+        return orig(db, id, kind, d)
+    monkeypatch.setattr(w.state, "log_event", boom)
+    arr.queue = [waiting_entry()]
+    w.run()
+    assert "a1" in w.state.kv["arr_detached"]
+    arr.queue = []
+    w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    w.run()
+    assert os.path.islink(p)
+
+
+# ---- delete and upgrade through the fake arr, recycle bin on and off
+
+
+@pytest.mark.parametrize("bin_on", [True, False])
+def test_arr_api_delete_with_the_bin_on_or_off(w, arr, monkeypatch, bin_on):
+    """A delete from the arr's UI of an offloaded file. Bin off: the arr deletes L and the title is
+    cleaned up after the grace, the neighbour untouched. Bin on: the arr answers 500 for the link,
+    keeps its file record and nothing changes (documented: nothing the runner can intercept)."""
+    p = movie_row(w, "a1", "old.mkv")
+    offloaded(w, "b2", "Neighbour.mkv", rk=2)
+    wire(w, arr, monkeypatch)
+    arr.delete_fails_if = (lambda: os.path.lexists(p)) if bin_on else None
+    client = ArrClient(arr.url, arr.key, allow_http=True)
+    if bin_on:
+        with pytest.raises(Exception):
+            client.delete("/api/v3/moviefile/10")
+        assert os.path.islink(p) and arr.movies[0]["hasFile"]
+        w.run()
+        assert all_left(w, "a1") and w.state.rows["a1"]["state"] == "offloaded"
+        return
+    client.delete("/api/v3/moviefile/10")
+    os.unlink(p)  # a real arr deletes the file it listed
+    assert not arr.movies[0]["hasFile"]
+    w.run()
+    w.clock.t += R.GONE_LOOKUP_EVERY + 1
+    w.clock.t += 8 * DAY  # L_GONE_DAYS passes
+    w.run()
+    w.clock.t += 8 * DAY  # the orphan grace passes
+    w.run()
+    assert none_left(w, "a1") and w.state.rows["a1"]["restore_note"] == "orphan cleaned"
+    assert all_left(w, "b2") and os.path.islink(str(w.tmp / "lib" / "Neighbour.mkv"))
+
+
+@pytest.mark.parametrize("bin_on", [True, False])
+def test_arr_upgrade_with_the_bin_on_or_off(w, arr, monkeypatch, bin_on):
+    """An upgrade: the import waits in the queue, L is detached, the arr imports at a new name and
+    deletes the old record (no 500 with the bin on), the row is retired, the new file kept."""
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    arr.delete_fails_if = (lambda: os.path.lexists(p)) if bin_on else None
+    arr.queue = [waiting_entry()]
+    w.run()
+    ArrClient(arr.url, arr.key, allow_http=True).delete("/api/v3/moviefile/10")
+    assert ("DELETE-500", "/api/v3/moviefile/10", None) not in arr.requests
+    new = str(w.tmp / "lib" / "new.mkv")
+    open(new, "w").write("new bytes")
+    arr.queue = []
+    arr.movies[0].update(hasFile=True, movieFile={"id": 11, "path": new})
+    for _ in range(3):
+        w.clock.t += R.GONE_LOOKUP_EVERY + R.ARR_RELINK_AFTER
+        w.run()
+    assert none_left(w, "a1") and open(new).read() == "new bytes"
+
+
+# ---- the review's smaller points
+
+
+def test_grace_zero_marks_a_superseded_row_but_removes_nothing(w):
+    old, *_ = offloaded(w, "a1", "Film.720p.mkv")
+    new = str(w.tmp / "lib" / "Film.1080p.mkv")
+    open(new, "w").write("n")
+    os.unlink(old)
+    w.runner.cfg = dataclasses.replace(w.runner.cfg, orphan_grace_days=0)
+    w.arrs.loc = loc(new)
+    w.runner._l_gone(db(w), w.state.get(None, "a1"), NIGHT, [10])
+    assert w.state.rows["a1"]["state"] == "failed" and w.state.rows["a1"]["restore_note"] == "L replaced"
+    assert all_left(w, "a1")
+
+
+def test_many_superseded_rows_in_one_pass_look_like_a_missing_disk(w, monkeypatch):
+    monkeypatch.setattr(R, "GONE_MASS", 3)
+    w.runner._superseded_n = 0
+    for i in range(5):
+        old, *_ = offloaded(w, f"r{i}", f"F{i}.720p.mkv", rk=i + 1)
+        new = str(w.tmp / "lib" / f"F{i}.1080p.mkv")
+        open(new, "w").write("n")
+        os.unlink(old)
+        w.arrs.loc = loc(new)
+        w.runner._l_gone(db(w), w.state.get(None, f"r{i}"), NIGHT, [10])
+    assert sum(r["state"] == "failed" for r in w.state.rows.values()) == 2
+
+
+def test_a_deleted_title_downloaded_again_at_the_same_path_is_cleaned(w):
+    p = make_gone(w, "a1", "Film.mkv")
+    open(p, "w").write("the title again")  # the arr imported a fresh real file at the old path
+    w.arrs.loc = loc(p)
+    w.run()
+    assert none_left(w, "a1") and w.state.rows["a1"]["lib_path"] is None
+    assert open(p).read() == "the title again"
+
+
+def test_an_nzb_a_qualify_just_got_is_not_removed_as_an_orphans(w):
+    from offload import newznab as nz
+    nzb_dir = str(w.tmp / "nzb")
+    old, _s, _n = offloaded(w, "a1", "Film.720p.mkv")
+    path = nz.archive_nzb(b"<nzb/>", nzb_dir, "rel")
+    w.state.rows["a1"]["nzb_path"] = path
+    nz._ARCHIVE_USED.clear()  # archived long ago
+    nz.archive_nzb(b"<nzb/>", nzb_dir, "rel")  # a new qualify is handed the same path just now
+    new = str(w.tmp / "lib" / "Film.1080p.mkv")
+    open(new, "w").write("n")
+    os.unlink(old)
+    w.arrs.loc = loc(new)
+    w.runner._l_gone(db(w), w.state.get(None, "a1"), NIGHT, [10])
+    assert os.path.exists(path)
+    nz._ARCHIVE_USED.clear()
+    w.runner._orphan_nzbs(db(w), dict(w.state.rows["a1"], nzb_path=path))
+    assert not os.path.exists(path)
+
+
+def test_demote_reads_the_arr_queue_once_for_all_candidates(w, arr, monkeypatch):
+    for i in range(1, 4):
+        w.row(f"m{i}", i, w.movie(i), "whole", kind="movie", imdb_id=f"tt00000{i}")
+    arr.movies = []
+    arr.queue = [{"movie": {"imdbId": "tt000002"}, "trackedDownloadState": "downloading"}]
+    w.arrs = real_arrs(arr)
+    w.runner.deps = dataclasses.replace(w.runner.deps, arrs=lambda: w.arrs)
+    w.run()
+    reads = [r for r in arr.requests if r[0] == "/api/v3/queue"]
+    assert len(reads) == 1
+    assert "m2" not in w.ops("demote") and "m2" not in w.ops("qualify")
+    assert w.ops("demote")  # the others went on
+
+
+def test_a_grab_queued_while_qualify_ran_drops_the_demote(w):
+    class Q(FakeArrs):
+        calls = 0
+
+        def queued_keys(self):
+            Q.calls += 1
+            return set() if Q.calls == 1 else {("movie", "tt0000009")}
+    w.row("a", 1, w.movie(1), "whole", kind="movie", imdb_id="tt0000009")
+    w.arrs = Q()
+    w.run()
+    assert Q.calls >= 2 and w.ops("demote") == []
