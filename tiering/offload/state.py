@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 
 STATES = ("whole", "offloading", "offloaded", "promoting", "failed", "never")
@@ -272,6 +273,46 @@ def kv_set(db, key, value) -> None:
                    (key, json.dumps(value, sort_keys=True)))
 
 
+# Serialises read-modify-write on kv inside this process; BEGIN IMMEDIATE does the same
+# across connections and processes (the runner's threads each hold their own connection).
+_KV_MU = threading.RLock()
+
+
+def kv_update(db, key, fn, default=None):
+    """Atomic read-modify-write of one kv key: value = fn(current or default) is stored
+    and returned. fn runs under the write lock, so keep it short and free of I/O. A
+    concurrent kv_update on any connection waits its turn instead of overwriting."""
+    with _KV_MU:
+        own = not db.in_transaction
+        if own:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            r = db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+            value = fn(json.loads(r[0]) if r else default)
+            db.execute("INSERT INTO kv (key, value) VALUES (?, ?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (key, json.dumps(value, sort_keys=True)))
+        except BaseException:
+            if own and db.in_transaction:
+                db.rollback()
+            raise
+        if own:
+            db.commit()
+        return value
+
+
+def kv_set_add(db, key, items) -> list:
+    """Add items to the sorted list stored at key (a set kept as a list), atomically."""
+    add = set(items)
+    return kv_update(db, key, lambda cur: sorted(set(cur or []) | add), [])
+
+
+def kv_set_discard(db, key, items) -> list:
+    """Remove items from the sorted list stored at key, atomically."""
+    drop = set(items)
+    return kv_update(db, key, lambda cur: sorted(set(cur or []) - drop), [])
+
+
 def _only_norm(p) -> str:
     p = str(p or "").strip()
     return p.rstrip("/") if len(p) > 1 else p
@@ -291,9 +332,12 @@ def note_only_follow(db, old, new) -> None:
     old, new = _only_norm(old), _only_norm(new)
     if not old or not new or old == new:
         return
-    d = only_follow(db)
-    d[new] = d.get(old, old)
-    kv_set(db, "only_follow", d)
+    def move(cur):
+        d = cur if isinstance(cur, dict) else {}
+        d[new] = d.get(old, old)
+        return d
+
+    kv_update(db, "only_follow", move, {})
 
 
 def last_plays(db) -> dict:

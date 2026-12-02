@@ -13,8 +13,12 @@ and works through that mount. So the mount comes up first and goes down last:
      the restart would fail for good. So before it starts tierfs and whenever it exits, the supervisor detaches any
      FUSE mount still at TIERFS_MOUNT; the detach reaches the host the same way the mount did.
   4. On SIGTERM or SIGINT (docker stop): stop the runner first (SIGTERM, SIGKILL after SUPERVISE_RUNNER_STOP_S,
-     default 60), then tierfs, which unmounts (SUPERVISE_TIERFS_STOP_S, default 20). The compose file's
+     default 600: the runner finishes the swap or promote it is in, then exits, and a SIGKILL mid-swap is the
+     last resort), then tierfs, which unmounts (SUPERVISE_TIERFS_STOP_S, default 20). The compose file's
      stop_grace_period covers both.
+     A runner that keeps dying (SUPERVISE_CRASH_LOOP_N runs in a row shorter than SUPERVISE_RESET_S, default 3)
+     writes a runner_crash_loop line to the alerts file (SUPERVISE_ALERTS, else TIERING_ALERTS, else alerts.jsonl
+     next to the pause file), once per loop. tierfs is never restarted for it, so offloaded files stay readable.
   5. Pausing offloading without touching the mount: while the pause file exists (SUPERVISE_PAUSE_FILE, default
      /state/runner.paused, so `${TIERING_STATE_DIR}/runner.paused` on the host), the runner is stopped and not
      started again. Delete the file and it starts within a second.
@@ -75,10 +79,13 @@ class Settings:
         self.backoff_min = float(lo)
         self.backoff_max = max(self.backoff_min, float(hi or lo))
         self.reset_s = _num(env, "SUPERVISE_RESET_S", 600)
-        self.runner_stop_s = _num(env, "SUPERVISE_RUNNER_STOP_S", 60)
+        self.runner_stop_s = _num(env, "SUPERVISE_RUNNER_STOP_S", 600)
         self.tierfs_stop_s = _num(env, "SUPERVISE_TIERFS_STOP_S", 20)
         self.pause_file = env.get("SUPERVISE_PAUSE_FILE") or "/state/runner.paused"
         self.mount = env.get("TIERFS_MOUNT") or None
+        self.crash_loop_n = max(1, int(_num(env, "SUPERVISE_CRASH_LOOP_N", 3)))
+        self.alerts = (env.get("SUPERVISE_ALERTS") or env.get("TIERING_ALERTS")
+                       or os.path.join(os.path.dirname(os.path.abspath(self.pause_file)), "alerts.jsonl"))
 
     def paused(self) -> bool:
         return os.path.exists(self.pause_file)
@@ -144,19 +151,31 @@ def stop(name: str, proc, timeout: float) -> None:
         proc.wait()
 
 
+def write_alert(path: str, kind: str, **detail) -> None:
+    """Append one line to the runner's alerts file (same shape as the runner's own alerts)."""
+    rec = {"ts": time.time(), "kind": kind, "id": "supervise", **detail}
+    log(f"ALERT {kind} {json.dumps(detail, sort_keys=True)}")
+    try:
+        with open(path, "a") as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    except OSError as e:
+        log(f"cannot write the alerts file: {type(e).__name__}")
+
+
 def _exit_code(rc) -> int:
     return rc if isinstance(rc, int) and rc > 0 else 1
 
 
 class Supervisor:
     def __init__(self, settings: Settings, popen=subprocess.Popen, clock=time.monotonic, sleep=time.sleep,
-                 check=healthy, detach=detach):
+                 check=healthy, detach=detach, alert=None):
         self.s = settings
         self.popen = popen
         self.clock = clock
         self.sleep = sleep
         self.check = check
         self.detach = detach
+        self.alert = alert or (lambda kind, **d: write_alert(self.s.alerts, kind, **d))
         self.signal = None
         self.runner_starts = 0
 
@@ -200,6 +219,8 @@ class Supervisor:
         runner = None
         started = next_start = self.clock()
         backoff = s.backoff_min
+        quick_deaths = 0
+        alerted = False
         was_paused = False
         while True:
             if self.signal:
@@ -234,6 +255,13 @@ class Supervisor:
                     ran = now - started
                     if ran >= s.reset_s:
                         backoff = s.backoff_min
+                        quick_deaths, alerted = 0, False
+                    else:
+                        quick_deaths += 1
+                    if quick_deaths >= s.crash_loop_n and not alerted:
+                        alerted = True
+                        self.alert("runner_crash_loop", exits=quick_deaths, last_rc=rc,
+                                   note="tierfs stays up; offloaded files stay readable")
                     log(f"runner exited ({rc}) after {ran:.0f}s; starting it again in {backoff:.0f}s "
                         "(tierfs stays up)")
                     runner, next_start = None, now + backoff

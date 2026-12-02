@@ -466,3 +466,90 @@ def test_real_process_pause_file(real, tmp_path):
     pause.unlink()
     _wait(lambda: len(real.pids("runner")) == 2, what="the runner to resume")
     assert len(real.pids("tierfs")) == 1 and real.p.poll() is None
+
+
+# ------------------------------------------------------------------ safe stop, crash-loop alert
+
+def test_default_runner_stop_leaves_time_for_a_swap(tmp_path):
+    s = sv.Settings({})
+    assert s.runner_stop_s >= 600 and s.crash_loop_n == 3
+
+
+def test_runner_is_not_killed_while_it_finishes_its_swap(tmp_path):
+    """A runner that needs 120 s to reach a safe point after SIGTERM is waited for, not SIGKILLed."""
+    class Slow(Proc):
+        def terminate(self):
+            self.world.events.append(("term", self.name, round(self.world.t, 1)))
+            self.term_at = self.world.t
+
+        def poll(self):
+            if self.rc is None and getattr(self, "term_at", None) is not None \
+                    and self.world.t - self.term_at >= 120:
+                self.rc = 0
+            return self.rc
+
+        def wait(self, timeout=None):
+            if self.poll() is None:
+                if self.world.t + timeout - self.term_at < 120:
+                    self.world.t += timeout
+                    raise subprocess.TimeoutExpired(self.name, timeout)
+                self.world.t = self.term_at + 120
+                self.poll()
+            return self.rc
+
+    def hook(w):
+        if w.runner and w.t >= 1005:
+            w.sup.signal = signal.SIGTERM
+
+    w = World(hook)
+    orig = w.popen
+
+    def popen(cmd):
+        if cmd[0] != "runner":
+            return orig(cmd)
+        p = Slow("runner", w)
+        w.procs["runner"].append(p)
+        w.events.append(("start", "runner", round(w.t, 1)))
+        return p
+    w.popen = popen
+    sup = sv.Supervisor(settings(tmp_path), popen=w.popen, clock=w.clock, sleep=w.sleep, check=w.check,
+                        detach=lambda p: None)
+    w.sup = sup
+    assert sup.run() == 0
+    assert not [e for e in w.events if e[0] == "kill"]
+
+
+def test_crash_loop_raises_an_alert_and_never_touches_tierfs(tmp_path):
+    alerts = tmp_path / "alerts.jsonl"
+
+    def hook(w):
+        if w.runner and w.runner.rc is None and w.t - w.runner.started >= 1:
+            w.runner.rc = 1
+        if len(w.procs["runner"]) >= 6 and w.runner.rc is not None:
+            w.sup.signal = signal.SIGTERM
+
+    w, rc = run(tmp_path, hook, env={"SUPERVISE_BACKOFF": "2,8", "SUPERVISE_ALERTS": str(alerts)})
+    assert rc == 0
+    lines = [json.loads(x) for x in alerts.read_text().splitlines()]
+    assert [x["kind"] for x in lines] == ["runner_crash_loop"]  # once per loop, not per exit
+    assert len(w.starts("tierfs")) == 1
+    assert [e for e in w.events if e[1] == "tierfs" and e[0] in ("term", "kill")] == [("term", "tierfs", w.events[-1][2])]
+
+
+def test_a_long_run_rearms_the_crash_loop_alert(tmp_path):
+    alerts = tmp_path / "alerts.jsonl"
+    seen = {"n": 0}
+
+    def hook(w):
+        r = w.runner
+        if r and r.rc is None:
+            long_run = seen["n"] in (3,)  # the 4th run lasts past the reset window
+            if w.t - r.started >= (700 if long_run else 1):
+                r.rc = 1
+                seen["n"] += 1
+        if seen["n"] >= 9:
+            w.sup.signal = signal.SIGTERM
+
+    w, rc = run(tmp_path, hook, env={"SUPERVISE_BACKOFF": "2,2", "SUPERVISE_ALERTS": str(alerts)})
+    assert rc == 0
+    assert len(alerts.read_text().splitlines()) == 2

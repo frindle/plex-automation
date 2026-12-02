@@ -149,3 +149,57 @@ def test_old_db_gets_migrated(tmp_path):
     c.close()
     d = st.open_db(p)
     assert "last_stat_ok_ts" in {r[1] for r in d.execute("PRAGMA table_info(files)")}
+
+
+def _threads(n, fn):
+    import threading
+    errs = []
+
+    def run(i):
+        try:
+            fn(i)
+        except BaseException as e:  # noqa: BLE001
+            errs.append(e)
+    ts = [threading.Thread(target=run, args=(i,)) for i in range(n)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errs, errs
+
+
+def test_note_only_follow_from_many_threads_loses_nothing(tmp_path):
+    p = tmp_path / "c.db"
+    st.open_db(p).close()
+
+    def work(i):
+        d = st.open_db(p)
+        for j in range(25):
+            st.note_only_follow(d, f"/old/{i}/{j}", f"/new/{i}/{j}")
+        d.close()
+    _threads(8, work)
+    d = st.open_db(p)
+    assert len(st.only_follow(d)) == 8 * 25
+
+
+def test_kv_set_add_and_discard_from_many_threads_lose_nothing(tmp_path):
+    p = tmp_path / "c.db"
+    st.open_db(p).close()
+
+    def work(i):
+        d = st.open_db(p)
+        for j in range(25):
+            st.kv_set_add(d, "flagged", [f"{i}-{j}"])
+        d.close()
+    _threads(8, work)
+    d = st.open_db(p)
+    assert len(st.kv_get(d, "flagged")) == 200
+    _threads(8, lambda i: st.kv_set_discard(st.open_db(p), "flagged", [f"{i}-{j}" for j in range(25)]))
+    assert st.kv_get(st.open_db(p), "flagged") == []
+
+
+def test_kv_update_returns_value_and_rolls_back_on_error(db):
+    assert st.kv_update(db, "k", lambda c: (c or 0) + 1, 0) == 1
+    with pytest.raises(RuntimeError):
+        st.kv_update(db, "k", lambda c: (_ for _ in ()).throw(RuntimeError("x")))
+    assert st.kv_get(db, "k") == 1 and not db.in_transaction

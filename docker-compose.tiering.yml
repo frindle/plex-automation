@@ -39,8 +39,8 @@ services:
       - SYS_PTRACE
     security_opt:
       - apparmor:unconfined
-    # The runner gets up to 60 s to finish, then tierfs up to 20 s to unmount.
-    stop_grace_period: 90s
+    # The runner gets up to 600 s to finish its swap or promote (SUPERVISE_RUNNER_STOP_S), then tierfs up to 20 s to unmount.
+    stop_grace_period: 660s
     environment:
       TZ: "${TIERING_TZ:?set TIERING_TZ in .env}"   # the demote window is local time
       TIERING_DB: "/state/tiering.db"
