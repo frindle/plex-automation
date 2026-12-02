@@ -71,25 +71,43 @@ def test_bulk_restore_drill(stack):
         json.dump({}, fh)
 
     # --apply is killed while the second chunk of the first promote is fetched
-    rc, out = drill(stack, "--apply", kill_at="promote.fill2")
+    rc, out = drill(stack, "--apply", "--min-free-gb", "0", kill_at="promote.fill2")
     assert rc == -signal.SIGKILL, out
     states = sorted(stack.state_of(f) for f in (a, b))
     assert states == ["offloaded", "promoting"], states
     stack.assert_intact([a, b])  # still readable right after the crash
 
-    # the next call resumes the promoting row, finishes both, hashes and rescans
-    rc, out = drill(stack, "--apply")
-    assert rc == 0 and "2 restored, 0 failed" in out and "2 rescanned" in out, out
+    # the next call resumes the promoting row and finishes both, hash-checked; tierfs is
+    # down, so no rescan is sent: the arr would see the dangling links of the rest
+    plex = stack.plex
+    plex.locations["Movies"] = [S.SHARE + "/Movies"]
+    down = f"127.0.0.1:{S.free_port()}"  # nothing listens there
+    rc, out = drill(stack, "--apply", "--min-free-gb", "0", TIERFS_HTTP=down,
+                    TIERING_NOTIFY_HEALTH_WAIT_S="0")
+    assert rc == 0 and "2 restored, 0 failed" in out and "0 rescanned" in out, out
+    assert "2 rescans waiting" in out, out
     no_names(out)
+    names = [c.get("name") for c in stack.radarr.commands]
+    assert "RescanMovie" not in names and plex.refreshes == [], (names, plex.refreshes)
     for f in (a, b):
         assert stack.state_of(f) == "whole"
         assert not os.path.islink(f["disk"])
         assert S.sha256_file(f["disk"]) == f["sha256"]
         assert os.lstat(f["disk"]).st_mtime_ns == f["mtime_ns"]
     assert stack.leftovers() == []
+
+    # tierfs is back: the waiting rescans go out, arr and a real Plex folder scan
+    up = S.HealthServer()
+    try:
+        rc, out = drill(stack, "--apply", "--min-free-gb", "0", TIERFS_HTTP=up.addr)
+    finally:
+        up.close()
+    assert rc == 0 and "2 rescanned" in out and "0 rescans waiting" in out, out
+    no_names(out)
     names = [c.get("name") for c in stack.radarr.commands]
     assert names.count("RescanMovie") >= 2, names
+    assert len(plex.refreshes) == 2, plex.refreshes
 
     # nothing is left to do
-    rc, out = drill(stack, "--apply")
+    rc, out = drill(stack, "--apply", "--min-free-gb", "0")
     assert rc == 0 and "0 rows to restore" in out, out

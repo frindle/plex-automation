@@ -188,7 +188,7 @@ def test_stop_signal_ends_the_run_between_rows(lib):
     assert s["restored"] == 1 and s["stopped"] == "stop signal"
 
 
-class Crash(Exception):
+class Crash(BaseException):  # a kill: nothing catches it
     pass
 
 
@@ -407,3 +407,149 @@ def test_real_promote_with_a_corrupt_remote_fails_and_keeps_the_link(tmp_path):
         notify=lambda *a: {})
     assert s["failed"] == 1 and s["restored"] == 0
     assert st.get(e.db, ID)["state"] == "failed" and os.path.islink(e.lib)
+
+
+# ---- round 2: review findings
+
+def test_a_promote_that_raises_does_not_stop_the_run_or_block_later_calls(lib):
+    def promote(db, row):
+        if row["id"] == lib.rows[0]:
+            st.set_state(db, row["id"], "promoting", step=1)
+            raise ops.OpsError(f"refusing: {os.path.dirname(row['lib_path'])} is {TITLE}")
+        return lib.promote(db, row)
+    for _ in range(5):
+        s = br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(promote=promote))
+    assert lib.state(lib.rows[1]) == lib.state(lib.rows[2]) == "whole"
+    text = "\n".join(lib.out) + json.dumps(st.kv_get(lib.db, br.KV))
+    assert TITLE not in text and str(lib.tmp) not in text and "OpsError" in text
+    p = st.kv_get(lib.db, br.KV)
+    assert p["errors"][lib.rows[0]] == br.MAX_ERRORS  # given up after N attempts
+    assert s["stuck"] == 1 and s["selected"] == 0
+    assert "promoting" in s["remaining"] and s["remaining"]["promoting"] == 1
+
+
+def test_a_kill_during_the_hash_after_the_promote_is_finished_by_the_next_call(lib):
+    boom = {"on": True}
+
+    def hash_file(path):
+        if boom["on"]:
+            raise Crash()
+        return ops._sha256_file(path)
+    with pytest.raises(Crash):
+        br.restore(lib.db, st, br.Opts(apply=True, ids=[lib.rows[0]]),
+                   **lib.kw(hash_file=hash_file))
+    assert lib.state(lib.rows[0]) == "whole"
+    assert st.kv_get(lib.db, br.KV)["rescan_due"] == []  # the old window
+    boom["on"] = False
+    s = run(lib, apply=True)
+    assert lib.notified[0] == lib.rows[0]  # hashed and rescanned first
+    assert s["restored"] == 3 and s["done_total"] == 3 and s["rescanned"] == 3
+    assert "bulk_restore_done" in [e["kind"] for e in st.events(lib.db, lib.rows[0])]
+
+
+def test_no_rescan_while_tierfs_is_down(lib):
+    up = {"v": False}
+    s = br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(healthy=lambda: up["v"]))
+    assert s["restored"] == 3 and s["rescanned"] == 0 and s["rescan_deferred"] == 3
+    assert lib.notified == []
+    p = st.kv_get(lib.db, br.KV)
+    assert sorted(p["rescan_due"]) == sorted(lib.rows) and not p["finished"]
+    up["v"] = True
+    s = br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(healthy=lambda: up["v"]))
+    assert s["rescanned"] == 3 and sorted(lib.notified) == sorted(lib.rows)
+    assert st.kv_get(lib.db, br.KV)["rescan_due"] == []
+
+
+def test_a_deferred_plex_scan_is_not_a_rescan(lib):
+    answers = iter([{"arr": "RescanMovie 1", "plex": "deferred: tierfs is not healthy"},
+                    {"arr": "RescanMovie 1", "plex": "scanned folder"}])
+    s = br.restore(lib.db, st, br.Opts(apply=True, ids=[lib.rows[0]]),
+                   **lib.kw(notify=lambda row, p: next(answers)))
+    assert s["rescanned"] == 0 and s["rescan_deferred"] == 1
+    assert st.kv_get(lib.db, br.KV)["rescan_due"] == [lib.rows[0]]
+    s = br.restore(lib.db, st, br.Opts(apply=True, ids=[lib.rows[0]]),
+                   **lib.kw(notify=lambda row, p: next(answers)))
+    assert s["rescanned"] == 1 and st.kv_get(lib.db, br.KV)["rescan_due"] == []
+
+
+def test_bytes_of_failed_promotes_count_against_the_budget(tmp_path):
+    lib = Lib(tmp_path, n=4)
+    need = br.need_bytes(st.get(lib.db, lib.rows[0]))
+
+    def fail(db, row):
+        lib.promoted.append(row["id"])
+        st.set_state(db, row["id"], "failed")
+        return Result(False, "failed", 2, "sha256 mismatch")
+    s = br.restore(lib.db, st, br.Opts(apply=True, max_bytes=need), **lib.kw(promote=fail))
+    assert len(lib.promoted) == 1 and s["failed"] == 1 and s["deferred"] == 3
+
+
+def test_main_apply_checks_manifests_and_remote_before_taking_slots(tmp_path):
+    for over in ({"TIERFS_MANIFESTS": ""}, {"TIERFS_REMOTE_BASE": ""}):
+        e = env_for(tmp_path, TIERFS_REMOTE_BASE="http://x", **over)
+        e = {k: v for k, v in e.items() if v != ""}
+        assert br.main(["--apply"], e) == 2
+
+
+def test_remaining_rows_by_state_are_reported(lib):
+    st.set_state(lib.db, lib.rows[0], "failed")
+    st.set_state(lib.db, lib.rows[1], "offloading")
+    s = run(lib)
+    assert s["remaining"] == {"failed": 1, "offloading": 1, "offloaded": 1}
+    assert "1 failed" in "\n".join(lib.out) and "1 offloading" in "\n".join(lib.out)
+    s = run(lib, apply=True)
+    assert s["remaining"] == {"failed": 1, "offloading": 1}
+    assert "1 failed, 1 offloading" in lib.out[-2]
+
+
+def test_disk_floor_defers_a_row(lib):
+    need = br.need_bytes(st.get(lib.db, lib.rows[0]))
+    free = {lib.rows[0]: 10 * 1024 ** 3, lib.rows[1]: 10 * 1024 ** 3 + need - 1,
+            lib.rows[2]: 10 * 1024 ** 3 + need}
+    s = br.restore(lib.db, st, br.Opts(apply=True, min_free=10 * 1024 ** 3),
+                   **lib.kw(free=lambda row: free[row["id"]]))
+    assert s["restored"] == 1 and s["low_disk"] == 2 and s["deferred"] == 2
+    assert lib.promoted == [lib.rows[2]]
+
+
+def test_dry_run_counts_the_read_counter_and_needs_no_wiring(lib, tmp_path):
+    from tiering.offload.bgreads import ReadCounter
+    counter = ReadCounter(tmp_path / "state.db", 2)
+    assert counter.take()
+    s = br.restore(lib.db, st, br.Opts(), **lib.kw(counter=counter))
+    assert s["would_restore"] == 1 and s["would_defer"] == 2 and s["counter_used"] == 1
+    assert counter.used() == 1  # a plan takes nothing
+
+
+def test_main_dry_run_wires_nothing_and_creates_no_database(tmp_path):
+    e = env_for(tmp_path)
+    e.pop("TIERFS_REMOTE_BASE", None)
+    assert br.main([], e) == 2  # no database: not created
+    assert not (tmp_path / "state.db").exists()
+    st.open_db(tmp_path / "state.db").close()
+    assert br.main([], e) == 0  # no TIERFS_REMOTE_BASE needed
+
+
+def test_verify_limit_applies_after_the_state_filter(lib):
+    st.set_state(lib.db, lib.rows[0], "promoting")
+    s = br.verify(lib.db, st, br.Opts(verify_only=True, limit=1), stat_sample=lambda *a: "ok",
+                  read_chunk=lambda *a: True)
+    assert s["sampled"] == 1 and s["offloaded"] == 1
+
+
+def test_a_second_sigint_restores_the_default_handler(lib, tmp_path):
+    import signal
+    d = {"st": st, "promote": lib.promote, "resolve": lambda r: r["lib_path"],
+         "hash_file": ops._sha256_file, "notify": lambda *a: {}}
+    old = signal.getsignal(signal.SIGINT)
+
+    def promote(db, row):
+        signal.raise_signal(signal.SIGINT)  # first Ctrl-C: only asks to stop
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_DFL
+        return lib.promote(db, row)
+    d["promote"] = promote
+    try:
+        br.main(["--apply"], env_for(tmp_path), deps=d)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert len(lib.promoted) == 1  # stopped between rows
