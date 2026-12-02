@@ -369,8 +369,9 @@ def main(args, env=None, deps=None) -> int:
     if isinstance(opts, str):
         log.error("bulk-restore: %s", opts)
         return 2
-    try:
-        cfg = runner.Config.from_env(env)
+    try:  # the apply switch is this command's own flag (checked above): the runner's APPLY-only
+        # settings (gate map, stub roots) are not needed for a promote
+        cfg = runner.Config.from_env({**e, "TIERING_APPLY": "0"})
     except ValueError as ex:
         log.error("config: %s", ex)
         return 2

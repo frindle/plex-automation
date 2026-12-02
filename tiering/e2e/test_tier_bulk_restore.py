@@ -40,6 +40,8 @@ def no_names(text):
 
 def test_bulk_restore_drill(stack):
     a, b = stack.add("a", A), stack.add("b", B)
+    for f, m in zip((a, b), stack.radarr.movies):  # Radarr lists the folder of each movie
+        m["path"] = os.path.dirname(f["arr"])
     stack.start()
     stack.wait_state([a, b], "offloaded")
     stack.stop()
@@ -77,7 +79,7 @@ def test_bulk_restore_drill(stack):
 
     # the next call resumes the promoting row, finishes both, hashes and rescans
     rc, out = drill(stack, "--apply")
-    assert rc == 0 and "2 restored, 0 failed" in out, out
+    assert rc == 0 and "2 restored, 0 failed" in out and "2 rescanned" in out, out
     no_names(out)
     for f in (a, b):
         assert stack.state_of(f) == "whole"
