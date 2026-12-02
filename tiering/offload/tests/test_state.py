@@ -203,3 +203,42 @@ def test_kv_update_returns_value_and_rolls_back_on_error(db):
     with pytest.raises(RuntimeError):
         st.kv_update(db, "k", lambda c: (_ for _ in ()).throw(RuntimeError("x")))
     assert st.kv_get(db, "k") == 1 and not db.in_transaction
+
+
+def test_kv_update_inside_a_write_transaction_never_waits_for_another_kv_update(tmp_path):
+    """Thread B holds the write lock (its own open transaction) and calls kv_update; thread A's
+    kv_update on another connection is already waiting for that lock. B must go on at once (it
+    joins its own transaction), and A must follow once B commits. A process-wide lock held while
+    A waits made B wait for A, and A then gave up with 'database is locked'."""
+    import sqlite3
+    import threading
+    import time as _time
+
+    p = tmp_path / "c.db"
+    st.open_db(p).close()
+    b_holds, a_waits = threading.Event(), threading.Event()
+    out = {}
+
+    def b():
+        d = sqlite3.connect(str(p), timeout=3)
+        d.execute("INSERT INTO kv (key, value) VALUES ('other', '1')")  # opens B's write transaction
+        b_holds.set()
+        a_waits.wait(5)
+        _time.sleep(0.5)  # A is inside BEGIN IMMEDIATE by now, waiting for B's lock
+        t0 = _time.monotonic()
+        out["b"] = st.kv_set_add(d, "flagged", ["b"])
+        out["b_took"] = _time.monotonic() - t0
+        d.commit()
+        d.close()
+
+    def a():
+        d = sqlite3.connect(str(p), timeout=3)
+        b_holds.wait(5)
+        a_waits.set()
+        out["a"] = st.kv_set_add(d, "flagged", ["a"])
+        d.close()
+
+    _threads(2, lambda i: (b if i == 0 else a)())
+    assert out["b_took"] < 1.0
+    assert out["b"] == ["b"] and out["a"] == ["a", "b"]
+    assert st.kv_get(st.open_db(p), "flagged") == ["a", "b"]

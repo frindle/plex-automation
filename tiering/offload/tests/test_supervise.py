@@ -36,8 +36,12 @@ class Proc:
         self.rc = -9
 
     def wait(self, timeout=None):
+        # time passes in steps through the world's sleep, so its hook (tierfs dying, a signal) runs while a
+        # caller blocks here, as it would in real time
+        end = self.world.t + (timeout or 0)
+        while self.rc is None and self.world.t < end:
+            self.world.sleep(min(1.0, end - self.world.t))
         if self.rc is None:
-            self.world.t += timeout or 0
             raise subprocess.TimeoutExpired(self.name, timeout)
         return self.rc
 
@@ -619,9 +623,13 @@ def test_tierfs_dying_while_the_runner_stops_for_a_pause_is_seen(tmp_path):
 
     w, rc = _slow_world(tmp_path, hook)
     assert rc == 1
+    assert state["dead"] - state["p"] < 100  # tierfs died while the runner was still stopping
     assert w.detach_t[1] - state["dead"] <= 1
+    # the loop kept watching tierfs while the runner stopped: the mount was detached before the runner was
+    # killed, not after a blocking stop
+    kill = [t for (what, n, t) in w.events if what == "kill" and n == "runner"]
+    assert kill and w.detach_t[1] < kill[0]
     assert w.t - state["dead"] <= 30
-    assert state["dead"] - state["p"] < 100  # the loop kept running while the runner stopped
 
 
 def test_default_alerts_file_follows_tiering_db(tmp_path):

@@ -13,16 +13,26 @@ and works through that mount. So the mount comes up first and goes down last:
      the restart would fail for good. So before it starts tierfs and whenever it exits, the supervisor detaches any
      FUSE mount still at TIERFS_MOUNT; the detach reaches the host the same way the mount did.
   4. On SIGTERM or SIGINT (docker stop): stop the runner first (SIGTERM, SIGKILL after SUPERVISE_RUNNER_STOP_S,
-     default 600: the runner finishes the swap or promote it is in, then exits, and a SIGKILL mid-swap is the
-     last resort), then tierfs, which unmounts (SUPERVISE_TIERFS_STOP_S, default 20). The compose file's
-     stop_grace_period covers both, so `docker stop` can take about 11 minutes. The wait never blocks the loop:
-     tierfs is watched all the time, and if it dies meanwhile its dead mount is detached at once and the runner
-     gets only SUPERVISE_RUNNER_DEAD_STOP_S (default 20) more. What the runner does on SIGTERM is its own part
-     (runner.py sets its stop event and joins its workers; promotes stop at a chunk, but the nightly check and the
-     restores do not yet).
-     A runner that keeps dying (SUPERVISE_CRASH_LOOP_N runs in a row shorter than SUPERVISE_RESET_S, default 3)
-     writes a runner_crash_loop line to the alerts file (SUPERVISE_ALERTS, else TIERING_ALERTS, else alerts.jsonl
-     next to the pause file), once per loop. tierfs is never restarted for it, and files that still have their local head and tail keep playing.
+     default 600), then tierfs, which unmounts (SUPERVISE_TIERFS_STOP_S, default 20). The compose file's
+     stop_grace_period covers both, so `docker stop` can take about 11 minutes. (Unraid's array stop and shutdown
+     use their own Docker stop time-out, which can cut this short: see the README.)
+     What the runner does on SIGTERM is runner.py's part. Today it sets its stop event and joins its threads: it
+     starts no new file, but the file in hand runs to its end, because neither the promote chunk loop nor a
+     demote, the weekly check or a restore looks at the stop event. So a demote, a swap or a short promote
+     finishes within the 600 s, and a long promote is still killed mid-fetch. A kill costs time, not data: each
+     promote chunk is fdatasync'd before the fill file lists it, so the next start resumes the fill, and every
+     offload, promote and restore step resumes after a crash (ops.py's crash points, tested in test_ops*.py). A
+     stop check in those loops belongs to runner.py and ops.py; once it is there this default can come down.
+     The wait never blocks the loop: tierfs is watched all the time. If it dies meanwhile, its dead mount is
+     detached at once and the runner gets only SUPERVISE_RUNNER_DEAD_STOP_S (default 20) more. That is a
+     deliberate trade: every offloaded library file dangles until Docker restarts the container with a new
+     tierfs, so a quick restart is worth more than letting a promote's last steps (its sha256 check, its swap)
+     finish; those resume on the next start, as above.
+     A runner that keeps dying (SUPERVISE_CRASH_LOOP_N runs in a row, default 3, each ended within
+     SUPERVISE_RESET_S of its start) writes a runner_crash_loop line to the alerts file, once per loop; a run of
+     SUPERVISE_RESET_S or more, or a pause, re-arms it. The alerts file is SUPERVISE_ALERTS, else TIERING_ALERTS,
+     else alerts.jsonl next to TIERING_DB (the runner's own default), else next to the pause file.
+     tierfs is never restarted for it, and files that still have their local head and tail keep playing.
      A player reading an offloaded middle waits for the runner's promote (tierfs TIERFS_WAIT_S, 900 s, then EIO), so
      those reads fail while the runner is down: the alert says so. Serving them without a live runner needs a
      tierfs change and is not done here.

@@ -39,7 +39,9 @@ services:
       - SYS_PTRACE
     security_opt:
       - apparmor:unconfined
-    # The runner gets up to 600 s to finish its swap or promote (SUPERVISE_RUNNER_STOP_S), then tierfs up to 20 s to unmount.
+    # The runner gets up to 600 s to stop (SUPERVISE_RUNNER_STOP_S; it finishes the file in hand, see
+    # offload/supervise.py), then tierfs up to 20 s to unmount. Unraid's array stop and shutdown stop containers
+    # with Unraid's own Docker stop time-out (Settings, Docker; default 10 s), which can cut this short: see the README.
     stop_grace_period: 660s
     environment:
       TZ: "${TIERING_TZ:?set TIERING_TZ in .env}"   # the demote window is local time
