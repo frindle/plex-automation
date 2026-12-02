@@ -7,6 +7,10 @@ The limit, TIERING_MAX_BG_READS, is the most whole-file reads in the last WINDOW
 after which a background read may no longer start; the viewer-driven ones count toward it
 too. A counter that cannot be read or written refuses a background read and never a
 viewer's.
+
+This counts the runner's own whole-file reads. Reads that come through the tierfs mount (Plex
+analysis, subtitle sync, backups) have their own rolling byte budget inside tierfs
+(TIERFS_BG_BYTES_PER_DAY, see tierfs/README.md).
 """
 from __future__ import annotations
 
