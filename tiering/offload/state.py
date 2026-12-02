@@ -272,6 +272,24 @@ def kv_set(db, key, value) -> None:
                    (key, json.dumps(value, sort_keys=True)))
 
 
+def kv_list(db, prefix) -> dict:
+    """{suffix: value} of every kv key that starts with `prefix` (one key per record, so two
+    writers of different records never overwrite each other)."""
+    n = len(prefix)
+    out = {}
+    for k, v in db.execute("SELECT key, value FROM kv WHERE SUBSTR(key, 1, ?) = ?", (n, prefix)):
+        try:
+            out[k[n:]] = json.loads(v)
+        except ValueError:
+            continue
+    return out
+
+
+def kv_del(db, key) -> None:
+    with db:
+        db.execute("DELETE FROM kv WHERE key=?", (key,))
+
+
 def _only_norm(p) -> str:
     p = str(p or "").strip()
     return p.rstrip("/") if len(p) > 1 else p

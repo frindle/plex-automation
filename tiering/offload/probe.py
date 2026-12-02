@@ -7,8 +7,11 @@ decoded and no file is opened, so tierfs is not involved. A Matroska file carrie
 its first megabytes. A container that keeps its index at the end (some MP4s) cannot be read this
 way: the result then has no play time, and the caller treats that as "cannot be proved".
 
-`parse` is the text reader on its own: {"duration_s": float | None, "audio": [language, ...], "subs": [language, ...],
-"height": int | None}. Languages are ISO 639-2 codes as ffmpeg prints them, mapped to one spelling
+`parse` is the text reader on its own: {"duration_s": float | None, "audio": [language, ...],
+"audio_tracks": [{"lang", "codec", "channels", "lossless"}, ...], "subs": [language, ...],
+"width": int | None, "height": int | None, "res": int | None}. `res` is the resolution class
+(2160, 1080, 720, 480, 360) from the width and the height together, so a cropped scope picture
+(1920x800, 3840x1600) is of the class of its width. Languages are ISO 639-2 codes as ffmpeg prints them, mapped to one spelling
 (`ger` and `deu` are the same); an untagged track is None.
 """
 from __future__ import annotations
@@ -35,20 +38,69 @@ def language(tag) -> str | None:
     return _SAME.get(t, t)
 
 
+def res_class(width, height) -> int | None:
+    """The resolution class of a picture: the larger of what its width and its height say, so a
+    letterboxed 1920x800 is 1080 and 3840x1600 is 2160. None when neither is known."""
+    cw = None
+    if width:
+        cw = 2160 if width >= 3200 else 1080 if width >= 1800 else 720 if width >= 1200 \
+            else 480 if width >= 640 else 360
+    ch = None
+    if height:
+        ch = 2160 if height >= 1800 else 1080 if height >= 1000 else 720 if height >= 700 \
+            else 480 if height >= 460 else 360
+    got = [c for c in (cw, ch) if c]
+    return max(got) if got else None
+
+
+_LAYOUT = re.compile(r"\d+ Hz, ([^,]+)")
+_CODEC = re.compile(r"([A-Za-z0-9_]+)(?:\s*\(([^)]*)\))?")
+_LOSSLESS = ("truehd", "mlp", "flac", "alac", "wavpack", "tta")
+
+
+def channel_count(layout) -> int | None:
+    """Channels of an ffmpeg layout word: mono, stereo, quad, 5.1(side), 7.1, "6 channels"."""
+    t = (layout or "").strip().lower()
+    if t == "mono":
+        return 1
+    if t in ("stereo", "downmix"):
+        return 2
+    if t == "quad":
+        return 4
+    m = re.match(r"(\d+) channels", t)
+    if m:
+        return int(m.group(1))
+    m = re.match(r"(\d+)\.(\d+)", t)
+    return int(m.group(1)) + int(m.group(2)) if m else None
+
+
+def _audio_track(lang, rest) -> dict:
+    c = _CODEC.match(rest.strip())
+    codec = (c.group(1) if c else "").lower()
+    prof = (c.group(2) or "") if c else ""
+    lay = _LAYOUT.search(rest)
+    lossless = codec in _LOSSLESS or codec.startswith("pcm_") or "dts-hd ma" in prof.lower()
+    return {"lang": language(lang), "codec": codec or None,
+            "channels": channel_count(lay.group(1)) if lay else None, "lossless": lossless}
+
+
 def parse(text: str) -> dict:
-    out = {"duration_s": None, "audio": [], "subs": [], "height": None}
+    out = {"duration_s": None, "audio": [], "audio_tracks": [], "subs": [], "width": None,
+           "height": None, "res": None}
     m = _DUR.search(text)
     if m:
         out["duration_s"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
     for lang, kind, rest in _STREAM.findall(text):
         if kind == "Audio":
             out["audio"].append(language(lang))
+            out["audio_tracks"].append(_audio_track(lang, rest))
         elif kind == "Subtitle":
             out["subs"].append(language(lang))
         elif out["height"] is None and "attached pic" not in rest:
             d = _DIM.search(rest)
             if d:
-                out["height"] = int(d.group(2))
+                out["width"], out["height"] = int(d.group(1)), int(d.group(2))
+                out["res"] = res_class(out["width"], out["height"])
     return out
 
 

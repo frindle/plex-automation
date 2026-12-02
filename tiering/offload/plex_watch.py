@@ -208,7 +208,9 @@ def _call(path, params):
 
 class WatchState:
     """The watched flag and resume point of a library item, carried over when a file swap gives
-    the item another ratingKey (`substitute.settle_plex`). Same name, same item: nothing to do."""
+    the item another ratingKey (`substitute.settle_plex`). Same name, same item: nothing to do.
+    Every call is made with the server's token, so what is carried over is the server owner's
+    watched flag and resume point; another user's state does not move with it."""
 
     @staticmethod
     def snapshot(rk):
@@ -223,6 +225,16 @@ class WatchState:
             if path in (it.get("files") or []):
                 return it["ratingKey"]
         return None
+
+    @staticmethod
+    def rating_keys(paths):
+        """{path: ratingKey} for the given file paths, from ONE listing of the library."""
+        want, out = set(paths), {}
+        for it in library_items():
+            for f in it.get("files") or []:
+                if f in want:
+                    out[f] = it["ratingKey"]
+        return out
 
     @staticmethod
     def apply(rk, state):
