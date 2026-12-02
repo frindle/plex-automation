@@ -113,7 +113,7 @@ def test_import_timeout():
 def test_wrong_key_does_not_leak_key():
     s = FakeAltMount("x")
     try:
-        with pytest.raises(am.ImportFailed) as e:
+        with pytest.raises(am.AltMountAuthError) as e:
             importer(s, key="z" * 32).import_nzb(make_nzb(["a@x"]), "n")
     finally:
         s.close()

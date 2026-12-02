@@ -48,7 +48,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 NZB_MAX = 100 * 1024 * 1024
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -158,6 +158,14 @@ class Release:
     indexer: str  # label only
     resolution: int
     link: str = field(default="", repr=False)  # may carry the key; never log
+    # What the indexer says the listing is (its tvdbid, season and episode attributes), None
+    # when it does not say. Not part of the listing's identity.
+    tvdbid: int | None = field(default=None, compare=False, repr=False)
+    season: int | None = field(default=None, compare=False, repr=False)
+    episode: int | None = field(default=None, compare=False, repr=False)
+    # Found by the episode search's title fallback (the indexer did not know the tvdbid): a
+    # same-named show may be in it, so it is never a restore path or a twin
+    fallback: bool = field(default=False, compare=False, repr=False)
 
 
 def load_indexers(raw: str | None = None) -> list[Indexer]:
@@ -184,6 +192,17 @@ def parse_resolution(title: str) -> int:
         return 2160
     m = _RES.search(title)
     return int(m.group(1)) if m else 0
+
+
+# The listing attributes kept on a Release, and the forms an indexer writes them in: "S02",
+# "2", "E05", "05". Anything else ("05/12" for a daily show, a tvdbid of 0) is not said.
+_SAID = {"tvdbid": re.compile(r"0*([1-9][0-9]{0,9})"), "season": re.compile(r"[sS]?0*([0-9]{1,4})"),
+         "episode": re.compile(r"[eE]?0*([0-9]{1,4})")}
+
+
+def _said_int(name: str, value: str | None) -> int | None:
+    m = _SAID[name].fullmatch((value or "").strip())
+    return int(m.group(1)) if m else None
 
 
 def _clean(s: str) -> str:
@@ -480,8 +499,11 @@ class NewznabClient:
             errors = {str(n): int(c) for n, c in (d.get("errors") or {}).items()}
             bad = {}
             for k, w in (d.get("bad") or {}).items():
+                ttl = []  # a mark's own lifetime, when it is not BAD_TTL_S (see strike)
                 if isinstance(w, (list, tuple)):
                     first, last = float(w[0]), float(w[1])
+                    if len(w) > 2 and w[2] is not None:
+                        ttl = [float(w[2])]
                 else:  # a single time: a mark that was confirmed
                     last = float(w)
                     first = last - BAD_CONFIRM_S
@@ -489,7 +511,7 @@ class NewznabClient:
                 # confirms the mark) survives the clamp
                 shift = max(0.0, last - now)
                 clamped = clamped or shift > 0
-                bad[str(k)] = [min(first, last) - shift, last - shift]
+                bad[str(k)] = [min(first, last) - shift, last - shift, *ttl]
             attempts = {str(k): (min(float(v[0]), now), int(v[1]))
                         for k, v in (d.get("attempts") or {}).items()}
         except (OSError, ValueError, TypeError, AttributeError, IndexError):
@@ -545,14 +567,18 @@ class NewznabClient:
                 self._bad.popitem(last=False)
             self._save_state()
 
-    def strike(self, rel: Release) -> None:
+    def strike(self, rel: Release, ttl: float | None = None) -> None:
         """The release's NZB came back but is unusable (no byte counts, the wrong size). The
         same bytes come back every time, so unlike a missing NZB (maybe a maintenance page)
-        there is nothing to confirm: it counts as bad at once, until BAD_TTL_S passes."""
+        there is nothing to confirm: it counts as bad at once, until BAD_TTL_S passes (or
+        ``ttl`` seconds, for a mark the caller knows lasts longer)."""
         with self._sync():
             key, now = self._bad_key(rel), self._wall()
-            self._bad.pop(key, None)
-            self._bad[key] = [now - BAD_CONFIRM_S, now]
+            old = self._bad.pop(key, None)
+            if old and len(old) > 2 and now - old[1] < old[2]:
+                ttl = max(ttl or BAD_TTL_S, old[2])  # a live longer mark is not cut short
+            own = [float(ttl)] if ttl and ttl != BAD_TTL_S else []
+            self._bad[key] = [now - BAD_CONFIRM_S, now, *own]
             while len(self._bad) > _BAD_MAX:
                 self._bad.popitem(last=False)
             self._save_state()
@@ -570,7 +596,8 @@ class NewznabClient:
         self._refresh()
         with self._lock:
             e = self._bad.get(self._bad_key(rel))
-            return bool(e) and e[1] - e[0] >= BAD_CONFIRM_S and self._wall() - e[1] < BAD_TTL_S
+            ttl = e[2] if e and len(e) > 2 else BAD_TTL_S
+            return bool(e) and e[1] - e[0] >= BAD_CONFIRM_S and self._wall() - e[1] < ttl
 
     def _indexer_wide(self, rel: Release) -> bool:
         """Strike a release for a non-NZB answer; True when this makes the indexer the
@@ -736,10 +763,12 @@ class NewznabClient:
         elif not out and tv and tvdb_id and title and season is not None and episode is not None:
             # tvdbid+season+ep found nothing (an indexer that does not know the id, or maps
             # the episode another way): ask by title once, the episode twin of the movie
-            # fallback above. Costs one search only when the first returned nothing.
+            # fallback above. Costs one search only when the first returned nothing. A title
+            # search can find a same-named show, so what it finds is marked: it may be the
+            # exact NZB (which the byte compare proves), never a restore path or a twin.
             p = {k: v for k, v in p.items() if k not in ("tvdbid", "offset")}
             p["q"] = title
-            out = self._read_pages(ix, p, limit)
+            out = [replace(r, fallback=True) for r in self._read_pages(ix, p, limit)]
         return out
 
     def _read_pages(self, ix: Indexer, p: dict, limit: int) -> list[Release]:
@@ -845,14 +874,19 @@ class NewznabClient:
         if enc is not None:
             link = enc.get("url") or link
             size = int(enc.get("length") or 0)
+        said: dict = {}
         for a in it:
             if a.tag.endswith("}attr"):
                 if a.get("name") == "size":
                     size = int(a.get("value") or size)
                 elif a.get("name") == "guid" and not guid:
                     guid = a.get("value") or ""
+                elif a.get("name") in _SAID:
+                    said[a.get("name")] = _said_int(a.get("name"), a.get("value"))
         # the link holds the API key: it is never a fallback for the guid
-        return Release(title, guid, size, ix.name, parse_resolution(title), link)
+        return Release(title, guid, size, ix.name, parse_resolution(title), link,
+                       tvdbid=said.get("tvdbid"), season=said.get("season"),
+                       episode=said.get("episode"))
 
     # -- fetch
     def fetch_nzb(self, rel: Release) -> bytes:

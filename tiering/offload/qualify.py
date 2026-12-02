@@ -54,7 +54,7 @@ from xml.etree.ElementTree import ParseError
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
 from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches, edition_of, language_tags)
-from .newznab import _clean as _nz_clean
+from .newznab import _after_title, _clean as _nz_clean
 from .nntp_stat import NntpUnavailable, ProviderCfg
 from .usenet_read import CannotTell, UsenetFile
 
@@ -83,10 +83,15 @@ SIZE_RATIO_MAX = 1.25
 # Loose candidates: when no listing carries the local release's name (an obfuscated upload,
 # a renamed re-post), a few listings of about the right size are tried anyway. The name was
 # only ever a filter; the byte-for-byte compare after import is the proof, so a wrong guess
-# costs one grab and an early-failing import. At most LOOSE_GRABS candidates are ever
-# considered for a row (struck ones included, so a struck pair is not replaced for
-# BAD_TTL_S), which bounds the grabs spent on guesses.
+# costs one grab, one import and (another size) one HEAD. The best LOOSE_POOL listings by
+# rank are all a row ever tries (struck ones included, so a row with many same-size uploads
+# does not grab a new guess every night); struck ones are skipped, and of the rest at most
+# LOOSE_GRABS are tried in one qualify. A guess shown not to be L (another size, other bytes)
+# is struck for LOOSE_REFUTED_TTL_S, one AltMount cannot import for BAD_TTL_S. With every one
+# struck the row is a plain no_exact_nzb again, which the runner searches again in a week.
 LOOSE_GRABS = 2
+LOOSE_POOL = 4
+LOOSE_REFUTED_TTL_S = 30 * 86400.0  # its NZB does not change: it would fail the same way
 LOOSE_RATIO_MIN = 0.99
 LOOSE_RATIO_MAX = 1.15
 LOOSE_RATIO_TYPICAL = 1.03  # yEnc plus a little par2: listings nearest this rank first
@@ -322,6 +327,12 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
                              ident["season"], ident["episode"]):
             drop(rel, "another title", named=False)
             continue
+        if getattr(rel, "fallback", False):
+            drop(rel, "found by a title search only")  # maybe a same-named show
+            continue
+        if not _same_show(rel, ident):
+            drop(rel, "another show by its year or the indexer's attributes")
+            continue
         if rel.resolution < floor:
             below += 1
             drop(rel, "below the quality floor")
@@ -461,6 +472,8 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
     for rel in _find_exact(found, name, size):
         if own_link and rel.link == own_link:
             continue
+        if getattr(rel, "fallback", False):
+            continue  # found by a title search only: maybe a same-named show
         if grabs <= 0:
             break
         grabs -= 1
@@ -502,11 +515,19 @@ def _same_samples(reader, remote_path: str, lib_path: str, size: int) -> bool:
     return True
 
 
-def _strike(indexers, rel) -> None:
+def _strike(indexers, rel, ttl: float | None = None) -> None:
     """An unusable NZB (bad byte counts, the wrong size, an upload that is not L) marks its
-    listing bad at once, until BAD_TTL_S passes, when the client keeps such marks."""
+    listing bad at once, until BAD_TTL_S (or ``ttl`` seconds) passes, when the client keeps
+    such marks."""
     fn = getattr(indexers, "strike", None)
-    if fn:
+    if not fn:
+        return
+    if ttl is None:
+        fn(rel)
+        return
+    try:
+        fn(rel, ttl=ttl)
+    except TypeError:  # a client that keeps one lifetime for every mark
         fn(rel)
 
 
@@ -518,13 +539,66 @@ def size_in_ratio(size: int, local_size: int | None) -> bool:
     return SIZE_RATIO_MIN <= size / local_size <= SIZE_RATIO_MAX
 
 
+def _same_name(title: str, name: str) -> bool:
+    """Is a listing called ``title`` named like the release ``name``? Cleaned two ways, and
+    either agreeing is a match: punctuation and "&" dropped ("Foo.&.Bar" is "Foo.Bar"), or
+    the indexer search's way, apostrophes dropped and "&" read as "and" ("Rock.&.Roll" is
+    "Rock.and.Roll")."""
+    return _clean(title) == _clean(name) or _nz_clean(title) == _nz_clean(name)
+
+
 def _find_exact(found, name: str, local_size: int | None = None):
-    """Listings with the exact cleaned title and, when the local size is known, a listing
-    size within the sane ratio of it (same title, other edition: skipped)."""
-    want = _nz_clean(name)
+    """Listings named like the release (``_same_name``) and, when the local size is known, a
+    listing size within the sane ratio of it (same title, other edition: skipped)."""
     for rel in found:
-        if _nz_clean(rel.title) == want and size_in_ratio(getattr(rel, "size", 0), local_size):
+        if _same_name(rel.title, name) and size_in_ratio(getattr(rel, "size", 0), local_size):
             yield rel
+
+
+# Words after a "-" in a release name that are no release group: the tail of a source tag
+# (WEB-DL, Blu-Ray, HD-DVD, DTS-HD) or a re-poster's tag.
+_NOT_GROUP = frozenset({"dl", "ray", "rip", "dvd", "hd", "web", "obfuscated", "scrambled",
+                        "xpost", "repost", "rp", "postbot"})
+
+
+def _dash_words(name: str) -> list:
+    """The word right after each "-" of a release name, last first (lowercase)."""
+    out = []
+    for part in reversed(name.split("-")[1:]):
+        m = re.match(r"[A-Za-z0-9]+", part)
+        if m:
+            out.append(m.group().lower())
+    return out
+
+
+def _group(name: str) -> str | None:
+    """The release group of a release name ("...x264-GRP" is "grp"), or None."""
+    return next((w for w in _dash_words(name) if w not in _NOT_GROUP), None)
+
+
+def _num(v) -> int | None:
+    if v is None or isinstance(v, bool):
+        return None
+    m = re.search(r"[0-9]+", str(v))
+    return int(m.group()) if m else None
+
+
+def _same_show(rel, ident: dict) -> bool:
+    """False when a listing is another show by what it says of itself. The indexer's own
+    tvdbid, season and episode attributes, when it sends them, must be the row's. And for an
+    episode without a tvdb id (searched by title alone), a year between the title and the
+    episode number must be the row's year: "Show.2019.S02E05" is a same-named show of 2019,
+    and a row without a year takes no such listing."""
+    tvdb = _num(ident.get("tvdb_id")) or None
+    for theirs, ours in ((getattr(rel, "tvdbid", None), tvdb),
+                         (getattr(rel, "season", None), _num(ident.get("season"))),
+                         (getattr(rel, "episode", None), _num(ident.get("episode")))):
+        if theirs is not None and ours is not None and theirs != ours:
+            return False
+    if tvdb or ident.get("season") is None or ident.get("episode") is None:
+        return True
+    m = re.match(r"((?:19|20)[0-9]{2}) ", _after_title(rel.title, ident.get("title")) + " ")
+    return m is None or _num(ident.get("year")) == int(m.group(1))
 
 
 def _looks_obfuscated(title: str) -> bool:
@@ -534,28 +608,37 @@ def _looks_obfuscated(title: str) -> bool:
     return len(parts) == 1 and len(parts[0]) >= 16 and any(c.isdigit() for c in parts[0])
 
 
-def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: int = LOOSE_GRABS):
+def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: int = LOOSE_GRABS,
+                *, is_bad=None, pool: int = LOOSE_POOL):
     """Up to ``limit`` listings that are not named like the local release but could be it,
     best first. Needs a known local size and a known listing size near it (0.99-1.15, where
-    NZB overhead puts a real upload). Ranked: the same title (and cut, language) first, then
-    obfuscated names; nearest the typical overhead first inside a tier. A listing with a
-    different, readable name (another title, another cut) is never a candidate. This only
+    NZB overhead puts a real upload). Ranked: the same title, release group, cut and language
+    first, then obfuscated names; nearest the typical overhead first inside a tier. A listing
+    with a different, readable name (another title, group or cut) is never a candidate, nor
+    one the indexer says is another show (``_same_show``), nor one only a title search found
+    (``Release.fallback``). Of the best ``pool`` (struck ones included: the most a row ever
+    tries), those ``is_bad`` says are struck are dropped before ``limit`` is applied. This only
     chooses what to grab; identity is proven after import, as for any candidate."""
     if not local_size or local_size <= 0:
         return []
-    want = _nz_clean(name)
     title = ident.get("title")
     own_ed = edition_of(name, title)
     own_lang = language_tags(name, title)
+    own_group = _group(name)
     ranked = []
     for rel in found:
+        if getattr(rel, "fallback", False):
+            continue
         size = getattr(rel, "size", 0) or 0
         if size <= 0 or not LOOSE_RATIO_MIN <= size / local_size <= LOOSE_RATIO_MAX:
             continue
-        if _nz_clean(rel.title) == want:
+        if _same_name(rel.title, name):
             continue  # an exact listing: the exact pass owns it
-        if (title and title_matches(rel.title, title, ident.get("year"),
-                                    ident.get("season"), ident.get("episode"))
+        if not _same_show(rel, ident):
+            continue
+        if (title and own_group and own_group in _dash_words(rel.title)
+                and title_matches(rel.title, title, ident.get("year"),
+                                  ident.get("season"), ident.get("episode"))
                 and edition_of(rel.title, title) == own_ed
                 and language_tags(rel.title, title) == own_lang):
             tier = 0
@@ -565,7 +648,10 @@ def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: in
             continue
         ranked.append((tier, abs(size / local_size - LOOSE_RATIO_TYPICAL), rel))
     ranked.sort(key=lambda t: (t[0], t[1]))
-    return [r for _, _, r in ranked[:limit]]
+    picked = [r for _, _, r in ranked[:pool]]
+    if is_bad is not None:
+        picked = [r for r in picked if not is_bad(r)]
+    return picked[:limit]
 
 
 def nzb_problem(raw: bytes, local_size: int | None) -> str | None:
@@ -860,6 +946,17 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             _strike(indexers, rel)
         return fail("nzb", "nzb_bad", why=why)
 
+    def refuted(step: str, reason: str, **info) -> QualifyResult:
+        """The listing grabbed is shown not to be L, and is struck. A loose guess that was
+        the last one left (the rest struck too) leaves the row where it was without loose
+        candidates: no exact NZB, which the runner searches again in a week, not nightly.
+        ``refuted`` keeps what showed it."""
+        if via == "loose" and memo and not _find_loose(
+                memo[0], name, identity(row), local_size,
+                is_bad=getattr(indexers, "is_bad", None)):
+            return fail(step, "no_exact_nzb", refuted=reason, **info)
+        return fail(step, reason, **info)
+
     # 1. exact NZB
     nzb_path = row.get("nzb_path")
     nzb_bytes = None
@@ -888,8 +985,17 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 return fail("nzb", "nzb_unsure", why="indexers failed")
             unsure = bool(getattr(found, "partial", False))  # an indexer was not asked
             others = unsure  # trouble that is not the row's
+            if found and all(getattr(r, "fallback", False) for r in found):
+                # only the episode search's title fallback found anything. None of it may be
+                # a restore path (Release.fallback), so step 5 cannot pass: not worth a grab,
+                # an import and a whole-file read. The row is where it was without the fallback
+                note_attempt("keep" if unsure else "reset")
+                if unsure:
+                    return fail("nzb", "nzb_unsure")
+                return fail("nzb", "no_exact_nzb", why="found by a title search only")
             exact = list(_find_exact(found, name, local_size))
-            loose = [] if exact else _find_loose(found, name, identity(row), local_size)
+            loose = [] if exact else _find_loose(found, name, identity(row), local_size,
+                                                  is_bad=getattr(indexers, "is_bad", None))
             if loose:
                 via = "loose"
             for rel in exact or loose:
@@ -928,6 +1034,15 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                     if fails >= MAX_FAILED_GRABS:
                         break
             if nzb_bytes is None:
+                if via == "loose" and not getattr(found, "partial", False):
+                    # a complete search and no listing named like the release: without loose
+                    # candidates this row is no_exact_nzb, searched again in a week. A guess
+                    # not grabbed tonight (a spent grab budget, an indexer error, no NZB behind
+                    # it) does not make it unsure (which holds the indexers for every row) nor
+                    # count as the row's own failing nights
+                    note_attempt("reset")
+                    return fail("nzb", "no_exact_nzb", why="loose candidates not grabbed",
+                                candidates=len(loose))
                 if unsure and items and not others:
                     # every candidate failed as an item: the row's own trouble. A few nights
                     # of it and the release is called gone, so the row is not retried for ever
@@ -952,6 +1067,12 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     try:
         remote_path = importer.import_nzb(nzb_bytes, name)
     except (ImportFailed, ImportTimeout, AltMountAuthError) as e:
+        if via == "loose" and grabbed is not None and not isinstance(e, AltMountAuthError):
+            # a guess AltMount cannot import (a passworded or broken set, no media file in
+            # it): struck, so it is not grabbed and imported again every night
+            _strike(indexers, grabbed)
+            return refuted("import", "import_failed", error=type(e).__name__, via=via,
+                           struck=True)
         return fail("import", "import_failed", error=type(e).__name__)
     except (AltMountError, OSError) as e:
         # AltMount did not answer (connection refused, a 5xx, bad json, mid-restart): its
@@ -961,21 +1082,45 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         return fail("import", "import_failed", error=type(e).__name__)
     steps["import"] = {"ok": True}
     fields["remote_path"] = remote_path
+    # a listing shown not to be L is struck: the next qualify tries the next candidate. A
+    # loose guess stays struck longer, its NZB would fail the same way
+    refuted_ttl = LOOSE_REFUTED_TTL_S if via == "loose" else None
+
+    # 2a. a remote copy of another size is not L. One HEAD tells, before the search of 2b
+    # and before step 3 spends the read budget, the night's byte cap and whole-file reads
+    lib_path = row.get("lib_path")
+    if lib_path:
+        try:
+            remote_size = reader.size(remote_path)
+        except _ERRORS:
+            remote_size = None  # step 3 asks again and reports it
+        lsize = local_size_of(lib_path)
+        if remote_size is not None and lsize >= 0 and remote_size != lsize:
+            info = {"chunks": 0, "rereads": 0, "fixed": 0, "first_bad": None,
+                    "zero_filled": False, **({"via": via} if via else {})}
+            if grabbed is not None:
+                _strike(indexers, grabbed, refuted_ttl)
+                info["struck"] = True
+            return refuted("hash", "hash_mismatch", kind="size", remote_size=remote_size,
+                           local_size=lsize, **info)
 
     # 2b. the whole-file read below costs a night's byte budget: first make sure the
     # indexers can answer step 5. With a stored NZB step 1 searched nothing, so the first
     # search of this qualify would come after the read. It is memoized: step 5 reuses it.
     try:
-        searched()
+        found = searched()
     except IndexersUnavailable:
         return fail("restore", "restore_check_unsure", why="indexers unavailable")
     except NewznabError:
         return fail("restore", "restore_check_unsure", why="indexers failed")
     except _ERRORS as e:
         return fail("restore", "restore_check_failed", error=type(e).__name__)
+    if found and all(getattr(r, "fallback", False) for r in found):
+        # a stored NZB, and only the title fallback found anything: no restore path can be
+        # among it (Release.fallback), so the whole-file read would be spent for nothing
+        return fail("restore", "no_restore_path", count=0, why="found by a title search only")
 
     # 3. the local file and the remote copy, both read in full now
-    lib_path = row.get("lib_path")
     if not lib_path:
         return fail("hash", "no_lib_path")
     if reads is not None and not reads.take():  # the rolling cap on background whole-file reads
@@ -1025,11 +1170,11 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         # reading this one in full every night. With none left, the grab-failed nights run
         # out to no_exact_nzb; the strike lapses after BAD_TTL_S and the listing is tried again.
         if grabbed is not None:
-            _strike(indexers, grabbed)
+            _strike(indexers, grabbed, refuted_ttl)
             info["struck"] = True
-        return fail("hash", "hash_mismatch", kind=cmp["result"], remote_size=cmp["remote_size"],
-                    local_size=cmp["local_size"],
-                    **({"usenet": cmp["usenet"]} if cmp.get("usenet") else {}), **info)
+        return refuted("hash", "hash_mismatch", kind=cmp["result"],
+                       remote_size=cmp["remote_size"], local_size=cmp["local_size"],
+                       **({"usenet": cmp["usenet"]} if cmp.get("usenet") else {}), **info)
     steps["hash"] = {"ok": True, **info}
 
     # 4. every segment on both providers
