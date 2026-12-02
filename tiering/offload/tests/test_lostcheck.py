@@ -1,6 +1,5 @@
 """lostcheck.confirm: one failed promote is never proof the exact copy is gone."""
 import json
-import os
 
 from fakes_intake import FakeState
 from tiering.offload import lostcheck
