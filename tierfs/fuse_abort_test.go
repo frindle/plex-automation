@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -16,6 +17,10 @@ import (
 // side stops answering, the reader sits uninterruptibly in the kernel and the
 // dead mount can hang other tools. These helpers abort the mount's FUSE
 // connection (which fails pending requests with ENOTCONN) and detach the mount.
+
+// abortedMounts records mountpoints that were aborted on purpose, so cleanup
+// does not report the failed unmount that follows as a second error.
+var abortedMounts sync.Map
 
 // fuseConnID returns the FUSE connection id for a mount's st_dev: the minor
 // number of the device, decoded the way glibc's minor() does on Linux.
@@ -36,6 +41,7 @@ func mountConnID(mnt string) (uint64, error) {
 // abortAndDetach aborts FUSE connection id (when its control file exists and
 // is writable) and lazily unmounts mnt. It returns what it did, for logging.
 func abortAndDetach(mnt string, id uint64, haveID bool) string {
+	abortedMounts.Store(mnt, true)
 	var did []string
 	if haveID {
 		p := "/sys/fs/fuse/connections/" + strconv.FormatUint(id, 10) + "/abort"
@@ -103,7 +109,7 @@ func TestFuseConnID(t *testing.T) {
 		{0x0000_0000_0000_0000, 0},
 		{0xabc_00, 0},              // major only
 		{(0x12 << 8) | 0x34, 0x34}, // major 0x12, minor 0x34
-		{0x1_0000_0000 | 0x7, 0x7}, // high major bits ignored
+		{1<<44 | 0x7, 0x7},         // high major bits are not part of the minor
 	}
 	for _, c := range cases {
 		if got := fuseConnID(c.dev); got != c.want {

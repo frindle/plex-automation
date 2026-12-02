@@ -103,6 +103,11 @@ func startFuse(t *testing.T, mod func(*Config)) *fuseEnv {
 	stopWatchdog := startFuseWatchdog(t, cfg.Mount, connID, haveID, watchdogDelay(t))
 	t.Cleanup(func() {
 		stopWatchdog()
+		if _, aborted := abortedMounts.Load(cfg.Mount); aborted {
+			// Already aborted and detached; just stop the server's goroutines.
+			srv.Close()
+			return
+		}
 		var err error
 		for i := 0; i < 20; i++ {
 			if err = srv.Close(); err == nil {
