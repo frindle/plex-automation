@@ -223,6 +223,12 @@ _LEAD_GROUP = re.compile(r"^\s*\[[^\]]*\]\s*")
 _DATE = re.compile(r"(?<![0-9])((?:19|20)\d{2})[ ._-](0?[1-9]|1[0-2])[ ._-](0?[1-9]|[12][0-9]|3[01])(?![0-9])")
 
 
+def _qualifier(title: str) -> str | None:
+    """The cleaned "(2019)" or "(US)" the arr adds to a title, None when it adds none."""
+    m = _TAIL_QUAL.search(title or "")
+    return _clean(m.group(0).strip(" ()")) if m and _TAIL_QUAL.sub("", title or "").strip() else None
+
+
 def base_title(title: str) -> str:
     """A series title as the arr shows it, without the "(2019)" or "(US)" it adds to tell
     same-named shows apart; release names do not carry it in that form."""
@@ -231,7 +237,7 @@ def base_title(title: str) -> str:
 
 
 def _squash(s: str) -> str:
-    """Join runs of single letters ("s h i e l d" from "S.H.I.E.L.D.") into one word."""
+    """Join runs of single letters ("q r s t" from "Q.R.S.T.") into one word."""
     out, run = [], []
     for w in s.split():
         if len(w) == 1 and w.isalpha():
@@ -254,32 +260,60 @@ def _drop_the(s: str) -> str:
     return s[4:] if s.startswith("the ") and len(s) > 4 else s
 
 
+def _forms_q(title: str, alt_titles=()) -> list[tuple[str, str | None]]:
+    """(form, qualifier) pairs: ``qualifier`` is the "(year)" / "(country)" a form had taken
+    off its title, which a release naming the show may repeat but may not contradict."""
+    out: list[tuple[str, str | None]] = []
+    for t in [title, *(alt_titles or ())]:
+        if not isinstance(t, str) or not t.strip():
+            continue
+        for cand, qual in ((t, None), (base_title(t), _qualifier(t))):
+            k = _title_key(cand)
+            for f in (k, _drop_the(k)):
+                if f and all(f != g for g, _ in out):
+                    out.append((f, qual))
+    return out
+
+
 def title_forms(title: str, alt_titles=()) -> list[str]:
     """Every cleaned way a release may spell a series: its title, the title without the
     arr's "(year)" / "(country)" suffix, each alternate title (the arr's own list of scene
     and foreign names) the same way, each also without a leading "The"."""
-    out: list[str] = []
-    for t in [title, *(alt_titles or ())]:
-        if not isinstance(t, str) or not t.strip():
-            continue
-        for cand in (t, base_title(t)):
-            k = _title_key(cand)
-            for f in (k, _drop_the(k)):
-                if f and f not in out:
-                    out.append(f)
-    return out
+    return [f for f, _ in _forms_q(title, alt_titles)]
+
+
+def _rest_q(release_title: str, forms) -> tuple[str, str | None] | None:
+    """What follows the title in the release name (cleaned), and the qualifier its form
+    took off, by the first form that fits. The release's own leading "The" is not dropped:
+    "The.Zorb" is not a release of "Zorb"."""
+    rel = _title_key(_LEAD_GROUP.sub("", release_title or ""))
+    for want, qual in forms:
+        if rel == want:
+            return "", qual
+        if rel.startswith(want + " "):
+            return rel[len(want):].strip(), qual
+    return None
 
 
 def _rest_of(release_title: str, forms: list[str]) -> str | None:
-    """What follows the title in the release name (cleaned), by the first form that fits."""
-    rel = _title_key(_LEAD_GROUP.sub("", release_title or ""))
-    for r in (rel, _drop_the(rel)):
-        for want in forms:
-            if r == want:
-                return ""
-            if r.startswith(want + " "):
-                return r[len(want):].strip()
-    return None
+    got = _rest_q(release_title, [(f, None) for f in forms])
+    return None if got is None else got[0]
+
+
+def _lead_ok(rest: str, qual: str | None, year) -> str | None:
+    """``rest`` without a leading year or country word, or None when the one there
+    contradicts the qualifier a stripped "(2003)" / "(US)" suffix was ("Gloop.Town.1978" is not
+    "Gloop Town (2003)"; the row's own year is allowed too). A title that took nothing off
+    lets a leading year or two-letter word go, as a release may carry one."""
+    m = re.match(r"((?:19|20)\d{2}|[a-z]{2})(?= |$)", rest)
+    if not m:
+        return rest
+    lead = m.group(1)
+    if qual is not None:
+        allowed = {qual} | ({str(year)} if year else set())
+        if lead not in allowed:
+            return None
+    return rest[m.end():].strip()
 
 
 def title_matches(release_title: str, title: str, year: int | None = None,
@@ -296,27 +330,29 @@ def title_matches(release_title: str, title: str, year: int | None = None,
     was released under, when the arr numbers it differently now), by air date for a daily
     show, or by absolute number for an anime. The title may be spelled any way
     ``title_forms`` lists (the arr's alternate titles included); a season 0 special is a
-    season like another.
+    season like another. When a title's "(year)" or "(country)" suffix was taken off to
+    match, a year or country in the release must be that suffix (or the row's year).
     """
-    rest = _rest_of(release_title, title_forms(title, alt_titles))
-    if rest is None:
+    got = _rest_q(release_title, _forms_q(title, alt_titles))
+    if got is None:
         return False
+    rest, qual = got
     nums = [(season, episode), *alt_numbers] if season is not None and episode is not None \
         else list(alt_numbers)
     if nums or air_date or absolute is not None:
+        body = _lead_ok(rest, qual, year)
+        if body is None:
+            return False
         for sn, ep in nums:
-            pat = (rf"^(?:(?:19|20)\d{{2}} |[a-z]{{2}} )?(?:s0*{int(sn)}e0*{int(ep)}|{int(sn)}x0*{int(ep)})"
-                   r"(?![0-9])")
-            if re.search(pat, rest):
+            if re.search(rf"^(?:s0*{int(sn)}e0*{int(ep)}|{int(sn)}x0*{int(ep)})(?![0-9])", body):
                 return True
         if air_date:
             m = re.fullmatch(r"((?:19|20)\d{2})-(\d{2})-(\d{2})", air_date.strip())
-            if m and re.search(rf"^(?:[a-z]{{2}} )?{m.group(1)} 0*{int(m.group(2))} 0*{int(m.group(3))}(?![0-9])",
-                               rest):
+            drest = rest[3:] if re.match(r"[a-z]{2} ", rest) and qual in (None, rest[:2]) else rest
+            if m and re.search(rf"^{m.group(1)} 0*{int(m.group(2))} 0*{int(m.group(3))}(?![0-9])", drest):
                 return True
         if absolute is not None:
-            if re.search(rf"^(?:(?:19|20)\d{{2}} )?(?:e|ep|episode )?0*{int(absolute)}(?:v\d)?(?![0-9])",
-                         rest):
+            if re.search(rf"^(?:e|ep|episode )?0*{int(absolute)}(?:v\d)?(?![0-9])", body):
                 return True
         return False
     if year:
@@ -324,18 +360,27 @@ def title_matches(release_title: str, title: str, year: int | None = None,
     return rest == "" or _STOP.match(rest.split(" ", 1)[0]) is not None
 
 
+# A word after "S01" that says the release is not the season's pack: one episode, extras
+_NOT_PACK = re.compile(r"(?:e\d*|ep\d*|extras?|bonus|featurettes?|part|pt\d*|disc\d*|sample)(?: |$)")
+
+
 def pack_matches(release_title: str, title: str, season: int, alt_titles=()) -> bool:
     """True when ``release_title`` is a season pack that holds ``season`` of the series: "S02",
     "Season 2", a range "S01-S04" or "S01 S04", or a complete-series pack. A single episode
-    ("S02E05") is not a pack."""
-    rest = _rest_of(release_title, title_forms(title, alt_titles))
+    ("S02E05", "S02.E05"), extras or one part of a season are not a pack."""
+    got = _rest_q(release_title, _forms_q(title, alt_titles))
+    if got is None:
+        return False
+    rest, qual = got
+    rest = _lead_ok(rest, qual, None)
     if rest is None:
         return False
-    rest = re.sub(r"^(?:19|20)\d{2} ", "", rest)
     if re.match(r"complete(?: |$)", rest):
         return True
     m = re.match(r"(?:s0*(\d+)(?![0-9e])|season 0*(\d+)(?![0-9]))(?: (?:to )?s0*(\d+)(?![0-9e]))?", rest)
     if not m:
+        return False
+    if _NOT_PACK.match(rest[m.end():].strip()):
         return False
     lo = int(m.group(1) or m.group(2))
     hi = int(m.group(3)) if m.group(3) else lo
@@ -881,10 +926,11 @@ class NewznabClient:
             out = [replace(r, fallback=True) for r in self._read_pages(ix, p, limit)]
         if not out and tv and title and absolute is not None:
             # an anime is released by absolute number ("Title - 123"), which tvsearch does not
-            # take: ask by title and number the way Sonarr's anime search does. The title can
-            # find a same-named show, so what it finds is marked like the fallback above.
+            # take: ask by title and number the way Sonarr's anime search does. Not marked as
+            # the title fallback: the caller keeps only a listing whose title AND number are the
+            # row's (``title_matches`` with the absolute number), as an anime has no other id.
             p = {"t": "search", "limit": limit, "extended": 1, "q": f"{title} {int(absolute):02d}"}
-            out = [replace(r, fallback=True) for r in self._read_pages(ix, p, limit)]
+            out = self._read_pages(ix, p, limit)
         return out
 
     def _read_pages(self, ix: Indexer, p: dict, limit: int) -> list[Release]:
@@ -1135,8 +1181,21 @@ def nzb_segment_ids(nzb_bytes: bytes) -> frozenset[str]:
     return frozenset(ids)
 
 
+def _subject_name(subject: str) -> str:
+    """The file name in an NZB file's subject: the quoted one, else the subject without its
+    yEnc part counter ("(1/40)", "[01/40]") and the word yEnc."""
+    m = re.search(r'"([^"]+)"', subject)
+    if m:
+        return m.group(1)
+    return re.sub(r"\(\d+/\d+\)|\[\d+/\d+\]|\byenc\b", " ", subject, flags=re.I)
+
+
+_SAMPLE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])")
+
+
 def _same_key(subject: str) -> str:
-    return _title_key(re.sub(r"\.(?:mkv|mp4|avi|m4v|ts|rar|r\d\d|par2|nfo|sfv|\d{3})\b", " ", subject.lower()))
+    return _title_key(re.sub(r"\.(?:mkv|mp4|avi|m4v|ts|rar|r\d\d|par2|nfo|sfv|\d{3})\b", " ",
+                             _subject_name(subject).lower()))
 
 
 def episode_nzb(raw: bytes, season: int | None, episode: int | None, *, local_name: str | None = None,
@@ -1153,12 +1212,17 @@ def episode_nzb(raw: bytes, season: int | None, episode: int | None, *, local_na
     q = (lambda t: f"{{{ns}}}{t}") if ns else (lambda t: t)
     files = [f for f in root if f.tag == q("file")]
     keys = [_same_key(f.get("subject") or "") for f in files]
+    dashed = [" " + re.sub(r"\s+", " ", re.sub(r"[._]+", " ", _subject_name(f.get("subject") or "").lower())) + " "
+              for f in files]
 
-    def pick(test) -> list:
-        return [f for f, k in zip(files, keys) if test(k)]
+    def pick(test, source=None) -> list:
+        # a sample of the episode is another file, never the episode
+        return [f for f, k, d in zip(files, keys, dashed)
+                if not _SAMPLE.search(k) and test(d if source == "dashed" else k)]
 
     chosen: list = []
-    stem = _title_key(re.sub(r"\.[A-Za-z0-9]{2,4}$", "", local_name or "")) if local_name else ""
+    stem = _title_key(re.sub(r"\.(?:mkv|mp4|avi|m4v|ts|mov|wmv|mpe?g|webm)$", "", local_name or "",
+                             flags=re.I)) if local_name else ""
     if stem:
         chosen = pick(lambda k: f" {stem} " in f" {k} ")
     if not any(".par2" not in (f.get("subject") or "").lower() for f in chosen):
@@ -1166,16 +1230,20 @@ def episode_nzb(raw: bytes, season: int | None, episode: int | None, *, local_na
         if season is not None and episode is not None:
             nums.append((season, episode))
         nums += list(alt_numbers)
-        pats = [re.compile(rf"(?<![0-9a-z])(?:s0*{int(sn)} ?e0*{int(ep)}|{int(sn)}x0*{int(ep)})(?![0-9])")
-                for sn, ep in nums]
+        pats = [(re.compile(rf"(?<![0-9a-z])(?:s0*{int(sn)} ?e0*{int(ep)}|{int(sn)}x0*{int(ep)})(?![0-9])"),
+                 None) for sn, ep in nums]
         dm = re.fullmatch(r"((?:19|20)\d{2})-(\d{2})-(\d{2})", (air_date or "").strip())
         if dm:
-            pats.append(re.compile(rf"(?<![0-9]){dm.group(1)} 0*{int(dm.group(2))} 0*{int(dm.group(3))}(?![0-9])"))
+            pats.append((re.compile(rf"(?<![0-9]){dm.group(1)} 0*{int(dm.group(2))} 0*{int(dm.group(3))}(?![0-9])"),
+                         None))
         if absolute is not None:
-            pats.append(re.compile(rf"(?<![0-9a-z])(?:e|ep|episode )?0*{int(absolute)}(?:v\d)?(?![0-9a-z])"))
+            # in the file's own name: "Title - 123", or "E123" / "Episode 123"
+            pats.append((re.compile(
+                rf"(?:(?<![0-9a-z])(?:e|ep|episode )0*{int(absolute)}(?:v\d)?(?![0-9a-z])"
+                rf"|(?<=\s-\s)0*{int(absolute)}(?:v\d)?(?![0-9a-z]))"), "dashed"))
         chosen = []
-        for pat in pats:
-            chosen = pick(lambda k, pat=pat: pat.search(k) is not None)
+        for pat, source in pats:
+            chosen = pick(lambda k, pat=pat: pat.search(k) is not None, source)
             if any(".par2" not in (f.get("subject") or "").lower() for f in chosen):
                 break
     if not any(".par2" not in (f.get("subject") or "").lower() for f in chosen):

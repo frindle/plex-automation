@@ -82,18 +82,54 @@ def _durations(row):
 
 
 def _library_media(row):
-    """The Media of the library file itself: the ones whose part is not an optimized version
-    Plex made (kept under its "Plex Versions" folder). An item lists them in any order, so the
-    first Media can be the 720p copy of a 4K file."""
+    """The Media of the library files themselves: the ones whose part is not an optimized
+    version Plex made (kept under its "Plex Versions" folder). An item lists them in any
+    order, so the first Media can be the 720p copy of a 4K file."""
     media = row.get("Media") or []
     own = [m for m in media if not any("/plex versions/" in str(p.get("file") or "").lower()
                                        .replace("\\", "/") for p in (m.get("Part") or []))]
     return own or media
 
 
+_RES_RANK = {"sd": 1, "480": 2, "576": 2, "720": 3, "1080": 4, "2k": 5, "1440": 5,
+             "4k": 6, "2160": 6, "8k": 7}
+
+
+def _rank(res) -> int:
+    return _RES_RANK.get(str(res or "").strip().lower(), 0)
+
+
+def file_media(row) -> dict:
+    """{file: its Media (resolution, bitrate)} for every library file of the item: an item
+    that merges a 1080p and a 4K file lists both, and each file is told by the Media its own
+    Part sits in, never by whichever Media is listed first."""
+    out = {}
+    for m in _library_media(row):
+        for p in m.get("Part") or []:
+            f = p.get("file")
+            if not f:
+                continue
+            cur = out.get(f)
+            if cur is None or _rank(m.get("videoResolution")) > _rank(cur["videoResolution"]):
+                out[f] = {"videoResolution": m.get("videoResolution"), "bitrate": m.get("bitrate")}
+    return out
+
+
 def _norm(row, section=None):
     media = _library_media(row)
-    res = next((m.get("videoResolution") for m in media if m.get("videoResolution")), None)
+    per_file = file_media(row)
+    # the item stands for its files: the best resolution and the highest bitrate of them (the
+    # hot set holds an item whole when ANY of its files is a 4K one or too big to stream)
+    res = None
+    for m in media:
+        if m.get("videoResolution") and (res is None or _rank(m["videoResolution"]) > _rank(res)):
+            res = m["videoResolution"]
+    rates = []
+    for m in media:
+        try:
+            rates.append((float(m["bitrate"]), m["bitrate"]))
+        except (KeyError, TypeError, ValueError):
+            pass
     return {
         "ratingKey": _s(row.get("ratingKey")),
         "type": row.get("type"),
@@ -103,9 +139,10 @@ def _norm(row, section=None):
         "addedAt": row.get("addedAt"),
         "section": section or row.get("librarySectionTitle"),
         "videoResolution": res,
-        "bitrate": next((m.get("bitrate") for m in media if m.get("bitrate")), None),
+        "bitrate": max(rates, key=lambda t: t[0])[1] if rates else None,
         "files": _parts(row),
         "durations": _durations(row),
+        "fileMedia": per_file,
     }
 
 

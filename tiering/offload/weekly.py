@@ -65,7 +65,7 @@ from datetime import datetime, timezone
 
 from .newznab import NewznabError, archive_nzb, nzb_segment_ids, read_archived
 from .nntp_stat import NntpUnavailable
-from .qualify import _SOFT, present, score_restore, stat_nzb_bytes, stat_status
+from .qualify import _SOFT, present, score_restore, score_with_packs, stat_nzb_bytes, stat_status
 
 STALE_DAYS = 3  # an offloaded row without a complete STAT check this long raises an alert
 STREAK = 3
@@ -352,7 +352,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                         v = stat_nzb_bytes(raw, providers, os.path.dirname(nzb), dead)
                         return True if v == "ok" else (False if v == "missing" else None)
 
-                    sc = score_restore(row, indexers, exclude, stop_at=1, verify=verify)
+                    sc = score_with_packs(row, indexers, exclude, stop_at=1, verify=verify)
                     cand = sc.get("candidate")
                     if cand:
                         extra["nzb_path2"] = archive_nzb(cand["nzb"], os.path.dirname(nzb),
