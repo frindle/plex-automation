@@ -937,10 +937,12 @@ def _no_candidate_checks(scn, plex, id, row, marked, t0, rc, sizes0, p0, a0, arr
 
 
 def sc_d():
-    """D: the release cannot be fetched and nothing has taken its place yet. A play that runs past
-    the local head waits: it gets no zero-filled bytes and its session does not end.
-    Changes: the try row is failed by hand for the length of D, and a play starts. Put back: the
-    play is stopped, then `--mark-failed --undo`."""
+    """D: the release cannot be fetched and nothing has taken its place yet. As for a local file
+    that is missing, a read past the local head fails at once: an error within E2E_D_FAIL_S
+    (default 30), never zero-filled bytes, and not the TIERFS_WAIT_S wait for a promote that
+    never comes (the runner's `failed` line in the row's fill file ends it). The time to the
+    error is recorded. Changes: the try row is failed by hand for the length of D, and a play
+    starts. Put back: the play is stopped, then `--mark-failed --undo`."""
     s = _sub_common("D", "D")
     if not s:
         return
@@ -956,30 +958,38 @@ def sc_d():
         head = _int(row["head_len"])
         part = _part(_meta(plex, rk))
         u = urllib.parse.urlparse(plex.base)
-        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=25)
-        got, status = b"", 0
+        budget = _int(os.environ.get("E2E_D_FAIL_S"), 30)
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=budget + 15)
+        got, status, how = b"", 0, ""
+        start = time.time()
         try:
             conn.request("GET", part["key"], headers={"X-Plex-Token": plex.token, "Range": f"bytes={head}-{head + MIB - 1}"})
             r = conn.getresponse()
             status = r.status
-            got = r.read(MIB) if r.status in (200, 206) else b""
-        except (OSError, http.client.HTTPException):
-            pass
+            if r.status in (200, 206):
+                while len(got) < MIB:
+                    b = r.read(MIB - len(got))
+                    if not b:
+                        break
+                    got += b
+                how = "short body" if len(got) < MIB else "whole range served"
+            else:
+                how = f"HTTP {r.status}"
+        except TimeoutError:
+            how = "no answer: the read still waits"
+        except (OSError, http.client.HTTPException) as e:
+            how = f"connection ended ({type(e).__name__})"
         finally:
+            took = time.time() - start
             conn.close()
-        check("D", not (got and not any(got)), f"a read of the first byte past the head got no zero-filled data (HTTP {status}, {len(got)} bytes in 25 s)")
-        watch, seen, lost = _int(os.environ.get("E2E_D_WATCH_S"), 150), {}, 0
-        end = time.time() + watch
-        while time.time() < end:
-            x = my_session(plex)
-            lost += x is None
-            k = (x or {}).get("state") or "none"
-            seen[k] = seen.get(k, 0) + 1
-            time.sleep(5)
-        check("D", lost == 0, f"the play ran past the head and its session never ended in {watch} s (player states: {seen})")
+        say("INFO", "D", f"time to error past the head: {took:.1f} s ({how}; HTTP {status}, {len(got)} of {MIB} bytes)")
+        check("D", not (got and not any(got)), f"a read of the first byte past the head got no zero-filled data ({len(got)} bytes)")
+        failed = how not in ("whole range served", "no answer: the read still waits")
+        check("D", failed and took <= budget, f"the read past the head failed fast, as for a missing local file ({how} after {took:.1f} s; budget {budget} s)")
         kinds = event_kinds(id, t0)
         check("D", "promote_start" not in kinds and row_of(id)["state"] == "failed", "nothing fetched the failed row")
-        say("INFO", "D", f"tierfs events: {tail_events(ev0, id)}; alerts: {alert_kinds_since(t0) or 'none'}")
+        x = my_session(plex)
+        say("INFO", "D", f"player after the error: {(x or {}).get('state') or 'no session'}; tierfs events: {tail_events(ev0, id)}; alerts: {alert_kinds_since(t0) or 'none'}")
     finally:
         _put_back("D", plex, id)
 
