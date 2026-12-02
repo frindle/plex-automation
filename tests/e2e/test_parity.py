@@ -547,8 +547,13 @@ class Live(unittest.TestCase):
         self.m = plex_e2e
         p.register(self.m, {})
         self.said = []
+        skew, real_time = [0.0], time.time
+
+        def sleep(s):  # a sleep moves the clock instead of waiting
+            skew[0] += s
         for patcher in (mock.patch.object(self.m, "say", lambda k, s, t: self.said.append((k, s, t))),
-                        mock.patch.object(p.time, "sleep", lambda s: None)):
+                        mock.patch.object(p.time, "sleep", sleep),
+                        mock.patch.object(p.time, "time", lambda: real_time() + skew[0])):
             patcher.start()
             self.addCleanup(patcher.stop)
 
