@@ -2,7 +2,6 @@ package tierfs
 
 import (
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -142,7 +141,8 @@ func TestFuseWatchdogFreesReader(t *testing.T) {
 			return
 		}
 		defer f.Close()
-		_, err = io.ReadFull(f, make([]byte, 1<<20))
+		// Well inside the hole between the stub head and tail.
+		_, err = f.ReadAt(make([]byte, 1<<20), e.m.Size/2)
 		res <- err
 	}()
 	select {
