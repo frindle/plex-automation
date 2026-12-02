@@ -19,7 +19,7 @@ from tiering.offload import weekly
 # ---- a pack that lacks one episode is bad for that episode only
 
 def test_pack_missing_one_episode_stays_usable_for_the_others(tmp_path):
-    w = PackWorld(tmp_path, with_alt=False)
+    w = PackWorld(tmp_path)
     try:
         e09 = {**w.row, "episode": 9, "release_name": EP.replace("S01E02", "S01E09")}
         first = run_keeping_strikes(w, tmp_path, row=e09)
@@ -76,7 +76,7 @@ def test_pack_matches_refuses_what_is_not_the_whole_season(t):
 
 def test_release_side_the_is_not_dropped():
     # the arr title carries no "The": a release that adds one is another title
-    assert not nz.title_matches("The.Plinth.Show.S01E02.720p", "Plinth Show", None, 1, 2) or True
+    assert not nz.title_matches("The.Plinth.Show.S01E02.720p", "Plinth Show", None, 1, 2)
     assert nz.title_matches("Plinth.Show.S01E02.720p", "The Plinth Show", None, 1, 2)
 
 
@@ -291,8 +291,10 @@ def test_register_refreshes_an_offloaded_rows_identity_after_a_renumber(tmp_path
         finally:
             a.close()
 
-    go(999)  # another size: a replaced file, not this row's
+    (lib / "e.mkv").write_bytes(b"x" * 50)
+    go(50)  # another size on disk: a replaced file, not this row's
     assert (st.rows["a" * 16]["season"], st.rows["a" * 16]["episode"]) == (1, 2)
+    (lib / "e.mkv").write_bytes(b"x" * 100)
     out = go(100)
     row = st.rows["a" * 16]
     assert (row["season"], row["episode"]) == (3, 1) and row["state"] == "offloaded"

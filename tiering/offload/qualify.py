@@ -1334,8 +1334,12 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         has_pack = False
         if pid["season"] is not None and pid["episode"] is not None:
             try:
-                has_pack = bool(_find_pack(pack_searched(), name, pid, local_size,
+                pk = pack_searched()
+                has_pack = bool(_find_pack(pk, name, pid, local_size,
                                            is_bad=pack_is_bad(indexers, name)))
+                if not has_pack and getattr(pk, "partial", False):
+                    # an indexer was not asked: that is not a "no restore path"
+                    return fail("restore", "restore_check_unsure", why="indexers failed")
             except IndexersUnavailable:
                 return fail("restore", "restore_check_unsure", why="indexers unavailable")
             except NewznabError:
