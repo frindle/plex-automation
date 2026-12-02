@@ -61,7 +61,9 @@ def test_no_fallback_when_imdbid_finds_releases_or_there_is_no_title():
             client(s2).search(imdb_id="tt1")
             assert len(s2.queries) == 1  # no title to fall back on
             client(s2).search(title="Show", tvdb_id=5, season=1, episode=1)
-            assert len(s2.queries) == 2  # a tv search is never retried
+            assert len(s2.queries) == 3  # a tv search is retried once by title (see test_loose_candidates)
+            client(s2).search(tvdb_id=5, season=1, episode=1)
+            assert len(s2.queries) == 4  # but not without a title to ask by
         finally:
             s2.close()
     finally:
@@ -244,3 +246,69 @@ def test_archive_nzb_gzip_sha_in_name_and_idempotent(tmp_path):
     assert nz.read_archived(p) == raw
     assert nz.archive_nzb(raw, str(tmp_path / "arch"), "Movie 2020/odd:name") == p
     assert nz.nzb_segment_ids(raw) == frozenset({"a@x", "b@x"})
+
+
+# what an indexer says a listing is, and what only the title fallback found (PR 175 review)
+
+def test_listing_attributes_are_kept_when_the_indexer_sends_them():
+    s = FakeNewznab({
+        "a": {"title": "Show.S02E05.1080p.WEB-A", "nzb": make_nzb(["a@x"]),
+              "attrs": {"tvdbid": "99", "season": "S02", "episode": "E05"}},
+        "b": {"title": "Show.S02E05.1080p.WEB-B", "nzb": make_nzb(["b@x"]),
+              "attrs": {"tvdbid": "0", "season": "2", "episode": "05/12"}},
+        "c": {"title": "Show.S02E05.1080p.WEB-C", "nzb": make_nzb(["c@x"])}})
+    try:
+        got = {r.guid: (r.tvdbid, r.season, r.episode, r.fallback)
+               for r in client(s).search(title="Show", tvdb_id=99, season=2, episode=5)}
+    finally:
+        s.close()
+    # "0" and a daily show's "05/12" say nothing; a listing without attributes says nothing
+    assert got == {"a": (99, 2, 5, False), "b": (None, 2, None, False),
+                   "c": (None, None, None, False)}
+
+
+def test_episode_title_fallback_finds_are_marked():
+    s = FakeNewznab({"a": {"title": "Show.S02E05.1080p.WEB-A", "nzb": make_nzb(["a@x"])}})
+    s.match = lambda q: "tvdbid" not in q  # the indexer does not know the tvdbid
+    try:
+        got = client(s).search(title="Show", tvdb_id=99, season=2, episode=5)
+        s.match = None
+        direct = client(s).search(title="Show", tvdb_id=99, season=2, episode=5)
+    finally:
+        s.close()
+    assert [(r.guid, r.fallback) for r in got] == [("a", True)]
+    assert [(r.guid, r.fallback) for r in direct] == [("a", False)]
+    assert got == direct  # the mark is not part of the listing's identity
+
+
+def test_movie_imdbid_title_fallback_is_not_marked():
+    s = FakeNewznab({"a": {"title": "Movie.2020.1080p.WEB-A", "nzb": make_nzb(["a@x"])}})
+    s.match = lambda q: "imdbid" not in q
+    try:
+        got = client(s).search(title="Movie", imdb_id="tt1234567")
+    finally:
+        s.close()
+    assert [r.fallback for r in got] == [False]
+
+
+def test_a_longer_strike_is_kept_in_the_state_file_and_not_cut_short(tmp_path):
+    wall = [1_700_000_000.0]
+    state = str(tmp_path / "nz.json")
+
+    def mk():
+        return nz.NewznabClient([nz.Indexer("one", "http://127.0.0.1:9", "nzkey")],
+                                state_path=state, wall=lambda: wall[0])
+
+    long_ttl = 30 * 86400.0
+    rel = nz.Release("Movie.2020.1080p.WEB-A", "g1", 0, "one", 1080, "l")
+    short = nz.Release("Movie.2020.1080p.WEB-B", "g2", 0, "one", 1080, "l")
+    c = mk()
+    c.strike(rel, ttl=long_ttl)
+    c.strike(short)
+    wall[0] += 3600
+    c.strike(rel)  # a plain strike of a live longer mark keeps the longer lifetime
+    wall[0] += nz.BAD_TTL_S + 86400
+    c2 = mk()  # a new process reads the state file
+    assert c2.is_bad(rel) and not c2.is_bad(short)
+    wall[0] += long_ttl
+    assert not mk().is_bad(rel)
