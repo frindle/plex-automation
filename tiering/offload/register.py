@@ -79,8 +79,8 @@ STALE = ("sha256", "head_b3", "tail_b3", "head_len", "tail_len", "nzb_path", "nz
 IDENTITY = ("title", "year", "imdb_id", "tvdb_id", "season", "episode", "release_name", "kind")
 # what the arr says now about which title and episode a file is: kept current on every row,
 # whatever its state (a TVDB renumber moves an offloaded file's season and episode too)
-ARR_IDENTITY = ("title", "year", "imdb_id", "tvdb_id", "season", "episode", "kind", "arr_file_id",
-                "alt_titles", "series_type", "air_date", "absolute")
+ARR_IDENTITY = ("tvdb_id", "season", "episode", "arr_file_id", "alt_titles", "series_type",
+                "air_date", "absolute")  # numbering and names; the title itself is never rewritten
 REFRESHED = IDENTITY + ("play_ms", "arr_file_id", "alt_titles", "series_type", "air_date",
                         "absolute")  # refreshed on a whole row when the arr has a value
 
@@ -548,7 +548,7 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
                 # and a restore or redownload asks the arr by this identity. Only a file the
                 # arr still lists at this size is the row's: a replaced file is not refreshed.
                 ident = {k: v for k, v in want.items()
-                         if k in ARR_IDENTITY and k != "kind" and v is not None
+                         if k in ARR_IDENTITY and v is not None
                          and str(have.get(k)) != str(v)}
                 if ident and have.get("size") == size:
                     out["identity_refreshed"] = out.get("identity_refreshed", 0) + 1
