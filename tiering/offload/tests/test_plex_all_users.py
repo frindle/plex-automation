@@ -12,10 +12,11 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from offload import hotset, plex_watch, register as rg  # noqa: E402
-from offload.hotset import DAY  # noqa: E402
-from test_runner import GB, NIGHT, World  # noqa: E402
 from fakes_intake import FakeArr, FakeState  # noqa: E402
+from offload import hotset, plex_watch  # noqa: E402
+from offload import register as rg  # noqa: E402
+from offload.hotset import DAY  # noqa: E402
+from test_runner import NIGHT, World  # noqa: E402
 
 OWNER, ALICE, BOB = "tok-owner", "tok-alice", "tok-bob"
 # per token: what the server answers for that account
