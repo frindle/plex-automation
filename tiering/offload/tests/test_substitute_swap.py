@@ -180,13 +180,18 @@ def test_a_release_that_changes_size_is_not_taken_as_proven(tmp_path, monkeypatc
 # ---- the pick must be at least as good as the file it replaces
 
 def facts(**kw):
-    return {"duration_s": 7200.0, "audio": ["eng"], "subs": ["eng"], "height": 1080, **kw}
+    f = {"duration_s": 7200.0, "audio": ["eng"], "subs": ["eng"], "width": 1920, "height": 1080,
+         **kw}
+    if "audio_tracks" not in f:  # a 5.1 lossy track per language, unless the test says more
+        f["audio_tracks"] = [{"lang": x, "codec": "ac3", "channels": 6, "lossless": False}
+                             for x in f["audio"]]
+    return f
 
 
 @pytest.mark.parametrize("new,why", [
     (facts(), None),
     (facts(audio=["eng", "fra"], subs=["eng", "spa"]), None),
-    (facts(height=720), "resolution"),
+    (facts(width=1280, height=720), "resolution"),
     (facts(subs=[]), "subtitle"),
     (facts(subs=["fra"]), "subtitle"),
     (facts(audio=["eng"], subs=["eng"], duration_s=6000.0), "cut"),
@@ -225,17 +230,23 @@ def test_a_pick_with_fewer_subtitles_is_dropped_before_any_change(tmp_path, monk
 # ---- Plex: the same item keeps its watched flag and resume point
 
 class FakePlexState:
+    """A Plex that keeps the watch state per ratingKey: the original's key has it, a key Plex
+    makes for a new item has none until it is applied."""
+
     def __init__(self, new_key):
-        self.new_key, self.applied, self.keys = new_key, [], []
+        self.new_key, self.applied = new_key, []
+        self.states = {"100": {"viewCount": 2, "viewOffset": 123000}}
+
+    def rating_keys(self, paths):
+        return {p: self.new_key for p in paths} if self.new_key else {}
 
     def snapshot(self, rk):
-        return {"viewCount": 2, "viewOffset": 123000}
-
-    def rating_key_of(self, path):
-        return self.new_key
+        s = self.states.get(rk)
+        return dict(s) if s else None
 
     def apply(self, rk, state):
         self.applied.append((rk, state))
+        self.states[rk] = dict(state)
 
 
 def swap_with_plex(tmp_path, monkeypatch, new_key):
@@ -258,8 +269,9 @@ def test_same_rating_key_keeps_the_state_with_no_write(tmp_path, monkeypatch):
 
 def test_a_changed_rating_key_gets_the_watch_state_migrated(tmp_path, monkeypatch):
     w = swap_with_plex(tmp_path, monkeypatch, "777")
-    assert w.sub.settle_plex(w.db, w.deps) == 1
+    assert w.sub.settle_plex(w.db, w.deps) == 0  # applied; settled only once it reads back
     assert w.deps.plex.applied == [("777", {"viewCount": 2, "viewOffset": 123000})]
+    assert w.sub.settle_plex(w.db, w.deps) == 1
     assert TS.new_row(w)["rating_key"] == "777"
     assert w.sub.settle_plex(w.db, w.deps) == 0  # settled once
 
