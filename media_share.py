@@ -301,19 +301,19 @@ def safe_join(root, rel_path):
     """
     rel_path = rel_path or ''
     root_n = os.path.realpath(root)
-    lexical = os.path.normpath(os.path.join(root, rel_path))
     root_l = os.path.normpath(root)
-    if not _inside(lexical, root_l):
-        raise ValueError('Path traversal attempt')
+    lexical = os.path.normpath(os.path.join(root_l, rel_path))
     if lexical == root_l:
         return root_n
+    if not lexical.startswith(root_l.rstrip(os.sep) + os.sep):
+        raise ValueError('Path traversal attempt')
     # Every directory on the way must really be inside the library.
     parent = os.path.realpath(os.path.dirname(lexical))
-    if not _inside(parent, root_n):
+    if parent != root_n and not parent.startswith(root_n.rstrip(os.sep) + os.sep):
         raise ValueError('Path traversal attempt')
     full = os.path.join(parent, os.path.basename(lexical))
     target = os.path.realpath(full)
-    if _inside(target, root_n):
+    if target.startswith(root_n.rstrip(os.sep) + os.sep):
         return target
     if os.path.islink(full) and any(_inside(target, r) for r in _offload_roots()):
         return full
