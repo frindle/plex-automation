@@ -63,6 +63,12 @@ def world(poll, submit=None, unraid=None, local=None):
     })
 
 
+def fresh(tmp_path, name):
+    d = tmp_path / name
+    d.mkdir()
+    return d
+
+
 def go(tmp_path, http, env=QENV, facts=ID, claude=None, kind='import_identity', rules='match', **kw):
     return run(tmp_path, Clock(), http, env=env, claude=claude, kind=kind, rules=rules, facts=facts, **kw)
 
@@ -122,7 +128,8 @@ def test_confident_answer_from_an_approved_model_settles_with_the_documented_req
     assert url == 'http://queue.invalid:8080/api/prompt-jobs'
     assert kw['headers'] == {'Authorization': 'Bearer ' + TOKEN}
     body = kw['json']
-    assert set(body) == {'app', 'ref', 'system', 'text', 'json', 'max_tokens'}
+    assert set(body) == {'app', 'ref', 'system', 'text', 'json', 'max_tokens', 'lanes'}
+    assert body['lanes'] == ['unraid']     # the lane that serves the approved Ollama models
     assert body['app'] == 'plex' and body['json'] is True and body['max_tokens'] == la.QUEUE_MAX_TOKENS
     assert body['text'] == llm_decide.build_prompt('import_identity', ID)
     assert body['ref'].startswith('import_identity:') and len(body['ref']) <= 64
@@ -132,6 +139,108 @@ def test_confident_answer_from_an_approved_model_settles_with_the_documented_req
     assert last['queue'] == {'model': OK_MODEL, 'latency_ms': last['queue']['latency_ms'], 'pass': None}
     assert 'unraid' not in last
     assert not (tmp_path / 'llm_pending.json').exists() or json.loads((tmp_path / 'llm_pending.json').read_text()) == {}
+
+
+# ── the lane pin ─────────────────────────────────────────────────────────────
+
+def _posts(http):
+    return [c[2]['json'] for c in http.calls if c[0] == 'POST' and c[1].endswith('/api/prompt-jobs')]
+
+
+@pytest.mark.parametrize('value,lanes', [(None, ['unraid']), ('', ['unraid']), ('  ', ['unraid']),
+                                         (' Unraid , lane-b,,unraid ', ['unraid', 'lane-b']), ('lane-b', ['lane-b']),
+                                         ('any', None), (' ANY ', None)])
+def test_jobs_name_the_lanes_they_may_run_on(tmp_path, value, lanes):
+    env = QENV if value is None else dict(QENV, LLM_QUEUE_LANES=value)
+    assert la.queue_lanes(env) == tuple(lanes or ())
+    http = world(job())
+    out, info, _ = go(tmp_path, http, env=env)
+    assert out == 'match' and info['layer'] == 'queue'
+    body, = _posts(http)
+    assert body.get('lanes') == lanes and ('lanes' in body) is (lanes is not None)
+    assert la.layer_status(env)['queue_lanes'] == (lanes or [])
+
+
+def test_a_queue_that_refuses_the_pin_is_asked_once_without_it_and_the_pin_stays_off(tmp_path):
+    http = world(job(), submit=seq(Resp(400, {'error': 'E_BODY', 'detail': 'lanes: not offered here'}),
+                                   Resp(202, {'id': JID, 'status': 'pending'})))
+    out, info, rows = go(fresh(tmp_path, 'a'), http)
+    assert out == 'match' and info['layer'] == 'queue' and rows[-1]['queue']['pass'] is None
+    first, second = _posts(http)
+    assert first['lanes'] == ['unraid'] and 'lanes' not in second
+    assert {k: v for k, v in first.items() if k != 'lanes'} == second
+    go(fresh(tmp_path, 'b'), http, facts=dict(ID, seeders=6))
+    assert len(_posts(http)) == 3 and 'lanes' not in _posts(http)[-1]
+
+
+def test_an_unpinned_answer_from_another_lanes_model_is_still_not_kept(tmp_path):
+    http = world(job(model='some/Other-Model'), submit=seq(Resp(400, {'error': 'E_BODY'}),
+                                                           Resp(202, {'id': JID, 'status': 'pending'})))
+    out, info, rows = go(tmp_path, http)
+    assert info['layer'] == 'unraid' and rows[-1]['queue']['pass'] == 'model-not-approved'
+
+
+@pytest.mark.parametrize('env', [QENV, dict(QENV, LLM_QUEUE_LANES='any')])
+def test_a_request_the_queue_keeps_refusing_passes_on(tmp_path, env):
+    http = world(job(), submit=Resp(400, {'error': 'E_BODY'}))
+    out, info, rows = go(tmp_path, http, env=env)
+    assert out == 'match' and info['layer'] == 'unraid' and rows[-1]['queue']['pass'] == 'error'
+    assert len(_posts(http)) == (1 if 'LLM_QUEUE_LANES' in env else 2) and methods(http).count('GET') == 0
+    assert 'no_pin' not in la._queue_health('http://queue.invalid:8080/')     # the pin was not what it refused
+
+
+# ── the Unraid GPU hold ──────────────────────────────────────────────────────
+
+HOLD = dict(QENV, LLM_UNRAID_HOLD_URL='http://hold.invalid/gpu', LLM_UNRAID_HOLD_TOKEN='hold-token-fake')
+
+
+def held(hold, **kw):
+    http = world(job(), **kw)
+    http.routes['hold.invalid/gpu'] = hold
+    return http
+
+
+@pytest.mark.parametrize('answer,cause', [({'hold': True, 'cause': 'plex'}, 'plex'), ({'hold': True}, None)])
+def test_no_job_is_sent_while_the_unraid_gpu_is_held(tmp_path, answer, cause):
+    http = held(Resp(200, answer))
+    _, info, rows = go(tmp_path, http, env=HOLD)
+    step = rows[-1]['queue']
+    assert step['pass'] == 'hold' and step.get('hold_cause') == cause and step['model'] is None
+    assert methods(http) == [] and info['layer'] != 'queue'
+    assert rows[-1]['unraid']['pass'] == 'hold' and http.n('/api/chat') == 0     # the same hold stops that layer
+    assert 'hold-token-fake' not in json.dumps(rows)
+
+
+@pytest.mark.parametrize('hold', [Resp(200, {'hold': False}), Resp(503, {'error': 'standby'}), ConnectionError('x'),
+                                  Resp(200, None)])
+def test_a_hold_that_is_off_or_unreadable_does_not_stop_the_job(tmp_path, hold):
+    http = held(hold)
+    out, info, _ = go(tmp_path, http, env=HOLD)
+    assert out == 'match' and info['layer'] == 'queue' and methods(http) == ['POST', 'GET']
+
+
+@pytest.mark.parametrize('lanes', ['any', 'unraid, lane-b', 'lane-b'])
+def test_jobs_that_may_run_on_another_lane_are_sent_during_the_hold(tmp_path, lanes):
+    http = held(Resp(200, {'hold': True, 'cause': 'plex'}))
+    out, info, rows = go(tmp_path, http, env=dict(HOLD, LLM_QUEUE_LANES=lanes))
+    assert out == 'match' and info['layer'] == 'queue' and rows[-1]['queue']['pass'] is None
+
+
+def test_a_refused_pin_also_ends_the_hold_check(tmp_path):
+    http = held(Resp(200, {'hold': False}), submit=seq(Resp(400, {'error': 'E_BODY'}),
+                                                       Resp(202, {'id': JID, 'status': 'pending'})))
+    go(fresh(tmp_path, 'a'), http, env=HOLD)
+    http.routes['hold.invalid/gpu'] = Resp(200, {'hold': True, 'cause': 'plex'})
+    _, _, rows = go(fresh(tmp_path, 'b'), http, env=HOLD)
+    assert rows[-1]['queue']['pass'] != 'hold' and len(_posts(http)) == 3     # unpinned: another lane may answer
+
+
+def test_a_plex_hold_on_the_only_free_layer_is_counted_as_plex_holding_the_gpu():
+    row = {'error': 'queue hold', 'queue': {'pass': 'hold', 'hold_cause': 'plex'}}
+    assert la._unanswered_cause(row) == 'plex_holding_gpu'
+    assert la._unanswered_cause(dict(row, queue={'pass': 'hold', 'hold_cause': 'gpu-exclusive'})) == 'other'
+    assert la._unanswered_cause(dict(row, queue={'pass': 'hold'})) == 'other'
+    assert la._unanswered_cause({'error': 'queue timeout', 'queue': {'pass': 'timeout'}}) == 'warm_timeout'
 
 
 def test_same_question_gets_the_same_ref_and_another_question_a_different_one(tmp_path):
@@ -301,6 +410,9 @@ def test_layer_status_lists_the_queue_first_with_its_approved_models():
         assert ('queue' in names) is (kind in st['queue_models'])
     alone = la.layer_status(dict(ONLY, LLM_DECISIONS='enforce'))
     assert alone['kinds']['upgrade_gate'] == ['queue']
+    assert st['queue_lanes'] == ['unraid'] and alone['queue_lanes'] == ['unraid']
+    assert la.layer_status({'UNRAID_OLLAMA_URL': 'http://unraid.invalid:11434'})['queue_lanes'] is None    # no queue
+    assert TOKEN not in json.dumps(st) and 'queue.invalid' not in json.dumps(st)
 
 
 @pytest.mark.parametrize('why,cause', [('timeout', 'warm_timeout'), ('backoff', 'backoff'), ('error', 'layer_down'),

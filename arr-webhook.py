@@ -8986,6 +8986,10 @@ def llm_layers():
             out['local_now'] = llm_advisor.local_now(os.environ)
         except Exception:  # noqa: BLE001
             out['local_now'] = None
+        try:
+            out['unraid_hold_now'] = llm_advisor.unraid_hold_now(os.environ)
+        except Exception:  # noqa: BLE001
+            out['unraid_hold_now'] = None
         return jsonify(out), 200
     except Exception as e:  # noqa: BLE001
         return jsonify({'ok': False, 'error': type(e).__name__}), 500

@@ -127,6 +127,16 @@ QUEUE_WAIT_S = 90.0           # how long one ask waits for the queue's answer (k
 QUEUE_INLINE_WAIT_S = 20.0    # the same for kinds asked inline
 QUEUE_POLL_S = 2.0
 QUEUE_BACKOFF_MIN = 10.0
+# The queue runs a prompt job on its first free lane, and a Darkbloom lane answers with whatever model it has loaded,
+# never one approved here: that answer is thrown away after the wait. So each job names the lanes it may use
+# (LLM_QUEUE_LANES, a comma list of the queue's lane names; 'any' = no pin). The default is the lane that serves
+# the approved Ollama models.
+QUEUE_LANES = 'unraid'
+# What the queue's JSON runner adds around a prompt job: the Unraid layer sends the same request for a kind whose
+# model passed the queue back-test (see _ollama_chat_fn), so one loaded model serves both layers.
+QUEUE_JSON_HINT = '\n\nAnswer with one JSON object only, no other text.'
+QUEUE_NUM_CTX = 12288
+QUEUE_KEEP_ALIVE = '5m'
 _QUEUE_HEALTH = {}
 _QUEUE_ID = re.compile(r'^[0-9a-f]{6,64}$')
 # Back-test of 2026-11-30, asked through the queue's JSON runner (logged questions + known-answer control rows):
@@ -303,17 +313,37 @@ def _unraid_backoff_s(env, fails):
     return max(0.0, base) * 60.0 * min(2 ** max(0, fails - 1), UNRAID_BACKOFF_MAX_X)
 
 
+def unraid_request(prompt, model, queue_shape=False):
+    """Body of one Unraid /api/chat ask. Both shapes: no stream, no thinking, and the queue's context size, because
+    Ollama reloads a model that is asked with another context size and the queue shares this GPU.
+    queue_shape: the request the queue's JSON runner sends for a prompt job (system text + JSON hint, format json,
+    temperature 0, QUEUE_MAX_TOKENS). It is used for a kind whose model passed the queue back-test, which ran in that
+    shape; other kinds keep the shape their own back-test ran (user message only, temperature 0.2)."""
+    if queue_shape:
+        return {'model': model, 'stream': False, 'keep_alive': QUEUE_KEEP_ALIVE, 'think': False, 'format': 'json',
+                'options': {'temperature': 0, 'num_ctx': QUEUE_NUM_CTX, 'num_predict': QUEUE_MAX_TOKENS},
+                'messages': [{'role': 'system', 'content': QUEUE_SYSTEM + QUEUE_JSON_HINT},
+                             {'role': 'user', 'content': prompt}]}
+    return {'model': model, 'messages': [{'role': 'user', 'content': prompt}], 'stream': False, 'think': False,
+            'options': {'temperature': 0.2, 'num_ctx': QUEUE_NUM_CTX, 'num_predict': 1024}}
+
+
+def unraid_queue_shape(kind, model, env):
+    """True when the Unraid layer's model is one whose queue answer this kind may keep (queue_approved; names
+    compare as the queue layer compares them, and a missing tag is ':latest')."""
+    return _model_key(_model_tag(model)) in {_model_key(_model_tag(m)) for m in queue_approved(kind, env)}
+
+
 def _ollama_chat_fn(base, model, http, total=UNRAID_TIMEOUT, connect=2.0, state=None, cold_total=None, env=None,
-                    now=time.time):
-    """Native Ollama /api/chat, the shape the back-test ran: no stream, no thinking, temperature 0.2.
+                    now=time.time, queue_shape=False):
+    """Native Ollama /api/chat (see unraid_request for the two request shapes).
     When the gate judged the model cold (state['cold']), the read timeout is cold_total so the model load fits.
     A timeout starts the layer's back-off; an answer marks the model warm and clears it."""
     url = base.rstrip('/') + '/api/chat'
     health = _unraid_health(base, model)
 
     def fn(prompt):
-        body = {'model': model, 'messages': [{'role': 'user', 'content': prompt}], 'stream': False, 'think': False,
-                'options': {'temperature': 0.2, 'num_predict': 1024}}
+        body = unraid_request(prompt, model, queue_shape)
         t = cold_total if cold_total and state is not None and state.get('cold') else total
         try:
             r = http.post(url, json=body, headers={'Content-Type': 'application/json'}, timeout=(connect, t))
@@ -399,6 +429,19 @@ def queue_on(kind, env):
     return (not kinds or kind in kinds) and bool(queue_approved(kind, env))
 
 
+def queue_lanes(env):
+    """Lane names a queue job is pinned to: LLM_QUEUE_LANES (comma list; empty = QUEUE_LANES; 'any' = no pin)."""
+    raw = (env.get('LLM_QUEUE_LANES') or '').strip() or QUEUE_LANES
+    if raw.lower() == 'any':
+        return ()
+    out = []
+    for n in raw.split(','):
+        n = n.strip().lower()
+        if n and n not in out:
+            out.append(n)
+    return tuple(out)
+
+
 def queue_wait(kind, env):
     """Seconds one ask waits for the queue: LLM_QUEUE_WAIT_S, else the long wait for the kinds that are not asked
     inline (UNRAID_COLD_KINDS) and the short one for the rest."""
@@ -409,7 +452,10 @@ def _queue_fn(base, token, kind, http, state, env=None, now=time.time):
     """One prompt job: submit, then poll until it is done or failed or the wait is spent. Returns the model's JSON
     as text and records the model and lane that answered in state. A job with no answer when the wait is spent is
     cancelled (best effort: the queue refuses to cancel a running one). A queue that can't be reached, a lost job
-    and a spent wait start the layer's back-off; a model answer that is not JSON does not."""
+    and a spent wait start the layer's back-off; a model answer that is not JSON does not.
+    The job is pinned to queue_lanes(). A queue that refuses the pin (400: it does not offer that lane name) is
+    asked once more without it, and the pin is left off until the next restart: the approved-model check still
+    decides whether the answer is kept. A queue that predates the pin ignores the field."""
     env = env or {}
     root = base.rstrip('/') + '/api/prompt-jobs'
     headers = {'Authorization': 'Bearer ' + token}
@@ -417,6 +463,19 @@ def _queue_fn(base, token, kind, http, state, env=None, now=time.time):
     wait = queue_wait(kind, env)
     poll = max(0.2, _queue_float(env, 'LLM_QUEUE_POLL_S', QUEUE_POLL_S))
     polls = max(1, int(wait / poll))
+    lanes = list(queue_lanes(env))
+
+    def submit(body):
+        r = http.post(root, json=body, headers=headers, timeout=(2.0, 10.0))
+        if 'lanes' in body and getattr(r, 'status_code', None) == 400:
+            r = http.post(root, json={k: v for k, v in body.items() if k != 'lanes'}, headers=headers,
+                          timeout=(2.0, 10.0))
+            if getattr(r, 'status_code', 400) < 400:      # it was the pin the queue refused, not the request
+                health['no_pin'] = True
+                _log_once('queue-pin', 'the queue refused the lane pin %s (LLM_QUEUE_LANES): asking without it'
+                          % ','.join(body['lanes']))
+        r.raise_for_status()
+        return r
 
     def failed():
         health['fails'] += 1
@@ -431,11 +490,11 @@ def _queue_fn(base, token, kind, http, state, env=None, now=time.time):
         body = {'app': (env.get('LLM_QUEUE_APP') or '').strip() or QUEUE_APP,
                 'ref': '%s:%s' % (kind, hashlib.sha256(text).hexdigest()[:24]),
                 'system': QUEUE_SYSTEM, 'text': prompt, 'json': True, 'max_tokens': QUEUE_MAX_TOKENS}
+        if lanes and not health.get('no_pin'):
+            body['lanes'] = lanes
         t0 = time.monotonic()
         try:
-            r = http.post(root, json=body, headers=headers, timeout=(2.0, 10.0))
-            r.raise_for_status()
-            jid = str(r.json().get('id') or '')
+            jid = str(submit(body).json().get('id') or '')
             if not _QUEUE_ID.match(jid):
                 raise ValueError('queue gave no job id')
         except Exception:
@@ -476,12 +535,23 @@ def _queue_fn(base, token, kind, http, state, env=None, now=time.time):
     return fn
 
 
-def _queue_gate(base, now=time.time):
-    """'backoff' while a recent failure's back-off runs, else None."""
+def _queue_gate(base, env=None, http=None, now=time.time):
+    """'backoff' while a recent failure's back-off runs. 'hold', or ('hold', cause) when the hold names one, while
+    the jobs are pinned to the Unraid lane alone and that GPU is held (LLM_UNRAID_HOLD, the hold the Unraid layer
+    checks: Plex is playing, or a job owns the card). The queue starts nothing on that lane until the hold ends,
+    so a job sent then would only sit out the layer's whole wait. Jobs that may run on another lane are still
+    sent. Else None."""
+    env = env or {}
     health = _queue_health(base)
 
     def gate():
-        return 'backoff' if now() < health['until'] else None
+        if now() < health['until']:
+            return 'backoff'
+        if queue_lanes(env) == (QUEUE_LANES,) and not health.get('no_pin'):
+            held, cause = hold_active(env, http, 'LLM_UNRAID_HOLD')
+            if held:
+                return ('hold', cause) if cause else 'hold'
+        return None
     return gate
 
 
@@ -785,7 +855,7 @@ def build_layers(kind, env, transport=None, http=None, claude_client=None, now=t
     if queue_on(kind, env):
         qbase, qstate = env['LLM_QUEUE_URL'].strip(), {}
         layers['queue'] = Layer('queue', _queue_fn(qbase, env['LLM_QUEUE_TOKEN'].strip(), kind, http, qstate, env, now),
-                                lambda: qstate.get('model'), _queue_gate(qbase, now))
+                                lambda: qstate.get('model'), _queue_gate(qbase, env, http, now))
     ubase = (env.get('UNRAID_OLLAMA_URL') or '').strip()
     ukinds = {k.strip() for k in (env.get('LLM_UNRAID_KINDS') or UNRAID_KINDS).split(',') if k.strip()}
     if ubase and kind in ukinds:
@@ -793,7 +863,7 @@ def build_layers(kind, env, transport=None, http=None, claude_client=None, now=t
         state = {}
         cold = float(env.get('LLM_UNRAID_COLD_TIMEOUT') or UNRAID_COLD_TIMEOUT) if kind in UNRAID_COLD_KINDS else None
         layers['unraid'] = Layer('unraid', _ollama_chat_fn(ubase, um, http, state=state, cold_total=cold, env=env,
-                                                           now=now), um,
+                                                           now=now, queue_shape=unraid_queue_shape(kind, um, env)), um,
                                  _unraid_gate(ubase, um, env, http, state, now))
     total = float(env.get('LLM_DECIDE_TIMEOUT') or 20)
     base = (env.get('DARKBLOOM_BASE_URL') or '').strip()
@@ -873,6 +943,7 @@ def layer_status(env):
     only = claude_only(env)
     if only:
         unraid = local = paid = False
+    umodel = (env.get('LLM_UNRAID_MODEL') or '').strip() or UNRAID_MODEL
     kinds, modes = {}, {}
     for kind in sorted(llm_decide.KINDS):
         kmode = modes[kind] = kind_mode(kind, env)
@@ -893,7 +964,11 @@ def layer_status(env):
     return {'mode': mode, 'modes': modes, 'kinds': kinds, 'claude_only': only,
             'queue_models': {k: list(queue_approved(k, env)) for k in sorted(llm_decide.KINDS)
                              if not only and queue_on(k, env)},
-            'unraid_model': ((env.get('LLM_UNRAID_MODEL') or '').strip() or UNRAID_MODEL) if unraid else None,
+            'queue_lanes': list(queue_lanes(env)) if not only and any(queue_on(k, env) for k in llm_decide.KINDS)
+            else None,
+            'unraid_model': umodel if unraid else None,
+            'unraid_queue_shape': sorted(k for k in llm_decide.KINDS if k in ukinds
+                                         and unraid_queue_shape(k, umodel, env)) if unraid else None,
             'local_model': ((env.get('LLM_LOCAL_MODEL') or '').strip() or 'auto') if local else None,
             'paid_model': ((env.get('DARKBLOOM_CLOUD_MODEL') or '').strip() or PAID_MODEL) if paid else None,
             'claude_model': ((env.get('LLM_CLAUDE_MODEL') or '').strip() or CLAUDE_MODEL) if claude else None,
@@ -942,27 +1017,44 @@ def local_now(env, http=None, now=time.time):
     return {'loaded': models, 'pin': pin or None, 'kinds': kinds}
 
 
-def hold_active(env, http=None, prefix='LLM_LOCAL_HOLD'):
-    """(held, cause) from {prefix}_URL / {prefix}_TOKEN. Held only on a 200 whose JSON has hold exactly true;
-    anything else fails open."""
+def hold_probe(env, http=None, prefix='LLM_LOCAL_HOLD'):
+    """(state, cause) from {prefix}_URL / {prefix}_TOKEN. 'unset' without a URL; 'hold' or 'free' on a 200 whose
+    JSON has a true or false hold; 'unreadable' for anything else (no answer, another status, another shape)."""
     url = (env.get(prefix + '_URL') or '').strip()
     if not url:
-        return False, None
+        return 'unset', None
     try:
         if http is None:
             import requests as http
         tok = env.get(prefix + '_TOKEN')
         headers = {'Authorization': 'Bearer ' + tok} if tok else {}
         r = http.get(url, headers=headers, timeout=1)
-        if getattr(r, 'status_code', None) != 200:
-            return False, None
-        data = r.json()
-        if isinstance(data, dict) and data.get('hold') is True:
-            cause = data.get('cause')
-            return True, cause if isinstance(cause, str) else None
+        if getattr(r, 'status_code', None) == 200:
+            data = r.json()
+            if isinstance(data, dict) and data.get('hold') is True:
+                cause = data.get('cause')
+                return 'hold', cause if isinstance(cause, str) else None
+            if isinstance(data, dict) and data.get('hold') is False:
+                return 'free', None
     except Exception:
         pass
-    return False, None
+    return 'unreadable', None
+
+
+def hold_active(env, http=None, prefix='LLM_LOCAL_HOLD'):
+    """(held, cause) from {prefix}_URL / {prefix}_TOKEN. Held only on a 200 whose JSON has hold exactly true;
+    anything else fails open."""
+    state, cause = hold_probe(env, http, prefix)
+    return state == 'hold', cause
+
+
+def unraid_hold_now(env, http=None):
+    """The Unraid GPU hold as the Unraid and queue layers read it, asked now, for /llm-layers: {'state', 'cause'}
+    with state 'hold', 'free' or 'unreadable'. Both layers go ahead on 'unreadable' (the check fails open), so a
+    hold check that has stopped working (moved address, old token) shows here and nowhere else. None when
+    LLM_UNRAID_HOLD_URL is unset. No address or token."""
+    state, cause = hold_probe(env, http, 'LLM_UNRAID_HOLD')
+    return None if state == 'unset' else {'state': state, 'cause': cause}
 
 
 # ── pending store ────────────────────────────────────────────────────────────
@@ -1242,6 +1334,8 @@ def run_chain(kind, facts, layers, store, now, wait_min, env, hold_http=None):
             skip = queue.gate() if queue.gate is not None else None
         except Exception:  # noqa: BLE001
             skip = 'error'
+        if isinstance(skip, tuple):
+            skip, step['hold_cause'] = skip
         if skip:
             step['pass'] = skip
         else:
@@ -1595,6 +1689,8 @@ def _unanswered_cause(row):
     qu = row.get('queue') if isinstance(row.get('queue'), dict) else None
     if qu is not None and qu.get('pass') and err.startswith('queue '):
         # The queue was the only free layer and passed on.
+        if qu['pass'] == 'hold':
+            return 'plex_holding_gpu' if qu.get('hold_cause') == 'plex' else 'other'
         return {'timeout': 'warm_timeout', 'backoff': 'backoff', 'model-not-approved': 'other_model_loaded',
                 'unparseable': 'unparseable', 'error': 'layer_down'}.get(qu['pass'], 'other')
     if un is not None and un.get('pass') and (not err or err.startswith('unraid ')):
@@ -1634,7 +1730,8 @@ def _pct(n, d):
 
 def llm_stats(rows, days=7, now=None):
     """Per decision kind over the last `days`: asked / answered, layers, unanswered causes, hard-rule vetoes,
-    agreement, median latency, below_target flags. Late answers: a question logged pending is answered later as
+    agreement (overall and per answering layer: agree_by_layer, the number to read before a layer's kind goes from
+    shadow to enforce), median latency, below_target flags. Late answers: a question logged pending is answered later as
     another row for the same kind and context_summary; those rows are counted once (answered if any answered).
     Rows without a pending sibling count one question each. Output holds counts only, never context_summary."""
     now = time.time() if now is None else now
@@ -1660,7 +1757,7 @@ def llm_stats(rows, days=7, now=None):
             else:
                 questions.append([r])
         questions.extend(groups.values())
-        by_layer, causes, lats = {}, {}, []
+        by_layer, causes, lats, lay_agree = {}, {}, [], {}
         answered = veto = agree = disagree = 0
         for grp in questions:
             ans = [r for r in grp if r.get('llm_action') is not None]
@@ -1674,10 +1771,13 @@ def llm_stats(rows, days=7, now=None):
             by_layer[lay] = by_layer.get(lay, 0) + 1
             if str(r.get('reason') or '').startswith('[hard rule'):
                 veto += 1
+            la_ = lay_agree.setdefault(lay, {'agree': 0, 'disagree': 0})
             if r.get('agree') is True:
                 agree += 1
+                la_['agree'] += 1
             elif r.get('agree') is False:
                 disagree += 1
+                la_['disagree'] += 1
             lat = r.get('latency_ms')
             if isinstance(lat, (int, float)) and not isinstance(lat, bool):
                 lats.append(lat)
@@ -1698,7 +1798,10 @@ def llm_stats(rows, days=7, now=None):
                 below.append('agree %.0f%% < %.0f%%' % (agree_pct, STATS_MIN_AGREE_PCT))
             if veto:
                 below.append('%d hard-rule veto' % veto)
+        for v in lay_agree.values():
+            v['agree_pct'] = _pct(v['agree'], v['agree'] + v['disagree'])
         out[kind] = {'asked': asked, 'answered': answered, 'answered_pct': ans_pct, 'by_layer': by_layer,
+                     'agree_by_layer': lay_agree,
                      'causes': causes, 'hard_rule_veto': veto, 'agree': agree, 'disagree': disagree,
                      'agree_pct': agree_pct, 'median_latency_ms': med, 'below_target': below}
     return out

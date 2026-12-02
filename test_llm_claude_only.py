@@ -136,6 +136,8 @@ def test_llm_layers_route(monkeypatch):
     client = t.aw.app.test_client()
     for k, v in dict(ONLY, LLM_DECISIONS='enforce').items():
         monkeypatch.setenv(k, v)
+    monkeypatch.delenv('LLM_UNRAID_HOLD_URL', raising=False)
     body = client.get('/llm-layers').get_json()
     assert body['ok'] is True and body['claude_only'] is True
     assert body['kinds']['dupe_confirm'] == ['claude']
+    assert body['unraid_hold_now'] is None      # no hold check configured: nothing is asked

@@ -2,6 +2,8 @@
 (after hard rules) settles; everything else passes on to local Darkbloom without touching the pending clock."""
 import json
 
+import llm_advisor as la
+import llm_decide
 from test_llm_chain import ENV, GOOD, Clock, FakeClaude, FakeHttp, Resp, chat, run
 
 UENV = dict(ENV, UNRAID_OLLAMA_URL='http://unraid.invalid:11434')
@@ -50,11 +52,64 @@ def test_confident_match_settles_on_unraid_with_the_tested_request_shape(tmp_pat
     (_, url, kw), = [c for c in http.calls if c[1].endswith('/api/chat')]
     assert url == 'http://unraid.invalid:11434/api/chat' and kw['timeout'] == (2.0, 240.0)  # nothing loaded: cold
     body = kw['json']
+    # qwen3:14b passed the queue back-test for import_identity: the request is the one that back-test ran
+    assert body == la.unraid_request(llm_decide.build_prompt('import_identity', ID), 'qwen3:14b', True)
     assert body['model'] == 'qwen3:14b' and body['stream'] is False and body['think'] is False
-    assert body['options'] == {'temperature': 0.2, 'num_predict': 1024}
+    assert body['format'] == 'json' and body['keep_alive'] == '5m'
+    assert body['options'] == {'temperature': 0, 'num_ctx': 12288, 'num_predict': la.QUEUE_MAX_TOKENS}
+    assert [m['role'] for m in body['messages']] == ['system', 'user']
+    assert body['messages'][0]['content'] == la.QUEUE_SYSTEM + '\n\nAnswer with one JSON object only, no other text.'
+    assert body['messages'][1]['content'] == llm_decide.build_prompt('import_identity', ID)
     assert rows[-1]['layer'] == 'unraid' and rows[-1]['model'] == 'qwen3:14b'
     assert rows[-1]['unraid']['pass'] is None and isinstance(rows[-1]['unraid']['latency_ms'], int)
     assert not (tmp_path / 'llm_pending.json').exists() or json.loads((tmp_path / 'llm_pending.json').read_text()) == {}
+
+
+def _chat_body(http):
+    (_, _, kw), = [c for c in http.calls if c[1].endswith('/api/chat')]
+    return kw['json']
+
+
+def test_one_model_serves_the_queue_and_this_layer(tmp_path):
+    """LLM_UNRAID_MODEL set to the queue's model: same model, same context size, same request as a queue job, so
+    Ollama neither swaps nor reloads between the two layers."""
+    http = world(ollama('match', 0.95), loaded=('qwen3:8b',))
+    out, info, rows = go(tmp_path, http, env=dict(UENV, LLM_UNRAID_MODEL='qwen3:8b'))
+    assert out == 'match' and info['layer'] == 'unraid' and rows[-1]['model'] == 'qwen3:8b'
+    body = _chat_body(http)
+    assert body == la.unraid_request(llm_decide.build_prompt('import_identity', ID), 'qwen3:8b', True)
+    assert body['options']['num_ctx'] == la.QUEUE_NUM_CTX == 12288
+
+
+def test_a_model_the_kind_was_not_back_tested_with_keeps_the_older_request(tmp_path):
+    cases = [('a', dict(UENV, LLM_UNRAID_MODEL='other:1b'), 'other:1b'),
+             ('b', dict(UENV, LLM_QUEUE_APPROVED_IMPORT_IDENTITY='none'), 'qwen3:14b'),
+             ('c', dict(UENV, LLM_QUEUE_APPROVED_IMPORT_IDENTITY='qwen3:8b'), 'qwen3:14b')]
+    for name, env, model in cases:
+        http = world(ollama('match', 0.95))
+        out, info, _ = go(fresh(tmp_path, name), http, env=env)
+        assert out == 'match' and info['layer'] == 'unraid'
+        body = _chat_body(http)
+        assert body == {'model': model, 'messages': [{'role': 'user', 'content': llm_decide.build_prompt('import_identity', ID)}],
+                        'stream': False, 'think': False,
+                        'options': {'temperature': 0.2, 'num_ctx': 12288, 'num_predict': 1024}}
+        assert 'format' not in body and 'keep_alive' not in body
+
+
+def test_request_shape_follows_the_kinds_approved_models():
+    for kind in llm_decide.KINDS:
+        for model in ('qwen3:8b', 'qwen3:14b'):
+            assert la.unraid_queue_shape(kind, model, {}) is (model in la.QUEUE_APPROVED.get(kind, ()))
+        assert la.unraid_queue_shape(kind, 'other:1b', {}) is False
+    env = {'LLM_QUEUE_APPROVED_STUCK_IMPORT': 'Some-Model'}
+    assert la.unraid_queue_shape('stuck_import', 'some-model', env) is True      # compared like the queue layer does
+    assert la.unraid_queue_shape('stuck_import', 'Some-Model:latest', env) is True
+    assert la.unraid_queue_shape('stuck_import', 'Some-Model:7b', env) is False
+    assert la.unraid_queue_shape('stuck_import', 'qwen3:8b', env) is False       # the variable replaces the default
+    st = la.layer_status(dict(UENV, LLM_UNRAID_MODEL='qwen3:8b'))
+    assert st['unraid_model'] == 'qwen3:8b'
+    assert st['unraid_queue_shape'] == sorted(k for k, v in la.QUEUE_APPROVED.items() if 'qwen3:8b' in v)
+    assert la.layer_status(ENV)['unraid_queue_shape'] is None
 
 
 def test_confident_mismatch_settles_on_unraid(tmp_path):
@@ -133,6 +188,26 @@ def test_hold_errors_fail_open(tmp_path):
     http = world(ollama('match', 0.95), extra={'hold.invalid/u': ConnectionError('x')})
     _, info, _ = go(tmp_path, http, env=env)
     assert info['layer'] == 'unraid'
+
+
+def test_hold_state_for_the_status_page_tells_unreadable_from_free():
+    env = dict(UENV, LLM_UNRAID_HOLD_URL='http://hold.invalid/u', LLM_UNRAID_HOLD_TOKEN='tok')
+
+    def now(answer):
+        http = world(ollama('match', 0.95), extra={'hold.invalid/u': answer})
+        out = la.unraid_hold_now(env, http)
+        (_, url, kw), = http.calls
+        assert url == 'http://hold.invalid/u' and kw['headers'] == {'Authorization': 'Bearer tok'}
+        assert 'tok' not in json.dumps(out) and 'hold.invalid' not in json.dumps(out)
+        return out
+    assert now(Resp(200, {'hold': True, 'cause': 'plex'})) == {'state': 'hold', 'cause': 'plex'}
+    assert now(Resp(200, {'hold': True})) == {'state': 'hold', 'cause': None}
+    assert now(Resp(200, {'hold': False, 'cause': 'x'})) == {'state': 'free', 'cause': None}
+    for bad in (Resp(401, {'error': 'x'}), Resp(503, {'error': 'standby'}), Resp(200, {}), Resp(200, None),
+                Resp(200, {'hold': 'yes'}), ConnectionError('x')):
+        assert now(bad) == {'state': 'unreadable', 'cause': None}
+        assert la.hold_active(env, world(ollama('match'), extra={'hold.invalid/u': bad}), 'LLM_UNRAID_HOLD') == (False, None)
+    assert la.unraid_hold_now(UENV, world(ollama('match'))) is None      # no hold configured
 
 
 def test_ps_failure_and_timeout_skip(tmp_path):
