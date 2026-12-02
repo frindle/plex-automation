@@ -25,17 +25,23 @@ const (
 var DefaultBackgroundComms = []string{"Plex Media Scan", "watch-align"}
 
 // DefaultStreamComms names Plex's own streaming processes. A read by one of them is someone pressing
-// play (or a sync), so it asks for the file on its first read. Any other player (an arr's ffprobe, a
-// subtitle tool) only reads the start and the index, so it asks at the last quarter of the head.
+// play (or a sync), so it asks for the file on its first read.
 var DefaultStreamComms = []string{"Plex Media Server", "Plex Transcoder", "Plex DLNA Server"}
+
+// DefaultPlayerComms names the other readers that wait for a promote. It is empty: a reader that is not
+// listed anywhere (a backup or checksum job, a subtitle sync, another media server, an arr's ffprobe)
+// must never start a promote or hang for it, so it reads the middle from the remote. An operator who
+// plays through another program lists its comm here (TIERFS_PLAYER_COMMS).
+var DefaultPlayerComms []string
 
 // readerKind is what a reader is to tierfs.
 type readerKind uint8
 
 const (
-	readerPlayer     readerKind = iota // waits for the middle; asks for it at the last quarter of the head
+	readerPlayer     readerKind = iota // a listed player: waits for the middle; asks for it at the last quarter of the head
 	readerStream                       // a Plex stream: waits for the middle; asks for it on its first read
 	readerBackground                   // the scanner and analysis jobs: reads the middle from the remote
+	readerOther                        // an unlisted or unreadable reader: handled like background, never asks for a promote
 )
 
 type classEntry struct {
@@ -44,12 +50,14 @@ type classEntry struct {
 }
 
 // classifier tells background readers (the Plex scanner and Plex's analysis
-// transcodes) from players, using the caller's pid from the FUSE request. A pid
-// it cannot read is a player.
+// transcodes) from players, using the caller's pid from the FUSE request. Only
+// a reader named as a stream or a player waits for and asks for a promote; a
+// pid it cannot read, or a name it does not know, is read from the remote.
 type classifier struct {
 	procRoot string
 	names    map[string]struct{}
 	streams  map[string]struct{}
+	players  map[string]struct{}
 
 	mu    sync.Mutex
 	cache map[uint32]classEntry
@@ -61,6 +69,13 @@ func newClassifier(procRoot string, comms []string) *classifier {
 	}
 	c := &classifier{procRoot: procRoot, names: commSet(comms), cache: map[uint32]classEntry{}}
 	c.streams = commSet(DefaultStreamComms)
+	c.players = commSet(DefaultPlayerComms)
+	return c
+}
+
+// withPlayers sets the names of the non-Plex players that wait for a promote.
+func (c *classifier) withPlayers(comms []string) *classifier {
+	c.players = commSet(comms)
 	return c
 }
 
@@ -94,10 +109,12 @@ func (c *classifier) background(ctx context.Context) bool {
 	return c.kind(ctx) == readerBackground
 }
 
-// kind classifies the caller of the request in ctx. A caller it cannot see is a player.
+// kind classifies the caller of the request in ctx. A request that carries no caller, or a server
+// with no names at all, is a player (nothing to tell readers apart by); a caller it cannot read or
+// does not know is readerOther.
 func (c *classifier) kind(ctx context.Context) readerKind {
 	caller, ok := fuse.FromContext(ctx)
-	if !ok || caller.Pid == 0 || len(c.names)+len(c.streams) == 0 {
+	if !ok || caller.Pid == 0 || len(c.names)+len(c.streams)+len(c.players) == 0 {
 		return readerPlayer
 	}
 	pid := caller.Pid
@@ -164,11 +181,11 @@ func (c *classifier) tgid(tid uint32) (uint32, bool) {
 func (c *classifier) classify(tid uint32) readerKind {
 	pid, ok := c.tgid(tid)
 	if !ok {
-		return readerPlayer // cannot resolve it: a player
+		return readerOther // cannot resolve it: not a reader that may promote
 	}
 	name, ok := c.comm(pid)
 	if !ok {
-		return readerPlayer // cannot read it: a player
+		return readerOther // cannot read it: not a reader that may promote
 	}
 	if _, bg := c.names[truncComm(name)]; bg {
 		return readerBackground
@@ -188,7 +205,10 @@ func (c *classifier) classify(tid uint32) readerKind {
 	if _, st := c.streams[truncComm(name)]; st {
 		return readerStream
 	}
-	return readerPlayer
+	if _, pl := c.players[truncComm(name)]; pl {
+		return readerPlayer
+	}
+	return readerOther
 }
 
 func (c *classifier) cmdline(pid uint32) ([]string, bool) {

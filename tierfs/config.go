@@ -92,6 +92,13 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 			}
 		}
 	}
+	if v := strings.TrimSpace(getenv("TIERFS_PLAYER_COMMS")); v != "" {
+		for _, n := range strings.Split(v, ",") {
+			if n = strings.TrimSpace(n); n != "" {
+				c.PlayerComms = append(c.PlayerComms, n)
+			}
+		}
+	}
 	if v := getenv("TIERFS_WAIT_S"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {

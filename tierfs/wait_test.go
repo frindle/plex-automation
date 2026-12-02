@@ -14,10 +14,12 @@ import (
 	"time"
 )
 
-// playerPid is a player that is not a Plex stream; streamPid is Plex's transcoder streaming to a client.
+// playerPid is a listed player that is not a Plex stream; streamPid is Plex's transcoder streaming to a
+// client; otherPid is a reader nobody listed (a backup job).
 const (
 	playerPid = 5000
 	streamPid = 5001
+	otherPid  = 5002
 )
 
 type wEnv struct {
@@ -35,8 +37,9 @@ func wSetup(t *testing.T) *wEnv {
 		scanPid:   {"Plex Media Scan", "1"},
 		playerPid: {"ffprobe", "1"},
 		streamPid: {"Plex Transcoder", "1"},
+		otherPid:  {"rsync", "1"},
 		6000:      {"ffprobe", "4242"}, // child of the scanner
-	}), DefaultBackgroundComms)
+	}), DefaultBackgroundComms).withPlayers([]string{"ffprobe"})
 	e.s.cfg.FillPoll = 20 * time.Millisecond
 	e.s.cfg.WaitTimeout = 20 * time.Second
 	ev := filepath.Join(t.TempDir(), "events.jsonl")
@@ -329,6 +332,43 @@ func TestWaitStreamWantsOnFirstRead(t *testing.T) {
 	}
 }
 
+// A reader nobody listed (a backup or checksum job, a subtitle sync, another media server) and one whose
+// pid cannot be read must neither wait for a promote nor ask for one: its middle reads come from the
+// remote and no want is written, however much of the file it reads.
+func TestWaitUnlistedReaderUsesRemoteAndNeverWants(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.WaitTimeout = 200 * time.Millisecond
+	for _, pid := range []uint32{otherPid, 999} {
+		h := w.open(t)
+		done := make(chan error, 1)
+		go func() {
+			// the whole head, which passes the last quarter, then the middle
+			for _, off := range []int64{0, w.m.HeadLen - 4096, w.m.HeadLen + 3*w.m.ChunkSize, w.m.Size - 4096} {
+				b, errno := w.readAs(ctxPid(pid), h, off, 4096)
+				if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+					done <- fmt.Errorf("read at %d: errno %v", off, errno)
+					return
+				}
+			}
+			done <- nil
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("pid %d: %v", pid, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("pid %d: the read waits for a promote", pid)
+		}
+		if w.rs.reqCount() == 0 {
+			t.Fatalf("pid %d: the middle did not come from the remote", pid)
+		}
+	}
+	if got := w.wants(t); len(got) != 0 {
+		t.Errorf("an unlisted reader wrote wants: %v", got)
+	}
+}
+
 func TestWaitWantReemittedOnFarSeek(t *testing.T) {
 	w := wSetup(t)
 	w.s.cfg.WaitTimeout = 100 * time.Millisecond
@@ -444,13 +484,17 @@ func TestConfigWaitEnv(t *testing.T) {
 	get := func(k string) string { return env[k] }
 	c, err := ConfigFromEnv(get)
 	if err != nil || fmt.Sprint(c.BackgroundComms) != "[Plex Media Scan watch-align]" || c.WaitTimeout != 0 ||
-		c.StreamComms != nil {
+		c.StreamComms != nil || c.PlayerComms != nil {
 		t.Fatalf("defaults: %+v %+v %v", c.BackgroundComms, c.StreamComms, err)
 	}
 	env["TIERFS_BACKGROUND_COMMS"] = "a, b ,,c"
 	env["TIERFS_STREAM_COMMS"] = " Plex Media Server ,, x"
+	env["TIERFS_PLAYER_COMMS"] = "vlc, kodi.bin"
 	env["TIERFS_WAIT_S"] = "30"
 	c, err = ConfigFromEnv(get)
+	if err == nil && fmt.Sprint(c.PlayerComms) != "[vlc kodi.bin]" {
+		t.Errorf("player comms = %v", c.PlayerComms)
+	}
 	if err != nil || fmt.Sprint(c.BackgroundComms) != "[a b c]" || c.WaitTimeout != 30*time.Second ||
 		fmt.Sprint(c.StreamComms) != "[Plex Media Server x]" {
 		t.Fatalf("set: %+v %+v %v %v", c.BackgroundComms, c.StreamComms, c.WaitTimeout, err)

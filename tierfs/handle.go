@@ -73,7 +73,8 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 	segs := Split(m.Size, m.HeadLen, m.TailLen, off, int64(len(dest)))
 	var total int64
 	kind := h.srv.class.kind(ctx)
-	background := kind == readerBackground
+	// The scanner, analysis jobs and every reader nobody listed read the middle from the remote.
+	background := kind == readerBackground || kind == readerOther
 	if kind == readerStream {
 		h.wantNow() // someone pressed play: ask for the middle now, not at the end of the head
 	}
