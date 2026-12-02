@@ -215,6 +215,7 @@ IMDB = "tt0000001"
 
 def movie_row(w, id, name, **kw):
     p, *_ = offloaded(w, id, name, kind="movie", imdb_id=IMDB, **kw)
+    w.arr_path = p
     return p
 
 
@@ -231,6 +232,7 @@ def real_arrs(arr):
 
 
 def wire(w, arr, monkeypatch, healthy=True):
+    arr.movies[0]["movieFile"]["path"] = w.arr_path
     w.arrs = real_arrs(arr)
     w.runner.deps = dataclasses.replace(w.runner.deps, arrs=lambda: w.arrs)
     monkeypatch.setattr(w.runner, "_tierfs_ok", lambda: healthy)
