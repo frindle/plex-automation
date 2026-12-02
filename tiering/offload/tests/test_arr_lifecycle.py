@@ -293,7 +293,7 @@ def test_l_stays_away_while_tierfs_is_down(w, arr, monkeypatch):
 
 
 def test_an_import_at_a_new_name_after_the_detach_retires_the_row(w, arr, monkeypatch):
-    p = movie_row(w, "a1", "old.mkv")
+    movie_row(w, "a1", "old.mkv")
     wire(w, arr, monkeypatch)
     arr.queue = [waiting_entry()]
     w.run()
