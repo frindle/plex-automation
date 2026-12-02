@@ -450,3 +450,45 @@ def test_episode_of_another_season_is_not_deleted():
     assert rd.Arrs.identity_mismatch(item, {"tvdb_id": 5, "season": 1, "episode": 2}) == ""
     assert rd.Arrs.identity_mismatch(item, {"tvdb_id": 6, "season": 1, "episode": 2}) == "tvdb id differs"
     assert rd.Arrs.identity_mismatch(item, {"tvdb_id": 5, "season": 1, "episode": 3}) == "season or episode differs"
+
+
+def test_identity_mismatch_is_logged_once_per_back_off_window():
+    a = FakeArr(movies=[{**movie(), "imdbId": "tt9"}])
+    try:
+        w = W(arrs_for(a))
+        w.state.rows["a"]["imdb_id"] = "tt1"
+        w.process(LOST_A)
+        looked = len(a.requests)
+        for minute in (1, 3, 8):  # three more passes inside the first 10 minutes
+            w.rd.retry_pending(None, NOW + minute * 60)
+        assert w.kinds().count("redownload_skipped") == 1
+        assert len(a.requests) == looked  # and not one more arr call
+        assert w.kinds().count("redownload_error") == 0
+        assert w.kv["redownload_backoff"]["a"]["n"] == 1
+    finally:
+        a.close()
+
+
+def test_file_record_already_gone_detaches_l_without_restoring_it(radarr):
+    """The failed first delete detaches L and the failed retry puts it back; on the gone path L is detached
+    once more and is not put back, so the import does not meet a dead symlink."""
+    radarr.delete_fails_if = lambda: True
+    radarr.deleted.append("/api/v3/moviefile/10")
+    order = []
+
+    def detach(row):
+        order.append("detach")
+        return lambda: order.append("restore")
+
+    w = W(arrs_for(radarr), detach_l=detach)
+    w.process(LOST_A)
+    assert radarr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
+    assert order == ["detach", "restore", "detach"]
+    assert "redownload_file_already_gone" in w.kinds()
+
+
+def test_reset_also_clears_the_back_off():
+    w = W(None)
+    w.kv["redownload_backoff"] = {"a": {"n": 3, "next": NOW + 99}}
+    w.rd.reset(None)
+    assert w.kv["redownload_backoff"] == {}

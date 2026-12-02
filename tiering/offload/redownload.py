@@ -345,6 +345,7 @@ class Redownload:
             n = len(self.pending(db))
             self._save_pending(db, {})
             self.kv_set(db, "redownload_night", {})
+            self.kv_set(db, "redownload_backoff", {})
             return n
 
     # ---- acting
@@ -435,7 +436,9 @@ class Redownload:
             return "dropped"
         bad = self.arrs.identity_mismatch(item, row)
         if bad:  # the path matched but the arr's title is not the row's: delete nothing
-            self.state.log_event(db, id, "redownload_skipped", {"reason": f"arr item mismatch: {bad}"})
+            n, delay = self._bump(db, id, now)  # the same back-off as an arr error: one event a window
+            self.state.log_event(db, id, "redownload_skipped",
+                                 {"reason": f"arr item mismatch: {bad}", "try": n, "retry_in_s": delay})
             self._once(db, "redownload_failed", id, reason=f"arr item mismatch: {bad}")
             log.error("redownload %s: the arr item at this path is another title (%s); nothing deleted", id, bad)
             return "wait"
@@ -455,6 +458,13 @@ class Redownload:
             if not gone:
                 return self._arr_failed(db, id, f"arr delete: {e}", now)
             self.state.log_event(db, id, "redownload_file_already_gone", {"reason": str(e)})
+            # the arr's delete would have removed L; here nothing did, and a dead symlink at the path would make
+            # the import land beside it or fail on the name. The row is lost anyway: L is not put back.
+            if self.detach_l is not None:
+                try:
+                    self.detach_l(row)
+                except OSError as oe:
+                    log.error("redownload %s: could not detach L: %s", id, oe)
         self._backoff_clear(db, id)
         ent = {**item, "searches": 0, "last_search": None, "requested_ts": now,
                "stalled": False}
@@ -503,13 +513,18 @@ class Redownload:
         if b.pop(id, None) is not None:
             self.kv_set(db, "redownload_backoff", b)
 
-    def _arr_failed(self, db, id, reason, now=None) -> str:
-        now = self.clock() if now is None else now
+    def _bump(self, db, id, now) -> tuple:
+        """Record one more failed try for the row: it is left alone for 10 min, doubling to a day."""
         b = self._backoff(db)
         n = int((b.get(id) or {}).get("n") or 0) + 1
         delay = min(BACKOFF_BASE * 2 ** (n - 1), BACKOFF_CAP)
         b[id] = {"n": n, "next": now + delay}
         self.kv_set(db, "redownload_backoff", b)
+        return n, delay
+
+    def _arr_failed(self, db, id, reason, now=None) -> str:
+        now = self.clock() if now is None else now
+        n, delay = self._bump(db, id, now)
         log.error("redownload %s: %s (try %d, next in %d min)", id, reason, n, delay // 60)
         self.state.log_event(db, id, "redownload_error", {"reason": reason, "try": n, "retry_in_s": delay})
         self._once(db, "redownload_failed", id, reason=reason)
