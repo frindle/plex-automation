@@ -493,6 +493,15 @@ class _ArrHandler(_Quiet):
                 self.send_response(404)
                 self.end_headers()
                 return
+        elif u.path.startswith("/api/v3/moviefile/"):
+            fid = int(u.path.rsplit("/", 1)[1])
+            data = next((m["movieFile"] for m in o.movies
+                         if (m.get("movieFile") or {}).get("id") == fid
+                         and u.path not in o.deleted), None)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
         elif u.path == "/api/v3/series":
             data = o.series
         elif u.path == "/api/v3/episode":
