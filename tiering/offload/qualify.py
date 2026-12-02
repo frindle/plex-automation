@@ -992,6 +992,27 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         if len(pw_info["rejected"]) < MAX_REJECTED:
             pw_info["rejected"].append({"why": "passworded"})
         return True
+
+    def gone_nzb(raw, rel) -> bool:
+        """Our own STAT of every article, before AltMount is asked: an NZB whose articles are
+        missing is struck and never imported. A provider that cannot be asked fails open."""
+        try:
+            ok = _stat_ok(raw, present((("secondary", stat_secondary), ("primary", stat_primary))),
+                          archive_dir, {})
+        except _ERRORS:
+            return False
+        if ok is not False:
+            return False
+        _strike(indexers, rel)
+        pw_info["missing_articles"] = pw_info.get("missing_articles", 0) + 1
+        pw_info.setdefault("rejected", [])
+        if len(pw_info["rejected"]) < MAX_REJECTED:
+            pw_info["rejected"].append({"why": "missing_articles"})
+        return True
+
+    def unusable_nzb(raw, rel) -> bool:
+        """Struck before any import: articles missing on our providers, then an encrypted RAR."""
+        return gone_nzb(raw, rel) or encrypted_nzb(raw, rel)
     try:
         if nzb_path and os.path.exists(nzb_path):
             nzb_bytes = read_archived(nzb_path)
@@ -1035,7 +1056,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             for i, rel in enumerate(cands):
                 try:
                     nzb_bytes = indexers.fetch_nzb(rel)
-                    if encrypted_nzb(nzb_bytes, rel):
+                    if unusable_nzb(nzb_bytes, rel):
                         nzb_bytes = None
                         continue
                     own_link = rel.link
@@ -1131,7 +1152,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             if bad is not None:
                 _strike(indexers, rel)
                 continue
-            if encrypted_nzb(raw, rel):
+            if unusable_nzb(raw, rel):
                 continue
             return raw, rel
         return None, None

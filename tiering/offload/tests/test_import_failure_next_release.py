@@ -299,3 +299,24 @@ def test_peek_fails_open_on_a_connection_error():
     from tiering.offload.nntp_stat import ProviderCfg
     assert rar_peek.peek(nzb, ProviderCfg("127.0.0.1", tls=False), conn_factory=Boom) == "unknown"
     assert rar_peek.peek(nzb, None) == "unknown"
+
+
+# ---------------------------------------------------------------- our own STAT before the import
+
+def test_all_missing_nzb_is_struck_before_any_import_call(world, tmp_path):
+    articles_gone(world, "s")  # the release is gone from Usenet
+    r = run_keeping_strikes(world, tmp_path)
+    assert world.am.uploads == []  # AltMount was never called
+    assert r.reasons == ["no_exact_nzb"]
+    assert r.steps["nzb"]["rejected"] == [{"why": "missing_articles"}]
+    run_keeping_strikes(world, tmp_path)
+    assert world.nz.gets.count("exact") == 1  # struck: not grabbed again
+
+
+def test_missing_first_candidate_goes_to_the_next_without_importing_it(world, tmp_path):
+    another_upload(world, "exact2", "two")
+    articles_gone(world, "s")
+    r = run_keeping_strikes(world, tmp_path)
+    assert world.nz.gets[:2] == ["exact", "exact2"]
+    assert len(world.am.uploads) == 1 and r.steps["import"]["ok"] is True
+    assert r.steps["nzb"]["missing_articles"] == 1
