@@ -18,6 +18,10 @@
    recheck didn't fix it, the file is deleted through the arr and the episode/movie searched. At most
    MAX_REPLACE_PER_PASS per pass, only for monitored items, and nothing at all when more than MASS_LIMIT
    files look broken at once (that is a mount or ffprobe problem, not that many bad files).
+   An offloaded file (a library symlink into tierfs, also while a promote runs) is never rescanned-deleted:
+   a failed probe there is a tierfs/usenet problem. It is held as 'offloaded', which also means such
+   files never count toward MASS_LIMIT (tiering's own alerts cover a tierfs-wide outage). When it stops
+   being a symlink (promoted or restored) it starts over at 'new': rescan, confirm, only then act.
 4. Stuck imports: a queue item that is importPending with "Not an upgrade" / "Not a Custom Format upgrade"
    for more than STUCK_PENDING_HOURS hours means the library already has a better file, so it will never
    import. With apply on it is removed from the arr's queue and blocklisted (so it is not grabbed again),
@@ -297,6 +301,20 @@ def _rescan(io, rec):
         io.post('Radarr', '/api/v3/command', {'name': 'RescanMovie', 'movieId': rec['owner_id']})
 
 
+def _is_offloaded(io, path):
+    """True when `path` is an offloaded item (a library symlink into tierfs). Fails closed: if the
+    io cannot tell (it raises, or answers None for 'unknown'), treat the file as offloaded and leave
+    it alone. A promote in flight leaves the library symlink in place until it ends, so it reads as offloaded."""
+    fn = getattr(io, 'is_offloaded', None)
+    if fn is None:
+        return False
+    try:
+        r = fn(path)
+    except Exception:  # noqa: BLE001
+        return True
+    return True if r is None else bool(r)
+
+
 def _replace(io, rec):
     """Delete the broken file through the arr (its recycle bin applies) and search for a new copy."""
     fid = rec['file']['id']
@@ -331,7 +349,7 @@ def broken_files_pass(io, state, now, apply=False):
             broken[path]['last_error'] = err_time
     state['fine'] = fine = {p: t for p, t in fine.items() if p in seen_paths}
     # Entries no longer in either log and never confirmed are dropped; confirmed ones are kept until fixed.
-    for path in [p for p, b in broken.items() if p not in seen_paths and b['state'] in ('new', 'copying')]:
+    for path in [p for p, b in broken.items() if p not in seen_paths and b['state'] in ('new', 'copying', 'offloaded')]:
         broken.pop(path)
 
     actionable = []
@@ -342,7 +360,7 @@ def broken_files_pass(io, state, now, apply=False):
             b['note'] = f'lookup failed ({type(e).__name__}); retry next pass'
             continue
         if rec is None:
-            if b['state'] not in ('new', 'copying'):
+            if b['state'] not in ('new', 'copying', 'offloaded'):
                 io.record('arr-health', f'Broken file gone from {b["who"]} (replaced or removed): {path}')
             if b.get('last_error'):
                 fine[path] = b['last_error']
@@ -355,6 +373,22 @@ def broken_files_pass(io, state, now, apply=False):
             if b.get('last_error'):
                 fine[path] = b['last_error']
             broken.pop(path)
+            continue
+        offloaded = _is_offloaded(io, path)
+        if not offloaded and b['state'] == 'offloaded':
+            # Promoted or restored: the file is a real file again. Its earlier rescan (if any) is stale,
+            # so start over: rescan first, then confirm, before anything is deleted.
+            b.update(state='new')
+            b.pop('since', None)
+            b.pop('outcome', None)
+            b.pop('would', None)
+            b['note'] = 'no longer offloaded; rescanning'
+        if offloaded:
+            # An offloaded file is a symlink into tierfs: a failed probe there is a tierfs/usenet
+            # problem, not a bad file, and the arr's delete would remove the only local pointer
+            # (the library symlink). Tiering owns it; never rescan-delete-search.
+            b.update(state='offloaded', note='offloaded file: left to tiering',
+                     outcome='offloaded: left to tiering', would='nothing: offloaded files are tiering\'s')
             continue
         mtime = io.file_mtime(path)
         if mtime is not None and now - mtime < COPY_GRACE:
