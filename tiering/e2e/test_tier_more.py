@@ -80,6 +80,36 @@ def test_four_files_read_at_once(stack):
     assert stack.leftovers() == []
 
 
+def test_two_downloads_and_a_stream_at_once(stack):
+    """Two downloads of one offloaded file (a sync and a media-share copy) and a play of
+    another run at the same moment. Each gets its own file's bytes, and both files end
+    whole, so the rest of every download came from local disk."""
+    a, b = (stack.add(f"d{i}", rel) for i, rel in enumerate(MOVIES[:2]))
+    stack.start()
+    stack.wait_state([a, b], "offloaded", timeout=120)
+    got, lock = [], threading.Lock()
+
+    def read(f, tag):
+        try:
+            v = stack.player_read(f, timeout=60)
+        except OSError as e:
+            v = f"error: {e}"
+        with lock:
+            got.append((tag, f["key"], v))
+
+    ts = [threading.Thread(target=read, args=(f, tag))
+          for f, tag in ((a, "sync"), (a, "share"), (b, "stream"))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert sorted(got) == sorted([("sync", a["key"], a["sha256"]), ("share", a["key"], a["sha256"]),
+                                  ("stream", b["key"], b["sha256"])])
+    stack.wait_state([a, b], "whole", timeout=60)
+    stack.assert_intact()
+    assert stack.leftovers() == []
+
+
 # ------------------------------------------------------------------ the twin
 
 def twin_offloaded(stack, **over):
