@@ -516,6 +516,7 @@ class Reporter:
                         row.pop(k, None)
                 if refused:
                     row["refused"] = True
+                    self._expire()
                 self._save()
         log.info("escalation: component=%s signal=%s count=%d sent=%s", self.component, signal, n, ok)
         return ok

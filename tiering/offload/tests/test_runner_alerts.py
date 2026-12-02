@@ -10,7 +10,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
 import test_runner as T  # noqa: E402
-from offload import alerting  # noqa: E402
+from offload import alerting, ops, runner as runner_mod  # noqa: E402
 
 World, Res = T.World, T.Res
 BUSY = "busy: another operation holds the lock for this id"
@@ -65,3 +65,88 @@ def test_real_repeated_failures_still_alert_once(w):
         w.runner.retry_after.clear()
         w.run()
     assert kinds(w).count("promote_retrying") == 1
+
+
+def test_busy_prefix_matches_the_ops_constant():
+    assert ops._BUSY.startswith(runner_mod.BUSY_PREFIX)
+    assert BUSY == ops._BUSY
+
+
+def test_a_lock_held_for_hours_alerts_once_not_forever_silent(w):
+    w.row("a", 1, w.movie(1), "offloaded")
+    w.deck = [{"ratingKey": "1"}]
+    w.promote_result["a"] = Res(False, None, reason=ops._BUSY)
+    w.run()
+    assert kinds(w) == []  # a short busy spell is not an alert
+    w.clock.t += runner_mod.BUSY_ALERT_S + 60
+    for _ in range(3):
+        w.runner.retry_after.clear()
+        w.run()
+    assert kinds(w).count("promote_lock_held") == 1
+    # the lock is let go and a real failure later is counted normally
+    w.promote_result["a"] = Res(False, "offloaded", reason="no")
+    w.runner.retry_after.clear()
+    w.run()
+    assert "a" not in w.runner.busy_since
+
+
+def _fake_opener(sent):
+    class O:
+        def open(self, req, timeout=None):
+            sent.append((req.full_url, json.loads(req.data), dict(req.header_items())))
+            return _Res()
+    return O()
+
+
+def _join_alert_threads():
+    import threading
+    for t in list(threading.enumerate()):
+        if t.name == "alert-post":
+            t.join(5)
+
+
+def test_config_from_env_wires_the_url_so_a_runner_alert_posts(w, monkeypatch):
+    sent = []
+    monkeypatch.setattr(alerting, "_OPENER", _fake_opener(sent))
+    cfg = runner_mod.Config.from_env({"TIERING_DB": "/x/t.db", "TIERING_ALERT_WEBHOOK_URL": "https://hooks.example.test/a",
+                                      "TIERING_ALERT_WEBHOOK_TOKEN": "tok"})
+    assert cfg.alert_channel is not None and cfg.alert_channel.sender.url == "https://hooks.example.test/a"
+    w.runner.cfg.alert_channel = cfg.alert_channel
+    w.runner._alert("promote_failed", "a", reason="x", lib_path="/lib/Some Title (2020)/f.mkv")
+    _join_alert_threads()
+    url, body, headers = sent[0]
+    assert url == "https://hooks.example.test/a" and body["kind"] == "promote_failed"
+    assert headers["Authorization"] == "Bearer tok"
+    assert "lib_path" not in body["detail"]  # an outside endpoint gets no library paths
+    assert kinds(w) == ["promote_failed"]
+
+
+def test_config_from_env_uses_tiering_api_with_no_new_secret(w, monkeypatch):
+    sent = []
+    monkeypatch.setattr(alerting, "_OPENER", _fake_opener(sent))
+    cfg = runner_mod.Config.from_env({"TIERING_DB": "/x/t.db", "TIERING_API": "http://arr-webhook.example.test:9876/"})
+    w.runner.cfg.alert_channel = cfg.alert_channel
+    w.runner._alert("promote_failed", "a", reason="x", lib_path="/lib/m.mkv")
+    _join_alert_threads()
+    assert sent[0][0] == "http://arr-webhook.example.test:9876/tiering/alert"
+    assert "Authorization" not in sent[0][2] and sent[0][1]["detail"]["lib_path"] == "/lib/m.mkv"
+
+
+def test_config_from_env_with_nothing_logs_no_alert_channel_at_start(caplog):
+    with caplog.at_level("ERROR"):
+        cfg = runner_mod.Config.from_env({"TIERING_DB": "/x/t.db"})
+    assert cfg.alert_channel.sender is None
+    assert any("NO ALERT CHANNEL" in r.message for r in caplog.records)
+
+
+def test_restub_alert_delivers_to_the_channel(monkeypatch, tmp_path):
+    from offload import restub
+    sent = []
+    monkeypatch.setattr(alerting, "_OPENER", _fake_opener(sent))
+    monkeypatch.setenv("TIERING_API", "http://arr-webhook.example.test:9876")
+    monkeypatch.delenv("TIERING_ALERT_WEBHOOK_URL", raising=False)
+    monkeypatch.setattr(restub, "_channel", None)
+    restub._alert(str(tmp_path / "alerts.jsonl"), "restub_unreadable", "id1", reason="gone")
+    _join_alert_threads()
+    assert sent and sent[0][1]["kind"] == "restub_unreadable" and sent[0][0].endswith("/tiering/alert")
+    assert json.loads(open(tmp_path / "alerts.jsonl").read())["kind"] == "restub_unreadable"

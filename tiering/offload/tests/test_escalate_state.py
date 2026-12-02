@@ -35,13 +35,15 @@ def make(component="plex-api", state=None, mode="on", script=None, today="2026-1
 
 
 def test_first_day_never_goes_back_more_than_59_days(tmp_path):
-    st = str(tmp_path / "s.json")
-    r, sent = make(state=st, today="2026-09-01", mode="dry")
-    r.note("auth", "auth-refused", b"x")
-    r2, sent2 = make(state=st, today="2026-12-02", mode="on")  # 92 days later, same process family
-    r2._rows = {k: dict(v, last="2026-12-01") for k, v in r2._rows.items()}  # still seen yesterday
-    assert r2.note("auth", "auth-refused", b"x") is True
-    assert sent2[0]["first_day"] == "2026-10-04" and sent2[0]["last_day"] == "2026-12-02"
+    st = tmp_path / "s.json"
+    r0, _ = make(state=str(st), mode="dry")
+    r0.note("auth", "auth-refused", b"x")
+    key = next(iter(r0._rows))
+    # a row first seen 92 days ago and still being seen: the persisted first_day never moves forward
+    st.write_text(json.dumps({"rows": {key: {"count": 2, "first": "2026-09-01", "last": "2026-12-01"}}}))
+    r, sent = make(state=str(st), today="2026-12-02")
+    assert r.note("auth", "auth-refused", b"x") is True
+    assert sent[0]["first_day"] == "2026-10-04" and sent[0]["last_day"] == "2026-12-02"
 
 
 def test_a_400_is_not_posted_again_on_every_later_note():
@@ -60,19 +62,18 @@ def test_a_401_is_not_pending_either():
 
 def test_network_error_and_5xx_are_pending_with_a_backoff_that_doubles():
     clock = [0.0]
-    r, sent = make(script=[OSError("down")] * 40, now=lambda: clock[0])
-    r.note("auth", "auth-refused", b"x")  # 3 tries in the call
+    r, sent = make(script=[OSError("down")] * 60, now=lambda: clock[0])
+    r.note("auth", "auth-refused", b"x")  # count 1: 3 tries in the call
     assert len(sent) == 3
-    for _ in range(5):
-        r.note("auth", "auth-refused", b"x")
-    assert len(sent) == 3  # backing off
-    clock[0] += escalate.BACKOFF_S + 1
-    r.note("auth", "auth-refused", b"x")
+    r.note("auth", "auth-refused", b"x")  # count 2 is no step and the first wait (10 min) is not over
+    assert len(sent) == 3
+    clock[0] = 601
+    r.note("auth", "auth-refused", b"x")  # count 3 is a step: sent, fails again, the wait doubles
     assert len(sent) == 6
-    clock[0] += escalate.BACKOFF_S + 1  # the second wait is twice as long
-    r.note("auth", "auth-refused", b"x")
+    clock[0] = 1000
+    r.note("auth", "auth-refused", b"x")  # count 4: pending, but the 20 minute wait runs to 1801
     assert len(sent) == 6
-    clock[0] += escalate.BACKOFF_S
+    clock[0] = 1802
     r.note("auth", "auth-refused", b"x")
     assert len(sent) == 9
 
