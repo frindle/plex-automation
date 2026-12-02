@@ -723,8 +723,10 @@ class Runner:
         self.only_blocked = False
         if self.cfg.only_unset:  # fail closed: a lost .env line must not mean "all files"
             self.only_blocked = True
-            log.error("TIERING_ONLY_PATHS is empty or unset; demotes are refused "
-                      "(set paths, @file, or `all`)")
+            if not getattr(self, "_only_unset_logged", False):  # once per process, not every pass
+                self._only_unset_logged = True
+                log.error("TIERING_ONLY_PATHS is empty or unset; demotes are refused "
+                          "(set paths, @file, or `all`)")
             return
         if not self.cfg.only_spec and not self.cfg.only_paths:
             return

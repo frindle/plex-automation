@@ -291,6 +291,7 @@ class Stack:
         e = dict(os.environ)
         e.update({
             "TIERING_DB": self.db_path, "TIERING_APPLY": "1", "TIERING_NEW_DAYS": "0",
+            "TIERING_ONLY_PATHS": "all",  # required since the allowlist fails closed when unset
             "TIERING_DEMOTE_WINDOW": "00:00-24:00", "TIERING_PASS_SECONDS": "1",
             "TIERING_HTTP": f"127.0.0.1:{self.http_port}",
             "TIERING_PATH_MAP": ",".join(f"{SHARE}={d}/Media" for d in self.disks),
