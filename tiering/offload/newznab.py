@@ -726,14 +726,32 @@ class NewznabClient:
             p["season"] = season
         if episode is not None:
             p["ep"] = episode
+        out = self._read_pages(ix, p, limit)
+        if not out and imdb_id and not tv and title:
+            # imdbid alone found nothing (an indexer that does not know the id): ask by
+            # title once, as the search did before 0442
+            p = {k: v for k, v in p.items() if k not in ("imdbid", "offset")}
+            p["q"] = title
+            out = self._read_pages(ix, p, limit)
+        return out
+
+    def _read_pages(self, ix: Indexer, p: dict, limit: int) -> list[Release]:
+        """Read up to SEARCH_PAGES pages of one query; each page spends one search."""
         out: list[Release] = []
         for page in range(SEARCH_PAGES):
             if page:
                 p["offset"] = page * limit
-            with self._sync():
-                self._gate(ix.name)
-                self._take("search", ix.name, self.search_budget, SearchBudgetSpent)
-                self.searches += 1
+            else:
+                p.pop("offset", None)
+            try:
+                with self._sync():
+                    self._gate(ix.name)
+                    self._take("search", ix.name, self.search_budget, SearchBudgetSpent)
+                    self.searches += 1
+            except (SearchBudgetSpent, IndexerDropped, RateLimited):
+                if page:  # a later page refused keeps the releases already read
+                    return out
+                raise
             try:
                 got = self._parse(ix, self._get(ix, p))
             except NewznabError as e:
