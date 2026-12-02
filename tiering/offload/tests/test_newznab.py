@@ -21,7 +21,33 @@ def test_search_parses_items_and_params():
     assert {r.title: r.resolution for r in rels} == {
         "Movie.2020.2160p.UHD.BluRay-A": 2160, "Movie.2020.720p.WEB-B": 720}
     q = s.queries[0]
-    assert q["t"] == "movie" and q["q"] == "Movie" and q["imdbid"] == "1234567"
+    assert q["t"] == "movie" and q["imdbid"] == "1234567"
+
+
+def test_movie_with_imdb_id_searches_by_imdbid_alone():
+    # 0442: q beside imdbid returned 0 where imdbid alone returned 53-85 releases.
+    s = FakeNewznab({})
+    try:
+        client(s).search(title="Movie", imdb_id="tt1234567")
+        client(s).search(title="Movie")
+    finally:
+        s.close()
+    assert "q" not in s.queries[0] and s.queries[0]["imdbid"] == "1234567"
+    assert s.queries[1]["q"] == "Movie" and "imdbid" not in s.queries[1]
+
+
+def test_search_reads_the_next_page_when_a_page_is_full():
+    # 0442: the exact release sat at result 101-200 and the one-page search never saw it.
+    rel = {f"g{i}": {"title": f"Movie.{i}", "nzb": make_nzb([f"{i}@x"])} for i in range(5)}
+    s = FakeNewznab(rel)
+    try:
+        c = client(s)
+        got = c.search(title="Movie", imdb_id="tt1", limit=2)
+        spent = c.searches
+    finally:
+        s.close()
+    assert [r.title for r in got] == [f"Movie.{i}" for i in range(5)]
+    assert spent == 3 and [q.get("offset") for q in s.queries] == [None, "2", "4"]
 
 
 def test_tv_search_params():

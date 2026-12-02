@@ -331,6 +331,11 @@ _CACHE_ENTRIES = 16
 _CACHE_BYTES = 64 * 1024 * 1024
 
 
+# A search reads up to this many pages of ``limit`` releases (each page spends one search):
+# a popular title has more than 100 releases and the exact one can sit on page 2 (e2e 0442).
+SEARCH_PAGES = 3
+
+
 class NewznabClient:
     def __init__(self, indexers: list[Indexer], timeout: float = 30.0,
                  grab_interval: float | None = None, sleep=time.sleep, clock=time.monotonic,
@@ -709,7 +714,9 @@ class NewznabClient:
         # by imdbid: an indexer whose tv-search does not take imdbid (or q beside an id)
         # can treat it as one more filter and return nothing (homelab-dr 0192: q+imdbid+tvdbid
         # found 0/7 episodes, tvdbid+season+ep 7/7).
-        if title and not (tv and tvdb_id):
+        # A movie asks by imdbid alone when it has one, for the same reason: on the live
+        # indexer q+imdbid returned 0 where imdbid alone returned 53-85 releases (e2e 0442).
+        if title and not (tv and tvdb_id) and not (imdb_id and not tv):
             p["q"] = title
         if imdb_id and not tv:
             p["imdbid"] = str(imdb_id).lower().removeprefix("tt")
@@ -719,16 +726,25 @@ class NewznabClient:
             p["season"] = season
         if episode is not None:
             p["ep"] = episode
-        with self._sync():
-            self._gate(ix.name)
-            self._take("search", ix.name, self.search_budget, SearchBudgetSpent)
-            self.searches += 1
-        try:
-            out = self._parse(ix, self._get(ix, p))
-        except NewznabError as e:
-            self._note(ix.name, e)
-            raise
-        self._note(ix.name, None)
+        out: list[Release] = []
+        for page in range(SEARCH_PAGES):
+            if page:
+                p["offset"] = page * limit
+            with self._sync():
+                self._gate(ix.name)
+                self._take("search", ix.name, self.search_budget, SearchBudgetSpent)
+                self.searches += 1
+            try:
+                got = self._parse(ix, self._get(ix, p))
+            except NewznabError as e:
+                self._note(ix.name, e)
+                if page:  # a later page failing keeps the releases already read
+                    return out
+                raise
+            self._note(ix.name, None)
+            out.extend(got)
+            if len(got) < limit:  # a short page is the last one
+                break
         return out
 
     def search(self, **kw) -> SearchResult:
