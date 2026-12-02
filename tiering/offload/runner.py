@@ -240,6 +240,7 @@ class Config:
     check_max_h: float = CHECK_MAX_H
     auto_redownload: bool = True  # TIERING_AUTO_REDOWNLOAD (only acts with apply)
     redownload_max: int = REDOWNLOAD_MAX
+    confirm_delay_s: float = 3600.0  # TIERING_LOST_CONFIRM_DELAY_S: a lost verdict must hold twice, this far apart
     l_gone_days: float = GONE_DAYS
     auto_switch: bool = True  # TIERING_AUTO_SWITCH: move watchers to the restore path on an unrepairable chunk
 
@@ -318,6 +319,7 @@ class Config:
             auto_switch=e.get("TIERING_AUTO_SWITCH", "1").strip().lower()
             not in ("0", "false", "no", "off"),
             redownload_max=max(1, int(e.get("TIERING_REDOWNLOAD_MAX_PER_NIGHT") or REDOWNLOAD_MAX)),
+            confirm_delay_s=max(0.0, float(e.get("TIERING_LOST_CONFIRM_DELAY_S") or 3600.0)),
             l_gone_days=max(0.0, float(e.get("TIERING_L_GONE_DAYS") or GONE_DAYS)),
         )
 
@@ -398,6 +400,9 @@ class Deps:
     # id_lock(db, id) -> context manager yielding True when the row's per-id flock (ops._id_lock, the
     # one promote and restore hold) is taken: the re-download deletes nothing while it is held elsewhere.
     id_lock: Callable | None = None
+    # confirm_exact(db, row) -> "readable" | "gone" | "unsure": the independent check a lost row must
+    # pass before anything is deleted (lostcheck.confirm). None: nothing is ever deleted.
+    confirm_exact: Callable | None = None
 
 
 def _http_gate(cfg: Config):
@@ -572,6 +577,15 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         return ops.recheck_chunk(row, reader, offset, cfg.manifests,
                                  pauses=(0.0, *qmod.HASH_FAULT_PAUSES))
 
+    confirm_exact = None
+    if not os.environ.get("TIERING_QUALIFY_FACTORY"):
+        def confirm_exact(db, row):
+            from . import lostcheck
+            importer = altmount.ImportClient(reader=reader)
+            return lostcheck.confirm(db, row, state=st, reader=reader, importer=importer,
+                                     manifest_dir=cfg.manifests, stat_nzb=stat_nzb,
+                                     recheck=recheck, read_nzb=ops._read_restore_nzb)
+
     substitute = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
         def substitute(db, row, apply, keep_name=True):
@@ -603,7 +617,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     return Deps(st, promote, demote, qualify, _http_gate(cfg), register, weekly,
                 open_holders=open_holders, arrs=arrs, altmount_ok=altmount_ok,
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
-                hash_resume=hash_resume, fill_marker=fill_marker, grab=grab, id_lock=id_lock)
+                hash_resume=hash_resume, fill_marker=fill_marker, grab=grab, id_lock=id_lock,
+                confirm_exact=confirm_exact)
 
 
 # --------------------------------------------------------------------------
@@ -712,6 +727,9 @@ class Runner:
         self.weekly_tried = False
         self.weekly_retry_at = 0.0
         self._redl = None  # redownload.Redownload, built on first use
+        self._redl_mu = threading.Lock()  # one build, from the main loop or a thread
+        self._lost_running = False  # a lost pass (confirming, restoring, acting) is running
+        self.restore_running: set = set()  # ids a lost-row restore thread works on
         self.lost_hold: set = set()  # ids waiting for a re-download: no promote starts for them
         self.history_ok = True
         self.atime_last = None  # when whole files were last checked for a read
@@ -1058,9 +1076,89 @@ class Runner:
                 os.symlink(target, path)
         return restore
 
+    def _l_missing(self, row) -> bool:
+        """Nothing is at L on any disk (the stub and the manifest may still be here)."""
+        lib = row.get("lib_path")
+        return bool(lib) and not self._find_disk(row) and (
+            not self.cfg.path_map or not any(os.path.lexists(p) for p in self._disk_candidates(row)))
+
+    def _disk_candidates(self, row):
+        """Where L would be on disk (mapped), whether or not it exists; [] when not exactly one."""
+        lib, err = ops._resolve_lib(row.get("lib_path") or "", self.cfg.path_map)
+        return [] if err or not lib else [lib]
+
+    def _l_link(self, row):
+        """(path, target) of L as it is now, for the record written before a detach."""
+        found = self._find_disk(row)
+        if len(found) != 1:
+            return None
+        try:
+            return (found[0], os.readlink(found[0]))
+        except OSError:
+            return None
+
+    def _reattach(self, link) -> None:
+        path, target = link
+        if not os.path.lexists(path):
+            os.symlink(target, path)
+
+    def _relink_l(self, row) -> bool:
+        """Put the tierfs symlink back at a missing L (a copy that reads right again). Only where the
+        mount holds this id's entry, and never over something that is there."""
+        mount = self.cfg.tierfs_mount
+        cands = self._disk_candidates(row)
+        if not mount or len(cands) != 1 or os.path.lexists(cands[0]):
+            return False
+        ext = os.path.splitext(row.get("lib_path") or "")[1]
+        target = os.path.join(mount, f"{row['id']}{ext}")
+        try:
+            os.symlink(target, cands[0])
+        except OSError as e:
+            log.error("re-download: could not put L back for %s: %s", row.get("id"), e)
+            return False
+        return True
+
+    def _has_restore(self, row) -> bool:
+        p = row.get("nzb_path2")
+        return bool(self.cfg.apply and self.cfg.auto_restore and self.deps.restore is not None
+                    and p and os.path.exists(p))
+
+    def _restore_start(self, db, row):
+        """Run a restore of a lost row from its restore path in its own thread; the outcome goes back
+        to the orchestrator. "busy" while one runs or a promote or demote holds the row."""
+        id = row["id"]
+        with self.mu:
+            if id in self.restore_running or id in self.promote_running or id in self.demote_running:
+                return "busy"
+            if self.deps.restore is None:
+                return "unavailable"
+            self.restore_running.add(id)
+
+        def run():
+            ok, why = False, "restore did not run"
+            try:
+                res = self._restore_one(id, "lost")
+                if res is not None:
+                    ok, why = bool(res.ok), res.reason
+            finally:
+                with self.mu:
+                    self.restore_running.discard(id)
+                try:
+                    rd = self._redl
+                    if rd is not None:
+                        rd.restore_result(self._open(), id, ok, why, now=self.clock())
+                except Exception as e:  # noqa: BLE001
+                    log.error("restore result of %s not noted: %s", id, type(e).__name__)
+        self._spawn(run)
+        return "started"
+
     def redownloader(self):
         """The re-download orchestrator, or None when it cannot act (dry run, no arr
         wiring). Built on first use so a missing arr setting never stops the runner."""
+        with self._redl_mu:
+            return self._redownloader()
+
+    def _redownloader(self):
         if self._redl is not None:
             return self._redl
         if not self.cfg.apply or self.deps.arrs is None:
@@ -1078,7 +1176,12 @@ class Runner:
             healthy=ok, alert=self._alert, kv_get=self._kv_get, kv_set=self._kv_set,
             enabled=self.cfg.auto_redownload, max_per_night=self.cfg.redownload_max,
             clock=self.clock, detach_l=self._detach_l,
-            id_lock=getattr(self.deps, "id_lock", None) if self.cfg.apply else None)
+            id_lock=getattr(self.deps, "id_lock", None) if self.cfg.apply else None,
+            confirm=self.deps.confirm_exact, confirm_delay_s=self.cfg.confirm_delay_s,
+            restore_start=self._restore_start, has_restore=self._has_restore,
+            watching=lambda id: self._is_watched(id) or id in self.want_off,
+            l_missing=self._l_missing, relink_l=self._relink_l, reattach=self._reattach,
+            l_link=self._l_link)
         return self._redl
 
     def _on_lost(self, db, lost, info):
@@ -1094,19 +1197,34 @@ class Runner:
             log.error("re-download pass failed: %s: %s", type(e).__name__, e)
 
     def _lost_pass(self, db, now):
-        """Every pass: a row the nightly check confirmed lost while its promote was still
-        running is acted on once the promote stops (on a night that passed the guards), and
-        no new promote starts for it meanwhile."""
+        """Every pass: lost rows are confirmed, restored or acted on. The confirming reads Usenet
+        and can take minutes, so it runs in its own thread (one at a time) with its own connection;
+        no new promote starts for a pending row meanwhile."""
         rd = self._redl if self._redl is not None else (
             self.redownloader() if self.cfg.apply else None)
         if rd is None:
             self.lost_hold = set()
             return
         try:
-            rd.retry_pending(db, now)
             self.lost_hold = set(rd.pending(db))
         except Exception as e:  # noqa: BLE001
             log.error("re-download retry failed: %s", type(e).__name__)
+            return
+        if not self.lost_hold and not self._kv_get(db, "redownloads", {}):
+            return
+        with self.mu:
+            if self._lost_running:
+                return
+            self._lost_running = True
+
+        def run():
+            try:
+                rd.retry_pending(self._open(), self.clock())
+            except Exception as e:  # noqa: BLE001
+                log.error("re-download retry failed: %s", type(e).__name__)
+            finally:
+                self._lost_running = False
+        self._spawn(run)
 
     # ---- reading the world
 
@@ -1541,6 +1659,25 @@ class Runner:
                 continue
             if stat_mod.S_ISREG(ls.st_mode) and ls.st_size > 0:
                 return True
+        if row.get("restore_note") == ops.RESTORED_NOTE:
+            # a restored row: the restore path's release took L's place, maybe under another name
+            # in the same folder; a complete media file with L's stem there counts
+            stem = os.path.splitext(os.path.basename(row.get("lib_path") or ""))[0]
+            for disk in self._find_disk(row) or [d for d in self._disk_candidates(row)]:
+                folder = os.path.dirname(disk)
+                try:
+                    names = os.listdir(folder)
+                except OSError:
+                    continue
+                for n in names:
+                    if not stem or not n.startswith(stem) or n.endswith((".nfo", ".srt", ".txt")):
+                        continue
+                    try:
+                        ls = os.lstat(os.path.join(folder, n))
+                    except OSError:
+                        continue
+                    if stat_mod.S_ISREG(ls.st_mode) and ls.st_size > 0:
+                        return True
         return False
 
     def _orphan_stub(self, row, ext):
@@ -1870,26 +2007,29 @@ class Runner:
         return bool(p) and os.path.exists(p)
 
     def _lost_missing_l(self, db, rows):
-        """A failed "lost" row whose re-download has stalled (the arr searched and found
-        nothing) and whose L is gone from every disk has no file in the library. Its
-        stub, manifest and NZBs are still here: restore from the restore path when
-        TIERING_AUTO_RESTORE is on, else alert once."""
+        """A failed "lost" row whose L is gone from every disk has no file in the library. Its
+        stub, manifest and NZBs are still here. It is handed to the re-download flow (it confirms the
+        copy, restores from the restore path, or searches for a replacement; the arr has nothing to
+        delete), and alerts once."""
         rd = self._redl
         if rd is None:
             return
         tracked = self._kv_get(db, "redownloads", {}) or {}
         for row in rows:
             id = row["id"]
-            ent = tracked.get(id) or {}
-            if (row["state"] != "failed" or not ent.get("stalled")
-                    or not str(row.get("restore_note") or "").startswith("lost:")
-                    or not row.get("lib_path") or self._find_disk(row)):
+            if (row["state"] != "failed" or not str(row.get("restore_note") or "").startswith("lost:")
+                    or not row.get("lib_path") or self._find_disk(row) or id in self.promote_running):
                 continue
-            if (self.cfg.apply and self.cfg.auto_restore and self.deps.restore is not None
-                    and id not in self.restore_tried and self._has_restore_path(db, id)):
-                self._auto_restore(id, "lost_l_missing")
-            else:
-                self._once("lost_l_missing", id)
+            ent = tracked.get(id) or {}
+            if ent and not ent.get("stalled"):
+                continue  # a search is still running
+            if not self._l_missing(row):
+                continue
+            self._once("lost_l_missing", id)
+            try:
+                rd.mark_lost(db, id, "l_missing", "L is gone from every disk")
+            except Exception as e:  # noqa: BLE001
+                log.error("re-download: marking %s failed: %s", id, type(e).__name__)
 
     def _auto_restore(self, id, why):
         """The exact copy is bad (bad_chunk, or a remote that is permanently short): when
@@ -1917,12 +2057,30 @@ class Runner:
         except Exception as e:
             log.error("restore %s raised %s: %s", id, type(e).__name__, e)
             self._alert("restore_failed", id, why=why, reason=f"{type(e).__name__}: {e}")
+            self._lost_after_failed_restore(id, why)
             return None
         if res.ok:
             self._alert("restore_done", id, why=why)
         else:
             self._alert("restore_failed", id, why=why, reason=res.reason)
+            self._lost_after_failed_restore(id, why)
         return res
+
+    def _lost_after_failed_restore(self, id, why):
+        """A restore that failed leaves the row to the lost flow, which waits, confirms and finds
+        another way back; it is never left untracked."""
+        if why == "lost":
+            return  # the lost flow itself ran it and notes the result
+        try:
+            rd = self.redownloader()
+            if rd is None:
+                return
+            db = self._open()
+            row = self.state.get(db, id)
+            if row is not None and row["state"] in ("offloaded", "failed", "promoting"):
+                rd.mark_lost(db, id, "a", f"restore failed ({why})")
+        except Exception as e:  # noqa: BLE001
+            log.error("restore %s: marking lost failed: %s", id, type(e).__name__)
 
     def _once(self, kind, id, **detail):
         """Alert once per (kind, id), ever (the alerts file seeds this after a restart)."""
@@ -2642,6 +2800,7 @@ class Runner:
                            and e.get("grandparentRatingKey") == show
                            and e.get("parentIndex") == sn), key=ep_key)
 
+        heads, tails = [], []
         for rk in sorted(live):
             it = by_rk.get(rk) or {}
             if it.get("type") != "episode":
@@ -2654,14 +2813,21 @@ class Runner:
             else:
                 ahead = [e for e in eps if e.get("index") is not None and e["index"] >= cur]
                 behind = [e for e in eps if e not in ahead]
-            for e in ahead:  # what auto-play opens next comes before what was watched
-                take(str(e["ratingKey"]))
+            first = [str(e["ratingKey"]) for e in ahead]  # what auto-play opens next
             if cur is not None and isinstance(sn, int) and len(ahead) <= 3:
                 nxt = season(show, sn + 1)
                 if nxt:
-                    take(str(nxt[0]["ratingKey"]))
-            for e in behind:
-                take(str(e["ratingKey"]))
+                    first.append(str(nxt[0]["ratingKey"]))
+            heads.append(first)
+            tails.append([str(e["ratingKey"]) for e in behind])
+        # round-robin over the sessions: one viewer's long season never starves another's next episode
+        for i in range(max((len(h) for h in heads), default=0)):
+            for h in heads:
+                if i < len(h):
+                    take(h[i])
+        for t in tails:
+            for rk in t:
+                take(rk)
         for a in acts:
             take(a.rating_key)
         return out
@@ -2787,15 +2953,12 @@ class Runner:
                     self.restore_tried.add(id)  # the row is retired: nothing left to restore
                     return
                 rd = self.redownloader()
-                if (res.reason == "remote permanently short" and self.cfg.auto_restore
-                        and self.deps.restore is not None and id not in self.restore_tried):
-                    # its promote_short_remote event starts the auto restore this pass: a
-                    # nightly re-download of the same row as well would fetch it twice
-                    log.info("%s: left to the auto restore, not marked lost", id)
+                if rd is not None and rd.enabled:
+                    # the lost flow confirms the copy, restores from the restore path when there is
+                    # one, and deletes the arr's file only for a replacement the arr offers
+                    rd.mark_lost(db, id, "a", why)
                 elif (self.cfg.auto_restore and self.deps.restore is not None
                         and id not in self.restore_tried and self._has_restore_path(db, id)):
-                    # the exact copy is bad, but a verified different release is on disk: bring
-                    # the file back from it before any re-download deletes the arr's file
                     self._auto_restore(id, "promote " + res.reason)
                 elif rd is not None:
                     rd.mark_lost(db, id, "a", why)
