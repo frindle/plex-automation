@@ -10,20 +10,85 @@
   folder (mapped by ``TIERING_ARR_PATH_MAP``) holds the file, else the one with the row's
   ``imdb_id`` (movies) or ``tvdb_id`` (episodes) when exactly one matches.
 * Plex gets a partial scan of the file's folder (``plex_watch.scan_path``) when ``PLEX_URL``
-  and ``PLEX_TOKEN`` are set; otherwise that part is skipped and says so.
+  and ``PLEX_TOKEN`` are set; otherwise that part is skipped and says so. Never while tierfs
+  is not healthy (its ``/healthz``, see ``supervise.healthy``): the links would dangle, Plex
+  would mark the items unavailable and an empty-trash would delete them with their watched
+  state. The scan waits ``TIERING_NOTIFY_HEALTH_WAIT_S`` (default 60 s) for tierfs, then is
+  deferred: the folder is kept and ``retry_pending_scans()`` (the runner calls it every pass)
+  scans it once tierfs answers.
 
 Environment: RADARR_URL, RADARR_API_KEY, SONARR_URL, SONARR_API_KEY (see register.py),
-TIERING_ARR_PATH_MAP, TIERING_ARR_ALLOW_HTTP, PLEX_URL, PLEX_TOKEN. Keys go in headers only,
+TIERING_ARR_PATH_MAP, TIERING_ARR_ALLOW_HTTP, PLEX_URL, PLEX_TOKEN, TIERFS_HTTP,
+TIERING_NOTIFY_HEALTH_WAIT_S. Keys go in headers only,
 and nothing here logs a URL or a key.
 """
 from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 
-from . import paths, plex_watch, register
+from . import paths, plex_watch, register, supervise
 
 log = logging.getLogger(__name__)
+
+HEALTH_WAIT_S = 60.0  # a scan waits this long for tierfs before it is deferred
+HEALTH_POLL_S = 3.0
+PENDING_MAX_AGE = 24 * 3600.0  # a deferred scan older than this is dropped (the next pass of Plex finds the files)
+
+_pending: dict = {}  # folder -> when its scan was deferred
+_pending_mu = threading.Lock()
+
+
+def tierfs_healthy(env=None) -> bool:
+    """tierfs answers 200 on its /healthz (503 while it is not mounted)."""
+    e = os.environ if env is None else env
+    return supervise.healthy(supervise.local_url(e.get("TIERFS_HTTP"), "127.0.0.1:9109"))
+
+
+def _wait_healthy(env, healthy, sleep) -> bool:
+    try:
+        limit = float(env.get("TIERING_NOTIFY_HEALTH_WAIT_S") or HEALTH_WAIT_S)
+    except ValueError:
+        limit = HEALTH_WAIT_S
+    waited = 0.0
+    while True:
+        if healthy(env):
+            return True
+        if waited >= limit:
+            return False
+        sleep(HEALTH_POLL_S)
+        waited += HEALTH_POLL_S
+
+
+def retry_pending_scans(env=None, *, plex_scan=None, healthy=None, now=None) -> dict:
+    """Scan the folders whose scan was deferred, but only while tierfs is healthy. Never
+    raises. Returns {folder: result} for the folders it handled; nothing pending is no call."""
+    with _pending_mu:
+        folders = dict(_pending)
+    if not folders:
+        return {}
+    e = os.environ if env is None else env
+    t = time.time() if now is None else now
+    out = {}
+    if not (healthy or tierfs_healthy)(e):
+        for f, ts in folders.items():
+            if t - ts > PENDING_MAX_AGE:
+                with _pending_mu:
+                    _pending.pop(f, None)
+                out[f] = "dropped: tierfs not healthy for a day"
+        return out
+    scan = plex_scan or plex_watch.scan_path
+    for f in folders:
+        try:
+            scan(f)
+            out[f] = "scanned folder"
+            with _pending_mu:
+                _pending.pop(f, None)
+        except Exception as ex:  # noqa: BLE001  # kept: tried again next pass
+            out[f] = f"failed: {type(ex).__name__}"
+    return out
 
 
 def _under(path: str, root: str) -> bool:
@@ -71,7 +136,8 @@ def rescan(clients, kind: str, share_path: str, row: dict, pairs) -> str:
     return "skipped: no arr item owns this path"
 
 
-def notify_from_env(env=None, *, radarrs=None, sonarrs=None, plex_scan=None):
+def notify_from_env(env=None, *, radarrs=None, sonarrs=None, plex_scan=None, healthy=None,
+                    sleep=time.sleep):
     e = os.environ if env is None else env
     if radarrs is None and sonarrs is None:
         try:
@@ -100,8 +166,15 @@ def notify_from_env(env=None, *, radarrs=None, sonarrs=None, plex_scan=None):
         if not (e.get("PLEX_URL") and e.get("PLEX_TOKEN")) and plex_scan is None:
             out["plex"] = "skipped: PLEX_URL and PLEX_TOKEN are not set"
         else:
+            folder = os.path.dirname(new_share_path)
             try:
-                sec = scan(os.path.dirname(new_share_path))
+                if not _wait_healthy(e, healthy or tierfs_healthy, sleep):
+                    with _pending_mu:
+                        _pending.setdefault(folder, time.time())
+                    log.warning("restore: tierfs is not healthy; the Plex scan is deferred")
+                    out["plex"] = "deferred: tierfs is not healthy"
+                    return out
+                sec = scan(folder)
                 out["plex"] = "scanned folder" if sec else "skipped: no Plex section holds the folder"
             except Exception as ex:
                 out["plex"] = f"failed: {type(ex).__name__}"
