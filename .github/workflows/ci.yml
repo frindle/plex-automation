@@ -19,6 +19,16 @@ jobs:
       - run: ruff check arr-webhook.py abandoned_audit.py arr_health.py deluge_trim.py monthly_upgrade.py media_share.py watch_hold.py
       - run: python test_dockerfile_copies.py   # every imported local module is COPYed into the image
 
+  py-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt pytest pyyaml
+      - run: python -m pytest -q test_media_share_offload.py   # offloaded titles in media share, and the compose env it needs
+
   shell-tests:
     runs-on: ubuntu-latest
     steps:

@@ -96,17 +96,6 @@ func TestDownloadsAndStreamTogether(t *testing.T) {
 	pids := []uint32{shareA, shareB, streamPid}
 	end := w.m.HeadLen + chunks*w.m.ChunkSize
 
-	// The promote: one chunk at a time, once the first want has been written.
-	go func() {
-		for i := int64(0); i < chunks; i++ {
-			for len(w.wants(t)) == 0 {
-				time.Sleep(10 * time.Millisecond)
-			}
-			time.Sleep(60 * time.Millisecond)
-			w.promoteChunk(t, w.m.HeadLen+i*w.m.ChunkSize)
-		}
-	}()
-
 	var wg sync.WaitGroup
 	errs := make([]string, len(hd))
 	for i := range hd {
@@ -128,6 +117,20 @@ func TestDownloadsAndStreamTogether(t *testing.T) {
 			}
 		}()
 	}
+	// The promote runs on the test goroutine, one chunk at a time, once the first want
+	// has been written. The readers are joined before the test ends, whatever happens.
+	defer wg.Wait()
+	deadline := time.Now().Add(15 * time.Second)
+	for i := int64(0); i < chunks; i++ {
+		for len(w.wants(t)) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("no reader asked for the promote")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(60 * time.Millisecond)
+		w.promoteChunk(t, w.m.HeadLen+i*w.m.ChunkSize)
+	}
 	wg.Wait()
 	for i, e := range errs {
 		if e != "" {
@@ -136,5 +139,25 @@ func TestDownloadsAndStreamTogether(t *testing.T) {
 	}
 	if w.rs.reqCount() != 0 {
 		t.Errorf("downloads made %d remote requests", w.rs.reqCount())
+	}
+}
+
+// A live-switch row (m.Pending, substitutes in place) is read by every non-background
+// reader as a remote read: there is no promote to wait for, so a download of such a row
+// is served from the remote, with the same bytes. This pins that known behaviour.
+func TestDownloadOfPendingRowReadsRemote(t *testing.T) {
+	w := dlEnv(t)
+	w.m.Pending = true
+	h := w.open(t)
+	off := w.m.HeadLen + 100
+	b, errno := w.readAs(ctxPid(shareA), h, off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("errno %v", errno)
+	}
+	if w.rs.reqCount() == 0 {
+		t.Error("a pending row was not read from the remote")
+	}
+	if got := w.wants(t); len(got) != 0 {
+		t.Errorf("a pending row asked for a promote: %v", got)
 	}
 }

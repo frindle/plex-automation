@@ -130,7 +130,13 @@ def wait_zip(tok):
     raise AssertionError('zip never finished')
 
 
-def test_folder_zip_includes_offloaded_file(client):
+def drop_bad_links(tree):
+    for n in ('evil.mkv', 'evildir', 'dangling.mkv'):
+        os.unlink(tree / 'Film (2020)' / n)
+
+
+def test_folder_zip_includes_offloaded_file(client, tree):
+    drop_bad_links(tree)
     tok = add_link('Film (2020)')
     client.get(f'/share/dl/{tok}')
     job = wait_zip(tok)
@@ -141,8 +147,8 @@ def test_folder_zip_includes_offloaded_file(client):
 
 def test_folder_zip_fails_when_a_file_cannot_be_read(client, tree):
     """A dangling offload link (mount down) must fail the zip, not ship it without the file."""
-    os.unlink(tree / 'Film (2020)' / 'evil.mkv')
-    os.unlink(tree / 'Film (2020)' / 'evildir')
+    drop_bad_links(tree)
+    os.symlink(tree.parent / 'tierfs' / 'fs' / 'gone.mkv', tree / 'Film (2020)' / 'dangling.mkv')
     tok = add_link('Film (2020)')
     client.get(f'/share/dl/{tok}')
     job = wait_zip(tok)
@@ -165,8 +171,8 @@ def test_upload_of_offloaded_file_and_unreadable_folder(client, tree, monkeypatc
     ms.perform_upload(started[0][0], {'host': 'h'}, str(tree), 'Film (2020)/Film.mkv')
     assert sent and sent[0][0][0].endswith('Film.mkv')
     # a folder with a dangling link is refused instead of uploaded without it
-    os.unlink(tree / 'Film (2020)' / 'evil.mkv')
-    os.unlink(tree / 'Film (2020)' / 'evildir')
+    drop_bad_links(tree)
+    os.symlink(tree.parent / 'tierfs' / 'fs' / 'gone.mkv', tree / 'Film (2020)' / 'dangling.mkv')
     r = client.post('/share/upload', data={'library': 'movies', 'rel_path': 'Film (2020)'})
     assert r.status_code == 503
 
