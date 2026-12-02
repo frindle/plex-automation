@@ -83,23 +83,21 @@ def test_provider_message_is_altmount_error_not_import_failed(world):
 
 def test_first_exact_fails_import_second_imports(world, tmp_path):
     another_upload(world, "exact2", "two")
-    world.am.fail_by_nzb = {world.nzb: RAR_MSG}  # the first listing's upload
-    articles_gone(world, "s")  # and our own providers agree it is not all there
+    world.am.fail_by_nzb = {world.nzb: "no media files found"}  # the first listing's upload
     r = run_keeping_strikes(world, tmp_path)
     assert world.nz.gets[:2] == ["exact", "exact2"]  # (later grabs are restore alternatives)
-    assert r.steps["import"] == {"ok": True, "import_tries": 2, "import_fails": ["rar_unreadable"]}
+    assert r.steps["import"] == {"ok": True, "import_tries": 2, "import_fails": ["no_media"]}
     assert r.steps["hash"]["ok"] is True  # qualify went on past the import
     assert len(world.am.uploads) == 2
 
 
 def test_all_candidates_fail_import_is_no_importable_nzb(world, tmp_path):
     another_upload(world, "exact2", "two")
-    world.am.fail, world.am.fail_message = True, RAR_MSG
-    articles_gone(world, "s", "two")
+    world.am.fail, world.am.fail_message = True, "no media files found"
     r = run_keeping_strikes(world, tmp_path)
     assert r.reasons == ["no_importable_nzb"]
     imp = r.steps["import"]
-    assert imp["import_fail"] == "rar_unreadable" and imp["import_tries"] == 2
+    assert imp["import_fail"] == "no_media" and imp["import_tries"] == 2
     assert "rardecode" not in repr(r.steps) and "Some.Made.Up" not in repr(r.steps)
     assert world.nz.gets == ["exact", "exact2"]
 
@@ -107,8 +105,7 @@ def test_all_candidates_fail_import_is_no_importable_nzb(world, tmp_path):
 def test_tries_are_bounded(world, tmp_path):
     for i in range(5):
         another_upload(world, f"x{i}", f"x{i}_")
-    world.am.fail, world.am.fail_message = True, RAR_MSG
-    articles_gone(world, "s", "x")
+    world.am.fail, world.am.fail_message = True, "archive is password protected"
     r = run_keeping_strikes(world, tmp_path)
     assert r.reasons == ["no_importable_nzb"]
     assert len(world.am.uploads) == q.MAX_IMPORT_TRIES == r.steps["import"]["import_tries"]
