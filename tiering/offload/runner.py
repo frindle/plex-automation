@@ -3215,6 +3215,9 @@ def main(argv=None, env=None, deps=None) -> int:
     if not root.handlers:
         root.addHandler(handler)
     root.setLevel(logging.INFO)
+    if args[:1] == ["bulk-restore"]:  # the drill: its own flags, the runner lock only with --apply
+        from . import bulk_restore
+        return bulk_restore.main(args[1:], env)
     if "--restore" in args:
         return restore_main(args, env, deps)
     if "--switch-live" in args:
