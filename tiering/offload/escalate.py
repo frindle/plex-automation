@@ -154,7 +154,7 @@ def shape_of_json(raw: bytes) -> str:
 _SECRET = re.compile(r"(?i)\b(?:api[-_ ]?key|token|passw(?:or)?d|secret|auth\w*)\b\s*[=:]\s*\S+|\bbearer\s+\S+")
 _URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S+")
 _EMAIL = re.compile(r"\S+@\S+\.\S+")
-_PATH = re.compile(r"(?:[A-Za-z]:)?(?:/[^\s/]+){2,}/?|~/\S+|\b[\w.-]+/[\w.-]+(?:/[\w.-]+)+")
+_PATH = re.compile(r"(?:[A-Za-z]:)?(?:/[^/\n]+){2,}/?|~/\S+|\b[\w.-]+/[\w.-]+(?:/[\w.-]+)+")
 _HOST = re.compile(r"(?i)\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _LONG = re.compile(r"\b[A-Za-z0-9_-]{24,}\b")
 

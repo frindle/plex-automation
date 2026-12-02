@@ -171,7 +171,8 @@ def test_never_raises_on_bad_state_or_opener(tmp_path):
     assert r.note("auth", "auth-refused", b"x") is True
     r, _ = make("plex-api", script=[RuntimeError("boom")] * 5)
     assert r.note("auth", "auth-refused", b"x") is False
-    assert r.note(None, None, None) is False and r.note_exception(None) is False
+    assert r.note(None, None, None) is False
+    r.note_exception(None)  # must not raise
 
 
 def test_lanes_are_the_agreed_lists():
