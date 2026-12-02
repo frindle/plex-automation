@@ -254,7 +254,7 @@ def restore(db, st, opts: Opts, *, promote, resolve, hash_file, notify, counter=
             f"{s['deferred']} deferred, {spent} bytes fetched")
     s["remaining"] = rem = remaining(db, st, opts)
     p["finished"] = (not s["stopped"] and not s["deferred"] and not s["failed"]
-                     and not p["rescan_due"])
+                     and not p["rescan_due"] and not s["stuck"])
     _save(db, st, p)
     s["done_total"] = p["done"]
     out(f"bulk-restore: done: {s['restored']} restored, {s['failed']} failed, "

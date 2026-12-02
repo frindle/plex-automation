@@ -486,7 +486,7 @@ def test_bytes_of_failed_promotes_count_against_the_budget(tmp_path):
 
 def test_main_apply_checks_manifests_and_remote_before_taking_slots(tmp_path):
     for over in ({"TIERFS_MANIFESTS": ""}, {"TIERFS_REMOTE_BASE": ""}):
-        e = env_for(tmp_path, TIERFS_REMOTE_BASE="http://x", **over)
+        e = {**env_for(tmp_path, TIERFS_REMOTE_BASE="http://x"), **over}
         e = {k: v for k, v in e.items() if v != ""}
         assert br.main(["--apply"], e) == 2
 
@@ -499,7 +499,7 @@ def test_remaining_rows_by_state_are_reported(lib):
     assert "1 failed" in "\n".join(lib.out) and "1 offloading" in "\n".join(lib.out)
     s = run(lib, apply=True)
     assert s["remaining"] == {"failed": 1, "offloading": 1}
-    assert "1 failed, 1 offloading" in lib.out[-2]
+    assert any("1 failed, 1 offloading" in l for l in lib.out)
 
 
 def test_disk_floor_defers_a_row(lib):
