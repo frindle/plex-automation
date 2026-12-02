@@ -888,6 +888,8 @@ class Runner:
         n = self._tonight(now)
         if n["failed"]:
             return "a demote or promote failed tonight" + (f" ({n['why']})" if n.get("why") else "")
+        if now < n.get("indexers_hold", 0.0):
+            return "the indexers could not answer a qualify"
         if not self.history_ok:
             return "the Plex play history looks wiped or truncated"
         if promotes_planned or self.promote_todo or self.promote_running:
@@ -2545,6 +2547,15 @@ class Runner:
         reasons = list(q.reasons)
         if n is None:
             return
+        rwhy = str((steps.get("restore") or {}).get("why") or "")
+        if reasons == ["restore_check_unsure"] and rwhy.startswith("indexers"):
+            # the indexers could not answer after the NZB was found: no retry (the row stays
+            # tried), but no other candidate is started for a while either
+            with self.mu:
+                n["indexers_hold"] = now + UNSURE_RETRY
+                self._save_night()
+            log.info("demotes paused %d min: the indexers could not answer (%s)", UNSURE_RETRY // 60, rwhy)
+            return
         if reasons == ["nzb_unsure"] and (steps.get("nzb") or {}).get("why") != "grab_failed":
             who, why = "indexers", (steps.get("nzb") or {}).get("why") or "partial search"
         elif reasons == ["import_unsure"]:
@@ -2555,6 +2566,10 @@ class Runner:
             start, tries, _ = self.unsure_retry.get(id, (n["start"], 0, 0.0))
             tries = (tries if start == n["start"] else 0) + 1
             last = tries >= UNSURE_TRIES
+            if who == "indexers":  # the other candidates would meet the same indexers: wait
+                # out the retry delay, and after the last try tonight, the rest of the night
+                n["indexers_hold"] = n["start"] + 86400.0 if last else now + UNSURE_RETRY
+                self._save_night()
             if last:
                 self.unsure_retry[id] = (n["start"], tries, 0.0)
             else:
@@ -2592,6 +2607,7 @@ class Runner:
             log.info("demote %s skipped: would pass the night's cap", id)
             return
         head_frac = None
+        read = 0  # bytes qualify already read and counted against the night's cap
         if not resume:
             head_frac, why = self._head_frac(row)
             if head_frac is None:
@@ -2622,6 +2638,11 @@ class Runner:
             with self.mu:
                 self.own_read.add(id)
             q = self.deps.qualify({**row, "lib_path": disk})
+            read = int(getattr(q, "read_bytes", 0) or 0)
+            if read:  # a whole-file read counts against the night's cap, whatever the verdict
+                with self.mu:
+                    n["bytes"] += read
+                    self._save_night()
             if not q.ok and any(str(r).endswith("_unsure") for r in q.reasons):
                 # a partial search or a spent budget: not tonight, and nothing is recorded
                 log.info("demote %s not tonight: %s", id, ",".join(q.reasons))
@@ -2692,7 +2713,7 @@ class Runner:
         self._after(db, id, "demote", res)
         if res.ok:
             with self.mu:
-                n["bytes"] += size
+                n["bytes"] += max(0, size - read)  # the part qualify's read did not count yet
                 self._save_night()
 
     # ---- liveness
