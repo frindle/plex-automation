@@ -116,7 +116,7 @@ def test_two_downloads_and_a_stream_at_once(stack, monkeypatch):
     """Two downloads of one offloaded file and a play of another run at the same moment.
     The media-share download goes through the Flask /share/download route (safe_join and
     send_file, Range included); with a real mount the sync is a binary named 'Plex
-    Transcoder' converting for a client, as a mobile sync does. Each reader gets its
+    Transcoder' reading the file for a client, as a mobile sync does. Each reader gets its
     file's bytes, a want event is written, and both files end whole, so the rest of every
     download came from local disk."""
     a, b = (stack.add(f"d{i}", rel) for i, rel in enumerate(MOVIES[:2]))
@@ -124,9 +124,11 @@ def test_two_downloads_and_a_stream_at_once(stack, monkeypatch):
     stack.wait_state([a, b], "offloaded", timeout=120)
     got, lock = [], threading.Lock()
     tx = None
-    if stack.real and shutil.which("ffmpeg"):
+    if stack.real:
+        # A process whose comm is "Plex Transcoder" and whose command line is no analysis
+        # job: tierfs treats it as a client or sync conversion. cat copies every byte.
         tx = os.path.join(stack._dir("bin"), "Plex Transcoder")
-        shutil.copy(shutil.which("ffmpeg"), tx)
+        shutil.copy(shutil.which("cat"), tx)
         os.chmod(tx, 0o755)
     out = stack._dir("transcode")
 
@@ -136,13 +138,12 @@ def test_two_downloads_and_a_stream_at_once(stack, monkeypatch):
     def sync():
         if not tx:
             return stack.player_read(a, timeout=60)
-        dst = os.path.join(out, "sync.mkv")
-        r = subprocess.run([tx, "-nostdin", "-loglevel", "error", "-i", a["disk"], "-map", "0",
-                            "-c", "copy", "-f", "matroska", dst], capture_output=True, timeout=300)
+        dst = os.path.join(out, "sync.bin")
+        with open(dst, "wb") as fh:
+            r = subprocess.run([tx, a["disk"]], stdout=fh, stderr=subprocess.PIPE, timeout=300)
         if r.returncode != 0:
             raise OSError(r.stderr.decode(errors="replace")[-300:])
-        assert os.path.getsize(dst) > 0
-        return a["sha256"]  # the converted container differs; the source bytes are checked below
+        return S.sha256_file(dst)
 
     def read(tag, fn, f):
         try:
