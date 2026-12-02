@@ -73,7 +73,7 @@ GONE_MASS = 25  # this many rows past the grace at once look like an unmounted d
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
                 "promote_disk_full", "promote_write_error", "promote_stub_unrepairable")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
-                             "substitute_hash_gave_up")  # alerted once per id, ever
+                             "substitute_hash_gave_up", "orphan_l_incomplete", "lost_l_missing")  # alerted once per id, ever
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
 REGISTER_KEYS = ("listed", "missing_local", "ambiguous", "errors")  # required in the result
@@ -1522,6 +1522,20 @@ class Runner:
                 return True
         return False
 
+    def _orphan_l_complete(self, row) -> bool:
+        """A regular, non-empty file sits at L on some disk. The stub (the whole file after
+        a promote takeover) and the manifest are all that is left of the exact copy, so
+        they go only when something real has taken L's place: not when L is missing, empty
+        or a symlink that is not ours."""
+        for disk in self._find_disk(row):
+            try:
+                ls = os.lstat(disk)
+            except OSError:
+                continue
+            if stat_mod.S_ISREG(ls.st_mode) and ls.st_size > 0:
+                return True
+        return False
+
     def _orphan_stub(self, row, ext):
         """(stub, lstat, None) when the row's stub is exactly <root>/<id><ext>, a regular
         file with one link, directly in a stub root; else (None, None, why)."""
@@ -1591,6 +1605,10 @@ class Runner:
         if self._orphan_l_is_ours(row, ext):
             self._orphan_note(id, "keep", "kept: L is (or may be) a tierfs symlink for this id")
             return None
+        if not self._orphan_l_complete(row):
+            self._orphan_note(id, "keep", "kept: no complete file at L")
+            self._once("orphan_l_incomplete", id)
+            return None
         if self.deps.open_holders is None:
             self._orphan_note(id, "keep", "kept: no open-file check available")
             return None
@@ -1609,7 +1627,8 @@ class Runner:
         # right before deleting: the row and L again, and the stub is still the same file
         cur = self.state.get(db, id)
         if not cur or cur.get("state") != "failed" or cur.get("restore_note") not in ORPHAN_NOTES \
-                or cur.get("stub_path") != stub or self._orphan_l_is_ours(cur, ext):
+                or cur.get("stub_path") != stub or self._orphan_l_is_ours(cur, ext) \
+                or not self._orphan_l_complete(cur):
             self._orphan_note(id, "keep", "kept: the row or L changed during the check")
             return None
         try:
@@ -1837,6 +1856,33 @@ class Runner:
                 self._release(id)
         self._hold(id)  # from now: a player waiting on the row waits for the switch, not a marker
         self._spawn(run)
+
+    def _has_restore_path(self, db, id) -> bool:
+        row = self.state.get(db, id)
+        p = (row or {}).get("nzb_path2")
+        return bool(p) and os.path.exists(p)
+
+    def _lost_missing_l(self, db, rows):
+        """A failed "lost" row whose re-download has stalled (the arr searched and found
+        nothing) and whose L is gone from every disk has no file in the library. Its
+        stub, manifest and NZBs are still here: restore from the restore path when
+        TIERING_AUTO_RESTORE is on, else alert once."""
+        rd = self._redl
+        if rd is None:
+            return
+        tracked = self._kv_get(db, "redownloads", {}) or {}
+        for row in rows:
+            id = row["id"]
+            ent = tracked.get(id) or {}
+            if (row["state"] != "failed" or not ent.get("stalled")
+                    or not str(row.get("restore_note") or "").startswith("lost:")
+                    or not row.get("lib_path") or self._find_disk(row)):
+                continue
+            if (self.cfg.apply and self.cfg.auto_restore and self.deps.restore is not None
+                    and id not in self.restore_tried and self._has_restore_path(db, id)):
+                self._auto_restore(id, "lost_l_missing")
+            else:
+                self._once("lost_l_missing", id)
 
     def _auto_restore(self, id, why):
         """The exact copy is bad (bad_chunk, or a remote that is permanently short): when
@@ -2369,6 +2415,7 @@ class Runner:
         self._reconcile(db, rows, now)
         self._retry_scans()
         self._orphans(db, rows, now)
+        self._lost_missing_l(db, rows)
         self._bad_chunks(db, now)
         self._ops_events(db)
         rows = st.list_files(db)
@@ -2566,8 +2613,9 @@ class Runner:
 
     @staticmethod
     def _order_promotes(acts, by_rk, sessions):
-        """Live-session items first, then the rest of those seasons in episode
-        order, then everything else (plan order)."""
+        """Live-session items first, then the episodes after the playing one, the next
+        season's first episode when the playing one is among the last three, then the
+        episodes already watched, then everything else (plan order)."""
         live = [str(s["ratingKey"]) for s in sessions if s.get("ratingKey") is not None]
         want = {a.rating_key: a for a in acts}
         out, seen = [], set()
@@ -2579,15 +2627,33 @@ class Runner:
 
         for rk in sorted(live):
             take(rk)
+        def ep_key(e):
+            return (e.get("index") is None, e.get("index") or 0, str(e["ratingKey"]))
+
+        def season(show, sn):
+            return sorted((e for e in by_rk.values() if e.get("type") == "episode"
+                           and e.get("grandparentRatingKey") == show
+                           and e.get("parentIndex") == sn), key=ep_key)
+
         for rk in sorted(live):
             it = by_rk.get(rk) or {}
             if it.get("type") != "episode":
                 continue
             show, sn = it.get("grandparentRatingKey"), it.get("parentIndex")
-            eps = [e for e in by_rk.values() if e.get("type") == "episode"
-                   and e.get("grandparentRatingKey") == show and e.get("parentIndex") == sn]
-            for e in sorted(eps, key=lambda e: (e.get("index") is None, e.get("index") or 0,
-                                                str(e["ratingKey"]))):
+            cur = it.get("index")
+            eps = season(show, sn)
+            if cur is None:
+                ahead, behind = eps, []
+            else:
+                ahead = [e for e in eps if e.get("index") is not None and e["index"] >= cur]
+                behind = [e for e in eps if e not in ahead]
+            for e in ahead:  # what auto-play opens next comes before what was watched
+                take(str(e["ratingKey"]))
+            if cur is not None and isinstance(sn, int) and len(ahead) <= 3:
+                nxt = season(show, sn + 1)
+                if nxt:
+                    take(str(nxt[0]["ratingKey"]))
+            for e in behind:
                 take(str(e["ratingKey"]))
         for a in acts:
             take(a.rating_key)
@@ -2719,6 +2785,11 @@ class Runner:
                     # its promote_short_remote event starts the auto restore this pass: a
                     # nightly re-download of the same row as well would fetch it twice
                     log.info("%s: left to the auto restore, not marked lost", id)
+                elif (self.cfg.auto_restore and self.deps.restore is not None
+                        and id not in self.restore_tried and self._has_restore_path(db, id)):
+                    # the exact copy is bad, but a verified different release is on disk: bring
+                    # the file back from it before any re-download deletes the arr's file
+                    self._auto_restore(id, "promote " + res.reason)
                 elif rd is not None:
                     rd.mark_lost(db, id, "a", why)
                 else:

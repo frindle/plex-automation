@@ -226,7 +226,7 @@ def w(tmp_path, monkeypatch):
 # ---------------------------------------------------------------- promotes
 
 
-def test_live_session_then_season_in_episode_order_then_rest(tmp_path, monkeypatch):
+def test_live_session_then_episodes_after_it_then_watched_then_rest(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, promote_concurrency=1)
     # ratingKeys deliberately not in episode order
     for rk, idx in ((50, 1), (40, 2), (30, 3), (20, 4)):
@@ -242,7 +242,7 @@ def test_live_session_then_season_in_episode_order_then_rest(tmp_path, monkeypat
     # can be recorded just before or just after the queue's first promote. The queue keeps its order.
     assert sorted(ops) == ["e20", "e30", "e40", "e50", "m99"]
     assert "e30" in w.runner.want_last
-    assert [o for o in ops if o != "e30"] == ["e50", "e40", "e20", "m99"]
+    assert [o for o in ops if o != "e30"] == ["e20", "e50", "e40", "m99"]
 
 
 def test_promote_concurrency_cap(tmp_path, monkeypatch):

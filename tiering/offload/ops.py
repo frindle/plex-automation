@@ -1751,9 +1751,18 @@ def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_firs
     raise _Aborted()  # no copy at all (not reached: a promote always has remote_path)
 
 
-def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None):
+MISMATCH_PAUSES = (2.0, 10.0, 30.0)  # waits before the re-reads of a chunk that hashed wrong
+
+
+def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
+                mismatch_pauses=None):
     """One chunk from one copy, checked against the chunk list. A fetch error is retried
-    with backoff for up to retry_s; a second hash mismatch raises ChunkMismatch."""
+    with backoff for up to retry_s. A hash mismatch is re-read after each of
+    `mismatch_pauses` (AltMount zero-fills a segment it did not fetch in time and still
+    answers 206, so a wrong read can pass); the one after the last pause raises
+    ChunkMismatch."""
+    if mismatch_pauses is None:
+        mismatch_pauses = MISMATCH_PAUSES
     deadline, delay, bad = None, 1.0, 0
     while True:
         if abort is not None and abort.is_set():
@@ -1775,8 +1784,11 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None):
         if blake3.blake3(data).digest() == digest:
             return data
         bad += 1
-        if bad >= 2:
+        if bad > len(mismatch_pauses):
             raise ChunkMismatch(off)
+        log.warning("chunk at %d: wrong bytes; reading it again in %.0fs", off,
+                    mismatch_pauses[bad - 1])
+        _sleep(mismatch_pauses[bad - 1])
 
 
 def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
@@ -1808,7 +1820,8 @@ def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
         if pause:
             _sleep(pause)
         try:
-            _fetch_from(reader, row["remote_path"], cstart, n, blob[idx * 32:idx * 32 + 32], 0.0)
+            _fetch_from(reader, row["remote_path"], cstart, n, blob[idx * 32:idx * 32 + 32], 0.0,
+                        mismatch_pauses=())
             return True
         except Exception:  # a read error, a short read or a mismatch: wait and try again
             continue
