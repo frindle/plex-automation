@@ -231,6 +231,7 @@ def test_altmount_healthy_reads_the_webdav_base():
         assert notify.altmount_healthy(env) is True
     finally:
         srv.shutdown()
+        srv.server_close()
     assert notify.altmount_healthy(env) is False
     assert notify.altmount_healthy({}) is True
 
@@ -312,7 +313,7 @@ def test_results_are_logged_without_urls(arr, db, caplog):
     run(db, arr, False)
     run(db, arr, True, n=2)
     text = caplog.text
-    assert "radarr0: held" in text and "radarr0: restored" in text
+    assert "radarr0: engaged" in text and "radarr0: restored" in text
     assert "127.0.0.1" not in text
 
 

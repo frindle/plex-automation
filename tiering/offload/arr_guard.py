@@ -64,7 +64,7 @@ def _engage(db, marks, name, c) -> str:
     marks[name] = {"orig": cur}
     _save(db, marks)  # recorded before the change: a crash after the PUT still restores
     _put(c, cfg, HELD)
-    return "held"
+    return "engaged"
 
 
 def _reengage(db, marks, name, c) -> str:
