@@ -149,18 +149,23 @@ def test_a_handler_raising_repeatedly_is_logic_with_files_and_fn():
 def test_retries_network_errors_and_5xx_only():
     r, sent = make("plex-api", script=[OSError("down"), 502, 200])
     assert r.note("auth", "auth-refused", b"x") is True and len(sent) == 3
-    for code in (400, 401, 503):
+    for code in (400, 401):
         r, sent = make("plex-api", script=[code, 200])
         assert r.note("auth", "auth-refused", b"x") is False and len(sent) == 1, code
+    r, sent = make("plex-api", script=[503, 200])  # 503 is a 5xx: retried
+    assert r.note("auth", "auth-refused", b"x") is True and len(sent) == 2
     r, sent = make("plex-api", script=[OSError("a"), OSError("b"), OSError("c"), 200])
     assert r.note("auth", "auth-refused", b"x") is False and len(sent) == 3
 
 
-def test_a_failed_send_is_tried_again_on_the_next_note():
-    r, sent = make("plex-api", script=[500, 500, 500])
-    assert r.note("auth", "auth-refused", b"x") is False
-    assert r.note("auth", "auth-refused", b"x") is True  # count 2 is not a threshold, but the first is pending
-    assert [b["count"] for _, b in sent][-1] == 2
+def test_a_failed_send_is_tried_again_after_the_backoff_not_on_every_note():
+    clock = [1000.0]
+    r, sent = make("plex-api", script=[500] * 3, now=lambda: clock[0])
+    assert r.note("auth", "auth-refused", b"x") is False and len(sent) == 3
+    assert r.note("auth", "auth-refused", b"x") is False and len(sent) == 3  # still backing off
+    clock[0] += escalate.BACKOFF_S + 1
+    assert r.note("auth", "auth-refused", b"x") is True  # retried, with the latest count
+    assert sent[-1][1]["count"] == 3 and len(sent) == 4
 
 
 def test_never_raises_on_bad_state_or_opener(tmp_path):

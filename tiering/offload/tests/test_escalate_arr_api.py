@@ -38,6 +38,9 @@ class Rec:
     def note(self, cls, signal, raw, **k):
         self.calls.append(("note", cls, signal, raw))
 
+    def note_not_json(self, raw, fn=None):
+        self.calls.append(("not-json", raw))
+
 
 @pytest.fixture
 def rec(monkeypatch):
@@ -62,7 +65,7 @@ def test_status_goes_to_the_reporter_which_filters(rec, code):
 def test_bad_json_is_a_schema_fault(rec):
     with pytest.raises(register.ArrError):
         client(body=b"<html>login</html>").get("/api/v3/movie")
-    assert rec.calls[0][:3] == ("note", "schema", "answer-not-json")
+    assert rec.calls == [("not-json", b"<html>login</html>")]
 
 
 def test_reporter_failure_never_fails_the_call(monkeypatch):
@@ -95,4 +98,39 @@ def test_end_to_end_with_a_real_reporter(monkeypatch):
         with pytest.raises(register.ArrError):
             client(401).get("/api/v3/movie")
     assert [(b["error_class"], b["signal"], b["count"]) for b in sent] == [("needs-a-person", "auth-refused", 3)]
-    assert sent[0]["pointer"]["files"] == ["tiering/offload/register.py"]
+    # a person acts on a bad key: no pointer and no fixture, so the intake files no code-fix task
+    assert "pointer" not in sent[0] and "fixture" not in sent[0]
+
+
+def _real(monkeypatch):
+    sent = []
+
+    class R:
+        status = 200
+
+        def __enter__(s):
+            return s
+
+        def __exit__(s, *a):
+            return False
+    rep = escalate.Reporter("o/r", "arr-api", "http://q.example.test", "t" * 32,
+                            opener=lambda req, timeout=None: (sent.append(json.loads(req.data)), R())[1])
+    monkeypatch.setattr(escalate, "shared", lambda c: rep)
+    return sent
+
+
+def test_a_login_page_is_auth_for_a_person_not_a_schema_fault(monkeypatch):
+    sent = _real(monkeypatch)
+    for _ in range(3):
+        with pytest.raises(register.ArrError):
+            client(body=b"<!DOCTYPE html><html><body>Sign in</body></html>").get("/api/v3/movie")
+    assert [(b["error_class"], b["signal"]) for b in sent] == [("needs-a-person", "auth-refused")]
+    assert "pointer" not in sent[0] and "fixture" not in sent[0]
+
+
+def test_other_non_json_stays_a_code_fixable_schema_fault_with_a_pointer(monkeypatch):
+    sent = _real(monkeypatch)
+    for _ in range(3):
+        with pytest.raises(register.ArrError):
+            client(body=b"{broken").get("/api/v3/movie")
+    assert sent[0]["error_class"] == "code-fixable" and sent[0]["pointer"]["files"] == ["tiering/offload/register.py"]
