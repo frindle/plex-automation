@@ -130,6 +130,12 @@ services:
       ESCALATION_QUEUE_URL: "${ESCALATION_QUEUE_URL:-}"
       ESCALATION_QUEUE_TOKEN: "${ESCALATION_QUEUE_TOKEN:-}"
       ESCALATION_REPO: "${ESCALATION_REPO:-}"
+      # off | dry | on. With the three above set, the default is dry: count and log, send nothing.
+      ESCALATION_MODE: "${ESCALATION_MODE:-}"
+      # Where alerts (TIERING_ALERTS lines) are delivered, as a JSON POST: a Home Assistant webhook, an ntfy
+      # topic, any endpoint. Unset: alerts reach only the alerts file and the log, and the runner says so loudly.
+      TIERING_ALERT_WEBHOOK_URL: "${TIERING_ALERT_WEBHOOK_URL:-}"
+      TIERING_ALERT_WEBHOOK_TOKEN: "${TIERING_ALERT_WEBHOOK_TOKEN:-}"
     # Both /healthz endpoints (tierfs and the runner); a paused runner counts as healthy.
     healthcheck:
       test: ["CMD", "python", "-m", "offload.supervise", "--health"]

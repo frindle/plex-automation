@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import bgreads, hotset, paths, plex_watch
+from . import alerting, bgreads, hotset, paths, plex_watch
 
 log = logging.getLogger("tiering.runner")
 
@@ -56,6 +56,7 @@ PROTECTED_COLUMNS = ("id", "state", "created_ts", "updated_ts", "lib_path")
 REGISTER_BAD_FRAC = 0.05  # missing_local + ambiguous over this share of listed fails register (on_pool is not counted)
 RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
 # ops.UNOBTAINABLE_REASONS: a promote that ends failed with one of these cannot get the exact remote copy
+BUSY_PREFIX = "busy:"  # ops._BUSY: another operation holds the id's lock
 UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote permanently short": "remote permanently short on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
@@ -225,6 +226,7 @@ class Config:
     path_map: list = field(default_factory=list)
     gate_path_map: list = field(default_factory=list)
     alerts: str = ""
+    alert_channel: object = None  # alerting.Channel (webhook delivery); None: the file and the log only
     http: str = "127.0.0.1:8471"
     pass_seconds: float = PASS_INTERVAL
     hot: hotset.Cfg = field(default_factory=hotset.Cfg)
@@ -295,6 +297,7 @@ class Config:
             demote_bytes_per_night=int(float(e.get("TIERING_DEMOTE_GB_PER_NIGHT") or 200) * GB),
             path_map=path_map,
             gate_path_map=gate_map,
+            alert_channel=alerting.channel_from_env(e),
             alerts=e.get("TIERING_ALERTS") or os.path.join(
                 os.path.dirname(os.path.abspath(db)), "alerts.jsonl"),
             http=e.get("TIERING_HTTP") or "127.0.0.1:8471",
@@ -878,6 +881,9 @@ class Runner:
                 fh.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
         except OSError as e:
             log.error("cannot write alerts file: %s", type(e).__name__)
+        ch = self.cfg.alert_channel
+        if ch is not None:
+            ch.deliver(kind, id, detail)
 
     def _note_failure(self, now, why: str = ""):
         """Any demote or promote failure stops the night's demotes. why: what failed, kept
@@ -2697,6 +2703,11 @@ class Runner:
             if what == "promote" and id in self.flagged:  # its flag ends with its promote
                 self.flagged.discard(id)
                 self._kv_set(db, "flagged", sorted(self.flagged))
+            return
+        if str(res.reason or "").startswith(BUSY_PREFIX):
+            # another worker holds this id's lock (a switch, a restore, a second promote): that is
+            # busy, not a failure. No backoff, no failure count, no alert; the next pass asks again.
+            log.info("%s %s skipped: another operation holds its lock", what, id)
             return
         log.warning("%s %s not done: %s (state=%s)", what, id, res.reason, res.state)
         self._backoff(id, what, res.reason)

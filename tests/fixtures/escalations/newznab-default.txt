@@ -1,0 +1,6 @@
+rss @version
+  channel
+    item
+      title text
+      guid text
+      enclosure @url @length @type
