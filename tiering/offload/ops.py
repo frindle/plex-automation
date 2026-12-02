@@ -103,6 +103,15 @@ class ChunkMismatch(OpsError):
         self.offset = offset
 
 
+class LocalWriteError(Exception):
+    """A write to the local stub or the fill file failed (disk full, I/O error). The
+    remote is not at fault, so it is never counted as a read error."""
+
+    def __init__(self, e: OSError):
+        super().__init__(f"{type(e).__name__}: {e}")
+        self.errno = e.errno
+
+
 @dataclass
 class Result:
     ok: bool
@@ -1250,6 +1259,10 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     if not swapped:
         if not os.path.isfile(stub) or os.path.islink(stub):
             return Result(False, state, step, "stub is missing")
+        if apply and state == "promoting" and step >= 4 and not ours_symlink():
+            # the swap is recorded, yet L is gone or is not the stub's inode: it was
+            # replaced or deleted since; no retry can change that
+            return _promote_takeover(db, id, lib, stub, fpath, head_len, step)
         if not ours_symlink():
             return Result(False, state, step, "L is not the tierfs symlink for this id")
     reason = _no_exchange() if not swapped else ""
@@ -1257,7 +1270,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         return Result(False, state, step, reason)
 
     # the chunk list is needed only while filling
-    chunk_digests, chunk_size = None, CHUNK_SIZE
+    chunk_digests, chunk_size, man = None, CHUNK_SIZE, {}
     if not swapped and (state != "promoting" or step < 1):
         try:
             with open(mpath) as f:
@@ -1294,6 +1307,20 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
 
     # ---- step 1: fill the middle (only that range, chunk by chunk), fsync
     if step < 1:
+        # the stub's own head and tail must match the manifest before a whole-file fill is spent
+        bad = _stub_ends_problem(stub, man, size)
+        if bad:
+            res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step)
+            if res is not None:
+                return res
+        # the chunks still to write must fit, with a margin (a full disk stops here): the
+        # restore's 1 GiB, or 1% of the volume when that is smaller, so a small disk can still
+        # take a promote that fits it
+        todo = len(chunk_digests) - len(_read_fill(fpath, head_len, chunk_size, len(chunk_digests)))
+        du = shutil.disk_usage(os.path.dirname(stub) or ".")
+        if todo and du.free < todo * chunk_size + min(RESTORE_SPACE_MARGIN, du.total // 100):
+            return _stall(db, id, "promote_disk_full",
+                          "not enough free space beside the stub to fill the middle", "promoting", step)
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
                          urgent, pause)
@@ -1310,6 +1337,9 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             if res.state == "failed":  # permanent: waiting players must not hang
                 _mark_failed(fpath, e.offset)
             return res
+        except LocalWriteError as e:  # the local disk, not the reader: stay resumable
+            kind = "promote_disk_full" if e.errno in (errno.ENOSPC, errno.EDQUOT) else "promote_write_error"
+            return _stall(db, id, kind, f"cannot write the stub, promote waits: {e}", "promoting", step)
         except Exception as e:  # reader trouble: stay resumable, but tell the waiting players
             # The retry budget for this chunk is spent. A player is waiting at most
             # TIERFS_WAIT_S; give it its error now. The row stays `promoting`, so the
@@ -1357,12 +1387,17 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         step = 4
 
     # ---- step 5: drop the stub's extra link, the manifest, the chunk list and the fill file
-    ls = os.lstat(lib)
+    try:
+        ls = os.lstat(lib)
+    except FileNotFoundError:
+        if os.path.lexists(stub):  # L went away after the swap
+            return _promote_takeover(db, id, lib, stub, fpath, head_len, step)
+        raise
     if not stat_mod.S_ISREG(ls.st_mode):
         raise OpsError("L is not a regular file after the swap")
     if os.path.lexists(stub):
-        if not _same_inode(os.lstat(stub), ls):
-            raise OpsError("stub is not the same inode as L; refusing to unlink it")
+        if not _same_inode(os.lstat(stub), ls):  # L is another file now; the stub is not ours to unlink
+            return _promote_takeover(db, id, lib, stub, fpath, head_len, step)
         os.unlink(stub)
         _point("promote.stub_unlinked")
     _fsync_dir(os.path.dirname(stub) or ".")  # the unlink is durable before state=whole
@@ -1378,6 +1413,59 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     if after_step:
         after_step(5)
     return Result(True, "whole", 5)
+
+
+def _stub_ends_problem(stub, man, size) -> str:
+    """"" when the stub's head and tail hash to the manifest's, else which end differs. A
+    stub that cannot be read is left to the fill, which reports it."""
+    try:
+        hl, tl = int(man["head_len"]), int(man["tail_len"])
+        if _b3_range(stub, 0, hl) != man["head_b3"]:
+            return "head"
+        if _b3_range(stub, size - tl, tl) != man["tail_b3"]:
+            return "tail"
+    except (KeyError, TypeError, ValueError, OSError, OpsError):
+        return ""
+    return ""
+
+
+def _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step):
+    """The stub's head or tail was changed on disk: rebuild both from the remote (restub's
+    build), drop the fill file (the rebuilt stub has no middle) and go on. None when
+    repaired, else the Result that ends this call."""
+    from . import restub
+    id = row["id"]
+    sources = [man["remote_path"]]
+    if row.get("twin_remote_path") and row["twin_remote_path"] not in sources:
+        sources.append(row["twin_remote_path"])
+    st.log_event(db, id, "promote_stub_damaged", {"part": bad})
+    try:
+        kind, why = restub.rebuild_ends(reader, man, stub, sources)
+    except OSError as e:
+        return _stall(db, id, "promote_write_error", f"cannot rebuild the stub, promote waits: {e}",
+                      "promoting", step)
+    if kind == "down":
+        return _stall(db, id, "promote_repair_wait",
+                      f"stub {bad} is damaged and the remote is down; promote waits", "promoting", step)
+    if kind != "ok":
+        reason = f"stub {bad} is damaged and cannot be rebuilt from the remote: {why}"
+        st.log_event(db, id, "promote_stub_unrepairable", {"reason": reason})
+        _fail(db, id, reason[:500])
+        return Result(False, "failed", step, REASON_UNREADABLE)
+    _rm(fpath)
+    st.log_event(db, id, "promote_stub_rebuilt", {"part": bad})
+    return None
+
+
+def _promote_takeover(db, id, lib, stub, fpath, head_len, step):
+    """L was replaced or deleted after the swap was recorded, before the stub was unlinked.
+    The row fails with the note the orphan cleanup looks for; the stub is left for it."""
+    reason = "L replaced"
+    st.log_event(db, id, "takeover_orphan",
+                 {"stub": stub, "lib": lib, "reason": f"{reason} after the swap, before the stub was unlinked"})
+    _mark_failed(fpath, head_len)
+    _fail(db, id, reason, orphan_stub=stub)
+    return Result(False, "failed", step, reason)
 
 
 def _stub_is_whole(stub, row) -> bool:
@@ -1440,7 +1528,7 @@ def _promote_swap(db, row, lib, stub, tmp, ours_symlink):
     reason = (f"L was replaced during the swap; swap undone; the original is kept at {stub}, "
               "and the file at L is unmanaged")
     st.log_event(db, id, "takeover_orphan", {"stub": stub, "lib": lib, "reason": reason})
-    _fail(db, id, reason, orphan_stub=stub)
+    _fail(db, id, "L replaced", detail=reason, orphan_stub=stub)  # the note the orphan cleanup matches
     return Result(False, "failed", 3, "L replaced during the swap")
 
 
@@ -1728,14 +1816,20 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     if isinstance(e, ChunkMismatch):
                         os.write(ffd, f"failed {off}\n".encode())
                     raise
-                view = memoryview(data)
-                w_ = 0
-                while w_ < n:
-                    w_ += os.pwrite(fd, view[w_:], off + w_)
-                os.fdatasync(fd)
-                os.write(ffd, f"{off}\n".encode())
+                try:
+                    view = memoryview(data)
+                    w_ = 0
+                    while w_ < n:
+                        w_ += os.pwrite(fd, view[w_:], off + w_)
+                    os.fdatasync(fd)
+                    os.write(ffd, f"{off}\n".encode())
+                except OSError as e:  # the local stub or fill file, not the reader
+                    raise LocalWriteError(e) from e
                 done.add(idx)
-        os.fsync(fd)
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            raise LocalWriteError(e) from e
     finally:
         abort.set()  # fetches still running stop at their next retry; their data is dropped
         if pool is not None:

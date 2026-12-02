@@ -355,12 +355,47 @@ def _read_piece(reader, remote, off, n, what):
 
 
 def _read_region(reader, remote, off, n, what):
+    """Read n bytes into memory. Only for the probe, which is small (probe_len)."""
     out, got = [], 0
     while got < n:
         k = min(ops.CHUNK, n - got)
         out.append(_read_piece(reader, remote, off + got, k, what))
         got += k
     return b"".join(out)
+
+
+def _pwrite_all(fd, buf, off):
+    """pwrite may write fewer bytes than asked (Linux caps one call near 2 GiB): loop."""
+    view, done = memoryview(buf), 0
+    while done < len(view):
+        done += os.pwrite(fd, view[done:], off + done)
+
+
+def _write_region(reader, remote, fd, off, n, what):
+    """Copy remote[off:off+n] into the stub one piece at a time; return its BLAKE3 hex."""
+    h, got = blake3.blake3(), 0
+    while got < n:
+        raw = _read_piece(reader, remote, off + got, min(ops.CHUNK, n - got), what)
+        _pwrite_all(fd, raw, off + got)
+        h.update(raw)
+        got += len(raw)
+    return h.hexdigest()
+
+
+def _hash_region(path, off, n):
+    """BLAKE3 hex of path[off:off+n], read back from disk one piece at a time."""
+    h, got = blake3.blake3(), 0
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        while got < n:
+            raw = os.pread(fd, min(ops.CHUNK, n - got), off + got)
+            if not raw:
+                break
+            h.update(raw)
+            got += len(raw)
+    finally:
+        os.close(fd)
+    return h.hexdigest()
 
 
 def build(db, row, pick, d: Deps, *, apply=True) -> ops.Result:
@@ -402,9 +437,7 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
         size = int(d.reader.size(remote))
         lay = ops.plan_layout(share, size, d.head_frac) if d.head_frac is not None \
             else ops.plan_layout(share, size)
-        head = _read_region(d.reader, remote, 0, lay.head_len, "head")
-        tail = _read_region(d.reader, remote, size - lay.tail_len, lay.tail_len, "tail")
-    except Exception as e:  # noqa: BLE001  # import, size, layout, remote faults, missing segments
+    except Exception as e:  # noqa: BLE001  # import, size, layout, remote faults
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     ext = os.path.splitext(remote)[1]
     name = ops._restore_name(remote, lib, True)
@@ -420,17 +453,28 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
     stub = os.path.join(stub_root, f"{nid}{ext}")
     fd = os.open(stub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     try:
-        os.ftruncate(fd, size)
-        os.pwrite(fd, head, 0)
-        os.pwrite(fd, tail, size - lay.tail_len)
-        os.fsync(fd)
-        sst = os.fstat(fd)
-    finally:
-        os.close(fd)
+        try:
+            os.ftruncate(fd, size)
+            head_b3 = _write_region(d.reader, remote, fd, 0, lay.head_len, "head")
+            tail_b3 = _write_region(d.reader, remote, fd, size - lay.tail_len, lay.tail_len, "tail")
+            os.fsync(fd)
+            sst = os.fstat(fd)
+        finally:
+            os.close(fd)
+        # the stub on disk, not the buffers, is what viewers are served: read it back
+        if (_hash_region(stub, 0, lay.head_len) != head_b3
+                or _hash_region(stub, size - lay.tail_len, lay.tail_len) != tail_b3):
+            raise ops.OpsError("the stub on disk does not match what was written")
+    except Exception as e:  # noqa: BLE001  # remote faults, missing segments, disk faults
+        try:
+            os.unlink(stub)
+        except OSError:
+            pass
+        return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     manifest = {"v": 1, "id": nid, "ext": ext, "size": size, "mtime_ns": sst.st_mtime_ns,
                 "head_len": lay.head_len, "tail_len": lay.tail_len, "stub_path": stub,
-                "remote_path": remote, "head_b3": blake3.blake3(head).hexdigest(),
-                "tail_b3": blake3.blake3(tail).hexdigest(), "chunk_size": ops.CHUNK_SIZE,
+                "remote_path": remote, "head_b3": head_b3,
+                "tail_b3": tail_b3, "chunk_size": ops.CHUNK_SIZE,
                 "pending": True}
     ops.write_manifest(d.manifest_dir, manifest)
     keep = {k: row.get(k) for k in ("title", "year", "imdb_id", "tvdb_id", "season", "episode",

@@ -496,13 +496,14 @@ def test_promote_corrupt_byte_fails_without_swap(env):
 
 def test_promote_corrupt_head_is_caught_too(env):
     env.offload()
-    # damage the stub's head on disk: the whole-file hash must notice
+    # damage the stub's head on disk: the promote notices before the fill and rebuilds it
     with open(env.stub, "r+b") as f:
         b = f.read(1)
         f.seek(0)
         f.write(bytes([b[0] ^ 0xFF]))
     r = env.promote()
-    assert not r.ok and os.path.islink(env.lib)
+    assert r.ok
+    assert_whole(env)
 
 
 def test_promote_reader_error_is_resumable(env):
