@@ -2347,9 +2347,20 @@ class Runner:
         finally:
             self._heartbeat(now)
 
+    def _arr_guard(self, db, hold=False):
+        """Radarr/Sonarr refresh must not rescan while tierfs or AltMount is down (arr_guard)."""
+        if not self.cfg.apply:
+            return
+        try:
+            from . import arr_guard
+            (arr_guard.hold if hold else arr_guard.tick)(db)
+        except Exception as e:  # noqa: BLE001
+            log.warning("arr guard: %s", type(e).__name__)
+
     def _pass(self, now, wait):
         db = self.db()
         cfg, st = self.cfg, self.state
+        self._arr_guard(db)
         self.refresh_only_paths()
         self._load_persisted(db)
         self._resume_hashes()
@@ -2994,6 +3005,10 @@ class Runner:
                 self.errors += 1
                 log.error("pass failed: %s: %s", type(e).__name__, e)
             self.sleep(self.cfg.pass_seconds)
+        try:
+            self._arr_guard(self.db(), hold=True)  # a clean stop: the arrs stay guarded across the restart
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # --------------------------------------------------------------------------
