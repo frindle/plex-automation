@@ -1832,7 +1832,24 @@ SCEN = {"diag": sc_diag, "up": sc_up, "state": sc_state, "AB": sc_ab, "I": sc_i,
         "T": sc_t, "S": sc_s, "Z": sc_z, "M": sc_m, "K": sc_k, "W": sc_w, "P": sc_p, "R": sc_r, "audit": sc_audit}
 
 
+def _load_extras():
+    """Register the scenario module parity.py when a scenario name is not known. It is read from the
+    file E2E_PARITY_FILE names (a job that pipes this file through stdin puts parity.py in the container
+    and sets it), else from beside this file. Never fatal."""
+    try:
+        import importlib.util
+        path = os.environ.get("E2E_PARITY_FILE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.py")
+        spec = importlib.util.spec_from_file_location("parity", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.register(sys.modules[__name__], SCEN)
+    except Exception as e:
+        say("INFO", "parity", f"the parity scenarios could not be loaded ({type(e).__name__})")
+
+
 def main(argv):
+    if any(n not in SCEN for n in argv):
+        _load_extras()
     for name in argv or ["state"]:
         if name not in SCEN:
             print(f"unknown scenario {name}")

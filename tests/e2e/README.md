@@ -48,6 +48,26 @@ Scenarios run only on the real server, through runner jobs. They are never run i
 | T | server transcode pulled as an HLS client: a forced lower bitrate (video re-encoded), then another container with the streams copied | nothing (no player) | whole |
 | L | `llm_shadow_check.py`: the LLM layer is in shadow mode and every decision written during the run is a shadow row | arr-webhook | unchanged |
 
+### Parity scenarios (`parity.py`)
+
+Each runs the same check on the offloaded try row and on a local control title of the same container and video codec,
+and prints both side by side with a verdict: `parity` (PASS), `offload-worse`, `both-fail` or `control-worse` (all FAIL;
+a broken control proves nothing). The control is `E2E_CONTROL_RK` (a rating key) or a `control` entry in pick.json whose
+row is whole; a control of another family is refused with a SKIP. The module is registered by `_load_extras` in
+`plex_e2e.py`; a job that pipes the harness through stdin puts `parity.py` in the container and sets `E2E_PARITY_FILE`.
+Unit tests of the pure logic: `test_parity.py` (CI workflow `e2e-harness`).
+
+| id | what | needs |
+|----|------|-------|
+| parity-watched | part play, stop: view offset, continue watching, On Deck, mark watched, mark unwatched. The watched state found is put back | player, control |
+| parity-audio | audio track switch during a play; SKIP when a title has one audio track | player, control, both with 2+ audio tracks |
+| parity-subtitle | `.en.srt` written beside the library link, refresh, select by part PUT, rendered text served, play goes on, file removed (only the file it created, never overwriting) | player, control, both folders writable from the container |
+| parity-seek | seeks to `E2E_SEEK_POINTS` (default 5 points), pauses, compares reported with target within `E2E_SEEK_TOL_MS` (default 5000) | player, control |
+| arr-rename, arr-upgrade, arr-delete | off unless `E2E_ARR_LIFECYCLE=1`; run on the pick.json entry `E2E_ARR_ROLE` (default `arrtest`), which must say `"disposable": true`. Rename needs a pending rename in the arr; upgrade needs a better release (one real download, waits `E2E_ARR_UPGRADE_WAIT_S`); delete goes through Plex and only runs on an offloaded row whose library path is our link with no real local file. Each checks tiering.db, stub, manifest and link, that no real local file was removed, and that the orphan cleanup removed nothing inside its grace | arr, disposable offloaded row |
+| arr-orphans | read-only: every "L replaced" row inside its grace still has stub and manifest | nothing |
+
+These three arr steps carry out the plan below; they cannot be undone, so they are never part of a default run.
+
 D to H and N skip unless `E2E_SUBSTITUTE=1`. Never run `--switch-live` without `--check` except on the try row.
 
 ## The live substitute: what "the viewer does not notice" means
