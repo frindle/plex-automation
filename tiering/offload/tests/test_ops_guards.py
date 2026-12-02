@@ -204,3 +204,51 @@ def test_a_non_lost_failed_row_with_l_missing_is_still_refused(env, tmp_path):
     res = ops.restore_from_path(env.db, ID, Importer(), Remote(env.data), apply=True,
                                 keep_name=False, tierfs_mount=str(tmp_path / "mount"))
     assert not res.ok and res.reason == "L is not the tierfs symlink for this id"
+
+
+# ---- the promote's own bookkeeping
+
+def test_l_renamed_before_the_promote_still_fills_the_stub(env):
+    with pytest.raises(Crash):
+        env.promote(after_step=env.hook(1))
+    st.set_state(env.db, ID, "promoting", step=0)
+    os.rename(env.lib, env.lib + ".renamed")
+    r = env.promote(after_step=env.hook(expect_L=False))
+    assert not r.ok and r.state == "promoting"  # waits for L, never failed
+    assert row(env)["step"] >= 2  # filled and verified
+    assert not any(ln.startswith("failed ") for ln in fill_lines(env))
+
+
+def test_stub_rebuild_drops_the_stale_fill_file_before_the_rename(env, monkeypatch):
+    from tiering.offload import restub
+    damage_head(env)
+    with open(os.path.join(os.path.dirname(env.manifest), f"{ID}.fill"), "w") as f:
+        f.write("0\n")
+    seen = []
+    real = os.rename
+
+    def rename(a, b):
+        if b == env.stub:
+            seen.append(bool(fill_lines(env)))
+        return real(a, b)
+    monkeypatch.setattr(restub.os, "rename", rename)
+    assert env.promote().ok
+    assert seen == [False]
+
+
+def test_a_row_failed_elsewhere_mid_promote_keeps_its_mark(env):
+    def hook(step):
+        env.fake_tierfs()
+        if step == 1:
+            st.set_state(env.db, ID, "failed", restore_note="bad chunk")
+    r = env.promote(after_step=hook)
+    assert r.state == "failed" and not r.ok
+    assert row(env)["state"] == "failed" and row(env)["restore_note"] == "bad chunk"
+
+
+def test_a_failed_line_left_by_a_cut_short_promote_is_dropped_on_resume(env):
+    with pytest.raises(Crash):
+        env.promote(after_step=env.hook(1))
+    st.set_state(env.db, ID, "promoting", step=0)
+    ops._mark_failed(ops.fill_path(os.path.dirname(env.manifest), ID), 0)  # restart during the hold
+    assert env.promote().ok

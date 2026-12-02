@@ -293,6 +293,11 @@ def _build_stub(reader, plan) -> None:
         raise
     os.close(fd)
     try:
+        # the old stub's fill file says which chunks of ITS middle are on disk; the rebuilt stub
+        # has none, so the stale file goes first: a crash between the two then only means a
+        # refill, never a stub that claims chunks it does not hold
+        if plan.get("fill"):
+            ops._rm(plan["fill"])
         os.rename(tmp, stub)
     except BaseException:
         ops._rm(tmp)
@@ -300,12 +305,12 @@ def _build_stub(reader, plan) -> None:
     ops._fsync_dir(os.path.dirname(stub))
 
 
-def rebuild_ends(reader, man, stub, sources) -> tuple[str, str]:
+def rebuild_ends(reader, man, stub, sources, fill=None) -> tuple[str, str]:
     """Rebuild the stub's head and tail from the remote (for a promote that found them
     damaged); the middle is left sparse. The caller holds the id's lock. Returns
     ("ok", ""), ("down", why) or ("unreadable", why); nothing is replaced unless it is ok."""
     try:
-        _build_stub(reader, {"man": man, "stub": stub, "sources": list(sources)})
+        _build_stub(reader, {"man": man, "stub": stub, "sources": list(sources), "fill": fill})
     except _Down as e:
         return "down", str(e)
     except _Unreadable as e:
@@ -423,7 +428,7 @@ def restub(db, reader, *, apply=False, cap=None, manifest_dir=None, tierfs_mount
                     continue
                 if p["stub_problem"]:
                     try:
-                        _build_stub(reader, p)
+                        _build_stub(reader, {**p, "fill": ops.fill_path(manifest_dir, id)})
                     except _Down as e:
                         s["error"] = f"the remote went away ({e}); stopped, rerun to resume"
                         return s

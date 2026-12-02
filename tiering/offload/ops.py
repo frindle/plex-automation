@@ -528,7 +528,10 @@ def _pick_stub_root(lib, stub_root):
 
 
 def _record(db, id, step, state, hook):
-    st.set_state(db, id, state, step=step)
+    """Promote step marker. Like `_record_off` it writes only while the row is still in
+    `state`: a row another thread failed (a bad_chunk, the lost-file flow) keeps its mark."""
+    if not st.update_if(db, id, state, step=step):
+        raise _StateMoved(f"row left state {state} before step {step}")
     if hook is not None:
         hook(step)
 
@@ -1216,8 +1219,12 @@ def promote(
     with _id_lock(db, id) as held:
         if not held:
             return Result(False, None, 0, _BUSY)
-        return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
-                        urgent, pause)
+        try:
+            return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
+                            urgent, pause)
+        except _StateMoved as e:  # someone else failed the row mid-promote: leave their mark
+            cur = st.get(db, id) or {}
+            return Result(False, cur.get("state"), int(cur.get("step") or 0), str(e))
 
 
 def _short_remote(db, id, offset, step):
@@ -1389,7 +1396,11 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             # the swap is recorded, yet L is gone or is not the stub's inode: it was
             # replaced or deleted since; no retry can change that
             return _promote_takeover(db, id, lib, stub, fpath, head_len, step)
-        if not ours_symlink():
+        if not ours_symlink() and apply and state == "promoting" and not os.path.lexists(lib):
+            # L was renamed or removed (an arr rename): the fill needs only the stub, so it goes
+            # on; the swap waits for L (see _promote_swap) and the filled stub stays served
+            pass
+        elif not ours_symlink():
             if apply and state == "promoting" and os.path.lexists(lib):
                 # the arr put another file at L while the promote was under way (an upgrade or
                 # a re-import): no retry can change that; the orphan cleanup frees the stub
@@ -1441,6 +1452,11 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
 
     # ---- step 1: fill the middle (only that range, chunk by chunk), fsync
     if step < 1:
+        # a `failed` line left by a promote that was cut short (a restart during its hold, or
+        # the pass before): this one is about to fetch, so the line must not end players' waits
+        # or make tierfs skip asking for the file
+        if fill_has_failed(fpath):
+            _drop_failed_lines(fpath)
         # the stub's own head and tail must match the manifest before a whole-file fill is spent
         bad = _stub_ends_problem(stub, man, size)
         if bad:
@@ -1575,7 +1591,7 @@ def _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step):
         sources.append(row["twin_remote_path"])
     st.log_event(db, id, "promote_stub_damaged", {"part": bad})
     try:
-        kind, why = restub.rebuild_ends(reader, man, stub, sources)
+        kind, why = restub.rebuild_ends(reader, man, stub, sources, fill=fpath)
     except OSError as e:
         return _stall(db, id, "promote_write_error", f"cannot rebuild the stub, promote waits: {e}",
                       "promoting", step)
@@ -1595,7 +1611,6 @@ def _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step):
             return Result(False, "promoting", step, reason[:500])
         _fail(db, id, reason[:500])
         return Result(False, "failed", step, REASON_STUB_DAMAGED)
-    _rm(fpath)
     st.log_event(db, id, "promote_stub_rebuilt", {"part": bad})
     return None
 

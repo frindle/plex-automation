@@ -1861,7 +1861,10 @@ class Runner:
             if row is None:
                 return None
             log.warning("restore %s from the restore path (%s)", id, why)
-            res = self.deps.restore(db, row, True, keep_name)
+            # the restore moves the row's players onto the new file: until it ends they keep
+            # waiting on the stub, and no `failed` marker is written (a switch does the same)
+            with self._grab(db, id):
+                res = self.deps.restore(db, row, True, keep_name)
         except Exception as e:
             log.error("restore %s raised %s: %s", id, type(e).__name__, e)
             self._alert("restore_failed", id, why=why, reason=f"{type(e).__name__}: {e}")
