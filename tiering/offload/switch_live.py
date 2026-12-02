@@ -285,12 +285,15 @@ def check(row, plex, out=print):
 def switch_live(db, row, plex, *, apply, restore, path_map=None, tierfs_mount=None, server_url=None,
                 mapper=default_map, sleep=time.sleep, clock=time.monotonic,
                 scan_timeout=SCAN_TIMEOUT_S, confirm_timeout=CONFIRM_TIMEOUT_S):
-    """Returns {'switched': [machine...], 'left': {machine: reason}, 'note': str} and, once a
-    player is seen on the new file, 'took_s': the seconds from the start of the restore to that
-    sighting (the longest of the players) with 'confirmed': how many were seen. Never raises
+    """Returns {'switched': [machine...], 'left': {machine: reason}, 'note': str,
+    'unconfirmed': [machine...]}. A player is 'switched' only once its session shows the new
+    file; one that was sent playMedia but is not seen on it within confirm_timeout is
+    'unconfirmed'. Once a player is seen on the new file, 'took_s': the seconds from the start
+    of the restore to that sighting (the longest of the players) with 'confirmed': how many were
+    seen. Never raises
     for a Plex or player problem; a player that is not switched stays on the old file."""
     id = row["id"]
-    res = {"switched": [], "left": {}, "note": ""}
+    res = {"switched": [], "left": {}, "note": "", "unconfirmed": []}
     sess = find_sessions(plex, row.get("lib_path"))
     if not sess:
         res["note"] = "no session is playing this row; nothing to switch"
@@ -395,7 +398,6 @@ def switch_live(db, row, plex, *, apply, restore, path_map=None, tierfs_mount=No
             continue
         log.info("switch %s: sent playMedia to player %s (%s): %ds -> %ds", id, m,
                  fresh["state"] or "?", int(t_s), off_ms // 1000)
-        res["switched"].append(m)
         end = clock() + confirm_timeout
         while clock() < end:
             try:
@@ -403,19 +405,22 @@ def switch_live(db, row, plex, *, apply, restore, path_map=None, tierfs_mount=No
             except PlexRCError:
                 now = None
             if now and size in now["part_sizes"]:
+                res["switched"].append(m)
                 res["took_s"] = round(clock() - t0, 1)
                 res["confirmed"] = res.get("confirmed", 0) + 1
                 break
             sleep(2.0)
         else:
-            log.warning("switch %s: player %s was sent the command but is not seen on the new "
-                        "file yet; check the player", id, m)
+            res["unconfirmed"].append(m)
+            log.error("switch %s: player %s was sent the command but is not seen on the new "
+                      "file; it may be stalled, check the player", id, m)
     return res
 
 
 # ---- the automatic trigger -------------------------------------------------------------------
 
-OUTCOMES = ("switched", "no_player_control", "no_restore_path", "mapping_failed", "dry_run")
+OUTCOMES = ("switched", "no_player_control", "no_restore_path", "mapping_failed", "unconfirmed",
+            "dry_run")
 
 
 def _classify(res):
@@ -480,7 +485,12 @@ def auto_switch(db, row, plex, *, apply, restore, search=False, **kw):
         return done("no_player_control", f"plex call failed ({e})")
     if res["switched"]:
         timing = {k: res[k] for k in ("took_s", "confirmed") if k in res}
+        if res["unconfirmed"]:
+            timing["unconfirmed"] = len(res["unconfirmed"])
         return done("switched", res["note"] or "players moved", res["switched"], **timing)
+    if res["unconfirmed"]:
+        return done("unconfirmed", f"{len(res['unconfirmed'])} player(s) were sent the switch "
+                    "but never showed the new file")
     why = "; ".join([res.get("note", "")] + sorted(res["left"].values())).strip("; ")
     if ops._BUSY in why:
         return {"outcome": None, "detail": "busy", "switched": []}
