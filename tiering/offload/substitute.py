@@ -353,6 +353,16 @@ def _read_piece(reader, remote, off, n, what):
     return raw
 
 
+def _read_region(reader, remote, off, n, what):
+    """Read n bytes into memory. Only for the probe, which is small (probe_len)."""
+    out, got = [], 0
+    while got < n:
+        k = min(ops.CHUNK, n - got)
+        out.append(_read_piece(reader, remote, off + got, k, what))
+        got += k
+    return b"".join(out)
+
+
 def _pwrite_all(fd, buf, off):
     """pwrite may write fewer bytes than asked (Linux caps one call near 2 GiB): loop."""
     view, done = memoryview(buf), 0
