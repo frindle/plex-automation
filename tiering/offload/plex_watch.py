@@ -81,9 +81,19 @@ def _durations(row):
     return out
 
 
+def _library_media(row):
+    """The Media of the library file itself: the ones whose part is not an optimized version
+    Plex made (kept under its "Plex Versions" folder). An item lists them in any order, so the
+    first Media can be the 720p copy of a 4K file."""
+    media = row.get("Media") or []
+    own = [m for m in media if not any("/plex versions/" in str(p.get("file") or "").lower()
+                                       .replace("\\", "/") for p in (m.get("Part") or []))]
+    return own or media
+
+
 def _norm(row, section=None):
-    res = next((m.get("videoResolution") for m in (row.get("Media") or [])
-                if m.get("videoResolution")), None)
+    media = _library_media(row)
+    res = next((m.get("videoResolution") for m in media if m.get("videoResolution")), None)
     return {
         "ratingKey": _s(row.get("ratingKey")),
         "type": row.get("type"),
@@ -93,8 +103,7 @@ def _norm(row, section=None):
         "addedAt": row.get("addedAt"),
         "section": section or row.get("librarySectionTitle"),
         "videoResolution": res,
-        "bitrate": next((m.get("bitrate") for m in (row.get("Media") or [])
-                         if m.get("bitrate")), None),
+        "bitrate": next((m.get("bitrate") for m in media if m.get("bitrate")), None),
         "files": _parts(row),
         "durations": _durations(row),
     }
