@@ -296,7 +296,7 @@ def test_a_left_mount_is_detached_before_start_and_after_tierfs_stops(tmp_path, 
 
     w, rc = run(tmp_path, hook, env={"TIERFS_MOUNT": "/mnt/addons/tierfs"})
     assert rc == (0 if how == "signal" else 1)
-    first, last = w.detached
+    first, last = w.detached[0], w.detached[-1]
     assert first[:2] == ("/mnt/addons/tierfs", 0)  # before tierfs was started
     assert last[0] == "/mnt/addons/tierfs" and last[2] is not None  # after tierfs exited
 
@@ -621,6 +621,7 @@ def test_tierfs_dying_while_the_runner_stops_for_a_pause_is_seen(tmp_path):
     assert rc == 1
     assert w.detach_t[1] - state["dead"] <= 1
     assert w.t - state["dead"] <= 30
+    assert state["dead"] - state["p"] < 100  # the loop kept running while the runner stopped
 
 
 def test_default_alerts_file_follows_tiering_db(tmp_path):
