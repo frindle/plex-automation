@@ -577,7 +577,7 @@ class Stack:
         with open(self.zero_file, "w") as fh:
             json.dump({rel or f["remote"]: [[start, end]]}, fh)
 
-    def dav(self, **ctl):
+    def remote_ctl(self, **ctl):
         """How the whole remote behaves from now on (see fake_webdav): rate_bps, down. No
         arguments: back to normal."""
         tmp = self.ctl_file + ".new"
