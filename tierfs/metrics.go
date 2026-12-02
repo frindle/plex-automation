@@ -25,6 +25,10 @@ type Metrics struct {
 	WaitTimeouts  atomic.Int64
 	WaitFailed    atomic.Int64
 	WantEvents    atomic.Int64
+	BytesBg       atomic.Int64 // remote bytes served to background readers (scanner, analysis)
+	BytesOther    atomic.Int64 // remote bytes served to unlisted readers
+	BgRefused     atomic.Int64 // background or unlisted reads refused: budget spent
+	BgBudgetLeft  atomic.Int64 // bytes of the daily budget left, set on every charge
 
 	ttfbCount   atomic.Int64
 	ttfbSumNS   atomic.Int64
@@ -64,6 +68,10 @@ func (m *Metrics) WriteProm(w io.Writer) {
 	g("tierfs_wait_timeouts_total", "counter", "Player reads that gave up with no progress in the fill file.", m.WaitTimeouts.Load())
 	g("tierfs_wait_failed_total", "counter", "Player reads failed by a failed line in the fill file.", m.WaitFailed.Load())
 	g("tierfs_want_events_total", "counter", "Want events written.", m.WantEvents.Load())
+	g("tierfs_bytes_remote_background_total", "counter", "Remote bytes served to background readers (scanner, analysis jobs).", m.BytesBg.Load())
+	g("tierfs_bytes_remote_other_total", "counter", "Remote bytes served to readers that are not listed anywhere.", m.BytesOther.Load())
+	g("tierfs_bg_budget_refused_total", "counter", "Background or unlisted reads refused because the daily remote byte budget was spent.", m.BgRefused.Load())
+	g("tierfs_bg_budget_left_bytes", "gauge", "Remote bytes the background and unlisted readers may still read today.", m.BgBudgetLeft.Load())
 	g("tierfs_manifests", "gauge", "Valid manifests currently loaded.", m.Manifests.Load())
 	const h = "tierfs_remote_ttfb_seconds"
 	fmt.Fprintf(w, "# HELP %s Time to first byte (response headers) of remote requests.\n# TYPE %s histogram\n", h, h)

@@ -42,6 +42,11 @@ func (h *handle) holeIn(off, n int64) bool {
 	if err != nil {
 		return true
 	}
+	return holeInFile(stub, off, n)
+}
+
+// holeInFile is holeIn on one given fd. h.seekMu must be held.
+func holeInFile(stub *os.File, off, n int64) bool {
 	fd := int(stub.Fd())
 	end := off + n
 	for pos := off; pos < end; {
@@ -125,23 +130,65 @@ func (h *handle) manifestGone() bool {
 }
 
 // readPlayerMid serves a middle read from the stub, once the promote has
-// listed every chunk it touches.
+// listed every chunk it touches. The promote can rebuild the stub while the
+// handle is open; the fd is looked at again after every wait, and a read only
+// goes ahead on the very fd the wait was for, so a swap in between waits again
+// (the fill view is reset by the swap) instead of reading zeros from a new hole.
 func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) error {
-	if h.closed.Load() {
-		return errHandleClosed
-	}
-	if !h.allDone.Load() || h.holeIn(off, int64(len(p))) {
-		first, last := h.ck.alignDown(off), h.ck.alignDown(off+int64(len(p))-1)
-		if err := h.waitChunks(ctx, first, last, off, int64(len(p))); err != nil {
+	n := int64(len(p))
+	first, last := h.ck.alignDown(off), h.ck.alignDown(off+n-1)
+	for try := 0; try < 4; try++ {
+		if h.closed.Load() {
+			return errHandleClosed
+		}
+		stub, err := h.freshStub() // the promote may have rebuilt the stub since open
+		if err != nil {
 			return err
 		}
+		if !h.allDone.Load() || h.holeIn(off, n) {
+			if err := h.waitChunks(ctx, first, last, off, n); err != nil {
+				if errors.Is(err, errNoData) && h.stubPathGone() {
+					// The promote finished and took the stub's name away, but this fd is the
+					// old inode and still has holes: the verified remote has the bytes.
+					return h.readMid(ctx, p, off)
+				}
+				return err
+			}
+		}
+		if cur, err := h.freshStub(); err != nil {
+			return err
+		} else if cur != stub {
+			continue // rebuilt while waiting: the listed chunks are in the new inode
+		}
+		if !h.allDone.Load() {
+			// Whatever the fill view says, never read a hole from the exact fd in hand.
+			h.seekMu.Lock()
+			hole := holeInFile(stub, off, n)
+			h.seekMu.Unlock()
+			if hole {
+				if h.stubPathGone() {
+					return h.readMid(ctx, p, off)
+				}
+				h.fill.reset() // the listed chunks are not in this inode: ask the fill file again
+				continue
+			}
+		}
+		if _, err := stub.ReadAt(p, off); err != nil {
+			return err
+		}
+		if cur := h.stubFile(); cur != stub {
+			continue // swapped during the read: do not trust bytes from the old inode
+		}
+		return nil
 	}
-	stub, err := h.freshStub() // the promote may have rebuilt the stub since open
-	if err != nil {
-		return err
-	}
-	_, err = stub.ReadAt(p, off)
-	return err
+	return errNoData
+}
+
+// stubPathGone reports whether the stub's name no longer exists (the promote
+// linked the finished file into the library and removed it).
+func (h *handle) stubPathGone() bool {
+	_, err := os.Lstat(h.m.StubPath)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 func (h *handle) waitChunks(ctx context.Context, first, last, off, n int64) error {

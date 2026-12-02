@@ -104,9 +104,11 @@ func truncComm(s string) string {
 	return s
 }
 
-// background reports whether the request in ctx comes from a background reader.
+// background reports whether the request in ctx comes from a reader that reads the middle from the
+// remote: the scanner and analysis jobs, and every reader that is not listed (or cannot be read).
 func (c *classifier) background(ctx context.Context) bool {
-	return c.kind(ctx) == readerBackground
+	k := c.kind(ctx)
+	return k == readerBackground || k == readerOther
 }
 
 // kind classifies the caller of the request in ctx. A request that carries no caller, or a server

@@ -340,6 +340,7 @@ func TestWaitUnlistedReaderUsesRemoteAndNeverWants(t *testing.T) {
 	w.s.cfg.WaitTimeout = 200 * time.Millisecond
 	for _, pid := range []uint32{otherPid, 999} {
 		h := w.open(t)
+		reqs := w.rs.reqCount()
 		done := make(chan error, 1)
 		go func() {
 			// the whole head, which passes the last quarter, then the middle
@@ -360,7 +361,7 @@ func TestWaitUnlistedReaderUsesRemoteAndNeverWants(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("pid %d: the read waits for a promote", pid)
 		}
-		if w.rs.reqCount() == 0 {
+		if w.rs.reqCount() == reqs {
 			t.Fatalf("pid %d: the middle did not come from the remote", pid)
 		}
 	}
@@ -431,25 +432,26 @@ func TestReaderClassFromProc(t *testing.T) {
 	c := newClassifier(proc, []string{"Plex Media Scanner", "other"}) // long name is cut to 15
 	for _, tc := range []struct {
 		pid  uint32
-		want bool
-	}{{10, true}, {11, true}, {12, false}, {13, false}, {14, false}, {15, true}, {16, false}, {777, false}, {0, false}} {
-		if got := c.background(ctxPid(tc.pid)); got != tc.want {
-			t.Errorf("pid %d: background = %v, want %v", tc.pid, got, tc.want)
+		want readerKind
+	}{{10, readerBackground}, {11, readerBackground}, {12, readerOther}, {13, readerOther}, {14, readerOther},
+		{15, readerBackground}, {16, readerOther}, {777, readerOther}, {0, readerPlayer}} {
+		if got := c.kind(ctxPid(tc.pid)); got != tc.want {
+			t.Errorf("pid %d: kind = %v, want %v", tc.pid, got, tc.want)
 		}
 	}
-	if c.background(context.Background()) {
+	if c.kind(context.Background()) != readerPlayer {
 		t.Error("a request with no caller is a player")
 	}
 	d := newClassifier(proc, DefaultBackgroundComms)
-	if !d.background(ctxPid(11)) || d.background(ctxPid(13)) {
+	if d.kind(ctxPid(11)) != readerBackground || d.kind(ctxPid(13)) != readerOther {
 		t.Error("default comms wrong")
 	}
-	if newClassifier(proc, []string{}).background(ctxPid(10)) {
+	if newClassifier(proc, []string{}).kind(ctxPid(10)) != readerOther {
 		t.Error("empty list should classify nobody as background")
 	}
 	// Cached: the answer survives the /proc entry going away.
 	os.RemoveAll(filepath.Join(proc, "10"))
-	if !c.background(ctxPid(10)) {
+	if c.kind(ctxPid(10)) != readerBackground {
 		t.Error("class was not cached")
 	}
 }
@@ -466,16 +468,17 @@ func TestReaderClassResolvesThreadToProcess(t *testing.T) {
 	c := newClassifier(proc, DefaultBackgroundComms)
 	for _, tc := range []struct {
 		tid  uint32
-		want bool
-	}{{11, true}, {21, true}, {31, false}} {
-		if got := c.background(ctxPid(tc.tid)); got != tc.want {
-			t.Errorf("tid %d: background = %v, want %v", tc.tid, got, tc.want)
+		want readerKind
+	}{{11, readerBackground}, {21, readerBackground}, {31, readerOther}} {
+		if got := c.kind(ctxPid(tc.tid)); got != tc.want {
+			t.Errorf("tid %d: kind = %v, want %v", tc.tid, got, tc.want)
 		}
 	}
-	// No status file: the thread group cannot be resolved, so it is a player.
+	// No status file: the thread group cannot be resolved. That is not a player (it must not
+	// start a promote or hang for one): it reads from the remote like any unlisted reader.
 	os.Remove(filepath.Join(proc, "10", "status"))
-	if newClassifier(proc, DefaultBackgroundComms).background(ctxPid(10)) {
-		t.Error("an unresolvable pid must be a player")
+	if newClassifier(proc, DefaultBackgroundComms).kind(ctxPid(10)) != readerOther {
+		t.Error("an unresolvable pid must be readerOther")
 	}
 }
 

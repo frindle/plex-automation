@@ -99,6 +99,16 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 			}
 		}
 	}
+	if v := getenv("TIERFS_BG_BYTES_PER_DAY"); v != "" {
+		n, err := ParseSize(v)
+		if err != nil {
+			return c, fmt.Errorf("TIERFS_BG_BYTES_PER_DAY: %w", err)
+		}
+		if n == 0 {
+			n = -1 // zero means no background remote reads, not the default
+		}
+		c.BgBytesPerDay = n
+	}
 	if v := getenv("TIERFS_WAIT_S"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {

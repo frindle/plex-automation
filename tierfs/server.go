@@ -41,6 +41,9 @@ type Config struct {
 	WaitTimeout     time.Duration // player read with no new fill line for this long gets EIO (default 15m)
 	FillPoll        time.Duration // how often a waiting read looks at the fill file (default 100ms, max 200ms)
 	ProcRoot        string        // default /proc
+	// BgBytesPerDay caps the remote bytes the background and unlisted readers
+	// may pull in a rolling 24 hours (0: DefaultBgBytesPerDay, negative: none).
+	BgBytesPerDay int64
 }
 
 type entry struct {
@@ -52,11 +55,12 @@ type entry struct {
 // Server ties the manifest set, the FUSE mount, the remote and the status
 // endpoint together.
 type Server struct {
-	cfg    Config
-	m      *Metrics
-	remote *Remote
-	ev     *EventLog
-	class  *classifier
+	cfg      Config
+	m        *Metrics
+	remote   *Remote
+	ev       *EventLog
+	class    *classifier
+	bgBudget *byteBudget
 
 	reloadMu sync.Mutex
 	mu       sync.RWMutex
@@ -102,7 +106,11 @@ func New(cfg Config) (*Server, error) {
 	if cfg.FillPoll <= 0 || cfg.FillPoll > 200*time.Millisecond {
 		cfg.FillPoll = 100 * time.Millisecond
 	}
+	if cfg.BgBytesPerDay == 0 {
+		cfg.BgBytesPerDay = DefaultBgBytesPerDay
+	}
 	m := &Metrics{}
+	m.BgBudgetLeft.Store(max(cfg.BgBytesPerDay, 0))
 	r, err := NewRemote(cfg.Remote, m)
 	if err != nil {
 		return nil, err
@@ -112,7 +120,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("events: %w", err)
 	}
 	return &Server{
-		cfg: cfg, m: m, remote: r, ev: ev, class: newClassifier(cfg.ProcRoot, cfg.BackgroundComms).withStreams(cfg.StreamComms).withPlayers(cfg.PlayerComms),
+		cfg: cfg, m: m, bgBudget: newByteBudget(cfg.BgBytesPerDay), remote: r, ev: ev, class: newClassifier(cfg.ProcRoot, cfg.BackgroundComms).withStreams(cfg.StreamComms).withPlayers(cfg.PlayerComms),
 		entries: map[string]*entry{}, badSeen: map[string]string{}, cache: map[string]*cached{},
 		stop: make(chan struct{}),
 	}, nil

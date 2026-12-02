@@ -226,6 +226,7 @@ type stream struct {
 	lastUse atomic.Int64
 	queued  atomic.Bool   // waiting for a slot under the stream cap
 	parked  atomic.Bool   // buffer full, waiting for the reader
+	frozen  atomic.Bool   // kept only for a read that comes back: fetch nothing more (see handle.demoteStream)
 	recv    atomic.Int64  // bytes received, in pieces, for stall detection
 	done    chan struct{} // closed when the producer goroutine exits
 
@@ -299,6 +300,17 @@ func (s *stream) Close() {
 	s.finish(errStreamClosed)
 }
 
+// freeze stops the stream fetching more than it already has; it keeps its slot
+// and what it holds until unfreeze, or Close.
+func (s *stream) freeze() { s.frozen.Store(true) }
+
+// unfreeze lets a frozen stream fetch again.
+func (s *stream) unfreeze() {
+	if s.frozen.CompareAndSwap(true, false) {
+		notify(s.roomSig)
+	}
+}
+
 // covers reports whether reading at off can be served by this stream without
 // restarting it: off is at or after the oldest retained byte and not further
 // ahead than the read-ahead window.
@@ -360,7 +372,7 @@ func (s *stream) waitRoom() bool {
 	idle := s.r.cfg.IdleTimeout
 	for {
 		s.mu.Lock()
-		room := s.end-s.maxPos < s.r.cfg.ReadAhead
+		room := !s.frozen.Load() && s.end-s.maxPos < s.r.cfg.ReadAhead
 		s.mu.Unlock()
 		if room {
 			s.parked.Store(false)

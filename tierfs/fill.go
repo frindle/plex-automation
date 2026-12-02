@@ -2,6 +2,7 @@ package tierfs
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -29,10 +30,22 @@ func newFillView(path string) *fillView {
 	return &fillView{path: path, have: map[int64]struct{}{}}
 }
 
+// reset forgets everything seen so far (the stub it described was replaced).
+func (v *fillView) reset() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.pos, v.ino, v.partial, v.have, v.failed = 0, 0, nil, map[int64]struct{}{}, false
+}
+
 // refresh reads whatever was appended since the last call.
 func (v *fillView) refresh(now time.Time) {
 	f, err := os.Open(v.path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// The promote removed the file (a new cycle, or it finished): what was listed
+			// in it, and a failed line, no longer stand.
+			v.reset()
+		}
 		return
 	}
 	defer f.Close()

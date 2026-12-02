@@ -95,6 +95,11 @@ services:
       # an error, and readers that stream from the remote and never trigger one.
       TIERFS_WAIT_S: "${TIERFS_WAIT_S:-900}"
       TIERFS_BACKGROUND_COMMS: "${TIERFS_BACKGROUND_COMMS:-Plex Media Scan,watch-align}"
+      # Empty: Plex's own streams are the only readers that wait for a promote; list other players here.
+      TIERFS_PLAYER_COMMS: "${TIERFS_PLAYER_COMMS:-}"
+      TIERFS_STREAM_COMMS: "${TIERFS_STREAM_COMMS:-}"
+      # Remote bytes per rolling 24 h for the scanner, analysis jobs and unlisted readers (0: none).
+      TIERFS_BG_BYTES_PER_DAY: "${TIERFS_BG_BYTES_PER_DAY:-100GiB}"
       PLEX_URL: "${TIERING_PLEX_URL:?set TIERING_PLEX_URL in .env}"
       PLEX_TOKEN: "${PLEX_TOKEN}"
       SONARR_URL: "${TIERING_SONARR_URL:?set TIERING_SONARR_URL in .env}"

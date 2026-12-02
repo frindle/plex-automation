@@ -728,7 +728,9 @@ class Stack:
         os.chmod(self.bgsum, 0o755)
         env = self.env(TIERFS_POLL="500ms", TIERFS_WAIT_S=os.environ.get("E2E_WAIT_S", "30"),
                        TIERFS_HTTP=f"127.0.0.1:{self.tierfs_http}", TIERFS_MAX_STREAMS="4",
-                       TIERFS_BACKGROUND_COMMS="Plex Media Scan,bgsum,bgcmp")
+                       TIERFS_BACKGROUND_COMMS="Plex Media Scan,bgsum,bgcmp",
+                       # the harness player is sha256sum: only a listed reader waits for the promote
+                       TIERFS_PLAYER_COMMS="sha256sum")
         log = open(os.path.join(self.state, "tierfs.log"), "ab")
         self.tierfs = subprocess.Popen([TIERFS_BIN], env=env, stdout=log, stderr=log)
         self.procs.append(self.tierfs)

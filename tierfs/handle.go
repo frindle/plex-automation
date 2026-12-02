@@ -19,14 +19,17 @@ import (
 const failCooldown = 2 * time.Second
 
 // secondaryKeep is how long a stream that a read moved away from is kept for
-// a read that comes back to it. A real seek leaves it unused and it is then
-// cancelled, so a stale request does not hold a slot or keep fetching.
+// a read that comes back to it. It is frozen meanwhile (it fetches nothing
+// more than the piece in flight), so a real seek leaves a stale request that
+// holds its slot for this long but pulls no further read-ahead; then it is
+// cancelled.
 var secondaryKeep = time.Second
 
 var errHandleClosed = errors.New("handle closed")
 
-// handle is one open file. It owns the stub descriptor and at most one remote
-// stream.
+// handle is one open file. It owns the stub descriptor and up to two remote
+// streams: the current one and the previous one, kept briefly (see
+// demoteStream).
 type handle struct {
 	srv  *Server
 	m    *Manifest
@@ -81,11 +84,24 @@ func (h *handle) stubFile() *os.File {
 	return h.stub
 }
 
+// headTailStub is the stub fd for a head or tail read: it follows a rebuilt
+// inode too, so a handle that only reads its ends (a scanner, a paused player)
+// does not keep serving the damaged ends the rebuild replaced.
+func (h *handle) headTailStub() *os.File {
+	if f, err := h.freshStub(); err == nil {
+		return f
+	}
+	return h.stubFile()
+}
+
 // freshStub returns the stub fd, first reopening the path if it is no longer
 // the inode the fd was opened on. The promote can rebuild a damaged stub
 // (rename of a new sparse file over the path); the chunks it then lists in the
 // fill file are in the new inode, and the old fd would serve its holes as
-// zeros. If the path cannot be examined the current fd is kept.
+// zeros. If the path cannot be examined the current fd is kept. A swap also
+// resets the view of the fill file: whatever it has seen listed was written
+// into the old inode (or is stale), and the new file's own fill file starts
+// again.
 func (h *handle) freshStub() (*os.File, error) {
 	cur := h.stubFile()
 	fi, err := cur.Stat()
@@ -111,6 +127,7 @@ func (h *handle) freshStub() (*os.File, error) {
 	// Keep the old fd open: a concurrent reader may still be on it.
 	h.oldStubs = append(h.oldStubs, cur)
 	h.stub = f
+	h.fill.reset()
 	return f, nil
 }
 
@@ -151,6 +168,13 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 			h.local.Add(sg.N)
 			h.srv.m.BytesLocal.Add(sg.N)
 		} else if sg.Kind == Mid {
+			if background && !h.srv.bgBudget.Allow() {
+				// The daily byte budget of the readers that are not watching is spent:
+				// refuse at once rather than pull more from the provider or hang.
+				h.srv.m.BgRefused.Add(1)
+				log.Printf("read %s: offset %d: %v", m.ID, sg.Off, errBgBudget)
+				return nil, syscall.EIO
+			}
 			if err := h.readMid(ctx, p, sg.Off); err != nil {
 				if ctx.Err() != nil {
 					return nil, syscall.EINTR
@@ -168,18 +192,21 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 			}
 			h.remote.Add(sg.N)
 			h.srv.m.BytesRemote.Add(sg.N)
+			if background {
+				h.srv.chargeBg(kind, sg.N)
+			}
 			if h.remoteSeen.CompareAndSwap(false, true) {
 				h.srv.ev.Emit(m.ID, "remote_read", h.local.Load(), h.remote.Load())
 			}
 		} else {
-			if _, err := h.stubFile().ReadAt(p, sg.Off); err != nil {
+			if _, err := h.headTailStub().ReadAt(p, sg.Off); err != nil {
 				log.Printf("read %s: stub offset %d: %v", m.ID, sg.Off, err)
 				return nil, syscall.EIO
 			}
 			h.local.Add(sg.N)
 			h.srv.m.BytesLocal.Add(sg.N)
 			if sg.Kind == Head {
-				if background {
+				if background && h.srv.bgBudget.Allow() {
 					h.maybeWarm(sg.Off + sg.N)
 				} else {
 					h.maybeWant(sg.Off + sg.N)
@@ -215,9 +242,13 @@ func (h *handle) dropStream() {
 // previous secondary) so a read at a distant second position can come back to
 // it. h.mu must be held.
 func (h *handle) demoteStream() {
+	if h.st == nil {
+		return // nothing to demote: keep the secondary for the read that comes back to it
+	}
 	if h.st2 != nil {
 		h.st2.Close()
 	}
+	h.st.freeze()
 	h.st2 = h.st
 	h.cur2.Store(h.st)
 	h.st = nil
@@ -254,6 +285,10 @@ func (h *handle) pickStream(off int64) bool {
 	}
 	if h.st2 != nil && h.st2.covers(off) {
 		h.st, h.st2 = h.st2, h.st
+		h.st.unfreeze()
+		if h.st2 != nil {
+			h.st2.freeze()
+		}
 		h.cur.Store(h.st)
 		h.cur2.Store(h.st2)
 		h.armSecondary()
@@ -303,6 +338,10 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64) error {
 		if err == nil {
 			h.lastErr = nil
 			return nil
+		}
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			// This read was interrupted or cancelled; the stream and its read-ahead are fine.
+			return err
 		}
 		h.dropStream()
 		if errors.Is(err, errStreamClosed) || errors.Is(err, errOutOfWindow) {
@@ -355,4 +394,16 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	h.srv.m.OpenHandles.Add(-1)
 	h.srv.ev.Emit(h.m.ID, "close", h.local.Load(), h.remote.Load())
 	return 0
+}
+
+// chargeBg counts remote bytes served to a background or unlisted reader
+// against the daily budget.
+func (s *Server) chargeBg(kind readerKind, n int64) {
+	if kind == readerOther {
+		s.m.BytesOther.Add(n)
+	} else {
+		s.m.BytesBg.Add(n)
+	}
+	s.bgBudget.Charge(n)
+	s.m.BgBudgetLeft.Store(s.bgBudget.Left())
 }
