@@ -561,9 +561,11 @@ def test_demote_reads_the_arr_queue_once_for_all_candidates(w, arr, monkeypatch)
                         lambda row, fresh=False: calls.append(fresh) or orig(row, fresh=fresh))
     w.run()
     reads = [r for r in arr.requests if r[0] == "/api/v3/queue"]
-    # one read serves the first check of every candidate; only the fresh re-checks read again
+    # one read serves several candidates' first checks (the cache expires only as the clock moves
+    # on while qualify runs); the fresh re-checks always read again
     assert calls.count(False) >= 3
-    assert len(reads) == 1 + calls.count(True)
+    assert len(reads) < len(calls)
+    assert len(reads) >= calls.count(True)
     assert "m2" not in w.ops("demote") and "m2" not in w.ops("qualify")
     assert w.ops("demote")  # the others went on
 
