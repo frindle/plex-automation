@@ -1,0 +1,30 @@
+# Media metrics collector -> InfluxDB. Its own compose project; update.sh and COMPOSE_FILE do not touch it.
+#   cd <plex-automation dir> && docker-compose -f docker-compose.metrics.yml -p media-metrics up -d --build
+# Dry run (counts and tag keys only, writes nothing):
+#   docker-compose -f docker-compose.metrics.yml -p media-metrics run --rm media-metrics python main.py --once --dry-run
+# Influx settings live in /mnt/user/appdata/media-metrics/influx.env (INFLUX_URL, INFLUX_ORG=home,
+# INFLUX_BUCKET=metrics, INFLUX_TOKEN); see metrics/README.md. Outbound only, so bridge networking.
+services:
+  media-metrics:
+    build: ./metrics
+    container_name: media-metrics
+    restart: unless-stopped
+    network_mode: bridge
+    env_file:
+      - ./.env
+      - ${METRICS_INFLUX_ENV:-/mnt/user/appdata/media-metrics/influx.env}
+    environment:
+      METRICS_STATE_DIR: /state
+      METRICS_DOWNLOADS_DIR: /data/Downloads
+      METRICS_DRKIT_DIR: /drkit
+      METRICS_TIERING_DB: /tiering/tiering.db
+    volumes:
+      - ${METRICS_STATE_HOST:-/mnt/user/appdata/media-metrics/state}:/state
+      - ${METRICS_DOWNLOADS_HOST:-/mnt/user/data/Downloads}:/data/Downloads:ro
+      - ${METRICS_DRKIT_HOST:-/mnt/user/appdata/homelab-runner/dr-kit}:/drkit:ro
+      - ${METRICS_TIERING_HOST:-/mnt/cache/appdata/tiering}:/tiering:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

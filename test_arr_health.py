@@ -508,3 +508,132 @@ def test_tick_persists_state_and_runs_broken_pass_on_its_own_interval():
     assert st['broken'][EP_PATH]['state'] == 'confirmed' and io.deletes == []
     assert aw._arr_health_load()['broken'][EP_PATH]['outcome'] == 'dry run'
     assert 'Broken library files: 1' in aw._digest_arr_health_html()
+
+
+class OffloadedIO(FakeIO):
+    """Every library file is an offloaded symlink into tierfs (the probe fails when tierfs is unhealthy)."""
+
+    def is_offloaded(self, path):
+        return True
+
+
+def test_offloaded_broken_file_is_never_deleted_in_apply_mode():
+    io, st = OffloadedIO(), {}
+    io.logs['Sonarr'], io.logs['Radarr'] = [err(EP_PATH)], [err(MOVIE_PATH)]
+    _pass(io, st, T0, apply=True)
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    _pass(io, st, T0 + 9 * 3600, apply=True)
+    assert io.deletes == []
+    assert not [p for p in io.posts if p[2]['name'] in ('EpisodeSearch', 'MoviesSearch')]
+    assert st['broken'][EP_PATH]['outcome'] == 'offloaded: left to tiering'
+    assert st['broken'][MOVIE_PATH]['outcome'] == 'offloaded: left to tiering'
+
+
+def test_is_offloaded_that_raises_fails_closed():
+    class Boom(FakeIO):
+        def is_offloaded(self, path):
+            raise OSError('io error')
+    io, st = Boom(services=['Sonarr']), {}
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    _pass(io, st, T0, apply=True)
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    assert io.deletes == []
+
+
+def test_regular_file_is_still_replaced_when_io_says_not_offloaded():
+    class Regular(FakeIO):
+        def is_offloaded(self, path):
+            return False
+    io, st = Regular(services=['Sonarr']), {}
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    _pass(io, st, T0, apply=True)
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    assert io.deletes == [('Sonarr', '/api/v3/episodefile/50')]
+
+
+class SwitchIO(FakeIO):
+    """Offloaded until `off` is cleared (a promote or restore turns the symlink into a real file)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.off = True
+
+    def is_offloaded(self, path):
+        return self.off
+
+
+def _searches(io):
+    return [p for p in io.posts if p[2]['name'] in ('EpisodeSearch', 'MoviesSearch')]
+
+
+def test_offloaded_then_restored_broken_file_is_rescanned_then_confirmed_before_any_replace():
+    io, st = SwitchIO(services=['Sonarr']), {}
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    _pass(io, st, T0, apply=True)
+    assert st['broken'][EP_PATH]['state'] == 'offloaded' and io.posts == []
+    io.off = False
+    _pass(io, st, T0 + 3600, apply=True)
+    assert st['broken'][EP_PATH]['state'] == 'rescanned' and 'since' in st['broken'][EP_PATH]
+    assert io.posts == [('Sonarr', '/api/v3/command', {'name': 'RescanSeries', 'seriesId': 5})]
+    assert io.deletes == []
+    _pass(io, st, T0 + 9 * 3600, apply=True)
+    assert io.deletes == [('Sonarr', '/api/v3/episodefile/50')]
+
+
+def test_rescanned_then_offloaded_then_restored_gets_a_fresh_rescan_not_a_delete():
+    io, st = SwitchIO(services=['Sonarr']), {}
+    io.off = False
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    _pass(io, st, T0, apply=True)
+    assert st['broken'][EP_PATH]['state'] == 'rescanned'
+    io.off = True
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    assert st['broken'][EP_PATH]['state'] == 'offloaded'
+    io.off = False
+    n = len(io.posts)
+    _pass(io, st, T0 + 9 * 3600, apply=True)
+    assert io.deletes == [] and not _searches(io)
+    assert len(io.posts) == n + 1 and st['broken'][EP_PATH]['state'] == 'rescanned'
+    assert st['broken'][EP_PATH]['since'] == T0 + 9 * 3600
+
+
+def test_offloaded_entry_is_dropped_when_its_error_leaves_the_log():
+    io, st = SwitchIO(services=['Sonarr']), {}
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    _pass(io, st, T0)
+    assert EP_PATH in st['broken']
+    io.logs['Sonarr'] = []
+    _pass(io, st, T0 + 3600)
+    assert st['broken'] == {}
+
+
+def test_unknown_offload_state_never_deletes_even_for_hours():
+    class Unknown(FakeIO):
+        def is_offloaded(self, path):
+            return None
+    io, st = Unknown(services=['Sonarr']), {}
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    for dt in (0, 2 * 3600, 9 * 3600, 30 * 3600):
+        _pass(io, st, T0 + dt, apply=True)
+    assert io.deletes == [] and io.posts == []
+
+
+def test_real_io_is_offloaded_checks_the_link_itself():
+    tmp = tempfile.mkdtemp()
+    aw = _load_webhook(tmp)
+    root = os.path.join(tmp, 'data')
+    os.makedirs(os.path.join(root, 'Media'))
+    aw.RELINK_DATA_ROOT = root
+    io = aw.ArrHealthIO.__new__(aw.ArrHealthIO)
+    os.symlink(os.path.join(tmp, 'nowhere'), os.path.join(root, 'Media', 'dead.mkv'))
+    target = os.path.join(tmp, 'live.bin')
+    open(target, 'w').close()
+    os.symlink(target, os.path.join(root, 'Media', 'live.mkv'))
+    open(os.path.join(root, 'Media', 'reg.mkv'), 'w').close()
+    assert io.is_offloaded('/data/Media/dead.mkv') is True
+    assert io.is_offloaded('/data/Media/live.mkv') is True
+    assert io.is_offloaded('/data/Media/reg.mkv') is False
+    assert io.is_offloaded('/data/Media/missing.mkv') is False
+    assert io.is_offloaded('/mnt/other/x.mkv') is None
+    aw.RELINK_DATA_ROOT = os.path.join(tmp, 'not-mounted')
+    assert io.is_offloaded('/data/Media/reg.mkv') is None

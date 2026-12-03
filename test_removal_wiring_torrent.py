@@ -53,7 +53,7 @@ def setup(status=None, fail_remove=False):
     if os.path.exists(os.environ['REMOVAL_LOG']):
         os.remove(os.environ['REMOVAL_LOG'])
     del RPC[:]
-    STATE['status'] = status or {}
+    STATE['status'] = dict({'time_since_upload': 30 * 86400, 'label': 'radarr'}, **(status or {}))
     STATE['fail_remove'] = fail_remove
 
 
@@ -87,7 +87,7 @@ def test_seed_floor_deferral_removes_and_logs_nothing():
 
 def test_name_comes_from_caller_supplied_info():
     setup()
-    info = {'name': 'Some.Movie.2020.1080p', 'save_path': DOWNLOADS, 'seeding_time': OLD_ENOUGH}
+    info = {'name': 'Some.Movie.2020.1080p', 'save_path': DOWNLOADS, 'seeding_time': OLD_ENOUGH, 'label': 'radarr'}
     cleanup_probe('HASH3', info=info)
     assert len(calls()) == 1, calls()
     assert calls()[0]['name'] == 'Some.Movie.2020.1080p', calls()[0]

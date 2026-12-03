@@ -404,7 +404,7 @@ class _DelugeSession:
 
 
 UPLOADED_PARTIAL = {'name': 'Example Movie (2020)', 'seeding_time': 0, 'total_uploaded': 5_000_000,
-                    'is_finished': False, 'progress': 50.0, 'save_path': '/downloads/x', 'tracker_status': 'ok'}
+                    'is_finished': False, 'progress': 50.0, 'save_path': '/downloads/x', 'tracker_status': 'ok', 'label': 'radarr'}
 
 
 def test_seed_floor_opt_in_lets_a_never_finished_uploaded_partial_go(monkeypatch):
