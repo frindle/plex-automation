@@ -18,8 +18,29 @@ and works through that mount. So the mount comes up first and goes down last:
      the restart would fail for good. So before it starts tierfs and whenever it exits, the supervisor detaches any
      FUSE mount still at TIERFS_MOUNT; the detach reaches the host the same way the mount did.
   4. On SIGTERM or SIGINT (docker stop): stop the runner first (SIGTERM, SIGKILL after SUPERVISE_RUNNER_STOP_S,
-     default 60), then tierfs, which unmounts (SUPERVISE_TIERFS_STOP_S, default 20). The compose file's
-     stop_grace_period covers both.
+     default 600), then tierfs, which unmounts (SUPERVISE_TIERFS_STOP_S, default 20). The compose file's
+     stop_grace_period covers both, so `docker stop` can take about 11 minutes. (Unraid's array stop and shutdown
+     use their own Docker stop time-out, which can cut this short: see the README.)
+     What the runner does on SIGTERM is runner.py's part. Today it sets its stop event and joins its threads: it
+     starts no new file, but the file in hand runs to its end, because neither the promote chunk loop nor a
+     demote, the weekly check or a restore looks at the stop event. So a demote, a swap or a short promote
+     finishes within the 600 s, and a long promote is still killed mid-fetch. A kill costs time, not data: each
+     promote chunk is fdatasync'd before the fill file lists it, so the next start resumes the fill, and every
+     offload, promote and restore step resumes after a crash (ops.py's crash points, tested in test_ops*.py). A
+     stop check in those loops belongs to runner.py and ops.py; once it is there this default can come down.
+     The wait never blocks the loop: tierfs is watched all the time. If it dies meanwhile, its dead mount is
+     detached at once and the runner gets only SUPERVISE_RUNNER_DEAD_STOP_S (default 20) more. That is a
+     deliberate trade: every offloaded library file dangles until Docker restarts the container with a new
+     tierfs, so a quick restart is worth more than letting a promote's last steps (its sha256 check, its swap)
+     finish; those resume on the next start, as above.
+     A runner that keeps dying (SUPERVISE_CRASH_LOOP_N runs in a row, default 3, each ended within
+     SUPERVISE_RESET_S of its start) writes a runner_crash_loop line to the alerts file, once per loop; a run of
+     SUPERVISE_RESET_S or more, or a pause, re-arms it. The alerts file is SUPERVISE_ALERTS, else TIERING_ALERTS,
+     else alerts.jsonl next to TIERING_DB (the runner's own default), else next to the pause file.
+     tierfs is never restarted for it, and files that still have their local head and tail keep playing.
+     A player reading an offloaded middle waits for the runner's promote (tierfs TIERFS_WAIT_S, 900 s, then EIO), so
+     those reads fail while the runner is down: the alert says so. Serving them without a live runner needs a
+     tierfs change and is not done here.
   5. Pausing offloading without touching the mount: while the pause file exists (SUPERVISE_PAUSE_FILE, default
      /state/runner.paused, so `${TIERING_STATE_DIR}/runner.paused` on the host), the runner is stopped and not
      started again. Delete the file and it starts within a second.
@@ -80,12 +101,18 @@ class Settings:
         self.backoff_min = float(lo)
         self.backoff_max = max(self.backoff_min, float(hi or lo))
         self.reset_s = _num(env, "SUPERVISE_RESET_S", 600)
-        self.runner_stop_s = _num(env, "SUPERVISE_RUNNER_STOP_S", 60)
+        self.runner_stop_s = _num(env, "SUPERVISE_RUNNER_STOP_S", 600)
         self.tierfs_stop_s = _num(env, "SUPERVISE_TIERFS_STOP_S", 20)
+        self.runner_dead_stop_s = _num(env, "SUPERVISE_RUNNER_DEAD_STOP_S", 20)
         self.pause_file = env.get("SUPERVISE_PAUSE_FILE") or "/state/runner.paused"
         self.mount = env.get("TIERFS_MOUNT") or None
         self.guard_retry_s = _num(env, "SUPERVISE_GUARD_RETRY_S", 10)
         self.env = env
+        self.crash_loop_n = max(1, int(_num(env, "SUPERVISE_CRASH_LOOP_N", 3)))
+        # The same file the runner writes: TIERING_ALERTS, else alerts.jsonl next to TIERING_DB.
+        base = env.get("TIERING_DB") or self.pause_file
+        self.alerts = (env.get("SUPERVISE_ALERTS") or env.get("TIERING_ALERTS")
+                       or os.path.join(os.path.dirname(os.path.abspath(base)), "alerts.jsonl"))
 
     def paused(self) -> bool:
         return os.path.exists(self.pause_file)
@@ -151,6 +178,17 @@ def stop(name: str, proc, timeout: float) -> None:
         proc.wait()
 
 
+def write_alert(path: str, kind: str, **detail) -> None:
+    """Append one line to the runner's alerts file (same shape as the runner's own alerts)."""
+    rec = {"ts": time.time(), "kind": kind, "id": "supervise", **detail}
+    log(f"ALERT {kind} {json.dumps(detail, sort_keys=True)}")
+    try:
+        with open(path, "a") as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    except OSError as e:
+        log(f"cannot write the alerts file: {type(e).__name__}")
+
+
 def _exit_code(rc) -> int:
     return rc if isinstance(rc, int) and rc > 0 else 1
 
@@ -170,7 +208,7 @@ def hold_arrs(env) -> bool:
 
 class Supervisor:
     def __init__(self, settings: Settings, popen=subprocess.Popen, clock=time.monotonic, sleep=time.sleep,
-                 check=healthy, detach=detach, guard=hold_arrs):
+                 check=healthy, detach=detach, guard=hold_arrs, alert=None):
         self.s = settings
         self.popen = popen
         self.clock = clock
@@ -179,6 +217,7 @@ class Supervisor:
         self.detach = detach
         self.guard = guard
         self.guard_done, self.guard_next = False, 0.0
+        self.alert = alert or (lambda kind, **d: write_alert(self.s.alerts, kind, **d))
         self.signal = None
         self.runner_starts = 0
 
@@ -215,6 +254,35 @@ class Supervisor:
             self.sleep(0.5)
         return None
 
+    def _stop_runner(self, runner, tierfs, timeout):
+        """Stop the runner without blocking the loop: SIGTERM, then poll it and tierfs until it exits or
+        `timeout` passes (then SIGKILL). None when tierfs stayed up; else tierfs's exit code, when it died
+        meanwhile: its dead mount is detached at once and the runner gets only runner_dead_stop_s more."""
+        s = self.s
+        if runner is None or runner.poll() is not None:
+            return None
+        log("stopping runner")
+        runner.terminate()
+        deadline = self.clock() + timeout
+        trc = None
+        while runner.poll() is None:
+            if trc is None:
+                trc = tierfs.poll()
+                if trc is not None:
+                    log(f"tierfs exited ({trc}) while the runner was stopping: detaching its mount now")
+                    self.detach(s.mount)
+                    deadline = min(deadline, self.clock() + s.runner_dead_stop_s)
+            if self.clock() >= deadline:
+                log(f"runner did not stop within {timeout:.0f}s: killing it")
+                runner.kill()
+                try:
+                    runner.wait(10)
+                except subprocess.TimeoutExpired:
+                    pass
+                break
+            self.sleep(TICK)
+        return None if trc is None else _exit_code(trc)
+
     def run(self) -> int:
         self.detach(self.s.mount)
         try:
@@ -234,25 +302,33 @@ class Supervisor:
         runner = None
         started = next_start = self.clock()
         backoff = s.backoff_min
+        quick_deaths = 0
+        alerted = False
         was_paused = False
         while True:
             if self.signal:
                 log(f"signal {self.signal}: stopping the runner, then tierfs")
-                stop("runner", runner, s.runner_stop_s)
+                rc = self._stop_runner(runner, tierfs, s.runner_stop_s)
+                if rc is not None:
+                    return rc
                 stop("tierfs", tierfs, s.tierfs_stop_s)
                 return 0
             rc = tierfs.poll()
             if rc is not None:
-                log(f"tierfs exited ({rc}): stopping the runner so Docker restarts the container")
-                stop("runner", runner, s.runner_stop_s)
+                log(f"tierfs exited ({rc}): detaching its mount, then stopping the runner so Docker restarts")
+                self.detach(s.mount)  # first: every L symlink dangles until this
+                self._stop_runner(runner, tierfs, s.runner_dead_stop_s)
                 return _exit_code(rc)
             now = self.clock()
             if s.paused():
                 if not was_paused:
                     log(f"{s.pause_file} exists: the runner is paused (tierfs stays up); delete it to resume")
                     was_paused = True
-                stop("runner", runner, s.runner_stop_s)
+                rc = self._stop_runner(runner, tierfs, s.runner_stop_s)
+                if rc is not None:
+                    return rc
                 runner, next_start, backoff = None, now, s.backoff_min
+                quick_deaths, alerted = 0, False
             elif was_paused:
                 log("pause file gone: resuming the runner")
                 was_paused = False
@@ -268,6 +344,14 @@ class Supervisor:
                     ran = now - started
                     if ran >= s.reset_s:
                         backoff = s.backoff_min
+                        quick_deaths, alerted = 0, False
+                    else:
+                        quick_deaths += 1
+                    if quick_deaths >= s.crash_loop_n and not alerted:
+                        alerted = True
+                        self.alert("runner_crash_loop", exits=quick_deaths, last_rc=rc,
+                                   note="tierfs stays up; files with a local head and tail play, but reads of an "
+                                        "offloaded middle wait for a promote and fail after TIERFS_WAIT_S")
                     log(f"runner exited ({rc}) after {ran:.0f}s; starting it again in {backoff:.0f}s "
                         "(tierfs stays up)")
                     runner, next_start = None, now + backoff
