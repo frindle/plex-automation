@@ -297,7 +297,7 @@ class Reporter:
     The file is shared by components and processes: every write holds a file lock and merges what is on disk."""
 
     def __init__(self, repo: str, component: str, url: str, token: str, *, opener=None,
-                 today=lambda: dt.date.today().isoformat(), timeout: float = 5.0, mode: str = "on",
+                 today=lambda: dt.date.today().isoformat(), timeout: float = 5.0, mode: str = "dry",
                  state_path: str | None = None, retries: int = 2, sleep=time.sleep, now=time.time):
         self.repo, self.component = repo, component
         self.url, self.token = url.rstrip("/") + ROUTE, token

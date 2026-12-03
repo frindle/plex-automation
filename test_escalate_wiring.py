@@ -1,4 +1,4 @@
-"""Producers and the alert route at the repo root: arr_health reports mediainfo parse failures, the purge guard
+"""Producers and the alert route at the repo root: arr_health reports a mediainfo message format it can no longer parse, the purge guard
 reports a refused batch, arr-webhook takes the tiering runner's alerts at /tiering/alert (so they reach /digest
 with no new secret), and the image carries the reporter."""
 import json
@@ -33,12 +33,19 @@ def rec(monkeypatch):
     return r
 
 
-def test_a_new_broken_file_is_a_mediainfo_parse_report_once(rec):
+def test_broken_files_are_not_a_code_fault_and_are_never_reported(rec):
     io, st = FakeIO(), {}
     io.logs['Sonarr'], io.logs['Radarr'] = [err(EP_PATH)], [err(MOVIE_PATH)]
     ah.broken_files_pass(io, st, 2_000_000_000.0, apply=False)
-    ah.broken_files_pass(io, st, 2_000_000_000.0 + 7200, apply=False)  # known paths are not counted again
-    assert rec.notes == [('parse', 'mediainfo-unparsed', 'mediainfo_error_paths')] * 2
+    ah.broken_files_pass(io, st, 2_000_000_000.0 + 7200, apply=False)
+    assert EP_PATH in st['broken'] and rec.notes == []
+
+
+def test_an_arr_message_format_the_regex_no_longer_matches_is_a_parse_report(rec):
+    io, st = FakeIO(), {}
+    io.logs['Sonarr'] = [{'message': 'Unable to parse media info (new format) for item 7', 'time': '2026-12-01T00:00:00Z'}]
+    ah.broken_files_pass(io, st, 2_000_000_000.0, apply=False)
+    assert rec.notes == [('parse', 'mediainfo-format-drift', 'mediainfo_error_paths')]
 
 
 def test_a_reporter_that_raises_never_breaks_the_pass(monkeypatch):
@@ -68,7 +75,7 @@ def test_purge_guard_report_reaches_a_real_reporter_as_needs_a_person(monkeypatc
 
         def __exit__(s, *a):
             return False
-    rep = escalate.Reporter('o/r', 'purge-guard', 'http://q.example.test', 't' * 32,
+    rep = escalate.Reporter('o/r', 'purge-guard', 'http://q.example.test', 't' * 32, mode='on',
                             opener=lambda req, timeout=None: (sent.append(json.loads(req.data)), R())[1])
     monkeypatch.setattr(escalate, 'shared', lambda c: rep)
     aw.purge_queued_superseded([{'hash': 'h%d' % i} for i in range(aw.PURGE_QUEUED_MAX_BATCH + 1)])

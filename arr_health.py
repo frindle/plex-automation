@@ -355,13 +355,17 @@ def broken_files_pass(io, state, now, apply=False):
             io.log(f'[arr-health] {who} log read failed ({type(e).__name__}); its files wait for the next pass')
             seen_paths.update(p for p, b in broken.items() if b.get('who') == who)
             continue
+        # A broken file (moov atom not found, ...) is the media's fault, not this code's: only a message that
+        # says it could not parse media info but no longer matches _MEDIAINFO_RE is a parse fault of ours.
+        if any('unable to parse media info' in ((r or {}).get('message') or '').lower()
+               and not _MEDIAINFO_RE.search((r or {}).get('message') or '') for r in recs or []):
+            _escalate('mediainfo', 'parse', 'mediainfo-format-drift', b'mediainfo error', 'mediainfo_error_paths')
         for path, err_time in mediainfo_error_paths(recs).items():
             seen_paths.add(path)
             if path not in broken and fine.get(path) == err_time:
                 continue   # already found readable after this error; no new error since
             if path not in broken:
                 broken[path] = {'who': who, 'first_error': err_time, 'state': 'new'}
-                _escalate('mediainfo', 'parse', 'mediainfo-unparsed', b'mediainfo error', 'mediainfo_error_paths')
             broken[path]['last_error'] = err_time
     state['fine'] = fine = {p: t for p, t in fine.items() if p in seen_paths}
     # Entries no longer in either log and never confirmed are dropped; confirmed ones are kept until fixed.

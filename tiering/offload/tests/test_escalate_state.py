@@ -46,18 +46,32 @@ def test_first_day_never_goes_back_more_than_59_days(tmp_path):
     assert sent[0]["first_day"] == "2026-10-04" and sent[0]["last_day"] == "2026-12-02"
 
 
-def test_a_400_is_not_posted_again_on_every_later_note():
-    r, sent = make(script=[400] * 20)  # the component is not registered yet: the expected answer today
-    for _ in range(8):
+def _notes_a_day_apart(status, n):
+    clock = [0.0]
+    r, sent = make(script=[status] * 20, now=lambda: clock[0])
+    for _ in range(n):
         r.note("auth", "auth-refused", b"x")
-    assert [b["count"] for b in sent] == [1, 3]  # only the count steps; no pending re-send
+        clock[0] += 25 * 3600  # past BACKOFF_MAX_S: a pending row would be re-sent on the next note
+    return sent
+
+
+def test_a_400_is_not_posted_again_on_every_later_note():
+    # the component is not registered yet: the expected answer today
+    assert [b["count"] for b in _notes_a_day_apart(400, 8)] == [1, 3]  # only the count steps; no pending re-send
 
 
 def test_a_401_is_not_pending_either():
-    r, sent = make(script=[401] * 20)
-    for _ in range(4):
-        r.note("auth", "auth-refused", b"x")
-    assert [b["count"] for b in sent] == [1, 3]
+    assert [b["count"] for b in _notes_a_day_apart(401, 4)] == [1, 3]
+
+
+def test_a_digit_never_leaves_the_host():
+    import re
+    assert escalate.sanitize("status 401 at 2026 port 8989 build 7") == "status 000 at 0000 port 0000 build 0"
+    r, sent = make("arr-api")
+    for _ in range(3):
+        r.note_status(401)
+    assert sent and "status 000" in sent[0]["fields"]["answer"]
+    assert not re.search(r"[1-9]", json.dumps(sent[0]["fields"]))
 
 
 def test_network_error_and_5xx_are_pending_with_a_backoff_that_doubles():
@@ -152,9 +166,10 @@ def test_the_post_runs_outside_the_lock_so_other_threads_keep_going():
     t2 = threading.Thread(target=lambda: done.append(r.note("auth", "other", b"y")))
     t2.start()
     t2.join(2)
+    finished = bool(done) and not t2.is_alive()  # checked while the first POST is still blocked
     release.set()
     t.join(5)
-    assert done and not t2.is_alive()  # it was not stuck behind the first POST
+    assert finished  # it was not stuck behind the first POST
 
 
 def test_a_json_map_keyed_by_a_title_leaks_no_key():

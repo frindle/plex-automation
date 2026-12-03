@@ -29,7 +29,7 @@ def test_a_repeated_parse_failure_is_reported_once_it_reaches_three():
 
         def __exit__(self, *a):
             return False
-    rep = escalate.Reporter("o/r", "mediainfo", "http://q.example.test", "t" * 32,
+    rep = escalate.Reporter("o/r", "mediainfo", "http://q.example.test", "t" * 32, mode="on",
                             opener=lambda req, timeout=None: (sent.append(json.loads(req.data)), Res())[1])
     got = [rep.note("parse", "mediainfo-unparsed", b'{"message": "bad /mnt/x/Title (2020).mkv"}') for _ in range(3)]
     assert got == [False, False, True]

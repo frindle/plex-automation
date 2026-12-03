@@ -5,7 +5,7 @@ nothing reads that file, and the Pushover path in ``arr-webhook.py`` has no cred
 production.  This module is the one documented delivery path, and it works in production
 without a new secret: every alert is POSTed as JSON to the arr-webhook that the runner
 already requires (``TIERING_API``), at ``/tiering/alert``.  arr-webhook writes it to its
-activity log, so it shows in ``/digest`` (the page Penn reviews), and pushes it through
+activity log, so it shows in ``/digest`` (the page the operator reviews), and pushes it through
 Pushover when ``PUSHOVER_TOKEN`` and ``PUSHOVER_USER`` are ever set there.  That is a page to
 look at, not a push, until one of those is provisioned.
 
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import urllib.request
@@ -54,6 +55,12 @@ def _clip(v):
     return s[:MAX_VALUE] if isinstance(s, str) else s
 
 
+def _type_only(reason) -> str:
+    """'FileNotFoundError: [Errno 2] ... /mnt/x' -> 'FileNotFoundError'; free text with no type prefix -> 'error'."""
+    head = str(reason).split(":", 1)[0].strip()
+    return head if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*(Error|Exception|Exit|Timeout|Warning)", head) else "error"
+
+
 class Sender:
     def __init__(self, url: str, token: str = "", *, opener=None, timeout: float = TIMEOUT_S,
                  background: bool = True, include_paths: bool = True):
@@ -65,6 +72,8 @@ class Sender:
     def body(self, kind: str, id, detail: dict) -> dict:
         d = {str(k): _clip(v) for k, v in (detail or {}).items()
              if self.include_paths or str(k) not in PATH_KEYS}
+        if not self.include_paths and "reason" in d:  # an OSError's text carries the library path and title
+            d["reason"] = _type_only(d["reason"])
         why = d.get("reason")
         return {"title": "plex tiering: " + kind, "message": "%s id=%s%s" % (
             kind, id, " (%s)" % why if why else ""), "kind": kind, "id": str(id), "detail": d}
