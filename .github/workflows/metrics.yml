@@ -1,0 +1,27 @@
+name: Metrics
+
+on:
+  push:
+    branches: [main]
+    paths: ["metrics/**", "docker-compose.metrics.yml", ".github/workflows/metrics.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["metrics/**", "docker-compose.metrics.yml", ".github/workflows/metrics.yml"]
+
+jobs:
+  metrics:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pytest ruff
+      - run: ruff check metrics
+      - run: cd metrics && python -m pytest -q
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: metrics
+          push: false
+          tags: media-metrics:ci
