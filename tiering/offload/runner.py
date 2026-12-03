@@ -1231,12 +1231,19 @@ class Runner:
         An access time cannot tell a player from a backup, hash, scrub or integrity tool that
         reads every file each night; counting those would restart every idle clock nightly
         and nothing would ever be offloaded. TIERING_ATIME_COUNTS decides: `plex` (default)
-        counts such a read only when Plex could not be asked (`plex_ok` False: keep the file
-        local); when Plex answered for every account its history, in-progress and sessions
-        are the record of a play and a read that only atime shows is not one. `always` keeps
-        the old rule, for a library that is also played outside Plex."""
-        counts = (os.environ.get("TIERING_ATIME_COUNTS") or "plex").strip().lower() == "always" \
-            or not plex_ok
+        never counts such a read: Plex's history, in-progress and sessions are the record of a
+        play. When Plex could not be asked (`plex_ok` False) the read is also not noted, so
+        the next pass with an answer judges it; the file stays local meanwhile. `always` keeps
+        the old rule, for a library that is also played outside Plex. Any other value logs an
+        error and acts as `always`."""
+        raw = (os.environ.get("TIERING_ATIME_COUNTS") or "plex").strip().lower()
+        if raw not in ("plex", "always"):
+            if getattr(self, "_atime_mode_bad", None) != raw:
+                self._atime_mode_bad = raw
+                log.error("TIERING_ATIME_COUNTS must be plex or always; using always (files stay local)")
+            raw = "always"
+        always = raw == "always"
+        skipped = 0
         # Between checks only a file we have not seen yet is looked at, to note its time:
         # a file that appears just after a check must not wait a whole interval for it.
         limited = self.atime_last is not None and now - self.atime_last < ATIME_EVERY
@@ -1266,13 +1273,22 @@ class Runner:
                 rk = id_to_rk.get(id) or r.get("rating_key")
                 landed = max(ls.st_mtime, float((added or {}).get(str(rk)) or 0))
                 if base is not None and at > base + ATIME_SLACK and at > landed + IMPORT_GRACE:
-                    if rk is not None and counts:
+                    if not always and not plex_ok:
+                        # Plex gave no answer this pass: neither count the read nor note it
+                        # (the base stays), so the next pass with an answer judges it. The
+                        # file stays local meanwhile (demotes are refused on an incomplete pass).
+                        continue
+                    if rk is not None and always:
                         out[str(rk)] = max(out.get(str(rk), 0.0), min(at, now))
+                    else:
+                        skipped += 1
                 new[id] = self._arm_atime(found[0], ls)
             self._atimes_update(db, [k for k in seen if k not in ids],
                                 {k: v for k, v in new.items() if seen.get(k) != v})
         for rk, ts in out.items():
             log.info("a read of a whole file (rk=%s) restarts its idle clock", rk)
+        if skipped:
+            log.info("%d whole-file reads not counted: Plex shows no play for them", skipped)
         return out
 
     def _arm_atime(self, path, ls) -> float:

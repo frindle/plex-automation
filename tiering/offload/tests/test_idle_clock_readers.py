@@ -82,8 +82,9 @@ def test_a_read_by_a_tool_that_is_no_player_is_not_a_play(tmp_path, monkeypatch,
     assert "1" not in w.state.plays_seen
 
 
-def test_plex_cannot_be_asked_so_the_read_counts(tmp_path, monkeypatch, real_atime):
-    """Fail safe: with no answer from Plex a read keeps the file local."""
+def test_plex_cannot_be_asked_the_read_is_judged_on_the_next_answer(tmp_path, monkeypatch, real_atime):
+    """One failed Plex read must not turn a backup read into a stored play: the file stays
+    local this pass, and the next pass with an answer judges the read."""
     w = World(tmp_path, monkeypatch, clock_t=EVE)
     path = _file(w)
     _first_look(w, path)
@@ -92,7 +93,26 @@ def test_plex_cannot_be_asked_so_the_read_counts(tmp_path, monkeypatch, real_ati
     w.clock.t = NIGHT
     w.run()
     assert w.ops("demote") == []
+    assert "1" not in w.state.plays_seen
+    w.fail.discard("play_history")
+    w.clock.t = NIGHT + 1 * DAY
+    w.run()
+    assert w.ops("demote") == ["m"]
+    assert "1" not in w.state.plays_seen
+
+
+def test_a_misspelt_switch_keeps_files_local_and_logs_once(tmp_path, monkeypatch, real_atime, caplog):
+    monkeypatch.setenv("TIERING_ATIME_COUNTS", "alwyas")
+    w = World(tmp_path, monkeypatch, clock_t=EVE)
+    path = _file(w)
+    _first_look(w, path)
+    _py_read(path)
+    w.clock.t = NIGHT
+    with caplog.at_level("ERROR"):
+        w.run()
+    assert w.ops("demote") == []
     assert "1" in w.state.plays_seen
+    assert sum("TIERING_ATIME_COUNTS" in r.getMessage() for r in caplog.records) == 1
 
 
 def test_with_always_a_read_from_outside_plex_protects_the_file(tmp_path, monkeypatch, real_atime):
