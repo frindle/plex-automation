@@ -141,6 +141,9 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) error {
 	if h.stubReplaced() {
 		// A concurrent read (kernel readahead) may switch first: whoever switched, the
 		// hole check is on the file this handle reads now.
+		if testHookStubReplaced != nil {
+			testHookStubReplaced(h)
+		}
 		h.reopenStub()
 		if h.holeIn(off, int64(len(p))) {
 			h.srv.m.WaitFailed.Add(1)
@@ -150,6 +153,10 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) error {
 	_, err := h.stubFile().ReadAt(p, off)
 	return err
 }
+
+// testHookStubReplaced runs between finding a replaced stub and reopening it (tests only):
+// where a concurrent read may switch the handle first.
+var testHookStubReplaced func(*handle)
 
 // stubReplaced reports whether the stub path names another file than the one this handle
 // reads. A missing path is not a replacement: the promote's last step unlinks the stub once

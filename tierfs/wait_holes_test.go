@@ -131,18 +131,14 @@ func TestFillViewReplacedFileStartsAgain(t *testing.T) {
 // head and tail written and the middle a hole.
 func replaceStub(t *testing.T, w *wEnv) {
 	t.Helper()
-	old, err := os.ReadFile(w.m.StubPath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	tmp := w.m.StubPath + ".new"
 	nf, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
 	nf.Truncate(w.m.Size)
-	nf.WriteAt(old[:w.m.HeadLen], 0)
-	nf.WriteAt(old[w.m.Size-w.m.TailLen:], w.m.Size-w.m.TailLen)
+	nf.WriteAt(w.data[:w.m.HeadLen], 0)
+	nf.WriteAt(w.data[w.m.Size-w.m.TailLen:], w.m.Size-w.m.TailLen)
 	nf.Close()
 	if err := os.Rename(tmp, w.m.StubPath); err != nil {
 		t.Fatal(err)
@@ -163,12 +159,33 @@ func TestWaitReplacedStubIsFollowedNotZeros(t *testing.T) {
 	}
 }
 
+// Another read of the same handle (kernel readahead) switches it to the new stub between this
+// read finding the stub replaced and reopening it: this read must still get the data, from
+// the file the handle holds now, not EIO because the switch was not its own.
+func TestWaitReplacedStubSwitchedByAnotherReadStillReads(t *testing.T) {
+	w := wSetup(t)
+	h := w.open(t)
+	off := w.m.HeadLen + 5*w.m.ChunkSize
+	replaceStub(t, w)
+	w.promoteChunk(t, off)
+	testHookStubReplaced = func(h *handle) {
+		if !h.reopenStub() {
+			t.Error("the other read did not switch")
+		}
+	}
+	t.Cleanup(func() { testHookStubReplaced = nil })
+	b, errno := w.readAs(ctxPid(playerPid), h, off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("read after another read switched the stub: errno=%v", errno)
+	}
+}
+
 // Concurrent player reads (kernel readahead) of a listed chunk after a stub replacement: one
 // of them switches the handle to the new file, and the others must read that file, not fail
 // with EIO because the switch was not theirs.
 func TestWaitReplacedStubConcurrentReadsAllGetTheData(t *testing.T) {
 	w := wSetup(t)
-	const readers, rounds = 8, 40
+	const readers, rounds = 16, 25
 	off := w.m.HeadLen + 5*w.m.ChunkSize
 	var fails atomic.Int64
 	for r := 0; r < rounds; r++ {
