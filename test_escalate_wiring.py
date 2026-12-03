@@ -98,6 +98,17 @@ def test_alert_route_writes_the_activity_log_and_pushes(monkeypatch, tmp_path):
     assert c.post('/tiering/alert', data='junk').status_code == 400
 
 
+def test_alert_route_push_carries_the_error_type_not_the_text(monkeypatch, tmp_path):
+    log = tmp_path / 'a.jsonl'
+    monkeypatch.setattr(aw, 'ACTIVITY_LOG', str(log))
+    pushed = []
+    monkeypatch.setattr(aw, 'send_pushover', lambda title, msg, url=None: pushed.append((title, msg)))
+    reason = "FileNotFoundError: [Errno 2] No such file: '/data/Media/Movies/Some Title (2001)/x.mkv'"
+    aw.app.test_client().post('/tiering/alert', json={'kind': 'promote_failed', 'id': 'abc', 'detail': {'reason': reason}})
+    assert pushed[0][1] == 'promote_failed id=abc (FileNotFoundError)'
+    assert 'Some Title' in log.read_text()  # the activity log keeps the full text
+
+
 def test_alert_route_entry_is_in_the_digest(monkeypatch, tmp_path):
     monkeypatch.setattr(aw, 'ACTIVITY_LOG', str(tmp_path / 'a.jsonl'))
     monkeypatch.setattr(aw, 'DIGEST_STATE', str(tmp_path / 'd.json'))

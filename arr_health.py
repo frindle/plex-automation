@@ -222,9 +222,36 @@ def _escalate(component, error_class, signal, raw, fn):
             from tiering.offload import escalate as mod
         rep = mod.shared(component)
         if rep is not None:
+            if isinstance(raw, str):  # a text shape, already free of titles and paths
+                raw = mod._Label(raw)
             rep.note(error_class, signal, raw, fn=fn)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _drift_shape(message):
+    """The message with its path left out: only the fixed words and the file extension stay."""
+    m = re.search(r'(\.[A-Za-z0-9]{1,5})(?=:|\s*$)', message or '')
+    return 'unable to parse media info from file x' + (' ' + m.group(1).lower() if m else '')
+
+
+def _note_mediainfo_drift(recs, state):
+    """A 'could not parse media info' record that _MEDIAINFO_RE misses is a parse fault of ours (a broken
+    file is the media's fault and matches). Each record is noted once: only those newer than the last one
+    noted (kept in state), so re-reading the same log page on every pass does not re-count it."""
+    seen = state.get('drift_seen') or ''
+    newest = seen
+    for r in recs or []:
+        msg = (r or {}).get('message') or ''
+        t = (r or {}).get('time') or ''
+        if 'unable to parse media info' not in msg.lower() or _MEDIAINFO_RE.search(msg):
+            continue
+        if t <= seen:
+            continue
+        newest = max(newest, t)
+        _escalate('mediainfo', 'parse', 'mediainfo-format-drift', _drift_shape(msg), 'mediainfo_error_paths')
+    if newest != seen:
+        state['drift_seen'] = newest
 
 
 def mediainfo_error_paths(records):
@@ -357,9 +384,7 @@ def broken_files_pass(io, state, now, apply=False):
             continue
         # A broken file (moov atom not found, ...) is the media's fault, not this code's: only a message that
         # says it could not parse media info but no longer matches _MEDIAINFO_RE is a parse fault of ours.
-        if any('unable to parse media info' in ((r or {}).get('message') or '').lower()
-               and not _MEDIAINFO_RE.search((r or {}).get('message') or '') for r in recs or []):
-            _escalate('mediainfo', 'parse', 'mediainfo-format-drift', b'mediainfo error', 'mediainfo_error_paths')
+        _note_mediainfo_drift(recs, state)
         for path, err_time in mediainfo_error_paths(recs).items():
             seen_paths.add(path)
             if path not in broken and fine.get(path) == err_time:

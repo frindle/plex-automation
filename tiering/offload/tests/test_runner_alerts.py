@@ -78,8 +78,8 @@ def test_a_lock_held_for_hours_alerts_once_not_forever_silent(w):
     w.promote_result["a"] = Res(False, "offloaded", reason=ops._BUSY)
     w.run()
     assert kinds(w) == []  # a short busy spell is not an alert
-    w.clock.t += runner_mod.BUSY_ALERT_S + 60
-    for _ in range(3):
+    for _ in range(int(runner_mod.BUSY_ALERT_S // 1800) + 2):  # still busy pass after pass, half an hour apart
+        w.clock.t += 1800
         w.runner.retry_after.clear()
         w.run()
     assert kinds(w).count("promote_lock_held") == 1
@@ -88,6 +88,17 @@ def test_a_lock_held_for_hours_alerts_once_not_forever_silent(w):
     w.runner.retry_after.clear()
     w.run()
     assert "a" not in w.runner.busy_since
+
+
+def test_one_old_busy_result_does_not_make_a_later_one_look_like_hours(w):
+    w.row("a", 1, w.movie(1), "offloaded")
+    w.deck = [{"ratingKey": "1"}]
+    w.promote_result["a"] = Res(False, "offloaded", reason=ops._BUSY)
+    w.run()  # busy once, then the row is not attempted again for days
+    w.clock.t += 3 * 86400
+    w.runner.retry_after.clear()
+    w.run()
+    assert kinds(w) == []
 
 
 def _fake_opener(sent):

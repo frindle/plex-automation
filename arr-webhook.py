@@ -11301,6 +11301,14 @@ def _tiering_keep_seeding():
     return request.args.get('keep_seeding') == '1'
 
 
+def _tiering_alert_type_only(reason):
+    """'FileNotFoundError: [Errno 2] /x' -> 'FileNotFoundError'; any other text -> 'error'; empty -> ''."""
+    if not reason:
+        return ''
+    head = reason.split(':', 1)[0].strip()
+    return head if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.]*(Error|Exception|Exit|Timeout|Warning)', head) else 'error'
+
+
 @app.route('/tiering/alert', methods=['POST'])
 def tiering_alert_route():
     """Where the tiering runner's alerts (promote_failed, restub_unreadable, ...) land. The runner already
@@ -11316,7 +11324,9 @@ def tiering_alert_route():
     why = str(detail.get('reason') or detail.get('why') or '')[:200]
     summary = f'{kind} id={ident}' + (f' ({why})' if why else '')
     record_activity('tiering-alert', summary)
-    send_pushover(f'plex tiering: {kind}', summary)
+    # the push goes to a third party: the failure's type only, never its text (paths, titles); the full text stays in the log
+    push_why = _tiering_alert_type_only(why)
+    send_pushover(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
     return jsonify({'ok': True}), 200
 
 

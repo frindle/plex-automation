@@ -677,7 +677,7 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
-        self.busy_since: dict = {}  # id -> first time a promote or demote found its lock held (until it does not)
+        self.busy_since: dict = {}  # id -> (first, last) time a promote or demote found its lock held (until it does not)
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
         self.hash_fails: dict = {}  # id -> stopped hash builds this process
@@ -2713,7 +2713,10 @@ class Runner:
             # busy, not a failure. No backoff, no failure count, no alert; the next pass asks again.
             log.info("%s %s skipped: another operation holds its lock", what, id)
             now = self.clock()
-            first = self.busy_since.setdefault(id, now)
+            first, last = self.busy_since.get(id, (now, now))
+            if now - last > BUSY_GAP_S:  # not seen busy for a while: a new spell, not the old one
+                first = now
+            self.busy_since[id] = (first, now)
             if now - first >= BUSY_ALERT_S and (what + "_lock_held", str(id)) not in self.ops_alerted:
                 self.ops_alerted.add((what + "_lock_held", str(id)))
                 self._alert(what + "_lock_held", id, held_hours=round((now - first) / 3600, 1))
