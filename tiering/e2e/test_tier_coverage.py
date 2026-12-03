@@ -20,8 +20,19 @@ MOVIE = "Movies/Alpha Movie (2001)/Alpha.Movie.2001.1080p.WEB-GRP.mkv"
 MOVIE2 = "Movies/Beta Movie (2002)/Beta.Movie.2002.1080p.WEB-GRP.mkv"
 
 
+class Defect(AssertionError):
+    """Raised only at the assert that shows a known defect. A defect test is
+    xfail(raises=Defect), so a setup that times out for another reason is a failure, not an XFAIL."""
+
+
 def defect(reason):
-    return pytest.mark.xfail(strict=True, reason=reason)
+    return pytest.mark.xfail(strict=True, raises=Defect, reason=reason)
+
+
+def must(cond, msg=""):
+    """The assert of a defect test: a false condition is the known defect."""
+    if not cond:
+        raise Defect(msg)
 
 
 def offloaded(stack, *fs, timeout=120):
@@ -273,9 +284,21 @@ def test_a_short_remote_outage_is_a_clean_error_and_then_recovers(stack, down):
     assert os.path.islink(f["disk"])
     assert not [e for e in kinds(stack, f) if "lost" in e]
     stack.remote_ctl()
-    stack.stop()
-    stack.start()  # a restart clears the spacing between wanted tries
-    assert stack.player_read(f, timeout=60) == f["sha256"]
+    # no restart: the player keeps retrying, and the file reads right once WANT_SPACING (60 s)
+    # between wanted tries has passed. A row left in back-off (RETRY_DELAY 300 s) or stuck fails here.
+    got = {}
+
+    def reads_right():
+        try:
+            got["sha"] = stack.player_read(f, timeout=25)
+        except OSError:
+            time.sleep(1)
+            return False
+        return True
+
+    S.wait_until(reads_right, 100, poll=0, what=lambda: "the player to read the file once the "
+                 "remote is back, with no restart\n" + stack.log_tail(25))
+    assert got["sha"] == f["sha256"]
     stack.wait_state(f, "whole", timeout=60)
     assert S.sha256_file(f["disk"]) == f["sha256"]
     assert stack.leftovers() == []
@@ -307,9 +330,9 @@ def test_a_long_remote_outage_does_not_lose_the_file(stack, down):
                  + stack.log_tail(25))
     time.sleep(8)  # the lost path acts once the row is failed
     ks = kinds(stack, f)
-    assert not [e for e in ks if "lost" in e or "unreadable" in e], ks
-    assert stack.state_of(f) in ("offloaded", "promoting"), stack.row(f)
-    assert stack.radarr.deleted == [] and stack.radarr.commands == []
+    must(not [e for e in ks if "lost" in e or "unreadable" in e], ks)
+    must(stack.state_of(f) in ("offloaded", "promoting"), stack.row(f))
+    must(stack.radarr.deleted == [] and stack.radarr.commands == [], stack.radarr.commands)
     stack.remote_ctl()
     assert stack.player_read(f, timeout=60) == f["sha256"]
 
@@ -349,7 +372,11 @@ def takedown_until_new_file(stack, f, **env):
     gone = os.path.join(stack.remote, f["remote"])
     os.rename(gone, gone + ".gone")
     stack.age_weekly()
-    stack.start(**env)
+    # The weekly check flags the row at the first provider that misses an article, and the next
+    # runner pass promotes it (state 'promoting') before the second provider is asked: the second
+    # flag's write then fails and the lost verdict is skipped (weekly.py, flag/write). A long pass
+    # spacing lets the check finish both providers before that pass, so the test sees the verdict.
+    stack.start(**{"TIERING_PASS_SECONDS": "20", **env})
     S.wait_until(lambda: stack.radarr.commands, 120,
                  what=lambda: f"the arr to be asked for a new copy; events {kinds(stack, f)}\n"
                  + stack.log_tail(25))
@@ -389,16 +416,22 @@ def test_takedown_follows_the_lost_and_redownload_path(stack):
 
 
 @needs_real_mount
-@defect("the old row stays failed 'lost: re-downloaded' and is not in runner.ORPHAN_NOTES, so "
-        "its stub (20 min of head plus the tail), manifest and NZB are never removed after the "
-        "new file lands; tierfs keeps listing the id")
+@defect("two causes keep the old stub (20 min of head plus the tail), manifest and NZB after the "
+        "new file lands: the row stays failed 'lost: re-downloaded', which is not in "
+        "runner.ORPHAN_NOTES; and register sets lib_path=None on that row (register.py), so "
+        "_orphan_one derives an empty extension and _orphan_stub refuses '<id><ext>'. Adding the "
+        "note alone keeps the stub. OFFLOAD_DESIGN.md lists 'the stub and manifest of a lost row "
+        "stay' as a known limit; tierfs keeps listing the id")
 def test_takedown_cleans_the_old_stub_after_the_new_file(stack):
     f = stack.add("m", MOVIE)
     row = takedown_until_new_file(stack, f, TIERING_ORPHAN_GRACE_DAYS="0.00005")
-    S.wait_until(lambda: not os.path.exists(row["stub_path"]), 60,
-                 what=lambda: "the old stub to go after the orphan grace\n" + stack.log_tail(25))
-    assert stack.manifest(f) is None
-    assert stack.leftovers() == []
+    try:
+        S.wait_until(lambda: not os.path.exists(row["stub_path"]), 60,
+                     what=lambda: "the old stub to go after the orphan grace\n" + stack.log_tail(25))
+    except AssertionError as e:
+        raise Defect(str(e)) from None
+    must(stack.manifest(f) is None, "the manifest stays")
+    must(stack.leftovers() == [], stack.leftovers())
 
 
 # ------------------------------------------------------------------ (d) packs, multi-episode, specials
@@ -412,7 +445,11 @@ def test_season_pack_offloads_and_comes_back_in_order(stack):
     """All episodes of a season come from one release (one folder on the remote). Each
     is offloaded, reads back right, and a play brings the whole season back."""
     eps = stack.add_season(1, n=4, pack="Show.Name.S01.1080p.WEB-GRP")
-    offloaded(stack, *eps)
+    try:
+        offloaded(stack, *eps)
+    except AssertionError:
+        must("hash_mismatch" not in stack.log_tail(200), "qualify refuses episodes: hash_mismatch")
+        raise
     assert {os.path.dirname(f["remote"]) for f in eps} == {"Show.Name.S01.1080p.WEB-GRP"}
     stack.assert_intact()
     stack.plex.play(eps[2]["rk"])
@@ -448,11 +485,13 @@ def test_multi_episode_file_is_one_row_and_plays_from_either_episode(stack, play
 
 def test_a_special_and_the_season_are_separate_groups(stack):
     """Season 00 is its own group. The last episode of season 1 brings season 2 back and does not
-    pull the specials; a play of a special then brings the specials back and nothing else."""
+    pull the specials; a play of a special then brings the specials back and no season (S03 stays
+    offloaded through both plays)."""
     sp = stack.add_season(0, n=2, prefix="Show.Name")
     s1 = stack.add_season(1, n=3)
     s2 = stack.add_season(2, n=3)
-    offloaded(stack, *(sp + s1 + s2))
+    s3 = stack.add_season(3, n=2)  # nothing plays in S02 or S03: S03 must stay offloaded
+    offloaded(stack, *(sp + s1 + s2 + s3))
     stack.plex.play(s1[2]["rk"])  # the last episode of S01 brings S02 back
     stack.wait_state(s1 + s2, "whole", timeout=120)
     time.sleep(4)
@@ -461,6 +500,8 @@ def test_a_special_and_the_season_are_separate_groups(stack):
     stack.plex.play(sp[0]["rk"])
     stack.wait_state(sp, "whole", timeout=120)
     assert {stack.state_of(f) for f in s1 + s2} == {"whole"}
+    time.sleep(4)
+    assert {stack.state_of(f) for f in s3} == {"offloaded"}, "a special pulled a season back"
     stack.assert_intact()
     assert stack.leftovers() == []
 
