@@ -3,7 +3,8 @@
 
 Why: a bulk cleanup once removed torrents that were still uploading daily. The private tracker's hit-and-run minimum is
 14 days of seeding (arr-webhook TL_HNR_DAYS); the SEED_DAYS floor (21) is a deliberate margin over it, so
-"safe to remove" here means: past the seed floor AND idle (no upload for active_days).
+"safe to remove" here means: past the seed floor AND idle (no upload for active_days). Between the tracker
+minimum and the floor a torrent is `review` (flagged, never removable).
 
 Only counts, hashes, an allowlisted label and a tracker class (tl / other) ever leave this module: no names, paths
 or tracker hosts."""
@@ -16,7 +17,7 @@ log = logging.getLogger('seed_activity')
 DAY = 86400
 GB = 1024 ** 3
 
-VERDICTS = ('keep-label', 'unfinished', 'seed-floor', 'active', 'unknown', 'safe')
+VERDICTS = ('keep-label', 'unfinished', 'seed-floor', 'review', 'active', 'unknown', 'safe')
 LOG_LABELS = ('radarr', 'sonarr', 'radarr-upgrade', 'sonarr-upgrade', 'library-seed', 'adult')
 OTHER_LABEL = '<other>'
 DEFAULT_KEEP_LABELS = ('adult',)
@@ -29,11 +30,12 @@ def _csv(raw, default):
     return tuple(x.strip().lower() for x in raw.split(',') if x.strip())
 
 
-def make_cfg(seed_days, active_days, env=None):
+def make_cfg(seed_days, active_days, env=None, hnr_days=14):
     """Config dict for classify/report. Keep-labels and tracker match strings come from the environment."""
     env = os.environ if env is None else env
     return {
         'seed_days': seed_days,
+        'hnr_days': min(hnr_days, seed_days),
         'active_days': active_days,
         'keep_labels': _csv(env.get('SEED_ACTIVITY_KEEP_LABELS'), DEFAULT_KEEP_LABELS),
         'tl_match': _csv(env.get('SEED_ACTIVITY_TL_MATCH'), DEFAULT_TL_MATCH),
@@ -156,9 +158,13 @@ def classify(t, hist, now, cfg):
     if t.get('is_finished') is not True or (progress is not None and progress < 100):
         return 'unfinished', 'not finished'
     seed_days = cfg.get('seed_days', 21)
+    hnr_days = cfg.get('hnr_days', min(14, seed_days))
     st = _num(t.get('seeding_time'))
-    if st is None or st < seed_days * DAY:
-        return 'seed-floor', 'seed time unknown' if st is None else f'seeded {round(st / DAY, 1)}d < {seed_days}d'
+    if st is None or st < hnr_days * DAY:
+        return 'seed-floor', 'seed time unknown' if st is None else f'seeded {round(st / DAY, 1)}d < {hnr_days}d'
+    if st < seed_days * DAY:
+        return 'review', (f'seeded {round(st / DAY, 1)}d: past the {hnr_days}d tracker minimum, '
+                          f'not removable until {seed_days}d')
     active_days = cfg.get('active_days', 14)
     tsu = _num(t.get('time_since_upload'))
     if active_days > 0 and tsu is not None and 0 <= tsu < active_days * DAY:

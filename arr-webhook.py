@@ -6717,7 +6717,7 @@ def seed_retire_scheduler():
         time.sleep(SEED_RETIRE_INTERVAL)
 
 def _seed_activity_cfg():
-    return seed_activity.make_cfg(SEED_DAYS, SEED_ACTIVE_DAYS)
+    return seed_activity.make_cfg(SEED_DAYS, SEED_ACTIVE_DAYS, hnr_days=TL_HNR_DAYS)
 
 
 def seed_activity_run(now=None):

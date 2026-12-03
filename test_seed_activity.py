@@ -96,12 +96,30 @@ def test_every_verdict():
     assert v(tor(is_finished=False)) == 'unfinished'
     assert v(tor(progress=60.0)) == 'unfinished'
     assert v(tor(seeding_time=2 * DAY)) == 'seed-floor'
+    assert v(tor(seeding_time=17 * DAY)) == 'review'
     assert v(tor(seeding_time=None)) == 'seed-floor'
     assert v(tor(time_since_upload=2 * DAY)) == 'active'
     assert v(tor(time_since_upload=0)) == 'active'
     assert v(tor(time_since_upload=None)) == 'unknown'
     assert v(tor(time_since_upload=20 * DAY)) == 'safe'
     assert v(tor(time_since_upload=-1)) == 'safe'
+
+
+def test_review_window():
+    # idle torrents so only the age decides
+    assert v(tor(seeding_time=13 * DAY, time_since_upload=40 * DAY)) == 'seed-floor'
+    assert v(tor(seeding_time=14 * DAY, time_since_upload=40 * DAY)) == 'review'
+    r = sa.classify(tor(seeding_time=15 * DAY, time_since_upload=40 * DAY), [], NOW, CFG)
+    assert r[0] == 'review' and 'tracker minimum' in r[1] and '21d' in r[1]
+    assert v(tor(seeding_time=15 * DAY, time_since_upload=DAY)) == 'review'
+    assert v(tor(seeding_time=21 * DAY - 1, time_since_upload=-1)) == 'review'
+    assert v(tor(seeding_time=22 * DAY, time_since_upload=40 * DAY)) == 'safe'
+    assert v(tor(seeding_time=22 * DAY, time_since_upload=DAY)) == 'active'
+
+
+def test_review_rows_in_report():
+    rep = sa.report({'hashes': {}}, {'aa': tor(seeding_time=15 * DAY)}, NOW, CFG)
+    assert rep['counts']['review'] == 1 and rep['rows'][0]['verdict'] == 'review'
 
 
 def test_verdict_order():

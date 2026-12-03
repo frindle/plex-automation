@@ -158,3 +158,10 @@ def test_field_missing_from_fetch_defers(deluge):
 def test_active_below_floor_still_reports_floor(deluge):
     assert aw.remove_torrent('S1', remove_data=False, info=info(DAY, seeding_time=2 * DAY)) == aw.DEFERRED
     assert removed(deluge) == []
+
+
+def test_idle_at_15_days_is_deferred_even_with_active_ok(deluge):
+    t = info(40 * DAY, seeding_time=15 * DAY)
+    assert aw.remove_torrent('R1', remove_data=False, info=t) == aw.DEFERRED
+    assert aw.remove_torrent('R1', remove_data=False, info=t, active_ok=True) == aw.DEFERRED
+    assert removed(deluge) == []
