@@ -87,7 +87,7 @@ case "$1" in
 esac
 EOF2
   chmod +x "$R/bin/docker"
-  unset RUNNING FAIL_SNAP QC CRYPT_TYPE FAIL_UPLOAD EMPTY_LIST MNT KEEP_WEEKLY
+  unset MOUNTINFO TIERFS_MOUNT RUNNING FAIL_SNAP QC CRYPT_TYPE FAIL_UPLOAD EMPTY_LIST MNT KEEP_WEEKLY
 }
 
 run() { # args...
@@ -328,7 +328,6 @@ unset TIERFS_MOUNT
 run --restore "$R/m3"; eq "no mount point given: any tierfs mount blocks" "$RC" 1
 mountinfo /srv/tier/fs ext4
 run --restore "$R/m4"; eq "a mount that is not tierfs does not block" "$RC" 0
-unset MOUNTINFO
 
 setup restore_refuses_running_runner
 run; export RUNNING=false
