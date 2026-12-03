@@ -11,7 +11,9 @@ def test_missing_sources_skip_cleanly_and_dry_run_prints_shape(tmp_path, capsys)
     rc = m.run_once(env, str(tmp_path / "state" / "state.json"), True, NOW)
     out = capsys.readouterr().out
     assert rc == 0 and "missing" in out and "source=sab missing: sabnzbd: set SABNZBD_URL" in out
-    assert json.loads(out[out.index("{"):]) == {}
+    # a missing release-timing dir is quiet (no "missing" skip): zero points
+    assert json.loads(out[out.index("{"):]) == {"media_release_lag": {"field_keys": [], "points": 0, "tag_keys": []}}
+    assert "source=release_lag missing" not in out
     assert not (tmp_path / "state").exists()          # dry run writes nothing
 
 
