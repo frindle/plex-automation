@@ -320,7 +320,7 @@ def test_a_foreign_sabnzbd_named_client_is_left_alone_and_ours_is_added(apis, ca
     w = [(m, p) for m, p, _ in apis['Radarr'].writes if p.startswith('/downloadclient')]
     assert w == [('POST', '/downloadclient')]
     assert apis['Radarr'].d['/downloadclient'][0] == foreign
-    assert apis['Radarr'].writes[-1][2]['name'] == 'SABnzbd (usenet)' or any(b.get('name') == 'SABnzbd (usenet)' for _, _, b in apis['Radarr'].writes)
+    assert apis['Radarr'].writes[0][2]['name'] == 'SABnzbd (usenet)'
     assert '--moved-from altmount.invalid' in capsys.readouterr().out
 
 
