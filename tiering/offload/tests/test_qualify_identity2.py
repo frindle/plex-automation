@@ -185,13 +185,33 @@ def test_score_with_packs_raises_what_the_pack_search_raises():
         q.score_with_packs(row, Ix(), frozenset())
 
 
-def test_weekly_restore_score_looks_in_season_packs(monkeypatch):
-    calls = []
-    monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: calls.append(1) or
-                        {"count": 0, "unsure": False, "note": "", "candidate": None})
-    assert weekly.score_with_packs is not q.score_restore
-    weekly.score_with_packs({}, None, None)
-    assert calls == [1]
+def test_weekly_restore_score_looks_in_season_packs(tmp_path):
+    """A pack-only episode: the weekly restore check finds its restore path in the pack."""
+    from test_weekly import DAY15, Env
+    e = Env(tmp_path, ["Alpha"], alts=[])
+    try:
+        own = [f"o{i}@t" for i in range(12)]
+        e.prim.ids |= set(ids("pk", 12)) | set(ids("px", 12))
+        e.sec.ids |= set(ids("pk", 12)) | set(ids("px", 12))
+        pack = pack_nzb([(EP.replace("GRP", "ALT") + ".mkv", ids("pk", 12), 100),
+                         (EP.replace("E02", "E03").replace("GRP", "ALT") + ".mkv", ids("px", 12), 100)])
+        e.nz.close()
+        e.nz = FakeNewznab({"pack": {"title": PACK, "nzb": pack, "size": len(pack) * 50}})
+        e.indexers = nz.NewznabClient([nz.Indexer("one", e.nz.url, "nzkey")])
+        row = e.state.rows[f"{0:016x}"]
+        row.update({"kind": "episode", "title": SHOW, "season": 1, "episode": 2, "release_name": EP,
+                    "restore_score": 0, "nzb_path": row["nzb_path"]})
+        e.prim.ids |= set(ids_of(row))
+        e.sec.ids |= set(ids_of(row))
+        promote = e.run()
+        assert not [r for r in promote if "no_restore_path" in r["promote_reasons"]], promote
+        assert e.state.rows[f"{0:016x}"]["restore_score"] >= 1
+    finally:
+        e.close()
+
+
+def ids_of(row):
+    return nz.nzb_segment_ids(nz.read_archived(row["nzb_path"]))
 
 
 def test_pack_nzb_is_fetched_once_for_the_season(tmp_path):
@@ -336,3 +356,74 @@ def test_item_with_a_1080p_and_a_4k_file_is_a_4k_item_and_each_file_has_its_own_
     fm = n["fileMedia"]
     assert set(fm) == {"/m/a.1080p.mkv", "/m/a.2160p.mkv"}
     assert fm["/m/a.1080p.mkv"]["videoResolution"] == "1080" and fm["/m/a.2160p.mkv"]["bitrate"] == 40000
+
+
+# ---- fix round 1
+
+@pytest.mark.parametrize("rel,absolute,ok", [
+    ("[Alt] Zorb Anime - 01-12 [1080p] [Batch]", 1, False),
+    ("[Alt] Zorb Anime - 13-24 [1080p] [Batch]", 13, False),
+    ("[Alt] Zorb Anime - 01 ~ 12 [1080p]", 1, False),
+    ("[Alt] Zorb Anime - 01 to 12 [1080p]", 1, False),
+    ("[Alt] Zorb Anime - 01 [1080p]", 1, True),
+    ("[Alt] Zorb Anime - 1999 [1080p]", 1999, True),
+])
+def test_a_batch_is_not_an_absolute_episode(rel, absolute, ok):
+    assert nz.title_matches(rel, "Zorb Anime", None, absolute=absolute) is ok
+
+
+def test_a_multi_episode_range_is_not_the_first_episode():
+    assert not nz.title_matches("Zorb.S01E01-E12.1080p", "Zorb", None, 1, 1)
+    assert nz.title_matches("Zorb.S01E01.1080p", "Zorb", None, 1, 1)
+
+
+def test_standard_show_ignores_absolute_and_nxnn():
+    ident = q.identity({"kind": "episode", "title": "Zorb", "season": 1, "episode": 1,
+                        "absolute": 1, "series_type": "standard", "release_name": "Zorb.S01E01.720p-GRP"})
+    assert ident["absolute"] is None
+    assert not q._matches("Zorb.1x05.HDTV", ident)
+    anime = q.identity({"kind": "episode", "title": "Zorb", "season": 1, "episode": 1, "absolute": 1,
+                        "series_type": "anime", "release_name": "[G] Zorb - 01 [720p]"})
+    assert anime["absolute"] == 1 and not nz.title_matches("Zorb.1x05.HDTV", "Zorb", None, absolute=1)
+
+
+def test_daily_show_with_a_year_in_its_title_matches_its_air_date():
+    assert nz.title_matches("Zorb.Nightly.2024.05.12.1080p", "Zorb Nightly (2015)", None, 2024, 133,
+                            air_date="2024-05-12")
+    assert nz.title_matches("Zorb.Nightly.2024.05.12.1080p", "Zorb Nightly (2015)", 2015, None, None,
+                            air_date="2024-05-12")
+    assert not nz.title_matches("Zorb.Nightly.2024.05.13.1080p", "Zorb Nightly (2015)", None,
+                                air_date="2024-05-12")
+
+
+def test_alternate_title_that_extends_the_title_matches():
+    assert nz.title_matches("Zorb.Nights.S01E02.720p", "Zorb", None, 1, 2, alt_titles=["Zorb Nights"])
+    assert nz.title_matches("[Grp] Zorb Kun - 05 [720p]", "Zorb", None, absolute=5, alt_titles=["Zorb Kun"])
+    assert nz.pack_matches("Zorb.Nights.S01.1080p", "Zorb", 1, ["Zorb Nights"])
+    assert not nz.title_matches("Zorb.Nights.S01E02.720p", "Zorb", None, 1, 2)
+
+
+def test_pack_listing_with_episode_zero_is_the_same_show():
+    ident = q.identity({**ROW, "season": 1, "episode": 2, "release_name": EP})
+    assert q._same_show(nz.Release(PACK, "g", 1, "i", 1080, season=1, episode=0), ident, as_pack=True)
+    assert not q._same_show(nz.Release(PACK, "g", 1, "i", 1080, season=2, episode=0), ident, as_pack=True)
+    assert not q._same_show(nz.Release(PACK, "g", 1, "i", 1080, season=1, episode=0), ident)
+    found = [nz.Release(PACK, "g", 10**9, "i", 1080, season=1, episode=0)]
+    assert q._find_pack(found, EP, ident, 10**6)
+
+
+def test_partial_pack_search_is_unsure_not_no_exact_nzb(tmp_path):
+    class Partial(list):
+        partial = True
+
+    w = PackWorld(tmp_path, with_alt=False)
+    try:
+        real = q._search_packs
+        q._search_packs = lambda ix, ident: Partial()
+        try:
+            r = run_keeping_strikes(w, tmp_path)
+        finally:
+            q._search_packs = real
+        assert not r.ok and r.reasons == ["nzb_unsure"], (r.reasons, r.steps)
+    finally:
+        w.close()

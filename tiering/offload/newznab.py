@@ -282,17 +282,25 @@ def title_forms(title: str, alt_titles=()) -> list[str]:
     return [f for f, _ in _forms_q(title, alt_titles)]
 
 
+def _rests_q(release_title: str, forms) -> list[tuple[str, str | None]]:
+    """Every (rest, qualifier) a form that fits gives, longest form first: a title that
+    extends another ("Zorb" and "Zorb Nights") fits both, and only one reading may match."""
+    rel = _title_key(_LEAD_GROUP.sub("", release_title or ""))
+    out = []
+    for want, qual in sorted(forms, key=lambda f: -len(f[0])):
+        if rel == want:
+            out.append(("", qual))
+        elif rel.startswith(want + " "):
+            out.append((rel[len(want):].strip(), qual))
+    return out
+
+
 def _rest_q(release_title: str, forms) -> tuple[str, str | None] | None:
     """What follows the title in the release name (cleaned), and the qualifier its form
-    took off, by the first form that fits. The release's own leading "The" is not dropped:
+    took off, by the longest form that fits. The release's own leading "The" is not dropped:
     "The.Zorb" is not a release of "Zorb"."""
-    rel = _title_key(_LEAD_GROUP.sub("", release_title or ""))
-    for want, qual in forms:
-        if rel == want:
-            return "", qual
-        if rel.startswith(want + " "):
-            return rel[len(want):].strip(), qual
-    return None
+    got = _rests_q(release_title, forms)
+    return got[0] if got else None
 
 
 def _rest_of(release_title: str, forms: list[str]) -> str | None:
@@ -300,7 +308,7 @@ def _rest_of(release_title: str, forms: list[str]) -> str | None:
     return None if got is None else got[0]
 
 
-def _lead_ok(rest: str, qual: str | None, year) -> str | None:
+def _lead_ok(rest: str, qual: str | None, year, keep=None) -> str | None:
     """``rest`` without a leading year or country word, or None when the one there
     contradicts the qualifier a stripped "(2003)" / "(US)" suffix was ("Gloop.Town.1978" is not
     "Gloop Town (2003)"; the row's own year is allowed too). A title that took nothing off
@@ -309,6 +317,8 @@ def _lead_ok(rest: str, qual: str | None, year) -> str | None:
     if not m:
         return rest
     lead = m.group(1)
+    if keep is not None and lead == str(keep):
+        return rest  # an absolute number that looks like a year
     if qual is not None:
         allowed = {qual} | ({str(year)} if year else set())
         if lead not in allowed:
@@ -333,26 +343,37 @@ def title_matches(release_title: str, title: str, year: int | None = None,
     season like another. When a title's "(year)" or "(country)" suffix was taken off to
     match, a year or country in the release must be that suffix (or the row's year).
     """
-    got = _rest_q(release_title, _forms_q(title, alt_titles))
-    if got is None:
-        return False
-    rest, qual = got
+    raw = _LEAD_GROUP.sub("", release_title or "")
+    for rest, qual in _rests_q(release_title, _forms_q(title, alt_titles)):
+        if _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers):
+            return True
+    return False
+
+
+# a number followed by another one: a range ("01-12", "01 ~ 12", "01 to 12", "E01-E12"), a batch
+_RANGE_TAIL = r"\s*(?:[-~\u2013]|\bto\b)\s*(?:e|ep)?0*[0-9]{1,4}(?![0-9a-z])"
+
+
+def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers) -> bool:
     nums = [(season, episode), *alt_numbers] if season is not None and episode is not None \
         else list(alt_numbers)
     if nums or air_date or absolute is not None:
-        body = _lead_ok(rest, qual, year)
-        if body is None:
-            return False
-        for sn, ep in nums:
-            if re.search(rf"^(?:s0*{int(sn)}e0*{int(ep)}|{int(sn)}x0*{int(ep)})(?![0-9])", body):
-                return True
         if air_date:
             m = re.fullmatch(r"((?:19|20)\d{2})-(\d{2})-(\d{2})", air_date.strip())
             drest = rest[3:] if re.match(r"[a-z]{2} ", rest) and qual in (None, rest[:2]) else rest
             if m and re.search(rf"^{m.group(1)} 0*{int(m.group(2))} 0*{int(m.group(3))}(?![0-9])", drest):
                 return True
+        body = _lead_ok(rest, qual, year, keep=absolute)
+        if body is None:
+            return False
+        for sn, ep in nums:
+            if re.search(rf"^(?:s0*{int(sn)}e0*{int(ep)}|{int(sn)}x0*{int(ep)})(?![0-9])", body) \
+                    and not re.search(rf"(?i)(?:s0*{int(sn)}[ ._]?e0*{int(ep)}|(?<![0-9]){int(sn)}x0*{int(ep)}){_RANGE_TAIL}", raw):
+                return True
         if absolute is not None:
-            if re.search(rf"^(?:e|ep|episode )?0*{int(absolute)}(?:v\d)?(?![0-9])", body):
+            a = int(absolute)
+            if re.search(rf"^(?:e|ep|episode )?0*{a}(?:v\d)?(?![0-9])(?!x[0-9])", body) \
+                    and not re.search(rf"(?i)(?<![0-9a-z])(?:e|ep|episode )?0*{a}(?:v\d)?{_RANGE_TAIL}", raw):
                 return True
         return False
     if year:
@@ -368,10 +389,10 @@ def pack_matches(release_title: str, title: str, season: int, alt_titles=()) -> 
     """True when ``release_title`` is a season pack that holds ``season`` of the series: "S02",
     "Season 2", a range "S01-S04" or "S01 S04", or a complete-series pack. A single episode
     ("S02E05", "S02.E05"), extras or one part of a season are not a pack."""
-    got = _rest_q(release_title, _forms_q(title, alt_titles))
-    if got is None:
-        return False
-    rest, qual = got
+    return any(_pack_rest(r, q, season) for r, q in _rests_q(release_title, _forms_q(title, alt_titles)))
+
+
+def _pack_rest(rest: str, qual, season: int) -> bool:
     rest = _lead_ok(rest, qual, None)
     if rest is None:
         return False

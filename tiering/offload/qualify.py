@@ -183,6 +183,10 @@ def identity(row: dict) -> dict:
     stype = str(row.get("series_type") or "").lower()
     episodic = row.get("kind") == "episode" or stype in ("daily", "anime")
     air_date, absolute = row.get("air_date"), _num(row.get("absolute"))
+    if stype != "anime":
+        absolute = None  # only an anime is told by its absolute number: "1x05" is not E01
+    if stype not in ("daily", "") and (season is not None and episode is not None):
+        air_date = None
     if air_date:
         air_date = str(air_date)[:10]
     elif episodic and (stype == "daily" or not named):
@@ -397,7 +401,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             if packs is not None and ident["season"] is not None and pack_matches(
                     rel.title, ident["title"] or "", ident["season"], ident.get("alt_titles") or ()):
                 is_pack = True  # a season pack: its episode is cut out of the NZB below
-                if not _same_show(rel, ident):
+                if not _same_show(rel, ident, as_pack=True):
                     drop(rel, "another show")
                     continue
             else:
@@ -406,7 +410,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if getattr(rel, "fallback", False):
             drop(rel, "found by a title search only")  # maybe a same-named show
             continue
-        if not _same_show(rel, ident):
+        if not _same_show(rel, ident, as_pack=is_pack):
             drop(rel, "another show by its year or the indexer's attributes")
             continue
         if rel.resolution < floor:
@@ -706,7 +710,7 @@ def _num(v) -> int | None:
     return int(m.group()) if m else None
 
 
-def _same_show(rel, ident: dict) -> bool:
+def _same_show(rel, ident: dict, as_pack: bool = False) -> bool:
     """False when a listing is another show by what it says of itself. The indexer's own
     tvdbid, season and episode attributes, when it sends them, must be the row's. And for an
     episode without a tvdb id (searched by title alone), a year between the title and the
@@ -717,6 +721,14 @@ def _same_show(rel, ident: dict) -> bool:
     if theirs_tvdb is not None and tvdb is not None and theirs_tvdb != tvdb:
         return False
     ts, te = getattr(rel, "season", None), getattr(rel, "episode", None)
+    if as_pack:
+        # a season pack is no one episode: only its show and season count (an indexer may
+        # send episode 0 for it)
+        s0 = _num(ident.get("season"))
+        if ts is not None and s0 is not None and ts != s0 \
+                and not any(ts == a for a, _ in ident.get("alt_numbers") or ()):
+            return False
+        ts = te = None
     # the numbering the arr has now, or the one the file was released under (a renumber)
     pairs = [(_num(ident.get("season")), _num(ident.get("episode"))),
              *(ident.get("alt_numbers") or ())]
@@ -796,7 +808,7 @@ def _find_pack(found, name: str, ident: dict, local_size: int | None, limit: int
     want_res = source_resolution({"release_name": name})
     ranked = []
     for rel in found:
-        if getattr(rel, "fallback", False) or not _same_show(rel, ident):
+        if getattr(rel, "fallback", False) or not _same_show(rel, ident, as_pack=True):
             continue
         if not pack_matches(rel.title, ident.get("title") or "", season, ident.get("alt_titles") or ()):
             continue
@@ -1176,8 +1188,11 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                     and ident["episode"] is not None:
                 # no release of the episode itself is the file: a season pack may hold it
                 try:
-                    packs = _find_pack(pack_searched(), name, ident, local_size,
+                    psearch = pack_searched()
+                    packs = _find_pack(psearch, name, ident, local_size,
                                        is_bad=pack_is_bad(indexers, name))
+                    if getattr(psearch, "partial", False):
+                        unsure = others = True  # an indexer was not asked about packs
                 except NewznabError:
                     unsure = others = True  # an indexer could not be asked
                 if packs:
