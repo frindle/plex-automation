@@ -1953,7 +1953,7 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
                 resp = session.post(
                     f'{DELUGE_URL}/json',
                     json={'method': 'core.get_torrent_status',
-                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished']], 'id': 9},
+                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished', 'time_since_upload']], 'id': 9},
                     timeout=10,
                 )
                 resp.raise_for_status()
@@ -1968,7 +1968,7 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
                 resp = session.post(
                     f'{DELUGE_URL}/json',
                     json={'method': 'core.get_torrent_status',
-                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished']], 'id': 8},
+                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished', 'time_since_upload']], 'id': 8},
                     timeout=10,
                 )
                 resp.raise_for_status()
@@ -2001,7 +2001,8 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
     # reports time_since_upload -1 when it never uploaded. An unknown value (failed fetch) defers.
     if SEED_ACTIVE_DAYS > 0 and not never and not active_ok:
         _t0 = info.get('time_since_upload')
-        if not isinstance(_t0, (int, float)) or (0 <= _t0 < SEED_ACTIVE_DAYS * 86400 and info.get('tracker_status') is None):
+        if not torrent_is_unregistered(info) and (not isinstance(_t0, (int, float)) or (
+                0 <= _t0 < SEED_ACTIVE_DAYS * 86400 and info.get('tracker_status') is None)):
             try:
                 resp = session.post(
                     f'{DELUGE_URL}/json',

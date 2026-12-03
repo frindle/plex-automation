@@ -53,7 +53,7 @@ def setup(status=None, fail_remove=False):
     if os.path.exists(os.environ['REMOVAL_LOG']):
         os.remove(os.environ['REMOVAL_LOG'])
     del RPC[:]
-    STATE['status'] = status or {}
+    STATE['status'] = dict({'time_since_upload': -1}, **(status or {}))
     STATE['fail_remove'] = fail_remove
 
 
