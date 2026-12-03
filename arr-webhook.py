@@ -9570,7 +9570,7 @@ def retire_seeds_route():
 def seed_activity_route():
     try:
         with open(SEED_ACTIVITY_REPORT) as f:
-            rep = json.load(f)
+            rep = _json.load(f)
     except (OSError, ValueError):
         return jsonify({'ok': False, 'error': 'no seed activity report yet'}), 404
     detail = request.args.get('detail', '').lower() in ('1', 'true', 'yes')

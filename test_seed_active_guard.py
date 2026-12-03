@@ -53,7 +53,7 @@ def removed(box):
 
 
 def fetches(box):
-    return [p for m, p in box['rpc'] if m == 'core.get_torrent_status']
+    return [p for m, p in box['rpc'] if m == 'core.get_torrent_status' and 'time_since_upload' in p[1]]
 
 
 def info(tsu, **kw):
