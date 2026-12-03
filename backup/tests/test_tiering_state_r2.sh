@@ -346,7 +346,7 @@ setup restore_refuses_mounted_tierfs_odd_mount_points
 run; export RUNNING=false
 mountinfo '/srv/tier/fs' tierfs; export MOUNTINFO="$R/mountinfo" TIERFS_MOUNT=/srv/tier/fs/
 run --restore "$R/o1"; eq "a trailing slash in TIERFS_MOUNT still matches" "$RC" 1
-mountinfo '/srv/my\\040tier/fs' tierfs; export TIERFS_MOUNT='/srv/my tier/fs'
+mountinfo '/srv/my\040tier/fs' tierfs; export TIERFS_MOUNT='/srv/my tier/fs'
 run --restore "$R/o2"; eq "a path with a space matches mountinfo's 040 form" "$RC" 1
 has "clear message" "tierfs is still mounted" "$(LOGF)"
 
@@ -404,6 +404,7 @@ eq "list private" "$(stat -c %a "$L")" 600
 eq "links untouched" "$(readlink "$R/lib/Secret Title (2001)/lost.mkv")" "/mnt/tier/fs/cccccccccccccccc.mkv"
 eq "nothing deleted" "$(find "$R/lib" | wc -l)" 10
 setup verify_links_all_known
+export TIERFS_MOUNT=/mnt/tier/fs
 mkdir -p "$R/vs"; mklinks "$R/vs/tiering.db"; rm "$R/lib/Secret Title (2001)/"{lost,whole-row,no-manifest}.mkv
 run --verify-links "$R/vs" "$R/lib"; eq "exit 0 when all good" "$RC" 0
 has "counts" "dangling links (no usable row or no manifest): 0" "$(LOGF)"
