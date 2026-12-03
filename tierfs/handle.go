@@ -41,13 +41,14 @@ type handle struct {
 	remote     atomic.Int64
 	remoteSeen atomic.Bool
 
-	fill    *fillView
-	seekMu  sync.Mutex  // SEEK_DATA/SEEK_HOLE move the stub fd offset
-	allDone atomic.Bool // manifest removed: the stub is the whole file
-	warmed  atomic.Bool // pre-warm want sent
-	wantMu  sync.Mutex
-	hasWant bool
-	lastW   int64
+	fill       *fillView
+	seekMu     sync.Mutex   // SEEK_DATA/SEEK_HOLE move the stub fd offset
+	holeChecks atomic.Int64 // holeIn calls: each is a SEEK_DATA, which can block on ZFS
+	allDone    atomic.Bool  // manifest removed: the stub is the whole file
+	warmed     atomic.Bool  // pre-warm want sent
+	wantMu     sync.Mutex
+	hasWant    bool
+	lastW      int64
 }
 
 func (s *Server) openHandle(e *entry) (*handle, error) {

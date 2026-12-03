@@ -38,6 +38,7 @@ const (
 func (h *handle) holeIn(off, n int64) bool {
 	h.seekMu.Lock()
 	defer h.seekMu.Unlock()
+	h.holeChecks.Add(1)
 	fd := int(h.stubFile().Fd())
 	end := off + n
 	for pos := off; pos < end; {
@@ -135,14 +136,31 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) error {
 	// The promote may have replaced the stub (a rebuilt head or tail) after this handle
 	// opened it, and then filled the middle of the new file: the chunks are listed, yet the
 	// old inode this handle holds still has holes there. Follow the path to the new file.
-	if h.holeIn(off, int64(len(p))) {
-		if !h.reopenStub() || h.holeIn(off, int64(len(p))) {
+	// A stat and an fstat find a replaced stub; SEEK_DATA runs only then, as on ZFS it can
+	// wait for a txg sync while the fill keeps the stub dirty.
+	if h.stubReplaced() {
+		// A concurrent read (kernel readahead) may switch first: whoever switched, the
+		// hole check is on the file this handle reads now.
+		h.reopenStub()
+		if h.holeIn(off, int64(len(p))) {
 			h.srv.m.WaitFailed.Add(1)
 			return errNoData
 		}
 	}
 	_, err := h.stubFile().ReadAt(p, off)
 	return err
+}
+
+// stubReplaced reports whether the stub path names another file than the one this handle
+// reads. A missing path is not a replacement: the promote's last step unlinks the stub once
+// L is the same inode, which this handle then keeps reading.
+func (h *handle) stubReplaced() bool {
+	fi, err := os.Lstat(h.m.StubPath)
+	if err != nil {
+		return false
+	}
+	cur, err := h.stubFile().Stat()
+	return err == nil && !os.SameFile(fi, cur)
 }
 
 func (h *handle) stubFile() *os.File {

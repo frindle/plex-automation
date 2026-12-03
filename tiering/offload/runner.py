@@ -62,6 +62,8 @@ UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 ORPHAN_NOTES = ("L replaced", RESTORED_NOTE)  # failed rows whose stub the orphan cleanup may remove
+# ops.REASON_OTHER_ID_LINK: a promote waits because L holds another tracked row's link
+SHUFFLE_REASON = "L is another offloaded id's link; promote waits"
 GONE_NOTE = "L gone: removed by the arr or the user"  # kept apart from ORPHAN_NOTES: its stub is not removed
 GONE_DAYS = 7.0  # L missing this long, with the arr saying it has no file for the item (TIERING_L_GONE_DAYS; 0: never)
 GONE_LOOKUP_EVERY = 3600.0  # a row whose L is missing is looked up in the arrs this often
@@ -1468,6 +1470,7 @@ class Runner:
         budget = [GONE_LOOKUPS_PER_PASS]
         self._gone_due: list = []
         self._gone_overdue = 0
+        tracked = {str(r["id"]) for r in rows}
         for row in rows:
             if row["state"] != "offloaded" or row["id"] in self.promote_running:
                 continue
@@ -1488,6 +1491,13 @@ class Runner:
                 got = None
             # by name, as ops does: a mount spelled another way still counts
             if got is not None and os.path.basename(got) == f"{row['id']}{ext}":
+                continue
+            other = os.path.splitext(os.path.basename(got))[0] if got is not None else ""
+            if other and other != str(row["id"]) and other in tracked:
+                # another tracked row's tierfs link (an arr rename shuffle, a name swap): not
+                # new media at L. Failing the row as replaced would let the orphan cleanup free
+                # the stub that this row's own link, now at another path, still serves.
+                self._once("l_shuffle", row["id"], other=other)
                 continue
             if not self.cfg.apply:
                 log.warning("dry run: would mark %s failed, L replaced (%s)", row["id"], disk)
@@ -2704,6 +2714,9 @@ class Runner:
             return
         log.warning("%s %s not done: %s (state=%s)", what, id, res.reason, res.state)
         self._backoff(id, what, res.reason)
+        if what == "promote" and res.reason == SHUFFLE_REASON:
+            # the promote waits as long as another row's link holds L: someone must look
+            self._once("l_shuffle", id)
         if res.state == "failed":
             self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}")
             self._alert(f"{what}_failed", id, reason=res.reason)

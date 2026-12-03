@@ -329,23 +329,56 @@ def test_another_ids_link_at_l_waits_instead_of_orphaning(env):
     assert os.path.isfile(env.stub)
 
 
-def test_a_permanent_other_id_link_at_l_releases_the_row_to_offloaded(env):
+def _other_row(env):
     st.upsert(env.db, {"id": "other-id", "lib_path": "/x/other.mkv", "remote_path": "/r/o.mkv",
                        "nzb_path": "/n/o.nzb", "rating_key": "2", "kind": "movie", "sha256": "0" * 64})
+
+
+def _other_link_at_l(env):
+    os.unlink(env.lib)
+    os.symlink(os.path.join(os.path.dirname(env.entry), "other-id.mkv"), env.lib)
+
+
+def test_a_permanent_other_id_link_at_l_keeps_the_row_promoting(env):
+    # a name swap: handing the row back to offloaded would let the runner's reconcile fail it
+    # as "L replaced" and the orphan cleanup free the stub its own link still serves
+    _other_row(env)
 
     def hook(step):
         env.fake_tierfs()
         if step == 3:
-            os.unlink(env.lib)
-            os.symlink(os.path.join(os.path.dirname(env.entry), "other-id.mkv"), env.lib)
+            _other_link_at_l(env)
     r = env.promote(after_step=hook)
-    for _ in range(ops.OTHER_ID_WAIT_LIMIT + 1):
-        assert row(env)["state"] == "promoting"
+    for _ in range(20):
+        assert not r.ok and r.state == "promoting" and r.reason == ops.REASON_OTHER_ID_LINK
+        assert row(env)["state"] == "promoting" and int(row(env)["step"]) == 3
         r = env.promote()
-        if r.state == "offloaded":
-            break
-    assert r.state == "offloaded" and row(env)["state"] == "offloaded"
     assert row(env)["restore_note"] not in ORPHAN_NOTES and os.path.isfile(env.stub)
+    assert os.readlink(env.lib).endswith("other-id.mkv")  # never swapped over
+
+
+def test_an_other_id_link_before_the_fill_still_fills_the_stub(env):
+    # an outage stops the fill at step 0, then an arr name swap puts another row's link at L:
+    # the next promote fills the stub (its players are served wherever its link is now) and
+    # waits at the swap, whatever step the swap landed on
+    _other_row(env)
+    env.fake_tierfs()
+    r = env.promote(FakeReader(env.data, fail_times=10**6))
+    assert r.state == "promoting" and int(row(env)["step"]) == 0
+    assert not any(ln.isdigit() for ln in fill_lines(env))
+    _other_link_at_l(env)
+    r = env.promote(after_step=env.hook(expect_L=False))  # the other row's link dangles here
+    assert not r.ok and r.state == "promoting" and r.reason == ops.REASON_OTHER_ID_LINK
+    assert int(row(env)["step"]) == 3  # filled, checked and dated: only the swap waits
+    with open(env.stub, "rb") as f:
+        assert f.read() == env.data
+    assert not any(ln.startswith("failed ") for ln in fill_lines(env))
+    assert os.readlink(env.lib).endswith("other-id.mkv")
+
+
+def test_the_runner_shuffle_reason_is_the_ops_reason():
+    from tiering.offload.runner import SHUFFLE_REASON
+    assert SHUFFLE_REASON == ops.REASON_OTHER_ID_LINK
 
 
 # ---- a local write error mid-fill tells the players and stays resumable

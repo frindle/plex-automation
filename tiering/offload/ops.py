@@ -92,6 +92,9 @@ REASON_UNREADABLE = "remote unreadable"
 # The stub's own head or tail is damaged and could not be rebuilt. A local problem or a remote
 # that answered wrongly: NOT in UNOBTAINABLE_REASONS, so it never starts the lost-file flow.
 REASON_STUB_DAMAGED = "stub damaged"
+# L holds another tracked row's tierfs link (an arr rename shuffle, a name swap): the promote
+# waits at the swap and the runner alerts once (runner.SHUFFLE_REASON is the same string)
+REASON_OTHER_ID_LINK = "L is another offloaded id's link; promote waits"
 LOST_RELINK_NOTES = ("lost: re-download pending", "lost: re-download requested")
 # a "lost: re-downloaded" row is left out: the arr has a file again, often a new release, so
 # relinking the old path would restore a second version next to it
@@ -1399,15 +1402,14 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             # the swap is recorded, yet L is gone or is not the stub's inode: it was
             # replaced or deleted since; no retry can change that
             return _promote_takeover(db, id, lib, stub, fpath, head_len, step)
-        if not ours_symlink() and apply and state == "promoting" and not os.path.lexists(lib):
-            # L was renamed or removed (an arr rename): the fill needs only the stub, so it goes
-            # on; the swap waits for L (see _promote_swap) and the filled stub stays served
+        if (not ours_symlink() and apply and state == "promoting"
+                and (not os.path.lexists(lib) or _other_id_link(db, lib, id))):
+            # L was renamed or removed (an arr rename), or an arr rename shuffle put another
+            # tracked title's link there: not new media, so nothing is failed or orphaned. The
+            # fill needs only the stub, so it goes on and the filled stub serves this row's
+            # players wherever its own link now is; the swap decides (see _promote_swap)
             pass
         elif not ours_symlink():
-            if apply and state == "promoting" and _other_id_link(db, lib, id):
-                # an arr rename shuffle put another offloaded title's link at L: not a
-                # replacement by new media, so nothing is failed or orphaned; the promote waits
-                return _other_id_wait(db, id, step)
             if apply and state == "promoting" and os.path.lexists(lib):
                 # the arr put another file at L while the promote was under way (an upgrade or
                 # a re-import): no retry can change that; the orphan cleanup frees the stub
@@ -1686,24 +1688,13 @@ def _other_id_link(db, lib, id) -> bool:
     return other != id and st.get(db, other) is not None
 
 
-OTHER_ID_WAIT_LIMIT = 5
-
-
 def _other_id_wait(db, id, step):
-    """L holds another offloaded id's link (an arr rename shuffle). The promote waits; if the
-    shuffle is permanent (a name swap) it would wait for ever and the row's own link, now at
-    another path, would never be followed. After OTHER_ID_WAIT_LIMIT waits in a row, with the
-    stub already filled (step >= 3), the row goes back to offloaded so the runner's relocate
-    finds its link, as for a missing L."""
-    reason = "L is another offloaded id's link; promote waits"
-    run, _ = _strikes(db, id, "promote_swap_wait")
-    if step >= 3 and run >= OTHER_ID_WAIT_LIMIT:
-        if not st.update_if(db, id, "promoting", state="offloaded", step=7):
-            raise _StateMoved("row left state promoting before the swap wait")
-        st.log_event(db, id, "promote_swap_wait", {"reason": "another id's link at L; row released"})
-        log.warning("%s: another id's link keeps L; the filled stub waits as offloaded", id)
-        return Result(False, "offloaded", 7, reason)
-    return _stall(db, id, "promote_swap_wait", reason, "promoting", step)
+    """L holds another tracked id's link (an arr rename shuffle). The promote waits, for as
+    long as it takes, whatever its step: the row stays `promoting`, where neither the runner's
+    reconcile nor the orphan cleanup acts, so nothing is failed or freed. The runner alerts
+    once on REASON_OTHER_ID_LINK. Handing the row back to `offloaded` would not get its link
+    followed either: the relocate acts only on a missing L, and this L is not missing."""
+    return _stall(db, id, "promote_swap_wait", REASON_OTHER_ID_LINK, "promoting", step)
 
 
 def _promote_swap(db, row, lib, stub, tmp, ours_symlink):
