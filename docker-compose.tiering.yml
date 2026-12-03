@@ -98,8 +98,10 @@ services:
       # Empty: Plex's own streams are the only readers that wait for a promote; list other players here.
       TIERFS_PLAYER_COMMS: "${TIERFS_PLAYER_COMMS:-}"
       TIERFS_STREAM_COMMS: "${TIERFS_STREAM_COMMS:-}"
-      # Remote bytes per rolling 24 h for the scanner, analysis jobs and unlisted readers (0: none).
+      # Remote bytes per UTC day for the scanner, analysis jobs, Optimize and unlisted readers (0: none).
       TIERFS_BG_BYTES_PER_DAY: "${TIERFS_BG_BYTES_PER_DAY:-100GiB}"
+      # Seconds a player waits on a promote that makes no progress before reading from the remote.
+      TIERFS_FILL_STALL_S: "${TIERFS_FILL_STALL_S:-30}"
       PLEX_URL: "${TIERING_PLEX_URL:?set TIERING_PLEX_URL in .env}"
       PLEX_TOKEN: "${PLEX_TOKEN}"
       SONARR_URL: "${TIERING_SONARR_URL:?set TIERING_SONARR_URL in .env}"

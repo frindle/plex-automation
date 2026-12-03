@@ -70,3 +70,17 @@ def test_limit_from_env():
     assert bgreads.max_from_env({"TIERING_MAX_BG_READS": "7"}) == 7
     assert bgreads.max_from_env({"TIERING_MAX_BG_READS": "0"}) == 0
     assert bgreads.max_from_env({"TIERING_MAX_BG_READS": "-3"}) == 0
+
+
+def test_runner_ignores_the_tierfs_budget_file_in_the_manifests_folder(tmp_path):
+    """tierfs keeps its day's byte count as bg_budget.json next to the manifests; the runner's
+    scan of that folder must never take it for a pending manifest."""
+    import json
+    from types import SimpleNamespace
+
+    from tiering.offload.runner import Runner
+
+    (tmp_path / "bg_budget.json").write_text(json.dumps(
+        {"day": "2026-12-03", "spent_bytes": 123, "limit_bytes": 1000}))
+    fake = SimpleNamespace(cfg=SimpleNamespace(manifests=str(tmp_path)))
+    assert Runner._hash_pending(fake, "bg_budget") is False

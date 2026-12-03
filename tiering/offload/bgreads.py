@@ -9,8 +9,12 @@ too. A counter that cannot be read or written refuses a background read and neve
 viewer's.
 
 This counts the runner's own whole-file reads. Reads that come through the tierfs mount (Plex
-analysis, subtitle sync, backups) have their own rolling byte budget inside tierfs
-(TIERFS_BG_BYTES_PER_DAY, see tierfs/README.md).
+analysis, Optimize, subtitle sync, backups) have their own byte budget inside tierfs
+(TIERFS_BG_BYTES_PER_DAY, per UTC day, kept across restarts in `bg_budget.json` in the
+manifests folder; see tierfs/README.md). The two are separate on purpose: this one counts
+reads the runner starts, in whole files, over a sliding window; tierfs counts the bytes the
+mount fetched from the provider for readers the runner never sees. Neither can stand in for
+the other. The runner ignores `bg_budget.json`: it has no `pending` key, so it is not a manifest.
 """
 from __future__ import annotations
 
