@@ -118,47 +118,76 @@ def _open_db(env, db):
         return None
 
 
+def _norm(v) -> dict:
+    v = v if isinstance(v, dict) else {}
+    return {"arr": dict(v.get("arr") or {}), "plex": dict(v.get("plex") or {})}
+
+
 def _load(db) -> dict:
-    out = {"arr": {}, "plex": {}}
     if db is None:
-        return out
+        return _norm(None)
     try:
         from . import state as st
-        v = st.kv_get(db, PENDING_KV, {}) or {}
-        out["arr"], out["plex"] = dict(v.get("arr") or {}), dict(v.get("plex") or {})
+        return _norm(st.kv_get(db, PENDING_KV, {}))
     except Exception:  # noqa: BLE001
-        pass
-    return out
+        return _norm(None)
 
 
-def _save(db, store) -> None:
+def _change(db, fn) -> None:
+    """fn(store) changes the deferred scans in place, read and written in ONE write transaction:
+    the runner and a --restore CLI beside it (no runner lock) never lose each other's scan."""
     if db is None:
         return
     try:
         from . import state as st
-        st.kv_set(db, PENDING_KV, store)
+
+        def apply(v):
+            store = _norm(v)
+            fn(store)
+            return store
+        st.kv_update(db, PENDING_KV, apply, {})
     except Exception:  # noqa: BLE001
         log.warning("notify: could not save the deferred scans")
 
 
-def _cmd_key(c, body) -> str:
-    return f"{register.client_id(c)}|{body['name']}|{body.get('movieId', body.get('seriesId'))}"
+def _salt(db) -> str:
+    if db is None:
+        return ""
+    try:
+        from . import arr_guard
+        return arr_guard.salt(db)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _ident(db, c, body) -> tuple:
+    """(name, key id) of the arr a command goes to (register.arr_name, salted as arr_guard's)."""
+    kind = "radarr" if body.get("name") == "RescanMovie" else "sonarr"
+    return register.arr_name(kind, c, _salt(db))
+
+
+def _cmd_key(name, body) -> str:
+    return f"{name}|{body['name']}|{body.get('movieId', body.get('seriesId'))}"
 
 
 def _defer(db, c, body, folder, now) -> None:
     """Remember a deferred arr command and Plex folder (in memory and in the state db)."""
+    key = kid = None
+    if c is not None:
+        name, kid = _ident(db, c, body)
+        key = _cmd_key(name, body)
     with _pending_mu:
-        if c is not None:
-            _pending_arr.setdefault(_cmd_key(c, body), (now, c, body))
+        if key is not None:
+            _pending_arr.setdefault(key, (now, c, body))
         if folder is not None:
             _pending.setdefault(folder, now)
-    if db is not None:
-        store = _load(db)
-        if c is not None:
-            store["arr"].setdefault(_cmd_key(c, body), {"ts": now, "body": body})
+
+    def add(store):
+        if key is not None:
+            store["arr"].setdefault(key, {"ts": now, "body": body, "kid": kid})
         if folder is not None:
             store["plex"].setdefault(folder, now)
-        _save(db, store)
+    _change(db, add)
 
 
 def retry_pending_scans(env=None, *, plex_scan=None, healthy=None, now=None, db=None) -> dict:
@@ -172,69 +201,84 @@ def retry_pending_scans(env=None, *, plex_scan=None, healthy=None, now=None, db=
             d.close()
 
 
+def _label(body) -> str:
+    body = body if isinstance(body, dict) else {}
+    return f"{body.get('name', '?')} {body.get('movieId', body.get('seriesId'))}"
+
+
 def _retry(e, db, plex_scan, healthy, now) -> dict:
     """Run the arr commands and Plex folder scans that were deferred, but only while the stack
     (tierfs and AltMount) is healthy. Never raises. Returns {command and item id, or folder:
     result} for what it handled; nothing pending is no call. Commands and folders kept in the
-    state db by an earlier process are run too."""
+    state db by an earlier process are run too. Anything deferred more than a day ago is dropped,
+    healthy or not: an arr no longer configured, or a post that keeps failing, is not tried and
+    logged forever."""
     store = _load(db)
     with _pending_mu:
         folders = dict(_pending)
         cmds = dict(_pending_arr)
     for f, ts in store["plex"].items():
         folders.setdefault(f, ts)
-    stored_only = {k: v for k, v in store["arr"].items() if k not in cmds}
+    stored_only = {k: v for k, v in store["arr"].items() if k not in cmds and isinstance(v, dict)}
     if not folders and not cmds and not stored_only:
         return {}
     t = time.time() if now is None else now
     out = {}
-    if stored_only:
-        try:
-            by_id = {register.client_id(c): c for _n, c in register.named_clients(e)}
-        except Exception:  # noqa: BLE001
-            by_id = {}
-        for k, v in stored_only.items():
-            c = by_id.get(k.split("|", 1)[0])
-            if c is not None:
-                cmds[k] = (v.get("ts", t), c, v["body"])
-    label = lambda body: f"{body['name']} {body.get('movieId', body.get('seriesId'))}"  # noqa: E731
 
     def forget(k=None, folder=None):
         with _pending_mu:
             _pending_arr.pop(k, None)
             _pending.pop(folder, None)
-        if db is not None:
-            s2 = _load(db)
-            s2["arr"].pop(k, None)
-            s2["plex"].pop(folder, None)
-            _save(db, s2)
 
-    if not (healthy or stack_healthy)(e):
-        for f, ts in folders.items():
-            if t - ts > PENDING_MAX_AGE:
-                forget(folder=f)
-                out[f] = "dropped: stack not healthy for a day"
-        aged = set(k for k, (ts, _c, _b) in cmds.items() if t - ts > PENDING_MAX_AGE)
-        aged |= {k for k, v in stored_only.items() if t - v.get("ts", t) > PENDING_MAX_AGE}
-        for k in aged:
+        def drop(store):
+            store["arr"].pop(k, None)
+            store["plex"].pop(folder, None)
+        _change(db, drop)
+
+    for f, ts in list(folders.items()):
+        if t - ts > PENDING_MAX_AGE:
+            forget(folder=f)
+            folders.pop(f)
+            out[f] = "dropped: not run for a day"
+    for k, (ts, _c, body) in list(cmds.items()):
+        if t - ts > PENDING_MAX_AGE:
             forget(k)
-            body = (cmds.get(k) or (0, 0, store["arr"].get(k, {}).get("body") or {"name": "?"}))[2]
-            out[label(body)] = "dropped: stack not healthy for a day"
+            cmds.pop(k)
+            out[_label(body)] = "dropped: not run for a day"
+    for k, v in list(stored_only.items()):
+        if t - float(v.get("ts") or t) > PENDING_MAX_AGE:
+            forget(k)
+            stored_only.pop(k)
+            out[_label(v.get("body"))] = "dropped: not run for a day"
+    if not (healthy or stack_healthy)(e):
         return out
+    if stored_only:  # left by an earlier process: find its arr by name, else by its API key
+        try:
+            named = register.named_clients(e, salt=_salt(db))
+        except Exception:  # noqa: BLE001
+            named = []
+        for k, v in stored_only.items():
+            hits = [c for n, _kid, c in named if n == k.split("|", 1)[0]]
+            if not hits and v.get("kid"):
+                hits = [c for n, kid, c in named
+                        if kid == v["kid"] and n.split("-", 1)[0] == k.split("-", 1)[0]]
+            if len(hits) == 1 and isinstance(v.get("body"), dict):
+                cmds[k] = (float(v.get("ts") or t), hits[0], v["body"])
+            # else kept, silent: dropped after a day like any other
     for k, (_ts, c, body) in cmds.items():
         try:
             c.post("/api/v3/command", body)
-            out[label(body)] = "posted"
+            out[_label(body)] = "posted"
             forget(k)
-        except Exception as ex:  # noqa: BLE001  # kept: tried again next pass
-            out[label(body)] = f"failed: {type(ex).__name__}"
+        except Exception as ex:  # noqa: BLE001  # kept: tried again next pass, for a day
+            out[_label(body)] = f"failed: {type(ex).__name__}"
     scan = plex_scan or plex_watch.scan_path
     for f in folders:
         try:
             scan(f)
             out[f] = "scanned folder"
             forget(folder=f)
-        except Exception as ex:  # noqa: BLE001  # kept: tried again next pass
+        except Exception as ex:  # noqa: BLE001  # kept: tried again next pass, for a day
             out[f] = f"failed: {type(ex).__name__}"
     return out
 

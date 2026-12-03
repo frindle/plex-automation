@@ -272,6 +272,27 @@ def kv_set(db, key, value) -> None:
                    (key, json.dumps(value, sort_keys=True)))
 
 
+def kv_update(db, key, fn, default=None):
+    """Read, change and write one kv value in ONE write transaction (BEGIN IMMEDIATE), so two
+    processes on the same db (the runner and a `--restore` beside it) never lose each other's
+    change. fn(current value, or default) returns the new value, which is returned."""
+    if db.in_transaction:
+        db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        r = db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        new = fn(json.loads(r[0]) if r else default)
+        db.execute("INSERT INTO kv (key, value) VALUES (?, ?) "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   (key, json.dumps(new, sort_keys=True)))
+        db.commit()
+    except BaseException:
+        if db.in_transaction:
+            db.rollback()
+        raise
+    return new
+
+
 def _only_norm(p) -> str:
     p = str(p or "").strip()
     return p.rstrip("/") if len(p) > 1 else p
