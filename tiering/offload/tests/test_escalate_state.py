@@ -154,9 +154,13 @@ def test_refused_rows_are_kept_but_capped():
 def test_the_post_runs_outside_the_lock_so_other_threads_keep_going():
     entered, release = threading.Event(), threading.Event()
 
+    calls = []
+
     def slow(req, timeout=None):
-        entered.set()
-        release.wait(5)
+        calls.append(1)
+        if len(calls) == 1:  # only the first POST blocks; the second one must get through
+            entered.set()
+            release.wait(5)
         return _Res()
     r, _ = make(opener=slow)
     t = threading.Thread(target=lambda: r.note("auth", "slow-one", b"x"))
