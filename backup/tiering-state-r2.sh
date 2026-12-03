@@ -28,6 +28,10 @@
 #
 #   tiering-state-r2.sh [--dry-run]              snapshot, archive, upload, prune
 #   tiering-state-r2.sh --restore DEST [NAME]    download (newest, or NAME), verify, unpack into DEST
+#   tiering-state-r2.sh --verify-links STATE LIBDIR...   after a restore: count the library links whose
+#                                                id the restored database lacks (files demoted after
+#                                                the archive). Counts only in the log; the links go to
+#                                                a private list file. Deletes and changes nothing.
 #
 # Every host path hangs off ROOT (default empty = the real host) so tests can run
 # against a fake tree with stub docker/notify commands. See backup/README.md.
@@ -53,15 +57,20 @@ LOCK_FILE="${LOCK_FILE:-$ROOT/var/run/tiering-state-r2.lock}"
 NOTIFY_CMD="${NOTIFY_CMD:-$ROOT/usr/local/emhttp/webGui/scripts/notify}"
 DOCKER="${DOCKER:-docker}"
 STAMP="${STAMP:-$(date +%Y%m%d_%H%M)}"
+TIERFS_MOUNT="${TIERFS_MOUNT:-}"                   # where tierfs is mounted on the host; a restore refuses while it is
+MOUNTINFO="${MOUNTINFO:-/proc/self/mountinfo}"
+DANGLING_LIST="${DANGLING_LIST:-$LOCAL/dangling-links.txt}"
 NAME_RE='^tiering-state_[0-9]{8}_[0-9]{4}\.tar\.gz$'
 
-MODE=backup; DRY=0; RESTORE_DEST=""; RESTORE_NAME=""
+MODE=backup; DRY=0; RESTORE_DEST=""; RESTORE_NAME=""; VL_STATE=""
 case "${1:-}" in
   --dry-run) DRY=1 ;;
   --restore) MODE=restore; RESTORE_DEST="${2:-}"; RESTORE_NAME="${3:-}"
              [ -n "$RESTORE_DEST" ] || { echo "usage: $0 --restore DEST [NAME]" >&2; exit 64; } ;;
+  --verify-links) [ $# -ge 3 ] || { echo "usage: $0 --verify-links STATE LIBDIR..." >&2; exit 64; }
+             MODE=verify; VL_STATE="$2"; shift 2 ;;
   "") ;;
-  *) echo "usage: $0 [--dry-run | --restore DEST [NAME]]" >&2; exit 64 ;;
+  *) echo "usage: $0 [--dry-run | --restore DEST [NAME] | --verify-links STATE LIBDIR...]" >&2; exit 64 ;;
 esac
 
 STAGE=""
@@ -202,11 +211,26 @@ backup() {
   log "=== ok"
 }
 
+tierfs_mounted() { # true when a tierfs mount is live (at TIERFS_MOUNT when that is set)
+  awk -v mp="$TIERFS_MOUNT" '{ for (i = 7; i < NF && $i != "-"; i++);
+    if ($i == "-" && $(i + 2) == "tierfs" && (mp == "" || $5 == mp)) f = 1 } END { exit !f }' "$MOUNTINFO" 2>/dev/null
+}
+runner_holds_lock() { # the runner flocks <db>.lock for as long as it runs
+  local l="$RESTORE_DEST/$DB_NAME.lock"
+  [ -e "$l" ] || return 1
+  if ( exec 8<"$l" && flock -n 8 ); then return 1; fi
+  return 0
+}
+
 restore() {
   # Prints to the terminal (and the log). Never overwrites a live state folder.
   log "=== restore into $RESTORE_DEST"
   [ "$("$DOCKER" inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = "true" ] \
     && { log "container $CONTAINER is running: stop it first (docker stop $CONTAINER)"; exit 1; }
+  tierfs_mounted \
+    && { log "tierfs is still mounted${TIERFS_MOUNT:+ at TIERFS_MOUNT}: stop tierfs (and the runner) first. Nothing was restored"; exit 1; }
+  runner_holds_lock \
+    && { log "the runner still holds $RESTORE_DEST/$DB_NAME.lock: stop it first. Nothing was restored"; exit 1; }
   [ -e "$RESTORE_DEST/$DB_NAME" ] && { log "$RESTORE_DEST/$DB_NAME exists: move it away (and keep it) first"; exit 1; }
   require_crypt
   local name="$RESTORE_NAME" listing
@@ -222,14 +246,58 @@ restore() {
   gzip -t "$a" || { log "downloaded archive is corrupt"; rm -f "$a"; exit 1; }
   # --skip-old-files: never overwrite an nzb/ or manifest already in DEST
   tar -xzf "$a" --skip-old-files -C "$RESTORE_DEST" || { log "unpack failed"; rm -f "$a"; exit 1; }
-  rm -f "$a" "$RESTORE_DEST/$DB_NAME-wal" "$RESTORE_DEST/$DB_NAME-shm"
+  # a leftover -wal, -shm or -journal belongs to the database that was lost, not to this one
+  rm -f "$a" "$RESTORE_DEST/$DB_NAME-wal" "$RESTORE_DEST/$DB_NAME-shm" "$RESTORE_DEST/$DB_NAME-journal"
   [ -s "$RESTORE_DEST/$DB_NAME" ] || { log "restored $DB_NAME missing"; exit 1; }
-  log "restored $name into $RESTORE_DEST. Check ownership (chown --reference), then start $CONTAINER."
+  log "restored $name into $RESTORE_DEST. Check ownership (chown --reference), then run --verify-links, then start $CONTAINER."
   log "=== ok"
+}
+
+db_ids() { # DB (host path): every row id, one per line
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sqlite3,sys
+c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True)
+print("\n".join(r[0] for r in c.execute("SELECT id FROM files")))' "$1"
+  elif command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 -readonly "$1" 'SELECT id FROM files'
+  else
+    return 1
+  fi
+}
+
+verify_links() { # LIBDIR...: library links into the tierfs mount whose id the restored database lacks
+  log "=== verify-links"
+  [ -f "$VL_STATE/$DB_NAME" ] || { log "no $DB_NAME in the state folder"; exit 1; }
+  local ids d l t b id total=0 missing=0 nrows
+  ids=$(db_ids "$VL_STATE/$DB_NAME") || { log "cannot read $DB_NAME (needs python3 or sqlite3 on the host)"; exit 1; }
+  declare -A known=()
+  for id in $ids; do known[$id]=1; done
+  nrows=${#known[@]}
+  mkdir -p "$(dirname "$DANGLING_LIST")" && chmod 700 "$(dirname "$DANGLING_LIST")" || { log "cannot create the list folder"; exit 1; }
+  ( umask 077; : >"$DANGLING_LIST" ) || { log "cannot write the list file"; exit 1; }
+  for d in "$@"; do
+    [ -d "$d" ] || { log "library folder not found (skipped)"; continue; }
+    # readlink only: the link target is never opened, so tierfs is never asked for bytes
+    while IFS= read -r -d '' l; do
+      t=$(readlink "$l"); b=${t##*/}; id=${b%%.*}
+      [[ $id =~ ^[0-9a-f]{16}$ ]] || continue
+      total=$((total + 1))
+      [ -n "${known[$id]:-}" ] && continue
+      missing=$((missing + 1)); printf '%s\t%s\n' "$l" "$id" >>"$DANGLING_LIST"
+    done < <(find "$d" -type l -print0)
+  done
+  log "library links into tierfs: $total; rows in the restored database: $nrows; links the database lacks: $missing"
+  if [ "$missing" -eq 0 ]; then rm -f "$DANGLING_LIST"; log "=== ok"; return 0; fi
+  log "these $missing links point at files demoted after the archive: they have no row and no manifest, so they dangle. Nothing was deleted or changed"
+  log "the links are listed (one per line, private, mode 600) in $DANGLING_LIST"
+  log "to get a file back: copy its nzb/ and manifests/ files and its row from the kept old state folder (backup/README.md), or delete the link and let Radarr/Sonarr download it again"
+  log "=== done, $missing dangling"
+  return 3
 }
 
 mkdir -p "$(dirname "$LOG")" "$(dirname "$LOCK_FILE")"
 exec 9>"$LOCK_FILE"
 flock -n 9 || { echo "already running" >&2; exit 0; }
 if [ "$MODE" = restore ]; then restore 2>&1 | tee -a "$LOG"; exit "${PIPESTATUS[0]}"; fi
+if [ "$MODE" = verify ]; then verify_links "$@" 2>&1 | tee -a "$LOG"; exit "${PIPESTATUS[0]}"; fi
 backup >>"$LOG" 2>&1

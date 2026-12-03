@@ -310,5 +310,79 @@ has "logged" "unpack failed" "$(LOGF)"
 eq "download removed" "$(ls "$(LOCAL_DIR)" | grep -c '^restore-')" 0
 unset TAR_X_RC
 
+# --- restore drill: refusals while the stack runs, a leftover journal, and --verify-links
+mountinfo() { # MOUNTPOINT SOURCE: a one-line mountinfo file
+  printf '41 30 0:38 / %s rw,relatime shared:5 - fuse.tierfs %s rw,user_id=0\n' "$1" "$2" >"$R/mountinfo"
+}
+setup restore_refuses_mounted_tierfs
+run; export RUNNING=false
+mountinfo /srv/tier/fs tierfs
+export MOUNTINFO="$R/mountinfo" TIERFS_MOUNT=/srv/tier/fs
+run --restore "$R/m1"; eq "exit" "$RC" 1
+has "clear message" "tierfs is still mounted" "$(LOGF)"
+eq "nothing extracted" "$(ls "$R/m1" 2>/dev/null)" ""
+eq "nothing downloaded" "$(ls "$(LOCAL_DIR)" | grep -c '^restore-')" 0
+export TIERFS_MOUNT=/srv/other/fs
+run --restore "$R/m2"; eq "a tierfs at another mount point does not block" "$RC" 0
+unset TIERFS_MOUNT
+run --restore "$R/m3"; eq "no mount point given: any tierfs mount blocks" "$RC" 1
+mountinfo /srv/tier/fs ext4
+run --restore "$R/m4"; eq "a mount that is not tierfs does not block" "$RC" 0
+unset MOUNTINFO
+
+setup restore_refuses_running_runner
+run; export RUNNING=false
+mkdir -p "$R/r6"; : >"$R/r6/tiering.db.lock"
+flock "$R/r6/tiering.db.lock" sleep 60 & HOLD=$!
+sleep 0.5
+run --restore "$R/r6"; eq "exit" "$RC" 1
+has "clear message" "runner still holds" "$(LOGF)"
+eq "nothing extracted" "$(ls "$R/r6" | grep -vc '^tiering.db.lock$')" 0
+kill "$HOLD"; wait "$HOLD" 2>/dev/null
+run --restore "$R/r6"; eq "an unheld lock file does not block" "$RC" 0
+
+setup restore_removes_stale_journal
+run; export RUNNING=false
+mkdir -p "$R/rj"; echo junk >"$R/rj/tiering.db-journal"
+run --restore "$R/rj"; eq "exit" "$RC" 0
+[ ! -e "$R/rj/tiering.db-journal" ] && ok || bad "stale -journal left beside the restored database"
+eq "integrity" "$(python3 -c "import sqlite3;print(sqlite3.connect('$R/rj/tiering.db').execute('pragma quick_check').fetchone()[0])")" ok
+
+mklinks() { # DBFILE: ids a1,b2 known (16 hex names below); LIB holds three links into the mount and two others
+  python3 - "$1" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE files (id TEXT PRIMARY KEY, state TEXT)")
+c.executemany("INSERT INTO files VALUES (?,?)", [("aaaaaaaaaaaaaaaa", "offloaded"), ("bbbbbbbbbbbbbbbb", "offloaded")])
+c.commit()
+PY
+  LIB="$R/lib/Secret Title (2001)"; mkdir -p "$LIB"
+  ln -s /mnt/tier/fs/aaaaaaaaaaaaaaaa.mkv "$LIB/known1.mkv"
+  ln -s /mnt/tier/fs/bbbbbbbbbbbbbbbb.mkv "$LIB/known2.mkv"
+  ln -s /mnt/tier/fs/cccccccccccccccc.mkv "$LIB/lost.mkv"
+  ln -s /elsewhere/movie.mkv "$LIB/other.mkv"; echo data >"$LIB/plain.mkv"
+}
+setup verify_links_counts_and_lists
+mkdir -p "$R/vs"; mklinks "$R/vs/tiering.db"
+run --verify-links "$R/vs" "$R/lib"; eq "exit 3 when links dangle" "$RC" 3
+has "counts" "library links into tierfs: 3; rows in the restored database: 2; links the database lacks: 1" "$(LOGF)"
+has "says how to get it back" "kept old state folder" "$(LOGF)"
+has "says the arr route" "Radarr/Sonarr" "$(LOGF)"
+has "says nothing deleted" "Nothing was deleted" "$(LOGF)"
+if grep -q 'Secret\|lost.mkv\|cccccccc\|/mnt/tier' "$(LOGF)"; then bad "log names a title, path or id"; else ok; fi
+L="$(LOCAL_DIR)/dangling-links.txt"
+eq "list names the link" "$(cut -f1 "$L")" "$R/lib/Secret Title (2001)/lost.mkv"
+eq "list private" "$(stat -c %a "$L")" 600
+eq "links untouched" "$(readlink "$R/lib/Secret Title (2001)/lost.mkv")" "/mnt/tier/fs/cccccccccccccccc.mkv"
+eq "nothing deleted" "$(find "$R/lib" | wc -l)" 7
+setup verify_links_all_known
+mkdir -p "$R/vs"; mklinks "$R/vs/tiering.db"; rm "$R/lib/Secret Title (2001)/lost.mkv"
+run --verify-links "$R/vs" "$R/lib"; eq "exit 0 when all known" "$RC" 0
+has "counts" "links the database lacks: 0" "$(LOGF)"
+[ ! -e "$(LOCAL_DIR)/dangling-links.txt" ] && ok || bad "stale list kept"
+setup verify_links_usage
+run --verify-links "$R/vs"; eq "needs a library folder" "$RC" 64
+setup verify_links_no_db
+mkdir -p "$R/vs"; run --verify-links "$R/vs" "$R"; eq "no db" "$RC" 1
+
 echo "passed $PASS, failed $FAIL"
 [ "$FAIL" -eq 0 ]
