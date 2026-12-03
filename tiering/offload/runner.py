@@ -699,11 +699,8 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
-<<<<<<< HEAD
         self.guard_alerted: set = set()  # arr_guard names alerted as unmatched, once per process
-=======
         self.busy_since: dict = {}  # id -> (first, last) time a promote or demote found its lock held (until it does not)
->>>>>>> origin/main
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
         self.hash_fails: dict = {}  # id -> stopped hash builds this process
