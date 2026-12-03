@@ -104,7 +104,8 @@ print(c.execute("SELECT count(*) FROM files WHERE state=?",("offloaded",)).fetch
 }
 dropped() { # OFFLOADED MANIFESTS: true when either is under half of counts.last
   local po pm
-  read -r po pm <"$LOCAL/counts.last" 2>/dev/null || return 1
+  [ -r "$LOCAL/counts.last" ] || return 1   # first run: no baseline yet (and no error in the log)
+  read -r po pm <"$LOCAL/counts.last" || return 1
   [ $(( $1 * 2 )) -lt "${po:-0}" ] || [ $(( $2 * 2 )) -lt "${pm:-0}" ]
 }
 prune_list() { # sorted listing on stdin-as-arg: names to delete = not newest KEEP_REMOTE, not weekly keepers

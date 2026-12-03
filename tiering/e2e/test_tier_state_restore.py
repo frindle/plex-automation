@@ -224,7 +224,7 @@ def test_restored_state_serves_media_and_shows_the_recovery_point(stack):
     medias = [os.path.join(d, "Media") for d in stack.disks]
     rc, out = off.run("--verify-links", stack.state, *medias)
     assert rc == 3, out
-    text = out + off.log()
+    text = out + off.log().split("=== verify-links")[-1]  # this run's lines, not the earlier restore's
     assert "library links into tierfs: 4; rows in the restored database: 3; links the database lacks: 1" in text
     assert "kept old state folder" in text and "Radarr/Sonarr" in text and "Nothing was deleted" in text
     for secret in ("Drill", "Movies", stack.root, late_id):

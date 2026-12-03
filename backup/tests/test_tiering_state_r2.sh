@@ -123,6 +123,7 @@ eq "archive private" "$(stat -c %a "$(LOCAL_DIR)/$A")" "600"
 eq "no notification" "$(cat "$R/notify.log")" ""
 eq "live db untouched" "$(python3 -c "import sqlite3;print(sqlite3.connect('$ST/tiering.db').execute('select count(*) from files').fetchone()[0])")" 3
 has "logged ok" "=== ok" "$(LOGF)"
+if grep -q "No such file" "$(LOGF)"; then bad "first run logs a shell error for the missing counts.last"; else ok; fi
 has "counts logged" "offloaded rows: 2, manifests: 1" "$(LOGF)"
 eq "counts remembered" "$(cat "$(LOCAL_DIR)/counts.last")" "2 1"
 stage_gone
