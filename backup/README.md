@@ -74,12 +74,21 @@ R2 bills $0.015 per GB-month above the free 10 GB, and `appdata-backup` already 
 
 **Install:** `mkdir -p /boot/config/plugins/user.scripts/scripts/tiering-state-r2 && cp backup/tiering-state-r2.sh /boot/config/plugins/user.scripts/scripts/tiering-state-r2/script`, dry run first, then cron `30 6 * * *`: after the demote window (`TIERING_DEMOTE_WINDOW`, default 02:00-06:00) so the run does not overlap live demotes.
 
-**Recovery point:** the archive is a night old. A file demoted after the snapshot has its manifest and NZB only in the live state folder, so keep the damaged folder (below). Files demoted in the window are covered by the 06:30 run the same morning. The crypt remote is the one made for the Plex DB backup; no new setup.
+**Recovery point, in plain words:** a restore puts the tier back as it was when the archive was made, and no later. The archive runs once a night. Any file demoted after that run has its row, manifest and NZB only in the live state folder, so after a restore it has no row and no manifest, and its library link dangles (Plex and the arrs see a broken link). Everything demoted before the archive reads through the mount again, with the right bytes, and promotes whole. Nothing is lost for good if you keep the damaged state folder: move it aside, never delete it, until every dangling link is dealt with (see "Files demoted after the archive").
+
+**Schedule:** run it once, after the demote window ends (`TIERING_DEMOTE_WINDOW`, default 02:00-06:00), so the archive holds the whole night's demotes and the run does not overlap live ones. Cron `30 6 * * *`. If you change the window, move the cron with it. The crypt remote is the one made for the Plex DB backup; no new setup.
 
 ## Restore
-1. `docker stop tiering` (the script refuses to restore while it runs).
-2. Move the damaged state folder contents to a side folder and KEEP it. Files demoted after the archive have their manifests and NZBs only there, and their library symlinks dangle after the restore until you copy those `nzb/` and `manifests/` files back. `DEST/tiering.db` must not exist.
-3. `bash tiering-state-r2.sh --restore "$TIERING_STATE_DIR"` for the newest archive, or add an archive name as a third argument. It downloads, checks the gzip, unpacks without overwriting files already in DEST (`--skip-old-files`) and removes any stale `-wal`/`-shm`. A failed unpack deletes the download.
-4. Match ownership (`chown -R --reference=<state folder> ...`), then `docker start tiering`.
+1. Stop the tier: `docker stop tiering`. The script refuses to restore while the container runs, while tierfs is still mounted, or while a runner still holds `tiering.db.lock` in the folder, and says which. Set `TIERFS_MOUNT` (the host path of the mount, the `fs` folder in the compose layout) in the script's settings so it checks the right mount; without it any tierfs mount on the host blocks a restore.
+2. Move the damaged state folder's contents to a side folder and KEEP it. `DEST/tiering.db` must not exist.
+3. `bash tiering-state-r2.sh --restore "$TIERING_STATE_DIR"` for the newest archive, or add an archive name as a third argument. It downloads, checks the gzip, unpacks without overwriting files already in DEST (`--skip-old-files`: a newer `nzb/` or `manifests/` file on disk stays) and removes any stale `-wal`, `-shm` and `-journal` beside the database, so the snapshot's rows are the only rows. A failed unpack deletes the download.
+4. Match ownership (`chown -R --reference=<state folder> ...`).
+5. Check the library: `bash tiering-state-r2.sh --verify-links "$TIERING_STATE_DIR" /mnt/disk1/Media /mnt/disk2/Media ...` (the folders the library links live in). It reads link targets only (never the files, so nothing is pulled from Usenet) and prints counts only: no titles, no paths. Exit 0: every link has a row. Exit 3: some links point at files demoted after the archive; their links and ids are in `dangling-links.txt` in the local archive folder (private, mode 600). It deletes and changes nothing.
+6. `docker start tiering`.
 
-Test: `bash backup/tests/test_tiering_state_r2.sh` (CI runs it). Never run it on the Mac.
+## Files demoted after the archive
+Take the ids from `dangling-links.txt` (second column) and either:
+- **Bring them back from the kept old folder.** Copy each id's `manifests/<id>.json` and `manifests/<id>.chunks` and its NZB files (the `nzb_path` and `nzb_path2` of its old row) into the restored folder without overwriting anything (`cp -n`), then copy its row, with the container still stopped: `ATTACH 'OLD/tiering.db' AS old; INSERT OR IGNORE INTO files SELECT * FROM old.files WHERE id IN ('<id>', ...);` run in the tiering image's python (or any sqlite3) against the restored `tiering.db`. After `docker start tiering` the file reads through the mount and promotes like any other (the e2e drill does exactly this).
+- **Or download them again.** Delete the dangling link (only after you decided this), and let Radarr/Sonarr search for the file again.
+
+Tests: `bash backup/tests/test_tiering_state_r2.sh` (CI runs it) and the restore drill `tiering/e2e/test_tier_state_restore.py` (CI runs it in the tiering-e2e job, on the real tierfs mount): it backs up three offloaded files, loses the state folder, restores, and reads and promotes them through the mount. Never run them on the Mac.
