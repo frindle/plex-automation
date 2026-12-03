@@ -603,7 +603,7 @@ class _Racy:
 
 def test_two_processes_deferring_at_once_keep_both_scans(arr, tmp_path):
     path = str(tmp_path / "r.db")
-    d1, d2 = st.open_db(path), st.open_db(path)
+    d1 = st.open_db(path)
 
     class C:
         def __init__(self, i):
@@ -619,7 +619,7 @@ def test_two_processes_deferring_at_once_keep_both_scans(arr, tmp_path):
         notify.notify_from_env({"TIERING_NOTIFY_HEALTH_WAIT_S": "0"}, radarrs=[C(i)], sonarrs=[],
                                healthy=lambda e: False, sleep=lambda s: None, db=d)(
             {"kind": "movie"}, f"/d/m/M{i}/f.mkv")
-    racy = _Racy(d1, lambda: defer(d2, 2))
+    racy = _Racy(d1, lambda: defer(st.open_db(path), 2))  # another process: its own connection
     defer(racy, 1)
     racy._th.join(30)
     ids = sorted(v["body"]["movieId"] for v in st.kv_get(d1, notify.PENDING_KV)["arr"].values())
