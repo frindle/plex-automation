@@ -102,6 +102,8 @@ class _PlexHandler(_Q):
         u = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(u.query)
         o.requests += 1
+        if o.delay:
+            time.sleep(o.delay)
         if o.fail:
             return self._json({}, 500)
         start = int(self.headers.get("X-Plex-Container-Start") or 0)
@@ -137,6 +139,7 @@ class FakePlex(fk._Server):
         self.plays = []
         self.sessions = set()
         self.fail = False
+        self.delay = 0.0  # seconds every answer waits (holds the runner pass that is reading Plex)
         self.requests = 0
         super().__init__(_PlexHandler)
 

@@ -372,14 +372,17 @@ def takedown_until_new_file(stack, f, **env):
     gone = os.path.join(stack.remote, f["remote"])
     os.rename(gone, gone + ".gone")
     stack.age_weekly()
-    # The weekly check flags the row at the first provider that misses an article, and the next
-    # runner pass promotes it (state 'promoting') before the second provider is asked: the second
-    # flag's write then fails and the lost verdict is skipped (weekly.py, flag/write). A long pass
-    # spacing lets the check finish both providers before that pass, so the test sees the verdict.
-    stack.start(**{"TIERING_PASS_SECONDS": "20", **env})
+    # The weekly check flags the row at the first provider that misses an article. If a runner pass
+    # reads that flag before the check has asked the second provider, the pass promotes the row
+    # ('promoting'); the second flag's write then fails and the lost verdict is skipped (weekly.py,
+    # flag/write). The pass reads Plex right after it starts the check, so holding Plex lets the
+    # check (milliseconds on the stand-in NNTP) finish both providers before the pass sees a flag.
+    stack.plex.delay = 2.0
+    stack.start(**env)
     S.wait_until(lambda: stack.radarr.commands, 120,
                  what=lambda: f"the arr to be asked for a new copy; events {kinds(stack, f)}\n"
                  + stack.log_tail(25))
+    stack.plex.delay = 0.0
     assert stack.radarr.commands[0]["name"] == "MoviesSearch"
     assert str(stack.row(f)["restore_note"]).startswith("lost:"), stack.row(f)
     assert stack.row(f)["state"] == "failed"
