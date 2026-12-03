@@ -254,6 +254,7 @@ def test_a_failed_line_left_by_a_cut_short_promote_is_dropped_on_resume(env):
     fp = ops.fill_path(os.path.dirname(env.manifest), ID)
     with open(fp, "wb") as f:  # the cut-short promote had only its failed line; the middle is to fetch
         f.write(b"failed 0\n")
+    damage_head(env)  # the stub repair reads the remote before _fill_middle ever starts
     seen = []
 
     class Watching(FakeReader):
