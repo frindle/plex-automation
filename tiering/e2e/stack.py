@@ -664,6 +664,8 @@ class Stack:
         live = {r["id"] for r in self.rows() if r["state"] != "whole"}
         for d in self.stub_roots + [self.manifests]:
             for n in os.listdir(d):
+                if n == "bg_budget.json":
+                    continue  # tierfs's count of the day's background reads, not a manifest
                 if n.split(".")[0] not in live:
                     out.append(os.path.join(d, n))
         return out

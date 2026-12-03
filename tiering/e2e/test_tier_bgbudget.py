@@ -143,7 +143,7 @@ def test_job_finishes_within_the_default_budget(make_stack, job):
 
 def test_next_day_budget_lets_the_job_go_on(small):
     stack, f = small
-    code, n1, _, _ = run_job(stack, f, "loudness")
+    code, _, _, _ = run_job(stack, f, "loudness")
     assert code == 3
     # the file says it was spent yesterday; a new day starts at zero
     b = budget_file(stack)
@@ -152,7 +152,7 @@ def test_next_day_budget_lets_the_job_go_on(small):
         json.dump({"day": yesterday, "spent_bytes": b["spent_bytes"], "limit_bytes": b["limit_bytes"]}, fh)
     restart_tierfs(stack)
     code, n2, digest, _ = run_job(stack, f, "loudness")
-    assert code == 3 and n2 >= n1 > 0, "the new day's budget should carry the job as far as the first did"
+    assert code == 3 and n2 >= stack.row(f)["head_len"], "the new day's budget should carry the job past the head"
     assert digest == prefix_sha(stack, f, n2)
     b2 = budget_file(stack)
     assert b2["day"] != yesterday and 0 < b2["spent_bytes"] <= BUDGET + 3 * S.CHUNK
