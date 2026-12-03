@@ -526,7 +526,8 @@ def test_two_guards_never_interleave(arr, db, tmp_path):
     import time as _t
     with open(str(tmp_path / "s.db") + ".arr_guard.lock", "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)  # another process is mid-check
-        th = threading.Thread(target=run, args=(db, arr, False))
+        th = threading.Thread(  # its own connection: sqlite keeps one per thread
+            target=lambda: run(st.open_db(str(tmp_path / "s.db")), arr, False))
         th.start()
         _t.sleep(0.5)
         assert arr.puts == 0 and th.is_alive()
