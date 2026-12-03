@@ -18,6 +18,8 @@ normal row), fail and unfail (steps for a job); and the other ways Plex and the 
 file: T (server transcode), S (seek past the head and back), Z (long pause, resume), M (two streams at
 once), P (Plex's own analysis and scan), R (arr refresh and rescan), K (audio and subtitle tracks),
 W (demotes hold while a watched file is fetched), audit (nothing left dangling).
+One run at a time (a lock beside the pending-undo file; a second run exits 4). Every run first replays the undos a
+killed run left; `pending-undo` lists them, `discard-undo <key>...` drops them unreplayed (see parity.py).
 Environment: PLEX_URL, PLEX_TOKEN (container), TIERING_DB, TIERFS_EVENTS, TIERING_ALERTS (container);
 E2E_SERVER_URL (the server address the PLAYER can reach), E2E_PLAYER_ID, E2E_SUBSTITUTE=1 (the
 substitute PR is deployed; D to H and N skip without it), E2E_SWAP_BUDGET_S (longest time a switch may
@@ -34,6 +36,8 @@ import hashlib
 import http.client
 import json
 import os
+import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -51,14 +55,162 @@ RESULTS = []
 MIB = 1 << 20
 
 
+def mask_paths(text):
+    """`text` with every path-like run replaced, so an OSError's message never puts a media path in the report.
+    A quoted run that holds a slash goes whole, up to the LAST quote of its kind on the line that ends a word (a
+    name may hold that quote itself, as in "a 'n' b"); an unquoted one goes to the end of its line, since a name
+    may hold spaces and nothing tells where it stops (over-masking is the safe side)."""
+    t = re.sub(r"(['\"])(?:[A-Za-z]:)?[\\/][^\n]*\1(?=[\s,;:)\].]|$)", "<path>", str(text))
+    return re.sub(r"(?:[A-Za-z]:)?/[^\n]*", "<path>", t)
+
+
+_PIPE = {"broken": False}
+
+
+def emit(text):
+    """Print one line. A closed stdout (the docker exec client was killed) must not stop the run: the cleanups
+    after it still have to happen, so the line is dropped and the rest of the run goes on."""
+    if _PIPE["broken"]:
+        return
+    try:
+        print(text, flush=True)
+    except (BrokenPipeError, OSError, ValueError):
+        _PIPE["broken"] = True
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+
+
+class Interrupted(BaseException):
+    """A SIGTERM or SIGHUP (the watchdog's kill, a closed terminal) turned into an exception, so the `finally`
+    blocks of the running scenario put things back. A BaseException: no `except Exception` swallows it."""
+
+
+_SIG = {"hit": False}
+
+
+def _on_signal(signum, frame):
+    if _SIG["hit"]:  # the cleanups the first one started must not be cut short by a second
+        return
+    _SIG["hit"] = True
+    raise Interrupted(signal.Signals(signum).name)
+
+
+def install_signal_handlers():
+    """SIGTERM and SIGHUP raise Interrupted in the main thread; SIGPIPE is ignored (a write to a closed pipe
+    then raises BrokenPipeError, which `emit` survives). Returns the previous handlers."""
+    old = {}
+    _SIG["hit"] = False
+    for name, h in (("SIGTERM", _on_signal), ("SIGHUP", _on_signal), ("SIGPIPE", signal.SIG_IGN)):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            old[sig] = signal.signal(sig, h)
+    return old
+
+
+def tierfs_healthy():
+    """True when tierfs answers on its /healthz: the runner's own probe (offload.notify.tierfs_healthy), else
+    the same GET here. Never raises; any doubt is False (a scan or an arr rescan is never run on a doubt: links
+    that dangle make Plex mark items unavailable)."""
+    try:
+        mods = _offload_mods()
+        if mods:
+            from offload import notify
+            return bool(notify.tierfs_healthy())
+        spec = os.environ.get("TIERFS_HTTP") or "127.0.0.1:9109"
+        host, _, port = spec.rpartition(":")
+        if host in ("", "0.0.0.0", "::", "[::]"):
+            host = "127.0.0.1"
+        with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def client_id(role):
+    """A client identifier that is the same on every run of this install (one Plex Devices entry per role, not
+    one per run): derived from the Plex address and the player id, never random."""
+    h = hashlib.sha1((os.environ.get("PLEX_URL", "") + "|" + PLAYER).encode()).hexdigest()[:8]
+    return f"e2e-{role}-{h}"
+
+
+PRE_RUN = None  # set by parity.register: replays the undos a killed run left (see parity.replay_pending)
+UNDO_CMDS = {}  # set by parity.register: "pending-undo" lists those undos, "discard-undo <key>..." drops some
+
+
+def pending_undo_file():
+    """Where the undos a killed run left are kept (see parity.journal_read); the run lock sits beside it."""
+    return os.environ.get("E2E_PENDING_UNDO_FILE") or "/state/sync-test/e2e-pending-undo.json"
+
+
+def pending_undo_count():
+    """How many undo records an earlier run left: 0 when there is no file, None when it is there and unreadable."""
+    try:
+        with open(pending_undo_file()) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        return None
+    return len(d) if isinstance(d, list) else None
+
+
+_LOCK = {"fd": None}
+
+
+def take_run_lock():
+    """Take the run lock, an exclusive flock on `<pending-undo file>.lock` held until the run ends: one run at a
+    time replays undos, makes changes or writes undo records. None when it is held; "busy" when another run holds it
+    (or the lock cannot be taken); "unavailable" when the lock file cannot be opened at all. The file is opened
+    read-only (a flock needs no write access), so a lock file that another user made, and that this one cannot
+    write, still locks. Without the lock no undo record is written, replayed or dropped (see run_lock_held), so a
+    run that goes on without it makes no change that needs one."""
+    try:
+        import fcntl
+    except ImportError:
+        return "unavailable"
+    path, opened = pending_undo_file() + ".lock", False
+    # read-only first (made when missing; then as it is, for a folder that cannot be written); for writing only
+    # where the file system locks no file that is opened read-only
+    for flags in (os.O_RDONLY | os.O_CREAT, os.O_RDONLY, os.O_RDWR):
+        try:
+            fd = os.open(path, flags, 0o644)
+        except OSError:
+            continue
+        opened = True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return "busy"
+        except OSError:
+            os.close(fd)
+            continue
+        _LOCK["fd"] = fd
+        return None
+    return "busy" if opened else "unavailable"
+
+
+def run_lock_held():
+    """Does this process hold the run lock? The pending-undo file is written only while it does."""
+    return _LOCK["fd"] is not None
+
+
+def release_run_lock():
+    fd, _LOCK["fd"] = _LOCK["fd"], None
+    if fd is not None:
+        os.close(fd)
+
+
 def say(kind, scn, text):
-    print(f"{kind} {scn} {text}", flush=True)
+    emit(f"{kind} {scn} {text}")
     if kind in ("PASS", "FAIL", "SKIP"):
         RESULTS.append((kind, scn))
 
 
 def detail(text):
-    print(f"DETAIL {text}", flush=True)
+    emit(f"DETAIL {text}")
 
 
 def check(scn, ok, text):
@@ -1860,10 +2012,10 @@ SCEN = {"diag": sc_diag, "up": sc_up, "state": sc_state, "AB": sc_ab, "I": sc_i,
         "T": sc_t, "S": sc_s, "Z": sc_z, "M": sc_m, "K": sc_k, "W": sc_w, "P": sc_p, "R": sc_r, "audit": sc_audit}
 
 
-def _load_extras():
-    """Register the scenario module parity.py when a scenario name is not known. It is read from the
-    file E2E_PARITY_FILE names (a job that pipes this file through stdin puts parity.py in the container
-    and sets it), else from beside this file. Never fatal."""
+def _load_extras(quiet=False):
+    """Register the scenario module parity.py (its scenarios, and the replay of the undos a killed run left). It
+    is read from the file E2E_PARITY_FILE names (a job that pipes this file through stdin puts parity.py in the
+    container and sets it), else from beside this file. Never fatal; `quiet` when no scenario of it was asked for."""
     try:
         import importlib.util
         path = os.environ.get("E2E_PARITY_FILE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.py")
@@ -1872,27 +2024,70 @@ def _load_extras():
         spec.loader.exec_module(mod)
         mod.register(sys.modules[__name__], SCEN)
     except Exception as e:
-        say("INFO", "parity", f"the parity scenarios could not be loaded ({type(e).__name__})")
+        if not quiet:
+            say("INFO", "parity", f"the parity scenarios could not be loaded ({type(e).__name__})")
 
 
 def main(argv):
-    if any(n not in SCEN for n in argv):
-        _load_extras()
+    """Run the scenarios `argv` under the run lock (a second run exits 4 at once, before it replays or runs
+    anything). The undos a killed run left are replayed first, whatever is asked for; `pending-undo` lists them and
+    `discard-undo <key>...` drops them unreplayed. Exit: 0 all passed, 1 a FAIL, 2 an unknown scenario, 3 an undo
+    could not be put back, 4 another run holds the lock, 143 a kill."""
+    install_signal_handlers()
+    why = take_run_lock()
+    if why == "busy":
+        emit("BUSY another harness run holds the run lock: nothing was replayed or run")
+        return 4
+    try:
+        if why:
+            say("INFO", "lock", "the run lock cannot be taken (no lock file can be opened beside the pending-undo "
+                "file): without it no undo record is written or replayed, so no scenario makes a change that needs one")
+        return _main(argv)
+    finally:
+        release_run_lock()
+
+
+def _main(argv):
+    interrupted = None
+    _load_extras(quiet=all(n in SCEN for n in argv))
+    if argv and argv[0] in UNDO_CMDS:
+        return UNDO_CMDS[argv[0]](argv[1:])
+    if PRE_RUN is None:
+        n = pending_undo_count()
+        if n != 0:
+            emit(f"RESTORE FAILED: {'unreadable' if n is None else n} undo record(s) left by an earlier run, and the "
+                 "parity module that replays them could not be loaded; nothing was run")
+            return 3
+    else:
+        try:
+            if not PRE_RUN():
+                emit("RESTORE FAILED: an undo left by an earlier run could not be replayed; nothing was run")
+                return 3
+        except Interrupted as e:
+            emit(f"INFO pending-undo run interrupted ({e}) while replaying earlier undos")
+            return 143
+        except Exception as e:
+            say("FAIL", "pending-undo", f"harness error: {type(e).__name__}: {mask_paths(e)[:120]}")
+            return 3
     for name in argv or ["state"]:
         if name not in SCEN:
-            print(f"unknown scenario {name}")
+            emit(f"unknown scenario {name}")
             return 2
         try:
             SCEN[name]()
         except SystemExit:
             raise
+        except Interrupted as e:  # the scenario's `finally` blocks have run by now
+            say("FAIL", name, f"interrupted by {e}: the cleanups ran")
+            interrupted = e
+            break
         except Exception as e:  # a harness bug must show as a FAIL, not a silent end
-            say("FAIL", name, f"harness error: {type(e).__name__}: {str(e)[:120]}")
+            say("FAIL", name, f"harness error: {type(e).__name__}: {mask_paths(e)[:120]}")
     p = sum(1 for k, _ in RESULTS if k == "PASS")
     f = sum(1 for k, _ in RESULTS if k == "FAIL")
     s = sum(1 for k, _ in RESULTS if k == "SKIP")
-    print(f"SUMMARY pass={p} fail={f} skip={s}", flush=True)
-    return 1 if f else 0
+    emit(f"SUMMARY pass={p} fail={f} skip={s}")
+    return 143 if interrupted else (1 if f else 0)
 
 
 if __name__ == "__main__":
