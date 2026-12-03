@@ -16,6 +16,13 @@ services:
       SONARR_UPGRADE_LABEL: "sonarr-upgrade"
       RADARR_UPGRADE_LABEL: "radarr-upgrade"
       PORT: "9876"
+      # Escalation reporter (tiering/offload/escalate.py): off unless all three are set, and dry (count and
+      # log, send nothing) until ESCALATION_MODE=on. The counts are kept in /data across restarts.
+      ESCALATION_QUEUE_URL: "${ESCALATION_QUEUE_URL:-}"
+      ESCALATION_QUEUE_TOKEN: "${ESCALATION_QUEUE_TOKEN:-}"
+      ESCALATION_REPO: "${ESCALATION_REPO:-}"
+      ESCALATION_MODE: "${ESCALATION_MODE:-}"
+      ESCALATION_STATE: "/data/escalation_state.json"
       SEEDING_DIR: "/data/Downloads/Just4Seeding"
       # Top-level folder names under Complete that /complete-orphans must
       # never delete regardless of tracked/age status -- the long-term

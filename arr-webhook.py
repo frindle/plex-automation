@@ -2335,6 +2335,7 @@ def queued_superseded_targets(torrents):
 def purge_queued_superseded(targets):
     if len(targets) > PURGE_QUEUED_MAX_BATCH:
         log.warning(f'purge: batch of {len(targets)} exceeds cap, skipping')
+        arr_health._escalate('purge-guard', 'policy', 'purge-batch-over-cap', b'batch over cap', 'purge_queued_superseded')
         return 0, []
     removed, failed = 0, []
     for t in targets:
@@ -11912,6 +11913,37 @@ def _tiering_torrents():
 
 def _tiering_keep_seeding():
     return request.args.get('keep_seeding') == '1'
+
+
+def _tiering_alert_type_only(reason):
+    """'FileNotFoundError: [Errno 2] /x' -> 'FileNotFoundError'; any other text -> 'error'; empty -> ''."""
+    if not reason:
+        return ''
+    head = reason.split(':', 1)[0].strip()
+    ok = (0 < len(head) <= 64 and head.replace('_', '').replace('.', '').isalnum() and not head[0].isdigit()
+          and head.endswith(('Error', 'Exception', 'Exit', 'Timeout', 'Warning')))
+    return head if ok else 'error'
+
+
+@app.route('/tiering/alert', methods=['POST'])
+def tiering_alert_route():
+    """Where the tiering runner's alerts (promote_failed, restub_unreadable, ...) land. The runner already
+    needs TIERING_API, so this works in production with no new secret. Body: {kind, id, detail, message}.
+    Writes one activity line (category tiering-alert, shown at /digest) and sends a Pushover push when
+    PUSHOVER_TOKEN and PUSHOVER_USER are set (a no-op otherwise). Answers 400 on a body without a kind."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not str(body.get('kind') or '').strip():
+        return jsonify({'ok': False, 'error': 'body needs a kind'}), 400
+    kind = str(body['kind'])[:64]
+    ident = str(body.get('id', ''))[:64]
+    detail = body.get('detail') if isinstance(body.get('detail'), dict) else {}
+    why = str(detail.get('reason') or detail.get('why') or '')[:200]
+    summary = f'{kind} id={ident}' + (f' ({why})' if why else '')
+    record_activity('tiering-alert', summary)
+    # the push goes to a third party: the failure's type only, never its text (paths, titles); the full text stays in the log
+    push_why = _tiering_alert_type_only(why)
+    send_pushover(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
+    return jsonify({'ok': True}), 200
 
 
 @app.route('/tiering/active-roots', methods=['GET'])
