@@ -92,7 +92,7 @@ def test_end_to_end_with_a_real_reporter(monkeypatch):
             def __exit__(s, *a):
                 return False
         return R()
-    rep = escalate.Reporter("o/r", "arr-api", "http://q.example.test", "t" * 32, opener=opener)
+    rep = escalate.Reporter("o/r", "arr-api", "http://q.example.test", "t" * 32, opener=opener, mode="on")
     monkeypatch.setattr(escalate, "shared", lambda c: rep)
     for _ in range(3):
         with pytest.raises(register.ArrError):
@@ -113,7 +113,7 @@ def _real(monkeypatch):
 
         def __exit__(s, *a):
             return False
-    rep = escalate.Reporter("o/r", "arr-api", "http://q.example.test", "t" * 32,
+    rep = escalate.Reporter("o/r", "arr-api", "http://q.example.test", "t" * 32, mode="on",
                             opener=lambda req, timeout=None: (sent.append(json.loads(req.data)), R())[1])
     monkeypatch.setattr(escalate, "shared", lambda c: rep)
     return sent

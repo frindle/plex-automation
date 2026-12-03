@@ -204,3 +204,34 @@ def test_notify_only_lane_posts_at_count_one_with_no_pointer_or_fixture():
 def test_unregistered_component_sends_nothing():
     r, sent = make("not-a-lane")
     assert r.note("auth", "auth-refused", b"x") is False and sent == []
+
+
+def test_a_step_reached_while_the_previous_post_is_in_flight_is_sent_on_the_next_note():
+    import threading
+    gate, started, sent = threading.Event(), threading.Event(), []
+
+    def opener(req, timeout=None):
+        sent.append(json.loads(req.data)["count"])
+        started.set()
+        gate.wait(5)
+        return _Res(200)
+    r = escalate.Reporter("owner/repo", "plex-api", "http://queue.example.test", "t" * 32, opener=opener,
+                          today=lambda: "2026-12-01", mode="on", sleep=lambda s: None)
+    t = threading.Thread(target=lambda: r.note("auth", "auth-refused", b"{}"))
+    t.start()
+    assert started.wait(5)
+    assert r.note("auth", "auth-refused", b"{}") is False  # 2: in flight
+    assert r.note("auth", "auth-refused", b"{}") is False  # 3: a step, but the first POST has not returned
+    gate.set()
+    t.join(5)
+    assert r.note("auth", "auth-refused", b"{}") is True  # 4: sends the step that was missed
+    assert sent == [1, 4]
+
+
+def test_reporter_default_mode_is_dry():
+    def opener(req, timeout=None):
+        pytest.fail("the default mode must not touch the network")
+    r = escalate.Reporter("owner/repo", "plex-api", "http://queue.example.test", "t" * 32, opener=opener,
+                          today=lambda: "2026-12-01", sleep=lambda s: None)
+    assert r.mode == "dry"
+    assert r.note("auth", "auth-refused", b"{}") is False

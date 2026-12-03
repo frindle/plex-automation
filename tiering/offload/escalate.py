@@ -297,7 +297,7 @@ class Reporter:
     The file is shared by components and processes: every write holds a file lock and merges what is on disk."""
 
     def __init__(self, repo: str, component: str, url: str, token: str, *, opener=None,
-                 today=lambda: dt.date.today().isoformat(), timeout: float = 5.0, mode: str = "on",
+                 today=lambda: dt.date.today().isoformat(), timeout: float = 5.0, mode: str = "dry",
                  state_path: str | None = None, retries: int = 2, sleep=time.sleep, now=time.time):
         self.repo, self.component = repo, component
         self.url, self.token = url.rstrip("/") + ROUTE, token
@@ -474,8 +474,13 @@ class Reporter:
             row["last"] = self._today()
             n = row["count"]
             retry_due = bool(row.get("pending")) and self._now() >= float(row.get("retry_at") or 0)
+            if row.get("queued") and key not in self._inflight:
+                row.pop("queued", None)
+                retry_due = True
             due = n >= min_count(self.component) and (n in POST_AT or retry_due) and key not in self._inflight
             if not due:
+                if n >= min_count(self.component) and n in POST_AT and key in self._inflight:
+                    row["queued"] = True  # a step reached while its POST is in flight: send on the next note
                 self._save()
                 return False
             # the intake takes days within 60 of today: a row older than that is sent as if it began 59 days ago

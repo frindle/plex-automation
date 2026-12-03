@@ -72,19 +72,21 @@ def test_the_bearer_token_is_not_sent_on_to_a_redirect_target():
     hits = {"b": 0, "auth": None}
 
     class B(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
+        def _hit(self):
             hits["b"] += 1
             hits["auth"] = self.headers.get("Authorization")
             self.send_response(200)
             self.end_headers()
+        do_GET = do_POST = _hit
 
         def log_message(self, *a):
             pass
     other = http.server.HTTPServer(("127.0.0.1", 0), B)
+    code = [302]
 
     class A(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
-            self.send_response(307)
+            self.send_response(code[0])
             self.send_header("Location", "http://127.0.0.1:%d/x" % other.server_port)
             self.end_headers()
 
@@ -95,11 +97,23 @@ def test_the_bearer_token_is_not_sent_on_to_a_redirect_target():
         threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         s = alerting.Sender("http://127.0.0.1:%d/a" % first.server_port, "tok", background=False)
-        assert s.send("k", "i", {}) is False
-        assert hits["b"] == 0 and hits["auth"] is None
+        for c in (302, 303):  # stock urllib follows these as a GET and keeps the Authorization header
+            code[0] = c
+            assert s.send("k", "i", {}) is False
+            assert hits["b"] == 0 and hits["auth"] is None
     finally:
         first.shutdown()
         other.shutdown()
+
+
+def test_an_outside_endpoint_gets_no_path_in_the_reason_either():
+    s = alerting.Sender("https://ntfy.example.test/t", include_paths=False)
+    b = s.body("promote_failed", "abc", {"reason": "FileNotFoundError: [Errno 2] No such file: '/mnt/user/media/Movies/Some Title (2020)/a.mkv'"})
+    assert "/mnt" not in json.dumps(b) and "Some Title" not in json.dumps(b)
+    assert b["message"] == "promote_failed id=abc (FileNotFoundError)"
+    assert s.body("k", "i", {"reason": "odd /mnt/x text"})["detail"]["reason"] == "error"
+    # the in-house route keeps the full reason
+    assert "/mnt/x" in alerting.Sender("http://a.example.test/tiering/alert").body("k", "i", {"reason": "e: /mnt/x"})["detail"]["reason"]
 
 
 def test_a_short_lived_process_delivers_its_alert_before_it_exits(tmp_path):

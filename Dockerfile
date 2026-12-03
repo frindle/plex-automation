@@ -17,6 +17,7 @@ COPY downloads_audit.py .
 COPY abandoned_audit.py .
 COPY arr_health.py .
 COPY deluge_trim.py .
+COPY seed_activity.py .
 COPY episode_retention.py .
 COPY rar_extract.py .
 COPY torrent_breakdown.py .

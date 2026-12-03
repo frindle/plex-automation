@@ -139,6 +139,7 @@ def test_remove_library_seed_info_none():
     """remove_torrent library-seed, info=None, fixture save_path under library."""
     setup({'H': {'save_path': '/data/Media/TV Shows/Foo/Season 01',
                  'seeding_time': 60*86400,
+                 'label': 'radarr',
                  'tracker_status': 'Error: Unregistered torrent'}})
     aw.remove_torrent('H')
     removes = called('core.remove_torrent')
@@ -151,8 +152,9 @@ def test_remove_library_seed_caller_info_no_save_path():
     """remove_torrent library-seed, caller passes info without save_path."""
     setup({'H': {'save_path': '/data/Media/Movies/Dune (2021)',
                  'seeding_time': 60*86400,
+                 'label': 'radarr',
                  'tracker_status': 'Error: Unregistered torrent'}})
-    caller_info = {'seeding_time': 60*86400, 'tracker_status': 'Error: Unregistered torrent'}
+    caller_info = {'seeding_time': 60*86400, 'label': 'radarr', 'tracker_status': 'Error: Unregistered torrent'}
     orig = dict(caller_info)
     aw.remove_torrent('H', info=caller_info)
     removes = called('core.remove_torrent')
@@ -165,9 +167,11 @@ def test_remove_library_seed_caller_info_has_save_path():
     """remove_torrent library-seed, caller info already has save_path."""
     setup({'H': {'save_path': '/data/Media/Movies/X (2020)',
                  'seeding_time': 60*86400,
+                 'label': 'radarr',
                  'tracker_status': 'Error: Unregistered torrent'}})
-    caller_info = {'save_path': '/data/Media/Movies/X (2020)',
+    caller_info = {'save_path': '/data/Media/Movies/X (2020)', 'label': 'radarr',
                    'seeding_time': 60*86400,
+                   'label': 'radarr',
                    'tracker_status': 'Error: Unregistered torrent'}
     aw.remove_torrent('H', info=caller_info)
     removes = called('core.remove_torrent')
@@ -181,6 +185,7 @@ def test_remove_downloads_info_none():
     """remove_torrent Downloads torrent, info=None, seeding_time high enough."""
     setup({'H': {'save_path': '/data/Downloads/Complete',
                  'seeding_time': 60*86400,
+                 'label': 'radarr',
                  'tracker_status': 'Error: Unregistered torrent'}})
     aw.remove_torrent('H')
     removes = called('core.remove_torrent')
@@ -191,6 +196,7 @@ def test_remove_downloads_low_seed_time():
     """remove_torrent Downloads torrent, seeded 1 day (below threshold)."""
     setup({'H': {'save_path': '/data/Downloads/Complete',
                  'seeding_time': 86400,
+                 'label': 'radarr',
                  'tracker_status': 'Error: Unregistered torrent'}})
     aw.remove_torrent('H')
     removes = called('core.remove_torrent')
@@ -199,7 +205,7 @@ def test_remove_downloads_low_seed_time():
 
 def test_remove_library_seed_remove_data_false():
     """remove_torrent with remove_data=False on a library path."""
-    setup({'H': {'save_path': '/data/Media/Movies/X (2020)', 'seeding_time': 60*86400}})
+    setup({'H': {'save_path': '/data/Media/Movies/X (2020)', 'seeding_time': 60*86400, 'time_since_upload': 30 * 86400, 'label': 'radarr'}})
     aw.remove_torrent('H', remove_data=False)
     removes = called('core.remove_torrent')
     assert removes == [['H', False]]
