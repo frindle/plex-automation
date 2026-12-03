@@ -26,6 +26,11 @@ class Rec:
     def note(self, cls, signal, raw, **kw):
         self.notes.append((cls, signal, kw.get("fn")))
 
+    def note_exception(self, exc, fn=None, files=None, signal=None):
+        c = escalate.classify_exception(exc)
+        if c:
+            self.note(c[0], signal or c[1], b"", fn=fn)
+
     def note_status(self, status, *a, **k):
         self.notes.append(("status", status, k.get("fn")))
 
@@ -56,7 +61,7 @@ def test_a_plex_answer_that_changed_shape_is_one_schema_note(w, rec, monkeypatch
     monkeypatch.setattr(plex_watch, "library_items", drifted)
     data, ok = w.runner._read_plex(1_000_000.0)
     assert not ok and data["items"] is None
-    assert rec.notes == [("code-fixable", "answer-shape-drift", "plex_watch.items")]
+    assert rec.notes == [("schema", "answer-shape-drift", "plex_watch.items")]
 
 
 def test_a_plex_401_is_one_needs_a_person_note(w, rec, monkeypatch):
@@ -93,7 +98,7 @@ def test_the_identity_check_refusing_an_arr_item_is_one_title_match_note(monkeyp
         rw.process(LOST_A)
     finally:
         a.close()
-    assert seen == [("code-fixable", "arr-item-mismatch", "identity_mismatch")]
+    assert seen == [("logic", "arr-item-mismatch", "identity_mismatch")]
 
 
 # ---- tiering-move and tierfs
@@ -108,11 +113,14 @@ def test_a_runner_alert_reaches_the_component_that_owns_it_once(w, monkeypatch, 
     assert seen == [comp]
 
 
-def test_a_failed_promote_in_a_real_pass_is_one_tiering_move_note(w, monkeypatch):
+def test_a_promote_that_raises_in_a_real_pass_is_one_tiering_move_note(w, monkeypatch):
     seen = comps(monkeypatch)
     w.row("a", 1, w.movie(1), "offloaded")
     w.deck = [{"ratingKey": "1"}]
-    w.promote_result["a"] = Res(False, "offloaded", reason="no")
+
+    def boom(db, row, apply, **kw):
+        raise RuntimeError("manifest unreadable")
+    w.runner.deps.promote = boom
     w.run()
     assert seen.count("tiering-move") == 1 and "tierfs" not in seen
 
@@ -209,11 +217,10 @@ def test_a_missing_budget_file_raises_nothing(w, tmp_path):
 def test_budget_file_default_follows_the_manifests_folder_and_the_env_override(monkeypatch, tmp_path):
     from offload.runner import Config
     monkeypatch.delenv("TIERFS_BG_BUDGET_FILE", raising=False)
-    monkeypatch.setenv("TIERFS_MANIFESTS", str(tmp_path))
-    c = Config.from_env(dict(os.environ))
-    assert c.bg_budget_file == str(tmp_path / "bg_budget.json")
-    monkeypatch.setenv("TIERFS_BG_BUDGET_FILE", str(tmp_path / "other.json"))
-    assert Config.from_env(dict(os.environ)).bg_budget_file == str(tmp_path / "other.json")
+    env = {"TIERING_DB": str(tmp_path / "t.db"), "TIERFS_MANIFESTS": str(tmp_path)}
+    assert Config.from_env(env).bg_budget_file == str(tmp_path / "bg_budget.json")
+    env["TIERFS_BG_BUDGET_FILE"] = str(tmp_path / "other.json")
+    assert Config.from_env(env).bg_budget_file == str(tmp_path / "other.json")
 
 
 # ---- alert reach and the --test command

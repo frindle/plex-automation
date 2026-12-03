@@ -13,7 +13,7 @@ aw = __import__('arr-webhook')
 import app_auth  # noqa: E402
 import speed_cap  # noqa: E402
 from tiering.offload import escalate  # noqa: E402
-from test_app_auth import env, get  # noqa: E402,F401
+from test_app_auth import env, get  # noqa: E402,F401,F811
 
 
 class Rec:
@@ -22,6 +22,11 @@ class Rec:
 
     def note(self, cls, signal, raw, **kw):
         self.notes.append((cls, signal, kw.get('fn')))
+
+    def note_exception(self, exc, fn=None, files=None, signal=None):
+        c = escalate.classify_exception(exc)
+        if c:
+            self.note(c[0], signal or c[1], b'', fn=fn)
 
 
 @pytest.fixture
@@ -32,11 +37,11 @@ def rec(monkeypatch):
     return r
 
 
-def test_a_rejected_token_is_one_app_auth_note_and_a_probe_is_none(env, rec):
+def test_a_rejected_token_is_one_app_auth_note_and_a_probe_is_none(env, rec):  # noqa: F811
     get()                                           # no credential: a probe, not a fault
     assert rec.notes == []
     assert get(Authorization='Bearer wrong-token-value').status_code == 403
-    assert rec.notes == [(escalate.NEEDS_PERSON, 'credential-refused', None)]
+    assert rec.notes == [('auth', 'credential-refused', None)]
     get(Authorization='Bearer wrong-token-value')   # inside the gap: not counted again
     assert len(rec.notes) == 1
 
