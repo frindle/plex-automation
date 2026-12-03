@@ -263,13 +263,13 @@ func TestPlayerWaitFallsBackToRemoteWhenPromoteStalls(t *testing.T) {
 // A promote that is moving is never cut short by the stall time.
 func TestPlayerWaitKeepsWaitingWhileThePromoteMoves(t *testing.T) {
 	w := bgSetup(t)
-	w.s.cfg.FillStall = 300 * time.Millisecond
+	w.s.cfg.FillStall = 1500 * time.Millisecond
 	h := w.open(t)
 	off := w.m.HeadLen + 9*w.m.ChunkSize
 	done := make(chan syscall.Errno, 1)
 	go func() { _, e := w.readAs(ctxPid(streamPid), h, off, 4096); done <- e }()
-	for i := int64(0); i < 4; i++ { // a line every 200 ms keeps the wait alive past the stall time
-		time.Sleep(200 * time.Millisecond)
+	for i := int64(0); i < 6; i++ { // a line every 300 ms keeps the wait alive past the stall time
+		time.Sleep(300 * time.Millisecond)
 		w.promoteChunk(t, w.m.HeadLen+i*w.m.ChunkSize)
 	}
 	w.promoteChunk(t, off)
