@@ -499,7 +499,7 @@ def test_remaining_rows_by_state_are_reported(lib):
     assert "1 failed" in "\n".join(lib.out) and "1 offloading" in "\n".join(lib.out)
     s = run(lib, apply=True)
     assert s["remaining"] == {"failed": 1, "offloading": 1}
-    assert any("1 failed, 1 offloading" in l for l in lib.out)
+    assert any("1 failed, 1 offloading" in ln for ln in lib.out)
 
 
 def test_disk_floor_defers_a_row(lib):
