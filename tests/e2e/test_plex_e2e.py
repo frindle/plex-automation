@@ -43,6 +43,10 @@ class T(unittest.TestCase):
         import plex_e2e
         cls.m = plex_e2e
 
+    def setUp(self):  # a runner that resets the environment before each test (the repo's pytest setup) undoes the above
+        os.environ["PLEX_URL"] = f"http://127.0.0.1:{self.srv.server_port}"
+        os.environ["PLEX_TOKEN"] = "tok"
+
     def test_session_parsed(self):
         s = self.m.my_session(self.m.Plex())
         self.assertEqual((s["rk"], s["state"], s["vo"], s["sizes"]), ("7", "playing", 5000, [100]))
