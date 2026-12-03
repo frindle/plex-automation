@@ -451,7 +451,7 @@ def test_a_number_starting_an_episode_title_is_not_a_range(rel, season, ep, abso
 
 def test_nonanime_name_does_not_give_an_absolute_number():
     ident = q.identity({"kind": "episode", "title": "Zorb", "series_type": "standard",
-                        "release_name": "Zorb.Show.105"})
+                        "release_name": "Zorb Show - 105 [720p]"})
     assert ident["absolute"] is None
 
 
