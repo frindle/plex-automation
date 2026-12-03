@@ -167,8 +167,11 @@ class _AmHandler(_Quiet):
         if job is not None:
             job["polls"] += 1
             if job["polls"] > o.pending_polls:
-                if o.fail:
-                    slots = [{"nzo_id": jid, "status": "Failed", "storage": ""}]
+                msg = o.fail_by_nzb.get(job.get("nzb"), o.fail_message if o.fail else None)
+                if o.fail or msg is not None:
+                    # like AltMount's SABnzbd history: Failed, with its own words as fail_message
+                    slots = [{"nzo_id": jid, "status": "Failed", "storage": "",
+                              "fail_message": msg or ""}]
                 else:
                     slots = [{"nzo_id": jid, "status": "Completed",
                               "storage": job.get("storage") or o.storage}]
@@ -200,7 +203,7 @@ class _AmHandler(_Quiet):
         if form.get("mode") != "addfile" or upload is None:
             return self._json({"status": False, "error": "bad request"})
         o.uploads.append((upload[0], upload[1]))
-        o.jobs[form["nzbname"]] = {"polls": 0, "storage": o.storage_by_nzb.get(upload[1])}
+        o.jobs[form["nzbname"]] = {"polls": 0, "nzb": upload[1], "storage": o.storage_by_nzb.get(upload[1])}
         self._json({"status": True, "nzo_ids": [form["nzbname"]]})
 
     def do_GET(self):  # the key is never accepted in a URL
@@ -213,6 +216,8 @@ class FakeAltMount(_Server):
         self.key, self.storage = key, storage
         self.storage_by_nzb = dict(storage_by_nzb or {})  # NZB bytes -> where that import lands
         self.pending_polls, self.fail = pending_polls, fail
+        self.fail_message = ""  # the fail_message of a Failed slot when `fail` is set
+        self.fail_by_nzb = {}  # NZB bytes -> fail_message: only that upload fails
         self.uploads, self.jobs, self.urls = [], {}, []
         super().__init__(_AmHandler)
 

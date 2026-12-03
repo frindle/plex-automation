@@ -80,7 +80,8 @@ def test_wrong_hash_simulating_zero_fill_fails_at_hash(world):
     world.dav.files[f"/movies/{REL}/{REL}.mkv"] = bytes(bad)
     r = world.run()
     assert not r.ok and r.reasons == ["hash_mismatch"]
-    assert world.sec.stats == 0 and world.prim.stats == 0  # stopped at the first failure
+    # stopped at the first failure: only the primary's pre-import STAT (40) ran
+    assert world.sec.stats == 0 and world.prim.stats == 40
     assert "restore_score" not in r.fields
 
 
@@ -89,13 +90,17 @@ def test_one_missing_segment_on_secondary(world):
     r = world.run()
     assert not r.ok and r.reasons == ["missing_segments_secondary"]
     assert r.steps["stat_secondary"]["missing"] == 1
-    assert world.prim.stats == 0
+    assert world.prim.stats == 40  # the pre-import STAT, reused by step 4 (not asked again)
 
 
 def test_one_missing_segment_on_primary(world):
     world.prim.ids.discard("s3@t")
     r = world.run()
-    assert not r.ok and r.reasons == ["missing_segments_primary"]
+    # 1 of 40 articles is over the 1% line: struck before AltMount is asked
+    assert not r.ok and r.reasons == ["no_exact_nzb"]
+    assert r.steps["nzb"]["rejected"] == [{"why": "missing_segments_primary"}]
+    assert r.steps["nzb"]["struck_why"] == ["missing_segments_primary"]
+    assert world.am.uploads == []
 
 
 def test_stat_login_refused_is_not_a_pass(world):
@@ -135,10 +140,12 @@ def test_no_exact_nzb_stops_before_import(world):
 
 
 def test_import_failure(world):
-    world.am.fail = True
+    world.am.fail, world.am.fail_message = True, "no media files found"
     r = world.run()
-    assert not r.ok and r.reasons == ["import_failed"]
-    assert world.dav.range_requests == 0
+    # AltMount's word alone strikes nothing: the runner's two-night rule decides
+    assert not r.ok and r.reasons == ["altmount_suspect"]
+    assert r.steps["import"]["import_fail"] == "no_media" and "struck" not in r.steps["import"]
+    assert world.dav.range_requests == 0 and len(world.am.uploads) == 1
 
 
 def test_existing_archived_nzb_is_reused(world, tmp_path):
@@ -295,4 +302,4 @@ def test_single_provider_still_fails_on_a_missing_primary_segment(world):
                       stat_primary=p, stat_secondary=None, archive_dir=world.archive)
     finally:
         p.close()
-    assert not r.ok and r.reasons == ["missing_segments_primary"]
+    assert not r.ok and r.reasons == ["no_exact_nzb"] and world.am.uploads == []
