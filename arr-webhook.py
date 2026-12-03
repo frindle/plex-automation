@@ -1947,6 +1947,7 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
     the tracker reports unregistered."""
     # Pre-fetch: know the seed time before deciding anything, even for remove_data=False.
     # A field the caller left out or passed as None is unknown and is taken from Deluge.
+    _label_known = False
     _i = {k: v for k, v in (info or {}).items() if v is not None}
     if info is not None or not remove_data:
         st0 = _i.get('seeding_time')
@@ -1956,12 +1957,13 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
                 resp = session.post(
                     f'{DELUGE_URL}/json',
                     json={'method': 'core.get_torrent_status',
-                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished', 'time_since_upload']], 'id': 9},
+                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished', 'time_since_upload', 'label']], 'id': 9},
                     timeout=10,
                 )
                 resp.raise_for_status()
                 fetched = resp.json().get('result') or {}
                 info = {**fetched, **_i}  # caller values win
+                _label_known = True
             except Exception as e:
                 log.warning(f'{torrent_hash}: status fetch failed ({e}); keeping provided info'); info = info or {}  # noqa: E702
 
@@ -1971,11 +1973,12 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
                 resp = session.post(
                     f'{DELUGE_URL}/json',
                     json={'method': 'core.get_torrent_status',
-                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished', 'time_since_upload']], 'id': 8},
+                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished', 'time_since_upload', 'label']], 'id': 8},
                     timeout=10,
                 )
                 resp.raise_for_status()
                 info = (resp.json().get('result') or {})
+                _label_known = True
             except Exception as e:
                 log.warning(f'{torrent_hash}: status fetch failed ({e}); assuming still registered — keeping files'); info = {}  # noqa: E702
         else:
@@ -1984,6 +1987,29 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
                 sp = _torrent_save_path(torrent_hash)
                 if sp is not None:
                     info = {**info, 'save_path': sp}
+    # Keep-label guard: a torrent on a never-remove label (default: adult) is never removed, by any path and for
+    # any reason (active_ok, unregistered and never-seeded do not exempt it). An unknown label defers.
+    _extra = False
+    if not _label_known and info.get('label') is None:
+        try:
+            resp = session.post(
+                f'{DELUGE_URL}/json',
+                json={'method': 'core.get_torrent_status',
+                      'params': [torrent_hash, ['label', 'time_since_upload', 'total_uploaded', 'tracker_status']], 'id': 11},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            fetched = {k: v for k, v in (resp.json().get('result') or {}).items() if v is not None}
+            info = {**fetched, **{k: v for k, v in info.items() if v is not None}}
+            _extra = True
+        except Exception as e:
+            log.warning(f'Keep-label guard {torrent_hash}: label fetch failed ({type(e).__name__}) - removal deferred')
+            record_activity('keep-label', f'torrent {torrent_hash} deferred - label unknown')
+            return DEFERRED
+    if str(info.get('label') or '').strip().lower() in _seed_activity_cfg()['keep_labels']:
+        log.warning(f'Keep-label guard {torrent_hash}: label is on the never-remove list - removal deferred')
+        record_activity('keep-label', f'torrent {torrent_hash} deferred - never-remove label')
+        return DEFERRED
     # Seed floor: no removal path may drop the entry before SEED_DAYS days of seeding.
     # Unknown seed time defers. Only a provably never-seeded partial download is exempt:
     # every field must be known, so a missing upload count or progress is not "never".
@@ -2000,28 +2026,26 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
         record_activity('seed-floor', f'torrent {torrent_hash} ({name}) deferred - seeded {days} < {SEED_DAYS}d')
         return DEFERRED
 
-    # Active-seeding guard: past the floor, a torrent that still uploaded within SEED_ACTIVE_DAYS stays. Deluge
-    # reports time_since_upload -1 when it never uploaded. An unknown value (failed fetch) defers.
+    # Active-seeding guard: past the floor, a torrent that uploaded within SEED_ACTIVE_DAYS stays. Deluge reports
+    # time_since_upload -1 for "never uploaded", which only counts as never when total_uploaded is 0 as well
+    # (deluge_trim.idle_seconds); anything unknown, including a failed fetch, defers.
     if SEED_ACTIVE_DAYS > 0 and not never and not active_ok:
-        _t0 = info.get('time_since_upload')
-        if not torrent_is_unregistered(info) and (not isinstance(_t0, (int, float)) or (
-                0 <= _t0 < SEED_ACTIVE_DAYS * 86400 and info.get('tracker_status') is None)):
+        if deluge_trim.idle_seconds(info) is None and not _extra and not torrent_is_unregistered(info):
             try:
                 resp = session.post(
                     f'{DELUGE_URL}/json',
                     json={'method': 'core.get_torrent_status',
-                          'params': [torrent_hash, ['time_since_upload', 'tracker_status']], 'id': 10},
+                          'params': [torrent_hash, ['time_since_upload', 'total_uploaded', 'tracker_status']], 'id': 10},
                     timeout=10,
                 )
                 resp.raise_for_status()
                 fetched = {k: v for k, v in (resp.json().get('result') or {}).items() if v is not None}
                 info = {**fetched, **{k: v for k, v in info.items() if v is not None}}
             except Exception as e:
-                log.warning(f'{torrent_hash}: upload-activity fetch failed ({e})')
-        tsu = info.get('time_since_upload')
-        if not torrent_is_unregistered(info) and (
-                not isinstance(tsu, (int, float)) or isinstance(tsu, bool) or 0 <= tsu < SEED_ACTIVE_DAYS * 86400):
-            ago = 'unknown' if not isinstance(tsu, (int, float)) or isinstance(tsu, bool) else f'{round(tsu / 86400, 1)}d'
+                log.warning(f'{torrent_hash}: upload-activity fetch failed ({type(e).__name__})')
+        idle = deluge_trim.idle_seconds(info)
+        if not torrent_is_unregistered(info) and (idle is None or idle < SEED_ACTIVE_DAYS * 86400):
+            ago = 'unknown' if idle is None else f'{round(idle / 86400, 1)}d'
             log.warning(f'Active seeding {torrent_hash}: last upload {ago} ago (< {SEED_ACTIVE_DAYS}d) - removal deferred')
             record_activity('seed-active', f'torrent {torrent_hash} deferred - last upload {ago} ago (< {SEED_ACTIVE_DAYS}d)')
             return DEFERRED
@@ -6742,7 +6766,10 @@ def seed_activity_scheduler():
             seed_activity_run()
         except Exception as e:
             log.warning(f'seed activity run failed ({type(e).__name__})')
-        time.sleep(SEED_ACTIVITY_INTERVAL)
+        try:
+            time.sleep(max(3600, SEED_ACTIVITY_INTERVAL))
+        except Exception:
+            time.sleep(21600)
 
 
 def refresh_metadata_on_grab(data, source):

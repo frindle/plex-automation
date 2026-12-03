@@ -12,6 +12,8 @@ import json
 import logging
 import os
 
+import deluge_trim
+
 log = logging.getLogger('seed_activity')
 
 DAY = 86400
@@ -30,6 +32,15 @@ def _csv(raw, default):
     return tuple(x.strip().lower() for x in raw.split(',') if x.strip())
 
 
+def _csv_plus(raw, default):
+    """The env list adds to the defaults, never replaces them."""
+    out = list(default)
+    for x in _csv(raw, ()):
+        if x not in out:
+            out.append(x)
+    return tuple(out)
+
+
 def make_cfg(seed_days, active_days, env=None, hnr_days=14):
     """Config dict for classify/report. Keep-labels and tracker match strings come from the environment."""
     env = os.environ if env is None else env
@@ -37,7 +48,7 @@ def make_cfg(seed_days, active_days, env=None, hnr_days=14):
         'seed_days': seed_days,
         'hnr_days': min(hnr_days, seed_days),
         'active_days': active_days,
-        'keep_labels': _csv(env.get('SEED_ACTIVITY_KEEP_LABELS'), DEFAULT_KEEP_LABELS),
+        'keep_labels': _csv_plus(env.get('SEED_ACTIVITY_KEEP_LABELS'), DEFAULT_KEEP_LABELS),
         'tl_match': _csv(env.get('SEED_ACTIVITY_TL_MATCH'), DEFAULT_TL_MATCH),
     }
 
@@ -166,14 +177,15 @@ def classify(t, hist, now, cfg):
         return 'review', (f'seeded {round(st / DAY, 1)}d: past the {hnr_days}d tracker minimum, '
                           f'not removable until {seed_days}d')
     active_days = cfg.get('active_days', 14)
-    tsu = _num(t.get('time_since_upload'))
-    if active_days > 0 and tsu is not None and 0 <= tsu < active_days * DAY:
-        return 'active', f'uploaded {round(tsu / DAY, 1)}d ago (< {active_days}d)'
-    if tsu is None:
+    # -1 means never uploaded only when total_uploaded is 0 too (deluge_trim.idle_seconds); else unknown.
+    idle = deluge_trim.idle_seconds(t)
+    if active_days > 0 and idle is not None and idle < active_days * DAY:
+        return 'active', f'uploaded {round(idle / DAY, 1)}d ago (< {active_days}d)'
+    if idle is None:
         return 'unknown', 'time since upload unknown'
-    if tsu < 0:
+    if idle == float('inf'):
         return 'safe', f'past the {seed_days}d floor and never uploaded'
-    return 'safe', f'past the {seed_days}d floor and idle {round(tsu / DAY, 1)}d'
+    return 'safe', f'past the {seed_days}d floor and idle {round(idle / DAY, 1)}d'
 
 
 def report(state, torrents, now, cfg):
@@ -183,7 +195,8 @@ def report(state, torrents, now, cfg):
     by_tracker = {v: {'tl': 0, 'other': 0} for v in VERDICTS}
     by_label = {}
     up = {7: 0, 30: 0}
-    partial = {7: False, 30: False}
+    partial_n = {7: 0, 30: 0}
+    oldest = min((s[0] for e in hashes.values() for s in _valid_samples(e)), default=None)
     rows = []
     for h, t in sorted((torrents or {}).items()):
         t = t or {}
@@ -199,7 +212,7 @@ def report(state, torrents, now, cfg):
         for d in (7, 30):
             b, p = uploaded_since(samples, now, d, cur)
             up[d] += b
-            partial[d] = partial[d] or p
+            partial_n[d] += 1 if p else 0
             gb[d] = round(b / GB, 3)
         st = _num(t.get('seeding_time'))
         tsu = _num(t.get('time_since_upload'))
@@ -216,7 +229,9 @@ def report(state, torrents, now, cfg):
         'by_tracker': by_tracker,
         'by_label': by_label,
         'uploaded_gb': {'d7': round(up[7] / GB, 2), 'd30': round(up[30] / GB, 2),
-                        'd7_partial': partial[7], 'd30_partial': partial[30]},
+                        'd7_partial': oldest is None or oldest > now - 7 * DAY,
+                        'd30_partial': oldest is None or oldest > now - 30 * DAY,
+                        'd7_partial_count': partial_n[7], 'd30_partial_count': partial_n[30]},
         'rows': rows,
     }
 

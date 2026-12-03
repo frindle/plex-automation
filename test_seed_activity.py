@@ -102,7 +102,8 @@ def test_every_verdict():
     assert v(tor(time_since_upload=0)) == 'active'
     assert v(tor(time_since_upload=None)) == 'unknown'
     assert v(tor(time_since_upload=20 * DAY)) == 'safe'
-    assert v(tor(time_since_upload=-1)) == 'safe'
+    assert v(tor(time_since_upload=-1, total_uploaded=0)) == 'safe'
+    assert v(tor(time_since_upload=-1)) == 'unknown'          # -1 with bytes uploaded is not 'never'
 
 
 def test_review_window():
@@ -136,7 +137,8 @@ def test_active_boundary_and_off():
 
 
 def test_keep_labels_env():
-    cfg = sa.make_cfg(21, 14, env={'SEED_ACTIVITY_KEEP_LABELS': 'Adult, vip'})
+    cfg = sa.make_cfg(21, 14, env={'SEED_ACTIVITY_KEEP_LABELS': 'vip'})
+    assert v(tor(label='adult'), cfg) == 'keep-label'      # the env list adds, never replaces
     assert v(tor(label='vip'), cfg) == 'keep-label'
     assert v(tor(label='radarr'), cfg) == 'safe'
 
@@ -163,7 +165,7 @@ def test_report_counts_and_rows_have_no_names_hosts():
     torrents = {
         'aa': tor(tracker_host='tracker.torrentleech.org', time_since_upload=DAY, name='Secret.Movie.2020',
                   save_path='/data/secret/path', label='radarr'),
-        'bb': tor(label='my-private-label', time_since_upload=-1),
+        'bb': tor(label='my-private-label', time_since_upload=-1, total_uploaded=0),
         'cc': tor(label='adult'),
     }
     state = {'hashes': {'aa': {'s': [[NOW - 8 * DAY, 4 * GB]]}}}
@@ -171,7 +173,10 @@ def test_report_counts_and_rows_have_no_names_hosts():
     assert rep['counts']['active'] == 1 and rep['counts']['safe'] == 1 and rep['counts']['keep-label'] == 1
     assert rep['by_tracker']['active'] == {'tl': 1, 'other': 0}
     assert rep['by_label'] == {'radarr': 1, '<other>': 1, 'adult': 1}
-    assert rep['uploaded_gb']['d7'] == 6.0 and rep['uploaded_gb']['d7_partial'] is True
+    assert rep['uploaded_gb']['d7'] == 6.0
+    # the monitor's oldest sample (8d) reaches back 7d but not 30d; only torrents without an anchor count as partial
+    assert rep['uploaded_gb']['d7_partial'] is False and rep['uploaded_gb']['d30_partial'] is True
+    assert rep['uploaded_gb']['d7_partial_count'] == 2
     text = json.dumps(rep) + sa.summary_line(rep)
     for secret in ('Secret.Movie', '/data/secret', 'torrentleech', 'tracker.example', 'my-private-label'):
         assert secret not in text, secret

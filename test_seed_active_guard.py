@@ -59,7 +59,7 @@ def fetches(box):
 def info(tsu, **kw):
     d = {'name': 'Some.Show.S01E01.1080p', 'seeding_time': 30 * DAY, 'progress': 100.0, 'total_uploaded': 5_000_000,
          'is_finished': True, 'save_path': '/data/Downloads/Complete', 'time_since_upload': tsu,
-         'tracker_status': 'Announce OK'}
+         'tracker_status': 'Announce OK', 'label': 'radarr'}
     d.update(kw)
     return d
 
@@ -90,8 +90,14 @@ def test_idle_torrent_passes(deluge):
 
 
 def test_never_uploaded_passes(deluge):
-    assert aw.remove_torrent('I2', remove_data=False, info=info(-1)) is True
+    assert aw.remove_torrent('I2', remove_data=False, info=info(-1, total_uploaded=0)) is True
     assert removed(deluge) == ['I2']
+
+
+def test_minus_one_with_uploads_defers(deluge):
+    # -1 is "never uploaded" only when total_uploaded is 0; with 5 MB uploaded it is unknown, so defer
+    assert aw.remove_torrent('I3', remove_data=False, info=info(-1)) == aw.DEFERRED
+    assert removed(deluge) == []
 
 
 def test_guard_off_with_zero_days(deluge, monkeypatch):
@@ -127,7 +133,7 @@ def test_missing_field_triggers_fetch_and_passes_when_idle(deluge):
     del t['time_since_upload']
     deluge['one']['F1'] = {'time_since_upload': 30 * DAY, 'tracker_status': 'Announce OK'}
     assert aw.remove_torrent('F1', remove_data=False, info=t) is True
-    assert fetches(deluge) == [['F1', ['time_since_upload', 'tracker_status']]]
+    assert fetches(deluge) == [['F1', ['time_since_upload', 'total_uploaded', 'tracker_status']]]
     assert removed(deluge) == ['F1']
 
 
@@ -165,3 +171,48 @@ def test_idle_at_15_days_is_deferred_even_with_active_ok(deluge):
     assert aw.remove_torrent('R1', remove_data=False, info=t) == aw.DEFERRED
     assert aw.remove_torrent('R1', remove_data=False, info=t, active_ok=True) == aw.DEFERRED
     assert removed(deluge) == []
+
+
+def test_keep_label_never_removed_by_any_path(deluge):
+    for kw in ({}, {'active_ok': True}):
+        assert aw.remove_torrent('L1', remove_data=False, info=info(40 * DAY, label='Adult'), **kw) == aw.DEFERRED
+    # not exempted by unregistered or by never-seeded
+    t = info(40 * DAY, label='adult', tracker_status='Error: Unregistered torrent')
+    assert aw.remove_torrent('L2', remove_data=False, info=t) == aw.DEFERRED
+    p = info(-1, label='adult', seeding_time=0, progress=12.0, total_uploaded=0, is_finished=False)
+    assert aw.remove_torrent('L3', remove_data=False, info=p) == aw.DEFERRED
+    assert removed(deluge) == []
+    rows = [json.loads(line) for line in open(os.environ['ACTIVITY_LOG']) if line.strip()]
+    assert 'keep-label' in [r['category'] for r in rows]
+
+
+def test_keep_label_fetched_when_missing(deluge):
+    t = info(40 * DAY)
+    del t['label']
+    deluge['one']['L4'] = {'label': 'adult', 'time_since_upload': 40 * DAY, 'total_uploaded': 5, 'tracker_status': 'x'}
+    assert aw.remove_torrent('L4', remove_data=False, info=t) == aw.DEFERRED
+    assert removed(deluge) == []
+
+
+def test_label_fetch_failure_defers(deluge):
+    t = info(40 * DAY)
+    del t['label']
+    deluge['fail'] = True
+    assert aw.remove_torrent('L5', remove_data=False, info=t) == aw.DEFERRED
+    assert removed(deluge) == []
+
+
+def test_other_label_fetched_and_removed(deluge):
+    t = info(40 * DAY)
+    del t['label']
+    deluge['one']['L6'] = {'label': 'radarr', 'time_since_upload': 40 * DAY, 'total_uploaded': 5, 'tracker_status': 'x'}
+    assert aw.remove_torrent('L6', remove_data=False, info=t) is True
+
+
+def test_fetch_failure_log_has_no_exception_text(deluge, caplog):
+    t = info(None)
+    del t['time_since_upload']
+    deluge['fail'] = True
+    with caplog.at_level('WARNING'):
+        aw.remove_torrent('F9', remove_data=False, info=t)
+    assert 'deluge down' not in ' '.join(caplog.messages)
