@@ -3474,6 +3474,20 @@ def _save_upgrade_state(state):
     except Exception as e:
         log.warning(f'[upgrade-batches] failed to persist state: {e}')
 
+_upgrade_state_lock = threading.RLock()
+
+
+def _update_upgrade_state(mutate):
+    """The one way to write the upgrade state file: under the lock, re-read it from disk, let `mutate(state)`
+    change only what the caller owns, save, and return the saved dict. A caller that read the file earlier (a
+    bulk search waits minutes in between) never writes its stale copy back over another writer's keys. Never
+    hold anything slow (HTTP, SABnzbd, Deluge) inside `mutate`."""
+    with _upgrade_state_lock:
+        state = _load_upgrade_state()
+        mutate(state)
+        _save_upgrade_state(state)
+        return state
+
 def weekly_quota_state(state, now=None):
     """Shared radarr+sonarr upgrade quota for the rolling 7-day window.
 
@@ -3507,9 +3521,10 @@ def record_upgrades_found(state, n):
     persists via _save_upgrade_state. Does NOT enforce the cap itself --
     callers check WEEKLY_UPGRADE_QUOTA - entry['count'] before deciding
     whether to run a pass."""
-    entry = weekly_quota_state(state)
-    state['quota'] = {'count': entry.get('count', 0) + n, 'week_start': entry['week_start']}
-    _save_upgrade_state(state)
+    def add(st):
+        entry = weekly_quota_state(st)
+        st['quota'] = {'count': entry.get('count', 0) + n, 'week_start': entry['week_start']}
+    state.update(_update_upgrade_state(add))
 
 def _save_seed_state(state):
     try:
@@ -5973,13 +5988,12 @@ def radarr_bulk_search(limit=None):
             return
         batch, next_cursor = pick_upgrade_batch(movie_ids, entry.get('cursor', 0), _pass_size(limit),
                                                 wanted, in_lane)
-        batch = skip_dangling_offloads('Radarr', batch, {m['id']: m.get('path') for m in monitored})
         # Refresh + rescan first, then search only what still needs it after that.
         confirmed = refresh_and_confirm('radarr', batch)
         if confirmed is None:
             log.warning('Radarr bulk search: refresh failed; skipping this pass without advancing the cursor')
             return
-        batch = confirmed
+        batch = skip_missing_offloads('Radarr', confirmed, {m['id']: m.get('path') for m in monitored})
         log.info(f'Radarr bulk search: {len(batch)} of {len(wanted)} upgradable movies this pass '
                  f'(cursor -> {next_cursor})')
         try:
@@ -5998,8 +6012,8 @@ def radarr_bulk_search(limit=None):
             pass
         except Exception as e:
             log.error(f'Radarr bulk search pass failed: {e}')
-        state['radarr'] = {'cursor': next_cursor, 'last_run': datetime.now(timezone.utc).isoformat()}
-        _save_upgrade_state(state)
+        done = {'cursor': next_cursor, 'last_run': datetime.now(timezone.utc).isoformat()}
+        _update_upgrade_state(lambda st: st.__setitem__('radarr', done))
     except Exception as e:
         log.error(f'Radarr bulk search failed: {e}')
 
@@ -6138,12 +6152,11 @@ def sonarr_bulk_search(limit=None):
             return
         batch, next_cursor = pick_upgrade_batch(series_ids, entry.get('cursor', 0), _pass_size(limit),
                                                 wanted, in_lane)
-        batch = skip_dangling_offloads('Sonarr', batch, {x['id']: x.get('path') for x in monitored})
         confirmed = refresh_and_confirm('sonarr', batch)
         if confirmed is None:
             log.warning('Sonarr bulk search: refresh failed; skipping this pass without advancing the cursor')
             return
-        batch = confirmed
+        batch = skip_missing_offloads('Sonarr', confirmed, {x['id']: x.get('path') for x in monitored})
         log.info(f'Sonarr bulk search: {len(batch)} of {len(wanted)} series with upgrades or gaps this pass '
                  f'(cursor -> {next_cursor})')
         for series_id in batch:
@@ -6157,8 +6170,8 @@ def sonarr_bulk_search(limit=None):
                 r.raise_for_status()
             except Exception as e:
                 log.error(f'Sonarr SeriesSearch for series {series_id} failed: {e}')
-        state['sonarr'] = {'cursor': next_cursor, 'last_run': datetime.now(timezone.utc).isoformat()}
-        _save_upgrade_state(state)
+        done = {'cursor': next_cursor, 'last_run': datetime.now(timezone.utc).isoformat()}
+        _update_upgrade_state(lambda st: st.__setitem__('sonarr', done))
     except Exception as e:
         log.error(f'Sonarr bulk search failed: {e}')
 
@@ -6438,9 +6451,8 @@ def monthly_search_scheduler():
                      + ', starting monthly cycle')
             monthly_upgrade_cycle(service, limit=free)
             # Reload: the cycle may have advanced the shared quota on disk.
-            state = _load_upgrade_state()
-            state['next_service'] = 'sonarr' if service == 'radarr' else 'radarr'
-            _save_upgrade_state(state)
+            nxt = 'sonarr' if service == 'radarr' else 'radarr'
+            _update_upgrade_state(lambda st: st.__setitem__('next_service', nxt))
         time.sleep(3600)  # check every hour
 
 
@@ -6600,7 +6612,7 @@ def _cap_new_upgrade_grab(source, download_id):
 # held job stays in the lane (tracked by nzo id, still in SABnzbd's queue) until it leaves the queue.
 USENET_LOW_PRIORITY = -1
 USENET_COUNTED_KEEP_DAYS = 8
-_usenet_state_lock = threading.RLock()
+_usenet_state_lock = _upgrade_state_lock
 
 
 def _usenet_throttle_sab():
@@ -6613,7 +6625,7 @@ def _usenet_throttle_sab():
 
 def usenet_counted_since(stamp):
     """How many Usenet upgrades were counted against the quota at or after `stamp` (naive-UTC ISO), for the cycle summary."""
-    with _usenet_state_lock:
+    with _upgrade_state_lock:
         counted = _load_upgrade_state().get('usenet_counted') or {}
         return sum(1 for t in counted.values() if str(t) >= stamp)
 
@@ -6624,43 +6636,54 @@ def usenet_lane_count():
     sab = _usenet_throttle_sab()
     if sab is None:
         return 0
-    with _usenet_state_lock:
-        state = _load_upgrade_state()
-        lane = state.get('usenet_lane') or {}
-        if not lane:
-            return 0
-        try:
-            queued = {str(s.get('nzo_id') or '').lower() for s in sab.queue()}
-        except Exception as e:  # noqa: BLE001
-            log.warning(f'Usenet upgrade lane count failed: {type(e).__name__}')
-            return None
-        keep = {h: t for h, t in lane.items() if h in queued}
-        if len(keep) != len(lane):
-            state['usenet_lane'] = keep
-            _save_upgrade_state(state)
-        return len(keep)
+    lane = dict(_load_upgrade_state().get('usenet_lane') or {})
+    if not lane:
+        return 0
+    try:
+        queued = {str(s.get('nzo_id') or '').lower() for s in sab.queue()}      # no lock held across the SAB call
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'Usenet upgrade lane count failed: {type(e).__name__}')
+        return None
+    gone = [h for h in lane if h not in queued]
+    if gone:
+        def prune(st):
+            cur = dict(st.get('usenet_lane') or {})
+            for h in gone:
+                cur.pop(h, None)
+            st['usenet_lane'] = cur
+        _update_upgrade_state(prune)
+    return len(lane) - len(gone)
 
 
-def _usenet_track(download_id, now=None):
-    """Count one Usenet upgrade against the weekly quota and add it to the lane, once per nzo id. Returns False
-    when it was already counted."""
+def _usenet_track(download_id, now=None, lane=None, check=False):
+    """Count one Usenet upgrade against the weekly quota and add it to the lane, once per nzo id, as one locked
+    read-modify-write. With check=True it counts only while the quota has room and `lane` (the lane count read
+    just before, None = unreadable, which keeps) is under the cap. Returns 'dup', 'noroom' or 'tracked'."""
     now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-    with _usenet_state_lock:
-        state = _load_upgrade_state()
+    result = []
+
+    def track(state):
         counted = state.get('usenet_counted') or {}
         if download_id in counted:
-            return False
+            result.append('dup')
+            return
+        quota = weekly_quota_state(state, now)
+        if check and (WEEKLY_UPGRADE_QUOTA - quota.get('count', 0) <= 0
+                      or (lane is not None and UPGRADE_LANE_MAX > 0 and lane >= UPGRADE_LANE_MAX)):
+            result.append('noroom')
+            return
         cutoff = now - timedelta(days=USENET_COUNTED_KEEP_DAYS)
         counted = {h: t for h, t in counted.items() if str(t) >= cutoff.isoformat()}
         counted[download_id] = now.isoformat()
-        quota = weekly_quota_state(state, now)
         state['quota'] = {'count': quota.get('count', 0) + 1, 'week_start': quota['week_start']}
         state['usenet_counted'] = counted
-        lane = dict(state.get('usenet_lane') or {})
-        lane[download_id] = now.isoformat()
-        state['usenet_lane'] = lane
-        _save_upgrade_state(state)
-        return True
+        cur = dict(state.get('usenet_lane') or {})
+        cur[download_id] = now.isoformat()
+        state['usenet_lane'] = cur
+        result.append('tracked')
+
+    _update_upgrade_state(track)
+    return result[0]
 
 
 def _arr_queue_record_id(source, download_id):
@@ -6720,21 +6743,17 @@ def usenet_upgrade_gate(source, download_id):
         sab = _usenet_throttle_sab()
         if sab is None:
             return 'off'
-        with _usenet_state_lock:
-            state = _load_upgrade_state()
-            if download_id in (state.get('usenet_counted') or {}):
-                return 'dup'
-            quota_room = WEEKLY_UPGRADE_QUOTA - weekly_quota_state(state).get('count', 0) > 0
-            lane = upgrade_lane_count() if (quota_room and UPGRADE_LANE_MAX > 0) else 0
-            if not quota_room:
-                room = False
-            elif lane is None:
-                room = True           # the lane could not be read: never drop on a guess
-                log.warning(f'{source}: upgrade lane unreadable; keeping Usenet upgrade {download_id}')
-            else:
-                room = UPGRADE_LANE_MAX <= 0 or lane < UPGRADE_LANE_MAX
-            if room:
-                _usenet_track(download_id)
+        state = _load_upgrade_state()
+        if download_id in (state.get('usenet_counted') or {}):
+            return 'dup'
+        quota_room = WEEKLY_UPGRADE_QUOTA - weekly_quota_state(state).get('count', 0) > 0
+        lane = upgrade_lane_count() if (quota_room and UPGRADE_LANE_MAX > 0) else 0    # network: no lock held
+        if quota_room and lane is None:
+            log.warning(f'{source}: upgrade lane unreadable; keeping Usenet upgrade {download_id}')
+        res = _usenet_track(download_id, lane=lane, check=True)     # the quota and the lane are rechecked under the lock
+        if res == 'dup':
+            return 'dup'
+        room = res == 'tracked'
         if room:
             _usenet_set_low(sab, download_id)
             log.info(f'{source}: Usenet upgrade {download_id} counted and set to Low priority')
@@ -6801,14 +6820,37 @@ def _offload_links(arr_path):
     return out
 
 
+_EP_TOKEN = re.compile(r'(?i)(?<![a-z0-9])s(\d+)[ ._-]?e(\d+)((?:-?e\d+|-\d+)*)')
+
+
+def _name_episodes(name):
+    """The (season, episode) pairs a file name carries: S01E02, S1E2, S01E01E02, S01E01-E02, S01E01-02 (specials
+    are season 0). Exact numbers, no digit allowed on either side, leading zeros optional."""
+    out = set()
+    for m in _EP_TOKEN.finditer(name):
+        season = int(m.group(1))
+        out.add((season, int(m.group(2))))
+        for n in re.findall(r'\d+', m.group(3)):
+            out.add((season, int(n)))
+    return out
+
+
+def _episodes_offloaded(links, eps):
+    """The wanted (season, episode) pairs that have an offload link among `links` ([(name, resolves)])."""
+    have = set()
+    for name, _ok in links:
+        have |= _name_episodes(name)
+    return {e for e in eps if e in have}
+
+
 def grab_target_offloaded(data, source):
     """True when the item a non-upgrade grab targets is offloaded, False when it is not, None when unknown.
-    Sonarr: a symlink in the series folder whose name has the SxxEyy of a grabbed episode. Radarr: any video
-    symlink in the movie folder."""
+    Sonarr: only when EVERY episode the grab covers has an offload link (a pack with a missing episode must go
+    through). Radarr: any video symlink in the movie folder."""
     if source == 'Sonarr':
         path = (data.get('series') or {}).get('path')
         eps = [(e.get('seasonNumber'), e.get('episodeNumber')) for e in data.get('episodes') or []]
-        eps = [(s, n) for s, n in eps if isinstance(s, int) and isinstance(n, int)]
+        eps = {(s, n) for s, n in eps if isinstance(s, int) and isinstance(n, int)}
         if not path or not eps:
             return None
     else:
@@ -6821,11 +6863,7 @@ def grab_target_offloaded(data, source):
         return None
     if source != 'Sonarr':
         return bool(links)
-    for name, _ok in links:
-        for s, n in eps:
-            if re.search(rf'(?i)s0*{s}[ ._-]?e(?:\d+[-e ]*)*?0*{n}(?!\d)', name):
-                return True
-    return False
+    return _episodes_offloaded(links, eps) == eps
 
 
 def drop_offloaded_regrab(data, source, download_id):
@@ -6849,18 +6887,39 @@ def drop_offloaded_regrab(data, source, download_id):
     return False
 
 
-def skip_dangling_offloads(kind, batch, paths):
-    """`batch` without the items whose folder holds an offload link that does not resolve (tierfs is down, so a
-    rescan would mark the item missing). `paths` maps id -> *arr path. Logs counts only."""
+def skip_missing_offloads(kind, batch, paths):
+    """`batch` (after the refresh and rescan) without the items the arr now lists as MISSING that still have an
+    offload symlink on disk: the library file is offloaded, the arr just does not see it, and a search would
+    download it again. Items whose offloaded files the arr still sees are kept. Nothing is resolved through the
+    links (tierfs is not mounted here). An item whose state cannot be read is skipped. `paths` maps id -> *arr
+    path. Logs counts only."""
     kept, skipped = [], 0
     for i in batch:
-        links = _offload_links(paths.get(i)) if paths.get(i) else None
-        if links and any(not ok for _n, ok in links):
+        try:
+            links = _offload_links(paths.get(i)) if paths.get(i) else None
+            if not links:
+                kept.append(i)
+                continue
+            if kind == 'Radarr':
+                r = requests.get(f'{RADARR_URL}/api/v3/movie/{i}', headers={'X-Api-Key': RADARR_API_KEY}, timeout=15)
+                r.raise_for_status()
+                hit = not r.json().get('hasFile')
+            else:
+                r = requests.get(f'{SONARR_URL}/api/v3/episode', headers={'X-Api-Key': SONARR_API_KEY},
+                                 params={'seriesId': i}, timeout=30)
+                r.raise_for_status()
+                missing = {(e.get('seasonNumber'), e.get('episodeNumber')) for e in r.json()
+                           if e.get('monitored') and not e.get('hasFile')}
+                hit = bool(_episodes_offloaded(links, missing))
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'{kind} bulk search: offload check failed ({type(e).__name__}); skipping one item')
+            hit = True
+        if hit:
             skipped += 1
         else:
             kept.append(i)
     if skipped:
-        log.warning(f'{kind} bulk search: skipped {skipped} of {len(batch)} item(s) with a dangling offload link')
+        log.warning(f'{kind} bulk search: skipped {skipped} of {len(batch)} item(s) the arr lists as missing but whose offload link is on disk')
     return kept
 
 
@@ -12760,6 +12819,10 @@ class WatchIO(GlacierIO):
             if sab is None:
                 raise RuntimeError('sabnzbd not configured')
             sab.change_cat(h, label)       # the hold is a category, never a pause (a paused job cannot finish)
+            # SABnzbd's change_cat may apply the new category's default priority, so a tracked upgrade is put
+            # back to Low after every category change (best effort; a failure only logs).
+            if str(h).lower() in (_load_upgrade_state().get('usenet_lane') or {}) and _usenet_throttle_sab() is not None:
+                _usenet_set_low(sab, h)
             return
         _watch_tls.bypass = True
         try:

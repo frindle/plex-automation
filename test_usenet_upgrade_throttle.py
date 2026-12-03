@@ -69,6 +69,9 @@ class FakeArr:
 
 @pytest.fixture
 def world(monkeypatch, tmp_path):
+    # The module the running test file uses, not this file's import-time copy: conftest gives each test file its
+    # own arr-webhook, and test_offload_regrab borrows this fixture.
+    aw = __import__('arr-webhook')
     w = type('W', (), {})()
     w.state_path = tmp_path / 'upgrade_state.json'
     monkeypatch.setattr(aw, 'UPGRADE_STATE_PATH', str(w.state_path))
@@ -280,3 +283,66 @@ def test_logs_carry_no_titles_urls_or_keys(world, caplog):
         aw.upgrade_lane_count()
     for needle in (TITLE, SECRET_KEY, SECRET_URL, 'sab.invalid'):
         assert needle not in caplog.text
+
+
+# ── state file: no lost writes, priority after a category change ────────────
+
+def test_concurrent_usenet_write_survives_a_slow_bulk_search(world, monkeypatch):
+    """The bulk search reads the state, waits in refresh_and_confirm, then saves: a Usenet grab counted in
+    between (quota, lane, counted) must still be there afterwards."""
+    monkeypatch.setattr(aw, 'sonarr_lane_series_ids', lambda: set())
+    monkeypatch.setattr(aw, '_sonarr_wanted_series_ids', lambda: {1})
+
+    class Arr:
+        def get(self, url, **kw):
+            return Resp([{'id': 1, 'monitored': True, 'year': 2000, 'path': '/data/media/tv/none'}])
+
+        def post(self, url, **kw):
+            return Resp({})
+
+    monkeypatch.setattr(aw, 'requests', Arr())
+
+    def slow_refresh(service, ids):
+        assert aw._usenet_track(NZO) == 'tracked'     # a Usenet grab lands while the search waits
+        return list(ids)
+
+    monkeypatch.setattr(aw, 'refresh_and_confirm', slow_refresh)
+    aw.sonarr_bulk_search()
+    st = state(world)
+    assert st['quota']['count'] == 1
+    assert list(st['usenet_lane']) == [NZO] and NZO in st['usenet_counted']
+    assert 'cursor' in st['sonarr']                   # and the search's own write is there too
+
+
+def test_record_upgrades_found_keeps_a_concurrent_usenet_write(world):
+    stale = aw._load_upgrade_state()                  # read early, as a cycle does
+    aw._usenet_track(NZO)
+    aw.record_upgrades_found(stale, 2)
+    st = state(world)
+    assert st['quota']['count'] == 3 and list(st['usenet_lane']) == [NZO]
+
+
+def test_lane_prune_keeps_a_grab_tracked_during_the_sab_read(world, monkeypatch):
+    aw._usenet_track(NZO)
+    real = world.sab.queue
+
+    def queue():
+        world.sab.slots = []                          # NZO has left the queue
+        out = real()
+        aw._usenet_track(NZO2)                        # tracked while the SAB call is in flight
+        return out
+
+    monkeypatch.setattr(world.sab, 'queue', queue)
+    aw.usenet_lane_count()
+    assert list(state(world)['usenet_lane']) == [NZO2]
+
+
+def test_category_change_of_a_tracked_upgrade_reasserts_low(world):
+    aw._usenet_track(NZO)
+    io = aw.WatchIO.__new__(aw.WatchIO)
+    world.sab.calls.clear()
+    io.set_label(NZO, 'watch-hold')
+    assert world.sab.calls == [('change_cat', NZO, 'watch-hold'), ('priority', NZO, -1)]
+    world.sab.calls.clear()
+    io.set_label(NZO2, 'watch-hold')                  # not a tracked upgrade: priority left alone
+    assert world.sab.calls == [('change_cat', NZO2, 'watch-hold')]

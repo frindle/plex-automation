@@ -95,17 +95,6 @@ def test_deluge_grab_is_dropped_too(world, lib, monkeypatch):
     assert len(world.arr.deletes) == 1
 
 
-def test_backfill_skips_dangling_and_keeps_live(lib, caplog):
-    link(lib, 'media/tv/Dangling Show/Season 1/Show - S01E01.mkv', live=False)
-    link(lib, 'media/tv/Live Show/Season 1/Show - S01E01.mkv', live=True)
-    paths = {1: '/data/media/tv/Dangling Show', 2: '/data/media/tv/Live Show', 3: '/data/media/tv/No Folder'}
-    with caplog.at_level(logging.DEBUG):
-        kept = aw.skip_dangling_offloads('Sonarr', [1, 2, 3], paths)
-    assert kept == [2, 3]
-    assert 'Dangling Show' not in caplog.text and 'Live Show' not in caplog.text
-    assert 'skipped 1 of 3' in caplog.text
-
-
 def test_logs_carry_no_names(world, lib, caplog):
     world.upgrade = False
     link(lib, 'media/tv/Distinct Show Name/Season 1/Show - S01E02 - Name.mkv')
@@ -113,3 +102,96 @@ def test_logs_carry_no_names(world, lib, caplog):
         aw.handle_grab(ep_grab(1, 2), 'Sonarr')
     for needle in ('Distinct Show Name', TITLE, 'Show - S01E02', SECRET_KEY):
         assert needle not in caplog.text
+
+
+# ── exact episode matching ──────────────────────────────────────────────────
+
+@pytest.mark.parametrize('name, season, ep, expect', [
+    ('Show - S01E12 - Name.mkv', 1, 2, False),
+    ('Show - S01E22 - Name.mkv', 1, 2, False),
+    ('Show - S01E02 - Name.mkv', 1, 2, True),
+    ('Show - S1E2.mkv', 1, 2, True),
+    ('Show - S01E102.mkv', 1, 2, False),
+    ('Show - S11E02.mkv', 1, 2, False),
+    ('Show - S01E01E02.mkv', 1, 2, True),
+    ('Show - S01E01-E02.mkv', 1, 2, True),
+    ('Show - S01E01-02.mkv', 1, 2, True),
+    ('Show - S01E01-02.mkv', 1, 3, False),
+    ('Show - S01E01 1080p.mkv', 1, 1080, False),
+    ('Show - S00E02 - Special.mkv', 0, 2, True),
+    ('Show - S00E02 - Special.mkv', 1, 2, False),
+])
+def test_episode_matcher_is_exact(name, season, ep, expect):
+    assert ((season, ep) in aw._name_episodes(name)) is expect
+
+
+def test_dropped_only_when_every_episode_is_offloaded(world, lib):
+    world.upgrade = False
+    link(lib, 'media/tv/Distinct Show Name/Season 1/Show - S01E02 - Name.mkv')
+    pack = ep_grab(1, 2)
+    pack['episodes'] += [{'id': 6, 'seasonNumber': 1, 'episodeNumber': 3}]
+    aw.handle_grab(pack, 'Sonarr')
+    assert world.arr.deletes == []                  # E03 is genuinely missing: the pack goes through
+    link(lib, 'media/tv/Distinct Show Name/Season 1/Show - S01E03 - Name.mkv')
+    aw.handle_grab(pack, 'Sonarr')
+    assert len(world.arr.deletes) == 1
+
+
+def test_a_longer_episode_number_does_not_drop_a_missing_one(world, lib):
+    world.upgrade = False
+    for n in (12, 22):
+        link(lib, f'media/tv/Distinct Show Name/Season 1/Show - S01E{n} - Name.mkv')
+    aw.handle_grab(ep_grab(1, 2), 'Sonarr')
+    assert world.arr.deletes == []
+
+
+# ── backfill: the arr lists it missing but the offload link is on disk ───────
+
+class FakeLib:
+    """Sonarr /episode and Radarr /movie/<id> for the backfill check."""
+
+    def __init__(self, episodes=None, has_file=None, fail=False):
+        self.episodes, self.has_file, self.fail = episodes or {}, has_file or {}, fail
+
+    def get(self, url, headers=None, params=None, timeout=None, **kw):
+        if self.fail:
+            raise RuntimeError('down')
+        if url.endswith('/episode'):
+            return Resp(self.episodes[params['seriesId']])
+        return Resp({'hasFile': self.has_file[int(url.rsplit('/', 1)[1])]})
+
+
+def eps(*pairs):
+    return [{'seasonNumber': s, 'episodeNumber': n, 'monitored': True, 'hasFile': ok} for s, n, ok in pairs]
+
+
+def test_backfill_skips_missing_with_link_and_keeps_seen(lib, monkeypatch, caplog):
+    link(lib, 'media/tv/Missing Show/Season 1/Show - S01E02.mkv', live=False)   # dead on purpose: never resolved
+    link(lib, 'media/tv/Seen Show/Season 1/Show - S01E02.mkv')
+    link(lib, 'media/tv/Other Show/Season 1/Show - S01E12.mkv')
+    monkeypatch.setattr(aw, 'requests', FakeLib(episodes={
+        1: eps((1, 2, False)),                  # missing, link on disk -> skipped
+        2: eps((1, 2, True)),                   # the arr sees it -> kept
+        3: eps((1, 2, False)),                  # E02 missing, only E12 is offloaded -> kept
+        4: eps((1, 2, False))}))                # no folder -> kept
+    paths = {1: '/data/media/tv/Missing Show', 2: '/data/media/tv/Seen Show', 3: '/data/media/tv/Other Show',
+             4: '/data/media/tv/No Folder'}
+    with caplog.at_level(logging.DEBUG):
+        kept = aw.skip_missing_offloads('Sonarr', [1, 2, 3, 4], paths)
+    assert kept == [2, 3, 4]
+    assert 'Missing Show' not in caplog.text and 'Seen Show' not in caplog.text
+    assert 'skipped 1 of 4' in caplog.text
+
+
+def test_backfill_movie_missing_with_link_is_skipped(lib, monkeypatch):
+    link(lib, 'media/movies/Gone Movie (2001)/Movie.mkv', live=False)
+    link(lib, 'media/movies/Seen Movie (2002)/Movie.mkv')
+    monkeypatch.setattr(aw, 'requests', FakeLib(has_file={1: False, 2: True}))
+    paths = {1: '/data/media/movies/Gone Movie (2001)', 2: '/data/media/movies/Seen Movie (2002)'}
+    assert aw.skip_missing_offloads('Radarr', [1, 2], paths) == [2]
+
+
+def test_backfill_unreadable_arr_skips_an_item_with_a_link(lib, monkeypatch):
+    link(lib, 'media/tv/Missing Show/Season 1/Show - S01E02.mkv')
+    monkeypatch.setattr(aw, 'requests', FakeLib(fail=True))
+    assert aw.skip_missing_offloads('Sonarr', [1], {1: '/data/media/tv/Missing Show'}) == []
