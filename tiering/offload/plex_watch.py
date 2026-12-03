@@ -117,7 +117,6 @@ def file_media(row) -> dict:
 
 def _norm(row, section=None):
     media = _library_media(row)
-    per_file = file_media(row)
     # the item stands for its files: the best resolution and the highest bitrate of them (the
     # hot set holds an item whole when ANY of its files is a 4K one or too big to stream)
     res = None
@@ -142,7 +141,6 @@ def _norm(row, section=None):
         "bitrate": max(rates, key=lambda t: t[0])[1] if rates else None,
         "files": _parts(row),
         "durations": _durations(row),
-        "fileMedia": per_file,
     }
 
 

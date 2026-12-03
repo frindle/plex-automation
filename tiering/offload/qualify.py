@@ -195,7 +195,7 @@ def identity(row: dict) -> dict:
         if dm:
             air_date = f"{dm.group(1)}-{int(dm.group(2)):02d}-{int(dm.group(3)):02d}"
             stype = stype or "daily"
-    if absolute is None and episodic and (stype == "anime" or not named) and not air_date:
+    if absolute is None and episodic and stype == "anime" and not air_date:
         am = re.search(r"[ ._]-[ ._]0*(\d{1,4})(?:v\d)?(?:[ ._\[(-]|$)", name)
         if am:
             absolute = int(am.group(1))
@@ -1183,12 +1183,14 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             if loose:
                 via = "loose"
             packs: list = []
+            pack_partial = False
             ident = identity(row)
             if not exact and not loose and ident["season"] is not None \
                     and ident["episode"] is not None:
                 # no release of the episode itself is the file: a season pack may hold it
                 try:
                     psearch = pack_searched()
+                    pack_partial = bool(getattr(psearch, "partial", False))
                     packs = _find_pack(psearch, name, ident, local_size,
                                        is_bad=pack_is_bad(indexers, name))
                     if getattr(psearch, "partial", False):
@@ -1259,7 +1261,8 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                     if fails >= MAX_FAILED_GRABS:
                         break
             if nzb_bytes is None:
-                if via in ("loose", "pack") and not getattr(found, "partial", False):
+                if via in ("loose", "pack") and not getattr(found, "partial", False) \
+                        and not (via == "pack" and pack_partial):
                     # a complete search and no listing named like the release: without loose
                     # candidates this row is no_exact_nzb, searched again in a week. A guess
                     # not grabbed tonight (a spent grab budget, an indexer error, no NZB behind

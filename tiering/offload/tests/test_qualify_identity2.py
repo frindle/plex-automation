@@ -189,7 +189,6 @@ def test_weekly_restore_score_looks_in_season_packs(tmp_path):
     from test_weekly import Env
     e = Env(tmp_path, ["Alpha"], alts=[])
     try:
-        [f"o{i}@t" for i in range(12)]
         e.prim.ids |= set(ids("pk", 12)) | set(ids("px", 12))
         e.sec.ids |= set(ids("pk", 12)) | set(ids("px", 12))
         pack = pack_nzb([(EP.replace("GRP", "ALT") + ".mkv", ids("pk", 12), 100),
@@ -352,7 +351,7 @@ def test_item_with_a_1080p_and_a_4k_file_is_a_4k_item_and_each_file_has_its_own_
          "Part": [{"file": "/data/Plex Versions/Optimized for TV/a.mkv"}]}]}
     n = plex_watch._norm(row)
     assert n["videoResolution"] == "4k" and n["bitrate"] == 40000
-    fm = n["fileMedia"]
+    fm = plex_watch.file_media(row)
     assert set(fm) == {"/m/a.1080p.mkv", "/m/a.2160p.mkv"}
     assert fm["/m/a.1080p.mkv"]["videoResolution"] == "1080" and fm["/m/a.2160p.mkv"]["bitrate"] == 40000
 
@@ -419,6 +418,52 @@ def test_partial_pack_search_is_unsure_not_no_exact_nzb(tmp_path):
     try:
         real = q._search_packs
         q._search_packs = lambda ix, ident: Partial()
+        try:
+            r = run_keeping_strikes(w, tmp_path)
+        finally:
+            q._search_packs = real
+        assert not r.ok and r.reasons == ["nzb_unsure"], (r.reasons, r.steps)
+    finally:
+        w.close()
+
+
+# ---- fix round 2
+
+def test_anime_year_must_agree_with_the_rows_title():
+    assert not nz.title_matches("[SubsPlease] Zorb Anime (2019) - 05 [1080p]", "Zorb Anime", None, absolute=5)
+    assert not nz.title_matches("[OldGrp] Zorb Anime - 05 [1080p]", "Zorb Anime (2019)", None, absolute=5)
+    assert nz.title_matches("[SubsPlease] Zorb Anime (2019) - 05 [1080p]", "Zorb Anime (2019)", None, absolute=5)
+    assert nz.title_matches("[OldGrp] Zorb Anime - 05 [1080p]", "Zorb Anime", None, absolute=5)
+
+
+@pytest.mark.parametrize("rel,season,ep,absolute,ok", [
+    ("Zorb - S01E02 - 100 Days - 1080p", 1, 2, None, True),
+    ("[Grp] Zorb Anime - 05 - 12 Days [1080p]", 1, 5, 5, True),
+    ("Zorb.S01E02-04.1080p", 1, 2, None, False),
+    ("Zorb.S01E02-E04.1080p", 1, 2, None, False),
+    ("Zorb.S01E02-04.Complete.1080p", 1, 2, None, False),
+    ("Zorb.S01E02-04.WEB.1080p", 1, 2, None, False),
+])
+def test_a_number_starting_an_episode_title_is_not_a_range(rel, season, ep, absolute, ok):
+    title = "Zorb Anime" if absolute else "Zorb"
+    assert nz.title_matches(rel, title, None, season, ep, absolute=absolute) is ok
+
+
+def test_nonanime_name_does_not_give_an_absolute_number():
+    ident = q.identity({"kind": "episode", "title": "Zorb", "series_type": "standard",
+                        "release_name": "Zorb.Show.105"})
+    assert ident["absolute"] is None
+
+
+def test_partial_pack_search_with_a_pack_lacking_the_episode_is_unsure(tmp_path):
+    class Partial(list):
+        partial = True
+
+    w = PackWorld(tmp_path, with_alt=False)
+    try:
+        real = q._search_packs
+        q._search_packs = lambda ix, ident: Partial([nz.Release(PACK.replace("S01", "S01"), "g", 10**9, "i", 1080,
+                                                                  season=1, episode=0)])
         try:
             r = run_keeping_strikes(w, tmp_path)
         finally:

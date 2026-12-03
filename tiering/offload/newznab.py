@@ -351,7 +351,36 @@ def title_matches(release_title: str, title: str, year: int | None = None,
 
 
 # a number followed by another one: a range ("01-12", "01 ~ 12", "01 to 12", "E01-E12"), a batch
-_RANGE_TAIL = r"\s*(?:[-~\u2013]|\bto\b)\s*(?:e|ep)?0*[0-9]{1,4}(?![0-9a-z])"
+_RANGE_TAIL = r"\s*(?:[-~\u2013]|\bto\b)\s*(e|ep)?0*([0-9]{1,4})(?![0-9a-z])"
+_BATCH_WORD = re.compile(r"(?:complete|batch|season|multi|dual|aac|ac3|eac3|flac|bd|dd5|ddp5)$")
+
+
+def _ranged(prefix: str, raw: str, ep: int) -> bool:
+    """True when ``prefix`` (an episode number) is followed in ``raw`` by a higher number: a
+    range or batch ("01-12"). A bare number that begins an episode title ("S01E02 - 100 Days")
+    is not: it counts when it has an "E" or no word follows it, or the word is a quality tag."""
+    for m in re.finditer(prefix + _RANGE_TAIL, raw, re.I):
+        if int(m.group(2)) <= ep:
+            continue
+        w = re.match(r"[\s._-]*([a-z]+)\b", raw[m.end():], re.I)
+        if m.group(1) or not w:
+            return True
+        word = w.group(1).lower()
+        if _STOP.match(word) or _BATCH_WORD.match(word):
+            return True
+    return False
+
+
+def _year_agrees(rest: str, qual, absolute) -> bool:
+    """An anime is told by title and number alone, so a year must not tell two shows apart
+    wrongly: a release with a year after a title the row has no year for, or none after a title
+    the row's "(year)" was taken off, is another show's ("Title (2019) - 05" is not "Title - 05")."""
+    m = re.match(r"((?:19|20)\d{2})(?= |$)", rest)
+    if m and m.group(1) == str(int(absolute)):
+        return True  # an absolute number that looks like a year
+    if m:
+        return qual is not None and m.group(1) == qual
+    return qual is None or not re.fullmatch(r"(?:19|20)\d{2}", qual)
 
 
 def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers) -> bool:
@@ -368,12 +397,12 @@ def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, al
             return False
         for sn, ep in nums:
             if re.search(rf"^(?:s0*{int(sn)}e0*{int(ep)}|{int(sn)}x0*{int(ep)})(?![0-9])", body) \
-                    and not re.search(rf"(?i)(?:s0*{int(sn)}[ ._]?e0*{int(ep)}|(?<![0-9]){int(sn)}x0*{int(ep)}){_RANGE_TAIL}", raw):
+                    and not _ranged(rf"(?:s0*{int(sn)}[ ._]?e0*{int(ep)}|(?<![0-9]){int(sn)}x0*{int(ep)})", raw, int(ep)):
                 return True
-        if absolute is not None:
+        if absolute is not None and _year_agrees(rest, qual, absolute):
             a = int(absolute)
             if re.search(rf"^(?:e|ep|episode )?0*{a}(?:v\d)?(?![0-9])(?!x[0-9])", body) \
-                    and not re.search(rf"(?i)(?<![0-9a-z])(?:e|ep|episode )?0*{a}(?:v\d)?{_RANGE_TAIL}", raw):
+                    and not _ranged(rf"(?<![0-9a-z])(?:e|ep|episode )?0*{a}(?:v\d)?", raw, a):
                 return True
         return False
     if year:
