@@ -13,7 +13,6 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
 import pytest  # noqa: E402
 import test_substitute as TS  # noqa: E402
-import test_substitute_real_path as RP  # noqa: E402
 from test_substitute_round2 import link_rec, local_world  # noqa: E402,F401
 from test_substitute_runner import owner_id, runner_for  # noqa: E402
 from test_substitute_settle import Arr, FakePlex, plex_env, run_swap, swapped  # noqa: E402,F401
@@ -95,7 +94,7 @@ def test_a_failed_exchange_leaves_no_temporary_link_beside_l(tmp_path, monkeypat
 
 # ---- Plex: the same item is never written
 
-def test_a_resume_point_that_moved_since_the_snapshot_is_not_rewound(tmp_path, monkeypatch, plex_env):
+def test_a_resume_point_that_moved_since_the_snapshot_is_not_rewound(tmp_path, monkeypatch, plex_env):  # noqa: F811
     w, pw = swapped(tmp_path, monkeypatch, "100", None)
     fake = plex_env({}, {"100": {"viewCount": 3, "viewOffset": 61000}})
     run_swap(w, pw, fake)
@@ -108,7 +107,7 @@ def test_a_resume_point_that_moved_since_the_snapshot_is_not_rewound(tmp_path, m
     assert w.sub.plex_all(w.db) == {}
 
 
-def test_a_new_item_that_has_state_of_its_own_is_not_overwritten(tmp_path, monkeypatch, plex_env):
+def test_a_new_item_that_has_state_of_its_own_is_not_overwritten(tmp_path, monkeypatch, plex_env):  # noqa: F811
     w, pw = swapped(tmp_path, monkeypatch, "100", None)
     fake = plex_env({}, {"100": {"viewCount": 3, "viewOffset": 61000},
                          "777": {"viewCount": 0, "viewOffset": 900000}})
