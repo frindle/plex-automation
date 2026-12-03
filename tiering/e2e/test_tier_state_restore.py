@@ -85,7 +85,8 @@ class Offsite:
             fh.write(DOCKER.format(py=sys.executable))
         os.chmod(self.docker, 0o755)
 
-    def run(self, *args, container_running=False, state=None, stamp="20261201_0615"):
+    def run(self, *args, container_running=False, state=None, stamp="20261201_0615",
+            mount=None):
         env = dict(os.environ)
         env.update({
             "ROOT": "", "DOCKER": self.docker, "LOCAL": self.local, "LOG": self.log_path,
@@ -93,7 +94,7 @@ class Offsite:
             "RCLONE_CONFIG_DIR": os.path.join(self.base, "rclone"),
             "NOTIFY_CMD": os.path.join(self.base, "no-notify"),
             "DIRS": "nzb manifests", "FILES": "events.jsonl only-paths.txt newznab_state.json",
-            "STAMP": stamp, "TIERFS_MOUNT": self.stack.mount,
+            "STAMP": stamp, "TIERFS_MOUNT": mount or self.stack.mount,
             "DRILL_STATE": state or self.stack.state, "DRILL_REMOTE": self.remote,
             "DRILL_RUNNING": "true" if container_running else "false",
         })
@@ -303,7 +304,9 @@ def test_restore_refuses_while_the_stack_runs(stack):
     untouched()
     # the runner runs on its own, outside the container: it holds the lock beside the database
     assert stack.runner.poll() is None
-    rc, out = off.run("--restore", stack.state)
+    # (on a real mount tierfs is up too and is refused first: point the check at another mount
+    # so this step isolates the runner's lock)
+    rc, out = off.run("--restore", stack.state, mount=os.path.join(stack.root, "no-such-mount"))
     assert rc == 1 and "runner still holds" in out and "Nothing was restored" in out, out
     untouched()
     # the runner is stopped but tierfs is still mounted
