@@ -235,6 +235,63 @@ def scan_path(folder):
     return sec.get("title")
 
 
+def _call(path, params):
+    """A GET whose answer has no body worth parsing (scrobble, progress)."""
+    base = os.environ.get("PLEX_URL", "").rstrip("/")
+    token = os.environ.get("PLEX_TOKEN", "")
+    if not base or not token:
+        raise PlexError("PLEX_URL and PLEX_TOKEN must be set")
+    req = urllib.request.Request(f"{base}{path}?{urlencode(params)}",
+                                 headers={"Accept": "application/json", "X-Plex-Token": token})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            r.read(1024)
+    except urllib.error.HTTPError as e:
+        raise PlexError(f"GET {path} failed: HTTP {e.code}") from None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise PlexError(f"GET {path} failed: {type(e).__name__}") from None
+
+
+class WatchState:
+    """The watched flag and resume point of a library item, carried over when a file swap gives
+    the item another ratingKey (`substitute.settle_plex`). Same name, same item: nothing to do.
+    Every call is made with the server's token, so what is carried over is the server owner's
+    watched flag and resume point; another user's state does not move with it."""
+
+    @staticmethod
+    def snapshot(rk):
+        md = (_get(f"/library/metadata/{quote(str(rk), safe='')}").get("Metadata") or [None])[0]
+        if not md:
+            return None
+        return {"viewCount": int(md.get("viewCount") or 0), "viewOffset": int(md.get("viewOffset") or 0)}
+
+    @staticmethod
+    def rating_key_of(path):
+        for it in library_items():
+            if path in (it.get("files") or []):
+                return it["ratingKey"]
+        return None
+
+    @staticmethod
+    def rating_keys(paths):
+        """{path: ratingKey} for the given file paths, from ONE listing of the library."""
+        want, out = set(paths), {}
+        for it in library_items():
+            for f in it.get("files") or []:
+                if f in want:
+                    out[f] = it["ratingKey"]
+        return out
+
+    @staticmethod
+    def apply(rk, state):
+        ident = "com.plexapp.plugins.library"
+        if state.get("viewCount"):
+            _call("/:/scrobble", {"key": rk, "identifier": ident})
+        if state.get("viewOffset"):
+            _call("/:/progress", {"key": rk, "identifier": ident,
+                                  "time": int(state["viewOffset"]), "state": "stopped"})
+
+
 def read_tierfs_events(path, since_ts, id_to_rk):
     """Return {ratingKey: latest ts} for ids with a want event at or
     after since_ts. Reads `path` and rotated `path.1`..`path.3`; skips lines

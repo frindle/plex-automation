@@ -1,0 +1,227 @@
+"""Background replace, wired into the runner: a dead remote with nobody watching, a local file the
+indexers have no exact NZB for, the cooldown, and the fall back to what ran before."""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import pytest  # noqa: E402
+import test_substitute as TS  # noqa: E402
+import test_substitute_real_path as RP  # noqa: E402
+from test_substitute_round2 import local_world  # noqa: E402
+from test_substitute_swap import OLD  # noqa: E402
+
+
+def runner_for(tmp_path, monkeypatch, w, **env):
+    h = RP.hand(tmp_path, monkeypatch, w)
+    h.env.update(env)
+    h.calls = []
+    inner = h.deps.substitute
+
+    def spy(db, row, apply, *a):
+        h.calls.append(row["id"])
+        return inner(db, row, apply, *a)
+    h.deps.substitute = spy
+    h.run = h.runner.Runner(h.runner.Config.from_env(h.env), h.deps)
+    h.run.clock = lambda: w.t[0]
+    h.lost = []
+    h.run._lost = lambda db, id, res, why: h.lost.append((id, why))
+    return h
+
+
+def owner_id(w):
+    return w.st.by_path(w.db, w.lib)["id"]
+
+
+def test_a_dead_remote_with_nobody_watching_is_replaced(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    assert h.run._replace_one(OLD, "remote permanently short") is True
+    assert owner_id(w) != OLD and os.path.islink(w.lib)
+    assert [a["kind"] for a in RP.alerts(h)] == ["background_replace"]
+
+
+def test_a_local_file_with_no_exact_nzb_is_replaced_and_kept_in_a_hold(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    assert h.run._replace_one(OLD, "no_exact_nzb") is True
+    assert owner_id(w) != OLD
+    assert os.path.exists(w.held) and os.stat(w.held).st_ino == w.ino
+
+
+def test_a_row_is_tried_once_per_cooldown(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch, planned=None, found=None)  # nothing to take
+    h = runner_for(tmp_path, monkeypatch, w)
+    assert h.run._replace_one(OLD, "no_exact_nzb") is False
+    assert h.calls == [OLD]
+    assert h.run._replace_one(OLD, "no_exact_nzb") is False
+    assert h.calls == [OLD]  # not asked again inside the cooldown
+    w.t[0] += h.runner.REPLACE_COOLDOWN_S + 1
+    assert h.run._replace_one(OLD, "no_exact_nzb") is False
+    assert h.calls == [OLD, OLD]
+    assert os.path.islink(w.lib) and owner_id(w) == OLD  # nothing changed
+
+
+def test_the_cooldown_is_kept_across_restarts(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch, planned=None, found=None)
+    h = runner_for(tmp_path, monkeypatch, w)
+    h.run._replace_one(OLD, "x")
+    again = h.runner.Runner(h.runner.Config.from_env(h.env), h.deps)
+    again.clock = lambda: w.t[0]
+    assert again._replace_one(OLD, "x") is False
+    assert h.calls == [OLD]
+
+
+def test_it_is_off_without_apply_or_when_turned_off(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w, TIERING_AUTO_REPLACE="0")
+    assert h.run._replace_one(OLD, "x") is False and h.calls == []
+    h2 = runner_for(tmp_path, monkeypatch, w)
+    h2.env.pop("TIERING_APPLY")
+    h2.run = h2.runner.Runner(h2.runner.Config.from_env(h2.env), h2.deps)
+    assert h2.run._replace_one(OLD, "x") is False and h2.calls == []
+
+
+def test_a_failed_replace_falls_back_to_the_plain_restore(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch, planned=None, found=None)
+    h = runner_for(tmp_path, monkeypatch, w, TIERING_AUTO_RESTORE="1")
+    seen = []
+    h.run._auto_restore_plain = lambda id, why, in_thread=False: seen.append((id, why, in_thread))
+    h.run._auto_restore(OLD, "bad chunk")
+    h.run.join()
+    assert h.calls == [OLD] and seen == [(OLD, "bad chunk", True)]
+
+
+def test_a_replace_that_works_skips_the_plain_restore(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w, TIERING_AUTO_RESTORE="1")
+    seen = []
+    h.run._auto_restore_plain = lambda *a, **k: seen.append(a)
+    h.run._auto_restore(OLD, "bad chunk")
+    h.run.join()
+    assert owner_id(w) != OLD and seen == []
+
+
+@pytest.mark.parametrize("outcome,replaced", [("no_session", True), ("no_player_control", True),
+                                              ("mapping_failed", True), ("switched", False),
+                                              ("unconfirmed", False), ("no_restore_path", False)])
+def test_no_viewer_means_replace_before_the_fallback(tmp_path, monkeypatch, outcome, replaced):
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    h.deps.restore = lambda *a: None  # the switch is on
+    h.run._auto_switch = lambda id, why, **k: outcome
+    other = []
+    h.run._spawn_switch_or(OLD, "chunk", lambda: other.append(1))
+    h.run.join()
+    assert (h.calls == [OLD]) is replaced
+    assert (owner_id(w) != OLD) is replaced
+    assert other == [] or not replaced
+
+
+def test_when_nothing_qualifies_the_old_flow_runs_unchanged(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch, planned=None, found=None)
+    h = runner_for(tmp_path, monkeypatch, w)
+    h.deps.restore = lambda *a: None
+    h.run._auto_switch = lambda id, why, **k: "no_session"
+    other = []
+    h.run._spawn_switch_or(OLD, "chunk", lambda: other.append(1))
+    h.run.join()
+    assert h.calls == [OLD] and other == [1]
+
+
+def test_an_unobtainable_promote_tries_replace_then_the_lost_file_flow(tmp_path, monkeypatch):
+    from offload import ops
+    res = ops.Result(False, "failed", 0, "remote permanently short")
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    h.run._auto_switch = lambda *a, **k: "no_session"
+    h.run._after(w.db, OLD, "promote", res)
+    h.run.join()
+    assert owner_id(w) != OLD and h.lost == []  # replaced: not lost
+    (tmp_path / "b").mkdir()
+    w2 = TS.world(tmp_path / "b", monkeypatch, planned=None, found=None)
+    h2 = runner_for(tmp_path / "b", monkeypatch, w2)
+    h2.run._auto_switch = lambda *a, **k: "no_session"
+    h2.run._after(w2.db, OLD, "promote", res)
+    h2.run.join()
+    assert h2.lost and h2.lost[0][0] == OLD  # nothing qualified: the old flow
+
+
+def _demote_rig(tmp_path, monkeypatch, reasons, **cfgkw):
+    from test_runner_contract import Rig
+    from tiering.offload import state as st
+    rig = Rig(tmp_path, monkeypatch, **cfgkw)
+    row = {"id": "f" * 16, "state": "whole", "lib_path": str(tmp_path / "g.mkv"),
+           "release_name": "X", "size": 5, "sha256": "x"}
+    with open(row["lib_path"], "wb") as fh:
+        fh.write(b"12345")
+    st.upsert(rig.db, row)
+    calls, replaced = [], []
+
+    class Q:
+        ok, fields = False, {}
+        steps = {"nzb": {"ok": False}}
+    Q.reasons = reasons
+    rig.deps.qualify = lambda r: (calls.append(r["id"]), Q)[1]
+    rig.deps.substitute = lambda db, r, apply, *a: (
+        replaced.append(r["id"]), __import__("offload.ops", fromlist=["Result"]).Result(
+            False, r["state"], 0, "nothing qualifies"))[1]
+    rig.runner.disk[row["id"]] = row["lib_path"]
+    rig.runner.durations[row["id"]] = 2 * 3600 * 1000
+    return rig, row, replaced
+
+
+def test_a_demote_that_finds_no_exact_nzb_starts_a_background_replace(tmp_path, monkeypatch):
+    rig, row, replaced = _demote_rig(tmp_path, monkeypatch, ["no_exact_nzb"])
+    try:
+        rig.runner._demote_one(rig.db, row["id"], rig.clock())
+        rig.runner.join()
+        assert replaced == [row["id"]]
+    finally:
+        rig.close()
+
+
+@pytest.mark.parametrize("reasons,cfg", [(["local_damaged"], {}), (["hash_mismatch"], {}),
+                                         (["no_exact_nzb"], {"auto_replace": False}),
+                                         (["no_exact_nzb"], {"apply": False})])
+def test_other_failures_and_the_off_switch_start_none(tmp_path, monkeypatch, reasons, cfg):
+    rig, row, replaced = _demote_rig(tmp_path, monkeypatch, reasons, **cfg)
+    try:
+        rig.runner._demote_one(rig.db, row["id"], rig.clock())
+        rig.runner.join()
+        assert replaced == []
+    finally:
+        rig.close()
+
+
+# ---- the undo command
+
+def test_undo_needs_an_id_and_settings_else_exit_2(tmp_path, monkeypatch):
+    from tiering.offload import runner
+    assert runner.main(["--undo-substitute"], env={}) == 2
+    assert runner.main(["--undo-substitute", "--once"], env={}) == 2
+    # no settings at all: an exit code, not a traceback
+    assert runner.main(["--undo-substitute", "abc"], env={}) == 2
+    # a database that cannot be opened
+    bad = {"TIERING_DB": str(tmp_path / "no" / "such" / "dir" / "t.db")}
+    assert runner.main(["--undo-substitute", "abc"], env=bad) == 2
+
+
+def test_undo_of_an_unknown_id_exits_1_and_changes_nothing(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    h = RP.hand(tmp_path, monkeypatch, w)
+    from offload import wiring
+    monkeypatch.setattr(wiring, "undo_deps", lambda cfg, env=None: w.deps)
+    h.deps.state = w.st
+    assert h.runner.main(["--undo-substitute", "nosuchid"], env=dict(h.env), deps=h.deps) == 1
+    assert os.path.islink(w.lib) and owner_id(w) == OLD
+
+
+def test_undo_deps_build_no_indexer_or_altmount_client(tmp_path, monkeypatch):
+    from tiering.offload import runner, wiring
+    cfg = runner.Config.from_env({"TIERING_DB": str(tmp_path / "t.db")})
+    d = wiring.undo_deps(cfg, {})
+    assert d.indexers is None and d.importer is None and d.reader is None
+    assert d.spawn is not None

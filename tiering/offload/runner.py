@@ -61,6 +61,7 @@ UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
+HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
 ORPHAN_NOTES = ("L replaced", RESTORED_NOTE)  # failed rows whose stub the orphan cleanup may remove
 GONE_NOTE = "L gone: removed by the arr or the user"  # kept apart from ORPHAN_NOTES: its stub is not removed
 GONE_DAYS = 7.0  # L missing this long, with the arr saying it has no file for the item (TIERING_L_GONE_DAYS; 0: never)
@@ -71,9 +72,11 @@ WANT_LOCATE_PER_HOUR = 20  # ... and in all this many times an hour, so a bad pa
 GONE_MASS = 25  # this many rows past the grace at once look like an unmounted disk, not deletions: act on none
 # ops events, alerted once per id
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
+                "substitute_arr_unsettled", "substitute_plex_unsettled",
                 "promote_disk_full", "promote_write_error", "promote_stub_unrepairable")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
                              "substitute_hash_gave_up")  # alerted once per id, ever
+REPLACE_COOLDOWN_S = 6 * 3600.0  # a row a background replace was tried for waits this long for the next try
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
 REGISTER_KEYS = ("listed", "missing_local", "ambiguous", "errors")  # required in the result
@@ -242,6 +245,7 @@ class Config:
     redownload_max: int = REDOWNLOAD_MAX
     l_gone_days: float = GONE_DAYS
     auto_switch: bool = True  # TIERING_AUTO_SWITCH: move watchers to the restore path on an unrepairable chunk
+    auto_replace: bool = True  # TIERING_AUTO_REPLACE: replace a dead remote, or a local file with no exact NZB, by a qualifying release (only acts with apply)
 
     @classmethod
     def from_env(cls, env=None) -> "Config":
@@ -317,6 +321,8 @@ class Config:
             not in ("0", "false", "no", "off"),
             auto_switch=e.get("TIERING_AUTO_SWITCH", "1").strip().lower()
             not in ("0", "false", "no", "off"),
+            auto_replace=e.get("TIERING_AUTO_REPLACE", "1").strip().lower()
+            not in ("0", "false", "no", "off"),
             redownload_max=max(1, int(e.get("TIERING_REDOWNLOAD_MAX_PER_NIGHT") or REDOWNLOAD_MAX)),
             l_gone_days=max(0.0, float(e.get("TIERING_L_GONE_DAYS") or GONE_DAYS)),
         )
@@ -382,6 +388,13 @@ class Deps:
     substitute: Callable | None = None
     # hash_resume(db, id) -> bool: finish a substitute's hash build that a restart cut short.
     hash_resume: Callable | None = None
+    # swap_recover(db): finish or undo a substitute swap a crash cut short (its journal);
+    # settle_plex(db): carry the watch state over; original_held(db, id): keep a swapped-out
+    # original's stub until its substitute is proven (substitute.py)
+    swap_recover: Callable | None = None
+    settle_plex: Callable | None = None
+    settle_arr: Callable | None = None
+    original_held: Callable | None = None
     switch_plex: Callable | None = None
     switch_mapper: Callable | None = None
     # recheck(db, row, offset) -> bool: the chunk at `offset` of the exact copy reads right now
@@ -583,6 +596,30 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
             from . import substitute as sub
             return sub.hash_build(db, id, wiring.substitute_deps(cfg))
 
+    swap_recover = settle_plex = settle_arr = original_held = None
+    if not os.environ.get("TIERING_QUALIFY_FACTORY"):
+        def swap_recover(db):
+            from . import substitute as sub
+            if not sub.journal_all(db):
+                return None  # nothing journaled: no clients are built
+            return sub.recover_swaps(db, wiring.substitute_deps(cfg))
+
+        def settle_plex(db):
+            from . import substitute as sub
+            if not sub.plex_all(db):
+                return None
+            return sub.settle_plex(db, wiring.substitute_deps(cfg))
+
+        def settle_arr(db):
+            from . import substitute as sub
+            if not (sub.arr_all(db) or sub.undo_all(db)):
+                return None
+            return sub.settle_arr(db, wiring.substitute_deps(cfg))
+
+        def original_held(db, id):
+            from . import substitute as sub
+            return sub.original_held(db, id)
+
     arrs = altmount_ok = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
         arrs = _arrs_from_env(cfg)
@@ -597,7 +634,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     return Deps(st, promote, demote, qualify, _http_gate(cfg), register, weekly,
                 open_holders=open_holders, arrs=arrs, altmount_ok=altmount_ok,
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
-                hash_resume=hash_resume, fill_marker=fill_marker, grab=grab)
+                hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
+                settle_arr=settle_arr, original_held=original_held, fill_marker=fill_marker, grab=grab)
 
 
 # --------------------------------------------------------------------------
@@ -691,6 +729,7 @@ class Runner:
         self.worker_deaths = 0
         self.promote_started: dict = {}  # id -> start time of a running promote
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
+        self.replacing: set = set()  # ids a background replace is working on
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.damaged: dict = {}  # id -> [size, mtime_ns] of an L qualify found damaged (kept in kv)
         self.ops_seq = 0  # last events row read for alerts
@@ -1591,6 +1630,9 @@ class Runner:
         if self._orphan_l_is_ours(row, ext):
             self._orphan_note(id, "keep", "kept: L is (or may be) a tierfs symlink for this id")
             return None
+        if self.deps.original_held is not None and self.deps.original_held(db, id):
+            self._orphan_note(id, "keep", "kept: the substitute that replaced it is not proven yet")
+            return None
         if self.deps.open_holders is None:
             self._orphan_note(id, "keep", "kept: no open-file check available")
             return None
@@ -1820,10 +1862,67 @@ class Runner:
                 self._kv_set(self._open(), "flagged", sorted(self.flagged))
         return res
 
+    def _replace_on(self) -> bool:
+        return bool(self.cfg.auto_replace and self.cfg.apply and self.deps.substitute is not None)
+
+    def _replace_due(self, db, id) -> bool:
+        nxt = (self._kv_get(db, "replace_next", {}) or {}).get(str(id))
+        return nxt is None or self.clock() >= float(nxt)
+
+    def _replace_one(self, id, why) -> bool:
+        """Background replace: find a release that qualifies (the same cut, the same
+        resolution, sound and subtitles at least as good), verify it, and swap it in
+        (`substitute`: for a dead remote with nobody watching, and for a local file the
+        indexers have no exact NZB for). Runs in its own thread. At most one try per
+        REPLACE_COOLDOWN_S per row, kept in the db (marked before the try, so a crash
+        in the middle cannot loop). True when the row was replaced; False means nothing
+        changed and the caller falls back to what it did before this existed. Never raises."""
+        if not self._replace_on():
+            return False
+        for _ in range(240):  # a demote that is just ending (it found no exact NZB) holds the row
+            if (id not in self.demote_running and id not in self.promote_running) \
+                    or self.stop.is_set():
+                break
+            self.stop.wait(0.25)
+        with self.mu:
+            if id in self.replacing or id in self.switching or id in self.demote_running \
+                    or id in self.promote_running:
+                return False
+            self.replacing.add(id)
+        try:
+            db = self._open()
+            row = self.state.get(db, id)
+            if row is None or row["state"] not in ("offloaded", "failed", "whole"):
+                return False
+            if not self._replace_due(db, id):
+                return False
+            nxt = dict(self._kv_get(db, "replace_next", {}) or {})
+            nxt[str(id)] = self.clock() + REPLACE_COOLDOWN_S
+            self._kv_set(db, "replace_next", nxt)
+            log.warning("background replace %s (%s)", id, why)
+            with self._grab(db, id):
+                res = self.deps.substitute(db, row, True)
+        except Exception as e:  # noqa: BLE001
+            log.error("background replace %s raised %s", id, type(e).__name__)
+            self._once("background_replace_failed", id, why=why, reason=type(e).__name__)
+            return False
+        finally:
+            with self.mu:
+                self.replacing.discard(id)
+        if res.ok:
+            self._alert("background_replace", id, why=why)
+            return True
+        log.info("background replace %s: %s", id, res.reason)
+        self._once("background_replace_failed", id, why=why, reason=str(res.reason)[:200])
+        return False
+
     def _spawn_switch_or(self, id, why, otherwise):
         """Run the automatic switch for `id` in its own thread (the pass must not wait for a
-        restore); when it does not switch, call `otherwise` (the plain auto restore, or None)."""
-        if not self.cfg.auto_switch or self.deps.restore is None:
+        restore). When it does not switch (nobody watches, or no restore path for them), try
+        the background replace; when that does not replace it either, call `otherwise` (the
+        plain auto restore, or None)."""
+        switch_on = self.cfg.auto_switch and self.deps.restore is not None
+        if not switch_on and not self._replace_on():
             if otherwise:
                 otherwise()
             return
@@ -1831,7 +1930,11 @@ class Runner:
         def run():
             try:
                 # unconfirmed: the file was already restored and the player sent the switch
-                if self._auto_switch(id, why) not in ("switched", "unconfirmed") and otherwise:
+                out = self._auto_switch(id, why) if switch_on else None
+                if out not in ("switched", "unconfirmed", "no_restore_path", "dry_run") \
+                        and self._replace_one(id, why):
+                    return
+                if out not in ("switched", "unconfirmed") and otherwise:
                     otherwise()
             finally:
                 self._release(id)
@@ -1839,8 +1942,19 @@ class Runner:
         self._spawn(run)
 
     def _auto_restore(self, id, why):
-        """The exact copy is bad (bad_chunk, or a remote that is permanently short): when
-        TIERING_AUTO_RESTORE is on, bring the file back as the restore path's release, in
+        """The exact copy is bad (bad_chunk, or a remote that is permanently short): first the
+        background replace (a verified release swapped in with no local copy), and when that
+        does not replace it, `_auto_restore_plain`."""
+        if not self._replace_on():
+            return self._auto_restore_plain(id, why)
+
+        def run():
+            if not self._replace_one(id, why):
+                self._auto_restore_plain(id, why, in_thread=True)
+        self._spawn(run)
+
+    def _auto_restore_plain(self, id, why, in_thread=False):
+        """When TIERING_AUTO_RESTORE is on, bring the file back as the restore path's release, in
         its own thread. Once per id and process: a failed try is not repeated every pass."""
         if not self.cfg.auto_restore or id in self.restore_tried:
             return
@@ -1851,7 +1965,10 @@ class Runner:
         if self.deps.restore is None:
             log.error("%s: TIERING_AUTO_RESTORE is on but this runner has no restore", id)
             return
-        self._spawn(lambda: self._restore_one(id, why))
+        if in_thread:
+            self._restore_one(id, why)
+        else:
+            self._spawn(lambda: self._restore_one(id, why))
 
     def _restore_one(self, id, why, keep_name=True):
         try:
@@ -1880,6 +1997,21 @@ class Runner:
             return
         self.ops_alerted.add((kind, str(id)))
         self._alert(kind, id, **detail)
+
+    def _swaps(self):
+        """Finish or undo a substitute swap a crash cut short, and carry Plex's watch state over
+        to a swapped file. Both are no-ops with nothing journaled."""
+        if not self.cfg.apply:
+            return
+        for name, fn in (("swap_recover", self.deps.swap_recover),
+                         ("settle_plex", self.deps.settle_plex),
+                         ("settle_arr", getattr(self.deps, "settle_arr", None))):
+            if fn is None:
+                continue
+            try:
+                fn(self._open())
+            except Exception as e:  # noqa: BLE001  # asked again at the next pass
+                log.error("%s raised %s", name, type(e).__name__)
 
     def _resume_hashes(self):
         """A substitute whose hash build a restart cut short, or that a by-hand switch left to
@@ -1935,11 +2067,16 @@ class Runner:
         """A hash build stopped (a read fault, a zero run): the manifest is still pending, so ask
         again after the same capped doubling delay promotes use, at most HASH_RETRY_MAX times
         per process. Every try reads the whole file from the remote, so the cap, not the
-        delay, is what bounds the reads; after it only a restart (or a by-hand switch) tries."""
+        delay, is what bounds the reads. After the cap it is alerted once and asked again
+        every HASH_GAVE_UP_RETRY (the whole-file read budget still bounds the reads)."""
         with self.mu:
             n = self.hash_fails[id] = self.hash_fails.get(id, 0) + 1
             if n >= HASH_RETRY_MAX:
+                # alerted once, but not abandoned: a pending row can neither be promoted nor
+                # restored, so it is asked again, seldom (the whole-file read budget bounds it)
                 self._once("substitute_hash_gave_up", id, failures=n)
+                self.hash_retry_at[id] = self.clock() + HASH_GAVE_UP_RETRY
+                self.hash_resumed.discard(id)
                 return
             self.hash_retry_at[id] = self.clock() + min(RETRY_DELAY * 2 ** (n - 1), BACKOFF_MAX)
             self.hash_resumed.discard(id)
@@ -2352,6 +2489,7 @@ class Runner:
         cfg, st = self.cfg, self.state
         self.refresh_only_paths()
         self._load_persisted(db)
+        self._swaps()
         self._resume_hashes()
         self.skipped_paths = set()
         self._register(db, now)
@@ -2713,19 +2851,31 @@ class Runner:
                 if self._auto_switch(id, "promote " + res.reason, from_promote=True) == "switched":
                     self.restore_tried.add(id)  # the row is retired: nothing left to restore
                     return
-                rd = self.redownloader()
-                if (res.reason == "remote permanently short" and self.cfg.auto_restore
-                        and self.deps.restore is not None and id not in self.restore_tried):
-                    # its promote_short_remote event starts the auto restore this pass: a
-                    # nightly re-download of the same row as well would fetch it twice
-                    log.info("%s: left to the auto restore, not marked lost", id)
-                elif rd is not None:
-                    rd.mark_lost(db, id, "a", why)
-                else:
-                    self._once("lost_file", id, reason=why)
-                if id in self.flagged:
-                    self.flagged.discard(id)
-                    self._kv_set(db, "flagged", sorted(self.flagged))
+                if self._replace_on() and self._replace_due(db, id):
+                    # nobody is watching (or nothing was found for them): a verified release is
+                    # swapped in, in its own thread; when none qualifies the lost flow runs
+                    def replace_or_lost():
+                        if not self._replace_one(id, why):
+                            self._lost(self._open(), id, res, why)
+                    self._spawn(replace_or_lost)
+                    return
+                self._lost(db, id, res, why)
+
+    def _lost(self, db, id, res, why):
+        """The exact copy cannot be had and no replacement was taken: the lost-file flow."""
+        rd = self.redownloader()
+        if (res.reason == "remote permanently short" and self.cfg.auto_restore
+                and self.deps.restore is not None and id not in self.restore_tried):
+            # its promote_short_remote event starts the auto restore this pass: a
+            # nightly re-download of the same row as well would fetch it twice
+            log.info("%s: left to the auto restore, not marked lost", id)
+        elif rd is not None:
+            rd.mark_lost(db, id, "a", why)
+        else:
+            self._once("lost_file", id, reason=why)
+        if id in self.flagged:
+            self.flagged.discard(id)
+            self._kv_set(db, "flagged", sorted(self.flagged))
 
     def _spawn_demote_worker(self):
         with self.mu:
@@ -2907,6 +3057,10 @@ class Runner:
                     with self.mu:
                         self.nzb_miss[str(id)] = now
                     self._kv_set(db, "nzb_miss", self.nzb_miss)
+                    if self._replace_on():
+                        # no exact NZB: a release of the same cut and quality may be had, and
+                        # the local file stays in a hold until it is proven
+                        self._spawn(lambda: self._replace_one(id, "no_exact_nzb"))
                 if "local_damaged" in q.reasons:
                     # L itself has a zeroed hole the upload does not: the library copy plays
                     # wrong there. One alert; the row waits until L changes (a re-download).
@@ -3201,6 +3355,36 @@ def switch_main(args, env=None, deps=None, plex=None, **kw) -> int:
     return 0 if out is None and "no session" in res["detail"] else 1
 
 
+def undo_main(args, env=None, deps=None) -> int:
+    """`--undo-substitute NEW_ID`, run as `python -m offload.runner --undo-substitute NEW_ID`: put
+    the original release back where a substitute swap replaced it (the new id is in the
+    `substituted` event). A dry run unless TIERING_APPLY=1. Possible while the original's stub
+    and manifest (a local original: its hold) are kept. Does not take the runner lock. It
+    builds no indexer, AltMount or provider client (`wiring.undo_deps`), and a setting that
+    cannot be read is exit 2, not a traceback."""
+    i = args.index("--undo-substitute")
+    if i + 1 >= len(args) or args[i + 1].startswith("-"):
+        log.error("--undo-substitute needs the new row id")
+        return 2
+    try:
+        cfg = Config.from_env(env)
+        from . import substitute as sub
+        from . import wiring as wiring_mod
+        state = deps.state if deps is not None and getattr(deps, "state", None) else _state_module()
+        d = wiring_mod.undo_deps(cfg, env)
+        db = state.open_db(cfg.db)
+    except Exception as e:
+        log.error("settings: %s: %s", type(e).__name__, e)
+        return 2
+    res = sub.undo_substitute(db, args[i + 1], d, apply=cfg.apply)
+    log.info("undo %s: %s", args[i + 1], res.reason)
+    return 0 if res.ok else 1
+
+
+def _state_module():
+    return importlib.import_module(f"{__package__}.state")
+
+
 def main(argv=None, env=None, deps=None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if args[:1] == ["restub"]:
@@ -3219,6 +3403,8 @@ def main(argv=None, env=None, deps=None) -> int:
         return restore_main(args, env, deps)
     if "--switch-live" in args:
         return switch_main(args, env, deps)
+    if "--undo-substitute" in args:
+        return undo_main(args, env, deps)
     if "--mark-failed" in args:
         return mark_failed_main(args, env, deps)
     try:

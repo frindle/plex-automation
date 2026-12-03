@@ -40,10 +40,12 @@ talks to (indexers, AltMount, providers, the NZB archive) is passed in, so tests
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import os
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -52,6 +54,7 @@ from typing import Callable
 import blake3
 
 from . import ops
+from . import probe as probe_mod
 from . import state as st
 
 log = logging.getLogger(__name__)
@@ -108,6 +111,8 @@ class Deps:
     runtime_tol_s: float = RUNTIME_TOL_S
     runtime_tol_frac: float = RUNTIME_TOL_FRAC
     reads: object = None  # bgreads.ReadCounter: the hash build's whole-file read takes one first
+    plex: object = None  # snapshot(rk), rating_key_of(path), rating_keys(paths), apply(rk, state): the watch state
+    arr: object = None  # check(row, share, size) -> "synced"|"pending"|"unknown": the arr's file record
 
 
 def _fail(reason, **kw):
@@ -118,13 +123,38 @@ def _first(langs):
     return langs[0] if langs else None
 
 
+def name_change(row, remote, d: Deps) -> str | None:
+    """Why the release at `remote` cannot take the row's place under its Plex item, or None.
+    Plex keeps an item, and with it every user's watch state, by the file's path: a release
+    with another extension would be a new item, and the server's token can carry over the
+    owner's state only. A row Plex knows (it has a `rating_key`) takes only a release that
+    keeps its file name."""
+    if not row.get("rating_key") or not row.get("lib_path"):
+        return None
+    lib, why = ops._resolve_lib(row["lib_path"], d.path_map)
+    if why:
+        return None  # build says why
+    if ops._restore_name(remote, lib, True) != os.path.basename(lib):
+        return ("its file name would differ from the library's (another extension): Plex would "
+                "make a new item and the other users' watch state would be lost")
+    return None
+
+
 def own_facts(row, d: Deps) -> dict:
-    """What our own file is, from the head its stub holds: {"duration_s", "audio", "height"}.
+    """What our own file is, from the head its stub holds (a local file: its first bytes):
+    what `probe.parse` gives (run time, sound tracks with channels, subtitles, picture size).
     The run time falls back to the one the arr measured (`play_ms`)."""
-    facts = {"duration_s": None, "audio": [], "height": None}
+    facts = {"duration_s": None, "audio": [], "subs": [], "height": None}
     try:
-        with open(row["stub_path"], "rb") as f:
-            facts = d.probe(f.read(min(d.probe_len, int(row.get("head_len") or 0))))
+        if row.get("state") == "whole":  # a local file: its own head, from disk
+            lib, why = ops._resolve_lib(row["lib_path"], d.path_map)
+            if why:
+                raise OSError(why)
+            with open(lib, "rb") as f:
+                facts = d.probe(f.read(d.probe_len))
+        else:
+            with open(row["stub_path"], "rb") as f:
+                facts = d.probe(f.read(min(d.probe_len, int(row.get("head_len") or 0))))
     except Exception as e:  # noqa: BLE001  # no stub, no ffmpeg: the fallback decides
         log.warning("%s: our own file cannot be probed (%s)", row.get("id"), type(e).__name__)
     if not facts.get("duration_s") and row.get("play_ms"):
@@ -132,9 +162,53 @@ def own_facts(row, d: Deps) -> dict:
     return facts
 
 
+def _langs_covered(own: list, new: list) -> bool:
+    """Every labelled language of `own` is in `new`, and `new` has at least as many tracks."""
+    have = {x for x in new if x}
+    return len(new) >= len(own) and all(x in have for x in own if x)
+
+
+def _tracks(f: dict) -> list:
+    """The sound tracks of a probe result with their channels and codec class. A result that
+    only lists languages (`audio`) has tracks with nothing known about them."""
+    t = f.get("audio_tracks")
+    if t is not None:
+        return list(t)
+    return [{"lang": x, "codec": None, "channels": None, "lossless": None}
+            for x in (f.get("audio") or [])]
+
+
+def audio_covered(own: list, new: list) -> str | None:
+    """None when every sound track of `own` has its own track in `new` in the same language
+    (an unlabelled one: any track left) with at least as many channels and, when ours is
+    lossless, a lossless codec too. Else why not. Channels that cannot be read on either side
+    are a difference: TrueHD 7.1 is never replaced by AAC 2.0 on a guess."""
+    left = list(new)
+    order = sorted(own, key=lambda t: (t.get("lang") is None, -(t.get("channels") or 0)))
+    for t in order:
+        pool = [n for n in left if t.get("lang") is None or n.get("lang") == t.get("lang")]
+        if t.get("channels") is None:
+            return "the channels of our own sound track cannot be read"
+        pool = [n for n in pool if n.get("channels") is not None]
+        good = [n for n in pool if n["channels"] >= t["channels"]
+                and (n.get("lossless") or not t.get("lossless"))]
+        if not good:
+            what = t.get("lang") or "an unlabelled language"
+            return (f"its sound in {what} is worse than ours ({t['channels']} channels"
+                    f"{', lossless' if t.get('lossless') else ''}): fewer channels, a lossy codec "
+                    "or not readable")
+        pick = min(good, key=lambda n: n["channels"])
+        left.remove(pick)
+    return None
+
+
 def same_cut(own: dict, new: dict, d: Deps) -> str | None:
-    """None when `new` is the same cut with the same sound as `own`, else why not. A fact that
-    cannot be read counts as a difference: nothing is taken on a guess."""
+    """None when `new` is the same cut at the same resolution with sound and subtitles at least
+    as good as `own`, else why not. A fact that cannot be read counts as a difference: nothing
+    is taken on a guess. The resolution is the class of its width and height together (a
+    cropped scope picture is of the class of its width), and an unknown one on either side is
+    refused. Sound: every language we have, with at least as many channels and a lossless
+    codec where ours is. Subtitles are held to the same bar only when ours has any."""
     a, b = own.get("duration_s"), new.get("duration_s")
     if not b:
         return "its run time cannot be read, so the same cut cannot be proved"
@@ -142,10 +216,23 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
         return "our own run time is not known, so the same cut cannot be proved"
     if abs(a - b) > max(d.runtime_tol_s, a * d.runtime_tol_frac):
         return f"another cut: its run time differs by {int(abs(a - b))} s"
+    ra = own.get("res") or probe_mod.res_class(own.get("width"), own.get("height"))
+    rb = new.get("res") or probe_mod.res_class(new.get("width"), new.get("height"))
+    if not ra or not rb:
+        return "a picture size cannot be read, so the same resolution cannot be proved"
+    if ra != rb:
+        return f"another resolution: {rb} class against our {ra}"
     if not new.get("audio"):
         return "no sound track was found in it"
     if _first(own.get("audio")) != _first(new.get("audio")):
         return "its first sound track is in another language, or one of the two is not labelled"
+    if not _langs_covered(own.get("audio") or [], new.get("audio") or []):
+        return "it has fewer sound tracks, or lacks a language ours has"
+    bad = audio_covered(_tracks(own), _tracks(new))
+    if bad:
+        return bad
+    if not _langs_covered(own.get("subs") or [], new.get("subs") or []):
+        return "it has fewer subtitle tracks, or lacks a language ours has"
     return None
 
 
@@ -154,8 +241,7 @@ SWEEP_MAX = 5  # refused imports retried per choose()
 
 
 def _imports(db) -> dict:
-    v = st.kv_get(db, IMPORTS_KEY, {})
-    return v if isinstance(v, dict) else {}
+    return _all(db, IMPORTS_KEY)
 
 
 def _note_import(db, d: Deps, remote, row_id):
@@ -165,19 +251,16 @@ def _note_import(db, d: Deps, remote, row_id):
     job = (getattr(d.importer, "job_of", None) or (lambda _r: None))(remote)
     if not job:
         return None
-    imp = _imports(db)
-    imp[str(job)] = {"remote": remote, "row": row_id, "ts": d.clock()}
-    st.kv_set(db, IMPORTS_KEY, imp)
+    _put(db, IMPORTS_KEY, str(job), {"remote": remote, "row": row_id, "ts": d.clock()})
     return str(job)
 
 
 def forget_import(db, remote) -> None:
     """The release at `remote` became a row's file: its records are not candidates any more."""
     try:
-        imp = _imports(db)
-        keep = {j: r for j, r in imp.items() if r.get("remote") != remote}
-        if len(keep) != len(imp):
-            st.kv_set(db, IMPORTS_KEY, keep)
+        for j, r in _imports(db).items():
+            if r.get("remote") == remote:
+                _del(db, IMPORTS_KEY, j)
     except Exception as e:  # noqa: BLE001
         log.warning("substitute: import records not updated (%s)", type(e).__name__)
 
@@ -196,8 +279,7 @@ def _drop_import(db, d: Deps, job) -> bool:
     remote = rec.get("remote")
     if db.execute("SELECT 1 FROM files WHERE remote_path=? OR twin_remote_path=? LIMIT 1",
                   (remote, remote)).fetchone():
-        imp.pop(job, None)  # a row holds this path: it is no candidate now, and stays
-        st.kv_set(db, IMPORTS_KEY, imp)
+        _del(db, IMPORTS_KEY, job)  # a row holds this path: it is no candidate now, and stays
         return True
     if any(j != job and r.get("remote") == remote and not r.get("refused") for j, r in imp.items()):
         return False  # another candidate was imported to the same path and is not refused
@@ -206,18 +288,16 @@ def _drop_import(db, d: Deps, job) -> bool:
     except Exception as e:  # noqa: BLE001  # AltMount down, or the call failed
         log.warning("substitute: a refused import could not be removed (%s)", type(e).__name__)
         return False
-    imp.pop(job, None)
-    st.kv_set(db, IMPORTS_KEY, imp)
+    _del(db, IMPORTS_KEY, job)
     return True
 
 
 def _refuse_import(db, d: Deps, job) -> None:
     if not job:
         return
-    imp = _imports(db)
-    if job in imp:
-        imp[job]["refused"] = True
-        st.kv_set(db, IMPORTS_KEY, imp)
+    rec = _imports(db).get(job)
+    if rec:
+        _put(db, IMPORTS_KEY, job, {**rec, "refused": True})
     _drop_import(db, d, job)
 
 
@@ -240,12 +320,14 @@ def choose(db, row, d: Deps, apply=True) -> dict:
     id = row["id"]
     if apply:
         sweep_imports(db, d)
+    local = row.get("state") == "whole"  # a local file the indexers had no exact NZB for
     try:
         own = d.ids_of(d.read_nzb(row["nzb_path"])) if row.get("nzb_path") else None
     except Exception as e:  # noqa: BLE001  # unreadable archive: nothing can be proved disjoint
         return _fail(f"the row's own NZB cannot be read ({type(e).__name__})")
-    if not own:
+    if not own and not local:
         return _fail("the row's own NZB has no message-ids to compare with")
+    own = own or ()
     why: dict = {}
     rejected: list = []
     own = frozenset(own)
@@ -262,6 +344,10 @@ def choose(db, row, d: Deps, apply=True) -> dict:
         try:
             remote = d.importer.import_nzb(raw, title)
             job = _note_import(db, d, remote, id)
+            no = name_change(row, remote, d)
+            if no:
+                _refuse_import(db, d, job)
+                return no
             n = min(d.probe_len, int(d.reader.size(remote)))
             head = _read_region(d.reader, remote, 0, n, "start")
             new = d.probe(head)
@@ -275,6 +361,7 @@ def choose(db, row, d: Deps, apply=True) -> dict:
             taken.update(remote=remote, facts={
                 "run_s": [mine.get("duration_s"), new.get("duration_s")],
                 "audio": [_first(mine.get("audio")), _first(new.get("audio"))],
+                "subs": [len(mine.get("subs") or []), len(new.get("subs") or [])],
                 "height": [mine.get("height"), new.get("height")]})
         return no
 
@@ -409,9 +496,10 @@ def build(db, row, pick, d: Deps, *, apply=True) -> ops.Result:
 
 def _build(db, id, pick, d: Deps) -> ops.Result:
     row = st.get(db, id)
-    if row is None or row["state"] not in ("offloaded", "failed"):
+    if row is None or row["state"] not in ("offloaded", "failed", "whole"):
         return ops.Result(False, row and row["state"], 0, "row cannot be substituted now")
     state = row["state"]
+    local = state == "whole"
 
     def fail(reason, **detail):
         log.error("%s: substitute: %s", id, reason)
@@ -419,16 +507,33 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
         return ops.Result(False, state, int(row.get("step") or 0), reason)
 
     share, old_stub = row.get("lib_path"), row.get("stub_path")
-    if not (share and old_stub):
+    if not share or not (old_stub or local):
         return fail("row is missing facts needed to substitute")
     lib, why = ops._resolve_lib(share, d.path_map)
     if why:
         return fail(why)
-    if not os.path.islink(lib) or os.path.basename(os.readlink(lib)) != os.path.basename(old_stub):
-        return fail("L is not the tierfs symlink of this row; not touching it")
+    old_ino = osize = held = None
+    if local:
+        # a plain local file nobody else links to: it is moved to a hold, never deleted
+        try:
+            ls = os.lstat(lib)
+        except OSError as e:
+            return fail(f"the local file cannot be read ({type(e).__name__})")
+        if not stat.S_ISREG(ls.st_mode) or ls.st_nlink != 1:
+            return fail("L is not a plain file with one link; not touching it")
+        old_ino, osize = ls.st_ino, ls.st_size
+        old_name = None
+    else:
+        if not os.path.islink(lib) or os.path.basename(os.readlink(lib)) != os.path.basename(old_stub):
+            return fail("L is not the tierfs symlink of this row; not touching it")
+        old_name = os.path.basename(old_stub)
     stub_root, why = ops._pick_stub_root(lib, None)
     if why:
         return fail(why)
+    if local:
+        held = os.path.join(stub_root, f"{id}{HOLD}")
+        if os.path.lexists(held):
+            return fail("the hold for this original is taken; not touching it")
     title = pick["title"] or row.get("release_name") or "release"
     st.log_event(db, id, "substitute_start", {"source": pick["source"], "title": title})
     nzb_path = pick["path"] or d.archive(pick["nzb"], title)
@@ -444,6 +549,9 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
     bad = ops._restore_name_ok(name, lib)
     if bad:
         return fail(bad)
+    no = name_change(row, remote, d)
+    if no:
+        return fail(no)
     new_lib = os.path.join(os.path.dirname(lib), name)
     new_share = os.path.join(os.path.dirname(share), name)
     if new_lib != lib and os.path.lexists(new_lib):
@@ -451,8 +559,21 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
 
     nid = ops.new_id(db)
     stub = os.path.join(stub_root, f"{nid}{ext}")
-    fd = os.open(stub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    target = os.path.join(d.tierfs_mount, f"{nid}{ext}") if d.tierfs_mount else stub
+    dead = f"{DEAD_PREFIX}{id}-{os.path.basename(share)}"
+    rec = {"op": "swap", "phase": "prepared", "old": id, "nid": nid, "lib": lib,
+           "new_lib": new_lib, "share": share, "new_share": new_share,
+           "old_name": old_name, "target": target, "stub": stub, "ext": ext,
+           "local": local, "held": held, "old_ino": old_ino, "osize": osize,
+           "remote": remote, "name": name, "size": size, "source": pick["source"],
+           "nzb_path": nzb_path, "old_nzb": row.get("nzb_path"),
+           "old_nzb2": row.get("nzb_path2"), "old_state": state, "old_note": row.get("restore_note"),
+           "dead": os.path.join(os.path.dirname(share), dead), "ts": d.clock(),
+           "watch": _watch_snapshot(d, row)}
+    # the journal comes first: a crash from here on is rolled back or forward by recover_swaps
+    journal_put(db, rec)
     try:
+        fd = os.open(stub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
             os.ftruncate(fd, size)
             head_b3 = _write_region(d.reader, remote, fd, 0, lay.head_len, "head")
@@ -466,10 +587,7 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
                 or _hash_region(stub, size - lay.tail_len, lay.tail_len) != tail_b3):
             raise ops.OpsError("the stub on disk does not match what was written")
     except Exception as e:  # noqa: BLE001  # remote faults, missing segments, disk faults
-        try:
-            os.unlink(stub)
-        except OSError:
-            pass
+        _rollback_prepared(db, rec, d)
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     manifest = {"v": 1, "id": nid, "ext": ext, "size": size, "mtime_ns": sst.st_mtime_ns,
                 "head_len": lay.head_len, "tail_len": lay.tail_len, "stub_path": stub,
@@ -479,58 +597,316 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
     ops.write_manifest(d.manifest_dir, manifest)
     keep = {k: row.get(k) for k in ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
                                     "kind", "is4k", "rating_key", "play_ms")}
-
-    def undo():
-        for p in (ops.manifest_path(d.manifest_dir, nid), stub):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-        with db:
-            db.execute("DELETE FROM files WHERE id=?", (nid,))
-
     st.upsert(db, {"id": nid, "lib_path": None, "stub_path": stub, "remote_path": remote,
                    "size": size, "mtime_ns": sst.st_mtime_ns, "head_len": lay.head_len,
                    "tail_len": lay.tail_len, "head_b3": manifest["head_b3"],
                    "tail_b3": manifest["tail_b3"], "dev": sst.st_dev, "ino": sst.st_ino,
                    "nzb_path": nzb_path, "release_name": title, "state": "offloaded", "step": 0,
                    **keep})
-    target = os.path.join(d.tierfs_mount, f"{nid}{ext}") if d.tierfs_mount else None
-    if target and not ops._wait_for(lambda: ops._mount_serves(target, size), d.mount_wait):
-        undo()
+    if d.tierfs_mount and not ops._wait_for(lambda: ops._mount_serves(target, size), d.mount_wait):
+        _rollback_prepared(db, rec, d)
         return fail("tierfs did not serve the new entry in time")
+    rec["phase"] = "linking"
+    journal_put(db, rec)
+    err = _complete(db, rec, d)
+    if err:
+        return fail(err)
+    return ops.Result(True, "failed", 0, ops.RESTORED_NOTE)
+
+
+# ---- the swap journal: every step of a swap is either undone or finished after a crash
+# One kv key per record (`<base>:<id>`): two processes (the runner and a by-hand command) that
+# write different records never overwrite each other, which one shared JSON blob could not promise.
+
+JOURNAL_KEY = "substitute_swaps"
+UNDO_KEY = "substitute_undo"
+PLEX_KEY = "substitute_plex"
+ARR_KEY = "substitute_arr"
+PLEX_GIVE_UP_S = 24 * 3600.0
+ARR_GIVE_UP_S = 24 * 3600.0
+HASH_SIZE_NOTE = "the size of the release changed"
+TMP = ".sub-tmp-"  # L's name + TMP + the new id: the link or file in transit during a swap
+HOLD = ".held"  # a local original that a swap took out of the library: <stub root>/<id>.held
+
+
+def _put(db, base, k, v) -> None:
+    st.kv_set(db, f"{base}:{k}", v)
+
+
+def _one(db, base, k):
+    v = st.kv_get(db, f"{base}:{k}")
+    return v if isinstance(v, dict) else None
+
+
+def _del(db, base, k) -> None:
+    st.kv_del(db, f"{base}:{k}")
+
+
+def _all(db, base) -> dict:
+    return {k: v for k, v in st.kv_list(db, base + ":").items() if isinstance(v, dict)}
+
+
+def journal_all(db) -> dict:
+    return _all(db, JOURNAL_KEY)
+
+
+def plex_all(db) -> dict:
+    return _all(db, PLEX_KEY)
+
+
+def arr_all(db) -> dict:
+    return _all(db, ARR_KEY)
+
+
+def undo_all(db) -> dict:
+    return _all(db, UNDO_KEY)
+
+
+def journal_put(db, rec) -> None:
+    _put(db, JOURNAL_KEY, rec["nid"], rec)
+
+
+def journal_drop(db, nid) -> None:
+    _del(db, JOURNAL_KEY, nid)
+
+
+def _watch_snapshot(d: Deps, row) -> dict | None:
+    """Plex's watch state of the row, taken before anything moves (None: not known)."""
+    if d.plex is None or not row.get("rating_key"):
+        return None
     try:
-        _swap_link(lib, new_lib, os.path.basename(old_stub), target or stub)
-    except OSError as e:
-        undo()
-        return fail(f"cannot point L at the new entry ({type(e).__name__})")
-    dead = f"{DEAD_PREFIX}{id}-{os.path.basename(share)}"
-    with db:  # the library path moves to the new row in one step (it is unique)
+        snap = d.plex.snapshot(str(row["rating_key"]))
+    except Exception as e:  # noqa: BLE001  # Plex down: the swap does not wait for it
+        log.warning("substitute: Plex state not read (%s)", type(e).__name__)
+        return None
+    return {"rk": str(row["rating_key"]), "state": snap} if snap else None
+
+
+def _unlink_quiet(p):
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+
+
+def _rollback_prepared(db, rec, d: Deps) -> None:
+    """The new entry never became L's target: remove what was made for it. The old row, its
+    stub and L were not touched."""
+    nid = rec["nid"]
+    for p in (ops.manifest_path(d.manifest_dir, nid), rec.get("stub")):
+        if p:
+            _unlink_quiet(p)
+    with db:
+        db.execute("DELETE FROM files WHERE id=? AND lib_path IS NULL", (nid,))
+    journal_drop(db, nid)
+
+
+def _owner_move(db, rec) -> None:
+    """One transaction: the library path moves from the loser to the winner (it is unique).
+    Idempotent. A swap: winner = the new row, loser = the old one; an undo the other way. The
+    winner gets the state it had (`winner_state`, `winner_note`): an undo puts back what the
+    original was, not a guess."""
+    win, lose = rec["winner"], rec["loser"]
+    wst, wnote = rec.get("winner_state") or "offloaded", rec.get("winner_note")
+    now = time.time()
+    with db:
         db.execute("UPDATE files SET state='failed', restore_note=?, lib_path=?, updated_ts=? "
-                   "WHERE id=?", (ops.RESTORED_NOTE, os.path.join(os.path.dirname(share), dead),
-                                  time.time(), id))
-        db.execute("UPDATE files SET lib_path=?, updated_ts=? WHERE id=?",
-                   (new_share, time.time(), nid))
-    if new_share != share:  # another extension: the allowlist entry follows the row to its new path
+                   "WHERE id=? AND (lib_path IS NOT ? OR state!='failed')",
+                   (ops.RESTORED_NOTE, rec["loser_lib"], now, lose, rec["loser_lib"]))
+        db.execute("UPDATE files SET state=?, restore_note=?, lib_path=?, "
+                   "updated_ts=? WHERE id=? AND (lib_path IS NOT ? OR state!=? "
+                   "OR restore_note IS NOT ?)",
+                   (wst, wnote, rec["winner_lib"], now, win, rec["winner_lib"], wst, wnote))
+
+
+def _owner_back(db, rec) -> None:
+    """Reverse of `_owner_move` for a swap whose link could not be made."""
+    with db:
+        db.execute("UPDATE files SET lib_path=NULL, updated_ts=? WHERE id=?",
+                   (time.time(), rec["nid"]))
+        db.execute("UPDATE files SET state=?, restore_note=?, lib_path=?, updated_ts=? WHERE id=?",
+                   (rec["old_state"], rec.get("old_note"), rec["share"], time.time(), rec["old"]))
+
+
+def _is(path, link, ino) -> bool:
+    """`path` is the symlink whose target ends in `link`, or (with `ino`) the plain file with
+    that inode number."""
+    try:
+        if ino is not None:
+            s = os.lstat(path)
+            return stat.S_ISREG(s.st_mode) and s.st_ino == ino
+        return os.path.islink(path) and os.path.basename(os.readlink(path)) == link
+    except OSError:
+        return False
+
+
+def _link_state(rec):
+    """Where L stands: "old" (still the old entry), "new" (the new one) or "other"."""
+    new_link = os.path.basename(rec["target"]) if rec.get("target") else None
+    if _is(rec["new_lib"], new_link, rec.get("new_ino")):
+        return "new"
+    if _is(rec["lib"], rec["old_name"], rec.get("old_ino")):
+        return "old"
+    return "other"
+
+
+def _tmp_of(rec) -> str:
+    return f"{rec['lib']}{TMP}{rec['nid']}"
+
+
+def _swap_link(rec) -> None:
+    """Make L (`rec["new_lib"]`) the new entry without a moment in which the name is missing or
+    wrong: a temporary link or file next to L is exchanged with it in one atomic step
+    (RENAME_EXCHANGE, like promote), and what came out must be the old entry, or it is
+    exchanged back and the swap fails. Another name (the release's extension differs): the new
+    name is made first, and never over something that exists; the old name goes after. The
+    old entry of a local swap (a plain file) is moved to its hold, never deleted; the hold of
+    an undo goes back to L the same way."""
+    lib, new_lib = rec["lib"], rec["new_lib"]
+    tmp = _tmp_of(rec)
+    to_file = rec.get("new_ino") is not None  # the winner is a plain file (the undo of a local swap)
+    from_file = rec.get("old_ino") is not None  # the loser is a plain file (a local swap)
+    held = rec.get("held")
+    if not ops.exchange_available():
+        raise OSError(errno.ENOSYS, "renameat2 is not available; not swapping without it")
+    if to_file:  # the original comes out of its hold into the library folder first
+        if not os.path.lexists(tmp):
+            os.rename(held, tmp)
+        if not _is(tmp, None, rec["new_ino"]):
+            raise OSError(errno.EBUSY, "the hold does not hold the original file")
+
+    def put_back():
+        if to_file:
+            os.rename(tmp, held)
+        else:
+            _unlink_quiet(tmp)
+
+    if new_lib == lib:
+        if not to_file:
+            _unlink_quiet(tmp)
+            os.symlink(rec["target"], tmp)
+        ops._exchange(tmp, lib)
+        if not _is(tmp, rec["old_name"], rec.get("old_ino")):
+            ops._exchange(tmp, lib)  # not what we meant to replace: put it back
+            put_back()
+            raise OSError(errno.EBUSY, "L is not the entry this swap replaces; put back")
+        if from_file:
+            os.rename(tmp, held)
+        else:
+            os.unlink(tmp)
+    else:
         try:
-            st.note_only_follow(db, share, new_share)
-        except Exception as e:  # noqa: BLE001  # the row is switched; only a later re-offload is held back
+            if to_file:
+                os.link(tmp, new_lib)  # fails when the name exists: never over something
+                os.unlink(tmp)
+            else:
+                os.symlink(rec["target"], new_lib)
+        except OSError:
+            if to_file:
+                put_back()
+            raise
+        if _is(lib, rec["old_name"], rec.get("old_ino")):
+            if from_file:
+                os.rename(lib, held)
+            else:
+                os.unlink(lib)
+    ops._fsync_dir(os.path.dirname(new_lib) or ".")
+    if lib != new_lib:
+        ops._fsync_dir(os.path.dirname(lib) or ".")
+
+
+def _sweep_tmp(rec) -> bool:
+    """Clear what a crash left in transit beside L. A symlink there is never data; a plain file
+    there that is the local original goes to its hold. False when the original is still out."""
+    tmp = _tmp_of(rec)
+    try:
+        s = os.lstat(tmp)
+    except OSError:
+        return True
+    if stat.S_ISLNK(s.st_mode):
+        _unlink_quiet(tmp)
+        return True
+    if rec.get("old_ino") is not None and s.st_ino == rec["old_ino"] and rec.get("held"):
+        if os.path.lexists(rec["held"]):
+            return False
+        os.rename(tmp, rec["held"])
+        return True
+    return rec.get("new_ino") is not None and s.st_ino == rec["new_ino"]  # an undo's own file
+
+
+def _arr_track(db, d: Deps, row_id, share, size, kind) -> None:
+    """Keep asking the arr until its file record is this file (`settle_arr`)."""
+    if d.arr is None:
+        return
+    _put(db, ARR_KEY, row_id, {"share": share, "size": int(size), "ts": d.clock(), "kind": kind})
+
+
+def _complete(db, rec, d: Deps) -> str | None:
+    """Finish a swap whose journal says `linking`: the row, then the link, then the rest, each
+    step safe to run again. None when done, else why it could not be. A failure before the link
+    puts the rows back; one after it (L already is the new entry) is never rolled back: that
+    would leave L pointing at a stub that is removed, so the swap is finished or kept."""
+    id, nid = rec["old"], rec["nid"]
+    rec.update(winner=nid, winner_lib=rec["new_share"], loser=id, loser_lib=rec["dead"],
+               winner_state="offloaded", winner_note=None)
+    if _link_state(rec) == "other":
+        _owner_back(db, rec)
+        _rollback_prepared(db, rec, d)
+        return "L is not the tierfs symlink of this row any more; nothing was switched"
+    _owner_move(db, rec)
+    try:
+        if _link_state(rec) != "new":
+            _swap_link(rec)
+    except OSError as e:
+        if _link_state(rec) != "new":
+            _owner_back(db, rec)
+            _rollback_prepared(db, rec, d)
+            return f"cannot point L at the new entry ({type(e).__name__})"
+        log.warning("%s: substitute: the link is made, a later step failed (%s); finishing", id,
+                    type(e).__name__)
+    if _link_state(rec) == "new" and rec["new_lib"] != rec["lib"] and _is(
+            rec["lib"], rec["old_name"], rec.get("old_ino")):
+        try:  # a crash between the two steps of a rename
+            if rec.get("old_ino") is not None:
+                os.rename(rec["lib"], rec["held"])
+            else:
+                os.unlink(rec["lib"])
+        except OSError as e:
+            return f"the old name could not be removed ({type(e).__name__}); swap kept"
+    try:
+        clean = _sweep_tmp(rec)
+    except OSError as e:
+        return f"the original could not be put in its hold ({type(e).__name__}); swap kept"
+    if not clean:
+        return "the original is out of the library but its hold is taken; swap kept"
+    if rec["new_share"] != rec["share"]:  # another extension: the allowlist entry follows
+        try:
+            st.note_only_follow(db, rec["share"], rec["new_share"])
+        except Exception as e:  # noqa: BLE001
             log.warning("%s: substitute: the allowlist could not follow the row (%s)", id,
                         type(e).__name__)
-    forget_import(db, remote)
-    st.log_event(db, id, "release_dead", {"nzb_path": row.get("nzb_path"),
-                                          "nzb_path2": row.get("nzb_path2"),
-                                          "replaced_by": nid, "source": pick["source"]})
-    st.log_event(db, id, "restore_done", {"name": name, "size": size, "substitute": nid})
-    st.log_event(db, nid, "substituted", {"replaces": id, "source": pick["source"],
-                                          "nzb_path": nzb_path, "hashed": False})
+    forget_import(db, rec["remote"])
+    if not any(e["kind"] == "restore_done" and e["detail"].get("substitute") == nid
+               for e in st.events(db, id)):
+        st.log_event(db, id, "release_dead", {"nzb_path": rec.get("old_nzb"),
+                                              "nzb_path2": rec.get("old_nzb2"),
+                                              "replaced_by": nid, "source": rec["source"]})
+        st.log_event(db, id, "restore_done", {"name": rec["name"], "size": rec["size"],
+                                              "substitute": nid})
+        st.log_event(db, nid, "substituted", {"replaces": id, "source": rec["source"],
+                                              "nzb_path": rec["nzb_path"], "hashed": False,
+                                              "local": bool(rec.get("local"))})
+    # the way back: the original's stub and manifest (or its hold) stay until the new file is proven
+    _put(db, UNDO_KEY, nid, {k: rec.get(k) for k in (
+        "old", "lib", "new_lib", "share", "new_share", "old_name", "ext", "target", "dead",
+        "old_state", "old_note", "local", "held", "old_ino", "release", "osize")})
+    if rec.get("watch"):
+        _put(db, PLEX_KEY, nid, {"path": rec["new_share"], "ts": d.clock(), **rec["watch"]})
+    _arr_track(db, d, nid, rec["new_share"], rec["size"], (st.get(db, nid) or {}).get("kind"))
+    journal_drop(db, nid)
     log.info("%s: substitute %s is the row's file (%s); hashing in the background", id, nid,
-             pick["source"])
-    if d.notify:
-        try:
-            d.notify(st.get(db, nid), new_share)
-        except Exception as e:  # noqa: BLE001  # best effort, like a restore's
-            log.warning("%s: substitute notify failed: %s", id, type(e).__name__)
+             rec["source"])
+    _notify(db, d, nid, rec["new_share"])
     dbfile = _db_file(db)
 
     def hashing():
@@ -543,7 +919,299 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
             if own is not db:
                 own.close()
     (d.spawn or _thread)(hashing)
-    return ops.Result(True, "failed", 0, ops.RESTORED_NOTE)
+    return None
+
+
+def _notify(db, d: Deps, row_id, share) -> None:
+    if not d.notify:
+        return
+    try:
+        d.notify(st.get(db, row_id), share)
+    except Exception as e:  # noqa: BLE001  # best effort, like a restore's: settle_arr asks again
+        log.warning("%s: substitute notify failed: %s", row_id, type(e).__name__)
+
+
+def recover_swaps(db, d: Deps) -> dict:
+    """After a crash (or at every runner start): finish or undo each swap the journal still
+    holds. A swap that had not reached the link is rolled back (L, the old row and its stub were
+    never touched); one that had is rolled forward. Returns {"back": n, "forward": n, "stuck": n}."""
+    out = {"back": 0, "forward": 0, "stuck": 0}
+    for nid, rec in list(journal_all(db).items()):
+        try:
+            with ops._id_lock(db, rec["old"]) as mine:
+                if not mine:
+                    out["stuck"] += 1
+                    continue
+                if rec.get("op") == "undo":
+                    err = _undo_complete(db, rec, d)
+                    out["forward" if err is None else "stuck"] += 1
+                elif rec.get("phase") != "linking":
+                    _rollback_prepared(db, rec, d)
+                    st.log_event(db, rec["old"], "substitute_failed",
+                                 {"reason": "a crash stopped the swap before the link; rolled back"})
+                    out["back"] += 1
+                elif st.get(db, nid) is None or not os.path.exists(rec["stub"]):
+                    if _link_state(rec) == "new":
+                        # L already points at the new entry: removing its row or stub now would
+                        # leave L dangling. Keep the journal and say so
+                        st.log_event(db, rec["old"], "substitute_failed",
+                                     {"reason": "L is the new entry but its row or stub is missing;"
+                                                " journal kept"})
+                        out["stuck"] += 1
+                    else:
+                        _owner_back(db, {**rec, "winner": nid})
+                        _rollback_prepared(db, rec, d)
+                        out["back"] += 1
+                else:
+                    err = _complete(db, rec, d)
+                    if err and _link_state(rec) == "new":
+                        out["stuck"] += 1
+                    elif err:
+                        st.log_event(db, rec["old"], "substitute_failed", {"reason": err})
+                        out["back"] += 1
+                    else:
+                        out["forward"] += 1
+        except Exception as e:  # noqa: BLE001  # looked at again at the next pass
+            log.error("%s: swap recovery failed: %s", rec.get("old"), type(e).__name__)
+            out["stuck"] += 1
+    return out
+
+
+# ---- undo: put the original back
+
+def undo_substitute(db, nid, d: Deps, apply=True) -> ops.Result:
+    """Put the original entry back as L's target:
+    `python -m offload.runner --undo-substitute <new id>` (TIERING_APPLY=1; without it a dry
+    run). The new id is in the `substituted` event. Only while the original's stub and manifest
+    (or, for a local file, its hold) are still there: they are kept until the substitute is
+    proven, then for the orphan grace days. The row gets back the state it had. The substitute
+    is retired like any replaced row."""
+    u = _one(db, UNDO_KEY, nid)
+    new = st.get(db, nid)
+    if not u or new is None:
+        return ops.Result(False, new and new["state"], 0, "no swap is recorded for this id")
+    old_id = u["old"]
+    with ops._id_lock(db, old_id) as mine:
+        if not mine:
+            return ops.Result(False, new["state"], 0, ops._BUSY)
+        old = st.get(db, old_id)
+        local = bool(u.get("local"))
+        if local:
+            if old is None or not u.get("held") or not _is(u["held"], None, u.get("old_ino")):
+                return ops.Result(False, new["state"], 0, "the original's hold is gone")
+        elif old is None or not old.get("stub_path") or not os.path.exists(old["stub_path"]) \
+                or not os.path.exists(ops.manifest_path(d.manifest_dir, old_id)):
+            return ops.Result(False, new["state"], 0, "the original's stub or manifest is gone")
+        if new["state"] != "offloaded" or new.get("lib_path") != u["new_share"]:
+            return ops.Result(False, new["state"], 0, "the substitute no longer owns the library path")
+        otarget = None if local else (os.path.join(d.tierfs_mount, os.path.basename(old["stub_path"]))
+                                      if d.tierfs_mount else old["stub_path"])
+        rec = {"op": "undo", "phase": "linking", "old": old_id, "nid": nid, "lib": u["new_lib"],
+               "new_lib": u["lib"], "share": u["new_share"], "new_share": u["share"],
+               "old_name": os.path.basename(new["stub_path"]), "target": otarget,
+               "local": local, "held": u.get("held"), "new_ino": u.get("old_ino") if local else None,
+               "winner": old_id, "winner_lib": u["share"], "loser": nid,
+               "winner_state": u.get("old_state") or "offloaded", "winner_note": u.get("old_note"),
+               "old_state": u.get("old_state"), "old_note": u.get("old_note"),
+               "loser_lib": os.path.join(os.path.dirname(u["new_share"]),
+                                         f"{DEAD_PREFIX}{nid}-{os.path.basename(u['new_share'])}")}
+        if _link_state(rec) == "other":
+            return ops.Result(False, new["state"], 0, "L is not the substitute's link; not touching it")
+        if not apply:
+            return ops.Result(True, new["state"], 0, "dry run: would restore the original",
+                              dry_run=True)
+        journal_put(db, rec)
+        err = _undo_complete(db, rec, d)
+        if err:
+            return ops.Result(False, new["state"], 0, err)
+    return ops.Result(True, rec["winner_state"], 0, "the original is back")
+
+
+def _undo_complete(db, rec, d: Deps) -> str | None:
+    nid, old_id = rec["nid"], rec["old"]
+    if _link_state(rec) == "other":
+        journal_drop(db, nid)
+        return "L is not the substitute's link; not touching it"
+    _owner_move(db, rec)
+    try:
+        if _link_state(rec) != "new":
+            _swap_link(rec)
+    except OSError as e:
+        if _link_state(rec) != "new":
+            return f"cannot point L back at the original ({type(e).__name__})"  # journal stays: retried
+        log.warning("%s: undo: the link is made, a later step failed (%s); finishing", old_id,
+                    type(e).__name__)
+    if _link_state(rec) == "new" and rec["new_lib"] != rec["lib"] and _is(
+            rec["lib"], rec["old_name"], None):
+        _unlink_quiet(rec["lib"])  # the old name of a rename, a symlink here
+    _sweep_tmp(rec)
+    if rec["new_share"] != rec["share"]:
+        try:
+            st.note_only_follow(db, rec["share"], rec["new_share"])
+        except Exception:  # noqa: BLE001
+            pass
+    st.log_event(db, old_id, "substitute_undone", {"substitute": nid})
+    st.log_event(db, nid, "substitute_undone", {"restored": old_id})
+    _del(db, UNDO_KEY, nid)
+    _del(db, PLEX_KEY, nid)
+    _del(db, ARR_KEY, nid)
+    old = st.get(db, old_id) or {}
+    _arr_track(db, d, old_id, rec["new_share"], old.get("size") or 0, old.get("kind"))
+    journal_drop(db, nid)
+    _notify(db, d, old_id, rec["new_share"])
+    return None
+
+
+def original_held(db, id) -> bool:
+    """True while the original `id` of a swap must be kept: its substitute is not proven yet
+    (a hash build that has not ended gives it no sha256), the arr has not taken the new file
+    yet, or the swap is not finished."""
+    try:
+        for nid, u in undo_all(db).items():
+            if u.get("old") != id:
+                continue
+            new = st.get(db, nid)
+            if new is not None and new["state"] == "offloaded" and (
+                    not new.get("sha256") or _one(db, ARR_KEY, nid) is not None):
+                return True
+        return any(r.get("old") == id for r in journal_all(db).values())
+    except Exception:  # noqa: BLE001  # cannot tell: keep it
+        return True
+
+
+def prune_undo(db) -> int:
+    """Drop the undo records that can never be used again: the substitute is no longer the
+    row's file (retired, promoted, gone), or the original's stub or hold is gone. Returns how
+    many were dropped."""
+    n = 0
+    for nid, u in undo_all(db).items():
+        new = st.get(db, nid)
+        old = st.get(db, u.get("old")) if u.get("old") else None
+        gone = new is None or new["state"] != "offloaded" or old is None
+        if not gone:
+            if u.get("local"):
+                gone = not (u.get("held") and os.path.lexists(u["held"]))
+            else:
+                gone = not (old.get("stub_path") and os.path.exists(old["stub_path"]))
+        if gone:
+            _del(db, UNDO_KEY, nid)
+            n += 1
+    return n
+
+
+def _plex_matches(saved: dict, cur: dict | None) -> bool:
+    """The item shows what the watch state taken before the swap had: watched when it was (the
+    API can only mark an item watched, once, not set a play count), and the resume point."""
+    if not cur:
+        return False
+    if int(saved.get("viewCount") or 0) > 0 and int(cur.get("viewCount") or 0) < 1:
+        return False
+    return not saved.get("viewOffset") or abs(
+        int(cur.get("viewOffset") or 0) - int(saved["viewOffset"])) <= PLEX_OFFSET_TOL_MS
+
+
+PLEX_OFFSET_TOL_MS = 5000
+
+
+def settle_plex(db, d: Deps) -> int:
+    """Watch state. Plex keeps an item by its path, so a swap under the same name keeps the
+    ratingKey and with it the watched flag and the resume point of every user: that is checked
+    by reading the item back, not assumed. A pick that would change the file name is refused
+    before the swap (`_name_change`), so a new key can only come from Plex itself; then the state
+    taken before the swap is put on the new item with the server's token, which carries the
+    owner's state only (stated in the event), and read back before the record is settled. Plex
+    scans in its own time, so this is asked at every runner pass until the item shows or
+    PLEX_GIVE_UP_S pass. One library listing serves every record of the pass. Returns how many
+    records were settled."""
+    if d.plex is None:
+        return 0
+    p = plex_all(db)
+    if not p:
+        return 0
+    lister = getattr(d.plex, "rating_keys", None)
+    try:
+        keys = lister([r["path"] for r in p.values()]) if lister else None
+    except Exception:  # noqa: BLE001  # Plex down: later
+        return 0
+    done = 0
+    for nid, rec in p.items():
+        try:
+            rk = keys.get(rec["path"]) if keys is not None else d.plex.rating_key_of(rec["path"])
+        except Exception:  # noqa: BLE001
+            rk = None
+        if rk is None:
+            if d.clock() - float(rec.get("ts") or 0) > PLEX_GIVE_UP_S:
+                st.log_event(db, nid, "substitute_plex_unsettled",
+                             {"was": rec.get("rk"), "why": "the item did not show in Plex"})
+                _del(db, PLEX_KEY, nid)
+                done += 1
+            continue
+        saved = rec.get("state") or {}
+        try:
+            cur = d.plex.snapshot(str(rk))
+        except Exception:  # noqa: BLE001
+            continue
+        moved = str(rk) != str(rec["rk"])
+        if _plex_matches(saved, cur) and (not moved or rec.get("applied")):
+            if moved:
+                with db:
+                    db.execute("UPDATE files SET rating_key=? WHERE id=?", (str(rk), nid))
+                st.log_event(db, nid, "substitute_plex_migrated",
+                             {"from": rec["rk"], "to": str(rk), "scope": "server owner only",
+                              "read_back": True})
+            else:
+                st.log_event(db, nid, "substitute_plex_kept", {"rating_key": str(rk),
+                                                               "read_back": True})
+            _del(db, PLEX_KEY, nid)
+            done += 1
+            continue
+        if d.clock() - float(rec.get("ts") or 0) > PLEX_GIVE_UP_S:
+            st.log_event(db, nid, "substitute_plex_unsettled",
+                         {"was": rec.get("rk"), "now": str(rk),
+                          "why": "the watch state did not read back as it was"})
+            _del(db, PLEX_KEY, nid)
+            done += 1
+            continue
+        try:  # the key changed, or the state is missing: put it on, and read it back next pass
+            d.plex.apply(str(rk), saved)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: Plex watch state not carried over (%s)", nid, type(e).__name__)
+            continue
+        _put(db, PLEX_KEY, nid, {**rec, "applied": True})
+    return done
+
+
+def settle_arr(db, d: Deps) -> int:
+    """The arr must end up with a file record that is the new file (its path and size), or the
+    next scan of the arr could forget the file. Each pass asks the arr (`d.arr.check`) and
+    sends the rescan again while it does not match; the original is kept meanwhile
+    (`original_held`). Gives up after ARR_GIVE_UP_S with `substitute_arr_unsettled`.
+    Also prunes the undo records that cannot be used any more. Returns how many records ended."""
+    prune_undo(db)
+    done = 0
+    if d.arr is None:
+        return 0
+    for rid, rec in arr_all(db).items():
+        row = st.get(db, rid)
+        if row is None:
+            _del(db, ARR_KEY, rid)
+            continue
+        try:
+            res = d.arr.check(row, rec["share"], int(rec["size"]))
+        except Exception as e:  # noqa: BLE001  # arr down: later
+            log.warning("%s: arr not asked (%s)", rid, type(e).__name__)
+            continue
+        if res == "synced":
+            st.log_event(db, rid, "substitute_arr_synced", {})
+            _del(db, ARR_KEY, rid)
+            done += 1
+        elif d.clock() - float(rec.get("ts") or 0) > ARR_GIVE_UP_S:
+            st.log_event(db, rid, "substitute_arr_unsettled", {"answer": str(res)})
+            _del(db, ARR_KEY, rid)
+            done += 1
+        else:
+            _notify(db, d, rid, rec["share"])  # the rescan again
+    return done
 
 
 def _db_file(db) -> str:
@@ -558,25 +1226,6 @@ def no_spawn(fn):
 
 def _thread(fn):
     threading.Thread(target=fn, daemon=True, name="substitute-hash").start()
-
-
-def _swap_link(lib, new_lib, old_name, target):
-    """Point the library name at `target`. Same name: one atomic replace of the symlink. New
-    name (the release's extension differs): link the new name first, then drop the old one."""
-    tmp = f"{new_lib}.sub-tmp.{os.getpid()}"
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    os.symlink(target, tmp)
-    try:
-        os.replace(tmp, new_lib)
-    except OSError:
-        os.unlink(tmp)
-        raise
-    if new_lib != lib and os.path.islink(lib) and os.path.basename(os.readlink(lib)) == old_name:
-        os.unlink(lib)
-    ops._fsync_dir(os.path.dirname(new_lib) or ".")
 
 
 _hashing: set = set()
@@ -631,9 +1280,18 @@ def _hash_build(db, nid, d, stop):
         return False
     if row["state"] != "offloaded":
         return None  # a retired row is never read again: its whole file would be fetched for nothing
+    remote, size = row["remote_path"], int(row["size"])
+    # the cheap check first: a release whose size changed is never read, and takes no token of
+    # the cap on whole-file background reads
+    try:
+        if int(d.reader.size(remote)) != size:
+            raise ops.OpsError(HASH_SIZE_NOTE)
+    except Exception as e:  # noqa: BLE001
+        log.error("%s: substitute hash build not started: %s", nid, e)
+        st.log_event(db, nid, "substitute_hash_failed", {"reason": str(e)[:200], "offset": 0})
+        return False
     if d.reads is not None and not d.reads.take():
         return None  # the rolling cap on background whole-file reads: asked again later
-    remote, size = row["remote_path"], int(row["size"])
     head, tail, cs = int(row["head_len"]), int(row["tail_len"]), ops.CHUNK_SIZE
     mid_end = size - tail
     sums, off = [], head
@@ -677,6 +1335,11 @@ def _hash_build(db, nid, d, stop):
     man["chunks_b3"] = blake3.blake3(blob).hexdigest()
     ops.write_manifest(d.manifest_dir, man)
     st.log_event(db, nid, "substitute_hashed", {"chunks": len(sums), "sha256": True})
+    # proven: the original's grace days start now, not at the swap
+    u = _one(db, UNDO_KEY, nid)
+    if u:
+        with db:
+            db.execute("UPDATE files SET updated_ts=? WHERE id=?", (time.time(), u["old"]))
     log.info("%s: substitute hash build done (%d chunks)", nid, len(sums))
     return True
 
