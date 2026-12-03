@@ -5714,6 +5714,12 @@ def handle_grab(data, source):
         log.warning(f"{source}: On Grab but no downloadId, skipping")
         return
 
+    # A Usenet grab has no Deluge torrent: none of the Deluge-only steps below apply to it.
+    if sab_hold.is_usenet_id(download_id):
+        _start_grab_identity_check(data, source)
+        handle_usenet_grab(data, source, download_id)
+        return
+
     # Label blank/missing Sonarr categories before any upgrade logic
     if source == 'Sonarr':
         label_blank_sonarr_grab(download_id)
@@ -6412,7 +6418,7 @@ def monthly_search_scheduler():
         if WEEKLY_UPGRADE_QUOTA - quota_entry['count'] <= 0:
             log.info(f'weekly upgrade quota exhausted ({quota_entry["count"]}/{WEEKLY_UPGRADE_QUOTA}); skipping this poll')
         elif capped and lane is None:
-            log.warning('upgrade lane unreadable (Deluge); skipping this poll')
+            log.warning('upgrade lane unreadable (Deluge or SABnzbd); skipping this poll')
         elif capped and lane >= UPGRADE_LANE_MAX:
             log.info(f'upgrade lane full ({lane}/{UPGRADE_LANE_MAX}); skipping this poll')
         else:
@@ -6449,6 +6455,7 @@ def monthly_upgrade_cycle(service, wait_before_search=1800, wait_before_relabel=
     purge_stalled_upgrade_torrents(label)
     log.info(f'{service}: waiting {wait_before_search}s before bulk search...')
     time.sleep(wait_before_search)
+    usenet_before = usenet_counted_total()
     if limit is None:
         bulk_search()
     else:
@@ -6459,7 +6466,10 @@ def monthly_upgrade_cycle(service, wait_before_search=1800, wait_before_relabel=
     enforce_upgrade_lane_cap()
     state = _load_upgrade_state()
     record_upgrades_found(state, count)
-    log.info(f'{service}: monthly cycle complete ({count} upgrade(s) confirmed queued against the weekly quota)')
+    # Usenet upgrades were counted against the quota at grab time (handle_usenet_grab); they are only added to the
+    # summary, never to the quota a second time.
+    usenet_n = max(0, usenet_counted_total() - usenet_before)
+    log.info(f'{service}: monthly cycle complete ({count + usenet_n} upgrade(s) confirmed queued against the weekly quota)')
 
 
 def prioritize_normal_torrents():
@@ -6501,13 +6511,16 @@ SEED_RETIRE_FIELDS = ['name', 'label', 'state', 'is_finished', 'progress', 'seed
 
 
 def upgrade_lane_count():
-    """Unfinished upgrade-lane torrents right now; None when Deluge can't say."""
+    """Unfinished upgrade-lane torrents right now, plus the tracked Usenet upgrade jobs still in SABnzbd's queue
+    (one lane across both clients); None when Deluge or SABnzbd can't say."""
     try:
         deluge_login()
-        return len(deluge_trim.lane_torrents(get_all_torrents(LANE_FIELDS, force=True), UPGRADE_LANE_LABELS))
+        n = len(deluge_trim.lane_torrents(get_all_torrents(LANE_FIELDS, force=True), UPGRADE_LANE_LABELS))
     except Exception as e:
         log.warning(f'Upgrade lane count failed: {e}')
         return None
+    usenet = usenet_lane_count()
+    return None if usenet is None else n + usenet
 
 
 def enforce_upgrade_lane_cap(dry_run=False, only=None):
@@ -6565,6 +6578,191 @@ def _cap_new_upgrade_grab(source, download_id):
                      f"dropped new grab {download_id}")
     except Exception as e:
         log.warning(f'{source}: lane cap check for {download_id} failed: {e}')
+
+
+# ── Usenet half of the upgrade throttle ──────────────────────────────────────
+# Deluge throttles an upgrade by label and queue position, drops the overflow with the lane cap and counts it
+# against the weekly quota when the relabel step confirms it. A SABnzbd job has no label to throttle by, so the
+# same three rules are applied at grab time (handle_usenet_grab): one shared weekly quota (the same 'quota'
+# entry of the upgrade state file), one shared lane (Deluge lane + the Usenet jobs tracked here that are still
+# in SABnzbd's queue), and SABnzbd Low priority standing in for "queue_bottom". An upgrade with no room is
+# removed from the *arr's queue and client (removeFromClient=true, blocklist=false, skipRedownload=true), so a
+# later pass can find it again. A new or missing release is never touched.
+#
+# Watch hold: the gate never changes a job's category and never resumes it, it only sets the priority and keeps
+# its own bookkeeping. A job arrives Paused only when WATCH_HOLD is on (scripts/setup-usenet-arrs.py sets the
+# *arr client's priority to Paused for it); then watch_hold.classify_usenet resumes it (or moves it to
+# the watch-hold category first, still queued, and resumes it there). The Low priority survives both, and a
+# held job stays in the lane (tracked by nzo id, still in SABnzbd's queue) until it leaves the queue.
+USENET_LOW_PRIORITY = -1
+USENET_COUNTED_KEEP_DAYS = 8
+_usenet_state_lock = threading.RLock()
+
+
+def _usenet_throttle_sab():
+    """The SABnzbd client when the Usenet upgrade throttle applies: SABNZBD_URL and SABNZBD_API_KEY are set and
+    USENET_UPGRADE_THROTTLE is not 0 (the kill switch, read on every call)."""
+    if os.environ.get('USENET_UPGRADE_THROTTLE', '1').strip().lower() in ('0', 'false', 'off', 'no'):
+        return None
+    return _watch_sab()
+
+
+def usenet_counted_total():
+    """How many Usenet upgrades were ever counted against the quota (only ever grows; the cycle summary reads it)."""
+    with _usenet_state_lock:
+        return int(_load_upgrade_state().get('usenet_total') or 0)
+
+
+def usenet_lane_count():
+    """Tracked Usenet upgrade jobs still in SABnzbd's queue (a finished, failed or vanished one leaves the lane
+    here); 0 when the throttle is off; None when SABnzbd can't be read."""
+    sab = _usenet_throttle_sab()
+    if sab is None:
+        return 0
+    with _usenet_state_lock:
+        state = _load_upgrade_state()
+        lane = state.get('usenet_lane') or {}
+        if not lane:
+            return 0
+        try:
+            queued = {str(s.get('nzo_id') or '').lower() for s in sab.queue()}
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'Usenet upgrade lane count failed: {type(e).__name__}')
+            return None
+        keep = {h: t for h, t in lane.items() if h in queued}
+        if len(keep) != len(lane):
+            state['usenet_lane'] = keep
+            _save_upgrade_state(state)
+        return len(keep)
+
+
+def _usenet_track(download_id, now=None):
+    """Count one Usenet upgrade against the weekly quota and add it to the lane, once per nzo id. Returns False
+    when it was already counted."""
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    with _usenet_state_lock:
+        state = _load_upgrade_state()
+        counted = state.get('usenet_counted') or {}
+        if download_id in counted:
+            return False
+        cutoff = now - timedelta(days=USENET_COUNTED_KEEP_DAYS)
+        counted = {h: t for h, t in counted.items() if str(t) >= cutoff.isoformat()}
+        counted[download_id] = now.isoformat()
+        quota = weekly_quota_state(state, now)
+        state['quota'] = {'count': quota.get('count', 0) + 1, 'week_start': quota['week_start']}
+        state['usenet_counted'] = counted
+        state['usenet_total'] = int(state.get('usenet_total') or 0) + 1
+        lane = dict(state.get('usenet_lane') or {})
+        lane[download_id] = now.isoformat()
+        state['usenet_lane'] = lane
+        _save_upgrade_state(state)
+        return True
+
+
+def _arr_queue_record_id(source, download_id):
+    """The *arr's queue id for a download id (case-insensitive), or None when it is not listed (or unreadable)."""
+    url, key, size = (SONARR_URL, SONARR_API_KEY, 1000) if source == 'Sonarr' else (RADARR_URL, RADARR_API_KEY, 500)
+    if not key:
+        return None
+    try:
+        r = requests.get(f'{url}/api/v3/queue', headers={'X-Api-Key': key}, params={'pageSize': size}, timeout=15)
+        r.raise_for_status()
+        for rec in r.json().get('records') or []:
+            if str(rec.get('downloadId') or '').lower() == download_id and rec.get('id') is not None:
+                return rec['id']
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'{source}: queue read for {download_id} failed: {type(e).__name__}')
+    return None
+
+
+def _drop_usenet_grab(source, download_id):
+    """Remove a Usenet upgrade from the *arr's queue and SABnzbd (never blocklisted, so a later pass may grab it
+    again). The queue record can appear a few seconds after the webhook: wait for it like the grab-time dedupe.
+    True when removed; False when the record never resolved or the delete failed (the caller fails closed)."""
+    qid = None
+    for attempt in range(1, GRAB_DEDUPE_TRIES + 1):
+        qid = _arr_queue_record_id(source, download_id)
+        if qid is not None:
+            break
+        if attempt < GRAB_DEDUPE_TRIES:
+            time.sleep(GRAB_DEDUPE_DELAY)
+    if qid is None:
+        log.warning(f'{source}: no queue record for upgrade {download_id}; not removing it')
+        return False
+    url, key = (SONARR_URL, SONARR_API_KEY) if source == 'Sonarr' else (RADARR_URL, RADARR_API_KEY)
+    try:
+        r = requests.delete(f'{url}/api/v3/queue/{qid}', headers={'X-Api-Key': key},
+                            params={'removeFromClient': True, 'blocklist': False, 'skipRedownload': True},
+                            timeout=15)
+        r.raise_for_status()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'{source}: removing upgrade {download_id} failed: {type(e).__name__}')
+        return False
+    return True
+
+
+def _usenet_set_low(sab, download_id):
+    try:
+        sab.set_priority(download_id, USENET_LOW_PRIORITY)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'Usenet upgrade {download_id}: setting Low priority failed: {type(e).__name__}')
+
+
+def usenet_upgrade_gate(source, download_id):
+    """The grab-time gate for one Usenet upgrade. Returns 'off' (throttle not applicable), 'dup' (already counted),
+    'kept' (room: counted once, tracked, Low priority), 'dropped' (no room: removed, not counted) or 'failclosed'
+    (no room but the queue record could not be resolved: kept, counted, Low). Never raises."""
+    try:
+        sab = _usenet_throttle_sab()
+        if sab is None:
+            return 'off'
+        with _usenet_state_lock:
+            state = _load_upgrade_state()
+            if download_id in (state.get('usenet_counted') or {}):
+                return 'dup'
+            quota_room = WEEKLY_UPGRADE_QUOTA - weekly_quota_state(state).get('count', 0) > 0
+            lane = upgrade_lane_count() if (quota_room and UPGRADE_LANE_MAX > 0) else 0
+            if not quota_room:
+                room = False
+            elif lane is None:
+                room = True           # the lane could not be read: never drop on a guess
+                log.warning(f'{source}: upgrade lane unreadable; keeping Usenet upgrade {download_id}')
+            else:
+                room = UPGRADE_LANE_MAX <= 0 or lane < UPGRADE_LANE_MAX
+            if room:
+                _usenet_track(download_id)
+        if room:
+            _usenet_set_low(sab, download_id)
+            log.info(f'{source}: Usenet upgrade {download_id} counted and set to Low priority')
+            return 'kept'
+        if _drop_usenet_grab(source, download_id):
+            log.info(f'{source}: no room for Usenet upgrade {download_id} (lane or weekly quota); removed, not blocklisted')
+            record_activity('cleanup', f'{source}: dropped a Usenet upgrade with no room in the lane or weekly quota')
+            return 'dropped'
+        _usenet_track(download_id)
+        _usenet_set_low(sab, download_id)
+        return 'failclosed'
+    except Exception as e:  # noqa: BLE001
+        log.error(f'{source}: Usenet upgrade gate failed for {download_id}: {type(e).__name__}')
+        return 'failclosed'
+
+
+def handle_usenet_grab(data, source, download_id):
+    """A Grab whose download id is a SABnzbd job. Not an upgrade (a new or missing release): left alone, as on
+    Deluge. An upgrade the Deluge rules would also throttle (known size under 10GB is not) goes through the gate."""
+    if _usenet_throttle_sab() is None:
+        log.info(f'{source}: Usenet grab {download_id}, upgrade throttle off')
+        return
+    upgrade = is_upgrade_sonarr(data) if source == 'Sonarr' else is_upgrade_radarr(data)
+    if not upgrade:
+        log.info(f'{source}: Usenet grab {download_id} is a new release, not throttling')
+        return
+    raw_size = (data.get('release') or {}).get('size')
+    # Same rule as Deluge: a known size under 10GB runs unthrottled; unknown (0, missing) is throttled.
+    if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and 0 < raw_size < 10 * 1024 ** 3:
+        log.info(f'{source}: Usenet upgrade {download_id} is under 10GB, not throttling')
+        return
+    usenet_upgrade_gate(source, download_id)
 
 
 def _seed_retire_on():

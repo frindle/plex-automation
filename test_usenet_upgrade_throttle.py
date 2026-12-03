@@ -1,0 +1,280 @@
+"""The upgrade throttle on Usenet: an upgrade grabbed into SABnzbd shares the weekly quota and the lane with Deluge,
+runs at Low priority, and is removed (never blocklisted) when there is no room. SABnzbd, the *arrs and Deluge are
+faked; ids are made up."""
+import logging
+
+import pytest
+
+import sab_hold
+
+aw = __import__('arr-webhook')
+
+NZO = 'sabnzbd_nzo_ab12cd'
+NZO2 = 'sabnzbd_nzo_ef34gh'
+GB = 1024 ** 3
+SECRET_KEY = 'k3y-should-never-appear'
+SECRET_URL = 'http://sab.invalid:8080'
+TITLE = 'Some.Distinct.Title.2001.2160p.WEB-DL-GRP'
+
+
+class FakeSab:
+    def __init__(self, slots=None, fail=False):
+        self.slots = list(slots if slots is not None else [])
+        self.fail = fail
+        self.calls = []
+
+    def queue(self):
+        if self.fail:
+            raise sab_hold.SabError('queue failed: ConnectionError')
+        return list(self.slots)
+
+    def set_priority(self, h, prio):
+        self.calls.append(('priority', h, prio))
+
+    def change_cat(self, h, cat):
+        self.calls.append(('change_cat', h, cat))
+
+    def resume(self, h):
+        self.calls.append(('resume', h))
+
+
+class Resp:
+    def __init__(self, payload=None):
+        self._p = payload
+
+    def json(self):
+        return self._p
+
+    def raise_for_status(self):
+        return None
+
+
+class FakeArr:
+    """The *arr's queue and delete endpoints. `appears_after` = number of reads that come back empty first."""
+
+    def __init__(self, appears_after=0, never=False):
+        self.reads, self.appears_after, self.never = 0, appears_after, never
+        self.deletes = []
+
+    def get(self, url, headers=None, params=None, timeout=None, **kw):
+        self.reads += 1
+        if self.never or self.reads <= self.appears_after:
+            return Resp({'records': []})
+        return Resp({'records': [{'id': 77, 'downloadId': NZO.upper().replace('SABNZBD', 'SABnzbd'), 'title': TITLE}]})
+
+    def delete(self, url, headers=None, params=None, timeout=None, **kw):
+        self.deletes.append((url, dict(params or {})))
+        return Resp({})
+
+
+@pytest.fixture
+def world(monkeypatch, tmp_path):
+    w = type('W', (), {})()
+    w.state_path = tmp_path / 'upgrade_state.json'
+    monkeypatch.setattr(aw, 'UPGRADE_STATE_PATH', str(w.state_path))
+    w.sab = FakeSab([{'nzo_id': 'SABnzbd_nzo_ab12cd', 'cat': 'radarr', 'status': 'Paused'}])
+    monkeypatch.setattr(aw, '_sab_client', w.sab)
+    monkeypatch.setattr(aw, 'SABNZBD_URL', SECRET_URL)
+    monkeypatch.setattr(aw, 'SABNZBD_API_KEY', SECRET_KEY)
+    monkeypatch.delenv('USENET_UPGRADE_THROTTLE', raising=False)
+    monkeypatch.setattr(aw, 'UPGRADE_LANE_MAX', 3)
+    monkeypatch.setattr(aw, 'WEEKLY_UPGRADE_QUOTA', 5)
+    monkeypatch.setattr(aw, 'RADARR_API_KEY', SECRET_KEY)
+    monkeypatch.setattr(aw, 'SONARR_API_KEY', SECRET_KEY)
+    monkeypatch.setattr(aw, 'GRAB_DEDUPE_TRIES', 4)
+    monkeypatch.setattr(aw, 'GRAB_DEDUPE_DELAY', 0)
+    monkeypatch.setattr(aw.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(aw, 'deluge_login', lambda: None)
+    w.deluge = {}
+    monkeypatch.setattr(aw, 'get_all_torrents', lambda fields=None, force=False: dict(w.deluge))
+    monkeypatch.setattr(aw, 'record_activity', lambda *a, **k: None)
+    monkeypatch.setattr(aw, '_start_grab_identity_check', lambda d, s: None)
+    w.arr = FakeArr()
+    monkeypatch.setattr(aw, 'requests', w.arr)
+    w.upgrade = True
+    monkeypatch.setattr(aw, 'is_upgrade_radarr', lambda data: 'upgrade' if w.upgrade else None)
+    monkeypatch.setattr(aw, 'is_upgrade_sonarr', lambda data: w.upgrade)
+    return w
+
+
+def state(w):
+    return aw._load_upgrade_state()
+
+
+def grab(size_gb=40, dl='SABnzbd_nzo_ab12cd'):
+    return {'downloadId': dl, 'movie': {'id': 1}, 'episodes': [{'id': 5}],
+            'release': {'releaseTitle': TITLE, 'size': int(size_gb * GB)}}
+
+
+def deluge_lane(w, n):
+    for i in range(n):
+        w.deluge[f'hash{i}'] = {'label': aw.RADARR_UPG_LABEL, 'progress': 10.0}
+
+
+def test_upgrade_with_room_is_counted_once_low_priority_and_tracked(world):
+    aw.handle_grab(grab(), 'Radarr')
+    st = state(world)
+    assert st['quota']['count'] == 1
+    assert list(st['usenet_lane']) == [NZO]
+    assert world.sab.calls == [('priority', NZO, -1)]
+    assert world.arr.deletes == []
+    assert aw.usenet_lane_count() == 1
+
+
+def test_double_webhook_never_double_counts(world):
+    aw.handle_grab(grab(), 'Radarr')
+    aw.handle_grab(grab(dl='SABnzbd_nzo_AB12CD'), 'Radarr')
+    st = state(world)
+    assert st['quota']['count'] == 1 and len(st['usenet_lane']) == 1
+    assert len(world.sab.calls) == 1
+
+
+def test_lane_full_upgrade_is_removed_without_blocklist(world):
+    deluge_lane(world, 3)
+    aw.handle_grab(grab(), 'Radarr')
+    assert world.arr.deletes == [(f'{aw.RADARR_URL}/api/v3/queue/77',
+                                  {'removeFromClient': True, 'blocklist': False, 'skipRedownload': True})]
+    assert state(world).get('quota') is None and not state(world).get('usenet_lane')
+    assert world.sab.calls == []
+
+
+def test_quota_spent_upgrade_is_removed_without_blocklist(world):
+    aw._save_upgrade_state({'quota': {'count': 5, 'week_start': aw.datetime.now(aw.timezone.utc).replace(tzinfo=None).isoformat()}})
+    aw.handle_grab(grab(), 'Sonarr')
+    assert world.arr.deletes == [(f'{aw.SONARR_URL}/api/v3/queue/77',
+                                  {'removeFromClient': True, 'blocklist': False, 'skipRedownload': True})]
+    assert state(world)['quota']['count'] == 5
+
+
+def test_non_upgrade_is_untouched_and_logs_no_warning(world, caplog):
+    world.upgrade = False
+    with caplog.at_level(logging.DEBUG):
+        aw.handle_grab(grab(), 'Radarr')
+        aw.handle_grab(grab(), 'Sonarr')
+    assert world.sab.calls == [] and world.arr.deletes == [] and state(world) == {}
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert 'never registered in Deluge' not in caplog.text
+
+
+def test_small_upgrade_runs_unthrottled_like_deluge(world):
+    aw.handle_grab(grab(size_gb=4), 'Radarr')
+    assert world.sab.calls == [] and state(world) == {}
+
+
+def test_queue_record_appearing_late_is_still_removed(world):
+    deluge_lane(world, 3)
+    world.arr.appears_after = 2
+    aw.handle_grab(grab(), 'Radarr')
+    assert world.arr.reads == 3 and len(world.arr.deletes) == 1
+
+
+def test_queue_record_never_appearing_fails_closed(world, caplog):
+    deluge_lane(world, 3)
+    world.arr.never = True
+    with caplog.at_level(logging.DEBUG):
+        aw.handle_grab(grab(), 'Radarr')
+    assert world.arr.deletes == []
+    assert world.sab.calls == [('priority', NZO, -1)]
+    st = state(world)
+    assert st['quota']['count'] == 1 and list(st['usenet_lane']) == [NZO]
+    assert NZO in caplog.text
+
+
+def test_lane_count_mixes_deluge_and_sab_and_unreadable_is_none(world):
+    deluge_lane(world, 2)
+    aw._save_upgrade_state({'usenet_lane': {NZO: 'x', NZO2: 'x'}})
+    world.sab.slots = [{'nzo_id': 'SABnzbd_nzo_ab12cd'}, {'nzo_id': 'SABnzbd_nzo_ef34gh'}]
+    assert aw.upgrade_lane_count() == 4
+    world.sab.fail = True
+    assert aw.upgrade_lane_count() is None
+
+
+def test_scheduler_skips_when_sab_unreadable(world, monkeypatch):
+    aw._save_upgrade_state({'usenet_lane': {NZO: 'x'}})
+    world.sab.fail = True
+    ran = []
+    monkeypatch.setattr(aw, 'monthly_upgrade_cycle', lambda svc, limit=None: ran.append((svc, limit)))
+
+    class Stop(Exception):
+        pass
+
+    def stop(_):
+        raise Stop
+    monkeypatch.setattr(aw.time, 'sleep', stop)
+    with pytest.raises(Stop):
+        aw.monthly_search_scheduler()
+    assert ran == []
+    world.sab.fail = False
+    deluge_lane(world, 1)
+    with pytest.raises(Stop):
+        aw.monthly_search_scheduler()
+    assert ran == [('radarr', 1)]     # 3 cap - 1 deluge - 1 usenet
+
+
+def test_finished_job_leaves_the_lane(world):
+    aw.handle_grab(grab(), 'Radarr')
+    assert aw.usenet_lane_count() == 1
+    world.sab.slots = []           # finished or failed: in SABnzbd's history, not its queue
+    assert aw.usenet_lane_count() == 0
+    assert state(world)['usenet_lane'] == {}
+    assert state(world)['quota']['count'] == 1      # still counted for the week
+
+
+def test_kill_switch_turns_everything_off(world, monkeypatch):
+    monkeypatch.setenv('USENET_UPGRADE_THROTTLE', '0')
+    deluge_lane(world, 3)
+    aw.handle_grab(grab(), 'Radarr')
+    assert world.sab.calls == [] and world.arr.deletes == [] and state(world) == {}
+    aw._save_upgrade_state({'usenet_lane': {NZO: 'x'}})
+    assert aw.upgrade_lane_count() == 3
+
+
+def test_not_configured_is_off(world, monkeypatch):
+    monkeypatch.setattr(aw, '_sab_client', None)
+    monkeypatch.setattr(aw, 'SABNZBD_URL', '')
+    aw.handle_grab(grab(), 'Radarr')
+    assert state(world) == {}
+
+
+def test_watch_hold_job_is_not_moved_or_resumed(world):
+    world.sab.slots = [{'nzo_id': 'SABnzbd_nzo_ab12cd', 'cat': sab_hold.HOLD_LABEL, 'status': 'Paused'}]
+    aw.handle_grab(grab(), 'Radarr')
+    assert world.sab.calls == [('priority', NZO, -1)]
+    assert aw.usenet_lane_count() == 1      # a held job stays in the lane while it is queued
+
+
+def test_set_priority_only_sets_priority():
+    seen = []
+
+    class Http:
+        def get(self, url, params=None, timeout=None):
+            seen.append(params)
+            return Resp({'status': True})
+
+    sab_hold.Sab('http://x.invalid', 'k', http=Http()).set_priority('sabnzbd_nzo_ab12cd', -1)
+    assert seen[0]['mode'] == 'queue' and seen[0]['name'] == 'priority'
+    assert seen[0]['value'] == 'SABnzbd_nzo_ab12cd' and seen[0]['value2'] == -1
+
+
+def test_cycle_summary_counts_usenet_upgrades(world, monkeypatch, caplog):
+    monkeypatch.setattr(aw, 'purge_stalled_upgrade_torrents', lambda label: None)
+    monkeypatch.setattr(aw, 'radarr_bulk_search', lambda limit=None: aw.handle_grab(grab(), 'Radarr'))
+    monkeypatch.setattr(aw, 'relabel_radarr_upgrades', lambda: 0)
+    monkeypatch.setattr(aw, 'enforce_upgrade_lane_cap', lambda *a, **k: {})
+    with caplog.at_level(logging.INFO):
+        aw.monthly_upgrade_cycle('radarr', wait_before_search=0, wait_before_relabel=0)
+    assert '1 upgrade(s) confirmed queued' in caplog.text
+    assert state(world)['quota']['count'] == 1      # not added a second time
+
+
+def test_logs_carry_no_titles_urls_or_keys(world, caplog):
+    deluge_lane(world, 3)
+    world.arr.never = True
+    with caplog.at_level(logging.DEBUG):
+        aw.handle_grab(grab(), 'Radarr')
+        world.arr.never = False
+        aw.handle_grab(grab(dl='SABnzbd_nzo_ef34gh'), 'Radarr')
+        world.sab.fail = True
+        aw.upgrade_lane_count()
+    for needle in (TITLE, SECRET_KEY, SECRET_URL, 'sab.invalid'):
+        assert needle not in caplog.text

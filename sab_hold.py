@@ -74,6 +74,10 @@ class Sab:
     def resume(self, h):
         self._call('queue', name='resume', value=self.original_id(h))
 
+    def set_priority(self, h, prio):
+        """Set a queued job's priority (-1 Low, 0 Normal). Changes nothing else: not its category, not Paused."""
+        self._call('queue', name='priority', value=self.original_id(h), value2=prio)
+
     def change_cat(self, h, cat):
         """Move a queued job to another category (SABnzbd refuses once it is in the history)."""
         self._call('change_cat', value=self.original_id(h), value2=cat)
