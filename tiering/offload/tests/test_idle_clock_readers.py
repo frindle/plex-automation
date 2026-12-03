@@ -88,7 +88,7 @@ def test_plex_cannot_be_asked_so_the_read_counts(tmp_path, monkeypatch, real_ati
     path = _file(w)
     _first_look(w, path)
     _py_read(path)
-    w.fail.add("plays")
+    w.fail.add("play_history")
     w.clock.t = NIGHT
     w.run()
     assert w.ops("demote") == []
