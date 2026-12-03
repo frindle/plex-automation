@@ -1269,7 +1269,7 @@ def settle_plex(db, d: Deps) -> int:
             continue
         if rec.get("applied"):
             continue  # put on once; read back again at the next pass, never written twice
-        if int(cur.get("viewCount") or 0) or int(cur.get("viewOffset") or 0):
+        if int((cur or {}).get("viewCount") or 0) or int((cur or {}).get("viewOffset") or 0):
             # the new item has state of its own (someone watched it): never overwrite it
             st.log_event(db, nid, "substitute_plex_unsettled",
                          {"was": rec.get("rk"), "now": str(rk),
