@@ -40,11 +40,12 @@ downloadId.
 
 | measurement | every | tags | fields |
 |---|---|---|---|
-| `media_grab` | 5 min | app, protocol (usenet/torrent), indexer, client, quality, outcome (imported/failed/pending) | `size_bytes`, `release_to_grab_min`, `grab_to_import_min` |
+| `media_grab` | 5 min | app, protocol (usenet/torrent), indexer, client, quality, resolution (2160p/1080p/720p/sd/unknown), freeleech (1/0, `G_Freeleech` only), outcome (imported/failed/pending) | `size_bytes`, `release_to_grab_min`, `grab_to_import_min` |
 | `media_arr_state` | 5 min | app; per-combination points add status, state | `queue_items` (per status/state); `queue_total`, `stuck`, `missing`, `cutoff_unmet` (untagged-by-state point) |
 | `media_sab` | 1 min | none | `speed_bps`, `queue_bytes`, `queue_items`, `paused`, `connections`, `failed_24h`, `repaired_24h` |
 | `media_sync` | 5 min / 30 min | app (ledger points, when known); folder (size points) | ledger: `landed`, `grab_to_land_min`, `complete_to_land_min`; sizes: `size_bytes`, `files`, `partial` |
 | `media_plex` | 1 min | none | `streams`, `direct_play`, `direct_stream`, `transcode`, `bandwidth_kbps` |
+| `media_release_lag` | 15 min | type (movie/episode), resolution (2160p/1080p/720p/sd/unknown), freeleech (1/0) | `lag_s`, `lag_any_res_s`, `usenet_minus_grab_s`, `grab_minus_publish_s` (omitted when null); `on_usenet_same_res`, `on_usenet_any_res` (0/1); `arr_item_id` |
 | `media_offload` | 15 min | state (per-state points) | `files`; `offloaded_gb`, `restore_count/_24h`, `redownload_count/_24h`, `stream_fail_count/_24h` |
 
 * **media_grab**: radarr/sonarr `/api/v3/history`, events grabbed / downloadFolderImported / downloadFailed, joined on
@@ -65,6 +66,11 @@ downloadId.
   timeout (`METRICS_DU_TIMEOUT`, default 900 s; `partial=1` when hit).
 * **media_plex**: `/status/sessions`; direct play = no TranscodeSession, transcode = video decision transcode, direct
   stream = a TranscodeSession that copies video. Bandwidth is the sum of Session bandwidth (kbps).
+* **media_release_lag**: reads `<dir>/<YYYYMMDD>.jsonl` (env `METRICS_RELEASE_TIMING_DIR`, default
+  `/tiering/release-timing`; a missing dir yields nothing and is retried every run). A file is re-read only when its
+  mtime or size changes (kept in state). Tag values outside the allowed sets become `unknown`; `arr_item_id` is a field,
+  never a tag. Time = row `ts` plus a stable offset hashed from type, item id and ts, so re-reads rewrite identical
+  points. Lines that are bad JSON or lack `ts` / `grab_minus_publish_s` are skipped and only counted in the log.
 * **media_offload**: read-only sqlite of the tiering runner. Env var `TIERING_DB`, set to `/state/tiering.db` in the
   tiering container (no code default; it must be set); the host dir is `TIERING_STATE_DIR` (`.env.example`:
   `/mnt/cache/appdata/tiering`). Opened `file:...?mode=ro` (uri), falling back to `immutable=1`. `files.state` counts,

@@ -1,6 +1,6 @@
 """Builders (pure: raw API payload -> line-protocol lines) and fetchers (HTTP / sqlite / disk) per measurement.
 
-Tags are low-cardinality only (app, protocol, indexer, client, quality, outcome, status, state, folder). Never a title,
+Tags are low-cardinality only (app, protocol, indexer, client, quality, resolution, freeleech, outcome, status, state, folder, type; media_release_lag: type, resolution, freeleech). Never a title,
 path, hash or downloadId as a tag. Nothing here logs; callers log counts only.
 """
 import datetime as dt
@@ -23,8 +23,8 @@ STUCK_IMPORT_PENDING_S = 3600
 HISTORY_PAGE = 1000
 HISTORY_MAX_PAGES = 500
 TORRENT_MAP_MAX_AGE_S = 90 * 86400
-M_GRAB, M_ARR, M_SAB, M_SYNC, M_PLEX, M_OFFLOAD = (
-    "media_grab", "media_arr_state", "media_sab", "media_sync", "media_plex", "media_offload")
+M_GRAB, M_ARR, M_SAB, M_SYNC, M_PLEX, M_OFFLOAD, M_LAG = (
+    "media_grab", "media_arr_state", "media_sab", "media_sync", "media_plex", "media_offload", "media_release_lag")
 MiB = 1024 * 1024
 
 
@@ -87,6 +87,38 @@ def protocol_of(rec):
     return "unknown"
 
 
+def freeleech_of(flags):
+    """indexerFlags as int, numeric string, or enum names joined with ', ' -> '1' only for G_Freeleech (bit 0)."""
+    if flags is None or isinstance(flags, bool):
+        return "0"
+    if isinstance(flags, (int, float)):
+        return "1" if int(flags) & 1 else "0"
+    if isinstance(flags, (list, tuple)):
+        flags = ", ".join(str(f) for f in flags)
+    s = str(flags).strip()
+    if re.fullmatch(r"\d+", s):
+        return "1" if int(s) & 1 else "0"
+    return "1" if "G_Freeleech" in [x.strip() for x in re.split(r"[,|]", s)] else "0"
+
+
+def resolution_of(quality):
+    """quality.quality {resolution:int, name} -> 2160p / 1080p / 720p / sd / unknown."""
+    q = (quality or {}).get("quality") or {}
+    res = inum(q.get("resolution")) or 0
+    if res >= 2160:
+        return "2160p"
+    if res == 1080:
+        return "1080p"
+    if res == 720:
+        return "720p"
+    if res > 0:
+        return "sd"
+    m = re.search(r"(2160|1080|720|480|576)p", str(q.get("name") or ""))
+    if not m:
+        return "unknown"
+    return {"2160": "2160p", "1080": "1080p", "720": "720p"}.get(m.group(1), "sd")
+
+
 def _grab_entry(app, rec, t):
     data = rec.get("data") or {}
     pub = parse_iso(data.get("publishedDate"))
@@ -97,6 +129,8 @@ def _grab_entry(app, rec, t):
         "indexer": tagval(data.get("indexer")),
         "client": tagval(data.get("downloadClientName") or data.get("downloadClient")),
         "quality": tagval(((rec.get("quality") or {}).get("quality") or {}).get("name")),
+        "resolution": resolution_of(rec.get("quality")),
+        "freeleech": freeleech_of(data.get("indexerFlags")),
         "size": inum(data.get("size")),
         "r2g": None if pub is None else (t - pub) / 60.0,
         "did": str(rec.get("downloadId") or ""),
@@ -107,7 +141,9 @@ def grab_line(entry, outcome, g2i_min, lines):
     ts = int(entry["t"]) * 1_000_000_000 + hash_offset_ns(entry["did"] or f"{entry['app']}{entry['t']}")
     emit(lines, M_GRAB,
          {"app": entry["app"], "protocol": entry["protocol"], "indexer": entry["indexer"],
-          "client": entry["client"], "quality": entry["quality"], "outcome": outcome},
+          "client": entry["client"], "quality": entry["quality"],
+          "resolution": entry.get("resolution") or "unknown", "freeleech": entry.get("freeleech") or "unknown",
+          "outcome": outcome},
          {"size_bytes": entry["size"], "release_to_grab_min": fnum(entry["r2g"]),
           "grab_to_import_min": fnum(g2i_min)}, ts)
 
@@ -431,3 +467,79 @@ def build_offload(data, now):
           "redownload_count": cnt("redownload_requested", 0), "redownload_24h": cnt("redownload_requested", 1),
           "stream_fail_count": cnt("bad_chunk", 0), "stream_fail_24h": cnt("bad_chunk", 1)}, ts)
     return out
+
+
+# ------------------------------------------------------------ media_release_lag
+LAG_FILE_RE = re.compile(r"\d{8}\.jsonl")
+LAG_TYPES = ("movie", "episode")
+LAG_RES = ("2160p", "1080p", "720p", "sd", "unknown")
+LAG_INT_FIELDS = ("lag_s", "lag_any_res_s", "usenet_minus_grab_s", "grab_minus_publish_s")
+
+
+def _allowed(v, allowed):
+    return v if isinstance(v, str) and v in allowed else "unknown"
+
+
+def lag_line(row, lines):
+    """One release-timing row -> a media_release_lag line appended to `lines`. False when the row is unusable."""
+    if not isinstance(row, dict):
+        return False
+    ts = parse_iso(row.get("ts"))
+    if ts is None or inum(row.get("grab_minus_publish_s")) is None:
+        return False
+    typ = _allowed(row.get("type"), LAG_TYPES)
+    fl = row.get("freeleech")
+    fl = str(int(fl)) if isinstance(fl, (int, bool)) and fl in (0, 1) else "unknown"
+    fields = {}
+    for k in LAG_INT_FIELDS:
+        v = inum(row.get(k))
+        if v is not None:
+            fields[k] = v
+    for k in ("on_usenet_same_res", "on_usenet_any_res"):
+        if row.get(k) is not None:
+            fields[k] = 1 if row.get(k) else 0
+    aid = inum(row.get("arr_item_id"))
+    if aid is not None:
+        fields["arr_item_id"] = aid
+    key = f"{row.get('type')}:{row.get('arr_item_id')}:{row.get('ts')}"
+    emit(lines, M_LAG, {"type": typ, "resolution": _allowed(row.get("resolution"), LAG_RES), "freeleech": fl},
+         fields, int(ts) * 1_000_000_000 + hash_offset_ns(key))
+    return True
+
+
+def read_release_lag(dirpath, seen):
+    """Re-read only changed `YYYYMMDD.jsonl` files in `dirpath`. -> (lines, new_seen, bad_line_count).
+
+    `seen` is {filename: [mtime_ns, size]}. A missing dir is not an error (it appears later): returns ([], seen, 0).
+    """
+    try:
+        names = sorted(n for n in os.listdir(dirpath) if LAG_FILE_RE.fullmatch(n))
+    except OSError:
+        return [], dict(seen), 0
+    lines, new_seen, bad = [], {}, 0
+    for n in names:
+        fp = os.path.join(dirpath, n)
+        try:
+            stt = os.stat(fp)
+            sig = [stt.st_mtime_ns, stt.st_size]
+            if seen.get(n) == sig:
+                new_seen[n] = sig
+                continue
+            with open(fp, errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            if n in seen:
+                new_seen[n] = seen[n]
+            continue
+        for raw in text.splitlines():
+            if not raw.strip():
+                continue
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                bad += 1
+                continue
+            if not lag_line(row, lines):
+                bad += 1
+        new_seen[n] = sig
+    return lines, new_seen, bad

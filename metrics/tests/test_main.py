@@ -26,10 +26,17 @@ def test_dry_run_reports_counts_and_tag_keys_not_values(tmp_path, capsys, monkey
     d.close()
     (tmp_path / "grab-sync.tsv").write_text("h" * 40 + "\t1799999000\t/p\n")
     env = {"METRICS_DRKIT_DIR": str(tmp_path), "METRICS_TIERING_DB": str(db),
-           "METRICS_DOWNLOADS_DIR": str(tmp_path / "nodl")}
+           "METRICS_DOWNLOADS_DIR": str(tmp_path / "nodl"),
+           "METRICS_RELEASE_TIMING_DIR": str(tmp_path / "rt")}
+    (tmp_path / "rt").mkdir()
+    (tmp_path / "rt" / "20270115.jsonl").write_text(json.dumps(
+        {"ts": "2027-01-15T10:00:00Z", "type": "movie", "resolution": "720p", "freeleech": 0, "arr_item_id": 3,
+         "grab_minus_publish_s": 9}) + "\n")
     assert m.run_once(env, str(tmp_path / "s" / "state.json"), True, NOW) == 0
     out = capsys.readouterr().out
     rep = json.loads(out[out.index("{"):])
+    assert "media_release_lag" in rep and rep["media_release_lag"]["points"] == 1
+    assert rep["media_release_lag"]["tag_keys"] == ["freeleech", "resolution", "type"]
     assert rep["media_offload"]["tag_keys"] == ["state"] and rep["media_offload"]["points"] == 2
     assert rep["media_sync"]["points"] == 1 and rep["media_sync"]["tag_keys"] == []
     assert "offloaded" not in json.dumps(rep["media_offload"]["tag_keys"])

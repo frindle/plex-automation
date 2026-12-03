@@ -93,6 +93,14 @@ def src_offload(env, own, shared, now):
     return c.build_offload(c.read_offload(db, now), now)
 
 
+def src_release_lag(env, own, shared, now):
+    d = env.get("METRICS_RELEASE_TIMING_DIR", "/tiering/release-timing")
+    lines, own["files"], bad = c.read_release_lag(d, own.get("files") or {})
+    if bad:
+        log(f"release_lag: skipped_lines={bad}")
+    return lines
+
+
 # name, state key, interval_s, fn, measurement
 SOURCES = [
     ("grab_radarr", "history_radarr", 300, src_arr_history("radarr"), c.M_GRAB),
@@ -104,6 +112,7 @@ SOURCES = [
     ("sync_ledger", "sync", 300, src_sync, c.M_SYNC),
     ("sync_sizes", "sync_sizes", 1800, src_sync_sizes, c.M_SYNC),
     ("offload", "offload", 900, src_offload, c.M_OFFLOAD),
+    ("release_lag", "release_lag", 900, src_release_lag, c.M_LAG),
 ]
 
 
