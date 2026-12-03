@@ -58,6 +58,7 @@ RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
 # ops.UNOBTAINABLE_REASONS: a promote that ends failed with one of these cannot get the exact remote copy
 BUSY_PREFIX = "busy:"  # ops._BUSY: another operation holds the id's lock
 BUSY_ALERT_S = 6 * 3600  # a lock held this long (a hung restore elsewhere) is worth one alert
+BUSY_GAP_S = 3600  # a busy result this long after the last one starts a new spell (passes run every few minutes)
 UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote permanently short": "remote permanently short on every copy",
                 "remote unreadable": "remote unreadable on every copy"}

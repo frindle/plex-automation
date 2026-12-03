@@ -560,7 +560,7 @@ def test_crash_loop_is_posted_to_the_tiering_alert_route(tmp_path, monkeypatch):
             return Res()
     monkeypatch.setattr(alerting, "_OPENER", Opener())
     monkeypatch.setenv("TIERING_API", "http://api.example.test")
-    monkeypatch.delenv("TIERING_ALERT_URL", raising=False)
+    monkeypatch.delenv("TIERING_ALERT_WEBHOOK_URL", raising=False)
 
     def hook(w):
         if w.runner and w.runner.rc is None and w.t - w.runner.started >= 1:
