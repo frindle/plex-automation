@@ -637,3 +637,146 @@ def test_real_io_is_offloaded_checks_the_link_itself():
     assert io.is_offloaded('/mnt/other/x.mkv') is None
     aw.RELINK_DATA_ROOT = os.path.join(tmp, 'not-mounted')
     assert io.is_offloaded('/data/Media/reg.mkv') is None
+
+
+# ── offloaded while busy() waited, unknown kept apart, a mount-wide outage ────
+
+class OffloadsWhileBusy(FakeIO):
+    """Not offloaded when the pass starts; the file is offloaded while busy() is answering."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.off = False
+
+    def busy(self, path):
+        self.off = True   # the offload lands during the wait
+        return False
+
+    def is_offloaded(self, path):
+        return self.off
+
+
+def test_a_file_offloaded_while_busy_waited_is_not_deleted_in_the_arr():
+    io, st = OffloadsWhileBusy(services=['Sonarr']), {}
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    _pass(io, st, T0, apply=True)
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    assert io.deletes == [] and not _searches(io)
+    assert st['broken'][EP_PATH]['state'] == 'offloaded'
+
+
+def test_a_file_offloaded_while_busy_waited_is_not_rechecked_in_deluge():
+    io, st = OffloadsWhileBusy(services=['Sonarr']), {}
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    h = 'ab' * 20
+    io.history[('Sonarr', 5)] = [{'episodeId': 501, 'downloadId': h, 'date': '2026-11-01',
+                                  'data': {'importedPath': EP_PATH}}]
+    io.torrents.add(h)
+    _pass(io, st, T0, apply=True)
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    assert io.rechecks == [] and io.deletes == []
+
+
+def test_an_unknown_answer_keeps_a_confirmed_state_instead_of_overwriting_it():
+    class Flaky(FakeIO):
+        answer = False
+
+        def is_offloaded(self, path):
+            return self.answer
+    io, st = Flaky(services=['Sonarr']), {}
+    io.logs['Sonarr'] = [err(EP_PATH)]
+    _pass(io, st, T0)
+    _pass(io, st, T0 + 2 * 3600)
+    assert st['broken'][EP_PATH]['state'] == 'confirmed'
+    io.answer = None
+    _pass(io, st, T0 + 3 * 3600, apply=True)
+    b = st['broken'][EP_PATH]
+    assert b['state'] == 'confirmed' and b['outcome'] == 'unknown: left alone' and io.deletes == []
+    io.answer = False   # the mount answers again: the confirmed file is acted on without a new rescan
+    _pass(io, st, T0 + 4 * 3600, apply=True)
+    assert io.deletes == [('Sonarr', '/api/v3/episodefile/50')]
+
+
+def _many_files(n):
+    return {f'{TV}/Show A/Season 01/Show A - S01E{i:02d}.mkv': i for i in range(1, n + 1)}
+
+
+class ManyIO(FakeIO):
+    def __init__(self, n, answer):
+        super().__init__(services=['Sonarr'])
+        self.files = _many_files(n)
+        self.answer = answer
+        self.logs['Sonarr'] = [err(p) for p in self.files]
+        self.epfiles = {5: [{'id': 100 + i, 'path': p, 'mediaInfo': {}} for p, i in self.files.items()]}
+        self.episodes = {5: [{'id': 500 + i, 'episodeFileId': 100 + i, 'seasonNumber': 1, 'episodeNumber': i,
+                              'monitored': True} for i in self.files.values()]}
+
+    def is_offloaded(self, path):
+        return self.answer
+
+
+def test_many_offloaded_files_unreadable_at_once_push_once_that_the_mount_is_down():
+    io, st = ManyIO(ah.MASS_LIMIT + 1, True), {}
+    _pass(io, st, T0, apply=True)
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    assert [t for t, _ in io.pushes] == ['Library mount may be down']
+    assert 'mount is down' in io.pushes[0][1] and EP_PATH not in io.pushes[0][1]
+    assert io.deletes == [] and not _searches(io) and io.rechecks == []
+
+
+def test_a_few_offloaded_files_unreadable_push_nothing():
+    io, st = ManyIO(ah.MASS_LIMIT, True), {}
+    _pass(io, st, T0, apply=True)
+    assert io.pushes == []
+
+
+def test_unknown_offload_state_on_many_files_also_pushes_once_and_replaces_nothing():
+    io, st = ManyIO(ah.MASS_LIMIT + 1, None), {}
+    for dt in (0, 2 * 3600, 9 * 3600):
+        _pass(io, st, T0 + dt, apply=True)
+    assert len(io.pushes) == 1 and io.deletes == []
+
+
+def test_a_mount_outage_holds_the_regular_files_replace_too():
+    class Mixed(ManyIO):
+        def is_offloaded(self, path):
+            return path != EP_PATH
+    io, st = Mixed(ah.MASS_LIMIT + 2, True), {}
+    io.files[EP_PATH] = 99
+    io.logs['Sonarr'].append(err(EP_PATH))
+    io.epfiles[5].append({'id': 50, 'path': EP_PATH, 'mediaInfo': {}})
+    io.episodes[5].append({'id': 501, 'episodeFileId': 50, 'seasonNumber': 1, 'episodeNumber': 2, 'monitored': True})
+    _pass(io, st, T0, apply=True)
+    _pass(io, st, T0 + 2 * 3600, apply=True)
+    assert io.deletes == [] and st['broken'][EP_PATH]['outcome'] == 'held: the mount may be down'
+
+
+# ── the real ArrHealthIO.is_offloaded on a read error and a vanished folder ───
+
+def test_real_io_is_offloaded_is_unknown_on_an_io_error(monkeypatch):
+    import errno
+    tmp = tempfile.mkdtemp()
+    aw = _load_webhook(tmp)
+    root = os.path.join(tmp, 'data')
+    os.makedirs(os.path.join(root, 'Media'))
+    aw.RELINK_DATA_ROOT = root
+    io = aw.ArrHealthIO.__new__(aw.ArrHealthIO)
+    real = os.lstat
+
+    def lstat(p, *a, **k):
+        if str(p).endswith('eio.mkv'):
+            raise OSError(errno.EIO, 'Input/output error')
+        return real(p, *a, **k)
+    monkeypatch.setattr(os, 'lstat', lstat)
+    assert io.is_offloaded('/data/Media/eio.mkv') is None
+
+
+def test_real_io_is_offloaded_is_unknown_when_the_folder_is_gone_too():
+    tmp = tempfile.mkdtemp()
+    aw = _load_webhook(tmp)
+    root = os.path.join(tmp, 'data')
+    os.makedirs(os.path.join(root, 'Media'))
+    aw.RELINK_DATA_ROOT = root
+    io = aw.ArrHealthIO.__new__(aw.ArrHealthIO)
+    assert io.is_offloaded('/data/Media/Gone Show/Season 01/x.mkv') is None
+    assert io.is_offloaded('/data/Media/x.mkv') is False   # the folder is there: the file is just missing

@@ -581,3 +581,81 @@ def shared(component: str):
         if component not in _shared:
             _shared[component] = from_env(component)
         return _shared[component]
+
+
+# --------------------------------------------------------------------------- callers' helpers
+# One safe entry point per kind of fault, so each place that sees a fault is one line.  None of these raises.
+
+_NEVER_TEXT = re.compile(r"(?i)unreachable|timed out|timeout|status 5\d\d|no space|disk full|connection refused")
+
+
+def report(component: str, error_class: str, signal: str, label: str = "", *, fn: str | None = None) -> bool:
+    """Count one fault of ``component`` (a fixed ``label`` word, never data) on its shared reporter."""
+    try:
+        rep = shared(component)
+        return bool(rep is not None and rep.note(error_class, signal, _Label(label or signal), fn=fn))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def report_exception(component: str, exc: BaseException, *, fn: str | None = None, signal: str | None = None) -> bool:
+    """A handler of ``component`` raised: counted by exception class only."""
+    try:
+        rep = shared(component)
+        return bool(rep is not None and rep.note_exception(exc, fn=fn, signal=signal))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def note_plex_fault(exc: BaseException, fn: str | None = None) -> bool:
+    """A Plex read failed.  The client words its errors ``HTTP <code>`` (401/403 and 429 need a person, 5xx are
+    never reported) and ``failed: <ExceptionName>`` for a transport or JSON error.  Anything else that
+    escapes a read (an answer whose shape changed makes the reader raise TypeError, KeyError ...) is a
+    code-fixable schema fault."""
+    try:
+        text = str(exc)
+        m = re.search(r"HTTP (\d{3})", text)
+        if m:
+            c = classify_status(int(m.group(1)))
+            return bool(c) and report("plex-api", c[0], c[1], "status " + m.group(1), fn=fn)
+        if type(exc).__name__ == "PlexError":
+            kind = re.search(r"failed: (\w+)$", text)
+            if kind and kind.group(1) == "ValueError":  # json.load could not read the answer
+                return report("plex-api", "schema", "answer-not-json", "ValueError", fn=fn)
+            return False  # a settings error, a timeout, a lost connection: not ours to report
+        c = classify_exception(exc)
+        return bool(c) and report("plex-api", "schema", "answer-shape-drift", type(exc).__name__, fn=fn)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# alert kind (as Runner._alert names it) -> (component, signal, error class)
+_ALERT_COMPONENT = {
+    "demote_failed": ("tiering-move", "demote-failed"),
+    "promote_failed": ("tiering-move", "promote-failed"),
+    "restore_failed": ("tiering-move", "restore-failed"),
+    "promote_worker_died": ("tiering-move", "promote-worker-died"),
+    "remote_read_fault": ("tierfs", "remote-read-fault"),
+    "bad_chunk": ("tierfs", "bad-chunk"),
+    "l_gone_mass": ("tierfs", "library-files-gone-at-once"),
+    "tierfs_mount_dead": ("tierfs", "mount-dead"),
+}
+
+
+def note_alert(kind: str, detail: dict | None = None) -> bool:
+    """Route an alert the runner raised to the component that owns it.  A move that failed and a tierfs
+    fault need a person.  A redownload refused because the arr's item is another title is the title
+    match failing its own check (code-fixable).  Full disk and timeouts are never reported."""
+    try:
+        detail = detail or {}
+        reason = str(detail.get("reason") or "")
+        if _NEVER_TEXT.search(reason):
+            return False
+        if kind == "redownload_failed" and reason.startswith("arr item mismatch"):
+            return report("title-match", "logic", "arr-item-mismatch", "identity check refused", fn="identity_mismatch")
+        hit = _ALERT_COMPONENT.get(kind)
+        if hit:
+            return report(hit[0], NEEDS_PERSON, hit[1], kind.replace("_", " "))
+        return False
+    except Exception:  # noqa: BLE001
+        return False

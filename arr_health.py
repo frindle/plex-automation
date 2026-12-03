@@ -20,8 +20,12 @@
    files look broken at once (that is a mount or ffprobe problem, not that many bad files).
    An offloaded file (a library symlink into tierfs, also while a promote runs) is never rescanned-deleted:
    a failed probe there is a tierfs/usenet problem. It is held as 'offloaded', which also means such
-   files never count toward MASS_LIMIT (tiering's own alerts cover a tierfs-wide outage). When it stops
-   being a symlink (promoted or restored) it starts over at 'new': rescan, confirm, only then act.
+   files never count toward MASS_LIMIT. Instead, more than MASS_LIMIT offloaded files unreadable at once is
+   the sign of a mount-wide outage: one push says the mount may be down, and nothing is replaced. An offload
+   answer of "unknown" (the mount or path cannot be read) is kept apart from "offloaded": it only skips the
+   file for this pass and never changes its stored state. The answer is asked again right before the
+   Deluge recheck and before the delete. When a file stops being a symlink (promoted or restored) it starts
+   over at 'new': rescan, confirm, only then act.
 4. Stuck imports: a queue item that is importPending with "Not an upgrade" / "Not a Custom Format upgrade"
    for more than STUCK_PENDING_HOURS hours means the library already has a better file, so it will never
    import. With apply on it is removed from the arr's queue and blocklisted (so it is not grabbed again),
@@ -316,18 +320,30 @@ def _rescan(io, rec):
         io.post('Radarr', '/api/v3/command', {'name': 'RescanMovie', 'movieId': rec['owner_id']})
 
 
-def _is_offloaded(io, path):
-    """True when `path` is an offloaded item (a library symlink into tierfs). Fails closed: if the
-    io cannot tell (it raises, or answers None for 'unknown'), treat the file as offloaded and leave
-    it alone. A promote in flight leaves the library symlink in place until it ends, so it reads as offloaded."""
+def _offload_state(io, path):
+    """'yes' (an offloaded item: a library symlink into tierfs), 'no' (a regular file), or 'unknown' (the io
+    raised or answered None: the mount or the path could not be read). Unknown is never taken for either
+    answer: nothing is deleted, and a stored 'confirmed' or 'rescanned' state is left as it was.
+    A promote in flight leaves the library symlink in place until it ends, so it reads as 'yes'."""
     fn = getattr(io, 'is_offloaded', None)
     if fn is None:
-        return False
+        return 'no'
     try:
         r = fn(path)
     except Exception:  # noqa: BLE001
-        return True
-    return True if r is None else bool(r)
+        return 'unknown'
+    return 'unknown' if r is None else ('yes' if r else 'no')
+
+
+def _hold_offloaded(b, off):
+    """Record a file that is, or may be, offloaded and so is left alone. 'yes' becomes the 'offloaded' state;
+    'unknown' only adds a note and keeps whatever state the file had."""
+    if off == 'yes':
+        b.update(state='offloaded', note='offloaded file: left to tiering',
+                 outcome='offloaded: left to tiering', would="nothing: offloaded files are tiering's")
+    else:
+        b.update(note='cannot tell whether it is offloaded; left alone',
+                 outcome='unknown: left alone', would='nothing until the offload state can be read')
 
 
 def _replace(io, rec):
@@ -369,6 +385,7 @@ def broken_files_pass(io, state, now, apply=False):
         broken.pop(path)
 
     actionable = []
+    offloaded_n = 0   # files this pass that are, or may be, offloaded and unreadable: a mount-wide outage looks like this
     for path, b in list(broken.items()):
         try:
             rec = lookup.find(b['who'], path)
@@ -390,8 +407,8 @@ def broken_files_pass(io, state, now, apply=False):
                 fine[path] = b['last_error']
             broken.pop(path)
             continue
-        offloaded = _is_offloaded(io, path)
-        if not offloaded and b['state'] == 'offloaded':
+        off = _offload_state(io, path)
+        if off == 'no' and b['state'] == 'offloaded':
             # Promoted or restored: the file is a real file again. Its earlier rescan (if any) is stale,
             # so start over: rescan first, then confirm, before anything is deleted.
             b.update(state='new')
@@ -399,12 +416,12 @@ def broken_files_pass(io, state, now, apply=False):
             b.pop('outcome', None)
             b.pop('would', None)
             b['note'] = 'no longer offloaded; rescanning'
-        if offloaded:
+        if off != 'no':
             # An offloaded file is a symlink into tierfs: a failed probe there is a tierfs/usenet
             # problem, not a bad file, and the arr's delete would remove the only local pointer
             # (the library symlink). Tiering owns it; never rescan-delete-search.
-            b.update(state='offloaded', note='offloaded file: left to tiering',
-                     outcome='offloaded: left to tiering', would='nothing: offloaded files are tiering\'s')
+            offloaded_n += 1
+            _hold_offloaded(b, off)
             continue
         mtime = io.file_mtime(path)
         if mtime is not None and now - mtime < COPY_GRACE:
@@ -432,6 +449,15 @@ def broken_files_pass(io, state, now, apply=False):
         io.record('arr-health', f'{len(actionable)} broken files at once; changed nothing')
     state['mass_alerted'] = mass
 
+    # Offloaded files do not count toward `mass`, yet many of them unreadable at once is the one sign of a
+    # mount-wide outage (tierfs or the library mount): say so once, and replace nothing meanwhile.
+    mount_down = offloaded_n > MASS_LIMIT
+    if mount_down and not state.get('mount_alerted'):
+        io.push('Library mount may be down', f'{offloaded_n} offloaded library files have no media info at once. '
+                f'That looks like the tierfs mount is down, so nothing was changed. See /digest.')
+        io.record('arr-health', f'{offloaded_n} offloaded files unreadable at once; changed nothing')
+    state['mount_alerted'] = mount_down
+
     replaced = 0
     for path, b, rec in actionable:
         h = None if b.get('rechecked') else _source_hash(io, rec, path)
@@ -447,14 +473,21 @@ def broken_files_pass(io, state, now, apply=False):
             b['would'] = 'nothing: not monitored, so no search would follow a delete'
         else:
             b['would'] = f'delete the file in {rec["who"]} and search for a new copy'
-        if not apply or mass:
-            b['outcome'] = 'held: too many at once' if mass else 'dry run'
+        if not apply or mass or mount_down:
+            b['outcome'] = ('held: too many at once' if mass else
+                            'held: the mount may be down' if mount_down else 'dry run')
             continue
         if not rec['monitored'] and not in_deluge:
             b['outcome'] = 'left alone (not monitored)'
             continue
         if getattr(io, 'busy', None) is not None and io.busy(path):
             b['outcome'] = 'waiting: someone is playing it'
+            continue
+        # busy() may have waited while the file was offloaded: ask again right before the recheck or the delete
+        off = _offload_state(io, path)
+        if off != 'no':
+            _hold_offloaded(b, off)
+            b['outcome'] = 'waiting: it was offloaded meanwhile' if off == 'yes' else b['outcome']
             continue
         try:
             if in_deluge:

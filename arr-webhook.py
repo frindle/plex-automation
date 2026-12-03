@@ -4322,11 +4322,24 @@ def cleanup_sonarr_queue_dupes(series_id=None, dry_run=False):
 
 # ── Pushover ─────────────────────────────────────────────────────────────────
 
+def push_configured():
+    """True when a push can reach a phone from here (both Pushover credentials are set)."""
+    return bool(PUSHOVER_TOKEN and PUSHOVER_USER)
+
+
+def log_alert_reach():
+    """One line at start: can an alert reach a phone, or only the digest page. Never logs a credential."""
+    if push_configured():
+        log.info('alert reach: alerts can reach a phone (push credentials are present)')
+    else:
+        log.warning('alert reach: alerts reach only the digest page: no push credentials, nobody is pushed')
+
+
 def send_pushover(title, message, url=None):
-    """Fire a Pushover notification. No-op if credentials aren't set."""
-    if not (PUSHOVER_TOKEN and PUSHOVER_USER):
+    """Fire a Pushover notification. No-op if credentials aren't set. True when Pushover took it."""
+    if not push_configured():
         log.info(f'[pushover] skip (no creds): {title} — {message[:80]}')
-        return
+        return False
     payload = {
         'token': PUSHOVER_TOKEN,
         'user':  PUSHOVER_USER,
@@ -4339,8 +4352,10 @@ def send_pushover(title, message, url=None):
         r = requests.post('https://api.pushover.net/1/messages.json', data=payload, timeout=10)
         if not r.ok:
             log.warning(f'[pushover] HTTP {r.status_code}: {r.text[:200]}')
+        return bool(r.ok)
     except Exception as e:
         log.warning(f'[pushover] send failed: {e}')
+        return False
 
 # ── importBlocked queue handler ─────────────────────────────────────────────
 # Root cause of the dupe wall: Radarr/Sonarr grab an upgrade, download completes,
@@ -11316,8 +11331,15 @@ def tiering_alert_route():
     why = str(detail.get('reason') or detail.get('why') or '')[:200]
     summary = f'{kind} id={ident}' + (f' ({why})' if why else '')
     record_activity('tiering-alert', summary)
-    send_pushover(f'plex tiering: {kind}', summary)
-    return jsonify({'ok': True}), 200
+    pushed = send_pushover(f'plex tiering: {kind}', summary)
+    return jsonify({'ok': True, 'pushed': bool(pushed)}), 200
+
+
+@app.route('/tiering/alert-channel', methods=['GET'])
+def tiering_alert_channel_route():
+    """Whether an alert posted to /tiering/alert can reach a phone (push credentials present) or only the
+    digest page. The runner asks at start and logs one line. Never returns a credential."""
+    return jsonify({'ok': True, 'push': push_configured()}), 200
 
 
 @app.route('/tiering/active-roots', methods=['GET'])
@@ -11958,14 +11980,15 @@ class ArrHealthIO:
         """True when the library file is a symlink: the tiering offload swaps an offloaded item's file for a
         symlink into tierfs, and nothing else puts a symlink there. arr_health leaves those to tiering.
         None means unknown (path not under /data, library root not mounted, or a stat error other than
-        'missing'); arr_health treats unknown as offloaded, so nothing is deleted."""
+        'missing', or the file is missing and so is its folder: a vanished folder is a mount problem, not a
+        file that was never there); arr_health keeps unknown apart and deletes nothing on it."""
         local = _relink_path(path)
         if not local or not os.path.isdir(RELINK_DATA_ROOT):
             return None
         try:
             return stat.S_ISLNK(os.lstat(local).st_mode)
         except FileNotFoundError:
-            return False
+            return False if os.path.isdir(os.path.dirname(local)) else None
         except OSError:
             return None
 
@@ -13011,6 +13034,7 @@ if __name__ == '__main__':
         except Exception as e:  # noqa: BLE001
             log.debug(f'[llm] pending cleanup failed: {e}')
     port = int(os.environ.get('PORT', 9876))
+    log_alert_reach()
     log.info(f'Starting arr-webhook listener on port {port}')
     log.info(f'Superseded torrents will be auto-removed after {SEED_DAYS} days of seeding')
     init_share_db()
