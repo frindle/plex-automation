@@ -191,8 +191,28 @@ func (r *Remote) evictParked(waiter *stream) {
 	}
 }
 
-// Close drops idle connections.
-func (r *Remote) Close() { r.client.CloseIdleConnections() }
+// Close cancels every stream still holding a slot, waits (briefly) for their goroutines to
+// finish, and drops idle connections. A stream charges the background budget file while it
+// receives, so none may outlive the server.
+func (r *Remote) Close() {
+	r.actMu.Lock()
+	live := make([]*stream, 0, len(r.active))
+	for s := range r.active {
+		live = append(live, s)
+	}
+	r.actMu.Unlock()
+	for _, s := range live {
+		s.Close()
+	}
+	deadline := time.After(2 * time.Second)
+	for _, s := range live {
+		select {
+		case <-s.done:
+		case <-deadline:
+		}
+	}
+	r.client.CloseIdleConnections()
+}
 
 type chunk struct {
 	off int64
