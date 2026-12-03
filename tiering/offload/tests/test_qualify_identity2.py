@@ -12,7 +12,6 @@ from test_qualify_identity import EP, PACK, ROW, SHOW, PackWorld, ids, pack_nzb
 from tiering.offload import newznab as nz
 from tiering.offload import plex_watch, redownload as rd, register as rg
 from tiering.offload import qualify as q
-from tiering.offload import weekly
 
 
 # ---- a pack that lacks one episode is bad for that episode only
@@ -187,10 +186,10 @@ def test_score_with_packs_raises_what_the_pack_search_raises():
 
 def test_weekly_restore_score_looks_in_season_packs(tmp_path):
     """A pack-only episode: the weekly restore check finds its restore path in the pack."""
-    from test_weekly import DAY15, Env
+    from test_weekly import Env
     e = Env(tmp_path, ["Alpha"], alts=[])
     try:
-        own = [f"o{i}@t" for i in range(12)]
+        [f"o{i}@t" for i in range(12)]
         e.prim.ids |= set(ids("pk", 12)) | set(ids("px", 12))
         e.sec.ids |= set(ids("pk", 12)) | set(ids("px", 12))
         pack = pack_nzb([(EP.replace("GRP", "ALT") + ".mkv", ids("pk", 12), 100),
