@@ -102,7 +102,8 @@ def state(w):
 
 
 def grab(size_gb=40, dl='SABnzbd_nzo_ab12cd'):
-    return {'downloadId': dl, 'movie': {'id': 1}, 'episodes': [{'id': 5}],
+    return {'downloadId': dl, 'movie': {'id': 1, 'folderPath': '/data/media/m/x'}, 'episodes': [{'id': 5}],
+            'series': {'path': '/data/media/tv/x'},
             'release': {'releaseTitle': TITLE, 'size': int(size_gb * GB)}}
 
 
@@ -146,8 +147,9 @@ def test_quota_spent_upgrade_is_removed_without_blocklist(world):
     assert state(world)['quota']['count'] == 5
 
 
-def test_non_upgrade_is_untouched_and_logs_no_warning(world, caplog):
+def test_non_upgrade_is_untouched_and_logs_no_warning(world, caplog, monkeypatch, tmp_path):
     world.upgrade = False
+    monkeypatch.setattr(aw, 'RELINK_DATA_ROOT', str(tmp_path))
     with caplog.at_level(logging.DEBUG):
         aw.handle_grab(grab(), 'Radarr')
         aw.handle_grab(grab(), 'Sonarr')

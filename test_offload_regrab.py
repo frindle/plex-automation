@@ -85,8 +85,11 @@ def test_queue_record_never_found_deletes_nothing(world, lib):
     assert world.arr.deletes == []
 
 
-def test_deluge_grab_is_dropped_too(world, lib):
+def test_deluge_grab_is_dropped_too(world, lib, monkeypatch):
     world.upgrade = False
+    monkeypatch.setattr(aw, '_arr_queue_record_id', lambda s, d: 77)
+    monkeypatch.setattr(aw, 'label_blank_sonarr_grab', lambda d: None)
+    monkeypatch.setattr(aw, 'prioritize_new_grab', lambda s, d: None)
     link(lib, 'media/tv/Distinct Show Name/Season 1/Show - S01E02 - Name.mkv')
     aw.handle_grab(ep_grab(1, 2, dl='ABCDEF0123'), 'Sonarr')
     assert len(world.arr.deletes) == 1
