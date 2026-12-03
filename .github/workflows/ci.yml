@@ -38,6 +38,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: bash backup/tests/test_plex_db_r2.sh
+      - run: bash backup/tests/test_tiering_state_r2.sh
+      - run: bash tiering/tests/test_glacier.sh
       - run: bash tests/update_sh_test.sh
 
       - name: CI auto-retry tests
