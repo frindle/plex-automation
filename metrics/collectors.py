@@ -1,0 +1,433 @@
+"""Builders (pure: raw API payload -> line-protocol lines) and fetchers (HTTP / sqlite / disk) per measurement.
+
+Tags are low-cardinality only (app, protocol, indexer, client, quality, outcome, status, state, folder). Never a title,
+path, hash or downloadId as a tag. Nothing here logs; callers log counts only.
+"""
+import datetime as dt
+import http.cookiejar
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+from influx import emit, fnum, hash_offset_ns, inum, slot_ns
+
+HTTP_TIMEOUT = 20.0
+PENDING_MAX_AGE_S = 14 * 86400
+STUCK_IMPORT_PENDING_S = 3600
+HISTORY_PAGE = 1000
+HISTORY_MAX_PAGES = 500
+TORRENT_MAP_MAX_AGE_S = 90 * 86400
+M_GRAB, M_ARR, M_SAB, M_SYNC, M_PLEX, M_OFFLOAD = (
+    "media_grab", "media_arr_state", "media_sab", "media_sync", "media_plex", "media_offload")
+MiB = 1024 * 1024
+
+
+class SourceMissing(Exception):
+    """A source cannot run: its env vars or mounts are absent. The message names variables or mounts only."""
+
+
+# ------------------------------------------------------------ small helpers
+def tagval(v, default="unknown"):
+    s = re.sub(r"[^A-Za-z0-9 _.()+\-]", "", str(v if v is not None else "").strip())[:40].strip()
+    return s or default
+
+
+def parse_iso(s):
+    """RFC3339 ('...Z', optional fraction or offset) -> epoch seconds, or None."""
+    m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)?$", str(s or ""))
+    if not m:
+        return None
+    try:
+        base = dt.datetime.fromisoformat(m.group(1) + (m.group(3) if m.group(3) not in (None, "Z") else "+00:00"))
+    except ValueError:
+        return None
+    return base.timestamp() + float(m.group(2) or 0)
+
+
+def http_json(url, headers=None, timeout=HTTP_TIMEOUT, data=None, opener=None):
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST" if data is not None else "GET")
+    with (opener.open(req, timeout=timeout) if opener else urllib.request.urlopen(req, timeout=timeout)) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def first_env(env, *names):
+    for n in names:
+        v = (env.get(n) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def require(env, label, *names):
+    v = first_env(env, *names)
+    if not v:
+        raise SourceMissing(f"{label}: set {' or '.join(names)}")
+    return v
+
+
+# ------------------------------------------------------------ media_grab
+def protocol_of(rec):
+    data = rec.get("data") or {}
+    p = str(data.get("protocol", "")).strip().lower()
+    if p in ("1", "usenet"):
+        return "usenet"
+    if p in ("2", "torrent"):
+        return "torrent"
+    did = str(rec.get("downloadId") or "").lower()
+    if did.startswith("sabnzbd_nzo_"):
+        return "usenet"
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", did):
+        return "torrent"
+    return "unknown"
+
+
+def _grab_entry(app, rec, t):
+    data = rec.get("data") or {}
+    pub = parse_iso(data.get("publishedDate"))
+    return {
+        "t": t,
+        "app": app,
+        "protocol": protocol_of(rec),
+        "indexer": tagval(data.get("indexer")),
+        "client": tagval(data.get("downloadClientName") or data.get("downloadClient")),
+        "quality": tagval(((rec.get("quality") or {}).get("quality") or {}).get("name")),
+        "size": inum(data.get("size")),
+        "r2g": None if pub is None else (t - pub) / 60.0,
+        "did": str(rec.get("downloadId") or ""),
+    }
+
+
+def grab_line(entry, outcome, g2i_min, lines):
+    ts = int(entry["t"]) * 1_000_000_000 + hash_offset_ns(entry["did"] or f"{entry['app']}{entry['t']}")
+    emit(lines, M_GRAB,
+         {"app": entry["app"], "protocol": entry["protocol"], "indexer": entry["indexer"],
+          "client": entry["client"], "quality": entry["quality"], "outcome": outcome},
+         {"size_bytes": entry["size"], "release_to_grab_min": fnum(entry["r2g"]),
+          "grab_to_import_min": fnum(g2i_min)}, ts)
+
+
+def process_history(app, records, st, now):
+    """Fold new history records (any order) into `st` and return the media_grab lines that became final.
+
+    st = {"last_id": int, "pending": {key: entry}, "torrents": {hash: [app, grab_epoch]}}. A grab is written once it is
+    resolved (imported / failed, joined on downloadId) or, unresolved, 14 days after the grab (outcome=pending). It is
+    never written earlier, so outcome (a tag) never leaves a stale duplicate series behind. Mutates `st`.
+    """
+    pending = st.setdefault("pending", {})
+    torrents = st.setdefault("torrents", {})
+    last = int(st.get("last_id") or 0)
+    lines = []
+    for rec in sorted((r for r in records if inum(r.get("id")) is not None), key=lambda r: r["id"]):
+        rid = int(rec["id"])
+        last = max(last, rid)
+        et = rec.get("eventType")
+        t = parse_iso(rec.get("date"))
+        if t is None or et not in ("grabbed", "downloadFolderImported", "downloadFailed"):
+            continue
+        key = str(rec.get("downloadId") or "").lower() or f"id{rid}"
+        if et == "grabbed":
+            if key in pending:
+                continue
+            pending[key] = _grab_entry(app, rec, t)
+            if pending[key]["protocol"] == "torrent" and not key.startswith("id"):
+                torrents[key] = [app, t]
+            continue
+        ent = pending.get(key)
+        if ent is None:
+            continue
+        if et == "downloadFolderImported":
+            grab_line(ent, "imported", max(0.0, (t - ent["t"]) / 60.0), lines)
+        else:
+            grab_line(ent, "failed", None, lines)
+        del pending[key]
+    for key in [k for k, e in pending.items() if now - e["t"] > PENDING_MAX_AGE_S]:
+        grab_line(pending.pop(key), "pending", None, lines)
+    for h in [h for h, v in torrents.items() if now - v[1] > TORRENT_MAP_MAX_AGE_S]:
+        del torrents[h]
+    st["last_id"] = last
+    return lines
+
+
+def fetch_history(base, key, last_id, get=http_json):
+    """New history records (id > last_id), paged newest first; stops at the first page that reaches last_id."""
+    out, seen = [], set()
+    for page in range(1, HISTORY_MAX_PAGES + 1):
+        q = urllib.parse.urlencode({"page": page, "pageSize": HISTORY_PAGE, "sortKey": "date",
+                                    "sortDirection": "descending"})
+        doc = get(f"{base}/api/v3/history?{q}", headers={"X-Api-Key": key})
+        recs = doc.get("records") or []
+        for r in recs:
+            if inum(r.get("id")) is not None and r["id"] > last_id and r["id"] not in seen:
+                seen.add(r["id"])
+                out.append(r)
+        if not recs or len(recs) < HISTORY_PAGE or min(inum(r.get("id")) or 0 for r in recs) <= last_id:
+            break
+    return out
+
+
+# ------------------------------------------------------------ media_arr_state
+def build_arr_state(app, queue_records, missing_total, cutoff_total, now):
+    ts = slot_ns(now, 300)
+    out = []
+    combos, stuck = {}, 0
+    for q in queue_records or []:
+        status = tagval(q.get("status"), "unknown").lower()
+        state = tagval(q.get("trackedDownloadState"), "none").lower()
+        combos[(status, state)] = combos.get((status, state), 0) + 1
+        added = parse_iso(q.get("added"))
+        warn = str(q.get("trackedDownloadStatus") or "").lower() == "warning" or status == "warning"
+        old_import = (str(q.get("trackedDownloadState") or "").lower() == "importpending"
+                      and added is not None and now - added > STUCK_IMPORT_PENDING_S)
+        if warn or old_import:
+            stuck += 1
+    for (status, state), n in sorted(combos.items()):
+        emit(out, M_ARR, {"app": app, "status": status, "state": state}, {"queue_items": n}, ts)
+    emit(out, M_ARR, {"app": app},
+         {"queue_total": len(queue_records or []), "stuck": stuck,
+          "missing": inum(missing_total), "cutoff_unmet": inum(cutoff_total)}, ts)
+    return out
+
+
+def fetch_arr_state(base, key, app, get=http_json):
+    h = {"X-Api-Key": key}
+    qs = {"page": 1, "pageSize": 1000}
+    if app == "sonarr":
+        qs["includeUnknownSeriesItems"] = "true"
+    queue = get(f"{base}/api/v3/queue?{urllib.parse.urlencode(qs)}", headers=h)
+    one = urllib.parse.urlencode({"page": 1, "pageSize": 1})
+    miss = get(f"{base}/api/v3/wanted/missing?{one}", headers=h)
+    cut = get(f"{base}/api/v3/wanted/cutoff?{one}", headers=h)
+    return queue.get("records") or [], miss.get("totalRecords"), cut.get("totalRecords")
+
+
+# ------------------------------------------------------------ media_sab
+def sab_repaired(slot):
+    for stage in slot.get("stage_log") or []:
+        if str(stage.get("name", "")).lower() == "repair":
+            for a in stage.get("actions") or []:
+                if str(a).lower().startswith("repaired"):
+                    return True
+    return False
+
+
+def build_sab(queue_doc, status_doc, history_doc, now, window_s=86400):
+    """queue_doc: mode=queue; status_doc: mode=fullstatus (or None); history_doc: mode=history."""
+    ts = slot_ns(now, 60)
+    q = (queue_doc or {}).get("queue") or {}
+    f = {
+        "speed_bps": None if fnum(q.get("kbpersec")) is None else int(fnum(q.get("kbpersec")) * 1024),
+        "queue_bytes": None if fnum(q.get("mbleft")) is None else int(fnum(q.get("mbleft")) * MiB),
+        "queue_items": inum(q.get("noofslots_total", q.get("noofslots"))),
+        "paused": None if q.get("paused") is None else int(bool(q.get("paused"))),
+    }
+    servers = ((status_doc or {}).get("status") or {}).get("servers")
+    if isinstance(servers, list):
+        f["connections"] = sum(inum(s.get("serveractiveconn")) or 0 for s in servers if isinstance(s, dict))
+    slots = ((history_doc or {}).get("history") or {}).get("slots")
+    if isinstance(slots, list):
+        recent = [s for s in slots if (fnum(s.get("completed")) or 0) >= now - window_s]
+        f["failed_24h"] = sum(1 for s in recent if str(s.get("status", "")).lower() == "failed")
+        f["repaired_24h"] = sum(1 for s in recent if sab_repaired(s))
+    out = []
+    emit(out, M_SAB, {}, f, ts)
+    return out
+
+
+def fetch_sab(url, key, get=http_json):
+    base = url.rstrip("/") + "/api?"
+
+    def call(mode, **kw):
+        return get(base + urllib.parse.urlencode({"mode": mode, "output": "json", "apikey": key, **kw}))
+
+    queue = call("queue", limit=1)
+    try:
+        status = call("fullstatus", skip_dashboard=1)
+    except Exception:  # noqa: BLE001 - connections are optional
+        status = None
+    try:
+        hist = call("history", limit=500)
+    except Exception:  # noqa: BLE001
+        hist = None
+    return queue, status, hist
+
+
+# ------------------------------------------------------------ media_plex
+def build_plex(sessions_doc, now):
+    ts = slot_ns(now, 60)
+    meta = ((sessions_doc or {}).get("MediaContainer") or {}).get("Metadata") or []
+    direct_play = direct_stream = transcode = bw = 0
+    for m in meta:
+        t = m.get("TranscodeSession")
+        if t:
+            if str(t.get("videoDecision", "")).lower() == "transcode":
+                transcode += 1
+            else:
+                direct_stream += 1
+        else:
+            direct_play += 1
+        bw += inum((m.get("Session") or {}).get("bandwidth")) or 0
+    out = []
+    emit(out, M_PLEX, {}, {"streams": len(meta), "direct_play": direct_play, "direct_stream": direct_stream,
+                           "transcode": transcode, "bandwidth_kbps": bw}, ts)
+    return out
+
+
+def fetch_plex(url, token, get=http_json):
+    return get(url.rstrip("/") + "/status/sessions", headers={"Accept": "application/json", "X-Plex-Token": token})
+
+
+# ------------------------------------------------------------ media_sync
+def parse_ledger(text):
+    """grab-sync.tsv: hash, epoch landed, path (tab separated) -> [(hash_lower, landed_epoch)] (path dropped)."""
+    out = []
+    for ln in (text or "").splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 2 or not parts[0].strip():
+            continue
+        try:
+            out.append((parts[0].strip().lower(), int(float(parts[1]))))
+        except ValueError:
+            continue
+    return out
+
+
+def build_sync(entries, torrents, completed, now):
+    """entries: [(hash, landed)]; torrents: {hash: [app, grab_epoch]}; completed: {hash: epoch} (Deluge) or None."""
+    out = []
+    for h, landed in entries:
+        app, grab_t = (torrents.get(h) or [None, None])
+        f = {"landed": 1,
+             "grab_to_land_min": None if grab_t is None else max(0.0, (landed - grab_t) / 60.0)}
+        done = (completed or {}).get(h)
+        if done:
+            f["complete_to_land_min"] = max(0.0, (landed - done) / 60.0)
+        emit(out, M_SYNC, {"app": app}, f, landed * 1_000_000_000 + hash_offset_ns(h))
+    return out
+
+
+class DelugeClient:
+    def __init__(self, url, password):
+        self.url, self._pw = url.rstrip("/"), password
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+    def _rpc(self, method, params):
+        body = json.dumps({"method": method, "params": params, "id": 1}).encode()
+        return http_json(f"{self.url}/json", {"Content-Type": "application/json"}, 15, body, self.opener).get("result")
+
+    def completed_times(self):
+        if not self._rpc("auth.login", [self._pw]):
+            raise RuntimeError("deluge login refused")
+        res = self._rpc("core.get_torrents_status", [{}, ["completed_time"]]) or {}
+        return {h.lower(): v["completed_time"] for h, v in res.items()
+                if isinstance(v, dict) and fnum(v.get("completed_time"))}
+
+
+# ------------------------------------------------------------ media_sync: Downloads folder sizes
+_RELEASE_RE = re.compile(r"\d{4}|S\d\dE\d\d|\d{3,4}p|\.", re.I)
+
+
+def folder_ok(name):
+    """A fixed top-level folder name (Complete, Incomplete, ...), not a release name."""
+    return bool(re.fullmatch(r"[A-Za-z][A-Za-z _\-]{0,23}", name)) and not _RELEASE_RE.search(name)
+
+
+def lower_io_priority():
+    try:
+        os.nice(10)
+    except (OSError, AttributeError):
+        pass
+    try:
+        subprocess.run(["ionice", "-c", "3", "-p", str(threading.get_native_id())], timeout=5,
+                       capture_output=True, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def dir_size(path, deadline):
+    """(bytes, files, complete) of a tree; stops at the deadline (complete False). Symlinks are not followed."""
+    total = files = 0
+    stack = [path]
+    while stack:
+        if time.monotonic() > deadline:
+            return total, files, False
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            total += e.stat(follow_symlinks=False).st_size
+                            files += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total, files, True
+
+
+def fetch_folder_sizes(root, timeout_s):
+    lower_io_priority()
+    deadline = time.monotonic() + timeout_s
+    res = {}
+    with os.scandir(root) as it:
+        names = sorted(e.name for e in it if e.is_dir(follow_symlinks=False))
+    for n in names:
+        if folder_ok(n):
+            res[n] = dir_size(os.path.join(root, n), deadline)
+    return res
+
+
+def build_folder_sizes(sizes, now):
+    ts = slot_ns(now, 1800)
+    out = []
+    for name, (b, files, complete) in sorted(sizes.items()):
+        emit(out, M_SYNC, {"folder": name}, {"size_bytes": int(b), "files": int(files), "partial": int(not complete)}, ts)
+    return out
+
+
+# ------------------------------------------------------------ media_offload
+def read_offload(db_path, now):
+    """Read the tiering sqlite db read-only. WAL on a read-only mount may refuse mode=ro: retry with immutable=1."""
+    last_err = None
+    for query in ("mode=ro", "immutable=1"):
+        uri = "file:" + urllib.parse.quote(os.fspath(db_path)) + "?" + query
+        try:
+            db = sqlite3.connect(uri, uri=True, timeout=10)
+            try:
+                states = dict(db.execute("SELECT state, COUNT(*) FROM files GROUP BY state").fetchall())
+                size = db.execute("SELECT COALESCE(SUM(size), 0) FROM files WHERE state='offloaded'").fetchone()[0]
+                ev = {}
+                for kind, total, recent in db.execute(
+                        "SELECT kind, COUNT(*), SUM(ts >= ?) FROM events WHERE kind IN "
+                        "('restore_done','redownload_requested','bad_chunk') GROUP BY kind", (now - 86400,)):
+                    ev[kind] = (total, recent or 0)
+            finally:
+                db.close()
+            return {"states": states, "offloaded_bytes": size, "events": ev}
+        except sqlite3.Error as e:
+            last_err = e
+    raise RuntimeError(f"tiering db unreadable: {type(last_err).__name__}")
+
+
+def build_offload(data, now):
+    ts = slot_ns(now, 900)
+    out = []
+    for state, n in sorted((data.get("states") or {}).items()):
+        emit(out, M_OFFLOAD, {"state": tagval(state)}, {"files": inum(n)}, ts)
+    ev = data.get("events") or {}
+
+    def cnt(kind, i):
+        return inum((ev.get(kind) or (0, 0))[i]) or 0
+    emit(out, M_OFFLOAD, {},
+         {"offloaded_gb": (fnum(data.get("offloaded_bytes")) or 0.0) / 1e9,
+          "restore_count": cnt("restore_done", 0), "restore_24h": cnt("restore_done", 1),
+          "redownload_count": cnt("redownload_requested", 0), "redownload_24h": cnt("redownload_requested", 1),
+          "stream_fail_count": cnt("bad_chunk", 0), "stream_fail_24h": cnt("bad_chunk", 1)}, ts)
+    return out
