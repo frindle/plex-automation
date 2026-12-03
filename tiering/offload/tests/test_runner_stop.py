@@ -121,14 +121,18 @@ def start(site, mode, **env):
     return p
 
 
-def wait_for(pred, what, timeout=60.0):
+def wait_for(pred, what, timeout=60.0, proc=None):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         v = pred()
         if v:
             return v
         time.sleep(0.05)
-    raise AssertionError(f"timed out waiting for {what}")
+    log = ""
+    if proc is not None:
+        proc.kill()
+        log = proc.stdout.read().decode(errors="replace")[-4000:]
+    raise AssertionError(f"timed out waiting for {what}\n{log}")
 
 
 def sigterm(p, limit=30.0):
@@ -178,7 +182,7 @@ def test_sigterm_before_a_demotes_swap_leaves_the_file_whole_and_the_next_run_of
     site.stop_after_step_1()
     p = start(site, "demote", STOP_CHILD_HOLD_S="6")
     try:
-        wait_for(lambda: os.path.exists(os.path.join(site.root, "mark", "step-3")), "step 3 of the demote")
+        wait_for(lambda: os.path.exists(os.path.join(site.root, "mark", "step-3")), "step 3 of the demote", proc=p)
         rc, took, out = sigterm(p)
     finally:
         if p.poll() is None:
@@ -202,7 +206,7 @@ def test_sigterm_after_a_demotes_swap_lets_it_run_to_offloaded(site):
     site.stop_after_step_1()
     p = start(site, "demote", STOP_CHILD_HOLD_S="3")
     try:
-        wait_for(lambda: os.path.exists(os.path.join(site.root, "mark", "step-4")), "the swap of the demote")
+        wait_for(lambda: os.path.exists(os.path.join(site.root, "mark", "step-4")), "the swap of the demote", proc=p)
         rc, took, out = sigterm(p)
     finally:
         if p.poll() is None:
