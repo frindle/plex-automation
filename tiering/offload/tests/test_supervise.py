@@ -476,7 +476,7 @@ def test_real_process_pause_file(real, tmp_path):
 
 def test_default_runner_stop_leaves_time_for_a_swap(tmp_path):
     s = sv.Settings({})
-    assert s.runner_stop_s >= 600 and s.crash_loop_n == 3
+    assert s.runner_stop_s == 75 and s.crash_loop_n == 3
 
 
 def test_runner_is_not_killed_while_it_finishes_its_swap(tmp_path):

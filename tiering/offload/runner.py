@@ -60,6 +60,7 @@ UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote permanently short": "remote permanently short on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
+STOPPED_REASON = "stopped: the runner is shutting down"  # ops.STOPPED (a test holds them equal)
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 ORPHAN_NOTES = ("L replaced", RESTORED_NOTE)  # failed rows whose stub the orphan cleanup may remove
 GONE_NOTE = "L gone: removed by the arr or the user"  # kept apart from ORPHAN_NOTES: its stub is not removed
@@ -488,18 +489,20 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     reader = altmount.WebDavReader()
     reads = bgreads.ReadCounter(cfg.db, cfg.max_bg_reads)
 
-    def promote(db, row, apply, want=None, urgent=None, pause=None):
+    def promote(db, row, apply, want=None, urgent=None, pause=None, stop=None):
         if apply:
             reads.note()  # a whole-file read for a viewer: counted, never refused
-        kw = {k: v for k, v in (("want", want), ("urgent", urgent), ("pause", pause))
+        kw = {k: v for k, v in (("want", want), ("urgent", urgent), ("pause", pause), ("stop", stop))
               if v is not None and _takes(ops.promote, k)}
         return ops.promote(db, row["id"], reader, apply=apply, manifest_dir=cfg.manifests,
                            path_map=cfg.path_map, **kw)
 
-    def demote(db, row, apply, head_frac=None):
+    def demote(db, row, apply, head_frac=None, stop=None):
         # lib_path stays the share path; ops resolves the disk path and picks the stub
         # root from TIERFS_STUB_ROOTS by st_dev.
         kw = {"head_frac": head_frac} if head_frac is not None else {}
+        if stop is not None:
+            kw["stop"] = stop
         return ops.demote(db, row, manifest_dir=cfg.manifests, tierfs_mount=cfg.tierfs_mount,
                           apply=apply, path_map=cfg.path_map, **kw)
 
@@ -712,7 +715,9 @@ class Runner:
         self.fails: dict = {}  # id -> failures in a row
         self.worker_deaths = 0
         self.promote_started: dict = {}  # id -> start time of a running promote
-        self.flagged: set = set()  # ids a weekly_flag event asked to promote
+        self.flagged: set = set()  # ids a weekly_flag event asked to promote (flag_mu; kv key "flagged")
+        self.flag_mu = threading.Lock()  # one lock for the set and its writes to the kv table
+        self.kv_mu = threading.Lock()  # the read-change-write fallback for a state without kv_update
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.damaged: dict = {}  # id -> [size, mtime_ns] of an L qualify found damaged (kept in kv)
         self.ops_seq = 0  # last events row read for alerts
@@ -932,6 +937,54 @@ class Runner:
         except Exception as e:
             log.error("kv write %s failed: %s", key, type(e).__name__)
 
+    def _kv_update(self, db, key, fn, default=None):
+        """Atomic read-change-write of one kv value (state.kv_update: SQLite's write lock is
+        held from the read to the commit, so two threads or two processes never overwrite each
+        other). Returns the new value. A dry run computes it and writes nothing. A state without
+        kv_update (a test fake) falls back to a get and a set under one lock."""
+        f = getattr(self.state, "kv_update", None)
+        try:
+            if self.cfg.apply and f is not None:
+                return f(db, key, fn, default)
+            with self.kv_mu:
+                new = fn(self._kv_get(db, key, default))
+                self._kv_set(db, key, new)
+                return new
+        except Exception as e:
+            log.error("kv update %s failed: %s", key, type(e).__name__)
+            return fn(default)
+
+    def _flag_add(self, db, ids):
+        """Weekly-flag these ids: the in-memory set and the kv list change together under one
+        lock, and the stored list is changed by state.kv_set_add, so a stale snapshot never
+        drops another writer's flag."""
+        ids = {str(i) for i in ids}
+        if not ids:
+            return
+        with self.flag_mu:
+            self.flagged |= ids
+            self._flag_store(db, "kv_set_add", ids)
+
+    def _flag_discard(self, db, ids):
+        ids = {str(i) for i in ids}
+        if not ids:
+            return
+        with self.flag_mu:
+            self.flagged -= ids
+            self._flag_store(db, "kv_set_discard", ids)
+
+    def _flag_store(self, db, op, ids):  # flag_mu is held
+        if not self.cfg.apply:
+            return
+        f = getattr(self.state, op, None)
+        if f is None:  # a state without the set operations: write the whole set
+            self._kv_set(db, "flagged", sorted(self.flagged))
+            return
+        try:
+            f(db, "flagged", ids)
+        except Exception as e:
+            log.error("kv write flagged failed: %s", type(e).__name__)
+
     def _load_persisted(self, db):
         """State that must survive a restart: the slot_timeout de-dup, the events cursor
         and the weekly flags still waiting for a promote."""
@@ -945,7 +998,8 @@ class Runner:
         saved = self._kv_get(db, "want_last", {}) or {}
         with self.mu:
             self.want_last = {**{str(k): float(v) for k, v in saved.items()}, **self.want_last}
-        self.flagged = set(self._kv_get(db, "flagged", []))
+        with self.flag_mu:  # a flag raised before this load stays
+            self.flagged |= {str(i) for i in self._kv_get(db, "flagged", [])}
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
 
@@ -1420,10 +1474,9 @@ class Runner:
         """L is back (or the row moved on): its missing-since mark goes."""
         self.gone_next.pop(id, None)
         if self.cfg.apply and id in self._gone_load(db):
-            g = dict(self._gone_load(db))
-            g.pop(id, None)
-            self._kv_set(db, "l_gone_since", g)
-            self._gone_cache = g
+            g = self._kv_update(db, "l_gone_since",
+                                lambda cur: {k: v for k, v in (cur or {}).items() if k != id}, {})
+            self._gone_cache = {str(k): float(v) for k, v in g.items()}
 
     def _gone_load(self, db) -> dict:
         if getattr(self, "_gone_cache", None) is None:
@@ -1445,8 +1498,11 @@ class Runner:
             return False
         gone = self._gone_load(db)
         if id not in gone:
-            gone[id] = now
-            self._kv_set(db, "l_gone_since", gone)  # (a dry run keeps it in memory only)
+            # the first mark stands: another process may have set it already (a dry run keeps it in
+            # memory only)
+            new = self._kv_update(db, "l_gone_since",
+                                  lambda cur: {**(cur or {}), id: (cur or {}).get(id, now)}, {})
+            gone[id] = float(new.get(id, now))
         since = gone.get(id, now)
         used = False
         if cfg.l_gone_days > 0 and now - since >= cfg.l_gone_days * DAY:
@@ -1982,9 +2038,7 @@ class Runner:
             self._alert("auto_switch", id, why=why, outcome=out, **took)
             if res.get("unconfirmed"):
                 self._alert("auto_switch_unconfirmed", id, why=why, unconfirmed=res["unconfirmed"])
-            if id in self.flagged:
-                self.flagged.discard(id)
-                self._kv_set(self._open(), "flagged", sorted(self.flagged))
+            self._flag_discard(self._open(), {id})
         return res
 
     def _spawn_switch_or(self, id, why, otherwise):
@@ -2051,6 +2105,9 @@ class Runner:
         self._spawn(lambda: self._restore_one(id, why))
 
     def _restore_one(self, id, why, keep_name=True):
+        if self.stop.is_set():  # a row boundary: the restore starts on the next run
+            log.info("restore %s not started: the runner is stopping", id)
+            return None
         try:
             db = self._open()
             row = self.state.get(db, id)
@@ -2351,8 +2408,7 @@ class Runner:
             self.pending_bad[id] = ev
             return
         self.state.log_event(db, id, "bad_chunk", {"offset": ev["offset"]})
-        self.flagged.add(id)
-        self._kv_set(db, "flagged", sorted(self.flagged))
+        self._flag_add(db, {id})
         self._alert("bad_chunk", id, offset=ev["offset"], lib_path=row.get("lib_path"))
         if not row.get("twin_nzb_path"):  # with a twin the promote tries it first and decides
             self._spawn_switch_or(id, "bad_chunk", None)
@@ -2515,11 +2571,12 @@ class Runner:
         except Exception as e:
             log.error("cannot read ops events: %s", type(e).__name__)
             return
+        new_flags = set()
         for e in evs:
             kind, id = e.get("kind"), str(e.get("id"))
             seq = int(e.get("seq") or 0)
             if kind == "weekly_flag" and seq > self.flag_seq:
-                self.flagged.add(id)
+                new_flags.add(id)
             elif kind in ALERT_EVENTS and seq > self.ops_seq:
                 self._once(kind, id, **(e.get("detail") or {}))
                 if kind == "promote_short_remote":
@@ -2528,8 +2585,10 @@ class Runner:
         self.ops_seq = max(self.ops_seq, top)
         self.flag_seq = max(self.flag_seq, top)
         self._kv_set(db, "ops_seq", self.ops_seq)
+        # the flags are stored before the cursor moves past their events: a crash between the two
+        # reads the events again, where the other order would lose the flags for good
+        self._flag_add(db, new_flags)
         self._kv_set(db, "weekly_flag_cursor", self.flag_seq)
-        self._kv_set(db, "flagged", sorted(self.flagged))
 
     def _find_disk(self, r):
         """Every disk path of a row's share path. With no TIERING_PATH_MAP the share path
@@ -2660,16 +2719,17 @@ class Runner:
         # a promote already under way is always resumed; a weekly-flagged row is promoted
         # whether or not the hot set wants it (the remote copy is the one at risk)
         queued = {r["id"] for _, r in pjobs}
+        with self.flag_mu:
+            flagged = set(self.flagged)
         extra = [r for r in rows if r["id"] not in queued and r["id"] not in self.demote_running
                  and (r["state"] == "promoting"
-                      or (r["state"] in ACTIVE_STATES and r["id"] in self.flagged))]
+                      or (r["state"] in ACTIVE_STATES and r["id"] in flagged))]
         pjobs = [(hotset.Action("promote", r.get("rating_key"),
-                                "flagged" if r["id"] in self.flagged else "resume", 1), r)
+                                "flagged" if r["id"] in flagged else "resume", 1), r)
                  for r in sorted(extra, key=lambda r: r["id"])] + pjobs
         keep = {r["id"] for r in rows if r["state"] in ACTIVE_STATES}
-        if self.flagged - keep:  # promoted, gone or no longer ours
-            self.flagged &= keep
-            self._kv_set(db, "flagged", sorted(self.flagged))
+        if flagged - keep:  # promoted, gone or no longer ours
+            self._flag_discard(db, flagged - keep)
         for id, t0 in list(self.promote_started.items()):
             if now - t0 > STUCK_AFTER:
                 self._once("promote_stuck", id, running_seconds=int(now - t0))
@@ -2922,7 +2982,7 @@ class Runner:
                 return
             log.info("promote start %s%s", id, " (wanted)" if wanted else "")
             kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._is_watched(id),
-                  "pause": lambda: self._yield_to_watched(id)}
+                  "pause": lambda: self._yield_to_watched(id), "stop": self.stop.is_set}
             res = self.deps.promote(db, cur, True, **{k: v for k, v in kw.items()
                                                       if _takes(self.deps.promote, k)})
             self._after(db, id, "promote", res)
@@ -2944,9 +3004,12 @@ class Runner:
             self.fails.pop(id, None)
             if what == "promote":
                 self._rebase_atime(db, id)  # promote read the whole file itself
-            if what == "promote" and id in self.flagged:  # its flag ends with its promote
-                self.flagged.discard(id)
-                self._kv_set(db, "flagged", sorted(self.flagged))
+            if what == "promote":  # its flag ends with its promote
+                self._flag_discard(db, {id})
+            return
+        if res.reason == STOPPED_REASON:  # the runner is shutting down: the row resumes next start
+            log.info("%s %s stopped for shutdown (state=%s, step=%s); it resumes on the next start",
+                     what, id, res.state, res.step)
             return
         log.warning("%s %s not done: %s (state=%s)", what, id, res.reason, res.state)
         self._backoff(id, what, res.reason)
@@ -2975,9 +3038,7 @@ class Runner:
                     rd.mark_lost(db, id, "a", why)
                 else:
                     self._once("lost_file", id, reason=why)
-                if id in self.flagged:
-                    self.flagged.discard(id)
-                    self._kv_set(db, "flagged", sorted(self.flagged))
+                self._flag_discard(db, {id})
 
     def _spawn_demote_worker(self):
         with self.mu:
@@ -3114,7 +3175,8 @@ class Runner:
                     return
                 with self.mu:  # L was replaced: qualify it afresh
                     self.damaged.pop(str(id), None)
-                self._kv_set(db, "local_damaged", self.damaged)
+                self._kv_update(db, "local_damaged",
+                                lambda cur: {k: v for k, v in (cur or {}).items() if k != str(id)}, {})
             g = self.deps.gate(disk)
             if g != "free":
                 log.info("demote %s skipped: glacier gate says %s", id, g)
@@ -3158,14 +3220,15 @@ class Runner:
                 if list(q.reasons) == ["no_exact_nzb"]:
                     with self.mu:
                         self.nzb_miss[str(id)] = now
-                    self._kv_set(db, "nzb_miss", self.nzb_miss)
+                    self._kv_update(db, "nzb_miss", lambda cur: {**(cur or {}), str(id): now}, {})
                 if "local_damaged" in q.reasons:
                     # L itself has a zeroed hole the upload does not: the library copy plays
                     # wrong there. One alert; the row waits until L changes (a re-download).
                     hs = bad.get("hash") or {}
+                    mark = [ls.st_size, ls.st_mtime_ns]
                     with self.mu:
-                        self.damaged[str(id)] = [ls.st_size, ls.st_mtime_ns]
-                    self._kv_set(db, "local_damaged", self.damaged)
+                        self.damaged[str(id)] = mark
+                    self._kv_update(db, "local_damaged", lambda cur: {**(cur or {}), str(id): mark}, {})
                     self._once("local_file_damaged", id, first_bad=hs.get("first_bad"),
                                usenet=hs.get("usenet"))
                 return
@@ -3194,14 +3257,18 @@ class Runner:
             if g != "free":
                 log.info("demote %s dropped after qualify: glacier gate says %s", id, g)
                 return
+        if self.stop.is_set():  # qualify took minutes: do not start the offload at shutdown
+            log.info("demote %s not started: the runner is stopping", id)
+            return
         log.info("demote start %s", id)
         with self.mu:
             self.demote_running.add(id)
         try:
+            dkw = {"stop": self.stop.is_set} if _takes(self.deps.demote, "stop") else {}
             if head_frac is not None and _takes(self.deps.demote, "head_frac"):
-                res = self.deps.demote(db, row, True, head_frac=head_frac)
+                res = self.deps.demote(db, row, True, head_frac=head_frac, **dkw)
             else:
-                res = self.deps.demote(db, row, True)
+                res = self.deps.demote(db, row, True, **dkw)
         except Exception as e:
             log.error("demote %s raised %s: %s", id, type(e).__name__, e)
             self._note_failure(self.clock(), f"demote {id[:8]} raised {type(e).__name__}: {e}")  # no more demotes tonight

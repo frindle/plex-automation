@@ -13,16 +13,22 @@ and works through that mount. So the mount comes up first and goes down last:
      the restart would fail for good. So before it starts tierfs and whenever it exits, the supervisor detaches any
      FUSE mount still at TIERFS_MOUNT; the detach reaches the host the same way the mount did.
   4. On SIGTERM or SIGINT (docker stop): stop the runner first (SIGTERM, SIGKILL after SUPERVISE_RUNNER_STOP_S,
-     default 600), then tierfs, which unmounts (SUPERVISE_TIERFS_STOP_S, default 20). The compose file's
-     stop_grace_period covers both, so `docker stop` can take about 11 minutes. (Unraid's array stop and shutdown
-     use their own Docker stop time-out, which can cut this short: see the README.)
-     What the runner does on SIGTERM is runner.py's part. Today it sets its stop event and joins its threads: it
-     starts no new file, but the file in hand runs to its end, because neither the promote chunk loop nor a
-     demote, the weekly check or a restore looks at the stop event. So a demote, a swap or a short promote
-     finishes within the 600 s, and a long promote is still killed mid-fetch. A kill costs time, not data: each
-     promote chunk is fdatasync'd before the fill file lists it, so the next start resumes the fill, and every
-     offload, promote and restore step resumes after a crash (ops.py's crash points, tested in test_ops*.py). A
-     stop check in those loops belongs to runner.py and ops.py; once it is there this default can come down.
+     default 75), then tierfs, which unmounts (SUPERVISE_TIERFS_STOP_S, default 20). The compose file's
+     stop_grace_period (105 s) covers both with a margin, so `docker stop` takes seconds in the usual case and
+     105 s at the most. The Docker stop time-out of the host must be at least that long (Unraid's array stop and
+     shutdown use their own, which can cut this short: see the README).
+     The runner stops on its own at a safe point: on SIGTERM it sets its stop event, and a promote stops at its
+     next chunk boundary (or inside the sha256 read) with the row still `promoting` and the fill file keeping
+     every chunk written, a demote stops before the hash read of step 3 and before the swap of step 4 but never
+     inside or after the swap (from there it runs to `offloaded`, a few seconds), a restore or a demote is not
+     started, and the pass loop ends. A chunk read already in flight is not waited for by the promote, but
+     Python waits for its thread at exit, so the worst case is the 60 s HTTP time-out of one read: 75 s covers
+     it. The tests in test_runner_stop.py send a real SIGTERM to a real runner process and show the promote
+     stopping within 30 s. A kill costs time, not data: each promote chunk is fdatasync'd before the fill file
+     lists it, so the next start resumes the fill, and every offload, promote and restore step resumes after a
+     crash (ops.py's crash points, tested in test_ops*.py). A restore copy in flight and the weekly check do not
+     look at the stop event (the weekly check's run_weekly takes no should_stop yet); they are cut at the 75 s
+     and resume on the next start.
      The wait never blocks the loop: tierfs is watched all the time. If it dies meanwhile, its dead mount is
      detached at once and the runner gets only SUPERVISE_RUNNER_DEAD_STOP_S (default 20) more. That is a
      deliberate trade: every offloaded library file dangles until Docker restarts the container with a new
@@ -96,7 +102,7 @@ class Settings:
         self.backoff_min = float(lo)
         self.backoff_max = max(self.backoff_min, float(hi or lo))
         self.reset_s = _num(env, "SUPERVISE_RESET_S", 600)
-        self.runner_stop_s = _num(env, "SUPERVISE_RUNNER_STOP_S", 600)
+        self.runner_stop_s = _num(env, "SUPERVISE_RUNNER_STOP_S", 75)
         self.tierfs_stop_s = _num(env, "SUPERVISE_TIERFS_STOP_S", 20)
         self.runner_dead_stop_s = _num(env, "SUPERVISE_RUNNER_DEAD_STOP_S", 20)
         self.pause_file = env.get("SUPERVISE_PAUSE_FILE") or "/state/runner.paused"

@@ -106,6 +106,14 @@ _sleep = time.sleep  # tests patch these two
 _mono = time.monotonic
 
 
+STOPPED = "stopped: the runner is shutting down"  # a Result reason; the runner matches it
+
+
+class Stopped(Exception):
+    """The caller's stop() turned true at a safe boundary (never inside a swap). Not a failure:
+    the row keeps its state and step, and the next call resumes."""
+
+
 class ChunkMismatch(OpsError):
     def __init__(self, offset):
         super().__init__(f"chunk at offset {offset} does not match the chunk list")
@@ -375,10 +383,12 @@ def _scan(path, size, head_len, tail_len) -> dict:
             "size": s0.st_size, "mtime_ns": s0.st_mtime_ns}
 
 
-def _sha256_file(path) -> str:
+def _sha256_file(path, stop=None) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
+            if stop is not None and stop():
+                raise Stopped()
             b = f.read(CHUNK)
             if not b:
                 break
@@ -710,9 +720,13 @@ def offload(
     head_frac: float = 0.20,
     after_step: Callable[[int], None] | None = None,
     path_map=None,
+    stop: Callable[[], bool] | None = None,
     _demote: bool = False,
 ) -> Result:
     """Offload one file. Dry run unless apply=True. Re-run to resume.
+    `stop()` is asked before the hash read of step 3 and before the swap of step 4 (never inside
+    or after the swap): when true the call returns STOPPED with the row where it is (L is still the
+    original file, the next call resumes). From the swap on the offload runs to its end.
     row["lib_path"] is the share path; it is resolved to the disk path here (path_map or
     TIERING_PATH_MAP) and the database keeps the share path. stub_root defaults to the
     TIERFS_STUB_ROOTS entry on the same disk as L."""
@@ -725,7 +739,7 @@ def offload(
         try:
             return _offload(db, row, stub_root, manifest_dir, _norm_mount(tierfs_mount), apply,
                             open_check, open_timeout, open_poll, mount_wait, head_frac,
-                            after_step, _demote, path_map)
+                            after_step, _demote, path_map, stop)
         except _StateMoved as e:
             return _moved(db, id, str(e))
 
@@ -844,7 +858,7 @@ def _abort_offload(db, id, reason, lib, stub, manifest_dir, step, to_whole=False
 
 def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
              open_timeout, open_poll, mount_wait, head_frac, after_step, _demote,
-             path_map=None) -> Result:
+             path_map=None, stop=None) -> Result:
     id = row["id"]
     dbrow = st.get(db, id) or {}
     cur = {**row, **{k: v for k, v in dbrow.items() if v is not None}}
@@ -967,6 +981,8 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
 
     # ---- step 3: chunk list, then manifest (the stub is still whole)
     if step < 3:
+        if apply and stop is not None and stop():  # a whole-file read ahead: not at shutdown
+            return Result(False, state, step, STOPPED)
         # Always re-read the still-whole stub: SHA-256 and the chunk list come from
         # the same read, and a stored hash is never trusted in its place.
         try:
@@ -994,6 +1010,8 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
 
     # ---- step 4: symlink at L.tierfs-tmp, exchange it with L, check what came out
     if step < 4:
+        if apply and stop is not None and stop():  # the one place to stop: L is still the original
+            return Result(False, state, step, STOPPED)
         res = _offload_swap(db, cur, lib, stub, tmp, target, manifest_dir, mount_wait, step)
         if res is not None:
             return res
@@ -1203,6 +1221,7 @@ def promote(
     want: Callable[[], int | None] | None = None,
     urgent: Callable[[], bool] | None = None,
     pause: Callable[[], None] | None = None,
+    stop: Callable[[], bool] | None = None,
 ) -> Result:
     """Fill the stub's middle from the remote (every chunk checked against the
     chunk list), verify sha256, swap it over L. On a mismatch nothing is
@@ -1215,13 +1234,17 @@ def promote(
     file) TIERING_PROMOTE_STREAM_FETCHES chunks are fetched at once, so the fill
     lines can land out of order; otherwise one at a time, and `pause()` is
     called before each chunk (it blocks while a watched file is being fetched).
-    `chunk` is kept for callers; one read is always one list chunk."""
+    `chunk` is kept for callers; one read is always one list chunk.
+
+    `stop()` is asked before each chunk and while the whole-file sha256 is read: when true the
+    call returns STOPPED. The row stays `promoting` with every chunk written so far listed in
+    its fill file, so the next call carries on from there. It is never asked inside the swap."""
     with _id_lock(db, id) as held:
         if not held:
             return Result(False, None, 0, _BUSY)
         try:
             return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
-                            urgent, pause)
+                            urgent, pause, stop)
         except _StateMoved as e:  # someone else failed the row mid-promote: leave their mark
             cur = st.get(db, id) or {}
             return Result(False, cur.get("state"), int(cur.get("step") or 0), str(e))
@@ -1329,7 +1352,7 @@ def _env_s(name: str, default: float) -> float:
 
 
 def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=None, want=None,
-             urgent=None, pause=None) -> Result:
+             urgent=None, pause=None, stop=None) -> Result:
     row = st.get(db, id)
     if row is None:
         return Result(False, None, 0, "unknown id")
@@ -1473,7 +1496,9 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                                   "not enough free space beside the stub to fill the middle", step)
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
-                         urgent, pause)
+                         urgent, pause, stop)
+        except Stopped:
+            return Result(False, "promoting", step, STOPPED)
         except ChunkMismatch as e:
             _fail(db, id, f"chunk mismatch from the remote at offset {e.offset}; nothing swapped",
                   offset=e.offset)
@@ -1509,7 +1534,10 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
 
     # ---- step 2: whole-file sha256
     if step < 2:
-        got = _sha256_file(stub)
+        try:
+            got = _sha256_file(stub, stop)
+        except Stopped:
+            return Result(False, "promoting", step, STOPPED)
         if got != row["sha256"]:
             # The listed chunks cannot be trusted: a retry must refetch them, and
             # players waiting on this file must be told at once.
@@ -1907,7 +1935,7 @@ def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
 
 
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
-                 urgent=None, pause=None):
+                 urgent=None, pause=None, stop=None):
     start, end = row["head_len"], row["size"] - row["tail_len"]
     n_chunks = len(digests)
     done = _read_fill(fpath, start, chunk_size, n_chunks)
@@ -1936,6 +1964,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         hedged: set = set()  # chunks also asked of the twin
         cursor, last_want, first = 0, None, True
         while len(done) < n_chunks:
+            if stop is not None and stop():  # a chunk boundary: everything fetched is written and listed
+                raise Stopped()
             w = want() if want else None
             if w is not None and w != last_want:
                 last_want = w
@@ -1948,6 +1978,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             hot = bool(urgent and urgent())
             if not hot and not busy and pause is not None:
                 pause()  # a promote nobody watches waits while a watched one runs
+                if stop is not None and stop():
+                    raise Stopped()
                 hot = bool(urgent and urgent())
             width = wide if hot else 1
             taken = set(busy.values())
