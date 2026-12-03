@@ -1401,6 +1401,11 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             # on; the swap waits for L (see _promote_swap) and the filled stub stays served
             pass
         elif not ours_symlink():
+            if apply and state == "promoting" and _other_id_link(db, lib, id):
+                # an arr rename shuffle put another offloaded title's link at L: not a
+                # replacement by new media, so nothing is failed or orphaned; the promote waits
+                return _stall(db, id, "promote_swap_wait",
+                              "L is another offloaded id's link; promote waits", "promoting", step)
             if apply and state == "promoting" and os.path.lexists(lib):
                 # the arr put another file at L while the promote was under way (an upgrade or
                 # a re-import): no retry can change that; the orphan cleanup frees the stub
@@ -1445,7 +1450,11 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     if state != "promoting":
         # fill (1) and hash (2) are done for a whole stub: go on at the mtime
         step = 2 if stub_whole else 0
-        st.set_state(db, id, "promoting", step=step)
+        if not st.update_if(db, id, state, state="promoting", step=step):
+            # another writer (auto restore, the runner) moved the row since it was read: its mark stands
+            cur = st.get(db, id) or {}
+            return Result(False, cur.get("state"), int(cur.get("step") or 0),
+                          f"row left state {state} before the promote started")
         st.log_event(db, id, "promote_start", {"from": state, **({"stub_whole": True}
                                                                   if stub_whole else {})})
         state = "promoting"
@@ -1534,7 +1543,12 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                 _mark_failed(fpath, head_len)
             return res
         _fsync_dir(os.path.dirname(lib) or ".")
-        _record(db, id, 4, "promoting", after_step)
+        try:
+            _record(db, id, 4, "promoting", after_step)
+        except _StateMoved:
+            # L is already the verified whole file: another writer's mark (an auto restore, the
+            # runner) must not strand a failed row with a whole local file that no tool accepts
+            st.log_event(db, id, "promote_swap_state_moved", {})
         step = 4
 
     # ---- step 5: drop the stub's extra link, the manifest, the chunk list and the fill file
@@ -1596,8 +1610,8 @@ def _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step):
         return _stall(db, id, "promote_write_error", f"cannot rebuild the stub, promote waits: {e}",
                       "promoting", step)
     if kind == "down":
-        return _stall(db, id, "promote_repair_wait",
-                      f"stub {bad} is damaged and the remote is down; promote waits", "promoting", step)
+        return _stall_players(db, id, fpath, int(man.get("head_len") or 1), "promote_repair_wait",
+                              f"stub {bad} is damaged and the remote is down; promote waits", step)
     if kind != "ok":
         # The damage is local; the remote may merely have answered wrongly (a size mismatch, a
         # moved mapping). That never says the release is lost, so it is not REASON_UNREADABLE
@@ -1608,7 +1622,12 @@ def _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step):
         run, _ = _strikes(db, id, "promote_stub_unrepairable", skip=("promote_stub_damaged",))
         if run < READ_ERROR_LIMIT:
             log.warning("%s: %s", id, reason)
+            hl = int(man.get("head_len") or 1)
+            _mark_failed(fpath, hl)  # no event: the strike count reads the events in a row
+            _sleep(FAILED_HOLD_S)
+            _drop_failed_lines(fpath)
             return Result(False, "promoting", step, reason[:500])
+        _mark_failed(fpath, int(man.get("head_len") or 1))
         _fail(db, id, reason[:500])
         return Result(False, "failed", step, REASON_STUB_DAMAGED)
     st.log_event(db, id, "promote_stub_rebuilt", {"part": bad})
@@ -1652,6 +1671,19 @@ def _drop_restore_leftovers(db, id, lib) -> None:
         log.warning("%s: could not remove the restore leftovers: %s", id, type(e).__name__)
 
 
+def _other_id_link(db, lib, id) -> bool:
+    """L is the tierfs symlink of another row (an arr rename shuffle between two offloaded
+    titles), not a file the arr imported: the stub of that row's link is not ours to orphan."""
+    try:
+        if not os.path.islink(lib):
+            return False
+        base = os.path.basename(os.readlink(lib))
+    except OSError:
+        return False
+    other = os.path.splitext(base)[0]
+    return other != id and st.get(db, other) is not None
+
+
 def _promote_swap(db, row, lib, stub, tmp, ours_symlink):
     """None when L is the stub's inode and tmp is settled, else a Result."""
     id = row["id"]
@@ -1660,8 +1692,17 @@ def _promote_swap(db, row, lib, stub, tmp, ours_symlink):
             if not os.path.lexists(lib):
                 # L was renamed or removed while the stub filled: the stub is whole and
                 # verified, so nothing is failed; the promote waits (the row stays servable)
+                # The row goes back to offloaded with the fill kept: the runner follows an
+                # arr rename (or calls the delete gone) for offloaded rows only, and the next
+                # promote of a relocated L finds the middle already filled.
+                if not st.update_if(db, id, "promoting", state="offloaded", step=7):
+                    raise _StateMoved("row left state promoting before the swap wait")
+                st.log_event(db, id, "promote_swap_wait", {"reason": "L is missing at swap time"})
+                log.warning("%s: L is missing at swap time; the filled stub waits as offloaded", id)
+                return Result(False, "offloaded", 7, "L is missing at swap time; promote waits")
+            if _other_id_link(db, lib, id):
                 return _stall(db, id, "promote_swap_wait",
-                              "L is missing at swap time; promote waits", "promoting", 3)
+                              "L is another offloaded id's link; promote waits", "promoting", 3)
             st.log_event(db, id, "takeover_orphan",
                          {"stub": stub, "lib": lib, "reason": "L replaced before the swap"})
             _fail(db, id, "L replaced", orphan_stub=stub)  # the note the orphan cleanup matches
@@ -1751,6 +1792,8 @@ def _mark_failed(path, offset) -> None:
         torn = size > 0 and os.pread(fd, 1, size - 1) != b"\n"
         os.write(fd, (b"\n" if torn else b"") + f"failed {offset}\n".encode())  # close a torn last line
         os.fsync(fd)
+    except OSError:  # the manifest disk is full or failing: the caller still returns its Result
+        log.exception("could not write the failed line to %s", path)
     finally:
         os.close(fd)
 
@@ -2157,7 +2200,7 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
             # put the tierfs symlink back (os.symlink never replaces anything) so the restore
             # below runs as for any offloaded row
             try:
-                os.symlink(os.path.join(str(mount), f"{id}{ext}"), lib)
+                os.symlink(os.path.join(_norm_mount(mount), f"{id}{ext}"), lib)
                 _fsync_dir(os.path.dirname(lib) or ".")
             except OSError as e:
                 return Result(False, state, step, f"cannot put the tierfs symlink back: {e}")
@@ -2249,7 +2292,12 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
             _point("restore.swapped")
             mark(RESTORE_SWAPPED)
             step = RESTORE_SWAPPED
-    except (_RestoreStop, OSError, OpsError) as e:
+    except BaseException as e:
+        if not isinstance(e, (_RestoreStop, OSError, OpsError)):
+            # anything else (a reader bug, an interrupt): the made link must not outlive it
+            if made_link and step < RESTORE_SWAPPED:
+                _drop_made_link(lib, id, ext)
+            raise
         if made_link and step < RESTORE_SWAPPED:
             _drop_made_link(lib, id, ext)  # the restore did not happen: L is missing as before
         if not isinstance(e, _RestoreStop):

@@ -151,9 +151,10 @@ def test_l_renamed_during_the_fill_does_not_fail_a_filled_stub(env):
         if step == 3:
             os.rename(env.lib, moved)
     r = env.promote(after_step=hook)
-    assert not r.ok and r.state == "promoting"
-    assert row(env)["state"] == "promoting"
+    assert not r.ok and r.state == "offloaded"
+    assert row(env)["state"] == "offloaded"  # where the runner follows a rename or finds a delete
     assert not any(ln.startswith("failed ") for ln in fill_lines(env))
+    assert fill_lines(env)  # the fill is kept
 
 
 # ---- a lost row can be restored although the arr's delete removed L
@@ -214,8 +215,8 @@ def test_l_renamed_before_the_promote_still_fills_the_stub(env):
     st.set_state(env.db, ID, "promoting", step=0)
     os.rename(env.lib, env.lib + ".renamed")
     r = env.promote(after_step=env.hook(expect_L=False))
-    assert not r.ok and r.state == "promoting"  # waits for L, never failed
-    assert row(env)["step"] >= 2  # filled and verified
+    assert not r.ok and r.state == "offloaded"  # waits for L, never failed
+    assert fill_lines(env)  # filled
     assert not any(ln.startswith("failed ") for ln in fill_lines(env))
 
 
@@ -251,4 +252,152 @@ def test_a_failed_line_left_by_a_cut_short_promote_is_dropped_on_resume(env):
         env.promote(after_step=env.hook(1))
     st.set_state(env.db, ID, "promoting", step=0)
     ops._mark_failed(ops.fill_path(os.path.dirname(env.manifest), ID), 0)  # restart during the hold
-    assert env.promote().ok
+    seen = []
+
+    class Watching(FakeReader):
+        def read_range(self, remote_path, offset, length):
+            seen.append(any(ln.startswith("failed ") for ln in fill_lines(env)))
+            return super().read_range(remote_path, offset, length)
+    assert env.promote(Watching(env.data)).ok
+    assert seen and not any(seen)  # tierfs would send no want while a failed line stood
+
+
+# ---- an arr rename or delete of L while a row promotes
+
+def _rename_at_swap(env, name="Renamed (2020).mkv"):
+    moved = os.path.join(os.path.dirname(env.lib), name)
+
+    def hook(step):
+        env.fake_tierfs()
+        if step == 3 and os.path.lexists(env.lib):
+            os.rename(env.lib, moved)
+    return moved, hook
+
+
+def test_rename_at_the_swap_returns_the_row_to_offloaded_and_completes_at_the_new_path(env):
+    moved, hook = _rename_at_swap(env)
+    r = env.promote(after_step=hook)
+    assert not r.ok and r.state == "offloaded"
+    assert row(env)["state"] == "offloaded"
+    # the runner's _l_moved follows the rename for an offloaded row
+    assert st.update_if(env.db, ID, "offloaded", lib_path=moved)
+    r = env.promote(after_step=env.hook(expect_L=False))
+    assert r.ok and row(env)["state"] == "whole"
+    with open(moved, "rb") as f:
+        assert f.read() == env.data
+
+
+def test_delete_at_the_swap_leaves_an_offloaded_row_for_the_gone_flow(env):
+    def hook(step):
+        env.fake_tierfs()
+        if step == 3 and os.path.lexists(env.lib):
+            os.unlink(env.lib)
+    r = env.promote(after_step=hook)
+    assert not r.ok and r.state == "offloaded"
+    assert row(env)["state"] == "offloaded"  # _reconcile and _l_gone act on offloaded rows only
+    assert os.path.isfile(env.stub)  # nothing freed
+
+
+def test_another_ids_link_at_l_waits_instead_of_orphaning(env):
+    st.upsert(env.db, {"id": "other-id", "lib_path": "/x/other.mkv", "remote_path": "/r/o.mkv",
+                       "nzb_path": "/n/o.nzb", "rating_key": "2", "kind": "movie", "sha256": "0" * 64})
+
+    def hook(step):
+        env.fake_tierfs()
+        if step == 3:
+            os.unlink(env.lib)
+            os.symlink(os.path.join(os.path.dirname(env.entry), "other-id.mkv"), env.lib)
+    r = env.promote(after_step=hook)
+    assert not r.ok and r.state == "promoting"
+    assert row(env)["state"] == "promoting" and row(env)["restore_note"] not in ORPHAN_NOTES
+
+
+# ---- a local write error mid-fill tells the players and stays resumable
+
+@pytest.mark.parametrize("err,kind", [(28, "promote_disk_full"), (5, "promote_write_error")])
+def test_a_local_write_error_mid_fill_writes_a_failed_line_then_drops_it(env, monkeypatch, err, kind):
+    seen = []
+    monkeypatch.setattr(ops, "_sleep", lambda s: seen.append(fill_lines(env)))
+
+    def boom(*a, **k):
+        raise OSError(err, os.strerror(err))
+    monkeypatch.setattr(ops.os, "pwrite", boom)
+    r = env.promote(FakeReader(env.data))
+    monkeypatch.undo()
+    assert not r.ok and r.state == "promoting"
+    assert seen and seen[0] and seen[0][-1].startswith("failed "), seen
+    assert not any(ln.startswith("failed ") for ln in fill_lines(env))
+    assert row(env)["state"] == "promoting"
+    assert kind in [e["kind"] for e in st.events(env.db, ID)]
+
+
+def test_a_failing_failed_line_write_does_not_raise(env, monkeypatch, tmp_path):
+    real = os.write
+
+    def boom(fd, data):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(ops.os, "write", boom)
+    ops._mark_failed(str(tmp_path / "x.fill"), 0)  # logged, not raised
+    monkeypatch.setattr(ops.os, "write", real)
+
+
+# ---- the promote's state writes never override another writer
+
+def test_a_failed_mark_written_before_the_first_promote_write_is_kept(env, monkeypatch):
+    real = ops.exchange_available
+
+    def late():
+        st.set_state(env.db, ID, "failed", restore_note="bad chunk")
+        return real()
+    monkeypatch.setattr(ops, "exchange_available", late)
+    r = env.promote()
+    assert not r.ok
+    assert row(env)["state"] == "failed" and row(env)["restore_note"] == "bad chunk"
+
+
+def test_a_failed_mark_between_the_exchange_and_the_record_does_not_strand_a_whole_l(env, monkeypatch):
+    real = ops._try_exchange
+
+    def exch(a, b):
+        real(a, b)
+        st.set_state(env.db, ID, "failed", restore_note="auto restore")
+    monkeypatch.setattr(ops, "_try_exchange", exch)
+    r = env.promote()
+    assert r.ok and row(env)["state"] == "whole"
+    with open(env.lib, "rb") as f:
+        assert f.read() == env.data
+
+
+# ---- stub damage tells the players too
+
+def test_a_damaged_stub_with_the_remote_down_writes_a_failed_line(env, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ops, "_sleep", lambda s: seen.append(fill_lines(env)))
+    damage_head(env)
+    r = env.promote(FakeReader(env.data, fail_times=10**6))
+    assert not r.ok and r.state == "promoting"
+    assert seen and seen[0] and seen[0][-1].startswith("failed "), seen
+    assert not any(ln.startswith("failed ") for ln in fill_lines(env))
+
+
+def test_the_final_stub_damaged_fail_writes_a_failed_line(env, monkeypatch):
+    monkeypatch.setenv("TIERING_RESTUB_RETRY_S", "0")
+    damage_head(env)
+    for _ in range(ops.READ_ERROR_LIMIT):
+        r = env.promote(WrongSize(env.data))
+    assert r.state == "failed"
+    assert any(ln.startswith("failed ") for ln in fill_lines(env))
+
+
+# ---- a lost-row relink never outlives an unexpected error
+
+def test_an_unexpected_error_in_a_lost_restore_drops_the_made_link(env, tmp_path):
+    lose(env, tmp_path)
+
+    class Odd(Remote):
+        def size(self, remote):
+            raise ValueError("reader bug")
+    with pytest.raises(ValueError):
+        ops.restore_from_path(env.db, ID, Importer(), Odd(env.data), apply=True,
+                              keep_name=False, tierfs_mount=str(tmp_path / "mount"))
+    assert not os.path.lexists(env.lib)
