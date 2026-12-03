@@ -39,7 +39,7 @@ def fake_post(self, url, json=None, timeout=None, **kw):
     if method == 'core.get_torrent_status':
         return Resp({'result': {'save_path': '/data/Downloads/Complete', 'seeding_time': 0, 'progress': 0,
                                 'total_uploaded': 0, 'is_finished': False,
-                                'time_since_upload': -1}})
+                                'time_since_upload': -1, 'label': 'radarr'}})
     return Resp({'result': None})
 
 
