@@ -98,7 +98,8 @@ def test_one_missing_segment_on_primary(world):
     r = world.run()
     # 1 of 40 articles is over the 1% line: struck before AltMount is asked
     assert not r.ok and r.reasons == ["no_exact_nzb"]
-    assert r.steps["nzb"]["rejected"] == [{"why": "missing_articles"}]
+    assert r.steps["nzb"]["rejected"] == [{"why": "missing_segments_primary"}]
+    assert r.steps["nzb"]["struck_why"] == ["missing_segments_primary"]
     assert world.am.uploads == []
 
 
@@ -141,8 +142,10 @@ def test_no_exact_nzb_stops_before_import(world):
 def test_import_failure(world):
     world.am.fail, world.am.fail_message = True, "no media files found"
     r = world.run()
-    assert not r.ok and r.reasons == ["no_importable_nzb"]
-    assert world.dav.range_requests == 0
+    # AltMount's word alone strikes nothing: the runner's two-night rule decides
+    assert not r.ok and r.reasons == ["altmount_suspect"]
+    assert r.steps["import"]["import_fail"] == "no_media" and "struck" not in r.steps["import"]
+    assert world.dav.range_requests == 0 and len(world.am.uploads) == 1
 
 
 def test_existing_archived_nzb_is_reused(world, tmp_path):

@@ -57,7 +57,7 @@ def test_altmount_saying_failed_is_still_import_failed(tmp_path):
         r = w.run()
     finally:
         w.close()
-    assert r.reasons == ["no_importable_nzb"]
+    assert r.reasons == ["altmount_suspect"]  # AltMount answered: not import_unsure
     assert r.steps["import"]["error"] == "ImportFailed"
 
 

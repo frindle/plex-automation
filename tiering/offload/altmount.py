@@ -65,25 +65,27 @@ class ImportTimeout(AltMountError):
     pass
 
 
-# What AltMount's failed history slot says (``fail_message``), as one word. Table-driven and
-# conservative: only AltMount's own error text counts (the release, file and path names in the
-# message are removed first, so a title with "connection" or "password" in it steers nothing),
-# every fragment must match as whole words, the first row with a match wins, no match is
-# "other". Wording that is AltMount's own trouble (a provider, a connection, a timeout) is not
-# the release's fault.
-FAIL_REASONS = ("rar_unreadable", "passworded", "missing_articles", "no_media", "other")
+# What AltMount's failed history slot says (``fail_message``), as one word. Every file and
+# release name is taken out of the message first (``_own_text``), so a title with
+# "connection", "eof" or "password" in it steers nothing. Then archive and content wording is
+# matched (the first row of _FAIL_TABLE with a match wins), and only after that AltMount's own
+# trouble, and that only in transport phrasing (a connection refused or reset, a dial, an i/o
+# timeout, an EOF on a connection): a lone "eof" or "timeout" is not transport. No match is
+# "other". Whatever the word, it is AltMount's account and not proof the release is bad: the
+# caller decides what it is worth.
+FAIL_REASONS = ("passworded", "rar_unreadable", "missing_articles", "no_media", "other")
 
 
 def _words(*frags):
     return tuple(re.compile(r"\b" + f + r"\b") for f in frags)
 
 
-_OWN_TROUBLE = _words(r"providers?", r"connections?", r"timeout", r"timed out", r"deadline exceeded",
-                      r"no such host", r"dial tcp", r"temporarily unavailable", r"unreachable",
-                      r"eof", r"shutting down", r"context canceled") + (re.compile(r"\bconnect:"),)
 _FAIL_TABLE = (
-    ("passworded", _words(r"password(?:ed|s)?", r"encrypted")),
-    ("rar_unreadable", _words(r"rardecode", r"bad volume", r"iterate rar", r"rar archive", r"unrar")),
+    ("passworded", _words(r"password(?:ed|s)?", r"encrypted", r"encryption")),
+    ("rar_unreadable", _words(r"rardecode", r"bad volume", r"iterate rar", r"rar archive", r"unrar",
+                              r"7z(?:ip)? archive", r"sevenzip",
+                              r"(?:corrupt(?:ed)?|damaged|invalid|bad|broken) (?:archive|rar|volume|header)s?",
+                              r"archive (?:is )?(?:corrupt(?:ed)?|damaged|invalid|broken|truncated)")),
     ("missing_articles", _words(r"missing (?:segments?|articles?)", r"article not found",
                                 r"segments missing", r"430 no such", r"incomplete",
                                 r"not enough segments", r"fast-fail segment check",
@@ -91,29 +93,62 @@ _FAIL_TABLE = (
                                 r"no regular files were successfully processed")),
     ("no_media", _words(r"no media", r"no video", r"no valid files", r"no files", r"no playable")),
 )
-_QUOTED = re.compile(r'"[^"]*"|`[^`]*`')
+_TRANSPORT = _words(
+    r"connection (?:refused|reset|timed out|timeout|closed|lost|aborted|failed)", r"broken pipe",
+    r"dial(?:ing)? (?:tcp|udp|error|failed)", r"(?:read|write) (?:tcp|udp)", r"i/o timeout",
+    r"tls handshake", r"deadline exceeded", r"context canceled",
+    r"(?:connection|request|operation|read|write|dial|network|server|provider|nntp) (?:timed out|timeout)",
+    r"no such host", r"(?:network|host) is (?:unreachable|down)",
+    r"(?:server|provider|host)s? (?:is |are )?(?:unreachable|unavailable|down|offline|exhausted)",
+    r"temporarily unavailable", r"service unavailable", r"too many connections",
+    r"no (?:free |available |idle )?connections? (?:available|left)", r"connection pool",
+    r"no (?:usable |healthy |available |working |active )?providers?",
+    r"shutting down", r"auth(?:entication)? (?:failed|required|rejected|error)",
+) + (re.compile(r"\bdial(?:ing)?:"),
+     re.compile(r"^(?=.*\bconn(?:ection)?s?\b)(?=.*\beof\b)", re.S))  # an EOF only on a connection
+_QUOTED = re.compile(r'"[^"]*"|`[^`]*`|(?<!\w)\'[^\'\s][^\']*\'(?!\w)')
 _PATHY = re.compile(r"(?<!\w)(?:[A-Za-z]:)?[\\/][^\s\"]*|\b[\w.\-]+(?:/[\w.\-]+){2,}")
+# a file name: anything ending in an extension (.mkv, .part01.rar, .r00, .001)
+_FILEY = re.compile(r"[^\s\"'`:;,]*\.(?:part\d+\.rar|r\d{2,3}|\d{3}|[a-z][a-z0-9]{1,4})\b", re.I)
+# a release name: three or more dotted parts (Some.Movie.2020.1080p-GRP)
+_DOTTED = re.compile(r"[\w\-\[\]()+&']+(?:\.[\w\-\[\]()+&']+){2,}")
+_SUBJECT = re.compile(rb'subject="([^"]*)"')
+
+
+def nzb_file_names(nzb_bytes: bytes, limit: int = 500) -> list[str]:
+    """The quoted file names in an NZB's subjects ("Some.Release.part01.rar"), at most
+    ``limit``: names to take out of AltMount's message about it."""
+    out = []
+    for m in _SUBJECT.finditer(nzb_bytes or b""):
+        subj = m.group(1).decode("utf-8", "replace").replace("&quot;", '"').replace("&amp;", "&")
+        q = re.search(r'"([^"]+)"', subj)
+        if q and len(q.group(1)) >= 5:
+            out.append(q.group(1))
+            if len(out) >= limit:
+                break
+    return out
 
 
 def _own_text(message, names=()) -> str:
-    """AltMount's own wording: the given names, anything quoted and anything path-like removed."""
+    """AltMount's own wording: the given names (longest first), anything quoted, anything
+    path-like and anything named like a file or a release removed."""
     m = str(message or "")
-    for nm in names:
-        if nm and len(str(nm)) >= 3:
-            m = re.sub(re.escape(str(nm)), " ", m, flags=re.I)
-    return _PATHY.sub(" ", _QUOTED.sub(" ", m)).lower()
+    for nm in sorted({str(n) for n in names if n and len(str(n)) >= 3}, key=len, reverse=True):
+        m = re.sub(re.escape(nm), " ", m, flags=re.I)
+    m = _PATHY.sub(" ", _QUOTED.sub(" ", m))
+    return _DOTTED.sub(" ", _FILEY.sub(" ", m)).lower()
 
 
 def classify_fail(message, names=()) -> str | None:
     """One word from FAIL_REASONS for a failed slot's message, or None when the message is
-    AltMount's own trouble (not the release's fault). ``names`` are the release and file names
-    to ignore in the message."""
+    AltMount's own transport trouble (not the release's doing). ``names`` are the release and
+    file names to ignore in the message."""
     m = _own_text(message, names)
-    if any(r.search(m) for r in _OWN_TROUBLE):
-        return None
     for word, frags in _FAIL_TABLE:
         if any(r.search(m) for r in frags):
             return word
+    if any(r.search(m) for r in _TRANSPORT):
+        return None
     return "other"
 
 
@@ -430,7 +465,8 @@ class ImportClient:
                     return path
                 if st == "failed":
                     word = classify_fail(slot.get("fail_message"),
-                                         (release_name, os.path.splitext(release_name)[0]))
+                                         (release_name, os.path.splitext(release_name)[0],
+                                          *nzb_file_names(nzb_bytes)))
                     if word is None:
                         raise AltMountError("altmount trouble while importing")
                     raise ImportFailed("altmount import failed", word)

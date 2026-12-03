@@ -262,14 +262,16 @@ def test_altmount_trouble_strikes_nothing(tmp_path):
         w.close()
 
 
-def test_exact_listing_import_failure_is_struck_and_not_grabbed_again(tmp_path):
+def test_exact_listing_import_failure_is_not_struck(tmp_path):
+    """AltMount-only evidence is not proof the release is bad: an exact listing whose import
+    fails is grabbed again (the runner's two-night rule strikes it, not qualify)."""
     w = World(tmp_path)
     try:
         w.am.fail, w.am.fail_message = True, "archive is password protected"
         r = run_keeping_strikes(w, tmp_path)
-        assert r.reasons == ["no_importable_nzb"] and r.steps["import"]["struck"] is True
+        assert r.reasons == ["altmount_suspect"] and "struck" not in r.steps["import"]
         run_keeping_strikes(w, tmp_path)
-        assert w.nz.gets == ["exact"]
+        assert w.nz.gets == ["exact", "exact"]
     finally:
         w.close()
 
