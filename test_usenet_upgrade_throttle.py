@@ -102,7 +102,7 @@ def state(w):
 
 
 def grab(size_gb=40, dl='SABnzbd_nzo_ab12cd'):
-    return {'downloadId': dl, 'movie': {'id': 1, 'folderPath': '/data/media/m/x'}, 'episodes': [{'id': 5}],
+    return {'downloadId': dl, 'movie': {'id': 1, 'folderPath': '/data/media/m/x'}, 'episodes': [{'id': 5, 'seasonNumber': 1, 'episodeNumber': 1}],
             'series': {'path': '/data/media/tv/x'},
             'release': {'releaseTitle': TITLE, 'size': int(size_gb * GB)}}
 
