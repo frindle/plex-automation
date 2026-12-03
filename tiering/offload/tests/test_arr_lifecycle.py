@@ -738,7 +738,7 @@ def test_a_hung_arr_queue_costs_one_timeout_for_all_candidates(w, monkeypatch):
 
 
 def test_a_gone_row_kept_by_the_arr_is_asked_once_an_hour_not_every_pass(w):
-    p = make_gone(w, "a1", "Film.mkv")
+    make_gone(w, "a1", "Film.mkv")
     w.arrs.loc = loc(str(w.tmp / "lib" / "Film.other.mkv"))  # the title lives elsewhere: kept
     w.arrs.asked.clear()
     for _ in range(5):
