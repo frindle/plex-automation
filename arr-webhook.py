@@ -6455,7 +6455,7 @@ def monthly_upgrade_cycle(service, wait_before_search=1800, wait_before_relabel=
     purge_stalled_upgrade_torrents(label)
     log.info(f'{service}: waiting {wait_before_search}s before bulk search...')
     time.sleep(wait_before_search)
-    usenet_before = usenet_counted_total()
+    started = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
     if limit is None:
         bulk_search()
     else:
@@ -6468,7 +6468,7 @@ def monthly_upgrade_cycle(service, wait_before_search=1800, wait_before_relabel=
     record_upgrades_found(state, count)
     # Usenet upgrades were counted against the quota at grab time (handle_usenet_grab); they are only added to the
     # summary, never to the quota a second time.
-    usenet_n = max(0, usenet_counted_total() - usenet_before)
+    usenet_n = usenet_counted_since(started)
     log.info(f'{service}: monthly cycle complete ({count + usenet_n} upgrade(s) confirmed queued against the weekly quota)')
 
 
@@ -6607,10 +6607,11 @@ def _usenet_throttle_sab():
     return _watch_sab()
 
 
-def usenet_counted_total():
-    """How many Usenet upgrades were ever counted against the quota (only ever grows; the cycle summary reads it)."""
+def usenet_counted_since(stamp):
+    """How many Usenet upgrades were counted against the quota at or after `stamp` (naive-UTC ISO), for the cycle summary."""
     with _usenet_state_lock:
-        return int(_load_upgrade_state().get('usenet_total') or 0)
+        counted = _load_upgrade_state().get('usenet_counted') or {}
+        return sum(1 for t in counted.values() if str(t) >= stamp)
 
 
 def usenet_lane_count():
@@ -6651,7 +6652,6 @@ def _usenet_track(download_id, now=None):
         quota = weekly_quota_state(state, now)
         state['quota'] = {'count': quota.get('count', 0) + 1, 'week_start': quota['week_start']}
         state['usenet_counted'] = counted
-        state['usenet_total'] = int(state.get('usenet_total') or 0) + 1
         lane = dict(state.get('usenet_lane') or {})
         lane[download_id] = now.isoformat()
         state['usenet_lane'] = lane
