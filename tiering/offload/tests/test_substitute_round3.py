@@ -200,8 +200,9 @@ def test_a_hold_stays_while_the_substitute_is_not_proven(tmp_path, monkeypatch):
 def test_a_hold_is_never_removed_when_it_is_not_the_moved_file(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
-    os.unlink(w.held)
-    open(w.held, "wb").write(b"somebody else's file")
+    other = w.held + ".other"
+    open(other, "wb").write(b"somebody else's file")  # made while the moved file still holds its inode
+    os.replace(other, w.held)
     aged(w, 30)
     assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
 
