@@ -199,6 +199,15 @@ def test_a_failed_lost_restore_leaves_l_missing_again(env, tmp_path):
     assert row(env)["state"] == "failed" and row(env)["restore_note"] == LOST
 
 
+def test_a_redownloaded_lost_row_is_not_relinked(env, tmp_path):
+    lose(env, tmp_path)
+    st.set_state(env.db, ID, "failed", restore_note="lost: re-downloaded")
+    res = ops.restore_from_path(env.db, ID, Importer(), Remote(env.data), apply=True,
+                                keep_name=False, tierfs_mount=str(tmp_path / "mount"))
+    assert not res.ok and res.reason == "L is not the tierfs symlink for this id"
+    assert not os.path.lexists(env.lib)
+
+
 def test_a_non_lost_failed_row_with_l_missing_is_still_refused(env, tmp_path):
     lose(env, tmp_path)
     st.set_state(env.db, ID, "failed", restore_note="something else")
@@ -313,6 +322,30 @@ def test_another_ids_link_at_l_waits_instead_of_orphaning(env):
     r = env.promote(after_step=hook)
     assert not r.ok and r.state == "promoting"
     assert row(env)["state"] == "promoting" and row(env)["restore_note"] not in ORPHAN_NOTES
+    # the runner's retry: only the other-id guard stops the takeover branch and the orphan cleanup
+    r = env.promote()
+    assert not r.ok and r.state == "promoting"
+    assert row(env)["state"] == "promoting" and row(env)["restore_note"] not in ORPHAN_NOTES
+    assert os.path.isfile(env.stub)
+
+
+def test_a_permanent_other_id_link_at_l_releases_the_row_to_offloaded(env):
+    st.upsert(env.db, {"id": "other-id", "lib_path": "/x/other.mkv", "remote_path": "/r/o.mkv",
+                       "nzb_path": "/n/o.nzb", "rating_key": "2", "kind": "movie", "sha256": "0" * 64})
+
+    def hook(step):
+        env.fake_tierfs()
+        if step == 3:
+            os.unlink(env.lib)
+            os.symlink(os.path.join(os.path.dirname(env.entry), "other-id.mkv"), env.lib)
+    r = env.promote(after_step=hook)
+    for _ in range(ops.OTHER_ID_WAIT_LIMIT + 1):
+        assert row(env)["state"] == "promoting"
+        r = env.promote()
+        if r.state == "offloaded":
+            break
+    assert r.state == "offloaded" and row(env)["state"] == "offloaded"
+    assert row(env)["restore_note"] not in ORPHAN_NOTES and os.path.isfile(env.stub)
 
 
 # ---- a local write error mid-fill tells the players and stays resumable
@@ -381,6 +414,17 @@ def test_a_damaged_stub_with_the_remote_down_writes_a_failed_line(env, monkeypat
     r = env.promote(FakeReader(env.data, fail_times=10**6))
     assert not r.ok and r.state == "promoting"
     assert seen and seen[0] and seen[0][-1].startswith("failed "), seen
+    assert not any(ln.startswith("failed ") for ln in fill_lines(env))
+
+
+def test_an_unrepairable_stub_retry_writes_a_failed_line_then_drops_it(env, monkeypatch):
+    seen = []
+    monkeypatch.setenv("TIERING_RESTUB_RETRY_S", "0")
+    monkeypatch.setattr(ops, "_sleep", lambda s: seen.append(fill_lines(env)))
+    damage_head(env)
+    r = env.promote(WrongSize(env.data))
+    assert not r.ok and r.state == "promoting"
+    assert seen and seen[-1] and seen[-1][-1].startswith("failed "), seen
     assert not any(ln.startswith("failed ") for ln in fill_lines(env))
 
 

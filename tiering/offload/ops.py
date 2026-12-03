@@ -92,6 +92,9 @@ REASON_UNREADABLE = "remote unreadable"
 # The stub's own head or tail is damaged and could not be rebuilt. A local problem or a remote
 # that answered wrongly: NOT in UNOBTAINABLE_REASONS, so it never starts the lost-file flow.
 REASON_STUB_DAMAGED = "stub damaged"
+LOST_RELINK_NOTES = ("lost: re-download pending", "lost: re-download requested")
+# a "lost: re-downloaded" row is left out: the arr has a file again, often a new release, so
+# relinking the old path would restore a second version next to it
 LOST_PREFIX = "lost:"  # redownload.LOST_PREFIX: a row whose arr file record was deleted
 UNOBTAINABLE_REASONS = (REASON_CHUNK_MISMATCH, REASON_SHORT_REMOTE, REASON_UNREADABLE)
 WANT_SPAN = 64 * MIB  # a want inside the next 64 MiB does not move the fill cursor
@@ -1404,8 +1407,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             if apply and state == "promoting" and _other_id_link(db, lib, id):
                 # an arr rename shuffle put another offloaded title's link at L: not a
                 # replacement by new media, so nothing is failed or orphaned; the promote waits
-                return _stall(db, id, "promote_swap_wait",
-                              "L is another offloaded id's link; promote waits", "promoting", step)
+                return _other_id_wait(db, id, step)
             if apply and state == "promoting" and os.path.lexists(lib):
                 # the arr put another file at L while the promote was under way (an upgrade or
                 # a re-import): no retry can change that; the orphan cleanup frees the stub
@@ -1684,6 +1686,26 @@ def _other_id_link(db, lib, id) -> bool:
     return other != id and st.get(db, other) is not None
 
 
+OTHER_ID_WAIT_LIMIT = 5
+
+
+def _other_id_wait(db, id, step):
+    """L holds another offloaded id's link (an arr rename shuffle). The promote waits; if the
+    shuffle is permanent (a name swap) it would wait for ever and the row's own link, now at
+    another path, would never be followed. After OTHER_ID_WAIT_LIMIT waits in a row, with the
+    stub already filled (step >= 3), the row goes back to offloaded so the runner's relocate
+    finds its link, as for a missing L."""
+    reason = "L is another offloaded id's link; promote waits"
+    run, _ = _strikes(db, id, "promote_swap_wait")
+    if step >= 3 and run >= OTHER_ID_WAIT_LIMIT:
+        if not st.update_if(db, id, "promoting", state="offloaded", step=7):
+            raise _StateMoved("row left state promoting before the swap wait")
+        st.log_event(db, id, "promote_swap_wait", {"reason": "another id's link at L; row released"})
+        log.warning("%s: another id's link keeps L; the filled stub waits as offloaded", id)
+        return Result(False, "offloaded", 7, reason)
+    return _stall(db, id, "promote_swap_wait", reason, "promoting", step)
+
+
 def _promote_swap(db, row, lib, stub, tmp, ours_symlink):
     """None when L is the stub's inode and tmp is settled, else a Result."""
     id = row["id"]
@@ -1701,8 +1723,7 @@ def _promote_swap(db, row, lib, stub, tmp, ours_symlink):
                 log.warning("%s: L is missing at swap time; the filled stub waits as offloaded", id)
                 return Result(False, "offloaded", 7, "L is missing at swap time; promote waits")
             if _other_id_link(db, lib, id):
-                return _stall(db, id, "promote_swap_wait",
-                              "L is another offloaded id's link; promote waits", "promoting", 3)
+                return _other_id_wait(db, id, 3)
             st.log_event(db, id, "takeover_orphan",
                          {"stub": stub, "lib": lib, "reason": "L replaced before the swap"})
             _fail(db, id, "L replaced", orphan_stub=stub)  # the note the orphan cleanup matches
@@ -2194,7 +2215,7 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
         mount = tierfs_mount or os.environ.get("TIERFS_MOUNT")
         # a lost row: the arr's delete removed L, but the stub, manifest and NZB are kept
         lost_gone = (not ours() and not os.path.lexists(lib) and bool(mount) and state == "failed"
-                     and str(row.get("restore_note") or "").startswith(LOST_PREFIX)
+                     and str(row.get("restore_note") or "").startswith(LOST_RELINK_NOTES)
                      and os.path.isfile(stub) and not os.path.islink(stub))
         if lost_gone and apply:
             # put the tierfs symlink back (os.symlink never replaces anything) so the restore
