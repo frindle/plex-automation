@@ -914,11 +914,12 @@ def classify_usenet(io, doc, torrents, now, cfg, checked, c, cats):
         io.save(doc)                                    # the way back first
         try:
             io.set_label(h, HOLD_LABEL)                 # change_cat: only a queued job can change category
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             held.pop(h, None)
             done.pop(h, None)
             tracked.pop(h, None)
             c.bump('hold_failed')
+            c.why = str(e)[:150]                        # shown in the hourly warning (a missing category, say)
             io.save(doc)
             continue
         c.bump('held')

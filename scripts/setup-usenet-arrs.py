@@ -3,6 +3,8 @@
 
   python3 scripts/setup-usenet-arrs.py            dry run (the default): reads, prints what it would change
   python3 scripts/setup-usenet-arrs.py --apply    makes the changes
+  --moved-from OLD_HOST   SABNZBD_URL moved from OLD_HOST: the SABnzbd client and path mapping on that host are
+                          rewritten to the new one (without it, a client on another host is never touched)
 
 What it does, in each app, idempotently (a second run changes nothing):
   1. reads the existing download clients, remote path mappings and root folders and prints the layout
@@ -10,7 +12,7 @@ What it does, in each app, idempotently (a second run changes nothing):
   2. adds the SABnzbd download client with the app's own category and, with WATCH_HOLD=on, recent and older
      priority Paused (Radarr recentMoviePriority/olderMoviePriority, Sonarr recentTvPriority/olderTvPriority;
      the Paused value is read from the app's own field options): every grab arrives paused and arr-webhook's
-     watch hold classifies it before anything downloads. With WATCH_HOLD not on, nothing is set Paused, and a
+     watch hold classifies it before anything downloads. With WATCH_HOLD not on, or SABnzbd lacking the watch-hold category, nothing is set Paused, and a
      Paused priority left by an earlier run is put back to Default;
   3. adds the Newznab indexer(s) from NEWZNAB_INDEXERS, or, when Prowlarr is in use (PROWLARR_URL and
      PROWLARR_API_KEY set, or the app's indexers look Prowlarr-synced), adds them to Prowlarr instead and
@@ -183,6 +185,22 @@ def priority_wants(app, fields, hold_on):
     return out
 
 
+HOLD_CATEGORY = "watch-hold"   # the SABnzbd category arr-webhook files held upgrades under (sab_hold.HOLD_LABEL)
+
+
+def sab_categories(env):
+    """SABnzbd's category names (get_cats), or None when SABnzbd cannot be asked. Never prints the key."""
+    base = (env.get("SABNZBD_URL") or "").rstrip("/")
+    q = urllib.parse.urlencode({"mode": "get_cats", "output": "json", "apikey": env.get("SABNZBD_API_KEY") or ""})
+    try:
+        with urllib.request.urlopen(f"{base}/api?{q}", timeout=15) as r:  # noqa: S310
+            doc = json.loads(r.read())
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    cats = doc.get("categories") if isinstance(doc, dict) else doc
+    return [str(c) for c in cats] if isinstance(cats, list) else None
+
+
 OWN_CLIENT_NAMES = ("SABnzbd", "SABnzbd (usenet)")
 
 
@@ -201,14 +219,28 @@ def ensure_sab_client(api, app, out, env, layout):
     sab_type = [c for c in layout["clients"] if str(c.get("implementation")).lower() == "sabnzbd"]
     existing = [c for c in sab_type if str(fields_map(c).get("host") or "").lower() == str(host).lower()
                 and str(fields_map(c).get("port") or "") == str(want["port"])]
-    if not existing:
-        # SABNZBD_URL moved (an IP to a container name, say): the client this script made earlier is found by
-        # its name and its host is updated, so the old one is not left enabled next to a new one. Clients with
-        # other names (AltMount's SABnzbd-type API) are left alone.
-        existing = [c for c in sab_type if str(c.get("name")) in OWN_CLIENT_NAMES][:1]
+    moved_from = str(env.get("SABNZBD_MOVED_FROM") or "").strip().lower()
+    if not existing and moved_from:
+        # SABNZBD_URL moved (--moved-from OLD_HOST): the client on the old host is rewritten, so it is not left
+        # enabled next to a new one. Only a client on exactly that host: another program's SABnzbd-type client
+        # (AltMount) is never taken over.
+        existing = [c for c in sab_type if str(fields_map(c).get("host") or "").lower() == moved_from][:1]
+        if existing:
+            out.say(app, f"SABnzbd client {existing[0].get('name')!r} is on the old host {moved_from}: its host will be moved")
+    elif not existing:
+        old = [c for c in sab_type if str(c.get("name")) in OWN_CLIENT_NAMES]
+        for c in old:
+            out.say(app, f"SABnzbd-type client {c.get('name')!r} on {fields_map(c).get('host')} is left alone "
+                         f"(if SABNZBD_URL moved from that host, run again with --moved-from {fields_map(c).get('host')})")
     hold_on = str(env.get("WATCH_HOLD") or "").strip().lower() == "on"
     if not hold_on:
         out.say(app, "WATCH_HOLD is not on: grabs are not added Paused (set WATCH_HOLD=on in .env and run again)")
+    elif env.get("_SAB_CATS") is None or HOLD_CATEGORY not in env["_SAB_CATS"]:
+        # a Paused grab is only ever resumed by arr-webhook after it moves the job to this category; without it
+        # the hold fails and the grab stays Paused for good
+        hold_on = False
+        out.say(app, f"WATCH_HOLD is on but SABnzbd has no {HOLD_CATEGORY!r} category (or could not be asked): "
+                     f"grabs are NOT added Paused. Add the category in SABnzbd and run again")
     if existing:
         c = existing[0]
         want.update(priority_wants(app, c.get("fields"), hold_on))
@@ -315,14 +347,17 @@ def ensure_path_mapping(api, app, out, env, layout):
         out.say(app, "no remote path mapping needed (SABnzbd's complete folder is at the same path)")
         return
     host = base_of(env.get("SABNZBD_URL") or "")[1]
-    for m in layout["maps"]:
-        if str(m.get("remotePath")).rstrip("/") == sab_dir and str(m.get("localPath")).rstrip("/") == arr_dir:
-            if str(m.get("host") or "").lower() == str(host).lower():
-                out.say(app, "remote path mapping already set")
-                return
-            # same folders, other host (SABNZBD_URL moved): the mapping must follow, or imports use no mapping
-            out.act(app, "update the remote path mapping's host", lambda m=m: api.put(f"/remotepathmapping/{m['id']}", {**m, "host": host}))
-            return
+    same = [m for m in layout["maps"] if str(m.get("remotePath")).rstrip("/") == sab_dir
+            and str(m.get("localPath")).rstrip("/") == arr_dir]
+    if any(str(m.get("host") or "").lower() == str(host).lower() for m in same):
+        out.say(app, "remote path mapping already set")
+        return
+    moved_from = str(env.get("SABNZBD_MOVED_FROM") or "").strip().lower()
+    old = next((m for m in same if moved_from and str(m.get("host") or "").lower() == moved_from), None)
+    if old is not None:
+        # SABNZBD_URL moved (--moved-from): the mapping on the old host follows. Another host's mapping is never taken.
+        out.act(app, "update the remote path mapping's host", lambda: api.put(f"/remotepathmapping/{old['id']}", {**old, "host": host}))
+        return
     out.act(app, "add the remote path mapping for SABnzbd's complete folder",
             lambda: api.post("/remotepathmapping", {"host": host, "remotePath": sab_dir + "/", "localPath": arr_dir + "/"}))
 
@@ -357,13 +392,20 @@ def setup_app(app, api, env, out, prowlarr=None):
     ensure_delay_profile(api, app, out)
 
 
-def main(argv=None, env=None, make_api=Api):
+def main(argv=None, env=None, make_api=Api, sab_cats=sab_categories):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--apply", action="store_true", help="make the changes (default: dry run)")
     ap.add_argument("--env-file", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
+    ap.add_argument("--moved-from", default="", metavar="OLD_HOST",
+                    help="SABNZBD_URL moved from this host: the SABnzbd client and path mapping on it are rewritten")
     a = ap.parse_args(argv)
     if env is None:
         env = {**load_env(a.env_file), **os.environ}
+    env = dict(env)
+    if a.moved_from:
+        env["SABNZBD_MOVED_FROM"] = a.moved_from
+    if str(env.get("WATCH_HOLD") or "").strip().lower() == "on" and env.get("SABNZBD_URL") and env.get("SABNZBD_API_KEY"):
+        env["_SAB_CATS"] = sab_cats(env)
     out = Out(a.apply)
     print("mode:", "APPLY" if a.apply else "dry run (nothing is changed; pass --apply)")
     prowlarr = None

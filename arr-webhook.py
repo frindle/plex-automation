@@ -12760,10 +12760,11 @@ def watch_tick(io=None, now=None, discover_now=True):
         if mine:
             _watch_prep_lock.release()
     _watch_log('tick', c)
-    look = {k: c[k] for k in ('import_stuck', 'kept_untracked', 'resumed_unlisted') if c.get(k)}
+    look = {k: c[k] for k in ('import_stuck', 'kept_untracked', 'resumed_unlisted', 'hold_failed') if c.get(k)}
     if look and _watch_look['at'] <= now - 3600:     # at most hourly, at warning level for the alerts
         _watch_look['at'] = now
-        log.warning(f'[watch] usenet hold needs a look: {look}')
+        why = getattr(c, 'why', '')
+        log.warning(f'[watch] usenet hold needs a look: {look}' + (f' ({why})' if why and 'hold_failed' in look else ''))
     return dict(c)
 
 

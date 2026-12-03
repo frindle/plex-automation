@@ -683,3 +683,34 @@ def test_change_to_the_hold_category_is_refused_when_sabnzbd_has_no_such_categor
     assert not [c for c in s._http.calls if c[1]['mode'] == 'change_cat'], 'nothing was changed'
     s.change_cat('sabnzbd_nzo_abc123', 'radarr')   # other categories are not checked
     assert [c for c in s._http.calls if c[1]['mode'] == 'change_cat']
+
+
+def test_a_missing_hold_category_is_logged_as_a_warning_once_an_hour(monkeypatch):
+    """The hold fails (hand-installed SABnzbd without watch-hold): it must not stall the upgrade silently."""
+    warned = []
+    monkeypatch.setattr(aw, '_watch_look', {'at': 0.0})
+    monkeypatch.setattr(aw.log, 'warning', lambda msg, *a: warned.append(msg))
+
+    def tick(*a, **k):
+        c = wh.Counts()
+        c.bump('hold_failed')
+        c.why = 'hold category missing in SABnzbd: add it'
+        return c
+    monkeypatch.setattr(aw.watch_hold, 'tick', tick)
+    monkeypatch.setattr(aw, '_watch_log', lambda *a: None)
+    monkeypatch.setattr(aw, 'deluge_login', lambda: None)
+    monkeypatch.setattr(aw, 'WATCH_CFG', wh.Cfg('on'))
+    monkeypatch.setattr(aw, '_watch_doc', {'held': {}, 'tracked': {}, 'seen': {}})
+    for t in (NOW, NOW + 600, NOW + 3601):
+        aw.watch_tick(io=object(), now=t, discover_now=False)
+    assert len(warned) == 2 and 'hold_failed' in warned[0] and 'hold category missing' in warned[0]
+
+
+def test_the_hold_failure_reason_is_kept_for_the_warning(film):
+    io, doc = usenet_world(film), {}
+
+    def refuse(h, label):
+        raise sab_hold.SabError('hold category missing in SABnzbd: add it')
+    io.set_label = refuse
+    c = wh.tick(io, doc, wh.Cfg('on'), NOW, set())
+    assert c['hold_failed'] == 1 and 'hold category missing' in c.why

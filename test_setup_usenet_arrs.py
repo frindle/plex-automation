@@ -61,7 +61,7 @@ class FakeApi:
         return body
 
 
-def run(env, apis, apply=False, capsys=None):
+def run(env, apis, apply=False, capsys=None, moved_from=None, cats=('*', 'radarr', 'sonarr', 'watch-hold')):
     made = []
 
     def make_api(url, key, prefix='/api/v3'):
@@ -71,7 +71,8 @@ def run(env, apis, apply=False, capsys=None):
                 return a
         raise AssertionError(url)
 
-    rc = su.main(['--apply'] if apply else [], env=env, make_api=make_api)
+    argv = (['--apply'] if apply else []) + (['--moved-from', moved_from] if moved_from else [])
+    rc = su.main(argv, env=env, make_api=make_api, sab_cats=lambda e: None if cats is None else list(cats))
     return rc
 
 
@@ -295,7 +296,7 @@ def _own_client(host, cat='movieCategory', name='SABnzbd'):
 def test_a_moved_sabnzbd_url_updates_the_existing_client_instead_of_adding_a_second(apis):
     """IP to container name: the old client is edited (matched by the name this script gave it), not left enabled."""
     apis['Radarr'].d['/downloadclient'] = [_own_client('192.0.2.10')]
-    run(ENV, apis, apply=True)
+    run(ENV, apis, apply=True, moved_from='192.0.2.10')
     w = [(m, p) for m, p, _ in apis['Radarr'].writes if p.startswith('/downloadclient')]
     assert w == [('PUT', '/downloadclient/3')]
     assert su.fields_map(apis['Radarr'].d['/downloadclient'][0])['host'] == 'sab.invalid'
@@ -306,6 +307,70 @@ def test_a_moved_sabnzbd_url_updates_the_path_mapping_host(apis):
     env = {**ENV, 'SABNZBD_COMPLETE_DIR': '/downloads/complete', 'SABNZBD_ARR_VISIBLE_DIR': '/data/Downloads/usenet'}
     apis['Radarr'].d['/remotepathmapping'] = [{'id': 5, 'host': '192.0.2.10', 'remotePath': '/downloads/complete/',
                                                'localPath': '/data/Downloads/usenet/'}]
-    run(env, apis, apply=True)
+    run(env, apis, apply=True, moved_from='192.0.2.10')
     w = [(m, p, b['host']) for m, p, b in apis['Radarr'].writes if p.startswith('/remotepathmapping')]
     assert w == [('PUT', '/remotepathmapping/5', 'sab.invalid')]
+
+
+def test_a_foreign_sabnzbd_named_client_is_left_alone_and_ours_is_added(apis, capsys):
+    """AltMount's SABnzbd-type client may be called 'SABnzbd': without --moved-from it is never rewritten."""
+    foreign = _own_client('altmount.invalid')
+    apis['Radarr'].d['/downloadclient'] = [foreign]
+    run(ENV, apis, apply=True, capsys=capsys)
+    w = [(m, p) for m, p, _ in apis['Radarr'].writes if p.startswith('/downloadclient')]
+    assert w == [('POST', '/downloadclient')]
+    assert apis['Radarr'].d['/downloadclient'][0] == foreign
+    assert apis['Radarr'].writes[-1][2]['name'] == 'SABnzbd (usenet)' or any(b.get('name') == 'SABnzbd (usenet)' for _, _, b in apis['Radarr'].writes)
+    assert '--moved-from altmount.invalid' in capsys.readouterr().out
+
+
+def test_moved_from_rewrites_only_the_client_on_the_old_host(apis):
+    other = {**_own_client('altmount.invalid'), 'id': 7}
+    old = {**_own_client('192.0.2.10', name='SABnzbd (usenet)'), 'id': 9}
+    apis['Radarr'].d['/downloadclient'] = [other, old]
+    run(ENV, apis, apply=True, moved_from='192.0.2.10')
+    w = [(m, p) for m, p, _ in apis['Radarr'].writes if p.startswith('/downloadclient')]
+    assert w == [('PUT', '/downloadclient/9')]
+    hosts = {c['id']: su.fields_map(c)['host'] for c in apis['Radarr'].d['/downloadclient']}
+    assert hosts == {7: 'altmount.invalid', 9: 'sab.invalid'}
+
+
+def test_the_dry_run_names_the_client_it_would_move(apis, capsys):
+    apis['Radarr'].d['/downloadclient'] = [_own_client('192.0.2.10')]
+    run(ENV, apis, capsys=capsys, moved_from='192.0.2.10')
+    assert 'is on the old host 192.0.2.10' in capsys.readouterr().out
+    assert not apis['Radarr'].writes
+
+
+PATHS = {'SABNZBD_COMPLETE_DIR': '/downloads/complete', 'SABNZBD_ARR_VISIBLE_DIR': '/data/Downloads/usenet'}
+
+
+def _map(i, host):
+    return {'id': i, 'host': host, 'remotePath': '/downloads/complete/', 'localPath': '/data/Downloads/usenet/'}
+
+
+def test_a_path_mapping_for_another_host_is_not_rewritten_when_a_correct_one_exists(apis):
+    apis['Radarr'].d['/remotepathmapping'] = [_map(4, 'other.invalid'), _map(5, 'sab.invalid')]
+    run({**ENV, **PATHS}, apis, apply=True, moved_from='192.0.2.10')
+    assert not [w for w in apis['Radarr'].writes if w[1].startswith('/remotepathmapping')]
+
+
+def test_a_path_mapping_for_another_host_is_left_alone_and_ours_is_added(apis):
+    apis['Radarr'].d['/remotepathmapping'] = [_map(4, 'other.invalid')]
+    run({**ENV, **PATHS}, apis, apply=True)
+    w = [(m, p) for m, p, _ in apis['Radarr'].writes if p.startswith('/remotepathmapping')]
+    assert w == [('POST', '/remotepathmapping')]
+
+
+def test_hold_on_without_the_hold_category_in_sabnzbd_sets_no_paused_priority(apis, capsys):
+    run({**ENV, 'WATCH_HOLD': 'on'}, apis, apply=True, capsys=capsys, cats=('*', 'radarr', 'sonarr'))
+    post = next(b for m, p, b in apis['Radarr'].writes if (m, p) == ('POST', '/downloadclient'))
+    prio = {f['name']: f['value'] for f in post['fields'] if f['name'].endswith('Priority')}
+    assert prio and all(v == -100 for v in prio.values()), prio
+    assert "no 'watch-hold' category" in capsys.readouterr().out
+
+
+def test_hold_on_with_sabnzbd_unreachable_sets_no_paused_priority(apis):
+    run({**ENV, 'WATCH_HOLD': 'on'}, apis, apply=True, cats=None)
+    post = next(b for m, p, b in apis['Radarr'].writes if (m, p) == ('POST', '/downloadclient'))
+    assert all(f['value'] == -100 for f in post['fields'] if f['name'].endswith('Priority'))
