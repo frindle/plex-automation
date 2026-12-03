@@ -88,6 +88,7 @@ esac
 EOF2
   chmod +x "$R/bin/docker"
   unset MOUNTINFO TIERFS_MOUNT RUNNING FAIL_SNAP QC CRYPT_TYPE FAIL_UPLOAD EMPTY_LIST MNT KEEP_WEEKLY
+  : >"$R/mountinfo.none"; export MOUNTINFO="$R/mountinfo.none"  # the host's own mounts (a busy runner has tierfs) must not count
 }
 
 run() { # args...
