@@ -71,7 +71,7 @@ WANT_LOCATE_PER_HOUR = 20  # ... and in all this many times an hour, so a bad pa
 GONE_MASS = 25  # this many rows past the grace at once look like an unmounted disk, not deletions: act on none
 # ops events, alerted once per id
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
-                "promote_disk_full", "promote_write_error", "promote_stub_unrepairable")
+                "promote_disk_full", "promote_write_error", "promote_stub_unrepairable", "nzb_corrupt")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
                              "substitute_hash_gave_up", "orphan_l_incomplete", "lost_l_missing")  # alerted once per id, ever
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
@@ -1102,6 +1102,22 @@ class Runner:
         """Nothing is at L on any disk, and its folder is there on exactly one (so a link can go back)."""
         return bool(row.get("lib_path")) and not self._find_disk(row) and len(self._disk_candidates(row)) == 1
 
+    def _l_foreign(self, row) -> bool:
+        """L is on exactly one disk and is another file: a real file, or a link that is not to this row's
+        id (by name, as reconcile tells an "L replaced"). A link by the right name into another mount, or
+        L on several disks, is "cannot tell", not another file."""
+        found = self._find_disk(row)
+        if len(found) != 1:
+            return False
+        if not os.path.islink(found[0]):
+            return os.path.lexists(found[0])
+        try:
+            got = os.readlink(found[0])
+        except OSError:
+            return False
+        ext = os.path.splitext(row.get("lib_path") or "")[1]
+        return os.path.basename(got) != f"{row['id']}{ext}"
+
     def _disk_candidates(self, row):
         """Where L would be on disk, whether or not it exists: paths whose folder exists."""
         lib = row.get("lib_path") or ""
@@ -1198,7 +1214,8 @@ class Runner:
         ok = self.deps.altmount_ok or (lambda: True)
         self._redl = redownload.Redownload(
             state=self.state, arrs=arrs, l_ok=self._l_is_symlink_ours,
-            busy=lambda id: id in self.promote_running or id in self.demote_running,
+            busy=lambda id: (id in self.promote_running or id in self.demote_running
+                             or id in self.restore_running),
             healthy=ok, alert=self._alert, kv_get=self._kv_get, kv_set=self._kv_set,
             enabled=self.cfg.auto_redownload, max_per_night=self.cfg.redownload_max,
             clock=self.clock, detach_l=self._detach_l,
@@ -1207,7 +1224,7 @@ class Runner:
             restore_start=self._restore_start, has_restore=self._has_restore,
             watching=lambda id: self._is_watched(id) or id in self.want_off,
             l_missing=self._l_missing, relink_l=self._relink_l, reattach=self._reattach,
-            l_link=self._l_link)
+            l_link=self._l_link, l_foreign=self._l_foreign)
         return self._redl
 
     def _on_lost(self, db, lost, info):

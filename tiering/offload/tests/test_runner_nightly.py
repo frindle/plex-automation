@@ -443,3 +443,56 @@ def test_auto_restore_does_not_run_beside_a_lost_flow_restore_of_the_same_id(tmp
     finally:
         arr.close()
         r.close()
+
+
+def test_a_restore_of_the_row_is_busy_and_another_file_at_l_is_told_apart(tmp_path, monkeypatch):
+    """No confirm runs beside a lost-flow restore of the row (a "readable" verdict would flip the row
+    under it). Another file at L is told apart from "cannot tell" as reconcile tells "L replaced"."""
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
+    try:
+        rd = r.runner.redownloader()
+        assert rd.busy(rid) is False
+        r.runner.restore_running.add(rid)
+        assert rd.busy(rid) is True
+        r.runner.restore_running.discard(rid)
+        row = st.get(r.db, rid)
+        assert r.runner._l_foreign(row) is False, "this row's own link"
+        lib.unlink()
+        assert r.runner._l_foreign(row) is False, "nothing at L"
+        os.symlink(f"/elsewhere/{rid}.mkv", lib)
+        assert r.runner._l_foreign(row) is False, "the right name into another mount cannot be told"
+        lib.unlink()
+        os.symlink(f"/tfs/{1:016x}.mkv", lib)
+        assert r.runner._l_foreign(row) is True, "another row's link"
+        lib.unlink()
+        lib.write_text("real media")
+        assert r.runner._l_foreign(row) is True, "a real file"
+    finally:
+        arr.close()
+        r.close()
+
+
+def test_a_lost_row_whose_l_the_arr_replaced_leaves_the_flow_without_a_confirm(tmp_path, monkeypatch):
+    """The arr imported a real file at L and register released the row's path (no lib_path, note
+    're-downloaded'): the row leaves the pending list and is never confirmed again."""
+    from tiering.offload import redownload as rdl
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
+    try:
+        calls = []
+        inner = r.deps.confirm_exact
+        r.deps = dataclasses.replace(r.deps, confirm_exact=lambda db, row: calls.append(1) or inner(db, row))
+        r.runner.deps = r.deps
+        rd = r.runner.redownloader()
+        assert st.update_if(r.db, rid, "offloaded", state="failed", restore_note=rdl.NOTE_PENDING)
+        assert rd.mark_lost(r.db, rid, "b", "test")
+        lib.unlink()
+        lib.write_text("the arr's new file")
+        assert st.update_if(r.db, rid, "failed", lib_path=None, restore_note=rdl.NOTE_DONE)
+        for _ in range(12):
+            r.clock.t += 600
+            rd.retry_pending(r.db, r.clock())
+        assert calls == [] and rd.pending(r.db) == {}
+        assert lib.read_text() == "the arr's new file" and arr.deleted == []
+    finally:
+        arr.close()
+        r.close()

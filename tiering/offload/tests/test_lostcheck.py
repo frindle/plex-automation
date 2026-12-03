@@ -197,3 +197,102 @@ def test_an_unreadable_recheck_is_unsure_not_gone(tmp_path):
     for out in ("unknown", None):
         assert run(tmp_path, FakeState([r]), r, Reader(), recheck=lambda d, rw, off, o=out: o) == "unsure"
     assert run(tmp_path, FakeState([r]), r, Reader(), recheck=lambda d, rw, off: "wrong") == "gone"
+
+
+# ---- a provider's list is capped at 100 ids; an NZB on disk that is not one
+
+
+def _nzb(tmp_path, n):
+    """A real NZB with n segments, ids m0 ... m(n-1)."""
+    segs = "".join(f'<segment bytes="1" number="{i + 1}">m{i}</segment>' for i in range(n))
+    p = tmp_path / f"full{n}.nzb"
+    p.write_text('<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">'
+                 f'<file subject="s"><segments>{segs}</segments></file></nzb>')
+    return str(p)
+
+
+def _capped(tmp_path, lack):
+    """stat_nzb and stat_ids over checkers shaped like nntp_stat's: each reads the real NZB on disk,
+    lacks the given ids, and lists at most 100 of them (what check_ids returns)."""
+    from tiering.offload import nntp_stat, qualify
+    asked = []
+
+    def answer(ids, lacking):
+        ids = list(ids)
+        miss = [i for i in ids if i in lacking]
+        return {"total": len(ids), "missing": len(miss), "missing_ids": miss[:100]}
+
+    class C:
+        def __init__(self, lacking):
+            self.lacking = set(lacking)
+
+        def __call__(self, path):
+            return answer(nntp_stat.iter_nzb_ids(path), self.lacking)
+
+        def check_ids(self, ids):
+            asked.append(len(ids))
+            return answer(ids, self.lacking)
+    provs = [(label, C(ids)) for label, ids in lack.items()]
+    return (lambda p: qualify.stat_detail(p, provs)), (lambda ids: qualify.stat_ids(ids, provs)), asked
+
+
+def _confirm(r, stat_nzb, stat_ids, recheck=lambda *a: "right", st=None):
+    return lostcheck.confirm(None, r, state=st or FakeState([r]), reader=Reader(), importer=Importer(),
+                             manifest_dir=None, stat_nzb=stat_nzb, stat_ids=stat_ids,
+                             recheck=recheck, read_nzb=lambda p: b"")
+
+
+def test_a_capped_list_is_not_taken_for_all_a_provider_lacks(tmp_path):
+    """The primary lacks all 300 articles but lists only the first 100; the secondary lacks 40 later
+    ones. Those 40 are on no provider: the copy is gone, whatever one chunk read says."""
+    r = row(tmp_path, nzb_path=_nzb(tmp_path, 300))
+    lack = {"primary": [f"m{i}" for i in range(300)], "secondary": [f"m{i}" for i in range(200, 240)]}
+    stat_nzb, stat_ids, asked = _capped(tmp_path, lack)
+    assert _confirm(r, stat_nzb, stat_ids) == "gone"
+    assert asked and max(asked) <= 100, "asked again in parts a check can list in full"
+
+
+def test_every_list_capped_asks_every_article_again_in_parts(tmp_path):
+    r = row(tmp_path, nzb_path=_nzb(tmp_path, 300))
+    lack = {"primary": [f"m{i}" for i in range(300)], "secondary": [f"m{i}" for i in range(100, 300)]}
+    stat_nzb, stat_ids, asked = _capped(tmp_path, lack)
+    assert _confirm(r, stat_nzb, stat_ids) == "gone"
+    assert asked == [100, 100, 100, 100], "two providers, parts of 100, stopped at the first part lost"
+    # each article on some provider, both lists capped: the chunk read decides
+    lack = {"primary": [f"m{i}" for i in range(150)], "secondary": [f"m{i}" for i in range(150, 300)]}
+    stat_nzb, stat_ids, asked = _capped(tmp_path, lack)
+    assert _confirm(r, stat_nzb, stat_ids) == "readable"
+    assert _confirm(r, stat_nzb, stat_ids, recheck=lambda *a: "wrong") == "gone"
+
+
+def test_a_capped_list_with_no_way_to_ask_again_is_unsure(tmp_path):
+    r = row(tmp_path, nzb_path=_nzb(tmp_path, 300))
+    lack = {"primary": [f"m{i}" for i in range(300)], "secondary": [f"m{i}" for i in range(200, 240)]}
+    stat_nzb, _ids, _asked = _capped(tmp_path, lack)
+    assert _confirm(r, stat_nzb, None) == "unsure"
+
+
+def test_an_nzb_on_disk_that_does_not_parse_is_never_gone(tmp_path):
+    """No article was asked: the providers said nothing. nzb_corrupt is logged and the chunk read alone
+    decides between readable and unsure."""
+    for body in (b"this is not xml <", b'<?xml version="1.0"?><nzb/>'):
+        r = row(tmp_path)
+        open(r["nzb_path"], "wb").write(body)
+        stat_nzb, stat_ids, asked = _capped(tmp_path, {"primary": [], "secondary": []})
+        st = FakeState([r])
+        assert _confirm(r, stat_nzb, stat_ids, recheck=lambda *a: "wrong", st=st) == "unsure"
+        assert [e[1] for e in st.events] == ["nzb_corrupt"]
+        assert _confirm(r, stat_nzb, stat_ids, recheck=lambda *a: "right") == "readable"
+        assert asked == []
+
+
+def test_stat_detail_carries_the_full_count_and_a_bad_nzb(tmp_path):
+    good = _nzb(tmp_path, 300)
+    stat_nzb, _ids, _a = _capped(tmp_path, {"primary": [f"m{i}" for i in range(250)], "secondary": []})
+    got = stat_nzb(good)
+    assert got["primary"]["missing"] == 250 and len(got["primary"]["missing_ids"]) == 100
+    assert got["secondary"] == {"status": "ok", "missing_ids": [], "missing": 0}
+    bad = tmp_path / "bad.nzb"
+    bad.write_bytes(b"not xml <")
+    got = stat_nzb(str(bad))
+    assert all(v["nzb_bad"] and v["missing_ids"] is None for v in got.values())

@@ -204,12 +204,18 @@ def stat_status(path: str, providers, dead: dict | None = None) -> str:
 
 def stat_detail(path: str, providers, dead: dict | None = None) -> dict:
     """``stat_status`` per provider, with what each one lacks: {label: {"status": "ok" | "missing" |
-    "unchecked", "missing_ids": [...] | None}}. ``missing_ids`` (the provider's own list, capped by the
-    checker) is None when the provider is missing the whole NZB (not an NZB, no segment) or was not
-    asked. Every provider is asked: one lacking an article is not the end of the question."""
+    "unchecked", "missing_ids": [...] | None, "missing": n}}. ``missing_ids`` is the provider's own list,
+    capped by the checker (``missing`` is the full count, so a caller can tell a capped list); it is None
+    when the provider was not asked or the NZB on disk is not one (it does not parse, or has no segment):
+    then ``nzb_bad`` is True, which says nothing about the provider. Every provider is asked: one lacking
+    an article is not the end of the question."""
     dead = {} if dead is None else dead
     out: dict = {}
+    bad = False  # the NZB on disk is not one: the next provider is not asked to read it again
     for label, fn in providers:
+        if bad:
+            out[label] = {"status": "missing", "missing_ids": None, "nzb_bad": True}
+            continue
         if label in dead:
             out[label] = {"status": "unchecked", "missing_ids": None}
             continue
@@ -221,17 +227,20 @@ def stat_detail(path: str, providers, dead: dict | None = None) -> dict:
             out[label] = {"status": "unchecked", "missing_ids": None}
             continue
         except (ParseError, EOFError, zlib.error):
-            out[label] = {"status": "missing", "missing_ids": None}
+            out[label] = {"status": "missing", "missing_ids": None, "nzb_bad": True}
+            bad = True
             continue
         except Exception:  # noqa: BLE001
             out[label] = {"status": "unchecked", "missing_ids": None}
             continue
         if r["total"] == 0:
-            out[label] = {"status": "missing", "missing_ids": None}
+            out[label] = {"status": "missing", "missing_ids": None, "nzb_bad": True}
+            bad = True
         elif r["missing"]:
-            out[label] = {"status": "missing", "missing_ids": list(r.get("missing_ids") or [])}
+            out[label] = {"status": "missing", "missing_ids": list(r.get("missing_ids") or []),
+                          "missing": int(r["missing"])}
         else:
-            out[label] = {"status": "ok", "missing_ids": []}
+            out[label] = {"status": "ok", "missing_ids": [], "missing": 0}
     return out
 
 

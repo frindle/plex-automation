@@ -910,12 +910,14 @@ def test_load_deps_confirm_exact_judges_articles_across_both_providers(tmp_path,
     class Checker:
         def __init__(self, lacks):
             self.lacks = set(lacks)
+            self.again = None  # what a second look (check_ids) lacks; None: the same as the full STAT
 
         def __call__(self, path):
             return {"total": 5, "missing": len(self.lacks), "missing_ids": sorted(self.lacks)}
 
         def check_ids(self, ids):
-            miss = [i for i in ids if i in self.lacks]
+            lacks = self.lacks if self.again is None else self.again
+            miss = [i for i in ids if i in lacks]
             return {"total": len(ids), "missing": len(miss), "missing_ids": miss}
     fake = types.SimpleNamespace(stat_primary=Checker(["b"]), stat_secondary=Checker(["a"]))
     monkeypatch.setattr(wiring, "clients", lambda env=None: fake)
@@ -931,6 +933,10 @@ def test_load_deps_confirm_exact_judges_articles_across_both_providers(tmp_path,
     assert deps.confirm_exact(None, row) == "readable" and len(reads) == 1
     fake.stat_primary.lacks, fake.stat_secondary.lacks = {"a"}, {"a"}
     assert deps.confirm_exact(None, row) == "gone" and len(reads) == 1
+    # both full STATs lack "a", but the second look finds it on the primary: the ids are asked again
+    # through each provider's check_ids before they are believed, and the chunk read decides
+    fake.stat_primary.again = set()
+    assert deps.confirm_exact(None, row) == "readable" and len(reads) == 2
 
 
 def test_register_unhealthy_results_block_demotes_and_alert(tmp_path, monkeypatch):

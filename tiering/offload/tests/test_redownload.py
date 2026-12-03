@@ -713,6 +713,8 @@ def test_id_lock_held_elsewhere_means_no_delete(radarr):
     assert radarr.deleted == [] and w.state.rows["a"]["state"] == "offloaded"
     held["v"] = False
     w.process([], now=NOW + 60)
+    assert radarr.deleted == [], "not confirmed again for 10 min: each confirm is a full STAT"
+    w.process([], now=NOW + 601)
     assert radarr.deleted == ["/api/v3/moviefile/10"]
 
 
@@ -904,3 +906,192 @@ def test_l_missing_with_a_title_in_the_arr_and_no_file_is_still_restored(radarr)
     w.l_ok_ids = set()
     w.process(LOST_A)
     assert started == ["a"]
+
+
+# ---- review round 3: rows that left the flow, the cadence during a restore, a missing L and the arr
+
+
+def _taken_back(w, id):
+    """A pending lost row whose path register released: the arr imported a real file at L."""
+    w.state.rows[id].update(state="failed", restore_note=rd.NOTE_PENDING)
+    assert w.rd.mark_lost(None, id, "a", "x")
+    w.state.rows[id].update(lib_path=None, restore_note=rd.NOTE_DONE)
+    w.l_ok_ids.discard(id)
+
+
+def test_a_row_register_took_back_leaves_the_pending_list_and_is_never_confirmed(radarr):
+    w = W(arrs_for(radarr))
+    calls = []
+    w.rd.confirm = lambda db, row: calls.append(1) or "readable"
+    _taken_back(w, "a")
+    w.process([])  # a night that passed the guards: deleting would be allowed
+    for i in range(1, 3 * 144):  # three days of passes, 10 min apart
+        w.rd.retry_pending(None, NOW + 600 * i)
+    assert "a" not in w.rd.pending(None)
+    assert calls == [], "a full STAT every 10 min for a row that is no longer lost"
+    assert w.state.rows["a"]["restore_note"] == rd.NOTE_DONE and radarr.deleted == []
+
+
+def test_rows_register_took_back_do_not_count_toward_mass_loss():
+    a = FakeArr(movies=[movie(i, 10 + i, f"/share/Movies/M{i}/M{i}.mkv") for i in range(1, 4)])
+    try:
+        w = W(arrs_for(a), ids=("1", "2", "3"), max_per_night=1)
+        _taken_back(w, "1")
+        _taken_back(w, "2")
+        w.process([{"id": "3", "title": "3", "articles": 1}])
+        assert "mass_loss" not in [k for k, _ in w.alerts]
+        assert a.deleted == ["/api/v3/moviefile/13"], "the one row still lost is acted on"
+        assert w.rd.pending(None) == {}
+    finally:
+        a.close()
+
+
+def test_another_file_at_l_ends_the_flow_for_a_copy_that_reads_right(radarr):
+    calls = []
+    w = W(arrs_for(radarr), l_foreign=lambda row: True)
+    w.state.rows["a"].update(state="failed", restore_note=rd.NOTE_PENDING)
+    w.l_ok_ids = set()
+    w.rd.confirm = lambda db, row: calls.append(1) or "readable"
+    w.rd.mark_lost(None, "a", "a", "x")
+    for i in range(144):
+        w.rd.retry_pending(None, NOW + 600 * i)
+    assert "a" not in w.rd.pending(None) and calls == []
+    assert w.state.rows["a"]["restore_note"] == rd.NOTE_L_OTHER
+    assert w.state.rows["a"]["state"] == "failed" and radarr.deleted == []
+    assert w.rd.mark_lost(None, "a", "a", "again") is False, "a row let go is not marked again"
+
+
+def test_l_that_is_not_this_rows_link_is_never_restored_over(radarr):
+    """L is there but is not this row's link (nor missing): the restore would refuse it try after try,
+    so it is never started; the row leaves the list with one event."""
+    started = []
+    w = W(arrs_for(radarr), has_restore=lambda row: True,
+          restore_start=lambda db, row: started.append(row["id"]) or "started")
+    w.l_ok_ids = set()
+    w.process(LOST_A)
+    for i in range(1, 30):
+        w.process([], now=NOW + 3600 * i)
+    assert started == [] and radarr.deleted == [] and radarr.commands == []
+    assert "a" not in w.rd.pending(None)
+    assert [e[2]["reason"] for e in w.state.events if e[1] == "redownload_skipped"] == \
+        ["L is not the tierfs symlink for this row"]
+
+
+def test_another_file_at_l_is_never_restored_over_and_the_restore_tries_are_kept(radarr):
+    started = []
+    w = W(arrs_for(radarr), has_restore=lambda row: True, l_foreign=lambda row: True,
+          restore_start=lambda db, row: started.append(row["id"]) or "started")
+    w.l_ok_ids = set()
+    w.process(LOST_A)
+    assert started == [] and "a" not in w.rd.pending(None)
+    assert w.kv.get("lost_restore", {}) == {}
+    assert [e[2]["reason"] for e in w.state.events if e[1] == "redownload_skipped"] == ["another file is at L"]
+
+
+def test_no_full_stat_while_a_restore_runs_or_waits_out_its_back_off(radarr):
+    calls, started = [], []
+    w = W(arrs_for(radarr), has_restore=lambda row: True,
+          restore_start=lambda db, row: started.append(row["id"]) or "started")
+    w.rd.confirm = lambda db, row: calls.append(w.verdict) or w.verdict
+    w.process(LOST_A)
+    assert calls == ["gone"] and started == ["a"]
+    w.verdict = "readable"  # a readable verdict mid-restore would flip the row under the restore
+    for i in range(1, 6 * 60):  # one pass a minute while the restore runs (under its 6 h)
+        w.rd.retry_pending(None, NOW + 60 * i)
+    assert len(calls) == 1, len(calls)
+    assert w.state.rows["a"]["state"] == "offloaded" and "a" in w.rd.pending(None)
+    t = NOW + 6 * 3600
+    w.rd.restore_result(None, "a", False, "restore refused", now=t)
+    for i in range(60):  # its hour of back-off
+        w.rd.retry_pending(None, t + 60 * i)
+    assert len(calls) == 1, len(calls)
+    w.verdict = "gone"
+    w.rd.retry_pending(None, t + 3601)
+    assert len(calls) == 2 and started == ["a", "a"], "after the back-off: asked once, restored again"
+
+
+def test_a_restore_that_ended_well_drops_the_row_without_a_confirm(radarr):
+    calls = []
+    w = W(arrs_for(radarr), has_restore=lambda row: True, restore_start=lambda db, row: "started")
+    w.rd.confirm = lambda db, row: calls.append(1) or "gone"
+    w.process(LOST_A)
+    w.rd.restore_result(None, "a", True, "", now=NOW + 60)
+    w.rd.retry_pending(None, NOW + 120)
+    assert calls == [1] and "a" not in w.rd.pending(None)
+
+
+def test_an_unclear_answer_is_asked_again_with_a_doubling_back_off(radarr):
+    calls = []
+    w = W(arrs_for(radarr))
+    w.verdict = "unsure"
+    w.rd.confirm = lambda db, row: calls.append(1) or w.verdict
+    w.process(LOST_A)
+    for i in range(1, 24 * 60):  # one pass a minute for a day
+        w.rd.retry_pending(None, NOW + 60 * i)
+    # 10, 20, 40 min ... a day: 9 asks, not 144
+    assert len(calls) <= 10, len(calls)
+    assert radarr.deleted == []
+
+
+def test_a_copy_that_reads_right_with_l_missing_is_not_relinked_for_a_title_the_arr_deleted():
+    a = FakeArr()
+    try:
+        relinked = []
+        w = W(arrs_for(a), l_missing=lambda row: True, relink_l=lambda row: relinked.append(1) or True)
+        w.l_ok_ids = set()
+        w.verdict = "readable"
+        w.process(LOST_A)
+        assert relinked == [], "a title deleted in the arr came back"
+        assert w.state.rows["a"]["restore_note"] == rd.NOTE_NO_ITEM and "a" not in w.rd.pending(None)
+        assert a.deleted == [] and a.commands == []
+    finally:
+        a.close()
+
+
+def test_a_copy_that_reads_right_with_l_missing_is_not_relinked_beside_an_upgrade(radarr):
+    radarr.movies[0]["movieFile"] = {"id": 11, "path": "/share/Movies/Film (2020)/Film.Upgrade.2160p.mkv"}
+    relinked = []
+    w = W(arrs_for(radarr), l_missing=lambda row: True, relink_l=lambda row: relinked.append(1) or True)
+    w.l_ok_ids = set()
+    w.verdict = "readable"
+    w.process(LOST_A)
+    assert relinked == [], "the old release would sit beside the upgrade"
+    assert w.state.rows["a"]["restore_note"] == rd.NOTE_REPLACED and "a" not in w.rd.pending(None)
+    assert radarr.deleted == [] and radarr.commands == []
+
+
+def test_a_copy_that_reads_right_with_l_missing_is_relinked_under_the_id_lock(radarr):
+    """The arr still holds the file at L: L goes back, under the row's id lock (not while a restore
+    or promote holds it)."""
+    import contextlib
+
+    held, relinked = {"v": True}, []
+
+    @contextlib.contextmanager
+    def lock(db, id):
+        yield not held["v"]
+    w = W(arrs_for(radarr), l_missing=lambda row: True, id_lock=lock,
+          relink_l=lambda row: relinked.append(row["id"]) or True)
+    w.state.rows["a"].update(state="failed", restore_note=rd.NOTE_PENDING)
+    w.l_ok_ids = set()
+    w.verdict = "readable"
+    w.rd.mark_lost(None, "a", "a", "x")
+    w.process([])
+    assert relinked == [] and w.state.rows["a"]["state"] == "failed", "the lock holder is left alone"
+    held["v"] = False
+    w.process([], now=NOW + 601)
+    assert relinked == ["a"] and w.state.rows["a"]["state"] == "offloaded"
+    assert "a" not in w.rd.pending(None) and ("lost_recovered", "a") in w.alerts
+
+
+def test_a_copy_that_reads_right_but_l_cannot_be_told_alerts_once_and_backs_off(radarr):
+    calls = []
+    w = W(arrs_for(radarr))
+    w.l_ok_ids = set()
+    w.rd.confirm = lambda db, row: calls.append(1) or "readable"
+    w.process(LOST_A)
+    for i in range(1, 24 * 60):
+        w.rd.retry_pending(None, NOW + 60 * i)
+    assert len(calls) <= 10, len(calls)
+    assert [k for k, _ in w.alerts].count("lost_recover_blocked") == 1
+    assert w.state.rows["a"]["state"] == "offloaded" and radarr.deleted == []
