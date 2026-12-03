@@ -42,7 +42,14 @@ const (
 	readerStream                       // a Plex stream: waits for the middle; asks for it on its first read
 	readerBackground                   // the scanner and analysis jobs: reads the middle from the remote
 	readerOther                        // an unlisted or unreadable reader: handled like background, never asks for a promote
+	readerAlign                        // the live switch's audio match: reads the remote like background, but is never charged or refused
 )
+
+// alignComms names the readers that make the short, user-facing reads of the live
+// switch. They read the middle from the remote and never promote, but the daily byte
+// budget does not apply to them: a budget spent by a backup must not break a switch
+// someone is watching.
+var alignComms = []string{"watch-align"}
 
 type classEntry struct {
 	kind readerKind
@@ -58,6 +65,7 @@ type classifier struct {
 	names    map[string]struct{}
 	streams  map[string]struct{}
 	players  map[string]struct{}
+	align    map[string]struct{}
 
 	mu    sync.Mutex
 	cache map[uint32]classEntry
@@ -70,6 +78,7 @@ func newClassifier(procRoot string, comms []string) *classifier {
 	c := &classifier{procRoot: procRoot, names: commSet(comms), cache: map[uint32]classEntry{}}
 	c.streams = commSet(DefaultStreamComms)
 	c.players = commSet(DefaultPlayerComms)
+	c.align = commSet(alignComms)
 	return c
 }
 
@@ -108,7 +117,7 @@ func truncComm(s string) string {
 // remote: the scanner and analysis jobs, and every reader that is not listed (or cannot be read).
 func (c *classifier) background(ctx context.Context) bool {
 	k := c.kind(ctx)
-	return k == readerBackground || k == readerOther
+	return k == readerBackground || k == readerOther || k == readerAlign
 }
 
 // kind classifies the caller of the request in ctx. A request that carries no caller, or a server
@@ -116,8 +125,11 @@ func (c *classifier) background(ctx context.Context) bool {
 // does not know is readerOther.
 func (c *classifier) kind(ctx context.Context) readerKind {
 	caller, ok := fuse.FromContext(ctx)
-	if !ok || caller.Pid == 0 || len(c.names)+len(c.streams)+len(c.players) == 0 {
-		return readerPlayer
+	if !ok || len(c.names)+len(c.streams)+len(c.players) == 0 {
+		return readerPlayer // no caller at all (not a FUSE request), or nothing to tell readers apart by
+	}
+	if caller.Pid == 0 {
+		return readerOther // a request from another pid namespace (no pid: host): who it is is unknown
 	}
 	pid := caller.Pid
 	now := time.Now()
@@ -189,11 +201,17 @@ func (c *classifier) classify(tid uint32) readerKind {
 	if !ok {
 		return readerOther // cannot read it: not a reader that may promote
 	}
+	if _, al := c.align[truncComm(name)]; al {
+		return readerAlign
+	}
 	if _, bg := c.names[truncComm(name)]; bg {
 		return readerBackground
 	}
 	if pp, ok := c.ppid(pid); ok {
 		if pn, ok := c.comm(pp); ok {
+			if _, al := c.align[truncComm(pn)]; al {
+				return readerAlign
+			}
 			if _, bg := c.names[truncComm(pn)]; bg {
 				return readerBackground
 			}
@@ -235,21 +253,39 @@ var analysisFormats = map[string]bool{"null": true, "flac": true, "wav": true, "
 // a pipe they could be a client.
 var audioFormats = map[string]bool{"flac": true, "wav": true, "s16le": true}
 
+// optimizeDir is the folder name Plex's Optimize writes its versions into.
+const optimizeDir = "/Plex Versions/"
+
 var trackWav = regexp.MustCompile(`^track-\d+\.wav$`)
 
 // analysisJob reports whether a Plex Transcoder command line is one of Plex's
 // analysis jobs, which read the file but send nothing to a client:
+//
 //   - loudness: "-af loudnorm=... -f null -"
+//
 //   - intro and credits markers: mono 8 kHz audio, "-f flac" to a file
 //     (under .../Transcode/Detection/ in 1.43)
+//
 //   - voice activity: 16 kHz mono PCM written to track-NNNN.wav
+//
 //   - video preview thumbnails: keyframes to .../Contents/Indexes/tmp/img-%06d.jpg,
 //     with no -f at all
+//
 //   - any "-f image2" output (chapter and scan thumbnails)
+//
+//   - Optimize ("Optimize Versions"): the transcode writes its output under a "Plex Versions"
+//     folder, whatever its -f is. It is a background job: it reads the whole file, nobody is
+//     waiting for it, and it is charged to the daily budget. A Plex download or sync
+//     conversion writes elsewhere and stays a stream: someone asked for that file.
 //
 // A command line that also names any other muxer is a player, and so is one
 // that matches none of these.
 func analysisJob(args []string) bool {
+	for _, a := range args {
+		if strings.Contains(a, optimizeDir) {
+			return true
+		}
+	}
 	job, audio, pipe := false, false, false
 	for i, a := range args {
 		if a == "-f" && i+1 < len(args) {

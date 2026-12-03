@@ -429,11 +429,14 @@ func TestStreamVerifiedBadChunkFailsAfterOneRefetch(t *testing.T) {
 	}
 }
 
-func TestStreamPendingServesGoodAndRefusesZeroRun(t *testing.T) {
+// A pending manifest has no hash to check a chunk against. A zero run is fetched once more; a
+// remote that now answers right is served, and one that answers the same is served too: zeros
+// alone never fail a read (U4).
+func TestStreamPendingServesZeroRunAfterOneRefetch(t *testing.T) {
 	const cs = 1 << 20
 	data := randomData(streamTestSize, 11)
 	rs := newRangeServer(t, data)
-	rs.zero(2*cs, 3*cs, 1000)
+	rs.zero(2*cs, 3*cs, 1000) // the same zeros every time
 	r := newTestRemote(t, rs, nil)
 	ck := &chunkCheck{base: 0, size: cs, pending: true}
 	s := r.newVerifiedStream("x", testRemote, 0, streamTestSize, ck)
@@ -442,11 +445,27 @@ func TestStreamPendingServesGoodAndRefusesZeroRun(t *testing.T) {
 	if err := s.readAt(context.Background(), p, cs); err != nil || !bytes.Equal(p, data[cs:cs+1000]) {
 		t.Fatalf("good chunk before its hash exists: %v", err)
 	}
-	err := s.readAt(context.Background(), p, 2*cs+5)
-	var zr *zeroRunError
-	var bc *badChunkError
-	if !errors.As(err, &zr) || errors.As(err, &bc) {
-		t.Fatalf("got %v, want a zero run error and no bad chunk", err)
+	if err := s.readAt(context.Background(), p, 2*cs+5); err != nil || !bytes.Equal(p, make([]byte, 1000)) {
+		t.Fatalf("a chunk that really is zeros must be served: %v", err)
+	}
+	if r.m.PendingZeroRuns.Load() != 1 {
+		t.Errorf("zero-run chunks counted = %d, want 1", r.m.PendingZeroRuns.Load())
+	}
+}
+
+// A zero run the provider only returned once (a transient hole) is replaced by the second fetch.
+func TestStreamPendingTransientZeroRunIsRefetched(t *testing.T) {
+	const cs = 1 << 20
+	data := randomData(streamTestSize, 11)
+	rs := newRangeServer(t, data)
+	rs.zero(2*cs, 3*cs, 1) // only the first request sees zeros
+	r := newTestRemote(t, rs, nil)
+	ck := &chunkCheck{base: 0, size: cs, pending: true}
+	s := r.newVerifiedStream("x", testRemote, 0, streamTestSize, ck)
+	defer s.Close()
+	p := make([]byte, 1000)
+	if err := s.readAt(context.Background(), p, 2*cs+5); err != nil || !bytes.Equal(p, data[2*cs+5:2*cs+1005]) {
+		t.Fatalf("transient zero run: %v", err)
 	}
 }
 

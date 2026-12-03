@@ -23,7 +23,14 @@ var (
 	errFillFailed  = errors.New("promote failed")
 	errWaitTimeout = errors.New("no progress from the promote")
 	errNoData      = errors.New("range is not on disk and nothing is filling it")
+	// errFillStalled: the promote has listed nothing new for TIERFS_FILL_STALL_S (no runner, or a
+	// crash loop). The read goes to the remote instead of waiting out TIERFS_WAIT_S.
+	errFillStalled = errors.New("the promote is not making progress")
 )
+
+// stallMemory is how long a stalled promote is remembered: reads in that time go to the
+// remote at once instead of each waiting out the stall again, until the fill file moves.
+const stallMemory = 10 * time.Minute
 
 // Linux lseek whence values. They are fixed numbers there; the syscall package
 // does not export them for every platform tierfs builds on.
@@ -134,54 +141,105 @@ func (h *handle) manifestGone() bool {
 // handle is open; the fd is looked at again after every wait, and a read only
 // goes ahead on the very fd the wait was for, so a swap in between waits again
 // (the fill view is reset by the swap) instead of reading zeros from a new hole.
-func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) error {
+// It reports true when the bytes came from the remote: the promote finished and took the stub's
+// name away, or it makes no progress (U7), so the verified remote has them.
+func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, error) {
 	n := int64(len(p))
 	first, last := h.ck.alignDown(off), h.ck.alignDown(off+n-1)
-	for try := 0; try < 4; try++ {
+	began := time.Now()
+	for try := 0; try < 4; {
 		if h.closed.Load() {
-			return errHandleClosed
+			return false, errHandleClosed
 		}
 		stub, err := h.freshStub() // the promote may have rebuilt the stub since open
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !h.allDone.Load() || h.holeIn(off, n) {
 			if err := h.waitChunks(ctx, first, last, off, n); err != nil {
-				if errors.Is(err, errNoData) && h.stubPathGone() {
-					// The promote finished and took the stub's name away, but this fd is the
-					// old inode and still has holes: the verified remote has the bytes.
-					return h.readMid(ctx, p, off)
+				if (errors.Is(err, errNoData) && h.stubPathGone()) || errors.Is(err, errFillStalled) {
+					// Either the promote finished and took the stub's name away (this fd is the
+					// old inode and still has holes), or nothing is filling it any more: the
+					// verified remote has the bytes.
+					return true, h.readMid(ctx, p, off, false)
 				}
-				return err
+				return false, err
 			}
 		}
 		if cur, err := h.freshStub(); err != nil {
-			return err
+			return false, err
 		} else if cur != stub {
+			try++
 			continue // rebuilt while waiting: the listed chunks are in the new inode
 		}
-		if !h.allDone.Load() {
+		if !h.allDone.Load() && h.exactHole(stub, first, last) {
 			// Whatever the fill view says, never read a hole from the exact fd in hand.
-			h.seekMu.Lock()
-			hole := holeInFile(stub, off, n)
-			h.seekMu.Unlock()
-			if hole {
-				if h.stubPathGone() {
-					return h.readMid(ctx, p, off)
-				}
-				h.fill.reset() // the listed chunks are not in this inode: ask the fill file again
-				continue
+			if h.stubPathGone() {
+				return true, h.readMid(ctx, p, off, false)
 			}
+			// The fill file lists chunks the inode in hand does not have yet (the promote renamed
+			// a rebuilt stub into place and has not removed the old fill file). That is a wait,
+			// not a failure: ask the fill file again after a poll.
+			h.fill.reset()
+			if time.Since(began) >= h.srv.cfg.WaitTimeout {
+				h.srv.m.WaitTimeouts.Add(1)
+				return false, errWaitTimeout
+			}
+			t := time.NewTimer(h.srv.cfg.FillPoll)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return false, ctx.Err()
+			case <-t.C:
+			}
+			continue
 		}
 		if _, err := stub.ReadAt(p, off); err != nil {
-			return err
+			return false, err
 		}
 		if cur := h.stubFile(); cur != stub {
+			try++
 			continue // swapped during the read: do not trust bytes from the old inode
 		}
-		return nil
+		return false, nil
 	}
-	return errNoData
+	return false, errNoData
+}
+
+// exactHole reports whether any chunk in [first, last] has a hole in this very fd. A chunk
+// seen whole once stays whole (the promote only adds), so each chunk is looked at once per fd:
+// no lseek per read while the stub is being written.
+func (h *handle) exactHole(stub *os.File, first, last int64) bool {
+	h.okMu.Lock()
+	seen := h.okChunks[stub]
+	all := seen != nil
+	for c := first; all && c <= last; c += h.ck.size {
+		_, ok := seen[c]
+		all = ok
+	}
+	h.okMu.Unlock()
+	if all {
+		return false
+	}
+	end := min(last+h.ck.size, h.m.MidEnd())
+	h.seekMu.Lock()
+	hole := holeInFile(stub, first, end-first)
+	h.seekMu.Unlock()
+	if hole {
+		return true
+	}
+	h.okMu.Lock()
+	if h.okChunks == nil {
+		h.okChunks = map[*os.File]map[int64]struct{}{}
+	}
+	if h.okChunks[stub] == nil {
+		h.okChunks[stub] = map[int64]struct{}{}
+	}
+	for c := first; c <= last; c += h.ck.size {
+		h.okChunks[stub][c] = struct{}{}
+	}
+	h.okMu.Unlock()
+	return false
 }
 
 // stubPathGone reports whether the stub's name no longer exists (the promote
@@ -201,6 +259,14 @@ func (h *handle) waitChunks(ctx context.Context, first, last, off, n int64) erro
 		return nil
 	}
 	srv := h.srv
+	if sa := h.stalledAt.Load(); sa != 0 && time.Since(time.Unix(0, sa)) < stallMemory && !h.fill.lastProgress().After(time.Unix(0, sa)) {
+		// The promote was found stalled a moment ago and has listed nothing since: do not wait it
+		// out again. The want still goes out, so a runner that comes back picks it up.
+		if miss, ok := h.firstMissing(first, last); ok {
+			h.sendWant(miss, true)
+		}
+		return errFillStalled
+	}
 	start, sent := now, now
 	srv.m.WaitReads.Add(1)
 	srv.m.WaitingReads.Add(1)
@@ -232,6 +298,11 @@ func (h *handle) waitChunks(ctx context.Context, first, last, off, n int64) erro
 		since := start
 		if lp := h.fill.lastProgress(); lp.After(since) {
 			since = lp
+		}
+		if st := srv.cfg.FillStall; st > 0 && st < srv.cfg.WaitTimeout && time.Since(since) >= st {
+			srv.m.FillStalls.Add(1)
+			h.stalledAt.Store(time.Now().UnixNano())
+			return errFillStalled
 		}
 		if time.Since(since) >= srv.cfg.WaitTimeout {
 			srv.m.WaitTimeouts.Add(1)

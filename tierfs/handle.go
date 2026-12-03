@@ -60,6 +60,11 @@ type handle struct {
 	wantMu  sync.Mutex
 	hasWant bool
 	lastW   int64
+
+	stalledAt atomic.Int64 // unix ns of the last time a wait for the promote gave up with no progress
+
+	okMu     sync.Mutex
+	okChunks map[*os.File]map[int64]struct{} // chunks already seen hole-free on that exact fd
 }
 
 // openStub opens the stub by path. The path is a name in an admin-controlled
@@ -151,31 +156,31 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 	var total int64
 	kind := h.srv.class.kind(ctx)
 	// The scanner, analysis jobs and every reader nobody listed read the middle from the remote.
-	background := kind == readerBackground || kind == readerOther
+	background := kind == readerBackground || kind == readerOther || kind == readerAlign
+	// Their remote bytes are charged to the daily budget, except the live switch's.
+	budgeted := background && kind != readerAlign
 	if kind == readerStream {
 		h.wantNow() // someone pressed play: ask for the middle now, not at the end of the head
 	}
 	for _, sg := range segs {
 		p := dest[sg.Off-off : sg.Off-off+sg.N]
 		if sg.Kind == Mid && !background && !m.Pending {
-			if err := h.readPlayerMid(ctx, p, sg.Off); err != nil {
+			viaRemote, err := h.readPlayerMid(ctx, p, sg.Off)
+			if err != nil {
 				if ctx.Err() != nil {
 					return nil, syscall.EINTR
 				}
 				log.Printf("read %s: offset %d: %v", m.ID, sg.Off, err)
 				return nil, syscall.EIO
 			}
-			h.local.Add(sg.N)
-			h.srv.m.BytesLocal.Add(sg.N)
-		} else if sg.Kind == Mid {
-			if background && !h.srv.bgBudget.Allow() {
-				// The daily byte budget of the readers that are not watching is spent:
-				// refuse at once rather than pull more from the provider or hang.
-				h.srv.m.BgRefused.Add(1)
-				log.Printf("read %s: offset %d: %v", m.ID, sg.Off, errBgBudget)
-				return nil, syscall.EIO
+			if viaRemote {
+				h.countRemote(sg.N)
+			} else {
+				h.local.Add(sg.N)
+				h.srv.m.BytesLocal.Add(sg.N)
 			}
-			if err := h.readMid(ctx, p, sg.Off); err != nil {
+		} else if sg.Kind == Mid {
+			if err := h.readMid(ctx, p, sg.Off, budgeted); err != nil {
 				if ctx.Err() != nil {
 					return nil, syscall.EINTR
 				}
@@ -187,16 +192,17 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 				if errors.Is(err, errSlotTimeout) {
 					h.srv.ev.EmitSlotTimeout(m.ID)
 				}
+				if errors.Is(err, errBgBudget) {
+					h.srv.m.BgRefused.Add(1)
+				}
 				log.Printf("read %s: offset %d: %v", m.ID, sg.Off, err)
 				return nil, syscall.EIO
 			}
-			h.remote.Add(sg.N)
-			h.srv.m.BytesRemote.Add(sg.N)
-			if background {
-				h.srv.chargeBg(kind, sg.N)
-			}
-			if h.remoteSeen.CompareAndSwap(false, true) {
-				h.srv.ev.Emit(m.ID, "remote_read", h.local.Load(), h.remote.Load())
+			h.countRemote(sg.N)
+			if kind == readerOther {
+				h.srv.m.BytesOther.Add(sg.N)
+			} else if background {
+				h.srv.m.BytesBg.Add(sg.N)
 			}
 		} else {
 			if _, err := h.headTailStub().ReadAt(p, sg.Off); err != nil {
@@ -206,11 +212,14 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 			h.local.Add(sg.N)
 			h.srv.m.BytesLocal.Add(sg.N)
 			if sg.Kind == Head {
-				if background && h.srv.bgBudget.Allow() {
-					h.maybeWarm(sg.Off + sg.N)
-				} else {
+				switch {
+				case !background:
 					h.maybeWant(sg.Off + sg.N)
+				case !budgeted || h.srv.bgBudget.Allow():
+					h.maybeWarm(sg.Off+sg.N, budgeted)
 				}
+				// A background or unlisted reader never writes a want: with the budget spent it
+				// does nothing, so it cannot start a whole-file promote from the provider.
 			}
 		}
 		total += sg.N
@@ -218,12 +227,28 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 	return fuse.ReadResultData(dest[:total]), 0
 }
 
-func (h *handle) newStream(off int64) *stream {
-	return h.startStream(off, false)
+// countRemote counts n bytes served from the remote, and the first time on this
+// handle says so in the event log.
+func (h *handle) countRemote(n int64) {
+	h.remote.Add(n)
+	h.srv.m.BytesRemote.Add(n)
+	if h.remoteSeen.CompareAndSwap(false, true) {
+		h.srv.ev.Emit(h.m.ID, "remote_read", h.local.Load(), h.remote.Load())
+	}
 }
 
-func (h *handle) startStream(off int64, warm bool) *stream {
-	s := h.srv.remote.startStream(h.m.ID, h.m.RemotePath, h.ck.alignDown(off), h.m.MidEnd(), h.ck, warm)
+func (h *handle) newStream(off int64, budgeted bool) *stream {
+	return h.startStream(off, false, budgeted)
+}
+
+// startStream starts a remote stream. A budgeted one (opened for a background or
+// unlisted reader) is charged with every byte it receives, the read-ahead included.
+func (h *handle) startStream(off int64, warm, budgeted bool) *stream {
+	var bud *byteBudget
+	if budgeted {
+		bud = h.srv.bgBudget
+	}
+	s := h.srv.remote.startStream(h.m.ID, h.m.RemotePath, h.ck.alignDown(off), h.m.MidEnd(), h.ck, warm, bud)
 	h.st = s
 	h.cur.Store(s)
 	return s
@@ -300,7 +325,7 @@ func (h *handle) pickStream(off int64) bool {
 // maybeWarm starts the remote stream at head_len once a head read gets within
 // the last quarter of the head, so the middle is already flowing when the
 // reader gets there.
-func (h *handle) maybeWarm(readEnd int64) {
+func (h *handle) maybeWarm(readEnd int64, budgeted bool) {
 	if readEnd < h.m.HeadLen*3/4 || !h.mu.TryLock() {
 		return
 	}
@@ -317,14 +342,19 @@ func (h *handle) maybeWarm(readEnd int64) {
 		return
 	}
 	h.demoteStream()
-	h.startStream(h.m.HeadLen, true)
+	h.startStream(h.m.HeadLen, true, budgeted)
 }
 
-func (h *handle) readMid(ctx context.Context, p []byte, off int64) error {
+// readMid reads the middle from the remote. A budgeted read is refused at once, with no
+// remote request, when the daily byte budget is spent.
+func (h *handle) readMid(ctx context.Context, p []byte, off int64, budgeted bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed.Load() {
 		return errHandleClosed
+	}
+	if budgeted && !h.srv.bgBudget.Allow() {
+		return errBgBudget
 	}
 	if h.lastErr != nil && time.Since(h.lastErrAt) < failCooldown && h.ck.alignDown(off) == h.lastErrAt0 {
 		return h.lastErr // only the region that just failed fails fast
@@ -332,7 +362,7 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64) error {
 	for attempt := 0; attempt < 4; attempt++ {
 		if !h.pickStream(off) {
 			h.demoteStream() // keep the old one for a second read position
-			h.newStream(off)
+			h.newStream(off, budgeted)
 		}
 		err := h.st.readAt(ctx, p, off)
 		if err == nil {
@@ -344,6 +374,12 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64) error {
 			return err
 		}
 		h.dropStream()
+		if errors.Is(err, errBgBudget) {
+			if budgeted {
+				return err
+			}
+			continue // a background reader's stream ran dry; this reader is not charged: start its own
+		}
 		if errors.Is(err, errStreamClosed) || errors.Is(err, errOutOfWindow) {
 			if h.closed.Load() {
 				return errHandleClosed
@@ -394,16 +430,4 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	h.srv.m.OpenHandles.Add(-1)
 	h.srv.ev.Emit(h.m.ID, "close", h.local.Load(), h.remote.Load())
 	return 0
-}
-
-// chargeBg counts remote bytes served to a background or unlisted reader
-// against the daily budget.
-func (s *Server) chargeBg(kind readerKind, n int64) {
-	if kind == readerOther {
-		s.m.BytesOther.Add(n)
-	} else {
-		s.m.BytesBg.Add(n)
-	}
-	s.bgBudget.Charge(n)
-	s.m.BgBudgetLeft.Store(s.bgBudget.Left())
 }

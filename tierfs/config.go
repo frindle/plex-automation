@@ -109,6 +109,14 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		}
 		c.BgBytesPerDay = n
 	}
+	c.BgBudgetFile = strings.TrimSpace(getenv("TIERFS_BG_BUDGET_FILE"))
+	if v := getenv("TIERFS_FILL_STALL_S"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return c, errors.New("TIERFS_FILL_STALL_S must be a positive number of seconds")
+		}
+		c.FillStall = time.Duration(n) * time.Second
+	}
 	if v := getenv("TIERFS_WAIT_S"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {

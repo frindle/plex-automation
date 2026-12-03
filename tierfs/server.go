@@ -44,6 +44,12 @@ type Config struct {
 	// BgBytesPerDay caps the remote bytes the background and unlisted readers
 	// may pull in a rolling 24 hours (0: DefaultBgBytesPerDay, negative: none).
 	BgBytesPerDay int64
+	// BgBudgetFile holds the day's count (keys day, spent_bytes, limit_bytes); "" means
+	// bg_budget.json in the manifests folder.
+	BgBudgetFile string
+	// FillStall: a player waiting on the promote with no new fill line for this long reads the
+	// remote instead (0: 30s; ignored when it is not below WaitTimeout).
+	FillStall time.Duration
 }
 
 type entry struct {
@@ -109,8 +115,15 @@ func New(cfg Config) (*Server, error) {
 	if cfg.BgBytesPerDay == 0 {
 		cfg.BgBytesPerDay = DefaultBgBytesPerDay
 	}
+	if cfg.FillStall <= 0 {
+		cfg.FillStall = 30 * time.Second
+	}
+	if cfg.BgBudgetFile == "" {
+		cfg.BgBudgetFile = filepath.Join(cfg.Manifests, DefaultBgBudgetFile)
+	}
 	m := &Metrics{}
-	m.BgBudgetLeft.Store(max(cfg.BgBytesPerDay, 0))
+	bud := newPersistentBudget(cfg.BgBytesPerDay, cfg.BgBudgetFile)
+	m.BgLeft = bud.Left
 	r, err := NewRemote(cfg.Remote, m)
 	if err != nil {
 		return nil, err
@@ -120,7 +133,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("events: %w", err)
 	}
 	return &Server{
-		cfg: cfg, m: m, bgBudget: newByteBudget(cfg.BgBytesPerDay), remote: r, ev: ev, class: newClassifier(cfg.ProcRoot, cfg.BackgroundComms).withStreams(cfg.StreamComms).withPlayers(cfg.PlayerComms),
+		cfg: cfg, m: m, bgBudget: bud, remote: r, ev: ev, class: newClassifier(cfg.ProcRoot, cfg.BackgroundComms).withStreams(cfg.StreamComms).withPlayers(cfg.PlayerComms),
 		entries: map[string]*entry{}, badSeen: map[string]string{}, cache: map[string]*cached{},
 		stop: make(chan struct{}),
 	}, nil

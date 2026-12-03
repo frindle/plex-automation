@@ -1,89 +1,142 @@
 package tierfs
 
 import (
+	"encoding/json"
 	"errors"
+	"log"
+	"os"
 	"sync"
 	"time"
 )
 
 // DefaultBgBytesPerDay is the most remote bytes the background and unlisted
-// readers may pull in a rolling 24 hours (TIERFS_BG_BYTES_PER_DAY). A whole-file
-// analysis of a remux is tens of GiB, so a library-wide Analyze would otherwise
-// move terabytes from the provider.
+// readers may fetch from the provider in one UTC day (TIERFS_BG_BYTES_PER_DAY).
+// A whole-file analysis of a remux is tens of GiB, so a library-wide Analyze
+// would otherwise move terabytes from the provider.
 const DefaultBgBytesPerDay int64 = 100 << 30
 
-const (
-	budgetWindow  = 24 * time.Hour
-	budgetBuckets = 48 // half-hour buckets
-)
+// DefaultBgBudgetFile is the file name of the persisted counter, inside the
+// manifests folder unless TIERFS_BG_BUDGET_FILE says otherwise. The manifest
+// scan skips this name.
+const DefaultBgBudgetFile = "bg_budget.json"
 
 var errBgBudget = errors.New("background remote byte budget spent")
 
-// byteBudget is a rolling-window byte counter. Only the readers that are not
-// watching (readerBackground, readerOther) are charged; a player or a Plex
-// stream is never refused.
+// budgetState is the file's content. day is the UTC date the count is for;
+// another reader (the alerts wiring) treats a file of an earlier day as zero.
+type budgetState struct {
+	Day        string `json:"day"`
+	SpentBytes int64  `json:"spent_bytes"`
+	LimitBytes int64  `json:"limit_bytes"`
+}
+
+// byteBudget counts the bytes fetched from the remote on behalf of readers
+// that are not watching (readerBackground, readerOther), per UTC day. It is
+// written to a file after every charge and read back at start, so a restart or
+// a crash loop does not hand out a fresh budget. A player or a Plex stream is
+// never charged or refused.
 type byteBudget struct {
 	mu     sync.Mutex
 	limit  int64 // <= 0: nothing may be read
 	now    func() time.Time
-	bucket [budgetBuckets]int64
-	stamp  [budgetBuckets]int64 // bucket number each slot holds
+	path   string // "": memory only
+	day    string
+	spent  int64
+	warned bool
 }
 
 func newByteBudget(limit int64) *byteBudget {
 	return &byteBudget{limit: limit, now: time.Now}
 }
 
-func (b *byteBudget) slot() (int, int64) {
-	n := b.now().UnixNano() / int64(budgetWindow/budgetBuckets)
-	return int(n % budgetBuckets), n
-}
-
-// usedLocked sums the buckets still inside the window. b.mu must be held.
-func (b *byteBudget) usedLocked() int64 {
-	_, cur := b.slot()
-	var sum int64
-	for i := range b.bucket {
-		if b.stamp[i] > cur-budgetBuckets && b.stamp[i] <= cur {
-			sum += b.bucket[i]
+// newPersistentBudget is newByteBudget backed by the file at path. A file of an
+// earlier day starts a new day; a file that exists but cannot be read counts as
+// a spent day (never as an unlimited one), and is rewritten.
+func newPersistentBudget(limit int64, path string) *byteBudget {
+	b := newByteBudget(limit)
+	b.path = path
+	if path == "" {
+		return b
+	}
+	raw, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		log.Printf("background budget file unreadable (%v): treating today's budget as spent", err)
+		b.rollLocked()
+		b.spent = max(limit, 1)
+		b.persistLocked()
+	default:
+		var st budgetState
+		if err := json.Unmarshal(raw, &st); err != nil || st.Day == "" || st.SpentBytes < 0 {
+			log.Printf("background budget file is not valid: treating today's budget as spent")
+			b.rollLocked()
+			b.spent = max(limit, 1)
+			b.persistLocked()
+		} else if st.Day == b.today() {
+			b.day, b.spent = st.Day, st.SpentBytes
 		}
 	}
-	return sum
+	return b
 }
 
-// Used is the bytes charged in the last 24 hours.
+func (b *byteBudget) today() string { return b.now().UTC().Format("2006-01-02") }
+
+// rollLocked starts a new day's count when the date changed. b.mu must be held.
+func (b *byteBudget) rollLocked() {
+	if d := b.today(); d != b.day {
+		b.day, b.spent = d, 0
+	}
+}
+
+// persistLocked writes the state file (temp file, then rename). A failure is
+// logged once; the count in memory still holds for this process.
+func (b *byteBudget) persistLocked() {
+	if b.path == "" {
+		return
+	}
+	raw, _ := json.Marshal(budgetState{Day: b.day, SpentBytes: b.spent, LimitBytes: max(b.limit, 0)})
+	tmp := b.path + ".tmp"
+	err := os.WriteFile(tmp, raw, 0o644)
+	if err == nil {
+		err = os.Rename(tmp, b.path)
+	}
+	if err != nil && !b.warned {
+		b.warned = true
+		log.Printf("background budget file not written: %v", err)
+	}
+}
+
+// Used is the bytes charged today.
 func (b *byteBudget) Used() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.usedLocked()
+	b.rollLocked()
+	return b.spent
 }
 
-// Left is how many bytes may still be charged (never negative).
+// Left is how many bytes may still be charged today (never negative).
 func (b *byteBudget) Left() int64 {
 	if b.limit <= 0 {
 		return 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if l := b.limit - b.usedLocked(); l > 0 {
-		return l
-	}
-	return 0
+	b.rollLocked()
+	return max(b.limit-b.spent, 0)
 }
 
 // Allow reports whether a read may start: some budget is left.
 func (b *byteBudget) Allow() bool { return b.Left() > 0 }
 
-// Charge adds n bytes that were just read.
+// Charge adds n bytes that were just fetched, and writes the state file.
 func (b *byteBudget) Charge(n int64) {
 	if n <= 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	i, cur := b.slot()
-	if b.stamp[i] != cur {
-		b.stamp[i], b.bucket[i] = cur, 0
-	}
-	b.bucket[i] += n
+	b.rollLocked()
+	b.spent += n
+	b.persistLocked()
 }

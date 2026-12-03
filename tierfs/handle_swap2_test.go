@@ -176,7 +176,7 @@ func TestCancelledReadKeepsStream(t *testing.T) {
 	cancel()
 	p := make([]byte, 4096)
 	// Past what the stream holds, so the read has to wait and sees the cancel.
-	err := h.readMid(ctx, p, end+4096)
+	err := h.readMid(ctx, p, end+4096, false)
 	if err == nil {
 		t.Skip("the stream had that data already")
 	}
