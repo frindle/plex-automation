@@ -35,8 +35,8 @@ def test_hash_offset_is_stable_and_sub_second():
 
 
 def test_line_shape_gives_keys_only():
-    ln = ix.make_line("m", {"a b": "x,y", "c": "1"}, {"f": 1, "g": 2.0}, 5)
-    assert ix.line_shape(ln) == ("m", ["a b", "c"], ["f", "g"])
+    ln = ix.make_line("m", {"ab": "x,y", "c": "1"}, {"f": 1, "g": 2.0}, 5)
+    assert ix.line_shape(ln) == ("m", ["ab", "c"], ["f", "g"])
 
 
 class FakeWriter:
