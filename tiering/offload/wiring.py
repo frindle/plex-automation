@@ -133,6 +133,17 @@ def weekly_from_env(env=None):
     return run
 
 
+def doubt_from_env(env=None):
+    """``doubt(keys) -> int``: ``qualify.doubt_uploads`` on the shared indexer client, for the
+    uploads AltMount failed to import on a night that was not an AltMount incident. Nothing
+    is imported or built until the first call."""
+    e = dict(os.environ if env is None else env)
+
+    def run(keys):
+        return _mod("qualify").doubt_uploads(clients(e).indexers, keys)
+    return run
+
+
 def altmount_ok_from_env(env=None):
     """``ok() -> bool``: AltMount's WebDAV answers a listing of its root."""
     e = dict(os.environ if env is None else env)
