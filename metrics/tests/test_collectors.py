@@ -77,6 +77,7 @@ def test_history_no_titles_hashes_in_tags():
     ("1", "1"), ("129", "1"), ("128", "0"), ("512", "0"),
     ("G_Freeleech", "1"), ("G_Freeleech, G_Scene", "1"), ("G_Scene, G_Freeleech", "1"),
     ("G_Freeleech75", "0"), ("G_Freeleech25, G_Scene", "0"), ("G_Scene", "0"), ("", "0"), ("none", "0"),
+    ("Freeleech", "1"), ("Internal, Freeleech", "1"), ("Freeleech75", "0"), ("Freeleech25, Scene", "0"), ("Halfleech", "0"),
 ])
 def test_freeleech_forms(flags, want):
     assert c.freeleech_of(flags) == want

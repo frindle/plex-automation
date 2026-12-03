@@ -88,7 +88,10 @@ def protocol_of(rec):
 
 
 def freeleech_of(flags):
-    """indexerFlags as int, numeric string, or enum names joined with ', ' -> '1' only for G_Freeleech (bit 0)."""
+    """indexerFlags as int, numeric string, or enum names joined with ', ' -> '1' only for full freeleech (bit 0).
+
+    Radarr names that flag G_Freeleech, Sonarr names it Freeleech; Freeleech75/25 and Halfleech are not freeleech.
+    """
     if flags is None or isinstance(flags, bool):
         return "0"
     if isinstance(flags, (int, float)):
@@ -98,7 +101,7 @@ def freeleech_of(flags):
     s = str(flags).strip()
     if re.fullmatch(r"\d+", s):
         return "1" if int(s) & 1 else "0"
-    return "1" if "G_Freeleech" in [x.strip() for x in re.split(r"[,|]", s)] else "0"
+    return "1" if {"G_Freeleech", "Freeleech"} & {x.strip() for x in re.split(r"[,|]", s)} else "0"
 
 
 def resolution_of(quality):
