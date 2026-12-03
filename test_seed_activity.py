@@ -21,6 +21,11 @@ def tor(**kw):
 
 # ── snapshot ─────────────────────────────────────────────────────────────────
 
+def test_seed_floor_covers_tracker_hnr_minimum():
+    aw = __import__('arr-webhook')
+    assert aw.TL_HNR_DAYS == 14 and aw.SEED_DAYS >= aw.TL_HNR_DAYS
+
+
 def test_first_sample_recorded():
     st = sa.snapshot({'hashes': {}}, {'h1': tor(total_uploaded=5)}, NOW)
     assert st['hashes']['h1']['s'] == [[NOW, 5]]

@@ -1,8 +1,8 @@
 """Per-torrent upload history and a safe-to-remove verdict for the Deluge set. Pure logic plus JSON state I/O
 (like deluge_trim.py); arr-webhook.py fetches the torrents, calls these, and serves the report.
 
-Why: a bulk cleanup once removed torrents that were still uploading daily. The private tracker's hit-and-run rule is
-secondhand (1:1 ratio or a class minimum seed time of at most 10 days), and the SEED_DAYS floor already covers it, so
+Why: a bulk cleanup once removed torrents that were still uploading daily. The private tracker's hit-and-run minimum is
+14 days of seeding (arr-webhook TL_HNR_DAYS); the SEED_DAYS floor (21) is a deliberate margin over it, so
 "safe to remove" here means: past the seed floor AND idle (no upload for active_days).
 
 Only counts, hashes, an allowlisted label and a tracker class (tl / other) ever leave this module: no names, paths

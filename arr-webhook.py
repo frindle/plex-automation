@@ -675,6 +675,9 @@ SEED_KEEP_TOP_EARNERS = int(os.environ.get('SEED_KEEP_TOP_EARNERS', '30'))
 # time_since_upload), even past the SEED_DAYS floor; the same window is the `active` verdict of the seed-activity
 # report (GET /seed-activity). 0 turns the guard and the verdict off. See seed_activity.py.
 SEED_ACTIVE_DAYS = int(os.environ.get('SEED_ACTIVE_DAYS', '14'))
+# The private tracker's hit-and-run minimum seeding time, in days (the tracker's rule, as the owner reports it).
+# SEED_DAYS is the deliberate safety margin above it; a test pins SEED_DAYS >= TL_HNR_DAYS at the defaults.
+TL_HNR_DAYS = int(os.environ.get('TL_HNR_DAYS', '14'))
 SEED_ACTIVITY_INTERVAL = int(os.environ.get('SEED_ACTIVITY_INTERVAL', '21600'))
 SEED_ACTIVITY_STATE = os.environ.get('SEED_ACTIVITY_STATE', '/data/seed_activity_state.json')
 SEED_ACTIVITY_REPORT = os.environ.get('SEED_ACTIVITY_REPORT', '/data/seed_activity_report.json')

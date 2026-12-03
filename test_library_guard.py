@@ -199,7 +199,7 @@ def test_remove_downloads_low_seed_time():
 
 def test_remove_library_seed_remove_data_false():
     """remove_torrent with remove_data=False on a library path."""
-    setup({'H': {'save_path': '/data/Media/Movies/X (2020)', 'seeding_time': 60*86400}})
+    setup({'H': {'save_path': '/data/Media/Movies/X (2020)', 'seeding_time': 60*86400, 'time_since_upload': -1}})
     aw.remove_torrent('H', remove_data=False)
     removes = called('core.remove_torrent')
     assert removes == [['H', False]]
