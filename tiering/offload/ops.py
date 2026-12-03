@@ -1788,6 +1788,8 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
         if bad > len(mismatch_pauses) or _mono() - started >= retry_s > 0:
             raise ChunkMismatch(off)  # the re-reads are used up, or this copy's time is
         pause = mismatch_pauses[bad - 1]
+        if retry_s > 0:
+            pause = max(0.0, min(pause, retry_s - (_mono() - started)))  # never past this copy's time
         log.warning("chunk at %d: wrong bytes; reading it again in %.0fs", off, pause)
         if abort is not None:
             if abort.wait(pause):  # a cancelled promote or a twin switch does not sit out the pause

@@ -550,14 +550,21 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         return qmod.stat_status(path, qmod.present(
             (("secondary", c.stat_secondary), ("primary", c.stat_primary))))
 
-    def stat_each(path):
-        # the same check per provider ({label: ok | missing | unchecked}): an article missing on one
-        # provider and present on the other is a readable copy, not a lost one
+    def _providers():
         qmod = importlib.import_module(f"{__package__}.qualify")
         c = importlib.import_module(f"{__package__}.wiring").clients()
-        return {label: qmod.stat_status(path, [(label, fn)])
-                for label, fn in qmod.present((("secondary", c.stat_secondary),
-                                               ("primary", c.stat_primary)))}
+        return qmod, qmod.present((("secondary", c.stat_secondary), ("primary", c.stat_primary)))
+
+    def stat_each(path):
+        # the same check per provider ({label: {status, missing_ids}}): an article missing on one
+        # provider and present on the other is a readable copy, and two providers each lacking a
+        # different article read every article from the other one: not a lost one
+        qmod, provs = _providers()
+        return qmod.stat_detail(path, provs)
+
+    def stat_ids(ids):
+        qmod, provs = _providers()
+        return qmod.stat_ids(ids, provs)
 
     def fix_nzb(raw):
         # a RAR set whose labels disagree with its volume headers: read the headers from the
@@ -598,6 +605,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
             importer = altmount.ImportClient(reader=reader)
             return lostcheck.confirm(db, row, state=st, reader=reader, importer=importer,
                                      manifest_dir=cfg.manifests, stat_nzb=stat_each,
+                                     stat_ids=stat_ids,
                                      recheck=recheck_verdict, read_nzb=ops._read_restore_nzb)
 
     substitute = None
@@ -1691,7 +1699,8 @@ class Runner:
                 continue
             if stat_mod.S_ISLNK(ls.st_mode):
                 try:
-                    if os.path.basename(os.readlink(disk)).startswith(str(nid)):
+                    ext = os.path.splitext(nrow.get("lib_path") or "")[1]
+                    if os.path.basename(os.readlink(disk)) == f"{nid}{ext}":
                         return True
                 except OSError:
                     continue
@@ -2075,7 +2084,7 @@ class Runner:
         for row in rows:
             id = row["id"]
             if (row["state"] != "failed" or not str(row.get("restore_note") or "").startswith("lost:")
-                    or str(row.get("restore_note") or "") == redownload.NOTE_DONE
+                    or str(row.get("restore_note") or "") in redownload.TERMINAL_NOTES
                     or not row.get("lib_path") or self._find_disk(row) or id in self.promote_running):
                 continue
             ent = tracked.get(id) or {}

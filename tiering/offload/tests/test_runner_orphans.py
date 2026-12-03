@@ -267,3 +267,13 @@ def test_a_retired_row_keeps_its_stub_when_the_replacing_row_is_not_known_or_fai
     w.state.rows["n1"]["state"] = "failed"
     w.run()
     assert os.path.exists(stub) and os.path.exists(man)
+
+
+def test_a_successor_id_that_is_only_a_prefix_of_the_links_id_is_not_the_successor(w):
+    """L links to row n10; the retired row names n1 as its successor: n10 is not n1."""
+    stub, man = _retired_by_a_substitute(w, nid="n1")
+    lib = w.state.rows["n1"]["lib_path"]
+    os.unlink(lib)
+    os.symlink("/tfs/n10.mkv", lib)
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)

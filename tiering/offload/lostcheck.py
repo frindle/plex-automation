@@ -6,8 +6,11 @@ acts on a row, and it answers from evidence the promote did not use:
 1. AltMount still has the import (a 404 on the remote path is a lost import, not a lost
    file): it is imported again from the stored NZB and the row's remote path follows.
 2. Every article of the exact NZB is asked for (STAT) on every provider. A provider that
-   cannot be asked is "unsure", never "gone".
-3. With every article present, the chunk that failed is read again, after the pauses the
+   cannot be asked is "unsure", never "gone". Articles are judged one by one, not provider by
+   provider: AltMount reads each article from whichever provider has it, so one provider missing
+   article A and the other missing article B is a whole copy. Only articles missing on every
+   provider count, and those are asked for again before they are believed.
+3. With every article present somewhere, the chunk that failed is read again, after the pauses the
    caller's recheck waits out.
 
 ``"readable"``: the copy is fine (or was just imported again): nothing is lost.
@@ -80,12 +83,22 @@ def ensure_remote(db, row, *, state, reader, importer, manifest_dir, read_nzb):
 
 
 def _stat_each(stat_nzb, path):
-    """{provider: "ok" | "missing" | "unchecked"} for one NZB; every provider unchecked when it cannot be asked."""
+    """{provider: {"status": "ok" | "missing" | "unchecked", "missing_ids": [...] | None}} for one NZB;
+    empty when it cannot be asked. A bare status string (an older caller) means the ids are not known."""
     try:
         got = stat_nzb(path)
     except Exception:  # noqa: BLE001
         return {}
-    return dict(got) if isinstance(got, dict) else {}
+    if not isinstance(got, dict):
+        return {}
+    out = {}
+    for label, v in got.items():
+        if isinstance(v, dict):
+            ids = v.get("missing_ids")
+            out[label] = {"status": v.get("status"), "missing_ids": None if ids is None else set(ids)}
+        else:
+            out[label] = {"status": v, "missing_ids": None}
+    return out
 
 
 def _twin_live(row, stat_nzb) -> bool:
@@ -95,13 +108,40 @@ def _twin_live(row, stat_nzb) -> bool:
     if not tw or not os.path.exists(tw):
         return False
     got = _stat_each(stat_nzb, tw)
-    return not (got and all(v == "missing" for v in got.values()))
+    return not (got and all(v["status"] == "missing" for v in got.values()))
 
 
-def confirm(db, row, *, state, reader, importer, manifest_dir, stat_nzb, recheck, read_nzb):
+_UNSURE = object()
+
+
+def _missing_everywhere(per, stat_ids):
+    """Every provider lacks something. The articles lacking on ALL of them (AltMount reads each
+    article from whichever provider has it, so articles lacking on one provider each are readable):
+    None when the providers named none (an NZB that is not one), else a set; the intersection is asked
+    for again on every provider (a provider that cannot answer: _UNSURE)."""
+    sets = [v["missing_ids"] for v in per.values()]
+    if any(s is None for s in sets):
+        return None
+    both = set.intersection(*sets) if sets else set()
+    if both and stat_ids is not None:
+        try:
+            again = stat_ids(sorted(both))
+        except Exception:  # noqa: BLE001
+            return _UNSURE
+        if not isinstance(again, dict) or set(again) != set(per):
+            return _UNSURE
+        for v in again.values():
+            if not isinstance(v, dict) or v.get("status") not in ("ok", "missing"):
+                return _UNSURE
+            both &= set(v.get("missing_ids") or ())
+    return both
+
+
+def confirm(db, row, *, state, reader, importer, manifest_dir, stat_nzb, recheck, read_nzb, stat_ids=None):
     """See the module doc. Never raises. ``stat_nzb(path)`` answers per provider
-    ({label: "ok" | "missing" | "unchecked"}); ``recheck(db, row, offset)`` answers "right", "wrong"
-    or "unknown" (a bool is taken as right or wrong)."""
+    ({label: {"status": "ok" | "missing" | "unchecked", "missing_ids": [...]}}); ``stat_ids(ids)`` asks
+    the same of a list of message-ids; ``recheck(db, row, offset)`` answers "right", "wrong" or
+    "unknown" (a bool is taken as right or wrong)."""
     try:
         got = ensure_remote(db, row, state=state, reader=reader, importer=importer,
                             manifest_dir=manifest_dir, read_nzb=read_nzb)
@@ -110,12 +150,18 @@ def confirm(db, row, *, state, reader, importer, manifest_dir, stat_nzb, recheck
         if got != "present":
             return "unsure"
         per = _stat_each(stat_nzb, row["nzb_path"]) if row.get("nzb_path") else {}
-        vals = set(per.values())
-        if not per or "unchecked" in vals or not vals <= {"ok", "missing"}:
+        vals = {v["status"] for v in per.values()}
+        if not per or not vals <= {"ok", "missing"}:
             return "unsure"  # a provider that cannot be asked is never "gone"
-        if vals == {"missing"}:
-            # an article is gone on EVERY provider (as weekly.py decides): lost unless a twin is live
-            return "unsure" if _twin_live(row, stat_nzb) else "gone"
+        if "ok" not in vals:
+            both = _missing_everywhere(per, stat_ids)
+            if both is _UNSURE:
+                return "unsure"
+            if both is None or both:
+                # an article is gone on EVERY provider (the ids the providers agree on, asked again),
+                # or the providers named none (an NZB that is not one): lost unless a twin is live
+                return "unsure" if _twin_live(row, stat_nzb) else "gone"
+            # every article is on some provider: the copy is whole; the chunk read decides
         if recheck is None:
             return "unsure"
         out = recheck(db, row, failed_offset(state, db, row))

@@ -115,3 +115,23 @@ def test_mismatch_pause_stops_on_abort_and_after_the_copy_deadline(monkeypatch):
     with pytest.raises(ops.ChunkMismatch):
         ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 30.0, mismatch_pauses=(2.0, 10.0, 30.0))
     assert r.n == 1 and slept == []
+
+
+def test_a_mismatch_pause_never_runs_past_the_copys_time_budget(monkeypatch):
+    import threading
+    class R:
+        def read_range(self, p, off, n):
+            return b"x" * n
+    now = [100.0]
+    monkeypatch.setattr(ops, "_mono", lambda: now[0])
+    ab = threading.Event()
+    waited = []
+
+    def wait(t=None):
+        waited.append(t)
+        now[0] += t
+        return False
+    ab.wait = wait
+    with pytest.raises(ops.ChunkMismatch):
+        ops._fetch_from(R(), "/r", 0, 4, b"\0" * 32, 5.0, abort=ab, mismatch_pauses=(2.0, 10.0, 30.0))
+    assert waited and all(w <= 5.0 for w in waited) and sum(waited) <= 5.0, waited

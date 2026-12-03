@@ -40,4 +40,4 @@ def test_wrong_after_every_pause_is_a_mismatch(monkeypatch):
     r = Reader(99)
     with pytest.raises(ops.ChunkMismatch):
         ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 30.0)
-    assert r.reads == len(ops.MISMATCH_PAUSES) + 1 and sleeps == list(ops.MISMATCH_PAUSES)
+    assert r.reads == len(ops.MISMATCH_PAUSES) + 1 and sleeps == pytest.approx(list(ops.MISMATCH_PAUSES), abs=0.5)

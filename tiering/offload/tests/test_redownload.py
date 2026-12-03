@@ -776,3 +776,131 @@ def test_a_failing_search_after_the_delete_is_retried_with_a_back_off_and_alerts
     w.rd.retry_pending(None, NOW + 100000)
     assert radarr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
     assert w.alerts.count(("redownload_requested", "a")) == 1
+
+
+# ---- round 2: lock scope, a title the arr does not have, STAT cadence, L missing
+
+def test_confirm_does_not_hold_the_lock_the_main_pass_takes_to_mark_a_row():
+    import threading
+    a = FakeArr(movies=[movie()])
+    try:
+        w = W(arrs_for(a), ids=("a", "b"), restore_start=None)
+        w.state.rows["b"].update(lib_path="/share/Movies/B/B.mkv")
+        w.state.rows["b"]["imdb_id"] = "tt1"
+        started, release = threading.Event(), threading.Event()
+
+        def slow(db, row):
+            started.set()
+            release.wait(10)
+            return "unsure"
+        w.rd.confirm = slow
+        w.rd.mark_lost(None, "a", "a", "x")
+        t = threading.Thread(target=lambda: w.rd.retry_pending(None, NOW + 1), daemon=True)
+        t.start()
+        assert started.wait(5)
+        done = []
+        m = threading.Thread(target=lambda: done.append(w.rd.mark_lost(None, "b", "a", "y")), daemon=True)
+        m.start()
+        m.join(2)
+        waited = list(done)
+        release.set()
+        t.join(5)
+        m.join(5)
+        assert waited == [True], "mark_lost waited for the confirm"
+        assert "b" in w.rd.pending(None)
+    finally:
+        a.close()
+
+
+def test_a_confirmed_row_the_arr_has_no_item_for_is_let_go_with_one_alert():
+    a = FakeArr()
+    try:
+        w = W(arrs_for(a))
+        calls = []
+        w.rd.confirm = lambda db, row: calls.append(1) or "gone"
+        w.rd.mark_lost(None, "a", "a", "x")
+        for i in range(60):
+            w.rd.retry_pending(None, NOW + 60 * i)
+        # one guard night is enough for retry_pending to delete on
+        w.process([], now=NOW)
+        for i in range(1, 80):
+            w.rd.retry_pending(None, NOW + 3600 * 2 * i)
+        assert "a" not in w.rd.pending(None), "the row stays pending forever"
+        assert w.state.rows["a"]["restore_note"] == rd.NOTE_NO_ITEM
+        assert len(calls) <= rd.NO_ITEM_TRIES + 2, len(calls)
+        assert [k for k, _ in w.alerts].count("lost_no_way_back") == 1
+        assert w.rd.mark_lost(None, "a", "a", "again") is False, "a row let go is not marked again"
+        assert a.deleted == [] and a.commands == []
+    finally:
+        a.close()
+
+
+def test_the_full_stat_is_not_repeated_every_pass_inside_the_confirm_delay():
+    a = FakeArr(movies=[movie()])
+    try:
+        calls = []
+        w = W(arrs_for(a), confirm_delay_s=3600.0)
+        w.rd.confirm = lambda db, row: calls.append(1) or "gone"
+        w.process(LOST_A)
+        for i in range(1, 60):  # one pass a minute through the delay
+            w.rd.retry_pending(None, NOW + 60 * i)
+        assert len(calls) == 1, calls
+        assert a.deleted == []
+        w.rd.retry_pending(None, NOW + 3601)
+        assert len(calls) == 2 and a.deleted == ["/api/v3/moviefile/10"]
+    finally:
+        a.close()
+
+
+def test_mass_loss_confirms_each_row_once_a_day_not_every_pass():
+    a = FakeArr(movies=[movie(i, 10 + i, f"/share/Movies/M{i}/M{i}.mkv") for i in range(1, 5)])
+    try:
+        ids = ("1", "2", "3", "4")
+        calls = []
+        w = W(arrs_for(a), ids=ids, max_per_night=3)
+        w.rd.confirm = lambda db, row: calls.append(row["id"]) or "gone"
+        w.process([{"id": i, "title": i, "articles": 1} for i in ids])
+        for i in range(1, 11):
+            w.rd.retry_pending(None, NOW + 60 * i)
+        assert len(calls) <= 4, calls
+        assert a.deleted == []
+    finally:
+        a.close()
+
+
+def test_l_missing_asks_the_arr_before_restoring_and_an_upgrade_is_not_overwritten(radarr):
+    """The arr imported an upgrade under another name: the old release is not restored beside it."""
+    radarr.movies[0]["movieFile"] = {"id": 11, "path": "/share/Movies/Film (2020)/Film.Upgrade.2160p.mkv"}
+    started = []
+    w = W(arrs_for(radarr), l_missing=lambda row: True, has_restore=lambda row: True,
+          restore_start=lambda db, row: started.append(row["id"]) or "started")
+    w.l_ok_ids = set()
+    w.process(LOST_A)
+    assert started == [] and radarr.deleted == [] and radarr.commands == []
+    assert "a" not in w.rd.pending(None)
+    assert w.state.rows["a"]["restore_note"] == rd.NOTE_REPLACED
+
+
+def test_l_missing_for_a_title_the_arr_deleted_is_not_restored():
+    a = FakeArr()
+    try:
+        started = []
+        w = W(arrs_for(a), l_missing=lambda row: True, has_restore=lambda row: True,
+              restore_start=lambda db, row: started.append(row["id"]) or "started")
+        w.l_ok_ids = set()
+        w.process(LOST_A)
+        assert started == [] and "a" not in w.rd.pending(None)
+        assert w.state.rows["a"]["restore_note"] == rd.NOTE_NO_ITEM
+    finally:
+        a.close()
+
+
+def test_l_missing_with_a_title_in_the_arr_and_no_file_is_still_restored(radarr):
+    radarr.movies[0].pop("movieFile")
+    radarr.movies[0]["hasFile"] = False
+    started = []
+    w = W(arrs_for(radarr), l_missing=lambda row: True, has_restore=lambda row: True,
+          restore_start=lambda db, row: started.append(row["id"]) or "started")
+    w.l_ok_ids = set()
+    w.process(LOST_A)
+    assert started == ["a"]

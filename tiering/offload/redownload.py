@@ -7,9 +7,11 @@ A row is LOST when no copy of the file can be read back any more:
 - (b) the nightly check found an article of ``nzb_path`` truly missing on EVERY provider,
   with no live twin, and a second STAT of those ids confirmed it.
 
-Then (only with ``TIERING_APPLY`` and ``TIERING_AUTO_REDOWNLOAD``) the arr is asked for a
-new copy: the arr's file record for the dead symlink is deleted, the item is set monitored
-and searched. The arr picks the release; nothing here grabs an NZB.
+Then (only with ``TIERING_APPLY`` and ``TIERING_AUTO_REDOWNLOAD``) the row is confirmed again
+(lostcheck: one provider-by-provider look is never proof), and a way back is taken: the restore
+path when the row has one (verified before anything is swapped), else the arr is asked for a new
+copy: the arr's file record for the dead symlink is deleted, the item is set monitored and
+searched. The arr picks the release; nothing here grabs an NZB.
 
 State machine (no new state: the row is ``failed``, the note says where it is):
 
@@ -25,10 +27,16 @@ Guards (nothing is deleted, searched or marked if one fails):
 - never on a night when a provider could not be asked, or AltMount did not answer;
 - at most ``TIERING_REDOWNLOAD_MAX_PER_NIGHT`` rows a night; more lost rows than that is
   ``mass_loss``: act on none, alert, log an event (a wiped account looks like this);
-- a row with a verified restore path (``nzb_path2`` and ``restore_score`` > 0) is never deleted: the
-  restore is the better way back, so the row waits and an alert says so;
-- before the delete the arr must list at least one release for the item (``/api/v3/release``): no
-  release, no delete (an arr that cannot answer is no answer either);
+- a row with a restore path (``nzb_path2`` on disk) is never deleted: it is handed to the restore, which
+  verifies the new file before it swaps it in; such a row is not counted toward ``mass_loss``;
+- before the delete the arr must list at least one release for the item (``/api/v3/release``) that it
+  does not reject and that is not the dead one: no such release, no delete (an arr that cannot answer
+  is no answer either);
+- a row whose L is gone asks the arr first: a file for the title under another name, or no item for it,
+  lets the row go (terminal note) without a restore; a confirmed row no arr item holds is let go after
+  ``NO_ITEM_TRIES`` tries with one alert;
+- the full-NZB confirm is not run every pass: not before the second look is due, and once a day when
+  there is no night to delete on;
 - the tracking entry is written BEFORE the delete, so a crash after it still ends in a search;
 - the delete and the row changes are made while holding the row's id lock (the one promote and restore
   hold), so a promote that started meanwhile is never raced;
@@ -56,6 +64,10 @@ NOTE_DONE = "lost: re-downloaded"
 BACKOFF_BASE = 600.0  # after an arr error the row is left alone this long, doubling each time
 BACKOFF_CAP = DAY
 CONFIRM_DELAY = 3600.0  # a lost verdict must hold twice, this far apart, before anything is deleted
+NOTE_NO_ITEM = "lost: no arr item; nothing deleted"
+NOTE_REPLACED = "lost: the arr already has another file; nothing deleted"
+TERMINAL_NOTES = (NOTE_DONE, NOTE_NO_ITEM, NOTE_REPLACED)  # a row with one of these is not marked lost again
+NO_ITEM_TRIES = 5  # a confirmed row no arr item holds is let go after this many tries (10 min doubling)
 RESTORE_STALE = 6 * 3600.0  # a restore started this long ago with no word back is started again
 
 
@@ -323,8 +335,11 @@ class Redownload:
         self.watching = watching or (lambda id: False)
         self.l_missing = l_missing or (lambda row: False)
         self.relink_l, self.reattach, self.l_link = relink_l, reattach, l_link
-        # the weekly thread (process) and the runner's main loop (retry_pending, mark_lost) both reach
-        # run_pending; one at a time, so a row is acted on once
+        # ``_work``: the weekly thread (process) and the runner's lost pass (retry_pending) both reach
+        # run_pending; one at a time, so a row is acted on once. It is held across the slow confirm.
+        # ``_lock``: only a read-modify-write of kv, never held across a network call or the confirm:
+        # the runner's main pass (mark_lost) and the restore thread (restore_result) take this one.
+        self._work = threading.RLock()
         self._lock = threading.RLock()
 
     # ---- kv helpers
@@ -337,10 +352,11 @@ class Redownload:
 
     def _pend_set(self, db, id, **fields):
         """Change fields of one pending entry (what is stored now, not a list read earlier)."""
-        p = self.pending(db)
-        if id in p:
-            p[id] = {**p[id], **fields}
-            self._save_pending(db, p)
+        with self._lock:
+            p = self.pending(db)
+            if id in p:
+                p[id] = {**p[id], **fields}
+                self._save_pending(db, p)
 
     def _tracked(self, db) -> dict:
         return dict(self.kv_get(db, "redownloads", {}) or {})
@@ -365,6 +381,8 @@ class Redownload:
     # ---- entry points
 
     def mark_lost(self, db, id, kind, why):
+        if id in self.pending(db):
+            return False  # already noted: nothing to write, and nothing to wait for
         with self._lock:
             return self._mark_lost(db, id, kind, why)
 
@@ -379,6 +397,8 @@ class Redownload:
             return False
         if row["state"] == "failed" and str(row.get("restore_note") or "").startswith("restored"):
             return False  # a restored row has its way back: not a lost row
+        if str(row.get("restore_note") or "") in TERMINAL_NOTES:
+            return False  # already answered for good
         p[id] = {"kind": kind, "since": self.clock()}
         self._save_pending(db, p)
         self.state.log_event(db, id, "lost_exact_file", {"how": kind, "why": why})
@@ -388,7 +408,7 @@ class Redownload:
         return True
 
     def process(self, db, lost, info, now=None):
-        with self._lock:
+        with self._work:
             return self._process(db, lost, info, now)
 
     def _process(self, db, lost, info, now=None):
@@ -396,13 +416,15 @@ class Redownload:
         ``info`` says whether a provider could not be asked. Does the tracking, then the
         non-destructive work (confirming, restoring) and, when every guard passes, the acting."""
         now = self.clock() if now is None else now
-        p = self.pending(db)
-        for lr in lost:
-            row = self.state.get(db, lr["id"])
-            if row is not None and lr["id"] not in p:
-                p[lr["id"]] = {"kind": "b", "since": now}
-        if p != self.pending(db):
-            self._save_pending(db, p)
+        with self._lock:
+            p = self.pending(db)
+            for lr in lost:
+                row = self.state.get(db, lr["id"])
+                if (row is not None and lr["id"] not in p
+                        and str(row.get("restore_note") or "") not in TERMINAL_NOTES):
+                    p[lr["id"]] = {"kind": "b", "since": now}
+            if p != self.pending(db):
+                self._save_pending(db, p)
         if not self.enabled:
             for id in p:
                 self._once(db, "lost_file", id, reason="auto re-download is off")
@@ -435,7 +457,7 @@ class Redownload:
         return ""
 
     def retry_pending(self, db, now=None):
-        with self._lock:
+        with self._work:
             return self._retry_pending(db, now)
 
     def _retry_pending(self, db, now=None):
@@ -459,7 +481,7 @@ class Redownload:
     def reset(self, db):
         """Forget the pending list and tonight's mass-loss mark (the --reset-redownload flag). Rows are not
         touched: a row still lost is marked again by the next nightly check. Returns how many were pending."""
-        with self._lock:
+        with self._work, self._lock:
             n = len(self.pending(db))
             self._save_pending(db, {})
             self.kv_set(db, "redownload_night", {})
@@ -557,10 +579,11 @@ class Redownload:
     def _save_unacted(self, db, acted):
         """Save the stored list minus the rows this pass already acted on or dropped. Built from what is stored
         now, not from the list read at the start: a row marked meanwhile stays, an acted one never comes back."""
-        self._save_pending(db, {k: v for k, v in self.pending(db).items() if k not in acted})
+        with self._lock:
+            self._save_pending(db, {k: v for k, v in self.pending(db).items() if k not in acted})
 
     def run_pending(self, db, now, destructive=True):
-        with self._lock:
+        with self._work:
             return self._run_pending(db, now, destructive)
 
     def _can_restore(self, db, row) -> bool:
@@ -616,6 +639,26 @@ class Redownload:
         log.info("redownload %s: %s", id, why)
         return "wait"
 
+    @staticmethod
+    def _has_identity(row) -> bool:
+        if row.get("kind") == "movie":
+            return bool(row.get("imdb_id"))
+        return bool(row.get("kind") == "episode" and row.get("tvdb_id") and row.get("season") is not None
+                    and row.get("episode") is not None)
+
+    def _let_go(self, db, id, row, now, note, event, why) -> str:
+        """Nothing is left to do for this row that is safe: it leaves the pending list with a terminal
+        note (so the runner does not mark it again) and one alert. Nothing is deleted or restored."""
+        self._backoff_clear(db, id)
+        self.state.log_event(db, id, event, {"reason": why})
+        if row["state"] == "failed":
+            self.state.update_if(db, id, "failed", restore_note=note)
+        else:
+            self.state.update_if(db, id, row["state"], state="failed", restore_note=note)
+        self._once(db, "lost_no_way_back", id, reason=why)
+        log.warning("redownload %s: %s", id, why)
+        return "dropped"
+
     def _act(self, db, id, now, may_delete=True) -> str:
         """requested, dropped (nothing to do for this row any more) or wait."""
         row = self.state.get(db, id)
@@ -625,9 +668,23 @@ class Redownload:
             return "wait"  # a promote runs, or someone is watching: nothing is changed
         if now < float((self._backoff(db).get(id) or {}).get("next") or 0):
             return "wait"  # an arr error or an unclear answer: not again before its back-off ends
-        # 1. independent confirmation: one failed promote proves nothing
         if self.confirm is None:
             return self._defer(db, id, now, 600.0, "no independent check is wired; nothing is done")
+        ent = self.pending(db).get(id) or {}
+        can_restore = self._can_restore(db, row)
+        day = self._day(now)
+        # confirming is a full STAT of the NZB on every provider: no more than the guards need.
+        # While the second look is not due, and (a row that can only be deleted) on a day without a
+        # night to delete on, it is not asked.
+        first = ent.get("gone_since")
+        if first is not None and now < float(first) + self.confirm_delay_s:
+            return self._defer(db, id, now, float(first) + self.confirm_delay_s - now,
+                               "the second look at the lost copy is not due")
+        if not may_delete and not can_restore:
+            if ent.get("checked_day") == day:
+                return "wait"  # looked today, and nothing can be deleted now: not asked again today
+            self._pend_set(db, id, checked_day=day)
+        # 1. independent confirmation: one failed promote proves nothing
         try:
             verdict = self.confirm(db, row)
         except Exception as e:  # noqa: BLE001
@@ -643,43 +700,58 @@ class Redownload:
             self._pend_set(db, id, gone_since=now)
             self.state.log_event(db, id, "lost_unconfirmed", {"again_after_s": self.confirm_delay_s})
             if self.confirm_delay_s > 0:
-                return "wait"
+                return self._defer(db, id, now, self.confirm_delay_s, "the lost copy is looked at again later")
             first = now
         if now - float(first) < self.confirm_delay_s:
             return "wait"
+        l_here = self.l_ok(row)
+        l_gone = (not l_here) and self.l_missing(row)
+        item = None
+        if l_gone:
+            # L is gone: before anything is restored over it, ask the arr what it holds for the title.
+            # A file under another name is an upgrade the arr imported, no item is a title deleted in
+            # the arr: either way the old release is not put back.
+            try:
+                item = self.arrs.find(row.get("lib_path") or "")
+                if item is None:
+                    item = self.arrs.by_identity(row)
+                    if item is not None and item.get("file_id") is not None:
+                        return self._let_go(db, id, row, now, NOTE_REPLACED, "redownload_skipped",
+                                            "L is missing and the arr already has a file for it")
+                    if item is None and self._has_identity(row):
+                        return self._let_go(db, id, row, now, NOTE_NO_ITEM, "redownload_skipped",
+                                            "L is missing and the arr has no item for the title")
+            except ArrError as e:
+                return self._arr_failed(db, id, f"arr lookup: {e}", now)
         # 2. a way back that deletes nothing: the restore path
-        if self._can_restore(db, row):
+        if can_restore:
             out = self._restore_route(db, id, row, now)
             if out is not None:
                 return out
         if not may_delete:
             return "wait"
         # 3. the arr file and L go only for a replacement the arr offers
-        if self.l_ok(row):
-            l_here = True
-        elif self.l_missing(row):
-            l_here = False
-        else:
+        if not (l_here or l_gone):
             self.state.log_event(db, id, "redownload_skipped",
                                  {"reason": "L is not the tierfs symlink for this row"})
             log.warning("redownload %s: L is not the tierfs symlink for this row; nothing done", id)
             return "dropped"
         try:
-            item = self.arrs.find(row.get("lib_path") or "")
-            if item is None and not l_here:
-                item = self.arrs.by_identity(row)
-                if item is not None and item.get("file_id") is not None:
-                    # L is gone and the arr has a file for the title that is not this row's path: a
-                    # replacement was imported (or the arr holds another copy). It is never deleted.
-                    self.state.log_event(db, id, "redownload_skipped",
-                                         {"reason": "L is missing and the arr already has a file for it"})
-                    return "dropped"
+            if not l_gone:
+                item = self.arrs.find(row.get("lib_path") or "")
         except ArrError as e:
             return self._arr_failed(db, id, f"arr lookup: {e}", now)
         if item is None:
-            self.state.log_event(db, id, "redownload_skipped", {"reason": "no arr item has it"})
+            n = int((self.pending(db).get(id) or {}).get("no_item") or 0) + 1
+            self._pend_set(db, id, no_item=n)
+            delay = min(BACKOFF_BASE * 2 ** (n - 1), BACKOFF_CAP)
+            self.state.log_event(db, id, "redownload_skipped",
+                                 {"reason": "no arr item has it", "try": n, "retry_in_s": delay})
+            if n >= NO_ITEM_TRIES:
+                return self._let_go(db, id, row, now, NOTE_NO_ITEM, "redownload_no_item",
+                                    "no arr item holds this file; given up after %d tries" % n)
             self._once(db, "redownload_failed", id, reason="no arr item holds this file")
-            return "wait"
+            return self._defer(db, id, now, delay, "no arr item holds this file")
         bad = self.arrs.identity_mismatch(item, row)
         if bad:  # the path matched but the arr's title is not (provably) the row's: delete nothing
             n, delay = self._bump(db, id, now)  # the same back-off as an arr error: one event a window
@@ -735,9 +807,10 @@ class Redownload:
             log.error("redownload %s: restore did not start: %s", id, type(e).__name__)
             res = "unavailable"
         if res == "started":
-            r = self._restores(db)
-            r[id] = {**rs, "state": "started", "ts": now}
-            self.kv_set(db, "lost_restore", r)
+            with self._lock:
+                r = self._restores(db)
+                r[id] = {**rs, "state": "started", "ts": now}
+                self.kv_set(db, "lost_restore", r)
             self.state.log_event(db, id, "lost_restore_started", {})
             return "wait"
         if res == "busy":
