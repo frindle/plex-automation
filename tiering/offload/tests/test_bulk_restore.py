@@ -10,7 +10,7 @@ from tiering.offload import bulk_restore as br
 from tiering.offload import ops
 from tiering.offload import state as st
 from tiering.offload.ops import Result
-from tiering.offload.tests.test_ops import ID, MIB, Env, FakeReader, _punch_supported
+from tiering.offload.tests.test_ops import ID, MIB, MTIME_NS, Env, FakeReader, _punch_supported
 
 TITLE = "Secret Title Of A Film"
 
@@ -395,6 +395,9 @@ def test_real_promote_end_to_end(tmp_path):
     assert s["restored"] == 1 and s["failed"] == 0 and notified == [ID]
     assert st.get(e.db, ID)["state"] == "whole"
     assert not os.path.islink(e.lib) and e.read_lib() == e.data
+    # the hash-and-atime step keeps the mtime to the nanosecond: the row's mtime_ns still matches,
+    # so a later offload does not see a changed file
+    assert os.stat(e.lib).st_mtime_ns == MTIME_NS
     # a second call has nothing left to do
     again = br.restore(e.db, st, br.Opts(apply=True), promote=None, resolve=None, hash_file=None,
                        notify=lambda *a: {})
@@ -607,12 +610,16 @@ def test_a_refusal_that_leaves_the_row_offloaded_costs_no_slot_and_no_bytes(tmp_
     counter = ReadCounter(tmp_path / "state.db", 25)
     need = br.need_bytes(st.get(lib.db, lib.rows[0]))
 
+    tried = []
+
     def promote(db, row):
+        tried.append(row["id"])
         return Result(False, "offloaded", 0, "manifest or chunk list unreadable")
     s = br.restore(lib.db, st, br.Opts(apply=True, max_bytes=need), **lib.kw(promote=promote,
                                                                                counter=counter))
     assert counter.used() == 0  # every slot given back
-    assert s["deferred"] == 0 or s["stopped"] != "file budget"
+    # no bytes charged either: a budget of one row still lets every row be tried
+    assert tried == lib.rows and s["deferred"] == 0 and s["failed"] == 4 and s["stopped"] == ""
     assert s["bytes_to_fetch"] == 4 * need
 
 
@@ -716,3 +723,168 @@ def test_the_lock_refusal_names_the_pause_file(tmp_path, caplog):
     finally:
         held.close()
     assert "SUPERVISE_PAUSE_FILE" in caplog.text and "tierfs" in caplog.text
+
+
+# ---- round 4: review findings
+
+def dead_reader_promote(lib, dead):
+    """The real read-error accounting (ops._read_error) for the dead rows, a plain promote for
+    the others."""
+    def promote(db, row):
+        if row["id"] not in dead:
+            return lib.promote(db, row)
+        st.set_state(db, row["id"], "promoting", step=0)
+        return ops._read_error(db, row["id"], ConnectionError("gone"), 0)
+    return promote
+
+
+def test_a_release_that_is_gone_fails_after_the_ops_limit_and_frees_the_run(tmp_path):
+    lib = Lib(tmp_path, n=7)
+    dead = set(lib.rows[:3])
+    for i in dead:
+        st.set_state(lib.db, i, "promoting", step=0)  # promoting rows sort first
+    for call in range(ops.READ_ERROR_LIMIT):
+        s = br.restore(lib.db, st, br.Opts(apply=True),
+                       **lib.kw(promote=dead_reader_promote(lib, dead)))
+    # as with plain promotes: failed after READ_ERROR_LIMIT consecutive read errors
+    assert all(lib.state(i) == "failed" for i in dead)
+    s = br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(promote=dead_reader_promote(lib, dead)))
+    assert all(lib.state(i) == "whole" for i in lib.rows[3:])
+    assert "in a row" not in s["stopped"]
+
+
+def test_no_drill_event_between_two_read_errors_of_a_row(tmp_path):
+    lib = Lib(tmp_path, n=1)
+    br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(promote=dead_reader_promote(lib, set(lib.rows))))
+    kinds = [e["kind"] for e in st.events(lib.db, lib.rows[0])]
+    assert "bulk_restore_deferred" not in kinds and kinds.count("promote_read_error") == 1
+
+
+@pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
+def test_real_promote_with_a_dead_reader_ends_failed_not_promoting_forever(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERING_PROMOTE_RETRY_S", "0")
+    monkeypatch.setattr(ops, "_sleep", lambda s: None)
+    e = Env(tmp_path)
+    assert e.offload().state == "offloaded"
+    e.fake_tierfs()
+    reader = FakeReader(e.data, fail_times=10 ** 6)
+    for _ in range(ops.READ_ERROR_LIMIT):
+        br.restore(e.db, st, br.Opts(apply=True),
+                   promote=lambda db, row: ops.promote(db, row["id"], reader, apply=True,
+                                                       manifest_dir=str(e.root / "manifests")),
+                   resolve=lambda r: r["lib_path"], hash_file=ops._sha256_file,
+                   notify=lambda *a: {})
+    assert st.get(e.db, ID)["state"] == "failed" and os.path.islink(e.lib)
+
+
+@pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
+def test_real_promote_with_a_missing_stub_goes_stuck(tmp_path):
+    e = Env(tmp_path)
+    assert e.offload().state == "offloaded"
+    e.fake_tierfs()
+    st.set_state(e.db, ID, "promoting", step=0)
+    os.unlink(e.stub)
+    tried = []
+
+    def promote(db, row):
+        tried.append(1)
+        return ops.promote(db, row["id"], FakeReader(e.data), apply=True,
+                           manifest_dir=str(e.root / "manifests"))
+    for _ in range(br.MAX_ERRORS + 1):
+        s = br.restore(e.db, st, br.Opts(apply=True), promote=promote,
+                       resolve=lambda r: r["lib_path"], hash_file=ops._sha256_file,
+                       notify=lambda *a: {})
+    assert len(tried) == br.MAX_ERRORS and s["stuck"] == 1 and s["selected"] == 0
+    assert st.get(e.db, ID)["state"] == "promoting" and os.path.islink(e.lib)
+
+
+@pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
+def test_the_real_precheck_names_a_missing_chunk_list_and_manifest(tmp_path):
+    from tiering.offload import runner
+    e = Env(tmp_path)
+    assert e.offload().state == "offloaded"
+    cfg = runner.Config.from_env({"TIERING_DB": str(e.root / "state.db"),
+                                  "TIERFS_MANIFESTS": str(e.root / "manifests"),
+                                  "TIERING_APPLY": "0"})
+    pre = br._wire_restore(cfg, {"TIERFS_REMOTE_BASE": "http://x"})["precheck"]
+    row = st.get(e.db, ID)
+    assert pre(row) == ""
+    os.rename(e.chunks, e.chunks + ".gone")
+    assert "chunk list" in pre(row)
+    os.rename(e.chunks + ".gone", e.chunks)
+    os.unlink(e.manifest)
+    assert "manifest" in pre(row)
+
+
+def test_a_busy_row_gives_its_slot_back(tmp_path):
+    from tiering.offload.bgreads import ReadCounter
+    lib = Lib(tmp_path, n=3)
+    counter = ReadCounter(tmp_path / "state.db", 25)
+    br.restore(lib.db, st, br.Opts(apply=True),
+               **lib.kw(counter=counter, promote=lambda db, row: Result(False, None, 0, "busy")))
+    assert counter.used() == 0
+
+
+def test_the_prefill_space_check_fetched_nothing(tmp_path):
+    from tiering.offload.bgreads import ReadCounter
+    lib = Lib(tmp_path, n=4)
+    counter = ReadCounter(tmp_path / "state.db", 25)
+    need = br.need_bytes(st.get(lib.db, lib.rows[0]))
+    tried = []
+
+    def promote(db, row):
+        tried.append(row["id"])
+        st.log_event(db, row["id"], "promote_disk_full",
+                     {"reason": "not enough free space beside the stub to fill the middle"})
+        return Result(False, "promoting", 0, "no space")
+    s = br.restore(lib.db, st, br.Opts(apply=True, max_bytes=need),
+                   **lib.kw(counter=counter, promote=promote))
+    assert counter.used() == 0 and tried == lib.rows and s["stopped"] == ""
+
+
+def test_a_fill_that_finished_is_charged_even_if_the_promote_stopped_after_it(tmp_path):
+    from tiering.offload.bgreads import ReadCounter
+    lib = Lib(tmp_path, n=3)
+    counter = ReadCounter(tmp_path / "state.db", 25)
+    need = br.need_bytes(st.get(lib.db, lib.rows[0]))
+
+    def promote(db, row):  # filled and hashed, then the swap refused: step moved, no event
+        st.set_state(db, row["id"], "promoting", step=1)
+        return Result(False, "promoting", 1, "tmp exists and is not ours")
+    s = br.restore(lib.db, st, br.Opts(apply=True, max_bytes=need),
+                   **lib.kw(counter=counter, promote=promote))
+    assert counter.used() == 1 and s["deferred"] == 3  # one tried and charged; two over the budget
+
+
+def test_a_damaged_stub_with_the_remote_down_counts_as_a_remote_stall(tmp_path):
+    lib = Lib(tmp_path, n=6)
+
+    def promote(db, row):
+        st.log_event(db, row["id"], "promote_repair_wait", {"reason": "remote down"})
+        return Result(False, "promoting", 0, "remote down")
+    s = br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(promote=promote))
+    assert "in a row" in s["stopped"] and st.kv_get(lib.db, br.KV)["errors"] == {}
+
+
+def test_a_series_is_rescanned_after_the_last_episode_of_it_in_the_call(tmp_path):
+    lib = Lib(tmp_path, n=5)
+    for i in lib.rows:
+        st.upsert(lib.db, {"id": i, "kind": "episode", "tvdb_id": 77})
+    seen_states = []
+
+    def notify(row, p):
+        seen_states.append([lib.state(i) for i in lib.rows])
+        return {"arr": "RescanSeries 1"}
+    s = br.restore(lib.db, st, br.Opts(apply=True, max_files=3), **lib.kw(notify=notify))
+    assert s["restored"] == 3 and s["rescanned"] == 3 and len(seen_states) == 1
+    assert seen_states[0].count("whole") == 3  # sent after the call's last swap
+    assert st.kv_get(lib.db, br.KV)["rescan_due"] == []
+    s = br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(notify=notify))
+    assert s["restored"] == 2 and len(seen_states) == 2  # the later episodes get their own
+
+
+def test_a_plex_only_failure_says_which_side_failed(lib):
+    br.restore(lib.db, st, br.Opts(apply=True, ids=[lib.rows[0]]),
+               **lib.kw(notify=lambda row, p: {"arr": "RescanMovie 1", "plex": "failed: X"}))
+    ev = [e for e in st.events(lib.db, lib.rows[0]) if e["kind"] == "bulk_restore_rescan_incomplete"]
+    assert ev and ev[0]["detail"] == {"arr": "ok", "plex": "failed"}
