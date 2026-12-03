@@ -75,6 +75,7 @@ def world(monkeypatch, tmp_path):
     w = type('W', (), {})()
     w.state_path = tmp_path / 'upgrade_state.json'
     monkeypatch.setattr(aw, 'UPGRADE_STATE_PATH', str(w.state_path))
+    monkeypatch.setattr(aw, '_usenet_dropping', {})
     w.sab = FakeSab([{'nzo_id': 'SABnzbd_nzo_ab12cd', 'cat': 'radarr', 'status': 'Paused'}])
     monkeypatch.setattr(aw, '_sab_client', w.sab)
     monkeypatch.setattr(aw, 'SABNZBD_URL', SECRET_URL)
