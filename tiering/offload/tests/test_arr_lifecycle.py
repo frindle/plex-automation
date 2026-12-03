@@ -768,3 +768,144 @@ def test_the_archive_used_map_is_pruned_on_insert(w):
     nz._ARCHIVE_USED["/old"] = nz.time.monotonic() - nz.ARCHIVE_RECENT - 1
     nz.archive_nzb(b"<nzb/>", str(w.tmp / "nzb"), "rel")
     assert "/old" not in nz._ARCHIVE_USED and len(nz._ARCHIVE_USED) == 1
+
+
+# ---------------------------------------------------------------- fix round 2
+
+
+def alerts(w):
+    try:
+        return open(w.cfg.alerts).read()
+    except OSError:
+        return ""
+
+
+def detach_then(w, arr, monkeypatch, name="old.mkv"):
+    p = movie_row(w, "a1", name)
+    wire(w, arr, monkeypatch)
+    arr.queue = [waiting_entry()]
+    w.run()
+    assert not os.path.lexists(p)
+    return p
+
+
+def test_a_missing_folder_with_the_item_still_in_the_arr_is_made_again_not_deleted(w, arr, monkeypatch):
+    """R3 through the branch: L's folder held only L; an empty-folder scan removed it, the rescan
+    cleared the arr's record (the movie is still there). L is put back, nothing is cleaned up."""
+    p = detach_then(w, arr, monkeypatch)
+    folder = os.path.dirname(p)
+    os.rmdir(folder)
+    arr.queue = []
+    arr.movies[0].update(hasFile=False, movieFile=None)
+    w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    w.run()
+    assert os.path.islink(p) and os.readlink(p) == "/tfs/a1.mkv"
+    assert os.stat(folder).st_mode & 0o7777 == os.stat(os.path.dirname(folder)).st_mode & 0o7777
+    for _ in range(20):
+        w.clock.t += DAY
+        w.run()
+    assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+
+
+def test_a_title_deleted_in_the_arr_with_its_folder_gone_goes_the_delete_flow(w, arr, monkeypatch):
+    p = detach_then(w, arr, monkeypatch)
+    os.rmdir(os.path.dirname(p))
+    arr.queue = []
+    arr.movies.clear()  # the instance answers 404 for the movie itself
+    w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    w.run()
+    assert not os.path.lexists(p) and "a1" not in w.state.kv["arr_detached"]
+    for _ in range(20):
+        w.clock.t += DAY
+        w.run()
+    assert none_left(w, "a1")
+
+
+def test_an_arr_that_moved_the_folder_gets_l_at_its_path_and_lib_path_follows(w, arr, monkeypatch):
+    p = detach_then(w, arr, monkeypatch)
+    os.rmdir(os.path.dirname(p))
+    newdir = w.tmp / "lib2"
+    newdir.mkdir()
+    new = str(newdir / "old.mkv")
+    arr.queue = []
+    arr.movies[0]["movieFile"] = {"id": 12, "path": new}
+    w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    w.run()
+    assert os.path.islink(new) and w.state.rows["a1"]["lib_path"] == new
+    assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+
+
+def test_a_detached_l_that_cannot_be_put_back_raises_an_alert(w, arr, monkeypatch):
+    p = detach_then(w, arr, monkeypatch)
+    monkeypatch.setattr(w.runner, "_tierfs_ok", lambda: False)
+    arr.queue = []
+    w.clock.t += R.ARR_RELINK_GIVE_UP + 1
+    w.run()
+    assert not os.path.lexists(p)
+    assert "arr_detached_stuck" in alerts(w)
+
+
+@pytest.mark.parametrize("state", ["importPending", "importBlocked"])
+def test_l_comes_back_after_30_minutes_even_while_the_entry_waits(w, arr, monkeypatch, state):
+    p = detach_then(w, arr, monkeypatch)
+    arr.queue = [waiting_entry(state)]
+    w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    w.run()
+    assert os.path.islink(p)
+    assert list(w.state.kv["arr_import_stuck"]) == ["dl1"]
+    for _ in range(5):  # the lingering entry never detaches it again
+        w.clock.t += R.ARR_IMPORT_EVERY
+        w.run()
+    assert os.path.islink(p)
+
+
+def test_an_upgrade_is_retired_although_another_instance_monitors_it_without_a_file(
+        w, arr, arr4k, monkeypatch):
+    """U10 in an HD + 4K setup: the 4K arr lists no file; the HD import ran at a new name."""
+    p = movie_row(w, "a1", "old.mkv")
+    two_arrs(w, arr, arr4k, monkeypatch, "")
+    arr4k.movies[0].update(hasFile=False, movieFile=None)
+    arr.queue = [waiting_entry()]
+    w.run()
+    assert not os.path.lexists(p)
+    new = str(w.tmp / "lib" / "new.mkv")
+    open(new, "w").write("new bytes")
+    arr.queue = []
+    arr.movies[0]["movieFile"] = {"id": 11, "path": new}
+    w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    w.run()
+    assert none_left(w, "a1") and open(new).read() == "new bytes"
+    assert w.state.rows["a1"]["state"] == "failed"
+
+
+def test_a_failed_queue_read_is_cached_for_the_full_time_and_stamped_after_the_read(w):
+    class Slow(FakeArrs):
+        calls = 0
+
+        def queued_keys(self):
+            Slow.calls += 1
+            w.clock.t += 700.0  # longer than the failed-read cache: stamped before it, it would be stale
+            raise RuntimeError("timeout")
+    w.arrs = Slow()
+    for i in range(4):
+        assert w.runner._grab_pending(dict(kind="movie", imdb_id=f"tt000000{i}", id=f"m{i}"))
+        w.clock.t += 120.0
+    assert Slow.calls == 1
+
+
+def test_an_unreadable_stuck_record_is_not_written_over(w, arr, monkeypatch):
+    p = detach_then(w, arr, monkeypatch)
+    keep = {"zz": 1.0}
+    w.state.kv["arr_import_stuck"] = dict(keep)
+    orig = w.state.kv_get
+
+    def broken(db, key, default=None):
+        if key == "arr_import_stuck":
+            raise RuntimeError("locked")
+        return orig(db, key, default)
+    monkeypatch.setattr(w.state, "kv_get", broken)
+    arr.queue = [waiting_entry("importBlocked")]
+    w.clock.t += R.ARR_RELINK_GIVE_UP + 1
+    w.run()
+    assert os.path.islink(p)
+    assert w.state.kv["arr_import_stuck"] == keep

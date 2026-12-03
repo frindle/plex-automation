@@ -199,8 +199,10 @@ class Arrs:
         """The local path of the file ONE arr instance holds for one item, or None."""
         return self._item_file(inst, kind, item)
 
-    def _item_file(self, inst, kind, item):
-        """The local path of the file an arr instance holds for one movie or episode, or None."""
+    def item_state(self, inst, kind, item):
+        """What ONE arr instance says about one of its items: ("file", local path), ("nofile",
+        None) (the item exists, it lists no file), ("gone", None) (the instance answered 404 for
+        the item itself: it was deleted) or ("unknown", None) (no answer, any other error)."""
         try:
             if kind == "movie":
                 m = self.radarrs[inst[1]].get(f"/api/v3/movie/{int(item)}")
@@ -208,9 +210,20 @@ class Arrs:
             else:
                 e = self.sonarrs[inst[1]].get(f"/api/v3/episode/{int(item)}", includeEpisodeFile="true")
                 f = e.get("episodeFile") if isinstance(e, dict) else None
-        except Exception:  # noqa: BLE001  # no answer: no detach
-            return None
-        return self._local(f["path"]) if isinstance(f, dict) and f.get("path") else None
+            if not isinstance(m if kind == "movie" else e, dict):
+                return "unknown", None
+        except ArrError as e:
+            return ("gone", None) if "status 404" in str(e) else ("unknown", None)
+        except Exception:  # noqa: BLE001  # no answer: nothing is concluded
+            return "unknown", None
+        if isinstance(f, dict) and f.get("path"):
+            return "file", self._local(f["path"])
+        return "nofile", None
+
+    def _item_file(self, inst, kind, item):
+        """The local path of the file an arr instance holds for one movie or episode, or None."""
+        st, path = self.item_state(inst, kind, item)
+        return path
 
     @staticmethod
     def _queue(client, **params) -> list:
