@@ -216,3 +216,34 @@ def test_fetch_failure_log_has_no_exception_text(deluge, caplog):
     with caplog.at_level('WARNING'):
         aw.remove_torrent('F9', remove_data=False, info=t)
     assert 'deluge down' not in ' '.join(caplog.messages)
+
+
+def test_reply_without_label_key_defers_info_none(deluge):
+    # Deluge answers without a label key (Label plugin off): unknown, never "no label"
+    deluge['one']['N1'] = {'name': 'x', 'seeding_time': 40 * DAY, 'progress': 100.0, 'total_uploaded': 5,
+                           'is_finished': True, 'save_path': '/data/Downloads/Complete',
+                           'time_since_upload': 40 * DAY, 'tracker_status': 'Announce OK'}
+    assert aw.remove_torrent('N1', remove_data=False) == aw.DEFERRED
+    assert aw.remove_torrent('N1', remove_data=True) == aw.DEFERRED
+    assert removed(deluge) == []
+
+
+def test_reply_without_label_key_defers_caller_info(deluge):
+    t = info(40 * DAY)
+    del t['label']
+    deluge['one']['N2'] = {'time_since_upload': 40 * DAY, 'total_uploaded': 5, 'tracker_status': 'Announce OK'}
+    assert aw.remove_torrent('N2', remove_data=False, info=t) == aw.DEFERRED
+    assert removed(deluge) == []
+
+
+def test_empty_label_is_known_and_removable(deluge):
+    t = info(40 * DAY, label='')
+    assert aw.remove_torrent('N3', remove_data=False, info=t) is True
+
+
+def test_status_fetch_failure_log_has_no_exception_text(deluge, caplog):
+    deluge['fail'] = True
+    with caplog.at_level('WARNING'):
+        aw.remove_torrent('N4', remove_data=False)
+        aw.remove_torrent('N5', remove_data=True)
+    assert 'deluge down' not in ' '.join(caplog.messages)

@@ -1947,7 +1947,6 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
     the tracker reports unregistered."""
     # Pre-fetch: know the seed time before deciding anything, even for remove_data=False.
     # A field the caller left out or passed as None is unknown and is taken from Deluge.
-    _label_known = False
     _i = {k: v for k, v in (info or {}).items() if v is not None}
     if info is not None or not remove_data:
         st0 = _i.get('seeding_time')
@@ -1963,9 +1962,8 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
                 resp.raise_for_status()
                 fetched = resp.json().get('result') or {}
                 info = {**fetched, **_i}  # caller values win
-                _label_known = True
             except Exception as e:
-                log.warning(f'{torrent_hash}: status fetch failed ({e}); keeping provided info'); info = info or {}  # noqa: E702
+                log.warning(f'{torrent_hash}: status fetch failed ({type(e).__name__}); keeping provided info'); info = info or {}  # noqa: E702
 
     if remove_data:
         if info is None:
@@ -1978,9 +1976,8 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
                 )
                 resp.raise_for_status()
                 info = (resp.json().get('result') or {})
-                _label_known = True
             except Exception as e:
-                log.warning(f'{torrent_hash}: status fetch failed ({e}); assuming still registered — keeping files'); info = {}  # noqa: E702
+                log.warning(f'{torrent_hash}: status fetch failed ({type(e).__name__}); assuming still registered — keeping files'); info = {}  # noqa: E702
         else:
             # Caller passed info without a save_path (missing or None) — fetch it.
             if not info.get('save_path'):
@@ -1990,7 +1987,7 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
     # Keep-label guard: a torrent on a never-remove label (default: adult) is never removed, by any path and for
     # any reason (active_ok, unregistered and never-seeded do not exempt it). An unknown label defers.
     _extra = False
-    if not _label_known and info.get('label') is None:
+    if info.get('label') is None:
         try:
             resp = session.post(
                 f'{DELUGE_URL}/json',
@@ -2004,6 +2001,11 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
             _extra = True
         except Exception as e:
             log.warning(f'Keep-label guard {torrent_hash}: label fetch failed ({type(e).__name__}) - removal deferred')
+            record_activity('keep-label', f'torrent {torrent_hash} deferred - label unknown')
+            return DEFERRED
+        if info.get('label') is None:
+            # No label key in the reply (Label plugin off, odd reply): unknown is not "no label"
+            log.warning(f'Keep-label guard {torrent_hash}: label missing from the status reply - removal deferred')
             record_activity('keep-label', f'torrent {torrent_hash} deferred - label unknown')
             return DEFERRED
     if str(info.get('label') or '').strip().lower() in _seed_activity_cfg()['keep_labels']:
