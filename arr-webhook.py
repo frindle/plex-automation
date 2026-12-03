@@ -11306,7 +11306,9 @@ def _tiering_alert_type_only(reason):
     if not reason:
         return ''
     head = reason.split(':', 1)[0].strip()
-    return head if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.]*(Error|Exception|Exit|Timeout|Warning)', head) else 'error'
+    ok = (0 < len(head) <= 64 and head.replace('_', '').replace('.', '').isalnum() and not head[0].isdigit()
+          and head.endswith(('Error', 'Exception', 'Exit', 'Timeout', 'Warning')))
+    return head if ok else 'error'
 
 
 @app.route('/tiering/alert', methods=['POST'])
