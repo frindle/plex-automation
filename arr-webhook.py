@@ -27,6 +27,7 @@ import abandoned_audit
 from html import escape as _html_escape
 import arr_health
 import deluge_trim
+import seed_activity
 import stuck_plan
 import glacier_hold
 import sab_hold
@@ -670,6 +671,14 @@ SEED_IDLE_MIN_DAYS = max(int(os.environ.get('SEED_IDLE_MIN_DAYS', str(SEED_DAYS)
 # Earner set (the owner, 11-21: keep the top earners seeding, yes). The labeled torrents
 # with the most total_uploaded are never retired or unseeded as stalled. 0 = off.
 SEED_KEEP_TOP_EARNERS = int(os.environ.get('SEED_KEEP_TOP_EARNERS', '30'))
+# Active-seeding guard: remove_torrent() defers a torrent that uploaded within SEED_ACTIVE_DAYS (Deluge's
+# time_since_upload), even past the SEED_DAYS floor; the same window is the `active` verdict of the seed-activity
+# report (GET /seed-activity). 0 turns the guard and the verdict off. See seed_activity.py.
+SEED_ACTIVE_DAYS = int(os.environ.get('SEED_ACTIVE_DAYS', '14'))
+SEED_ACTIVITY_INTERVAL = int(os.environ.get('SEED_ACTIVITY_INTERVAL', '21600'))
+SEED_ACTIVITY_STATE = os.environ.get('SEED_ACTIVITY_STATE', '/data/seed_activity_state.json')
+SEED_ACTIVITY_REPORT = os.environ.get('SEED_ACTIVITY_REPORT', '/data/seed_activity_report.json')
+SEED_ACTIVITY_FIRST_DELAY = 600
 UPGRADE_LANE_LABELS = (SONARR_UPG_LABEL, RADARR_UPG_LABEL, SONARR_UPG_PRIORITY_LABEL, RADARR_UPG_PRIORITY_LABEL)
 SEED_RETIRE_LABELS = deluge_trim.parse_labels(
     os.environ.get('SEED_RETIRE_LABELS'),
@@ -1926,10 +1935,13 @@ def rar_extract_scheduler():
 
 # remove_torrent result: the seed floor blocked the removal, retry later
 DEFERRED = 'deferred'
-def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=False, outcome=None):
+def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=False, outcome=None, active_ok=False):
     """never_finished_ok: explicit opt-in used only by the stuck-downloads never-complete path. It skips the
     upload-based seed floor for a torrent that never finished (is_finished False, seeding_time 0); every other
-    caller keeps the floor. outcome: optional dict, filled with files_deleted (bool) when the removal happens."""
+    caller keeps the floor. outcome: optional dict, filled with files_deleted (bool) when the removal happens.
+    active_ok: skip the active-seeding guard (a torrent that uploaded within SEED_ACTIVE_DAYS is deferred);
+    for callers that must remove regardless. The guard is also skipped for a never-seeded partial and for a torrent
+    the tracker reports unregistered."""
     # Pre-fetch: know the seed time before deciding anything, even for remove_data=False.
     # A field the caller left out or passed as None is unknown and is taken from Deluge.
     _i = {k: v for k, v in (info or {}).items() if v is not None}
@@ -1984,6 +1996,31 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
         log.warning(f'Seed floor {torrent_hash} ({name}): seeded {days} < {SEED_DAYS}d - removal deferred')
         record_activity('seed-floor', f'torrent {torrent_hash} ({name}) deferred - seeded {days} < {SEED_DAYS}d')
         return DEFERRED
+
+    # Active-seeding guard: past the floor, a torrent that still uploaded within SEED_ACTIVE_DAYS stays. Deluge
+    # reports time_since_upload -1 when it never uploaded. An unknown value (failed fetch) defers.
+    if SEED_ACTIVE_DAYS > 0 and not never and not active_ok:
+        _t0 = info.get('time_since_upload')
+        if not isinstance(_t0, (int, float)) or (0 <= _t0 < SEED_ACTIVE_DAYS * 86400 and info.get('tracker_status') is None):
+            try:
+                resp = session.post(
+                    f'{DELUGE_URL}/json',
+                    json={'method': 'core.get_torrent_status',
+                          'params': [torrent_hash, ['time_since_upload', 'tracker_status']], 'id': 10},
+                    timeout=10,
+                )
+                resp.raise_for_status()
+                fetched = {k: v for k, v in (resp.json().get('result') or {}).items() if v is not None}
+                info = {**fetched, **{k: v for k, v in info.items() if v is not None}}
+            except Exception as e:
+                log.warning(f'{torrent_hash}: upload-activity fetch failed ({e})')
+        tsu = info.get('time_since_upload')
+        if not torrent_is_unregistered(info) and (
+                not isinstance(tsu, (int, float)) or isinstance(tsu, bool) or 0 <= tsu < SEED_ACTIVE_DAYS * 86400):
+            ago = 'unknown' if not isinstance(tsu, (int, float)) or isinstance(tsu, bool) else f'{round(tsu / 86400, 1)}d'
+            log.warning(f'Active seeding {torrent_hash}: last upload {ago} ago (< {SEED_ACTIVE_DAYS}d) - removal deferred')
+            record_activity('seed-active', f'torrent {torrent_hash} deferred - last upload {ago} ago (< {SEED_ACTIVE_DAYS}d)')
+            return DEFERRED
 
     if remove_data:
         # Library-seed guard: block data-delete for library paths. An unknown save_path could be a library
@@ -6675,6 +6712,35 @@ def seed_retire_scheduler():
         retire_old_seeds()
         time.sleep(SEED_RETIRE_INTERVAL)
 
+def _seed_activity_cfg():
+    return seed_activity.make_cfg(SEED_DAYS, SEED_ACTIVE_DAYS)
+
+
+def seed_activity_run(now=None):
+    """One pass: sample every torrent's upload total, save the state, write the report JSON, log one counts line.
+    Returns the report."""
+    now = time.time() if now is None else now
+    deluge_login()
+    torrents = _deluge_rpc('core.get_torrents_status', [{}, ['total_uploaded', 'seeding_time', 'time_since_upload',
+                           'is_finished', 'progress', 'label', 'tracker_host', 'ratio', 'state']]) or {}
+    state = seed_activity.snapshot(seed_activity.load_state(SEED_ACTIVITY_STATE), torrents, now)
+    seed_activity.save_state(SEED_ACTIVITY_STATE, state)
+    rep = seed_activity.report(state, torrents, now, _seed_activity_cfg())
+    seed_activity.save_report(SEED_ACTIVITY_REPORT, rep)
+    log.info(seed_activity.summary_line(rep))
+    return rep
+
+
+def seed_activity_scheduler():
+    time.sleep(SEED_ACTIVITY_FIRST_DELAY)
+    while True:
+        try:
+            seed_activity_run()
+        except Exception as e:
+            log.warning(f'seed activity run failed ({type(e).__name__})')
+        time.sleep(SEED_ACTIVITY_INTERVAL)
+
+
 def refresh_metadata_on_grab(data, source):
     """Best-effort metadata refresh on Grab.
 
@@ -9497,6 +9563,18 @@ def upgrade_lane_cap_route():
 def retire_seeds_route():
     apply = request.args.get('apply', '').lower() in ('1', 'true', 'yes')
     return jsonify(dict(retire_old_seeds(dry_run=not apply), ok=True)), 200
+
+# Seed activity report (latest scheduled run): verdict counts, tl/other split, GB uploaded. ?detail=1 adds the
+# per-hash rows (hash, allowlisted label, tracker class, verdict, reason; no names, paths or hosts). Read-only.
+@app.route('/seed-activity', methods=['GET'])
+def seed_activity_route():
+    try:
+        with open(SEED_ACTIVITY_REPORT) as f:
+            rep = json.load(f)
+    except (OSError, ValueError):
+        return jsonify({'ok': False, 'error': 'no seed activity report yet'}), 404
+    detail = request.args.get('detail', '').lower() in ('1', 'true', 'yes')
+    return jsonify(dict(seed_activity.counts_only(rep, detail), ok=True)), 200
 
 # Scan an Incomplete directory for files not backed by any Deluge torrent.
 # Deluge parks in-progress downloads under DOWNLOADS_MOUNT/Incomplete; when
@@ -13028,4 +13106,6 @@ if __name__ == '__main__':
     t16.start()
     t17 = threading.Thread(target=watch_scheduler, daemon=True)
     t17.start()
+    t18 = threading.Thread(target=seed_activity_scheduler, daemon=True)
+    t18.start()
     app.run(host='0.0.0.0', port=port, threaded=True)
