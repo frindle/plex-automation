@@ -161,11 +161,13 @@ def test_next_day_budget_lets_the_job_go_on(small):
 
 def test_restart_keeps_the_days_spending(small):
     stack, f = small
-    _, n1, _, _ = run_job(stack, f, "loudness")
+    run_job(stack, f, "loudness")
     spent = budget_file(stack)["spent_bytes"]
+    assert spent >= BUDGET
     restart_tierfs(stack)
-    code, n2, _, _ = run_job(stack, f, "deep_analysis")
-    assert code == 3 and n2 < n1, "the spent budget was forgotten at the restart"
+    assert budget_file(stack)["spent_bytes"] == spent
+    code, _, _, _ = run_job(stack, f, "deep_analysis")
+    assert code == 3, "the spent budget was forgotten at the restart"
     assert budget_file(stack)["spent_bytes"] <= spent + S.CHUNK
 
 
