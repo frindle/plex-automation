@@ -235,3 +235,11 @@ def test_two_processes_noting_access_times_lose_no_update(tmp_path):
         assert pr.exitcode == 0
     got = state.kv_get(state.open_db(p), "local_atimes", {})
     assert len(got) == 300, f"{300 - len(got)} noted times lost"
+
+
+def test_the_deploy_passes_the_switch_to_the_runner():
+    root = os.path.join(os.path.dirname(__file__), "..", "..", "..")
+    with open(os.path.join(root, "docker-compose.tiering.yml")) as f:
+        assert "TIERING_ATIME_COUNTS: " in f.read()
+    with open(os.path.join(root, ".env.example")) as f:
+        assert "TIERING_ATIME_COUNTS" in f.read()
