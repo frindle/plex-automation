@@ -341,9 +341,9 @@ def test_identity_mismatch_trusts_the_file_id_over_the_numbers():
     assert rd.Arrs.identity_mismatch({**item, "tvdb": 1}, row) == "tvdb id differs"
 
 
-# ---- U9: each library file is told by its own Media
+# ---- U9: an item is told by its library files' Media, never an optimized copy
 
-def test_item_with_a_1080p_and_a_4k_file_is_a_4k_item_and_each_file_has_its_own_media():
+def test_item_with_a_1080p_and_a_4k_file_is_a_4k_item():
     row = {"ratingKey": 1, "type": "movie", "Media": [
         {"videoResolution": "1080", "bitrate": 9000, "Part": [{"file": "/m/a.1080p.mkv"}]},
         {"videoResolution": "4k", "bitrate": 40000, "Part": [{"file": "/m/a.2160p.mkv"}]},
@@ -351,9 +351,6 @@ def test_item_with_a_1080p_and_a_4k_file_is_a_4k_item_and_each_file_has_its_own_
          "Part": [{"file": "/data/Plex Versions/Optimized for TV/a.mkv"}]}]}
     n = plex_watch._norm(row)
     assert n["videoResolution"] == "4k" and n["bitrate"] == 40000
-    fm = plex_watch.file_media(row)
-    assert set(fm) == {"/m/a.1080p.mkv", "/m/a.2160p.mkv"}
-    assert fm["/m/a.1080p.mkv"]["videoResolution"] == "1080" and fm["/m/a.2160p.mkv"]["bitrate"] == 40000
 
 
 # ---- fix round 1
@@ -363,6 +360,12 @@ def test_item_with_a_1080p_and_a_4k_file_is_a_4k_item_and_each_file_has_its_own_
     ("[Alt] Zorb Anime - 13-24 [1080p] [Batch]", 13, False),
     ("[Alt] Zorb Anime - 01 ~ 12 [1080p]", 1, False),
     ("[Alt] Zorb Anime - 01 to 12 [1080p]", 1, False),
+    ("[Alt] Zorb Anime - 01-12 Japanese [1080p]", 1, False),
+    ("[Alt] Zorb Anime - 01 - 12 Eng Subs", 1, False),
+    ("Zorb.Anime.01-12.Japanese.1080p", 1, False),
+    ("[Alt] Zorb Anime - 01~12 Extra Words", 1, False),
+    ("[Alt] Zorb Anime - 01 - 12 English Dub [1080p]", 1, False),
+    ("[Alt] Zorb Anime - 01 - 12 END", 1, False),
     ("[Alt] Zorb Anime - 01 [1080p]", 1, True),
     ("[Alt] Zorb Anime - 1999 [1080p]", 1999, True),
 ])
@@ -430,9 +433,9 @@ def test_partial_pack_search_is_unsure_not_no_exact_nzb(tmp_path):
 # ---- fix round 2
 
 def test_anime_year_must_agree_with_the_rows_title():
-    assert not nz.title_matches("[SubsPlease] Zorb Anime (2019) - 05 [1080p]", "Zorb Anime", None, absolute=5)
+    assert not nz.title_matches("[NewGrp] Zorb Anime (2019) - 05 [1080p]", "Zorb Anime", None, absolute=5)
     assert not nz.title_matches("[OldGrp] Zorb Anime - 05 [1080p]", "Zorb Anime (2019)", None, absolute=5)
-    assert nz.title_matches("[SubsPlease] Zorb Anime (2019) - 05 [1080p]", "Zorb Anime (2019)", None, absolute=5)
+    assert nz.title_matches("[NewGrp] Zorb Anime (2019) - 05 [1080p]", "Zorb Anime (2019)", None, absolute=5)
     assert nz.title_matches("[OldGrp] Zorb Anime - 05 [1080p]", "Zorb Anime", None, absolute=5)
 
 
@@ -462,8 +465,7 @@ def test_partial_pack_search_with_a_pack_lacking_the_episode_is_unsure(tmp_path)
     w = PackWorld(tmp_path, with_alt=False)
     try:
         real = q._search_packs
-        q._search_packs = lambda ix, ident: Partial([nz.Release(PACK.replace("S01", "S01"), "g", 10**9, "i", 1080,
-                                                                  season=1, episode=0)])
+        q._search_packs = lambda ix, ident: Partial([nz.Release(PACK, "g", 10**9, "i", 1080, season=1, episode=0)])
         try:
             r = run_keeping_strikes(w, tmp_path)
         finally:
@@ -471,3 +473,60 @@ def test_partial_pack_search_with_a_pack_lacking_the_episode_is_unsure(tmp_path)
         assert not r.ok and r.reasons == ["nzb_unsure"], (r.reasons, r.steps)
     finally:
         w.close()
+
+
+# ---- fix round 3
+
+@pytest.mark.parametrize("rel,title,absolute,ok", [
+    ("[Grp2] Zorb Anime GT - 123 [1080p]", "Zorb Anime", 123, False),
+    ("[Grp2] Zorb Anime II - 123 [1080p]", "Zorb Anime", 123, False),
+    ("[Grp2] Zorb Anime Kai - 123 [1080p]", "Zorb Anime", 123, False),
+    ("[Grp2] Zorb Anime - 123 [1080p]", "Zorb Anime", 123, True),
+    ("[Grp2] Zorb Anime US - 123 [1080p]", "Zorb Anime (US)", 123, True),
+    ("[Grp2] Zorb Anime UK - 123 [1080p]", "Zorb Anime (US)", 123, False),
+    ("[Grp2] Zorb Anime - 123 [1080p]", "Zorb Anime (US)", 123, True),
+    ("[Grp] Zorb Anime Ep 05 [1080p]", "Zorb Anime", 5, True),
+    ("Zorb.Anime.E05.1080p", "Zorb Anime", 5, True),
+])
+def test_a_word_between_an_anime_title_and_its_number_is_another_show(rel, title, absolute, ok):
+    assert nz.title_matches(rel, title, None, absolute=absolute) is ok
+
+
+@pytest.mark.parametrize("rel,ok", [
+    ("[Grp] Zorb Anime - 05.5 [1080p]", False),
+    ("Zorb.Anime.05.5.1080p", False),
+    ("[Grp] Zorb Anime - E05.5 [1080p]", False),
+    ("[Grp] Zorb Anime - 05 [DDP 5.1]", True),
+    ("Zorb.Anime.05.1080p", True),
+])
+def test_an_anime_recap_is_not_the_episode_before_it(rel, ok):
+    assert nz.title_matches(rel, "Zorb Anime", None, absolute=5) is ok
+
+
+@pytest.mark.parametrize("word", ["GT", "II"])
+def test_register_row_of_an_anime_has_no_restore_path_in_a_sequel(tmp_path, word):
+    scene = "[Grp] Zorblax Anime - 123 [1080p]"
+    w = World(tmp_path, alt_title=f"[Grp2] Zorblax Anime {word} - 123 [1080p]")
+    try:
+        w.nz.releases["exact"]["title"] = scene
+        w.nz.match = lambda qq: qq.get("t") == "search"  # tvsearch finds nothing
+        row = registered(tmp_path, {"id": 1, "title": "Zorblax Anime", "year": 2020, "tvdbId": 8,
+                                    "seriesType": "anime"},
+                         [{"seasonNumber": 5, "episodeNumber": 3, "absoluteEpisodeNumber": 123,
+                           "episodeFile": {"id": 78, "path": "/data/e.mkv", "size": len(w.content),
+                                           "sceneName": scene}}], w.content, scene)
+        r = w.run({**w.row, **row, "lib_path": str(w.lib), "nzb_path": None})
+        assert not r.ok and "no_restore_path" in r.reasons, (r.reasons, r.steps)
+        assert not r.fields.get("nzb_path2") and not r.fields.get("restore_score")
+    finally:
+        w.close()
+
+
+def test_episode_nzb_does_not_take_the_recap_with_the_episode():
+    raw = pack_nzb([("[Grp] Zorblax Anime - 05 [1080p].mkv", ids("a"), 100),
+                    ("[Grp] Zorblax Anime - 05.5 [1080p].mkv", ids("b"), 100),
+                    ("[Grp] Zorblax Anime - 06 [1080p].mkv", ids("c"), 100)])
+    assert nz.nzb_segment_ids(nz.episode_nzb(raw, 1, 5, absolute=5)) == frozenset(ids("a"))
+    dotted = pack_nzb([("Zorblax.Anime.E05.1080p.mkv", ids("d"), 100),
+                       ("Zorblax.Anime.E05.5.1080p.mkv", ids("e"), 100)])
+    assert nz.nzb_segment_ids(nz.episode_nzb(dotted, 1, 5, absolute=5)) == frozenset(ids("d"))

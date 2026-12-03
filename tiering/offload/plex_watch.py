@@ -99,22 +99,6 @@ def _rank(res) -> int:
     return _RES_RANK.get(str(res or "").strip().lower(), 0)
 
 
-def file_media(row) -> dict:
-    """{file: its Media (resolution, bitrate)} for every library file of the item: an item
-    that merges a 1080p and a 4K file lists both, and each file is told by the Media its own
-    Part sits in, never by whichever Media is listed first."""
-    out = {}
-    for m in _library_media(row):
-        for p in m.get("Part") or []:
-            f = p.get("file")
-            if not f:
-                continue
-            cur = out.get(f)
-            if cur is None or _rank(m.get("videoResolution")) > _rank(cur["videoResolution"]):
-                out[f] = {"videoResolution": m.get("videoResolution"), "bitrate": m.get("bitrate")}
-    return out
-
-
 def _norm(row, section=None):
     media = _library_media(row)
     # the item stands for its files: the best resolution and the highest bitrate of them (the

@@ -351,19 +351,21 @@ def title_matches(release_title: str, title: str, year: int | None = None,
 
 
 # a number followed by another one: a range ("01-12", "01 ~ 12", "01 to 12", "E01-E12"), a batch
-_RANGE_TAIL = r"\s*(?:[-~\u2013]|\bto\b)\s*(e|ep)?0*([0-9]{1,4})(?![0-9a-z])"
-_BATCH_WORD = re.compile(r"(?:complete|batch|season|multi|dual|aac|ac3|eac3|flac|bd|dd5|ddp5)$")
+_RANGE_TAIL = r"(\s*(?:[-~\u2013]|\bto\b)\s*)(e|ep)?0*([0-9]{1,4})(?![0-9a-z])"
+_BATCH_WORD = re.compile(r"(?:complete|batch|season|multi|dual|aac|ac3|eac3|flac|bd|dd5|ddp5"
+                         r"|english|japanese|eng|jpn|dub|dubbed|sub|subs|subbed|end)$")
 
 
 def _ranged(prefix: str, raw: str, ep: int) -> bool:
     """True when ``prefix`` (an episode number) is followed in ``raw`` by a higher number: a
     range or batch ("01-12"). A bare number that begins an episode title ("S01E02 - 100 Days")
-    is not: it counts when it has an "E" or no word follows it, or the word is a quality tag."""
+    is not: it counts when it has an "E", is joined to the first one without a space ("01-12",
+    "01~12"), no word follows it, or the word is a quality, language or batch tag."""
     for m in re.finditer(prefix + _RANGE_TAIL, raw, re.I):
-        if int(m.group(2)) <= ep:
+        if int(m.group(3)) <= ep:
             continue
         w = re.match(r"[\s._-]*([a-z]+)\b", raw[m.end():], re.I)
-        if m.group(1) or not w:
+        if m.group(2) or m.group(1) in ("-", "~", "\u2013") or not w:
             return True
         word = w.group(1).lower()
         if _STOP.match(word) or _BATCH_WORD.match(word):
@@ -383,6 +385,30 @@ def _year_agrees(rest: str, qual, absolute) -> bool:
     return qual is None or not re.fullmatch(r"(?:19|20)\d{2}", qual)
 
 
+def _absolute_matches(rest: str, qual, raw: str, a: int) -> bool:
+    """``rest`` is episode ``a`` of an anime by its absolute number ("Title - 123", "E123").
+    An anime is searched by title and number alone, with no id to filter the listings, so the
+    number must follow the title: a word between them names another show ("Title GT - 123",
+    "Title II - 123") unless it is the "(US)" / "(2019)" the row's own form took off. A number
+    with a ".5" after it ("05.5") is the recap between two episodes, not the first one."""
+    if not _year_agrees(rest, qual, a):
+        return False
+    bodies = [rest]
+    lead = re.match(r"((?:19|20)\d{2}|[a-z]{2})(?= |$)", rest)
+    if lead and qual is not None and lead.group(1) == qual:
+        bodies.append(rest[lead.end():].strip())
+    for body in bodies:
+        m = re.match(rf"(?:e|ep ?|episode )?0*{a}(?:v\d)?(?![0-9])(?!x[0-9])", body)
+        if not m:
+            continue
+        half = re.match(r" ([0-9])(?: |$)", body[m.end():])
+        if half and re.search(rf"(?<![0-9])0*{a}(?:v\d)?\.{half.group(1)}(?![0-9a-z])", raw):
+            continue
+        if not _ranged(rf"(?<![0-9a-z])(?:e|ep[ ._]?|episode[ ._])?0*{a}(?:v\d)?", raw, a):
+            return True
+    return False
+
+
 def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers) -> bool:
     nums = [(season, episode), *alt_numbers] if season is not None and episode is not None \
         else list(alt_numbers)
@@ -393,18 +419,11 @@ def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, al
             if m and re.search(rf"^{m.group(1)} 0*{int(m.group(2))} 0*{int(m.group(3))}(?![0-9])", drest):
                 return True
         body = _lead_ok(rest, qual, year, keep=absolute)
-        if body is None:
-            return False
-        for sn, ep in nums:
+        for sn, ep in nums if body is not None else ():
             if re.search(rf"^(?:s0*{int(sn)}e0*{int(ep)}|{int(sn)}x0*{int(ep)})(?![0-9])", body) \
                     and not _ranged(rf"(?:s0*{int(sn)}[ ._]?e0*{int(ep)}|(?<![0-9]){int(sn)}x0*{int(ep)})", raw, int(ep)):
                 return True
-        if absolute is not None and _year_agrees(rest, qual, absolute):
-            a = int(absolute)
-            if re.search(rf"^(?:e|ep|episode )?0*{a}(?:v\d)?(?![0-9])(?!x[0-9])", body) \
-                    and not _ranged(rf"(?<![0-9a-z])(?:e|ep|episode )?0*{a}(?:v\d)?", raw, a):
-                return True
-        return False
+        return absolute is not None and _absolute_matches(rest, qual, raw, int(absolute))
     if year:
         return rest.split(" ", 1)[0] == str(year)
     return rest == "" or _STOP.match(rest.split(" ", 1)[0]) is not None
@@ -1262,7 +1281,9 @@ def episode_nzb(raw: bytes, season: int | None, episode: int | None, *, local_na
     q = (lambda t: f"{{{ns}}}{t}") if ns else (lambda t: t)
     files = [f for f in root if f.tag == q("file")]
     keys = [_same_key(f.get("subject") or "") for f in files]
-    dashed = [" " + re.sub(r"\s+", " ", re.sub(r"[._]+", " ", _subject_name(f.get("subject") or "").lower())) + " "
+    # the names with "." and "_" as spaces, but a "." between two digits kept ("05.5" is a recap)
+    dashed = [" " + re.sub(r"\s+", " ", re.sub(r"_|(?<![0-9])\.|\.(?![0-9])", " ",
+                                              _subject_name(f.get("subject") or "").lower())) + " "
               for f in files]
 
     def pick(test, source=None) -> list:
@@ -1287,10 +1308,11 @@ def episode_nzb(raw: bytes, season: int | None, episode: int | None, *, local_na
             pats.append((re.compile(rf"(?<![0-9]){dm.group(1)} 0*{int(dm.group(2))} 0*{int(dm.group(3))}(?![0-9])"),
                          None))
         if absolute is not None:
-            # in the file's own name: "Title - 123", or "E123" / "Episode 123"
+            # in the file's own name: "Title - 123", or "E123" / "Episode 123"; never the
+            # "Title - 123.5" recap after it
             pats.append((re.compile(
-                rf"(?:(?<![0-9a-z])(?:e|ep|episode )0*{int(absolute)}(?:v\d)?(?![0-9a-z])"
-                rf"|(?<=\s-\s)0*{int(absolute)}(?:v\d)?(?![0-9a-z]))"), "dashed"))
+                rf"(?:(?<![0-9a-z])(?:e|ep|episode )|(?<=\s-\s))0*{int(absolute)}(?:v\d)?"
+                rf"(?![0-9a-z])(?!\.[0-9](?![0-9a-z]))"), "dashed"))
         chosen = []
         for pat, source in pats:
             chosen = pick(lambda k, pat=pat: pat.search(k) is not None, source)
