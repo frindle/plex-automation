@@ -290,18 +290,84 @@ def test_takedown_follows_the_lost_and_redownload_path(stack):
 
 # ------------------------------------------------------------------ (d) packs, multi-episode, specials
 
-@pytest.mark.xfail(strict=False, reason=(
-    "one NZB of the season is imported into a folder of several episodes and AltMount's "
-    "find_media picks one file, so qualify refuses the other episodes with hash_mismatch "
-    "until qualify cuts the episode out of the pack NZB (PR 190, season packs)"))
+def nzb_ids(path):
+    """The message-ids and the file subjects of an archived NZB."""
+    import gzip
+    import xml.etree.ElementTree as ET
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    root = ET.fromstring(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
+    ids = [e.text for e in root.iter() if e.tag.endswith("segment")]
+    subjects = [e.get("subject") for e in root.iter() if e.tag.endswith("file")]
+    return ids, subjects
+
+
 def test_season_pack_offloads_and_comes_back_in_order(stack):
-    """All episodes of a season come from one release (one folder on the remote). Each
-    is offloaded, reads back right, and a play brings the whole season back."""
-    eps = stack.add_season(1, n=4, pack="Show.Name.S01.1080p.WEB-GRP")
+    """The indexer lists the season as ONE pack NZB and no release of a single episode. Each
+    episode is cut out of that NZB, qualifies, is offloaded and reads back with its own bytes;
+    a play of the third brings the whole season back, in order."""
+    eps = stack.add_pack(1, n=4)
     offloaded(stack, *eps)
-    assert {os.path.dirname(f["remote"]) for f in eps} == {"Show.Name.S01.1080p.WEB-GRP"}
+    assert [r["state"] for r in stack.rows()].count("offloaded") == 4
+    for f in eps:
+        row = stack.row(f)
+        ids, subjects = nzb_ids(row["nzb_path"])
+        assert ids == f["ids"], "the row's NZB is not the episode cut out of the pack"
+        assert len(subjects) == 1 and f["release"] in subjects[0]
+        # the restore path is the episode of the second pack, a different upload
+        ids2, subjects2 = nzb_ids(row["nzb_path2"])
+        assert ids2 == f["alt_ids"] and not set(ids2) & set(ids)
     stack.assert_intact()
     stack.plex.play(eps[2]["rk"])
+    stack.wait_state(eps, "whole", timeout=120)
+    stack.assert_intact()
+    for f in eps:
+        assert S.sha256_file(f["disk"]) == f["sha256"]
+    planned = []
+    for line in stack.log().splitlines():
+        if "plan: promote" in line:
+            rk = line.split(" rk=")[1].split()[0]
+            if rk not in planned:
+                planned.append(rk)
+    assert planned == [f["rk"] for f in eps], f"the season was not planned in episode order: {planned}"
+    assert stack.leftovers() == []
+
+
+def test_a_pack_with_no_file_of_one_episode_fails_only_that_row(stack):
+    """The pack's NZB holds no file of episode 3. That row is not offloaded and keeps its local
+    file; the other three qualify, are offloaded and come back on a play."""
+    eps = stack.add_pack(1, n=4, absent=(3,))
+    stack.start()
+    stack.wait_state([eps[0], eps[1], eps[3]], "offloaded", timeout=150)
+    S.wait_until(lambda: "qualify_failed" in kinds(stack, eps[2]), 60,
+                 what=lambda: f"the missing episode to be refused\n{stack.log_tail(30)}")
+    assert stack.state_of(eps[2]) == "whole"
+    ev = [e for e in stack.db_events(eps[2]) if e["kind"] == "qualify_failed"]
+    assert "no_exact_nzb" in str(ev[-1]), ev[-1]
+    assert not os.path.islink(eps[2]["disk"])
+    assert S.sha256_file(eps[2]["disk"]) == eps[2]["sha256"]
+    stack.assert_intact()
+    stack.plex.play(eps[0]["rk"])
+    stack.wait_state([eps[0], eps[1], eps[3]], "whole", timeout=120)
+    stack.assert_intact()
+    assert stack.state_of(eps[2]) == "whole"
+    assert stack.leftovers() == []
+
+
+def test_a_pack_only_show_has_a_second_pack_as_its_restore_path(stack):
+    """No single-episode release exists for the show at all: not for the file, not for its
+    restore path. The restore path of every episode is cut out of the second season pack, and
+    when the first upload dies the row is still readable from it."""
+    eps = stack.add_pack(1, n=3)
+    offloaded(stack, *eps)
+    for f in eps:
+        row = stack.row(f)
+        ids, _ = nzb_ids(row["nzb_path"])
+        ids2, subs2 = nzb_ids(row["nzb_path2"])
+        assert ids2 == f["alt_ids"] and len(subs2) == 1 and "OTHER" in subs2[0]
+        assert not set(ids) & set(ids2)
+    stack.assert_intact()
+    stack.plex.play(eps[0]["rk"])
     stack.wait_state(eps, "whole", timeout=120)
     stack.assert_intact()
     assert stack.leftovers() == []

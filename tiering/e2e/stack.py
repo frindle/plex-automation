@@ -331,7 +331,7 @@ class Stack:
     def add(self, key, rel, *, section="Movies", kind="movie", size=48 * MIB, disk=0,
             show=None, season=None, episode=None, alt=True, added=None, resolution="1080",
             in_arr=True, in_remote=True, src=None, minutes=120, twin=False,
-            arr_minutes=None, pack=None):
+            arr_minutes=None, pack=None, listed=True):
         """One library file with every stand-in told about it. `rel` is the path under
         Media/. `alt` adds a second, different upload (the restore path). `src` copies a
         real media file instead of writing `size` random bytes. `minutes` is the play time
@@ -339,7 +339,9 @@ class Stack:
         time the arr measured from the file (``mediaInfo.runTime``). `twin` lists a second
         upload of the same bytes under the same name, which AltMount serves from
         `<release>-twin/`. `pack` is the remote folder of a season pack's release: the
-        file is served from `<pack>/` next to the other episodes."""
+        file is served from `<pack>/` next to the other episodes. `listed=False`: the indexer lists no release of this
+        file (neither the exact upload nor the restore path): only `add_pack` lists them, inside
+        a season pack's NZB."""
         disk_path = os.path.join(self.disks[disk], "Media", rel)
         os.makedirs(os.path.dirname(disk_path), exist_ok=True)
         if src:
@@ -370,7 +372,9 @@ class Stack:
         seg = max(1, -(-size // 6))
         f["alt_ids"] = [f"{release}.alt{i}@standin" for i in range(6)]
         exact_nzb = fk.make_nzb(f["ids"], release, seg)
-        self.indexer.releases[f"{key}-exact"] = {"title": release, "nzb": exact_nzb}
+        f["seg"], f["alt_title"] = seg, release.rsplit("-", 1)[0] + "-OTHER"
+        if listed:
+            self.indexer.releases[f"{key}-exact"] = {"title": release, "nzb": exact_nzb}
         if pack:
             self.alt.storage_by_nzb[exact_nzb] = pack
         for n in (self.nntp1, self.nntp2):
@@ -385,10 +389,11 @@ class Stack:
             os.makedirs(os.path.join(self.remote, f"{release}-twin"), exist_ok=True)
             shutil.copyfile(disk_path, os.path.join(self.remote, f"{release}-twin",
                                                     os.path.basename(rel)))
-        if alt:
-            title = release.rsplit("-", 1)[0] + "-OTHER"
+        if alt and listed:
+            title = f["alt_title"]
             self.indexer.releases[f"{key}-alt"] = {"title": title,
                                                    "nzb": fk.make_nzb(f["alt_ids"], title, seg)}
+        if alt:
             for n in (self.nntp1, self.nntp2):
                 n.ids |= set(f["alt_ids"])
         if (section, "movie" if kind == "movie" else "show") not in self.plex.sections:
@@ -429,6 +434,29 @@ class Stack:
                          f"1080p.WEB-GRP.mkv", section=kw.pop("section", "TV"), kind="episode",
                          show=9, season=season, episode=e, **dict(kw))
                 for e in range(1, n + 1)]
+
+    def add_pack(self, season, n=4, *, pack="Show.Name.S01.1080p.WEB-GRP",
+                 pack2="Show.Name.S01.1080p.WEB-OTHER", absent=(), **kw):
+        """A show kept as season packs: the indexer lists no release of any single episode, only
+        one pack (`pack`) whose one NZB holds every episode's file, and a second, different
+        upload of the season (`pack2`) that is each episode's restore path. `absent`: episode
+        numbers the packs hold no file of (the upload lacks that episode)."""
+        eps = self.add_season(season, n=n, listed=False, **kw)
+        for title, which in ((pack, "ids"), (pack2, "alt_ids")):
+            files, size = [], 0
+            for e, f in enumerate(eps, 1):
+                if e in absent:
+                    continue
+                name = f["release"] if which == "ids" else f["alt_title"]
+                segs = "".join(f'<segment bytes="{f["seg"]}" number="{i + 1}">{m}</segment>'
+                               for i, m in enumerate(f[which]))
+                files.append(f'<file subject="{name}.mkv"><segments>{segs}</segments></file>')
+                size += f["size"]
+            nzb = (f'<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/'
+                   f'2003/nzb">{"".join(files)}</nzb>').encode()
+            self.indexer.releases[f"pack-{season}-{which}"] = {"title": title, "nzb": nzb,
+                                                               "size": size}
+        return eps
 
     # ---- runner
 
