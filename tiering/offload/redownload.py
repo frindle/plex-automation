@@ -109,7 +109,8 @@ class Arrs:
         arr cannot answer (what an arr did not say is not "no file"). A movie is asked by its
         imdb id, an episode by its series' tvdb id with its season and episode number."""
         kind = row.get("kind")
-        out = {"paths": [], "has_file": False, "queued": False}
+        out = {"paths": [], "has_file": False, "queued": False,
+               "no_file": False}  # no_file: an instance holding the item lists no file for it
         if kind == "movie" and row.get("imdb_id"):
             for c in self.radarrs:
                 # Radarr v3 ignores an imdbId filter on /movie (it filters by tmdbId only) and answers
@@ -120,6 +121,8 @@ class Arrs:
                     f = m.get("movieFile") if isinstance(m, dict) else None
                     if f and f.get("path"):
                         out["paths"].append(self._local(f["path"]))
+                    else:
+                        out["no_file"] = True
                     out["has_file"] = out["has_file"] or bool(m.get("hasFile"))
                     if c.get("/api/v3/queue/details", movieId=int(m["id"])):
                         out["queued"] = True
@@ -136,6 +139,8 @@ class Arrs:
                         f = e.get("episodeFile")
                         if isinstance(f, dict) and f.get("path"):
                             out["paths"].append(self._local(f["path"]))
+                        else:
+                            out["no_file"] = True
                         out["has_file"] = out["has_file"] or bool(e.get("hasFile"))
                         if c.get("/api/v3/queue/details", seriesId=sr["id"],
                                   episodeIds=int(e["id"])):
@@ -144,6 +149,7 @@ class Arrs:
         return None
 
     _IMPORT_STATES = ("importPending", "importBlocked", "importFailed")
+    _LIVE_STATES = _IMPORT_STATES + ("importing",)  # not yet final: the arr still has work on it
 
     def _queue_records(self):
         """Every queue record of every arr as (instance index, kind, record, row key or None)."""
@@ -176,7 +182,7 @@ class Arrs:
         lookup failed). Raises ArrError when an arr cannot answer the queue."""
         out, files = [], {}
         for inst, kind, rec, key in self._queue_records():
-            if rec.get("trackedDownloadState") not in self._IMPORT_STATES or key is None:
+            if rec.get("trackedDownloadState") not in self._LIVE_STATES or key is None:
                 continue
             item = rec.get("movieId") if kind == "movie" else rec.get("episodeId")
             path = None
@@ -188,6 +194,10 @@ class Arrs:
                         "dl": str(rec.get("downloadId") or f"{inst[0]}{inst[1]}:{item}"),
                         "path": path})
         return out
+
+    def item_file(self, inst, kind, item):
+        """The local path of the file ONE arr instance holds for one item, or None."""
+        return self._item_file(inst, kind, item)
 
     def _item_file(self, inst, kind, item):
         """The local path of the file an arr instance holds for one movie or episode, or None."""

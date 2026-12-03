@@ -1039,7 +1039,10 @@ def archived_recently(path: str, now=None) -> bool:
 def archive_nzb(nzb_bytes: bytes, archive_dir: str, release_name: str) -> str:
     with ARCHIVE_LOCK:
         path = _archive_nzb(nzb_bytes, archive_dir, release_name)
-        _ARCHIVE_USED[os.path.normpath(path)] = time.monotonic()
+        t = time.monotonic()
+        for k in [k for k, v in _ARCHIVE_USED.items() if t - v >= ARCHIVE_RECENT]:
+            del _ARCHIVE_USED[k]
+        _ARCHIVE_USED[os.path.normpath(path)] = t
         return path
 
 

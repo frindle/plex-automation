@@ -581,3 +581,190 @@ def test_a_grab_queued_while_qualify_ran_drops_the_demote(w):
     w.arrs = Q()
     w.run()
     assert Q.calls >= 2 and w.ops("demote") == []
+
+
+# ---------------------------------------------------------------- fix round 1: the second review
+
+
+def two_arrs(w, arr, arr4k, monkeypatch, other):
+    """HD arr: the file is L. 4K arr: a real file at `other`."""
+    arr.movies[0]["movieFile"]["path"] = w.arr_path
+    arr4k.movies[0]["movieFile"]["path"] = other
+    w.arrs = RD.Arrs([ArrClient(arr.url, arr.key, allow_http=True),
+                      ArrClient(arr4k.url, arr4k.key, allow_http=True)], [])
+    w.runner.deps = dataclasses.replace(w.runner.deps, arrs=lambda: w.arrs)
+    monkeypatch.setattr(w.runner, "_tierfs_ok", lambda: True)
+
+
+@pytest.mark.parametrize("variant", ["entry_gone", "give_up"])
+def test_a_twin_instances_real_file_does_not_lose_the_row_while_l_is_detached(
+        w, arr, arr4k, monkeypatch, variant):
+    """The HD import waits, L is detached, the HD arr's rescan clears its record, the 4K arr has a
+    real file: L goes back (HD's own file is none) and nothing is retired, 25 days on."""
+    p = movie_row(w, "a1", "old.mkv")
+    other = str(w.tmp / "lib" / "film.4k.mkv")
+    open(other, "w").write("4k bytes")
+    two_arrs(w, arr, arr4k, monkeypatch, other)
+    arr.queue = [waiting_entry()]
+    w.run()
+    assert not os.path.lexists(p)
+    arr.movies[0].update(hasFile=False, movieFile=None)
+    if variant == "entry_gone":
+        arr.queue = []
+        w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    else:
+        w.clock.t += R.ARR_RELINK_GIVE_UP + 1
+    w.run()
+    for _ in range(25):
+        w.clock.t += DAY
+        w.run()
+    assert os.path.islink(p)
+    assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+    assert open(other).read() == "4k bytes"
+
+
+def test_a_row_is_not_retired_while_an_instance_holding_it_lists_no_file(w):
+    old, *_ = offloaded(w, "a1", "Film.720p.mkv")
+    new = str(w.tmp / "lib" / "Film.2160p.mkv")
+    open(new, "w").write("n")
+    os.unlink(old)
+    w.arrs.loc = dict(loc(new), no_file=True)
+    w.runner._l_gone(db(w), w.state.get(None, "a1"), NIGHT, [10])
+    assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+
+
+def test_locate_flags_an_instance_that_holds_the_item_without_a_file(arr, arr4k):
+    arr.movies[0].update(hasFile=False, movieFile=None)
+    got = RD.Arrs([ArrClient(arr.url, arr.key, allow_http=True),
+                   ArrClient(arr4k.url, arr4k.key, allow_http=True)], []).locate(
+        {"kind": "movie", "imdb_id": IMDB})
+    assert got["no_file"] is True and got["has_file"] is True and len(got["paths"]) == 1
+
+
+def test_l_is_not_unlinked_when_the_record_cannot_be_written(w, arr, monkeypatch):
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    orig = w.state.kv_set
+
+    def full(db, key, value):
+        if key == "arr_detached":
+            raise RuntimeError("database or disk is full")
+        return orig(db, key, value)
+    monkeypatch.setattr(w.state, "kv_set", full)
+    arr.queue = [waiting_entry()]
+    w.run()
+    assert os.path.islink(p)
+    for _ in range(25):
+        w.clock.t += DAY
+        w.run()
+    assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+
+
+def test_an_unreadable_record_is_never_written_back_over(w, arr, monkeypatch):
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    keep = {"zz": {"path": "/x", "target": "/t", "ts": 1.0}}
+    w.state.kv["arr_detached"] = dict(keep)
+    orig = w.state.kv_get
+
+    def broken(db, key, default=None):
+        if key == "arr_detached":
+            raise RuntimeError("locked")
+        return orig(db, key, default)
+    monkeypatch.setattr(w.state, "kv_get", broken)
+    arr.queue = [waiting_entry()]
+    w.run()
+    w.run()
+    assert os.path.islink(p)
+    assert w.state.kv["arr_detached"] == keep
+
+
+def test_an_entry_the_arr_is_importing_keeps_l_away_and_is_not_relinked(w, arr, monkeypatch):
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    arr.queue = [waiting_entry()]
+    w.run()
+    assert not os.path.lexists(p)
+    arr.queue = [waiting_entry("importing")]
+    w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    w.run()
+    assert not os.path.lexists(p)  # the import is running: L is not put under it
+    assert "a1" in w.state.kv["arr_detached"]
+
+
+def test_an_importing_entry_is_not_a_reason_to_detach(w, arr, monkeypatch):
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    arr.queue = [waiting_entry("importing")]
+    w.run()
+    assert os.path.islink(p)
+
+
+@pytest.mark.parametrize("how", ["session", "open"])
+def test_l_stays_while_someone_is_watching(w, arr, monkeypatch, how):
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    arr.queue = [waiting_entry()]
+    if how == "session":
+        w.runner.watched["a1"] = w.clock.t
+    else:
+        w.runner.deps = dataclasses.replace(w.runner.deps, open_holders=lambda path: [4242])
+    w.run()
+    assert os.path.islink(p)
+    if how == "session":
+        w.runner.watched.clear()
+    else:
+        w.runner.deps = dataclasses.replace(w.runner.deps, open_holders=lambda path: [])
+    w.clock.t += R.ARR_IMPORT_EVERY + 1
+    w.run()
+    assert not os.path.lexists(p)  # nobody watches any more: the next poll detaches
+
+
+def test_a_hung_arr_queue_costs_one_timeout_for_all_candidates(w, monkeypatch):
+    class Hung(FakeArrs):
+        calls = 0
+
+        def queued_keys(self):
+            Hung.calls += 1
+            w.clock.t += 60.0  # the read took the whole timeout
+            raise RuntimeError("timeout")
+    w.arrs = Hung()
+    rows = [dict(kind="movie", imdb_id=f"tt000000{i}", id=f"m{i}") for i in range(4)]
+    assert all(w.runner._grab_pending(r) for r in rows)
+    assert Hung.calls == 1
+    w.clock.t += R.GRAB_QUEUE_FAIL_CACHE + 1
+    w.runner._grab_pending(rows[0])
+    assert Hung.calls == 2
+
+
+def test_a_gone_row_kept_by_the_arr_is_asked_once_an_hour_not_every_pass(w):
+    p = make_gone(w, "a1", "Film.mkv")
+    w.arrs.loc = loc(str(w.tmp / "lib" / "Film.other.mkv"))  # the title lives elsewhere: kept
+    w.arrs.asked.clear()
+    for _ in range(5):
+        w.clock.t += 60
+        w.run()
+    assert w.arrs.asked.count("a1") <= 1
+    assert all_left(w, "a1")
+
+
+def test_many_rows_without_l_are_not_retired_ten_a_minute(w, monkeypatch):
+    monkeypatch.setattr(R, "GONE_MASS", 12)
+    for i in range(15):
+        old, *_ = offloaded(w, f"r{i}", f"F{i}.720p.mkv", rk=i + 1)
+        os.unlink(old)
+    new = str(w.tmp / "lib" / "moved.mkv")
+    open(new, "w").write("n")
+    w.arrs.loc = loc(new)
+    for _ in range(4):
+        w.clock.t += 60
+        w.run()
+    assert sum(r["state"] == "failed" for r in w.state.rows.values()) == 0
+
+
+def test_the_archive_used_map_is_pruned_on_insert(w):
+    from offload import newznab as nz
+    nz._ARCHIVE_USED.clear()
+    nz._ARCHIVE_USED["/old"] = nz.time.monotonic() - nz.ARCHIVE_RECENT - 1
+    nz.archive_nzb(b"<nzb/>", str(w.tmp / "nzb"), "rel")
+    assert "/old" not in nz._ARCHIVE_USED and len(nz._ARCHIVE_USED) == 1
