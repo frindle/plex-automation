@@ -22,6 +22,7 @@ pytestmark = pytest.mark.skipif(not S.TIERFS_BIN, reason="needs the real tierfs 
 
 MOVIE = "Movies/Alpha Movie (2001)/Alpha.Movie.2001.1080p.WEB-GRP.mkv"
 BUDGET = 20 * S.MIB
+SIZE = 160 * S.MIB  # head 1/5, tail 32 MiB, so about 96 MiB of middle comes from the remote
 WAIT_S = int(os.environ.get("E2E_WAIT_S", "30"))
 
 # What each Plex background job passes to the transcoder (the file is the -i argument).
@@ -107,7 +108,7 @@ def restart_tierfs(stack):
 def small(make_stack, monkeypatch):
     monkeypatch.setenv("TIERFS_BG_BYTES_PER_DAY", str(BUDGET))
     stack = make_stack()
-    f = stack.add("m", MOVIE)
+    f = stack.add("m", MOVIE, size=SIZE)
     stack.start()
     stack.wait_state(f, "offloaded")
     return stack, f
@@ -130,7 +131,7 @@ def test_job_stops_cleanly_at_the_budget_and_never_promotes(small, job):
 @pytest.mark.parametrize("job", sorted(JOBS))
 def test_job_finishes_within_the_default_budget(make_stack, job):
     stack = make_stack()
-    f = stack.add("m", MOVIE)
+    f = stack.add("m", MOVIE, size=SIZE)
     stack.start()
     stack.wait_state(f, "offloaded")
     code, n, digest, _ = run_job(stack, f, job)
