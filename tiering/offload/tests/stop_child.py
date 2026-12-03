@@ -74,7 +74,7 @@ env = {
     "TIERFS_MOUNT": mount, "TIERFS_MANIFESTS": manifests,
     "TIERFS_EVENTS": os.path.join(root, "events.jsonl"), "TIERING_HTTP": "127.0.0.1:0",
     "TIERING_PASS_SECONDS": "0.3", "TIERING_DEMOTE_WINDOW": "00:00-24:00",
-    "TIERING_ALERTS": os.path.join(root, "alerts.jsonl"),
+    "TIERING_ALERTS": os.path.join(root, "alerts.jsonl"), "TIERING_ONLY_PATHS": "all",
 }
 cfg = runner.Config.from_env(env)
 
