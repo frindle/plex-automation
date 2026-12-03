@@ -799,7 +799,8 @@ def test_real_promote_with_a_missing_stub_goes_stuck(tmp_path):
 
 
 @pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
-def test_the_real_precheck_names_a_missing_chunk_list_and_manifest(tmp_path):
+def test_the_real_precheck_names_a_missing_chunk_list_and_manifest(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERFS_REMOTE_BASE", "http://remote.invalid")
     from tiering.offload import runner
     e = Env(tmp_path)
     assert e.offload().state == "offloaded"

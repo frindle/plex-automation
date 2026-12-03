@@ -334,9 +334,10 @@ def restore(db, st, opts: Opts, *, promote, resolve, hash_file, notify, counter=
         _save(db, st, p)
         out(f"bulk-restore: {i + 1}/{len(rows)}: {s['restored']} restored, {s['failed']} failed, "
             f"{s['deferred']} deferred, {spent} bytes fetched")
+    held = pending.get(None, set())
     pending.clear()
     for id in list(p["rescan_due"]):  # rescans held back for a series whose last row did not come
-        if id not in p["rescan_due"]:
+        if id not in held or id not in p["rescan_due"]:
             continue
         row = st.get(db, id)
         if row is None or row["state"] != "whole" or _rescan(db, st, row, notify, p, s, healthy,
@@ -423,6 +424,7 @@ def _rescan(db, st, row, notify, p, s, healthy=None, pending=None) -> bool:
     call; it covers every episode of it that is due (all of them are swapped by then)."""
     key = _key(row)
     if key is not None and pending is not None and pending.get(key, 0) > 0:
+        pending.setdefault(None, set()).add(row["id"])  # held for the last episode of the series
         return False
     try:
         up = True if healthy is None else bool(healthy())
