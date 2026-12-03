@@ -1901,11 +1901,16 @@ class Runner:
             if not self._replace_due(db, id):
                 return False
             now = self.clock()
-            with self.mu:  # read, change, write under one lock: two ids never lose each other
-                nxt = {k: v for k, v in (self._kv_get(db, "replace_next", {}) or {}).items()
-                       if float(v) > now}
+            def mark(cur):  # expired entries go, this id's cooldown starts
+                nxt = {k: v for k, v in (cur or {}).items() if float(v) > now}
                 nxt[str(id)] = now + REPLACE_COOLDOWN_S
-                self._kv_set(db, "replace_next", nxt)
+                return nxt
+            upd = getattr(self.state, "kv_update", None)
+            if upd is not None and self.cfg.apply:
+                upd(db, "replace_next", mark, {})  # atomic across threads and processes
+            else:
+                with self.mu:  # read, change, write under one lock: two ids never lose each other
+                    self._kv_set(db, "replace_next", mark(self._kv_get(db, "replace_next", {})))
             log.warning("background replace %s (%s)", id, why)
             with self._grab(db, id):
                 res = self.deps.substitute(db, row, True)

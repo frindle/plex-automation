@@ -95,15 +95,38 @@ func startFuse(t *testing.T, mod func(*Config)) *fuseEnv {
 		t.Fatal(err)
 	}
 	e.srv = srv
+	// Read the connection id from mountinfo (never blocks on a hung mount).
+	connID, haveID := mountConnID(cfg.Mount)
+	stopWatchdog := func() {}
+	if d, ok := watchdogDelay(t); ok {
+		stopWatchdog = startFuseWatchdog(t, cfg.Mount, connID, haveID, d)
+	}
 	t.Cleanup(func() {
+		stopWatchdog()
+		if _, aborted := abortedMounts.Load(cfg.Mount); aborted {
+			// Already aborted and detached; just stop the server's goroutines.
+			srv.Close()
+			return
+		}
+		// Keep a short watchdog over Close, which can hang on a stuck mount.
+		stopClose := startFuseWatchdog(t, cfg.Mount, connID, haveID, 60*time.Second)
+		defer stopClose()
 		var err error
 		for i := 0; i < 20; i++ {
 			if err = srv.Close(); err == nil {
 				return
 			}
+			if _, aborted := abortedMounts.Load(cfg.Mount); aborted {
+				return
+			}
 			time.Sleep(250 * time.Millisecond)
 		}
 		t.Errorf("unmount: %v", err)
+		did, left := abortAndDetach(cfg.Mount, connID, haveID)
+		t.Logf("fallback: %s", did)
+		if left {
+			t.Errorf("fuse mount %s is still listed after the fallback", cfg.Mount)
+		}
 	})
 	e.path = filepath.Join(e.mnt, e.m.Name())
 	return e
