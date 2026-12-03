@@ -273,7 +273,7 @@ has "says shfs and the way out" "/mnt/cache" "$R/notify.log"
 if grep -q tierfs "$R/notify.log"; then bad "misleading tierfs message"; else ok; fi
 
 mktar() { # TAR_RC / TAR_X_RC force the exit status of create / extract runs
-  printf '#!/bin/bash\n"%s" "$@"; rc=$?\ncase "$*" in\n *-czf*) [ -n "${TAR_RC:-}" ] && exit $TAR_RC ;;\n *-xzf*) [ -n "${TAR_X_RC:-}" ] && exit $TAR_X_RC ;;\nesac\nexit $rc\n' "$REALTAR" >"$R/bin/tar"
+  printf '#!/bin/bash\necho "$*" >>"%s/tar.log"\n"%s" "$@"; rc=$?\ncase "$*" in\n *-czf*) [ -n "${TAR_RC:-}" ] && exit $TAR_RC ;;\n *-xzf*) [ -n "${TAR_X_RC:-}" ] && exit $TAR_X_RC ;;\nesac\nexit $rc\n' "$R" "$REALTAR" >"$R/bin/tar"
   chmod +x "$R/bin/tar"
 }
 setup tar_exit_1_is_accepted
@@ -309,6 +309,27 @@ run --restore "$R/ru"; eq "exit" "$RC" 1
 has "logged" "unpack failed" "$(LOGF)"
 eq "download removed" "$(ls "$(LOCAL_DIR)" | grep -c '^restore-')" 0
 unset TAR_X_RC
+
+# A real state folder holds thousands of manifests. tiering.db is the first archive member, so a
+# `grep -q` on the listing pipe exits early and, under pipefail, killed every run with SIGPIPE.
+setup many_manifests
+for i in $(seq 1500); do echo "{\"id\":\"m$i\"}" >"$ST/manifests/m$i.json"; echo c >"$ST/manifests/m$i.chunks"; done
+run; eq "exit" "$RC" 0
+eq "uploaded" "$(ls "$R/remote")" "$A"
+has "entry count" "(3004 entries)" "$(LOGF)"
+eq "nothing left over" "$(ls "$(LOCAL_DIR)" | grep -c '\.list$\|\.part$')" 0
+
+# tar must never cross into another mount (a real mount needs root, so the flag is checked).
+setup tar_stays_on_one_filesystem
+mktar; run; eq "exit" "$RC" 0
+has "create uses --one-file-system" "one-file-system.*-czf" "$R/tar.log"
+
+setup restore_pauses_runner
+run; export RUNNING=false
+run --restore "$R/rp"; eq "exit" "$RC" 0
+[ -e "$R/rp/runner.paused" ] && ok || bad "restore did not create runner.paused"
+has "tells how to copy back" "cp -n" "$(LOGF)"
+
 
 echo "passed $PASS, failed $FAIL"
 [ "$FAIL" -eq 0 ]
