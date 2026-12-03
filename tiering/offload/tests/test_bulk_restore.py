@@ -169,10 +169,18 @@ def test_a_row_a_switch_holds_is_skipped(lib):
     assert s["restored"] == 2 and s["deferred"] == 1 and lib.rows[2] not in lib.promoted
 
 
+def reader_down(lib):
+    """What the real promote does when the reader fails: a read-error event, state promoting."""
+    def promote(db, row):
+        st.log_event(db, row["id"], "promote_read_error", {"reason": "remote down"})
+        return Result(False, "promoting", 0, "remote down")
+    return promote
+
+
 def test_a_remote_that_answers_nothing_stops_after_three(tmp_path):
     lib = Lib(tmp_path, n=6)
     s = br.restore(lib.db, st, br.Opts(apply=True),
-                   **lib.kw(promote=lambda db, row: Result(False, "promoting", 0, "remote down")))
+                   **lib.kw(promote=reader_down(lib)))
     assert s["restored"] == 0 and s["deferred"] == 6
     assert "in a row" in s["stopped"]
 
@@ -553,3 +561,158 @@ def test_a_second_sigint_restores_the_default_handler(lib, tmp_path):
     finally:
         signal.signal(signal.SIGINT, old)
     assert len(lib.promoted) == 1  # stopped between rows
+
+
+# ---- round 3: review findings
+
+def refuse(db, row):
+    """A promote's refusal about the row itself: state promoting, no stall event."""
+    return Result(False, "promoting", 0, "stub is missing")
+
+
+def test_permanent_refusals_on_promoting_rows_go_stuck_and_do_not_end_every_call(tmp_path):
+    lib = Lib(tmp_path, n=7)
+    bad = lib.rows[:3]
+    for i in bad:
+        st.set_state(lib.db, i, "promoting", step=1)  # promoting rows sort first
+
+    def promote(db, row):
+        return refuse(db, row) if row["id"] in bad else lib.promote(db, row)
+    for _ in range(br.MAX_ERRORS + 1):
+        s = br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(promote=promote))
+    assert all(lib.state(i) == "whole" for i in lib.rows[3:])  # the healthy rows got restored
+    assert s["stuck"] == 3 and s["selected"] == 0 and "in a row" not in s["stopped"]
+    assert st.kv_get(lib.db, br.KV)["errors"] == {i: br.MAX_ERRORS for i in bad}
+
+
+def test_a_reader_stall_is_not_a_row_error(tmp_path):
+    lib = Lib(tmp_path, n=2)
+    br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(promote=reader_down(lib)))
+    assert st.kv_get(lib.db, br.KV)["errors"] == {}
+
+
+def test_a_promote_that_commits_whole_and_then_raises_is_still_hashed_and_rescanned(lib):
+    def promote(db, row):
+        lib.promote(db, row)
+        raise RuntimeError("sqlite error after set_state")
+    s = br.restore(lib.db, st, br.Opts(apply=True, ids=[lib.rows[0]]), **lib.kw(promote=promote))
+    assert s["restored"] == 1 and s["failed"] == 0 and lib.notified == [lib.rows[0]]
+    p = st.kv_get(lib.db, br.KV)
+    assert p["done"] == 1 and p["errors"] == {} and p["inflight"] is None
+
+
+def test_a_refusal_that_leaves_the_row_offloaded_costs_no_slot_and_no_bytes(tmp_path):
+    from tiering.offload.bgreads import ReadCounter
+    lib = Lib(tmp_path, n=4)
+    counter = ReadCounter(tmp_path / "state.db", 25)
+    need = br.need_bytes(st.get(lib.db, lib.rows[0]))
+
+    def promote(db, row):
+        return Result(False, "offloaded", 0, "manifest or chunk list unreadable")
+    s = br.restore(lib.db, st, br.Opts(apply=True, max_bytes=need), **lib.kw(promote=promote,
+                                                                               counter=counter))
+    assert counter.used() == 0  # every slot given back
+    assert s["deferred"] == 0 or s["stopped"] != "file budget"
+    assert s["bytes_to_fetch"] == 4 * need
+
+
+def test_precheck_stops_a_row_before_a_slot_is_taken(tmp_path):
+    from tiering.offload.bgreads import ReadCounter
+    lib = Lib(tmp_path, n=4)
+    counter = ReadCounter(tmp_path / "state.db", 25)
+    s = br.restore(lib.db, st, br.Opts(apply=True),
+                   **lib.kw(counter=counter, precheck=lambda row: "manifest directory is not readable"))
+    assert s["failed"] == 4 and counter.used() == 0 and lib.promoted == []
+    assert all(lib.state(i) == "offloaded" for i in lib.rows)
+    assert st.kv_get(lib.db, br.KV)["errors"] == {}  # fixable from outside: tried again next call
+    s = br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(counter=counter, precheck=lambda r: ""))
+    assert s["restored"] == 4
+
+
+def test_give_back_removes_one_background_entry(tmp_path):
+    from tiering.offload.bgreads import ReadCounter
+    lib = Lib(tmp_path, n=1)
+    c = ReadCounter(tmp_path / "state.db", 5)
+    c.note()
+    assert c.take() and c.used() == 2
+    c.give_back()
+    assert c.used() == 1
+
+
+def test_error_counts_of_whole_rows_and_rows_outside_the_filter_do_not_hold_the_run_open(lib):
+    p = {"started_ts": 1, "done": 0, "bytes": 0, "failed": {}, "rescan_due": [],
+         "rescan_failed": 0, "finished": False,
+         "errors": {lib.rows[0]: br.MAX_ERRORS, lib.rows[1]: br.MAX_ERRORS}}
+    st.kv_set(lib.db, br.KV, p)
+    st.set_state(lib.db, lib.rows[0], "whole")  # the runner promoted it meanwhile
+    s = run(lib, apply=True, ids=[lib.rows[2]])  # rows[1] is outside this filter
+    assert s["stuck"] == 0 and s["restored"] == 1
+    p = st.kv_get(lib.db, br.KV)
+    assert lib.rows[0] not in p["errors"] and p["finished"]
+
+
+def test_limit_does_not_count_stuck_rows(tmp_path):
+    lib = Lib(tmp_path, n=3)
+    st.set_state(lib.db, lib.rows[2], "promoting", step=1)  # promoting sorts first
+    p = {"started_ts": 1, "done": 0, "bytes": 0, "failed": {}, "rescan_due": [],
+         "rescan_failed": 0, "finished": False, "errors": {lib.rows[2]: br.MAX_ERRORS}}
+    st.kv_set(lib.db, br.KV, p)
+    s = run(lib, apply=True, limit=1)
+    assert s["restored"] == 1 and s["stuck"] == 1
+    assert [r["id"] for r in br.select(lib.db, st, br.Opts(limit=1), skip={lib.rows[2]})] == [lib.rows[1]]
+
+
+def test_the_hash_does_not_leave_a_fresh_atime(lib):
+    old = 1_000_000_000
+
+    def promote(db, row):
+        r = lib.promote(db, row)
+        os.utime(row["lib_path"], (old, old))
+        return r
+
+    def hash_file(path):  # a read bumps atime, as on a real mount
+        os.utime(path, (time_now(), os.stat(path).st_mtime))
+        return ops._sha256_file(path)
+    br.restore(lib.db, st, br.Opts(apply=True, ids=[lib.rows[0]]),
+               **lib.kw(promote=promote, hash_file=hash_file))
+    ls = os.stat(st.get(lib.db, lib.rows[0])["lib_path"])
+    assert ls.st_atime == ls.st_mtime == old
+
+
+def time_now():
+    import time
+    return time.time()
+
+
+def test_a_plex_failure_is_a_failed_rescan(lib):
+    s = br.restore(lib.db, st, br.Opts(apply=True),
+                   **lib.kw(notify=lambda row, p: {"arr": "RescanMovie 1", "plex": "failed: X"}))
+    assert s["restored"] == 3 and s["rescan_failed"] == 3 and s["rescanned"] == 0
+
+
+def test_episodes_of_one_series_and_folder_are_rescanned_once_per_call(tmp_path):
+    lib = Lib(tmp_path, n=5)
+    for i in lib.rows:
+        st.upsert(lib.db, {"id": i, "kind": "episode", "tvdb_id": 77})
+    s = run(lib, apply=True)
+    assert s["restored"] == 5 and s["rescanned"] == 5 and len(lib.notified) == 1
+
+
+def test_a_grab_lock_error_defers_the_row_not_the_run(lib):
+    def grab(db, id):
+        if id == lib.rows[0]:
+            raise OSError("stale lock")
+        return False
+    s = br.restore(lib.db, st, br.Opts(apply=True), **lib.kw(grab_running=grab))
+    assert s["restored"] == 2 and s["deferred"] == 1 and lib.state(lib.rows[0]) == "offloaded"
+
+
+def test_the_lock_refusal_names_the_pause_file(tmp_path, caplog):
+    from tiering.offload import runner
+    held = runner.acquire_lock(str(tmp_path / "state.db"))
+    try:
+        with caplog.at_level("ERROR"):
+            assert br.main(["--apply"], env_for(tmp_path), deps={"st": st}) == 1
+    finally:
+        held.close()
+    assert "SUPERVISE_PAUSE_FILE" in caplog.text and "tierfs" in caplog.text

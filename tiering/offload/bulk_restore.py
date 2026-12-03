@@ -29,6 +29,15 @@ Verify-only mode reads nothing into the library and writes nothing: for a sample
 rows it STATs a sample of the row's articles on the provider and reads a few chunks of the
 middle from the remote, each checked against the chunk list.
 
+Stopping the runner: --apply needs the runner's lock, so the runner must be stopped, but tierfs
+must stay up (the rescans and the rows still offloaded need it). With the supervisor, create its
+pause file (SUPERVISE_PAUSE_FILE, default <state dir>/runner.paused): the runner stops, tierfs
+stays, and deleting the file starts the runner again. While the runner is stopped nothing fills
+a title a player is waiting on: a player of a still-offloaded title waits up to TIERFS_WAIT_S
+(900 s) and then gets an I/O error, and a seek inside the row the drill is filling waits for the
+drill's sequential fill (the drill passes no `want`). Run it when nobody is watching, or in
+small --limit batches.
+
 Output is counts and opaque row ids only: no titles, no paths. A failure reason has every
 path-like token replaced.
 """
@@ -52,6 +61,10 @@ TRANSIENT_STOP = 3  # this many unfinished promotes in a row: the remote is down
 MAX_ERRORS = 3  # a row whose promote raised this many times is left alone
 DEFAULT_MIN_FREE_GB = 20  # the drill leaves at least this much free on a library disk
 FAIL_KEEP = 200  # failed ids kept in the progress record
+# events a promote logs when the remote (or its reader) is what stalled it, and when the local
+# disk did; any other unfinished result is a refusal about the row itself
+READER_STALL = frozenset({"promote_short_read", "promote_read_error"})
+LOCAL_STALL = frozenset({"promote_disk_full", "promote_write_error", "promote_repair_wait"})
 
 _PATHISH = re.compile(r"\S*[/\\]")
 
@@ -84,10 +97,12 @@ def need_bytes(row) -> int:
                - int(row.get("tail_len") or 0))
 
 
-def select(db, st, opts: Opts, limit=True) -> list:
+def select(db, st, opts: Opts, limit=True, skip=()) -> list:
     """The rows to restore: promoting first (finish what was started), then offloaded, oldest
-    first. A failed row is never picked: it needs a look, not a retry."""
-    rows = [r for r in st.list_files(db) if r["state"] in ("promoting", "offloaded")]
+    first. A failed row is never picked: it needs a look, not a retry. `skip`: ids left out
+    (stuck rows) before --limit is applied, so they do not use up the limit."""
+    rows = [r for r in st.list_files(db)
+            if r["state"] in ("promoting", "offloaded") and r["id"] not in skip]
     if opts.kind:
         rows = [r for r in rows if r.get("kind") == opts.kind]
     if opts.ids:
@@ -131,19 +146,29 @@ def _fmt_remaining(rem) -> str:
 
 
 def restore(db, st, opts: Opts, *, promote, resolve, hash_file, notify, counter=None,
-            grab_running=None, stop=None, out=None, healthy=None, free=None) -> dict:
+            grab_running=None, stop=None, out=None, healthy=None, free=None,
+            precheck=None) -> dict:
     """Run the drill over `db`. `promote(db, row) -> ops.Result`, `resolve(row) -> disk path or
     ""`, `hash_file(path) -> sha256`, `notify(row, share_path) -> dict`, `counter` a
     bgreads.ReadCounter (None: no counter), `grab_running(db, id) -> bool`, `stop` an Event,
     `healthy() -> bool` (tierfs answers; None: assumed), `free(row) -> bytes free on the row's
-    disk or None`. Returns the summary dict; nothing is written in a dry run."""
+    disk or None`, `precheck(row) -> reason or ""` (what a promote of this row needs is
+    readable; checked before a read slot is taken). Returns the summary dict; nothing is written in a dry run."""
     out = out or (lambda s: log.info("%s", s))
     stop = stop or threading.Event()
+    seen: set = set()  # (series, folder) already rescanned in this call
     budget = DEFAULT_MAX_BYTES if opts.max_bytes is None else opts.max_bytes
     floor = int(opts.min_free or 0)
     p = _load(db, st, opts.fresh)
-    stuck = {i for i, c in p["errors"].items() if c >= MAX_ERRORS}
-    rows = [r for r in select(db, st, opts) if r["id"] not in stuck]
+    # error counts of rows that are whole (or gone) are dropped; a row counts as stuck only while
+    # it is still promoting or offloaded inside the current filter
+    for i in list(p["errors"]):
+        r0 = st.get(db, i)
+        if r0 is None or r0["state"] == "whole":
+            del p["errors"][i]
+    cand = {r["id"] for r in select(db, st, opts, limit=False)}
+    stuck = {i for i, c in p["errors"].items() if c >= MAX_ERRORS and i in cand}
+    rows = select(db, st, opts, skip=stuck)
     total_need = sum(need_bytes(r) for r in rows)
     rem = remaining(db, st, opts)
     s = {"selected": len(rows), "bytes_to_fetch": total_need, "restored": 0, "failed": 0,
@@ -176,12 +201,12 @@ def restore(db, st, opts: Opts, *, promote, resolve, hash_file, notify, counter=
         row = st.get(db, iv)
         p["inflight"] = None
         if row is not None and row["state"] == "whole" and iv not in p["rescan_due"]:
-            _finish(db, st, row, resolve, hash_file, notify, p, s, healthy)
+            _finish(db, st, row, resolve, hash_file, notify, p, s, healthy, seen)
         _save(db, st, p)
     # a row promoted before a crash but not rescanned yet: rescan it first
     for id in list(p["rescan_due"]):
         row = st.get(db, id)
-        if row is None or row["state"] != "whole" or _rescan(db, st, row, notify, p, s, healthy):
+        if row is None or row["state"] != "whole" or _rescan(db, st, row, notify, p, s, healthy, seen):
             p["rescan_due"].remove(id)
         _save(db, st, p)
     out(f"bulk-restore: {len(rows)} rows to restore ({total_need} bytes to fetch); "
@@ -201,7 +226,11 @@ def restore(db, st, opts: Opts, *, promote, resolve, hash_file, notify, counter=
         if spent + n > budget:
             s["deferred"] += 1  # a smaller row further on may still fit
             continue
-        if grab_running is not None and grab_running(db, id):
+        try:
+            busy = grab_running is not None and grab_running(db, id)
+        except Exception:  # noqa: BLE001  # an unreadable lock is a busy row, not a dead run
+            busy = True
+        if busy:
             s["deferred"] += 1
             continue
         if free is not None and floor:
@@ -213,41 +242,68 @@ def restore(db, st, opts: Opts, *, promote, resolve, hash_file, notify, counter=
                 s["deferred"] += 1  # the disk would end below the drill's floor
                 s["low_disk"] += 1
                 continue
+        if precheck is not None and row["state"] == "offloaded":
+            try:
+                why = precheck(row)
+            except Exception as e:  # noqa: BLE001
+                why = f"precheck raised {type(e).__name__}"
+            if why:  # nothing can be fetched: no read slot, no bytes; the row is tried next call
+                s["failed"] += 1
+                _fail(db, st, id, p, clean(why))
+                _save(db, st, p)
+                continue
         if counter is not None and not counter.take():
             s["deferred"] += len(rows) - i
             s["stopped"] = "whole-file read counter full"
             break
         p["inflight"] = id
         _save(db, st, p)
+        last = _last_seq(db, st, id)
         try:
             res = promote(db, row)
         except Exception as e:  # noqa: BLE001  # one bad row never stops the drill
             p["inflight"] = None
-            p["errors"][id] = p["errors"].get(id, 0) + 1
             files, spent, transient = files + 1, spent + n, 0
-            s["failed"] += 1
-            _fail(db, st, id, p, f"promote raised {type(e).__name__}")
+            cur = st.get(db, id)
+            if cur is not None and cur["state"] == "whole":
+                # the promote committed, then raised: hash and rescan it like any other
+                _finish(db, st, row, resolve, hash_file, notify, p, s, healthy, seen)
+            else:
+                p["errors"][id] = p["errors"].get(id, 0) + 1
+                s["failed"] += 1
+                _fail(db, st, id, p, f"promote raised {type(e).__name__}")
             _save(db, st, p)
             continue
-        if res.state is not None:
+        kinds = {e["kind"] for e in st.events(db, id, after_seq=last)}
+        fetched = res.state in ("whole", "failed") or bool(kinds & (READER_STALL | LOCAL_STALL))
+        if fetched:
             spent += n  # bytes may have been fetched, whatever the end
+        elif counter is not None and res.state is not None:
+            give = getattr(counter, "give_back", None)  # a refusal: nothing was read
+            if give is not None:
+                give()
         if res.state == "whole" and res.ok:
             files, transient = files + 1, 0
             p["errors"].pop(id, None)
-            _finish(db, st, row, resolve, hash_file, notify, p, s, healthy)
+            _finish(db, st, row, resolve, hash_file, notify, p, s, healthy, seen)
         elif res.state not in ("promoting", None):  # failed, or a refusal that no retry changes
             files, transient = files + 1, 0
             s["failed"] += 1
             _fail(db, st, id, p, clean(res.reason))
-        else:  # busy, or a promote the remote cannot finish yet: the row stays resumable
+        else:  # busy, or a promote that did not finish: the row stays resumable
             s["deferred"] += 1
-            transient += 1
             st.log_event(db, id, "bulk_restore_deferred", {"why": clean(res.reason)})
-            if transient >= TRANSIENT_STOP:
-                p["inflight"] = None
-                s["deferred"] += len(rows) - i - 1
-                s["stopped"] = f"{TRANSIENT_STOP} unfinished promotes in a row"
-                break
+            if res.state is None or kinds & LOCAL_STALL:
+                pass  # busy or the local disk: neither the remote's fault nor the row's
+            elif kinds & READER_STALL:
+                transient += 1  # the remote cannot be read: enough of these end the call
+                if transient >= TRANSIENT_STOP:
+                    p["inflight"] = None
+                    s["deferred"] += len(rows) - i - 1
+                    s["stopped"] = f"{TRANSIENT_STOP} unfinished promotes in a row"
+                    break
+            else:  # a refusal about this row (stub missing, manifest unreadable, ...)
+                p["errors"][id] = p["errors"].get(id, 0) + 1
         p["inflight"] = None
         _save(db, st, p)
         out(f"bulk-restore: {i + 1}/{len(rows)}: {s['restored']} restored, {s['failed']} failed, "
@@ -268,7 +324,12 @@ def restore(db, st, opts: Opts, *, promote, resolve, hash_file, notify, counter=
     return s
 
 
-def _finish(db, st, row, resolve, hash_file, notify, p, s, healthy=None) -> None:
+def _last_seq(db, st, id) -> int:
+    ev = st.events(db, id)
+    return ev[-1]["seq"] if ev else 0
+
+
+def _finish(db, st, row, resolve, hash_file, notify, p, s, healthy=None, seen=None) -> None:
     id = row["id"]
     cur = st.get(db, id) or row
     lib = resolve(cur)
@@ -278,8 +339,17 @@ def _finish(db, st, row, resolve, hash_file, notify, p, s, healthy=None) -> None
             got = "not a regular file"
         elif cur.get("size") and os.path.getsize(lib) != int(cur["size"]):
             got = "size differs"
-        elif hash_file(lib) != cur.get("sha256"):
-            got = "sha256 differs"
+        else:
+            mt = os.stat(lib).st_mtime
+            try:
+                same = hash_file(lib) == cur.get("sha256")
+            finally:
+                try:  # our own read must not look like a viewer's (the runner's atime idle clock)
+                    os.utime(lib, (mt, mt))
+                except OSError:
+                    pass
+            if not same:
+                got = "sha256 differs"
     except OSError as e:
         got = f"unreadable ({type(e).__name__})"
     p["inflight"] = None
@@ -296,11 +366,11 @@ def _finish(db, st, row, resolve, hash_file, notify, p, s, healthy=None) -> None
     st.log_event(db, id, "bulk_restore_done", {})
     p["rescan_due"].append(id)
     _save(db, st, p)  # promoted and verified: only the rescan is left, and a crash keeps it
-    if _rescan(db, st, cur, notify, p, s, healthy):
+    if _rescan(db, st, cur, notify, p, s, healthy, seen):
         p["rescan_due"].remove(id)
 
 
-def _rescan(db, st, row, notify, p, s, healthy=None) -> bool:
+def _rescan(db, st, row, notify, p, s, healthy=None, seen=None) -> bool:
     """Rescan the arr item and the Plex folder. False: not done yet (tierfs is down, or the
     Plex scan was deferred), the id stays due. Never while tierfs is down: the arrs would see
     the dangling links of the rows not restored yet."""
@@ -311,6 +381,12 @@ def _rescan(db, st, row, notify, p, s, healthy=None) -> bool:
     if not up:
         s["rescan_deferred"] += 1
         return False
+    key = None
+    if row.get("kind") == "episode" and row.get("tvdb_id") not in (None, "") and seen is not None:
+        key = (str(row["tvdb_id"]), os.path.dirname(row["lib_path"]))
+        if key in seen:  # one series rescan and one folder scan per call, not one per episode
+            s["rescanned"] += 1
+            return True
     try:
         r = notify(row, row["lib_path"]) or {}
     except Exception as e:  # noqa: BLE001  # a rescan never undoes a verified restore
@@ -319,12 +395,15 @@ def _rescan(db, st, row, notify, p, s, healthy=None) -> bool:
         s["rescan_deferred"] += 1  # that scan sits in a map that dies with this process
         return False
     arr = str(r.get("arr", ""))
-    if arr.startswith(("failed", "skipped")):
+    if arr.startswith(("failed", "skipped")) or str(r.get("plex", "")).startswith("failed"):
+        arr = arr if arr.startswith(("failed", "skipped")) else "failed"
         s["rescan_failed"] += 1
         p["rescan_failed"] = p.get("rescan_failed", 0) + 1
         st.log_event(db, row["id"], "bulk_restore_rescan_incomplete", {"arr": arr.split(":")[0]})
     else:
         s["rescanned"] += 1
+        if key is not None:
+            seen.add(key)
     return True
 
 
@@ -484,7 +563,12 @@ def main(args, env=None, deps=None) -> int:
     if opts.apply:  # a running runner would offload the files again, and fight for the rows
         lock = runner.acquire_lock(cfg.db)
         if lock is None:
-            log.error("bulk-restore: the runner holds the lock for this database; stop it first")
+            log.error("bulk-restore: the runner holds the lock for this database; stop it first "
+                      "without taking tierfs down: create the supervisor's pause file "
+                      "(SUPERVISE_PAUSE_FILE, default <state dir>/runner.paused), wait for the "
+                      "runner to exit, run the drill, then delete the file. Players of titles "
+                      "that are still offloaded wait while no runner fills them (see the module "
+                      "notes)")
             return 1
     try:
         if d:
@@ -513,7 +597,7 @@ def main(args, env=None, deps=None) -> int:
             s = restore(db, st, opts, promote=wire.get("promote"), resolve=wire.get("resolve"),
                         hash_file=wire.get("hash_file"), notify=wire.get("notify"),
                         counter=wire.get("counter"), grab_running=wire.get("grab_running"),
-                        stop=stop, healthy=wire.get("healthy"), free=wire.get("free"))
+                        precheck=wire.get("precheck"), stop=stop, healthy=wire.get("healthy"), free=wire.get("free"))
             return 1 if (s["failed"] or s["hash_bad"]) else 0
         finally:
             db.close()
@@ -544,7 +628,18 @@ def _wire_restore(cfg, e) -> dict:
     def free(row):
         return shutil.disk_usage(os.path.dirname(resolve(row))).free
 
+    def precheck(row):
+        """What a promote of an offloaded row reads must be there before a slot is spent."""
+        if not cfg.manifests or not os.path.isdir(cfg.manifests):
+            return "manifest directory is not readable"
+        for f in (ops.manifest_path(cfg.manifests, row["id"]),
+                  ops.chunks_path(cfg.manifests, row["id"])):
+            if not os.access(f, os.R_OK):
+                return "manifest or chunk list is not readable"
+        return ""
+
     return {"promote": promote, "resolve": resolve, "hash_file": ops._sha256_file,
+            "precheck": precheck,
             "notify": notify_mod.notify_from_env(e),
             "counter": bgreads.ReadCounter(cfg.db, cfg.max_bg_reads),
             "grab_running": ops.grab_running, "free": free,
