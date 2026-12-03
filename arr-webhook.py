@@ -5733,6 +5733,8 @@ def handle_grab(data, source):
         upgrade = is_upgrade_radarr(data)
 
     if not upgrade:
+        if drop_offloaded_regrab(data, source, download_id):
+            return
         log.info(f"{source}: grab {download_id} is a new release, not throttling")
         prioritize_new_grab(source, download_id)
         return
@@ -5971,6 +5973,7 @@ def radarr_bulk_search(limit=None):
             return
         batch, next_cursor = pick_upgrade_batch(movie_ids, entry.get('cursor', 0), _pass_size(limit),
                                                 wanted, in_lane)
+        batch = skip_dangling_offloads('Radarr', batch, {m['id']: m.get('path') for m in monitored})
         # Refresh + rescan first, then search only what still needs it after that.
         confirmed = refresh_and_confirm('radarr', batch)
         if confirmed is None:
@@ -6135,6 +6138,7 @@ def sonarr_bulk_search(limit=None):
             return
         batch, next_cursor = pick_upgrade_batch(series_ids, entry.get('cursor', 0), _pass_size(limit),
                                                 wanted, in_lane)
+        batch = skip_dangling_offloads('Sonarr', batch, {x['id']: x.get('path') for x in monitored})
         confirmed = refresh_and_confirm('sonarr', batch)
         if confirmed is None:
             log.warning('Sonarr bulk search: refresh failed; skipping this pass without advancing the cursor')
@@ -6750,12 +6754,14 @@ def usenet_upgrade_gate(source, download_id):
 def handle_usenet_grab(data, source, download_id):
     """A Grab whose download id is a SABnzbd job. Not an upgrade (a new or missing release): left alone, as on
     Deluge. An upgrade the Deluge rules would also throttle (known size under 10GB is not) goes through the gate."""
-    if _usenet_throttle_sab() is None:
-        log.info(f'{source}: Usenet grab {download_id}, upgrade throttle off')
-        return
     upgrade = is_upgrade_sonarr(data) if source == 'Sonarr' else is_upgrade_radarr(data)
     if not upgrade:
+        if drop_offloaded_regrab(data, source, download_id):
+            return
         log.info(f'{source}: Usenet grab {download_id} is a new release, not throttling')
+        return
+    if _usenet_throttle_sab() is None:
+        log.info(f'{source}: Usenet upgrade {download_id}, upgrade throttle off')
         return
     raw_size = (data.get('release') or {}).get('size')
     # Same rule as Deluge: a known size under 10GB runs unthrottled; unknown (0, missing) is throttled.
@@ -6763,6 +6769,99 @@ def handle_usenet_grab(data, source, download_id):
         log.info(f'{source}: Usenet upgrade {download_id} is under 10GB, not throttling')
         return
     usenet_upgrade_gate(source, download_id)
+
+
+# ── Offloaded items are never downloaded again ───────────────────────────────
+# The tiering offload swaps a library file for a symlink into tierfs. If tierfs is down, or the arr rescans while
+# the link dangles, the arr sees the item as missing, and a backfill pass or an RSS grab would fetch it again.
+# So a non-upgrade grab whose target is offloaded is dropped (same queue-record retry and fail-closed rules as the
+# upgrade gate), and the backfill passes skip an item whose folder holds a dangling offload link.
+
+def _offload_links(arr_path):
+    """[(file name, resolves)] for the video symlinks under an item's library folder (an *arr '/data/...' path).
+    [] when the folder does not exist (nothing offloaded); None when it cannot be read (unknown)."""
+    local = _relink_path(arr_path)
+    if not local or not os.path.isdir(RELINK_DATA_ROOT):
+        return None
+    if not os.path.lexists(local):
+        return []
+    out = []
+    try:
+        errors = []
+        for d, _dirs, files in os.walk(local, onerror=errors.append):
+            for f in files:
+                if os.path.splitext(f)[1].lower() in watch_hold.VIDEO_EXTS:
+                    p = os.path.join(d, f)
+                    if os.path.islink(p):
+                        out.append((f, os.path.exists(p)))
+        if errors:
+            return None
+    except OSError:
+        return None
+    return out
+
+
+def grab_target_offloaded(data, source):
+    """True when the item a non-upgrade grab targets is offloaded, False when it is not, None when unknown.
+    Sonarr: a symlink in the series folder whose name has the SxxEyy of a grabbed episode. Radarr: any video
+    symlink in the movie folder."""
+    if source == 'Sonarr':
+        path = (data.get('series') or {}).get('path')
+        eps = [(e.get('seasonNumber'), e.get('episodeNumber')) for e in data.get('episodes') or []]
+        eps = [(s, n) for s, n in eps if isinstance(s, int) and isinstance(n, int)]
+        if not path or not eps:
+            return None
+    else:
+        movie = data.get('movie') or {}
+        path = movie.get('folderPath') or movie.get('path')
+        if not path:
+            return None
+    links = _offload_links(path)
+    if links is None:
+        return None
+    if source != 'Sonarr':
+        return bool(links)
+    for name, _ok in links:
+        for s, n in eps:
+            if re.search(rf'(?i)s0*{s}[ ._-]?e(?:\d+[-e ]*)*?0*{n}(?!\d)', name):
+                return True
+    return False
+
+
+def drop_offloaded_regrab(data, source, download_id):
+    """Drop a non-upgrade grab of an offloaded item from the *arr's queue and its client (never blocklisted).
+    True when it was removed. An unknown target, an unresolved queue record or a failed delete leaves it alone.
+    Logs and activity carry the download id only. Never raises."""
+    try:
+        offloaded = grab_target_offloaded(data, source)
+        if offloaded is None:
+            log.warning(f'{source}: cannot tell whether grab {download_id} targets an offloaded item; leaving it')
+            record_activity('cleanup', f'{source}: offload check unknown for {download_id}, grab left alone')
+            return False
+        if not offloaded:
+            return False
+        if _drop_usenet_grab(source, download_id):
+            log.info(f'{source}: grab {download_id} targets an offloaded item; removed, not blocklisted')
+            record_activity('cleanup', f'{source}: dropped re-grab {download_id} of an offloaded item')
+            return True
+    except Exception as e:  # noqa: BLE001
+        log.error(f'{source}: offload check failed for {download_id}: {type(e).__name__}')
+    return False
+
+
+def skip_dangling_offloads(kind, batch, paths):
+    """`batch` without the items whose folder holds an offload link that does not resolve (tierfs is down, so a
+    rescan would mark the item missing). `paths` maps id -> *arr path. Logs counts only."""
+    kept, skipped = [], 0
+    for i in batch:
+        links = _offload_links(paths.get(i)) if paths.get(i) else None
+        if links and any(not ok for _n, ok in links):
+            skipped += 1
+        else:
+            kept.append(i)
+    if skipped:
+        log.warning(f'{kind} bulk search: skipped {skipped} of {len(batch)} item(s) with a dangling offload link')
+    return kept
 
 
 def _seed_retire_on():
