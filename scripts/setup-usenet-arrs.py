@@ -183,6 +183,9 @@ def priority_wants(app, fields, hold_on):
     return out
 
 
+OWN_CLIENT_NAMES = ("SABnzbd", "SABnzbd (usenet)")
+
+
 def ensure_sab_client(api, app, out, env, layout):
     cfg = APPS[app]
     sab_url = env.get("SABNZBD_URL") or ""
@@ -198,6 +201,11 @@ def ensure_sab_client(api, app, out, env, layout):
     sab_type = [c for c in layout["clients"] if str(c.get("implementation")).lower() == "sabnzbd"]
     existing = [c for c in sab_type if str(fields_map(c).get("host") or "").lower() == str(host).lower()
                 and str(fields_map(c).get("port") or "") == str(want["port"])]
+    if not existing:
+        # SABNZBD_URL moved (an IP to a container name, say): the client this script made earlier is found by
+        # its name and its host is updated, so the old one is not left enabled next to a new one. Clients with
+        # other names (AltMount's SABnzbd-type API) are left alone.
+        existing = [c for c in sab_type if str(c.get("name")) in OWN_CLIENT_NAMES][:1]
     hold_on = str(env.get("WATCH_HOLD") or "").strip().lower() == "on"
     if not hold_on:
         out.say(app, "WATCH_HOLD is not on: grabs are not added Paused (set WATCH_HOLD=on in .env and run again)")
@@ -309,7 +317,11 @@ def ensure_path_mapping(api, app, out, env, layout):
     host = base_of(env.get("SABNZBD_URL") or "")[1]
     for m in layout["maps"]:
         if str(m.get("remotePath")).rstrip("/") == sab_dir and str(m.get("localPath")).rstrip("/") == arr_dir:
-            out.say(app, "remote path mapping already set")
+            if str(m.get("host") or "").lower() == str(host).lower():
+                out.say(app, "remote path mapping already set")
+                return
+            # same folders, other host (SABNZBD_URL moved): the mapping must follow, or imports use no mapping
+            out.act(app, "update the remote path mapping's host", lambda m=m: api.put(f"/remotepathmapping/{m['id']}", {**m, "host": host}))
             return
     out.act(app, "add the remote path mapping for SABnzbd's complete folder",
             lambda: api.post("/remotepathmapping", {"host": host, "remotePath": sab_dir + "/", "localPath": arr_dir + "/"}))

@@ -4,6 +4,15 @@
 #
 # Not loaded by default. Add it to COMPOSE_FILE in .env, e.g.
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.tiering.yml:docker-compose.usenet-webhook.yml
+#
+# A SABnzbd that is NOT the compose one must be set up by hand (the compose service does this in
+# usenet/render_sabnzbd_ini.py), or the hold does not work:
+#   - Categories: add "watch-hold" (its folder may be anything, but it must exist: SABnzbd sends a job in an
+#     unknown category to the default folder, and the import then finds nothing), plus the arrs' categories
+#     (SABNZBD_CATEGORY_RADARR / _SONARR, default radarr and sonarr) with the folders the arrs read.
+#     arr-webhook checks for watch-hold before it holds and holds nothing without it.
+#   - Connections: set SABnzbd's server connections to USENET_ACCOUNT_CONNECTIONS minus ALTMOUNT_CONNECTIONS,
+#     or SABnzbd can take the connections AltMount streams with.
 # SABNZBD_URL: the container name works when SABnzbd and arr-webhook share a Docker network and that name is in
 # SABnzbd's host_whitelist (an IP is always accepted).
 

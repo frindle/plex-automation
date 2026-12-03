@@ -350,7 +350,8 @@ HISTORY = {'history': {'slots': [
 
 def sab(**docs):
     return sab_hold.Sab('http://sab.invalid:8080/', 'KEY123', http=Http({'queue': QUEUE, 'history': HISTORY,
-                                                                          'change_cat': {'status': True}, **docs}))
+                                                                          'change_cat': {'status': True},
+                                                                          'get_cats': {'categories': ['*', 'radarr', 'sonarr', 'watch-hold']}, **docs}))
 
 
 def test_rows_map_the_queue_and_history_onto_the_torrent_shape():
@@ -671,3 +672,14 @@ def test_the_tick_warns_hourly_when_a_usenet_hold_needs_a_look(monkeypatch):
     counts.clear()
     aw.watch_tick(io=object(), now=NOW + 9000, discover_now=False)
     assert len(warned) == 2, 'nothing to look at: no warning'
+
+
+def test_change_to_the_hold_category_is_refused_when_sabnzbd_has_no_such_category():
+    """A hand-installed SABnzbd without watch-hold would accept change_cat but file the job in the default folder."""
+    s = sab(get_cats={'categories': ['*', 'radarr', 'sonarr']})
+    sab_hold.rows(s)
+    with pytest.raises(sab_hold.SabError, match='hold category missing'):
+        s.change_cat('sabnzbd_nzo_abc123', 'watch-hold')
+    assert not [c for c in s._http.calls if c[1]['mode'] == 'change_cat'], 'nothing was changed'
+    s.change_cat('sabnzbd_nzo_abc123', 'radarr')   # other categories are not checked
+    assert [c for c in s._http.calls if c[1]['mode'] == 'change_cat']

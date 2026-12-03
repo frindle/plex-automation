@@ -283,3 +283,29 @@ def test_an_app_without_priority_fields_is_skipped_quietly(apis):
         sch['fields'] = [f for f in sch['fields'] if 'Priority' not in f['name']]
     assert run(HOLD_ENV, apis, apply=True) == 0
     assert any(p == '/downloadclient' for m, p, _ in apis['Radarr'].writes)
+
+
+def _own_client(host, cat='movieCategory', name='SABnzbd'):
+    c = {**schema_sab(cat), 'id': 3, 'name': name, 'enable': True}
+    su.set_fields(c, {'host': host, 'port': 8080, 'useSsl': False, 'urlBase': '', cat: 'radarr' if cat == 'movieCategory' else 'sonarr',
+                      'apiKey': '********'})
+    return c
+
+
+def test_a_moved_sabnzbd_url_updates_the_existing_client_instead_of_adding_a_second(apis):
+    """IP to container name: the old client is edited (matched by the name this script gave it), not left enabled."""
+    apis['Radarr'].d['/downloadclient'] = [_own_client('192.0.2.10')]
+    run(ENV, apis, apply=True)
+    w = [(m, p) for m, p, _ in apis['Radarr'].writes if p.startswith('/downloadclient')]
+    assert w == [('PUT', '/downloadclient/3')]
+    assert su.fields_map(apis['Radarr'].d['/downloadclient'][0])['host'] == 'sab.invalid'
+    assert len(apis['Radarr'].d['/downloadclient']) == 1
+
+
+def test_a_moved_sabnzbd_url_updates_the_path_mapping_host(apis):
+    env = {**ENV, 'SABNZBD_COMPLETE_DIR': '/downloads/complete', 'SABNZBD_ARR_VISIBLE_DIR': '/data/Downloads/usenet'}
+    apis['Radarr'].d['/remotepathmapping'] = [{'id': 5, 'host': '192.0.2.10', 'remotePath': '/downloads/complete/',
+                                               'localPath': '/data/Downloads/usenet/'}]
+    run(env, apis, apply=True)
+    w = [(m, p, b['host']) for m, p, b in apis['Radarr'].writes if p.startswith('/remotepathmapping')]
+    assert w == [('PUT', '/remotepathmapping/5', 'sab.invalid')]
