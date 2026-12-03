@@ -1800,6 +1800,8 @@ class Runner:
         that is calling (`from_promote`), is left alone. TIERING_APPLY
         unset: logs what it would do and changes nothing."""
         res = self._switch(id, why, from_promote=from_promote)
+        if res and res["outcome"] is None and str(res.get("detail", "")).startswith("no session"):
+            return "no_session"  # Plex was asked and nobody plays the row (the only "nobody" answer)
         return res["outcome"] if res else None
 
     def _switch(self, id, why, from_promote=False, by_hand=False, plex=None, **more):
@@ -1894,11 +1896,16 @@ class Runner:
             row = self.state.get(db, id)
             if row is None or row["state"] not in ("offloaded", "failed", "whole"):
                 return False
+            if row["state"] == "failed" and row.get("restore_note") == RESTORED_NOTE:
+                return False  # already restored (a switch put the release in): nothing to replace
             if not self._replace_due(db, id):
                 return False
-            nxt = dict(self._kv_get(db, "replace_next", {}) or {})
-            nxt[str(id)] = self.clock() + REPLACE_COOLDOWN_S
-            self._kv_set(db, "replace_next", nxt)
+            now = self.clock()
+            with self.mu:  # read, change, write under one lock: two ids never lose each other
+                nxt = {k: v for k, v in (self._kv_get(db, "replace_next", {}) or {}).items()
+                       if float(v) > now}
+                nxt[str(id)] = now + REPLACE_COOLDOWN_S
+                self._kv_set(db, "replace_next", nxt)
             log.warning("background replace %s (%s)", id, why)
             with self._grab(db, id):
                 res = self.deps.substitute(db, row, True)
@@ -1916,13 +1923,16 @@ class Runner:
         self._once("background_replace_failed", id, why=why, reason=str(res.reason)[:200])
         return False
 
-    def _spawn_switch_or(self, id, why, otherwise):
+    def _spawn_switch_or(self, id, why, otherwise, replace=True):
         """Run the automatic switch for `id` in its own thread (the pass must not wait for a
-        restore). When it does not switch (nobody watches, or no restore path for them), try
-        the background replace; when that does not replace it either, call `otherwise` (the
-        plain auto restore, or None)."""
+        restore). When Plex says nobody watches the row (`no_session`; with the switch off there
+        is no check), try the background replace; when that does not replace it either, call
+        `otherwise` (the plain auto restore, or None). Any other answer (a player that cannot be
+        controlled, a mapping that failed, Plex busy or unreadable) may mean a viewer is
+        playing: nothing is swapped under them. `replace=False`: the switch only."""
         switch_on = self.cfg.auto_switch and self.deps.restore is not None
-        if not switch_on and not self._replace_on():
+        replace = replace and self._replace_on()
+        if not switch_on and not replace:
             if otherwise:
                 otherwise()
             return
@@ -1931,7 +1941,7 @@ class Runner:
             try:
                 # unconfirmed: the file was already restored and the player sent the switch
                 out = self._auto_switch(id, why) if switch_on else None
-                if out not in ("switched", "unconfirmed", "no_restore_path", "dry_run") \
+                if replace and (out == "no_session" or not switch_on) \
                         and self._replace_one(id, why):
                     return
                 if out not in ("switched", "unconfirmed") and otherwise:
@@ -2262,8 +2272,8 @@ class Runner:
         self._note_failure(now, f"bad chunk on {id[:8]}")
         if not self.cfg.apply:
             log.error("dry run: would flag %s for promote: %s", id, note)
-            if not row.get("twin_nzb_path"):
-                self._spawn_switch_or(id, "bad_chunk", None)
+            if not row.get("twin_nzb_path"):  # the switch only: the promote tries failover first
+                self._spawn_switch_or(id, "bad_chunk", None, replace=False)
             return
         if not self.state.update_if(db, id, row["state"], restore_note=note):
             ev["held"] = True  # the row moved on under us: look again next pass
@@ -2274,7 +2284,9 @@ class Runner:
         self._kv_set(db, "flagged", sorted(self.flagged))
         self._alert("bad_chunk", id, offset=ev["offset"], lib_path=row.get("lib_path"))
         if not row.get("twin_nzb_path"):  # with a twin the promote tries it first and decides
-            self._spawn_switch_or(id, "bad_chunk", None)
+            # the switch only: a swap for a substitute waits until the promote (failover, the
+            # twin) ended unobtainable, which `replace_or_lost` covers
+            self._spawn_switch_or(id, "bad_chunk", None, replace=False)
 
     def _recheck_then_fail(self, id, ev):
         """Read the chunk again; only when that fails too is the row failed (and, with

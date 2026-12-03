@@ -186,8 +186,10 @@ class ArrSync:
     """What the arr knows of a swapped file. `rescan(row, share)` is the same RescanMovie or
     RescanSeries as a restore sends; `check(row, share, size)` reads the arr's own file records
     of the item that owns `share` and says "synced" when one is at that path with that size,
-    "pending" when the item is there but its record is not the new file yet, "unknown" when no
-    item, kind or client is known. Nothing here changes an arr record: the arr's own rescan does."""
+    "pending" when the item is there but its record is not the new file yet, "no_arr" when no
+    client is configured or no arr item owns the path (nothing to wait for), "unknown" when an
+    arr could not be asked (asked again later). Nothing here changes an arr record: the arr's own
+    rescan (not an import or a rename) does, so its quality and release name stay the old ones."""
 
     def __init__(self, radarrs, sonarrs, pairs):
         self.radarrs, self.sonarrs, self.pairs = radarrs or [], sonarrs or [], pairs
@@ -215,7 +217,7 @@ class ArrSync:
             except register.ArrError as e:
                 log.warning("arr check failed: %s", e)
                 return "unknown"
-        return "pending" if seen else "unknown"
+        return "pending" if seen else "no_arr"
 
 
 def arr_sync_from_env(env=None, *, radarrs=None, sonarrs=None):

@@ -104,9 +104,10 @@ def test_a_replace_that_works_skips_the_plain_restore(tmp_path, monkeypatch):
     assert owner_id(w) != OLD and seen == []
 
 
-@pytest.mark.parametrize("outcome,replaced", [("no_session", True), ("no_player_control", True),
-                                              ("mapping_failed", True), ("switched", False),
-                                              ("unconfirmed", False), ("no_restore_path", False)])
+@pytest.mark.parametrize("outcome,replaced", [("no_session", True), ("no_player_control", False),
+                                              ("mapping_failed", False), (None, False),
+                                              ("switched", False), ("unconfirmed", False),
+                                              ("no_restore_path", False)])
 def test_no_viewer_means_replace_before_the_fallback(tmp_path, monkeypatch, outcome, replaced):
     w = TS.world(tmp_path, monkeypatch)
     h = runner_for(tmp_path, monkeypatch, w)

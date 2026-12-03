@@ -321,8 +321,8 @@ def test_a_local_file_is_replaced_and_its_original_kept(tmp_path, monkeypatch):
     assert os.path.basename(os.readlink(w.lib)) == os.path.basename(new["stub_path"])
     assert os.stat(w.held).st_ino == w.ino  # the very file, not a copy
     assert open(w.held, "rb").read() == b"the local original"
-    assert w.sub.original_held(w.db, OLD) is True
-    w.bg[0]()
+    assert w.sub.original_held(w.db, OLD) is False  # a local original is proven before the link
+    assert w.bg == [] and TS.new_row(w)["sha256"]
 
 
 def test_undo_of_a_local_swap_puts_the_original_file_back(tmp_path, monkeypatch):

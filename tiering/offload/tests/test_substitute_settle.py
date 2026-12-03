@@ -209,7 +209,7 @@ def test_arr_check_is_synced_only_for_the_new_path_and_size():
     assert arr_sync(ArrFake([])).check(ROW, SHARE, 111) == "pending"
     assert arr_sync(ArrFake([{"path": "/data/movies/Movie/Other.mkv", "size": 111}])).check(
         ROW, SHARE, 111) == "pending"
-    assert arr_sync(ArrFake([], items=[])).check(ROW, SHARE, 111) == "unknown"
+    assert arr_sync(ArrFake([], items=[])).check(ROW, SHARE, 111) == "no_arr"
 
 
 def test_arr_check_says_unknown_when_the_arr_cannot_be_asked():
@@ -236,12 +236,15 @@ def test_the_arr_is_asked_and_the_rescan_sent_again_until_its_record_matches(tmp
     w = TS.world(tmp_path, monkeypatch)
     sent = []
     w.deps.notify = lambda row, share: sent.append(share)
-    w.deps.arr = Arr("pending", "pending", "synced")
+    w.deps.arr = Arr("pending", "pending", "pending", "synced")
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
     nid = TS.new_row(w)["id"]
     assert len(sent) == 1 and w.sub.arr_all(w.db)
     assert w.sub.original_held(w.db, OLD) is True
-    assert w.sub.settle_arr(w.db, w.deps) == 0 and len(sent) == 2  # pending: the rescan again
+    assert w.sub.settle_arr(w.db, w.deps) == 0 and len(sent) == 1  # pending: not again at once
+    w.t[0] += w.sub.ARR_RESCAN_EVERY_S + 1
+    assert w.sub.settle_arr(w.db, w.deps) == 0 and len(sent) == 2  # the rescan again, hourly
+    w.t[0] += w.sub.ARR_RESCAN_EVERY_S + 1
     assert w.sub.settle_arr(w.db, w.deps) == 0 and len(sent) == 3
     assert w.sub.settle_arr(w.db, w.deps) == 1  # synced
     assert w.sub.arr_all(w.db) == {}
