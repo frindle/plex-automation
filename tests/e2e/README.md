@@ -57,13 +57,101 @@ row is whole; a control of another family is refused with a SKIP. The module is 
 `plex_e2e.py`; a job that pipes the harness through stdin puts `parity.py` in the container and sets `E2E_PARITY_FILE`.
 Unit tests of the pure logic: `test_parity.py` (CI workflow `e2e-harness`).
 
+Every scenario but arr-orphans also runs on an episode as `<id>-episode` (for example `parity-seek-episode`). The episode
+variants read their own pick.json roles: the offloaded episode try row `try_episode` (`E2E_EPISODE_TRY_ROLE`), the
+control `control_episode` or `E2E_CONTROL_EPISODE_RK`, and the disposable test row `arrtest_episode`
+(`E2E_ARR_EPISODE_ROLE`); a missing role is a SKIP that names it. None is movie-only. On a short episode, seek SKIPs under
+10 minutes, and first-frame and replace-during-play SKIP when the local head and tail leave no remote middle.
+
+Every scenario that changes watched state puts it back: it is snapshotted before the run (viewCount, viewOffset, lastViewedAt) and restored in a `finally`, each call's HTTP status is checked and the state is read back. A state that cannot be put back exactly (Plex has no call to set lastViewedAt, so a title watched before can differ there) is a FAIL. A play of the title that the sandbox player still holds is stopped first (a killed run stops no player, and a stop may not take); nothing is put back under a play that cannot be stopped (a FAIL, and the undo stays for the next run). A read-only scenario (parity-scan-intact, -thumbs-markers, -download-original, -download-transcoded) never puts anything back: a change found after it is an INFO. parity-directplay, -transcode, -resume, -two-streams and -first-frame report SKIP on a whole try row, since nothing of it is remote; a control that is not whole (state DB row, or a link as its library file) is refused with a SKIP. A scan that cannot be shown to have run, or a fetch check without visible tierfs events, is a SKIP, and ffprobe or ffmpeg missing for the transcoded download is a SKIP.
+
+An undo that changes what the account holder sees (watched state, progress, the audio or subtitle stream chosen) is
+sent only on proof that the harness made the very change it finds, in a run's own cleanup and in a replay alike. When a
+change happened is never proof. The proof is one of:
+
+- the state is the one the harness wrote into its pending-undo record right after its own call (a scrobble, an
+  unscrobble, a resume point), read back from Plex;
+- the state is where the harness's own play left it: noted just before the sandbox player is stopped, only while the
+  state is at the player's position and no other player plays the title, and at most 60 s further on after the stop;
+- the title was watched to its end (the count rose, no resume point) and the server's history gives every completed view
+  of it since the record was written, for this account, to a harness device (the sandbox player or an `e2e-` client),
+  at least as many as the count rose by;
+- for a selection: the stream selected now is the one the harness chose (written to the record before it chose it).
+
+Without proof, or when a source of it cannot be read (the item, the session list, the history, the device list), nothing
+is sent, the record stays, and the line is a FAIL whose reason starts `needs owner`, with what to do; the run ends
+non-zero and the next run stops at the same record (exit 3) until the owner has dealt with it. Then either the state is
+as found again (mark the title unplayed, pick the stream wanted) and the next run clears the record, or
+`discard-undo <key>` drops it. The sandbox player is not stopped either while the title's state is not its own play's:
+a stop makes the player send its position, which would overwrite a resume point the account holder set elsewhere. A run
+killed by SIGKILL in the seconds between a change and its note leaves a change with no proof: that one needs the owner
+too.
+
+What cannot be put back at all: Plex stores an audio or subtitle choice as the account's own lasting preference for
+that file, and no Plex API clears a stored choice. The harness selects the stream that was selected before (so playback
+is the same), but the title then carries a stored choice where it may have had none, and it no longer follows a later
+change of the account's default languages. This applies to the titles parity-audio and parity-subtitle run on (the try
+row and the control). The clean fix is to run the harness with the token of a dedicated Plex Home (managed) user, so the
+stored choices and the watched state it changes belong to that user and never to the owner; creating that user is the
+owner's decision and nothing here does it. Short of that, keep these two scenarios to titles kept for testing only.
+
+A kill (the watchdog's SIGTERM, a closed `docker exec`) runs every cleanup step, each in its own try, so a step that
+raises (even a second kill, or a kill inside the report of a failed step) does not skip the steps after it. A SIGKILL
+runs nothing, so nothing leans on that: each change that has an undo (the watched state, an audio or subtitle selection,
+the written subtitle file, the download queue item, the replace's moved link and the arr's record of its file) is written
+to `E2E_PENDING_UNDO_FILE` (default `/state/sync-test/e2e-pending-undo.json`) before it is made. One routine per kind of
+record undoes it, for the scenario's own cleanup and for the next run's replay alike: it looks at what is there and does
+only what is left, so it can run again after a kill at any point, any number of times. A record is cleared only once its
+undo is read back from the real thing: the watched state from Plex; a removed subtitle once Plex no longer lists its
+stream; the link once it has its original name and no other, the arr lists that path with no rescan or rename of the item
+still queued, the arr's record of the file is as it was, and Plex lists that one file. Every run of `plex_e2e.py`,
+built-in scenarios included, replays what is left before anything else and stops (exit 3, `RESTORE FAILED`) when one
+cannot be replayed, or when records are pending and `parity.py` cannot be loaded to replay them. A kill during the replay
+ends it: the records not yet replayed stay for the next run. One run at a time: `plex_e2e.py` holds an exclusive lock
+(`<pending-undo file>.lock`, which it only needs to read) for the whole run, and a second run prints `BUSY` and exits 4
+before it replays or runs anything, so it never undoes the live run's changes. The records are written only under that
+lock: a run that cannot take it writes, replays and drops none (so it makes no change that needs an undo, and exits 3 if
+records are pending). `plex_e2e.py pending-undo` lists the records (key, kind, age; the ids on `DETAIL` lines) and replays
+nothing; `plex_e2e.py discard-undo <key>... | all` drops records unreplayed, once what they undo was put right by hand
+(`all` moves an unreadable file aside as `<file>.discarded-<time>`; it removes no file, and says when a dropped subtitle
+record's file is still on disk).
+
+Nothing is scanned or rescanned while tierfs is not healthy, so what needs a scan waits: the subtitle file a run wrote
+stays (with its record) until a run can delete it and have Plex scan the folder, and a record is never cleared on a
+delete without that scan. A subtitle file is deleted only when it is the one written: a regular, small file holding the
+harness's cue, with the inode recorded when it was written. A queue record goes only when its item is shown gone (its
+DELETE answered 2xx, or a read of it answers 404); a run killed before the item id was recorded removes every item the
+queue lists. An audio or subtitle selection is only sent when it differs (each one is stored as the account's own
+preference for the file), and only over the stream the harness chose. A removed subtitle's record goes once Plex no
+longer lists the stream the run saw for it (the stream's id is in the record); a subtitle someone else added in the
+meantime is not waited for. A record whose run never saw the stream waits until no new stream is listed that can be the
+written file's (by the file it names, else its language and codec).
+
+Each scenario ends within `E2E_PARITY_CAP_S` (900 s; the offload side gets 55 % of it, the control the rest) and prints
+PASS or FAIL lines (INFO for a line that compared nothing, or an optional feature both sides lack), its runtime, and the
+row state at the start and the end. Two run longer on purpose. parity-download-transcoded has `E2E_TDL_BUDGET_S`
+(1800 s): the server transcodes the whole title before a phone may fetch it, and a two-hour film at five times real time
+takes 24 minutes. parity-replace-during-play in upgrade mode waits for the arr's own release download (up to
+`E2E_ARR_UPGRADE_WAIT_S`, the play paused meanwhile) on top of its 840 s play budget.
+
 | id | what | needs |
 |----|------|-------|
 | parity-watched | part play, stop: view offset, continue watching, On Deck, mark watched, mark unwatched. The watched state found is put back | player, control |
-| parity-audio | audio track switch during a play; SKIP when a title has one audio track | player, control, both with 2+ audio tracks |
-| parity-subtitle | `.en.srt` written beside the library link, refresh, select by part PUT, rendered text served, play goes on, file removed (only the file it created, never overwriting) | player, control, both folders writable from the container |
+| parity-audio | audio track switch during a play: the player takes the command, the server shows the new track (with the part update a client sends when the command alone does not show it), the playing session lists the new audio stream (when the server's selection only changed after the harness's own part update, this player proof is required, else the step is a SKIP), the play goes on, the position is kept; SKIP when a title has one audio track | player, control, both with 2+ audio tracks |
+| parity-subtitle | an external subtitle already beside the title is selected by part PUT, fetched (a renderable payload) and played with; nothing is written and the selection found is put back. Without one, a `.en.srt` is written beside the library link, picked up by a refresh, selected, served, played with, and removed (only the file it created, never overwriting) | player, control; without an existing sidecar, both folders writable from the container |
 | parity-seek | seeks to `E2E_SEEK_POINTS` (default 5 points), pauses, compares reported with target within `E2E_SEEK_TOL_MS` (default 5000) | player, control |
-| arr-rename, arr-upgrade, arr-delete | off unless `E2E_ARR_LIFECYCLE=1`; run on the pick.json entry `E2E_ARR_ROLE` (default `arrtest`), which must say `"disposable": true`. Rename needs a pending rename in the arr; upgrade needs a better release (one real download, waits `E2E_ARR_UPGRADE_WAIT_S`); delete goes through Plex and only runs on an offloaded row whose library path is our link with no real local file. Each checks tiering.db, stub, manifest and link, that no real local file was removed, and that the orphan cleanup removed nothing inside its grace | arr, disposable offloaded row |
+| parity-directplay | a play started 90 s before the end of the local head: time to a moving picture, the server's decision is direct play, the session reads the library part, 120 s of film, the longest stall (offload-worse when it starts or stalls 15 s longer than the control) | player, control |
+| parity-transcode | a server transcode as Plex Web pulls it, at `E2E_TRANSCODE_KBPS` (2000), starting 96 MiB past the local head (the control at the same fraction): started, 3 segments and the time to the first, video re-encoded (optional), the segments' bitrate | control (no player) |
+| parity-resume | a resume point stored past the local head (as Continue Watching resumes): the play starts there and goes on, at the stored position; the watched state found is put back | player, control |
+| parity-two-streams | the player plays from a minute in while a second client reads 64 MiB at 40 % of the same file: the player is sampled every 3 s through the read (no stall over 30 s, no jump back, film at half the wall pace or better), the reader gets every byte, none zero-filled, equal to the local file (the offloaded one once its fetch made it whole) | player, control |
+| parity-first-frame | seconds from playMedia to a moving picture (the player's own timeline, else the server session) for a cold start in the remote middle and for a start in the head, each within `E2E_FIRST_FRAME_S` (15 s); the measured value is on the line | player, control |
+| parity-ondeck | progress stored at 30 %: view offset, On Deck, Continue Watching, the section's On Deck; on an episode, the next episode is on deck once this one is watched. No play; the watched state found is put back | control |
+| parity-scan-intact | a Plex scan of the item's folder: the item keeps its key, part, size, duration, match and watched count, no duplicate appears, and no want or promote follows | control |
+| parity-thumbs-markers | read-only: credits markers, intro markers (episodes), preview thumbnails (a BIF whose first image is a JPEG) and the poster, each only where the server prefs say Plex makes it | control |
+| parity-download-original | a client's Download of the original file. The try row is downloaded whole (the only way to compare it with its source SHA-256, and a full read from Usenet on every run; the rate and the time needed are printed when it does not finish); the control by its first 256 MiB against its local file. A whole row is also hashed whole against its recorded SHA-256 (a zero-filled middle fails); a whole row with no recorded hash is sampled past its head, in the middle and at the end for zero-filled blocks | control |
+| parity-download-transcoded | a phone's Download at 720p and `E2E_TRANSCODE_KBPS` through the download queue: queued, transcoded (progress every minute), delivered, the asked-for format (ffprobe: duration, height, bitrate, audio), decodes end to end (ffmpeg: every keyframe and the last 30 s); the queue item is removed. Offload side only unless `E2E_TDL_CONTROL=1`; SKIPs when the server has no download queue or the temp folder (`E2E_TDL_DIR`) lacks room | free space for one transcoded copy |
+| parity-replace-during-play | off unless `E2E_ARR_LIFECYCLE=1`, on the disposable test row. A play runs in the local head while the file is renamed by the arr (when it lists a pending rename), moved to a new name in the same folder (then the arr rescans), or upgraded (`E2E_REPLACE_MODE`: auto, rename, move, upgrade); then it seeks 60 s past the head and must go on without a restart (a fresh play is tried as a diagnostic when it does not). Then: same item, one item, watched state, markers and match kept, Plex lists the new name, the old one is gone, and the row follows the new name (rename, move) or is retired (upgrade). A rename that leaves the name unchanged is a FAIL. The move never replaces a file at the new name (a second name is made, then the old one goes). The rename and the move are undone in a `finally`, and by the next run after a kill: the pending record names the arr item by its arr, ids and identity (tmdb/imdb, or the series' tvdb with season and episode), never by a path, since the arr lists the new path once it follows. The link goes back to its original name only when the arr answers, still shows that identity, and tierfs is healthy (otherwise nothing is moved and the record waits); then the arr rescans when it lists another path, its record of the file (quality, release group, monitored) is compared with the snapshot and put back whatever path it listed, and Plex scans the folder. When that cannot be shown it prints `RESTORE FAILED row <id>` and exits non-zero. An upgrade cannot be undone, and an upgrade SKIP says that the search it started is not cancelled | player, arr, disposable offloaded row |
+| arr-rename, arr-upgrade, arr-delete | off unless `E2E_ARR_LIFECYCLE=1`; run on the pick.json entry `E2E_ARR_ROLE` (default `arrtest`; `arrtest_episode` for the episode variants), which must say `"disposable": true`. Rename needs a pending rename in the arr; upgrade needs a better release (one real download, waits `E2E_ARR_UPGRADE_WAIT_S`); delete goes through Plex and only runs on an offloaded row whose library path is our link with no real local file. Each checks tiering.db, stub, manifest and link, that no real local file was removed, and that the orphan cleanup removed nothing inside its grace | arr, disposable offloaded row |
 | arr-orphans | read-only: every "L replaced" row inside its grace still has stub and manifest | nothing |
 
 These three arr steps carry out the plan below; they cannot be undone, so they are never part of a default run.
@@ -109,6 +197,14 @@ stays whole for 60 days. So one offloaded try row serves, in this order:
 1. P, R and audit: they read only and must leave it offloaded (a FAIL here means a background reader fetched the file).
 2. one of: C, or one of D to H, or the play group S W M K Z (they share the one fetch; each prints the row state it
    started on, and a run on a whole row says that it proves the Plex side only), or T from cold.
+
+The parity scenarios on the same terms. parity-ondeck, parity-scan-intact and parity-thumbs-markers fetch nothing (they
+belong in step 1; scan-intact fails when its scan fetches). Each of these starts the one fetch of the offloaded row, so
+only the first after a re-arm runs from cold: parity-directplay, parity-transcode, parity-resume, parity-two-streams,
+parity-first-frame (needs the middle not yet fetched: run it first), parity-download-original (reads the whole file),
+parity-download-transcoded (the server reads the whole file to transcode it), and parity-replace-during-play (on the
+disposable test row, not the try row). parity-watched, parity-audio, parity-subtitle and parity-seek play too, and join
+the play group. The episode variants use the episode try row, which has its own single fetch.
 
 Only the first scenario after a re-arm starts on the offloaded row. S goes first because it needs the middle not yet
 fetched; the others then run during or after the fetch. T may also run right after the play group without a new row:
