@@ -537,6 +537,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         return ops.restore_from_path(db, row["id"], importer, reader, apply=apply,
                                      path_map=cfg.path_map, keep_name=keep_name,
                                      notify=notify_mod.notify_from_env(),
+                                     tierfs_mount=cfg.tierfs_mount or None,
                                      stat_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
                                      else stat_nzb,
                                      fix_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
@@ -2056,7 +2057,10 @@ class Runner:
             if row is None:
                 return None
             log.warning("restore %s from the restore path (%s)", id, why)
-            res = self.deps.restore(db, row, True, keep_name)
+            # the restore moves the row's players onto the new file: until it ends they keep
+            # waiting on the stub, and no `failed` marker is written (a switch does the same)
+            with self._grab(db, id):
+                res = self.deps.restore(db, row, True, keep_name)
         except Exception as e:
             log.error("restore %s raised %s: %s", id, type(e).__name__, e)
             self._alert("restore_failed", id, why=why, reason=f"{type(e).__name__}: {e}")
