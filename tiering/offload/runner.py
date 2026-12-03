@@ -550,6 +550,15 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         return qmod.stat_status(path, qmod.present(
             (("secondary", c.stat_secondary), ("primary", c.stat_primary))))
 
+    def stat_each(path):
+        # the same check per provider ({label: ok | missing | unchecked}): an article missing on one
+        # provider and present on the other is a readable copy, not a lost one
+        qmod = importlib.import_module(f"{__package__}.qualify")
+        c = importlib.import_module(f"{__package__}.wiring").clients()
+        return {label: qmod.stat_status(path, [(label, fn)])
+                for label, fn in qmod.present((("secondary", c.stat_secondary),
+                                               ("primary", c.stat_primary)))}
+
     def fix_nzb(raw):
         # a RAR set whose labels disagree with its volume headers: read the headers from the
         # provider and put the volumes in true order (unchanged unless every header reads)
@@ -577,14 +586,19 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         return ops.recheck_chunk(row, reader, offset, cfg.manifests,
                                  pauses=(0.0, *qmod.HASH_FAULT_PAUSES))
 
+    def recheck_verdict(db, row, offset):
+        qmod = importlib.import_module(f"{__package__}.qualify")
+        return ops.recheck_chunk_verdict(row, reader, offset, cfg.manifests,
+                                         pauses=(0.0, *qmod.HASH_FAULT_PAUSES))
+
     confirm_exact = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
         def confirm_exact(db, row):
             from . import lostcheck
             importer = altmount.ImportClient(reader=reader)
             return lostcheck.confirm(db, row, state=st, reader=reader, importer=importer,
-                                     manifest_dir=cfg.manifests, stat_nzb=stat_nzb,
-                                     recheck=recheck, read_nzb=ops._read_restore_nzb)
+                                     manifest_dir=cfg.manifests, stat_nzb=stat_each,
+                                     recheck=recheck_verdict, read_nzb=ops._read_restore_nzb)
 
     substitute = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
@@ -1123,8 +1137,9 @@ class Runner:
 
     def _has_restore(self, row) -> bool:
         p = row.get("nzb_path2")
-        return bool(self.cfg.apply and self.cfg.auto_restore and self.deps.restore is not None
-                    and p and os.path.exists(p))
+        # a lost row is restored from a live restore path whatever TIERING_AUTO_RESTORE says: that flag
+        # only decides whether a bad chunk of a working row brings the file back by itself
+        return bool(self.cfg.apply and self.deps.restore is not None and p and os.path.exists(p))
 
     def _restore_start(self, db, row):
         """Run a restore of a lost row from its restore path in its own thread; the outcome goes back
@@ -1650,11 +1665,49 @@ class Runner:
                 return True
         return False
 
-    def _orphan_l_complete(self, row) -> bool:
+    def _dead_successor_ok(self, db, row):
+        """None when the row's lib_path is not a retired one (substitute.py renames the old row's
+        lib_path to '<dir>/.dead-<id>-<name>' and points L at the replacing row). Else True when the
+        replacing row (replaced_by of its release_dead event) is there and serves L: a tierfs link for
+        its id, or a regular non-empty file (it was promoted since)."""
+        from . import substitute as sub
+        if db is None or not os.path.basename(row.get("lib_path") or "").startswith(sub.DEAD_PREFIX):
+            return None
+        nid = None
+        try:
+            for ev in reversed(self.state.events(db, row["id"])):
+                if ev.get("kind") == "release_dead" and isinstance(ev.get("detail"), dict):
+                    nid = ev["detail"].get("replaced_by")
+                    break
+        except Exception:  # noqa: BLE001
+            return False
+        nrow = self.state.get(db, nid) if nid else None
+        if nrow is None or not nrow.get("lib_path") or nrow["state"] == "failed":
+            return False
+        for disk in self._find_disk(nrow):
+            try:
+                ls = os.lstat(disk)
+            except OSError:
+                continue
+            if stat_mod.S_ISLNK(ls.st_mode):
+                try:
+                    if os.path.basename(os.readlink(disk)).startswith(str(nid)):
+                        return True
+                except OSError:
+                    continue
+            elif stat_mod.S_ISREG(ls.st_mode) and ls.st_size > 0:
+                return True
+        return False
+
+    def _orphan_l_complete(self, row, db=None) -> bool:
         """A regular, non-empty file sits at L on some disk. The stub (the whole file after
         a promote takeover) and the manifest are all that is left of the exact copy, so
         they go only when something real has taken L's place: not when L is missing, empty
-        or a symlink that is not ours."""
+        or a symlink that is not ours. A row a substitute retired has no L of its own: its
+        replacing row must serve the library path."""
+        dead = self._dead_successor_ok(db, row)
+        if dead is not None:
+            return dead
         for disk in self._find_disk(row):
             try:
                 ls = os.lstat(disk)
@@ -1752,7 +1805,7 @@ class Runner:
         if self._orphan_l_is_ours(row, ext):
             self._orphan_note(id, "keep", "kept: L is (or may be) a tierfs symlink for this id")
             return None
-        if not self._orphan_l_complete(row):
+        if not self._orphan_l_complete(row, db):
             self._orphan_note(id, "keep", "kept: no complete file at L")
             self._once("orphan_l_incomplete", id)
             return None
@@ -1775,7 +1828,7 @@ class Runner:
         cur = self.state.get(db, id)
         if not cur or cur.get("state") != "failed" or cur.get("restore_note") not in ORPHAN_NOTES \
                 or cur.get("stub_path") != stub or self._orphan_l_is_ours(cur, ext) \
-                or not self._orphan_l_complete(cur):
+                or not self._orphan_l_complete(cur, db):
             self._orphan_note(id, "keep", "kept: the row or L changed during the check")
             return None
         try:
@@ -2014,6 +2067,7 @@ class Runner:
         stub, manifest and NZBs are still here. It is handed to the re-download flow (it confirms the
         copy, restores from the restore path, or searches for a replacement; the arr has nothing to
         delete), and alerts once."""
+        from . import redownload
         rd = self._redl
         if rd is None:
             return
@@ -2021,6 +2075,7 @@ class Runner:
         for row in rows:
             id = row["id"]
             if (row["state"] != "failed" or not str(row.get("restore_note") or "").startswith("lost:")
+                    or str(row.get("restore_note") or "") == redownload.NOTE_DONE
                     or not row.get("lib_path") or self._find_disk(row) or id in self.promote_running):
                 continue
             ent = tracked.get(id) or {}
@@ -2047,7 +2102,18 @@ class Runner:
         if self.deps.restore is None:
             log.error("%s: TIERING_AUTO_RESTORE is on but this runner has no restore", id)
             return
-        self._spawn(lambda: self._restore_one(id, why))
+
+        def run():
+            with self.mu:
+                if id in self.restore_running:
+                    return  # a lost-flow restore of this id runs: one at a time
+                self.restore_running.add(id)
+            try:
+                self._restore_one(id, why)
+            finally:
+                with self.mu:
+                    self.restore_running.discard(id)
+        self._spawn(run)
 
     def _restore_one(self, id, why, keep_name=True):
         try:

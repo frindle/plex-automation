@@ -227,3 +227,43 @@ def test_restored_row_with_nothing_at_l_is_kept(w):
     w.state.rows["o1"]["restore_note"] = "restored from the restore path"
     w.run()
     assert os.path.exists(stub) and os.path.exists(man)
+
+
+def _retired_by_a_substitute(w, id="o1", nid="n1", event=True, new_state="offloaded"):
+    """What substitute.py leaves: the old row failed / restored with lib_path '<dir>/.dead-<id>-<name>',
+    L is a tierfs link of the new row."""
+    lib = w.movie(1)
+    d = os.path.dirname(lib)
+    os.makedirs(d, exist_ok=True)
+    os.symlink(f"/tfs/{nid}.mkv", lib)
+    w.state.rows[nid] = dict(id=nid, rating_key="1", lib_path=lib, state=new_state, size=1,
+                             sha256="aa", updated_ts=0)
+    stub = str(w.tmp / f"{id}.mkv")
+    with open(stub, "wb") as f:
+        f.write(b"x" * 50)
+    man = w.tmp / f"{id}.json"
+    man.write_text(json.dumps({"id": id, "stub_path": stub}))
+    w.state.rows[id] = dict(id=id, rating_key=None, lib_path=os.path.join(d, f".dead-{id}-m1.mkv"),
+                            state="failed", size=50, sha256="aa", stub_path=stub,
+                            restore_note="restored from the restore path",
+                            updated_ts=NIGHT - 10 * DAY)
+    if event:
+        w.state.log_event(None, id, "release_dead", {"replaced_by": nid})
+    return stub, str(man)
+
+
+def test_a_row_a_substitute_retired_loses_its_stub_once_the_new_row_serves_l(w):
+    stub, man = _retired_by_a_substitute(w)
+    w.run()
+    assert not os.path.exists(stub) and not os.path.exists(man)
+    assert w.state.rows["o1"]["restore_note"] == "orphan cleaned"
+
+
+def test_a_retired_row_keeps_its_stub_when_the_replacing_row_is_not_known_or_failed(w):
+    stub, man = _retired_by_a_substitute(w, event=False)
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)
+    w.state.log_event(None, "o1", "release_dead", {"replaced_by": "n1"})
+    w.state.rows["n1"]["state"] = "failed"
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)

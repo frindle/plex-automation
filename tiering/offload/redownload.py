@@ -493,7 +493,10 @@ class Redownload:
             if (ent.get("deleted") is True and not ent.get("searches") and ent.get("last_search") is None
                     and now - float(ent.get("requested_ts") or 0) >= 30.0
                     and self.state.get(db, id) is not None):
-                self._requested(db, id, ent, now)  # a run ended between the delete and the search
+                if ent.get("announced"):
+                    self._search_again(db, id, ent, now)  # the arr took the delete; only the search failed
+                else:
+                    self._requested(db, id, ent, now)  # a run ended between the delete and the search
                 continue
             if ent.get("deleted") is not False:
                 continue
@@ -513,6 +516,22 @@ class Redownload:
             else:
                 tracked.pop(id, None)
                 self.kv_set(db, "redownloads", {k: v for k, v in self._tracked(db).items() if k != id})
+
+    def _search_again(self, db, id, ent, now):
+        """The arr's file record is gone and its search did not go through (the arr was restarting): try
+        the search alone, with a back-off, and say nothing more (the request was announced once)."""
+        if now < float(ent.get("search_next") or 0):
+            return
+        if self._search_step(db, id, ent, now):
+            ent.pop("search_next", None)
+            ent.pop("search_fails", None)
+        else:
+            n = int(ent.get("search_fails") or 0) + 1
+            ent["search_fails"] = n
+            ent["search_next"] = now + min(BACKOFF_BASE * 2 ** (n - 1), BACKOFF_CAP)
+        tracked = self._tracked(db)
+        tracked[id] = ent
+        self.kv_set(db, "redownloads", tracked)
 
     def _rollback(self, db, id, ent, why):
         link = ent.get("l_link")
@@ -649,6 +668,12 @@ class Redownload:
             item = self.arrs.find(row.get("lib_path") or "")
             if item is None and not l_here:
                 item = self.arrs.by_identity(row)
+                if item is not None and item.get("file_id") is not None:
+                    # L is gone and the arr has a file for the title that is not this row's path: a
+                    # replacement was imported (or the arr holds another copy). It is never deleted.
+                    self.state.log_event(db, id, "redownload_skipped",
+                                         {"reason": "L is missing and the arr already has a file for it"})
+                    return "dropped"
         except ArrError as e:
             return self._arr_failed(db, id, f"arr lookup: {e}", now)
         if item is None:
@@ -789,6 +814,10 @@ class Redownload:
         tracked[id] = ent
         self.kv_set(db, "redownloads", tracked)
         self.alert("redownload_requested", id, title=ent.get("title"), arr=ent["kind"])
+        ent["announced"] = True  # the event, the note and the alert are done: a later pass only searches
+        tracked = self._tracked(db)
+        tracked[id] = ent
+        self.kv_set(db, "redownloads", tracked)
         return "requested"
 
     def _delete_file(self, db, id, row, item, ent) -> None:

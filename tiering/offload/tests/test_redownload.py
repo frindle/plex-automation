@@ -714,3 +714,65 @@ def test_id_lock_held_elsewhere_means_no_delete(radarr):
     held["v"] = False
     w.process([], now=NOW + 60)
     assert radarr.deleted == ["/api/v3/moviefile/10"]
+
+
+def test_l_missing_with_a_replacement_file_in_the_arr_deletes_nothing(radarr):
+    """After a re-download the arr's new file has another name. The old row's L is missing, but the arr's
+    file for the title is the replacement: it is never deleted and searched for again."""
+    radarr.movies[0]["movieFile"] = {"id": 11, "path": "/share/Movies/Film (2020)/Film.2160p.mkv"}
+    w = W(arrs_for(radarr), l_missing=lambda row: True)
+    w.l_ok_ids = set()
+    w.process(LOST_A)
+    assert radarr.deleted == [] and radarr.commands == []
+    assert "a" not in w.rd.pending(None)
+
+
+def test_l_missing_without_any_arr_file_still_searches(radarr):
+    radarr.movies[0].pop("movieFile")
+    radarr.movies[0]["hasFile"] = False
+    w = W(arrs_for(radarr), l_missing=lambda row: True)
+    w.l_ok_ids = set()
+    w.process(LOST_A)
+    assert radarr.deleted == [] and radarr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
+
+
+def test_intent_is_on_disk_when_the_run_dies_right_after_the_arr_delete(radarr):
+    w = W(arrs_for(radarr))
+    real = w.rd.arrs.delete_file
+
+    def die_after(item):
+        real(item)  # the arr took the delete
+        raise RuntimeError("killed")
+    w.rd.arrs.delete_file = die_after
+    with pytest.raises(RuntimeError):
+        w.process(LOST_A)
+    assert radarr.deleted == ["/api/v3/moviefile/10"]
+    assert w.kv["redownloads"]["a"]["deleted"] is False, "the intent was written before the delete"
+    assert radarr.commands == []
+    w.rd.arrs.delete_file = real
+    w.rd.retry_pending(None, NOW + 60)  # file_gone: the delete happened, now the search
+    assert radarr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
+    assert w.kv["redownloads"]["a"]["deleted"] is True
+
+
+def test_a_failing_search_after_the_delete_is_retried_with_a_back_off_and_alerts_once(radarr):
+    w = W(arrs_for(radarr))
+    real = w.rd.arrs.search
+    calls = []
+
+    def flaky(item):
+        calls.append(1)
+        raise rd.ArrError("arr restarting")
+    w.rd.arrs.search = flaky
+    w.process(LOST_A)
+    assert radarr.deleted == ["/api/v3/moviefile/10"] and len(calls) == 1
+    assert w.alerts.count(("redownload_requested", "a")) == 1
+    for i in range(1, 6):  # every pass of the runner
+        w.rd.retry_pending(None, NOW + 40 * i)
+    assert w.alerts.count(("redownload_requested", "a")) == 1
+    assert w.kinds().count("redownload_requested") == 1
+    assert len(calls) <= 3, "the search is retried with a back-off, not on every pass"
+    w.rd.arrs.search = real
+    w.rd.retry_pending(None, NOW + 100000)
+    assert radarr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
+    assert w.alerts.count(("redownload_requested", "a")) == 1

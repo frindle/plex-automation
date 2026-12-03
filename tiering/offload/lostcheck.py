@@ -79,8 +79,29 @@ def ensure_remote(db, row, *, state, reader, importer, manifest_dir, read_nzb):
     return "reimported"
 
 
+def _stat_each(stat_nzb, path):
+    """{provider: "ok" | "missing" | "unchecked"} for one NZB; every provider unchecked when it cannot be asked."""
+    try:
+        got = stat_nzb(path)
+    except Exception:  # noqa: BLE001
+        return {}
+    return dict(got) if isinstance(got, dict) else {}
+
+
+def _twin_live(row, stat_nzb) -> bool:
+    """The same bytes on a second upload (read by a promote when the first copy fails) that is not
+    provably dead: its file is there and some provider still has it, or the providers cannot say."""
+    tw = row.get("twin_nzb_path")
+    if not tw or not os.path.exists(tw):
+        return False
+    got = _stat_each(stat_nzb, tw)
+    return not (got and all(v == "missing" for v in got.values()))
+
+
 def confirm(db, row, *, state, reader, importer, manifest_dir, stat_nzb, recheck, read_nzb):
-    """See the module doc. Never raises."""
+    """See the module doc. Never raises. ``stat_nzb(path)`` answers per provider
+    ({label: "ok" | "missing" | "unchecked"}); ``recheck(db, row, offset)`` answers "right", "wrong"
+    or "unknown" (a bool is taken as right or wrong)."""
     try:
         got = ensure_remote(db, row, state=state, reader=reader, importer=importer,
                             manifest_dir=manifest_dir, read_nzb=read_nzb)
@@ -88,17 +109,21 @@ def confirm(db, row, *, state, reader, importer, manifest_dir, stat_nzb, recheck
             return "readable"
         if got != "present":
             return "unsure"
-        try:
-            verdict = stat_nzb(row["nzb_path"]) if row.get("nzb_path") else "unchecked"
-        except Exception:  # noqa: BLE001
-            verdict = "unchecked"
-        if verdict == "missing":
-            return "gone"
-        if verdict != "ok":
-            return "unsure"
+        per = _stat_each(stat_nzb, row["nzb_path"]) if row.get("nzb_path") else {}
+        vals = set(per.values())
+        if not per or "unchecked" in vals or not vals <= {"ok", "missing"}:
+            return "unsure"  # a provider that cannot be asked is never "gone"
+        if vals == {"missing"}:
+            # an article is gone on EVERY provider (as weekly.py decides): lost unless a twin is live
+            return "unsure" if _twin_live(row, stat_nzb) else "gone"
         if recheck is None:
             return "unsure"
-        return "readable" if recheck(db, row, failed_offset(state, db, row)) else "gone"
+        out = recheck(db, row, failed_offset(state, db, row))
+        if out is True or out == "right":
+            return "readable"
+        if out is False or out == "wrong":
+            return "gone"
+        return "unsure"
     except Exception as e:  # noqa: BLE001
         log.error("%s: confirming the lost copy failed: %s", row.get("id"), type(e).__name__)
         return "unsure"
