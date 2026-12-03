@@ -100,3 +100,37 @@ def test_policy_scopes_rule_one_to_the_candidate_and_throttles_group_changes():
     assert 'Only the candidate counts' in pol
     assert '5. Throttle' in pol and 'different release group' in pol
     assert 'AV1' in pol and 'REPACK' in pol
+
+
+def test_a_rule_one_fact_is_all_the_line_says():
+    base = {'quality': 'Bluray-2160p', 'size_gb': 40, 'codec': 'x265', 'hdr': True, 'existing_quality': 'WEBDL-1080p',
+            'existing_size_gb': 5, 'existing_codec': 'x264', 'existing_hdr': None}
+    assert 'source tier better' in ld.upgrade_comparison(dict(base, seeders=50))
+    few = ld.upgrade_comparison(dict(base, seeders=3))
+    assert 'rule 1 applies, so the answer is reject' in few and '3 seeders, fewer than the 10 required' in few
+    for gain in ('source tier', 'resolution', 'HEVC', 'HDR gained', 'size'):
+        assert gain not in few
+    dv = ld.upgrade_comparison(dict(base, seeders=50, candidate_dv_web=True))
+    assert 'rule 1 applies' in dv and 'WEB Dolby Vision' in dv and 'seeders' not in dv and 'source tier' not in dv
+    both = ld.upgrade_comparison(dict(base, seeders='4', candidate_dv_web='true'))
+    assert '4 seeders' in both and 'WEB Dolby Vision' in both
+    # the facts about the existing file are not needed for it
+    assert ld.upgrade_comparison({'seeders': 2}).startswith('Comparison (computed from the facts')
+    prompt = ld.build_prompt('upgrade_gate', dict(base, seeders=3))
+    assert 'rule 1 applies, so the answer is reject' in prompt
+    assert prompt.index('Context:') < prompt.index('rule 1 applies') < prompt.index('Respond ONLY')
+
+
+def test_the_stop_names_the_facts_the_hard_rules_veto_on():
+    for ctx in ({'seeders': 9}, {'seeders': 9.5}, {'seeders': '0'}, {'seeders': 0}, {'candidate_dv_web': True},
+                {'candidate_dv_web': 'yes'}, {'seeders': 400, 'candidate_dv_web': 1}):
+        assert ld.upgrade_stop(ctx), ctx
+        assert ld.apply_hard_rules('upgrade_gate', 'allow', ctx)[0] == 'reject', ctx
+    for ctx in ({}, {'seeders': 10}, {'seeders': None}, {'seeders': 500, 'candidate_dv_web': False},
+                {'candidate_dv_web': 'false'}):
+        assert ld.upgrade_stop(ctx) == [], ctx
+        assert ld.apply_hard_rules('upgrade_gate', 'allow', ctx)[0] == 'allow', ctx
+    # a value that is not a number says nothing here (the hard rules still fail closed on it)
+    for ctx in (None, 'x', {'seeders': 'many'}, {'seeders': True}):
+        assert ld.upgrade_stop(ctx) == [], ctx
+    assert len(ld.upgrade_stop({'seeders': 1, 'candidate_dv_web': True})) == 2

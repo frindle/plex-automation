@@ -120,6 +120,8 @@ services:
       LLM_QUEUE_KINDS: "${LLM_QUEUE_KINDS:-}"
       LLM_QUEUE_WAIT_S: "${LLM_QUEUE_WAIT_S:-}"
       LLM_QUEUE_BACKOFF_MIN: "${LLM_QUEUE_BACKOFF_MIN:-}"
+      # Queue lanes a job may run on (empty = unraid, the lane that serves the approved models; any = no pin).
+      LLM_QUEUE_LANES: "${LLM_QUEUE_LANES:-}"
       # Per kind, the models whose queue answer may be kept (empty = the back-tested default, none = kind off).
       LLM_QUEUE_APPROVED_IMPORT_IDENTITY: "${LLM_QUEUE_APPROVED_IMPORT_IDENTITY:-}"
       LLM_QUEUE_APPROVED_UPGRADE_GATE: "${LLM_QUEUE_APPROVED_UPGRADE_GATE:-}"

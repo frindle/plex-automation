@@ -350,11 +350,36 @@ def sdr_surround_exception_possible(facts):
     return new is not None and new >= SURROUND_CHANNELS and (old is None or old < SURROUND_CHANNELS)
 
 
+def upgrade_stop(context):
+    """The policy's rule 1 facts that reject the candidate whatever else is true: fewer than MIN_SEEDERS seeders, or
+    WEB Dolby Vision (candidate_dv_web). The same two facts apply_hard_rules() vetoes on. [] when neither is known
+    to apply: an unknown or unusable seeders value says nothing here."""
+    if not isinstance(context, dict):
+        return []
+    out = []
+    try:
+        seeders = _num(context.get('seeders'))
+    except (TypeError, ValueError):
+        seeders = None
+    if seeders is not None and seeders < MIN_SEEDERS:
+        out.append('the candidate has %g seeders, fewer than the %d required' % (seeders, MIN_SEEDERS))
+    if _flag(context.get('candidate_dv_web')):
+        out.append('the candidate is a WEB Dolby Vision release (Dolby Vision Profile 5)')
+    return out
+
+
 def upgrade_comparison(context):
     """Plain-words comparison of the candidate against the file it replaces, computed in code so the model
-    does not have to parse quality strings or divide sizes. Empty when nothing is known about the existing file."""
+    does not have to parse quality strings or divide sizes. Empty when nothing is known about the existing file.
+    When a rule 1 fact applies (upgrade_stop) the line says only that: the policy stops at the first rule that
+    applies, and a line that went on to list what the candidate gains read as a reason to allow it (back-test of
+    2026-11-30: both models answered allow on every such row)."""
     if not isinstance(context, dict):
         return ''
+    stop = upgrade_stop(context)
+    if stop:
+        return ('Comparison (computed from the facts, candidate vs existing file; trust it over your own reading): '
+                'rule 1 applies, so the answer is reject: ' + '; '.join(stop) + '.')
     parts = []
     r_new, r_old = _res(context.get('quality')), _res(context.get('existing_quality'))
     if r_new and r_old:

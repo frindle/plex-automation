@@ -43,6 +43,19 @@ def test_answered_and_layers_including_cache():
     assert s['median_latency_ms'] == 100
 
 
+def test_agreement_is_also_counted_per_answering_layer():
+    rows = [row(layer='queue'), row(layer='queue'), row(layer='queue', agree=False), row(layer='unraid'),
+            row(layer='cache', agree=None), unans({'pass': 'timeout', 'latency_ms': None})]
+    s = stats(rows)
+    assert s['agree_by_layer'] == {'queue': {'agree': 2, 'disagree': 1, 'agree_pct': 66.7},
+                                   'unraid': {'agree': 1, 'disagree': 0, 'agree_pct': 100.0},
+                                   'cache': {'agree': 0, 'disagree': 0, 'agree_pct': None}}
+    assert (s['agree'], s['disagree']) == (3, 1)
+    assert sum(v['agree'] + v['disagree'] for v in s['agree_by_layer'].values()) == s['agree'] + s['disagree']
+    assert stats([])['agree_by_layer'] == {}
+    assert SECRET not in json.dumps(la.llm_stats(rows, now=NOW))
+
+
 @pytest.mark.parametrize('kw,cause', [
     ({'unraid': {'pass': 'timeout', 'latency_ms': 240000}}, 'cold_load_timeout'),
     ({'unraid': {'pass': 'timeout', 'latency_ms': 30000 - 1}}, 'warm_timeout'),
