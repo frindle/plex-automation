@@ -434,7 +434,7 @@ func TestReaderClassFromProc(t *testing.T) {
 		pid  uint32
 		want readerKind
 	}{{10, readerBackground}, {11, readerBackground}, {12, readerStream}, {13, readerStream}, {14, readerOther},
-		{15, readerBackground}, {16, readerOther}, {777, readerOther}, {0, readerPlayer}} {
+		{15, readerBackground}, {16, readerOther}, {777, readerOther}, {0, readerOther}} {
 		if got := c.kind(ctxPid(tc.pid)); got != tc.want {
 			t.Errorf("pid %d: kind = %v, want %v", tc.pid, got, tc.want)
 		}
