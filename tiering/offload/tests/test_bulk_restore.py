@@ -631,7 +631,6 @@ def test_precheck_stops_a_row_before_a_slot_is_taken(tmp_path):
 
 def test_give_back_removes_one_background_entry(tmp_path):
     from tiering.offload.bgreads import ReadCounter
-    lib = Lib(tmp_path, n=1)
     c = ReadCounter(tmp_path / "state.db", 5)
     c.note()
     assert c.take() and c.used() == 2
