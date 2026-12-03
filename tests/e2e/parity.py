@@ -49,9 +49,13 @@ arr-orphans also runs on an episode as `<name>-episode`, with the episode try ro
   Safety, for the owner's real server and files: a scenario that changes watched state is a SKIP on a title that is
   already watched or in progress (its history cannot be put back exactly) and, for an episode, on a show or
   library that deletes episodes after playing. Every title it runs on has its watched state snapshotted first and
-  restored and read back after (a FAIL when it cannot be put back exactly), only when the change is this run's
-  (the sandbox player still held the title, or its lastViewedAt is inside the run's time; else an INFO and it is
-  left as it is); a read-only scenario only reports a change. Nothing scans, rescans, moves a link back or removes
+  restored and read back after (a FAIL when it cannot be put back exactly). An undo that changes what the account
+  holder sees (watched state, progress, the stream chosen) is sent only on proof that the harness made that very
+  change: the state is the one the harness noted in its record right after its own call, or is where its own
+  player is, or the server's history gives the completed view to a harness device. The time of a change is never
+  proof. Without proof, or when a source of it cannot be read, nothing is sent, the record stays, and the line is
+  a FAIL that starts "needs owner" (a non-zero exit); a read-only scenario only reports a change. Nothing scans,
+  rescans, moves a link back or removes
   a written subtitle while tierfs is not healthy (a SKIP, or left for the next run). A kill (SIGTERM, SIGHUP) runs
   every cleanup step; each change with an undo is also recorded in E2E_PENDING_UNDO_FILE before it is made (only
   under the run lock plex_e2e holds: one run at a time), its record is cleared only once the undo is read back,
@@ -901,6 +905,11 @@ def _begin(scn, plex, t, offset_ms=None):
 
 
 def _stop(plex):
+    """Stop the sandbox player. A stop makes the player send its last position, which Plex writes into the title's
+    watched state: for each title this run holds a watched record for, the state its own play made is noted in
+    that record first (_note_play), so the undo can show the change is the harness's."""
+    for rk in list(_OWN):
+        _note_play(plex, rk)
     H._stop_and_wait(plex)
 
 
@@ -941,7 +950,7 @@ def _run_pair(scn, fn, worse=None, need_player=True, kind="movie", optional=(), 
     H.say("INFO", scn, f"try row state at the start: {off.row['state']}")
     for t, end in ((off, t0 + cap * split), (ctl, t0 + cap - 90)):
         res[t.label] = _guarded(plex, scn, t, lambda t=t, end=end: fn(plex, t, dict(cfg, scn=scn, shared=shared, end=end)),
-                                need_player, strict=touches, until=end)
+                                need_player, strict=touches)
         if res[t.label] is None:  # the function said SKIP itself (or the state could not be read)
             return
     _report(scn, res["offload"], res["control"], worse, optional)
@@ -974,7 +983,7 @@ def _run_single(scn, fn, kind="movie", need_player=False, cap=None, optional=(),
     H.say("INFO", scn, f"try row state at the start: {row['state']}")
     t = Title("offload", row["rating_key"], row)
     out = _guarded(plex, scn, t, lambda: fn(plex, t, dict(cfg, scn=scn, shared={}, end=t0 + cap - 60)), need_player,
-                   strict=touches, until=t0 + cap)
+                   strict=touches)
     if out is None:
         return
     _say_all(scn, out, optional)
@@ -1248,12 +1257,20 @@ def _scan_folder(plex, sec, folder, timeout):
 #      if it cannot.
 #   4. plex_e2e holds an exclusive lock for the whole run and the file is written only under it (_journal_save): a
 #      run without the lock writes no record (so it makes no change that needs one), replays none and drops none.
+#   5. An undo that changes what the account holder sees (watched state, progress, the stream chosen) is sent only
+#      on proof that the harness made the very change it finds: a state or a choice the harness wrote into the
+#      record as its own (_note_own, _note_play, a selection record's `set`), or a completed view the server's
+#      history gives to a harness device (_own_views). When a change happened is never proof, in a run or in a
+#      replay, and a source that cannot be read (the item, the sessions, the history, the device list) is no proof
+#      either. Without proof nothing is sent, the record stays, and the line says FAIL "needs owner" with the
+#      reason and what to do (the run ends non-zero; `discard-undo` drops a record the owner has dealt with).
 
 AUTODEL = ("autoDeletionItemPolicyWatchedLibrary", "autoDeletionItemPolicyUnwatchedLibrary")
-UNDO_MARGIN_S = 900  # added to a run's cap for the end of its watched-state window (stop, undo, read back)
 WINDOW_SLACK_S = 120  # clock difference allowed between this container and the Plex server
-FORGOTTEN_PLAY_S = 6 * 3600  # how long a play left by a killed run may go on when the title's length is not known
+OWN_PLAY_S = 60  # how far a play of the harness's own may move a title's state past the harness's note of it
+NEEDS_OWNER = "needs owner: "  # starts the reason of an undo that was not sent for want of proof
 ARR_FOLLOW_S = 300  # how long the arr gets to list the original path again after the link is back
+ARR_SETTLE_S = 10  # the second look at the arr's path while an all-items refresh of its own runs
 PLEX_FOLLOW_S = 180  # how long Plex gets to list the original name again after its scan
 SRT_GONE_S = 90  # how long Plex gets to drop the stream of a removed subtitle after its scan
 SRT_TMP = ".e2e-{}.srt.tmp"  # the written subtitle's first name, hidden, beside the place it goes to
@@ -1295,10 +1312,7 @@ class _Cleanup:
             raise self.held
 
 
-def _in_window(last, window):
-    """Is a lastViewedAt `last` inside a run's window (since, until), give or take WINDOW_SLACK_S? Not set is not."""
-    since, until = window
-    return bool(last) and since - WINDOW_SLACK_S <= last <= until + WINDOW_SLACK_S
+_OWN = {}  # rating key -> key of the watched record of the scenario that changes that title's state right now
 
 
 def journal_read():
@@ -1366,6 +1380,14 @@ def journal_clear(key):
         return False
 
 
+def _journal_get(key):
+    """The record `key` as it is on disk; None when there is none or the file cannot be read."""
+    try:
+        return next((e for e in journal_read() if key and e.get("key") == key), None)
+    except ValueError:
+        return None
+
+
 def _on(v):
     return v is not None and str(v).strip().lower() not in ("", "0", "false", "none")
 
@@ -1412,17 +1434,34 @@ def _touch_blocker(plex, titles, kind):
     return ""
 
 
-def _put_selection(plex, pid, rk, which, sid):
-    """Put a part's audio or subtitle selection (`which` "audio" | "subtitle"; "0" is none) back, check the
-    status and read it back. (ok, why). Nothing is sent when it already reads back as `sid`: each PUT stores the
-    choice as the account's own lasting preference for the part, so none is made that is not needed."""
+def _chosen(plex, rk, idx):
+    """The id of the selected audio (idx 1) or subtitle (idx 2) stream of `rk`, "0" for none; None when the item
+    cannot be read (which is not "none selected")."""
+    streams = H._streams(plex, rk)
+    return H._selected(streams[idx]) if streams[0] else None
+
+
+def _put_selection(plex, pid, rk, which, sid, ours=()):
+    """Put a part's audio or subtitle selection (`which` "audio" | "subtitle"; "0" is none) back to `sid`, check
+    the status and read it back. (ok, why). Nothing is sent when it already reads back as `sid`: each PUT stores
+    the choice as the account's own lasting preference for the part, so none is made that is not needed. And it is
+    sent only over a choice the harness made: `ours` are the stream ids it chose (written to the record, as `set`,
+    before it chose them). Any other selection is someone's own choice since: it is left, and the record stays
+    ("needs owner"). An item that cannot be read is left too."""
     if not pid:
         return False, "no part id"
     field, idx = ("audioStreamID", 1) if which == "audio" else ("subtitleStreamID", 2)
-    if H._selected(H._streams(plex, rk)[idx]) == str(sid):
+    now = _chosen(plex, rk, idx)
+    if now is None:
+        return False, "the title's streams cannot be read: nothing was sent"
+    if now == str(sid):
         return True, ""
+    if now not in {str(x) for x in ours or ()}:
+        return False, (f"{NEEDS_OWNER}the {which} stream selected now is not the one this harness chose, so it is "
+                       "someone's own choice: nothing was sent. Pick the stream wanted in Plex, then drop the record "
+                       "with discard-undo")
     st = plex.call("PUT", f"/library/parts/{pid}", {field: sid, "allParts": 1})[0]
-    back = _poll(lambda: H._selected(H._streams(plex, rk)[idx]) == str(sid), 20)
+    back = _poll(lambda: _chosen(plex, rk, idx) == str(sid), 20)
     if 200 <= st < 300 and back:
         return True, ""
     return False, (f"HTTP {st}" if not 200 <= st < 300 else "") + ("" if back else "; the selection read back differs")
@@ -1430,7 +1469,8 @@ def _put_selection(plex, pid, rk, which, sid):
 
 def replay_pending():
     """Replay the undos an earlier, killed run left, before anything else. True when none is left. Each record goes
-    only after its undo was read back (_replay_one). Nothing is replayed without the run lock: the records may be
+    only after its undo was read back (_replay_one); one that is not shown to be the harness's to undo stays, with
+    a FAIL line that says "needs owner". Nothing is replayed without the run lock: the records may be
     those of a run that is still live. A kill ends the replay after the record in hand, and the rest stay for the
     next run: each undo may wait minutes, and a watchdog that sent SIGTERM sends SIGKILL next."""
     try:
@@ -1452,11 +1492,9 @@ def replay_pending():
                                      "replayed and stay for the next run"))
             break
         ok, why = cl.run(lambda e=e: _replay_one(plex, e), lambda x: (False, type(x).__name__)) or (False, "interrupted")
-        if ok is not False and not cl.run(lambda e=e: journal_clear(e["key"])):
+        if ok and not cl.run(lambda e=e: journal_clear(e["key"])):
             ok, why = False, "it was put back, but its record could not be cleared"
-        if ok is None:
-            cl.run(lambda e=e, why=why: H.say("INFO", "pending-undo", f"{e.get('type')} dropped, nothing sent: {why}"))
-        elif ok:
+        if ok:
             cl.run(lambda e=e: H.say("INFO", "pending-undo", f"replayed {e.get('type')}"))
         else:
             ok_all = False
@@ -1597,7 +1635,14 @@ def _write_srt(rec, text, key):
         if not journal_update(key, direct=True):
             raise OSError("the pending-undo record could not be written") from None
         rec["direct"] = True
-        os.close(os.open(srt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+        try:
+            os.close(os.open(srt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+        except OSError:
+            # no empty file of ours took the name (something stands there, or none could be made): the record must
+            # not say one did, or the undo would take an empty file that is there for the harness's own
+            rec["direct"] = False
+            journal_update(key, direct=False)
+            raise
         os.rename(tmp, srt)
         return
     os.unlink(tmp)
@@ -1625,19 +1670,39 @@ def _remove_srt(e):
     return True, ""
 
 
-def _new_ext_subs(plex, rk, known):
-    """The external subtitle streams Plex lists for `rk` that are not among the ids `known`; None when the item
-    cannot be read (which is not "none listed")."""
-    pid, subs = _ext_subs(plex, rk)
+def _could_be_ours(stream, path):
+    """Can an external subtitle stream Plex lists be the file written at `path`? By the file the stream names,
+    when it names one; else by the language and codec the path gives (<name>.<language>.<codec>), where a stream
+    that names neither can be."""
+    name = os.path.basename(path).lower()
+    if stream.get("file"):
+        return os.path.basename(str(stream["file"])).lower() == name
+    parts = name.rsplit(".", 2)
+    codec, lang = (parts[-1] if len(parts) > 1 else ""), (parts[-2] if len(parts) > 2 else "")
+    c, tag = str(stream.get("codec") or "").lower(), str(stream.get("languageTag") or "").lower()
+    return (not c or not codec or c == codec) and (not tag or not lang or tag.split("-")[0] == lang.split("-")[0])
+
+
+def _srt_stream_gone(plex, e):
+    """Has Plex dropped the stream of the subtitle a record's run wrote? A subtitle someone else added since (a
+    subtitle manager, the owner) is not waited for:
+      - a record that names the stream its run saw (`sid`): that id is no longer listed;
+      - a record whose run never saw it: no stream is listed that was not there before the file was written
+        (`known`) and that can be the written file's (_could_be_ours).
+    False when the item cannot be read (which is not "gone")."""
+    pid, subs = _ext_subs(plex, e["rk"])
     if not pid:
-        return None
-    return [x for x in subs if str(x.get("id")) not in known]
+        return False
+    if e.get("sid"):
+        return str(e["sid"]) not in {str(x.get("id")) for x in subs}
+    known = {str(k) for k in e.get("known") or ()}
+    return not [x for x in subs if str(x.get("id")) not in known and _could_be_ours(x, e.get("path") or "")]
 
 
 def _undo_srt(plex, e):
     """Undo a subtitle record, for the scenario's own cleanup and for the replay: remove the file this harness
-    wrote, have Plex scan its folder, and wait until Plex lists no external subtitle stream but those it listed
-    before the file was written. (ok, why); ok only when all of it is shown. The file goes only with a scan that
+    wrote, have Plex scan its folder, and wait until Plex no longer lists that file's stream (_srt_stream_gone).
+    (ok, why); ok only when all of it is shown. The file goes only with a scan that
     tells Plex, so nothing is done while tierfs is not healthy (a file gone with no scan leaves Plex listing a
     stream it cannot read). A scan that did not take leaves the record, and the next run scans again."""
     if not H.tierfs_healthy():
@@ -1652,28 +1717,24 @@ def _undo_srt(plex, e):
     known = e.get("known")
     if known is None or not e.get("rk"):  # a record of an older run: it names no streams to compare with
         return True, ""
-    if not _poll(lambda: _new_ext_subs(plex, e["rk"], set(known)) == [], SRT_GONE_S):
-        return False, "the subtitle file is gone, but Plex still lists its stream (or cannot be read)"
+    if not _poll(lambda: _srt_stream_gone(plex, e), SRT_GONE_S):
+        return False, ("the subtitle file is gone, but Plex still lists a stream that can be its own (or the item "
+                       "cannot be read); if the stream left is another subtitle, drop the record with discard-undo")
     return True, ""
 
 
 def _replay_one(plex, e):
     """Put back what the record `e` undoes, with the routine the scenario's own cleanup uses. (True, "") done and
-    read back; (False, why) not shown done, the record stays; (None, why) nothing to do that is this harness's, the
-    record goes."""
+    read back; (False, why) not shown done, or not shown to be this harness's to undo ("needs owner"): the record
+    stays."""
     kind = e.get("type")
     if kind == "watched":
-        # a play the killed run left behind may have gone on to the title's end: that long after the run's
-        # window a change can still be the harness's own
-        ts = float(e.get("ts") or 0)
-        dur = H._int((_meta(plex, e["rk"]) or {}).get("duration")) / 1000 or FORGOTTEN_PLAY_S
-        return _restore_state(plex, e["rk"], e["snap"], (ts, float(e.get("until") or ts + 6 * 3600)),
-                              grace=dur + UNDO_MARGIN_S)
+        return _restore_state(plex, e["rk"], e["snap"], e["key"])
     if kind == "selection":
         bad = []
         for which in ("audio", "subtitle"):
             if e.get(which) is not None:
-                ok, why = _put_selection(plex, e.get("pid"), e["rk"], which, e[which])
+                ok, why = _put_selection(plex, e.get("pid"), e["rk"], which, e[which], e.get("set") or ())
                 if not ok:
                     bad.append(f"{which}: {why}")
         return (not bad), "; ".join(bad)
@@ -1700,8 +1761,48 @@ def _state(plex, rk):
     return H._int(md.get("viewCount")), H._int(md.get("viewOffset"))
 
 
+def _note_own(plex, rk, want, key=None):
+    """Right after a call of the harness's own that changed the title's watched state: write the state that call
+    made into the title's watched record (`own`), the proof its undo needs. `want(state)` says whether a state read
+    is what the call makes; one that never shows (20 s) is not noted, so whatever else moved the state is never
+    taken for the harness's. False when nothing was noted, and for a title with no record."""
+    key = key or _OWN.get(str(rk))
+    if not key:
+        return False
+    st = _poll(lambda: (lambda s: s if s is not None and want(s) else None)(_read_state(plex, rk)), 20, gap=1)
+    return bool(st) and journal_update(key, own=dict(st, play=False))
+
+
 def _mark(plex, path, rk):
-    return plex.call("GET", path, {"key": rk, "identifier": H.PROVIDER})[0]
+    """/:/scrobble or /:/unscrobble on the title, as the harness. The HTTP status. The state the call made is noted
+    in the title's watched record (_note_own): a view count one above the last the harness knows as its own and no
+    offset for a scrobble, nothing set for an unscrobble."""
+    rec = _journal_get(_OWN.get(str(rk)))
+    st = plex.call("GET", path, {"key": rk, "identifier": H.PROVIDER})[0]
+    if rec and 200 <= st < 300:
+        base = H._int((rec.get("own") or rec.get("snap") or {}).get("count"))
+        _note_own(plex, rk, (lambda s: s["count"] == base + 1 and not s["offset"]) if path.endswith("/scrobble")
+                  else (lambda s: not (s["count"] or s["offset"] or s["last"])), rec["key"])
+    return st
+
+
+def _unmark_own(plex, rk):
+    """/:/unscrobble on a title this run marked watched itself, sent only while the title's state is still the one
+    the harness noted as its own (the record's `own`): anything else is someone's change since, and an unscrobble
+    would wipe it. The HTTP status, or None when nothing was sent."""
+    rec = _journal_get(_OWN.get(str(rk)))
+    if not rec or not _is_own(rec.get("own"), _read_state(plex, rk)):
+        return None
+    return _mark(plex, "/:/unscrobble", rk)
+
+
+def _progress(plex, rk, ms):
+    """Set the title's resume point to `ms` (/:/progress), as the harness, and note the state that made in the
+    title's watched record. The HTTP status."""
+    st = plex.call("GET", "/:/progress", {"key": rk, "identifier": H.PROVIDER, "time": ms, "state": "stopped"})[0]
+    if 200 <= st < 300:
+        _note_own(plex, rk, lambda s: s["offset"] > 0 and abs(s["offset"] - int(ms)) <= 1000)
+    return st
 
 
 def _listed(plex, rk, path):
@@ -1727,18 +1828,73 @@ def _player_holds(plex, rk):
     return state in ("playing", "paused", "buffering") and key == str(rk)
 
 
-def _end_own_play(plex, rk):
+def _others_play(plex, rk):
+    """Does a player that is not the sandbox player play the title `rk` now? True, False, or None when the
+    server's session list cannot be read (which is not "no")."""
+    st, doc = plex.call("GET", "/status/sessions")
+    mc = (doc or {}).get("MediaContainer") if st == 200 else None
+    if not isinstance(mc, dict):
+        return None
+    return any(isinstance(m, dict) and str(m.get("ratingKey")) == str(rk)
+               and (m.get("Player") or {}).get("machineIdentifier") != H.PLAYER for m in mc.get("Metadata") or [])
+
+
+def _player_at(plex, rk):
+    """Where the sandbox player is in the title `rk` (ms): by the server's session of it, else by the player's own
+    timeline. None when the player does not hold the title or gives no position."""
+    s = H.my_session(plex)
+    if s and s["rk"] == str(rk):
+        return s["vo"]
+    body = _timeline_body(plex)
+    state, key = timeline_item(body)
+    return parse_timeline(body)[1] if state in ("playing", "paused", "buffering") and key == str(rk) else None
+
+
+def _note_play(plex, rk, key=None):
+    """Before the sandbox player is stopped on a title: write the state its play made into the title's watched
+    record (`own`, marked `play` and with the time of the note, `at`: the stop's last position may move the state
+    a little further, _is_own). Noted only when the state is shown to be the play's: the sandbox player holds the
+    title, no other player plays it, the view count is the last one the harness knows as its own, and the offset
+    is where the player is (give or take OWN_PLAY_S). The note, or None when none was made (no record, not shown,
+    or a source could not be read)."""
+    key = key or _OWN.get(str(rk))
+    rec = _journal_get(key)
+    if not rec or not _player_holds(plex, rk) or _others_play(plex, rk) is not False:
+        return None
+    base = H._int((rec.get("own") or rec.get("snap") or {}).get("count"))
+
+    def shown():  # Plex writes a play's position into the state a moment after the player reports it
+        now, at = _read_state(plex, rk), _player_at(plex, rk)
+        if now is None or at is None or now["count"] != base or abs(now["offset"] - at) > OWN_PLAY_S * 1000:
+            return None
+        return now
+    now = _poll(shown, 15, gap=1)
+    if not now or _others_play(plex, rk) is not False:
+        return None
+    own = dict(now, play=True, at=time.time())
+    return own if journal_update(key, own=own) else None
+
+
+def _end_own_play(plex, rk, key):
     """Before a title's watched state is put back, the sandbox player must not be playing it: a play that goes on (a
     killed run leaves one, and so does a stop that did not take) keeps moving the state, so an undo under it does
-    not hold and its lastViewedAt runs away from the run's window. (played, why): `played` when the player held
-    the title, which makes the change this harness's own whatever the clock says; `why` is set when the play cannot
-    be shown ended, and nothing is undone then."""
+    not hold. "" when no play of it is left, else why nothing may be put back.
+    The stop itself changes the title: the player sends its last position and Plex writes it into the state. So
+    the player is stopped only when the state is shown to be its own play's (_note_play: it is where the player is,
+    and nobody else plays the title). A player that holds the title while the state is somewhere else (the account
+    holder watched it since, on another device) is left as it is: stopping it would write the player's position
+    over their state."""
     if not _player_holds(plex, rk):
-        return False, ""
+        return ""
+    if _note_play(plex, rk, key) is None:
+        return (NEEDS_OWNER + "the sandbox player holds the title, but the title's watched state is not shown to be "
+                "that play's (another player plays it, the state is not where the sandbox player is, or it cannot be "
+                "read): the player was not stopped and nothing was put back. Stop the sandbox player by hand, and "
+                "mark the title unplayed in Plex if its state is not wanted")
     H._stop_and_wait(plex)
     if _player_holds(plex, rk):
-        return True, "the sandbox player still plays the title (the stop did not take): nothing is put back under a play"
-    return True, ""
+        return "the sandbox player still plays the title (the stop did not take): nothing is put back under a play"
+    return ""
 
 
 def _own_client(cid):
@@ -1747,49 +1903,95 @@ def _own_client(cid):
     return bool(cid) and (cid == H.PLAYER or cid.startswith("e2e-"))
 
 
-def _other_view_since(plex, rk, since):
-    """Does the server's history list a completed view of `rk` since `since` that came from a device that is not
-    this harness's? Each history entry names its device, and the device list gives that device's client
-    identifier. False when there is none, and when either list cannot be read or names no device: this only ever
-    takes a change away from the harness, never gives it one."""
+def _own_views(plex, rk, since, more):
+    """Does the server's history give every completed view of `rk` since `since` to this harness, and are there
+    at least `more` of them (the view count's rise over the snapshot)? (ok, why). The history lists finished views
+    only, each with its account and its device; the device list gives a device's client identifier. Yes only when
+      - both lists can be read (a list that cannot be read proves nothing);
+      - at least one view since `since` came from a harness device (_own_client), and those views name one account;
+      - no view of that account since `since` came from any other device, from a device the list does not name or
+        that has no client identifier, or names no device at all;
+      - the harness's views are at least `more`.
+    Views of other accounts (a shared or managed user of the same server) do not touch this account's state and
+    are not looked at."""
     st, doc = plex.call("GET", "/status/sessions/history/all", {"metadataItemID": rk, "sort": "viewedAt:desc"})
-    views = ((doc or {}).get("MediaContainer") or {}).get("Metadata") if st == 200 else None
-    seen = {str(m.get("deviceID")) for m in views or [] if isinstance(m, dict) and m.get("deviceID") is not None
-            and str(m.get("ratingKey")) == str(rk) and H._int(m.get("viewedAt")) >= since}
-    if not seen:
-        return False
+    mc = (doc or {}).get("MediaContainer") if st == 200 else None
+    if not isinstance(mc, dict):
+        return False, "the server's history cannot be read"
     st, doc = plex.call("GET", "/devices")
-    devs = ((doc or {}).get("MediaContainer") or {}).get("Device") if st == 200 else None
-    return any(isinstance(d, dict) and str(d.get("id")) in seen and d.get("clientIdentifier")
-               and not _own_client(d.get("clientIdentifier")) for d in devs or [])
+    dc = (doc or {}).get("MediaContainer") if st == 200 else None
+    if not isinstance(dc, dict):
+        return False, "the server's device list cannot be read"
+    cids = {str(d.get("id")): d.get("clientIdentifier") for d in dc.get("Device") or [] if isinstance(d, dict)}
+    views = [m for m in mc.get("Metadata") or [] if isinstance(m, dict) and str(m.get("ratingKey")) == str(rk)
+             and H._int(m.get("viewedAt")) >= since]
+
+    def ours(m):
+        return m.get("deviceID") is not None and _own_client(cids.get(str(m.get("deviceID"))))
+    accounts = {str(m.get("accountID")) for m in views if ours(m) and m.get("accountID") is not None}
+    mine = [m for m in views if ours(m)]
+    if not mine:
+        return False, "the server's history lists no completed view of the title from a harness device"
+    if len(accounts) != 1 or any(m.get("accountID") is None for m in mine):
+        return False, "the harness's views in the server's history do not name one account"
+    if any(not ours(m) and (m.get("accountID") is None or str(m.get("accountID")) in accounts) for m in views):
+        return False, "the server's history lists a completed view of the title that is not from a harness device"
+    if len(mine) < more:
+        return False, "the view count rose by more than the harness's own views in the server's history"
+    return True, ""
 
 
-def _own_change(plex, rk, now, window, grace, played):
-    """Is a watched state `now` that differs from the snapshot this harness's own change?
-      - yes when the sandbox player held the title until this undo stopped it (`played`), whatever the clock says;
-      - yes when its lastViewedAt lies inside the run's `window` (since, until);
-      - yes when it lies in the `grace` seconds after the window (the longest a play that a killed run left behind
-        can have gone on by itself), unless the server's history shows a completed view since the run began from
-        a device that is not the harness's: there time alone does not say whose it is, so the device does.
-    Otherwise it is the account holder's."""
-    if played or _in_window(now["last"], window):
+def _is_own(own, now):
+    """Is the state `now` one the harness noted as its own (`own`, from _note_own or _note_play)? The very state
+    noted; or, for a note made just before a stop of the harness's own play, that state as the stop's last
+    position leaves it: the same view count, an offset no more than OWN_PLAY_S further on, and a lastViewedAt that
+    is the noted one moved on by no more than OWN_PLAY_S, or (a play that was paused for long gets its time from
+    the stop) the time of the note itself, give or take the clock difference to the server."""
+    if not isinstance(own, dict) or not own or not now:
+        return False
+    if not state_diff(own, now):
         return True
-    return bool(grace) and _in_window(now["last"], (window[0], window[1] + grace)) and \
-        not _other_view_since(plex, rk, window[0] - WINDOW_SLACK_S)
+    if not own.get("play") or now["count"] != H._int(own.get("count")):
+        return False
+    if not 0 <= now["offset"] - H._int(own.get("offset")) <= OWN_PLAY_S * 1000:
+        return False
+    if 0 <= now["last"] - H._int(own.get("last")) <= OWN_PLAY_S:
+        return True
+    at = own.get("at")
+    return isinstance(at, (int, float)) and -WINDOW_SLACK_S <= now["last"] - at <= OWN_PLAY_S + WINDOW_SLACK_S
 
 
-def _restore_state(plex, rk, snap, window, grace=0):
+def _own_change(plex, rk, snap, now, rec):
+    """Is a watched state `now` that differs from the snapshot shown to be this harness's own change? (ok, why).
+      - yes when it is the state the harness noted in the record `rec` right after its own call, or the state of
+        its own play around the stop (_is_own);
+      - yes when it is a finished view (the count rose, no offset) and the server's history gives every view of
+        the title since the record was written to a harness device (_own_views): a play the kill left running
+        went on to the title's end.
+    Nothing else is proof: not the time of the change, and not a state that only could be the harness's."""
+    if not isinstance(rec, dict):
+        return False, "the undo record cannot be read"
+    if _is_own(rec.get("own"), now):
+        return True, ""
+    if now["count"] > snap["count"] and not now["offset"]:
+        if not rec.get("ts"):
+            return False, "the undo record does not say when it was written"
+        return _own_views(plex, rk, float(rec["ts"]) - WINDOW_SLACK_S, now["count"] - snap["count"])
+    return False, "the state is not one this harness noted as its own change"
+
+
+def _restore_state(plex, rk, snap, key=None):
     """Put the item's watched state back to `snap` (from _read_state) and read it back. (ok, why): every call's
     HTTP status is checked, and the item must then equal the snapshot in viewCount, viewOffset and lastViewedAt
     (Plex has no call that sets lastViewedAt: a title watched before may differ there, and that is a FAIL).
     A play of the title on the sandbox player is ended first (_end_own_play); while one goes on nothing is put back
-    and the caller keeps the undo. Only a change this harness made is undone (_own_change, with the run's `window`
-    and, in a replay, the `grace` after it). Any other difference is the account holder's own: nothing is sent and
-    (None, why) comes back, for the caller to say INFO and drop the undo. Run again on a state already put back,
-    it sends nothing."""
+    and the caller keeps the undo. A state that differs is put back only on proof that the change is this
+    harness's (_own_change, from the pending-undo record `key`), the same in a run and in a replay. Without it
+    nothing is sent and the reason starts with NEEDS_OWNER: the caller keeps the record and says FAIL. Run again on
+    a state already put back, it sends nothing."""
     if not snap:
         return False, "no snapshot was taken"
-    played, why = _end_own_play(plex, rk)
+    why = _end_own_play(plex, rk, key)
     if why:
         return False, why
     now = _read_state(plex, rk)
@@ -1801,8 +2003,11 @@ def _restore_state(plex, rk, snap, window, grace=0):
         # Plex cannot set lastViewedAt and each scrobble lands in the plex.tv-synced history: a title that was
         # watched or in progress is never scrobbled to be put back (the scenarios refuse such titles first)
         return False, "the title was watched or in progress when found: it is not scrobbled to put that back"
-    if not _own_change(plex, rk, now, window, grace, played):
-        return None, "its lastViewedAt is not inside this run's time, so it is not this run's change: left as it is"
+    ok, why = _own_change(plex, rk, snap, now, _journal_get(key))
+    if not ok:
+        return False, (f"{NEEDS_OWNER}the title's watched state differs from what was found and the change is not "
+                       f"shown to be this harness's ({why}): nothing was sent. Mark the title unplayed in Plex if the "
+                       f"change is not wanted, then drop the record with discard-undo {key or ''}".rstrip())
     bad = []
 
     def sent(st):
@@ -1819,13 +2024,11 @@ def _restore_state(plex, rk, snap, window, grace=0):
     return True, ""
 
 
-def _restore_report(scn, plex, label, rk, snap, window):
-    """Restore the state and say so; a state that could not be put back exactly is a FAIL. A difference that is
-    not this run's (see _restore_state) is an INFO and is left as it is. True when the undo is done with."""
-    ok, why = _restore_state(plex, rk, snap, window)
-    if ok is None:
-        H.say("INFO", scn, f"the {label} title's watched state differs from what was found, but {why}")
-        return True
+def _restore_report(scn, plex, label, rk, snap, key):
+    """Restore the state and say so; a state that could not be put back exactly is a FAIL, and so is a difference
+    that is not shown to be this run's (see _restore_state): it is left as it is, with its record `key`, for the
+    owner. True when the undo is done with."""
+    ok, why = _restore_state(plex, rk, snap, key)
     if ok:
         H.say("INFO", scn, f"the {label} title's watched state is as found")
     else:
@@ -1842,16 +2045,16 @@ def _report_change(scn, plex, label, rk, snap):
               "it is left as it is")
 
 
-def _guarded(plex, scn, t, fn, need_stop, strict=True, until=None):
+def _guarded(plex, scn, t, fn, need_stop, strict=True):
     """`fn()` on the title `t` with its watched state snapshotted before and restored (and read back) after,
     whatever `fn` did (a play leaves a viewOffset and a Continue Watching entry). None, with a FAIL or SKIP line,
     when the state cannot be read first, or (`strict`, a scenario that changes watched state) when the title is
     already watched or in progress or the undo cannot be recorded. The undo is on disk while `fn` runs, so a run
-    that is killed leaves it for the next one, with the run's window (now to `until`, the end of `fn`'s time, plus
-    UNDO_MARGIN_S; the replay adds the title's length, for a play the kill left running): only the harness's own
-    change is undone (_restore_state). The record goes only when the state was read back. Without `strict` (a
-    read-only scenario) nothing is put back: a change is reported. Each cleanup step has its own try."""
-    t0 = time.time()
+    that is killed leaves it for the next one. While `fn` runs the title is in _OWN, so each change the harness
+    makes to its state is noted in the record (_mark, _progress, _stop): only a change shown to be the harness's
+    own is undone (_restore_state), here and in the replay. The record goes only when the state was read back.
+    Without `strict` (a read-only scenario) nothing is put back: a change is reported. Each cleanup step has its
+    own try."""
     snap = _read_state(plex, t.rk)
     if snap is None:
         H.say("FAIL", scn, f"the {t.label} title's watched state cannot be read: nothing was run on it")
@@ -1861,11 +2064,11 @@ def _guarded(plex, scn, t, fn, need_stop, strict=True, until=None):
         if snap["count"] or snap["offset"] or snap["last"]:
             H.say("SKIP", scn, f"the {t.label} title is already watched or in progress: it is never touched")
             return None
-        key = journal_add({"type": "watched", "rk": t.rk, "snap": snap,
-                           "until": max(until or t0, t0) + UNDO_MARGIN_S})
+        key = journal_add({"type": "watched", "rk": t.rk, "snap": snap})
         if key is None:
             H.say("SKIP", scn, "the pending-undo record cannot be written: nothing was run")
             return None
+        _OWN[str(t.rk)] = key
     try:
         return fn()
     finally:
@@ -1873,11 +2076,12 @@ def _guarded(plex, scn, t, fn, need_stop, strict=True, until=None):
         if need_stop:
             cl.run(lambda: _stop(plex), lambda e: H.say("INFO", scn, f"the stop of the play failed ({type(e).__name__})"))
         if strict:
-            ok = cl.run(lambda: _restore_report(scn, plex, t.label, t.rk, snap, (t0, time.time())),
+            ok = cl.run(lambda: _restore_report(scn, plex, t.label, t.rk, snap, key),
                         lambda e: H.say("FAIL", scn, f"the {t.label} title's watched state was NOT put back "
                                         f"({type(e).__name__})"))
             if ok:
                 cl.run(lambda: journal_clear(key))
+            _OWN.pop(str(t.rk), None)
         else:
             cl.run(lambda: _report_change(scn, plex, t.label, t.rk, snap))
         cl.done()
@@ -1885,8 +2089,6 @@ def _guarded(plex, scn, t, fn, need_stop, strict=True, until=None):
 
 def _watched(plex, t, cfg):
     scn, out, rk = cfg["scn"], {}, t.rk
-    _mark(plex, "/:/unscrobble", rk)
-    time.sleep(2)
     try:
         if not _begin(scn, plex, t):
             return {"play": Outcome(False, note="no session")}
@@ -1905,9 +2107,10 @@ def _watched(plex, t, cfg):
         out["mark watched"] = Outcome(c >= 1 and o == 0, f"count {c}, offset {o}")
         gone = _poll(lambda: not _listed(plex, rk, "/library/onDeck") and not _listed(plex, rk, "/hubs/continueWatching"), 30)
         out["watched leaves deck"] = Outcome(bool(gone), note="not on deck or in continue watching")
-        _mark(plex, "/:/unscrobble", rk)
-        c = _poll(lambda: _state(plex, rk)[0] == 0, 20)
-        out["mark unwatched"] = Outcome(bool(c), note="view count back to 0")
+        sent = _unmark_own(plex, rk)
+        c = sent is not None and _poll(lambda: _state(plex, rk)[0] == 0, 20)
+        out["mark unwatched"] = Outcome(bool(c), note="view count back to 0" if sent is not None else
+                                        "not sent: the title's state is not the one this run's own scrobble made")
     finally:  # _guarded puts the state found at the start back, and reads it back
         _stop(plex)
     return out
@@ -1930,7 +2133,7 @@ def _audio(plex, t, cfg):
     a0 = H._selected(audio)
     other = next(str(x.get("id")) for x in audio if str(x.get("id")) != a0)
     out = {}
-    key = journal_add({"type": "selection", "rk": rk, "pid": pid, "audio": a0}) if pid else None
+    key = journal_add({"type": "selection", "rk": rk, "pid": pid, "audio": a0, "set": [other]}) if pid else None
     if key is None:
         H.say("SKIP", scn, "the selection cannot be put back after a kill (no part id, or the pending-undo record "
               "cannot be written): nothing was changed")
@@ -1965,7 +2168,7 @@ def _audio(plex, t, cfg):
         cl = _Cleanup()
         cl.run(lambda: _stop(plex))
         # a0 "0" is none selected: put back as well
-        ok, why = cl.run(lambda: _put_selection(plex, pid, rk, "audio", a0),
+        ok, why = cl.run(lambda: _put_selection(plex, pid, rk, "audio", a0, [other]),
                          lambda e: (False, type(e).__name__)) or (False, "interrupted")
         out["cleanup"] = Outcome(ok, "audio selection back" if ok else why, "status checked, read back")
         if not ok:
@@ -1999,7 +2202,7 @@ def _subtitle_existing(plex, t, cfg, pid, sub, s0):
     """An external subtitle already beside the title: select it, fetch it, play with it. Writes no file."""
     scn, rk, sid = cfg["scn"], t.rk, str(sub.get("id"))
     out = {"external subtitle listed": Outcome(True, "already there", f"codec {sub.get('codec') or '?'}")}
-    key = journal_add({"type": "selection", "rk": rk, "pid": pid, "subtitle": s0})
+    key = journal_add({"type": "selection", "rk": rk, "pid": pid, "subtitle": s0, "set": [sid]})
     if key is None:
         H.say("SKIP", scn, "the pending-undo record cannot be written: the selection was not changed")
         return None
@@ -2015,7 +2218,7 @@ def _subtitle_existing(plex, t, cfg, pid, sub, s0):
         cl = _Cleanup()
         cl.run(lambda: _stop(plex))
         # status checked, read back ("0" is none)
-        ok, why = cl.run(lambda: _put_selection(plex, pid, rk, "subtitle", s0),
+        ok, why = cl.run(lambda: _put_selection(plex, pid, rk, "subtitle", s0, [sid]),
                          lambda e: (False, type(e).__name__)) or (False, "interrupted")
         out["cleanup"] = Outcome(ok, "selection back" if ok else why, "the selection found is back")
         if ok:
@@ -2057,7 +2260,7 @@ def _subtitle(plex, t, cfg):
         journal_clear(ksrt)
         H.say("SKIP", scn, "the pending-undo record cannot be written: nothing was written")
         return None
-    out = {}
+    out, chose = {}, []
     try:
         _write_srt(rec, make_srt(dur or 7_200_000), ksrt)
         _plex_refresh(plex, sec, os.path.dirname(srt), rk)
@@ -2065,7 +2268,17 @@ def _subtitle(plex, t, cfg):
         out["external subtitle listed"] = Outcome(bool(new), "added", "new external stream listed after the refresh")
         if not new:
             return out
+        if len(new) > 1:  # another subtitle came at the same time: which stream is the written file's is not known
+            out["external subtitle listed"] = Outcome(False, f"{len(new)} new streams", "one new stream is expected")
+            return out
         sid = str(new[0].get("id"))
+        # the stream is named in both records before it is chosen: the undo of the file waits for this stream to
+        # go (and for no other), and the undo of the selection is sent only over this choice
+        if not journal_update(ksrt, sid=sid) or not journal_update(ksel, set=[sid]):
+            out["part PUT"] = Outcome(False, note="the pending-undo record could not be written: nothing was chosen")
+            return out
+        rec["sid"] = sid
+        chose.append(sid)
         st = plex.call("PUT", f"/library/parts/{pid}", {"subtitleStreamID": sid, "allParts": 1})[0]
         out["part PUT"] = Outcome(st == 200, f"HTTP {st}")
         sel = _poll(lambda: H._selected(H._streams(plex, rk)[2]) == sid, 20)
@@ -2076,7 +2289,7 @@ def _subtitle(plex, t, cfg):
     finally:
         cl = _Cleanup()
         cl.run(lambda: _stop(plex))
-        ok, why = cl.run(lambda: _put_selection(plex, pid, rk, "subtitle", s0),
+        ok, why = cl.run(lambda: _put_selection(plex, pid, rk, "subtitle", s0, chose),
                          lambda e: (False, type(e).__name__)) or (False, "interrupted")
         if ok:
             cl.run(lambda: journal_clear(ksel))
@@ -2242,8 +2455,7 @@ def _resume(plex, t, cfg):
     target = int(dur * sh["frac"])
     out = {}
     try:
-        _mark(plex, "/:/unscrobble", rk)
-        st = plex.call("GET", "/:/progress", {"key": rk, "identifier": H.PROVIDER, "time": target, "state": "stopped"})[0]
+        st = _progress(plex, rk, target)
         stored = _poll(lambda: abs(_state(plex, rk)[1] - target) <= 1000, 20)
         vo = _state(plex, rk)[1]
         out["progress stored"] = Outcome(bool(stored), f"HTTP {st}", f"resume point {vo // 1000}s")
@@ -2394,10 +2606,8 @@ def _ondeck(plex, t, cfg):
         return {"view offset": Outcome(False, note="no duration in Plex")}
     out = {}
     try:
-        _mark(plex, "/:/unscrobble", rk)
-        time.sleep(2)
         at = int(dur * 0.3)
-        plex.call("GET", "/:/progress", {"key": rk, "identifier": H.PROVIDER, "time": at, "state": "stopped"})
+        _progress(plex, rk, at)
         vo = (_poll(lambda: (lambda s: s if s[1] > 0 else None)(_state(plex, rk)), 20) or _state(plex, rk))[1]
         ok, _ = within_tolerance(at, vo, 0, cfg["tol_ms"])
         out["view offset"] = Outcome(ok, f"{vo // 1000}s", f"set {at // 1000}s")
@@ -2835,19 +3045,24 @@ class _ArrItem:
     def command(self, which, file_ids=(), timeout=240):
         return H._arr_command(self.c, arr_commands(self.kind, self.ids, self.series_id, file_ids)[which], timeout)
 
-    def busy(self):
-        """Is a command that reads this item's folder (a rescan, a refresh, a rename), for this item or for all of
-        them, queued or running in the arr? An error is let through."""
+    def busy(self, sweeps=False):
+        """Is a command that reads this item's folder (a rescan, a refresh, a rename) still to come in the arr? One
+        that names this item counts while it is queued or running. One that names no item (the arr's own scheduled
+        refresh of all of them, which can run for longer than any wait here) counts only while it is queued: once
+        it runs it is not waited for. `sweeps=True` asks instead whether such an all-items command runs now, for a
+        caller that then looks at the item once more (_arr_follows). An error is let through."""
         one, many = ("seriesId", "seriesIds") if self.kind == "episode" else ("movieId", "movieIds")
         mine = self.series_id if self.kind == "episode" else (self.ids[0] if self.ids else None)
         for c in self.c.get("/api/v3/command") or []:
-            if not isinstance(c, dict) or str(c.get("status") or "").lower() not in ("queued", "started"):
-                continue
-            if c.get("name") not in ARR_FOLDER_COMMANDS:
+            status = str(c.get("status") or "").lower() if isinstance(c, dict) else ""
+            if status not in ("queued", "started") or c.get("name") not in ARR_FOLDER_COMMANDS:
                 continue
             body = c.get("body") or {}
             ids = [body[one]] if body.get(one) else list(body.get(many) or [])
-            if not ids or mine in ids:
+            if sweeps:
+                if not ids and status == "started":
+                    return True
+            elif mine in ids or (not ids and status == "queued"):
                 return True
         return False
 
@@ -3218,8 +3433,10 @@ def _move_link(src, dst):
     """Give the link at `src` the name `dst`, never replacing anything at `dst` (a rename would: something made
     there after the last look would be lost). A second name for the symlink itself is made first, which fails when
     `dst` exists (on a file system without hard links to a symlink, a new symlink with the same target), then
-    `src` goes. The two calls are not one step: SIGTERM, SIGHUP and SIGINT are held back around them and delivered
-    right after, so only a SIGKILL can leave both names, and _undo_replace then removes the second (_drop_twins)."""
+    `src` goes. The two calls are not one step: SIGTERM, SIGHUP and SIGINT are held back around them, in the
+    calling thread, and delivered right after. That narrows the gap and does not close it: a SIGKILL, or a signal
+    taken by another thread that is still alive (a range read that outlived its join), can leave both names.
+    _undo_replace then removes the second (_drop_twins), in the run's own cleanup and in the replay."""
     block = getattr(signal, "pthread_sigmask", None)
     old = block(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT}) if block else None
     try:
@@ -3257,13 +3474,22 @@ def _drop_twins(link, recorded):
 def _arr_follows(item, path0):
     """Have the arr list the file at `path0` and wait until it does, with no rescan or rename of the item still
     queued or running (one queued before the link went back can run after a first look and list the moved name
-    again). The arr is read here, AFTER the link is back: what it listed before proves nothing. A rescan is sent
-    whenever it lists another path. (ok, why)."""
+    again). The arr's own refresh of all its items is waited for only while it is queued; while one runs, the path
+    is looked at a second time ARR_SETTLE_S later (what it read of this folder before the link went back would
+    show by then). The arr is read here, AFTER the link is back: what it listed before proves nothing, and an arr
+    that cannot be read is sent nothing. A rescan is sent whenever it lists another path. (ok, why)."""
     end, sent, st = time.time() + ARR_FOLLOW_S, 0, "not sent"
+
+    def listed():
+        busy = item.busy()
+        return busy, (not busy and item.file(strict=True)[1] == path0)
     try:
         while True:
-            busy = item.busy()
-            if not busy and item.file(strict=True)[1] == path0:
+            busy, ok = listed()
+            if ok and item.busy(sweeps=True):
+                time.sleep(ARR_SETTLE_S)
+                busy, ok = listed()
+            if ok:
                 return True, ""
             if time.time() >= end:
                 if busy:
@@ -3444,10 +3670,7 @@ def sc_parity_replace_during_play(kind="movie"):
         H.say("SKIP", scn, "the arr's record of the test row's file or its item's identity cannot be read, so the "
               f"{mode} could not be undone after a kill: it is not started")
         return
-    t0 = time.time()
-    until = (t0 + 2 * cfg["replace_budget_s"] + (cfg["upgrade_wait_s"] if mode == "upgrade" else 0) + 300
-             + UNDO_MARGIN_S)  # the play, the replace, the settle and the undo's own wait
-    kw = journal_add({"type": "watched", "rk": rk, "snap": snap, "until": until})
+    kw = journal_add({"type": "watched", "rk": rk, "snap": snap})
     kl = None
     if link:  # on disk BEFORE the first change: a kill after it leaves the next run what it needs to undo it
         kl = journal_add({"type": "link", "id": row["id"], "link": link, "dst": dst, "path0": path0, "arr": arrsnap,
@@ -3459,6 +3682,7 @@ def sc_parity_replace_during_play(kind="movie"):
         H.say("SKIP", scn, "the pending-undo record cannot be written: nothing was changed")
         return
     failed = False
+    _OWN[str(rk)] = kw  # the play's state is noted in the record as the harness's own (_stop)
     try:
         _replace_play(scn, plex, row, item, cfg, kind, md, mode, pend, link, dst, fid, path0, target)
     finally:
@@ -3474,9 +3698,10 @@ def sc_parity_replace_during_play(kind="movie"):
                 cl.run(lambda: journal_clear(kl))
             cl.run(lambda: H.say("INFO" if ok else "FAIL", scn,
                                  f"{mode} undone: {'the original name is back' if ok else why}"))
-        if cl.run(lambda: _restore_report(scn, plex, "test row", rk, snap, (t0, time.time())),
+        if cl.run(lambda: _restore_report(scn, plex, "test row", rk, snap, kw),
                   lambda e: H.say("FAIL", scn, f"the test row's watched state was NOT put back ({type(e).__name__})")):
             cl.run(lambda: journal_clear(kw))
+        _OWN.pop(str(rk), None)
         if failed:
             cl.run(lambda: H.emit(f"RESTORE FAILED row {row['id']}"))
         cl.done()

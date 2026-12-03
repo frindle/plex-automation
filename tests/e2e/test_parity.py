@@ -555,27 +555,75 @@ class Pure(unittest.TestCase):
         self.assertTrue(plex_e2e.client_id("x").startswith("e2e-x-"))
 
 
+ZERO = {"count": 0, "offset": 0, "last": 0}
+
+
 class FakePlex:
-    """A Plex that keeps one item's watched state. `fail` is the path whose call answers 500. A play or a scrobble
-    sets lastViewedAt to the time now (whole seconds), as Plex does, or to `clock` when one is given; no call
-    sets it otherwise, and an unscrobble clears it. `playing` is the rating key the sandbox player holds: while it
-    holds one, each read finds the state moved on (a later lastViewedAt, a larger viewOffset), whatever was sent in
-    between. A stop sent to the player ends that, unless `stops` is False. `session` False is a server that no
-    longer lists the player's session (it drops one that is paused for long) while the player still holds the
-    title. `views` and `devices` are the server's play history and its device list."""
+    """A Plex server as the harness's token sees it: the watched state of one title (rating key RK) for one account
+    (ACCOUNT), the history of finished views, the device list and the sandbox player. It does what the server does:
+      - /:/scrobble adds one to the view count, clears the offset, sets lastViewedAt and adds a view to the history
+        (from the device the call came from, `api_device`); /:/unscrobble clears the state and leaves the history;
+        /:/progress sets the offset and lastViewedAt and adds no view;
+      - the history lists finished views only, the newest first, and only those of the title and of the account
+        that were asked for (metadataItemID, accountID). A play that was not finished is not in it;
+      - while the sandbox player plays the title (play()), each read of the title finds the offset moved on to
+        where the player is; a play adds a view only when it runs to the title's end (play_ends());
+      - a stop sent to the player makes it send its last position, which the server writes into the title's state
+        (the offset where the player is, lastViewedAt now), also for a play that was paused. `stops` False is a
+        stop that does not take;
+      - `session` False is a server that no longer lists the player's session (it drops one that is paused for
+        long) while the player still holds the title; `others` are the sessions of other players.
+    `fail` is the path, or the paths, whose call answers 500. `calls` are the calls that can change something,
+    `reads` the reads of the session list, the history and the device list. A time is time.time() in whole seconds,
+    or `clock` when one is given."""
+
+    RK, ACCOUNT, SHARED = "7", 1, 2
+    API, SANDBOX, TV, PHONE = 11, 12, 13, 14  # device ids: the harness's calls, its player, the owner's, a shared user's
+    READS = ("/status/sessions", "/status/sessions/history/all", "/devices")
 
     def __init__(self, count=0, offset=0, last=0, fail=None, clock=None):
         self.st = {"count": count, "offset": offset, "last": last}
-        self.fail, self._clock, self.calls = fail, clock, []
-        self.playing, self.stops, self.session, self.views, self.devices = None, True, True, [], []
+        self.fail = {fail} if isinstance(fail, str) else set(fail or ())
+        self._clock, self.calls, self.reads = clock, [], []
+        self.playing, self.paused, self.at, self.stops, self.session = None, False, 0, True, True
+        self.views, self.others, self.api_device = [], [], self.API
+        self.devices = [{"id": self.API, "clientIdentifier": "e2e-harness"},
+                        {"id": self.SANDBOX, "clientIdentifier": p.H.PLAYER},
+                        {"id": self.TV, "clientIdentifier": "the-owners-television"},
+                        {"id": self.PHONE, "clientIdentifier": "a-shared-users-phone"}]
 
     @property
     def clock(self):
         return int(time.time()) if self._clock is None else self._clock
 
+    # -- what happens on the server without a call of the harness
+    def play(self, rk=None, at=None, paused=False):
+        """The sandbox player holds the title `rk`, at `at` ms (where the title's state is, when not given)."""
+        self.playing, self.paused = str(rk or self.RK), paused
+        self.at = self.st["offset"] if at is None else at
+
+    def view(self, device, account=None, rk=None, ago=0):
+        """A finished view in the history."""
+        self.views.append({"ratingKey": str(rk or self.RK), "viewedAt": self.clock - ago, "deviceID": device,
+                           "accountID": self.ACCOUNT if account is None else account})
+
+    def watch(self, device=None, account=None):
+        """Someone watches the title to its end on a device of their own (the owner on the television, when not
+        given). Another account's view does not change the state this account reads."""
+        self.view(self.TV if device is None else device, account)
+        if account in (None, self.ACCOUNT):
+            self.st.update(count=self.st["count"] + 1, offset=0, last=self.clock)
+
+    def play_ends(self):
+        """The sandbox player's play runs to the title's end: a finished view, from the player's device."""
+        self.playing = None
+        self.st.update(count=self.st["count"] + 1, offset=0, last=self.clock)
+        self.view(self.SANDBOX)
+
     def md(self):
-        if self.playing:
-            self.st.update(offset=self.st["offset"] + 10_000, last=self.clock)
+        if self.playing == self.RK and not self.paused:
+            self.at += 10_000
+            self.st.update(offset=self.at, last=self.clock)
         d = {"duration": 7_200_000}
         if self.st["count"]:
             d["viewCount"] = self.st["count"]
@@ -585,36 +633,53 @@ class FakePlex:
             d["lastViewedAt"] = self.st["last"]
         return d
 
+    def _sessions(self):
+        mine = [{"ratingKey": self.playing, "viewOffset": self.at,
+                 "Player": {"machineIdentifier": p.H.PLAYER, "state": "paused" if self.paused else "playing"}}]
+        return (mine if self.playing and self.session else []) + list(self.others)
+
     def call(self, method, path, params=None, **kw):
-        self.calls.append(path)
-        if path == self.fail:
+        (self.reads if path in self.READS else self.calls).append(path)
+        if path in self.fail:
             return 500, None
-        if path == "/:/unscrobble":
+        params = params or {}
+        mine = str(params.get("key") or self.RK) == self.RK
+        if path == "/:/unscrobble" and mine:
             self.st.update(count=0, offset=0, last=0)
         elif path == "/:/scrobble":
-            self.st.update(count=self.st["count"] + 1, offset=0, last=self.clock)
-        elif path in ("/:/progress", "/:/timeline"):
+            if mine:
+                self.st.update(count=self.st["count"] + 1, offset=0, last=self.clock)
+            self.view(self.api_device, rk=params.get("key"))
+        elif path in ("/:/progress", "/:/timeline") and mine:
             self.st.update(offset=int(params["time"]), last=self.clock)
-        elif path == "/player/playback/stop" and self.stops:
+        elif path == "/player/playback/stop" and self.playing and self.stops:
+            if self.playing == self.RK:
+                self.st.update(offset=self.at, last=self.clock)
             self.playing = None
+        elif path == "/status/sessions":
+            return 200, {"MediaContainer": {"Metadata": self._sessions()}}
         elif path == "/status/sessions/history/all":
-            return 200, {"MediaContainer": {"Metadata": list(self.views)}}
+            views = [v for v in self.views
+                     if str(params.get("metadataItemID", v["ratingKey"])) == v["ratingKey"]
+                     and str(params.get("accountID", v.get("accountID"))) == str(v.get("accountID"))]
+            return 200, {"MediaContainer": {"Metadata": sorted(views, key=lambda v: -v["viewedAt"])}}
         elif path == "/devices":
             return 200, {"MediaContainer": {"Device": list(self.devices)}}
         return 200, None
 
     def mc(self, path, params=None):
-        if path == "/status/sessions" and self.playing and self.session:
-            return {"Metadata": [{"ratingKey": self.playing, "viewOffset": self.st["offset"],
-                                  "Player": {"machineIdentifier": p.H.PLAYER, "state": "playing"}}]}
-        return {}
+        if path != "/status/sessions":
+            return {}
+        st, doc = self.call("GET", path, params)
+        return ((doc or {}).get("MediaContainer") or {}) if st == 200 else {}
 
     def raw(self, path, params=None, extra=None, **kw):
         if path != "/player/timeline/poll":
             return 404, b""
         tl = {"type": "video", "state": "stopped"}
         if self.playing:
-            tl.update(state="paused", ratingKey=self.playing, key=f"/library/metadata/{self.playing}")
+            tl.update(state="paused" if self.paused else "playing", ratingKey=self.playing,
+                      key=f"/library/metadata/{self.playing}", time=self.at)
         return 200, json.dumps({"MediaContainer": {"Timeline": [tl]}}).encode()
 
     def next_cmd(self):
@@ -656,11 +721,12 @@ class FakeRadarr:
     the arr does not answer (`down`) or a route is unknown. It knows a file only by the exact path it recorded. A
     RescanMovie drops the record of a file that is no longer at its path and imports the first video in the
     movie's folder as a NEW file record, with an unknown quality and no release group, as Radarr does. While
-    `hold` is set a command is taken and left queued, as a busy arr does: it runs at run_queued()."""
+    `hold` is set a command is taken and left queued, as a busy arr does: it runs at run_queued(). `running` are
+    the commands it lists as started (its own scheduled refresh of every movie runs for a long time)."""
 
     def __init__(self, err, folder, path, record):
         self.err, self.folder, self.down, self.cmds, self.next_id = err, folder, False, [], 41
-        self.hold, self.queue = False, []
+        self.hold, self.queue, self.running = False, [], []
         self.movie = {"id": 5, "tmdbId": 101, "imdbId": "tt0000101", "monitored": True, "path": folder}
         self.file = dict(record, id=40, path=path, size=1000)
 
@@ -680,7 +746,8 @@ class FakeRadarr:
         if self.file and path == f"/api/v3/moviefile/{self.file['id']}":
             return dict(self.file)
         if path == "/api/v3/command":
-            return [dict(c, status="queued") for c in self.queue]
+            return ([dict(c, status="queued") for c in self.queue]
+                    + [dict(c, status="started") for c in self.running])
         if path.startswith("/api/v3/command/"):
             cid = int(path.rsplit("/", 1)[1])
             return {"id": cid, "status": "queued" if any(c["id"] == cid for c in self.queue) else "completed"}
@@ -730,6 +797,8 @@ class Live(unittest.TestCase):
         import plex_e2e
         self.m = plex_e2e
         p.register(self.m, {})
+        p._OWN.clear()
+        self.addCleanup(p._OWN.clear)
         self.said = []
         self.tfs = [True]  # whether tierfs answers healthy
         jd = tempfile.mkdtemp()
@@ -760,139 +829,315 @@ class Live(unittest.TestCase):
         pt.start()
         self.addCleanup(pt.stop)
 
+    # -- the watched state: an undo is sent only on proof that the change is the harness's own
+    def _record(self, ago=0, **fields):
+        """The watched record of a run that found the title unwatched and began `ago` seconds ago. Its key."""
+        k = p.journal_add(dict({"type": "watched", "rk": "7", "snap": dict(ZERO)}, **fields))
+        self.assertTrue(k)
+        if ago:
+            self.assertTrue(p.journal_update(k, ts=time.time() - ago))
+        return k
+
+    def _run_holds(self, plex, ago=0):
+        """A run holds the title: its watched record is written and names the title as the run's. The key."""
+        self.patch_meta(plex)
+        k = self._record(ago)
+        p._OWN["7"] = k
+        return k
+
     @staticmethod
-    def window(before=60, after=60):
-        now = time.time()
-        return now - before, now + after
-
-    # -- _restore_state
-    def test_restore_state_puts_back_an_unwatched_snapshot(self):
-        plex = FakePlex(count=1, offset=900_000, last=int(time.time()) - 5)
-        self.patch_meta(plex)
-        snap = {"count": 0, "offset": 0, "last": 0}
-        self.assertEqual(p._restore_state(plex, "7", snap, self.window()), (True, ""))
-        self.assertEqual(plex.st, snap)
-
-    def test_restore_state_leaves_a_change_from_outside_the_runs_window(self):
-        # watched by the account holder an hour before this run (or with no lastViewedAt at all): not this run's
-        for last in (int(time.time()) - 3600, 0):
-            plex = FakePlex(count=1, offset=0, last=last)
-            self.patch_meta(plex)
-            ok, why = p._restore_state(plex, "7", {"count": 0, "offset": 0, "last": 0}, self.window())
-            self.assertIsNone(ok)
-            self.assertIn("not this run's change", why)
-            self.assertEqual((plex.calls, plex.st["count"]), ([], 1), "nothing was sent to Plex")
-
-    def test_restore_state_never_scrobbles_a_watched_snapshot(self):
-        for snap in ({"count": 0, "offset": 3_000_000, "last": 100}, {"count": 3, "offset": 0, "last": 100}):
-            plex = FakePlex(count=0, offset=0, last=0)
-            self.patch_meta(plex)
-            ok, why = p._restore_state(plex, "7", snap, self.window())
-            self.assertFalse(ok)
-            self.assertIn("not scrobbled", why)
-            self.assertEqual(plex.calls, [], "nothing was sent to Plex")
-            mock.patch.stopall()
-            self.setUp()
-
-    def test_restore_state_keeps_a_view_count_of_n(self):
-        plex = FakePlex(count=5, offset=0, last=100)
-        snap = {"count": 5, "offset": 0, "last": 100}
-        self.patch_meta(plex)
-        self.assertEqual(p._restore_state(plex, "7", snap, self.window()), (True, ""))
-        self.assertEqual(plex.calls, [])  # nothing to change: nothing was touched
-
-    def test_restore_state_fails_on_a_non_2xx(self):
-        plex = FakePlex(count=1, offset=0, last=int(time.time()), fail="/:/unscrobble")
-        self.patch_meta(plex)
-        ok, why = p._restore_state(plex, "7", {"count": 0, "offset": 0, "last": 0}, self.window())
-        self.assertFalse(ok)
-        self.assertIn("500", why)
-
-    # -- a play of the harness's own that runs on (a SIGKILL stops no player; a stop may not take)
-    def _watched_record(self, began_ago, window_s):
-        """The record of a run that began `began_ago` seconds ago, with a window of `window_s`."""
-        k = p.journal_add({"type": "watched", "rk": "7", "snap": {"count": 0, "offset": 0, "last": 0}})
-        t0 = time.time() - began_ago
-        self.assertTrue(p.journal_update(k, ts=t0, until=t0 + window_s))
+    def _killed():
+        """SIGKILL: the run is gone and its records stay."""
+        p._OWN.clear()
 
     def _replay_watched(self, plex):
         self.patch_meta(plex)
         with mock.patch.object(self.m, "Plex", lambda: plex):
             return p.replay_pending()
 
-    def test_replay_undoes_a_play_that_ran_on_past_the_killed_runs_window(self):
-        # SIGKILL: nothing stopped the sandbox player. It played the title to its end and Plex marked it watched,
-        # long after the 30-minute window of a run that began 2 h ago
-        self._watched_record(began_ago=7200, window_s=1800)
-        plex = FakePlex(count=1, offset=0, last=int(time.time()) - 600)
+    def _left_for_the_owner(self, plex, k, why, label=None):
+        """The replay sends nothing, changes nothing, keeps the record and says FAIL "needs owner"."""
+        before, sent = dict(plex.st), list(plex.calls)
+        self.said.clear()
+        self.assertFalse(self._replay_watched(plex), label)
+        self.assertEqual((plex.calls, plex.st, [e["key"] for e in p.journal_read()]), (sent, before, [k]), label)
+        self.assertEqual(self.kinds()[-1], "FAIL", label)
+        self.assertIn("watched NOT replayed: needs owner", self.said[-1][2], label)
+        self.assertIn(why, self.said[-1][2], label)
+        self.assertTrue(p.journal_clear(k))
+
+    def test_restore_state_puts_back_the_state_the_harness_noted_as_its_own(self):
+        for change in (lambda plex: p._mark(plex, "/:/scrobble", "7"), lambda plex: p._progress(plex, "7", 900_000)):
+            plex = FakePlex()
+            k = self._run_holds(plex)
+            self.assertEqual(change(plex), 200)
+            self.assertEqual(p._journal_get(k)["own"], dict(plex.st, play=False))  # noted right after the call
+            self.assertEqual(p._restore_state(plex, "7", ZERO, k), (True, ""))
+            self.assertEqual((plex.st, plex.calls[-1]), (ZERO, "/:/unscrobble"))
+            self.assertTrue(p.journal_clear(k))
+
+    def test_restore_state_sends_nothing_over_a_change_it_has_no_proof_for(self):
+        # whenever the change was made: inside the run's time span too
+        now = int(time.time())
+        for st in ({"count": 1, "last": now}, {"count": 1, "last": now - 3600}, {"count": 1},
+                   {"offset": 900_000, "last": now}, {"count": 2, "offset": 900_000, "last": now}):
+            for with_record in (True, False):
+                plex = FakePlex(**st)
+                self.patch_meta(plex)
+                k = self._record() if with_record else None
+                before = dict(plex.st)
+                ok, why = p._restore_state(plex, "7", ZERO, k)
+                self.assertFalse(ok, st)
+                self.assertTrue(why.startswith(p.NEEDS_OWNER), why)
+                self.assertEqual((plex.calls, plex.st), ([], before), "nothing was sent to Plex")
+                p.journal_clear(k)
+
+    def test_restore_state_never_scrobbles_a_watched_snapshot(self):
+        for snap in ({"count": 0, "offset": 3_000_000, "last": 100}, {"count": 3, "offset": 0, "last": 100}):
+            plex = FakePlex(count=0, offset=0, last=0)
+            self.patch_meta(plex)
+            ok, why = p._restore_state(plex, "7", snap, self._record())
+            self.assertFalse(ok)
+            self.assertIn("not scrobbled", why)
+            self.assertEqual(plex.calls, [], "nothing was sent to Plex")
+
+    def test_restore_state_keeps_a_view_count_of_n(self):
+        plex = FakePlex(count=5, offset=0, last=100)
+        snap = {"count": 5, "offset": 0, "last": 100}
+        self.patch_meta(plex)
+        self.assertEqual(p._restore_state(plex, "7", snap), (True, ""))
+        self.assertEqual(plex.calls, [])  # nothing to change: nothing was touched
+
+    def test_restore_state_fails_on_a_non_2xx(self):
+        plex = FakePlex()
+        k = self._run_holds(plex)
+        p._mark(plex, "/:/scrobble", "7")
+        plex.fail.add("/:/unscrobble")
+        ok, why = p._restore_state(plex, "7", ZERO, k)
+        self.assertFalse(ok)
+        self.assertIn("500", why)
+
+    def test_replay_never_wipes_a_resume_point_that_is_not_shown_to_be_the_harnesss(self):
+        # the killed run's record is 2 h old (a 30-minute run), or 2 days. The account holder started the title
+        # since, on a device of their own, and stopped 20 minutes in: a play that was not finished is in no history
+        for ago, last_ago in ((7200, 600), (2 * 86400, 2 * 86400 - 1800 - 5400), (60, 5)):
+            k = self._record(ago, until=time.time() - ago + 1800)
+            plex = FakePlex(count=0, offset=1_200_000, last=int(time.time()) - last_ago)
+            self._left_for_the_owner(plex, k, "not one this harness noted", ago)
+            self.assertEqual(plex.calls, [])
+            self.assertIn(f"discard-undo {k}", self.said[-1][2])  # the line names the record to drop
+
+    def test_replay_undoes_the_change_a_killed_run_noted_as_its_own(self):
+        for change in (lambda plex: p._mark(plex, "/:/scrobble", "7"), lambda plex: p._progress(plex, "7", 1_200_000)):
+            plex = FakePlex()
+            self._run_holds(plex)
+            change(plex)
+            self._killed()
+            p.time.sleep(2 * 86400)  # whenever the next run comes
+            self.assertTrue(self._replay_watched(plex))
+            self.assertEqual((plex.calls[-1], plex.st, p.journal_read()), ("/:/unscrobble", ZERO, []))
+
+    def test_a_change_made_after_the_harnesss_own_is_not_undone(self):
+        # the run set a resume point and was killed; the account holder then watched on from there, or to the end
+        for after in (lambda plex: plex.st.update(offset=3_000_000, last=plex.clock), lambda plex: plex.watch()):
+            plex = FakePlex()
+            k = self._run_holds(plex)
+            p._progress(plex, "7", 1_200_000)
+            self._killed()
+            p.time.sleep(3600)
+            after(plex)
+            self._left_for_the_owner(plex, k, "")
+
+    def test_the_state_of_the_harnesss_own_play_is_noted_before_the_stop_and_undone(self):
+        plex = FakePlex()
+        k = self._run_holds(plex)
+        plex.play(at=60_000)
+        plex.md()
+        p._stop(plex)  # notes the play's state, then stops the player, whose last position Plex writes
+        own = p._journal_get(k)["own"]
+        self.assertEqual((own["play"], own["count"], plex.playing), (True, 0, None))
+        self.assertGreater(plex.st["offset"], 60_000)
+        self._killed()  # after the stop, before the state was put back
         self.assertTrue(self._replay_watched(plex))
-        self.assertIn("/:/unscrobble", plex.calls)
-        self.assertEqual((plex.st, p.journal_read()), ({"count": 0, "offset": 0, "last": 0}, []))
+        self.assertEqual((plex.calls, plex.st, p.journal_read()),
+                         (["/player/playback/stop", "/:/unscrobble"], ZERO, []))
 
-    def test_replay_past_the_window_leaves_a_view_the_history_gives_to_another_device(self):
-        # the same times, and the server's history says who watched since the run began
-        for client, viewed_ago, undone in (("a-players-own-id", 600, False), ("a-players-own-id", 3 * 86400, True),
-                                           (None, 600, True), ("e2e-parity-download", 600, True)):
-            self._watched_record(began_ago=7200, window_s=1800)
-            now = int(time.time())
-            plex = FakePlex(count=1, offset=0, last=now - 600)
-            plex.views = [{"ratingKey": "7", "viewedAt": now - viewed_ago, "deviceID": 3},
-                          {"ratingKey": "8", "viewedAt": now - 600, "deviceID": 4}]  # another title's view
-            plex.devices = [{"id": 3, "clientIdentifier": client or self.m.PLAYER},
-                            {"id": 4, "clientIdentifier": "another-players-id"}]
-            self.said.clear()
-            self.assertTrue(self._replay_watched(plex), client)
-            self.assertEqual(("/:/unscrobble" in plex.calls, plex.st["count"], p.journal_read()),
-                             (undone, 0 if undone else 1, []), (client, viewed_ago))
-            self.assertEqual("not this run's change" in self.said[-1][2], not undone, client)
+    def test_no_play_is_noted_that_is_not_shown_to_be_the_sandbox_players(self):
+        tv = {"ratingKey": "7", "Player": {"machineIdentifier": "the-owners-television"}}
+        for label, world in (
+                ("the player does not hold the title", lambda x: None),
+                ("the player holds another title", lambda x: x.play("8", at=60_000)),
+                ("another player plays the title too", lambda x: (x.play(at=60_000), x.others.append(tv))),
+                ("the session list cannot be read", lambda x: (x.play(at=60_000), x.fail.add("/status/sessions"))),
+                ("the state is not where the player is", lambda x: (x.play(at=60_000, paused=True),
+                                                                    x.st.update(offset=3_000_000, last=x.clock))),
+                ("the view count is not the harness's", lambda x: (x.play(at=60_000, paused=True), x.watch()))):
+            plex = FakePlex()
+            k = self._run_holds(plex)
+            world(plex)
+            self.assertIsNone(p._note_play(plex, "7"), label)
+            self.assertNotIn("own", p._journal_get(k), label)
+            self._killed()
+            self.assertTrue(p.journal_clear(k))
+        self.assertIsNone(p._note_play(FakePlex(), "7"), "no record: nothing to note in")
 
-    def test_replay_stops_a_play_the_killed_run_left_running_before_it_puts_the_state_back(self):
-        # the server lists the play, or it dropped a play paused for long while the player still holds the title
+    def test_replay_undoes_a_play_that_ran_to_its_end_after_the_kill(self):
+        # SIGKILL: nothing stopped the sandbox player. It played the title to its end, which Plex lists as a
+        # finished view from the player's device; the 30-minute run began 2 h ago
+        for label, world, undone in (
+                ("the play's own view", lambda x: None, True),
+                ("and another title's view, from another device", lambda x: x.view(x.TV, rk="8"), True),
+                ("and a view of the title from before the run", lambda x: x.view(x.TV, ago=3 * 86400), True),
+                ("and a shared user's view, on their own device", lambda x: x.watch(x.PHONE, x.SHARED), True),
+                ("and the account holder's view, on another device", lambda x: x.watch(), False),
+                ("a view count above the harness's views", lambda x: x.st.update(count=2), False)):
+            plex = FakePlex()
+            k = self._run_holds(plex, ago=7200)
+            plex.play(at=60_000)
+            self._killed()
+            p.time.sleep(600)
+            plex.play_ends()
+            world(plex)
+            if not undone:
+                self._left_for_the_owner(plex, k, "history", label)
+                continue
+            self.assertTrue(self._replay_watched(plex), label)
+            self.assertEqual((plex.calls, plex.st, p.journal_read()), (["/:/unscrobble"], ZERO, []), label)
+
+    def test_a_finished_view_is_undone_only_when_the_history_and_the_devices_show_it_is_the_harnesss(self):
+        def no_device_id(x):
+            x.views[-1]["deviceID"] = None
+
+        def no_account(x):
+            x.views[-1].pop("accountID")
+        for label, world, why in (
+                ("the history cannot be read", lambda x: x.fail.add("/status/sessions/history/all"),
+                 "history cannot be read"),
+                ("the device list cannot be read", lambda x: x.fail.add("/devices"), "device list cannot be read"),
+                ("the device has no client identifier", lambda x: x.devices[1].pop("clientIdentifier"), "no completed view"),
+                ("the device is not in the list", lambda x: x.devices.pop(1), "no completed view"),
+                ("the view names no device", no_device_id, "no completed view"),
+                ("the view names no account", no_account, "do not name one account"),
+                ("the history lists no view at all", lambda x: x.views.clear(), "no completed view"),
+                ("the view is of another title", lambda x: x.views[-1].update(ratingKey="8"), "no completed view"),
+                ("the view is older than the record", lambda x: x.views[-1].update(viewedAt=x.clock - 86400),
+                 "no completed view")):
+            plex = FakePlex()
+            k = self._run_holds(plex)
+            plex.play(at=60_000)
+            self._killed()
+            plex.play_ends()
+            world(plex)
+            self._left_for_the_owner(plex, k, why, label)
+            self.assertEqual(plex.calls, [], label)
+
+    def test_replay_stops_a_play_the_killed_run_left_before_it_puts_the_state_back(self):
+        # the server lists the play; or it dropped a play that was paused for long, and the player still holds the
+        # title: the state's time is then that of the pause, and the stop writes the time now
         for session in (True, False):
-            self._watched_record(began_ago=12 * 3600, window_s=1800)
-            plex = FakePlex(count=0, offset=600_000, last=int(time.time()) - 5)
-            plex.playing, plex.session = "7", session
+            plex = FakePlex(count=0, offset=600_000, last=int(time.time()) - (5 if session else 12 * 3600))
+            self._record(ago=12 * 3600)
+            plex.play(paused=not session)
+            plex.session = session
             self.assertTrue(self._replay_watched(plex), session)
             self.assertIsNone(plex.playing, session)
-            # stopped first; and the change is the harness's own whatever the clock says: its player held the title
             self.assertEqual((plex.calls, plex.st, p.journal_read()),
-                             (["/player/playback/stop", "/:/unscrobble"], {"count": 0, "offset": 0, "last": 0}, []),
-                             session)
+                             (["/player/playback/stop", "/:/unscrobble"], ZERO, []), session)
+
+    def test_replay_does_not_stop_a_player_whose_stop_would_write_over_someone_elses_state(self):
+        # the killed run left its player paused on the title. The stop would make the player send its position,
+        # which Plex writes into the title's state: over what the account holder did since on another device
+        tv = {"ratingKey": "7", "Player": {"machineIdentifier": "the-owners-television"}}
+        for label, world in (
+                ("they watched it to the end", lambda x: x.watch()),
+                ("they stopped further on", lambda x: x.st.update(offset=3_000_000, last=x.clock)),
+                ("they play it now", lambda x: x.others.append(tv)),
+                ("the session list cannot be read", lambda x: x.fail.add("/status/sessions"))):
+            plex = FakePlex(count=0, offset=600_000, last=int(time.time()) - 7200)
+            k = self._record(ago=7200)
+            plex.play(paused=True)
+            world(plex)
+            self._left_for_the_owner(plex, k, "the sandbox player holds the title", label)
+            self.assertEqual((plex.calls, plex.playing), ([], "7"), label)
 
     def test_a_stop_that_does_not_take_keeps_the_undo_and_a_later_run_still_makes_it(self):
         plex = FakePlex()
         self.patch_meta(plex)
         plex.stops = False
-
-        def play():
-            plex.playing = "7"
-            return {}
-        self.assertEqual(p._guarded(plex, "scn", p.Title("offload", "7"), play, True), {})
+        self.assertEqual(p._guarded(plex, "scn", p.Title("offload", "7"), lambda: plex.play() or {}, True), {})
         # nothing is put back under a running play (it would not hold), and the undo stays on disk
         self.assertNotIn("/:/unscrobble", plex.calls)
-        self.assertEqual((self.kinds()[-1], [e["type"] for e in p.journal_read()]), ("FAIL", ["watched"]))
+        self.assertEqual((self.kinds()[-1], [e["type"] for e in p.journal_read()], p._OWN), ("FAIL", ["watched"], {}))
         self.assertIn("still plays the title", self.said[-1][2])
         with mock.patch.object(self.m, "Plex", lambda: plex):
             self.assertFalse(p.replay_pending())  # the next run cannot stop it either: the undo stays
         self.assertEqual((plex.calls.count("/:/unscrobble"), len(p.journal_read())), (0, 1))
-        # the play went on for 40 more minutes and ended by itself, past the run's window: still the harness's own
+        # the play went on for 40 more minutes and ended by itself: the history gives that view to the player
         p.time.sleep(2400)
-        plex.md()
-        plex.playing = None
+        plex.play_ends()
         with mock.patch.object(self.m, "Plex", lambda: plex):
             self.assertTrue(p.replay_pending())
-        self.assertEqual((plex.st, p.journal_read()), ({"count": 0, "offset": 0, "last": 0}, []))
+        self.assertEqual((plex.st, p.journal_read()), (ZERO, []))
 
     def test_restore_state_stops_no_play_of_another_title(self):
-        plex = FakePlex(count=0, offset=5_000, last=int(time.time()))
+        plex = FakePlex()
+        k = self._run_holds(plex)
+        p._progress(plex, "7", 5_000)
+        plex.play("8", at=60_000)
+        self.assertEqual(p._restore_state(plex, "7", ZERO, k), (True, ""))
+        self.assertEqual((plex.calls, plex.playing), (["/:/progress", "/:/unscrobble"], "8"))
+
+    def test_a_scrobble_is_noted_only_when_the_count_rose_by_the_harnesss_one(self):
+        class Both(FakePlex):  # the account holder's own view of the title lands in the same moment
+            def call(s, method, path, params=None, **kw):
+                if path == "/:/scrobble":
+                    s.watch()
+                return FakePlex.call(s, method, path, params, **kw)
+        plex = Both()
+        k = self._run_holds(plex)
+        self.assertEqual(p._mark(plex, "/:/scrobble", "7"), 200)
+        self.assertEqual((plex.st["count"], "own" in p._journal_get(k)), (2, False))
+        self._killed()
+        self._left_for_the_owner(plex, k, "not from a harness device")
+
+    def test_the_runs_own_unscrobble_is_sent_only_over_the_state_its_own_scrobble_made(self):
+        plex = FakePlex()
+        self._run_holds(plex)
+        p._mark(plex, "/:/scrobble", "7")
+        self.assertEqual((p._unmark_own(plex, "7"), plex.st), (200, ZERO))
+        p._mark(plex, "/:/scrobble", "7")
+        plex.watch()  # the account holder watched it too, after the run's scrobble
+        sent = list(plex.calls)
+        self.assertIsNone(p._unmark_own(plex, "7"))
+        self.assertEqual((plex.calls, plex.st["count"]), (sent, 2))
+        self._killed()
+        self.assertIsNone(p._unmark_own(plex, "7"), "a title the run holds no record for")
+
+    def test_no_scenario_unscrobbles_a_title_before_it_changed_it(self):
+        # between the look that found the title unwatched and the scenario's first step, its owner started it
+        cfg = {"scn": "scn", "kind": "movie", "shared": {}, "tol_ms": 5_000, "end": time.time() + 10_000}
+        for fn in (p._watched, p._resume, p._ondeck):
+            plex = FakePlex()
+            self._run_holds(plex)
+            plex.st.update(offset=1_200_000, last=plex.clock)
+            with mock.patch.object(p, "_begin", lambda *a, **k: False), mock.patch.object(p, "_stop", lambda pl: None):
+                fn(plex, p.Title("offload", "7"), cfg)
+            self.assertNotIn("/:/unscrobble", plex.calls, fn.__name__)
+            self._killed()
+            p.cmd_discard_undo(["all"])
+
+    def test_a_run_does_not_undo_what_the_owner_did_to_the_title_while_it_ran(self):
+        plex = FakePlex()
         self.patch_meta(plex)
-        plex.playing = "8"
-        plex.st.update(offset=5_000 - 10_000)  # the fake moves the state on while its player plays
-        snap = {"count": 0, "offset": 0, "last": 0}
-        with mock.patch.object(FakePlex, "md", lambda s: {"viewOffset": 5_000, "lastViewedAt": s.clock}
-                               if "/:/unscrobble" not in s.calls else {"duration": 1}):
-            self.assertEqual(p._restore_state(plex, "7", snap, self.window()), (True, ""))
-        self.assertEqual((plex.calls, plex.playing), (["/:/unscrobble"], "8"))
+
+        def fn():
+            p._progress(plex, "7", 1_000_000)
+            plex.watch()  # the account holder finishes the title on a device of their own, during the run
+            return {}
+        self.assertEqual(p._guarded(plex, "scn", p.Title("offload", "7"), fn, True), {})
+        self.assertEqual((plex.st["count"], plex.calls.count("/:/unscrobble")), (1, 0))
+        self.assertEqual((self.kinds()[-1], [e["type"] for e in p.journal_read()]), ("FAIL", ["watched"]))
+        self.assertIn("needs owner", self.said[-1][2])
 
     # -- the titles a scenario may touch
     def test_touch_blocker_refuses_watched_and_in_progress_titles(self):
@@ -951,37 +1196,15 @@ class Live(unittest.TestCase):
 
     # -- the pending-undo file
     def test_journal_add_update_clear_and_replay_a_watched_entry(self):
-        k = p.journal_add({"type": "watched", "rk": "7", "snap": {"count": 0, "offset": 0, "last": 0}})
-        self.assertTrue(k)
+        plex = FakePlex()
+        k = self._run_holds(plex)
         self.assertTrue(p.journal_update(k, extra=1))
         self.assertEqual([e["extra"] for e in p.journal_read()], [1])
-        plex = FakePlex(count=1, offset=5, last=int(time.time()))
-        self.patch_meta(plex)
-        with mock.patch.object(self.m, "Plex", lambda: plex):
-            self.assertTrue(p.replay_pending())
-        self.assertEqual((plex.st, p.journal_read()), ({"count": 0, "offset": 0, "last": 0}, []))
+        self.assertEqual(p._progress(plex, "7", 5_000), 200)
+        self._killed()
+        self.assertTrue(self._replay_watched(plex))
+        self.assertEqual((plex.st, p.journal_read()), (ZERO, []))
         self.assertTrue(p.journal_clear(None))
-
-    def test_replay_drops_a_watched_record_whose_change_is_not_the_runs_and_unscrobbles_nothing(self):
-        # the killed run's window ended (its record's `until`); the title was then watched by its owner
-        k = p.journal_add({"type": "watched", "rk": "7", "snap": {"count": 0, "offset": 0, "last": 0}})
-        p.journal_update(k, ts=time.time() - 4 * 3600, until=time.time() - 3 * 3600)
-        plex = FakePlex(count=1, offset=0, last=int(time.time()) - 60)
-        self.patch_meta(plex)
-        with mock.patch.object(self.m, "Plex", lambda: plex):
-            self.assertTrue(p.replay_pending())
-        self.assertEqual((plex.calls, plex.st["count"], p.journal_read()), ([], 1, []))
-        self.assertEqual(self.kinds(), ["INFO", "INFO"])
-        self.assertIn("not this run's change", self.said[-1][2])
-
-    def test_replay_undoes_a_watched_record_whose_change_is_inside_the_runs_window(self):
-        p.journal_add({"type": "watched", "rk": "7", "snap": {"count": 0, "offset": 0, "last": 0},
-                       "until": time.time() + 600})
-        plex = FakePlex(count=1, offset=0, last=int(time.time()))
-        self.patch_meta(plex)
-        with mock.patch.object(self.m, "Plex", lambda: plex):
-            self.assertTrue(p.replay_pending())
-        self.assertEqual((plex.calls, plex.st["count"], p.journal_read()), (["/:/unscrobble"], 0, []))
 
     def test_a_corrupt_pending_undo_file_stops_the_run(self):
         with open(self.jfile, "w") as f:
@@ -1052,14 +1275,40 @@ class Live(unittest.TestCase):
             def call(s, method, path, params=None, **kw):
                 if path.startswith("/library/parts/"):
                     sel["v"] = str(params.get("audioStreamID", params.get("subtitleStreamID")))
-                    return 200, None
                 return FakePlex.call(s, method, path, params, **kw)
-        p.journal_add({"type": "selection", "rk": "7", "pid": "9", "subtitle": "0"})
-        with mock.patch.object(self.m, "Plex", lambda: P()), \
-                mock.patch.object(self.m, "_streams", lambda pl, rk: (None, [], [], None)), \
+        plex = P()
+        p.journal_add({"type": "selection", "rk": "7", "pid": "9", "subtitle": "0", "set": ["55"]})
+        with mock.patch.object(self.m, "Plex", lambda: plex), \
+                mock.patch.object(self.m, "_streams", lambda pl, rk: ("9", [], [])), \
                 mock.patch.object(self.m, "_selected", lambda ss: sel["v"]):
             self.assertTrue(p.replay_pending())
-        self.assertEqual((sel["v"], p.journal_read()), ("0", []))
+        self.assertEqual((sel["v"], plex.calls, p.journal_read()), ("0", ["/library/parts/9"], []))
+
+    def test_a_selection_is_put_back_only_over_the_choice_the_harness_made(self):
+        # the account holder picked another stream since, or the record names no choice of the harness's (a run that
+        # was killed before it chose, a record of an older harness). Each PUT is stored as the account's own lasting
+        # choice, so none is sent over theirs
+        for chose, now in ((["55"], "66"), ([], "55"), (None, "55")):
+            plex, rec = FakePlex(), {"type": "selection", "rk": "7", "pid": "9", "audio": "0"}
+            k = p.journal_add(rec if chose is None else dict(rec, set=chose))
+            self.said.clear()
+            with mock.patch.object(self.m, "Plex", lambda: plex), \
+                    mock.patch.object(self.m, "_streams", lambda pl, rk: ("9", [], [])), \
+                    mock.patch.object(self.m, "_selected", lambda ss: now):
+                self.assertFalse(p.replay_pending(), (chose, now))
+            self.assertEqual((plex.calls, [e["key"] for e in p.journal_read()]), ([], [k]), (chose, now))
+            self.assertEqual(self.kinds()[-1], "FAIL")
+            self.assertIn("selection NOT replayed: audio: needs owner", self.said[-1][2])
+            self.assertTrue(p.journal_clear(k))
+
+    def test_a_selection_is_not_put_back_while_the_titles_streams_cannot_be_read(self):
+        # an item that cannot be read is not an item with no stream selected
+        plex = FakePlex()
+        with mock.patch.object(self.m, "_streams", lambda pl, rk: (None, [], [])):
+            ok, why = p._put_selection(plex, "9", "7", "subtitle", "0", ["55"])
+        self.assertFalse(ok)
+        self.assertIn("cannot be read", why)
+        self.assertEqual(plex.calls, [])
 
     def test_put_selection_checks_status_and_reads_back(self):
         sel, puts = {"v": "55"}, []
@@ -1071,9 +1320,9 @@ class Live(unittest.TestCase):
                     if stick and status == 200:
                         sel["v"] = str(params["audioStreamID"])
                     return status, None
-            with mock.patch.object(self.m, "_streams", lambda pl, rk: ([], [], [], None)), \
+            with mock.patch.object(self.m, "_streams", lambda pl, rk: ("9", [], [])), \
                     mock.patch.object(self.m, "_selected", lambda ss: sel["v"]):
-                return p._put_selection(P(), "9", "7", "audio", "0")
+                return p._put_selection(P(), "9", "7", "audio", "0", ["55"])
         self.assertEqual(run(200), (True, ""))
         sel["v"] = "55"
         ok, why = run(500)
@@ -1092,19 +1341,20 @@ class Live(unittest.TestCase):
         self.patch_meta(plex)
 
         def play():
-            plex.st.update(offset=1_000_000, last=int(time.time()))
+            p._progress(plex, "7", 1_000_000)
             raise RuntimeError("boom")
         t = p.Title("offload", "7")
         with mock.patch.object(p, "_stop", lambda pl: None):
             with self.assertRaises(RuntimeError):
                 p._guarded(plex, "scn", t, play, True)
-        self.assertEqual(plex.st, {"count": 0, "offset": 0, "last": 0})
+        self.assertEqual((plex.st, plex.calls, p.journal_read()), (ZERO, ["/:/progress", "/:/unscrobble"], []))
         plex2 = FakePlex(count=0, last=0, fail="/:/unscrobble")
         self.patch_meta(plex2)
         self.said.clear()
         with mock.patch.object(p, "_stop", lambda pl: None):
-            p._guarded(plex2, "scn", t, lambda: plex2.st.update(last=int(time.time())) or {}, True)
+            p._guarded(plex2, "scn", t, lambda: p._progress(plex2, "7", 5_000) and {}, True)
         self.assertIn("FAIL", self.kinds())
+        self.assertEqual(len(p.journal_read()), 1)  # the undo stays for the next run
 
     def test_a_kill_during_one_cleanup_step_still_runs_the_next_and_is_raised_after(self):
         plex = FakePlex()
@@ -1114,7 +1364,7 @@ class Live(unittest.TestCase):
             raise KeyboardInterrupt()  # a kill (or ^C) that lands in the stop of the play
         with mock.patch.object(p, "_stop", stop), self.assertRaises(KeyboardInterrupt):
             p._guarded(plex, "scn", p.Title("offload", "7"),
-                       lambda: plex.st.update(offset=5_000, last=int(time.time())) or {}, True)
+                       lambda: p._progress(plex, "7", 5_000) and {}, True)
         self.assertEqual((plex.st, p.journal_read()), ({"count": 0, "offset": 0, "last": 0}, []))
 
     def test_a_kill_inside_a_cleanup_steps_error_handler_is_held_and_the_next_steps_run(self):
@@ -1153,14 +1403,16 @@ class Live(unittest.TestCase):
         with mock.patch.object(p, "_stop", stop), mock.patch.object(self.m, "say", say), \
                 self.assertRaises(KeyboardInterrupt):
             p._guarded(plex, "scn", p.Title("offload", "7"),
-                       lambda: plex.st.update(offset=5_000, last=int(time.time())) or {}, True)
+                       lambda: p._progress(plex, "7", 5_000) and {}, True)
         self.assertEqual((plex.st, p.journal_read()), ({"count": 0, "offset": 0, "last": 0}, []))
 
     def test_a_kill_during_the_replay_ends_it_and_the_records_left_stay_for_the_next_run(self):
         p.journal_add({"type": "selection", "rk": "7", "pid": "9", "audio": "1"})
-        p.journal_add({"type": "watched", "rk": "7", "snap": {"count": 0, "offset": 0, "last": 0}})
-        plex = FakePlex(count=1, last=int(time.time()))
-        self.patch_meta(plex)
+        plex = FakePlex()
+        self._run_holds(plex)
+        p._mark(plex, "/:/scrobble", "7")  # the killed run's own change, noted in its record
+        self._killed()
+        del plex.calls[:]
 
         def put(*a):
             raise KeyboardInterrupt()
@@ -1180,7 +1432,7 @@ class Live(unittest.TestCase):
         k = p.journal_add({"type": "watched", "rk": "7", "snap": {"count": 0, "offset": 0, "last": 0}})
         self.m.release_run_lock()  # a run whose lock could not be taken
         self.assertIsNone(p.journal_add({"type": "selection", "rk": "7", "pid": "9", "audio": "1"}))
-        self.assertFalse(p.journal_update(k, until=1))
+        self.assertFalse(p.journal_update(k, extra=1))
         self.assertFalse(p.journal_clear(k))
         on_disk = read_text(self.jfile)
         plex = FakePlex(count=1, last=int(time.time()))
@@ -1207,22 +1459,29 @@ class Live(unittest.TestCase):
         self.patch_meta(plex)
         t = p.Title("offload", "7")
         with mock.patch.object(p, "_stop", lambda pl: None):
-            out = p._guarded(plex, "scn", t, lambda: plex.call("GET", "/:/scrobble") and {"x": 1}, True, strict=False)
+            out = p._guarded(plex, "scn", t, lambda: plex.watch() or {"x": 1}, True, strict=False)
         self.assertEqual(out, {"x": 1})
         self.assertNotIn("/:/unscrobble", plex.calls)
         self.assertEqual((plex.st["count"], p.journal_read()), (1, []))
         self.assertEqual(self.kinds(), ["INFO"])
         self.assertIn("left as it is", self.said[0][2])
 
-    def test_guarded_records_the_end_of_the_runs_window(self):
+    def test_a_title_is_the_runs_own_only_while_its_scenario_runs(self):
         plex = FakePlex()
         self.patch_meta(plex)
         seen = []
         with mock.patch.object(p, "_stop", lambda pl: None):
-            p._guarded(plex, "scn", p.Title("offload", "7"), lambda: seen.extend(p.journal_read()) or {}, True,
-                       until=time.time() + 1000)
+            p._guarded(plex, "scn", p.Title("offload", "7"),
+                       lambda: seen.append((dict(p._OWN), [e["key"] for e in p.journal_read()])) or {}, True)
         self.assertEqual(len(seen), 1)
-        self.assertAlmostEqual(seen[0]["until"], time.time() + 1000 + p.UNDO_MARGIN_S, delta=30)
+        own, keys = seen[0]
+        self.assertEqual((own, len(keys)), ({"7": keys[0]}, 1))  # its changes are noted in this record
+        self.assertEqual((p._OWN, p.journal_read()), ({}, []))
+        # a read-only scenario changes nothing: the title is never its own
+        with mock.patch.object(p, "_stop", lambda pl: None):
+            p._guarded(plex, "scn", p.Title("offload", "7"), lambda: seen.append(dict(p._OWN)) or {}, True,
+                       strict=False)
+        self.assertEqual(seen[-1], {})
 
     # -- _scan_folder
     def test_scan_folder_that_never_ran_is_distinct(self):
@@ -1292,7 +1551,7 @@ class Live(unittest.TestCase):
         media = os.path.join(tmp, "Film.mkv")
         cfg = {"scn": "parity-subtitle", "kind": "movie", "end": time.time() + 1000, "shared": {}}
         with mock.patch.object(p, "_ext_subs", lambda pl, rk: ("9", [])), \
-                mock.patch.object(self.m, "_streams", lambda pl, rk: (None, [], [])), \
+                mock.patch.object(self.m, "_streams", lambda pl, rk: ("9", [], [])), \
                 mock.patch.object(self.m, "_selected", lambda ss: "0"), \
                 mock.patch.object(p, "_disk_file", lambda pl, t: media):
             self.assertIsNone(p._subtitle(FakePlex(), p.Title("control", "7"), cfg))
@@ -1314,7 +1573,7 @@ class Live(unittest.TestCase):
             return "9", []
         plex = FakePlex()
         with mock.patch.object(p, "_ext_subs", ext_subs), \
-                mock.patch.object(self.m, "_streams", lambda pl, rk: (None, [], [])), \
+                mock.patch.object(self.m, "_streams", lambda pl, rk: ("9", [], [])), \
                 mock.patch.object(self.m, "_selected", lambda ss: "0"), \
                 mock.patch.object(p, "_meta", lambda *a, **k: {"duration": 60_000, "librarySectionID": 1}), \
                 mock.patch.object(p, "_stop", lambda pl: None), \
@@ -1435,16 +1694,16 @@ class Live(unittest.TestCase):
             return os.path.basename(os.readlink(path)) if os.path.islink(path) else None
 
     # -- the written subtitle: its record goes only once Plex shows the stream gone; no kill leaves a stray file
-    def _sub_scn(self, ext_subs, **patches):
+    def _sub_scn(self, ext_subs, plex=None, **patches):
         """_subtitle on a title whose folder is an empty temp one. (folder, the subtitle path, plex, run)."""
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
         cfg = {"scn": "parity-subtitle", "kind": "movie", "end": time.time() + 1000, "shared": {}}
-        plex = FakePlex()
+        plex = plex or FakePlex()
 
         def run():
             pl = mock.patch.object
-            with pl(p, "_ext_subs", ext_subs), pl(self.m, "_streams", lambda *a: (None, [], [])), \
+            with pl(p, "_ext_subs", ext_subs), pl(self.m, "_streams", lambda *a: ("9", [], [])), \
                     pl(self.m, "_selected", lambda ss: "0"), pl(p, "_stop", lambda *a: None), \
                     pl(p, "_meta", lambda *a, **k: {"duration": 60_000, "librarySectionID": 1}), \
                     pl(p, "_play_with_sub", lambda *a: p.Outcome(True)), \
@@ -1472,7 +1731,7 @@ class Live(unittest.TestCase):
         with mock.patch.object(self.m, "Plex", lambda: plex), mock.patch.object(p, "_ext_subs", ext_subs):
             n = len(plex.calls)
             self.assertFalse(p.replay_pending())
-            self.assertIn("still lists its stream", self.said[-1][2])
+            self.assertIn("still lists a stream", self.said[-1][2])
             self.assertEqual((plex.calls[n:], len(p.journal_read())),
                              (["/library/sections/1/refresh", "/library/metadata/7/refresh"], 1))
             seen.clear()
@@ -1487,6 +1746,69 @@ class Live(unittest.TestCase):
                 mock.patch.object(p, "_ext_subs", lambda pl, rk: (None, [])):
             self.assertFalse(p.replay_pending())
         self.assertEqual(len(p.journal_read()), 1)
+
+    def test_the_subtitle_undo_waits_for_the_stream_its_run_saw_and_for_no_other(self):
+        # a subtitle someone else added since (a subtitle manager, the owner) is another stream: its record's undo
+        # is done once the stream of the written file is gone, however long the other one stays
+        other = {"id": 31, "key": "/library/streams/31", "codec": "srt", "languageTag": "en"}
+        listed = [other, {"id": 12, "key": "/library/streams/12"}]
+        mine, = self._srts(p.make_srt(60_000))
+        k = p.journal_add({"type": "srt", "path": mine, "ino": os.lstat(mine).st_ino, "rk": "7", "sec": 1,
+                           "folder": os.path.dirname(mine), "known": [], "sid": "12"})
+        with mock.patch.object(self.m, "Plex", lambda: FakePlex()), \
+                mock.patch.object(p, "_ext_subs", lambda pl, rk: ("9", list(listed))):
+            self.assertFalse(p.replay_pending())  # Plex still lists the written file's stream
+            self.assertEqual(([e["key"] for e in p.journal_read()], os.path.exists(mine)), ([k], False))
+            self.assertIn("still lists a stream", self.said[-1][2])
+            listed[:] = [other]
+            self.assertTrue(p.replay_pending())
+        self.assertEqual(p.journal_read(), [])
+
+    def test_a_subtitle_record_that_never_saw_its_stream_waits_only_for_one_that_can_be_the_files(self):
+        tmp, rec, k0 = self._srt_rec()
+        self.assertTrue(p.journal_clear(k0))
+        base = {"type": "srt", "path": rec["path"], "rk": "7", "sec": 1, "folder": tmp, "known": ["5"]}
+        for label, stream, waits in (
+                ("another language", {"id": 31, "codec": "srt", "languageTag": "de"}, False),
+                ("another codec", {"id": 31, "codec": "ass", "languageTag": "en"}, False),
+                ("another file", {"id": 31, "codec": "srt", "languageTag": "en", "file": "/m/Film.en.forced.srt"}, False),
+                ("a stream that was there before the write", {"id": 5, "codec": "srt", "languageTag": "en"}, False),
+                ("the file's language and codec", {"id": 31, "codec": "srt", "languageTag": "en-US"}, True),
+                ("the file itself", {"id": 31, "file": "/m/Film.en.srt"}, True),
+                ("a stream that says nothing of itself", {"id": 31}, True)):
+            k = p.journal_add(dict(base))
+            with mock.patch.object(self.m, "Plex", lambda: FakePlex()), \
+                    mock.patch.object(p, "_ext_subs", lambda pl, rk, s=stream: ("9", [s])):
+                self.assertEqual(p.replay_pending(), not waits, label)
+            self.assertEqual([e["key"] for e in p.journal_read()], [k] if waits else [], label)
+            self.assertTrue(p.journal_clear(k))
+
+    def test_the_stream_is_named_in_both_records_before_it_is_chosen(self):
+        at_put = []
+
+        class P(FakePlex):
+            def call(s, method, path, params=None, **kw):
+                if path.startswith("/library/parts/"):
+                    at_put.append({e["type"]: e for e in p.journal_read()})
+                return FakePlex.call(s, method, path, params, **kw)
+
+        def ext_subs(pl, rk):  # the written file's stream, while the file is there
+            return "9", [{"id": 12, "key": "/library/streams/12"}] if os.path.exists(srt) else []
+        tmp, srt, plex, run = self._sub_scn(ext_subs, plex=P())
+        run()
+        self.assertEqual(len(at_put), 1)  # the choice; nothing is sent to put back a selection that reads as found
+        self.assertEqual((at_put[0]["srt"]["sid"], at_put[0]["selection"]["set"]), ("12", ["12"]))
+        self.assertEqual((os.listdir(tmp), p.journal_read()), ([], []))
+
+    def test_no_stream_is_chosen_when_more_than_one_new_stream_appears(self):
+        def ext_subs(pl, rk):  # another subtitle of the title is listed by the same scan
+            new = [{"id": 12, "key": "/library/streams/12"}, {"id": 13, "key": "/library/streams/13"}]
+            return "9", new if os.path.exists(srt) else []
+        tmp, srt, plex, run = self._sub_scn(ext_subs)
+        out = run()
+        self.assertFalse(out["external subtitle listed"].ok)
+        self.assertEqual([c for c in plex.calls if c.startswith("/library/parts/")], [])
+        self.assertEqual((os.listdir(tmp), p.journal_read()), ([], []))
 
     def test_a_kill_while_the_subtitle_is_written_leaves_no_file_at_the_subtitle_path(self):
         at_kill = []
@@ -1575,6 +1897,33 @@ class Live(unittest.TestCase):
         self.assertFalse(p._remove_srt(rec)[0])
         self.assertTrue(os.path.islink(rec["tmp"]))
 
+    def test_a_record_that_never_gave_a_file_the_subtitle_name_takes_none_from_it(self):
+        # the record has a first name and no inode: its run ended before a finished file got the name. A file there
+        # is not this record's, even one that holds the harness's cue (another run's, or a copy someone kept)
+        tmp, rec, k = self._srt_rec()
+        write_text(rec["path"], p.make_srt(60_000))
+        self.assertTrue(p._our_srt(rec["path"]))
+        ok, why = p._remove_srt(p.journal_read()[-1])
+        self.assertFalse(ok)
+        self.assertIn("left alone", why)
+        self.assertEqual(os.listdir(tmp), ["Film.en.srt"])
+
+    def test_an_empty_file_someone_made_at_the_subtitle_name_is_not_taken_for_the_harnesss_own(self):
+        # no hard links: the name is taken by an empty file of the harness's own. One that someone made there first
+        # is as empty, and the record must not say the harness made it
+        def no_hard_links(*a, **k):
+            raise PermissionError(1, "Operation not permitted")
+        tmp, rec, k = self._srt_rec()
+        write_text(rec["path"], "")
+        with mock.patch.object(p.os, "link", no_hard_links), self.assertRaises(FileExistsError):
+            p._write_srt(rec, p.make_srt(60_000), k)
+        on_disk = p.journal_read()[-1]
+        self.assertEqual((bool(on_disk.get("direct")), bool(rec.get("direct"))), (False, False))
+        ok, why = p._remove_srt(on_disk)
+        self.assertFalse(ok)
+        self.assertIn("left alone", why)
+        self.assertEqual((os.listdir(tmp), os.path.getsize(rec["path"])), (["Film.en.srt"], 0))
+
     def test_discard_undo_says_when_a_dropped_subtitle_record_still_has_its_file(self):
         tmp, rec, k = self._srt_rec()
         write_text(rec["tmp"], "")
@@ -1598,7 +1947,7 @@ class Live(unittest.TestCase):
                 state["path"] = "/arr/Film.mkv"
                 return "completed"
 
-            def busy(self):
+            def busy(self, sweeps=False):
                 return False
 
             def file(self, strict=False):
@@ -1935,6 +2284,58 @@ class Live(unittest.TestCase):
         self.assertTrue(self._replay())
         self.assertEqual((arr.file["path"], arr.file["releaseGroup"], p.journal_read()), (link, "GRP", []))
 
+    def test_the_arrs_own_refresh_of_all_its_items_holds_the_undo_only_until_it_runs(self):
+        arr, link, dst, rec = self._arr_world()
+        p.journal_add(rec)
+        p._move_link(link, dst)
+        arr.post("/api/v3/command", {"name": "RescanMovie", "movieId": 5})
+        sweep = {"id": 90, "name": "RefreshMovie", "body": {}}  # the scheduled refresh of every movie
+        arr.queue.append(sweep)  # not begun: it will read this folder, so what it lists then is waited for
+        self.assertFalse(self._replay())
+        self.assertIn("queued or running", self.said[-1][2])
+        self.assertEqual((os.path.islink(link), len(p.journal_read())), (True, 1))
+        arr.queue.remove(sweep)
+        arr.running.append(sweep)  # it runs now, and for longer than any wait here
+        self.assertTrue(self._replay())
+        self.assertEqual((arr.file["path"], arr.file["releaseGroup"], p.journal_read()), (link, "GRP", []))
+
+    def test_a_path_the_running_refresh_lists_late_is_seen_by_the_second_look_and_rescanned(self):
+        # the arr's own refresh of every movie runs. It read this folder while the link had its other name, and
+        # lists that name a moment after the undo's first look found the original one
+        arr, link, dst, rec = self._arr_world()
+        p.journal_add(rec)
+        p._move_link(link, dst)  # the arr still lists the original path: it has not looked
+        arr.running.append({"id": 90, "name": "RefreshMovie", "body": {}})
+        late, fake_sleep = [], p.time.sleep
+
+        def sleep(s):
+            if s == p.ARR_SETTLE_S and not late:
+                late.append(1)
+                arr.file = {"id": 77, "path": dst, "size": 1000, "quality": {"quality": {"name": "Unknown"}},
+                            "releaseGroup": None}
+            fake_sleep(s)
+        n = len(arr.cmds)
+        with mock.patch.object(p.time, "sleep", sleep):
+            self.assertTrue(self._replay())
+        self.assertEqual((late, arr.cmds[n:]), ([1], ["RescanMovie"]))
+        self.assertEqual((arr.file["path"], arr.file["releaseGroup"], p.journal_read()), (link, "GRP", []))
+
+    def test_an_arr_whose_item_cannot_be_read_is_sent_no_rescan(self):
+        # its command list answers and the item does not: "no path listed" is not known, so nothing is sent
+        arr, link, dst, rec = self._arr_world()
+        item, _ = p._arr_item_by_ref(rec["arr_ref"])
+        real_get = arr.get
+
+        def get(path, **kw):
+            if path.startswith("/api/v3/movie"):
+                raise arr.err("HTTP 500")
+            return real_get(path, **kw)
+        n = len(arr.cmds)
+        with mock.patch.object(arr, "get", get):
+            ok, why = p._arr_follows(item, link)
+        self.assertEqual((ok, arr.cmds[n:]), (False, []))
+        self.assertIn("the arr cannot be read", why)
+
     def test_the_arr_item_is_busy_while_a_command_that_reads_its_folder_is_queued_or_running(self):
         class Client:
             cmds = []
@@ -1943,21 +2344,26 @@ class Live(unittest.TestCase):
                 return list(self.cmds)
         c = Client()
         movie, episode = p._ArrItem("movie", c, [5]), p._ArrItem("episode", c, [70, 71], series_id=9)
-        for item, name, status, body, want in (
-                (movie, "RescanMovie", "queued", {"movieId": 5}, True),
-                (movie, "RescanMovie", "started", {"movieId": 5}, True),
-                (movie, "RescanMovie", "completed", {"movieId": 5}, False),
-                (movie, "RescanMovie", "queued", {"movieId": 6}, False),
-                (movie, "RefreshMovie", "queued", {"movieIds": [4, 5]}, True),
-                (movie, "RefreshMovie", "queued", {"movieIds": []}, True),  # every movie
-                (movie, "RenameFiles", "started", {"movieId": 5, "files": [40]}, True),
-                (movie, "RssSync", "started", {}, False),
-                (episode, "RescanSeries", "queued", {"seriesId": 9}, True),
-                (episode, "RescanSeries", "queued", {"seriesId": 8}, False),
-                (episode, "RenameSeries", "queued", {"seriesIds": [9]}, True),
-                (episode, "RefreshSeries", "queued", {}, True)):
+        for item, name, status, body, want, sweep in (
+                (movie, "RescanMovie", "queued", {"movieId": 5}, True, False),
+                (movie, "RescanMovie", "started", {"movieId": 5}, True, False),
+                (movie, "RescanMovie", "completed", {"movieId": 5}, False, False),
+                (movie, "RescanMovie", "queued", {"movieId": 6}, False, False),
+                (movie, "RefreshMovie", "queued", {"movieIds": [4, 5]}, True, False),
+                (movie, "RefreshMovie", "started", {"movieIds": [4, 5]}, True, False),
+                (movie, "RefreshMovie", "queued", {"movieIds": []}, True, False),  # every movie, still to begin
+                (movie, "RefreshMovie", "started", {"movieIds": []}, False, True),  # and running: not waited for
+                (movie, "RefreshMovie", "started", {}, False, True),
+                (movie, "RefreshMovie", "completed", {}, False, False),
+                (movie, "RenameFiles", "started", {"movieId": 5, "files": [40]}, True, False),
+                (movie, "RssSync", "started", {}, False, False),
+                (episode, "RescanSeries", "queued", {"seriesId": 9}, True, False),
+                (episode, "RescanSeries", "queued", {"seriesId": 8}, False, False),
+                (episode, "RenameSeries", "queued", {"seriesIds": [9]}, True, False),
+                (episode, "RefreshSeries", "queued", {}, True, False),
+                (episode, "RefreshSeries", "started", {}, False, True)):
             c.cmds = [{"name": name, "status": status, "body": body}, "not a command"]
-            self.assertEqual(item.busy(), want, (name, status, body))
+            self.assertEqual((item.busy(), item.busy(sweeps=True)), (want, sweep), (name, status, body))
 
     def test_the_link_is_not_moved_back_while_the_arr_does_not_answer(self):
         # the scenario's own undo has the arr item in hand: an arr that went down during the run is not left
@@ -2295,6 +2701,7 @@ class RunLock(unittest.TestCase):
         os.environ.setdefault("PLEX_TOKEN", "t")
         import plex_e2e
         self.m = m = plex_e2e
+        p.register(m, {})  # whatever ran before: the records these tests write go through this module's host
         jd = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(jd, ignore_errors=True))
         self.jfile = os.path.join(jd, "pending.json")

@@ -63,7 +63,37 @@ control `control_episode` or `E2E_CONTROL_EPISODE_RK`, and the disposable test r
 (`E2E_ARR_EPISODE_ROLE`); a missing role is a SKIP that names it. None is movie-only. On a short episode, seek SKIPs under
 10 minutes, and first-frame and replace-during-play SKIP when the local head and tail leave no remote middle.
 
-Every scenario that changes watched state puts it back: it is snapshotted before the run (viewCount, viewOffset, lastViewedAt) and restored in a `finally`, each call's HTTP status is checked and the state is read back. A state that cannot be put back exactly (Plex has no call to set lastViewedAt, so a title watched before can differ there) is a FAIL. A play of the title that the sandbox player still holds is stopped first (a killed run stops no player, and a stop may not take); nothing is put back under a play that cannot be stopped (a FAIL, and the undo stays for the next run). Only this run's change is undone: the sandbox player held the title until that stop, or the title's lastViewedAt lies inside the run's own window (from the snapshot to the end of the scenario's cap, plus 900 s for the stop and the undo, give or take 120 s of clock skew). A replay of a killed run's record also takes a change in the time a play left behind can have gone on after the window (the title's length, 6 h when it is not known, plus 900 s), unless the server's history shows a completed view since the run began from a device that is not the harness's. A difference from outside all of that, or with no lastViewedAt, is the account holder's own: an INFO, and nothing is sent. A read-only scenario (parity-scan-intact, -thumbs-markers, -download-original, -download-transcoded) never puts anything back: a change found after it is an INFO. parity-directplay, -transcode, -resume, -two-streams and -first-frame report SKIP on a whole try row, since nothing of it is remote; a control that is not whole (state DB row, or a link as its library file) is refused with a SKIP. A scan that cannot be shown to have run, or a fetch check without visible tierfs events, is a SKIP, and ffprobe or ffmpeg missing for the transcoded download is a SKIP.
+Every scenario that changes watched state puts it back: it is snapshotted before the run (viewCount, viewOffset, lastViewedAt) and restored in a `finally`, each call's HTTP status is checked and the state is read back. A state that cannot be put back exactly (Plex has no call to set lastViewedAt, so a title watched before can differ there) is a FAIL. A play of the title that the sandbox player still holds is stopped first (a killed run stops no player, and a stop may not take); nothing is put back under a play that cannot be stopped (a FAIL, and the undo stays for the next run). A read-only scenario (parity-scan-intact, -thumbs-markers, -download-original, -download-transcoded) never puts anything back: a change found after it is an INFO. parity-directplay, -transcode, -resume, -two-streams and -first-frame report SKIP on a whole try row, since nothing of it is remote; a control that is not whole (state DB row, or a link as its library file) is refused with a SKIP. A scan that cannot be shown to have run, or a fetch check without visible tierfs events, is a SKIP, and ffprobe or ffmpeg missing for the transcoded download is a SKIP.
+
+An undo that changes what the account holder sees (watched state, progress, the audio or subtitle stream chosen) is
+sent only on proof that the harness made the very change it finds, in a run's own cleanup and in a replay alike. When a
+change happened is never proof. The proof is one of:
+
+- the state is the one the harness wrote into its pending-undo record right after its own call (a scrobble, an
+  unscrobble, a resume point), read back from Plex;
+- the state is where the harness's own play left it: noted just before the sandbox player is stopped, only while the
+  state is at the player's position and no other player plays the title, and at most 60 s further on after the stop;
+- the title was watched to its end (the count rose, no resume point) and the server's history gives every completed view
+  of it since the record was written, for this account, to a harness device (the sandbox player or an `e2e-` client),
+  at least as many as the count rose by;
+- for a selection: the stream selected now is the one the harness chose (written to the record before it chose it).
+
+Without proof, or when a source of it cannot be read (the item, the session list, the history, the device list), nothing
+is sent, the record stays, and the line is a FAIL whose reason starts `needs owner`, with what to do; the run ends
+non-zero and the next run stops at the same record (exit 3) until the owner has dealt with it. Then either the state is
+as found again (mark the title unplayed, pick the stream wanted) and the next run clears the record, or
+`discard-undo <key>` drops it. The sandbox player is not stopped either while the title's state is not its own play's:
+a stop makes the player send its position, which would overwrite a resume point the account holder set elsewhere. A run
+killed by SIGKILL in the seconds between a change and its note leaves a change with no proof: that one needs the owner
+too.
+
+What cannot be put back at all: Plex stores an audio or subtitle choice as the account's own lasting preference for
+that file, and no Plex API clears a stored choice. The harness selects the stream that was selected before (so playback
+is the same), but the title then carries a stored choice where it may have had none, and it no longer follows a later
+change of the account's default languages. This applies to the titles parity-audio and parity-subtitle run on (the try
+row and the control). The clean fix is to run the harness with the token of a dedicated Plex Home (managed) user, so the
+stored choices and the watched state it changes belong to that user and never to the owner; creating that user is the
+owner's decision and nothing here does it. Short of that, keep these two scenarios to titles kept for testing only.
 
 A kill (the watchdog's SIGTERM, a closed `docker exec`) runs every cleanup step, each in its own try, so a step that
 raises (even a second kill, or a kill inside the report of a failed step) does not skip the steps after it. A SIGKILL
@@ -92,7 +122,10 @@ delete without that scan. A subtitle file is deleted only when it is the one wri
 harness's cue, with the inode recorded when it was written. A queue record goes only when its item is shown gone (its
 DELETE answered 2xx, or a read of it answers 404); a run killed before the item id was recorded removes every item the
 queue lists. An audio or subtitle selection is only sent when it differs (each one is stored as the account's own
-preference for the file).
+preference for the file), and only over the stream the harness chose. A removed subtitle's record goes once Plex no
+longer lists the stream the run saw for it (the stream's id is in the record); a subtitle someone else added in the
+meantime is not waited for. A record whose run never saw the stream waits until no new stream is listed that can be the
+written file's (by the file it names, else its language and codec).
 
 Each scenario ends within `E2E_PARITY_CAP_S` (900 s; the offload side gets 55 % of it, the control the rest) and prints
 PASS or FAIL lines (INFO for a line that compared nothing, or an optional feature both sides lack), its runtime, and the
