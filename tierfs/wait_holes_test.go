@@ -124,3 +124,33 @@ func TestFillViewReplacedFileStartsAgain(t *testing.T) {
 		t.Fatalf("view kept the old file: have=%v failed=%v", v.have, v.isFailed())
 	}
 }
+
+// The promote rebuilds the stub (a new inode) after a player opened it, then fills the middle of
+// the new file. The open handle must follow the path, not hand the player the old file's holes.
+func TestWaitReplacedStubIsFollowedNotZeros(t *testing.T) {
+	w := wSetup(t)
+	h := w.open(t)
+	off := w.m.HeadLen + 5*w.m.ChunkSize
+	old, err := os.ReadFile(w.m.StubPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a new stub: same bytes (holes included as zeros would hide the bug, so punch via truncate)
+	tmp := w.m.StubPath + ".new"
+	nf, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nf.Truncate(w.m.Size)
+	nf.WriteAt(old[:w.m.HeadLen], 0)
+	nf.WriteAt(old[w.m.Size-w.m.TailLen:], w.m.Size-w.m.TailLen)
+	nf.Close()
+	if err := os.Rename(tmp, w.m.StubPath); err != nil {
+		t.Fatal(err)
+	}
+	w.promoteChunk(t, off) // fills the NEW inode and lists the chunk
+	b, errno := w.readAs(ctxPid(playerPid), h, off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("read after the stub was replaced: errno=%v ok=%v", errno, bytes.Equal(b, w.data[off:off+4096]))
+	}
+}

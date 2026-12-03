@@ -38,7 +38,7 @@ const (
 func (h *handle) holeIn(off, n int64) bool {
 	h.seekMu.Lock()
 	defer h.seekMu.Unlock()
-	fd := int(h.stub.Fd())
+	fd := int(h.stubFile().Fd())
 	end := off + n
 	for pos := off; pos < end; {
 		d, err := syscall.Seek(fd, pos, seekData)
@@ -132,8 +132,48 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) error {
 			return err
 		}
 	}
-	_, err := h.stub.ReadAt(p, off)
+	// The promote may have replaced the stub (a rebuilt head or tail) after this handle
+	// opened it, and then filled the middle of the new file: the chunks are listed, yet the
+	// old inode this handle holds still has holes there. Follow the path to the new file.
+	if h.holeIn(off, int64(len(p))) {
+		if !h.reopenStub() || h.holeIn(off, int64(len(p))) {
+			h.srv.m.WaitFailed.Add(1)
+			return errNoData
+		}
+	}
+	_, err := h.stubFile().ReadAt(p, off)
 	return err
+}
+
+func (h *handle) stubFile() *os.File {
+	h.stubMu.RLock()
+	defer h.stubMu.RUnlock()
+	return h.stub
+}
+
+// reopenStub opens the stub path again when it is another file than the one this handle
+// holds, and reports whether it switched. The old file stays open until Release.
+func (h *handle) reopenStub() bool {
+	cur := h.stubFile()
+	f, err := os.OpenFile(h.m.StubPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	fi, err1 := f.Stat()
+	old, err2 := cur.Stat()
+	if err1 != nil || err2 != nil || !fi.Mode().IsRegular() || fi.Size() != h.m.Size || os.SameFile(fi, old) {
+		f.Close()
+		return false
+	}
+	h.stubMu.Lock()
+	defer h.stubMu.Unlock()
+	if h.closed.Load() {
+		f.Close()
+		return false
+	}
+	h.oldStubs = append(h.oldStubs, h.stub)
+	h.stub = f
+	return true
 }
 
 func (h *handle) waitChunks(ctx context.Context, first, last, off, n int64) error {
