@@ -144,6 +144,13 @@ def test_a_torrent_that_starts_during_qualify_stops_the_demote(w):
     assert len([c for c in w.calls if c[0] == "gate"]) == 2  # before and after qualify
 
 
+@pytest.fixture(autouse=True)
+def _reads_count(monkeypatch):
+    """These tests prove the access-time mechanism itself, under the rule for a library also
+    played outside Plex. The default rule (plex) is proved in test_idle_clock_readers."""
+    monkeypatch.setenv("TIERING_ATIME_COUNTS", "always")
+
+
 EVE = NIGHT - 8 * 3600  # 19:00 the evening before: outside the demote window
 
 

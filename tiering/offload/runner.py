@@ -1193,7 +1193,30 @@ class Runner:
         d = self._kv_get(db, "local_atimes", {})
         return {str(k): float(v) for k, v in d.items()} if isinstance(d, dict) else {}
 
-    def _local_reads(self, db, now, rows, id_to_rk, added=None) -> dict:
+    def _atimes_update(self, db, drop, put):
+        """Drop and set entries of `local_atimes` in one atomic read-modify-write, so a note
+        another thread or process made meanwhile (a promote or qualify rebasing its file)
+        is not written over with a stale copy."""
+        if not (drop or put) or not self.cfg.apply:
+            return
+
+        def fn(cur):
+            cur = {str(k): float(v) for k, v in cur.items()} if isinstance(cur, dict) else {}
+            for k in drop:
+                cur.pop(k, None)
+            cur.update(put)
+            return cur
+
+        f = getattr(self.state, "kv_update", None)
+        try:
+            if f is not None:
+                f(db, "local_atimes", fn, {})
+            else:
+                self._kv_set(db, "local_atimes", fn(self._atimes_load(db)))
+        except Exception as e:
+            log.error("kv write local_atimes failed: %s", type(e).__name__)
+
+    def _local_reads(self, db, now, rows, id_to_rk, added=None, plex_ok=False) -> dict:
         """{rating key: time} for whole files someone read since we last looked. tierfs sees
         only reads of an offloaded file; a download or sync of a file that is still whole
         leaves nothing but its access time. We note each whole file's access time, and a later
@@ -1203,7 +1226,17 @@ class Runner:
         modification time or its row's creation is Plex analysing a new import and is only
         noted. A read is looked for every ATIME_EVERY, and only counts
         when the file system updates access times (relatime does, at most once a day per
-        file, which is enough here)."""
+        file, which is enough here).
+
+        An access time cannot tell a player from a backup, hash, scrub or integrity tool that
+        reads every file each night; counting those would restart every idle clock nightly
+        and nothing would ever be offloaded. TIERING_ATIME_COUNTS decides: `plex` (default)
+        counts such a read only when Plex could not be asked (`plex_ok` False: keep the file
+        local); when Plex answered for every account its history, in-progress and sessions
+        are the record of a play and a read that only atime shows is not one. `always` keeps
+        the old rule, for a library that is also played outside Plex."""
+        counts = (os.environ.get("TIERING_ATIME_COUNTS") or "plex").strip().lower() == "always" \
+            or not plex_ok
         # Between checks only a file we have not seen yet is looked at, to note its time:
         # a file that appears just after a check must not wait a whole interval for it.
         limited = self.atime_last is not None and now - self.atime_last < ATIME_EVERY
@@ -1213,7 +1246,7 @@ class Runner:
         with self.atime_mu:
             seen = self._atimes_load(db)
             ids = {r["id"] for r in rows}
-            new = {k: v for k, v in seen.items() if k in ids}
+            new = dict(seen)
             busy = self.promote_running | self.demote_running | self.reading
             for r in rows:
                 id = r["id"]
@@ -1233,11 +1266,11 @@ class Runner:
                 rk = id_to_rk.get(id) or r.get("rating_key")
                 landed = max(ls.st_mtime, float((added or {}).get(str(rk)) or 0))
                 if base is not None and at > base + ATIME_SLACK and at > landed + IMPORT_GRACE:
-                    if rk is not None:
+                    if rk is not None and counts:
                         out[str(rk)] = max(out.get(str(rk), 0.0), min(at, now))
                 new[id] = self._arm_atime(found[0], ls)
-            if new != seen:
-                self._kv_set(db, "local_atimes", new)
+            self._atimes_update(db, [k for k in seen if k not in ids],
+                                {k: v for k, v in new.items() if seen.get(k) != v})
         for rk, ts in out.items():
             log.info("a read of a whole file (rk=%s) restarts its idle clock", rk)
         return out
@@ -1269,9 +1302,7 @@ class Runner:
             if not stat_mod.S_ISREG(ls.st_mode):
                 return
             with self.atime_mu:
-                cur = self._atimes_load(db)
-                cur[id] = self._arm_atime(found[0], ls)
-                self._kv_set(db, "local_atimes", cur)
+                self._atimes_update(db, (), {id: self._arm_atime(found[0], ls)})
         except Exception as e:
             log.error("noting an access time failed: %s", type(e).__name__)
 
@@ -2423,7 +2454,7 @@ class Runner:
                 complete = False
                 log.error("tierfs events read failed: %s", type(e).__name__)
         added = {rk: it.get("addedAt") for rk, it in by_rk_item.items()}
-        for rk, ts in self._local_reads(db, now, rows, id_to_rk, added).items():
+        for rk, ts in self._local_reads(db, now, rows, id_to_rk, added, complete).items():
             synced[rk] = max(synced.get(rk, 0.0), ts)
         plays = list(data["plays"] or [])
         for p in data["progress"] or []:

@@ -102,6 +102,10 @@ class FakeState:
     def kv_set(self, db, key, value):
         self.kv[key] = json.loads(json.dumps(value))
 
+    def kv_update(self, db, key, fn, default=None):
+        self.kv[key] = json.loads(json.dumps(fn(self.kv.get(key, default))))
+        return self.kv[key]
+
     def last_plays(self, db):
         return dict(self.plays_seen)
 
