@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import time
@@ -27,8 +28,8 @@ def test_history_join_imported_with_timings():
     lines = c.process_history("radarr", recs, st, NOW)
     assert len(lines) == 1
     ln = lines[0]
-    assert ln.startswith("media_grab,app=radarr,client=Deluge,indexer=Idx\\ One,outcome=imported,protocol=torrent,"
-                         "quality=WEBDL-1080p ")
+    assert ln.startswith("media_grab,app=radarr,client=Deluge,freeleech=0,indexer=Idx\\ One,outcome=imported,protocol=torrent,"
+                         "quality=WEBDL-1080p,resolution=1080p ")
     assert "size_bytes=1000i" in ln and "release_to_grab_min=10.0" in ln and "grab_to_import_min=30.0" in ln
     assert st["last_id"] == 2 and st["pending"] == {} and st["torrents"][HASH] == ["radarr", g]
     ts = int(ln.rsplit(" ", 1)[1])
@@ -69,6 +70,56 @@ def test_history_season_pack_one_point_and_usenet_protocol():
 def test_history_no_titles_hashes_in_tags():
     lines = c.process_history("radarr", [rec(1, "grabbed", NOW - 900), rec(2, "downloadFailed", NOW - 10)], {}, NOW)
     assert HASH not in lines[0] and HASH.upper() not in lines[0]
+
+
+@pytest.mark.parametrize("flags,want", [
+    (1, "1"), (129, "1"), (2, "0"), (256, "0"), (0, "0"), (None, "0"),
+    ("1", "1"), ("129", "1"), ("128", "0"), ("512", "0"),
+    ("G_Freeleech", "1"), ("G_Freeleech, G_Scene", "1"), ("G_Scene, G_Freeleech", "1"),
+    ("G_Freeleech75", "0"), ("G_Freeleech25, G_Scene", "0"), ("G_Scene", "0"), ("", "0"), ("none", "0"),
+    ("Freeleech", "1"), ("Internal, Freeleech", "1"), ("Freeleech75", "0"), ("Freeleech25, Scene", "0"), ("Halfleech", "0"),
+])
+def test_freeleech_forms(flags, want):
+    assert c.freeleech_of(flags) == want
+    ln = c.process_history("radarr", [rec(1, "grabbed", NOW - 900, indexerFlags=flags),
+                                      rec(2, "downloadFailed", NOW - 10)], {}, NOW)[0]
+    assert f",freeleech={want}," in ln
+
+
+def test_freeleech_missing_flags_key():
+    ln = c.process_history("sonarr", [rec(1, "grabbed", NOW - 900), rec(2, "downloadFailed", NOW - 10)], {}, NOW)[0]
+    assert ",freeleech=0," in ln
+
+
+@pytest.mark.parametrize("quality,want", [
+    ({"quality": {"resolution": 2160, "name": "x"}}, "2160p"),
+    ({"quality": {"resolution": 4320}}, "2160p"),
+    ({"quality": {"resolution": 1080}}, "1080p"),
+    ({"quality": {"resolution": 720}}, "720p"),
+    ({"quality": {"resolution": 480}}, "sd"),
+    ({"quality": {"resolution": 576}}, "sd"),
+    ({"quality": {"resolution": 0, "name": "WEBDL-2160p"}}, "2160p"),
+    ({"quality": {"resolution": 0, "name": "Bluray-1080p"}}, "1080p"),
+    ({"quality": {"name": "HDTV-720p"}}, "720p"),
+    ({"quality": {"resolution": 0, "name": "DVD-480p"}}, "sd"),
+    ({"quality": {"resolution": 0, "name": "SDTV-576p"}}, "sd"),
+    ({"quality": {"resolution": 0, "name": "Unknown"}}, "unknown"),
+    ({"quality": {}}, "unknown"), ({}, "unknown"), (None, "unknown"),
+])
+def test_resolution_mapping(quality, want):
+    assert c.resolution_of(quality) == want
+
+
+def test_grab_line_old_pending_entry_without_new_keys():
+    old = {"t": NOW - 20 * 86400, "app": "radarr", "protocol": "torrent", "indexer": "Idx One", "client": "Deluge",
+           "quality": "WEBDL-1080p", "size": 1000, "r2g": None, "did": HASH}
+    st = {"last_id": 5, "pending": {HASH: old}, "torrents": {}}
+    lines = c.process_history("radarr", [], st, NOW)
+    assert len(lines) == 1 and st["pending"] == {}
+    assert "resolution=unknown" in lines[0] and "freeleech=unknown" in lines[0] and "outcome=pending" in lines[0]
+    out = []
+    c.grab_line(old, "imported", 5.0, out)
+    assert "resolution=unknown" in out[0] and "freeleech=unknown" in out[0]
 
 
 def test_protocol_fallbacks():
@@ -263,3 +314,60 @@ def test_require_names_vars_only():
         c.require({}, "radarr", "A_URL", "B_URL")
     assert "A_URL or B_URL" in str(e.value)
     assert c.require({"B_URL": " http://h "}, "radarr", "A_URL", "B_URL") == "http://h"
+
+
+# ---- media_release_lag
+def lag_row(**kw):
+    r = {"ts": "2027-01-15T10:00:00Z", "type": "movie", "resolution": "1080p", "freeleech": 1, "arr_item_id": 42,
+         "on_usenet_same_res": True, "on_usenet_any_res": True, "lag_s": 60, "lag_any_res_s": 30,
+         "usenet_minus_grab_s": -5, "grab_minus_publish_s": 120}
+    r.update(kw)
+    return json.dumps(r)
+
+
+def test_release_lag_row_and_bad_lines(tmp_path):
+    (tmp_path / "20270115.jsonl").write_text(
+        lag_row() + "\nnot json\n" + json.dumps({"type": "movie", "grab_minus_publish_s": 1}) + "\n"
+        + json.dumps({"ts": "2027-01-15T10:00:00Z"}) + "\n")
+    (tmp_path / "notes.jsonl").write_text(lag_row())
+    lines, seen, bad = c.read_release_lag(str(tmp_path), {})
+    assert bad == 3 and len(lines) == 1 and list(seen) == ["20270115.jsonl"]
+    ln = lines[0]
+    assert ln.startswith("media_release_lag,freeleech=1,resolution=1080p,type=movie ")
+    assert "arr_item_id=42i" in ln and "lag_s=60i" in ln and "on_usenet_same_res=1i" in ln
+    assert "arr_item_id" not in ln.split(" ")[0]
+
+
+def test_release_lag_null_lags_omitted_and_unknown_tags(tmp_path):
+    (tmp_path / "20270115.jsonl").write_text(lag_row(
+        lag_s=None, lag_any_res_s=None, usenet_minus_grab_s=None, on_usenet_same_res=False,
+        resolution="4k", type="clip", freeleech=2) + "\n")
+    lines, _, bad = c.read_release_lag(str(tmp_path), {})
+    assert bad == 0 and len(lines) == 1
+    ln = lines[0]
+    assert ln.startswith("media_release_lag,freeleech=unknown,resolution=unknown,type=unknown ")
+    assert "lag_s" not in ln and "lag_any_res_s" not in ln and "usenet_minus_grab_s" not in ln
+    assert "on_usenet_same_res=0i" in ln and "grab_minus_publish_s=120i" in ln
+
+
+def test_release_lag_same_second_distinct_and_idempotent(tmp_path):
+    (tmp_path / "20270115.jsonl").write_text(lag_row(arr_item_id=1) + "\n" + lag_row(arr_item_id=2) + "\n")
+    a, _, _ = c.read_release_lag(str(tmp_path), {})
+    b, _, _ = c.read_release_lag(str(tmp_path), {})
+    assert a == b and len({x.rsplit(" ", 1)[1] for x in a}) == 2
+
+
+def test_release_lag_changed_then_unchanged(tmp_path):
+    f = tmp_path / "20270115.jsonl"
+    f.write_text(lag_row() + "\n")
+    lines, seen, _ = c.read_release_lag(str(tmp_path), {})
+    assert len(lines) == 1
+    lines, seen2, _ = c.read_release_lag(str(tmp_path), seen)
+    assert lines == [] and seen2 == seen
+    f.write_text(lag_row() + "\n" + lag_row(arr_item_id=7) + "\n")
+    lines, seen3, _ = c.read_release_lag(str(tmp_path), seen2)
+    assert len(lines) == 2 and seen3 != seen2
+
+
+def test_release_lag_missing_dir_quiet(tmp_path):
+    assert c.read_release_lag(str(tmp_path / "nope"), {"x": [1, 2]}) == ([], {"x": [1, 2]}, 0)
