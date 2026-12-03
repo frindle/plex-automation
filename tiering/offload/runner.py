@@ -51,6 +51,7 @@ REGISTER_LEAD = 3600.0  # register this long before the demote window opens
 REGISTER_RETRY = 600.0  # a register an arr or Plex did not answer is tried again this much later
 REGISTER_TRIES = 4  # tries a night for that case; the alert goes out when the last one fails
 UNSURE_RETRY = 2700.0  # a demote the indexers or AltMount could not answer for (nzb_/import_unsure) is tried again this much later
+SUSPECT_ALERT_ROWS = 3  # rows AltMount failed on a night, with every article on our provider, before it is called in trouble
 UNSURE_TRIES = 3  # qualify tries a night for that case, so one indexer blip does not cost the night
 PROTECTED_COLUMNS = ("id", "state", "created_ts", "updated_ts", "lib_path")
 REGISTER_BAD_FRAC = 0.05  # missing_local + ambiguous over this share of listed fails register (on_pool is not counted)
@@ -2903,6 +2904,18 @@ class Runner:
                        if isinstance(v, dict) and not v.get("ok", True)}
                 st.log_event(db, id, "qualify_failed", {"reasons": list(q.reasons), **(
                     {"steps": bad} if bad else {})})
+                if list(q.reasons) == ["altmount_suspect"]:
+                    # AltMount failed an upload our provider holds whole: not tried again tonight
+                    # and not "unreachable". One row is the release's doing as likely as AltMount's;
+                    # the same night on several rows is AltMount in trouble: one alert.
+                    with self.mu:
+                        rows = n.setdefault("suspect", [])
+                        if id not in rows:
+                            rows.append(id)
+                        count = len(rows)
+                        self._save_night()
+                    if count >= SUSPECT_ALERT_ROWS:
+                        self._once("altmount_suspect", f"night {n['start']}", rows=count)
                 if list(q.reasons) in (["no_exact_nzb"], ["no_importable_nzb"]):
                     with self.mu:
                         self.nzb_miss[str(id)] = now

@@ -52,7 +52,7 @@ import xml.etree.ElementTree as ET
 from xml.etree.ElementTree import ParseError
 
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
-from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, archive_nzb, nzb_segment_ids, parse_resolution,
+from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, Release, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches, edition_of, language_tags)
 from .newznab import _after_title, _clean as _nz_clean
 from .nntp_stat import NntpUnavailable, ProviderCfg
@@ -62,7 +62,9 @@ from . import rar_peek
 _ERRORS = (AltMountError, NewznabError, NntpUnavailable, OSError, ParseError,
            EOFError, zlib.error, ValueError)
 MAX_IMPORT_TRIES = 3  # exact NZBs one qualify grabs and imports before the row is called not importable
-RELEASE_FAULT = ("passworded", "no_media")  # import failures that are the release's own, whatever our providers say
+MAX_GRABS = MAX_IMPORT_TRIES + 1  # NZB grabs of one qualify, struck and imported ones together
+RELEASE_FAULT = ("passworded", "no_media", "rar_unreadable")  # import failures that are the release's own, whatever our providers say
+MISSING_STRIKE_FRACTION = 0.01  # an NZB is gone when this share of its articles is missing (twice)
 MAX_FAILED_GRABS = 3  # failed NZB grabs for one row before it is called unsure
 GRAB_FAILED_NIGHTS = 3  # nights in a row a row's own grabs fail before it is called a miss
 _READ = 1 << 20
@@ -524,6 +526,21 @@ def _same_samples(reader, remote_path: str, lib_path: str, size: int) -> bool:
     return True
 
 
+def content_key(raw: bytes) -> str:
+    """One upload, whichever indexer lists it: a hash of its sorted message-ids."""
+    try:
+        ids = sorted(nzb_segment_ids(raw))
+    except ParseError:
+        return hashlib.sha256(raw).hexdigest()
+    return hashlib.sha256("\n".join(ids).encode()).hexdigest()
+
+
+def _content_rel(key: str) -> Release:
+    """A stand-in listing for an upload's content key, so strikes (and doubts) about the upload
+    are kept by the indexers' own mark store."""
+    return Release(title="", guid=key, size=0, indexer="nzb-content", resolution=0)
+
+
 def _strike(indexers, rel, ttl: float | None = None) -> None:
     """An unusable NZB (bad byte counts, the wrong size, an upload that is not L) marks its
     listing bad at once, until BAD_TTL_S (or ``ttl`` seconds) passes, when the client keeps
@@ -975,10 +992,24 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     pending: list = []  # exact listings not grabbed yet, for the next try after a failed import
     pw_info: dict = {}  # passworded listings skipped before any import
     peeked = ["unknown"]  # what the RAR peek said of the NZB now in hand
+    grabs = [0]  # NZB grabs of this qualify (whatever became of them): at most MAX_GRABS
 
     def peek_cfg():
         return next((getattr(c, "cfg", None) for c in (stat_primary, stat_secondary)
                      if isinstance(getattr(c, "cfg", None), ProviderCfg)), None)
+
+    def reject(why):
+        pw_info[why] = pw_info.get(why, 0) + 1
+        pw_info.setdefault("rejected", [])
+        if len(pw_info["rejected"]) < MAX_REJECTED:
+            pw_info["rejected"].append({"why": why})
+
+    def strike_upload(rel, raw, ttl=None):
+        """The listing and the upload itself (by content, so a copy on another indexer is not
+        grabbed and imported again) are struck."""
+        if rel is not None:
+            _strike(indexers, rel, ttl)
+        _strike(indexers, _content_rel(content_key(raw)), ttl)
 
     def encrypted_nzb(raw, rel) -> bool:
         """Peek at the first RAR volume's first article: an encrypted set is struck and never
@@ -986,32 +1017,54 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         peeked[0] = rar_peek.peek(raw, peek_cfg())
         if peeked[0] != "encrypted":
             return False
-        _strike(indexers, rel)
-        pw_info["passworded"] = pw_info.get("passworded", 0) + 1
-        pw_info.setdefault("rejected", [])
-        if len(pw_info["rejected"]) < MAX_REJECTED:
-            pw_info["rejected"].append({"why": "passworded"})
+        strike_upload(rel, raw, LOOSE_REFUTED_TTL_S)
+        reject("passworded")
         return True
 
-    def gone_nzb(raw, rel) -> bool:
-        """Our own STAT of every article, before AltMount is asked: an NZB whose articles are
-        missing is struck and never imported. A provider that cannot be asked fails open."""
+    stat_ok: dict = {}  # content key -> the primary's answer for an NZB that had every article
+
+    def stat_once(raw):
+        os.makedirs(archive_dir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=archive_dir, prefix=".stat-", suffix=".nzb")
         try:
-            ok = _stat_ok(raw, present((("secondary", stat_secondary), ("primary", stat_primary))),
-                          archive_dir, {})
-        except _ERRORS:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            return stat_primary(tmp)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    def gone_nzb(raw, rel) -> bool:
+        """Our own STAT on the primary provider, before AltMount is asked. An NZB with at least
+        MISSING_STRIKE_FRACTION of its articles missing, twice running (one 430 is not enough),
+        is struck and never imported. A provider that cannot be asked fails open."""
+        if stat_primary is None:
             return False
-        if ok is not False:
+        try:
+            res = stat_once(raw)
+            if res["total"] and not res["missing"]:
+                stat_ok[content_key(raw)] = res
+                return False
+            if res["total"] and res["missing"] / res["total"] < MISSING_STRIKE_FRACTION:
+                return False
+            res = stat_once(raw)  # the recheck
+            if res["total"] and res["missing"] / res["total"] < MISSING_STRIKE_FRACTION:
+                return False
+        except Exception:  # noqa: BLE001  # an unreachable provider says nothing about the articles
             return False
-        _strike(indexers, rel)
-        pw_info["missing_articles"] = pw_info.get("missing_articles", 0) + 1
-        pw_info.setdefault("rejected", [])
-        if len(pw_info["rejected"]) < MAX_REJECTED:
-            pw_info["rejected"].append({"why": "missing_articles"})
+        strike_upload(rel, raw)
+        reject("missing_articles")
         return True
 
     def unusable_nzb(raw, rel) -> bool:
-        """Struck before any import: articles missing on our providers, then an encrypted RAR."""
+        """Struck, and never imported: an upload struck before (on another indexer, say),
+        articles missing on our provider, an encrypted RAR set."""
+        is_bad = getattr(indexers, "is_bad", None)
+        if is_bad and is_bad(_content_rel(content_key(raw))):
+            _strike(indexers, rel)
+            return True
         return gone_nzb(raw, rel) or encrypted_nzb(raw, rel)
     try:
         if nzb_path and os.path.exists(nzb_path):
@@ -1054,8 +1107,14 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 pw_info.update(passworded=skipped,
                                rejected=[{"why": "passworded"}] * min(skipped, MAX_REJECTED))
             for i, rel in enumerate(cands):
+                if grabs[0] >= MAX_GRABS:
+                    break
                 try:
+                    grabs[0] += 1
                     nzb_bytes = indexers.fetch_nzb(rel)
+                    if (res := bad_nzb(nzb_bytes, rel)) is not None:  # the size check first
+                        note_attempt("reset")
+                        return res
                     if unusable_nzb(nzb_bytes, rel):
                         nzb_bytes = None
                         continue
@@ -1114,8 +1173,6 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 # "not on any indexer" only after a complete search; else try again later
                 return fail("nzb", "nzb_unsure" if unsure else "no_exact_nzb", **pw_info)
             note_attempt("reset")
-            if (res := bad_nzb(nzb_bytes, grabbed)) is not None:
-                return res
             nzb_path = archive_nzb(nzb_bytes, archive_dir, name)
             steps["nzb"] = {"ok": True, "reused": False, **({"via": via} if via else {}), **pw_info,
                               "peek": peeked[0]}
@@ -1129,24 +1186,29 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
 
     def next_exact():
         """Grab the next exact listing after a failed import: (bytes, listing) or
-        (None, why) when the tries are spent or one could not be grabbed, (None, None) when
-        no listing is left."""
+        (None, why) when one could not be grabbed, (None, None) when no listing is left or the
+        tries or grabs are spent. A pending listing struck since (the same upload on another
+        indexer, say) is passed over: no grab, no failed try."""
         trouble = 0
-        while pending and tries < MAX_IMPORT_TRIES:
+        while pending and tries < MAX_IMPORT_TRIES and grabs[0] < MAX_GRABS:
             rel = pending.pop(0)
             try:
                 raw = indexers.fetch_nzb(rel)
+            except BadRelease:
+                continue
             except GrabBudgetSpent:
                 return None, "grab budget spent"
             except ItemFailed:
+                grabs[0] += 1
                 trouble += 1  # no NZB behind that listing: the next one
                 if trouble >= MAX_FAILED_GRABS:
                     return None, "grabs failed"
                 continue
             except NewznabError:
                 return None, "indexer failed"
+            grabs[0] += 1
             try:
-                bad = nzb_problem(raw, local_size)
+                bad = nzb_problem(raw, local_size)  # the size check before any STAT
             except ParseError:
                 bad = "unparsable"
             if bad is not None:
@@ -1156,20 +1218,6 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 continue
             return raw, rel
         return None, None
-
-    def own_check(path) -> str:
-        """Our own providers on the NZB AltMount failed: "missing" when one says an article
-        is gone, "present" when every provider asked has them all, else "unknown"."""
-        ran = 0
-        for _label, fn in present((("secondary", stat_secondary), ("primary", stat_primary))):
-            try:
-                res = fn(path)
-            except _ERRORS:
-                return "unknown"
-            if res["missing"] or res["total"] == 0:
-                return "missing"
-            ran += 1
-        return "present" if ran else "unknown"
 
     while True:
         try:
@@ -1191,17 +1239,24 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 # AltMount cannot import this exact upload (the release's fault, not
                 # AltMount's): struck, and the next exact listing is tried, up to
                 # MAX_IMPORT_TRIES in all
-                if word not in RELEASE_FAULT and own_check(nzb_path) != "missing":
-                    # AltMount's own segment/RAR/validation failure, and our providers do not
-                    # see the articles missing (or cannot say): AltMount's fetch may be what is
-                    # broken, so nothing is struck and the row is tried later
-                    return fail("import", "import_unsure", why="altmount failed, articles seem present",
-                                altmount_suspect=True, error=type(e).__name__, **tell)
-                _strike(indexers, grabbed)
+                if word not in RELEASE_FAULT:
+                    # AltMount's own segment/validation failure (or one it cannot name) on an
+                    # upload our provider holds whole: AltMount's fetch may be what is broken,
+                    # so nothing is struck the first night. A second night's doubt about the
+                    # same upload (by content, whichever indexer lists it) strikes it. The
+                    # runner does not retry tonight nor treat AltMount as unreachable.
+                    sus = getattr(indexers, "suspect", None)
+                    if not (sus and sus(_content_rel(content_key(nzb_bytes)))):
+                        return fail("import", "altmount_suspect", why="altmount failed, articles seem present",
+                                    altmount_suspect=True, error=type(e).__name__, **tell)
+                strike_upload(grabbed, nzb_bytes, LOOSE_REFUTED_TTL_S if word in RELEASE_FAULT else None)
                 raw, rel = next_exact()
                 if raw is not None:
                     nzb_bytes, grabbed, own_link, tries = raw, rel, rel.link, tries + 1
-                    nzb_path = archive_nzb(nzb_bytes, archive_dir, name)
+                    try:
+                        nzb_path = archive_nzb(nzb_bytes, archive_dir, name)
+                    except _ERRORS as ae:
+                        return fail("nzb", "nzb_error", error=type(ae).__name__)
                     fields["nzb_path"] = nzb_path
                     continue
                 if rel is None:  # every listing there was (or the tries allowed) is spent
@@ -1317,7 +1372,9 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     # 4. every segment on both providers
     for label, fn in present((("secondary", stat_secondary), ("primary", stat_primary))):
         try:
-            res = fn(nzb_path)
+            # the primary already counted this very NZB before the import: not asked again
+            res = (stat_ok.get(content_key(nzb_bytes)) if label == "primary" and nzb_bytes else None) \
+                or fn(nzb_path)
         except NntpUnavailable as e:
             return fail(f"stat_{label}", f"stat_unavailable_{label}", kind=e.kind)
         except _ERRORS as e:

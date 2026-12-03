@@ -589,6 +589,13 @@ class NewznabClient:
                 self._bad.popitem(last=False)
             self._save_state()
 
+    def suspect(self, rel: Release) -> bool:
+        """A doubtful mark (not proof): it counts as bad only when a second one comes at least
+        ``BAD_CONFIRM_S`` after the first, as for a missing NZB. True once confirmed. Meant for
+        a key that is never fetched (so no valid NZB clears it)."""
+        self._mark_bad(rel)
+        return self.is_bad(rel)
+
     def _clear_bad(self, rel: Release) -> None:
         """A valid NZB came back: forget any strikes against the release."""
         self._refresh()

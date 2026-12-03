@@ -4,7 +4,6 @@ Seen live: the row's exact release went to AltMount, whose history slot came bac
 "failed to iterate RAR archive ...: rardecode: bad volume number". The reason was thrown
 away, nothing was struck, and every night the same release was grabbed and imported again."""
 import os
-import pathlib
 import sys
 
 import pytest
@@ -16,12 +15,15 @@ sys.path.insert(0, os.path.join(HERE, "..", ".."))
 from fakes_intake import make_nzb  # noqa: E402
 from test_usenet_read import yenc  # noqa: E402
 from test_import_unsure import _rig  # noqa: E402
-from test_loose_candidates import run_keeping_strikes  # noqa: E402
+from test_loose_candidates import Wall, run_keeping_strikes  # noqa: E402
 from test_qualify import APIKEY, IDS, REL, World  # noqa: E402
 from tiering.offload import altmount as am  # noqa: E402
+from tiering.offload import newznab as nz  # noqa: E402
 from tiering.offload import qualify as q  # noqa: E402
 from tiering.offload import rar_peek  # noqa: E402
 from tiering.offload import runner  # noqa: E402
+from tiering.offload import state as st  # noqa: E402
+from test_import_unsure import _alerts  # noqa: E402
 
 DAY = 86400.0
 RAR_MSG = ('failed to iterate RAR archive "Some.Made.Up.Release.1080p-GRP": '
@@ -112,21 +114,111 @@ def test_tries_are_bounded(world, tmp_path):
 
 
 @pytest.mark.parametrize("msg", [
-    RAR_MSG,
     "fast-fail segment check failed: no regular files were successfully processed "
     "(all files failed validation)",
-    "First segment has no data"])
-def test_altmount_failure_with_articles_present_is_unsure_not_struck(world, tmp_path, msg):
-    """Our own providers hold every article: AltMount's fetch is what failed, not the release."""
+    "First segment has no data",
+    "something unheard of"])
+def test_altmount_failure_with_articles_present_is_suspect_then_struck(world, tmp_path, msg):
+    """Our own providers hold every article: AltMount's fetch may be what failed. The first
+    night nothing is struck; the same listing failing a night later is."""
     another_upload(world, "exact2", "two")
     world.am.fail, world.am.fail_message = True, msg
-    r = run_keeping_strikes(world, tmp_path)
-    assert r.reasons == ["import_unsure"]
+    wall = Wall()
+    r = run_keeping_strikes(world, tmp_path, wall=wall)
+    assert r.reasons == ["altmount_suspect"]
     imp = r.steps["import"]
-    assert imp["altmount_suspect"] is True and imp["import_fail"] in ("rar_unreadable", "missing_articles")
+    assert imp["altmount_suspect"] is True and imp["import_fail"] in ("missing_articles", "other")
     assert "struck" not in imp and len(world.am.uploads) == 1
+    wall.t += DAY  # the second suspect night: now it counts against that upload
+    r = run_keeping_strikes(world, tmp_path, wall=wall)
+    assert world.nz.gets[:3] == ["exact", "exact", "exact2"]
+    assert r.reasons == ["altmount_suspect"]  # the next listing is on its first suspect night
+    wall.t += DAY
+    run_keeping_strikes(world, tmp_path, wall=wall)
+    assert "exact" not in world.nz.gets[3:]  # struck: not grabbed again
+
+
+def test_release_fault_is_struck_even_when_our_stat_is_ok(world, tmp_path):
+    another_upload(world, "exact2", "two")
+    world.am.fail, world.am.fail_message = True, "archive is password protected"
+    wall = Wall()
+    r = run_keeping_strikes(world, tmp_path, wall=wall)
+    assert r.reasons == ["no_importable_nzb"] and len(world.am.uploads) == 2
+    wall.t += nz.BAD_TTL_S + DAY  # a release fault is struck for the long TTL
+    r = run_keeping_strikes(world, tmp_path, wall=wall)
+    assert world.nz.gets == ["exact", "exact2"] and len(world.am.uploads) == 2
+
+
+def test_same_upload_on_another_indexer_is_struck_once(world, tmp_path):
+    """Three listings of one upload: one import, one strike, no second import of the bytes."""
+    for g in ("dup1", "dup2"):
+        world.nz.releases[g] = {"title": REL, "nzb": world.nzb}
+    world.am.fail, world.am.fail_message = True, "no media files found"
+    r = run_keeping_strikes(world, tmp_path)
+    assert len(world.am.uploads) == 1
+    assert r.reasons == ["no_importable_nzb"]
+
+
+def test_struck_pending_listing_is_no_grab_and_no_unsure(world, tmp_path):
+    another_upload(world, "exact2", "two")
+    world.am.fail_by_nzb = {world.nzb: "no media files found"}
+    wall = Wall()
+    run_keeping_strikes(world, tmp_path, wall=wall)
+    gets = len(world.nz.gets)
+    wall.t += DAY
+    r = run_keeping_strikes(world, tmp_path, wall=wall)
+    assert "exact" not in world.nz.gets[gets:]  # struck: passed over without a grab
+    assert r.reasons != ["import_unsure"]
+
+
+def test_archive_error_in_the_retry_loop_is_nzb_error(world, tmp_path, monkeypatch):
+    another_upload(world, "exact2", "two")
+    world.am.fail_by_nzb = {world.nzb: "no media files found"}
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(q, "archive_nzb", boom)
+    r = run_keeping_strikes(world, tmp_path)
+    assert r.reasons == ["nzb_error"], r.reasons
+    assert r.steps["nzb"]["error"] == "OSError" or r.steps["import"].get("error") == "OSError"
+
+
+def test_size_is_checked_before_any_stat(world, tmp_path):
+    world.nz.releases["exact"]["nzb"] = make_nzb(["tiny@t"], seg_bytes=10)
+    world.prim.ids = list(world.prim.ids) + ["tiny@t"]
+    before = world.prim.stats
+    r = run_keeping_strikes(world, tmp_path)
+    assert not r.ok and world.prim.stats == before and world.am.uploads == []
+
+
+def test_single_missing_article_under_one_percent_is_not_struck(world, tmp_path):
+    ids = [f"big{i}@t" for i in range(200)]
+    nzb = make_nzb(ids, seg_bytes=len(world.content) * 21 // 20 // 200 + 1)
+    world.nz.releases["exact"]["nzb"] = nzb
+    world.prim.ids = list(world.prim.ids) + ids[1:]  # one of 200: 0.5%
+    world.sec.ids = list(world.sec.ids) + ids
+    r = run_keeping_strikes(world, tmp_path)
+    assert len(world.am.uploads) == 1, r.steps
+
+
+def test_grabs_per_qualify_are_capped(world, tmp_path):
+    for i in range(8):
+        another_upload(world, f"x{i}", f"x{i}_")
+    world.am.fail, world.am.fail_message = True, "no media files found"
     run_keeping_strikes(world, tmp_path)
-    assert world.nz.gets == ["exact", "exact"]  # nothing struck: the same listing again
+    assert len(world.nz.gets) <= q.MAX_IMPORT_TRIES + 1
+
+
+@pytest.mark.parametrize("name", ["Connection.Lost.2020.1080p-GRP", "Timeout.2020.1080p-GRP",
+                                  "Password.Cracker.2020.1080p-GRP", "EOF.2020.1080p-GRP"])
+def test_release_name_words_do_not_make_the_failure_altmounts_own(name):
+    msg = f'failed to iterate RAR archive "{name}": rardecode: bad volume number'
+    assert am.classify_fail(msg, (name,)) == "rar_unreadable"
+    assert am.classify_fail(f"{name}: no media files found", (name,)) == "no_media"
+    assert am.classify_fail(f"Failed: {name}", (name,)) == "other"
 
 
 def test_segment_wording_is_missing_articles():
@@ -317,3 +409,34 @@ def test_missing_first_candidate_goes_to_the_next_without_importing_it(world, tm
     assert world.nz.gets[:2] == ["exact", "exact2"]
     assert len(world.am.uploads) == 1 and r.steps["import"]["ok"] is True
     assert r.steps["nzb"]["missing_articles"] == 1
+
+
+def _three_rows(rig, id):
+    lib = rig.runner.disk[id]
+    for c in ("e", "f"):
+        path = lib + "." + c
+        with open(path, "wb") as fh:
+            fh.write(b"x" * 64)
+        row = dict(st.get(rig.db, id), id=c * 16, lib_path=path)
+        st.upsert(rig.db, row)
+        rig.runner.disk[row["id"]] = path
+    return [id, "e" * 16, "f" * 16]
+
+
+def test_runner_altmount_suspect_is_not_rerun_and_alerts_at_three_rows(tmp_path, monkeypatch):
+    res = q.QualifyResult(False, ["altmount_suspect"], {},
+                          {"import": {"ok": False, "altmount_suspect": True}})
+    rig, id, calls = _rig(tmp_path, monkeypatch, res)
+    try:
+        ids = _three_rows(rig, id)
+        now = rig.clock()
+        for i, rid in enumerate(ids):
+            rig.runner._demote_one(rig.db, rid, now)
+            assert calls.count(rid) == 1, "not tried again the same night"
+            kinds = [a["kind"] for a in _alerts(rig)]
+            assert "altmount_unreachable" not in kinds
+            assert kinds.count("altmount_suspect") == (1 if i == 2 else 0)
+        rig.runner._demote_one(rig.db, ids[0], now)
+        assert [a["kind"] for a in _alerts(rig)].count("altmount_suspect") == 1
+    finally:
+        rig.close()

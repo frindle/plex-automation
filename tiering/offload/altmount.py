@@ -66,31 +66,53 @@ class ImportTimeout(AltMountError):
 
 
 # What AltMount's failed history slot says (``fail_message``), as one word. Table-driven and
-# conservative: the first row with a matching fragment wins, no match is "other". Wording that
-# is AltMount's own trouble (a provider, a connection, a timeout) is not the release's fault.
+# conservative: only AltMount's own error text counts (the release, file and path names in the
+# message are removed first, so a title with "connection" or "password" in it steers nothing),
+# every fragment must match as whole words, the first row with a match wins, no match is
+# "other". Wording that is AltMount's own trouble (a provider, a connection, a timeout) is not
+# the release's fault.
 FAIL_REASONS = ("rar_unreadable", "passworded", "missing_articles", "no_media", "other")
-_OWN_TROUBLE = ("provider", "connection", "connect:", "timeout", "timed out", "deadline exceeded",
-                "no such host", "dial tcp", "i/o timeout", "temporarily unavailable",
-                "too many connections", "unreachable", "eof", "shutting down", "context canceled")
+
+
+def _words(*frags):
+    return tuple(re.compile(r"\b" + f + r"\b") for f in frags)
+
+
+_OWN_TROUBLE = _words(r"providers?", r"connections?", r"timeout", r"timed out", r"deadline exceeded",
+                      r"no such host", r"dial tcp", r"temporarily unavailable", r"unreachable",
+                      r"eof", r"shutting down", r"context canceled") + (re.compile(r"\bconnect:"),)
 _FAIL_TABLE = (
-    ("passworded", ("password", "encrypted")),
-    ("rar_unreadable", ("rardecode", "bad volume", "iterate rar", "rar archive", "unrar")),
-    ("missing_articles", ("missing segment", "missing article", "article not found",
-                          "segments missing", "430 no such", "incomplete", "not enough segments",
-                          "fast-fail segment check", "failed validation", "no data",
-                          "no regular files were successfully processed")),
-    ("no_media", ("no media", "no video", "no valid files", "no files", "no playable")),
+    ("passworded", _words(r"password(?:ed|s)?", r"encrypted")),
+    ("rar_unreadable", _words(r"rardecode", r"bad volume", r"iterate rar", r"rar archive", r"unrar")),
+    ("missing_articles", _words(r"missing (?:segments?|articles?)", r"article not found",
+                                r"segments missing", r"430 no such", r"incomplete",
+                                r"not enough segments", r"fast-fail segment check",
+                                r"failed validation", r"no data",
+                                r"no regular files were successfully processed")),
+    ("no_media", _words(r"no media", r"no video", r"no valid files", r"no files", r"no playable")),
 )
+_QUOTED = re.compile(r'"[^"]*"|`[^`]*`')
+_PATHY = re.compile(r"(?<!\w)(?:[A-Za-z]:)?[\\/][^\s\"]*|\b[\w.\-]+(?:/[\w.\-]+){2,}")
 
 
-def classify_fail(message) -> str | None:
+def _own_text(message, names=()) -> str:
+    """AltMount's own wording: the given names, anything quoted and anything path-like removed."""
+    m = str(message or "")
+    for nm in names:
+        if nm and len(str(nm)) >= 3:
+            m = re.sub(re.escape(str(nm)), " ", m, flags=re.I)
+    return _PATHY.sub(" ", _QUOTED.sub(" ", m)).lower()
+
+
+def classify_fail(message, names=()) -> str | None:
     """One word from FAIL_REASONS for a failed slot's message, or None when the message is
-    AltMount's own trouble (not the release's fault)."""
-    m = str(message or "").lower()
-    if any(w in m for w in _OWN_TROUBLE):
+    AltMount's own trouble (not the release's fault). ``names`` are the release and file names
+    to ignore in the message."""
+    m = _own_text(message, names)
+    if any(r.search(m) for r in _OWN_TROUBLE):
         return None
     for word, frags in _FAIL_TABLE:
-        if any(f in m for f in frags):
+        if any(r.search(m) for r in frags):
             return word
     return "other"
 
@@ -407,7 +429,8 @@ class ImportClient:
                         self._jobs[path] = job_id
                     return path
                 if st == "failed":
-                    word = classify_fail(slot.get("fail_message"))
+                    word = classify_fail(slot.get("fail_message"),
+                                         (release_name, os.path.splitext(release_name)[0]))
                     if word is None:
                         raise AltMountError("altmount trouble while importing")
                     raise ImportFailed("altmount import failed", word)
