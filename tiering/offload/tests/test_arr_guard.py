@@ -491,10 +491,11 @@ def test_names_are_salted_per_db(arr, tmp_path):
 
 def test_without_offloaded_links_nothing_is_held(arr, tmp_path):
     d = st.open_db(str(tmp_path / "fresh.db"))  # a fresh install, or a dry run: no link exists
-    out = arr_guard.tick(d, {}, clients=[("radarr0", arr.client)], healthy=lambda e: False,
-                         now=now())
-    assert out == {"radarr0": "not held: no offloaded links"} and arr.puts == 0
-    assert arr_guard.hold(d, {}, clients=[("radarr0", arr.client)], now=now()) == out
+    checks = []
+    out = arr_guard.tick(d, {}, clients=[("radarr0", arr.client)],
+                         healthy=lambda e: checks.append(1) or False, now=now())
+    assert out == {} and arr.puts == 0 and checks == []  # not even a health call
+    assert arr_guard.hold(d, {}, clients=[("radarr0", arr.client)], now=now()) == {}
     assert arr.puts == 0
     _offloaded(d)
     arr_guard.tick(d, {}, clients=[("radarr0", arr.client)], healthy=lambda e: False, now=now())

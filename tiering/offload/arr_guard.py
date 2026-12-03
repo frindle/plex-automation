@@ -218,8 +218,10 @@ def _tick(db, e, clients, healthy, force_hold, now, links) -> dict:
     notes = _match(db, marks, named, out) if known else {}
     if not named:
         return out
-    ok = False if force_hold else bool((healthy or notify.stack_healthy)(e))
     may_engage = links_exist(db) if links is None else bool(links)
+    if not may_engage and not any(n in marks for n, _k, _c in named):
+        return out  # nothing held and no link to guard (a fresh install, a dry run): no call
+    ok = False if force_hold else bool((healthy or notify.stack_healthy)(e))
     for name, kid, c in named:
         try:
             if name in marks:
@@ -227,12 +229,10 @@ def _tick(db, e, clients, healthy, force_hold, now, links) -> dict:
                     marks[name]["kid"] = kid
                     _save(db, marks)
                 res = _confirm(db, marks, name, c, now) if ok else _reengage(db, marks, name, c)
-            elif ok:
+            elif ok or not may_engage:
                 continue
-            elif may_engage:
-                res = _engage(db, marks, name, kid, c)
             else:
-                res = "not held: no offloaded links"
+                res = _engage(db, marks, name, kid, c)
         except Exception as ex:  # noqa: BLE001  # the record stays: tried again next check
             res = f"failed: {type(ex).__name__}"
         out[name] = f"{notes[name]}; {res}" if name in notes else res
