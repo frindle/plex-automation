@@ -333,7 +333,7 @@ run --restore "$R/m4"; eq "a mount that is not tierfs does not block" "$RC" 0
 setup restore_refuses_running_runner
 run; export RUNNING=false
 mkdir -p "$R/r6"; : >"$R/r6/tiering.db.lock"
-flock "$R/r6/tiering.db.lock" sleep 60 & HOLD=$!
+( exec 7>"$R/r6/tiering.db.lock"; flock 7; exec sleep 60 ) & HOLD=$!
 sleep 0.5
 run --restore "$R/r6"; eq "exit" "$RC" 1
 has "clear message" "runner still holds" "$(LOGF)"
