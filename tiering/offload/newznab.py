@@ -166,6 +166,12 @@ class Release:
     # Found by the episode search's title fallback (the indexer did not know the tvdbid): a
     # same-named show may be in it, so it is never a restore path or a twin
     fallback: bool = field(default=False, compare=False, repr=False)
+    # The indexer's own "password" attribute: 1 or 2 means it says the set is passworded
+    password: int | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def passworded(self) -> bool:
+        return self.password in (1, 2)
 
 
 def load_indexers(raw: str | None = None) -> list[Indexer]:
@@ -393,6 +399,7 @@ class NewznabClient:
         self._clamped = False
         # indexer|guid -> [first, last] wall times of "no NZB" answers (see BAD_CONFIRM_S)
         self._bad: collections.OrderedDict = collections.OrderedDict()
+        self._why: dict[str, str] = {}  # indexer|guid -> the one word a mark was struck for
         self._run_bad: dict[str, collections.OrderedDict] = {}  # indexer -> key -> (t, previous)
         self._sig = None  # (mtime_ns, size, inode) of the state file as last read or written
         self._attempts: dict[str, tuple[float, int]] = {}  # row key -> (last, row-fault nights)
@@ -514,11 +521,13 @@ class NewznabClient:
                 bad[str(k)] = [min(first, last) - shift, last - shift, *ttl]
             attempts = {str(k): (min(float(v[0]), now), int(v[1]))
                         for k, v in (d.get("attempts") or {}).items()}
+            why = {str(k): str(v) for k, v in (d.get("why") or {}).items() if str(k) in bad and v}
         except (OSError, ValueError, TypeError, AttributeError, IndexError):
             return  # no file, or an unreadable one: keep what we have
         self._spent, self._dropped_until, self._errors = spent, dropped, errors
         self._bad = collections.OrderedDict(sorted(bad.items(), key=lambda kv: kv[1][1]))
         self._attempts = attempts
+        self._why = why
         self._sig = sig
         self._clamped = clamped  # the file holds times from the future: write them back
 
@@ -532,6 +541,7 @@ class NewznabClient:
              "dropped": {n: self._to_wall(t) for n, t in self._dropped_until.items() if t > now},
              "errors": {n: c for n, c in self._errors.items() if c},
              "bad": {k: list(v) for k, v in self._bad.items()},
+             "why": {k: w for k, w in self._why.items() if k in self._bad},
              "attempts": {k: list(v) for k, v in self._attempts.items()}}
         tmp = f"{self._state_path}.{uuid.uuid4().hex}.tmp"
         try:
@@ -555,7 +565,7 @@ class NewznabClient:
         ident = rel.guid or hashlib.sha256(rel.link.encode()).hexdigest()
         return f"{rel.indexer}|{ident}"
 
-    def _mark_bad(self, rel: Release) -> None:
+    def _mark_bad(self, rel: Release, why: str | None = "no_nzb") -> None:
         """A strike: this release had no NZB just now. It counts as bad (``is_bad``) only once
         a second strike comes at least ``BAD_CONFIRM_S`` after the first."""
         with self._sync():
@@ -563,15 +573,18 @@ class NewznabClient:
             old = self._bad.pop(key, None)
             first = old[0] if old and now - old[1] < BAD_TTL_S else now
             self._bad[key] = [first, now]
+            if why:
+                self._why[key] = why
             while len(self._bad) > _BAD_MAX:
                 self._bad.popitem(last=False)
             self._save_state()
 
-    def strike(self, rel: Release, ttl: float | None = None) -> None:
+    def strike(self, rel: Release, ttl: float | None = None, why: str | None = None) -> None:
         """The release's NZB came back but is unusable (no byte counts, the wrong size). The
         same bytes come back every time, so unlike a missing NZB (maybe a maintenance page)
         there is nothing to confirm: it counts as bad at once, until BAD_TTL_S passes (or
-        ``ttl`` seconds, for a mark the caller knows lasts longer)."""
+        ``ttl`` seconds, for a mark the caller knows lasts longer). ``why`` is one word for
+        the log of a later qualify that passes the listing over (``bad_why``)."""
         with self._sync():
             key, now = self._bad_key(rel), self._wall()
             old = self._bad.pop(key, None)
@@ -579,9 +592,34 @@ class NewznabClient:
                 ttl = max(ttl or BAD_TTL_S, old[2])  # a live longer mark is not cut short
             own = [float(ttl)] if ttl and ttl != BAD_TTL_S else []
             self._bad[key] = [now - BAD_CONFIRM_S, now, *own]
+            if why:
+                self._why[key] = why
+            else:
+                self._why.pop(key, None)
             while len(self._bad) > _BAD_MAX:
                 self._bad.popitem(last=False)
             self._save_state()
+
+    def suspect(self, rel: Release, why: str | None = None) -> bool:
+        """A doubtful mark (not proof): it counts as bad only when a second one comes at least
+        ``BAD_CONFIRM_S`` after the first, as for a missing NZB. True once confirmed. Meant for
+        a key that is never fetched (so no valid NZB clears it)."""
+        self._mark_bad(rel, why)
+        return self.is_bad(rel)
+
+    def bad_why(self, rel: Release) -> str | None:
+        """The word a live mark was struck for, or None (no mark, or none was given)."""
+        if not self.is_bad(rel):
+            return None
+        with self._lock:
+            return self._why.get(self._bad_key(rel))
+
+    def bad_ttl(self, rel: Release) -> float:
+        """The lifetime of the release's mark: its own (``strike``'s ``ttl``) or BAD_TTL_S."""
+        self._refresh()
+        with self._lock:
+            e = self._bad.get(self._bad_key(rel))
+            return float(e[2]) if e and len(e) > 2 else BAD_TTL_S
 
     def _clear_bad(self, rel: Release) -> None:
         """A valid NZB came back: forget any strikes against the release."""
@@ -590,6 +628,7 @@ class NewznabClient:
             return
         with self._sync():
             if self._bad.pop(self._bad_key(rel), None) is not None:
+                self._why.pop(self._bad_key(rel), None)
                 self._save_state()
 
     def is_bad(self, rel: Release) -> bool:
@@ -616,6 +655,7 @@ class NewznabClient:
             for k, (_, before) in run.items():
                 if before is None:
                     self._bad.pop(k, None)
+                    self._why.pop(k, None)
                 else:
                     self._bad[k] = before
             run.clear()
@@ -875,18 +915,22 @@ class NewznabClient:
             link = enc.get("url") or link
             size = int(enc.get("length") or 0)
         said: dict = {}
+        password = None
         for a in it:
             if a.tag.endswith("}attr"):
                 if a.get("name") == "size":
                     size = int(a.get("value") or size)
                 elif a.get("name") == "guid" and not guid:
                     guid = a.get("value") or ""
+                elif a.get("name") == "password":
+                    v = (a.get("value") or "").strip()
+                    password = int(v) if v.isdigit() else None
                 elif a.get("name") in _SAID:
                     said[a.get("name")] = _said_int(a.get("name"), a.get("value"))
         # the link holds the API key: it is never a fallback for the guid
         return Release(title, guid, size, ix.name, parse_resolution(title), link,
                        tvdbid=said.get("tvdbid"), season=said.get("season"),
-                       episode=said.get("episode"))
+                       episode=said.get("episode"), password=password)
 
     # -- fetch
     def fetch_nzb(self, rel: Release) -> bytes:

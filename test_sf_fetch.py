@@ -95,7 +95,8 @@ def status_calls():
 
 def full(seeding_time, **kw):
     info = {'name': 'Some.Show.S01E01.1080p', 'seeding_time': seeding_time, 'progress': 100.0,
-            'total_uploaded': 5_000_000, 'is_finished': True, 'save_path': '/data/Downloads/Complete'}
+            'total_uploaded': 5_000_000, 'is_finished': True, 'save_path': '/data/Downloads/Complete',
+            'time_since_upload': 30 * 86400, 'label': 'radarr'}
     info.update(kw)
     return info
 
@@ -140,7 +141,7 @@ def test_complete_info_no_fetch():
 def test_partial_info_fetches():
     setup()
     STATE['one']['H3'] = full(50 * DAY, name='From.Deluge')
-    aw.remove_torrent('H3', remove_data=False, info={'name': 'From.Caller', 'seeding_time': 40 * DAY})
+    aw.remove_torrent('H3', remove_data=False, info={'name': 'From.Caller', 'seeding_time': 40 * DAY, 'time_since_upload': 30 * DAY, 'label': 'radarr'})
     assert status_calls() == [], 'seed time met: no fetch needed'
     setup()
     STATE['one']['H3'] = never(name='From.Deluge')

@@ -57,7 +57,7 @@ def test_same_size_different_bytes_is_still_refused(world):
     assert r.steps["hash"]["refuted"] == "hash_mismatch"
     assert r.steps["hash"]["via"] == "loose" and r.steps["hash"]["struck"] is True
     assert "restore_score" not in r.fields
-    assert world.sec.stats == 0 and world.prim.stats == 0
+    assert world.sec.stats == 0 and world.prim.stats == 40  # only the pre-import STAT ran
 
 
 def test_other_size_remote_is_still_refused(world):
@@ -168,6 +168,7 @@ def test_grabs_never_exceed_the_pool_when_all_candidates_are_wrong(tmp_path):
     try:
         w.nz.releases.pop("exact")
         for i in range(6):
+            w.prim.ids.add(f"zz{i}@t")  # present on the provider, so the pre-import STAT passes
             w.nz.releases[f"o{i}"] = {"title": f"{OBF}{i}", "nzb": make_nzb([f"zz{i}@t"], seg_bytes=60_000),
                                       "size": rel_size(w) + i}
         bad = bytearray(w.content)
@@ -211,8 +212,10 @@ def loose_only(w, ratio=1.04, title=OBF, nzb=None):
 def nzb_like(w, prefix):
     """An NZB the size of the World's, with other message-ids: another upload."""
     from test_qualify import IDS
-    return make_nzb([f"{prefix}{i}@t" for i in range(len(IDS))],
-                    seg_bytes=len(w.content) * 21 // 20 // len(IDS) + 1)
+    ids = [f"{prefix}{i}@t" for i in range(len(IDS))]
+    w.prim.ids.update(ids)  # a real upload: its articles are on the providers
+    w.sec.ids.update(ids)
+    return make_nzb(ids, seg_bytes=len(w.content) * 21 // 20 // len(IDS) + 1)
 
 
 # blocker 1: a loose guess AltMount cannot import is struck
@@ -260,11 +263,13 @@ def test_altmount_trouble_strikes_nothing(tmp_path):
 
 
 def test_exact_listing_import_failure_is_not_struck(tmp_path):
+    """AltMount-only evidence is not proof the release is bad: an exact listing whose import
+    fails is grabbed again (the runner's two-night rule strikes it, not qualify)."""
     w = World(tmp_path)
     try:
-        w.am.fail = True
+        w.am.fail, w.am.fail_message = True, "archive is password protected"
         r = run_keeping_strikes(w, tmp_path)
-        assert r.reasons == ["import_failed"] and "struck" not in r.steps["import"]
+        assert r.reasons == ["altmount_suspect"] and "struck" not in r.steps["import"]
         run_keeping_strikes(w, tmp_path)
         assert w.nz.gets == ["exact", "exact"]
     finally:
