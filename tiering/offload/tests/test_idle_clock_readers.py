@@ -122,7 +122,8 @@ def test_an_import_inside_the_grace_is_not_a_play_even_with_always(tmp_path, mon
     monkeypatch.setenv("TIERING_ATIME_COUNTS", "always")
     w = World(tmp_path, monkeypatch, clock_t=EVE, hot=runner.hotset.Cfg(new_days=0))
     path = _file(w)
-    os.utime(path, (EVE - 3600, EVE - 3600))  # landed an hour ago
+    t = time.time() - 3600  # landed an hour ago (reads carry the real time)
+    os.utime(path, (t, t))
     _first_look(w, path)
     _py_read(path)  # Plex's own analysis
     w.clock.t = NIGHT
