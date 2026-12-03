@@ -236,7 +236,10 @@ def test_restored_state_serves_media_and_shows_the_recovery_point(stack):
     assert rows == [[late["disk"], late_id]]
     assert library_tree(stack) == before, "--verify-links changed the library"
 
-    # 6. Start the stack. Every restored file serves through the mount; the late one dangles.
+    # 6. Start the stack. The restore left runner.paused: the operator removes it once reconciled.
+    # Every restored file serves through the mount; the late one dangles.
+    assert os.path.exists(os.path.join(stack.state, "runner.paused"))
+    os.remove(os.path.join(stack.state, "runner.paused"))
     start_tierfs(stack)
     stack.start()
     S.wait_until(lambda: all(stack.state_of(f) == "offloaded" for f in fs), 60,

@@ -205,7 +205,7 @@ mkdir -p "$WORK/rt_dest"; rm -rf "$WORK/rt_dest"; REST="$R/restored"
 export RUNNING=false
 run --restore "$REST"; eq "restore exit" "$RC" 0
 eq "restored members" "$(cd "$REST" && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')" \
-  "events/events.jsonl manifests/a1.chunks manifests/a1.json nzb/a1.nzb tiering.db "
+  "events/events.jsonl manifests/a1.chunks manifests/a1.json nzb/a1.nzb runner.paused tiering.db "
 eq "restored rows" "$(python3 -c "import sqlite3;print(sqlite3.connect('$REST/tiering.db').execute('select group_concat(id) from files order by id').fetchone()[0])")" "a1,b2,c3"
 eq "restored nzb" "$(cat "$REST/nzb/a1.nzb")" "nzb-one"
 eq "restore download removed" "$(ls "$(LOCAL_DIR)" | grep -c '^restore-')" 0
@@ -275,7 +275,7 @@ has "says shfs and the way out" "/mnt/cache" "$R/notify.log"
 if grep -q tierfs "$R/notify.log"; then bad "misleading tierfs message"; else ok; fi
 
 mktar() { # TAR_RC / TAR_X_RC force the exit status of create / extract runs
-  printf '#!/bin/bash\n"%s" "$@"; rc=$?\ncase "$*" in\n *-czf*) [ -n "${TAR_RC:-}" ] && exit $TAR_RC ;;\n *-xzf*) [ -n "${TAR_X_RC:-}" ] && exit $TAR_X_RC ;;\nesac\nexit $rc\n' "$REALTAR" >"$R/bin/tar"
+  printf '#!/bin/bash\necho "$*" >>"%s/tar.log"\n"%s" "$@"; rc=$?\ncase "$*" in\n *-czf*) [ -n "${TAR_RC:-}" ] && exit $TAR_RC ;;\n *-xzf*) [ -n "${TAR_X_RC:-}" ] && exit $TAR_X_RC ;;\nesac\nexit $rc\n' "$R" "$REALTAR" >"$R/bin/tar"
   chmod +x "$R/bin/tar"
 }
 setup tar_exit_1_is_accepted
@@ -384,6 +384,26 @@ setup verify_links_usage
 run --verify-links "$R/vs"; eq "needs a library folder" "$RC" 64
 setup verify_links_no_db
 mkdir -p "$R/vs"; run --verify-links "$R/vs" "$R"; eq "no db" "$RC" 1
+# A real state folder holds thousands of manifests. tiering.db is the first archive member, so a
+# `grep -q` on the listing pipe exits early and, under pipefail, killed every run with SIGPIPE.
+setup many_manifests
+for i in $(seq 1500); do echo "{\"id\":\"m$i\"}" >"$ST/manifests/m$i.json"; echo c >"$ST/manifests/m$i.chunks"; done
+run; eq "exit" "$RC" 0
+eq "uploaded" "$(ls "$R/remote")" "$A"
+has "entry count" "(30[0-9][0-9] entries)" "$(LOGF)"
+eq "nothing left over" "$(ls "$(LOCAL_DIR)" | grep -c '\.list$\|\.part$')" 0
+
+# tar must never cross into another mount (a real mount needs root, so the flag is checked).
+setup tar_stays_on_one_filesystem
+mktar; run; eq "exit" "$RC" 0
+has "create uses --one-file-system" "one-file-system.*-czf" "$R/tar.log"
+
+setup restore_pauses_runner
+run; export RUNNING=false
+run --restore "$R/rp"; eq "exit" "$RC" 0
+[ -e "$R/rp/runner.paused" ] && ok || bad "restore did not create runner.paused"
+has "tells how to copy back" "cp -n" "$(LOGF)"
+
 
 echo "passed $PASS, failed $FAIL"
 [ "$FAIL" -eq 0 ]

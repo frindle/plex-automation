@@ -178,10 +178,17 @@ backup() {
   [ "$trc" -le 1 ] || { rm -f "$LOCAL/$f.part"; fail "tar failed (exit $trc)"; }
   [ "$trc" -eq 0 ] || log "warning: files changed while archiving"
   gzip -t "$LOCAL/$f.part" || { rm -f "$LOCAL/$f.part"; fail "archive check failed"; }
-  tar -tzf "$LOCAL/$f.part" | sed 's|^\./||' | grep -qx "$DB_NAME" \
-    || { rm -f "$LOCAL/$f.part"; fail "archive has no $DB_NAME"; }
+  # One listing pass, to a file: no pipe, so no SIGPIPE (a `grep -q` on the pipe exits at the
+  # first member, tiering.db, and under pipefail the archive then looked broken once it
+  # held a few hundred entries). It also gives the entry count.
+  local lst="$LOCAL/$f.list" entries
+  tar -tzf "$LOCAL/$f.part" >"$lst" 2>/dev/null \
+    || { rm -f "$LOCAL/$f.part" "$lst"; fail "archive listing failed"; }
+  sed 's|^\./||' "$lst" | grep -x "$DB_NAME" >/dev/null \
+    || { rm -f "$LOCAL/$f.part" "$lst"; fail "archive has no $DB_NAME"; }
+  entries=$(wc -l <"$lst"); rm -f "$lst"
   mv "$LOCAL/$f.part" "$LOCAL/$f"
-  log "archived $f $(du -h "$LOCAL/$f" | cut -f1) ($(tar -tzf "$LOCAL/$f" | wc -l) entries)"
+  log "archived $f $(du -h "$LOCAL/$f" | cut -f1) ($entries entries)"
 
   ls -1 "$LOCAL"/tiering-state_*.tar.gz 2>/dev/null | sort | head -n -"$KEEP_LOCAL" | xargs -r rm -f
 
@@ -249,8 +256,10 @@ restore() {
   tar -xzf "$a" --skip-old-files -C "$RESTORE_DEST" || { log "unpack failed"; rm -f "$a"; exit 1; }
   # a leftover -wal, -shm or -journal belongs to the database that was lost, not to this one
   rm -f "$a" "$RESTORE_DEST/$DB_NAME-wal" "$RESTORE_DEST/$DB_NAME-shm" "$RESTORE_DEST/$DB_NAME-journal"
+  # The restored rows are a night old: pause the runner until the state is reconciled.
+  : >"$RESTORE_DEST/runner.paused"
   [ -s "$RESTORE_DEST/$DB_NAME" ] || { log "restored $DB_NAME missing"; exit 1; }
-  log "restored $name into $RESTORE_DEST. Check ownership (chown --reference), then run --verify-links, then start $CONTAINER."
+  log "restored $name into $RESTORE_DEST with runner.paused set. Check ownership (chown --reference), run --verify-links, copy back newer nzb/ and manifests/ with cp -n and reconcile, then start $CONTAINER."
   log "=== ok"
 }
 
