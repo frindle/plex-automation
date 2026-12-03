@@ -1751,9 +1751,18 @@ def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_firs
     raise _Aborted()  # no copy at all (not reached: a promote always has remote_path)
 
 
-def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None):
+MISMATCH_PAUSES = (2.0, 10.0, 30.0)  # waits before the re-reads of a chunk that hashed wrong
+
+
+def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
+                mismatch_pauses=None):
     """One chunk from one copy, checked against the chunk list. A fetch error is retried
-    with backoff for up to retry_s; a second hash mismatch raises ChunkMismatch."""
+    with backoff for up to retry_s. A hash mismatch is re-read after each of
+    `mismatch_pauses` (AltMount zero-fills a segment it did not fetch in time and still
+    answers 206, so a wrong read can pass); the one after the last pause raises
+    ChunkMismatch."""
+    if mismatch_pauses is None:
+        mismatch_pauses = MISMATCH_PAUSES
     deadline, delay, bad = None, 1.0, 0
     while True:
         if abort is not None and abort.is_set():
@@ -1775,8 +1784,11 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None):
         if blake3.blake3(data).digest() == digest:
             return data
         bad += 1
-        if bad >= 2:
+        if bad > len(mismatch_pauses):
             raise ChunkMismatch(off)
+        log.warning("chunk at %d: wrong bytes; reading it again in %.0fs", off,
+                    mismatch_pauses[bad - 1])
+        _sleep(mismatch_pauses[bad - 1])
 
 
 def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
@@ -1808,7 +1820,8 @@ def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
         if pause:
             _sleep(pause)
         try:
-            _fetch_from(reader, row["remote_path"], cstart, n, blob[idx * 32:idx * 32 + 32], 0.0)
+            _fetch_from(reader, row["remote_path"], cstart, n, blob[idx * 32:idx * 32 + 32], 0.0,
+                        mismatch_pauses=())
             return True
         except Exception:  # a read error, a short read or a mismatch: wait and try again
             continue
@@ -2061,7 +2074,9 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
     # from verified on, L may already have been swapped; the swap checks for itself
     done_swap = bool(marker) and step >= RESTORE_VERIFIED
     if not done_swap:
-        if not ours():
+        # a failed row whose L is gone from the library (an arr delete, a lost link) is restored too:
+        # the verified copy is linked into the empty place
+        if not ours() and not (state == "failed" and not os.path.lexists(lib)):
             return Result(False, state, step, "L is not the tierfs symlink for this id")
         if not os.path.isfile(stub) or os.path.islink(stub):
             return Result(False, state, step, "stub is missing")
@@ -2317,18 +2332,23 @@ def _restore_swap(db, id, lib, tmp, ext, marker) -> None:
                 os.unlink(tmp)
             if is_new(lib):
                 return
-            if not ours(lib):
-                raise _RestoreStop("L is no longer the tierfs symlink; not swapping")
-            if not is_new(tmp):
-                raise _RestoreStop("restore temp file is gone or changed")
-            if not exchange_available():
-                raise _RestoreStop("renameat2 is unavailable; refusing to swap")
-            _try_exchange(tmp, lib)
-            _point("restore.exchanged")
-            if not ours(tmp):  # what came out is not our symlink (an arr file): put it back
-                _exchange(tmp, lib)
-                raise _RestoreStop("a file appeared at L meanwhile; swapped back, nothing changed")
-            os.unlink(tmp)
+            if not os.path.lexists(lib) and is_new(tmp) and cur.get("state") == "failed":
+                os.link(tmp, lib)  # L is gone: nothing to exchange with; link fails if one appears
+                _point("restore.exchanged")
+                os.unlink(tmp)
+            else:
+                if not ours(lib):
+                    raise _RestoreStop("L is no longer the tierfs symlink; not swapping")
+                if not is_new(tmp):
+                    raise _RestoreStop("restore temp file is gone or changed")
+                if not exchange_available():
+                    raise _RestoreStop("renameat2 is unavailable; refusing to swap")
+                _try_exchange(tmp, lib)
+                _point("restore.exchanged")
+                if not ours(tmp):  # what came out is not our symlink (an arr file): put it back
+                    _exchange(tmp, lib)
+                    raise _RestoreStop("a file appeared at L meanwhile; swapped back, nothing changed")
+                os.unlink(tmp)
         else:
             if os.path.lexists(tmp) and is_new(tmp):
                 if os.path.lexists(target) and not is_new(target):

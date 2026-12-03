@@ -188,3 +188,42 @@ def test_config_env_default_and_zero():
                             "TIERING_ORPHAN_GRACE_DAYS": "0"}).orphan_grace_days == 0.0
     assert Config.from_env({"TIERING_DB": "/x/t.db",
                             "TIERING_ORPHAN_GRACE_DAYS": "14"}).orphan_grace_days == 14.0
+
+
+@pytest.mark.parametrize("how", ["missing", "empty", "dangling"])
+def test_incomplete_l_keeps_stub_and_manifest(w, how):
+    """The stub and manifest are all that is left of the exact copy: they stay when L is
+    missing, empty or a foreign symlink, and one alert says so."""
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
+    os.unlink(lib)
+    if how == "empty":
+        open(lib, "w").close()
+    elif how == "dangling":
+        os.symlink("/nonexistent/other", lib)
+    w.run()
+    w.clock.t += 60
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)
+    assert events(w) == [] and orphan_alerts(w) == []
+    assert [a["kind"] for a in alerts(w)].count("orphan_l_incomplete") == 1
+
+
+def test_restored_row_with_another_name_at_l_counts_as_complete(w):
+    """A restored row's L is the restore path's release, maybe under another name in the same folder."""
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
+    folder = os.path.dirname(lib)
+    os.unlink(lib)
+    stem = os.path.splitext(os.path.basename(lib))[0]
+    with open(os.path.join(folder, stem + " Other.Release.mkv"), "w") as f:
+        f.write("restored bytes")
+    w.state.rows["o1"]["restore_note"] = "restored from the restore path"
+    w.run()
+    assert not os.path.exists(stub) and not os.path.exists(man)
+
+
+def test_restored_row_with_nothing_at_l_is_kept(w):
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
+    os.unlink(lib)
+    w.state.rows["o1"]["restore_note"] = "restored from the restore path"
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)
