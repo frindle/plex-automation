@@ -187,6 +187,11 @@ def write_alert(path: str, kind: str, **detail) -> None:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
     except OSError as e:
         log(f"cannot write the alerts file: {type(e).__name__}")
+    try:  # also to TIERING_API/tiering/alert (posted on a non-daemon thread, so it outlives a quick exit)
+        from . import alerting
+        alerting.channel_from_env(os.environ).deliver(kind, "supervise", detail)
+    except Exception as e:  # noqa: BLE001  # delivery is best effort
+        log(f"alert delivery failed: {type(e).__name__}")
 
 
 def _exit_code(rc) -> int:
