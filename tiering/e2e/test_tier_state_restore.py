@@ -311,8 +311,8 @@ def test_restore_refuses_while_the_stack_runs(stack):
         assert rc == 1 and "tierfs is still mounted" in out, out
         assert not os.path.exists(os.path.join(fresh, "tiering.db"))
         stop_tierfs(stack)
-    # nothing runs: the restore goes through
-    rc, out = off.run("--restore", fresh)
-    assert rc == 0, out
+        # nothing runs now: the restore goes through
+        rc, out = off.run("--restore", fresh)
+    assert rc == 0, out  # (the emulator has no mount, so the first try is already that one)
     assert db_ids(os.path.join(fresh, "tiering.db")) == ids
     untouched()
