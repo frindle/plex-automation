@@ -124,11 +124,12 @@ def test_two_downloads_and_a_stream_at_once(stack, monkeypatch):
     stack.wait_state([a, b], "offloaded", timeout=120)
     got, lock = [], threading.Lock()
     tx = None
-    if stack.real:
-        # A process whose comm is "Plex Transcoder" and whose command line is no analysis
-        # job: tierfs treats it as a client or sync conversion. cat copies every byte.
+    if stack.real and shutil.which("ffmpeg"):
+        # ffmpeg under the name "Plex Transcoder", with a command line that is no analysis
+        # job (any other muxer): tierfs treats it as a client or sync conversion. Raw
+        # bytes in, the same raw bytes out, so the output is checked against the source.
         tx = os.path.join(stack._dir("bin"), "Plex Transcoder")
-        shutil.copy(shutil.which("cat"), tx)
+        shutil.copy(shutil.which("ffmpeg"), tx)
         os.chmod(tx, 0o755)
     out = stack._dir("transcode")
 
@@ -140,7 +141,9 @@ def test_two_downloads_and_a_stream_at_once(stack, monkeypatch):
             return stack.player_read(a, timeout=60)
         dst = os.path.join(out, "sync.bin")
         with open(dst, "wb") as fh:
-            r = subprocess.run([tx, a["disk"]], stdout=fh, stderr=subprocess.PIPE, timeout=300)
+            r = subprocess.run([tx, "-nostdin", "-loglevel", "error", "-f", "u8", "-i", a["disk"],
+                                "-c", "copy", "-f", "u8", "-y", dst],
+                               stdout=fh, stderr=subprocess.PIPE, timeout=300)
         if r.returncode != 0:
             raise OSError(r.stderr.decode(errors="replace")[-300:])
         return S.sha256_file(dst)
