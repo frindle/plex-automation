@@ -289,7 +289,7 @@ verify_links() { # LIBDIR...: library links into the tierfs mount whose id the r
   log "library links into tierfs: $total; rows in the restored database: $nrows; links the database lacks: $missing"
   if [ "$missing" -eq 0 ]; then rm -f "$DANGLING_LIST"; log "=== ok"; return 0; fi
   log "these $missing links point at files demoted after the archive: they have no row and no manifest, so they dangle. Nothing was deleted or changed"
-  log "the links are listed (one per line, private, mode 600) in $DANGLING_LIST"
+  log "every one of them is listed in dangling-links.txt in the local archive folder (private, mode 600): link, then id"
   log "to get a file back: copy its nzb/ and manifests/ files and its row from the kept old state folder (backup/README.md), or delete the link and let Radarr/Sonarr download it again"
   log "=== done, $missing dangling"
   return 3
