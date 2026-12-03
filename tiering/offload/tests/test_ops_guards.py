@@ -251,7 +251,9 @@ def test_a_failed_line_left_by_a_cut_short_promote_is_dropped_on_resume(env):
     with pytest.raises(Crash):
         env.promote(after_step=env.hook(1))
     st.set_state(env.db, ID, "promoting", step=0)
-    ops._mark_failed(ops.fill_path(os.path.dirname(env.manifest), ID), 0)  # restart during the hold
+    fp = ops.fill_path(os.path.dirname(env.manifest), ID)
+    with open(fp, "wb") as f:  # the cut-short promote had only its failed line; the middle is to fetch
+        f.write(b"failed 0\n")
     seen = []
 
     class Watching(FakeReader):
@@ -372,6 +374,7 @@ def test_a_failed_mark_between_the_exchange_and_the_record_does_not_strand_a_who
 
 def test_a_damaged_stub_with_the_remote_down_writes_a_failed_line(env, monkeypatch):
     seen = []
+    monkeypatch.setenv("TIERING_RESTUB_RETRY_S", "0")
     monkeypatch.setattr(ops, "_sleep", lambda s: seen.append(fill_lines(env)))
     damage_head(env)
     r = env.promote(FakeReader(env.data, fail_times=10**6))
