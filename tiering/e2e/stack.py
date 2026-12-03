@@ -680,7 +680,11 @@ class Stack:
         for d in self.disks:
             for dp, _dn, fn in os.walk(os.path.join(d, "Media")):
                 out += [os.path.join(dp, n) for n in fn if n.endswith(".tierfs-tmp")]
-        live = {r["id"] for r in self.rows() if r["state"] != "whole"}
+        # a failed row that says "lost: re-downloaded" is done with its path but still owns its stub
+        # and manifest: they are not live, they are what is left over
+        live = {r["id"] for r in self.rows() if r["state"] != "whole"
+                and not (r["state"] == "failed"
+                         and str(r.get("restore_note")).startswith("lost: re-downloaded"))}
         for d in self.stub_roots + [self.manifests]:
             for n in os.listdir(d):
                 if n.split(".")[0] not in live:
