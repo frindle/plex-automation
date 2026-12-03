@@ -63,19 +63,28 @@ control `control_episode` or `E2E_CONTROL_EPISODE_RK`, and the disposable test r
 (`E2E_ARR_EPISODE_ROLE`); a missing role is a SKIP that names it. None is movie-only. On a short episode, seek SKIPs under
 10 minutes, and first-frame and replace-during-play SKIP when the local head and tail leave no remote middle.
 
-Every scenario that changes watched state puts it back: it is snapshotted before the run (viewCount, viewOffset, lastViewedAt) and restored in a `finally`, each call's HTTP status is checked and the state is read back. A state that cannot be put back exactly (Plex has no call to set lastViewedAt, so a title watched before can differ there) is a FAIL. Only this run's change is undone: the title's lastViewedAt must lie inside the run's own window (from the snapshot to the end of the scenario's cap, plus 900 s for the stop and the undo, give or take 120 s of clock skew). A difference from outside it, or with no lastViewedAt, is the account holder's own: an INFO, and nothing is sent. A read-only scenario (parity-scan-intact, -thumbs-markers, -download-original, -download-transcoded) never puts anything back: a change found after it is an INFO. parity-directplay, -transcode, -resume, -two-streams and -first-frame report SKIP on a whole try row, since nothing of it is remote; a control that is not whole (state DB row, or a link as its library file) is refused with a SKIP. A scan that cannot be shown to have run, or a fetch check without visible tierfs events, is a SKIP, and ffprobe or ffmpeg missing for the transcoded download is a SKIP.
+Every scenario that changes watched state puts it back: it is snapshotted before the run (viewCount, viewOffset, lastViewedAt) and restored in a `finally`, each call's HTTP status is checked and the state is read back. A state that cannot be put back exactly (Plex has no call to set lastViewedAt, so a title watched before can differ there) is a FAIL. A play of the title that the sandbox player still holds is stopped first (a killed run stops no player, and a stop may not take); nothing is put back under a play that cannot be stopped (a FAIL, and the undo stays for the next run). Only this run's change is undone: the sandbox player held the title until that stop, or the title's lastViewedAt lies inside the run's own window (from the snapshot to the end of the scenario's cap, plus 900 s for the stop and the undo, give or take 120 s of clock skew). A replay of a killed run's record also takes a change in the time a play left behind can have gone on after the window (the title's length, 6 h when it is not known, plus 900 s), unless the server's history shows a completed view since the run began from a device that is not the harness's. A difference from outside all of that, or with no lastViewedAt, is the account holder's own: an INFO, and nothing is sent. A read-only scenario (parity-scan-intact, -thumbs-markers, -download-original, -download-transcoded) never puts anything back: a change found after it is an INFO. parity-directplay, -transcode, -resume, -two-streams and -first-frame report SKIP on a whole try row, since nothing of it is remote; a control that is not whole (state DB row, or a link as its library file) is refused with a SKIP. A scan that cannot be shown to have run, or a fetch check without visible tierfs events, is a SKIP, and ffprobe or ffmpeg missing for the transcoded download is a SKIP.
 
 A kill (the watchdog's SIGTERM, a closed `docker exec`) runs every cleanup step, each in its own try, so a step that
-raises (even a second kill) does not skip the steps after it. As a second line, each change that has an undo (the watched
-state, an audio or subtitle selection, the written subtitle file, the download queue item, the replace's moved link
-and the arr's record of its file) is written to `E2E_PENDING_UNDO_FILE` (default `/state/sync-test/e2e-pending-undo.json`)
-before it is made, and cleared only once its undo is read back. Every run of `plex_e2e.py`, built-in scenarios included,
-replays what is left before anything else and stops (exit 3, `RESTORE FAILED`) when one cannot be replayed, or when
-records are pending and `parity.py` cannot be loaded to replay them. One run at a time: `plex_e2e.py` holds an exclusive
-lock (`<pending-undo file>.lock`) for the whole run, and a second run prints `BUSY` and exits 4 before it replays or runs
-anything, so it never undoes the live run's changes. `plex_e2e.py pending-undo` lists the records (key, kind, age; the ids
-on `DETAIL` lines) and replays nothing; `plex_e2e.py discard-undo <key>... | all` drops records unreplayed, once what they
-undo was put right by hand (`all` moves an unreadable file aside as `<file>.discarded-<time>`).
+raises (even a second kill, or a kill inside the report of a failed step) does not skip the steps after it. A SIGKILL
+runs nothing, so nothing leans on that: each change that has an undo (the watched state, an audio or subtitle selection,
+the written subtitle file, the download queue item, the replace's moved link and the arr's record of its file) is written
+to `E2E_PENDING_UNDO_FILE` (default `/state/sync-test/e2e-pending-undo.json`) before it is made. One routine per kind of
+record undoes it, for the scenario's own cleanup and for the next run's replay alike: it looks at what is there and does
+only what is left, so it can run again after a kill at any point, any number of times. A record is cleared only once its
+undo is read back from the real thing: the watched state from Plex; a removed subtitle once Plex no longer lists its
+stream; the link once it has its original name and no other, the arr lists that path with no rescan or rename of the item
+still queued, the arr's record of the file is as it was, and Plex lists that one file. Every run of `plex_e2e.py`,
+built-in scenarios included, replays what is left before anything else and stops (exit 3, `RESTORE FAILED`) when one
+cannot be replayed, or when records are pending and `parity.py` cannot be loaded to replay them. A kill during the replay
+ends it: the records not yet replayed stay for the next run. One run at a time: `plex_e2e.py` holds an exclusive lock
+(`<pending-undo file>.lock`, which it only needs to read) for the whole run, and a second run prints `BUSY` and exits 4
+before it replays or runs anything, so it never undoes the live run's changes. The records are written only under that
+lock: a run that cannot take it writes, replays and drops none (so it makes no change that needs an undo, and exits 3 if
+records are pending). `plex_e2e.py pending-undo` lists the records (key, kind, age; the ids on `DETAIL` lines) and replays
+nothing; `plex_e2e.py discard-undo <key>... | all` drops records unreplayed, once what they undo was put right by hand
+(`all` moves an unreadable file aside as `<file>.discarded-<time>`; it removes no file, and says when a dropped subtitle
+record's file is still on disk).
 
 Nothing is scanned or rescanned while tierfs is not healthy, so what needs a scan waits: the subtitle file a run wrote
 stays (with its record) until a run can delete it and have Plex scan the folder, and a record is never cleared on a

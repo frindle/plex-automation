@@ -162,28 +162,39 @@ _LOCK = {"fd": None}
 def take_run_lock():
     """Take the run lock, an exclusive flock on `<pending-undo file>.lock` held until the run ends: one run at a
     time replays undos, makes changes or writes undo records. None when it is held; "busy" when another run holds it
-    (or the lock cannot be taken); "unavailable" when the lock file cannot be opened (its folder is missing: then no
-    undo record can be written either, and no scenario makes a change that needs one)."""
+    (or the lock cannot be taken); "unavailable" when the lock file cannot be opened at all. The file is opened
+    read-only (a flock needs no write access), so a lock file that another user made, and that this one cannot
+    write, still locks. Without the lock no undo record is written, replayed or dropped (see run_lock_held), so a
+    run that goes on without it makes no change that needs one."""
     try:
         import fcntl
     except ImportError:
         return "unavailable"
-    try:
-        fd = os.open(pending_undo_file() + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
-    except OSError:
-        return "unavailable"
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return "busy"
-    try:
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode())
-    except OSError:
-        pass
-    _LOCK["fd"] = fd
-    return None
+    path, opened = pending_undo_file() + ".lock", False
+    # read-only first (made when missing; then as it is, for a folder that cannot be written); for writing only
+    # where the file system locks no file that is opened read-only
+    for flags in (os.O_RDONLY | os.O_CREAT, os.O_RDONLY, os.O_RDWR):
+        try:
+            fd = os.open(path, flags, 0o644)
+        except OSError:
+            continue
+        opened = True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return "busy"
+        except OSError:
+            os.close(fd)
+            continue
+        _LOCK["fd"] = fd
+        return None
+    return "busy" if opened else "unavailable"
+
+
+def run_lock_held():
+    """Does this process hold the run lock? The pending-undo file is written only while it does."""
+    return _LOCK["fd"] is not None
 
 
 def release_run_lock():
@@ -2029,8 +2040,8 @@ def main(argv):
         return 4
     try:
         if why:
-            say("INFO", "lock", "the run lock cannot be made (no lock file can be opened beside the pending-undo "
-                "file): no undo record can be written either, so no scenario makes a change that needs one")
+            say("INFO", "lock", "the run lock cannot be taken (no lock file can be opened beside the pending-undo "
+                "file): without it no undo record is written or replayed, so no scenario makes a change that needs one")
         return _main(argv)
     finally:
         release_run_lock()
