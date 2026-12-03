@@ -106,12 +106,12 @@ def test_mismatch_pause_stops_on_abort_and_after_the_copy_deadline(monkeypatch):
     ab2.wait = lambda t=None: (waited.append(t), True)[1]  # the pause is the abort's wait: set during it
     r = R()
     with pytest.raises(ops._Aborted):
-        ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 50.0, abort=ab2)
+        ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 50.0, abort=ab2, mismatch_pauses=(2.0, 10.0, 30.0))
     assert waited == [2.0] and slept == [] and r.n == 1
     # the copy's own time is used up: no more re-reads
     clock = iter([100.0, 200.0, 300.0, 400.0])
     monkeypatch.setattr(ops, "_mono", lambda: next(clock))
     r = R()
     with pytest.raises(ops.ChunkMismatch):
-        ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 30.0)
+        ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 30.0, mismatch_pauses=(2.0, 10.0, 30.0))
     assert r.n == 1 and slept == []
