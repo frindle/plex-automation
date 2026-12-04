@@ -212,6 +212,66 @@ def test_load_indexers_from_env(monkeypatch):
         nz.load_indexers()
 
 
+def test_load_indexers_reads_each_indexers_own_daily_caps():
+    (a, b) = nz.load_indexers('[{"name":"a","url":"http://h","apikey":"k"},'
+                              '{"name":"b","url":"http://i","apikey":"k2","searches_per_day":40,'
+                              '"grabs_per_day":"5"}]')
+    assert (a.search_budget, a.grab_budget) == (None, None)
+    assert (b.search_budget, b.grab_budget) == (40, 5)
+    assert "k2" not in repr(b) and "http://i" not in repr(b)
+
+
+@pytest.mark.parametrize("extra", ['"searches_per_day":-1', '"grabs_per_day":"lots"',
+                                   '"searches_per_day":true', '"grabs_per_day":[3]'])
+def test_load_indexers_refuses_a_bad_cap_without_showing_the_key(extra):
+    with pytest.raises(nz.NewznabError) as ei:
+        nz.load_indexers('[{"name":"a","url":"http://h","apikey":"sekrit",' + extra + '}]')
+    x = ei.value
+    while x is not None:
+        assert "sekrit" not in str(x)
+        x = x.__cause__ or x.__context__
+
+
+def test_load_indexers_refuses_two_indexers_of_one_name():
+    # budgets, drops and struck releases are kept by name: two of one name would share them
+    with pytest.raises(nz.NewznabError):
+        nz.load_indexers('[{"name":"a","url":"http://h","apikey":"k"},'
+                         '{"name":"a","url":"http://i","apikey":"k2"}]')
+
+
+def test_an_indexers_own_search_cap_skips_only_that_indexer():
+    rel = {"g1": {"title": "Movie.2020.1080p-A", "nzb": make_nzb(["a@x"])}}
+    s1, s2 = FakeNewznab(rel), FakeNewznab(rel)
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", s1.url, "k"),
+                              nz.Indexer("two", s2.url, "k", search_budget=1)], search_budget=5)
+        first = c.search(title="Movie", imdb_id="tt1")
+        second = c.search(title="Movie", imdb_id="tt1")
+    finally:
+        s1.close()
+        s2.close()
+    assert not first.partial and len(s2.queries) == 1
+    assert second.partial and second.failed == 1 and len(s1.queries) == 2
+    assert [r.indexer for r in second] == ["one"]
+
+
+def test_an_indexers_own_grab_cap_replaces_the_default():
+    rel = {f"g{i}": {"title": f"Movie.2020.1080p-{i}", "nzb": make_nzb([f"{i}@x"])} for i in range(3)}
+    s = FakeNewznab(rel)
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", s.url, "k", grab_budget=1)], grab_budget=10,
+                             grab_interval=0)
+        rels = sorted(c.search(title="Movie", imdb_id="tt1"), key=lambda r: r.title)
+        c.fetch_nzb(rels[0])
+        with pytest.raises(nz.GrabBudgetSpent):
+            c.fetch_nzb(rels[1])
+        c2 = nz.NewznabClient([nz.Indexer("one", s.url, "k", grab_budget=0)], grab_budget=10)
+        with pytest.raises(nz.GrabBudgetSpent):  # 0 is a cap of its own, not "use the default"
+            c2.fetch_nzb(rels[2])
+    finally:
+        s.close()
+
+
 @pytest.mark.parametrize("title,res", [
     ("Movie.2020.2160p.WEB-DL", 2160), ("Movie 2020 4K UHD", 2160), ("Movie.2020.1080p.BluRay", 1080),
     ("Show.S01E02.720p.HDTV", 720), ("Movie.2020.DVDRip", 0), ("Movie.1080i.x", 1080),
