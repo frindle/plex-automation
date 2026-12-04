@@ -406,8 +406,8 @@ def gate():
     if m != 'off':
         ok, _kind, missing = check_credentials()
         if not ok:
-            _escalate_refused(missing)
             if m == 'enforce':
+                _escalate_refused(missing)  # only where the request is refused; log mode serves it
                 log.warning('app-auth: refused class=%s method=%s path=%s caller=%s: %s',
                             route_class(request.path), request.method, request.path, caller_class(), missing)
                 return jsonify({'ok': False, 'error': 'authentication required'}), 403

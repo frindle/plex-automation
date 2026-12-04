@@ -46,6 +46,13 @@ def test_a_rejected_token_is_one_app_auth_note_and_a_probe_is_none(env, rec):  #
     assert len(rec.notes) == 1
 
 
+def test_log_mode_serves_the_request_and_files_no_refused_note(env, rec, monkeypatch):  # noqa: F811
+    monkeypatch.setenv('APP_AUTH_MODE', 'log')
+    r = get(Authorization='Bearer wrong-token-value')
+    assert r.status_code != 403
+    assert rec.notes == []
+
+
 def test_speed_cap_apply_failure_is_one_note_and_still_raises(rec):
     def rpc(method, params):
         raise RuntimeError('rpc broke')

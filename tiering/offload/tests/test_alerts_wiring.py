@@ -64,6 +64,18 @@ def test_a_plex_answer_that_changed_shape_is_one_schema_note(w, rec, monkeypatch
     assert rec.notes == [("schema", "answer-shape-drift", "plex_watch.items")]
 
 
+@pytest.mark.parametrize("body", [b"<?xml version='1.0'?><MediaContainer/>", b"<html>login</html>", b"\xff\xfe\x00junk"])
+def test_a_plex_answer_that_is_not_json_is_one_note_through_the_real_client(w, rec, monkeypatch, body):
+    import io as _io
+    monkeypatch.setenv("PLEX_URL", "http://plex.invalid:32400")
+    monkeypatch.setenv("PLEX_TOKEN", "t")
+    monkeypatch.setattr(plex_watch.urllib.request, "urlopen", lambda req, timeout=None: _io.BytesIO(body))
+    data, ok = w.runner._read_plex(1_000_000.0)
+    assert not ok and data["items"] is None
+    sched = [n for n in rec.notes if n[1] == "answer-not-json"]
+    assert len(sched) >= 1 and set(n[0] for n in rec.notes) == {"schema"}
+
+
 def test_a_plex_401_is_one_needs_a_person_note(w, rec, monkeypatch):
     def deny():
         raise plex_watch.PlexError("GET failed: HTTP 401")
@@ -287,3 +299,21 @@ def test_the_test_command_with_a_custom_hook_url_counts_a_2xx_as_push():
     def refuse(req, timeout=None):
         raise OSError("refused")
     assert alerting.main(["--test"], env, refuse) == 1
+
+
+def test_budget_alert_survives_a_runner_restart_and_renews_next_day(w, tmp_path):
+    from offload import state as real_state
+    from offload import runner as runner_mod
+    db = real_state.open_db(str(tmp_path / "real.db"))
+    p = _budget(w, tmp_path)
+    w.runner.state = real_state
+    w.runner._bg_budget_alert(db)
+    assert len(_alerts(w)) == 1
+    fresh = runner_mod.Runner(w.cfg, w.runner.deps, clock=w.clock, sleep=lambda s: None)  # a restart: nothing in memory
+    fresh.state = real_state
+    fresh.bg_alert_day = None
+    fresh._bg_budget_alert(db)
+    assert len(_alerts(w)) == 1  # read back from the kv key, not raised again
+    p.write_text(json.dumps({"day": "2026-12-02", "spent_bytes": 11, "limit_bytes": 10}))
+    fresh._bg_budget_alert(db)
+    assert len(_alerts(w)) == 2

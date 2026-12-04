@@ -298,7 +298,10 @@ class Reporter:
 
     def __init__(self, repo: str, component: str, url: str, token: str, *, opener=None,
                  today=lambda: dt.date.today().isoformat(), timeout: float = 5.0, mode: str = "dry",
-                 state_path: str | None = None, retries: int = 2, sleep=time.sleep, now=time.time):
+                 state_path: str | None = None, retries: int = 2, sleep=time.sleep, now=time.time,
+                 background: bool = False):
+        self.background = background  # True: the POST runs in a daemon thread, so a note never blocks its caller
+        self._threads: list = []
         self.repo, self.component = repo, component
         self.url, self.token = url.rstrip("/") + ROUTE, token
         self.mode = mode if mode in ("on", "dry", "off") else "dry"
@@ -501,6 +504,22 @@ class Reporter:
                 return False
             self._inflight.add(key)
             self._save()
+        if self.background:
+            t = threading.Thread(target=self._send, args=(key, body, n, signal), daemon=True, name="escalation-post")
+            with self._mu:
+                self._threads = [x for x in self._threads if x.is_alive()] + [t]
+            t.start()
+            return False  # handed off: the outcome is logged by the thread
+        return self._send(key, body, n, signal)
+
+    def drain(self, timeout: float = 10.0) -> None:
+        """Wait for background posts (tests, shutdown)."""
+        with self._mu:
+            ts = list(self._threads)
+        for t in ts:
+            t.join(timeout)
+
+    def _send(self, key, body, n, signal) -> bool:
         # the POST (and its retries) runs outside the lock: other threads keep counting meanwhile
         try:
             ok, refused, retry = self._post(body)
@@ -573,6 +592,7 @@ def from_env(component: str, env=None, **kw) -> Reporter | None:
     if not state and e.get("TIERING_DB"):
         state = os.path.join(os.path.dirname(os.path.abspath(e["TIERING_DB"])), "escalation_state.json")
     kw.setdefault("state_path", state or None)
+    kw.setdefault("background", True)
     return Reporter(repo, component, url, token, mode=mode, **kw)
 
 
@@ -625,7 +645,8 @@ def note_plex_fault(exc: BaseException, fn: str | None = None) -> bool:
             return bool(c) and report("plex-api", c[0], c[1], "status " + m.group(1), fn=fn)
         if type(exc).__name__ == "PlexError":
             kind = re.search(r"failed: (\w+)$", text)
-            if kind and kind.group(1) == "ValueError":  # json.load could not read the answer
+            if kind and kind.group(1) in ("ValueError", "JSONDecodeError", "UnicodeDecodeError"):
+                # json.load could not read the answer (XML, an HTML login page, junk bytes)
                 return report("plex-api", "schema", "answer-not-json", "ValueError", fn=fn)
             return False  # a settings error, a timeout, a lost connection: not ours to report
         c = classify_exception(exc)

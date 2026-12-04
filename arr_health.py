@@ -414,7 +414,7 @@ def broken_files_pass(io, state, now, apply=False):
         broken.pop(path)
 
     actionable = []
-    offloaded_n = 0   # files this pass that are, or may be, offloaded and unreadable: a mount-wide outage looks like this
+    offloaded_n = 0   # files this pass that are confirmed offloaded and unreadable: a mount-wide outage looks like this
     for path, b in list(broken.items()):
         try:
             rec = lookup.find(b['who'], path)
@@ -449,7 +449,8 @@ def broken_files_pass(io, state, now, apply=False):
             # An offloaded file is a symlink into tierfs: a failed probe there is a tierfs/usenet
             # problem, not a bad file, and the arr's delete would remove the only local pointer
             # (the library symlink). Tiering owns it; never rescan-delete-search.
-            offloaded_n += 1
+            if off == 'yes':
+                offloaded_n += 1   # only confirmed answers: an unknown one (outside the mount root) is no outage sign
             _hold_offloaded(b, off)
             continue
         mtime = io.file_mtime(path)

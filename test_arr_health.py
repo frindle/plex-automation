@@ -730,11 +730,26 @@ def test_a_few_offloaded_files_unreadable_push_nothing():
     assert io.pushes == []
 
 
-def test_unknown_offload_state_on_many_files_also_pushes_once_and_replaces_nothing():
+def test_unknown_offload_state_on_many_files_is_no_mount_outage_and_replaces_nothing_of_them():
     io, st = ManyIO(ah.MASS_LIMIT + 1, None), {}
     for dt in (0, 2 * 3600, 9 * 3600):
         _pass(io, st, T0 + dt, apply=True)
-    assert len(io.pushes) == 1 and io.deletes == []
+    assert io.pushes == [] and io.deletes == []
+
+
+def test_many_unknown_answers_do_not_hold_a_regular_broken_file():
+    class Mixed(ManyIO):
+        def is_offloaded(self, path):
+            return False if path == EP_PATH else None
+    io, st = Mixed(ah.MASS_LIMIT + 1, None), {}
+    io.files[EP_PATH] = 99
+    io.logs['Sonarr'].append(err(EP_PATH))
+    io.epfiles[5].append({'id': 50, 'path': EP_PATH, 'mediaInfo': {}})
+    io.episodes[5].append({'id': 501, 'episodeFileId': 50, 'seasonNumber': 1, 'episodeNumber': 2, 'monitored': True})
+    for dt in (0, 2 * 3600, 9 * 3600):
+        _pass(io, st, T0 + dt, apply=True)
+    assert not any(t == 'Library mount may be down' for t, _ in io.pushes)
+    assert st['broken'][EP_PATH].get('outcome') != 'held: the mount may be down'
 
 
 def test_a_mount_outage_holds_the_regular_files_replace_too():

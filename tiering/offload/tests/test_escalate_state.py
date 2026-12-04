@@ -2,6 +2,7 @@
 expiry, the POST outside the lock, JSON key sanitizing, no pointer for a person."""
 import json
 import threading
+import time
 import urllib.error
 
 from tiering.offload import escalate
@@ -174,6 +175,23 @@ def test_the_post_runs_outside_the_lock_so_other_threads_keep_going():
     release.set()
     t.join(5)
     assert finished  # it was not stuck behind the first POST
+
+
+def test_a_background_reporter_returns_at_once_while_the_queue_is_unreachable():
+    release, started = threading.Event(), threading.Event()
+
+    def hung(req, timeout=None):
+        started.set()
+        release.wait(5)
+        return _Res()
+    r, sent = make(opener=hung, background=True)
+    t0 = time.monotonic()
+    r.note("auth", "hung-queue", b"x")
+    assert time.monotonic() - t0 < 1.0  # the caller was not held by the POST
+    assert started.wait(5)
+    release.set()
+    r.drain()
+    assert not r._inflight
 
 
 def test_a_json_map_keyed_by_a_title_leaks_no_key():
