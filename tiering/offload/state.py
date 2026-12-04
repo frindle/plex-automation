@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import urllib.parse
 
 STATES = ("whole", "offloading", "offloaded", "promoting", "failed", "never")
 
@@ -89,8 +90,19 @@ CREATE TABLE IF NOT EXISTS last_plays (
 """
 
 
-def open_db(path) -> sqlite3.Connection:
-    db = sqlite3.connect(str(path), timeout=30)
+def connect_existing(path, **kw) -> sqlite3.Connection:
+    """sqlite3.connect for a database that must already be there: a missing file raises
+    sqlite3.OperationalError instead of leaving a new, empty one at the path."""
+    return sqlite3.connect(f"file:{urllib.parse.quote(str(path))}?mode=rw", uri=True, **kw)
+
+
+def open_existing_db(path) -> sqlite3.Connection:
+    """open_db that never creates the file (see connect_existing)."""
+    return open_db(path, create=False)
+
+
+def open_db(path, create: bool = True) -> sqlite3.Connection:
+    db = sqlite3.connect(str(path), timeout=30) if create else connect_existing(path, timeout=30)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=FULL")

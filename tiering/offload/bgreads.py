@@ -28,6 +28,13 @@ def max_from_env(env) -> int:
     return max(0, int(raw)) if raw else DEFAULT_MAX
 
 
+def _connect(path):
+    """The state DB, which must exist: a missing file (the state folder moved aside while the
+    runner runs) is an error here, never a new empty database at its path."""
+    from .state import connect_existing
+    return connect_existing(path, timeout=30)
+
+
 class ReadCounter:
     def __init__(self, db_path, limit: int = DEFAULT_MAX, window_s: float = WINDOW_S,
                  clock=time.time):
@@ -38,7 +45,7 @@ class ReadCounter:
         """Prune, then (if `add`) enter a read unless `check_limit` and the window is full.
         Returns (entered, reads in the window)."""
         now = self.clock()
-        db = sqlite3.connect(self.path, timeout=30)
+        db = _connect(self.path)
         try:
             with self.mu:
                 db.execute("BEGIN IMMEDIATE")
@@ -73,7 +80,7 @@ class ReadCounter:
         """The newest background entry was taken and no read followed (the operation refused
         before it fetched anything): enter it back."""
         try:
-            db = sqlite3.connect(self.path, timeout=30)
+            db = _connect(self.path)
             try:
                 with self.mu:
                     db.execute("BEGIN IMMEDIATE")
