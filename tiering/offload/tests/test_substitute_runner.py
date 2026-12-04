@@ -238,8 +238,12 @@ def test_undo_deps_build_no_indexer_or_altmount_client(tmp_path, monkeypatch):
 # linked only while nothing holds it open
 
 def holders_of(lib):
-    from offload import ops
-    return lambda path: ops.scan_open_holders(path, ignore_comm=(), ignore_unreadable=True)
+    """What /proc shows, for a reader in another process: this test's own fds are never listed,
+    so a reader here is a pid in `readers` while its file object is open."""
+    readers = []
+    fn = lambda path: list(readers)  # noqa: E731
+    fn.readers = readers
+    return fn
 
 
 @pytest.mark.parametrize("local", [True, False])
@@ -264,11 +268,13 @@ def test_a_local_file_a_reader_holds_open_is_not_swapped_and_uses_no_try(tmp_pat
     w.deps.open_holders = holders_of(w.lib)
     h = runner_for(tmp_path, monkeypatch, w)
     with open(w.lib, "rb") as reader:
+        w.deps.open_holders.readers.append(4242)
         assert h.run._replace_one(OLD, "no_exact_nzb") is False
         assert reader.read() == b"the local original"
     assert owner_id(w) == OLD and not os.path.islink(w.lib) and os.stat(w.lib).st_ino == w.ino
     assert not os.path.lexists(w.held)
     assert h.run._replace_due(h.run._open(), OLD)  # deferred, not a spent try
+    w.deps.open_holders.readers.clear()
     assert h.run._replace_one(OLD, "no_exact_nzb") is True  # reader gone: it goes through
     assert owner_id(w) != OLD
 
