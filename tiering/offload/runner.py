@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import bgreads, hotset, paths, plex_watch
+from . import alerting, bgreads, hotset, paths, plex_watch
 
 log = logging.getLogger("tiering.runner")
 
@@ -51,11 +51,18 @@ REGISTER_LEAD = 3600.0  # register this long before the demote window opens
 REGISTER_RETRY = 600.0  # a register an arr or Plex did not answer is tried again this much later
 REGISTER_TRIES = 4  # tries a night for that case; the alert goes out when the last one fails
 UNSURE_RETRY = 2700.0  # a demote the indexers or AltMount could not answer for (nzb_/import_unsure) is tried again this much later
+# Rows whose exact upload AltMount failed to import in one night (our own checks passed)
+# before the night counts as an AltMount incident: one alert, and no doubt is recorded for
+# any of those uploads (qualify.doubt_uploads), as a failure then says nothing of a release.
+SUSPECT_ALERT_ROWS = 3
 UNSURE_TRIES = 3  # qualify tries a night for that case, so one indexer blip does not cost the night
 PROTECTED_COLUMNS = ("id", "state", "created_ts", "updated_ts", "lib_path")
 REGISTER_BAD_FRAC = 0.05  # missing_local + ambiguous over this share of listed fails register (on_pool is not counted)
 RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
 # ops.UNOBTAINABLE_REASONS: a promote that ends failed with one of these cannot get the exact remote copy
+BUSY_PREFIX = "busy:"  # ops._BUSY: another operation holds the id's lock
+BUSY_ALERT_S = 6 * 3600  # a lock held this long (a hung restore elsewhere) is worth one alert
+BUSY_GAP_S = 3600  # a busy result this long after the last one starts a new spell (passes run every few minutes)
 UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote permanently short": "remote permanently short on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
@@ -225,6 +232,7 @@ class Config:
     path_map: list = field(default_factory=list)
     gate_path_map: list = field(default_factory=list)
     alerts: str = ""
+    alert_channel: object = None  # alerting.Channel (webhook delivery); None: the file and the log only
     http: str = "127.0.0.1:8471"
     pass_seconds: float = PASS_INTERVAL
     hot: hotset.Cfg = field(default_factory=hotset.Cfg)
@@ -295,6 +303,7 @@ class Config:
             demote_bytes_per_night=int(float(e.get("TIERING_DEMOTE_GB_PER_NIGHT") or 200) * GB),
             path_map=path_map,
             gate_path_map=gate_map,
+            alert_channel=alerting.channel_from_env(e),
             alerts=e.get("TIERING_ALERTS") or os.path.join(
                 os.path.dirname(os.path.abspath(db)), "alerts.jsonl"),
             http=e.get("TIERING_HTTP") or "127.0.0.1:8471",
@@ -349,6 +358,16 @@ log.addFilter(Redact())
 # dependencies (state, ops, qualify, glacier gate)
 
 
+def _struck_words(q) -> str:
+    """" (struck: w1, w2)" for the listings a qualify struck or passed over, else ""."""
+    words: list = []
+    for v in (getattr(q, "steps", None) or {}).values():
+        for w in (v.get("struck_why") or ()) if isinstance(v, dict) else ():
+            if str(w) not in words:
+                words.append(str(w))
+    return f" (struck: {', '.join(words)})" if words else ""
+
+
 @dataclass
 class Deps:
     """state: module-like with open_db/get/set_state/upsert/list_files/log_event.
@@ -395,6 +414,10 @@ class Deps:
     # grab(db, id) -> context manager held while a switch, substitute or restore works on the
     # row (ops.grab_lock): no marker is written meanwhile, in this process or another.
     grab: Callable | None = None
+    # doubt(keys) -> int: one doubtful mark per upload content key AltMount failed to import on
+    # a night that was not an AltMount incident (qualify.doubt_uploads; a second night's mark
+    # strikes the upload). None: AltMount failures never strike anything.
+    doubt: Callable | None = None
 
 
 def _http_gate(cfg: Config):
@@ -499,10 +522,11 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         f"{__package__}.wiring:qualify_from_env"
     mod, _, fn = factory.partition(":")
     qualify = getattr(importlib.import_module(mod), fn)()
-    weekly = None
+    weekly = doubt = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):  # a custom factory has its own clients
         wiring = importlib.import_module(f"{__package__}.wiring")
         weekly = wiring.weekly_from_env()
+        doubt = wiring.doubt_from_env()
         if cfg.apply:
             # The clients are built on first use, so a dry run starts without Usenet set up.
             # APPLY builds them now: a missing setting stops the start, not the first demote.
@@ -597,7 +621,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     return Deps(st, promote, demote, qualify, _http_gate(cfg), register, weekly,
                 open_holders=open_holders, arrs=arrs, altmount_ok=altmount_ok,
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
-                hash_resume=hash_resume, fill_marker=fill_marker, grab=grab)
+                hash_resume=hash_resume, fill_marker=fill_marker, grab=grab, doubt=doubt)
 
 
 # --------------------------------------------------------------------------
@@ -673,6 +697,7 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
+        self.busy_since: dict = {}  # id -> (first, last) time a promote or demote found its lock held (until it does not)
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
         self.hash_fails: dict = {}  # id -> stopped hash builds this process
@@ -846,8 +871,14 @@ class Runner:
         try:
             with open(self._night_file()) as fh:
                 d = json.load(fh)
-            return {"start": float(d["start"]), "bytes": int(d["bytes"]),
-                    "failed": bool(d["failed"]), "why": str(d.get("why") or "")}
+            night = {"start": float(d["start"]), "bytes": int(d["bytes"]),
+                     "failed": bool(d["failed"]), "why": str(d.get("why") or "")}
+            # AltMount's failed imports of the night, settled when the night is over
+            if isinstance(d.get("suspect"), list):
+                night["suspect"] = [str(x) for x in d["suspect"]]
+            if isinstance(d.get("doubts"), dict):
+                night["doubts"] = {str(k): str(v) for k, v in d["doubts"].items() if v}
+            return night
         except (OSError, ValueError, KeyError, TypeError):
             return {"start": None, "bytes": 0, "failed": False}
 
@@ -864,11 +895,40 @@ class Runner:
         start = night_start(now, self.cfg.window)
         if start is None:
             return None
+        old = None
         with self.mu:
             if self.night["start"] != start:
+                old = self.night
                 self.night = {"start": start, "bytes": 0, "failed": False}
                 self._save_night()
-            return self.night
+            night = self.night
+        if old is not None:
+            self._settle_doubts(old)
+        return night
+
+    def _settle_doubts(self, night):
+        """A night is over. Each upload AltMount failed to import on it (our own checks having
+        passed) gets one doubt (``Deps.doubt``); a doubt on a second night strikes the upload.
+        A night with such failures on SUSPECT_ALERT_ROWS rows or more was an AltMount
+        incident: no doubt is recorded for any of them."""
+        doubts = night.get("doubts") or {}
+        if not doubts:
+            return
+        rows = len(set(night.get("suspect") or ()) | set(doubts))
+        if rows >= SUSPECT_ALERT_ROWS:
+            log.warning("AltMount failed the imports of %d rows in one night: an AltMount "
+                        "incident, no upload is doubted for it", rows)
+            return
+        if self.deps.doubt is None:
+            return
+        keys = sorted(set(doubts.values()))
+        try:
+            struck = int(self.deps.doubt(keys) or 0)
+        except Exception as e:  # noqa: BLE001  # a lost doubt only delays a strike
+            log.warning("AltMount doubts not recorded: %s", type(e).__name__)
+            return
+        log.info("AltMount failed %d upload(s) last night: doubted; %d struck on a second night",
+                 len(keys), struck)
 
     def _alert(self, kind, id, **detail):
         rec = {"ts": self.clock(), "kind": kind, "id": id, **detail}
@@ -878,6 +938,9 @@ class Runner:
                 fh.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
         except OSError as e:
             log.error("cannot write alerts file: %s", type(e).__name__)
+        ch = self.cfg.alert_channel
+        if ch is not None:
+            ch.deliver(kind, id, detail)
 
     def _note_failure(self, now, why: str = ""):
         """Any demote or promote failure stops the night's demotes. why: what failed, kept
@@ -2689,6 +2752,8 @@ class Runner:
                 self.watched.pop(id, None)
 
     def _after(self, db, id, what, res):
+        if not str(res.reason or "").startswith(BUSY_PREFIX):
+            self.busy_since.pop(id, None)
         if res.ok:
             log.info("%s %s done: state=%s", what, id, res.state)
             self.fails.pop(id, None)
@@ -2697,6 +2762,19 @@ class Runner:
             if what == "promote" and id in self.flagged:  # its flag ends with its promote
                 self.flagged.discard(id)
                 self._kv_set(db, "flagged", sorted(self.flagged))
+            return
+        if str(res.reason or "").startswith(BUSY_PREFIX):
+            # another worker holds this id's lock (a switch, a restore, a second promote): that is
+            # busy, not a failure. No backoff, no failure count, no alert; the next pass asks again.
+            log.info("%s %s skipped: another operation holds its lock", what, id)
+            now = self.clock()
+            first, last = self.busy_since.get(id, (now, now))
+            if now - last > BUSY_GAP_S:  # not seen busy for a while: a new spell, not the old one
+                first = now
+            self.busy_since[id] = (first, now)
+            if now - first >= BUSY_ALERT_S and (what + "_lock_held", str(id)) not in self.ops_alerted:
+                self.ops_alerted.add((what + "_lock_held", str(id)))
+                self._alert(what + "_lock_held", id, held_hours=round((now - first) / 3600, 1))
             return
         log.warning("%s %s not done: %s (state=%s)", what, id, res.reason, res.state)
         self._backoff(id, what, res.reason)
@@ -2789,7 +2867,10 @@ class Runner:
                 self._save_night()
             log.info("demotes paused %d min: the indexers could not answer (%s)", UNSURE_RETRY // 60, rwhy)
             return
-        if reasons == ["nzb_unsure"] and (steps.get("nzb") or {}).get("why") != "grab_failed":
+        # grab_failed counts the row's own failed nights; grab_cap (qualify fetched its last
+        # NZB with listings left) is the row's own too: the next night, not the indexers' hold
+        if reasons == ["nzb_unsure"] and (steps.get("nzb") or {}).get("why") not in (
+                "grab_failed", "grab_cap"):
             who, why = "indexers", (steps.get("nzb") or {}).get("why") or "partial search"
         elif reasons == ["import_unsure"]:
             who, why = "AltMount", (steps.get("import") or {}).get("error") or "no answer"
@@ -2889,7 +2970,7 @@ class Runner:
                     self._save_night()
             if not q.ok and any(str(r).endswith("_unsure") for r in q.reasons):
                 # a partial search or a spent budget: not tonight, and nothing is recorded
-                log.info("demote %s not tonight: %s", id, ",".join(q.reasons))
+                log.info("demote %s not tonight: %s%s", id, ",".join(q.reasons), _struck_words(q))
                 self._retry_unsure(n, id, q, now)
                 hs = (getattr(q, "steps", None) or {}).get("hash")
                 if isinstance(hs, dict) and hs.get("kind") == "read_fault":
@@ -2898,11 +2979,28 @@ class Runner:
                                 read_faults=hs.get("read_faults", 0))
                 return
             if not q.ok:
-                log.info("demote %s skipped: qualify failed: %s", id, ",".join(q.reasons))
+                log.info("demote %s skipped: qualify failed: %s%s", id, ",".join(q.reasons),
+                         _struck_words(q))
                 bad = {k: v for k, v in (getattr(q, "steps", None) or {}).items()
                        if isinstance(v, dict) and not v.get("ok", True)}
                 st.log_event(db, id, "qualify_failed", {"reasons": list(q.reasons), **(
                     {"steps": bad} if bad else {})})
+                if list(q.reasons) == ["altmount_suspect"]:
+                    # AltMount failed an upload our own checks passed: not tried again tonight
+                    # and not "unreachable". The upload is doubted when the night is over
+                    # (_settle_doubts); the same night on several rows is AltMount in trouble:
+                    # one alert, and no doubt for any of them.
+                    upload = str((bad.get("import") or {}).get("upload") or "")
+                    with self.mu:
+                        rows = n.setdefault("suspect", [])
+                        if id not in rows:
+                            rows.append(id)
+                        if upload:
+                            n.setdefault("doubts", {})[str(id)] = upload
+                        count = len(rows)
+                        self._save_night()
+                    if count >= SUSPECT_ALERT_ROWS:
+                        self._once("altmount_suspect", f"night {n['start']}", rows=count)
                 if list(q.reasons) == ["no_exact_nzb"]:
                     with self.mu:
                         self.nzb_miss[str(id)] = now

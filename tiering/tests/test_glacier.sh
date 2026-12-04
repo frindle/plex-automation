@@ -1044,6 +1044,26 @@ check "a moved" onglacier data/Media/a.mkv
 check "b moved after the wait" onglacier data/Media/b.mkv
 echo "$out" | grep -q 'WAIT  the mover is running' && ok || bad "waited mid-run: $out"
 
+setup stubs_and_offload_links_never_move
+# A tier stub is a sparse file with the media's full size in a hidden .stubs folder, and the
+# library file is a symlink into the tierfs mount. Neither may be copied as if it were media
+# (a copy would archive a stub as the real file, or read through tierfs and pull from Usenet).
+mkf disk2 data/Media/real.mkv 1000 100
+mkf disk2 .stubs/id1.mkv 1000 100
+mkf disk2 data/Media/.stubs/id2.mkv 1000 100
+mkf disk2 data/Media/stubbed.mkv 1000 100 && mv "$M/disk2/data/Media/stubbed.mkv" "$M/disk2/.stubs/id3.mkv"
+mkf disk3 .stubs/id4.mkv 1000 100
+ln -s "$R/tierfs/fs/id3.mkv" "$M/disk2/data/Media/stubbed.mkv"
+ln "$M/disk3/.stubs/id4.mkv" "$M/disk3/.stubs/id4-twin.mkv"
+out="$(run --apply)"
+check "real file moved" onglacier data/Media/real.mkv
+check "stub folder at the disk root stays" src disk2 .stubs/id1.mkv
+check "hidden stub folder under a root stays" src disk2 data/Media/.stubs/id2.mkv
+check "library symlink stays a symlink" test -L "$M/disk2/data/Media/stubbed.mkv"
+check "its stub stays" src disk2 .stubs/id3.mkv
+check "hardlinked stubs stay" src disk3 .stubs/id4.mkv
+check "nothing from .stubs reached the glacier disk" test -z "$(find "$M/disk1" -path '*.stubs*' -o -name 'id*.mkv' | head -1)"
+
 setup mover_running_reads_the_pid_file
 mkdir -p "$R/var/run"
 bash -c 'exec -a mover sleep 30' & mpid=$!
