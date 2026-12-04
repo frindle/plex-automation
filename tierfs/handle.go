@@ -26,7 +26,7 @@ type handle struct {
 	srv      *Server
 	m        *Manifest
 	ck       *chunkCheck
-	stub     *os.File // swap only through reopenStub; read through stubFile
+	stub     *os.File // swap only through switchStub; read through stubFile
 	stubMu   sync.RWMutex
 	oldStubs []*os.File // replaced stubs stay open until Release: a read may still hold one
 
