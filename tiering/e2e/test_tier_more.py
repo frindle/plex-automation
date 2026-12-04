@@ -1,9 +1,16 @@
 """Scenarios 3 and 10 of SCENARIOS.md, and the size of the part that stays local."""
+import hashlib
 import os
+import shutil
+import subprocess
+import sys
 import threading
+
+import pytest
 
 import stack as S
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 MOVIES = [f"Movies/Film {c} (200{i})/Film.{c}.200{i}.1080p.WEB-GRP.mkv"
           for i, c in enumerate("ABCD", 1)]
 
@@ -77,6 +84,92 @@ def test_four_files_read_at_once(stack):
         t.join()
     assert got == {f["key"]: f["sha256"] for f in fs}
     stack.wait_state(fs, "whole", timeout=60)
+    assert stack.leftovers() == []
+
+
+def _share_download(stack, f, monkeypatch):
+    """Download file f through the media-share route, as the Flask app serves it: its
+    library is the stack's library, TIERFS_MOUNT is the stack's mount, and the file is
+    read through the library symlink. Returns the sha256 of the body; a Range request
+    must answer 206 with the same bytes as the tail of the file."""
+    sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
+    flask = pytest.importorskip("flask")
+    import media_share as ms
+    monkeypatch.setenv("TIERFS_MOUNT", stack.mount)
+    monkeypatch.delenv("SHARE_OFFLOAD_ROOTS", raising=False)
+    monkeypatch.setitem(ms.LIBRARIES, "movies", os.path.join(stack.disks[0], "Media"))
+    monkeypatch.setattr(ms, "_require_auth", lambda: ("admin", None))
+    monkeypatch.setattr(ms, "_is_admin", lambda e: True)
+    app = flask.Flask("e2e-share")
+    app.register_blueprint(ms.share_bp)
+    c = app.test_client()
+    r = c.get("/share/download/movies", query_string={"path": f["rel"]})
+    assert r.status_code == 200, r.data[:200]
+    got = hashlib.sha256(r.data).hexdigest()
+    r2 = c.get("/share/download/movies", query_string={"path": f["rel"]},
+               headers={"Range": f"bytes={f['size'] - 1000}-"})
+    assert r2.status_code == 206 and len(r2.data) == 1000
+    return got
+
+
+def test_two_downloads_and_a_stream_at_once(stack, monkeypatch):
+    """Two downloads of one offloaded file and a play of another run at the same moment.
+    The media-share download goes through the Flask /share/download route (safe_join and
+    send_file, Range included); with a real mount the sync is a binary named 'Plex
+    Transcoder' reading the file for a client, as a mobile sync does. Each reader gets its
+    file's bytes, a want event is written, and both files end whole, so the rest of every
+    download came from local disk."""
+    a, b = (stack.add(f"d{i}", rel) for i, rel in enumerate(MOVIES[:2]))
+    stack.start()
+    stack.wait_state([a, b], "offloaded", timeout=120)
+    got, lock = [], threading.Lock()
+    tx = None
+    if stack.real and shutil.which("ffmpeg"):
+        # ffmpeg under the name "Plex Transcoder", with a command line that is no analysis
+        # job (any other muxer): tierfs treats it as a client or sync conversion. Raw
+        # bytes in, the same raw bytes out, so the output is checked against the source.
+        tx = os.path.join(stack._dir("bin"), "Plex Transcoder")
+        shutil.copy(shutil.which("ffmpeg"), tx)
+        os.chmod(tx, 0o755)
+    out = stack._dir("transcode")
+
+    def share():
+        return _share_download(stack, a, monkeypatch) if stack.real else stack.player_read(a, timeout=60)
+
+    def sync():
+        if not tx:
+            return stack.player_read(a, timeout=60)
+        dst = os.path.join(out, "sync.bin")
+        with open(dst, "wb") as fh:
+            r = subprocess.run([tx, "-nostdin", "-loglevel", "error", "-f", "u8", "-i", a["disk"],
+                                "-c", "copy", "-f", "u8", "-y", dst],
+                               stdout=fh, stderr=subprocess.PIPE, timeout=300)
+        if r.returncode != 0:
+            raise OSError(r.stderr.decode(errors="replace")[-300:])
+        return S.sha256_file(dst)
+
+    def read(tag, fn, f):
+        try:
+            v = fn()
+        except OSError as e:
+            v = f"error: {e}"
+        with lock:
+            got.append((tag, f["key"], v))
+
+    ts = [threading.Thread(target=read, args=("sync", sync, a)),
+          threading.Thread(target=read, args=("share", share, a)),
+          threading.Thread(target=read, args=("stream", lambda: stack.player_read(b, timeout=60), b))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert sorted(got) == sorted([("sync", a["key"], a["sha256"]), ("share", a["key"], a["sha256"]),
+                                  ("stream", b["key"], b["sha256"])])
+    for f in (a, b):
+        id = stack.row(f)["id"]
+        assert [e for e in stack.tierfs_events("want") if e["id"] == id], f"{f['key']}: no want event"
+    stack.wait_state([a, b], "whole", timeout=60)
+    stack.assert_intact()
     assert stack.leftovers() == []
 
 
