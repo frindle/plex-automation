@@ -15,6 +15,7 @@ from offload import notify, plex_watch, register  # noqa: E402
 def _tierfs_up(monkeypatch):
     """The scan guard asks tierfs's /healthz; these tests have no tierfs."""
     monkeypatch.setattr(notify, "tierfs_healthy", lambda env=None: True)
+    monkeypatch.setattr(notify, "altmount_healthy", lambda env=None: True)
 
 
 _REAL_HEALTHY = notify.tierfs_healthy

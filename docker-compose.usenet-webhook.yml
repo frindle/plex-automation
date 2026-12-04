@@ -1,0 +1,33 @@
+# arr-webhook's SABnzbd settings, for the watch hold on Usenet upgrades (sab_hold.py, watch_hold.py). Env only: this file
+# adds no service, so it works with a SABnzbd that is NOT started from compose (installed from Unraid Community
+# Apps, say) as well as with docker-compose.usenet.yml's own sabnzbd service.
+#
+# Not loaded by default. Add it to COMPOSE_FILE in .env, e.g.
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.tiering.yml:docker-compose.usenet-webhook.yml
+#
+# A SABnzbd that is NOT the compose one must be set up by hand (the compose service does this in
+# usenet/render_sabnzbd_ini.py), or the hold does not work:
+#   - Categories: add "watch-hold" (its folder may be anything, but it must exist: SABnzbd sends a job in an
+#     unknown category to the default folder, and the import then finds nothing), plus the arrs' categories
+#     (SABNZBD_CATEGORY_RADARR / _SONARR, default radarr and sonarr) with the folders the arrs read.
+#     arr-webhook checks for watch-hold before it holds and holds nothing without it.
+#   - Connections: set SABnzbd's server connections to USENET_ACCOUNT_CONNECTIONS minus ALTMOUNT_CONNECTIONS,
+#     or SABnzbd can take the connections AltMount streams with.
+# SABNZBD_URL: the container name works when SABnzbd and arr-webhook share a Docker network and that name is in
+# SABnzbd's host_whitelist (an IP is always accepted). scripts/setup-usenet-arrs.py runs on the host, where the name
+# does not resolve: pass it --sab-url http://<SABnzbd IP>:8080 (see .env.example, also for a SABNZBD_URL that moved).
+
+services:
+  # The watch hold (watch_hold.py) also holds SABnzbd-sourced upgrades: every grab arrives paused, an upgrade
+  # is moved to the watch-hold category and let download, and the release is an import through the arr.
+  arr-webhook:
+    environment:
+      SABNZBD_URL: "${SABNZBD_URL:?set SABNZBD_URL in .env}"
+      SABNZBD_API_KEY: "${SABNZBD_API_KEY:?set SABNZBD_API_KEY in .env}"
+      # "sab path=path in this container", comma separated; empty when both see the same paths.
+      SABNZBD_PATH_MAP: "${SABNZBD_PATH_MAP:-}"
+      # the completed folder as SABnzbd writes it and as the arrs see it (the import command takes the arrs' view)
+      SABNZBD_COMPLETE_DIR: "${SABNZBD_COMPLETE_DIR:?set SABNZBD_COMPLETE_DIR in .env}"
+      SABNZBD_ARR_VISIBLE_DIR: "${SABNZBD_ARR_VISIBLE_DIR:-}"
+      SABNZBD_CATEGORY_RADARR: "${SABNZBD_CATEGORY_RADARR:-radarr}"
+      SABNZBD_CATEGORY_SONARR: "${SABNZBD_CATEGORY_SONARR:-sonarr}"

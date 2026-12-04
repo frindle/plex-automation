@@ -189,6 +189,9 @@ def test_N5_dir_fsync_after_exchange_before_step4_promote(tmp_path, monkeypatch)
     monkeypatch.setattr(ops, "_fsync_dir", lambda d: (seq.append(("fsync_dir", d)), rf(d))[1])
     monkeypatch.setattr(st, "set_state",
                         lambda db, i, s, **f: (seq.append(("state", s, f.get("step"))), rs(db, i, s, **f))[1])
+    ru = st.update_if  # the promote steps are compare-and-set writes now
+    monkeypatch.setattr(st, "update_if", lambda db, i, e, **f: (
+        seq.append(("state", f.get("state", e), f.get("step"))), ru(db, i, e, **f))[1])
     assert env.promote().ok
     i = seq.index(("exchange", env.lib))
     mid = seq[i:]
