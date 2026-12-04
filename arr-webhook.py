@@ -1953,7 +1953,7 @@ def rar_extract_scheduler():
 DEFERRED = 'deferred'
 def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=False, outcome=None, active_ok=False,
                    quiet_names=False):
-    """never_finished_ok: explicit opt-in used only by the stuck-downloads never-complete path. It skips the
+    """never_finished_ok: explicit opt-in used only by the stuck-downloads never-complete path and the offloaded re-grab drop. It skips the
     upload-based seed floor for a torrent that never finished (is_finished False, seeding_time 0); every other
     caller keeps the floor. quiet_names: the log, activity and removal-log lines carry the hash only (no release
     name, no save path). outcome: optional dict, filled with files_deleted (bool) when the removal happens.
@@ -6944,6 +6944,7 @@ USENET_STATE_BACKOFF_S = 60     # the watch hold skips the state file this long 
 _usenet_state_lock = _upgrade_state_lock
 _usenet_memo_lock = threading.Lock()
 _usenet_deciding = {}       # nzo id -> [handlers deciding it now, monotonic start]
+_offload_hold_mem = set()    # nzo ids of an offloaded re-grab neither the arr nor SABnzbd removed (memory only, until restart)
 _usenet_pending_mem = {}    # nzo id -> pending-drop entry the state file could not take (save failed)
 _usenet_warned = {}         # warning key -> monotonic time it was last logged
 _usenet_state_bad_until = [0.0]   # monotonic time until which the watch hold does not read the state file (M)
@@ -7941,10 +7942,11 @@ def _deluge_is_finished(torrent_hash):
 
 def _pause_unfinished_torrent(torrent_hash):
     """Pause a torrent Deluge reports as not finished (still downloading). True when paused; False when it is
-    finished (left seeding). One that finishes between the read and the pause is resumed, so it keeps seeding
+    finished (left seeding); None when Deluge has no status for it (gone or unreadable). One that finishes between the read and the pause is resumed, so it keeps seeding
     (R6X-5); when that second read fails it stays paused. Raises when Deluge can't be read first."""
-    if _deluge_is_finished(torrent_hash) is not False:
-        return False
+    fin = _deluge_is_finished(torrent_hash)
+    if fin is not False:
+        return None if fin is None else False
     deluge_pause_torrent(torrent_hash)
     try:
         if _deluge_is_finished(torrent_hash) is True:
@@ -7959,7 +7961,8 @@ def _offload_usenet_client_drop(source, download_id):
     """The *arr did not remove an offloaded Usenet re-grab: delete the job in SABnzbd (a queue delete leaves no
     history entry, so nothing is marked failed or blocklisted; the *arr drops a tracked download that vanishes from
     its client without a failed event). When that fails too, pause it if SABnzbd answers; the activity row carries
-    the nzo id for a manual removal. Never raises."""
+    the nzo id for a manual removal, and the watch hold leaves it alone until a restart (_offload_hold_mem, memory
+    only). Never raises."""
     sab = _watch_sab()
     if sab is not None and _usenet_sab_delete(sab, source, download_id, what='re-grab'):
         log.info(f'{source}: grab {download_id} targets an offloaded item; the *arr did not remove it, deleted in '
@@ -7967,6 +7970,13 @@ def _offload_usenet_client_drop(source, download_id):
         record_activity('cleanup', f'{source}: dropped re-grab {download_id} of an offloaded item in SABnzbd')
         return
     paused = False
+    if sab is not None and _usenet_slot(sab, download_id.lower())[0] == 'gone':
+        log.info(f'{source}: grab {download_id} targets an offloaded item; already gone from SABnzbd (the *arr delete '
+                 f'went through)')
+        record_activity('cleanup', f'{source}: dropped re-grab {download_id} of an offloaded item')
+        return
+    with _usenet_memo_lock:
+        _offload_hold_mem.add(download_id.lower())
     if sab is not None:
         try:
             sab.pause(download_id)
@@ -7981,24 +7991,30 @@ def _offload_usenet_client_drop(source, download_id):
 
 def _offload_deluge_client_drop(source, download_id, arr_dropped):
     """Deluge's copy of an offloaded re-grab, after the *arr drop (arr_dropped) or after it failed: remove_torrent
-    with all its guards (a never-seeded partial is removed; when the *arr still tracks it, it drops the vanished
-    download without a failed event). A guard keeps it (keep label, the seed floor for a partial that uploaded
-    anything, active seeding): an unfinished one is paused, a finished one keeps seeding. Deluge failing: an
+    with its guards (a partial that never finished is removed even when it uploaded some bytes while the
+    *arr was asked (the never_finished_ok opt-in); when the *arr still tracks it, it drops the vanished download without a
+    failed event). A guard keeps it (keep label, the seed floor for a torrent that finished, active seeding): an
+    unfinished one is paused, a finished one keeps seeding. Deluge failing: an
     unfinished one is paused if Deluge answers that (R6C-4). The activity row always carries the hash. Never
     raises."""
     h = download_id.lower()
     tracked = 'the arr no longer tracks it' if arr_dropped else 'the arr queue drop failed'
     try:
         deluge_login()
-        if remove_torrent(h, remove_data=True, quiet_names=True) != DEFERRED:
+        if remove_torrent(h, remove_data=True, quiet_names=True, never_finished_ok=True) != DEFERRED:
             log.info(f'{source}: grab {download_id} targets an offloaded item; removed, not blocklisted'
                      + ('' if arr_dropped else ' (removed in Deluge; the arr queue drop failed)'))
             record_activity('cleanup', f'{source}: dropped re-grab {download_id} of an offloaded item')
-        elif _pause_unfinished_torrent(h):
+        elif (paused := _pause_unfinished_torrent(h)):
             log.warning(f'{source}: re-grab {download_id} of an offloaded item: {tracked}; '
                         f'Deluge removal deferred by its guards, paused there')
             record_activity('cleanup', f'{source}: re-grab {download_id} of an offloaded item, {tracked}, '
                                        f'paused in Deluge (removal deferred)')
+        elif paused is None:
+            log.warning(f'{source}: re-grab {download_id} of an offloaded item: {tracked}; '
+                        f'not found in Deluge (gone or unreadable)')
+            record_activity('cleanup', f'{source}: re-grab {download_id} of an offloaded item, {tracked}, '
+                                       f'not found in Deluge (gone or unreadable)')
         else:
             log.warning(f'{source}: re-grab {download_id} of an offloaded item: {tracked}; '
                         f'finished in Deluge, kept seeding by its removal guards')
@@ -14229,6 +14245,10 @@ class WatchIO(GlacierIO):
         h = str(h).lower()
         if usenet_deciding(h):
             return True
+        if _offload_guard_on():
+            with _usenet_memo_lock:
+                if h in _offload_hold_mem:
+                    return True
         if _usenet_throttle_sab() is None:
             return False
         with _usenet_memo_lock:
