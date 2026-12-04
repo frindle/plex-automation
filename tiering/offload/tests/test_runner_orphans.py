@@ -198,3 +198,37 @@ def test_a_swapped_out_original_is_kept_while_its_substitute_is_not_proven(w):
     w.runner.deps.original_held = lambda db, id: False
     w.run()
     assert not os.path.exists(stub)  # proven: the normal grace rules apply
+
+
+def test_a_name_swap_between_two_tracked_rows_frees_no_stub(w, monkeypatch):
+    # an arr name swap: each row's path now holds the other row's tierfs link. Neither L was
+    # replaced by new media, and each row's own link, at the other path, still needs its stub:
+    # neither row is failed as "L replaced", so the orphan cleanup never frees a live stub
+    pa, pb = w.movie(1), w.movie(2)
+    stubs, mans = {}, {}
+    for id, rk, p in (("a", 1, pa), ("b", 2, pb)):
+        stubs[id] = str(w.tmp / f"{id}.mkv")
+        with open(stubs[id], "wb") as f:
+            f.write(b"x" * 100)
+        mans[id] = w.tmp / f"{id}.json"
+        mans[id].write_text(json.dumps({"id": id, "stub_path": stubs[id]}))
+        w.row(id, rk, p, "offloaded", stub_path=stubs[id])
+    os.unlink(pa)
+    os.unlink(pb)
+    os.symlink("/tfs/b.mkv", pa)
+    os.symlink("/tfs/a.mkv", pb)
+    w.run()
+    w.clock.t += 8 * DAY  # past the orphan grace
+    w.run()
+    for id in ("a", "b"):
+        assert w.state.rows[id]["state"] == "offloaded"
+        assert os.path.exists(stubs[id]) and os.path.exists(mans[id])
+    assert events(w) == [] and orphan_alerts(w) == []
+    assert sorted(a["id"] for a in alerts(w) if a["kind"] == "l_shuffle") == ["a", "b"]
+    w2 = World(w.tmp, monkeypatch)  # a restart: the alerts file says both were alerted
+    w2.state = w2.runner.state = w2.runner.deps.state = w.state
+    w2.items = w.items
+    w2.clock.t = w.clock.t + 3600
+    w2.run()
+    assert sorted(a["id"] for a in alerts(w2) if a["kind"] == "l_shuffle") == ["a", "b"]
+    assert all(w.state.rows[id]["state"] == "offloaded" for id in ("a", "b"))
