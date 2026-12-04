@@ -749,7 +749,7 @@ def test_many_unknown_answers_do_not_hold_a_regular_broken_file():
     for dt in (0, 2 * 3600, 9 * 3600):
         _pass(io, st, T0 + dt, apply=True)
     assert not any(t == 'Library mount may be down' for t, _ in io.pushes)
-    assert st['broken'][EP_PATH].get('outcome') != 'held: the mount may be down'
+    assert io.deletes, 'the regular broken file was replaced'
 
 
 def test_a_mount_outage_holds_the_regular_files_replace_too():
