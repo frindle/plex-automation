@@ -57,6 +57,7 @@ State functions used: ``by_path``, ``upsert``, ``update_if``, ``list_files``,
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import http.client
 import json
@@ -65,6 +66,7 @@ import os
 import re
 import secrets
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -106,6 +108,9 @@ def _escalate(status=None, raw=None):
             rep.note_status(status)
     except Exception:  # noqa: BLE001  # a failed report must never fail the arr call
         pass
+
+
+_now = time.time  # injectable clock
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -245,13 +250,29 @@ def _alt_titles(item) -> str | None:
     return json.dumps(out) if out else None
 
 
+def _import_ts(f) -> float | None:
+    """When the arr imported this file (``dateAdded``, an ISO time), as epoch seconds. It is
+    the arr's import history for the file: an upgrade or a re-import is a new file with a new
+    date, while Plex keeps the old ratingKey and addedAt."""
+    v = f.get("dateAdded") if isinstance(f, dict) else None
+    if not isinstance(v, str) or not v:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return d.timestamp()
+
+
 def _movie_files(client: ArrClient):
     for m in client.get("/api/v3/movie"):
         f = m.get("movieFile") if isinstance(m, dict) else None
         if not f or not f.get("path"):
             continue
         yield {"path": f["path"], "size": f.get("size"), "scene": f.get("sceneName"),
-               "play_ms": play_ms(f), "kind": "movie",
+               "play_ms": play_ms(f), "kind": "movie", "imported": _import_ts(f),
                "title": m.get("title"), "year": m.get("year") or None,
                "imdb_id": m.get("imdbId") or None, "tvdb_id": None,
                "season": None, "episode": None, "arr_file_id": f.get("id"),
@@ -274,7 +295,7 @@ def _episode_files(client: ArrClient):
                 seen[f["path"]] = (key, ep, f)
         for _, ep, f in seen.values():
             yield {"path": f["path"], "size": f.get("size"), "scene": f.get("sceneName"),
-                   "play_ms": play_ms(f), "kind": "episode",
+                   "play_ms": play_ms(f), "kind": "episode", "imported": _import_ts(f),
                    "title": s.get("title"), "year": s.get("year") or None,
                    "imdb_id": s.get("imdbId") or None, "tvdb_id": s.get("tvdbId") or None,
                    "season": ep.get("seasonNumber"), "episode": ep.get("episodeNumber"),
@@ -579,13 +600,16 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
                 continue
             size = int(st.st_size)  # the real file, not the arr's idea of it
             want = _entry_row(ent, local, size, st.st_mtime_ns)
+            imported = ent.get("imported")
             have = state.by_path(db, local)
+            lost_replaced = False
             if (have is not None and have.get("state") == "failed"
                     and str(have.get("restore_note") or "").startswith("lost:")
                     and not os.path.islink(cands[0])):
                 # a lost row (its file was re-requested from the arr) and a real file is at
                 # its path now: release the path; the file is a normal new row
                 out["lost_replaced"] += 1
+                lost_replaced = True
                 if apply:
                     if not state.update_if(db, have["id"], "failed", lib_path=None,
                                            restore_note="lost: re-downloaded"):
@@ -598,7 +622,8 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
                 out["new"] += 1
                 if apply:
                     state.upsert(db, {"id": new_id(), "lib_path": local, "state": "whole",
-                                      **want})
+                                      "imported_ts": imported if imported is not None
+                                      else (_now() if lost_replaced else None), **want})
                 continue
             if have.get("state") != "whole":
                 # only an empty kind is filled in: which arr lists the file is not a fact
@@ -628,6 +653,10 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
                 # a changed file is a different release: every fact about the old bytes goes
                 change.update(size=size, mtime_ns=st.st_mtime_ns, **{k: None for k in STALE})
                 change["play_ms"] = want["play_ms"]  # the new file's, or none
+                # a new file is a new import: the arr's date for it, else the time we saw it
+                change["imported_ts"] = imported if imported is not None else _now()
+            elif imported is not None and imported > float(have.get("imported_ts") or 0):
+                change["imported_ts"] = imported  # re-imported under the same size and mtime
             if not change:
                 out["unchanged"] += 1
                 continue

@@ -52,6 +52,8 @@ class H(BaseHTTPRequestHandler):
         p = u.path
         if p == "/library/sections":
             body = {"MediaContainer": SECTIONS}
+        elif p == "/accounts":
+            body = {"MediaContainer": {"Account": [{"id": 0}, {"id": 1}]}}  # one real account
         elif p == "/library/sections/1/all":
             body = page(MOVIES, qs, self.headers)
         elif p == "/library/sections/2/all":

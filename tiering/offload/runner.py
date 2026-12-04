@@ -3225,28 +3225,43 @@ class Runner:
         rows = st.list_files(db)
         self._sync_markers(db, rows)
 
-        path_rk = {}
+        path_rks = {}
         by_rk_item = {}
         path_ms = {}
         for it in items:
             by_rk_item[str(it["ratingKey"])] = it
-            for f in it.get("files") or []:
-                path_rk[f] = str(it["ratingKey"])  # Plex's path is the share path
+            for f in it.get("files") or []:  # Plex's path is the share path
+                lst = path_rks.setdefault(f, [])
+                if str(it["ratingKey"]) not in lst:
+                    lst.append(str(it["ratingKey"]))
             path_ms.update(it.get("durations") or {})
         self.durations = {r["id"]: path_ms[r["lib_path"]] for r in rows
                           if path_ms.get(r.get("lib_path"))}
         rows_by_rk: dict = {}
         id_to_rk = {}
+        share_groups = []
+        imported = {}
         for r in rows:
-            rk = path_rk.get(r.get("lib_path")) or r.get("rating_key")
+            rks = sorted(path_rks.get(r.get("lib_path")) or [], key=lambda k: (len(k), k))
+            rk = rks[0] if rks else r.get("rating_key")
             if rk is None:
                 continue
             rk = str(rk)
             if cfg.apply and r.get("rating_key") != rk:
                 st.upsert(db, {"id": r["id"], "rating_key": rk})
             r["rating_key"] = rk
-            rows_by_rk.setdefault(rk, []).append(r)
             id_to_rk[r["id"]] = rk
+            # a file two Plex items point to is under each of them
+            for k in (rks or [rk]):
+                rows_by_rk.setdefault(k, [])
+                if r not in rows_by_rk[k]:
+                    rows_by_rk[k].append(r)
+                if r.get("imported_ts"):
+                    imported[k] = max(imported.get(k, 0.0), float(r["imported_ts"]))
+            if len(rks) > 1:
+                share_groups.append(set(rks))
+        items = hotset.with_imports(items, imported)
+        by_rk_item = {str(it["ratingKey"]): it for it in items}
 
         self._session_wants(data["sessions"] or [], rows_by_rk, now)
 
@@ -3263,11 +3278,13 @@ class Runner:
             synced[rk] = max(synced.get(rk, 0.0), ts)
         plays = list(data["plays"] or [])
         for p in data["progress"] or []:
-            plays.append({**p, "viewedAt": p.get("viewedAt") or now})
+            # in progress is active now, however long ago it was last viewed: it is never idle
+            plays.append({**p, "viewedAt": now})
         plays = self._own_plays(db, now, data, plays, synced)
 
         desired = hotset.desired_whole(items, plays, data["sessions"] or [],
                                        data["deck"] or [], synced, now, cfg.hot)
+        desired = hotset.share_file(desired, share_groups)
         never = {s.lower() for s in cfg.hot.never_sections}
         offloaded_rks, whole_rks = set(), set()
         for rk, rs in rows_by_rk.items():
@@ -3285,9 +3302,12 @@ class Runner:
         order = self._order_promotes([a for a in acts if a.kind == "promote"],
                                      by_rk_item, data["sessions"] or [])
         pjobs = []
+        planned = set()  # a file two Plex items share is promoted once
         for a in order:
             for r in sorted(rows_by_rk[a.rating_key], key=lambda r: r["id"]):
-                if r["state"] in ACTIVE_STATES and r["id"] not in self.demote_running:
+                if r["state"] in ACTIVE_STATES and r["id"] not in self.demote_running \
+                        and r["id"] not in planned:
+                    planned.add(r["id"])
                     pjobs.append((a, r))
         # a promote already under way is always resumed; a weekly-flagged row is promoted
         # whether or not the hot set wants it (the remote copy is the one at risk)
@@ -3321,7 +3341,8 @@ class Runner:
         for a in acts:
             if a.kind == "demote":
                 for r in sorted(rows_by_rk[a.rating_key], key=lambda r: r["id"]):
-                    dcands.append(r)
+                    if all(r["id"] != c["id"] for c in dcands):
+                        dcands.append(r)
         for r in rows:  # an offload a crash left half done is resumed, not restarted
             if r["state"] == "offloading":
                 dcands.insert(0, r)
@@ -3437,8 +3458,22 @@ class Runner:
             show, sn = it.get("grandparentRatingKey"), it.get("parentIndex")
             eps = [e for e in by_rk.values() if e.get("type") == "episode"
                    and e.get("grandparentRatingKey") == show and e.get("parentIndex") == sn]
-            for e in sorted(eps, key=lambda e: (e.get("index") is None, e.get("index") or 0,
-                                                str(e["ratingKey"]))):
+            eps.sort(key=lambda e: (e.get("index") is None, e.get("index") or 0,
+                                    str(e["ratingKey"])))
+            at = it.get("index")
+            # the playing episode (taken above), then the ones after it, then the next season
+            # (the finale plays into it), then the earlier ones
+            if at is not None:
+                nxt = []
+                if isinstance(sn, int) and sn > 0:
+                    nxt = [e for e in by_rk.values() if e.get("type") == "episode"
+                           and e.get("grandparentRatingKey") == show
+                           and e.get("parentIndex") == sn + 1]
+                    nxt.sort(key=lambda e: (e.get("index") is None, e.get("index") or 0,
+                                            str(e["ratingKey"])))
+                eps = [e for e in eps if e.get("index") is not None and e["index"] >= at] + \
+                      nxt + [e for e in eps if e.get("index") is None or e["index"] < at]
+            for e in eps:
                 take(str(e["ratingKey"]))
         for a in acts:
             take(a.rating_key)
