@@ -23,6 +23,9 @@ services:
       ESCALATION_REPO: "${ESCALATION_REPO:-}"
       ESCALATION_MODE: "${ESCALATION_MODE:-}"
       ESCALATION_STATE: "/data/escalation_state.json"
+      # Plex tiering errors for the home queue's daily email digest (plex_digest.py): off unless both are set.
+      DIGEST_QUEUE_URL: "${DIGEST_QUEUE_URL:-}"
+      DIGEST_QUEUE_TOKEN: "${DIGEST_QUEUE_TOKEN:-}"
       SEEDING_DIR: "/data/Downloads/Just4Seeding"
       # Top-level folder names under Complete that /complete-orphans must
       # never delete regardless of tracked/age status -- the long-term
