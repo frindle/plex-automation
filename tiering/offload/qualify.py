@@ -62,7 +62,7 @@ from xml.etree.ElementTree import ParseError
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
 from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, Release, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches, edition_of, language_tags)
-from .newznab import (_after_title, _clean as _nz_clean, _DATE, base_title, episode_nzb,
+from .newznab import (_after_title, _clean as _nz_clean, _DATE, base_title, episode_nzb, episode_span,
                       pack_matches)
 from .nntp_stat import NntpUnavailable, ProviderCfg
 from .usenet_read import CannotTell, UsenetFile
@@ -170,8 +170,10 @@ def identity(row: dict) -> dict:
     Also what a search and a title match need for a series the season and episode number
     do not tell: ``alt_titles`` (the arr's alternate titles, a list or its JSON), ``air_date``
     for a daily show and ``absolute`` for an anime (from the row, or the release name when the
-    row's ``series_type`` is daily or anime), and ``alt_numbers``: the season and episode the
-    file's own release name says, when the arr numbers it differently now (a TVDB renumber)."""
+    row's ``series_type`` is daily or anime), ``alt_numbers``: the season and episode the
+    file's own release name says, when the arr numbers it differently now (a TVDB renumber),
+    and ``span``: how many episodes after the first the file holds, by its release name (1 for
+    "S01E01-E02"; the register lists such a file under its first episode)."""
     name = release_name_of(row)
     title, year = row.get("title"), row.get("year")
     season, episode = row.get("season"), row.get("episode")
@@ -209,23 +211,29 @@ def identity(row: dict) -> dict:
         if am:
             absolute = int(am.group(1))
             stype = stype or "anime"
+    # read at the name's own numbers: "S01E01-E02", or an anime's "Title - 05-06"
+    own_abs = re.search(r"[ ._]-[ ._]0*(\d{1,4})(?:v\d)?(?:[ ._\[(~-]|$)", name) if stype == "anime" else None
+    span = episode_span(name, int(named.group(1)) if named else None, int(named.group(2)) if named else None,
+                        absolute=int(own_abs.group(1)) if own_abs else None)
     return {"title": title, "year": year or None, "season": season, "episode": episode,
             "imdb_id": row.get("imdb_id"), "tvdb_id": row.get("tvdb_id"),
             "alt_titles": _alt_titles(row.get("alt_titles")), "series_type": stype,
-            "air_date": air_date, "absolute": absolute, "alt_numbers": alt_numbers}
+            "air_date": air_date, "absolute": absolute, "alt_numbers": alt_numbers, "span": span}
 
 
 def _clean(s: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", s.lower()).split())
 
 
-def _matches(rel_title: str, ident: dict) -> bool:
+def _matches(rel_title: str, ident: dict, strict: bool = False) -> bool:
     """Is a listing a release of this row's series and episode (``title_matches``, with the
-    row's alternate titles, air date, absolute number and earlier numbering)."""
+    row's alternate titles, air date, absolute number, earlier numbering and the episodes a
+    multi-episode file holds). ``strict`` for a listing no id filtered (``Release.no_id``)."""
     return title_matches(rel_title, ident["title"] or "", ident["year"], ident["season"],
                          ident["episode"], alt_titles=ident.get("alt_titles") or (),
                          air_date=ident.get("air_date"), absolute=ident.get("absolute"),
-                         alt_numbers=ident.get("alt_numbers") or ())
+                         alt_numbers=ident.get("alt_numbers") or (), span=ident.get("span") or 0,
+                         strict=strict)
 
 
 def _search(indexers, ident: dict):
@@ -406,9 +414,11 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     pack_ids: set = set()
     for rel in [*found, *(packs or ())]:
         is_pack = False
-        if not _matches(rel.title, ident):
+        no_id = getattr(rel, "no_id", False)
+        if not _matches(rel.title, ident, no_id):
             if packs is not None and ident["season"] is not None and pack_matches(
-                    rel.title, ident["title"] or "", ident["season"], ident.get("alt_titles") or ()):
+                    rel.title, ident["title"] or "", ident["season"], ident.get("alt_titles") or (),
+                    strict=no_id):
                 is_pack = True  # a season pack: its episode is cut out of the NZB below
                 if not _same_show(rel, ident, as_pack=True):
                     drop(rel, "another show")
@@ -501,7 +511,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if (rel.link or rel.guid) in pack_ids:
             raw = episode_nzb(raw, ident["season"], ident["episode"], local_name=release_name_of(row),
                               air_date=ident.get("air_date"), absolute=ident.get("absolute"),
-                              alt_numbers=ident.get("alt_numbers") or ())
+                              alt_numbers=ident.get("alt_numbers") or (), span=ident.get("span") or 0)
             if raw is None:
                 dead += 1
                 drop(rel, "the pack holds no file of the episode")
@@ -836,7 +846,7 @@ def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: in
         if not _same_show(rel, ident):
             continue
         if (title and own_group and own_group in _dash_words(rel.title)
-                and _matches(rel.title, ident)
+                and _matches(rel.title, ident, getattr(rel, "no_id", False))
                 and edition_of(rel.title, title) == own_ed
                 and language_tags(rel.title, title) == own_lang):
             tier = 0
@@ -868,7 +878,8 @@ def _find_pack(found, name: str, ident: dict, local_size: int | None, limit: int
     for rel in found:
         if getattr(rel, "fallback", False) or not _same_show(rel, ident, as_pack=True):
             continue
-        if not pack_matches(rel.title, ident.get("title") or "", season, ident.get("alt_titles") or ()):
+        if not pack_matches(rel.title, ident.get("title") or "", season, ident.get("alt_titles") or (),
+                            strict=getattr(rel, "no_id", False)):
             continue
         size = getattr(rel, "size", 0) or 0
         if size <= 0 or (local_size and size < local_size * LOOSE_RATIO_MIN):
@@ -1383,7 +1394,8 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                             sub = episode_nzb(nzb_bytes, ident["season"], ident["episode"],
                                               local_name=name, air_date=ident.get("air_date"),
                                               absolute=ident.get("absolute"),
-                                              alt_numbers=ident.get("alt_numbers") or ())
+                                              alt_numbers=ident.get("alt_numbers") or (),
+                                              span=ident.get("span") or 0)
                         except ParseError:
                             sub = None
                         if sub is None:

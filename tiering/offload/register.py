@@ -193,12 +193,27 @@ def play_ms(f: dict):
     return int(s * 1000) or None
 
 
+def _whole_series(a) -> bool:
+    """Is an alternate title the name of the whole series? Sonarr scopes a scene name to one
+    season with ``seasonNumber`` / ``sceneSeasonNumber`` (unset or -1 is no season, as Sonarr
+    reads them): such a name ("Title 2nd Season") numbers its episodes within that season, so
+    it is never a name of the series as a whole."""
+    if not isinstance(a, dict):
+        return True
+    for k in ("seasonNumber", "sceneSeasonNumber"):
+        v = a.get(k)
+        if v is not None and not (isinstance(v, int) and not isinstance(v, bool) and v == -1):
+            return False
+    return True
+
+
 def _alt_titles(item) -> str | None:
-    """The arr's alternate titles of a movie or series (scene and foreign names), as JSON."""
+    """The arr's alternate titles of a movie or series (scene and foreign names) that name the
+    whole of it, as JSON. A title scoped to one season is left out (``_whole_series``)."""
     out = []
     for a in (item.get("alternateTitles") or []) if isinstance(item, dict) else []:
         t = a.get("title") if isinstance(a, dict) else a
-        if isinstance(t, str) and t.strip() and t not in out:
+        if isinstance(t, str) and t.strip() and t not in out and _whole_series(a):
             out.append(t)
     return json.dumps(out) if out else None
 

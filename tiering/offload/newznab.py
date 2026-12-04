@@ -166,6 +166,9 @@ class Release:
     # Found by the episode search's title fallback (the indexer did not know the tvdbid): a
     # same-named show may be in it, so it is never a restore path or a twin
     fallback: bool = field(default=False, compare=False, repr=False)
+    # Found by the anime search by title and absolute number: no id filtered it, so a year or
+    # word between its title and episode must be the row's own (``title_matches(strict=True)``)
+    no_id: bool = field(default=False, compare=False, repr=False)
     # The indexer's own "password" attribute: 1 or 2 means it says the set is passworded
     password: int | None = field(default=None, compare=False, repr=False)
 
@@ -335,7 +338,7 @@ def _lead_ok(rest: str, qual: str | None, year, keep=None) -> str | None:
 def title_matches(release_title: str, title: str, year: int | None = None,
                   season: int | None = None, episode: int | None = None, *,
                   alt_titles=(), air_date: str | None = None, absolute: int | None = None,
-                  alt_numbers=()) -> bool:
+                  alt_numbers=(), span: int = 0, strict: bool = False) -> bool:
     """True when ``release_title`` is a release of the same title (and episode).
 
     With no year (and no episode) there is nothing to tell "Movie" from "Movie Two"
@@ -348,35 +351,98 @@ def title_matches(release_title: str, title: str, year: int | None = None,
     ``title_forms`` lists (the arr's alternate titles included); a season 0 special is a
     season like another. When a title's "(year)" or "(country)" suffix was taken off to
     match, a year or country in the release must be that suffix (or the row's year).
+
+    ``span`` is how many episodes after ``episode`` the file holds (1 for a two-episode
+    "S01E01-E02" file): the release must hold the same ones, no fewer and no more. A range or
+    batch is never one episode.
+
+    ``strict`` is for a listing no id filtered (the anime search by title and number): a year
+    or word between the title and the episode must be the one the row's own title took off
+    ("Title.2019.S01E05" and "Title.GT.S01E05" are other shows), as for the absolute number.
     """
     raw = _LEAD_GROUP.sub("", release_title or "")
     for rest, qual in _rests_q(release_title, _forms_q(title, alt_titles)):
-        if _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers):
+        if _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers,
+                         int(span or 0), strict):
             return True
     return False
 
 
-# a number followed by another one: a range ("01-12", "01 ~ 12", "01 to 12", "E01-E12"), a batch
-_RANGE_TAIL = r"(\s*(?:[-~\u2013]|\bto\b)\s*)(e|ep)?0*([0-9]{1,4})(?![0-9a-z])"
+def _strict_lead(rest: str, qual, keep=None) -> str | None:
+    """``rest`` without a leading year or two-letter word, when that is the "(2019)" / "(US)"
+    the row's own title took off; None when it is another, or when the title took a year off
+    and the release has none (``_year_agrees``). For a listing no id filtered."""
+    if not _year_agrees(rest, qual, keep):
+        return None
+    m = re.match(r"((?:19|20)\d{2}|[a-z]{2})(?= |$)", rest)
+    if not m or (keep is not None and m.group(1) == str(keep)):
+        return rest
+    return rest[m.end():].strip() if m.group(1) == qual else None
+
+
+# What joins two episode numbers of a range ("-", "~", "to"), with spaces, dots or underscores
+# around it ("01 - 12", "01_-_12", "01.to.12")
+_SEP = r"[\s._]*(?:[-~\u2013]|(?<![a-z0-9])to(?![a-z0-9]))[\s._]*"
+# one more episode number after another: a range ("01-12", "E01-E12", "01 ~ 12"), a run of
+# them ("E01E02", "E01.E02"), a batch or a multi-episode file
+_TAIL = re.compile(rf"(?:(?P<sep>{_SEP})(?P<e1>ep|e)?|[\s._]*(?P<e2>ep|e))0*(?P<n>[0-9]{{1,4}})"
+                   rf"(?:v\d)?(?![0-9])(?!(?!e)[a-z])", re.I)
 _BATCH_WORD = re.compile(r"(?:complete|batch|season|multi|dual|aac|ac3|eac3|flac|bd|dd5|ddp5"
                          r"|english|japanese|eng|jpn|dub|dubbed|sub|subs|subbed|end)$")
 
 
-def _ranged(prefix: str, raw: str, ep: int) -> bool:
-    """True when ``prefix`` (an episode number) is followed in ``raw`` by a higher number: a
-    range or batch ("01-12"). A bare number that begins an episode title ("S01E02 - 100 Days")
-    is not: it counts when it has an "E", is joined to the first one without a space ("01-12",
-    "01~12"), no word follows it, or the word is a quality, language or batch tag."""
-    for m in re.finditer(prefix + _RANGE_TAIL, raw, re.I):
-        if int(m.group(3)) <= ep:
-            continue
-        w = re.match(r"[\s._-]*([a-z]+)\b", raw[m.end():], re.I)
-        if m.group(2) or m.group(1) in ("-", "~", "\u2013") or not w:
-            return True
-        word = w.group(1).lower()
-        if _STOP.match(word) or _BATCH_WORD.match(word):
-            return True
-    return False
+def _span_ends(prefix: str, raw: str, ep: int) -> list[int]:
+    """The last episode each place ``prefix`` (episode ``ep``) is found at in ``raw`` holds:
+    ``ep`` for one episode, a higher number for a range, a run or a batch ("E01-E02",
+    "E01E02", "01-12", "01 ~ 12", "01_-_12", "01.to.12"). A bare number after a spaced
+    separator that begins an episode title ("S01E02 - 100 Days") is no range: it counts when it
+    has an "E", is joined to the first one without a space ("01-12", "01~12"), no word follows
+    it, or the word is a quality, language or batch tag."""
+    ends = []
+    for m in re.finditer(prefix, raw, re.I):
+        end, pos = ep, m.end()
+        while (t := _TAIL.match(raw, pos)) is not None and int(t.group("n")) > end:
+            if not (t.group("e1") or t.group("e2") or t.group("sep") in ("-", "~", "\u2013")):
+                w = re.match(r"[\s._-]*([a-z][a-z0-9]*)", raw[t.end():], re.I)
+                word = w.group(1).lower() if w else ""
+                if w and not (_STOP.match(word) or _BATCH_WORD.match(word)):
+                    break  # the episode's title begins with a number
+            end, pos = int(t.group("n")), t.end()
+        ends.append(end)
+    return ends
+
+
+def _holds(prefix: str, raw: str, ep: int, span: int = 0) -> bool:
+    """Does ``raw`` hold episodes ``ep`` to ``ep + span`` where ``prefix`` is found, no fewer and
+    no more: one episode is not a range or batch, and a two-episode file ("S01E01-E02") is
+    not its first episode alone."""
+    return max(_span_ends(prefix, raw, ep), default=ep) == ep + span
+
+
+def _ep_prefix(sn: int, ep: int) -> str:
+    return rf"(?:s0*{int(sn)}[ ._]?e0*{int(ep)}|(?<![0-9]){int(sn)}x0*{int(ep)})(?![0-9])"
+
+
+def _abs_prefix(a: int) -> str:
+    return rf"(?<![0-9a-z])(?:e|ep[ ._]?|episode[ ._])?0*{int(a)}(?:v\d)?(?![0-9])"
+
+
+def episode_span(name: str, season: int | None = None, episode: int | None = None,
+                 absolute: int | None = None) -> int:
+    """How many episodes after the first a release name holds: 1 for "S01E01-E02",
+    "S01E01E02" or an anime's "Title - 05-06", 0 for one episode (or a name without the
+    number). Read at the name's own season and episode, else at its absolute number."""
+    raw = _LEAD_GROUP.sub("", name or "")
+    places = []
+    if season is not None and episode is not None:
+        places.append((_ep_prefix(season, episode), int(episode)))
+    if absolute is not None:
+        places.append((_abs_prefix(absolute), int(absolute)))
+    for prefix, first in places:
+        ends = _span_ends(prefix, raw, first)
+        if ends:
+            return max(ends) - first
+    return 0
 
 
 def _year_agrees(rest: str, qual, absolute) -> bool:
@@ -384,19 +450,20 @@ def _year_agrees(rest: str, qual, absolute) -> bool:
     wrongly: a release with a year after a title the row has no year for, or none after a title
     the row's "(year)" was taken off, is another show's ("Title (2019) - 05" is not "Title - 05")."""
     m = re.match(r"((?:19|20)\d{2})(?= |$)", rest)
-    if m and m.group(1) == str(int(absolute)):
+    if m and absolute is not None and m.group(1) == str(int(absolute)):
         return True  # an absolute number that looks like a year
     if m:
         return qual is not None and m.group(1) == qual
     return qual is None or not re.fullmatch(r"(?:19|20)\d{2}", qual)
 
 
-def _absolute_matches(rest: str, qual, raw: str, a: int) -> bool:
+def _absolute_matches(rest: str, qual, raw: str, a: int, span: int = 0) -> bool:
     """``rest`` is episode ``a`` of an anime by its absolute number ("Title - 123", "E123").
     An anime is searched by title and number alone, with no id to filter the listings, so the
     number must follow the title: a word between them names another show ("Title GT - 123",
     "Title II - 123") unless it is the "(US)" / "(2019)" the row's own form took off. A number
-    with a ".5" after it ("05.5") is the recap between two episodes, not the first one."""
+    with a ".5" after it ("05.5") is the recap between two episodes, not the first one. The
+    release holds ``a`` to ``a + span`` (``_holds``): a batch is no episode."""
     if not _year_agrees(rest, qual, a):
         return False
     bodies = [rest]
@@ -410,12 +477,13 @@ def _absolute_matches(rest: str, qual, raw: str, a: int) -> bool:
         half = re.match(r" ([0-9])(?: |$)", body[m.end():])
         if half and re.search(rf"(?<![0-9])0*{a}(?:v\d)?\.{half.group(1)}(?![0-9a-z])", raw):
             continue
-        if not _ranged(rf"(?<![0-9a-z])(?:e|ep[ ._]?|episode[ ._])?0*{a}(?:v\d)?", raw, a):
+        if _holds(_abs_prefix(a), raw, a, span):
             return True
     return False
 
 
-def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers) -> bool:
+def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers,
+                  span=0, strict=False) -> bool:
     nums = [(season, episode), *alt_numbers] if season is not None and episode is not None \
         else list(alt_numbers)
     if nums or air_date or absolute is not None:
@@ -424,12 +492,12 @@ def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, al
             drest = rest[3:] if re.match(r"[a-z]{2} ", rest) and qual in (None, rest[:2]) else rest
             if m and re.search(rf"^{m.group(1)} 0*{int(m.group(2))} 0*{int(m.group(3))}(?![0-9])", drest):
                 return True
-        body = _lead_ok(rest, qual, year, keep=absolute)
+        body = _strict_lead(rest, qual, absolute) if strict else _lead_ok(rest, qual, year, keep=absolute)
         for sn, ep in nums if body is not None else ():
             if re.search(rf"^(?:s0*{int(sn)}e0*{int(ep)}|{int(sn)}x0*{int(ep)})(?![0-9])", body) \
-                    and not _ranged(rf"(?:s0*{int(sn)}[ ._]?e0*{int(ep)}|(?<![0-9]){int(sn)}x0*{int(ep)})", raw, int(ep)):
+                    and _holds(_ep_prefix(sn, ep), raw, int(ep), span):
                 return True
-        return absolute is not None and _absolute_matches(rest, qual, raw, int(absolute))
+        return absolute is not None and _absolute_matches(rest, qual, raw, int(absolute), span)
     if year:
         return rest.split(" ", 1)[0] == str(year)
     return rest == "" or _STOP.match(rest.split(" ", 1)[0]) is not None
@@ -439,15 +507,18 @@ def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, al
 _NOT_PACK = re.compile(r"(?:e\d*|ep\d*|extras?|bonus|featurettes?|part|pt\d*|disc\d*|sample)(?: |$)")
 
 
-def pack_matches(release_title: str, title: str, season: int, alt_titles=()) -> bool:
+def pack_matches(release_title: str, title: str, season: int, alt_titles=(), *,
+                 strict: bool = False) -> bool:
     """True when ``release_title`` is a season pack that holds ``season`` of the series: "S02",
     "Season 2", a range "S01-S04" or "S01 S04", or a complete-series pack. A single episode
-    ("S02E05", "S02.E05"), extras or one part of a season are not a pack."""
-    return any(_pack_rest(r, q, season) for r, q in _rests_q(release_title, _forms_q(title, alt_titles)))
+    ("S02E05", "S02.E05"), extras or one part of a season are not a pack. ``strict`` as for
+    ``title_matches``."""
+    return any(_pack_rest(r, q, season, strict)
+               for r, q in _rests_q(release_title, _forms_q(title, alt_titles)))
 
 
-def _pack_rest(rest: str, qual, season: int) -> bool:
-    rest = _lead_ok(rest, qual, None)
+def _pack_rest(rest: str, qual, season: int, strict: bool = False) -> bool:
+    rest = _strict_lead(rest, qual) if strict else _lead_ok(rest, qual, None)
     if rest is None:
         return False
     if re.match(r"complete(?: |$)", rest):
@@ -1038,8 +1109,9 @@ class NewznabClient:
             # take: ask by title and number the way Sonarr's anime search does. Not marked as
             # the title fallback: the caller keeps only a listing whose title AND number are the
             # row's (``title_matches`` with the absolute number), as an anime has no other id.
+            # Marked ``no_id``: its "S01E05" form is held to the same rule (``strict``).
             p = {"t": "search", "limit": limit, "extended": 1, "q": f"{title} {int(absolute):02d}"}
-            out = self._read_pages(ix, p, limit)
+            out = [replace(r, no_id=True) for r in self._read_pages(ix, p, limit)]
         return out
 
     def _read_pages(self, ix: Indexer, p: dict, limit: int) -> list[Release]:
@@ -1313,27 +1385,32 @@ def _same_key(subject: str) -> str:
 
 def episode_nzb(raw: bytes, season: int | None, episode: int | None, *, local_name: str | None = None,
                 air_date: str | None = None, absolute: int | None = None,
-                alt_numbers=()) -> bytes | None:
+                alt_numbers=(), span: int = 0) -> bytes | None:
     """The NZB of one episode taken out of a season pack's NZB: only the ``file`` entries
     (its media, or RAR volumes, and their par2) that name the episode, as a smaller NZB of its
     own. Files are chosen by ``local_name`` (the local file's release name) first, else by
-    the episode's season and episode number, air date or absolute number. None when no
-    non-par2 file names it. The NZB is never changed otherwise: the message-ids are the
-    pack's own, so the byte compare after import still proves it."""
+    the episode's season and episode number, air date or absolute number. By number, a file
+    must hold the episode and the ``span`` after it, no fewer and no more (``_holds``): a
+    two-episode row takes no single-episode file, and one episode no two-episode file. None
+    when no non-par2 file names it. The NZB is never changed otherwise: the message-ids are
+    the pack's own, so the byte compare after import still proves it."""
+    span = int(span or 0)
     root = ET.fromstring(raw)
     ns = root.tag[1:].split("}", 1)[0] if root.tag.startswith("{") else ""
     q = (lambda t: f"{{{ns}}}{t}") if ns else (lambda t: t)
     files = [f for f in root if f.tag == q("file")]
     keys = [_same_key(f.get("subject") or "") for f in files]
+    names = [_subject_name(f.get("subject") or "") for f in files]
     # the names with "." and "_" as spaces, but a "." between two digits kept ("05.5" is a recap)
     dashed = [" " + re.sub(r"\s+", " ", re.sub(r"_|(?<![0-9])\.|\.(?![0-9])", " ",
                                               _subject_name(f.get("subject") or "").lower())) + " "
               for f in files]
 
-    def pick(test, source=None) -> list:
+    def pick(test, source=None, holds=None) -> list:
         # a sample of the episode is another file, never the episode
-        return [f for f, k, d in zip(files, keys, dashed)
-                if not _SAMPLE.search(k) and test(d if source == "dashed" else k)]
+        return [f for f, k, d, n in zip(files, keys, dashed, names)
+                if not _SAMPLE.search(k) and test(d if source == "dashed" else k)
+                and (holds is None or holds(n))]
 
     chosen: list = []
     stem = _title_key(re.sub(r"\.(?:mkv|mp4|avi|m4v|ts|mov|wmv|mpe?g|webm)$", "", local_name or "",
@@ -1346,20 +1423,22 @@ def episode_nzb(raw: bytes, season: int | None, episode: int | None, *, local_na
             nums.append((season, episode))
         nums += list(alt_numbers)
         pats = [(re.compile(rf"(?<![0-9a-z])(?:s0*{int(sn)} ?e0*{int(ep)}|{int(sn)}x0*{int(ep)})(?![0-9])"),
-                 None) for sn, ep in nums]
+                 None, lambda n, sn=sn, ep=ep: _holds(_ep_prefix(sn, ep), n, int(ep), span))
+                for sn, ep in nums]
         dm = re.fullmatch(r"((?:19|20)\d{2})-(\d{2})-(\d{2})", (air_date or "").strip())
         if dm:
             pats.append((re.compile(rf"(?<![0-9]){dm.group(1)} 0*{int(dm.group(2))} 0*{int(dm.group(3))}(?![0-9])"),
-                         None))
+                         None, None))
         if absolute is not None:
             # in the file's own name: "Title - 123", or "E123" / "Episode 123"; never the
             # "Title - 123.5" recap after it
             pats.append((re.compile(
                 rf"(?:(?<![0-9a-z])(?:e|ep|episode )|(?<=\s-\s))0*{int(absolute)}(?:v\d)?"
-                rf"(?![0-9a-z])(?!\.[0-9](?![0-9a-z]))"), "dashed"))
+                rf"(?![0-9a-z])(?!\.[0-9](?![0-9a-z]))"), "dashed",
+                lambda n: _holds(_abs_prefix(absolute), n, int(absolute), span)))
         chosen = []
-        for pat, source in pats:
-            chosen = pick(lambda k, pat=pat: pat.search(k) is not None, source)
+        for pat, source, holds in pats:
+            chosen = pick(lambda k, pat=pat: pat.search(k) is not None, source, holds)
             if any(".par2" not in (f.get("subject") or "").lower() for f in chosen):
                 break
     if not any(".par2" not in (f.get("subject") or "").lower() for f in chosen):

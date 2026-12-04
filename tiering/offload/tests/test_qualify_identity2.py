@@ -530,3 +530,183 @@ def test_episode_nzb_does_not_take_the_recap_with_the_episode():
     dotted = pack_nzb([("Zorblax.Anime.E05.1080p.mkv", ids("d"), 100),
                        ("Zorblax.Anime.E05.5.1080p.mkv", ids("e"), 100)])
     assert nz.nzb_segment_ids(nz.episode_nzb(dotted, 1, 5, absolute=5)) == frozenset(ids("d"))
+
+
+# ---- fix round 4
+
+def test_register_keeps_only_whole_series_alternate_titles(tmp_path):
+    row = registered(tmp_path, {"id": 1, "title": "Zorblax Anime", "year": 2020, "tvdbId": 8,
+                                "seriesType": "anime",
+                                "alternateTitles": [
+                                    {"title": "Zorblax Late", "sceneSeasonNumber": -1},
+                                    {"title": "Zorblax Kun", "seasonNumber": -1, "sceneSeasonNumber": None},
+                                    {"title": "Zorblax Anime 2nd Season", "seasonNumber": 2},
+                                    {"title": "Zorblax Anime S3", "sceneSeasonNumber": 3},
+                                    {"title": "Zorblax Plain"}]},
+                     [{"seasonNumber": 1, "episodeNumber": 5, "absoluteEpisodeNumber": 5,
+                       "episodeFile": {"id": 79, "path": "/data/e.mkv", "size": 10,
+                                       "sceneName": "[Grp] Zorblax Anime - 05 [1080p]"}}],
+                     b"x" * 10, "")
+    assert json.loads(row["alt_titles"]) == ["Zorblax Late", "Zorblax Kun", "Zorblax Plain"]
+
+
+def anime_world_run(tmp_path, alt, *, alternate=(), season=1, episode=5, absolute=5,
+                    scene="[Grp] Zorblax Anime - 05 [1080p]", search_only=True):
+    """A registered anime row run through qualify, with one other listing ``alt``; with
+    ``search_only`` the episode search finds nothing and the anime search by number does."""
+    w = World(tmp_path, alt_title=alt)
+    try:
+        w.nz.releases["exact"]["title"] = scene
+        if search_only:
+            w.nz.match = lambda qq: qq.get("t") == "search"
+        row = registered(tmp_path, {"id": 1, "title": "Zorblax Anime", "year": 2020, "tvdbId": 8,
+                                    "seriesType": "anime", "alternateTitles": list(alternate)},
+                         [{"seasonNumber": season, "episodeNumber": episode,
+                           "absoluteEpisodeNumber": absolute,
+                           "episodeFile": {"id": 78, "path": "/data/e.mkv", "size": len(w.content),
+                                           "sceneName": scene}}], w.content, scene)
+        return w.run({**w.row, **row, "lib_path": str(w.lib), "nzb_path": None})
+    finally:
+        w.close()
+
+
+def test_a_season_scoped_scene_title_is_no_restore_path_for_another_season(tmp_path):
+    r = anime_world_run(tmp_path, "[Grp2] Zorblax Anime 2nd Season - 05 [1080p]",
+                        alternate=[{"title": "Zorblax Anime 2nd Season", "seasonNumber": 2}])
+    assert not r.ok and "no_restore_path" in r.reasons, (r.reasons, r.steps)
+    assert not r.fields.get("nzb_path2") and not r.fields.get("restore_score")
+
+
+@pytest.mark.parametrize("rel", [
+    "[Grp2]_Zorblax_Anime_-_01_-_12_[1080p][Batch]",
+    "Zorblax.Anime.01.to.12.1080p",
+    "Zorblax.Anime.01.-.12.1080p",
+])
+def test_a_dotted_or_underscored_batch_is_no_restore_path(tmp_path, rel):
+    r = anime_world_run(tmp_path, rel, episode=1, absolute=1, scene="[Grp] Zorblax Anime - 01 [1080p]")
+    assert not r.ok and "no_restore_path" in r.reasons, (r.reasons, r.steps)
+    assert not r.fields.get("nzb_path2") and not r.fields.get("restore_score")
+
+
+@pytest.mark.parametrize("rel,ok", [
+    ("[Grp2]_Zorb_Anime_-_01_-_12_[1080p][Batch]", False),
+    ("Zorb.Anime.01.to.12.1080p", False),
+    ("Zorb_Anime_01_to_12_1080p", False),
+    ("Zorb.Anime.01.-.12.1080p", False),
+    ("Zorb.Anime.01.~.12.1080p", False),
+    ("Zorb.Anime.01_-_12.x264", False),
+    ("[Grp2]_Zorb_Anime_-_01_[1080p]", True),
+    ("Zorb.Anime.01.1080p", True),
+])
+def test_a_batch_with_dots_or_underscores_is_not_an_absolute_episode(rel, ok):
+    assert nz.title_matches(rel, "Zorb Anime", None, absolute=1) is ok
+
+
+@pytest.mark.parametrize("rel,season,ep,ok", [
+    ("Zorb.S01E02.-.12.Days.1080p", 1, 2, True),   # an episode title that begins with a number
+    ("Zorb_S01E02_-_12_Days_1080p", 1, 2, True),
+    ("Zorb.S01E02.-.04.1080p", 1, 2, False),
+    ("Zorb.S01E02.to.E04.1080p", 1, 2, False),
+    ("Zorb.S01E02E03.1080p", 1, 2, False),          # a two-episode file is not its first episode
+])
+def test_ranges_with_dots_or_underscores_on_an_episode(rel, season, ep, ok):
+    assert nz.title_matches(rel, "Zorb", None, season, ep) is ok
+
+
+@pytest.mark.parametrize("rel,span,ok", [
+    ("Zorb.Show.S01E01-E02.1080p.WEB-ALT", 1, True),
+    ("Zorb.Show.S01E01E02.1080p.WEB-ALT", 1, True),
+    ("Zorb.Show.S01E01-02.1080p.WEB-ALT", 1, True),
+    ("Zorb.Show.S01E01.E02.1080p.WEB-ALT", 1, True),
+    ("Zorb.Show.S01E01.1080p.WEB-ALT", 1, False),    # holds E01 only: a restore would lose E02
+    ("Zorb.Show.S01E01-E03.1080p.WEB-ALT", 1, False),
+    ("Zorb.Show.S01E01-E02.1080p.WEB-ALT", 0, False),
+    ("Zorb.Show.S01E01.1080p.WEB-ALT", 0, True),
+])
+def test_a_multi_episode_file_takes_only_a_release_of_the_same_episodes(rel, span, ok):
+    assert nz.title_matches(rel, "Zorb Show", None, 1, 1, span=span) is ok
+
+
+@pytest.mark.parametrize("name,stype,span", [
+    ("Zorb.Show.S01E01-E02.1080p.WEB-GRP", "standard", 1),
+    ("Zorb.Show.S01E01E02E03.1080p.WEB-GRP", "standard", 2),
+    ("Zorb.Show.S01E01.1080p.WEB-GRP", "standard", 0),
+    ("Zorb - S01E02 - 100 Days - 1080p", "standard", 0),
+    ("[G] Zorb - 05-06 [720p]", "anime", 1),
+    ("[G] Zorb - 05 [720p]", "anime", 0),
+])
+def test_identity_reads_how_many_episodes_the_file_holds(name, stype, span):
+    ident = q.identity({"kind": "episode", "title": "Zorb", "season": 1, "episode": 1,
+                        "series_type": stype, "release_name": name})
+    assert ident["span"] == span
+
+
+def multi_world_run(tmp_path, alt):
+    """A file that holds two episodes, registered under the first, run through qualify."""
+    scene = "Zorb.Show.S01E01-E02.1080p.WEB-GRP"
+    w = World(tmp_path, alt_title=alt)
+    try:
+        w.nz.releases["exact"]["title"] = scene
+        f = {"id": 80, "path": "/data/e.mkv", "size": len(w.content), "sceneName": scene}
+        row = registered(tmp_path, {"id": 1, "title": "Zorb Show", "year": 2020, "tvdbId": 9,
+                                    "seriesType": "standard"},
+                         [{"seasonNumber": 1, "episodeNumber": 1, "episodeFile": f},
+                          {"seasonNumber": 1, "episodeNumber": 2, "episodeFile": f}], w.content, scene)
+        assert (row["season"], row["episode"]) == (1, 1)
+        return w.run({**w.row, **row, "lib_path": str(w.lib), "nzb_path": None})
+    finally:
+        w.close()
+
+
+def test_a_multi_episode_file_qualifies_with_a_release_of_the_same_episodes(tmp_path):
+    r = multi_world_run(tmp_path, "Zorb.Show.S01E01-E02.1080p.WEB-ALT")
+    assert r.ok, (r.reasons, r.steps)
+    assert r.fields["restore_score"] == 1 and r.fields.get("nzb_path2")
+
+
+def test_a_multi_episode_file_has_no_restore_path_in_its_first_episode_alone(tmp_path):
+    r = multi_world_run(tmp_path, "Zorb.Show.S01E01.1080p.WEB-ALT")
+    assert not r.ok and "no_restore_path" in r.reasons, (r.reasons, r.steps)
+    assert not r.fields.get("nzb_path2") and not r.fields.get("restore_score")
+
+
+def test_episode_nzb_cuts_the_same_episodes_a_multi_episode_file_holds():
+    raw = pack_nzb([("Zorb.Show.S01E01.1080p.WEB-GRP.mkv", ids("a"), 100),
+                    ("Zorb.Show.S01E02.1080p.WEB-GRP.mkv", ids("b"), 100),
+                    ("Zorb.Show.S01E03-E04.1080p.WEB-GRP.mkv", ids("c"), 100)])
+    assert nz.episode_nzb(raw, 1, 1, span=1) is None
+    assert nz.nzb_segment_ids(nz.episode_nzb(raw, 1, 3, span=1)) == frozenset(ids("c"))
+    assert nz.episode_nzb(raw, 1, 3) is None
+    assert nz.nzb_segment_ids(nz.episode_nzb(raw, 1, 1)) == frozenset(ids("a"))
+
+
+@pytest.mark.parametrize("rel,title,ok", [
+    ("Zorblax.Anime.2019.S01E05.1080p", "Zorblax Anime", False),
+    ("Zorblax.Anime.2020.S01E05.1080p", "Zorblax Anime", False),
+    ("Zorblax.Anime.GT.S01E05.1080p", "Zorblax Anime", False),
+    ("Zorblax.Anime.S01E05.1080p", "Zorblax Anime", True),
+    ("Zorblax.Anime.US.S01E05.1080p", "Zorblax Anime (US)", True),
+    ("Zorblax.Anime.UK.S01E05.1080p", "Zorblax Anime (US)", False),
+    ("Zorblax.Anime.2019.S01E05.1080p", "Zorblax Anime (2019)", True),
+])
+def test_a_listing_no_id_filtered_holds_its_episode_form_to_the_rows_title(rel, title, ok):
+    assert nz.title_matches(rel, title, 2020, 1, 5, absolute=5, strict=True) is ok
+
+
+def test_a_listing_no_id_filtered_is_no_pack_of_another_show():
+    assert not nz.pack_matches("Zorblax.Anime.2019.S01.1080p", "Zorblax Anime", 1, strict=True)
+    assert not nz.pack_matches("Zorblax.Anime.GT.S01.1080p", "Zorblax Anime", 1, strict=True)
+    assert nz.pack_matches("Zorblax.Anime.S01.1080p", "Zorblax Anime", 1, strict=True)
+
+
+@pytest.mark.parametrize("alt", ["Zorblax.Anime.2019.S01E05.1080p", "Zorblax.Anime.GT.S01E05.1080p"])
+def test_the_anime_search_by_number_finds_no_restore_path_in_another_show(tmp_path, alt):
+    r = anime_world_run(tmp_path, alt)
+    assert not r.ok and "no_restore_path" in r.reasons, (r.reasons, r.steps)
+    assert not r.fields.get("nzb_path2") and not r.fields.get("restore_score")
+
+
+def test_the_anime_search_by_number_still_takes_a_plain_episode_form(tmp_path):
+    r = anime_world_run(tmp_path, "Zorblax.Anime.S01E05.1080p.WEB-ALT")
+    assert r.ok, (r.reasons, r.steps)
+    assert r.fields["restore_score"] == 1
