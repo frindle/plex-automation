@@ -37,6 +37,7 @@ Background schedulers (run inside the same process):
    ```
 4. Point Sonarr/Radarr's webhook connections (Settings → Connect) at `http://<container-ip>:9876/webhook/sonarr` and `/webhook/radarr`, enabling the **On Grab** and **On Import** (upgrade) triggers.
 5. If using the media share portal, point a Cloudflare Tunnel + Access application at `http://<container-ip>:9876/share` and restrict ingress so the container is only reachable through the tunnel.
+6. With the offload tier, offloaded titles are library symlinks into the tierfs mount. For the portal to serve them, map `TIERFS_MOUNT` into this container at the same path (read-only, `rslave`, like Plex) and set `TIERFS_MOUNT` in its environment; `SHARE_OFFLOAD_ROOTS` (colon separated) adds other roots a library symlink may point into. Only the last path component may leave the library, and only into those roots. A download reads through tierfs as a player: it waits for the promote and gets the real bytes.
 
 ## Access control
 
@@ -112,6 +113,8 @@ Logging: each row in `LLM_DECISIONS_LOG` carries `layer`, `model`, `latency_ms`,
 - **Outages**: Sonarr/Radarr not answering, their indexer, download-client and root-folder health checks, and Deluge not answering. One Pushover after 30 minutes down, one more on recovery. Short blips never push; an outage not seen for 30 minutes (e.g. the container was off) starts its clock again.
 - **Removed from TheTVDB / TMDb**: the removed-series/movie health checks. The first read per arr is a silent baseline; each newly removed item pushes once.
 - **Broken library files**: every `ARR_BROKEN_INTERVAL` seconds (21600), the arrs' error logs are read for "Unable to parse media info from file". Each file still lacking media info is rescanned, then confirmed on a pass at least an hour later. Files changed in the last hour are left alone (may still be copying), files that read fine again are dropped, and a file is only looked at again after a newer error. With `ARR_HEALTH_APPLY=1` (off by default) a confirmed file's source torrent is force-rechecked in Deluge when Deluge still has it; otherwise, or if the recheck didn't fix it, the file is deleted through the arr and a search is started. Unmonitored items are never deleted, at most 3 are replaced per pass, and more than 5 broken at once changes nothing and pushes once (looks like a mount or ffprobe problem). Without apply, `/digest` shows what apply would do for each file.
+
+Offloaded files: a file whose library path is a tierfs link (it lives on the remote tier) is never rechecked or replaced here; it is left to tiering and shows `offloaded: left to tiering`. The check is made again right before the Deluge recheck and before the replace, because a file can be offloaded while a player was being waited for. If the library cannot say (an I/O error, or the folder is missing too) the answer is unknown: the file is left alone for that pass and its earlier state, for example confirmed, is kept. When more than 5 offloaded files are unreadable at once the mount is probably down: one push `Library mount may be down` goes out and nothing is replaced until it answers again.
 
 State: `ARR_HEALTH_STATE` (`/data/arr_health_state.json`). Outages and broken files also show in `/digest` and the activity log (`arr-health`).
 

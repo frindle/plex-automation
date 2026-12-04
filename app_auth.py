@@ -377,12 +377,37 @@ def _action_refusal():
     return None
 
 
+_ESC_GAP = 300.0   # a refused credential is counted at most this often, so a scanner cannot flood the reporter
+_esc_last = [None]
+
+
+def _escalate_refused(missing):
+    """A credential WAS presented and refused (rejected bearer or basic, a bad or expired JWT): a person has
+    to look at the token. No credential at all is only a probe and is never reported. Never raises."""
+    try:
+        parts = [x.strip() for x in missing.split(';')]
+        if not any(x.endswith('rejected') or (x.startswith('jwt ') and x != 'jwt not configured') for x in parts):
+            return
+        now = time.monotonic()
+        if _esc_last[0] is not None and now - _esc_last[0] < _ESC_GAP:
+            return
+        _esc_last[0] = now
+        try:
+            import escalate as mod  # copied beside the app in the image
+        except ImportError:
+            from tiering.offload import escalate as mod
+        mod.report('app-auth', 'auth', 'credential-refused', 'credential refused')
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def gate():
     m = mode()
     if m != 'off':
         ok, _kind, missing = check_credentials()
         if not ok:
             if m == 'enforce':
+                _escalate_refused(missing)  # only where the request is refused; log mode serves it
                 log.warning('app-auth: refused class=%s method=%s path=%s caller=%s: %s',
                             route_class(request.path), request.method, request.path, caller_class(), missing)
                 return jsonify({'ok': False, 'error': 'authentication required'}), 403

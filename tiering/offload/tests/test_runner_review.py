@@ -144,6 +144,13 @@ def test_a_torrent_that_starts_during_qualify_stops_the_demote(w):
     assert len([c for c in w.calls if c[0] == "gate"]) == 2  # before and after qualify
 
 
+@pytest.fixture(autouse=True)
+def _reads_count(monkeypatch):
+    """These tests prove the access-time mechanism itself, under the rule for a library also
+    played outside Plex. The default rule (plex) is proved in test_idle_clock_readers."""
+    monkeypatch.setenv("TIERING_ATIME_COUNTS", "always")
+
+
 EVE = NIGHT - 8 * 3600  # 19:00 the evening before: outside the demote window
 
 
@@ -480,6 +487,18 @@ def test_reconcile_still_fails_a_row_whose_link_is_another_file(w):
     w.row("a", 1, p, "offloaded", symlink=False)
     w.run()
     assert w.state.rows["a"]["state"] == "failed"
+
+
+def test_a_promote_that_waits_on_another_rows_link_alerts_once(w):
+    # the promote waits for as long as another row's link holds L: one alert, not one a retry
+    w.row("a", 1, w.movie(1), "offloaded")
+    w.deck = [{"ratingKey": "1"}]
+    w.promote_result["a"] = Res(False, "promoting", reason=runner.SHUFFLE_REASON)
+    for _ in range(4):
+        w.runner.retry_after.clear()
+        w.run()
+    assert w.ops("promote").count("a") >= 2
+    assert kinds(w).count("l_shuffle") == 1
 
 
 # LOW: missing L is an alert, not a failure

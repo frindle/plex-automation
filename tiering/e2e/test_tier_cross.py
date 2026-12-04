@@ -349,7 +349,24 @@ def test_new_adult_4k_and_asian_tv(stack):
     stack.assert_intact()
 
 
-def test_sync_of_a_local_file_restarts_the_idle_clock(stack):
+# a library also played outside Plex keeps the old rule
+def test_sync_of_a_local_file_restarts_the_idle_clock_when_atime_counts(stack):
+    f = stack.add("m", MOVIE)
+    stack.gate.down = True  # keep it whole while it is 'synced'
+    stack.start(TIERING_IDLE_DAYS="30", TIERING_ATIME_COUNTS="always")
+    S.wait_until(lambda: stack.gate.asked, 30, what="register and a first demote try")
+    stack.stop()
+    assert S.sha256_file(f["disk"]) == f["sha256"]  # the sync: a full read of a local file
+    stack.gate.down = False
+    db = st.open_db(stack.db_path)
+    st.kv_set(db, "night", None)  # forget tonight's tries
+    db.close()
+    stack.start(TIERING_IDLE_DAYS="30", TIERING_ATIME_COUNTS="always")
+    time.sleep(8)
+    assert stack.state_of(f) == "whole", "offloaded minutes after it was synced"
+
+
+def test_a_backup_style_read_of_a_local_file_does_not_restart_the_idle_clock(stack):
     f = stack.add("m", MOVIE)
     stack.gate.down = True  # keep it whole while it is 'synced'
     stack.start(TIERING_IDLE_DAYS="30")
@@ -361,8 +378,7 @@ def test_sync_of_a_local_file_restarts_the_idle_clock(stack):
     st.kv_set(db, "night", None)  # forget tonight's tries
     db.close()
     stack.start(TIERING_IDLE_DAYS="30")
-    time.sleep(8)
-    assert stack.state_of(f) == "whole", "offloaded minutes after it was synced"
+    stack.wait_state([f], "offloaded", timeout=120)  # Plex shows no play: the read is no play
 
 
 # ------------------------------------------------------------------ restore path

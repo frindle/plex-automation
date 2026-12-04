@@ -6,11 +6,17 @@ header and is never printed or logged.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from urllib.parse import quote, urlencode
 
+from .register import _NoRedirect
+
+log = logging.getLogger(__name__)
 PAGE = 200
 TIMEOUT = 30
 
@@ -19,9 +25,9 @@ class PlexError(RuntimeError):
     pass
 
 
-def _get(path, params=None, start=None, size=None):
+def _get(path, params=None, start=None, size=None, token=None):
     base = os.environ.get("PLEX_URL", "").rstrip("/")
-    token = os.environ.get("PLEX_TOKEN", "")
+    token = token or os.environ.get("PLEX_TOKEN", "")
     if not base or not token:
         raise PlexError("PLEX_URL and PLEX_TOKEN must be set")
     url = base + path
@@ -41,10 +47,10 @@ def _get(path, params=None, start=None, size=None):
         raise PlexError(f"GET {path} failed: {type(e).__name__}") from None
 
 
-def _paged(path, params=None):
+def _paged(path, params=None, token=None):
     out, start = [], 0
     while True:
-        mc = _get(path, params, start, PAGE)
+        mc = _get(path, params, start, PAGE, token=token)
         rows = mc.get("Metadata") or []
         out.extend(rows)
         total = mc.get("totalSize")
@@ -54,8 +60,8 @@ def _paged(path, params=None):
             return out
 
 
-def _sections():
-    return _get("/library/sections").get("Directory") or []
+def _sections(token=None):
+    return _get("/library/sections", token=token).get("Directory") or []
 
 
 def _s(v):
@@ -81,9 +87,38 @@ def _durations(row):
     return out
 
 
+def _library_media(row):
+    """The Media of the library files themselves: the ones whose part is not an optimized
+    version Plex made (kept under its "Plex Versions" folder). An item lists them in any
+    order, so the first Media can be the 720p copy of a 4K file."""
+    media = row.get("Media") or []
+    own = [m for m in media if not any("/plex versions/" in str(p.get("file") or "").lower()
+                                       .replace("\\", "/") for p in (m.get("Part") or []))]
+    return own or media
+
+
+_RES_RANK = {"sd": 1, "480": 2, "576": 2, "720": 3, "1080": 4, "2k": 5, "1440": 5,
+             "4k": 6, "2160": 6, "8k": 7}
+
+
+def _rank(res) -> int:
+    return _RES_RANK.get(str(res or "").strip().lower(), 0)
+
+
 def _norm(row, section=None):
-    res = next((m.get("videoResolution") for m in (row.get("Media") or [])
-                if m.get("videoResolution")), None)
+    media = _library_media(row)
+    # the item stands for its files: the best resolution and the highest bitrate of them (the
+    # hot set holds an item whole when ANY of its files is a 4K one or too big to stream)
+    res = None
+    for m in media:
+        if m.get("videoResolution") and (res is None or _rank(m["videoResolution"]) > _rank(res)):
+            res = m["videoResolution"]
+    rates = []
+    for m in media:
+        try:
+            rates.append((float(m["bitrate"]), m["bitrate"]))
+        except (KeyError, TypeError, ValueError):
+            pass
     return {
         "ratingKey": _s(row.get("ratingKey")),
         "type": row.get("type"),
@@ -93,8 +128,7 @@ def _norm(row, section=None):
         "addedAt": row.get("addedAt"),
         "section": section or row.get("librarySectionTitle"),
         "videoResolution": res,
-        "bitrate": next((m.get("bitrate") for m in (row.get("Media") or [])
-                         if m.get("bitrate")), None),
+        "bitrate": max(rates, key=lambda t: t[0])[1] if rates else None,
         "files": _parts(row),
         "durations": _durations(row),
     }
@@ -123,7 +157,8 @@ def play_history(since_ts):
             gp = str(r["grandparentKey"]).rstrip("/").rsplit("/", 1)[-1] or None  # history rows carry grandparentKey
         out.append({"ratingKey": _s(r.get("ratingKey")),
                     "grandparentRatingKey": _s(gp),
-                    "viewedAt": ts, "type": r.get("type")})
+                    "viewedAt": ts, "type": r.get("type"),
+                    "accountID": _s(r.get("accountID"))})
     return out
 
 
@@ -136,23 +171,117 @@ def sessions():
     return out
 
 
+def accounts():
+    """The server's accounts (`GET /accounts`), as a list of account ids. The system account
+    (id 0) is left out. History rows carry the id of the account that played them."""
+    out = []
+    for a in _get("/accounts").get("Account") or []:
+        i = _s(a.get("id"))
+        if i is not None and i != "0":
+            out.append(i)
+    return out
+
+
+TOKEN_TTL = 3600.0  # plex.tv is asked for the user tokens about once an hour
+TOKEN_RETRY = 300.0  # and again after this long when it was unreachable
+_clock = time.time  # injectable
+_tok_cache: dict = {}
+_NOREDIR = urllib.request.build_opener(_NoRedirect())
+
+
+def _reset_cache():
+    _tok_cache.clear()
+
+
+def _discover():
+    """Access tokens plex.tv lists for the users this server is shared with. Returns
+    (tokens, ok). A failure is logged by type only and reads as ok=False."""
+    owner = os.environ.get("PLEX_TOKEN", "")
+    try:
+        mid = _get("/").get("machineIdentifier")
+        tv = os.environ.get("PLEX_TV_URL", "https://plex.tv").rstrip("/")
+        if not mid:
+            return [], False
+        req = urllib.request.Request(
+            f"{tv}/api/servers/{quote(str(mid), safe='')}/shared_servers",
+            headers={"X-Plex-Token": owner})
+        with _NOREDIR.open(req, timeout=TIMEOUT) as r:  # the owner token never follows a redirect
+            root = ET.fromstring(r.read(4 * 1024 * 1024))
+        return [el.get("accessToken") for el in root.iter("SharedServer")
+                if el.get("accessToken")], True
+    except (urllib.error.URLError, OSError, ValueError, ET.ParseError, PlexError) as e:
+        log.warning("plex user discovery failed: %s", type(e).__name__)
+        return [], False
+
+
+def _user_tokens():
+    """Tokens of the accounts other than the owner's: PLEX_USER_TOKENS (comma list), plus
+    the access tokens plex.tv lists for the users this server is shared with (cached for an
+    hour). On Deck and in-progress are per account and the server only answers for the token
+    it is given, so every account needs a token. Raises PlexError when the server has more
+    accounts than tokens (PLEX_IGNORE_ACCOUNTS lists ids to leave out): a partial answer must
+    not read as 'idle'."""
+    owner = os.environ.get("PLEX_TOKEN", "")
+    env = [t.strip() for t in os.environ.get("PLEX_USER_TOKENS", "").split(",") if t.strip()]
+    toks = list(env)
+    if os.environ.get("PLEX_DISCOVER_USERS", "1") != "0":
+        key = (os.environ.get("PLEX_URL", ""), owner)
+        hit = _tok_cache.get(key)
+        now = _clock()
+        if hit is None or hit[0] < now:
+            found, ok = _discover()
+            hit = _tok_cache[key] = (now + (TOKEN_TTL if ok else TOKEN_RETRY), found)
+        toks += hit[1]
+    seen, out = {owner}, []
+    for t in toks:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    ignore = {i.strip() for i in os.environ.get("PLEX_IGNORE_ACCOUNTS", "").split(",") if i.strip()}
+    need = [a for a in accounts() if a not in ignore]
+    if len(need) > 1 + len(out):
+        raise PlexError(f"the server has {len(need)} accounts but only {1 + len(out)} tokens "
+                        "(set PLEX_USER_TOKENS, or PLEX_IGNORE_ACCOUNTS for accounts to skip)")
+    return out
+
+
+def _all_tokens():
+    return [None] + _user_tokens()  # None = the owner token from the environment
+
+
 def on_deck():
-    return [{"ratingKey": _s(r.get("ratingKey"))} for r in _paged("/library/onDeck")]
+    """On Deck of every account: the union of each token's `/library/onDeck`."""
+    out, seen = [], set()
+    for t in _all_tokens():
+        for r in _paged("/library/onDeck", token=t):
+            rk = _s(r.get("ratingKey"))
+            if rk not in seen:
+                seen.add(rk)
+                out.append({"ratingKey": rk})
+    return out
 
 
 def in_progress():
-    out = []
-    for sec in _sections():
-        typ = {"movie": 1, "show": 4}.get(sec.get("type"))  # 4 = episodes, not shows
-        if typ is None:
-            continue
-        path = f"/library/sections/{sec['key']}/all"
-        for r in _paged(path, urlencode({"type": typ, "inProgress": 1})):
-            if (r.get("viewOffset") or 0) > 0:
-                out.append({"ratingKey": _s(r.get("ratingKey")),
-                            "viewedAt": r.get("lastViewedAt"),
-                            "viewOffset": r["viewOffset"]})
-    return out
+    """Items with a resume point for any account: each token's `inProgress` listing, merged
+    per item (the latest play, the largest offset)."""
+    got = {}
+    for t in _all_tokens():
+        for sec in _sections(token=t):  # the sections this account can see
+            typ = {"movie": 1, "show": 4}.get(sec.get("type"))  # 4 = episodes, not shows
+            if typ is None:
+                continue
+            path = f"/library/sections/{sec['key']}/all"
+            for r in _paged(path, urlencode({"type": typ, "inProgress": 1}), token=t):
+                if (r.get("viewOffset") or 0) > 0:
+                    rk = _s(r.get("ratingKey"))
+                    cur = got.get(rk)
+                    row = {"ratingKey": rk, "viewedAt": r.get("lastViewedAt"),
+                           "viewOffset": r["viewOffset"]}
+                    if cur is not None:
+                        row["viewedAt"] = max(row["viewedAt"] or 0, cur["viewedAt"] or 0) or None
+                        row["viewOffset"] = max(row["viewOffset"], cur["viewOffset"])
+                    got[rk] = row
+    return list(got.values())
 
 
 def scan_path(folder):
