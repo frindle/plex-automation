@@ -52,6 +52,7 @@ case "$1" in
     case "$3" in
       *Running*) echo "${RUNNING:-true}" ;;
       *Mounts*)  echo "${MNT:-/appdata/tiering}" ;;
+      *Image*)   echo "${IMG-tiering-image}" ;;
     esac ;;
   exec)
     # exec tiering python3 -c CODE ARG...
@@ -64,6 +65,16 @@ case "$1" in
       *) exit 9 ;;
     esac ;;
   run)
+    case "$*" in *--entrypoint*)  # a throwaway read of the database in the tiering image
+      v=""; code=""; arg=""
+      for ((i = 1; i <= $#; i++)); do
+        a="${!i}"; j=$((i + 1)); k=$((i + 2))
+        [ "$a" = -v ] && v="${!j%%:/state:ro}"
+        [ "$a" = -c ] && { code="${!j}"; arg="${!k}"; }
+      done
+      echo "image-read $*" >>"$R/docker.log"
+      python3 -c "$code" "$v${arg#/state}"; exit $? ;;
+    esac
     shift; L=""
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -87,7 +98,8 @@ case "$1" in
 esac
 EOF2
   chmod +x "$R/bin/docker"
-  unset RUNNING FAIL_SNAP QC CRYPT_TYPE FAIL_UPLOAD EMPTY_LIST MNT KEEP_WEEKLY
+  unset MOUNTINFO TIERFS_MOUNT VL_NO_HOST_TOOLS IMG RUNNING FAIL_SNAP QC CRYPT_TYPE FAIL_UPLOAD EMPTY_LIST MNT KEEP_WEEKLY
+  : >"$R/mountinfo.none"; export MOUNTINFO="$R/mountinfo.none"  # the host's own mounts (a busy runner has tierfs) must not count
 }
 
 run() { # args...
@@ -122,6 +134,7 @@ eq "archive private" "$(stat -c %a "$(LOCAL_DIR)/$A")" "600"
 eq "no notification" "$(cat "$R/notify.log")" ""
 eq "live db untouched" "$(python3 -c "import sqlite3;print(sqlite3.connect('$ST/tiering.db').execute('select count(*) from files').fetchone()[0])")" 3
 has "logged ok" "=== ok" "$(LOGF)"
+if grep -q "No such file" "$(LOGF)"; then bad "first run logs a shell error for the missing counts.last"; else ok; fi
 has "counts logged" "offloaded rows: 2, manifests: 1" "$(LOGF)"
 eq "counts remembered" "$(cat "$(LOCAL_DIR)/counts.last")" "2 1"
 stage_gone
@@ -310,6 +323,116 @@ has "logged" "unpack failed" "$(LOGF)"
 eq "download removed" "$(ls "$(LOCAL_DIR)" | grep -c '^restore-')" 0
 unset TAR_X_RC
 
+# --- restore drill: refusals while the stack runs, a leftover journal, and --verify-links
+mountinfo() { # MOUNTPOINT SOURCE: a one-line mountinfo file
+  printf '41 30 0:38 / %s rw,relatime shared:5 - fuse.tierfs %s rw,user_id=0\n' "$1" "$2" >"$R/mountinfo"
+}
+setup restore_refuses_mounted_tierfs
+run; export RUNNING=false
+mountinfo /srv/tier/fs tierfs
+export MOUNTINFO="$R/mountinfo" TIERFS_MOUNT=/srv/tier/fs
+run --restore "$R/m1"; eq "exit" "$RC" 1
+has "clear message" "tierfs is still mounted" "$(LOGF)"
+eq "nothing extracted" "$(ls "$R/m1" 2>/dev/null)" ""
+eq "nothing downloaded" "$(ls "$(LOCAL_DIR)" | grep -c '^restore-')" 0
+export TIERFS_MOUNT=/srv/other/fs
+run --restore "$R/m2"; eq "a tierfs at another mount point does not block" "$RC" 0
+unset TIERFS_MOUNT
+run --restore "$R/m3"; eq "no mount point given: any tierfs mount blocks" "$RC" 1
+mountinfo /srv/tier/fs ext4
+run --restore "$R/m4"; eq "a mount that is not tierfs does not block" "$RC" 0
+
+setup restore_refuses_mounted_tierfs_odd_mount_points
+run; export RUNNING=false
+mountinfo '/srv/tier/fs' tierfs; export MOUNTINFO="$R/mountinfo" TIERFS_MOUNT=/srv/tier/fs/
+run --restore "$R/o1"; eq "a trailing slash in TIERFS_MOUNT still matches" "$RC" 1
+mountinfo '/srv/my\040tier/fs' tierfs; export TIERFS_MOUNT='/srv/my tier/fs'
+run --restore "$R/o2"; eq "a path with a space matches mountinfo's 040 form" "$RC" 1
+has "clear message" "tierfs is still mounted" "$(LOGF)"
+
+setup restore_refuses_running_runner
+run; export RUNNING=false
+mkdir -p "$R/r6"; : >"$R/r6/tiering.db.lock"
+( exec 7>"$R/r6/tiering.db.lock"; flock 7; exec sleep 60 ) & HOLD=$!
+sleep 0.5
+run --restore "$R/r6"; eq "exit" "$RC" 1
+has "clear message" "runner still holds" "$(LOGF)"
+eq "nothing extracted" "$(ls "$R/r6" | grep -vc '^tiering.db.lock$')" 0
+kill "$HOLD"; wait "$HOLD" 2>/dev/null
+run --restore "$R/r6"; eq "an unheld lock file does not block" "$RC" 0
+
+setup restore_removes_stale_journal
+run; export RUNNING=false
+mkdir -p "$R/rj"; echo junk >"$R/rj/tiering.db-journal"
+run --restore "$R/rj"; eq "exit" "$RC" 0
+[ ! -e "$R/rj/tiering.db-journal" ] && ok || bad "stale -journal left beside the restored database"
+eq "integrity" "$(python3 -c "import sqlite3;print(sqlite3.connect('$R/rj/tiering.db').execute('pragma quick_check').fetchone()[0])")" ok
+
+mklinks() { # DBFILE: rows a(offloaded+manifest) b(offloaded+manifest) d(whole+manifest) e(offloaded, NO manifest);
+  # LIB holds links to a, b, c (no row), d, e into the mount, plus two links that point elsewhere and a plain file
+  python3 - "$1" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE files (id TEXT PRIMARY KEY, state TEXT)")
+c.executemany("INSERT INTO files VALUES (?,?)", [("aaaaaaaaaaaaaaaa", "offloaded"), ("bbbbbbbbbbbbbbbb", "offloaded"),
+    ("dddddddddddddddd", "whole"), ("1111111111111111", "offloaded")])
+c.commit()
+PY
+  mkdir -p "$(dirname "$1")/manifests"
+  for m in aaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbb dddddddddddddddd; do echo '{}' >"$(dirname "$1")/manifests/$m.json"; done
+  LIB="$R/lib/Secret Title (2001)"; mkdir -p "$LIB"
+  ln -s /mnt/tier/fs/aaaaaaaaaaaaaaaa.mkv "$LIB/known1.mkv"
+  ln -s /mnt/tier/fs/bbbbbbbbbbbbbbbb.mkv "$LIB/known2.mkv"
+  ln -s /mnt/tier/fs/cccccccccccccccc.mkv "$LIB/lost.mkv"
+  ln -s /mnt/tier/fs/dddddddddddddddd.mkv "$LIB/whole-row.mkv"
+  ln -s /mnt/tier/fs/1111111111111111.mkv "$LIB/no-manifest.mkv"
+  ln -s /elsewhere/movie.mkv "$LIB/other.mkv"; echo data >"$LIB/plain.mkv"
+  ln -s /elsewhere/eeeeeeeeeeeeeeee.mkv "$LIB/not-tierfs.mkv"
+}
+setup verify_links_counts_and_lists
+mkdir -p "$R/vs"; mklinks "$R/vs/tiering.db"
+export TIERFS_MOUNT=/mnt/tier/fs/   # a trailing slash must not matter
+run --verify-links "$R/vs" "$R/lib"; eq "exit 3 when links dangle" "$RC" 3
+has "counts: a whole row and a row without a manifest dangle too; a link outside tierfs is not counted" "library links into tierfs: 5; rows in the restored database: 4; dangling links (no usable row or no manifest): 3" "$(LOGF)"
+has "says how to get it back" "kept old state folder" "$(LOGF)"
+has "says the arr route" "Radarr/Sonarr" "$(LOGF)"
+has "says nothing deleted" "Nothing was deleted" "$(LOGF)"
+if grep -q 'Secret\|lost.mkv\|cccccccc\|/mnt/tier' "$(LOGF)"; then bad "log names a title, path or id"; else ok; fi
+L="$(LOCAL_DIR)/dangling-links.txt"
+eq "list names the dangling links" "$(cut -f2 "$L" | sort | tr '\n' ' ')" "1111111111111111 cccccccccccccccc dddddddddddddddd "
+has "list names the lost link" "lost.mkv" "$L"
+eq "list private" "$(stat -c %a "$L")" 600
+eq "links untouched" "$(readlink "$R/lib/Secret Title (2001)/lost.mkv")" "/mnt/tier/fs/cccccccccccccccc.mkv"
+eq "nothing deleted" "$(find "$R/lib" | wc -l)" 10
+setup verify_links_all_known
+export TIERFS_MOUNT=/mnt/tier/fs
+mkdir -p "$R/vs"; mklinks "$R/vs/tiering.db"; rm "$R/lib/Secret Title (2001)/"{lost,whole-row,no-manifest}.mkv
+run --verify-links "$R/vs" "$R/lib"; eq "exit 0 when all good" "$RC" 0
+has "counts" "dangling links (no usable row or no manifest): 0" "$(LOGF)"
+[ ! -e "$(LOCAL_DIR)/dangling-links.txt" ] && ok || bad "stale list kept"
+setup verify_links_no_mount_set_counts_every_id_link
+mkdir -p "$R/vs"; mklinks "$R/vs/tiering.db"
+run --verify-links "$R/vs" "$R/lib"; eq "exit" "$RC" 3
+has "without TIERFS_MOUNT every id-named link counts" "library links into tierfs: 6; rows in the restored database: 4; dangling links (no usable row or no manifest): 4" "$(LOGF)"
+setup verify_links_without_host_tools_reads_in_the_tiering_image
+mkdir -p "$R/vs"; mklinks "$R/vs/tiering.db"; export TIERFS_MOUNT=/mnt/tier/fs VL_NO_HOST_TOOLS=1
+run --verify-links "$R/vs" "$R/lib"; eq "exit" "$RC" 3
+has "same counts" "library links into tierfs: 5; rows in the restored database: 4; dangling links (no usable row or no manifest): 3" "$(LOGF)"
+has "read through a throwaway container" "image-read run --rm --entrypoint python3 -v $R/vs:/state:ro tiering-image" "$R/docker.log"
+export IMG=""; run --verify-links "$R/vs" "$R/lib"; eq "no host tools and no image: refuses" "$RC" 1
+has "says why" "no python3 or sqlite3 on the host" "$(LOGF)"
+setup verify_and_restore_exit_75_when_the_lock_is_busy
+mkdir -p "$R/vs"; mklinks "$R/vs/tiering.db"; run; export RUNNING=false
+( exec 7>"$R/var/run/tiering-state-r2.lock"; flock 7; exec sleep 60 ) & HOLD=$!
+sleep 0.5
+run --verify-links "$R/vs" "$R/lib"; eq "verify: no false all-clear" "$RC" 75
+run --restore "$R/lk"; eq "restore" "$RC" 75
+eq "nothing restored" "$(ls "$R/lk" 2>/dev/null)" ""
+run; eq "the nightly backup still exits 0 when it is already running" "$RC" 0
+kill "$HOLD"; wait "$HOLD" 2>/dev/null
+setup verify_links_usage
+run --verify-links "$R/vs"; eq "needs a library folder" "$RC" 64
+setup verify_links_no_db
+mkdir -p "$R/vs"; run --verify-links "$R/vs" "$R"; eq "no db" "$RC" 1
 # A real state folder holds thousands of manifests. tiering.db is the first archive member, so a
 # `grep -q` on the listing pipe exits early and, under pipefail, killed every run with SIGPIPE.
 setup many_manifests
