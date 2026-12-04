@@ -233,7 +233,7 @@ LANES = {
                 "test": "tiering/offload/tests/test_escalate_arr_api.py",
                 "fixture": FIXTURE_DIR + "/arr-api-default.txt"},
     "mediainfo": {"lane": "local", "default_file": "arr_health.py", "fn": "mediainfo_error_paths",
-                  "test": "test_escalate_mediainfo.py",
+                  "test": "tests/unit/test_escalate_mediainfo.py",
                   "fixture": FIXTURE_DIR + "/mediainfo-default.txt"},
     **{c: {"lane": "notify"} for c in ("plex-api", "title-match", "tiering-move", "tierfs", "purge-guard",
                                        "app-auth", "speed-cap")},
