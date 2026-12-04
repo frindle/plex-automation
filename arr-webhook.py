@@ -10658,36 +10658,61 @@ def _seedbox_current_path(who, item, cache):
     return cache[k]
 
 
+def _seedbox_event_class(ev, hist, now, min_age_s, cache, size=None):
+    """'current', 'superseded', 'young' or 'none' for one import event. current: the arr's current file for the
+    item is the imported file, present (with `size` when given). superseded: a later import of the item replaced it
+    and the item has a file now."""
+    _by_path, by_item = hist
+    if (now - ev['date']).total_seconds() < min_age_s:
+        return 'young'
+    cur = _seedbox_current_path(ev['who'], ev['item'], cache)
+    if not cur:
+        return 'none'
+    cur_local = _deluge_to_local(cur)
+    if not cur_local or not os.path.isfile(cur_local):
+        return 'none'
+    if cur == ev['imported']:
+        try:
+            same = size is None or os.stat(cur_local).st_size == size
+        except OSError:
+            same = False
+        return 'current' if same else 'none'
+    if any(d > ev['date'] for d in by_item.get((ev['who'], ev['item']), [])):
+        return 'superseded'
+    return 'none'
+
+
 def _seedbox_video_class(local_path, size, hist, now, min_age_s, cache):
-    """(class, media_dir) for one pulled video. class: 'current' (the arr's current file for the item is the
-    imported file, present with the same size), 'superseded' (a later import of the item replaced it and the
-    item has a file now), 'young' (imported, but under the minimum age) or 'none'. media_dir is the local
-    Media folder of the matched import (for subtitle matching)."""
-    by_path, by_item = hist
-    events = by_path.get(posixpath.normpath(_local_to_deluge(local_path)))
+    """(class, media_dir) for one pulled video. class: 'current', 'superseded', 'young' (imported, but under the
+    minimum age) or 'none'. media_dir is the local Media folder of the matched import (for subtitle matching)."""
+    events = hist[0].get(posixpath.normpath(_local_to_deluge(local_path)))
     if not events:
         return 'none', None
     young = False
     for ev in sorted(events, key=lambda e: e['date'], reverse=True):
-        if (now - ev['date']).total_seconds() < min_age_s:
+        c = _seedbox_event_class(ev, hist, now, min_age_s, cache, size)
+        if c == 'young':
             young = True
-            continue
-        cur = _seedbox_current_path(ev['who'], ev['item'], cache)
-        if not cur:
-            continue
-        cur_local = _deluge_to_local(cur)
-        if not cur_local or not os.path.isfile(cur_local):
-            continue
-        if cur == ev['imported']:
-            try:
-                same = os.stat(cur_local).st_size == size
-            except OSError:
-                same = False
-            if same:
-                return 'current', os.path.dirname(_deluge_to_local(ev['imported']))
-        elif any(d > ev['date'] for d in by_item.get((ev['who'], ev['item']), [])):
-            return 'superseded', os.path.dirname(_deluge_to_local(ev['imported']))
+        elif c != 'none':
+            return c, os.path.dirname(_deluge_to_local(ev['imported']))
     return ('young' if young else 'none'), None
+
+
+_ARCHIVE_RE = re.compile(r'(?i)\.(rar|r\d{2,3}|\d{3}|zip|7z)$')
+
+
+def _seedbox_archive_class(child_path, hist, now, min_age_s, cache):
+    """Class of an archive-only child (unpackerr deletes the extracted file after the import): 'young' if any
+    import event under the folder is young, 'none' when there is no event or one is not current/superseded,
+    else 'imported'."""
+    prefix = posixpath.normpath(_local_to_deluge(child_path)) + '/'
+    events = [e for k, evs in hist[0].items() if k.startswith(prefix) for e in evs]
+    if not events:
+        return 'none'
+    classes = [_seedbox_event_class(e, hist, now, min_age_s, cache) for e in events]
+    if 'young' in classes:
+        return 'young'
+    return 'imported' if all(c in ('current', 'superseded') for c in classes) else 'none'
 
 
 def _seedbox_scan(path):
@@ -10695,7 +10720,7 @@ def _seedbox_scan(path):
     files: [(abs, rel, size, kind)] kind 'file' or 'link'; dirs: [abs]; odd: True for a device, fifo or socket."""
     files, dirs, newest, odd = [], [], 0.0, False
     st = os.lstat(path)
-    newest = st.st_mtime
+    newest = max(st.st_mtime, st.st_ctime)  # local arrival: rsync -t keeps the seedbox's mtimes, rename/create set ctime
     if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
         return [(path, os.path.basename(path), st.st_size, 'link' if stat.S_ISLNK(st.st_mode) else 'file')], [], newest, False
     stack = [(path, '')]
@@ -10706,7 +10731,7 @@ def _seedbox_scan(path):
             for e in it:
                 p, r = os.path.join(d, e.name), (rel + '/' + e.name if rel else e.name)
                 s = os.lstat(p)
-                newest = max(newest, s.st_mtime)
+                newest = max(newest, s.st_mtime, s.st_ctime)
                 if stat.S_ISLNK(s.st_mode):
                     files.append((p, r, 0, 'link'))
                 elif stat.S_ISDIR(s.st_mode):
@@ -10732,12 +10757,11 @@ def _seedbox_sub_present(sub_path, size, media_dirs):
     return False
 
 
-def _seedbox_report_unimported(name):
-    if name in _seedbox_reported:
+def _seedbox_report_unimported(name, signal='pull-not-imported'):
+    if (name, signal) in _seedbox_reported:
         return
-    _seedbox_reported.add(name)
-    arr_health._escalate('tiering-move', 'needs-a-person', 'pull-not-imported',
-                         'seedbox pull never imported', 'seedbox_pull_move')
+    _seedbox_reported.add((name, signal))
+    arr_health._escalate('tiering-move', 'needs-a-person', signal, 'seedbox pull held', 'seedbox_pull_move')
 
 
 def _seedbox_unsafe_root(root):
@@ -10790,11 +10814,21 @@ def seedbox_pull_move(dry_run=None, now=None):
                 videos = [f for f in files if f[3] == 'file' and episode_retention.is_main_video(f[1])]
                 subs = [f for f in files if f[3] == 'file' and episode_retention.is_subtitle(f[1])]
                 if files and not videos:
-                    out['held'] += 1
-                    out['not_imported'] += 1
-                    if age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
-                        _seedbox_report_unimported(name)
-                    continue
+                    archives = [f for f in files if f[3] == 'file' and _ARCHIVE_RE.search(f[1])]
+                    ac = 'none'
+                    if archives:
+                        if hist is None:
+                            hist = _seedbox_history(now_dt - timedelta(days=SEEDBOX_PULL_LOOKBACK_DAYS))
+                        ac = _seedbox_archive_class(path, hist, now_dt, min_age_s, cache)
+                    if ac == 'young':
+                        out['young'] += 1
+                        continue
+                    if ac != 'imported':
+                        out['held'] += 1
+                        out['not_imported'] += 1
+                        if age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
+                            _seedbox_report_unimported(name)
+                        continue
                 classes, media_dirs = [], []
                 if videos:
                     if hist is None:
@@ -10816,8 +10850,12 @@ def seedbox_pull_move(dry_run=None, now=None):
                     elif age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
                         _seedbox_report_unimported(name)  # some videos imported, some never: still stuck
                     continue
-                if any(not _seedbox_sub_present(p, size, media_dirs) for p, _r, size, _k in subs):
+                # Subtitles must be in Media only when some video is the arr's current file; if every video was
+                # superseded, the old release's subtitles are junk.
+                if 'current' in classes and any(not _seedbox_sub_present(p, size, media_dirs) for p, _r, size, _k in subs):
                     out['held'] += 1
+                    if age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
+                        _seedbox_report_unimported(name, 'pull-subtitle-not-in-media')
                     continue
                 nbytes = sum(f[2] for f in files if f[3] == 'file')
                 if dry_run:
