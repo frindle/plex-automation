@@ -4,7 +4,7 @@ import sys
 import importlib.util
 
 spec = importlib.util.spec_from_file_location(
-    "target", os.path.join(os.path.dirname(os.path.abspath(__file__)), 'episode_retention.py'))
+    "target", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'episode_retention.py'))
 target = importlib.util.module_from_spec(spec)
 sys.modules["target"] = target
 spec.loader.exec_module(target)

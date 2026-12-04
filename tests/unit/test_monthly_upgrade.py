@@ -10,7 +10,7 @@ import time
 
 import requests
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
+_HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MB = 1024 * 1024
 POSTS = []
 

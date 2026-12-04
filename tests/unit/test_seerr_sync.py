@@ -10,7 +10,7 @@ def _load():
     os.environ['ACTIVITY_LOG'] = os.path.join(tmp, 'activity.jsonl')
     os.environ['ARR_HEALTH_STATE'] = os.path.join(tmp, 'arr_health_state.json')
     spec = importlib.util.spec_from_file_location(
-        'arr_webhook_seerr', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'arr-webhook.py'))
+        'arr_webhook_seerr', os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'arr-webhook.py'))
     aw = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(aw)
     aw.SONARR_API_KEY = aw.RADARR_API_KEY = 'k'

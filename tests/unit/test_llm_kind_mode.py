@@ -10,7 +10,7 @@ import pytest
 
 import llm_advisor as la
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GOOD = '{"action": "reject", "confidence": 0.9, "reason": "r"}'
 
 

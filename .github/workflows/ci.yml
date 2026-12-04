@@ -20,9 +20,9 @@ jobs:
       - run: pip install -r requirements.txt ruff
       - run: python -m py_compile arr-webhook.py abandoned_audit.py arr_health.py deluge_trim.py monthly_upgrade.py media_share.py watch_hold.py
       - run: ruff check arr-webhook.py abandoned_audit.py arr_health.py deluge_trim.py monthly_upgrade.py media_share.py watch_hold.py
-      - run: python test_dockerfile_copies.py   # every imported local module is COPYed into the image
+      - run: python tests/unit/test_dockerfile_copies.py   # every imported local module is COPYed into the image
 
-  # The repo-root test_*.py files (the arr-webhook side and the root-level escalation lane tests).
+  # The arr-webhook side tests (tests/unit, with its conftest). Test files in the repo root would not run: fail on them.
   root-tests:
     runs-on: ubuntu-latest
     steps:
@@ -31,7 +31,11 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt "pytest==8.3.5"
-      - run: python -m pytest -q test_*.py
+      - name: no test files in the repo root
+        run: |
+          stray=$(ls test_*.py backtest_*.py conftest.py 2>/dev/null || true)
+          [ -z "$stray" ] || { echo "::error::move these into tests/unit/ (tests) or scripts/backtest/ (backtests): $stray"; exit 1; }
+      - run: python -m pytest -q tests/unit
 
   shell-tests:
     runs-on: ubuntu-latest

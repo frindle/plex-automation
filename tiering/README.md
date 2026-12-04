@@ -188,5 +188,5 @@ Alerts go to `TIERING_ALERTS` (JSON lines) and are POSTed as JSON `{title, messa
 ## Tests (run on a Linux test box)
 ```
 bash tiering/tests/test_glacier.sh        # fake /mnt tree, df and torrent gate stubbed
-python -m pytest test_tiering_gate.py     # the endpoint, Deluge mocked
+python -m pytest tests/unit/test_tiering_gate.py     # the endpoint, Deluge mocked
 ```
