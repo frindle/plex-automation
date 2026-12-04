@@ -243,14 +243,15 @@ func TestPlayerWaitFallsBackToRemoteWhenPromoteStalls(t *testing.T) {
 	if w.s.m.FillStalls.Load() != 1 || w.s.m.BytesRemote.Load() < 8192 || w.s.m.BytesLocal.Load() != 0 {
 		t.Errorf("stalls %d remote %d local %d", w.s.m.FillStalls.Load(), w.s.m.BytesRemote.Load(), w.s.m.BytesLocal.Load())
 	}
-	// The next read does not wait out the stall again.
-	start = time.Now()
+	// The next read does not wait out the stall again: it never enters the wait loop (no new wait,
+	// no second stall). Counted rather than timed: the remote fetch it does instead is slow under -race.
+	waits := w.s.m.WaitReads.Load()
 	off2 := off + 3*w.m.ChunkSize
 	if b, errno := w.readAs(ctxPid(streamPid), h, off2, 4096); errno != 0 || !bytes.Equal(b, w.data[off2:off2+4096]) {
 		t.Fatalf("second read errno %v", errno)
 	}
-	if el := time.Since(start); el > 250*time.Millisecond {
-		t.Errorf("second read waited %v", el)
+	if got := w.s.m.WaitReads.Load(); got != waits || w.s.m.FillStalls.Load() != 1 {
+		t.Errorf("second read waited again: waits %d -> %d, stalls %d", waits, got, w.s.m.FillStalls.Load())
 	}
 	// Once the promote lists a chunk again, reads come from the stub.
 	w.promoteChunk(t, off2+w.m.ChunkSize)
