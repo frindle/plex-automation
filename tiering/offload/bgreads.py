@@ -77,6 +77,28 @@ class ReadCounter:
                      n, self.limit, int(self.window_s // 3600))
         return ok
 
+    def give_back(self) -> None:
+        """The newest background entry was taken and no read followed (the operation refused
+        before it fetched anything): enter it back."""
+        try:
+            db = sqlite3.connect(self.path, timeout=30)
+            try:
+                with self.mu:
+                    db.execute("BEGIN IMMEDIATE")
+                    r = db.execute("SELECT value FROM kv WHERE key=?", (KEY,)).fetchone()
+                    rows = json.loads(r[0]) if r else []
+                    for i in range(len(rows) - 1, -1, -1):
+                        if rows[i][1] == "bg":
+                            del rows[i]
+                            break
+                    if r:
+                        db.execute("UPDATE kv SET value=? WHERE key=?", (json.dumps(rows), KEY))
+                    db.commit()
+            finally:
+                db.close()
+        except (sqlite3.Error, ValueError, TypeError, IndexError) as e:
+            log.warning("whole-file read counter unusable (%s)", type(e).__name__)
+
     def note(self) -> None:
         """A viewer-driven whole-file read (promote, restore) starts: counted, never refused."""
         try:

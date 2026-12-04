@@ -106,6 +106,14 @@ services:
       TIERFS_FILL_STALL_S: "${TIERFS_FILL_STALL_S:-30}"
       PLEX_URL: "${TIERING_PLEX_URL:?set TIERING_PLEX_URL in .env}"
       PLEX_TOKEN: "${PLEX_TOKEN}"
+      # On Deck and in-progress are per Plex account. Other users' tokens are found through
+      # plex.tv (PLEX_DISCOVER_USERS=0 turns that off); PLEX_USER_TOKENS adds a comma list.
+      # The runner refuses to demote while an account has no token; PLEX_IGNORE_ACCOUNTS
+      # lists account ids (from the server's /accounts) to leave out.
+      PLEX_USER_TOKENS: "${PLEX_USER_TOKENS:-}"
+      PLEX_DISCOVER_USERS: "${PLEX_DISCOVER_USERS:-1}"
+      PLEX_IGNORE_ACCOUNTS: "${PLEX_IGNORE_ACCOUNTS:-}"
+      PLEX_TV_URL: "${PLEX_TV_URL:-https://plex.tv}"
       SONARR_URL: "${TIERING_SONARR_URL:?set TIERING_SONARR_URL in .env}"
       SONARR_API_KEY: "${SONARR_API_KEY}"
       RADARR_URL: "${TIERING_RADARR_URL:?set TIERING_RADARR_URL in .env}"
@@ -139,6 +147,12 @@ services:
       ESCALATION_QUEUE_URL: "${ESCALATION_QUEUE_URL:-}"
       ESCALATION_QUEUE_TOKEN: "${ESCALATION_QUEUE_TOKEN:-}"
       ESCALATION_REPO: "${ESCALATION_REPO:-}"
+      # off | dry | on. With the three above set, the default is dry: count and log, send nothing.
+      ESCALATION_MODE: "${ESCALATION_MODE:-}"
+      # Alerts go to $TIERING_API/tiering/alert (arr-webhook's /digest) with no setting. Set this to POST them
+      # somewhere else as well-formed JSON (Home Assistant, a private ntfy topic); the body then has no paths.
+      TIERING_ALERT_WEBHOOK_URL: "${TIERING_ALERT_WEBHOOK_URL:-}"
+      TIERING_ALERT_WEBHOOK_TOKEN: "${TIERING_ALERT_WEBHOOK_TOKEN:-}"
     # Both /healthz endpoints (tierfs and the runner); a paused runner counts as healthy.
     healthcheck:
       test: ["CMD", "python", "-m", "offload.supervise", "--health"]
@@ -205,5 +219,8 @@ services:
   # The webhook container reads library files too (audits, duplicate cleanup), so
   # it needs the mount at the same path to follow the symlinks.
   arr-webhook:
+    environment:
+      # media_share follows an offloaded title's symlink only into this root.
+      TIERFS_MOUNT: "${TIERFS_MOUNT:?set TIERFS_MOUNT in .env}"
     volumes:
       - "${TIERFS_MOUNT:?set TIERFS_MOUNT in .env}:${TIERFS_MOUNT:?set TIERFS_MOUNT in .env}:ro,rslave"

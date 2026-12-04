@@ -26,6 +26,7 @@ var (
 	// errFillStalled: the promote has listed nothing new for TIERFS_FILL_STALL_S (no runner, or a
 	// crash loop). The read goes to the remote instead of waiting out TIERFS_WAIT_S.
 	errFillStalled = errors.New("the promote is not making progress")
+	errStubMoved   = errors.New("the stub was replaced")
 )
 
 // stallMemory is how long a stalled promote is remembered: reads in that time go to the
@@ -39,22 +40,15 @@ const (
 	seekHole = 4
 )
 
-// holeIn reports whether any byte of [off, off+n) in the stub is a hole, that
-// is, a part the promote has not written. Anything it cannot tell counts as a
-// hole: a player must never get zeros that are not the file's data.
-func (h *handle) holeIn(off, n int64) bool {
+// holeIn reports whether any byte of [off, off+n) in f, a stub this handle
+// holds, is a hole, that is, a part the promote has not written. Anything it
+// cannot tell counts as a hole: a player must never get zeros that are not the
+// file's data.
+func (h *handle) holeIn(f *os.File, off, n int64) bool {
 	h.seekMu.Lock()
 	defer h.seekMu.Unlock()
-	stub, err := h.freshStub()
-	if err != nil {
-		return true
-	}
-	return holeInFile(stub, off, n)
-}
-
-// holeInFile is holeIn on one given fd. h.seekMu must be held.
-func holeInFile(stub *os.File, off, n int64) bool {
-	fd := int(stub.Fd())
+	h.holeChecks.Add(1)
+	fd := int(f.Fd())
 	end := off + n
 	for pos := off; pos < end; {
 		d, err := syscall.Seek(fd, pos, seekData)
@@ -137,119 +131,134 @@ func (h *handle) manifestGone() bool {
 }
 
 // readPlayerMid serves a middle read from the stub, once the promote has
-// listed every chunk it touches. The promote can rebuild the stub while the
-// handle is open; the fd is looked at again after every wait, and a read only
-// goes ahead on the very fd the wait was for, so a swap in between waits again
-// (the fill view is reset by the swap) instead of reading zeros from a new hole.
-// It reports true when the bytes came from the remote: the promote finished and took the stub's
-// name away, or it makes no progress (U7), so the verified remote has them.
+// listed every chunk it touches. It reports true when the bytes came from the remote: nothing is
+// filling the file any more (U7), or the stub this handle holds was replaced and then its name went
+// too (the promote finished), so the verified remote has them.
+//
+// The fill listing is only good for the stub it was read for. A rebuild (the
+// promote's repair of a damaged head or tail, or the restub command) removes
+// the fill file and renames a new, sparse stub in, possibly under an open
+// handle: the handle's listing then still names chunks the new file lacks,
+// and a new fill file names chunks the old file lacks. So the listing decides
+// only while the stub path still names the file the handle holds. Otherwise
+// the file held decides: the promote writes only checked chunks, so a range it
+// holds with no hole is the file's data; else the handle moves to the new
+// stub, drops the listing and waits for the new one.
 func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, error) {
 	n := int64(len(p))
 	first, last := h.ck.alignDown(off), h.ck.alignDown(off+n-1)
-	began := time.Now()
-	for try := 0; try < 4; {
+	for {
 		if h.closed.Load() {
 			return false, errHandleClosed
 		}
-		stub, err := h.freshStub() // the promote may have rebuilt the stub since open
-		if err != nil {
-			return false, err
-		}
-		if !h.allDone.Load() || h.holeIn(off, n) {
-			if err := h.waitChunks(ctx, first, last, off, n); err != nil {
-				if (errors.Is(err, errNoData) && h.stubPathGone()) || errors.Is(err, errFillStalled) {
-					// Either the promote finished and took the stub's name away (this fd is the
-					// old inode and still has holes), or nothing is filling it any more: the
-					// verified remote has the bytes.
+		f := h.stubFile()
+		if !h.allDone.Load() || h.holeIn(f, off, n) {
+			if err := h.waitChunks(ctx, f, first, last, off, n); err != nil && !errors.Is(err, errStubMoved) {
+				if errors.Is(err, errFillStalled) || (errors.Is(err, errNoData) && h.stubAt(f) == stubOrphaned) {
 					return true, h.readMid(ctx, p, off, false)
 				}
 				return false, err
 			}
 		}
-		if cur, err := h.freshStub(); err != nil {
+		// A stat and an fstat tell a replaced stub; SEEK_DATA runs only then, as on ZFS it
+		// can wait for a txg sync while the fill keeps the stub dirty.
+		at := h.stubAt(f)
+		if at == stubSame {
+			_, err := f.ReadAt(p, off)
 			return false, err
-		} else if cur != stub {
-			try++
-			continue // rebuilt while waiting: the listed chunks are in the new inode
 		}
-		if !h.allDone.Load() && h.exactHole(stub, first, last) {
-			// Whatever the fill view says, never read a hole from the exact fd in hand.
-			if h.stubPathGone() {
-				return true, h.readMid(ctx, p, off, false)
-			}
-			// The fill file lists chunks the inode in hand does not have yet (the promote renamed
-			// a rebuilt stub into place and has not removed the old fill file). That is a wait,
-			// not a failure: ask the fill file again after a poll.
-			h.fill.reset()
-			if time.Since(began) >= h.srv.cfg.WaitTimeout {
-				h.srv.m.WaitTimeouts.Add(1)
-				return false, errWaitTimeout
-			}
-			t := time.NewTimer(h.srv.cfg.FillPoll)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return false, ctx.Err()
-			case <-t.C:
-			}
+		if testHookStubReplaced != nil {
+			testHookStubReplaced(h)
+		}
+		if !h.holeIn(f, off, n) {
+			_, err := f.ReadAt(p, off)
+			return false, err
+		}
+		if at == stubOrphaned {
+			// The file this handle holds was replaced and nothing names it now: the promote
+			// finished. The held inode still has holes, so the verified remote has the bytes.
+			return true, h.readMid(ctx, p, off, false)
+		}
+		if at == stubReplaced && h.switchStub(f) {
 			continue
 		}
-		if _, err := stub.ReadAt(p, off); err != nil {
-			return false, err
+		if h.stubFile() != f {
+			continue // a concurrent read (kernel readahead) switched first: wait on its file
 		}
-		if cur := h.stubFile(); cur != stub {
-			try++
-			continue // swapped during the read: do not trust bytes from the old inode
-		}
-		return false, nil
+		h.srv.m.WaitFailed.Add(1)
+		return false, errNoData
 	}
-	return false, errNoData
 }
 
-// exactHole reports whether any chunk in [first, last] has a hole in this very fd. A chunk
-// seen whole once stays whole (the promote only adds), so each chunk is looked at once per fd:
-// no lseek per read while the stub is being written.
-func (h *handle) exactHole(stub *os.File, first, last int64) bool {
-	h.okMu.Lock()
-	seen := h.okChunks[stub]
-	all := seen != nil
-	for c := first; all && c <= last; c += h.ck.size {
-		_, ok := seen[c]
-		all = ok
+// testHookStubReplaced runs between finding the stub replaced and acting on it (tests only):
+// where a concurrent read may switch the handle first.
+var testHookStubReplaced func(*handle)
+
+// Where the stub stands relative to a file the handle holds.
+const (
+	stubSame     = iota // the path names it, or the path is gone and it is still linked (now L)
+	stubReplaced        // the path names another file: a rebuilt stub
+	stubOrphaned        // the path is gone and so is every link to it
+)
+
+// stubAt tells where the stub stands relative to f. A missing path is not a replacement: the
+// promote's last step unlinks the stub once L is the same inode, which this handle then keeps
+// reading. Only a file nothing links any more (replaced, then the new stub went too) is not.
+func (h *handle) stubAt(f *os.File) int {
+	cur, err := f.Stat()
+	if err != nil {
+		return stubSame // the read on it reports the error
 	}
-	h.okMu.Unlock()
-	if all {
+	fi, err := os.Lstat(h.m.StubPath)
+	if err != nil {
+		if st, ok := cur.Sys().(*syscall.Stat_t); ok && st.Nlink == 0 {
+			return stubOrphaned
+		}
+		return stubSame
+	}
+	if os.SameFile(fi, cur) {
+		return stubSame
+	}
+	return stubReplaced
+}
+
+func (h *handle) stubFile() *os.File {
+	h.stubMu.RLock()
+	defer h.stubMu.RUnlock()
+	return h.stub
+}
+
+// switchStub moves the handle from `from` to the file the stub path names now, and drops the
+// fill listing, which was read for `from`; the next refresh reads the fill file from its start.
+// Both happen under stubMu, so no read takes the new file with the old file's listing. False
+// when the handle no longer holds `from` (another read switched first) or the path names no
+// usable file. The old file stays open until Release: a read may still hold it.
+func (h *handle) switchStub(from *os.File) bool {
+	f, err := os.OpenFile(h.m.StubPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
 		return false
 	}
-	end := min(last+h.ck.size, h.m.MidEnd())
-	h.seekMu.Lock()
-	hole := holeInFile(stub, first, end-first)
-	h.seekMu.Unlock()
-	if hole {
-		return true
+	fi, err1 := f.Stat()
+	old, err2 := from.Stat()
+	if err1 != nil || err2 != nil || !fi.Mode().IsRegular() || fi.Size() != h.m.Size || os.SameFile(fi, old) {
+		f.Close()
+		return false
 	}
-	h.okMu.Lock()
-	if h.okChunks == nil {
-		h.okChunks = map[*os.File]map[int64]struct{}{}
+	h.stubMu.Lock()
+	defer h.stubMu.Unlock()
+	if h.closed.Load() || h.stub != from {
+		f.Close()
+		return false
 	}
-	if h.okChunks[stub] == nil {
-		h.okChunks[stub] = map[int64]struct{}{}
-	}
-	for c := first; c <= last; c += h.ck.size {
-		h.okChunks[stub][c] = struct{}{}
-	}
-	h.okMu.Unlock()
-	return false
+	h.oldStubs = append(h.oldStubs, h.stub)
+	h.stub = f
+	h.fill.reset()
+	return true
 }
 
-// stubPathGone reports whether the stub's name no longer exists (the promote
-// linked the finished file into the library and removed it).
-func (h *handle) stubPathGone() bool {
-	_, err := os.Lstat(h.m.StubPath)
-	return errors.Is(err, os.ErrNotExist)
-}
-
-func (h *handle) waitChunks(ctx context.Context, first, last, off, n int64) error {
+// waitChunks waits until the fill listing has every chunk in [first, last], for reads of f.
+// errStubMoved: the stub path names another file than f, so the listing is no guide to f.
+func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n int64) error {
 	if _, miss := h.firstMissing(first, last); !miss {
 		return nil
 	}
@@ -276,13 +285,17 @@ func (h *handle) waitChunks(ctx context.Context, first, last, off, n int64) erro
 		switch {
 		case !missing:
 			return nil
+		case h.stubAt(f) == stubReplaced:
+			// a rebuild renamed a new stub in: its fill file may be one the view cannot tell
+			// from the old one (a reused inode number, the same length), so it is followed here
+			return errStubMoved
 		case h.fill.isFailed():
 			srv.m.WaitFailed.Add(1)
 			return errFillFailed
 		case h.manifestGone():
 			// The manifest is gone. That normally means the promote finished
 			// and the stub is whole; if the range still has holes it is not.
-			if !h.holeIn(off, n) {
+			if !h.holeIn(f, off, n) {
 				return nil
 			}
 			if !h.fillFileExists() {

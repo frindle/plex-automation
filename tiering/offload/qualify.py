@@ -45,7 +45,9 @@ remote_path, sha256, restore_score, restore_note, last_check_ts and last_stat_ok
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 import io
+import json
 import os
 import re
 import tempfile
@@ -60,7 +62,8 @@ from xml.etree.ElementTree import ParseError
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
 from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, Release, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches, edition_of, language_tags)
-from .newznab import _after_title, _clean as _nz_clean
+from .newznab import (_after_title, _clean as _nz_clean, _DATE, base_title, episode_nzb, episode_span,
+                      pack_matches)
 from .nntp_stat import NntpUnavailable, ProviderCfg
 from .usenet_read import CannotTell, UsenetFile
 from . import rar_peek
@@ -101,6 +104,7 @@ SIZE_RATIO_MAX = 1.25
 # is the qualify that refutes the last one (``refuted``), and one whose guesses were not grabbed.
 LOOSE_GRABS = 2
 LOOSE_POOL = 4
+PACK_GRABS = 2  # season pack NZBs one qualify may grab looking for the row's episode
 LOOSE_REFUTED_TTL_S = 30 * 86400.0  # its NZB does not change: it would fail the same way
 LOOSE_RATIO_MIN = 0.99
 LOOSE_RATIO_MAX = 1.15
@@ -151,8 +155,25 @@ _SPLIT = re.compile(
     r"[ ._\-(\[]((?:19|20)\d{2}|s\d{1,2}e\d{1,3}|\d{1,2}x\d{2,3})(?:[ ._\-)\]]|$)", re.I)
 
 
+def _alt_titles(v) -> list:
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except ValueError:
+            v = [v] if v.strip() else []
+    return [t for t in (v or []) if isinstance(t, str) and t.strip()]
+
+
 def identity(row: dict) -> dict:
-    """Title, year, season and episode, from the row or parsed from the name."""
+    """Title, year, season and episode, from the row or parsed from the name.
+
+    Also what a search and a title match need for a series the season and episode number
+    do not tell: ``alt_titles`` (the arr's alternate titles, a list or its JSON), ``air_date``
+    for a daily show and ``absolute`` for an anime (from the row, or the release name when the
+    row's ``series_type`` is daily or anime), ``alt_numbers``: the season and episode the
+    file's own release name says, when the arr numbers it differently now (a TVDB renumber),
+    and ``span``: how many episodes after the first the file holds, by its release name (1 for
+    "S01E01-E02"; the register lists such a file under its first episode)."""
     name = release_name_of(row)
     title, year = row.get("title"), row.get("year")
     season, episode = row.get("season"), row.get("episode")
@@ -162,22 +183,76 @@ def identity(row: dict) -> dict:
         title = raw.replace(".", " ").replace("_", " ").strip()
         if m and not year and re.fullmatch(r"(?:19|20)\d{2}", m.group(1)):
             year = int(m.group(1))
+    named = re.search(r"s(\d{1,2})e(\d{1,3})", name, re.I)
     if season is None or episode is None:
-        m = re.search(r"s(\d{1,2})e(\d{1,3})", name, re.I)
-        if m:
-            season, episode = int(m.group(1)), int(m.group(2))
+        if named:
+            season, episode = int(named.group(1)), int(named.group(2))
+    alt_numbers = []
+    if named and season is not None and episode is not None \
+            and (int(named.group(1)), int(named.group(2))) != (_num(season), _num(episode)):
+        alt_numbers.append((int(named.group(1)), int(named.group(2))))
+    stype = str(row.get("series_type") or "").lower()
+    episodic = row.get("kind") == "episode" or stype in ("daily", "anime")
+    air_date, absolute = row.get("air_date"), _num(row.get("absolute"))
+    if stype != "anime":
+        absolute = None  # only an anime is told by its absolute number: "1x05" is not E01
+    if stype not in ("daily", "") and (season is not None and episode is not None):
+        air_date = None
+    if air_date:
+        air_date = str(air_date)[:10]
+    elif episodic and (stype == "daily" or not named):
+        # a daily show's file is named by its date, not by season and episode
+        dm = _DATE.search(name)
+        if dm:
+            air_date = f"{dm.group(1)}-{int(dm.group(2)):02d}-{int(dm.group(3)):02d}"
+            stype = stype or "daily"
+    if absolute is None and episodic and stype == "anime" and not air_date:
+        am = re.search(r"[ ._]-[ ._]0*(\d{1,4})(?:v\d)?(?:[ ._\[(-]|$)", name)
+        if am:
+            absolute = int(am.group(1))
+            stype = stype or "anime"
+    # read at the name's own numbers: "S01E01-E02", or an anime's "Title - 05-06"
+    own_abs = re.search(r"[ ._]-[ ._]0*(\d{1,4})(?:v\d)?(?:[ ._\[(~-]|$)", name) if stype == "anime" else None
+    span = episode_span(name, int(named.group(1)) if named else None, int(named.group(2)) if named else None,
+                        absolute=int(own_abs.group(1)) if own_abs else None)
     return {"title": title, "year": year or None, "season": season, "episode": episode,
-            "imdb_id": row.get("imdb_id"), "tvdb_id": row.get("tvdb_id")}
+            "imdb_id": row.get("imdb_id"), "tvdb_id": row.get("tvdb_id"),
+            "alt_titles": _alt_titles(row.get("alt_titles")), "series_type": stype,
+            "air_date": air_date, "absolute": absolute, "alt_numbers": alt_numbers, "span": span}
 
 
 def _clean(s: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", s.lower()).split())
 
 
+def _matches(rel_title: str, ident: dict, strict: bool = False) -> bool:
+    """Is a listing a release of this row's series and episode (``title_matches``, with the
+    row's alternate titles, air date, absolute number, earlier numbering and the episodes a
+    multi-episode file holds). ``strict`` for a listing no id filtered (``Release.no_id``)."""
+    return title_matches(rel_title, ident["title"] or "", ident["year"], ident["season"],
+                         ident["episode"], alt_titles=ident.get("alt_titles") or (),
+                         air_date=ident.get("air_date"), absolute=ident.get("absolute"),
+                         alt_numbers=ident.get("alt_numbers") or (), span=ident.get("span") or 0,
+                         strict=strict)
+
+
 def _search(indexers, ident: dict):
-    return indexers.search(title=ident["title"], imdb_id=ident["imdb_id"],
+    kw = {}
+    daily = ident.get("series_type") == "daily" or (
+        ident.get("air_date") and ident["season"] is None and ident["episode"] is None)
+    if daily and ident.get("air_date"):
+        kw["air_date"] = ident["air_date"]
+    if ident.get("absolute") is not None and ident.get("series_type") == "anime":
+        kw["absolute"] = ident["absolute"]  # asked when the episode search finds nothing
+    return indexers.search(title=base_title(ident["title"] or ""), imdb_id=ident["imdb_id"],
                            tvdb_id=ident["tvdb_id"], season=ident["season"],
-                           episode=ident["episode"])
+                           episode=ident["episode"], **kw)
+
+
+def _search_packs(indexers, ident: dict):
+    """Season pack listings of the row's season (a search by season alone)."""
+    return indexers.search(title=base_title(ident["title"] or ""), imdb_id=ident["imdb_id"],
+                           tvdb_id=ident["tvdb_id"], season=ident["season"])
 
 
 _SOFT = ("auth", "quota")  # a provider that cannot be asked at all
@@ -254,6 +329,7 @@ class Fit:
     refusal costs an import, so after `max_refused` of them no more are tried."""
     accept: object = None
     max_refused: int = 3
+    same_res: bool = True  # a candidate whose name gives another resolution than the source's is dropped unread
 
 
 def name_tags(row: dict, tags) -> frozenset:
@@ -281,7 +357,7 @@ def _nearest_first(src: int):
 
 def score_restore(row: dict, indexers, own_ids: frozenset | None,
                   stop_at: int | None = None, found=None, verify=None,
-                  fit: Fit | None = None) -> dict:
+                  fit: Fit | None = None, packs=None) -> dict:
     """Count releases that could replace this file if the exact upload dies.
 
     ``own_ids`` is the set of message-ids of our NZB. A candidate whose NZB shares
@@ -300,6 +376,10 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     ``MAX_FAILED_GRABS`` failed grabs the row is unsure and no more are tried; a
     spent grab budget, an indexer that cannot be asked or a failed transport also make it
     unsure. None of these is a "no".
+
+    ``packs`` (season pack listings of the row's season, from ``_search_packs``) are
+    candidates too: the episode is cut out of the pack's NZB (``episode_nzb``) and that
+    counts, so a show kept as season packs has a restore path.
 
     ``fit`` adds the live substitute's rules (see `Fit`); without it nothing here changes.
 
@@ -329,14 +409,25 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if named and len(rejected) < MAX_REJECTED:
             rejected.append({"title": rel.title, "why": reason})
 
+    src_res = source_resolution(row)
     own_cut = name_tags(row, edition_of) if fit else frozenset()
     own_lang = name_tags(row, language_tags) if fit else frozenset()
     cands, below, unfit = [], 0, 0
-    for rel in found:
-        if not title_matches(rel.title, ident["title"] or "", ident["year"],
-                             ident["season"], ident["episode"]):
-            drop(rel, "another title", named=False)
-            continue
+    pack_ids: set = set()
+    for rel in [*found, *(packs or ())]:
+        is_pack = False
+        no_id = getattr(rel, "no_id", False)
+        if not _matches(rel.title, ident, no_id):
+            if packs is not None and ident["season"] is not None and pack_matches(
+                    rel.title, ident["title"] or "", ident["season"], ident.get("alt_titles") or (),
+                    strict=no_id):
+                is_pack = True  # a season pack: its episode is cut out of the NZB below
+                if not _same_show(rel, ident, as_pack=True):
+                    drop(rel, "another show")
+                    continue
+            else:
+                drop(rel, "another title", named=False)
+                continue
         if getattr(rel, "fallback", False):
             drop(rel, "found by a title search only")  # maybe a same-named show
             continue
@@ -345,7 +436,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             if len(rejected) < MAX_REJECTED:
                 rejected.append({"why": "passworded"})  # no title
             continue
-        if not _same_show(rel, ident):
+        if not _same_show(rel, ident, as_pack=is_pack):
             drop(rel, "another show by its year or the indexer's attributes")
             continue
         if rel.resolution < floor:
@@ -356,11 +447,17 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             unfit += 1
             drop(rel, "another cut by its name")
             continue
+        if fit and fit.same_res and src_res and rel.resolution and rel.resolution != src_res:
+            unfit += 1
+            drop(rel, "another resolution by its name")
+            continue
         if fit and language_tags(rel.title, ident["title"]) != own_lang:
             unfit += 1
             drop(rel, "other language words in its name")
             continue
         cands.append(rel)
+        if is_pack:
+            pack_ids.add(rel.link or rel.guid)
     # highest resolution first: upgrade or keep, never downgrade while another option is
     # left (a 4K source tries every 4K alternative before 1080p). Within a resolution a
     # name that differs from ours is the better bet for a different upload; the name never
@@ -417,6 +514,15 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             if fails >= MAX_FAILED_GRABS:
                 break
             continue
+        if (rel.link or rel.guid) in pack_ids:
+            raw = episode_nzb(raw, ident["season"], ident["episode"], local_name=release_name_of(row),
+                              air_date=ident.get("air_date"), absolute=ident.get("absolute"),
+                              alt_numbers=ident.get("alt_numbers") or (), span=ident.get("span") or 0)
+            if raw is None:
+                dead += 1
+                drop(rel, "the pack holds no file of the episode")
+                continue
+            ids = nzb_segment_ids(raw)
         if not ids or ids & own_ids:
             drop(rel, "the same upload as ours")
             continue  # the same upload (or nothing to compare)
@@ -446,7 +552,6 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if candidate is None:
             candidate = {"title": rel.title, "nzb": raw, "resolution": rel.resolution}
     count = len(counted)
-    src_res = source_resolution(row)
     downgrade = bool(count) and 0 < best < src_res
     if count:
         note = f"{count} alternative(s), best {best}p"
@@ -590,6 +695,42 @@ def doubt_uploads(indexers, keys) -> int:
     return struck
 
 
+def pack_scope(rel, name: str):
+    """The listing of a season pack as THIS row sees it, for a strike or an ``is_bad`` check:
+    a pack that lacks one episode, or whose episode is not this file's bytes, is bad for that
+    episode only. Striking the shared listing would make every other episode of the season
+    fail to grab it."""
+    ident = rel.guid or hashlib.sha256((rel.link or "").encode()).hexdigest()
+    return replace(rel, guid=f"{ident}#ep:{hashlib.sha256(name.encode()).hexdigest()[:16]}")
+
+
+def pack_is_bad(indexers, name: str):
+    """``is_bad`` for pack listings of one row: bad for everyone (no NZB behind it) or for
+    this row's episode."""
+    fn = getattr(indexers, "is_bad", None)
+    if fn is None:
+        return None
+    return lambda rel: bool(fn(rel) or fn(pack_scope(rel, name)))
+
+
+def score_with_packs(row: dict, indexers, own_ids, *, stop_at=None, found=None, verify=None,
+                     fit: Fit | None = None, pack_search=None) -> dict:
+    """``score_restore`` over the episode's own listings and, when they give no way back
+    (and say they were complete), over the season pack listings of its season: a show kept as
+    season packs has its restore path in a pack. Raises what the pack search raises, so a caller
+    reads "an indexer could not be asked" as unsure, never as "no restore path"."""
+    sc = score_restore(row, indexers, own_ids, stop_at=stop_at, found=found, verify=verify, fit=fit)
+    rid = identity(row)
+    if sc["count"] >= 1 or sc["unsure"] or rid["season"] is None or rid["episode"] is None:
+        return sc
+    pk = pack_search() if pack_search else _search_packs(indexers, rid)
+    sc2 = score_restore(row, indexers, own_ids, stop_at=stop_at, found=[], verify=verify, fit=fit,
+                        packs=pk)
+    if not sc2["count"] and getattr(pk, "partial", False):
+        sc2["unsure"] = sc2["partial"] = True  # an indexer was not asked: not a "no"
+    return sc2 if (sc2["count"] or sc2["unsure"] or sc2["partial"]) else sc
+
+
 def size_in_ratio(size: int, local_size: int | None) -> bool:
     """Is ``size`` within SIZE_RATIO_MIN..SIZE_RATIO_MAX of the local file's size? An
     unknown size on either side (<= 0 or None) is not held against the candidate."""
@@ -642,17 +783,31 @@ def _num(v) -> int | None:
     return int(m.group()) if m else None
 
 
-def _same_show(rel, ident: dict) -> bool:
+def _same_show(rel, ident: dict, as_pack: bool = False) -> bool:
     """False when a listing is another show by what it says of itself. The indexer's own
     tvdbid, season and episode attributes, when it sends them, must be the row's. And for an
     episode without a tvdb id (searched by title alone), a year between the title and the
     episode number must be the row's year: "Show.2019.S02E05" is a same-named show of 2019,
     and a row without a year takes no such listing."""
     tvdb = _num(ident.get("tvdb_id")) or None
-    for theirs, ours in ((getattr(rel, "tvdbid", None), tvdb),
-                         (getattr(rel, "season", None), _num(ident.get("season"))),
-                         (getattr(rel, "episode", None), _num(ident.get("episode")))):
-        if theirs is not None and ours is not None and theirs != ours:
+    theirs_tvdb = getattr(rel, "tvdbid", None)
+    if theirs_tvdb is not None and tvdb is not None and theirs_tvdb != tvdb:
+        return False
+    ts, te = getattr(rel, "season", None), getattr(rel, "episode", None)
+    if as_pack:
+        # a season pack is no one episode: only its show and season count (an indexer may
+        # send episode 0 for it)
+        s0 = _num(ident.get("season"))
+        if ts is not None and s0 is not None and ts != s0 \
+                and not any(ts == a for a, _ in ident.get("alt_numbers") or ()):
+            return False
+        ts = te = None
+    # the numbering the arr has now, or the one the file was released under (a renumber)
+    pairs = [(_num(ident.get("season")), _num(ident.get("episode"))),
+             *(ident.get("alt_numbers") or ())]
+    if ts is not None or te is not None:
+        if not any((ts is None or s_ is None or ts == s_) and (te is None or e_ is None or te == e_)
+                   for s_, e_ in pairs):
             return False
     if tvdb or ident.get("season") is None or ident.get("episode") is None:
         return True
@@ -696,8 +851,7 @@ def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: in
         if not _same_show(rel, ident):
             continue
         if (title and own_group and own_group in _dash_words(rel.title)
-                and title_matches(rel.title, title, ident.get("year"),
-                                  ident.get("season"), ident.get("episode"))
+                and _matches(rel.title, ident, getattr(rel, "no_id", False))
                 and edition_of(rel.title, title) == own_ed
                 and language_tags(rel.title, title) == own_lang):
             tier = 0
@@ -711,6 +865,36 @@ def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: in
     if is_bad is not None:
         picked = [r for r in picked if not is_bad(r)]
     return picked[:limit]
+
+
+def _find_pack(found, name: str, ident: dict, local_size: int | None, limit: int = PACK_GRABS, *,
+               is_bad=None):
+    """Up to ``limit`` season pack listings that could hold the row's episode, best first: a
+    pack of the row's season of the same show, at least the local file's size, not one the
+    indexer says is another show or only a title search found. Ranked by the release group of
+    the local name, then the source's resolution, then the smaller pack. The episode is cut
+    out of the NZB after the grab (``episode_nzb``); the byte compare after import proves it."""
+    season = ident.get("season")
+    if season is None or ident.get("episode") is None:
+        return []
+    own_group = _group(name)
+    want_res = source_resolution({"release_name": name})
+    ranked = []
+    for rel in found:
+        if getattr(rel, "fallback", False) or not _same_show(rel, ident, as_pack=True):
+            continue
+        if not pack_matches(rel.title, ident.get("title") or "", season, ident.get("alt_titles") or (),
+                            strict=getattr(rel, "no_id", False)):
+            continue
+        size = getattr(rel, "size", 0) or 0
+        if size <= 0 or (local_size and size < local_size * LOOSE_RATIO_MIN):
+            continue
+        if is_bad is not None and is_bad(rel):
+            continue
+        ranked.append((own_group is None or own_group not in _dash_words(rel.title),
+                       bool(want_res) and rel.resolution != want_res, size, rel.title, rel))
+    ranked.sort(key=lambda t: t[:4])
+    return [t[-1] for t in ranked[:limit]]
 
 
 def nzb_problem(raw: bytes, local_size: int | None) -> str | None:
@@ -979,6 +1163,15 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             memo.append(_search(indexers, identity(row)))
         return memo[0]
 
+    pack_memo: list = []
+
+    def pack_searched():
+        """The season pack search of this qualify (one search, made only when no listing
+        of the episode itself is the file)."""
+        if not pack_memo:
+            pack_memo.append(_search_packs(indexers, identity(row)))
+        return pack_memo[0]
+
     def note_attempt(streak: str) -> int:
         """Record this attempt for the row (when the client keeps such a record)."""
         noted.append(streak)
@@ -994,6 +1187,11 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     except OSError:
         local_size = None  # the hash step reports it
 
+    def scoped(rel):
+        """What a strike is put on: a pack's listing is shared by every episode of the
+        season, so it is struck for this row's episode only."""
+        return pack_scope(rel, name) if via == "pack" else rel
+
     def bad_nzb(raw, rel=None):
         try:
             why = nzb_problem(raw, local_size)
@@ -1002,7 +1200,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         if why is None:
             return None
         if rel is not None:
-            _strike(indexers, rel, why="nzb_bad")
+            _strike(indexers, scoped(rel), why="nzb_bad")
         return fail("nzb", "nzb_bad", why=why, **pw_info)
 
     def refuted(step: str, reason: str, **info) -> QualifyResult:
@@ -1010,9 +1208,14 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         the last one left (the rest struck too) leaves the row where it was without loose
         candidates: no exact NZB, which the runner searches again in a week, not nightly.
         ``refuted`` keeps what showed it."""
-        if via == "loose" and memo and not _find_loose(
-                memo[0], name, identity(row), local_size,
-                is_bad=getattr(indexers, "is_bad", None)):
+        more = None
+        if via == "loose" and memo:
+            more = _find_loose(memo[0], name, identity(row), local_size,
+                               is_bad=getattr(indexers, "is_bad", None))
+        elif via == "pack" and pack_memo:
+            more = _find_pack(pack_memo[0], name, identity(row), local_size,
+                              is_bad=pack_is_bad(indexers, name))
+        if more is not None and not more:
             return fail(step, "no_exact_nzb", refuted=reason, **info)
         return fail(step, reason, **info)
 
@@ -1143,33 +1346,75 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 return fail("nzb", "nzb_unsure", why="indexers failed")
             unsure = bool(getattr(found, "partial", False))  # an indexer was not asked
             others = unsure  # trouble that is not the row's
-            if found and all(getattr(r, "fallback", False) for r in found):
-                # only the episode search's title fallback found anything. None of it may be
-                # a restore path (Release.fallback), so step 5 cannot pass: not worth a grab,
-                # an import and a whole-file read. The row is where it was without the fallback
+            only_fallback = bool(found) and all(getattr(r, "fallback", False) for r in found)
+            # with only the episode search's title fallback found, none of it may be a restore
+            # path (Release.fallback), so step 5 cannot pass on it: not worth a grab, an import
+            # and a whole-file read
+            exact = [] if only_fallback else list(_find_exact(found, name, local_size))
+            loose = [] if exact or only_fallback else _find_loose(
+                found, name, identity(row), local_size, is_bad=getattr(indexers, "is_bad", None))
+            if loose:
+                via = "loose"
+            packs: list = []
+            pack_partial = False
+            ident = identity(row)
+            if not exact and not loose and ident["season"] is not None \
+                    and ident["episode"] is not None:
+                # no release of the episode itself is the file: a season pack may hold it
+                try:
+                    psearch = pack_searched()
+                    pack_partial = bool(getattr(psearch, "partial", False))
+                    packs = _find_pack(psearch, name, ident, local_size,
+                                       is_bad=pack_is_bad(indexers, name))
+                    if getattr(psearch, "partial", False):
+                        unsure = others = True  # an indexer was not asked about packs
+                except NewznabError:
+                    unsure = others = True  # an indexer could not be asked
+                if packs:
+                    via = "pack"
+            if only_fallback and not packs:
+                # the row is where it was without the fallback
                 note_attempt("keep" if unsure else "reset")
                 if unsure:
                     return fail("nzb", "nzb_unsure")
                 return fail("nzb", "no_exact_nzb", why="found by a title search only")
-            exact = list(_find_exact(found, name, local_size))
-            loose = [] if exact else _find_loose(found, name, identity(row), local_size,
-                                                  is_bad=getattr(indexers, "is_bad", None))
-            if loose:
-                via = "loose"
-            cands = [r for r in (exact or loose) if not getattr(r, "passworded", False)]
-            for _ in range(len(exact or loose) - len(cands)):
+            pool = exact or loose or packs
+            cands = [r for r in pool if not getattr(r, "passworded", False)]
+            for _ in range(len(pool) - len(cands)):
                 reject("passworded")  # the indexer says so: never grabbed
             for rel in cands:
                 if grabs[0] >= MAX_GRABS:
                     capped = True
                     break
                 try:
-                    nzb_bytes = indexers.fetch_nzb(rel)
+                    if via == "pack" and getattr(indexers, "fetch_nzb_ids", None):
+                        # the pack is the same for every episode of the season: the client
+                        # keeps it, so the next row grabs nothing
+                        nzb_bytes = indexers.fetch_nzb_ids(rel)[1]
+                    else:
+                        nzb_bytes = indexers.fetch_nzb(rel)
                     grabs[0] += 1  # only a fetched NZB counts: a struck listing costs no grab
+                    if via == "pack":
+                        try:
+                            sub = episode_nzb(nzb_bytes, ident["season"], ident["episode"],
+                                              local_name=name, air_date=ident.get("air_date"),
+                                              absolute=ident.get("absolute"),
+                                              alt_numbers=ident.get("alt_numbers") or (),
+                                              span=ident.get("span") or 0)
+                        except ParseError:
+                            sub = None
+                        if sub is None:
+                            # no file of the episode in it: struck, so it is not grabbed again
+                            _strike(indexers, pack_scope(rel, name), why="pack_lacks_episode")
+                            nzb_bytes = None
+                            others = True
+                            continue
+                        nzb_bytes = sub
                     if (res := bad_nzb(nzb_bytes, rel)) is not None:  # the size check first
                         note_attempt("reset")
                         return res
-                    if unusable_nzb(nzb_bytes, rel):
+                    # a pack's checks are of the episode's files: struck for this episode only
+                    if unusable_nzb(nzb_bytes, scoped(rel)):
                         nzb_bytes = None
                         continue
                     own_link = rel.link
@@ -1212,7 +1457,8 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                     # again). The next night the struck ones cost no grab and the rest get theirs
                     note_attempt("reset")
                     return fail("nzb", "nzb_unsure", why="grab_cap", grabs=grabs[0], **pw_info)
-                if via == "loose" and not getattr(found, "partial", False):
+                if via in ("loose", "pack") and not getattr(found, "partial", False) \
+                        and not (via == "pack" and pack_partial):
                     # a complete search and no listing named like the release: without loose
                     # candidates this row is no_exact_nzb, searched again in a week. A guess
                     # not grabbed tonight (a spent grab budget, an indexer error, no NZB behind
@@ -1220,7 +1466,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                     # count as the row's own failing nights
                     note_attempt("reset")
                     return fail("nzb", "no_exact_nzb", why="loose candidates not grabbed",
-                                candidates=len(loose), **pw_info)
+                                candidates=len(loose) + len(packs), **pw_info)
                 if unsure and items and not others:
                     # every candidate failed as an item: the row's own trouble. A few nights
                     # of it and the release is called gone, so the row is not retried for ever
@@ -1246,10 +1492,10 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     except (ImportFailed, ImportTimeout, AltMountAuthError) as e:
         word = e.reason if isinstance(e, ImportFailed) else None
         tell = {"peek": peeked[0], **({"import_fail": word} if word else {})}
-        if via == "loose" and grabbed is not None and not isinstance(e, AltMountAuthError):
+        if via in ("loose", "pack") and grabbed is not None and not isinstance(e, AltMountAuthError):
             # a guess AltMount cannot import (a passworded or broken set, no media file in
             # it): struck, so it is not grabbed and imported again every night
-            _strike(indexers, grabbed, why="import_failed")
+            _strike(indexers, scoped(grabbed), why="import_failed")
             return refuted("import", "import_failed", error=type(e).__name__, via=via,
                            struck=True, **tell)
         if isinstance(e, ImportFailed) and grabbed is not None:
@@ -1275,7 +1521,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     fields["remote_path"] = remote_path
     # a listing shown not to be L is struck: the next qualify tries the next candidate. A
     # loose guess stays struck longer, its NZB would fail the same way
-    refuted_ttl = LOOSE_REFUTED_TTL_S if via == "loose" else None
+    refuted_ttl = LOOSE_REFUTED_TTL_S if via in ("loose", "pack") else None
 
     # 2a. a remote copy of another size is not L. One HEAD tells, before the search of 2b
     # and before step 3 spends the read budget, the night's byte cap and whole-file reads
@@ -1290,7 +1536,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             info = {"chunks": 0, "rereads": 0, "fixed": 0, "first_bad": None,
                     "zero_filled": False, **({"via": via} if via else {})}
             if grabbed is not None:
-                _strike(indexers, grabbed, refuted_ttl, "hash_mismatch")
+                _strike(indexers, scoped(grabbed), refuted_ttl, "hash_mismatch")
                 info["struck"] = True
             return refuted("hash", "hash_mismatch", kind="size", remote_size=remote_size,
                            local_size=lsize, **info)
@@ -1308,8 +1554,27 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         return fail("restore", "restore_check_failed", error=type(e).__name__)
     if found and all(getattr(r, "fallback", False) for r in found):
         # a stored NZB, and only the title fallback found anything: no restore path can be
-        # among it (Release.fallback), so the whole-file read would be spent for nothing
-        return fail("restore", "no_restore_path", count=0, why="found by a title search only")
+        # among it (Release.fallback), so the whole-file read would be spent for nothing,
+        # unless a season pack of the episode could be one (a show kept as packs has no
+        # listing of the episode itself)
+        pid = identity(row)
+        has_pack = False
+        if pid["season"] is not None and pid["episode"] is not None:
+            try:
+                pk = pack_searched()
+                has_pack = bool(_find_pack(pk, name, pid, local_size,
+                                           is_bad=pack_is_bad(indexers, name)))
+                if not has_pack and getattr(pk, "partial", False):
+                    # an indexer was not asked: that is not a "no restore path"
+                    return fail("restore", "restore_check_unsure", why="indexers failed")
+            except IndexersUnavailable:
+                return fail("restore", "restore_check_unsure", why="indexers unavailable")
+            except NewznabError:
+                return fail("restore", "restore_check_unsure", why="indexers failed")
+            except _ERRORS as e:
+                return fail("restore", "restore_check_failed", error=type(e).__name__)
+        if not has_pack:
+            return fail("restore", "no_restore_path", count=0, why="found by a title search only")
 
     # 3. the local file and the remote copy, both read in full now
     if not lib_path:
@@ -1361,7 +1626,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         # reading this one in full every night. With none left, the grab-failed nights run
         # out to no_exact_nzb; the strike lapses after BAD_TTL_S and the listing is tried again.
         if grabbed is not None:
-            _strike(indexers, grabbed, refuted_ttl, "hash_mismatch")
+            _strike(indexers, scoped(grabbed), refuted_ttl, "hash_mismatch")
             info["struck"] = True
         return refuted("hash", "hash_mismatch", kind=cmp["result"],
                        remote_size=cmp["remote_size"], local_size=cmp["local_size"],
@@ -1405,10 +1670,12 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     except _ERRORS as e:
         return fail("restore", "restore_check_failed", error=type(e).__name__)
     try:
-        sc = score_restore(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1,
-                           found=found, verify=verify)
+        sc = score_with_packs(row, indexers, nzb_segment_ids(nzb_bytes), stop_at=1, found=found,
+                              verify=verify, pack_search=pack_searched)
     except IndexersUnavailable:
         return fail("restore", "restore_check_unsure", why="indexers unavailable")
+    except NewznabError:  # an indexer could not be asked about the packs: not a "no"
+        return fail("restore", "restore_check_unsure", why="indexers failed")
     except _ERRORS as e:
         return fail("restore", "restore_check_failed", error=type(e).__name__)
     if sc["count"] or not sc["unsure"]:  # an unchecked 0 is not a score

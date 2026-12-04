@@ -11,6 +11,10 @@ Env fallbacks: FAKE_DAV_USER, FAKE_DAV_PASS.
 Zero ranges are re-read on every request, from either source:
   FAKE_DAV_ZEROS="path:start-end,path:start-end"   (end exclusive, path relative to root)
   the JSON file named by FAKE_DAV_ZERO_FILE: {"rel/path": [[start, end], ...]}
+The JSON file named by FAKE_DAV_CTL_FILE is re-read on every request and sets how the whole remote behaves:
+  {"rate_bps": N}   all GET bodies together are sent at N bytes a second (a provider's speed)
+  {"down": 503}     every request is answered with that status (a provider outage)
+  {"down": "reset"} every connection is closed with no answer
 """
 import argparse
 import base64
@@ -18,6 +22,7 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.parse
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,6 +47,33 @@ def zero_ranges(rel):
         except (OSError, ValueError):
             pass
     return out
+
+
+_NEXT = [0.0]  # when the shared send budget is next free (monotonic)
+
+
+def ctl():
+    cf = os.environ.get("FAKE_DAV_CTL_FILE")
+    if cf and os.path.exists(cf):
+        try:
+            with open(cf) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def throttle(n):
+    """Sleep so that all clients together get at most `rate_bps` bytes a second."""
+    rate = ctl().get("rate_bps")
+    if not rate:
+        return
+    with LOCK:
+        now = time.monotonic()
+        t = max(_NEXT[0], now) + n / float(rate)
+        _NEXT[0] = t
+    if t - now > 0:
+        time.sleep(t - now)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -103,11 +135,28 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self._serve()
 
+    def _down(self):
+        """True when the control file says the remote is down (the request is answered)."""
+        d = ctl().get("down")
+        if not d:
+            return False
+        if d == "reset":
+            self.close_connection = True
+            try:
+                self.connection.shutdown(2)
+            except OSError:
+                pass
+            return True
+        self._send(int(d))
+        return True
+
     def _serve(self):
         self._count()
         if self.path == "/__stats":
             with LOCK:
                 return self._send(200, json.dumps(STATS).encode(), "application/json")
+        if self._down():
+            return
         if not self._auth():
             return
         rel, full = self._resolve()
@@ -151,6 +200,7 @@ class Handler(BaseHTTPRequestHandler):
                         buf[lo - pos:hi - pos] = bytes(hi - lo)
                         with LOCK:
                             STATS["zeroed_responses"] += 1
+                throttle(len(buf))
                 try:
                     self.wfile.write(buf)
                 except (BrokenPipeError, ConnectionResetError):
@@ -161,6 +211,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PROPFIND(self):
         self._count()
+        if self._down():
+            return
         if not self._auth():
             return
         n = int(self.headers.get("Content-Length") or 0)

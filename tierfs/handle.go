@@ -31,13 +31,12 @@ var errHandleClosed = errors.New("handle closed")
 // streams: the current one and the previous one, kept briefly (see
 // demoteStream).
 type handle struct {
-	srv  *Server
-	m    *Manifest
-	ck   *chunkCheck
-	stub *os.File // current stub fd; swapped by freshStub, guarded by stubMu
-
+	srv      *Server
+	m        *Manifest
+	ck       *chunkCheck
+	stub     *os.File // swap only through switchStub; read through stubFile
 	stubMu   sync.RWMutex
-	oldStubs []*os.File // fds replaced by freshStub, closed on Release
+	oldStubs []*os.File // replaced stubs stay open until Release: a read may still hold one
 
 	mu         sync.Mutex // guards st, st2, lastErr
 	st         *stream
@@ -53,18 +52,16 @@ type handle struct {
 	remote     atomic.Int64
 	remoteSeen atomic.Bool
 
-	fill    *fillView
-	seekMu  sync.Mutex  // SEEK_DATA/SEEK_HOLE move the stub fd offset
-	allDone atomic.Bool // manifest removed: the stub is the whole file
-	warmed  atomic.Bool // pre-warm want sent
-	wantMu  sync.Mutex
-	hasWant bool
-	lastW   int64
+	fill       *fillView
+	seekMu     sync.Mutex   // SEEK_DATA/SEEK_HOLE move the stub fd offset
+	holeChecks atomic.Int64 // holeIn calls: each is a SEEK_DATA, which can block on ZFS
+	allDone    atomic.Bool  // manifest removed: the stub is the whole file
+	warmed     atomic.Bool  // pre-warm want sent
+	wantMu     sync.Mutex
+	hasWant    bool
+	lastW      int64
 
 	stalledAt atomic.Int64 // unix ns of the last time a wait for the promote gave up with no progress
-
-	okMu     sync.Mutex
-	okChunks map[*os.File]map[int64]struct{} // chunks already seen hole-free on that exact fd
 }
 
 // openStub opens the stub by path. The path is a name in an admin-controlled
@@ -91,49 +88,14 @@ func (h *handle) stubFile() *os.File {
 
 // headTailStub is the stub fd for a head or tail read: it follows a rebuilt
 // inode too, so a handle that only reads its ends (a scanner, a paused player)
-// does not keep serving the damaged ends the rebuild replaced.
+// does not keep serving the damaged ends the rebuild replaced. The rebuilt stub
+// has its head and tail written, so no hole check is needed for these ranges.
 func (h *handle) headTailStub() *os.File {
-	if f, err := h.freshStub(); err == nil {
-		return f
+	f := h.stubFile()
+	if h.stubAt(f) == stubReplaced {
+		h.switchStub(f) // false: another read switched first, or the path is no usable stub
 	}
 	return h.stubFile()
-}
-
-// freshStub returns the stub fd, first reopening the path if it is no longer
-// the inode the fd was opened on. The promote can rebuild a damaged stub
-// (rename of a new sparse file over the path); the chunks it then lists in the
-// fill file are in the new inode, and the old fd would serve its holes as
-// zeros. If the path cannot be examined the current fd is kept. A swap also
-// resets the view of the fill file: whatever it has seen listed was written
-// into the old inode (or is stale), and the new file's own fill file starts
-// again.
-func (h *handle) freshStub() (*os.File, error) {
-	cur := h.stubFile()
-	fi, err := cur.Stat()
-	if err != nil {
-		return cur, nil
-	}
-	pi, err := os.Lstat(h.m.StubPath)
-	if err != nil || os.SameFile(fi, pi) {
-		return cur, nil
-	}
-	h.stubMu.Lock()
-	defer h.stubMu.Unlock()
-	if h.closed.Load() {
-		return nil, errHandleClosed
-	}
-	if h.stub != cur { // another reader already swapped
-		return h.stub, nil
-	}
-	f, err := openStub(h.m)
-	if err != nil {
-		return nil, err
-	}
-	// Keep the old fd open: a concurrent reader may still be on it.
-	h.oldStubs = append(h.oldStubs, cur)
-	h.stub = f
-	h.fill.reset()
-	return f, nil
 }
 
 func (s *Server) openHandle(e *entry) (*handle, error) {

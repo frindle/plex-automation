@@ -320,25 +320,6 @@ func TestPlayerWaitsThroughRenameBeforeFillRemoval(t *testing.T) {
 	}
 }
 
-// Minor: a chunk is looked at for holes once per fd, not on every read.
-func TestExactHoleCheckIsRememberedPerChunk(t *testing.T) {
-	w := bgSetup(t)
-	h := w.open(t)
-	off := w.m.HeadLen + 2*w.m.ChunkSize
-	w.promoteChunk(t, off)
-	for i := 0; i < 3; i++ {
-		if _, errno := w.readAs(ctxPid(streamPid), h, off+int64(i)*4096, 4096); errno != 0 {
-			t.Fatal(errno)
-		}
-	}
-	h.okMu.Lock()
-	_, ok := h.okChunks[h.stubFile()][off]
-	h.okMu.Unlock()
-	if !ok {
-		t.Fatal("the chunk was not remembered as whole")
-	}
-}
-
 // Nit: bytes a player gets from the remote after the stub's name is gone are remote bytes.
 func TestStubGoneReadCountsAsRemote(t *testing.T) {
 	w := bgSetup(t)

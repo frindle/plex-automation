@@ -38,7 +38,11 @@ func (v *fillView) reset() {
 }
 
 // refresh reads whatever was appended since the last call.
+// The lock is held from the open on: a reset that comes between the open and
+// the read must not get the lines of a fill file opened before it.
 func (v *fillView) refresh(now time.Time) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	f, err := os.Open(v.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -53,8 +57,6 @@ func (v *fillView) refresh(now time.Time) {
 	if err != nil {
 		return
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
 	var ino uint64
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
 		ino = uint64(st.Ino)
@@ -83,6 +85,14 @@ func (v *fillView) refresh(now time.Time) {
 			}
 		}
 	}
+}
+
+// reset forgets every line read so far: they were listed for a stub the
+// handle no longer reads. The next refresh reads the fill file from its start.
+func (v *fillView) reset() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.pos, v.ino, v.partial, v.have, v.failed = 0, 0, nil, map[int64]struct{}{}, false
 }
 
 func (v *fillView) addLine(line string) bool {
