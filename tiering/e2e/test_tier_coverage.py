@@ -364,6 +364,9 @@ def takedown_until_new_file(stack, f, **env):
     """The upload is taken down (articles gone on every provider, the remote cannot serve it);
     the weekly check finds it and the arr is asked for a new copy; the arr then imports one over
     the dead link and the runner registers it. Returns the old row."""
+    # the lost verdict must hold twice, TIERING_LOST_CONFIRM_DELAY_S apart (an hour by default):
+    # the harness cannot wait an hour, so the second look is due at once
+    env.setdefault("TIERING_LOST_CONFIRM_DELAY_S", "0")
     offloaded(stack, f)
     stack.stop()
     row = stack.row(f)
