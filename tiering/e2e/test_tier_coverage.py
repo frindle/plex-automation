@@ -417,7 +417,7 @@ def test_takedown_follows_the_lost_and_redownload_path(stack):
     """The upload was taken down. The weekly check finds that, the arr is asked for a new copy,
     and until one arrives nothing is deleted: L, the stub and the manifest stay. When the new file
     lands, it is a normal file and the old row lets go of the path."""
-    f = stack.add("m", MOVIE, alt=False)  # no restore path: a lost row that has one is restored, not re-downloaded
+    f = stack.add("m", MOVIE)
     takedown_until_new_file(stack, f)
 
 
@@ -429,7 +429,7 @@ def test_takedown_follows_the_lost_and_redownload_path(stack):
         "note alone keeps the stub. OFFLOAD_DESIGN.md lists 'the stub and manifest of a lost row "
         "stay' as a known limit; tierfs keeps listing the id")
 def test_takedown_cleans_the_old_stub_after_the_new_file(stack):
-    f = stack.add("m", MOVIE, alt=False)
+    f = stack.add("m", MOVIE)
     row = takedown_until_new_file(stack, f, TIERING_ORPHAN_GRACE_DAYS="0.00005")
     try:
         S.wait_until(lambda: not os.path.exists(row["stub_path"]), 60,
