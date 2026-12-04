@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -63,17 +65,17 @@ func TestWaitHoleInDetection(t *testing.T) {
 	w := wSetup(t)
 	h := w.open(t)
 	mid := w.m.HeadLen + 3*w.m.ChunkSize
-	if !h.holeIn(mid, 4096) {
+	if !h.holeIn(h.stubFile(), mid, 4096) {
 		t.Fatal("an unfilled middle is a hole")
 	}
-	if h.holeIn(0, 4096) {
+	if h.holeIn(h.stubFile(), 0, 4096) {
 		t.Fatal("the head is data")
 	}
 	w.promoteChunk(t, mid)
-	if h.holeIn(mid, 4096) || h.holeIn(mid, w.m.ChunkSize) {
+	if h.holeIn(h.stubFile(), mid, 4096) || h.holeIn(h.stubFile(), mid, w.m.ChunkSize) {
 		t.Fatal("a written chunk is data")
 	}
-	if !h.holeIn(mid, w.m.ChunkSize+1) {
+	if !h.holeIn(h.stubFile(), mid, w.m.ChunkSize+1) {
 		t.Fatal("a range reaching into the next, unwritten chunk has a hole")
 	}
 }
@@ -122,5 +124,208 @@ func TestFillViewReplacedFileStartsAgain(t *testing.T) {
 	v.refresh(time.Now())
 	if v.has(100) || v.has(200) || v.isFailed() || !v.has(5000) || !v.has(9000) {
 		t.Fatalf("view kept the old file: have=%v failed=%v", v.have, v.isFailed())
+	}
+}
+
+// replaceStub does what the promote's stub rebuild does: a new inode at the stub path with the
+// head and tail written and the middle a hole.
+func replaceStub(t *testing.T, w *wEnv) {
+	t.Helper()
+	tmp := w.m.StubPath + ".new"
+	nf, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nf.Truncate(w.m.Size)
+	nf.WriteAt(w.data[:w.m.HeadLen], 0)
+	nf.WriteAt(w.data[w.m.Size-w.m.TailLen:], w.m.Size-w.m.TailLen)
+	nf.Close()
+	if err := os.Rename(tmp, w.m.StubPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The promote rebuilds the stub (a new inode) after a player opened it, then fills the middle of
+// the new file. The open handle must follow the path, not hand the player the old file's holes.
+func TestWaitReplacedStubIsFollowedNotZeros(t *testing.T) {
+	w := wSetup(t)
+	h := w.open(t)
+	off := w.m.HeadLen + 5*w.m.ChunkSize
+	replaceStub(t, w)
+	w.promoteChunk(t, off) // fills the NEW inode and lists the chunk
+	b, errno := w.readAs(ctxPid(playerPid), h, off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("read after the stub was replaced: errno=%v ok=%v", errno, bytes.Equal(b, w.data[off:off+4096]))
+	}
+}
+
+// Another read of the same handle (kernel readahead) switches it to the new stub between this
+// read finding the stub replaced and reopening it: this read must still get the data, from
+// the file the handle holds now, not EIO because the switch was not its own.
+func TestWaitReplacedStubSwitchedByAnotherReadStillReads(t *testing.T) {
+	w := wSetup(t)
+	h := w.open(t)
+	off := w.m.HeadLen + 5*w.m.ChunkSize
+	replaceStub(t, w)
+	w.promoteChunk(t, off)
+	testHookStubReplaced = func(h *handle) {
+		if !h.switchStub(h.stubFile()) {
+			t.Error("the other read did not switch")
+		}
+	}
+	t.Cleanup(func() { testHookStubReplaced = nil })
+	b, errno := w.readAs(ctxPid(playerPid), h, off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("read after another read switched the stub: errno=%v", errno)
+	}
+}
+
+// Concurrent player reads (kernel readahead) of a listed chunk after a stub replacement: one
+// of them switches the handle to the new file, and the others must read that file, not fail
+// with EIO because the switch was not theirs.
+func TestWaitReplacedStubConcurrentReadsAllGetTheData(t *testing.T) {
+	w := wSetup(t)
+	const readers, rounds = 16, 25
+	off := w.m.HeadLen + 5*w.m.ChunkSize
+	var fails atomic.Int64
+	for r := 0; r < rounds; r++ {
+		h := w.open(t)
+		replaceStub(t, w)
+		w.promoteChunk(t, off)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < readers; i++ {
+			wg.Add(1)
+			go func(o int64) {
+				defer wg.Done()
+				<-start
+				b, errno := w.readAs(ctxPid(playerPid), h, o, 4096)
+				if errno != 0 || !bytes.Equal(b, w.data[o:o+4096]) {
+					fails.Add(1)
+				}
+			}(off + int64(i)*4096)
+		}
+		close(start)
+		wg.Wait()
+	}
+	if n := fails.Load(); n != 0 {
+		t.Fatalf("%d of %d concurrent reads after a stub replacement failed", n, readers*rounds)
+	}
+}
+
+// While the stub is the file the handle opened, a read of a listed chunk does no SEEK_DATA: on
+// ZFS that can wait for a txg sync on the stub the fill keeps dirty.
+func TestWaitListedChunkOfTheSameStubDoesNoHoleCheck(t *testing.T) {
+	w := wSetup(t)
+	h := w.open(t)
+	off := w.m.HeadLen + 5*w.m.ChunkSize
+	w.promoteChunk(t, off)
+	b, errno := w.readAs(ctxPid(playerPid), h, off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("read: errno=%v", errno)
+	}
+	if n := h.holeChecks.Load(); n != 0 {
+		t.Fatalf("%d hole checks on a read of a listed chunk of the same stub", n)
+	}
+}
+
+// rebuildStub does what a stub rebuild does (the promote's repair of a damaged head or tail, or
+// the restub command): the old stub's fill file goes, then a new sparse stub is renamed in.
+func rebuildStub(t *testing.T, w *wEnv) {
+	t.Helper()
+	if err := os.Remove(w.fillFile()); err != nil {
+		t.Fatal(err)
+	}
+	replaceStub(t, w)
+}
+
+func isZeros(b []byte) bool { return len(b) > 0 && bytes.Equal(b, make([]byte, len(b))) }
+
+// The handle saw a chunk listed for the stub it holds, then the stub was rebuilt under it. The
+// old file still holds that chunk; the new one has a hole there. Every read of it must get the
+// bytes: never EIO, never the new file's zeros.
+func TestWaitRebuiltStubUnderAListedChunkStillServesIt(t *testing.T) {
+	w := wSetup(t)
+	h := w.open(t)
+	off := w.m.HeadLen + 5*w.m.ChunkSize
+	w.promoteChunk(t, off)
+	if b, errno := w.readAs(ctxPid(playerPid), h, off, 4096); errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("read before the rebuild: errno=%v", errno)
+	}
+	rebuildStub(t, w)
+	for i := int64(0); i < 4; i++ {
+		o := off + i*4096
+		b, errno := w.readAs(ctxPid(playerPid), h, o, 4096)
+		if errno != 0 || !bytes.Equal(b, w.data[o:o+4096]) {
+			t.Fatalf("read %d after the rebuild: errno=%v zeros=%v", i, errno, isZeros(b))
+		}
+	}
+}
+
+// After the rebuild the promote fills another chunk of the new stub, and the handle follows the
+// path to it. The chunk listed before is a hole in the new file: once the handle has switched,
+// its old listing is gone, so a read of that chunk waits for the new fill file to list it.
+func TestWaitSwitchedHandleWaitsForTheNewListing(t *testing.T) {
+	w := wSetup(t)
+	h := w.open(t)
+	x, y := w.m.HeadLen+5*w.m.ChunkSize, w.m.HeadLen+9*w.m.ChunkSize
+	w.promoteChunk(t, x)
+	if _, errno := w.readAs(ctxPid(playerPid), h, x, 4096); errno != 0 {
+		t.Fatalf("read before the rebuild: errno=%v", errno)
+	}
+	rebuildStub(t, w)
+	w.promoteChunk(t, y) // the new stub and a new fill file
+	if b, errno := w.readAs(ctxPid(playerPid), h, y, 4096); errno != 0 || !bytes.Equal(b, w.data[y:y+4096]) {
+		t.Fatalf("read of the new stub's chunk: errno=%v zeros=%v", errno, isZeros(b))
+	}
+	type res struct {
+		b []byte
+		e syscall.Errno
+	}
+	done := make(chan res, 1)
+	go func() { b, e := w.readAs(ctxPid(playerPid), h, x, 4096); done <- res{b, e} }()
+	select {
+	case r := <-done:
+		t.Fatalf("read of a hole in the new stub returned errno=%v zeros=%v", r.e, isZeros(r.b))
+	case <-time.After(400 * time.Millisecond):
+	}
+	w.promoteChunk(t, x)
+	if r := <-done; r.e != 0 || !bytes.Equal(r.b, w.data[x:x+4096]) {
+		t.Fatalf("after the new fill listed it: errno=%v zeros=%v", r.e, isZeros(r.b))
+	}
+}
+
+// The fill file view tells a new fill file by its inode or a shorter size; a rebuild whose new
+// fill file reuses the old inode number at the same length looks unchanged. A read waiting on
+// the old stub must still notice the stub was replaced, follow it and read the new listing.
+func TestWaitReplacedStubIsFollowedWhenTheFillFileLooksUnchanged(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.WaitTimeout = 3 * time.Second
+	h := w.open(t)
+	x, y := w.m.HeadLen+5*w.m.ChunkSize, w.m.HeadLen+9*w.m.ChunkSize
+	if len(fmt.Sprint(x)) != len(fmt.Sprint(y)) {
+		t.Fatal("the two offsets must list as lines of one length")
+	}
+	w.promoteChunk(t, x)
+	if _, errno := w.readAs(ctxPid(playerPid), h, x, 4096); errno != 0 {
+		t.Fatalf("read before the rebuild: errno=%v", errno)
+	}
+	replaceStub(t, w)
+	sf, err := os.OpenFile(w.m.StubPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf.WriteAt(w.data[y:y+w.m.ChunkSize], y)
+	sf.Sync()
+	sf.Close()
+	ff, err := os.OpenFile(w.fillFile(), os.O_WRONLY|os.O_TRUNC, 0) // same inode, same length
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintln(ff, y)
+	ff.Close()
+	b, errno := w.readAs(ctxPid(playerPid), h, y, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[y:y+4096]) {
+		t.Fatalf("read of the new stub's chunk: errno=%v zeros=%v", errno, isZeros(b))
 	}
 }
