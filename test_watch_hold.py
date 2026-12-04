@@ -410,6 +410,17 @@ def test_sessions_unreadable_does_nothing(film):
     assert c == {'sessions_unreadable': 1} and io.labels == []
 
 
+def test_a_failed_torrent_hold_names_its_side_for_the_hourly_warning(film):
+    io, doc = movie_world(film), {}
+
+    def refuse(h, label):
+        raise RuntimeError('label call to deluge.invalid refused')
+    io.set_label = refuse
+    c = wh.tick(io, doc, wh.Cfg('on'), NOW, set())
+    assert c['hold_failed'] == 1 and doc['held'] == {}
+    assert c.why == 'torrent label: RuntimeError', 'the side and the error type only: the text may carry a host'
+
+
 def test_mode_off_releases_everything(film):
     io = movie_world(film)
     io.t[H1]['label'] = wh.HOLD_LABEL
