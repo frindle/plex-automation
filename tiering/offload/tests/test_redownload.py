@@ -417,7 +417,8 @@ def test_locate_picks_the_movie_by_its_own_imdb_id_not_the_whole_library():
         hit = arrs.locate({"kind": "movie", "imdb_id": "TT3"})
     finally:
         a.close()
-    assert out == {"paths": [], "has_file": False, "queued": False}
+    assert {k: out[k] for k in ("paths", "has_file", "queued", "no_file")} == {
+        "paths": [], "has_file": False, "queued": False, "no_file": True}
     assert hit["paths"] == ["/share/C/c.mkv"] and hit["has_file"] is True and hit["queued"] is True
 
 

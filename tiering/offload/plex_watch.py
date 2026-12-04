@@ -87,9 +87,38 @@ def _durations(row):
     return out
 
 
+def _library_media(row):
+    """The Media of the library files themselves: the ones whose part is not an optimized
+    version Plex made (kept under its "Plex Versions" folder). An item lists them in any
+    order, so the first Media can be the 720p copy of a 4K file."""
+    media = row.get("Media") or []
+    own = [m for m in media if not any("/plex versions/" in str(p.get("file") or "").lower()
+                                       .replace("\\", "/") for p in (m.get("Part") or []))]
+    return own or media
+
+
+_RES_RANK = {"sd": 1, "480": 2, "576": 2, "720": 3, "1080": 4, "2k": 5, "1440": 5,
+             "4k": 6, "2160": 6, "8k": 7}
+
+
+def _rank(res) -> int:
+    return _RES_RANK.get(str(res or "").strip().lower(), 0)
+
+
 def _norm(row, section=None):
-    res = next((m.get("videoResolution") for m in (row.get("Media") or [])
-                if m.get("videoResolution")), None)
+    media = _library_media(row)
+    # the item stands for its files: the best resolution and the highest bitrate of them (the
+    # hot set holds an item whole when ANY of its files is a 4K one or too big to stream)
+    res = None
+    for m in media:
+        if m.get("videoResolution") and (res is None or _rank(m["videoResolution"]) > _rank(res)):
+            res = m["videoResolution"]
+    rates = []
+    for m in media:
+        try:
+            rates.append((float(m["bitrate"]), m["bitrate"]))
+        except (KeyError, TypeError, ValueError):
+            pass
     return {
         "ratingKey": _s(row.get("ratingKey")),
         "type": row.get("type"),
@@ -99,8 +128,7 @@ def _norm(row, section=None):
         "addedAt": row.get("addedAt"),
         "section": section or row.get("librarySectionTitle"),
         "videoResolution": res,
-        "bitrate": next((m.get("bitrate") for m in (row.get("Media") or [])
-                         if m.get("bitrate")), None),
+        "bitrate": max(rates, key=lambda t: t[0])[1] if rates else None,
         "files": _parts(row),
         "durations": _durations(row),
     }
@@ -288,6 +316,63 @@ def scan_path(folder):
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise PlexError(f"scan failed: {type(e).__name__}") from None
     return sec.get("title")
+
+
+def _call(path, params):
+    """A GET whose answer has no body worth parsing (scrobble, progress)."""
+    base = os.environ.get("PLEX_URL", "").rstrip("/")
+    token = os.environ.get("PLEX_TOKEN", "")
+    if not base or not token:
+        raise PlexError("PLEX_URL and PLEX_TOKEN must be set")
+    req = urllib.request.Request(f"{base}{path}?{urlencode(params)}",
+                                 headers={"Accept": "application/json", "X-Plex-Token": token})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            r.read(1024)
+    except urllib.error.HTTPError as e:
+        raise PlexError(f"GET {path} failed: HTTP {e.code}") from None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise PlexError(f"GET {path} failed: {type(e).__name__}") from None
+
+
+class WatchState:
+    """The watched flag and resume point of a library item, carried over when a file swap gives
+    the item another ratingKey (`substitute.settle_plex`). Same name, same item: nothing to do.
+    Every call is made with the server's token, so what is carried over is the server owner's
+    watched flag and resume point; another user's state does not move with it."""
+
+    @staticmethod
+    def snapshot(rk):
+        md = (_get(f"/library/metadata/{quote(str(rk), safe='')}").get("Metadata") or [None])[0]
+        if not md:
+            return None
+        return {"viewCount": int(md.get("viewCount") or 0), "viewOffset": int(md.get("viewOffset") or 0)}
+
+    @staticmethod
+    def rating_key_of(path):
+        for it in library_items():
+            if path in (it.get("files") or []):
+                return it["ratingKey"]
+        return None
+
+    @staticmethod
+    def rating_keys(paths):
+        """{path: ratingKey} for the given file paths, from ONE listing of the library."""
+        want, out = set(paths), {}
+        for it in library_items():
+            for f in it.get("files") or []:
+                if f in want:
+                    out[f] = it["ratingKey"]
+        return out
+
+    @staticmethod
+    def apply(rk, state):
+        ident = "com.plexapp.plugins.library"
+        if state.get("viewCount"):
+            _call("/:/scrobble", {"key": rk, "identifier": ident})
+        if state.get("viewOffset"):
+            _call("/:/progress", {"key": rk, "identifier": ident,
+                                  "time": int(state["viewOffset"]), "state": "stopped"})
 
 
 def read_tierfs_events(path, since_ts, id_to_rk):

@@ -46,6 +46,13 @@ with a bindfs stand-in.
 4. Assert every `L` in the season is a regular file with the original sha256
    and mtime, the rows are `state=whole`, and no stub or manifest remains.
 
+### 3b. Downloads and a stream together
+
+Two downloads of one offloaded file (a Plex sync or Download, and a media-share copy) and a
+play of a second file run at once (`test_two_downloads_and_a_stream_at_once`). Assert every
+reader gets its file's sha256, both rows end `state=whole`, and nothing is left over. Unit
+level: `tierfs/downloads_test.go`.
+
 ## 4. Dead data
 
 1. Offload a movie. Set a fake WebDAV zero range, for example one 4 MiB chunk
