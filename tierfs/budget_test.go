@@ -12,7 +12,8 @@ import (
 )
 
 func TestByteBudgetDayAndPersistence(t *testing.T) {
-	now := time.Date(2026, 12, 3, 23, 0, 0, 0, time.UTC)
+	// Late in today (UTC): the persisted file is read with the real clock, so the day must be today.
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(23 * time.Hour)
 	path := filepath.Join(t.TempDir(), "bg_budget.json")
 	b := newPersistentBudget(100, path)
 	b.now = func() time.Time { return now }
@@ -26,7 +27,7 @@ func TestByteBudgetDayAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	var st map[string]any
-	if err := json.Unmarshal(raw, &st); err != nil || st["day"] != "2026-12-03" || st["spent_bytes"] != float64(60) || st["limit_bytes"] != float64(100) {
+	if err := json.Unmarshal(raw, &st); err != nil || st["day"] != now.Format("2006-01-02") || st["spent_bytes"] != float64(60) || st["limit_bytes"] != float64(100) {
 		t.Fatalf("state file = %s (%v)", raw, err)
 	}
 	// A restart (same file, same day) keeps the spent bytes: a crash loop is not a fresh budget.

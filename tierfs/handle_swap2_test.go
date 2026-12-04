@@ -31,9 +31,10 @@ func (w *wEnv) rebuildStub(t *testing.T) {
 }
 
 // A player read a chunk that an earlier promote run listed. The promote is then
-// resumed and rebuilds the stub: the chunk is a hole in the new inode. The
-// handle's cached fill lines are from the old file; the read must wait for the
-// new promote, never return the hole's zeros.
+// resumed and rebuilds the stub: the chunk is a hole in the new inode. The handle
+// still holds the old inode, which has the chunk whole, so the read gets the file's
+// bytes at once (main's switchStub design), never the hole's zeros and never EIO.
+// Once the new promote lists the chunk, the same handle reads the new inode.
 func TestPlayerNeverGetsZerosFromRebuiltStubWithStaleFill(t *testing.T) {
 	w := wSetup(t)
 	w.s.cfg.WaitTimeout = 300 * time.Millisecond
@@ -44,22 +45,17 @@ func TestPlayerNeverGetsZerosFromRebuiltStubWithStaleFill(t *testing.T) {
 		t.Fatalf("first read: %v", errno)
 	}
 	w.rebuildStub(t) // no new fill line yet
-	b, errno := w.readAs(ctxPid(playerPid), h, mid, 4096)
-	if errno == 0 {
-		t.Fatalf("a hole was served as data (zeros=%v)", bytes.Equal(b, make([]byte, 4096)))
+	if b, errno := w.readAs(ctxPid(playerPid), h, mid, 4096); errno != 0 || !bytes.Equal(b, w.data[mid:mid+4096]) {
+		t.Fatalf("after the rebuild: errno %v, zeros=%v", errno, bytes.Equal(b, make([]byte, 4096)))
 	}
-	if errno != syscall.EIO {
-		t.Fatalf("errno %v", errno)
-	}
-	// Once the new promote lists the chunk, the same handle reads the new inode.
 	w.promoteChunk(t, mid)
 	if b, errno := w.readAs(ctxPid(playerPid), h, mid, 4096); errno != 0 || !bytes.Equal(b, w.data[mid:mid+4096]) {
 		t.Fatalf("after the new fill: errno %v", errno)
 	}
 }
 
-// The same with the fill file present from the start of the rebuild and a
-// reader that is already waiting: the wait carries over the swap.
+// A reader that comes in across the rebuild gets the right bytes too, before and
+// after the new promote lists the chunk.
 func TestPlayerWaitingAcrossRebuildGetsNewBytes(t *testing.T) {
 	w := wSetup(t)
 	h := w.open(t)
@@ -67,21 +63,12 @@ func TestPlayerWaitingAcrossRebuildGetsNewBytes(t *testing.T) {
 	w.promoteChunk(t, mid)
 	w.readAs(ctxPid(playerPid), h, mid, 4096)
 	w.rebuildStub(t)
-	type res struct {
-		b []byte
-		e syscall.Errno
-	}
-	done := make(chan res, 1)
-	go func() { b, e := w.readAs(ctxPid(playerPid), h, mid, 4096); done <- res{b, e} }()
-	select {
-	case r := <-done:
-		t.Fatalf("returned %v with the chunk a hole", r.e)
-	case <-time.After(300 * time.Millisecond):
-	}
-	w.promoteChunk(t, mid)
-	r := <-done
-	if r.e != 0 || !bytes.Equal(r.b, w.data[mid:mid+4096]) {
-		t.Fatalf("errno %v", r.e)
+	for i := 0; i < 2; i++ {
+		b, errno := w.readAs(ctxPid(playerPid), h, mid, 4096)
+		if errno != 0 || !bytes.Equal(b, w.data[mid:mid+4096]) {
+			t.Fatalf("read %d: errno %v, equal=%v", i, errno, bytes.Equal(b, w.data[mid:mid+4096]))
+		}
+		w.promoteChunk(t, mid)
 	}
 }
 

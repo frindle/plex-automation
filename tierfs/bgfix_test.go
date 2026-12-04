@@ -281,9 +281,10 @@ func TestPlayerWaitKeepsWaitingWhileThePromoteMoves(t *testing.T) {
 	}
 }
 
-// Minor: between the rebuilt stub's rename and the old fill file's removal the fill file lists
-// chunks the new inode lacks. The player waits; it does not get EIO.
-func TestPlayerWaitsThroughRenameBeforeFillRemoval(t *testing.T) {
+// Between the rebuilt stub's rename and the old fill file's removal the fill file lists chunks the
+// new inode lacks. The handle still holds the old inode, which has the listed chunk whole (the
+// promote writes only checked chunks): the read gets the file's bytes, never zeros and never EIO.
+func TestPlayerReadBetweenRenameAndFillRemovalGetsTheBytes(t *testing.T) {
 	w := bgSetup(t)
 	h := w.open(t)
 	off := w.m.HeadLen + 4*w.m.ChunkSize
@@ -301,22 +302,9 @@ func TestPlayerWaitsThroughRenameBeforeFillRemoval(t *testing.T) {
 	if err := os.Rename(tmp, w.m.StubPath); err != nil {
 		t.Fatal(err)
 	}
-	type res struct {
-		b []byte
-		e syscall.Errno
-	}
-	done := make(chan res, 1)
-	go func() { b, e := w.readAs(ctxPid(streamPid), h, off, 4096); done <- res{b, e} }()
-	select {
-	case r := <-done:
-		t.Fatalf("returned at once with errno %v while the new stub has a hole", r.e)
-	case <-time.After(400 * time.Millisecond):
-	}
-	os.Remove(filepath.Join(w.mdir, w.m.ID+".fill"))
-	w.promoteChunk(t, off)
-	r := <-done
-	if r.e != 0 || !bytes.Equal(r.b, w.data[off:off+4096]) {
-		t.Fatalf("errno %v, equal=%v", r.e, bytes.Equal(r.b, w.data[off:off+4096]))
+	b, errno := w.readAs(ctxPid(streamPid), h, off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("errno %v, equal=%v", errno, bytes.Equal(b, w.data[off:off+4096]))
 	}
 }
 
