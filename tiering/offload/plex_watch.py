@@ -193,45 +193,85 @@ def _reset_cache():
     _tok_cache.clear()
 
 
+OWNER_ACCOUNT = "1"  # the owner's account id on the server (0 is the system account)
+
+
+def _tv_xml(path):
+    """GET a plex.tv path with the owner token, which never follows a redirect."""
+    tv = os.environ.get("PLEX_TV_URL", "https://plex.tv").rstrip("/")
+    req = urllib.request.Request(f"{tv}{path}",
+                                 headers={"X-Plex-Token": os.environ.get("PLEX_TOKEN", "")})
+    with _NOREDIR.open(req, timeout=TIMEOUT) as r:
+        return ET.fromstring(r.read(4 * 1024 * 1024))
+
+
+def _discover_access():
+    """What plex.tv says about who can play on this server now. Returns (tokens, ok, access):
+    the access tokens of the users the server is shared with (ok=False when that list could
+    not be read), and {account id: plex.tv gave a token} for every account other than the
+    owner's that can play here: the shared users and the members of the owner's Plex Home
+    (its admin is the owner). `access` is None when either list could not be read. Failures
+    are logged by type only."""
+    try:
+        mid = _get("/").get("machineIdentifier")
+        if not mid:
+            return [], False, None
+        root = _tv_xml(f"/api/servers/{quote(str(mid), safe='')}/shared_servers")
+    except (urllib.error.URLError, OSError, ValueError, ET.ParseError, PlexError) as e:
+        log.warning("plex user discovery failed: %s", type(e).__name__)
+        return [], False, None
+    toks, access = [], {}
+    for el in root.iter("SharedServer"):
+        t, uid = el.get("accessToken"), _s(el.get("userID"))
+        if t:
+            toks.append(t)
+        if uid is not None:
+            access[uid] = access.get(uid, False) or bool(t)
+    try:
+        home = _tv_xml("/api/home/users")
+    except (urllib.error.URLError, OSError, ValueError, ET.ParseError) as e:
+        log.warning("plex home users read failed: %s", type(e).__name__)
+        return toks, True, None
+    for u in home.iter("User"):
+        uid = _s(u.get("id"))
+        if uid is not None and u.get("admin") not in ("1", "true"):
+            access.setdefault(uid, False)
+    return toks, True, access
+
+
 def _discover():
     """Access tokens plex.tv lists for the users this server is shared with. Returns
     (tokens, ok). A failure is logged by type only and reads as ok=False."""
-    owner = os.environ.get("PLEX_TOKEN", "")
-    try:
-        mid = _get("/").get("machineIdentifier")
-        tv = os.environ.get("PLEX_TV_URL", "https://plex.tv").rstrip("/")
-        if not mid:
-            return [], False
-        req = urllib.request.Request(
-            f"{tv}/api/servers/{quote(str(mid), safe='')}/shared_servers",
-            headers={"X-Plex-Token": owner})
-        with _NOREDIR.open(req, timeout=TIMEOUT) as r:  # the owner token never follows a redirect
-            root = ET.fromstring(r.read(4 * 1024 * 1024))
-        return [el.get("accessToken") for el in root.iter("SharedServer")
-                if el.get("accessToken")], True
-    except (urllib.error.URLError, OSError, ValueError, ET.ParseError, PlexError) as e:
-        log.warning("plex user discovery failed: %s", type(e).__name__)
-        return [], False
+    toks, ok, _ = _discover_access()
+    return toks, ok
 
 
 def _user_tokens():
     """Tokens of the accounts other than the owner's: PLEX_USER_TOKENS (comma list), plus
     the access tokens plex.tv lists for the users this server is shared with (cached for an
     hour). On Deck and in-progress are per account and the server only answers for the token
-    it is given, so every account needs a token. Raises PlexError when the server has more
-    accounts than tokens (PLEX_IGNORE_ACCOUNTS lists ids to leave out): a partial answer must
-    not read as 'idle'."""
+    it is given, so every account that can play here needs a token.
+
+    The server's account list also keeps every account that ever used it (removed shares, old
+    guests). Which accounts can play here now comes from plex.tv: the shared users and the
+    members of the owner's Plex Home; the rest are left out. Raises PlexError, so a partial
+    answer never reads as 'idle', when an account that can play here has no token
+    (PLEX_USER_TOKENS supplies tokens plex.tv does not give, PLEX_IGNORE_ACCOUNTS lists ids to
+    leave out), or, when plex.tv cannot be read or discovery is off, when the server has more
+    accounts than tokens."""
     owner = os.environ.get("PLEX_TOKEN", "")
     env = [t.strip() for t in os.environ.get("PLEX_USER_TOKENS", "").split(",") if t.strip()]
-    toks = list(env)
+    toks, found, access = list(env), [], None
     if os.environ.get("PLEX_DISCOVER_USERS", "1") != "0":
         key = (os.environ.get("PLEX_URL", ""), owner)
         hit = _tok_cache.get(key)
         now = _clock()
         if hit is None or hit[0] < now:
-            found, ok = _discover()
-            hit = _tok_cache[key] = (now + (TOKEN_TTL if ok else TOKEN_RETRY), found)
-        toks += hit[1]
+            got, ok, acc = _discover_access()
+            good = ok and acc is not None
+            hit = _tok_cache[key] = (now + (TOKEN_TTL if good else TOKEN_RETRY), got, acc)
+        found, access = hit[1], hit[2]
+        toks += found
     seen, out = {owner}, []
     for t in toks:
         if t not in seen:
@@ -239,9 +279,17 @@ def _user_tokens():
             out.append(t)
     ignore = {i.strip() for i in os.environ.get("PLEX_IGNORE_ACCOUNTS", "").split(",") if i.strip()}
     need = [a for a in accounts() if a not in ignore]
-    if len(need) > 1 + len(out):
-        raise PlexError(f"the server has {len(need)} accounts but only {1 + len(out)} tokens "
-                        "(set PLEX_USER_TOKENS, or PLEX_IGNORE_ACCOUNTS for accounts to skip)")
+    if access is None:
+        if len(need) > 1 + len(out):
+            raise PlexError(f"the server has {len(need)} accounts but only {1 + len(out)} tokens "
+                            "(set PLEX_USER_TOKENS, or PLEX_IGNORE_ACCOUNTS for accounts to skip)")
+        return out
+    lacking = [a for a in need if a != OWNER_ACCOUNT and a in access and not access[a]]
+    spare = len([t for t in out if t not in set(found)])  # PLEX_USER_TOKENS beyond plex.tv's
+    if len(lacking) > spare:
+        raise PlexError(f"{len(lacking)} accounts that can play on this server have no token "
+                        f"and {spare} extra tokens are set (set PLEX_USER_TOKENS, or "
+                        "PLEX_IGNORE_ACCOUNTS for accounts to skip)")
     return out
 
 
