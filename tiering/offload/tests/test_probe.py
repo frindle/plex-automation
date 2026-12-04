@@ -40,6 +40,30 @@ def test_a_scope_uhd_file_in_ffmpegs_words():
     assert f["subs"] == ["eng", "eng"]
 
 
+FORCED = """Input #0, matroska,webm, from 'pipe:0':
+  Duration: 01:40:00.00, start: 0.000000, bitrate: N/A
+  Stream #0:0: Video: h264 (High), yuv420p, 1920x1080 [SAR 1:1 DAR 16:9], 23.98 fps
+  Stream #0:1(eng): Audio: ac3, 48000 Hz, 5.1(side), fltp
+  Stream #0:2(eng): Subtitle: subrip (srt) (default) (forced)
+  Stream #0:3(eng): Subtitle: subrip (srt)
+    Metadata:
+      title           : English Full
+  Stream #0:4(fre): Subtitle: subrip (srt)
+    Metadata:
+      title           : Francais FORCED
+  Stream #0:5(spa): Subtitle: subrip (srt)
+    Metadata:
+      title           : Spanish
+"""
+
+
+def test_forced_subtitle_tracks_by_flag_and_by_title_and_subs_is_unchanged():
+    f = probe.parse(FORCED)
+    assert f["subs"] == ["eng", "eng", "fra", "spa"]
+    assert f["subs_forced"] == ["eng", "fra"]
+    assert probe.parse(SCOPE_UHD)["subs_forced"] == []
+
+
 def test_stream_ids_and_untagged_tracks():
     f = probe.parse(TS_IDS)
     assert f["res"] == 1080
