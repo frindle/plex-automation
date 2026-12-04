@@ -79,10 +79,28 @@ class Sab:
     def resume(self, h):
         self._call('queue', name='resume', value=self.original_id(h))
 
+    def set_priority(self, h, prio):
+        """Set a queued job's priority (-1 Low, 0 Normal). SABnzbd 4.5.3 (nzbqueue.__set_priority): when the new
+        priority differs from the job's, a Paused job is set Queued, so this RESUMES a paused job. Callers that
+        must keep a job paused read its status first and leave a Paused job's priority alone. An unchanged
+        priority changes nothing."""
+        self._call('queue', name='priority', value=self.original_id(h), value2=prio)
+
+    def pause(self, h):
+        """Pause one queued job (its priority and category stay)."""
+        self._call('queue', name='pause', value=self.original_id(h))
+
+    def delete(self, h):
+        """Delete one job from the queue together with its partial files. A queue delete makes no history entry,
+        so no *arr sees a failed download (nothing is blocklisted or searched again)."""
+        self._call('queue', name='delete', value=self.original_id(h), del_files=1)
+
     def change_cat(self, h, cat):
-        """Move a queued job to another category (SABnzbd refuses once it is in the history). The hold category
-        must exist: SABnzbd accepts change_cat to an unknown one but treats the job as the default category, so
-        it would leave the arr's folder and be dropped as relabelled. Refused here instead, before any change."""
+        """Move a queued job to another category (SABnzbd refuses once it is in the history). SABnzbd also applies
+        the new category's priority, which, when it differs, resumes a paused job (see set_priority). The hold
+        category must exist: SABnzbd accepts change_cat to an unknown one but treats the job as the default
+        category, so it would leave the arr's folder and be dropped as relabelled. Refused here instead, before any
+        change."""
         if cat == HOLD_LABEL and cat not in self.categories():
             raise SabError('hold category missing in SABnzbd: add it (see docker-compose.usenet-webhook.yml)')
         self._call('change_cat', value=self.original_id(h), value2=cat)

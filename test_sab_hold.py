@@ -377,7 +377,9 @@ def test_change_cat_resume_and_delete_send_the_id_as_sabnzbd_spelled_it():
     assert p1['mode'] == 'change_cat' and p1['value'] == 'SABnzbd_nzo_AbC123' and p1['value2'] == 'watch-hold'
     assert p2['mode'] == 'queue' and p2['name'] == 'resume' and p2['value'] == 'SABnzbd_nzo_AbC123'
     assert p3['mode'] == 'history' and p3['name'] == 'delete' and p3['value'] == 'SABnzbd_nzo_AbC123' and p3['del_files'] == 1
-    assert not hasattr(s, 'pause'), 'the hold never pauses a job'
+    # The watch hold never pauses a job: its I/O has no pause (Sab.pause is the upgrade throttle's, for a drop).
+    assert not hasattr(aw.WatchIO, 'pause') and 'pause(' not in open(wh.__file__).read(), \
+        'the hold never pauses a job'
 
 
 def test_errors_and_repr_never_carry_the_key_or_url():

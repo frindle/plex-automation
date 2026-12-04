@@ -451,13 +451,13 @@ def test_the_opt_in_keeps_the_library_guard(monkeypatch):
     assert len(removes) == 1
 
 
-def test_only_the_stuck_path_passes_the_opt_in():
+def test_only_the_stuck_and_offload_paths_pass_the_opt_in():
     import re
     src = open('arr-webhook.py').read()
     users = [m.start() for m in re.finditer(r'never_finished_ok\s*=\s*True', src)]
-    assert len(users) == 1
-    enclosing = src[:users[0]].rsplit('\ndef ', 1)[-1]
-    assert enclosing.startswith('_stuck_give_up(')
+    assert len(users) == 2
+    enclosing = [src[:u].rsplit('\ndef ', 1)[-1].split('(')[0] for u in users]
+    assert enclosing == ['_stuck_give_up', '_offload_deluge_client_drop']
 
 
 # ── diagnosis wired through ─────────────────────────────────────────────────
