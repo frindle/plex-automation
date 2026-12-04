@@ -32,16 +32,36 @@ def restore_cap(rpc, torrent_hash, prior):
     rpc('core.set_torrent_options', [[torrent_hash], {CAP_FIELD: prior}])
 
 
+def _escalate(exc, fn):
+    """Tell the escalation reporter (off unless ESCALATION_* is set) that a cap call failed. Never raises."""
+    try:
+        try:
+            import escalate as mod  # copied beside the app in the image
+        except ImportError:
+            from tiering.offload import escalate as mod
+        mod.report_exception('speed-cap', exc, fn=fn, signal='cap-call-failed')
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def capped_operation(rpc, torrent_hash, op, sleep=time.sleep, poll_seconds=30, max_polls=120):
     """Cap, run op(), wait for Seeding, restore. Returns True only when the
     torrent was verified Seeding; otherwise the cap is left on."""
-    prior = apply_cap(rpc, torrent_hash)
+    try:
+        prior = apply_cap(rpc, torrent_hash)
+    except Exception as e:
+        _escalate(e, 'apply_cap')
+        raise
     if op() is False:
         return False
     for _ in range(max_polls):
         state = (rpc('core.get_torrent_status', [torrent_hash, ['state']]) or {}).get('state')
         if state == 'Seeding':
-            restore_cap(rpc, torrent_hash, prior)
+            try:
+                restore_cap(rpc, torrent_hash, prior)
+            except Exception as e:
+                _escalate(e, 'restore_cap')
+                raise
             return True
         if state == 'Error':
             return False
