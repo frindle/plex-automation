@@ -57,8 +57,8 @@ def test_info_kinds_other_categories_and_bad_rows_ignored():
     es = [entry('restore_done'), entry('promote_retrying'), entry('lost_recovered'),
           entry('bad_chunk', category='llm-escalation'), entry('bad_chunk', ts='garbage'),
           {'ts': DAY + 'T10:00:00', 'category': 'tiering-alert'}, 'not a dict', entry('x', summary='')]
-    # the entry with an empty summary has no kind: unclassified; the rest is ignored
-    assert pd.lines_for_day(es, DAY) == ['unclassified alert kinds: 1']
+    # the entries with an empty or missing summary or no summary has no kind: unclassified; the rest is ignored
+    assert pd.lines_for_day(es, DAY) == ['unclassified alert kinds: 2']
 
 
 def test_only_info_means_no_lines():
@@ -294,7 +294,11 @@ def sent_kinds():
             name = f.attr if isinstance(f, ast.Attribute) else getattr(f, 'id', '')
             if name not in SENDERS:
                 continue
-            for arg in node.args[:2]:  # the kind is the first or second argument (second after db / a path)
+            # the kind is the first argument, or the second after a db handle / alerts path (never an id like "supervise")
+            lead = node.args[:1]
+            if lead and isinstance(lead[0], ast.Name) and lead[0].id in ('db', 'alerts', 'path'):
+                lead = node.args[:2]
+            for arg in lead:
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                     literal.add(arg.value)
                     break
