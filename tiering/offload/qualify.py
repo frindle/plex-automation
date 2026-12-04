@@ -254,6 +254,7 @@ class Fit:
     refusal costs an import, so after `max_refused` of them no more are tried."""
     accept: object = None
     max_refused: int = 3
+    same_res: bool = True  # a candidate whose name gives another resolution than the source's is dropped unread
 
 
 def name_tags(row: dict, tags) -> frozenset:
@@ -329,6 +330,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if named and len(rejected) < MAX_REJECTED:
             rejected.append({"title": rel.title, "why": reason})
 
+    src_res = source_resolution(row)
     own_cut = name_tags(row, edition_of) if fit else frozenset()
     own_lang = name_tags(row, language_tags) if fit else frozenset()
     cands, below, unfit = [], 0, 0
@@ -355,6 +357,10 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if fit and edition_of(rel.title, ident["title"]) != own_cut:
             unfit += 1
             drop(rel, "another cut by its name")
+            continue
+        if fit and fit.same_res and src_res and rel.resolution and rel.resolution != src_res:
+            unfit += 1
+            drop(rel, "another resolution by its name")
             continue
         if fit and language_tags(rel.title, ident["title"]) != own_lang:
             unfit += 1
@@ -446,7 +452,6 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if candidate is None:
             candidate = {"title": rel.title, "nzb": raw, "resolution": rel.resolution}
     count = len(counted)
-    src_res = source_resolution(row)
     downgrade = bool(count) and 0 < best < src_res
     if count:
         note = f"{count} alternative(s), best {best}p"
