@@ -272,6 +272,24 @@ def kv_set(db, key, value) -> None:
                    (key, json.dumps(value, sort_keys=True)))
 
 
+def kv_list(db, prefix) -> dict:
+    """{suffix: value} of every kv key that starts with `prefix` (one key per record, so two
+    writers of different records never overwrite each other)."""
+    n = len(prefix)
+    out = {}
+    for k, v in db.execute("SELECT key, value FROM kv WHERE SUBSTR(key, 1, ?) = ?", (n, prefix)):
+        try:
+            out[k[n:]] = json.loads(v)
+        except ValueError:
+            continue
+    return out
+
+
+def kv_del(db, key) -> None:
+    with db:
+        db.execute("DELETE FROM kv WHERE key=?", (key,))
+
+
 def kv_update(db, key, fn, default=None):
     """Atomic read-modify-write of one kv key: value = fn(current or default) is stored
     and returned. fn runs inside the write transaction, so keep it short and free of I/O.

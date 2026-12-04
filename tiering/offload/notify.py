@@ -410,3 +410,52 @@ def notify_from_env(env=None, *, radarrs=None, sonarrs=None, plex_scan=None, hea
                 out["plex"] = f"failed: {type(ex).__name__}"
         return out
     return notify
+
+
+class ArrSync:
+    """What the arr knows of a swapped file. `rescan(row, share)` is the same RescanMovie or
+    RescanSeries as a restore sends; `check(row, share, size)` reads the arr's own file records
+    of the item that owns `share` and says "synced" when one is at that path with that size,
+    "pending" when the item is there but its record is not the new file yet, "no_arr" when no
+    client is configured or no arr item owns the path (nothing to wait for), "unknown" when an
+    arr could not be asked (asked again later). Nothing here changes an arr record: the arr's own
+    rescan (not an import or a rename) does, so its quality and release name stay the old ones."""
+
+    def __init__(self, radarrs, sonarrs, pairs):
+        self.radarrs, self.sonarrs, self.pairs = radarrs or [], sonarrs or [], pairs
+
+    def _clients(self, row):
+        out = []
+        for k in _kinds(row):
+            out += [(k, c) for c in (self.radarrs if k == "movie" else self.sonarrs)]
+        return out
+
+    def check(self, row, share, size):
+        seen = False
+        for kind, c in self._clients(row):
+            try:
+                it = find_item(c, kind, share, row, self.pairs)
+                if it is None:
+                    continue
+                seen = True
+                path, key = (("/api/v3/moviefile", "movieId") if kind == "movie"
+                             else ("/api/v3/episodefile", "seriesId"))
+                for f in c.get(path, **{key: it["id"]}) or []:
+                    mapped = register.map_path(str(f.get("path") or ""), self.pairs)
+                    if mapped == share and int(f.get("size") or -1) == int(size):
+                        return "synced"
+            except register.ArrError as e:
+                log.warning("arr check failed: %s", e)
+                return "unknown"
+        return "pending" if seen else "no_arr"
+
+
+def arr_sync_from_env(env=None, *, radarrs=None, sonarrs=None):
+    e = os.environ if env is None else env
+    if radarrs is None and sonarrs is None:
+        try:
+            radarrs, sonarrs = register.clients_from_env(e)
+        except register.ArrError as ex:
+            log.warning("arr settings unusable: %s", ex)
+            radarrs, sonarrs = [], []
+    return ArrSync(radarrs, sonarrs, paths.parse_path_map(e.get("TIERING_ARR_PATH_MAP") or ""))
