@@ -28,4 +28,6 @@ COPY stuck_plan.py .
 COPY glacier_hold.py .
 COPY watch_hold.py .
 COPY sab_hold.py .
+# the escalation reporter (stdlib only), imported by arr_health.py; off unless ESCALATION_* is set
+COPY tiering/offload/escalate.py .
 CMD ["python", "-u", "arr-webhook.py"]
