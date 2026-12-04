@@ -367,6 +367,9 @@ def takedown_until_new_file(stack, f, **env):
     # the lost verdict must hold twice, TIERING_LOST_CONFIRM_DELAY_S apart (an hour by default):
     # the harness cannot wait an hour, so the second look is due at once
     env.setdefault("TIERING_LOST_CONFIRM_DELAY_S", "0")
+    # Radarr lists a movie with its imdb id and the stand-in lists none; the lost flow deletes
+    # nothing for an arr item whose id it cannot compare with the row's
+    stack.radarr.movies[0]["imdbId"] = "tt1000001"
     offloaded(stack, f)
     stack.stop()
     row = stack.row(f)
