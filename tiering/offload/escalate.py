@@ -298,7 +298,10 @@ class Reporter:
 
     def __init__(self, repo: str, component: str, url: str, token: str, *, opener=None,
                  today=lambda: dt.date.today().isoformat(), timeout: float = 5.0, mode: str = "dry",
-                 state_path: str | None = None, retries: int = 2, sleep=time.sleep, now=time.time):
+                 state_path: str | None = None, retries: int = 2, sleep=time.sleep, now=time.time,
+                 background: bool = False):
+        self.background = background  # True: the POST runs in a daemon thread, so a note never blocks its caller
+        self._threads: list = []
         self.repo, self.component = repo, component
         self.url, self.token = url.rstrip("/") + ROUTE, token
         self.mode = mode if mode in ("on", "dry", "off") else "dry"
@@ -501,6 +504,22 @@ class Reporter:
                 return False
             self._inflight.add(key)
             self._save()
+        if self.background:
+            t = threading.Thread(target=self._send, args=(key, body, n, signal), daemon=True, name="escalation-post")
+            with self._mu:
+                self._threads = [x for x in self._threads if x.is_alive()] + [t]
+            t.start()
+            return False  # handed off: the outcome is logged by the thread
+        return self._send(key, body, n, signal)
+
+    def drain(self, timeout: float = 10.0) -> None:
+        """Wait for background posts (tests, shutdown)."""
+        with self._mu:
+            ts = list(self._threads)
+        for t in ts:
+            t.join(timeout)
+
+    def _send(self, key, body, n, signal) -> bool:
         # the POST (and its retries) runs outside the lock: other threads keep counting meanwhile
         try:
             ok, refused, retry = self._post(body)
@@ -573,6 +592,7 @@ def from_env(component: str, env=None, **kw) -> Reporter | None:
     if not state and e.get("TIERING_DB"):
         state = os.path.join(os.path.dirname(os.path.abspath(e["TIERING_DB"])), "escalation_state.json")
     kw.setdefault("state_path", state or None)
+    kw.setdefault("background", True)
     return Reporter(repo, component, url, token, mode=mode, **kw)
 
 
@@ -586,3 +606,82 @@ def shared(component: str):
         if component not in _shared:
             _shared[component] = from_env(component)
         return _shared[component]
+
+
+# --------------------------------------------------------------------------- callers' helpers
+# One safe entry point per kind of fault, so each place that sees a fault is one line.  None of these raises.
+
+_NEVER_TEXT = re.compile(r"(?i)unreachable|timed out|timeout|status 5\d\d|no space|disk full|connection refused")
+
+
+def report(component: str, error_class: str, signal: str, label: str = "", *, fn: str | None = None) -> bool:
+    """Count one fault of ``component`` (a fixed ``label`` word, never data) on its shared reporter."""
+    try:
+        rep = shared(component)
+        return bool(rep is not None and rep.note(error_class, signal, _Label(label or signal), fn=fn))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def report_exception(component: str, exc: BaseException, *, fn: str | None = None, signal: str | None = None) -> bool:
+    """A handler of ``component`` raised: counted by exception class only."""
+    try:
+        rep = shared(component)
+        return bool(rep is not None and rep.note_exception(exc, fn=fn, signal=signal))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def note_plex_fault(exc: BaseException, fn: str | None = None) -> bool:
+    """A Plex read failed.  The client words its errors ``HTTP <code>`` (401/403 and 429 need a person, 5xx are
+    never reported) and ``failed: <ExceptionName>`` for a transport or JSON error.  Anything else that
+    escapes a read (an answer whose shape changed makes the reader raise TypeError, KeyError ...) is a
+    code-fixable schema fault."""
+    try:
+        text = str(exc)
+        m = re.search(r"HTTP (\d{3})", text)
+        if m:
+            c = classify_status(int(m.group(1)))
+            return bool(c) and report("plex-api", c[0], c[1], "status " + m.group(1), fn=fn)
+        if type(exc).__name__ == "PlexError":
+            kind = re.search(r"failed: (\w+)$", text)
+            if kind and kind.group(1) in ("ValueError", "JSONDecodeError", "UnicodeDecodeError"):
+                # json.load could not read the answer (XML, an HTML login page, junk bytes)
+                return report("plex-api", "schema", "answer-not-json", "ValueError", fn=fn)
+            return False  # a settings error, a timeout, a lost connection: not ours to report
+        c = classify_exception(exc)
+        return bool(c) and report("plex-api", "schema", "answer-shape-drift", type(exc).__name__, fn=fn)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# alert kind (as Runner._alert names it) -> (component, signal, error class)
+_ALERT_COMPONENT = {
+    "demote_failed": ("tiering-move", "demote-failed"),
+    "promote_failed": ("tiering-move", "promote-failed"),
+    "restore_failed": ("tiering-move", "restore-failed"),
+    "promote_worker_died": ("tiering-move", "promote-worker-died"),
+    "remote_read_fault": ("tierfs", "remote-read-fault"),
+    "bad_chunk": ("tierfs", "bad-chunk"),
+    "l_gone_mass": ("tierfs", "library-files-gone-at-once"),
+    "tierfs_mount_dead": ("tierfs", "mount-dead"),
+}
+
+
+def note_alert(kind: str, detail: dict | None = None) -> bool:
+    """Route an alert the runner raised to the component that owns it.  A move that failed and a tierfs
+    fault need a person.  A redownload refused because the arr's item is another title is the title
+    match failing its own check (code-fixable).  Full disk and timeouts are never reported."""
+    try:
+        detail = detail or {}
+        reason = str(detail.get("reason") or "")
+        if _NEVER_TEXT.search(reason):
+            return False
+        if kind == "redownload_failed" and reason.startswith("arr item mismatch"):
+            return report("title-match", "logic", "arr-item-mismatch", "identity check refused", fn="identity_mismatch")
+        hit = _ALERT_COMPONENT.get(kind)
+        if hit:
+            return report(hit[0], NEEDS_PERSON, hit[1], kind.replace("_", " "))
+        return False
+    except Exception:  # noqa: BLE001
+        return False

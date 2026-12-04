@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 import threading
 import time
 import urllib.request
@@ -79,20 +80,42 @@ class Sender:
             kind, id, " (%s)" % why if why else ""), "kind": kind, "id": str(id), "detail": d}
 
     def _post(self, body: dict) -> bool:
+        return self._post_read(body)[0]
+
+    def _post_read(self, body: dict):
+        """(accepted, the answer's JSON object or {}).  Never raises."""
         try:
             headers = {"Content-Type": "application/json"}
             if self.token:
                 headers["Authorization"] = "Bearer " + self.token
             req = urllib.request.Request(self.url, data=json.dumps(body, default=str).encode(),
                                          method="POST", headers=headers)
+            answer = {}
             with self._open(req, timeout=self._timeout) as res:
                 ok = 200 <= getattr(res, "status", 200) < 300
+                if ok:
+                    try:
+                        got = json.loads(res.read() or b"{}")
+                        answer = got if isinstance(got, dict) else {}
+                    except Exception:  # an endpoint that answers no JSON: accepted, nothing more known
+                        answer = {}
             if not ok:
                 log.error("alert webhook refused kind=%s", body.get("kind"))
-            return ok
+            return ok, answer
         except Exception as exc:  # never the caller's problem
             log.error("alert webhook failed kind=%s (%s)", body.get("kind"), type(exc).__name__)
-            return False
+            return False, {}
+
+    def send_test(self):
+        """One test alert, now, down the same path real alerts take.  Returns "push" when a push channel took
+        it (a custom webhook that answered 2xx, or the arr-webhook saying it pushed), "digest" when it only
+        reached the digest page, "failed" when nothing took it."""
+        ok, answer = self._post_read(self.body("alert_test", "test", {"reason": "test alert, ignore"}))
+        if not ok:
+            return "failed"
+        if not self.include_paths:
+            return "push"  # TIERING_ALERT_WEBHOOK_URL: an endpoint chosen to reach a person
+        return "push" if answer.get("pushed") is True else "digest"
 
     def send(self, kind: str, id, detail: dict | None = None) -> bool:
         """Deliver one alert.  With ``background`` it returns True once queued."""
@@ -150,3 +173,68 @@ def channel_from_env(env) -> Channel:
     ch = Channel(from_env(env))
     ch.announce()
     return ch
+
+
+CHANNEL_ROUTE = "/tiering/alert-channel"
+
+
+def reach(env, opener=None, timeout: float = 3.0) -> str:
+    """Can an alert reach a phone?  "push", "digest" (only the digest page), "none" (no channel at all) or
+    "unknown" (the arr-webhook did not answer).  The arr-webhook says whether it holds push credentials;
+    a custom webhook is an endpoint chosen to reach a person.  Never raises, never returns a credential."""
+    try:
+        sender = from_env(env)
+        if sender is None:
+            return "none"
+        if not sender.include_paths:
+            return "push"
+        api = (env.get(API_VAR) or "").strip().rstrip("/")
+        req = urllib.request.Request(api + CHANNEL_ROUTE, method="GET")
+        with (opener or _OPENER.open)(req, timeout=timeout) as res:
+            got = json.loads(res.read() or b"{}")
+        if not isinstance(got, dict) or "push" not in got:
+            return "unknown"
+        return "push" if got["push"] is True else "digest"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+_REACH_LINE = {
+    "push": "alerts can reach a phone (push credentials are present)",
+    "digest": "alerts reach only the digest page: no push credentials, nobody is pushed",
+    "none": "alerts reach only the alerts file and this log: no channel is set",
+    "unknown": "cannot tell whether alerts reach a phone: the alert endpoint did not answer",
+}
+
+
+def log_reach(env, opener=None) -> str:
+    """One line at start saying where alerts can go."""
+    r = reach(env, opener)
+    (log.info if r == "push" else log.warning)("alert reach: %s", _REACH_LINE[r])
+    return r
+
+
+def main(argv=None, env=None, opener=None) -> int:
+    """``python -m offload.alerting --test``: send one test alert down the real path.  Exit 0 when a push
+    channel took it, 1 when it reached only the digest page or nothing, 2 on a bad command line."""
+    import os
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args != ["--test"]:
+        print("usage: python -m offload.alerting --test", file=sys.stderr)
+        return 2
+    e = os.environ if env is None else env
+    sender = from_env(e)
+    if sender is None:
+        print("alert test: no channel is set (%s or %s); nothing was sent" % (API_VAR, URL_VAR))
+        return 1
+    if opener is not None:
+        sender._open = opener
+    sender._background = False
+    outcome = sender.send_test()
+    print("alert test: %s" % {"push": "a push channel took it", "digest": "reached only the digest page; no push",
+                              "failed": "nothing took it"}[outcome])
+    return 0 if outcome == "push" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
