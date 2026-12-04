@@ -1,0 +1,75 @@
+"""probe.parse on ffmpeg's own wording: run time, picture class, and per track language, codec,
+channels and losslessness (what decides whether a release may replace another)."""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import pytest  # noqa: E402
+from tiering.offload import probe  # noqa: E402
+
+SCOPE_UHD = """Input #0, matroska,webm, from 'pipe:0':
+  Duration: 02:01:33.12, start: 0.000000, bitrate: N/A
+  Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 3840x1600 [SAR 1:1 DAR 12:5], 23.98 fps, 23.98 tbr, 1k tbn (default)
+  Stream #0:1(eng): Audio: truehd, 48000 Hz, 7.1, s32 (24 bit) (default)
+  Stream #0:2(eng): Audio: ac3, 48000 Hz, 5.1(side), fltp, 640 kb/s
+  Stream #0:3(eng): Audio: dts (DTS-HD MA), 48000 Hz, 5.1(side), s32p (24 bit)
+  Stream #0:4(fre): Audio: aac (LC), 48000 Hz, stereo, fltp
+  Stream #0:5(eng): Subtitle: subrip (srt)
+  Stream #0:6(eng): Subtitle: hdmv_pgs_subtitle (pgssub), 1920x1080
+  Stream #0:7: Video: mjpeg (Progressive), yuvj420p(pc, bt470bg/unknown/unknown), 600x900 [SAR 1:1 DAR 2:3], 90k tbr, 90k tbn (attached pic)
+"""
+
+TS_IDS = """Input #0, mpegts, from 'pipe:0':
+  Duration: 01:30:00.00, start: 1.400000, bitrate: 20000 kb/s
+  Stream #0:0[0x1011]: Video: h264 (High), yuv420p(progressive), 1920x1080 [SAR 1:1 DAR 16:9], 23.98 fps
+  Stream #0:1[0x1100](ger): Audio: ac3, 48000 Hz, 5.1(side), fltp, 448 kb/s
+  Stream #0:2[0x1101]: Audio: aac (LC), 48000 Hz, mono, fltp
+"""
+
+
+def test_a_scope_uhd_file_in_ffmpegs_words():
+    f = probe.parse(SCOPE_UHD)
+    assert f["duration_s"] == pytest.approx(7293.12)
+    assert (f["width"], f["height"], f["res"]) == (3840, 1600, 2160)  # the cover art is no picture
+    assert [(t["codec"], t["channels"], t["lossless"], t["lang"]) for t in f["audio_tracks"]] == [
+        ("truehd", 8, True, "eng"), ("ac3", 6, False, "eng"), ("dts", 6, True, "eng"),
+        ("aac", 2, False, "fra")]
+    assert f["audio"] == ["eng", "eng", "eng", "fra"]
+    assert f["subs"] == ["eng", "eng"]
+
+
+def test_stream_ids_and_untagged_tracks():
+    f = probe.parse(TS_IDS)
+    assert f["res"] == 1080
+    assert [(t["lang"], t["channels"]) for t in f["audio_tracks"]] == [("deu", 6), (None, 1)]
+
+
+@pytest.mark.parametrize("w,h,res", [
+    (1920, 800, 1080), (1920, 1080, 1080), (3840, 1600, 2160), (3840, 2160, 2160),
+    (1280, 720, 720), (1280, 534, 720), (720, 480, 480), (720, 576, 480), (None, 1080, 1080),
+    (1920, None, 1080), (None, None, None),
+])
+def test_resolution_class(w, h, res):
+    assert probe.res_class(w, h) == res
+
+
+@pytest.mark.parametrize("layout,n", [("mono", 1), ("stereo", 2), ("5.1(side)", 6), ("7.1", 8),
+                                      ("5.1", 6), ("6 channels", 6), ("quad", 4), ("weird", None)])
+def test_channel_count(layout, n):
+    assert probe.channel_count(layout) == n
+
+
+def test_nothing_readable_gives_nothing():
+    f = probe.parse("pipe:0: Invalid data found when processing input")
+    assert f["duration_s"] is None and f["audio_tracks"] == [] and f["res"] is None
+
+
+@pytest.mark.parametrize("line,lossless", [
+    ("flac, 48000 Hz, stereo, s16", True), ("pcm_s24le, 48000 Hz, 5.1, s32", True),
+    ("eac3, 48000 Hz, 5.1(side), fltp", False), ("dts (DTS), 48000 Hz, 5.1, fltp", False),
+    ("dts (DTS-HD MA), 48000 Hz, 7.1, s32p", True), ("opus, 48000 Hz, stereo, fltp", False)])
+def test_lossless_codecs(line, lossless):
+    f = probe.parse(f"  Stream #0:1(eng): Audio: {line}\n")
+    assert f["audio_tracks"][0]["lossless"] is lossless

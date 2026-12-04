@@ -190,6 +190,16 @@ def test_config_env_default_and_zero():
                             "TIERING_ORPHAN_GRACE_DAYS": "14"}).orphan_grace_days == 14.0
 
 
+def test_a_swapped_out_original_is_kept_while_its_substitute_is_not_proven(w):
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=30, size=50)
+    w.runner.deps.original_held = lambda db, id: id == "o1"
+    w.run()
+    kept(w, "o1", lib, stub, man)
+    w.runner.deps.original_held = lambda db, id: False
+    w.run()
+    assert not os.path.exists(stub)  # proven: the normal grace rules apply
+
+
 def test_a_name_swap_between_two_tracked_rows_frees_no_stub(w, monkeypatch):
     # an arr name swap: each row's path now holds the other row's tierfs link. Neither L was
     # replaced by new media, and each row's own link, at the other path, still needs its stub:

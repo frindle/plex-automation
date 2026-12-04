@@ -57,6 +57,7 @@ State functions used: ``by_path``, ``upsert``, ``update_if``, ``list_files``,
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import logging
@@ -77,7 +78,12 @@ _LIMIT = 256 * 1024 * 1024
 STALE = ("sha256", "head_b3", "tail_b3", "head_len", "tail_len", "nzb_path", "nzb_path2",
          "twin_nzb_path", "twin_remote_path", "restore_score", "restore_note", "remote_path")
 IDENTITY = ("title", "year", "imdb_id", "tvdb_id", "season", "episode", "release_name", "kind")
-REFRESHED = IDENTITY + ("play_ms",)  # refreshed on a whole row when the arr has a value
+# what the arr says now about which title and episode a file is: kept current on every row,
+# whatever its state (a TVDB renumber moves an offloaded file's season and episode too)
+ARR_IDENTITY = ("tvdb_id", "season", "episode", "arr_file_id", "alt_titles", "series_type",
+                "air_date", "absolute")  # numbering and names; the title itself is never rewritten
+REFRESHED = IDENTITY + ("play_ms", "arr_file_id", "alt_titles", "series_type", "air_date",
+                        "absolute")  # refreshed on a whole row when the arr has a value
 
 
 class ArrError(Exception):
@@ -128,6 +134,11 @@ class ArrClient:
 
     def __repr__(self) -> str:
         return "ArrClient()"
+
+    def ident(self) -> str:
+        """A stable name for this instance that survives a restart and a reordered URL list:
+        a hash of its base URL (the URL itself is never stored or logged)."""
+        return hashlib.sha256(self._base.lower().encode()).hexdigest()[:16]
 
     def post(self, path: str, body: dict):
         """POST a JSON body (the key goes in the header, as for a GET)."""
@@ -209,6 +220,31 @@ def play_ms(f: dict):
     return int(s * 1000) or None
 
 
+def _whole_series(a) -> bool:
+    """Is an alternate title the name of the whole series? Sonarr scopes a scene name to one
+    season with ``seasonNumber`` / ``sceneSeasonNumber`` (unset or -1 is no season, as Sonarr
+    reads them): such a name ("Title 2nd Season") numbers its episodes within that season, so
+    it is never a name of the series as a whole."""
+    if not isinstance(a, dict):
+        return True
+    for k in ("seasonNumber", "sceneSeasonNumber"):
+        v = a.get(k)
+        if v is not None and not (isinstance(v, int) and not isinstance(v, bool) and v == -1):
+            return False
+    return True
+
+
+def _alt_titles(item) -> str | None:
+    """The arr's alternate titles of a movie or series (scene and foreign names) that name the
+    whole of it, as JSON. A title scoped to one season is left out (``_whole_series``)."""
+    out = []
+    for a in (item.get("alternateTitles") or []) if isinstance(item, dict) else []:
+        t = a.get("title") if isinstance(a, dict) else a
+        if isinstance(t, str) and t.strip() and t not in out and _whole_series(a):
+            out.append(t)
+    return json.dumps(out) if out else None
+
+
 def _movie_files(client: ArrClient):
     for m in client.get("/api/v3/movie"):
         f = m.get("movieFile") if isinstance(m, dict) else None
@@ -218,7 +254,8 @@ def _movie_files(client: ArrClient):
                "play_ms": play_ms(f), "kind": "movie",
                "title": m.get("title"), "year": m.get("year") or None,
                "imdb_id": m.get("imdbId") or None, "tvdb_id": None,
-               "season": None, "episode": None}
+               "season": None, "episode": None, "arr_file_id": f.get("id"),
+               "alt_titles": _alt_titles(m)}
 
 
 def _episode_files(client: ArrClient):
@@ -240,7 +277,11 @@ def _episode_files(client: ArrClient):
                    "play_ms": play_ms(f), "kind": "episode",
                    "title": s.get("title"), "year": s.get("year") or None,
                    "imdb_id": s.get("imdbId") or None, "tvdb_id": s.get("tvdbId") or None,
-                   "season": ep.get("seasonNumber"), "episode": ep.get("episodeNumber")}
+                   "season": ep.get("seasonNumber"), "episode": ep.get("episodeNumber"),
+                   "arr_file_id": f.get("id"), "alt_titles": _alt_titles(s),
+                   "series_type": s.get("seriesType") or None,
+                   "air_date": ep.get("airDate") or None,
+                   "absolute": ep.get("absoluteEpisodeNumber")}
 
 
 def map_path(path: str, pairs: list[tuple[str, str]]) -> str:
@@ -308,7 +349,7 @@ def _split(raw: str | None) -> list[str]:
     return [x.strip() for x in (raw or "").split(",") if x.strip()]
 
 
-def clients_from_env(env=None) -> tuple[list[ArrClient], list[ArrClient]]:
+def clients_from_env(env=None, timeout: float = 60.0) -> tuple[list[ArrClient], list[ArrClient]]:
     e = os.environ if env is None else env
     allow = e.get("TIERING_ARR_ALLOW_HTTP", "") in ("1", "true", "yes")
 
@@ -320,9 +361,32 @@ def clients_from_env(env=None) -> tuple[list[ArrClient], list[ArrClient]]:
             keys = keys * len(urls)
         if len(keys) != len(urls):
             raise ArrError(f"{key_var} must have one key, or one per url")
-        return [ArrClient(u, k, allow_http=allow) for u, k in zip(urls, keys)]
+        return [ArrClient(u, k, timeout=timeout, allow_http=allow) for u, k in zip(urls, keys)]
 
     return build("RADARR_URL", "RADARR_API_KEY"), build("SONARR_URL", "SONARR_API_KEY")
+
+
+def arr_name(kind: str, c, salt: str = "") -> tuple[str, str]:
+    """(name, key id) of an arr client. The name is the kind and a salted hash of the normalized
+    URL; the key id a salted hash of the API key, so a record can follow an arr whose URL was
+    spelled another way. Neither holds the URL or the key, and the salt (random, kept in the
+    state db: arr_guard.salt) means a logged name cannot be checked against a guessed address."""
+    import hashlib
+
+    def h(*parts) -> str:
+        return hashlib.sha256("|".join((salt,) + parts).encode()).hexdigest()[:10]
+    base = getattr(c, "_base", None)
+    key = getattr(c, "_key", None)
+    return (f"{kind}-{h('url', str(base).lower() if base else f'obj{id(c)}')}",
+            h("key", str(key)) if key else "")
+
+
+def named_clients(env=None, salt: str = "", timeout: float = 60.0) -> list:
+    """[(name, key id, client)] for every configured Radarr and Sonarr (see arr_name), so
+    reordering or adding an arr in the env list never moves a saved record to another instance."""
+    radarrs, sonarrs = clients_from_env(env, timeout=timeout)
+    return [(*arr_name(kind, c, salt), c)
+            for kind, cl in (("radarr", radarrs), ("sonarr", sonarrs)) for c in cl]
 
 
 def _entry_row(ent: dict, local: str, size: int, mtime_ns: int) -> dict:
@@ -332,6 +396,9 @@ def _entry_row(ent: dict, local: str, size: int, mtime_ns: int) -> dict:
             "tvdb_id": ent.get("tvdb_id"), "season": ent.get("season"),
             "episode": ent.get("episode"), "release_name": release,
             "play_ms": ent.get("play_ms"), "kind": ent.get("kind"),
+            "arr_file_id": ent.get("arr_file_id"), "alt_titles": ent.get("alt_titles"),
+            "series_type": ent.get("series_type"), "air_date": ent.get("air_date"),
+            "absolute": ent.get("absolute"),
             "size": size, "mtime_ns": mtime_ns}
 
 
@@ -541,6 +608,17 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
                     if apply and not state.update_if(db, have["id"], have["state"],
                                                      kind=want["kind"]):
                         out["kind_filled"] -= 1
+                # what the arr numbers and names the file now (a TVDB renumber, a new alternate
+                # title) is refreshed on any row: the file's own bytes and NZBs are untouched,
+                # and a restore or redownload asks the arr by this identity. Only a file the
+                # arr still lists at this size is the row's: a replaced file is not refreshed.
+                ident = {k: v for k, v in want.items()
+                         if k in ARR_IDENTITY and v is not None
+                         and str(have.get(k)) != str(v)}
+                if ident and have.get("size") == size:
+                    out["identity_refreshed"] = out.get("identity_refreshed", 0) + 1
+                    if apply and not state.update_if(db, have["id"], have["state"], **ident):
+                        out["identity_refreshed"] -= 1
                 out["skipped_state"] += 1
                 continue
             change = {k: v for k, v in want.items()
