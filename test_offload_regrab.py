@@ -1,7 +1,6 @@
 """A grab or backfill pick that targets an offloaded item (a symlink into tierfs in the library) is dropped or
 skipped, so the item is never downloaded again. The library is a temp dir; the *arrs and clients are faked."""
 import logging
-import os
 
 import pytest
 
@@ -86,13 +85,18 @@ def test_queue_record_never_found_deletes_nothing(world, lib):
 
 
 def test_deluge_grab_is_dropped_too(world, lib, monkeypatch):
+    """A torrent: the arr deletes only its record; Deluge's copy goes through the guarded remove_torrent."""
     world.upgrade = False
+    removed = []
     monkeypatch.setattr(aw, '_arr_queue_record_id', lambda s, d: 77)
     monkeypatch.setattr(aw, 'label_blank_sonarr_grab', lambda d: None)
     monkeypatch.setattr(aw, 'prioritize_new_grab', lambda s, d: None)
+    monkeypatch.setattr(aw, 'remove_torrent', lambda h, remove_data=True, **k: removed.append((h, remove_data)))
     link(lib, 'media/tv/Distinct Show Name/Season 1/Show - S01E02 - Name.mkv')
     aw.handle_grab(ep_grab(1, 2, dl='ABCDEF0123'), 'Sonarr')
-    assert len(world.arr.deletes) == 1
+    assert world.arr.deletes == [(f'{aw.SONARR_URL}/api/v3/queue/77',
+                                  {'removeFromClient': False, 'blocklist': False, 'skipRedownload': True})]
+    assert removed == [('abcdef0123', True)]
 
 
 def test_logs_carry_no_names(world, lib, caplog):

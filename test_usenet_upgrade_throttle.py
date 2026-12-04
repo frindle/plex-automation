@@ -18,6 +18,10 @@ TITLE = 'Some.Distinct.Title.2001.2160p.WEB-DL-GRP'
 
 
 class FakeSab:
+    """SABnzbd's queue as 4.5.3 behaves (nzbqueue.__set_priority): a priority change on a Paused job sets it Queued;
+    an unchanged priority changes nothing; a queue delete removes the slot."""
+    PRIO = {-1: 'Low', 0: 'Normal', 1: 'High', 2: 'Force'}
+
     def __init__(self, slots=None, fail=False):
         self.slots = list(slots if slots is not None else [])
         self.fail = fail
@@ -26,16 +30,41 @@ class FakeSab:
     def queue(self):
         if self.fail:
             raise sab_hold.SabError('queue failed: ConnectionError')
-        return list(self.slots)
+        return [dict(s) for s in self.slots]
+
+    def _slot(self, h):
+        return next((s for s in self.slots if str(s.get('nzo_id') or '').lower() == str(h).lower()), None)
 
     def set_priority(self, h, prio):
         self.calls.append(('priority', h, prio))
+        s = self._slot(h)
+        name = self.PRIO.get(prio, str(prio))
+        if s is not None and s.get('priority') != name:
+            s['priority'] = name
+            if s.get('status') == 'Paused':
+                s['status'] = 'Queued'
 
     def change_cat(self, h, cat):
         self.calls.append(('change_cat', h, cat))
+        s = self._slot(h)
+        if s is not None:
+            s['cat'] = cat
 
     def resume(self, h):
         self.calls.append(('resume', h))
+        s = self._slot(h)
+        if s is not None:
+            s['status'] = 'Queued'
+
+    def pause(self, h):
+        self.calls.append(('pause', h))
+        s = self._slot(h)
+        if s is not None:
+            s['status'] = 'Paused'
+
+    def delete(self, h):
+        self.calls.append(('delete', h))
+        self.slots = [s for s in self.slots if str(s.get('nzo_id') or '').lower() != str(h).lower()]
 
 
 class Resp:
@@ -68,15 +97,19 @@ class FakeArr:
 
 
 @pytest.fixture
-def world(monkeypatch, tmp_path):
-    # The module the running test file uses, not this file's import-time copy: conftest gives each test file its
-    # own arr-webhook, and test_offload_regrab borrows this fixture.
-    aw = __import__('arr-webhook')
+def world(monkeypatch, tmp_path, request):
+    # The arr-webhook copy the requesting test file's own functions use (its module-level `aw`): conftest gives
+    # each test file its own copy, and test_offload_regrab borrows this fixture. When test_offload_regrab imports
+    # this file first, both files share one copy and conftest records none for this file, so sys.modules can hold
+    # another file's copy at run time; patching that one would leave the tests' copy unpatched.
+    aw = getattr(request.module, 'aw', None) or __import__('arr-webhook')
     w = type('W', (), {})()
     w.state_path = tmp_path / 'upgrade_state.json'
     monkeypatch.setattr(aw, 'UPGRADE_STATE_PATH', str(w.state_path))
-    monkeypatch.setattr(aw, '_usenet_dropping', {})
-    w.sab = FakeSab([{'nzo_id': 'SABnzbd_nzo_ab12cd', 'cat': 'radarr', 'status': 'Paused'}])
+    monkeypatch.setattr(aw, '_usenet_deciding', {})
+    monkeypatch.setattr(aw, '_usenet_pending_mem', {})
+    monkeypatch.setattr(aw, '_usenet_warned', {})
+    w.sab = FakeSab([{'nzo_id': 'SABnzbd_nzo_ab12cd', 'cat': 'radarr', 'status': 'Queued', 'priority': 'Normal'}])
     monkeypatch.setattr(aw, '_sab_client', w.sab)
     monkeypatch.setattr(aw, 'SABNZBD_URL', SECRET_URL)
     monkeypatch.setattr(aw, 'SABNZBD_API_KEY', SECRET_KEY)
@@ -140,7 +173,8 @@ def test_lane_full_upgrade_is_removed_without_blocklist(world):
     assert world.arr.deletes == [(f'{aw.RADARR_URL}/api/v3/queue/77',
                                   {'removeFromClient': True, 'blocklist': False, 'skipRedownload': True})]
     assert state(world).get('quota') is None and not state(world).get('usenet_lane')
-    assert world.sab.calls == []
+    assert not state(world).get('usenet_pending_drop')
+    assert world.sab.calls == [('pause', NZO)]       # paused before the drop, never set Low
 
 
 def test_quota_spent_upgrade_is_removed_without_blocklist(world):
@@ -149,11 +183,14 @@ def test_quota_spent_upgrade_is_removed_without_blocklist(world):
     assert world.arr.deletes == [(f'{aw.SONARR_URL}/api/v3/queue/77',
                                   {'removeFromClient': True, 'blocklist': False, 'skipRedownload': True})]
     assert state(world)['quota']['count'] == 5
+    assert world.sab.calls == [('pause', NZO)]
 
 
 def test_non_upgrade_is_untouched_and_logs_no_warning(world, caplog, monkeypatch, tmp_path):
     world.upgrade = False
     monkeypatch.setattr(aw, 'RELINK_DATA_ROOT', str(tmp_path))
+    (tmp_path / 'media' / 'm').mkdir(parents=True)      # root folders mounted; the item folders do not exist yet
+    (tmp_path / 'media' / 'tv').mkdir(parents=True)
     with caplog.at_level(logging.DEBUG):
         aw.handle_grab(grab(), 'Radarr')
         aw.handle_grab(grab(), 'Sonarr')
@@ -175,14 +212,17 @@ def test_queue_record_appearing_late_is_still_removed(world):
 
 
 def test_queue_record_never_appearing_fails_closed(world, caplog):
+    """No queue record: nothing is deleted blind. The drop stays pending: paused, never counted, in the lane."""
     deluge_lane(world, 3)
     world.arr.never = True
     with caplog.at_level(logging.DEBUG):
         aw.handle_grab(grab(), 'Radarr')
     assert world.arr.deletes == []
-    assert world.sab.calls == [('priority', NZO, -1)]
+    assert world.sab.calls == [('pause', NZO)]
     st = state(world)
-    assert st['quota']['count'] == 1 and list(st['usenet_lane']) == [NZO]
+    assert st.get('quota') is None and not st.get('usenet_lane')
+    assert list(st['usenet_pending_drop']) == [NZO] and st['usenet_pending_drop'][NZO]['paused_by_gate']
+    assert aw.usenet_lane_count() == 1
     assert NZO in caplog.text
 
 
@@ -195,11 +235,13 @@ def test_lane_count_mixes_deluge_and_sab_and_unreadable_is_none(world):
     assert aw.upgrade_lane_count() is None
 
 
-def test_scheduler_skips_when_sab_unreadable(world, monkeypatch):
+def test_scheduler_searches_missing_only_when_sab_unreadable(world, monkeypatch):
+    """Lane unreadable: the upgrade half fails closed, the missing half still runs (N9)."""
     aw._save_upgrade_state({'usenet_lane': {NZO: 'x'}})
     world.sab.fail = True
     ran = []
-    monkeypatch.setattr(aw, 'monthly_upgrade_cycle', lambda svc, limit=None: ran.append((svc, limit)))
+    monkeypatch.setattr(aw, 'monthly_upgrade_cycle',
+                        lambda svc, limit=None, missing_only=False: ran.append((svc, limit, missing_only)))
 
     class Stop(Exception):
         pass
@@ -209,12 +251,12 @@ def test_scheduler_skips_when_sab_unreadable(world, monkeypatch):
     monkeypatch.setattr(aw.time, 'sleep', stop)
     with pytest.raises(Stop):
         aw.monthly_search_scheduler()
-    assert ran == []
+    assert ran == [('radarr', None, True)]
     world.sab.fail = False
     deluge_lane(world, 1)
     with pytest.raises(Stop):
         aw.monthly_search_scheduler()
-    assert ran == [('radarr', 1)]     # 3 cap - 1 deluge - 1 usenet
+    assert ran[1:] == [('sonarr', 1, False)]     # 3 cap - 1 deluge - 1 usenet; the services alternate
 
 
 def test_finished_job_leaves_the_lane(world):
@@ -243,9 +285,13 @@ def test_not_configured_is_off(world, monkeypatch):
 
 
 def test_watch_hold_job_is_not_moved_or_resumed(world):
-    world.sab.slots = [{'nzo_id': 'SABnzbd_nzo_ab12cd', 'cat': sab_hold.HOLD_LABEL, 'status': 'Paused'}]
+    """A Paused job gets no priority call (in SABnzbd that would resume it); Low follows when the watch hold
+    resumes it."""
+    world.sab.slots = [{'nzo_id': 'SABnzbd_nzo_ab12cd', 'cat': sab_hold.HOLD_LABEL, 'status': 'Paused',
+                        'priority': 'Normal'}]
     aw.handle_grab(grab(), 'Radarr')
-    assert world.sab.calls == [('priority', NZO, -1)]
+    assert world.sab.calls == []
+    assert world.sab.slots[0]['status'] == 'Paused'
     assert aw.usenet_lane_count() == 1      # a held job stays in the lane while it is queued
 
 

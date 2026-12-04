@@ -75,11 +75,24 @@ class Sab:
         self._call('queue', name='resume', value=self.original_id(h))
 
     def set_priority(self, h, prio):
-        """Set a queued job's priority (-1 Low, 0 Normal). Changes nothing else: not its category, not Paused."""
+        """Set a queued job's priority (-1 Low, 0 Normal). SABnzbd 4.5.3 (nzbqueue.__set_priority): when the new
+        priority differs from the job's, a Paused job is set Queued, so this RESUMES a paused job. Callers that
+        must keep a job paused read its status first and leave a Paused job's priority alone. An unchanged
+        priority changes nothing."""
         self._call('queue', name='priority', value=self.original_id(h), value2=prio)
 
+    def pause(self, h):
+        """Pause one queued job (its priority and category stay)."""
+        self._call('queue', name='pause', value=self.original_id(h))
+
+    def delete(self, h):
+        """Delete one job from the queue together with its partial files. A queue delete makes no history entry,
+        so no *arr sees a failed download (nothing is blocklisted or searched again)."""
+        self._call('queue', name='delete', value=self.original_id(h), del_files=1)
+
     def change_cat(self, h, cat):
-        """Move a queued job to another category (SABnzbd refuses once it is in the history)."""
+        """Move a queued job to another category (SABnzbd refuses once it is in the history). SABnzbd also applies
+        the new category's priority, which, when it differs, resumes a paused job (see set_priority)."""
         self._call('change_cat', value=self.original_id(h), value2=cat)
 
     def delete_history(self, h):
