@@ -817,11 +817,29 @@ IMPORT_STUCK_RETRY_S = 6 * 3600   # after the quick tries: once every 6 h, still
 CLASSIFY_WAIT_S = 900          # a paused job no *arr queue lists by then: its grab is looked up in the history
 
 
+def _throttle_holds(io, h, c):
+    """The Usenet upgrade throttle owns job h right now (io.throttle_holds: its grab decision is in progress or
+    its drop is pending), so it is neither moved nor resumed here; counted as `throttle_wait`. An io without the
+    hook, or a hook that fails, holds nothing."""
+    fn = getattr(io, 'throttle_holds', None)
+    if fn is None:
+        return False
+    try:
+        held = bool(fn(h))
+    except Exception:  # noqa: BLE001
+        return False
+    if held:
+        c.bump('throttle_wait')
+    return held
+
+
 def classify_usenet(io, doc, torrents, now, cfg, checked, c, cats):
     """Decide each Usenet job in an *arr category once. A job arrives paused: not an upgrade is resumed as it is,
     an upgrade is moved to the hold category while still queued and then resumed. A job found already in
     SABnzbd's history is only counted (`usenet_late`). A job the *arr's queue does not list yet stays paused and
-    is looked at again on the next pass. Dry mode looks up and counts, and changes nothing."""
+    is looked at again on the next pass. A job the upgrade throttle holds (_throttle_holds) is left as it is and
+    looked at again on the next pass: checked when it is picked and again right before it is moved or resumed.
+    Dry mode looks up and counts, and changes nothing."""
     done = doc.setdefault('usenet', {})
     waits = doc.setdefault('usenet_wait', {})          # job -> when it was first seen unlisted
     held, tracked = doc['held'], doc['tracked']
@@ -836,6 +854,8 @@ def classify_usenet(io, doc, torrents, now, cfg, checked, c, cats):
         lb = (t.get('label') or '').lower()
         if h in held:
             if cfg.acts and not held[h].get('resumed') and t.get('paused') and not t.get('in_history') and lb == HOLD_LABEL:
+                if _throttle_holds(io, h, c):
+                    continue
                 try:
                     io.resume(h)
                     held[h]['resumed'] = True
@@ -850,6 +870,8 @@ def classify_usenet(io, doc, torrents, now, cfg, checked, c, cats):
             done[h] = 'late'
             c.bump('usenet_late')
             io.save(doc)
+            continue
+        if _throttle_holds(io, h, c):
             continue
         pending.append(h)
     if not pending:
@@ -879,7 +901,8 @@ def classify_usenet(io, doc, torrents, now, cfg, checked, c, cats):
                 continue
             found = _grab_in_history(io, services, h)
             if found is None:
-                _unlisted(io, h, t, cfg, c)
+                if not (cfg.acts and _throttle_holds(io, h, c)):
+                    _unlisted(io, h, t, cfg, c)
                 waits[h] = now                          # the histories are asked again in CLASSIFY_WAIT_S, not each pass
                 io.save(doc)
                 continue
@@ -891,6 +914,8 @@ def classify_usenet(io, doc, torrents, now, cfg, checked, c, cats):
             c.bump('lookup_failed')
             continue
         paused = bool(t.get('paused'))
+        if cfg.acts and _throttle_holds(io, h, c):
+            continue
         if status == 'not_upgrade':
             checked.add(h)
             if not cfg.acts:
@@ -1015,6 +1040,8 @@ def release_usenet(io, doc, h, e, t, entry, now, cfg, c):
         return False
     if not t.get('in_history'):
         if cfg.mode == 'off':                           # the feature is off: back to the *arr, as for a torrent
+            if _throttle_holds(io, h, c):               # its upgrade drop is pending or being decided: not moved
+                return False
             try:
                 io.set_label(h, e.get('label') or '')
             except Exception:  # noqa: BLE001

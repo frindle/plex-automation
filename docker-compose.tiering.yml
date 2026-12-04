@@ -54,6 +54,7 @@ services:
       # substitute hash build) wait when it is spent, promote and restore are only counted.
       TIERING_MAX_BG_READS: "${TIERING_MAX_BG_READS:-25}"
       TIERING_IDLE_DAYS: "${TIERING_IDLE_DAYS:-60}"
+      TIERING_ATIME_COUNTS: "${TIERING_ATIME_COUNTS:-plex}"
       # Days a new import stays whole. 0: an unwatched import is offloaded like any
       # cold file (the stub keeps its head, so it still starts at once).
       TIERING_NEW_DAYS: "${TIERING_NEW_DAYS:-0}"
@@ -103,6 +104,14 @@ services:
       TIERFS_BACKGROUND_COMMS: "${TIERFS_BACKGROUND_COMMS:-Plex Media Scan,watch-align}"
       PLEX_URL: "${TIERING_PLEX_URL:?set TIERING_PLEX_URL in .env}"
       PLEX_TOKEN: "${PLEX_TOKEN}"
+      # On Deck and in-progress are per Plex account. Other users' tokens are found through
+      # plex.tv (PLEX_DISCOVER_USERS=0 turns that off); PLEX_USER_TOKENS adds a comma list.
+      # The runner refuses to demote while an account has no token; PLEX_IGNORE_ACCOUNTS
+      # lists account ids (from the server's /accounts) to leave out.
+      PLEX_USER_TOKENS: "${PLEX_USER_TOKENS:-}"
+      PLEX_DISCOVER_USERS: "${PLEX_DISCOVER_USERS:-1}"
+      PLEX_IGNORE_ACCOUNTS: "${PLEX_IGNORE_ACCOUNTS:-}"
+      PLEX_TV_URL: "${PLEX_TV_URL:-https://plex.tv}"
       SONARR_URL: "${TIERING_SONARR_URL:?set TIERING_SONARR_URL in .env}"
       SONARR_API_KEY: "${SONARR_API_KEY}"
       RADARR_URL: "${TIERING_RADARR_URL:?set TIERING_RADARR_URL in .env}"
@@ -208,5 +217,8 @@ services:
   # The webhook container reads library files too (audits, duplicate cleanup), so
   # it needs the mount at the same path to follow the symlinks.
   arr-webhook:
+    environment:
+      # media_share follows an offloaded title's symlink only into this root.
+      TIERFS_MOUNT: "${TIERFS_MOUNT:?set TIERFS_MOUNT in .env}"
     volumes:
       - "${TIERFS_MOUNT:?set TIERFS_MOUNT in .env}:${TIERFS_MOUNT:?set TIERFS_MOUNT in .env}:ro,rslave"

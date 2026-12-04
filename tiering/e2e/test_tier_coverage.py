@@ -284,8 +284,13 @@ def test_a_short_remote_outage_is_a_clean_error_and_then_recovers(stack, down):
     assert os.path.islink(f["disk"])
     assert not [e for e in kinds(stack, f) if "lost" in e]
     stack.remote_ctl()
-    # no restart: the player keeps retrying, and the file reads right once WANT_SPACING (60 s)
-    # between wanted tries has passed. A row left in back-off (RETRY_DELAY 300 s) or stuck fails here.
+    comes_back_once_the_remote_does(stack, f)
+
+
+def comes_back_once_the_remote_does(stack, f):
+    """No restart: the player keeps retrying, and the file reads right once WANT_SPACING (60 s)
+    since the last failed wanted try has passed (a read before that waits TIERFS_WAIT_S and gets
+    an error). A row left in back-off (RETRY_DELAY 300 s), failed or stuck fails here."""
     got = {}
 
     def reads_right():
@@ -306,11 +311,13 @@ def test_a_short_remote_outage_is_a_clean_error_and_then_recovers(stack, down):
 
 @needs_real_mount  # the emulated mount raises no player waits: a flagged promote there only retries
 @pytest.mark.parametrize("down", [503, "reset"])
-@defect("a remote that stays down while a player retries ends READ_ERROR_LIMIT (3) promotes on a "
-        "read error: the row is failed 'promote_unreadable_remote', then the lost path "
-        "(lost_exact_file) deletes the arr's file and asks for a new one, though every article "
-        "is still on both providers. The outage is the WebDAV remote's, not Usenet's")
 def test_a_long_remote_outage_does_not_lose_the_file(stack, down):
+    """The WebDAV remote stays down while a player keeps retrying, until READ_ERROR_LIMIT (3)
+    promotes in a row have ended on a read error. The outage is the remote's, not Usenet's: every
+    article is still on both providers. Those strikes span minutes, far less than
+    READ_ERROR_SPAN_S, so the row is not failed 'promote_unreadable_remote' and the lost path
+    (lost_exact_file) never deletes the arr's file. When the remote is back the file plays and
+    comes back whole."""
     f = stack.add("m", MOVIE)
     offloaded(stack, f)
     stack.remote_ctl(down=down)
@@ -328,13 +335,14 @@ def test_a_long_remote_outage_does_not_lose_the_file(stack, down):
 
     S.wait_until(player_keeps_trying, 120, poll=0, what=lambda: "the third promote read error\n"
                  + stack.log_tail(25))
-    time.sleep(8)  # the lost path acts once the row is failed
+    time.sleep(8)  # the lost path would act once the row is failed
     ks = kinds(stack, f)
-    must(not [e for e in ks if "lost" in e or "unreadable" in e], ks)
-    must(stack.state_of(f) in ("offloaded", "promoting"), stack.row(f))
-    must(stack.radarr.deleted == [] and stack.radarr.commands == [], stack.radarr.commands)
+    assert ks.count("promote_read_error") >= 3, ks
+    assert not [e for e in ks if "lost" in e or "unreadable" in e], ks
+    assert stack.state_of(f) in ("offloaded", "promoting"), stack.row(f)
+    assert stack.radarr.deleted == [] and stack.radarr.commands == [], stack.radarr.commands
     stack.remote_ctl()
-    assert stack.player_read(f, timeout=60) == f["sha256"]
+    comes_back_once_the_remote_does(stack, f)
 
 
 @needs_real_mount  # a flagged promote needs the player waits of the real mount

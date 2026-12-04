@@ -102,6 +102,10 @@ class FakeState:
     def kv_set(self, db, key, value):
         self.kv[key] = json.loads(json.dumps(value))
 
+    def kv_update(self, db, key, fn, default=None):
+        self.kv[key] = json.loads(json.dumps(fn(self.kv.get(key, default))))
+        return self.kv[key]
+
     def last_plays(self, db):
         return dict(self.plays_seen)
 
@@ -242,6 +246,7 @@ def test_live_session_then_episodes_after_it_then_watched_then_rest(tmp_path, mo
     # can be recorded just before or just after the queue's first promote. The queue keeps its order.
     assert sorted(ops) == ["e20", "e30", "e40", "e50", "m99"]
     assert "e30" in w.runner.want_last
+    # the playing episode (e30) is the want; then the ones after it, then the earlier ones
     assert [o for o in ops if o != "e30"] == ["e20", "e50", "e40", "m99"]
 
 

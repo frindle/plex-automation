@@ -53,7 +53,7 @@ def record_activity(category, summary):
                 'summary': summary,
             }) + '\n')
     except OSError as e:
-        log.debug(f'activity log write failed: {e}')
+        log.debug(f'activity log write failed: {type(e).__name__}')
 
 # ── LLM advisor (env-gated: LLM_DECISIONS=off|shadow|enforce, default off; LLM_MODE_<KIND> per kind) ──
 # llm_advisor.advise() returns rules_action untouched when off. A missing or
@@ -88,7 +88,7 @@ def _llm_advise(kind, facts, rules_action, info=None):
     try:
         action = llm_advisor.advise(kind, facts, rules_action, record=_llm_record, info=info)
     except Exception as e:  # noqa: BLE001
-        log.warning(f'[llm] advise({kind}) failed: {e}')
+        log.warning(f'[llm] advise({kind}) failed: {type(e).__name__}')
         return rules_action
     return action if isinstance(action, str) else rules_action
 
@@ -111,20 +111,21 @@ def _late_gate(source, download_id, title, facts, rules_action, upgrade_label, p
             if _llm_mode('upgrade_gate') != 'enforce' or action == rules_action:
                 return
             if action == 'reject':
-                log.warning(f"{source}: late LLM reject of upgrade grab {download_id} ({title})")
+                log.warning(f"{source}: late LLM reject of upgrade grab {download_id}")
                 deluge_login()
-                remove_torrent(download_id, remove_data=True)
-                record_activity('llm-reject-late', f'{source}: upgrade grab "{title}" rejected late by LLM advisor')
+                remove_torrent(download_id, remove_data=True, quiet_names=True)
+                record_activity('llm-reject-late', f'{source}: upgrade grab {download_id} rejected late by LLM advisor')
             elif action == 'throttle' and rules_action == 'allow':
                 deluge_login()
                 ensure_label_exists_named(upgrade_label)
                 set_torrent_label(download_id, upgrade_label)
                 session.post(f'{DELUGE_URL}/json',
                              json={'method': 'core.queue_bottom', 'params': [[download_id]], 'id': 11}, timeout=10)
-                record_activity('llm-throttle-late', f'{source}: upgrade grab "{title}" throttled late by LLM advisor')
+                record_activity('llm-throttle-late', f'{source}: upgrade grab {download_id} throttled late by LLM advisor')
+                _cap_new_upgrade_grab(source, download_id)      # it just joined the lane: same cap as at grab time
             return
     except Exception as e:  # noqa: BLE001
-        log.error(f"{source}: late LLM gate failed: {e}")
+        log.error(f"{source}: late LLM gate failed: {type(e).__name__}")
 
 
 def _llm_tags(name):
@@ -249,7 +250,7 @@ def _grab_freeleech(source, data, download_id):
                 if bits is None:
                     bits = 0  # a grab record with no flags is a plain release
         except Exception as e:  # noqa: BLE001
-            log.info(f'{source}: indexerFlags lookup failed for {download_id}: {e}')
+            log.info(f'{source}: indexerFlags lookup failed for {download_id}: {type(e).__name__}')
     return _freeleech(bits, flag_map)
 
 
@@ -315,7 +316,7 @@ def _existing_file_facts(source, data):
             return {}
         return _file_facts(f)
     except Exception as e:  # noqa: BLE001
-        log.info(f'{source}: existing-file lookup failed: {e}')
+        log.info(f'{source}: existing-file lookup failed: {type(e).__name__}')
         return {}
 
 
@@ -352,7 +353,7 @@ def _grab_seeders(download_id, polls=None, poll_s=None):
             if isinstance(n, int) and not isinstance(n, bool) and n >= 0:
                 return n
     except Exception as e:  # noqa: BLE001
-        log.info(f'seeders lookup failed for {download_id}: {e}')
+        log.info(f'seeders lookup failed for {download_id}: {type(e).__name__}')
     return None
 
 
@@ -375,7 +376,7 @@ def _grab_total_size_gb(download_id, polls=None, poll_s=None):
             if isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0:
                 return round(n / (1024 ** 3), 2)
     except Exception as e:  # noqa: BLE001
-        log.info(f'size lookup failed for {download_id}: {e}')
+        log.info(f'size lookup failed for {download_id}: {type(e).__name__}')
     return None
 
 
@@ -390,7 +391,7 @@ def _upgrade_gate_extra(source, data, download_id, facts=None):
             if llm_decide.sdr_surround_exception_possible(dict(facts, **extra)):
                 extra['hdr_surround_available'] = _hdr_surround_available(source, data, facts.get('quality'))
         except Exception as e:  # noqa: BLE001
-            log.info(f'{source}: HDR 5.1 lookup skipped: {e}')
+            log.info(f'{source}: HDR 5.1 lookup skipped: {type(e).__name__}')
     return extra
 
 
@@ -423,7 +424,7 @@ def _hdr_surround_available(source, data, candidate_quality):
         r.raise_for_status()
         releases = r.json() or []
     except Exception as e:  # noqa: BLE001
-        log.info(f'{source}: HDR 5.1 release search failed: {e}')
+        log.info(f'{source}: HDR 5.1 release search failed: {type(e).__name__}')
         return None
     want = llm_decide._res(candidate_quality) or 0
     for rel in releases:
@@ -824,7 +825,7 @@ def _arr_wait_command(url, key, cmd_id, wait_s=None):
             r.raise_for_status()
             status = (r.json() or {}).get('status')
         except Exception as e:  # noqa: BLE001
-            log.warning(f'command {cmd_id} status read failed: {e}')
+            log.warning(f'command {cmd_id} status read failed: {type(e).__name__}')
             return None
         if status in _ARR_COMMAND_DONE:
             return status
@@ -844,11 +845,17 @@ def radarr_wants_search(movie):
     return bool(movie.get('isAvailable'))
 
 
-def _sonarr_wanted_series_ids():
-    """Series with at least one monitored episode below cutoff or missing, from Sonarr's wanted lists."""
+def _radarr_has_file(movie):
+    """The movie record has a file (so a search for it is an upgrade, not a missing-item search)."""
+    return bool(isinstance(movie, dict) and (movie.get('hasFile') or movie.get('movieFile')))
+
+
+def _sonarr_wanted_series_ids(kinds=('cutoff', 'missing')):
+    """Series with at least one monitored episode below cutoff or missing, from Sonarr's wanted lists
+    (kinds=('missing',): only series with a monitored missing episode)."""
     ids = set()
     hdr = {'X-Api-Key': SONARR_API_KEY}
-    for kind in ('cutoff', 'missing'):
+    for kind in kinds:
         page = 1
         while True:
             r = requests.get(f'{SONARR_URL}/api/v3/wanted/{kind}', headers=hdr, timeout=60,
@@ -863,8 +870,9 @@ def _sonarr_wanted_series_ids():
     return ids
 
 
-def _sonarr_series_wants_search(series_id):
-    """After a refresh: is this series still monitored with a file below cutoff or a missing episode?"""
+def _sonarr_series_wants_search(series_id, missing_only=False):
+    """After a refresh: is this series still monitored with a file below cutoff or a missing episode?
+    missing_only: only a missing episode counts."""
     hdr = {'X-Api-Key': SONARR_API_KEY}
     r = requests.get(f'{SONARR_URL}/api/v3/series/{series_id}', headers=hdr, timeout=15)
     r.raise_for_status()
@@ -874,16 +882,18 @@ def _sonarr_series_wants_search(series_id):
     stats = series.get('statistics') or {}
     if (stats.get('episodeFileCount') or 0) < (stats.get('episodeCount') or 0):
         return True
+    if missing_only:
+        return False
     r = requests.get(f'{SONARR_URL}/api/v3/episodefile', headers=hdr, params={'seriesId': series_id},
                      timeout=30)
     r.raise_for_status()
     return any(isinstance(f, dict) and f.get('qualityCutoffNotMet') for f in (r.json() or []))
 
 
-def refresh_and_confirm(service, ids):
+def refresh_and_confirm(service, ids, missing_only=False):
     """Refresh `ids` in Radarr/Sonarr (metadata plus disk rescan), wait for it, then re-check each one.
     Returns the ids that still want a search, or None when the refresh failed or ran past the wait (the
-    caller then searches nothing)."""
+    caller then searches nothing). missing_only: only an item that is still missing is kept."""
     if not ids:
         return []
     if service == 'radarr':
@@ -895,7 +905,7 @@ def refresh_and_confirm(service, ids):
         r.raise_for_status()
         cmd_id = (r.json() or {}).get('id')
     except Exception as e:  # noqa: BLE001
-        log.warning(f'{service}: refresh before upgrade search failed to start: {e}')
+        log.warning(f'{service}: refresh before upgrade search failed to start: {type(e).__name__}')
         return None
     status = _arr_wait_command(url, key, cmd_id) if cmd_id else None
     if status != 'completed':
@@ -908,11 +918,14 @@ def refresh_and_confirm(service, ids):
             if service == 'radarr':
                 r = requests.get(f'{RADARR_URL}/api/v3/movie/{item}', headers={'X-Api-Key': key}, timeout=15)
                 r.raise_for_status()
-                ok = radarr_wants_search(r.json())
+                movie = r.json()
+                ok = radarr_wants_search(movie) and not (missing_only and _radarr_has_file(movie))
+            elif missing_only:
+                ok = _sonarr_series_wants_search(item, missing_only=True)
             else:
                 ok = _sonarr_series_wants_search(item)
         except Exception as e:  # noqa: BLE001
-            log.warning(f'{service}: re-check of {item} after refresh failed ({e}); not searching it')
+            log.warning(f'{service}: re-check of {item} after refresh failed ({type(e).__name__}); not searching it')
             ok = False
         if ok:
             keep.append(item)
@@ -1938,10 +1951,12 @@ def rar_extract_scheduler():
 
 # remove_torrent result: the seed floor blocked the removal, retry later
 DEFERRED = 'deferred'
-def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=False, outcome=None, active_ok=False):
-    """never_finished_ok: explicit opt-in used only by the stuck-downloads never-complete path. It skips the
+def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=False, outcome=None, active_ok=False,
+                   quiet_names=False):
+    """never_finished_ok: explicit opt-in used only by the stuck-downloads never-complete path and the offloaded re-grab drop. It skips the
     upload-based seed floor for a torrent that never finished (is_finished False, seeding_time 0); every other
-    caller keeps the floor. outcome: optional dict, filled with files_deleted (bool) when the removal happens.
+    caller keeps the floor. quiet_names: the log, activity and removal-log lines carry the hash only (no release
+    name, no save path). outcome: optional dict, filled with files_deleted (bool) when the removal happens.
     active_ok: skip the active-seeding guard (a torrent that uploaded within SEED_ACTIVE_DAYS is deferred);
     for callers that must remove regardless. The guard is also skipped for a never-seeded partial and for a torrent
     the tracker reports unregistered."""
@@ -2022,10 +2037,10 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
     if never_finished_ok and st == 0 and info.get('is_finished') is False:
         never = True
     if st is None or (st < SEED_DAYS * 86400 and not never):
-        name = info.get('name')
+        named = '' if quiet_names else f' ({info.get("name")})'
         days = 'unknown' if st is None else f'{round(st / 86400, 1)}d'
-        log.warning(f'Seed floor {torrent_hash} ({name}): seeded {days} < {SEED_DAYS}d - removal deferred')
-        record_activity('seed-floor', f'torrent {torrent_hash} ({name}) deferred - seeded {days} < {SEED_DAYS}d')
+        log.warning(f'Seed floor {torrent_hash}{named}: seeded {days} < {SEED_DAYS}d - removal deferred')
+        record_activity('seed-floor', f'torrent {torrent_hash}{named} deferred - seeded {days} < {SEED_DAYS}d')
         return DEFERRED
 
     # Active-seeding guard: past the floor, a torrent that uploaded within SEED_ACTIVE_DAYS stays. Deluge reports
@@ -2060,9 +2075,10 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
             record_activity('library-guard', f'torrent {torrent_hash} data-delete downgraded to keep-data (save_path unknown)')
             remove_data = False
         elif is_library_path(info.get('save_path')):
-            save_path = info['save_path']
-            log.warning(f'Library-seed guard {torrent_hash}: seed obligation skipped (library {save_path}) — keeping files')
-            record_activity('library-guard', f'torrent {torrent_hash} data-delete downgraded to keep-data (library save_path {save_path})')
+            shown = '' if quiet_names else f' {info["save_path"]}'
+            log.warning(f'Library-seed guard {torrent_hash}: seed obligation skipped (library{shown}) — keeping files')
+            record_activity('library-guard',
+                            f'torrent {torrent_hash} data-delete downgraded to keep-data (library save_path{shown})')
             remove_data = False
 
     samples, rsets = ([], []) if remove_data else _keep_data_cleanup_plan(torrent_hash)
@@ -2088,7 +2104,7 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
     if outcome is not None:
         outcome['files_deleted'] = bool(remove_data)
     log.info(f'Removed torrent {torrent_hash}' + (' and deleted files' if remove_data else ' (files left on disk)'))
-    log_removal(traceback.extract_stack(limit=2)[0].name, torrent_hash, info.get('name'),
+    log_removal(traceback.extract_stack(limit=2)[0].name, torrent_hash, None if quiet_names else info.get('name'),
                 'files deleted' if remove_data else 'files kept',
                 {'remove_data': remove_data, 'seeding_days': round(st / 86400, 1), 'seeding_time_s': st})
     return True
@@ -3521,12 +3537,54 @@ def cleanup_unpacked_torrents():
         log.error(f'Unpacked-torrent cleanup failed: {e}')
 
 
+class UpgradeStateUnreadable(Exception):
+    """The upgrade state file exists but can't be read as a JSON object (after a short retry). Nothing may write
+    over it: the caller fails closed (no search, no count, no drop decision)."""
+
+
+UPGRADE_STATE_READ_TRIES = 5
+UPGRADE_STATE_READ_DELAY = 0.2
+
+
+_USENET_STATE_MAPS = ('usenet_counted', 'usenet_counted_src', 'usenet_lane', 'usenet_pending_drop', 'usenet_deciding')
+
+
+def _usenet_state_shape_ok(st):
+    """The Usenet maps of a loaded state are objects (or absent/null); pending-drop and deciding entries are
+    objects."""
+    for key in _USENET_STATE_MAPS:
+        v = st.get(key)
+        if v is not None and not isinstance(v, dict):
+            return False
+    return all(isinstance(e, dict) for key in ('usenet_pending_drop', 'usenet_deciding')
+               for e in (st.get(key) or {}).values())
+
+
 def _load_upgrade_state():
-    try:
-        with open(UPGRADE_STATE_PATH) as f:
-            return _json.load(f)
-    except (FileNotFoundError, ValueError):
-        return {}
+    """The upgrade state dict. A missing file is an empty state. A file that exists but doesn't parse as a JSON
+    object (an outside writer mid-write, a disk error) is read again for about a second, then raises
+    UpgradeStateUnreadable: an empty dict here would be saved back over the real quota, lane and cursors. The
+    Usenet maps (_USENET_STATE_MAPS) must be objects (or absent/null), and the pending-drop and deciding entries
+    objects too; any other shape is unreadable the same way (fail closed, never a crash in a reader)."""
+    err = None
+    for attempt in range(UPGRADE_STATE_READ_TRIES):
+        try:
+            with open(UPGRADE_STATE_PATH) as f:
+                st = _json.load(f)
+            if isinstance(st, dict):
+                if _usenet_state_shape_ok(st):
+                    return st
+                err = 'unexpected structure'
+            else:
+                err = 'not a JSON object'
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as e:
+            err = type(e).__name__
+        if attempt + 1 < UPGRADE_STATE_READ_TRIES:
+            time.sleep(UPGRADE_STATE_READ_DELAY)
+    log.error(f'[upgrade-batches] upgrade state unreadable ({err}); not using or overwriting it')
+    raise UpgradeStateUnreadable(err)
 
 def _load_seed_state():
     try:
@@ -3536,11 +3594,66 @@ def _load_seed_state():
         return {}
 
 def _save_upgrade_state(state):
+    """Write the whole state atomically: a temp file in the same folder, then os.replace. A reader (the
+    scheduler, the gate, an ops job) sees the old file or the new one, never a truncated one. The file keeps
+    its mode (and its owner, where allowed); a new file gets the usual mode minus the umask. True when saved,
+    False when the write failed (logged with the error type only)."""
+    path = UPGRADE_STATE_PATH
+    tmp = None
     try:
-        with open(UPGRADE_STATE_PATH, 'w') as f:
+        try:
+            old = os.stat(path)
+        except FileNotFoundError:
+            old = None
+        tmp = os.path.join(os.path.dirname(os.path.abspath(path)),
+                           f'.{os.path.basename(path)}.{os.getpid()}.{os.urandom(4).hex()}.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        with os.fdopen(fd, 'w') as f:
             _json.dump(state, f)
-    except Exception as e:
-        log.warning(f'[upgrade-batches] failed to persist state: {e}')
+            f.flush()
+            os.fsync(f.fileno())
+        if old is not None:
+            os.chmod(tmp, stat.S_IMODE(old.st_mode))
+            try:
+                os.chown(tmp, old.st_uid, old.st_gid)
+            except OSError:
+                pass        # not allowed (not root): the file is ours anyway
+        os.replace(tmp, path)
+        tmp = None
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'[upgrade-batches] failed to persist state: {type(e).__name__}')
+        return False
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+# Lock order: _upgrade_gate_lock, then _upgrade_state_lock, never the reverse. The state lock guards one
+# read-modify-write of the state file and is never held across HTTP. The gate lock (defined with the lane code)
+# is held across a whole lane decision, lane read included.
+_upgrade_state_lock = threading.RLock()
+
+
+def _update_upgrade_state_checked(mutate):
+    """The one way to write the upgrade state file: under the lock, re-read it from disk, let `mutate(state)`
+    change only what the caller owns, save, and return (state, saved). A caller that read the file earlier (a
+    bulk search waits minutes in between) never writes its stale copy back over another writer's keys. Raises
+    UpgradeStateUnreadable (nothing written) when the file can't be read. Never hold anything slow (HTTP,
+    SABnzbd, Deluge) inside `mutate`."""
+    with _upgrade_state_lock:
+        state = _load_upgrade_state()
+        mutate(state)
+        saved = _save_upgrade_state(state) is not False
+        return state, saved
+
+
+def _update_upgrade_state(mutate):
+    """_update_upgrade_state_checked for callers that only need the state (a failed save is logged there)."""
+    return _update_upgrade_state_checked(mutate)[0]
 
 def weekly_quota_state(state, now=None):
     """Shared radarr+sonarr upgrade quota for the rolling 7-day window.
@@ -3548,7 +3661,7 @@ def weekly_quota_state(state, now=None):
     Reads the top-level 'quota' entry ({'count': int, 'week_start': ISO-8601})
     from the upgrade state dict. When the key is absent, or week_start is
     unparseable, or at least 7 days have elapsed since it, the window has
-    expired and a FRESH {'count': 0, 'week_start': <now>} entry is returned as
+    expired (also when 'count' is not an int) and a FRESH {'count': 0, 'week_start': <now>} entry is returned as
     a new dict -- the passed-in state is never mutated. Otherwise the existing
     entry is returned unchanged. `now` defaults to a naive-UTC clock (same
     convention as upgrade_batch_due). Callers check remaining capacity via
@@ -3559,6 +3672,9 @@ def weekly_quota_state(state, now=None):
     entry = (state or {}).get('quota')
     if not isinstance(entry, dict):
         return fresh
+    count = entry.get('count')
+    if not isinstance(count, int) or isinstance(count, bool):
+        return fresh  # a count that is not a number (outside edit): window expired, so the poll is never wedged
     try:
         week_start = datetime.fromisoformat(entry.get('week_start'))
     except (TypeError, ValueError):
@@ -3575,9 +3691,10 @@ def record_upgrades_found(state, n):
     persists via _save_upgrade_state. Does NOT enforce the cap itself --
     callers check WEEKLY_UPGRADE_QUOTA - entry['count'] before deciding
     whether to run a pass."""
-    entry = weekly_quota_state(state)
-    state['quota'] = {'count': entry.get('count', 0) + n, 'week_start': entry['week_start']}
-    _save_upgrade_state(state)
+    def add(st):
+        entry = weekly_quota_state(st)
+        st['quota'] = {'count': entry.get('count', 0) + n, 'week_start': entry['week_start']}
+    state.update(_update_upgrade_state(add))
 
 def _save_seed_state(state):
     try:
@@ -4389,11 +4506,24 @@ def cleanup_sonarr_queue_dupes(series_id=None, dry_run=False):
 
 # ── Pushover ─────────────────────────────────────────────────────────────────
 
+def push_configured():
+    """True when a push can reach a phone from here (both Pushover credentials are set)."""
+    return bool(PUSHOVER_TOKEN and PUSHOVER_USER)
+
+
+def log_alert_reach():
+    """One line at start: can an alert reach a phone, or only the digest page. Never logs a credential."""
+    if push_configured():
+        log.info('alert reach: alerts can reach a phone (push credentials are present)')
+    else:
+        log.warning('alert reach: alerts reach only the digest page: no push credentials, nobody is pushed')
+
+
 def send_pushover(title, message, url=None):
-    """Fire a Pushover notification. No-op if credentials aren't set."""
-    if not (PUSHOVER_TOKEN and PUSHOVER_USER):
+    """Fire a Pushover notification. No-op if credentials aren't set. True when Pushover took it."""
+    if not push_configured():
         log.info(f'[pushover] skip (no creds): {title} — {message[:80]}')
-        return
+        return False
     payload = {
         'token': PUSHOVER_TOKEN,
         'user':  PUSHOVER_USER,
@@ -4406,8 +4536,10 @@ def send_pushover(title, message, url=None):
         r = requests.post('https://api.pushover.net/1/messages.json', data=payload, timeout=10)
         if not r.ok:
             log.warning(f'[pushover] HTTP {r.status_code}: {r.text[:200]}')
+        return bool(r.ok)
     except Exception as e:
         log.warning(f'[pushover] send failed: {e}')
+        return False
 
 # ── importBlocked queue handler ─────────────────────────────────────────────
 # Root cause of the dupe wall: Radarr/Sonarr grab an upgrade, download completes,
@@ -5587,23 +5719,31 @@ def handle_import_relabel(data, source):
 
 
 def is_upgrade_sonarr(data):
-    """Check if this grab is an upgrade by seeing if the episode already has a file."""
+    """An upgrade only when EVERY episode the grab covers already has a file (one lookup per episode). A pack
+    with any missing episode is a new grab, whichever episode is missing (first, last or middle): it is never
+    throttled, counted, set Low or dropped as an upgrade, and goes through the offload check like any new grab.
+    Owner rule: missing is never held back, so a mixed pack counts as missing. No episodes, an episode without
+    an id, or a lookup error is also new (the error is logged by type only). The offload check then routes a pack
+    whose only missing episodes are offloaded back to the upgrade path (grab_target_offloaded 'upgrade')."""
     try:
-        episodes = data.get('episodes', [])
+        episodes = data.get('episodes') or []
         if not episodes:
             return False
-        episode_id = episodes[0].get('id')
-        if not episode_id:
-            return False
-        r = requests.get(
-            f"{SONARR_URL}/api/v3/episode/{episode_id}",
-            headers={'X-Api-Key': SONARR_API_KEY},
-            timeout=10
-        )
-        r.raise_for_status()
-        return r.json().get('hasFile', False)
-    except Exception as e:
-        log.error(f"Sonarr upgrade check failed: {e}")
+        for ep in episodes:
+            episode_id = ep.get('id') if isinstance(ep, dict) else None
+            if not episode_id:
+                return False
+            r = requests.get(
+                f"{SONARR_URL}/api/v3/episode/{episode_id}",
+                headers={'X-Api-Key': SONARR_API_KEY},
+                timeout=10
+            )
+            r.raise_for_status()
+            if not (r.json() or {}).get('hasFile'):
+                return False
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.error(f"Sonarr upgrade check failed: {type(e).__name__}")
         return False
 
 def is_upgrade_radarr(data):
@@ -5630,8 +5770,8 @@ def is_upgrade_radarr(data):
         if movie.get('hasFile'):
             return 'upgrade'
         return None
-    except Exception as e:
-        log.error(f"Radarr upgrade check failed: {e}")
+    except Exception as e:  # noqa: BLE001
+        log.error(f"Radarr upgrade check failed: {type(e).__name__}")
         return None
 
 # How long the grab-time dedupe will wait for the *arr to have written its
@@ -5703,7 +5843,7 @@ def dedupe_grabbed_release(source, download_id):
             log.info(f'{source}: grab-time dedupe dropped {removed} duplicate download(s)')
         return removed
     except Exception as e:
-        log.error(f'{source}: grab-time dedupe failed for {download_id[:8]}: {e}')
+        log.error(f'{source}: grab-time dedupe failed for {download_id[:8]}: {type(e).__name__}')
         return 0
 
 
@@ -5768,7 +5908,7 @@ def label_blank_sonarr_grab(download_id):
             ensure_label_exists_named('sonarr')
             set_torrent_label(download_id, 'sonarr')
     except Exception as e:
-        log.error(f'Sonarr: failed to label blank grab {download_id}: {e}')
+        log.error(f'Sonarr: failed to label blank grab {download_id}: {type(e).__name__}')
 
 
 def handle_grab(data, source):
@@ -5780,6 +5920,12 @@ def handle_grab(data, source):
     download_id = (data.get('downloadId') or '').lower()
     if not download_id:
         log.warning(f"{source}: On Grab but no downloadId, skipping")
+        return
+
+    # A Usenet grab has no Deluge torrent: none of the Deluge-only steps below apply to it.
+    if sab_hold.is_usenet_id(download_id):
+        _start_grab_identity_check(data, source)
+        handle_usenet_grab(data, source, download_id)
         return
 
     # Label blank/missing Sonarr categories before any upgrade logic
@@ -5795,9 +5941,15 @@ def handle_grab(data, source):
         upgrade = is_upgrade_radarr(data)
 
     if not upgrade:
-        log.info(f"{source}: grab {download_id} is a new release, not throttling")
-        prioritize_new_grab(source, download_id)
-        return
+        offload = drop_offloaded_regrab(data, source, download_id)
+        if offload is True:
+            return
+        if offload != 'upgrade':
+            log.info(f"{source}: grab {download_id} is a new release, not throttling")
+            prioritize_new_grab(source, download_id)
+            return
+        # Every missing episode it covers is offloaded: it brings nothing genuinely missing, so it is an upgrade
+        # (size rule, advisor, relabel: counted, quota and lane as any upgrade).
 
     # Only throttle if release is over 10GB
     release = data.get('release') or {}
@@ -5833,14 +5985,14 @@ def handle_grab(data, source):
         threading.Thread(target=_late_gate, args=(source, download_id, title, facts, rules_action, up_label),
                          daemon=True, name='llm-late-gate').start()
     if action == 'reject':
-        log.warning(f"{source}: LLM rejected upgrade grab {download_id} ({title})")
+        log.warning(f"{source}: LLM rejected upgrade grab {download_id}")
         time.sleep(3)
         try:
             deluge_login()
-            remove_torrent(download_id, remove_data=True)
-            record_activity('llm-reject', f'{source}: upgrade grab "{title}" rejected by LLM advisor')
+            remove_torrent(download_id, remove_data=True, quiet_names=True)
+            record_activity('llm-reject', f'{source}: upgrade grab {download_id} rejected by LLM advisor')
         except Exception as e:
-            log.error(f"{source}: reject failed: {e}")
+            log.error(f"{source}: reject failed: {type(e).__name__}")
         return
 
     if size_gb is not None and size_gb < 10 and action != 'throttle':
@@ -5889,8 +6041,8 @@ def handle_grab(data, source):
                 log.info(f"{source}: in-flight grab {download_id} already labeled correctly")
             if existing_save_path and not existing_save_path.startswith(downloads_root):
                 log.error(
-                    f"{source}: in-flight grab {download_id} has save_path "
-                    f"'{existing_save_path}' outside {downloads_root} — investigate"
+                    f"{source}: in-flight grab {download_id} has a save_path outside the downloads root — "
+                    f"investigate"
                 )
             # Already in the lane, so still worth a scoped dedupe: a re-fired
             # webhook is a free second chance at a grab whose first webhook
@@ -5923,9 +6075,9 @@ def handle_grab(data, source):
                         json={'name': scan_cmd, 'path': save_path, 'importMode': 'copy', 'downloadClientId': download_id},
                         timeout=15,
                     )
-                    log.info(f"{source}: fired {scan_cmd} on {save_path}")
+                    log.info(f"{source}: fired {scan_cmd} for {download_id}")
             except Exception as e:
-                log.error(f"{source}: revive rescan failed: {e}")
+                log.error(f"{source}: revive rescan failed: {type(e).__name__}")
             return
         ensure_label_exists_named(upgrade_label)
         set_torrent_label(download_id, upgrade_label)
@@ -5941,7 +6093,7 @@ def handle_grab(data, source):
         dedupe_grabbed_release(source, download_id)
         _cap_new_upgrade_grab(source, download_id)
     except Exception as e:
-        log.error(f"{source}: failed to label upgrade torrent: {e}")
+        log.error(f"{source}: failed to label upgrade torrent: {type(e).__name__}")
 
 def ensure_label_exists_named(label):
     resp = session.post(
@@ -5987,10 +6139,15 @@ def radarr_lane_movie_ids():
     return ids
 
 
-def radarr_bulk_search(limit=None):
+def radarr_bulk_search(limit=None, missing_only=False):
     """Trigger a bounded yearly-upgrade pass over monitored Radarr movies.
     `limit` (the free upgrade-lane slots) shrinks the pass below
     UPGRADE_BATCH_SIZE so a search can't grab more than the lane can take.
+
+    missing_only=True (the scheduler's missing half, every poll, never
+    capped by the lane): only monitored, available movies with no file, walked by
+    their own cursor ('radarr_missing'); no lane read (a missing movie is
+    never an upgrade). Offloaded movies are still skipped.
 
     Instead of searching the ENTIRE catalog in one go (which makes Radarr push
     every accepted release to Deluge back-to-back and trips private-tracker
@@ -6002,10 +6159,11 @@ def radarr_bulk_search(limit=None):
     cursor plus a fresh last_run timestamp are persisted back through
     _save_upgrade_state so successive passes walk the whole catalog over time.
     """
-    log.info('Running monthly Radarr bulk search for upgrades...')
+    log.info('Running monthly Radarr bulk search for ' + ('missing movies only...' if missing_only else 'upgrades...'))
+    state_key = 'radarr_missing' if missing_only else 'radarr'
     try:
         state = _load_upgrade_state()
-        entry = state.get('radarr', {}) or {}
+        entry = state.get(state_key, {}) or {}
         movies_r = requests.get(
             f'{RADARR_URL}/api/v3/movie',
             headers={'X-Api-Key': RADARR_API_KEY},
@@ -6019,26 +6177,31 @@ def radarr_bulk_search(limit=None):
         ordered = sort_ids_by_year_desc(monitored)
         movie_ids = [m['id'] for m in ordered]
         # Only movies below cutoff (or missing) are worth a search: at cutoff Radarr rejects every release.
-        wanted = {m['id'] for m in monitored if radarr_wants_search(m)}
+        wanted = {m['id'] for m in monitored
+                  if radarr_wants_search(m) and not (missing_only and _radarr_has_file(m))}
         # A movie whose upgrade is already in the throttled lane is invisible
         # to Radarr's own queue check (the relabel hides it), so searching it
         # makes Radarr re-grab the SAME release -- a fresh tracker snatch of a
         # torrent we already hold, with no extra seed time. Skip those.
-        try:
-            in_lane = radarr_lane_movie_ids()
-        except Exception as e:
-            # Fail closed: without the lane view a search would re-snatch.
-            log.error(f'Radarr bulk search: cannot read upgrade lane ({e}); '
-                      f'skipping this pass without advancing the cursor')
-            return
+        # (A missing movie has no upgrade in the lane: nothing to skip.)
+        in_lane = set()
+        if not missing_only:
+            try:
+                in_lane = radarr_lane_movie_ids()
+            except Exception as e:  # noqa: BLE001
+                # Fail closed: without the lane view a search would re-snatch.
+                log.error(f'Radarr bulk search: cannot read upgrade lane ({type(e).__name__}); '
+                          f'skipping this pass without advancing the cursor')
+                return
         batch, next_cursor = pick_upgrade_batch(movie_ids, entry.get('cursor', 0), _pass_size(limit),
                                                 wanted, in_lane)
         # Refresh + rescan first, then search only what still needs it after that.
-        confirmed = refresh_and_confirm('radarr', batch)
+        confirmed = (refresh_and_confirm('radarr', batch, missing_only=True) if missing_only
+                     else refresh_and_confirm('radarr', batch))
         if confirmed is None:
             log.warning('Radarr bulk search: refresh failed; skipping this pass without advancing the cursor')
             return
-        batch = confirmed
+        batch = skip_missing_offloads('Radarr', confirmed, {m['id']: m.get('path') for m in monitored})
         log.info(f'Radarr bulk search: {len(batch)} of {len(wanted)} upgradable movies this pass '
                  f'(cursor -> {next_cursor})')
         try:
@@ -6055,12 +6218,12 @@ def radarr_bulk_search(limit=None):
             log.info(f'Radarr bulk search pass ({len(batch)} movies) queued: id {r.json().get("id")}')
         except _NoSearch:
             pass
-        except Exception as e:
-            log.error(f'Radarr bulk search pass failed: {e}')
-        state['radarr'] = {'cursor': next_cursor, 'last_run': datetime.now(timezone.utc).isoformat()}
-        _save_upgrade_state(state)
-    except Exception as e:
-        log.error(f'Radarr bulk search failed: {e}')
+        except Exception as e:  # noqa: BLE001
+            log.error(f'Radarr bulk search pass failed: {type(e).__name__}')
+        done = {'cursor': next_cursor, 'last_run': datetime.now(timezone.utc).isoformat()}
+        _update_upgrade_state(lambda st: st.__setitem__(state_key, done))
+    except Exception as e:  # noqa: BLE001
+        log.error(f'Radarr bulk search failed: {type(e).__name__}')
 
 def _reorder_after_relabel(torrents, changed, old_label, recent_label, old_hashes):
     """Apply the strict-lane order after relabel_*_upgrades changed labels.
@@ -6151,7 +6314,7 @@ def sonarr_lane_series_ids():
     return ids
 
 
-def sonarr_bulk_search(limit=None):
+def sonarr_bulk_search(limit=None, missing_only=False):
     """Sonarr counterpart of radarr_bulk_search: a bounded yearly-upgrade pass.
     `limit` works the same way (one series can still grab several episodes;
     the grab-time lane cap drops what doesn't fit).
@@ -6160,17 +6323,28 @@ def sonarr_bulk_search(limit=None):
     newest-first via sort_ids_by_year_desc, walked by pick_upgrade_batch from
     the persisted cursor keeping series with an episode below cutoff or
     missing, then refreshed and re-checked by refresh_and_confirm) instead of
-    the entire catalog. Sonarr's
-    SeriesSearch takes a single seriesId (confirmed against Sonarr's
-    SeriesSearchCommand: `public int SeriesId`), so each item in this pass is
-    one separate command fired back-to-back -- same per-item call as before,
-    just bounded to this pass's slice. The new cursor and last_run timestamp
-    are persisted through _save_upgrade_state under the 'sonarr' key.
+    the entire catalog. Each series is one SeriesSearch {seriesId} (Sonarr runs a
+    season search per monitored season, packs allowed), fired back-to-back. The
+    new cursor and last_run timestamp are persisted under the 'sonarr' key.
+
+    missing_only=True (the scheduler's missing half, every poll, never
+    capped by the lane): only series with a monitored missing episode, walked by their own
+    cursor ('sonarr_missing'); no lane read; each series is one
+    MissingEpisodeSearch {seriesId, monitored} (Sonarr: monitored, aired episodes
+    without a file and not queued, a season search for 2+ in a season), so no
+    upgrade is searched.
+
+    A series whose folder holds an offload link for a missing episode is searched
+    by its plan instead (skip_missing_offloads / _sonarr_episode_plan): a
+    SeasonSearch {seriesId, seasonNumber} per season to search whole and one
+    EpisodeSearch {episodeIds} for the rest; its linked episodes are not searched.
     """
-    log.info('Running monthly Sonarr bulk search for missing/upgrades...')
+    log.info('Running monthly Sonarr bulk search for ' + ('missing episodes only...' if missing_only
+                                                          else 'missing/upgrades...'))
+    state_key = 'sonarr_missing' if missing_only else 'sonarr'
     try:
         state = _load_upgrade_state()
-        entry = state.get('sonarr', {}) or {}
+        entry = state.get(state_key, {}) or {}
         series_r = requests.get(
             f'{SONARR_URL}/api/v3/series',
             headers={'X-Api-Key': SONARR_API_KEY},
@@ -6183,42 +6357,86 @@ def sonarr_bulk_search(limit=None):
             return
         ordered = sort_ids_by_year_desc(monitored)
         series_ids = [s['id'] for s in ordered]
+        in_lane = set()
+        if not missing_only:
+            try:
+                in_lane = sonarr_lane_series_ids()
+            except Exception as e:  # noqa: BLE001
+                log.error(f'Sonarr bulk search: cannot read upgrade lane ({type(e).__name__}); '
+                          f'skipping this pass without advancing the cursor')
+                return
         try:
-            in_lane = sonarr_lane_series_ids()
-        except Exception as e:
-            log.error(f'Sonarr bulk search: cannot read upgrade lane ({e}); '
-                      f'skipping this pass without advancing the cursor')
-            return
-        try:
-            wanted = _sonarr_wanted_series_ids()
-        except Exception as e:
-            log.error(f'Sonarr bulk search: cannot read wanted lists ({e}); '
+            wanted = _sonarr_wanted_series_ids(kinds=('missing',)) if missing_only else _sonarr_wanted_series_ids()
+        except Exception as e:  # noqa: BLE001
+            log.error(f'Sonarr bulk search: cannot read wanted lists ({type(e).__name__}); '
                       f'skipping this pass without advancing the cursor')
             return
         batch, next_cursor = pick_upgrade_batch(series_ids, entry.get('cursor', 0), _pass_size(limit),
                                                 wanted, in_lane)
-        confirmed = refresh_and_confirm('sonarr', batch)
+        confirmed = (refresh_and_confirm('sonarr', batch, missing_only=True) if missing_only
+                     else refresh_and_confirm('sonarr', batch))
         if confirmed is None:
             log.warning('Sonarr bulk search: refresh failed; skipping this pass without advancing the cursor')
             return
-        batch = confirmed
-        log.info(f'Sonarr bulk search: {len(batch)} of {len(wanted)} series with upgrades or gaps this pass '
-                 f'(cursor -> {next_cursor})')
+        plans = {}
+        batch = skip_missing_offloads('Sonarr', confirmed, {x['id']: x.get('path') for x in monitored},
+                                      episode_plan=plans, missing_only=missing_only)
+        log.info(f'Sonarr bulk search: {len(batch) + len(plans)} of {len(wanted)} series with '
+                 f'{"gaps" if missing_only else "upgrades or gaps"} this pass (cursor -> {next_cursor})')
+        commands = []
+        for series_id, plan in plans.items():
+            commands += [{'name': 'SeasonSearch', 'seriesId': series_id, 'seasonNumber': s} for s in plan['seasons']]
+            if plan['episodes']:
+                commands.append({'name': 'EpisodeSearch', 'episodeIds': plan['episodes']})
         for series_id in batch:
+            commands.append({'name': 'MissingEpisodeSearch', 'seriesId': series_id, 'monitored': True}
+                            if missing_only else {'name': 'SeriesSearch', 'seriesId': series_id})
+        for body in commands:
             try:
                 r = requests.post(
                     f'{SONARR_URL}/api/v3/command',
                     headers={'X-Api-Key': SONARR_API_KEY},
-                    json={'name': 'SeriesSearch', 'seriesId': series_id},
+                    json=body,
                     timeout=30
                 )
                 r.raise_for_status()
-            except Exception as e:
-                log.error(f'Sonarr SeriesSearch for series {series_id} failed: {e}')
-        state['sonarr'] = {'cursor': next_cursor, 'last_run': datetime.now(timezone.utc).isoformat()}
-        _save_upgrade_state(state)
-    except Exception as e:
-        log.error(f'Sonarr bulk search failed: {e}')
+            except Exception as e:  # noqa: BLE001
+                log.error(f'Sonarr {body["name"]} for series {body.get("seriesId", "(episodes)")} failed: '
+                          f'{type(e).__name__}')
+        done = {'cursor': next_cursor, 'last_run': datetime.now(timezone.utc).isoformat()}
+        _update_upgrade_state(lambda st: st.__setitem__(state_key, done))
+    except Exception as e:  # noqa: BLE001
+        log.error(f'Sonarr bulk search failed: {type(e).__name__}')
+
+def _sonarr_download_episodes(records):
+    """{download id (lower): [episode ids]} from Sonarr queue records: a pack has one record per episode."""
+    out = {}
+    for rec in records or []:
+        dl = rec.get('downloadId')
+        ep = rec.get('episodeId')
+        if dl and ep and ep not in out.setdefault(dl.lower(), []):
+            out[dl.lower()].append(ep)
+    return out
+
+
+def _sonarr_all_have_files(episode_ids, context):
+    """(all_have_files, first_episode_json) for a download's episodes, or (None, None) on a lookup error. An
+    upgrade only when every episode has a file (B1: a pack with any missing episode is new, never throttled)."""
+    first = None
+    for episode_id in episode_ids:
+        try:
+            er = requests.get(f'{SONARR_URL}/api/v3/episode/{episode_id}', headers={'X-Api-Key': SONARR_API_KEY}, timeout=10)
+            er.raise_for_status()
+            episode = er.json() or {}
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'Sonarr episode {episode_id} lookup failed{context}: {type(e).__name__}')
+            return None, None
+        if first is None:
+            first = episode
+        if not episode.get('hasFile', False):
+            return False, first
+    return (first is not None), first
+
 
 def relabel_sonarr_upgrades():
     """Sonarr counterpart of relabel_radarr_upgrades: any 'sonarr'-labeled
@@ -6229,7 +6447,9 @@ def relabel_sonarr_upgrades():
     Radarr can answer 'does this already have a file' from one bulk /movie
     fetch; Sonarr's per-episode hasFile needs a per-episode lookup, so this
     queries only the episodes actually sitting in the queue (small set) via
-    the same /api/v3/episode/{id} call is_upgrade_sonarr already uses.
+    the same /api/v3/episode/{id} call is_upgrade_sonarr already uses. A pack
+    is an upgrade only when every one of its episodes has a file (same rule as
+    is_upgrade_sonarr): one missing episode keeps it in the normal lane.
     """
     log.info('Relabeling Sonarr upgrade torrents...')
     try:
@@ -6248,31 +6468,15 @@ def relabel_sonarr_upgrades():
             timeout=15
         )
         q.raise_for_status()
-        download_to_episode = {}
-        for rec in q.json().get('records', []):
-            dl = rec.get('downloadId')
-            ep = rec.get('episodeId')
-            if dl and ep:
-                download_to_episode.setdefault(dl.lower(), ep)
+        download_to_episodes = _sonarr_download_episodes(q.json().get('records', []))
         relabeled_hashes = []
         priority_hashes = []
         for torrent_hash, info in sonarr_torrents.items():
-            episode_id = download_to_episode.get(torrent_hash.lower())
-            if not episode_id:
+            episode_ids = download_to_episodes.get(torrent_hash.lower())
+            if not episode_ids:
                 continue
-            try:
-                er = requests.get(
-                    f'{SONARR_URL}/api/v3/episode/{episode_id}',
-                    headers={'X-Api-Key': SONARR_API_KEY},
-                    timeout=10
-                )
-                er.raise_for_status()
-                episode = er.json()
-                has_file = episode.get('hasFile', False)
-            except Exception as e:
-                log.warning(f'Sonarr episode {episode_id} lookup failed: {e}')
-                continue
-            if not has_file:
+            has_file, episode = _sonarr_all_have_files(episode_ids, '')
+            if not has_file:      # error, or any episode of the pack missing: not an upgrade
                 continue
             # Use the EPISODE's air year (never the series' start year): a show
             # that began in 2015 can still air a brand-new episode this year.
@@ -6296,7 +6500,7 @@ def relabel_sonarr_upgrades():
         log.info(f'Relabeled {relabeled} torrents as {SONARR_UPG_LABEL}')
         return relabeled
     except Exception as e:
-        log.error(f'Sonarr upgrade relabeling failed: {e}')
+        log.error(f'Sonarr upgrade relabeling failed: {type(e).__name__}')
         return 0
 
 def verify_and_fix_labels(services=('radarr', 'sonarr')):
@@ -6348,22 +6552,13 @@ def verify_and_fix_labels(services=('radarr', 'sonarr')):
             try:
                 q = requests.get(f'{SONARR_URL}/api/v3/queue', headers={'X-Api-Key': SONARR_API_KEY}, params={'pageSize': 500}, timeout=15)
                 q.raise_for_status()
-                download_to_episode = {}
-                for rec in q.json().get('records', []):
-                    dl = rec.get('downloadId')
-                    ep = rec.get('episodeId')
-                    if dl and ep:
-                        download_to_episode.setdefault(dl.lower(), ep)
+                download_to_episodes = _sonarr_download_episodes(q.json().get('records', []))
                 for torrent_hash, info in torrents.items():
-                    episode_id = download_to_episode.get(torrent_hash.lower())
-                    if not episode_id:
+                    episode_ids = download_to_episodes.get(torrent_hash.lower())
+                    if not episode_ids:
                         continue
-                    try:
-                        er = requests.get(f'{SONARR_URL}/api/v3/episode/{episode_id}', headers={'X-Api-Key': SONARR_API_KEY}, timeout=10)
-                        er.raise_for_status()
-                        has_file = er.json().get('hasFile', False)
-                    except Exception as e:
-                        log.warning(f'Sonarr episode {episode_id} lookup failed during verify: {e}')
+                    has_file, _ = _sonarr_all_have_files(episode_ids, ' during verify')
+                    if has_file is None:
                         continue
                     correct_label = SONARR_UPG_LABEL if has_file else 'sonarr'
                     current_label = info.get('label', '')
@@ -6459,52 +6654,80 @@ def monthly_search_scheduler():
     With the lane cap on, this is a refill, not a standing queue (the owner,
     2026-11-15): a pass runs only while the lane has free slots, and it
     searches at most that many items, so a finished upgrade frees a slot and
-    the next poll adds one. If Deluge can't report the lane, the poll is
-    skipped rather than searching blind. Each run is the full monthly cycle
-    for that service:
+    the next poll adds one. Missing items are never held back by upgrade
+    activity: every poll first runs the missing half for the service whose
+    turn it is (monthly_upgrade_cycle with missing_only=True: monitored
+    missing items only, their own cursor, no purge, no relabel, no lane trim,
+    no quota, never capped by the free lane slots). The upgrade half then runs
+    only while the quota has room and the lane has free slots; with the quota
+    spent, the lane full or unreadable (Deluge, or SABnzbd while Usenet
+    upgrades are tracked) it is skipped (fail closed), and the turn still
+    passes to the other service. An unreadable upgrade state skips the poll. The loop body is guarded, so one
+    failed poll is logged by type and the thread keeps going. Each full run is
+    the monthly cycle for that service:
     1. Purge stalled <service>-upgrade torrents
     2. Wait 30 minutes
     3. Trigger bulk search
     4. Wait 5 minutes
     5. Relabel new upgrade torrents to the throttled lane, queue them last
     """
-    import datetime
     while True:
-        # Quota stamps are persisted in UTC (see radarr_bulk_search /
-        # sonarr_bulk_search), so compare against a naive-UTC clock.
-        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-        state = _load_upgrade_state()
-        quota_entry = weekly_quota_state(state, now)
-        capped = UPGRADE_LANE_MAX > 0
-        lane = upgrade_lane_count() if capped else None
-        if WEEKLY_UPGRADE_QUOTA - quota_entry['count'] <= 0:
-            log.info(f'weekly upgrade quota exhausted ({quota_entry["count"]}/{WEEKLY_UPGRADE_QUOTA}); skipping this poll')
-        elif capped and lane is None:
-            log.warning('upgrade lane unreadable (Deluge); skipping this poll')
-        elif capped and lane >= UPGRADE_LANE_MAX:
-            log.info(f'upgrade lane full ({lane}/{UPGRADE_LANE_MAX}); skipping this poll')
-        else:
-            # Services run one at a time rather than in parallel so the two
-            # bulk searches don't stack announces on the same tracker; the
-            # persisted 'next_service' key alternates whose turn it is.
-            service = state.get('next_service') or 'radarr'
-            if service not in ('radarr', 'sonarr'):
-                service = 'radarr'  # corrupted/stale value -> safe default, never pass through
-            free = UPGRADE_LANE_MAX - lane if capped else None
-            log.info(f'{service}: weekly quota has room ({quota_entry["count"]}/{WEEKLY_UPGRADE_QUOTA})'
-                     + (f', {free} free upgrade slot(s) ({lane}/{UPGRADE_LANE_MAX})' if capped else '')
-                     + ', starting monthly cycle')
-            monthly_upgrade_cycle(service, limit=free)
-            # Reload: the cycle may have advanced the shared quota on disk.
-            state = _load_upgrade_state()
-            state['next_service'] = 'sonarr' if service == 'radarr' else 'radarr'
-            _save_upgrade_state(state)
+        try:
+            _monthly_search_poll()
+        except Exception as e:  # noqa: BLE001 -- one failed poll must not end the scheduler thread
+            log.error(f'monthly search poll failed: {type(e).__name__}')
         time.sleep(3600)  # check every hour
 
 
-def monthly_upgrade_cycle(service, wait_before_search=1800, wait_before_relabel=300, limit=None):
+def _monthly_search_poll():
+    """One poll of monthly_search_scheduler (see there)."""
+    # Quota stamps are persisted in UTC (see radarr_bulk_search /
+    # sonarr_bulk_search), so compare against a naive-UTC clock.
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    try:
+        state = _load_upgrade_state()
+    except UpgradeStateUnreadable:
+        log.warning('upgrade state unreadable; skipping this poll')
+        return
+    quota_entry = weekly_quota_state(state, now)
+    capped = UPGRADE_LANE_MAX > 0
+    lane = upgrade_lane_count() if capped else None
+    # Services run one at a time rather than in parallel so the two
+    # bulk searches don't stack announces on the same tracker; the
+    # persisted 'next_service' key alternates whose turn it is.
+    service = state.get('next_service') or 'radarr'
+    if service not in ('radarr', 'sonarr'):
+        service = 'radarr'  # corrupted/stale value -> safe default, never pass through
+    nxt = 'sonarr' if service == 'radarr' else 'radarr'
+    if WEEKLY_UPGRADE_QUOTA - quota_entry['count'] <= 0:
+        log.info(f'{service}: weekly upgrade quota exhausted ({quota_entry["count"]}/{WEEKLY_UPGRADE_QUOTA}); '
+                 f'upgrade search skipped, searching missing items only')
+        monthly_upgrade_cycle(service, missing_only=True)
+    elif capped and lane is None:
+        log.warning(f'{service}: upgrade lane unreadable (Deluge or SABnzbd); upgrade search skipped, '
+                    f'searching missing items only')
+        monthly_upgrade_cycle(service, missing_only=True)
+    elif capped and lane >= UPGRADE_LANE_MAX:
+        log.info(f'{service}: upgrade lane full ({lane}/{UPGRADE_LANE_MAX}); upgrade search skipped, '
+                 f'searching missing items only')
+        monthly_upgrade_cycle(service, missing_only=True)
+    else:
+        free = UPGRADE_LANE_MAX - lane if capped else None
+        log.info(f'{service}: weekly quota has room ({quota_entry["count"]}/{WEEKLY_UPGRADE_QUOTA})'
+                 + (f', {free} free upgrade slot(s) ({lane}/{UPGRADE_LANE_MAX})' if capped else '')
+                 + ', searching missing items, then starting monthly cycle')
+        monthly_upgrade_cycle(service, missing_only=True)    # never capped by the free lane slots
+        monthly_upgrade_cycle(service, limit=free)
+    _update_upgrade_state(lambda st: st.__setitem__('next_service', nxt))
+
+
+def monthly_upgrade_cycle(service, wait_before_search=1800, wait_before_relabel=300, limit=None,
+                          missing_only=False):
     """One service's monthly purge → bulk search → relabel pass. `limit`
     (free upgrade-lane slots, from the scheduler) caps the search size.
+
+    missing_only=True (the scheduler runs it every poll, before any upgrade half) runs only the bulk search,
+    restricted to monitored missing items: no purge, waits, relabel, lane trim or quota.
 
     The shared weekly quota only advances on CONFIRMED queued upgrades: the
     integer count returned by the relabel step is recorded via
@@ -6513,10 +6736,15 @@ def monthly_upgrade_cycle(service, wait_before_search=1800, wait_before_relabel=
         label, bulk_search, relabel = SONARR_UPG_LABEL, sonarr_bulk_search, relabel_sonarr_upgrades
     else:
         label, bulk_search, relabel = RADARR_UPG_LABEL, radarr_bulk_search, relabel_radarr_upgrades
+    if missing_only:
+        log.info(f'{service}: missing-only search pass')
+        bulk_search(missing_only=True)
+        return
     log.info(f'{service}: monthly cycle — purging stalled {label} torrents...')
     purge_stalled_upgrade_torrents(label)
     log.info(f'{service}: waiting {wait_before_search}s before bulk search...')
     time.sleep(wait_before_search)
+    started = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
     if limit is None:
         bulk_search()
     else:
@@ -6525,9 +6753,16 @@ def monthly_upgrade_cycle(service, wait_before_search=1800, wait_before_relabel=
     time.sleep(wait_before_relabel)
     count = relabel()
     enforce_upgrade_lane_cap()
-    state = _load_upgrade_state()
-    record_upgrades_found(state, count)
-    log.info(f'{service}: monthly cycle complete ({count} upgrade(s) confirmed queued against the weekly quota)')
+    try:
+        state = _load_upgrade_state()
+        record_upgrades_found(state, count)
+    except UpgradeStateUnreadable:
+        log.warning(f'{service}: upgrade state unreadable; {count} relabeled upgrade(s) not added to the weekly quota')
+    # Usenet upgrades were counted against the quota at grab time (handle_usenet_grab); they are only added to the
+    # summary, never to the quota a second time. Only this service's, grabbed since this cycle's search started
+    # (RSS grabs of the same service in that window are included).
+    usenet_n = usenet_counted_since(started, service)
+    log.info(f'{service}: monthly cycle complete ({count + usenet_n} upgrade(s) confirmed queued against the weekly quota)')
 
 
 def prioritize_normal_torrents():
@@ -6552,13 +6787,18 @@ PRIORITY_FIRST_DELAY = 300
 
 
 def priority_scheduler():
-    """Every hour: trim the upgrade lane to its cap, then reorder the queue.
+    """Every hour: retry pending Usenet upgrade drops, trim the upgrade lane to
+    its cap, then reorder the queue. Each step is guarded on its own (logged by
+    type), so one failure never ends the thread or skips the other steps.
     The first pass runs 5 minutes after start, not an hour: with the container
     restarted more often than hourly the cap never ran (11-15: lane at 256/30)."""
     time.sleep(PRIORITY_FIRST_DELAY)
     while True:
-        enforce_upgrade_lane_cap()
-        prioritize_normal_torrents()
+        for step in (usenet_retry_pending_drops, enforce_upgrade_lane_cap, prioritize_normal_torrents):
+            try:
+                step()
+            except Exception as e:  # noqa: BLE001 -- the hourly thread must survive any one step
+                log.error(f'priority scheduler step {step.__name__} failed: {type(e).__name__}')
         time.sleep(3600)
 
 
@@ -6568,53 +6808,91 @@ SEED_RETIRE_FIELDS = ['name', 'label', 'state', 'is_finished', 'progress', 'seed
                       'total_seeds', 'total_uploaded', 'time_since_upload', 'ratio', 'save_path']
 
 
-def upgrade_lane_count():
-    """Unfinished upgrade-lane torrents right now; None when Deluge can't say."""
+# One gate for every decision that admits a grab into the upgrade lane or trims it: the Usenet grab-time gate,
+# the Deluge grab-time cap and the lane trim. Held across the whole decision (lane read from Deluge and SABnzbd,
+# quota check, then track or drop), so two grabs can never both see the last free slot. Lock order: this lock,
+# then _upgrade_state_lock (taken inside _update_upgrade_state), never the reverse. Nothing that holds the state
+# lock calls into the lane code, and the state lock is never held across HTTP.
+_upgrade_gate_lock = threading.RLock()
+
+
+def upgrade_lane_count(sab_queue=None):
+    """Unfinished upgrade-lane torrents right now, plus the Usenet upgrade jobs in SABnzbd's queue that hold a slot
+    (tracked, or waiting to be dropped; one lane across both clients); None when Deluge, SABnzbd or the upgrade
+    state can't say. A decision that acts on the count holds _upgrade_gate_lock across this read. `sab_queue`:
+    SABnzbd's queue slots the caller read a moment ago under the same lock (saves a second read)."""
     try:
         deluge_login()
-        return len(deluge_trim.lane_torrents(get_all_torrents(LANE_FIELDS, force=True), UPGRADE_LANE_LABELS))
-    except Exception as e:
-        log.warning(f'Upgrade lane count failed: {e}')
+        n = len(deluge_trim.lane_torrents(get_all_torrents(LANE_FIELDS, force=True), UPGRADE_LANE_LABELS))
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'Upgrade lane count failed: {type(e).__name__}')
         return None
+    usenet = usenet_lane_count(queue=sab_queue)
+    return None if usenet is None else n + usenet
+
+
+# Torrents a lane trim has decided to remove and is removing right now (outside the gate lock). Another trim
+# that plans meanwhile leaves them out, so the two never pick the same torrent or trim twice for one overflow.
+# Read and written under _upgrade_gate_lock.
+_lane_leaving = set()
 
 
 def enforce_upgrade_lane_cap(dry_run=False, only=None):
     """Trim the upgrade lane to UPGRADE_LANE_MAX (deluge_trim.upgrade_lane_plan).
+    The lane is shared with Usenet: the Usenet upgrade jobs in SABnzbd's queue take their slots first (they
+    can't be dropped here), and Deluge gets the rest. When the Usenet share can't be read (SABnzbd or the state
+    file), nothing is dropped this pass (n4: a trim that ignored Usenet would let the lane sit over the cap).
     Only untouched torrents (0 bytes) go, and their files are left alone: there
     are none to free, and a keep-data removal can't take a cross-seed's files.
     `only` (a hash) limits removal to that one torrent: the grab-time check.
+    The plan is made under _upgrade_gate_lock; the removals (slow Deluge calls) run after it is released, with the
+    hashes in _lane_leaving so a concurrent plan skips them. Until a removal lands, lane reads still count the
+    torrent (it is still in Deluge), which errs toward a full lane.
     Never raises; returns a summary for the endpoint and tests."""
-    out = {'cap': UPGRADE_LANE_MAX, 'dry_run': dry_run, 'lane': 0, 'kept': 0,
+    out = {'cap': UPGRADE_LANE_MAX, 'dry_run': dry_run, 'lane': 0, 'kept': 0, 'usenet': 0,
            'drop': [], 'removed': 0, 'deferred': 0}
     if UPGRADE_LANE_MAX <= 0:
         return out
-    try:
-        deluge_login()
-        torrents = get_all_torrents(LANE_FIELDS, force=True)
-    except Exception as e:
-        log.error(f'Upgrade lane cap: Deluge read failed: {e}')
-        out['error'] = str(e)
-        return out
-    keep, drop = deluge_trim.upgrade_lane_plan(
-        torrents, UPGRADE_LANE_MAX, UPGRADE_LANE_LABELS,
-        (SONARR_UPG_PRIORITY_LABEL, RADARR_UPG_PRIORITY_LABEL))
-    out['lane'], out['kept'] = len(keep) + len(drop), len(keep)
-    if only is not None:
-        drop = [h for h in drop if h == only]
-    out['drop'] = [{'hash': h, 'name': torrents[h].get('name'), 'label': torrents[h].get('label'),
-                    'state': torrents[h].get('state')} for h in drop]
-    if dry_run or not drop:
-        return out
-    for h in drop:
+    with _upgrade_gate_lock:
         try:
-            r = remove_torrent(h, remove_data=False, info=torrents[h])
-        except Exception as e:
-            log.warning(f'Upgrade lane cap: removing {h} failed: {e}')
-            continue
-        if r == DEFERRED:
-            out['deferred'] += 1
-        else:
-            out['removed'] += 1
+            deluge_login()
+            torrents = get_all_torrents(LANE_FIELDS, force=True)
+        except Exception as e:  # noqa: BLE001
+            log.error(f'Upgrade lane cap: Deluge read failed: {type(e).__name__}')
+            out['error'] = f'Deluge read failed: {type(e).__name__}'
+            return out
+        usenet = usenet_lane_count()
+        if usenet is None:
+            log.warning('Upgrade lane cap: the Usenet share of the lane is unreadable; dropping nothing this pass')
+            out['error'] = 'usenet lane unreadable'
+            return out
+        planned = {h: t for h, t in torrents.items() if h not in _lane_leaving}
+        keep, drop = deluge_trim.upgrade_lane_plan(
+            planned, UPGRADE_LANE_MAX, UPGRADE_LANE_LABELS,
+            (SONARR_UPG_PRIORITY_LABEL, RADARR_UPG_PRIORITY_LABEL), reserved=usenet)
+        out['usenet'] = usenet
+        out['lane'], out['kept'] = len(keep) + len(drop) + usenet, len(keep)
+        if only is not None:
+            drop = [h for h in drop if h == only]
+        out['drop'] = [{'hash': h, 'name': torrents[h].get('name'), 'label': torrents[h].get('label'),
+                        'state': torrents[h].get('state')} for h in drop]
+        if dry_run or not drop:
+            return out
+        _lane_leaving.update(drop)
+    try:
+        for h in drop:
+            try:
+                r = remove_torrent(h, remove_data=False, info=torrents[h])
+            except Exception as e:  # noqa: BLE001
+                log.warning(f'Upgrade lane cap: removing {h} failed: {type(e).__name__}')
+                continue
+            if r == DEFERRED:
+                out['deferred'] += 1
+            else:
+                out['removed'] += 1
+    finally:
+        with _upgrade_gate_lock:
+            _lane_leaving.difference_update(drop)
     if out['removed']:
         log.info(f"Upgrade lane cap: dropped {out['removed']} untouched upgrade torrent(s); "
                  f"lane {out['lane'] - out['removed']}/{UPGRADE_LANE_MAX}")
@@ -6625,14 +6903,1373 @@ def enforce_upgrade_lane_cap(dry_run=False, only=None):
 
 def _cap_new_upgrade_grab(source, download_id):
     """Grab-time half of the lane cap: an upgrade that lands in a full lane is
-    dropped at once instead of waiting an hour. Never raises."""
+    dropped at once instead of waiting an hour. Takes the same gate lock as the
+    Usenet gate (through enforce_upgrade_lane_cap). Part of the Deluge lane cap, so
+    USENET_UPGRADE_THROTTLE does not switch it off (also used by the late LLM
+    throttle in _late_gate). Never raises."""
     try:
         res = enforce_upgrade_lane_cap(only=download_id)
         if res.get('removed'):
-            log.info(f"{source}: upgrade lane full ({res['kept']}/{UPGRADE_LANE_MAX} kept); "
+            log.info(f"{source}: upgrade lane full ({res['kept'] + res.get('usenet', 0)}/{UPGRADE_LANE_MAX} kept); "
                      f"dropped new grab {download_id}")
-    except Exception as e:
-        log.warning(f'{source}: lane cap check for {download_id} failed: {e}')
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'{source}: lane cap check for {download_id} failed: {type(e).__name__}')
+
+
+# ── Usenet half of the upgrade throttle ──────────────────────────────────────
+# Deluge throttles an upgrade by label and queue position, drops the overflow with the lane cap and counts it
+# against the weekly quota when the relabel step confirms it. A SABnzbd job has no label to throttle by, so the
+# same three rules are applied at grab time (handle_usenet_grab): one shared weekly quota (the same 'quota'
+# entry of the upgrade state file), one shared lane (Deluge lane + the Usenet jobs in SABnzbd's queue that are
+# tracked here or waiting to be dropped), and SABnzbd Low priority standing in for "queue_bottom". An upgrade
+# with no room is removed from the *arr's queue and SABnzbd (removeFromClient=true, blocklist=false,
+# skipRedownload=true), so a later pass can find it again. A new or missing release is never touched.
+#
+# SABnzbd fact this design rests on (4.5.3, nzbqueue.__set_priority; probe sab-resume): a priority change on a
+# Paused job sets it Queued (it starts downloading), and change_cat applies the new category's priority the same
+# way. An unchanged priority changes nothing.
+#
+# Watch hold (WATCH_HOLD on: the *arr adds every job Paused, watch_hold.classify_usenet decides it):
+# - the gate never sets the priority of a Paused job, never resumes one and never changes a job's category;
+#   a tracked job that is Paused gets Low from the watch hold's own resume (WatchIO.resume sets Low first for a
+#   lane member) or after its move (WatchIO.set_label re-asserts Low only on a job that is running);
+# - while the gate decides a job (throttle on: from the gate call, after is_upgrade, the size rule and the offload
+#   check, to its end, including the drop's first attempt), while an offloaded re-grab is being dropped, and while
+#   a drop is pending, WatchIO.throttle_holds(h) is true and classify_usenet leaves the job alone: no move, no
+#   resume. A missing or new release is never held this way. The stale clock restarts when the gate lock is taken;
+#   the gate section is also marked in the state (usenet_deciding), so a restart in the middle is re-decided by
+#   the next retry pass (5 minutes after start, then hourly);
+# - a no-room job is paused (if running), its drop is persisted in usenet_pending_drop in the same locked write
+#   that decided it, and then it is dropped: through the *arr (queue delete as above), or, when it is already in
+#   the watch-hold category (the *arr can no longer list it), by a SABnzbd queue delete (no history entry, so
+#   nothing is marked failed or blocklisted). A drop that fails stays pending: paused, never counted against the
+#   quota, holding its lane slot while it is in SABnzbd's queue, retried every hour (priority_scheduler, at most
+#   USENET_RETRY_ARR_MAX *arr attempts per pass, oldest first) and re-paused by every lane read if anything
+#   resumed it. After USENET_PENDING_ARR_TRIES failed hourly *arr attempts the *arr is not asked again: a job
+#   still Paused in SABnzbd's queue is deleted there directly (no history entry, not blocklisted).
+# USENET_UPGRADE_THROTTLE=0 switches all of this off; pending drops are then released (a job the gate paused is
+# resumed only if it is still Paused and not in the watch-hold category) and the watch hold takes the jobs back.
+USENET_LOW_PRIORITY = -1
+USENET_COUNTED_KEEP_DAYS = 8
+USENET_DECIDING_STALE_S = 600
+USENET_PENDING_WARN_S = 86400
+USENET_PENDING_ARR_TRIES = 3    # hourly *arr attempts for a pending drop before SABnzbd deletes the job directly
+USENET_RETRY_ARR_MAX = 10       # *arr attempts per hourly pass (interrupted re-decides, then oldest pending); rest wait
+USENET_STATE_BACKOFF_S = 60     # the watch hold skips the state file this long after an unreadable read
+_usenet_state_lock = _upgrade_state_lock
+_usenet_memo_lock = threading.Lock()
+_usenet_deciding = {}       # nzo id -> [handlers deciding it now, monotonic start]
+_offload_hold_mem = set()    # nzo ids of an offloaded re-grab neither the arr nor SABnzbd removed (memory only, until restart)
+_usenet_pending_mem = {}    # nzo id -> pending-drop entry the state file could not take (save failed)
+_usenet_warned = {}         # warning key -> monotonic time it was last logged
+_usenet_state_bad_until = [0.0]   # monotonic time until which the watch hold does not read the state file (M)
+_usenet_last_held = [frozenset()]  # pending-drop | deciding-marker ids of the watch hold's last good state read
+
+
+def _usenet_throttle_on():
+    """USENET_UPGRADE_THROTTLE is not 0 (the kill switch, read on every call)."""
+    return os.environ.get('USENET_UPGRADE_THROTTLE', '1').strip().lower() not in ('0', 'false', 'off', 'no')
+
+
+def _usenet_throttle_sab():
+    """The SABnzbd client when the Usenet upgrade throttle applies: SABNZBD_URL and SABNZBD_API_KEY are set and
+    USENET_UPGRADE_THROTTLE is not 0."""
+    if not _usenet_throttle_on():
+        return None
+    return _watch_sab()
+
+
+def _usenet_now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _usenet_once_per(key, every_s=3600):
+    """True at most once per `every_s` for `key` (rate-limits a repeated warning)."""
+    now = time.monotonic()
+    with _usenet_memo_lock:
+        last = _usenet_warned.get(key)
+        if last is not None and now - last < every_s:
+            return False
+        _usenet_warned[key] = now
+        return True
+
+
+def _usenet_deciding_enter(download_id):
+    now = time.monotonic()
+    with _usenet_memo_lock:
+        ent = _usenet_deciding.get(download_id)
+        if ent is None:
+            ent = _usenet_deciding[download_id] = [0, now]
+        elif now - ent[1] > USENET_DECIDING_STALE_S:
+            ent[1] = now        # stale clock restarted; the count of handlers still inside is kept
+        ent[0] += 1
+
+
+def _usenet_deciding_touch(download_id):
+    """Restart the stale clock of a job being decided (the gate, once it holds the gate lock), so a long wait for
+    the lock does not let the watch hold act in the middle of the decision."""
+    with _usenet_memo_lock:
+        ent = _usenet_deciding.get(download_id)
+        if ent is not None:
+            ent[1] = time.monotonic()
+
+
+def _usenet_deciding_mark(download_id, source, on):
+    """Persist (on) or clear the marker of a gate decision in progress (state usenet_deciding), so a restart in the
+    middle of it is re-decided by usenet_retry_pending_drops. An unreadable state is skipped: the gate itself then
+    fails closed."""
+    def mark(st):
+        cur = dict(st.get('usenet_deciding') or {})
+        if on:
+            cur[download_id] = {'source': source, 'since': _usenet_now().isoformat()}
+        elif cur.pop(download_id, None) is None:
+            return
+        st['usenet_deciding'] = cur
+    try:
+        _update_upgrade_state(mark)
+    except UpgradeStateUnreadable:
+        pass
+
+
+def _usenet_deciding_exit(download_id):
+    with _usenet_memo_lock:
+        ent = _usenet_deciding.get(download_id)
+        if ent is not None:
+            ent[0] -= 1
+            if ent[0] <= 0:
+                _usenet_deciding.pop(download_id, None)
+
+
+def usenet_deciding(download_id):
+    """A grab handler is deciding this job right now (an entry older than USENET_DECIDING_STALE_S is ignored)."""
+    h = str(download_id or '').lower()
+    with _usenet_memo_lock:
+        ent = _usenet_deciding.get(h)
+        return ent is not None and time.monotonic() - ent[1] <= USENET_DECIDING_STALE_S
+
+
+def usenet_counted_since(stamp, service=None):
+    """How many Usenet upgrades were counted against the quota at or after `stamp` (naive-UTC ISO), for the cycle
+    summary; only those grabbed by `service` ('radarr'/'sonarr') when given. 0 when the state can't be read."""
+    try:
+        with _upgrade_state_lock:
+            st = _load_upgrade_state()
+    except UpgradeStateUnreadable:
+        return 0
+    counted = st.get('usenet_counted') or {}
+    src = st.get('usenet_counted_src') or {}
+    return sum(1 for h, t in counted.items()
+               if str(t) >= stamp and (service is None or src.get(h) == service))
+
+
+def _slot_paused(slot):
+    return str((slot or {}).get('status') or '').strip().lower() == 'paused'
+
+
+def _usenet_slot(sab, download_id, queue=None):
+    """(status, slot, slots) for one nzo id: 'ok' (in SABnzbd's queue), 'gone' (SABnzbd answered, the job is not
+    queued) or 'unreadable'. `queue`: slots already read."""
+    try:
+        slots = sab.queue() if queue is None else queue
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'Usenet upgrade {download_id}: SABnzbd queue read failed: {type(e).__name__}')
+        return 'unreadable', None, None
+    for s in slots or []:
+        if str(s.get('nzo_id') or '').lower() == download_id:
+            return 'ok', s, slots
+    return 'gone', None, slots
+
+
+def _usenet_set_low(sab, download_id, slot):
+    """Set a RUNNING queued job to Low. A Paused job is left alone (a priority change would resume it, see the
+    block comment): it is the watch hold's to classify, or a pending drop. An unknown slot is left alone too; the
+    next lane read re-asserts Low (usenet_lane_count). True when the job is at Low now. Before a change the one
+    slot is read again: a pause since the caller's read must stay a pause (D)."""
+    if slot is None or _slot_paused(slot):
+        return False
+    if str(slot.get('priority') or '').strip().lower() == 'low':
+        return True
+    status, slot, _ = _usenet_slot(sab, str(download_id).lower())
+    if status != 'ok' or _slot_paused(slot):
+        return False
+    if str(slot.get('priority') or '').strip().lower() == 'low':
+        return True
+    try:
+        sab.set_priority(download_id, USENET_LOW_PRIORITY)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'Usenet upgrade {download_id}: setting Low priority failed: {type(e).__name__}')
+        return False
+
+
+def _usenet_pending_tries(ent):
+    """Failed hourly *arr attempts recorded on a pending-drop entry (0 when absent or not a number)."""
+    n = (ent or {}).get('arr_tries')
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+
+
+def _usenet_pending_bump(download_id):
+    """Count one failed hourly *arr attempt on a pending drop (state and memory mirror; each where present)."""
+    def bump(st):
+        cur = dict(st.get('usenet_pending_drop') or {})
+        if download_id in cur:
+            cur[download_id] = dict(cur[download_id], arr_tries=_usenet_pending_tries(cur[download_id]) + 1)
+            st['usenet_pending_drop'] = cur
+    with _usenet_memo_lock:
+        ent = _usenet_pending_mem.get(download_id)
+        if ent is not None:
+            _usenet_pending_mem[download_id] = dict(ent, arr_tries=_usenet_pending_tries(ent) + 1)
+    try:
+        _update_upgrade_state(bump)
+    except UpgradeStateUnreadable:
+        pass
+
+
+def _usenet_pending_clear(download_id):
+    with _usenet_memo_lock:
+        _usenet_pending_mem.pop(download_id, None)
+
+    def clear(st):
+        cur = dict(st.get('usenet_pending_drop') or {})
+        if cur.pop(download_id, None) is not None:
+            st['usenet_pending_drop'] = cur
+    try:
+        _update_upgrade_state(clear)
+    except UpgradeStateUnreadable:
+        pass        # left for the next lane read, which prunes a pending job that is gone from SABnzbd's queue
+
+
+def _usenet_pause(sab, download_id):
+    """Pause a pending-drop job. Its entry is marked paused_by_gate BEFORE the pause, so a kill-switch release
+    never leaves paused a job the gate paused (a failed pause makes it resume a running job: a no-op)."""
+    def mark(st):
+        cur = dict(st.get('usenet_pending_drop') or {})
+        if download_id in cur and not cur[download_id].get('paused_by_gate'):
+            cur[download_id] = dict(cur[download_id], paused_by_gate=True)
+            st['usenet_pending_drop'] = cur
+    with _usenet_memo_lock:
+        if download_id in _usenet_pending_mem:
+            _usenet_pending_mem[download_id] = dict(_usenet_pending_mem[download_id], paused_by_gate=True)
+    try:
+        _update_upgrade_state(mark)
+    except UpgradeStateUnreadable:
+        pass
+    try:
+        sab.pause(download_id)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'Usenet upgrade {download_id}: pause failed: {type(e).__name__}')
+        return False
+
+
+def usenet_lane_count(queue=None):
+    """Usenet upgrade jobs in SABnzbd's queue that hold a lane slot: the tracked ones (usenet_lane) and the ones
+    waiting to be dropped (usenet_pending_drop and its in-memory mirror). A finished, failed or vanished job
+    leaves the lane here (pruned from the state; only what this read saw, so a job tracked during the SABnzbd
+    call stays). It also puts back what a restart or a race undid: a running pending-drop job is paused again,
+    and a running lane member at Normal or High is set Low (n3). 0 when the throttle is off or nothing is
+    tracked; None when SABnzbd or the state file can't be read. `queue`: slots the caller just read."""
+    sab = _usenet_throttle_sab()
+    if sab is None:
+        return 0
+    try:
+        st = _load_upgrade_state()
+        lane = dict(st.get('usenet_lane') or {})
+        pending = dict(st.get('usenet_pending_drop') or {})
+        with _usenet_memo_lock:
+            mem = set(_usenet_pending_mem)
+        if not (lane or pending or mem):
+            return 0
+        slots = sab.queue() if queue is None else queue      # no lock held across the SAB call
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'Usenet upgrade lane count failed: {type(e).__name__}')
+        return None
+    by_id = {str(s.get('nzo_id') or '').lower(): s for s in slots or []}
+    gone_lane = [h for h in lane if h not in by_id]
+    gone_pending = [h for h in pending if h not in by_id]
+    if gone_lane or gone_pending:
+        def prune(cur_st):
+            cur = dict(cur_st.get('usenet_lane') or {})
+            for h in gone_lane:
+                cur.pop(h, None)
+            cur_st['usenet_lane'] = cur
+            if gone_pending:
+                cur = dict(cur_st.get('usenet_pending_drop') or {})
+                for h in gone_pending:
+                    cur.pop(h, None)
+                cur_st['usenet_pending_drop'] = cur
+        try:
+            _update_upgrade_state(prune)
+        except UpgradeStateUnreadable:
+            return None
+    with _usenet_memo_lock:
+        for h in [h for h in mem if h not in by_id]:
+            _usenet_pending_mem.pop(h, None)
+    held = (set(pending) | mem) & set(by_id)
+    members = held | (set(lane) & set(by_id))
+    for h in sorted(members):
+        s = by_id[h]
+        if _slot_paused(s):
+            continue
+        if h in held:
+            _usenet_pause(sab, h)
+        elif str(s.get('priority') or '').strip().lower() in ('normal', 'high'):
+            _usenet_set_low(sab, h, s)
+    return len(members)
+
+
+def _usenet_track_checked(download_id, now=None, lane=None, check=False, pending=None, service=None):
+    """(result, saved). Count one Usenet upgrade against the weekly quota and add it to the lane, once per nzo id,
+    as one locked read-modify-write. With check=True it counts only while the quota has room and `lane` (the lane
+    count read just before, None = unreadable, which keeps) is under the cap; otherwise the result is 'noroom' and
+    `pending` (a dict), when given, is saved as this job's usenet_pending_drop entry in the same write. A job that
+    is counted or has a pending drop is 'dup'. Raises UpgradeStateUnreadable (nothing written)."""
+    now = now or _usenet_now()
+    result = []
+
+    def track(state):
+        counted = state.get('usenet_counted') or {}
+        if download_id in counted or download_id in (state.get('usenet_pending_drop') or {}):
+            result.append('dup')
+            return
+        quota = weekly_quota_state(state, now)
+        if check and (WEEKLY_UPGRADE_QUOTA - quota.get('count', 0) <= 0
+                      or (lane is not None and UPGRADE_LANE_MAX > 0 and lane >= UPGRADE_LANE_MAX)):
+            result.append('noroom')
+            if pending is not None:
+                cur = dict(state.get('usenet_pending_drop') or {})
+                cur[download_id] = pending
+                state['usenet_pending_drop'] = cur
+            return
+        cutoff = (now - timedelta(days=USENET_COUNTED_KEEP_DAYS)).isoformat()
+        counted = {h: t for h, t in counted.items() if str(t) >= cutoff}
+        counted[download_id] = now.isoformat()
+        state['quota'] = {'count': quota.get('count', 0) + 1, 'week_start': quota['week_start']}
+        state['usenet_counted'] = counted
+        src = {h: s for h, s in (state.get('usenet_counted_src') or {}).items() if h in counted}
+        if service:
+            src[download_id] = service
+        state['usenet_counted_src'] = src
+        cur = dict(state.get('usenet_lane') or {})
+        cur[download_id] = now.isoformat()
+        state['usenet_lane'] = cur
+        result.append('tracked')
+
+    _, saved = _update_upgrade_state_checked(track)
+    return result[0], saved
+
+
+def _usenet_track(download_id, now=None, lane=None, check=False, service=None):
+    """_usenet_track_checked without the pending entry: 'dup', 'noroom', 'tracked', or 'unsaved' (it would have
+    been tracked but the state file could not be written, so nothing counts it)."""
+    res, saved = _usenet_track_checked(download_id, now=now, lane=lane, check=check, service=service)
+    return 'unsaved' if res == 'tracked' and not saved else res
+
+
+def _arr_queue_record_id(source, download_id):
+    """The *arr's queue id for a download id (case-insensitive), or None when it is not listed (or unreadable).
+    Reads every page of the queue (a long queue no longer hides the record), including the records of a series or
+    movie the *arr no longer has (deleted after the grab; the default queue view hides them)."""
+    url, key = (SONARR_URL, SONARR_API_KEY) if source == 'Sonarr' else (RADARR_URL, RADARR_API_KEY)
+    if not key:
+        return None
+    size = 500
+    unknown = 'includeUnknownSeriesItems' if source == 'Sonarr' else 'includeUnknownMovieItems'
+    try:
+        for page in range(1, 41):
+            r = requests.get(f'{url}/api/v3/queue', headers={'X-Api-Key': key},
+                             params={'page': page, 'pageSize': size, unknown: True}, timeout=15)
+            r.raise_for_status()
+            doc = r.json() or {}
+            recs = doc.get('records') or []
+            for rec in recs:
+                if str(rec.get('downloadId') or '').lower() == download_id and rec.get('id') is not None:
+                    return rec['id']
+            total = doc.get('totalRecords')
+            if len(recs) < size or not isinstance(total, int) or page * size >= total:
+                break
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'{source}: queue read for {download_id} failed: {type(e).__name__}')
+    return None
+
+
+def _arr_queue_drop(source, download_id, remove_from_client, tries=None):
+    """Delete a grab's *arr queue record, never blocklisted (blocklist=false, skipRedownload=true, so a later pass
+    may grab it again). The record can appear a few seconds after the webhook: wait for it like the grab-time
+    dedupe (`tries` queue reads, default GRAB_DEDUPE_TRIES; an hourly retry reads once). remove_from_client=True
+    also has the *arr delete the download (a SABnzbd queue delete with its files, which leaves no history entry).
+    True when deleted; False when the record never resolved or the delete failed (the caller fails closed:
+    nothing is deleted blind)."""
+    qid = None
+    tries = GRAB_DEDUPE_TRIES if tries is None else max(1, tries)
+    for attempt in range(1, tries + 1):
+        qid = _arr_queue_record_id(source, download_id)
+        if qid is not None:
+            break
+        if attempt < tries:
+            time.sleep(GRAB_DEDUPE_DELAY)
+    if qid is None:
+        log.warning(f'{source}: no queue record for {download_id}; not removing it')
+        return False
+    url, key = (SONARR_URL, SONARR_API_KEY) if source == 'Sonarr' else (RADARR_URL, RADARR_API_KEY)
+    try:
+        r = requests.delete(f'{url}/api/v3/queue/{qid}', headers={'X-Api-Key': key},
+                            params={'removeFromClient': bool(remove_from_client), 'blocklist': False,
+                                    'skipRedownload': True},
+                            timeout=15)
+        r.raise_for_status()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'{source}: removing {download_id} from the queue failed: {type(e).__name__}')
+        return False
+    return True
+
+
+def _drop_usenet_grab(source, download_id, tries=None):
+    """Remove a Usenet grab from the *arr's queue and SABnzbd (see _arr_queue_drop)."""
+    return _arr_queue_drop(source, download_id, remove_from_client=True, tries=tries)
+
+
+def _usenet_sab_delete(sab, source, download_id, what='Usenet upgrade'):
+    try:
+        sab.delete(download_id)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'{source}: SABnzbd delete of {what} {download_id} failed: {type(e).__name__}')
+        return False
+
+
+def _usenet_drop_pending(sab, source, download_id, slot=None, tries=None, final=False):
+    """Drop one Usenet upgrade whose pending-drop entry is already saved (or mirrored in memory). Pause it first
+    when it is running. A job in the watch-hold category is deleted in SABnzbd directly (the *arr no longer lists
+    it); otherwise the *arr removes it (_drop_usenet_grab, `tries` queue reads), and when that fails the job is
+    read again: moved to watch-hold meanwhile -> deleted in SABnzbd; gone from a readable queue -> nothing left
+    to drop. final=True (the *arr failed USENET_PENDING_ARR_TRIES hourly attempts, so it does not list the job):
+    the *arr is not asked again; a job that is Paused in SABnzbd's queue now is deleted there directly (a queue
+    delete leaves no history entry: nothing is marked failed or blocklisted), a running one is paused and deleted
+    on the next pass. Returns 'dropped', 'gone' or 'pending' (still paused, still pending, never counted; retried
+    later)."""
+    if slot is None:
+        status, slot, _ = _usenet_slot(sab, download_id)
+        if status == 'gone':
+            _usenet_pending_clear(download_id)
+            return 'gone'
+    if slot is not None and not _slot_paused(slot):
+        _usenet_pause(sab, download_id)
+    if slot is not None and slot.get('cat') == sab_hold.HOLD_LABEL:
+        removed = _usenet_sab_delete(sab, source, download_id)
+    elif final:
+        removed = slot is not None and _slot_paused(slot) and _usenet_sab_delete(sab, source, download_id)
+        if removed:
+            log.info(f'{source}: the *arr does not list Usenet upgrade {download_id} after '
+                     f'{USENET_PENDING_ARR_TRIES} hourly attempts; deleted in SABnzbd (no history entry, not '
+                     f'blocklisted)')
+    else:
+        removed = _drop_usenet_grab(source, download_id, tries=tries)
+        if not removed:
+            status, again, _ = _usenet_slot(sab, download_id)
+            if status == 'gone':
+                _usenet_pending_clear(download_id)
+                return 'gone'
+            if status == 'ok' and again.get('cat') == sab_hold.HOLD_LABEL:
+                removed = _usenet_sab_delete(sab, source, download_id)
+            elif status == 'ok' and not _slot_paused(again):
+                _usenet_pause(sab, download_id)
+    if removed:
+        _usenet_pending_clear(download_id)
+        log.info(f'{source}: no room for Usenet upgrade {download_id} (lane or weekly quota); removed, not blocklisted')
+        record_activity('cleanup', f'{source}: dropped a Usenet upgrade with no room in the lane or weekly quota')
+        return 'dropped'
+    log.warning(f'{source}: Usenet upgrade {download_id} not removed yet; it stays paused, is not counted and is retried')
+    return 'pending'
+
+
+def usenet_upgrade_gate(source, download_id, tries=None):
+    """The grab-time gate for one Usenet upgrade. Returns 'off' (throttle not applicable), 'dup' (already counted
+    or a drop is pending), 'gone' (SABnzbd answered and the job is not in its queue: nothing to throttle),
+    'kept' (room: counted once, tracked, Low priority unless it is Paused), 'dropped' (no room: removed, not
+    counted), 'pending' (no room, the drop did not go through yet: paused, not counted, retried) or 'failclosed'
+    (an unexpected error: kept, counted where the state allows, Low if running).
+
+    The decision (SABnzbd queue read, dup check, lane read from Deluge and SABnzbd, quota check, then track, or
+    save the pending drop) runs under _upgrade_gate_lock, so concurrent grabs and the Deluge cap see each other's
+    slots. The slow parts (the drop and its retries, SABnzbd writes) run after it. A state file that can't be
+    saved is no room (the drop is then tracked in memory only), so a broken disk can't keep every upgrade.
+    `tries`: queue reads for the drop's *arr record (default: the grab-time wait; the hourly re-decide reads once)."""
+    sab = _usenet_throttle_sab()
+    if sab is None:
+        return 'off'
+    decided = None
+    try:
+        with _upgrade_gate_lock:
+            _usenet_deciding_touch(download_id)
+            with _usenet_memo_lock:
+                if download_id in _usenet_pending_mem:
+                    return 'dup'
+            status, slot, slots = _usenet_slot(sab, download_id)
+            if status == 'gone':
+                log.info(f'{source}: Usenet upgrade {download_id} is not in SABnzbd\'s queue; nothing to throttle')
+                return 'gone'
+            lane = upgrade_lane_count(sab_queue=slots) if UPGRADE_LANE_MAX > 0 else 0
+            if lane is None:
+                log.warning(f'{source}: upgrade lane unreadable; the lane does not limit Usenet upgrade {download_id}')
+            pending = {'since': _usenet_now().isoformat(), 'source': source, 'paused_by_gate': False}
+            service = 'sonarr' if source == 'Sonarr' else 'radarr'
+            try:
+                res, saved = _usenet_track_checked(download_id, lane=lane, check=True, pending=pending,
+                                                   service=service)
+            except UpgradeStateUnreadable:
+                res, saved = 'noroom', False         # quota unknown: not admitted (logged by the reader)
+            if res in ('tracked', 'noroom') and not saved:
+                with _usenet_memo_lock:
+                    _usenet_pending_mem[download_id] = pending
+                res = 'unsaved'
+            decided = res
+        if decided == 'dup':
+            return 'dup'
+        if decided == 'tracked':
+            if status != 'ok' or _slot_paused(slot):
+                # Paused when decided: read again, now that it is tracked (a resume in between got no Low from
+                # WatchIO.resume, which only knows lane members) (C)
+                status, slot, _ = _usenet_slot(sab, download_id)
+            if _usenet_set_low(sab, download_id, slot):
+                log.info(f'{source}: Usenet upgrade {download_id} counted and set to Low priority')
+            else:
+                log.info(f'{source}: Usenet upgrade {download_id} counted; Low priority follows when it runs')
+            return 'kept'
+        if decided == 'unsaved' and _usenet_once_per('unsaved'):
+            log.warning(f'{source}: upgrade state could not be saved; Usenet upgrade {download_id} is dropped, '
+                        f'not kept (fail closed)')
+        return _usenet_drop_pending(sab, source, download_id, slot if status == 'ok' else None, tries=tries)
+    except Exception as e:  # noqa: BLE001
+        log.error(f'{source}: Usenet upgrade gate failed for {download_id}: {type(e).__name__}')
+        if decided is None:
+            _usenet_gate_failed(sab, source, download_id)
+        return 'failclosed'
+
+
+def _usenet_gate_failed(sab, source, download_id):
+    """The gate raised before deciding: keep the job the old fail-closed way (counted and in the lane, so a
+    repeat webhook answers 'dup'; Low only if it is running). Each step on its own, never raises."""
+    with _upgrade_gate_lock:
+        try:
+            _usenet_track(download_id, service='sonarr' if source == 'Sonarr' else 'radarr')
+        except Exception as e:  # noqa: BLE001
+            log.error(f'{source}: Usenet upgrade {download_id} could not be counted: {type(e).__name__}')
+    try:
+        _, slot, _ = _usenet_slot(sab, download_id)
+        _usenet_set_low(sab, download_id, slot)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'{source}: Usenet upgrade {download_id}: Low priority not set: {type(e).__name__}')
+
+
+def usenet_retry_pending_drops():
+    """Hourly (priority_scheduler; first pass 5 minutes after start): retry the pending Usenet drops that no grab
+    handler is deciding right now, oldest first, at most USENET_RETRY_ARR_MAX *arr attempts per pass (one queue
+    read each); after USENET_PENDING_ARR_TRIES failed attempts a job still Paused in SABnzbd is deleted there
+    directly (_usenet_drop_pending final). A job gone from SABnzbd's readable queue is cleared. An unreadable state
+    file still retries the in-memory mirror (nothing is written then). A gate decision a restart interrupted
+    (usenet_deciding in the state, no handler deciding it now) is run again first, with one queue read, and counts
+    as one *arr attempt against the same per-pass cap. With the kill switch on
+    (USENET_UPGRADE_THROTTLE=0) the pending drops are released instead: a job the gate paused is resumed only when
+    SABnzbd shows it Paused and not in the watch-hold category; the watch hold takes the rest; an unreadable
+    SABnzbd queue releases nothing this pass. Logs how many have been pending for over a day. Never raises."""
+    sab = _watch_sab()
+    if sab is None:
+        return
+    try:
+        st = _load_upgrade_state()
+        pending = dict(st.get('usenet_pending_drop') or {})
+        interrupted = dict(st.get('usenet_deciding') or {})
+    except UpgradeStateUnreadable:
+        pending, interrupted = {}, {}
+    with _usenet_memo_lock:
+        for h, ent in _usenet_pending_mem.items():
+            pending.setdefault(h, ent)
+    # Re-decides first, oldest first: one queue read each (the record is listed by now or it is not), each counted
+    # as one *arr attempt against USENET_RETRY_ARR_MAX; the rest wait for the next pass, their markers keeping the
+    # watch hold off them meanwhile (R6X-3).
+    arr_calls, waiting = 0, 0
+    for h, ent in sorted(interrupted.items(), key=lambda kv: str((kv[1] or {}).get('since') or '')):
+        if usenet_deciding(h):
+            continue
+        if arr_calls >= USENET_RETRY_ARR_MAX:
+            waiting += 1
+            continue
+        arr_calls += 1
+        _usenet_deciding_enter(h)
+        try:
+            res = usenet_upgrade_gate((ent or {}).get('source') or 'Radarr', h, tries=1)
+            log.info(f'Usenet upgrade {h}: gate decision interrupted by a restart, decided again: {res}')
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'Usenet upgrade {h}: re-deciding an interrupted gate failed: {type(e).__name__}')
+        finally:
+            _usenet_deciding_mark(h, None, False)
+            _usenet_deciding_exit(h)
+    if waiting:
+        log.info(f'{waiting} interrupted Usenet upgrade decision(s) wait for the next pass ({USENET_RETRY_ARR_MAX} '
+                 f'*arr attempts per pass)')
+        waiting = 0
+    if not pending:
+        return
+    if not _usenet_throttle_on():
+        try:
+            by_id = {str(x.get('nzo_id') or '').lower(): x for x in sab.queue() or []}
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'Usenet upgrade throttle off: SABnzbd queue unreadable ({type(e).__name__}); pending '
+                        f'drops released next pass')
+            return
+        for h, ent in pending.items():
+            slot = by_id.get(h)
+            if ((ent or {}).get('paused_by_gate') and slot is not None and _slot_paused(slot)
+                    and slot.get('cat') != sab_hold.HOLD_LABEL):
+                try:
+                    sab.resume(h)
+                except Exception as e:  # noqa: BLE001
+                    log.warning(f'Usenet upgrade {h}: resume on release failed: {type(e).__name__}')
+        with _usenet_memo_lock:
+            for h in pending:
+                _usenet_pending_mem.pop(h, None)
+
+        def release(cur_st):
+            cur = dict(cur_st.get('usenet_pending_drop') or {})
+            for h in pending:
+                cur.pop(h, None)
+            cur_st['usenet_pending_drop'] = cur
+        try:
+            _update_upgrade_state(release)
+        except UpgradeStateUnreadable:
+            pass
+        log.info(f'Usenet upgrade throttle off: released {len(pending)} pending drop(s)')
+        return
+    old = 0
+    now = _usenet_now()
+    for h, ent in sorted(pending.items(), key=lambda kv: str((kv[1] or {}).get('since') or '')):
+        if usenet_deciding(h):
+            continue
+        final = _usenet_pending_tries(ent) >= USENET_PENDING_ARR_TRIES
+        if not final and arr_calls >= USENET_RETRY_ARR_MAX:
+            waiting += 1
+            continue
+        try:
+            if not final:
+                arr_calls += 1
+            res = _usenet_drop_pending(sab, (ent or {}).get('source') or 'Radarr', h, tries=1, final=final)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'Usenet upgrade {h}: pending drop retry failed: {type(e).__name__}')
+            res = 'pending'
+        if res == 'pending':
+            if not final:
+                _usenet_pending_bump(h)
+            try:
+                since = datetime.fromisoformat(str((ent or {}).get('since')))
+                if (now - since).total_seconds() > USENET_PENDING_WARN_S:
+                    old += 1
+            except (TypeError, ValueError):
+                old += 1
+    if waiting:
+        log.info(f'{waiting} pending Usenet upgrade drop(s) wait for the next pass ({USENET_RETRY_ARR_MAX} *arr '
+                 f'attempts per pass)')
+    if old:
+        log.warning(f'{old} Usenet upgrade drop(s) pending for over a day (paused, not counted)')
+
+
+def handle_usenet_grab(data, source, download_id):
+    """A Grab whose download id is a SABnzbd job. Not an upgrade (a new or missing release, including a pack with
+    any missing episode): left alone, as on Deluge, unless every item it covers is offloaded
+    (drop_offloaded_regrab, its own switch OFFLOAD_REGRAB_GUARD), or every missing episode it covers is offloaded
+    and the rest have files (then it is an upgrade: it brings nothing genuinely missing). An upgrade the Deluge
+    rules would also throttle (known size under 10GB is not) goes through the gate. Only the gate section is marked
+    as in progress (usenet_deciding, in memory and in the state), with the throttle on, so the watch hold leaves
+    the job alone while the gate decides it; a missing or new release never waits on it. The marker is written
+    after the upgrade check, the offload check and the size rule (R6X-4: kept there, since marking earlier would
+    mark new and missing releases too). A restart before it is written leaves that grab ungated (one uncounted
+    upgrade per grab in flight); the window spans those checks: seconds for a single item, up to minutes for a
+    large pack (one episode lookup each) or an offloaded-missing pack (up to OFFLOAD_PARSE_MAX parse calls)."""
+    upgrade = is_upgrade_sonarr(data) if source == 'Sonarr' else is_upgrade_radarr(data)
+    if not upgrade:
+        offload = drop_offloaded_regrab(data, source, download_id)
+        if offload is True:
+            return
+        if offload != 'upgrade':
+            log.info(f'{source}: Usenet grab {download_id} is a new release, not throttling')
+            return
+    if _usenet_throttle_sab() is None:
+        log.info(f'{source}: Usenet upgrade {download_id}, upgrade throttle off')
+        return
+    raw_size = (data.get('release') or {}).get('size')
+    # Same rule as Deluge: a known size under 10GB runs unthrottled; unknown (0, missing) is throttled.
+    if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and 0 < raw_size < 10 * 1024 ** 3:
+        log.info(f'{source}: Usenet upgrade {download_id} is under 10GB, not throttling')
+        return
+    _usenet_deciding_enter(download_id)
+    try:
+        _usenet_deciding_mark(download_id, source, True)
+        usenet_upgrade_gate(source, download_id)
+    finally:
+        _usenet_deciding_mark(download_id, source, False)
+        _usenet_deciding_exit(download_id)
+
+
+# ── Offloaded items are never downloaded again ───────────────────────────────
+# The tiering offload swaps a library file for a symlink into tierfs. If tierfs is down, or the arr rescans while
+# the link dangles, the arr sees the item as missing, and a backfill pass or an RSS grab would fetch it again.
+# So a non-upgrade grab whose target is offloaded is dropped (through the *arr queue first; when that fails, in the
+# download client directly, never blocklisted), and the backfill passes skip what is offloaded. OFFLOAD_REGRAB_GUARD=0 turns both off; the
+# USENET_UPGRADE_THROTTLE kill switch does not (it covers the Usenet upgrade throttle only).
+# Only the links are listed (lstat), never followed: a hung tierfs cannot block a webhook thread here.
+# Any offload link counts, live or dangling. A link whose tierfs target is really lost keeps its item "offloaded"
+# here (grabs dropped, backfill skips it); the recovery path is the tiering redownload (redownload.py), which
+# removes the link first.
+
+OFFLOAD_VIDEO_EXTS = tuple(watch_hold.VIDEO_EXTS) + ('.m2ts', '.webm', '.mpg', '.mpeg', '.vob', '.flv')
+OFFLOAD_PARSE_MAX = 100     # Sonarr parse calls per check for link names the local matcher cannot read
+OFFLOAD_PARSE_NEG_TTL_S = 86400   # a link Sonarr has no record of is looked up again after a day
+OFFLOAD_PARSE_CACHE_MAX = 4096
+# (series id, link path in the series folder) -> (frozenset of (season, episode), monotonic time stored); an empty
+# set: Sonarr has no record of the link (kept OFFLOAD_PARSE_NEG_TTL_S). Oldest entry evicted when full.
+_offload_parse_cache = {}
+_offload_unknown = [0]      # grabs left alone (offload state unknown) since the last rate-limited warning
+
+
+def _offload_guard_on():
+    """OFFLOAD_REGRAB_GUARD is not 0 (read on every call; default on)."""
+    return os.environ.get('OFFLOAD_REGRAB_GUARD', '1').strip().lower() not in ('0', 'false', 'off', 'no')
+
+
+def _offload_links(arr_path):
+    """Sorted paths (relative to the item's library folder, an *arr '/data/...' path) of the video symlinks under
+    it. Listed with scandir and lstat only; no link is followed. [] when the folder does not exist but its parent
+    (the root folder) does: nothing offloaded. None when unknown: not a '/data' path, the data root or the root
+    folder missing (a share that is not mounted), or a read error."""
+    local = _relink_path(arr_path)
+    if not local or not os.path.isdir(RELINK_DATA_ROOT):
+        return None
+    out, stack = [], ['']
+    try:
+        if not os.path.lexists(local):
+            return [] if os.path.isdir(os.path.dirname(local)) else None
+        while stack:
+            rel = stack.pop()
+            with os.scandir(os.path.join(local, rel) if rel else local) as it:
+                for entry in it:
+                    sub = f'{rel}/{entry.name}' if rel else entry.name
+                    if entry.is_symlink():
+                        if os.path.splitext(entry.name)[1].lower() in OFFLOAD_VIDEO_EXTS:
+                            out.append(sub)
+                    elif entry.is_dir(follow_symlinks=False):
+                        stack.append(sub)
+    except OSError:
+        return None
+    return sorted(out)
+
+
+# One S/E token: season, first episode, then any continuations: "E02" (a listed episode) or "-E02" / "-02" (a
+# hyphen: an inclusive range up to that episode). Up to 4 digits each and never followed by another digit, so
+# E100 is not E10 and E1080p is not an episode.
+_EP_TOKEN = re.compile(r'(?i)(?<![a-z0-9])s(\d{1,4})[ ._-]?e(\d{1,4})(?!\d)((?:-?e\d{1,4}(?!\d)|-\d{1,4}(?!\d))*)')
+_EP_MORE = re.compile(r'(?i)(-?)e?(\d{1,4})')
+_EP_GAP = re.compile(r'[\s._-]*')    # what may stand between two tokens of one run: separators only
+EPISODE_SPAN_MAX = 50       # a hyphen span wider than this is not a range (a resolution, a year): ignored
+
+
+def _name_episodes(name):
+    """The (season, episode) pairs a file name carries, for every Sonarr multi-episode style: Range S01E01-03,
+    Prefixed Range S01E01-E03, Extend S01E01-02-03, Scene S01E01-E02-E03 (a hyphen is an inclusive range from the
+    previous number), Repeat S01E01E02E03 (each listed), Duplicate S01E01.S01E02 / S01E01 - S01E02 (tokens with
+    only separators between them). Only that first run of tokens counts: Sonarr names put the episodes before the
+    episode title, so a token inside the title ('S01E01 - The S02E03 Story') is not an episode. Specials are
+    season 0. Exact numbers, leading zeros optional. A hyphen to a number not above the previous one, or more than
+    EPISODE_SPAN_MAX above it, adds nothing. Names this cannot read (1x01, daily, absolute) give an empty set."""
+    out = set()
+    name = name or ''
+    end = None
+    for m in _EP_TOKEN.finditer(name):
+        if end is not None and not _EP_GAP.fullmatch(name[end:m.start()]):
+            break
+        end = m.end()
+        season, prev = int(m.group(1)), int(m.group(2))
+        out.add((season, prev))
+        for hyphen, num in _EP_MORE.findall(m.group(3)):
+            n = int(num)
+            if not hyphen:
+                out.add((season, n))
+                prev = n
+            elif prev < n <= prev + EPISODE_SPAN_MAX:
+                out.update((season, k) for k in range(prev + 1, n + 1))
+                prev = n
+    return out
+
+
+_SEASON_DIR = re.compile(r'(?i)^season[ ._-]*(\d{1,4})$')
+
+
+def _link_folder_season(rel):
+    """The season a link's folder names ('Season 3' -> 3, 'Specials' -> 0), or None (no season folder)."""
+    parts = rel.split('/')
+    if len(parts) < 2:
+        return None
+    folder = parts[-2].strip()
+    if folder.lower() == 'specials':
+        return 0
+    m = _SEASON_DIR.match(folder)
+    return int(m.group(1)) if m else None
+
+
+def _offload_cache_get(key):
+    """The cached pairs for an offload link (an empty frozenset: no Sonarr record), or None (not cached, or a
+    no-record entry older than OFFLOAD_PARSE_NEG_TTL_S)."""
+    with _usenet_memo_lock:
+        hit = _offload_parse_cache.get(key)
+        if hit is None:
+            return None
+        pairs, at = hit
+        if not pairs and time.monotonic() - at > OFFLOAD_PARSE_NEG_TTL_S:
+            _offload_parse_cache.pop(key, None)
+            return None
+        return pairs
+
+
+def _offload_cache_put(key, pairs):
+    with _usenet_memo_lock:
+        _offload_parse_cache.pop(key, None)
+        while len(_offload_parse_cache) >= OFFLOAD_PARSE_CACHE_MAX:
+            _offload_parse_cache.pop(next(iter(_offload_parse_cache)))
+        _offload_parse_cache[key] = (frozenset(pairs), time.monotonic())
+
+
+def _sonarr_parse_link(series_id, series_path, rel):
+    """The (season, episode) pairs Sonarr's own parser maps an offload link to, for the names the local matcher
+    cannot read (1x01, daily air dates, absolute numbers, no separator before S01E01): GET /api/v3/parse with the
+    file's *arr path (Sonarr parses the path and maps it to its series and episodes). A non-empty frozenset when
+    Sonarr maps it to this series with at least one episode; an empty one when Sonarr answered but did not (another
+    series, no episode); None when it could not be asked (error). Logs the exception type only."""
+    if not series_id or not series_path:
+        return None
+    try:
+        r = requests.get(f'{SONARR_URL}/api/v3/parse', headers={'X-Api-Key': SONARR_API_KEY},
+                         params={'title': rel.rsplit('/', 1)[-1], 'path': f'{series_path.rstrip("/")}/{rel}'},
+                         timeout=15)
+        r.raise_for_status()
+        body = r.json() or {}
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'Sonarr parse of an offload link failed: {type(e).__name__}')
+        return None
+    if not isinstance(body, dict):
+        return None
+    if (body.get('series') or {}).get('id') != series_id:
+        return frozenset()
+    return frozenset((e.get('seasonNumber'), e.get('episodeNumber')) for e in body.get('episodes') or []
+                     if isinstance(e, dict) and isinstance(e.get('seasonNumber'), int)
+                     and isinstance(e.get('episodeNumber'), int))
+
+
+def _sonarr_link_records(series_id, series_path, episodes=None):
+    """{path in the series folder: frozenset of (season, episode)} from Sonarr's own records of a series: its
+    tracked episode files (relativePath; the episodes whose episodeFileId is that file) and its EpisodeFileDeleted
+    history (eventType 5: one row per episode, sourceTitle the deleted file's full *arr path; written when a file
+    goes missing from disk or is upgraded). `episodes`: the series' episode list when the caller has it (read
+    here otherwise). None when any of them can't be read. Logs the exception type only."""
+    if not series_id or not series_path:
+        return None
+    hdr = {'X-Api-Key': SONARR_API_KEY}
+    try:
+        if episodes is None:
+            r = requests.get(f'{SONARR_URL}/api/v3/episode', headers=hdr, params={'seriesId': series_id},
+                             timeout=30)
+            r.raise_for_status()
+            episodes = r.json()
+        r = requests.get(f'{SONARR_URL}/api/v3/episodefile', headers=hdr, params={'seriesId': series_id},
+                         timeout=30)
+        r.raise_for_status()
+        files = r.json()
+        r = requests.get(f'{SONARR_URL}/api/v3/history/series', headers=hdr,
+                         params={'seriesId': series_id, 'eventType': 5}, timeout=30)
+        r.raise_for_status()
+        history = r.json()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'Sonarr records for offload links unreadable: {type(e).__name__}')
+        return None
+    if not all(isinstance(x, list) for x in (episodes, files, history)):
+        return None
+    by_id, by_file = {}, {}
+    for e in episodes:
+        if not isinstance(e, dict):
+            continue
+        pair = (e.get('seasonNumber'), e.get('episodeNumber'))
+        if not (isinstance(pair[0], int) and isinstance(pair[1], int)):
+            continue
+        if e.get('id') is not None:
+            by_id[e['id']] = pair
+        if e.get('episodeFileId'):
+            by_file.setdefault(e['episodeFileId'], set()).add(pair)
+    out = {}
+    for f in files:
+        if isinstance(f, dict) and isinstance(f.get('relativePath'), str) and f.get('id') in by_file:
+            out.setdefault(f['relativePath'].lstrip('/'), set()).update(by_file[f['id']])
+    base = series_path.rstrip('/') + '/'
+    for row in history:
+        if not isinstance(row, dict) or row.get('eventType') not in (5, 'episodeFileDeleted'):
+            continue
+        src = row.get('sourceTitle')
+        if isinstance(src, str) and src.startswith(base) and row.get('episodeId') in by_id:
+            out.setdefault(src[len(base):], set()).add(by_id[row['episodeId']])
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+def _offload_link_episodes(links, series_id, series_path, seasons=None, episodes=None):
+    """(pairs, unknown, norecord) for a series' offload links. `pairs`: the (season, episode) pairs they carry.
+    A link name the local matcher cannot read is looked up in Sonarr's own records of the series (tracked files,
+    EpisodeFileDeleted history: _sonarr_link_records, read once, only when such a link is not cached), then in
+    Sonarr's parser (at most OFFLOAD_PARSE_MAX calls). A link Sonarr has no record of in any of them, all read, is
+    not a file Sonarr ever had, so not an offloaded episode: it covers nothing and is counted in `norecord` (cached
+    for OFFLOAD_PARSE_NEG_TTL_S). `unknown`: the folder season of every link still unresolved after a failed read
+    or past the parse cap (None for a link outside a season folder: it could be any season). Only the links that
+    could matter are looked up: those whose folder season is in `seasons` (None: all) or unknown. `episodes`: the
+    series' episode list when the caller has it."""
+    pairs, unknown, norecord, todo = set(), set(), 0, []
+    for rel in links:
+        got = _name_episodes(rel.rsplit('/', 1)[-1])
+        if got:
+            pairs |= got
+            continue
+        folder = _link_folder_season(rel)
+        if seasons is not None and folder is not None and folder not in seasons:
+            continue
+        got = _offload_cache_get((series_id, rel)) if series_id else None
+        if got is None:
+            todo.append((rel, folder))
+        elif got:
+            pairs |= got
+        else:
+            norecord += 1
+    if not todo:
+        return pairs, unknown, norecord
+    records, calls = _sonarr_link_records(series_id, series_path, episodes), 0
+    for rel, folder in todo:
+        got = None if records is None else records.get(rel)
+        if got is None and calls < OFFLOAD_PARSE_MAX:
+            calls += 1
+            got = _sonarr_parse_link(series_id, series_path, rel)
+            if got is not None and not got and records is None:
+                got = None   # Sonarr's records unread: an unmapped parse answer is not "no record"
+        if got is None:
+            unknown.add(folder)
+            continue
+        _offload_cache_put((series_id, rel), got)
+        if got:
+            pairs |= got
+        else:
+            norecord += 1
+    return pairs, unknown, norecord
+
+
+def _maybe_linked(unknown, season):
+    """An unread link could cover an episode of `season`."""
+    return None in unknown or season in unknown
+
+
+def _sonarr_has_file(series_id):
+    """{(season, episode): hasFile} for a series, or None when Sonarr can't be read. Logs the type only."""
+    try:
+        r = requests.get(f'{SONARR_URL}/api/v3/episode', headers={'X-Api-Key': SONARR_API_KEY},
+                         params={'seriesId': series_id}, timeout=15)
+        r.raise_for_status()
+        body = r.json()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'Sonarr episode list unreadable for the offload check: {type(e).__name__}')
+        return None
+    if not isinstance(body, list):
+        return None
+    return {(e.get('seasonNumber'), e.get('episodeNumber')): bool(e.get('hasFile')) for e in body
+            if isinstance(e, dict) and isinstance(e.get('seasonNumber'), int)
+            and isinstance(e.get('episodeNumber'), int)}
+
+
+def grab_target_offloaded(data, source):
+    """True when the item a non-upgrade grab targets is offloaded, False when it is not, None when unknown,
+    'upgrade' (Sonarr) when every MISSING episode it covers is offloaded and the others have files.
+    Sonarr: True only when EVERY episode the grab covers has an offload link (a pack with a missing episode must
+    go through). When some but not all of them have one, the series' episode list is read once: if every episode
+    without a link has a file, the grab brings nothing genuinely missing and is an upgrade ('upgrade': the caller
+    sends it down the upgrade path: counted, quota, lane, throttled; never dropped). A missing episode without a
+    link keeps it a new grab (owner rule: missing is never held back); so does an unreadable episode list. A link
+    name the local matcher cannot read goes to Sonarr's records and parser (_offload_link_episodes); a link still
+    unread in a season a missing episode needs makes it None (unknown: the grab is left alone), never silently
+    "not offloaded". Radarr: any video symlink in the movie folder. Any link counts, live or dangling (see the
+    section comment)."""
+    if source == 'Sonarr':
+        series = data.get('series') or {}
+        path = series.get('path')
+        eps = [(e.get('seasonNumber'), e.get('episodeNumber')) for e in data.get('episodes') or []]
+        eps = {(s, n) for s, n in eps if isinstance(s, int) and isinstance(n, int)}
+        if not path or not eps:
+            return None
+    else:
+        movie = data.get('movie') or {}
+        path = movie.get('folderPath') or movie.get('path')
+        if not path:
+            return None
+    links = _offload_links(path)
+    if links is None:
+        return None
+    if source != 'Sonarr':
+        return bool(links)
+    if not links:
+        return False
+    pairs, unknown, _ = _offload_link_episodes(links, series.get('id'), path, {s for s, _ in eps})
+    left = eps - pairs
+    if not left:
+        return True
+    if eps & pairs and series.get('id'):
+        has = _sonarr_has_file(series.get('id'))
+        if has and all(has.get(p) is True for p in left):
+            return 'upgrade'
+        if has is not None:
+            left = {p for p in left if not has.get(p)}
+    if any(_maybe_linked(unknown, s) for s, _ in left):
+        return None
+    return False
+
+
+def _offload_unknown_note(source, download_id):
+    """An offload check that could not decide: info with the id every time; a warning and an activity row with
+    the count at most once an hour (a backfill can bring hundreds of grabs)."""
+    log.info(f'{source}: offload state of grab {download_id} unknown; grab left alone')
+    with _usenet_memo_lock:
+        _offload_unknown[0] += 1
+    if _usenet_once_per('offload-unknown'):
+        with _usenet_memo_lock:
+            n, _offload_unknown[0] = _offload_unknown[0], 0
+        log.warning(f'offload check: {n} grab(s) left alone since the last warning because their offload state '
+                    f'was unknown (library folder, its root folder or a link name unreadable)')
+        record_activity('cleanup', f'offload check unknown for {n} grab(s); grabs left alone')
+
+
+def _deluge_is_finished(torrent_hash):
+    """Deluge's is_finished for one torrent (True, False or None when it has no answer). Raises when Deluge can't
+    be read."""
+    resp = session.post(f'{DELUGE_URL}/json',
+                        json={'method': 'core.get_torrent_status', 'params': [torrent_hash, ['is_finished']],
+                              'id': 66}, timeout=10)
+    resp.raise_for_status()
+    return (resp.json().get('result') or {}).get('is_finished')
+
+
+def _pause_unfinished_torrent(torrent_hash):
+    """Pause a torrent Deluge reports as not finished (still downloading). True when paused; False when it is
+    finished (left seeding); None when Deluge has no status for it (gone or unreadable). One that finishes between the read and the pause is resumed, so it keeps seeding
+    (R6X-5); when that second read fails it stays paused. Raises when Deluge can't be read first."""
+    fin = _deluge_is_finished(torrent_hash)
+    if fin is not False:
+        return None if fin is None else False
+    deluge_pause_torrent(torrent_hash)
+    try:
+        if _deluge_is_finished(torrent_hash) is True:
+            deluge_resume_torrent(torrent_hash)
+            return False
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'{torrent_hash}: re-read after the pause failed ({type(e).__name__}); left paused')
+    return True
+
+
+def _offload_usenet_client_drop(source, download_id):
+    """The *arr did not remove an offloaded Usenet re-grab: delete the job in SABnzbd (a queue delete leaves no
+    history entry, so nothing is marked failed or blocklisted; the *arr drops a tracked download that vanishes from
+    its client without a failed event). When that fails too, pause it if SABnzbd answers; the activity row carries
+    the nzo id for a manual removal, and the watch hold leaves it alone until a restart (_offload_hold_mem, memory
+    only). Never raises."""
+    sab = _watch_sab()
+    if sab is not None and _usenet_sab_delete(sab, source, download_id, what='re-grab'):
+        log.info(f'{source}: grab {download_id} targets an offloaded item; the *arr did not remove it, deleted in '
+                 f'SABnzbd (no history entry, not blocklisted)')
+        record_activity('cleanup', f'{source}: dropped re-grab {download_id} of an offloaded item in SABnzbd')
+        return
+    paused = False
+    if sab is not None and _usenet_slot(sab, download_id.lower())[0] == 'gone':
+        log.info(f'{source}: grab {download_id} targets an offloaded item; already gone from SABnzbd (the *arr delete '
+                 f'went through)')
+        record_activity('cleanup', f'{source}: dropped re-grab {download_id} of an offloaded item')
+        return
+    with _usenet_memo_lock:
+        _offload_hold_mem.add(download_id.lower())
+    if sab is not None:
+        try:
+            sab.pause(download_id)
+            paused = True
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'{source}: SABnzbd pause of re-grab {download_id} failed: {type(e).__name__}')
+    state = 'paused in SABnzbd' if paused else 'not paused'
+    log.warning(f'{source}: re-grab {download_id} of an offloaded item not removed by the *arr or SABnzbd; {state}')
+    record_activity('cleanup', f'{source}: re-grab {download_id} of an offloaded item not removed ({state}); '
+                               f'remove it by hand')
+
+
+def _offload_deluge_client_drop(source, download_id, arr_dropped):
+    """Deluge's copy of an offloaded re-grab, after the *arr drop (arr_dropped) or after it failed: remove_torrent
+    with its guards (a partial that never finished is removed even when it uploaded some bytes while the
+    *arr was asked (the never_finished_ok opt-in); when the *arr still tracks it, it drops the vanished download without a
+    failed event). A guard keeps it (keep label, the seed floor for a torrent that finished, active seeding): an
+    unfinished one is paused, a finished one keeps seeding. Deluge failing: an
+    unfinished one is paused if Deluge answers that (R6C-4). The activity row always carries the hash. Never
+    raises."""
+    h = download_id.lower()
+    tracked = 'the arr no longer tracks it' if arr_dropped else 'the arr queue drop failed'
+    try:
+        deluge_login()
+        if remove_torrent(h, remove_data=True, quiet_names=True, never_finished_ok=True) != DEFERRED:
+            log.info(f'{source}: grab {download_id} targets an offloaded item; removed, not blocklisted'
+                     + ('' if arr_dropped else ' (removed in Deluge; the arr queue drop failed)'))
+            record_activity('cleanup', f'{source}: dropped re-grab {download_id} of an offloaded item')
+        elif (paused := _pause_unfinished_torrent(h)):
+            log.warning(f'{source}: re-grab {download_id} of an offloaded item: {tracked}; '
+                        f'Deluge removal deferred by its guards, paused there')
+            record_activity('cleanup', f'{source}: re-grab {download_id} of an offloaded item, {tracked}, '
+                                       f'paused in Deluge (removal deferred)')
+        elif paused is None:
+            log.warning(f'{source}: re-grab {download_id} of an offloaded item: {tracked}; '
+                        f'not found in Deluge (gone or unreadable)')
+            record_activity('cleanup', f'{source}: re-grab {download_id} of an offloaded item, {tracked}, '
+                                       f'not found in Deluge (gone or unreadable)')
+        else:
+            log.warning(f'{source}: re-grab {download_id} of an offloaded item: {tracked}; '
+                        f'finished in Deluge, kept seeding by its removal guards')
+            record_activity('cleanup', f'{source}: re-grab {download_id} of an offloaded item, {tracked}, '
+                                       f'kept seeding in Deluge')
+        return
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'{source}: Deluge removal of re-grab {download_id} failed ({type(e).__name__}); {tracked}')
+    try:
+        state = 'paused in Deluge' if _pause_unfinished_torrent(h) else 'not paused: finished or gone'
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'{source}: Deluge pause of re-grab {download_id} failed: {type(e).__name__}')
+        state = 'not paused'
+    record_activity('cleanup', f'{source}: re-grab {download_id} of an offloaded item, {tracked}, Deluge removal '
+                               f'failed ({state}); remove it by hand')
+
+
+def drop_offloaded_regrab(data, source, download_id):
+    """Drop a non-upgrade grab of an offloaded item (never blocklisted). True when every item it targets is
+    offloaded: the grab is handled here and the caller does nothing more with it (never "new release", never
+    queue_top, never resumed by a deciding exit), whether or not every removal step went through. 'upgrade' when
+    every missing episode it covers is offloaded (grab_target_offloaded: the caller handles it as an upgrade);
+    False otherwise. An unknown target (counted, see _offload_unknown_note) is left alone.
+    A Usenet job: the *arr deletes the record and the job (a fresh SABnzbd job, nothing seeded); when it does not
+    (record not listed in time, queue read or delete failed) the job is deleted in SABnzbd directly
+    (_offload_usenet_client_drop). The watch hold leaves the job alone until the last step ran (usenet_deciding, in
+    memory only: nothing is persisted for an offload drop). A torrent: the *arr deletes only the record
+    (removeFromClient=false), then, whether or not that went through, the torrent goes through remove_torrent with
+    all its guards (_offload_deluge_client_drop). When everything fails the download is paused where the client
+    answers and the activity row carries its id for a manual removal. Off with OFFLOAD_REGRAB_GUARD=0. Logs and
+    activity carry the download id only. Never raises."""
+    if not _offload_guard_on():
+        return False
+    offloaded = None
+    try:
+        offloaded = grab_target_offloaded(data, source)
+        if offloaded is None:
+            _offload_unknown_note(source, download_id)
+            return False
+        if offloaded == 'upgrade':
+            log.info(f'{source}: grab {download_id}: every missing episode it covers is offloaded; handled as an '
+                     f'upgrade')
+            return 'upgrade'
+        if offloaded is not True:
+            return False
+        if sab_hold.is_usenet_id(download_id):
+            _usenet_deciding_enter(download_id)
+            try:
+                if _drop_usenet_grab(source, download_id):
+                    log.info(f'{source}: grab {download_id} targets an offloaded item; removed, not blocklisted')
+                    record_activity('cleanup', f'{source}: dropped re-grab {download_id} of an offloaded item')
+                else:
+                    _offload_usenet_client_drop(source, download_id)
+            finally:
+                _usenet_deciding_exit(download_id)
+            return True
+        arr_dropped = _arr_queue_drop(source, download_id, remove_from_client=False)
+        _offload_deluge_client_drop(source, download_id, arr_dropped)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.error(f'{source}: offload check failed for {download_id}: {type(e).__name__}')
+    return offloaded is True
+
+
+def _real_library_file(arr_path):
+    """True when an *arr file path is a regular file in the library here (exists, not an offload symlink)."""
+    local = _relink_path(arr_path) if arr_path else None
+    return bool(local) and os.path.lexists(local) and not os.path.islink(local)
+
+
+def _sonarr_files_below_cutoff(series_id):
+    """{episode file id: file} for this series' files below cutoff: Sonarr's qualityCutoffNotMet, or a custom
+    format score under the quality profile's cutoffFormatScore when the profile allows upgrades (Sonarr v4
+    upgrades on either). The series and profile are read only when the files carry a score. Raises when Sonarr
+    can't be read."""
+    hdr = {'X-Api-Key': SONARR_API_KEY}
+    r = requests.get(f'{SONARR_URL}/api/v3/episodefile', headers=hdr, params={'seriesId': series_id}, timeout=30)
+    r.raise_for_status()
+    files = [f for f in (r.json() or []) if isinstance(f, dict) and f.get('id') is not None]
+    floor = None
+    if any(isinstance(f.get('customFormatScore'), int) for f in files):
+        s = requests.get(f'{SONARR_URL}/api/v3/series/{series_id}', headers=hdr, timeout=15)
+        s.raise_for_status()
+        profile_id = (s.json() or {}).get('qualityProfileId')
+        if profile_id:
+            p = requests.get(f'{SONARR_URL}/api/v3/qualityprofile/{profile_id}', headers=hdr, timeout=15)
+            p.raise_for_status()
+            prof = p.json() or {}
+            if prof.get('upgradeAllowed') and isinstance(prof.get('cutoffFormatScore'), int):
+                floor = prof['cutoffFormatScore']
+    return {f['id']: f for f in files
+            if f.get('qualityCutoffNotMet')
+            or (floor is not None and isinstance(f.get('customFormatScore'), int) and f['customFormatScore'] < floor)}
+
+
+def _sonarr_episode_plan(series_id, links, series_path=None, missing_only=False):
+    """The backfill plan for a series whose folder holds offload links. None when no monitored missing episode has
+    a link or may have one (search the series as usual). Else a dict:
+      'seasons'  : seasons searched whole (SeasonSearch: packs allowed, as SeriesSearch does per season): no linked
+                   or uncertain missing episode in them, and something aired to search (a missing episode, or in an
+                   upgrade pass a file below cutoff). In a missing-only pass a season with a file below cutoff is
+                   searched per episode instead, so no upgrade is searched.
+      'episodes' : episode ids searched one by one: in the seasons holding a linked or uncertain missing episode,
+                   the aired missing episodes without a link (none of an uncertain season's), plus in an upgrade
+                   pass the episodes below cutoff whose file is a real library file (not a link); and the aired
+                   missing episodes of a missing-only season with a file below cutoff.
+      'skipped'  : monitored missing episodes left out because an offload link for them is on disk;
+      'uncertain': monitored missing episodes left out because a link in their season could not be resolved this
+                   pass (a failed read or the parse cap; logged with the series id by the caller; never searched
+                   blind);
+      'norecord' : offload links Sonarr has no record of (not a tracked file, not a deleted one, not parsed to this
+                   series): they cover no episode, so they hold nothing back.
+    Unaired episodes (no airDateUtc, or later than now) are never searched, as in Sonarr's own missing search.
+    Episode files are read only when the series has some. Raises when Sonarr can't be read."""
+    r = requests.get(f'{SONARR_URL}/api/v3/episode', headers={'X-Api-Key': SONARR_API_KEY},
+                     params={'seriesId': series_id}, timeout=30)
+    r.raise_for_status()
+    raw = r.json()
+    episodes = [e for e in raw if isinstance(e, dict) and e.get('monitored')]
+    missing = [e for e in episodes if not e.get('hasFile')]
+    if not missing:
+        return None
+    pairs, unknown, norecord = _offload_link_episodes(links, series_id, series_path,
+                                                      {e.get('seasonNumber') for e in missing}, raw)
+    split, free, linked_n, uncertain_n = set(), [], 0, 0
+    for e in missing:
+        season = e.get('seasonNumber')
+        if (season, e.get('episodeNumber')) in pairs:
+            linked_n += 1
+            split.add(season)
+        elif _maybe_linked(unknown, season):
+            uncertain_n += 1
+            split.add(season)
+        else:
+            free.append(e)
+    if not split:
+        return None
+    now = _usenet_now().strftime('%Y-%m-%dT%H:%M:%S')
+    with_file = [e for e in episodes if e.get('hasFile') and e.get('episodeFileId') and e.get('id') is not None]
+    below = _sonarr_files_below_cutoff(series_id) if with_file else {}
+    seasons_below = {e.get('seasonNumber') for e in with_file if e['episodeFileId'] in below}
+    search_eps, search_seasons = set(), set()
+    for e in free:
+        aired = e.get('airDateUtc')
+        if e.get('id') is None or not (isinstance(aired, str) and aired[:19] < now):
+            continue
+        season = e.get('seasonNumber')
+        if season in split or (missing_only and season in seasons_below):
+            search_eps.add(e['id'])
+        else:
+            search_seasons.add(season)
+    if not missing_only:
+        for e in with_file:
+            f = below.get(e['episodeFileId'])
+            if f is None:
+                continue
+            if e.get('seasonNumber') not in split:
+                search_seasons.add(e.get('seasonNumber'))
+            elif _real_library_file(f.get('path')):
+                search_eps.add(e['id'])
+    return {'episodes': sorted(search_eps), 'seasons': sorted(s for s in search_seasons if isinstance(s, int)),
+            'skipped': linked_n, 'uncertain': uncertain_n, 'norecord': norecord}
+
+
+def skip_missing_offloads(kind, batch, paths, episode_plan=None, missing_only=False):
+    """`batch` (after the refresh and rescan) without the items the arr now lists as MISSING that have an offload
+    symlink on disk: the library file is offloaded, the arr just does not see it, and a search would download it
+    again. Items whose offloaded files the arr still sees are kept. Only the links are listed, never followed (a
+    hung tierfs cannot block this). An item whose offload state is unknown (its folder or root folder unreadable or
+    missing, a non-'/data' path, the arr unreadable) is skipped and counted: fail closed. An item with no library
+    path, or whose folder does not exist yet under a readable root folder, is kept. `paths` maps id -> *arr path.
+    OFFLOAD_REGRAB_GUARD=0 returns `batch` unchanged. Logs counts only.
+
+    Sonarr: a series is not skipped whole for one offloaded episode. With an `episode_plan` dict, such a series
+    leaves the returned list and gets plan[series id] = _sonarr_episode_plan's dict (seasons searched whole,
+    episode ids searched one by one; `missing_only` is passed through). Without a dict it is skipped whole, as
+    for Radarr."""
+    if not _offload_guard_on():
+        return list(batch)
+    kept, skipped, unknown = [], 0, 0
+    split, eps_skipped, eps_uncertain, eps_searched, seasons_searched = 0, 0, 0, 0, 0
+    uncertain_ids, norecord_ids = [], []
+    for i in batch:
+        path = paths.get(i)
+        if not path:
+            kept.append(i)
+            continue
+        try:
+            links = _offload_links(path)
+            if links is None:
+                unknown += 1
+                continue
+            if not links:
+                kept.append(i)
+                continue
+            if kind == 'Radarr':
+                r = requests.get(f'{RADARR_URL}/api/v3/movie/{i}', headers={'X-Api-Key': RADARR_API_KEY}, timeout=15)
+                r.raise_for_status()
+                hit = not r.json().get('hasFile')
+            else:
+                plan = _sonarr_episode_plan(i, links, path, missing_only=missing_only)
+                hit = plan is not None
+                if hit and episode_plan is not None:
+                    episode_plan[i] = plan
+                    split += 1
+                    eps_searched += len(plan['episodes'])
+                    seasons_searched += len(plan['seasons'])
+                    eps_skipped += plan['skipped']
+                    eps_uncertain += plan['uncertain']
+                    if plan['uncertain']:
+                        uncertain_ids.append(i)
+                    if plan.get('norecord'):
+                        norecord_ids.append(i)
+                    continue
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'{kind} bulk search: offload check failed ({type(e).__name__}); skipping one item')
+            unknown += 1
+            continue
+        if hit:
+            skipped += 1
+        else:
+            kept.append(i)
+    if unknown:
+        log.warning(f'{kind} bulk search: skipped {unknown} of {len(batch)} item(s) whose offload state is unknown '
+                    f'(library folder, its root folder or the arr unreadable)')
+    if eps_uncertain:
+        log.warning(f'{kind} bulk search: {eps_uncertain} missing episode(s) not searched this pass: an offload link '
+                    f'in their season could not be resolved (series ids {sorted(uncertain_ids)[:20]})')
+    if norecord_ids:
+        log.info(f'{kind} bulk search: offload links with no Sonarr record (cover no episode) in series ids '
+                 f'{sorted(norecord_ids)[:20]}')
+    if split:
+        log.info(f'{kind} bulk search: {split} series searched by plan: {seasons_searched} whole season(s), '
+                 f'{eps_searched} episode(s) one by one, {eps_skipped} offloaded episode(s) left out')
+        if eps_skipped:
+            log.warning(f'{kind} bulk search: {eps_skipped} missing episode(s) in {split} series have an offload link '
+                        f'on disk (tierfs reads are failing or the arr rescanned while they were); not searched')
+    if skipped:
+        log.warning(f'{kind} bulk search: skipped {skipped} of {len(batch)} item(s) the arr lists as missing but whose offload link is on disk')
+    return kept
 
 
 def _seed_retire_on():
@@ -10565,6 +12202,342 @@ def restore_moved_scheduler():
         time.sleep(RESTORE_MOVED_INTERVAL)
 
 
+# ── Seedbox pulls: finish each import as a move ─────────────────────────────
+# dr/grab-sync.sh pulls every finished seedbox download into Complete/seedbox/<release>. The arrs see the
+# seedbox as a torrent client, so they import by hardlink (or by copy across array disks) and never move;
+# the pull would keep a second name or a second copy of each library file. The pull has no seeding
+# obligation (the seedbox seeds), so once the arr has imported a release the leftover goes and the end state
+# equals a move. A video counts as imported only on arr evidence (see _seedbox_video_class); anything the
+# arr has not proven is kept. Removal is os.unlink / os.rmdir inside the child only, never recursive, never
+# through a symlink, never a Media path.
+def _flag(name, default):
+    return (os.environ.get(name, default) or '').strip().lower() not in ('0', 'false', 'no', 'off', '')
+
+
+SEEDBOX_PULL_MOVE = _flag('SEEDBOX_PULL_MOVE', '1')
+SEEDBOX_PULL_MOVE_DRYRUN = _flag('SEEDBOX_PULL_MOVE_DRYRUN', '0')
+SEEDBOX_PULL_DIR = os.environ.get('SEEDBOX_PULL_DIR') or posixpath.join(DOWNLOADS_MOUNT, 'Complete', 'seedbox')
+SEEDBOX_PULL_MIN_AGE_MIN = int(os.environ.get('SEEDBOX_PULL_MIN_AGE_MIN', '60'))
+SEEDBOX_PULL_INTERVAL = int(os.environ.get('SEEDBOX_PULL_INTERVAL', '900'))
+SEEDBOX_PULL_LOOKBACK_DAYS = int(os.environ.get('SEEDBOX_PULL_LOOKBACK_DAYS', '30'))
+SEEDBOX_PULL_UNIMPORTED_HOURS = int(os.environ.get('SEEDBOX_PULL_UNIMPORTED_HOURS', '24'))
+_seedbox_reported = set()  # child names already reported as pull-not-imported this process (one note each)
+
+
+def _parse_arr_date(s):
+    try:
+        when = datetime.fromisoformat(str(s).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _seedbox_history(cutoff):
+    """({normalized droppedPath: [event]}, {(who, item id): [dates]}) from downloadFolderImported history since
+    cutoff, Radarr and Sonarr. Raises on any lookup error: the pass then keeps everything."""
+    by_path, by_item = {}, {}
+    for who, url, key in (('Radarr', RADARR_URL, RADARR_API_KEY), ('Sonarr', SONARR_URL, SONARR_API_KEY)):
+        if not key:
+            continue
+        page = 1
+        while page <= 100:
+            r = requests.get(f'{url}/api/v3/history', headers={'X-Api-Key': key},
+                             params={'eventType': 3, 'pageSize': 1000, 'page': page,
+                                     'sortKey': 'date', 'sortDirection': 'descending'}, timeout=60)
+            r.raise_for_status()
+            body = r.json() or {}
+            records = body.get('records') or []
+            older = False
+            for rec in records:
+                when = _parse_arr_date(rec.get('date'))
+                if when is not None and when < cutoff:
+                    older = True
+                    continue
+                item = rec.get('movieId') if who == 'Radarr' else rec.get('episodeId')
+                data = rec.get('data') or {}
+                dropped, imported = data.get('droppedPath'), data.get('importedPath')
+                if item is None or when is None:
+                    continue
+                by_item.setdefault((who, item), []).append(when)
+                if isinstance(dropped, str) and dropped and isinstance(imported, str) and imported:
+                    by_path.setdefault(posixpath.normpath(dropped), []).append(
+                        {'who': who, 'item': item, 'imported': posixpath.normpath(imported), 'date': when})
+            if older or not records or page * 1000 >= (body.get('totalRecords') or 0):
+                break
+            page += 1
+    return by_path, by_item
+
+
+def _seedbox_current_path(who, item, cache):
+    """The arr's current file path (arr side) for a movie / episode; None when it has none. Raises on API errors."""
+    k = (who, item)
+    if k not in cache:
+        url, key = (RADARR_URL, RADARR_API_KEY) if who == 'Radarr' else (SONARR_URL, SONARR_API_KEY)
+        hdr = {'X-Api-Key': key}
+        path = None
+        if who == 'Radarr':
+            r = requests.get(f'{url}/api/v3/movie/{item}', headers=hdr, timeout=30)
+            r.raise_for_status()
+            mv = r.json() or {}
+            if mv.get('hasFile'):
+                path = (mv.get('movieFile') or {}).get('path')
+        else:
+            r = requests.get(f'{url}/api/v3/episode/{item}', headers=hdr, timeout=30)
+            r.raise_for_status()
+            ep = r.json() or {}
+            if ep.get('hasFile'):
+                path = (ep.get('episodeFile') or {}).get('path')
+                if not path and ep.get('episodeFileId'):
+                    r2 = requests.get(f'{url}/api/v3/episodefile/{ep["episodeFileId"]}', headers=hdr, timeout=30)
+                    r2.raise_for_status()
+                    path = (r2.json() or {}).get('path')
+        cache[k] = posixpath.normpath(path) if isinstance(path, str) and path else None
+    return cache[k]
+
+
+def _seedbox_event_class(ev, hist, now, min_age_s, cache, size=None):
+    """'current', 'superseded', 'young' or 'none' for one import event. current: the arr's current file for the
+    item is the imported file, present (with `size` when given). superseded: a later import of the item replaced it
+    and the item has a file now."""
+    _by_path, by_item = hist
+    if (now - ev['date']).total_seconds() < min_age_s:
+        return 'young'
+    cur = _seedbox_current_path(ev['who'], ev['item'], cache)
+    if not cur:
+        return 'none'
+    cur_local = _deluge_to_local(cur)
+    if not cur_local or not os.path.isfile(cur_local):
+        return 'none'
+    if cur == ev['imported']:
+        try:
+            same = size is None or os.stat(cur_local).st_size == size
+        except OSError:
+            same = False
+        return 'current' if same else 'none'
+    if any(d > ev['date'] for d in by_item.get((ev['who'], ev['item']), [])):
+        return 'superseded'
+    return 'none'
+
+
+def _seedbox_video_class(local_path, size, hist, now, min_age_s, cache):
+    """(class, media_dir) for one pulled video. class: 'current', 'superseded', 'young' (imported, but under the
+    minimum age) or 'none'. media_dir is the local Media folder of the matched import (for subtitle matching)."""
+    events = hist[0].get(posixpath.normpath(_local_to_deluge(local_path)))
+    if not events:
+        return 'none', None
+    young = False
+    for ev in sorted(events, key=lambda e: e['date'], reverse=True):
+        c = _seedbox_event_class(ev, hist, now, min_age_s, cache, size)
+        if c == 'young':
+            young = True
+        elif c != 'none':
+            return c, os.path.dirname(_deluge_to_local(ev['imported']))
+    return ('young' if young else 'none'), None
+
+
+_ARCHIVE_RE = re.compile(r'(?i)\.(rar|r\d{2,3}|\d{3}|zip|7z)$')
+
+
+def _seedbox_archive_class(child_path, hist, now, min_age_s, cache):
+    """Class of an archive-only child (unpackerr deletes the extracted file after the import): 'young' if any
+    import event under the folder is young, 'none' when there is no event or one is not current/superseded,
+    else 'imported'."""
+    prefix = posixpath.normpath(_local_to_deluge(child_path)) + '/'
+    events = [e for k, evs in hist[0].items() if k.startswith(prefix) for e in evs]
+    if not events:
+        return 'none'
+    classes = [_seedbox_event_class(e, hist, now, min_age_s, cache) for e in events]
+    if 'young' in classes:
+        return 'young'
+    return 'imported' if all(c in ('current', 'superseded') for c in classes) else 'none'
+
+
+def _seedbox_scan(path):
+    """Everything under one child, never following a symlink: (files, dirs, newest_mtime, odd).
+    files: [(abs, rel, size, kind)] kind 'file' or 'link'; dirs: [abs]; odd: True for a device, fifo or socket."""
+    files, dirs, newest, odd = [], [], 0.0, False
+    st = os.lstat(path)
+    newest = max(st.st_mtime, st.st_ctime)  # local arrival: rsync -t keeps the seedbox's mtimes, rename/create set ctime
+    if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        return [(path, os.path.basename(path), st.st_size, 'link' if stat.S_ISLNK(st.st_mode) else 'file')], [], newest, False
+    stack = [(path, '')]
+    while stack:
+        d, rel = stack.pop()
+        dirs.append(d)
+        with os.scandir(d) as it:
+            for e in it:
+                p, r = os.path.join(d, e.name), (rel + '/' + e.name if rel else e.name)
+                s = os.lstat(p)
+                newest = max(newest, s.st_mtime, s.st_ctime)
+                if stat.S_ISLNK(s.st_mode):
+                    files.append((p, r, 0, 'link'))
+                elif stat.S_ISDIR(s.st_mode):
+                    stack.append((p, r))
+                elif stat.S_ISREG(s.st_mode):
+                    files.append((p, r, s.st_size, 'file'))
+                else:
+                    odd = True
+    return files, dirs, newest, odd
+
+
+def _seedbox_sub_present(sub_path, size, media_dirs):
+    ext = os.path.splitext(sub_path)[1].lower()
+    for d in media_dirs:
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if (e.name.lower().endswith(ext) and e.is_file(follow_symlinks=False)
+                            and e.stat(follow_symlinks=False).st_size == size):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _seedbox_report_unimported(name, signal='pull-not-imported'):
+    if (name, signal) in _seedbox_reported:
+        return
+    _seedbox_reported.add((name, signal))
+    arr_health._escalate('tiering-move', 'needs-a-person', signal, 'seedbox pull held', 'seedbox_pull_move')
+
+
+def _seedbox_unsafe_root(root):
+    """True when the pull dir is not a plain directory outside the library (never delete near Media)."""
+    try:
+        if os.path.islink(root) or not os.path.isdir(root):
+            return True
+    except OSError:
+        return True
+    real = os.path.realpath(root)
+    return any(episode_retention.under_media(p) for p in (_local_to_deluge(root), _local_to_deluge(real)))
+
+
+def seedbox_pull_move(dry_run=None, now=None):
+    """One pass over the children of SEEDBOX_PULL_DIR: remove each whose videos the arr has all imported (see the
+    header above). Returns a counts dict; never raises."""
+    dry_run = SEEDBOX_PULL_MOVE_DRYRUN if dry_run is None else dry_run
+    out = {'dry_run': dry_run, 'children': 0, 'removed': 0, 'would_remove': 0, 'held': 0, 'young': 0,
+           'not_imported': 0, 'bytes': 0}
+    root = SEEDBOX_PULL_DIR
+    try:
+        if not os.path.isdir(root):
+            out['skipped'] = 'no pull dir'
+            return out
+        if _seedbox_unsafe_root(root):
+            out['skipped'] = 'pull dir unsafe'
+            log.warning('seedbox pull move: the pull dir is a link, missing or under Media; not touching it')
+            return out
+        now_dt = now or datetime.now(timezone.utc)
+        min_age_s = SEEDBOX_PULL_MIN_AGE_MIN * 60
+        names = sorted(n for n in os.listdir(root) if not n.startswith('.'))
+        out['children'] = len(names)
+        if not names:
+            return out
+        if not (RADARR_API_KEY or SONARR_API_KEY):
+            out['skipped'] = 'no arr keys'
+            return out
+        hist, cache = None, {}
+        for name in names:
+            path = os.path.join(root, name)
+            try:
+                if os.path.islink(path) or os.path.realpath(path) != os.path.join(os.path.realpath(root), name):
+                    out['held'] += 1
+                    continue
+                files, dirs, newest, odd = _seedbox_scan(path)
+                if odd or now_dt.timestamp() - newest < min_age_s:
+                    out['young' if not odd else 'held'] += 1
+                    continue
+                age_h = (now_dt.timestamp() - newest) / 3600
+                videos = [f for f in files if f[3] == 'file' and episode_retention.is_main_video(f[1])]
+                subs = [f for f in files if f[3] == 'file' and episode_retention.is_subtitle(f[1])]
+                if files and not videos:
+                    archives = [f for f in files if f[3] == 'file' and _ARCHIVE_RE.search(f[1])]
+                    ac = 'none'
+                    if archives:
+                        if hist is None:
+                            hist = _seedbox_history(now_dt - timedelta(days=SEEDBOX_PULL_LOOKBACK_DAYS))
+                        ac = _seedbox_archive_class(path, hist, now_dt, min_age_s, cache)
+                    if ac == 'young':
+                        out['young'] += 1
+                        continue
+                    if ac != 'imported':
+                        out['held'] += 1
+                        out['not_imported'] += 1
+                        if age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
+                            _seedbox_report_unimported(name)
+                        continue
+                classes, media_dirs = [], []
+                if videos:
+                    if hist is None:
+                        hist = _seedbox_history(now_dt - timedelta(days=SEEDBOX_PULL_LOOKBACK_DAYS))
+                    for p, rel, size, _k in videos:
+                        c, mdir = _seedbox_video_class(p, size, hist, now_dt, min_age_s, cache)
+                        classes.append(c)
+                        if mdir:
+                            media_dirs.append(mdir)
+                if 'young' in classes:
+                    out['young'] += 1
+                    continue
+                if videos and classes.count('none'):
+                    out['held'] += 1
+                    if classes.count('none') == len(classes):
+                        out['not_imported'] += 1
+                        if age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
+                            _seedbox_report_unimported(name)
+                    elif age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
+                        _seedbox_report_unimported(name)  # some videos imported, some never: still stuck
+                    continue
+                # Subtitles must be in Media only when some video is the arr's current file; if every video was
+                # superseded, the old release's subtitles are junk.
+                if 'current' in classes and any(not _seedbox_sub_present(p, size, media_dirs) for p, _r, size, _k in subs):
+                    out['held'] += 1
+                    if age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
+                        _seedbox_report_unimported(name, 'pull-subtitle-not-in-media')
+                    continue
+                nbytes = sum(f[2] for f in files if f[3] == 'file')
+                if dry_run:
+                    out['would_remove'] += 1
+                    out['bytes'] += nbytes
+                    log.info(f'seedbox pull move (dry run): would remove 1 pull ({len(files)} files, {nbytes} bytes, '
+                             f'{classes.count("superseded")} superseded)')
+                    continue
+                if os.path.isfile(path) or os.path.islink(path):
+                    os.unlink(path)
+                else:
+                    for p, _r, _s, _k in files:
+                        os.unlink(p)
+                    for d in sorted(dirs, key=len, reverse=True):
+                        os.rmdir(d)
+                out['removed'] += 1
+                out['bytes'] += nbytes
+                log_removal('seedbox_pull_moved', None, None, 'imported by the arr',
+                            {'videos': len(videos), 'superseded': classes.count('superseded'), 'subtitles': len(subs),
+                             'junk': len(files) - len(videos) - len(subs), 'dirs': len(dirs), 'bytes': nbytes})
+            except Exception as e:
+                out['held'] += 1
+                log.warning(f'seedbox pull move: one pull kept ({type(e).__name__})')
+                if hist is None and isinstance(e, requests.RequestException):
+                    out['error'] = type(e).__name__
+                    break
+    except Exception as e:
+        out['error'] = type(e).__name__
+        log.warning(f'seedbox pull move failed ({type(e).__name__})')
+    if out['removed'] or out['not_imported']:
+        log.info(f"seedbox pull move: {out['removed']} removed ({out['bytes']} bytes), {out['held']} held, "
+                 f"{out['young']} too young, {out['not_imported']} not imported")
+    return out
+
+
+def seedbox_pull_scheduler():
+    if not SEEDBOX_PULL_MOVE:
+        log.info('Seedbox pull move off (SEEDBOX_PULL_MOVE=0)')
+        return
+    time.sleep(300)
+    while True:
+        seedbox_pull_move()
+        time.sleep(max(60, SEEDBOX_PULL_INTERVAL))
+
+
 # torrent_error (SHADOW ONLY): after deluge_error_repair has done its rules action and filed its hand-off report,
 # the model picks from a fixed menu and the answer is only logged. TORRENT_ERROR_LLM_MAX new questions a run
 # (default 10; answers are cached 24 h, so the hourly run does not re-ask the same torrent).
@@ -11439,8 +13412,15 @@ def tiering_alert_route():
     record_activity('tiering-alert', summary)
     # the push goes to a third party: the failure's type only, never its text (paths, titles); the full text stays in the log
     push_why = _tiering_alert_type_only(why)
-    send_pushover(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
-    return jsonify({'ok': True}), 200
+    pushed = send_pushover(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
+    return jsonify({'ok': True, 'pushed': bool(pushed)}), 200
+
+
+@app.route('/tiering/alert-channel', methods=['GET'])
+def tiering_alert_channel_route():
+    """Whether an alert posted to /tiering/alert can reach a phone (push credentials present) or only the
+    digest page. The runner asks at start and logs one line. Never returns a credential."""
+    return jsonify({'ok': True, 'push': push_configured()}), 200
 
 
 @app.route('/tiering/active-roots', methods=['GET'])
@@ -12081,14 +14061,15 @@ class ArrHealthIO:
         """True when the library file is a symlink: the tiering offload swaps an offloaded item's file for a
         symlink into tierfs, and nothing else puts a symlink there. arr_health leaves those to tiering.
         None means unknown (path not under /data, library root not mounted, or a stat error other than
-        'missing'); arr_health treats unknown as offloaded, so nothing is deleted."""
+        'missing', or the file is missing and so is its folder: a vanished folder is a mount problem, not a
+        file that was never there); arr_health keeps unknown apart and deletes nothing on it."""
         local = _relink_path(path)
         if not local or not os.path.isdir(RELINK_DATA_ROOT):
             return None
         try:
             return stat.S_ISLNK(os.lstat(local).st_mode)
         except FileNotFoundError:
-            return False
+            return False if os.path.isdir(os.path.dirname(local)) else None
         except OSError:
             return None
 
@@ -12600,12 +14581,70 @@ class WatchIO(GlacierIO):
                     raise
         return out
 
+    @staticmethod
+    def _usenet_lane_member(h):
+        """A Usenet upgrade the throttle tracks (USENET_UPGRADE_THROTTLE on). False when the throttle is off or
+        the upgrade state can't be read (logged, type only): the caller's own step still runs."""
+        if _usenet_throttle_sab() is None:
+            return False
+        try:
+            return str(h).lower() in (_load_upgrade_state().get('usenet_lane') or {})
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'[watch] upgrade state unreadable: {type(e).__name__}')
+            return False
+
+    def throttle_holds(self, h):
+        """The Usenet upgrade throttle owns this job right now, so classify_usenet leaves it alone (no move, no
+        resume): a grab handler is deciding it, or (throttle on) its drop is pending or a gate decision a restart
+        interrupted is waiting to be run again (usenet_deciding in the state; usenet_retry_pending_drops). The
+        in-memory mirror is checked first; the state file only for a job not in it. An unreadable state file holds
+        only the jobs its last good read held (a new release must never wait on the upgrade state); after one, the
+        file is not read again for USENET_STATE_BACKOFF_S (one warning a minute at most), so a torn file cannot slow
+        every row of a tick, and the last good read answers meanwhile (R6X-1)."""
+        h = str(h).lower()
+        if usenet_deciding(h):
+            return True
+        if _offload_guard_on():
+            with _usenet_memo_lock:
+                if h in _offload_hold_mem:
+                    return True
+        if _usenet_throttle_sab() is None:
+            return False
+        with _usenet_memo_lock:
+            if h in _usenet_pending_mem:
+                return True
+        if time.monotonic() < _usenet_state_bad_until[0]:
+            with _usenet_memo_lock:
+                return h in _usenet_last_held[0]
+        try:
+            st = _load_upgrade_state()
+            held = frozenset(st.get('usenet_pending_drop') or {}) | frozenset(st.get('usenet_deciding') or {})
+            with _usenet_memo_lock:
+                _usenet_last_held[0] = held
+            return h in held
+        except Exception as e:  # noqa: BLE001
+            _usenet_state_bad_until[0] = time.monotonic() + USENET_STATE_BACKOFF_S
+            if _usenet_once_per('watch-state', 60):
+                log.warning(f'[watch] upgrade state unreadable: {type(e).__name__}')
+            with _usenet_memo_lock:
+                return h in _usenet_last_held[0]
+
     def set_label(self, h, label):
         if sab_hold.is_usenet_id(h):
             sab = _watch_sab()
             if sab is None:
                 raise RuntimeError('sabnzbd not configured')
+            member = self._usenet_lane_member(h)      # read first: nothing after the move may raise
             sab.change_cat(h, label)       # the hold is a category, never a pause (a paused job cannot finish)
+            # change_cat applies the new category's priority, which resumes a paused job when it differs (see
+            # sab_hold.Sab.set_priority). A tracked upgrade that is running afterwards is put back to Low; a
+            # paused one is left paused (Low is set when it is resumed). Best effort: a failure only logs.
+            if member:
+                try:
+                    _, slot, _ = _usenet_slot(sab, str(h).lower())
+                    _usenet_set_low(sab, h, slot)
+                except Exception as e:  # noqa: BLE001
+                    log.warning(f'[watch] Usenet upgrade {h}: Low priority not re-set: {type(e).__name__}')
             return
         _watch_tls.bypass = True
         try:
@@ -12618,6 +14657,13 @@ class WatchIO(GlacierIO):
         sab = _watch_sab()
         if sab is None:
             raise RuntimeError('sabnzbd not configured')
+        if sab_hold.is_usenet_id(h) and self._usenet_lane_member(h):
+            # A tracked upgrade runs at Low. In SABnzbd a priority change on a paused job also resumes it, so Low
+            # is set first; the resume after it covers a job already at Low.
+            try:
+                sab.set_priority(h, USENET_LOW_PRIORITY)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f'[watch] Usenet upgrade {h}: Low priority not set: {type(e).__name__}')
         sab.resume(h)
 
     def import_usenet(self, h, who, row):
@@ -13136,8 +15182,11 @@ if __name__ == '__main__':
         except Exception as e:  # noqa: BLE001
             log.debug(f'[llm] pending cleanup failed: {e}')
     port = int(os.environ.get('PORT', 9876))
+    log_alert_reach()
     log.info(f'Starting arr-webhook listener on port {port}')
     log.info(f'Superseded torrents will be auto-removed after {SEED_DAYS} days of seeding')
+    if _usenet_throttle_on() and not (SABNZBD_URL and SABNZBD_API_KEY):
+        log.warning('usenet upgrade throttle inactive: SABnzbd not configured')
     init_share_db()
     t = threading.Thread(target=cleanup_scheduler, daemon=True)
     t.start()
@@ -13175,4 +15224,6 @@ if __name__ == '__main__':
     t17.start()
     t18 = threading.Thread(target=seed_activity_scheduler, daemon=True)
     t18.start()
+    t19 = threading.Thread(target=seedbox_pull_scheduler, daemon=True)
+    t19.start()
     app.run(host='0.0.0.0', port=port, threaded=True)

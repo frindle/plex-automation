@@ -139,33 +139,57 @@ class Arrs:
         arr cannot answer (what an arr did not say is not "no file"). A movie is asked by its
         imdb id, an episode by its series' tvdb id with its season and episode number."""
         kind = row.get("kind")
-        out = {"paths": [], "has_file": False, "queued": False}
+        out = {"paths": [], "has_file": False, "queued": False,
+               "no_file": False,  # no_file: an instance holding the item lists no file for it
+               "items": []}  # per instance: {"inst", "item", "folder", "path"} (folder: the
+        # item's own folder, the movie's or the series'; path: its file, None when it lists none)
         if kind == "movie" and row.get("imdb_id"):
-            for c in self.radarrs:
+            for i, c in enumerate(self.radarrs):
                 # Radarr v3 ignores an imdbId filter on /movie (it filters by tmdbId only) and answers
                 # with the whole library: pick the movie by its own imdbId here.
                 for m in c.get("/api/v3/movie") or []:
                     if str(m.get("imdbId") or "").lower() != str(row["imdb_id"]).lower():
                         continue
                     f = m.get("movieFile") if isinstance(m, dict) else None
-                    if f and f.get("path"):
-                        out["paths"].append(self._local(f["path"]))
+                    fp = self._local(f["path"]) if f and f.get("path") else None
+                    if fp:
+                        out["paths"].append(fp)
+                    else:
+                        out["no_file"] = True
+                    out["items"].append({"inst": ("r", i), "item": m.get("id"), "path": fp,
+                                         "folder": self._local(m["path"]) if m.get("path") else None})
                     out["has_file"] = out["has_file"] or bool(m.get("hasFile"))
                     if c.get("/api/v3/queue/details", movieId=int(m["id"])):
                         out["queued"] = True
             return out
         if (kind == "episode" and row.get("tvdb_id") and row.get("season") is not None
                 and row.get("episode") is not None):
-            for c in self.sonarrs:
+            fid = row.get("arr_file_id")
+            for i, c in enumerate(self.sonarrs):
                 for sr in c.get("/api/v3/series", tvdbId=str(row["tvdb_id"])) or []:
-                    eps = c.get("/api/v3/episode", seriesId=sr["id"],
-                                seasonNumber=int(row["season"]), includeEpisodeFile="true")
-                    for e in eps or []:
-                        if e.get("episodeNumber") != int(row["episode"]):
-                            continue
+                    if fid is not None:
+                        # the arr's own id of the episode file: it survives a TVDB renumber
+                        eps = c.get("/api/v3/episode", seriesId=sr["id"],
+                                    includeEpisodeFile="true") or []
+                        mine = [e for e in eps if isinstance(e.get("episodeFile"), dict)
+                                and str(e["episodeFile"].get("id")) == str(fid)]
+                        if not mine:  # the file is gone: by the numbers the row has
+                            mine = [e for e in eps if e.get("seasonNumber") == int(row["season"])
+                                    and e.get("episodeNumber") == int(row["episode"])]
+                    else:
+                        eps = c.get("/api/v3/episode", seriesId=sr["id"],
+                                    seasonNumber=int(row["season"]), includeEpisodeFile="true")
+                        mine = [e for e in eps or [] if e.get("episodeNumber") == int(row["episode"])]
+                    for e in mine:
                         f = e.get("episodeFile")
-                        if isinstance(f, dict) and f.get("path"):
-                            out["paths"].append(self._local(f["path"]))
+                        fp = self._local(f["path"]) if isinstance(f, dict) and f.get("path") else None
+                        if fp:
+                            out["paths"].append(fp)
+                        else:
+                            out["no_file"] = True
+                        out["items"].append({"inst": ("s", i), "item": e.get("id"), "path": fp,
+                                             "folder": self._local(sr["path"]) if sr.get("path")
+                                             else None})
                         out["has_file"] = out["has_file"] or bool(e.get("hasFile"))
                         if c.get("/api/v3/queue/details", seriesId=sr["id"],
                                   episodeIds=int(e["id"])):
@@ -202,6 +226,130 @@ class Arrs:
                                 "unmonitored": [] if e.get("monitored") else [e["id"]]}
         return None
 
+    _IMPORT_STATES = ("importPending", "importBlocked", "importFailed")
+    _LIVE_STATES = _IMPORT_STATES + ("importing",)  # not yet final: the arr still has work on it
+
+    def _queue_records(self):
+        """Every queue record of every arr as (instance index, kind, record, row key or None)."""
+        for i, c in enumerate(self.radarrs):
+            for rec in self._queue(c, includeMovie="true"):
+                m = rec.get("movie") or {}
+                key = ("movie", str(m["imdbId"]).lower()) if m.get("imdbId") else None
+                yield ("r", i), "movie", rec, key
+        for i, c in enumerate(self.sonarrs):
+            for rec in self._queue(c, includeSeries="true", includeEpisode="true"):
+                sr, ep = rec.get("series") or {}, rec.get("episode") or {}
+                key = None
+                if sr.get("tvdbId") and ep.get("seasonNumber") is not None \
+                        and ep.get("episodeNumber") is not None:
+                    key = ("episode", str(sr["tvdbId"]), int(ep["seasonNumber"]),
+                           int(ep["episodeNumber"]))
+                yield ("s", i), "episode", rec, key
+
+    @staticmethod
+    def _ident(client) -> str:
+        """The client's stable instance name (ArrClient.ident), or "" when it has none."""
+        f = getattr(client, "ident", None)
+        try:
+            return str(f()) if callable(f) else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def ident(self, inst) -> str:
+        """The stable name of the instance `inst` ("r"/"s", index) names in THIS process."""
+        cs = self.radarrs if inst[0] == "r" else self.sonarrs
+        return self._ident(cs[inst[1]]) if 0 <= inst[1] < len(cs) else ""
+
+    def queued_keys(self) -> set:
+        """The items with any entry in an arr's queue (a grab on its way, a download, an import
+        waiting), as row keys: one read of each queue. Raises ArrError when an arr cannot answer."""
+        return {key for _inst, _k, _rec, key in self._queue_records() if key is not None}
+
+    def import_waiting(self) -> list:
+        """The finished downloads waiting in an arr's queue to be imported (an upgrade that is
+        about to replace a file): a list of {"inst", "ident", "key", "item", "dl", "state", "path",
+        "folder"}. `key` is ("movie", imdb) or ("episode", tvdb, season, episode); `inst` names the
+        arr instance in this process and `ident` across restarts (ArrClient.ident), `item` its
+        movie or episode id, `dl` the download id (or "<ident>:<item>"), `path` the local path of
+        the file THAT instance has for the item now (None when it has none or the lookup failed)
+        and `folder` the item's folder there (the movie's, or the series'). Raises ArrError when
+        an arr cannot answer the queue."""
+        out, files = [], {}
+        for inst, kind, rec, key in self._queue_records():
+            if rec.get("trackedDownloadState") not in self._LIVE_STATES or key is None:
+                continue
+            item = rec.get("movieId") if kind == "movie" else rec.get("episodeId")
+            ident = self.ident(inst)
+            path = folder = None
+            if item is not None:
+                if (inst, item) not in files:
+                    _st, p, fo = self.item_state(inst, kind, item)
+                    files[(inst, item)] = (p, fo)
+                path, folder = files[(inst, item)]
+            out.append({"inst": inst, "ident": ident, "key": key, "item": item,
+                        "state": rec["trackedDownloadState"],
+                        "dl": str(rec.get("downloadId") or f"{inst[0]}:{ident}:{item}"),
+                        "path": path, "folder": folder})
+        return out
+
+    def item_file(self, inst, kind, item):
+        """The local path of the file ONE arr instance holds for one item, or None."""
+        return self.item_state(inst, kind, item)[1]
+
+    def item_state(self, inst, kind, item, ident=None, key=None):
+        """What ONE arr instance says about one of its items: (state, local file path or None,
+        local folder of the item or None). state is "file" (it lists a file), "nofile" (the item
+        exists and lists no file), "gone" (the instance answered 404 for the item itself: it was
+        deleted), "unknown" (no answer, any other error) or "mismatch": no configured instance has
+        the name `ident` any more, or its item `item` is not the title `key` names. A stored
+        instance index or item id is never trusted alone: a reordered or changed URL list makes the
+        same index another instance, whose item of the same id is another title. With `ident`
+        None, `inst` is the instance at that index in this process (a lookup made just now)."""
+        cs = self.radarrs if kind == "movie" else self.sonarrs
+        if ident is None:
+            c = cs[inst[1]] if 0 <= inst[1] < len(cs) else None
+        else:
+            c = next((x for x in cs if self._ident(x) == ident), None) if ident else None
+        if c is None:
+            return "mismatch", None, None
+        try:
+            if kind == "movie":
+                obj = c.get(f"/api/v3/movie/{int(item)}")
+                if not isinstance(obj, dict):
+                    return "unknown", None, None
+                f, folder = obj.get("movieFile"), obj.get("path")
+                if key is not None and str(obj.get("imdbId") or "").lower() != str(key[1]).lower():
+                    return "mismatch", None, None
+            else:
+                obj = c.get(f"/api/v3/episode/{int(item)}", includeEpisodeFile="true")
+                if not isinstance(obj, dict):
+                    return "unknown", None, None
+                f = obj.get("episodeFile")
+                sr = obj.get("series")
+                if not isinstance(sr, dict) and obj.get("seriesId") is not None:
+                    sr = c.get(f"/api/v3/series/{int(obj['seriesId'])}")
+                sr = sr if isinstance(sr, dict) else {}
+                folder = sr.get("path")
+                if key is not None and (
+                        str(sr.get("tvdbId") or "") != str(key[1])
+                        or obj.get("seasonNumber") != int(key[2])
+                        or obj.get("episodeNumber") != int(key[3])):
+                    return "mismatch", None, None
+        except ArrError as e:
+            return ("gone", None, None) if "status 404" in str(e) else ("unknown", None, None)
+        except Exception:  # noqa: BLE001  # no answer: nothing is concluded
+            return "unknown", None, None
+        folder = self._local(folder) if folder else None
+        if isinstance(f, dict) and f.get("path"):
+            return "file", self._local(f["path"]), folder
+        return "nofile", None, folder
+
+    @staticmethod
+    def _queue(client, **params) -> list:
+        page = client.get("/api/v3/queue", pageSize=1000, **params)
+        recs = page.get("records") if isinstance(page, dict) else page
+        return [r for r in recs or [] if isinstance(r, dict)]
+
     @staticmethod
     def identity_mismatch(item, row) -> str:
         """Why the arr item found by path is not this row's title, or "". Strict: both sides must
@@ -220,6 +368,9 @@ class Arrs:
             return "no tvdb id to compare"
         if differs(item["tvdb"], row["tvdb_id"]):
             return "tvdb id differs"
+        if item.get("file_id") is not None and row.get("arr_file_id") is not None \
+                and str(item["file_id"]) == str(row["arr_file_id"]):
+            return ""  # the very file record the row was made from: a renumber moves no file
         sn, ep = row.get("season"), row.get("episode")
         if sn is None or ep is None or not item.get("episodes"):
             return "no season or episode to compare"

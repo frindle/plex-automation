@@ -49,13 +49,15 @@ def lane_torrents(torrents, lane_labels):
     return out
 
 
-def upgrade_lane_plan(torrents, cap, lane_labels, recent_labels=()):
+def upgrade_lane_plan(torrents, cap, lane_labels, recent_labels=(), reserved=0):
     """(keep, drop) hash lists for the upgrade lane. cap <= 0 means no cap.
 
     Kept first: everything with progress (or unknown progress). Then the
     untouched ones in run order (a Downloading one already holds a slot, then
     recent-upgrade labels, then Deluge queue position, then oldest added) until
-    the lane holds `cap`. The rest of the untouched ones are dropped."""
+    the lane holds `cap`. The rest of the untouched ones are dropped.
+    `reserved` slots are already taken outside Deluge (the tracked Usenet
+    upgrades); with cap - reserved at 0 or below every untouched one is dropped."""
     lane = lane_torrents(torrents, lane_labels)
     started = sorted(h for h, t in lane.items() if not _untouched(t))
     fresh = [h for h, t in lane.items() if _untouched(t)]
@@ -73,7 +75,7 @@ def upgrade_lane_plan(torrents, cap, lane_labels, recent_labels=()):
     fresh.sort(key=order)
     if not cap or cap <= 0:
         return started + fresh, []
-    room = max(0, cap - len(started))
+    room = max(0, cap - max(reserved or 0, 0) - len(started))
     return started + fresh[:room], fresh[room:]
 
 

@@ -416,9 +416,10 @@ COLUMNS = (
     "id", "lib_path", "stub_path", "remote_path", "size", "mtime_ns", "sha256", "head_len",
     "tail_len", "head_b3", "tail_b3", "nzb_path", "nzb_path2", "twin_nzb_path",
     "twin_remote_path", "play_ms", "title", "year", "imdb_id",
-    "tvdb_id", "season", "episode", "release_name", "rating_key", "kind", "is4k", "state",
+    "tvdb_id", "season", "episode", "release_name", "arr_file_id", "alt_titles", "series_type",
+    "air_date", "absolute", "rating_key", "kind", "is4k", "state",
     "step", "restore_score", "restore_note", "last_check_ts", "last_stat_ok_ts", "last_ok_ts",
-    "created_ts", "updated_ts")
+    "created_ts", "updated_ts", "imported_ts")
 
 
 class FakeState:
@@ -517,6 +518,15 @@ class _ArrHandler(_Quiet):
             data = o.releases
         elif u.path == "/api/v3/series":
             data = o.series
+        elif u.path.startswith("/api/v3/series/"):
+            sid = int(u.path.rsplit("/", 1)[1])
+            data = next((sr for sr in o.series if sr.get("id") == sid), None)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+        elif u.path == "/api/v3/queue":
+            data = {"records": list(o.queue), "totalRecords": len(o.queue)}
         elif u.path == "/api/v3/queue/details":
             # the download queue, narrowed like the arr does by movieId, or seriesId and episodeIds
             want = {k: int(v[0]) for k, v in q.items() if k in ("movieId", "seriesId", "episodeIds")}

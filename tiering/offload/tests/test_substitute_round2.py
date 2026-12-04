@@ -357,3 +357,13 @@ def test_a_local_file_with_another_link_is_not_touched(tmp_path, monkeypatch):
     r = w.sub.substitute_release(w.db, w.row, w.deps)
     assert not r.ok and "one link" in r.reason
     assert not os.path.islink(w.lib)
+
+
+def test_a_forced_subtitle_track_of_ours_must_survive(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    own = facts(subs=["eng", "eng"], subs_forced=["eng"])
+    assert "forced" in w.sub.same_cut(own, facts(subs=["eng", "eng"], subs_forced=[]), w.deps)
+    assert "forced" in w.sub.same_cut(own, facts(subs=["eng", "eng"], subs_forced=["fra"]), w.deps)
+    assert "forced" in w.sub.same_cut(own, facts(subs=["eng", "eng"]), w.deps)  # unreadable
+    assert w.sub.same_cut(own, facts(subs=["eng", "eng"], subs_forced=["eng"]), w.deps) is None
+    assert w.sub.same_cut(facts(), facts(subs_forced=[]), w.deps) is None  # ours has none

@@ -9,7 +9,8 @@ way: the result then has no play time, and the caller treats that as "cannot be 
 
 `parse` is the text reader on its own: {"duration_s": float | None, "audio": [language, ...],
 "audio_tracks": [{"lang", "codec", "channels", "lossless"}, ...], "subs": [language, ...],
-"width": int | None, "height": int | None, "res": int | None}. `res` is the resolution class
+"subs_forced": [language, ...] (the subtitle tracks flagged forced: ffmpeg's "(forced)" flag or a title with
+"forced"; ours translate the foreign-language parts), "width": int | None, "height": int | None, "res": int | None}. `res` is the resolution class
 (2160, 1080, 720, 480, 360) from the width and the height together, so a cropped scope picture
 (1920x800, 3840x1600) is of the class of its width. Languages are ISO 639-2 codes as ffmpeg prints them, mapped to one spelling
 (`ger` and `deu` are the same); an untagged track is None.
@@ -23,6 +24,7 @@ import subprocess
 TIMEOUT_S = 60
 _DUR = re.compile(r"Duration:\s*(\d+):(\d\d):(\d\d(?:\.\d+)?)")
 _STREAM = re.compile(r"Stream #\d+:\d+(?:\[[^\]]*\])?(?:\(([A-Za-z-]+)\))?: (Audio|Video|Subtitle): (.*)")
+_TITLE = re.compile(r"\s+title\s*:\s*(.*)", re.I)
 _DIM = re.compile(r"(?<![0-9])(\d{3,5})x(\d{3,5})(?![0-9])")
 # ISO 639-2 has two codes for some languages; one spelling here
 _SAME = {"ger": "deu", "fre": "fra", "dut": "nld", "chi": "zho", "cze": "ces", "gre": "ell",
@@ -85,17 +87,30 @@ def _audio_track(lang, rest) -> dict:
 
 
 def parse(text: str) -> dict:
-    out = {"duration_s": None, "audio": [], "audio_tracks": [], "subs": [], "width": None,
+    out = {"duration_s": None, "audio": [], "audio_tracks": [], "subs": [], "subs_forced": [], "width": None,
            "height": None, "res": None}
     m = _DUR.search(text)
     if m:
         out["duration_s"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-    for lang, kind, rest in _STREAM.findall(text):
+    cur = None  # the subtitle stream whose metadata lines (title) are being read
+    for line in text.splitlines():
+        s = _STREAM.search(line)
+        if not s:
+            t = _TITLE.match(line)
+            if t and cur is not None and "forced" in t.group(1).lower() and not cur["forced"]:
+                cur["forced"] = True
+                out["subs_forced"].append(cur["lang"])
+            continue
+        lang, kind, rest = s.groups()
+        cur = None
         if kind == "Audio":
             out["audio"].append(language(lang))
             out["audio_tracks"].append(_audio_track(lang, rest))
         elif kind == "Subtitle":
-            out["subs"].append(language(lang))
+            cur = {"lang": language(lang), "forced": "(forced)" in rest.lower()}
+            out["subs"].append(cur["lang"])
+            if cur["forced"]:
+                out["subs_forced"].append(cur["lang"])
         elif out["height"] is None and "attached pic" not in rest:
             d = _DIM.search(rest)
             if d:
