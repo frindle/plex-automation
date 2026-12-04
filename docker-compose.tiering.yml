@@ -54,6 +54,7 @@ services:
       # substitute hash build) wait when it is spent, promote and restore are only counted.
       TIERING_MAX_BG_READS: "${TIERING_MAX_BG_READS:-25}"
       TIERING_IDLE_DAYS: "${TIERING_IDLE_DAYS:-60}"
+      TIERING_ATIME_COUNTS: "${TIERING_ATIME_COUNTS:-plex}"
       # Days a new import stays whole. 0: an unwatched import is offloaded like any
       # cold file (the stub keeps its head, so it still starts at once).
       TIERING_NEW_DAYS: "${TIERING_NEW_DAYS:-0}"
