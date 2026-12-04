@@ -580,13 +580,20 @@ class Redownload:
         now = self.clock() if now is None else now
         with self._lock:
             p = self.pending(db)
+            new = []
             for lr in lost:
                 row = self.state.get(db, lr["id"])
                 if (row is not None and lr["id"] not in p and row.get("lib_path")
                         and str(row.get("restore_note") or "") not in TERMINAL_NOTES):
                     p[lr["id"]] = {"kind": "b", "since": now}
+                    new.append(lr["id"])
             if p != self.pending(db):
                 self._save_pending(db, p)
+            # the same record mark_lost writes: a row is marked lost once, by whichever of the
+            # nightly check and a failed promote sees it first
+            for id in new:
+                self.state.log_event(db, id, "lost_exact_file",
+                                     {"how": "b", "why": "the nightly check found it unreadable"})
         if not self.enabled:
             for id in p:
                 self._once(db, "lost_file", id, reason="auto re-download is off")

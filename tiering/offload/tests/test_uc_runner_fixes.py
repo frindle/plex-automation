@@ -39,8 +39,7 @@ def test_live_episode_near_season_end_promotes_next_season_opener_before_watched
     by_rk.update({"21": ep(21, 1, season=3), "22": ep(22, 2, season=3)})
     acts = [Act(i) for i in list(range(1, 11)) + [21, 22]]
     order = [a.rating_key for a in Runner._order_promotes(acts, by_rk, [{"ratingKey": "9"}])]
-    assert order[:4] == ["9", "10", "21", "1"]
-    assert order.index("22") > order.index("8")  # only the opener jumps the queue
+    assert order[:5] == ["9", "10", "21", "22", "1"]  # the next season plays before the watched ones
 
 
 def _lost_world(tmp_path, monkeypatch, nzb2=True, enabled=True, **kw):

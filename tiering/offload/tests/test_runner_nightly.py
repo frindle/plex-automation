@@ -184,7 +184,7 @@ def test_incident_gone_article_is_confirmed_twice_before_the_arr_is_asked(tmp_pa
     r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
     try:
         # no restore path to be found: the arr is the only way back
-        monkeypatch.setattr(weekly, "score_restore", lambda *a, **k: {
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
             "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
         _lose(r)
         r.run()
@@ -209,7 +209,7 @@ def test_incident_gone_article_is_confirmed_twice_before_the_arr_is_asked(tmp_pa
 def test_a_transient_miss_that_reads_right_again_never_leads_to_lost(tmp_path, monkeypatch):
     r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
     try:
-        monkeypatch.setattr(weekly, "score_restore", lambda *a, **k: {
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
             "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
         mid = _lose(r)
         r.run()
@@ -268,7 +268,7 @@ def _restore_path_scenario(tmp_path, monkeypatch, **cfg):
 def test_all_rejected_releases_mean_the_arr_file_stays(tmp_path, monkeypatch):
     r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
     try:
-        monkeypatch.setattr(weekly, "score_restore", lambda *a, **k: {
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
             "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
         arr.releases = [{"guid": "g1", "title": "release", "rejected": True}]
         _lose(r)
@@ -291,7 +291,9 @@ def test_provider_unknown_night_deletes_nothing(tmp_path, monkeypatch):
         r.e.sec.ids.discard(mid)
         r.e.sec.refuse_auth = True
         r.run()
-        assert arr.deleted == [] and st.get(r.db, rid)["state"] == "offloaded"
+        # the nightly thread can flag the row before this pass plans its promotes (the rig's promote
+        # then makes it whole) or after; either way nothing is deleted
+        assert arr.deleted == [] and st.get(r.db, rid)["state"] in ("offloaded", "whole")
     finally:
         arr.close()
         r.close()
@@ -334,7 +336,7 @@ def test_promote_mismatch_on_every_copy_ends_as_lost(tmp_path, monkeypatch):
         r.deps.promote = promote
         r.runner.flagged.add(rid)
         st.log_event(r.db, rid, "weekly_flag", {"reasons": ["x"]})
-        monkeypatch.setattr(weekly, "score_restore", lambda *a, **k: {
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
             "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
         _lose(r)
         r.run()
@@ -376,7 +378,7 @@ def test_the_real_id_lock_stops_the_delete_while_a_promote_holds_the_row(tmp_pat
     from tiering.offload import ops
     r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
     try:
-        monkeypatch.setattr(weekly, "score_restore", lambda *a, **k: {
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
             "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
         r.deps = dataclasses.replace(r.deps, id_lock=ops._id_lock)
         r.runner.deps = r.deps

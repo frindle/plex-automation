@@ -447,10 +447,11 @@ def test_a_promote_during_a_restore_is_busy_and_leaves_the_step_alone(e):
 
 
 def test_failed_row_whose_l_is_gone_can_be_restored_same_name(e):
-    """A lost row whose arr file was deleted has no L: the restore path puts the file back."""
+    """A lost row whose arr file was deleted has no L: its tierfs link is put back, then the
+    restore path's file is swapped in."""
     st.set_state(e.db, ID, "failed", restore_note="lost: re-download requested")
     os.unlink(e.lib)
-    res = restore(e, keep_name=True)
+    res = restore(e, keep_name=True, tierfs_mount=str(e.root / "mount"))
     assert res.ok, res
     assert stat.S_ISREG(os.lstat(e.lib).st_mode) and e.read_lib() == e.new
     assert st.get(e.db, ID)["restore_note"] == ops.RESTORED_NOTE
@@ -459,7 +460,7 @@ def test_failed_row_whose_l_is_gone_can_be_restored_same_name(e):
 def test_failed_row_whose_l_is_gone_can_be_restored_other_name(e):
     st.set_state(e.db, ID, "failed", restore_note="lost: re-download requested")
     os.unlink(e.lib)
-    assert restore(e).ok
+    assert restore(e, tierfs_mount=str(e.root / "mount")).ok
     assert (e.root / "lib" / "Other.Release.2020.1080p.mkv").read_bytes() == e.new
 
 

@@ -2248,9 +2248,7 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
                 return Result(False, state, step, f"cannot put the tierfs symlink back: {e}")
             made_link = True
             st.log_event(db, id, "restore_relink_lost", {"lib": lib})
-        # a failed row whose L is gone from the library (an arr delete, a lost link) is restored too:
-        # the verified copy is linked into the empty place (a lost-flow row gets its link back first)
-        if not ours() and not lost_gone and not (state == "failed" and not os.path.lexists(lib)):
+        if not ours() and not lost_gone:
             return Result(False, state, step, "L is not the tierfs symlink for this id")
         if not os.path.isfile(stub) or os.path.islink(stub):
             return Result(False, state, step, "stub is missing")
@@ -2515,23 +2513,18 @@ def _restore_swap(db, id, lib, tmp, ext, marker) -> None:
                 os.unlink(tmp)
             if is_new(lib):
                 return
-            if not os.path.lexists(lib) and is_new(tmp) and cur.get("state") == "failed":
-                os.link(tmp, lib)  # L is gone: nothing to exchange with; link fails if one appears
-                _point("restore.exchanged")
-                os.unlink(tmp)
-            else:
-                if not ours(lib):
-                    raise _RestoreStop("L is no longer the tierfs symlink; not swapping")
-                if not is_new(tmp):
-                    raise _RestoreStop("restore temp file is gone or changed")
-                if not exchange_available():
-                    raise _RestoreStop("renameat2 is unavailable; refusing to swap")
-                _try_exchange(tmp, lib)
-                _point("restore.exchanged")
-                if not ours(tmp):  # what came out is not our symlink (an arr file): put it back
-                    _exchange(tmp, lib)
-                    raise _RestoreStop("a file appeared at L meanwhile; swapped back, nothing changed")
-                os.unlink(tmp)
+            if not ours(lib):
+                raise _RestoreStop("L is no longer the tierfs symlink; not swapping")
+            if not is_new(tmp):
+                raise _RestoreStop("restore temp file is gone or changed")
+            if not exchange_available():
+                raise _RestoreStop("renameat2 is unavailable; refusing to swap")
+            _try_exchange(tmp, lib)
+            _point("restore.exchanged")
+            if not ours(tmp):  # what came out is not our symlink (an arr file): put it back
+                _exchange(tmp, lib)
+                raise _RestoreStop("a file appeared at L meanwhile; swapped back, nothing changed")
+            os.unlink(tmp)
         else:
             if os.path.lexists(tmp) and is_new(tmp):
                 if os.path.lexists(target) and not is_new(target):

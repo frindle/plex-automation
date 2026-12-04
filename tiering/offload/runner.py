@@ -787,6 +787,7 @@ class Runner:
         self.promote_workers = 0
         self.demote_worker = False
         self.threads: list = []
+        self._threads_mu = threading.Lock()  # _spawn runs on several threads (the lost pass starts a restore)
         self._rows: dict = {}
         self.retry_after: dict = {}
         self.desired_rks: set = set()
@@ -1870,7 +1871,7 @@ class Runner:
             if not self.state.update_if(db, id, "offloaded", state="failed",
                                         restore_note="L replaced"):
                 return False
-            self.state.log_event(db, id, "l_superseded", {"size": int(ls.st_size)})
+            self.state.log_event(db, id, "l_superseded", {"size": int(ls.st_size), "path": share})
             log.warning("%s: the arr upgraded it to another file; row retired", id)
             cur = self.state.get(db, id)
             try:
@@ -2416,15 +2417,47 @@ class Runner:
                 return True
         return False
 
+    def _superseded_by(self, db, row):
+        """None when the row was not retired as an arr upgrade at another name (no l_superseded
+        event). Else True when the upgrade's file (the event's path) is a complete local file on
+        some disk, or the event predates the recorded path (the retire checked it then)."""
+        if db is None:
+            return None
+        try:
+            evs = [e for e in self.state.events(db, row["id"]) if e.get("kind") == "l_superseded"]
+        except Exception:  # noqa: BLE001
+            return None
+        if not evs:
+            return None
+        detail = evs[-1].get("detail") if isinstance(evs[-1].get("detail"), dict) else {}
+        path = detail.get("path")
+        if not path:
+            return True
+        for disk in self._find_disk({"lib_path": path}):
+            try:
+                ls = os.lstat(disk)
+            except OSError:
+                continue
+            if stat_mod.S_ISREG(ls.st_mode) and ls.st_size > 0:
+                return True
+        return False
+
     def _orphan_l_complete(self, row, db=None) -> bool:
         """A regular, non-empty file sits at L on some disk. The stub (the whole file after
         a promote takeover) and the manifest are all that is left of the exact copy, so
         they go only when something real has taken L's place: not when L is missing, empty
         or a symlink that is not ours. A row a substitute retired has no L of its own: its
-        replacing row must serve the library path."""
+        replacing row must serve the library path. A row the arr deleted (GONE_NOTE) has no L
+        by design; the arr is asked again before its stub goes. A row the arr upgraded to a
+        file at another name counts when that file is still a complete local file."""
         dead = self._dead_successor_ok(db, row)
         if dead is not None:
             return dead
+        if row.get("restore_note") == GONE_NOTE:
+            return True  # _orphan_one asks the arr again (_orphan_gone_confirmed) before removing
+        sup = self._superseded_by(db, row)
+        if sup is not None:
+            return sup
         for disk in self._find_disk(row):
             try:
                 ls = os.lstat(disk)
@@ -3847,8 +3880,8 @@ class Runner:
 
     @staticmethod
     def _order_promotes(acts, by_rk, sessions):
-        """Live-session items first, then the episodes after the playing one, the next
-        season's first episode (the finale plays into it), then the earlier
+        """Live-session items first, then the episodes after the playing one, then the next
+        season in episode order (the finale plays into it), then the earlier
         episodes (several live sessions take turns, so one viewer's long season never starves
         another's next episode), then everything else (plan order)."""
         live = [str(s["ratingKey"]) for s in sessions if s.get("ratingKey") is not None]
@@ -3885,9 +3918,7 @@ class Runner:
                 behind = [e for e in eps if e not in ahead]
             first = [str(e["ratingKey"]) for e in ahead]  # what auto-play opens next
             if cur is not None and isinstance(sn, int) and sn > 0:  # the finale plays into it
-                nxt = season(show, sn + 1)
-                if nxt:
-                    first.append(str(nxt[0]["ratingKey"]))
+                first.extend(str(e["ratingKey"]) for e in season(show, sn + 1))
             heads.append(first)
             tails.append([str(e["ratingKey"]) for e in behind])
         # round-robin over the sessions: one viewer's long season never starves another's next episode
@@ -3906,12 +3937,14 @@ class Runner:
 
     def _spawn(self, target):
         t = threading.Thread(target=target, daemon=True)
-        self.threads = [x for x in self.threads if x.is_alive()] + [t]
-        t.start()
+        with self._threads_mu:  # two spawns at once must not drop one from the list join() waits on
+            self.threads = [x for x in self.threads if x.is_alive()] + [t]
+            t.start()
 
     def join(self):
         while True:  # a thread may start another (the lost pass starts a restore)
-            alive = [t for t in list(self.threads) if t.is_alive()]
+            with self._threads_mu:
+                alive = [t for t in self.threads if t.is_alive()]
             if not alive:
                 return
             for t in alive:
