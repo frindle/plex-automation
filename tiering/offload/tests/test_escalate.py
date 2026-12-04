@@ -53,35 +53,41 @@ class _Res:
         return False
 
 
-def reporter(sent, status=202, fail=False):
+def reporter(sent, status=202, fail=False, state=None, mode="on", component="newznab"):
     def opener(req, timeout=None):
         if fail:
             raise OSError("down")
         sent.append((req.full_url, dict(req.header_items()), json.loads(req.data)))
         return _Res(status)
-    return escalate.Reporter("owner/repo", "newznab", "http://queue.example.test:8080/", "t" * 32,
-                             opener=opener, today=lambda: "2026-11-30")
+    return escalate.Reporter("owner/repo", component, "http://queue.example.test:8080/", "t" * 32,
+                             opener=opener, today=lambda: "2026-11-30", mode=mode, state_path=state,
+                             sleep=lambda s: None)
 
 
-def test_reporter_posts_at_counts_1_3_10_and_dedupes_by_shape():
+def test_reporter_posts_at_counts_3_10_and_dedupes_by_shape():
     sent = []
     r = reporter(sent)
     got = [r.note("schema", "feed-items-unreadable", FEED) for _ in range(10)]
-    assert got == [True, False, True, False, False, False, False, False, False, True]
-    assert [b["count"] for _, _, b in sent] == [1, 3, 10]
+    assert got == [False, False, True, False, False, False, False, False, False, True]
+    assert [b["count"] for _, _, b in sent] == [3, 10]
     url, headers, body = sent[0]
     assert url == "http://queue.example.test:8080/api/escalations"
     assert headers["Authorization"] == "Bearer " + "t" * 32
     assert (body["repo"], body["component"], body["error_class"], body["signal"]) == (
-        "owner/repo", "newznab", "schema", "feed-items-unreadable")
+        "owner/repo", "newznab", "code-fixable", "feed-items-unreadable")
+    assert body["fields"]["kind"] == "schema"
     assert body["first_day"] == body["last_day"] == "2026-11-30"
-    assert len(body["fingerprint"]) == 16 and body["fingerprint"] == sent[1][2]["fingerprint"]
-    assert body["fields"] == {"answer": "rss @version"}
+    assert len(body["fingerprint"]) == 64 and body["fingerprint"] == sent[1][2]["fingerprint"]
+    assert body["fingerprint"] == escalate.fingerprint("newznab", "feed-items-unreadable", escalate.sanitize(escalate.shape_of(FEED)))
+    assert body["fields"]["answer"] == "rss @version"
     assert body["fixture"]["name"] == "feed-items-unreadable-%s.txt" % body["fingerprint"][:8]
-    assert body["fixture"]["text"] == escalate.shape_of(FEED)
+    assert body["fixture"]["text"] == escalate.sanitize(escalate.shape_of(FEED))
+    assert body["pointer"] == {"files": ["tiering/offload/newznab.py"], "fn": "NewznabClient._parse",
+                               "test": "tiering/offload/tests/test_escalate.py"}
     # a different answer is a different report
-    assert r.note("schema", "feed-not-xml", b"<html>") is True
-    assert sent[-1][2]["fingerprint"] != body["fingerprint"] and sent[-1][2]["count"] == 1
+    other = [r.note("schema", "feed-not-xml", b"<html>") for _ in range(3)]
+    assert other == [False, False, True]
+    assert sent[-1][2]["fingerprint"] != body["fingerprint"] and sent[-1][2]["count"] == 3
 
 
 def test_reporter_never_raises_and_says_when_nothing_was_accepted():
@@ -93,14 +99,18 @@ def test_reporter_never_raises_and_says_when_nothing_was_accepted():
     assert full.note("schema", "one-too-many", b"x") is False
 
 
-def test_from_env_is_off_unless_all_three_are_set():
+def test_from_env_is_off_unless_all_three_are_set_and_dry_until_enabled():
     env = {"ESCALATION_QUEUE_URL": "http://queue.example.test:8080", "ESCALATION_QUEUE_TOKEN": "t" * 32,
            "ESCALATION_REPO": "owner/repo"}
-    assert isinstance(escalate.from_env("newznab", env), escalate.Reporter)
+    r = escalate.from_env("newznab", env)
+    assert isinstance(r, escalate.Reporter) and r.mode == "dry"
+    assert escalate.from_env("newznab", dict(env, ESCALATION_MODE="on")).mode == "on"
+    assert escalate.from_env("newznab", dict(env, ESCALATION_MODE="off")) is None
     for missing in env:
         assert escalate.from_env("newznab", {k: v for k, v in env.items() if k != missing}) is None
     assert escalate.from_env("newznab", dict(env, ESCALATION_QUEUE_URL="file:///etc/passwd")) is None
     assert escalate.from_env("newznab", {}) is None
+    assert escalate.from_env("not-registered", env) is None
 
 
 def _client(seen):

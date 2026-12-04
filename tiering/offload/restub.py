@@ -328,13 +328,23 @@ def _restore_l(plan) -> None:
 def _alert(path, kind, id, **detail):
     rec = {"ts": time.time(), "kind": kind, "id": id, **detail}
     log.error("ALERT %s id=%s %s", kind, id, json.dumps(detail, sort_keys=True, default=str))
-    if not path:
-        return
+    if path:
+        try:
+            with open(path, "a") as fh:
+                fh.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
+        except OSError as e:
+            log.error("cannot write alerts file: %s", type(e).__name__)
     try:
-        with open(path, "a") as fh:
-            fh.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
-    except OSError as e:
-        log.error("cannot write alerts file: %s", type(e).__name__)
+        from . import alerting
+        global _channel
+        if _channel is None:
+            _channel = alerting.channel_from_env(os.environ)
+        _channel.deliver(kind, id, detail)
+    except Exception as e:  # noqa: BLE001  # delivery is best effort
+        log.error("alert delivery failed: %s", type(e).__name__)
+
+
+_channel = None
 
 
 def restub(db, reader, *, apply=False, cap=None, manifest_dir=None, tierfs_mount=None,

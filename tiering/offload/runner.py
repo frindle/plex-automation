@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import bgreads, hotset, paths, plex_watch
+from . import alerting, bgreads, hotset, paths, plex_watch
 
 log = logging.getLogger("tiering.runner")
 
@@ -60,6 +60,9 @@ PROTECTED_COLUMNS = ("id", "state", "created_ts", "updated_ts", "lib_path")
 REGISTER_BAD_FRAC = 0.05  # missing_local + ambiguous over this share of listed fails register (on_pool is not counted)
 RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
 # ops.UNOBTAINABLE_REASONS: a promote that ends failed with one of these cannot get the exact remote copy
+BUSY_PREFIX = "busy:"  # ops._BUSY: another operation holds the id's lock
+BUSY_ALERT_S = 6 * 3600  # a lock held this long (a hung restore elsewhere) is worth one alert
+BUSY_GAP_S = 3600  # a busy result this long after the last one starts a new spell (passes run every few minutes)
 UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote permanently short": "remote permanently short on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
@@ -229,6 +232,7 @@ class Config:
     path_map: list = field(default_factory=list)
     gate_path_map: list = field(default_factory=list)
     alerts: str = ""
+    alert_channel: object = None  # alerting.Channel (webhook delivery); None: the file and the log only
     http: str = "127.0.0.1:8471"
     pass_seconds: float = PASS_INTERVAL
     hot: hotset.Cfg = field(default_factory=hotset.Cfg)
@@ -299,6 +303,7 @@ class Config:
             demote_bytes_per_night=int(float(e.get("TIERING_DEMOTE_GB_PER_NIGHT") or 200) * GB),
             path_map=path_map,
             gate_path_map=gate_map,
+            alert_channel=alerting.channel_from_env(e),
             alerts=e.get("TIERING_ALERTS") or os.path.join(
                 os.path.dirname(os.path.abspath(db)), "alerts.jsonl"),
             http=e.get("TIERING_HTTP") or "127.0.0.1:8471",
@@ -692,6 +697,7 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
+        self.busy_since: dict = {}  # id -> (first, last) time a promote or demote found its lock held (until it does not)
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
         self.hash_fails: dict = {}  # id -> stopped hash builds this process
@@ -932,6 +938,9 @@ class Runner:
                 fh.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
         except OSError as e:
             log.error("cannot write alerts file: %s", type(e).__name__)
+        ch = self.cfg.alert_channel
+        if ch is not None:
+            ch.deliver(kind, id, detail)
 
     def _note_failure(self, now, why: str = ""):
         """Any demote or promote failure stops the night's demotes. why: what failed, kept
@@ -2743,6 +2752,8 @@ class Runner:
                 self.watched.pop(id, None)
 
     def _after(self, db, id, what, res):
+        if not str(res.reason or "").startswith(BUSY_PREFIX):
+            self.busy_since.pop(id, None)
         if res.ok:
             log.info("%s %s done: state=%s", what, id, res.state)
             self.fails.pop(id, None)
@@ -2751,6 +2762,19 @@ class Runner:
             if what == "promote" and id in self.flagged:  # its flag ends with its promote
                 self.flagged.discard(id)
                 self._kv_set(db, "flagged", sorted(self.flagged))
+            return
+        if str(res.reason or "").startswith(BUSY_PREFIX):
+            # another worker holds this id's lock (a switch, a restore, a second promote): that is
+            # busy, not a failure. No backoff, no failure count, no alert; the next pass asks again.
+            log.info("%s %s skipped: another operation holds its lock", what, id)
+            now = self.clock()
+            first, last = self.busy_since.get(id, (now, now))
+            if now - last > BUSY_GAP_S:  # not seen busy for a while: a new spell, not the old one
+                first = now
+            self.busy_since[id] = (first, now)
+            if now - first >= BUSY_ALERT_S and (what + "_lock_held", str(id)) not in self.ops_alerted:
+                self.ops_alerted.add((what + "_lock_held", str(id)))
+                self._alert(what + "_lock_held", id, held_hours=round((now - first) / 3600, 1))
             return
         log.warning("%s %s not done: %s (state=%s)", what, id, res.reason, res.state)
         self._backoff(id, what, res.reason)
