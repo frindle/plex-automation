@@ -260,6 +260,7 @@ class Config:
     redownload_max: int = REDOWNLOAD_MAX
     l_gone_days: float = GONE_DAYS
     auto_switch: bool = True  # TIERING_AUTO_SWITCH: move watchers to the restore path on an unrepairable chunk
+    arr_guard_s: float = 15.0  # TIERING_ARR_GUARD_S: arr_guard's own timer, apart from the passes
     auto_replace: bool = True  # TIERING_AUTO_REPLACE: replace a dead remote, or a local file with no exact NZB, by a qualifying release (only acts with apply)
 
     @classmethod
@@ -343,6 +344,7 @@ class Config:
             not in ("0", "false", "no", "off"),
             redownload_max=max(1, int(e.get("TIERING_REDOWNLOAD_MAX_PER_NIGHT") or REDOWNLOAD_MAX)),
             l_gone_days=max(0.0, float(e.get("TIERING_L_GONE_DAYS") or GONE_DAYS)),
+            arr_guard_s=max(1.0, float(e.get("TIERING_ARR_GUARD_S") or 15.0)),
         )
 
 
@@ -745,6 +747,7 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
+        self.guard_alerted: set = set()  # arr_guard names alerted as unmatched, once per process
         self.busy_since: dict = {}  # id -> (first, last) time a promote or demote found its lock held (until it does not)
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
@@ -2012,13 +2015,17 @@ class Runner:
                 self._gone_clear(db, id)
                 log.warning("%s: its L is gone; no longer managed (stub and remote data kept)", id)
 
-    def _retry_scans(self):
-        """Plex scans notify deferred because tierfs was not healthy: tried again now."""
+    def _retry_scans(self, db=None):
+        """Arr commands and Plex scans that notify deferred because tierfs or AltMount was not
+        healthy (kept in the state db too): tried again now, before Plex is read."""
         try:
             from . import notify as notify_mod
-            notify_mod.retry_pending_scans()
+            res = notify_mod.retry_pending_scans(db=db)
+            if res:
+                log.info("deferred scans: %s", ", ".join(  # never a folder name: it holds a title
+                    f"{'plex folder' if k.startswith('/') else k} {v}" for k, v in res.items()))
         except Exception as e:  # noqa: BLE001
-            log.warning("deferred Plex scans: %s", type(e).__name__)
+            log.warning("deferred scans: %s", type(e).__name__)
 
     def _reconcile(self, db, rows, now):
         self._arr_imports(db, rows, now)
@@ -3134,9 +3141,52 @@ class Runner:
         finally:
             self._heartbeat(now)
 
+    def _arr_guard(self, db, hold=False):
+        """Radarr/Sonarr refresh must not rescan while tierfs or AltMount is down (arr_guard).
+        Whatever the apply setting: a dry run or a --once pass must still put back a setting a
+        stopped runner held, and guard links that already exist (it engages only while offloaded
+        links exist). A held arr that is no longer configured is alerted once per process."""
+        try:
+            from . import arr_guard
+            out = (arr_guard.hold if hold else arr_guard.tick)(db, now=self.clock())
+            for name, res in arr_guard.unmatched(out).items():
+                with self.mu:
+                    if name in self.guard_alerted:
+                        continue
+                    self.guard_alerted.add(name)
+                fix = ("configure it again (same URL or API key) and it is put back; or set "
+                       "Rescan Folder after Refresh back by hand and run "
+                       f"python -m offload.arr_guard --forget {name}")
+                if self.cfg.apply:
+                    self._alert("arr_guard_unmatched", name, what=res, fix=fix)
+                else:
+                    log.error("dry run: arr_guard_unmatched %s: %s; %s", name, res, fix)
+        except Exception as e:  # noqa: BLE001
+            log.warning("arr guard: %s", type(e).__name__)
+
+    def _arr_guard_forever(self):
+        """arr_guard on its own short timer (cfg.arr_guard_s), so a long pass never delays the
+        hold after the stack goes down. Its own db connection: sqlite keeps one per thread."""
+        db = None
+        try:
+            db = self._open()
+            while not self.stop.is_set():
+                self._arr_guard(db)
+                self.stop.wait(self.cfg.arr_guard_s)
+        except Exception as e:  # noqa: BLE001
+            log.warning("arr guard timer: %s", type(e).__name__)
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
     def _pass(self, now, wait):
         db = self.db()
         cfg, st = self.cfg, self.state
+        self._arr_guard(db)
+        self._retry_scans(db)
         self.refresh_only_paths()
         self._load_persisted(db)
         self._swaps()
@@ -3155,7 +3205,6 @@ class Runner:
 
         rows = st.list_files(db)
         self._reconcile(db, rows, now)
-        self._retry_scans()
         self._orphans(db, rows, now)
         self._bad_chunks(db, now)
         self._ops_events(db)
@@ -3867,6 +3916,8 @@ class Runner:
     def run_forever(self):
         if self.cfg.apply and self.cfg.events:
             threading.Thread(target=self.follow_forever, daemon=True).start()
+        guard = threading.Thread(target=self._arr_guard_forever, daemon=True)
+        guard.start()
         while not self.stop.is_set():
             try:
                 self.run_pass()
@@ -3874,6 +3925,17 @@ class Runner:
                 self.errors += 1
                 log.error("pass failed: %s: %s", type(e).__name__, e)
             self.sleep(self.cfg.pass_seconds)
+        guard.join(timeout=arr_guard_join_s())
+        try:
+            self._arr_guard(self.db(), hold=True)  # a clean stop: the arrs stay guarded across the restart
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def arr_guard_join_s() -> float:
+    """How long a stop waits for the guard timer's check in flight (a few bounded arr calls)."""
+    from . import arr_guard
+    return 3 * arr_guard.TIMEOUT_S
 
 
 # --------------------------------------------------------------------------

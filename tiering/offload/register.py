@@ -349,7 +349,7 @@ def _split(raw: str | None) -> list[str]:
     return [x.strip() for x in (raw or "").split(",") if x.strip()]
 
 
-def clients_from_env(env=None) -> tuple[list[ArrClient], list[ArrClient]]:
+def clients_from_env(env=None, timeout: float = 60.0) -> tuple[list[ArrClient], list[ArrClient]]:
     e = os.environ if env is None else env
     allow = e.get("TIERING_ARR_ALLOW_HTTP", "") in ("1", "true", "yes")
 
@@ -361,9 +361,32 @@ def clients_from_env(env=None) -> tuple[list[ArrClient], list[ArrClient]]:
             keys = keys * len(urls)
         if len(keys) != len(urls):
             raise ArrError(f"{key_var} must have one key, or one per url")
-        return [ArrClient(u, k, allow_http=allow) for u, k in zip(urls, keys)]
+        return [ArrClient(u, k, timeout=timeout, allow_http=allow) for u, k in zip(urls, keys)]
 
     return build("RADARR_URL", "RADARR_API_KEY"), build("SONARR_URL", "SONARR_API_KEY")
+
+
+def arr_name(kind: str, c, salt: str = "") -> tuple[str, str]:
+    """(name, key id) of an arr client. The name is the kind and a salted hash of the normalized
+    URL; the key id a salted hash of the API key, so a record can follow an arr whose URL was
+    spelled another way. Neither holds the URL or the key, and the salt (random, kept in the
+    state db: arr_guard.salt) means a logged name cannot be checked against a guessed address."""
+    import hashlib
+
+    def h(*parts) -> str:
+        return hashlib.sha256("|".join((salt,) + parts).encode()).hexdigest()[:10]
+    base = getattr(c, "_base", None)
+    key = getattr(c, "_key", None)
+    return (f"{kind}-{h('url', str(base).lower() if base else f'obj{id(c)}')}",
+            h("key", str(key)) if key else "")
+
+
+def named_clients(env=None, salt: str = "", timeout: float = 60.0) -> list:
+    """[(name, key id, client)] for every configured Radarr and Sonarr (see arr_name), so
+    reordering or adding an arr in the env list never moves a saved record to another instance."""
+    radarrs, sonarrs = clients_from_env(env, timeout=timeout)
+    return [(*arr_name(kind, c, salt), c)
+            for kind, cl in (("radarr", radarrs), ("sonarr", sonarrs)) for c in cl]
 
 
 def _entry_row(ent: dict, local: str, size: int, mtime_ns: int) -> dict:
