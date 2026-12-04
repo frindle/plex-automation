@@ -67,6 +67,11 @@ class Sab:
     def history(self, limit=200):
         return ((self._call('history', limit=limit) or {}).get('history') or {}).get('slots') or []
 
+    def categories(self):
+        doc = self._call('get_cats')
+        cats = doc.get('categories') if isinstance(doc, dict) else doc
+        return {str(c) for c in (cats or [])}
+
     def original_id(self, h):
         h = str(h)
         return self._ids.get(h.lower()) or ('SABnzbd_nzo_' + h[len(ID_PREFIX):])
@@ -92,7 +97,12 @@ class Sab:
 
     def change_cat(self, h, cat):
         """Move a queued job to another category (SABnzbd refuses once it is in the history). SABnzbd also applies
-        the new category's priority, which, when it differs, resumes a paused job (see set_priority)."""
+        the new category's priority, which, when it differs, resumes a paused job (see set_priority). The hold
+        category must exist: SABnzbd accepts change_cat to an unknown one but treats the job as the default
+        category, so it would leave the arr's folder and be dropped as relabelled. Refused here instead, before any
+        change."""
+        if cat == HOLD_LABEL and cat not in self.categories():
+            raise SabError('hold category missing in SABnzbd: add it (see docker-compose.usenet-webhook.yml)')
         self._call('change_cat', value=self.original_id(h), value2=cat)
 
     def delete_history(self, h):

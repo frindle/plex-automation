@@ -732,9 +732,10 @@ def tick(io, doc, cfg, now, checked, discover_now=True, base_labels=('sonarr', '
                 try:
                     io.set_label(h, HOLD_LABEL)
                     c.bump('held')
-                except Exception:  # noqa: BLE001
+                except Exception as e:  # noqa: BLE001
                     held.pop(h, None)
                     c.bump('hold_failed')
+                    c.why = f'torrent label: {type(e).__name__}'   # the type only: Deluge's text can carry a host
                 io.save(doc)
         if not prepped and entry.get('done_at') and not entry.get('remote') and needs_prep(entry, now, cfg.stale_s) \
                 and not streamed(entry, sessions):
@@ -939,11 +940,12 @@ def classify_usenet(io, doc, torrents, now, cfg, checked, c, cats):
         io.save(doc)                                    # the way back first
         try:
             io.set_label(h, HOLD_LABEL)                 # change_cat: only a queued job can change category
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             held.pop(h, None)
             done.pop(h, None)
             tracked.pop(h, None)
             c.bump('hold_failed')
+            c.why = f'usenet: {str(e)[:150]}'           # shown in the hourly warning (a missing category, say)
             io.save(doc)
             continue
         c.bump('held')

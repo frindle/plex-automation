@@ -8,6 +8,7 @@
 # update.sh then starts it with the rest. After the first start, run once:
 #   python3 scripts/setup-usenet-arrs.py            # dry run: shows what it would change
 #   python3 scripts/setup-usenet-arrs.py --apply
+# (with a container name in SABNZBD_URL add --sab-url http://<SABnzbd IP>:8080; a SABNZBD_URL that moved: .env.example)
 #
 # Every site value comes from .env (see .env.example); nothing here is a secret.
 #
@@ -22,8 +23,7 @@
 # Imports: Radarr and Sonarr MOVE a finished SABnzbd download into the library (they hardlink or copy
 # only torrents, which have to keep seeding). A Usenet download has nothing to seed, so the complete
 # folder is emptied by the import; that is intended.
-# SABNZBD_URL must use the container's IP, not a hostname: SABnzbd answers only to names in its
-# host_whitelist, and an IP is accepted without listing it.
+# SABNZBD_URL may use a hostname only if it is in SABnzbd's host_whitelist (an IP is accepted without listing it).
 
 services:
   sabnzbd:
@@ -64,6 +64,8 @@ services:
 
   # The watch hold (watch_hold.py) also holds SABnzbd-sourced upgrades: every grab arrives paused, an upgrade
   # is moved to the watch-hold category and let download, and the release is an import through the arr.
+  # The same keys are in docker-compose.usenet-webhook.yml (for a SABnzbd that is not started from here); they
+  # merge, so loading both is harmless, and an install that lists only this file keeps its watch hold.
   arr-webhook:
     environment:
       SABNZBD_URL: "${SABNZBD_URL:?set SABNZBD_URL in .env}"
