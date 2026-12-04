@@ -288,9 +288,10 @@ def test_a_short_remote_outage_is_a_clean_error_and_then_recovers(stack, down):
 
 
 def comes_back_once_the_remote_does(stack, f):
-    """No restart: the player keeps retrying, and the file reads right once WANT_SPACING (60 s)
-    since the last failed wanted try has passed (a read before that waits TIERFS_WAIT_S and gets
-    an error). A row left in back-off (RETRY_DELAY 300 s), failed or stuck fails here."""
+    """No restart: the player reads the file from the remote at once (tierfs does not wait out a
+    promote that is not running), and keeps playing. The file comes back whole once a want lands
+    after WANT_SPACING (60 s) since the last failed wanted try, so the player keeps reading: every
+    read sends a want. A row left in back-off (RETRY_DELAY 300 s), failed or stuck fails here."""
     got = {}
 
     def reads_right():
@@ -304,6 +305,15 @@ def comes_back_once_the_remote_does(stack, f):
     S.wait_until(reads_right, 100, poll=0, what=lambda: "the player to read the file once the "
                  "remote is back, with no restart\n" + stack.log_tail(25))
     assert got["sha"] == f["sha256"]
+    # The player keeps playing: each read sends a want, and one that lands after WANT_SPACING
+    # starts the promote (a want inside it is dropped).
+    end = time.monotonic() + 60 + 60
+    while stack.state_of(f) != "whole" and time.monotonic() < end:
+        try:
+            assert stack.player_read(f, timeout=25) == f["sha256"]
+        except OSError:
+            pass
+        time.sleep(2)
     stack.wait_state(f, "whole", timeout=60)
     assert S.sha256_file(f["disk"]) == f["sha256"]
     assert stack.leftovers() == []
