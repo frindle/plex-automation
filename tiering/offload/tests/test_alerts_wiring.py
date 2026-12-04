@@ -17,6 +17,7 @@ from test_redownload import LOST_A, W as RW, arrs_for, movie  # noqa: E402
 from fakes_intake import FakeArr  # noqa: E402
 
 World, Res = T.World, T.Res
+_REAL_PLEX = {n: getattr(plex_watch, n) for n in ("library_items", "play_history", "in_progress", "sessions", "on_deck")}
 
 
 class Rec:
@@ -67,13 +68,15 @@ def test_a_plex_answer_that_changed_shape_is_one_schema_note(w, rec, monkeypatch
 @pytest.mark.parametrize("body", [b"<?xml version='1.0'?><MediaContainer/>", b"<html>login</html>", b"\xff\xfe\x00junk"])
 def test_a_plex_answer_that_is_not_json_is_one_note_through_the_real_client(w, rec, monkeypatch, body):
     import io as _io
+    for n, f in _REAL_PLEX.items():  # the World fakes the Plex reads: put the real client back
+        monkeypatch.setattr(plex_watch, n, f)
     monkeypatch.setenv("PLEX_URL", "http://plex.invalid:32400")
     monkeypatch.setenv("PLEX_TOKEN", "t")
     monkeypatch.setattr(plex_watch.urllib.request, "urlopen", lambda req, timeout=None: _io.BytesIO(body))
     data, ok = w.runner._read_plex(1_000_000.0)
     assert not ok and data["items"] is None
-    sched = [n for n in rec.notes if n[1] == "answer-not-json"]
-    assert len(sched) >= 1 and set(n[0] for n in rec.notes) == {"schema"}
+    assert {n[:2] for n in rec.notes} == {("schema", "answer-not-json")}
+    assert len(rec.notes) == 5  # one note per failed read (items, plays, progress, sessions, deck)
 
 
 def test_a_plex_401_is_one_needs_a_person_note(w, rec, monkeypatch):
