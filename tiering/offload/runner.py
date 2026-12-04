@@ -966,6 +966,14 @@ class Runner:
         return out
 
     def _open(self):
+        """A connection of the caller's own (sqlite keeps one per thread). Only the first, at
+        start-up, may create the database: once the runner runs, a missing file means the state
+        folder was moved aside (the restore README's step 2), and a new empty database there would
+        split the state in two. Then the open fails and the caller skips its work."""
+        if self._db is not None:
+            existing = getattr(self.state, "open_existing_db", None)
+            if existing is not None:
+                return existing(self.cfg.db)
         return self.state.open_db(self.cfg.db)
 
     def db(self):
@@ -3108,18 +3116,32 @@ class Runner:
 
     def _swaps(self):
         """Finish or undo a substitute swap a crash cut short, and carry Plex's watch state over
-        to a swapped file. Both are no-ops with nothing journaled."""
+        to a swapped file. Both are no-ops with nothing journaled. One connection of their own
+        per pass, closed after; a step that raised leaves no transaction open for the next."""
         if not self.cfg.apply:
             return
-        for name, fn in (("swap_recover", self.deps.swap_recover),
-                         ("settle_plex", self.deps.settle_plex),
-                         ("settle_arr", getattr(self.deps, "settle_arr", None))):
-            if fn is None:
-                continue
-            try:
-                fn(self._open())
-            except Exception as e:  # noqa: BLE001  # asked again at the next pass
-                log.error("%s raised %s", name, type(e).__name__)
+        fns = [(name, fn) for name, fn in (("swap_recover", self.deps.swap_recover),
+                                           ("settle_plex", self.deps.settle_plex),
+                                           ("settle_arr", getattr(self.deps, "settle_arr", None)))
+               if fn is not None]
+        if not fns:
+            return
+        try:
+            db = self._open()
+        except Exception as e:  # noqa: BLE001  # asked again at the next pass
+            log.error("swap checks skipped: state db not opened (%s)", type(e).__name__)
+            return
+        try:
+            for name, fn in fns:
+                try:
+                    fn(db)
+                except Exception as e:  # noqa: BLE001  # asked again at the next pass
+                    log.error("%s raised %s", name, type(e).__name__)
+                    with contextlib.suppress(Exception):
+                        db.rollback()
+        finally:
+            with contextlib.suppress(Exception):
+                db.close()
 
     def _resume_hashes(self):
         """A substitute whose hash build a restart cut short, or that a by-hand switch left to

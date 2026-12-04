@@ -345,9 +345,14 @@ def test_restore_refuses_while_the_stack_runs(stack):
     # still holds that lock, so the restore must still refuse (nothing else marks it as running)
     side = damage(stack)
     try:
+        # the runner keeps running meanwhile: its passes and worker threads must not put a new,
+        # empty database where the moved one was (TIERING_PASS_SECONDS=1: a few passes)
+        time.sleep(4)
+        assert stack.runner.poll() is None, stack.log_tail()
+        assert not os.path.exists(os.path.join(stack.state, "tiering.db")), stack.log_tail()
         rc, out = off.run("--restore", stack.state, mount=os.path.join(stack.root, "no-such-mount"))
         assert rc == 1 and "runner still holds" in out and "Nothing was restored" in out, out
-        assert not os.path.exists(os.path.join(stack.state, "tiering.db"))
+        assert not os.path.exists(os.path.join(stack.state, "tiering.db")), stack.log_tail()
     finally:
         for n in os.listdir(side):
             os.rename(os.path.join(side, n), os.path.join(stack.state, n))
