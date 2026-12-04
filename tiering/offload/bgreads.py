@@ -14,6 +14,7 @@ import json
 import logging
 import sqlite3
 import threading
+import urllib.parse
 import time
 
 log = logging.getLogger(__name__)
@@ -30,9 +31,9 @@ def max_from_env(env) -> int:
 
 def _connect(path):
     """The state DB, which must exist: a missing file (the state folder moved aside while the
-    runner runs) is an error here, never a new empty database at its path."""
-    from .state import connect_existing
-    return connect_existing(path, timeout=30)
+    runner runs) is an error here, never a new empty database at its path. Same as
+    state.connect_existing, kept here so this module needs nothing from state."""
+    return sqlite3.connect(f"file:{urllib.parse.quote(str(path))}?mode=rw", uri=True, timeout=30)
 
 
 class ReadCounter:
