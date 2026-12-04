@@ -70,8 +70,13 @@ LOCAL_OPEN = "the local file is open; deferred"  # == substitute.LOCAL_OPEN (a t
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
-ORPHAN_NOTES = ("L replaced", RESTORED_NOTE)  # failed rows whose stub the orphan cleanup may remove
-GONE_NOTE = "L gone: removed by the arr or the user"  # kept apart from ORPHAN_NOTES: its stub is not removed
+GONE_NOTE = "L gone: removed by the arr or the user"  # its stub goes after the orphan grace, once the arr is asked again
+ORPHAN_NOTES = ("L replaced", RESTORED_NOTE, GONE_NOTE)  # failed rows whose stub the orphan cleanup may remove
+GRAB_QUEUE_CACHE = 60.0  # one read of the arr queues serves the demote candidates for this long
+GRAB_QUEUE_FAIL_CACHE = 600.0  # a read that failed (a hung arr) is not repeated for this long
+ARR_IMPORT_EVERY = 600.0  # the arrs' queues are read for finished downloads awaiting import this often
+ARR_RELINK_AFTER = 1800.0  # L detached for an import that did not happen is put back after this long
+ARR_RELINK_GIVE_UP = 6 * 3600.0  # ... or this long, whatever the arr says
 GONE_DAYS = 7.0  # L missing this long, with the arr saying it has no file for the item (TIERING_L_GONE_DAYS; 0: never)
 GONE_LOOKUP_EVERY = 3600.0  # a row whose L is missing is looked up in the arrs this often
 GONE_LOOKUPS_PER_PASS = 10  # arr lookups for missing L per pass: a few calls each, never a sweep
@@ -247,6 +252,7 @@ class Config:
     only_spec: str = ""  # "@file" form of TIERING_ONLY_PATHS: re-read at the start of each pass
     max_bg_reads: int = bgreads.DEFAULT_MAX  # TIERING_MAX_BG_READS: whole-file remote reads per rolling 20 h
     orphan_grace_days: float = 7.0  # 0 turns the orphan stub cleanup off
+    nzb_dir: str = ""  # TIERING_NZB_DIR: the NZB archive; "nzb" beside the database when empty
     auto_restore: bool = False  # TIERING_AUTO_RESTORE: restore from the restore path when the exact copy is bad
     check_every_h: float = CHECK_EVERY_H
     check_max_h: float = CHECK_MAX_H
@@ -321,6 +327,8 @@ class Config:
             only_spec=(e.get("TIERING_ONLY_PATHS") or "").strip()
             if (e.get("TIERING_ONLY_PATHS") or "").strip().startswith("@") else "",
             max_bg_reads=bgreads.max_from_env(e),
+            nzb_dir=e.get("TIERING_NZB_DIR") or os.path.join(
+                os.path.dirname(os.path.abspath(db)), "nzb"),
             orphan_grace_days=max(0.0, float(
                 7.0 if e.get("TIERING_ORPHAN_GRACE_DAYS") in (None, "")
                 else e["TIERING_ORPHAN_GRACE_DAYS"])),
@@ -779,6 +787,7 @@ class Runner:
         self.reading: set = set()  # ids this runner is reading itself (qualify, offload)
         self.own_read: set = set()  # of those, the ones whose file was really read
         self.read_failed: set = set()
+        self.arr_import_next = 0.0  # earliest next read of the arrs' queues for imports
         self.history_alerted: set = set()  # night starts
         self._loaded = False
         self.slot_timeouts = 0  # seen this pass
@@ -800,6 +809,7 @@ class Runner:
         self._gone_cache = None
         self.want_locate_next: dict = {}  # id -> earliest next arr lookup a want may start
         self.want_locate_log: deque = deque()  # when the recent want lookups ran (the hourly cap)
+        self.orphan_ask_next: dict = {}  # id -> when a GONE row's stub is asked about in the arrs again
         self.gone_next: dict = {}  # id -> when its missing L is looked up in the arrs again
         self.only_follow: dict = {}  # path -> allowlist entry it descends from (state.note_only_follow)
         self.heartbeat_path = cfg.db + ".heartbeat"
@@ -1010,6 +1020,20 @@ class Runner:
             f(db, key, value)
         except Exception as e:
             log.error("kv write %s failed: %s", key, type(e).__name__)
+
+    def _kv_set_confirmed(self, db, key, value) -> bool:
+        """Write and read back: True only when the stored value is what was written. Errors are
+        never swallowed into a success (a full pool, a lock held too long): the caller decides."""
+        f, g = getattr(self.state, "kv_set", None), getattr(self.state, "kv_get", None)
+        if f is None or g is None or not self.cfg.apply:
+            return False
+        try:
+            f(db, key, value)
+            back = g(db, key, None)
+            return back == json.loads(json.dumps(value))
+        except Exception as e:  # noqa: BLE001
+            log.error("kv write %s failed: %s", key, type(e).__name__)
+            return False
 
     def _load_persisted(self, db):
         """State that must survive a restart: the slot_timeout de-dup, the events cursor
@@ -1439,6 +1463,9 @@ class Runner:
             if loc is not None and self._l_moved(db, row, loc):
                 self._gone_clear(db, id)
                 return used
+            if loc is not None and self._l_superseded(db, row, loc):
+                self._gone_clear(db, id)
+                return used
             self._gone_verdict[id] = loc  # kept for the grace check below
         self._once("l_missing", id, lib_path=row.get("lib_path"))
         loc = self._gone_verdict.get(id)
@@ -1516,6 +1543,432 @@ class Runner:
             return True
         return False
 
+    def _follow_arr_path(self, db, row, share):
+        """L was put back at the path the arr's own record names: lib_path follows."""
+        id, old = row["id"], row.get("lib_path")
+        other = self.state.by_path(db, share)
+        if other is not None and other["id"] != id:
+            self._once("arr_detached_stuck", id)
+            return
+        if self.state.update_if(db, id, "offloaded", lib_path=share):
+            self.state.log_event(db, id, "l_moved", {"from": old, "to": share})
+            try:
+                self.state.note_only_follow(db, old, share)
+            except Exception as e:  # noqa: BLE001
+                log.warning("%s: the allowlist could not follow the row (%s)", id, type(e).__name__)
+
+    def _l_superseded(self, db, row, loc) -> bool:
+        """An arr upgrade at another file name: L is missing from the row's path and the arr's
+        file for the item is a real local file elsewhere (not a link of tierfs). The row can
+        never be promoted back over it, so it is retired at once: failed / "L replaced", then its
+        stub, manifest, chunk list and NZB are removed (`_orphan_one`; whatever it keeps, the grace
+        loop retries). The new file is never touched; register adds it as a row of its own."""
+        id = row["id"]
+        if id in self.promote_running or id in self.demote_running:
+            return False
+        if row.get("lib_path") in loc["paths"]:
+            return False  # an arr still lists the row's own path (a second instance has the real file)
+        cands = self._superseded_candidates(row, loc)
+        if cands is None:
+            return False  # the instance that held L lists no file: its import may be pending
+        for share in cands:
+            if share == row.get("lib_path"):
+                continue
+            found = self._find_disk({"lib_path": share})
+            if len(found) != 1:
+                continue
+            try:
+                ls = os.lstat(found[0])
+            except OSError:
+                continue
+            if not stat_mod.S_ISREG(ls.st_mode) or ls.st_size <= 0:
+                continue  # a link, a directory or an empty file is no replacement
+            if not self.cfg.apply:
+                log.warning("dry run: would retire %s, the arr upgraded it to another file", id)
+                return True
+            n = getattr(self, "_superseded_n", 0)
+            seen = max(n + 1, getattr(self, "_missing_n", 0))
+            if seen >= GONE_MASS:  # many at once is a missing disk or a library move, not upgrades
+                self._once("l_superseded_mass", "all", rows=seen)
+                log.error("%d rows are without an L in one pass; none is retired as upgraded", seen)
+                return False
+            self._superseded_n = n + 1
+            if not self.state.update_if(db, id, "offloaded", state="failed",
+                                        restore_note="L replaced"):
+                return False
+            self.state.log_event(db, id, "l_superseded", {"size": int(ls.st_size)})
+            log.warning("%s: the arr upgraded it to another file; row retired", id)
+            cur = self.state.get(db, id)
+            try:
+                if cur is not None and self.cfg.orphan_grace_days > 0:  # 0 = no cleanup, ever
+                    self._orphan_one(db, cur)
+            except Exception as e:  # noqa: BLE001  # the grace loop tries again
+                log.error("orphan %s: cleanup failed: %s", id, type(e).__name__)
+            return True
+        return False
+
+    @staticmethod
+    def _superseded_candidates(row, loc):
+        """The file paths that may have replaced L, judged only by the arr instance(s) whose item
+        folder (the movie's, or the series') holds L's path: an HD and a 4K instance keep the same
+        title in different folders, and the other one listing no file (a 4K copy never fetched)
+        says nothing about this L. None when such an instance lists no file (its import may still
+        be pending). When no instance's folder holds L (an arr that moved the folder, or a locate
+        without per-instance items), any instance listing no file stops it, as before."""
+        lib = row.get("lib_path") or ""
+        items = loc.get("items")
+        if items:
+            owners = [it for it in items if it.get("folder") and (
+                lib == it["folder"] or lib.startswith(it["folder"].rstrip("/") + "/"))]
+            if owners:
+                if any(not it.get("path") for it in owners):
+                    return None
+                return [it["path"] for it in owners]
+        if loc.get("no_file"):
+            return None
+        return list(loc["paths"])
+
+    # ---- arr imports of an offloaded file (the arr's recycle bin)
+
+    @staticmethod
+    def _row_key(row):
+        if row.get("kind") == "movie" and row.get("imdb_id"):
+            return ("movie", str(row["imdb_id"]).lower())
+        if (row.get("kind") == "episode" and row.get("tvdb_id") and row.get("season") is not None
+                and row.get("episode") is not None):
+            return ("episode", str(row["tvdb_id"]), int(row["season"]), int(row["episode"]))
+        return None
+
+    def _tierfs_ok(self) -> bool:
+        try:
+            from . import notify as notify_mod
+            return bool(notify_mod.tierfs_healthy())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _detached_load(self, db):
+        """The record of Ls taken away for an import. None when it cannot be read: nothing is then
+        written back over it, and no row with a missing L is judged."""
+        f = getattr(self.state, "kv_get", None)
+        if f is None:
+            return {}
+        try:
+            d = f(db, "arr_detached", {})
+        except Exception as e:  # noqa: BLE001
+            log.error("kv read arr_detached failed: %s", type(e).__name__)
+            return None
+        return dict(d) if isinstance(d, dict) else {}
+
+    def _stuck_load(self, db):
+        """The queue entries given up on. None when it cannot be read (nothing is then written)."""
+        f = getattr(self.state, "kv_get", None)
+        if f is None:
+            return {}
+        try:
+            d = f(db, "arr_import_stuck", {})
+        except Exception as e:  # noqa: BLE001
+            log.error("kv read arr_import_stuck failed: %s", type(e).__name__)
+            return None
+        return dict(d) if isinstance(d, dict) else {}
+
+    def _dirs_like(self, path) -> bool:
+        """Make the missing folders above `path` (a disk path) with the mode and owner of the
+        nearest folder that exists; True when the folder of `path` exists after it. Never at or
+        above the share's top folder on its disk (the disk prefix of TIERING_PATH_MAP), which must
+        exist: a disk that is not mounted is an empty mount point, and folders made there (and L
+        in them) land on the root filesystem, hidden once the disk is mounted again."""
+        top = None
+        if self.cfg.path_map:
+            tops = [os.path.normpath(disk) for _share, disk in self.cfg.path_map
+                    if path == disk or path.startswith(disk.rstrip("/") + "/")]
+            if not tops:
+                return os.path.isdir(os.path.dirname(path))  # no disk of ours: nothing is made
+            top = max(tops, key=len)
+        d = os.path.dirname(path)
+        todo = []
+        while d and not os.path.isdir(d):
+            if top is not None and not d.startswith(top.rstrip("/") + "/"):
+                log.error("the top folder of a disk is missing (not mounted?): no folder is made")
+                return False
+            todo.append(d)
+            nd = os.path.dirname(d)
+            if nd == d:
+                return False
+            d = nd
+        try:
+            ref = os.stat(d)
+        except OSError:
+            return False
+        for m in reversed(todo):
+            try:
+                os.mkdir(m)
+                os.chmod(m, stat_mod.S_IMODE(ref.st_mode))
+                try:
+                    os.chown(m, ref.st_uid, ref.st_gid)
+                except OSError:
+                    pass  # not root: the owner stays whoever made it
+            except FileExistsError:
+                continue
+            except OSError:
+                return False
+        return os.path.isdir(os.path.dirname(path))
+
+    def _own_disk_path(self, share):
+        """The disk path for a share path whose folder exists on exactly one disk, even though
+        the file is not there; None when that is not clear."""
+        if not share:
+            return None
+        if not self.cfg.path_map:
+            d = os.path.dirname(share)
+            return share if os.path.isdir(d) else None
+        d = paths.disk_paths(os.path.dirname(share), self.cfg.path_map, exists=os.path.isdir)
+        return os.path.join(d[0], os.path.basename(share)) if len(d) == 1 else None
+
+    def _arr_imports(self, db, rows, now):
+        """A finished download waits in an arr's queue to replace an offloaded file. The arr
+        moves the old file into its recycle bin first, and for a link into the tierfs mount that
+        answers 500 (or reads the whole file back through tierfs). So L is taken away before the
+        import (it is only a link; stub, manifest and NZB stay) and put back when no import came:
+        the arr still lists the old file and nothing waits any more, after ARR_RELINK_AFTER, or
+        after ARR_RELINK_GIVE_UP whatever the arr says. Works the same with the bin off. One
+        queue read per arr per ARR_IMPORT_EVERY; never raises."""
+        if not self.cfg.apply:
+            return
+        try:
+            self._arr_imports_inner(db, rows, now)
+        except Exception as e:  # noqa: BLE001
+            log.warning("arr import check failed: %s", type(e).__name__)
+
+    def _real_file_at(self, share) -> bool:
+        """A regular, non-empty file (not a link) at this share path on exactly one disk."""
+        if not share:
+            return False
+        found = self._find_disk({"lib_path": share})
+        if len(found) != 1:
+            return False
+        try:
+            ls = os.lstat(found[0])
+        except OSError:
+            return False
+        return stat_mod.S_ISREG(ls.st_mode) and ls.st_size > 0
+
+    def _someone_watching(self, row, now) -> bool:
+        """A Plex session saw the file lately, or something has the stub or L's target open."""
+        if self._is_watched(row["id"], now):
+            return True
+        if self.deps.open_holders is None:
+            return False
+        paths = [row.get("stub_path")]
+        try:
+            paths.append(os.readlink(self._find_disk(row)[0]))
+        except (OSError, IndexError):
+            pass
+        for p in paths:
+            if not p:
+                continue
+            try:
+                if self.deps.open_holders(p):
+                    return True
+            except Exception:  # noqa: BLE001
+                return True  # not sure: not now
+        return False
+
+    def _arr_imports_inner(self, db, rows, now):
+        if now < self.arr_import_next:
+            return
+        arrs = self._arrs()
+        if arrs is not None and not hasattr(arrs, "import_waiting"):
+            arrs = None
+        # None: the queue could not be read, or no arr client can be built (a bad key or URL after
+        # a restart). Nothing is detached then, and a detached L is put back at the give-up
+        waiting = None
+        if arrs is not None:
+            try:
+                waiting = list(arrs.import_waiting())
+            except Exception as e:  # noqa: BLE001  # an arr that does not answer says nothing
+                log.warning("arr import queue unreadable (%s)", type(e).__name__)
+        self.arr_import_next = now + ARR_IMPORT_EVERY
+        det = self._detached_load(db)
+        if det is None:
+            return  # the record cannot be read: nothing is detached, nothing written over it
+        stuck = self._stuck_load(db)
+        stuck_ok = stuck is not None  # an unreadable record is never written over, nothing detached
+        stuck = stuck if stuck_ok else {}
+        by_id = {r["id"]: r for r in rows}
+        if waiting is not None and stuck_ok:
+            live = {w["dl"] for w in waiting}
+            if any(k not in live for k in stuck):  # the queue entry went: it may be tried again
+                stuck = {k: v for k, v in stuck.items() if k in live}
+                self._kv_set(db, "arr_import_stuck", stuck)
+            for row in rows:
+                id = row["id"]
+                if (row["state"] != "offloaded" or id in det or id in self.promote_running
+                        or id in self.demote_running or self._on_its_way(id)):
+                    continue
+                key = self._row_key(row)
+                if key is None:
+                    continue
+                # only the arr instance whose file IS this L has an import that would recycle it
+                mine = [w for w in waiting if w["key"] == key and w["path"]
+                        and w["path"] == row.get("lib_path") and w.get("state") != "importing"]
+                if not mine or not self._l_is_symlink_ours(row):
+                    continue
+                w = next((w for w in mine if w["dl"] not in stuck), None)
+                if w is None:  # one give-up per queue entry: it lingers, so alert, never detach again
+                    self._once("arr_import_stuck", id)
+                    continue
+                if self._someone_watching(row, now):
+                    continue  # a player has it: L stays, the next poll tries again
+                path = self._find_disk(row)[0]
+                try:
+                    target = os.readlink(path)
+                except OSError:
+                    continue
+                # the record is written (and read back) BEFORE the unlink: a crash in between
+                # leaves a record whose path still exists (dropped next pass), never a missing L
+                # nobody knows about; a write that failed means L is not touched at all
+                # the instance is kept by its stable name and the item by the title's identity
+                # too: an index or an id alone names another title after the URL list changes
+                det[id] = {"path": path, "target": target, "ts": now, "dl": w["dl"],
+                           "inst": list(w["inst"]), "ident": w.get("ident") or "",
+                           "item": w["item"], "key": list(w["key"]), "folder": w.get("folder"),
+                           "kind": row.get("kind")}
+                if not self._kv_set_confirmed(db, "arr_detached", det):
+                    det.pop(id, None)
+                    self._once("arr_detach_unrecorded", id)
+                    continue
+                if self._detach_l(row) is None:
+                    det.pop(id, None)
+                    self._kv_set(db, "arr_detached", det)
+                    continue
+                try:
+                    self.state.log_event(db, id, "arr_import_detach", {})
+                except Exception as e:  # noqa: BLE001  # L is away and recorded: it is put back later
+                    log.warning("%s: detach event not logged (%s)", id, type(e).__name__)
+                log.warning("%s: an arr import waits for it; L taken away until the import ran", id)
+        changed = False
+        for id, ent in list(det.items()):
+            row = by_id.get(id) or self.state.get(db, id)
+            drop = False
+            if row is None or row["state"] != "offloaded":
+                drop = True
+            elif os.path.lexists(ent["path"]):
+                drop = True  # the arr's file (or L itself) is there: reconcile deals with it
+            else:
+                age = now - ent["ts"]
+                if ent.get("dl"):  # any record of it in a non-final state (importing too) waits
+                    mine = [w for w in (waiting or []) if w["dl"] == ent["dl"]]
+                else:
+                    mine = [w for w in (waiting or []) if w["key"] == self._row_key(row)]
+                still = waiting is not None and bool(mine)
+                importing = any(w.get("state") == "importing" for w in mine)
+                # an entry that waits and does not import 30 min after L went is not blocked by L
+                # (the arr re-checks ImportBlocked every minute): L comes back, the entry is given up
+                due = age >= ARR_RELINK_GIVE_UP or (age >= ARR_RELINK_AFTER and waiting is not None
+                                                    and not importing)
+                if due:
+                    lib = row.get("lib_path")
+                    st, own, folder = self._detached_item(arrs, row, ent)
+                    relinked = False
+                    if st == "file" and own != lib and self._real_file_at(own):
+                        # the import ran at another name: judged by this instance's file alone
+                        drop = True
+                        try:
+                            self._l_superseded(db, row, {"paths": [own], "has_file": True,
+                                                         "queued": False})
+                        except Exception as e:  # noqa: BLE001  # reconcile judges it again
+                            log.warning("%s: retiring the upgraded row failed (%s)", id, type(e).__name__)
+                    elif not self._tierfs_ok():
+                        pass  # never a link into a mount that is down: tried again next time
+                    elif st == "gone" and not os.path.isdir(os.path.dirname(ent["path"])):
+                        drop = True  # the instance itself says the item is deleted: the delete flow
+                    elif st == "unknown" and age < ARR_RELINK_GIVE_UP:
+                        pass  # the instance did not answer: tried again next time
+                    else:
+                        # only a 404 for the item is a delete. A missing folder (the arr's empty-
+                        # folder scan, a cleanup job) is made again with its parent's mode and owner.
+                        # "mismatch" (the instance or its item is not the one recorded) is put back
+                        # at lib_path: nothing another title says is used
+                        dest, follow = ent["path"], None
+                        share = self._arr_moved_to(db, row, ent, st, own, folder)
+                        if share:
+                            dest, follow = self._own_disk_path(share), share
+                        if self._dirs_like(dest):
+                            try:
+                                os.symlink(ent["target"], dest)
+                                relinked = True
+                            except FileExistsError:
+                                relinked = True
+                            except OSError as e:
+                                log.error("%s: could not put L back: %s", id, type(e).__name__)
+                        if relinked:
+                            drop = True
+                            if follow:
+                                self._follow_arr_path(db, row, follow)
+                            else:
+                                self.state.log_event(db, id, "arr_import_relinked", {})
+                            log.warning("%s: no import came; L put back", id)
+                            if ent.get("dl") and (still or age >= ARR_RELINK_GIVE_UP) and stuck_ok:
+                                stuck[ent["dl"]] = now  # its queue entry lingers: not detached again
+                                self._kv_set(db, "arr_import_stuck", stuck)
+                                self._once("arr_import_stuck", id)
+                    if not drop and age >= ARR_RELINK_GIVE_UP:
+                        self._once("arr_detached_stuck", id)  # past the give-up and still not back
+            if drop:
+                det.pop(id, None)
+                changed = True
+        if changed:
+            self._kv_set(db, "arr_detached", det)
+
+    def _detached_item(self, arrs, row, ent):
+        """What the instance that held the import says now about its item, judged from that
+        instance alone: (state, file path, item folder), as `Arrs.item_state`. "unknown" when no
+        arr can be asked; "mismatch" when the record does not name the instance and the title."""
+        if arrs is None or not hasattr(arrs, "item_state"):
+            return "unknown", None, None
+        if ent.get("item") is None or ent.get("inst") is None:
+            return "unknown", None, None
+        if not ent.get("ident") or not ent.get("key"):
+            return "mismatch", None, None
+        kind = ent.get("kind") or row.get("kind")
+        try:
+            got = arrs.item_state(tuple(ent["inst"]), kind, ent["item"], ident=ent["ident"],
+                                  key=tuple(ent["key"]))
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: the arr did not answer for its item (%s)", row.get("id"), type(e).__name__)
+            return "unknown", None, None
+        return tuple(got) + (None,) * (3 - len(got))
+
+    def _arr_moved_to(self, db, row, ent, st, own, folder):
+        """The share path where L goes back when the arr moved the item's folder while L was away
+        (None: back at its own path). With the file record kept, the arr's own path; with it
+        dropped by a rescan ("nofile"), L's place inside the arr's new folder, once the old folder
+        is gone. Only a path whose folder is on exactly one disk, free, and no other row's."""
+        lib = row.get("lib_path") or ""
+        share = None
+        if st == "file" and own and own != lib:
+            share = own
+        elif st == "nofile" and folder and lib:
+            old = ent.get("folder") or (os.path.dirname(lib) if ent.get("kind") == "movie" else None)
+            if (old and os.path.normpath(folder) != os.path.normpath(old)
+                    and not os.path.isdir(os.path.dirname(ent["path"]))):
+                rel = os.path.relpath(lib, old)
+                if rel != "." and not rel.startswith(".."):
+                    share = os.path.join(folder, rel)
+        if not share:
+            return None
+        alt = self._own_disk_path(share)
+        if not alt or os.path.lexists(alt):
+            return None
+        by_path = getattr(self.state, "by_path", None)
+        try:
+            other = by_path(db, share) if by_path else None
+        except Exception:  # noqa: BLE001
+            return None
+        if other is not None and other.get("id") != row["id"]:
+            return None
+        return share
+
     def _gone_finish(self, db, now):
         """The rows `_l_gone` found past the grace: mark them gone, once each, and alert. Many
         at once is not a set of deletions (a disk that is not mounted looks the same): none."""
@@ -1568,14 +2021,30 @@ class Runner:
             log.warning("deferred Plex scans: %s", type(e).__name__)
 
     def _reconcile(self, db, rows, now):
+        self._arr_imports(db, rows, now)
+        detached = self._detached_load(db)  # once per pass
+        unknown = detached is None  # unreadable: no row with a missing L is judged this pass
+        detached = detached or {}
         budget = [GONE_LOOKUPS_PER_PASS]
+        # counted before the lookup budget: this many rows without an L at once is a missing disk
+        # or a library move, never a batch of upgrades (`_l_superseded` retires none then)
+        disks = {r["id"]: self._find_disk(r) for r in rows
+                 if r["state"] == "offloaded" and r["id"] not in detached}
+        self._missing_n = sum(1 for f in disks.values() if not f)
+        self._superseded_n = 0
         self._gone_due: list = []
         self._gone_overdue = 0
         for row in rows:
             if row["state"] != "offloaded" or row["id"] in self.promote_running:
                 continue
-            found = self._find_disk(row)
+            if row["id"] in detached:
+                continue  # L was taken away for an arr import (`_arr_imports` puts it back or lets go)
+            found = disks.get(row["id"])
+            if found is None:
+                found = self._find_disk(row)
             if not found:  # L is gone from every disk: alert, never fail the row for it
+                if unknown:
+                    continue
                 if self._l_gone(db, row, now, budget):
                     budget[0] -= 1
                 continue
@@ -1657,6 +2126,7 @@ class Runner:
         if grace <= 0 or not self.cfg.manifests:
             return
         n = freed = 0
+        self._orphan_budget = [GONE_LOOKUPS_PER_PASS]
         for row in rows:
             if row["state"] != "failed" or row.get("restore_note") not in ORPHAN_NOTES:
                 continue
@@ -1673,6 +2143,63 @@ class Runner:
                 freed += size
         if n and self.cfg.apply:
             self._alert("orphan_stubs_removed", "orphans", count=n, bytes_freed=freed)
+
+    def _still_gone(self, row) -> bool:
+        """The arr is asked again before a deleted title's stub goes: no file, no queue entry, no
+        path. An arr that does not answer, or none set, says "not sure" (False)."""
+        arrs = self._arrs()
+        if arrs is None or not hasattr(arrs, "locate"):
+            return False
+        try:
+            loc = arrs.locate(row)
+        except Exception:  # noqa: BLE001
+            return False
+        return loc is not None and not loc["paths"] and not loc["has_file"] and not loc["queued"]
+
+    def _orphan_gone_confirmed(self, id, row) -> bool:
+        """`_still_gone`, paced like the hourly lookups: a "no" is not asked again for
+        GONE_LOOKUP_EVERY, and one pass asks for at most GONE_LOOKUPS_PER_PASS rows."""
+        now = self.clock()
+        if now < self.orphan_ask_next.get(id, 0.0):
+            return False
+        left = getattr(self, "_orphan_budget", None)
+        if left is not None:
+            if left[0] <= 0:
+                return False
+            left[0] -= 1
+        if self._still_gone(row):
+            return True
+        self.orphan_ask_next[id] = now + GONE_LOOKUP_EVERY
+        return False
+
+    def _orphan_nzbs(self, db, row):
+        """Remove the row's archived NZBs (nzb_path, nzb_path2, twin_nzb_path): only regular files
+        directly in the NZB archive, and never one another row still names."""
+        nzb_dir = self.cfg.nzb_dir or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "nzb")
+        nzb_dir = os.path.normpath(nzb_dir)
+        cols = ("nzb_path", "nzb_path2", "twin_nzb_path")
+        mine = [row.get(c) for c in cols if row.get(c)]
+        if not mine:
+            return
+        others = set()
+        for r in self.state.list_files(db):
+            if r.get("id") != row.get("id"):
+                others.update(os.path.normpath(r[c]) for c in cols if r.get(c))
+        from . import newznab
+        for p in mine:
+            p = os.path.normpath(p)
+            if os.path.dirname(p) != nzb_dir or p in others:
+                continue
+            with newznab.ARCHIVE_LOCK:  # archive_nzb hands out existing (content-addressed) paths
+                if newznab.archived_recently(p):
+                    continue  # a qualify just got this path: its row is about to name it
+                try:
+                    if stat_mod.S_ISREG(os.lstat(p).st_mode):
+                        os.unlink(p)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    log.error("orphan %s: cannot remove an NZB: %s", row.get("id"), type(e).__name__)
 
     def _orphan_one(self, db, row):
         """Clean one row; returns the stub's size in bytes if it was (or, in a dry run,
@@ -1698,6 +2225,11 @@ class Runner:
         if self.deps.original_held is not None and self.deps.original_held(db, id):
             self._orphan_note(id, "keep", "kept: the substitute that replaced it is not proven yet")
             return None
+        if row.get("restore_note") == GONE_NOTE and not self._real_file_at(row.get("lib_path") or ""):
+            # (a real file at L that is not ours is the title downloaded again: "L replaced")
+            if not self._orphan_gone_confirmed(id, row):
+                self._orphan_note(id, "keep", "kept: the arr did not confirm the item has no file")
+                return None
         if self.deps.open_holders is None:
             self._orphan_note(id, "keep", "kept: no open-file check available")
             return None
@@ -1735,8 +2267,11 @@ class Runner:
             except OSError as e:
                 log.error("orphan %s: cannot remove %s: %s", id, os.path.basename(m),
                           type(e).__name__)
+        self._orphan_nzbs(db, row)
         # the path belongs to the file at L now (restored, or an arr's upgrade): register may take it
-        self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None)
+        cols = set(getattr(self.state, "COLUMNS", None) or FALLBACK_COLUMNS)
+        drop = {k: None for k in ("nzb_path", "nzb_path2", "twin_nzb_path") if k in cols}
+        self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None, **drop)
         self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": ls.st_size})
         log.warning("orphan %s: stub and manifest removed (%d bytes)", id, ls.st_size)
         return ls.st_size
@@ -3100,6 +3635,41 @@ class Runner:
         log.info("demote %s: %s could not answer (%s); trying again in %d min (try %d of %d tonight)",
                  id, who, why, UNSURE_RETRY // 60, tries + 1, UNSURE_TRIES)
 
+    def _grab_pending(self, row, fresh=False) -> bool:
+        """The arr has a grab or an import queued for the item (an upgrade on its way: the file
+        about to replace L would be offloaded for nothing, and the import would meet a stub).
+        An arr that does not answer counts as pending: not tonight. No arr set: not pending.
+        One read of the arrs' queues serves every candidate for GRAB_QUEUE_CACHE seconds (a hung
+        arr costs one timeout, not one per candidate); `fresh` reads again."""
+        arrs = self._arrs()
+        if arrs is None:
+            return False
+        if hasattr(arrs, "queued_keys"):
+            key = self._row_key(row)
+            if key is None:
+                return False
+            now = self.clock()
+            c = getattr(self, "_queued_cache", None)
+            if fresh or c is None or now - c[0] >= (
+                    GRAB_QUEUE_FAIL_CACHE if c[1] is None else GRAB_QUEUE_CACHE):
+                try:
+                    ks = set(arrs.queued_keys())
+                except Exception as e:  # noqa: BLE001
+                    log.warning("the arr queue could not be read (%s): no demote until it can",
+                                type(e).__name__)
+                    ks = None
+                # stamped after the read: a hung arr's timeout is not part of the cache's age
+                c = self._queued_cache = (self.clock(), ks)
+            return True if c[1] is None else key in c[1]
+        if not hasattr(arrs, "locate"):
+            return False
+        try:
+            loc = arrs.locate(row)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: the arr did not answer for its queue (%s)", row.get("id"), type(e).__name__)
+            return True
+        return bool(loc and loc.get("queued"))
+
     def _demote_inner(self, db, id, now):
         cfg, st = self.cfg, self.state
         n = self._tonight(now)
@@ -3149,6 +3719,9 @@ class Runner:
             g = self.deps.gate(disk)
             if g != "free":
                 log.info("demote %s skipped: glacier gate says %s", id, g)
+                return
+            if self._grab_pending(row):
+                log.info("demote %s skipped: the arr has a grab or an import queued for it", id)
                 return
             miss = self.nzb_miss.get(str(id))
             if miss is not None and now < miss + NZB_MISS_DAYS * DAY:
@@ -3245,6 +3818,9 @@ class Runner:
             g = self.deps.gate(disk)
             if g != "free":
                 log.info("demote %s dropped after qualify: glacier gate says %s", id, g)
+                return
+            if self._grab_pending(row, fresh=True):  # qualify took minutes: a grab may have been queued since
+                log.info("demote %s dropped after qualify: the arr queued a grab for it", id)
                 return
         log.info("demote start %s", id)
         with self.mu:

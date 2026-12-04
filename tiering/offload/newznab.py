@@ -1457,7 +1457,29 @@ def safe_name(name: str) -> str:
     return n[:150]
 
 
+ARCHIVE_LOCK = threading.RLock()  # archive_nzb and the orphan cleanup's NZB removal
+_ARCHIVE_USED: dict = {}  # path -> monotonic time archive_nzb last handed it out
+ARCHIVE_RECENT = 3600.0  # a path handed out this recently is named by a row about to be written
+
+
+def archived_recently(path: str, now=None) -> bool:
+    """True when archive_nzb returned `path` within ARCHIVE_RECENT: a row may be about to name
+    it, so it is not removed as an orphan's. Call with ARCHIVE_LOCK held."""
+    t = _ARCHIVE_USED.get(os.path.normpath(path))
+    return t is not None and (time.monotonic() if now is None else now) - t < ARCHIVE_RECENT
+
+
 def archive_nzb(nzb_bytes: bytes, archive_dir: str, release_name: str) -> str:
+    with ARCHIVE_LOCK:
+        path = _archive_nzb(nzb_bytes, archive_dir, release_name)
+        t = time.monotonic()
+        for k in [k for k, v in _ARCHIVE_USED.items() if t - v >= ARCHIVE_RECENT]:
+            del _ARCHIVE_USED[k]
+        _ARCHIVE_USED[os.path.normpath(path)] = t
+        return path
+
+
+def _archive_nzb(nzb_bytes: bytes, archive_dir: str, release_name: str) -> str:
     """Store the NZB gzipped as ``<name>.<sha256>.nzb.gz``. Returns the path.
 
     The sha256 is of the raw NZB bytes. The temp file has a unique name, the
