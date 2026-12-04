@@ -8,6 +8,7 @@
 # update.sh then starts it with the rest. After the first start, run once:
 #   python3 scripts/setup-usenet-arrs.py            # dry run: shows what it would change
 #   python3 scripts/setup-usenet-arrs.py --apply
+# (with a container name in SABNZBD_URL add --sab-url http://<SABnzbd IP>:8080; a SABNZBD_URL that moved: .env.example)
 #
 # Every site value comes from .env (see .env.example); nothing here is a secret.
 #

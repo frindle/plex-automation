@@ -704,6 +704,7 @@ def test_a_missing_hold_category_is_logged_as_a_warning_once_an_hour(monkeypatch
     for t in (NOW, NOW + 600, NOW + 3601):
         aw.watch_tick(io=object(), now=t, discover_now=False)
     assert len(warned) == 2 and 'hold_failed' in warned[0] and 'hold category missing' in warned[0]
+    assert 'watch hold needs a look' in warned[0], 'hold_failed counts torrent label failures too'
 
 
 def test_the_hold_failure_reason_is_kept_for_the_warning(film):
@@ -713,4 +714,4 @@ def test_the_hold_failure_reason_is_kept_for_the_warning(film):
         raise sab_hold.SabError('hold category missing in SABnzbd: add it')
     io.set_label = refuse
     c = wh.tick(io, doc, wh.Cfg('on'), NOW, set())
-    assert c['hold_failed'] == 1 and 'hold category missing' in c.why
+    assert c['hold_failed'] == 1 and 'hold category missing' in c.why and c.why.startswith('usenet')

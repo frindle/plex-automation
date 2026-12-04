@@ -47,3 +47,12 @@ def test_enable_lines_name_the_right_files():
     assert 'docker-compose.yml:docker-compose.tiering.yml:docker-compose.usenet-webhook.yml' in wh
     assert 'watch-hold' in wh and 'USENET_ACCOUNT_CONNECTIONS' in wh and 'ALTMOUNT_CONNECTIONS' in wh
     assert 'watch-hold' in env_example
+
+
+def test_env_example_tells_a_moved_sabnzbd_url_to_use_moved_from_with_a_dry_run_first():
+    """A plain --apply after an IP-to-name change adds a second client next to the old one (grabs get split)."""
+    t = read('.env.example')
+    assert 'rerun scripts/setup-usenet-arrs.py --apply: it updates' not in t
+    assert 'python3 scripts/setup-usenet-arrs.py --moved-from OLD_HOST:PORT --sab-url' in t
+    dry = t.index('--moved-from OLD_HOST:PORT --sab-url')
+    assert 'dry run' in t[dry - 300:dry] and '--apply' in t[dry:dry + 300]

@@ -27,7 +27,7 @@ def schema_sab(cat_field):
         else ('recentTvPriority', 'olderTvPriority')
     return {'implementation': 'Sabnzbd', 'protocol': 'usenet', 'fields': [
         {'name': n, 'value': None} for n in ('host', 'port', 'useSsl', 'urlBase', 'apiKey', cat_field)] + [
-        {'name': n, 'value': -100, 'selectOptions': PRIO_OPTIONS} for n in prio]}
+        {'name': n, 'value': -100, 'selectOptions': copy.deepcopy(PRIO_OPTIONS)} for n in prio]}   # a test edits them
 
 
 SCHEMA_NEWZNAB = {'implementation': 'Newznab', 'protocol': 'usenet',
@@ -61,7 +61,7 @@ class FakeApi:
         return body
 
 
-def run(env, apis, apply=False, capsys=None, moved_from=None, cats=('*', 'radarr', 'sonarr', 'watch-hold')):
+def run(env, apis, apply=False, capsys=None, moved_from=None, cats=('*', 'radarr', 'sonarr', 'watch-hold'), extra=()):
     made = []
 
     def make_api(url, key, prefix='/api/v3'):
@@ -71,8 +71,10 @@ def run(env, apis, apply=False, capsys=None, moved_from=None, cats=('*', 'radarr
                 return a
         raise AssertionError(url)
 
-    argv = (['--apply'] if apply else []) + (['--moved-from', moved_from] if moved_from else [])
-    rc = su.main(argv, env=env, make_api=make_api, sab_cats=lambda e: None if cats is None else list(cats))
+    argv = (['--apply'] if apply else []) + (['--moved-from', moved_from] if moved_from else []) + list(extra)
+    # cats='ask': the script's own get_cats call (a real HTTP request); otherwise SABnzbd's answer, None = no answer
+    kw = {} if cats == 'ask' else {'sab_cats': lambda e: None if cats is None else list(cats)}
+    rc = su.main(argv, env=env, make_api=make_api, **kw)
     return rc
 
 
@@ -374,3 +376,159 @@ def test_hold_on_with_sabnzbd_unreachable_sets_no_paused_priority(apis):
     run({**ENV, 'WATCH_HOLD': 'on'}, apis, apply=True, cats=None)
     post = next(b for m, p, b in apis['Radarr'].writes if (m, p) == ('POST', '/downloadclient'))
     assert all(f['value'] == -100 for f in post['fields'] if f['name'].endswith('Priority'))
+
+
+# -- round 3: an unaskable SABnzbd keeps the hold; --moved-from HOST[:PORT] is exact ---------------------------
+
+def _paused(c, app='Radarr'):
+    su.set_fields(c, {n: -2 for n in PRIOS[app]})
+    return c
+
+
+def _at(i, host, port, name):
+    c = {**_own_client(host, name=name), 'id': i}
+    su.set_fields(c, {'port': port})
+    return c
+
+
+def _shared():
+    """AltMount and SABnzbd both in bridge mode on the host's IP (the Community Apps default)."""
+    return [_at(7, '192.0.2.10', 8081, 'AltMount'), _at(9, '192.0.2.10', 8080, 'SABnzbd')]
+
+
+def _client_writes(api):
+    return [(m, p) for m, p, _ in api.writes if p.startswith('/downloadclient')]
+
+
+def test_sabnzbd_that_cannot_be_asked_keeps_an_existing_paused_client_and_fails(apis, capsys):
+    """The script runs on the host, where a container-name SABNZBD_URL does not resolve. 'Could not ask' is not
+    'no watch-hold category': the Paused priority stays, or upgrades would finish before the hold sees them."""
+    apis['Radarr'].d['/downloadclient'] = [_paused(_own_client('sab.invalid'))]
+    assert run(HOLD_ENV, apis, apply=True, capsys=capsys, cats=None) == 1
+    assert _client_writes(apis['Radarr']) == []
+    f = su.fields_map(apis['Radarr'].d['/downloadclient'][0])
+    assert [f[n] for n in PRIOS['Radarr']] == [-2, -2]
+    assert '--sab-url' in capsys.readouterr().out
+
+
+def test_sabnzbd_answering_without_the_hold_category_puts_an_existing_pause_back(apis):
+    apis['Radarr'].d['/downloadclient'] = [_paused(_own_client('sab.invalid'))]
+    run(HOLD_ENV, apis, apply=True, cats=('*', 'radarr', 'sonarr'))
+    put = [b for m, p, b in apis['Radarr'].writes if (m, p) == ('PUT', '/downloadclient/3')]
+    assert put and [su.fields_map(put[0])[n] for n in PRIOS['Radarr']] == [-100, -100]
+
+
+@pytest.fixture
+def sab_server():
+    """A real HTTP SABnzbd stand-in on 127.0.0.1 answering get_cats for the right key only."""
+    import http.server
+    import threading
+    import urllib.parse
+    seen = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+            seen.append(q.get('mode'))
+            ok = q.get('apikey') == SAB_KEY and q.get('mode') == 'get_cats'
+            body = json.dumps({'categories': ['*', 'radarr', 'sonarr', 'watch-hold']} if ok
+                              else {'status': False, 'error': 'API Key Incorrect'}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f'http://127.0.0.1:{srv.server_address[1]}', seen
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_sab_url_is_where_the_host_asks_sabnzbd_for_its_categories(apis, sab_server):
+    url, seen = sab_server
+    env = {**HOLD_ENV, 'SABNZBD_URL': 'http://sabnzbd.invalid:8080'}   # a container name: no answer on the host
+    apis['Radarr'].d['/downloadclient'] = [_paused(_own_client('sabnzbd.invalid'))]
+    assert run(env, apis, apply=True, cats='ask') == 1
+    assert _client_writes(apis['Radarr']) == []
+    assert run(env, apis, apply=True, cats='ask', extra=['--sab-url', url]) == 0
+    assert seen == ['get_cats']
+    assert _client_writes(apis['Radarr']) == [], 'already Paused, and the hold is confirmed'
+    f = su.fields_map(apis['Radarr'].d['/downloadclient'][0])
+    assert f['host'] == 'sabnzbd.invalid' and [f[n] for n in PRIOS['Radarr']] == [-2, -2]
+    assert all([su.fields_map(c)[n] for n in PRIOS['Sonarr']] == [-2, -2] for c in apis['Sonarr'].d['/downloadclient'])
+
+
+def test_moved_from_with_a_port_takes_only_that_client_on_a_shared_host(apis):
+    apis['Radarr'].d['/downloadclient'] = _shared()
+    run(ENV, apis, apply=True, moved_from='192.0.2.10:8080')
+    assert _client_writes(apis['Radarr']) == [('PUT', '/downloadclient/9')]
+    hosts = {c['id']: (su.fields_map(c)['host'], su.fields_map(c)['port']) for c in apis['Radarr'].d['/downloadclient']}
+    assert hosts == {7: ('192.0.2.10', 8081), 9: ('sab.invalid', 8080)}
+
+
+def test_moved_from_takes_the_old_url_as_well(apis):
+    apis['Radarr'].d['/downloadclient'] = _shared()
+    run(ENV, apis, apply=True, moved_from='http://192.0.2.10:8080/')
+    assert _client_writes(apis['Radarr']) == [('PUT', '/downloadclient/9')]
+
+
+def test_moved_from_matching_two_clients_is_refused_and_moves_nothing(apis, capsys):
+    """Host only, with AltMount and SABnzbd on that host: the first match was AltMount, which got SABnzbd's key."""
+    apis['Radarr'].d['/downloadclient'] = _shared()
+    apis['Radarr'].d['/remotepathmapping'] = [_map(5, '192.0.2.10')]
+    assert run({**ENV, **PATHS}, apis, apply=True, capsys=capsys, moved_from='192.0.2.10') == 1
+    assert not [w for w in apis['Radarr'].writes if w[1].startswith(('/downloadclient', '/remotepathmapping'))]
+    assert '--moved-from 192.0.2.10:PORT' in capsys.readouterr().out
+
+
+def test_moved_from_that_matches_nothing_adds_nothing_and_says_so(apis, capsys):
+    """A typo must not add a second client next to the old one (grabs would be split between them)."""
+    apis['Radarr'].d['/downloadclient'] = [_own_client('192.0.2.10')]
+    assert run(ENV, apis, apply=True, capsys=capsys, moved_from='192.0.2.11') == 1
+    assert _client_writes(apis['Radarr']) == []
+    assert 'no SABnzbd-type client is on 192.0.2.11' in capsys.readouterr().out
+
+
+def test_moved_from_after_a_plain_apply_disables_the_client_left_on_the_old_host(apis, capsys):
+    """SABNZBD_URL went IP to name and --apply ran without --moved-from: a second client was added next to the
+    old Paused one. The hint printed then must work: the old client is disabled (never deleted)."""
+    apis['Radarr'].d['/downloadclient'] = [_paused(_own_client('192.0.2.10'))]
+    run(HOLD_ENV, apis, apply=True, capsys=capsys)
+    assert [c['name'] for c in apis['Radarr'].d['/downloadclient']] == ['SABnzbd', 'SABnzbd (usenet)']
+    assert '--moved-from 192.0.2.10:8080' in capsys.readouterr().out
+    for a in apis.values():
+        a.writes.clear()
+    assert run(HOLD_ENV, apis, apply=True, moved_from='192.0.2.10:8080') == 0
+    w = [(m, p, b['enable'], su.fields_map(b)['host']) for m, p, b in apis['Radarr'].writes if p.startswith('/downloadclient')]
+    assert w == [('PUT', '/downloadclient/3', False, '192.0.2.10')]
+    assert len(apis['Radarr'].d['/downloadclient']) == 2
+    for a in apis.values():
+        a.writes.clear()
+    assert run(HOLD_ENV, apis, apply=True, moved_from='192.0.2.10:8080') == 0
+    assert all(not _client_writes(a) for a in apis.values()), 'a second run changes nothing'
+
+
+def test_the_old_hosts_path_mapping_is_kept_while_another_client_still_uses_that_host(apis):
+    """Deluge on the same host IP may need the mapping: one is added for the new host instead of moving it."""
+    deluge = {'id': 2, 'name': 'Deluge', 'implementation': 'Deluge', 'protocol': 'torrent', 'enable': True,
+              'fields': [{'name': 'host', 'value': '192.0.2.10'}, {'name': 'port', 'value': 8112}]}
+    apis['Radarr'].d['/downloadclient'] = [deluge, _at(9, '192.0.2.10', 8080, 'SABnzbd')]
+    apis['Radarr'].d['/remotepathmapping'] = [_map(5, '192.0.2.10')]
+    run({**ENV, **PATHS}, apis, apply=True, moved_from='192.0.2.10')
+    assert _client_writes(apis['Radarr']) == [('PUT', '/downloadclient/9')]
+    w = [(m, p) for m, p, _ in apis['Radarr'].writes if p.startswith('/remotepathmapping')]
+    assert w == [('POST', '/remotepathmapping')]
+
+
+def test_moved_from_forms():
+    assert su.parse_moved('192.0.2.10') == ('192.0.2.10', None)
+    assert su.parse_moved('SABnzbd.invalid:8080') == ('sabnzbd.invalid', 8080)
+    assert su.parse_moved('http://192.0.2.10:8080/sab') == ('192.0.2.10', 8080)
+    assert su.parse_moved('[2001:db8::1]:8080') == ('2001:db8::1', 8080)
+    with pytest.raises(SystemExit):
+        su.main(['--moved-from', '192.0.2.10:port'], env=ENV, make_api=lambda *a, **k: None)

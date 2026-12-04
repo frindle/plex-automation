@@ -14,7 +14,8 @@
 #   - Connections: set SABnzbd's server connections to USENET_ACCOUNT_CONNECTIONS minus ALTMOUNT_CONNECTIONS,
 #     or SABnzbd can take the connections AltMount streams with.
 # SABNZBD_URL: the container name works when SABnzbd and arr-webhook share a Docker network and that name is in
-# SABnzbd's host_whitelist (an IP is always accepted).
+# SABnzbd's host_whitelist (an IP is always accepted). scripts/setup-usenet-arrs.py runs on the host, where the name
+# does not resolve: pass it --sab-url http://<SABnzbd IP>:8080 (see .env.example, also for a SABNZBD_URL that moved).
 
 services:
   # The watch hold (watch_hold.py) also holds SABnzbd-sourced upgrades: every grab arrives paused, an upgrade
