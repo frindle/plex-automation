@@ -3661,7 +3661,7 @@ def weekly_quota_state(state, now=None):
     Reads the top-level 'quota' entry ({'count': int, 'week_start': ISO-8601})
     from the upgrade state dict. When the key is absent, or week_start is
     unparseable, or at least 7 days have elapsed since it, the window has
-    expired and a FRESH {'count': 0, 'week_start': <now>} entry is returned as
+    expired (also when 'count' is not an int) and a FRESH {'count': 0, 'week_start': <now>} entry is returned as
     a new dict -- the passed-in state is never mutated. Otherwise the existing
     entry is returned unchanged. `now` defaults to a naive-UTC clock (same
     convention as upgrade_batch_due). Callers check remaining capacity via
@@ -3672,6 +3672,9 @@ def weekly_quota_state(state, now=None):
     entry = (state or {}).get('quota')
     if not isinstance(entry, dict):
         return fresh
+    count = entry.get('count')
+    if not isinstance(count, int) or isinstance(count, bool):
+        return fresh  # a count that is not a number (outside edit): window expired, so the poll is never wedged
     try:
         week_start = datetime.fromisoformat(entry.get('week_start'))
     except (TypeError, ValueError):
@@ -6936,7 +6939,7 @@ USENET_COUNTED_KEEP_DAYS = 8
 USENET_DECIDING_STALE_S = 600
 USENET_PENDING_WARN_S = 86400
 USENET_PENDING_ARR_TRIES = 3    # hourly *arr attempts for a pending drop before SABnzbd deletes the job directly
-USENET_RETRY_ARR_MAX = 10       # *arr attempts per hourly retry pass (oldest pending first); the rest wait a pass
+USENET_RETRY_ARR_MAX = 10       # *arr attempts per hourly pass (interrupted re-decides, then oldest pending); rest wait
 USENET_STATE_BACKOFF_S = 60     # the watch hold skips the state file this long after an unreadable read
 _usenet_state_lock = _upgrade_state_lock
 _usenet_memo_lock = threading.Lock()
@@ -6944,6 +6947,7 @@ _usenet_deciding = {}       # nzo id -> [handlers deciding it now, monotonic sta
 _usenet_pending_mem = {}    # nzo id -> pending-drop entry the state file could not take (save failed)
 _usenet_warned = {}         # warning key -> monotonic time it was last logged
 _usenet_state_bad_until = [0.0]   # monotonic time until which the watch hold does not read the state file (M)
+_usenet_last_held = [frozenset()]  # pending-drop | deciding-marker ids of the watch hold's last good state read
 
 
 def _usenet_throttle_on():
@@ -7363,7 +7367,7 @@ def _usenet_drop_pending(sab, source, download_id, slot=None, tries=None, final=
     return 'pending'
 
 
-def usenet_upgrade_gate(source, download_id):
+def usenet_upgrade_gate(source, download_id, tries=None):
     """The grab-time gate for one Usenet upgrade. Returns 'off' (throttle not applicable), 'dup' (already counted
     or a drop is pending), 'gone' (SABnzbd answered and the job is not in its queue: nothing to throttle),
     'kept' (room: counted once, tracked, Low priority unless it is Paused), 'dropped' (no room: removed, not
@@ -7373,7 +7377,8 @@ def usenet_upgrade_gate(source, download_id):
     The decision (SABnzbd queue read, dup check, lane read from Deluge and SABnzbd, quota check, then track, or
     save the pending drop) runs under _upgrade_gate_lock, so concurrent grabs and the Deluge cap see each other's
     slots. The slow parts (the drop and its retries, SABnzbd writes) run after it. A state file that can't be
-    saved is no room (the drop is then tracked in memory only), so a broken disk can't keep every upgrade."""
+    saved is no room (the drop is then tracked in memory only), so a broken disk can't keep every upgrade.
+    `tries`: queue reads for the drop's *arr record (default: the grab-time wait; the hourly re-decide reads once)."""
     sab = _usenet_throttle_sab()
     if sab is None:
         return 'off'
@@ -7418,7 +7423,7 @@ def usenet_upgrade_gate(source, download_id):
         if decided == 'unsaved' and _usenet_once_per('unsaved'):
             log.warning(f'{source}: upgrade state could not be saved; Usenet upgrade {download_id} is dropped, '
                         f'not kept (fail closed)')
-        return _usenet_drop_pending(sab, source, download_id, slot if status == 'ok' else None)
+        return _usenet_drop_pending(sab, source, download_id, slot if status == 'ok' else None, tries=tries)
     except Exception as e:  # noqa: BLE001
         log.error(f'{source}: Usenet upgrade gate failed for {download_id}: {type(e).__name__}')
         if decided is None:
@@ -7447,7 +7452,8 @@ def usenet_retry_pending_drops():
     read each); after USENET_PENDING_ARR_TRIES failed attempts a job still Paused in SABnzbd is deleted there
     directly (_usenet_drop_pending final). A job gone from SABnzbd's readable queue is cleared. An unreadable state
     file still retries the in-memory mirror (nothing is written then). A gate decision a restart interrupted
-    (usenet_deciding in the state, no handler deciding it now) is run again. With the kill switch on
+    (usenet_deciding in the state, no handler deciding it now) is run again first, with one queue read, and counts
+    as one *arr attempt against the same per-pass cap. With the kill switch on
     (USENET_UPGRADE_THROTTLE=0) the pending drops are released instead: a job the gate paused is resumed only when
     SABnzbd shows it Paused and not in the watch-hold category; the watch hold takes the rest; an unreadable
     SABnzbd queue releases nothing this pass. Logs how many have been pending for over a day. Never raises."""
@@ -7463,18 +7469,30 @@ def usenet_retry_pending_drops():
     with _usenet_memo_lock:
         for h, ent in _usenet_pending_mem.items():
             pending.setdefault(h, ent)
-    for h, ent in interrupted.items():
+    # Re-decides first, oldest first: one queue read each (the record is listed by now or it is not), each counted
+    # as one *arr attempt against USENET_RETRY_ARR_MAX; the rest wait for the next pass, their markers keeping the
+    # watch hold off them meanwhile (R6X-3).
+    arr_calls, waiting = 0, 0
+    for h, ent in sorted(interrupted.items(), key=lambda kv: str((kv[1] or {}).get('since') or '')):
         if usenet_deciding(h):
             continue
+        if arr_calls >= USENET_RETRY_ARR_MAX:
+            waiting += 1
+            continue
+        arr_calls += 1
         _usenet_deciding_enter(h)
         try:
-            res = usenet_upgrade_gate((ent or {}).get('source') or 'Radarr', h)
+            res = usenet_upgrade_gate((ent or {}).get('source') or 'Radarr', h, tries=1)
             log.info(f'Usenet upgrade {h}: gate decision interrupted by a restart, decided again: {res}')
         except Exception as e:  # noqa: BLE001
             log.warning(f'Usenet upgrade {h}: re-deciding an interrupted gate failed: {type(e).__name__}')
         finally:
             _usenet_deciding_mark(h, None, False)
             _usenet_deciding_exit(h)
+    if waiting:
+        log.info(f'{waiting} interrupted Usenet upgrade decision(s) wait for the next pass ({USENET_RETRY_ARR_MAX} '
+                 f'*arr attempts per pass)')
+        waiting = 0
     if not pending:
         return
     if not _usenet_throttle_on():
@@ -7507,7 +7525,7 @@ def usenet_retry_pending_drops():
             pass
         log.info(f'Usenet upgrade throttle off: released {len(pending)} pending drop(s)')
         return
-    old, arr_calls, waiting = 0, 0, 0
+    old = 0
     now = _usenet_now()
     for h, ent in sorted(pending.items(), key=lambda kv: str((kv[1] or {}).get('since') or '')):
         if usenet_deciding(h):
@@ -7546,7 +7564,11 @@ def handle_usenet_grab(data, source, download_id):
     and the rest have files (then it is an upgrade: it brings nothing genuinely missing). An upgrade the Deluge
     rules would also throttle (known size under 10GB is not) goes through the gate. Only the gate section is marked
     as in progress (usenet_deciding, in memory and in the state), with the throttle on, so the watch hold leaves
-    the job alone while the gate decides it; a missing or new release never waits on it."""
+    the job alone while the gate decides it; a missing or new release never waits on it. The marker is written
+    after the upgrade check, the offload check and the size rule (R6X-4: kept there, since marking earlier would
+    mark new and missing releases too). A restart before it is written leaves that grab ungated (one uncounted
+    upgrade per grab in flight); the window spans those checks: seconds for a single item, up to minutes for a
+    large pack (one episode lookup each) or an offloaded-missing pack (up to OFFLOAD_PARSE_MAX parse calls)."""
     upgrade = is_upgrade_sonarr(data) if source == 'Sonarr' else is_upgrade_radarr(data)
     if not upgrade:
         offload = drop_offloaded_regrab(data, source, download_id)
@@ -14200,10 +14222,10 @@ class WatchIO(GlacierIO):
         """The Usenet upgrade throttle owns this job right now, so classify_usenet leaves it alone (no move, no
         resume): a grab handler is deciding it, or (throttle on) its drop is pending or a gate decision a restart
         interrupted is waiting to be run again (usenet_deciding in the state; usenet_retry_pending_drops). The
-        in-memory mirror is checked first; the state file only for a job not in it. An unreadable state file does
-        not hold a job (a
-        new release must never wait on the upgrade state); after one, the file is not read again for
-        USENET_STATE_BACKOFF_S (one warning a minute at most), so a torn file cannot slow every row of a tick."""
+        in-memory mirror is checked first; the state file only for a job not in it. An unreadable state file holds
+        only the jobs its last good read held (a new release must never wait on the upgrade state); after one, the
+        file is not read again for USENET_STATE_BACKOFF_S (one warning a minute at most), so a torn file cannot slow
+        every row of a tick, and the last good read answers meanwhile (R6X-1)."""
         h = str(h).lower()
         if usenet_deciding(h):
             return True
@@ -14213,15 +14235,20 @@ class WatchIO(GlacierIO):
             if h in _usenet_pending_mem:
                 return True
         if time.monotonic() < _usenet_state_bad_until[0]:
-            return False
+            with _usenet_memo_lock:
+                return h in _usenet_last_held[0]
         try:
             st = _load_upgrade_state()
-            return h in (st.get('usenet_pending_drop') or {}) or h in (st.get('usenet_deciding') or {})
+            held = frozenset(st.get('usenet_pending_drop') or {}) | frozenset(st.get('usenet_deciding') or {})
+            with _usenet_memo_lock:
+                _usenet_last_held[0] = held
+            return h in held
         except Exception as e:  # noqa: BLE001
             _usenet_state_bad_until[0] = time.monotonic() + USENET_STATE_BACKOFF_S
             if _usenet_once_per('watch-state', 60):
                 log.warning(f'[watch] upgrade state unreadable: {type(e).__name__}')
-            return False
+            with _usenet_memo_lock:
+                return h in _usenet_last_held[0]
 
     def set_label(self, h, label):
         if sab_hold.is_usenet_id(h):
