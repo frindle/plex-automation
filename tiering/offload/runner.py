@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, bgreads, hotset, paths, plex_watch
+from . import alerting, bgreads, escalate, hotset, paths, plex_watch
 
 log = logging.getLogger("tiering.runner")
 
@@ -234,6 +234,7 @@ class Config:
     db: str
     tierfs_mount: str = ""
     manifests: str = ""
+    bg_budget_file: str = ""  # tierfs writes the background byte budget here (day, spent_bytes, limit_bytes)
     events: str = ""
     stub_roots: str = ""
     apply: bool = False
@@ -309,6 +310,8 @@ class Config:
             db=db,
             tierfs_mount=os.path.normpath(e["TIERFS_MOUNT"]) if e.get("TIERFS_MOUNT") else "",
             manifests=e.get("TIERFS_MANIFESTS", ""),
+            bg_budget_file=e.get("TIERFS_BG_BUDGET_FILE") or (
+                os.path.join(e["TIERFS_MANIFESTS"], "bg_budget.json") if e.get("TIERFS_MANIFESTS") else ""),
             events=e.get("TIERFS_EVENTS", ""),
             stub_roots=stub_roots,
             apply=apply,
@@ -807,6 +810,8 @@ class Runner:
         self.last_ok = None
         self.passes = 0
         self.errors = 0
+        self.mount_dead = False  # the tierfs mount answered an I/O error; one alert per outage
+        self.bg_alert_day = None  # the day the background budget alert was last raised
         self.counts: dict = {}
         self.only_blocked = False
         self._gone_verdict: dict = {}  # id -> the arrs' last answer for a row whose L is missing
@@ -998,6 +1003,7 @@ class Runner:
         ch = self.cfg.alert_channel
         if ch is not None:
             ch.deliver(kind, id, detail)
+        escalate.note_alert(kind, detail)  # off unless ESCALATION_* is set; never raises
 
     def _note_failure(self, now, why: str = ""):
         """Any demote or promote failure stops the night's demotes. why: what failed, kept
@@ -1235,6 +1241,52 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             log.error("re-download retry failed: %s", type(e).__name__)
 
+    # ---- tierfs health the runner can see
+
+    def _watch_tierfs(self):
+        """A tierfs mount that answers an I/O error (a dead FUSE mount answers ENOTCONN) is one alert per
+        outage; it is cleared when the mount answers again.  A mount that is merely absent is not this."""
+        mount = self.cfg.tierfs_mount
+        if not mount:
+            return
+        try:
+            os.stat(mount)
+            os.listdir(mount)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            if not self.mount_dead:
+                self.mount_dead = True
+                self._alert("tierfs_mount_dead", "-", reason=f"the tierfs mount answers {type(e).__name__}")
+            return
+        self.mount_dead = False
+
+    def _bg_budget_alert(self, db):
+        """tierfs writes the day's background read budget to a small file (day, spent_bytes, limit_bytes).
+        When spent reaches the limit this raises bg_budget_spent once per day.  A missing or unreadable
+        file raises nothing."""
+        path = self.cfg.bg_budget_file
+        if not path:
+            return
+        try:
+            with open(path) as fh:
+                b = json.load(fh)
+            day, spent, limit = b["day"], b["spent_bytes"], b["limit_bytes"]
+            if not isinstance(day, str) or not day or any(
+                    isinstance(v, bool) or not isinstance(v, int) for v in (spent, limit)):
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if limit <= 0 or spent < limit:
+            return
+        done = self.bg_alert_day or self._kv_get(db, "bg_budget_alerted", None)
+        if done == day:
+            return
+        self.bg_alert_day = day
+        self._kv_set(db, "bg_budget_alerted", day)
+        self._alert("bg_budget_spent", "-", day=day, spent_bytes=spent, limit_bytes=limit,
+                    reason="the background read budget is spent: Plex analysis reads fail until it renews")
+
     # ---- reading the world
 
     def _read_plex(self, now):
@@ -1255,6 +1307,7 @@ class Runner:
                 self.read_failed.add(name)
                 data[name] = None if name == "items" else []
                 log.error("plex read %s failed: %s: %s", name, type(e).__name__, e)
+                escalate.note_plex_fault(e, fn="plex_watch." + name)
         return data, ok
 
     def _expected_plays(self, db, now) -> int:
@@ -3252,6 +3305,8 @@ class Runner:
         self._load_persisted(db)
         self._swaps()
         self._resume_hashes()
+        self._watch_tierfs()
+        self._bg_budget_alert(db)
         self.skipped_paths = set()
         self._register(db, now)
         self._weekly(db, now)
@@ -4311,6 +4366,7 @@ def main(argv=None, env=None, deps=None) -> int:
         return 1
     try:
         log.info("runner starting (%s)", "APPLY" if cfg.apply else "dry run")
+        alerting.log_reach(env if env is not None else os.environ)
         try:
             deps = deps or load_deps(cfg)
         except Exception as e:  # a missing or bad setting; the messages name settings, not values
