@@ -188,3 +188,13 @@ def test_config_env_default_and_zero():
                             "TIERING_ORPHAN_GRACE_DAYS": "0"}).orphan_grace_days == 0.0
     assert Config.from_env({"TIERING_DB": "/x/t.db",
                             "TIERING_ORPHAN_GRACE_DAYS": "14"}).orphan_grace_days == 14.0
+
+
+def test_a_swapped_out_original_is_kept_while_its_substitute_is_not_proven(w):
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=30, size=50)
+    w.runner.deps.original_held = lambda db, id: id == "o1"
+    w.run()
+    kept(w, "o1", lib, stub, man)
+    w.runner.deps.original_held = lambda db, id: False
+    w.run()
+    assert not os.path.exists(stub)  # proven: the normal grace rules apply
