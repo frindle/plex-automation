@@ -10,7 +10,7 @@ import importlib.util
 
 import os
 spec = importlib.util.spec_from_file_location(
-    "target", os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library_audit.py'))
+    "target", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'library_audit.py'))
 target = importlib.util.module_from_spec(spec)
 sys.modules["target"] = target
 spec.loader.exec_module(target)

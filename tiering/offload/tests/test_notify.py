@@ -209,9 +209,12 @@ def _scan_log():
 
 @pytest.fixture
 def clean_pending():
+    # both queues: an arr command another test file deferred would otherwise be retried here
     notify._pending.clear()
+    notify._pending_arr.clear()
     yield
     notify._pending.clear()
+    notify._pending_arr.clear()
 
 
 def test_healthy_tierfs_scans(clean_pending):

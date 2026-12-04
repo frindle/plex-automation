@@ -15,7 +15,7 @@ os.environ['SONARR_API_KEY'] = 'fake-key'
 os.environ['RADARR_URL'] = 'http://radarr.test'
 os.environ['RADARR_API_KEY'] = 'fake-key'
 _spec = importlib.util.spec_from_file_location(
-    'arr_webhook_unreg', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'arr-webhook.py'))
+    'arr_webhook_unreg', os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'arr-webhook.py'))
 aw = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(aw)
 

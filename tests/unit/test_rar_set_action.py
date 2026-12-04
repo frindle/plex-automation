@@ -12,7 +12,7 @@ import rar_extract
 
 # A private copy of the module: stubs here must not leak into other tests.
 _spec = importlib.util.spec_from_file_location(
-    'arr_webhook_rar_action', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'arr-webhook.py'))
+    'arr_webhook_rar_action', os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'arr-webhook.py'))
 aw = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(aw)
 aw.DELUGE_PATH_MAP = [('/data/Media/TV Shows', '/media/tv'), ('/data/Media/Movies', '/media/movies')]

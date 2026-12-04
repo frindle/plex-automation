@@ -101,7 +101,7 @@ def test_body_carries_no_title_path_host_key_and_digits_are_zero():
     for leak in ("Movie", "/mnt", "nas.lan", "ABCDEF", "1234", "x.mkv"):
         assert leak not in text, leak
     assert not any(c.isdigit() for c in body["fixture"]["text"] + json.dumps(body["fields"]))
-    assert body["pointer"]["test"] == "test_escalate_mediainfo.py"
+    assert body["pointer"]["test"] == "tests/unit/test_escalate_mediainfo.py"
 
 
 @pytest.mark.parametrize("text", [

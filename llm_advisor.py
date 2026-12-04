@@ -986,7 +986,7 @@ def pending_key(kind, facts):
 
 
 # ── backtest capture ─────────────────────────────────────────────────────────
-# Full facts for the kinds Haiku and paid Darkbloom would answer, so backtest_local.py can replay them. The decision
+# Full facts for the kinds Haiku and paid Darkbloom would answer, so scripts/backtest/backtest_local.py can replay them. The decision
 # log keeps only 500 characters. Never raises; a failure logs one short line with no facts in it.
 DEFAULT_CAPTURE_KINDS = 'import_identity,upgrade_gate'
 DEFAULT_BACKTEST_DIR = '/data/backtest'

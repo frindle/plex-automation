@@ -1,4 +1,11 @@
 import os
+import sys
+
+# The app modules live in the repo root, the back-test scripts in scripts/backtest; tests import both by name.
+_REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+for _p in (os.path.join(_REPO, "scripts", "backtest"), _REPO):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 # Tests must never reach the real services. Every service address points at
 # a port nothing listens on, so a test that forgets to fake a call fails fast
@@ -39,7 +46,7 @@ llm_advisor.DEFAULT_BACKTEST_DIR = _TEST_BT   # tests that pass their own env mu
 #    globals of every module in this repo (each file's arr-webhook copy included) and of the shared library modules
 #    tests patch are recorded; after each test they are put back. Plain dict/list/set globals are restored in
 #    place, so code holding a reference sees the reset. Before each test, its file's env and arr-webhook copy return.
-_ROOT = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _AW = 'arr-webhook'
 _SHARED = ('requests', 'time', 'threading', 'subprocess', 'shutil', 'socket', 'urllib.request')
 _CONTAINERS = (dict, list, set)

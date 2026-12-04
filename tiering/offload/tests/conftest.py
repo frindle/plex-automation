@@ -1,6 +1,47 @@
+import sys
+
 import pytest
 
 from tiering.offload import nntp_stat, ops, qualify
+
+_PKGS = ("offload", "tiering.offload")
+_MISSING = object()
+
+
+def _ours(name):
+    return name in _PKGS or name.startswith(tuple(p + "." for p in _PKGS))
+
+
+@pytest.fixture(autouse=True)
+def _offload_package_as_before():
+    """Each test sees the offload package as it was before the test. A test that imports a real
+    submodule (importlib.import_module of offload.altmount) leaves it as an attribute of the
+    package, and `from . import altmount` then returns that module even when a later test puts a
+    stub in sys.modules. After each test, submodules it imported first are dropped again (from
+    sys.modules and from the package) and package attributes it changed are put back.
+    It must be torn down after monkeypatch (whose undo deletes the attributes it added), so the
+    monkeypatch fixture below depends on it."""
+    mods = {k for k in sys.modules if _ours(k)}
+    attrs = {p: dict(vars(sys.modules[p])) for p in _PKGS if p in sys.modules}
+    yield
+    for k in [k for k in sys.modules if _ours(k) and k not in mods]:
+        del sys.modules[k]
+    for p, before in attrs.items():
+        m = sys.modules.get(p)
+        if m is None:
+            continue
+        d = vars(m)
+        for k in [k for k in d if k not in before]:
+            del d[k]
+        for k, v in before.items():
+            if d.get(k, _MISSING) is not v:
+                d[k] = v
+
+
+@pytest.fixture
+def monkeypatch(_offload_package_as_before):
+    with pytest.MonkeyPatch.context() as mp:
+        yield mp
 
 
 @pytest.fixture(autouse=True)
