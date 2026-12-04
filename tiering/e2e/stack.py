@@ -124,6 +124,8 @@ class _PlexHandler(_Q):
             rows = [o.row(it) for it in o.items if it["ratingKey"] in o.sessions]
         elif u.path == "/library/onDeck":
             rows = []
+        elif u.path == "/accounts":  # the owner alone: no other user's token is needed
+            return self._json({"MediaContainer": {"Account": [{"id": 0}, {"id": 1}]}})
         if rows is None:
             return self._json({}, 404)
         self._json({"MediaContainer": {"totalSize": len(rows),
