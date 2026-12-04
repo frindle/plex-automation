@@ -40,7 +40,7 @@ jobs:
         run: |
           (cd tierfs && go build -o "$RUNNER_TEMP/tierfs" ./cmd/tierfs)
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" -q install pytest pytest-xdist blake3
+          "$RUNNER_TEMP/venv/bin/pip" -q install pytest pytest-xdist blake3 -r requirements.txt
       - name: Build the tiering image (tierfs and the runner)
         run: docker build -f tiering/Dockerfile -t tiering:e2e .
       - name: Offload tier, real runner, emulated mount

@@ -57,3 +57,30 @@ def disk_paths(path, pairs, exists=os.path.lexists) -> list[str]:
                 out.append(cand)
             seen_len = len(share)
     return out
+
+
+def open_noatime(path, flags=os.O_RDONLY) -> int:
+    """os.open that does not move the file's access time (O_NOATIME), so our own whole-file
+    reads (hash, scrub, verify) are never mistaken for a play by the idle clock
+    (`Runner._local_reads`). The kernel allows O_NOATIME only to the file's owner (or with
+    CAP_FOWNER) and answers EPERM otherwise; then the file is opened plainly. A system
+    without O_NOATIME opens plainly too. Close the descriptor yourself."""
+    flag = getattr(os, "O_NOATIME", 0)
+    if flag:
+        try:
+            return os.open(path, flags | flag)
+        except PermissionError:
+            pass
+    return os.open(path, flags)
+
+
+def fopen_noatime(path, mode="rb", buffering=-1):
+    """open(path, "rb") for a file object, through open_noatime."""
+    if mode not in ("rb", "r"):
+        raise ValueError("read only")
+    fd = open_noatime(path)
+    try:
+        return os.fdopen(fd, mode, buffering)
+    except BaseException:
+        os.close(fd)
+        raise

@@ -325,3 +325,13 @@ def test_cli_dry_run_and_runner_subcommand(env, monkeypatch, capsys):  # noqa: F
     assert "would_rebuild: 1" in out and not os.path.lexists(env.stub)
     assert runner.main(["restub", "--apply"]) == 0
     assert os.path.isfile(env.stub)
+
+
+def test_a_rebuilt_stub_does_not_keep_a_stale_fill_file(env):  # noqa: F811
+    offloaded(env)
+    fill = ops.fill_path(str(env.root / "manifests"), ID)
+    with open(fill, "w") as f:
+        f.write("%d\n" % st.get(env.db, ID)["head_len"])  # claims a middle chunk
+    os.unlink(env.stub)
+    assert run(env)["rebuilt"] == [ID]
+    assert not os.path.lexists(fill)

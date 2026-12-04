@@ -4506,11 +4506,24 @@ def cleanup_sonarr_queue_dupes(series_id=None, dry_run=False):
 
 # ── Pushover ─────────────────────────────────────────────────────────────────
 
+def push_configured():
+    """True when a push can reach a phone from here (both Pushover credentials are set)."""
+    return bool(PUSHOVER_TOKEN and PUSHOVER_USER)
+
+
+def log_alert_reach():
+    """One line at start: can an alert reach a phone, or only the digest page. Never logs a credential."""
+    if push_configured():
+        log.info('alert reach: alerts can reach a phone (push credentials are present)')
+    else:
+        log.warning('alert reach: alerts reach only the digest page: no push credentials, nobody is pushed')
+
+
 def send_pushover(title, message, url=None):
-    """Fire a Pushover notification. No-op if credentials aren't set."""
-    if not (PUSHOVER_TOKEN and PUSHOVER_USER):
+    """Fire a Pushover notification. No-op if credentials aren't set. True when Pushover took it."""
+    if not push_configured():
         log.info(f'[pushover] skip (no creds): {title} — {message[:80]}')
-        return
+        return False
     payload = {
         'token': PUSHOVER_TOKEN,
         'user':  PUSHOVER_USER,
@@ -4523,8 +4536,10 @@ def send_pushover(title, message, url=None):
         r = requests.post('https://api.pushover.net/1/messages.json', data=payload, timeout=10)
         if not r.ok:
             log.warning(f'[pushover] HTTP {r.status_code}: {r.text[:200]}')
+        return bool(r.ok)
     except Exception as e:
         log.warning(f'[pushover] send failed: {e}')
+        return False
 
 # ── importBlocked queue handler ─────────────────────────────────────────────
 # Root cause of the dupe wall: Radarr/Sonarr grab an upgrade, download completes,
@@ -12187,6 +12202,342 @@ def restore_moved_scheduler():
         time.sleep(RESTORE_MOVED_INTERVAL)
 
 
+# ── Seedbox pulls: finish each import as a move ─────────────────────────────
+# dr/grab-sync.sh pulls every finished seedbox download into Complete/seedbox/<release>. The arrs see the
+# seedbox as a torrent client, so they import by hardlink (or by copy across array disks) and never move;
+# the pull would keep a second name or a second copy of each library file. The pull has no seeding
+# obligation (the seedbox seeds), so once the arr has imported a release the leftover goes and the end state
+# equals a move. A video counts as imported only on arr evidence (see _seedbox_video_class); anything the
+# arr has not proven is kept. Removal is os.unlink / os.rmdir inside the child only, never recursive, never
+# through a symlink, never a Media path.
+def _flag(name, default):
+    return (os.environ.get(name, default) or '').strip().lower() not in ('0', 'false', 'no', 'off', '')
+
+
+SEEDBOX_PULL_MOVE = _flag('SEEDBOX_PULL_MOVE', '1')
+SEEDBOX_PULL_MOVE_DRYRUN = _flag('SEEDBOX_PULL_MOVE_DRYRUN', '0')
+SEEDBOX_PULL_DIR = os.environ.get('SEEDBOX_PULL_DIR') or posixpath.join(DOWNLOADS_MOUNT, 'Complete', 'seedbox')
+SEEDBOX_PULL_MIN_AGE_MIN = int(os.environ.get('SEEDBOX_PULL_MIN_AGE_MIN', '60'))
+SEEDBOX_PULL_INTERVAL = int(os.environ.get('SEEDBOX_PULL_INTERVAL', '900'))
+SEEDBOX_PULL_LOOKBACK_DAYS = int(os.environ.get('SEEDBOX_PULL_LOOKBACK_DAYS', '30'))
+SEEDBOX_PULL_UNIMPORTED_HOURS = int(os.environ.get('SEEDBOX_PULL_UNIMPORTED_HOURS', '24'))
+_seedbox_reported = set()  # child names already reported as pull-not-imported this process (one note each)
+
+
+def _parse_arr_date(s):
+    try:
+        when = datetime.fromisoformat(str(s).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _seedbox_history(cutoff):
+    """({normalized droppedPath: [event]}, {(who, item id): [dates]}) from downloadFolderImported history since
+    cutoff, Radarr and Sonarr. Raises on any lookup error: the pass then keeps everything."""
+    by_path, by_item = {}, {}
+    for who, url, key in (('Radarr', RADARR_URL, RADARR_API_KEY), ('Sonarr', SONARR_URL, SONARR_API_KEY)):
+        if not key:
+            continue
+        page = 1
+        while page <= 100:
+            r = requests.get(f'{url}/api/v3/history', headers={'X-Api-Key': key},
+                             params={'eventType': 3, 'pageSize': 1000, 'page': page,
+                                     'sortKey': 'date', 'sortDirection': 'descending'}, timeout=60)
+            r.raise_for_status()
+            body = r.json() or {}
+            records = body.get('records') or []
+            older = False
+            for rec in records:
+                when = _parse_arr_date(rec.get('date'))
+                if when is not None and when < cutoff:
+                    older = True
+                    continue
+                item = rec.get('movieId') if who == 'Radarr' else rec.get('episodeId')
+                data = rec.get('data') or {}
+                dropped, imported = data.get('droppedPath'), data.get('importedPath')
+                if item is None or when is None:
+                    continue
+                by_item.setdefault((who, item), []).append(when)
+                if isinstance(dropped, str) and dropped and isinstance(imported, str) and imported:
+                    by_path.setdefault(posixpath.normpath(dropped), []).append(
+                        {'who': who, 'item': item, 'imported': posixpath.normpath(imported), 'date': when})
+            if older or not records or page * 1000 >= (body.get('totalRecords') or 0):
+                break
+            page += 1
+    return by_path, by_item
+
+
+def _seedbox_current_path(who, item, cache):
+    """The arr's current file path (arr side) for a movie / episode; None when it has none. Raises on API errors."""
+    k = (who, item)
+    if k not in cache:
+        url, key = (RADARR_URL, RADARR_API_KEY) if who == 'Radarr' else (SONARR_URL, SONARR_API_KEY)
+        hdr = {'X-Api-Key': key}
+        path = None
+        if who == 'Radarr':
+            r = requests.get(f'{url}/api/v3/movie/{item}', headers=hdr, timeout=30)
+            r.raise_for_status()
+            mv = r.json() or {}
+            if mv.get('hasFile'):
+                path = (mv.get('movieFile') or {}).get('path')
+        else:
+            r = requests.get(f'{url}/api/v3/episode/{item}', headers=hdr, timeout=30)
+            r.raise_for_status()
+            ep = r.json() or {}
+            if ep.get('hasFile'):
+                path = (ep.get('episodeFile') or {}).get('path')
+                if not path and ep.get('episodeFileId'):
+                    r2 = requests.get(f'{url}/api/v3/episodefile/{ep["episodeFileId"]}', headers=hdr, timeout=30)
+                    r2.raise_for_status()
+                    path = (r2.json() or {}).get('path')
+        cache[k] = posixpath.normpath(path) if isinstance(path, str) and path else None
+    return cache[k]
+
+
+def _seedbox_event_class(ev, hist, now, min_age_s, cache, size=None):
+    """'current', 'superseded', 'young' or 'none' for one import event. current: the arr's current file for the
+    item is the imported file, present (with `size` when given). superseded: a later import of the item replaced it
+    and the item has a file now."""
+    _by_path, by_item = hist
+    if (now - ev['date']).total_seconds() < min_age_s:
+        return 'young'
+    cur = _seedbox_current_path(ev['who'], ev['item'], cache)
+    if not cur:
+        return 'none'
+    cur_local = _deluge_to_local(cur)
+    if not cur_local or not os.path.isfile(cur_local):
+        return 'none'
+    if cur == ev['imported']:
+        try:
+            same = size is None or os.stat(cur_local).st_size == size
+        except OSError:
+            same = False
+        return 'current' if same else 'none'
+    if any(d > ev['date'] for d in by_item.get((ev['who'], ev['item']), [])):
+        return 'superseded'
+    return 'none'
+
+
+def _seedbox_video_class(local_path, size, hist, now, min_age_s, cache):
+    """(class, media_dir) for one pulled video. class: 'current', 'superseded', 'young' (imported, but under the
+    minimum age) or 'none'. media_dir is the local Media folder of the matched import (for subtitle matching)."""
+    events = hist[0].get(posixpath.normpath(_local_to_deluge(local_path)))
+    if not events:
+        return 'none', None
+    young = False
+    for ev in sorted(events, key=lambda e: e['date'], reverse=True):
+        c = _seedbox_event_class(ev, hist, now, min_age_s, cache, size)
+        if c == 'young':
+            young = True
+        elif c != 'none':
+            return c, os.path.dirname(_deluge_to_local(ev['imported']))
+    return ('young' if young else 'none'), None
+
+
+_ARCHIVE_RE = re.compile(r'(?i)\.(rar|r\d{2,3}|\d{3}|zip|7z)$')
+
+
+def _seedbox_archive_class(child_path, hist, now, min_age_s, cache):
+    """Class of an archive-only child (unpackerr deletes the extracted file after the import): 'young' if any
+    import event under the folder is young, 'none' when there is no event or one is not current/superseded,
+    else 'imported'."""
+    prefix = posixpath.normpath(_local_to_deluge(child_path)) + '/'
+    events = [e for k, evs in hist[0].items() if k.startswith(prefix) for e in evs]
+    if not events:
+        return 'none'
+    classes = [_seedbox_event_class(e, hist, now, min_age_s, cache) for e in events]
+    if 'young' in classes:
+        return 'young'
+    return 'imported' if all(c in ('current', 'superseded') for c in classes) else 'none'
+
+
+def _seedbox_scan(path):
+    """Everything under one child, never following a symlink: (files, dirs, newest_mtime, odd).
+    files: [(abs, rel, size, kind)] kind 'file' or 'link'; dirs: [abs]; odd: True for a device, fifo or socket."""
+    files, dirs, newest, odd = [], [], 0.0, False
+    st = os.lstat(path)
+    newest = max(st.st_mtime, st.st_ctime)  # local arrival: rsync -t keeps the seedbox's mtimes, rename/create set ctime
+    if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        return [(path, os.path.basename(path), st.st_size, 'link' if stat.S_ISLNK(st.st_mode) else 'file')], [], newest, False
+    stack = [(path, '')]
+    while stack:
+        d, rel = stack.pop()
+        dirs.append(d)
+        with os.scandir(d) as it:
+            for e in it:
+                p, r = os.path.join(d, e.name), (rel + '/' + e.name if rel else e.name)
+                s = os.lstat(p)
+                newest = max(newest, s.st_mtime, s.st_ctime)
+                if stat.S_ISLNK(s.st_mode):
+                    files.append((p, r, 0, 'link'))
+                elif stat.S_ISDIR(s.st_mode):
+                    stack.append((p, r))
+                elif stat.S_ISREG(s.st_mode):
+                    files.append((p, r, s.st_size, 'file'))
+                else:
+                    odd = True
+    return files, dirs, newest, odd
+
+
+def _seedbox_sub_present(sub_path, size, media_dirs):
+    ext = os.path.splitext(sub_path)[1].lower()
+    for d in media_dirs:
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if (e.name.lower().endswith(ext) and e.is_file(follow_symlinks=False)
+                            and e.stat(follow_symlinks=False).st_size == size):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _seedbox_report_unimported(name, signal='pull-not-imported'):
+    if (name, signal) in _seedbox_reported:
+        return
+    _seedbox_reported.add((name, signal))
+    arr_health._escalate('tiering-move', 'needs-a-person', signal, 'seedbox pull held', 'seedbox_pull_move')
+
+
+def _seedbox_unsafe_root(root):
+    """True when the pull dir is not a plain directory outside the library (never delete near Media)."""
+    try:
+        if os.path.islink(root) or not os.path.isdir(root):
+            return True
+    except OSError:
+        return True
+    real = os.path.realpath(root)
+    return any(episode_retention.under_media(p) for p in (_local_to_deluge(root), _local_to_deluge(real)))
+
+
+def seedbox_pull_move(dry_run=None, now=None):
+    """One pass over the children of SEEDBOX_PULL_DIR: remove each whose videos the arr has all imported (see the
+    header above). Returns a counts dict; never raises."""
+    dry_run = SEEDBOX_PULL_MOVE_DRYRUN if dry_run is None else dry_run
+    out = {'dry_run': dry_run, 'children': 0, 'removed': 0, 'would_remove': 0, 'held': 0, 'young': 0,
+           'not_imported': 0, 'bytes': 0}
+    root = SEEDBOX_PULL_DIR
+    try:
+        if not os.path.isdir(root):
+            out['skipped'] = 'no pull dir'
+            return out
+        if _seedbox_unsafe_root(root):
+            out['skipped'] = 'pull dir unsafe'
+            log.warning('seedbox pull move: the pull dir is a link, missing or under Media; not touching it')
+            return out
+        now_dt = now or datetime.now(timezone.utc)
+        min_age_s = SEEDBOX_PULL_MIN_AGE_MIN * 60
+        names = sorted(n for n in os.listdir(root) if not n.startswith('.'))
+        out['children'] = len(names)
+        if not names:
+            return out
+        if not (RADARR_API_KEY or SONARR_API_KEY):
+            out['skipped'] = 'no arr keys'
+            return out
+        hist, cache = None, {}
+        for name in names:
+            path = os.path.join(root, name)
+            try:
+                if os.path.islink(path) or os.path.realpath(path) != os.path.join(os.path.realpath(root), name):
+                    out['held'] += 1
+                    continue
+                files, dirs, newest, odd = _seedbox_scan(path)
+                if odd or now_dt.timestamp() - newest < min_age_s:
+                    out['young' if not odd else 'held'] += 1
+                    continue
+                age_h = (now_dt.timestamp() - newest) / 3600
+                videos = [f for f in files if f[3] == 'file' and episode_retention.is_main_video(f[1])]
+                subs = [f for f in files if f[3] == 'file' and episode_retention.is_subtitle(f[1])]
+                if files and not videos:
+                    archives = [f for f in files if f[3] == 'file' and _ARCHIVE_RE.search(f[1])]
+                    ac = 'none'
+                    if archives:
+                        if hist is None:
+                            hist = _seedbox_history(now_dt - timedelta(days=SEEDBOX_PULL_LOOKBACK_DAYS))
+                        ac = _seedbox_archive_class(path, hist, now_dt, min_age_s, cache)
+                    if ac == 'young':
+                        out['young'] += 1
+                        continue
+                    if ac != 'imported':
+                        out['held'] += 1
+                        out['not_imported'] += 1
+                        if age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
+                            _seedbox_report_unimported(name)
+                        continue
+                classes, media_dirs = [], []
+                if videos:
+                    if hist is None:
+                        hist = _seedbox_history(now_dt - timedelta(days=SEEDBOX_PULL_LOOKBACK_DAYS))
+                    for p, rel, size, _k in videos:
+                        c, mdir = _seedbox_video_class(p, size, hist, now_dt, min_age_s, cache)
+                        classes.append(c)
+                        if mdir:
+                            media_dirs.append(mdir)
+                if 'young' in classes:
+                    out['young'] += 1
+                    continue
+                if videos and classes.count('none'):
+                    out['held'] += 1
+                    if classes.count('none') == len(classes):
+                        out['not_imported'] += 1
+                        if age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
+                            _seedbox_report_unimported(name)
+                    elif age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
+                        _seedbox_report_unimported(name)  # some videos imported, some never: still stuck
+                    continue
+                # Subtitles must be in Media only when some video is the arr's current file; if every video was
+                # superseded, the old release's subtitles are junk.
+                if 'current' in classes and any(not _seedbox_sub_present(p, size, media_dirs) for p, _r, size, _k in subs):
+                    out['held'] += 1
+                    if age_h >= SEEDBOX_PULL_UNIMPORTED_HOURS:
+                        _seedbox_report_unimported(name, 'pull-subtitle-not-in-media')
+                    continue
+                nbytes = sum(f[2] for f in files if f[3] == 'file')
+                if dry_run:
+                    out['would_remove'] += 1
+                    out['bytes'] += nbytes
+                    log.info(f'seedbox pull move (dry run): would remove 1 pull ({len(files)} files, {nbytes} bytes, '
+                             f'{classes.count("superseded")} superseded)')
+                    continue
+                if os.path.isfile(path) or os.path.islink(path):
+                    os.unlink(path)
+                else:
+                    for p, _r, _s, _k in files:
+                        os.unlink(p)
+                    for d in sorted(dirs, key=len, reverse=True):
+                        os.rmdir(d)
+                out['removed'] += 1
+                out['bytes'] += nbytes
+                log_removal('seedbox_pull_moved', None, None, 'imported by the arr',
+                            {'videos': len(videos), 'superseded': classes.count('superseded'), 'subtitles': len(subs),
+                             'junk': len(files) - len(videos) - len(subs), 'dirs': len(dirs), 'bytes': nbytes})
+            except Exception as e:
+                out['held'] += 1
+                log.warning(f'seedbox pull move: one pull kept ({type(e).__name__})')
+                if hist is None and isinstance(e, requests.RequestException):
+                    out['error'] = type(e).__name__
+                    break
+    except Exception as e:
+        out['error'] = type(e).__name__
+        log.warning(f'seedbox pull move failed ({type(e).__name__})')
+    if out['removed'] or out['not_imported']:
+        log.info(f"seedbox pull move: {out['removed']} removed ({out['bytes']} bytes), {out['held']} held, "
+                 f"{out['young']} too young, {out['not_imported']} not imported")
+    return out
+
+
+def seedbox_pull_scheduler():
+    if not SEEDBOX_PULL_MOVE:
+        log.info('Seedbox pull move off (SEEDBOX_PULL_MOVE=0)')
+        return
+    time.sleep(300)
+    while True:
+        seedbox_pull_move()
+        time.sleep(max(60, SEEDBOX_PULL_INTERVAL))
+
+
 # torrent_error (SHADOW ONLY): after deluge_error_repair has done its rules action and filed its hand-off report,
 # the model picks from a fixed menu and the answer is only logged. TORRENT_ERROR_LLM_MAX new questions a run
 # (default 10; answers are cached 24 h, so the hourly run does not re-ask the same torrent).
@@ -13061,8 +13412,15 @@ def tiering_alert_route():
     record_activity('tiering-alert', summary)
     # the push goes to a third party: the failure's type only, never its text (paths, titles); the full text stays in the log
     push_why = _tiering_alert_type_only(why)
-    send_pushover(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
-    return jsonify({'ok': True}), 200
+    pushed = send_pushover(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
+    return jsonify({'ok': True, 'pushed': bool(pushed)}), 200
+
+
+@app.route('/tiering/alert-channel', methods=['GET'])
+def tiering_alert_channel_route():
+    """Whether an alert posted to /tiering/alert can reach a phone (push credentials present) or only the
+    digest page. The runner asks at start and logs one line. Never returns a credential."""
+    return jsonify({'ok': True, 'push': push_configured()}), 200
 
 
 @app.route('/tiering/active-roots', methods=['GET'])
@@ -13703,14 +14061,15 @@ class ArrHealthIO:
         """True when the library file is a symlink: the tiering offload swaps an offloaded item's file for a
         symlink into tierfs, and nothing else puts a symlink there. arr_health leaves those to tiering.
         None means unknown (path not under /data, library root not mounted, or a stat error other than
-        'missing'); arr_health treats unknown as offloaded, so nothing is deleted."""
+        'missing', or the file is missing and so is its folder: a vanished folder is a mount problem, not a
+        file that was never there); arr_health keeps unknown apart and deletes nothing on it."""
         local = _relink_path(path)
         if not local or not os.path.isdir(RELINK_DATA_ROOT):
             return None
         try:
             return stat.S_ISLNK(os.lstat(local).st_mode)
         except FileNotFoundError:
-            return False
+            return False if os.path.isdir(os.path.dirname(local)) else None
         except OSError:
             return None
 
@@ -14823,6 +15182,7 @@ if __name__ == '__main__':
         except Exception as e:  # noqa: BLE001
             log.debug(f'[llm] pending cleanup failed: {e}')
     port = int(os.environ.get('PORT', 9876))
+    log_alert_reach()
     log.info(f'Starting arr-webhook listener on port {port}')
     log.info(f'Superseded torrents will be auto-removed after {SEED_DAYS} days of seeding')
     if _usenet_throttle_on() and not (SABNZBD_URL and SABNZBD_API_KEY):
@@ -14864,4 +15224,6 @@ if __name__ == '__main__':
     t17.start()
     t18 = threading.Thread(target=seed_activity_scheduler, daemon=True)
     t18.start()
+    t19 = threading.Thread(target=seedbox_pull_scheduler, daemon=True)
+    t19.start()
     app.run(host='0.0.0.0', port=port, threaded=True)

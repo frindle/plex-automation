@@ -141,6 +141,53 @@ def desired_whole(items, plays, sessions, on_deck, synced_rks, now, cfg=Cfg()):
     return out
 
 
+def with_imports(items, imported):
+    """Items with ``addedAt`` raised to the arr's import time of their file. ``imported`` is
+    {ratingKey: ts}. Plex keeps a ratingKey and its addedAt when the arr replaces the file
+    (an upgrade, a restore re-import), so the new-import protection keys on the file's import
+    instead: the later of the two."""
+    out = []
+    for it in items:
+        ts = _num(imported.get(_rk(it.get("ratingKey"))))
+        cur = _num(it.get("addedAt"))
+        if ts is not None and (cur is None or ts > cur):
+            it = {**it, "addedAt": ts}
+        out.append(it)
+    return out
+
+
+def share_file(desired, groups):
+    """Items that share one file (two Plex items on a path, or the episodes of a multi-episode
+    file) are one file to the tier: whatever protects one protects all. `groups` is a list
+    of sets of ratingKeys. Groups that overlap (items 1:[f1], 2:[f1,f2], 3:[f2]) are one
+    chain, so protection travels along it; each member takes the chain's latest expiry (and
+    its reason)."""
+    parent = {}
+
+    def find(k):
+        while parent.setdefault(k, k) != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    for g in groups:
+        ks = [str(k) for k in g]
+        for k in ks[1:]:
+            parent[find(k)] = find(ks[0])
+    comps = {}
+    for k in list(parent):
+        comps.setdefault(find(k), []).append(k)
+    out = dict(desired)
+    for ks in comps.values():
+        have = [(desired[k][1], k) for k in ks if k in desired]
+        if not have:
+            continue
+        _until, best = max(have)
+        for k in ks:
+            out[k] = desired[best]
+    return out
+
+
 def plan_actions(desired, offloaded_rks, whole_rks, now):
     """Promote offloaded items that are desired; demote eligible whole items
     that are not. `whole_rks` holds only offload-eligible whole items."""
