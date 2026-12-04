@@ -37,6 +37,7 @@ Background schedulers (run inside the same process):
    ```
 4. Point Sonarr/Radarr's webhook connections (Settings → Connect) at `http://<container-ip>:9876/webhook/sonarr` and `/webhook/radarr`, enabling the **On Grab** and **On Import** (upgrade) triggers.
 5. If using the media share portal, point a Cloudflare Tunnel + Access application at `http://<container-ip>:9876/share` and restrict ingress so the container is only reachable through the tunnel.
+6. With the offload tier, offloaded titles are library symlinks into the tierfs mount. For the portal to serve them, map `TIERFS_MOUNT` into this container at the same path (read-only, `rslave`, like Plex) and set `TIERFS_MOUNT` in its environment; `SHARE_OFFLOAD_ROOTS` (colon separated) adds other roots a library symlink may point into. Only the last path component may leave the library, and only into those roots. A download reads through tierfs as a player: it waits for the promote and gets the real bytes.
 
 ## Access control
 
