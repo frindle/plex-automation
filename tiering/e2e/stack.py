@@ -111,8 +111,13 @@ class _PlexHandler(_Q):
         rows = None
         if u.path == "/library/sections":
             return self._json({"MediaContainer": {"Directory": [
-                {"key": str(i + 1), "type": t, "title": name}
+                {"key": str(i + 1), "type": t, "title": name,
+                 **({"Location": [{"path": p} for p in o.locations[name]]}
+                    if name in o.locations else {})}
                 for i, (name, t) in enumerate(o.sections)]}})
+        if u.path.startswith("/library/sections/") and u.path.endswith("/refresh"):
+            o.refreshes.append(q.get("path", [""])[0])
+            return self._json({})
         if u.path.startswith("/library/sections/") and u.path.endswith("/all"):
             name = o.sections[int(u.path.split("/")[3]) - 1][0]
             rows = [o.row(it) for it in o.items if it["section"] == name]
@@ -132,11 +137,37 @@ class _PlexHandler(_Q):
                                        "Metadata": rows[start:start + size]}})
 
 
+class HealthServer:
+    """A listener that answers 200 on any GET, standing in for tierfs's /healthz."""
+
+    def __init__(self):
+        from http.server import HTTPServer
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *a):
+                pass
+        self.srv = HTTPServer(("127.0.0.1", 0), H)
+        self.addr = f"127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
 class FakePlex(fk._Server):
     """The Plex API calls the runner makes. Mutate items, plays and sessions directly."""
 
     def __init__(self):
         self.sections = []  # (title, "movie" | "show")
+        self.locations = {}  # title -> [folder]: given, a section can take a partial scan
+        self.refreshes = []  # the folders a partial scan was asked for
         self.items = []
         self.plays = []
         self.sessions = set()
