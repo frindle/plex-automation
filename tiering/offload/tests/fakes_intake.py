@@ -516,6 +516,15 @@ class _ArrHandler(_Quiet):
                 return
         elif u.path == "/api/v3/series":
             data = o.series
+        elif u.path.startswith("/api/v3/series/"):
+            sid = int(u.path.rsplit("/", 1)[1])
+            data = next((sr for sr in o.series if sr.get("id") == sid), None)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+        elif u.path == "/api/v3/queue":
+            data = {"records": list(o.queue), "totalRecords": len(o.queue)}
         elif u.path == "/api/v3/queue/details":
             # the download queue, narrowed like the arr does by movieId, or seriesId and episodeIds
             want = {k: int(v[0]) for k, v in q.items() if k in ("movieId", "seriesId", "episodeIds")}
