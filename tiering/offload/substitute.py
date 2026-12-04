@@ -113,6 +113,21 @@ class Deps:
     reads: object = None  # bgreads.ReadCounter: the hash build's whole-file read takes one first
     plex: object = None  # snapshot(rk), rating_key_of(path), rating_keys(paths), apply(rk, state): the watch state
     arr: object = None  # check(row, share, size) -> "synced"|"pending"|"unknown": the arr's file record
+    open_holders: Callable | None = None  # open_holders(path) -> pids with the file open; a local original is swapped out only while none does
+
+
+LOCAL_OPEN = "the local file is open; deferred"  # not a failure: the runner keeps no cooldown for it
+
+
+def _local_open(lib, d: Deps) -> bool:
+    """True when something has the local original open, or that cannot be told (the swap waits).
+    Without an `open_holders` check nothing is asked (tests, by-hand tools without one)."""
+    if d.open_holders is None:
+        return False
+    try:
+        return bool(d.open_holders(lib))
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _fail(reason, **kw):
@@ -523,6 +538,8 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
             return fail("L is not a plain file with one link; not touching it")
         old_ino, osize = ls.st_ino, ls.st_size
         old_name = None
+        if _local_open(lib, d):
+            return fail(LOCAL_OPEN)  # a reader holds it: nothing is fetched or hashed now
     else:
         if not os.path.islink(lib) or os.path.basename(os.readlink(lib)) != os.path.basename(old_stub):
             return fail("L is not the tierfs symlink of this row; not touching it")
@@ -613,6 +630,11 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
         if hash_build(db, nid, d) is not True:
             _rollback_prepared(db, rec, d)
             return fail("the substitute could not be read whole and proven; the local file stays")
+    if local and _local_open(lib, d):
+        # someone opened L while the substitute was fetched and hashed: another encode under
+        # an open reader would break its next seek or reopen. L is untouched; try again later.
+        _rollback_prepared(db, rec, d)
+        return fail(LOCAL_OPEN)
     rec["phase"] = "linking"
     journal_put(db, rec)
     err = _complete(db, rec, d)

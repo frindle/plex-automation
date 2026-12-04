@@ -66,6 +66,7 @@ BUSY_GAP_S = 3600  # a busy result this long after the last one starts a new spe
 UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote permanently short": "remote permanently short on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
+LOCAL_OPEN = "the local file is open; deferred"  # == substitute.LOCAL_OPEN (a test holds them equal)
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
@@ -1935,11 +1936,24 @@ class Runner:
         nxt = (self._kv_get(db, "replace_next", {}) or {}).get(str(id))
         return nxt is None or self.clock() >= float(nxt)
 
+    def _plex_idle(self, row) -> bool:
+        """True only when Plex was asked and no session plays the row's file. A Plex that is not
+        set up, busy or unreadable is not "nobody": a replace never runs on a guess."""
+        try:
+            from . import switch_live
+            plex = self.deps.switch_plex() if self.deps.switch_plex else switch_live.Plex()
+            return not switch_live.find_sessions(plex, row.get("lib_path"))
+        except Exception as e:  # noqa: BLE001
+            log.info("replace %s waits: plex not answered (%s)", row.get("id"), type(e).__name__)
+            return False
+
     def _replace_one(self, id, why) -> bool:
         """Background replace: find a release that qualifies (the same cut, the same
         resolution, sound and subtitles at least as good), verify it, and swap it in
         (`substitute`: for a dead remote with nobody watching, and for a local file the
-        indexers have no exact NZB for). Runs in its own thread. At most one try per
+        indexers have no exact NZB for). Plex is asked first (`_plex_idle`) and a local file
+        must have no open reader before it is linked (substitute.LOCAL_OPEN: deferred, no try
+        used); no other answer than "nobody plays it" starts a swap. Runs in its own thread. At most one try per
         REPLACE_COOLDOWN_S per row, kept in the db (marked before the try, so a crash
         in the middle cannot loop). True when the row was replaced; False means nothing
         changed and the caller falls back to what it did before this existed. Never raises."""
@@ -1964,6 +1978,8 @@ class Runner:
                 return False  # already restored (a switch put the release in): nothing to replace
             if not self._replace_due(db, id):
                 return False
+            if not self._plex_idle(row):
+                return False  # a viewer, or Plex not answering: nothing is swapped, no try is used
             now = self.clock()
             def mark(cur):  # expired entries go, this id's cooldown starts
                 nxt = {k: v for k, v in (cur or {}).items() if float(v) > now}
@@ -1988,9 +2004,27 @@ class Runner:
         if res.ok:
             self._alert("background_replace", id, why=why)
             return True
+        if res.reason == LOCAL_OPEN:
+            self._replace_cooldown_clear(id)  # a reader holds the local file: not a try, ask again soon
+            log.info("background replace %s deferred: the local file is open", id)
+            return False
         log.info("background replace %s: %s", id, res.reason)
         self._once("background_replace_failed", id, why=why, reason=str(res.reason)[:200])
         return False
+
+    def _replace_cooldown_clear(self, id):
+        def drop(cur):
+            return {k: v for k, v in (cur or {}).items() if k != str(id)}
+        try:
+            db = self._open()
+            upd = getattr(self.state, "kv_update", None)
+            if upd is not None and self.cfg.apply:
+                upd(db, "replace_next", drop, {})
+            else:
+                with self.mu:
+                    self._kv_set(db, "replace_next", drop(self._kv_get(db, "replace_next", {})))
+        except Exception as e:  # noqa: BLE001
+            log.error("replace cooldown clear %s raised %s", id, type(e).__name__)
 
     def _spawn_switch_or(self, id, why, otherwise, replace=True):
         """Run the automatic switch for `id` in its own thread (the pass must not wait for a

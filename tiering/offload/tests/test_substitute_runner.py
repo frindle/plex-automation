@@ -24,6 +24,9 @@ def runner_for(tmp_path, monkeypatch, w, **env):
         h.calls.append(row["id"])
         return inner(db, row, apply, *a)
     h.deps.substitute = spy
+    import test_auto_switch as A
+    h.fp = A.FakePlex(w.lib, session=False)  # Plex answers: nobody plays the row
+    h.deps.switch_plex = lambda: h.fp.plex
     h.run = h.runner.Runner(h.runner.Config.from_env(h.env), h.deps)
     h.run.clock = lambda: w.t[0]
     h.lost = []
@@ -226,3 +229,90 @@ def test_undo_deps_build_no_indexer_or_altmount_client(tmp_path, monkeypatch):
     d = wiring.undo_deps(cfg, {})
     assert d.indexers is None and d.importer is None and d.reader is None
     assert d.spawn is not None
+
+
+# ---- round 2: a replace runs only when Plex says nobody plays the row, and a local file is
+# linked only while nothing holds it open
+
+def holders_of(lib):
+    from offload import ops
+    return lambda path: ops.scan_open_holders(path, ignore_comm=())
+
+
+@pytest.mark.parametrize("local", [True, False])
+@pytest.mark.parametrize("plex", ["session", "down"])
+def test_a_replace_never_starts_while_plex_shows_a_session_or_is_silent(
+        tmp_path, monkeypatch, local, plex):
+    w = (local_world if local else TS.world)(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    if plex == "session":
+        h.fp.session = True
+    else:
+        def down():
+            raise h.runner.switch_live.PlexRCError("down")
+        h.deps.switch_plex = down
+    assert h.run._replace_one(OLD, "no_exact_nzb" if local else "bad_chunk") is False
+    assert h.calls == [] and owner_id(w) == OLD
+    assert h.run._replace_due(h.run._open(), OLD)  # no try was used
+
+
+def test_a_local_file_a_reader_holds_open_is_not_swapped_and_uses_no_try(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    w.deps.open_holders = holders_of(w.lib)
+    h = runner_for(tmp_path, monkeypatch, w)
+    with open(w.lib, "rb") as reader:
+        assert h.run._replace_one(OLD, "no_exact_nzb") is False
+        assert reader.read() == b"the local original"
+    assert owner_id(w) == OLD and not os.path.islink(w.lib) and os.stat(w.lib).st_ino == w.ino
+    assert not os.path.lexists(w.held)
+    assert h.run._replace_due(h.run._open(), OLD)  # deferred, not a spent try
+    assert h.run._replace_one(OLD, "no_exact_nzb") is True  # reader gone: it goes through
+    assert owner_id(w) != OLD
+
+
+def test_a_reader_that_opens_during_the_fetch_stops_the_link(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    n = []
+    real = holders_of(w.lib)
+
+    def late(path):  # clear at the start, a reader by the time the hash build is done
+        n.append(1)
+        return [] if len(n) == 1 else [4242]
+    w.deps.open_holders = late
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.LOCAL_OPEN and len(n) == 2
+    assert os.path.exists(w.lib) and not os.path.islink(w.lib) and os.stat(w.lib).st_ino == w.ino
+    assert w.st.by_path(w.db, w.lib)["id"] == OLD
+    w.deps.open_holders = real
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+
+
+def test_the_deferral_reason_is_the_one_the_runner_knows(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    assert h.runner.LOCAL_OPEN == w.sub.LOCAL_OPEN
+
+
+@pytest.mark.parametrize("outcome", ["no_player_control", "mapping_failed", None])
+def test_a_dead_remote_is_not_replaced_when_plex_gave_another_answer(
+        tmp_path, monkeypatch, outcome):
+    """The plain restore the old flow ran is the fallback; it must not reach the replace."""
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    h.fp.session = True  # Plex does show a viewer
+    h.deps.restore = lambda *a: None
+    h.run._auto_switch = lambda id, why, **k: outcome
+    h.run._auto_restore_plain = lambda *a, **k: None
+    h.run._spawn_switch_or(OLD, "chunk", lambda: h.run._auto_restore(OLD, "chunk"))
+    h.run.join()
+    assert h.calls == [] and owner_id(w) == OLD
+
+
+def test_promote_short_remote_and_unobtainable_replace_ask_plex(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    h.fp.session = True
+    h.run._auto_restore_plain = lambda *a, **k: None
+    h.run._auto_restore(OLD, "promote_short_remote")
+    h.run.join()
+    assert h.calls == [] and owner_id(w) == OLD
