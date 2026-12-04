@@ -27,8 +27,11 @@ Guards (nothing is deleted, searched or marked if one fails):
 - never on a night when a provider could not be asked, or AltMount did not answer;
 - at most ``TIERING_REDOWNLOAD_MAX_PER_NIGHT`` rows a night; more lost rows than that is
   ``mass_loss``: act on none, alert, log an event (a wiped account looks like this);
-- a row with a restore path (``nzb_path2`` on disk) is never deleted: it is handed to the restore, which
-  verifies the new file before it swaps it in; such a row is not counted toward ``mass_loss``;
+- a row with a restore path (``nzb_path2`` on disk) is handed to the restore first, which verifies the new
+  file before it swaps it in; such a row is not counted toward ``mass_loss``. A try that fails leaves the
+  confirmed row to the arr guards below until the restore's back-off (an hour) ends, so a loss is not
+  left missing meanwhile; one that failed for good (3 tries, or the restore NZB's articles are missing)
+  leaves it to them for good;
 - before the delete the arr must list at least one release for the item (``/api/v3/release``) that it
   does not reject and that is not the dead one: no such release, no delete (an arr that cannot answer
   is no answer either);
@@ -36,7 +39,7 @@ Guards (nothing is deleted, searched or marked if one fails):
   lets the row go (terminal note) without a restore; a confirmed row no arr item holds is let go after
   ``NO_ITEM_TRIES`` tries with one alert;
 - the full-NZB confirm is not run every pass: not before the second look is due, not while a restore of
-  the row runs or waits out its back-off, once a day when there is no night to delete on, and an answer
+  the row runs, once a day when there is no night to delete on, and an answer
   that stays "unsure" is asked again 10 min later, doubling to a day;
 - a copy that reads right again gets a missing L back only after the same arr question; a file of
   another at L (an import, a user's copy) ends the row's lost flow (``NOTE_L_OTHER``), nothing restored
@@ -604,6 +607,16 @@ class Redownload:
             return False
         return not (self._restores(db).get(row["id"]) or {}).get("hard")
 
+    def _restore_first(self, db, row, now) -> bool:
+        """The restore path is the way back to take now: it can be restored and no failed try of it
+        is waiting out its back-off. A row whose restore just failed goes on to the arr meanwhile (a
+        confirmed loss is not left missing for the back-off); the restore is tried again after it,
+        when the row is still pending."""
+        if not self._can_restore(db, row):
+            return False
+        rs = self._restores(db).get(row["id"]) or {}
+        return not (rs.get("state") == "failed" and now < float(rs.get("next") or 0))
+
     def _run_pending(self, db, now, destructive=True):
         p = self.pending(db)
         acted = set()
@@ -619,7 +632,7 @@ class Redownload:
         if night.get("day") != day:
             night = {"day": day, "n": 0}
         # rows with a way back that deletes nothing are restored, never counted as lost
-        deleters = [i for i in p if not self._can_restore(db, self.state.get(db, i))]
+        deleters = [i for i in p if not self._restore_first(db, self.state.get(db, i), now)]
         mass = len(deleters) > self.max_per_night
         if mass:
             if destructive and night.get("mass") != day:
@@ -685,11 +698,12 @@ class Redownload:
         if not self.l_ok(row) and self.l_foreign(row):
             return self._l_not_ours(db, id, row)  # another file is at L: nothing to confirm, restore or delete
         ent = self.pending(db).get(id) or {}
-        can_restore = self._can_restore(db, row)
+        can_restore = self._restore_first(db, row, now)
         day = self._day(now)
         # confirming is a full STAT of the NZB on every provider: no more than the guards need.
-        # While the second look is not due, while a restore of the row runs or waits out its back-off,
-        # and (a row that can only be deleted) on a day without a night to delete on, it is not asked.
+        # While the second look is not due, while a restore of the row runs, and (a row that can only
+        # be deleted, which a row whose restore failed is until the restore's back-off ends) on a day
+        # without a night to delete on, it is not asked more than once.
         first = ent.get("gone_since")
         if first is not None and now < float(first) + self.confirm_delay_s:
             return self._defer(db, id, now, float(first) + self.confirm_delay_s - now,
@@ -875,7 +889,8 @@ class Redownload:
 
     def _restore_wait(self, db, id, now):
         """Before the confirm: a restore of the row that ended well ("dropped"), runs or waits out its
-        back-off ("wait"); None when the restore route may be taken (again)."""
+        back-off ("wait"); None when the restore route may be taken (again). `_act` asks it only for a
+        row `_restore_first` keeps on the restore: one whose try failed lately goes to the arr instead."""
         rs = self._restores(db).get(id) or {}
         state = rs.get("state")
         if state == "done":

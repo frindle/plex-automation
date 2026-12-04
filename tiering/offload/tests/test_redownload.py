@@ -576,11 +576,22 @@ def test_restore_rows_do_not_count_toward_mass_loss():
 
 
 def test_failed_restore_falls_back_to_the_replacement_release(radarr):
-    w = W(arrs_for(radarr), restore_start=lambda db, row: "started", has_restore=lambda row: True)
-    w.process(LOST_A)
-    for i in range(3):
-        w.rd.restore_result(None, "a", False, "restore refused", now=NOW + 10 + i)
+    calls, started = [], []
+    w = W(arrs_for(radarr), restore_start=lambda db, row: started.append(row["id"]) or "started",
+          has_restore=lambda row: True)
+    w.rd.confirm = lambda db, row: calls.append(1) or w.verdict
+    w.process(LOST_A, trouble=True)  # no night to delete on: the restore is the only way back now
+    assert started == ["a"] and len(calls) == 1 and radarr.deleted == []
+    w.rd.restore_result(None, "a", False, "restore refused", now=NOW + 10)
+    for i in range(1, 60):  # its hour of back-off, still no night: asked once, nothing deleted or restored
+        w.rd.retry_pending(None, NOW + 10 + 60 * i)
+    assert started == ["a"] and len(calls) == 2 and radarr.deleted == []
+    w.rd.retry_pending(None, NOW + 10 + 3601)
+    assert started == ["a", "a"] and len(calls) == 3, "after its back-off the restore is tried again"
+    for i in range(2):
+        w.rd.restore_result(None, "a", False, "restore refused", now=NOW + 3700 + i)
     w.process([], now=NOW + DAY)
+    assert started == ["a", "a"]
     assert radarr.deleted == ["/api/v3/moviefile/10"], "a restore that failed for good is not a way back"
 
 
@@ -988,7 +999,7 @@ def test_another_file_at_l_is_never_restored_over_and_the_restore_tries_are_kept
     assert [e[2]["reason"] for e in w.state.events if e[1] == "redownload_skipped"] == ["another file is at L"]
 
 
-def test_no_full_stat_while_a_restore_runs_or_waits_out_its_back_off(radarr):
+def test_no_full_stat_while_a_restore_runs_and_a_failed_one_hands_the_row_to_the_arr(radarr):
     calls, started = [], []
     w = W(arrs_for(radarr), has_restore=lambda row: True,
           restore_start=lambda db, row: started.append(row["id"]) or "started")
@@ -1000,14 +1011,20 @@ def test_no_full_stat_while_a_restore_runs_or_waits_out_its_back_off(radarr):
         w.rd.retry_pending(None, NOW + 60 * i)
     assert len(calls) == 1, len(calls)
     assert w.state.rows["a"]["state"] == "offloaded" and "a" in w.rd.pending(None)
+    assert radarr.deleted == [] and radarr.commands == []
     t = NOW + 6 * 3600
     w.rd.restore_result(None, "a", False, "restore refused", now=t)
-    for i in range(60):  # its hour of back-off
-        w.rd.retry_pending(None, t + 60 * i)
-    assert len(calls) == 1, len(calls)
     w.verdict = "gone"
-    w.rd.retry_pending(None, t + 3601)
-    assert len(calls) == 2 and started == ["a", "a"], "after the back-off: asked once, restored again"
+    w.rd.retry_pending(None, t + 60)
+    # the failed restore does not leave the confirmed loss missing for its hour of back-off: the row
+    # is confirmed once more and goes to the arr, and the restore is not started again
+    assert len(calls) == 2 and started == ["a"]
+    assert radarr.deleted == ["/api/v3/moviefile/10"]
+    assert radarr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
+    assert "a" not in w.rd.pending(None)
+    for i in range(2, 90):
+        w.rd.retry_pending(None, t + 60 * i)
+    assert len(calls) == 2 and started == ["a"], "a requested row is neither confirmed nor restored again"
 
 
 def test_a_restore_that_ended_well_drops_the_row_without_a_confirm(radarr):
