@@ -79,13 +79,6 @@ func openStub(m *Manifest) (*os.File, error) {
 	return f, nil
 }
 
-// stubFile returns the current stub fd.
-func (h *handle) stubFile() *os.File {
-	h.stubMu.RLock()
-	defer h.stubMu.RUnlock()
-	return h.stub
-}
-
 // headTailStub is the stub fd for a head or tail read: it follows a rebuilt
 // inode too, so a handle that only reads its ends (a scanner, a paused player)
 // does not keep serving the damaged ends the rebuild replaced. The rebuilt stub

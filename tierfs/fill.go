@@ -30,13 +30,6 @@ func newFillView(path string) *fillView {
 	return &fillView{path: path, have: map[int64]struct{}{}}
 }
 
-// reset forgets everything seen so far (the stub it described was replaced).
-func (v *fillView) reset() {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.pos, v.ino, v.partial, v.have, v.failed = 0, 0, nil, map[int64]struct{}{}, false
-}
-
 // refresh reads whatever was appended since the last call.
 // The lock is held from the open on: a reset that comes between the open and
 // the read must not get the lines of a fill file opened before it.
@@ -48,7 +41,7 @@ func (v *fillView) refresh(now time.Time) {
 		if errors.Is(err, os.ErrNotExist) {
 			// The promote removed the file (a new cycle, or it finished): what was listed
 			// in it, and a failed line, no longer stand.
-			v.reset()
+			v.pos, v.ino, v.partial, v.have, v.failed = 0, 0, nil, map[int64]struct{}{}, false // v.mu is held
 		}
 		return
 	}
