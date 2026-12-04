@@ -72,6 +72,8 @@ HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many
 HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
 GONE_NOTE = "L gone: removed by the arr or the user"  # its stub goes after the orphan grace, once the arr is asked again
 ORPHAN_NOTES = ("L replaced", RESTORED_NOTE, GONE_NOTE)  # failed rows whose stub the orphan cleanup may remove
+# ops.REASON_OTHER_ID_LINK: a promote waits because L holds another tracked row's link
+SHUFFLE_REASON = "L is another offloaded id's link; promote waits"
 GRAB_QUEUE_CACHE = 60.0  # one read of the arr queues serves the demote candidates for this long
 GRAB_QUEUE_FAIL_CACHE = 600.0  # a read that failed (a hung arr) is not repeated for this long
 ARR_IMPORT_EVERY = 600.0  # the arrs' queues are read for finished downloads awaiting import this often
@@ -88,7 +90,7 @@ ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_fail
                 "substitute_arr_unsettled", "substitute_plex_unsettled",
                 "promote_disk_full", "promote_write_error", "promote_stub_unrepairable")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
-                             "substitute_hash_gave_up")  # alerted once per id, ever
+                             "substitute_hash_gave_up", "l_shuffle")  # alerted once per id, ever
 REPLACE_COOLDOWN_S = 6 * 3600.0  # a row a background replace was tried for waits this long for the next try
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
@@ -577,6 +579,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         return ops.restore_from_path(db, row["id"], importer, reader, apply=apply,
                                      path_map=cfg.path_map, keep_name=keep_name,
                                      notify=notify_mod.notify_from_env(),
+                                     tierfs_mount=cfg.tierfs_mount or None,
                                      stat_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
                                      else stat_nzb,
                                      fix_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
@@ -2041,6 +2044,7 @@ class Runner:
         self._superseded_n = 0
         self._gone_due: list = []
         self._gone_overdue = 0
+        tracked = {str(r["id"]) for r in rows}
         for row in rows:
             if row["state"] != "offloaded" or row["id"] in self.promote_running:
                 continue
@@ -2067,6 +2071,13 @@ class Runner:
                 got = None
             # by name, as ops does: a mount spelled another way still counts
             if got is not None and os.path.basename(got) == f"{row['id']}{ext}":
+                continue
+            other = os.path.splitext(os.path.basename(got))[0] if got is not None else ""
+            if other and other != str(row["id"]) and other in tracked:
+                # another tracked row's tierfs link (an arr rename shuffle, a name swap): not
+                # new media at L. Failing the row as replaced would let the orphan cleanup free
+                # the stub that this row's own link, now at another path, still serves.
+                self._once("l_shuffle", row["id"], other=other)
                 continue
             if not self.cfg.apply:
                 log.warning("dry run: would mark %s failed, L replaced (%s)", row["id"], disk)
@@ -2632,7 +2643,10 @@ class Runner:
             if row is None:
                 return None
             log.warning("restore %s from the restore path (%s)", id, why)
-            res = self.deps.restore(db, row, True, keep_name)
+            # the restore moves the row's players onto the new file: until it ends they keep
+            # waiting on the stub, and no `failed` marker is written (a switch does the same)
+            with self._grab(db, id):
+                res = self.deps.restore(db, row, True, keep_name)
         except Exception as e:
             log.error("restore %s raised %s: %s", id, type(e).__name__, e)
             self._alert("restore_failed", id, why=why, reason=f"{type(e).__name__}: {e}")
@@ -3552,6 +3566,9 @@ class Runner:
             return
         log.warning("%s %s not done: %s (state=%s)", what, id, res.reason, res.state)
         self._backoff(id, what, res.reason)
+        if what == "promote" and res.reason == SHUFFLE_REASON:
+            # the promote waits as long as another row's link holds L: someone must look
+            self._once("l_shuffle", id)
         if res.state == "failed":
             self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}")
             self._alert(f"{what}_failed", id, reason=res.reason)
