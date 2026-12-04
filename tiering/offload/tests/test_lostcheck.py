@@ -61,6 +61,27 @@ def test_reimport_with_another_size_is_unsure(tmp_path):
     assert verdict == "unsure"
 
 
+class FailingImporter(Importer):
+    def import_nzb(self, raw, name):
+        raise RuntimeError("altmount cannot import it")
+
+
+def test_a_404_that_cannot_be_reimported_is_gone_when_the_articles_are_gone_everywhere(tmp_path):
+    """Takedown: AltMount's import is gone and importing again fails because no provider has the articles."""
+    r = row(tmp_path)
+    gone = {"primary": "missing", "secondary": "missing"}
+    v = run(tmp_path, FakeState([r]), r, Reader(missing={"/remote/old.mkv"}), FailingImporter(),
+            stat_nzb=lambda p: gone, recheck=lambda *a: "right")
+    assert v == "gone"
+
+
+def test_a_404_that_cannot_be_reimported_with_the_articles_present_is_unsure(tmp_path):
+    r = row(tmp_path)
+    v = run(tmp_path, FakeState([r]), r, Reader(missing={"/remote/old.mkv"}), FailingImporter(),
+            recheck=lambda *a: "right")
+    assert v == "unsure"
+
+
 def test_missing_articles_on_every_provider_is_gone(tmp_path):
     r = row(tmp_path)
     assert run(tmp_path, FakeState([r]), r, Reader(), stat_nzb=lambda p: {"primary": "missing", "secondary": "missing"}) == "gone"

@@ -46,7 +46,9 @@ def failed_offset(state, db, row):
 
 
 def ensure_remote(db, row, *, state, reader, importer, manifest_dir, read_nzb):
-    """"present", "reimported" or "unsure". An AltMount 404 for the row's remote path means
+    """"present", "reimported", "absent" or "unsure". "absent": the import is gone and importing it again
+    failed (AltMount cannot make it from the NZB, as when the articles are taken down): no chunk can be
+    read, so only the article check can say anything. An AltMount 404 for the row's remote path means
     the import is gone (a database reset, a cleanup): the stored NZB is imported again,
     the size checked, and the row and its manifest are pointed at the new path."""
     remote = row.get("remote_path")
@@ -68,7 +70,7 @@ def ensure_remote(db, row, *, state, reader, importer, manifest_dir, read_nzb):
         size = reader.size(new)
     except Exception as e:  # noqa: BLE001
         log.error("%s: the import is gone and importing it again failed: %s", row["id"], type(e).__name__)
-        return "unsure"
+        return "absent"
     if int(size) != int(row.get("size") or -1):
         log.error("%s: imported again, but the size differs from the row's", row["id"])
         return "unsure"
@@ -191,14 +193,14 @@ def confirm(db, row, *, state, reader, importer, manifest_dir, stat_nzb, recheck
                             manifest_dir=manifest_dir, read_nzb=read_nzb)
         if got == "reimported":
             return "readable"
-        if got != "present":
+        if got not in ("present", "absent"):
             return "unsure"
         per = _stat_each(stat_nzb, row["nzb_path"]) if row.get("nzb_path") else {}
         if any(v["nzb_bad"] for v in per.values()):
             # the NZB on disk does not parse: no article was asked, so nothing says the copy is gone
             log.error("%s: the stored NZB does not parse; the lost copy is judged by a read alone", row["id"])
             state.log_event(db, row["id"], "nzb_corrupt", {"reason": "the stored NZB does not parse"})
-            if recheck is None:
+            if recheck is None or got == "absent":
                 return "unsure"
             out = recheck(db, row, failed_offset(state, db, row))
             return "readable" if (out is True or out == "right") else "unsure"
@@ -214,8 +216,8 @@ def confirm(db, row, *, state, reader, importer, manifest_dir, stat_nzb, recheck
                 # or the providers named none (an NZB that is not one): lost unless a twin is live
                 return "unsure" if _twin_live(row, stat_nzb) else "gone"
             # every article is on some provider: the copy is whole; the chunk read decides
-        if recheck is None:
-            return "unsure"
+        if recheck is None or got == "absent":
+            return "unsure"  # (absent: there is no import to read, so the articles alone cannot clear it)
         out = recheck(db, row, failed_offset(state, db, row))
         if out is True or out == "right":
             return "readable"
