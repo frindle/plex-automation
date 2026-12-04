@@ -1038,6 +1038,8 @@ def release_usenet(io, doc, h, e, t, entry, now, cfg, c):
         return False
     if not t.get('in_history'):
         if cfg.mode == 'off':                           # the feature is off: back to the *arr, as for a torrent
+            if _throttle_holds(io, h, c):               # its upgrade drop is pending or being decided: not moved
+                return False
             try:
                 io.set_label(h, e.get('label') or '')
             except Exception:  # noqa: BLE001

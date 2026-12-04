@@ -307,7 +307,11 @@ def test_monthly_scheduler_skips_when_lane_full(monkeypatch):
     monkeypatch.setattr(aw, '_load_upgrade_state', lambda: {})
     monkeypatch.setattr(aw, '_save_upgrade_state', lambda st: None)
     ran = []
-    monkeypatch.setattr(aw, 'monthly_upgrade_cycle', lambda svc, limit=None: ran.append((svc, limit)))
+    # The real monthly_upgrade_cycle takes missing_only; every poll runs the missing half first (never capped by
+    # the lane), and the upgrade half only with free lane slots.
+    monkeypatch.setattr(aw, 'monthly_upgrade_cycle',
+                        lambda svc, limit=None, missing_only=False: ran.append((svc, limit, missing_only)))
+    missing = ('radarr', None, True)
 
     class Stop(Exception):
         pass
@@ -317,27 +321,24 @@ def test_monthly_scheduler_skips_when_lane_full(monkeypatch):
     monkeypatch.setattr(aw.time, 'sleep', stop)
 
     def poll():
+        ran.clear()
         try:
             aw.monthly_search_scheduler()
         except Stop:
             pass
-    poll()
-    assert ran == []
-    # Refill: one free slot -> the pass may search one item.
+        return list(ran)
+    assert poll() == [missing]                             # lane full: upgrade half skipped, missing half runs
+    # Refill: one free slot -> the upgrade pass may search one item.
     monkeypatch.setattr(aw, 'upgrade_lane_count', lambda: 29)
-    poll()
-    assert ran == [('radarr', 1)]
+    assert poll() == [missing, ('radarr', 1, False)]
     monkeypatch.setattr(aw, 'upgrade_lane_count', lambda: 0)
-    poll()
-    assert ran[-1] == ('radarr', 30)
-    # Deluge can't report the lane: skip, never search blind.
+    assert poll() == [missing, ('radarr', 30, False)]
+    # Deluge can't report the lane: the upgrade half never searches blind.
     monkeypatch.setattr(aw, 'upgrade_lane_count', lambda: None)
-    poll()
-    assert len(ran) == 2
+    assert poll() == [missing]
     # Cap off: no lane read at all, full-size pass.
     monkeypatch.setattr(aw, 'UPGRADE_LANE_MAX', 0)
-    poll()
-    assert ran[-1] == ('radarr', None)
+    assert poll() == [missing, ('radarr', None, False)]
 
 
 # ── schedulers across restarts ───────────────────────────────────────────────

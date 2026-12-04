@@ -256,7 +256,8 @@ def test_scheduler_searches_missing_only_when_sab_unreadable(world, monkeypatch)
     deluge_lane(world, 1)
     with pytest.raises(Stop):
         aw.monthly_search_scheduler()
-    assert ran[1:] == [('sonarr', 1, False)]     # 3 cap - 1 deluge - 1 usenet; the services alternate
+    # The missing half runs first, uncapped; then the upgrade half: 3 cap - 1 deluge - 1 usenet; the services alternate
+    assert ran[1:] == [('sonarr', None, True), ('sonarr', 1, False)]
 
 
 def test_finished_job_leaves_the_lane(world):
