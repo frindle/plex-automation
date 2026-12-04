@@ -92,6 +92,31 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 			}
 		}
 	}
+	if v := strings.TrimSpace(getenv("TIERFS_PLAYER_COMMS")); v != "" {
+		for _, n := range strings.Split(v, ",") {
+			if n = strings.TrimSpace(n); n != "" {
+				c.PlayerComms = append(c.PlayerComms, n)
+			}
+		}
+	}
+	if v := getenv("TIERFS_BG_BYTES_PER_DAY"); v != "" {
+		n, err := ParseSize(v)
+		if err != nil {
+			return c, fmt.Errorf("TIERFS_BG_BYTES_PER_DAY: %w", err)
+		}
+		if n == 0 {
+			n = -1 // zero means no background remote reads, not the default
+		}
+		c.BgBytesPerDay = n
+	}
+	c.BgBudgetFile = strings.TrimSpace(getenv("TIERFS_BG_BUDGET_FILE"))
+	if v := getenv("TIERFS_FILL_STALL_S"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return c, errors.New("TIERFS_FILL_STALL_S must be a positive number of seconds")
+		}
+		c.FillStall = time.Duration(n) * time.Second
+	}
 	if v := getenv("TIERFS_WAIT_S"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {

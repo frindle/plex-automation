@@ -107,14 +107,15 @@ tierfs reads the remote at `${TIERFS_REMOTE_BASE}` + `remote_path`. The credenti
   - **Reader class:** each FUSE request carries the caller's pid.
     - tierfs reads `/proc/<pid>/comm` and the parent's `comm`, cached per pid. `comm` is cut to 15 characters.
     - The reader is *background* when either name is in `TIERFS_BACKGROUND_COMMS` (comma list, default `Plex Media Scan,watch-align`). That covers the scan, match, analysis, deep analysis, chapter thumbnails, credits and voice-activity scanner jobs, and the webhook's audio matching before an upgrade (`watch-align`, ffmpeg under another name).
-    - A `Plex Transcoder` started by the server is also *background* when its command line is one of Plex's analysis jobs: loudness (`-f null -`), intro and credits marker audio (written under `Transcode/Detection/`) or voice activity (`track-NNNN.wav`). One that names any other muxer is a client stream or a sync, so a *player*.
+    - A `Plex Transcoder` started by the server is also *background* when its command line is one of Plex's analysis jobs: loudness (`-f null -`), intro and credits marker audio (written under `Transcode/Detection/`) or voice activity (`track-NNNN.wav`). One that names any other muxer is a client stream or a sync, so a *stream*.
     - A reader whose name is in `TIERFS_STREAM_COMMS` (comma list, default `Plex Media Server,Plex Transcoder,Plex DLNA Server`) and is not background is a *stream*: Plex serving a client.
-    - Every other reader, including a pid or command line it cannot read, is a *player*.
+    - A reader whose name is in `TIERFS_PLAYER_COMMS` (comma list, default empty) and is neither of the above is a *player*: another program the operator plays through.
+    - Every other reader (a backup or checksum job, a subtitle sync, an arr's ffprobe, another media server), including a pid it cannot read, is treated as *background*: it reads the middle from the remote, never waits for a promote and never writes a `want`. Otherwise one nightly read of the library would block for up to `TIERFS_WAIT_S` per file and promote every file it touched.
     - tierfs runs with `pid: host`, so it can see the pids of Plex processes in other containers.
   - **Background reads** use the remote stream below, unchanged, and write `remote_read` as before.
   - **Player reads** of the middle come only from the stub, and only for chunks listed in the fill file `${TIERFS_MANIFESTS}/<id>.fill` (see **Promote order**). A read whose chunks are not listed yet waits:
     - On the first wait of a handle, tierfs writes a `want` event with `"offset"` set to the chunk start. It writes another whenever the wanted offset falls outside the 64 MiB after the last `want` of that handle.
-    - Pre-warm: a *stream* writes a `want` at `head_len` on the first read of a handle, so the promote starts when play starts and has the whole head (20 minutes or more) to get ahead of the player. Any other player writes it once a read reaches `0.75 * head_len`.
+    - Pre-warm: a *stream* writes a `want` at `head_len` on the first read of a handle, so the promote starts when play starts and has the whole head (20 minutes or more) to get ahead of the player. A listed *player* writes it once a read reaches `0.75 * head_len`.
     - The read is answered as soon as the fill file lists its chunks. tierfs watches the file, polling at least every 200 ms.
     - A `failed <offset>` line in the fill file returns EIO at once.
     - Otherwise, EIO only after `TIERFS_WAIT_S` (default 900) with no new line in the fill file. There is no limit while the fill file keeps growing.

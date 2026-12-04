@@ -23,8 +23,15 @@ var (
 	errFillFailed  = errors.New("promote failed")
 	errWaitTimeout = errors.New("no progress from the promote")
 	errNoData      = errors.New("range is not on disk and nothing is filling it")
+	// errFillStalled: the promote has listed nothing new for TIERFS_FILL_STALL_S (no runner, or a
+	// crash loop). The read goes to the remote instead of waiting out TIERFS_WAIT_S.
+	errFillStalled = errors.New("the promote is not making progress")
 	errStubMoved   = errors.New("the stub was replaced")
 )
+
+// stallMemory is how long a stalled promote is remembered: reads in that time go to the
+// remote at once instead of each waiting out the stall again, until the fill file moves.
+const stallMemory = 10 * time.Minute
 
 // Linux lseek whence values. They are fixed numbers there; the syscall package
 // does not export them for every platform tierfs builds on.
@@ -124,7 +131,9 @@ func (h *handle) manifestGone() bool {
 }
 
 // readPlayerMid serves a middle read from the stub, once the promote has
-// listed every chunk it touches.
+// listed every chunk it touches. It reports true when the bytes came from the remote: nothing is
+// filling the file any more (U7), or the stub this handle holds was replaced and then its name went
+// too (the promote finished), so the verified remote has them.
 //
 // The fill listing is only good for the stub it was read for. A rebuild (the
 // promote's repair of a damaged head or tail, or the restub command) removes
@@ -135,17 +144,20 @@ func (h *handle) manifestGone() bool {
 // the file held decides: the promote writes only checked chunks, so a range it
 // holds with no hole is the file's data; else the handle moves to the new
 // stub, drops the listing and waits for the new one.
-func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) error {
+func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, error) {
 	n := int64(len(p))
 	first, last := h.ck.alignDown(off), h.ck.alignDown(off+n-1)
 	for {
 		if h.closed.Load() {
-			return errHandleClosed
+			return false, errHandleClosed
 		}
 		f := h.stubFile()
 		if !h.allDone.Load() || h.holeIn(f, off, n) {
 			if err := h.waitChunks(ctx, f, first, last, off, n); err != nil && !errors.Is(err, errStubMoved) {
-				return err
+				if errors.Is(err, errFillStalled) || (errors.Is(err, errNoData) && h.stubAt(f) == stubOrphaned) {
+					return true, h.readMid(ctx, p, off, false)
+				}
+				return false, err
 			}
 		}
 		// A stat and an fstat tell a replaced stub; SEEK_DATA runs only then, as on ZFS it
@@ -153,14 +165,19 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) error {
 		at := h.stubAt(f)
 		if at == stubSame {
 			_, err := f.ReadAt(p, off)
-			return err
+			return false, err
 		}
 		if testHookStubReplaced != nil {
 			testHookStubReplaced(h)
 		}
 		if !h.holeIn(f, off, n) {
 			_, err := f.ReadAt(p, off)
-			return err
+			return false, err
+		}
+		if at == stubOrphaned {
+			// The file this handle holds was replaced and nothing names it now: the promote
+			// finished. The held inode still has holes, so the verified remote has the bytes.
+			return true, h.readMid(ctx, p, off, false)
 		}
 		if at == stubReplaced && h.switchStub(f) {
 			continue
@@ -169,7 +186,7 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) error {
 			continue // a concurrent read (kernel readahead) switched first: wait on its file
 		}
 		h.srv.m.WaitFailed.Add(1)
-		return errNoData
+		return false, errNoData
 	}
 }
 
@@ -251,6 +268,14 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		return nil
 	}
 	srv := h.srv
+	if sa := h.stalledAt.Load(); sa != 0 && time.Since(time.Unix(0, sa)) < stallMemory && !h.fill.lastProgress().After(time.Unix(0, sa)) {
+		// The promote was found stalled a moment ago and has listed nothing since: do not wait it
+		// out again. The want still goes out, so a runner that comes back picks it up.
+		if miss, ok := h.firstMissing(first, last); ok {
+			h.sendWant(miss, true)
+		}
+		return errFillStalled
+	}
 	start, sent := now, now
 	srv.m.WaitReads.Add(1)
 	srv.m.WaitingReads.Add(1)
@@ -286,6 +311,11 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		since := start
 		if lp := h.fill.lastProgress(); lp.After(since) {
 			since = lp
+		}
+		if st := srv.cfg.FillStall; st > 0 && st < srv.cfg.WaitTimeout && time.Since(since) >= st {
+			srv.m.FillStalls.Add(1)
+			h.stalledAt.Store(time.Now().UnixNano())
+			return errFillStalled
 		}
 		if time.Since(since) >= srv.cfg.WaitTimeout {
 			srv.m.WaitTimeouts.Add(1)

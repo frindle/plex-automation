@@ -188,7 +188,7 @@ func scanManifests(dir string, roots []string, prev map[string]*cached) (good ma
 	next = map[string]*cached{}
 	for _, e := range ents {
 		n := e.Name()
-		if e.IsDir() || !strings.HasSuffix(n, ".json") {
+		if e.IsDir() || !strings.HasSuffix(n, ".json") || n == DefaultBgBudgetFile {
 			continue // temp files from atomic writes do not end in .json
 		}
 		fi, err := e.Info()
