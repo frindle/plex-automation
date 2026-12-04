@@ -14,8 +14,8 @@ import json
 import logging
 import sqlite3
 import threading
-import urllib.parse
 import time
+import urllib.parse
 
 log = logging.getLogger(__name__)
 
