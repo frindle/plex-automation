@@ -48,8 +48,14 @@ type Config struct {
 	// bg_budget.json in the manifests folder.
 	BgBudgetFile string
 	// FillStall: a player waiting on the promote with no new fill line for this long reads the
-	// remote instead (0: 30s; ignored when it is not below WaitTimeout).
+	// remote instead (0: 10s; ignored when it is not below WaitTimeout).
 	FillStall time.Duration
+	// NoFill: a player that has waited this long with no fill file at all (no promote started)
+	// reads the remote instead (0: 3s).
+	NoFill time.Duration
+	// RunnerPauseFile: while it exists, a player read that would wait on the promote goes to
+	// the remote at once ("": off).
+	RunnerPauseFile string
 }
 
 type entry struct {
@@ -67,6 +73,10 @@ type Server struct {
 	ev       *EventLog
 	class    *classifier
 	bgBudget *byteBudget
+
+	pauseMu  sync.Mutex // guards the cached pause-file check
+	pauseChk time.Time
+	pauseOn  bool
 
 	reloadMu sync.Mutex
 	mu       sync.RWMutex
@@ -116,7 +126,10 @@ func New(cfg Config) (*Server, error) {
 		cfg.BgBytesPerDay = DefaultBgBytesPerDay
 	}
 	if cfg.FillStall <= 0 {
-		cfg.FillStall = 30 * time.Second
+		cfg.FillStall = 10 * time.Second
+	}
+	if cfg.NoFill <= 0 {
+		cfg.NoFill = 3 * time.Second
 	}
 	if cfg.BgBudgetFile == "" {
 		cfg.BgBudgetFile = filepath.Join(cfg.Manifests, DefaultBgBudgetFile)

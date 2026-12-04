@@ -84,6 +84,9 @@ it never waits for a promote and never asks for one.
 - A player whose wait sees no progress in the fill file for `TIERFS_FILL_STALL_S`
   reads from the remote instead of waiting out `TIERFS_WAIT_S`; the want stays
   out, and reads go back to the stub once the promote lists chunks again.
+  The same goes for a player that has waited `TIERFS_NOFILL_S` with no fill file
+  at all (no promote started), and, at once, while `TIERFS_RUNNER_PAUSE_FILE` exists
+  (checked at most once a second; the want still goes out for a runner that resumes).
 - A pending manifest has no chunk hashes, so a chunk that is all zeros is
   fetched once more and then served (real media can hold a long zero run);
   `tierfs_pending_zero_runs_total` counts them.
@@ -109,7 +112,9 @@ it never waits for a promote and never asks for one.
 | `TIERFS_PLAYER_COMMS` | none | Comma list of process names (`comm`, 15 characters) of other players that wait for the promote and ask for it once a read is 75% of the way through the head. Only the process that opens the file counts: a client that reads the library over SMB or NFS shows up as `smbd` or `nfsd`, and listing those would make every file copy over the share a promote, so list a name only when the player runs on this host. A reader that is not listed here, as a stream or as background reads the middle from the remote and never starts a promote. The trade-off: an unlisted reader gets the scanner's remote path. It has no twin fallback, it gets EIO when the first copy is gone or bad, and it takes remote stream slots (`TIERFS_MAX_STREAMS`) and bandwidth that Plex scans use. |
 | `TIERFS_BG_BYTES_PER_DAY` | `100GiB` | Remote bytes the background readers (the scanner and Plex's analysis jobs: preview thumbnails, intro and credit detection, loudness, deep analysis, chapter thumbnails, and Optimize, which writes under a `Plex Versions` folder) and the unlisted readers (subtitle sync, backup tools, an arr's ffprobe) may fetch from the provider per UTC day. It counts what the remote sent, pre-warm included, not what the reader got. When it is spent their middle reads fail at once with EIO, open no remote stream and write no want, so a library-wide Analyze cannot move terabytes from the provider; head and tail reads are local and keep working. Plex streams (a download or sync conversion is a stream), listed players and `watch-align` are never refused. A read in flight can overshoot by its stream's read-ahead (`TIERFS_READAHEAD`). `0`: no remote reads for them at all. The count is kept across restarts in `TIERFS_BG_BUDGET_FILE`. See `tierfs_bg_budget_left_bytes` and `tierfs_bg_budget_refused_total`. |
 | `TIERFS_BG_BUDGET_FILE` | `bg_budget.json` in `TIERFS_MANIFESTS` | Where the day's count is kept, as `{"day": "YYYY-MM-DD", "spent_bytes": n, "limit_bytes": n}` (UTC). A file of an earlier day counts as zero; one that cannot be read counts as spent. The runner's separate `bg_reads` counter (whole-file reads it starts) is a different budget and is not merged with this one. |
-| `TIERFS_FILL_STALL_S` | `30` | Seconds a player waits on a promote whose fill file makes no progress before the read comes from the remote instead (a runner that is down, or in a crash loop). The want stays out for a runner that comes back. Must be shorter than `TIERFS_WAIT_S` to apply. See `tierfs_fill_stalls_total`. |
+| `TIERFS_FILL_STALL_S` | `10` | Seconds a player waits on a promote whose fill file makes no progress before the read comes from the remote instead (a runner that is down, or in a crash loop). The want stays out for a runner that comes back. Must be shorter than `TIERFS_WAIT_S` to apply. See `tierfs_fill_stalls_total`. |
+| `TIERFS_NOFILL_S` | `3` | Seconds a player waits with no fill file at all (no promote has started) before the read comes from the remote; with a fill file only the stall rule applies. Counted in `tierfs_fill_stalls_total`. |
+| `TIERFS_RUNNER_PAUSE_FILE` | empty (off) | While this file exists, a player read that would wait on the promote goes to the remote at once; the want is still written. See `tierfs_paused_remote_reads_total`. |
 | `TIERFS_WAIT_S` | `900` | Seconds a player read waits with no new line in the fill file before it gets EIO. |
 
 Manifests that are invalid are skipped with a log line. If a manifest is
@@ -131,7 +136,7 @@ file).
 `tierfs_waiting_reads`, `tierfs_wait_reads_total`, `tierfs_wait_timeouts_total`,
 `tierfs_wait_failed_total`, `tierfs_want_events_total`,
 `tierfs_bytes_remote_background_total`, `tierfs_bytes_remote_other_total`,
-`tierfs_bg_budget_refused_total`, `tierfs_bg_budget_left_bytes`, `tierfs_fill_stalls_total`, `tierfs_pending_zero_runs_total`,
+`tierfs_bg_budget_refused_total`, `tierfs_bg_budget_left_bytes`, `tierfs_fill_stalls_total`, `tierfs_paused_remote_reads_total`, `tierfs_pending_zero_runs_total`,
 `tierfs_manifests` and the histogram `tierfs_remote_ttfb_seconds`.
 
 ## Running it

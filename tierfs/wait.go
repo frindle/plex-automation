@@ -23,8 +23,8 @@ var (
 	errFillFailed  = errors.New("promote failed")
 	errWaitTimeout = errors.New("no progress from the promote")
 	errNoData      = errors.New("range is not on disk and nothing is filling it")
-	// errFillStalled: the promote has listed nothing new for TIERFS_FILL_STALL_S (no runner, or a
-	// crash loop). The read goes to the remote instead of waiting out TIERFS_WAIT_S.
+	// errFillStalled: the promote has listed nothing new for TIERFS_FILL_STALL_S, never started in
+	// TIERFS_NOFILL_S, or the runner is paused (no runner, or a crash loop). The read goes to the remote instead of waiting out TIERFS_WAIT_S.
 	errFillStalled = errors.New("the promote is not making progress")
 	errStubMoved   = errors.New("the stub was replaced")
 )
@@ -62,6 +62,20 @@ func (h *handle) holeIn(f *os.File, off, n int64) bool {
 		pos = hs
 	}
 	return false
+}
+
+// runnerPaused reports whether the runner's pause file exists, looked at most once a second.
+func (s *Server) runnerPaused() bool {
+	if s.cfg.RunnerPauseFile == "" {
+		return false
+	}
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
+	if now := time.Now(); now.Sub(s.pauseChk) >= time.Second {
+		_, err := os.Stat(s.cfg.RunnerPauseFile)
+		s.pauseOn, s.pauseChk = err == nil, now
+	}
+	return s.pauseOn
 }
 
 func (h *handle) fillFileExists() bool {
@@ -268,6 +282,14 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		return nil
 	}
 	srv := h.srv
+	if srv.runnerPaused() {
+		// No promote will start: skip the wait. The want still goes out for a runner that resumes.
+		if miss, ok := h.firstMissing(first, last); ok {
+			h.sendWant(miss, true)
+		}
+		srv.m.PausedRemote.Add(1)
+		return errFillStalled
+	}
 	if sa := h.stalledAt.Load(); sa != 0 && time.Since(time.Unix(0, sa)) < stallMemory && !h.fill.lastProgress().After(time.Unix(0, sa)) {
 		// The promote was found stalled a moment ago and has listed nothing since: do not wait it
 		// out again. The want still goes out, so a runner that comes back picks it up.
@@ -311,6 +333,13 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		since := start
 		if lp := h.fill.lastProgress(); lp.After(since) {
 			since = lp
+		}
+		if nf := srv.cfg.NoFill; nf > 0 && nf < srv.cfg.WaitTimeout && time.Since(start) >= nf && !h.fillFileExists() {
+			// No promote has started (the runner is down). Like a stall, and remembered the same
+			// way until the fill file lists chunks.
+			srv.m.FillStalls.Add(1)
+			h.stalledAt.Store(time.Now().UnixNano())
+			return errFillStalled
 		}
 		if st := srv.cfg.FillStall; st > 0 && st < srv.cfg.WaitTimeout && time.Since(since) >= st {
 			srv.m.FillStalls.Add(1)

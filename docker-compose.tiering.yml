@@ -108,7 +108,11 @@ services:
       # Remote bytes per UTC day for the scanner, analysis jobs, Optimize and unlisted readers (0: none).
       TIERFS_BG_BYTES_PER_DAY: "${TIERFS_BG_BYTES_PER_DAY:-100GiB}"
       # Seconds a player waits on a promote that makes no progress before reading from the remote.
-      TIERFS_FILL_STALL_S: "${TIERFS_FILL_STALL_S:-30}"
+      TIERFS_FILL_STALL_S: "${TIERFS_FILL_STALL_S:-10}"
+      # No fill file after this many seconds: no promote has started, so the read goes to the remote.
+      TIERFS_NOFILL_S: "${TIERFS_NOFILL_S:-3}"
+      # While the runner's pause file exists, player reads go to the remote at once.
+      TIERFS_RUNNER_PAUSE_FILE: "${SUPERVISE_PAUSE_FILE:-/state/runner.paused}"
       PLEX_URL: "${TIERING_PLEX_URL:?set TIERING_PLEX_URL in .env}"
       PLEX_TOKEN: "${PLEX_TOKEN}"
       # On Deck and in-progress are per Plex account. Other users' tokens are found through
