@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -133,7 +134,7 @@ func TestWaitFillFileProgressIgnoresNoFill(t *testing.T) {
 	w.promoteChunk(t, w.m.HeadLen) // the promote has started
 	h := w.open(t)
 	off := w.m.HeadLen + 5*w.m.ChunkSize
-	done := make(chan error, 1)
+	done := make(chan syscall.Errno, 1)
 	go func() { _, e := w.readAs(ctxPid(streamPid), h, off, 4096); done <- e }()
 	for i := int64(1); i < 4; i++ { // well past NOFILL, a line every 150 ms
 		time.Sleep(150 * time.Millisecond)
