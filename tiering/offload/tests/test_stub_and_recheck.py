@@ -68,3 +68,70 @@ def test_recheck_fails_when_every_read_is_bad(offloaded, monkeypatch):
     assert not ops.recheck_chunk(row, down, 12 * MIB, mdir, pauses=(0.0, 1.0))
     # an offset in the head is no chunk of the middle: it cannot be told, so False
     assert not ops.recheck_chunk(row, FakeReader(env.data), 0, mdir)
+
+
+def test_recheck_verdict_tells_wrong_bytes_from_an_unreadable_copy(offloaded, monkeypatch):
+    env = offloaded
+    monkeypatch.setattr(ops, "_sleep", lambda s: None)
+    row = st.get(env.db, ID)
+    mdir = str(env.root / "manifests")
+    v = ops.recheck_chunk_verdict
+    assert v(row, FakeReader(env.data), 12 * MIB, mdir) == "right"
+    assert v(row, FakeReader(env.data, corrupt_at=12 * MIB + 5), 12 * MIB, mdir, pauses=(0.0, 1.0)) == "wrong"
+    # every read raised: nothing is known about the bytes
+    assert v(row, FakeReader(env.data, fail_times=99), 12 * MIB, mdir, pauses=(0.0, 1.0)) == "unknown"
+    assert v(row, FakeReader(env.data), 0, mdir) == "unknown"  # an offset in the head: no chunk
+    assert v(row, FakeReader(env.data), 12 * MIB, str(env.root / "nowhere")) == "unknown"  # no manifest
+
+
+def test_mismatch_pause_stops_on_abort_and_after_the_copy_deadline(monkeypatch):
+    import threading
+
+    class R:
+        def __init__(self):
+            self.n = 0
+
+        def read_range(self, path, off, n):
+            self.n += 1
+            return b"x" * n
+    slept = []
+    monkeypatch.setattr(ops, "_sleep", slept.append)
+    # a cancelled promote does not sit out the pause
+    ab = threading.Event()
+    ab.set()
+    with pytest.raises(ops._Aborted):
+        ops._fetch_from(R(), "/r", 0, 4, b"\0" * 32, 5.0, abort=ab)
+    ab2 = threading.Event()
+    waited = []
+    ab2.wait = lambda t=None: (waited.append(t), True)[1]  # the pause is the abort's wait: set during it
+    r = R()
+    with pytest.raises(ops._Aborted):
+        ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 50.0, abort=ab2, mismatch_pauses=(2.0, 10.0, 30.0))
+    assert waited == [2.0] and slept == [] and r.n == 1
+    # the copy's own time is used up: no more re-reads
+    clock = iter([100.0, 200.0, 300.0, 400.0])
+    monkeypatch.setattr(ops, "_mono", lambda: next(clock))
+    r = R()
+    with pytest.raises(ops.ChunkMismatch):
+        ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 30.0, mismatch_pauses=(2.0, 10.0, 30.0))
+    assert r.n == 1 and slept == []
+
+
+def test_a_mismatch_pause_never_runs_past_the_copys_time_budget(monkeypatch):
+    import threading
+    class R:
+        def read_range(self, p, off, n):
+            return b"x" * n
+    now = [100.0]
+    monkeypatch.setattr(ops, "_mono", lambda: now[0])
+    ab = threading.Event()
+    waited = []
+
+    def wait(t=None):
+        waited.append(t)
+        now[0] += t
+        return False
+    ab.wait = wait
+    with pytest.raises(ops.ChunkMismatch):
+        ops._fetch_from(R(), "/r", 0, 4, b"\0" * 32, 5.0, abort=ab, mismatch_pauses=(2.0, 10.0, 30.0))
+    assert waited and all(w <= 5.0 for w in waited) and sum(waited) <= 5.0, waited

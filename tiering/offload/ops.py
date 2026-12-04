@@ -1884,10 +1884,20 @@ def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_firs
     raise _Aborted()  # no copy at all (not reached: a promote always has remote_path)
 
 
-def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None):
+MISMATCH_PAUSES = (2.0, 10.0, 30.0)  # waits before the re-reads of a chunk that hashed wrong
+
+
+def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
+                mismatch_pauses=None):
     """One chunk from one copy, checked against the chunk list. A fetch error is retried
-    with backoff for up to retry_s; a second hash mismatch raises ChunkMismatch."""
+    with backoff for up to retry_s. A hash mismatch is re-read after each of
+    `mismatch_pauses` (AltMount zero-fills a segment it did not fetch in time and still
+    answers 206, so a wrong read can pass); the one after the last pause raises
+    ChunkMismatch."""
+    if mismatch_pauses is None:
+        mismatch_pauses = MISMATCH_PAUSES
     deadline, delay, bad = None, 1.0, 0
+    started = _mono()
     while True:
         if abort is not None and abort.is_set():
             raise _Aborted()
@@ -1908,16 +1918,27 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None):
         if blake3.blake3(data).digest() == digest:
             return data
         bad += 1
-        if bad >= 2:
-            raise ChunkMismatch(off)
+        if bad > len(mismatch_pauses) or _mono() - started >= retry_s > 0:
+            raise ChunkMismatch(off)  # the re-reads are used up, or this copy's time is
+        pause = mismatch_pauses[bad - 1]
+        if retry_s > 0:
+            pause = max(0.0, min(pause, retry_s - (_mono() - started)))  # never past this copy's time
+        log.warning("chunk at %d: wrong bytes; reading it again in %.0fs", off, pause)
+        if abort is not None:
+            if abort.wait(pause):  # a cancelled promote or a twin switch does not sit out the pause
+                raise _Aborted()
+        else:
+            _sleep(pause)
 
 
-def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
-    """True when the chunk of the middle that holds `offset` reads right from the exact
+def recheck_chunk_verdict(row, reader, offset, manifest_dir, pauses=(0.0,)) -> str:
+    """"right" when the chunk of the middle that holds `offset` reads right from the exact
     copy now: one read after each pause, checked against the chunk list. A bad_chunk from
     tierfs can be a passing fault (AltMount serves wrong bytes for a while, then right
-    again), so the caller asks this before it gives the copy up. False when it cannot be
-    told (no usable offset or chunk list) or no read came right."""
+    again), so the caller asks this before it gives the copy up. "wrong" when a read
+    came back with other bytes than the chunk list holds and none came right. "unknown" when
+    nothing can be told: no usable offset, manifest or chunk list, or every read failed
+    (an I/O error, a timeout, a short read)."""
     try:
         off = int(offset)
         id, start = row["id"], row["head_len"]
@@ -1929,23 +1950,32 @@ def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
         chunk_size = int(man.get("chunk_size") or 0)
         if (chunk_size <= 0 or not start <= off < end
                 or blake3.blake3(blob).hexdigest() != man.get("chunks_b3")):
-            return False
+            return "unknown"
     except (OSError, ValueError, TypeError, KeyError):
-        return False
+        return "unknown"
     idx = (off - start) // chunk_size
     if (idx + 1) * 32 > len(blob):
-        return False
+        return "unknown"
     cstart = start + idx * chunk_size
     n = min(chunk_size, end - cstart)
+    wrong = False
     for pause in pauses:
         if pause:
             _sleep(pause)
         try:
-            _fetch_from(reader, row["remote_path"], cstart, n, blob[idx * 32:idx * 32 + 32], 0.0)
-            return True
-        except Exception:  # a read error, a short read or a mismatch: wait and try again
+            _fetch_from(reader, row["remote_path"], cstart, n, blob[idx * 32:idx * 32 + 32], 0.0,
+                        mismatch_pauses=())
+            return "right"
+        except ChunkMismatch:
+            wrong = True
+        except Exception:  # a read error, a timeout or a short read says nothing about the bytes
             continue
-    return False
+    return "wrong" if wrong else "unknown"
+
+
+def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
+    """True only when the chunk reads right now (`recheck_chunk_verdict`); False for wrong and unknown."""
+    return recheck_chunk_verdict(row, reader, offset, manifest_dir, pauses) == "right"
 
 
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
