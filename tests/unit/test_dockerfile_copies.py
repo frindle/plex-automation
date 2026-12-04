@@ -3,7 +3,7 @@
 The docker-build CI job only builds the image; it never imports the app, so a missing
 COPY line only shows up as a crash when the container starts. This walks the imports of
 each COPYed .py file (including imports inside functions) and fails on any repo-root
-module that is imported but not copied. Run: python test_dockerfile_copies.py
+module that is imported but not copied. Run: python tests/unit/test_dockerfile_copies.py
 """
 import ast
 import os
@@ -11,7 +11,7 @@ import re
 import sys
 import unittest
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def copied_py(dockerfile):

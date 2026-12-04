@@ -2,7 +2,7 @@
 # Regenerate a clean, checkable cleanup list — just names, one line each.
 # Sections: missing movies, missing season packs, quality upgrades.
 # Override output location or webhook URL via env vars:
-#   OUT=/tmp/x.txt WEBHOOK=http://arr:9876 ./checklist.sh
+#   OUT=/tmp/x.txt WEBHOOK=http://arr:9876 scripts/checklist.sh
 # The app's request gate wants a bearer token. DOWNLOADS_TOKEN_CMD is a command that prints a curl config
 # (`header = "Authorization: Bearer ..."`), e.g. DOWNLOADS_TOKEN_CMD="$HOME/bin/downloads-token.sh --curl" on the Mac;
 # it is fed to curl on stdin (-K -), so the token is never an argument. Unset = no header.

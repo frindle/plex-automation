@@ -10,7 +10,7 @@ import types
 import rar_extract
 
 _spec = importlib.util.spec_from_file_location(
-    'arr_webhook_rar_pack', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'arr-webhook.py'))
+    'arr_webhook_rar_pack', os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'arr-webhook.py'))
 aw = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(aw)
 aw.DELUGE_PATH_MAP = [('/data/Media/TV Shows', '/media/tv'), ('/data/Downloads', '/data/Downloads')]
@@ -120,7 +120,7 @@ def _real_extract():
     global _REAL
     if _REAL is None:
         spec = importlib.util.spec_from_file_location(
-            'rar_extract_real', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'rar_extract.py'))
+            'rar_extract_real', os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'rar_extract.py'))
         _REAL = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_REAL)
     return _REAL.extract

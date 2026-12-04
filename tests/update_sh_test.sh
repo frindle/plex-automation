@@ -16,7 +16,7 @@ DOCKERFILE="Dockerfile"
 COMPOSE_FILE="docker-compose.yml"
 INPUT_FILE="speed_cap.py"                 # a file the Dockerfile COPYs
 LOCKFILE="requirements.txt"               # a dependency file the Dockerfile COPYs ("" if none)
-NONINPUT_FILES="README.md test_speed_cap.py"   # tracked files that never reach the image
+NONINPUT_FILES="README.md tests/unit/test_speed_cap.py"   # tracked files that never reach the image
 NO_CACHE_FLAG=1                           # 1 when update.sh accepts --no-cache
 # -------------------------------------------------------------------------------
 

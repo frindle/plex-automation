@@ -179,7 +179,7 @@ def test_upload_of_offloaded_file_and_unreadable_folder(client, tree, monkeypatc
 
 def test_compose_gives_arr_webhook_the_tierfs_mount_env():
     """safe_join only follows an offload link into TIERFS_MOUNT, so the container needs it."""
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     with open(os.path.join(here, 'docker-compose.tiering.yml')) as fh:
         svc = yaml.safe_load(fh)['services']['arr-webhook']
     env = svc.get('environment') or {}

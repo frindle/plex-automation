@@ -13,3 +13,6 @@ plex-automation-debugcell/
 
 # update.sh: commit the image was last built from
 .last-built-sha
+
+# Claude Code session files and agent worktrees
+.claude/

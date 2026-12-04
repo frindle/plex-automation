@@ -15,7 +15,7 @@ import arr_health as ah  # noqa: E402
 from tiering.offload import escalate  # noqa: E402
 from test_arr_health import EP_PATH, MOVIE_PATH, FakeIO, err  # noqa: E402
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 class Rec:
