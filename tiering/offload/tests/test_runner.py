@@ -230,7 +230,7 @@ def w(tmp_path, monkeypatch):
 # ---------------------------------------------------------------- promotes
 
 
-def test_live_session_then_season_in_episode_order_then_rest(tmp_path, monkeypatch):
+def test_live_session_then_episodes_after_it_then_watched_then_rest(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, promote_concurrency=1)
     # ratingKeys deliberately not in episode order
     for rk, idx in ((50, 1), (40, 2), (30, 3), (20, 4)):
@@ -894,6 +894,58 @@ def test_load_deps_passes_path_map_and_no_stub_root(tmp_path, monkeypatch):
     deps.promote("db", {"id": "x"}, True)
     assert got["demote"]["path_map"] == pm and "stub_root" not in got["demote"]
     assert got["promote"]["path_map"] == pm
+
+
+def test_load_deps_confirm_exact_judges_articles_across_both_providers(tmp_path, monkeypatch):
+    """The per-provider wiring: two real-shaped checkers, each lacking a different article, are a
+    readable copy (the chunk read decides); both lacking the same article is gone. Handing lostcheck a
+    combined status instead of the per-provider answers would make every verdict "unsure"."""
+    import types
+    pkg = runner.__package__
+    reads = []
+    ops = importlib.import_module(f"{pkg}.ops")
+    alt = importlib.import_module(f"{pkg}.altmount")
+    monkeypatch.setattr(ops, "_read_restore_nzb", lambda p: b"<nzb/>")
+    monkeypatch.setattr(ops, "recheck_chunk_verdict",
+                        lambda row, reader, offset, manifests, pauses=(): reads.append(offset) or "right")
+
+    class Reader:
+        def size(self, path):
+            return 100
+    monkeypatch.setattr(alt, "WebDavReader", Reader)
+    monkeypatch.setattr(alt, "ImportClient", lambda reader=None: None)
+    from offload import wiring
+
+    class Checker:
+        def __init__(self, lacks):
+            self.lacks = set(lacks)
+            self.again = None  # what a second look (check_ids) lacks; None: the same as the full STAT
+
+        def __call__(self, path):
+            return {"total": 5, "missing": len(self.lacks), "missing_ids": sorted(self.lacks)}
+
+        def check_ids(self, ids):
+            lacks = self.lacks if self.again is None else self.again
+            miss = [i for i in ids if i in lacks]
+            return {"total": len(ids), "missing": len(miss), "missing_ids": miss}
+    fake = types.SimpleNamespace(stat_primary=Checker(["b"]), stat_secondary=Checker(["a"]))
+    monkeypatch.setattr(wiring, "clients", lambda env=None: fake)
+    monkeypatch.setattr(wiring, "qualify_from_env", lambda env=None: "q")
+    monkeypatch.setattr(wiring, "weekly_from_env", lambda env=None: "w")
+    monkeypatch.setattr(wiring, "check", lambda env=None: None)
+    monkeypatch.delenv("TIERING_QUALIFY_FACTORY", raising=False)
+    nzb = tmp_path / "e.nzb"
+    nzb.write_bytes(b"<nzb/>")
+    row = {"id": "a", "state": "failed", "nzb_path": str(nzb), "remote_path": "/r/a.mkv", "size": 100,
+           "head_len": 10}
+    deps = runner.load_deps(Config(db=str(tmp_path / "t.db"), gate_path_map=[("/a", "/b")]))
+    assert deps.confirm_exact(None, row) == "readable" and len(reads) == 1
+    fake.stat_primary.lacks, fake.stat_secondary.lacks = {"a"}, {"a"}
+    assert deps.confirm_exact(None, row) == "gone" and len(reads) == 1
+    # both full STATs lack "a", but the second look finds it on the primary: the ids are asked again
+    # through each provider's check_ids before they are believed, and the chunk read decides
+    fake.stat_primary.again = set()
+    assert deps.confirm_exact(None, row) == "readable" and len(reads) == 2
 
 
 def test_register_unhealthy_results_block_demotes_and_alert(tmp_path, monkeypatch):

@@ -286,6 +286,72 @@ def stat_status(path: str, providers, dead: dict | None = None) -> str:
     return "ok"
 
 
+def stat_detail(path: str, providers, dead: dict | None = None) -> dict:
+    """``stat_status`` per provider, with what each one lacks: {label: {"status": "ok" | "missing" |
+    "unchecked", "missing_ids": [...] | None, "missing": n}}. ``missing_ids`` is the provider's own list,
+    capped by the checker (``missing`` is the full count, so a caller can tell a capped list); it is None
+    when the provider was not asked or the NZB on disk is not one (it does not parse, or has no segment):
+    then ``nzb_bad`` is True, which says nothing about the provider. Every provider is asked: one lacking
+    an article is not the end of the question."""
+    dead = {} if dead is None else dead
+    out: dict = {}
+    bad = False  # the NZB on disk is not one: the next provider is not asked to read it again
+    for label, fn in providers:
+        if bad:
+            out[label] = {"status": "missing", "missing_ids": None, "nzb_bad": True}
+            continue
+        if label in dead:
+            out[label] = {"status": "unchecked", "missing_ids": None}
+            continue
+        try:
+            r = fn(path)
+        except NntpUnavailable as e:
+            if e.kind in _SOFT:
+                dead[label] = e.kind
+            out[label] = {"status": "unchecked", "missing_ids": None}
+            continue
+        except (ParseError, EOFError, zlib.error):
+            out[label] = {"status": "missing", "missing_ids": None, "nzb_bad": True}
+            bad = True
+            continue
+        except Exception:  # noqa: BLE001
+            out[label] = {"status": "unchecked", "missing_ids": None}
+            continue
+        if r["total"] == 0:
+            out[label] = {"status": "missing", "missing_ids": None, "nzb_bad": True}
+            bad = True
+        elif r["missing"]:
+            out[label] = {"status": "missing", "missing_ids": list(r.get("missing_ids") or []),
+                          "missing": int(r["missing"])}
+        else:
+            out[label] = {"status": "ok", "missing_ids": [], "missing": 0}
+    return out
+
+
+def stat_ids(ids, providers) -> dict:
+    """STAT these message-ids once more on every provider: {label: {"status", "missing_ids"}} like
+    ``stat_detail``. A provider that cannot check ids, fails, or answers for another count is
+    ``unchecked``."""
+    ids = list(ids)
+    out: dict = {}
+    for label, fn in providers:
+        chk = getattr(fn, "check_ids", None)
+        if chk is None:
+            out[label] = {"status": "unchecked", "missing_ids": None}
+            continue
+        try:
+            r = chk(ids)
+        except Exception:  # noqa: BLE001
+            out[label] = {"status": "unchecked", "missing_ids": None}
+            continue
+        if r.get("total") != len(ids):
+            out[label] = {"status": "unchecked", "missing_ids": None}
+        else:
+            out[label] = {"status": "missing" if r.get("missing") else "ok",
+                          "missing_ids": list(r.get("missing_ids") or [])}
+    return out
+
+
 def stat_nzb_bytes(raw: bytes, providers, tmp_dir: str, dead: dict | None = None) -> str:
     """``stat_status`` for NZB bytes not archived (yet): through a temp file that is removed."""
     os.makedirs(tmp_dir, exist_ok=True)

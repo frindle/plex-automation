@@ -190,6 +190,95 @@ def test_config_env_default_and_zero():
                             "TIERING_ORPHAN_GRACE_DAYS": "14"}).orphan_grace_days == 14.0
 
 
+@pytest.mark.parametrize("how", ["missing", "empty", "dangling"])
+def test_incomplete_l_keeps_stub_and_manifest(w, how):
+    """The stub and manifest are all that is left of the exact copy: they stay when L is
+    missing, empty or a foreign symlink, and one alert says so."""
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
+    os.unlink(lib)
+    if how == "empty":
+        open(lib, "w").close()
+    elif how == "dangling":
+        os.symlink("/nonexistent/other", lib)
+    w.run()
+    w.clock.t += 60
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)
+    assert events(w) == [] and orphan_alerts(w) == []
+    assert [a["kind"] for a in alerts(w)].count("orphan_l_incomplete") == 1
+
+
+def test_restored_row_with_another_name_at_l_counts_as_complete(w):
+    """A restored row's L is the restore path's release, maybe under another name in the same folder."""
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
+    folder = os.path.dirname(lib)
+    os.unlink(lib)
+    stem = os.path.splitext(os.path.basename(lib))[0]
+    with open(os.path.join(folder, stem + " Other.Release.mkv"), "w") as f:
+        f.write("restored bytes")
+    w.state.rows["o1"]["restore_note"] = "restored from the restore path"
+    w.run()
+    assert not os.path.exists(stub) and not os.path.exists(man)
+
+
+def test_restored_row_with_nothing_at_l_is_kept(w):
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
+    os.unlink(lib)
+    w.state.rows["o1"]["restore_note"] = "restored from the restore path"
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)
+
+
+def _retired_by_a_substitute(w, id="o1", nid="n1", event=True, new_state="offloaded"):
+    """What substitute.py leaves: the old row failed / restored with lib_path '<dir>/.dead-<id>-<name>',
+    L is a tierfs link of the new row."""
+    lib = w.movie(1)
+    d = os.path.dirname(lib)
+    os.makedirs(d, exist_ok=True)
+    os.symlink(f"/tfs/{nid}.mkv", lib)
+    w.state.rows[nid] = dict(id=nid, rating_key="1", lib_path=lib, state=new_state, size=1,
+                             sha256="aa", updated_ts=0)
+    stub = str(w.tmp / f"{id}.mkv")
+    with open(stub, "wb") as f:
+        f.write(b"x" * 50)
+    man = w.tmp / f"{id}.json"
+    man.write_text(json.dumps({"id": id, "stub_path": stub}))
+    w.state.rows[id] = dict(id=id, rating_key=None, lib_path=os.path.join(d, f".dead-{id}-m1.mkv"),
+                            state="failed", size=50, sha256="aa", stub_path=stub,
+                            restore_note="restored from the restore path",
+                            updated_ts=NIGHT - 10 * DAY)
+    if event:
+        w.state.log_event(None, id, "release_dead", {"replaced_by": nid})
+    return stub, str(man)
+
+
+def test_a_row_a_substitute_retired_loses_its_stub_once_the_new_row_serves_l(w):
+    stub, man = _retired_by_a_substitute(w)
+    w.run()
+    assert not os.path.exists(stub) and not os.path.exists(man)
+    assert w.state.rows["o1"]["restore_note"] == "orphan cleaned"
+
+
+def test_a_retired_row_keeps_its_stub_when_the_replacing_row_is_not_known_or_failed(w):
+    stub, man = _retired_by_a_substitute(w, event=False)
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)
+    w.state.log_event(None, "o1", "release_dead", {"replaced_by": "n1"})
+    w.state.rows["n1"]["state"] = "failed"
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)
+
+
+def test_a_successor_id_that_is_only_a_prefix_of_the_links_id_is_not_the_successor(w):
+    """L links to row n10; the retired row names n1 as its successor: n10 is not n1."""
+    stub, man = _retired_by_a_substitute(w, nid="n1")
+    lib = w.state.rows["n1"]["lib_path"]
+    os.unlink(lib)
+    os.symlink("/tfs/n10.mkv", lib)
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)
+
+
 def test_a_swapped_out_original_is_kept_while_its_substitute_is_not_proven(w):
     lib, stub, man = make_orphan(w, "o1", 1, age_days=30, size=50)
     w.runner.deps.original_held = lambda db, id: id == "o1"

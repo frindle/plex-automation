@@ -33,3 +33,9 @@ def _no_nntp_backoff(monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_reread_pause(monkeypatch):
     monkeypatch.setattr(qualify, "HASH_REREAD_PAUSE", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _short_mismatch_pause(monkeypatch):
+    # one immediate re-read of a wrong chunk, as before the pauses; tests of the pauses set their own
+    monkeypatch.setattr(ops, "MISMATCH_PAUSES", (0.0,))

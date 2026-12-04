@@ -1,5 +1,6 @@
 """The runner side of the nightly check and the automatic re-download."""
 import dataclasses
+import json
 import os
 import sys
 
@@ -105,14 +106,15 @@ def test_config_env_defaults_and_settings():
 
 def _lost_rig(tmp_path, monkeypatch, **cfg):
     """A Rig whose row Alpha has a real tierfs-style symlink and an arr that holds it."""
+    cfg.setdefault("confirm_delay_s", 3600.0)
     r = Rig(tmp_path, monkeypatch, **cfg)
     rid = f"{0:016x}"
     lib = tmp_path / "lib" / "Alpha.mkv"
     lib.parent.mkdir()
     os.symlink(f"/tfs/{rid}.mkv", lib)
-    assert st.update_if(r.db, rid, "offloaded", lib_path=str(lib))
+    assert st.update_if(r.db, rid, "offloaded", lib_path=str(lib), kind="movie", imdb_id="tt100")
     arr = FakeArr(movies=[{"id": 1, "title": "Alpha", "monitored": True, "hasFile": True,
-                           "movieFile": {"id": 10, "path": str(lib)}}])
+                           "imdbId": "tt100", "movieFile": {"id": 10, "path": str(lib)}}])
     from tiering.offload import redownload as rdl
     arrs = rdl.Arrs([ArrClient(arr.url, arr.key)], [])
 
@@ -125,8 +127,27 @@ def _lost_rig(tmp_path, monkeypatch, **cfg):
             p.close()
             s.close()
 
+    from tiering.offload import lostcheck
+
+    class _Reader:
+        def size(self, path):
+            return 1
+
+    mid = ids_for("Alpha")[3]
+    r.reread_ok = False  # what a later read of the failed chunk gives
+
+    def stat_nzb(path):  # the exact NZB's articles, asked of each provider
+        return {"primary": "ok" if mid in r.e.prim.ids else "missing",
+                "secondary": "ok" if mid in r.e.sec.ids else "missing"}
+
+    def confirm_exact(db, row):
+        row = {**row, "nzb_path": "exact.nzb", "remote_path": "/remote/Alpha.mkv"}
+        return lostcheck.confirm(db, row, state=st, reader=_Reader(), importer=None,
+                                 manifest_dir=None, stat_nzb=stat_nzb,
+                                 recheck=lambda d, rw, off: "right" if r.reread_ok else "wrong", read_nzb=None)
+
     r.deps = dataclasses.replace(r.deps, weekly=weekly_fn, arrs=lambda: arrs,
-                                 altmount_ok=lambda: True)
+                                 altmount_ok=lambda: True, confirm_exact=confirm_exact)
     r.runner.deps = r.deps
     return r, rid, lib, arr
 
@@ -150,19 +171,113 @@ def test_l_check_is_strict(tmp_path, monkeypatch):
         r.close()
 
 
-def test_nightly_check_finds_a_gone_article_and_the_arr_is_asked(tmp_path, monkeypatch):
+def _lose(r):
+    mid = ids_for("Alpha")[3]
+    r.e.prim.ids.discard(mid)
+    r.e.sec.ids.discard(mid)
+    return mid
+
+
+def test_incident_gone_article_is_confirmed_twice_before_the_arr_is_asked(tmp_path, monkeypatch):
+    """The incident path: the nightly check sees an article gone on every provider. Nothing is
+    deleted that night; an hour or more later the same verdict holds and the arr is asked."""
     r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
     try:
-        mid = ids_for("Alpha")[3]
-        r.e.prim.ids.discard(mid)
-        r.e.sec.ids.discard(mid)
+        # no restore path to be found: the arr is the only way back
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
+            "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
+        _lose(r)
+        r.run()
+        assert arr.deleted == [] and arr.commands == [], "one verdict is never enough"
+        assert os.path.islink(lib) and st.get(r.db, rid)["state"] == "offloaded"
+        r.clock.t += 600
+        r.run()
+        assert arr.deleted == [], "the second verdict must come later"
+        r.clock.t += 3600
         r.run()
         assert arr.deleted == ["/api/v3/moviefile/10"]
         assert arr.commands == [{"name": "MoviesSearch", "movieIds": [1]}]
         row = st.get(r.db, rid)
         assert row["state"] == "failed" and row["restore_note"].startswith("lost: re-download requested")
         kinds = [e["kind"] for e in st.events(r.db, rid)]
-        assert "redownload_requested" in kinds
+        assert "lost_unconfirmed" in kinds and "redownload_requested" in kinds
+    finally:
+        arr.close()
+        r.close()
+
+
+def test_a_transient_miss_that_reads_right_again_never_leads_to_lost(tmp_path, monkeypatch):
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
+    try:
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
+            "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
+        mid = _lose(r)
+        r.run()
+        r.e.prim.ids.add(mid)  # the provider answers again
+        r.e.sec.ids.add(mid)
+        r.reread_ok = True
+        r.clock.t += 7200
+        r.run()
+        assert arr.deleted == [] and arr.commands == []
+        assert st.get(r.db, rid)["state"] == "offloaded" and os.path.islink(lib)
+        assert r.runner._redl.pending(r.db) == {}, "dropped, not stuck"
+    finally:
+        arr.close()
+        r.close()
+
+
+def test_gone_article_with_a_restore_path_is_restored_and_deletes_nothing(tmp_path, monkeypatch):
+    _restore_path_scenario(tmp_path, monkeypatch, auto_restore=True)
+
+
+def test_restore_path_is_used_with_the_default_config_too(tmp_path, monkeypatch):
+    """TIERING_AUTO_RESTORE defaults to off; a confirmed lost row with a live restore path is still
+    restored, never sent to the arr delete, and never counted toward mass_loss."""
+    assert Config.from_env({"TIERING_DB": "x"}).auto_restore is False
+    _restore_path_scenario(tmp_path, monkeypatch)
+
+
+def _restore_path_scenario(tmp_path, monkeypatch, **cfg):
+    restored = []
+
+    def restore(db, row, apply, keep_name=True):
+        restored.append(row["id"])
+        st.update_if(db, row["id"], "offloaded", state="failed", restore_note="restored from the restore path")
+        return Res(True, "failed")
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch, **cfg)
+    try:
+        r.deps.restore = restore
+        _lose(r)
+        r.run()
+        row = st.get(r.db, rid)
+        assert row["nzb_path2"] and (row["restore_score"] or 0) > 0, "the weekly check found a restore path"
+        assert restored == [] and arr.deleted == []
+        r.clock.t += 7200
+        r.run()
+        assert restored == [rid], "handed to the restore once the loss was confirmed"
+        r.clock.t += 600
+        r.run()
+        assert arr.deleted == [] and arr.commands == []
+        assert r.runner._redl.pending(r.db) == {}, "a restored row is not left pending"
+        assert "mass_loss" not in [json.loads(x)["kind"] for x in open(r.cfg.alerts)]
+    finally:
+        arr.close()
+        r.close()
+
+
+def test_all_rejected_releases_mean_the_arr_file_stays(tmp_path, monkeypatch):
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
+    try:
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
+            "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
+        arr.releases = [{"guid": "g1", "title": "release", "rejected": True}]
+        _lose(r)
+        r.run()
+        r.clock.t += 7200
+        r.run()
+        assert arr.deleted == [] and os.path.islink(lib)
+        assert st.get(r.db, rid)["state"] == "offloaded"
+        assert "lost_no_way_back" in [json.loads(x)["kind"] for x in open(r.cfg.alerts)]
     finally:
         arr.close()
         r.close()
@@ -176,7 +291,9 @@ def test_provider_unknown_night_deletes_nothing(tmp_path, monkeypatch):
         r.e.sec.ids.discard(mid)
         r.e.sec.refuse_auth = True
         r.run()
-        assert arr.deleted == [] and st.get(r.db, rid)["state"] == "offloaded"
+        # the nightly thread can flag the row before this pass plans its promotes (the rig's promote
+        # then makes it whole) or after; either way nothing is deleted
+        assert arr.deleted == [] and st.get(r.db, rid)["state"] in ("offloaded", "whole")
     finally:
         arr.close()
         r.close()
@@ -219,12 +336,20 @@ def test_promote_mismatch_on_every_copy_ends_as_lost(tmp_path, monkeypatch):
         r.deps.promote = promote
         r.runner.flagged.add(rid)
         st.log_event(r.db, rid, "weekly_flag", {"reasons": ["x"]})
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
+            "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
+        _lose(r)
         r.run()
         assert r.calls == [rid]
         assert r.runner.flagged == set()
-        # marked lost, and acted on in the same pass because that night's check was clean
-        assert arr.deleted == ["/api/v3/moviefile/10"]
+        # marked lost, confirmed later, and only then acted on
         assert "lost_exact_file" in [e["kind"] for e in st.events(r.db, rid)]
+        assert arr.deleted == []
+        r.clock.t += 3700
+        r.run()
+        r.clock.t += 3700
+        r.run()
+        assert arr.deleted == ["/api/v3/moviefile/10"]
         assert r.runner._redl.pending(r.db) == {}
     finally:
         arr.close()
@@ -244,3 +369,132 @@ def test_pending_lost_row_gets_no_new_promote(tmp_path, monkeypatch):
         r.close()
 
 
+
+
+def test_the_real_id_lock_stops_the_delete_while_a_promote_holds_the_row(tmp_path, monkeypatch):
+    """A promote holds ops._id_lock (a flock on another fd): the re-download waits and deletes nothing
+    until it is released."""
+    import fcntl
+    from tiering.offload import ops
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
+    try:
+        monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
+            "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
+        r.deps = dataclasses.replace(r.deps, id_lock=ops._id_lock)
+        r.runner.deps = r.deps
+        _lose(r)
+        r.run()
+        r.clock.t += 3600 + 600
+        fd = os.open(os.path.join(ops._lock_dir(r.db), f"{rid}.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the promote's lock, held from another fd
+        try:
+            r.run()
+            r.clock.t += 600
+            r.run()
+            assert arr.deleted == [] and arr.commands == []
+            assert os.path.islink(lib) and st.get(r.db, rid)["state"] == "offloaded"
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        r.clock.t += 600
+        r.run()
+        assert arr.deleted == ["/api/v3/moviefile/10"]
+    finally:
+        arr.close()
+        r.close()
+
+
+def test_a_redownloaded_row_whose_l_is_gone_is_not_marked_lost_again(tmp_path, monkeypatch):
+    """After a re-download the arr's file has another name: the old row's L is missing. The row (note
+    'lost: re-downloaded') must not go back through the lost flow, which would delete the new file."""
+    from tiering.offload import redownload as rdl
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
+    try:
+        rd = r.runner.redownloader()
+        lib.unlink()
+        assert st.update_if(r.db, rid, "offloaded", state="failed", restore_note=rdl.NOTE_DONE)
+        r.runner._lost_missing_l(r.db, [st.get(r.db, rid)])
+        assert rd.pending(r.db) == {}
+        assert st.update_if(r.db, rid, "failed", restore_note="lost: re-download requested")
+        r.runner._lost_missing_l(r.db, [st.get(r.db, rid)])
+        assert rid in rd.pending(r.db), "another lost row with L missing still goes to the flow"
+    finally:
+        arr.close()
+        r.close()
+
+
+def test_auto_restore_does_not_run_beside_a_lost_flow_restore_of_the_same_id(tmp_path, monkeypatch):
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch, auto_restore=True)
+    try:
+        calls = []
+
+        def restore(db, row, apply, keep_name=True):
+            calls.append((row["id"], tuple(sorted(r.runner.restore_running))))
+            return Res(True, "failed")
+        r.deps.restore = restore
+        r.runner.restore_running.add(rid)  # a lost-flow restore of this id is running
+        r.runner._auto_restore(rid, "bad_chunk")
+        r.runner.join()
+        assert calls == [], "the second restore would lose the id lock and count as a failed try"
+        r.runner.restore_running.discard(rid)
+        r.runner.restore_tried.discard(rid)
+        r.runner._auto_restore(rid, "bad_chunk")
+        r.runner.join()
+        assert calls == [(rid, (rid,))], "an auto restore is itself listed as running"
+        assert rid not in r.runner.restore_running
+    finally:
+        arr.close()
+        r.close()
+
+
+def test_a_restore_of_the_row_is_busy_and_another_file_at_l_is_told_apart(tmp_path, monkeypatch):
+    """No confirm runs beside a lost-flow restore of the row (a "readable" verdict would flip the row
+    under it). Another file at L is told apart from "cannot tell" as reconcile tells "L replaced"."""
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
+    try:
+        rd = r.runner.redownloader()
+        assert rd.busy(rid) is False
+        r.runner.restore_running.add(rid)
+        assert rd.busy(rid) is True
+        r.runner.restore_running.discard(rid)
+        row = st.get(r.db, rid)
+        assert r.runner._l_foreign(row) is False, "this row's own link"
+        lib.unlink()
+        assert r.runner._l_foreign(row) is False, "nothing at L"
+        os.symlink(f"/elsewhere/{rid}.mkv", lib)
+        assert r.runner._l_foreign(row) is False, "the right name into another mount cannot be told"
+        lib.unlink()
+        os.symlink(f"/tfs/{1:016x}.mkv", lib)
+        assert r.runner._l_foreign(row) is True, "another row's link"
+        lib.unlink()
+        lib.write_text("real media")
+        assert r.runner._l_foreign(row) is True, "a real file"
+    finally:
+        arr.close()
+        r.close()
+
+
+def test_a_lost_row_whose_l_the_arr_replaced_leaves_the_flow_without_a_confirm(tmp_path, monkeypatch):
+    """The arr imported a real file at L and register released the row's path (no lib_path, note
+    're-downloaded'): the row leaves the pending list and is never confirmed again."""
+    from tiering.offload import redownload as rdl
+    r, rid, lib, arr = _lost_rig(tmp_path, monkeypatch)
+    try:
+        calls = []
+        inner = r.deps.confirm_exact
+        r.deps = dataclasses.replace(r.deps, confirm_exact=lambda db, row: calls.append(1) or inner(db, row))
+        r.runner.deps = r.deps
+        rd = r.runner.redownloader()
+        assert st.update_if(r.db, rid, "offloaded", state="failed", restore_note=rdl.NOTE_PENDING)
+        assert rd.mark_lost(r.db, rid, "b", "test")
+        lib.unlink()
+        lib.write_text("the arr's new file")
+        assert st.update_if(r.db, rid, "failed", lib_path=None, restore_note=rdl.NOTE_DONE)
+        for _ in range(12):
+            r.clock.t += 600
+            rd.retry_pending(r.db, r.clock())
+        assert calls == [] and rd.pending(r.db) == {}
+        assert lib.read_text() == "the arr's new file" and arr.deleted == []
+    finally:
+        arr.close()
+        r.close()
