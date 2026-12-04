@@ -540,6 +540,43 @@ def test_crash_loop_raises_an_alert_and_never_touches_tierfs(tmp_path):
     assert [e for e in w.events if e[1] == "tierfs" and e[0] in ("term", "kill")] == [("term", "tierfs", w.events[-1][2])]
 
 
+def test_crash_loop_is_posted_to_the_tiering_alert_route(tmp_path, monkeypatch):
+    import threading
+    from tiering.offload import alerting
+    posted = []
+
+    class Res:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class Opener:
+        def open(self, req, timeout=None):
+            posted.append((req.full_url, json.loads(req.data)))
+            return Res()
+    monkeypatch.setattr(alerting, "_OPENER", Opener())
+    monkeypatch.setenv("TIERING_API", "http://api.example.test")
+    monkeypatch.delenv("TIERING_ALERT_WEBHOOK_URL", raising=False)
+
+    def hook(w):
+        if w.runner and w.runner.rc is None and w.t - w.runner.started >= 1:
+            w.runner.rc = 1
+        if len(w.procs["runner"]) >= 6 and w.runner.rc is not None:
+            w.sup.signal = signal.SIGTERM
+
+    w, rc = run(tmp_path, hook, env={"SUPERVISE_BACKOFF": "2,8", "SUPERVISE_ALERTS": str(tmp_path / "a.jsonl")})
+    assert rc == 0
+    for t in threading.enumerate():
+        if t.name == "alert-post":
+            t.join(5)
+    assert [b["kind"] for _, b in posted] == ["runner_crash_loop"]
+    assert posted[0][0].endswith("/tiering/alert")
+
+
 def test_a_long_run_rearms_the_crash_loop_alert(tmp_path):
     alerts = tmp_path / "alerts.jsonl"
     seen = {"n": 0}
