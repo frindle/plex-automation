@@ -196,7 +196,7 @@ class _Pull:
 
     def audit(self):
         try:
-            return [json.loads(l) for l in open(aw.REMOVAL_LOG)]
+            return [json.loads(ln) for ln in open(aw.REMOVAL_LOG)]
         except OSError:
             return []
 
