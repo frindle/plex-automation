@@ -23,10 +23,12 @@ var errHandleClosed = errors.New("handle closed")
 // handle is one open file. It owns the stub descriptor and at most one remote
 // stream.
 type handle struct {
-	srv  *Server
-	m    *Manifest
-	ck   *chunkCheck
-	stub *os.File
+	srv      *Server
+	m        *Manifest
+	ck       *chunkCheck
+	stub     *os.File // swap only through switchStub; read through stubFile
+	stubMu   sync.RWMutex
+	oldStubs []*os.File // replaced stubs stay open until Release: a read may still hold one
 
 	mu         sync.Mutex // guards st, lastErr
 	st         *stream
@@ -39,13 +41,14 @@ type handle struct {
 	remote     atomic.Int64
 	remoteSeen atomic.Bool
 
-	fill    *fillView
-	seekMu  sync.Mutex  // SEEK_DATA/SEEK_HOLE move the stub fd offset
-	allDone atomic.Bool // manifest removed: the stub is the whole file
-	warmed  atomic.Bool // pre-warm want sent
-	wantMu  sync.Mutex
-	hasWant bool
-	lastW   int64
+	fill       *fillView
+	seekMu     sync.Mutex   // SEEK_DATA/SEEK_HOLE move the stub fd offset
+	holeChecks atomic.Int64 // holeIn calls: each is a SEEK_DATA, which can block on ZFS
+	allDone    atomic.Bool  // manifest removed: the stub is the whole file
+	warmed     atomic.Bool  // pre-warm want sent
+	wantMu     sync.Mutex
+	hasWant    bool
+	lastW      int64
 }
 
 func (s *Server) openHandle(e *entry) (*handle, error) {
@@ -111,7 +114,7 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 				h.srv.ev.Emit(m.ID, "remote_read", h.local.Load(), h.remote.Load())
 			}
 		} else {
-			if _, err := h.stub.ReadAt(p, sg.Off); err != nil {
+			if _, err := h.stubFile().ReadAt(p, sg.Off); err != nil {
 				log.Printf("read %s: stub offset %d: %v", m.ID, sg.Off, err)
 				return nil, syscall.EIO
 			}
@@ -223,7 +226,12 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	h.mu.Lock()
 	h.dropStream()
 	h.mu.Unlock()
+	h.stubMu.Lock()
 	h.stub.Close()
+	for _, f := range h.oldStubs {
+		f.Close()
+	}
+	h.stubMu.Unlock()
 	h.srv.m.OpenHandles.Add(-1)
 	h.srv.ev.Emit(h.m.ID, "close", h.local.Load(), h.remote.Load())
 	return 0

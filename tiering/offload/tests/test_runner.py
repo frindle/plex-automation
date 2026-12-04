@@ -875,6 +875,10 @@ def test_load_deps_passes_path_map_and_no_stub_root(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, f"{pkg}.ops", ops)
     monkeypatch.setitem(sys.modules, f"{pkg}.altmount", alt)
     monkeypatch.setitem(sys.modules, f"{pkg}.state", types.ModuleType(f"{pkg}.state"))
+    # `from . import ops` prefers the package attribute: an earlier test that imported the real
+    # module would otherwise win over the stand-in.
+    for name, mod in (("ops", ops), ("altmount", alt), ("state", sys.modules[f"{pkg}.state"])):
+        monkeypatch.setattr(sys.modules[pkg], name, mod, raising=False)
     from offload import wiring
     monkeypatch.setattr(wiring, "qualify_from_env", lambda env=None: "q")
     monkeypatch.setattr(wiring, "weekly_from_env", lambda env=None: "w")

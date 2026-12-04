@@ -335,6 +335,85 @@ def test_fuse_mounted_ignores_a_plain_mount_at_the_path():
     assert sv.fuse_mounted("/mnt/addons/tierfs", MOUNTINFO.splitlines()[1]) is False
 
 
+# ------------------------------------------------------------------ the arrs are held before tierfs starts
+
+def _guarded(tmp_path, hook, guard, healthy, **env):
+    w = World(hook, healthy=healthy)
+    w.detached = []
+    sup = sv.Supervisor(settings(tmp_path, **env), popen=w.popen, clock=w.clock, sleep=w.sleep,
+                        check=w.check, detach=lambda p: None, guard=guard)
+    w.sup = sup
+    return w, sup.run()
+
+
+def test_the_arrs_are_held_before_tierfs_starts_and_retried_until_one_answers(tmp_path):
+    calls, ws = [], []
+
+    def guard(env):
+        w = ws[0]
+        calls.append((round(w.t), len(w.procs["tierfs"])))
+        return len(calls) >= 3  # the first two found an arr that did not answer
+
+    def hook(w):
+        if w.runner:
+            w.sup.signal = signal.SIGTERM
+    w = World(hook, healthy=lambda w, url: w.t >= 1060)
+    ws.append(w)
+    sup = sv.Supervisor(settings(tmp_path, SUPERVISE_GUARD_RETRY_S="10"), popen=w.popen, clock=w.clock,
+                        sleep=w.sleep, check=w.check, detach=lambda p: None, guard=guard)
+    w.sup = sup
+    assert sup.run() == 0
+    assert calls[0] == (1000, 0)  # before tierfs was started
+    assert [t for t, _ in calls] == [1000, 1010, 1020]  # tried again while tierfs was not up, then done
+    assert w.starts("runner")[0] >= 1060
+
+
+def test_a_guard_that_raises_never_keeps_tierfs_from_starting(tmp_path):
+    def guard(env):
+        raise RuntimeError("boom")
+
+    def hook(w):
+        if w.runner:
+            w.sup.signal = signal.SIGTERM
+    w, rc = _guarded(tmp_path, hook, guard, lambda w, url: True)
+    assert rc == 0 and w.starts("tierfs") and w.starts("runner")
+
+
+def test_a_container_start_after_a_killed_runner_holds_the_arrs_before_tierfs(tmp_path):
+    """Power loss, OOM or SIGKILL: the runner never held the arrs. On the next start the arrs'
+    overdue refresh may run while tierfs is still starting; the supervisor holds them first."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from test_arr_guard import FakeArr
+    from tiering.offload import state as st
+
+    db_path = str(tmp_path / "t.db")
+    db = st.open_db(db_path)
+    st.upsert(db, {"id": "a", "lib_path": "/lib/a.mkv", "state": "offloaded"})
+    db.close()
+    arr = FakeArr()
+    try:
+        arr.mount_up = False  # tierfs is not up yet: the links dangle
+        seen = []
+
+        def hook(w):
+            if not seen:
+                arr.scheduled_refresh()  # the arr's overdue refresh, while tierfs starts
+                seen.append(dict(arr.files))
+            if w.runner:
+                w.sup.signal = signal.SIGTERM
+        env = {"TIERING_DB": db_path, "RADARR_URL": arr.url, "RADARR_API_KEY": "k"}
+        w, rc = _guarded(tmp_path, hook, sv.hold_arrs, lambda w, url: w.t >= 1010, **env)
+        assert rc == 0
+        assert seen == [{1: "a", 2: "b"}] and arr.cfg["rescanAfterRefresh"] == "never"
+    finally:
+        arr.close()
+
+
+def test_no_state_db_holds_nothing(tmp_path):
+    assert sv.hold_arrs({"TIERING_DB": str(tmp_path / "none.db")}) is True
+    assert not (tmp_path / "none.db").exists()
+
+
 # ------------------------------------------------------------------ the real process
 
 FAKE = r'''
@@ -538,6 +617,43 @@ def test_crash_loop_raises_an_alert_and_never_touches_tierfs(tmp_path):
     assert [x["kind"] for x in lines] == ["runner_crash_loop"]  # once per loop, not per exit
     assert len(w.starts("tierfs")) == 1
     assert [e for e in w.events if e[1] == "tierfs" and e[0] in ("term", "kill")] == [("term", "tierfs", w.events[-1][2])]
+
+
+def test_crash_loop_is_posted_to_the_tiering_alert_route(tmp_path, monkeypatch):
+    import threading
+    from tiering.offload import alerting
+    posted = []
+
+    class Res:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class Opener:
+        def open(self, req, timeout=None):
+            posted.append((req.full_url, json.loads(req.data)))
+            return Res()
+    monkeypatch.setattr(alerting, "_OPENER", Opener())
+    monkeypatch.setenv("TIERING_API", "http://api.example.test")
+    monkeypatch.delenv("TIERING_ALERT_WEBHOOK_URL", raising=False)
+
+    def hook(w):
+        if w.runner and w.runner.rc is None and w.t - w.runner.started >= 1:
+            w.runner.rc = 1
+        if len(w.procs["runner"]) >= 6 and w.runner.rc is not None:
+            w.sup.signal = signal.SIGTERM
+
+    w, rc = run(tmp_path, hook, env={"SUPERVISE_BACKOFF": "2,8", "SUPERVISE_ALERTS": str(tmp_path / "a.jsonl")})
+    assert rc == 0
+    for t in threading.enumerate():
+        if t.name == "alert-post":
+            t.join(5)
+    assert [b["kind"] for _, b in posted] == ["runner_crash_loop"]
+    assert posted[0][0].endswith("/tiering/alert")
 
 
 def test_a_long_run_rearms_the_crash_loop_alert(tmp_path):

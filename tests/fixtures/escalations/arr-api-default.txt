@@ -1,0 +1,4 @@
+list
+[0]: dict
+  id: int
+  path: str
