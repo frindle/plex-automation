@@ -11,20 +11,27 @@ var ttfbBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10}
 
 // Metrics holds the process-wide counters, exposed on /metrics.
 type Metrics struct {
-	BytesLocal    atomic.Int64
-	BytesRemote   atomic.Int64
-	OpenHandles   atomic.Int64
-	ActiveStreams atomic.Int64
-	RemoteErrors  atomic.Int64
-	RemoteReqs    atomic.Int64
-	Manifests     atomic.Int64
-	BadChunks     atomic.Int64
-	SlotTimeouts  atomic.Int64
-	WaitingReads  atomic.Int64
-	WaitReads     atomic.Int64
-	WaitTimeouts  atomic.Int64
-	WaitFailed    atomic.Int64
-	WantEvents    atomic.Int64
+	BytesLocal      atomic.Int64
+	BytesRemote     atomic.Int64
+	OpenHandles     atomic.Int64
+	ActiveStreams   atomic.Int64
+	RemoteErrors    atomic.Int64
+	RemoteReqs      atomic.Int64
+	Manifests       atomic.Int64
+	BadChunks       atomic.Int64
+	SlotTimeouts    atomic.Int64
+	WaitingReads    atomic.Int64
+	WaitReads       atomic.Int64
+	WaitTimeouts    atomic.Int64
+	WaitFailed      atomic.Int64
+	WantEvents      atomic.Int64
+	BytesBg         atomic.Int64 // remote bytes served to background readers (scanner, analysis)
+	BytesOther      atomic.Int64 // remote bytes served to unlisted readers
+	BgRefused       atomic.Int64 // background or unlisted reads refused: budget spent
+	FillStalls      atomic.Int64 // player reads served from the remote because the promote made no progress
+	PendingZeroRuns atomic.Int64 // chunks of a pending manifest served with a zero run after a second fetch
+	// BgLeft reports the bytes of the daily background budget left. It is asked at every scrape.
+	BgLeft func() int64
 
 	ttfbCount   atomic.Int64
 	ttfbSumNS   atomic.Int64
@@ -46,6 +53,13 @@ func (m *Metrics) ObserveTTFB(d time.Duration) {
 	m.ttfbBuckets[len(ttfbBuckets)].Add(1)
 }
 
+func (m *Metrics) bgLeft() int64 {
+	if m.BgLeft == nil {
+		return 0
+	}
+	return m.BgLeft()
+}
+
 // WriteProm writes the metrics in Prometheus text format.
 func (m *Metrics) WriteProm(w io.Writer) {
 	g := func(name, typ, help string, v int64) {
@@ -64,6 +78,12 @@ func (m *Metrics) WriteProm(w io.Writer) {
 	g("tierfs_wait_timeouts_total", "counter", "Player reads that gave up with no progress in the fill file.", m.WaitTimeouts.Load())
 	g("tierfs_wait_failed_total", "counter", "Player reads failed by a failed line in the fill file.", m.WaitFailed.Load())
 	g("tierfs_want_events_total", "counter", "Want events written.", m.WantEvents.Load())
+	g("tierfs_bytes_remote_background_total", "counter", "Remote bytes served to background readers (scanner, analysis jobs).", m.BytesBg.Load())
+	g("tierfs_bytes_remote_other_total", "counter", "Remote bytes served to readers that are not listed anywhere.", m.BytesOther.Load())
+	g("tierfs_bg_budget_refused_total", "counter", "Background or unlisted reads refused because the daily remote byte budget was spent.", m.BgRefused.Load())
+	g("tierfs_bg_budget_left_bytes", "gauge", "Remote bytes the background and unlisted readers may still read today.", m.bgLeft())
+	g("tierfs_fill_stalls_total", "counter", "Player reads served from the remote because the promote made no progress.", m.FillStalls.Load())
+	g("tierfs_pending_zero_runs_total", "counter", "Chunks of a pending manifest served with a zero run after a second fetch.", m.PendingZeroRuns.Load())
 	g("tierfs_manifests", "gauge", "Valid manifests currently loaded.", m.Manifests.Load())
 	const h = "tierfs_remote_ttfb_seconds"
 	fmt.Fprintf(w, "# HELP %s Time to first byte (response headers) of remote requests.\n# TYPE %s histogram\n", h, h)

@@ -34,7 +34,8 @@ func dlEnv(t *testing.T) *wEnv {
 	})
 	writeCmdline(t, proc, syncPid, syncArgs)
 	writeCmdline(t, proc, streamPid, dashArgs)
-	w.s.class = newClassifier(proc, DefaultBackgroundComms)
+	// The media-share workers are listed players: an unlisted reader reads the remote.
+	w.s.class = newClassifier(proc, DefaultBackgroundComms).withPlayers([]string{"gunicorn", "python3"})
 	return w
 }
 

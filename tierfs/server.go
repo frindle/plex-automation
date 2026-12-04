@@ -37,9 +37,19 @@ type Config struct {
 
 	BackgroundComms []string      // reader names that keep the remote stream (default "Plex Media Scan", "watch-align")
 	StreamComms     []string      // Plex streaming processes: ask for the file on the first read (nil: DefaultStreamComms)
+	PlayerComms     []string      // other players that wait for a promote (default none: unlisted readers use the remote)
 	WaitTimeout     time.Duration // player read with no new fill line for this long gets EIO (default 15m)
 	FillPoll        time.Duration // how often a waiting read looks at the fill file (default 100ms, max 200ms)
 	ProcRoot        string        // default /proc
+	// BgBytesPerDay caps the remote bytes the background and unlisted readers
+	// may pull in a rolling 24 hours (0: DefaultBgBytesPerDay, negative: none).
+	BgBytesPerDay int64
+	// BgBudgetFile holds the day's count (keys day, spent_bytes, limit_bytes); "" means
+	// bg_budget.json in the manifests folder.
+	BgBudgetFile string
+	// FillStall: a player waiting on the promote with no new fill line for this long reads the
+	// remote instead (0: 30s; ignored when it is not below WaitTimeout).
+	FillStall time.Duration
 }
 
 type entry struct {
@@ -51,11 +61,12 @@ type entry struct {
 // Server ties the manifest set, the FUSE mount, the remote and the status
 // endpoint together.
 type Server struct {
-	cfg    Config
-	m      *Metrics
-	remote *Remote
-	ev     *EventLog
-	class  *classifier
+	cfg      Config
+	m        *Metrics
+	remote   *Remote
+	ev       *EventLog
+	class    *classifier
+	bgBudget *byteBudget
 
 	reloadMu sync.Mutex
 	mu       sync.RWMutex
@@ -101,7 +112,18 @@ func New(cfg Config) (*Server, error) {
 	if cfg.FillPoll <= 0 || cfg.FillPoll > 200*time.Millisecond {
 		cfg.FillPoll = 100 * time.Millisecond
 	}
+	if cfg.BgBytesPerDay == 0 {
+		cfg.BgBytesPerDay = DefaultBgBytesPerDay
+	}
+	if cfg.FillStall <= 0 {
+		cfg.FillStall = 30 * time.Second
+	}
+	if cfg.BgBudgetFile == "" {
+		cfg.BgBudgetFile = filepath.Join(cfg.Manifests, DefaultBgBudgetFile)
+	}
 	m := &Metrics{}
+	bud := newPersistentBudget(cfg.BgBytesPerDay, cfg.BgBudgetFile)
+	m.BgLeft = bud.Left
 	r, err := NewRemote(cfg.Remote, m)
 	if err != nil {
 		return nil, err
@@ -111,7 +133,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("events: %w", err)
 	}
 	return &Server{
-		cfg: cfg, m: m, remote: r, ev: ev, class: newClassifier(cfg.ProcRoot, cfg.BackgroundComms).withStreams(cfg.StreamComms),
+		cfg: cfg, m: m, bgBudget: bud, remote: r, ev: ev, class: newClassifier(cfg.ProcRoot, cfg.BackgroundComms).withStreams(cfg.StreamComms).withPlayers(cfg.PlayerComms),
 		entries: map[string]*entry{}, badSeen: map[string]string{}, cache: map[string]*cached{},
 		stop: make(chan struct{}),
 	}, nil

@@ -2,6 +2,7 @@ package tierfs
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -37,6 +38,11 @@ func (v *fillView) refresh(now time.Time) {
 	defer v.mu.Unlock()
 	f, err := os.Open(v.path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// The promote removed the file (a new cycle, or it finished): what was listed
+			// in it, and a failed line, no longer stand.
+			v.pos, v.ino, v.partial, v.have, v.failed = 0, 0, nil, map[int64]struct{}{}, false // v.mu is held
+		}
 		return
 	}
 	defer f.Close()

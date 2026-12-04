@@ -47,7 +47,7 @@ func getBuf(n int) *[]byte {
 type chunkCheck struct {
 	base, size int64
 	sums       [][32]byte
-	pending    bool // no sums yet: only a zero run is refused
+	pending    bool // no sums yet: a zero run is fetched once more, then served (see run)
 }
 
 // zeroRun is the shortest run of zero bytes taken as a provider-less segment
@@ -67,14 +67,6 @@ func hasZeroRun(b []byte) bool {
 		}
 	}
 	return false
-}
-
-// zeroRunError means a chunk served before its hash existed holds a zero run.
-// It is an I/O error, never a bad-chunk event: the bytes are missing, not wrong.
-type zeroRunError struct{ Offset int64 }
-
-func (e *zeroRunError) Error() string {
-	return fmt.Sprintf("chunk at offset %d holds a zero run (missing segments)", e.Offset)
 }
 
 // alignDown moves off to the start of the chunk that contains it.
@@ -199,8 +191,28 @@ func (r *Remote) evictParked(waiter *stream) {
 	}
 }
 
-// Close drops idle connections.
-func (r *Remote) Close() { r.client.CloseIdleConnections() }
+// Close cancels every stream still holding a slot, waits (briefly) for their goroutines to
+// finish, and drops idle connections. A stream charges the background budget file while it
+// receives, so none may outlive the server.
+func (r *Remote) Close() {
+	r.actMu.Lock()
+	live := make([]*stream, 0, len(r.active))
+	for s := range r.active {
+		live = append(live, s)
+	}
+	r.actMu.Unlock()
+	for _, s := range live {
+		s.Close()
+	}
+	deadline := time.After(2 * time.Second)
+	for _, s := range live {
+		select {
+		case <-s.done:
+		case <-deadline:
+		}
+	}
+	r.client.CloseIdleConnections()
+}
 
 type chunk struct {
 	off int64
@@ -226,9 +238,11 @@ type stream struct {
 	lastUse atomic.Int64
 	queued  atomic.Bool   // waiting for a slot under the stream cap
 	parked  atomic.Bool   // buffer full, waiting for the reader
+	frozen  atomic.Bool   // kept only for a read that comes back: fetch nothing more (see handle.demoteStream)
 	recv    atomic.Int64  // bytes received, in pieces, for stall detection
 	done    chan struct{} // closed when the producer goroutine exits
 
+	budget    *byteBudget   // charged with every byte received; the stream stops when it is spent (nil: not a background reader's)
 	warm      bool          // started ahead of any reader; no slot deadline until attached
 	attached  atomic.Bool   // a reader has called readAt
 	attachSig chan struct{} // first reader -> acquire
@@ -249,18 +263,18 @@ func (r *Remote) newStream(id, remotePath string, start, limit int64) *stream {
 // newVerifiedStream is newStream with every chunk checked against ck before
 // it is made readable. start must be chunk-aligned when ck is set.
 func (r *Remote) newVerifiedStream(id, remotePath string, start, limit int64, ck *chunkCheck) *stream {
-	return r.startStream(id, remotePath, start, limit, ck, false)
+	return r.startStream(id, remotePath, start, limit, ck, false, nil)
 }
 
 // startStream starts the producer. A warm stream (pre-warm, no reader yet) has
 // no slot deadline until its first reader attaches.
-func (r *Remote) startStream(id, remotePath string, start, limit int64, ck *chunkCheck, warm bool) *stream {
+func (r *Remote) startStream(id, remotePath string, start, limit int64, ck *chunkCheck, warm bool, budget *byteBudget) *stream {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &stream{
 		r: r, id: id, url: r.urlFor(remotePath), start: start, limit: limit, ck: ck,
 		ctx: ctx, cancel: cancel,
 		dataSig: make(chan struct{}, 1), roomSig: make(chan struct{}, 1), done: make(chan struct{}),
-		attachSig: make(chan struct{}, 1), warm: warm,
+		attachSig: make(chan struct{}, 1), warm: warm, budget: budget,
 		low: start, end: start, maxPos: start,
 	}
 	s.touch()
@@ -297,6 +311,17 @@ func (s *stream) finish(err error) {
 func (s *stream) Close() {
 	s.cancel()
 	s.finish(errStreamClosed)
+}
+
+// freeze stops the stream fetching more than it already has; it keeps its slot
+// and what it holds until unfreeze, or Close.
+func (s *stream) freeze() { s.frozen.Store(true) }
+
+// unfreeze lets a frozen stream fetch again.
+func (s *stream) unfreeze() {
+	if s.frozen.CompareAndSwap(true, false) {
+		notify(s.roomSig)
+	}
 }
 
 // covers reports whether reading at off can be served by this stream without
@@ -360,7 +385,7 @@ func (s *stream) waitRoom() bool {
 	idle := s.r.cfg.IdleTimeout
 	for {
 		s.mu.Lock()
-		room := s.end-s.maxPos < s.r.cfg.ReadAhead
+		room := !s.frozen.Load() && s.end-s.maxPos < s.r.cfg.ReadAhead
 		s.mu.Unlock()
 		if room {
 			s.parked.Store(false)
@@ -494,6 +519,11 @@ func (s *stream) run() {
 		if end >= s.limit {
 			return
 		}
+		if s.budget != nil && !s.budget.Allow() {
+			// The background byte budget is spent: fetch nothing more.
+			s.finish(errBgBudget)
+			return
+		}
 		began := time.Now()
 		if body == nil {
 			dl := began.Add(window)
@@ -523,7 +553,8 @@ func (s *stream) run() {
 		wd := time.AfterFunc(window, cancelReq)
 		var err error
 		acc := 0 // bytes since the last watchdog reset
-		for got := 0; got < n && err == nil; {
+		got := 0
+		for got < n && err == nil {
 			var k int
 			k, err = body.Read((*bp)[got:n])
 			if k > 0 {
@@ -541,6 +572,9 @@ func (s *stream) run() {
 			}
 		}
 		wd.Stop()
+		if s.budget != nil {
+			s.budget.Charge(int64(got)) // what the remote sent, whether or not it is used
+		}
 		if err != nil {
 			chunkPool.Put(bp)
 			if !failed(err, began) {
@@ -550,10 +584,17 @@ func (s *stream) run() {
 		}
 		if s.ck != nil && s.ck.pending {
 			if hasZeroRun((*bp)[:n]) {
-				chunkPool.Put(bp)
-				closeBody()
-				s.finish(&zeroRunError{Offset: end})
-				return
+				// No hash to check against yet. A zero run may be a segment the provider
+				// lost (AltMount zero-fills it) or real zeros in the media: ask once more, then
+				// serve what comes back. Zeros alone never fail a read.
+				if refetched != end {
+					refetched = end
+					chunkPool.Put(bp)
+					closeBody()
+					log.Printf("stream %s: chunk at %d holds a zero run, fetching again", s.id, end)
+					continue
+				}
+				s.r.m.PendingZeroRuns.Add(1)
 			}
 		} else if s.ck != nil {
 			k := (end - s.ck.base) / s.ck.size

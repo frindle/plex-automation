@@ -12,7 +12,10 @@ import (
 // Over a real mount: the test process is a player, so its middle read waits
 // for the fill line and then comes from the stub.
 func TestFusePlayerReadWaitsForFill(t *testing.T) {
-	e := startFuse(t, func(c *Config) { c.BackgroundComms = []string{"no-such-comm"} })
+	e := startFuse(t, func(c *Config) {
+		c.BackgroundComms = []string{"no-such-comm"}
+		c.PlayerComms = []string{selfComm(t)} // the test process is the player
+	})
 	f := e.open()
 	off := e.m.HeadLen + 2*e.m.ChunkSize
 	p := make([]byte, 4096)
