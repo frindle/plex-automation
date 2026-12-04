@@ -5,6 +5,7 @@ TIERFS_WAIT_S; it takes the line out again when the row can be fetched. A row on
 promote, a demote, a live switch) keeps its players waiting. Fakes for the runner (World from
 test_runner), the real ops helpers on real files and flocks."""
 import os
+import types
 import sqlite3
 import sys
 
@@ -228,7 +229,7 @@ def test_a_live_switch_keeps_the_players_waiting_then_marks_what_it_left(tmp_pat
         seen["line"] = marked(w, "a")
         return {"outcome": None, "detail": "no session plays it"}
     monkeypatch.setattr(sl, "auto_switch", auto_switch)
-    assert w.runner._auto_switch("a", "test") is None
+    assert w.runner._auto_switch("a", "test") == "no_session"
     assert seen == {"grabbing": 1, "elsewhere": True, "marker": "", "line": False}
     assert marked(w, "a"), "nobody was moved: the players still on the stub stop waiting"
     assert w.runner.grabbing == {} and not ops.grab_running(w.lockdb, "a")
@@ -313,3 +314,18 @@ def test_grab_running_sees_any_holder(tmp_path):
             assert ops.grab_running(db, "a")
         assert ops.grab_running(db, "a")
     assert not ops.grab_running(db, "a")
+
+
+def test_an_auto_restore_holds_the_grab_while_it_runs(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    stub(w, "a", "failed", fill=b"0\n")
+    seen = {}
+
+    def restore(db, row, apply, keep_name=True):
+        seen["grabbing"] = w.runner.grabbing.get("a")
+        seen["elsewhere"] = ops.grab_running(w.lockdb, "a")
+        return types.SimpleNamespace(ok=True, reason="")
+    w.runner.deps.restore = restore
+    w.runner._restore_one("a", "test")
+    assert seen == {"grabbing": 1, "elsewhere": True}
+    assert w.runner.grabbing == {} and not ops.grab_running(w.lockdb, "a")

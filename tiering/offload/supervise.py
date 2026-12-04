@@ -3,6 +3,11 @@ docker-compose.tiering.yml).
 
 tierfs is the FUSE mount that Plex and the arrs read offloaded files through. The runner moves files off and back
 and works through that mount. So the mount comes up first and goes down last:
+  0. Before tierfs starts, hold Radarr's and Sonarr's "rescan after refresh" (arr_guard.hold_at_start), while
+     offloaded links exist: the links dangle until tierfs is up, and after a power loss, an OOM kill or a SIGKILL
+     nothing else held the arrs, whose overdue refresh would drop the file records. An arr that did not answer is
+     tried again every SUPERVISE_GUARD_RETRY_S (default 10) while tierfs is not up yet; the runner's own guard
+     takes over once it runs and puts the owner's value back when the stack is healthy.
   1. Start tierfs and wait until its /healthz answers (SUPERVISE_TIERFS_WAIT_S, default 120 s). If it exits first
      or never answers, stop it and exit non-zero: Docker's restart policy tries again.
   2. Start the runner. Whenever the runner exits, start it again after a back-off (10 s, doubling up to 5 min, and
@@ -101,6 +106,8 @@ class Settings:
         self.runner_dead_stop_s = _num(env, "SUPERVISE_RUNNER_DEAD_STOP_S", 20)
         self.pause_file = env.get("SUPERVISE_PAUSE_FILE") or "/state/runner.paused"
         self.mount = env.get("TIERFS_MOUNT") or None
+        self.guard_retry_s = _num(env, "SUPERVISE_GUARD_RETRY_S", 10)
+        self.env = env
         self.crash_loop_n = max(1, int(_num(env, "SUPERVISE_CRASH_LOOP_N", 3)))
         # The same file the runner writes: TIERING_ALERTS, else alerts.jsonl next to TIERING_DB.
         base = env.get("TIERING_DB") or self.pause_file
@@ -180,24 +187,53 @@ def write_alert(path: str, kind: str, **detail) -> None:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
     except OSError as e:
         log(f"cannot write the alerts file: {type(e).__name__}")
+    try:  # also to TIERING_API/tiering/alert (posted on a non-daemon thread, so it outlives a quick exit)
+        from . import alerting
+        alerting.channel_from_env(os.environ).deliver(kind, "supervise", detail)
+    except Exception as e:  # noqa: BLE001  # delivery is best effort
+        log(f"alert delivery failed: {type(e).__name__}")
 
 
 def _exit_code(rc) -> int:
     return rc if isinstance(rc, int) and rc > 0 else 1
 
 
+def hold_arrs(env) -> bool:
+    """arr_guard.hold_at_start, logged. True when there is nothing to try again (no arr failed)."""
+    try:
+        from . import arr_guard
+        res = arr_guard.hold_at_start(env)
+    except Exception as e:  # noqa: BLE001  # never keeps tierfs from starting
+        log(f"arr guard: {type(e).__name__}")
+        return True
+    for name, r in sorted(res.items()):
+        log(f"arr guard {name}: {r}")
+    return not any(str(r).startswith("failed") for r in res.values())
+
+
 class Supervisor:
     def __init__(self, settings: Settings, popen=subprocess.Popen, clock=time.monotonic, sleep=time.sleep,
-                 check=healthy, detach=detach, alert=None):
+                 check=healthy, detach=detach, guard=hold_arrs, alert=None):
         self.s = settings
         self.popen = popen
         self.clock = clock
         self.sleep = sleep
         self.check = check
         self.detach = detach
+        self.guard = guard
+        self.guard_done, self.guard_next = False, 0.0
         self.alert = alert or (lambda kind, **d: write_alert(self.s.alerts, kind, **d))
         self.signal = None
         self.runner_starts = 0
+
+    def _hold_arrs(self) -> None:
+        """Hold the arrs before tierfs is up; an arr that did not answer is tried again later."""
+        try:
+            self.guard_done = bool(self.guard(self.s.env))
+        except Exception as e:  # noqa: BLE001
+            log(f"arr guard: {type(e).__name__}")
+            self.guard_done = True
+        self.guard_next = self.clock() + self.s.guard_retry_s
 
     def on_signal(self, signum, _frame=None) -> None:
         self.signal = signum
@@ -207,6 +243,8 @@ class Supervisor:
         s = self.s
         deadline = self.clock() + s.wait_s
         while not self.check(s.tierfs_url):
+            if not self.guard_done and self.clock() >= self.guard_next:
+                self._hold_arrs()
             if self.signal:
                 stop("tierfs", tierfs, s.tierfs_stop_s)
                 return 0
@@ -259,6 +297,7 @@ class Supervisor:
 
     def _run(self) -> int:
         s = self.s
+        self._hold_arrs()  # before tierfs: its links dangle until it is up
         log("starting tierfs")
         tierfs = self.popen(s.tierfs)
         rc = self._wait_for_tierfs(tierfs)

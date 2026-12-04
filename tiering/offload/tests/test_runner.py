@@ -242,7 +242,8 @@ def test_live_session_then_season_in_episode_order_then_rest(tmp_path, monkeypat
     # can be recorded just before or just after the queue's first promote. The queue keeps its order.
     assert sorted(ops) == ["e20", "e30", "e40", "e50", "m99"]
     assert "e30" in w.runner.want_last
-    assert [o for o in ops if o != "e30"] == ["e50", "e40", "e20", "m99"]
+    # the playing episode (e30) is the want; then the ones after it, then the earlier ones
+    assert [o for o in ops if o != "e30"] == ["e20", "e50", "e40", "m99"]
 
 
 def test_promote_concurrency_cap(tmp_path, monkeypatch):
@@ -874,6 +875,10 @@ def test_load_deps_passes_path_map_and_no_stub_root(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, f"{pkg}.ops", ops)
     monkeypatch.setitem(sys.modules, f"{pkg}.altmount", alt)
     monkeypatch.setitem(sys.modules, f"{pkg}.state", types.ModuleType(f"{pkg}.state"))
+    # `from . import ops` prefers the package attribute: an earlier test that imported the real
+    # module would otherwise win over the stand-in.
+    for name, mod in (("ops", ops), ("altmount", alt), ("state", sys.modules[f"{pkg}.state"])):
+        monkeypatch.setattr(sys.modules[pkg], name, mod, raising=False)
     from offload import wiring
     monkeypatch.setattr(wiring, "qualify_from_env", lambda env=None: "q")
     monkeypatch.setattr(wiring, "weekly_from_env", lambda env=None: "w")
