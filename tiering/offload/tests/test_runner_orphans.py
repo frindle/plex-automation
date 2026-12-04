@@ -277,3 +277,13 @@ def test_a_successor_id_that_is_only_a_prefix_of_the_links_id_is_not_the_success
     os.symlink("/tfs/n10.mkv", lib)
     w.run()
     assert os.path.exists(stub) and os.path.exists(man)
+
+
+def test_a_swapped_out_original_is_kept_while_its_substitute_is_not_proven(w):
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=30, size=50)
+    w.runner.deps.original_held = lambda db, id: id == "o1"
+    w.run()
+    kept(w, "o1", lib, stub, man)
+    w.runner.deps.original_held = lambda db, id: False
+    w.run()
+    assert not os.path.exists(stub)  # proven: the normal grace rules apply
