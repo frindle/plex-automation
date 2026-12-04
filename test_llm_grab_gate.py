@@ -37,7 +37,7 @@ class World:
         mp.setattr(aw, 'dedupe_grabbed_release', lambda source, h: None)
         mp.setattr(aw, 'prioritize_new_grab', lambda source, h: self.prioritized.append(h))
         mp.setattr(aw, 'remove_torrent',
-                            lambda h, remove_data=True, info=None: self.removed.append((h, remove_data)))
+                            lambda h, remove_data=True, info=None, **k: self.removed.append((h, remove_data)))
         mp.setattr(aw, 'record_activity', lambda *a, **k: None)
         real = aw.llm_advisor.advise
 

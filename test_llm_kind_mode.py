@@ -127,7 +127,7 @@ def test_late_gate_enforces_when_only_upgrade_gate_enforces(aw, monkeypatch):
         return 'reject'
     monkeypatch.setattr(aw, '_llm_advise', fake_advise)
     monkeypatch.setattr(aw, 'deluge_login', lambda: None)
-    monkeypatch.setattr(aw, 'remove_torrent', lambda h, remove_data=True, info=None: calls.append(('remove', h)))
+    monkeypatch.setattr(aw, 'remove_torrent', lambda h, remove_data=True, info=None, **k: calls.append(('remove', h)))
     monkeypatch.setattr(aw, 'record_activity', lambda c, s: calls.append(('act', c)))
     monkeypatch.setattr(aw.session, 'post', lambda *a, **k: types.SimpleNamespace())
     monkeypatch.setattr(aw.time, 'sleep', lambda s: None)

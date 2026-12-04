@@ -30,7 +30,7 @@ def _wire(aw, monkeypatch, answers):
         return a
     monkeypatch.setattr(aw, '_llm_advise', fake_advise)
     monkeypatch.setattr(aw, 'deluge_login', lambda: calls.append('login'))
-    monkeypatch.setattr(aw, 'remove_torrent', lambda h, remove_data=True, info=None: calls.append(('remove', h, remove_data)))
+    monkeypatch.setattr(aw, 'remove_torrent', lambda h, remove_data=True, info=None, **k: calls.append(('remove', h, remove_data)))
     monkeypatch.setattr(aw, 'ensure_label_exists_named', lambda l: calls.append(('ensure', l)))
     monkeypatch.setattr(aw, 'set_torrent_label', lambda h, l: calls.append(('label', h, l)))
     monkeypatch.setattr(aw, 'record_activity', lambda c, s: calls.append(('act', c)))

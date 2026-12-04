@@ -53,7 +53,7 @@ def record_activity(category, summary):
                 'summary': summary,
             }) + '\n')
     except OSError as e:
-        log.debug(f'activity log write failed: {e}')
+        log.debug(f'activity log write failed: {type(e).__name__}')
 
 # ── LLM advisor (env-gated: LLM_DECISIONS=off|shadow|enforce, default off; LLM_MODE_<KIND> per kind) ──
 # llm_advisor.advise() returns rules_action untouched when off. A missing or
@@ -88,7 +88,7 @@ def _llm_advise(kind, facts, rules_action, info=None):
     try:
         action = llm_advisor.advise(kind, facts, rules_action, record=_llm_record, info=info)
     except Exception as e:  # noqa: BLE001
-        log.warning(f'[llm] advise({kind}) failed: {e}')
+        log.warning(f'[llm] advise({kind}) failed: {type(e).__name__}')
         return rules_action
     return action if isinstance(action, str) else rules_action
 
@@ -111,17 +111,17 @@ def _late_gate(source, download_id, title, facts, rules_action, upgrade_label, p
             if _llm_mode('upgrade_gate') != 'enforce' or action == rules_action:
                 return
             if action == 'reject':
-                log.warning(f"{source}: late LLM reject of upgrade grab {download_id} ({title})")
+                log.warning(f"{source}: late LLM reject of upgrade grab {download_id}")
                 deluge_login()
-                remove_torrent(download_id, remove_data=True)
-                record_activity('llm-reject-late', f'{source}: upgrade grab "{title}" rejected late by LLM advisor')
+                remove_torrent(download_id, remove_data=True, quiet_names=True)
+                record_activity('llm-reject-late', f'{source}: upgrade grab {download_id} rejected late by LLM advisor')
             elif action == 'throttle' and rules_action == 'allow':
                 deluge_login()
                 ensure_label_exists_named(upgrade_label)
                 set_torrent_label(download_id, upgrade_label)
                 session.post(f'{DELUGE_URL}/json',
                              json={'method': 'core.queue_bottom', 'params': [[download_id]], 'id': 11}, timeout=10)
-                record_activity('llm-throttle-late', f'{source}: upgrade grab "{title}" throttled late by LLM advisor')
+                record_activity('llm-throttle-late', f'{source}: upgrade grab {download_id} throttled late by LLM advisor')
                 _cap_new_upgrade_grab(source, download_id)      # it just joined the lane: same cap as at grab time
             return
     except Exception as e:  # noqa: BLE001
@@ -250,7 +250,7 @@ def _grab_freeleech(source, data, download_id):
                 if bits is None:
                     bits = 0  # a grab record with no flags is a plain release
         except Exception as e:  # noqa: BLE001
-            log.info(f'{source}: indexerFlags lookup failed for {download_id}: {e}')
+            log.info(f'{source}: indexerFlags lookup failed for {download_id}: {type(e).__name__}')
     return _freeleech(bits, flag_map)
 
 
@@ -316,7 +316,7 @@ def _existing_file_facts(source, data):
             return {}
         return _file_facts(f)
     except Exception as e:  # noqa: BLE001
-        log.info(f'{source}: existing-file lookup failed: {e}')
+        log.info(f'{source}: existing-file lookup failed: {type(e).__name__}')
         return {}
 
 
@@ -353,7 +353,7 @@ def _grab_seeders(download_id, polls=None, poll_s=None):
             if isinstance(n, int) and not isinstance(n, bool) and n >= 0:
                 return n
     except Exception as e:  # noqa: BLE001
-        log.info(f'seeders lookup failed for {download_id}: {e}')
+        log.info(f'seeders lookup failed for {download_id}: {type(e).__name__}')
     return None
 
 
@@ -376,7 +376,7 @@ def _grab_total_size_gb(download_id, polls=None, poll_s=None):
             if isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0:
                 return round(n / (1024 ** 3), 2)
     except Exception as e:  # noqa: BLE001
-        log.info(f'size lookup failed for {download_id}: {e}')
+        log.info(f'size lookup failed for {download_id}: {type(e).__name__}')
     return None
 
 
@@ -391,7 +391,7 @@ def _upgrade_gate_extra(source, data, download_id, facts=None):
             if llm_decide.sdr_surround_exception_possible(dict(facts, **extra)):
                 extra['hdr_surround_available'] = _hdr_surround_available(source, data, facts.get('quality'))
         except Exception as e:  # noqa: BLE001
-            log.info(f'{source}: HDR 5.1 lookup skipped: {e}')
+            log.info(f'{source}: HDR 5.1 lookup skipped: {type(e).__name__}')
     return extra
 
 
@@ -424,7 +424,7 @@ def _hdr_surround_available(source, data, candidate_quality):
         r.raise_for_status()
         releases = r.json() or []
     except Exception as e:  # noqa: BLE001
-        log.info(f'{source}: HDR 5.1 release search failed: {e}')
+        log.info(f'{source}: HDR 5.1 release search failed: {type(e).__name__}')
         return None
     want = llm_decide._res(candidate_quality) or 0
     for rel in releases:
@@ -5828,7 +5828,7 @@ def dedupe_grabbed_release(source, download_id):
             log.info(f'{source}: grab-time dedupe dropped {removed} duplicate download(s)')
         return removed
     except Exception as e:
-        log.error(f'{source}: grab-time dedupe failed for {download_id[:8]}: {e}')
+        log.error(f'{source}: grab-time dedupe failed for {download_id[:8]}: {type(e).__name__}')
         return 0
 
 
@@ -5893,7 +5893,7 @@ def label_blank_sonarr_grab(download_id):
             ensure_label_exists_named('sonarr')
             set_torrent_label(download_id, 'sonarr')
     except Exception as e:
-        log.error(f'Sonarr: failed to label blank grab {download_id}: {e}')
+        log.error(f'Sonarr: failed to label blank grab {download_id}: {type(e).__name__}')
 
 
 def handle_grab(data, source):
@@ -5970,14 +5970,14 @@ def handle_grab(data, source):
         threading.Thread(target=_late_gate, args=(source, download_id, title, facts, rules_action, up_label),
                          daemon=True, name='llm-late-gate').start()
     if action == 'reject':
-        log.warning(f"{source}: LLM rejected upgrade grab {download_id} ({title})")
+        log.warning(f"{source}: LLM rejected upgrade grab {download_id}")
         time.sleep(3)
         try:
             deluge_login()
-            remove_torrent(download_id, remove_data=True)
-            record_activity('llm-reject', f'{source}: upgrade grab "{title}" rejected by LLM advisor')
+            remove_torrent(download_id, remove_data=True, quiet_names=True)
+            record_activity('llm-reject', f'{source}: upgrade grab {download_id} rejected by LLM advisor')
         except Exception as e:
-            log.error(f"{source}: reject failed: {e}")
+            log.error(f"{source}: reject failed: {type(e).__name__}")
         return
 
     if size_gb is not None and size_gb < 10 and action != 'throttle':
@@ -6026,8 +6026,8 @@ def handle_grab(data, source):
                 log.info(f"{source}: in-flight grab {download_id} already labeled correctly")
             if existing_save_path and not existing_save_path.startswith(downloads_root):
                 log.error(
-                    f"{source}: in-flight grab {download_id} has save_path "
-                    f"'{existing_save_path}' outside {downloads_root} — investigate"
+                    f"{source}: in-flight grab {download_id} has a save_path outside the downloads root — "
+                    f"investigate"
                 )
             # Already in the lane, so still worth a scoped dedupe: a re-fired
             # webhook is a free second chance at a grab whose first webhook
@@ -6060,9 +6060,9 @@ def handle_grab(data, source):
                         json={'name': scan_cmd, 'path': save_path, 'importMode': 'copy', 'downloadClientId': download_id},
                         timeout=15,
                     )
-                    log.info(f"{source}: fired {scan_cmd} on {save_path}")
+                    log.info(f"{source}: fired {scan_cmd} for {download_id}")
             except Exception as e:
-                log.error(f"{source}: revive rescan failed: {e}")
+                log.error(f"{source}: revive rescan failed: {type(e).__name__}")
             return
         ensure_label_exists_named(upgrade_label)
         set_torrent_label(download_id, upgrade_label)
@@ -6078,7 +6078,7 @@ def handle_grab(data, source):
         dedupe_grabbed_release(source, download_id)
         _cap_new_upgrade_grab(source, download_id)
     except Exception as e:
-        log.error(f"{source}: failed to label upgrade torrent: {e}")
+        log.error(f"{source}: failed to label upgrade torrent: {type(e).__name__}")
 
 def ensure_label_exists_named(label):
     resp = session.post(
