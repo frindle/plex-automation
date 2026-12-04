@@ -172,6 +172,9 @@ def _demote_rig(tmp_path, monkeypatch, reasons, **cfgkw):
     rig.deps.substitute = lambda db, r, apply, *a: (
         replaced.append(r["id"]), __import__("offload.ops", fromlist=["Result"]).Result(
             False, r["state"], 0, "nothing qualifies"))[1]
+    import test_auto_switch as A
+    quiet = A.FakePlex(row["lib_path"], session=False)  # Plex answers: nobody plays the row
+    rig.deps.switch_plex = lambda: quiet.plex
     rig.runner.disk[row["id"]] = row["lib_path"]
     rig.runner.durations[row["id"]] = 2 * 3600 * 1000
     return rig, row, replaced
@@ -236,7 +239,7 @@ def test_undo_deps_build_no_indexer_or_altmount_client(tmp_path, monkeypatch):
 
 def holders_of(lib):
     from offload import ops
-    return lambda path: ops.scan_open_holders(path, ignore_comm=())
+    return lambda path: ops.scan_open_holders(path, ignore_comm=(), ignore_unreadable=True)
 
 
 @pytest.mark.parametrize("local", [True, False])
