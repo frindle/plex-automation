@@ -223,7 +223,9 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
     is taken on a guess. The resolution is the class of its width and height together (a
     cropped scope picture is of the class of its width), and an unknown one on either side is
     refused. Sound: every language we have, with at least as many channels and a lossless
-    codec where ours is. Subtitles are held to the same bar only when ours has any."""
+    codec where ours is. Subtitles are held to the same bar only when ours has any, and a forced
+    subtitle track of ours (it translates the foreign-language parts) needs a forced track in the
+    same language in `new`; if its subtitle streams cannot be read, that is refused too."""
     a, b = own.get("duration_s"), new.get("duration_s")
     if not b:
         return "its run time cannot be read, so the same cut cannot be proved"
@@ -248,6 +250,14 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
         return bad
     if not _langs_covered(own.get("subs") or [], new.get("subs") or []):
         return "it has fewer subtitle tracks, or lacks a language ours has"
+    forced = [x for x in (own.get("subs_forced") or [])]
+    if forced:
+        nf = new.get("subs_forced")
+        if nf is None:
+            return "its forced subtitle tracks cannot be read, so ours cannot be proved kept"
+        if any(x not in nf for x in forced):
+            return ("it lacks the forced subtitle track ours has (translates foreign-language "
+                    "parts)")
     return None
 
 
