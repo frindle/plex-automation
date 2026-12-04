@@ -343,8 +343,15 @@ def test_a_long_remote_outage_does_not_lose_the_file(stack, down):
         time.sleep(0.5)
         return errors() >= 3 or "promote_unreadable_remote" in kinds(stack, f)
 
-    S.wait_until(player_keeps_trying, 120, poll=0, what=lambda: "the third promote read error\n"
-                 + stack.log_tail(25))
+    def promote_times():
+        evs = [e for e in stack.db_events(f) if e["kind"].startswith("promote")]
+        t0 = next((e["ts"] for e in evs if e["kind"] == "promote_read_error"), None)
+        return [(e["kind"], round(e["ts"] - t0, 1)) for e in evs] if t0 is not None else []
+
+    # Three strikes are wants READ_ERROR_LIMIT x WANT_SPACING apart, and a fallback read to the
+    # dead remote sends no wants while it fails (about 20 s), so each strike can come late.
+    S.wait_until(player_keeps_trying, 240, poll=0, what=lambda: "the third promote read error; "
+                 f"promote events (s since the first error) {promote_times()}\n" + stack.log_tail(25))
     time.sleep(8)  # the lost path would act once the row is failed
     ks = kinds(stack, f)
     assert ks.count("promote_read_error") >= 3, ks
