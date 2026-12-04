@@ -2334,6 +2334,7 @@ def queued_superseded_targets(torrents):
 def purge_queued_superseded(targets):
     if len(targets) > PURGE_QUEUED_MAX_BATCH:
         log.warning(f'purge: batch of {len(targets)} exceeds cap, skipping')
+        arr_health._escalate('purge-guard', 'policy', 'purge-batch-over-cap', b'batch over cap', 'purge_queued_superseded')
         return 0, []
     removed, failed = 0, []
     for t in targets:
@@ -11411,6 +11412,37 @@ def _tiering_keep_seeding():
     return request.args.get('keep_seeding') == '1'
 
 
+def _tiering_alert_type_only(reason):
+    """'FileNotFoundError: [Errno 2] /x' -> 'FileNotFoundError'; any other text -> 'error'; empty -> ''."""
+    if not reason:
+        return ''
+    head = reason.split(':', 1)[0].strip()
+    ok = (0 < len(head) <= 64 and head.replace('_', '').replace('.', '').isalnum() and not head[0].isdigit()
+          and head.endswith(('Error', 'Exception', 'Exit', 'Timeout', 'Warning')))
+    return head if ok else 'error'
+
+
+@app.route('/tiering/alert', methods=['POST'])
+def tiering_alert_route():
+    """Where the tiering runner's alerts (promote_failed, restub_unreadable, ...) land. The runner already
+    needs TIERING_API, so this works in production with no new secret. Body: {kind, id, detail, message}.
+    Writes one activity line (category tiering-alert, shown at /digest) and sends a Pushover push when
+    PUSHOVER_TOKEN and PUSHOVER_USER are set (a no-op otherwise). Answers 400 on a body without a kind."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not str(body.get('kind') or '').strip():
+        return jsonify({'ok': False, 'error': 'body needs a kind'}), 400
+    kind = str(body['kind'])[:64]
+    ident = str(body.get('id', ''))[:64]
+    detail = body.get('detail') if isinstance(body.get('detail'), dict) else {}
+    why = str(detail.get('reason') or detail.get('why') or '')[:200]
+    summary = f'{kind} id={ident}' + (f' ({why})' if why else '')
+    record_activity('tiering-alert', summary)
+    # the push goes to a third party: the failure's type only, never its text (paths, titles); the full text stays in the log
+    push_why = _tiering_alert_type_only(why)
+    send_pushover(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
+    return jsonify({'ok': True}), 200
+
+
 @app.route('/tiering/active-roots', methods=['GET'])
 def tiering_active_roots_route():
     """Content roots (Deluge namespace) of torrents that are not paused, for the
@@ -12474,7 +12506,7 @@ _watch_prep_lock = threading.Lock()   # one audio mapping at a time (scheduler a
 _watch_tls = threading.local()
 _watch_checked = set()
 _watch_last = {}
-_watch_look = {'at': 0.0}             # the last 'usenet hold needs a look' warning (hourly at most)
+_watch_look = {'at': 0.0}             # the last 'watch hold needs a look' warning (hourly at most)
 
 
 def _watch_load():
@@ -12871,10 +12903,12 @@ def watch_tick(io=None, now=None, discover_now=True):
         if mine:
             _watch_prep_lock.release()
     _watch_log('tick', c)
-    look = {k: c[k] for k in ('import_stuck', 'kept_untracked', 'resumed_unlisted') if c.get(k)}
+    look = {k: c[k] for k in ('import_stuck', 'kept_untracked', 'resumed_unlisted', 'hold_failed') if c.get(k)}
     if look and _watch_look['at'] <= now - 3600:     # at most hourly, at warning level for the alerts
         _watch_look['at'] = now
-        log.warning(f'[watch] usenet hold needs a look: {look}')
+        why = getattr(c, 'why', '')
+        # hold_failed counts Deluge label failures too: the reason names its side (watch_hold sets it)
+        log.warning(f'[watch] watch hold needs a look: {look}' + (f' ({why})' if why and 'hold_failed' in look else ''))
     return dict(c)
 
 
