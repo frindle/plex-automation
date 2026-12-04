@@ -738,7 +738,10 @@ def dead_reader_promote(lib, dead):
     return promote
 
 
-def test_a_release_that_is_gone_fails_after_the_ops_limit_and_frees_the_run(tmp_path):
+def test_a_release_that_is_gone_fails_after_the_ops_limit_and_frees_the_run(tmp_path, monkeypatch):
+    # read errors fail a row only once they also span TIERING_READ_ERROR_SPAN_S (an outage
+    # must never fail it); 0 here so READ_ERROR_LIMIT alone decides, as in test_ops
+    monkeypatch.setenv("TIERING_READ_ERROR_SPAN_S", "0")
     lib = Lib(tmp_path, n=7)
     dead = set(lib.rows[:3])
     for i in dead:
@@ -763,6 +766,7 @@ def test_no_drill_event_between_two_read_errors_of_a_row(tmp_path):
 @pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
 def test_real_promote_with_a_dead_reader_ends_failed_not_promoting_forever(tmp_path, monkeypatch):
     monkeypatch.setenv("TIERING_PROMOTE_RETRY_S", "0")
+    monkeypatch.setenv("TIERING_READ_ERROR_SPAN_S", "0")  # see the test above
     monkeypatch.setattr(ops, "_sleep", lambda s: None)
     e = Env(tmp_path)
     assert e.offload().state == "offloaded"
