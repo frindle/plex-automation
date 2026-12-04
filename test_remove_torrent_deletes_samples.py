@@ -22,7 +22,7 @@ FILES = ['Show.S01E05/Show.S01E05.mkv', 'Show.S01E05/Sample/show.s01e05.sample.m
 KEPT = ['Show.S01E05/Show.S01E05.mkv', 'Show.S01E05/Show.S01E05.en.srt', 'Show.S01E05/poster.jpg']
 JUNK = ['Show.S01E05/show.nfo', 'Show.S01E05/Proof/proof.jpg', 'Show.S01E05/show.sfv', 'Show.S01E05/RARBG.txt']
 OLD = {'name': 'Show.S01E05', 'seeding_time': 40 * 86400, 'save_path': SP, 'progress': 100.0,
-       'total_uploaded': 5, 'is_finished': True}
+       'total_uploaded': 5, 'is_finished': True, 'time_since_upload': 30 * 86400, 'label': 'radarr'}
 
 
 class _Resp:

@@ -27,6 +27,7 @@ import abandoned_audit
 from html import escape as _html_escape
 import arr_health
 import deluge_trim
+import seed_activity
 import stuck_plan
 import glacier_hold
 import sab_hold
@@ -670,6 +671,17 @@ SEED_IDLE_MIN_DAYS = max(int(os.environ.get('SEED_IDLE_MIN_DAYS', str(SEED_DAYS)
 # Earner set (the owner, 11-21: keep the top earners seeding, yes). The labeled torrents
 # with the most total_uploaded are never retired or unseeded as stalled. 0 = off.
 SEED_KEEP_TOP_EARNERS = int(os.environ.get('SEED_KEEP_TOP_EARNERS', '30'))
+# Active-seeding guard: remove_torrent() defers a torrent that uploaded within SEED_ACTIVE_DAYS (Deluge's
+# time_since_upload), even past the SEED_DAYS floor; the same window is the `active` verdict of the seed-activity
+# report (GET /seed-activity). 0 turns the guard and the verdict off. See seed_activity.py.
+SEED_ACTIVE_DAYS = int(os.environ.get('SEED_ACTIVE_DAYS', '14'))
+# The private tracker's hit-and-run minimum seeding time, in days (the tracker's rule, as the owner reports it).
+# SEED_DAYS is the deliberate safety margin above it; a test pins SEED_DAYS >= TL_HNR_DAYS at the defaults.
+TL_HNR_DAYS = int(os.environ.get('TL_HNR_DAYS', '14'))
+SEED_ACTIVITY_INTERVAL = int(os.environ.get('SEED_ACTIVITY_INTERVAL', '21600'))
+SEED_ACTIVITY_STATE = os.environ.get('SEED_ACTIVITY_STATE', '/data/seed_activity_state.json')
+SEED_ACTIVITY_REPORT = os.environ.get('SEED_ACTIVITY_REPORT', '/data/seed_activity_report.json')
+SEED_ACTIVITY_FIRST_DELAY = 600
 UPGRADE_LANE_LABELS = (SONARR_UPG_LABEL, RADARR_UPG_LABEL, SONARR_UPG_PRIORITY_LABEL, RADARR_UPG_PRIORITY_LABEL)
 SEED_RETIRE_LABELS = deluge_trim.parse_labels(
     os.environ.get('SEED_RETIRE_LABELS'),
@@ -1926,10 +1938,13 @@ def rar_extract_scheduler():
 
 # remove_torrent result: the seed floor blocked the removal, retry later
 DEFERRED = 'deferred'
-def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=False, outcome=None):
+def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=False, outcome=None, active_ok=False):
     """never_finished_ok: explicit opt-in used only by the stuck-downloads never-complete path. It skips the
     upload-based seed floor for a torrent that never finished (is_finished False, seeding_time 0); every other
-    caller keeps the floor. outcome: optional dict, filled with files_deleted (bool) when the removal happens."""
+    caller keeps the floor. outcome: optional dict, filled with files_deleted (bool) when the removal happens.
+    active_ok: skip the active-seeding guard (a torrent that uploaded within SEED_ACTIVE_DAYS is deferred);
+    for callers that must remove regardless. The guard is also skipped for a never-seeded partial and for a torrent
+    the tracker reports unregistered."""
     # Pre-fetch: know the seed time before deciding anything, even for remove_data=False.
     # A field the caller left out or passed as None is unknown and is taken from Deluge.
     _i = {k: v for k, v in (info or {}).items() if v is not None}
@@ -1941,14 +1956,14 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
                 resp = session.post(
                     f'{DELUGE_URL}/json',
                     json={'method': 'core.get_torrent_status',
-                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished']], 'id': 9},
+                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished', 'time_since_upload', 'label']], 'id': 9},
                     timeout=10,
                 )
                 resp.raise_for_status()
                 fetched = resp.json().get('result') or {}
                 info = {**fetched, **_i}  # caller values win
             except Exception as e:
-                log.warning(f'{torrent_hash}: status fetch failed ({e}); keeping provided info'); info = info or {}  # noqa: E702
+                log.warning(f'{torrent_hash}: status fetch failed ({type(e).__name__}); keeping provided info'); info = info or {}  # noqa: E702
 
     if remove_data:
         if info is None:
@@ -1956,19 +1971,47 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
                 resp = session.post(
                     f'{DELUGE_URL}/json',
                     json={'method': 'core.get_torrent_status',
-                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished']], 'id': 8},
+                          'params': [torrent_hash, ['name', 'tracker_status', 'seeding_time', 'save_path', 'progress', 'total_uploaded', 'is_finished', 'time_since_upload', 'label']], 'id': 8},
                     timeout=10,
                 )
                 resp.raise_for_status()
                 info = (resp.json().get('result') or {})
             except Exception as e:
-                log.warning(f'{torrent_hash}: status fetch failed ({e}); assuming still registered — keeping files'); info = {}  # noqa: E702
+                log.warning(f'{torrent_hash}: status fetch failed ({type(e).__name__}); assuming still registered — keeping files'); info = {}  # noqa: E702
         else:
             # Caller passed info without a save_path (missing or None) — fetch it.
             if not info.get('save_path'):
                 sp = _torrent_save_path(torrent_hash)
                 if sp is not None:
                     info = {**info, 'save_path': sp}
+    # Keep-label guard: a torrent on a never-remove label (default: adult) is never removed, by any path and for
+    # any reason (active_ok, unregistered and never-seeded do not exempt it). An unknown label defers.
+    _extra = False
+    if info.get('label') is None:
+        try:
+            resp = session.post(
+                f'{DELUGE_URL}/json',
+                json={'method': 'core.get_torrent_status',
+                      'params': [torrent_hash, ['label', 'time_since_upload', 'total_uploaded', 'tracker_status']], 'id': 11},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            fetched = {k: v for k, v in (resp.json().get('result') or {}).items() if v is not None}
+            info = {**fetched, **{k: v for k, v in info.items() if v is not None}}
+            _extra = True
+        except Exception as e:
+            log.warning(f'Keep-label guard {torrent_hash}: label fetch failed ({type(e).__name__}) - removal deferred')
+            record_activity('keep-label', f'torrent {torrent_hash} deferred - label unknown')
+            return DEFERRED
+        if info.get('label') is None:
+            # No label key in the reply (Label plugin off, odd reply): unknown is not "no label"
+            log.warning(f'Keep-label guard {torrent_hash}: label missing from the status reply - removal deferred')
+            record_activity('keep-label', f'torrent {torrent_hash} deferred - label unknown')
+            return DEFERRED
+    if str(info.get('label') or '').strip().lower() in _seed_activity_cfg()['keep_labels']:
+        log.warning(f'Keep-label guard {torrent_hash}: label is on the never-remove list - removal deferred')
+        record_activity('keep-label', f'torrent {torrent_hash} deferred - never-remove label')
+        return DEFERRED
     # Seed floor: no removal path may drop the entry before SEED_DAYS days of seeding.
     # Unknown seed time defers. Only a provably never-seeded partial download is exempt:
     # every field must be known, so a missing upload count or progress is not "never".
@@ -1984,6 +2027,30 @@ def remove_torrent(torrent_hash, remove_data=True, info=None, never_finished_ok=
         log.warning(f'Seed floor {torrent_hash} ({name}): seeded {days} < {SEED_DAYS}d - removal deferred')
         record_activity('seed-floor', f'torrent {torrent_hash} ({name}) deferred - seeded {days} < {SEED_DAYS}d')
         return DEFERRED
+
+    # Active-seeding guard: past the floor, a torrent that uploaded within SEED_ACTIVE_DAYS stays. Deluge reports
+    # time_since_upload -1 for "never uploaded", which only counts as never when total_uploaded is 0 as well
+    # (deluge_trim.idle_seconds); anything unknown, including a failed fetch, defers.
+    if SEED_ACTIVE_DAYS > 0 and not never and not active_ok:
+        if deluge_trim.idle_seconds(info) is None and not _extra and not torrent_is_unregistered(info):
+            try:
+                resp = session.post(
+                    f'{DELUGE_URL}/json',
+                    json={'method': 'core.get_torrent_status',
+                          'params': [torrent_hash, ['time_since_upload', 'total_uploaded', 'tracker_status']], 'id': 10},
+                    timeout=10,
+                )
+                resp.raise_for_status()
+                fetched = {k: v for k, v in (resp.json().get('result') or {}).items() if v is not None}
+                info = {**fetched, **{k: v for k, v in info.items() if v is not None}}
+            except Exception as e:
+                log.warning(f'{torrent_hash}: upload-activity fetch failed ({type(e).__name__})')
+        idle = deluge_trim.idle_seconds(info)
+        if not torrent_is_unregistered(info) and (idle is None or idle < SEED_ACTIVE_DAYS * 86400):
+            ago = 'unknown' if idle is None else f'{round(idle / 86400, 1)}d'
+            log.warning(f'Active seeding {torrent_hash}: last upload {ago} ago (< {SEED_ACTIVE_DAYS}d) - removal deferred')
+            record_activity('seed-active', f'torrent {torrent_hash} deferred - last upload {ago} ago (< {SEED_ACTIVE_DAYS}d)')
+            return DEFERRED
 
     if remove_data:
         # Library-seed guard: block data-delete for library paths. An unknown save_path could be a library
@@ -2267,6 +2334,7 @@ def queued_superseded_targets(torrents):
 def purge_queued_superseded(targets):
     if len(targets) > PURGE_QUEUED_MAX_BATCH:
         log.warning(f'purge: batch of {len(targets)} exceeds cap, skipping')
+        arr_health._escalate('purge-guard', 'policy', 'purge-batch-over-cap', b'batch over cap', 'purge_queued_superseded')
         return 0, []
     removed, failed = 0, []
     for t in targets:
@@ -6675,6 +6743,38 @@ def seed_retire_scheduler():
         retire_old_seeds()
         time.sleep(SEED_RETIRE_INTERVAL)
 
+def _seed_activity_cfg():
+    return seed_activity.make_cfg(SEED_DAYS, SEED_ACTIVE_DAYS, hnr_days=TL_HNR_DAYS)
+
+
+def seed_activity_run(now=None):
+    """One pass: sample every torrent's upload total, save the state, write the report JSON, log one counts line.
+    Returns the report."""
+    now = time.time() if now is None else now
+    deluge_login()
+    torrents = _deluge_rpc('core.get_torrents_status', [{}, ['total_uploaded', 'seeding_time', 'time_since_upload',
+                           'is_finished', 'progress', 'label', 'tracker_host', 'ratio', 'state']]) or {}
+    state = seed_activity.snapshot(seed_activity.load_state(SEED_ACTIVITY_STATE), torrents, now)
+    seed_activity.save_state(SEED_ACTIVITY_STATE, state)
+    rep = seed_activity.report(state, torrents, now, _seed_activity_cfg())
+    seed_activity.save_report(SEED_ACTIVITY_REPORT, rep)
+    log.info(seed_activity.summary_line(rep))
+    return rep
+
+
+def seed_activity_scheduler():
+    time.sleep(SEED_ACTIVITY_FIRST_DELAY)
+    while True:
+        try:
+            seed_activity_run()
+        except Exception as e:
+            log.warning(f'seed activity run failed ({type(e).__name__})')
+        try:
+            time.sleep(max(3600, SEED_ACTIVITY_INTERVAL))
+        except Exception:
+            time.sleep(21600)
+
+
 def refresh_metadata_on_grab(data, source):
     """Best-effort metadata refresh on Grab.
 
@@ -9498,6 +9598,18 @@ def retire_seeds_route():
     apply = request.args.get('apply', '').lower() in ('1', 'true', 'yes')
     return jsonify(dict(retire_old_seeds(dry_run=not apply), ok=True)), 200
 
+# Seed activity report (latest scheduled run): verdict counts, tl/other split, GB uploaded. ?detail=1 adds the
+# per-hash rows (hash, allowlisted label, tracker class, verdict, reason; no names, paths or hosts). Read-only.
+@app.route('/seed-activity', methods=['GET'])
+def seed_activity_route():
+    try:
+        with open(SEED_ACTIVITY_REPORT) as f:
+            rep = _json.load(f)
+    except (OSError, ValueError):
+        return jsonify({'ok': False, 'error': 'no seed activity report yet'}), 404
+    detail = request.args.get('detail', '').lower() in ('1', 'true', 'yes')
+    return jsonify(dict(seed_activity.counts_only(rep, detail), ok=True)), 200
+
 # Scan an Incomplete directory for files not backed by any Deluge torrent.
 # Deluge parks in-progress downloads under DOWNLOADS_MOUNT/Incomplete; when
 # a torrent gets removed (or crashes) mid-download the partial files can
@@ -11300,6 +11412,37 @@ def _tiering_keep_seeding():
     return request.args.get('keep_seeding') == '1'
 
 
+def _tiering_alert_type_only(reason):
+    """'FileNotFoundError: [Errno 2] /x' -> 'FileNotFoundError'; any other text -> 'error'; empty -> ''."""
+    if not reason:
+        return ''
+    head = reason.split(':', 1)[0].strip()
+    ok = (0 < len(head) <= 64 and head.replace('_', '').replace('.', '').isalnum() and not head[0].isdigit()
+          and head.endswith(('Error', 'Exception', 'Exit', 'Timeout', 'Warning')))
+    return head if ok else 'error'
+
+
+@app.route('/tiering/alert', methods=['POST'])
+def tiering_alert_route():
+    """Where the tiering runner's alerts (promote_failed, restub_unreadable, ...) land. The runner already
+    needs TIERING_API, so this works in production with no new secret. Body: {kind, id, detail, message}.
+    Writes one activity line (category tiering-alert, shown at /digest) and sends a Pushover push when
+    PUSHOVER_TOKEN and PUSHOVER_USER are set (a no-op otherwise). Answers 400 on a body without a kind."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not str(body.get('kind') or '').strip():
+        return jsonify({'ok': False, 'error': 'body needs a kind'}), 400
+    kind = str(body['kind'])[:64]
+    ident = str(body.get('id', ''))[:64]
+    detail = body.get('detail') if isinstance(body.get('detail'), dict) else {}
+    why = str(detail.get('reason') or detail.get('why') or '')[:200]
+    summary = f'{kind} id={ident}' + (f' ({why})' if why else '')
+    record_activity('tiering-alert', summary)
+    # the push goes to a third party: the failure's type only, never its text (paths, titles); the full text stays in the log
+    push_why = _tiering_alert_type_only(why)
+    send_pushover(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
+    return jsonify({'ok': True}), 200
+
+
 @app.route('/tiering/active-roots', methods=['GET'])
 def tiering_active_roots_route():
     """Content roots (Deluge namespace) of torrents that are not paused, for the
@@ -12363,7 +12506,7 @@ _watch_prep_lock = threading.Lock()   # one audio mapping at a time (scheduler a
 _watch_tls = threading.local()
 _watch_checked = set()
 _watch_last = {}
-_watch_look = {'at': 0.0}             # the last 'usenet hold needs a look' warning (hourly at most)
+_watch_look = {'at': 0.0}             # the last 'watch hold needs a look' warning (hourly at most)
 
 
 def _watch_load():
@@ -12760,10 +12903,12 @@ def watch_tick(io=None, now=None, discover_now=True):
         if mine:
             _watch_prep_lock.release()
     _watch_log('tick', c)
-    look = {k: c[k] for k in ('import_stuck', 'kept_untracked', 'resumed_unlisted') if c.get(k)}
+    look = {k: c[k] for k in ('import_stuck', 'kept_untracked', 'resumed_unlisted', 'hold_failed') if c.get(k)}
     if look and _watch_look['at'] <= now - 3600:     # at most hourly, at warning level for the alerts
         _watch_look['at'] = now
-        log.warning(f'[watch] usenet hold needs a look: {look}')
+        why = getattr(c, 'why', '')
+        # hold_failed counts Deluge label failures too: the reason names its side (watch_hold sets it)
+        log.warning(f'[watch] watch hold needs a look: {look}' + (f' ({why})' if why and 'hold_failed' in look else ''))
     return dict(c)
 
 
@@ -13028,4 +13173,6 @@ if __name__ == '__main__':
     t16.start()
     t17 = threading.Thread(target=watch_scheduler, daemon=True)
     t17.start()
+    t18 = threading.Thread(target=seed_activity_scheduler, daemon=True)
+    t18.start()
     app.run(host='0.0.0.0', port=port, threaded=True)

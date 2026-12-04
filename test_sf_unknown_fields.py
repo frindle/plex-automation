@@ -88,7 +88,8 @@ def summaries():
 
 def full(seeding_time, **kw):
     info = {'name': 'Some.Show.S01E01.1080p', 'seeding_time': seeding_time, 'progress': 100.0,
-            'total_uploaded': 5_000_000, 'is_finished': True, 'save_path': '/data/Downloads/Complete'}
+            'total_uploaded': 5_000_000, 'is_finished': True, 'save_path': '/data/Downloads/Complete',
+            'time_since_upload': 30 * 86400, 'label': 'radarr'}
     info.update(kw)
     return info
 
@@ -140,7 +141,7 @@ def test_caller_none_does_not_hide_deluge_value():
 
 def test_deferral_message_says_unknown():
     setup()
-    STATE['one']['H5'] = {'name': 'No.Seed.Time'}
+    STATE['one']['H5'] = {'name': 'No.Seed.Time', 'label': 'radarr'}
     assert aw.remove_torrent('H5', remove_data=False) == aw.DEFERRED
     assert summaries() and 'unknown' in summaries()[-1] and 'None' not in summaries()[-1], summaries()
     setup()

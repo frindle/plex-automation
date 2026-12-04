@@ -228,7 +228,7 @@ def test_a_live_switch_keeps_the_players_waiting_then_marks_what_it_left(tmp_pat
         seen["line"] = marked(w, "a")
         return {"outcome": None, "detail": "no session plays it"}
     monkeypatch.setattr(sl, "auto_switch", auto_switch)
-    assert w.runner._auto_switch("a", "test") is None
+    assert w.runner._auto_switch("a", "test") == "no_session"
     assert seen == {"grabbing": 1, "elsewhere": True, "marker": "", "line": False}
     assert marked(w, "a"), "nobody was moved: the players still on the stub stop waiting"
     assert w.runner.grabbing == {} and not ops.grab_running(w.lockdb, "a")

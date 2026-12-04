@@ -133,6 +133,17 @@ def weekly_from_env(env=None):
     return run
 
 
+def doubt_from_env(env=None):
+    """``doubt(keys) -> int``: ``qualify.doubt_uploads`` on the shared indexer client, for the
+    uploads AltMount failed to import on a night that was not an AltMount incident. Nothing
+    is imported or built until the first call."""
+    e = dict(os.environ if env is None else env)
+
+    def run(keys):
+        return _mod("qualify").doubt_uploads(clients(e).indexers, keys)
+    return run
+
+
 def altmount_ok_from_env(env=None):
     """``ok() -> bool``: AltMount's WebDAV answers a listing of its root."""
     e = dict(os.environ if env is None else env)
@@ -164,9 +175,25 @@ def substitute_deps(cfg, env=None, short_lived=False):
         read_nzb=ops._read_restore_nzb,
         archive=lambda raw, title: nz.archive_nzb(raw, c.archive, title),
         ids_of=nz.nzb_segment_ids, score=qualify.score_restore,
-        notify=notify.notify_from_env(), manifest_dir=cfg.manifests,
+        notify=notify.notify_from_env(), arr=notify.arr_sync_from_env(),
+        manifest_dir=cfg.manifests,
         tierfs_mount=cfg.tierfs_mount, path_map=cfg.path_map,
         fit=qualify.Fit, probe=probe.probe_bytes, spawn=sub.no_spawn if short_lived else None,
         reads=read_counter(e),
+        open_holders=lambda path: _mod("ops").scan_open_holders(path, ignore_comm=()),
+        plex=_mod("plex_watch").WatchState() if e.get("PLEX_URL") and e.get("PLEX_TOKEN") else None,
         runtime_tol_s=float(e.get("SUBSTITUTE_RUNTIME_TOL_S") or sub.RUNTIME_TOL_S),
         runtime_tol_frac=float(e.get("SUBSTITUTE_RUNTIME_TOL_FRAC") or sub.RUNTIME_TOL_FRAC))
+
+
+def undo_deps(cfg, env=None):
+    """The few things `substitute.undo_substitute` needs, with no indexer, AltMount or provider
+    client built: the by-hand undo of a swap works with only the local paths and, where they are
+    set, the arr and Plex."""
+    e = dict(os.environ if env is None else env)
+    sub, notify = _mod("substitute"), _mod("notify")
+    return sub.Deps(
+        indexers=None, importer=None, reader=None, stat_raw=None, read_nzb=None, archive=None,
+        ids_of=None, score=None, notify=notify.notify_from_env(env=e), arr=notify.arr_sync_from_env(e),
+        manifest_dir=cfg.manifests, tierfs_mount=cfg.tierfs_mount, path_map=cfg.path_map,
+        spawn=sub.no_spawn)

@@ -85,6 +85,24 @@ class ArrError(Exception):
     pass
 
 
+def _escalate(status=None, raw=None):
+    """Tell the escalation reporter (off unless configured, see escalate.py): a 401/403 or 429
+    from an arr needs a person (no fix task), an answer that is not JSON is a code-fixable schema fault
+    unless it is a login page (auth, a person).
+    Timeouts, 5xx and outages are never reported. Never raises."""
+    try:
+        from . import escalate
+        rep = escalate.shared("arr-api")
+        if rep is None:
+            return
+        if raw is not None:
+            rep.note_not_json(raw, fn="ArrClient._send")  # a login page is auth (a person), else a schema fault
+        else:
+            rep.note_status(status)
+    except Exception:  # noqa: BLE001  # a failed report must never fail the arr call
+        pass
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **kw):  # the key header must not follow a redirect
         return None
@@ -127,6 +145,7 @@ class ArrClient:
             with self._opener.open(req, timeout=self._timeout) as r:
                 raw = r.read(_LIMIT + 1)
         except urllib.error.HTTPError as e:
+            _escalate(e.code)
             raise ArrError(f"arr status {e.code}") from None
         except (OSError, ValueError, http.client.HTTPException) as e:
             raise ArrError(f"arr unreachable: {type(e).__name__}") from None
@@ -159,6 +178,7 @@ class ArrClient:
             with self._opener.open(req, timeout=self._timeout) as r:
                 raw = r.read(_LIMIT + 1)
         except urllib.error.HTTPError as e:
+            _escalate(e.code)
             raise ArrError(f"arr status {e.code}") from None
         except (OSError, ValueError, http.client.HTTPException) as e:
             raise ArrError(f"arr unreachable: {type(e).__name__}") from None
@@ -169,6 +189,7 @@ class ArrClient:
         try:
             return json.loads(raw)
         except ValueError:
+            _escalate(raw=raw)
             raise ArrError("arr sent bad json") from None
 
 
