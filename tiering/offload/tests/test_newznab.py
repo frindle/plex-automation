@@ -243,8 +243,8 @@ def test_an_indexers_own_search_cap_skips_only_that_indexer():
     rel = {"g1": {"title": "Movie.2020.1080p-A", "nzb": make_nzb(["a@x"])}}
     s1, s2 = FakeNewznab(rel), FakeNewznab(rel)
     try:
-        c = nz.NewznabClient([nz.Indexer("one", s1.url, "k"),
-                              nz.Indexer("two", s2.url, "k", search_budget=1)], search_budget=5)
+        c = nz.NewznabClient([nz.Indexer("one", s1.url, "nzkey"),
+                              nz.Indexer("two", s2.url, "nzkey", search_budget=1)], search_budget=5)
         first = c.search(title="Movie", imdb_id="tt1")
         second = c.search(title="Movie", imdb_id="tt1")
     finally:
@@ -259,13 +259,13 @@ def test_an_indexers_own_grab_cap_replaces_the_default():
     rel = {f"g{i}": {"title": f"Movie.2020.1080p-{i}", "nzb": make_nzb([f"{i}@x"])} for i in range(3)}
     s = FakeNewznab(rel)
     try:
-        c = nz.NewznabClient([nz.Indexer("one", s.url, "k", grab_budget=1)], grab_budget=10,
+        c = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey", grab_budget=1)], grab_budget=10,
                              grab_interval=0)
         rels = sorted(c.search(title="Movie", imdb_id="tt1"), key=lambda r: r.title)
         c.fetch_nzb(rels[0])
         with pytest.raises(nz.GrabBudgetSpent):
             c.fetch_nzb(rels[1])
-        c2 = nz.NewznabClient([nz.Indexer("one", s.url, "k", grab_budget=0)], grab_budget=10)
+        c2 = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey", grab_budget=0)], grab_budget=10)
         with pytest.raises(nz.GrabBudgetSpent):  # 0 is a cap of its own, not "use the default"
             c2.fetch_nzb(rels[2])
     finally:
