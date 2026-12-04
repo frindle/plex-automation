@@ -126,13 +126,23 @@ class Arrs:
             return out
         if (kind == "episode" and row.get("tvdb_id") and row.get("season") is not None
                 and row.get("episode") is not None):
+            fid = row.get("arr_file_id")
             for c in self.sonarrs:
                 for sr in c.get("/api/v3/series", tvdbId=str(row["tvdb_id"])) or []:
-                    eps = c.get("/api/v3/episode", seriesId=sr["id"],
-                                seasonNumber=int(row["season"]), includeEpisodeFile="true")
-                    for e in eps or []:
-                        if e.get("episodeNumber") != int(row["episode"]):
-                            continue
+                    if fid is not None:
+                        # the arr's own id of the episode file: it survives a TVDB renumber
+                        eps = c.get("/api/v3/episode", seriesId=sr["id"],
+                                    includeEpisodeFile="true") or []
+                        mine = [e for e in eps if isinstance(e.get("episodeFile"), dict)
+                                and str(e["episodeFile"].get("id")) == str(fid)]
+                        if not mine:  # the file is gone: by the numbers the row has
+                            mine = [e for e in eps if e.get("seasonNumber") == int(row["season"])
+                                    and e.get("episodeNumber") == int(row["episode"])]
+                    else:
+                        eps = c.get("/api/v3/episode", seriesId=sr["id"],
+                                    seasonNumber=int(row["season"]), includeEpisodeFile="true")
+                        mine = [e for e in eps or [] if e.get("episodeNumber") == int(row["episode"])]
+                    for e in mine:
                         f = e.get("episodeFile")
                         if isinstance(f, dict) and f.get("path"):
                             out["paths"].append(self._local(f["path"]))
@@ -154,6 +164,9 @@ class Arrs:
             return "imdb id differs" if differs(item.get("imdb"), row.get("imdb_id")) else ""
         if differs(item.get("tvdb"), row.get("tvdb_id")):
             return "tvdb id differs"
+        if item.get("file_id") is not None and row.get("arr_file_id") is not None \
+                and str(item["file_id"]) == str(row["arr_file_id"]):
+            return ""  # the very file record the row was made from: a renumber moves no file
         sn, ep = row.get("season"), row.get("episode")
         if sn is not None and ep is not None and item.get("episodes") \
                 and (int(sn), int(ep)) not in [(a, b) for a, b in item["episodes"]]:
