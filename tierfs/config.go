@@ -117,6 +117,14 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		}
 		c.FillStall = time.Duration(n) * time.Second
 	}
+	if v := getenv("TIERFS_NOFILL_S"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return c, errors.New("TIERFS_NOFILL_S must be a positive number of seconds")
+		}
+		c.NoFill = time.Duration(n) * time.Second
+	}
+	c.RunnerPauseFile = strings.TrimSpace(getenv("TIERFS_RUNNER_PAUSE_FILE"))
 	if v := getenv("TIERFS_WAIT_S"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
