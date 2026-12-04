@@ -1464,9 +1464,10 @@ class Runner:
             return False
         if row.get("lib_path") in loc["paths"]:
             return False  # an arr still lists the row's own path (a second instance has the real file)
-        if loc.get("no_file"):
-            return False  # an instance that holds the item lists no file: its import may be pending
-        for share in loc["paths"]:
+        cands = self._superseded_candidates(row, loc)
+        if cands is None:
+            return False  # the instance that held L lists no file: its import may be pending
+        for share in cands:
             if share == row.get("lib_path"):
                 continue
             found = self._find_disk({"lib_path": share})
@@ -1501,6 +1502,27 @@ class Runner:
                 log.error("orphan %s: cleanup failed: %s", id, type(e).__name__)
             return True
         return False
+
+    @staticmethod
+    def _superseded_candidates(row, loc):
+        """The file paths that may have replaced L, judged only by the arr instance(s) whose item
+        folder (the movie's, or the series') holds L's path: an HD and a 4K instance keep the same
+        title in different folders, and the other one listing no file (a 4K copy never fetched)
+        says nothing about this L. None when such an instance lists no file (its import may still
+        be pending). When no instance's folder holds L (an arr that moved the folder, or a locate
+        without per-instance items), any instance listing no file stops it, as before."""
+        lib = row.get("lib_path") or ""
+        items = loc.get("items")
+        if items:
+            owners = [it for it in items if it.get("folder") and (
+                lib == it["folder"] or lib.startswith(it["folder"].rstrip("/") + "/"))]
+            if owners:
+                if any(not it.get("path") for it in owners):
+                    return None
+                return [it["path"] for it in owners]
+        if loc.get("no_file"):
+            return None
+        return list(loc["paths"])
 
     # ---- arr imports of an offloaded file (the arr's recycle bin)
 
@@ -1547,10 +1569,23 @@ class Runner:
 
     def _dirs_like(self, path) -> bool:
         """Make the missing folders above `path` (a disk path) with the mode and owner of the
-        nearest folder that exists; True when the folder of `path` exists after it."""
+        nearest folder that exists; True when the folder of `path` exists after it. Never at or
+        above the share's top folder on its disk (the disk prefix of TIERING_PATH_MAP), which must
+        exist: a disk that is not mounted is an empty mount point, and folders made there (and L
+        in them) land on the root filesystem, hidden once the disk is mounted again."""
+        top = None
+        if self.cfg.path_map:
+            tops = [os.path.normpath(disk) for _share, disk in self.cfg.path_map
+                    if path == disk or path.startswith(disk.rstrip("/") + "/")]
+            if not tops:
+                return os.path.isdir(os.path.dirname(path))  # no disk of ours: nothing is made
+            top = max(tops, key=len)
         d = os.path.dirname(path)
         todo = []
         while d and not os.path.isdir(d):
+            if top is not None and not d.startswith(top.rstrip("/") + "/"):
+                log.error("the top folder of a disk is missing (not mounted?): no folder is made")
+                return False
             todo.append(d)
             nd = os.path.dirname(d)
             if nd == d:
@@ -1635,16 +1670,19 @@ class Runner:
         return False
 
     def _arr_imports_inner(self, db, rows, now):
-        arrs = self._arrs()
-        if arrs is None or not hasattr(arrs, "import_waiting"):
-            return
         if now < self.arr_import_next:
             return
-        waiting = None  # None: the queue could not be read (L is then only put back at the give-up)
-        try:
-            waiting = list(arrs.import_waiting())
-        except Exception as e:  # noqa: BLE001  # an arr that does not answer says nothing
-            log.warning("arr import queue unreadable (%s)", type(e).__name__)
+        arrs = self._arrs()
+        if arrs is not None and not hasattr(arrs, "import_waiting"):
+            arrs = None
+        # None: the queue could not be read, or no arr client can be built (a bad key or URL after
+        # a restart). Nothing is detached then, and a detached L is put back at the give-up
+        waiting = None
+        if arrs is not None:
+            try:
+                waiting = list(arrs.import_waiting())
+            except Exception as e:  # noqa: BLE001  # an arr that does not answer says nothing
+                log.warning("arr import queue unreadable (%s)", type(e).__name__)
         self.arr_import_next = now + ARR_IMPORT_EVERY
         det = self._detached_load(db)
         if det is None:
@@ -1685,8 +1723,12 @@ class Runner:
                 # the record is written (and read back) BEFORE the unlink: a crash in between
                 # leaves a record whose path still exists (dropped next pass), never a missing L
                 # nobody knows about; a write that failed means L is not touched at all
+                # the instance is kept by its stable name and the item by the title's identity
+                # too: an index or an id alone names another title after the URL list changes
                 det[id] = {"path": path, "target": target, "ts": now, "dl": w["dl"],
-                           "inst": list(w["inst"]), "item": w["item"], "kind": row.get("kind")}
+                           "inst": list(w["inst"]), "ident": w.get("ident") or "",
+                           "item": w["item"], "key": list(w["key"]), "folder": w.get("folder"),
+                           "kind": row.get("kind")}
                 if not self._kv_set_confirmed(db, "arr_detached", det):
                     det.pop(id, None)
                     self._once("arr_detach_unrecorded", id)
@@ -1722,15 +1764,7 @@ class Runner:
                                                     and not importing)
                 if due:
                     lib = row.get("lib_path")
-                    # judged from the instance that held the import, never another's
-                    st, own = "unknown", None
-                    if ent.get("inst") is not None and ent.get("item") is not None:
-                        kind = ent.get("kind") or row.get("kind")
-                        if hasattr(arrs, "item_state"):
-                            st, own = arrs.item_state(tuple(ent["inst"]), kind, ent["item"])
-                        elif hasattr(arrs, "item_file"):
-                            own = arrs.item_file(tuple(ent["inst"]), kind, ent["item"])
-                            st = "file" if own else "unknown"
+                    st, own, folder = self._detached_item(arrs, row, ent)
                     relinked = False
                     if st == "file" and own != lib and self._real_file_at(own):
                         # the import ran at another name: judged by this instance's file alone
@@ -1748,12 +1782,13 @@ class Runner:
                         pass  # the instance did not answer: tried again next time
                     else:
                         # only a 404 for the item is a delete. A missing folder (the arr's empty-
-                        # folder scan, a cleanup job) is made again with its parent's mode and owner
-                        dest = ent["path"]
-                        if st == "file" and own and own != lib:
-                            alt = self._own_disk_path(own)  # the arr moved the file's folder
-                            if alt and not os.path.lexists(alt):
-                                dest = alt
+                        # folder scan, a cleanup job) is made again with its parent's mode and owner.
+                        # "mismatch" (the instance or its item is not the one recorded) is put back
+                        # at lib_path: nothing another title says is used
+                        dest, follow = ent["path"], None
+                        share = self._arr_moved_to(db, row, ent, st, own, folder)
+                        if share:
+                            dest, follow = self._own_disk_path(share), share
                         if self._dirs_like(dest):
                             try:
                                 os.symlink(ent["target"], dest)
@@ -1764,8 +1799,8 @@ class Runner:
                                 log.error("%s: could not put L back: %s", id, type(e).__name__)
                         if relinked:
                             drop = True
-                            if dest != ent["path"]:
-                                self._follow_arr_path(db, row, own)
+                            if follow:
+                                self._follow_arr_path(db, row, follow)
                             else:
                                 self.state.log_event(db, id, "arr_import_relinked", {})
                             log.warning("%s: no import came; L put back", id)
@@ -1780,6 +1815,55 @@ class Runner:
                 changed = True
         if changed:
             self._kv_set(db, "arr_detached", det)
+
+    def _detached_item(self, arrs, row, ent):
+        """What the instance that held the import says now about its item, judged from that
+        instance alone: (state, file path, item folder), as `Arrs.item_state`. "unknown" when no
+        arr can be asked; "mismatch" when the record does not name the instance and the title."""
+        if arrs is None or not hasattr(arrs, "item_state"):
+            return "unknown", None, None
+        if ent.get("item") is None or ent.get("inst") is None:
+            return "unknown", None, None
+        if not ent.get("ident") or not ent.get("key"):
+            return "mismatch", None, None
+        kind = ent.get("kind") or row.get("kind")
+        try:
+            got = arrs.item_state(tuple(ent["inst"]), kind, ent["item"], ident=ent["ident"],
+                                  key=tuple(ent["key"]))
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: the arr did not answer for its item (%s)", row.get("id"), type(e).__name__)
+            return "unknown", None, None
+        return tuple(got) + (None,) * (3 - len(got))
+
+    def _arr_moved_to(self, db, row, ent, st, own, folder):
+        """The share path where L goes back when the arr moved the item's folder while L was away
+        (None: back at its own path). With the file record kept, the arr's own path; with it
+        dropped by a rescan ("nofile"), L's place inside the arr's new folder, once the old folder
+        is gone. Only a path whose folder is on exactly one disk, free, and no other row's."""
+        lib = row.get("lib_path") or ""
+        share = None
+        if st == "file" and own and own != lib:
+            share = own
+        elif st == "nofile" and folder and lib:
+            old = ent.get("folder") or (os.path.dirname(lib) if ent.get("kind") == "movie" else None)
+            if (old and os.path.normpath(folder) != os.path.normpath(old)
+                    and not os.path.isdir(os.path.dirname(ent["path"]))):
+                rel = os.path.relpath(lib, old)
+                if rel != "." and not rel.startswith(".."):
+                    share = os.path.join(folder, rel)
+        if not share:
+            return None
+        alt = self._own_disk_path(share)
+        if not alt or os.path.lexists(alt):
+            return None
+        by_path = getattr(self.state, "by_path", None)
+        try:
+            other = by_path(db, share) if by_path else None
+        except Exception:  # noqa: BLE001
+            return None
+        if other is not None and other.get("id") != row["id"]:
+            return None
+        return share
 
     def _gone_finish(self, db, now):
         """The rows `_l_gone` found past the grace: mark them gone, once each, and alert. Many

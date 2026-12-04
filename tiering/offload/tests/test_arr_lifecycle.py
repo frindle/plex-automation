@@ -909,3 +909,170 @@ def test_an_unreadable_stuck_record_is_not_written_over(w, arr, monkeypatch):
     w.run()
     assert os.path.islink(p)
     assert w.state.kv["arr_import_stuck"] == keep
+
+
+# ---------------------------------------------------------------- fix round 3
+
+
+@pytest.mark.parametrize("layout", ["own_folders", "shared_folder"])
+def test_an_upgrade_between_two_queue_polls_is_retired_although_the_4k_instance_lists_no_file(
+        w, arr, arr4k, monkeypatch, layout):
+    """U10 on the common path: HD and 4K Radarr, the 4K instance holds the title with no file, the
+    bin is off. The HD arr removed L itself and imported a new name between two queue polls, so
+    nothing was detached. Only the instance whose folder holds L is judged. When both instances
+    use that folder, which one held L cannot be told: the row is kept, as before."""
+    p = movie_row(w, "a1", "old.mkv")
+    two_arrs(w, arr, arr4k, monkeypatch, "")
+    arr.movies[0]["path"] = str(w.tmp / "lib")
+    folder4k = str(w.tmp / ("lib" if layout == "shared_folder" else "lib4k"))
+    arr4k.movies[0].update(hasFile=False, movieFile=None, path=folder4k)
+    os.unlink(p)
+    new = str(w.tmp / "lib" / "new.mkv")
+    open(new, "w").write("new bytes")
+    arr.movies[0].update(hasFile=True, movieFile={"id": 11, "path": new})
+    for _ in range(40):
+        w.run()
+        w.clock.t += DAY
+    assert open(new).read() == "new bytes"
+    assert not any(op[0] == "DELETE" for op in arr.requests + arr4k.requests)
+    if layout == "shared_folder":
+        assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+        return
+    assert w.state.rows["a1"]["state"] == "failed" and none_left(w, "a1")
+    assert w.state.rows["a1"]["restore_note"] == "orphan cleaned"
+
+
+def test_locate_names_each_instances_folder_and_file_for_an_episode():
+    a = FakeArr(series=[{"id": 5, "tvdbId": 77, "path": "/share/tv/Show"}],
+                episodes={5: [{"id": 50, "seriesId": 5, "seasonNumber": 1, "episodeNumber": 2,
+                               "hasFile": True,
+                               "episodeFile": {"id": 500, "path": "/share/tv/Show/S01/e2.mkv"}}]})
+    try:
+        got = RD.Arrs([], [ArrClient(a.url, a.key, allow_http=True)]).locate(
+            {"kind": "episode", "tvdb_id": 77, "season": 1, "episode": 2})
+    finally:
+        a.close()
+    assert got["items"] == [{"inst": ("s", 0), "item": 50, "path": "/share/tv/Show/S01/e2.mkv",
+                             "folder": "/share/tv/Show"}]
+
+
+@pytest.mark.parametrize("change", ["reordered", "removed"])
+def test_a_detach_record_is_never_read_against_another_instance_after_the_url_list_changed(
+        w, arr, monkeypatch, change):
+    """L detached for the HD instance's movie 1. After a restart the URL list starts with another
+    instance whose movie 1 is another title with a real file: nothing is retired or removed, L is
+    put back at lib_path."""
+    p = detach_then(w, arr, monkeypatch)
+    other = str(w.tmp / "lib" / "other.mkv")
+    open(other, "w").write("another title")
+    a2 = FakeArr(movies=[{"id": 1, "imdbId": "tt0000099", "title": "y", "hasFile": True,
+                          "path": str(w.tmp / "lib"), "movieFile": {"id": 90, "path": other}}])
+    try:
+        clients = [ArrClient(a2.url, a2.key, allow_http=True)]
+        if change == "reordered":
+            clients.append(ArrClient(arr.url, arr.key, allow_http=True))
+        w.arrs = RD.Arrs(clients, [])
+        arr.queue = []
+        w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+        w.run()
+        for _ in range(20):
+            w.clock.t += DAY
+            w.run()
+    finally:
+        a2.close()
+    assert os.path.islink(p) and os.readlink(p) == "/tfs/a1.mkv"
+    assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+    assert open(other).read() == "another title"
+    ent_keys = [e[1] for e in w.state.evlog]
+    assert "l_superseded" not in ent_keys and "arr_import_relinked" in ent_keys
+
+
+def test_item_state_checks_the_instance_and_the_title_before_it_answers():
+    a = FakeArr(series=[{"id": 5, "tvdbId": 77, "path": "/share/tv/Show"}],
+                episodes={5: [{"id": 50, "seriesId": 5, "seasonNumber": 1, "episodeNumber": 2,
+                               "hasFile": True,
+                               "episodeFile": {"id": 500, "path": "/share/tv/Show/S01/e2.mkv"}}]})
+    try:
+        c = ArrClient(a.url, a.key, allow_http=True)
+        arrs = RD.Arrs([], [c])
+        me = c.ident()
+        assert arrs.item_state(("s", 0), "episode", 50, ident=me, key=("episode", "77", 1, 2)) == (
+            "file", "/share/tv/Show/S01/e2.mkv", "/share/tv/Show")
+        assert arrs.item_state(("s", 0), "episode", 50, ident=me, key=("episode", "77", 1, 3))[0] \
+            == "mismatch"
+        assert arrs.item_state(("s", 0), "episode", 50, ident=me, key=("episode", "78", 1, 2))[0] \
+            == "mismatch"
+        assert arrs.item_state(("s", 0), "episode", 50, ident="0" * 16,
+                               key=("episode", "77", 1, 2))[0] == "mismatch"
+        assert arrs.item_state(("s", 0), "episode", 51, ident=me, key=("episode", "77", 1, 2))[0] \
+            == "gone"
+    finally:
+        a.close()
+    assert ArrClient("http://127.0.0.1:1/", "k").ident() == ArrClient("http://127.0.0.1:1", "k").ident()
+
+
+def test_a_detached_l_comes_back_at_the_give_up_when_no_arr_client_can_be_built(w, arr, monkeypatch):
+    """A bad key or URL after a restart: the arr clients cannot be built. L still comes back at the
+    give-up (a Plex scan would otherwise drop the item and its watch state), with an alert."""
+    p = detach_then(w, arr, monkeypatch)
+
+    def broken():
+        raise RuntimeError("bad arr key")
+    w.runner.deps = dataclasses.replace(w.runner.deps, arrs=broken)
+    for _ in range(10):
+        w.clock.t += 6 * 3600.0
+        w.run()
+    assert os.path.islink(p) and os.readlink(p) == "/tfs/a1.mkv"
+    assert "a1" not in w.state.kv["arr_detached"]
+    assert "arr_import_stuck" in alerts(w)
+    assert w.state.rows["a1"]["state"] == "offloaded" and all_left(w, "a1")
+
+
+def test_a_moved_folder_whose_file_record_a_rescan_dropped_gets_l_in_the_new_folder(w, arr, monkeypatch):
+    """The arr moved the movie folder while L was away and its rescan dropped the file record: L
+    goes into the arr's new folder and lib_path follows, the old folder is not made again."""
+    (w.tmp / "lib" / "Film").mkdir()
+    arr.movies[0]["path"] = str(w.tmp / "lib" / "Film")
+    p = detach_then(w, arr, monkeypatch, name="Film/old.mkv")
+    os.rmdir(os.path.dirname(p))
+    (w.tmp / "lib" / "Film (2020)").mkdir()
+    arr.queue = []
+    arr.movies[0].update(hasFile=False, movieFile=None, path=str(w.tmp / "lib" / "Film (2020)"))
+    w.clock.t += R.ARR_IMPORT_EVERY + R.ARR_RELINK_AFTER
+    w.run()
+    new = str(w.tmp / "lib" / "Film (2020)" / "old.mkv")
+    assert os.path.islink(new) and os.readlink(new) == "/tfs/a1.mkv"
+    assert not os.path.lexists(os.path.dirname(p))
+    assert w.state.rows["a1"]["lib_path"] == new and w.state.rows["a1"]["state"] == "offloaded"
+    assert all_left(w, "a1")
+
+
+def test_no_detach_while_the_stuck_record_cannot_be_read(w, arr, monkeypatch):
+    """Without the record of given-up queue entries, a lingering entry could detach L again."""
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+    orig = w.state.kv_get
+
+    def broken(db, key, default=None):
+        if key == "arr_import_stuck":
+            raise RuntimeError("locked")
+        return orig(db, key, default)
+    monkeypatch.setattr(w.state, "kv_get", broken)
+    arr.queue = [waiting_entry()]
+    w.run()
+    assert os.path.islink(p) and "a1" not in (w.state.kv.get("arr_detached") or {})
+
+
+def test_no_folder_is_made_on_a_disk_that_is_not_mounted(w):
+    """An unmounted disk is an empty mount point: the share's top folder on it is missing, and
+    nothing is made under it (it would land on the root filesystem)."""
+    disk = w.tmp / "disk1"
+    disk.mkdir()
+    w.runner.cfg = dataclasses.replace(
+        w.runner.cfg, path_map=[(str(w.tmp / "share"), str(disk / "media"))])
+    target = str(disk / "media" / "movies" / "Film" / "f.mkv")
+    assert w.runner._dirs_like(target) is False
+    assert os.listdir(disk) == []
+    (disk / "media" / "movies").mkdir(parents=True)
+    assert w.runner._dirs_like(target) is True
+    assert os.path.isdir(disk / "media" / "movies" / "Film")

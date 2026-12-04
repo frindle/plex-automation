@@ -57,6 +57,7 @@ State functions used: ``by_path``, ``upsert``, ``update_if``, ``list_files``,
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import logging
@@ -110,6 +111,11 @@ class ArrClient:
 
     def __repr__(self) -> str:
         return "ArrClient()"
+
+    def ident(self) -> str:
+        """A stable name for this instance that survives a restart and a reordered URL list:
+        a hash of its base URL (the URL itself is never stored or logged)."""
+        return hashlib.sha256(self._base.lower().encode()).hexdigest()[:16]
 
     def post(self, path: str, body: dict):
         """POST a JSON body (the key goes in the header, as for a GET)."""
