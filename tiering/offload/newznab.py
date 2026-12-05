@@ -1,8 +1,9 @@
 """Newznab client, release parsing and the NZB archive.
 
 Indexers come from the environment: NEWZNAB_INDEXERS is a JSON list of
-{"name", "url", "apikey"}. Nothing here logs that value, a request URL or an
-indexer host. The ``name`` is a label for the caller's own use only; the
+{"name", "url", "apikey"}, each optionally with "searches_per_day" and "grabs_per_day"
+(that indexer's own caps, for one whose API allowance is smaller than the defaults below).
+Nothing here logs that value, a request URL or an indexer host. The ``name`` is a label for the caller's own use only; the
 restore note in qualify.py never includes it.
 
 Every URL must be https, except http to the local machine (used by tests), and
@@ -15,9 +16,11 @@ weeks, so every budget is a rolling 24-hour window kept inside the client; the c
 never resets anything.
 
 - ``NEWZNAB_GRAB_BUDGET`` caps NZB grabs per indexer per 24 hours; default 10. When it
-  is spent ``fetch_nzb`` raises ``GrabBudgetSpent``.
+  is spent ``fetch_nzb`` raises ``GrabBudgetSpent``. An indexer's "grabs_per_day" replaces it
+  for that indexer.
 - ``NEWZNAB_SEARCH_BUDGET`` caps searches per indexer per 24 hours; default 30. When it
-  is spent the indexer is skipped (``SearchBudgetSpent``) and the search is partial.
+  is spent the indexer is skipped (``SearchBudgetSpent``) and the search is partial. An
+  indexer's "searches_per_day" replaces it for that indexer.
 - ``NEWZNAB_MIN_INTERVAL_S`` is the least time between two requests to one indexer
   (search or grab); default 2.
 - An indexer is dropped for 24 hours after 3 errors in a row, and at once on a 429
@@ -148,6 +151,9 @@ class Indexer:
     name: str
     url: str = field(repr=False)
     apikey: str = field(repr=False)
+    # this indexer's own caps per rolling 24 hours; None = the client's (environment) default
+    search_budget: int | None = None
+    grab_budget: int | None = None
 
 
 @dataclass(frozen=True)
@@ -183,12 +189,29 @@ def load_indexers(raw: str | None = None) -> list[Indexer]:
         return []
     try:
         items = json.loads(raw)
-        out = [Indexer(str(i["name"]), str(i["url"]), str(i["apikey"])) for i in items]
-    except (ValueError, KeyError, TypeError):
+        out = [Indexer(str(i["name"]), str(i["url"]), str(i["apikey"]),
+                       _cap(i.get("searches_per_day")), _cap(i.get("grabs_per_day")))
+               for i in items]
+    except (ValueError, KeyError, TypeError, AttributeError):
         out = None  # raised below: the error that got us here holds the keys
     if out is None:
         raise NewznabError("NEWZNAB_INDEXERS is not a valid list")
+    names = [ix.name for ix in out]
+    if len(set(names)) != len(names):  # budgets, drops and strikes are kept by name
+        raise NewznabError("NEWZNAB_INDEXERS has two indexers with the same name")
     return out
+
+
+def _cap(v) -> int | None:
+    """An indexer's optional daily cap: absent/null = the default, else a whole number >= 0."""
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, str)):
+        raise ValueError("cap")
+    n = int(v)
+    if n < 0:
+        raise ValueError("cap")
+    return n
 
 
 _RES = re.compile(r"(?<![0-9])(2160|1080|720|576|480)[pi]?(?![0-9])", re.I)
@@ -969,6 +992,16 @@ class NewznabClient:
             return n
 
     # -- etiquette
+    def _budget(self, kind: str, name: str) -> int:
+        """The cap of one indexer: its own when NEWZNAB_INDEXERS gives one, else the default."""
+        for ix in self.indexers:
+            if ix.name == name:
+                own = ix.search_budget if kind == "search" else ix.grab_budget
+                if own is not None:
+                    return own
+                break
+        return self.search_budget if kind == "search" else self.grab_budget
+
     def _take(self, kind: str, name: str, budget: int, exc: type[NewznabError]) -> None:
         """Count one request against the rolling window, or raise ``exc``."""
         with self._sync():
@@ -1125,7 +1158,7 @@ class NewznabClient:
             try:
                 with self._sync():
                     self._gate(ix.name)
-                    self._take("search", ix.name, self.search_budget, SearchBudgetSpent)
+                    self._take("search", ix.name, self._budget("search", ix.name), SearchBudgetSpent)
                     self.searches += 1
             except (SearchBudgetSpent, IndexerDropped, RateLimited):
                 if page:  # a later page refused keeps the releases already read
@@ -1244,7 +1277,7 @@ class NewznabClient:
             raise BadRelease("this release had no NZB before")
         with self._sync():
             self._gate(rel.indexer)
-            self._take("grab", rel.indexer, self.grab_budget, GrabBudgetSpent)
+            self._take("grab", rel.indexer, self._budget("grab", rel.indexer), GrabBudgetSpent)
             if self.grab_interval and self._last_grab is not None:
                 wait = self.grab_interval - (self._clock() - self._last_grab)
                 if wait > 0:
