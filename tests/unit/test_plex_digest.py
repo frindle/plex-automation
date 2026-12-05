@@ -49,6 +49,25 @@ def test_aware_timestamps_are_converted_to_tz():
     assert pd.lines_for_day(es, '2026-11-21', tz) == []
 
 
+def test_naive_utc_timestamps_count_on_the_hosts_day():
+    # arr-webhook stamps naive UTC; the queue's day is the host's (here -08:00)
+    tz, utc = dt.timezone(dt.timedelta(hours=-8)), dt.timezone.utc
+    es = [entry('bad_chunk', '2026-11-21T03:00:00'), entry('bad_chunk', '2026-11-21T09:00:00')]
+    assert pd.lines_for_day(es, DAY, tz, naive_tz=utc) == ['bad_chunk: 1']
+    assert pd.lines_for_day(es, '2026-11-21', tz, naive_tz=utc) == ['bad_chunk: 1']
+
+
+def test_tick_never_names_a_day_after_the_hosts_today(tmp_path):
+    # 02:00 UTC on the 21st is 18:00 on the 20th at -08:00: the queue would refuse the 21st
+    rec = Recorder()
+    tz, utc = dt.timezone(dt.timedelta(hours=-8)), dt.timezone.utc
+    es = [entry('bad_chunk', '2026-11-21T01:00:00'), entry('bad_chunk', '2026-11-19T12:00:00')]
+    sent = pd.tick(es, dt.datetime(2026, 11, 21, 2, 0, 0), str(tmp_path / 's.json'), env=ENV, post_fn=rec,
+                   tz=tz, naive_tz=utc)
+    assert sent == ['2026-11-19', '2026-11-20']
+    assert rec.calls == [('2026-11-19', ['bad_chunk: 1']), ('2026-11-20', ['bad_chunk: 1'])]
+
+
 def test_day_accepts_a_date():
     assert pd.lines_for_day([entry('bad_chunk')], dt.date(2026, 11, 20)) == ['bad_chunk: 1']
 

@@ -8725,9 +8725,12 @@ def plex_digest_scheduler():
     time.sleep(300)  # let the app finish booting first
     while True:
         try:
-            now = datetime.now()
+            now = datetime.now()  # naive, this container's zone: the same clock record_activity stamps with
             entries = _digest_entries((now - timedelta(days=2)).isoformat(timespec='seconds'))
-            plex_digest.tick(entries, now, PLEX_DIGEST_STATE)
+            # the queue's day is the host's calendar day (it builds yesterday's email at 05:07 host time and refuses a
+            # day after its own today), and this container runs on UTC: count and name days in the host's zone
+            host = _glacier_now_dt().tzinfo
+            plex_digest.tick(entries, now, PLEX_DIGEST_STATE, tz=host)
         except Exception as e:
             log.warning(f'[plex-digest] tick failed ({type(e).__name__})')
         time.sleep(3600)

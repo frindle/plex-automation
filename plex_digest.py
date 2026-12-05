@@ -83,22 +83,31 @@ def _kind_of(entry):
     return head if _KIND_RE.match(head) else ''
 
 
-def _local_day(ts, tz):
-    """The calendar day (YYYY-MM-DD) of an entry's ts in tz, or ''. A ts without an offset is already local."""
+def _in_zone(t, tz, naive_tz=None):
+    """t in tz. A naive t is in naive_tz, or in this machine's zone when naive_tz is None (the activity log writes
+    naive local times, and arr-webhook's container runs on UTC while the queue's day is the host's). tz None: t as is
+    when naive, else converted to this machine's zone."""
+    if tz is None:
+        return t.astimezone() if t.tzinfo is not None else t
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=naive_tz) if naive_tz is not None else t.astimezone()
+    return t.astimezone(tz)
+
+
+def _local_day(ts, tz, naive_tz=None):
+    """The calendar day (YYYY-MM-DD) of an entry's ts in tz, or ''."""
     try:
         t = dt.datetime.fromisoformat(str(ts))
     except ValueError:
         return ''
-    if t.tzinfo is not None:
-        t = t.astimezone(tz)
-    return t.date().isoformat()
+    return _in_zone(t, tz, naive_tz).date().isoformat()
 
 
-def lines_for_day(entries, day, tz=None):
+def lines_for_day(entries, day, tz=None, naive_tz=None):
     """Count lines for the tiering-alert errors of one local day.
 
-    entries: activity-log dicts (ts, category, summary). day: 'YYYY-MM-DD'. tz: a tzinfo, or None for the machine's
-    local zone. Returns [] when there were none. Most frequent kind first (ties by name), at most MAX_LINES: the
+    entries: activity-log dicts (ts, category, summary). day: 'YYYY-MM-DD'. tz: the zone whose calendar day counts
+    (the queue's, i.e. the host's), or None for this machine's; naive_tz: the zone of naive ts (None: this machine's). Returns [] when there were none. Most frequent kind first (ties by name), at most MAX_LINES: the
     kinds that do not fit are folded into 'other error kinds: N'. Kinds in neither set count under
     'unclassified alert kinds: N', never by name. Info kinds are ignored."""
     day = day.isoformat() if isinstance(day, (dt.date, dt.datetime)) else str(day)
@@ -107,7 +116,7 @@ def lines_for_day(entries, day, tz=None):
     for e in entries:
         if not isinstance(e, dict) or e.get('category') != CATEGORY:
             continue
-        if _local_day(e.get('ts'), tz) != day:
+        if _local_day(e.get('ts'), tz, naive_tz) != day:
             continue
         kind = _kind_of(e)
         if kind in ERROR_KINDS:
@@ -179,17 +188,18 @@ def save_state(path, state):
         log.warning(f'[plex-digest] state write failed: {type(e).__name__}')
 
 
-def tick(entries, now, state_path, env=None, post_fn=post, tz=None):
-    """One hourly pass: for yesterday and today (now's local days), POST the lines when there are some and they differ
+def tick(entries, now, state_path, env=None, post_fn=post, tz=None, naive_tz=None):
+    """One hourly pass: for yesterday and today (now's days in tz), POST the lines when there are some and they differ
     from what was last sent for that day. Returns the days sent. Does nothing unless both env vars are set."""
     env = os.environ if env is None else env
     if not enabled(env):
         return []
+    now = _in_zone(now, tz, naive_tz)
     state = load_state(state_path)
     sent = []
     for back in (1, 0):
         day = (now - dt.timedelta(days=back)).date().isoformat()
-        lines = lines_for_day(entries, day, tz)
+        lines = lines_for_day(entries, day, tz, naive_tz)
         if not lines or state.get(day) == _fingerprint(lines):
             continue
         if post_fn(env['DIGEST_QUEUE_URL'], env['DIGEST_QUEUE_TOKEN'], day, lines):
