@@ -24,7 +24,7 @@ jobs:
       - name: Install FUSE, ffmpeg, bindfs
         run: |
           sudo apt-get update
-          sudo apt-get install -y fuse3 ffmpeg bindfs
+          sudo apt-get install -y fuse3 ffmpeg bindfs python3-venv
       - name: Syntax checks
         run: |
           python3 -m py_compile tiering/e2e/plexctl.py tiering/e2e/fake_webdav.py
