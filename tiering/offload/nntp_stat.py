@@ -274,11 +274,13 @@ SIDE_EXTS = frozenset({"nfo", "sfv", "srr", "txt", "diz", "url", "md5", "nzb", "
 
 def side_file(subject: str | None) -> bool:
     """True when an NZB file's subject names, in quotes as yEnc posts do, a side file
-    (``SIDE_EXTS``). A subject with no quoted name (an obfuscated post) is never one."""
-    m = re.search(r'"([^"]+)"', subject or "")
-    if not m or "." not in m.group(1):
+    (``SIDE_EXTS``). The last quoted string is the file's name: a subject may quote the
+    release or its NZB first (``"Rel.nzb" [01/45] - "rel.part01.rar" yEnc``). A subject with
+    no quoted name (an obfuscated post) is never one."""
+    names = re.findall(r'"([^"]+)"', subject or "")
+    if not names or "." not in names[-1]:
         return False
-    return m.group(1).rsplit(".", 1)[1].strip().lower() in SIDE_EXTS
+    return names[-1].rsplit(".", 1)[1].strip().lower() in SIDE_EXTS
 
 
 def iter_nzb_ids(path: str):
