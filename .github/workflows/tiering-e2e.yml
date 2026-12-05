@@ -14,6 +14,13 @@ jobs:
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
+      - name: sudo shim (self-hosted runner has no sudo)
+        run: |
+          if ! command -v sudo >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            install -m 755 .github/ci/sudo-shim.sh "$RUNNER_TEMP/bin/sudo"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
       - name: Install FUSE, ffmpeg, bindfs
         run: |
           sudo apt-get update

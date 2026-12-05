@@ -16,6 +16,13 @@ jobs:
         working-directory: tierfs
     steps:
       - uses: actions/checkout@v7
+      - name: sudo shim (self-hosted runner has no sudo)
+        run: |
+          if ! command -v sudo >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            install -m 755 .github/ci/sudo-shim.sh "$RUNNER_TEMP/bin/sudo"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
       - uses: actions/setup-go@v7
         with:
           go-version-file: tierfs/go.mod
