@@ -34,13 +34,15 @@ jobs:
       - if: steps.changed.outputs.run == 'true'
         run: pip install pytest ruff blake3
       # Exit code 5 means no tests were collected yet.
+      # tmp_path_retention_policy=failed deletes a passing test's tmp_path as soon as it ends; pytest otherwise keeps
+      # every test's files until the run ends, and the ~50 MiB fixtures add up to more than a local CI VM's disk.
       - if: steps.changed.outputs.run == 'true'
         run: df -h / /tmp; docker system df || true
       - if: steps.changed.outputs.run == 'true'
         run: |
           if [ -d tiering/offload ]; then
             ruff check tiering/offload
-            python -m pytest -q --basetemp="$RUNNER_TEMP/pt" tiering/offload || [ $? -eq 5 ]
+            python -m pytest -q -o tmp_path_retention_policy=failed --basetemp="$RUNNER_TEMP/pt" tiering/offload || [ $? -eq 5 ]
           fi
       - if: always() && steps.changed.outputs.run == 'true'
         run: |
