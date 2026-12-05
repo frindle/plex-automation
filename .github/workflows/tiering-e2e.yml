@@ -10,14 +10,21 @@ permissions:
 
 jobs:
   e2e:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
+      - name: sudo shim (self-hosted runner has no sudo)
+        run: |
+          if ! command -v sudo >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            install -m 755 .github/ci/sudo-shim.sh "$RUNNER_TEMP/bin/sudo"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
       - name: Install FUSE, ffmpeg, bindfs
         run: |
           sudo apt-get update
-          sudo apt-get install -y fuse3 ffmpeg bindfs
+          sudo apt-get install -y fuse3 ffmpeg bindfs python3-venv
       - name: Syntax checks
         run: |
           python3 -m py_compile tiering/e2e/plexctl.py tiering/e2e/fake_webdav.py

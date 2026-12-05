@@ -10,12 +10,19 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: tierfs
     steps:
       - uses: actions/checkout@v7
+      - name: sudo shim (self-hosted runner has no sudo)
+        run: |
+          if ! command -v sudo >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            install -m 755 .github/ci/sudo-shim.sh "$RUNNER_TEMP/bin/sudo"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
       - uses: actions/setup-go@v7
         with:
           go-version-file: tierfs/go.mod
@@ -23,7 +30,7 @@ jobs:
       - name: Install FUSE
         run: |
           sudo apt-get update
-          sudo apt-get install -y fuse3
+          sudo apt-get install -y fuse3 gcc libc6-dev
       - name: Format and vet
         run: |
           test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
