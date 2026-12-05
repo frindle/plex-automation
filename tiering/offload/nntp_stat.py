@@ -23,6 +23,7 @@ import collections
 import gzip
 import os
 import queue
+import re
 import socket
 import ssl
 import threading
@@ -265,15 +266,40 @@ class NntpPool:
         self.close()
 
 
+# Files an NZB may carry beside the release that nothing reads: AltMount streams the media (or
+# the RAR volumes that hold it), never these. Uploads often lack one of their articles on a
+# provider (an NFO most of all), so asking for them would fail releases whose media is whole.
+SIDE_EXTS = frozenset({"nfo", "sfv", "srr", "txt", "diz", "url", "md5", "nzb", "jpg", "jpeg", "png", "gif"})
+
+
+def side_file(subject: str | None) -> bool:
+    """True when an NZB file's subject names, in quotes as yEnc posts do, a side file
+    (``SIDE_EXTS``). A subject with no quoted name (an obfuscated post) is never one."""
+    m = re.search(r'"([^"]+)"', subject or "")
+    if not m or "." not in m.group(1):
+        return False
+    return m.group(1).rsplit(".", 1)[1].strip().lower() in SIDE_EXTS
+
+
 def iter_nzb_ids(path: str):
-    """Yield the message-id of every segment in an NZB (plain or gzipped)."""
+    """Yield the message-id of every segment in an NZB (plain or gzipped), except those of
+    side files (``side_file``): the articles a reader of the release needs."""
     opener = gzip.open if str(path).endswith(".gz") else open
+    skip = False
     with opener(path, "rb") as f:
-        for _, el in ET.iterparse(f, events=("end",)):
-            if el.tag.rsplit("}", 1)[-1] == "segment":
+        for ev, el in ET.iterparse(f, events=("start", "end")):
+            tag = el.tag.rsplit("}", 1)[-1]
+            if ev == "start":
+                if tag == "file":
+                    skip = side_file(el.get("subject"))
+                continue
+            if tag == "segment":
                 t = (el.text or "").strip()
-                if t:
+                if t and not skip:
                     yield t
+                el.clear()
+            elif tag == "file":
+                skip = False
                 el.clear()
 
 

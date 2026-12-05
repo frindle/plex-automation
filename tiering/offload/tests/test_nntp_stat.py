@@ -135,3 +135,52 @@ def test_from_env_and_repr_hides_secrets():
     assert (c.port, c.conns, c.tls) == (119, 4, True)
     assert "hunter2" not in repr(c) and "h.example" not in repr(c)
     assert ns.ProviderCfg.from_env("secondary", env) is None
+
+
+def _two_file_nzb(media_ids, side_ids, side_subject):
+    seg = lambda ids: "".join(f'<segment bytes="100" number="{i + 1}">{m}</segment>' for i, m in enumerate(ids))
+    return (f'<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">'
+            f'<file subject=\'[1/2] - "Some.Movie.2019.1080p.mkv" yEnc (1/{len(media_ids)})\'><groups><group>a.b</group></groups>'
+            f"<segments>{seg(media_ids)}</segments></file>"
+            f"<file subject='{side_subject}'><groups><group>a.b</group></groups>"
+            f"<segments>{seg(side_ids)}</segments></file></nzb>").encode()
+
+
+@pytest.mark.parametrize("subject", ['[2/2] - "Some.Movie.2019.1080p.H.264-GRP.nfo" yEnc (1/1)',
+                                     '[2/2] - "Some.Movie.2019.1080p.SFV" yEnc (1/1)',
+                                     '[2/2] - "proof.jpg" yEnc (1/1)'])
+def test_side_file_articles_are_not_asked(tmp_path, subject):
+    media = [f"v{i}@t" for i in range(20)]
+    p = tmp_path / "s.nzb"
+    p.write_bytes(_two_file_nzb(media, ["side1@t"], subject))
+    assert list(ns.iter_nzb_ids(str(p))) == media
+    s = FakeNntp(media)  # the side file's article is gone, the media's are all there
+    try:
+        r = ns.check_nzb(str(p), s.cfg())
+    finally:
+        s.close()
+    assert r == {"total": 20, "missing": 0, "missing_ids": []}
+
+
+@pytest.mark.parametrize("subject", ['[2/2] - "Some.Movie.2019.1080p.part02.rar" yEnc (1/1)',
+                                     '[2/2] - "Some.Movie.2019.1080p.vol00+01.par2" yEnc (1/1)',
+                                     '[2/2] - "Some.Movie.2019.1080p.H.264-GRP.mkv" yEnc (1/1)',
+                                     "[2/2] - a1b2c3d4e5f6.nfo yEnc (1/1)",  # no quoted name: counted
+                                     "a1b2c3d4e5f6a1b2c3d4e5f6 (1/1)"])
+def test_release_and_unnamed_files_are_asked(tmp_path, subject):
+    media = [f"v{i}@t" for i in range(20)]
+    p = tmp_path / "s.nzb"
+    p.write_bytes(_two_file_nzb(media, ["side1@t"], subject))
+    assert list(ns.iter_nzb_ids(str(p))) == media + ["side1@t"]
+    s = FakeNntp(media)
+    try:
+        r = ns.check_nzb(str(p), s.cfg())
+    finally:
+        s.close()
+    assert r["missing"] == 1 and r["missing_ids"] == ["side1@t"]
+
+
+def test_nzb_of_side_files_only_has_nothing_to_ask(tmp_path):
+    p = tmp_path / "n.nzb"
+    p.write_bytes(_two_file_nzb([], ["n1@t", "n2@t"], '"x.nfo" yEnc (1/2)'))
+    assert list(ns.iter_nzb_ids(str(p))) == []
