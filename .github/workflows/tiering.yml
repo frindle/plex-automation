@@ -35,8 +35,15 @@ jobs:
         run: pip install pytest ruff blake3
       # Exit code 5 means no tests were collected yet.
       - if: steps.changed.outputs.run == 'true'
+        run: df -h / /tmp; docker system df || true
+      - if: steps.changed.outputs.run == 'true'
         run: |
           if [ -d tiering/offload ]; then
             ruff check tiering/offload
-            python -m pytest -q tiering/offload || [ $? -eq 5 ]
+            python -m pytest -q --basetemp="$RUNNER_TEMP/pt" tiering/offload || [ $? -eq 5 ]
           fi
+      - if: always() && steps.changed.outputs.run == 'true'
+        run: |
+          df -h / /tmp
+          du -xsh /tmp "$RUNNER_TEMP" ~/.cache "$RUNNER_TOOL_CACHE" 2>/dev/null | sort -h | tail
+          find /tmp -xdev -size +200M -printf '%s %p\n' 2>/dev/null | sort -n | tail -5
