@@ -30,7 +30,7 @@ jobs:
       - name: Install FUSE
         run: |
           sudo apt-get update
-          sudo apt-get install -y fuse3
+          sudo apt-get install -y fuse3 gcc libc6-dev
       - name: Format and vet
         run: |
           test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
