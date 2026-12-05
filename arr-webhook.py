@@ -28,6 +28,7 @@ from html import escape as _html_escape
 import arr_health
 import deluge_trim
 import seed_activity
+import plex_digest
 import stuck_plan
 import glacier_hold
 import sab_hold
@@ -8711,6 +8712,30 @@ def _digest_entries(since_iso=None):
         pass
     return entries
 
+PLEX_DIGEST_STATE = os.path.join(os.path.dirname(DIGEST_STATE) or '.', 'plex-digest-posted.json')
+
+
+def plex_digest_scheduler():
+    """Hourly: post yesterday's and today's plex tiering error counts to the home queue's daily email digest
+    (plex_digest.py). Off unless DIGEST_QUEUE_URL and DIGEST_QUEUE_TOKEN are both set."""
+    on = plex_digest.enabled()
+    log.info(f'[plex-digest] {"on" if on else "off"}')
+    if not on:
+        return
+    time.sleep(300)  # let the app finish booting first
+    while True:
+        try:
+            now = datetime.now()  # naive, this container's zone: the same clock record_activity stamps with
+            entries = _digest_entries((now - timedelta(days=2)).isoformat(timespec='seconds'))
+            # the queue's day is the host's calendar day (it builds yesterday's email at 05:07 host time and refuses a
+            # day after its own today), and this container runs on UTC: count and name days in the host's zone
+            host = _glacier_now_dt().tzinfo
+            plex_digest.tick(entries, now, PLEX_DIGEST_STATE, tz=host)
+        except Exception as e:
+            log.warning(f'[plex-digest] tick failed ({type(e).__name__})')
+        time.sleep(3600)
+
+
 @app.route('/digest', methods=['GET'])
 def digest():
     state = _digest_state()
@@ -15226,4 +15251,6 @@ if __name__ == '__main__':
     t18.start()
     t19 = threading.Thread(target=seedbox_pull_scheduler, daemon=True)
     t19.start()
+    t20 = threading.Thread(target=plex_digest_scheduler, daemon=True)
+    t20.start()
     app.run(host='0.0.0.0', port=port, threaded=True)
