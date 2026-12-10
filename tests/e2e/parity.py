@@ -495,6 +495,38 @@ def seg_kbps(nbytes, dur_s):
     return nbytes * 8 / 1000 / dur_s
 
 
+def hls_start_index(body, segs):
+    """Index in `segs` (parse_hls of `body`) of the segment that holds the playlist's #EXT-X-START TIME-OFFSET,
+    0 without one. A Plex transcode started with an offset lists the whole title from 0 but encodes only from the
+    offset on: the segments before it come back as a lone 188-byte TS packet, so a player (and this harness)
+    starts at this index."""
+    text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+    start = 0.0
+    for ln in text.splitlines():
+        if ln.startswith("#EXT-X-START:") and "TIME-OFFSET=" in ln:
+            try:
+                start = float(ln.split("TIME-OFFSET=", 1)[1].split(",", 1)[0])
+            except ValueError:
+                start = 0.0
+    if start <= 0:
+        return 0
+    acc = 0.0
+    for i, (dur, _) in enumerate(segs):
+        if dur is None:  # no durations: the offset cannot be placed
+            return 0
+        if acc + dur > start:
+            return i
+        acc += dur
+    return len(segs)
+
+
+# A transcoded segment no bigger than this holds no picture: Plex answers a segment it has not encoded with a
+# lone TS packet (188 B); a real 8 s segment at any asked bitrate is tens of KB.
+HLS_EMPTY_SEG = 2 * 188
+# Below this the transcode measured no real video (0881: 188 B per 8 s = 0.2 kbps passed as "ok 0 kbps").
+TRANSCODE_MIN_KBPS = 64
+
+
 def _video_timeline(body):
     """The video timeline (a dict) in a player's timeline poll answer, JSON or XML, or None when there is none."""
     if isinstance(body, (bytes, bytearray)):
@@ -1100,8 +1132,9 @@ def _download(plex, path, params=None, rng=None, limit=None, budget=600, client=
 
 def _hls_pull(plex, rk, off_s, kbps, budget, n_segs=3):
     """A server transcode of `rk` from `off_s` at `kbps`, pulled as Plex Web pulls it (the decision, the start
-    playlist, the media playlist, `n_segs` segments): {started, status, segs [(duration, bytes)], first (s to
-    the first segment), decision}. Always stops the session."""
+    playlist, the media playlist, `n_segs` segments from the playlist's start offset on): {started, status,
+    segs [(duration, bytes)], first (s to the first segment), decision}. A segment counts once it is bigger than
+    HLS_EMPTY_SEG (Plex answers one it has not encoded yet with a lone TS packet). Always stops the session."""
     sid = "e2e-" + uuid.uuid4().hex[:20]
     hdr = {"X-Plex-Client-Identifier": "e2e-parity-transcode", "X-Plex-Session-Identifier": sid,
            "X-Plex-Product": "Plex Web", "X-Plex-Platform": "Chrome", "X-Plex-Device": "Linux"}
@@ -1123,17 +1156,18 @@ def _hls_pull(plex, rk, off_s, kbps, budget, n_segs=3):
         out["started"] = True
         vpath = variants[0] if variants[0].startswith("/") else base + variants[0]
         vdir = vpath.split("?")[0].rsplit("/", 1)[0] + "/"
-        segs = []
-        while time.time() < end and len(segs) < n_segs:
+        segs, k0 = [], 0
+        while time.time() < end and len(segs) < k0 + n_segs:
             st, body = plex.raw(vpath, None, hdr, timeout=60)
             segs = parse_hls(body) if st == 200 else []
-            if len(segs) < n_segs:
+            k0 = hls_start_index(body, segs) if segs else 0
+            if len(segs) < k0 + n_segs:
                 time.sleep(3)
-        for dur, uri in segs[:n_segs]:
+        for dur, uri in segs[k0:k0 + n_segs]:
             nb = 0
             while time.time() < end and not nb:
                 st, body = plex.raw(uri if uri.startswith("/") else vdir + uri, None, hdr, timeout=120)
-                nb = len(body) if st == 200 else 0
+                nb = len(body) if st == 200 and len(body) > HLS_EMPTY_SEG else 0
                 if not nb:
                     time.sleep(3)
             if nb and out["first"] is None:
@@ -2428,7 +2462,8 @@ def _transcode(plex, t, cfg):
     durs = [d for d, b in r["segs"] if b and d]
     if got and len(durs) == len(got):
         kb = seg_kbps(sum(got), sum(durs))
-        out["bitrate"] = Outcome(kb <= 1.5 * kbps + 384, f"{int(kb)} kbps", f"asked {kbps} kbps of video")
+        out["bitrate"] = Outcome(TRANSCODE_MIN_KBPS <= kb <= 1.5 * kbps + 384, f"{int(kb)} kbps",
+                                 f"asked {kbps} kbps of video, at least {TRANSCODE_MIN_KBPS} counts as video")
     else:
         out["bitrate"] = Outcome(True, NOT_COMPARED, "no segment durations")
     return out
