@@ -495,6 +495,18 @@ def seg_kbps(nbytes, dur_s):
     return nbytes * 8 / 1000 / dur_s
 
 
+# A transcoded segment no bigger than this holds no picture: Plex does not hold a request for a segment it has not
+# encoded yet, it answers at once with a lone TS packet (188 B) or an empty body (jobs 0881, 0885: segment 0 was
+# 188 B when asked right after the playlist and 253 KB minutes later). A real 8 s segment is tens of KB.
+HLS_EMPTY_SEG = 2 * 188
+# A segment that stays empty this long is given up and the next one asked (at most HLS_SPARE_SEGS past n_segs),
+# so one segment Plex never fills (e.g. the encoder starting one segment later) cannot use the whole budget.
+HLS_SEG_WAIT_S = 120
+HLS_SPARE_SEGS = 2
+# Below this the transcode measured no real video (0881: three 188 B answers passed as "ok 0 kbps").
+TRANSCODE_MIN_KBPS = 64
+
+
 def _video_timeline(body):
     """The video timeline (a dict) in a player's timeline poll answer, JSON or XML, or None when there is none."""
     if isinstance(body, (bytes, bytearray)):
@@ -1100,8 +1112,11 @@ def _download(plex, path, params=None, rng=None, limit=None, budget=600, client=
 
 def _hls_pull(plex, rk, off_s, kbps, budget, n_segs=3):
     """A server transcode of `rk` from `off_s` at `kbps`, pulled as Plex Web pulls it (the decision, the start
-    playlist, the media playlist, `n_segs` segments): {started, status, segs [(duration, bytes)], first (s to
-    the first segment), decision}. Always stops the session."""
+    playlist, the media playlist, `n_segs` segments): {started, status, segs [(duration, bytes)], first (s to the
+    first real segment), decision}. Plex numbers the segments of a transcode from 0 at the offset (the playlist
+    lists the whole title from 0 with #EXT-X-START at the offset, but the segments there stayed empty: 0885). A
+    segment counts once it is bigger than HLS_EMPTY_SEG (Plex answers one it has not encoded yet at once with a
+    lone TS packet). Always stops the session."""
     sid = "e2e-" + uuid.uuid4().hex[:20]
     hdr = {"X-Plex-Client-Identifier": "e2e-parity-transcode", "X-Plex-Session-Identifier": sid,
            "X-Plex-Product": "Plex Web", "X-Plex-Platform": "Chrome", "X-Plex-Device": "Linux"}
@@ -1129,15 +1144,19 @@ def _hls_pull(plex, rk, off_s, kbps, budget, n_segs=3):
             segs = parse_hls(body) if st == 200 else []
             if len(segs) < n_segs:
                 time.sleep(3)
-        for dur, uri in segs[:n_segs]:
-            nb = 0
-            while time.time() < end and not nb:
+        got = 0
+        for dur, uri in segs[:n_segs + HLS_SPARE_SEGS]:
+            if got >= n_segs:
+                break
+            nb, seg_end = 0, min(end, time.time() + HLS_SEG_WAIT_S)
+            while time.time() < seg_end and not nb:
                 st, body = plex.raw(uri if uri.startswith("/") else vdir + uri, None, hdr, timeout=120)
-                nb = len(body) if st == 200 else 0
+                nb = len(body) if st == 200 and len(body) > HLS_EMPTY_SEG else 0
                 if not nb:
                     time.sleep(3)
             if nb and out["first"] is None:
                 out["first"] = round(time.time() - t0, 1)
+            got += 1 if nb else 0
             out["segs"].append((dur, nb))
         mine = [x for x in plex.mc("/transcode/sessions").get("TranscodeSession") or [] if sid in str(x.get("key") or "")]
         out["decision"] = str((mine[0] if mine else {}).get("videoDecision") or "")
@@ -2428,7 +2447,8 @@ def _transcode(plex, t, cfg):
     durs = [d for d, b in r["segs"] if b and d]
     if got and len(durs) == len(got):
         kb = seg_kbps(sum(got), sum(durs))
-        out["bitrate"] = Outcome(kb <= 1.5 * kbps + 384, f"{int(kb)} kbps", f"asked {kbps} kbps of video")
+        out["bitrate"] = Outcome(TRANSCODE_MIN_KBPS <= kb <= 1.5 * kbps + 384, f"{int(kb)} kbps",
+                                 f"asked {kbps} kbps of video, at least {TRANSCODE_MIN_KBPS} counts as video")
     else:
         out["bitrate"] = Outcome(True, NOT_COMPARED, "no segment durations")
     return out
