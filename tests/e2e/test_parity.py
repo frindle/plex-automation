@@ -310,11 +310,14 @@ class Hls(unittest.TestCase):
         self.assertIsNone(p.seg_kbps(1, None))
 
     class FakePlex:
-        """Plex as jobs 0881/0885 saw it: the media playlist lists the title at once (8 s segments, numbered from 0
-        at the offset); a segment not encoded yet is answered at once with a lone 188 B TS packet, then with
-        400 kbps of video. `ready(i, k)` says whether the k-th ask of segment i is answered with video."""
-        def __init__(self, n=10, ready=lambda i, k: True):
-            self.n, self.ready = n, ready
+        """Plex as jobs 0881/0885/0890 saw it: the media playlist lists the whole title at once in 8 s segments
+        numbered from 0, with #EXT-X-START at the offset (1972 s: segment 246); every segment before that is
+        answered at once with a lone 188 B TS packet, for good ("we got started with an offset"); one from there
+        not encoded yet is answered the same way, then with 400 kbps of video. `ready(j, k)` says whether the k-th
+        ask of the j-th segment from the start is answered with video. `start` None leaves #EXT-X-START out."""
+        def __init__(self, n=400, ready=lambda j, k: True, start=1972.0):
+            self.n, self.ready, self.start = n, ready, start
+            self.i0 = int(start // 8) if start is not None else 0
             self.got, self.tries, self.sid = [], {}, ""
 
         def raw(self, path, params=None, extra=None, timeout=None):
@@ -322,13 +325,15 @@ class Hls(unittest.TestCase):
             if path.endswith("start.m3u8"):
                 return 200, b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1720000\nsession/s1/base/index.m3u8\n"
             if path.endswith("index.m3u8"):
-                return 200, ("#EXTM3U\n#EXT-X-START:TIME-OFFSET=1972.0\n"
+                head = f"#EXT-X-START:TIME-OFFSET={self.start}\n" if self.start is not None else ""
+                return 200, ("#EXTM3U\n#EXT-X-TARGETDURATION:8\n" + head
                              + "".join(f"#EXTINF:8, nodesc\n{i:05d}.ts\n" for i in range(self.n))).encode()
             if path.endswith(".ts"):
-                i = int(path.rsplit("/", 1)[1][:5])
-                self.got.append(i)
-                self.tries[i] = self.tries.get(i, 0) + 1
-                return 200, bytes(400_000) if self.ready(i, self.tries[i]) else b"G" + bytes(187)
+                j = int(path.rsplit("/", 1)[1][:5]) - self.i0
+                self.got.append(j)
+                self.tries[j] = self.tries.get(j, 0) + 1
+                ok = j >= 0 and self.ready(j, self.tries[j])
+                return 200, bytes(400_000) if ok else b"G" + bytes(187)
             return 200, b""
 
         def mc(self, path, params=None):
@@ -366,6 +371,28 @@ class Hls(unittest.TestCase):
         self.assertEqual([b for _, b in r["segs"]], [0] * (3 + p.HLS_SPARE_SEGS))
         self.assertIsNone(r["first"])
         self.assertLessEqual(took, 600)
+
+    def test_pull_starts_at_the_offset_segment(self):
+        # 0890: segment 0 of a transcode started 1299 s in was a blank packet for all 120 s; Plex filled 162 on
+        fp = self.FakePlex()
+        r, took = self._pull(fp)
+        self.assertEqual(r["start_seg"], 246)
+        self.assertEqual(fp.got, [0, 1, 2])  # counted from the start segment: nothing before it was asked
+        self.assertEqual(r["first"], 0.0)
+
+    def test_start_index(self):
+        body = b"#EXTM3U\n#EXT-X-START:TIME-OFFSET=20.5\n#EXTINF:8,\na.ts\n#EXTINF:8,\nb.ts\n#EXTINF:8,\nc.ts\n"
+        self.assertEqual(p.hls_start_index(body, p.parse_hls(body)), 2)
+        body0 = b"#EXTM3U\n#EXTINF:8,\na.ts\n#EXTINF:8,\nb.ts\n"
+        self.assertEqual(p.hls_start_index(body0, p.parse_hls(body0)), 0)  # no #EXT-X-START
+        bad = b"#EXTM3U\n#EXT-X-START:TIME-OFFSET=99\n#EXTINF:x,\na.ts\n"
+        self.assertEqual(p.hls_start_index(bad, p.parse_hls(bad)), 0)  # a duration it cannot read
+
+    def test_pull_without_start_tag_begins_at_zero(self):
+        fp = self.FakePlex(start=None)
+        r, took = self._pull(fp)
+        self.assertEqual(r["start_seg"], 0)
+        self.assertEqual(fp.got, [0, 1, 2])
 
     def test_lone_ts_packet_is_no_video(self):
         # 0881: three 188 B answers of 8 s read as "ok 0 kbps"; both bounds now apply
