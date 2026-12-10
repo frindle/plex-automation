@@ -4925,8 +4925,47 @@ def _stuck_import_shadow(asks):
             asked += 1
 
 
+# A held download the library already has (every file refused as not an upgrade or already imported) is retired
+# instead of pushed as "stuck" every day: NOT_NEEDED_RETIRE=0 turns it off.
+NOT_NEEDED_RETIRE = os.environ.get('NOT_NEEDED_RETIRE', '1').strip().lower() not in ('0', 'false', 'off', 'no')
+
+
+def _only_not_needed_messages(rec):
+    """True when the queue record has status messages and every one says the library already has it."""
+    msgs = [m for sm in (rec.get('statusMessages') or []) if isinstance(sm, dict) for m in (sm.get('messages') or []) if m]
+    return bool(msgs) and all(_NOT_NEEDED_RE.search(str(m)) for m in msgs)
+
+
+def _retire_not_needed(label, rec):
+    """Take a not-needed download out of the arr's queue; nothing is deleted. A torrent in this Deluge is superseded
+    (label `superseded`, moved to SEEDING_DIR unless it seeds from the library): it keeps seeding, the arr stops
+    listing it, and cleanup_superseded reaps it after SEED_DAYS. A torrent in another Deluge (REMOTE_DOWNLOAD_CLIENTS:
+    it seeds there) or a Usenet download keeps its data where it is; only the queue record goes (removeFromClient
+    false, never blocklisted). Returns what happened, or None when nothing was done (the caller notifies as before)."""
+    if not NOT_NEEDED_RETIRE:
+        return None
+    download_id = str(rec.get('downloadId') or '')
+    proto = str(rec.get('protocol') or '').lower()
+    if not download_id:
+        return None
+    if proto == 'torrent' and not from_remote_client(rec):
+        try:
+            supersede_torrent(download_id.lower())
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'[importBlocked] {label}: superseding a not-needed torrent failed ({type(e).__name__})')
+            return None
+        return 'superseded in Deluge, still seeding'
+    if proto in ('torrent', 'usenet'):
+        if not _arr_queue_drop(label, download_id, remove_from_client=False, tries=1):
+            return None
+        return ('removed from the queue, still seeding on the seedbox' if proto == 'torrent'
+                else 'removed from the queue, files left in SABnzbd')
+    return None
+
+
 def check_import_blocked():
-    """Poll Radarr + Sonarr queues for importBlocked records. Auto-resolve or notify."""
+    """Poll Radarr + Sonarr queues for importBlocked records (and importPending ones held only because the library
+    already has them). Auto-resolve, retire what is not needed (_retire_not_needed), or notify."""
     asks = []
     for label, url, key, resolver in [
         ('Radarr', RADARR_URL, RADARR_API_KEY, _try_radarr_manual_import),
@@ -4952,11 +4991,15 @@ def check_import_blocked():
         except Exception as e:
             log.warning(f'[importBlocked] {label} queue fetch failed: {e}')
             continue
-        blocked = [rec for rec in records if rec.get('trackedDownloadState') == 'importBlocked']
+        # importPending with only "not an upgrade" messages never turns into importBlocked: the arr retries it
+        # forever. Those are taken only to be retired below, never notified.
+        blocked = [rec for rec in records if rec.get('trackedDownloadState') == 'importBlocked'
+                   or (rec.get('trackedDownloadState') == 'importPending' and _only_not_needed_messages(rec))]
         for rec in blocked:
             download_id = rec.get('downloadId') or f'noid-{rec.get("id")}'
             title = rec.get('title', '<no title>')
             ok, detail = resolver(rec)
+            detail = str(detail or '')
             if ok:
                 log.info(f'[importBlocked] {label}: auto-imported "{title}" — {detail}')
                 record_activity('import-rescue', f'{label}: auto-imported stuck download "{title}"')
@@ -4964,6 +5007,14 @@ def check_import_blocked():
             if detail == IMPORT_LLM_PENDING:
                 # Not stuck yet: the advisor answers on a later pass. No push, and the 24 h dedupe isn't started.
                 log.info(f'[importBlocked] {label}: "{title}" waiting on the LLM advisor; retrying next pass')
+                continue
+            if detail.startswith(IMPORT_NOT_NEEDED):
+                done = _retire_not_needed(label, rec)
+                if done:
+                    log.info(f'[importBlocked] {label}: "{title}" not needed ({detail}); {done}')
+                    record_activity('import-not-needed', f'{label}: the library already has "{title}"; {done}')
+                    continue
+            if rec.get('trackedDownloadState') != 'importBlocked':
                 continue
             if _ib_seen_recently(download_id):
                 continue
