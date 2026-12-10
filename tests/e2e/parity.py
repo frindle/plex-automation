@@ -96,6 +96,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import struct
@@ -486,6 +487,25 @@ def parse_hls(body):
             out.append((dur, ln))
             dur = None
     return out
+
+
+def hls_start_index(body, segs):
+    """Index in `segs` (parse_hls of `body`) of the segment holding the playlist's #EXT-X-START TIME-OFFSET, or 0
+    without one. Plex lists a transcode's whole title from 0 and numbers its segments by position in the title,
+    so one started at an offset fills only the segments from there: it answers every one before it at once with
+    a lone TS packet ("blank segment ... we got started with an offset", job 0890 in Plex's log)."""
+    text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+    m = re.search(r"#EXT-X-START:.*?TIME-OFFSET=([0-9.]+)", text)
+    if not m:
+        return 0
+    want, at = float(m.group(1)), 0.0
+    for i, (dur, _) in enumerate(segs):
+        if dur is None:
+            return 0
+        if at + dur > want:
+            return i
+        at += dur
+    return 0
 
 
 def seg_kbps(nbytes, dur_s):
@@ -1113,10 +1133,10 @@ def _download(plex, path, params=None, rng=None, limit=None, budget=600, client=
 def _hls_pull(plex, rk, off_s, kbps, budget, n_segs=3):
     """A server transcode of `rk` from `off_s` at `kbps`, pulled as Plex Web pulls it (the decision, the start
     playlist, the media playlist, `n_segs` segments): {started, status, segs [(duration, bytes)], first (s to the
-    first real segment), decision}. Plex numbers the segments of a transcode from 0 at the offset (the playlist
-    lists the whole title from 0 with #EXT-X-START at the offset, but the segments there stayed empty: 0885). A
-    segment counts once it is bigger than HLS_EMPTY_SEG (Plex answers one it has not encoded yet at once with a
-    lone TS packet). Always stops the session."""
+    first real segment), decision}. The media playlist lists the whole title from 0 with #EXT-X-START at the
+    offset, and Plex fills only the segments from there (hls_start_index; 0885 asked them before they were encoded,
+    0890 asked segment 0 for 120 s). A segment counts once it is bigger than HLS_EMPTY_SEG (Plex answers one it has
+    not encoded yet at once with a lone TS packet). Always stops the session."""
     sid = "e2e-" + uuid.uuid4().hex[:20]
     hdr = {"X-Plex-Client-Identifier": "e2e-parity-transcode", "X-Plex-Session-Identifier": sid,
            "X-Plex-Product": "Plex Web", "X-Plex-Platform": "Chrome", "X-Plex-Device": "Linux"}
@@ -1125,7 +1145,7 @@ def _hls_pull(plex, rk, off_s, kbps, budget, n_segs=3):
               "offset": int(off_s), "copyts": 1, "fastSeek": 1, "directPlay": 0, "directStream": 0,
               "directStreamAudio": 0, "location": "lan", "hasMDE": 1, "session": sid, "X-Plex-Platform": "Chrome",
               "maxVideoBitrate": int(kbps), "videoResolution": "1280x720", "videoQuality": 60}
-    out = {"started": False, "status": 0, "segs": [], "first": None, "decision": ""}
+    out = {"started": False, "status": 0, "segs": [], "first": None, "decision": "", "start_seg": None}
     t0 = time.time()
     end = t0 + budget
     try:
@@ -1138,14 +1158,16 @@ def _hls_pull(plex, rk, off_s, kbps, budget, n_segs=3):
         out["started"] = True
         vpath = variants[0] if variants[0].startswith("/") else base + variants[0]
         vdir = vpath.split("?")[0].rsplit("/", 1)[0] + "/"
-        segs = []
-        while time.time() < end and len(segs) < n_segs:
+        segs, i0 = [], 0
+        while time.time() < end and len(segs) < i0 + n_segs:
             st, body = plex.raw(vpath, None, hdr, timeout=60)
             segs = parse_hls(body) if st == 200 else []
-            if len(segs) < n_segs:
+            i0 = hls_start_index(body, segs) if segs else 0
+            if len(segs) < i0 + n_segs:
                 time.sleep(3)
+        out["start_seg"] = i0
         got = 0
-        for dur, uri in segs[:n_segs + HLS_SPARE_SEGS]:
+        for dur, uri in segs[i0:i0 + n_segs + HLS_SPARE_SEGS]:
             if got >= n_segs:
                 break
             nb, seg_end = 0, min(end, time.time() + HLS_SEG_WAIT_S)
@@ -2442,7 +2464,8 @@ def _transcode(plex, t, cfg):
     r = _hls_pull(plex, rk, dur * sh["frac"] / 1000, kbps, _w(cfg))
     out = {"started": Outcome(r["started"], f"HTTP {r['status']}", f"at {int(sh['frac'] * 100)} % of the title")}
     got = [b for _, b in r["segs"] if b]
-    out["3 segments"] = Outcome(len(got) >= 3, f"{len(got)}, first after {r['first']} s", n=r["first"])
+    out["3 segments"] = Outcome(len(got) >= 3, f"{len(got)} from segment {r['start_seg']}, first after {r['first']} s",
+                                n=r["first"])
     out["video re-encoded"] = Outcome(r["decision"] == "transcode", r["decision"] or "not listed")
     durs = [d for d, b in r["segs"] if b and d]
     if got and len(durs) == len(got):
