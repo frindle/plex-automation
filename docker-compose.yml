@@ -13,6 +13,9 @@ services:
       SONARR_API_KEY: ${SONARR_API_KEY}
       RADARR_URL: "http://10.0.0.7:7878"
       RADARR_API_KEY: ${RADARR_API_KEY}
+      # The seedbox Radarr (Seerr's): a movie home imports is unmonitored there, so it grabs no torrent for it later.
+      SB_RADARR_URL: "${SB_RADARR_URL:-}"
+      SB_RADARR_API_KEY: "${SB_RADARR_API_KEY:-}"
       SONARR_UPGRADE_LABEL: "sonarr-upgrade"
       RADARR_UPGRADE_LABEL: "radarr-upgrade"
       PORT: "9876"

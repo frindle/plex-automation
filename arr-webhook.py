@@ -8504,6 +8504,82 @@ def refresh_metadata_on_grab(data, source):
 # ── Routes ───────────────────────────────────────────────────────────────────
 
 
+# ── Seedbox Radarr stand-down ────────────────────────────────────────────────
+# Seerr adds a movie to the seedbox Radarr; home Radarr gets it through its RadarrImport list. Both then search: home's
+# Usenet grab usually lands first, and the seedbox Radarr (torrents only, after its delay) grabs a torrent a day or two
+# later anyway, because its own database never learns that home has the file. That torrent then sits in home's queue
+# as "not an upgrade". With SB_RADARR_URL and SB_RADARR_API_KEY set, a movie home has a file for is unmonitored on the
+# seedbox Radarr (only while it has no file there): at once when home imports it, and in an hourly sweep for the rest.
+# Nothing is deleted or removed there. Unset (the default): off.
+SB_RADARR_URL = os.environ.get('SB_RADARR_URL', '').strip().rstrip('/')
+SB_RADARR_API_KEY = os.environ.get('SB_RADARR_API_KEY', '').strip()
+SB_STANDDOWN_INTERVAL = int(os.environ.get('SB_STANDDOWN_INTERVAL', '3600'))
+
+
+def _sb_radarr_on():
+    return bool(SB_RADARR_URL and SB_RADARR_API_KEY)
+
+
+def _sb_radarr_unmonitor(movies, why):
+    """Unmonitor, on the seedbox Radarr, those of `movies` (its own records) that are monitored with no file there.
+    Returns how many."""
+    ids = sorted({m['id'] for m in movies
+                  if isinstance(m, dict) and m.get('id') is not None and m.get('monitored') and not m.get('hasFile')})
+    if not ids:
+        return 0
+    requests.put(f'{SB_RADARR_URL}/api/v3/movie/editor',
+                 headers={'X-Api-Key': SB_RADARR_API_KEY, 'Content-Type': 'application/json'},
+                 json={'movieIds': ids, 'monitored': False}, timeout=60).raise_for_status()
+    log.info(f'[seedbox stand-down] {len(ids)} movie(s) unmonitored on the seedbox Radarr ({why})')
+    record_activity('seedbox-stand-down', f'seedbox Radarr: {len(ids)} movie(s) unmonitored, home has the file ({why})')
+    return len(ids)
+
+
+def seedbox_radarr_stand_down(data):
+    """Radarr Download webhook: home imported this movie, so the seedbox Radarr stops looking for it. Best-effort."""
+    if not _sb_radarr_on():
+        return 0
+    tmdb_id = (data.get('movie') or {}).get('tmdbId')
+    if not tmdb_id:
+        return 0
+    try:
+        r = requests.get(f'{SB_RADARR_URL}/api/v3/movie', headers={'X-Api-Key': SB_RADARR_API_KEY},
+                         params={'tmdbId': tmdb_id}, timeout=30)
+        r.raise_for_status()
+        return _sb_radarr_unmonitor([m for m in (r.json() or []) if m.get('tmdbId') == tmdb_id], 'imported at home')
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'[seedbox stand-down] after an import: {type(e).__name__}')
+        return 0
+
+
+def seedbox_radarr_sweep():
+    """Every movie home has a file for is unmonitored on the seedbox Radarr where it has none (imports whose webhook
+    was missed, and what was there before this ran). Raises on a read failure: nothing is changed then."""
+    if not _sb_radarr_on():
+        return 0
+    h = requests.get(f'{RADARR_URL}/api/v3/movie', headers={'X-Api-Key': RADARR_API_KEY}, timeout=180)
+    h.raise_for_status()
+    home_has = {m.get('tmdbId') for m in (h.json() or []) if m.get('hasFile') and m.get('tmdbId')}
+    if not home_has:
+        return 0
+    sb = requests.get(f'{SB_RADARR_URL}/api/v3/movie', headers={'X-Api-Key': SB_RADARR_API_KEY}, timeout=180)
+    sb.raise_for_status()
+    return _sb_radarr_unmonitor([m for m in (sb.json() or []) if m.get('tmdbId') in home_has], 'sweep')
+
+
+def seedbox_standdown_scheduler():
+    if not _sb_radarr_on():
+        log.info('[seedbox stand-down] off (SB_RADARR_URL or SB_RADARR_API_KEY unset)')
+        return
+    time.sleep(120)
+    while True:
+        try:
+            seedbox_radarr_sweep()
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'[seedbox stand-down] sweep failed: {type(e).__name__}')
+        time.sleep(SB_STANDDOWN_INTERVAL)
+
+
 @app.route('/webhook/radarr', methods=['POST'])
 def radarr_webhook():
     data = request.get_json(force=True, silent=True) or {}
@@ -8515,6 +8591,7 @@ def radarr_webhook():
         threading.Thread(target=handle_grab, args=(data, 'Radarr'), daemon=True).start()
         threading.Thread(target=refresh_metadata_on_grab, args=(data, 'Radarr'), daemon=True).start()
     elif event == 'Download':
+        threading.Thread(target=seedbox_radarr_stand_down, args=(data,), daemon=True).start()
         if data.get('isUpgrade'):
             threading.Thread(target=handle_upgrade_import, args=(data, 'Radarr'), daemon=True).start()
             threading.Thread(target=watch_on_import, args=(data, 'Radarr'), daemon=True).start()
@@ -15272,6 +15349,7 @@ if __name__ == '__main__':
     t3.start()
     t4 = threading.Thread(target=import_blocked_scheduler, daemon=True)
     t4.start()
+    threading.Thread(target=seedbox_standdown_scheduler, daemon=True).start()
     t5 = threading.Thread(target=auto_rescue_scheduler, daemon=True)
     t5.start()
     t6 = threading.Thread(target=maintenance_scheduler, daemon=True)
