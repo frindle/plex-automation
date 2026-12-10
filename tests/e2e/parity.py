@@ -2195,9 +2195,19 @@ def _audio(plex, t, cfg):
         out["server shows new track"] = Outcome(bool(now), how if now else "")
         ses = _poll(lambda: session_stream_id(_session_md(plex), 2) == other, 30)
         if now and how != "from the player's command" and not ses:
-            H.say("SKIP", scn, "audio switch: no proof from the player; the server's selection came from the "
-                  "harness's own part update, which proves nothing about the player")
-            return None
+            # A player that does not act on setStreams (the sandbox's MPV shim) is switched the way a Plex client
+            # switches a direct play: the play is started again where it was, and the new play takes the part's
+            # selection. That play has to start, list the new audio stream and keep going on this file, so the
+            # check is the same on the offloaded row (a start in the middle) as on the control.
+            cur = H.my_session(plex)
+            off = cur["vo"] if cur and cur.get("vo") is not None else None
+            if off is None:
+                H.say("SKIP", scn, "audio switch: the player did not act on the command and its position cannot be "
+                      "read, so the play cannot be started again where it was")
+                return None
+            out["play restarted on the new track"] = Outcome(_begin(scn, plex, t, offset_ms=off),
+                                                             f"at {off // 1000}s")
+            ses = _poll(lambda: session_stream_id(_session_md(plex), 2) == other, 30)
         out["session plays the new track"] = Outcome(bool(ses), note="the playing session lists the new audio stream")
         w = H.wait_advancing(plex, rk, _w(cfg))
         out["play goes on"] = Outcome(w is not None, f"{int(w)}s" if w is not None else "")

@@ -2984,5 +2984,77 @@ class Registration(unittest.TestCase):
         self.assertIn("try_episode", got[0][2])
 
 
+class TestAudioRestart(unittest.TestCase):
+    """parity-audio on a player that does not act on setStreams: after the harness's own part update, the play is
+    started again where it was and the new play has to list the new audio stream. Before, the step was a SKIP."""
+
+    def run_audio(self, player_switches, restart_ok=True, vo=600_000):
+        sel = {"a": "1"}
+        begins = []
+
+        def streams(plex, rk):
+            audio = [{"id": i, "streamType": 2, "selected": str(i) == sel["a"]} for i in (1, 2)]
+            return "p9", audio, []
+
+        def player_cmd(plex, path, args):
+            if player_switches:
+                sel["a"] = args["audioStreamID"]
+            return 200
+
+        def call(method, path, args):
+            sel["a"] = str(args["audioStreamID"])
+            return 200, None, None
+
+        def begin(scn, plex, t, offset_ms=None):
+            begins.append(offset_ms)
+            if offset_ms is not None and not restart_ok:
+                return False
+            # a play that starts takes the part's selection; the first one is under way before the switch
+            playing["a"] = sel["a"] if offset_ms is not None else "1"
+            return True
+
+        playing = {"a": "1"}
+        md = lambda plex: {"Media": [{"Part": [{"Stream": [{"id": playing["a"], "streamType": 2, "selected": 1}]}]}]}  # noqa: E731
+        plex = types.SimpleNamespace(call=call)
+        t = types.SimpleNamespace(rk="7", label="offloaded", row=None)
+        cfg = {"scn": "parity-audio", "tol_ms": 5000, "end": time.time() + 600}
+        with mock.patch.object(p.H, "_streams", streams), \
+                mock.patch.object(p.H, "player_cmd", player_cmd), \
+                mock.patch.object(p.H, "my_session", lambda plex: {"rk": "7", "state": "playing", "vo": vo}), \
+                mock.patch.object(p.H, "wait_advancing", lambda plex, rk, w: 12), \
+                mock.patch.object(p.H, "say", lambda *a: None), \
+                mock.patch.object(p, "_begin", begin), \
+                mock.patch.object(p, "_session_md", md), \
+                mock.patch.object(p, "_poll", lambda fn, timeout, gap=3: fn()), \
+                mock.patch.object(p, "journal_add", lambda rec: "k1"), \
+                mock.patch.object(p, "journal_clear", lambda k: True), \
+                mock.patch.object(p, "_stop", lambda plex: None), \
+                mock.patch.object(p, "_put_selection", lambda *a, **k: (True, "")):
+            return p._audio(plex, t, cfg), begins
+
+    def test_a_player_that_ignores_setstreams_is_restarted_where_it_was_and_must_play_the_new_track(self):
+        out, begins = self.run_audio(player_switches=False)
+        self.assertEqual(begins, [None, 600_000])
+        self.assertTrue(out["play restarted on the new track"].ok)
+        self.assertTrue(out["session plays the new track"].ok)
+        self.assertTrue(out["server shows new track"].ok)
+        self.assertIn("part update", out["server shows new track"].value)
+
+    def test_a_restart_that_does_not_start_fails_the_step(self):
+        out, begins = self.run_audio(player_switches=False, restart_ok=False)
+        self.assertFalse(out["play restarted on the new track"].ok)
+        self.assertFalse(out["session plays the new track"].ok)
+
+    def test_a_player_that_acts_on_setstreams_is_not_restarted(self):
+        out, begins = self.run_audio(player_switches=True)
+        self.assertEqual(begins, [None])
+        self.assertNotIn("play restarted on the new track", out)
+        self.assertIn("player's command", out["server shows new track"].value)
+
+    def test_no_position_is_a_skip_not_a_pass(self):
+        out, begins = self.run_audio(player_switches=False, vo=None)
+        self.assertIsNone(out)
+
+
 if __name__ == "__main__":
     unittest.main()
