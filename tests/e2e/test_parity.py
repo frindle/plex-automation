@@ -330,40 +330,64 @@ class Hls(unittest.TestCase):
         past = "#EXTM3U\n#EXT-X-START:TIME-OFFSET=99\n#EXTINF:8,\n0.ts\n"
         self.assertEqual(p.hls_start_index(past, p.parse_hls(past)), 1)
 
+    class FakePlex:
+        """Plex as job 0881 saw it: the whole title listed at once (8 s segments), segments before the start
+        offset a lone 188 B TS packet; `stub(i, try)` says which later answers are stubs too."""
+        def __init__(self, n=10, offset=20.0, stub=lambda i, k: False):
+            self.n, self.offset, self.stub = n, offset, stub
+            self.got, self.tries, self.sid, self.polls = [], {}, "", 0
+
+        def raw(self, path, params=None, extra=None, timeout=None):
+            self.sid = (extra or {}).get("X-Plex-Session-Identifier", self.sid)
+            if path.endswith("start.m3u8"):
+                return 200, b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1720000\nsession/s1/base/index.m3u8\n"
+            if path.endswith("index.m3u8"):
+                self.polls += 1
+                return 200, (f"#EXTM3U\n#EXT-X-START:TIME-OFFSET={self.offset}\n"
+                             + "".join(f"#EXTINF:8, nodesc\n{i:05d}.ts\n" for i in range(self.n))).encode()
+            if path.endswith(".ts"):
+                i = int(path.rsplit("/", 1)[1][:5])
+                self.got.append(i)
+                self.tries[i] = self.tries.get(i, 0) + 1
+                if i * 8 + 8 <= self.offset or self.stub(i, self.tries[i]):
+                    return 200, b"G" + bytes(187)
+                return 200, bytes(400_000)  # 400 kbps over 8 s
+            return 200, b""
+
+        def mc(self, path, params=None):
+            return {"TranscodeSession": [{"key": "/transcode/sessions/" + self.sid, "videoDecision": "transcode"}]}
+
+    def _pull(self, fp, off_s=20):
+        clock = [1000.0]
+        with mock.patch.object(p.time, "time", lambda: clock[0]), \
+                mock.patch.object(p.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            r = p._hls_pull(fp, 1, off_s, 2000, 600)
+        return r, clock[0] - 1000
+
     def test_pull_starts_at_the_offset_and_waits_out_stubs(self):
-        """_hls_pull against a fake Plex shaped like 0881's: segments before the start offset are 188 B stubs,
-        the first one at the offset is a stub once (not encoded yet), then real."""
-        class FakePlex:
-            def __init__(self):
-                self.got, self.tries, self.sid = [], {}, ""
-
-            def raw(self, path, params=None, extra=None, timeout=None):
-                self.sid = (extra or {}).get("X-Plex-Session-Identifier", self.sid)
-                if path.endswith("start.m3u8"):
-                    return 200, b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1720000\nsession/s1/base/index.m3u8\n"
-                if path.endswith("index.m3u8"):
-                    return 200, ("#EXTM3U\n#EXT-X-START:TIME-OFFSET=20.0\n"
-                                 + "".join(f"#EXTINF:8, nodesc\n{i:05d}.ts\n" for i in range(10))).encode()
-                if path.endswith(".ts"):
-                    i = int(path.rsplit("/", 1)[1][:5])
-                    self.got.append(i)
-                    self.tries[i] = self.tries.get(i, 0) + 1
-                    if i < 2 or (i == 2 and self.tries[i] == 1):
-                        return 200, b"G" + bytes(187)
-                    return 200, bytes(400_000)  # 400 kbps over 8 s
-                return 200, b""
-
-            def mc(self, path, params=None):
-                return {"TranscodeSession": [{"key": "/transcode/sessions/" + self.sid, "videoDecision": "transcode"}]}
-
-        fp = FakePlex()
-        with mock.patch.object(p.time, "sleep"):
-            r = p._hls_pull(fp, 1, 20, 2000, 60)
+        fp = self.FakePlex(stub=lambda i, k: i == 2 and k == 1)  # segment 2 not encoded on the first ask
+        r, _ = self._pull(fp)
         self.assertTrue(r["started"])
         self.assertEqual(fp.got, [2, 2, 3, 4])  # never 0 or 1; segment 2 asked again after its stub
         self.assertEqual(r["segs"], [(8.0, 400_000)] * 3)
         self.assertEqual(r["decision"], "transcode")
         self.assertGreater(p.seg_kbps(sum(b for _, b in r["segs"]), 24), p.TRANSCODE_MIN_KBPS)
+
+    def test_pull_gives_up_a_segment_that_never_fills(self):
+        fp = self.FakePlex(stub=lambda i, k: i == 2)
+        r, took = self._pull(fp)
+        self.assertEqual(fp.got[-3:], [3, 4, 5])
+        self.assertEqual(set(fp.got[:-3]), {2})
+        self.assertEqual(r["segs"], [(8.0, 0)] + [(8.0, 400_000)] * 3)
+        self.assertLess(took, p.HLS_SEG_WAIT_S + 10)  # not the whole 600 s budget
+
+    def test_pull_near_the_end_does_not_wait_out_the_budget(self):
+        fp = self.FakePlex(n=4)  # start in segment 2 of 4: only 2 segments follow
+        r, took = self._pull(fp)
+        self.assertEqual(fp.polls, 2)  # the list did not grow: stop polling
+        self.assertEqual(fp.got, [2, 3])
+        self.assertEqual(r["segs"], [(8.0, 400_000)] * 2)
+        self.assertLess(took, 10)
 
     def test_lone_ts_packet_is_no_video(self):
         # 0881: three 188 B segments of 8 s read as "ok 0 kbps"; both bounds now apply

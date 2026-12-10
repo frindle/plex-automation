@@ -523,6 +523,10 @@ def hls_start_index(body, segs):
 # A transcoded segment no bigger than this holds no picture: Plex answers a segment it has not encoded with a
 # lone TS packet (188 B); a real 8 s segment at any asked bitrate is tens of KB.
 HLS_EMPTY_SEG = 2 * 188
+# A segment that stays empty this long is given up and the next one asked (at most HLS_SPARE_SEGS past n_segs),
+# so one segment Plex never fills (e.g. the encoder starting one segment later) cannot use the whole budget.
+HLS_SEG_WAIT_S = 120
+HLS_SPARE_SEGS = 2
 # Below this the transcode measured no real video (0881: 188 B per 8 s = 0.2 kbps passed as "ok 0 kbps").
 TRANSCODE_MIN_KBPS = 64
 
@@ -1156,22 +1160,31 @@ def _hls_pull(plex, rk, off_s, kbps, budget, n_segs=3):
         out["started"] = True
         vpath = variants[0] if variants[0].startswith("/") else base + variants[0]
         vdir = vpath.split("?")[0].rsplit("/", 1)[0] + "/"
-        segs, k0 = [], 0
+        segs, k0, prev = [], 0, -1
         while time.time() < end and len(segs) < k0 + n_segs:
             st, body = plex.raw(vpath, None, hdr, timeout=60)
             segs = parse_hls(body) if st == 200 else []
             k0 = hls_start_index(body, segs) if segs else 0
+            # Plex lists the whole title at once: a list that ends, or did not grow since the last poll, is all
+            # there is (a start in the title's last segments has fewer than n_segs after it)
+            if segs and (b"#EXT-X-ENDLIST" in (body or b"") or len(segs) == prev):
+                break
+            prev = len(segs)
             if len(segs) < k0 + n_segs:
                 time.sleep(3)
-        for dur, uri in segs[k0:k0 + n_segs]:
-            nb = 0
-            while time.time() < end and not nb:
+        got = 0
+        for dur, uri in segs[k0:k0 + n_segs + HLS_SPARE_SEGS]:
+            if got >= n_segs:
+                break
+            nb, seg_end = 0, min(end, time.time() + HLS_SEG_WAIT_S)
+            while time.time() < seg_end and not nb:
                 st, body = plex.raw(uri if uri.startswith("/") else vdir + uri, None, hdr, timeout=120)
                 nb = len(body) if st == 200 and len(body) > HLS_EMPTY_SEG else 0
                 if not nb:
                     time.sleep(3)
             if nb and out["first"] is None:
                 out["first"] = round(time.time() - t0, 1)
+            got += 1 if nb else 0
             out["segs"].append((dur, nb))
         mine = [x for x in plex.mc("/transcode/sessions").get("TranscodeSession") or [] if sid in str(x.get("key") or "")]
         out["decision"] = str((mine[0] if mine else {}).get("videoDecision") or "")
