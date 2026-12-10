@@ -350,7 +350,7 @@ class Hls(unittest.TestCase):
                     self.tries[i] = self.tries.get(i, 0) + 1
                     if i < 2 or (i == 2 and self.tries[i] == 1):
                         return 200, b"G" + bytes(187)
-                    return 200, bytes(16_000)
+                    return 200, bytes(400_000)  # 400 kbps over 8 s
                 return 200, b""
 
             def mc(self, path, params=None):
@@ -361,7 +361,7 @@ class Hls(unittest.TestCase):
             r = p._hls_pull(fp, 1, 20, 2000, 60)
         self.assertTrue(r["started"])
         self.assertEqual(fp.got, [2, 2, 3, 4])  # never 0 or 1; segment 2 asked again after its stub
-        self.assertEqual(r["segs"], [(8.0, 16_000)] * 3)
+        self.assertEqual(r["segs"], [(8.0, 400_000)] * 3)
         self.assertEqual(r["decision"], "transcode")
         self.assertGreater(p.seg_kbps(sum(b for _, b in r["segs"]), 24), p.TRANSCODE_MIN_KBPS)
 
