@@ -2988,9 +2988,10 @@ class TestAudioRestart(unittest.TestCase):
     """parity-audio on a player that does not act on setStreams: after the harness's own part update, the play is
     started again where it was and the new play has to list the new audio stream. Before, the step was a SKIP."""
 
-    def run_audio(self, player_switches, restart_ok=True, vo=600_000):
+    def run_audio(self, player_switches, restart_ok=True, vos=(600_000,), rk="7"):
         sel = {"a": "1"}
-        begins = []
+        begins, calls = [], []
+        seq = list(vos)
 
         def streams(plex, rk):
             audio = [{"id": i, "streamType": 2, "selected": str(i) == sel["a"]} for i in (1, 2)]
@@ -2999,6 +3000,7 @@ class TestAudioRestart(unittest.TestCase):
         def player_cmd(plex, path, args):
             if player_switches:
                 sel["a"] = args["audioStreamID"]
+                playing["a"] = args["audioStreamID"]
             return 200
 
         def call(method, path, args):
@@ -3009,9 +3011,13 @@ class TestAudioRestart(unittest.TestCase):
             begins.append(offset_ms)
             if offset_ms is not None and not restart_ok:
                 return False
-            # a play that starts takes the part's selection; the first one is under way before the switch
+            # Plex: a play that starts takes the part's selection; the first one is under way before the switch
             playing["a"] = sel["a"] if offset_ms is not None else "1"
             return True
+
+        def my_session(plex):  # one position per read, the last one repeated
+            vo = seq.pop(0) if len(seq) > 1 else seq[0]
+            return {"rk": rk, "state": "playing", "vo": vo}
 
         playing = {"a": "1"}
         md = lambda plex: {"Media": [{"Part": [{"Stream": [{"id": playing["a"], "streamType": 2, "selected": 1}]}]}]}  # noqa: E731
@@ -3020,40 +3026,61 @@ class TestAudioRestart(unittest.TestCase):
         cfg = {"scn": "parity-audio", "tol_ms": 5000, "end": time.time() + 600}
         with mock.patch.object(p.H, "_streams", streams), \
                 mock.patch.object(p.H, "player_cmd", player_cmd), \
-                mock.patch.object(p.H, "my_session", lambda plex: {"rk": "7", "state": "playing", "vo": vo}), \
+                mock.patch.object(p.H, "my_session", my_session), \
                 mock.patch.object(p.H, "wait_advancing", lambda plex, rk, w: 12), \
                 mock.patch.object(p.H, "say", lambda *a: None), \
                 mock.patch.object(p, "_begin", begin), \
                 mock.patch.object(p, "_session_md", md), \
                 mock.patch.object(p, "_poll", lambda fn, timeout, gap=3: fn()), \
                 mock.patch.object(p, "journal_add", lambda rec: "k1"), \
-                mock.patch.object(p, "journal_clear", lambda k: True), \
-                mock.patch.object(p, "_stop", lambda plex: None), \
-                mock.patch.object(p, "_put_selection", lambda *a, **k: (True, "")):
-            return p._audio(plex, t, cfg), begins
+                mock.patch.object(p, "journal_clear", lambda k: calls.append("journal_clear") or True), \
+                mock.patch.object(p, "_stop", lambda plex: calls.append("stop")), \
+                mock.patch.object(p, "_put_selection", lambda *a, **k: calls.append(("put", a[1:])) or (True, "")):
+            return p._audio(plex, t, cfg), begins, calls
+
+    def assert_cleaned_up(self, calls):
+        self.assertIn("stop", calls)
+        self.assertIn(("put", ("p9", "7", "audio", "1", ["2"])), calls)
 
     def test_a_player_that_ignores_setstreams_is_restarted_where_it_was_and_must_play_the_new_track(self):
-        out, begins = self.run_audio(player_switches=False)
-        self.assertEqual(begins, [None, 600_000])
+        out, begins, calls = self.run_audio(player_switches=False, vos=(600_000, 601_000, 603_000))
+        self.assertEqual(begins, [None, 601_000])
         self.assertTrue(out["play restarted on the new track"].ok)
-        self.assertTrue(out["session plays the new track"].ok)
+        self.assertTrue(out["session lists the new track"].ok)
         self.assertTrue(out["server shows new track"].ok)
         self.assertIn("part update", out["server shows new track"].value)
+        self.assertTrue(out["position kept"].ok)
+        self.assert_cleaned_up(calls)
+
+    def test_a_restart_that_lands_far_from_where_it_was_fails_position_kept(self):
+        out, _, _ = self.run_audio(player_switches=False, vos=(600_000, 601_000, 30_000))
+        self.assertTrue(out["play restarted on the new track"].ok)
+        self.assertFalse(out["position kept"].ok)
 
     def test_a_restart_that_does_not_start_fails_the_step(self):
-        out, begins = self.run_audio(player_switches=False, restart_ok=False)
+        out, begins, calls = self.run_audio(player_switches=False, restart_ok=False)
         self.assertFalse(out["play restarted on the new track"].ok)
-        self.assertFalse(out["session plays the new track"].ok)
+        self.assertFalse(out["session lists the new track"].ok)
+        self.assert_cleaned_up(calls)
 
     def test_a_player_that_acts_on_setstreams_is_not_restarted(self):
-        out, begins = self.run_audio(player_switches=True)
+        out, begins, calls = self.run_audio(player_switches=True)
         self.assertEqual(begins, [None])
         self.assertNotIn("play restarted on the new track", out)
         self.assertIn("player's command", out["server shows new track"].value)
+        self.assertTrue(out["session lists the new track"].ok)
+        self.assert_cleaned_up(calls)
 
-    def test_no_position_is_a_skip_not_a_pass(self):
-        out, begins = self.run_audio(player_switches=False, vo=None)
+    def test_a_session_without_a_position_is_a_skip_not_a_restart_at_the_head(self):
+        out, begins, calls = self.run_audio(player_switches=False, vos=(0,))
         self.assertIsNone(out)
+        self.assertEqual(begins, [None])
+        self.assert_cleaned_up(calls)
+
+    def test_a_session_of_another_title_is_a_skip(self):
+        out, begins, _ = self.run_audio(player_switches=False, rk="8")
+        self.assertIsNone(out)
+        self.assertEqual(begins, [None])
 
 
 if __name__ == "__main__":
