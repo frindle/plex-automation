@@ -495,39 +495,15 @@ def seg_kbps(nbytes, dur_s):
     return nbytes * 8 / 1000 / dur_s
 
 
-def hls_start_index(body, segs):
-    """Index in `segs` (parse_hls of `body`) of the segment that holds the playlist's #EXT-X-START TIME-OFFSET,
-    0 without one. A Plex transcode started with an offset lists the whole title from 0 but encodes only from the
-    offset on: the segments before it come back as a lone 188-byte TS packet, so a player (and this harness)
-    starts at this index."""
-    text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
-    start = 0.0
-    for ln in text.splitlines():
-        if ln.startswith("#EXT-X-START:") and "TIME-OFFSET=" in ln:
-            try:
-                start = float(ln.split("TIME-OFFSET=", 1)[1].split(",", 1)[0])
-            except ValueError:
-                start = 0.0
-    if start <= 0:
-        return 0
-    acc = 0.0
-    for i, (dur, _) in enumerate(segs):
-        if dur is None:  # no durations: the offset cannot be placed
-            return 0
-        if acc + dur > start:
-            return i
-        acc += dur
-    return len(segs)
-
-
-# A transcoded segment no bigger than this holds no picture: Plex answers a segment it has not encoded with a
-# lone TS packet (188 B); a real 8 s segment at any asked bitrate is tens of KB.
+# A transcoded segment no bigger than this holds no picture: Plex does not hold a request for a segment it has not
+# encoded yet, it answers at once with a lone TS packet (188 B) or an empty body (jobs 0881, 0885: segment 0 was
+# 188 B when asked right after the playlist and 253 KB minutes later). A real 8 s segment is tens of KB.
 HLS_EMPTY_SEG = 2 * 188
 # A segment that stays empty this long is given up and the next one asked (at most HLS_SPARE_SEGS past n_segs),
 # so one segment Plex never fills (e.g. the encoder starting one segment later) cannot use the whole budget.
 HLS_SEG_WAIT_S = 120
 HLS_SPARE_SEGS = 2
-# Below this the transcode measured no real video (0881: 188 B per 8 s = 0.2 kbps passed as "ok 0 kbps").
+# Below this the transcode measured no real video (0881: three 188 B answers passed as "ok 0 kbps").
 TRANSCODE_MIN_KBPS = 64
 
 
@@ -1136,9 +1112,11 @@ def _download(plex, path, params=None, rng=None, limit=None, budget=600, client=
 
 def _hls_pull(plex, rk, off_s, kbps, budget, n_segs=3):
     """A server transcode of `rk` from `off_s` at `kbps`, pulled as Plex Web pulls it (the decision, the start
-    playlist, the media playlist, `n_segs` segments from the playlist's start offset on): {started, status,
-    segs [(duration, bytes)], first (s to the first segment), decision}. A segment counts once it is bigger than
-    HLS_EMPTY_SEG (Plex answers one it has not encoded yet with a lone TS packet). Always stops the session."""
+    playlist, the media playlist, `n_segs` segments): {started, status, segs [(duration, bytes)], first (s to the
+    first real segment), decision}. Plex numbers the segments of a transcode from 0 at the offset (the playlist
+    lists the whole title from 0 with #EXT-X-START at the offset, but the segments there stayed empty: 0885). A
+    segment counts once it is bigger than HLS_EMPTY_SEG (Plex answers one it has not encoded yet at once with a
+    lone TS packet). Always stops the session."""
     sid = "e2e-" + uuid.uuid4().hex[:20]
     hdr = {"X-Plex-Client-Identifier": "e2e-parity-transcode", "X-Plex-Session-Identifier": sid,
            "X-Plex-Product": "Plex Web", "X-Plex-Platform": "Chrome", "X-Plex-Device": "Linux"}
@@ -1160,20 +1138,14 @@ def _hls_pull(plex, rk, off_s, kbps, budget, n_segs=3):
         out["started"] = True
         vpath = variants[0] if variants[0].startswith("/") else base + variants[0]
         vdir = vpath.split("?")[0].rsplit("/", 1)[0] + "/"
-        segs, k0, prev = [], 0, -1
-        while time.time() < end and len(segs) < k0 + n_segs:
+        segs = []
+        while time.time() < end and len(segs) < n_segs:
             st, body = plex.raw(vpath, None, hdr, timeout=60)
             segs = parse_hls(body) if st == 200 else []
-            k0 = hls_start_index(body, segs) if segs else 0
-            # Plex lists the whole title at once: a list that ends, or did not grow since the last poll, is all
-            # there is (a start in the title's last segments has fewer than n_segs after it)
-            if segs and (b"#EXT-X-ENDLIST" in (body or b"") or len(segs) == prev):
-                break
-            prev = len(segs)
-            if len(segs) < k0 + n_segs:
+            if len(segs) < n_segs:
                 time.sleep(3)
         got = 0
-        for dur, uri in segs[k0:k0 + n_segs + HLS_SPARE_SEGS]:
+        for dur, uri in segs[:n_segs + HLS_SPARE_SEGS]:
             if got >= n_segs:
                 break
             nb, seg_end = 0, min(end, time.time() + HLS_SEG_WAIT_S)
