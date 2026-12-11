@@ -1,0 +1,83 @@
+"""Within one resolution an HEVC listing that loses nothing by its name and size is tried first
+(Penn, 12-11); every later check is unchanged, so only the order moves."""
+from types import SimpleNamespace
+
+import pytest
+from fakes_intake import FakeNewznab, make_nzb
+
+from tiering.offload import newznab as nz
+from tiering.offload import qualify as q
+
+GB = 1_000_000_000
+IDS = frozenset(f"s{i}@t" for i in range(40))
+
+
+def rel(title, size):
+    return SimpleNamespace(title=title, size=size)
+
+
+@pytest.mark.parametrize("own,size,title,lsize,expect", [
+    # ours H.264: an HEVC listing at half our size or more is the same picture
+    ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.WEB-DL.x265-B", 2 * GB, True),
+    ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.WEB-DL.HEVC-B", 3 * GB, True),
+    ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.WEB-DL.h.265-B", 3 * GB, True),
+    # a starved HEVC encode is not preferred
+    ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.WEB-DL.x265-B", GB, False),
+    # ours already HEVC: the listing needs 80% of our size
+    ("Movie.2020.1080p.WEB-DL.x265-A", 2 * GB, "Movie.2020.1080p.WEB-DL.x265-B", GB, False),
+    ("Movie.2020.1080p.WEB-DL.x265-A", 2 * GB, "Movie.2020.1080p.WEB-DL.x265-B", 1.8 * GB, True),
+    # not HEVC at all
+    ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.WEB-DL.H264-B", 4 * GB, False),
+    # HDR on one side only: another picture
+    ("Movie.2020.2160p.HDR.H264-A", 20 * GB, "Movie.2020.2160p.x265-B", 15 * GB, False),
+    ("Movie.2020.2160p.H264-A", 20 * GB, "Movie.2020.2160p.DV.x265-B", 15 * GB, False),
+    ("Movie.2020.2160p.HDR10.H264-A", 20 * GB, "Movie.2020.2160p.HDR.x265-B", 15 * GB, True),
+    # words that only contain the tags do not count
+    ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.HDRip.x265-B", 3 * GB, True),
+    ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.WEB-DL.x2650-B", 3 * GB, False),
+])
+def test_prefer_hevc(own, size, title, lsize, expect):
+    row = {"release_name": own, "size": size}
+    assert q.prefer_hevc(rel(title, int(lsize)), row) is expect
+
+
+@pytest.mark.parametrize("row,lsize", [
+    ({"release_name": "Movie.2020.1080p.WEB-DL.H264-A"}, 3 * GB),  # our size unknown
+    ({"release_name": "Movie.2020.1080p.WEB-DL.H264-A", "size": 4 * GB}, 0),  # theirs unknown
+])
+def test_no_size_no_preference(row, lsize):
+    assert q.prefer_hevc(rel("Movie.2020.1080p.WEB-DL.x265-B", lsize), row) is False
+
+
+def idx(*releases):
+    s = FakeNewznab({f"g{i}": {"title": t, "nzb": make_nzb([f"m{i}@t"]), "size": n}
+                     for i, (t, n) in enumerate(releases)})
+    return s, nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")])
+
+
+def pick(row, *releases):
+    s, ix = idx(*releases)
+    try:
+        sc = q.score_restore(row, ix, IDS, stop_at=1)
+        return sc["candidate"]["title"]
+    finally:
+        s.close()
+
+
+ROW = {"release_name": "Movie.2020.1080p.WEB-DL.H264-GRP", "title": "Movie", "year": 2020,
+       "size": 4 * GB}
+
+
+def test_hevc_tried_before_an_alphabetically_earlier_h264():
+    assert pick(ROW, ("Movie.2020.1080p.WEB-DL.H264-AAA", 4 * GB),
+                ("Movie.2020.1080p.WEB-DL.x265-ZZZ", 2 * GB)) == "Movie.2020.1080p.WEB-DL.x265-ZZZ"
+
+
+def test_starved_hevc_keeps_the_old_order():
+    assert pick(ROW, ("Movie.2020.1080p.WEB-DL.H264-AAA", 4 * GB),
+                ("Movie.2020.1080p.WEB-DL.x265-ZZZ", GB)) == "Movie.2020.1080p.WEB-DL.H264-AAA"
+
+
+def test_resolution_still_comes_first():
+    assert pick(ROW, ("Movie.2020.1080p.WEB-DL.x265-AAA", 3 * GB),
+                ("Movie.2020.2160p.WEB-DL.H264-ZZZ", 15 * GB)) == "Movie.2020.2160p.WEB-DL.H264-ZZZ"

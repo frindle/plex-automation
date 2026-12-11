@@ -155,6 +155,35 @@ _SPLIT = re.compile(
     r"[ ._\-(\[]((?:19|20)\d{2}|s\d{1,2}e\d{1,3}|\d{1,2}x\d{2,3})(?:[ ._\-)\]]|$)", re.I)
 
 
+# HEVC when nothing is lost (Penn, 12-11). Within one resolution an HEVC listing is tried first
+# when its size says it is the same picture: at least HEVC_MIN_FRAC_OF_AVC of our size when ours
+# is H.264 or unknown (HEVC needs about half the bits), at least HEVC_MIN_FRAC_OF_HEVC when ours
+# is already HEVC or AV1; never when one name says HDR or Dolby Vision and the other does not,
+# and never for a season pack (its size is the whole season's). Only the order changes:
+# every check after it (articles, the same cut, sound, subtitles) is the same for every listing,
+# so an HEVC listing that fails one is dropped and the next one is tried as before.
+_HEVC = re.compile(r"(?i)(?<![a-z0-9])(?:x\.?265|h\.?265|hevc)(?![a-z0-9])")
+_EFFICIENT = re.compile(r"(?i)(?<![a-z0-9])(?:x\.?265|h\.?265|hevc|av1)(?![a-z0-9])")
+_HDR = re.compile(r"(?i)(?<![a-z0-9])(?:hdr10\+?|hdr|dv|dovi|dolby[ .-]?vision)(?![a-z0-9])")
+HEVC_MIN_FRAC_OF_AVC = 0.5
+HEVC_MIN_FRAC_OF_HEVC = 0.8
+
+
+def prefer_hevc(rel, row: dict) -> bool:
+    """True when `rel` is an HEVC listing that is tried before the others of its resolution."""
+    title = getattr(rel, "title", "") or ""
+    if not _HEVC.search(title):
+        return False
+    own = release_name_of(row)
+    if bool(_HDR.search(own)) != bool(_HDR.search(title)):
+        return False  # HDR against SDR by the names: another picture, never preferred
+    local, size = row.get("size"), getattr(rel, "size", 0)
+    if not local or not size:
+        return False  # no size to judge the picture by: no preference
+    frac = HEVC_MIN_FRAC_OF_HEVC if _EFFICIENT.search(own) else HEVC_MIN_FRAC_OF_AVC
+    return int(size) >= int(local) * frac
+
+
 def _alt_titles(v) -> list:
     if isinstance(v, str):
         try:
@@ -525,10 +554,13 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if is_pack:
             pack_ids.add(rel.link or rel.guid)
     # highest resolution first: upgrade or keep, never downgrade while another option is
-    # left (a 4K source tries every 4K alternative before 1080p). Within a resolution a
+    # left (a 4K source tries every 4K alternative before 1080p). Within a resolution an HEVC
+    # listing that loses nothing by its name and size first (prefer_hevc), then a
     # name that differs from ours is the better bet for a different upload; the name never
     # decides, only the message-ids do
-    cands.sort(key=lambda r: (-r.resolution, _clean(r.title) == own_name, _clean(r.title), r.link))
+    cands.sort(key=lambda r: (-r.resolution,
+                              (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
+                              _clean(r.title) == own_name, _clean(r.title), r.link))
     if fit:  # a viewer is moved onto the pick: the nearest picture first (the sort is stable)
         near = _nearest_first(source_resolution(row))
         cands.sort(key=lambda r: near(r.resolution))
