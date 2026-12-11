@@ -266,3 +266,83 @@ def test_track_without_packets_in_the_gap_splits_by_cue():
     assert st.place(3, 1500, lay, ivt, end_t, 2) == 0
     assert st.place(3, 2500, lay, ivt, end_t, 2) == 1
     assert st.place(3, 3000, lay, ivt, end_t, 2) is None
+
+
+HEVC = "V_MPEGH/ISO/HEVC"
+
+
+def _au(*types, n=4):
+    """an HEVC access unit, length-prefixed, one NAL per type"""
+    return b"".join(st.length_prefixed([bytes([t << 1, 1]) + b"\x80payload"], n) for t in types)
+
+
+def test_retime_maps_by_display_rank():
+    # decode order I P B B -> display ranks 0 3 1 2
+    assert st.retime([0, 125, 42, 83], [1000, 1083, 1042, 1125]) == [1000, 1125, 1042, 1083]
+
+
+def test_retime_refuses_a_missing_frame():
+    with pytest.raises(st.ToolError):
+        st.retime([0, 42, 83], [1000, 1042, 1083, 1125])
+
+
+def test_bla_patches_every_cra_slice_and_nothing_else():
+    data = _au(35, 39, 21, 21)                  # AUD, SEI, two CRA slices
+    patches = st.bla_patches(data, 4)
+    assert len(patches) == 2
+    for off, nb in patches:
+        assert (data[off] >> 1) & 0x3F == 21
+        assert (nb >> 1) & 0x3F == 16           # BLA_W_LP
+        assert nb & 0x81 == data[off] & 0x81    # forbidden bit and layer-id bit kept
+
+
+def test_junction_at_b_drops_rasl_after_a_cra():
+    after = [(1000, _au(21)), (917, _au(8)), (958, _au(8)), (1083, _au(1)), (1042, _au(0))]
+    dropped, kept, patch, why = st.junction_at_b(HEVC, 4, after)
+    assert (dropped, kept, why) == ([917, 958], [], None)
+    assert len(patch) == 1
+
+
+def test_junction_at_b_keeps_radl_and_needs_no_patch():
+    after = [(1000, _au(21)), (958, _au(7)), (1042, _au(1))]
+    assert st.junction_at_b(HEVC, 4, after) == ([], [958], [], None)
+
+
+def test_junction_at_b_closed_gop_is_untouched():
+    after = [(1000, _au(19)), (1083, _au(1)), (1042, _au(0))]
+    assert st.junction_at_b(HEVC, 4, after) == ([], [], [], None)
+
+
+def test_junction_at_b_refuses_h264_open_gop():
+    nal = lambda t: st.length_prefixed([bytes([0x60 | t]) + b"\x88x"], 4)  # noqa: E731
+    after = [(1000, nal(1)), (958, nal(1))]
+    assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, after)[3]
+
+
+def test_frame_shift_finds_the_video_offset():
+    rnd = random.Random(7)
+    frames = [bytes(rnd.randrange(256) for _ in range(64)) for _ in range(40)]
+    step = 1001 / 24000
+    o = [(100 + i * step, frames[i + 10]) for i in range(20)]
+    r = [(88 + i * step, frames[i]) for i in range(40)]       # frame i+10 sits at 88 + (i+10)*step
+    off, margin = st.frame_shift(o, r, guess=-11.4, search=0.6)
+    assert off == pytest.approx(-12 + 10 * step, abs=1e-6)
+    assert margin > 1
+
+
+def test_video_cmd_forces_keyframes_by_frame_number():
+    v = dict(enc="hevc_nvenc", w=1920, h=1080, fps="24000/1001", pix_fmt="yuv420p", hdr={"master": None, "cll": None})
+    cmd = st.video_cmd(v, "in.mkv", 10.0, 5.0, 1e6, 2e6, 2e6, [0, 24, 48], "out.mkv", frames=72)
+    assert cmd[cmd.index("-force_key_frames") + 1] == "expr:eq(n,0)+eq(n,24)+eq(n,48)"
+    assert cmd[cmd.index("-frames:v") + 1] == "72"
+
+
+def test_same_outside_allows_only_the_patched_bytes(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(bytes(range(200)))
+    x = bytearray(range(200))
+    x[50:60] = b"\0" * 10       # inside the gap
+    x[150] = 7                  # outside: the patch
+    b.write_bytes(bytes(x))
+    assert st.same_outside(str(a), str(b), 50, 60, skip=[150])
+    assert not st.same_outside(str(a), str(b), 50, 60)
