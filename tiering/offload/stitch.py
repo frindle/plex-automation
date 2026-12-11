@@ -816,6 +816,39 @@ def gap_stats(m, A, B):
     return st, n
 
 
+def aux_layout(iv_blocks, after, vtrack, ivt, end_t):
+    """Where the original keeps each non-video track in the gap: {track: (lo, hi, starts)}.
+    iv_blocks[i] holds interval i's (track, ticks), `after` those of the cluster at B. The track's packets
+    with lo <= t < hi belong in the gap, and interval i takes them from starts[i] on.
+    mkvmerge stores audio a few frames ahead of the keyframe that opens a cluster, so a split by cue time
+    drops those frames at A, repeats them at B and overfills a copied interval."""
+    firsts, last = {}, {}
+    for i, blocks in enumerate(iv_blocks):
+        for tr, t in blocks:
+            if tr == vtrack:
+                continue
+            f = firsts.setdefault(tr, [None] * len(ivt))
+            f[i] = t if f[i] is None else min(f[i], t)
+            last[tr] = max(last.get(tr, t), t)
+    out = {}
+    for tr, f in firsts.items():
+        starts = []
+        for x, it in zip(f, ivt):
+            v = it if x is None else x
+            starts.append(v if not starts else max(starts[-1], v))
+        nxt = [t for tr2, t in after if tr2 == tr and t > last[tr]]
+        out[tr] = (min(x for x in f if x is not None), min(nxt) if nxt else max(last[tr] + 1, end_t), starts)
+    return out
+
+
+def place(tr, t, lay, ivt, end_t, tol):
+    """interval index for a non-video packet at tick t, or None when the original keeps it outside the gap"""
+    lo, hi, starts = lay.get(tr) or (ivt[0], end_t, ivt)
+    if not lo - tol <= t < hi - tol:
+        return None
+    return max(0, bisect.bisect_right(starts, t + tol) - 1)
+
+
 def loses_text(kind, t, prof, v=None, hdr=None):
     """what an encode of this track cannot carry over"""
     out = []
@@ -843,7 +876,7 @@ def loses_text(kind, t, prof, v=None, hdr=None):
     return out
 
 
-def prove(a):
+def prove(a, rep):
     t_wall = time.time()
     os.makedirs(a.out, exist_ok=True)
     work = os.path.join(a.out, "work")
@@ -868,9 +901,16 @@ def prove(a):
     if not ivs:
         raise Refuse("gap holds no cue interval")
     stats, n_orig_clusters = gap_stats(orig, A, B)
-    rep = {"result": "running", "A": A, "B": B, "gap_seconds": round(gap_s, 3), "cue_count": len(ivs),
+    rep.update({"result": "running", "A": A, "B": B, "gap_seconds": round(gap_s, 3), "cue_count": len(ivs),
            "tracks": [{k: (v if k != "private" else len(v)) for k, v in t.items()} for t in otr],
-           "original_clusters_in_gap": n_orig_clusters, "mp4": "not in this phase"}
+           "original_clusters_in_gap": n_orig_clusters, "mp4": "not in this phase"})
+    ivt = [iv["t"] for iv in ivs]
+    end_t = ivs[-1]["end_t"]
+    nxt = next(orig.clusters(B, orig.end, strict=False), None)
+    lay = aux_layout([[(tr, t) for _p, _e, _ts, bl in orig.clusters(iv["pos"], iv["end_pos"]) for tr, t, *_ in bl]
+                      for iv in ivs], [(tr, t) for tr, t, *_ in nxt[3]] if nxt else [], vt["number"], ivt, end_t)
+    tol = max(1, tk(0.002))
+    rep["aux_lead_ms"] = {tr: round((ivt[0] - lo) * sc / 1e6) for tr, (lo, _h, _s) in lay.items()}
     ostreams = ffprobe_json(a.orig, "-show_streams").get("streams", [])
     okind = {1: "video", 2: "audio", 17: "subtitle"}
     oprof = {}
@@ -973,8 +1013,7 @@ def prove(a):
                 copy_pk[n] = [[(tk(pk[i][0] - toff), pk[i][1], pk[i][2]) for i in range(cut[j], cut[j + 1])]
                               for j in range(len(ivs))]
             else:
-                copy_pk[n] = [(n, tk(t - toff), d, None if du is None else tk(du)) for t, _k, d, du in pk
-                              if cA <= t - toff < cB]
+                copy_pk[n] = [(n, tk(t - toff), d, None if du is None else tk(du)) for t, _k, d, du in pk]
     for n, s in strat.items():
         if s["strategy"] == "copy" and n not in copy_pk:
             s["strategy"] = "encode"
@@ -1036,8 +1075,11 @@ def prove(a):
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": s["notes"] or ["no encoder"]})
             continue
         out = tmp("aux_%d.mkv" % n)
-        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % r_start, "-t", "%.6f" % gap_s, "-i", repl,
-               "-strict", "-2"]
+        lo_n, hi_n, _s = lay.get(n) or (ivt[0], end_t, None)
+        if secs(lo_n) + off < 0:
+            raise Refuse("replacement starts after the gap start")
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % (secs(lo_n) + off),
+               "-t", "%.6f" % (secs(hi_n - lo_n) + 0.1), "-i", repl, "-strict", "-2"]
         if t["type"] == 2:
             bps = stats.get(n, [0, 0])[0] * 8 / gap_s
             cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", AUDIO_ENC[t["codec"]], "-ar", str(int(t["rate"])),
@@ -1059,16 +1101,16 @@ def prove(a):
                     s["notes"].append("AudioSpecificConfig differs from the original's")
             for tr, ts_, _k, data, du in pk:
                 if tr == tn:
-                    aux.append((n, tk(ts_ + cA), data, None if du is None else tk(du)))
+                    aux.append((n, tk(ts_) + lo_n, data, None if du is None else tk(du)))
         except ToolError as e:
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
     rep["unmatched"] = unmatched
-    ivt = [iv["t"] for iv in ivs]
     aux_by = [[] for _ in ivs]
     for x in aux:
-        if ivt[0] <= x[1] < ivs[-1]["end_t"]:
-            aux_by[bisect.bisect_right(ivt, x[1]) - 1].append(x)
+        i = place(x[0], x[1], lay, ivt, end_t, tol)
+        if i is not None:
+            aux_by[i].append(x)
 
     # ---- video: copy or encode
     end_extra = b""
@@ -1098,7 +1140,7 @@ def prove(a):
         for i, iv in enumerate(ivs):
             dur_i = secs(iv["end_t"] - iv["t"])
             nfr = int(dur_i * float(fps)) + 1
-            base.append(len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], False, d, du)
+            base.append(len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], True, d, du)
                                                     for n_, x, d, du in sorted(aux_by[i], key=lambda z: z[1])])))
             vb = iv["end_pos"] - iv["pos"] - base[i] - ps_est - nfr * 8 - 16 - (len(end_extra) if i == len(ivs) - 1 else 0)
             if vb < 2000 or dur_i <= 0:
@@ -1144,16 +1186,17 @@ def prove(a):
             blocks, j = [], 0
             for t_, key, data in vpk[i]:
                 while j < len(ax) and ax[j][1] <= t_:
-                    blocks.append(block_bytes(ax[j][0], ax[j][1] - iv["t"], False, ax[j][2], ax[j][3]))
+                    blocks.append(block_bytes(ax[j][0], ax[j][1] - iv["t"], True, ax[j][2], ax[j][3]))
                     j += 1
                 blocks.append(block_bytes(vtn, t_ - iv["t"], key, data))
-            blocks += [block_bytes(x[0], x[1] - iv["t"], False, x[2], x[3]) for x in ax[j:]]
+            blocks += [block_bytes(x[0], x[1] - iv["t"], True, x[2], x[3]) for x in ax[j:]]
             blob = pack_interval(iv["t"], blocks, avail)
             if blob:
                 break
             tries += 1
             if strat[vtn]["strategy"] != "encode" or tries > MAX_RETRY:
-                raise Refuse("interval %d does not fit its %d bytes (copy or %d retries)" % (i, avail, MAX_RETRY))
+                raise Refuse("interval %d needs %d bytes, has %d (copy or %d retries)" % (
+                    i, len(cluster_bytes(iv["t"], blocks)), avail, MAX_RETRY))
             br *= 0.8
             one = tmp("iv_%d.mkv" % i)
             dur_i = secs(iv["end_t"] - iv["t"])
@@ -1241,7 +1284,7 @@ def same_outside(p1, p2, A, B):
 
 def ffmpeg_errors(path, ss, dur):
     r = run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % ss, "-t", "%.3f" % dur, "-i", path,
-             "-map", "0:v", "-map", "0:a", "-map", "0:s?", "-f", "null", "-"], check=False)
+             "-map", "0:v", "-map", "0:a", "-f", "null", "-"], check=False)
     lines = [x for x in r.stderr.decode("utf-8", "replace").splitlines() if x.strip()]
     return {"count": len(lines), "first": lines[:20]}
 
@@ -1298,13 +1341,13 @@ def main(argv=None):
     rep = {"result": "error"}
     code = 0
     try:
-        rep = prove(a)
+        prove(a, rep)
     except Unsupported as e:
-        rep, code = {"result": "unsupported: %s" % e}, 3
+        rep["result"], code = "unsupported: %s" % e, 3
     except Refuse as e:
-        rep, code = {"result": "refused: %s" % e}, 4
+        rep["result"], code = "refused: %s" % e, 4
     except (ToolError, ValueError) as e:
-        rep, code = {"result": "error", "detail": str(e)[:500]}, 1
+        rep["result"], rep["detail"], code = "error", str(e)[:500], 1
     with open(os.path.join(a.out, "report.json"), "w") as f:
         json.dump(rep, f, indent=1, default=str)
     print(json.dumps({"result": rep["result"]}))

@@ -240,3 +240,29 @@ def test_pick_stream_language_and_fallback():
     idx, note = st.pick_stream(streams, "audio", "deu", set())
     assert idx == 0 and "first" in note
     assert st.pick_stream(streams, "subtitle", "eng", set())[0] is None
+
+
+def test_audio_stored_ahead_of_the_keyframe_stays_in_its_cluster():
+    # Cues at 1000 and 2000, gap ends at 3000. Like mkvmerge, each cluster holds the audio frames
+    # (32 ticks apart) from 32 ticks before its keyframe on.
+    ivt, end_t = [1000, 2000], 3000
+    iv0 = [(1, 1000)] + [(2, t) for t in range(968, 1968, 32)]
+    iv1 = [(1, 2000)] + [(2, t) for t in range(1968, 2968, 32)]
+    lay = st.aux_layout([iv0, iv1], [(1, 3000), (2, 2968), (2, 3000)], 1, ivt, end_t)
+    assert lay[2] == (968, 2968, [968, 1968])
+    where = lambda t: st.place(2, t, lay, ivt, end_t, 2)  # noqa: E731
+    assert where(936) is None            # kept in the cluster before A
+    assert where(968) == 0 and where(1936) == 0
+    assert where(1968) == 1 and where(2936) == 1
+    assert where(2968) is None           # kept in the cluster at B
+    # a replacement packet 1 tick off the original's time lands in the same interval
+    assert where(967) == 0 and where(1967) == 1
+
+
+def test_track_without_packets_in_the_gap_splits_by_cue():
+    ivt, end_t = [1000, 2000], 3000
+    lay = st.aux_layout([[(1, 1000)], [(1, 2000)]], [], 1, ivt, end_t)
+    assert lay == {}
+    assert st.place(3, 1500, lay, ivt, end_t, 2) == 0
+    assert st.place(3, 2500, lay, ivt, end_t, 2) == 1
+    assert st.place(3, 3000, lay, ivt, end_t, 2) is None
