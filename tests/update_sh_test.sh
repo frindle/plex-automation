@@ -312,6 +312,17 @@ unset FAKE_SERVICES FAKE_BASE_LABELS
 git -C "$DEPLOY" status --porcelain | grep -q 'last-built-sha' && bad "marker is gitignored" || ok "marker is gitignored"
 git -C "$DEPLOY" status --porcelain | grep -q 'base-refresh' && bad "base refresh log is gitignored" || ok "base refresh log is gitignored"
 
+
+# 12. a new update.sh runs on the update that fetches it, once
+printf 'echo "new update.sh ran"\n' >> "$DEV/update.sh"
+git -C "$DEV" add -A; git -C "$DEV" commit -q -m "update.sh changes"; git -C "$DEV" push -q origin main
+run_update
+check "new update.sh: exit 0" "$RC" 0
+grep -q 'new update.sh ran' "$WORK/out.txt" && ok "new update.sh: runs on the same update" || bad "new update.sh: runs on the same update"
+check "new update.sh: restarts once" "$(grep -c 'running the new version' "$WORK/out.txt")" 1
+run_update
+grep -q 'running the new version' "$WORK/out.txt" && bad "unchanged update.sh: no restart" || ok "unchanged update.sh: no restart"
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
