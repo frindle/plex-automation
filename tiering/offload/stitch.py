@@ -44,6 +44,7 @@ NS = 1_000_000_000
 MIN_CONF = 0.35          # alignment refused below this normalised correlation
 MAX_DRIFT_S = 0.040      # audio offset after the gap may differ this much from the one before it
 MAX_RETRY = 5            # per-interval lower-bitrate re-encodes
+CHUNK_S = 30.0           # video is encoded in chunks of whole cue intervals, each at its own rate
 COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
 COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
 HASH_WINDOW_S = 60.0
@@ -980,6 +981,23 @@ def nvenc_pix_fmt(pf):
     return {"yuv420p10le": "p010le", "yuv444p10le": "yuv444p16le"}.get(pf, pf)
 
 
+def chunk_ranges(durs, chunk_s):
+    """consecutive interval index ranges [i0, i1), each closed once it holds chunk_s seconds; a short tail
+    joins the chunk before it"""
+    out, i0, acc = [], 0, 0.0
+    for i, d in enumerate(durs):
+        acc += d
+        if acc >= chunk_s:
+            out.append((i0, i + 1))
+            i0, acc = i + 1, 0.0
+    if i0 < len(durs):
+        if out and acc < chunk_s / 2:
+            out[-1] = (out[-1][0], len(durs))
+        else:
+            out.append((i0, len(durs)))
+    return out
+
+
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     a = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", src,
          "-map", "0:v:0", "-an", "-sn", "-dn",
@@ -1548,13 +1566,26 @@ def prove(a, rep):
             tight.append(vb * 8 / dur_i)
         # with --lost the gap's video bytes are known only as the room the cues leave around the other tracks
         orig_vbps = ((B - A - sum(base)) if lost else stats.get(vt["number"], [0, 0])[0]) * 8 / gap_s
-        maxr = 0.95 * min(tight)
-        bps = min(0.9 * orig_vbps, 0.85 * maxr)
-        rate_info = {"avg_bps": int(bps), "maxrate": int(maxr), "bufsize": int(maxr), "orig_video_bps": int(orig_vbps)}
         if why_b:
             raise Refuse(why_b)
-        main = tmp("video.mkv")
-        timed(video_cmd(v, repl, v_start(0), N / float(fps) + 1.0, bps, maxr, maxr, kidx, main, frames=N))
+        chunks = []
+        for c, (i0, i1) in enumerate(chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)):
+            room = sum(tight[i] * secs(ivs[i]["end_t"] - ivs[i]["t"]) for i in range(i0, i1))
+            dur_c = secs(ivs[i1 - 1]["end_t"] - ivs[i0]["t"])
+            maxr = 0.95 * min(tight[i0:i1])
+            # the chunk's own room: one static stretch no longer holds a long gap to its rate
+            bps = min(0.9 * room / dur_c, 0.85 * maxr)
+            chunks.append(dict(i0=i0, i1=i1, k0=kidx[i0], k1=kidx[i1] if i1 < len(kidx) else N, bps=bps, maxr=maxr,
+                               out=tmp("video_%d.mkv" % c)))
+        for ch in chunks:
+            timed(video_cmd(v, repl, v_start(ch["k0"]), (ch["k1"] - ch["k0"]) / float(fps) + 1.0, ch["bps"],
+                            ch["maxr"], ch["maxr"], [kidx[i] - ch["k0"] for i in range(ch["i0"], ch["i1"])],
+                            ch["out"], frames=ch["k1"] - ch["k0"]))
+        ibps = [ch["bps"] for ch in chunks for _ in range(ch["i0"], ch["i1"])]
+        rate_info = {"chunks": len(chunks), "orig_video_bps": int(orig_vbps),
+                     "avg_bps": int(sum(ch["bps"] * (ch["k1"] - ch["k0"]) for ch in chunks) / N),
+                     "per_chunk": [{"s": round(secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]), 1),
+                                    "bps": int(ch["bps"]), "maxrate": int(ch["maxr"])} for ch in chunks]}
 
         def vpackets(path, slots):
             """our packets in decode order, each moved to the original's time slot of the same display rank"""
@@ -1566,7 +1597,7 @@ def prove(a, rep):
             new_t = retime([round(x[0] * 1e6) for x in vs], slots)
             return [(nt, key, inb + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
 
-        allv = vpackets(main, target)
+        allv = [p_ for ch in chunks for p_ in vpackets(ch["out"], target[ch["k0"]:ch["k1"]])]
         starts = [i for i, p in enumerate(allv) if p[1]]
         if [allv[i][0] for i in starts] != [target[k] for k in kidx]:
             raise ToolError("encoder keyframes at %s, cues at %s" % (
@@ -1581,7 +1612,7 @@ def prove(a, rep):
     parts, per = [], []
     for i, iv in enumerate(ivs):
         avail = iv["end_pos"] - iv["pos"]
-        br, tries = rate_info.get("avg_bps", 0), 0
+        br, tries = (ibps[i] if strat[vtn]["strategy"] == "encode" else 0), 0
         while True:
             ax = sorted(aux_by[i], key=lambda z: z[1])
             blocks, j = [], 0

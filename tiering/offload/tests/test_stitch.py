@@ -476,3 +476,10 @@ def test_lost_copy_zeroes_only_the_gap(tmp_path):
     st.lost_copy(str(src), str(dst), 1000, 3000)
     out = dst.read_bytes()
     assert out[:1000] == data[:1000] and out[3000:] == data[3000:] and out[1000:3000] == bytes(2000)
+
+
+def test_chunk_ranges_close_at_the_chunk_length_and_fold_a_short_tail():
+    assert st.chunk_ranges([10] * 7, 30) == [(0, 3), (3, 7)]        # 10 s left over joins the chunk before
+    assert st.chunk_ranges([10] * 8, 30) == [(0, 3), (3, 6), (6, 8)]  # 20 s left over stands alone
+    assert st.chunk_ranges([45, 5], 30) == [(0, 2)]
+    assert st.chunk_ranges([5], 30) == [(0, 1)]
