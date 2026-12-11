@@ -157,8 +157,15 @@ refresh_bases() {
 # upstream history is force-pushed (e.g. a history cleanup). fetch+reset is
 # deterministic and always lands exactly on origin/main.
 echo "=== fetching + hard reset to origin/main ==="
+SELF_BEFORE="$(cksum < update.sh)"
 git fetch origin
 git reset --hard origin/main
+# Bash reads this file as it runs, so a new version the reset brought in would
+# only take effect on the next update. Start it now, once.
+if [ -z "${UPDATE_SH_RESTARTED:-}" ] && [ "$(cksum < update.sh)" != "$SELF_BEFORE" ]; then
+  echo "=== update.sh changed; running the new version ==="
+  UPDATE_SH_RESTARTED=1 exec bash ./update.sh "$@"
+fi
 
 echo "=== last commit ==="
 git --no-pager log -1 --pretty='%h %s'
