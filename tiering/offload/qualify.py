@@ -155,18 +155,30 @@ _SPLIT = re.compile(
     r"[ ._\-(\[]((?:19|20)\d{2}|s\d{1,2}e\d{1,3}|\d{1,2}x\d{2,3})(?:[ ._\-)\]]|$)", re.I)
 
 
-# HEVC when nothing is lost (Penn, 12-11). Within one resolution an HEVC listing is tried first
-# when its size says it is the same picture: at least HEVC_MIN_FRAC_OF_AVC of our size when ours
-# is H.264 or unknown (HEVC needs about half the bits), at least HEVC_MIN_FRAC_OF_HEVC when ours
-# is already HEVC or AV1; never when one name says HDR or Dolby Vision and the other does not,
-# and never for a season pack (its size is the whole season's). Only the order changes:
-# every check after it (articles, the same cut, sound, subtitles) is the same for every listing,
-# so an HEVC listing that fails one is dropped and the next one is tried as before.
+# HEVC when nothing noticeable is lost (Penn, 12-11). A listing's picture is judged by its size
+# in H.264 terms (HEVC and AV1 need about half the bits, so their size counts double): under
+# PICTURE_MIN_FRAC of ours is a noticeably smaller picture. A live substitute drops such a
+# listing unread; within one resolution an HEVC listing that keeps the picture, and whose name
+# agrees with ours on HDR, is tried first. Sound, subtitles and the HDR the file really has are
+# proved by the probe afterwards, for every listing alike.
 _HEVC = re.compile(r"(?i)(?<![a-z0-9])(?:x\.?265|h\.?265|hevc)(?![a-z0-9])")
-_EFFICIENT = re.compile(r"(?i)(?<![a-z0-9])(?:x\.?265|h\.?265|hevc|av1)(?![a-z0-9])")
+_AV1 = re.compile(r"(?i)(?<![a-z0-9])av1(?![a-z0-9])")
 _HDR = re.compile(r"(?i)(?<![a-z0-9])(?:hdr10\+?|hdr|dv|dovi|dolby[ .-]?vision)(?![a-z0-9])")
-HEVC_MIN_FRAC_OF_AVC = 0.5
-HEVC_MIN_FRAC_OF_HEVC = 0.8
+PICTURE_MIN_FRAC = 0.8
+
+
+def _avc_equiv(name: str) -> float:
+    return 2.0 if _HEVC.search(name) or _AV1.search(name) else 1.0
+
+
+def picture_kept(rel, row: dict) -> bool | None:
+    """True when the listing's size says the same picture as ours or better, False when a
+    noticeably smaller one, None when either size is unknown."""
+    local, size = row.get("size"), getattr(rel, "size", 0)
+    if not local or not size:
+        return None
+    mine = int(local) * _avc_equiv(release_name_of(row))
+    return int(size) * _avc_equiv(getattr(rel, "title", "") or "") >= mine * PICTURE_MIN_FRAC
 
 
 def prefer_hevc(rel, row: dict) -> bool:
@@ -174,14 +186,9 @@ def prefer_hevc(rel, row: dict) -> bool:
     title = getattr(rel, "title", "") or ""
     if not _HEVC.search(title):
         return False
-    own = release_name_of(row)
-    if bool(_HDR.search(own)) != bool(_HDR.search(title)):
+    if bool(_HDR.search(release_name_of(row))) != bool(_HDR.search(title)):
         return False  # HDR against SDR by the names: another picture, never preferred
-    local, size = row.get("size"), getattr(rel, "size", 0)
-    if not local or not size:
-        return False  # no size to judge the picture by: no preference
-    frac = HEVC_MIN_FRAC_OF_HEVC if _EFFICIENT.search(own) else HEVC_MIN_FRAC_OF_AVC
-    return int(size) >= int(local) * frac
+    return picture_kept(rel, row) is True
 
 
 def _alt_titles(v) -> list:
@@ -549,6 +556,10 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if fit and language_tags(rel.title, ident["title"]) != own_lang:
             unfit += 1
             drop(rel, "other language words in its name")
+            continue
+        if fit and src_res and rel.resolution == src_res and picture_kept(rel, row) is False:
+            unfit += 1
+            drop(rel, "a noticeably smaller picture than ours by its size")
             continue
         cands.append(rel)
         if is_pack:

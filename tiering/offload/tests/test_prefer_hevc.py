@@ -17,13 +17,13 @@ def rel(title, size):
 
 
 @pytest.mark.parametrize("own,size,title,lsize,expect", [
-    # ours H.264: an HEVC listing at half our size or more is the same picture
+    # ours H.264: HEVC counts double, so 40% of our size or more is the same picture
     ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.WEB-DL.x265-B", 2 * GB, True),
     ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.WEB-DL.HEVC-B", 3 * GB, True),
     ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.WEB-DL.h.265-B", 3 * GB, True),
     # a starved HEVC encode is not preferred
     ("Movie.2020.1080p.WEB-DL.H264-A", 4 * GB, "Movie.2020.1080p.WEB-DL.x265-B", GB, False),
-    # ours already HEVC: the listing needs 80% of our size
+    # ours already HEVC: an HEVC listing needs 80% of our size
     ("Movie.2020.1080p.WEB-DL.x265-A", 2 * GB, "Movie.2020.1080p.WEB-DL.x265-B", GB, False),
     ("Movie.2020.1080p.WEB-DL.x265-A", 2 * GB, "Movie.2020.1080p.WEB-DL.x265-B", 1.8 * GB, True),
     # not HEVC at all
@@ -81,3 +81,27 @@ def test_starved_hevc_keeps_the_old_order():
 def test_resolution_still_comes_first():
     assert pick(ROW, ("Movie.2020.1080p.WEB-DL.x265-AAA", 3 * GB),
                 ("Movie.2020.2160p.WEB-DL.H264-ZZZ", 15 * GB)) == "Movie.2020.2160p.WEB-DL.H264-ZZZ"
+
+
+@pytest.mark.parametrize("own,size,title,lsize,expect", [
+    ("Ep.S01E01.1080p.WEB-DL.HEVC-A", 1.74 * GB, "Ep.S01E01.1080p.WEB-DL.H.264-B", 2.93 * GB, True),
+    ("Ep.S01E01.1080p.WEB-DL.HEVC-A", 1.74 * GB, "Ep.S01E01.1080p.x265-B", 0.7 * GB, False),
+    ("Ep.S01E01.1080p.WEB-DL.HEVC-A", 1.74 * GB, "Ep.S01E01.1080p.AV1-B", 0.45 * GB, False),
+    ("Ep.S01E01.1080p.WEB-DL.H264-A", 3 * GB, "Ep.S01E01.1080p.WEB-DL.H264-B", 2.5 * GB, True),
+    ("Ep.S01E01.1080p.WEB-DL.H264-A", 3 * GB, "Ep.S01E01.1080p.WEB-DL.H264-B", 2 * GB, False),
+    ("Ep.S01E01.1080p.WEB-DL.H264-A", 0, "Ep.S01E01.1080p.WEB-DL.H264-B", 2 * GB, None),
+])
+def test_picture_kept(own, size, title, lsize, expect):
+    assert q.picture_kept(rel(title, int(lsize)), {"release_name": own, "size": size}) is expect
+
+
+def test_a_live_substitute_drops_a_noticeably_smaller_picture_unread():
+    row = {**ROW, "release_name": "Movie.2020.1080p.WEB-DL.HEVC-GRP", "size": 2 * GB}
+    s, ix = idx(("Movie.2020.1080p.WEB-DL.x265-AAA", GB // 2),
+                ("Movie.2020.1080p.WEB-DL.H264-ZZZ", 4 * GB))
+    try:
+        sc = q.score_restore(row, ix, IDS, stop_at=1, fit=q.Fit())
+        assert sc["candidate"]["title"] == "Movie.2020.1080p.WEB-DL.H264-ZZZ"
+        assert sc["why"].get("a noticeably smaller picture than ours by its size") == 1
+    finally:
+        s.close()

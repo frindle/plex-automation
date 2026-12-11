@@ -86,9 +86,25 @@ def _audio_track(lang, rest) -> dict:
             "channels": channel_count(lay.group(1)) if lay else None, "lossless": lossless}
 
 
+def hdr_layers(video: str) -> list:
+    """The HDR layers ffmpeg names on a picture stream's line: "pq" (HDR10, smpte2084 transfer),
+    "hlg" (arib-std-b67) and "dv" (a Dolby Vision codec tag, dvh1/dvhe/dav1). The stream's
+    "DOVI configuration record" side data line also gives "dv" (`parse`). [] is SDR."""
+    low = video.lower()
+    out = []
+    if "smpte2084" in low:
+        out.append("pq")
+    if "arib-std-b67" in low:
+        out.append("hlg")
+    if re.search(r"\b(?:dvh1|dvhe|dav1|dva1)\b", low):
+        out.append("dv")
+    return out
+
+
 def parse(text: str) -> dict:
     out = {"duration_s": None, "audio": [], "audio_tracks": [], "subs": [], "subs_forced": [], "width": None,
-           "height": None, "res": None}
+           "height": None, "res": None, "hdr": None, "vcodec": None}
+    in_video = False  # reading the side data lines of the first picture stream
     m = _DUR.search(text)
     if m:
         out["duration_s"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
@@ -96,6 +112,8 @@ def parse(text: str) -> dict:
     for line in text.splitlines():
         s = _STREAM.search(line)
         if not s:
+            if in_video and "dovi configuration record" in line.lower() and "dv" not in out["hdr"]:
+                out["hdr"].append("dv")
             t = _TITLE.match(line)
             if t and cur is not None and "forced" in t.group(1).lower() and not cur["forced"]:
                 cur["forced"] = True
@@ -103,6 +121,7 @@ def parse(text: str) -> dict:
             continue
         lang, kind, rest = s.groups()
         cur = None
+        in_video = False
         if kind == "Audio":
             out["audio"].append(language(lang))
             out["audio_tracks"].append(_audio_track(lang, rest))
@@ -116,6 +135,9 @@ def parse(text: str) -> dict:
             if d:
                 out["width"], out["height"] = int(d.group(1)), int(d.group(2))
                 out["res"] = res_class(out["width"], out["height"])
+                out["hdr"] = hdr_layers(rest)
+                out["vcodec"] = rest.split(None, 1)[0].strip(",").lower()
+                in_video = True
     return out
 
 
