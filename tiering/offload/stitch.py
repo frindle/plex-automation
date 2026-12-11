@@ -1156,6 +1156,16 @@ def lost_copy(src, dst, A, B):
         os.close(fd)
 
 
+def packet_ticks(dd, sc, ts):
+    """whole ticks per packet of an audio track: its default duration, else the median step between its
+    stored packets (a median of an even count can fall between two ticks; packet times are whole ticks)"""
+    if dd:
+        return max(1, round(dd / sc))
+    ts = sorted(ts)
+    diffs = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+    return max(1, round(statistics.median(diffs))) if diffs else 1
+
+
 def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap_s, rep):
     """(stats, video frame times, aux layout) for a gap whose bytes cannot be read: rates from the intact
     minute before it, frame times from a constant-rate grid fitted on both sides, packet ranges from the
@@ -1191,12 +1201,7 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
     skip = set(vbefore) | {t for t, _d in after_v if t < end_t}
     ovid = [t for t in grid_ticks(fit, sc, t_w0, end_t) if t not in skip]
     audio = {t["number"] for t in otr if t["type"] == 2}
-    dur = {}
-    for n in audio:
-        dd = orig.tracks[n]["dd"]
-        ts = sorted(t for tr, t in before if tr == n)
-        diffs = [b - a for a, b in zip(ts, ts[1:]) if b > a]
-        dur[n] = max(1, round(dd / sc)) if dd else (statistics.median(diffs) if diffs else 1)
+    dur = {n: packet_ticks(orig.tracks[n]["dd"], sc, [t for tr, t in before if tr == n]) for n in audio}
     lay = lost_layout(before, after, vtn, ivt, end_t, dur, audio)
     rep["lost"] = {"window_s": round(win_s, 1), "frame_ns": round(fit[1], 3), "frames": len(ovid)}
     return stats, ovid, lay

@@ -483,3 +483,12 @@ def test_chunk_ranges_close_at_the_chunk_length_and_fold_a_short_tail():
     assert st.chunk_ranges([10] * 8, 30) == [(0, 3), (3, 6), (6, 8)]  # 20 s left over stands alone
     assert st.chunk_ranges([45, 5], 30) == [(0, 2)]
     assert st.chunk_ranges([5], 30) == [(0, 1)]
+
+
+def test_packet_ticks_are_whole_ticks():
+    # E-AC3 stored at alternating 31/32 ms steps: the median of an even count is 31.5, a packet time
+    # built from it would not be a tick
+    assert st.packet_ticks(0, 1000000, [0, 31, 63, 94, 126, 157, 189]) == 32
+    assert isinstance(st.packet_ticks(0, 1000000, [0, 31, 63, 95]), int)
+    assert st.packet_ticks(32000000, 1000000, []) == 32
+    assert st.packet_ticks(0, 1000000, [5]) == 1
