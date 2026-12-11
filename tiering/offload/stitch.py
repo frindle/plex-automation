@@ -39,6 +39,7 @@ from collections import Counter
 from array import array
 from fractions import Fraction
 from operator import mul
+from types import SimpleNamespace
 
 NS = 1_000_000_000
 MIN_CONF = 0.35          # alignment refused below this normalised correlation
@@ -1236,11 +1237,9 @@ def loses_text(kind, t, prof, v=None, hdr=None):
     return out
 
 
-def prove(a, rep):
-    t_wall = time.time()
-    os.makedirs(a.out, exist_ok=True)
-    work = os.path.join(a.out, "work")
-    os.makedirs(work, exist_ok=True)
+def plan(a, rep, work):
+    """decide everything the chunks of one rebuild share (alignment, per-track strategy, the other tracks'
+    packets, the video's byte room and rate per chunk); no video is encoded here"""
     orig = open_layout(a.orig)
     sc = orig.scale
     tk = lambda s: round(s * NS / sc)  # noqa: E731
@@ -1250,7 +1249,12 @@ def prove(a, rep):
     if vt is None or vt["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"):
         raise Unsupported("video codec %s" % (vt or {}).get("codec"))
     vcues = orig.vcues()
-    ca, cb = find_cue(vcues, tk(a.t0)), find_cue(vcues, tk(a.t0 + a.len))
+    if getattr(a, "at", None) is not None:
+        # a live rebuild names the byte range: both ends must be video cue clusters
+        ca = next((c for c in vcues if c[1] == a.at), None)
+        cb = next((c for c in vcues if c[1] == a.to), None)
+    else:
+        ca, cb = find_cue(vcues, tk(a.t0)), find_cue(vcues, tk(a.t0 + a.len))
     if not ca or not cb or cb[1] <= ca[1]:
         raise Refuse("no video cue pair around the requested gap")
     A, B = ca[1], cb[1]
@@ -1461,19 +1465,18 @@ def prove(a, rep):
         if sp.get("level"):
             v["level"] = "%d.%d" % (sp["level"] // 10, sp["level"] % 10)
     tmp = lambda name: os.path.join(work, name)  # noqa: E731
-    enc_start = time.time()
-    enc_wall = 0.0
     r_start = cA + off
     if r_start < 0:
         raise Refuse("replacement starts after the gap start")
     fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
     v_start = lambda k: secs(target[k]) + voff - 0.3 / fr_r  # noqa: E731
 
+    clock = {"enc_wall": 0.0}
+
     def timed(cmd):
-        nonlocal enc_wall
         t = time.time()
         run(cmd)
-        enc_wall += time.time() - t
+        clock["enc_wall"] += time.time() - t
 
     # ---- audio and subtitles: encode what could not be copied
     aux = []  # (orig track, ticks, data, dur_ticks)
@@ -1534,8 +1537,10 @@ def prove(a, rep):
     end_extra = b""
     vpk = None
     rate_info = {}
+    chunks = []
     if strat[vt["number"]]["strategy"] == "copy":
         vpk = copy_pk[vt["number"]]
+        chunks = [dict(i0=i0, i1=i1) for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)]
     else:
         strat[vt["number"]]["strategy"] = "encode"
         strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, hdr)
@@ -1568,7 +1573,6 @@ def prove(a, rep):
         orig_vbps = ((B - A - sum(base)) if lost else stats.get(vt["number"], [0, 0])[0]) * 8 / gap_s
         if why_b:
             raise Refuse(why_b)
-        chunks = []
         for c, (i0, i1) in enumerate(chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)):
             room = sum(tight[i] * secs(ivs[i]["end_t"] - ivs[i]["t"]) for i in range(i0, i1))
             dur_c = secs(ivs[i1 - 1]["end_t"] - ivs[i0]["t"])
@@ -1576,45 +1580,63 @@ def prove(a, rep):
             # the chunk's own room: one static stretch no longer holds a long gap to its rate
             bps = min(0.9 * room / dur_c, 0.85 * maxr)
             chunks.append(dict(i0=i0, i1=i1, k0=kidx[i0], k1=kidx[i1] if i1 < len(kidx) else N, bps=bps, maxr=maxr,
-                               out=tmp("video_%d.mkv" % c)))
-        for ch in chunks:
-            timed(video_cmd(v, repl, v_start(ch["k0"]), (ch["k1"] - ch["k0"]) / float(fps) + 1.0, ch["bps"],
-                            ch["maxr"], ch["maxr"], [kidx[i] - ch["k0"] for i in range(ch["i0"], ch["i1"])],
-                            ch["out"], frames=ch["k1"] - ch["k0"]))
-        ibps = [ch["bps"] for ch in chunks for _ in range(ch["i0"], ch["i1"])]
+                               ))
         rate_info = {"chunks": len(chunks), "orig_video_bps": int(orig_vbps),
                      "avg_bps": int(sum(ch["bps"] * (ch["k1"] - ch["k0"]) for ch in chunks) / N),
                      "per_chunk": [{"s": round(secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]), 1),
                                     "bps": int(ch["bps"]), "maxrate": int(ch["maxr"])} for ch in chunks]}
 
-        def vpackets(path, slots):
-            """our packets in decode order, each moved to the original's time slot of the same display rank"""
-            m2, pk = read_stream(path)
-            ours = parse_cp(vt["codec"], m2.tracks[m2.vtrack]["private"])
-            inb = length_prefixed(ours["nals"], nal_len)
-            vs = [(ts_, key, convert_nal_length(data, ours["nal_len"], nal_len)) for tr, ts_, key, data, _d in pk
-                  if tr == m2.vtrack]
-            new_t = retime([round(x[0] * 1e6) for x in vs], slots)
-            return [(nt, key, inb + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
+    rep["video_target"]["chunks"] = len(chunks)
+    return SimpleNamespace(
+        a=a, rep=rep, work=work, orig=orig, src=src, truth=truth, sc=sc, tk=tk, secs=secs, otr=otr, vt=vt, vtn=vtn,
+        nal_len=nal_len, ivs=ivs, ivt=ivt, end_t=end_t, A=A, B=B, ca=ca, cb=cb, cA=cA, cB=cB, gap_s=gap_s, lost=lost,
+        nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, end_extra=end_extra,
+        chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
+        enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
+        copy_video=strat[vtn]["strategy"] == "copy")
 
-        allv = [p_ for ch in chunks for p_ in vpackets(ch["out"], target[ch["k0"]:ch["k1"]])]
-        starts = [i for i, p in enumerate(allv) if p[1]]
-        if [allv[i][0] for i in starts] != [target[k] for k in kidx]:
-            raise ToolError("encoder keyframes at %s, cues at %s" % (
-                [allv[i][0] for i in starts][:5], [target[k] for k in kidx][:5]))
-        vpk = [allv[starts[i]:starts[i + 1] if i + 1 < len(starts) else None] for i in range(len(ivs))]
-        if end_extra:
-            t_, k_, d_ = vpk[-1][-1]
-            vpk[-1][-1] = (t_, k_, d_ + end_extra)
 
-    # ---- pack the clusters
-    vtn = vt["number"]
+def vpackets(S, path, slots):
+    """our packets in decode order, each moved to the original's time slot of the same display rank"""
+    m2, pk = read_stream(path)
+    ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
+    inb = length_prefixed(ours["nals"], S.nal_len)
+    vs = [(ts_, key, convert_nal_length(data, ours["nal_len"], S.nal_len)) for tr, ts_, key, data, _d in pk
+          if tr == m2.vtrack]
+    new_t = retime([round(x[0] * 1e6) for x in vs], slots)
+    return [(nt, key, inb + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
+
+
+
+def build_chunk(S, c):
+    """(file offset, bytes, per-interval report) of chunk c: its video encoded (or copied) and every cue
+    interval in it packed into exactly the original's bytes"""
+    ch, ivs, vtn = S.chunks[c], S.ivs, S.vtn
+    i0, i1 = ch["i0"], ch["i1"]
+    if S.copy_video:
+        vpk = {i: S.vpk[i] for i in range(i0, i1)}
+    else:
+        out = S.tmp("video_%d.mkv" % c)
+        S.timed(video_cmd(S.v, S.repl, S.v_start(ch["k0"]), (ch["k1"] - ch["k0"]) / float(S.fps) + 1.0, ch["bps"],
+                          ch["maxr"], ch["maxr"], [S.kidx[i] - ch["k0"] for i in range(i0, i1)], out,
+                          frames=ch["k1"] - ch["k0"]))
+        allv = vpackets(S, out, S.target[ch["k0"]:ch["k1"]])
+        _rm_quiet(out)
+        starts = [j for j, p in enumerate(allv) if p[1]]
+        want = [S.target[S.kidx[i]] for i in range(i0, i1)]
+        if [allv[j][0] for j in starts] != want:
+            raise ToolError("encoder keyframes at %s, cues at %s" % ([allv[j][0] for j in starts][:5], want[:5]))
+        vpk = {i0 + j: allv[starts[j]:starts[j + 1] if j + 1 < len(starts) else None] for j in range(i1 - i0)}
+        if i1 == len(ivs) and S.end_extra:
+            t_, k_, d_ = vpk[i1 - 1][-1]
+            vpk[i1 - 1][-1] = (t_, k_, d_ + S.end_extra)
     parts, per = [], []
-    for i, iv in enumerate(ivs):
+    for i in range(i0, i1):
+        iv = ivs[i]
         avail = iv["end_pos"] - iv["pos"]
-        br, tries = (ibps[i] if strat[vtn]["strategy"] == "encode" else 0), 0
+        br, tries = (0 if S.copy_video else ch["bps"]), 0
         while True:
-            ax = sorted(aux_by[i], key=lambda z: z[1])
+            ax = sorted(S.aux_by[i], key=lambda z: z[1])
             blocks, j = [], 0
             for t_, key, data in vpk[i]:
                 while j < len(ax) and ax[j][1] <= t_:
@@ -1626,26 +1648,83 @@ def prove(a, rep):
             if blob:
                 break
             tries += 1
-            if strat[vtn]["strategy"] != "encode" or tries > MAX_RETRY:
+            if S.copy_video or tries > MAX_RETRY:
                 raise Refuse("interval %d needs %d bytes, has %d (copy or %d retries)" % (
                     i, len(cluster_bytes(iv["t"], blocks)), avail, MAX_RETRY))
             br *= 0.8
-            one = tmp("iv_%d.mkv" % i)
-            k0, k1 = kidx[i], (kidx[i + 1] if i + 1 < len(kidx) else N)
-            timed(video_cmd(v, repl, v_start(k0), (k1 - k0) / float(fps) + 1.0, br, br * 1.1, br * 0.5, [], one,
-                            frames=k1 - k0))
-            vpk[i] = vpackets(one, target[k0:k1])
-            if i == len(ivs) - 1 and end_extra:
+            one = S.tmp("iv_%d.mkv" % i)
+            k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
+            S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, br, br * 1.1, br * 0.5, [],
+                              one, frames=k1 - k0))
+            vpk[i] = vpackets(S, one, S.target[k0:k1])
+            _rm_quiet(one)
+            if i == len(ivs) - 1 and S.end_extra:
                 t_, k_, d_ = vpk[i][-1]
-                vpk[i][-1] = (t_, k_, d_ + end_extra)
+                vpk[i][-1] = (t_, k_, d_ + S.end_extra)
         parts.append(blob)
         used_b = len(cluster_bytes(iv["t"], blocks))
         used_b += 1 if avail - used_b == 1 else 0
         per.append({"pos": iv["pos"], "budget": avail, "used": used_b, "void": avail - used_b, "retries": tries})
+        if S.copy_video:
+            S.placed_v += [(t_, hashlib.sha1(d_).digest()) for t_, _k, d_ in vpk[i]]
+    blob = b"".join(parts)
+    if len(blob) != ivs[i1 - 1]["end_pos"] - iv_pos(S, i0):
+        raise ToolError("chunk %d is %d bytes, expected %d" % (c, len(blob), ivs[i1 - 1]["end_pos"] - iv_pos(S, i0)))
+    return iv_pos(S, i0), blob, per
+
+
+def iv_pos(S, i):
+    return S.ivs[i]["pos"]
+
+
+def chunk_span(S, c):
+    """[lo, hi) file bytes of chunk c"""
+    ch = S.chunks[c]
+    return S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
+
+
+def end_patches(S, index):
+    """(byte patches outside [A, B), cue report) once every chunk is built: the picture at B made a broken
+    link if leading pictures after it referred into the gap, and the cues inside the gap pointed at the rebuilt
+    blocks. index: block_index of the whole rebuilt range"""
+    patches = []
+    if not S.copy_video and S.bpatch:
+        buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
+        k = buf.find(S.after_v[0][1])
+        if k < 0:
+            raise ToolError("the picture at B was not found in its cluster")
+        patches = [(S.nxt[0] + k + o_, nb) for o_, nb in S.bpatch]
+    cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index)
+    return patches, cpatch, cue_rep
+
+
+def _rm_quiet(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def prove(a, rep):
+    t_wall = time.time()
+    os.makedirs(a.out, exist_ok=True)
+    work = os.path.join(a.out, "work")
+    os.makedirs(work, exist_ok=True)
+    S = plan(a, rep, work)
+    S.placed_v = []
+    enc_start = time.time()
+    orig, src, ivs, vtn, strat, A, B = S.orig, S.src, S.ivs, S.vtn, S.strat, S.A, S.B
+    vt, nal_len, enc, gap_s, otr, truth, cA, cB, secs = S.vt, S.nal_len, S.enc, S.gap_s, S.otr, S.truth, S.cA, S.cB, S.secs
+    parts, per, index = [], [], []
+    for c in range(len(S.chunks)):
+        pos, blob, p_ = build_chunk(S, c)
+        parts.append(blob)
+        per += p_
+        index += block_index(blob, pos)
     gap = b"".join(parts)
     if len(gap) != B - A:
         raise ToolError("rebuilt range is %d bytes, expected %d" % (len(gap), B - A))
-    cpatch, cue_rep = cue_patches(orig.cue_refs, orig.seg, A, B, block_index(gap, A))
+    patches, cpatch, cue_rep = end_patches(S, index)
     enc_total = time.time() - enc_start
 
     # ---- output file
@@ -1661,13 +1740,6 @@ def prove(a, rep):
         os.pwrite(fd, gap, A)
     finally:
         os.close(fd)
-    patches = []
-    if strat[vtn]["strategy"] == "encode" and bpatch:
-        buf = orig._read(nxt[0], nxt[1] - nxt[0])
-        k = buf.find(after_v[0][1])
-        if k < 0:
-            raise ToolError("the picture at B was not found in its cluster")
-        patches = [(nxt[0] + k + o_, nb) for o_, nb in bpatch]
     patches += cpatch
     write_patches(out_mkv, patches)
     if cpatch and orig.cues_crc:
@@ -1677,14 +1749,14 @@ def prove(a, rep):
     outside_ok = same_outside(a.orig, out_mkv, A, B, skip=[p_ for p_, _ in patches])
     exact = {}
     placed = {}
-    for blist in aux_by:
+    for blist in S.aux_by:
         for x in blist:
             placed.setdefault(x[0], []).append((x[1], hashlib.sha1(x[2]).digest()))
-    if strat[vtn]["strategy"] == "copy":
-        placed[vtn] = [(t_, hashlib.sha1(d_).digest()) for part in vpk for t_, _k, d_ in part]
+    if S.copy_video:
+        placed[vtn] = S.placed_v
     for n, s in strat.items():
-        if s["strategy"] == "copy" and truth:
-            o_, r_ = Counter(ogap.get(n, [])), Counter(placed.get(n, []))
+        if s["strategy"] == "copy" and S.truth:
+            o_, r_ = Counter(S.ogap.get(n, [])), Counter(placed.get(n, []))
             exact[str(n)] = {"missing": sum((o_ - r_).values()), "extra": sum((r_ - o_).values())}
 
     # ---- original NAL type at B
@@ -1698,16 +1770,16 @@ def prove(a, rep):
         s.setdefault("loses", [])
     rep.update({
         "strategy": list(strat.values()), "encoder": enc if strat[vtn]["strategy"] == "encode" else "copy",
-        "rate": rate_info, "intervals": per, "encode_wall_s": round(enc_wall, 2),
-        "x_realtime": round(gap_s / enc_wall, 2) if enc_wall else None, "total_s": round(time.time() - t_wall, 1),
+        "rate": S.rate_info, "intervals": per, "encode_wall_s": round(S.clock["enc_wall"], 2),
+        "x_realtime": round(gap_s / S.clock["enc_wall"], 2) if S.clock["enc_wall"] else None, "total_s": round(time.time() - t_wall, 1),
         "encode_phase_s": round(enc_total, 1), "orig_nal_type_at_B": t_b, "orig_nal_class_at_B": nal_class(vt["codec"], t_b),
-        "bla_patched_bytes": len(bpatch) if strat[vtn]["strategy"] == "encode" else 0, "copy_exact": exact,
+        "bla_patched_bytes": len(S.bpatch) if strat[vtn]["strategy"] == "encode" else 0, "copy_exact": exact,
         "cues": dict(cue_rep, patched_bytes=len(cpatch)),
-        "params": {"sps_pps_identical": ps_identical, "sps_id": sps_id, "end_extra_bytes": len(end_extra)},
-        "gap_stats": {str(k): {"bytes": s[0], "packets": s[1]} for k, s in stats.items()},
-        "sub_events_in_gap": {str(t["number"]): len(ogap.get(t["number"], [])) for t in otr if t["type"] == 17}
+        "params": {"sps_pps_identical": S.ps_identical, "sps_id": S.sps_id, "end_extra_bytes": len(S.end_extra)},
+        "gap_stats": {str(k): {"bytes": s[0], "packets": s[1]} for k, s in S.stats.items()},
+        "sub_events_in_gap": {str(t["number"]): len(S.ogap.get(t["number"], [])) for t in otr if t["type"] == 17}
         if truth else None,
-        "sub_events_rebuilt": {str(t["number"]): sum(1 for b in aux_by for x in b if x[0] == t["number"])
+        "sub_events_rebuilt": {str(t["number"]): sum(1 for b in S.aux_by for x in b if x[0] == t["number"])
                                for t in otr if t["type"] == 17},
     })
     rep["checks"] = run_checks(a, orig, out_mkv, ivs, cA, cB, gap_s, A, B, outside_ok, secs)
