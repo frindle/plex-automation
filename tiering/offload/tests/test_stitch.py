@@ -379,3 +379,63 @@ def test_same_outside_allows_only_the_patched_bytes(tmp_path):
     b.write_bytes(bytes(x))
     assert st.same_outside(str(a), str(b), 50, 60, skip=[150])
     assert not st.same_outside(str(a), str(b), 50, 60)
+
+
+def _cue(t, track, pos, rel=None):
+    tp = st.element(st.CUETRACK, st.uint(track)) + st.element(st.CUECLUSTERPOS, st.uint(pos, 4))
+    if rel is not None:
+        tp += st.element(st.CUERELPOS, st.uint(rel, 2))
+    return st.element(st.CUEPOINT, st.element(st.CUETIME, st.uint(t)) + st.element(st.CUETRACKPOS, tp))
+
+
+def test_cue_refs_know_where_their_values_sit():
+    buf = _cue(4000, 3, 0x0102, rel=0x10) + _cue(2000, 1, 7)
+    refs = st.cue_refs(buf, base=500)
+    r = refs[0]
+    assert (r["t"], r["track"], r["pos"], r["rel"], r["pos_len"], r["rel_len"]) == (4000, 3, 0x0102, 0x10, 4, 2)
+    assert buf[r["pos_at"] - 500:r["pos_at"] - 500 + 4] == (0x0102).to_bytes(4, "big")
+    assert buf[r["rel_at"] - 500:r["rel_at"] - 500 + 2] == (0x10).to_bytes(2, "big")
+    assert refs[1]["rel"] is None and refs[1]["rel_at"] is None
+    assert st.parse_cues(buf) == [(2000, 1, 7), (4000, 3, 0x0102)]
+
+
+def test_cue_patches_point_cues_at_the_rebuilt_blocks():
+    seg, A = 100, 1000
+    c1 = st.pack_interval(2000, [st.block_bytes(2, 0, True, b"aud"), st.block_bytes(1, 0, True, b"key1"),
+                                 st.block_bytes(3, 500, True, b"sub", 900)], 80)
+    c2 = st.pack_interval(4000, [st.block_bytes(1, 0, True, b"key2")], 40)
+    gap = c1 + c2
+    B = A + len(gap)
+    idx = st.block_index(gap, A)
+    assert [(tr, t) for *_, tr, t in idx] == [(2, 2000), (1, 2000), (3, 2500), (1, 4000)]
+    cues = (_cue(2000, 1, A - seg, rel=0) + _cue(2500, 3, A - seg + 50, rel=0) + _cue(3000, 3, A - seg + 60, rel=0)
+            + _cue(4000, 1, A + len(c1) - seg, rel=0) + _cue(6000, 1, B - seg, rel=9))
+    base = B + 10
+    data = bytearray(base) + bytearray(cues)
+    refs = st.cue_refs(bytes(data[base:]), base)
+    patches, rep = st.cue_patches(refs, seg, A, B, idx)
+    for at, b in patches:
+        data[at] = b
+    got = {(r["t"], r["track"]): (r["pos"] + seg, r["rel"]) for r in st.cue_refs(bytes(data[base:]), base)}
+    cl1, cl2 = idx[0][0], idx[3][0]
+    rel_of = {(tr, t): ep - dp for _cp, dp, ep, tr, t in idx}
+    assert got[(2000, 1)] == (cl1, rel_of[(1, 2000)])          # video keyframe: same cluster, new offset
+    assert got[(2500, 3)] == (cl1, rel_of[(3, 2500)])          # subtitle cue moved off a cluster that is gone
+    assert got[(3000, 3)] == (cl1, rel_of[(2, 2000)])          # no such subtitle: first block of the cluster before
+    assert got[(4000, 1)] == (cl2, rel_of[(1, 4000)])
+    assert got[(6000, 1)] == (B, 9)                            # outside the gap: untouched
+    assert rep["in_gap"] == 4 and rep["unmatched"] == 1 and rep["with_rel"] == 4
+
+
+def test_cue_value_that_does_not_fit_is_refused():
+    with pytest.raises(st.Refuse):
+        st._fixed(0, 1, 5, 256)
+    assert st._fixed(10, 2, 5, 5) == []
+    assert st._fixed(10, 2, 5, 0x0102) == [(10, 1), (11, 2)]
+
+
+def test_crc_patch_matches_zlib(tmp_path):
+    import zlib
+    p = tmp_path / "f"
+    p.write_bytes(b"\0" * 6 + b"payload-after-crc")
+    assert st.crc_patch(str(p), (2, 6, 23)) == list(zip(range(2, 6), zlib.crc32(b"payload-after-crc").to_bytes(4, "little")))

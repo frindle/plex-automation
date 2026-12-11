@@ -52,6 +52,7 @@ TRACKS, TRACKENTRY, TRACKNUMBER, TRACKTYPE, CODECID, CODECPRIVATE = 0x1654AE6B, 
 DEFDUR, LANGUAGE, LANGBCP47, VIDEO, PIXW, PIXH = 0x23E383, 0x22B59C, 0x22B59D, 0xE0, 0xB0, 0xBA
 AUDIO, SAMPFREQ, CHANNELS = 0xE1, 0xB5, 0x9F
 CUES, CUEPOINT, CUETIME, CUETRACKPOS, CUETRACK, CUECLUSTERPOS = 0x1C53BB6B, 0xBB, 0xB3, 0xB7, 0xF7, 0xF1
+CUERELPOS, CUEBLOCKNUM = 0xF0, 0x5378
 CLUSTER, TIMESTAMP, SIMPLEBLOCK, BLOCKGROUP, BLOCK, BLOCKDUR, REFBLOCK = 0x1F43B675, 0xE7, 0xA3, 0xA0, 0xA1, 0x9B, 0xFB
 VOID, CRC32 = 0xEC, 0xBF
 
@@ -150,6 +151,89 @@ def pack_interval(ts: int, blocks: list, avail: int):
     return c + (void(rem) if rem else b"")
 
 
+def block_index(buf, base):
+    """[(cluster_pos, cluster_data_pos, block_element_pos, track, abs_ticks)] of the clusters in buf, with
+    absolute positions when buf starts at file offset base"""
+    out, lo = [], 0
+    while lo < len(buf):
+        eid, p = read_id(buf, lo)
+        size, p = read_size(buf, p)
+        end = len(buf) if size is None else p + size
+        if eid == CLUSTER:
+            ts, q = 0, p
+            while q < end:
+                e, a = read_id(buf, q)
+                n, a = read_size(buf, a)
+                z = a + n
+                if e == TIMESTAMP:
+                    ts = _u(buf[a:z])
+                elif e in (SIMPLEBLOCK, BLOCKGROUP):
+                    blk = a if e == SIMPLEBLOCK else next((a2 for e2, a2, _ in children(buf, a, z) if e2 == BLOCK), None)
+                    if blk is not None:
+                        tr, r = read_size(buf, blk)
+                        out.append((base + lo, base + p, base + q, tr, ts + int.from_bytes(buf[r:r + 2], "big", signed=True)))
+                q = z
+        lo = end
+    return out
+
+
+def _fixed(at, ln, old, new):
+    """byte patches that store new in the ln-byte unsigned integer at offset at"""
+    if new >= 1 << (8 * ln):
+        raise Refuse("a cue entry has no room for its new value (%d bytes)" % ln)
+    if new == old:
+        return []
+    return [(at + i, b) for i, b in enumerate(new.to_bytes(ln, "big"))]
+
+
+def cue_patches(refs, seg, A, B, index):
+    """(byte patches, report) that point every cue whose cluster lies in [A, B) at the rebuilt block of its
+    track and time. A cue whose block is not in the rebuilt range (a subtitle the replacement lacks) points at
+    the first block of the last rebuilt cluster that starts at or before its time."""
+    by, firsts = {}, []
+    for cp, dp, ep, tr, t in index:
+        by.setdefault((tr, t), (cp, dp, ep))
+        if not firsts or firsts[-1][0] != cp:
+            firsts.append((cp, dp, ep, t))
+    patches, rep = [], {"in_gap": 0, "moved": 0, "unmatched": 0, "with_rel": 0, "block_number": 0}
+    for r in refs:
+        if not A <= seg + r["pos"] < B:
+            continue
+        rep["in_gap"] += 1
+        rep["with_rel"] += r["rel"] is not None
+        rep["block_number"] += r["block_num"]
+        hit = by.get((r["track"], r["t"]))
+        if hit is None:
+            rep["unmatched"] += 1
+            hit = next((f[:3] for f in reversed(firsts) if f[3] <= r["t"]), firsts[0][:3])
+        cp, dp, ep = hit
+        one = _fixed(r["pos_at"], r["pos_len"], r["pos"], cp - seg)
+        if r["rel_at"] is not None:
+            one += _fixed(r["rel_at"], r["rel_len"], r["rel"], ep - dp)
+        rep["moved"] += bool(one)
+        patches += one
+    return patches, rep
+
+
+def write_patches(path, patches):
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        for pos, nb in patches:
+            os.pwrite(fd, bytes([nb]), pos)
+    finally:
+        os.close(fd)
+
+
+def crc_patch(path, crc):
+    """byte patches that refresh a level-1 CRC-32 (payload [a, b), covering [b, end)) after other patches"""
+    import zlib
+    a, b, end = crc
+    with open(path, "rb") as f:
+        f.seek(b)
+        v = zlib.crc32(f.read(end - b))
+    return list(zip(range(a, b), v.to_bytes(4, "little")))
+
+
 def children(buf, lo=0, hi=None):
     """(id, payload_start, payload_end) of the elements in buf[lo:hi]; unknown size runs to hi."""
     hi = len(buf) if hi is None else hi
@@ -215,27 +299,40 @@ def parse_tracks(buf) -> dict:
     return out
 
 
-def parse_cues(buf) -> list:
-    """[(time_ticks, track, cluster_position_relative_to_segment_data)] sorted by time"""
+def cue_refs(buf, base=0) -> list:
+    """every CueTrackPositions as a dict: t, track, pos (cluster position relative to the segment data),
+    rel (CueRelativePosition or None), and where their payloads sit (absolute when buf starts at file
+    offset base) so they can be rewritten in place"""
     out = []
     for eid, ps, pe in children(buf):
         if eid != CUEPOINT:
             continue
-        t, tp = 0, []
+        t, tps = 0, []
         for e, a, b in children(buf, ps, pe):
             if e == CUETIME:
                 t = _u(buf[a:b])
             elif e == CUETRACKPOS:
-                tr = pos = None
+                r = dict(track=0, pos=None, pos_at=None, pos_len=0, rel=None, rel_at=None, rel_len=0, block_num=False)
                 for e2, a2, b2 in children(buf, a, b):
                     if e2 == CUETRACK:
-                        tr = _u(buf[a2:b2])
+                        r["track"] = _u(buf[a2:b2])
                     elif e2 == CUECLUSTERPOS:
-                        pos = _u(buf[a2:b2])
-                if pos is not None:
-                    tp.append((tr or 0, pos))
-        out += [(t, tr, pos) for tr, pos in tp]
-    return sorted(out)
+                        r.update(pos=_u(buf[a2:b2]), pos_at=base + a2, pos_len=b2 - a2)
+                    elif e2 == CUERELPOS:
+                        r.update(rel=_u(buf[a2:b2]), rel_at=base + a2, rel_len=b2 - a2)
+                    elif e2 == CUEBLOCKNUM:
+                        r["block_num"] = True
+                if r["pos"] is not None:
+                    tps.append(r)
+        for r in tps:
+            r["t"] = t
+        out += tps
+    return out
+
+
+def parse_cues(buf) -> list:
+    """[(time_ticks, track, cluster_position_relative_to_segment_data)] sorted by time"""
+    return sorted((r["t"], r["track"], r["pos"]) for r in cue_refs(buf))
 
 
 def parse_cluster(buf):
@@ -293,6 +390,7 @@ class MkvLayout:
         self.seg = p + sz + q
         self.end = self.size if ssz is None else min(self.size, self.seg + ssz)
         self.scale, self.duration, self.tracks, self.cues, self.first_cluster = 1_000_000, 0.0, {}, [], None
+        self.cue_refs, self.cues_crc = [], None
         self._load()
         vt = sorted(t["number"] for t in self.tracks.values() if t["type"] == 1)
         self.vtrack = vt[0] if vt else None
@@ -353,7 +451,13 @@ class MkvLayout:
         if TRACKS in found:
             self.tracks = parse_tracks(self._read(*found[TRACKS]))
         if CUES in found:
-            self.cues = parse_cues(self._read(*found[CUES]))
+            ps, n = found[CUES]
+            buf = self._read(ps, n)
+            self.cue_refs = cue_refs(buf, ps)
+            self.cues = sorted((r["t"], r["track"], r["pos"]) for r in self.cue_refs)
+            first = next(children(buf), None)
+            if first and first[0] == CRC32:
+                self.cues_crc = (ps + first[1], ps + first[2], ps + n)  # crc payload, covered range end
 
     def vcues(self):
         """[(time_ticks, absolute cluster position)] of the first video track, one per cluster"""
@@ -1366,6 +1470,7 @@ def prove(a, rep):
     gap = b"".join(parts)
     if len(gap) != B - A:
         raise ToolError("rebuilt range is %d bytes, expected %d" % (len(gap), B - A))
+    cpatch, cue_rep = cue_patches(orig.cue_refs, orig.seg, A, B, block_index(gap, A))
     enc_total = time.time() - enc_start
 
     # ---- output file
@@ -1388,12 +1493,12 @@ def prove(a, rep):
         if k < 0:
             raise ToolError("the picture at B was not found in its cluster")
         patches = [(nxt[0] + k + o_, nb) for o_, nb in bpatch]
-        fd = os.open(out_mkv, os.O_WRONLY)
-        try:
-            for pos_, nb in patches:
-                os.pwrite(fd, bytes([nb]), pos_)
-        finally:
-            os.close(fd)
+    patches += cpatch
+    write_patches(out_mkv, patches)
+    if cpatch and orig.cues_crc:
+        crc = crc_patch(out_mkv, orig.cues_crc)
+        write_patches(out_mkv, crc)
+        patches += crc
     outside_ok = same_outside(a.orig, out_mkv, A, B, skip=[p_ for p_, _ in patches])
     exact = {}
     placed = {}
@@ -1421,7 +1526,8 @@ def prove(a, rep):
         "rate": rate_info, "intervals": per, "encode_wall_s": round(enc_wall, 2),
         "x_realtime": round(gap_s / enc_wall, 2) if enc_wall else None, "total_s": round(time.time() - t_wall, 1),
         "encode_phase_s": round(enc_total, 1), "orig_nal_type_at_B": t_b, "orig_nal_class_at_B": nal_class(vt["codec"], t_b),
-        "bla_patched_bytes": len(patches), "copy_exact": exact,
+        "bla_patched_bytes": len(bpatch) if strat[vtn]["strategy"] == "encode" else 0, "copy_exact": exact,
+        "cues": dict(cue_rep, patched_bytes=len(cpatch)),
         "params": {"sps_pps_identical": ps_identical, "sps_id": sps_id, "end_extra_bytes": len(end_extra)},
         "gap_stats": {str(k): {"bytes": s[0], "packets": s[1]} for k, s in stats.items()},
         "sub_events_in_gap": {str(t["number"]): stats.get(t["number"], [0, 0])[1] for t in otr if t["type"] == 17},
@@ -1510,9 +1616,31 @@ def run_checks(a, orig, stitched, ivs, cA, cB, gap_s, A, B, outside_ok, secs):
                       "ok": bool(fr) and first is not None and abs(first - t) < 0.1})
     ck["seek"] = seeks
     ck["junction_frames"] = {"A": junction_frames(a.orig, stitched, cA), "B": junction_frames(a.orig, stitched, cB)}
-    layout = [p for p, *_ in MkvLayout(stitched).clusters(A, B)]
+    sm = MkvLayout(stitched)
+    layout = [p for p, *_ in sm.clusters(A, B)]
     ck["cluster_starts_match_cues"] = layout == [iv["pos"] for iv in ivs]
+    ck["cues_in_gap"] = cue_check(sm, A, B)
     return ck
+
+
+def cue_check(m, A, B):
+    """every cue that points into [A, B) lands on a cluster, and its relative position on a block of its track"""
+    idx = block_index(m._read(A, B - A), A)
+    data = {cp: dp for cp, dp, *_ in idx}
+    at = {ep: (tr, t) for _cp, _dp, ep, tr, t in idx}
+    out = {"in_gap": 0, "not_a_cluster": 0, "other_track": 0, "other_time": 0}
+    for r in m.cue_refs:
+        p = m.seg + r["pos"]
+        if not A <= p < B:
+            continue
+        out["in_gap"] += 1
+        if p not in data:
+            out["not_a_cluster"] += 1
+        elif r["rel"] is not None:
+            tr, t = at.get(data[p] + r["rel"], (None, None))
+            out["other_track"] += tr != r["track"]
+            out["other_time"] += tr == r["track"] and t != r["t"]
+    return out
 
 
 def main(argv=None):
