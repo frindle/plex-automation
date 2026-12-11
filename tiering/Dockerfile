@@ -3,6 +3,10 @@
 # offload/supervise.py starts tierfs first, restarts the runner on its own when
 # it exits, and stops tierfs last. Build context: the repo root
 # (docker build -f tiering/Dockerfile .).
+# BASE: update.sh passes a local image built from the "base" stage below, so an
+# update skips the slow apt-get step. Any other build (CI, docker build) builds the stage.
+ARG BASE=base
+
 FROM golang:1.24-alpine AS tierfs
 WORKDIR /src
 COPY tierfs/go.mod tierfs/go.sum ./
@@ -10,12 +14,14 @@ RUN go mod download
 COPY tierfs/ ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/tierfs ./cmd/tierfs
 
-FROM python:3.15-slim
+FROM python:3.15-slim AS base
 # fuse3 brings fusermount3, which tierfs mounts and unmounts with.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends fuse3 ca-certificates ffmpeg \
  && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir blake3 numpy
+
+FROM ${BASE}
 WORKDIR /app
 COPY --from=tierfs /out/tierfs /usr/local/bin/tierfs
 COPY tiering/offload ./offload

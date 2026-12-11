@@ -16,3 +16,4 @@ plex-automation-debugcell/
 
 # Claude Code session files and agent worktrees
 .claude/
+.base-refresh.log

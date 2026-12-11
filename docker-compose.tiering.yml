@@ -25,6 +25,8 @@ services:
     build:
       context: .
       dockerfile: tiering/Dockerfile
+      args:
+        BASE: ${TIERING_BASE:-base}   # update.sh: the local base image (see tiering/Dockerfile)
     container_name: tiering
     restart: unless-stopped
     # tierfs reads the reader class (player or background scan) from
