@@ -492,13 +492,16 @@ def nal_class(codec: str, t) -> str:
 
 
 def bla_patches(data: bytes, nal_len: int):
-    """[(offset in data, new byte)] that turn every CRA slice of this access unit into BLA_W_LP"""
+    """[(offset in data, new byte)] that turn every CRA slice of this access unit into BLA_W_LP and clear its
+    no_output_of_prior_pics_flag, so a decoder still shows the rebuilt pictures queued before it"""
     out, i = [], 0
     while i < len(data):
         ln = _u(data[i:i + nal_len])
         h = i + nal_len
-        if ln >= 2 and h < len(data) and (data[h] >> 1) & 0x3F == 21:
+        if ln >= 3 and h + 2 < len(data) and (data[h] >> 1) & 0x3F == 21:
             out.append((h, (data[h] & 0x81) | (16 << 1)))
+            if data[h + 2] & 0x40:
+                out.append((h + 2, data[h + 2] & ~0x40 & 0xFF))
         i = h + ln
     return out
 
@@ -507,27 +510,29 @@ def junction_at_b(codec, nal_len, after_video):
     """How the original continues at B. after_video: [(ticks, data)] of the video blocks of the cluster at B, in
     decode order. Returns (dropped, kept, patch, why): leading pictures a decoder will skip once the CRA at B is
     marked BLA (their display slots must come from the rebuilt gap), leading pictures it still decodes, the
-    byte patches for the IRAP, and a reason when this end cannot be joined."""
+    byte patches for the IRAP, and a reason when this end cannot be joined.
+    A CRA at B is always marked BLA, leading pictures or not: decoded after rebuilt pictures it takes its picture
+    order count from them and can display before the last of them. A BLA starts a fresh sequence."""
     if not after_video:
         return [], [], [], None
     t0, d0 = after_video[0]
+    cls = nal_class(codec, first_picture_nal(codec, d0, nal_len))
     lead = []
     for t, d in after_video[1:]:
         if t >= t0:
             break
         lead.append((t, first_picture_nal(codec, d, nal_len)))
-    if not lead:
-        return [], [], [], None
     if codec != "V_MPEGH/ISO/HEVC":
-        if nal_class(codec, first_picture_nal(codec, d0, nal_len)) != "IDR":
-            return [], [], [], "H.264 open GOP at the end of the gap"
+        if cls != "IDR":
+            return [], [], [], "the picture at the end of the gap is not an IDR"
         return [], [t for t, _ in lead], [], None
+    if cls not in ("IDR", "CRA", "BLA"):
+        return [], [], [], "the picture at the end of the gap is not a random access point"
     rasl = [t for t, ty in lead if ty in (8, 9)]
     radl = [t for t, ty in lead if ty in (6, 7)]
-    cls = nal_class(codec, first_picture_nal(codec, d0, nal_len))
     if rasl and cls != "CRA":
         return [], [], [], "RASL pictures after a %s at the end of the gap" % cls
-    return rasl, radl, (bla_patches(d0, nal_len) if rasl else []), None
+    return rasl, radl, (bla_patches(d0, nal_len) if cls == "CRA" else []), None
 
 
 def retime(pts, target):
@@ -863,11 +868,17 @@ def x264_params(pv, sps_id):
     return p, sp
 
 
+def nvenc_pix_fmt(pf):
+    """NVENC's name for the same layout: 10-bit 4:2:0 is p010le there"""
+    return {"yuv420p10le": "p010le", "yuv444p10le": "yuv444p16le"}.get(pf, pf)
+
+
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     a = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", src,
          "-map", "0:v:0", "-an", "-sn", "-dn",
          "-vf", "fps=%s,scale=%d:%d:flags=lanczos" % (v["fps"], v["w"], v["h"]),
-         "-c:v", v["enc"], "-pix_fmt", v["pix_fmt"], "-b:v", str(int(bps)), "-maxrate", str(int(maxrate)),
+         "-c:v", v["enc"], "-pix_fmt", nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else v["pix_fmt"],
+         "-b:v", str(int(bps)), "-maxrate", str(int(maxrate)),
          "-bufsize", str(int(bufsize)), "-g", "100000", "-forced-idr", "1"]
     if keys:
         a += ["-force_key_frames", "expr:" + "+".join("eq(n,%d)" % k for k in keys)]

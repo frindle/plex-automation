@@ -303,9 +303,31 @@ def test_junction_at_b_drops_rasl_after_a_cra():
     assert len(patch) == 1
 
 
-def test_junction_at_b_keeps_radl_and_needs_no_patch():
+def test_junction_at_b_keeps_radl_and_still_marks_the_cra():
     after = [(1000, _au(21)), (958, _au(7)), (1042, _au(1))]
-    assert st.junction_at_b(HEVC, 4, after) == ([], [958], [], None)
+    dropped, kept, patch, why = st.junction_at_b(HEVC, 4, after)
+    assert (dropped, kept, why) == ([], [958], None)
+    assert len(patch) == 1
+
+
+def test_junction_at_b_marks_a_cra_without_leading_pictures():
+    # proof 3: a CRA after rebuilt pictures took its picture order from them and displayed too early
+    after = [(1000, _au(21)), (1083, _au(1)), (1042, _au(0))]
+    dropped, kept, patch, why = st.junction_at_b(HEVC, 4, after)
+    assert (dropped, kept, why) == ([], [], None)
+    assert len(patch) == 1
+
+
+def test_junction_at_b_refuses_a_picture_that_is_not_a_random_access_point():
+    after = [(1000, _au(1)), (1042, _au(0))]
+    assert st.junction_at_b(HEVC, 4, after)[3]
+
+
+def test_bla_patches_clear_no_output_of_prior_pics():
+    data = st.length_prefixed([bytes([21 << 1, 1]) + b"\xc0payload"], 4)
+    patches = dict(st.bla_patches(data, 4))
+    assert patches[4] == 16 << 1
+    assert patches[6] == 0x80                   # first_slice_segment_in_pic_flag kept, the next bit cleared
 
 
 def test_junction_at_b_closed_gop_is_untouched():
@@ -317,6 +339,17 @@ def test_junction_at_b_refuses_h264_open_gop():
     nal = lambda t: st.length_prefixed([bytes([0x60 | t]) + b"\x88x"], 4)  # noqa: E731
     after = [(1000, nal(1)), (958, nal(1))]
     assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, after)[3]
+
+
+def test_junction_at_b_refuses_h264_non_idr_even_without_leading_pictures():
+    nal = lambda t: st.length_prefixed([bytes([0x60 | t]) + b"\x88x"], 4)  # noqa: E731
+    assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, [(1000, nal(1)), (1042, nal(1))])[3]
+    assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, [(1000, nal(5)), (1042, nal(1))]) == ([], [], [], None)
+
+
+def test_nvenc_gets_p010_for_10_bit():
+    assert st.nvenc_pix_fmt("yuv420p10le") == "p010le"
+    assert st.nvenc_pix_fmt("yuv420p") == "yuv420p"
 
 
 def test_frame_shift_finds_the_video_offset():
