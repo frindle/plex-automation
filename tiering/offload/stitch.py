@@ -195,12 +195,14 @@ def cue_patches(refs, seg, A, B, index):
     """(byte patches, report) that point every cue whose cluster lies in [A, B) at the rebuilt block of its
     track and time. A cue whose block is not in the rebuilt range (a subtitle the replacement lacks) points at
     the first block of the last rebuilt cluster that starts at or before its time."""
-    by, firsts = {}, []
+    by, firsts, first_of = {}, [], {}
     for cp, dp, ep, tr, t in index:
         by.setdefault((tr, t), (cp, dp, ep))
         if not firsts or firsts[-1][0] != cp:
             firsts.append((cp, dp, ep, t))
-    patches, rep = [], {"in_gap": 0, "moved": 0, "unmatched": 0, "with_rel": 0, "block_number": 0}
+            first_of[cp] = (cp, dp, ep)
+    patches, rep = [], {"in_gap": 0, "moved": 0, "unmatched": 0, "with_rel": 0, "block_number": 0,
+                        "rel_to_first": 0}
     for r in refs:
         if not A <= seg + r["pos"] < B:
             continue
@@ -212,6 +214,12 @@ def cue_patches(refs, seg, A, B, index):
             rep["unmatched"] += 1
             hit = next((f[:3] for f in reversed(firsts) if f[3] <= r["t"]), firsts[0][:3])
         cp, dp, ep = hit
+        if r["rel_at"] is not None and ep - dp >= 1 << (8 * r["rel_len"]):
+            # The block sits too deep in its cluster for this cue's offset field (a copied
+            # cluster can be bigger than the one it replaced): point at the cluster's first
+            # block instead, as for a cue whose block is gone. A player seeks by the cluster.
+            cp, dp, ep = first_of[cp]
+            rep["rel_to_first"] += 1
         one = _fixed(r["pos_at"], r["pos_len"], r["pos"], cp - seg)
         if r["rel_at"] is not None:
             one += _fixed(r["rel_at"], r["rel_len"], r["rel"], ep - dp)

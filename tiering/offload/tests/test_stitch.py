@@ -381,10 +381,10 @@ def test_same_outside_allows_only_the_patched_bytes(tmp_path):
     assert not st.same_outside(str(a), str(b), 50, 60)
 
 
-def _cue(t, track, pos, rel=None):
+def _cue(t, track, pos, rel=None, rel_len=2):
     tp = st.element(st.CUETRACK, st.uint(track)) + st.element(st.CUECLUSTERPOS, st.uint(pos, 4))
     if rel is not None:
-        tp += st.element(st.CUERELPOS, st.uint(rel, 2))
+        tp += st.element(st.CUERELPOS, st.uint(rel, rel_len))
     return st.element(st.CUEPOINT, st.element(st.CUETIME, st.uint(t)) + st.element(st.CUETRACKPOS, tp))
 
 
@@ -425,6 +425,27 @@ def test_cue_patches_point_cues_at_the_rebuilt_blocks():
     assert got[(4000, 1)] == (cl2, rel_of[(1, 4000)])
     assert got[(6000, 1)] == (B, 9)                            # outside the gap: untouched
     assert rep["in_gap"] == 4 and rep["unmatched"] == 1 and rep["with_rel"] == 4
+
+
+def test_cue_offset_too_big_for_its_field_points_at_the_first_block():
+    seg, A = 100, 1000
+    big = b"x" * 300  # pushes the subtitle block past what a 1-byte offset field can hold
+    c1 = st.pack_interval(2000, [st.block_bytes(1, 0, True, big), st.block_bytes(3, 500, True, b"sub", 900)], 400)
+    B = A + len(c1)
+    idx = st.block_index(c1, A)
+    rel_of = {(tr, t): ep - dp for _cp, dp, ep, tr, t in idx}
+    assert rel_of[(3, 2500)] > 255
+    cues = _cue(2500, 3, A - seg, rel=0, rel_len=1)  # the file stored this offset in one byte
+    base = B + 10
+    data = bytearray(base) + bytearray(cues)
+    refs = st.cue_refs(bytes(data[base:]), base)
+    assert refs[0]["rel_len"] == 1
+    patches, rep = st.cue_patches(refs, seg, A, B, idx)
+    for at, b in patches:
+        data[at] = b
+    r = st.cue_refs(bytes(data[base:]), base)[0]
+    assert (r["pos"] + seg, r["rel"]) == (idx[0][0], rel_of[(1, 2000)])
+    assert rep["rel_to_first"] == 1
 
 
 def test_cue_value_that_does_not_fit_is_refused():
