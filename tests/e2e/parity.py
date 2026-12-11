@@ -3767,6 +3767,17 @@ def sc_parity_replace_during_play(kind="movie"):
             raise SystemExit(3)
 
 
+def report_replace(scn, checks, runner_on):
+    """One line per replace check. "row follows" is only INFO while the runner is paused: the runner is what
+    re-points a row after a rename or a move, and arr-move-follow checks that with it running."""
+    for name, (ok, text) in checks.items():
+        if name == "row follows" and not runner_on:
+            H.say("INFO", scn, f"{name}: {text} (not judged: the runner is paused, and it is what follows the file; "
+                  "arr-move-follow checks it with the runner running)")
+        else:
+            H.check(scn, ok, f"{name}: {text}")
+
+
 def _replace_play(scn, plex, row, item, cfg, kind, md, mode, pend, link, dst, fid, path0, target):
     rk = str(row.get("rating_key") or "")
     before = _replace_facts(plex, rk, kind)
@@ -3820,16 +3831,17 @@ def _replace_play(scn, plex, row, item, cfg, kind, md, mode, pend, link, dst, fi
     if not done:
         return
 
+    runner = _runner_on()  # paused (as the parity driver runs it), nothing re-points the row: not waited for
+
     def settled():
         a, r = _replace_facts(plex, rk, kind), H.row_of(row["id"])
         named = any(b == new_base and ok for b, _, ok in a["bases"])
-        follows = mode == "upgrade" or os.path.basename((r or {}).get("lib_path") or "") == new_base
+        follows = mode == "upgrade" or not runner or os.path.basename((r or {}).get("lib_path") or "") == new_base
         return (a, r) if named and follows else None
 
     after, row_after = _poll(settled, max(0, end - time.time()), gap=15) or (_replace_facts(plex, rk, kind),
                                                                              H.row_of(row["id"]))
-    for name, (ok, text) in replace_checks(mode, before, after, new_base, row_after, new_size).items():
-        H.check(scn, ok, f"{name}: {text}")
+    report_replace(scn, replace_checks(mode, before, after, new_base, row_after, new_size), runner)
     nf = item.file()
     lists = bool(nf[1]) and os.path.basename(nf[1]) == new_base
     if mode == "rename":
@@ -3846,6 +3858,144 @@ def _replace_play(scn, plex, row, item, cfg, kind, md, mode, pend, link, dst, fi
           + (", plus the arr's download" if mode == "upgrade" else "") + ")")
 
 
+FOLLOW_S = 300  # how long the row gets to follow a moved link: the runner's next pass (60 s apart) and one arr lookup
+PASS_WAIT_S = 180  # how long a move waits for the end of a runner pass
+
+
+def _runner_on():
+    """True when the runner runs and applies: no pause file, and its /healthz answers with apply on. Only a running
+    runner re-points a row's library path after the arr moved its link (_l_gone, _l_moved); every other parity
+    scenario runs with it paused."""
+    if os.path.exists(os.environ.get("SUPERVISE_PAUSE_FILE") or "/state/runner.paused"):
+        return False
+    h = H.health()
+    return bool(h) and h.get("apply") is True
+
+
+def _after_a_pass(timeout=PASS_WAIT_S):
+    """Wait until a runner pass that began after this call has ended (a pass that ends sets last_ok_pass_ts to its own
+    start, last_pass_ts), so a change made right after has the pause between two passes to settle in before the runner
+    looks: a missing link the runner looks up before the arr lists its new path is not looked up again for an hour.
+    True when such a pass was seen."""
+    n0 = (H.health() or {}).get("passes")
+
+    def ended():
+        h = H.health() or {}
+        return (n0 is not None and (h.get("passes") or 0) > n0 and h.get("last_pass_ts") is not None
+                and h.get("last_pass_ts") == h.get("last_ok_pass_ts"))
+    return bool(_poll(ended, timeout, gap=2))
+
+
+def _row_at(id, base):
+    """The row when it is offloaded with its library path named `base`, else None."""
+    r = H.row_of(id)
+    return r if r and r["state"] == "offloaded" and os.path.basename(r.get("lib_path") or "") == base else None
+
+
+def _move_follow(scn, row, item, link, dst):
+    """The move and the follow. True when the link was moved (the caller undoes it), False when nothing changed."""
+    if not _after_a_pass():
+        H.say("INFO", scn, f"no runner pass was seen to end within {PASS_WAIT_S} s: the move goes ahead")
+    if not _tierfs_ok(scn, "the move (the arr rescans after it)"):
+        return False
+    try:
+        _move_link(link, dst)
+    except OSError as e:
+        H.say("FAIL", scn, f"the library link could not be renamed ({type(e).__name__}): nothing changed")
+        return False
+    t1, base = time.time(), os.path.basename(dst)
+    st = item.command("rescan")
+    listed = item.file()[1]
+    H.check(scn, bool(listed) and os.path.basename(listed) == base,
+            f"the arr lists the link under its new name after its rescan (rescan {st}, {int(time.time() - t1)} s)")
+    got = _poll(lambda: _row_at(row["id"], base), max(0, t1 + FOLLOW_S - time.time()), gap=5)
+    H.check(scn, got is not None, f"the row's library path follows the moved link ({int(time.time() - t1)} s, budget "
+            f"{FOLLOW_S} s)")
+    H.check(scn, "l_moved" in H.event_kinds(row["id"], t1), "the runner logged the follow (l_moved)")
+    return True
+
+
+def sc_arr_move_follow(kind="movie"):
+    """The runner follows a library link the arr has at a new name, as after a rename by hand or by another tool:
+    the test row's link is given a new name in its folder, the arr rescans, and, with the runner RUNNING, the row's
+    library path must follow it within FOLLOW_S with an l_moved event; then the move is undone (the link back at its
+    original name, the arr and Plex shown to follow) and the row must follow back. The other parity scenarios pause
+    the runner, so this is where the follow is checked. Needs E2E_ARR_LIFECYCLE=1, the disposable test row, and the
+    runner running (SKIP when paused). Each move waits for the end of a runner pass, so the arr's rescan lands in the
+    pause between two passes. The undo is replace-during-play's: a kill leaves the pending-undo record for the next
+    run, and an undo that cannot be shown prints RESTORE FAILED with the row id and exits non-zero. Nothing plays."""
+    scn = _name("arr-move-follow", kind)
+    if not _runner_on():
+        H.say("SKIP", scn, "the runner is paused or not running: it is what follows a moved link, so this runs only "
+              "with it running")
+        return
+    s = _arr_row(scn, kind)
+    if not s:
+        return
+    plex, row, item, cfg = s
+    link = _our_link(row)
+    if not link:
+        H.say("SKIP", scn, "the test row's library path is not our tierfs link on exactly one disk: the move could not "
+              "be undone, so it is not started")
+        return
+    if kind == "episode" and os.environ.get("E2E_ALLOW_SERIES_RESCAN") != "1":
+        H.say("SKIP", scn, "the move needs an arr rescan, and Sonarr can only rescan a whole series (every episode's "
+              "link): set E2E_ALLOW_SERIES_RESCAN=1 to allow it")
+        return
+    _fid, path0, _ = item.file()
+    if not path0:
+        H.say("SKIP", scn, "the arr lists no file for the test row")
+        return
+    dst = moved_name(link)
+    if os.path.lexists(dst):
+        H.say("SKIP", scn, "a file already sits at the moved name; nothing is overwritten")
+        return
+    rk = str(row.get("rating_key") or "")
+    why = _touch_blocker(plex, [Title("test row", rk, row)], kind)
+    if why:
+        H.say("SKIP", scn, why)
+        return
+    md = (_meta(plex, rk) if rk else {}) or {}
+    arrsnap, ref = _arr_record(item), _arr_ref(item)
+    if arrsnap is None or ref is None:
+        H.say("SKIP", scn, "the arr's record of the test row's file or its item's identity cannot be read, so the move "
+              "could not be undone after a kill: it is not started")
+        return
+    kl = journal_add({"type": "link", "id": row["id"], "link": link, "dst": dst, "path0": path0, "arr": arrsnap,
+                      "arr_ref": ref, "rk": rk, "sec": md.get("librarySectionID"),
+                      "folder": os.path.dirname((H._part(md) or {}).get("file") or "")})
+    if kl is None:
+        H.say("SKIP", scn, "the pending-undo record cannot be written: nothing was changed")
+        return
+    t0, ev0, moved = time.time(), H.events_size(), False
+    try:
+        moved = _move_follow(scn, row, item, link, dst)
+    finally:
+        cl, ok, why = _Cleanup(), True, ""
+        if moved or os.path.lexists(dst):
+            if not cl.run(_after_a_pass):
+                cl.run(lambda: H.say("INFO", scn, f"no runner pass was seen to end within {PASS_WAIT_S} s: the undo "
+                                     "goes ahead"))
+            ok, why = cl.run(lambda: _undo_replace(plex, item, row, link, dst, path0, md, ctx={"arr": arrsnap}, key=kl),
+                             lambda e: (False, type(e).__name__)) or (False, "interrupted")
+            cl.run(lambda: H.say("INFO" if ok else "FAIL", scn,
+                                 f"move undone: {'the original name is back' if ok else why}"))
+        if ok:  # shown back on the disk, in the arr and in Plex (or never moved): only now does its record go
+            cl.run(lambda: journal_clear(kl))
+        if ok and moved:
+            back = cl.run(lambda: _poll(lambda: _row_at(row["id"], os.path.basename(link)), FOLLOW_S, gap=5))
+            cl.run(lambda: H.check(scn, back is not None, "the row follows the link back to its original name"))
+            if cl.run(lambda: H.row_of(row["id"])):
+                cl.run(lambda: H._end(scn, row["id"], t0, ev0))
+            else:
+                cl.run(lambda: H.say("FAIL", scn, "the test row is gone from the state DB"))
+        if not ok:
+            cl.run(lambda: H.emit(f"RESTORE FAILED row {row['id']}"))
+        cl.done()
+        if not ok:
+            raise SystemExit(3)
+
+
 BASE = {"parity-watched": sc_parity_watched, "parity-audio": sc_parity_audio,
         "parity-subtitle": sc_parity_subtitle, "parity-seek": sc_parity_seek,
         "parity-directplay": sc_parity_directplay, "parity-transcode": sc_parity_transcode,
@@ -3855,7 +4005,8 @@ BASE = {"parity-watched": sc_parity_watched, "parity-audio": sc_parity_audio,
         "parity-download-original": sc_parity_download_original,
         "parity-download-transcoded": sc_parity_download_transcoded,
         "parity-replace-during-play": sc_parity_replace_during_play,
-        "arr-rename": sc_arr_rename, "arr-upgrade": sc_arr_upgrade, "arr-delete": sc_arr_delete}
+        "arr-rename": sc_arr_rename, "arr-upgrade": sc_arr_upgrade, "arr-delete": sc_arr_delete,
+        "arr-move-follow": sc_arr_move_follow}
 SCENARIOS = dict(BASE, **{"arr-orphans": sc_arr_orphans})
 SCENARIOS.update({name + "-episode": functools.partial(fn, kind="episode") for name, fn in BASE.items()})
 
