@@ -2023,7 +2023,7 @@ class Live(unittest.TestCase):
         self.assertIn("still on disk", self.said[-1][2])
 
     # -- arr-move-follow: the runner, running, follows a moved link; the move is always undone
-    def _follow_world(self, follows=True, undo_ok=True, paused=False):
+    def _follow_world(self, follows=True, undo_ok=True, paused=False, state="offloaded"):
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
         link = os.path.join(tmp, "Film.mkv")
@@ -2041,7 +2041,7 @@ class Live(unittest.TestCase):
 
         def row_of(id):  # the runner's follow: the row's path is where the link is, when it follows at all
             at = dst if follows and os.path.islink(dst) else link
-            return {"id": "r", "state": "offloaded", "rating_key": "7", "lib_path": at}
+            return {"id": "r", "state": state, "rating_key": "7", "lib_path": at}
 
         class Item:
             kind, ids = "movie", [1]
@@ -2111,6 +2111,20 @@ class Live(unittest.TestCase):
             self.assertIn(want, passed)
         self.assertEqual((os.path.islink(link), os.path.lexists(dst)), (True, False))
         self.assertEqual((calls["undo"], calls["emit"], calls["end"], p.journal_read()), (1, [], 1, []))
+
+    def test_move_follow_passes_when_a_read_at_the_new_name_promotes_the_row(self):
+        link, dst, calls = self._follow_world(state="promoting")
+        p.sc_arr_move_follow()
+        self.assertNotIn("FAIL", self.kinds())
+        self.assertTrue(any(k == "INFO" and "is promoting after the move" in t for k, _, t in self.said))
+        self.assertEqual((os.path.islink(link), os.path.lexists(dst), calls["undo"]), (True, False, 1))
+
+    def test_move_follow_fails_when_the_row_failed_even_at_the_new_name(self):
+        link, dst, calls = self._follow_world(state="failed")
+        p.sc_arr_move_follow()
+        fails = [t for k, _, t in self.said if k == "FAIL"]
+        self.assertTrue(fails and "follows the moved link" in fails[0])
+        self.assertEqual((os.path.islink(link), os.path.lexists(dst), calls["undo"]), (True, False, 1))
 
     def test_move_follow_fails_when_the_row_stays_and_still_undoes_the_move(self):
         link, dst, calls = self._follow_world(follows=False)

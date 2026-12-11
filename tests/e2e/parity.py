@@ -3886,10 +3886,15 @@ def _after_a_pass(timeout=PASS_WAIT_S):
     return bool(_poll(ended, timeout, gap=2))
 
 
+FOLLOW_STATES = ("offloaded", "promoting", "whole")
+
+
 def _row_at(id, base):
-    """The row when it is offloaded with its library path named `base`, else None."""
+    """The row when its library path is named `base`, else None. Offloaded, promoting or whole all count: a read of
+    the file at its new name (the arr analyses a file it has not seen before) promotes it, and the path must follow
+    either way. A failed or missing row does not."""
     r = H.row_of(id)
-    return r if r and r["state"] == "offloaded" and os.path.basename(r.get("lib_path") or "") == base else None
+    return r if r and r["state"] in FOLLOW_STATES and os.path.basename(r.get("lib_path") or "") == base else None
 
 
 def _move_follow(scn, row, item, link, dst):
@@ -3911,6 +3916,9 @@ def _move_follow(scn, row, item, link, dst):
     got = _poll(lambda: _row_at(row["id"], base), max(0, t1 + FOLLOW_S - time.time()), gap=5)
     H.check(scn, got is not None, f"the row's library path follows the moved link ({int(time.time() - t1)} s, budget "
             f"{FOLLOW_S} s)")
+    if got is not None and got["state"] != "offloaded":
+        H.say("INFO", scn, f"the row is {got['state']} after the move: a read at the new name (such as the arr's "
+              "media analysis) promotes it")
     H.check(scn, "l_moved" in H.event_kinds(row["id"], t1), "the runner logged the follow (l_moved)")
     return True
 
