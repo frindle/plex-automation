@@ -11,7 +11,7 @@ os.environ['ACTIVITY_LOG'] = os.path.join(tempfile.mkdtemp(), 'activity.jsonl')
 aw = __import__('arr-webhook')
 
 DL = 'C' * 40
-NOT_UP = 'Not a quality revision upgrade for existing movie file(s)'
+NOT_UP = 'Not an upgrade for existing movie file(s)'
 
 
 class Resp:
@@ -139,3 +139,10 @@ def test_a_matched_record_does_not_ask_the_parser(world, svc):
 def test_no_download_id(world, svc):
     fn = aw._try_radarr_manual_import if svc == 'radarr' else aw._try_sonarr_manual_import
     assert fn({'title': 'x'}) == (False, 'no downloadId') and world['gets'] == []
+
+
+def test_a_preview_that_is_not_a_list_of_files_is_no_target(world):
+    world['parse'] = {}
+    world['cands'] = {'unexpected': 'shape'}
+    ok, detail = run('sonarr')
+    assert not ok and 'no single' in detail and world['posts'] == []

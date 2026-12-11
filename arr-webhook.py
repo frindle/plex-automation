@@ -4619,7 +4619,7 @@ def _unknown_item_target(base_url, api_key, record, key, candidates):
     "Series title mismatch"), or (None, why) when it cannot be told safely. The arr's own parser on the download's
     title names one, and no file in the manual-import preview may name another. Without a parser hit, every file that
     names one must name the same one."""
-    named = {(c.get(key) or {}).get('id') for c in candidates} - {None}
+    named = {((c.get(key) or {}) if isinstance(c, dict) else {}).get('id') for c in candidates or []} - {None}
     parsed = None
     title = str(record.get('title') or '')
     if title:
@@ -4627,7 +4627,8 @@ def _unknown_item_target(base_url, api_key, record, key, candidates):
             r = requests.get(f'{base_url}/api/v3/parse', headers={'X-Api-Key': api_key}, params={'title': title},
                              timeout=20)
             r.raise_for_status()
-            parsed = ((r.json() or {}).get(key) or {}).get('id')
+            body = r.json()
+            parsed = ((body.get(key) or {}) if isinstance(body, dict) else {}).get('id')
         except Exception as e:  # noqa: BLE001
             log.info(f'[importBlocked] parse lookup failed ({type(e).__name__})')
     if parsed:
