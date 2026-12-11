@@ -1,0 +1,242 @@
+"""stitch.py proof tool: EBML primitives, Void padding, a synthetic segment, cluster writing, NAL
+helpers and the envelope alignment. Pure Python, no ffmpeg."""
+import os
+import random
+import struct
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import pytest  # noqa: E402
+from tiering.offload import stitch as st  # noqa: E402
+
+
+@pytest.mark.parametrize("v", [0, 1, 126, 127, 128, 16382, 16383, 2 ** 21, 2 ** 28 - 2, 2 ** 35])
+def test_size_round_trip(v):
+    b = st.enc_size(v)
+    assert st.read_size(b, 0) == (v, len(b))
+
+
+def test_vint_edges():
+    assert st.enc_size(126) == b"\xfe"
+    assert len(st.enc_size(127)) == 2           # all ones is "unknown", so 127 needs two bytes
+    assert st.enc_size(5, 4) == b"\x10\x00\x00\x05"
+    assert st.read_size(b"\xff", 0) == (None, 1)
+    assert st.read_size(b"\x01\xff\xff\xff\xff\xff\xff\xff", 0)[0] is None
+    with pytest.raises(ValueError):
+        st.vint_len(0)
+
+
+def test_ids():
+    assert st.read_id(st.enc_id(st.CLUSTER), 0) == (st.CLUSTER, 4)
+    assert st.read_id(st.enc_id(st.TSCALE), 0) == (st.TSCALE, 3)
+    assert st.enc_id(st.VOID) == b"\xec"
+
+
+@pytest.mark.parametrize("n", list(range(2, 21)) + [127, 128, 129, 130, 1000, 16383, 16384, 16385, 300000])
+def test_void_is_exact(n):
+    v = st.void(n)
+    assert len(v) == n
+    eid, p = st.read_id(v, 0)
+    size, p = st.read_size(v, p)
+    assert eid == st.VOID and p + size == n
+
+
+def test_void_one_byte_is_impossible():
+    with pytest.raises(ValueError):
+        st.void(1)
+
+
+@pytest.mark.parametrize("avail_extra", list(range(0, 24)) + [1000, 70000])
+def test_pack_fills_exactly(avail_extra):
+    blocks = [st.block_bytes(1, 0, True, b"x" * 50), st.block_bytes(2, 3, False, b"y" * 9)]
+    need = len(st.cluster_bytes(10, blocks))
+    out = st.pack_interval(10, blocks, need + avail_extra)
+    assert len(out) == need + avail_extra
+    assert st.pack_interval(10, blocks, need - 1) is None
+
+
+def test_cluster_round_trip():
+    blocks = [st.block_bytes(1, 0, True, b"key"), st.block_bytes(1, 40, False, b"delta"),
+              st.block_bytes(3, 5, False, b"hello", dur=2000)]
+    buf = st.cluster_bytes(123456, blocks)
+    eid, p = st.read_id(buf, 0)
+    size, p = st.read_size(buf, p)
+    assert eid == st.CLUSTER and p + size == len(buf)
+    ts, got = st.parse_cluster(buf[p:])
+    assert ts == 123456
+    assert got == [(1, 123456, True, b"key", None), (1, 123496, False, b"delta", None),
+                   (3, 123461, True, b"hello", 2000)]
+
+
+def _track(num, ty, codec, **kw):
+    p = st.element(st.TRACKNUMBER, st.uint(num)) + st.element(st.TRACKTYPE, st.uint(ty))
+    p += st.element(st.CODECID, codec.encode())
+    if "lang" in kw:
+        p += st.element(st.LANGUAGE, kw["lang"].encode())
+    if "dd" in kw:
+        p += st.element(st.DEFDUR, st.uint(kw["dd"]))
+    if "w" in kw:
+        p += st.element(st.VIDEO, st.element(st.PIXW, st.uint(kw["w"])) + st.element(st.PIXH, st.uint(kw["h"])))
+    if "ch" in kw:
+        p += st.element(st.AUDIO, st.element(st.SAMPFREQ, struct.pack(">d", 48000.0))
+                        + st.element(st.CHANNELS, st.uint(kw["ch"])))
+    if "cp" in kw:
+        p += st.element(st.CODECPRIVATE, kw["cp"])
+    return st.element(st.TRACKENTRY, p)
+
+
+def make_mkv(path, n_clusters=4):
+    ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
+    info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", 8000.0)))
+    tracks = st.element(st.TRACKS, _track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, dd=41708333)
+                        + _track(2, 2, "A_EAC3", lang="fre", ch=6) + _track(3, 17, "S_TEXT/UTF8", lang="eng"))
+    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
+                for i in range(n_clusters)]
+    # SeekHead and Cues have fixed sizes, so positions can be computed with placeholders
+    def seek(eid, pos):
+        return st.element(st.SEEK, st.element(st.SEEKID, st.enc_id(eid)) + st.element(st.SEEKPOS, st.uint(pos, 4)))
+
+    def seekhead(pi, pt, pc):
+        return st.element(st.SEEKHEAD, seek(st.INFO, pi) + seek(st.TRACKS, pt) + seek(st.CUES, pc))
+    sh_len = len(seekhead(0, 0, 0))
+    pos_info = sh_len
+    pos_tracks = pos_info + len(info)
+    pos_cl = pos_tracks + len(tracks)
+    rel, cur = [], pos_cl
+    for c in clusters:
+        rel.append(cur)
+        cur += len(c)
+    pos_cues = cur
+    cues = st.element(st.CUES, b"".join(
+        st.element(st.CUEPOINT, st.element(st.CUETIME, st.uint(i * 2000)) + st.element(
+            st.CUETRACKPOS, st.element(st.CUETRACK, st.uint(1)) + st.element(st.CUECLUSTERPOS, st.uint(r))))
+        for i, r in enumerate(rel)))
+    seg = seekhead(pos_info, pos_tracks, pos_cues) + info + tracks + b"".join(clusters) + cues
+    data = ebml + st.enc_id(st.SEGMENT) + st.enc_size(len(seg), 8) + seg
+    with open(path, "wb") as f:
+        f.write(data)
+    return len(ebml) + 4 + 8, rel
+
+
+def test_synthetic_segment_parses(tmp_path):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    m = st.MkvLayout(p)
+    assert m.seg == seg0 and m.scale == 1000000 and m.duration == 8000.0
+    assert m.tracks[1]["codec"] == "V_MPEGH/ISO/HEVC" and (m.tracks[1]["w"], m.tracks[1]["h"]) == (1920, 800)
+    assert m.tracks[1]["dd"] == 41708333
+    assert (m.tracks[2]["lang"], m.tracks[2]["ch"], m.tracks[2]["rate"]) == ("fra", 6, 48000.0)
+    assert m.first_cluster == seg0 + rel[0]
+    assert m.vcues() == [(i * 2000, seg0 + r) for i, r in enumerate(rel)]
+    got = list(m.clusters(seg0 + rel[1], seg0 + rel[3]))
+    assert [g[0] for g in got] == [seg0 + rel[1], seg0 + rel[2]]
+    assert got[0][3][0] == (1, 2000, True, b"k1", None)
+    # the same range read non-strictly up to the Cues stops cleanly
+    assert len(list(m.clusters(m.first_cluster, m.end, strict=False))) == 4
+
+
+def test_cluster_range_rejects_other_elements(tmp_path):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    m = st.MkvLayout(p)
+    with pytest.raises(st.Unsupported):
+        list(m.clusters(seg0 + rel[0], m.end))
+
+
+def test_mp4_is_not_this_phase(tmp_path):
+    p = tmp_path / "a.mp4"
+    p.write_bytes(b"\0\0\0\x18ftypisom" + b"\0" * 64)
+    with pytest.raises(st.Unsupported, match="mp4: not in this phase"):
+        st.open_layout(str(p))
+
+
+def test_gap_clusters_repacked_into_same_range(tmp_path):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    A, B = seg0 + rel[1], seg0 + rel[3]
+    avail_each = [rel[2] - rel[1], rel[3] - rel[2]]
+    new = b"".join(st.pack_interval(t, [st.block_bytes(1, 0, True, b"z" * 5)], n) for t, n in zip((2000, 4000), avail_each))
+    assert len(new) == B - A
+    data = bytearray(open(p, "rb").read())
+    data[A:B] = new
+    open(p, "wb").write(bytes(data))
+    m = st.MkvLayout(p)
+    assert [c[0] for c in m.clusters(A, B)] == [A, seg0 + rel[2]]
+    assert m.vcues()[1][1] == A
+
+
+def test_nal_length_conversion():
+    nals = [b"\x40\x01abc", b"\x42\x01" + b"z" * 300]
+    four = st.length_prefixed(nals, 4)
+    two = st.convert_nal_length(four, 4, 2)
+    assert two == st.length_prefixed(nals, 2)
+    assert st.convert_nal_length(two, 2, 4) == four
+    assert list(st.split_nals(four, 4)) == nals
+    with pytest.raises(ValueError):
+        st.convert_nal_length(four, 4, 1)
+    assert st.convert_nal_length(four, 4, 4) is four
+
+
+def test_cra_to_bla():
+    cra = bytes([21 << 1, 0x01]) + b"payload"
+    bla = st.cra_to_bla(cra)
+    assert bla[0] >> 1 == 16 and bla[1:] == cra[1:]
+    # forbidden bit and the layer id's high bit are kept
+    assert st.cra_to_bla(bytes([0x80 | (21 << 1) | 1, 0x09]))[0] == 0x80 | (16 << 1) | 1
+    idr = bytes([19 << 1, 1, 9])
+    assert st.cra_to_bla(idr) == idr
+    assert st.nal_class("V_MPEGH/ISO/HEVC", 21) == "CRA" and st.nal_class("V_MPEGH/ISO/HEVC", 19) == "IDR"
+    assert st.first_picture_nal("V_MPEGH/ISO/HEVC", st.length_prefixed([bytes([39 << 1, 1, 0]), cra], 4), 4) == 21
+
+
+def test_hvcc_and_avcc_parse():
+    vps, sps, pps = bytes([32 << 1, 1, 1]), bytes([33 << 1, 1, 2]), bytes([34 << 1, 1, 3])
+    hv = bytearray(22) + bytes([3])
+    hv[21] = 0xFC | 3
+    for t, n in ((32, vps), (33, sps), (34, pps)):
+        hv += bytes([0x80 | t]) + struct.pack(">H", 1) + struct.pack(">H", len(n)) + n
+    r = st.parse_cp("V_MPEGH/ISO/HEVC", bytes(hv))
+    assert r == {"nal_len": 4, "nals": [vps, sps, pps]}
+    s, p = bytes([0x67, 100, 0, 40]), bytes([0x68, 0xEE])
+    av = bytes([1, 100, 0, 40, 0xFC | 1, 0xE0 | 1]) + struct.pack(">H", len(s)) + s + b"\x01" + struct.pack(">H", len(p)) + p
+    assert st.parse_cp("V_MPEG4/ISO/AVC", av) == {"nal_len": 2, "nals": [s, p]}
+
+
+def test_h264_pps_flags():
+    # pps id 0, sps id 0, cabac 1, ..., weighted_pred 1, transform_8x8_mode 1
+    bits = "1110" "1111" "00" "111" "000" "1" "1"  # ... transform_8x8_mode, stop bit
+    bits += "0" * (-len(bits) % 8)
+    raw = bytes([0x68]) + int(bits, 2).to_bytes(len(bits) // 8, "big")
+    info = st.h264_pps_info(raw)
+    assert info.get("cabac") == 1 and info.get("weighted") == 1 and info.get("t8x8") == 1
+
+
+def test_alignment_finds_known_lag():
+    rng = random.Random(7)
+    sig = [abs(rng.gauss(0, 1)) * (1 + (i // 40) % 3) for i in range(3000)]
+    n, maxlag, start = 1200, 300, 800
+    a = sig[start:start + n]
+    for lag in (-250, -17, 0, 42, 299):
+        b = sig[start - lag - maxlag:start - lag - maxlag + n + 2 * maxlag]
+        got, score = st.best_lag(a, b, maxlag)
+        assert got == lag and score > 0.99
+    noise = [rng.random() for _ in range(n + 2 * maxlag)]
+    assert st.best_lag(a, noise, maxlag)[1] < 0.3
+
+
+def test_match_offsets_and_pool():
+    o = [(1.0, True, b"a", None), (2.0, False, b"b", None), (3.0, False, b"c", None)]
+    r = [(5.01, True, b"a", None), (6.01, False, b"b", None), (9.0, False, b"x", None)]
+    assert st.match_offsets(o, r, 4.0) == [pytest.approx(4.01), pytest.approx(4.01)]
+    assert st.pool([1, 3, 5, 7], 2) == [2.0, 6.0]
+
+
+def test_pick_stream_language_and_fallback():
+    streams = [{"codec_type": "video"}, {"codec_type": "audio", "codec_name": "ac3", "tags": {"language": "eng"}},
+               {"codec_type": "audio", "codec_name": "eac3", "tags": {"language": "fre"}}]
+    assert st.pick_stream(streams, "audio", "fra", set(), "eac3") == (1, "")
+    idx, note = st.pick_stream(streams, "audio", "deu", set())
+    assert idx == 0 and "first" in note
+    assert st.pick_stream(streams, "subtitle", "eng", set())[0] is None
