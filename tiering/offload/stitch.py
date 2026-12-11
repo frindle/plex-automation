@@ -3,12 +3,15 @@
 Idea: when the remote copy of an offloaded file dies, the player could keep reading the SAME file if
 the missing range [A,B) were filled with bytes rebuilt from a different upload of the same movie,
 packed into exactly that range so the original's seek index (Cues) and everything after still line up.
-This tool shows offline that this is possible. It reads the whole original (the real system would
-not have the gap) and writes `stitched.mkv` (original bytes, [A,B) replaced) plus `report.json`.
+This tool shows offline that this is possible. It writes `stitched.mkv` (original bytes, [A,B) replaced)
+plus `report.json`. With `--lost` it never reads [A,B): rates come from the intact minute before A, frame
+times from the constant frame grid around the gap, and the other tracks' ranges from the packets stored
+next to it. `--synth-lost` proves that: it builds from a copy with [A,B) zeroed and checks against the
+real original.
 
 Run (inside the container, cwd /app):
   python3 -m offload.stitch --orig O.mkv --repl R.mkv --t0 600 --len 60 --out DIR
-  python3 -m offload.stitch --orig O.mkv --t0 600 --len 60 --out DIR --synth-shift 12 [--synth-copy]
+  python3 -m offload.stitch --orig O.mkv --t0 600 --len 60 --out DIR --synth-shift 12 [--synth-copy] [--synth-lost]
 
 Per track the rebuild strategy is `copy` first (the replacement carries the same elementary stream:
 its packets are moved over untouched, which keeps Dolby Vision, Atmos, TrueHD, DTS-HD, PGS exactly)
@@ -1068,6 +1071,118 @@ def aux_layout(iv_blocks, after, vtrack, ivt, end_t):
     return out
 
 
+def grid_fit(times, dd, sc):
+    """(phase_ns, dd) when every tick time is round((phase + k * dd) / sc) for some integer k, else None: the
+    frames do not follow one constant rate. A muxer that floors instead fits too, with the phase half a tick
+    lower."""
+    ts = sorted(set(times))
+    if len(ts) < 2 or not dd:
+        return None
+    lo, hi = -math.inf, math.inf
+    for t in ts:
+        b = t * sc - round((t - ts[0]) * sc / dd) * dd
+        lo, hi = max(lo, b - sc / 2), min(hi, b + sc / 2)
+    return ((lo + hi) / 2, dd) if lo <= hi else None
+
+
+def grid_ticks(fit, sc, lo, hi):
+    """the grid's tick times in [lo, hi)"""
+    ph, dd = fit
+    k0, k1 = math.floor((lo * sc - sc - ph) / dd), math.ceil((hi * sc + sc - ph) / dd)
+    return [t for t in (math.floor((ph + k * dd) / sc + 0.5) for k in range(k0, k1 + 1)) if lo <= t < hi]
+
+
+def lost_layout(before, after, vtrack, ivt, end_t, dur, audio):
+    """aux_layout for a gap that cannot be read. The gap holds each track's packets after the last one stored
+    before A and before the first one stored at B. Interval i takes them from its cue time moved by the
+    track's shift at B (mkvmerge stores audio a little ahead of a keyframe), when that shift is small.
+    before / after: (track, ticks) in storage order; dur: ticks per packet of the audio tracks."""
+    last, first = {}, {}
+    for tr, t in before:
+        if tr != vtrack:
+            last[tr] = max(last.get(tr, t), t)
+    for tr, t in after:
+        if tr != vtrack:
+            first[tr] = min(first.get(tr, t), t)
+    out = {}
+    for tr in set(last) | set(first):
+        if tr not in last:
+            lo = ivt[0]
+        elif tr in audio:
+            lo = last[tr] + dur.get(tr, 1)  # audio stored after A may start a little before the cue
+        else:
+            lo = max(ivt[0], last[tr] + 1)
+        hi = first.get(tr, end_t)
+        sh = hi - end_t if tr in audio and abs(hi - end_t) <= 10 * max(dur.get(tr, 1), 1) else 0
+        starts = [lo]
+        for it in ivt[1:]:
+            starts.append(max(starts[-1], it + sh))
+        out[tr] = (lo, max(hi, lo + 1), starts)
+    return out
+
+
+def lost_copy(src, dst, A, B):
+    """a copy of src with [A, B) zeroed: the proof's stand-in for an original whose middle is gone"""
+    with open(src, "rb") as f, open(dst, "wb") as g:
+        while True:
+            b = f.read(8 << 20)
+            if not b:
+                break
+            g.write(b)
+    fd = os.open(dst, os.O_WRONLY)
+    try:
+        for p in range(A, B, 8 << 20):
+            os.pwrite(fd, bytes(min(8 << 20, B - p)), p)
+    finally:
+        os.close(fd)
+
+
+def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap_s, rep):
+    """(stats, video frame times, aux layout) for a gap whose bytes cannot be read: rates from the intact
+    minute before it, frame times from a constant-rate grid fitted on both sides, packet ranges from the
+    packets stored next to it"""
+    sc, vtn = orig.scale, vt["number"]
+    w = [(t, p) for t, p in vcues if p < A and t >= ca[0] - round(60 * NS / sc)]
+    if not w:
+        raise Refuse("no intact video cue in the minute before the gap")
+    t_w0, w0 = w[0]
+    before, wst = [], {}
+    for _p, _e, _ts, bl in orig.clusters(w0, A):
+        for tr, t, _k, d, _du in bl:
+            before.append((tr, t))
+            x = wst.setdefault(tr, [0, 0])
+            x[0] += len(d)
+            x[1] += 1
+    win_s = (ca[0] - t_w0) * sc / NS
+    if win_s < 5:
+        raise Refuse("less than 5 s of intact file before the gap")
+    stats = {tr: [x[0] * gap_s / win_s, x[1] * gap_s / win_s] for tr, x in wst.items()}
+    vbefore = [t for tr, t in before if tr == vtn]
+    rf = Fraction(ovs.get("r_frame_rate") or "0/1")
+    fit = None
+    for dd in ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []):
+        fit = grid_fit(vbefore + [t for t, _d in after_v], dd, sc)
+        if fit:
+            break
+    if not fit:
+        raise Refuse("the frames around the gap do not follow one constant rate")
+    on = set(grid_ticks(fit, sc, ivt[0], end_t + 1))
+    if any(t not in on for t in ivt + [end_t]):
+        raise Refuse("a cue inside the gap is off the frame grid")
+    skip = set(vbefore) | {t for t, _d in after_v if t < end_t}
+    ovid = [t for t in grid_ticks(fit, sc, t_w0, end_t) if t not in skip]
+    audio = {t["number"] for t in otr if t["type"] == 2}
+    dur = {}
+    for n in audio:
+        dd = orig.tracks[n]["dd"]
+        ts = sorted(t for tr, t in before if tr == n)
+        diffs = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+        dur[n] = max(1, round(dd / sc)) if dd else (statistics.median(diffs) if diffs else 1)
+    lay = lost_layout(before, after, vtn, ivt, end_t, dur, audio)
+    rep["lost"] = {"window_s": round(win_s, 1), "frame_ns": round(fit[1], 3), "frames": len(ovid)}
+    return stats, ovid, lay
+
+
 def place(tr, t, lay, ivt, end_t, tol):
     """interval index for a non-video packet at tick t, or None when the original keeps it outside the gap"""
     lo, hi, starts = lay.get(tr) or (ivt[0], end_t, ivt)
@@ -1127,29 +1242,56 @@ def prove(a, rep):
     ivs = [dict(pos=p, t=t, end_pos=pos[i + 1][1], end_t=pos[i + 1][0]) for i, (t, p) in enumerate(pos[:-1])]
     if not ivs:
         raise Refuse("gap holds no cue interval")
-    stats, n_orig_clusters = gap_stats(orig, A, B)
-    rep.update({"result": "running", "A": A, "B": B, "gap_seconds": round(gap_s, 3), "cue_count": len(ivs),
-           "tracks": [{k: (v if k != "private" else len(v)) for k, v in t.items()} for t in otr],
-           "original_clusters_in_gap": n_orig_clusters, "mp4": "not in this phase"})
+    lost = bool(a.lost or a.synth_lost)
+    src = a.orig
+    if a.synth_lost:
+        src = os.path.join(work, "lost.mkv")
+        lost_copy(a.orig, src, A, B)
+        orig = open_layout(src)
+    truth = None if a.lost else open_layout(a.orig)  # when lost, the real gap is only used for the report
+    vtn = vt["number"]
     ivt = [iv["t"] for iv in ivs]
     end_t = ivs[-1]["end_t"]
     nxt = next(orig.clusters(B, orig.end, strict=False), None)
+    after = [(tr, t) for tr, t, *_ in nxt[3]] if nxt else []
+    after_v = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == vtn] if nxt else []
     ogap = {}
-    for _p, _e, _ts, bl in orig.clusters(A, B):
-        for tr, t, _k, d, _du in bl:
-            ogap.setdefault(tr, []).append((t, hashlib.sha1(d).digest()))
-    ovid = [t for t, _h in ogap.get(vt["number"], [])]
-    after_v = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == vt["number"]] if nxt else []
-    lay = aux_layout([[(tr, t) for _p, _e, _ts, bl in orig.clusters(iv["pos"], iv["end_pos"]) for tr, t, *_ in bl]
-                      for iv in ivs], [(tr, t) for tr, t, *_ in nxt[3]] if nxt else [], vt["number"], ivt, end_t)
-    tol = max(1, tk(0.002))
-    rep["aux_lead_ms"] = {tr: round((ivt[0] - lo) * sc / 1e6) for tr, (lo, _h, _s) in lay.items()}
-    ostreams = ffprobe_json(a.orig, "-show_streams").get("streams", [])
+    if truth:
+        for _p, _e, _ts, bl in truth.clusters(A, B):
+            for tr, t, _k, d, _du in bl:
+                ogap.setdefault(tr, []).append((t, hashlib.sha1(d).digest()))
+
+    def layout_of(m):
+        return aux_layout([[(tr, t) for _p, _e, _ts, bl in m.clusters(iv["pos"], iv["end_pos"]) for tr, t, *_ in bl]
+                           for iv in ivs], after, vtn, ivt, end_t)
+    rep.update({"result": "running", "A": A, "B": B, "gap_seconds": round(gap_s, 3), "cue_count": len(ivs),
+                "tracks": [{k: (v if k != "private" else len(v)) for k, v in t.items()} for t in otr],
+                "original_clusters_in_gap": sum(1 for _ in truth.clusters(A, B)) if truth else None,
+                "mp4": "not in this phase"})
+    ostreams = ffprobe_json(src, "-show_streams").get("streams", [])
     okind = {1: "video", 2: "audio", 17: "subtitle"}
     oprof = {}
     for ty in (1, 2, 17):
         for s, t in zip([x for x in ostreams if x.get("codec_type") == okind[ty]], [x for x in otr if x["type"] == ty]):
             oprof[t["number"]] = s
+    ovs = oprof.get(vtn, {})
+    if lost:
+        stats, ovid, lay = lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap_s, rep)
+        if truth:
+            tv = {t for t, _h in ogap.get(vtn, [])}
+            tl = layout_of(truth)
+            tst, _n = gap_stats(truth, A, B)
+            rep["lost"]["vs_truth"] = {
+                "frames_missing": len(tv - set(ovid)), "frames_extra": len(set(ovid) - tv),
+                "layout_ms": {tr: [round((lay[tr][0] - tl[tr][0]) * sc / 1e6), round((lay[tr][1] - tl[tr][1]) * sc / 1e6)]
+                              for tr in tl if tr in lay},
+                "bytes": {tr: [int(stats.get(tr, [0])[0]), x[0]] for tr, x in tst.items()}}
+    else:
+        stats, _n = gap_stats(orig, A, B)
+        ovid = [t for t, _h in ogap.get(vtn, [])]
+        lay = layout_of(orig)
+    tol = max(1, tk(0.002))
+    rep["aux_lead_ms"] = {tr: round((ivt[0] - lo) * sc / 1e6) for tr, (lo, _h, _s) in lay.items()}
 
     # ---- replacement
     repl = a.repl
@@ -1179,18 +1321,18 @@ def prove(a, rep):
     wlen = min(90.0, cA - 2 - ws)
     if wlen < 10:
         raise Refuse("less than 10 s of original audio before the gap")
-    off, conf = align(a.orig, repl, ws, wlen)
+    off, conf = align(src, repl, ws, wlen)
     rep["align"] = {"offset_s": round(off, 4), "confidence": round(conf, 4)}
     if conf < MIN_CONF:
         raise Refuse("alignment confidence %.2f below %.2f" % (conf, MIN_CONF))
     tail = min(20.0, secs(orig.duration) - cB - 1.0) if orig.duration else 0.0
     if tail >= 5:
-        off_b, conf_b = align(a.orig, repl, cB + 0.5, tail, search=2.0, off0=off)
+        off_b, conf_b = align(src, repl, cB + 0.5, tail, search=2.0, off0=off)
         rep["align_after_gap"] = {"offset_s": round(off_b, 4), "confidence": round(conf_b, 4)}
         if conf_b < MIN_CONF or abs(off_b - off) > MAX_DRIFT_S:
             raise Refuse("replacement does not line up after the gap (%.0f ms, confidence %.2f): other cut or speed" % (
                 (off_b - off) * 1000, conf_b))
-    voff, vmargin = video_align(a.orig, repl, cA - 0.5, off)
+    voff, vmargin = video_align(src, repl, cA - 0.5, off)
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
     if voff is None or abs(voff - off) > 0.25:
@@ -1265,8 +1407,7 @@ def prove(a, rep):
             s["strategy"] = "encode"
 
     # ---- video spec and encode-side facts
-    ovs = oprof.get(vt["number"], {})
-    hdr = hdr_meta(a.orig)
+    hdr = hdr_meta(src)
     pv = parse_cp(vt["codec"], vt["private"])
     nal_len = pv["nal_len"]
     dropped, kept_lead, bpatch, why_b = junction_at_b(vt["codec"], nal_len, after_v)
@@ -1380,7 +1521,9 @@ def prove(a, rep):
     else:
         strat[vt["number"]]["strategy"] = "encode"
         strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, hdr)
-        if enc == "libx265":
+        if enc != "libx264":
+            # our parameter sets reuse the original's ids (only x264 can take others), so the original's go
+            # back in band at the end of the gap or the pictures after B decode with ours
             end_extra = length_prefixed(pv["nals"], nal_len)
         tight, base = [], []
         ps_est = 250
@@ -1394,7 +1537,6 @@ def prove(a, rep):
                 sps_id = (sps0 + 1) % 32
                 v["x264"], _ = x264_params(pv, sps_id)
             ps_est = sum(len(x) + nal_len for x in ours["nals"])
-        orig_vbps = stats.get(vt["number"], [0, 0])[0] * 8 / gap_s
         for i, iv in enumerate(ivs):
             dur_i = secs(iv["end_t"] - iv["t"])
             nfr = (kidx[i + 1] if i + 1 < len(kidx) else N) - kidx[i]
@@ -1404,6 +1546,8 @@ def prove(a, rep):
             if vb < 2000 or dur_i <= 0:
                 raise Refuse("interval %d has no room for video (%d bytes)" % (i, vb))
             tight.append(vb * 8 / dur_i)
+        # with --lost the gap's video bytes are known only as the room the cues leave around the other tracks
+        orig_vbps = ((B - A - sum(base)) if lost else stats.get(vt["number"], [0, 0])[0]) * 8 / gap_s
         maxr = 0.95 * min(tight)
         bps = min(0.9 * orig_vbps, 0.85 * maxr)
         rate_info = {"avg_bps": int(bps), "maxrate": int(maxr), "bufsize": int(maxr), "orig_video_bps": int(orig_vbps)}
@@ -1475,9 +1619,9 @@ def prove(a, rep):
 
     # ---- output file
     out_mkv = os.path.join(a.out, "stitched.mkv")
-    with open(a.orig, "rb") as src, open(out_mkv, "wb") as dst:
+    with open(src, "rb") as fin, open(out_mkv, "wb") as dst:
         while True:
-            b = src.read(8 << 20)
+            b = fin.read(8 << 20)
             if not b:
                 break
             dst.write(b)
@@ -1508,7 +1652,7 @@ def prove(a, rep):
     if strat[vtn]["strategy"] == "copy":
         placed[vtn] = [(t_, hashlib.sha1(d_).digest()) for part in vpk for t_, _k, d_ in part]
     for n, s in strat.items():
-        if s["strategy"] == "copy":
+        if s["strategy"] == "copy" and truth:
             o_, r_ = Counter(ogap.get(n, [])), Counter(placed.get(n, []))
             exact[str(n)] = {"missing": sum((o_ - r_).values()), "extra": sum((r_ - o_).values())}
 
@@ -1530,7 +1674,8 @@ def prove(a, rep):
         "cues": dict(cue_rep, patched_bytes=len(cpatch)),
         "params": {"sps_pps_identical": ps_identical, "sps_id": sps_id, "end_extra_bytes": len(end_extra)},
         "gap_stats": {str(k): {"bytes": s[0], "packets": s[1]} for k, s in stats.items()},
-        "sub_events_in_gap": {str(t["number"]): stats.get(t["number"], [0, 0])[1] for t in otr if t["type"] == 17},
+        "sub_events_in_gap": {str(t["number"]): len(ogap.get(t["number"], [])) for t in otr if t["type"] == 17}
+        if truth else None,
         "sub_events_rebuilt": {str(t["number"]): sum(1 for b in aux_by for x in b if x[0] == t["number"])
                                for t in otr if t["type"] == 17},
     })
@@ -1592,17 +1737,23 @@ def ssim_at(p1, p2, t):
 
 
 def run_checks(a, orig, stitched, ivs, cA, cB, gap_s, A, B, outside_ok, secs):
+    """with --lost the original cannot be read inside the gap, so the checks that compare against it there
+    are left out (None); --synth-lost still has the true original and runs them all"""
+    ref = None if a.lost else a.orig
     ss0 = max(0.0, cA - 30)
     ck = {"bytes_identical_outside_gap": outside_ok}
     ck["ffmpeg_errors"] = {"stitched": ffmpeg_errors(stitched, ss0, cB + 30 - ss0),
-                           "original": ffmpeg_errors(a.orig, ss0, cB + 30 - ss0)}
+                           "original": ffmpeg_errors(ref, ss0, cB + 30 - ss0) if ref else None}
     mid = (cA + cB) / 2
     ts = {"A-1": cA - 1, "A+1": cA + 1, "mid": mid, "B-1": cB - 1, "B+1": cB + 1}
-    ck["ssim"] = {k: ssim_at(stitched, a.orig, max(0.0, t)) for k, t in ts.items()}
+    ck["ssim"] = {k: ssim_at(stitched, a.orig, max(0.0, t)) if ref or k in ("A-1", "B+1") else None
+                  for k, t in ts.items()}
     ck["ssim_outside_ok"] = all((ck["ssim"][k] or 0) >= 0.999 for k in ("A-1", "B+1"))
-    wl = min(30.0, gap_s * 0.8)
-    off, conf = align(a.orig, stitched, mid - wl / 2, wl, search=2.0)
-    ck["audio_sync"] = {"offset_ms": round(off * 1000, 2), "confidence": round(conf, 3), "ok": abs(off) <= 0.020}
+    ck["audio_sync"] = None
+    if ref:
+        wl = min(30.0, gap_s * 0.8)
+        off, conf = align(ref, stitched, mid - wl / 2, wl, search=2.0)
+        ck["audio_sync"] = {"offset_ms": round(off * 1000, 2), "confidence": round(conf, 3), "ok": abs(off) <= 0.020}
     n = len(ivs)
     seeks = []
     for iv in [ivs[0], ivs[n // 2], ivs[-1]]:
@@ -1615,7 +1766,7 @@ def run_checks(a, orig, stitched, ivs, cA, cB, gap_s, A, B, outside_ok, secs):
                       "delta_ms": None if first is None else round((first - t) * 1000, 1),
                       "ok": bool(fr) and first is not None and abs(first - t) < 0.1})
     ck["seek"] = seeks
-    ck["junction_frames"] = {"A": junction_frames(a.orig, stitched, cA), "B": junction_frames(a.orig, stitched, cB)}
+    ck["junction_frames"] = {"A": junction_frames(ref, stitched, cA), "B": junction_frames(ref, stitched, cB)} if ref else None
     sm = MkvLayout(stitched)
     layout = [p for p, *_ in sm.clusters(A, B)]
     ck["cluster_starts_match_cues"] = layout == [iv["pos"] for iv in ivs]
@@ -1652,10 +1803,15 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--synth-shift", type=float, default=None)
     ap.add_argument("--synth-copy", action="store_true", help="synthetic replacement is a -c copy remux")
+    ap.add_argument("--lost", action="store_true", help="the original's bytes inside the gap cannot be read")
+    ap.add_argument("--synth-lost", action="store_true",
+                    help="proof of --lost: build from a copy with the gap zeroed, check against the real original")
     ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc"])
     a = ap.parse_args(argv)
     if a.synth_copy and a.synth_shift is None:
         ap.error("--synth-copy needs --synth-shift")
+    if a.lost and (a.synth_shift is not None or a.synth_lost):
+        ap.error("--lost has no original to build a test replacement from; prove it with --synth-lost")
     os.makedirs(a.out, exist_ok=True)
     rep = {"result": "error"}
     code = 0

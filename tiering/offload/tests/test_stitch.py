@@ -439,3 +439,40 @@ def test_crc_patch_matches_zlib(tmp_path):
     p = tmp_path / "f"
     p.write_bytes(b"\0" * 6 + b"payload-after-crc")
     assert st.crc_patch(str(p), (2, 6, 23)) == list(zip(range(2, 6), zlib.crc32(b"payload-after-crc").to_bytes(4, "little")))
+
+
+DD24 = 1e9 * 1001 / 24000  # ns per frame at 23.976
+
+
+@pytest.mark.parametrize("floor,ph", [(False, 0.0), (True, 3e5)])
+def test_grid_fit_finds_the_frame_grid_and_rebuilds_its_ticks(floor, ph):
+    ts = [int((ph + k * DD24) / 1e6 + (0 if floor else 0.5)) for k in range(400)]
+    fit = st.grid_fit(ts[:100] + ts[300:], DD24, 1e6)   # the middle is the lost gap
+    assert fit
+    assert st.grid_ticks(fit, 1e6, ts[0], ts[-1] + 1) == ts
+
+
+def test_grid_fit_refuses_a_rate_change():
+    ts = [round(k * DD24 / 1e6) for k in range(100)]
+    ts += [ts[-1] + round(k * 1e9 / 30 / 1e6) for k in range(1, 100)]
+    assert st.grid_fit(ts, DD24, 1e6) is None
+
+
+def test_lost_layout_takes_each_track_from_where_the_stored_packets_stop():
+    before = [(1, 0), (2, 0), (2, 32), (3, 10)]
+    after = [(1, 1000), (2, 990), (3, 1500)]
+    lay = st.lost_layout(before, after, 1, [100, 500], 1000, {2: 32}, {2})
+    assert lay[2] == (64, 990, [64, 490])     # audio: after the last stored frame; ahead of B like mkvmerge stores it
+    assert lay[3] == (100, 1500, [100, 500])  # subtitles: from the first cue, up to the next stored event
+    assert 1 not in lay
+    assert st.place(2, 970, lay, [100, 500], 1000, 1) == 1
+    assert st.place(2, 995, lay, [100, 500], 1000, 1) is None   # B's cluster already holds it
+
+
+def test_lost_copy_zeroes_only_the_gap(tmp_path):
+    src, dst = tmp_path / "a", tmp_path / "b"
+    data = bytes(random.Random(1).randrange(1, 256) for _ in range(5000))
+    src.write_bytes(data)
+    st.lost_copy(str(src), str(dst), 1000, 3000)
+    out = dst.read_bytes()
+    assert out[:1000] == data[:1000] and out[3000:] == data[3000:] and out[1000:3000] == bytes(2000)
