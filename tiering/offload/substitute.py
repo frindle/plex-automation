@@ -55,6 +55,7 @@ import blake3
 
 from . import ops
 from . import probe as probe_mod
+from . import qualify
 from . import state as st
 
 log = logging.getLogger(__name__)
@@ -174,7 +175,7 @@ def own_facts(row, d: Deps) -> dict:
         log.warning("%s: our own file cannot be probed (%s)", row.get("id"), type(e).__name__)
     if not facts.get("duration_s") and row.get("play_ms"):
         facts = {**facts, "duration_s": int(row["play_ms"]) / 1000.0}
-    return facts
+    return {**facts, "size": row.get("size")}
 
 
 def _langs_covered(own: list, new: list) -> bool:
@@ -217,12 +218,46 @@ def audio_covered(own: list, new: list) -> str | None:
     return None
 
 
+def picture_size_kept(own: dict, new: dict) -> str | None:
+    """None unless the file's real size says a noticeably smaller picture than ours, in H.264
+    terms (`qualify.PICTURE_MIN_FRAC`; HEVC and AV1 count double). It holds for a season pack's
+    episode and a planned alternative too, whose listing size says nothing of the one file."""
+    a, b = own.get("size"), new.get("size")
+    if not a or not b:
+        return None
+    mine = int(a) * qualify._avc_equiv(own.get("vcodec") or "")
+    theirs = int(b) * qualify._avc_equiv(new.get("vcodec") or "")
+    if theirs >= mine * qualify.PICTURE_MIN_FRAC:
+        return None
+    return (f"a noticeably smaller picture: {int(b) / 1e9:.2f} GB {new.get('vcodec') or '?'} "
+            f"against our {int(a) / 1e9:.2f} GB {own.get('vcodec') or '?'}")
+
+
+def hdr_kept(own, new) -> str | None:
+    """None when `new` keeps our picture's HDR, else why not. Every HDR layer of ours (HDR10,
+    HLG, Dolby Vision) must be in `new`; a Dolby Vision picture with no HDR10 or HLG layer under
+    it (profile 5) never replaces one that is not Dolby Vision: off a Dolby Vision screen its
+    colours are wrong. Ours unread (an older probe): nothing to hold it to."""
+    if own is None:
+        return None
+    if new is None:
+        return "its picture's HDR cannot be read, so ours cannot be proved kept"
+    lost = [x for x in own if x not in new]
+    if lost:
+        names = {"pq": "HDR10", "hlg": "HLG", "dv": "Dolby Vision"}
+        return f"it lacks the {', '.join(names.get(x, x) for x in lost)} ours has"
+    if "dv" in new and "dv" not in own and not ({"pq", "hlg"} & set(new)):
+        return ("its Dolby Vision has no HDR10 layer under it (profile 5): wrong colours off "
+                "a Dolby Vision screen")
+    return None
+
+
 def same_cut(own: dict, new: dict, d: Deps) -> str | None:
     """None when `new` is the same cut at the same resolution with sound and subtitles at least
     as good as `own`, else why not. A fact that cannot be read counts as a difference: nothing
     is taken on a guess. The resolution is the class of its width and height together (a
     cropped scope picture is of the class of its width), and an unknown one on either side is
-    refused. Sound: every language we have, with at least as many channels and a lossless
+    refused. HDR: every HDR layer we have (`hdr_kept`). Sound: every language we have, with at least as many channels and a lossless
     codec where ours is. Subtitles are held to the same bar only when ours has any, and a forced
     subtitle track of ours (it translates the foreign-language parts) needs a forced track in the
     same language in `new`; if its subtitle streams cannot be read, that is refused too."""
@@ -239,6 +274,12 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
         return "a picture size cannot be read, so the same resolution cannot be proved"
     if ra != rb:
         return f"another resolution: {rb} class against our {ra}"
+    bad = hdr_kept(own.get("hdr"), new.get("hdr"))
+    if bad:
+        return bad
+    bad = picture_size_kept(own, new)
+    if bad:
+        return bad
     if not new.get("audio"):
         return "no sound track was found in it"
     if _first(own.get("audio")) != _first(new.get("audio")):
@@ -373,9 +414,9 @@ def choose(db, row, d: Deps, apply=True) -> dict:
             if no:
                 _refuse_import(db, d, job)
                 return no
-            n = min(d.probe_len, int(d.reader.size(remote)))
-            head = _read_region(d.reader, remote, 0, n, "start")
-            new = d.probe(head)
+            size = int(d.reader.size(remote))
+            head = _read_region(d.reader, remote, 0, min(d.probe_len, size), "start")
+            new = {**d.probe(head), "size": size}
         except Exception as e:  # noqa: BLE001  # import, read or probe fault, missing segments
             _refuse_import(db, d, job)
             return f"it cannot be imported or read ({type(e).__name__})"
@@ -387,7 +428,8 @@ def choose(db, row, d: Deps, apply=True) -> dict:
                 "run_s": [mine.get("duration_s"), new.get("duration_s")],
                 "audio": [_first(mine.get("audio")), _first(new.get("audio"))],
                 "subs": [len(mine.get("subs") or []), len(new.get("subs") or [])],
-                "height": [mine.get("height"), new.get("height")]})
+                "height": [mine.get("height"), new.get("height")],
+                "size": [mine.get("size"), new.get("size")]})
         return no
 
     dead_planned, planned_ids = False, frozenset()

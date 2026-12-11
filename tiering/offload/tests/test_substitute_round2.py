@@ -367,3 +367,48 @@ def test_a_forced_subtitle_track_of_ours_must_survive(tmp_path, monkeypatch):
     assert "forced" in w.sub.same_cut(own, facts(subs=["eng", "eng"]), w.deps)  # unreadable
     assert w.sub.same_cut(own, facts(subs=["eng", "eng"], subs_forced=["eng"]), w.deps) is None
     assert w.sub.same_cut(facts(), facts(subs_forced=[]), w.deps) is None  # ours has none
+
+
+# ---- HDR (Penn 12-11: keep HDR, surround etc.)
+
+@pytest.mark.parametrize("own,new,ok", [
+    (["pq"], ["pq"], True),
+    (["pq", "dv"], ["pq", "dv"], True),
+    (["pq"], ["pq", "dv"], True),            # Dolby Vision on top of HDR10: nothing lost
+    ([], ["pq"], True),                      # SDR to HDR10: nothing lost
+    (None, [], True),                        # ours not read (an older probe): not held to it
+    (["pq"], [], False),                     # HDR10 lost
+    (["pq", "dv"], ["pq"], False),           # Dolby Vision lost
+    (["pq"], ["dv"], False),                 # profile 5 has no HDR10 layer
+    ([], ["dv"], False),                     # profile 5 over SDR: wrong colours off DV screens
+    (["pq"], None, False),                   # theirs unread
+])
+def test_hdr_is_kept(tmp_path, monkeypatch, own, new, ok):
+    w = TS.world(tmp_path, monkeypatch)
+    o, n = facts(), facts()
+    if own is not None:
+        o["hdr"] = own
+    if new is not None:
+        n["hdr"] = new
+    elif own is not None:
+        n.pop("hdr", None)
+    assert (w.sub.same_cut(o, n, w.deps) is None) is ok
+
+
+@pytest.mark.parametrize("own,new,ok", [
+    ((1_740_000_000, "hevc"), (2_930_000_000, "h264"), True),   # the live swap of 12-11: kept
+    ((2_930_000_000, "h264"), (1_740_000_000, "hevc"), True),   # the same picture in HEVC
+    ((1_740_000_000, "hevc"), (450_000_000, "av1"), False),     # a starved encode
+    ((3_000_000_000, "h264"), (2_000_000_000, "h264"), False),
+    ((3_000_000_000, "h264"), (2_500_000_000, "h264"), True),
+    ((None, "hevc"), (450_000_000, "av1"), True),               # our size unknown: not judged
+])
+def test_the_real_file_size_keeps_the_picture(tmp_path, monkeypatch, own, new, ok):
+    """A season pack's episode or a planned alternative has no listing size of its own: the
+    imported file's real size holds it to the same bar as a single listing."""
+    w = TS.world(tmp_path, monkeypatch)
+    got = w.sub.same_cut(facts(size=own[0], vcodec=own[1]), facts(size=new[0], vcodec=new[1]),
+                         w.deps)
+    assert (got is None) == ok
+    if not ok:
+        assert "smaller picture" in got

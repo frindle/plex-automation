@@ -97,3 +97,48 @@ def test_nothing_readable_gives_nothing():
 def test_lossless_codecs(line, lossless):
     f = probe.parse(f"  Stream #0:1(eng): Audio: {line}\n")
     assert f["audio_tracks"][0]["lossless"] is lossless
+
+
+DV_P8 = """Input #0, matroska,webm, from 'pipe:0':
+  Duration: 00:54:22.55, start: 0.000000, bitrate: N/A
+  Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 3840x2160, 23.98 fps (default)
+    Side data:
+      DOVI configuration record: version: 1.0, profile: 8, level: 6, rpu flag: 1, el flag: 0, bl flag: 1, compatibility id: 1
+  Stream #0:1(eng): Audio: eac3, 48000 Hz, 5.1(side), fltp, 768 kb/s (default)
+"""
+
+DV_P5 = """Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'pipe:0':
+  Duration: 00:54:22.55, start: 0.000000, bitrate: N/A
+  Stream #0:0[0x1](und): Video: hevc (Main 10) (dvh1 / 0x31687664), yuv420p10le(tv), 3840x2160, 23.98 fps (default)
+  Stream #0:1[0x2](eng): Audio: eac3 (ec-3 / 0x332D6365), 48000 Hz, 5.1(side), fltp, 768 kb/s (default)
+"""
+
+
+@pytest.mark.parametrize("text,expect", [
+    (SCOPE_UHD, ["pq"]),
+    (DV_P8, ["pq", "dv"]),
+    (DV_P5, ["dv"]),
+    ("  Stream #0:0: Video: h264 (High), yuv420p(tv, bt709), 1920x1080, 23.98 fps\n", []),
+    ("  Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67), "
+     "3840x2160\n", ["hlg"]),
+    ("  Stream #0:0(eng): Audio: aac (LC), 48000 Hz, stereo\n", None),  # no picture: unread
+])
+def test_hdr_layers(text, expect):
+    assert probe.parse(text)["hdr"] == expect
+
+
+def test_side_data_of_a_later_stream_is_not_the_pictures():
+    text = ("  Stream #0:0: Video: h264 (High), yuv420p, 1920x1080, 23.98 fps\n"
+            "  Stream #0:1(eng): Audio: eac3, 48000 Hz, 5.1(side), fltp\n"
+            "      DOVI configuration record: version: 1.0, profile: 8\n")
+    assert probe.parse(text)["hdr"] == []
+
+
+@pytest.mark.parametrize("text,expect", [
+    (DV_P8, "hevc"), (DV_P5, "hevc"),
+    ("  Stream #0:0: Video: h264 (High), yuv420p(tv, bt709), 1920x1080, 23.98 fps\n", "h264"),
+    ("  Stream #0:0: Video: av1 (Main), yuv420p10le(tv), 1920x1080\n", "av1"),
+    ("  Stream #0:0(eng): Audio: aac (LC), 48000 Hz, stereo\n", None),
+])
+def test_video_codec(text, expect):
+    assert probe.parse(text)["vcodec"] == expect

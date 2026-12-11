@@ -155,6 +155,42 @@ _SPLIT = re.compile(
     r"[ ._\-(\[]((?:19|20)\d{2}|s\d{1,2}e\d{1,3}|\d{1,2}x\d{2,3})(?:[ ._\-)\]]|$)", re.I)
 
 
+# HEVC when nothing noticeable is lost (Penn, 12-11). A listing's picture is judged by its size
+# in H.264 terms (HEVC and AV1 need about half the bits, so their size counts double): under
+# PICTURE_MIN_FRAC of ours is a noticeably smaller picture. A live substitute drops such a
+# listing unread; within one resolution an HEVC listing that keeps the picture, and whose name
+# agrees with ours on HDR, is tried first. Sound, subtitles and the HDR the file really has are
+# proved by the probe afterwards, for every listing alike.
+_HEVC = re.compile(r"(?i)(?<![a-z0-9])(?:x\.?265|h\.?265|hevc)(?![a-z0-9])")
+_AV1 = re.compile(r"(?i)(?<![a-z0-9])av1(?![a-z0-9])")
+_HDR = re.compile(r"(?i)(?<![a-z0-9])(?:hdr10\+?|hdr|dv|dovi|dolby[ .-]?vision)(?![a-z0-9])")
+PICTURE_MIN_FRAC = 0.8
+
+
+def _avc_equiv(name: str) -> float:
+    return 2.0 if _HEVC.search(name) or _AV1.search(name) else 1.0
+
+
+def picture_kept(rel, row: dict) -> bool | None:
+    """True when the listing's size says the same picture as ours or better, False when a
+    noticeably smaller one, None when either size is unknown."""
+    local, size = row.get("size"), getattr(rel, "size", 0)
+    if not local or not size:
+        return None
+    mine = int(local) * _avc_equiv(release_name_of(row))
+    return int(size) * _avc_equiv(getattr(rel, "title", "") or "") >= mine * PICTURE_MIN_FRAC
+
+
+def prefer_hevc(rel, row: dict) -> bool:
+    """True when `rel` is an HEVC listing that is tried before the others of its resolution."""
+    title = getattr(rel, "title", "") or ""
+    if not _HEVC.search(title):
+        return False
+    if bool(_HDR.search(release_name_of(row))) != bool(_HDR.search(title)):
+        return False  # HDR against SDR by the names: another picture, never preferred
+    return picture_kept(rel, row) is True
+
+
 def _alt_titles(v) -> list:
     if isinstance(v, str):
         try:
@@ -521,14 +557,21 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             unfit += 1
             drop(rel, "other language words in its name")
             continue
+        if fit and src_res and rel.resolution == src_res and picture_kept(rel, row) is False:
+            unfit += 1
+            drop(rel, "a noticeably smaller picture than ours by its size")
+            continue
         cands.append(rel)
         if is_pack:
             pack_ids.add(rel.link or rel.guid)
     # highest resolution first: upgrade or keep, never downgrade while another option is
-    # left (a 4K source tries every 4K alternative before 1080p). Within a resolution a
+    # left (a 4K source tries every 4K alternative before 1080p). Within a resolution an HEVC
+    # listing that loses nothing by its name and size first (prefer_hevc), then a
     # name that differs from ours is the better bet for a different upload; the name never
     # decides, only the message-ids do
-    cands.sort(key=lambda r: (-r.resolution, _clean(r.title) == own_name, _clean(r.title), r.link))
+    cands.sort(key=lambda r: (-r.resolution,
+                              (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
+                              _clean(r.title) == own_name, _clean(r.title), r.link))
     if fit:  # a viewer is moved onto the pick: the nearest picture first (the sort is stable)
         near = _nearest_first(source_resolution(row))
         cands.sort(key=lambda r: near(r.resolution))
