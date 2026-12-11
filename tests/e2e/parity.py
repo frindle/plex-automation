@@ -2184,6 +2184,7 @@ def _audio(plex, t, cfg):
             return {"play": Outcome(False, note="no session")}
         before = H.my_session(plex)
         t_cmd = time.time()
+        ref_vo, ref_t = (before["vo"] if before else None), t_cmd  # where the play must be, and since when
         st = H.player_cmd(plex, "/player/playback/setStreams", {"audioStreamID": other, "type": "video"})
         out["accepted"] = Outcome(st == 200, f"HTTP {st}")
         how = "from the player's command"
@@ -2195,15 +2196,29 @@ def _audio(plex, t, cfg):
         out["server shows new track"] = Outcome(bool(now), how if now else "")
         ses = _poll(lambda: session_stream_id(_session_md(plex), 2) == other, 30)
         if now and how != "from the player's command" and not ses:
-            H.say("SKIP", scn, "audio switch: no proof from the player; the server's selection came from the "
-                  "harness's own part update, which proves nothing about the player")
-            return None
-        out["session plays the new track"] = Outcome(bool(ses), note="the playing session lists the new audio stream")
+            # A player that does not act on setStreams (the sandbox's MPV shim) is switched the way a Plex client
+            # switches a direct play: the play is started again where it was, and the new play takes the part's
+            # selection. That play has to start, list the new audio stream and keep going on this file, so the
+            # check is the same on the offloaded row (a start in the middle) as on the control.
+            # A session without a position reads as 0: a restart there would play the file's head, not where it was
+            # (on the offloaded row, not the remote middle), so that is a SKIP, as is a session of another title.
+            cur = H.my_session(plex)
+            off = cur["vo"] if cur and cur.get("rk") == str(rk) else 0
+            if not off or off <= 0:
+                H.say("SKIP", scn, "audio switch: the player did not act on the command and its position cannot be "
+                      "read, so the play cannot be started again where it was")
+                return None
+            ref_vo, ref_t = off, time.time()
+            out["play restarted on the new track"] = Outcome(_begin(scn, plex, t, offset_ms=off),
+                                                             f"at {off // 1000}s")
+            ses = _poll(lambda: session_stream_id(_session_md(plex), 2) == other, 30)
+        out["session lists the new track"] = Outcome(bool(ses), note="the server's session for the play lists the new "
+                                                     "audio stream (on a direct play the player decodes it)")
         w = H.wait_advancing(plex, rk, _w(cfg))
         out["play goes on"] = Outcome(w is not None, f"{int(w)}s" if w is not None else "")
         after = H.my_session(plex)
-        if before and after:
-            ok, err = within_tolerance(before["vo"], after["vo"], (time.time() - t_cmd) * 1000, cfg["tol_ms"])
+        if ref_vo is not None and after:
+            ok, err = within_tolerance(ref_vo, after["vo"], (time.time() - ref_t) * 1000, cfg["tol_ms"])
             out["position kept"] = Outcome(ok, f"error {err // 1000}s")
     finally:
         cl = _Cleanup()
@@ -2222,7 +2237,7 @@ def _audio(plex, t, cfg):
 
 def sc_parity_audio(kind="movie"):
     """Audio track switch on a multi-audio title, against the control. The selection found is put back."""
-    _run_pair(_name("parity-audio", kind), _audio, kind=kind, optional=("session plays the new track",))
+    _run_pair(_name("parity-audio", kind), _audio, kind=kind, optional=("session lists the new track",))
 
 
 # -- parity-subtitle
