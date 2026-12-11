@@ -2022,6 +2022,133 @@ class Live(unittest.TestCase):
         self.assertEqual((os.listdir(tmp), p.journal_read()), ([os.path.basename(rec["tmp"])], []))
         self.assertIn("still on disk", self.said[-1][2])
 
+    # -- arr-move-follow: the runner, running, follows a moved link; the move is always undone
+    def _follow_world(self, follows=True, undo_ok=True, paused=False):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        link = os.path.join(tmp, "Film.mkv")
+        os.symlink("/tier/r.mkv", link)
+        dst = p.moved_name(link)
+        pause = os.path.join(tmp, "runner.paused")
+        if paused:
+            write_text(pause, "")
+        passes, calls = [0], {"undo": 0, "emit": [], "end": 0}
+
+        def health():  # each look finds one more pass, ended
+            passes[0] += 1
+            return {"passes": passes[0], "last_pass_ts": float(passes[0]), "last_ok_pass_ts": float(passes[0]),
+                    "apply": True}
+
+        def row_of(id):  # the runner's follow: the row's path is where the link is, when it follows at all
+            at = dst if follows and os.path.islink(dst) else link
+            return {"id": "r", "state": "offloaded", "rating_key": "7", "lib_path": at}
+
+        class Item:
+            kind, ids = "movie", [1]
+
+            def command(self, which, ids=()):
+                return "completed"
+
+            def file(self, strict=False):
+                return 1, dst if os.path.islink(dst) else link, 5
+
+        def undo(plex, item, row, lk, d, path0, md, ctx=None, key=None):
+            calls["undo"] += 1
+            if undo_ok and os.path.islink(d):
+                os.rename(d, lk)
+            return (True, "") if undo_ok else (False, "the arr cannot be read")
+        row = row_of("r")
+        for patcher in (mock.patch.dict(os.environ, {"SUPERVISE_PAUSE_FILE": pause}),
+                        mock.patch.object(self.m, "health", health),
+                        mock.patch.object(self.m, "row_of", row_of),
+                        mock.patch.object(self.m, "event_kinds", lambda id, t: ["l_moved"] if follows else []),
+                        mock.patch.object(self.m, "events_size", lambda: 0),
+                        mock.patch.object(self.m, "emit", lambda t: calls["emit"].append(t)),
+                        mock.patch.object(self.m, "_end", lambda *a: calls.__setitem__("end", calls["end"] + 1)),
+                        mock.patch.object(p, "_arr_row", lambda scn, kind: (FakePlex(), row, Item(), {})),
+                        mock.patch.object(p, "_our_link", lambda r: link),
+                        mock.patch.object(p, "_touch_blocker", lambda *a: None),
+                        mock.patch.object(p, "_meta", lambda *a, **k: {}),
+                        mock.patch.object(p, "_arr_record", lambda item: {"quality": 1}),
+                        mock.patch.object(p, "_arr_ref", lambda item: {"tmdb": 1}),
+                        mock.patch.object(p, "_undo_replace", undo)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return link, dst, calls
+
+    def test_move_follow_skips_while_the_runner_is_paused_and_touches_nothing(self):
+        link, dst, calls = self._follow_world(paused=True)
+        p.sc_arr_move_follow()
+        self.assertEqual(self.kinds(), ["SKIP"])
+        self.assertIn("paused", self.said[-1][2])
+        self.assertEqual((os.path.islink(link), os.path.lexists(dst), calls["undo"]), (True, False, 0))
+
+    def test_runner_on_needs_no_pause_file_and_a_healthz_with_apply(self):
+        self._follow_world()
+        self.assertTrue(p._runner_on())
+        with mock.patch.object(self.m, "health", lambda: None):
+            self.assertFalse(p._runner_on())
+        with mock.patch.object(self.m, "health", lambda: {"apply": False}):
+            self.assertFalse(p._runner_on())
+
+    def test_after_a_pass_waits_for_a_pass_that_began_later_and_ended(self):
+        seen = iter([{"passes": 4, "last_pass_ts": 9.0, "last_ok_pass_ts": 9.0},  # the pass before the call
+                     {"passes": 5, "last_pass_ts": 10.0, "last_ok_pass_ts": 9.0},  # a new one, still running
+                     {"passes": 5, "last_pass_ts": 10.0, "last_ok_pass_ts": 10.0}])
+        with mock.patch.object(self.m, "health", lambda: next(seen)):
+            self.assertTrue(p._after_a_pass())
+        with mock.patch.object(self.m, "health", lambda: {"passes": 4, "last_pass_ts": 9.0, "last_ok_pass_ts": 9.0}):
+            self.assertFalse(p._after_a_pass(timeout=10))
+        with mock.patch.object(self.m, "health", lambda: None):
+            self.assertFalse(p._after_a_pass(timeout=10))
+
+    def test_move_follow_passes_when_the_row_follows_there_and_back(self):
+        link, dst, calls = self._follow_world()
+        p.sc_arr_move_follow()
+        self.assertNotIn("FAIL", self.kinds())
+        passed = " | ".join(t for k, _, t in self.said if k == "PASS")
+        for want in ("lists the link under its new name", "follows the moved link", "l_moved", "follows the link back"):
+            self.assertIn(want, passed)
+        self.assertEqual((os.path.islink(link), os.path.lexists(dst)), (True, False))
+        self.assertEqual((calls["undo"], calls["emit"], calls["end"], p.journal_read()), (1, [], 1, []))
+
+    def test_move_follow_fails_when_the_row_stays_and_still_undoes_the_move(self):
+        link, dst, calls = self._follow_world(follows=False)
+        p.sc_arr_move_follow()
+        fails = [t for k, _, t in self.said if k == "FAIL"]
+        self.assertEqual(len(fails), 2)
+        self.assertIn("follows the moved link", fails[0])
+        self.assertIn("l_moved", fails[1])
+        self.assertEqual((os.path.islink(link), os.path.lexists(dst), calls["undo"], p.journal_read()),
+                         (True, False, 1, []))
+        self.assertEqual(calls["emit"], [])
+
+    def test_move_follow_whose_undo_cannot_be_shown_keeps_its_record_and_exits_non_zero(self):
+        link, dst, calls = self._follow_world(undo_ok=False)
+        with self.assertRaises(SystemExit) as e:
+            p.sc_arr_move_follow()
+        self.assertEqual(e.exception.code, 3)
+        self.assertEqual(calls["emit"], ["RESTORE FAILED row r"])
+        self.assertEqual([r["type"] for r in p.journal_read()], ["link"])
+        self.assertIn("the arr cannot be read", [t for k, _, t in self.said if k == "FAIL"][-1])
+
+    def test_move_follow_does_not_move_while_tierfs_is_down_and_drops_its_record(self):
+        link, dst, calls = self._follow_world()
+        self.tfs[0] = False
+        p.sc_arr_move_follow()
+        self.assertNotIn("FAIL", self.kinds())
+        self.assertEqual((os.path.islink(link), os.path.lexists(dst), calls["undo"], p.journal_read()),
+                         (True, False, 0, []))
+
+    def test_row_follows_is_not_judged_while_the_runner_is_paused(self):
+        checks = {"same item": (True, "yes"), "row follows": (False, "row offloaded, its path has the new name: False")}
+        p.report_replace("s", checks, runner_on=False)
+        self.assertEqual(self.kinds(), ["PASS", "INFO"])
+        self.assertIn("not judged", self.said[-1][2])
+        self.said.clear()
+        p.report_replace("s", checks, runner_on=True)
+        self.assertEqual(self.kinds(), ["PASS", "FAIL"])
+
     def _undo_world(self, dst_exists=True, dst_id="r", arr_path="/arr/Film.e2e.mkv"):
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
@@ -2961,9 +3088,9 @@ class Registration(unittest.TestCase):
 
     def test_lifecycle_and_replace_skip_without_flag(self):
         os.environ.pop("E2E_ARR_LIFECYCLE", None)
-        names = ["arr-rename", "arr-upgrade", "arr-delete", "parity-replace-during-play"]
+        names = ["arr-rename", "arr-upgrade", "arr-delete", "parity-replace-during-play", "arr-move-follow"]
         got = self.collect([p.SCENARIOS[n] for n in names] + [p.SCENARIOS[n + "-episode"] for n in names])
-        self.assertEqual([g[0] for g in got], ["SKIP"] * 8)
+        self.assertEqual([g[0] for g in got], ["SKIP"] * 10)
         self.assertEqual([g[1] for g in got], names + [n + "-episode" for n in names])
 
     def test_replace_skips_without_a_disposable_row(self):
