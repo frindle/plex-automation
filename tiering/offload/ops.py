@@ -392,8 +392,8 @@ def _sha256_file(path) -> str:
     return h.hexdigest()
 
 
-def _b3_range(path, offset: int, length: int) -> str:
-    h = blake3.blake3()
+def _b3_range(path, offset: int, length: int, h=None) -> str:
+    h = h or blake3.blake3()
     with open(path, "rb") as f:
         f.seek(offset)
         left = length
@@ -404,6 +404,49 @@ def _b3_range(path, offset: int, length: int) -> str:
             h.update(b)
             left -= len(b)
     return h.hexdigest()
+
+
+def seam_cut(path, size: int, head_len: int, tail_len: int):
+    """(lo, hi) for a Matroska file: the first video cue cluster at or after head_len and
+    the last one at or before the tail. Punching only [lo, hi) keeps the two seams
+    [head_len, lo) and [hi, size - tail_len) on disk, so a lost middle can be rebuilt
+    from another release starting and ending on a cluster start (stitch.py) and the
+    rebuild never needs a byte of the old middle. None for anything else (no cues, not
+    Matroska, a cut that would keep less than half the middle punched): the whole middle
+    is punched as before."""
+    from . import stitch
+    mid_end = size - tail_len
+    try:
+        lay = stitch.MkvLayout(path)
+        try:
+            pos = [p for _t, p in lay.vcues() if head_len <= p <= mid_end]
+        finally:
+            lay.f.close()
+    except Exception as e:  # any parse failure only means no seams
+        log.info("%s: no cue-aligned punch (%s: %s)", path, type(e).__name__, e)
+        return None
+    if len(pos) < 2:
+        return None
+    lo, hi = min(pos), max(pos)
+    if hi - lo < (mid_end - head_len) // 2:
+        return None
+    return lo, hi
+
+
+def seams_b3(path, size: int, head_len: int, tail_len: int, lo: int, hi: int) -> str:
+    """one blake3 over both seams, the low one first"""
+    h = blake3.blake3()
+    _b3_range(path, head_len, lo - head_len, h)
+    return _b3_range(path, hi, size - tail_len - hi, h)
+
+
+def punch_range(row) -> tuple[int, int]:
+    """[lo, hi) the offload punched: the cue-aligned cut when the row has one, else the
+    whole middle"""
+    lo, hi = row.get("punch_lo"), row.get("punch_hi")
+    if lo is not None and hi is not None:
+        return int(lo), int(hi)
+    return int(row["head_len"]), int(row["size"]) - int(row["tail_len"])
 
 
 def scan_open_holders(path, ignore_comm=("tierfs",), ignore_unreadable=False) -> list[int]:
@@ -919,12 +962,19 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         for k in ("head_b3", "tail_b3"):
             if cur.get(k) and cur[k] != sc[k]:
                 log.warning("%s: stale %s in the row replaced by the fresh value", id, k)
+        cut = seam_cut(lib, sc["size"], lay.head_len, lay.tail_len)
+        try:
+            sb3 = seams_b3(lib, sc["size"], lay.head_len, lay.tail_len, *cut) if cut else None
+        except OpsError as e:
+            return Result(False, state, step, str(e))
         facts = {
             **{k: v for k, v in cur.items() if k in st.COLUMNS},
             "id": id, "lib_path": share, "stub_path": stub, "remote_path": cur["remote_path"],
             "size": sc["size"], "mtime_ns": sc["mtime_ns"], "sha256": sc["sha256"],
             "head_len": lay.head_len, "tail_len": lay.tail_len,
             "head_b3": sc["head_b3"], "tail_b3": sc["tail_b3"],
+            "punch_lo": cut[0] if cut else None, "punch_hi": cut[1] if cut else None,
+            "seams_b3": sb3,
             "dev": sc["dev"], "ino": sc["ino"], "state": "offloading", "step": 1,
         }
         st.upsert(db, facts)
@@ -1153,16 +1203,20 @@ def _wait_for(pred, timeout, poll=0.2) -> bool:
         time.sleep(poll)
 
 
-def _punch_released(used: int, size: int, head_len: int, tail_len: int) -> bool:
-    """True when `used` allocated bytes show the middle of the stub was freed.
+def _punch_released(used: int, size: int, head_len: int, tail_len: int,
+                    lo: int | None = None, hi: int | None = None) -> bool:
+    """True when `used` allocated bytes show [lo, hi) of the stub was freed (default: the
+    whole middle, [head_len, size - tail_len)).
 
-    Filesystems can keep some blocks past the kept head and tail. XFS counts
-    its extent-map blocks in st_blocks, which comes to a few MiB on a large
-    file. So allow up to PUNCH_SLACK over, but never more than half of the
-    punched range, so that a punch which freed nothing still fails."""
-    punched = size - head_len - tail_len
+    Filesystems can keep some blocks past the kept parts. XFS counts its extent-map
+    blocks in st_blocks, which comes to a few MiB on a large file. So allow up to
+    PUNCH_SLACK over, but never more than half of the punched range, so that a punch
+    which freed nothing still fails."""
+    if lo is None or hi is None:
+        lo, hi = head_len, size - tail_len
+    punched = hi - lo
     slack = max(MIB, min(PUNCH_SLACK, punched // 2))
-    return used <= head_len + tail_len + slack
+    return used <= size - punched + slack
 
 
 def _punch_and_verify(db, id, cur, stub) -> str:
@@ -1175,7 +1229,8 @@ def _punch_and_verify(db, id, cur, stub) -> str:
             return "stub is not the inode that was offloaded; not punching"
         if fs.st_nlink != 1:
             return f"stub has {fs.st_nlink} links (a live name still points at it); not punching"
-        punch_hole(fd, head_len, size - tail_len - head_len)
+        lo, hi = punch_range(cur)
+        punch_hole(fd, lo, hi - lo)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -1183,12 +1238,15 @@ def _punch_and_verify(db, id, cur, stub) -> str:
     s = os.stat(stub)
     if s.st_size != size:
         raise OpsError("stub size changed while punching")
-    if not _punch_released(s.st_blocks * 512, size, head_len, tail_len):
+    if not _punch_released(s.st_blocks * 512, size, head_len, tail_len, lo, hi):
         raise OpsError("hole punching did not release space")
     if (_b3_range(stub, 0, head_len) != cur["head_b3"]
             or _b3_range(stub, size - tail_len, tail_len) != cur["tail_b3"]):
         _fail(db, id, "head/tail hash mismatch after punching holes")
         raise OpsError("head/tail hash mismatch after punching holes")
+    if cur.get("seams_b3") and seams_b3(stub, size, head_len, tail_len, lo, hi) != cur["seams_b3"]:
+        _fail(db, id, "seam hash mismatch after punching holes")
+        raise OpsError("seam hash mismatch after punching holes")
     return ""
 
 
