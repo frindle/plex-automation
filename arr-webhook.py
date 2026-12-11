@@ -4614,6 +4614,31 @@ def _not_needed_detail(candidates, key, target_id):
     return None
 
 
+def _unknown_item_target(base_url, api_key, record, key, candidates):
+    """(id, how) for a queue record the arr left unmatched (no movieId/seriesId: "Unable to parse download",
+    "Series title mismatch"), or (None, why) when it cannot be told safely. The arr's own parser on the download's
+    title names one, and no file in the manual-import preview may name another. Without a parser hit, every file that
+    names one must name the same one."""
+    named = {(c.get(key) or {}).get('id') for c in candidates} - {None}
+    parsed = None
+    title = str(record.get('title') or '')
+    if title:
+        try:
+            r = requests.get(f'{base_url}/api/v3/parse', headers={'X-Api-Key': api_key}, params={'title': title},
+                             timeout=20)
+            r.raise_for_status()
+            parsed = ((r.json() or {}).get(key) or {}).get('id')
+        except Exception as e:  # noqa: BLE001
+            log.info(f'[importBlocked] parse lookup failed ({type(e).__name__})')
+    if parsed:
+        if named - {parsed}:
+            return None, f'the parser names {key} {parsed}, the files name {sorted(named - {parsed})}'
+        return parsed, 'parser'
+    if len(named) == 1:
+        return next(iter(named)), 'files'
+    return None, f'no single {key}: {len(named)} named by {len(candidates)} file(s)'
+
+
 def _ib_seen_recently(download_id, ttl_hours=24):
     now = time.time()
     for k, ts in list(_ib_seen.items()):
@@ -4767,12 +4792,16 @@ def _manual_import_flags(candidate, base_url, api_key, download_id, flag_map):
 def _try_radarr_manual_import(record):
     download_id = record.get('downloadId') or ''
     movie_id = record.get('movieId')
-    if not (download_id and movie_id):
-        return False, 'no downloadId or movieId'
+    if not download_id:
+        return False, 'no downloadId'
     try:
         candidates, from_folder = _manual_import_candidates(RADARR_URL, RADARR_API_KEY, record)
     except Exception as e:
         return False, f'manualimport lookup failed: {e}'
+    if not movie_id:
+        movie_id, how = _unknown_item_target(RADARR_URL, RADARR_API_KEY, record, 'movie', candidates)
+        if not movie_id:
+            return False, f'no movieId ({how})'
     good = [c for c in candidates if (c.get('movie') or {}).get('id') == movie_id and c.get('rejections') in (None, [])]
     if not good:
         return False, (_not_needed_detail(candidates, 'movie', movie_id)
@@ -4814,12 +4843,16 @@ def _try_sonarr_manual_import(record):
     download_id = record.get('downloadId') or ''
     series_id = record.get('seriesId')
     episode_id = record.get('episodeId')
-    if not (download_id and series_id):
-        return False, 'no downloadId or seriesId'
+    if not download_id:
+        return False, 'no downloadId'
     try:
         candidates, from_folder = _manual_import_candidates(SONARR_URL, SONARR_API_KEY, record)
     except Exception as e:
         return False, f'manualimport lookup failed: {e}'
+    if not series_id:
+        series_id, how = _unknown_item_target(SONARR_URL, SONARR_API_KEY, record, 'series', candidates)
+        if not series_id:
+            return False, f'no seriesId ({how})'
     good = [c for c in candidates if (c.get('series') or {}).get('id') == series_id and c.get('rejections') in (None, [])]
     if not good:
         return False, (_not_needed_detail(candidates, 'series', series_id)
