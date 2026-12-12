@@ -2,6 +2,7 @@
 range beside the stub, so a live rebuild puts picture subtitles back exactly."""
 import hashlib
 import os
+import sqlite3
 import struct
 import sys
 
@@ -200,11 +201,54 @@ def test_an_offload_keeps_the_punched_ranges_subtitles_and_a_promote_drops_them(
 
 
 @needs_punch
-def test_a_file_without_subtitle_tracks_keeps_no_file(tmp_path):
+def test_a_file_without_subtitle_tracks_keeps_no_file_and_drops_an_old_one(tmp_path):
     e = Env(tmp_path)
+    side = subkeep.path_for(e.stub, e.row["id"])
+    os.makedirs(os.path.dirname(side), exist_ok=True)
+    with open(side, "wb") as f:
+        f.write(b"left by an earlier cycle")
     try:
         assert e.offload().ok
-        assert not os.path.exists(subkeep.path_for(e.stub, e.row["id"]))
+        assert not os.path.exists(side)
+    finally:
+        e.db.close()
+
+
+def _pgs_env(tmp_path):
+    e = Env(tmp_path, size=MIB)
+    data, _starts = make_mkv([1_000_000] * 70)
+    with open(e.lib, "wb") as f:
+        f.write(data)
+    os.utime(e.lib, ns=(MTIME_NS, MTIME_NS))
+    e.data, e.sha = data, hashlib.sha256(data).hexdigest()
+    e.row["sha256"] = e.sha
+    st.upsert(e.db, e.row)
+    return e
+
+
+@needs_punch
+def test_a_failed_seam_hash_or_row_write_leaves_no_sidecar(tmp_path, monkeypatch):
+    e = _pgs_env(tmp_path)
+    side = subkeep.path_for(e.stub, e.row["id"])
+
+    def broken(*a):
+        raise ops.OpsError("read error")
+    try:
+        monkeypatch.setattr(ops, "seams_b3", broken)
+        r = e.offload()
+        assert not r.ok and "read error" in r.reason
+        assert not os.path.exists(side) and st.get(e.db, e.row["id"])["state"] == "whole"
+        monkeypatch.undo()
+        real = st.upsert
+
+        def upsert(db, row):
+            if row.get("state") == "offloading":
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(db, row)
+        monkeypatch.setattr(st, "upsert", upsert)
+        with pytest.raises(sqlite3.OperationalError):
+            e.offload()
+        assert not os.path.exists(side)
     finally:
         e.db.close()
 

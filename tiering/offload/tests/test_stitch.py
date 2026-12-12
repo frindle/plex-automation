@@ -152,6 +152,13 @@ def test_audio_encoders_cover_mp2_mp3_and_pcm_by_bit_depth():
     assert a("A_VORBIS") is None and a("A_PCM/INT/LIT", 16) and "A_PCM/INT/LIT" in st.LOSSLESS
 
 
+def test_mpeg_audio_below_32_khz_takes_the_lower_rates():
+    assert st.fixed_kbps({"codec": "A_MPEG/L2", "rate": 24000.0})[-1] == 160
+    assert st.fixed_kbps({"codec": "A_MPEG/L3", "rate": 48000.0})[-1] == 320
+    assert st.fixed_kbps({"codec": "A_AC3", "rate": 48000.0}) is st.AC3_KBPS
+    assert st.fixed_kbps({"codec": "A_AAC", "rate": 48000.0}) is None
+
+
 def test_parse_tracks_reads_the_bit_depth(tmp_path):
     p = str(tmp_path / "pcm.mkv")
     make_mkv(p, tracks_body=_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=24))

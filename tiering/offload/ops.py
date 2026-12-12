@@ -1001,6 +1001,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         # of the punched range (subkeep), which a live rebuild cannot make from another release
         cut = seam_cut(lib, lst.st_size, lay.head_len, lay.tail_len)
         subs = subkeep.sub_tracks(lib) if cut else {}
+        subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
         try:
             tap = subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None
         except OSError as e:
@@ -1030,6 +1031,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         try:
             sb3 = seams_b3(lib, sc["size"], lay.head_len, lay.tail_len, *cut) if cut else None
         except OpsError as e:
+            subkeep.remove(stub, id)
             return Result(False, state, step, str(e))
         facts = {
             **{k: v for k, v in cur.items() if k in st.COLUMNS},
@@ -1041,7 +1043,11 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             "seams_b3": sb3,
             "dev": sc["dev"], "ino": sc["ino"], "state": "offloading", "step": 1,
         }
-        st.upsert(db, facts)
+        try:
+            st.upsert(db, facts)
+        except BaseException:
+            subkeep.remove(stub, id)  # the row stays whole: nothing else would remove it
+            raise
         st.log_event(db, id, "offload_start", {"demote": _demote, "dev": sc["dev"], "ino": sc["ino"],
                                                **({"subs_kept": kept} if kept else {})})
         cur = st.get(db, id)

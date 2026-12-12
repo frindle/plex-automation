@@ -1037,6 +1037,8 @@ AC3_KBPS = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 
 FIXED_KBPS = {"A_AC3": AC3_KBPS, "A_EAC3": AC3_KBPS,
               "A_MPEG/L2": [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
               "A_MPEG/L3": [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]}
+# MPEG-2 audio (below 32 kHz) takes other, lower rates
+LSF_KBPS = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
 TEXT_SUBS = {"S_TEXT/UTF8": "srt", "S_TEXT/ASS": "ass"}
 TEXT_NAMES = {"subrip", "ass", "ssa", "webvtt", "mov_text", "text"}
 PROFILE = {66: "baseline", 77: "main", 100: "high", 110: "high10", 122: "high422", 244: "high444"}
@@ -1047,6 +1049,13 @@ def audio_enc(t):
     if t["codec"].startswith("A_PCM/"):
         return PCM_ENC.get((t["codec"], t.get("bits")))
     return AUDIO_ENC.get(t["codec"])
+
+
+def fixed_kbps(t):
+    """the bitrates (kbit/s) this audio track's encoder takes, or None when any rate goes"""
+    if t["codec"] in ("A_MPEG/L2", "A_MPEG/L3") and 0 < t.get("rate", 0) < 32000:
+        return LSF_KBPS
+    return FIXED_KBPS.get(t["codec"])
 
 
 def rebuild_blockers(path):
@@ -1666,8 +1675,8 @@ def plan(a, rep, work):
             cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(int(t["rate"])),
                     "-ac", str(t["ch"])]
             if t["codec"] not in LOSSLESS:
-                if t["codec"] in FIXED_KBPS:
-                    bps = min(FIXED_KBPS[t["codec"]], key=lambda k: abs(k * 1000 - bps)) * 1000
+                if fixed_kbps(t):
+                    bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
                 cmd += ["-b:a", str(int(bps))]
             if t["codec"] == "A_AAC":
                 cmd += ["-profile:a", "aac_low"]
