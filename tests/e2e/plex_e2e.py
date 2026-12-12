@@ -1619,6 +1619,7 @@ def sc_l():
                         break
             if not got:
                 break
+            last_seen = time.time()  # a segment came: the session is alive
             v.got(time.time(), dur)
             i += 1
             if i % 30 == 0:
