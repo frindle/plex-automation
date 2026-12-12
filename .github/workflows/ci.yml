@@ -22,8 +22,7 @@ jobs:
       - run: ruff check arr-webhook.py abandoned_audit.py arr_health.py deluge_trim.py monthly_upgrade.py media_share.py watch_hold.py plex_digest.py
       - run: python tests/unit/test_dockerfile_copies.py   # every imported local module is COPYed into the image
 
-  # The arr-webhook side tests (tests/unit, with its conftest). Test files in the repo root would not run: fail on them.
-  root-tests:
+  shell-tests:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
@@ -36,11 +35,6 @@ jobs:
           stray=$(ls test_*.py backtest_*.py conftest.py 2>/dev/null || true)
           [ -z "$stray" ] || { echo "::error::move these into tests/unit/ (tests) or scripts/backtest/ (backtests): $stray"; exit 1; }
       - run: python -m pytest -q tests/unit   # includes tests/unit/test_media_share_offload.py (needs pyyaml)
-
-  shell-tests:
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@v7
       - run: bash backup/tests/test_plex_db_r2.sh
       - run: bash backup/tests/test_tiering_state_r2.sh
       - run: bash tiering/tests/test_glacier.sh
@@ -61,14 +55,8 @@ jobs:
           push: false
           tags: plex-automation:ci
 
-  # AltMount rebuilt against the fixed nntppool (altmount/Dockerfile). The build runs the fix's regression test and
-  # AltMount's usenet tests, and checks the linked nntppool version.
-  altmount-build:
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
-    needs: lint
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
+      # AltMount rebuilt against the fixed nntppool (altmount/Dockerfile). The build runs the fix's regression test and
+      # AltMount's usenet tests, and checks the linked nntppool version.
       - uses: docker/build-push-action@v7
         with:
           context: altmount
