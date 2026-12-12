@@ -234,11 +234,12 @@ def test_a_failed_seam_hash_or_row_write_leaves_no_sidecar(tmp_path, monkeypatch
     def broken(*a):
         raise ops.OpsError("read error")
     try:
+        real_seams = ops.seams_b3
         monkeypatch.setattr(ops, "seams_b3", broken)
         r = e.offload()
         assert not r.ok and "read error" in r.reason
         assert not os.path.exists(side) and st.get(e.db, e.row["id"])["state"] == "whole"
-        monkeypatch.undo()
+        monkeypatch.setattr(ops, "seams_b3", real_seams)  # not undo(): that drops the conftest env too
         real = st.upsert
 
         def upsert(db, row):
