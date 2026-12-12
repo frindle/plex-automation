@@ -164,3 +164,20 @@ def test_dts_hd_ma_in_the_second_bracket_is_lossless_and_commentaries_are_marked
     assert [(x["codec"], x["channels"], x["lossless"], x["commentary"]) for x in t] == [
         ("flac", 2, True, False), ("dts", 6, True, False), ("ac3", 2, False, True),
         ("ac3", 2, False, True)]
+
+
+def test_a_chapter_or_attachment_title_never_marks_the_last_sound_track_as_commentary():
+    text = """Input #0, matroska,webm, from 'pipe:0':
+  Duration: 01:38:00.00, start: 0.000000, bitrate: 1000 kb/s
+  Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 3840x2160
+  Stream #0:1(eng): Audio: truehd, 48000 Hz, 7.1, s32 (24 bit)
+  Stream #0:2: Attachment: ttf
+    Metadata:
+      title           : Commentary font
+  Chapters:
+    Chapter #0:0: start 0.000000, end 300.000000
+      Metadata:
+        title           : Commentary intro
+"""
+    f = probe.parse(text)
+    assert [t["commentary"] for t in f["audio_tracks"]] == [False]

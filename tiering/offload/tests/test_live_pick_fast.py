@@ -35,6 +35,12 @@ def test_a_sample_is_checked_not_every_article(tmp_path):
     assert len(set(c.asked[0])) == 50
 
 
+def test_a_short_run_of_lost_articles_is_always_in_the_sample(tmp_path):
+    # 500 articles, 50 asked: every 10th from a random start, so any 10 lost in a row are hit
+    for _ in range(40):
+        assert q.stat_sample(make_nzb(IDS), [("p", Chk(lack=IDS[237:247]))], str(tmp_path), n=50) == "missing"
+
+
 def test_a_small_nzb_is_checked_whole(tmp_path):
     c = Chk()
     assert q.stat_sample(make_nzb(IDS[:10]), [("p", c)], str(tmp_path), n=50) == "ok"

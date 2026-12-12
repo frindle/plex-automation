@@ -114,6 +114,10 @@ def parse(text: str) -> dict:
     for line in text.splitlines():
         s = _STREAM.search(line)
         if not s:
+            if re.match(r"\s*(Stream|Chapter) #", line):  # another kind of stream, or the chapters
+                cur = aud = None
+                in_video = False
+                continue
             if in_video and "dovi configuration record" in line.lower() and "dv" not in out["hdr"]:
                 out["hdr"].append("dv")
             t = _TITLE.match(line)

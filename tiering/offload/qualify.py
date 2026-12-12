@@ -431,7 +431,9 @@ def stat_sample(raw: bytes, providers, tmp_dir: str, dead: dict | None = None,
             pass
     if not ids:
         return "missing"
-    pick = ids if len(ids) <= n else random.sample(ids, n)
+    # every step-th id from a random start: any run of `step` or more lost articles is always hit
+    step = max(1, len(ids) // n)
+    pick = ids if len(ids) <= n else ids[random.randrange(step)::step][:n]
     for label, fn in providers:
         if label in dead:
             return "unchecked"
