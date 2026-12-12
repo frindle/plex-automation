@@ -1,0 +1,217 @@
+"""The original's subtitle packets for an offload's punched range, kept beside the stub.
+
+A live rebuild (livestitch) fills a lost stretch of the middle from another release. Video and
+audio come back re-encoded from that release, but a picture subtitle (PGS, VobSub, DVB) cannot be
+made from another release's, and another release's text subtitles may be timed or worded
+differently. Subtitle packets are small, so the offload keeps the original's packets for the
+punched range [lo, hi) and a rebuild puts them back exactly where they were.
+
+File layout: MAGIC, a 4-byte length and a JSON header, one record per packet (cluster position,
+track, ticks, duration or -1, length, data), the original's sha256 (32 bytes), then the blake3 of
+everything before it. The offload writes it as it reads the file, so no packet is held in memory.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+
+import blake3
+
+from . import stitch as sx
+
+MAGIC = b"tierfs-subs\x01"
+_REC = struct.Struct(">QHqqI")  # cluster position, track, ticks, duration ticks or -1, data length
+MAX_PENDING = 256 << 20  # bytes of one unfinished element held while reading
+
+
+def path_for(stub, id) -> str:
+    return os.path.join(os.path.dirname(stub) or ".", f".subs-{id}")
+
+
+def sub_tracks(path) -> dict:
+    """{track number: codec} of the file's subtitle tracks; {} for a file stitch cannot read"""
+    try:
+        m = sx.MkvLayout(path)
+    except Exception:  # noqa: BLE001  # not Matroska, or damaged: nothing to keep
+        return {}
+    try:
+        return {t["number"]: t["codec"] for t in m.tracks.values() if t["type"] == 17}
+    finally:
+        m.f.close()
+
+
+class Tap:
+    """Writes the packets of `tracks` in the clusters of [lo, hi) to `path` during one sequential
+    read of the file: call feed(off, blk) with every block in order, then commit(sha256), and
+    close() in any case. On anything it cannot take apart it sets err and keeps nothing."""
+
+    def __init__(self, lo: int, hi: int, tracks: dict, path: str):
+        self.lo, self.hi, self.tracks, self.path = lo, hi, dict(tracks), path
+        self.buf, self.base, self.err = bytearray(), lo, None
+        self.packets = self.bytes = 0
+        self.committed = False
+        self.h = blake3.blake3()
+        self.f = open(path + ".tmp", "wb")
+        hdr = json.dumps({"v": 1, "lo": lo, "hi": hi, "tracks": {str(k): v for k, v in self.tracks.items()}}).encode()
+        self._w(MAGIC + struct.pack(">I", len(hdr)) + hdr)
+
+    def _w(self, b):
+        self.f.write(b)
+        self.h.update(b)
+
+    def feed(self, off: int, blk: bytes) -> None:
+        if self.err is not None:
+            return
+        a, b = max(off, self.lo), min(off + len(blk), self.hi)
+        if a >= b:
+            return
+        if a != self.base + len(self.buf):
+            self._fail("the read skipped bytes")
+            return
+        self.buf += blk[a - off:b - off]
+        try:
+            self._drain()
+        except (ValueError, IndexError, OSError) as e:
+            self._fail(f"unreadable near {self.base}: {e}")
+
+    def commit(self, sha256: str) -> dict:
+        """Make the kept file final. Returns what was kept, or {"error": why} and keeps nothing."""
+        if self.err is None and (self.buf or self.base != self.hi):
+            self._fail("the read ended inside the range")
+        if self.err is None:
+            try:
+                self._w(bytes.fromhex(sha256))
+                self.f.write(self.h.digest())
+                self.f.flush()
+                os.fsync(self.f.fileno())
+                self.f.close()
+                os.replace(self.path + ".tmp", self.path)
+                fd = os.open(os.path.dirname(self.path) or ".", os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                self.committed = True
+            except (OSError, ValueError) as e:
+                self._fail(str(e))
+        if self.err is not None:
+            self.close()
+            return {"error": self.err[:200]}
+        return {"tracks": len(self.tracks), "packets": self.packets, "bytes": self.bytes}
+
+    def close(self) -> None:
+        """Drop the unfinished file (a committed one stays)."""
+        self.f.close()
+        if not self.committed:
+            for p in (self.path + ".tmp", self.path):
+                try:
+                    os.unlink(p)
+                except FileNotFoundError:
+                    pass
+
+    def _fail(self, why):
+        self.err, self.buf = why, bytearray()
+
+    def _drain(self):
+        buf, p = self.buf, 0
+        done = self.base + len(buf) == self.hi
+        while p < len(buf):
+            if len(buf) - p < 12 and not done:
+                break  # the next element's header may not be all here yet
+            eid, q = sx.read_id(buf, p)
+            size, q = sx.read_size(buf, q)
+            if size is None:
+                raise ValueError("element of unknown size")
+            end = q + size
+            if end > len(buf):
+                if done:
+                    raise ValueError("element runs past the range")
+                break
+            if eid == sx.CLUSTER:
+                self._cluster(buf, q, end, self.base + p)
+            p = end
+        del buf[:p]
+        self.base += p
+        if len(buf) > MAX_PENDING:
+            raise ValueError(f"an element larger than {MAX_PENDING >> 20} MiB")
+
+    def _cluster(self, buf, lo, hi, pos):
+        ts = None
+        for eid, ps, pe in sx.children(buf, lo, hi):
+            if eid == sx.TIMESTAMP:
+                ts = int.from_bytes(buf[ps:pe], "big")
+            elif eid == sx.SIMPLEBLOCK:
+                self._block(buf, ps, pe, None, ts, pos)
+            elif eid == sx.BLOCKGROUP:
+                blk = dur = None
+                for e, a, z in sx.children(buf, ps, pe):
+                    if e == sx.BLOCK:
+                        blk = (a, z)
+                    elif e == sx.BLOCKDUR:
+                        dur = int.from_bytes(buf[a:z], "big")
+                if blk:
+                    self._block(buf, blk[0], blk[1], dur, ts, pos)
+
+    def _block(self, buf, a, b, dur, ts, pos):
+        tr, p = sx.read_size(buf, a)
+        if tr not in self.tracks:
+            return
+        if ts is None:
+            raise ValueError("block before its cluster's timestamp")
+        if buf[p + 2] & 0x06:
+            raise ValueError("laced subtitle block")
+        rel = int.from_bytes(buf[p:p + 2], "big", signed=True)
+        data = buf[p + 3:b]
+        self._w(_REC.pack(pos, tr, ts + rel, -1 if dur is None else dur, len(data)) + data)
+        self.packets += 1
+        self.bytes += len(data)
+
+
+def load(path: str, lo: int, hi: int, sha256: str | None = None):
+    """({track: codec}, [(cluster position, track, ticks, duration or None, data)]) for the
+    clusters in [lo, hi); None when nothing was kept. ValueError when the file is damaged, was
+    kept for another file, or does not cover [lo, hi)."""
+    try:
+        f = open(path, "rb")
+    except FileNotFoundError:
+        return None
+    with f:
+        end = os.fstat(f.fileno()).st_size - 64
+        h = blake3.blake3()
+
+        def r(n):
+            b = f.read(n)
+            if len(b) != n:
+                raise ValueError("truncated")
+            h.update(b)
+            return b
+        if r(len(MAGIC)) != MAGIC:
+            raise ValueError("not a kept-subtitle file")
+        (n,) = struct.unpack(">I", r(4))
+        hd = json.loads(r(n))
+        if not hd["lo"] <= lo <= hi <= hd["hi"]:
+            raise ValueError("kept range does not cover the rebuild")
+        out = []
+        while f.tell() < end:
+            pos, tr, t, dur, ln = _REC.unpack(r(_REC.size))
+            data = r(ln)
+            if lo <= pos < hi:
+                out.append((pos, tr, t, None if dur < 0 else dur, data))
+        if f.tell() != end:
+            raise ValueError("truncated")
+        sha = r(32).hex()
+        if f.read() != h.digest():
+            raise ValueError("checksum differs")
+        if sha256 and sha != sha256:
+            raise ValueError("kept for another file")
+    return {int(k): v for k, v in hd["tracks"].items()}, out
+
+
+def remove(stub, id) -> None:
+    for p in (path_for(stub, id), path_for(stub, id) + ".tmp"):
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass

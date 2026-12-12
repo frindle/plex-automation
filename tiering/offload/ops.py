@@ -34,7 +34,7 @@ from typing import Callable, NamedTuple, Protocol
 
 import blake3
 
-from . import livestitch, paths
+from . import livestitch, paths, subkeep
 from . import state as st
 
 log = logging.getLogger("tiering.offload")
@@ -344,10 +344,10 @@ def _rm_our_symlink(tmp: str, id: str, lib: str) -> None:
             os.unlink(tmp)
 
 
-def _scan(path, size, head_len, tail_len) -> dict:
+def _scan(path, size, head_len, tail_len, tap=None) -> dict:
     """One sequential read: sha256 of the file, blake3 of head and tail, and
     the chunk list (blake3 per CHUNK_SIZE piece of the middle). Refuses if the
-    file changed while it was read."""
+    file changed while it was read. tap.feed(off, block) sees every block."""
     mid_end = size - tail_len
     sha, hb, tb = hashlib.sha256(), blake3.blake3(), blake3.blake3()
     chunks, cur, cur_len = [], None, 0
@@ -361,6 +361,8 @@ def _scan(path, size, head_len, tail_len) -> dict:
             if not blk:
                 raise OpsError(f"{path}: short read at {off}")
             sha.update(blk)
+            if tap is not None:
+                tap.feed(off, blk)
             if off < head_len:
                 hb.update(blk)
             elif off < mid_end:
@@ -924,6 +926,7 @@ def _abort_offload(db, id, reason, lib, stub, manifest_dir, step, to_whole=False
         _rm(manifest_path(manifest_dir, id))
         _rm(chunks_path(manifest_dir, id))
         _rm(fill_path(manifest_dir, id))
+        subkeep.remove(stub, id)
     if to_whole and not ours_link and not orphan:
         st.set_state(db, id, "whole", step=0, stub_path=None)
         st.log_event(db, id, "offload_aborted", {"at_step": step, "reason": reason})
@@ -994,23 +997,41 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
                      "exchange symlink -> %s, punch [%d, %d)", id, lib, stub, target,
                      lay.head_len, lst.st_size - lay.tail_len)
             return Result(True, state, step, "dry run", dry_run=True)
+        # the punch is cue-aligned when it can be; the same read keeps the subtitle packets
+        # of the punched range (subkeep), which a live rebuild cannot make from another release
+        cut = seam_cut(lib, lst.st_size, lay.head_len, lay.tail_len)
+        subs = subkeep.sub_tracks(lib) if cut else {}
+        subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
         try:
-            sc = _scan(lib, lst.st_size, lay.head_len, lay.tail_len)
+            tap = subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None
+        except OSError as e:
+            log.warning("%s: subtitles of the punched range not kept: %s", id, e)
+            tap = None
+        try:
+            sc = _scan(lib, lst.st_size, lay.head_len, lay.tail_len, tap=tap)
+            bad = ("L changed while hashing" if (sc["dev"], sc["ino"]) != (lst.st_dev, lst.st_ino)
+                   else "sha256 differs from the recorded value; file changed" if cur["sha256"] != sc["sha256"]
+                   else None)
+            # a rebuild leaves picture subtitles out, as before, when they could not be kept
+            kept = tap.commit(sc["sha256"]) if tap is not None and bad is None else None
         except OpsError as e:
-            return Result(False, state, step, str(e))
-        if (sc["dev"], sc["ino"]) != (lst.st_dev, lst.st_ino):
-            return Result(False, state, step, "L changed while hashing")
-        if cur["sha256"] != sc["sha256"]:
-            return Result(False, state, step, "sha256 differs from the recorded value; file changed")
+            bad = str(e)
+        finally:
+            if tap is not None:
+                tap.close()
+        if bad:
+            return Result(False, state, step, bad)
+        if kept and "error" in kept:
+            log.warning("%s: subtitles of the punched range not kept: %s", id, kept["error"])
         # head_b3/tail_b3 in the row may be left over from an earlier cycle; with the
         # same sha256 the fresh values are the truth and replace them below.
         for k in ("head_b3", "tail_b3"):
             if cur.get(k) and cur[k] != sc[k]:
                 log.warning("%s: stale %s in the row replaced by the fresh value", id, k)
-        cut = seam_cut(lib, sc["size"], lay.head_len, lay.tail_len)
         try:
             sb3 = seams_b3(lib, sc["size"], lay.head_len, lay.tail_len, *cut) if cut else None
         except OpsError as e:
+            subkeep.remove(stub, id)
             return Result(False, state, step, str(e))
         facts = {
             **{k: v for k, v in cur.items() if k in st.COLUMNS},
@@ -1022,8 +1043,13 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             "seams_b3": sb3,
             "dev": sc["dev"], "ino": sc["ino"], "state": "offloading", "step": 1,
         }
-        st.upsert(db, facts)
-        st.log_event(db, id, "offload_start", {"demote": _demote, "dev": sc["dev"], "ino": sc["ino"]})
+        try:
+            st.upsert(db, facts)
+        except BaseException:
+            subkeep.remove(stub, id)  # the row stays whole: nothing else would remove it
+            raise
+        st.log_event(db, id, "offload_start", {"demote": _demote, "dev": sc["dev"], "ino": sc["ino"],
+                                               **({"subs_kept": kept} if kept else {})})
         cur = st.get(db, id)
         step = 1
         if after_step:
@@ -1494,6 +1520,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             _rm(mpath)
             _rm(cpath)
             _rm(fpath)
+            subkeep.remove(stub, id)
             st.set_state(db, id, "whole", step=0, stub_path=None)
             st.log_event(db, id, "offload_aborted", {"at_step": step})
             return Result(True, "whole", 0, "offload aborted; file is whole")
@@ -1701,6 +1728,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     _point("promote.manifest_removed")
     _rm(cpath)
     _rm(fpath)
+    subkeep.remove(stub, id)
     _fsync_dir(os.path.dirname(lib) or ".")
     st.set_state(db, id, "whole", step=0, stub_path=None, head_b3=None, tail_b3=None,
                  last_ok_ts=time.time())

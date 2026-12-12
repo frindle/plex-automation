@@ -52,6 +52,7 @@ from urllib.parse import quote
 import blake3
 
 from . import stitch as sx
+from . import subkeep
 
 log = logging.getLogger("tiering.livestitch")
 
@@ -246,6 +247,7 @@ class Rescue:
         self.cs, self.n = chunk_size, n_chunks
         self.start, self.end = row["head_len"], row["size"] - row["tail_len"]
         self.size = row["size"]
+        self.sha = row.get("sha256")
         self.local_head = row.get("punch_lo") or self.start  # seams beside the head and tail are local
         self.local_tail = row.get("punch_hi") or self.end
         self._pick, self._want, self._enc = pick, want, encoder
@@ -514,9 +516,14 @@ class Rescue:
                 enc, preset = pick_encoder(m.tracks[m.vtrack]["codec"])
             finally:
                 m.f.close()
+        try:  # the original's subtitle packets of the stretch, kept at offload (picture ones cannot be remade)
+            subs = subkeep.load(subkeep.path_for(self.stub, self.id), job["A"], job["B"], self.sha)
+        except (OSError, ValueError) as e:
+            log.warning("kept subtitles of %s unusable: %s", self.id[:8], e)
+            subs = None
         a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
-                            video_preset=preset, out=self.work)
+                            video_preset=preset, out=self.work, subs=subs)
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
         rep: dict = {}
         t0 = time.monotonic()

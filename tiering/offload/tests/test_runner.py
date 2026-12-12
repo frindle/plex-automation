@@ -404,6 +404,15 @@ def test_demote_skips_gate_nlink_qualify_never_and_wanted(w):
     assert "adult" not in w.ops("demote") and "hot" not in w.ops("demote")
 
 
+
+def test_demote_skips_a_file_a_live_rebuild_could_not_fill(w):
+    w.row("mp4", 1, w.movie(1), "whole")
+    w.row("mkv", 2, w.movie(2), "whole")
+    w.runner.deps.rebuild_blockers = lambda p: "video codec V_AV1" if p.endswith("1.mkv") else None
+    w.run()
+    assert w.ops("demote") == ["mkv"]
+
+
 # ---------------------------------------------------------------- dry run
 
 
@@ -1463,3 +1472,8 @@ def test_the_demote_skip_reason_is_logged_when_it_changes_not_every_pass(tmp_pat
             w.run()
     assert caplog.text.count("demotes skipped: a demote or promote failed tonight (demote 0123abcd failed: refused)") == 1
     assert w.ops("demote") == []
+
+
+def test_the_rebuild_gate_is_on_unless_set_to_0():
+    assert runner.Config.from_env({"TIERING_DB": "/x.db"}).rebuild_gate is True
+    assert runner.Config.from_env({"TIERING_DB": "/x.db", "TIERING_REBUILD_GATE": "0"}).rebuild_gate is False
