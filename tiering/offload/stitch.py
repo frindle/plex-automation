@@ -1835,14 +1835,15 @@ def build_chunk(S, c):
     for i in range(i0, i1):
         iv = ivs[i]
         avail = iv["end_pos"] - iv["pos"]
-        tries = 0
+        tries, br = 0, (0 if S.copy_video else ch["bps"])
+        extra = len(S.end_extra) if i == len(ivs) - 1 else 0  # the original's parameter sets: not shrinkable
         while True:
             blob, blocks = interval_blob(iv["t"], vtn, vpk[i], S.aux_by[i], avail)
             if blob:
                 break
             tries += 1
             used = len(cluster_bytes(iv["t"], blocks))
-            vbytes = sum(len(d_) for _t, _k, d_ in vpk[i])
+            vbytes = sum(len(d_) for _t, _k, d_ in vpk[i]) - extra
             if S.copy_video or tries > MAX_RETRY:
                 raise Refuse("interval %d needs %d bytes, has %d (picture %d, other tracks %d; copy or %d retries)" % (
                     i, used, avail, vbytes, sum(len(x[2]) for x in S.aux_by[i]), MAX_RETRY))
@@ -1851,9 +1852,10 @@ def build_chunk(S, c):
             room_v = vbytes - (used - avail)
             if room_v <= 0 or dur_i <= 0:
                 raise Refuse("interval %d has no room for its picture (%d bytes over)" % (i, used - avail))
-            # this interval alone again, at the rate its picture must shrink to by what it measured
-            # (the encoder's rate control misses short intervals by more than a fixed step covers)
-            br = min(0.9 * room_v * 8 / dur_i, 0.85 * vbytes * 8 / dur_i)
+            # this interval alone again: the rate it was asked for, scaled by how far its picture
+            # missed the room (the encoder misses short intervals by more than a fixed step covers),
+            # and always at least 15% lower, so the retries converge
+            br *= min(0.85, 0.9 * room_v / vbytes)
             one = S.tmp("iv_%d.mkv" % i)
             S.timed(video_cmd(S.v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5, [],
                               one, frames=k1 - k0))

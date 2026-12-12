@@ -574,17 +574,17 @@ def test_packet_ticks_are_whole_ticks():
     assert st.packet_ticks(0, 1000000, [5]) == 1
 
 
-def _one_interval(tmp_path, monkeypatch, first_bytes, copy=False):
+def _one_interval(tmp_path, monkeypatch, first_bytes, copy=False, miss=1.3):
     """build_chunk on one 1 s cue interval of 24 frames with 100 kB of room. The chunk's encode
-    gives `first_bytes` of picture; an encode of the interval alone hits the rate it is asked for.
-    Returns (report, the rates the interval was encoded at again)."""
+    gives `first_bytes` of picture; an encode of the interval alone gives `miss` times the rate it
+    is asked for. Returns (report, the rates the interval was encoded at again)."""
     from fractions import Fraction
     from types import SimpleNamespace
     avail, rates, asked = 100_000, [], []
     monkeypatch.setattr(st, "video_cmd", lambda v, src, ss, dur, bps, *a, **k: ("enc", bps))
 
     def vpackets(S, path, slots):
-        total = first_bytes if len(asked) == 1 else int(asked[-1] / 8)
+        total = first_bytes if len(asked) == 1 else int(miss * asked[-1] / 8)
         n = len(slots)
         return [(t, i == 0, bytes(total // n)) for i, t in enumerate(slots)]
     monkeypatch.setattr(st, "vpackets", vpackets)
@@ -604,10 +604,13 @@ def _one_interval(tmp_path, monkeypatch, first_bytes, copy=False):
     return per, rates
 
 
-def test_an_interval_encoded_too_big_is_encoded_again_at_the_rate_its_overshoot_asks_for(tmp_path, monkeypatch):
-    per, rates = _one_interval(tmp_path, monkeypatch, 150_000)
-    assert per[0]["retries"] == 1 and len(rates) == 1  # a fixed 0.8 step needed two more encodes here
-    assert rates[0] <= 0.9 * 100_000 * 8
+@pytest.mark.parametrize("miss,retries", [(1.3, 1), (2.0, 2)])
+def test_an_interval_encoded_too_big_is_encoded_again_at_the_rate_its_overshoot_asks_for(tmp_path, monkeypatch,
+                                                                                         miss, retries):
+    per, rates = _one_interval(tmp_path, monkeypatch, 150_000, miss=miss)
+    # 1.3: a fixed 0.8 step from the chunk's 800 kb/s needs two retries; a rate that ignored the miss never fits
+    assert per[0]["retries"] == retries and len(rates) == retries
+    assert all(b < a * 0.86 for a, b in zip([800_000] + rates, rates))  # every retry asks for less
 
 
 def test_a_copied_picture_that_does_not_fit_is_refused_without_an_encode(tmp_path, monkeypatch):
