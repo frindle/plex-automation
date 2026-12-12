@@ -34,7 +34,7 @@ from typing import Callable, NamedTuple, Protocol
 
 import blake3
 
-from . import paths
+from . import livestitch, paths
 from . import state as st
 
 log = logging.getLogger("tiering.offload")
@@ -101,6 +101,7 @@ LOST_RELINK_NOTES = ("lost: re-download pending", "lost: re-download requested")
 LOST_PREFIX = "lost:"  # redownload.LOST_PREFIX: a row whose arr file record was deleted
 UNOBTAINABLE_REASONS = (REASON_CHUNK_MISMATCH, REASON_SHORT_REMOTE, REASON_UNREADABLE)
 WANT_SPAN = 64 * MIB  # a want inside the next 64 MiB does not move the fill cursor
+STITCH_WAIT_LINE_S = 2.0  # a `wait` fill line this often while a live stitch rebuilds
 DEFAULT_RETRY_S = 600.0
 DEFAULT_STREAM_FETCHES = 6  # chunks fetched at once while someone is watching the file
 MAX_STREAM_FETCHES = 32
@@ -392,18 +393,67 @@ def _sha256_file(path) -> str:
     return h.hexdigest()
 
 
-def _b3_range(path, offset: int, length: int, h=None) -> str:
+def _b3_range(path, offset: int, length: int, h=None, undo=None) -> str:
+    """blake3 of [offset, offset+length). `undo`: sorted [(position, byte)] put back over what
+    the file holds (the original bytes under a live stitch's patches)."""
     h = h or blake3.blake3()
     with open(path, "rb") as f:
         f.seek(offset)
-        left = length
+        left, pos = length, offset
         while left > 0:
             b = f.read(min(CHUNK, left))
             if not b:
                 raise OpsError(f"{path}: short read hashing range")
-            h.update(b)
+            h.update(_put_back(b, pos, undo) if undo else b)
             left -= len(b)
+            pos += len(b)
     return h.hexdigest()
+
+
+def _put_back(b: bytes, pos: int, undo) -> bytes:
+    """b (read at pos) with the undo bytes that fall in it put back"""
+    import bisect
+    i = bisect.bisect_left(undo, (pos, -1))
+    if i >= len(undo) or undo[i][0] >= pos + len(b):
+        return b
+    out = bytearray(b)
+    while i < len(undo) and undo[i][0] < pos + len(b):
+        out[undo[i][0] - pos] = undo[i][1]
+        i += 1
+    return bytes(out)
+
+
+def _stitch_problem(stub, row, mpath, cpath, spans, undo) -> str:
+    """"" when every byte of a stitched stub outside its rebuilt stretches is the original's,
+    with the original bytes put back under the patches: the ends hash to the manifest's and
+    every chunk no stretch touches to the chunk list. Else what differs."""
+    try:
+        with open(mpath) as f:
+            man = json.load(f)
+        with open(cpath, "rb") as f:
+            blob = f.read()
+    except (OSError, ValueError) as e:
+        return f"manifest or chunk list unreadable: {e}"
+    cs = int(man.get("chunk_size") or 0)
+    if cs <= 0 or blake3.blake3(blob).hexdigest() != man.get("chunks_b3"):
+        return "chunk list does not match the manifest"
+    size, hl, tl = row["size"], row["head_len"], row["tail_len"]
+    undo = sorted(undo)
+    if _b3_range(stub, 0, hl, undo=undo) != man.get("head_b3"):
+        return "head differs from the original"
+    if _b3_range(stub, size - tl, tl, undo=undo) != man.get("tail_b3"):
+        return "tail differs from the original"
+    with open(stub, "rb") as f:
+        for k in range(len(blob) // 32):
+            lo = hl + k * cs
+            hi = min(lo + cs, size - tl)
+            if any(lo < b and a < hi for a, b in spans):
+                continue  # a rebuilt stretch: no original to compare with
+            f.seek(lo)
+            data = f.read(hi - lo)
+            if len(data) != hi - lo or blake3.blake3(_put_back(data, lo, undo)).digest() != blob[32 * k:32 * k + 32]:
+                return f"chunk at {lo} differs from the original"
+    return ""
 
 
 def seam_cut(path, size: int, head_len: int, tail_len: int):
@@ -998,6 +1048,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
 
     # ---- step 2: hardlink L to the stub path (same inode that step 1 hashed)
     if step < 2:
+        livestitch.drop(stub, id)  # a fresh stub has no live stitch; an old record must not apply to it
         lst = os.lstat(lib)
         if not stat_mod.S_ISREG(lst.st_mode):
             return Result(False, state, step, "L is not a regular file at link step")
@@ -1267,6 +1318,7 @@ def promote(
     want: Callable[[], int | None] | None = None,
     urgent: Callable[[], bool] | None = None,
     pause: Callable[[], None] | None = None,
+    rescue=None,
 ) -> Result:
     """Fill the stub's middle from the remote (every chunk checked against the
     chunk list), verify sha256, swap it over L. On a mismatch nothing is
@@ -1279,13 +1331,18 @@ def promote(
     file) TIERING_PROMOTE_STREAM_FETCHES chunks are fetched at once, so the fill
     lines can land out of order; otherwise one at a time, and `pause()` is
     called before each chunk (it blocks while a watched file is being fetched).
-    `chunk` is kept for callers; one read is always one list chunk."""
+    `chunk` is kept for callers; one read is always one list chunk.
+
+    `rescue` (see _fill_middle) rebuilds a stretch whose chunks no copy can give from another
+    release (the live stitch). The stitched file then differs from the original inside the
+    stretch: step 2 checks every other byte against the manifest and the chunk list, and the
+    row takes the new sha256."""
     with _id_lock(db, id) as held:
         if not held:
             return Result(False, None, 0, _BUSY)
         try:
             return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
-                            urgent, pause)
+                            urgent, pause, rescue)
         except _StateMoved as e:  # someone else failed the row mid-promote: leave their mark
             cur = st.get(db, id) or {}
             return Result(False, cur.get("state"), int(cur.get("step") or 0), str(e))
@@ -1393,7 +1450,7 @@ def _env_s(name: str, default: float) -> float:
 
 
 def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=None, want=None,
-             urgent=None, pause=None) -> Result:
+             urgent=None, pause=None, rescue=None) -> Result:
     row = st.get(db, id)
     if row is None:
         return Result(False, None, 0, "unknown id")
@@ -1529,7 +1586,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         if fill_has_failed(fpath):
             _drop_failed_lines(fpath)
         # the stub's own head and tail must match the manifest before a whole-file fill is spent
-        bad = _stub_ends_problem(stub, man, size)
+        bad = _stub_ends_problem(stub, man, size, livestitch.undo(stub, id))
         if bad:
             res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step)
             if res is not None:
@@ -1544,7 +1601,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                                   "not enough free space beside the stub to fill the middle", step)
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
-                         urgent, pause)
+                         urgent, pause, rescue)
         except ChunkMismatch as e:
             _fail(db, id, f"chunk mismatch from the remote at offset {e.offset}; nothing swapped",
                   offset=e.offset)
@@ -1581,13 +1638,26 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     # ---- step 2: whole-file sha256
     if step < 2:
         got = _sha256_file(stub)
-        if got != row["sha256"]:
+        spans = livestitch.applied(stub, id) if got != row["sha256"] else []
+        why = _stitch_problem(stub, row, mpath, cpath, spans, livestitch.undo(stub, id)) if spans else ""
+        if got != row["sha256"] and (not spans or why):
             # The listed chunks cannot be trusted: a retry must refetch them, and
             # players waiting on this file must be told at once.
             _reset_failed(fpath, head_len)
+            livestitch.drop(stub, id)  # the refetch brings the original back: no stretch stands
             _fail(db, id, "sha256 mismatch after filling the stub; nothing swapped",
-                  expected=row["sha256"], got=got)
+                  expected=row["sha256"], got=got, **({"stitch": why} if why else {}))
             return Result(False, "failed", step, "sha256 mismatch")
+        if spans:
+            # a live stitch rebuilt these stretches from another release; everything else is the
+            # original's (checked above). The file is now this one. No release has its hash, so
+            # its next qualify finds no exact NZB and the background replace swaps a whole
+            # release in.
+            rep = (livestitch.load_state(stub, id) or {}).get("report") or []
+            if not st.update_if(db, id, "promoting", sha256=got):
+                raise _StateMoved("row left state promoting before the stitched sha256 was kept")
+            st.log_event(db, id, "stitched", {"ranges": spans, "was": row["sha256"], "report": rep})
+            row["sha256"] = got
         _record(db, id, 2, "promoting", after_step)
         step = 2
 
@@ -1628,6 +1698,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         os.unlink(stub)
         _point("promote.stub_unlinked")
     _fsync_dir(os.path.dirname(stub) or ".")  # the unlink is durable before state=whole
+    livestitch.drop(stub, id)
     _rm(mpath)
     _point("promote.manifest_removed")
     _rm(cpath)
@@ -1642,14 +1713,16 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     return Result(True, "whole", 5)
 
 
-def _stub_ends_problem(stub, man, size) -> str:
+def _stub_ends_problem(stub, man, size, undo=()) -> str:
     """"" when the stub's head and tail hash to the manifest's, else which end differs. A
-    stub that cannot be read is left to the fill, which reports it."""
+    stub that cannot be read is left to the fill, which reports it. `undo`: the original
+    bytes under a live stitch's patches, put back for the check."""
     try:
         hl, tl = int(man["head_len"]), int(man["tail_len"])
-        if _b3_range(stub, 0, hl) != man["head_b3"]:
+        undo = sorted(undo) or None
+        if _b3_range(stub, 0, hl, undo=undo) != man["head_b3"]:
             return "head"
-        if _b3_range(stub, size - tl, tl) != man["tail_b3"]:
+        if _b3_range(stub, size - tl, tl, undo=undo) != man["tail_b3"]:
             return "tail"
     except (KeyError, TypeError, ValueError, OSError, OpsError):
         return ""
@@ -2037,12 +2110,15 @@ def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
 
 
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
-                 urgent=None, pause=None):
+                 urgent=None, pause=None, rescue=None):
+    """`rescue(row, stub, fpath, chunk_size, n_chunks, want)`, when given, makes the live stitch
+    (livestitch.Rescue) that rebuilds a stretch whose chunks no copy can give, while someone
+    watches. Its chunks are not fetched; the fill ends when it has written them."""
     start, end = row["head_len"], row["size"] - row["tail_len"]
     n_chunks = len(digests)
     done = _read_fill(fpath, start, chunk_size, n_chunks)
     _drop_failed_lines(fpath)
-    fd = ffd = pool = None
+    fd = ffd = pool = resc = None
     abort = threading.Event()
     busy: dict = {}  # future -> chunk index, fetched by the pool, written here
     try:
@@ -2065,7 +2141,27 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         started: dict = {}  # future -> when it was sent
         hedged: set = set()  # chunks also asked of the twin
         cursor, last_want, first = 0, None, True
-        while len(done) < n_chunks:
+        if rescue is not None:
+            resc = rescue(row, stub, fpath, chunk_size, n_chunks, want)
+        owned: set = set()
+        last_wait = 0.0
+        while len(done) < n_chunks or (resc is not None and resc.pending()):
+            needed: list = []
+            if resc is not None:
+                err = resc.error()
+                if err is not None:  # the rebuild gave up: fail the file as without it
+                    dead = resc.dead_offsets()
+                    for o in dead:
+                        os.write(ffd, f"failed {o}\n".encode())
+                    raise ChunkMismatch(dead[0] if dead else start) from err
+                done |= resc.finished()
+                resc.seen(done)
+                owned, needed = resc.owned(), resc.needed()
+                if owned - done and not resc.pending():  # never expected: chunks nobody will write
+                    raise ChunkMismatch(start + min(owned - done) * chunk_size)
+                if resc.pending() and _mono() - last_wait >= STITCH_WAIT_LINE_S:
+                    os.write(ffd, b"wait\n")  # players keep waiting while the stretch is rebuilt
+                    last_wait = _mono()
             w = want() if want else None
             if w is not None and w != last_want:
                 last_want = w
@@ -2076,22 +2172,28 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     cursor = widx
                 first = False
             hot = bool(urgent and urgent())
-            if not hot and not busy and pause is not None:
+            if not hot and not busy and pause is not None and not (resc is not None and resc.active()):
                 pause()  # a promote nobody watches waits while a watched one runs
                 hot = bool(urgent and urgent())
             width = wide if hot else 1
             taken = set(busy.values())
-            while len(taken) < width and len(done) + len(taken) < n_chunks:
-                idx = cursor
-                while idx in done or idx in taken:  # first chunk at or after the cursor still to fetch
-                    idx = (idx + 1) % n_chunks
+            todo = n_chunks - len(done | taken | owned)
+            while len(taken) < width and todo > 0:
+                first_need = next((k for k in needed if k not in done and k not in taken and k not in owned), None)
+                if first_need is not None:
+                    idx = first_need  # what the rebuild reads around its stretch comes first
+                else:
+                    idx = cursor
+                    while idx in done or idx in taken or idx in owned:  # first chunk at or after the cursor still to fetch
+                        idx = (idx + 1) % n_chunks
+                    cursor = (idx + 1) % n_chunks
                 off = start + idx * chunk_size
                 fut = pool.submit(_fetch_chunk, reader, src, off,
                                   min(chunk_size, end - off), digests[idx], retry_s, abort)
                 busy[fut] = idx
                 started[fut] = _mono()
                 taken.add(idx)
-                cursor = (idx + 1) % n_chunks
+                todo -= 1
             if hot and hedge_s:
                 # someone is watching: a chunk that is slow on one copy is asked of the
                 # other too, and whichever brings it first (checked) is kept
@@ -2106,6 +2208,10 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         busy[h] = idx
                         started[h] = now
             tick = min(1.0, hedge_s) if hot and hedge_s else 1.0
+            if not busy:
+                if resc is not None:
+                    resc.idle(tick)  # only the rebuild is left
+                continue
             finished, _ = _wait_futures(list(busy), timeout=tick, return_when=FIRST_COMPLETED)
             for fut in sorted(finished, key=lambda f: busy[f]):
                 idx = busy.pop(fut)
@@ -2122,8 +2228,15 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                     off, type(e).__name__)
                         continue
                     if isinstance(e, ChunkMismatch):
+                        if resc is not None and (hot or resc.active()) and resc.take(idx):
+                            # no copy has it: the live stitch rebuilds the stretch around it
+                            log.warning("chunk at %d is gone from every copy; rebuilding its stretch", off)
+                            owned = resc.owned()
+                            continue
                         os.write(ffd, f"failed {off}\n".encode())
                     raise
+                if idx in owned:
+                    continue  # a rebuild took this chunk while it was out: the rebuild writes it
                 try:
                     view = memoryview(data)
                     w_ = 0
@@ -2142,6 +2255,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         abort.set()  # fetches still running stop at their next retry; their data is dropped
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
+        if resc is not None:
+            resc.close()
         for x in (fd, ffd):
             if x is not None:
                 os.close(x)

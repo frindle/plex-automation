@@ -378,12 +378,87 @@ def parse_cluster(buf):
     return ts, out
 
 
+class HttpFile:
+    """Read-only, seekable file over HTTP Range requests (the live stitch serves the replacement
+    from 127.0.0.1). Reads go through a small cache of 1 MiB blocks: the layout reads many
+    small headers."""
+
+    BLOCK = 1 << 20
+    KEEP = 8
+
+    def __init__(self, url, timeout=60):
+        import urllib.request
+        self._url, self._timeout, self._req = url, timeout, urllib.request
+        self._pos, self._cache = 0, {}
+        self.size = self._total()
+
+    def _get(self, lo, hi):
+        rq = self._req.Request(self._url, headers={"Range": "bytes=%d-%d" % (lo, hi - 1)})
+        with self._req.urlopen(rq, timeout=self._timeout) as r:
+            if r.status != 206:
+                raise ToolError("range read answered %d" % r.status)
+            return r.read(), r.headers.get("Content-Range", "")
+
+    def _total(self):
+        _, cr = self._get(0, 1)
+        try:
+            return int(cr.rsplit("/", 1)[1])
+        except (IndexError, ValueError):
+            raise ToolError("range read gave no total size") from None
+
+    def _block(self, k):
+        b = self._cache.get(k)
+        if b is None:
+            lo = k * self.BLOCK
+            b, _ = self._get(lo, min(self.size, lo + self.BLOCK))
+            if len(self._cache) >= self.KEEP:
+                self._cache.pop(next(iter(self._cache)))
+            self._cache[k] = b
+        return b
+
+    def seek(self, pos, whence=0):
+        self._pos = pos if whence == 0 else (self._pos + pos if whence == 1 else self.size + pos)
+        return self._pos
+
+    def tell(self):
+        return self._pos
+
+    def read(self, n=-1):
+        end = self.size if n is None or n < 0 else min(self.size, self._pos + n)
+        out = []
+        while self._pos < end:
+            k, o = divmod(self._pos, self.BLOCK)
+            piece = self._block(k)[o:o + end - self._pos]
+            if not piece:
+                break
+            out.append(piece)
+            self._pos += len(piece)
+        return b"".join(out)
+
+    def close(self):
+        self._cache.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _open_ro(path):
+    """(file object, size) of a local path or an http URL"""
+    if str(path).startswith(("http://", "https://")):
+        f = HttpFile(path)
+        return f, f.size
+    f = open(path, "rb")
+    return f, os.fstat(f.fileno()).st_size
+
+
 class MkvLayout:
     """Matroska container layer: header, tracks, cues, cluster reading, cluster packing."""
 
     def __init__(self, path):
-        self.f = open(path, "rb")
-        self.size = os.fstat(self.f.fileno()).st_size
+        self.f, self.size = _open_ro(path)
         head = self.f.read(64)
         if head[4:8] in (b"ftyp", b"moov", b"mdat"):
             raise Unsupported("mp4: not in this phase")
@@ -522,7 +597,8 @@ class Mp4Layout:
 
 
 def open_layout(path):
-    with open(path, "rb") as f:
+    f, _size = _open_ro(path)
+    with f:
         head = f.read(16)
     if head[4:8] in (b"ftyp", b"moov", b"mdat") or path.lower().endswith((".mp4", ".m4v", ".mov")):
         return Mp4Layout(path)
@@ -1021,6 +1097,8 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
         if v.get(k) and v[k] != "unknown":
             a += [flag, v[k]]
     hdr = v["hdr"]
+    if v.get("preset") and v["enc"] in ("libx264", "libx265"):
+        a += ["-preset", v["preset"]]
     if v["enc"] == "libx264":
         p = list(v["x264"])
         if hdr["master"]:
@@ -1464,7 +1542,7 @@ def plan(a, rep, work):
     fps = Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else Fraction(ovs.get("r_frame_rate", "24/1"))
     v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
-             range=ovs.get("color_range"), hdr=hdr, x264=[])
+             range=ovs.get("color_range"), hdr=hdr, x264=[], preset=getattr(a, "video_preset", None))
     rv = next((s for s in rstreams if s.get("codec_type") == "video"), {})
     if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer"):
         rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (

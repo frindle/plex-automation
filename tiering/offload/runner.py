@@ -531,6 +531,70 @@ def _arrs_from_env(cfg: Config):
     return arrs
 
 
+def _live_stitch(cfg):
+    """A LiveStitch for one promote, or None when it is off (TIERING_LIVE_STITCH=0, or a test
+    qualify factory)."""
+    if os.environ.get("TIERING_QUALIFY_FACTORY") or os.environ.get("TIERING_LIVE_STITCH") == "0":
+        return None
+    return LiveStitch(cfg)
+
+
+class LiveStitch:
+    """The live stitch for one promote (livestitch.Rescue): when a stretch of the middle is in
+    no copy at all and someone watches, a release of the same cut (substitute.choose: searched,
+    imported and probed like a background replace) is re-encoded into the original's layout
+    there. The pick runs in the rescue's thread on a connection of its own. `release()`, after
+    the promote finished, drops the imports it made from AltMount."""
+
+    def __init__(self, cfg):
+        self.cfg, self.used, self.d = cfg, [], None
+
+    def _deps(self):
+        if self.d is None:
+            from . import wiring
+            self.d = wiring.substitute_deps(self.cfg)
+        return self.d
+
+    def pick(self, remote=None):
+        from . import livestitch
+        from . import state as st
+        from . import substitute as sub
+        d = self._deps()
+        if remote:
+            try:
+                d.reader.size(remote)
+                return d.reader, remote
+            except Exception as e:  # noqa: BLE001  # gone from AltMount: pick again
+                log.warning("live stitch: the stored release cannot be read (%s); picking again",
+                            type(e).__name__)
+        db = st.open_existing_db(self.cfg.db)
+        try:
+            row = st.get(db, self.id) or self.row
+            res = sub.choose(db, row, d, apply=True)
+        finally:
+            db.close()
+        if not res.get("ok") or not res.get("remote"):
+            raise livestitch.RescueError(f"no release to rebuild from: {res.get('reason')}")
+        self.used.append(res["remote"])
+        return d.reader, res["remote"]
+
+    def make(self, row, stub, fpath, chunk_size, n_chunks, want):
+        from . import livestitch
+        self.id, self.row = row["id"], dict(row)
+        return livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want)
+
+    def release(self, db):
+        if not self.used:
+            return
+        from . import substitute as sub
+        try:
+            for job, rec in list(sub._imports(db).items()):
+                if rec.get("remote") in self.used:
+                    sub._refuse_import(db, self._deps(), job)
+        except Exception as e:  # noqa: BLE001  # the sweep retries refused ones
+            log.warning("live stitch: imports not dropped (%s)", type(e).__name__)
+
+
 def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     """Wire the real modules. Imported here so the runner imports without them.
     `short_lived`: a by-hand command that ends soon; a substitute it makes leaves its hash
@@ -546,8 +610,14 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
             reads.note()  # a whole-file read for a viewer: counted, never refused
         kw = {k: v for k, v in (("want", want), ("urgent", urgent), ("pause", pause))
               if v is not None and _takes(ops.promote, k)}
-        return ops.promote(db, row["id"], reader, apply=apply, manifest_dir=cfg.manifests,
-                           path_map=cfg.path_map, **kw)
+        rescue = _live_stitch(cfg) if apply else None
+        if rescue is not None:
+            kw["rescue"] = rescue.make
+        res = ops.promote(db, row["id"], reader, apply=apply, manifest_dir=cfg.manifests,
+                          path_map=cfg.path_map, **kw)
+        if rescue is not None and res.ok:
+            rescue.release(db)
+        return res
 
     def demote(db, row, apply, head_frac=None):
         # lib_path stays the share path; ops resolves the disk path and picks the stub
