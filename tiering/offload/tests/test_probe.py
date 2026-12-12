@@ -142,3 +142,25 @@ def test_side_data_of_a_later_stream_is_not_the_pictures():
 ])
 def test_video_codec(text, expect):
     assert probe.parse(text)["vcodec"] == expect
+
+
+# the planned release of row 1e5babf2 as ffmpeg printed it (job 1144): the DTS-HD MA profile is
+# the second bracket, and the commentaries are marked by disposition or only by their title
+ROW_1E5 = """Input #0, matroska,webm, from 'pipe:0':
+  Duration: 01:33:41.02, start: 0.000000, bitrate: N/A
+  Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 3840x2160, 23.98 fps (default)
+  Stream #0:1(eng): Audio: flac, 48000 Hz, stereo, s32 (24 bit)
+  Stream #0:2(eng): Audio: dts (dca) (DTS-HD MA), 48000 Hz, 5.1(side), s32p (24 bit) (default)
+  Stream #0:3(eng): Audio: ac3, 48000 Hz, stereo, fltp, 192 kb/s (comment)
+  Stream #0:4(eng): Audio: ac3, 48000 Hz, stereo, fltp, 192 kb/s
+    Metadata:
+      title           : Commentary with the writers
+  Stream #0:5(eng): Subtitle: subrip (srt)
+"""
+
+
+def test_dts_hd_ma_in_the_second_bracket_is_lossless_and_commentaries_are_marked():
+    t = probe.parse(ROW_1E5)["audio_tracks"]
+    assert [(x["codec"], x["channels"], x["lossless"], x["commentary"]) for x in t] == [
+        ("flac", 2, True, False), ("dts", 6, True, False), ("ac3", 2, False, True),
+        ("ac3", 2, False, True)]

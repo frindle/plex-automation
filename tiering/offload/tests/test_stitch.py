@@ -301,6 +301,27 @@ def test_pick_stream_language_and_fallback():
     assert st.pick_stream(streams, "subtitle", "eng", set())[0] is None
 
 
+def test_pick_stream_takes_the_surround_main_track_not_an_unused_stereo_one():
+    # the release of row 1e5babf2 (job 1144): FLAC stereo, DTS-HD MA 5.1, two AC-3 commentaries.
+    # Ours: DTS-HD MA 5.1 then an E-AC3 5.1 copy of the same mix, then a commentary.
+    def a(codec, ch, comment=False):
+        return {"codec_type": "audio", "codec_name": codec, "channels": ch,
+                "tags": {"language": "eng"}, "disposition": {"comment": int(comment)}}
+    streams = [{"codec_type": "video"}, a("flac", 2), a("dts", 6), a("ac3", 2, True), a("ac3", 2, True)]
+    used = set()
+    i, _ = st.pick_stream(streams, "audio", "eng", used, "dts", och=6)
+    assert i == 1
+    used.add(i)
+    i, _ = st.pick_stream(streams, "audio", "eng", used, "eac3", och=6)
+    assert i == 1  # the same 5.1 source again, never the stereo FLAC
+    i, _ = st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)
+    assert i == 2
+    used.add(i)
+    assert st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)[0] == 3
+    # a stereo track of ours still takes the unused stereo main track
+    assert st.pick_stream(streams, "audio", "eng", used, "aac", och=2)[0] == 0
+
+
 def test_audio_stored_ahead_of_the_keyframe_stays_in_its_cluster():
     # Cues at 1000 and 2000, gap ends at 3000. Like mkvmerge, each cluster holds the audio frames
     # (32 ticks apart) from 32 ticks before its keyframe on.

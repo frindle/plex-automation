@@ -195,26 +195,34 @@ def _tracks(f: dict) -> list:
 
 
 def audio_covered(own: list, new: list) -> str | None:
-    """None when every sound track of `own` has its own track in `new` in the same language
-    (an unlabelled one: any track left) with at least as many channels and, when ours is
-    lossless, a lossless codec too. Else why not. Channels that cannot be read on either side
-    are a difference: TrueHD 7.1 is never replaced by AAC 2.0 on a guess."""
-    left = list(new)
+    """None when every sound track of `own` is matched in `new` by a track in the same language
+    (an unlabelled one of ours: any language) with at least as many channels and, when ours is
+    lossless, a lossless codec too. Else why not. One main track of `new` may match several of
+    ours: a second copy of the same mix (an E-AC3 5.1 beside DTS-HD MA 5.1, a stereo downmix) is
+    nothing a viewer loses when a track as good is there. A commentary is content of its own:
+    each of ours needs a commentary of its own in `new`. Channels that cannot be read on either
+    side are a difference: TrueHD 7.1 is never replaced by AAC 2.0 on a guess."""
+    mains = [n for n in new if not n.get("commentary")]
+    comments = [n for n in new if n.get("commentary")]  # used up one for one
     order = sorted(own, key=lambda t: (t.get("lang") is None, -(t.get("channels") or 0)))
     for t in order:
-        pool = [n for n in left if t.get("lang") is None or n.get("lang") == t.get("lang")]
+        com = bool(t.get("commentary"))
+        kind = "commentary" if com else "sound"
+        what = t.get("lang") or "an unlabelled language"
+        pool = [n for n in (comments if com else mains)
+                if t.get("lang") is None or n.get("lang") == t.get("lang")]
+        if not pool:
+            return f"it has no {kind} track in {what}"
         if t.get("channels") is None:
             return "the channels of our own sound track cannot be read"
-        pool = [n for n in pool if n.get("channels") is not None]
-        good = [n for n in pool if n["channels"] >= t["channels"]
+        good = [n for n in pool if n.get("channels") is not None and n["channels"] >= t["channels"]
                 and (n.get("lossless") or not t.get("lossless"))]
         if not good:
-            what = t.get("lang") or "an unlabelled language"
-            return (f"its sound in {what} is worse than ours ({t['channels']} channels"
+            return (f"its {kind} in {what} is worse than ours ({t['channels']} channels"
                     f"{', lossless' if t.get('lossless') else ''}): fewer channels, a lossy codec "
                     "or not readable")
-        pick = min(good, key=lambda n: n["channels"])
-        left.remove(pick)
+        if com:
+            comments.remove(min(good, key=lambda n: n["channels"]))
     return None
 
 
@@ -257,8 +265,8 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
     as good as `own`, else why not. A fact that cannot be read counts as a difference: nothing
     is taken on a guess. The resolution is the class of its width and height together (a
     cropped scope picture is of the class of its width), and an unknown one on either side is
-    refused. HDR: every HDR layer we have (`hdr_kept`). Sound: every language we have, with at least as many channels and a lossless
-    codec where ours is. Subtitles are held to the same bar only when ours has any, and a forced
+    refused. HDR: every HDR layer we have (`hdr_kept`). Sound: every language and commentary we have, with at least as many
+    channels and a lossless codec where ours is (`audio_covered`). Subtitles are held to the same bar only when ours has any, and a forced
     subtitle track of ours (it translates the foreign-language parts) needs a forced track in the
     same language in `new`; if its subtitle streams cannot be read, that is refused too."""
     a, b = own.get("duration_s"), new.get("duration_s")
@@ -284,9 +292,7 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
         return "no sound track was found in it"
     if _first(own.get("audio")) != _first(new.get("audio")):
         return "its first sound track is in another language, or one of the two is not labelled"
-    if not _langs_covered(own.get("audio") or [], new.get("audio") or []):
-        return "it has fewer sound tracks, or lacks a language ours has"
-    bad = audio_covered(_tracks(own), _tracks(new))
+    bad = audio_covered(_tracks(own), _tracks(new))  # every language and commentary of ours
     if bad:
         return bad
     if not _langs_covered(own.get("subs") or [], new.get("subs") or []):

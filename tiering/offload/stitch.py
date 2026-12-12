@@ -1111,12 +1111,18 @@ def rebuild_blockers(path):
         m.f.close()
 
 
-def pick_stream(streams, kind, lang, used, ocodec=None, text_only=False):
-    """index within `kind` of the replacement stream for a track of language `lang`, plus a note"""
+def pick_stream(streams, kind, lang, used, ocodec=None, text_only=False, och=None, ocomment=False):
+    """index within `kind` of the replacement stream for a track of language `lang`, plus a note.
+    Of that language: a commentary for a commentary of ours (`ocomment`) and a main track for a
+    main track, then one with at least our `och` channels, then one not used yet, then our codec.
+    One stream may feed two of ours: its DTS-HD MA 5.1 makes our E-AC3 5.1 copy of the same mix,
+    not its stereo track."""
     cand = [(i, s) for i, s in enumerate(x for x in streams if x.get("codec_type") == kind)
             if not text_only or s.get("codec_name") in TEXT_NAMES]
     same = [(i, s) for i, s in cand if lang_key(s.get("tags", {}).get("language")) == lang]
-    same.sort(key=lambda c: (c[0] in used, c[1].get("codec_name") != ocodec))
+    same.sort(key=lambda c: (bool((c[1].get("disposition") or {}).get("comment")) != bool(ocomment),
+                             bool(och) and int(c[1].get("channels") or 0) < och,
+                             c[0] in used, c[1].get("codec_name") != ocodec))
     if same:
         return same[0][0], ""
     if cand and kind == "audio":
@@ -1559,7 +1565,10 @@ def plan(a, rep, work):
         elif t["number"] in kept:
             rsel[t["number"]] = (None, "")
         elif ty == 2:
-            i, note = pick_stream(rstreams, "audio", t["lang"], used[2], (oprof.get(t["number"]) or {}).get("codec_name"))
+            op = oprof.get(t["number"]) or {}
+            i, note = pick_stream(rstreams, "audio", t["lang"], used[2], op.get("codec_name"),
+                                  och=int(op.get("channels") or 0) or None,
+                                  ocomment=bool((op.get("disposition") or {}).get("comment")))
             rsel[t["number"]] = (i, note)
             used[2].add(i)
         elif ty == 17:
