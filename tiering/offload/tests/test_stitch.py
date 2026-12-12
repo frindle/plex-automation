@@ -1,0 +1,515 @@
+"""stitch.py proof tool: EBML primitives, Void padding, a synthetic segment, cluster writing, NAL
+helpers and the envelope alignment. Pure Python, no ffmpeg."""
+import os
+import random
+import struct
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import pytest  # noqa: E402
+from tiering.offload import stitch as st  # noqa: E402
+
+
+@pytest.mark.parametrize("v", [0, 1, 126, 127, 128, 16382, 16383, 2 ** 21, 2 ** 28 - 2, 2 ** 35])
+def test_size_round_trip(v):
+    b = st.enc_size(v)
+    assert st.read_size(b, 0) == (v, len(b))
+
+
+def test_vint_edges():
+    assert st.enc_size(126) == b"\xfe"
+    assert len(st.enc_size(127)) == 2           # all ones is "unknown", so 127 needs two bytes
+    assert st.enc_size(5, 4) == b"\x10\x00\x00\x05"
+    assert st.read_size(b"\xff", 0) == (None, 1)
+    assert st.read_size(b"\x01\xff\xff\xff\xff\xff\xff\xff", 0)[0] is None
+    with pytest.raises(ValueError):
+        st.vint_len(0)
+
+
+def test_ids():
+    assert st.read_id(st.enc_id(st.CLUSTER), 0) == (st.CLUSTER, 4)
+    assert st.read_id(st.enc_id(st.TSCALE), 0) == (st.TSCALE, 3)
+    assert st.enc_id(st.VOID) == b"\xec"
+
+
+@pytest.mark.parametrize("n", list(range(2, 21)) + [127, 128, 129, 130, 1000, 16383, 16384, 16385, 300000])
+def test_void_is_exact(n):
+    v = st.void(n)
+    assert len(v) == n
+    eid, p = st.read_id(v, 0)
+    size, p = st.read_size(v, p)
+    assert eid == st.VOID and p + size == n
+
+
+def test_void_one_byte_is_impossible():
+    with pytest.raises(ValueError):
+        st.void(1)
+
+
+@pytest.mark.parametrize("avail_extra", list(range(0, 24)) + [1000, 70000])
+def test_pack_fills_exactly(avail_extra):
+    blocks = [st.block_bytes(1, 0, True, b"x" * 50), st.block_bytes(2, 3, False, b"y" * 9)]
+    need = len(st.cluster_bytes(10, blocks))
+    out = st.pack_interval(10, blocks, need + avail_extra)
+    assert len(out) == need + avail_extra
+    assert st.pack_interval(10, blocks, need - 1) is None
+
+
+def test_cluster_round_trip():
+    blocks = [st.block_bytes(1, 0, True, b"key"), st.block_bytes(1, 40, False, b"delta"),
+              st.block_bytes(3, 5, False, b"hello", dur=2000)]
+    buf = st.cluster_bytes(123456, blocks)
+    eid, p = st.read_id(buf, 0)
+    size, p = st.read_size(buf, p)
+    assert eid == st.CLUSTER and p + size == len(buf)
+    ts, got = st.parse_cluster(buf[p:])
+    assert ts == 123456
+    assert got == [(1, 123456, True, b"key", None), (1, 123496, False, b"delta", None),
+                   (3, 123461, True, b"hello", 2000)]
+
+
+def _track(num, ty, codec, **kw):
+    p = st.element(st.TRACKNUMBER, st.uint(num)) + st.element(st.TRACKTYPE, st.uint(ty))
+    p += st.element(st.CODECID, codec.encode())
+    if "lang" in kw:
+        p += st.element(st.LANGUAGE, kw["lang"].encode())
+    if "dd" in kw:
+        p += st.element(st.DEFDUR, st.uint(kw["dd"]))
+    if "w" in kw:
+        p += st.element(st.VIDEO, st.element(st.PIXW, st.uint(kw["w"])) + st.element(st.PIXH, st.uint(kw["h"])))
+    if "ch" in kw:
+        p += st.element(st.AUDIO, st.element(st.SAMPFREQ, struct.pack(">d", 48000.0))
+                        + st.element(st.CHANNELS, st.uint(kw["ch"])))
+    if "cp" in kw:
+        p += st.element(st.CODECPRIVATE, kw["cp"])
+    return st.element(st.TRACKENTRY, p)
+
+
+def make_mkv(path, n_clusters=4):
+    ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
+    info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", 8000.0)))
+    tracks = st.element(st.TRACKS, _track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, dd=41708333)
+                        + _track(2, 2, "A_EAC3", lang="fre", ch=6) + _track(3, 17, "S_TEXT/UTF8", lang="eng"))
+    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
+                for i in range(n_clusters)]
+    # SeekHead and Cues have fixed sizes, so positions can be computed with placeholders
+    def seek(eid, pos):
+        return st.element(st.SEEK, st.element(st.SEEKID, st.enc_id(eid)) + st.element(st.SEEKPOS, st.uint(pos, 4)))
+
+    def seekhead(pi, pt, pc):
+        return st.element(st.SEEKHEAD, seek(st.INFO, pi) + seek(st.TRACKS, pt) + seek(st.CUES, pc))
+    sh_len = len(seekhead(0, 0, 0))
+    pos_info = sh_len
+    pos_tracks = pos_info + len(info)
+    pos_cl = pos_tracks + len(tracks)
+    rel, cur = [], pos_cl
+    for c in clusters:
+        rel.append(cur)
+        cur += len(c)
+    pos_cues = cur
+    cues = st.element(st.CUES, b"".join(
+        st.element(st.CUEPOINT, st.element(st.CUETIME, st.uint(i * 2000)) + st.element(
+            st.CUETRACKPOS, st.element(st.CUETRACK, st.uint(1)) + st.element(st.CUECLUSTERPOS, st.uint(r))))
+        for i, r in enumerate(rel)))
+    seg = seekhead(pos_info, pos_tracks, pos_cues) + info + tracks + b"".join(clusters) + cues
+    data = ebml + st.enc_id(st.SEGMENT) + st.enc_size(len(seg), 8) + seg
+    with open(path, "wb") as f:
+        f.write(data)
+    return len(ebml) + 4 + 8, rel
+
+
+def test_synthetic_segment_parses(tmp_path):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    m = st.MkvLayout(p)
+    assert m.seg == seg0 and m.scale == 1000000 and m.duration == 8000.0
+    assert m.tracks[1]["codec"] == "V_MPEGH/ISO/HEVC" and (m.tracks[1]["w"], m.tracks[1]["h"]) == (1920, 800)
+    assert m.tracks[1]["dd"] == 41708333
+    assert (m.tracks[2]["lang"], m.tracks[2]["ch"], m.tracks[2]["rate"]) == ("fra", 6, 48000.0)
+    assert m.first_cluster == seg0 + rel[0]
+    assert m.vcues() == [(i * 2000, seg0 + r) for i, r in enumerate(rel)]
+    got = list(m.clusters(seg0 + rel[1], seg0 + rel[3]))
+    assert [g[0] for g in got] == [seg0 + rel[1], seg0 + rel[2]]
+    assert got[0][3][0] == (1, 2000, True, b"k1", None)
+    # the same range read non-strictly up to the Cues stops cleanly
+    assert len(list(m.clusters(m.first_cluster, m.end, strict=False))) == 4
+
+
+def test_cluster_range_rejects_other_elements(tmp_path):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    m = st.MkvLayout(p)
+    with pytest.raises(st.Unsupported):
+        list(m.clusters(seg0 + rel[0], m.end))
+
+
+def test_mp4_is_not_this_phase(tmp_path):
+    p = tmp_path / "a.mp4"
+    p.write_bytes(b"\0\0\0\x18ftypisom" + b"\0" * 64)
+    with pytest.raises(st.Unsupported, match="mp4: not in this phase"):
+        st.open_layout(str(p))
+
+
+def test_gap_clusters_repacked_into_same_range(tmp_path):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    A, B = seg0 + rel[1], seg0 + rel[3]
+    avail_each = [rel[2] - rel[1], rel[3] - rel[2]]
+    new = b"".join(st.pack_interval(t, [st.block_bytes(1, 0, True, b"z" * 5)], n) for t, n in zip((2000, 4000), avail_each))
+    assert len(new) == B - A
+    data = bytearray(open(p, "rb").read())
+    data[A:B] = new
+    open(p, "wb").write(bytes(data))
+    m = st.MkvLayout(p)
+    assert [c[0] for c in m.clusters(A, B)] == [A, seg0 + rel[2]]
+    assert m.vcues()[1][1] == A
+
+
+def test_nal_length_conversion():
+    nals = [b"\x40\x01abc", b"\x42\x01" + b"z" * 300]
+    four = st.length_prefixed(nals, 4)
+    two = st.convert_nal_length(four, 4, 2)
+    assert two == st.length_prefixed(nals, 2)
+    assert st.convert_nal_length(two, 2, 4) == four
+    assert list(st.split_nals(four, 4)) == nals
+    with pytest.raises(ValueError):
+        st.convert_nal_length(four, 4, 1)
+    assert st.convert_nal_length(four, 4, 4) is four
+
+
+def test_cra_to_bla():
+    cra = bytes([21 << 1, 0x01]) + b"payload"
+    bla = st.cra_to_bla(cra)
+    assert bla[0] >> 1 == 16 and bla[1:] == cra[1:]
+    # forbidden bit and the layer id's high bit are kept
+    assert st.cra_to_bla(bytes([0x80 | (21 << 1) | 1, 0x09]))[0] == 0x80 | (16 << 1) | 1
+    idr = bytes([19 << 1, 1, 9])
+    assert st.cra_to_bla(idr) == idr
+    assert st.nal_class("V_MPEGH/ISO/HEVC", 21) == "CRA" and st.nal_class("V_MPEGH/ISO/HEVC", 19) == "IDR"
+    assert st.first_picture_nal("V_MPEGH/ISO/HEVC", st.length_prefixed([bytes([39 << 1, 1, 0]), cra], 4), 4) == 21
+
+
+def test_hvcc_and_avcc_parse():
+    vps, sps, pps = bytes([32 << 1, 1, 1]), bytes([33 << 1, 1, 2]), bytes([34 << 1, 1, 3])
+    hv = bytearray(22) + bytes([3])
+    hv[21] = 0xFC | 3
+    for t, n in ((32, vps), (33, sps), (34, pps)):
+        hv += bytes([0x80 | t]) + struct.pack(">H", 1) + struct.pack(">H", len(n)) + n
+    r = st.parse_cp("V_MPEGH/ISO/HEVC", bytes(hv))
+    assert r == {"nal_len": 4, "nals": [vps, sps, pps]}
+    s, p = bytes([0x67, 100, 0, 40]), bytes([0x68, 0xEE])
+    av = bytes([1, 100, 0, 40, 0xFC | 1, 0xE0 | 1]) + struct.pack(">H", len(s)) + s + b"\x01" + struct.pack(">H", len(p)) + p
+    assert st.parse_cp("V_MPEG4/ISO/AVC", av) == {"nal_len": 2, "nals": [s, p]}
+
+
+def test_h264_pps_flags():
+    # pps id 0, sps id 0, cabac 1, ..., weighted_pred 1, transform_8x8_mode 1
+    bits = "1110" "1111" "00" "111" "000" "1" "1"  # ... transform_8x8_mode, stop bit
+    bits += "0" * (-len(bits) % 8)
+    raw = bytes([0x68]) + int(bits, 2).to_bytes(len(bits) // 8, "big")
+    info = st.h264_pps_info(raw)
+    assert info.get("cabac") == 1 and info.get("weighted") == 1 and info.get("t8x8") == 1
+
+
+def test_alignment_finds_known_lag():
+    rng = random.Random(7)
+    sig = [abs(rng.gauss(0, 1)) * (1 + (i // 40) % 3) for i in range(3000)]
+    n, maxlag, start = 1200, 300, 800
+    a = sig[start:start + n]
+    for lag in (-250, -17, 0, 42, 299):
+        b = sig[start - lag - maxlag:start - lag - maxlag + n + 2 * maxlag]
+        got, score = st.best_lag(a, b, maxlag)
+        assert got == lag and score > 0.99
+    noise = [rng.random() for _ in range(n + 2 * maxlag)]
+    assert st.best_lag(a, noise, maxlag)[1] < 0.3
+
+
+def test_match_offsets_and_pool():
+    o = [(1.0, True, b"a", None), (2.0, False, b"b", None), (3.0, False, b"c", None)]
+    r = [(5.01, True, b"a", None), (6.01, False, b"b", None), (9.0, False, b"x", None)]
+    assert st.match_offsets(o, r, 4.0) == [pytest.approx(4.01), pytest.approx(4.01)]
+    assert st.pool([1, 3, 5, 7], 2) == [2.0, 6.0]
+
+
+def test_pick_stream_language_and_fallback():
+    streams = [{"codec_type": "video"}, {"codec_type": "audio", "codec_name": "ac3", "tags": {"language": "eng"}},
+               {"codec_type": "audio", "codec_name": "eac3", "tags": {"language": "fre"}}]
+    assert st.pick_stream(streams, "audio", "fra", set(), "eac3") == (1, "")
+    idx, note = st.pick_stream(streams, "audio", "deu", set())
+    assert idx == 0 and "first" in note
+    assert st.pick_stream(streams, "subtitle", "eng", set())[0] is None
+
+
+def test_audio_stored_ahead_of_the_keyframe_stays_in_its_cluster():
+    # Cues at 1000 and 2000, gap ends at 3000. Like mkvmerge, each cluster holds the audio frames
+    # (32 ticks apart) from 32 ticks before its keyframe on.
+    ivt, end_t = [1000, 2000], 3000
+    iv0 = [(1, 1000)] + [(2, t) for t in range(968, 1968, 32)]
+    iv1 = [(1, 2000)] + [(2, t) for t in range(1968, 2968, 32)]
+    lay = st.aux_layout([iv0, iv1], [(1, 3000), (2, 2968), (2, 3000)], 1, ivt, end_t)
+    assert lay[2] == (968, 2968, [968, 1968])
+    where = lambda t: st.place(2, t, lay, ivt, end_t, 2)  # noqa: E731
+    assert where(936) is None            # kept in the cluster before A
+    assert where(968) == 0 and where(1936) == 0
+    assert where(1968) == 1 and where(2936) == 1
+    assert where(2968) is None           # kept in the cluster at B
+    # a replacement packet 1 tick off the original's time lands in the same interval
+    assert where(967) == 0 and where(1967) == 1
+
+
+def test_track_without_packets_in_the_gap_splits_by_cue():
+    ivt, end_t = [1000, 2000], 3000
+    lay = st.aux_layout([[(1, 1000)], [(1, 2000)]], [], 1, ivt, end_t)
+    assert lay == {}
+    assert st.place(3, 1500, lay, ivt, end_t, 2) == 0
+    assert st.place(3, 2500, lay, ivt, end_t, 2) == 1
+    assert st.place(3, 3000, lay, ivt, end_t, 2) is None
+
+
+HEVC = "V_MPEGH/ISO/HEVC"
+
+
+def _au(*types, n=4):
+    """an HEVC access unit, length-prefixed, one NAL per type"""
+    return b"".join(st.length_prefixed([bytes([t << 1, 1]) + b"\x80payload"], n) for t in types)
+
+
+def test_retime_maps_by_display_rank():
+    # decode order I P B B -> display ranks 0 3 1 2
+    assert st.retime([0, 125, 42, 83], [1000, 1083, 1042, 1125]) == [1000, 1125, 1042, 1083]
+
+
+def test_retime_refuses_a_missing_frame():
+    with pytest.raises(st.ToolError):
+        st.retime([0, 42, 83], [1000, 1042, 1083, 1125])
+
+
+def test_bla_patches_every_cra_slice_and_nothing_else():
+    data = _au(35, 39, 21, 21)                  # AUD, SEI, two CRA slices
+    patches = st.bla_patches(data, 4)
+    assert len(patches) == 2
+    for off, nb in patches:
+        assert (data[off] >> 1) & 0x3F == 21
+        assert (nb >> 1) & 0x3F == 16           # BLA_W_LP
+        assert nb & 0x81 == data[off] & 0x81    # forbidden bit and layer-id bit kept
+
+
+def test_junction_at_b_drops_rasl_after_a_cra():
+    after = [(1000, _au(21)), (917, _au(8)), (958, _au(8)), (1083, _au(1)), (1042, _au(0))]
+    dropped, kept, patch, why = st.junction_at_b(HEVC, 4, after)
+    assert (dropped, kept, why) == ([917, 958], [], None)
+    assert len(patch) == 1
+
+
+def test_junction_at_b_keeps_radl_and_still_marks_the_cra():
+    after = [(1000, _au(21)), (958, _au(7)), (1042, _au(1))]
+    dropped, kept, patch, why = st.junction_at_b(HEVC, 4, after)
+    assert (dropped, kept, why) == ([], [958], None)
+    assert len(patch) == 1
+
+
+def test_junction_at_b_marks_a_cra_without_leading_pictures():
+    # proof 3: a CRA after rebuilt pictures took its picture order from them and displayed too early
+    after = [(1000, _au(21)), (1083, _au(1)), (1042, _au(0))]
+    dropped, kept, patch, why = st.junction_at_b(HEVC, 4, after)
+    assert (dropped, kept, why) == ([], [], None)
+    assert len(patch) == 1
+
+
+def test_junction_at_b_refuses_a_picture_that_is_not_a_random_access_point():
+    after = [(1000, _au(1)), (1042, _au(0))]
+    assert st.junction_at_b(HEVC, 4, after)[3]
+
+
+def test_bla_patches_clear_no_output_of_prior_pics():
+    data = st.length_prefixed([bytes([21 << 1, 1]) + b"\xc0payload"], 4)
+    patches = dict(st.bla_patches(data, 4))
+    assert patches[4] == 16 << 1
+    assert patches[6] == 0x80                   # first_slice_segment_in_pic_flag kept, the next bit cleared
+
+
+def test_junction_at_b_closed_gop_is_untouched():
+    after = [(1000, _au(19)), (1083, _au(1)), (1042, _au(0))]
+    assert st.junction_at_b(HEVC, 4, after) == ([], [], [], None)
+
+
+def test_junction_at_b_refuses_h264_open_gop():
+    nal = lambda t: st.length_prefixed([bytes([0x60 | t]) + b"\x88x"], 4)  # noqa: E731
+    after = [(1000, nal(1)), (958, nal(1))]
+    assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, after)[3]
+
+
+def test_junction_at_b_refuses_h264_non_idr_even_without_leading_pictures():
+    nal = lambda t: st.length_prefixed([bytes([0x60 | t]) + b"\x88x"], 4)  # noqa: E731
+    assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, [(1000, nal(1)), (1042, nal(1))])[3]
+    assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, [(1000, nal(5)), (1042, nal(1))]) == ([], [], [], None)
+
+
+def test_nvenc_gets_p010_for_10_bit():
+    assert st.nvenc_pix_fmt("yuv420p10le") == "p010le"
+    assert st.nvenc_pix_fmt("yuv420p") == "yuv420p"
+
+
+def test_frame_shift_finds_the_video_offset():
+    rnd = random.Random(7)
+    frames = [bytes(rnd.randrange(256) for _ in range(64)) for _ in range(40)]
+    step = 1001 / 24000
+    o = [(100 + i * step, frames[i + 10]) for i in range(20)]
+    r = [(88 + i * step, frames[i]) for i in range(40)]       # frame i+10 sits at 88 + (i+10)*step
+    off, margin = st.frame_shift(o, r, guess=-11.4, search=0.6)
+    assert off == pytest.approx(-12 + 10 * step, abs=1e-6)
+    assert margin > 1
+
+
+def test_video_cmd_forces_keyframes_by_frame_number():
+    v = dict(enc="hevc_nvenc", w=1920, h=1080, fps="24000/1001", pix_fmt="yuv420p", hdr={"master": None, "cll": None})
+    cmd = st.video_cmd(v, "in.mkv", 10.0, 5.0, 1e6, 2e6, 2e6, [0, 24, 48], "out.mkv", frames=72)
+    assert cmd[cmd.index("-force_key_frames") + 1] == "expr:eq(n,0)+eq(n,24)+eq(n,48)"
+    assert cmd[cmd.index("-frames:v") + 1] == "72"
+
+
+def test_same_outside_allows_only_the_patched_bytes(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(bytes(range(200)))
+    x = bytearray(range(200))
+    x[50:60] = b"\0" * 10       # inside the gap
+    x[150] = 7                  # outside: the patch
+    b.write_bytes(bytes(x))
+    assert st.same_outside(str(a), str(b), 50, 60, skip=[150])
+    assert not st.same_outside(str(a), str(b), 50, 60)
+
+
+def _cue(t, track, pos, rel=None, rel_len=2):
+    tp = st.element(st.CUETRACK, st.uint(track)) + st.element(st.CUECLUSTERPOS, st.uint(pos, 4))
+    if rel is not None:
+        tp += st.element(st.CUERELPOS, st.uint(rel, rel_len))
+    return st.element(st.CUEPOINT, st.element(st.CUETIME, st.uint(t)) + st.element(st.CUETRACKPOS, tp))
+
+
+def test_cue_refs_know_where_their_values_sit():
+    buf = _cue(4000, 3, 0x0102, rel=0x10) + _cue(2000, 1, 7)
+    refs = st.cue_refs(buf, base=500)
+    r = refs[0]
+    assert (r["t"], r["track"], r["pos"], r["rel"], r["pos_len"], r["rel_len"]) == (4000, 3, 0x0102, 0x10, 4, 2)
+    assert buf[r["pos_at"] - 500:r["pos_at"] - 500 + 4] == (0x0102).to_bytes(4, "big")
+    assert buf[r["rel_at"] - 500:r["rel_at"] - 500 + 2] == (0x10).to_bytes(2, "big")
+    assert refs[1]["rel"] is None and refs[1]["rel_at"] is None
+    assert st.parse_cues(buf) == [(2000, 1, 7), (4000, 3, 0x0102)]
+
+
+def test_cue_patches_point_cues_at_the_rebuilt_blocks():
+    seg, A = 100, 1000
+    c1 = st.pack_interval(2000, [st.block_bytes(2, 0, True, b"aud"), st.block_bytes(1, 0, True, b"key1"),
+                                 st.block_bytes(3, 500, True, b"sub", 900)], 80)
+    c2 = st.pack_interval(4000, [st.block_bytes(1, 0, True, b"key2")], 40)
+    gap = c1 + c2
+    B = A + len(gap)
+    idx = st.block_index(gap, A)
+    assert [(tr, t) for *_, tr, t in idx] == [(2, 2000), (1, 2000), (3, 2500), (1, 4000)]
+    cues = (_cue(2000, 1, A - seg, rel=0) + _cue(2500, 3, A - seg + 50, rel=0) + _cue(3000, 3, A - seg + 60, rel=0)
+            + _cue(4000, 1, A + len(c1) - seg, rel=0) + _cue(6000, 1, B - seg, rel=9))
+    base = B + 10
+    data = bytearray(base) + bytearray(cues)
+    refs = st.cue_refs(bytes(data[base:]), base)
+    patches, rep = st.cue_patches(refs, seg, A, B, idx)
+    for at, b in patches:
+        data[at] = b
+    got = {(r["t"], r["track"]): (r["pos"] + seg, r["rel"]) for r in st.cue_refs(bytes(data[base:]), base)}
+    cl1, cl2 = idx[0][0], idx[3][0]
+    rel_of = {(tr, t): ep - dp for _cp, dp, ep, tr, t in idx}
+    assert got[(2000, 1)] == (cl1, rel_of[(1, 2000)])          # video keyframe: same cluster, new offset
+    assert got[(2500, 3)] == (cl1, rel_of[(3, 2500)])          # subtitle cue moved off a cluster that is gone
+    assert got[(3000, 3)] == (cl1, rel_of[(2, 2000)])          # no such subtitle: first block of the cluster before
+    assert got[(4000, 1)] == (cl2, rel_of[(1, 4000)])
+    assert got[(6000, 1)] == (B, 9)                            # outside the gap: untouched
+    assert rep["in_gap"] == 4 and rep["unmatched"] == 1 and rep["with_rel"] == 4
+
+
+def test_cue_offset_too_big_for_its_field_points_at_the_first_block():
+    seg, A = 100, 1000
+    big = b"x" * 300  # pushes the subtitle block past what a 1-byte offset field can hold
+    c1 = st.pack_interval(2000, [st.block_bytes(1, 0, True, big), st.block_bytes(3, 500, True, b"sub", 900)], 400)
+    B = A + len(c1)
+    idx = st.block_index(c1, A)
+    rel_of = {(tr, t): ep - dp for _cp, dp, ep, tr, t in idx}
+    assert rel_of[(3, 2500)] > 255
+    cues = _cue(2500, 3, A - seg, rel=0, rel_len=1)  # the file stored this offset in one byte
+    base = B + 10
+    data = bytearray(base) + bytearray(cues)
+    refs = st.cue_refs(bytes(data[base:]), base)
+    assert refs[0]["rel_len"] == 1
+    patches, rep = st.cue_patches(refs, seg, A, B, idx)
+    for at, b in patches:
+        data[at] = b
+    r = st.cue_refs(bytes(data[base:]), base)[0]
+    assert (r["pos"] + seg, r["rel"]) == (idx[0][0], rel_of[(1, 2000)])
+    assert rep["rel_to_first"] == 1
+
+
+def test_cue_value_that_does_not_fit_is_refused():
+    with pytest.raises(st.Refuse):
+        st._fixed(0, 1, 5, 256)
+    assert st._fixed(10, 2, 5, 5) == []
+    assert st._fixed(10, 2, 5, 0x0102) == [(10, 1), (11, 2)]
+
+
+def test_crc_patch_matches_zlib(tmp_path):
+    import zlib
+    p = tmp_path / "f"
+    p.write_bytes(b"\0" * 6 + b"payload-after-crc")
+    assert st.crc_patch(str(p), (2, 6, 23)) == list(zip(range(2, 6), zlib.crc32(b"payload-after-crc").to_bytes(4, "little")))
+
+
+DD24 = 1e9 * 1001 / 24000  # ns per frame at 23.976
+
+
+@pytest.mark.parametrize("floor,ph", [(False, 0.0), (True, 3e5)])
+def test_grid_fit_finds_the_frame_grid_and_rebuilds_its_ticks(floor, ph):
+    ts = [int((ph + k * DD24) / 1e6 + (0 if floor else 0.5)) for k in range(400)]
+    fit = st.grid_fit(ts[:100] + ts[300:], DD24, 1e6)   # the middle is the lost gap
+    assert fit
+    assert st.grid_ticks(fit, 1e6, ts[0], ts[-1] + 1) == ts
+
+
+def test_grid_fit_refuses_a_rate_change():
+    ts = [round(k * DD24 / 1e6) for k in range(100)]
+    ts += [ts[-1] + round(k * 1e9 / 30 / 1e6) for k in range(1, 100)]
+    assert st.grid_fit(ts, DD24, 1e6) is None
+
+
+def test_lost_layout_takes_each_track_from_where_the_stored_packets_stop():
+    before = [(1, 0), (2, 0), (2, 32), (3, 10)]
+    after = [(1, 1000), (2, 990), (3, 1500)]
+    lay = st.lost_layout(before, after, 1, [100, 500], 1000, {2: 32}, {2})
+    assert lay[2] == (64, 990, [64, 490])     # audio: after the last stored frame; ahead of B like mkvmerge stores it
+    assert lay[3] == (100, 1500, [100, 500])  # subtitles: from the first cue, up to the next stored event
+    assert 1 not in lay
+    assert st.place(2, 970, lay, [100, 500], 1000, 1) == 1
+    assert st.place(2, 995, lay, [100, 500], 1000, 1) is None   # B's cluster already holds it
+
+
+def test_lost_copy_zeroes_only_the_gap(tmp_path):
+    src, dst = tmp_path / "a", tmp_path / "b"
+    data = bytes(random.Random(1).randrange(1, 256) for _ in range(5000))
+    src.write_bytes(data)
+    st.lost_copy(str(src), str(dst), 1000, 3000)
+    out = dst.read_bytes()
+    assert out[:1000] == data[:1000] and out[3000:] == data[3000:] and out[1000:3000] == bytes(2000)
+
+
+def test_chunk_ranges_close_at_the_chunk_length_and_fold_a_short_tail():
+    assert st.chunk_ranges([10] * 7, 30) == [(0, 3), (3, 7)]        # 10 s left over joins the chunk before
+    assert st.chunk_ranges([10] * 8, 30) == [(0, 3), (3, 6), (6, 8)]  # 20 s left over stands alone
+    assert st.chunk_ranges([45, 5], 30) == [(0, 2)]
+    assert st.chunk_ranges([5], 30) == [(0, 1)]
+
+
+def test_packet_ticks_are_whole_ticks():
+    # E-AC3 stored at alternating 31/32 ms steps: the median of an even count is 31.5, a packet time
+    # built from it would not be a tick
+    assert st.packet_ticks(0, 1000000, [0, 31, 63, 94, 126, 157, 189]) == 32
+    assert isinstance(st.packet_ticks(0, 1000000, [0, 31, 63, 95]), int)
+    assert st.packet_ticks(32000000, 1000000, []) == 32
+    assert st.packet_ticks(0, 1000000, [5]) == 1

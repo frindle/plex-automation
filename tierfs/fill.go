@@ -13,7 +13,10 @@ import (
 
 // fillView follows one <id>.fill file. The promote appends one decimal chunk
 // start per line after the chunk is on disk, and `failed <offset>` when it
-// gives up. The view only ever reads the new bytes.
+// gives up. A `wait` line lists nothing: the runner is rebuilding the middle
+// from another release (the live stitch) and the chunks come, so a player
+// keeps waiting instead of reading a remote that has nothing. The view only
+// ever reads the new bytes.
 type fillView struct {
 	path string
 
@@ -89,6 +92,9 @@ func (v *fillView) reset() {
 }
 
 func (v *fillView) addLine(line string) bool {
+	if line == "wait" {
+		return true
+	}
 	if rest, ok := strings.CutPrefix(line, "failed"); ok {
 		if _, err := strconv.ParseInt(strings.TrimSpace(rest), 10, 64); err == nil {
 			v.failed = true

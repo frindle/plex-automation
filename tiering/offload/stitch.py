@@ -1,0 +1,2027 @@
+"""PROOF TOOL, not wired into the runner: rebuild a byte range of a Matroska file from another upload.
+
+Idea: when the remote copy of an offloaded file dies, the player could keep reading the SAME file if
+the missing range [A,B) were filled with bytes rebuilt from a different upload of the same movie,
+packed into exactly that range so the original's seek index (Cues) and everything after still line up.
+This tool shows offline that this is possible. It writes `stitched.mkv` (original bytes, [A,B) replaced)
+plus `report.json`. With `--lost` it never reads [A,B): rates come from the intact minute before A, frame
+times from the constant frame grid around the gap, and the other tracks' ranges from the packets stored
+next to it. `--synth-lost` proves that: it builds from a copy with [A,B) zeroed and checks against the
+real original.
+
+Run (inside the container, cwd /app):
+  python3 -m offload.stitch --orig O.mkv --repl R.mkv --t0 600 --len 60 --out DIR
+  python3 -m offload.stitch --orig O.mkv --t0 600 --len 60 --out DIR --synth-shift 12 [--synth-copy] [--synth-lost]
+
+Per track the rebuild strategy is `copy` first (the replacement carries the same elementary stream:
+its packets are moved over untouched, which keeps Dolby Vision, Atmos, TrueHD, DTS-HD, PGS exactly)
+and `encode` as the fallback (re-encode to the original's format into the same byte budget).
+`report.json` lists per track what an encode loses. Containers: `MkvLayout` is the container layer
+(parse, cue positions, cluster packing with Void). `Mp4Layout` is the seam for a later phase
+(per-sample sizes from stsz, filler-NAL padding, frame types matched by a qpfile): "mp4: not in this
+phase". Stdlib plus the ffmpeg and ffprobe CLIs only.
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import hashlib
+import json
+import math
+import os
+import re
+import statistics
+import struct
+import subprocess
+import sys
+import time
+from collections import Counter
+from array import array
+from fractions import Fraction
+from operator import mul
+from types import SimpleNamespace
+
+NS = 1_000_000_000
+MIN_CONF = 0.35          # alignment refused below this normalised correlation
+MAX_DRIFT_S = 0.040      # audio offset after the gap may differ this much from the one before it
+MAX_RETRY = 5            # per-interval lower-bitrate re-encodes
+CHUNK_S = 30.0           # video is encoded in chunks of whole cue intervals, each at its own rate
+COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
+COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
+HASH_WINDOW_S = 60.0
+
+# EBML element ids
+EBML_HDR, SEGMENT, SEEKHEAD, SEEK, SEEKID, SEEKPOS = 0x1A45DFA3, 0x18538067, 0x114D9B74, 0x4DBB, 0x53AB, 0x53AC
+INFO, TSCALE, DURATION = 0x1549A966, 0x2AD7B1, 0x4489
+TRACKS, TRACKENTRY, TRACKNUMBER, TRACKTYPE, CODECID, CODECPRIVATE = 0x1654AE6B, 0xAE, 0xD7, 0x83, 0x86, 0x63A2
+DEFDUR, LANGUAGE, LANGBCP47, VIDEO, PIXW, PIXH = 0x23E383, 0x22B59C, 0x22B59D, 0xE0, 0xB0, 0xBA
+AUDIO, SAMPFREQ, CHANNELS = 0xE1, 0xB5, 0x9F
+CUES, CUEPOINT, CUETIME, CUETRACKPOS, CUETRACK, CUECLUSTERPOS = 0x1C53BB6B, 0xBB, 0xB3, 0xB7, 0xF7, 0xF1
+CUERELPOS, CUEBLOCKNUM = 0xF0, 0x5378
+CLUSTER, TIMESTAMP, SIMPLEBLOCK, BLOCKGROUP, BLOCK, BLOCKDUR, REFBLOCK = 0x1F43B675, 0xE7, 0xA3, 0xA0, 0xA1, 0x9B, 0xFB
+VOID, CRC32 = 0xEC, 0xBF
+
+
+class Unsupported(Exception):
+    pass
+
+
+class Refuse(Exception):
+    pass
+
+
+class ToolError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- EBML primitives
+
+def vint_len(b0: int) -> int:
+    if b0 == 0:
+        raise ValueError("bad vint")
+    return 9 - b0.bit_length()
+
+
+def read_id(buf, pos):
+    n = vint_len(buf[pos])
+    if n > 4 or pos + n > len(buf):
+        raise ValueError("bad element id")
+    return int.from_bytes(buf[pos:pos + n], "big"), pos + n
+
+
+def read_size(buf, pos):
+    """(value or None for unknown size, next pos)"""
+    n = vint_len(buf[pos])
+    if pos + n > len(buf):
+        raise ValueError("short vint")
+    v = int.from_bytes(buf[pos:pos + n], "big") & ((1 << (7 * n)) - 1)
+    return (None if v == (1 << (7 * n)) - 1 else v), pos + n
+
+
+def enc_size(v: int, minlen: int = 1) -> bytes:
+    n = minlen
+    while v >= (1 << (7 * n)) - 1:
+        n += 1
+    if n > 8:
+        raise ValueError("size too large")
+    return ((1 << (7 * n)) | v).to_bytes(n, "big")
+
+
+def enc_id(i: int) -> bytes:
+    return i.to_bytes((i.bit_length() + 7) // 8, "big")
+
+
+def uint(n: int, minlen: int = 1) -> bytes:
+    return n.to_bytes(max(minlen, (n.bit_length() + 7) // 8), "big")
+
+
+def element(eid: int, payload: bytes, size_len: int = 1) -> bytes:
+    return enc_id(eid) + enc_size(len(payload), size_len) + payload
+
+
+def void(n: int) -> bytes:
+    """An EBML Void element of exactly n bytes (n >= 2; no 1-byte element exists)."""
+    if n < 2:
+        raise ValueError("a Void is at least 2 bytes")
+    for ln in range(1, 9):
+        p = n - 1 - ln
+        if 0 <= p < (1 << (7 * ln)) - 1:
+            return b"\xec" + enc_size(p, ln) + bytes(p)
+    raise ValueError("void too large")
+
+
+def block_bytes(track: int, rel: int, key: bool, data: bytes, dur: int | None = None) -> bytes:
+    if not -32768 <= rel <= 32767:
+        raise ToolError("block time does not fit the cluster (%d ticks)" % rel)
+    hdr = enc_size(track) + struct.pack(">hB", rel, 0x80 if (key and dur is None) else 0)
+    if dur is None:
+        return element(SIMPLEBLOCK, hdr + data)
+    return element(BLOCKGROUP, element(BLOCK, hdr + data) + element(BLOCKDUR, uint(dur)))
+
+
+def cluster_bytes(ts: int, blocks: list, ts_len: int = 1) -> bytes:
+    return element(CLUSTER, element(TIMESTAMP, uint(ts, ts_len)) + b"".join(blocks), 4)
+
+
+def pack_interval(ts: int, blocks: list, avail: int):
+    """Cluster plus Void filling exactly `avail` bytes, or None when the cluster does not fit.
+    A remainder of 1 is impossible (a Void is >= 2 bytes), so the timestamp gets one more byte."""
+    c = cluster_bytes(ts, blocks)
+    rem = avail - len(c)
+    if rem < 0:
+        return None
+    if rem == 1:
+        c = cluster_bytes(ts, blocks, len(uint(ts)) + 1)
+        rem = 0
+    return c + (void(rem) if rem else b"")
+
+
+def block_index(buf, base):
+    """[(cluster_pos, cluster_data_pos, block_element_pos, track, abs_ticks)] of the clusters in buf, with
+    absolute positions when buf starts at file offset base"""
+    out, lo = [], 0
+    while lo < len(buf):
+        eid, p = read_id(buf, lo)
+        size, p = read_size(buf, p)
+        end = len(buf) if size is None else p + size
+        if eid == CLUSTER:
+            ts, q = 0, p
+            while q < end:
+                e, a = read_id(buf, q)
+                n, a = read_size(buf, a)
+                z = a + n
+                if e == TIMESTAMP:
+                    ts = _u(buf[a:z])
+                elif e in (SIMPLEBLOCK, BLOCKGROUP):
+                    blk = a if e == SIMPLEBLOCK else next((a2 for e2, a2, _ in children(buf, a, z) if e2 == BLOCK), None)
+                    if blk is not None:
+                        tr, r = read_size(buf, blk)
+                        out.append((base + lo, base + p, base + q, tr, ts + int.from_bytes(buf[r:r + 2], "big", signed=True)))
+                q = z
+        lo = end
+    return out
+
+
+def _fixed(at, ln, old, new):
+    """byte patches that store new in the ln-byte unsigned integer at offset at"""
+    if new >= 1 << (8 * ln):
+        raise Refuse("a cue entry has no room for its new value (%d bytes)" % ln)
+    if new == old:
+        return []
+    return [(at + i, b) for i, b in enumerate(new.to_bytes(ln, "big"))]
+
+
+def cue_patches(refs, seg, A, B, index):
+    """(byte patches, report) that point every cue whose cluster lies in [A, B) at the rebuilt block of its
+    track and time. A cue whose block is not in the rebuilt range (a subtitle the replacement lacks) points at
+    the first block of the last rebuilt cluster that starts at or before its time."""
+    by, firsts, first_of = {}, [], {}
+    for cp, dp, ep, tr, t in index:
+        by.setdefault((tr, t), (cp, dp, ep))
+        if not firsts or firsts[-1][0] != cp:
+            firsts.append((cp, dp, ep, t))
+            first_of[cp] = (cp, dp, ep)
+    patches, rep = [], {"in_gap": 0, "moved": 0, "unmatched": 0, "with_rel": 0, "block_number": 0,
+                        "rel_to_first": 0}
+    for r in refs:
+        if not A <= seg + r["pos"] < B:
+            continue
+        rep["in_gap"] += 1
+        rep["with_rel"] += r["rel"] is not None
+        rep["block_number"] += r["block_num"]
+        hit = by.get((r["track"], r["t"]))
+        if hit is None:
+            rep["unmatched"] += 1
+            hit = next((f[:3] for f in reversed(firsts) if f[3] <= r["t"]), firsts[0][:3])
+        cp, dp, ep = hit
+        if r["rel_at"] is not None and ep - dp >= 1 << (8 * r["rel_len"]):
+            # The block sits too deep in its cluster for this cue's offset field (a copied
+            # cluster can be bigger than the one it replaced): point at the cluster's first
+            # block instead, as for a cue whose block is gone. A player seeks by the cluster.
+            cp, dp, ep = first_of[cp]
+            rep["rel_to_first"] += 1
+        one = _fixed(r["pos_at"], r["pos_len"], r["pos"], cp - seg)
+        if r["rel_at"] is not None:
+            one += _fixed(r["rel_at"], r["rel_len"], r["rel"], ep - dp)
+        rep["moved"] += bool(one)
+        patches += one
+    return patches, rep
+
+
+def write_patches(path, patches):
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        for pos, nb in patches:
+            os.pwrite(fd, bytes([nb]), pos)
+    finally:
+        os.close(fd)
+
+
+def crc_patch(path, crc):
+    """byte patches that refresh a level-1 CRC-32 (payload [a, b), covering [b, end)) after other patches"""
+    import zlib
+    a, b, end = crc
+    with open(path, "rb") as f:
+        f.seek(b)
+        v = zlib.crc32(f.read(end - b))
+    return list(zip(range(a, b), v.to_bytes(4, "little")))
+
+
+def children(buf, lo=0, hi=None):
+    """(id, payload_start, payload_end) of the elements in buf[lo:hi]; unknown size runs to hi."""
+    hi = len(buf) if hi is None else hi
+    while lo < hi:
+        eid, p = read_id(buf, lo)
+        size, p = read_size(buf, p)
+        end = hi if size is None else p + size
+        if end > hi:
+            raise ValueError("element overruns its parent")
+        yield eid, p, end
+        lo = end
+
+
+def _u(b) -> int:
+    return int.from_bytes(b, "big")
+
+
+def _f(b) -> float:
+    return struct.unpack(">f" if len(b) == 4 else ">d", b)[0] if len(b) in (4, 8) else 0.0
+
+
+_LANG = {"en": "eng", "fr": "fra", "fre": "fra", "de": "deu", "ger": "deu", "es": "spa", "it": "ita", "ja": "jpn",
+         "pt": "por", "ru": "rus", "zh": "zho", "chi": "zho", "ko": "kor", "nl": "nld", "dut": "nld"}
+
+
+def lang_key(s) -> str:
+    s = (s or "und").lower().split("-")[0]
+    return _LANG.get(s, s)
+
+
+def parse_tracks(buf) -> dict:
+    out = {}
+    for eid, ps, pe in children(buf):
+        if eid != TRACKENTRY:
+            continue
+        t = dict(number=0, type=0, codec="", private=b"", lang="eng", dd=0, w=0, h=0, rate=0.0, ch=1)
+        for e, a, b in children(buf, ps, pe):
+            if e == TRACKNUMBER:
+                t["number"] = _u(buf[a:b])
+            elif e == TRACKTYPE:
+                t["type"] = _u(buf[a:b])
+            elif e == CODECID:
+                t["codec"] = bytes(buf[a:b]).decode("ascii", "replace")
+            elif e == CODECPRIVATE:
+                t["private"] = bytes(buf[a:b])
+            elif e == DEFDUR:
+                t["dd"] = _u(buf[a:b])
+            elif e in (LANGUAGE, LANGBCP47):
+                t["lang"] = lang_key(bytes(buf[a:b]).decode("ascii", "replace").strip("\0"))
+            elif e == VIDEO:
+                for e2, a2, b2 in children(buf, a, b):
+                    if e2 == PIXW:
+                        t["w"] = _u(buf[a2:b2])
+                    elif e2 == PIXH:
+                        t["h"] = _u(buf[a2:b2])
+            elif e == AUDIO:
+                for e2, a2, b2 in children(buf, a, b):
+                    if e2 == SAMPFREQ:
+                        t["rate"] = _f(buf[a2:b2])
+                    elif e2 == CHANNELS:
+                        t["ch"] = _u(buf[a2:b2])
+        out[t["number"]] = t
+    return out
+
+
+def cue_refs(buf, base=0) -> list:
+    """every CueTrackPositions as a dict: t, track, pos (cluster position relative to the segment data),
+    rel (CueRelativePosition or None), and where their payloads sit (absolute when buf starts at file
+    offset base) so they can be rewritten in place"""
+    out = []
+    for eid, ps, pe in children(buf):
+        if eid != CUEPOINT:
+            continue
+        t, tps = 0, []
+        for e, a, b in children(buf, ps, pe):
+            if e == CUETIME:
+                t = _u(buf[a:b])
+            elif e == CUETRACKPOS:
+                r = dict(track=0, pos=None, pos_at=None, pos_len=0, rel=None, rel_at=None, rel_len=0, block_num=False)
+                for e2, a2, b2 in children(buf, a, b):
+                    if e2 == CUETRACK:
+                        r["track"] = _u(buf[a2:b2])
+                    elif e2 == CUECLUSTERPOS:
+                        r.update(pos=_u(buf[a2:b2]), pos_at=base + a2, pos_len=b2 - a2)
+                    elif e2 == CUERELPOS:
+                        r.update(rel=_u(buf[a2:b2]), rel_at=base + a2, rel_len=b2 - a2)
+                    elif e2 == CUEBLOCKNUM:
+                        r["block_num"] = True
+                if r["pos"] is not None:
+                    tps.append(r)
+        for r in tps:
+            r["t"] = t
+        out += tps
+    return out
+
+
+def parse_cues(buf) -> list:
+    """[(time_ticks, track, cluster_position_relative_to_segment_data)] sorted by time"""
+    return sorted((r["t"], r["track"], r["pos"]) for r in cue_refs(buf))
+
+
+def parse_cluster(buf):
+    """(cluster timestamp, [(track, abs_ticks, key, data, duration_ticks or None)])"""
+    ts, out = 0, []
+
+    def blk(a, b, dur, key):
+        tr, p = read_size(buf, a)
+        rel = int.from_bytes(buf[p:p + 2], "big", signed=True)
+        fl = buf[p + 2]
+        return (tr, ts + rel, bool(fl & 0x80) if key is None else key, bytes(buf[p + 3:b]), dur)
+
+    for eid, ps, pe in children(buf):
+        if eid == TIMESTAMP:
+            ts = _u(buf[ps:pe])
+        elif eid == SIMPLEBLOCK:
+            out.append(blk(ps, pe, None, None))
+        elif eid == BLOCKGROUP:
+            b = dur = None
+            ref = False
+            for e, a, z in children(buf, ps, pe):
+                if e == BLOCK:
+                    b = (a, z)
+                elif e == BLOCKDUR:
+                    dur = _u(buf[a:z])
+                elif e == REFBLOCK:
+                    ref = True
+            if b:
+                out.append(blk(b[0], b[1], dur, not ref))
+    return ts, out
+
+
+class HttpFile:
+    """Read-only, seekable file over HTTP Range requests (the live stitch serves the replacement
+    from 127.0.0.1). Reads go through a small cache of 1 MiB blocks: the layout reads many
+    small headers."""
+
+    BLOCK = 1 << 20
+    KEEP = 8
+
+    def __init__(self, url, timeout=60):
+        import urllib.request
+        self._url, self._timeout, self._req = url, timeout, urllib.request
+        self._pos, self._cache = 0, {}
+        self.size = self._total()
+
+    def _get(self, lo, hi):
+        rq = self._req.Request(self._url, headers={"Range": "bytes=%d-%d" % (lo, hi - 1)})
+        with self._req.urlopen(rq, timeout=self._timeout) as r:
+            if r.status != 206:
+                raise ToolError("range read answered %d" % r.status)
+            return r.read(), r.headers.get("Content-Range", "")
+
+    def _total(self):
+        _, cr = self._get(0, 1)
+        try:
+            return int(cr.rsplit("/", 1)[1])
+        except (IndexError, ValueError):
+            raise ToolError("range read gave no total size") from None
+
+    def _block(self, k):
+        b = self._cache.get(k)
+        if b is None:
+            lo = k * self.BLOCK
+            b, _ = self._get(lo, min(self.size, lo + self.BLOCK))
+            if len(self._cache) >= self.KEEP:
+                self._cache.pop(next(iter(self._cache)))
+            self._cache[k] = b
+        return b
+
+    def seek(self, pos, whence=0):
+        self._pos = pos if whence == 0 else (self._pos + pos if whence == 1 else self.size + pos)
+        return self._pos
+
+    def tell(self):
+        return self._pos
+
+    def read(self, n=-1):
+        end = self.size if n is None or n < 0 else min(self.size, self._pos + n)
+        out = []
+        while self._pos < end:
+            k, o = divmod(self._pos, self.BLOCK)
+            piece = self._block(k)[o:o + end - self._pos]
+            if not piece:
+                break
+            out.append(piece)
+            self._pos += len(piece)
+        return b"".join(out)
+
+    def close(self):
+        self._cache.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _open_ro(path):
+    """(file object, size) of a local path or an http URL"""
+    if str(path).startswith(("http://", "https://")):
+        f = HttpFile(path)
+        return f, f.size
+    f = open(path, "rb")
+    return f, os.fstat(f.fileno()).st_size
+
+
+class MkvLayout:
+    """Matroska container layer: header, tracks, cues, cluster reading, cluster packing."""
+
+    def __init__(self, path):
+        self.f, self.size = _open_ro(path)
+        head = self.f.read(64)
+        if head[4:8] in (b"ftyp", b"moov", b"mdat"):
+            raise Unsupported("mp4: not in this phase")
+        try:
+            eid, p = read_id(head, 0)
+            sz, p = read_size(head, p)
+        except (ValueError, IndexError):
+            raise Unsupported("not matroska") from None
+        if eid != EBML_HDR or sz is None:
+            raise Unsupported("not matroska")
+        self.f.seek(p + sz)
+        h = self.f.read(16)
+        sid, q = read_id(h, 0)
+        ssz, q = read_size(h, q)
+        if sid != SEGMENT:
+            raise Unsupported("no segment")
+        self.seg = p + sz + q
+        self.end = self.size if ssz is None else min(self.size, self.seg + ssz)
+        self.scale, self.duration, self.tracks, self.cues, self.first_cluster = 1_000_000, 0.0, {}, [], None
+        self.cue_refs, self.cues_crc = [], None
+        self._load()
+        vt = sorted(t["number"] for t in self.tracks.values() if t["type"] == 1)
+        self.vtrack = vt[0] if vt else None
+
+    def _read(self, pos, n):
+        self.f.seek(pos)
+        return self.f.read(n)
+
+    def level1(self):
+        pos = self.seg
+        while pos < self.end:
+            h = self._read(pos, 16)
+            if len(h) < 2:
+                return
+            eid, p = read_id(h, 0)
+            size, p = read_size(h, p)
+            yield eid, pos, pos + p, size
+            if size is None:
+                return
+            pos += p + size
+
+    def _load(self):
+        found, seek = {}, {}
+        for eid, hs, ps, size in self.level1():
+            if eid == SEEKHEAD:
+                for e, a, b in children(self._read(ps, size)):
+                    if e == SEEK:
+                        buf = self._read(ps, size)
+                        sid = spos = None
+                        for e2, a2, b2 in children(buf, a, b):
+                            if e2 == SEEKID:
+                                sid = _u(buf[a2:b2])
+                            elif e2 == SEEKPOS:
+                                spos = _u(buf[a2:b2])
+                        if sid is not None and spos is not None:
+                            seek[sid] = self.seg + spos
+            elif eid in (INFO, TRACKS, CUES):
+                found.setdefault(eid, (ps, size))
+            elif eid == CLUSTER:
+                if self.first_cluster is None:
+                    self.first_cluster = hs
+                if INFO in found and TRACKS in found and (CUES in found or CUES in seek):
+                    break
+        for eid in (INFO, TRACKS, CUES):
+            if eid not in found and eid in seek:
+                h = self._read(seek[eid], 16)
+                _, p = read_id(h, 0)
+                size, p = read_size(h, p)
+                found[eid] = (seek[eid] + p, size)
+        if INFO in found:
+            ps, n = found[INFO]
+            buf = self._read(ps, n)
+            for e, a, b in children(buf):
+                if e == TSCALE:
+                    self.scale = _u(buf[a:b])
+                elif e == DURATION:
+                    self.duration = _f(buf[a:b])
+        if TRACKS in found:
+            self.tracks = parse_tracks(self._read(*found[TRACKS]))
+        if CUES in found:
+            ps, n = found[CUES]
+            buf = self._read(ps, n)
+            self.cue_refs = cue_refs(buf, ps)
+            self.cues = sorted((r["t"], r["track"], r["pos"]) for r in self.cue_refs)
+            first = next(children(buf), None)
+            if first and first[0] == CRC32:
+                self.cues_crc = (ps + first[1], ps + first[2], ps + n)  # crc payload, covered range end
+
+    def vcues(self):
+        """[(time_ticks, absolute cluster position)] of the first video track, one per cluster"""
+        out, seen = [], set()
+        for t, tr, pos in self.cues:
+            if tr in (self.vtrack, 0) and pos not in seen:
+                seen.add(pos)
+                out.append((t, self.seg + pos))
+        return out
+
+    def _find(self, needle, lo, hi):
+        pos = lo
+        while pos < hi:
+            buf = self._read(pos, (1 << 20) + len(needle))
+            i = buf.find(needle)
+            if i >= 0 and pos + i < hi:
+                return pos + i
+            if not buf:
+                break
+            pos += 1 << 20
+        return hi
+
+    def clusters(self, lo, hi, strict=True):
+        """yield (pos, end, cluster_ts, blocks) for the clusters in [lo, hi)"""
+        pos = lo
+        while pos < hi:
+            h = self._read(pos, 16)
+            eid, p = read_id(h, 0)
+            size, p = read_size(h, p)
+            end = self._find(enc_id(CLUSTER), pos + p, hi) if size is None else pos + p + size
+            if eid == CLUSTER:
+                ts, blocks = parse_cluster(self._read(pos + p, end - pos - p))
+                yield pos, end, ts, blocks
+            elif eid not in (VOID, CRC32):
+                if strict:
+                    raise Unsupported("non-cluster element in range")
+                return
+            pos = end
+
+    pack = staticmethod(pack_interval)
+
+
+class Mp4Layout:
+    """Seam for the MP4 phase (exact per-sample sizes from stsz, filler-NAL padding, frame types
+    matched with an x264/x265 qpfile). Not in this phase."""
+
+    def __init__(self, path):
+        raise Unsupported("mp4: not in this phase")
+
+
+def open_layout(path):
+    f, _size = _open_ro(path)
+    with f:
+        head = f.read(16)
+    if head[4:8] in (b"ftyp", b"moov", b"mdat") or path.lower().endswith((".mp4", ".m4v", ".mov")):
+        return Mp4Layout(path)
+    return MkvLayout(path)
+
+
+# ---------------------------------------------------------------- codec private, NAL units, bits
+
+def parse_cp(codec: str, cp: bytes) -> dict:
+    """avcC / hvcC -> {"nal_len", "nals": [parameter set NALs in order]}"""
+    nals = []
+    if codec == "V_MPEG4/ISO/AVC" and len(cp) > 6:
+        i = 5
+        for _ in range(2):
+            n = cp[i] & 0x1F if _ == 0 else cp[i]
+            i += 1
+            for _k in range(n):
+                ln = _u(cp[i:i + 2])
+                nals.append(cp[i + 2:i + 2 + ln])
+                i += 2 + ln
+        return {"nal_len": (cp[4] & 3) + 1, "nals": nals}
+    if codec == "V_MPEGH/ISO/HEVC" and len(cp) > 23:
+        i = 23
+        for _ in range(cp[22]):
+            t, cnt = cp[i] & 0x3F, _u(cp[i + 1:i + 3])
+            i += 3
+            for _k in range(cnt):
+                ln = _u(cp[i:i + 2])
+                if t in (32, 33, 34):
+                    nals.append(cp[i + 2:i + 2 + ln])
+                i += 2 + ln
+        return {"nal_len": (cp[21] & 3) + 1, "nals": nals}
+    return {"nal_len": 4, "nals": []}
+
+
+def split_nals(data: bytes, n: int):
+    i = 0
+    while i < len(data):
+        ln = _u(data[i:i + n])
+        yield data[i + n:i + n + ln]
+        i += n + ln
+
+
+def convert_nal_length(data: bytes, src: int, dst: int) -> bytes:
+    if src == dst:
+        return data
+    out = []
+    for nal in split_nals(data, src):
+        if len(nal) >= 1 << (8 * dst):
+            raise ValueError("NAL too large for a %d byte length" % dst)
+        out.append(len(nal).to_bytes(dst, "big") + nal)
+    return b"".join(out)
+
+
+def length_prefixed(nals, n: int) -> bytes:
+    return b"".join(len(x).to_bytes(n, "big") + x for x in nals)
+
+
+def cra_to_bla(nal: bytes) -> bytes:
+    """HEVC: CRA_NUT (21) -> BLA_W_LP (16) so a decoder that starts at it skips the leading RASL pictures."""
+    if len(nal) < 2 or (nal[0] >> 1) & 0x3F != 21:
+        return nal
+    return bytes([(nal[0] & 0x81) | (16 << 1)]) + nal[1:]
+
+
+def nal_type(codec: str, nal: bytes) -> int:
+    return (nal[0] >> 1) & 0x3F if codec == "V_MPEGH/ISO/HEVC" else nal[0] & 0x1F
+
+
+def first_picture_nal(codec: str, data: bytes, nal_len: int):
+    skip = (32, 33, 34, 35, 39, 40) if codec == "V_MPEGH/ISO/HEVC" else (6, 7, 8, 9)
+    for nal in split_nals(data, nal_len):
+        if nal and nal_type(codec, nal) not in skip:
+            return nal_type(codec, nal)
+    return None
+
+
+def nal_class(codec: str, t) -> str:
+    if t is None:
+        return "unknown"
+    if codec == "V_MPEGH/ISO/HEVC":
+        return "IDR" if t in (19, 20) else "CRA" if t == 21 else "BLA" if 16 <= t <= 18 else "other"
+    return "IDR" if t == 5 else "other"
+
+
+def bla_patches(data: bytes, nal_len: int):
+    """[(offset in data, new byte)] that turn every CRA slice of this access unit into BLA_W_LP and clear its
+    no_output_of_prior_pics_flag, so a decoder still shows the rebuilt pictures queued before it"""
+    out, i = [], 0
+    while i < len(data):
+        ln = _u(data[i:i + nal_len])
+        h = i + nal_len
+        if ln >= 3 and h + 2 < len(data) and (data[h] >> 1) & 0x3F == 21:
+            out.append((h, (data[h] & 0x81) | (16 << 1)))
+            if data[h + 2] & 0x40:
+                out.append((h + 2, data[h + 2] & ~0x40 & 0xFF))
+        i = h + ln
+    return out
+
+
+def junction_at_b(codec, nal_len, after_video):
+    """How the original continues at B. after_video: [(ticks, data)] of the video blocks of the cluster at B, in
+    decode order. Returns (dropped, kept, patch, why): leading pictures a decoder will skip once the CRA at B is
+    marked BLA (their display slots must come from the rebuilt gap), leading pictures it still decodes, the
+    byte patches for the IRAP, and a reason when this end cannot be joined.
+    A CRA at B is always marked BLA, leading pictures or not: decoded after rebuilt pictures it takes its picture
+    order count from them and can display before the last of them. A BLA starts a fresh sequence."""
+    if not after_video:
+        return [], [], [], None
+    t0, d0 = after_video[0]
+    cls = nal_class(codec, first_picture_nal(codec, d0, nal_len))
+    lead = []
+    for t, d in after_video[1:]:
+        if t >= t0:
+            break
+        lead.append((t, first_picture_nal(codec, d, nal_len)))
+    if codec != "V_MPEGH/ISO/HEVC":
+        if cls != "IDR":
+            return [], [], [], "the picture at the end of the gap is not an IDR"
+        return [], [t for t, _ in lead], [], None
+    if cls not in ("IDR", "CRA", "BLA"):
+        return [], [], [], "the picture at the end of the gap is not a random access point"
+    rasl = [t for t, ty in lead if ty in (8, 9)]
+    radl = [t for t, ty in lead if ty in (6, 7)]
+    if rasl and cls != "CRA":
+        return [], [], [], "RASL pictures after a %s at the end of the gap" % cls
+    return rasl, radl, (bla_patches(d0, nal_len) if cls == "CRA" else []), None
+
+
+def retime(pts, target):
+    """map each of our pts to the target slot of the same display rank"""
+    order = sorted(set(pts))
+    if len(order) != len(target) or len(order) != len(pts):
+        raise ToolError("encoder produced %d frames, expected %d" % (len(set(pts)), len(target)))
+    slot = dict(zip(order, sorted(target)))
+    return [slot[x] for x in pts]
+
+
+def frame_shift(o_frames, r_frames, guess, search):
+    """video offset (replacement - original, seconds) from tiny grey frames [(pts_s, bytes)]: the shift that pairs
+    every original frame with the replacement frame nearest to it and differs least. (offset, margin) where
+    margin is how much worse the runner-up is, relative."""
+    if len(o_frames) < 5 or len(r_frames) < 5:
+        return None, 0.0
+    rt = [t for t, _ in r_frames]
+    step = statistics.median(b - a for a, b in zip(rt, rt[1:])) if len(rt) > 1 else 0.04
+
+    def norm(b):
+        m = sum(b) / len(b)
+        return [x - m for x in b]
+    on = [(t, norm(b)) for t, b in o_frames]
+    rn = [norm(b) for _, b in r_frames]
+    scores = []
+    for t, _ in r_frames:
+        d = t - o_frames[0][0]
+        if abs(d - guess) > search:
+            continue
+        cost, n = 0.0, 0
+        for ot, ob in on:
+            j = bisect.bisect_left(rt, ot + d - step / 2)
+            if j >= len(rt) or abs(rt[j] - (ot + d)) > step / 2:
+                continue
+            cost += sum(abs(x - y) for x, y in zip(ob, rn[j])) / len(ob)
+            n += 1
+        if n >= len(on) * 0.8:
+            scores.append((cost / n, d))
+    if not scores:
+        return None, 0.0
+    scores.sort()
+    best = scores[0]
+    others = [c for c, d in scores[1:] if abs(d - best[1]) > step / 2]
+    margin = (others[0] - best[0]) / max(best[0], 1e-6) if others else 0.0
+    return best[1], margin
+
+
+class Bits:
+    def __init__(self, b):
+        self.b, self.i = b, 0
+
+    def u(self, n):
+        v = 0
+        for _ in range(n):
+            v = (v << 1) | ((self.b[self.i >> 3] >> (7 - (self.i & 7))) & 1)
+            self.i += 1
+        return v
+
+    def ue(self):
+        z = 0
+        while self.u(1) == 0:
+            z += 1
+            if z > 32:
+                raise ValueError("bad exp-golomb")
+        return (1 << z) - 1 + self.u(z)
+
+    def se(self):
+        k = self.ue()
+        return (k + 1) // 2 if k & 1 else -(k // 2)
+
+
+def _rbsp(nal: bytes) -> bytes:
+    return nal[1:].replace(b"\x00\x00\x03", b"\x00\x00")
+
+
+def h264_sps_info(sps: bytes) -> dict:
+    """profile, level, sps_id and (when no scaling matrix) the reference frame count"""
+    b = _rbsp(sps)
+    info = {"profile": b[0], "level": b[2]}
+    try:
+        r = Bits(b[3:])
+        info["sps_id"] = r.ue()
+        if b[0] in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+            if r.ue() == 3:
+                r.u(1)
+            r.ue()
+            r.ue()
+            r.u(1)
+            if r.u(1):
+                return info
+        r.ue()
+        poc = r.ue()
+        if poc == 0:
+            r.ue()
+        elif poc == 1:
+            r.u(1)
+            r.se()
+            r.se()
+            for _ in range(r.ue()):
+                r.se()
+        info["ref"] = r.ue()
+    except (IndexError, ValueError):
+        pass
+    return info
+
+
+def h264_pps_info(pps: bytes) -> dict:
+    b = _rbsp(pps)
+    info = {}
+    try:
+        r = Bits(b)
+        r.ue()
+        r.ue()
+        info["cabac"] = r.u(1)
+        r.u(1)
+        if r.ue():
+            return info
+        r.ue()
+        r.ue()
+        info["weighted"] = r.u(1)
+        r.u(2)
+        r.se()
+        r.se()
+        r.se()
+        r.u(3)
+        tz = (b[-1] & -b[-1]).bit_length() - 1
+        if r.i < len(b) * 8 - tz - 1:
+            info["t8x8"] = r.u(1)
+    except (IndexError, ValueError):
+        pass
+    return info
+
+
+# ---------------------------------------------------------------- ffmpeg helpers
+
+def run(cmd, check=True):
+    r = subprocess.run(cmd, capture_output=True)
+    if check and r.returncode:
+        raise ToolError("%s failed: %s" % (cmd[0], r.stderr[-400:].decode("utf-8", "replace")))
+    return r
+
+
+def ffprobe_json(path, *args):
+    return json.loads(run(["ffprobe", "-v", "error", *args, "-of", "json", path]).stdout or b"{}")
+
+
+def hdr_meta(path) -> dict:
+    """mastering display / content light level of the first picture and whether Dolby Vision or HDR10+
+    side data is present"""
+    d = ffprobe_json(path, "-select_streams", "v:0", "-show_frames", "-read_intervals", "%+#1",
+                     "-show_entries", "frame=side_data_list")
+    out = {"master": None, "cll": None, "dv": False, "hdr10plus": False}
+    for fr in d.get("frames", [])[:1]:
+        for sd in fr.get("side_data_list", []):
+            ty = sd.get("side_data_type", "")
+
+            def fr_(k):
+                a, _, b = str(sd[k]).partition("/")
+                return float(a) / float(b or 1)
+            if ty.startswith("Mastering display"):
+                p = lambda k: round(fr_(k) * 50000)  # noqa: E731
+                lum = lambda k: round(fr_(k) * 10000)  # noqa: E731
+                out["master"] = "G(%d,%d)B(%d,%d)R(%d,%d)WP(%d,%d)L(%d,%d)" % (
+                    p("green_x"), p("green_y"), p("blue_x"), p("blue_y"), p("red_x"), p("red_y"),
+                    p("white_point_x"), p("white_point_y"), lum("max_luminance"), lum("min_luminance"))
+            elif ty.startswith("Content light"):
+                out["cll"] = "%d,%d" % (sd["max_content"], sd["max_average"])
+            elif "DOVI" in ty or "Dolby Vision" in ty:
+                out["dv"] = True
+            elif "HDR Dynamic" in ty or "HDR10+" in ty:
+                out["hdr10plus"] = True
+    return out
+
+
+# ---------------------------------------------------------------- alignment
+
+def envelope(path, start, dur, track=0, rate=1000):
+    """absolute sample values of audio track `track` mono at `rate` Hz; zero padded before time 0"""
+    pad = 0
+    if start < 0:
+        pad, dur, start = int(-start * rate), dur + start, 0.0
+    r = run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % start, "-t", "%.3f" % dur, "-i", path,
+             "-map", "0:a:%d" % track, "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"])
+    a = array("h")
+    a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
+    if sys.byteorder == "big":
+        a.byteswap()
+    return [0] * pad + [abs(x) for x in a]
+
+
+GREY_W, GREY_H = 32, 18
+
+
+def grey_frames(path, start, dur):
+    """[(pts_s on the file's clock, 32x18 grey bytes)] of the first video track for frames in [start, start+dur)"""
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-copyts", "-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur,
+             "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough",
+             "-vf", "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H), "-f", "rawvideo", "-"])
+    pts = [float(m) for m in re.findall(rb"pts_time:\s*(-?[0-9.]+)", r.stderr)]
+    n = GREY_W * GREY_H
+    out = []
+    for i, t in enumerate(pts):
+        b = r.stdout[i * n:(i + 1) * n]
+        if len(b) == n and start <= t < start + dur:
+            out.append((t, b))
+    return out
+
+
+def video_align(po, pr, t_end, off, wlen=3.0, search=0.3):
+    """video offset just before original time t_end, refined from the audio offset `off`"""
+    o = grey_frames(po, t_end - wlen, wlen)
+    r = grey_frames(pr, t_end - wlen + off - search - 0.1, wlen + 2 * search + 0.2)
+    return frame_shift(o, r, off, search)
+
+
+def pool(x, k):
+    return [sum(x[i:i + k]) / k for i in range(0, len(x) - k + 1, k)]
+
+
+def best_lag(a, b, maxlag):
+    """a is compared with b[k:k+n] for k in 0..2*maxlag; returns (k - maxlag, normalised correlation)"""
+    n = len(a)
+    ma = sum(a) / n
+    a0 = [x - ma for x in a]
+    na = math.sqrt(sum(x * x for x in a0))
+    b = list(b) + [0.0] * max(0, n + 2 * maxlag - len(b))
+    cs, cq = [0.0], [0.0]
+    for x in b[:n + 2 * maxlag]:
+        cs.append(cs[-1] + x)
+        cq.append(cq[-1] + x * x)
+    best = (-1.0, 0)
+    if na == 0:
+        return 0, 0.0
+    for k in range(2 * maxlag + 1):
+        s, q = cs[k + n] - cs[k], cq[k + n] - cq[k]
+        var = q - s * s / n
+        if var <= 1e-9:
+            continue
+        sc = sum(map(mul, a0, b[k:k + n])) / (na * math.sqrt(var))
+        if sc > best[0]:
+            best = (sc, k - maxlag)
+    return best[1], best[0]
+
+
+def align(po, pr, ws, wlen, search=15.0, off0=0.0):
+    """offset (replacement time - original time, seconds) and confidence from the first audio tracks
+    around original time ws..ws+wlen: coarse at 100 Hz over +-search, refined at 1 kHz over +-100 ms"""
+    o1 = envelope(po, ws, wlen)
+    r1 = envelope(pr, ws + off0 - search, wlen + 2 * search)
+    lag, _ = best_lag(pool(o1, 10), pool(r1, 10), int(search * 100))
+    off1 = off0 + lag / 100
+    i0 = int((off1 - 0.1 - off0 + search) * 1000)
+    seg = [0] * max(0, -i0) + r1[max(0, i0):max(0, i0) + len(o1) + 200]
+    lag2, conf = best_lag(o1, seg, 100)
+    return off1 + lag2 / 1000, conf
+
+
+# ---------------------------------------------------------------- strategy: copy vs encode
+
+def window_packets(m, t_lo, t_hi, want=None, hashed=False):
+    """{track: [(t_sec, key, data or sha1, dur_sec)]} for packets starting in [t_lo, t_hi) on m's clock"""
+    sc = m.scale / NS
+    vc = m.vcues()
+    lo, hi = m.first_cluster, m.end
+    for tk, p in vc:
+        if tk * sc <= t_lo:
+            lo = p
+        if tk * sc >= t_hi:
+            hi = p
+            break
+    out = {}
+    for _p, _e, _ts, blocks in m.clusters(lo, hi, strict=False):
+        for tr, t, key, data, dur in blocks:
+            s = t * sc
+            if (want is None or tr in want) and t_lo <= s < t_hi:
+                out.setdefault(tr, []).append(
+                    (s, key, hashlib.sha1(data).digest() if hashed else data, None if dur is None else dur * sc))
+    return out
+
+
+def match_offsets(o_pk, r_pk, guess):
+    """offsets (repl - orig) of the original's packets found again, byte for byte, in the replacement"""
+    idx = {}
+    for t, _k, h, _d in r_pk:
+        idx.setdefault(h, []).append(t)
+    d = []
+    for t, _k, h, _d in o_pk:
+        c = [x for x in idx.get(h, ()) if abs(x - t - guess) < 2.0]
+        if c:
+            d.append(min(c, key=lambda x: abs(x - t - guess)) - t)
+    return d
+
+
+# ---------------------------------------------------------------- encoding
+
+AUDIO_ENC = {"A_AC3": "ac3", "A_EAC3": "eac3", "A_AAC": "aac", "A_DTS": "dca", "A_TRUEHD": "truehd",
+             "A_OPUS": "libopus", "A_FLAC": "flac"}
+LOSSLESS = {"A_TRUEHD", "A_FLAC"}
+AC3_KBPS = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+TEXT_SUBS = {"S_TEXT/UTF8": "srt", "S_TEXT/ASS": "ass"}
+TEXT_NAMES = {"subrip", "ass", "ssa", "webvtt", "mov_text", "text"}
+PROFILE = {66: "baseline", 77: "main", 100: "high", 110: "high10", 122: "high422", 244: "high444"}
+
+
+def pick_stream(streams, kind, lang, used, ocodec=None, text_only=False):
+    """index within `kind` of the replacement stream for a track of language `lang`, plus a note"""
+    cand = [(i, s) for i, s in enumerate(x for x in streams if x.get("codec_type") == kind)
+            if not text_only or s.get("codec_name") in TEXT_NAMES]
+    same = [(i, s) for i, s in cand if lang_key(s.get("tags", {}).get("language")) == lang]
+    same.sort(key=lambda c: (c[0] in used, c[1].get("codec_name") != ocodec))
+    if same:
+        return same[0][0], ""
+    if cand and kind == "audio":
+        return cand[0][0], "no %s track in the replacement, used its first" % lang
+    return None, "no %s track in the replacement" % lang
+
+
+def x264_params(pv, sps_id):
+    sp = h264_sps_info(next((n for n in pv["nals"] if n and n[0] & 0x1F == 7), b"\0\0\0\0"))
+    pp = h264_pps_info(next((n for n in pv["nals"] if n and n[0] & 0x1F == 8), b"\0\0"))
+    p = ["open-gop=0", "scenecut=0"]
+    if "ref" in sp:
+        p.append("ref=%d" % sp["ref"])
+    if "cabac" in pp:
+        p.append("cabac=%d" % pp["cabac"])
+    if "t8x8" in pp or sp.get("profile") in (66, 77):
+        p.append("8x8dct=%d" % pp.get("t8x8", 0))
+    if "weighted" in pp:
+        p.append("weightp=%d" % (2 if pp["weighted"] else 0))
+    if sps_id is not None:
+        p.append("sps-id=%d" % sps_id)
+    return p, sp
+
+
+def nvenc_pix_fmt(pf):
+    """NVENC's name for the same layout: 10-bit 4:2:0 is p010le there"""
+    return {"yuv420p10le": "p010le", "yuv444p10le": "yuv444p16le"}.get(pf, pf)
+
+
+def chunk_ranges(durs, chunk_s):
+    """consecutive interval index ranges [i0, i1), each closed once it holds chunk_s seconds; a short tail
+    joins the chunk before it"""
+    out, i0, acc = [], 0, 0.0
+    for i, d in enumerate(durs):
+        acc += d
+        if acc >= chunk_s:
+            out.append((i0, i + 1))
+            i0, acc = i + 1, 0.0
+    if i0 < len(durs):
+        if out and acc < chunk_s / 2:
+            out[-1] = (out[-1][0], len(durs))
+        else:
+            out.append((i0, len(durs)))
+    return out
+
+
+def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
+    a = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", src,
+         "-map", "0:v:0", "-an", "-sn", "-dn",
+         "-vf", "fps=%s,scale=%d:%d:flags=lanczos" % (v["fps"], v["w"], v["h"]),
+         "-c:v", v["enc"], "-pix_fmt", nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else v["pix_fmt"],
+         "-b:v", str(int(bps)), "-maxrate", str(int(maxrate)),
+         "-bufsize", str(int(bufsize)), "-g", "100000", "-forced-idr", "1"]
+    if keys:
+        a += ["-force_key_frames", "expr:" + "+".join("eq(n,%d)" % k for k in keys)]
+    for flag, k in (("-color_primaries", "primaries"), ("-color_trc", "trc"), ("-colorspace", "space"),
+                    ("-color_range", "range")):
+        if v.get(k) and v[k] != "unknown":
+            a += [flag, v[k]]
+    hdr = v["hdr"]
+    if v.get("preset") and v["enc"] in ("libx264", "libx265"):
+        a += ["-preset", v["preset"]]
+    if v["enc"] == "libx264":
+        p = list(v["x264"])
+        if hdr["master"]:
+            p.append("master-display=" + hdr["master"])
+        if hdr["cll"]:
+            p.append("cll=" + hdr["cll"])
+        if v.get("profile"):
+            a += ["-profile:v", v["profile"]]
+        if v.get("level"):
+            a += ["-level", v["level"]]
+        a += ["-x264-params", ":".join(p)]
+    elif v["enc"] == "libx265":
+        p = ["open-gop=0", "scenecut=0", "log-level=error"]
+        if hdr["master"]:
+            p.append("master-display=" + hdr["master"])
+        if hdr["cll"]:
+            p.append("max-cll=" + hdr["cll"])
+        a += ["-x265-params", ":".join(p)]
+    else:
+        a += ["-preset", "p5", "-no-scenecut", "1"]
+    if frames:
+        a += ["-frames:v", str(frames)]
+    return a + ["-f", "matroska", out]
+
+
+def read_stream(path, kinds=(1,)):
+    """(MkvLayout, [(track, seconds, key, data, dur_sec)]) of a temp file written by ffmpeg"""
+    m = MkvLayout(path)
+    sc = m.scale / NS
+    pk = []
+    for _p, _e, _ts, blocks in m.clusters(m.first_cluster or m.seg, m.end, strict=False):
+        pk += [(tr, t * sc, key, data, None if d is None else d * sc) for tr, t, key, data, d in blocks]
+    return m, pk
+
+
+# ---------------------------------------------------------------- the proof
+
+def find_cue(cues, t_ticks):
+    return next((c for c in cues if c[0] >= t_ticks), None)
+
+
+def gap_stats(m, A, B):
+    st, n = {}, 0
+    for _p, _e, _ts, blocks in m.clusters(A, B):
+        n += 1
+        for tr, _t, _k, data, _d in blocks:
+            s = st.setdefault(tr, [0, 0])
+            s[0] += len(data)
+            s[1] += 1
+    return st, n
+
+
+def aux_layout(iv_blocks, after, vtrack, ivt, end_t):
+    """Where the original keeps each non-video track in the gap: {track: (lo, hi, starts)}.
+    iv_blocks[i] holds interval i's (track, ticks), `after` those of the cluster at B. The track's packets
+    with lo <= t < hi belong in the gap, and interval i takes them from starts[i] on.
+    mkvmerge stores audio a few frames ahead of the keyframe that opens a cluster, so a split by cue time
+    drops those frames at A, repeats them at B and overfills a copied interval."""
+    firsts, last = {}, {}
+    for i, blocks in enumerate(iv_blocks):
+        for tr, t in blocks:
+            if tr == vtrack:
+                continue
+            f = firsts.setdefault(tr, [None] * len(ivt))
+            f[i] = t if f[i] is None else min(f[i], t)
+            last[tr] = max(last.get(tr, t), t)
+    out = {}
+    for tr, f in firsts.items():
+        starts = []
+        for x, it in zip(f, ivt):
+            v = it if x is None else x
+            starts.append(v if not starts else max(starts[-1], v))
+        nxt = [t for tr2, t in after if tr2 == tr and t > last[tr]]
+        out[tr] = (min(x for x in f if x is not None), min(nxt) if nxt else max(last[tr] + 1, end_t), starts)
+    return out
+
+
+def grid_fit(times, dd, sc):
+    """(phase_ns, dd) when every tick time is round((phase + k * dd) / sc) for some integer k, else None: the
+    frames do not follow one constant rate. A muxer that floors instead fits too, with the phase half a tick
+    lower."""
+    ts = sorted(set(times))
+    if len(ts) < 2 or not dd:
+        return None
+    lo, hi = -math.inf, math.inf
+    for t in ts:
+        b = t * sc - round((t - ts[0]) * sc / dd) * dd
+        lo, hi = max(lo, b - sc / 2), min(hi, b + sc / 2)
+    return ((lo + hi) / 2, dd) if lo <= hi else None
+
+
+def grid_ticks(fit, sc, lo, hi):
+    """the grid's tick times in [lo, hi)"""
+    ph, dd = fit
+    k0, k1 = math.floor((lo * sc - sc - ph) / dd), math.ceil((hi * sc + sc - ph) / dd)
+    return [t for t in (math.floor((ph + k * dd) / sc + 0.5) for k in range(k0, k1 + 1)) if lo <= t < hi]
+
+
+def lost_layout(before, after, vtrack, ivt, end_t, dur, audio):
+    """aux_layout for a gap that cannot be read. The gap holds each track's packets after the last one stored
+    before A and before the first one stored at B. Interval i takes them from its cue time moved by the
+    track's shift at B (mkvmerge stores audio a little ahead of a keyframe), when that shift is small.
+    before / after: (track, ticks) in storage order; dur: ticks per packet of the audio tracks."""
+    last, first = {}, {}
+    for tr, t in before:
+        if tr != vtrack:
+            last[tr] = max(last.get(tr, t), t)
+    for tr, t in after:
+        if tr != vtrack:
+            first[tr] = min(first.get(tr, t), t)
+    out = {}
+    for tr in set(last) | set(first):
+        if tr not in last:
+            lo = ivt[0]
+        elif tr in audio:
+            lo = last[tr] + dur.get(tr, 1)  # audio stored after A may start a little before the cue
+        else:
+            lo = max(ivt[0], last[tr] + 1)
+        hi = first.get(tr, end_t)
+        sh = hi - end_t if tr in audio and abs(hi - end_t) <= 10 * max(dur.get(tr, 1), 1) else 0
+        starts = [lo]
+        for it in ivt[1:]:
+            starts.append(max(starts[-1], it + sh))
+        out[tr] = (lo, max(hi, lo + 1), starts)
+    return out
+
+
+def lost_copy(src, dst, A, B):
+    """a copy of src with [A, B) zeroed: the proof's stand-in for an original whose middle is gone"""
+    with open(src, "rb") as f, open(dst, "wb") as g:
+        while True:
+            b = f.read(8 << 20)
+            if not b:
+                break
+            g.write(b)
+    fd = os.open(dst, os.O_WRONLY)
+    try:
+        for p in range(A, B, 8 << 20):
+            os.pwrite(fd, bytes(min(8 << 20, B - p)), p)
+    finally:
+        os.close(fd)
+
+
+def packet_ticks(dd, sc, ts):
+    """whole ticks per packet of an audio track: its default duration, else the median step between its
+    stored packets (a median of an even count can fall between two ticks; packet times are whole ticks)"""
+    if dd:
+        return max(1, round(dd / sc))
+    ts = sorted(ts)
+    diffs = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+    return max(1, round(statistics.median(diffs))) if diffs else 1
+
+
+def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap_s, rep):
+    """(stats, video frame times, aux layout) for a gap whose bytes cannot be read: rates from the intact
+    minute before it, frame times from a constant-rate grid fitted on both sides, packet ranges from the
+    packets stored next to it"""
+    sc, vtn = orig.scale, vt["number"]
+    w = [(t, p) for t, p in vcues if p < A and t >= ca[0] - round(60 * NS / sc)]
+    if not w:
+        raise Refuse("no intact video cue in the minute before the gap")
+    t_w0, w0 = w[0]
+    before, wst = [], {}
+    for _p, _e, _ts, bl in orig.clusters(w0, A):
+        for tr, t, _k, d, _du in bl:
+            before.append((tr, t))
+            x = wst.setdefault(tr, [0, 0])
+            x[0] += len(d)
+            x[1] += 1
+    win_s = (ca[0] - t_w0) * sc / NS
+    if win_s < 5:
+        raise Refuse("less than 5 s of intact file before the gap")
+    stats = {tr: [x[0] * gap_s / win_s, x[1] * gap_s / win_s] for tr, x in wst.items()}
+    vbefore = [t for tr, t in before if tr == vtn]
+    rf = Fraction(ovs.get("r_frame_rate") or "0/1")
+    fit = None
+    for dd in ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []):
+        fit = grid_fit(vbefore + [t for t, _d in after_v], dd, sc)
+        if fit:
+            break
+    if not fit:
+        raise Refuse("the frames around the gap do not follow one constant rate")
+    on = set(grid_ticks(fit, sc, ivt[0], end_t + 1))
+    if any(t not in on for t in ivt + [end_t]):
+        raise Refuse("a cue inside the gap is off the frame grid")
+    skip = set(vbefore) | {t for t, _d in after_v if t < end_t}
+    ovid = [t for t in grid_ticks(fit, sc, t_w0, end_t) if t not in skip]
+    audio = {t["number"] for t in otr if t["type"] == 2}
+    dur = {n: packet_ticks(orig.tracks[n]["dd"], sc, [t for tr, t in before if tr == n]) for n in audio}
+    lay = lost_layout(before, after, vtn, ivt, end_t, dur, audio)
+    rep["lost"] = {"window_s": round(win_s, 1), "frame_ns": round(fit[1], 3), "frames": len(ovid)}
+    return stats, ovid, lay
+
+
+def place(tr, t, lay, ivt, end_t, tol):
+    """interval index for a non-video packet at tick t, or None when the original keeps it outside the gap"""
+    lo, hi, starts = lay.get(tr) or (ivt[0], end_t, ivt)
+    if not lo - tol <= t < hi - tol:
+        return None
+    return max(0, bisect.bisect_right(starts, t + tol) - 1)
+
+
+def loses_text(kind, t, prof, v=None, hdr=None):
+    """what an encode of this track cannot carry over"""
+    out = []
+    if kind == 1:
+        out.append("encode: picture is re-compressed (not bit-identical)")
+        if hdr and hdr.get("dv"):
+            out.append("encode: Dolby Vision RPU missing in gap")
+        if hdr and hdr.get("hdr10plus"):
+            out.append("encode: HDR10+ dynamic metadata missing in gap")
+        if v and v["enc"] not in ("libx264", "libx265") and hdr and (hdr["master"] or hdr["cll"]):
+            out.append("encode: HDR10 static metadata not passed to this encoder")
+    elif kind == 2:
+        p = (prof or "")
+        if "Atmos" in p:
+            out.append("encode: Atmos objects -> plain %s" % ("E-AC3 5.1" if t["codec"] == "A_EAC3" else "bed channels"))
+        if t["codec"] == "A_DTS" and ("HD" in p or "DTS:X" in p):
+            out.append("encode: DTS-HD / DTS:X extension -> DTS core only")
+        if t["codec"] in LOSSLESS:
+            out.append("encode: lossless stream re-encoded (not the master's samples)")
+        if t["codec"] not in AUDIO_ENC:
+            out.append("none: no encoder for %s" % t["codec"])
+    else:
+        out.append("none: bitmap subtitles cannot be rebuilt" if t["codec"] not in TEXT_SUBS
+                   else "encode: styling and positions of the original events may change")
+    return out
+
+
+def plan(a, rep, work):
+    """decide everything the chunks of one rebuild share (alignment, per-track strategy, the other tracks'
+    packets, the video's byte room and rate per chunk); no video is encoded here"""
+    orig = open_layout(a.orig)
+    sc = orig.scale
+    tk = lambda s: round(s * NS / sc)  # noqa: E731
+    secs = lambda t: t * sc / NS  # noqa: E731
+    otr = sorted(orig.tracks.values(), key=lambda t: t["number"])
+    vt = next((t for t in otr if t["type"] == 1), None)
+    if vt is None or vt["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"):
+        raise Unsupported("video codec %s" % (vt or {}).get("codec"))
+    vcues = orig.vcues()
+    if getattr(a, "at", None) is not None:
+        # a live rebuild names the byte range: both ends must be video cue clusters
+        ca = next((c for c in vcues if c[1] == a.at), None)
+        cb = next((c for c in vcues if c[1] == a.to), None)
+    else:
+        ca, cb = find_cue(vcues, tk(a.t0)), find_cue(vcues, tk(a.t0 + a.len))
+    if not ca or not cb or cb[1] <= ca[1]:
+        raise Refuse("no video cue pair around the requested gap")
+    A, B = ca[1], cb[1]
+    gap_s = secs(cb[0] - ca[0])
+    cA, cB = secs(ca[0]), secs(cb[0])
+    pos = [p for p in vcues if A <= p[1] <= B]
+    ivs = [dict(pos=p, t=t, end_pos=pos[i + 1][1], end_t=pos[i + 1][0]) for i, (t, p) in enumerate(pos[:-1])]
+    if not ivs:
+        raise Refuse("gap holds no cue interval")
+    lost = bool(a.lost or a.synth_lost)
+    src = a.orig
+    if a.synth_lost:
+        src = os.path.join(work, "lost.mkv")
+        lost_copy(a.orig, src, A, B)
+        orig = open_layout(src)
+    truth = None if a.lost else open_layout(a.orig)  # when lost, the real gap is only used for the report
+    vtn = vt["number"]
+    ivt = [iv["t"] for iv in ivs]
+    end_t = ivs[-1]["end_t"]
+    nxt = next(orig.clusters(B, orig.end, strict=False), None)
+    after = [(tr, t) for tr, t, *_ in nxt[3]] if nxt else []
+    after_v = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == vtn] if nxt else []
+    ogap = {}
+    if truth:
+        for _p, _e, _ts, bl in truth.clusters(A, B):
+            for tr, t, _k, d, _du in bl:
+                ogap.setdefault(tr, []).append((t, hashlib.sha1(d).digest()))
+
+    def layout_of(m):
+        return aux_layout([[(tr, t) for _p, _e, _ts, bl in m.clusters(iv["pos"], iv["end_pos"]) for tr, t, *_ in bl]
+                           for iv in ivs], after, vtn, ivt, end_t)
+    rep.update({"result": "running", "A": A, "B": B, "gap_seconds": round(gap_s, 3), "cue_count": len(ivs),
+                "tracks": [{k: (v if k != "private" else len(v)) for k, v in t.items()} for t in otr],
+                "original_clusters_in_gap": sum(1 for _ in truth.clusters(A, B)) if truth else None,
+                "mp4": "not in this phase"})
+    ostreams = ffprobe_json(src, "-show_streams").get("streams", [])
+    okind = {1: "video", 2: "audio", 17: "subtitle"}
+    oprof = {}
+    for ty in (1, 2, 17):
+        for s, t in zip([x for x in ostreams if x.get("codec_type") == okind[ty]], [x for x in otr if x["type"] == ty]):
+            oprof[t["number"]] = s
+    ovs = oprof.get(vtn, {})
+    if lost:
+        stats, ovid, lay = lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap_s, rep)
+        if truth:
+            tv = {t for t, _h in ogap.get(vtn, [])}
+            tl = layout_of(truth)
+            tst, _n = gap_stats(truth, A, B)
+            rep["lost"]["vs_truth"] = {
+                "frames_missing": len(tv - set(ovid)), "frames_extra": len(set(ovid) - tv),
+                "layout_ms": {tr: [round((lay[tr][0] - tl[tr][0]) * sc / 1e6), round((lay[tr][1] - tl[tr][1]) * sc / 1e6)]
+                              for tr in tl if tr in lay},
+                "bytes": {tr: [int(stats.get(tr, [0])[0]), x[0]] for tr, x in tst.items()}}
+    else:
+        stats, _n = gap_stats(orig, A, B)
+        ovid = [t for t, _h in ogap.get(vtn, [])]
+        lay = layout_of(orig)
+    tol = max(1, tk(0.002))
+    rep["aux_lead_ms"] = {tr: round((ivt[0] - lo) * sc / 1e6) for tr, (lo, _h, _s) in lay.items()}
+
+    # ---- replacement
+    repl = a.repl
+    if a.synth_shift is not None:
+        repl = os.path.join(work, "synth.mkv")
+        dur = cB - a.synth_shift + 60
+        if a.synth_copy:
+            cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(a.synth_shift), "-i", a.orig, "-t", "%.3f" % dur,
+                   "-map", "0:v", "-map", "0:a", "-map", "0:s?", "-c", "copy", "-avoid_negative_ts", "make_zero", repl]
+        else:
+            cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(a.synth_shift), "-i", a.orig, "-t", "%.3f" % dur,
+                   "-map", "0:v:0", "-map", "0:a:0", "-vf", "scale=-2:720", "-c:v", "libx264", "-crf", "23",
+                   "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-b:a", "128k", repl]
+        run(cmd)
+        rep["synth"] = {"shift": a.synth_shift, "copy": bool(a.synth_copy)}
+    if not repl:
+        raise Refuse("--repl is required without --synth-shift")
+    rstreams = ffprobe_json(repl, "-show_streams").get("streams", [])
+    rm = None
+    try:
+        rm = MkvLayout(repl)
+    except Unsupported:
+        pass
+
+    # ---- align
+    ws = max(0.0, cA - 2 - 90)
+    wlen = min(90.0, cA - 2 - ws)
+    if wlen < 10:
+        raise Refuse("less than 10 s of original audio before the gap")
+    off, conf = align(src, repl, ws, wlen)
+    rep["align"] = {"offset_s": round(off, 4), "confidence": round(conf, 4)}
+    if conf < MIN_CONF:
+        raise Refuse("alignment confidence %.2f below %.2f" % (conf, MIN_CONF))
+    tail = min(20.0, secs(orig.duration) - cB - 1.0) if orig.duration else 0.0
+    if tail >= 5:
+        off_b, conf_b = align(src, repl, cB + 0.5, tail, search=2.0, off0=off)
+        rep["align_after_gap"] = {"offset_s": round(off_b, 4), "confidence": round(conf_b, 4)}
+        if conf_b < MIN_CONF or abs(off_b - off) > MAX_DRIFT_S:
+            raise Refuse("replacement does not line up after the gap (%.0f ms, confidence %.2f): other cut or speed" % (
+                (off_b - off) * 1000, conf_b))
+    voff, vmargin = video_align(src, repl, cA - 0.5, off)
+    rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
+                          "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
+    if voff is None or abs(voff - off) > 0.25:
+        rep.setdefault("warnings", []).append("video alignment unusable; using the audio offset for video")
+        voff = off
+
+    # ---- per track: choose the replacement track and the strategy
+    rsel, used = {}, {2: set(), 17: set()}
+    for t in otr:
+        ty = t["type"]
+        if ty == 1:
+            rsel[t["number"]] = (0, "")
+        elif ty == 2:
+            i, note = pick_stream(rstreams, "audio", t["lang"], used[2], (oprof.get(t["number"]) or {}).get("codec_name"))
+            rsel[t["number"]] = (i, note)
+            used[2].add(i)
+        elif ty == 17:
+            i, note = pick_stream(rstreams, "subtitle", t["lang"], used[17], text_only=t["codec"] in TEXT_SUBS)
+            rsel[t["number"]] = (i, note)
+            used[17].add(i)
+    rtr = sorted(rm.tracks.values(), key=lambda t: t["number"]) if rm else []
+    strat = {t["number"]: {"track": t["number"], "type": okind.get(t["type"], t["type"]), "codec": t["codec"],
+                           "lang": t["lang"], "strategy": "none", "loses": [], "notes": []} for t in otr}
+    copy_pk = {}
+    ohash = window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True) if rm else {}
+    rhash = window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True) if rm else {}
+    rmap, toffs = {}, {}
+    for t in otr:
+        n, s = t["number"], strat[t["number"]]
+        idx, note = rsel[n]
+        if note:
+            s["notes"].append(note)
+        if idx is None:
+            continue
+        rt = [x for x in rtr if x["type"] == t["type"]]
+        if rm and idx < len(rt) and rt[idx]["codec"] == t["codec"] and n in ohash:
+            rn = rt[idx]["number"]
+            d = match_offsets(ohash[n], rhash.get(rn, []), off)
+            if len(ohash[n]) >= COPY_MIN_PKTS[t["type"]] and d:
+                m = statistics.median(d)
+                good = sum(1 for x in d if abs(x - m) < 0.002)
+                s["match"] = round(good / len(ohash[n]), 3)
+                if good / len(ohash[n]) >= COPY_MIN_MATCH:
+                    rmap[n], toffs[n] = rn, m
+                    s["strategy"] = "copy"
+                    continue
+        s["strategy"] = "encode"
+    # copy: read the replacement's packets for the gap, check the video keyframes line up
+    if rmap:
+        lo = min(toffs.values()) + cA - 1
+        hi = max(toffs.values()) + cB + 1
+        gp = window_packets(rm, lo, hi, want=set(rmap.values()))
+        for n, rn in rmap.items():
+            toff, pk = toffs[n], gp.get(rmap[n], [])
+            if orig.tracks[n]["type"] == 1:
+                keys = [i for i, p in enumerate(pk) if p[1]]
+                bounds = [t for t in [iv["t"] for iv in ivs] + [ivs[-1]["end_t"]]]
+                cut = []
+                for bt in bounds:
+                    c = [i for i in keys if abs(pk[i][0] - toff - secs(bt)) <= 0.002]
+                    cut.append(c[0] if c else None)
+                if None in cut:
+                    strat[n]["strategy"] = "encode"
+                    strat[n]["notes"].append("copy impossible: replacement has no keyframe at every cue time")
+                    continue
+                copy_pk[n] = [[(tk(pk[i][0] - toff), pk[i][1], pk[i][2]) for i in range(cut[j], cut[j + 1])]
+                              for j in range(len(ivs))]
+            else:
+                copy_pk[n] = [(n, tk(t - toff), d, None if du is None else tk(du)) for t, _k, d, du in pk]
+    for n, s in strat.items():
+        if s["strategy"] == "copy" and n not in copy_pk:
+            s["strategy"] = "encode"
+
+    # ---- video spec and encode-side facts
+    hdr = hdr_meta(src)
+    pv = parse_cp(vt["codec"], vt["private"])
+    nal_len = pv["nal_len"]
+    dropped, kept_lead, bpatch, why_b = junction_at_b(vt["codec"], nal_len, after_v)
+    target = sorted(set(ovid) | set(dropped))
+    slot_of = {t: i for i, t in enumerate(target)}
+    if any(t not in slot_of for t in ivt[1:]):
+        raise ToolError("a cue time inside the gap is not a frame time")
+    kidx = [0] + [slot_of[t] for t in ivt[1:]]
+    if kept_lead and not why_b and min(kept_lead) < target[-1]:
+        why_b = "leading pictures after the gap display between rebuilt ones"
+    N = len(target)
+    rep["video_target"] = {"frames": N, "lead_at_A": sum(1 for t in ovid if t < ivt[0]), "rasl_dropped_at_B": len(dropped),
+                           "radl_kept_at_B": len(kept_lead)}
+    enc = a.video_encoder
+    if enc == "auto":
+        enc = "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
+    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc")):
+        raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
+    fps = Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else Fraction(ovs.get("r_frame_rate", "24/1"))
+    v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),
+             primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
+             range=ovs.get("color_range"), hdr=hdr, x264=[], preset=getattr(a, "video_preset", None))
+    rv = next((s for s in rstreams if s.get("codec_type") == "video"), {})
+    if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer"):
+        rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
+            rv.get("color_transfer"), ovs.get("color_transfer")))
+    ps_identical = None
+    sps_id = None
+    if enc == "libx264":
+        v["x264"], sp = x264_params(pv, None)
+        if sp.get("profile") in PROFILE:
+            v["profile"] = PROFILE[sp["profile"]]
+        if sp.get("level"):
+            v["level"] = "%d.%d" % (sp["level"] // 10, sp["level"] % 10)
+    tmp = lambda name: os.path.join(work, name)  # noqa: E731
+    r_start = cA + off
+    if r_start < 0:
+        raise Refuse("replacement starts after the gap start")
+    fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
+    v_start = lambda k: secs(target[k]) + voff - 0.3 / fr_r  # noqa: E731
+
+    clock = {"enc_wall": 0.0}
+
+    def timed(cmd):
+        t = time.time()
+        run(cmd)
+        clock["enc_wall"] += time.time() - t
+
+    # ---- audio and subtitles: encode what could not be copied
+    aux = []  # (orig track, ticks, data, dur_ticks)
+    for n, pk in copy_pk.items():
+        if orig.tracks[n]["type"] != 1:
+            aux += pk
+    unmatched = []
+    for t in otr:
+        n, s = t["number"], strat[t["number"]]
+        if t["type"] == 1 or s["strategy"] == "copy":
+            continue
+        idx = rsel[n][0]
+        prof = (oprof.get(n) or {}).get("profile")
+        s["loses"] = loses_text(t["type"], t, prof)
+        if idx is None or (t["type"] == 2 and t["codec"] not in AUDIO_ENC) or (t["type"] == 17 and t["codec"] not in TEXT_SUBS):
+            s["strategy"] = "none"
+            unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": s["notes"] or ["no encoder"]})
+            continue
+        out = tmp("aux_%d.mkv" % n)
+        lo_n, hi_n, _s = lay.get(n) or (ivt[0], end_t, None)
+        if secs(lo_n) + off < 0:
+            raise Refuse("replacement starts after the gap start")
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % (secs(lo_n) + off),
+               "-t", "%.6f" % (secs(hi_n - lo_n) + 0.1), "-i", repl, "-strict", "-2"]
+        if t["type"] == 2:
+            bps = stats.get(n, [0, 0])[0] * 8 / gap_s
+            cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", AUDIO_ENC[t["codec"]], "-ar", str(int(t["rate"])),
+                    "-ac", str(t["ch"])]
+            if t["codec"] not in LOSSLESS:
+                if t["codec"] in ("A_AC3", "A_EAC3"):
+                    bps = min(AC3_KBPS, key=lambda k: abs(k * 1000 - bps)) * 1000
+                cmd += ["-b:a", str(int(bps))]
+            if t["codec"] == "A_AAC":
+                cmd += ["-profile:a", "aac_low"]
+        else:
+            cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]]]
+        try:
+            timed(cmd + ["-f", "matroska", out])
+            m2, pk = read_stream(out)
+            tn = sorted(x["number"] for x in m2.tracks.values())[0]
+            for x in m2.tracks.values():
+                if t["codec"] == "A_AAC" and x["private"] != t["private"]:
+                    s["notes"].append("AudioSpecificConfig differs from the original's")
+            for tr, ts_, _k, data, du in pk:
+                if tr == tn:
+                    aux.append((n, tk(ts_) + lo_n, data, None if du is None else tk(du)))
+        except ToolError as e:
+            s["strategy"] = "none"
+            unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
+    rep["unmatched"] = unmatched
+    aux_by = [[] for _ in ivs]
+    for x in aux:
+        i = place(x[0], x[1], lay, ivt, end_t, tol)
+        if i is not None:
+            aux_by[i].append(x)
+
+    # ---- video: copy or encode
+    end_extra = b""
+    vpk = None
+    rate_info = {}
+    chunks = []
+    if strat[vt["number"]]["strategy"] == "copy":
+        vpk = copy_pk[vt["number"]]
+        chunks = [dict(i0=i0, i1=i1) for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)]
+    else:
+        strat[vt["number"]]["strategy"] = "encode"
+        strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, hdr)
+        if enc != "libx264":
+            # our parameter sets reuse the original's ids (only x264 can take others), so the original's go
+            # back in band at the end of the gap or the pictures after B decode with ours
+            end_extra = length_prefixed(pv["nals"], nal_len)
+        tight, base = [], []
+        ps_est = 250
+        if enc == "libx264":
+            probe_out = tmp("ps_probe.mkv")
+            run(video_cmd(v, repl, r_start, 1.0, 2e6, 4e6, 4e6, [], probe_out, frames=3))
+            ours = parse_cp(vt["codec"], next(iter(MkvLayout(probe_out).tracks.values()))["private"])
+            ps_identical = ours["nals"] == pv["nals"]
+            if not ps_identical:
+                sps0 = h264_sps_info(next(n for n in pv["nals"] if n[0] & 0x1F == 7)).get("sps_id", 0)
+                sps_id = (sps0 + 1) % 32
+                v["x264"], _ = x264_params(pv, sps_id)
+            ps_est = sum(len(x) + nal_len for x in ours["nals"])
+        for i, iv in enumerate(ivs):
+            dur_i = secs(iv["end_t"] - iv["t"])
+            nfr = (kidx[i + 1] if i + 1 < len(kidx) else N) - kidx[i]
+            base.append(len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], True, d, du)
+                                                    for n_, x, d, du in sorted(aux_by[i], key=lambda z: z[1])])))
+            vb = iv["end_pos"] - iv["pos"] - base[i] - ps_est - nfr * 8 - 16 - (len(end_extra) if i == len(ivs) - 1 else 0)
+            if vb < 2000 or dur_i <= 0:
+                raise Refuse("interval %d has no room for video (%d bytes)" % (i, vb))
+            tight.append(vb * 8 / dur_i)
+        # with --lost the gap's video bytes are known only as the room the cues leave around the other tracks
+        orig_vbps = ((B - A - sum(base)) if lost else stats.get(vt["number"], [0, 0])[0]) * 8 / gap_s
+        if why_b:
+            raise Refuse(why_b)
+        for c, (i0, i1) in enumerate(chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)):
+            room = sum(tight[i] * secs(ivs[i]["end_t"] - ivs[i]["t"]) for i in range(i0, i1))
+            dur_c = secs(ivs[i1 - 1]["end_t"] - ivs[i0]["t"])
+            maxr = 0.95 * min(tight[i0:i1])
+            # the chunk's own room: one static stretch no longer holds a long gap to its rate
+            bps = min(0.9 * room / dur_c, 0.85 * maxr)
+            chunks.append(dict(i0=i0, i1=i1, k0=kidx[i0], k1=kidx[i1] if i1 < len(kidx) else N, bps=bps, maxr=maxr,
+                               ))
+        rate_info = {"chunks": len(chunks), "orig_video_bps": int(orig_vbps),
+                     "avg_bps": int(sum(ch["bps"] * (ch["k1"] - ch["k0"]) for ch in chunks) / N),
+                     "per_chunk": [{"s": round(secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]), 1),
+                                    "bps": int(ch["bps"]), "maxrate": int(ch["maxr"])} for ch in chunks]}
+
+    rep["video_target"]["chunks"] = len(chunks)
+    return SimpleNamespace(
+        a=a, rep=rep, work=work, orig=orig, src=src, truth=truth, sc=sc, tk=tk, secs=secs, otr=otr, vt=vt, vtn=vtn,
+        nal_len=nal_len, ivs=ivs, ivt=ivt, end_t=end_t, A=A, B=B, ca=ca, cb=cb, cA=cA, cB=cB, gap_s=gap_s, lost=lost,
+        nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, end_extra=end_extra,
+        chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
+        enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
+        copy_video=strat[vtn]["strategy"] == "copy")
+
+
+def vpackets(S, path, slots):
+    """our packets in decode order, each moved to the original's time slot of the same display rank"""
+    m2, pk = read_stream(path)
+    ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
+    inb = length_prefixed(ours["nals"], S.nal_len)
+    vs = [(ts_, key, convert_nal_length(data, ours["nal_len"], S.nal_len)) for tr, ts_, key, data, _d in pk
+          if tr == m2.vtrack]
+    new_t = retime([round(x[0] * 1e6) for x in vs], slots)
+    return [(nt, key, inb + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
+
+
+
+def build_chunk(S, c):
+    """(file offset, bytes, per-interval report) of chunk c: its video encoded (or copied) and every cue
+    interval in it packed into exactly the original's bytes"""
+    ch, ivs, vtn = S.chunks[c], S.ivs, S.vtn
+    i0, i1 = ch["i0"], ch["i1"]
+    if S.copy_video:
+        vpk = {i: S.vpk[i] for i in range(i0, i1)}
+    else:
+        out = S.tmp("video_%d.mkv" % c)
+        S.timed(video_cmd(S.v, S.repl, S.v_start(ch["k0"]), (ch["k1"] - ch["k0"]) / float(S.fps) + 1.0, ch["bps"],
+                          ch["maxr"], ch["maxr"], [S.kidx[i] - ch["k0"] for i in range(i0, i1)], out,
+                          frames=ch["k1"] - ch["k0"]))
+        allv = vpackets(S, out, S.target[ch["k0"]:ch["k1"]])
+        _rm_quiet(out)
+        starts = [j for j, p in enumerate(allv) if p[1]]
+        want = [S.target[S.kidx[i]] for i in range(i0, i1)]
+        if [allv[j][0] for j in starts] != want:
+            raise ToolError("encoder keyframes at %s, cues at %s" % ([allv[j][0] for j in starts][:5], want[:5]))
+        vpk = {i0 + j: allv[starts[j]:starts[j + 1] if j + 1 < len(starts) else None] for j in range(i1 - i0)}
+        if i1 == len(ivs) and S.end_extra:
+            t_, k_, d_ = vpk[i1 - 1][-1]
+            vpk[i1 - 1][-1] = (t_, k_, d_ + S.end_extra)
+    parts, per = [], []
+    for i in range(i0, i1):
+        iv = ivs[i]
+        avail = iv["end_pos"] - iv["pos"]
+        br, tries = (0 if S.copy_video else ch["bps"]), 0
+        while True:
+            ax = sorted(S.aux_by[i], key=lambda z: z[1])
+            blocks, j = [], 0
+            for t_, key, data in vpk[i]:
+                while j < len(ax) and ax[j][1] <= t_:
+                    blocks.append(block_bytes(ax[j][0], ax[j][1] - iv["t"], True, ax[j][2], ax[j][3]))
+                    j += 1
+                blocks.append(block_bytes(vtn, t_ - iv["t"], key, data))
+            blocks += [block_bytes(x[0], x[1] - iv["t"], True, x[2], x[3]) for x in ax[j:]]
+            blob = pack_interval(iv["t"], blocks, avail)
+            if blob:
+                break
+            tries += 1
+            if S.copy_video or tries > MAX_RETRY:
+                raise Refuse("interval %d needs %d bytes, has %d (copy or %d retries)" % (
+                    i, len(cluster_bytes(iv["t"], blocks)), avail, MAX_RETRY))
+            br *= 0.8
+            one = S.tmp("iv_%d.mkv" % i)
+            k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
+            S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, br, br * 1.1, br * 0.5, [],
+                              one, frames=k1 - k0))
+            vpk[i] = vpackets(S, one, S.target[k0:k1])
+            _rm_quiet(one)
+            if i == len(ivs) - 1 and S.end_extra:
+                t_, k_, d_ = vpk[i][-1]
+                vpk[i][-1] = (t_, k_, d_ + S.end_extra)
+        parts.append(blob)
+        used_b = len(cluster_bytes(iv["t"], blocks))
+        used_b += 1 if avail - used_b == 1 else 0
+        per.append({"pos": iv["pos"], "budget": avail, "used": used_b, "void": avail - used_b, "retries": tries})
+        if S.copy_video:
+            S.placed_v += [(t_, hashlib.sha1(d_).digest()) for t_, _k, d_ in vpk[i]]
+    blob = b"".join(parts)
+    if len(blob) != ivs[i1 - 1]["end_pos"] - iv_pos(S, i0):
+        raise ToolError("chunk %d is %d bytes, expected %d" % (c, len(blob), ivs[i1 - 1]["end_pos"] - iv_pos(S, i0)))
+    return iv_pos(S, i0), blob, per
+
+
+def iv_pos(S, i):
+    return S.ivs[i]["pos"]
+
+
+def chunk_span(S, c):
+    """[lo, hi) file bytes of chunk c"""
+    ch = S.chunks[c]
+    return S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
+
+
+def end_patches(S, index):
+    """(byte patches outside [A, B), cue report) once every chunk is built: the picture at B made a broken
+    link if leading pictures after it referred into the gap, and the cues inside the gap pointed at the rebuilt
+    blocks. index: block_index of the whole rebuilt range"""
+    patches = []
+    if not S.copy_video and S.bpatch:
+        buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
+        k = buf.find(S.after_v[0][1])
+        if k < 0:
+            raise ToolError("the picture at B was not found in its cluster")
+        patches = [(S.nxt[0] + k + o_, nb) for o_, nb in S.bpatch]
+    cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index)
+    return patches, cpatch, cue_rep
+
+
+def _rm_quiet(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def prove(a, rep):
+    t_wall = time.time()
+    os.makedirs(a.out, exist_ok=True)
+    work = os.path.join(a.out, "work")
+    os.makedirs(work, exist_ok=True)
+    S = plan(a, rep, work)
+    S.placed_v = []
+    enc_start = time.time()
+    orig, src, ivs, vtn, strat, A, B = S.orig, S.src, S.ivs, S.vtn, S.strat, S.A, S.B
+    vt, nal_len, enc, gap_s, otr, truth, cA, cB, secs = S.vt, S.nal_len, S.enc, S.gap_s, S.otr, S.truth, S.cA, S.cB, S.secs
+    parts, per, index = [], [], []
+    for c in range(len(S.chunks)):
+        pos, blob, p_ = build_chunk(S, c)
+        parts.append(blob)
+        per += p_
+        index += block_index(blob, pos)
+    gap = b"".join(parts)
+    if len(gap) != B - A:
+        raise ToolError("rebuilt range is %d bytes, expected %d" % (len(gap), B - A))
+    patches, cpatch, cue_rep = end_patches(S, index)
+    enc_total = time.time() - enc_start
+
+    # ---- output file
+    out_mkv = os.path.join(a.out, "stitched.mkv")
+    with open(src, "rb") as fin, open(out_mkv, "wb") as dst:
+        while True:
+            b = fin.read(8 << 20)
+            if not b:
+                break
+            dst.write(b)
+    fd = os.open(out_mkv, os.O_WRONLY)
+    try:
+        os.pwrite(fd, gap, A)
+    finally:
+        os.close(fd)
+    patches += cpatch
+    write_patches(out_mkv, patches)
+    if cpatch and orig.cues_crc:
+        crc = crc_patch(out_mkv, orig.cues_crc)
+        write_patches(out_mkv, crc)
+        patches += crc
+    outside_ok = same_outside(a.orig, out_mkv, A, B, skip=[p_ for p_, _ in patches])
+    exact = {}
+    placed = {}
+    for blist in S.aux_by:
+        for x in blist:
+            placed.setdefault(x[0], []).append((x[1], hashlib.sha1(x[2]).digest()))
+    if S.copy_video:
+        placed[vtn] = S.placed_v
+    for n, s in strat.items():
+        if s["strategy"] == "copy" and S.truth:
+            o_, r_ = Counter(S.ogap.get(n, [])), Counter(placed.get(n, []))
+            exact[str(n)] = {"missing": sum((o_ - r_).values()), "extra": sum((r_ - o_).values())}
+
+    # ---- original NAL type at B
+    t_b = None
+    for _p, _e, _ts, blocks in orig.clusters(B, B + 1):
+        for tr, _t, _k, data, _d in blocks:
+            if tr == vtn:
+                t_b = first_picture_nal(vt["codec"], data, nal_len)
+                break
+    for n, s in strat.items():
+        s.setdefault("loses", [])
+    rep.update({
+        "strategy": list(strat.values()), "encoder": enc if strat[vtn]["strategy"] == "encode" else "copy",
+        "rate": S.rate_info, "intervals": per, "encode_wall_s": round(S.clock["enc_wall"], 2),
+        "x_realtime": round(gap_s / S.clock["enc_wall"], 2) if S.clock["enc_wall"] else None, "total_s": round(time.time() - t_wall, 1),
+        "encode_phase_s": round(enc_total, 1), "orig_nal_type_at_B": t_b, "orig_nal_class_at_B": nal_class(vt["codec"], t_b),
+        "bla_patched_bytes": len(S.bpatch) if strat[vtn]["strategy"] == "encode" else 0, "copy_exact": exact,
+        "cues": dict(cue_rep, patched_bytes=len(cpatch)),
+        "params": {"sps_pps_identical": S.ps_identical, "sps_id": S.sps_id, "end_extra_bytes": len(S.end_extra)},
+        "gap_stats": {str(k): {"bytes": s[0], "packets": s[1]} for k, s in S.stats.items()},
+        "sub_events_in_gap": {str(t["number"]): len(S.ogap.get(t["number"], [])) for t in otr if t["type"] == 17}
+        if truth else None,
+        "sub_events_rebuilt": {str(t["number"]): sum(1 for b in S.aux_by for x in b if x[0] == t["number"])
+                               for t in otr if t["type"] == 17},
+    })
+    rep["checks"] = run_checks(a, orig, out_mkv, ivs, cA, cB, gap_s, A, B, outside_ok, secs)
+    rep["result"] = "ok"
+    return rep
+
+
+def same_outside(p1, p2, A, B, skip=()):
+    """the files are byte-identical outside [A, B), apart from the offsets in skip"""
+    if os.path.getsize(p1) != os.path.getsize(p2):
+        return False
+    size = os.path.getsize(p1)
+    with open(p1, "rb") as f1, open(p2, "rb") as f2:
+        for lo, hi in ((0, A), (B, size)):
+            pos = lo
+            while pos < hi:
+                n = min(8 << 20, hi - pos)
+                f1.seek(pos)
+                f2.seek(pos)
+                b1, b2 = bytearray(f1.read(n)), bytearray(f2.read(n))
+                for x in skip:
+                    if pos <= x < pos + n:
+                        b1[x - pos] = b2[x - pos] = 0
+                if b1 != b2:
+                    return False
+                pos += n
+    return True
+
+
+def ffmpeg_errors(path, ss, dur):
+    r = run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % ss, "-t", "%.3f" % dur, "-i", path,
+             "-map", "0:v", "-map", "0:a", "-f", "null", "-"], check=False)
+    lines = [x for x in r.stderr.decode("utf-8", "replace").splitlines() if x.strip()]
+    return {"count": len(lines), "first": lines[:20]}
+
+
+def junction_frames(orig_p, st_p, t, span=1.5):
+    """frame times around t must be the same in both files (no missing or doubled picture); grey difference per side"""
+    o = grey_frames(orig_p, t - span, 2 * span)
+    s = grey_frames(st_p, t - span, 2 * span)
+    ot, st = [round(x, 3) for x, _ in o], [round(x, 3) for x, _ in s]
+    out = {"frames": len(o), "same_times": bool(o) and ot == st}
+    if out["same_times"]:
+        d = [(x, sum(abs(p - q) for p, q in zip(ob, sb)) / len(ob)) for (x, ob), (_, sb) in zip(o, s)]
+        out["max_diff_before"] = round(max([v for x, v in d if x < t] or [0]), 2)
+        out["max_diff_after"] = round(max([v for x, v in d if x >= t] or [0]), 2)
+    else:
+        out["missing"] = sorted(set(ot) - set(st))[:5]
+        out["extra"] = sorted(set(st) - set(ot))[:5]
+    return out
+
+
+def ssim_at(p1, p2, t):
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-ss", "%.3f" % t, "-i", p1, "-ss", "%.3f" % t, "-i", p2,
+             "-an", "-sn", "-frames:v", "1", "-lavfi", "[0:v:0][1:v:0]ssim", "-f", "null", "-"], check=False)
+    m = re.search(r"SSIM .*All:([0-9.]+)", r.stderr.decode("utf-8", "replace"))
+    return float(m.group(1)) if m else None
+
+
+def run_checks(a, orig, stitched, ivs, cA, cB, gap_s, A, B, outside_ok, secs):
+    """with --lost the original cannot be read inside the gap, so the checks that compare against it there
+    are left out (None); --synth-lost still has the true original and runs them all"""
+    ref = None if a.lost else a.orig
+    ss0 = max(0.0, cA - 30)
+    ck = {"bytes_identical_outside_gap": outside_ok}
+    ck["ffmpeg_errors"] = {"stitched": ffmpeg_errors(stitched, ss0, cB + 30 - ss0),
+                           "original": ffmpeg_errors(ref, ss0, cB + 30 - ss0) if ref else None}
+    mid = (cA + cB) / 2
+    ts = {"A-1": cA - 1, "A+1": cA + 1, "mid": mid, "B-1": cB - 1, "B+1": cB + 1}
+    ck["ssim"] = {k: ssim_at(stitched, a.orig, max(0.0, t)) if ref or k in ("A-1", "B+1") else None
+                  for k, t in ts.items()}
+    ck["ssim_outside_ok"] = all((ck["ssim"][k] or 0) >= 0.999 for k in ("A-1", "B+1"))
+    ck["audio_sync"] = None
+    if ref:
+        wl = min(30.0, gap_s * 0.8)
+        off, conf = align(ref, stitched, mid - wl / 2, wl, search=2.0)
+        ck["audio_sync"] = {"offset_ms": round(off * 1000, 2), "confidence": round(conf, 3), "ok": abs(off) <= 0.020}
+    n = len(ivs)
+    seeks = []
+    for iv in [ivs[0], ivs[n // 2], ivs[-1]]:
+        t = secs(iv["t"])
+        d = ffprobe_json(stitched, "-select_streams", "v:0", "-read_intervals", "%.3f%%+2" % t,
+                         "-show_entries", "frame=pts_time,key_frame")
+        fr = d.get("frames", [])
+        first = float(fr[0]["pts_time"]) if fr and "pts_time" in fr[0] else None
+        seeks.append({"cue_s": round(t, 3), "frames": len(fr), "first_pts": first,
+                      "delta_ms": None if first is None else round((first - t) * 1000, 1),
+                      "ok": bool(fr) and first is not None and abs(first - t) < 0.1})
+    ck["seek"] = seeks
+    ck["junction_frames"] = {"A": junction_frames(ref, stitched, cA), "B": junction_frames(ref, stitched, cB)} if ref else None
+    sm = MkvLayout(stitched)
+    layout = [p for p, *_ in sm.clusters(A, B)]
+    ck["cluster_starts_match_cues"] = layout == [iv["pos"] for iv in ivs]
+    ck["cues_in_gap"] = cue_check(sm, A, B)
+    return ck
+
+
+def cue_check(m, A, B):
+    """every cue that points into [A, B) lands on a cluster, and its relative position on a block of its track"""
+    idx = block_index(m._read(A, B - A), A)
+    data = {cp: dp for cp, dp, *_ in idx}
+    at = {ep: (tr, t) for _cp, _dp, ep, tr, t in idx}
+    out = {"in_gap": 0, "not_a_cluster": 0, "other_track": 0, "other_time": 0}
+    for r in m.cue_refs:
+        p = m.seg + r["pos"]
+        if not A <= p < B:
+            continue
+        out["in_gap"] += 1
+        if p not in data:
+            out["not_a_cluster"] += 1
+        elif r["rel"] is not None:
+            tr, t = at.get(data[p] + r["rel"], (None, None))
+            out["other_track"] += tr != r["track"]
+            out["other_time"] += tr == r["track"] and t != r["t"]
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="offload.stitch", description=__doc__.split("\n")[0])
+    ap.add_argument("--orig", required=True)
+    ap.add_argument("--repl")
+    ap.add_argument("--t0", type=float, required=True)
+    ap.add_argument("--len", type=float, required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--synth-shift", type=float, default=None)
+    ap.add_argument("--synth-copy", action="store_true", help="synthetic replacement is a -c copy remux")
+    ap.add_argument("--lost", action="store_true", help="the original's bytes inside the gap cannot be read")
+    ap.add_argument("--synth-lost", action="store_true",
+                    help="proof of --lost: build from a copy with the gap zeroed, check against the real original")
+    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc"])
+    a = ap.parse_args(argv)
+    if a.synth_copy and a.synth_shift is None:
+        ap.error("--synth-copy needs --synth-shift")
+    if a.lost and (a.synth_shift is not None or a.synth_lost):
+        ap.error("--lost has no original to build a test replacement from; prove it with --synth-lost")
+    os.makedirs(a.out, exist_ok=True)
+    rep = {"result": "error"}
+    code = 0
+    try:
+        prove(a, rep)
+    except Unsupported as e:
+        rep["result"], code = "unsupported: %s" % e, 3
+    except Refuse as e:
+        rep["result"], code = "refused: %s" % e, 4
+    except (ToolError, ValueError) as e:
+        rep["result"], rep["detail"], code = "error", str(e)[:500], 1
+    with open(os.path.join(a.out, "report.json"), "w") as f:
+        json.dump(rep, f, indent=1, default=str)
+    print(json.dumps({"result": rep["result"]}))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

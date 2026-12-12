@@ -1,0 +1,13 @@
+# Optional, with docker-compose.tiering.yml: lets the offload tier's background re-encodes (the live stitch that
+# rebuilds a stretch no copy has from another release, tiering/offload/livestitch.py) use an NVIDIA GPU. The GPU is
+# shared, not assigned: Plex and every other container keep using it, nothing is reserved, and tiering only opens
+# an encode session for the few seconds a rebuild runs. When the GPU cannot open one (busy, or no GPU), the
+# rebuild runs on the CPU. Needs the NVIDIA container runtime (Unraid: the Nvidia Driver plugin); without it the
+# container does not start, so load this file only on a host that has it:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.tiering.yml:docker-compose.tiering-gpu.yml
+services:
+  tiering:
+    runtime: nvidia
+    environment:
+      NVIDIA_VISIBLE_DEVICES: "${TIERING_GPU:-all}"   # a GPU's index or UUID to pick one of several
+      NVIDIA_DRIVER_CAPABILITIES: "compute,video,utility"
