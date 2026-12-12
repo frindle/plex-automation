@@ -404,29 +404,17 @@ def _b3_range(path, offset: int, length: int, h=None, undo=None) -> str:
             b = f.read(min(CHUNK, left))
             if not b:
                 raise OpsError(f"{path}: short read hashing range")
-            h.update(_put_back(b, pos, undo) if undo else b)
+            h.update(livestitch.put_back(b, pos, undo) if undo else b)
             left -= len(b)
             pos += len(b)
     return h.hexdigest()
 
 
-def _put_back(b: bytes, pos: int, undo) -> bytes:
-    """b (read at pos) with the undo bytes that fall in it put back"""
-    import bisect
-    i = bisect.bisect_left(undo, (pos, -1))
-    if i >= len(undo) or undo[i][0] >= pos + len(b):
-        return b
-    out = bytearray(b)
-    while i < len(undo) and undo[i][0] < pos + len(b):
-        out[undo[i][0] - pos] = undo[i][1]
-        i += 1
-    return bytes(out)
-
-
-def _stitch_problem(stub, row, mpath, cpath, spans, undo) -> str:
+def _stitch_problem(stub, row, mpath, cpath, spans, undo, edges) -> str:
     """"" when every byte of a stitched stub outside its rebuilt stretches is the original's,
-    with the original bytes put back under the patches: the ends hash to the manifest's and
-    every chunk no stretch touches to the chunk list. Else what differs."""
+    with the original bytes put back under the patches: the ends hash to the manifest's, every
+    chunk no stretch touches to the chunk list, and the bytes beside a stretch in a chunk it
+    touches to the hash its rebuild kept (`edges`: {(lo, hi): blake3 hex}). Else what differs."""
     try:
         with open(mpath) as f:
             man = json.load(f)
@@ -447,11 +435,18 @@ def _stitch_problem(stub, row, mpath, cpath, spans, undo) -> str:
         for k in range(len(blob) // 32):
             lo = hl + k * cs
             hi = min(lo + cs, size - tl)
-            if any(lo < b and a < hi for a, b in spans):
-                continue  # a rebuilt stretch: no original to compare with
+            near = [(a, b) for a, b in spans if lo < b and a < hi]
+            if len(near) > 1:
+                return f"chunk at {lo} holds bytes of two stretches"
+            if near:  # the stretch has no original to compare with; the bytes beside it do
+                a, b = near[0]
+                for p, q in ((lo, min(hi, a)), (max(lo, b), hi)):
+                    if p < q and _b3_range(stub, p, q - p, undo=undo) != edges.get((p, q)):
+                        return f"bytes at {p} beside a stretch differ from the original"
+                continue
             f.seek(lo)
             data = f.read(hi - lo)
-            if len(data) != hi - lo or blake3.blake3(_put_back(data, lo, undo)).digest() != blob[32 * k:32 * k + 32]:
+            if len(data) != hi - lo or blake3.blake3(livestitch.put_back(data, lo, undo)).digest() != blob[32 * k:32 * k + 32]:
                 return f"chunk at {lo} differs from the original"
     return ""
 
@@ -1639,12 +1634,13 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     if step < 2:
         got = _sha256_file(stub)
         spans = livestitch.applied(stub, id) if got != row["sha256"] else []
-        why = _stitch_problem(stub, row, mpath, cpath, spans, livestitch.undo(stub, id)) if spans else ""
+        why = (_stitch_problem(stub, row, mpath, cpath, spans, livestitch.undo(stub, id),
+                               livestitch.edges(stub, id)) if spans else "")
         if got != row["sha256"] and (not spans or why):
             # The listed chunks cannot be trusted: a retry must refetch them, and
             # players waiting on this file must be told at once.
             _reset_failed(fpath, head_len)
-            livestitch.drop(stub, id)  # the refetch brings the original back: no stretch stands
+            livestitch.revert(stub, id)  # the refetch brings the original back: no stretch stands
             _fail(db, id, "sha256 mismatch after filling the stub; nothing swapped",
                   expected=row["sha256"], got=got, **({"stitch": why} if why else {}))
             return Result(False, "failed", step, "sha256 mismatch")
@@ -2151,8 +2147,11 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 err = resc.error()
                 if err is not None:  # the rebuild gave up: fail the file as without it
                     dead = resc.dead_offsets()
-                    for o in dead:
-                        os.write(ffd, f"failed {o}\n".encode())
+                    if resc.abandon():  # rebuilt bytes may be in the stub: no listed chunk stands
+                        _reset_failed(fpath, dead[0] if dead else start)
+                    else:
+                        for o in dead:
+                            os.write(ffd, f"failed {o}\n".encode())
                     raise ChunkMismatch(dead[0] if dead else start) from err
                 done |= resc.finished()
                 resc.seen(done)

@@ -8,6 +8,7 @@ import os
 import time
 from types import SimpleNamespace
 
+import blake3
 import pytest
 
 from tiering.offload import livestitch as ls
@@ -31,11 +32,15 @@ def env(tmp_path, monkeypatch):
 class FakeRescue:
     """Takes the dead chunk, writes 0x5A over it at the next tick and records the stretch as
     applied. `extra`: [(pos, byte)] written outside the stretch too; `keep`: their original
-    bytes go into the record's undo."""
+    bytes go into the record's undo. `straddle`: the stretch also takes the first half of the
+    next chunk (once the fill has it), and the record keeps the hash of its other half unless
+    `edges` is False; `flip`: a byte of that other half changes after. `err`: the rebuild gives up."""
 
-    def __init__(self, extra=(), keep=False):
+    def __init__(self, extra=(), keep=False, straddle=False, edges=True, flip=False, err=False):
         self.extra, self.keep = list(extra), keep
-        self.taken, self.wrote, self.closed = None, False, False
+        self.straddle, self.edges, self.flip, self.err = straddle, edges, flip, err
+        self.taken, self.wrote, self.closed, self.abandoned = None, False, False, False
+        self.done: set = set()
 
     def __call__(self, row, stub, fpath, cs, n, want):
         self.row, self.stub, self.cs = row, stub, cs
@@ -43,7 +48,8 @@ class FakeRescue:
 
     def span(self):
         lo = self.row["head_len"] + self.taken * self.cs
-        return lo, min(lo + self.cs, self.row["size"] - self.row["tail_len"])
+        hi = min(lo + self.cs, self.row["size"] - self.row["tail_len"])
+        return lo, hi + self.cs // 2 if self.straddle else hi
 
     def take(self, idx):
         self.taken = idx
@@ -53,40 +59,55 @@ class FakeRescue:
         return {self.taken} - ({self.taken} if self.wrote else set()) if self.taken is not None else set()
 
     def needed(self):
-        return []
+        return [self.taken + 1] if self.straddle and self.taken is not None and not self.wrote else []
 
     def seen(self, done):
-        pass
+        self.done = set(done)
 
     def pending(self):
-        return self.taken is not None and not self.wrote
+        return self.taken is not None and not self.wrote and not self.err
 
     def active(self):
         return self.taken is not None
 
     def error(self):
-        return None
+        return RuntimeError("gave up") if self.err and self.taken is not None else None
+
+    def abandon(self):
+        self.abandoned = True
+        return True
 
     def dead_offsets(self):
-        return []
+        return [self.row["head_len"] + self.taken * self.cs] if self.taken is not None else []
 
     def finished(self):
-        if self.taken is not None and not self.wrote:
+        ready = not self.straddle or self.taken + 1 in self.done
+        if self.taken is not None and not self.wrote and not self.err and ready:
             lo, hi = self.span()
-            undo = []
+            undo, edges = [], []
             with open(self.stub, "r+b") as f:
                 for p, b in self.extra:
                     f.seek(p)
                     undo.append([p, f.read(1)[0]])
                     f.seek(p)
                     f.write(bytes([b]))
+                if self.straddle:
+                    e_hi = hi + self.cs // 2
+                    f.seek(hi)
+                    edges.append([hi, e_hi, blake3.blake3(f.read(e_hi - hi)).hexdigest()])
+                    if self.flip:
+                        f.seek(hi + 1)
+                        b1 = f.read(1)[0]
+                        f.seek(hi + 1)
+                        f.write(bytes([b1 ^ 0xFF]))
                 f.seek(lo)
                 f.write(b"\x5a" * (hi - lo))
             os.makedirs(ls.work_dir(self.stub, ID), exist_ok=True)
             with open(os.path.join(ls.work_dir(self.stub, ID), ls.STATE), "w") as f:
                 json.dump({"id": ID, "remote": "/r/other.mkv", "report": [{"seconds": 9.0}],
-                           "jobs": [{"A": lo, "B": hi, "state": "applied",
-                                     "undo": undo if self.keep else []}]}, f)
+                           "jobs": [{"A": lo, "B": hi, "state": "applied", "seq": 1,
+                                     "undo": undo if self.keep else [],
+                                     "edges": edges if self.edges else []}]}, f)
             self.wrote = True
         return {self.taken} if self.wrote else set()
 
@@ -137,6 +158,34 @@ def test_a_patch_outside_the_stretch_with_its_original_byte_kept_is_accepted(env
     r = env.promote(reader, urgent=lambda: True, rescue=fake)
     assert r.ok and r.state == "whole", r
     assert env.read_lib()[tail_byte] == env.data[tail_byte] ^ 0xFF
+
+
+def test_a_stretch_into_the_next_chunk_is_kept_when_the_bytes_beside_it_match(env):
+    reader, row = _dead_reader(env)
+    fake = FakeRescue(straddle=True)
+    r = env.promote(reader, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    lo, hi = fake.span()
+    assert env.read_lib() == env.data[:lo] + b"\x5a" * (hi - lo) + env.data[hi:]
+
+
+@pytest.mark.parametrize("kw", [{"flip": True}, {"edges": False}])
+def test_a_byte_beside_the_stretch_that_differs_or_was_never_recorded_fails_the_promote(env, kw):
+    reader, row = _dead_reader(env)
+    fake = FakeRescue(straddle=True, **kw)
+    r = env.promote(reader, urgent=lambda: True, rescue=fake)
+    assert not r.ok and r.state == "failed"
+    _lo, hi = fake.span()
+    assert json.loads(_events(env, "failed")[-1][1]).get("stitch") == f"bytes at {hi} beside a stretch differ from the original"
+
+
+def test_a_rebuild_that_gives_up_after_writing_resets_the_fill_file(env):
+    reader, row = _dead_reader(env)
+    fake = FakeRescue(err=True)
+    r = env.promote(reader, urgent=lambda: True, rescue=fake)
+    assert not r.ok and r.state == "failed" and fake.abandoned
+    fill = os.path.join(str(env.root / "manifests"), f"{ID}.fill")
+    assert open(fill).read() == f"failed {row['head_len']}\n"  # no chunk listed before stands
 
 
 def test_nobody_watching_fails_as_before(env):
@@ -248,10 +297,7 @@ def test_a_rebuild_stopped_while_patching_resumes_from_the_original_bytes(stub):
     with open(stub.path, "r+b") as f:  # the stopped run had patched already
         f.seek(PATCH_AT)
         f.write(b"\x77")
-    os.makedirs(ls.work_dir(stub.path, ID))
-    with open(os.path.join(ls.work_dir(stub.path, ID), ls.STATE), "w") as f:
-        json.dump({"id": ID, "remote": "/r/kept.mkv", "report": [],
-                   "jobs": [{"A": A, "B": B, "state": "building", "undo": [[PATCH_AT, stub.data[PATCH_AT]]]}]}, f)
+    _write_record(stub, "/r/kept.mkv", [_record(stub, A, B, "building", undo=[(PATCH_AT, stub.data[PATCH_AT])])])
     seen_at_plan = []
 
     def plan(a, rep, work):
@@ -274,3 +320,128 @@ def test_a_rebuild_stopped_while_patching_resumes_from_the_original_bytes(stub):
     assert ls.applied(stub.path, ID) == [(A, B)]
     assert ls.undo(stub.path, ID) == [(PATCH_AT, stub.data[PATCH_AT])]
     assert open(stub.path, "rb").read()[PATCH_AT] == 0x77
+
+
+def _record(stub, A, B, state, undo=(), seq=1):
+    """the record of a stretch [A, B) as the rescue keeps it"""
+    probe = _rescue(stub, [])
+    probe._vcues()
+    j = probe._job_at(A, B)
+    j.update(state=state, undo=[list(u) for u in undo], seq=seq if undo else 0)
+    return ls._job_record(j)
+
+
+def _write_record(stub, remote, jobs):
+    os.makedirs(ls.work_dir(stub.path, ID), exist_ok=True)
+    with open(os.path.join(ls.work_dir(stub.path, ID), ls.STATE), "w") as f:
+        json.dump({"id": ID, "remote": remote, "report": [], "jobs": jobs}, f)
+
+
+def _b3(b):
+    return blake3.blake3(b).hexdigest()
+
+
+def test_a_dead_chunk_in_what_a_waiting_stretch_reads_widens_it_and_the_bytes_beside_it_are_kept(stub, monkeypatch):
+    half = KIB // 2
+    cues = [(10 * k, KIB + half + 2 * KIB * k) for k in range(7)]  # cues mid-chunk: 1.5, 3.5, ... 13.5 x 4 KiB
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)  # [5, 6) x 4 KiB: the stretch is [3.5, 7.5), and chunk 6 is read beside it
+        assert r.take(6)  # the same stretch, widened to [3.5, 9.5)
+        assert len(r._jobs) == 1 and r.owned() == {3, 4, 5, 6, 7}
+        r.seen(set(range(14)) - {4, 6})
+        _wait(r)
+    finally:
+        r.close()
+    A, B = 3 * KIB + half, 9 * KIB + half
+    got = open(stub.path, "rb").read()
+    assert ls.applied(stub.path, ID) == [(A, B)]
+    assert got[A:B] == b"\xaa" * (B - A) and got[:A] == stub.data[:A] and got[B:PATCH_AT] == stub.data[B:PATCH_AT]
+    assert ls.edges(stub.path, ID) == {(3 * KIB, A): _b3(stub.data[3 * KIB:A]),
+                                       (B, 10 * KIB): _b3(stub.data[B:10 * KIB])}
+    assert sorted(int(x) for x in open(stub.fpath).read().split()) == [KIB + k * KIB for k in range(3, 8)]
+
+
+def test_a_waiting_stretch_that_reads_a_new_dead_chunk_becomes_one_with_it(stub):
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)  # [5, 7) x 4 KiB, which reads up to 13 x 4 KiB after it
+        assert r.take(11)  # [11, 13) on its own would be read by the first: one stretch [5, 13)
+        assert len(r._jobs) == 1
+        r.seen(set(range(14)) - {4, 11})
+        _wait(r)
+    finally:
+        r.close()
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 13 * KIB)]
+
+
+def test_two_stretches_far_apart_are_rebuilt_apart_and_the_first_keeps_the_original_byte(stub, monkeypatch):
+    cues = [(100 * k, KIB + 2 * KIB * k) for k in range(7)]  # 100 s apart
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    r = _rescue(stub, [])
+    try:
+        assert r.take(2) and r.take(10)
+        assert len(r._jobs) == 2
+        r.seen(set(range(14)) - {2, 10})
+        _wait(r)
+    finally:
+        r.close()
+    assert ls.applied(stub.path, ID) == [(3 * KIB, 5 * KIB), (11 * KIB, 13 * KIB)]
+    assert ls.undo(stub.path, ID) == [(PATCH_AT, stub.data[PATCH_AT])]  # both patched it; the original wins
+    assert open(stub.path, "rb").read()[PATCH_AT] == 0x77
+
+
+def test_a_new_stretch_after_a_restart_keeps_the_one_already_applied(stub):
+    A, B = 5 * KIB, 7 * KIB
+    with open(stub.path, "r+b") as f:
+        f.seek(A)
+        f.write(b"\xaa" * (B - A))
+        f.seek(PATCH_AT)
+        f.write(b"\x77")
+    _write_record(stub, "/r/kept.mkv", [_record(stub, A, B, "applied", undo=[(PATCH_AT, stub.data[PATCH_AT])])])
+    picks: list = []
+    r = _rescue(stub, picks)
+    try:
+        assert r.finished() == {4, 5} and not r.pending()
+        assert r.take(10)
+        r.seen(set(range(14)) - {10})
+        _wait(r)
+    finally:
+        r.close()
+    assert ls.applied(stub.path, ID) == [(A, B), (11 * KIB, 13 * KIB)]
+    assert ls.undo(stub.path, ID) == [(PATCH_AT, stub.data[PATCH_AT])]
+    assert picks == ["/r/kept.mkv"]
+
+
+def test_a_stretch_reaching_into_the_local_head_is_not_taken(stub, monkeypatch):
+    cues = [(0, KIB // 2)] + [(10 * k, 3 * KIB + 2 * KIB * k) for k in range(1, 6)]
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    r = _rescue(stub, [])
+    try:
+        assert not r.take(0) and not r._jobs
+    finally:
+        r.close()
+
+
+def test_a_closed_rescue_writes_nothing(stub):
+    r = _rescue(stub, [])
+    assert r.take(4)
+    r.close()
+    r.seen(set(range(14)))
+    time.sleep(0.2)
+    assert open(stub.path, "rb").read() == stub.data
+    assert ls.load_state(stub.path, ID) is None and not r.take(6)
+
+
+def test_abandon_puts_the_original_bytes_back_under_the_patches(stub):
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        assert r.abandon()
+    got = open(stub.path, "rb").read()
+    assert got[PATCH_AT] == stub.data[PATCH_AT] and ls.load_state(stub.path, ID) is None
+    assert not ls.revert(stub.path, ID)  # nothing left to put back

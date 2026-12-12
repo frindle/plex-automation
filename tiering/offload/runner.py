@@ -563,6 +563,8 @@ class LiveStitch:
         if remote:
             try:
                 d.reader.size(remote)
+                if remote not in self.used:
+                    self.used.append(remote)  # dropped from AltMount with the rest after the promote
                 return d.reader, remote
             except Exception as e:  # noqa: BLE001  # gone from AltMount: pick again
                 log.warning("live stitch: the stored release cannot be read (%s); picking again",

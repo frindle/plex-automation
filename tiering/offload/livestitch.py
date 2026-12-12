@@ -14,21 +14,29 @@ One Rescue per promote. The promote's fill loop (ops._fill_middle) calls:
     finished()     chunks a rebuild wrote and listed in the fill file
     pending()      a rebuild is under way (the fill does not end before it)
     error()        the rebuild gave up: the fill fails the file as before
+    abandon()      after error(): the original bytes go back under the patches
     idle(s)        wait up to s seconds for news
-    close()
+    close()         no rebuild writes after it returns
 
 A stretch runs from the last video cue at or before the first dead chunk (A) to the first video
 cue at or after the last one (B). Its clusters keep their places and sizes, so the bytes outside
 [A, B) stay the original's. The rebuild reads the original for LOOK_BACK_S before A and
-LOOK_AHEAD_S after B (to line the replacement up), so those chunks are fetched first.
+LOOK_AHEAD_S after B (to line the replacement up), so those chunks are fetched first. take()
+places the stretch at once. Two stretches that share a chunk, or where one waits for a chunk the
+other writes, become one while neither has begun; once one has begun, the second chunk is not
+taken and the file fails as before. So no rebuild waits for a chunk only a later one writes.
 
 The record of a rebuild (<work>/state.json, beside the stub) is written before the first
 rebuilt byte. A promote that restarts finishes the same rebuild instead of mixing original and
-rebuilt bytes, and the promote's sha256 step knows the file is meant to differ.
+rebuilt bytes, and the promote's sha256 step knows the file is meant to differ. It also keeps
+the original bytes under every patch and the hash of the original bytes beside each stretch, so
+that step checks every byte outside the stretches.
 """
 
 from __future__ import annotations
 
+import bisect
+import contextlib
 import json
 import logging
 import os
@@ -40,6 +48,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from urllib.parse import quote
+
+import blake3
 
 from . import stitch as sx
 
@@ -81,9 +91,34 @@ def applied(stub, id) -> list:
 
 
 def undo(stub, id) -> list:
-    """[(position, original byte)] under the patches of every stretch of this stub"""
+    """sorted [(position, original byte)] under the patches of every stretch of this stub"""
     s = load_state(stub, id)
-    return [(int(p), int(b)) for j in (s or {}).get("jobs") or [] for p, b in j.get("undo") or []]
+    return _first_wins((s or {}).get("jobs") or [])
+
+
+def edges(stub, id) -> dict:
+    """{(lo, hi): blake3 hex} of the original bytes beside each stretch, in the chunks it shares
+    with them"""
+    s = load_state(stub, id)
+    return {(int(p), int(q)): str(h) for j in (s or {}).get("jobs") or [] for p, q, h in j.get("edges") or []}
+
+
+def revert(stub, id) -> bool:
+    """The original bytes go back under every patch of this stub and its record goes. True when
+    there was a record: the stub may hold rebuilt bytes, so no chunk the fill listed can stand."""
+    s = load_state(stub, id)
+    if s is None:
+        drop(stub, id)
+        return False
+    try:
+        back = _first_wins(s.get("jobs") or [])
+    except (KeyError, TypeError, ValueError):  # an unreadable record: the ends check repairs the ends
+        back = []
+    if back:
+        sx.write_patches(stub, back)
+        _fsync_path(stub)
+    drop(stub, id)
+    return True
 
 
 def drop(stub, id) -> None:
@@ -183,10 +218,22 @@ class _Serve:
         self.srv.server_close()
 
 
+class _Stopped(Exception):
+    """close() came: the rebuild writes nothing more"""
+
+
 class Rescue:
     """See the module text. `pick()` -> (reader, remote path) of the release to rebuild from
     (it runs in the rescue's thread and may take minutes: search, import, probe). `want()` is the
-    promote's player offset, for the build order."""
+    promote's player offset, for the build order.
+
+    A job is one stretch: dead (the chunks no copy gives), A and B (the video cues around them),
+    nb (what its plan reads around it), interior (the chunks it writes whole), need (the chunks
+    that must be local first), state (wait, planning, building, applied), undo (the bytes under
+    its patches before it patched, seq the order it patched in) and edges (blake3 of the original bytes beside the stretch in the
+    chunks it shares with them). take() makes and widens the stretches in the fill's thread; the
+    rescue's thread rebuilds one ready stretch at a time. Two stretches that wait on each other
+    are made one, so none waits for a chunk only a later one writes."""
 
     def __init__(self, row, stub, fpath, chunk_size, n_chunks, pick, want=None, encoder=None,
                  plan=None, build=None):
@@ -200,46 +247,80 @@ class Rescue:
         self._plan, self._build = plan or sx.plan, build or sx.build_chunk
         self.work = work_dir(stub, self.id)
         self._cv = threading.Condition()
+        self._wlock = threading.Lock()  # held for every write to the stub, the fill file, the record
         self._local: frozenset = frozenset()
         self._fin: set = set()
-        self._jobs: list = []  # dicts: dead (chunk indexes), A, B, nb, interior, state
+        self._jobs: list = []
         self._err = None
         self._stop = threading.Event()
         self._thread = None
         self._serve = None
         self._src = None  # (reader, remote)
+        self._src_remote = None
         self._cues = None
+        self._scale = 1e9
         self.report: list = []
         old = load_state(stub, self.id)
-        if old and any(j.get("state") != "applied" for j in old.get("jobs") or []):
-            # a promote that stopped mid-rebuild: the same stretches, from the same release
+        if old is None:
+            return
+        # an earlier run of this promote: its stretches stand (applied) or are finished from the
+        # same release (building)
+        try:
             self._src_remote = old.get("remote")
-            for j in old["jobs"]:
-                self._jobs.append(self._job_at(j["A"], j["B"], j.get("state") == "applied"))
-                self._jobs[-1]["undo"] = j.get("undo") or []
+            self.report = list(old.get("report") or [])
+            self._jobs = [_job_from(j) for j in old.get("jobs") or []]
+        except (KeyError, TypeError, ValueError) as e:
+            self._jobs = []
+            self._err = RescueError(f"the rebuild record is unreadable: {e}")
+            return
+        for j in self._jobs:
+            if j["state"] == "applied":
+                self._fin |= j["interior"]
+            elif j["undo"]:
+                # it stopped while patching: the bytes outside its stretch go back to what they were
+                # before its patches, so its plan reads the cues and the picture at B as they were
+                sx.write_patches(self.stub, [(p, b) for p, b in j["undo"]])
+                _fsync_path(self.stub)
+                j["undo"], j["seq"] = [], 0
+        if any(j["state"] != "applied" for j in self._jobs):
             self._start()
-        else:
-            self._src_remote = None
 
     # ---- what the fill asks
     def take(self, idx) -> bool:
+        try:
+            self._vcues()  # read once, outside the lock
+        except Exception as e:  # noqa: BLE001  # no cues to cut at: the file fails as before
+            log.warning("live stitch of %s: no layout to cut at (%s)", self.id[:8], type(e).__name__)
+            return False
         with self._cv:
-            if self._err is not None:
+            if self._err is not None or self._stop.is_set():
                 return False
-            off = self.start + idx * self.cs
+            lo, hi = self._remote_part(idx)
+            if hi <= lo:
+                return False
             for j in self._jobs:
-                if j["A"] is not None and j["A"] <= off < j["B"]:
+                if j["A"] <= lo and hi <= j["B"]:  # inside a stretch: its rebuild writes this chunk
                     j["dead"].add(idx)
                     return True
-                if j["state"] == "wait" and j["nb"] and j["nb"][0] <= off < j["nb"][1]:
-                    j["dead"].add(idx)  # inside a stretch's surroundings before it is planned: widen it
-                    j["redo"] = True
-                    self._cv.notify_all()
-                    return True
-            if len(self._jobs) >= MAX_JOBS:
+            group, dead = [], {idx}
+            try:
+                while True:
+                    new = self._range(dead)
+                    more = [j for j in self._jobs if not _among(j, group) and self._tied(new, j)]
+                    if not more:
+                        break
+                    if any(j["state"] != "wait" for j in more):
+                        raise RescueError("it lies beside a stretch whose rebuild has begun")
+                    group += more
+                    for j in more:
+                        dead |= j["dead"]
+            except RescueError as e:
+                log.warning("live stitch of %s: chunk %d not taken: %s", self.id[:8], idx, e)
                 return False
-            self._jobs.append({"dead": {idx}, "A": None, "B": None, "nb": None, "interior": set(),
-                               "need": set(), "state": "wait", "redo": True})
+            if not group and len(self._jobs) >= MAX_JOBS:
+                return False
+            new["dead"] = dead
+            self._jobs = [j for j in self._jobs if not _among(j, group)] + [new]
             self._cv.notify_all()
         self._start()
         return True
@@ -292,40 +373,30 @@ class Rescue:
         self._stop.set()
         with self._cv:
             self._cv.notify_all()
+        with self._wlock:  # a write under way ends first; none starts after this
+            serve, self._serve = self._serve, None
+        if serve is not None:
+            serve.close()  # a plan or build reading the replacement fails at once
         if self._thread is not None:
             self._thread.join(timeout=5)
-        if self._serve is not None:
-            self._serve.close()
-            self._serve = None
 
-    # ---- the rebuild
-    def _start(self):
-        with self._cv:
-            if self._thread is not None:
-                return
-            self._thread = threading.Thread(target=self._main, name=f"stitch-{self.id[:8]}", daemon=True)
-        self._thread.start()
+    def abandon(self) -> bool:
+        """After error(): the original bytes go back under every patch and the record goes. True
+        when the stub may hold rebuilt bytes (the fill file's lines for them cannot stand)."""
+        self.close()
+        return revert(self.stub, self.id)
 
-    def _main(self):
-        try:
-            while not self._stop.is_set():
-                with self._cv:
-                    job = next((j for j in self._jobs if j["state"] != "applied"), None)
-                    if job is None:
-                        self._cv.wait(1.0)
-                        continue
-                self._one(job)
-        except Exception as e:  # noqa: BLE001  # any fault: the fill fails the file as before
-            log.warning("live stitch of %s gave up: %s: %s", self.id[:8], type(e).__name__, e)
-            with self._cv:
-                self._err = e
-                self._cv.notify_all()
+    # ---- the stretches
+    def _remote_part(self, k) -> tuple:
+        """the part of chunk k that is not a local seam"""
+        lo = self.start + k * self.cs
+        return max(lo, self.local_head), min(lo + self.cs, self.end, self.local_tail)
 
     def _vcues(self):
         if self._cues is None:
             m = sx.open_layout(self.stub)
-            self._cues = [(t, p) for t, p in m.vcues()]
             self._scale = m.scale
+            self._cues = [(t, p) for t, p in m.vcues()]
         return self._cues
 
     def _chunks(self, lo, hi) -> range:
@@ -339,58 +410,97 @@ class Rescue:
         """chunks in [lo, hi) that are not already local as seams"""
         return set(self._chunks(max(lo, self.local_head), min(hi, self.local_tail)))
 
-    def _job_at(self, A, B, done=False) -> dict:
-        cues = self._vcues()
-        s = self._scale / 1e9
-        ta = next(t for t, p in cues if p == A)
-        tb = next(t for t, p in cues if p == B)
-        before = [p for t, p in cues if t * s <= ta * s - LOOK_BACK_S]
-        nb_lo = before[-1] if before else cues[0][1]
-        after = [p for t, p in cues if t * s >= tb * s + LOOK_AHEAD_S]
-        nb_hi = after[0] if after else self.size
-        interior = {k for k in self._chunks(A, B)
-                    if self.start + k * self.cs >= A and min(self.start + (k + 1) * self.cs, self.end) <= B}
-        need = (self._middle_chunks(nb_lo, A) | self._middle_chunks(B, nb_hi)) - interior
-        return {"dead": set(), "A": A, "B": B, "nb": (nb_lo, nb_hi), "interior": interior, "need": need,
-                "state": "applied" if done else "wait", "redo": False, "t": (ta * s, tb * s)}
-
-    def _range(self, job):
-        """A and B around the job's dead chunks"""
-        cues = self._vcues()
-        lo = self.start + min(job["dead"]) * self.cs
-        hi = min(self.start + (max(job["dead"]) + 1) * self.cs, self.end)
-        a = [p for _t, p in cues if p <= lo]
-        b = [p for _t, p in cues if p >= hi]
+    def _range(self, dead) -> dict:
+        """the job for these dead chunks: from the last video cue at or before the first to the
+        first at or after the last"""
+        parts = [self._remote_part(k) for k in dead]
+        lo, hi = min(p[0] for p in parts), max(p[1] for p in parts)
+        a = [p for _t, p in self._cues if p <= lo]
+        b = [p for _t, p in self._cues if p >= hi]
         if not a or not b:
             raise RescueError("the lost stretch has no video cue on both sides")
+        if a[-1] < self.start or b[0] > self.end:
+            raise RescueError("the lost stretch reaches into the local head or tail")
         j = self._job_at(a[-1], b[0])
         if j["t"][1] - j["t"][0] > MAX_GAP_S:
             raise RescueError("the lost stretch is %.0f s long; switching the whole file instead" % (
                 j["t"][1] - j["t"][0]))
         return j
 
+    def _job_at(self, A, B) -> dict:
+        cues, s = self._cues, self._scale / 1e9
+        ta = next(t for t, p in cues if p == A) * s
+        tb = next(t for t, p in cues if p == B) * s
+        before = [p for t, p in cues if t * s <= ta - LOOK_BACK_S]
+        after = [p for t, p in cues if t * s >= tb + LOOK_AHEAD_S]
+        nb = (before[-1] if before else cues[0][1], after[0] if after else self.size)
+        interior = set()
+        for k in self._chunks(A, B):
+            lo, hi = self._remote_part(k)
+            if lo < hi and A <= lo and hi <= B:
+                interior.add(k)
+        need = (self._middle_chunks(nb[0], A) | self._middle_chunks(B, nb[1])) - interior
+        return {"dead": set(), "A": A, "B": B, "nb": nb, "interior": interior, "need": need,
+                "chunks": set(self._chunks(A, B)), "state": "wait", "t": (ta, tb), "undo": [], "seq": 0,
+                "edges": []}
+
+    @staticmethod
+    def _tied(new, x) -> bool:
+        """the stretch `new` cannot be rebuilt on its own beside job x"""
+        if new["A"] < x["B"] and x["A"] < new["B"]:
+            return True  # they overlap
+        if new["chunks"] & x["chunks"]:
+            return True  # one chunk holds bytes of both: neither could check it
+        if x["state"] == "applied":
+            return any(new["A"] <= p < new["B"] for p, _b in x["undo"])  # it would rebuild over x's patches
+        if new["interior"] & x["need"]:
+            return True  # x waits for a chunk only `new` writes
+        return x["state"] == "wait" and bool(x["interior"] & new["need"])  # waiting stretches never wait on each other
+
+    def _undo_all(self) -> list:
+        """[(position, original byte)] of every patch, the first stretch's where two patched one byte"""
+        return _first_wins(self._jobs)
+
+    # ---- the rebuild
+    def _start(self):
+        with self._cv:
+            if self._thread is not None:
+                return
+            self._thread = threading.Thread(target=self._main, name=f"stitch-{self.id[:8]}", daemon=True)
+        self._thread.start()
+
+    @contextlib.contextmanager
+    def _writing(self):
+        with self._wlock:
+            if self._stop.is_set():
+                raise _Stopped()
+            yield
+
+    def _main(self):
+        try:
+            while not self._stop.is_set():
+                with self._cv:
+                    job = next((j for j in self._jobs if j["state"] in ("wait", "building")
+                                and not j["need"] - self._local), None)
+                    if job is None:
+                        self._cv.wait(1.0)
+                        continue
+                    if job["state"] == "wait":
+                        job["state"] = "planning"  # take() widens it no more
+                self._one(job)
+        except _Stopped:
+            pass
+        except Exception as e:  # noqa: BLE001  # any fault: the fill fails the file as before
+            if self._stop.is_set():
+                return  # closed under a step (its server went, ffmpeg failed): not a failure
+            log.warning("live stitch of %s gave up: %s: %s", self.id[:8], type(e).__name__, e)
+            with self._cv:
+                self._err = e
+                self._cv.notify_all()
+
     def _one(self, job):
-        # 1. the stretch, widened while dead chunks turn up in its surroundings
-        while True:
-            with self._cv:
-                if job["redo"] and job["dead"]:
-                    job.update({k: v for k, v in self._range(job).items() if k != "dead"})
-                    job["redo"] = False
-                missing = job["need"] - self._local
-                if not missing and not job["redo"]:
-                    break
-                if self._stop.is_set():
-                    return
-                self._cv.wait(1.0)
-        # 2. the release to rebuild from (one for every stretch of this file), and the plan
-        reader, remote = self._source()
-        if job.get("undo"):
-            # a rebuild that stopped while patching: the bytes outside the stretch go back to the
-            # original's first, so the plan reads the cues and the picture at B as they were
-            sx.write_patches(self.stub, [(p, b) for p, b in job["undo"]])
-            _fsync_path(self.stub)
-            with self._cv:
-                job["undo"] = []
+        # 1. the release to rebuild from (one for every stretch of this file)
+        _reader, remote = self._source()
         if self._enc:
             enc, preset = self._enc
         else:
@@ -404,11 +514,18 @@ class Rescue:
         t0 = time.monotonic()
         S = self._plan(a, rep, os.path.join(self.work, "work"))  # may refuse: nothing written yet
         S.placed_v = []
-        # 3. the record first: from here on the stub holds rebuilt bytes
         with self._cv:
-            job["state"] = "building"
-        self._save(remote)
-        # 4. the chunks, from the player's place on
+            for x in self._jobs:
+                if x is not job and x["state"] == "applied" and any(job["A"] <= p < job["B"] for p, _b in x["undo"]):
+                    raise RescueError("the stretch covers bytes another stretch patched")
+            undo_all = self._undo_all()
+        edges = job["edges"] if job["state"] == "building" else self._edges(job, undo_all)
+        # 2. the record first: from here on the stub holds rebuilt bytes
+        with self._writing():
+            with self._cv:
+                job["edges"], job["state"] = edges, "building"
+            self._save(remote)
+        # 3. the chunks, from the player's place on
         w = self._want() if self._want else None
         order = list(range(len(S.chunks)))
         if w is not None and job["A"] <= w < job["B"]:
@@ -419,68 +536,97 @@ class Rescue:
         ffd = os.open(self.fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
             for c in order:
-                if self._stop.is_set():
-                    return
                 pos, blob, _per = self._build(S, c)
-                _pwrite_all(fd, blob, pos)
-                os.fdatasync(fd)
+                if pos < job["A"] or pos + len(blob) > job["B"]:
+                    raise RescueError("a rebuilt piece falls outside its stretch")
+                with self._writing():
+                    _pwrite_all(fd, blob, pos)
+                    os.fdatasync(fd)
+                    written.append((pos, pos + len(blob)))
+                    self._list(ffd, job, written)
                 index += sx.block_index(blob, pos)
-                written.append((pos, pos + len(blob)))
-                self._list(ffd, job, written)
-            # 5. what changes outside the stretch: the picture at B, the cues
+            # 4. what changes outside the stretch: the picture at B, the cues
             index.sort()
             patches, cpatch, cue_rep = sx.end_patches(S, index)
         finally:
             os.close(fd)
             os.close(ffd)
-        # the patched bytes (the picture at B, the cues) must be the original's before they change, or a
-        # later fill of their chunk would undo the patch
-        spots = {p for p, _ in patches + cpatch}
-        if cpatch and S.orig.cues_crc:
-            spots |= {S.orig.cues_crc[1], S.orig.cues_crc[2] - 1}
-        self._wait_local(job, {k for p in spots for k in self._middle_chunks(p, p + 1)})
-        # the original bytes under every patch, kept before the patch: the checks of the file
-        # (its ends, its chunks outside the stretches) read the stub with these put back
-        at = sorted({p for p, _ in patches + cpatch} | (set(range(S.orig.cues_crc[0], S.orig.cues_crc[1]))
-                                                         if cpatch and S.orig.cues_crc else set()))
+        crc = S.orig.cues_crc if cpatch else None
+        with self._cv:
+            for p, _b in patches + cpatch:
+                if any(x is not job and x["A"] <= p < x["B"] for x in self._jobs):
+                    raise RescueError("a byte to patch lies in another rebuilt stretch")
+        # every patched byte, and the whole cues body the new CRC covers, must be the original's
+        # (local) first, or a later fill of its chunk would undo the patch
+        spots = {k for p, _ in patches + cpatch for k in self._middle_chunks(p, p + 1)}
+        if crc:
+            spots |= self._middle_chunks(crc[0], crc[2])
+        self._wait_local(job, spots)
+        # the bytes under every patch, kept before the patch: the checks of the file read the stub
+        # with these put back (the earliest stretch's where two patched one byte: the original)
+        at = sorted({p for p, _ in patches + cpatch} | (set(range(crc[0], crc[1])) if crc else set()))
+        undo = []
         with open(self.stub, "rb") as f:
-            undo = []
             for p in at:
                 f.seek(p)
                 undo.append([p, f.read(1)[0]])
-        with self._cv:
-            job["undo"] = undo
-        self._save(remote)
-        sx.write_patches(self.stub, patches + cpatch)
-        if cpatch and S.orig.cues_crc:
-            sx.write_patches(self.stub, sx.crc_patch(self.stub, S.orig.cues_crc))
-        _fsync_path(self.stub)
+        with self._writing():
+            with self._cv:
+                job["undo"], job["seq"] = undo, 1 + max(x["seq"] for x in self._jobs)
+            self._save(remote)
+            sx.write_patches(self.stub, patches + cpatch)
+            if crc:
+                sx.write_patches(self.stub, sx.crc_patch(self.stub, crc))
+            _fsync_path(self.stub)
         wall = time.monotonic() - t0
-        with self._cv:
-            job["state"] = "applied"
-            self.report.append({"A": job["A"], "B": job["B"], "seconds": round(S.gap_s, 1),
-                                "wall_s": round(wall, 1), "encoder": enc,
-                                "x_realtime": round(S.gap_s / wall, 2) if wall else None,
-                                "cues": cue_rep, "loses": sorted({x for t in S.strat.values()
-                                                                  for x in t.get("loses", [])})})
-            self._cv.notify_all()
-        self._save(remote)
+        with self._writing():
+            with self._cv:
+                job["state"] = "applied"
+                self.report.append({"A": job["A"], "B": job["B"], "seconds": round(S.gap_s, 1),
+                                    "wall_s": round(wall, 1), "encoder": enc,
+                                    "x_realtime": round(S.gap_s / wall, 2) if wall else None,
+                                    "cues": cue_rep, "loses": sorted({x for t in S.strat.values()
+                                                                      for x in t.get("loses", [])})})
+                self._cv.notify_all()
+            self._save(remote)
         shutil.rmtree(os.path.join(self.work, "work"), ignore_errors=True)
 
+    def _edges(self, job, undo) -> list:
+        """[lo, hi, blake3] of the original bytes beside the stretch in the chunks it shares with
+        them (local now: seams, or chunks the fill checked), for the promote's check of the file"""
+        out = []
+        A, B = job["A"], job["B"]
+        with open(self.stub, "rb") as f:
+            for k in self._chunks(A, B):
+                lo = self.start + k * self.cs
+                hi = min(lo + self.cs, self.end)
+                for p, q in ((lo, min(hi, A)), (max(lo, B), hi)):
+                    if p < q:
+                        f.seek(p)
+                        data = f.read(q - p)
+                        if len(data) != q - p:
+                            raise RescueError("short read beside the stretch")
+                        out.append([p, q, blake3.blake3(put_back(data, p, undo)).hexdigest()])
+        return out
+
     def _wait_local(self, job, chunks):
-        """wait until these chunks (outside every stretch) are local"""
+        """wait until these chunks (outside the stretch) are local"""
         with self._cv:
-            chunks = set(chunks) - set().union(*(j["interior"] for j in self._jobs))
-            if any(k in j["dead"] for j in self._jobs for k in chunks):
-                raise RescueError("a byte to patch lies in a lost chunk")
+            chunks = set(chunks) - job["interior"]
             job["need"] |= chunks
-            while chunks - self._local:
+            while True:
+                if any(k in x["interior"] for x in self._jobs if x is not job and x["state"] != "applied"
+                       for k in chunks):
+                    raise RescueError("a byte to patch lies in a stretch still to rebuild")
+                if not chunks - self._local:
+                    return
                 if self._stop.is_set():
-                    raise RescueError("stopped")
+                    raise _Stopped()
                 self._cv.wait(1.0)
 
     def _list(self, ffd, job, written):
-        """list the interior chunks whose bytes are all written"""
+        """list the interior chunks whose bytes in the stretch are all written (the rest of an
+        interior chunk is a local seam)"""
         spans = sorted(written)
         new = []
         with self._cv:
@@ -505,15 +651,15 @@ class Rescue:
             else:
                 reader, remote = self._pick()
             size = int(reader.size(remote))
-            self._serve = _Serve(reader, remote, size)
-            self._src = (reader, remote)
+            with self._writing():
+                self._serve = _Serve(reader, remote, size)
+                self._src = (reader, remote)
         return self._src
 
     def _save(self, remote):
         with self._cv:
             body = {"id": self.id, "remote": remote,
-                    "jobs": [{"A": j["A"], "B": j["B"], "state": j["state"], "undo": j.get("undo", [])}
-                             for j in self._jobs if j["A"] is not None and j["state"] != "wait"],
+                    "jobs": [_job_record(j) for j in self._jobs if j["state"] in ("building", "applied")],
                     "report": list(self.report)}
         os.makedirs(self.work, exist_ok=True)
         tmp = os.path.join(self.work, STATE + ".tmp")
@@ -527,6 +673,49 @@ class Rescue:
             os.fsync(dfd)
         finally:
             os.close(dfd)
+
+
+def _among(j, group) -> bool:
+    return any(j is g for g in group)
+
+
+def _job_record(j) -> dict:
+    return {"A": j["A"], "B": j["B"], "nb": list(j["nb"]), "t": list(j["t"]), "state": j["state"],
+            "interior": sorted(j["interior"]), "need": sorted(j["need"]), "dead": sorted(j["dead"]),
+            "chunks": sorted(j["chunks"]), "undo": j["undo"], "seq": j["seq"], "edges": j["edges"]}
+
+
+def _job_from(r) -> dict:
+    if r["state"] not in ("building", "applied"):
+        raise ValueError(f"state {r['state']!r}")
+    return {"A": int(r["A"]), "B": int(r["B"]), "nb": tuple(int(x) for x in r["nb"]),
+            "t": tuple(float(x) for x in r["t"]), "state": r["state"],
+            "interior": {int(k) for k in r["interior"]}, "need": {int(k) for k in r["need"]},
+            "dead": {int(k) for k in r.get("dead") or []}, "chunks": {int(k) for k in r["chunks"]},
+            "undo": [[int(p), int(b)] for p, b in r.get("undo") or []], "seq": int(r.get("seq") or 0),
+            "edges": [[int(p), int(q), str(h)] for p, q, h in r.get("edges") or []]}
+
+
+def _first_wins(jobs) -> list:
+    """[(position, original byte)]: where two stretches patched one byte, the earlier one's undo
+    holds the original"""
+    seen: dict = {}
+    for j in sorted((j for j in jobs if j.get("undo")), key=lambda j: int(j.get("seq") or 0)):
+        for p, b in j["undo"]:
+            seen.setdefault(int(p), int(b))
+    return sorted(seen.items())
+
+
+def put_back(b: bytes, pos: int, undo) -> bytes:
+    """b (read at pos) with the undo bytes that fall in it put back. undo: sorted, one per position"""
+    i = bisect.bisect_left(undo, (pos, -1))
+    if i >= len(undo) or undo[i][0] >= pos + len(b):
+        return b
+    out = bytearray(b)
+    while i < len(undo) and undo[i][0] < pos + len(b):
+        out[undo[i][0] - pos] = undo[i][1]
+        i += 1
+    return bytes(out)
 
 
 def _pwrite_all(fd, data, pos):
