@@ -1,0 +1,166 @@
+"""The live stitch's release pick is fast enough for a viewer who waits: a sampled article check,
+more tries, and logs that say why it gave up."""
+from __future__ import annotations
+
+from fakes_intake import FakeNewznab, make_nzb
+
+from tiering.offload import newznab as nz
+from tiering.offload import nntp_stat as ns
+from tiering.offload import qualify as q
+
+
+class Chk:
+    def __init__(self, lack=(), exc=None):
+        self.lack, self.exc, self.asked = set(lack), exc, []
+
+    def check_ids(self, ids):
+        if self.exc:
+            raise self.exc
+        ids = list(ids)
+        self.asked.append(ids)
+        miss = [i for i in ids if i in self.lack]
+        return {"total": len(ids), "missing": len(miss), "missing_ids": miss}
+
+    def __call__(self, path):  # the full check: a live pick must never use it
+        raise AssertionError("full STAT on a live pick")
+
+
+IDS = [f"a{i}@x" for i in range(500)]
+
+
+def test_a_sample_is_checked_not_every_article(tmp_path):
+    c = Chk()
+    assert q.stat_sample(make_nzb(IDS), [("p", c)], str(tmp_path), n=50) == "ok"
+    assert len(c.asked) == 1 and len(c.asked[0]) == 50 and set(c.asked[0]) <= set(IDS)
+    assert len(set(c.asked[0])) == 50
+
+
+def test_a_short_run_of_lost_articles_is_always_in_the_sample(tmp_path):
+    # 500 articles, 50 asked: every 10th from a random start, so any 10 lost in a row are hit
+    for _ in range(40):
+        assert q.stat_sample(make_nzb(IDS), [("p", Chk(lack=IDS[237:247]))], str(tmp_path), n=50) == "missing"
+
+
+def test_a_small_nzb_is_checked_whole(tmp_path):
+    c = Chk()
+    assert q.stat_sample(make_nzb(IDS[:10]), [("p", c)], str(tmp_path), n=50) == "ok"
+    assert sorted(c.asked[0]) == sorted(IDS[:10])
+
+
+def test_a_missing_article_in_the_sample_is_missing(tmp_path):
+    assert q.stat_sample(make_nzb(IDS), [("p", Chk(lack=IDS))], str(tmp_path), n=50) == "missing"
+
+
+def test_each_provider_is_asked_and_the_first_lacking_one_decides(tmp_path):
+    a, b = Chk(), Chk(lack=IDS)
+    assert q.stat_sample(make_nzb(IDS), [("a", a), ("b", b)], str(tmp_path), n=20) == "missing"
+    assert a.asked and b.asked
+
+
+def test_a_provider_that_refuses_the_login_is_unchecked_and_remembered(tmp_path):
+    dead = {}
+    c = Chk(exc=ns.NntpUnavailable("auth"))
+    assert q.stat_sample(make_nzb(IDS), [("p", c)], str(tmp_path), dead, n=20) == "unchecked"
+    assert dead == {"p": "auth"}
+    assert q.stat_sample(make_nzb(IDS), [("p", Chk())], str(tmp_path), dead, n=20) == "unchecked"
+
+
+def test_a_network_fault_is_unchecked_and_not_remembered(tmp_path):
+    dead = {}
+    c = Chk(exc=ns.NntpUnavailable("network"))
+    assert q.stat_sample(make_nzb(IDS), [("p", c)], str(tmp_path), dead, n=20) == "unchecked"
+    assert dead == {}
+
+
+def test_not_an_nzb_or_an_empty_one_is_missing_and_leaves_no_temp_file(tmp_path):
+    assert q.stat_sample(b"not xml <", [("p", Chk())], str(tmp_path)) == "missing"
+    assert q.stat_sample(make_nzb([]), [("p", Chk())], str(tmp_path)) == "missing"
+    assert list(tmp_path.iterdir()) == []
+
+
+GB = 1_000_000_000
+ROW = {"release_name": "Movie.2020.1080p.WEB-DL.H264-GRP", "title": "Movie", "year": 2020, "size": 4 * GB}
+
+
+def test_the_note_names_both_dead_and_refused_alternatives():
+    """The live pick of 12-12 said only "articles gone (1)": three refused imports were hidden."""
+    s = FakeNewznab({"g0": {"title": "Movie.2020.1080p.WEB-DL.H264-AAA", "nzb": make_nzb(["m0@t"]), "size": 4 * GB},
+                     "g1": {"title": "Movie.2020.1080p.WEB-DL.H264-BBB", "nzb": make_nzb(["m1@t"]), "size": 4 * GB}})
+    ix = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")])
+    try:
+        sc = q.score_restore(ROW, ix, frozenset({"own@t"}), stop_at=1,
+                             verify=lambda raw: b"m0@t" not in raw,
+                             fit=q.Fit(accept=lambda rel, raw: "it cannot be imported or read (ImportFailed)"))
+    finally:
+        s.close()
+    assert sc["count"] == 0
+    assert "articles gone (1)" in sc["note"] and "same sound (1)" in sc["note"]
+
+
+def test_a_live_pick_that_finds_nothing_says_why(monkeypatch, caplog, tmp_path):
+    """12-12: the stitch gave up with "articles gone (1)" and nothing else; the refusals are now
+    in its message and each release turned down is logged."""
+    import logging
+    from types import SimpleNamespace
+
+    import pytest
+
+    from tiering.offload import livestitch as ls
+    from tiering.offload import runner as R
+    from tiering.offload import state as st
+    from tiering.offload import substitute as sub
+
+    class DB:
+        def close(self):
+            pass
+
+    rid = "abcdef0123456789"
+    monkeypatch.setattr(st, "open_existing_db", lambda p: DB())
+    monkeypatch.setattr(st, "get", lambda db, i: {"id": i})
+    monkeypatch.setattr(sub, "choose", lambda db, row, d, apply: {
+        "ok": False, "reason": "no usable release found: x",
+        "why": {"articles gone": 1, "it cannot be imported or read (ImportFailed)": 3},
+        "rejected": [{"title": "Rel-A", "why": "articles gone"}]})
+    alerts = tmp_path / "alerts.jsonl"
+    live = R.LiveStitch(SimpleNamespace(db="unused", alerts=str(alerts), alert_channel=None))
+    live.d = SimpleNamespace()  # no clients built
+    live.id, live.row = rid, {"id": rid}
+    caplog.set_level(logging.INFO, logger="tiering.runner")
+    with pytest.raises(ls.RescueError) as e:
+        live.pick()
+    assert "articles gone (1)" in str(e.value)
+    assert "it cannot be imported or read (ImportFailed) (3)" in str(e.value)
+    assert "not taken: Rel-A: articles gone" in caplog.text
+    # 12-12 (Penn: be told sooner): the first pick alerts at once, minutes before the viewer gets
+    # there; a second pick of the same promote does not alert again
+    with pytest.raises(ls.RescueError):
+        live.pick()
+    import json
+    recs = [json.loads(x) for x in alerts.read_text().splitlines()]
+    assert [(r["kind"], r["id"]) for r in recs] == [("live_rebuild_started", rid)]
+    # the rebuild giving up is the second alert, with why
+    resc = live.make({"id": rid, "head_len": 0, "size": 10, "tail_len": 0}, str(tmp_path / "s.mkv"),
+                     str(tmp_path / "s.fill"), 4, 1, None)
+    resc._on_error(ls.RescueError("no release to rebuild from"))
+    recs = [json.loads(x) for x in alerts.read_text().splitlines()]
+    assert recs[-1]["kind"] == "live_rebuild_failed" and "no release" in recs[-1]["reason"]
+
+
+def test_the_live_deps_sample_the_articles_and_try_more_releases(monkeypatch):
+    from types import SimpleNamespace
+
+    from tiering.offload import wiring
+
+    seen = {}
+    monkeypatch.setattr(q, "stat_sample", lambda raw, p, t, dead: seen.setdefault("sample", raw) and "ok")
+    monkeypatch.setattr(q, "stat_nzb_bytes", lambda raw, p, t, dead: seen.setdefault("full", raw) and "ok")
+    c = SimpleNamespace(stat_secondary=None, stat_primary=object(), archive="/a", indexers=None,
+                        importer=None, reader=None)
+    monkeypatch.setattr(wiring, "clients", lambda e: c)
+    cfg = SimpleNamespace(manifests="/m", tierfs_mount="/t", path_map=None)
+    live = wiring.substitute_deps(cfg, env={}, live=True)
+    assert live.stat_raw(b"x") == "ok" and "sample" in seen and "full" not in seen
+    assert live.fit().max_refused == wiring.LIVE_MAX_REFUSED > q.Fit().max_refused
+    bg = wiring.substitute_deps(cfg, env={})
+    assert bg.stat_raw(b"y") == "ok" and "full" in seen
+    assert bg.fit().max_refused == q.Fit().max_refused

@@ -572,6 +572,21 @@ class _ZeroRanges:
         return getattr(self.inner, k)
 
 
+def raise_alert(cfg, now, kind, id, **detail):
+    """One alert: the log, the alerts file, the channel (the digest and a push) and escalation."""
+    rec = {"ts": now, "kind": kind, "id": id, **detail}
+    log.error("ALERT %s id=%s %s", kind, id, json.dumps(detail, sort_keys=True, default=str))
+    try:
+        with open(cfg.alerts, "a") as fh:
+            fh.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
+    except OSError as e:
+        log.error("cannot write alerts file: %s", type(e).__name__)
+    ch = cfg.alert_channel
+    if ch is not None:
+        ch.deliver(kind, id, detail)
+    escalate.note_alert(kind, detail)  # off unless ESCALATION_* is set; never raises
+
+
 def _live_stitch(cfg):
     """A LiveStitch for one promote, or None when it is off (TIERING_LIVE_STITCH=0, or a test
     qualify factory)."""
@@ -589,17 +604,29 @@ class LiveStitch:
 
     def __init__(self, cfg):
         self.cfg, self.used, self.d = cfg, [], None
+        self.told = False  # the "a stretch is lost while it plays" alert went out
+
+    def _alert(self, kind, **detail):
+        try:
+            raise_alert(self.cfg, time.time(), kind, self.id, **detail)
+        except Exception as e:  # noqa: BLE001  # a lost alert never stops the rebuild
+            log.warning("live stitch alert %s not sent: %s", kind, type(e).__name__)
 
     def _deps(self):
         if self.d is None:
             from . import wiring
-            self.d = wiring.substitute_deps(self.cfg)
+            self.d = wiring.substitute_deps(self.cfg, live=True)
         return self.d
 
     def pick(self, remote=None):
         from . import livestitch
         from . import state as st
         from . import substitute as sub
+        if not self.told:  # the first sign: minutes before the viewer reaches the stretch
+            self.told = True
+            self._alert("live_rebuild_started",
+                        why="a stretch of a file being watched is on no Usenet copy: rebuilding it "
+                            "from another release ahead of the viewer")
         d = self._deps()
         if remote:
             try:
@@ -610,21 +637,34 @@ class LiveStitch:
             except Exception as e:  # noqa: BLE001  # gone from AltMount: pick again
                 log.warning("live stitch: the stored release cannot be read (%s); picking again",
                             type(e).__name__)
+        t0 = time.monotonic()
         db = st.open_existing_db(self.cfg.db)
         try:
             row = st.get(db, self.id) or self.row
+            log.info("live stitch of %s: picking a release to rebuild from%s", self.id[:8],
+                     " (the planned alternative first)" if row.get("nzb_path2") else "")
             res = sub.choose(db, row, d, apply=True)
         finally:
             db.close()
+        took = time.monotonic() - t0
         if not res.get("ok") or not res.get("remote"):
-            raise livestitch.RescueError(f"no release to rebuild from: {res.get('reason')}")
+            why = "; ".join(f"{k} ({n})" for k, n in (res.get("why") or {}).items())
+            for r in res.get("rejected") or []:
+                log.info("live stitch of %s: not taken: %s: %s", self.id[:8], r.get("title") or "?", r.get("why"))
+            raise livestitch.RescueError(f"no release to rebuild from after {took:.0f} s: {res.get('reason')}"
+                                         + (f" (dropped: {why})" if why else ""))
+        log.info("live stitch of %s: picked %s (%s) in %.0f s", self.id[:8], res.get("title") or "?",
+                 res.get("source"), took)
         self.used.append(res["remote"])
         return d.reader, res["remote"]
 
     def make(self, row, stub, fpath, chunk_size, n_chunks, want):
         from . import livestitch
         self.id, self.row = row["id"], dict(row)
-        return livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want)
+        return livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want,
+                                 on_error=lambda e: self._alert(
+                                     "live_rebuild_failed",
+                                     reason=f"{type(e).__name__}: {e}"[:300]))
 
     def release(self, db):
         if not self.used:
@@ -1167,17 +1207,7 @@ class Runner:
                  len(keys), struck)
 
     def _alert(self, kind, id, **detail):
-        rec = {"ts": self.clock(), "kind": kind, "id": id, **detail}
-        log.error("ALERT %s id=%s %s", kind, id, json.dumps(detail, sort_keys=True, default=str))
-        try:
-            with open(self.cfg.alerts, "a") as fh:
-                fh.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
-        except OSError as e:
-            log.error("cannot write alerts file: %s", type(e).__name__)
-        ch = self.cfg.alert_channel
-        if ch is not None:
-            ch.deliver(kind, id, detail)
-        escalate.note_alert(kind, detail)  # off unless ESCALATION_* is set; never raises
+        raise_alert(self.cfg, self.clock(), kind, id, **detail)
 
     def _note_failure(self, now, why: str = ""):
         """Any demote or promote failure stops the night's demotes. why: what failed, kept

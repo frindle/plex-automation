@@ -8,7 +8,7 @@ its first megabytes. A container that keeps its index at the end (some MP4s) can
 way: the result then has no play time, and the caller treats that as "cannot be proved".
 
 `parse` is the text reader on its own: {"duration_s": float | None, "audio": [language, ...],
-"audio_tracks": [{"lang", "codec", "channels", "lossless"}, ...], "subs": [language, ...],
+"audio_tracks": [{"lang", "codec", "channels", "lossless", "commentary"}, ...], "subs": [language, ...],
 "subs_forced": [language, ...] (the subtitle tracks flagged forced: ffmpeg's "(forced)" flag or a title with
 "forced"; ours translate the foreign-language parts), "width": int | None, "height": int | None, "res": int | None}. `res` is the resolution class
 (2160, 1080, 720, 480, 360) from the width and the height together, so a cropped scope picture
@@ -79,11 +79,13 @@ def channel_count(layout) -> int | None:
 def _audio_track(lang, rest) -> dict:
     c = _CODEC.match(rest.strip())
     codec = (c.group(1) if c else "").lower()
-    prof = (c.group(2) or "") if c else ""
     lay = _LAYOUT.search(rest)
-    lossless = codec in _LOSSLESS or codec.startswith("pcm_") or "dts-hd ma" in prof.lower()
+    low = rest.lower()
+    # "dts (dca) (DTS-HD MA)": the profile is not always the first word in brackets
+    lossless = codec in _LOSSLESS or codec.startswith("pcm_") or "dts-hd ma" in low
     return {"lang": language(lang), "codec": codec or None,
-            "channels": channel_count(lay.group(1)) if lay else None, "lossless": lossless}
+            "channels": channel_count(lay.group(1)) if lay else None, "lossless": lossless,
+            "commentary": "(comment)" in low}
 
 
 def hdr_layers(video: str) -> list:
@@ -108,23 +110,30 @@ def parse(text: str) -> dict:
     m = _DUR.search(text)
     if m:
         out["duration_s"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-    cur = None  # the subtitle stream whose metadata lines (title) are being read
+    cur = aud = None  # the subtitle / sound stream whose metadata lines (title) are being read
     for line in text.splitlines():
         s = _STREAM.search(line)
         if not s:
+            if re.match(r"\s*(Stream|Chapter) #", line):  # another kind of stream, or the chapters
+                cur = aud = None
+                in_video = False
+                continue
             if in_video and "dovi configuration record" in line.lower() and "dv" not in out["hdr"]:
                 out["hdr"].append("dv")
             t = _TITLE.match(line)
+            if t and aud is not None and "comment" in t.group(1).lower():
+                aud["commentary"] = True  # a commentary named only by its title
             if t and cur is not None and "forced" in t.group(1).lower() and not cur["forced"]:
                 cur["forced"] = True
                 out["subs_forced"].append(cur["lang"])
             continue
         lang, kind, rest = s.groups()
-        cur = None
+        cur = aud = None
         in_video = False
         if kind == "Audio":
+            aud = _audio_track(lang, rest)
             out["audio"].append(language(lang))
-            out["audio_tracks"].append(_audio_track(lang, rest))
+            out["audio_tracks"].append(aud)
         elif kind == "Subtitle":
             cur = {"lang": language(lang), "forced": "(forced)" in rest.lower()}
             out["subs"].append(cur["lang"])

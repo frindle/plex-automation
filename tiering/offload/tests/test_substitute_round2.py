@@ -17,7 +17,8 @@ from test_substitute_swap import OLD, Crash, coherent, facts, keep_original, onc
 # ---- the sound and picture bar
 
 def tracks(*spec):
-    return [{"lang": lg, "codec": c, "channels": n, "lossless": ll} for lg, c, n, ll in spec]
+    return [{"lang": lg, "codec": c, "channels": n, "lossless": ll, "commentary": bool(cm[0]) if cm else False}
+            for lg, c, n, ll, *cm in spec]
 
 
 def test_an_unknown_resolution_is_refused(tmp_path, monkeypatch):
@@ -62,10 +63,44 @@ def test_channels_that_cannot_be_read_are_a_difference(tmp_path, monkeypatch):
 
 def test_each_language_needs_its_own_track(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch)
-    own = facts(audio=["eng", "eng"], audio_tracks=tracks(
-        ("eng", "ac3", 6, False), ("eng", "aac", 2, False)))
+    own = facts(audio=["eng", "fra"], audio_tracks=tracks(
+        ("eng", "ac3", 6, False), ("fra", "ac3", 6, False)))
     one = facts(audio=["eng"], audio_tracks=tracks(("eng", "ac3", 6, False)))
-    assert w.sub.same_cut(own, one, w.deps)
+    assert "no sound track in fra" in w.sub.same_cut(own, one, w.deps)
+
+
+def test_a_second_copy_of_the_same_mix_is_covered_by_one_track_as_good(tmp_path, monkeypatch):
+    # row 1e5babf2 (job 1144): ours is DTS-HD MA 5.1 plus an E-AC3 5.1 copy; the release has one
+    # DTS-HD MA 5.1, FLAC stereo and commentaries. Nothing a viewer hears is lost.
+    w = TS.world(tmp_path, monkeypatch)
+    own = facts(audio=["eng", "eng"], audio_tracks=tracks(
+        ("eng", "dts", 6, True), ("eng", "eac3", 6, False)))
+    new = facts(audio=["eng"] * 4, audio_tracks=tracks(
+        ("eng", "flac", 2, True), ("eng", "dts", 6, True), ("eng", "ac3", 2, False, True),
+        ("eng", "ac3", 2, False, True)))
+    assert w.sub.same_cut(own, new, w.deps) is None
+    # a stereo track of ours is covered by the 5.1 one as well
+    own2 = facts(audio=["eng", "eng"], audio_tracks=tracks(
+        ("eng", "ac3", 6, False), ("eng", "aac", 2, False)))
+    assert w.sub.same_cut(own2, facts(audio_tracks=tracks(("eng", "ac3", 6, False))), w.deps) is None
+
+
+def test_a_commentary_is_never_lost_and_never_counts_as_the_film_sound(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    own = facts(audio=["eng", "eng"], audio_tracks=tracks(
+        ("eng", "ac3", 6, False), ("eng", "ac3", 2, False, True)))
+    assert "no commentary track in eng" in w.sub.same_cut(
+        own, facts(audio=["eng", "eng"], audio_tracks=tracks(
+            ("eng", "ac3", 6, False), ("eng", "ac3", 6, False))), w.deps)
+    # two commentaries of ours need two in the release
+    own3 = facts(audio=["eng"] * 3, audio_tracks=tracks(
+        ("eng", "ac3", 6, False), ("eng", "ac3", 2, False, True), ("eng", "ac3", 2, False, True)))
+    assert "commentary" in w.sub.same_cut(own3, facts(audio=["eng"] * 2, audio_tracks=tracks(
+        ("eng", "ac3", 6, False), ("eng", "ac3", 2, False, True))), w.deps)
+    # a 5.1 commentary does not stand in for our 5.1 film sound
+    assert "no sound track in eng" in w.sub.same_cut(
+        facts(audio_tracks=tracks(("eng", "ac3", 6, False))),
+        facts(audio_tracks=tracks(("eng", "ac3", 6, False, True))), w.deps)
 
 
 # ---- C13: once L is the new entry nothing rolls the swap back

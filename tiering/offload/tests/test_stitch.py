@@ -301,6 +301,52 @@ def test_pick_stream_language_and_fallback():
     assert st.pick_stream(streams, "subtitle", "eng", set())[0] is None
 
 
+def test_pick_stream_takes_the_surround_main_track_not_an_unused_stereo_one():
+    # the release of row 1e5babf2 (job 1144): FLAC stereo, DTS-HD MA 5.1, two AC-3 commentaries.
+    # Ours: DTS-HD MA 5.1 then an E-AC3 5.1 copy of the same mix, then a commentary.
+    def a(codec, ch, comment=False):
+        return {"codec_type": "audio", "codec_name": codec, "channels": ch,
+                "tags": {"language": "eng"}, "disposition": {"comment": int(comment)}}
+    streams = [{"codec_type": "video"}, a("flac", 2), a("dts", 6), a("ac3", 2, True), a("ac3", 2, True)]
+    used = set()
+    i, _ = st.pick_stream(streams, "audio", "eng", used, "dts", och=6)
+    assert i == 1
+    used.add(i)
+    i, _ = st.pick_stream(streams, "audio", "eng", used, "eac3", och=6)
+    assert i == 1  # the same 5.1 source again, never the stereo FLAC
+    i, _ = st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)
+    assert i == 2
+    used.add(i)
+    assert st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)[0] == 3
+    # a stereo track of ours still takes the unused stereo main track
+    assert st.pick_stream(streams, "audio", "eng", used, "aac", och=2)[0] == 0
+
+
+def test_pick_stream_feeds_a_lossless_track_from_the_lossless_stream_and_reads_commentary_titles():
+    def a(codec, ch, profile=None, title=None):
+        s = {"codec_type": "audio", "codec_name": codec, "channels": ch, "tags": {"language": "eng"}}
+        if profile:
+            s["profile"] = profile
+        if title:
+            s["tags"]["title"] = title
+        return s
+    streams = [a("eac3", 6), a("dts", 6, "DTS-HD MA"), a("ac3", 2, title="Director's Commentary"), a("ac3", 2)]
+    ours_truehd = {"codec_name": "truehd", "channels": 6}
+    assert st._is_lossless(ours_truehd) and st._is_lossless(streams[1]) and not st._is_lossless(streams[0])
+    # our TrueHD 5.1 is made from the DTS-HD MA 5.1, not the lossy E-AC3 listed first
+    assert st.pick_stream(streams, "audio", "eng", set(), "truehd", och=6, olossless=True)[0] == 1
+    # a lossy 5.1 of ours keeps taking the first 5.1
+    assert st.pick_stream(streams, "audio", "eng", set(), "eac3", och=6)[0] == 0
+    # a commentary named only by its title is a commentary: our stereo downmix never gets it
+    assert st._is_comment(streams[2]) and not st._is_comment(streams[3])
+    assert st.pick_stream(streams, "audio", "eng", {0, 1}, "ac3", och=2)[0] == 3
+    assert st.pick_stream(streams, "audio", "eng", {0, 1}, "ac3", och=2, ocomment=True)[0] == 2
+    # subtitles: the commentary key does not apply
+    subs = [{"codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng", "title": "Commentary"}},
+            {"codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}}]
+    assert st.pick_stream(subs, "subtitle", "eng", set(), "subrip")[0] == 0
+
+
 def test_audio_stored_ahead_of_the_keyframe_stays_in_its_cluster():
     # Cues at 1000 and 2000, gap ends at 3000. Like mkvmerge, each cluster holds the audio frames
     # (32 ticks apart) from 32 ticks before its keyframe on.

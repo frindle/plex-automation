@@ -15,7 +15,7 @@ Scenarios: up, AB (A + B), I, stop, C, state; the live substitute (the release c
 next best copy takes its place and the viewer does not notice): D (the play waits), G (nothing
 qualifies), E (the planned alternative), F (a live search), H (a paused player), N (the new row is a
 normal row), fail and unfail (steps for a job); and the other ways Plex and the arrs use a
-file: T (server transcode), S (seek past the head and back), Z (long pause, resume), M (two streams at
+file: T (server transcode), L (a lost stretch rebuilt live while a transcode plays through it), S (seek past the head and back), Z (long pause, resume), M (two streams at
 once), P (Plex's own analysis and scan), R (arr refresh and rescan), K (audio and subtitle tracks),
 W (demotes hold while a watched file is fetched), audit (nothing left dangling).
 One run at a time (a lock beside the pending-undo file; a second run exits 4). Every run first replays the undos a
@@ -1464,6 +1464,198 @@ def sc_t():
     _end("T", id, t0, ev0)
 
 
+# ---- L: live rebuild of a lost stretch -------------------------------------------------------
+
+def _hls_segments(body):
+    """[(duration_s, uri)] of a media playlist."""
+    out, dur = [], None
+    for ln in body.decode("utf-8", "replace").splitlines():
+        ln = ln.strip()
+        if ln.startswith("#EXTINF:"):
+            try:
+                dur = float(ln[8:].split(",")[0])
+            except ValueError:
+                dur = None
+        elif ln and not ln.startswith("#"):
+            out.append((dur if dur and dur > 0 else 1.0, ln))
+            dur = None
+    return out
+
+
+class _Viewer:
+    """A player at 1x: it starts once `start_s` of media is in, plays while it has media, and
+    stalls when it runs out. `stalls` are (media second, seconds waited) after the start."""
+
+    def __init__(self, start_s=10.0):
+        self.start_s, self.played, self.buffered = start_s, 0.0, 0.0
+        self.last = self.stalled = None
+        self.stalls, self.first_frame = [], None
+
+    def tick(self, now):
+        if self.last is None:
+            return
+        dt, self.last = now - self.last, now
+        room = self.buffered - self.played
+        if dt <= room:
+            self.played += dt
+        else:
+            self.played = self.buffered
+            if self.stalled is None:
+                self.stalled = now - (dt - room)
+
+    def got(self, now, dur):
+        self.tick(now)
+        self.buffered += dur
+        if self.stalled is not None:
+            self.stalls.append((self.played, now - self.stalled))
+            self.stalled = None
+        if self.last is None and self.buffered >= self.start_s:
+            self.last = self.first_frame = now
+
+    def ahead(self, now):
+        self.tick(now)
+        return self.buffered - self.played
+
+
+def _decode_errors(path, start_s, length_s):
+    """Error lines of a full decode (every stream) of [start_s, start_s + length_s] of `path`."""
+    try:
+        r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-threads", "4",
+                            "-ss", f"{max(0.0, start_s):.3f}", "-t", f"{length_s:.3f}", "-i", path,
+                            "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, type(e).__name__
+    lines = [ln for ln in r.stderr.splitlines() if ln.strip()]
+    return len(lines), (mask_paths(lines[0])[:160] if lines else "")
+
+
+def sc_l():
+    """L: a stretch of a row is gone from Usenet (the runner's test-dead file lists it) and a server
+    transcode plays through it at 1x like a viewer, with no player: the live stitch must rebuild the
+    stretch from another release ahead of the reader. Env: E2E_L_ID (the row; default the try row),
+    E2E_L_FROM_S and E2E_L_TO_S (the stretch in play seconds; default from the test-dead bytes),
+    E2E_L_START_S (where the play starts; default 60 s before the end of the head), E2E_L_STALL_S
+    (longest wait a viewer may see after the start, default 5), E2E_L_DIRECT (1: stream copy, the
+    default; 0: a re-encode), E2E_L_WHOLE_S (how long to wait for the row to be whole after, default
+    2400). Then the alerts, the row's events and a full decode of the seam."""
+    scn = "L"
+    plex = Plex()
+    id = os.environ.get("E2E_L_ID") or try_id()
+    row = row_of(id) if id else None
+    if not check(scn, bool(row) and row["state"] in ("offloaded", "promoting"),
+                 f"the row is offloaded (state {row['state'] if row else 'not found'})"):
+        return
+    md = _meta(plex, row.get("rating_key"))
+    dur_s = _int(md.get("duration")) / 1000
+    if not check(scn, dur_s > 0, "Plex lists the row with a duration"):
+        return
+    try:
+        spans = json.load(open(os.environ.get("TIERING_TEST_DEAD_FILE") or "/state/test-dead.json")).get(id) or []
+    except (OSError, ValueError, AttributeError):
+        spans = []
+    if not check(scn, bool(spans), "the test-dead file lists a lost stretch for the row"):
+        return
+    lo, hi = min(int(s[0]) for s in spans), max(int(s[1]) for s in spans)
+    from_s = float(os.environ.get("E2E_L_FROM_S") or _ms_at(md, row, lo) / 1000)
+    to_s = float(os.environ.get("E2E_L_TO_S") or _ms_at(md, row, hi) / 1000)
+    head_s = _ms_at(md, row, _int(row.get("head_len"))) / 1000
+    start_s = float(os.environ.get("E2E_L_START_S") or max(0.0, head_s - 60))
+    end_s = min(dur_s - 30, to_s + 60)
+    max_stall = float(os.environ.get("E2E_L_STALL_S") or 5)
+    direct = _int(os.environ.get("E2E_L_DIRECT"), 1)
+    say("INFO", scn, f"play {start_s:.0f}s to {end_s:.0f}s; head ends near {head_s:.0f}s; lost stretch "
+        f"{from_s:.0f}s to {to_s:.0f}s ({(hi - lo) >> 20} MiB); {'stream copy' if direct else 're-encode'}")
+    t0, ev0 = time.time(), events_size()
+    sid = "e2e-l-" + uuid.uuid4().hex[:18]
+    hdr = {"X-Plex-Client-Identifier": "e2e-harness-live", "X-Plex-Session-Identifier": sid,
+           "X-Plex-Product": "Plex Web", "X-Plex-Platform": "Chrome", "X-Plex-Device": "Linux"}
+    base = "/video/:/transcode/universal/"
+    params = {"path": f"/library/metadata/{row['rating_key']}", "mediaIndex": 0, "partIndex": 0, "protocol": "hls",
+              "offset": int(start_s), "copyts": 1, "fastSeek": 1, "directPlay": 0, "directStream": direct,
+              "directStreamAudio": direct, "location": "lan", "hasMDE": 1, "session": sid, "X-Plex-Platform": "Chrome"}
+    if not direct:
+        params.update({"maxVideoBitrate": 8000, "videoResolution": "1920x1080", "videoQuality": 80})
+    v = _Viewer()
+    gone_at = None
+    try:
+        plex.raw(base + "decision", params, hdr, timeout=60)
+        st, body = plex.raw(base + "start.m3u8", params, hdr, timeout=120)
+        variants = _hls_lines(body)
+        if not check(scn, st == 200 and bool(variants), f"the server started a transcode session (HTTP {st})"):
+            return
+        vpath = variants[0] if variants[0].startswith("/") else base + variants[0]
+        vdir = vpath.split("?")[0].rsplit("/", 1)[0] + "/"
+        segs, wait_end = [], time.time() + _wait_s()
+        while time.time() < wait_end and not segs:
+            st, body = plex.raw(vpath, None, hdr, timeout=60)
+            segs = _hls_segments(body) if st == 200 else []
+            if not segs:
+                time.sleep(2)
+        if not check(scn, bool(segs), f"the media playlist lists segments ({len(segs)})"):
+            return
+        seg_budget = _int(os.environ.get("E2E_SWAP_BUDGET_S"), 900)
+        i, last_seen = 0, time.time()
+        while i < len(segs) and start_s + v.played < end_s:
+            room = v.ahead(time.time())
+            if room > 30:
+                time.sleep(min(room - 30, 10))
+                continue
+            dur, uri = segs[i]
+            got, give_up = 0, time.time() + seg_budget
+            while not got and time.time() < give_up:
+                st, data = plex.raw(uri if uri.startswith("/") else vdir + uri, None, hdr, timeout=120)
+                got = len(data) if st == 200 else 0
+                if got:
+                    break
+                time.sleep(2)
+                if time.time() - last_seen > 20:  # still a session?
+                    mine = [t for t in plex.mc("/transcode/sessions").get("TranscodeSession") or []
+                            if sid in str(t.get("key") or "")]
+                    if mine:
+                        last_seen = time.time()
+                    elif time.time() - last_seen > 60:
+                        gone_at = start_s + v.played
+                        break
+            if not got:
+                break
+            last_seen = time.time()  # a segment came: the session is alive
+            v.got(time.time(), dur)
+            i += 1
+            if i % 30 == 0:
+                say("INFO", scn, f"at {start_s + v.played:.0f}s, {v.buffered - v.played:.0f}s buffered, "
+                    f"{len(v.stalls)} stall(s) so far")
+        reached = start_s + v.played
+        check(scn, gone_at is None, "the transcoder kept running (a viewer would see a conversion error)"
+              + ("" if gone_at is None else f": it ended at {gone_at:.0f}s"))
+        check(scn, reached >= min(end_s, to_s + 30), f"playback passed the lost stretch (reached {reached:.0f}s, "
+              f"stretch ends {to_s:.0f}s)")
+        late = [(round(start_s + p), round(w, 1)) for p, w in v.stalls]
+        say("INFO", scn, f"first picture {v.first_frame - t0:.0f}s after the start; stalls (play second, seconds): "
+            f"{late or 'none'}" if v.first_frame else "no picture")
+        check(scn, all(w <= max_stall for _, w in v.stalls),
+              f"no wait longer than {max_stall:.0f}s after the start (longest {max([w for _, w in v.stalls] or [0]):.1f}s)")
+    finally:
+        st, _ = plex.raw(base + "stop", {"session": sid}, hdr, timeout=30)
+        say("INFO", scn, f"transcode session stopped (HTTP {st})")
+    al = alert_kinds_since(t0)
+    check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
+    check(scn, not al.get("live_rebuild_failed"), "no live_rebuild_failed alert")
+    whole_by = time.time() + _int(os.environ.get("E2E_L_WHOLE_S"), 2400)
+    r = row_of(id)
+    while r and r["state"] != "whole" and time.time() < whole_by:
+        time.sleep(15)
+        r = row_of(id)
+    if not check(scn, bool(r) and r["state"] == "whole", f"the row is whole again (state {r['state'] if r else '?'}, "
+                 f"{time.time() - t0:.0f}s after the start)"):
+        _end(scn, id, t0, ev0)
+        return
+    n, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40)
+    check(scn, n == 0, f"a full decode of the seam ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is clean "
+          f"({'not run: ' + first if n is None else str(n) + ' error line(s)'}{': ' + first if n else ''})")
+    _end(scn, id, t0, ev0)
+
+
 # ---- S: seek ----------------------------------------------------------------------------------
 
 def _seek(scn, plex, rk, ms, label, timeout):
@@ -2009,7 +2201,7 @@ def sc_audit():
 
 SCEN = {"diag": sc_diag, "up": sc_up, "state": sc_state, "AB": sc_ab, "I": sc_i, "stop": sc_stop, "C": sc_c,
         "D": sc_d, "E": sc_e, "F": sc_f, "G": sc_g, "H": sc_h, "N": sc_n, "fail": sc_fail, "unfail": sc_unfail,
-        "T": sc_t, "S": sc_s, "Z": sc_z, "M": sc_m, "K": sc_k, "W": sc_w, "P": sc_p, "R": sc_r, "audit": sc_audit}
+        "T": sc_t, "L": sc_l, "S": sc_s, "Z": sc_z, "M": sc_m, "K": sc_k, "W": sc_w, "P": sc_p, "R": sc_r, "audit": sc_audit}
 
 
 def _load_extras(quiet=False):
