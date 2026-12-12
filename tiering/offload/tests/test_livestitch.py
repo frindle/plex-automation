@@ -144,6 +144,8 @@ def test_a_watched_dead_chunk_is_rebuilt_and_the_stitched_file_kept(env):
     assert st.get(env.db, ID)["sha256"] == hashlib.sha256(want).hexdigest()
     ev = _events(env, "stitched")
     assert len(ev) == 1 and json.loads(ev[0][1])["ranges"] == [[lo, hi]]
+    # the follow-up is queued: the original's hash is kept for the background replace
+    assert st.kv_get(env.db, "stitched_pending", {})[ID]["was"] == json.loads(ev[0][1])["was"]
     assert fake.closed and not os.path.exists(ls.work_dir(env.stub, ID))
 
 
