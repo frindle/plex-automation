@@ -47,6 +47,8 @@ and works through that mount. So the mount comes up first and goes down last:
 `python -m offload.supervise --health` is the healthcheck: exit 0 when both /healthz endpoints answer 200, or
 tierfs's does and the runner is paused.
 
+Before either starts, gpu.prepare gives ffmpeg the host's NVIDIA GPU when docker-compose.tiering-gpu.yml is
+loaded (device nodes and driver library links; nothing in it can keep the container from starting).
 Both programs read their own settings from the environment. TIERFS_HTTP and TIERING_HTTP (defaults 127.0.0.1:9109
 and 127.0.0.1:8471) are read here too, so the checks reach the same ports.
 For tests: SUPERVISE_TIERFS and SUPERVISE_RUNNER replace the commands (JSON lists), and SUPERVISE_BACKOFF="min,max",
@@ -380,6 +382,11 @@ def main(argv=None) -> int:
     if argv:
         print("usage: python -m offload.supervise [--health]", file=sys.stderr)
         return 2
+    try:
+        from . import gpu
+        gpu.prepare(os.environ, log)  # before the children start, so their ffmpeg finds the device nodes and driver
+    except Exception as e:  # noqa: BLE001  # the GPU is optional: encodes run on the CPU without it
+        log(f"gpu: {type(e).__name__}: {e}")
     sup = Supervisor(s)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, sup.on_signal)
