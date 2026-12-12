@@ -339,6 +339,7 @@ class Stack:
             "TIERING_API": self.gate.url,
             "TIERING_PROC_CANARY": open("/proc/self/comm").read().strip(),
             "TIERING_PROMOTE_RETRY_S": "3",
+            "TIERING_REBUILD_GATE": "0",  # most of this stack's media is fake bytes, not Matroska
             "TIERING_NZB_DIR": self.nzb,
             "TIERFS_MOUNT": self.mount, "TIERFS_MANIFESTS": self.manifests,
             "TIERFS_STUB_ROOTS": ",".join(self.stub_roots), "TIERFS_EVENTS": self.events,

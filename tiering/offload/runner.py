@@ -258,6 +258,8 @@ class Config:
     orphan_grace_days: float = 7.0  # 0 turns the orphan stub cleanup off
     nzb_dir: str = ""  # TIERING_NZB_DIR: the NZB archive; "nzb" beside the database when empty
     auto_restore: bool = False  # TIERING_AUTO_RESTORE: restore from the restore path when the exact copy is bad
+    # TIERING_REBUILD_GATE=0: offload files a live rebuild could not fill too (the e2e stack's fake media)
+    rebuild_gate: bool = True
     check_every_h: float = CHECK_EVERY_H
     check_max_h: float = CHECK_MAX_H
     auto_redownload: bool = True  # TIERING_AUTO_REDOWNLOAD (only acts with apply)
@@ -341,6 +343,7 @@ class Config:
                 7.0 if e.get("TIERING_ORPHAN_GRACE_DAYS") in (None, "")
                 else e["TIERING_ORPHAN_GRACE_DAYS"])),
             auto_restore=_flag(e.get("TIERING_AUTO_RESTORE")),
+            rebuild_gate=e.get("TIERING_REBUILD_GATE", "1").strip() != "0",
             check_every_h=max(0.1, float(e.get("TIERING_CHECK_EVERY_H") or CHECK_EVERY_H)),
             check_max_h=max(0.01, float(e.get("TIERING_CHECK_MAX_H") or CHECK_MAX_H)),
             auto_redownload=e.get("TIERING_AUTO_REDOWNLOAD", "1").strip().lower()
@@ -796,7 +799,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
                 settle_arr=settle_arr, original_held=original_held, fill_marker=fill_marker, grab=grab,
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt,
-                rebuild_blockers=stitch.rebuild_blockers)
+                rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None)
 
 
 # --------------------------------------------------------------------------

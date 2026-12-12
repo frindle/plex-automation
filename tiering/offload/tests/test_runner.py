@@ -1472,3 +1472,8 @@ def test_the_demote_skip_reason_is_logged_when_it_changes_not_every_pass(tmp_pat
             w.run()
     assert caplog.text.count("demotes skipped: a demote or promote failed tonight (demote 0123abcd failed: refused)") == 1
     assert w.ops("demote") == []
+
+
+def test_the_rebuild_gate_is_on_unless_set_to_0():
+    assert runner.Config.from_env({"TIERING_DB": "/x.db"}).rebuild_gate is True
+    assert runner.Config.from_env({"TIERING_DB": "/x.db", "TIERING_REBUILD_GATE": "0"}).rebuild_gate is False
