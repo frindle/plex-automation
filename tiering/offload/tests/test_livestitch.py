@@ -257,12 +257,12 @@ def _build(S, c):
     return lo, b"\xaa" * (hi - lo), {}
 
 
-def _rescue(stub, picks):
+def _rescue(stub, picks, encoder=("libx264", "veryfast"), build=_build):
     def pick(remote=None):
         picks.append(remote)
         return BytesReader(os.urandom(SIZE)), remote or "/r/other.mkv"
-    return ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
-                     plan=_plan, build=_build)
+    return ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=encoder,
+                     plan=_plan, build=build)
 
 
 def _wait(r, s=10.0):
@@ -445,3 +445,46 @@ def test_abandon_puts_the_original_bytes_back_under_the_patches(stub):
     got = open(stub.path, "rb").read()
     assert got[PATCH_AT] == stub.data[PATCH_AT] and ls.load_state(stub.path, ID) is None
     assert not ls.revert(stub.path, ID)  # nothing left to put back
+
+
+def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
+    monkeypatch.setattr(ls, "_ENC_CACHE", {})
+    calls, t = [], [0.0]
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=1 if len(calls) == 1 else 0)  # busy at first, free later
+
+    def pick():
+        return ls.pick_encoder("V_MPEGH/ISO/HEVC", run=run, now=lambda: t[0])
+    assert pick() == ("libx265", "veryfast")
+    t[0] = 30.0
+    assert pick() == ("libx265", "veryfast") and len(calls) == 1
+    t[0] = 61.0
+    assert pick() == ("hevc_nvenc", None) and len(calls) == 2
+
+
+@pytest.mark.parametrize("enc,fails,ok", [(("hevc_nvenc", None), 2, True), (("hevc_nvenc", None), 3, False),
+                                          (("libx265", "veryfast"), 1, False)])
+def test_a_failed_gpu_encode_is_tried_again_before_the_stretch_gives_up(stub, monkeypatch, enc, fails, ok):
+    monkeypatch.setattr(ls, "GPU_WAIT_S", 0.01)
+    n = [0]
+
+    def build(S, c):
+        n[0] += 1
+        if n[0] <= fails:
+            raise sx.ToolError("ffmpeg failed: no free encode session")
+        return _build(S, c)
+    r = _rescue(stub, [], encoder=enc, build=build)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        t = time.monotonic() + 10
+        while r.pending() and r.error() is None and time.monotonic() < t:
+            time.sleep(0.02)
+    finally:
+        r.close()
+    if ok:
+        assert r.error() is None and ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+    else:
+        assert isinstance(r.error(), sx.ToolError) and not ls.applied(stub.path, ID)

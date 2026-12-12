@@ -125,21 +125,26 @@ def drop(stub, id) -> None:
     shutil.rmtree(work_dir(stub, id), ignore_errors=True)
 
 
-_ENC_CACHE: dict = {}
+_ENC_CACHE: dict = {}  # codec -> (monotonic time, (encoder, preset))
+ENC_RECHECK_S = 60.0  # the GPU is shared (Plex transcodes on it too): look again this often
+GPU_TRIES = 3  # a GPU encode of a piece that fails is tried this many times in all,
+GPU_WAIT_S = 5.0  # this far apart (a busy GPU frees its encode sessions as transcodes end)
 
 
-def pick_encoder(codec: str, run=subprocess.run) -> tuple:
-    """(encoder, preset): the GPU's when ffmpeg can open it, else the CPU's at a fast preset."""
+def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
+    """(encoder, preset): the GPU's when ffmpeg can open it now, else the CPU's at a fast preset."""
     hevc = codec == "V_MPEGH/ISO/HEVC"
-    if codec not in _ENC_CACHE:
+    hit = _ENC_CACHE.get(codec)
+    if hit is None or now() - hit[0] >= ENC_RECHECK_S:
         gpu = "hevc_nvenc" if hevc else "h264_nvenc"
         try:
             ok = run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=256x144:d=0.2",
                       "-c:v", gpu, "-f", "null", "-"], capture_output=True, timeout=30).returncode == 0
         except (OSError, subprocess.SubprocessError):
             ok = False
-        _ENC_CACHE[codec] = (gpu, None) if ok else (("libx265", "veryfast") if hevc else ("libx264", "veryfast"))
-    return _ENC_CACHE[codec]
+        hit = _ENC_CACHE[codec] = (now(), (gpu, None) if ok else
+                                   (("libx265", "veryfast") if hevc else ("libx264", "veryfast")))
+    return hit[1]
 
 
 class _Serve:
@@ -505,7 +510,10 @@ class Rescue:
             enc, preset = self._enc
         else:
             m = sx.open_layout(self.stub)
-            enc, preset = pick_encoder(m.tracks[m.vtrack]["codec"])
+            try:
+                enc, preset = pick_encoder(m.tracks[m.vtrack]["codec"])
+            finally:
+                m.f.close()
         a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
                             video_preset=preset, out=self.work)
@@ -536,7 +544,7 @@ class Rescue:
         ffd = os.open(self.fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
             for c in order:
-                pos, blob, _per = self._build(S, c)
+                pos, blob, _per = self._build_piece(S, c, enc)
                 if pos < job["A"] or pos + len(blob) > job["B"]:
                     raise RescueError("a rebuilt piece falls outside its stretch")
                 with self._writing():
@@ -590,6 +598,20 @@ class Rescue:
                 self._cv.notify_all()
             self._save(remote)
         shutil.rmtree(os.path.join(self.work, "work"), ignore_errors=True)
+
+    def _build_piece(self, S, c, enc):
+        """piece c; a GPU encode that fails is tried again a little later (Plex may hold all of the
+        shared GPU's encode sessions for a moment), and the stretch gives up only after that"""
+        for i in range(GPU_TRIES):
+            try:
+                return self._build(S, c)
+            except sx.ToolError:
+                if not enc.endswith("_nvenc") or i == GPU_TRIES - 1:
+                    raise
+                log.info("live stitch of %s: GPU encode failed, again in %.0f s", self.id[:8], GPU_WAIT_S)
+                if self._stop.wait(GPU_WAIT_S):
+                    raise _Stopped() from None
+        raise AssertionError("unreachable")
 
     def _edges(self, job, undo) -> list:
         """[lo, hi, blake3] of the original bytes beside the stretch in the chunks it shares with
