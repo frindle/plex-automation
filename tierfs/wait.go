@@ -3,6 +3,7 @@ package tierfs
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -270,6 +271,9 @@ func (h *handle) switchStub(from *os.File) bool {
 	return true
 }
 
+// longWait: a player read that waits this long for the promote is logged (a stall the viewer may see).
+const longWait = 3 * time.Second
+
 // waitChunks waits until the fill listing has every chunk in [first, last], for reads of f.
 // errStubMoved: the stub path names another file than f, so the listing is no guide to f.
 func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n int64) error {
@@ -300,6 +304,13 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 	}
 	start, sent := now, now
 	srv.m.WaitReads.Add(1)
+	defer func() {
+		d := time.Since(start)
+		srv.m.ObserveWait(d)
+		if d >= longWait {
+			log.Printf("read %s: offset %d waited %.1fs for the promote", h.m.ID, off, d.Seconds())
+		}
+	}()
 	srv.m.WaitingReads.Add(1)
 	defer srv.m.WaitingReads.Add(-1)
 	for {
