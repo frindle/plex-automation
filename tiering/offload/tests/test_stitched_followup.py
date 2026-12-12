@@ -59,7 +59,7 @@ def test_nothing_qualifying_keeps_the_file_alerts_once_and_retries_after_the_coo
     w.t[0] += h.runner.REPLACE_COOLDOWN_S + 1
     settle(h)
     assert h.calls == [OLD, OLD]
-    assert [a["kind"] for a in RP.alerts(h)].count("stitched_no_release") == 1
+    assert [a["kind"] for a in RP.alerts(h)].count("background_replace_failed") == 1
 
 
 def test_the_pending_entry_survives_a_restart(tmp_path, monkeypatch):

@@ -3077,10 +3077,8 @@ class Runner:
         swaps a qualifying whole release in: Plex idle, no open reader, one try per
         REPLACE_COOLDOWN_S (all in `_replace_one`). An entry goes when the row is replaced or
         gone, or its sha256 is back to `was`. When nothing qualifies the stitched file stays,
-        one alert is raised, and the next try is after the cooldown.
-        Follow-up, not built: first look for a twin upload of the exact release and verify it
-        against `was` (qualify.find_twin compares sample bytes with the local file, which the
-        stitched stretch differs from, so it needs a manifest-based check)."""
+        one alert is raised, and the next try is after the cooldown. The exact original was
+        already sought before the stitch (every copy and twin the promote could read)."""
         pend = self._kv_get(db, "stitched_pending", {}) or {}
         if not pend:
             return
@@ -3106,12 +3104,10 @@ class Runner:
 
     def _stitched_one(self, id):
         try:
+            # nothing qualifying: _replace_one alerts once (background_replace_failed) and the
+            # stitched file, which plays correctly, stays until the next try
             if self._replace_one(id, "stitched"):
                 self._stitched_drop(self._open(), [id])
-                return
-            db = self._open()
-            if not self._replace_due(db, id):  # a try was used (not deferred): nothing qualified
-                self._once("stitched_no_release", id)
         except Exception as e:  # noqa: BLE001
             log.error("stitched follow-up %s raised %s", id, type(e).__name__)
         finally:
