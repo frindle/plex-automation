@@ -572,3 +572,56 @@ def test_packet_ticks_are_whole_ticks():
     assert isinstance(st.packet_ticks(0, 1000000, [0, 31, 63, 95]), int)
     assert st.packet_ticks(32000000, 1000000, []) == 32
     assert st.packet_ticks(0, 1000000, [5]) == 1
+
+
+def _one_interval(tmp_path, monkeypatch, first_bytes, copy=False):
+    """build_chunk on one 1 s cue interval of 24 frames with 100 kB of room. The chunk's encode
+    gives `first_bytes` of picture; an encode of the interval alone hits the rate it is asked for.
+    Returns (report, the rates the interval was encoded at again)."""
+    from fractions import Fraction
+    from types import SimpleNamespace
+    avail, rates, asked = 100_000, [], []
+    monkeypatch.setattr(st, "video_cmd", lambda v, src, ss, dur, bps, *a, **k: ("enc", bps))
+
+    def vpackets(S, path, slots):
+        total = first_bytes if len(asked) == 1 else int(asked[-1] / 8)
+        n = len(slots)
+        return [(t, i == 0, bytes(total // n)) for i, t in enumerate(slots)]
+    monkeypatch.setattr(st, "vpackets", vpackets)
+
+    def timed(cmd):
+        asked.append(cmd[1])
+        if len(asked) > 1:
+            rates.append(cmd[1])
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=copy,
+        ivs=[{"t": 0, "pos": 5000, "end_pos": 5000 + avail, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
+        target=list(range(0, 1000, 1000 // 24))[:24], end_extra=b"", aux_by=[[]], placed_v=[], v={}, repl="r",
+        tmp=lambda name: str(tmp_path / name), timed=timed, v_start=lambda k: 0.0,
+        vpk={0: [(t, i == 0, bytes(first_bytes // 24)) for i, t in enumerate(range(0, 1000, 1000 // 24)[:24])]})
+    pos, blob, per = st.build_chunk(S, 0)
+    assert pos == 5000 and len(blob) == avail
+    return per, rates
+
+
+def test_an_interval_encoded_too_big_is_encoded_again_at_the_rate_its_overshoot_asks_for(tmp_path, monkeypatch):
+    per, rates = _one_interval(tmp_path, monkeypatch, 150_000)
+    assert per[0]["retries"] == 1 and len(rates) == 1  # a fixed 0.8 step needed two more encodes here
+    assert rates[0] <= 0.9 * 100_000 * 8
+
+
+def test_a_copied_picture_that_does_not_fit_is_refused_without_an_encode(tmp_path, monkeypatch):
+    with pytest.raises(st.Refuse, match="picture 100008"):
+        _one_interval(tmp_path, monkeypatch, 100_008, copy=True)
+
+
+def test_a_copied_picture_is_kept_only_when_every_cue_interval_has_the_room_for_it():
+    ivs = [{"t": 0, "pos": 0, "end_pos": 4000, "end_t": 1000}, {"t": 1000, "pos": 4000, "end_pos": 8000, "end_t": 2000}]
+    aux = [[(2, 10, b"a" * 300, None)], [(2, 1010, b"a" * 300, None)]]
+    vpk = [[(0, True, b"v" * 3000)], [(1000, True, b"v" * 3000)]]
+    assert st.copy_overflow(ivs, 1, vpk, aux) is None
+    vpk[1] = [(1000, True, b"v" * 3700)]  # the second interval's picture alone fills its room
+    i, over = st.copy_overflow(ivs, 1, vpk, aux)
+    assert i == 1 and 0 < over < 100
+    blob, _ = st.interval_blob(0, 1, vpk[0], aux[0], 4000)
+    assert len(blob) == 4000  # what fits is packed to exactly the original's bytes
