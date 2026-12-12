@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, bgreads, escalate, hotset, paths, plex_watch
+from . import alerting, bgreads, escalate, hotset, paths, plex_watch, subkeep
 
 log = logging.getLogger("tiering.runner")
 
@@ -456,6 +456,9 @@ class Deps:
     # a night that was not an AltMount incident (qualify.doubt_uploads; a second night's mark
     # strikes the upload). None: AltMount failures never strike anything.
     doubt: Callable | None = None
+    # rebuild_blockers(path) -> None, or why a live rebuild could not fill a lost stretch of this
+    # file (stitch.rebuild_blockers): such a file stays local. None: no check.
+    rebuild_blockers: Callable | None = None
 
 
 def _http_gate(cfg: Config):
@@ -601,7 +604,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     """Wire the real modules. Imported here so the runner imports without them.
     `short_lived`: a by-hand command that ends soon; a substitute it makes leaves its hash
     build to the runner."""
-    from . import altmount, ops
+    from . import altmount, ops, stitch
     from . import state as st
 
     reader = altmount.WebDavReader()
@@ -792,7 +795,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
                 hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
                 settle_arr=settle_arr, original_held=original_held, fill_marker=fill_marker, grab=grab,
-                id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt)
+                id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt,
+                rebuild_blockers=stitch.rebuild_blockers)
 
 
 # --------------------------------------------------------------------------
@@ -2682,6 +2686,7 @@ class Runner:
             self._orphan_note(id, "keep", "kept: %s", why)
             return None
         mfiles = [os.path.join(self.cfg.manifests, f"{id}{x}") for x in (".json", ".chunks", ".fill")]
+        mfiles += [subkeep.path_for(stub, id), subkeep.path_for(stub, id) + ".tmp"]
         try:
             with open(mfiles[0]) as fh:
                 man = json.load(fh)
@@ -4369,6 +4374,11 @@ class Runner:
                 return
             if os.path.islink(disk) or ls.st_nlink != 1:
                 log.info("demote %s skipped: L is a symlink or has other hardlinks", id)
+                return
+            why = self.deps.rebuild_blockers(disk) if self.deps.rebuild_blockers else None
+            if why:
+                # offloaded, a lost stretch of it could not be rebuilt seamlessly: it stays local
+                log.info("demote %s skipped: not rebuildable: %s", id, why)
                 return
             seen = self.damaged.get(str(id))
             if seen is not None:

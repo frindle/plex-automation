@@ -55,7 +55,7 @@ EBML_HDR, SEGMENT, SEEKHEAD, SEEK, SEEKID, SEEKPOS = 0x1A45DFA3, 0x18538067, 0x1
 INFO, TSCALE, DURATION = 0x1549A966, 0x2AD7B1, 0x4489
 TRACKS, TRACKENTRY, TRACKNUMBER, TRACKTYPE, CODECID, CODECPRIVATE = 0x1654AE6B, 0xAE, 0xD7, 0x83, 0x86, 0x63A2
 DEFDUR, LANGUAGE, LANGBCP47, VIDEO, PIXW, PIXH = 0x23E383, 0x22B59C, 0x22B59D, 0xE0, 0xB0, 0xBA
-AUDIO, SAMPFREQ, CHANNELS = 0xE1, 0xB5, 0x9F
+AUDIO, SAMPFREQ, CHANNELS, BITDEPTH = 0xE1, 0xB5, 0x9F, 0x6264
 CUES, CUEPOINT, CUETIME, CUETRACKPOS, CUETRACK, CUECLUSTERPOS = 0x1C53BB6B, 0xBB, 0xB3, 0xB7, 0xF7, 0xF1
 CUERELPOS, CUEBLOCKNUM = 0xF0, 0x5378
 CLUSTER, TIMESTAMP, SIMPLEBLOCK, BLOCKGROUP, BLOCK, BLOCKDUR, REFBLOCK = 0x1F43B675, 0xE7, 0xA3, 0xA0, 0xA1, 0x9B, 0xFB
@@ -282,7 +282,7 @@ def parse_tracks(buf) -> dict:
     for eid, ps, pe in children(buf):
         if eid != TRACKENTRY:
             continue
-        t = dict(number=0, type=0, codec="", private=b"", lang="eng", dd=0, w=0, h=0, rate=0.0, ch=1)
+        t = dict(number=0, type=0, codec="", private=b"", lang="eng", dd=0, w=0, h=0, rate=0.0, ch=1, bits=0)
         for e, a, b in children(buf, ps, pe):
             if e == TRACKNUMBER:
                 t["number"] = _u(buf[a:b])
@@ -308,6 +308,8 @@ def parse_tracks(buf) -> dict:
                         t["rate"] = _f(buf[a2:b2])
                     elif e2 == CHANNELS:
                         t["ch"] = _u(buf[a2:b2])
+                    elif e2 == BITDEPTH:
+                        t["bits"] = _u(buf[a2:b2])
         out[t["number"]] = t
     return out
 
@@ -1023,12 +1025,56 @@ def match_offsets(o_pk, r_pk, guess):
 # ---------------------------------------------------------------- encoding
 
 AUDIO_ENC = {"A_AC3": "ac3", "A_EAC3": "eac3", "A_AAC": "aac", "A_DTS": "dca", "A_TRUEHD": "truehd",
-             "A_OPUS": "libopus", "A_FLAC": "flac"}
-LOSSLESS = {"A_TRUEHD", "A_FLAC"}
+             "A_OPUS": "libopus", "A_FLAC": "flac", "A_MPEG/L2": "mp2", "A_MPEG/L3": "libmp3lame"}
+# raw PCM by (codec, bit depth): packets are plain samples, so any encode of them splices
+PCM_ENC = {("A_PCM/INT/LIT", 8): "pcm_u8", ("A_PCM/INT/LIT", 16): "pcm_s16le", ("A_PCM/INT/LIT", 24): "pcm_s24le",
+           ("A_PCM/INT/LIT", 32): "pcm_s32le", ("A_PCM/INT/BIG", 16): "pcm_s16be", ("A_PCM/INT/BIG", 24): "pcm_s24be",
+           ("A_PCM/INT/BIG", 32): "pcm_s32be", ("A_PCM/FLOAT/IEEE", 32): "pcm_f32le",
+           ("A_PCM/FLOAT/IEEE", 64): "pcm_f64le"}
+LOSSLESS = {"A_TRUEHD", "A_FLAC"} | {c for c, _ in PCM_ENC}
 AC3_KBPS = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+# the bitrates these encoders take, by codec: a measured rate goes to the nearest one
+FIXED_KBPS = {"A_AC3": AC3_KBPS, "A_EAC3": AC3_KBPS,
+              "A_MPEG/L2": [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+              "A_MPEG/L3": [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]}
 TEXT_SUBS = {"S_TEXT/UTF8": "srt", "S_TEXT/ASS": "ass"}
 TEXT_NAMES = {"subrip", "ass", "ssa", "webvtt", "mov_text", "text"}
 PROFILE = {66: "baseline", 77: "main", 100: "high", 110: "high10", 122: "high422", 244: "high444"}
+
+
+def audio_enc(t):
+    """the ffmpeg encoder that makes packets for this audio track, or None"""
+    if t["codec"].startswith("A_PCM/"):
+        return PCM_ENC.get((t["codec"], t.get("bits")))
+    return AUDIO_ENC.get(t["codec"])
+
+
+def rebuild_blockers(path):
+    """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
+    offload keeps such a file local."""
+    try:
+        m = MkvLayout(path)
+    except Exception as e:  # noqa: BLE001  # mp4, avi, damaged: none of them can be rebuilt
+        return "not Matroska stitch can read (%s)" % (str(e)[:80] or type(e).__name__)
+    try:
+        tr = list(m.tracks.values())
+        vt = [t for t in tr if t["type"] == 1]
+        if len(vt) != 1:
+            return "%d video tracks" % len(vt)
+        if vt[0]["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"):
+            return "video codec %s" % vt[0]["codec"]
+        other = sorted({t["type"] for t in tr if t["type"] not in (1, 2, 17)})
+        if other:
+            return "track type %s" % ",".join(map(str, other))
+        audio = sorted({"%s/%d" % (t["codec"], t["bits"]) if t["codec"].startswith("A_PCM/") else t["codec"]
+                        for t in tr if t["type"] == 2 and audio_enc(t) is None})
+        if audio:
+            return "no encoder for audio %s" % ",".join(audio)
+        if not m.vcues():
+            return "no video cues"
+        return None
+    finally:
+        m.f.close()
 
 
 def pick_stream(streams, kind, lang, used, ocodec=None, text_only=False):
@@ -1293,6 +1339,23 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
     return stats, ovid, lay
 
 
+def kept_subs(otr, subs, ivs, B):
+    """The subtitle packets the offload kept (subkeep: subkeep.load's result, or None) go back as
+    they were: a picture subtitle cannot be made from another release, and another release's text
+    may be timed or worded otherwise. Returns (tracks kept, per interval [(track, ticks, data,
+    duration)]), each packet in the interval that held its cluster; only a track whose codec matches."""
+    by = [[] for _ in ivs]
+    if not subs:
+        return set(), by
+    ktr, krec = subs
+    keep = {t["number"] for t in otr if t["type"] == 17 and ktr.get(t["number"]) == t["codec"]}
+    ivpos = [iv["pos"] for iv in ivs]
+    for pos, tr, t, dur, data in krec:
+        if tr in keep and ivpos[0] <= pos < B:
+            by[bisect.bisect_right(ivpos, pos) - 1].append((tr, t, data, dur))
+    return keep, by
+
+
 def place(tr, t, lay, ivt, end_t, tol):
     """interval index for a non-video packet at tick t, or None when the original keeps it outside the gap"""
     lo, hi, starts = lay.get(tr) or (ivt[0], end_t, ivt)
@@ -1320,7 +1383,7 @@ def loses_text(kind, t, prof, v=None, hdr=None):
             out.append("encode: DTS-HD / DTS:X extension -> DTS core only")
         if t["codec"] in LOSSLESS:
             out.append("encode: lossless stream re-encoded (not the master's samples)")
-        if t["codec"] not in AUDIO_ENC:
+        if audio_enc(t) is None:
             out.append("none: no encoder for %s" % t["codec"])
     else:
         out.append("none: bitmap subtitles cannot be rebuilt" if t["codec"] not in TEXT_SUBS
@@ -1453,11 +1516,14 @@ def plan(a, rep, work):
         voff = off
 
     # ---- per track: choose the replacement track and the strategy
+    kept, kept_by = kept_subs(otr, getattr(a, "subs", None), ivs, B)
     rsel, used = {}, {2: set(), 17: set()}
     for t in otr:
         ty = t["type"]
         if ty == 1:
             rsel[t["number"]] = (0, "")
+        elif t["number"] in kept:
+            rsel[t["number"]] = (None, "")
         elif ty == 2:
             i, note = pick_stream(rstreams, "audio", t["lang"], used[2], (oprof.get(t["number"]) or {}).get("codec_name"))
             rsel[t["number"]] = (i, note)
@@ -1475,6 +1541,9 @@ def plan(a, rep, work):
     rmap, toffs = {}, {}
     for t in otr:
         n, s = t["number"], strat[t["number"]]
+        if n in kept:
+            s["strategy"] = "keep"
+            continue
         idx, note = rsel[n]
         if note:
             s["notes"].append(note)
@@ -1577,12 +1646,12 @@ def plan(a, rep, work):
     unmatched = []
     for t in otr:
         n, s = t["number"], strat[t["number"]]
-        if t["type"] == 1 or s["strategy"] == "copy":
+        if t["type"] == 1 or s["strategy"] in ("copy", "keep"):
             continue
         idx = rsel[n][0]
         prof = (oprof.get(n) or {}).get("profile")
         s["loses"] = loses_text(t["type"], t, prof)
-        if idx is None or (t["type"] == 2 and t["codec"] not in AUDIO_ENC) or (t["type"] == 17 and t["codec"] not in TEXT_SUBS):
+        if idx is None or (t["type"] == 2 and audio_enc(t) is None) or (t["type"] == 17 and t["codec"] not in TEXT_SUBS):
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": s["notes"] or ["no encoder"]})
             continue
@@ -1594,11 +1663,11 @@ def plan(a, rep, work):
                "-t", "%.6f" % (secs(hi_n - lo_n) + 0.1), "-i", repl, "-strict", "-2"]
         if t["type"] == 2:
             bps = stats.get(n, [0, 0])[0] * 8 / gap_s
-            cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", AUDIO_ENC[t["codec"]], "-ar", str(int(t["rate"])),
+            cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(int(t["rate"])),
                     "-ac", str(t["ch"])]
             if t["codec"] not in LOSSLESS:
-                if t["codec"] in ("A_AC3", "A_EAC3"):
-                    bps = min(AC3_KBPS, key=lambda k: abs(k * 1000 - bps)) * 1000
+                if t["codec"] in FIXED_KBPS:
+                    bps = min(FIXED_KBPS[t["codec"]], key=lambda k: abs(k * 1000 - bps)) * 1000
                 cmd += ["-b:a", str(int(bps))]
             if t["codec"] == "A_AAC":
                 cmd += ["-profile:a", "aac_low"]
@@ -1623,6 +1692,8 @@ def plan(a, rep, work):
         i = place(x[0], x[1], lay, ivt, end_t, tol)
         if i is not None:
             aux_by[i].append(x)
+    for i, x in enumerate(kept_by):
+        aux_by[i] += x
 
     # ---- video: copy or encode
     end_extra = b""

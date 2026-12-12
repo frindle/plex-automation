@@ -81,17 +81,21 @@ def _track(num, ty, codec, **kw):
         p += st.element(st.VIDEO, st.element(st.PIXW, st.uint(kw["w"])) + st.element(st.PIXH, st.uint(kw["h"])))
     if "ch" in kw:
         p += st.element(st.AUDIO, st.element(st.SAMPFREQ, struct.pack(">d", 48000.0))
-                        + st.element(st.CHANNELS, st.uint(kw["ch"])))
+                        + st.element(st.CHANNELS, st.uint(kw["ch"]))
+                        + (st.element(st.BITDEPTH, st.uint(kw["bits"])) if "bits" in kw else b""))
     if "cp" in kw:
         p += st.element(st.CODECPRIVATE, kw["cp"])
     return st.element(st.TRACKENTRY, p)
 
 
-def make_mkv(path, n_clusters=4):
+DEFAULT_TRACKS = (_track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, dd=41708333)
+                  + _track(2, 2, "A_EAC3", lang="fre", ch=6) + _track(3, 17, "S_TEXT/UTF8", lang="eng"))
+
+
+def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True):
     ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
     info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", 8000.0)))
-    tracks = st.element(st.TRACKS, _track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, dd=41708333)
-                        + _track(2, 2, "A_EAC3", lang="fre", ch=6) + _track(3, 17, "S_TEXT/UTF8", lang="eng"))
+    tracks = st.element(st.TRACKS, tracks_body)
     clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
                 for i in range(n_clusters)]
     # SeekHead and Cues have fixed sizes, so positions can be computed with placeholders
@@ -112,7 +116,7 @@ def make_mkv(path, n_clusters=4):
     cues = st.element(st.CUES, b"".join(
         st.element(st.CUEPOINT, st.element(st.CUETIME, st.uint(i * 2000)) + st.element(
             st.CUETRACKPOS, st.element(st.CUETRACK, st.uint(1)) + st.element(st.CUECLUSTERPOS, st.uint(r))))
-        for i, r in enumerate(rel)))
+        for i, r in enumerate(rel))) if cues else st.element(st.CUES, b"")
     seg = seekhead(pos_info, pos_tracks, pos_cues) + info + tracks + b"".join(clusters) + cues
     data = ebml + st.enc_id(st.SEGMENT) + st.enc_size(len(seg), 8) + seg
     with open(path, "wb") as f:
@@ -135,6 +139,54 @@ def test_synthetic_segment_parses(tmp_path):
     assert got[0][3][0] == (1, 2000, True, b"k1", None)
     # the same range read non-strictly up to the Cues stops cleanly
     assert len(list(m.clusters(m.first_cluster, m.end, strict=False))) == 4
+
+
+def test_audio_encoders_cover_mp2_mp3_and_pcm_by_bit_depth():
+    a = lambda codec, bits=0: st.audio_enc({"codec": codec, "bits": bits})  # noqa: E731
+    assert (a("A_MPEG/L2"), a("A_MPEG/L3"), a("A_EAC3")) == ("mp2", "libmp3lame", "eac3")
+    assert (a("A_PCM/INT/LIT", 16), a("A_PCM/INT/LIT", 24), a("A_PCM/INT/BIG", 24)) == \
+        ("pcm_s16le", "pcm_s24le", "pcm_s24be")
+    assert a("A_PCM/FLOAT/IEEE", 32) == "pcm_f32le"
+    # PCM of a depth nothing makes, or one the file does not state, has no encoder
+    assert a("A_PCM/INT/LIT", 20) is None and a("A_PCM/INT/LIT") is None
+    assert a("A_VORBIS") is None and a("A_PCM/INT/LIT", 16) and "A_PCM/INT/LIT" in st.LOSSLESS
+
+
+def test_parse_tracks_reads_the_bit_depth(tmp_path):
+    p = str(tmp_path / "pcm.mkv")
+    make_mkv(p, tracks_body=_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=24))
+    m = st.MkvLayout(p)
+    try:
+        assert (m.tracks[2]["bits"], m.tracks[1]["bits"]) == (24, 0)
+    finally:
+        m.f.close()
+
+
+@pytest.mark.parametrize("body,cues,why", [
+    (DEFAULT_TRACKS, True, None),
+    (_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=16), True, None),
+    (_track(1, 1, "V_AV1", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "video codec V_AV1"),
+    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_VORBIS", ch=2), True,
+     "no encoder for audio A_VORBIS"),
+    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=20), True,
+     "no encoder for audio A_PCM/INT/LIT/20"),
+    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 1, "V_MPEGH/ISO/HEVC", w=640, h=360), True,
+     "2 video tracks"),
+    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 18, "B_VOBBTN"), True, "track type 18"),
+    (DEFAULT_TRACKS, False, "no video cues"),
+])
+def test_rebuild_blockers(tmp_path, body, cues, why):
+    p = str(tmp_path / "f.mkv")
+    make_mkv(p, tracks_body=body, cues=cues)
+    assert st.rebuild_blockers(p) == why
+
+
+def test_rebuild_blockers_refuses_mp4_avi_and_garbage(tmp_path):
+    for name, data in (("a.mp4", b"\0\0\0\x18ftypisom" + b"\0" * 100), ("a.avi", b"RIFF\0\0\0\0AVI LIST" + b"\0" * 100),
+                       ("e.mkv", b"")):
+        p = tmp_path / name
+        p.write_bytes(data)
+        assert st.rebuild_blockers(str(p)).startswith("not Matroska stitch can read")
 
 
 def test_cluster_range_rejects_other_elements(tmp_path):

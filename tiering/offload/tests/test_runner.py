@@ -404,6 +404,15 @@ def test_demote_skips_gate_nlink_qualify_never_and_wanted(w):
     assert "adult" not in w.ops("demote") and "hot" not in w.ops("demote")
 
 
+
+def test_demote_skips_a_file_a_live_rebuild_could_not_fill(w):
+    w.row("mp4", 1, w.movie(1), "whole")
+    w.row("mkv", 2, w.movie(2), "whole")
+    w.runner.deps.rebuild_blockers = lambda p: "video codec V_AV1" if p.endswith("1.mkv") else None
+    w.run()
+    assert w.ops("demote") == ["mkv"]
+
+
 # ---------------------------------------------------------------- dry run
 
 
