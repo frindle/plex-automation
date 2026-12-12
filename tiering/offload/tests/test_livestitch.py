@@ -5,6 +5,7 @@ stretch, writes it, patches outside it with the original bytes kept, and resumes
 import hashlib
 import json
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ from tiering.offload import livestitch as ls
 from tiering.offload import ops
 from tiering.offload import state as st
 from tiering.offload import stitch as sx
-from tiering.offload.tests.test_ops import ID, Env, FakeReader, _punch_supported
+from tiering.offload.tests.test_ops import ID, MIB, Env, FakeReader, _punch_supported
 
 
 @pytest.fixture
@@ -34,11 +35,15 @@ class FakeRescue:
     applied. `extra`: [(pos, byte)] written outside the stretch too; `keep`: their original
     bytes go into the record's undo. `straddle`: the stretch also takes the first half of the
     next chunk (once the fill has it), and the record keeps the hash of its other half unless
-    `edges` is False; `flip`: a byte of that other half changes after. `err`: the rebuild gives up."""
+    `edges` is False; `flip`: a byte of that other half changes after. `err`: the rebuild gives up;
+    `late`: it gives up after its chunk was written and listed (the patch at B failed). `abandon_ok`
+    is what abandon() answers (False: no rebuilt byte was left in the stub)."""
 
-    def __init__(self, extra=(), keep=False, straddle=False, edges=True, flip=False, err=False):
+    def __init__(self, extra=(), keep=False, straddle=False, edges=True, flip=False, err=False, late=False,
+                 abandon_ok=True):
         self.extra, self.keep = list(extra), keep
         self.straddle, self.edges, self.flip, self.err = straddle, edges, flip, err
+        self.late, self.abandon_ok = late, abandon_ok
         self.taken, self.wrote, self.closed, self.abandoned = None, False, False, False
         self.done: set = set()
 
@@ -71,11 +76,12 @@ class FakeRescue:
         return self.taken is not None
 
     def error(self):
-        return RuntimeError("gave up") if self.err and self.taken is not None else None
+        failed = self.err or (self.late and self.wrote)
+        return RuntimeError("gave up") if failed and self.taken is not None else None
 
     def abandon(self):
         self.abandoned = True
-        return True
+        return self.abandon_ok
 
     def dead_offsets(self):
         return [self.row["head_len"] + self.taken * self.cs] if self.taken is not None else []
@@ -179,13 +185,36 @@ def test_a_byte_beside_the_stretch_that_differs_or_was_never_recorded_fails_the_
     assert json.loads(_events(env, "failed")[-1][1]).get("stitch") == f"bytes at {hi} beside a stretch differ from the original"
 
 
-def test_a_rebuild_that_gives_up_after_writing_resets_the_fill_file(env):
-    reader, row = _dead_reader(env)
+def _fill(env):
+    return open(os.path.join(str(env.root / "manifests"), f"{ID}.fill")).read()
+
+
+def test_a_rebuild_that_gives_up_after_writing_resets_the_fill_file_at_its_dead_chunk(env):
+    row = st.get(env.db, ID)
+    dead = row["head_len"] + 4 * MIB  # chunk 1: not where the remote part starts
     fake = FakeRescue(err=True)
+    r = env.promote(FakeReader(env.data, corrupt_at=dead + 10), urgent=lambda: True, rescue=fake)
+    assert not r.ok and r.state == "failed" and fake.abandoned and fake.taken == 1
+    assert _fill(env) == f"failed {dead}\n"  # no chunk listed before stands
+
+
+def test_a_rebuild_that_gives_up_with_nothing_written_only_fails_its_dead_chunk(env):
+    row = st.get(env.db, ID)
+    dead = row["head_len"] + 4 * MIB
+    fake = FakeRescue(err=True, abandon_ok=False)
+    r = env.promote(FakeReader(env.data, corrupt_at=dead + 10), urgent=lambda: True, rescue=fake)
+    assert not r.ok and r.state == "failed"
+    lines = _fill(env).split("\n")[:-1]
+    assert lines[-1] == f"failed {dead}" and set(lines[:-1]) <= {str(row["head_len"])}  # chunk 0 stands
+
+
+def test_a_rebuild_that_fails_after_its_last_chunk_was_listed_fails_the_file_as_a_chunk_mismatch(env):
+    reader, row = _dead_reader(env)
+    fake = FakeRescue(late=True)
     r = env.promote(reader, urgent=lambda: True, rescue=fake)
-    assert not r.ok and r.state == "failed" and fake.abandoned
-    fill = os.path.join(str(env.root / "manifests"), f"{ID}.fill")
-    assert open(fill).read() == f"failed {row['head_len']}\n"  # no chunk listed before stands
+    assert not r.ok and r.state == "failed" and fake.abandoned and fake.wrote
+    assert r.reason == ops.REASON_CHUNK_MISMATCH
+    assert _fill(env) == f"failed {row['head_len']}\n"
 
 
 def test_nobody_watching_fails_as_before(env):
@@ -390,6 +419,50 @@ def test_two_stretches_far_apart_are_rebuilt_apart_and_the_first_keeps_the_origi
     assert ls.applied(stub.path, ID) == [(3 * KIB, 5 * KIB), (11 * KIB, 13 * KIB)]
     assert ls.undo(stub.path, ID) == [(PATCH_AT, stub.data[PATCH_AT])]  # both patched it; the original wins
     assert open(stub.path, "rb").read()[PATCH_AT] == 0x77
+
+
+def test_stretches_that_only_touch_are_tied():
+    # a stretch shorter than a chunk right after one being built: no chunk, interior or need in common,
+    # but the picture patch at the first one's B would land inside the second
+    x = {"A": 3 * KIB, "B": 5 * KIB, "chunks": {2, 3}, "interior": {2, 3}, "need": set(), "state": "building",
+         "undo": []}
+    new = {"A": 5 * KIB, "B": 5 * KIB + KIB // 2, "chunks": {4}, "interior": set(), "need": set(), "state": "wait",
+           "undo": []}
+    assert ls.Rescue._tied(new, x) and ls.Rescue._tied(x, new)
+
+
+def test_the_first_stretch_to_patch_a_byte_keeps_its_original_whatever_the_record_order(stub):
+    first = stub.data[PATCH_AT]
+    later = first ^ 0x55  # what the second stretch found there: the first one's patch
+    _write_record(stub, "/r/kept.mkv", [_record(stub, 11 * KIB, 13 * KIB, "applied", undo=[(PATCH_AT, later)], seq=2),
+                                         _record(stub, 3 * KIB, 5 * KIB, "applied", undo=[(PATCH_AT, first)], seq=1)])
+    assert ls.undo(stub.path, ID) == [(PATCH_AT, first)]
+
+
+def test_close_during_a_build_writes_nothing_and_a_tied_chunk_is_refused_meanwhile(stub):
+    entered, go = threading.Event(), threading.Event()
+
+    def build(S, c):
+        entered.set()
+        go.wait(5)
+        return _build(S, c)
+
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)  # [5, 7) x 4 KiB
+        r.seen(set(range(14)) - {4})
+        assert entered.wait(5)
+        assert not r.take(6)  # [7, 9) touches a stretch whose rebuild has begun
+        t = threading.Thread(target=r.close)
+        t.start()
+        time.sleep(0.2)  # close() has asked the rebuild to stop
+        go.set()  # the piece comes back now: nothing may be written
+        t.join(10)
+    finally:
+        go.set()
+        r.close()
+    assert open(stub.path, "rb").read() == stub.data
+    assert ls.applied(stub.path, ID) == []
 
 
 def test_a_new_stretch_after_a_restart_keeps_the_one_already_applied(stub):

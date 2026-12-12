@@ -1639,8 +1639,10 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         if got != row["sha256"] and (not spans or why):
             # The listed chunks cannot be trusted: a retry must refetch them, and
             # players waiting on this file must be told at once.
-            _reset_failed(fpath, head_len)
+            # Revert first: a fill file reset while the record still says applied would have a
+            # retry keep the stretch's chunks as done and fail the same way again.
             livestitch.revert(stub, id)  # the refetch brings the original back: no stretch stands
+            _reset_failed(fpath, head_len)
             _fail(db, id, "sha256 mismatch after filling the stub; nothing swapped",
                   expected=row["sha256"], got=got, **({"stitch": why} if why else {}))
             return Result(False, "failed", step, "sha256 mismatch")
@@ -2139,20 +2141,23 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         cursor, last_want, first = 0, None, True
         if rescue is not None:
             resc = rescue(row, stub, fpath, chunk_size, n_chunks, want)
+
+        def gave_up(err):  # the rebuild gave up: fail the file as without it
+            dead = resc.dead_offsets()
+            if resc.abandon():  # rebuilt bytes may be in the stub: no listed chunk stands
+                _reset_failed(fpath, dead[0] if dead else start)
+            else:
+                for o in dead:
+                    os.write(ffd, f"failed {o}\n".encode())
+            raise ChunkMismatch(dead[0] if dead else start) from err
         owned: set = set()
         last_wait = 0.0
         while len(done) < n_chunks or (resc is not None and resc.pending()):
             needed: list = []
             if resc is not None:
                 err = resc.error()
-                if err is not None:  # the rebuild gave up: fail the file as without it
-                    dead = resc.dead_offsets()
-                    if resc.abandon():  # rebuilt bytes may be in the stub: no listed chunk stands
-                        _reset_failed(fpath, dead[0] if dead else start)
-                    else:
-                        for o in dead:
-                            os.write(ffd, f"failed {o}\n".encode())
-                    raise ChunkMismatch(dead[0] if dead else start) from err
+                if err is not None:
+                    gave_up(err)
                 done |= resc.finished()
                 resc.seen(done)
                 owned, needed = resc.owned(), resc.needed()
@@ -2246,6 +2251,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 except OSError as e:  # the local stub or fill file, not the reader
                     raise LocalWriteError(e) from e
                 done.add(idx)
+        if resc is not None and (err := resc.error()) is not None:
+            gave_up(err)  # after its last chunk was listed: the patch at B or the cues failed
         try:
             os.fsync(fd)
         except OSError as e:

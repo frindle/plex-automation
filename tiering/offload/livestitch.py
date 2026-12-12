@@ -452,8 +452,8 @@ class Rescue:
     @staticmethod
     def _tied(new, x) -> bool:
         """the stretch `new` cannot be rebuilt on its own beside job x"""
-        if new["A"] < x["B"] and x["A"] < new["B"]:
-            return True  # they overlap
+        if new["A"] <= x["B"] and x["A"] <= new["B"]:
+            return True  # they overlap or touch (the patch at one's B would land in the other)
         if new["chunks"] & x["chunks"]:
             return True  # one chunk holds bytes of both: neither could check it
         if x["state"] == "applied":
