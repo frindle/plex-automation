@@ -9,7 +9,8 @@
 #
 # The image is rebuilt only when a file that goes into it changed since the
 # last successful build. `docker-compose up -d` always runs, so .env edits are
-# still picked up.
+# still picked up. The slow apt-get step comes from a local base image that is
+# rebuilt in the background once a week (see "base images" below).
 
 set -e
 cd "$(dirname "$0")"
@@ -99,22 +100,90 @@ decide_build() {
   BUILD_WHY="${n} file(s) changed since ${old:0:7}, none of them go into the image"
 }
 
+# --- base images ----------------------------------------------------------------
+# The apt-get step (ffmpeg and friends, about 2 min an image) is the "base" stage
+# of Dockerfile and tiering/Dockerfile. Docker's nightly build-cache prune drops
+# it, so a plain build reran it on most updates. Instead that stage is kept as a
+# local image, which the prunes leave alone, and the build starts from it (BASE).
+# A base older than a week, or built from other stage lines, is rebuilt in the
+# background after the restart with fresh packages; the next update uses it.
+BASE_MAX_AGE_S=$((7 * 86400))
+BASE_LOG=.base-refresh.log
+BASE_SPECS="arr-webhook:Dockerfile:WEBHOOK_BASE tiering:tiering/Dockerfile:TIERING_BASE"   # service:dockerfile:compose variable
+STALE_BASES=""
+USED_BASES=""
+
+# stage_hash <dockerfile>: hash of the base stage's lines. A base labelled with another hash is not used.
+stage_hash() {
+  awk 'toupper($1) == "FROM" { p = (toupper($3) == "AS" && $4 == "base") } p' "$1" | sha256sum | cut -c1-16
+}
+
+# pick_bases: for each service this stack builds, export its compose variable when
+# a base built from the current stage exists; list the ones to rebuild in STALE_BASES.
+pick_bases() {
+  local services spec svc df var img got stage built
+  services="$(docker-compose config --services 2>/dev/null)" || return 0
+  for spec in $BASE_SPECS; do
+    IFS=: read -r svc df var <<< "$spec"
+    grep -qx "$svc" <<< "$services" || continue
+    img="plex-automation-base:$svc"
+    got="$(docker image inspect -f '{{index .Config.Labels "plex.base.stage"}} {{index .Config.Labels "plex.base.built"}}' "$img" 2>/dev/null)" || got=""
+    read -r stage built <<< "$got"
+    case "$built" in ''|*[!0-9]*) built=0 ;; esac
+    if [ "$stage" = "$(stage_hash "$df")" ] && [ "$EXTRA_BUILD_ARGS" != --no-cache ]; then
+      export "$var=$img"
+      USED_BASES="$USED_BASES $var"
+      [ $(( $(date +%s) - built )) -gt "$BASE_MAX_AGE_S" ] || continue
+    fi
+    STALE_BASES="$STALE_BASES $svc:$df"
+  done
+}
+
+# refresh_bases: rebuild the stale bases from their stage, with a fresh python image and packages.
+refresh_bases() {
+  local spec svc df
+  for spec in $STALE_BASES; do
+    IFS=: read -r svc df <<< "$spec"
+    echo "=== $(date '+%F %T') base for $svc ==="
+    docker build --pull --target base --label "plex.base.stage=$(stage_hash "$df")" \
+      --label "plex.base.built=$(date +%s)" -t "plex-automation-base:$svc" -f "$df" . \
+      || echo "base for $svc failed; the next update tries again"
+  done
+  echo "=== $(date '+%F %T') base refresh done ==="
+}
+
 # Hard-reset to origin's main instead of `git pull`: this deploy clone has
 # no local commits, and a plain pull fails with "divergent branches" whenever
 # upstream history is force-pushed (e.g. a history cleanup). fetch+reset is
 # deterministic and always lands exactly on origin/main.
 echo "=== fetching + hard reset to origin/main ==="
+SELF_BEFORE="$(cksum < update.sh)"
 git fetch origin
 git reset --hard origin/main
+# Bash reads this file as it runs, so a new version the reset brought in would
+# only take effect on the next update. Start it now, once.
+if [ -z "${UPDATE_SH_RESTARTED:-}" ] && [ "$(cksum < update.sh)" != "$SELF_BEFORE" ]; then
+  echo "=== update.sh changed; running the new version ==="
+  UPDATE_SH_RESTARTED=1 exec bash ./update.sh "$@"
+fi
 
 echo "=== last commit ==="
 git --no-pager log -1 --pretty='%h %s'
 
 decide_build
+pick_bases
 if [ "$DO_BUILD" = 1 ]; then
-  echo "=== building${EXTRA_BUILD_ARGS:+ (no cache)}: $BUILD_WHY ==="
+  echo "=== building${EXTRA_BUILD_ARGS:+ (no cache)}${USED_BASES:+ from the base images}: $BUILD_WHY ==="
   # shellcheck disable=SC2086
-  docker-compose build $EXTRA_BUILD_ARGS
+  if ! docker-compose build $EXTRA_BUILD_ARGS; then
+    # A builder that cannot see local images fails on the base; build the stage instead.
+    [ -n "$USED_BASES" ] || exit 1
+    echo "=== build from the base images failed; building without them ==="
+    # shellcheck disable=SC2086
+    unset $USED_BASES
+    # shellcheck disable=SC2086
+    docker-compose build $EXTRA_BUILD_ARGS
+  fi
   # Reached only when the build succeeded (set -e).
   git rev-parse HEAD > "$BUILD_MARKER"
 else
@@ -123,6 +192,12 @@ fi
 
 echo "=== restart ==="
 docker-compose up -d
+
+if [ -n "$STALE_BASES" ]; then
+  echo "=== refreshing base images in the background:${STALE_BASES} (log: $BASE_LOG) ==="
+  # Detached, so closing the terminal does not stop it. A failure only means the next update tries again.
+  ( trap '' HUP; refresh_bases ) > "$BASE_LOG" 2>&1 < /dev/null &
+fi
 
 echo "=== done ==="
 docker-compose ps

@@ -1,6 +1,9 @@
 services:
   arr-webhook:
-    build: .
+    build:
+      context: .
+      args:
+        BASE: ${WEBHOOK_BASE:-base}   # update.sh: the local base image (see Dockerfile)
     container_name: arr-webhook
     labels:
       net.unraid.docker.icon: "https://raw.githubusercontent.com/frindle/plex-automation/main/icon.png"
