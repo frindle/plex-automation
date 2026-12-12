@@ -51,6 +51,7 @@ from urllib.parse import quote
 
 import blake3
 
+from . import gpu as gpu_setup
 from . import stitch as sx
 from . import subkeep
 
@@ -137,6 +138,8 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
     hevc = codec == "V_MPEGH/ISO/HEVC"
     hit = _ENC_CACHE.get(codec)
     if hit is None or now() - hit[0] >= ENC_RECHECK_S:
+        if os.environ.get("TIERING_GPU_LIBS") and gpu_setup.missing():
+            gpu_setup.prepare(os.environ, log.warning)  # nvidia-uvm loaded after tiering started: make its nodes now
         gpu = "hevc_nvenc" if hevc else "h264_nvenc"
         try:
             ok = run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=256x144:d=0.2",

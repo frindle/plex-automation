@@ -6,8 +6,8 @@ every one of them stops the container from starting ("error jailing process insi
 /proc/self/mountinfo"). So docker-compose.tiering-gpu.yml only lets the container use the NVIDIA character devices
 (device cgroup rules) and binds the host's driver library dir read-only at TIERING_GPU_LIBS, and the supervisor
 calls prepare() before it starts anything:
-  - it makes the device nodes (/dev/nvidiactl, nvidia0, nvidia-modeset, nvidia-uvm, nvidia-uvm-tools) from the
-    majors in /proc/devices, so a node the host has not made yet never keeps the container from starting;
+  - it makes the device nodes (/dev/nvidiactl, nvidia0, nvidia-modeset: major 195; nvidia-uvm, nvidia-uvm-tools: the
+    major in /proc/devices), so a node the host has not made yet never keeps the container from starting;
   - it links the driver's libraries (libcuda*, libnvcuvid*, libnvidia-*) into GPU_LIB_DIR, which the compose file
     puts on LD_LIBRARY_PATH. Only those names are linked, so the container's own libc and the rest stay its own.
     The links point at the host names (libcuda.so.1 is the host's own link), so a driver update is followed.
@@ -22,9 +22,16 @@ import stat
 
 GPU_LIB_DIR = "/run/nvlib"  # docker-compose.tiering-gpu.yml sets LD_LIBRARY_PATH to this
 LIB_PREFIXES = ("libcuda.so", "libnvcuvid.so", "libnvidia-")
-# (node, driver name in /proc/devices, minor). shortcut: one GPU (nvidia0); a second one needs nvidia1 here.
-NODES = (("nvidiactl", "nvidiactl", 255), ("nvidia0", "nvidia", 0), ("nvidia-modeset", "nvidia-modeset", 254),
+# (node, major, minor). 195 is the NVIDIA driver's fixed major (the compose rule allows it); nvidia-uvm's major is
+# given out when its module loads, so it is read from /proc/devices.
+# shortcut: one GPU (nvidia0); a second one needs nvidia1 here.
+NODES = (("nvidiactl", 195, 255), ("nvidia0", 195, 0), ("nvidia-modeset", 195, 254),
          ("nvidia-uvm", "nvidia-uvm", 0), ("nvidia-uvm-tools", "nvidia-uvm", 1))
+
+
+def missing(dev="/dev") -> bool:
+    """True when a device node prepare() makes is not there (nvidia-uvm loads lazily, often after tiering starts)."""
+    return any(not os.path.exists(os.path.join(dev, n)) for n, _, _ in NODES)
 
 
 def majors(text: str) -> dict:
@@ -52,16 +59,19 @@ def prepare(env, log, devices="/proc/devices", dev="/dev", lib_dir=GPU_LIB_DIR, 
         log(f"gpu: cannot read {devices} ({e.strerror}); encodes run on the CPU")
         return False
     ok = True
-    for name, drv, minor in NODES:
+    for name, major, minor in NODES:
         path = os.path.join(dev, name)
         if os.path.exists(path):
             continue
-        if drv not in m:
-            log(f"gpu: no {drv} driver on the host, so no {path}")
-            ok = False
-            continue
+        if isinstance(major, str):
+            if major not in m:
+                log(f"gpu: {major} is not loaded on the host, so no {path} (it loads with the first GPU container, "
+                    f"e.g. a Plex transcode; tiering tries again before each GPU encode)")
+                ok = False
+                continue
+            major = m[major]
         try:
-            mknod(path, stat.S_IFCHR | 0o666, os.makedev(m[drv], minor))
+            mknod(path, stat.S_IFCHR | 0o666, os.makedev(major, minor))
         except OSError as e:
             log(f"gpu: cannot make {path} ({e.strerror})")
             ok = False
@@ -72,6 +82,9 @@ def prepare(env, log, devices="/proc/devices", dev="/dev", lib_dir=GPU_LIB_DIR, 
             f"TIERING_NVIDIA_UVM_MAJOR={want} in .env and recreate tiering; encodes run on the CPU")
         ok = False
     os.makedirs(lib_dir, exist_ok=True)
+    for f in os.listdir(lib_dir):  # links to a driver version the host no longer has
+        if not os.path.exists(os.path.join(lib_dir, f)):
+            os.unlink(os.path.join(lib_dir, f))
     n = 0
     for f in sorted(os.listdir(src)):
         if not f.startswith(LIB_PREFIXES):
@@ -88,7 +101,7 @@ def prepare(env, log, devices="/proc/devices", dev="/dev", lib_dir=GPU_LIB_DIR, 
             n += 1
         except OSError as e:
             log(f"gpu: cannot link {f} ({e.strerror})")
-    if not any(f.startswith("libcuda.so") for f in os.listdir(lib_dir)):
+    if not os.path.exists(os.path.join(lib_dir, "libcuda.so.1")):
         log(f"gpu: no libcuda in {src}; encodes run on the CPU")
         ok = False
     log(f"gpu: {n} driver files linked, device nodes {'ready' if ok else 'NOT all ready'}")

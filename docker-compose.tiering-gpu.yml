@@ -8,7 +8,8 @@
 # libraries read-only, and makes the device nodes and library links itself (tiering/offload/gpu.py). Load it with
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.tiering.yml:docker-compose.tiering-gpu.yml
 # and set TIERING_NVIDIA_UVM_MAJOR to nvidia-uvm's major on the host (`awk '$2=="nvidia-uvm"{print $1}'
-# /proc/devices`); the major is given out when the driver loads, so `docker logs tiering` says when it changed.
+# /proc/devices`, digits only: Docker refuses any other rule and tiering would not start). The major is given out
+# when the module loads, so `docker logs tiering` says when it changed.
 services:
   tiering:
     device_cgroup_rules:
