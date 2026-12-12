@@ -13,6 +13,10 @@ import plex_digest as pd
 # The receiver's check (copied from its source): a line matching this is refused with 400.
 PRIVATE_RE = re.compile(r"[@$¢-¥€]|\d{6,}|\b\d+[.,]\d{2}\b|\b(?:usd|eur|gbp|dollars?)\b", re.I)
 
+def PH(kind, n):
+    return f'{pd.PHRASES[kind]}: {n}'
+
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OFFLOAD = os.path.join(ROOT, 'tiering', 'offload')
 
@@ -26,26 +30,26 @@ DAY = '2026-11-20'
 
 def test_counts_most_frequent_first():
     es = [entry('promote_failed')] * 2 + [entry('bad_chunk')] * 3 + [entry('demote_failed')]
-    assert pd.lines_for_day(es, DAY) == ['bad_chunk: 3', 'promote_failed: 2', 'demote_failed: 1']
+    assert pd.lines_for_day(es, DAY) == [PH('bad_chunk', 3), PH('promote_failed', 2), PH('demote_failed', 1)]
 
 
 def test_ties_sorted_by_name():
     es = [entry('promote_failed'), entry('bad_chunk')]
-    assert pd.lines_for_day(es, DAY) == ['bad_chunk: 1', 'promote_failed: 1']
+    assert pd.lines_for_day(es, DAY) == [PH('bad_chunk', 1), PH('promote_failed', 1)]
 
 
 def test_day_boundaries_are_local_midnight():
     es = [entry('bad_chunk', '2026-11-19T23:59:59'), entry('bad_chunk', '2026-11-20T00:00:00'),
           entry('bad_chunk', '2026-11-20T23:59:59'), entry('bad_chunk', '2026-11-21T00:00:00')]
-    assert pd.lines_for_day(es, DAY) == ['bad_chunk: 2']
-    assert pd.lines_for_day(es, '2026-11-19') == ['bad_chunk: 1']
+    assert pd.lines_for_day(es, DAY) == [PH('bad_chunk', 2)]
+    assert pd.lines_for_day(es, '2026-11-19') == [PH('bad_chunk', 1)]
     assert pd.lines_for_day(es, '2026-11-22') == []
 
 
 def test_aware_timestamps_are_converted_to_tz():
     tz = dt.timezone(dt.timedelta(hours=-8))
     es = [entry('bad_chunk', '2026-11-21T03:00:00+00:00')]  # 19:00 on the 20th at -08:00
-    assert pd.lines_for_day(es, DAY, tz) == ['bad_chunk: 1']
+    assert pd.lines_for_day(es, DAY, tz) == [PH('bad_chunk', 1)]
     assert pd.lines_for_day(es, '2026-11-21', tz) == []
 
 
@@ -53,8 +57,8 @@ def test_naive_utc_timestamps_count_on_the_hosts_day():
     # arr-webhook stamps naive UTC; the queue's day is the host's (here -08:00)
     tz, utc = dt.timezone(dt.timedelta(hours=-8)), dt.timezone.utc
     es = [entry('bad_chunk', '2026-11-21T03:00:00'), entry('bad_chunk', '2026-11-21T09:00:00')]
-    assert pd.lines_for_day(es, DAY, tz, naive_tz=utc) == ['bad_chunk: 1']
-    assert pd.lines_for_day(es, '2026-11-21', tz, naive_tz=utc) == ['bad_chunk: 1']
+    assert pd.lines_for_day(es, DAY, tz, naive_tz=utc) == [PH('bad_chunk', 1)]
+    assert pd.lines_for_day(es, '2026-11-21', tz, naive_tz=utc) == [PH('bad_chunk', 1)]
 
 
 def test_tick_never_names_a_day_after_the_hosts_today(tmp_path):
@@ -65,11 +69,11 @@ def test_tick_never_names_a_day_after_the_hosts_today(tmp_path):
     sent = pd.tick(es, dt.datetime(2026, 11, 21, 2, 0, 0), str(tmp_path / 's.json'), env=ENV, post_fn=rec,
                    tz=tz, naive_tz=utc)
     assert sent == ['2026-11-19', '2026-11-20']
-    assert rec.calls == [('2026-11-19', ['bad_chunk: 1']), ('2026-11-20', ['bad_chunk: 1'])]
+    assert rec.calls == [('2026-11-19', [PH('bad_chunk', 1)]), ('2026-11-20', [PH('bad_chunk', 1)])]
 
 
 def test_day_accepts_a_date():
-    assert pd.lines_for_day([entry('bad_chunk')], dt.date(2026, 11, 20)) == ['bad_chunk: 1']
+    assert pd.lines_for_day([entry('bad_chunk')], dt.date(2026, 11, 20)) == [PH('bad_chunk', 1)]
 
 
 def test_info_kinds_other_categories_and_bad_rows_ignored():
@@ -88,7 +92,7 @@ def test_unclassified_folded_and_never_named():
     es = [entry('brand_new_kind'), entry('another_new_kind'), entry('promote_failed'),
           entry('x', summary='Some Title (2020) id=1')]
     lines = pd.lines_for_day(es, DAY)
-    assert lines == ['promote_failed: 1', 'unclassified alert kinds: 3']
+    assert lines == [PH('promote_failed', 1), 'unclassified alert kinds: 3']
     assert not any('new_kind' in ln or 'Title' in ln for ln in lines)
 
 
@@ -99,7 +103,7 @@ def test_ten_line_cap_folds_the_rest():
         es += [entry(k)] * (len(kinds) - i)  # distinct counts: 14, 13, ... 1
     lines = pd.lines_for_day(es, DAY)
     assert len(lines) == 10
-    assert lines[:9] == [f'{k}: {len(kinds) - i}' for i, k in enumerate(kinds[:9])]
+    assert lines[:9] == [PH(k, len(kinds) - i) for i, k in enumerate(kinds[:9])]
     assert lines[9] == f'other error kinds: {sum(range(1, 6))}'
 
 
@@ -136,7 +140,7 @@ def test_no_line_matches_the_receivers_private_check():
 
 def test_every_kind_name_passes_the_private_check_as_a_line():
     for k in pd.ERROR_KINDS:
-        assert not PRIVATE_RE.search(f'{k}: {pd.MAX_COUNT}'), k
+        assert not PRIVATE_RE.search(PH(k, pd.MAX_COUNT)), k
 
 
 def test_kind_sets_are_disjoint_and_well_formed():
@@ -172,13 +176,13 @@ def test_post_sends_the_documented_request():
         seen['method'] = req.get_method()
         return FakeResp(200)
 
-    assert pd.post('http://queue.invalid:1234/', 'tok', DAY, ['bad_chunk: 1'], opener=opener) is True
+    assert pd.post('http://queue.invalid:1234/', 'tok', DAY, [PH('bad_chunk', 1)], opener=opener) is True
     assert seen['url'] == 'http://queue.invalid:1234/api/digest-lines'
     assert seen['auth'] == 'Bearer tok'
     assert seen['timeout'] == 10
     assert seen['method'] == 'POST'
     import json
-    assert json.loads(seen['body']) == {'app': 'plex', 'day': DAY, 'lines': ['bad_chunk: 1'], 'needs_you': True}
+    assert json.loads(seen['body']) == {'app': 'plex', 'day': DAY, 'lines': [PH('bad_chunk', 1)], 'needs_you': True}
 
 
 def test_post_never_raises_and_never_logs_url_or_token(caplog):
@@ -201,7 +205,7 @@ def test_post_never_raises_and_never_logs_url_or_token(caplog):
 
     with caplog.at_level('DEBUG'):
         for op in (http_error, timeout, url_error, weird, server_error):
-            assert pd.post(url, token, DAY, ['bad_chunk: 1'], opener=op) is False
+            assert pd.post(url, token, DAY, [PH('bad_chunk', 1)], opener=op) is False
         assert pd.post(None, token, DAY, ['x'], opener=server_error) is False  # a bad url never raises either
     text = caplog.text
     assert 'secret-host' not in text and token not in text
@@ -240,7 +244,7 @@ def test_tick_posts_yesterday_and_today_only_when_there_are_lines(tmp_path):
     es = [entry('bad_chunk', '2026-11-20T10:00:00'), entry('restore_done', '2026-11-21T08:00:00'),
           entry('bad_chunk', '2026-11-19T10:00:00')]
     assert pd.tick(es, NOW, str(tmp_path / 's.json'), env=ENV, post_fn=rec) == ['2026-11-20']
-    assert rec.calls == [('2026-11-20', ['bad_chunk: 1'])]
+    assert rec.calls == [('2026-11-20', [PH('bad_chunk', 1)])]
 
 
 def test_tick_resends_only_on_change(tmp_path):
@@ -251,7 +255,7 @@ def test_tick_resends_only_on_change(tmp_path):
     assert pd.tick(es, NOW, st, env=ENV, post_fn=rec) == []  # same lines: not sent again
     es.append(entry('bad_chunk', '2026-11-21T08:30:00'))
     assert pd.tick(es, NOW, st, env=ENV, post_fn=rec) == ['2026-11-21']
-    assert [c[1] for c in rec.calls] == [['bad_chunk: 1'], ['bad_chunk: 2']]
+    assert [c[1] for c in rec.calls] == [[PH('bad_chunk', 1)], [PH('bad_chunk', 2)]]
 
 
 def test_failed_post_is_retried_next_tick(tmp_path):
@@ -350,3 +354,10 @@ def test_no_stale_kind_in_the_sets():
     kinds = literal | {k for d in dynamic for k in DYNAMIC[d]}
     stale = sorted(k for k in (pd.ERROR_KINDS | pd.INFO_KINDS) - kinds - {'alert_test'})
     assert not stale, f'in plex_digest.py but no longer sent by the tiering code: {stale}'
+
+
+def test_every_error_kind_has_a_short_distinct_phrase():
+    assert set(pd.PHRASES) == set(pd.ERROR_KINDS)
+    assert len(set(pd.PHRASES.values())) == len(pd.PHRASES)
+    for k, ph in pd.PHRASES.items():
+        assert ph.strip() and len(PH(k, pd.MAX_COUNT)) < 200, k

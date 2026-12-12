@@ -8,7 +8,7 @@ with "Authorization: Bearer {DIGEST_QUEUE_TOKEN}". At most 10 lines of 200 chara
 Only ERRORS go in. Every alert kind the tiering code can send is in ERROR_KINDS (something failed or a person must act)
 or INFO_KINDS (done, recovered, by design, retrying); tests/unit/test_plex_digest.py fails when a new kind is in neither.
 
-Privacy: a line is `<kind>: <count>` and nothing else (no ids, titles, paths, reasons). A kind in neither set is never
+Privacy: a line is `<phrase>: <count>` (a fixed phrase from PHRASES) and nothing else (no ids, titles, paths, reasons). A kind in neither set is never
 printed by name (an unknown name could carry anything); it is counted under "unclassified alert kinds". The queue
 refuses a line with an "@", a currency sign or word, an amount like 12.99 or six digits in a row, so counts are capped.
 Nothing here logs the URL or the token."""
@@ -55,6 +55,59 @@ ERROR_KINDS = frozenset({
     'tierfs_mount_dead',
     'weekly_failed',
 })
+
+# What the owner reads for each error kind in the email (no id, title, path or reason ever goes in these).
+PHRASES = {
+    'altmount_suspect': "AltMount failed an upload our own checks passed (title skipped tonight, not retried)",
+    'altmount_unreachable': "AltMount could not be reached during the nightly offload (runner retried)",
+    'arr_detach_unrecorded': "a title was detached from its arr but the detach was not recorded (runner dropped the tracking)",
+    'arr_detached_stuck': "a title detached from its arr could not be relinked (needs a look)",
+    'arr_guard_unmatched': "the arr guard could not match a file to an arr item (needs a look)",
+    'arr_import_stuck': "an arr import for an offloaded title stayed stuck (runner gave up waiting)",
+    'auto_switch_mapping_failed': "auto-switch of a player to the local copy failed: path mapping did not work",
+    'auto_switch_no_player_control': "auto-switch of a player to the local copy failed: no way to control the player",
+    'auto_switch_no_restore_path': "auto-switch of a player to the local copy failed: no restore path found",
+    'auto_switch_unconfirmed': "auto-switch of a player to the local copy was not confirmed",
+    'bad_chunk': "a read of an offloaded file hit a bad chunk (the runner may restore the local copy)",
+    'demote_failed': "offloading a title (demote) failed",
+    'demote_lock_held': "an offload (demote) has waited for hours on a busy file lock",
+    'history_shrunk': "the tiering history shrank unexpectedly (needs a look)",
+    'l_gone': "offloaded title's library file went missing (the runner asks the arr whether it was upgraded or deleted)",
+    'l_gone_mass': "many library files went missing at once (looks like a missing disk or a library move)",
+    'l_missing': "offloaded title's library file is missing and the arr cannot be asked",
+    'l_shuffle': "a library file was moved to another path while its stub still points at the old one",
+    'l_superseded_mass': "many titles lost their library file in one pass (none retired as upgraded)",
+    'local_file_damaged': "a local file failed its integrity check (marked damaged)",
+    'lost_file': "an offloaded title's file is lost and is not re-downloaded automatically",
+    'lost_l_missing': "a lost title's library file is missing during recovery",
+    'lost_no_way_back': "a lost title cannot be re-downloaded (no way back)",
+    'lost_recover_blocked': "a recovered copy reads fine but the library file cannot be put back (retried later)",
+    'mass_loss': "many titles were lost at once; re-downloads paused at the nightly limit",
+    'nzb_corrupt': "a stored NZB does not parse (the lost copy is judged by a read alone)",
+    'orphan_l_incomplete': "an orphan stub was kept because its library file is incomplete",
+    'promote_disk_full': "restoring a title (promote) stalled: not enough free disk space",
+    'promote_failed': "restoring a title (promote) failed",
+    'promote_lock_held': "a restore (promote) has waited for hours on a busy file lock",
+    'promote_short_remote': "restoring a title (promote) found the remote copy short (the runner may restore the local copy)",
+    'promote_stub_unrepairable': "restoring a title (promote) stalled: its stub is damaged and cannot be rebuilt",
+    'promote_stuck': "a restore (promote) has been running far too long",
+    'promote_worker_died': "the restore (promote) worker crashed",
+    'promote_write_error': "restoring a title (promote) stalled: could not write to the local disk",
+    'redownload_failed': "a re-download of a lost title failed (no arr item holds the file; retried later)",
+    'redownload_stalled': "a re-download of a lost title is stalled after repeated searches",
+    'register_failed': "registering an offloaded title failed",
+    'remote_read_fault': "an uploaded file read back wrong from AltMount (playback would fail too)",
+    'restore_failed': "restoring a title's local copy failed",
+    'restub_unreadable': "rebuilding a stub failed: the file could not be read",
+    'runner_crash_loop': "the tiering runner keeps crashing (files with a local head and tail still play)",
+    'slot_timeout': "a read of an offloaded file timed out waiting for a download slot",
+    'substitute_arr_unsettled': "a substitute copy never settled in the arr (runner gave up)",
+    'substitute_hash_failed': "building the hash for a substitute copy failed",
+    'substitute_hash_gave_up': "hashing a substitute copy failed repeatedly (the runner asks again, seldom)",
+    'substitute_plex_unsettled': "a substitute copy never showed up in Plex (runner gave up)",
+    'tierfs_mount_dead': "the tierfs mount stopped answering",
+    'weekly_failed': "the weekly tiering job failed (offloads stay blocked until it succeeds)",
+}
 
 # Done, recovered, by design, or retrying on its own.
 INFO_KINDS = frozenset({
@@ -132,7 +185,7 @@ def lines_for_day(entries, day, tz=None, naive_tz=None):
         keep = MAX_LINES - extra - 1
         other = sum(n for _, n in ranked[keep:])
         ranked = ranked[:keep]
-    out = [f'{k}: {min(n, MAX_COUNT)}' for k, n in ranked]
+    out = [f'{PHRASES[k]}: {min(n, MAX_COUNT)}' for k, n in ranked]
     if other:
         out.append(f'other error kinds: {min(other, MAX_COUNT)}')
     if unclassified:
