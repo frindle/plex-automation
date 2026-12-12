@@ -24,6 +24,7 @@ import os
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -575,11 +576,19 @@ class Stack:
     def rows(self):
         if not os.path.exists(self.db_path):
             return []
-        db = st.open_db(self.db_path)
-        try:
-            return st.list_files(db)
-        finally:
-            db.close()
+        # open_db's journal_mode pragma can get "database is locked" at once, without waiting, while a killed
+        # runner's write is being recovered: try again a few times before calling it a failure
+        for n in range(20):
+            try:
+                db = st.open_db(self.db_path)
+                try:
+                    return st.list_files(db)
+                finally:
+                    db.close()
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e) or n == 19:
+                    raise
+                time.sleep(0.5)
 
     def row(self, f):
         for r in self.rows():

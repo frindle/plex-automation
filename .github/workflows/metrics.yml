@@ -8,6 +8,11 @@ on:
     branches: [main]
     paths: ["metrics/**", "docker-compose.metrics.yml", ".github/workflows/metrics.yml"]
 
+# A newer push to the same branch or PR cancels this run (main always runs to the end).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   metrics:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('["self-hosted","unraid","job-{0}-{1}-metrics-{2}"]', github.run_id, github.run_attempt, strategy.job-index)) || 'ubuntu-latest' }}
