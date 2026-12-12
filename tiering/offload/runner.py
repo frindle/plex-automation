@@ -936,6 +936,7 @@ class Runner:
         self.promote_started: dict = {}  # id -> start time of a running promote
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
         self.replacing: set = set()  # ids a background replace is working on
+        self.stitching: set = set()  # ids a stitched-file follow-up is working on
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.damaged: dict = {}  # id -> [size, mtime_ns] of an L qualify found damaged (kept in kv)
         self.ops_seq = 0  # last events row read for alerts
@@ -3070,6 +3071,58 @@ class Runner:
         self._once("background_replace_failed", id, why=why, reason=str(res.reason)[:200])
         return False
 
+    def _stitched_pass(self, db, now):
+        """Follow-up of a live-stitched promote (kv `stitched_pending`: id -> {was, since}). The
+        file plays correctly but is a hybrid no release has the hash of, so a background replace
+        swaps a qualifying whole release in: Plex idle, no open reader, one try per
+        REPLACE_COOLDOWN_S (all in `_replace_one`). An entry goes when the row is replaced or
+        gone, or its sha256 is back to `was`. When nothing qualifies the stitched file stays,
+        one alert is raised, and the next try is after the cooldown.
+        Follow-up, not built: first look for a twin upload of the exact release and verify it
+        against `was` (qualify.find_twin compares sample bytes with the local file, which the
+        stitched stretch differs from, so it needs a manifest-based check)."""
+        pend = self._kv_get(db, "stitched_pending", {}) or {}
+        if not pend:
+            return
+        gone = []
+        for id, ent in pend.items():
+            row = self.state.get(db, id)
+            if row is None or row["state"] not in ("whole", "offloaded", "failed") \
+                    or row.get("sha256") == ent.get("was"):
+                gone.append(id)
+        if gone:
+            self._stitched_drop(db, gone)
+        if not self._replace_on() or not self.cfg.apply:
+            return
+        for id in pend:
+            with self.mu:
+                if id in gone or id in self.stitching or id in self.replacing \
+                        or id in self.promote_running or id in self.demote_running:
+                    continue
+                if not self._replace_due(db, id):
+                    continue
+                self.stitching.add(id)
+            self._spawn(lambda id=id: self._stitched_one(id))
+
+    def _stitched_one(self, id):
+        try:
+            if self._replace_one(id, "stitched"):
+                self._stitched_drop(self._open(), [id])
+                return
+            db = self._open()
+            if not self._replace_due(db, id):  # a try was used (not deferred): nothing qualified
+                self._once("stitched_no_release", id)
+        except Exception as e:  # noqa: BLE001
+            log.error("stitched follow-up %s raised %s", id, type(e).__name__)
+        finally:
+            with self.mu:
+                self.stitching.discard(id)
+
+    def _stitched_drop(self, db, ids):
+        drop = {str(i) for i in ids}
+        self.state.kv_update(db, "stitched_pending",
+                             lambda cur: {k: v for k, v in (cur or {}).items() if k not in drop}, {})
+
     def _replace_cooldown_clear(self, id):
         def drop(cur):
             return {k: v for k, v in (cur or {}).items() if k != str(id)}
@@ -3791,6 +3844,7 @@ class Runner:
         self._register(db, now)
         self._weekly(db, now)
         self._lost_pass(db, now)
+        self._stitched_pass(db, now)
         data, complete = self._read_plex(now)
         items = data["items"]
         if items is None:

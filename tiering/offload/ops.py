@@ -1675,13 +1675,17 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             return Result(False, "failed", step, "sha256 mismatch")
         if spans:
             # a live stitch rebuilt these stretches from another release; everything else is the
-            # original's (checked above). The file is now this one. No release has its hash, so
-            # its next qualify finds no exact NZB and the background replace swaps a whole
-            # release in.
+            # original's (checked above). The file is now this one and plays correctly, but no
+            # release has its hash. The follow-up is queued in kv `stitched_pending`; the runner
+            # pass drives it once nobody plays the file (a Plex-idle, no-open-reader background
+            # replace swaps a qualifying whole release in, and retries on its cooldown).
             rep = (livestitch.load_state(stub, id) or {}).get("report") or []
             if not st.update_if(db, id, "promoting", sha256=got):
                 raise _StateMoved("row left state promoting before the stitched sha256 was kept")
             st.log_event(db, id, "stitched", {"ranges": spans, "was": row["sha256"], "report": rep})
+            st.kv_update(db, "stitched_pending",
+                         lambda cur: {**(cur or {}), str(id): {"was": row["sha256"], "since": time.time()}},
+                         {})
             row["sha256"] = got
         _record(db, id, 2, "promoting", after_step)
         step = 2
