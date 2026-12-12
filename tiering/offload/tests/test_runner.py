@@ -882,7 +882,7 @@ def test_load_deps_passes_path_map_and_no_stub_root(tmp_path, monkeypatch):
     pkg = runner.__package__
     ops = types.ModuleType(f"{pkg}.ops")
     ops.demote = lambda db, row, **kw: got.update(demote=kw)
-    ops.promote = lambda db, id, reader, **kw: got.update(promote=kw)
+    ops.promote = lambda db, id, reader, **kw: got.update(promote=kw) or types.SimpleNamespace(ok=False)
     alt = types.ModuleType(f"{pkg}.altmount")
     alt.WebDavReader = lambda: "reader"
     monkeypatch.setitem(sys.modules, f"{pkg}.ops", ops)

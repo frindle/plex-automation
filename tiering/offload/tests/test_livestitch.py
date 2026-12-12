@@ -87,7 +87,7 @@ class FakeRescue:
         return [self.row["head_len"] + self.taken * self.cs] if self.taken is not None else []
 
     def finished(self):
-        ready = not self.straddle or self.taken + 1 in self.done
+        ready = self.taken is not None and (not self.straddle or self.taken + 1 in self.done)
         if self.taken is not None and not self.wrote and not self.err and ready:
             lo, hi = self.span()
             undo, edges = [], []
