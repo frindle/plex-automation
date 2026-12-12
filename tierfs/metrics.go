@@ -8,6 +8,40 @@ import (
 )
 
 var ttfbBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10}
+var waitBuckets = []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60}
+
+// hist is a Prometheus histogram of durations, safe for concurrent use. Its bucket bounds
+// (at most 8) are passed to observe and write, so a zero Metrics works.
+type hist struct {
+	count  atomic.Int64
+	sumNS  atomic.Int64
+	counts [9]atomic.Int64 // non-cumulative, last is +Inf
+}
+
+func (h *hist) observe(bounds []float64, d time.Duration) {
+	h.count.Add(1)
+	h.sumNS.Add(int64(d))
+	s := d.Seconds()
+	for i, b := range bounds {
+		if s <= b {
+			h.counts[i].Add(1)
+			return
+		}
+	}
+	h.counts[len(bounds)].Add(1)
+}
+
+func (h *hist) write(w io.Writer, bounds []float64, name, help string) {
+	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s histogram\n", name, help, name)
+	var cum int64
+	for i, b := range bounds {
+		cum += h.counts[i].Load()
+		fmt.Fprintf(w, "%s_bucket{le=\"%g\"} %d\n", name, b, cum)
+	}
+	cum += h.counts[len(bounds)].Load()
+	fmt.Fprintf(w, "%s_bucket{le=\"+Inf\"} %d\n", name, cum)
+	fmt.Fprintf(w, "%s_sum %g\n%s_count %d\n", name, float64(h.sumNS.Load())/1e9, name, h.count.Load())
+}
 
 // Metrics holds the process-wide counters, exposed on /metrics.
 type Metrics struct {
@@ -34,25 +68,16 @@ type Metrics struct {
 	// BgLeft reports the bytes of the daily background budget left. It is asked at every scrape.
 	BgLeft func() int64
 
-	ttfbCount   atomic.Int64
-	ttfbSumNS   atomic.Int64
-	ttfbBuckets [9]atomic.Int64 // non-cumulative, last is +Inf
+	ttfb hist // remote time to first byte
+	wait hist // how long a player read waited for the promote
 }
+
+// ObserveWait records how long a player read waited for the promote (any outcome).
+func (m *Metrics) ObserveWait(d time.Duration) { m.wait.observe(waitBuckets, d) }
 
 // ObserveTTFB records the time from sending a remote request to its response
 // headers.
-func (m *Metrics) ObserveTTFB(d time.Duration) {
-	m.ttfbCount.Add(1)
-	m.ttfbSumNS.Add(int64(d))
-	s := d.Seconds()
-	for i, b := range ttfbBuckets {
-		if s <= b {
-			m.ttfbBuckets[i].Add(1)
-			return
-		}
-	}
-	m.ttfbBuckets[len(ttfbBuckets)].Add(1)
-}
+func (m *Metrics) ObserveTTFB(d time.Duration) { m.ttfb.observe(ttfbBuckets, d) }
 
 func (m *Metrics) bgLeft() int64 {
 	if m.BgLeft == nil {
@@ -87,14 +112,6 @@ func (m *Metrics) WriteProm(w io.Writer) {
 	g("tierfs_fill_stalls_total", "counter", "Player reads served from the remote because the promote made no progress.", m.FillStalls.Load())
 	g("tierfs_pending_zero_runs_total", "counter", "Chunks of a pending manifest served with a zero run after a second fetch.", m.PendingZeroRuns.Load())
 	g("tierfs_manifests", "gauge", "Valid manifests currently loaded.", m.Manifests.Load())
-	const h = "tierfs_remote_ttfb_seconds"
-	fmt.Fprintf(w, "# HELP %s Time to first byte (response headers) of remote requests.\n# TYPE %s histogram\n", h, h)
-	var cum int64
-	for i, b := range ttfbBuckets {
-		cum += m.ttfbBuckets[i].Load()
-		fmt.Fprintf(w, "%s_bucket{le=\"%g\"} %d\n", h, b, cum)
-	}
-	cum += m.ttfbBuckets[len(ttfbBuckets)].Load()
-	fmt.Fprintf(w, "%s_bucket{le=\"+Inf\"} %d\n", h, cum)
-	fmt.Fprintf(w, "%s_sum %g\n%s_count %d\n", h, float64(m.ttfbSumNS.Load())/1e9, h, m.ttfbCount.Load())
+	m.ttfb.write(w, ttfbBuckets, "tierfs_remote_ttfb_seconds", "Time to first byte (response headers) of remote requests.")
+	m.wait.write(w, waitBuckets, "tierfs_wait_seconds", "How long player reads waited for the promote, whatever the outcome.")
 }

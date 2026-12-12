@@ -537,6 +537,41 @@ def _arrs_from_env(cfg: Config):
     return arrs
 
 
+# Test only: a stretch "gone from Usenet" on one real file, so a live stitch can be watched.
+TEST_DEAD_FILE = "/state/test-dead.json"
+
+
+def _test_dead(id, path=None) -> list:
+    """The byte ranges TEST_DEAD_FILE (or TIERING_TEST_DEAD_FILE) lists for row `id`:
+    {"<row id>": [[lo, hi], ...]}. No file, a bad file or no entry: [] (the normal case)."""
+    path = path or os.environ.get("TIERING_TEST_DEAD_FILE") or TEST_DEAD_FILE
+    try:
+        with open(path) as f:
+            spans = json.load(f).get(id) or []
+        return [(int(lo), int(hi)) for lo, hi in spans if int(hi) > int(lo) >= 0]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
+class _ZeroRanges:
+    """A reader that answers zeros inside `spans`, as AltMount does for articles that are gone.
+    Everything else goes to the real reader."""
+
+    def __init__(self, inner, spans):
+        self.inner, self.spans = inner, spans
+
+    def read_range(self, remote, off, n):
+        b = self.inner.read_range(remote, off, n)
+        for lo, hi in self.spans:
+            a, z = max(lo, off), min(hi, off + len(b))
+            if a < z:
+                b = b[:a - off] + bytes(z - a) + b[z - off:]
+        return b
+
+    def __getattr__(self, k):
+        return getattr(self.inner, k)
+
+
 def _live_stitch(cfg):
     """A LiveStitch for one promote, or None when it is off (TIERING_LIVE_STITCH=0, or a test
     qualify factory)."""
@@ -621,8 +656,12 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         rescue = _live_stitch(cfg) if apply else None
         if rescue is not None:
             kw["rescue"] = rescue.make
-        res = ops.promote(db, row["id"], reader, apply=apply, manifest_dir=cfg.manifests,
-                          path_map=cfg.path_map, **kw)
+        dead = _test_dead(row["id"])
+        if dead:
+            log.warning("promote %s: TEST, %d stretch(es) read as gone (%s)", row["id"], len(dead),
+                        os.environ.get("TIERING_TEST_DEAD_FILE") or TEST_DEAD_FILE)
+        res = ops.promote(db, row["id"], _ZeroRanges(reader, dead) if dead else reader,
+                          apply=apply, manifest_dir=cfg.manifests, path_map=cfg.path_map, **kw)
         if rescue is not None and res.ok:
             rescue.release(db)
         return res

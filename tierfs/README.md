@@ -137,7 +137,8 @@ file).
 `tierfs_wait_failed_total`, `tierfs_want_events_total`,
 `tierfs_bytes_remote_background_total`, `tierfs_bytes_remote_other_total`,
 `tierfs_bg_budget_refused_total`, `tierfs_bg_budget_left_bytes`, `tierfs_fill_stalls_total`, `tierfs_paused_remote_reads_total`, `tierfs_pending_zero_runs_total`,
-`tierfs_manifests` and the histogram `tierfs_remote_ttfb_seconds`.
+`tierfs_manifests` and the histograms `tierfs_remote_ttfb_seconds` and `tierfs_wait_seconds` (how long a
+player read waited for the promote; a wait of 3 s or more is also logged with the row id and offset).
 
 ## Running it
 
