@@ -321,6 +321,27 @@ def test_rebuild_writes_the_stretch_lists_it_and_keeps_the_patched_byte(stub):
     assert picks == [None]
 
 
+def test_the_release_is_picked_before_the_chunks_around_the_stretch_are_local(stub):
+    # the pick takes minutes on the real system: it must not wait for the promote to fill
+    # what the stretch reads around it, only the rebuild does
+    picked = threading.Event()
+
+    def pick(remote=None):
+        picked.set()
+        return BytesReader(os.urandom(SIZE)), "/r/other.mkv"
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build)
+    try:
+        assert r.take(4)
+        assert picked.wait(5.0)  # nothing around the stretch is local yet
+        assert r.pending() and ls.applied(stub.path, ID) == []
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
 def test_a_rebuild_stopped_while_patching_resumes_from_the_original_bytes(stub):
     A, B = 5 * KIB, 7 * KIB
     with open(stub.path, "r+b") as f:  # the stopped run had patched already

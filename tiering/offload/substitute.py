@@ -406,6 +406,13 @@ def choose(db, row, d: Deps, apply=True) -> dict:
         if not apply:
             return None
         title = (rel.title if rel is not None else row.get("release_name")) or "release"
+        t0 = time.monotonic()
+        no = _accept(title, raw)
+        log.info("substitute %s: %s %s in %.0f s", id[:8], title,
+                 "taken" if no is None else f"not taken ({no})", time.monotonic() - t0)
+        return no
+
+    def _accept(title, raw):
         remote = job = None
         try:
             remote = d.importer.import_nzb(raw, title)
@@ -432,6 +439,12 @@ def choose(db, row, d: Deps, apply=True) -> dict:
                 "size": [mine.get("size"), new.get("size")]})
         return no
 
+    def stat(raw, what):
+        t0 = time.monotonic()
+        v = d.stat_raw(raw)
+        log.info("substitute %s: articles of %s: %s (%.0f s)", id[:8], what, v, time.monotonic() - t0)
+        return v
+
     dead_planned, planned_ids = False, frozenset()
     p2 = row.get("nzb_path2")
     if p2:
@@ -445,7 +458,7 @@ def choose(db, row, d: Deps, apply=True) -> dict:
             if not planned_ids or planned_ids & own:
                 dead_planned = True  # no ids, or the same upload: not an alternative
             else:
-                v = d.stat_raw(raw)
+                v = stat(raw, "the planned alternative")
                 no = accept(None, raw) if v == "ok" and d.probe else None
                 if v == "ok" and no is None:
                     return {"ok": True, "source": "planned", "nzb": raw, "path": p2,
@@ -472,7 +485,7 @@ def choose(db, row, d: Deps, apply=True) -> dict:
         st.kv_set(db, key, d.clock() - max(0.0, d.cooldown_s - SEARCH_FAULT_RETRY_S))
 
     def verify(raw):
-        v = d.stat_raw(raw)
+        v = stat(raw, "a candidate")
         return True if v == "ok" else (False if v == "missing" else None)
 
     kw = {}

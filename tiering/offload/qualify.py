@@ -49,6 +49,7 @@ from dataclasses import replace
 import io
 import json
 import os
+import random
 import re
 import tempfile
 import threading
@@ -64,7 +65,7 @@ from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFail
                       read_archived, title_matches, edition_of, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, base_title, episode_nzb, episode_span,
                       pack_matches)
-from .nntp_stat import NntpUnavailable, ProviderCfg
+from .nntp_stat import NntpUnavailable, ProviderCfg, iter_nzb_ids
 from .usenet_read import CannotTell, UsenetFile
 from . import rar_peek
 
@@ -403,6 +404,50 @@ def stat_nzb_bytes(raw: bytes, providers, tmp_dir: str, dead: dict | None = None
             pass
 
 
+LIVE_STAT_SAMPLE = 2000  # articles a live pick STATs of a candidate, spread over the whole file
+
+
+def stat_sample(raw: bytes, providers, tmp_dir: str, dead: dict | None = None,
+                n: int = LIVE_STAT_SAMPLE) -> str:
+    """``stat_status`` on n of the NZB's articles taken at random, for a live pick: every article
+    of a 70 GB file takes minutes per provider, and a viewer waits. A loss spread over the file
+    shows in the sample; a short run of lost articles may not, and then the rebuild's read of it
+    fails as any other read would. ``providers`` are ``nntp_stat.Checker``s (``check_ids``)."""
+    dead = {} if dead is None else dead
+    os.makedirs(tmp_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".stat-", suffix=".nzb")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        ids = list(iter_nzb_ids(tmp))
+    except (ParseError, EOFError, zlib.error):  # not an NZB at all: as good as a dead one
+        return "missing"
+    except Exception:  # noqa: BLE001  # a disk fault says nothing about the articles
+        return "unchecked"
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    if not ids:
+        return "missing"
+    pick = ids if len(ids) <= n else random.sample(ids, n)
+    for label, fn in providers:
+        if label in dead:
+            return "unchecked"
+        try:
+            out = fn.check_ids(pick)
+        except NntpUnavailable as e:
+            if e.kind in _SOFT:
+                dead[label] = e.kind
+            return "unchecked"
+        except Exception:  # noqa: BLE001  # any other fault: not asked
+            return "unchecked"
+        if out["total"] == 0 or out["missing"]:
+            return "missing"
+    return "ok"
+
+
 def present(providers) -> tuple:
     """The providers that are set up. With TIERING_SINGLE_PROVIDER the secondary is None
     and every check runs on the primary alone."""
@@ -668,6 +713,9 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             note += f" (no {src_res}p alternative: {best}p is the last resort)"
     elif unsure:
         note = "restore path unchecked (an indexer or NZB did not answer)"
+    elif dead and unfit:  # both: a note naming only one would hide the other
+        note = (f"alternatives found but none can be restored: no NZB or articles gone ({dead}), "
+                f"not the same cut with the same sound ({unfit})")
     elif dead:
         note = f"alternatives found but none can be restored: no NZB or articles gone ({dead})"
     elif unfit:

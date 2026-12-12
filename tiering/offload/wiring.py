@@ -24,6 +24,7 @@ Environment (all read by the client constructors, none logged):
 """
 from __future__ import annotations
 
+import functools
 import importlib
 import logging
 import os
@@ -157,9 +158,14 @@ def altmount_ok_from_env(env=None):
     return ok
 
 
-def substitute_deps(cfg, env=None, short_lived=False):
+LIVE_MAX_REFUSED = 6  # a live stitch tries this many imports before it gives up (the background swap: 3)
+
+
+def substitute_deps(cfg, env=None, short_lived=False, live=False):
     """The live substitute's dependencies (`substitute.Deps`) on the shared clients.
-    `short_lived`: the caller's process ends soon, so the hash build is left to the runner."""
+    `short_lived`: the caller's process ends soon, so the hash build is left to the runner.
+    `live`: for a live stitch, which a viewer waits on: a candidate's articles are checked by a
+    sample (`qualify.stat_sample`), not one by one, and more candidates are tried."""
     e = dict(os.environ if env is None else env)
     c = clients(e)
     qualify, sub, nz, ops, notify, probe = (
@@ -168,6 +174,8 @@ def substitute_deps(cfg, env=None, short_lived=False):
     dead: dict = {}
 
     def stat_raw(raw):
+        if live:
+            return qualify.stat_sample(raw, providers, c.archive, dead)
         return qualify.stat_nzb_bytes(raw, providers, c.archive, dead)
 
     return sub.Deps(
@@ -178,7 +186,8 @@ def substitute_deps(cfg, env=None, short_lived=False):
         notify=notify.notify_from_env(), arr=notify.arr_sync_from_env(),
         manifest_dir=cfg.manifests,
         tierfs_mount=cfg.tierfs_mount, path_map=cfg.path_map,
-        fit=qualify.Fit, probe=probe.probe_bytes, spawn=sub.no_spawn if short_lived else None,
+        fit=functools.partial(qualify.Fit, max_refused=LIVE_MAX_REFUSED) if live else qualify.Fit,
+        probe=probe.probe_bytes, spawn=sub.no_spawn if short_lived else None,
         reads=read_counter(e),
         open_holders=lambda path: _mod("ops").scan_open_holders(path, ignore_comm=()),
         plex=_mod("plex_watch").WatchState() if e.get("PLEX_URL") and e.get("PLEX_TOKEN") else None,

@@ -593,7 +593,7 @@ class LiveStitch:
     def _deps(self):
         if self.d is None:
             from . import wiring
-            self.d = wiring.substitute_deps(self.cfg)
+            self.d = wiring.substitute_deps(self.cfg, live=True)
         return self.d
 
     def pick(self, remote=None):
@@ -610,14 +610,24 @@ class LiveStitch:
             except Exception as e:  # noqa: BLE001  # gone from AltMount: pick again
                 log.warning("live stitch: the stored release cannot be read (%s); picking again",
                             type(e).__name__)
+        t0 = time.monotonic()
         db = st.open_existing_db(self.cfg.db)
         try:
             row = st.get(db, self.id) or self.row
+            log.info("live stitch of %s: picking a release to rebuild from%s", self.id[:8],
+                     " (the planned alternative first)" if row.get("nzb_path2") else "")
             res = sub.choose(db, row, d, apply=True)
         finally:
             db.close()
+        took = time.monotonic() - t0
         if not res.get("ok") or not res.get("remote"):
-            raise livestitch.RescueError(f"no release to rebuild from: {res.get('reason')}")
+            why = "; ".join(f"{k} ({n})" for k, n in (res.get("why") or {}).items())
+            for r in res.get("rejected") or []:
+                log.info("live stitch of %s: not taken: %s: %s", self.id[:8], r.get("title") or "?", r.get("why"))
+            raise livestitch.RescueError(f"no release to rebuild from after {took:.0f} s: {res.get('reason')}"
+                                         + (f" (dropped: {why})" if why else ""))
+        log.info("live stitch of %s: picked %s (%s) in %.0f s", self.id[:8], res.get("title") or "?",
+                 res.get("source"), took)
         self.used.append(res["remote"])
         return d.reader, res["remote"]
 

@@ -488,6 +488,9 @@ class Rescue:
 
     def _main(self):
         try:
+            # the release to rebuild from first: its search, import and probe take minutes, and
+            # the promote spends that time filling what the stretch reads around it (`need`)
+            self._source()
             while not self._stop.is_set():
                 with self._cv:
                     job = next((j for j in self._jobs if j["state"] in ("wait", "building")
