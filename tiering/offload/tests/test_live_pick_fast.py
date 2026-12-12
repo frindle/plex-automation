@@ -91,7 +91,7 @@ def test_the_note_names_both_dead_and_refused_alternatives():
     assert "articles gone (1)" in sc["note"] and "same sound (1)" in sc["note"]
 
 
-def test_a_live_pick_that_finds_nothing_says_why(monkeypatch, caplog):
+def test_a_live_pick_that_finds_nothing_says_why(monkeypatch, caplog, tmp_path):
     """12-12: the stitch gave up with "articles gone (1)" and nothing else; the refusals are now
     in its message and each release turned down is logged."""
     import logging
@@ -115,7 +115,8 @@ def test_a_live_pick_that_finds_nothing_says_why(monkeypatch, caplog):
         "ok": False, "reason": "no usable release found: x",
         "why": {"articles gone": 1, "it cannot be imported or read (ImportFailed)": 3},
         "rejected": [{"title": "Rel-A", "why": "articles gone"}]})
-    live = R.LiveStitch(SimpleNamespace(db="unused"))
+    alerts = tmp_path / "alerts.jsonl"
+    live = R.LiveStitch(SimpleNamespace(db="unused", alerts=str(alerts), alert_channel=None))
     live.d = SimpleNamespace()  # no clients built
     live.id, live.row = rid, {"id": rid}
     caplog.set_level(logging.INFO, logger="tiering.runner")
@@ -124,6 +125,19 @@ def test_a_live_pick_that_finds_nothing_says_why(monkeypatch, caplog):
     assert "articles gone (1)" in str(e.value)
     assert "it cannot be imported or read (ImportFailed) (3)" in str(e.value)
     assert "not taken: Rel-A: articles gone" in caplog.text
+    # 12-12 (Penn: be told sooner): the first pick alerts at once, minutes before the viewer gets
+    # there; a second pick of the same promote does not alert again
+    with pytest.raises(ls.RescueError):
+        live.pick()
+    import json
+    recs = [json.loads(x) for x in alerts.read_text().splitlines()]
+    assert [(r["kind"], r["id"]) for r in recs] == [("live_rebuild_started", rid)]
+    # the rebuild giving up is the second alert, with why
+    resc = live.make({"id": rid, "head_len": 0, "size": 10, "tail_len": 0}, str(tmp_path / "s.mkv"),
+                     str(tmp_path / "s.fill"), 4, 1, None)
+    resc._on_error(ls.RescueError("no release to rebuild from"))
+    recs = [json.loads(x) for x in alerts.read_text().splitlines()]
+    assert recs[-1]["kind"] == "live_rebuild_failed" and "no release" in recs[-1]["reason"]
 
 
 def test_the_live_deps_sample_the_articles_and_try_more_releases(monkeypatch):

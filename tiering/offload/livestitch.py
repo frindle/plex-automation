@@ -245,7 +245,7 @@ class Rescue:
     are made one, so none waits for a chunk only a later one writes."""
 
     def __init__(self, row, stub, fpath, chunk_size, n_chunks, pick, want=None, encoder=None,
-                 plan=None, build=None):
+                 plan=None, build=None, on_error=None):
         self.id, self.stub, self.fpath = row["id"], stub, fpath
         self.cs, self.n = chunk_size, n_chunks
         self.start, self.end = row["head_len"], row["size"] - row["tail_len"]
@@ -254,6 +254,7 @@ class Rescue:
         self.local_head = row.get("punch_lo") or self.start  # seams beside the head and tail are local
         self.local_tail = row.get("punch_hi") or self.end
         self._pick, self._want, self._enc = pick, want, encoder
+        self._on_error = on_error  # told why when the rebuild gives up (an alert), never raises into it
         self._plan, self._build = plan or sx.plan, build or sx.build_chunk
         self.work = work_dir(stub, self.id)
         self._cv = threading.Condition()
@@ -510,6 +511,11 @@ class Rescue:
             with self._cv:
                 self._err = e
                 self._cv.notify_all()
+            if self._on_error is not None:
+                try:
+                    self._on_error(e)
+                except Exception as e2:  # noqa: BLE001  # a lost alert never hides the failure
+                    log.warning("live stitch alert not sent: %s", type(e2).__name__)
 
     def _one(self, job):
         # 1. the release to rebuild from (one for every stretch of this file)

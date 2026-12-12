@@ -286,12 +286,12 @@ def _build(S, c):
     return lo, b"\xaa" * (hi - lo), {}
 
 
-def _rescue(stub, picks, encoder=("libx264", "veryfast"), build=_build):
+def _rescue(stub, picks, encoder=("libx264", "veryfast"), build=_build, on_error=None):
     def pick(remote=None):
         picks.append(remote)
         return BytesReader(os.urandom(SIZE)), remote or "/r/other.mkv"
     return ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=encoder,
-                     plan=_plan, build=build)
+                     plan=_plan, build=build, on_error=on_error)
 
 
 def _wait(r, s=10.0):
@@ -569,7 +569,8 @@ def test_a_failed_gpu_encode_is_tried_again_before_the_stretch_gives_up(stub, mo
         if n[0] <= fails:
             raise sx.ToolError("ffmpeg failed: no free encode session")
         return _build(S, c)
-    r = _rescue(stub, [], encoder=enc, build=build)
+    told = []
+    r = _rescue(stub, [], encoder=enc, build=build, on_error=told.append)
     try:
         assert r.take(4)
         r.seen(set(range(14)) - {4})
@@ -579,6 +580,7 @@ def test_a_failed_gpu_encode_is_tried_again_before_the_stretch_gives_up(stub, mo
     finally:
         r.close()
     if ok:
-        assert r.error() is None and ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+        assert r.error() is None and ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)] and not told
     else:
         assert isinstance(r.error(), sx.ToolError) and not ls.applied(stub.path, ID)
+        assert told == [r.error()]  # the alert hook hears of it once
