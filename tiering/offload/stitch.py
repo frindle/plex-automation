@@ -156,6 +156,31 @@ def pack_interval(ts: int, blocks: list, avail: int):
     return c + (void(rem) if rem else b"")
 
 
+def interval_blob(ts: int, vtn: int, vpk_i: list, aux_i: list, avail: int):
+    """(the cue interval packed into exactly `avail` bytes or None, its blocks): the video packets vpk_i
+    [(ticks, key, data)] with the other tracks' aux_i [(track, ticks, data, dur)] between them by time"""
+    ax = sorted(aux_i, key=lambda z: z[1])
+    blocks, j = [], 0
+    for t_, key, data in vpk_i:
+        while j < len(ax) and ax[j][1] <= t_:
+            blocks.append(block_bytes(ax[j][0], ax[j][1] - ts, True, ax[j][2], ax[j][3]))
+            j += 1
+        blocks.append(block_bytes(vtn, t_ - ts, key, data))
+    blocks += [block_bytes(x[0], x[1] - ts, True, x[2], x[3]) for x in ax[j:]]
+    return pack_interval(ts, blocks, avail), blocks
+
+
+def copy_overflow(ivs, vtn, vpk, aux_by):
+    """None when the copied picture fits every cue interval, else (interval, bytes over): the copy has
+    no rate to lower, so one interval over its room means the picture must be encoded instead"""
+    for i, iv in enumerate(ivs):
+        avail = iv["end_pos"] - iv["pos"]
+        blob, blocks = interval_blob(iv["t"], vtn, vpk[i], aux_by[i], avail)
+        if blob is None:
+            return i, len(cluster_bytes(iv["t"], blocks)) - avail
+    return None
+
+
 def block_index(buf, base):
     """[(cluster_pos, cluster_data_pos, block_element_pos, track, abs_ticks)] of the clusters in buf, with
     absolute positions when buf starts at file offset base"""
@@ -1709,7 +1734,12 @@ def plan(a, rep, work):
     vpk = None
     rate_info = {}
     chunks = []
-    if strat[vt["number"]]["strategy"] == "copy":
+    if strat[vtn]["strategy"] == "copy":
+        over = copy_overflow(ivs, vtn, copy_pk[vtn], aux_by)
+        if over:
+            strat[vtn]["strategy"] = "encode"
+            strat[vtn]["notes"].append("copy not used: interval %d of the copied picture is %d bytes over its room" % over)
+    if strat[vtn]["strategy"] == "copy":
         vpk = copy_pk[vt["number"]]
         chunks = [dict(i0=i0, i1=i1) for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)]
     else:
@@ -1805,27 +1835,29 @@ def build_chunk(S, c):
     for i in range(i0, i1):
         iv = ivs[i]
         avail = iv["end_pos"] - iv["pos"]
-        br, tries = (0 if S.copy_video else ch["bps"]), 0
+        tries, br = 0, (0 if S.copy_video else ch["bps"])
+        extra = len(S.end_extra) if i == len(ivs) - 1 else 0  # the original's parameter sets: not shrinkable
         while True:
-            ax = sorted(S.aux_by[i], key=lambda z: z[1])
-            blocks, j = [], 0
-            for t_, key, data in vpk[i]:
-                while j < len(ax) and ax[j][1] <= t_:
-                    blocks.append(block_bytes(ax[j][0], ax[j][1] - iv["t"], True, ax[j][2], ax[j][3]))
-                    j += 1
-                blocks.append(block_bytes(vtn, t_ - iv["t"], key, data))
-            blocks += [block_bytes(x[0], x[1] - iv["t"], True, x[2], x[3]) for x in ax[j:]]
-            blob = pack_interval(iv["t"], blocks, avail)
+            blob, blocks = interval_blob(iv["t"], vtn, vpk[i], S.aux_by[i], avail)
             if blob:
                 break
             tries += 1
+            used = len(cluster_bytes(iv["t"], blocks))
+            vbytes = sum(len(d_) for _t, _k, d_ in vpk[i]) - extra
             if S.copy_video or tries > MAX_RETRY:
-                raise Refuse("interval %d needs %d bytes, has %d (copy or %d retries)" % (
-                    i, len(cluster_bytes(iv["t"], blocks)), avail, MAX_RETRY))
-            br *= 0.8
-            one = S.tmp("iv_%d.mkv" % i)
+                raise Refuse("interval %d needs %d bytes, has %d (picture %d, other tracks %d; copy or %d retries)" % (
+                    i, used, avail, vbytes, sum(len(x[2]) for x in S.aux_by[i]), MAX_RETRY))
             k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
-            S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, br, br * 1.1, br * 0.5, [],
+            dur_i = (k1 - k0) / float(S.fps)
+            room_v = vbytes - (used - avail)
+            if room_v <= 0 or dur_i <= 0:
+                raise Refuse("interval %d has no room for its picture (%d bytes over)" % (i, used - avail))
+            # this interval alone again: the rate it was asked for, scaled by how far its picture
+            # missed the room (the encoder misses short intervals by more than a fixed step covers),
+            # and always at least 15% lower, so the retries converge
+            br *= min(0.85, 0.9 * room_v / vbytes)
+            one = S.tmp("iv_%d.mkv" % i)
+            S.timed(video_cmd(S.v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5, [],
                               one, frames=k1 - k0))
             vpk[i] = vpackets(S, one, S.target[k0:k1])
             _rm_quiet(one)

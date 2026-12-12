@@ -528,10 +528,13 @@ class Rescue:
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
                             video_preset=preset, out=self.work, subs=subs)
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
-        rep: dict = {}
         t0 = time.monotonic()
-        S = self._plan(a, rep, os.path.join(self.work, "work"))  # may refuse: nothing written yet
+        S = self._plan(a, {}, os.path.join(self.work, "work"))  # may refuse: nothing written yet
         S.placed_v = []
+        log.info("live stitch of %s: planned in %.0f s, %s", self.id[:8], time.monotonic() - t0,
+                 "; ".join("%s %s %s%s" % (t.get("type"), t.get("codec"), t.get("strategy"),
+                                           " (%s)" % ", ".join(t["notes"]) if t.get("notes") else "")
+                           for t in getattr(S, "strat", {}).values()) or "no tracks")
         with self._cv:
             for x in self._jobs:
                 if x is not job and x["state"] == "applied" and any(job["A"] <= p < job["B"] for p, _b in x["undo"]):
@@ -678,11 +681,14 @@ class Rescue:
 
     def _source(self):
         if self._src is None:
+            t0 = time.monotonic()
             if self._src_remote:  # resume: the same release, or another one when it is gone
                 reader, remote = self._pick(remote=self._src_remote)
             else:
                 reader, remote = self._pick()
             size = int(reader.size(remote))
+            log.info("live stitch of %s: the release to rebuild from is ready in %.0f s", self.id[:8],
+                     time.monotonic() - t0)
             with self._writing():
                 self._serve = _Serve(reader, remote, size)
                 self._src = (reader, remote)
