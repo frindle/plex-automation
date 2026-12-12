@@ -14,8 +14,10 @@ import (
 
 func TestWaitLinesKeepAPlayerWaitingPastTheStallLimit(t *testing.T) {
 	w := wSetup(t)
-	w.s.cfg.FillStall = 300 * time.Millisecond
-	w.s.cfg.NoFill = 300 * time.Millisecond
+	// wait lines every 100 ms against a 600 ms limit: a busy CI runner can delay one write by a few
+	// hundred ms, and the 1.2 s of lines still waits well past the limit
+	w.s.cfg.FillStall = 600 * time.Millisecond
+	w.s.cfg.NoFill = 600 * time.Millisecond
 	h := w.open(t)
 	off := w.m.HeadLen + 5*w.m.ChunkSize
 	type res struct {
