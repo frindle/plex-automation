@@ -2,12 +2,22 @@
 # rebuilds a stretch no copy has from another release, tiering/offload/livestitch.py) use an NVIDIA GPU. The GPU is
 # shared, not assigned: Plex and every other container keep using it, nothing is reserved, and tiering only opens
 # an encode session for the few seconds a rebuild runs. When the GPU cannot open one (busy, or no GPU), the
-# rebuild runs on the CPU. Needs the NVIDIA container runtime (Unraid: the Nvidia Driver plugin); without it the
-# container does not start, so load this file only on a host that has it:
+# rebuild runs on the CPU. Needs the NVIDIA driver on the host (Unraid: the Nvidia Driver plugin), not the NVIDIA
+# container runtime: its start hook and CDI both keep this container from starting, because tierfs's mount dir is
+# bound rshared. So nothing is injected at start: the container may use the NVIDIA devices, sees the host's driver
+# libraries read-only, and makes the device nodes and library links itself (tiering/offload/gpu.py). Load it with
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.tiering.yml:docker-compose.tiering-gpu.yml
+# and set TIERING_NVIDIA_UVM_MAJOR to nvidia-uvm's major on the host (`awk '$2=="nvidia-uvm"{print $1}'
+# /proc/devices`, digits only: Docker refuses any other rule and tiering would not start). The major is given out
+# when the module loads, so `docker logs tiering` says when it changed.
 services:
   tiering:
-    runtime: nvidia
+    device_cgroup_rules:
+      - "c 195:* rwm"                                      # nvidia0, nvidiactl, nvidia-modeset
+      - "c ${TIERING_NVIDIA_UVM_MAJOR:-195}:* rwm"         # nvidia-uvm, nvidia-uvm-tools
+    volumes:
+      - ${TIERING_NVIDIA_LIB_DIR:-/usr/lib64}:/host/nvlib:ro   # the host dir with libcuda.so.1
     environment:
-      NVIDIA_VISIBLE_DEVICES: "${TIERING_GPU:-all}"   # a GPU's index or UUID to pick one of several
-      NVIDIA_DRIVER_CAPABILITIES: "compute,video,utility"
+      TIERING_GPU_LIBS: /host/nvlib
+      TIERING_NVIDIA_UVM_MAJOR: "${TIERING_NVIDIA_UVM_MAJOR:-}"
+      LD_LIBRARY_PATH: /run/nvlib
