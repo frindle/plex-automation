@@ -509,6 +509,13 @@ def _accepts(fn, name) -> bool:
     return name in ps or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in ps.values())
 
 
+def _unlinked(row) -> bool:
+    """A substitute still being built: `offloaded` with no L yet. Its original owns L (and is the
+    arr's file) until the swap links the new row, so no check of L, the arr or Plex applies to it:
+    the arr's file there is the original's, never an upgrade that replaced this row."""
+    return row.get("state") == "offloaded" and not row.get("lib_path")
+
+
 def _stat_key(path):
     """(inode, size, mtime) of a file, None when it is not there: enough to see a change."""
     try:
@@ -1996,7 +2003,7 @@ class Runner:
         stub, manifest, chunk list and NZB are removed (`_orphan_one`; whatever it keeps, the grace
         loop retries). The new file is never touched; register adds it as a row of its own."""
         id = row["id"]
-        if id in self.promote_running or id in self.demote_running:
+        if id in self.promote_running or id in self.demote_running or _unlinked(row):
             return False
         if row.get("lib_path") in loc["paths"]:
             return False  # an arr still lists the row's own path (a second instance has the real file)
@@ -2465,14 +2472,14 @@ class Runner:
         # counted before the lookup budget: this many rows without an L at once is a missing disk
         # or a library move, never a batch of upgrades (`_l_superseded` retires none then)
         disks = {r["id"]: self._find_disk(r) for r in rows
-                 if r["state"] == "offloaded" and r["id"] not in detached}
+                 if r["state"] == "offloaded" and r["id"] not in detached and not _unlinked(r)}
         self._missing_n = sum(1 for f in disks.values() if not f)
         self._superseded_n = 0
         self._gone_due: list = []
         self._gone_overdue = 0
         tracked = {str(r["id"]) for r in rows}
         for row in rows:
-            if row["state"] != "offloaded" or row["id"] in self.promote_running:
+            if row["state"] != "offloaded" or row["id"] in self.promote_running or _unlinked(row):
                 continue
             if row["id"] in detached:
                 continue  # L was taken away for an arr import (`_arr_imports` puts it back or lets go)
@@ -3905,6 +3912,8 @@ class Runner:
         share_groups = []
         imported = {}
         for r in rows:
+            if _unlinked(r):
+                continue  # not Plex's file yet: never promoted, demoted or wanted
             rks = sorted(path_rks.get(r.get("lib_path")) or [], key=lambda k: (len(k), k))
             rk = rks[0] if rks else r.get("rating_key")
             if rk is None:

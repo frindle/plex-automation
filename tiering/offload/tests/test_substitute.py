@@ -313,3 +313,41 @@ def test_auto_switch_with_nothing_found_alerts_and_leaves_the_player(tmp_path, m
                          sleep=clock.sleep, clock=clock.now, scan_timeout=20, confirm_timeout=6)
     assert res["outcome"] == "no_restore_path"
     assert not fp.sent("/player/playback/playMedia") and not w.importer.calls
+
+
+def test_hash_build_stops_when_its_row_is_retired_midway(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    monkeypatch.setattr(w.sub, "HASH_RECHECK_CHUNKS", 1)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    row = new_row(w)
+    real, before = w.reader.read_range, len(w.reader.reads)
+
+    def read_then_retire(remote, off, n):
+        with w.db:
+            w.db.execute("UPDATE files SET state='failed' WHERE id=?", (row["id"],))
+        return real(remote, off, n)
+
+    w.reader.read_range = read_then_retire
+    w.bg[0]()
+    assert len(w.reader.reads) - before == 1  # one chunk, then the recheck stops it
+    assert man(w, row["id"])["pending"] is True
+    assert not os.path.exists(os.path.join(str(tmp_path / "man"), f"{row['id']}.chunks"))
+
+
+def test_hash_build_of_a_row_retired_after_its_last_read_writes_no_hash(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    row = new_row(w)
+    real, end = w.reader.read_range, row["size"] - row["tail_len"]
+
+    def retire_at_the_end(remote, off, n):
+        if off + n >= end:
+            with w.db:
+                w.db.execute("UPDATE files SET state='failed' WHERE id=?", (row["id"],))
+        return real(remote, off, n)
+
+    w.reader.read_range = retire_at_the_end
+    w.bg[0]()
+    assert w.st.get(w.db, row["id"])["sha256"] == row["sha256"]
+    assert man(w, row["id"])["pending"] is True
+    assert [e for e in w.st.events(w.db, row["id"]) if e["kind"] == "substitute_hash_failed"]

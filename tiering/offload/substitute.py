@@ -701,6 +701,11 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
         if hash_build(db, nid, d) is not True:
             _rollback_prepared(db, rec, d)
             return fail("the substitute could not be read whole and proven; the local file stays")
+    cur = st.get(db, nid)
+    if cur is None or cur["state"] != "offloaded":
+        # retired while it was imported or read (never linked over L for it)
+        _rollback_prepared(db, rec, d)
+        return fail("the new release's record was retired before the swap; nothing was switched")
     if local and _local_open(lib, d):
         # someone opened L while the substitute was fetched and hashed: another encode under
         # an open reader would break its next seek or reopen. L is untouched; try again later.
@@ -726,6 +731,7 @@ PLEX_GIVE_UP_S = 24 * 3600.0
 ARR_GIVE_UP_S = 24 * 3600.0
 ARR_RESCAN_EVERY_S = 3600.0  # the rescan is sent again at most this often while the record is old
 HASH_SIZE_NOTE = "the size of the release changed"
+HASH_RECHECK_CHUNKS = 256  # the row's state is read again this often (1 GiB) while its hash is built
 TMP = ".sub-tmp-"  # L's name + TMP + the new id: the link or file in transit during a swap
 HOLD = ".held"  # a local original that a swap took out of the library: <stub root>/<id>.held
 
@@ -1504,9 +1510,16 @@ def _hash_build(db, nid, d, stop):
     sha = hashlib.sha256()
     try:
         _stub_part(row["stub_path"], 0, head, row["head_b3"], sha, "head")
+        checked = 0
         while off < mid_end:
             if stop is not None and stop.is_set():
                 return False
+            if len(sums) - checked >= HASH_RECHECK_CHUNKS:
+                checked = len(sums)
+                cur = st.get(db, nid)
+                if cur is None or cur["state"] != "offloaded":
+                    log.warning("%s: substitute hash build stopped: the row was retired", nid)
+                    return None  # the rest of a retired row's file is never fetched
             n = min(cs, mid_end - off)
             raw = d.reader.read_range(remote, off, n)
             if len(raw) != n:
@@ -1525,10 +1538,10 @@ def _hash_build(db, nid, d, stop):
     # the row's sha256 first, the manifest last: a stop in between leaves the manifest pending,
     # so the build runs again; a row never has a final manifest without its sha256
     with db:
-        cur = db.execute("UPDATE files SET sha256=?, updated_ts=? WHERE id=?",
+        cur = db.execute("UPDATE files SET sha256=?, updated_ts=? WHERE id=? AND state='offloaded'",
                          (sha.hexdigest(), time.time(), nid))
     if cur.rowcount != 1:
-        st.log_event(db, nid, "substitute_hash_failed", {"reason": "the row is gone"})
+        st.log_event(db, nid, "substitute_hash_failed", {"reason": "the row is gone or retired"})
         return False
     ops.write_chunks(d.manifest_dir, nid, blob)
     try:
