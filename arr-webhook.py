@@ -381,10 +381,11 @@ def _grab_total_size_gb(download_id, polls=None, poll_s=None):
     return None
 
 
-def _upgrade_gate_extra(source, data, download_id, facts=None):
+def _upgrade_gate_extra(source, data, download_id, facts=None, existing=None):
     """Facts the gate needs beyond the release name: what it replaces, freeleech, seeders, and, only for an SDR
-    candidate with 5.1 audio replacing an HDR file without it, whether an HDR release with 5.1 is available."""
-    extra = _existing_file_facts(source, data)
+    candidate with 5.1 audio replacing an HDR file without it, whether an HDR release with 5.1 is available.
+    existing: the replaced file's facts when the caller already read them."""
+    extra = dict(existing) if existing is not None else _existing_file_facts(source, data)
     extra['freeleech'] = _grab_freeleech(source, data, download_id)
     extra['seeders'] = _grab_seeders(download_id)
     if facts is not None and llm_decide is not None:
@@ -394,6 +395,43 @@ def _upgrade_gate_extra(source, data, download_id, facts=None):
         except Exception as e:  # noqa: BLE001
             log.info(f'{source}: HDR 5.1 lookup skipped: {type(e).__name__}')
     return extra
+
+
+HEVC_SHRINK_VETO = os.environ.get('HEVC_SHRINK_VETO', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def _hevc_shrink_veto(source, data, download_id, facts, torrent):
+    """Whatever the LLM mode: an HEVC or AV1 upgrade whose picture, in x264 terms, is noticeably smaller than the
+    x264 file it replaces (llm_decide.hevc_shrinks_picture, the offload swap's rule) is dropped from the *arr
+    queue with blocklist, so the *arr keeps its file and a later search picks another release. 2026-11: x265 rips a quarter
+    the size of the WEB-DLs they replaced scored as upgrades, and Plex kept serving the deleted, bigger copy.
+    Returns (dropped, the replaced file's facts or None when not read)."""
+    if llm_decide is None or not HEVC_SHRINK_VETO or llm_decide._codec_family(facts.get('codec')) not in ('x265', 'AV1'):
+        return False, None
+    existing = _existing_file_facts(source, data)
+    both = dict(facts, **existing)
+    if not llm_decide.hevc_shrinks_picture(both):
+        return False, existing
+    ratio = llm_decide._size_ratio(both) or 0
+    log.warning(f'{source}: upgrade grab {download_id} is HEVC at {ratio:.2f}x the size of the x264 file it '
+                'replaces (a noticeably smaller picture); dropping it with blocklist')
+    if torrent:
+        try:   # stop it downloading while the *arr queue record is looked up
+            deluge_login()
+            session.post(f'{DELUGE_URL}/json', json={'method': 'core.pause_torrent', 'params': [[download_id]],
+                                                     'id': 64}, timeout=10)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f'{source}: pausing {download_id} failed: {type(e).__name__}')
+    dropped = _arr_queue_drop(source, download_id, remove_from_client=True, blocklist=True)
+    if not dropped and torrent:
+        try:   # no queue record: remove it like an advisor reject (not blocklisted)
+            remove_torrent(download_id, remove_data=True, quiet_names=True)
+            dropped = True
+        except Exception as e:  # noqa: BLE001
+            log.error(f'{source}: removing {download_id} failed: {type(e).__name__}')
+    record_activity('hevc-shrink', f'{source}: upgrade grab {download_id} is HEVC at {ratio:.2f}x the existing '
+                    'x264 size (a noticeably smaller picture): ' + ('dropped' if dropped else 'drop failed, left as is'))
+    return dropped, existing
 
 
 HDR_SURROUND_SEARCH_TIMEOUT_S = 180
@@ -2374,6 +2412,7 @@ def cleanup_scheduler():
             plex_dupe_fix_daily()
         except Exception as e:  # noqa: BLE001
             log.warning(f'plex dupe fix daily crashed: {e}')
+        _plex_stale_sweep_safe()
         cleanup_unpacked_torrents()
         time.sleep(86400)
 
@@ -6060,9 +6099,12 @@ def handle_grab(data, source):
         'candidate_dv_web': tags['dv'] and tags['web'],
         'seed_days': SEED_DAYS,
     }
+    vetoed, existing = _hevc_shrink_veto(source, data, download_id, facts, torrent=True)
+    if vetoed:
+        return
     if _llm_mode('upgrade_gate') != 'off':
         # Only paid for when the advisor will read them (extra *arr/Deluge calls, a short seeders poll).
-        facts.update(_upgrade_gate_extra(source, data, download_id, facts))
+        facts.update(_upgrade_gate_extra(source, data, download_id, facts, existing=existing))
     llm_info = {}
     action = _llm_advise('upgrade_gate', facts, rules_action, llm_info)
     if llm_info.get('pending'):
@@ -7379,9 +7421,10 @@ def _arr_queue_record_id(source, download_id):
     return None
 
 
-def _arr_queue_drop(source, download_id, remove_from_client, tries=None):
-    """Delete a grab's *arr queue record, never blocklisted (blocklist=false, skipRedownload=true, so a later pass
-    may grab it again). The record can appear a few seconds after the webhook: wait for it like the grab-time
+def _arr_queue_drop(source, download_id, remove_from_client, tries=None, blocklist=False):
+    """Delete a grab's *arr queue record, with no new search (skipRedownload=true). By default never blocklisted, so
+    a later pass may grab it again; blocklist=True keeps the *arr from grabbing that release again (a later search or
+    RSS sync picks another). The record can appear a few seconds after the webhook: wait for it like the grab-time
     dedupe (`tries` queue reads, default GRAB_DEDUPE_TRIES; an hourly retry reads once). remove_from_client=True
     also has the *arr delete the download (a SABnzbd queue delete with its files, which leaves no history entry).
     True when deleted; False when the record never resolved or the delete failed (the caller fails closed:
@@ -7400,7 +7443,7 @@ def _arr_queue_drop(source, download_id, remove_from_client, tries=None):
     url, key = (SONARR_URL, SONARR_API_KEY) if source == 'Sonarr' else (RADARR_URL, RADARR_API_KEY)
     try:
         r = requests.delete(f'{url}/api/v3/queue/{qid}', headers={'X-Api-Key': key},
-                            params={'removeFromClient': bool(remove_from_client), 'blocklist': False,
+                            params={'removeFromClient': bool(remove_from_client), 'blocklist': bool(blocklist),
                                     'skipRedownload': True},
                             timeout=15)
         r.raise_for_status()
@@ -7679,6 +7722,14 @@ def handle_usenet_grab(data, source, download_id):
         if offload != 'upgrade':
             log.info(f'{source}: Usenet grab {download_id} is a new release, not throttling')
             return
+    release = data.get('release') or {}
+    title = release.get('releaseTitle') or ''
+    raw = release.get('size')
+    known = isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0
+    facts = {'title': title, 'size_gb': round(raw / (1024 ** 3), 2) if known else None,
+             'quality': str(release.get('quality') or '') or None, 'codec': _llm_tags(title)['codec']}
+    if _hevc_shrink_veto(source, data, download_id, facts, torrent=False)[0]:
+        return
     if _usenet_throttle_sab() is None:
         log.info(f'{source}: Usenet upgrade {download_id}, upgrade throttle off')
         return
@@ -8629,6 +8680,7 @@ def radarr_webhook():
         if data.get('isUpgrade'):
             threading.Thread(target=handle_upgrade_import, args=(data, 'Radarr'), daemon=True).start()
             threading.Thread(target=watch_on_import, args=(data, 'Radarr'), daemon=True).start()
+            schedule_plex_stale_sweep()
         else:
             # Gap-fill imports arrive with isUpgrade=false but may wear an
             # -upgrade label from the grab throttle — flip it back.
@@ -8720,6 +8772,7 @@ def sonarr_webhook():
         if data.get('isUpgrade'):
             threading.Thread(target=handle_upgrade_import, args=(data, 'Sonarr'), daemon=True).start()
             threading.Thread(target=watch_on_import, args=(data, 'Sonarr'), daemon=True).start()
+            schedule_plex_stale_sweep()
         else:
             # Gap-fill imports arrive with isUpgrade=false but may wear an
             # -upgrade label from the grab throttle — flip it back.
@@ -10160,6 +10213,188 @@ def _plex_file_on_disk(plex_path):
     return bool(plex_path) and os.path.isfile(_translate_plex_path(plex_path))
 
 
+# ── Leftover Plex versions ───────────────────────────────────────────────────
+# A Plex scan marks a deleted file's version unavailable but never removes it (only emptying the trash does, and
+# auto-empty stays off: an offload or share hiccup would empty offloaded titles). Plex's direct-play decision still
+# picks the bigger missing version and refuses the real part ("Denying access due to session lacking permission
+# to direct play part N"), so the client buffers forever (2026-12-12: 44 items, most after x265 swaps). Removing
+# one version needs Plex's allowMediaDeletion pref, which stays off: it is turned on only around the removals,
+# under a lock, and put back after (a marker file turns it back off if the process died in between). With the pref
+# on, a version's removal also deletes its files, so a version is removed only when Plex and this container both
+# see every one of its files gone, the share is there, and another version of the item is fully present. An
+# offloaded file is a link into tierfs, which counts as there even when tierfs is down.
+PLEX_STALE_REMOVE = os.environ.get('PLEX_STALE_REMOVE', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+PLEX_STALE_DELAY_S = float(os.environ.get('PLEX_STALE_DELAY_S', 1200))
+PLEX_MEDIA_DELETION_MARK = os.environ.get('PLEX_MEDIA_DELETION_MARK', '/data/plex_media_deletion_on')
+_plex_stale_lock = threading.Lock()
+_plex_stale_timer = None
+_plex_stale_timer_lock = threading.Lock()
+
+
+def _plex_send(method, path, params=None, timeout=30):
+    if not PLEX_TOKEN:
+        raise RuntimeError('no PLEX_TOKEN set')
+    try:
+        r = requests.request(method, f'{PLEX_URL}{path}', params=dict(params or {}),
+                             headers={'Accept': 'application/json', 'X-Plex-Token': PLEX_TOKEN}, timeout=timeout)
+        r.raise_for_status()
+    except Exception as e:
+        msg = str(e).replace(PLEX_TOKEN, '***')
+        raise RuntimeError(f'{type(e).__name__}: {msg}') from None
+
+
+def _plex_media_deletion_on():
+    for st in _plex_get('/:/prefs').get('MediaContainer', {}).get('Setting') or []:
+        if st.get('id') == 'allowMediaDeletion':
+            return str(st.get('value')).strip().lower() in ('1', 'true')
+    raise RuntimeError('allowMediaDeletion not in the prefs')
+
+
+def _plex_set_media_deletion(on):
+    if on:
+        with open(PLEX_MEDIA_DELETION_MARK, 'w') as f:
+            f.write(datetime.now().isoformat(timespec='seconds'))
+    _plex_send('PUT', '/:/prefs', {'allowMediaDeletion': 1 if on else 0})
+    if not on:
+        try:
+            os.remove(PLEX_MEDIA_DELETION_MARK)
+        except FileNotFoundError:
+            pass
+
+
+def _gone_for_sure(plex_path):
+    """Nothing at the path in this container's view, not even a dangling link, and its folder or the one above
+    it is there (the share is mounted)."""
+    local = _translate_plex_path(plex_path) if plex_path else ''
+    if not local or os.path.lexists(local):
+        return False
+    folder = os.path.dirname(local)
+    return os.path.isdir(folder) or os.path.isdir(os.path.dirname(folder))
+
+
+def _stale_versions(plex_key):
+    """[(media id, its Plex paths)] of the item's versions whose files are all gone, when another version's files
+    are all present; Plex's live file check (checkFiles) and this container must agree on both."""
+    md = _plex_get(f'/library/metadata/{plex_key}', {'checkFiles': 1}).get('MediaContainer', {}).get('Metadata') or []
+    versions = [(str(m.get('id')), [(p.get('file') or '', p.get('exists')) for p in m.get('Part') or []])
+                for m in (md[0].get('Media') or [] if md else [])]
+    yes, no = (lambda e: e in (True, '1')), (lambda e: e is not None and e in (False, '0'))
+    present = any(parts and all(yes(e) and _plex_file_on_disk(f) for f, e in parts) for _, parts in versions)
+    gone = [(mid, [f for f, _ in parts]) for mid, parts in versions
+            if mid != 'None' and parts and all(no(e) and _gone_for_sure(f) for f, e in parts)]
+    return gone if present else []
+
+
+def plex_remove_stale_versions(plex_keys):
+    """Remove the items' leftover versions (_stale_versions). {plex_key: result}."""
+    out = {}
+    if not PLEX_STALE_REMOVE:
+        return out
+    with _plex_stale_lock:
+        if os.path.exists(PLEX_MEDIA_DELETION_MARK):
+            try:   # a run died with the pref on
+                _plex_set_media_deletion(False)
+                log.warning('[plex-stale] allowMediaDeletion was left on by an earlier run; turned it off')
+            except Exception as e:  # noqa: BLE001
+                log.error(f'[plex-stale] allowMediaDeletion may still be on: {e}')
+                return out
+        todo = {}
+        for k in dict.fromkeys(str(k) for k in plex_keys or ()):
+            try:
+                gone = _stale_versions(k)
+            except Exception as e:  # noqa: BLE001
+                out[k] = f'skipped: Plex read failed ({type(e).__name__})'
+                continue
+            if not gone:
+                out[k] = 'skipped: no missing version with a present one beside it'
+                continue
+            todo[k] = gone
+        if not todo:
+            return out
+        playing = stream_guard()
+        try:
+            turned_on = not _plex_media_deletion_on()
+            if turned_on:
+                _plex_set_media_deletion(True)
+        except Exception as e:  # noqa: BLE001
+            for k in todo:
+                out[k] = f'failed: allowMediaDeletion not set ({type(e).__name__})'
+            if os.path.exists(PLEX_MEDIA_DELETION_MARK):
+                try:
+                    _plex_set_media_deletion(False)
+                except Exception:  # noqa: BLE001
+                    pass
+            return out
+        try:
+            for k, gone in todo.items():
+                done, notes = 0, []
+                for mid, files in gone:
+                    # Again right before the removal: with the pref on, a file back on disk would go with it.
+                    if any(playing(f) for f in files) or not all(_gone_for_sure(f) for f in files):
+                        notes.append(f'{mid} skipped (playing or back on disk)')
+                        continue
+                    try:
+                        _plex_send('DELETE', f'/library/metadata/{k}/media/{mid}')
+                        done += 1
+                    except Exception as e:  # noqa: BLE001
+                        notes.append(f'{mid} failed ({type(e).__name__})')
+                out[k] = f'removed {done}' + (f'; {"; ".join(notes)}' if notes else '')
+        finally:
+            if turned_on:
+                try:
+                    _plex_set_media_deletion(False)
+                except Exception as e:  # noqa: BLE001
+                    log.error(f'[plex-stale] could not turn allowMediaDeletion back off: {e}')
+                    record_activity('plex-stale', 'allowMediaDeletion could not be turned back off; next run retries')
+    removed = sum(int(m.group(1)) for m in (re.match(r'removed (\d+)', v) for v in out.values()) if m)
+    if removed:
+        log.info(f'[plex-stale] removed {removed} leftover version(s) from {len(todo)} item(s)')
+        record_activity('plex-stale', f'removed {removed} leftover Plex version(s) whose files were gone')
+    return out
+
+
+def plex_stale_sweep():
+    """Find items Plex lists with a missing version beside a present one (the dupe scan), then remove the missing
+    versions. {plex_key: result}; {} when off or nothing qualifies."""
+    if not PLEX_STALE_REMOVE or not PLEX_TOKEN:
+        return {}
+    with app.app_context():   # a Flask route: its jsonify needs a context off the request thread
+        res = plex_dupe_scan()
+        scan = (res[0] if isinstance(res, tuple) else res).get_json() or {}
+    if not scan.get('ok'):
+        log.warning('[plex-stale] scan failed; nothing removed')
+        return {}
+    keys = []
+    for entry in scan.get('multi_version') or []:
+        files = [m.get('file') for m in entry.get('media') or [] if m.get('file')]
+        if any(_gone_for_sure(f) for f in files) and any(_plex_file_on_disk(f) for f in files):
+            keys.append(str(entry.get('plex_key') or ''))
+    return plex_remove_stale_versions([k for k in keys if k]) if keys else {}
+
+
+def _plex_stale_sweep_safe():
+    global _plex_stale_timer
+    with _plex_stale_timer_lock:
+        _plex_stale_timer = None
+    try:
+        plex_stale_sweep()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f'[plex-stale] sweep crashed: {type(e).__name__}: {e}')
+
+
+def schedule_plex_stale_sweep():
+    """After an upgrade import: one sweep PLEX_STALE_DELAY_S after the last one (Plex scans the new file first)."""
+    global _plex_stale_timer
+    if not PLEX_STALE_REMOVE:
+        return
+    with _plex_stale_timer_lock:
+        if _plex_stale_timer is not None:
+            _plex_stale_timer.cancel()
+        _plex_stale_timer = threading.Timer(PLEX_STALE_DELAY_S, _plex_stale_sweep_safe)
+        _plex_stale_timer.daemon = True
+        _plex_stale_timer.start()
+
+
 def _same_physical_file(a, b):
     """True when two paths are one file (same real path, or the same inode with a
     single link, i.e. two views of one file). Separate hardlinks are not the same."""
@@ -10447,7 +10682,8 @@ def plex_dupe_fix():
                 'title': entry.get('title'),
                 'on_disk': [os.path.basename(m.get('file') or '') for m in present],
                 'missing': [os.path.basename(m.get('file') or '') for m, ok in on_disk if not ok],
-                'action': ('nothing to delete; Plex → Settings → Empty Trash drops the missing copy'
+                'action': (('the leftover sweep removes the missing copy from Plex' if PLEX_STALE_REMOVE
+                            else 'nothing to delete; Plex → Settings → Empty Trash drops the missing copy')
                            if present else 'no copy found on disk (path map miss?)'),
             })
             continue

@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from tiering.offload import ops, restub
+from tiering.offload import livestitch, ops, restub
 from tiering.offload import state as st
 from tiering.offload.tests.test_ops import ID, FakeReader, assert_offloaded, tree
 from tiering.offload.tests.test_ops import env as env  # noqa: F401 (fixture)
@@ -91,6 +91,38 @@ def test_corrupted_tail_rebuilt(env):  # noqa: F811
         f.write(b"\x00" * 4)
     assert run(env)["rebuilt"] == [ID]
     assert_offloaded(env)
+
+
+def _stitch_record(env, undo=()):  # noqa: F811
+    d = livestitch.work_dir(env.stub, ID)
+    os.makedirs(d)
+    with open(os.path.join(d, livestitch.STATE), "w") as f:
+        json.dump({"jobs": [{"state": "applied", "seq": 1, "A": 1000, "B": 2000,
+                             "interior": [1], "undo": [list(u) for u in undo]}]}, f)
+    return d
+
+
+def test_rebuilt_stub_drops_its_live_stitch_record(env):  # noqa: F811
+    offloaded(env)
+    d = _stitch_record(env)
+    with open(env.stub, "r+b") as f:
+        f.seek(100)
+        f.write(b"\x00" * 16)
+    assert run(env)["rebuilt"] == [ID]
+    assert not os.path.exists(d), "the record must go with the fill file it described"
+    assert livestitch.applied(env.stub, ID) == []
+
+
+def test_stitched_stub_with_patched_ends_is_not_taken_for_damaged(env):  # noqa: F811
+    offloaded(env)
+    with open(env.stub, "r+b") as f:  # a live stitch's cue patch in the head
+        f.seek(100)
+        f.write(bytes([env.data[100] ^ 0xFF]))
+    d = _stitch_record(env, undo=[(100, env.data[100])])
+    rd = FakeReader(env.data)
+    s = run(env, rd)
+    assert s["ok"] == [ID] and not s["rebuilt"] and rd.calls == []
+    assert os.path.exists(d)
 
 
 def test_missing_stub_and_l_both_restored(env):  # noqa: F811

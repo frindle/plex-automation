@@ -599,3 +599,58 @@ def test_workers_stop_when_asked(w):
     w.run()
     assert w.ops("demote") == []
     assert threading.active_count() >= 1
+
+
+# review fix 14: a promote that sits in its retry delay cannot start and must not block demotes
+def test_f14_promote_in_backoff_does_not_block_demotes(w):
+    w.row("p", 1, w.movie(1), "promoting")
+    w.runner.retry_after["p"] = w.clock.t + 3600
+    w.row("d", 2, w.movie(2), "whole")
+    w.run()
+    assert w.ops("promote") == []
+    assert w.ops("demote") == ["d"]
+
+
+# review fix 15/31: a reader with no Plex session counts as watching while it holds the file open
+def test_f15_open_reader_keeps_a_promoting_file_watched(w):
+    seen = []
+    w.runner.deps.open_holders = lambda p: (seen.append(p), [4242])[1]
+    w.runner.promote_running.add("x")
+    w.runner.reader_stub["x"] = "/stubs/x.mkv"
+    w.clock.t += runner.WATCHED_TTL * 3  # no want for a long time
+    assert w.runner._is_watched("x")
+    assert w.runner._is_watched("x") and seen == ["/stubs/x.mkv"], "the scan is reused"
+    w.clock.t += runner.READER_CHECK_TTL + 1
+    w.runner.deps.open_holders = lambda p: []  # the reader closed
+    assert not w.runner._is_watched("x")
+
+
+def test_f15_no_reader_scan_for_a_file_that_is_not_promoting(w):
+    w.runner.deps.open_holders = lambda p: [4242]
+    assert not w.runner._is_watched("x")  # not in reader_stub
+    assert not w.runner._watched_running()
+
+
+def test_f15_unsure_open_check_counts_as_open(w):
+    def boom(p):
+        raise OSError("proc")
+    w.runner.deps.open_holders = boom
+    w.runner.reader_stub["x"] = "/stubs/x.mkv"
+    assert w.runner._is_watched("x")
+
+
+# review fix 26: a local swap that waits for tierfs owns its hash build
+def test_f26_resume_hashes_skips_a_row_not_linked_yet(w):
+    started = []
+    w.runner.deps.hash_resume = lambda db, id: (started.append(id), True)[1]
+    with open(os.path.join(w.cfg.manifests, "n.json"), "w") as f:
+        json.dump({"pending": True}, f)
+    w.row("n", 1, w.movie(1), "offloaded")
+    w.state.rows["n"]["lib_path"] = None
+    w.runner._resume_hashes()
+    w.runner.join()
+    assert started == []
+    w.state.rows["n"]["lib_path"] = w.movie(2)
+    w.runner._resume_hashes()
+    w.runner.join()
+    assert started == ["n"]
