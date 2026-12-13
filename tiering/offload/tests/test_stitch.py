@@ -911,14 +911,16 @@ def test_hevc_sets_and_slices_move_to_ids_the_original_does_not_use(sub):
 
 
 def _hevc_sps_x265(h=1080, ctu_diff=3, min_cb=0, depth=0, amp=0, dpb=(4, 2, 9), tier="1", profile="00010",
-                   sid=0, conf=None):
-    """an SPS laid out as libx265 writes one: 1920 x h 10-bit 4:2:0, every field up to the VUI flag"""
+                   sid=0, conf=None, sets=(), lt=()):
+    """an SPS laid out as libx265 writes one: 1920 x h 10-bit 4:2:0, every field up to the VUI flag; sets are
+    short-term sets as coded, lt (POC lsb, used) long-term pictures"""
     win = ["1", _ue(conf[0]), _ue(conf[1]), _ue(conf[2]), _ue(conf[3])] if conf else ["0"]
+    ltp = ["1", _ue(len(lt))] + [b for v, u in lt for b in ((v, 8), str(u))] if lt else ["0"]
     f = [(0, 4), (0, 3), "1", "00", tier, profile, "0" * 32, "1000", "0" * 43, "0", (120, 8),
          _ue(sid), _ue(1), _ue(1920), _ue(h), *win, _ue(2), _ue(2), _ue(4),
          "1", _ue(dpb[0]), _ue(dpb[1]), _ue(dpb[2]),
          _ue(min_cb), _ue(ctu_diff), _ue(0), _ue(3), _ue(depth), _ue(depth),
-         "0", str(amp), "1", "0", _ue(0), "0", "1", "1", "0", "0"]
+         "0", str(amp), "1", "0", _ue(len(sets)), *sets, *ltp, "1", "1", "0", "0"]
     return bytes([33 << 1, 1]) + _bits(*f)
 
 
@@ -929,6 +931,28 @@ def test_hevc_sps_fields_read_up_to_the_vui():
     assert (f["log2_min_cb"], f["log2_diff_max_min_cb"], f["log2_min_tb"], f["log2_diff_max_min_tb"]) == (3, 3, 2, 3)
     assert (f["amp"], f["sao"], f["tmvp"], f["strong_intra"], f["num_st_rps"], f["long_term"]) == (0, 1, 1, 1, 0, 0)
     assert "stop" not in f
+
+
+# three short-term sets as coded: (-1 used, -3 unused); (-2, +1) both used; the last predicted from the second
+# with a POC step of -1, keeping -2 (now -3) and adding -1, the +1 becoming the picture itself
+_SETS = (_ue(2) + _ue(0) + _ue(0) + "1" + _ue(1) + "0",
+         "0" + _ue(1) + _ue(1) + _ue(1) + "1" + _ue(0) + "1",
+         "1" + "1" + _ue(0) + "1" + "01" + "1")
+
+
+def test_hevc_sps_fields_derive_short_term_sets_and_long_term_pictures():
+    f = st.hevc_sps_fields(_hevc_sps_x265(sets=_SETS, lt=[(5, 1), (200, 0)]))
+    assert "stop" not in f and f["num_st_rps"] == 3
+    assert f["st_rps"] == ((((-1, 1), (-3, 0)), ()), (((-2, 1),), ((1, 1),)), (((-1, 1), (-3, 1)), ()))
+    assert (f["long_term"], f["lt_sps"], f["tmvp"], f["strong_intra"]) == (1, ((5, 1), (200, 0)), 1, 1)
+    of = st.hevc_sps_fields(_hevc_sps_x265())
+    why = " ".join(st.sps_share_why(of, f))
+    assert "num_st_rps" in why and "st_rps" in why and "long_term" in why
+    # the same sets written another way (the third coded in full) decode the same slices
+    alt = _SETS[:2] + ("0" + _ue(2) + _ue(0) + _ue(0) + "1" + _ue(1) + "1",)
+    assert st.sps_share_why(f, st.hevc_sps_fields(_hevc_sps_x265(sets=alt, lt=[(5, 1), (200, 0)]))) == []
+    other = _SETS[:2] + ("0" + _ue(1) + _ue(0) + _ue(0) + "1",)  # a third set of -1 alone
+    assert "st_rps" in " ".join(st.sps_share_why(f, st.hevc_sps_fields(_hevc_sps_x265(sets=other, lt=[(5, 1), (200, 0)]))))
 
 
 def test_x265_match_asks_for_the_originals_coding_tree():
@@ -1035,6 +1059,93 @@ def test_share_sps_falls_back_when_libx265_refuses_the_parameters(monkeypatch):
         raise st.ToolError("ffmpeg failed: Invalid argument")
     ids, shared, est = st.share_sps(v, {"codec": HEVC}, pv, pid, "repl", 10.0, lambda n: "/w/" + n, notes, run=refuse)
     assert (ids, shared, v["x265"]) == (pid, False, []) and "matched encode failed" in notes[0]
+
+
+# an original the GPU's encoder may have written: 32-pixel trees of 16-pixel blocks, four reference sets
+_NV_SETS = _SETS + ("0" + _ue(1) + _ue(0) + _ue(0) + "1",)
+
+
+def _nv_env(monkeypatch, gpu_sps, cpu_sps, refuse_gpu=False):
+    """share_sps on an NVENC-shaped original: the probe writes gpu_sps on the GPU, cpu_sps on libx265"""
+    v, pv, cmds = _share_env(monkeypatch, None)
+    pv["nals"][1] = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
+    monkeypatch.setattr(st, "_NV_SHARED", {})
+    last = []
+
+    def run(cmd):
+        cmds.append(cmd)
+        last[:] = [cmd]
+        if refuse_gpu and "hevc_nvenc" in cmd:
+            raise st.ToolError("ffmpeg failed: No capable devices found")
+    vps, pps = pv["nals"][0], pv["nals"][2]
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {
+        "nals": [vps, gpu_sps if "hevc_nvenc" in last[0] else cpu_sps, pps], "nal_len": 4})
+    return v, pv, cmds, run
+
+
+def _share(v, pv, run, notes, gpu="hevc_nvenc"):
+    return st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0,
+                        lambda n: "/w/" + n, notes, run=run, gpu=gpu)
+
+
+def test_share_sps_takes_the_gpu_when_its_encoder_writes_the_original_sps(monkeypatch):
+    orig = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
+    v, pv, cmds, run = _nv_env(monkeypatch, orig, _hevc_sps_x265(h=1088))
+    notes = []
+    ids, shared, _est = _share(v, pv, run, notes)
+    assert shared and ids["share"] and len(cmds) == 1 and "hevc_nvenc" in cmds[0]
+    assert (v["enc"], v["nvenc"], v["x265"]) == ("hevc_nvenc", st.NVENC_SHARE[0], [])
+    assert notes == ["the original's SPS (GPU p5 hq 0 disabled 0)"]
+    a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")  # the stretch is encoded with that setting
+    assert a[a.index("-preset") + 1] == "p5" and a[a.index("-b_ref_mode") + 1] == "disabled"
+    assert "-x265-params" not in a and "-refs" not in a
+    cmds.clear()
+    v.update(enc="libx265", nvenc=None)
+    assert _share(v, pv, run, [])[1] and len(cmds) == 1  # the next stretch of that format probes the kept setting only
+
+
+def test_share_sps_tries_the_gpu_settings_then_libx265(monkeypatch):
+    orig = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
+    v, pv, cmds, run = _nv_env(monkeypatch, _hevc_sps_x265(h=1088), orig)
+    notes = []
+    ids, shared, _est = _share(v, pv, run, notes)
+    assert shared and len(cmds) == len(st.NVENC_SHARE) + 1 and "-x265-params" in cmds[-1]
+    assert (v["enc"], v["nvenc"]) == ("libx265", None) and notes == ["the original's SPS"]
+    assert list(st._NV_SHARED.values()) == [None]  # every GPU setting was compared: none is probed again
+    cmds.clear()
+    v["enc"] = "libx265"
+    assert _share(v, pv, run, [])[1] and len(cmds) == 1 and "-x265-params" in cmds[0]
+
+
+def test_a_gpu_that_fails_to_encode_is_not_taken_for_one_that_cannot_write_it(monkeypatch):
+    orig = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
+    v, pv, cmds, run = _nv_env(monkeypatch, orig, _hevc_sps_x265(h=1088), refuse_gpu=True)
+    notes = []
+    pid, shared, est = _share(v, pv, run, notes)
+    assert not shared and est == 250 and len(cmds) == 2  # one GPU probe, then libx265
+    assert (v["enc"], v["nvenc"], v["x265"]) == ("libx265", None, [])
+    assert st._NV_SHARED == {}  # tried again next time: its sessions may have been taken
+    assert notes[0].startswith("own SPS: ") and "GPU: " in notes[0] and "matched encode failed" in notes[0]
+
+
+def test_share_sps_does_not_try_the_gpu_on_an_original_with_64_pixel_trees(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(h=1088))
+    monkeypatch.setattr(st, "_NV_SHARED", {})
+    notes = []
+    _pid, shared, _est = _share(v, pv, cmds.append, notes)
+    assert not shared and len(cmds) == 1 and "-x265-params" in cmds[0]
+    assert "the GPU's encoder cannot write it (64-pixel trees, 0 reference sets)" in notes[0]
+
+
+def test_the_gpu_alone_keeps_its_own_sets_on_an_original_it_cannot_write(monkeypatch):
+    # a 2160p stretch the GPU encodes (libx265 is too slow live): no libx265 probe, no GPU probe
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265())
+    monkeypatch.setattr(st, "_NV_SHARED", {})
+    v.update(enc="hevc_nvenc", preset=None)
+    notes = []
+    pid, shared, est = _share(v, pv, cmds.append, notes)
+    assert (shared, est, cmds, v["enc"]) == (False, 250, [], "hevc_nvenc")
+    assert "64-pixel trees" in notes[0]
 
 
 def test_a_rebuilt_set_that_already_has_ids_is_refused():
