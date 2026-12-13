@@ -67,6 +67,8 @@ UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote permanently short": "remote permanently short on every copy",
                 "remote unreadable": "remote unreadable on every copy"}
 LOCAL_OPEN = "the local file is open; deferred"  # == substitute.LOCAL_OPEN (a test holds them equal)
+READS_SPENT = "the cap on whole-file background reads is spent; deferred"  # == substitute.READS_SPENT
+STOPPED = "the runner is stopping; deferred"  # == substitute.STOPPED
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
@@ -3107,9 +3109,11 @@ class Runner:
         if res.ok:
             self._alert("background_replace", id, why=why)
             return True
-        if res.reason == LOCAL_OPEN:
-            self._replace_cooldown_clear(id)  # a reader holds the local file: not a try, ask again soon
-            log.info("background replace %s deferred: the local file is open", id)
+        if res.reason in (LOCAL_OPEN, READS_SPENT, STOPPED):
+            # a reader or viewer, the read cap, a stop: not a try and no alert; substitute keeps
+            # the row alone for its deferral, then it is asked again
+            self._replace_cooldown_clear(id)
+            log.info("background replace %s deferred: %s", id, res.reason)
             return False
         log.info("background replace %s: %s", id, res.reason)
         self._once("background_replace_failed", id, why=why, reason=str(res.reason)[:200])

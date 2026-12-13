@@ -114,10 +114,16 @@ class Deps:
     reads: object = None  # bgreads.ReadCounter: the hash build's whole-file read takes one first
     plex: object = None  # snapshot(rk), rating_key_of(path), rating_keys(paths), apply(rk, state): the watch state
     arr: object = None  # check(row, share, size) -> "synced"|"pending"|"unknown": the arr's file record
+    plex_idle: Callable | None = None  # asked again before the swap is committed and while the hash is built: False defers it
     open_holders: Callable | None = None  # open_holders(path) -> pids with the file open; a local original is swapped out only while none does
 
 
 LOCAL_OPEN = "the local file is open; deferred"  # not a failure: the runner keeps no cooldown for it
+READS_SPENT = "the cap on whole-file background reads is spent; deferred"
+STOPPED = "the runner is stopping; deferred"
+DEFER_S = 3600.0  # after a deferral nothing is imported or fetched for this row for this long
+BAD_KEY = "substitute_bad"  # per row: the archived NZBs of releases that failed their proof
+BAD_MAX = 8
 
 
 def _local_open(lib, d: Deps) -> bool:
@@ -452,6 +458,13 @@ def choose(db, row, d: Deps, apply=True) -> dict:
         return v
 
     dead_planned, planned_ids = False, frozenset()
+    bad_paths = bad_releases(db, id)
+    bad_ids: frozenset = frozenset()
+    for bp in bad_paths:
+        try:
+            bad_ids |= frozenset(d.ids_of(d.read_nzb(bp)))
+        except Exception:  # noqa: BLE001  # an archive that cannot be read excludes nothing
+            pass
     p2 = row.get("nzb_path2")
     if p2:
         raw = None
@@ -460,6 +473,10 @@ def choose(db, row, d: Deps, apply=True) -> dict:
             planned_ids = d.ids_of(raw)
         except Exception:  # noqa: BLE001
             dead_planned = True
+        if p2 in bad_paths and not dead_planned:
+            dead_planned = True  # it was taken before and failed its whole-file proof
+            why["failed its proof before"] = 1
+            rejected.append({"title": "the planned alternative", "why": "failed its proof before"})
         if raw is not None and not dead_planned:
             if not planned_ids or planned_ids & own:
                 dead_planned = True  # no ids, or the same upload: not an alternative
@@ -498,7 +515,7 @@ def choose(db, row, d: Deps, apply=True) -> dict:
     if d.fit is not None:
         kw["fit"] = d.fit(accept=accept if d.probe else None)
     try:
-        sc = d.score(row, d.indexers, frozenset(own | planned_ids), stop_at=1, verify=verify, **kw)
+        sc = d.score(row, d.indexers, frozenset(own | planned_ids | bad_ids), stop_at=1, verify=verify, **kw)
     except Exception as e:  # noqa: BLE001  # no indexer answered, or any other fault
         soon()
         return _fail(f"live search failed ({type(e).__name__}); leaving the player alone",
@@ -516,6 +533,42 @@ def choose(db, row, d: Deps, apply=True) -> dict:
     return {"ok": True, "source": "unplanned", "nzb": cand["nzb"], "title": cand["title"],
             "resolution": cand.get("resolution"), "path": None, "dead_planned": dead_planned,
             "why": why, "rejected": rejected, **taken}
+
+
+def bad_releases(db, id) -> list:
+    """The archived NZBs of the releases that were taken for this row and failed their whole-file
+    proof: they are not picked again."""
+    v = st.kv_get(db, f"{BAD_KEY}:{id}")
+    return [p for p in v if isinstance(p, str)] if isinstance(v, list) else []
+
+
+def _mark_bad(db, id, path) -> None:
+    if path:
+        have = [p for p in bad_releases(db, id) if p != path]
+        st.kv_set(db, f"{BAD_KEY}:{id}", (have + [path])[-BAD_MAX:])
+
+
+def _defer_until(db, id, reason, d: Deps) -> None:
+    """Remember a deferral: the row is not tried again (no import, no fetch) for DEFER_S."""
+    st.kv_set(db, f"substitute_defer:{id}", {"until": d.clock() + DEFER_S, "reason": reason})
+
+
+def _deferred(db, id, d: Deps) -> str | None:
+    v = st.kv_get(db, f"substitute_defer:{id}")
+    if isinstance(v, dict) and d.clock() < float(v.get("until") or 0):
+        return v.get("reason")
+    return None
+
+
+def _discard_import(db, d: Deps, remote) -> None:
+    """The release imported at `remote` was not made a row's file: remove the import again
+    (only the ones this code recorded, and never a path a row uses)."""
+    try:
+        for j, r in list(_imports(db).items()):
+            if r.get("remote") == remote:
+                _refuse_import(db, d, j)
+    except Exception as e:  # noqa: BLE001
+        log.warning("substitute: import not removed (%s)", type(e).__name__)
 
 
 def _read_piece(reader, remote, off, n, what):
@@ -587,10 +640,20 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
     state = row["state"]
     local = state == "whole"
 
+    imported = []  # the remote path of an import this build is responsible for
+
     def fail(reason, **detail):
         log.error("%s: substitute: %s", id, reason)
         st.log_event(db, id, "substitute_failed", {"reason": reason, **detail})
+        for r in imported:
+            _discard_import(db, d, r)
+        if reason in (LOCAL_OPEN, READS_SPENT, STOPPED):
+            _defer_until(db, id, reason, d)
         return ops.Result(False, state, int(row.get("step") or 0), reason)
+
+    def bad_release(reason):
+        _mark_bad(db, id, nzb_path)  # this release is not picked again for this row
+        return fail(reason)
 
     share, old_stub = row.get("lib_path"), row.get("stub_path")
     if not share or not (old_stub or local):
@@ -626,7 +689,11 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
     st.log_event(db, id, "substitute_start", {"source": pick["source"], "title": title})
     nzb_path = pick["path"] or d.archive(pick["nzb"], title)
     try:
-        remote = pick.get("remote") or d.importer.import_nzb(pick["nzb"], title)
+        remote = pick.get("remote")
+        if not remote:
+            remote = d.importer.import_nzb(pick["nzb"], title)
+            _note_import(db, d, remote, id)
+        imported.append(remote)
         size = int(d.reader.size(remote))
         lay = ops.plan_layout(share, size, d.head_frac) if d.head_frac is not None \
             else ops.plan_layout(share, size)
@@ -636,10 +703,10 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
     name = ops._restore_name(remote, lib, True)
     bad = ops._restore_name_ok(name, lib)
     if bad:
-        return fail(bad)
+        return bad_release(bad)
     no = name_change(row, remote, d)
     if no:
-        return fail(no)
+        return bad_release(no)
     new_lib = os.path.join(os.path.dirname(lib), name)
     new_share = os.path.join(os.path.dirname(share), name)
     if new_lib != lib and os.path.lexists(new_lib):
@@ -698,9 +765,19 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
         # a local original has no fault: it is moved out of L only for a substitute that is
         # proven. The whole file is read now (L keeps serving the local copy meanwhile); a zero
         # run, a short read or a spent read budget leaves L and the local file as they were
-        if hash_build(db, nid, d) is not True:
+        out: dict = {}
+        if hash_build(db, nid, d, out=out) is not True:
             _rollback_prepared(db, rec, d)
-            return fail("the substitute could not be read whole and proven; the local file stays")
+            if out.get("kind") == "cap":
+                return fail(READS_SPENT)
+            if out.get("kind") == "stop":
+                return fail(STOPPED)
+            if out.get("kind") == "busy":
+                return fail(LOCAL_OPEN)  # deferred like an open reader: no try, no bad release
+            msg = "the substitute could not be read whole and proven; the local file stays"
+            if out.get("kind") == "proof":
+                return bad_release(msg)  # the release itself is bad: not picked again
+            return fail(msg)  # None without a kind (retired, built elsewhere) is no failed proof
     cur = st.get(db, nid)
     if cur is None or cur["state"] != "offloaded":
         # retired while it was imported or read (never linked over L for it)
@@ -711,6 +788,9 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
         # an open reader would break its next seek or reopen. L is untouched; try again later.
         _rollback_prepared(db, rec, d)
         return fail(LOCAL_OPEN)
+    if d.plex_idle is not None and not d.plex_idle():
+        _rollback_prepared(db, rec, d)
+        return fail(LOCAL_OPEN)  # a viewer came while it was fetched: deferred, no try used
     rec["phase"] = "linking"
     journal_put(db, rec)
     err = _complete(db, rec, d)
@@ -1270,10 +1350,19 @@ def prune_holds(db, d: Deps) -> int:
         if not (u.get("local") and held):
             continue
         new, old = st.get(db, nid), st.get(db, u.get("old"))
-        if new is None or old is None or new["state"] not in ("offloaded", "promoting", "whole") \
-                or not new.get("sha256") or _one(db, ARR_KEY, nid) is not None:
+        # a substitute that is gone, or no longer the library's file (deleted, failed, replaced
+        # by an upgrade), has no proof to wait for: the hold goes after the same grace days
+        orphan = new is None or (new["state"] not in ("offloaded", "promoting", "whole")
+                                 and new.get("lib_path") != u.get("new_share"))
+        if not orphan and (new is None or old is None
+                           or new["state"] not in ("offloaded", "promoting", "whole")
+                           or not new.get("sha256") or _one(db, ARR_KEY, nid) is not None):
             continue
-        if time.time() - float(old.get("updated_ts") or 0) < grace * 86400:
+        try:
+            since = (old or {}).get("updated_ts") or os.lstat(held).st_ctime  # the move into the hold
+        except OSError:
+            continue
+        if time.time() - float(since) < grace * 86400:
             continue
         if not _is(held, None, u.get("old_ino")):
             continue  # not the file that was moved there: never touched
@@ -1448,7 +1537,8 @@ _hashing_mu = threading.Lock()
 STOP = threading.Event()
 
 
-def hash_build(db, nid, d: Deps, *, stop: threading.Event | None = None) -> bool | None:
+def hash_build(db, nid, d: Deps, *, stop: threading.Event | None = None,
+               out: dict | None = None) -> bool | None:
     """Read the whole middle once, record each chunk's BLAKE3 and refuse any chunk with a zero
     run; the same pass makes the whole file's SHA-256 (the stub's head and tail are read from
     disk and must still be what was written). On success the row gets its `sha256`, the chunk
@@ -1467,7 +1557,7 @@ def hash_build(db, nid, d: Deps, *, stop: threading.Event | None = None) -> bool
         with ops._id_lock(db, f"{nid}.hash") as mine:
             if not mine:
                 return None
-            return _hash_build(db, nid, d, stop)
+            return _hash_build(db, nid, d, stop, {} if out is None else out)
     finally:
         with _hashing_mu:
             _hashing.discard(nid)
@@ -1490,7 +1580,9 @@ def _stub_part(stub, off, n, want_b3, sha, what):
         raise ops.OpsError(f"the stub's {what} is not what was written")
 
 
-def _hash_build(db, nid, d, stop):
+def _hash_build(db, nid, d, stop, out):
+    # out["kind"]: why it did not finish: cap (read budget spent), stop (the runner stops), proof
+    # (the release itself is bad: a zero run, a short read, a wrong size)
     row = st.get(db, nid)
     if row is None:
         return False
@@ -1504,9 +1596,11 @@ def _hash_build(db, nid, d, stop):
             raise ops.OpsError(HASH_SIZE_NOTE)
     except Exception as e:  # noqa: BLE001
         log.error("%s: substitute hash build not started: %s", nid, e)
+        out["kind"] = "proof"
         st.log_event(db, nid, "substitute_hash_failed", {"reason": str(e)[:200], "offset": 0})
         return False
     if d.reads is not None and not d.reads.take():
+        out["kind"] = "cap"
         return None  # the rolling cap on background whole-file reads: asked again later
     head, tail, cs = int(row["head_len"]), int(row["tail_len"]), ops.CHUNK_SIZE
     mid_end = size - tail
@@ -1517,9 +1611,13 @@ def _hash_build(db, nid, d, stop):
         checked = 0
         while off < mid_end:
             if STOP.is_set() or (stop is not None and stop.is_set()):
+                out["kind"] = "stop"
                 return False
             if len(sums) - checked >= HASH_RECHECK_CHUNKS:
                 checked = len(sums)
+                if d.plex_idle is not None and not d.plex_idle():
+                    out["kind"] = "busy"
+                    return None  # a viewer came: the swap waits, no try is used
                 cur = st.get(db, nid)
                 if cur is None or cur["state"] != "offloaded":
                     log.warning("%s: substitute hash build stopped: the row was retired", nid)
@@ -1536,6 +1634,7 @@ def _hash_build(db, nid, d, stop):
         _stub_part(row["stub_path"], mid_end, tail, row["tail_b3"], sha, "tail")
     except Exception as e:  # noqa: BLE001
         log.error("%s: substitute hash build stopped: %s", nid, e)
+        out["kind"] = "proof"
         st.log_event(db, nid, "substitute_hash_failed", {"reason": str(e)[:200], "offset": off})
         return False
     blob = b"".join(sums)
@@ -1571,6 +1670,17 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
     """The one switch target: pick the release, import it, make it the row's file. This is the
     `restore` callable `switch_live` and `auto_switch` take (signature `(db, row, apply, keep_name)`
     via `make_restore`). A failure changes nothing and its reason says why the player was left."""
+    if apply and d.plex_idle is not None:
+        # only the background replace (it passes plex_idle) waits out a deferral: a live switch
+        # for a viewer at a dead stretch is never held back by one
+        wait = _deferred(db, row["id"], d)
+        if wait:
+            return ops.Result(False, row["state"], int(row.get("step") or 0), wait)
+    if apply and row.get("state") == "whole" and d.reads is not None \
+            and not d.reads.available():
+        # the whole file would be read: with the cap spent nothing is imported or fetched first
+        _defer_until(db, row["id"], READS_SPENT, d)
+        return ops.Result(False, row["state"], int(row.get("step") or 0), READS_SPENT)
     if apply and row.get("state") == "whole" and row.get("lib_path") and d.open_holders is not None:
         # a local file someone is reading is never swapped (build checks again before and after
         # the fetch). Asked first, so a retry while a viewer holds it costs no indexer search,

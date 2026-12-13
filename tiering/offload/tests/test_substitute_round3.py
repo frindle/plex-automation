@@ -170,7 +170,7 @@ def test_a_local_swap_whose_new_row_was_retired_during_its_hash_keeps_the_local_
         tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
 
-    def retired(db, nid, d):  # e.g. a reconcile pass that took the original's L for an upgrade
+    def retired(db, nid, d, **kw):  # e.g. a reconcile pass that took the original's L for an upgrade
         with db:
             db.execute("UPDATE files SET state='failed', restore_note='L replaced' WHERE id=?", (nid,))
         return True
