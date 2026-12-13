@@ -195,9 +195,11 @@ def test_the_live_deps_sample_the_articles_and_try_more_releases(monkeypatch):
     live = wiring.substitute_deps(cfg, env={}, live=True)
     assert live.stat_raw(b"x") == "ok" and "sample" in seen and "full" not in seen
     assert live.fit().max_refused == wiring.LIVE_MAX_REFUSED > q.Fit().max_refused
+    assert live.donor and live.fit().donor  # a live rebuild takes any resolution class
     bg = wiring.substitute_deps(cfg, env={})
     assert bg.stat_raw(b"y") == "ok" and "full" in seen
     assert bg.fit().max_refused == q.Fit().max_refused
+    assert not bg.donor and not bg.fit().donor  # a whole-file swap keeps the same class
 
 
 def _live_with(monkeypatch, tmp_path, choose):

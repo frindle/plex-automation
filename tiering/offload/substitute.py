@@ -117,6 +117,7 @@ class Deps:
     arr: object = None  # check(row, share, size) -> "synced"|"pending"|"unknown": the arr's file record
     plex_idle: Callable | None = None  # asked again before the swap is committed and while the hash is built: False defers it
     open_holders: Callable | None = None  # open_holders(path) -> pids with the file open; a local original is swapped out only while none does
+    donor: bool = False  # a live rebuild's source, scaled into our picture: any resolution class (same_cut donor)
 
 
 LOCAL_OPEN = "the local file is open; deferred"  # not a failure: the runner keeps no cooldown for it
@@ -295,7 +296,7 @@ def assume_lang(own: dict, new: dict) -> tuple:
     return own, new
 
 
-def same_cut(own: dict, new: dict, d: Deps) -> str | None:
+def same_cut(own: dict, new: dict, d: Deps, donor: bool = False) -> str | None:
     """None when `new` is the same cut at the same resolution with sound and subtitles at least
     as good as `own`, else why not. A fact that cannot be read counts as a difference: nothing
     is taken on a guess. The resolution is the class of its width and height together (a
@@ -304,7 +305,11 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
     channels and a lossless codec where ours is (`audio_covered`). Subtitles are held to the same bar only when ours has any, and a forced
     subtitle track of ours (it translates the foreign-language parts) needs a forced track in the
     same language in `new`; if its subtitle streams cannot be read, that is refused too. A file
-    whose sound is wholly unlabelled is taken to be in the other's one language (`assume_lang`)."""
+    whose sound is wholly unlabelled is taken to be in the other's one language (`assume_lang`).
+    `donor`: `new` only fills a live rebuild's stretch, scaled and cropped into our own picture
+    (stitch.plan proves the framing), so any resolution class and picture size will do; HDR of
+    ours still needs HDR in it (an SDR picture cannot fill ours), but not our Dolby Vision layer
+    over an HDR10 or HLG base, which the rebuilt stretch never carries."""
     a, b = own.get("duration_s"), new.get("duration_s")
     if not b:
         return "its run time cannot be read, so the same cut cannot be proved"
@@ -316,12 +321,15 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
     rb = new.get("res") or probe_mod.res_class(new.get("width"), new.get("height"))
     if not ra or not rb:
         return "a picture size cannot be read, so the same resolution cannot be proved"
-    if ra != rb:
+    if ra != rb and not donor:
         return f"another resolution: {rb} class against our {ra}"
-    bad = hdr_kept(own.get("hdr"), new.get("hdr"))
+    own_hdr = own.get("hdr")
+    if donor and own_hdr and {"pq", "hlg"} & set(own_hdr):
+        own_hdr = [x for x in own_hdr if x != "dv"]
+    bad = hdr_kept(own_hdr, new.get("hdr"))
     if bad:
         return bad
-    bad = picture_size_kept(own, new)
+    bad = None if donor else picture_size_kept(own, new)
     if bad:
         return bad
     if not new.get("audio"):
@@ -425,7 +433,7 @@ _RES_CLASSES = (2160, 1080, 720)
 
 def _other_res(named: int, ours: int) -> bool:
     """an NZB whose names say another resolution class than the source's: same_cut always
-    refuses those. Unsaid or unknown on either side refuses nothing."""
+    refuses those outside a live rebuild (Deps.donor). Unsaid or unknown on either side refuses nothing."""
     return named in _RES_CLASSES and ours in _RES_CLASSES and named != ours
 
 
@@ -480,7 +488,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
         except Exception as e:  # noqa: BLE001  # import, read or probe fault, missing segments
             _refuse_import(db, d, job)
             return f"it cannot be imported or read ({type(e).__name__})"
-        no = same_cut(mine, new, d)
+        no = same_cut(mine, new, d, donor=d.donor)
         if no is not None:
             _refuse_import(db, d, job)
         if no is None:
@@ -489,6 +497,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
                 "audio": [_first(mine.get("audio")), _first(new.get("audio"))],
                 "subs": [len(mine.get("subs") or []), len(new.get("subs") or [])],
                 "height": [mine.get("height"), new.get("height")],
+                "width": [mine.get("width"), new.get("width")],
                 "size": [mine.get("size"), new.get("size")]})
         return no
 
@@ -525,7 +534,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
                 dead_planned = True  # a live rebuild tried it and gave up on it
                 why["tried live already"] = 1
                 rejected.append({"title": "the planned alternative", "why": "tried live already"})
-            elif d.probe and _other_res(nzb_named_resolution(raw), qualify.source_resolution(row)):
+            elif d.probe and not d.donor and _other_res(nzb_named_resolution(raw), qualify.source_resolution(row)):
                 # same_cut would refuse it after its import (12-13 L smoke: 11 s while a viewer waited)
                 dead_planned = True
                 why["another resolution by its name"] = 1

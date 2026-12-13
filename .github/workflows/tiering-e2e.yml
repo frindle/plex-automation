@@ -32,7 +32,7 @@ jobs:
           sudo apt-get install -y fuse3 ffmpeg bindfs python3-venv
       - name: Syntax checks
         run: |
-          python3 -m py_compile tiering/e2e/plexctl.py tiering/e2e/fake_webdav.py
+          python3 -m py_compile tiering/e2e/plexctl.py tiering/e2e/fake_webdav.py tiering/e2e/check_donor_filters.py
           for f in tiering/e2e/*.sh; do bash -n "$f"; done
       - name: Media is deterministic
         run: |
@@ -55,6 +55,8 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" -q install pytest pytest-xdist blake3 -r requirements.txt
       - name: Build the tiering image (tierfs and the runner)
         run: docker build -f tiering/Dockerfile -t tiering:e2e .
+      - name: A live rebuild's donor filters run in the image's ffmpeg (cropdetect, zscale, tonemap)
+        run: docker run --rm -i tiering:e2e python -I - < tiering/e2e/check_donor_filters.py
       - name: Offload tier, real runner, emulated mount
         run: |
           "$RUNNER_TEMP/venv/bin/python" -m pytest --confcutdir=tiering/e2e \
