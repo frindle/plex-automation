@@ -267,6 +267,17 @@ def test_a_miss_is_not_searched_again_soon(tmp_path, monkeypatch):
     assert len(w.scored) == 2
 
 
+def test_a_miss_that_skipped_releases_does_not_hold_back_a_whole_file_swap(tmp_path, monkeypatch):
+    # 12-13 LT2: the rebuild's last pick skipped the two releases it gave up on and missed; the
+    # background replace (no skips) was then refused as "found nothing recently"
+    w = world(tmp_path, monkeypatch, planned_stat="missing", found=None)
+    w.sub.choose(w.db, w.row, w.deps, True, avoid=frozenset({"n1"}))
+    r = w.sub.choose(w.db, w.row, w.deps, True, avoid=frozenset({"n1"}))
+    assert len(w.scored) == 1 and "not asking again" in r["reason"]  # skips keep their cooldown
+    w.sub.substitute_release(w.db, w.row, w.deps)
+    assert len(w.scored) == 2  # a search with no skips is asked
+
+
 def test_dry_run_changes_nothing(tmp_path, monkeypatch):
     w = world(tmp_path, monkeypatch)
     r = w.sub.substitute_release(w.db, w.row, w.deps, apply=False)

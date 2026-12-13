@@ -554,7 +554,10 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
                 why[no] = 1
                 rejected.append({"title": "the planned alternative", "why": no})
     # unplanned: ask the indexers
-    key = f"substitute_search:{id}"
+    # a search that skips releases a live rebuild gave up on has its own cooldown: its miss says
+    # nothing of those releases, which a whole-file swap may still take (12-13 LT2: both refused
+    # by the rebuild, then the background replace was told "found nothing recently")
+    key = f"substitute_search:{id}" + (":avoid" if avoid else "")
     last = st.kv_get(db, key)
     if last and d.clock() - float(last) < d.cooldown_s:
         return _fail("a live search for this row found nothing recently; not asking again yet",
