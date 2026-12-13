@@ -429,6 +429,36 @@ func TestStreamVerifiedBadChunkFailsAfterOneRefetch(t *testing.T) {
 	}
 }
 
+// A live test's lost stretch (testDeadPath) comes from the remote as zeros, as AltMount sends
+// articles that are gone: the verified chunk holding it fails as a real loss does, and another
+// row's stretch changes nothing here.
+func TestStreamTestDeadStretchFailsItsChunk(t *testing.T) {
+	const cs = 1 << 20
+	data := randomData(streamTestSize, 13)
+	rs := newRangeServer(t, data)
+	ck := &chunkCheck{base: 0, size: cs}
+	for off := int64(0); off < streamTestSize; off += cs {
+		ck.sums = append(ck.sums, blake3.Sum256(data[off:min(off+cs, streamTestSize)]))
+	}
+	p := filepath.Join(t.TempDir(), "test-dead.json")
+	if err := os.WriteFile(p, []byte(`{"x": [[2097252, 2098252]], "other": [[0, 4096]]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TIERING_TEST_DEAD_FILE", p)
+	r := newTestRemote(t, rs, nil)
+	s := r.newVerifiedStream("x", testRemote, 0, streamTestSize, ck)
+	defer s.Close()
+	buf := make([]byte, 1000)
+	if err := s.readAt(context.Background(), buf, 0); err != nil || !bytes.Equal(buf, data[:1000]) {
+		t.Fatalf("chunk outside the stretch: %v", err)
+	}
+	err := s.readAt(context.Background(), buf, 2*cs+5)
+	var bc *badChunkError
+	if !errors.As(err, &bc) || bc.Offset != 2*cs {
+		t.Fatalf("got %v, want a bad chunk at %d", err, 2*cs)
+	}
+}
+
 // A pending manifest has no hash to check a chunk against. A zero run is fetched once more; a
 // remote that now answers right is served, and one that answers the same is served too: zeros
 // alone never fail a read (U4).
