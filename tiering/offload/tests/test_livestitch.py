@@ -163,10 +163,10 @@ def test_the_follow_up_is_queued_before_the_stitched_sha256_is_kept(env, monkeyp
     seen = []
     real = st.update_if
 
-    def update_if(db, id, state, **kw):
+    def update_if(db, id, expect_state, **kw):
         if "sha256" in kw and kw["sha256"] != was:
             seen.append(st.kv_get(env.db, "stitched_pending", {}).get(ID, {}).get("was"))
-        return real(db, id, state, **kw)
+        return real(db, id, expect_state, **kw)
     monkeypatch.setattr(st, "update_if", update_if)
     r = env.promote(reader, urgent=lambda: True, rescue=FakeRescue())
     assert r.ok and r.state == "whole", r
