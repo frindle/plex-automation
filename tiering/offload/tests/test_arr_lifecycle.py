@@ -106,6 +106,23 @@ def test_upgrade_at_a_new_name_retires_the_row_and_keeps_the_new_file(w):
     assert "l_superseded" in [e[1] for e in w.state.evlog]
 
 
+def test_a_substitute_not_linked_yet_is_never_taken_for_an_upgrade(w):
+    """A local swap's new row is offloaded with no L until the swap links it. The arr's file is
+    then the original's own local file: never an upgrade that replaced the new row."""
+    p = str(w.tmp / "lib" / "Film.mkv")
+    w.row("a1", 1, p, "whole")
+    open(p, "w").write("the local original")
+    w.state.rows["n1"] = dict(id="n1", rating_key="1", lib_path=None, state="offloaded",
+                              size=T.GB, sha256=None, updated_ts=0)
+    w.arrs.loc = loc(p)
+    assert w.runner._l_superseded(db(w), w.state.get(None, "n1"), loc(p)) is False
+    w.run()
+    assert w.state.rows["n1"]["state"] == "offloaded" and w.state.rows["a1"]["state"] == "whole"
+    assert "l_superseded" not in [e[1] for e in w.state.evlog]
+    assert open(p).read() == "the local original"
+    assert ("promote", "n1") not in w.calls and ("demote", "n1") not in w.calls
+
+
 @pytest.mark.parametrize("what", ["link", "missing", "empty"])
 def test_a_path_that_is_no_real_file_does_not_retire_the_row(w, what):
     old, *_ = offloaded(w, "a1", "Film.720p.mkv")
