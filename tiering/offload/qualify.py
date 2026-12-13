@@ -611,17 +611,18 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         cands.append(rel)
         if is_pack:
             pack_ids.add(rel.link or rel.guid)
-    # highest resolution first: upgrade or keep, never downgrade while another option is
-    # left (a 4K source tries every 4K alternative before 1080p). Within a resolution an HEVC
-    # listing that loses nothing by its name and size first (prefer_hevc), then a
-    # name that differs from ours is the better bet for a different upload; the name never
-    # decides, only the message-ids do
-    cands.sort(key=lambda r: (-r.resolution,
+    # the source's resolution first, then the nearest higher, then the nearest lower: never a
+    # downgrade while another option is left (a 4K source tries every 4K alternative before
+    # 1080p), and a 1080p source keeps a 1080p restore path before a 4K one. That one is what a
+    # live rebuild can cut into the file a viewer plays (the same picture size), and a whole-file
+    # swap to it keeps Plex's transcodes and the data read per play as they were. Within a
+    # resolution an HEVC listing that loses nothing by its name and size first (prefer_hevc),
+    # then a name that differs from ours is the better bet for a different upload; the name never
+    # decides, only the message-ids do. An unknown source resolution keeps highest first.
+    near = _nearest_first(source_resolution(row))
+    cands.sort(key=lambda r: (near(r.resolution),
                               (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
                               _clean(r.title) == own_name, _clean(r.title), r.link))
-    if fit:  # a viewer is moved onto the pick: the nearest picture first (the sort is stable)
-        near = _nearest_first(source_resolution(row))
-        cands.sort(key=lambda r: near(r.resolution))
     counted: list[frozenset] = []
     best = 0
     fails = 0
