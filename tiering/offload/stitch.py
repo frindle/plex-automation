@@ -1399,8 +1399,10 @@ def _latency(f):
     return None if not f["latency_plus1"] else f["reorder"] + f["latency_plus1"] - 1
 
 
-def sps_share_why(of: dict, nf: dict) -> list:
-    """why our SPS fields nf cannot be decoded with the original's of ([] when they can)"""
+def sps_share_why(of: dict, nf: dict, refs: int | None = None) -> list:
+    """why our SPS fields nf cannot be decoded with the original's of ([] when they can). refs: the references
+    libx265 was given; with no reordered picture its slices hold those and the one decoded, whatever
+    picture buffer it writes (max(reorder + 2, ref) + 1: 3 for an original of 2, 12-13)"""
     why = ["%s: %s" % (w, x["stop"]) for w, x in (("original", of), ("ours", nf)) if x.get("stop")]
     if why:
         return why
@@ -1410,9 +1412,10 @@ def sps_share_why(of: dict, nf: dict) -> list:
     own = ("num_st_rps", "st_rps") if nf.get("num_st_rps") == 0 else ()  # our slices code every set
     why += ["%s differ" % k if k in ("st_rps", "lt_sps") else "%s %s, ours %s" % (k, of.get(k), nf.get(k))
             for k in SPS_SAME + ("separate_colour_plane",) if k not in own and of.get(k) != nf.get(k)]
+    need = {"dpb": refs + 1 if refs and nf["reorder"] == 0 else nf["dpb"], "reorder": nf["reorder"]}
     for k in ("dpb", "reorder"):
-        if nf[k] > of[k]:
-            why.append("our %s %d is over the original's %d" % (k, nf[k], of[k]))
+        if need[k] > of[k]:
+            why.append("our %s %d is over the original's %d" % (k, need[k], of[k]))
     lo, ln = _latency(of), _latency(nf)
     if lo is not None and (ln is None or ln > lo):
         why.append("our latency %s is over the original's %d" % (ln, lo))
@@ -1439,12 +1442,13 @@ def x265_match(of: dict):
         p.append("rect=1")
     # libx265 reorders 2 pictures with a B-pyramid, 1 without, none with no B-frames; its picture buffer is
     # max(reorder + 2, ref) + 1 and its latency increase the B-frame count. The probe checks what it wrote.
+    # With no B-frames its slices need only ref + 1: sps_share_why is told the references.
     lat = _latency(of)
     for reorder in range(min(of["reorder"], 2), -1, -1):
         bf = (0, 2, 3)[reorder]
         if lat is not None:
             bf = min(bf, lat - reorder)
-        if bf >= reorder and reorder + 3 <= of["dpb"]:
+        if bf >= reorder and (reorder + 3 if reorder else 2) <= of["dpb"]:
             break
     else:
         return [], "the original's picture buffer (%d) is smaller than libx265 can use" % of["dpb"]
@@ -2302,7 +2306,7 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
             nf = {"stop": "its SPS cannot be read"}
         finally:
             _rm_quiet(probe_out)
-        w = sps_share_why(of, nf)
+        w = sps_share_why(of, nf, next((int(p[4:]) for p in x if p.startswith("ref=")), None))
         ids = dict(pid, sps=of.get("sps_id"), share=True)
         if not w and nf["num_st_rps"] < of["num_st_rps"]:
             ids.update(rps=of["log2_max_poc_lsb"],

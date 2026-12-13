@@ -966,7 +966,10 @@ def test_x265_match_asks_for_the_originals_coding_tree():
     assert "bframes=0" in p and "ref=2" in p
     p, _ = st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(4, 1, 1))))
     assert "bframes=0" in p
-    assert st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(1, 0, 0))))[1]  # no room for libx265
+    # a buffer of 2 (12-13: an original with 1 reference set) leaves it one reference and no B-frames
+    p, why = st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(1, 0, 0))))
+    assert why is None and "bframes=0" in p and "ref=1" in p
+    assert st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(0, 0, 0))))[1]  # no room for libx265
     assert st.x265_match({"stop": "PCM"}) == ([], "PCM")
 
 
@@ -981,6 +984,16 @@ def test_sps_share_why_names_what_the_slices_could_not_be_decoded_with():
     assert "dpb" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(dpb=(5, 2, 9)))))
     assert "latency" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(dpb=(4, 2, 0)))))
     assert "profile 4" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(profile="00100"))))
+
+
+def test_sps_share_why_counts_what_libx265_slices_hold_with_no_b_frames():
+    # libx265 with ref=1 and no B-frames writes a buffer of 3; its slices hold 2, as the original's of 2 does
+    of = st.hevc_sps_fields(_hevc_sps_x265(dpb=(1, 0, 0)))
+    ours = st.hevc_sps_fields(_hevc_sps_x265(dpb=(2, 0, 0)))
+    assert st.sps_share_why(of, ours, 1) == []
+    assert "dpb 3" in " ".join(st.sps_share_why(of, ours))
+    assert "dpb 3" in " ".join(st.sps_share_why(of, ours, 2))
+    assert "dpb" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(dpb=(2, 1, 0))), 1))  # reorders
 
 
 def test_a_shared_sps_drops_our_vps_and_sps_and_points_our_pps_at_the_originals():
