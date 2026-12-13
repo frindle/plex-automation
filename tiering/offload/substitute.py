@@ -114,6 +114,7 @@ class Deps:
     reads: object = None  # bgreads.ReadCounter: the hash build's whole-file read takes one first
     plex: object = None  # snapshot(rk), rating_key_of(path), rating_keys(paths), apply(rk, state): the watch state
     arr: object = None  # check(row, share, size) -> "synced"|"pending"|"unknown": the arr's file record
+    plex_idle: Callable | None = None  # asked again before the swap is committed and while the hash is built: False defers it
     open_holders: Callable | None = None  # open_holders(path) -> pids with the file open; a local original is swapped out only while none does
 
 
@@ -771,10 +772,12 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
                 return fail(READS_SPENT)
             if out.get("kind") == "stop":
                 return fail(STOPPED)
+            if out.get("kind") == "busy":
+                return fail(LOCAL_OPEN)  # deferred like an open reader: no try, no bad release
             msg = "the substitute could not be read whole and proven; the local file stays"
             if out.get("kind") == "proof":
                 return bad_release(msg)  # the release itself is bad: not picked again
-            return fail(msg)
+            return fail(msg)  # None without a kind (retired, built elsewhere) is no failed proof
     cur = st.get(db, nid)
     if cur is None or cur["state"] != "offloaded":
         # retired while it was imported or read (never linked over L for it)
@@ -785,6 +788,9 @@ def _build(db, id, pick, d: Deps) -> ops.Result:
         # an open reader would break its next seek or reopen. L is untouched; try again later.
         _rollback_prepared(db, rec, d)
         return fail(LOCAL_OPEN)
+    if d.plex_idle is not None and not d.plex_idle():
+        _rollback_prepared(db, rec, d)
+        return fail(LOCAL_OPEN)  # a viewer came while it was fetched: deferred, no try used
     rec["phase"] = "linking"
     journal_put(db, rec)
     err = _complete(db, rec, d)
@@ -1609,6 +1615,9 @@ def _hash_build(db, nid, d, stop, out):
                 return False
             if len(sums) - checked >= HASH_RECHECK_CHUNKS:
                 checked = len(sums)
+                if d.plex_idle is not None and not d.plex_idle():
+                    out["kind"] = "busy"
+                    return None  # a viewer came: the swap waits, no try is used
                 cur = st.get(db, nid)
                 if cur is None or cur["state"] != "offloaded":
                     log.warning("%s: substitute hash build stopped: the row was retired", nid)

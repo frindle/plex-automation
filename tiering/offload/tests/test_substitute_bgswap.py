@@ -155,3 +155,31 @@ def test_the_hold_of_a_deleted_substitute_waits_for_the_grace_days(tmp_path, mon
         w.db.execute("DELETE FROM files WHERE id=?", (nid,))
         w.db.execute("UPDATE files SET updated_ts=? WHERE id=?", (time.time(), OLD))
     assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
+
+
+def test_a_viewer_who_comes_before_the_swap_is_committed_defers_it_without_a_try(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    imp = jobs(w)
+    w.deps.plex_idle = lambda: False
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.LOCAL_OPEN
+    assert os.path.islink(w.lib) and w.st.by_path(w.db, w.lib)["id"] == OLD
+    assert imp.removed == ["job1"]
+
+
+def test_a_viewer_during_the_hash_defers_a_local_swap(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    jobs(w)
+    monkeypatch.setattr(w.sub, "HASH_RECHECK_CHUNKS", 1)
+    w.deps.plex_idle = lambda: False
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.LOCAL_OPEN
+    assert not os.path.islink(w.lib) and w.sub.bad_releases(w.db, OLD) == []
+
+
+def test_a_hash_build_that_returns_none_is_no_failed_proof(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    jobs(w)
+    monkeypatch.setattr(w.sub, "hash_build", lambda *a, **k: None)
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and w.sub.bad_releases(w.db, OLD) == []
