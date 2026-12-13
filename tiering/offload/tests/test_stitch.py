@@ -996,6 +996,50 @@ def test_a_shared_sps_drops_our_vps_and_sps_and_points_our_pps_at_the_originals(
     assert (r.u(1), r.u(1), r.ue()) == (1, 0, 15)
 
 
+_PPS0 = bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0", "0", "000", "1101")  # no output flag, no extra bits
+_RPS_IDS = {"vps": 1, "sps": 0, "pps": 15, "pps2": 7, "share": True, "rps": 8}
+
+
+def test_a_shared_sps_with_short_term_sets_gets_a_second_pps_and_one_bit_in_each_slice_with_a_poc():
+    vps = bytes([32 << 1, 1]) + _bits((0, 4), "11" * 10)
+    idr = bytes([19 << 1, 1]) + _bits("1", "0", _ue(0), "110011" * 9)
+    # TRAIL_R: first slice, PPS id, slice_type P, POC lsb 37, the set coded here (one picture back, used), data
+    trail = bytes([1 << 1, 1]) + _bits("1", _ue(0), _ue(1), (37, 8), "0", _ue(1), _ue(0), _ue(0), "1", "0110" * 8)
+    data = st.length_prefixed([vps, _hevc_sps_x265(), _PPS0, idr, trail], 4)
+    out = list(st.split_nals(st.set_ids(HEVC, data, 4, _RPS_IDS), 4))
+    assert [(x[0] >> 1) & 0x3F for x in out] == [34, 34, 19, 1]
+    r = _read(out[0], 2)
+    assert (r.ue(), r.ue(), r.u(2), r.u(3), r.u(4)) == (15, 0, 0, 0, 0b1101)
+    r = _read(out[1], 2)
+    assert (r.ue(), r.ue(), r.u(2), r.u(3), r.u(4)) == (7, 0, 0, 1, 0b1101)  # one slice_reserved_flag
+    r = _read(out[2], 2)
+    assert (r.u(1), r.u(1), r.ue()) == (1, 0, 15)  # an IDR has no POC and no set: as before
+    r = _read(out[3], 2)
+    assert (r.u(1), r.ue(), r.u(1), r.ue(), r.u(8), r.u(1)) == (1, 7, 0, 1, 37, 0)
+    assert r.u(1) == 0  # inter_ref_pic_set_prediction_flag
+    assert (r.ue(), r.ue(), r.ue(), r.u(1)) == (1, 0, 0, 1)
+    assert [r.u(1) for _ in range(32)] == [int(c) for c in "0110" * 8]
+    assert len(out[3]) == len(trail) + 1 and out[3][-4:] == trail[-4:]  # the rest moved by one whole byte
+
+
+def test_slices_a_shared_sps_with_sets_cannot_take_are_refused():
+    trail = bytes([1 << 1, 1]) + _bits("1", _ue(0), _ue(1), (37, 8), "1", "0110" * 8)  # names an SPS set
+    with pytest.raises(st.ToolError):
+        st.set_nal_ids(HEVC, trail, _RPS_IDS)
+    second = bytes([1 << 1, 1]) + _bits("0", _ue(0), "0110" * 8)  # not the picture's first slice
+    with pytest.raises(st.ToolError):
+        st.set_nal_ids(HEVC, second, _RPS_IDS)
+    with pytest.raises(st.ToolError):  # a PPS with an output flag
+        st.set_nal_ids(HEVC, bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0101"), _RPS_IDS)
+
+
+def test_sps_share_why_takes_the_originals_sets_when_ours_has_none():
+    with_sets = st.hevc_sps_fields(_hevc_sps_x265(sets=_SETS[:1]))
+    assert st.sps_share_why(with_sets, st.hevc_sps_fields(_hevc_sps_x265())) == []
+    other = st.hevc_sps_fields(_hevc_sps_x265(sets=(_ue(1) + _ue(0) + _ue(1) + "1",)))  # one set of its own
+    assert "st_rps differ" in st.sps_share_why(with_sets, other)
+
+
 def _share_env(monkeypatch, ours_sps):
     from fractions import Fraction
     from types import SimpleNamespace
@@ -1038,6 +1082,31 @@ def test_every_libx265_encode_names_its_thread_pool(monkeypatch):
     assert "pools=2" in x[x.index("-x265-params") + 1].split(":")  # never more threads than CPUs
     v["enc"] = "hevc_nvenc"
     assert "-x265-params" not in st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+
+
+def test_share_sps_keeps_an_original_with_sets_when_ours_codes_its_own(monkeypatch):
+    # the original's SPS has one short-term set (12-13 live test: the GPU's encoder cannot write it, libx265 none)
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))
+    pv["nals"][1] = _hevc_sps_x265(sets=_SETS[:1])
+    vps = pv["nals"][0]
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [vps, _hevc_sps_x265(dpb=(4, 2, 4)), _PPS0],
+                                                           "nal_len": 4})
+    notes = []
+    ids, shared, est = st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0,
+                                    lambda n: "/w/" + n, notes, run=cmds.append)
+    assert shared and notes == ["the original's SPS"]
+    assert ids == {"vps": 1, "sps": 0, "pps": 15, "share": True, "rps": 8, "pps2": 7}
+    assert est < 60  # our two PPSs
+
+
+def test_share_sps_falls_back_when_our_pps_has_fields_the_slice_edit_cannot_take(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))  # its PPS has an output flag
+    pv["nals"][1] = _hevc_sps_x265(sets=_SETS[:1])
+    notes = []
+    pid = {"vps": 1, "sps": 1, "pps": 15}
+    ids, shared, _ = st.share_sps(v, {"codec": HEVC}, pv, pid, "repl", 10.0, lambda n: "/w/" + n, notes,
+                                  run=cmds.append)
+    assert (ids, shared) == (pid, False) and "cannot point at the original's SPS" in notes[0]
 
 
 def test_share_sps_falls_back_to_own_sets_when_the_probe_differs(monkeypatch):

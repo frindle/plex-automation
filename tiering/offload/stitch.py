@@ -1093,6 +1093,9 @@ def h264_pps_info(pps: bytes) -> dict:
 # slice data behind it moves by exactly one byte, so CABAC and entry-point alignment stay valid.
 
 PPS_REWRITE_IDS = range(15, 31)
+# With a shared SPS that has short-term sets, each of our non-IDR slices gets one bit (set_nal_ids): their
+# PPS is a second one with one reserved slice header bit and an id of 7..14 (7 bits), so it grows by 8 too.
+PPS_RPS_IDS = range(7, 15)
 
 
 def _unesc(b: bytes) -> bytes:
@@ -1191,9 +1194,23 @@ def _zero(*ids):
         raise ToolError("the encoder wrote a parameter set id other than 0")
 
 
+def _grow_byte(rb: bytes, lo: int, hi: int, new) -> bytes:
+    """rb with its bits [lo, hi) replaced by new [(value, nbits)], 8 bits longer: what follows moves one byte on"""
+    if sum(k for _v, k in new) != hi - lo + 8:
+        raise ValueError("a slice header edit must add one byte")
+    q, k = divmod(hi, 8)
+    out = int.from_bytes(rb[:q + 1], "big") >> ((q + 1) * 8 - lo)
+    for v, n in new:
+        out = out << n | v
+    out = out << (8 - k) | rb[q] & ((1 << (8 - k)) - 1)
+    return out.to_bytes(q + 2, "big") + rb[q + 1:]
+
+
 def set_nal_ids(codec: str, nal: bytes, ids: dict):
     """nal with the ids of the original's sets avoided: our sets (ids all 0) get ids, our slices the PPS id.
-    With ids["share"] (HEVC) our VPS and SPS are dropped (None) and our PPS points at the original's SPS."""
+    With ids["share"] (HEVC) our VPS and SPS are dropped (None) and our PPS points at the original's SPS;
+    with ids["rps"] too (the bits of a POC lsb) our PPS is also sent as ids["pps2"] (a list of two) for the
+    non-IDR slices, which say they code their own short-term set (7.3.6.1, 7.3.7)."""
     avc = codec == "V_MPEG4/ISO/AVC"
     hdr = 1 if avc else 2
     t = nal[0] & 0x1F if avc else (nal[0] >> 1) & 0x3F
@@ -1209,7 +1226,15 @@ def set_nal_ids(codec: str, nal: bytes, ids: dict):
     if (avc and t == 8) or (not avc and t == 34):
         r = Bits(rb)
         _zero(r.ue(), r.ue())
-        return nal[:hdr] + _esc(_splice_bits(rb, 0, r.i, [_ue(ids["pps"]), _ue(ids["sps"])]))
+        hi = r.i
+        one = nal[:hdr] + _esc(_splice_bits(rb, 0, hi, [_ue(ids["pps"]), _ue(ids["sps"])]))
+        if avc or not ids.get("rps"):
+            return one
+        dep, out_flag, extra = r.u(1), r.u(1), r.u(3)
+        if out_flag or extra:
+            raise ToolError("our PPS has slice header fields the shared SPS's slices are not rewritten for")
+        two = _splice_bits(rb, 0, hi + 5, [_ue(ids["pps2"]), _ue(ids["sps"]), (dep, 1), (0, 1), (1, 3)])
+        return [one, nal[:hdr] + _esc(two)]
     if not avc and t == 32:
         _zero(rb[0] >> 4)
         return nal[:hdr] + _esc(_splice_bits(rb, 0, 4, [(ids["vps"], 4)]))
@@ -1226,21 +1251,38 @@ def set_nal_ids(codec: str, nal: bytes, ids: dict):
     if avc:
         r.ue()
         r.ue()
+        first = 1
     else:
-        r.u(2 if 16 <= t <= 23 else 1)
+        first = r.u(1)
+        r.u(1 if 16 <= t <= 23 else 0)
     p = r.i
     _zero(r.ue())
-    q, k = divmod(p, 8)
-    v = (rb[q] >> (8 - k)) << 9 | (ids["pps"] + 1)
-    v = v << (7 - k) | rb[q] & ((1 << (7 - k)) - 1)
-    return nal[:hdr] + _esc(rb[:q] + v.to_bytes(2, "big") + rb[q + 1:])
+    if avc or not ids.get("rps") or t in (19, 20):
+        return nal[:hdr] + _esc(_grow_byte(rb, p, p + 1, [_ue(ids["pps"])]))
+    # a slice with a POC: after its POC lsb, short_term_ref_pic_set_sps_flag (0: its set is coded here), then
+    # inter_ref_pic_set_prediction_flag, which a set coded after the SPS's sets has; 0, as ours is not predicted
+    if not first:
+        raise ToolError("our encoder wrote more than one slice to a picture")
+    r.ue()  # slice_type (the PPS has no pic_output_flag, 4:2:0 no colour_plane_id)
+    r.u(ids["rps"])
+    if r.u(1):
+        raise ToolError("our slice names a short-term set of its SPS")
+    e = r.i
+    mid = Bits(rb)
+    mid.i = p + 1
+    new = [_ue(ids["pps2"]), (0, 1), (mid.u(e - p - 1), e - p - 1), (0, 1)]  # PPS id, slice_reserved_flag, .., flag
+    return nal[:hdr] + _esc(_grow_byte(rb, p, e, new))
 
 
 def set_ids(codec: str, data: bytes, n: int, ids) -> bytes:
     """length-prefixed NAL units with set_nal_ids applied to each"""
     if not ids:
         return data
-    return length_prefixed([y for y in (set_nal_ids(codec, x, ids) for x in split_nals(data, n)) if y is not None], n)
+    out = []
+    for x in split_nals(data, n):
+        y = set_nal_ids(codec, x, ids)
+        out += [] if y is None else y if isinstance(y, list) else [y]
+    return length_prefixed(out, n)
 
 
 # ---------------------------------------------------------------- a shared HEVC SPS
@@ -1251,6 +1293,8 @@ def set_ids(codec: str, data: bytes, n: int, ids) -> bytes:
 # encode the stretch for the original's own SPS, the stretch sends no SPS of its own: its PPS (an id of its
 # own, PPS changes cost nothing) points at the original's SPS. That needs every SPS field the slices are
 # parsed and decoded with to be the same, and our picture buffer and reorder needs within the original's.
+# The original's short-term sets are the exception: libx265 writes none and codes each slice's own, which
+# the original's SPS decodes once each slice has the one bit sets in an SPS add (set_nal_ids, ids["rps"]).
 
 SPS_SAME = ("max_sub_layers_minus1", "chroma_format_idc", "width", "height", "conf_win", "bit_depth_luma",
             "bit_depth_chroma", "log2_max_poc_lsb", "log2_min_cb", "log2_diff_max_min_cb", "log2_min_tb",
@@ -1363,8 +1407,9 @@ def sps_share_why(of: dict, nf: dict) -> list:
     # Main and Main 10 have no SPS extensions (range extension tools need RExt profiles)
     why = ["%s profile %d" % (w, x["profile_idc"]) for w, x in (("original", of), ("ours", nf))
            if x["profile_idc"] not in (1, 2)]
+    own = ("num_st_rps", "st_rps") if nf.get("num_st_rps") == 0 else ()  # our slices code every set
     why += ["%s differ" % k if k in ("st_rps", "lt_sps") else "%s %s, ours %s" % (k, of.get(k), nf.get(k))
-            for k in SPS_SAME + ("separate_colour_plane",) if of.get(k) != nf.get(k)]
+            for k in SPS_SAME + ("separate_colour_plane",) if k not in own and of.get(k) != nf.get(k)]
     for k in ("dpb", "reorder"):
         if nf[k] > of[k]:
             why.append("our %s %d is over the original's %d" % (k, nf[k], of[k]))
@@ -2258,6 +2303,17 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
         finally:
             _rm_quiet(probe_out)
         w = sps_share_why(of, nf)
+        ids = dict(pid, sps=of.get("sps_id"), share=True)
+        if not w and nf["num_st_rps"] < of["num_st_rps"]:
+            ids.update(rps=of["log2_max_poc_lsb"],
+                       pps2=next((k for k in PPS_RPS_IDS if k not in ps_ids(vt["codec"], pv["nals"])[2]), None))
+            if ids["pps2"] is None:
+                w = ["the original uses every PPS id of 7..14"]
+        if not w:
+            try:
+                est = len(set_ids(vt["codec"], length_prefixed(ours["nals"], pv["nal_len"]), pv["nal_len"], ids))
+            except (ToolError, ValueError) as e:
+                w = ["our sets cannot point at the original's SPS: %s" % e]
         if s is not None:
             nv_failed = nv_failed or bool(nf.get("failed"))
             nv_compared += not nf.get("failed")
@@ -2266,8 +2322,6 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
         if not w:
             if s is not None:
                 _NV_SHARED[key] = s
-            ids = dict(pid, sps=of["sps_id"], share=True)
-            est = len(set_ids(vt["codec"], length_prefixed(ours["nals"], pv["nal_len"]), pv["nal_len"], ids))
             notes.append("the original's SPS" + (" (GPU %s)" % " ".join(map(str, s)) if s else ""))
             return ids, True, est
         if s is None or i == last_nv or nv_failed:  # the CPU's try or the last GPU one: its reason stands
