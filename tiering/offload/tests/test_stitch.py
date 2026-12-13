@@ -638,6 +638,34 @@ def test_grid_fit_finds_the_frame_grid_and_rebuilds_its_ticks(floor, ph):
     assert st.grid_ticks(fit, 1e6, ts[0], ts[-1] + 1) == ts
 
 
+def test_gap_ticks_leave_out_a_frame_the_original_dropped_before_the_gap():
+    # 60 s of intact frames before A with one frame missing 33.5 s before it (the original dropped
+    # it): the gap starts at frame 1440 and ends at 1700; the stored frames after B start there
+    ts = [int(k * DD24 / 1e6 + 0.5) for k in range(1800)]  # rounded like grid_ticks
+    drop = 1440 - 804
+    before = ts[:1440]
+    del before[drop]
+    fit = st.grid_fit(before + ts[1700:1760], DD24, 1e6)
+    assert fit
+    got = st.gap_ticks(fit, 1e6, before, ts[1700:1760], ts[1440], ts[1700])
+    assert got == ts[1440:1700]
+    assert ts[drop] not in got  # it timed the rebuilt keyframe 33.5 s early
+
+
+def test_gap_ticks_keep_the_leading_pictures_of_the_keyframe_at_a():
+    # open GOP: the two frames before the cue at A are stored after it (in the gap)
+    ts = [int(k * DD24 / 1e6 + 0.5) for k in range(400)]
+    before = ts[:98]
+    fit = st.grid_fit(before + ts[300:], DD24, 1e6)
+    assert st.gap_ticks(fit, 1e6, before, ts[300:], ts[100], ts[300]) == ts[98:300]
+
+
+def test_a_block_outside_its_cluster_is_refused_not_retried():
+    # a wrong time is the plan's, whichever encoder runs: Refuse, which the live stitch does not retry
+    with pytest.raises(st.Refuse):
+        st.block_bytes(1, -33533, True, b"key")
+
+
 def test_grid_fit_refuses_a_rate_change():
     ts = [round(k * DD24 / 1e6) for k in range(100)]
     ts += [ts[-1] + round(k * 1e9 / 30 / 1e6) for k in range(1, 100)]

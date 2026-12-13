@@ -278,6 +278,41 @@ def test_hash_build_stops_on_a_zero_run_and_stays_pending(tmp_path, monkeypatch)
     assert [e for e in w.st.events(w.db, row["id"]) if e["kind"] == "substitute_hash_failed"]
 
 
+def test_hash_build_reads_a_chunk_again_after_a_dropped_stream(tmp_path, monkeypatch):
+    # AltMount closed the stream early once, 10 GB in on the live run: the chunk is read again
+    import http.client
+    w = world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    row = new_row(w)
+    monkeypatch.setattr(w.sub, "HASH_READ_PAUSES", (0.0, 0.0, 0.0))
+    real, calls = w.deps.reader.read_range, []
+
+    def flaky(*a):
+        calls.append(a)
+        if len(calls) == 3:
+            raise http.client.IncompleteRead(b"x" * 10, 99)
+        return real(*a)
+    monkeypatch.setattr(w.deps.reader, "read_range", flaky)
+    assert w.sub.hash_build(w.db, row["id"], w.deps) is True
+    assert "pending" not in man(w, row["id"])
+    assert not [e for e in w.st.events(w.db, row["id"]) if e["kind"] == "substitute_hash_failed"]
+
+
+def test_hash_build_read_that_keeps_failing_is_a_fault_not_a_bad_release(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    row = new_row(w)
+    monkeypatch.setattr(w.sub, "HASH_READ_PAUSES", (0.0, 0.0))
+
+    def broken(*a):
+        raise OSError("connection reset")
+    monkeypatch.setattr(w.deps.reader, "read_range", broken)
+    out = {}
+    assert w.sub.hash_build(w.db, row["id"], w.deps, out=out) is False
+    assert out["kind"] == "fault"
+    assert man(w, row["id"])["pending"] is True
+
+
 def test_hash_build_ends_at_once_when_the_process_is_stopping(tmp_path, monkeypatch):
     # a runner shutdown (SIGTERM) must not wait for a whole-file read through the mount
     w = world(tmp_path, monkeypatch)

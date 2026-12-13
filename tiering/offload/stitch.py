@@ -141,7 +141,8 @@ class Laced(bytes):
 
 def block_bytes(track: int, rel: int, key: bool, data: bytes, dur: int | None = None) -> bytes:
     if not -32768 <= rel <= 32767:
-        raise ToolError("block time does not fit the cluster (%d ticks)" % rel)
+        # the plan's times are wrong, whichever encoder runs: no retry, no other encoder
+        raise Refuse("block time does not fit the cluster (%d ticks)" % rel)
     fl = (0x80 if (key and dur is None) else 0) | getattr(data, "lace", 0)
     hdr = enc_size(track) + struct.pack(">hB", rel, fl)
     if dur is None:
@@ -1575,6 +1576,17 @@ def packet_ticks(dd, sc, ts):
     return max(1, round(statistics.median(diffs))) if diffs else 1
 
 
+def gap_ticks(fit, sc, vbefore, vafter, t_a, end_t):
+    """The frame times of a gap that cannot be read: the grid's ticks up to B less the frames stored
+    on either side, from just after the last frame stored before A (the gap's leading pictures
+    display after the GOP before it). A tick missing earlier in the intact minute is a frame the
+    original never had (a dropped frame); taken as a gap frame it timed the rebuilt keyframe up to a
+    minute early, past what a cluster can hold."""
+    lo = min(t_a, max(vbefore) + 1) if vbefore else t_a
+    skip = set(vbefore) | {t for t in vafter if t < end_t}
+    return [t for t in grid_ticks(fit, sc, lo, end_t) if t not in skip]
+
+
 def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap_s, rep):
     """(stats, video frame times, aux layout) for a gap whose bytes cannot be read: rates from the intact
     minute before it, frame times from a constant-rate grid fitted on both sides, packet ranges from the
@@ -1607,8 +1619,7 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
     on = set(grid_ticks(fit, sc, ivt[0], end_t + 1))
     if any(t not in on for t in ivt + [end_t]):
         raise Refuse("a cue inside the gap is off the frame grid")
-    skip = set(vbefore) | {t for t, _d in after_v if t < end_t}
-    ovid = [t for t in grid_ticks(fit, sc, t_w0, end_t) if t not in skip]
+    ovid = gap_ticks(fit, sc, vbefore, [t for t, _d in after_v], ivt[0], end_t)
     audio = {t["number"] for t in otr if t["type"] == 2}
     dur = {n: packet_ticks(orig.tracks[n]["dd"], sc, [t for tr, t in before if tr == n]) for n in audio}
     lay = lost_layout(before, after, vtn, ivt, end_t, dur, audio)
