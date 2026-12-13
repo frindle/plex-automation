@@ -1103,12 +1103,69 @@ def set_ids(codec: str, data: bytes, n: int, ids) -> bytes:
 SPS_SAME = ("max_sub_layers_minus1", "chroma_format_idc", "width", "height", "conf_win", "bit_depth_luma",
             "bit_depth_chroma", "log2_max_poc_lsb", "log2_min_cb", "log2_diff_max_min_cb", "log2_min_tb",
             "log2_diff_max_min_tb", "tu_depth_inter", "tu_depth_intra", "scaling_list", "amp", "sao", "pcm",
-            "num_st_rps", "long_term", "tmvp", "strong_intra")
+            "num_st_rps", "st_rps", "long_term", "lt_sps", "tmvp", "strong_intra")
+
+
+def _st_rps(r, idx, sets):
+    """short-term set idx of an SPS, as derived (7.4.8): ((delta POC, used), ...) before the picture, then after"""
+    if idx and r.u(1):  # inter_ref_pic_set_prediction_flag: predicted from the set before it
+        ref_neg, ref_pos = sets[idx - 1]
+        d = (1 - 2 * r.u(1)) * (r.ue() + 1)
+        nn, n = len(ref_neg), len(ref_neg) + len(ref_pos)
+        used, use = [], []
+        for _ in range(n + 1):
+            u = r.u(1)
+            used.append(u)
+            use.append(1 if u else r.u(1))
+        neg = [(ref_pos[j][0] + d, used[nn + j]) for j in range(len(ref_pos) - 1, -1, -1)
+               if ref_pos[j][0] + d < 0 and use[nn + j]]
+        if d < 0 and use[n]:
+            neg.append((d, used[n]))
+        neg += [(ref_neg[j][0] + d, used[j]) for j in range(nn) if ref_neg[j][0] + d < 0 and use[j]]
+        pos = [(ref_neg[j][0] + d, used[j]) for j in range(nn - 1, -1, -1) if ref_neg[j][0] + d > 0 and use[j]]
+        if d > 0 and use[n]:
+            pos.append((d, used[n]))
+        pos += [(ref_pos[j][0] + d, used[nn + j]) for j in range(len(ref_pos))
+                if ref_pos[j][0] + d > 0 and use[nn + j]]
+        return tuple(neg), tuple(pos)
+    nneg, npos = r.ue(), r.ue()
+    if nneg + npos > 16:
+        raise ValueError("short-term set of %d pictures" % (nneg + npos))
+    neg, pos, p = [], [], 0
+    for _ in range(nneg):
+        p -= r.ue() + 1
+        neg.append((p, r.u(1)))
+    p = 0
+    for _ in range(npos):
+        p += r.ue() + 1
+        pos.append((p, r.u(1)))
+    return tuple(neg), tuple(pos)
+
+
+def _sps_tail(r, f):
+    """the SPS from num_short_term_ref_pic_sets to strong_intra_smoothing_enabled_flag, into f"""
+    n = f["num_st_rps"] = r.ue()
+    if n > 64:
+        raise ValueError("%d short-term sets" % n)
+    sets = []
+    for i in range(n):
+        sets.append(_st_rps(r, i, sets))
+    f["st_rps"] = tuple(sets)
+    f["long_term"] = r.u(1)
+    lt = []
+    if f["long_term"]:
+        k = r.ue()
+        if k > 32:
+            raise ValueError("%d long-term pictures" % k)
+        lt = [(r.u(f["log2_max_poc_lsb"]), r.u(1)) for _ in range(k)]
+    f["lt_sps"] = tuple(lt)
+    f["tmvp"], f["strong_intra"] = r.u(1), r.u(1)
+    return f
 
 
 def hevc_sps_fields(nal: bytes) -> dict:
-    """the fields of an HEVC SPS up to its VUI flag; "stop" names a part this reads no further than (scaling
-    list data, PCM, short-term sets or long-term pictures in the SPS: none can be shared)"""
+    """the fields of an HEVC SPS up to its VUI flag, its short-term sets and long-term pictures as derived;
+    "stop" names a part this reads no further than (scaling list data or PCM: neither can be shared)"""
     rb = _unesc(nal[2:])
     r = Bits(rb)
     f = {"vps_id": r.u(4)}
@@ -1139,16 +1196,7 @@ def hevc_sps_fields(nal: bytes) -> dict:
     if f["pcm"]:
         f["stop"] = "PCM"
         return f
-    f["num_st_rps"] = r.ue()
-    if f["num_st_rps"]:
-        f["stop"] = "short-term reference sets in the SPS"
-        return f
-    f["long_term"] = r.u(1)
-    if f["long_term"]:
-        f["stop"] = "long-term reference pictures"
-        return f
-    f["tmvp"], f["strong_intra"] = r.u(1), r.u(1)
-    return f
+    return _sps_tail(r, f)
 
 
 def _latency(f):
@@ -1163,8 +1211,8 @@ def sps_share_why(of: dict, nf: dict) -> list:
     # Main and Main 10 have no SPS extensions (range extension tools need RExt profiles)
     why = ["%s profile %d" % (w, x["profile_idc"]) for w, x in (("original", of), ("ours", nf))
            if x["profile_idc"] not in (1, 2)]
-    why += ["%s %s, ours %s" % (k, of.get(k), nf.get(k)) for k in SPS_SAME + ("separate_colour_plane",)
-            if of.get(k) != nf.get(k)]
+    why += ["%s differ" % k if k in ("st_rps", "lt_sps") else "%s %s, ours %s" % (k, of.get(k), nf.get(k))
+            for k in SPS_SAME + ("separate_colour_plane",) if of.get(k) != nf.get(k)]
     for k in ("dpb", "reorder"):
         if nf[k] > of[k]:
             why.append("our %s %d is over the original's %d" % (k, nf[k], of[k]))
@@ -1205,6 +1253,28 @@ def x265_match(of: dict):
         return [], "the original's picture buffer (%d) is smaller than libx265 can use" % of["dpb"]
     p += ["bframes=%d" % bf, "b-pyramid=%d" % (1 if reorder == 2 else 0), "ref=%d" % max(1, min(3, of["dpb"] - 1))]
     return p, None
+
+
+# hevc_nvenc settings tried, best first, for an original the GPU's encoder may have written. A 12-13 survey of
+# 384 library HEVC files found 57 whose SPS one of these writes exactly; the others came from libx265 with
+# 64-pixel trees (the GPU's encoder writes 32-pixel ones only) or from encoders with another transform depth,
+# one reference set or a smaller picture buffer, which no NVENC preset, tune, B-frame or reference count
+# reproduces. (preset, tune, B-frames, B-frame reference mode, references or 0 for the default)
+NVENC_SHARE = (("p5", "hq", 0, "disabled", 0), ("p6", "hq", 3, "middle", 0), ("p6", "hq", 0, "disabled", 3),
+               ("p3", "hq", 0, "disabled", 0), ("p1", "hq", 0, "disabled", 0))
+_NV_SHARED: dict = {}  # (original SPS, w, h, pix_fmt) -> the NVENC_SHARE entry that keeps it, or None: none does
+
+
+def nvenc_args(s) -> list:
+    pr, tu, bf, brm, refs = s
+    return ["-preset", pr, "-tune", tu, "-bf", str(bf), "-b_ref_mode", brm] + (["-refs", str(refs)] if refs else [])
+
+
+def nvenc_may_share(of: dict) -> bool:
+    """whether hevc_nvenc may write the original's SPS: it codes 32-pixel trees and puts 4 or 5 short-term
+    reference sets in every SPS it writes"""
+    return (not of.get("stop") and of["log2_min_cb"] + of["log2_diff_max_min_cb"] == 5
+            and of.get("num_st_rps", 0) >= 4)
 
 
 # ---------------------------------------------------------------- ffmpeg helpers
@@ -1606,7 +1676,7 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
             p.append("max-cll=" + hdr["cll"])
         a += ["-x265-params", ":".join(p)]
     else:
-        a += ["-preset", "p5", "-no-scenecut", "1"]
+        a += (nvenc_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "p5"]) + ["-no-scenecut", "1"]
     if frames:
         a += ["-frames:v", str(frames)]
     return a + ["-f", "matroska", out]
@@ -1974,11 +2044,14 @@ def cue_index(refs, video, index):
     return out
 
 
-def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None):
-    """(ids, shared, bytes our sets take at a keyframe) of an HEVC stretch libx265 encodes: when a 3-frame
-    probe with the parameters x265_match reads off the original's SPS writes slices that SPS decodes, the
-    stretch keeps those parameters and sends no VPS or SPS (ids["share"]); else it is encoded as before,
-    with its own sets under other ids"""
+def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
+    """(ids, shared, bytes our sets take at a keyframe) of an HEVC stretch: when a 3-frame probe writes slices
+    the original's SPS decodes, the stretch keeps that encode and sends no VPS or SPS (ids["share"]); else it
+    is encoded as before, with its own sets under other ids. `gpu`, the GPU's encoder when one may be used,
+    is tried first with the NVENC_SHARE settings for an original it may have written (it is fast, and
+    libx265 never puts reference sets in an SPS); then libx265, when v["enc"] is it, with what x265_match
+    reads off the original's SPS. v's enc, preset, x265 and nvenc are left as the encode that keeps the SPS,
+    or as they came with no parameter lists."""
     run = run or globals()["run"]
     osps = [n for n in pv["nals"] if (n[0] >> 1) & 0x3F == 33]
     est = 250
@@ -1986,29 +2059,60 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None):
         of = hevc_sps_fields(osps[0]) if len(osps) == 1 else {"stop": "%d SPSs in the original" % len(osps)}
     except (IndexError, ValueError):
         of = {"stop": "the original's SPS cannot be read"}
-    v["x265"], why = x265_match(of)
-    if not why:
+    enc0, preset0 = v["enc"], v.get("preset")
+    tries, whys, key = [], [], None
+    if gpu and nvenc_may_share(of):
+        key = (osps[0], v["w"], v["h"], v["pix_fmt"])
+        known = _NV_SHARED.get(key, False)
+        if known is None:
+            whys.append("no GPU setting writes it")
+        tries += [(gpu, None, [], s) for s in ((known,) if known else NVENC_SHARE if known is False else ())]
+    elif gpu and not of.get("stop"):
+        whys.append("the GPU's encoder cannot write it (%d-pixel trees, %d reference sets)" % (
+            1 << (of["log2_min_cb"] + of["log2_diff_max_min_cb"]), of.get("num_st_rps", 0)))
+    if enc0 == "libx265":
+        x, why = x265_match(of)
+        if why:
+            whys.append(why)
+        else:
+            tries.append(("libx265", preset0, x, None))
+    elif of.get("stop"):
+        whys.append(of["stop"])
+    nv_compared, nv_failed = 0, False
+    last_nv = max((i for i, t in enumerate(tries) if t[3] is not None), default=-1)
+    for i, (enc, preset, x, s) in enumerate(tries):
+        if s is not None and nv_failed:
+            continue  # the GPU did not encode (its sessions taken, a driver fault): the others fail so too
+        v.update(enc=enc, preset=preset, x265=x, nvenc=s)
         probe_out = tmp("sps_probe.mkv")
         try:
             run(video_cmd(v, repl, r_start, 1.0, 2e6, 4e6, 4e6, [], probe_out, frames=3))
             ours = parse_cp(vt["codec"], next(iter(MkvLayout(probe_out).tracks.values()))["private"])
             nsps = [n for n in ours["nals"] if (n[0] >> 1) & 0x3F == 33]
             nf = hevc_sps_fields(nsps[0]) if len(nsps) == 1 else {"stop": "%d SPSs" % len(nsps)}
-        except ToolError as e:  # libx265 refused the parameters: encoded as before
-            nf = {"stop": "the matched encode failed: %s" % str(e)[-120:]}
+        except ToolError as e:  # the encoder refused the parameters, or the GPU is busy: the next try
+            nf = {"stop": "the matched encode failed: %s" % str(e)[-120:], "failed": True}
         except (IndexError, ValueError, KeyError, StopIteration):
             nf = {"stop": "its SPS cannot be read"}
         finally:
             _rm_quiet(probe_out)
-        whys = sps_share_why(of, nf)
-        if not whys:
+        w = sps_share_why(of, nf)
+        if s is not None:
+            nv_failed = nv_failed or bool(nf.get("failed"))
+            nv_compared += not nf.get("failed")
+            if w and nv_compared == len(NVENC_SHARE):
+                _NV_SHARED[key] = None  # every setting compared and none kept it: not probed again for this format
+        if not w:
+            if s is not None:
+                _NV_SHARED[key] = s
             ids = dict(pid, sps=of["sps_id"], share=True)
             est = len(set_ids(vt["codec"], length_prefixed(ours["nals"], pv["nal_len"]), pv["nal_len"], ids))
-            notes.append("the original's SPS")
+            notes.append("the original's SPS" + (" (GPU %s)" % " ".join(map(str, s)) if s else ""))
             return ids, True, est
-        why = "; ".join(whys[:6])
-    v["x265"] = []
-    notes.append("own SPS: " + why)
+        if s is None or i == last_nv or nv_failed:  # the CPU's try or the last GPU one: its reason stands
+            whys.append(("GPU: " if s is not None else "") + "; ".join(w[:6]))
+    v.update(enc=enc0, preset=preset0, x265=[], nvenc=None)
+    notes.append("own SPS: " + "; ".join(whys))
     return pid, False, est
 
 
@@ -2354,17 +2458,17 @@ def plan(a, rep, work):
         keep_ps = length_prefixed(pv["nals"], nal_len)
         if enc != "libx264":
             pid = pick_ps_ids(vt["codec"], pv["nals"])
-        if enc == "libx265":
-            pid, sps_shared, ps_est = share_sps(v, vt, pv, pid, repl, r_start, tmp, strat[vtn]["notes"])
-            if not sps_shared and getattr(a, "video_unshared", None):
+        if enc in ("libx265", "hevc_nvenc"):
+            unshared = getattr(a, "video_unshared", None)
+            gpu = enc if enc == "hevc_nvenc" else unshared
+            pid, sps_shared, ps_est = share_sps(v, vt, pv, pid, repl, r_start, tmp, strat[vtn]["notes"], gpu=gpu)
+            if not sps_shared and v["enc"] == "libx265" and unshared:
                 # libx265 was chosen to keep the original's SPS; with its own sets anyway, the faster
                 # encoder (the GPU's) makes the stretch
-                enc = v["enc"] = a.video_unshared
+                v["enc"] = unshared
                 v["preset"] = None
-                strat[vtn]["notes"].append("encoded by %s" % enc)
-        elif enc == "hevc_nvenc":
-            sps_shared = False
-            strat[vtn]["notes"].append("own SPS: the GPU encoder cannot write the original's")
+                strat[vtn]["notes"].append("encoded by %s" % unshared)
+            enc = v["enc"]
         tight, base = [], []
         if enc == "libx264":
             probe_out = tmp("ps_probe.mkv")
