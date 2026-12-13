@@ -209,7 +209,8 @@ def test_a_rebuild_that_gives_up_with_nothing_written_only_fails_its_dead_chunk(
     r = env.promote(FakeReader(env.data, corrupt_at=dead + 10), urgent=lambda: True, rescue=fake)
     assert not r.ok and r.state == "failed"
     lines = _fill(env).split("\n")[:-1]
-    assert lines[-1] == f"failed {dead}" and set(lines[:-1]) <= {str(row["head_len"])}  # chunk 0 stands
+    # chunk 0 stands; wait lines went out while the dead chunk was re-read
+    assert lines[-1] == f"failed {dead}" and set(lines[:-1]) - {"wait"} <= {str(row["head_len"])}
 
 
 def test_a_rebuild_that_fails_after_its_last_chunk_was_listed_fails_the_file_as_a_chunk_mismatch(env):
@@ -725,3 +726,38 @@ def test_a_failed_gpu_encode_is_tried_again_before_the_stretch_gives_up(stub, mo
     else:
         assert isinstance(r.error(), sx.ToolError) and not ls.applied(stub.path, ID)
         assert told == [r.error()]  # the alert hook hears of it once
+
+
+def test_players_are_kept_waiting_while_a_wrong_chunk_is_re_read(env):
+    # tierfs reads the remote after TIERFS_FILL_STALL_S of no listing: during the re-reads of a
+    # chunk that came back wrong the fill file must still say something, or a player reads a
+    # stretch that may be gone (zeros), or original bytes next to rebuilt ones
+    row = st.get(env.db, ID)
+    bad = row["head_len"] + 10
+    fill = ops.fill_path(str(env.root / "manifests"), ID)
+    saw, seen = threading.Event(), []
+
+    class Slow(FakeReader):
+        def read_range(self, remote_path, offset, length):
+            if offset <= bad < offset + length and any(o == offset for o, _ in self.calls):
+                saw.wait(10)  # the re-read waits until the test has seen a wait line
+            return super().read_range(remote_path, offset, length)
+
+    def watch():
+        end = time.monotonic() + 10
+        while time.monotonic() < end and not saw.is_set():
+            try:
+                with open(fill, "rb") as f:
+                    if b"wait\n" in f.read():
+                        seen.append(True)
+                        saw.set()
+            except OSError:
+                pass
+            time.sleep(0.05)
+    th = threading.Thread(target=watch)
+    th.start()
+    r = env.promote(Slow(env.data, corrupt_at=bad), urgent=lambda: True)
+    saw.set()
+    th.join()
+    assert seen, "no wait line while the wrong chunk was re-read"
+    assert not r.ok  # no rebuild here: the chunk fails as before

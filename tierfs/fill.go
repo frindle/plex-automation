@@ -13,9 +13,10 @@ import (
 
 // fillView follows one <id>.fill file. The promote appends one decimal chunk
 // start per line after the chunk is on disk, and `failed <offset>` when it
-// gives up. A `wait` line lists nothing: the runner is rebuilding the middle
-// from another release (the live stitch) and the chunks come, so a player
-// keeps waiting instead of reading a remote that has nothing. The view only
+// gives up. A `wait` line lists nothing: the runner is re-reading a chunk that
+// came back wrong, or rebuilding the middle from another release (the live
+// stitch), and the chunks come, so a player keeps waiting instead of reading a
+// remote that has nothing. The view only
 // ever reads the new bytes.
 type fillView struct {
 	path string
