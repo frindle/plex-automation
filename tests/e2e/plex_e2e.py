@@ -303,6 +303,13 @@ class Plex:
         return self.cmd
 
 
+def _whole_wait(gave_up):
+    """How long a scenario waits for its row to be whole again: E2E_L_WHOLE_S (default 2400 s), but at
+    most 120 s once the live rebuild gave up or the bytes never came, as it will not turn whole by itself."""
+    w = _int(os.environ.get("E2E_L_WHOLE_S"), 2400)
+    return min(w, 120) if gave_up else w
+
+
 def _int(v, d=0):
     try:
         return int(v)
@@ -1719,7 +1726,7 @@ def sc_l():
     al = alert_kinds_since(t0)
     check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
     check(scn, not al.get("live_rebuild_failed"), "no live_rebuild_failed alert")
-    whole_by = time.time() + _int(os.environ.get("E2E_L_WHOLE_S"), 2400)
+    whole_by = time.time() + _whole_wait(al.get("live_rebuild_failed"))
     r = row_of(id)
     while r and r["state"] != "whole" and time.time() < whole_by:
         time.sleep(15)
@@ -1829,7 +1836,7 @@ def sc_ld():
     al = alert_kinds_since(t0)
     check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
     check(scn, not al.get("live_rebuild_failed"), "no live_rebuild_failed alert")
-    whole_by = time.time() + _int(os.environ.get("E2E_L_WHOLE_S"), 2400)
+    whole_by = time.time() + _whole_wait(al.get("live_rebuild_failed") or n != size)
     r = row_of(id)
     while r and r["state"] != "whole" and time.time() < whole_by:
         time.sleep(15)
