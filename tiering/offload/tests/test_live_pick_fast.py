@@ -131,16 +131,17 @@ def test_a_live_pick_that_finds_nothing_says_why(monkeypatch, caplog, tmp_path):
     assert "articles gone (1)" in str(e.value)
     assert "it cannot be imported or read (ImportFailed) (3)" in str(e.value)
     assert "not taken: Rel-A: articles gone" in caplog.text
-    # 12-12 (Penn: be told sooner): the first pick alerts at once, minutes before the viewer gets
-    # there; a second pick of the same promote does not alert again
-    with pytest.raises(ls.RescueError):
-        live.pick()
+    # 12-13: a pick alerts no more (it may start early, for a chunk that then reads right); the
+    # rescue tells started() when it takes its first stretch (12-12, Penn: be told sooner)
     import json
+    assert not alerts.exists() or alerts.read_text() == ""
+    resc = live.make({"id": rid, "head_len": 0, "size": 10, "tail_len": 0}, str(tmp_path / "s.mkv"),
+                     str(tmp_path / "s.fill"), 4, 1, None)
+    assert resc._on_take == live.started
+    resc._on_take()
     recs = [json.loads(x) for x in alerts.read_text().splitlines()]
     assert [(r["kind"], r["id"]) for r in recs] == [("live_rebuild_started", rid)]
     # the rebuild giving up is the second alert, with why
-    resc = live.make({"id": rid, "head_len": 0, "size": 10, "tail_len": 0}, str(tmp_path / "s.mkv"),
-                     str(tmp_path / "s.fill"), 4, 1, None)
     resc._on_error(ls.RescueError("no release to rebuild from"))
     recs = [json.loads(x) for x in alerts.read_text().splitlines()]
     assert recs[-1]["kind"] == "live_rebuild_failed" and "no release" in recs[-1]["reason"]

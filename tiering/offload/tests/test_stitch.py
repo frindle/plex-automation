@@ -747,6 +747,53 @@ def test_an_interval_encoded_too_big_is_encoded_again_at_the_rate_its_overshoot_
     assert all(b < a * 0.86 for a, b in zip([800_000] + rates, rates))  # every retry asks for less
 
 
+def test_libx265_encodes_the_intervals_of_a_chunk_at_once_each_at_its_own_rate(tmp_path, monkeypatch):
+    # one libx265 encode runs at about realtime (12-13): a viewer waiting at a chunk waits for its slowest
+    # interval, not for all of them in turn
+    import threading
+    from fractions import Fraction
+    from types import SimpleNamespace
+    monkeypatch.setattr(st, "X265_JOBS", 3)
+    monkeypatch.setattr(st, "video_cmd", lambda v, src, ss, dur, bps, *a, **k: ("enc", bps, ss))
+    together, asked = threading.Barrier(3, timeout=10), {}
+
+    def timed(cmd):
+        together.wait()  # all three intervals are encoding at once, or this breaks
+        asked[round(cmd[2] * 25)] = cmd[1]
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, i == 0, bytes(800)) for i, t in enumerate(slots)])
+    rooms = [60_000, 100_000, 80_000]
+    ivs, pos = [], 5000
+    for i, r in enumerate(rooms):
+        ivs.append({"t": i * 1000, "pos": pos, "end_pos": pos + r, "end_t": (i + 1) * 1000})
+        pos += r
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=3, k0=0, k1=75, bps=400_000, maxr=450_000)], vtn=1, copy_video=False, ivs=ivs,
+        kidx=[0, 25, 50], N=75, fps=Fraction(25), target=[k * 40 for k in range(75)], aux_by=[[], [], []],
+        placed_v=[], v={"enc": "libx265"}, repl="r", tmp=lambda name: str(tmp_path / name), timed=timed,
+        v_start=lambda k: k / 25, ps_est=0, pid=None, secs=lambda t: t / 1000)
+    p0, blob, per = st.build_chunk(S, 0)
+    assert p0 == 5000 and len(blob) == sum(rooms) and [x["retries"] for x in per] == [0, 0, 0]
+    tight = [st.video_room(ivs, i, [], S.kidx, S.N, 0, None, S.secs)[1] for i in range(3)]
+    assert asked == {0: 0.85 * tight[0], 25: 0.85 * tight[1], 50: 0.85 * tight[2]}
+    assert asked[0] < asked[50] < asked[25]  # each interval's rate follows its own room
+
+
+def test_a_libx265_interval_with_a_keyframe_off_its_cue_is_an_encode_error(tmp_path, monkeypatch):
+    from fractions import Fraction
+    from types import SimpleNamespace
+    monkeypatch.setattr(st, "X265_JOBS", 2)
+    monkeypatch.setattr(st, "video_cmd", lambda *a, **k: ("enc",))
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, i in (0, 5), bytes(10)) for i, t in enumerate(slots)])
+    ivs = [{"t": i * 1000, "pos": 5000 + i * 50_000, "end_pos": 55_000 + i * 50_000, "end_t": (i + 1) * 1000} for i in range(2)]
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=2, k0=0, k1=50, bps=1, maxr=1)], vtn=1, copy_video=False, ivs=ivs, kidx=[0, 25], N=50,
+        fps=Fraction(25), target=[k * 40 for k in range(50)], aux_by=[[], []], placed_v=[], v={"enc": "libx265"},
+        repl="r", tmp=lambda name: str(tmp_path / name), timed=lambda cmd: None, v_start=lambda k: k / 25, ps_est=0,
+        pid=None, secs=lambda t: t / 1000)
+    with pytest.raises(st.ToolError, match="keyframes"):
+        st.build_chunk(S, 0)
+
+
 def test_a_copied_picture_that_does_not_fit_is_refused_without_an_encode(tmp_path, monkeypatch):
     with pytest.raises(st.Refuse, match="picture 100008"):
         _one_interval(tmp_path, monkeypatch, 100_008, copy=True)
@@ -861,6 +908,133 @@ def test_hevc_sets_and_slices_move_to_ids_the_original_does_not_use(sub):
     sl = bytes([1 << 1, 1]) + _bits("1", _ue(0), "0110" * 8)  # TRAIL_R has no no_output_of_prior_pics flag
     r = _read(st.set_nal_ids(HEVC, sl, ids), 2)
     assert (r.u(1), r.ue()) == (1, 20)
+
+
+def _hevc_sps_x265(h=1080, ctu_diff=3, min_cb=0, depth=0, amp=0, dpb=(4, 2, 9), tier="1", profile="00010",
+                   sid=0, conf=None):
+    """an SPS laid out as libx265 writes one: 1920 x h 10-bit 4:2:0, every field up to the VUI flag"""
+    win = ["1", _ue(conf[0]), _ue(conf[1]), _ue(conf[2]), _ue(conf[3])] if conf else ["0"]
+    f = [(0, 4), (0, 3), "1", "00", tier, profile, "0" * 32, "1000", "0" * 43, "0", (120, 8),
+         _ue(sid), _ue(1), _ue(1920), _ue(h), *win, _ue(2), _ue(2), _ue(4),
+         "1", _ue(dpb[0]), _ue(dpb[1]), _ue(dpb[2]),
+         _ue(min_cb), _ue(ctu_diff), _ue(0), _ue(3), _ue(depth), _ue(depth),
+         "0", str(amp), "1", "0", _ue(0), "0", "1", "1", "0", "0"]
+    return bytes([33 << 1, 1]) + _bits(*f)
+
+
+def test_hevc_sps_fields_read_up_to_the_vui():
+    f = st.hevc_sps_fields(_hevc_sps_x265())
+    assert (f["profile_idc"], f["sps_id"], f["width"], f["height"], f["conf_win"]) == (2, 0, 1920, 1080, (0, 0, 0, 0))
+    assert (f["bit_depth_luma"], f["log2_max_poc_lsb"], f["dpb"], f["reorder"], f["latency_plus1"]) == (10, 8, 5, 2, 9)
+    assert (f["log2_min_cb"], f["log2_diff_max_min_cb"], f["log2_min_tb"], f["log2_diff_max_min_tb"]) == (3, 3, 2, 3)
+    assert (f["amp"], f["sao"], f["tmvp"], f["strong_intra"], f["num_st_rps"], f["long_term"]) == (0, 1, 1, 1, 0, 0)
+    assert "stop" not in f
+
+
+def test_x265_match_asks_for_the_originals_coding_tree():
+    p, why = st.x265_match(st.hevc_sps_fields(_hevc_sps_x265()))
+    assert why is None
+    assert {"ctu=64", "min-cu-size=8", "max-tu-size=32", "tu-inter-depth=1", "tu-intra-depth=1", "amp=0", "sao=1",
+            "temporal-mvp=1", "strong-intra-smoothing=1", "log2-max-poc-lsb=8", "bframes=3", "b-pyramid=1",
+            "ref=3"} <= set(p)
+    # a picture buffer of 3 leaves libx265 no B-frames; a latency of 1 leaves it one reordered picture
+    p, _ = st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(2, 0, 0))))
+    assert "bframes=0" in p and "ref=2" in p
+    p, _ = st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(4, 1, 1))))
+    assert "bframes=0" in p
+    assert st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(1, 0, 0))))[1]  # no room for libx265
+    assert st.x265_match({"stop": "PCM"}) == ([], "PCM")
+
+
+def test_sps_share_why_names_what_the_slices_could_not_be_decoded_with():
+    of = st.hevc_sps_fields(_hevc_sps_x265())
+    assert st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(dpb=(3, 1, 3)))) == []  # less buffer is fine
+    # NVENC's: 32-pixel coding blocks, 1088 rows with 8 cut, 3 TU levels, AMP
+    nv = st.hevc_sps_fields(_hevc_sps_x265(h=1088, ctu_diff=1, min_cb=1, depth=2, amp=1, conf=(0, 0, 0, 4)))
+    why = " ".join(st.sps_share_why(of, nv))
+    for k in ("height", "conf_win", "log2_min_cb", "log2_diff_max_min_cb", "tu_depth_inter", "amp"):
+        assert k in why
+    assert "dpb" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(dpb=(5, 2, 9)))))
+    assert "latency" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(dpb=(4, 2, 0)))))
+    assert "profile 4" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(profile="00100"))))
+
+
+def test_a_shared_sps_drops_our_vps_and_sps_and_points_our_pps_at_the_originals():
+    ids = {"vps": 1, "sps": 0, "pps": 15, "share": True}
+    vps = bytes([32 << 1, 1]) + _bits((0, 4), "11" * 10)
+    pps = bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0101")
+    sl = bytes([19 << 1, 1]) + _bits("1", "0", _ue(0), "110011" * 9)
+    out = st.split_nals(st.set_ids(HEVC, st.length_prefixed([vps, _hevc_sps_x265(), pps, sl], 4), 4, ids), 4)
+    assert [(x[0] >> 1) & 0x3F for x in out] == [34, 19]
+    r = _read(out[0], 2)
+    assert (r.ue(), r.ue()) == (15, 0)
+    r = _read(out[1], 2)
+    assert (r.u(1), r.u(1), r.ue()) == (1, 0, 15)
+
+
+def _share_env(monkeypatch, ours_sps):
+    from fractions import Fraction
+    from types import SimpleNamespace
+    vps = bytes([32 << 1, 1]) + _bits((0, 4), "11" * 10)
+    pps = bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0101")
+    cmds = []
+    monkeypatch.setattr(st, "MkvLayout", lambda path: SimpleNamespace(tracks={1: {"private": b"cp"}}))
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [vps, ours_sps, pps], "nal_len": 4})
+    v = dict(enc="libx265", w=1920, h=1080, fps=Fraction(24000, 1001), pix_fmt="yuv420p10le", primaries=None,
+             trc=None, space=None, range=None, hdr={"master": None, "cll": None}, x264=[], x265=[], preset="veryfast")
+    pv = {"nals": [vps, _hevc_sps_x265(), pps], "nal_len": 4}
+    return v, pv, cmds
+
+
+def test_share_sps_keeps_the_matched_encode_when_the_probe_fits(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))
+    notes = []
+    ids, shared, est = st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0,
+                                    lambda n: "/w/" + n, notes, run=cmds.append)
+    assert shared and ids == {"vps": 1, "sps": 0, "pps": 15, "share": True} and notes == ["the original's SPS"]
+    assert est < 40  # our PPS alone
+    x = cmds[0][cmds[0].index("-x265-params") + 1]
+    assert "ctu=64" in x and "min-cu-size=8" in x and "-frames:v" in cmds[0]
+    a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+    assert "ctu=64" in a[a.index("-x265-params") + 1]  # the stretch is encoded so too
+
+
+def test_every_libx265_encode_names_its_thread_pool(monkeypatch):
+    # libnuma is refused in the container: without pools=N libx265 encodes on one thread (12-13: 0.25x)
+    from fractions import Fraction
+    v = dict(enc="libx265", w=1920, h=1080, fps=Fraction(24000, 1001), pix_fmt="yuv420p10le", primaries=None,
+             trc=None, space=None, range=None, hdr={"master": None, "cll": None}, x264=[], x265=["ctu=64"],
+             preset="ultrafast")
+    monkeypatch.setattr(st.os, "sched_getaffinity", lambda pid: set(range(88)), raising=False)
+    x = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+    p = x[x.index("-x265-params") + 1].split(":")
+    assert "pools=%d" % st.X265_POOL in p and "frame-threads=%d" % st.X265_FRAME_THREADS in p and "ctu=64" in p
+    monkeypatch.setattr(st.os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
+    x = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+    assert "pools=2" in x[x.index("-x265-params") + 1].split(":")  # never more threads than CPUs
+    v["enc"] = "hevc_nvenc"
+    assert "-x265-params" not in st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+
+
+def test_share_sps_falls_back_to_own_sets_when_the_probe_differs(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(h=1088, conf=(0, 0, 0, 4)))
+    notes = []
+    pid = {"vps": 1, "sps": 1, "pps": 15}
+    ids, shared, est = st.share_sps(v, {"codec": HEVC}, pv, pid, "repl", 10.0, lambda n: "/w/" + n, notes,
+                                    run=cmds.append)
+    assert (ids, shared, est, v["x265"]) == (pid, False, 250, [])
+    assert notes[0].startswith("own SPS: ") and "height 1080, ours 1088" in notes[0]
+
+
+def test_share_sps_falls_back_when_libx265_refuses_the_parameters(monkeypatch):
+    v, pv, _cmds = _share_env(monkeypatch, _hevc_sps_x265())
+    notes = []
+    pid = {"vps": 1, "sps": 1, "pps": 15}
+
+    def refuse(cmd):
+        raise st.ToolError("ffmpeg failed: Invalid argument")
+    ids, shared, est = st.share_sps(v, {"codec": HEVC}, pv, pid, "repl", 10.0, lambda n: "/w/" + n, notes, run=refuse)
+    assert (ids, shared, v["x265"]) == (pid, False, []) and "matched encode failed" in notes[0]
 
 
 def test_a_rebuilt_set_that_already_has_ids_is_refused():

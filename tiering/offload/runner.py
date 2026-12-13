@@ -615,7 +615,6 @@ class LiveStitch:
     def __init__(self, cfg):
         self.cfg, self.used, self.d = cfg, [], None
         self.ids: dict = {}  # remote -> the message-ids of its NZB, to skip it when it failed
-        self.told = False  # the "a stretch is lost while it plays" alert went out
 
     def _alert(self, kind, **detail):
         try:
@@ -633,11 +632,6 @@ class LiveStitch:
         from . import livestitch
         from . import state as st
         from . import substitute as sub
-        if not self.told:  # the first sign: minutes before the viewer reaches the stretch
-            self.told = True
-            self._alert("live_rebuild_started",
-                        why="a stretch of a file being watched is on no Usenet copy: rebuilding it "
-                            "from another release ahead of the viewer")
         d = self._deps()
         if remote:
             try:
@@ -690,11 +684,19 @@ class LiveStitch:
             log.warning("live stitch of %s: the picked release's message-ids are unreadable", self.id[:8])
         return d.reader, res["remote"]
 
+    def started(self):
+        """The first stretch is taken (the first sign, minutes before the viewer reaches it). Not
+        at the pick: that may start early, for a chunk that then reads right after all."""
+        self._alert("live_rebuild_started",
+                    why="a stretch of a file being watched is on no Usenet copy: rebuilding it "
+                        "from another release ahead of the viewer")
+
     def make(self, row, stub, fpath, chunk_size, n_chunks, want):
         from . import livestitch
         self.id, self.row = row["id"], dict(row)
         box = []  # the rescue, for its error alert (it may fail before the name below is bound)
         r = livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want,
+                              on_take=self.started,
                               on_error=lambda e: self._alert(
                                   "live_rebuild_failed", reason=f"{type(e).__name__}: {e}"[:300],
                                   releases=len(box[0]._tried) + 1 if box else None,

@@ -736,11 +736,25 @@ def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
 
     def pick():
         return ls.pick_encoder("V_MPEGH/ISO/HEVC", run=run, now=lambda: t[0])
-    assert pick() == ("libx265", "veryfast")
+    assert pick() == ("libx265", ls.X265_LIVE_PRESET)
     t[0] = 30.0
-    assert pick() == ("libx265", "veryfast") and len(calls) == 1
+    assert pick() == ("libx265", ls.X265_LIVE_PRESET) and len(calls) == 1
     t[0] = 61.0
     assert pick() == ("hevc_nvenc", None) and len(calls) == 2
+
+
+@pytest.mark.parametrize("codec,w,h,gpu,want", [
+    ("V_MPEGH/ISO/HEVC", 1920, 1080, True, ("libx265", "superfast", "hevc_nvenc")),  # keeps the SPS; GPU if not
+    ("V_MPEGH/ISO/HEVC", 1920, 800, False, ("libx265", "superfast", None)),
+    ("V_MPEGH/ISO/HEVC", 3840, 2160, True, ("hevc_nvenc", None, None)),  # too slow on the CPU
+    ("V_MPEGH/ISO/HEVC", 3840, 2160, False, ("libx265", "superfast", None)),
+    ("V_MPEG4/ISO/AVC", 1920, 1080, True, ("h264_nvenc", None, None)),
+    ("V_MPEG4/ISO/AVC", 1920, 1080, False, ("libx264", "veryfast", None))])
+def test_a_live_hevc_rebuild_up_to_1080p_is_encoded_to_keep_the_original_sps(codec, w, h, gpu, want):
+    hevc = codec == "V_MPEGH/ISO/HEVC"
+    picked = (("hevc_nvenc" if hevc else "h264_nvenc"), None) if gpu else \
+        (("libx265", ls.X265_LIVE_PRESET) if hevc else ("libx264", "veryfast"))
+    assert ls.live_encoder(codec, w, h, pick=lambda c: picked) == want
 
 
 @pytest.mark.parametrize("enc,fails,ok", [(("hevc_nvenc", None), 2, True), (("hevc_nvenc", None), 3, True),
@@ -995,6 +1009,36 @@ def test_a_gpu_that_cannot_encode_hands_the_stretch_to_the_cpu_encoder(stub, mon
     assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
     assert open(stub.path, "rb").read()[5 * KIB:7 * KIB] == b"\xaa" * (2 * KIB)
     assert _net(stub.fpath)[1] == set()
+
+
+def test_a_live_hevc_rebuild_plans_for_libx265_and_names_the_gpu_for_a_stretch_with_its_own_sps(stub, monkeypatch):
+    prev = sx.open_layout
+
+    def lay(path):
+        m = prev(path)
+        m.tracks, m.vtrack, m.f = {1: {"codec": ls.HEVC, "w": 1920, "h": 1080}}, 1, SimpleNamespace(close=lambda: None)
+        return m
+    monkeypatch.setattr(sx, "open_layout", lay)
+    monkeypatch.setattr(ls, "pick_encoder", lambda codec: ("hevc_nvenc", None))
+    asked = []
+
+    def plan(a, rep, work):
+        asked.append((a.video_encoder, a.video_preset, a.video_unshared))
+        S = _plan(a, rep, work)
+        S.enc = a.video_unshared  # the probe found the SPS cannot be kept: the plan took the GPU
+        return S
+
+    def pick(remote=None):
+        return BytesReader(os.urandom(SIZE)), "/r/other.mkv"
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, plan=plan, build=_build)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert asked == [("libx265", ls.X265_LIVE_PRESET, "hevc_nvenc")]
+    assert [x["encoder"] for x in r.report] == ["hevc_nvenc"]
 
 
 def test_the_piece_a_viewer_waits_at_is_built_first_and_the_wish_is_read_again(stub, monkeypatch):
@@ -1669,3 +1713,134 @@ def test_a_long_stretch_is_built_from_the_viewer_on_and_the_pieces_behind_them_l
         r.close()
     assert order == [2, 3, 0, 1]  # ahead of the viewer in order, then what lies behind them
     assert ls.applied(stub.path, ID) == [(3 * KIB, 13 * KIB)]
+
+
+# ---- the early pick (warm): at the second wrong read of a watched chunk, before any stretch
+
+def _until(cond, s=5.0):
+    t = time.monotonic() + s
+    while not cond() and time.monotonic() < t:
+        time.sleep(0.01)
+    return cond()
+
+
+def test_an_early_pick_is_the_one_the_stretch_taken_after_uses(stub):
+    # 12-13 L smoke: the pick took 74 s after the re-reads and the probe, and tierfs held a read
+    # 62 s; picked at the second wrong read, the stretch is planned as soon as it is taken
+    picks, told = [], []
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker(picks), encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build, on_take=lambda: told.append(1))
+    try:
+        r.warm()
+        assert _until(lambda: r._src is not None)
+        r.warm()  # a second warm does nothing: the release is there
+        assert not r.pending() and ls.applied(stub.path, ID) == [] and told == []  # no stretch, no alert
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+        assert _until(lambda: told == [1])  # the alert, in a thread of its own, at the first take
+    finally:
+        r.close()
+    assert len(picks) == 1 and ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_an_early_pick_that_finds_nothing_leaves_the_stretch_to_pick_again(stub, monkeypatch):
+    # the chunk may read right after all: an early pick that fails is no failure of the rebuild
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "PICK_TRIES", 1)
+    picks, told = [], []
+
+    def pick(remote=None, skip=()):
+        picks.append(list(skip))
+        if len(picks) <= 3:
+            raise OSError("the indexer did not answer")
+        return BytesReader(os.urandom(SIZE)), "/r/ok.mkv"
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build, on_error=told.append)
+    try:
+        r.warm()
+        assert _until(lambda: len(picks) == 3 and r._thread is None)
+        assert r.error() is None and told == [] and r._src is None
+        assert r.take(4)  # picks again, and this one is found
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert len(picks) == 4 and told == [] and ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_a_stretch_taken_during_a_failing_early_pick_gets_the_error(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "PICK_TRIES", 1)
+    gate, told = threading.Event(), []
+
+    def pick(remote=None, skip=()):
+        gate.wait(5)
+        raise OSError("the indexer did not answer")
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build, on_error=told.append)
+    try:
+        r.warm()
+        assert r.take(4)  # while the early pick still runs
+        gate.set()
+        assert _until(lambda: r.error() is not None)
+    finally:
+        r.close()
+    assert isinstance(r.error(), OSError) and told == [r.error()]
+
+
+def test_close_during_an_early_pick_writes_nothing(stub):
+    gate = threading.Event()
+
+    def pick(remote=None, skip=()):
+        gate.wait(5)
+        return BytesReader(os.urandom(SIZE)), "/r/ok.mkv"
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build)
+    r.warm()
+    r.close()
+    gate.set()
+    r.warm()  # closed: no new pick
+    assert r.error() is None and not r.pending() and ls.applied(stub.path, ID) == []
+    assert open(stub.path, "rb").read() == stub.data
+
+
+def test_the_taken_alert_is_told_once_for_two_stretches(stub, monkeypatch):
+    cues = [(100 * k, KIB + 2 * KIB * k) for k in range(7)]  # 100 s apart
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    told = []
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build, on_take=lambda: told.append(1))
+    try:
+        assert r.take(2) and r.take(10) and len(r._jobs) == 2
+        r.seen(set(range(14)) - {2, 10})
+        _wait(r)
+    finally:
+        r.close()
+    assert told == [1]
+
+
+class WarmRescue(FakeRescue):
+    """counts warm() and when it came (the wrong reads of the dead chunk before it)"""
+
+    def __init__(self, reader, **kw):
+        super().__init__(**kw)
+        self.reader, self.warmed = reader, []
+
+    def warm(self):
+        self.warmed.append(sum(1 for o, n in self.reader.calls if o <= self.reader.corrupt_at < o + n))
+
+
+def test_the_release_is_picked_at_the_second_wrong_read_of_a_watched_chunk(env):
+    reader, row = _dead_reader(env)
+    fake = WarmRescue(reader)
+    r = env.promote(reader, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    assert fake.warmed == [ops.WARM_AT]  # once, at the second wrong read, long before the take
+
+
+def test_no_early_pick_when_nobody_watches(env):
+    reader, row = _dead_reader(env)
+    fake = WarmRescue(reader)
+    env.promote(reader, urgent=lambda: False, rescue=fake)
+    assert fake.warmed == []

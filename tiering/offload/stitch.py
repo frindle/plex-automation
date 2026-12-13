@@ -34,9 +34,11 @@ import statistics
 import struct
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from operator import mul
 from types import SimpleNamespace
@@ -55,6 +57,14 @@ AUX_BLOCK_S = 900.0      # a longer gap gets the other tracks' packets and each 
 AUX_PIECE_S = 300.0      # ... in blocks of whole video chunks, each about this long
 AUX_KEEP = 2             # blocks kept in memory at once
 PRE_ROLL_S = 2.0         # the encode of a block starts this long before it: the encoder has settled by its first packet
+# libx265 sizes its thread pool from libnuma, which a container without CAP_SYS_NICE may not ask (Docker's
+# default seccomp refuses the NUMA calls): it then builds no pool and encodes on about one thread (live
+# test 12-13: 0.25x realtime, 0.99x given pools=16:frame-threads=4). So every libx265 encode names its pool.
+# One 1080p encode tops out near 1.1x whatever its pool (22, 44 or 64 threads alike); encodes side by side
+# add up (2 of 11 threads: 1.95x, 3 of 8: 2.5x). Four of 11 keep half of the 88-thread host for Plex.
+X265_POOL = 11           # threads of one encode's pool (at most the CPUs this process may use)
+X265_FRAME_THREADS = 4   # pictures one encode works on at once
+X265_JOBS = 4            # cue intervals of a chunk libx265 encodes at once, each on its own (enc_intervals)
 
 # EBML element ids
 EBML_HDR, SEGMENT, SEEKHEAD, SEEK, SEEKID, SEEKPOS = 0x1A45DFA3, 0x18538067, 0x114D9B74, 0x4DBB, 0x53AB, 0x53AC
@@ -1029,11 +1039,14 @@ def _zero(*ids):
         raise ToolError("the encoder wrote a parameter set id other than 0")
 
 
-def set_nal_ids(codec: str, nal: bytes, ids: dict) -> bytes:
-    """nal with the ids of the original's sets avoided: our sets (ids all 0) get ids, our slices the PPS id"""
+def set_nal_ids(codec: str, nal: bytes, ids: dict):
+    """nal with the ids of the original's sets avoided: our sets (ids all 0) get ids, our slices the PPS id.
+    With ids["share"] (HEVC) our VPS and SPS are dropped (None) and our PPS points at the original's SPS."""
     avc = codec == "V_MPEG4/ISO/AVC"
     hdr = 1 if avc else 2
     t = nal[0] & 0x1F if avc else (nal[0] >> 1) & 0x3F
+    if not avc and t in (32, 33) and ids.get("share"):
+        return None
     rb = _unesc(nal[hdr:])
     if avc and t == 7:
         r = Bits(rb)
@@ -1075,7 +1088,123 @@ def set_ids(codec: str, data: bytes, n: int, ids) -> bytes:
     """length-prefixed NAL units with set_nal_ids applied to each"""
     if not ids:
         return data
-    return length_prefixed([set_nal_ids(codec, x, ids) for x in split_nals(data, n)], n)
+    return length_prefixed([y for y in (set_nal_ids(codec, x, ids) for x in split_nals(data, n)) if y is not None], n)
+
+
+# ---------------------------------------------------------------- a shared HEVC SPS
+# A decoder that meets an SPS other than the one it decodes with sets itself up again: ffmpeg's HEVC decoder
+# asks for its output format anew, and a hardware decode (Plex's NVDEC -> scale_cuda transcode) tears its
+# frame pool and filters down and up again, which Plex's transcoder did not survive at a rebuilt stretch
+# (live test 12-13: both GPU conversions died there and started over in software). So when libx265 can
+# encode the stretch for the original's own SPS, the stretch sends no SPS of its own: its PPS (an id of its
+# own, PPS changes cost nothing) points at the original's SPS. That needs every SPS field the slices are
+# parsed and decoded with to be the same, and our picture buffer and reorder needs within the original's.
+
+SPS_SAME = ("max_sub_layers_minus1", "chroma_format_idc", "width", "height", "conf_win", "bit_depth_luma",
+            "bit_depth_chroma", "log2_max_poc_lsb", "log2_min_cb", "log2_diff_max_min_cb", "log2_min_tb",
+            "log2_diff_max_min_tb", "tu_depth_inter", "tu_depth_intra", "scaling_list", "amp", "sao", "pcm",
+            "num_st_rps", "long_term", "tmvp", "strong_intra")
+
+
+def hevc_sps_fields(nal: bytes) -> dict:
+    """the fields of an HEVC SPS up to its VUI flag; "stop" names a part this reads no further than (scaling
+    list data, PCM, short-term sets or long-term pictures in the SPS: none can be shared)"""
+    rb = _unesc(nal[2:])
+    r = Bits(rb)
+    f = {"vps_id": r.u(4)}
+    msl = f["max_sub_layers_minus1"] = r.u(3)
+    r.i = _hevc_sps_id_pos(rb)
+    f["profile_idc"] = rb[1] & 0x1F
+    f["sps_id"] = r.ue()
+    cf = f["chroma_format_idc"] = r.ue()
+    if cf == 3:
+        f["separate_colour_plane"] = r.u(1)
+    f["width"], f["height"] = r.ue(), r.ue()
+    f["conf_win"] = (r.ue(), r.ue(), r.ue(), r.ue()) if r.u(1) else (0, 0, 0, 0)
+    f["bit_depth_luma"], f["bit_depth_chroma"] = r.ue() + 8, r.ue() + 8
+    f["log2_max_poc_lsb"] = r.ue() + 4
+    every = r.u(1)
+    dpb = [(r.ue() + 1, r.ue(), r.ue()) for _ in range(0 if every else msl, msl + 1)]
+    f["dpb"], f["reorder"], f["latency_plus1"] = dpb[-1]
+    f["log2_min_cb"] = r.ue() + 3
+    f["log2_diff_max_min_cb"] = r.ue()
+    f["log2_min_tb"] = r.ue() + 2
+    f["log2_diff_max_min_tb"] = r.ue()
+    f["tu_depth_inter"], f["tu_depth_intra"] = r.ue(), r.ue()
+    f["scaling_list"] = r.u(1)
+    if f["scaling_list"] and r.u(1):
+        f["stop"] = "scaling list data in the SPS"
+        return f
+    f["amp"], f["sao"], f["pcm"] = r.u(1), r.u(1), r.u(1)
+    if f["pcm"]:
+        f["stop"] = "PCM"
+        return f
+    f["num_st_rps"] = r.ue()
+    if f["num_st_rps"]:
+        f["stop"] = "short-term reference sets in the SPS"
+        return f
+    f["long_term"] = r.u(1)
+    if f["long_term"]:
+        f["stop"] = "long-term reference pictures"
+        return f
+    f["tmvp"], f["strong_intra"] = r.u(1), r.u(1)
+    return f
+
+
+def _latency(f):
+    return None if not f["latency_plus1"] else f["reorder"] + f["latency_plus1"] - 1
+
+
+def sps_share_why(of: dict, nf: dict) -> list:
+    """why our SPS fields nf cannot be decoded with the original's of ([] when they can)"""
+    why = ["%s: %s" % (w, x["stop"]) for w, x in (("original", of), ("ours", nf)) if x.get("stop")]
+    if why:
+        return why
+    # Main and Main 10 have no SPS extensions (range extension tools need RExt profiles)
+    why = ["%s profile %d" % (w, x["profile_idc"]) for w, x in (("original", of), ("ours", nf))
+           if x["profile_idc"] not in (1, 2)]
+    why += ["%s %s, ours %s" % (k, of.get(k), nf.get(k)) for k in SPS_SAME + ("separate_colour_plane",)
+            if of.get(k) != nf.get(k)]
+    for k in ("dpb", "reorder"):
+        if nf[k] > of[k]:
+            why.append("our %s %d is over the original's %d" % (k, nf[k], of[k]))
+    lo, ln = _latency(of), _latency(nf)
+    if lo is not None and (ln is None or ln > lo):
+        why.append("our latency %s is over the original's %d" % (ln, lo))
+    return why
+
+
+def x265_match(of: dict):
+    """(libx265 parameters for an SPS the original's of decodes our slices with, why not or None)"""
+    if of.get("stop"):
+        return [], of["stop"]
+    ctu, min_cu = 1 << (of["log2_min_cb"] + of["log2_diff_max_min_cb"]), 1 << of["log2_min_cb"]
+    max_tu = 1 << (of["log2_min_tb"] + of["log2_diff_max_min_tb"])
+    if (ctu not in (16, 32, 64) or min_cu not in (8, 16, 32) or of["log2_min_tb"] != 2 or max_tu not in (4, 8, 16, 32)
+            or not (0 <= of["tu_depth_inter"] <= 3 and 0 <= of["tu_depth_intra"] <= 3) or of["max_sub_layers_minus1"]
+            or of["profile_idc"] not in (1, 2) or not 4 <= of["log2_max_poc_lsb"] <= 16):
+        return [], "the original's coding tree is not one libx265 writes"
+    p = ["ctu=%d" % ctu, "min-cu-size=%d" % min_cu, "max-tu-size=%d" % max_tu,
+         "tu-inter-depth=%d" % (of["tu_depth_inter"] + 1), "tu-intra-depth=%d" % (of["tu_depth_intra"] + 1),
+         "amp=%d" % of["amp"], "sao=%d" % of["sao"], "temporal-mvp=%d" % of["tmvp"],
+         "strong-intra-smoothing=%d" % of["strong_intra"], "log2-max-poc-lsb=%d" % of["log2_max_poc_lsb"]]
+    if of["scaling_list"]:
+        p.append("scaling-list=default")
+    if of["amp"]:
+        p.append("rect=1")
+    # libx265 reorders 2 pictures with a B-pyramid, 1 without, none with no B-frames; its picture buffer is
+    # max(reorder + 2, ref) + 1 and its latency increase the B-frame count. The probe checks what it wrote.
+    lat = _latency(of)
+    for reorder in range(min(of["reorder"], 2), -1, -1):
+        bf = (0, 2, 3)[reorder]
+        if lat is not None:
+            bf = min(bf, lat - reorder)
+        if bf >= reorder and reorder + 3 <= of["dpb"]:
+            break
+    else:
+        return [], "the original's picture buffer (%d) is smaller than libx265 can use" % of["dpb"]
+    p += ["bframes=%d" % bf, "b-pyramid=%d" % (1 if reorder == 2 else 0), "ref=%d" % max(1, min(3, of["dpb"] - 1))]
+    return p, None
 
 
 # ---------------------------------------------------------------- ffmpeg helpers
@@ -1434,6 +1563,14 @@ def chunk_ranges(durs, chunk_s):
     return out
 
 
+def x265_threads() -> list:
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 1
+    return ["pools=%d" % max(1, min(X265_POOL, n)), "frame-threads=%d" % X265_FRAME_THREADS]
+
+
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     a = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", src,
          "-map", "0:v:0", "-an", "-sn", "-dn",
@@ -1462,7 +1599,7 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
             a += ["-level", v["level"]]
         a += ["-x264-params", ":".join(p)]
     elif v["enc"] == "libx265":
-        p = ["open-gop=0", "scenecut=0", "log-level=error"]
+        p = ["open-gop=0", "scenecut=0", "log-level=error"] + x265_threads() + list(v.get("x265") or [])
         if hdr["master"]:
             p.append("master-display=" + hdr["master"])
         if hdr["cll"]:
@@ -1837,6 +1974,44 @@ def cue_index(refs, video, index):
     return out
 
 
+def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None):
+    """(ids, shared, bytes our sets take at a keyframe) of an HEVC stretch libx265 encodes: when a 3-frame
+    probe with the parameters x265_match reads off the original's SPS writes slices that SPS decodes, the
+    stretch keeps those parameters and sends no VPS or SPS (ids["share"]); else it is encoded as before,
+    with its own sets under other ids"""
+    run = run or globals()["run"]
+    osps = [n for n in pv["nals"] if (n[0] >> 1) & 0x3F == 33]
+    est = 250
+    try:
+        of = hevc_sps_fields(osps[0]) if len(osps) == 1 else {"stop": "%d SPSs in the original" % len(osps)}
+    except (IndexError, ValueError):
+        of = {"stop": "the original's SPS cannot be read"}
+    v["x265"], why = x265_match(of)
+    if not why:
+        probe_out = tmp("sps_probe.mkv")
+        try:
+            run(video_cmd(v, repl, r_start, 1.0, 2e6, 4e6, 4e6, [], probe_out, frames=3))
+            ours = parse_cp(vt["codec"], next(iter(MkvLayout(probe_out).tracks.values()))["private"])
+            nsps = [n for n in ours["nals"] if (n[0] >> 1) & 0x3F == 33]
+            nf = hevc_sps_fields(nsps[0]) if len(nsps) == 1 else {"stop": "%d SPSs" % len(nsps)}
+        except ToolError as e:  # libx265 refused the parameters: encoded as before
+            nf = {"stop": "the matched encode failed: %s" % str(e)[-120:]}
+        except (IndexError, ValueError, KeyError, StopIteration):
+            nf = {"stop": "its SPS cannot be read"}
+        finally:
+            _rm_quiet(probe_out)
+        whys = sps_share_why(of, nf)
+        if not whys:
+            ids = dict(pid, sps=of["sps_id"], share=True)
+            est = len(set_ids(vt["codec"], length_prefixed(ours["nals"], pv["nal_len"]), pv["nal_len"], ids))
+            notes.append("the original's SPS")
+            return ids, True, est
+        why = "; ".join(whys[:6])
+    v["x265"] = []
+    notes.append("own SPS: " + why)
+    return pid, False, est
+
+
 def plan(a, rep, work):
     """decide everything the chunks of one rebuild share (alignment, per-track strategy, the other tracks'
     packets, the video's byte room and rate per chunk); no video is encoded here.
@@ -2059,13 +2234,14 @@ def plan(a, rep, work):
     fps = Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else Fraction(ovs.get("r_frame_rate", "24/1"))
     v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
-             range=ovs.get("color_range"), hdr=hdr, x264=[], preset=getattr(a, "video_preset", None))
+             range=ovs.get("color_range"), hdr=hdr, x264=[], x265=[], preset=getattr(a, "video_preset", None))
     rv = next((s for s in rstreams if s.get("codec_type") == "video"), {})
     if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer"):
         rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
             rv.get("color_transfer"), ovs.get("color_transfer")))
     ps_identical = None
     sps_id = None
+    sps_shared = None  # HEVC: whether the stretch decodes with the original's SPS (see SPS_SAME)
     if enc == "libx264":
         v["x264"], sp = x264_params(pv, None)
         if sp.get("profile") in PROFILE:
@@ -2079,12 +2255,13 @@ def plan(a, rep, work):
     fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
     v_start = lambda k: secs(target[k]) + voff - 0.3 / fr_r  # noqa: E731
 
-    clock = {"enc_wall": 0.0}
+    clock, clock_lock = {"enc_wall": 0.0}, threading.Lock()
 
-    def timed(cmd):
+    def timed(cmd):  # encodes of one chunk's intervals run side by side (enc_intervals): their seconds add up
         t = time.time()
         run(cmd)
-        clock["enc_wall"] += time.time() - t
+        with clock_lock:
+            clock["enc_wall"] += time.time() - t
 
     # ---- audio and subtitles: encode what could not be copied
     aux = []  # (orig track, ticks, data, dur_ticks)
@@ -2177,6 +2354,17 @@ def plan(a, rep, work):
         keep_ps = length_prefixed(pv["nals"], nal_len)
         if enc != "libx264":
             pid = pick_ps_ids(vt["codec"], pv["nals"])
+        if enc == "libx265":
+            pid, sps_shared, ps_est = share_sps(v, vt, pv, pid, repl, r_start, tmp, strat[vtn]["notes"])
+            if not sps_shared and getattr(a, "video_unshared", None):
+                # libx265 was chosen to keep the original's SPS; with its own sets anyway, the faster
+                # encoder (the GPU's) makes the stretch
+                enc = v["enc"] = a.video_unshared
+                v["preset"] = None
+                strat[vtn]["notes"].append("encoded by %s" % enc)
+        elif enc == "hevc_nvenc":
+            sps_shared = False
+            strat[vtn]["notes"].append("own SPS: the GPU encoder cannot write the original's")
         tight, base = [], []
         if enc == "libx264":
             probe_out = tmp("ps_probe.mkv")
@@ -2224,6 +2412,7 @@ def plan(a, rep, work):
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
+        sps_shared=sps_shared,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
         aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
@@ -2253,8 +2442,11 @@ def build_chunk(S, c):
         tight = [video_room(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs)[1] for i in range(i0, i1)]
         ch["bps"], ch["maxr"] = chunk_rate(ivs, i0, i1, tight, S.secs)
         S.rate_info["per_chunk"].append(chunk_report(ivs, ch, S.secs))
+    rate = {}  # interval -> the rate it was encoded at, where not the chunk's
     if S.copy_video:
         vpk = {i: S.vpk[i] for i in range(i0, i1)}
+    elif S.v.get("enc") == "libx265" and X265_JOBS > 1 and i1 - i0 > 1:
+        vpk, rate = enc_intervals(S, i0, i1)
     else:
         out = S.tmp("video_%d.mkv" % c)
         S.timed(video_cmd(S.v, S.repl, S.v_start(ch["k0"]), (ch["k1"] - ch["k0"]) / float(S.fps) + 1.0, ch["bps"],
@@ -2271,7 +2463,7 @@ def build_chunk(S, c):
     for i in range(i0, i1):
         iv = ivs[i]
         avail = iv["end_pos"] - iv["pos"]
-        tries, br = 0, (0 if S.copy_video else ch["bps"])
+        tries, br = 0, (0 if S.copy_video else rate.get(i, ch["bps"]))
         while True:
             blob, blocks = interval_blob(iv["t"], vtn, vpk[i], S.aux_by[i], avail)
             if blob:
@@ -2310,6 +2502,31 @@ def build_chunk(S, c):
         if not getattr(S, "aux_keep", False) and S.aux_done.issuperset(range(*S.aux_blocks[blk][2:])):
             aux_drop(S, blk)  # every piece of the block is built
     return iv_pos(S, i0), blob, per
+
+
+def enc_intervals(S, i0, i1):
+    """({interval: our packets}, {interval: its rate}) of cue intervals [i0, i1) each encoded on its own,
+    X265_JOBS at once. One libx265 encode of a 1080p picture runs at about realtime however many threads
+    it gets (12-13): a chunk encoded whole kept a viewer waiting at it for as long as the chunk plays. Every interval starts with a keyframe either way (the cues' pictures); each gets the rate
+    its own room allows, as the retries in build_chunk give it."""
+    def one(i):
+        k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
+        tight = video_room(S.ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs)[1]
+        br, out = 0.85 * tight, S.tmp("ivp_%d.mkv" % i)
+        try:
+            S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, br, 0.95 * tight,
+                              0.95 * tight, [], out, frames=k1 - k0))
+            pk = vpackets(S, out, S.target[k0:k1])
+        finally:
+            _rm_quiet(out)
+        keys = [j for j, x in enumerate(pk) if x[1]]
+        if keys != [0] or pk[0][0] != S.target[k0]:
+            raise ToolError("interval %d: encoder keyframes at %s, the cue at %s" % (
+                i, [pk[j][0] for j in keys][:5], S.target[k0]))
+        return pk, br
+    with ThreadPoolExecutor(min(X265_JOBS, i1 - i0), thread_name_prefix="x265-iv") as ex:
+        got = list(ex.map(one, range(i0, i1)))
+    return ({i: g[0] for i, g in zip(range(i0, i1), got)}, {i: g[1] for i, g in zip(range(i0, i1), got)})
 
 
 def iv_pos(S, i):
@@ -2415,7 +2632,8 @@ def prove(a, rep):
         "encode_phase_s": round(enc_total, 1), "orig_nal_type_at_B": t_b, "orig_nal_class_at_B": nal_class(vt["codec"], t_b),
         "bla_patched_bytes": len(S.bpatch) if strat[vtn]["strategy"] == "encode" else 0, "copy_exact": exact,
         "cues": dict(cue_rep, patched_bytes=len(cpatch)),
-        "params": {"sps_pps_identical": S.ps_identical, "sps_id": S.sps_id, "keyframe_orig_sets_bytes": len(S.keep_ps), "ps_ids": S.pid},
+        "params": {"sps_pps_identical": S.ps_identical, "sps_id": S.sps_id, "keyframe_orig_sets_bytes": len(S.keep_ps),
+                   "ps_ids": S.pid, "sps_shared": getattr(S, "sps_shared", None)},
         "gap_stats": {str(k): {"bytes": s[0], "packets": s[1]} for k, s in S.stats.items()},
         "sub_events_in_gap": {str(t["number"]): len(S.ogap.get(t["number"], [])) for t in otr if t["type"] == 17}
         if truth else None,

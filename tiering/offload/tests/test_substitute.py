@@ -192,6 +192,32 @@ def test_releases_a_live_rebuild_gave_up_on_are_not_picked_again(tmp_path, monke
     assert len(w.scored) == 1 and {"o1", "o2", "p1", "p2", "z9"} <= w.scored[0]
 
 
+@pytest.mark.parametrize("named,refused", [(2160, True), (720, True), (1080, False), (0, False), (480, False)])
+def test_a_planned_alternative_named_another_resolution_is_not_imported(tmp_path, monkeypatch, named, refused):
+    # 12-13 L smoke: the planned one was imported, then refused by same_cut ("another resolution"),
+    # 11 s while a viewer waited; its names say so before any import
+    import dataclasses
+    w = world(tmp_path, monkeypatch, found=None)
+    monkeypatch.setattr(w.sub, "nzb_named_resolution", lambda raw: named if raw == b"p1,p2" else 0)
+    d = dataclasses.replace(w.deps, probe=lambda head: {})
+    row = {**w.row, "release_name": "Movie.2000.1080p.BluRay"}
+    res = w.sub.choose(w.db, row, d, True)
+    no = {"title": "the planned alternative", "why": "another resolution by its name"}
+    assert (no in res["rejected"]) is refused
+    if refused:
+        assert not res["ok"] and w.importer.calls == []
+    else:
+        assert w.importer.calls and w.importer.calls[0][0] == b"p1,p2"
+
+
+@pytest.mark.parametrize("named,ours,other", [(2160, 1080, True), (1080, 2160, True), (720, 1080, True),
+                                              (1080, 1080, False), (0, 1080, False), (2160, 0, False),
+                                              (576, 1080, False), (1080, 480, False)])
+def test_other_res_refuses_only_another_known_class(named, ours, other):
+    from offload import substitute as sub
+    assert sub._other_res(named, ours) is other
+
+
 def test_none_found_leaves_everything_alone(tmp_path, monkeypatch):
     w = world(tmp_path, monkeypatch, planned_stat="missing", found=None)
     r = w.sub.substitute_release(w.db, w.row, w.deps)
