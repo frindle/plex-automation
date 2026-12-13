@@ -964,7 +964,7 @@ def test_a_shared_sps_drops_our_vps_and_sps_and_points_our_pps_at_the_originals(
     vps = bytes([32 << 1, 1]) + _bits((0, 4), "11" * 10)
     pps = bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0101")
     sl = bytes([19 << 1, 1]) + _bits("1", "0", _ue(0), "110011" * 9)
-    out = st.split_nals(st.set_ids(HEVC, st.length_prefixed([vps, _hevc_sps_x265(), pps, sl], 4), 4, ids), 4)
+    out = list(st.split_nals(st.set_ids(HEVC, st.length_prefixed([vps, _hevc_sps_x265(), pps, sl], 4), 4, ids), 4))
     assert [(x[0] >> 1) & 0x3F for x in out] == [34, 19]
     r = _read(out[0], 2)
     assert (r.ue(), r.ue()) == (15, 0)
