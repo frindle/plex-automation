@@ -64,6 +64,172 @@ class T(unittest.TestCase):
         self.assertEqual(SEEN[-1][2], PLAYER)
 
 
+BLOB = bytes(range(256)) * (3 * 4096)  # 3 MiB
+DL = {"drop": True, "range": True, "asks": []}
+
+
+class D(http.server.BaseHTTPRequestHandler):
+    """A part download that drops the first connection after 1 MiB, and honours Range unless told not to."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        rng = self.headers.get("Range") if DL["range"] else None
+        DL["asks"].append(rng)
+        start = int(rng.split("=")[1].rstrip("-")) if rng else 0
+        body = BLOB[start:]
+        self.send_response(206 if rng else 200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if DL["drop"]:
+            DL["drop"] = False
+            self.wfile.write(body[:1 << 20])
+            self.wfile.flush()
+            self.connection.shutdown(2)
+            return
+        self.wfile.write(body)
+
+
+class Download(unittest.TestCase):
+    def setUp(self):
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), D)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        DL.update(drop=True, range=True, asks=[])
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def fetch(self):
+        import hashlib
+        import plex_e2e as e
+        n, sha, _, resumes, _ = e.fetch_resuming(f"http://127.0.0.1:{self.srv.server_port}", "tok", "/library/parts/1/f.mkv",
+                                                 len(BLOB), 60, read_timeout_s=10)
+        return n, sha == hashlib.sha256(BLOB).hexdigest(), resumes
+
+    def test_a_dropped_download_goes_on_from_the_byte_reached(self):
+        self.assertEqual(self.fetch(), (len(BLOB), True, 1))
+        self.assertEqual(DL["asks"], [None, "bytes=1048576-"])
+
+    def test_a_server_that_ignores_range_is_read_again_from_the_start(self):
+        DL["range"] = False
+        self.assertEqual(self.fetch(), (len(BLOB), True, 1))
+
+
+DQ = {"polls": 0, "status": ["deciding", "processing", "available"], "seen": [], "deleted": []}
+
+
+class Q(http.server.BaseHTTPRequestHandler):
+    """A server download queue: queue 7, item 3 converts in a few polls, then its media is BLOB."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, code, doc):
+        b = json.dumps({"MediaContainer": doc}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_POST(self):
+        DQ["seen"].append(("POST", self.path, self.headers.get("X-Plex-Client-Identifier"), self.headers.get("X-Plex-Token")))
+        if self.path == "/downloadQueue":
+            return self._json(200, {"DownloadQueue": [{"id": 7, "status": "deciding"}]})
+        if self.path.startswith("/downloadQueue/7/add?"):
+            return self._json(200, {"AddedQueueItems": [{"key": "/library/metadata/42", "id": 3}]})
+        self._json(404, {})
+
+    def do_GET(self):
+        DQ["seen"].append(("GET", self.path, self.headers.get("X-Plex-Client-Identifier"), self.headers.get("X-Plex-Token")))
+        if self.path == "/downloadQueue/7/items/3":
+            st = DQ["status"][min(DQ["polls"], len(DQ["status"]) - 1)]
+            DQ["polls"] += 1
+            return self._json(200, {"DownloadQueueItem": [{"id": 3, "status": st, "error": "boom" if st == "error" else None,
+                                                           "DecisionResult": {"directPlayDecisionCode": 3000},
+                                                           "TranscodeSession": {"progress": 50.0, "speed": 4.1}}]})
+        if self.path == "/downloadQueue/7/item/3/media":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(BLOB)))
+            self.end_headers()
+            self.wfile.write(BLOB)
+            return
+        self._json(404, {})
+
+    def do_DELETE(self):
+        DQ["deleted"].append(self.path)
+        self._json(200, {})
+
+
+class Convert(unittest.TestCase):
+    def setUp(self):
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Q)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        DQ.update(polls=0, status=["deciding", "processing", "available"], seen=[], deleted=[])
+        os.environ["PLEX_URL"] = f"http://127.0.0.1:{self.srv.server_port}"
+        os.environ["PLEX_TOKEN"] = "tok"
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def run_it(self):
+        import io
+        import plex_e2e as e
+        sink = io.BytesIO()
+        return e.convert_download(e.Plex(), "42", sink, 60, {"videoQuality": "60"}, poll_s=0.01, read_timeout_s=10), sink
+
+    def test_the_converted_file_is_fetched_once_available_and_the_item_removed(self):
+        import hashlib
+        import urllib.parse
+        out, sink = self.run_it()
+        self.assertEqual((out["status"], out["n"], out["fetch_err"]), ("available", len(BLOB), ""))
+        self.assertEqual(out["sha"], hashlib.sha256(BLOB).hexdigest())
+        self.assertEqual(sink.getvalue(), BLOB)
+        self.assertEqual(out["decision"]["directPlayDecisionCode"], 3000)
+        self.assertEqual(DQ["deleted"], ["/downloadQueue/7/items/3"])
+        add = next(p for m, p, _, _ in DQ["seen"] if "/add?" in p)
+        q = dict(urllib.parse.parse_qsl(add.split("?", 1)[1]))
+        self.assertEqual((q["keys"], q["path"], q["videoQuality"], q["directStream"], q["videoResolution"]),
+                         ("/library/metadata/42", "/library/metadata/42", "60", "0", "1280x720"))
+        self.assertTrue(all(c == "e2e-harness-convert" and t == "tok" and "tok" not in p for _, p, c, t in DQ["seen"]))
+
+    def test_a_failed_conversion_is_not_fetched_but_still_removed(self):
+        DQ["status"] = ["processing", "error"]
+        out, sink = self.run_it()
+        self.assertEqual((out["status"], out["error"], out["n"]), ("error", "boom", 0))
+        self.assertFalse(any("/media" in p for _, p, _, _ in DQ["seen"]))
+        self.assertEqual(DQ["deleted"], ["/downloadQueue/7/items/3"])
+
+
+class LtRuns(unittest.TestCase):
+    def runs(self, **env):
+        import plex_e2e as e
+        return e.lt_runs(env)
+
+    def test_unset_is_one_ipad_download_of_the_row(self):
+        self.assertEqual(self.runs(E2E_LT_ID="abc"), [{"id": "abc", "label": "720p-4M", "params": {}}])
+        self.assertEqual(self.runs(E2E_L_ID="def", E2E_LT_PROFILE="copy-video")[0]["params"]["directStream"], "1")
+
+    def test_profiles_and_own_settings_run_together(self):
+        import json
+        got = self.runs(E2E_LT_RUNS=json.dumps([{"id": "a", "profile": "1080p-20M"},
+                                                {"id": "a", "label": "burn", "params": {"subtitles": "burn", "x": 1}}]))
+        self.assertEqual([(r["id"], r["label"]) for r in got], [("a", "1080p-20M"), ("a", "burn")])
+        self.assertEqual(got[0]["params"]["maxVideoBitrate"], "20000")
+        self.assertEqual(got[1]["params"], {"subtitles": "burn", "x": "1"})
+
+    def test_wrong_settings_are_a_reason_not_a_crash(self):
+        import json
+        for raw in ("[", "{}", "[]", json.dumps([{"profile": "8k"}]), json.dumps([{"params": {}}]),
+                    json.dumps([{"label": "a b", "params": {}}]), json.dumps([{"profile": "720p-4M"}, {"profile": "720p-4M"}])):
+            self.assertIsInstance(self.runs(E2E_LT_RUNS=raw), str, raw)
+
+
 class Pure(unittest.TestCase):
     def test_first_segment_of_a_whole_file_playlist(self):
         import plex_e2e as e
