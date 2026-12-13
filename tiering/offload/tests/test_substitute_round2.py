@@ -69,6 +69,42 @@ def test_each_language_needs_its_own_track(tmp_path, monkeypatch):
     assert "no sound track in fra" in w.sub.same_cut(own, one, w.deps)
 
 
+def test_a_wholly_unlabelled_sound_is_taken_as_the_other_files_one_language(tmp_path, monkeypatch):
+    # row 2052c79a (job 1225): every other release of an episode was refused as "first sound track in
+    # another language, or one of the two is not labelled" and the live rebuild gave up mid-play
+    w = TS.world(tmp_path, monkeypatch)
+    unl = facts(audio=[None], audio_tracks=tracks((None, "ac3", 6, False)))
+    eng = facts()
+    assert w.sub.same_cut(eng, unl, w.deps) is None  # theirs unlabelled
+    assert w.sub.same_cut(unl, eng, w.deps) is None  # ours unlabelled
+    # the rest of the bar still holds once a language is assumed
+    stereo = facts(audio=[None], audio_tracks=tracks((None, "aac", 2, False)))
+    assert "worse than ours" in w.sub.same_cut(eng, stereo, w.deps)
+
+
+def test_no_language_is_assumed_beside_two_labelled_ones(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    two = facts(audio=["eng", "fra"], audio_tracks=tracks(("eng", "ac3", 6, False), ("fra", "ac3", 6, False)))
+    unl = facts(audio=[None, None], audio_tracks=tracks((None, "ac3", 6, False), (None, "ac3", 6, False)))
+    assert "not labelled" in w.sub.same_cut(two, unl, w.deps)
+    assert "not labelled" in w.sub.same_cut(unl, two, w.deps)
+    # a labelled track in another language is still another language
+    deu = facts(audio=["deu"], audio_tracks=tracks(("deu", "ac3", 6, False)))
+    assert "another language" in w.sub.same_cut(facts(), deu, w.deps)
+    # partly labelled (a main track has a language): nothing is assumed either
+    part = facts(audio=[None, "eng"], audio_tracks=tracks((None, "ac3", 6, False), ("eng", "ac3", 6, False)))
+    assert "not labelled" in w.sub.same_cut(facts(), part, w.deps)
+
+
+def test_assume_lang_leaves_the_inputs_alone(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    unl = facts(audio=[None], audio_tracks=tracks((None, "ac3", 6, False), (None, "ac3", 2, False, True)))
+    own, new = w.sub.assume_lang(facts(), unl)
+    assert new["audio"] == ["eng"] and [t["lang"] for t in new["audio_tracks"]] == ["eng", "eng"]
+    assert unl["audio"] == [None] and unl["audio_tracks"][0]["lang"] is None
+    assert own == facts()
+
+
 def test_a_second_copy_of_the_same_mix_is_covered_by_one_track_as_good(tmp_path, monkeypatch):
     # row 1e5babf2 (job 1144): ours is DTS-HD MA 5.1 plus an E-AC3 5.1 copy; the release has one
     # DTS-HD MA 5.1, FLAC stereo and commentaries. Nothing a viewer hears is lost.
