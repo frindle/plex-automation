@@ -46,8 +46,10 @@ POLICY = {
         'Remux over a WEB-DL, WEBRip or HDTV file); HDR10 or disc Dolby Vision (Bluray/Remux) over SDR; lossless '
         'or Atmos audio over lossy; replacing an AV1 file (many Plex clients cannot play AV1 directly); a PROPER '
         'or REPACK (it fixes a broken release); a replacement of a poor release group. '
-        '3. Allow: an x265 candidate replacing a file that is not x265, whatever its size, resolution or source '
-        'tier: the owner always prefers HEVC. A re-encode of a WEB-DL counts. '
+        '3. Allow: an x265 candidate replacing a file that is not x265, whatever its resolution or source tier, '
+        'as long as its picture is not noticeably smaller: HEVC needs about half the bits of x264, so reject one '
+        'under 0.4 times the existing size at the same or a lower resolution and source tier (the owner prefers '
+        'HEVC only when nothing noticeable is lost). A re-encode of a WEB-DL counts. '
         '4. Allow at the same resolution and source tier: a candidate at least 1.4 times the existing size (a '
         'higher-bitrate encode is better quality); or a smaller candidate with '
         'the same codec (saves space). '
@@ -340,6 +342,28 @@ def non_hevc_over_hevc(facts):
     return old == 'x265' and new is not None and new != 'x265'
 
 
+# HEVC (and AV1) needs about half the bits of H.264 for the same picture. The offload swap uses the same numbers
+# (tiering/offload/qualify.py PICTURE_MIN_FRAC and _avc_equiv): keep the two in step.
+HEVC_BITS_FACTOR = 2.0
+PICTURE_MIN_FRAC = 0.8
+
+
+def hevc_shrinks_picture(facts):
+    """An HEVC or AV1 candidate that would replace an x264 file with a noticeably smaller picture: its size in
+    H.264 terms (size ratio x 2) under 0.8 of the existing file. A higher resolution or a better source tier is a
+    real upgrade and never counts; an unknown codec, size, resolution or tier on either side means no."""
+    if not isinstance(facts, dict):
+        return False
+    if _codec_family(facts.get('codec')) not in ('x265', 'AV1') or _codec_family(facts.get('existing_codec')) != 'x264':
+        return False
+    r_new, r_old = _res(facts.get('quality')), _res(facts.get('existing_quality'))
+    t_new, t_old = _tier(facts.get('quality')), _tier(facts.get('existing_quality'))
+    if None in (r_new, r_old, t_new, t_old) or r_new > r_old or t_new > t_old:
+        return False
+    ratio = _size_ratio(facts)
+    return ratio is not None and ratio * HEVC_BITS_FACTOR < PICTURE_MIN_FRAC
+
+
 def sdr_surround_exception_possible(facts):
     """The owner's one exception to keeping HDR: the SDR candidate brings 5.1 audio the HDR file lacks. True when the
     channel facts allow it, so the caller should look for an HDR release with 5.1 audio (hdr_surround_available)."""
@@ -367,7 +391,10 @@ def upgrade_comparison(context):
     c_new, c_old = _codec_family(context.get('codec')), _codec_family(context.get('existing_codec'))
     if c_new and c_old:
         note = ' (loses HEVC: the owner always keeps HEVC)' if c_old == 'x265' and c_new != 'x265' else \
-            ' (gains HEVC: the owner always prefers HEVC)' if c_new == 'x265' and c_old != 'x265' else ''
+            ' (gains HEVC but the picture is noticeably smaller in x264 terms: reject)' \
+            if hevc_shrinks_picture(context) else \
+            ' (gains HEVC: the owner prefers HEVC when nothing noticeable is lost)' \
+            if c_new == 'x265' and c_old != 'x265' else ''
         parts.append('codec %s -> %s%s' % (c_old, c_new, note))
     ratio = _size_ratio(context)
     if ratio is None and context.get('size_gb') is None and _num_or_none(context.get('existing_size_gb')):
@@ -916,6 +943,8 @@ def apply_hard_rules(kind, action, facts):
                 return 'reject', 'min_seeders'
             if non_hevc_over_hevc(facts):
                 return 'reject', 'non_hevc_over_hevc'
+            if hevc_shrinks_picture(facts):
+                return 'reject', 'hevc_shrinks_picture'
             # Keep HDR: SDR replaces it only for 5.1 audio the HDR file lacks, and only when no HDR release has
             # 5.1 (hdr_surround_available is False; unknown keeps the HDR file).
             if sdr_over_hdr(facts) and not (sdr_surround_exception_possible(facts)
