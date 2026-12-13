@@ -7,7 +7,9 @@ stretch before the rebuild does.
 
 One Rescue per promote. The promote's fill loop (ops._fill_middle) calls:
 
-    take(idx)      chunk idx is unobtainable: True when the rescue writes it instead
+    take(idx, rest=False)
+                   chunk idx is unobtainable: True when the rescue writes it instead. `rest`: the
+                   whole release is gone (the fill's probe says so), see below
     owned()        chunks the fill must not fetch or write (a rebuild writes them)
     needed()       chunks a rebuild needs local first (the original around the stretch)
     seen(done)     the chunks that are local now
@@ -26,6 +28,22 @@ LOOK_AHEAD_S after B (to line the replacement up), so those chunks are fetched f
 places the stretch at once. Two stretches that share a chunk, or where one waits for a chunk the
 other writes, become one while neither has begun; once one has begun, the second chunk is not
 taken and the file fails as before. So no rebuild waits for a chunk only a later one writes.
+
+A stretch has no longest length: the plan makes what it needs block by block (stitch.AUX_BLOCK_S),
+so its first piece does not wait for the rest. When the release is gone, take(idx, rest=True) makes
+one stretch for idx and every chunk that is not local yet, from the video cue at or before the
+first of them to the tail seam (punch_hi, a video cue: what the plan reads after B, the patch at B
+and the cues are local). Stretches that wait inside it join it. Its limits:
+
+  - A file without cue-aligned seams (no punch_lo / punch_hi) has chunks before its first and
+    after its last video cue that no stretch can hold. The fill still fetches those, and the
+    file fails as before when one is gone.
+  - A stretch whose rebuild has begun stays as it is. The rest stretch takes only the chunks on
+    idx's side of it, outside what it writes, reads and patches; a chunk that still touches it is
+    refused as before.
+  - Chunks that are local inside the rest stretch (the release died part way through the fill) are
+    rebuilt with it. A reader inside them waits for the rebuild and reads on at the next rebuilt
+    byte: one seam inside a cluster, as when two stretches become one.
 
 No reader sees a chunk of a stretch before its rebuilt bytes are final. take() puts a `hold` line
 in the fill file for every chunk that holds bytes of the stretch, and for the chunks the patch at B and
@@ -68,7 +86,6 @@ log = logging.getLogger("tiering.livestitch")
 
 LOOK_BACK_S = 95.0  # the plan lines audio up over 90 s before A
 LOOK_AHEAD_S = 30.0  # and over 20 s after B
-MAX_GAP_S = 900.0  # more damage than this: the whole-file switch instead
 MAX_JOBS = 4  # separate stretches in one file
 MAX_RELEASES = 4  # releases one file's rebuild tries before its error stands (see _again)
 PICK_TRIES = 6  # picks of a release that fail in a row (no release tried) before the error stands
@@ -414,7 +431,9 @@ class _GpuGaveUp(Exception):
 class Rescue:
     """See the module text. `pick()` -> (reader, remote path) of the release to rebuild from
     (it runs in the rescue's thread and may take minutes: search, import, probe). `want()` is the
-    promote's player offset, for the build order.
+    promote's player offset, for the build order: the start of the chunk a player last waited at
+    (tierfs sends it while a read waits and after a seek), or None. It stays when the player reads
+    on, so it is where the viewer was, never ahead of them.
 
     A job is one stretch: dead (the chunks no copy gives), A and B (the video cues around them),
     nb (what its plan reads around it), interior (the chunks it writes whole), need (the chunks
@@ -483,7 +502,7 @@ class Rescue:
             self._start()
 
     # ---- what the fill asks
-    def take(self, idx) -> bool:
+    def take(self, idx, rest=False) -> bool:
         try:
             self._vcues()  # read once, outside the lock
         except Exception as e:  # noqa: BLE001  # no cues to cut at: the file fails as before
@@ -499,25 +518,25 @@ class Rescue:
                 if j["A"] <= lo and hi <= j["B"]:  # inside a stretch: its rebuild writes this chunk
                     j["dead"].add(idx)
                     return True
-            group, dead = [], {idx}
-            try:
-                while True:
-                    new = self._range(dead)
-                    more = [j for j in self._jobs if not _among(j, group) and self._tied(new, j)]
-                    if not more:
-                        break
-                    if any(j["state"] != "wait" for j in more):
-                        raise RescueError("it lies beside a stretch whose rebuild has begun")
-                    group += more
-                    for j in more:
-                        dead |= j["dead"]
-            except RescueError as e:
-                log.warning("live stitch of %s: chunk %d not taken: %s", self.id[:8], idx, e)
-                return False
+            new = None
+            if rest:  # the release is gone: one stretch for all that is not local yet
+                try:
+                    new, group = self._group(self._rest(idx))
+                except RescueError as e:
+                    log.info("live stitch of %s: no stretch for the rest at chunk %d (%s); the chunk alone",
+                             self.id[:8], idx, e)
+            if new is None:
+                try:
+                    new, group = self._group({idx})
+                except RescueError as e:
+                    log.warning("live stitch of %s: chunk %d not taken: %s", self.id[:8], idx, e)
+                    return False
             if not group and len(self._jobs) >= MAX_JOBS:
                 return False
-            new["dead"] = dead
             self._jobs = [j for j in self._jobs if not _among(j, group)] + [new]
+            if len(new["dead"]) > 1:
+                log.info("live stitch of %s: a stretch of %.0f s for %d chunks", self.id[:8],
+                         new["t"][1] - new["t"][0], len(new["dead"]))
             self._cv.notify_all()
         try:  # no reader may get a chunk of the stretch from now on, listed already or not
             with self._wlock:
@@ -713,11 +732,45 @@ class Rescue:
             raise RescueError("the lost stretch has no video cue on both sides")
         if a[-1] < self.start or b[0] > self.end:
             raise RescueError("the lost stretch reaches into the local head or tail")
-        j = self._job_at(a[-1], b[0])
-        if j["t"][1] - j["t"][0] > MAX_GAP_S:
-            raise RescueError("the lost stretch is %.0f s long; switching the whole file instead" % (
-                j["t"][1] - j["t"][0]))
-        return j
+        return self._job_at(a[-1], b[0])
+
+    def _group(self, dead) -> tuple:
+        """(the stretch for these dead chunks, the waiting stretches it takes in). A stretch that
+        cannot be rebuilt beside it joins it while it waits; one whose rebuild has begun cannot."""
+        group, dead = [], set(dead)
+        while True:
+            new = self._range(dead)
+            more = [j for j in self._jobs if not _among(j, group) and self._tied(new, j)]
+            if not more:
+                break
+            if any(j["state"] != "wait" for j in more):
+                raise RescueError("it lies beside a stretch whose rebuild has begun")
+            group += more
+            for j in more:
+                dead |= j["dead"]
+        new["dead"] = dead
+        return new, group
+
+    def _rest(self, idx) -> set:
+        """the dead chunks of a stretch for the rest of the file: idx and every chunk that is not
+        local yet and lies between the first and the last video cue of the middle, on idx's side
+        of each stretch whose rebuild has begun (outside what that one writes, reads and patches)"""
+        k_lo, k_hi = 0, self.n - 1
+        for j in self._jobs:
+            if j["state"] != "wait":
+                for r in j["chunks"] | j["need"] | j["late"]:
+                    if r < idx:
+                        k_lo = max(k_lo, r + 1)
+                    elif r > idx:
+                        k_hi = min(k_hi, r - 1)
+        pos = [p for _t, p in self._cues if self.local_head <= p <= self.local_tail]
+        dead = {idx}
+        if pos:
+            for k in range(k_lo, k_hi + 1):
+                lo, hi = self._remote_part(k)
+                if lo < hi and pos[0] <= lo and hi <= pos[-1] and k not in self._local:
+                    dead.add(k)
+        return dead
 
     def _job_at(self, A, B) -> dict:
         cues, s = self._cues, self._scale / 1e9
@@ -880,7 +933,7 @@ class Rescue:
             with open(self.stub, "rb") as f:
                 for pos, n in sorted(built.values()):
                     f.seek(pos)
-                    index += sx.block_index(f.read(n), pos)
+                    index += _index(S, f.read(n), pos)
                     written.append((pos, pos + n))
             with self._writing():
                 self._list(job, written)  # the step above held them again: readers have them back
@@ -899,7 +952,7 @@ class Rescue:
                     written.append((pos, pos + len(blob)))
                     built[c] = (pos, len(blob))
                     self._list(job, written)  # the bytes are on disk: now the chunks they complete
-                index += sx.block_index(blob, pos)
+                index += _index(S, blob, pos)
             # 4. what changes outside the stretch: the picture at B, the cues
             index.sort()
             patches, cpatch, cue_rep = sx.end_patches(S, index)
@@ -965,12 +1018,18 @@ class Rescue:
         raise AssertionError("unreachable")
 
     def _next(self, S, job, todo) -> int:
-        """the piece to build next: the first one at or after where a viewer waits when that lies in
-        the stretch (read again for every piece: they seek, and a second stream waits elsewhere)"""
+        """the piece to build next: the first one still to build at or after where a viewer last
+        waited in the stretch (read again for every piece: they seek, and a second stream waits
+        elsewhere). The place is kept while they read on without waiting, so the pieces of a long
+        stretch are built ahead of the viewer, in order, and none behind them first. A viewer who
+        has not reached the stretch gets its first piece first."""
         w = self._want() if self._want else None
         if w is not None and job["A"] <= w < job["B"]:
+            job["at"] = w
+        at = job.get("at")
+        if at is not None:
             for c in todo:
-                if sx.chunk_span(S, c)[1] > w:
+                if sx.chunk_span(S, c)[1] > at:
                     return c
         return todo[0]
 
@@ -1034,21 +1093,26 @@ class Rescue:
         """list the chunks of the stretch whose bytes in it are all written (the rest of a chunk at the
         edge is original or a local seam), and let readers have them: a chunk of the late patches only
         once they are written (`final`). Caller holds _wlock; the lines are on disk when it returns."""
-        spans = sorted(written)
+        spans = _merged(written)
         lines, opened, fin = [], set(), set()
         with self._cv:
             others = {k for x in self._jobs if x is not job and x["state"] != "applied"
                       for k in x["chunks"] | x["late"]}
+            own = job["interior"] | job["dead"]
             for k in job["chunks"] | job["late"]:
+                new = k in own and k not in self._fin
+                free = k in self._held and k not in others
+                if not new and not free:
+                    continue  # listed and open already (a long stretch has thousands of chunks)
                 lo = self.start + k * self.cs
                 hi = min(lo + self.cs, self.end)
                 lo, hi = max(lo, job["A"]), min(hi, job["B"])
                 if not final and (k in job["late"] or not _covered(spans, lo, hi)):
                     continue
-                if k in job["interior"] | job["dead"] and k not in self._fin:
+                if new:
                     lines.append(str(self._foff(k)))
                     fin.add(k)
-                if k in self._held and k not in others:
+                if free:
                     lines.append(f"open {self._foff(k)}")
                     opened.add(k)
         if lines:
@@ -1228,6 +1292,24 @@ def _pwrite_all(fd, data, pos):
     view, w = memoryview(data), 0
     while w < len(data):
         w += os.pwrite(fd, view[w:], pos + w)
+
+
+def _index(S, blob, pos) -> list:
+    """the block index of a rebuilt piece at pos, less what the end patches never read: a long stretch
+    has millions of blocks"""
+    ix = sx.block_index(blob, pos)
+    return sx.cue_index(S.orig.cue_refs, S.vtn, ix) if ix else ix
+
+
+def _merged(spans) -> list:
+    """the spans sorted, those that touch made one"""
+    out: list = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
 
 
 def _covered(spans, lo, hi) -> bool:

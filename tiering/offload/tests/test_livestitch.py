@@ -63,7 +63,7 @@ class FakeRescue:
         hi = min(lo + self.cs, self.row["size"] - self.row["tail_len"])
         return lo, hi + self.cs // 2 if self.straddle else hi
 
-    def take(self, idx):
+    def take(self, idx, rest=False):
         self.taken = idx
         return True
 
@@ -1095,7 +1095,7 @@ class WideRescue(FakeRescue):
         lo, hi = super().span()
         return lo, min(hi + self.cs, self.row["size"] - self.row["tail_len"])
 
-    def take(self, idx):
+    def take(self, idx, rest=False):
         self.taken_ev.set()
         return super().take(idx)
 
@@ -1340,3 +1340,332 @@ def test_a_pick_that_keeps_failing_stands_after_pick_tries(stub, monkeypatch):
     _run(r)
     assert isinstance(r.error(), OSError) and told == [r.error()]
     assert len(picks) == ls.PICK_TRIES * (1 + len(ls.RETRY_PAUSES)) and r._tried == []
+
+
+# ---- a release that is gone: the probe, and one stretch for the rest of the file
+
+@pytest.mark.parametrize("right,wrong,gone", [(0, 3, True), (1, 3, True), (2, 4, True), (0, 2, False),
+                                              (1, 2, False), (2, 3, False), (3, 3, False)])
+def test_gone_takes_three_wrong_chunks_and_two_in_three_of_those_read(right, wrong, gone):
+    assert ops._gone(right, wrong) is gone
+
+
+def test_the_probe_picks_the_chunks_next_to_the_dead_one_then_five_spread_to_the_end():
+    assert ops._probe_picks(0, 100, set()) == [1, 2, 4, 23, 42, 61, 80, 99]
+    assert ops._probe_picks(0, 100, {1, 2, 23}) == [3, 4, 5, 24, 42, 61, 80, 99]  # local or a rebuild's: the next one
+    assert ops._probe_picks(97, 100, set()) == [98, 99]
+    assert ops._probe_picks(0, 8, set()) == [1, 2, 4, 5, 6, 7]
+
+
+PICKS = [1, 2, 4, 5, 6, 7]
+
+
+class ProbeReader:
+    """8 chunks of 4 KiB from offset 0. how(path, chunk) says what a read of that chunk from that copy
+    gives: "right", "wrong" (other bytes), "short", or "down" (the read fails)."""
+
+    def __init__(self, how):
+        self.how, self.calls = how, []
+        self.data = os.urandom(8 * KIB)
+        self.digests = [blake3.blake3(self.data[k * KIB:(k + 1) * KIB]).digest() for k in range(8)]
+
+    def read_range(self, path, off, n):
+        self.calls.append((path, off // KIB))
+        how = self.how(path, off // KIB)
+        if how == "down":
+            raise ConnectionError("articles missing")
+        if how == "wrong":
+            return bytes(n)
+        return self.data[off:off + n - (how == "short")]
+
+    def gone(self, picks=PICKS, paths=("/r/a",), tick=None):
+        return ops._probe_gone(self, list(paths), picks, 0, 8 * KIB, KIB, self.digests, tick)
+
+
+@pytest.mark.parametrize("a,b,verdict,reads", [("right", "wrong", "right", 1), ("wrong", "right", "right", 2),
+                                               ("short", "right", "right", 2), ("wrong", "wrong", "wrong", 2),
+                                               ("down", "wrong", "wrong", 2), ("down", "short", "unknown", 2)])
+def test_a_probe_reads_a_chunk_once_from_each_copy_until_one_has_it(a, b, verdict, reads):
+    rd = ProbeReader(lambda path, k: a if path == "/r/a" else b)
+    assert ops._probe_chunk(rd, ["/r/a", "/r/b"], 2 * KIB, KIB, rd.digests[2]) == verdict
+    assert rd.calls == [("/r/a", 2), ("/r/b", 2)][:reads]
+
+
+def test_a_release_whose_probed_chunks_all_read_wrong_is_gone():
+    rd = ProbeReader(lambda path, k: "wrong")
+    assert rd.gone()
+    assert sorted(rd.calls) == [("/r/a", k) for k in PICKS]  # one read each, no re-read
+
+
+def test_a_chunk_the_twin_still_has_does_not_count_against_the_release():
+    rd = ProbeReader(lambda path, k: "wrong" if path == "/r/a" else "right")
+    assert not rd.gone(paths=("/r/a", "/r/b"))
+    assert sorted(rd.calls) == sorted((p, k) for p in ("/r/a", "/r/b") for k in PICKS)
+    assert ProbeReader(lambda path, k: "wrong").gone(paths=("/r/a", "/r/b"))  # gone from both copies
+
+
+@pytest.mark.parametrize("wrong,rest,gone", [({1, 2, 4}, "down", True), ({1, 2}, "down", False),
+                                             ({1, 2, 4}, "short", True), ({1, 2, 4, 5}, "right", True),
+                                             ({1, 2, 4}, "right", False)])
+def test_a_probe_read_that_fails_or_comes_short_says_nothing_about_the_release(wrong, rest, gone):
+    assert ProbeReader(lambda path, k: "wrong" if k in wrong else rest).gone() is gone
+
+
+def test_fewer_than_three_chunks_to_probe_are_not_read():
+    rd = ProbeReader(lambda path, k: "wrong")
+    assert not rd.gone([6, 7]) and rd.calls == []
+
+
+def test_a_probe_read_that_hangs_counts_as_unknown_and_players_are_kept_waiting(monkeypatch):
+    monkeypatch.setattr(ops, "PROBE_S", 0.3)
+    hang, ticks = threading.Event(), []
+
+    def how(path, k):
+        hang.wait(10)
+        return "wrong"
+    try:
+        assert not ProbeReader(how).gone(tick=lambda: ticks.append(1))
+    finally:
+        hang.set()
+    assert ticks
+
+
+@pytest.fixture
+def big(tmp_path, monkeypatch):
+    """a file with 8 chunks in its middle, fetched one at a time"""
+    if not _punch_supported():
+        pytest.skip("no PUNCH_HOLE")
+    monkeypatch.setattr(ops, "_sleep", lambda s: None)
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "1")
+    e = Env(tmp_path, size=80 * MIB)
+    assert e.offload().ok
+    yield e
+    e.db.close()
+
+
+class GoneReader(FakeReader):
+    """every read answers with zeros: the release is gone"""
+
+    def read_range(self, remote_path, offset, length):
+        self.calls.append((offset, length))
+        return bytes(length)
+
+
+class RestRescue(FakeRescue):
+    """A FakeRescue that keeps the takes it is given and, told the release is gone, takes every chunk
+    from the dead one to the end of the middle. `short`: it leaves the last chunk to the fill and
+    writes nothing until the fill hands that one over as well."""
+
+    def __init__(self, short=False):
+        super().__init__()
+        self.takes, self.short = [], short
+
+    def __call__(self, row, stub, fpath, cs, n, want):
+        self.n = n
+        return super().__call__(row, stub, fpath, cs, n, want)
+
+    def _waits(self):
+        return self.short and len(self.takes) < 2
+
+    def _mine(self):
+        if self.taken is None:
+            return set()
+        if not self.takes[0][1]:
+            return {self.taken}
+        return set(range(self.taken, self.n - 1 if self._waits() else self.n))
+
+    def take(self, idx, rest=False):
+        self.takes.append((idx, rest))
+        return True if len(self.takes) > 1 else super().take(idx)
+
+    def span(self):
+        lo, hi = super().span()
+        return lo, (self.row["size"] - self.row["tail_len"] if self.takes[0][1] else hi)
+
+    def owned(self):
+        return set() if self.wrote else self._mine()
+
+    def finished(self):
+        if self._waits():
+            return set()
+        super().finished()
+        return self._mine() if self.wrote else set()
+
+
+def _probes(fake):
+    """the offsets of the chunks a probe after chunk 0 reads"""
+    lo = fake.row["head_len"]
+    return [lo + k * fake.cs for k in PICKS]
+
+
+def test_a_gone_release_is_told_by_one_read_of_a_few_chunks_and_rebuilt_as_one_stretch(big):
+    reader, fake = GoneReader(big.data), RestRescue()
+    r = big.promote(reader, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    assert fake.n == 8 and fake.takes == [(0, True)]
+    lo, hi = fake.span()
+    assert hi == fake.row["size"] - fake.row["tail_len"]
+    assert big.read_lib() == big.data[:lo] + b"\x5a" * (hi - lo) + big.data[hi:]
+    # chunk 0 went through its re-reads; the chunks after it were read once each, by the probe alone
+    assert sorted(o for o, _n in reader.calls if lo < o < hi) == _probes(fake)
+
+
+def test_one_gone_chunk_of_a_release_that_is_still_there_is_rebuilt_alone(big):
+    reader, _row = _dead_reader(big)
+    fake = RestRescue()
+    r = big.promote(reader, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    assert fake.takes == [(0, False)]
+    lo, hi = fake.span()
+    assert hi == lo + fake.cs
+    assert big.read_lib() == big.data[:lo] + b"\x5a" * (hi - lo) + big.data[hi:]
+    # the probe's reads, then the fill's own of every chunk after the dead one
+    end = fake.row["size"] - fake.row["tail_len"]
+    assert sorted(o for o, _n in reader.calls if lo < o < end) == sorted(
+        _probes(fake) + [lo + k * fake.cs for k in range(1, 8)])
+
+
+def test_a_release_found_gone_is_not_probed_again(big, monkeypatch):
+    probes, real = [], ops._probe_gone
+
+    def probe(*a):
+        probes.append(1)
+        return real(*a)
+    monkeypatch.setattr(ops, "_probe_gone", probe)
+    fake = RestRescue(short=True)
+    r = big.promote(GoneReader(big.data), urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    assert fake.takes == [(0, True), (7, True)] and len(probes) == 1
+
+
+def test_a_gone_release_gets_one_stretch_for_all_that_is_not_local_yet(stub):
+    r = _rescue(stub, [])
+    try:
+        r.seen({0, 1, 2})  # the fill got this far before chunk 5 came back wrong
+        assert r.take(5, rest=True)
+        # from the cue at or before the first chunk that is not local to the last cue: [3, 13) x 4 KiB
+        assert len(r._jobs) == 1 and r.owned() == set(range(2, 12)) and r.needed() == [12, 13]
+        r.seen({0, 1, 2, 12, 13})
+        _wait(r)
+    finally:
+        r.close()
+    got = open(stub.path, "rb").read()
+    A, B = 3 * KIB, 13 * KIB
+    assert ls.applied(stub.path, ID) == [(A, B)]
+    assert got[A:B] == b"\xaa" * (B - A)
+    assert got[:A] == stub.data[:A] and got[B:PATCH_AT] == stub.data[B:PATCH_AT] and got[PATCH_AT] == 0x77
+    listed, held = _net(stub.fpath)
+    assert listed == {KIB + k * KIB for k in range(2, 12)} and held == set()
+
+
+def test_with_cue_aligned_seams_the_rest_stretch_runs_to_the_tail_seam_and_waits_for_no_chunk(stub):
+    stub.row = dict(stub.row, punch_lo=3 * KIB, punch_hi=13 * KIB)  # the seams beside the head and tail are local
+    r = _rescue(stub, [])
+    try:
+        assert r.take(6, rest=True)
+        assert r.owned() == set(range(2, 12)) and r.needed() == []
+        _wait(r)  # no chunk was ever local: what the plan reads around the stretch, and patches, is seam
+    finally:
+        r.close()
+    assert ls.applied(stub.path, ID) == [(3 * KIB, 13 * KIB)]
+    assert open(stub.path, "rb").read()[3 * KIB:13 * KIB] == b"\xaa" * (10 * KIB)
+
+
+def test_the_rest_stretch_takes_in_a_stretch_that_still_waits(stub):
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)  # [5, 7) x 4 KiB, waiting for the chunks around it
+        assert r.take(8, rest=True)  # nothing is local: all of the middle up to the last cue
+        assert len(r._jobs) == 1 and r.owned() == set(range(12)) and r.needed() == [12, 13]
+        r.seen({12, 13})
+        _wait(r)
+    finally:
+        r.close()
+    assert ls.applied(stub.path, ID) == [(KIB, 13 * KIB)]
+    assert _net(stub.fpath)[1] == set()
+
+
+def _held_build():
+    """(a build that waits in its first piece, entered, go)"""
+    entered, go = threading.Event(), threading.Event()
+
+    def build(S, c):
+        entered.set()
+        go.wait(5)
+        return _build(S, c)
+    return build, entered, go
+
+
+def test_the_rest_stretch_keeps_to_its_side_of_a_stretch_whose_rebuild_has_begun(stub, monkeypatch):
+    cues = [(100 * k, KIB + 2 * KIB * k) for k in range(7)]  # 100 s apart
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    build, entered, go = _held_build()
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(2)  # [3, 5) x 4 KiB; its plan read chunks 0, 1, 4 and 5 around it
+        r.seen({0, 1, 4, 5})
+        assert entered.wait(5)
+        assert r.take(9, rest=True)  # the release is gone: all that is left after what the first one read
+        assert len(r._jobs) == 2 and r.owned() == {2, 3} | set(range(6, 12))
+        go.set()
+        r.seen({0, 1, 4, 5, 12, 13})
+        _wait(r)
+    finally:
+        go.set()
+        r.close()
+    assert ls.applied(stub.path, ID) == [(3 * KIB, 5 * KIB), (7 * KIB, 13 * KIB)]
+
+
+def test_a_chunk_beside_a_begun_stretch_is_refused_when_the_release_is_gone_too(stub):
+    build, entered, go = _held_build()
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)  # [5, 7) x 4 KiB; cues 10 s apart: its plan read every chunk up to the last cue
+        r.seen(set(range(14)) - {4})
+        assert entered.wait(5)
+        assert not r.take(6, rest=True)  # [7, 9) touches it, and nothing else is left to take
+        assert len(r._jobs) == 1
+    finally:
+        go.set()
+        r.close()
+
+
+def test_a_stretch_has_no_longest_length(stub, monkeypatch):
+    cues = [(1000 * k, KIB + 2 * KIB * k) for k in range(7)]  # 1000 s from one cue to the next
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert not hasattr(ls, "MAX_GAP_S")
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_a_long_stretch_is_built_from_the_viewer_on_and_the_pieces_behind_them_last(stub, monkeypatch):
+    monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
+    order, wish = [], [8 * KIB + 100]  # in the third of the four pieces of [3, 13) x 4 KiB
+
+    def plan(a, rep, work):
+        q = (a.to - a.at) // 4
+        return SimpleNamespace(chunks=[(a.at + q * i, a.at + q * (i + 1)) for i in range(4)], gap_s=10.0, strat={},
+                               orig=SimpleNamespace(cues_crc=None))
+
+    def build(S, c):
+        order.append(c)
+        wish[0] = None  # they read on and wait no more
+        return _build(S, c)
+
+    def pick(remote=None):
+        return BytesReader(os.urandom(SIZE)), "/r/other.mkv"
+    r = ls.Rescue(dict(stub.row, punch_lo=3 * KIB, punch_hi=13 * KIB), stub.path, stub.fpath, KIB, 14, pick,
+                  encoder=("libx264", "veryfast"), plan=plan, build=build, want=lambda: wish[0])
+    try:
+        assert r.take(6, rest=True)
+        _wait(r)
+    finally:
+        r.close()
+    assert order == [2, 3, 0, 1]  # ahead of the viewer in order, then what lies behind them
+    assert ls.applied(stub.path, ID) == [(3 * KIB, 13 * KIB)]

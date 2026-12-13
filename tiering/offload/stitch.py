@@ -51,6 +51,10 @@ COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
 HASH_WINDOW_S = 60.0
 QUICK_ALIGN_S = 20.0     # the audio match tries this much before the gap first ...
 QUICK_CONF = 0.6         # ... and keeps it only this clear and confirmed after the gap
+AUX_BLOCK_S = 900.0      # a longer gap gets the other tracks' packets and each chunk's rate as its pieces are built
+AUX_PIECE_S = 300.0      # ... in blocks of whole video chunks, each about this long
+AUX_KEEP = 2             # blocks kept in memory at once
+PRE_ROLL_S = 2.0         # the encode of a block starts this long before it: the encoder has settled by its first packet
 
 # EBML element ids
 EBML_HDR, SEGMENT, SEEKHEAD, SEEK, SEEKID, SEEKPOS = 0x1A45DFA3, 0x18538067, 0x114D9B74, 0x4DBB, 0x53AB, 0x53AC
@@ -1309,6 +1313,24 @@ def fixed_kbps(t):
     return FIXED_KBPS.get(t["codec"])
 
 
+# samples per packet of ffmpeg's encoders with a fixed frame; FRAME_LCM is a whole number of frames of the
+# others as well (TrueHD 40 to 160, FLAC up to 16384). A frame size missed here costs one packet twice or not
+# at all where two blocks of that track meet.
+ENC_FRAME = {"ac3": 1536, "eac3": 1536, "aac": 1024, "dca": 512, "mp2": 1152, "libmp3lame": 1152, "libopus": 960}
+FRAME_LCM = 737280
+
+
+def aux_step_ms(t) -> int:
+    """The milliseconds between the times an encode of audio track t may start so that its packets get the
+    times of an encode that started at the first of them: whole encoder frames, and whole milliseconds (the
+    times ffmpeg writes, each rounded on its own)."""
+    rate = int(t.get("rate") or 0)
+    if rate <= 0:
+        return 1
+    n = math.lcm(ENC_FRAME.get(audio_enc(t), FRAME_LCM), rate // math.gcd(rate, 1000))
+    return n * 1000 // rate
+
+
 def rebuild_blockers(path):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
     offload keeps such a file local."""
@@ -1684,9 +1706,145 @@ def loses_text(kind, t, prof, v=None, hdr=None):
     return out
 
 
+def video_room(ivs, i, aux_i, kidx, N, ps_est, pid, secs):
+    """(bytes the other tracks' packets aux_i take in cue interval i, bits per second its picture may use)"""
+    iv = ivs[i]
+    dur_i = secs(iv["end_t"] - iv["t"])
+    nfr = (kidx[i + 1] if i + 1 < len(kidx) else N) - kidx[i]
+    base = len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], True, d, du)
+                                       for n_, x, d, du in sorted(aux_i, key=lambda z: z[1])]))
+    vb = iv["end_pos"] - iv["pos"] - base - ps_est - nfr * (12 if pid else 8) - 16
+    if vb < 2000 or dur_i <= 0:
+        raise Refuse("interval %d has no room for video (%d bytes)" % (i, vb))
+    return base, vb * 8 / dur_i
+
+
+def chunk_rate(ivs, i0, i1, tight, secs):
+    """(bitrate, maxrate) of the video chunk of cue intervals [i0, i1); tight: video_room's rate of each"""
+    room = sum(r * secs(ivs[i]["end_t"] - ivs[i]["t"]) for i, r in zip(range(i0, i1), tight))
+    dur_c = secs(ivs[i1 - 1]["end_t"] - ivs[i0]["t"])
+    maxr = 0.95 * min(tight)
+    # the chunk's own room: one static stretch no longer holds a long gap to its rate
+    return min(0.9 * room / dur_c, 0.85 * maxr), maxr
+
+
+def chunk_report(ivs, ch, secs):
+    return {"s": round(secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]), 1), "bps": int(ch["bps"]),
+            "maxrate": int(ch["maxr"])}
+
+
+def aux_block(S, i0, i1):
+    """The other tracks' packets of cue intervals [i0, i1) of a long gap, a list per interval: one block.
+    A copied track's are read from the replacement around the block. An encoded track's come from an
+    encode that starts at least PRE_ROLL_S before the block, a whole number of encoder frames and of
+    milliseconds (aux_step_ms) after the track's first packet of the gap. Every block's packets then get
+    the times one encode of the whole gap gives them, and place() keeps each in the block of its
+    interval only: the blocks join with no packet lost and none twice.
+    A track whose first block cannot be encoded is left out, as in a short gap. One that was encoded
+    before raises instead: the piece is tried again, and the track gets no hole in the middle."""
+    ivt, end_t, lay, tol, tk, secs = S.ivt, S.end_t, S.lay, S.tol, S.tk, S.secs
+
+    def span(n):
+        """(first tick of the block, tick after its last, first tick of the gap) of track n: what place() takes"""
+        lo_n, hi_n, starts = lay.get(n) or (ivt[0], end_t, ivt)
+        return (lo_n if i0 == 0 else starts[i0] - tol), (hi_n if i1 == len(ivt) else starts[i1] - tol), lo_n
+    aux = []
+    if S.rmap:
+        sp = {n: span(n) for n in S.rmap}
+        gp = window_packets(S.rm, min(secs(x[0]) + S.toffs[n] for n, x in sp.items()) - 1,
+                            max(secs(x[1]) + S.toffs[n] for n, x in sp.items()) + 1, want=set(S.rmap.values()))
+        for n, rn in S.rmap.items():
+            aux += [(n, tk(t - S.toffs[n]), d, None if du is None else tk(du)) for t, _k, d, du in gp.get(rn, [])]
+    for t, idx in S.aux_enc:
+        n, s = t["number"], S.strat[t["number"]]
+        if s["strategy"] == "none":
+            continue
+        lo_b, hi_b, lo_n = span(n)
+        step = aux_step_ms(t) if t["type"] == 2 else 1
+        ms = max(0, int((secs(lo_b - lo_n) - PRE_ROLL_S) * 1000)) // step * step
+        # a second past a block with another after it: its last packet is whole, the next block's are left out below
+        over = 0.1 if i1 == len(ivt) else 1.0
+        out = S.tmp("aux_%d_%d.mkv" % (n, i0))
+        try:
+            S.timed(S.aux_cmd(t, idx, secs(lo_n) + S.off + ms / 1000, secs(hi_b - lo_n) - ms / 1000 + over)
+                    + ["-f", "matroska", out])
+            m2, pk = read_stream(out)
+        except ToolError as e:
+            if n in S.aux_made:
+                raise
+            s["strategy"] = "none"
+            S.rep.setdefault("unmatched", []).append(
+                {"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
+            continue
+        finally:
+            _rm_quiet(out)
+        S.aux_made.add(n)
+        tn = sorted(x["number"] for x in m2.tracks.values())[0]
+        note = "AudioSpecificConfig differs from the original's"
+        if t["codec"] == "A_AAC" and note not in s["notes"] and any(
+                x["private"] != t["private"] for x in m2.tracks.values()):
+            s["notes"].append(note)
+        # ffmpeg's times are whole milliseconds from the encode's start: the same packet gets the same tick
+        # whichever block's encode made it
+        aux += [(n, lo_n + tk((ms + round(ts_ * 1000)) / 1000), data, None if du is None else tk(du))
+                for tr, ts_, _k, data, du in pk if tr == tn]
+    by = [[] for _ in range(i0, i1)]
+    for x in aux:
+        i = place(x[0], x[1], lay, ivt, end_t, tol)
+        if i is not None and i0 <= i < i1:
+            by[i - i0].append(x)
+    for i in range(i0, i1):
+        by[i - i0] += S.kept_by[i]
+    return by
+
+
+def aux_fill(S, c):
+    """long gap: the block of chunk c is in S.aux_by, made now when it is not there. The AUX_KEEP blocks
+    used last stay (S.aux_have, oldest first): a viewer who seeks leaves a block half built and comes
+    back to it. Returns the block's index."""
+    b = S.aux_of[c]
+    if b in S.aux_have:
+        S.aux_have.remove(b)
+    else:
+        i0, i1 = S.aux_blocks[b][:2]
+        S.aux_by[i0:i1] = aux_block(S, i0, i1)
+    S.aux_have.append(b)
+    if not getattr(S, "aux_keep", False):
+        for old in S.aux_have[:-AUX_KEEP]:
+            aux_drop(S, old)
+    return b
+
+
+def aux_drop(S, b):
+    i0, i1 = S.aux_blocks[b][:2]
+    S.aux_by[i0:i1] = [[] for _ in range(i0, i1)]
+    S.aux_have.remove(b)
+
+
+def cue_index(refs, video, index):
+    """the entries of a block index (in file order) that cue_patches reads: the blocks at a time a cue
+    names, and each cluster's first block and first picture. The rest of a long gap's index is millions
+    of entries nobody reads."""
+    want = {(r["track"], r["t"]) for r in refs}
+    out, last, last_v = [], None, None
+    for e in index:
+        cp, tr = e[0], e[3]
+        if (tr, e[4]) in want or cp != last or (tr == video and cp != last_v):
+            out.append(e)
+        last = cp
+        if tr == video:
+            last_v = cp
+    return out
+
+
 def plan(a, rep, work):
     """decide everything the chunks of one rebuild share (alignment, per-track strategy, the other tracks'
-    packets, the video's byte room and rate per chunk); no video is encoded here"""
+    packets, the video's byte room and rate per chunk); no video is encoded here.
+
+    A gap longer than AUX_BLOCK_S is not read or encoded here at all: its first piece must not wait for
+    work that grows with the gap. The other tracks' packets are made block by block and each chunk's rate
+    with its block, when build_chunk first needs them (aux_block). Its picture is encoded: a copy needs
+    every keyframe of the gap checked against the cues before the first piece."""
     orig = open_layout(a.orig)
     sc = orig.scale
     tk = lambda s: round(s * NS / sc)  # noqa: E731
@@ -1706,6 +1864,7 @@ def plan(a, rep, work):
         raise OrigRefuse("no video cue pair around the requested gap")
     A, B = ca[1], cb[1]
     gap_s = secs(cb[0] - ca[0])
+    long_gap = gap_s > AUX_BLOCK_S
     cA, cB = secs(ca[0]), secs(cb[0])
     pos = [p for p in vcues if A <= p[1] <= B]
     ivs = [dict(pos=p, t=t, end_pos=pos[i + 1][1], end_t=pos[i + 1][0]) for i, (t, p) in enumerate(pos[:-1])]
@@ -1835,6 +1994,9 @@ def plan(a, rep, work):
         rt = [x for x in rtr if x["type"] == t["type"]]
         if t["type"] == 1 and getattr(a, "video_copy", True) is False:
             s["notes"].append("copy not tried: the pieces written before are encoded")
+        elif t["type"] == 1 and long_gap:
+            s["notes"].append("copy not tried: a gap this long is built piece by piece, and a copy needs all of "
+                              "its keyframes read first")
         elif rm and idx < len(rt) and rt[idx]["codec"] == t["codec"] and n in ohash:
             rn = rt[idx]["number"]
             d = match_offsets(ohash[n], rhash.get(rn, []), off)
@@ -1848,7 +2010,8 @@ def plan(a, rep, work):
                     continue
         s["strategy"] = "encode"
     # copy: read the replacement's packets for the gap, check the video keyframes line up
-    if rmap:
+    # (a long gap: the other tracks' packets are read block by block, see aux_block)
+    if rmap and not long_gap:
         lo = min(toffs.values()) + cA - 1
         hi = max(toffs.values()) + cB + 1
         gp = window_packets(rm, lo, hi, want=set(rmap.values()))
@@ -1870,7 +2033,7 @@ def plan(a, rep, work):
             else:
                 copy_pk[n] = [(n, tk(t - toff), d, None if du is None else tk(du)) for t, _k, d, du in pk]
     for n, s in strat.items():
-        if s["strategy"] == "copy" and n not in copy_pk:
+        if s["strategy"] == "copy" and n not in copy_pk and not long_gap:
             s["strategy"] = "encode"
 
     # ---- video spec and encode-side facts
@@ -1929,6 +2092,27 @@ def plan(a, rep, work):
         if orig.tracks[n]["type"] != 1:
             aux += pk
     unmatched = []
+    aux_enc = []  # long gap: (track, replacement stream) of the tracks encoded block by block
+
+    def aux_cmd(t, idx, ss, dur):
+        """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
+        as original track t"""
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", repl,
+               "-strict", "-2"]
+        if t["type"] == 2:
+            bps = stats.get(t["number"], [0, 0])[0] * 8 / gap_s
+            cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(int(t["rate"])),
+                    "-ac", str(t["ch"])]
+            if t["codec"] not in LOSSLESS:
+                if fixed_kbps(t):
+                    bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
+                cmd += ["-b:a", str(int(bps))]
+            if t["codec"] == "A_AAC":
+                cmd += ["-profile:a", "aac_low"]
+        else:
+            cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]]]
+        return cmd
+
     for t in otr:
         n, s = t["number"], strat[t["number"]]
         if t["type"] == 1 or s["strategy"] in ("copy", "keep"):
@@ -1944,20 +2128,10 @@ def plan(a, rep, work):
         lo_n, hi_n, _s = lay.get(n) or (ivt[0], end_t, None)
         if secs(lo_n) + off < 0:
             raise Refuse("replacement starts after the gap start")
-        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % (secs(lo_n) + off),
-               "-t", "%.6f" % (secs(hi_n - lo_n) + 0.1), "-i", repl, "-strict", "-2"]
-        if t["type"] == 2:
-            bps = stats.get(n, [0, 0])[0] * 8 / gap_s
-            cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(int(t["rate"])),
-                    "-ac", str(t["ch"])]
-            if t["codec"] not in LOSSLESS:
-                if fixed_kbps(t):
-                    bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
-                cmd += ["-b:a", str(int(bps))]
-            if t["codec"] == "A_AAC":
-                cmd += ["-profile:a", "aac_low"]
-        else:
-            cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]]]
+        if long_gap:
+            aux_enc.append((t, idx))
+            continue
+        cmd = aux_cmd(t, idx, secs(lo_n) + off, secs(hi_n - lo_n) + 0.1)
         try:
             timed(cmd + ["-f", "matroska", out])
             m2, pk = read_stream(out)
@@ -1977,11 +2151,13 @@ def plan(a, rep, work):
         i = place(x[0], x[1], lay, ivt, end_t, tol)
         if i is not None:
             aux_by[i].append(x)
-    for i, x in enumerate(kept_by):
-        aux_by[i] += x
+    if not long_gap:  # a long gap's blocks bring them
+        for i, x in enumerate(kept_by):
+            aux_by[i] += x
 
     # ---- video: copy or encode
     keep_ps, pid = b"", None
+    ps_est = 250
     vpk = None
     rate_info = {}
     chunks = []
@@ -2002,7 +2178,6 @@ def plan(a, rep, work):
         if enc != "libx264":
             pid = pick_ps_ids(vt["codec"], pv["nals"])
         tight, base = [], []
-        ps_est = 250
         if enc == "libx264":
             probe_out = tmp("ps_probe.mkv")
             run(video_cmd(v, repl, r_start, 1.0, 2e6, 4e6, 4e6, [], probe_out, frames=3))
@@ -2017,32 +2192,31 @@ def plan(a, rep, work):
                 keep_ps = b""
             ps_est = sum(len(x) + nal_len for x in ours["nals"])
         ps_est += len(keep_ps)
-        for i, iv in enumerate(ivs):
-            dur_i = secs(iv["end_t"] - iv["t"])
-            nfr = (kidx[i + 1] if i + 1 < len(kidx) else N) - kidx[i]
-            base.append(len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], True, d, du)
-                                                    for n_, x, d, du in sorted(aux_by[i], key=lambda z: z[1])])))
-            vb = iv["end_pos"] - iv["pos"] - base[i] - ps_est - nfr * (12 if pid else 8) - 16
-            if vb < 2000 or dur_i <= 0:
-                raise Refuse("interval %d has no room for video (%d bytes)" % (i, vb))
-            tight.append(vb * 8 / dur_i)
+        for i in range(0 if long_gap else len(ivs)):
+            b_, r_ = video_room(ivs, i, aux_by[i], kidx, N, ps_est, pid, secs)
+            base.append(b_)
+            tight.append(r_)
         # with --lost the gap's video bytes are known only as the room the cues leave around the other tracks
-        orig_vbps = ((B - A - sum(base)) if lost else stats.get(vt["number"], [0, 0])[0]) * 8 / gap_s
+        # (a long gap: around what the minute before it says they take)
+        other = sum(x[0] for tr, x in stats.items() if tr != vtn) if long_gap else sum(base)
+        orig_vbps = ((B - A - other) if lost else stats.get(vt["number"], [0, 0])[0]) * 8 / gap_s
         if why_b:
             raise Refuse(why_b)
         for c, (i0, i1) in enumerate(chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)):
-            room = sum(tight[i] * secs(ivs[i]["end_t"] - ivs[i]["t"]) for i in range(i0, i1))
-            dur_c = secs(ivs[i1 - 1]["end_t"] - ivs[i0]["t"])
-            maxr = 0.95 * min(tight[i0:i1])
-            # the chunk's own room: one static stretch no longer holds a long gap to its rate
-            bps = min(0.9 * room / dur_c, 0.85 * maxr)
-            chunks.append(dict(i0=i0, i1=i1, k0=kidx[i0], k1=kidx[i1] if i1 < len(kidx) else N, bps=bps, maxr=maxr,
-                               ))
-        rate_info = {"chunks": len(chunks), "orig_video_bps": int(orig_vbps),
-                     "avg_bps": int(sum(ch["bps"] * (ch["k1"] - ch["k0"]) for ch in chunks) / N),
-                     "per_chunk": [{"s": round(secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]), 1),
-                                    "bps": int(ch["bps"]), "maxrate": int(ch["maxr"])} for ch in chunks]}
+            chunks.append(dict(i0=i0, i1=i1, k0=kidx[i0], k1=kidx[i1] if i1 < len(kidx) else N))
+            if not long_gap:  # a long gap: build_chunk sets them, with the chunk's block of the other tracks
+                chunks[c]["bps"], chunks[c]["maxr"] = chunk_rate(ivs, i0, i1, tight[i0:i1], secs)
+        rate_info = {"chunks": len(chunks), "orig_video_bps": int(orig_vbps), "per_chunk": []}
+        if not long_gap:
+            rate_info = {"chunks": len(chunks), "orig_video_bps": int(orig_vbps),
+                         "avg_bps": int(sum(ch["bps"] * (ch["k1"] - ch["k0"]) for ch in chunks) / N),
+                         "per_chunk": [chunk_report(ivs, ch, secs) for ch in chunks]}
 
+    aux_blocks = aux_of = None
+    if long_gap:
+        cd = [secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]) for ch in chunks]
+        aux_blocks = [(chunks[c0]["i0"], chunks[c1 - 1]["i1"], c0, c1) for c0, c1 in chunk_ranges(cd, AUX_PIECE_S)]
+        aux_of = [b for b, x in enumerate(aux_blocks) for _c in range(x[2], x[3])]
     rep["video_target"]["chunks"] = len(chunks)
     return SimpleNamespace(
         a=a, rep=rep, work=work, orig=orig, src=src, truth=truth, sc=sc, tk=tk, secs=secs, otr=otr, vt=vt, vtn=vtn,
@@ -2050,7 +2224,10 @@ def plan(a, rep, work):
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
-        copy_video=strat[vtn]["strategy"] == "copy")
+        copy_video=strat[vtn]["strategy"] == "copy",
+        # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
+        aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
+        aux_cmd=aux_cmd, lay=lay, tol=tol, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
 
 
 def vpackets(S, path, slots):
@@ -2070,6 +2247,12 @@ def build_chunk(S, c):
     interval in it packed into exactly the original's bytes"""
     ch, ivs, vtn = S.chunks[c], S.ivs, S.vtn
     i0, i1 = ch["i0"], ch["i1"]
+    blk = aux_fill(S, c) if getattr(S, "aux_blocks", None) else None
+    if blk is not None and "bps" not in ch:
+        # a long gap: the chunk's rate from the room its intervals leave around this block's packets
+        tight = [video_room(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs)[1] for i in range(i0, i1)]
+        ch["bps"], ch["maxr"] = chunk_rate(ivs, i0, i1, tight, S.secs)
+        S.rate_info["per_chunk"].append(chunk_report(ivs, ch, S.secs))
     if S.copy_video:
         vpk = {i: S.vpk[i] for i in range(i0, i1)}
     else:
@@ -2122,6 +2305,10 @@ def build_chunk(S, c):
     blob = b"".join(parts)
     if len(blob) != ivs[i1 - 1]["end_pos"] - iv_pos(S, i0):
         raise ToolError("chunk %d is %d bytes, expected %d" % (c, len(blob), ivs[i1 - 1]["end_pos"] - iv_pos(S, i0)))
+    if blk is not None:
+        S.aux_done.add(c)
+        if not getattr(S, "aux_keep", False) and S.aux_done.issuperset(range(*S.aux_blocks[blk][2:])):
+            aux_drop(S, blk)  # every piece of the block is built
     return iv_pos(S, i0), blob, per
 
 
@@ -2164,6 +2351,7 @@ def prove(a, rep):
     os.makedirs(work, exist_ok=True)
     S = plan(a, rep, work)
     S.placed_v = []
+    S.aux_keep = True  # the report below counts the other tracks' packets of the whole gap
     enc_start = time.time()
     orig, src, ivs, vtn, strat, A, B = S.orig, S.src, S.ivs, S.vtn, S.strat, S.A, S.B
     vt, nal_len, enc, gap_s, otr, truth, cA, cB, secs = S.vt, S.nal_len, S.enc, S.gap_s, S.otr, S.truth, S.cA, S.cB, S.secs

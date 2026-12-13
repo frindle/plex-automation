@@ -932,3 +932,191 @@ def test_lead_pictures_at_a_cue_name_the_first_rebuilt_keyframe_and_its_time():
     for at, b in patches:
         d2[at] = b
     assert rep["to_lead_key"] == 0 and st.cue_refs(bytes(d2[b2:]), b2)[0]["t"] == 2000
+
+
+# ---------------------------------------------------------------- a long gap: the other tracks in blocks
+
+def test_an_audio_encode_may_start_on_whole_packets_and_whole_milliseconds_only():
+    assert st.aux_step_ms({"codec": "A_AC3", "rate": 48000}) == 32      # one packet of 1536 samples
+    assert st.aux_step_ms({"codec": "A_AAC", "rate": 48000}) == 64      # three of 1024: one is 21.33 ms
+    assert st.aux_step_ms({"codec": "A_AAC", "rate": 44100}) == 10240   # 441 of them
+    assert st.aux_step_ms({"codec": "A_TRUEHD", "rate": 48000}) == 15360  # no fixed packet: one that every size divides
+    assert st.aux_step_ms({"codec": "A_AC3"}) == 1                      # no rate known
+
+
+def test_the_short_index_of_a_long_gap_gives_the_cue_patches_of_the_whole_one():
+    seg, A = 100, 1000
+    # the first cluster opens with a keyframe at a leading picture's slot, before its cue at 2000
+    c1 = st.pack_interval(1958, [st.block_bytes(2, 0, True, b"aud"), st.block_bytes(1, 0, True, b"key1"),
+                                 st.block_bytes(2, 32, True, b"aud"), st.block_bytes(1, 42, False, b"p"),
+                                 st.block_bytes(2, 64, True, b"aud"), st.block_bytes(1, 84, False, b"p"),
+                                 st.block_bytes(3, 542, True, b"sub", 900)], 120)
+    c2 = st.pack_interval(4000, [st.block_bytes(1, 0, True, b"key2"), st.block_bytes(2, 0, True, b"aud")], 60)
+    B = A + len(c1 + c2)
+    idx = st.block_index(c1 + c2, A)
+    assert len(idx) == 9
+    cues = (_cue(2000, 1, A - seg, rel=0) + _cue(2500, 3, A - seg + 50, rel=0) + _cue(3000, 3, A - seg + 60, rel=0)
+            + _cue(4000, 1, A + len(c1) - seg, rel=0))
+    refs = st.cue_refs(cues, B + 10)
+    short = st.cue_index(refs, 1, idx)
+    # each cluster's first block and first picture, and the blocks a cue names
+    assert [(tr, t) for *_, tr, t in short] == [(2, 1958), (1, 1958), (1, 2000), (3, 2500), (1, 4000)]
+    patches, rep = st.cue_patches(refs, seg, A, B, short, 1)
+    assert (patches, rep) == st.cue_patches(refs, seg, A, B, idx, 1)
+    assert patches and rep["in_gap"] == 4 and rep["to_lead_key"] == 1 and rep["unmatched"] == 1
+
+
+def _long_gap(tmp_path, monkeypatch, codec="A_AC3", rate=48000, frame=1536, blocks=((0, 3), (3, 6))):
+    """The plan of a long gap as aux_block and build_chunk take it: six cue intervals of 10 s and 40 kB from
+    100 s on (1 ms ticks), a chunk each, in `blocks` of intervals. Track 2 is encoded: the stand-in for
+    ffmpeg gives packets of `frame` samples from the encode's start, each at a whole millisecond, and the
+    first ten of an encode that starts inside the gap are not those of one from its start (the encoder has
+    not settled). Track 3 is copied from a replacement that runs 3.5 s later, a packet every 25 ms. Track
+    5 is one subtitle the original kept. Returns (S, track 2's encodes as (ms after its first packet,
+    seconds), the reads of the replacement as (from, to)). One S at a time: the stand-ins are the last one's."""
+    from fractions import Fraction
+    from types import SimpleNamespace
+    ivt, end_t, off, lead, room = [100000 + 10000 * i for i in range(6)], 160000, 3.5, 10, 40_000
+    encs, reads = [], []
+    t2 = {"number": 2, "type": 2, "codec": codec, "rate": rate, "private": b"cfg", "lang": "und"}
+
+    def timed(cmd):
+        if cmd[0] == "aux":
+            encs.append((round((cmd[1] - (ivt[0] - lead) / 1000 - off) * 1000), cmd[2]))
+
+    def read_stream(path, kinds=(1,)):
+        ms, dur = encs[-1]
+        first, rem = divmod(ms * rate, frame * 1000)
+        assert rem == 0, "the encode starts inside a packet of the one from the gap's start"
+        pk, k = [], 0
+        while k * frame / rate < dur:
+            # ffmpeg writes each time as a whole millisecond from the encode's start
+            pk.append((1, round(k * frame * 1000 / rate) / 1000, True,
+                       b"primed" if ms and k < 10 else b"a%d" % (first + k), None))
+            k += 1
+        return SimpleNamespace(tracks={1: {"number": 1, "private": b"cfg"}}), pk
+
+    def window_packets(m, t_lo, t_hi, want=None, hashed=False):
+        reads.append((t_lo, t_hi))
+        pk = [(off + (99999 + 25 * j) / 1000, True, b"c%d" % j, None) for j in range(-200, 2700)]
+        return {7: [p for p in pk if t_lo <= p[0] < t_hi]}
+    monkeypatch.setattr(st, "read_stream", read_stream)
+    monkeypatch.setattr(st, "window_packets", window_packets)
+    monkeypatch.setattr(st, "video_cmd", lambda v, src, ss, dur, bps, *a, **k: ["enc", bps])
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, i == 0, b"v%d" % t) for i, t in enumerate(slots)])
+    S = SimpleNamespace(
+        ivt=ivt, end_t=end_t, tol=2, tk=lambda s: round(s * 1000), secs=lambda t: t / 1000, off=off,
+        lay={2: (ivt[0] - lead, end_t - lead, [t - lead for t in ivt])}, rm="repl", rmap={3: 7}, toffs={3: off},
+        aux_enc=[(t2, 0)], strat={2: {"strategy": "encode", "notes": []}}, aux_made=set(), rep={},
+        aux_cmd=lambda t, idx, ss, dur: ["aux", ss, dur], tmp=lambda name: str(tmp_path / name), timed=timed,
+        kept_by=[[(5, 131000, b"sub", 2000)] if i == 3 else [] for i in range(6)],
+        chunks=[dict(i0=i, i1=i + 1, k0=10 * i, k1=10 * i + 10) for i in range(6)], vtn=1, copy_video=False,
+        ivs=[{"t": t, "pos": 5000 + i * room, "end_pos": 5000 + (i + 1) * room, "end_t": t + 10000}
+             for i, t in enumerate(ivt)],
+        kidx=[10 * i for i in range(6)], N=60, fps=Fraction(1), target=[100000 + 1000 * k for k in range(60)],
+        aux_by=[[] for _ in ivt], placed_v=[], v={}, repl="r", v_start=float, ps_est=0, pid=None,
+        rate_info={"per_chunk": []}, aux_blocks=[(i0, i1, i0, i1) for i0, i1 in blocks],
+        aux_of=[b for b, (i0, i1) in enumerate(blocks) for _ in range(i0, i1)], aux_have=[], aux_done=set())
+    return S, encs, reads
+
+
+def _enc_ticks(rate, frame):
+    """the ticks one encode from the gap's start gives track 2's packets, as far as the gap keeps them"""
+    return [t for t in (99990 + round(k * frame * 1000 / rate) for k in range(60 * rate // frame + 2)) if t < 159988]
+
+
+COPY_TICKS = [99999 + 25 * j for j in range(2400)]  # track 3's, from two ticks before the gap (the tolerance)
+
+
+@pytest.mark.parametrize("codec,rate,frame", [("A_AC3", 48000, 1536), ("A_AAC", 48000, 1024),
+                                              ("A_AAC", 44100, 1024)])
+def test_the_blocks_of_a_long_gap_join_with_no_packet_lost_and_none_twice(tmp_path, monkeypatch, codec, rate, frame):
+    S, encs, reads = _long_gap(tmp_path, monkeypatch, codec, rate, frame)
+    whole = st.aux_block(S, 0, 6)
+    a, b = st.aux_block(S, 0, 3), st.aux_block(S, 3, 6)
+    # every packet in the interval, at the tick and with the bytes that one block of the whole gap gives it:
+    # none of the second encode's first packets is kept
+    assert a + b == whole
+    got = [x for iv in a + b for x in iv]
+    assert [x[1] for x in got if x[0] == 2] == _enc_ticks(rate, frame)
+    assert [x[1] for x in got if x[0] == 3] == COPY_TICKS
+    assert [x for x in got if x[0] == 5] == [(5, 131000, b"sub", 2000)]
+    assert max(x[1] for x in a[2]) < 129988 <= min(x[1] for x in b[0])  # where the two blocks meet
+    # the replacement is read around each block only, a second more on each side
+    assert [round(hi - lo, 3) for lo, hi in reads] == [62.0, 31.998, 32.002]
+    # the second block's encode starts at least PRE_ROLL_S before the block, on a packet of the first one's
+    step = st.aux_step_ms(S.aux_enc[0][0])
+    (ms0, d0), (ms1, d1), (ms2, d2) = encs
+    assert (ms0, ms1) == (0, 0) and d0 == pytest.approx(60.1) and d1 == pytest.approx(30.998)
+    assert ms2 % step == 0 and 2000 <= 29998 - ms2 < 2000 + step
+    assert d2 == pytest.approx(60.1 - ms2 / 1000)
+
+
+def test_a_track_that_cannot_be_encoded_is_left_out_from_the_start_or_fails_the_piece(tmp_path, monkeypatch):
+    def down(cmd):
+        raise st.ToolError("no such encoder")
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
+    S.timed = down
+    a = st.aux_block(S, 0, 3)  # its first block: the track is left out, as in a short gap
+    assert {x[0] for iv in a for x in iv} == {3}
+    assert S.strat[2]["strategy"] == "none" and [u["track"] for u in S.rep["unmatched"]] == [2]
+    assert {x[0] for iv in st.aux_block(S, 3, 6) for x in iv} == {3, 5}  # and it stays out
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
+    st.aux_block(S, 0, 3)
+    S.timed = down
+    with pytest.raises(st.ToolError):  # after a block that has it: the track gets no hole in the middle
+        st.aux_block(S, 3, 6)
+    assert S.strat[2]["strategy"] == "encode" and "unmatched" not in S.rep
+
+
+def test_a_block_is_made_once_and_the_two_used_last_are_kept(monkeypatch):
+    from types import SimpleNamespace
+    made = []
+
+    def aux_block(S, i0, i1):
+        made.append((i0, i1))
+        return [[("x", i)] for i in range(i0, i1)]
+    monkeypatch.setattr(st, "aux_block", aux_block)
+    monkeypatch.setattr(st, "AUX_KEEP", 2)
+    S = SimpleNamespace(aux_blocks=[(0, 2, 0, 1), (2, 4, 1, 2), (4, 6, 2, 3)], aux_of=[0, 1, 2], aux_have=[],
+                        aux_by=[[] for _ in range(6)])
+    assert st.aux_fill(S, 0) == 0 and st.aux_fill(S, 0) == 0
+    assert made == [(0, 2)] and S.aux_by[:2] == [[("x", 0)], [("x", 1)]]
+    st.aux_fill(S, 1)
+    st.aux_fill(S, 2)  # a third block: the one used longest ago goes
+    assert S.aux_have == [1, 2] and S.aux_by[:2] == [[], []] and S.aux_by[2] == [("x", 2)]
+    st.aux_fill(S, 0)  # a viewer who went back: made again
+    assert made == [(0, 2), (2, 4), (4, 6), (0, 2)] and S.aux_have == [2, 0]
+
+
+def _pieces(S, order):
+    """the rebuilt range of _long_gap's S, its pieces built in this order"""
+    got = sorted(st.build_chunk(S, c)[:2] for c in order)
+    assert [pos for pos, _b in got] == [5000 + 40_000 * i for i in range(6)]
+    return b"".join(blob for _pos, blob in got)
+
+
+def test_a_long_gap_built_piece_by_piece_in_any_order_is_the_gap_built_from_one_block(tmp_path, monkeypatch):
+    S, encs, _reads = _long_gap(tmp_path, monkeypatch, blocks=((0, 6),))
+    one = _pieces(S, range(6))
+    assert len(encs) == 1
+    S, encs, reads = _long_gap(tmp_path, monkeypatch)
+    blob = _pieces(S, [3, 4, 0, 5, 1, 2])  # a viewer in the second block first, then what lies behind them
+    assert blob == one and len(blob) == 6 * 40_000
+    assert len(encs) == 2 and len(reads) == 2  # each block made once, whatever the order of its pieces
+    assert S.aux_have == [] and S.aux_by == [[] for _ in range(6)]  # and freed when its last piece was built
+    # each chunk got its rate when it was built, from the room its block's packets leave
+    assert all(ch["maxr"] > ch["bps"] > 0 for ch in S.chunks) and len(S.rate_info["per_chunk"]) == 6
+    # read back as a player reads it: every track's packets once, in order, at their times
+    by = {}
+    for *_, tr, t in st.block_index(blob, 5000):
+        by.setdefault(tr, []).append(t)
+    assert by == {1: [100000 + 1000 * k for k in range(60)], 2: _enc_ticks(48000, 1536), 3: COPY_TICKS, 5: [131000]}
+
+
+def test_a_short_gap_is_built_from_what_its_plan_made(tmp_path, monkeypatch):
+    def no_block(S, i0, i1):
+        raise AssertionError("a short gap has no blocks")
+    monkeypatch.setattr(st, "aux_block", no_block)
+    per, rates = _one_interval(tmp_path, monkeypatch, 50_000)
+    assert per[0]["retries"] == 0 and rates == []
