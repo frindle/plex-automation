@@ -1833,7 +1833,9 @@ def plan(a, rep, work):
         if idx is None:
             continue
         rt = [x for x in rtr if x["type"] == t["type"]]
-        if rm and idx < len(rt) and rt[idx]["codec"] == t["codec"] and n in ohash:
+        if t["type"] == 1 and getattr(a, "video_copy", True) is False:
+            s["notes"].append("copy not tried: the pieces written before are encoded")
+        elif rm and idx < len(rt) and rt[idx]["codec"] == t["codec"] and n in ohash:
             rn = rt[idx]["number"]
             d = match_offsets(ohash[n], rhash.get(rn, []), off)
             if len(ohash[n]) >= COPY_MIN_PKTS[t["type"]] and d:
