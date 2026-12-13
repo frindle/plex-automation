@@ -112,6 +112,8 @@ FAILED_HOLD_S = 1.5  # a failed line from a spent retry budget stays this long (
 PROBE_CHUNKS = 8  # chunks read once to tell a gone release from a gone chunk (_probe_gone)
 PROBE_FETCHES = 4  # of them at once
 PROBE_S = 15.0  # a probe read still out after this long counts as unknown
+PROBE_AGAIN_S = 120.0  # after a probe found the release there, the next waits this long: a short lost stretch
+# comes back wrong chunk by chunk, and a probe for each would hold the fill (and the rebuild's chunks) up
 _sleep = time.sleep  # tests patch these two
 _mono = time.monotonic
 
@@ -2268,6 +2270,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         unlisted: set = set()  # verified and written, not in the fill file yet (a rescue is watching)
         last_wait = 0.0
         gone = False  # the release is gone (_probe_gone said so once): a stretch for all the rest
+        probe_after = 0.0  # no probe before this (_mono()): the last one found the release there
         # chunk -> when a read of it last came back with wrong bytes: its re-reads are under way. Players
         # are kept waiting meanwhile (wait lines): after TIERFS_FILL_STALL_S of no listing they read
         # the remote instead, and a stretch gone from Usenet then reaches them as zeros, or a test's
@@ -2386,12 +2389,14 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         continue
                     if isinstance(e, ChunkMismatch):
                         if resc is not None and (hot or resc.active()):
-                            if not gone and idx not in resc.owned():
-                                # this chunk, or the whole release? (asked once more for each chunk that is
-                                # not in a stretch, until the answer is "gone")
+                            if not gone and idx not in resc.owned() and _mono() >= probe_after:
+                                # this chunk, or the whole release? (asked again for a chunk that is not in a
+                                # stretch PROBE_AGAIN_S after the release was found there, until it is "gone")
                                 gone = _probe_gone(reader, src.order(), _probe_picks(
                                     idx, n_chunks, done | resc.owned() | set(busy.values())),
                                     start, end, chunk_size, digests, wait_line)
+                                if not gone:
+                                    probe_after = _mono() + PROBE_AGAIN_S
                             if gone:
                                 resc.seen(done)  # the rest is every chunk that is not local now
                             if resc.take(idx, rest=gone):
