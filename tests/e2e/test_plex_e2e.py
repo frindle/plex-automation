@@ -194,7 +194,8 @@ class Convert(unittest.TestCase):
         self.assertEqual(DQ["deleted"], ["/downloadQueue/7/items/3"])
         add = next(p for m, p, _, _ in DQ["seen"] if "/add?" in p)
         q = dict(urllib.parse.parse_qsl(add.split("?", 1)[1]))
-        self.assertEqual((q["keys"], q["path"], q["videoQuality"], q["context"]), ("/library/metadata/42", "/library/metadata/42", "60", "static"))
+        self.assertEqual((q["keys"], q["path"], q["videoQuality"], q["directStream"], q["videoResolution"]),
+                         ("/library/metadata/42", "/library/metadata/42", "60", "0", "1280x720"))
         self.assertTrue(all(c == "e2e-harness-convert" and t == "tok" and "tok" not in p for _, p, c, t in DQ["seen"]))
 
     def test_a_failed_conversion_is_not_fetched_but_still_removed(self):
@@ -203,6 +204,30 @@ class Convert(unittest.TestCase):
         self.assertEqual((out["status"], out["error"], out["n"]), ("error", "boom", 0))
         self.assertFalse(any("/media" in p for _, p, _, _ in DQ["seen"]))
         self.assertEqual(DQ["deleted"], ["/downloadQueue/7/items/3"])
+
+
+class LtRuns(unittest.TestCase):
+    def runs(self, **env):
+        import plex_e2e as e
+        return e.lt_runs(env)
+
+    def test_unset_is_one_ipad_download_of_the_row(self):
+        self.assertEqual(self.runs(E2E_LT_ID="abc"), [{"id": "abc", "label": "720p-4M", "params": {}}])
+        self.assertEqual(self.runs(E2E_L_ID="def", E2E_LT_PROFILE="copy-video")[0]["params"]["directStream"], "1")
+
+    def test_profiles_and_own_settings_run_together(self):
+        import json
+        got = self.runs(E2E_LT_RUNS=json.dumps([{"id": "a", "profile": "1080p-20M"},
+                                                {"id": "a", "label": "burn", "params": {"subtitles": "burn", "x": 1}}]))
+        self.assertEqual([(r["id"], r["label"]) for r in got], [("a", "1080p-20M"), ("a", "burn")])
+        self.assertEqual(got[0]["params"]["maxVideoBitrate"], "20000")
+        self.assertEqual(got[1]["params"], {"subtitles": "burn", "x": "1"})
+
+    def test_wrong_settings_are_a_reason_not_a_crash(self):
+        import json
+        for raw in ("[", "{}", "[]", json.dumps([{"profile": "8k"}]), json.dumps([{"params": {}}]),
+                    json.dumps([{"label": "a b", "params": {}}]), json.dumps([{"profile": "720p-4M"}, {"profile": "720p-4M"}])):
+            self.assertIsInstance(self.runs(E2E_LT_RUNS=raw), str, raw)
 
 
 class Pure(unittest.TestCase):
