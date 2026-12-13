@@ -702,7 +702,7 @@ def _one_interval(tmp_path, monkeypatch, first_bytes, copy=False, miss=1.3):
     S = SimpleNamespace(
         chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=copy,
         ivs=[{"t": 0, "pos": 5000, "end_pos": 5000 + avail, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
-        target=list(range(0, 1000, 1000 // 24))[:24], end_extra=b"", aux_by=[[]], placed_v=[], v={}, repl="r",
+        target=list(range(0, 1000, 1000 // 24))[:24], aux_by=[[]], placed_v=[], v={}, repl="r",
         tmp=lambda name: str(tmp_path / name), timed=timed, v_start=lambda k: 0.0,
         vpk={0: [(t, i == 0, bytes(first_bytes // 24)) for i, t in enumerate(range(0, 1000, 1000 // 24)[:24])]})
     pos, blob, per = st.build_chunk(S, 0)
@@ -734,3 +734,173 @@ def test_a_copied_picture_is_kept_only_when_every_cue_interval_has_the_room_for_
     assert i == 1 and 0 < over < 100
     blob, _ = st.interval_blob(0, 1, vpk[0], aux[0], 4000)
     assert len(blob) == 4000  # what fits is packed to exactly the original's bytes
+
+
+# ---------------------------------------------------------------- parameter-set ids and the cue at A
+
+def _bits(*parts):
+    """fields ((value, nbits) or a bit string) joined into rbsp bytes with the stop bit"""
+    b = "".join(x if isinstance(x, str) else format(x[0], "0%db" % x[1]) for x in parts) + "1"
+    return int(b + "0" * (-len(b) % 8), 2).to_bytes((len(b) + 7) // 8, "big")
+
+
+def _ue(k):
+    v, n = st._ue(k)
+    return format(v, "0%db" % n)
+
+
+def _read(nal, hdr):
+    return st.Bits(st._unesc(nal[hdr:]))
+
+
+AVC = "V_MPEG4/ISO/AVC"
+
+
+def _avc_sps(sid):
+    return bytes([0x67, 66, 0, 30]) + _bits(_ue(sid), "0" * 9)
+
+
+def _avc_pps(pid, sid):
+    return bytes([0x68]) + _bits(_ue(pid), _ue(sid), "1" * 20)
+
+
+def _avc_slice(pid, payload, nal=0x65):
+    return bytes([nal]) + _bits(_ue(0), _ue(7), _ue(pid), payload)
+
+
+def test_ps_ids_reads_every_set_of_the_original():
+    nals = [_avc_sps(0), _avc_sps(1), _avc_pps(0, 0), _avc_pps(1, 1)]
+    assert st.ps_ids(AVC, nals) == (set(), {0, 1}, {0, 1})
+    # x264's sps-id is its SPS id and its PPS id: not the first SPS id + 1 (a PPS of the original here)
+    assert st.free_id({0, 1}, range(32)) == 2
+    assert st.pick_ps_ids(AVC, nals) == {"sps": 2, "pps": 15}
+    assert st.pick_ps_ids(AVC, [_avc_sps(0), _avc_pps(0, 0), _avc_pps(15, 0)])["pps"] == 16
+    with pytest.raises(st.Refuse):
+        st.free_id(set(range(32)), range(32))
+
+
+def test_avc_sets_and_slices_move_to_ids_the_original_does_not_use():
+    ids = {"sps": 3, "pps": 17}
+    r = _read(st.set_nal_ids(AVC, _avc_sps(0), ids), 1)
+    r.u(24)
+    assert r.ue() == 3 and r.u(9) == 0
+    r = _read(st.set_nal_ids(AVC, _avc_pps(0, 0), ids), 1)
+    assert (r.ue(), r.ue(), r.u(20)) == (17, 3, (1 << 20) - 1)
+    payload = "1011" * 20 + "0" * 24  # a run of zero bits that needs an emulation prevention byte once shifted
+    nal = _avc_slice(0, payload)
+    out = st.set_nal_ids(AVC, nal, ids)
+    r = _read(out, 1)
+    assert (r.ue(), r.ue(), r.ue()) == (0, 7, 17)
+    old = _read(nal, 1)
+    old.ue(), old.ue(), old.ue()
+    assert r.i - old.i == 8  # the slice data behind the id is the same bits, one byte later
+    assert [r.u(1) for _ in range(len(payload))] == [int(c) for c in payload]
+    assert st.set_nal_ids(AVC, bytes([0x06, 1, 2]), ids) == bytes([0x06, 1, 2])  # SEI untouched
+
+
+def test_nal_escape_round_trips():
+    for raw in (b"\x01\x00\x00\x01\x00\x00\x00\x02", b"\x05\x00\x00\x03\x00\x00\x03", b"\x00\x00\x00\x00\x01"):
+        assert st._unesc(st._esc(raw)) == raw
+        assert b"\x00\x00\x00" not in st._esc(raw) and b"\x00\x00\x01" not in st._esc(raw)
+
+
+def _hevc_sps(vid, sid, sub=False):
+    f = [(vid, 4), (int(sub), 3), "1", "00", "0", "00001", "0" * 32, "0" * 4, "0" * 43, "0", "0" * 8]
+    if sub:
+        f += ["11", "0" * 14, "0" * 88, "0" * 8]  # one sub-layer with profile and level, 7 reserved pairs
+    return bytes([33 << 1, 1]) + _bits(*f, _ue(sid), "10101")
+
+
+@pytest.mark.parametrize("sub", [False, True])
+def test_hevc_sets_and_slices_move_to_ids_the_original_does_not_use(sub):
+    ids = {"vps": 2, "sps": 5, "pps": 20}
+    vps = bytes([32 << 1, 1]) + _bits((0, 4), "11" * 10)
+    pps = bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0101")
+    sps = _hevc_sps(0, 0, sub)
+    assert st.ps_ids(HEVC, [vps, sps, pps]) == ({0}, {0}, {0})
+    assert st.pick_ps_ids(HEVC, [vps, sps, pps]) == {"vps": 1, "sps": 1, "pps": 15}
+    assert _read(st.set_nal_ids(HEVC, vps, ids), 2).u(4) == 2
+    r = _read(st.set_nal_ids(HEVC, pps, ids), 2)
+    assert (r.ue(), r.ue(), r.u(4)) == (20, 5, 0b0101)
+    o = st.set_nal_ids(HEVC, sps, ids)
+    assert st.ps_ids(HEVC, [o]) == (set(), {5}, set()) and o[:2] == sps[:2]
+    assert _read(o, 2).u(4) == 2  # the SPS names our VPS
+    # IDR slice segment (type 19): first_slice flag, no_output_of_prior_pics, pps id, data
+    sl = bytes([19 << 1, 1]) + _bits("1", "0", _ue(0), "110011" * 9)
+    r = _read(st.set_nal_ids(HEVC, sl, ids), 2)
+    assert (r.u(1), r.u(1), r.ue()) == (1, 0, 20)
+    assert [r.u(1) for _ in range(54)] == [int(c) for c in "110011" * 9]
+    sl = bytes([1 << 1, 1]) + _bits("1", _ue(0), "0110" * 8)  # TRAIL_R has no no_output_of_prior_pics flag
+    r = _read(st.set_nal_ids(HEVC, sl, ids), 2)
+    assert (r.u(1), r.ue()) == (1, 20)
+
+
+def test_a_rebuilt_set_that_already_has_ids_is_refused():
+    with pytest.raises(st.ToolError):
+        st.set_nal_ids(AVC, _avc_pps(1, 0), {"sps": 3, "pps": 17})
+
+
+def _vpackets_S(monkeypatch, pk, cp_nals, pid, keep):
+    from types import SimpleNamespace
+    avcc = bytes([1, 66, 0, 30, 0xFC | 3, 0xE0 | 1]) + struct.pack(">H", len(cp_nals[0])) + cp_nals[0] + b"\x01" \
+        + struct.pack(">H", len(cp_nals[1])) + cp_nals[1]
+    m2 = SimpleNamespace(tracks={1: {"private": avcc}}, vtrack=1)
+    monkeypatch.setattr(st, "read_stream", lambda path: (m2, pk))
+    return SimpleNamespace(vt={"codec": AVC}, nal_len=4, keep_ps=keep, pid=pid)
+
+
+def test_every_rebuilt_keyframe_starts_with_the_originals_sets_and_no_set_follows_a_slice(monkeypatch):
+    ids = {"sps": 3, "pps": 17}
+    orig = [_avc_sps(0), _avc_pps(0, 0)]
+    sl_key = _avc_slice(0, "1010" * 8)
+    sl_p = _avc_slice(0, "0011" * 8, nal=0x41)
+    pk = [(1, 0.0, True, st.length_prefixed([sl_key], 4), None), (1, 0.04, False, st.length_prefixed([sl_p], 4), None),
+          (1, 0.08, True, st.length_prefixed([sl_key], 4), None)]
+    S = _vpackets_S(monkeypatch, pk, [_avc_sps(0), _avc_pps(0, 0)], ids, st.length_prefixed(orig, 4))
+    for _t, key, data in st.vpackets(S, "x", [0, 40, 80]):
+        nals = list(st.split_nals(data, 4))
+        types = [n[0] & 0x1F for n in nals]
+        if key:
+            assert types == [7, 8, 7, 8, 5] and nals[:2] == orig  # the original's first, ours (new ids) next
+            assert st.ps_ids(AVC, nals[2:4]) == (set(), {3}, {17})
+        else:
+            assert types == [1]
+        r = _read(nals[-1], 1)  # a slice is the last NAL, and it names our PPS
+        r.ue(), r.ue()
+        assert r.ue() == 17
+    # libx264 (the encoder chose the ids) with sets that differ: the original's in front, nothing rewritten
+    S.pid = None
+    out = st.vpackets(S, "x", [0, 40, 80])
+    assert [n[0] & 0x1F for n in st.split_nals(out[0][2], 4)] == [7, 8, 7, 8, 5]
+    S.keep_ps = b""  # identical sets: only ours
+    out = st.vpackets(S, "x", [0, 40, 80])
+    assert [n[0] & 0x1F for n in st.split_nals(out[0][2], 4)] == [7, 8, 5]
+
+
+def test_lead_pictures_at_a_cue_name_the_first_rebuilt_keyframe_and_its_time():
+    seg, A = 100, 1000
+    # the rebuilt keyframe sits at the first leading picture's slot (1958), the cue is at the first shown picture
+    c1 = st.pack_interval(1958, [st.block_bytes(2, 0, True, b"aud"), st.block_bytes(1, 0, True, b"key"),
+                                 st.block_bytes(1, 42, False, b"p")], 100)
+    B = A + len(c1)
+    idx = st.block_index(c1, A)
+    assert [(tr, t) for *_, tr, t in idx] == [(2, 1958), (1, 1958), (1, 2000)]
+    cues = _cue(2000, 1, A - seg, rel=0)
+    base = B + 10
+    data = bytearray(base) + bytearray(cues)
+    patches, rep = st.cue_patches(st.cue_refs(bytes(data[base:]), base), seg, A, B, idx, video=1)
+    for at, b in patches:
+        data[at] = b
+    r = st.cue_refs(bytes(data[base:]), base)[0]
+    key = idx[1]
+    assert (r["t"], r["pos"] + seg, r["rel"]) == (1958, key[0], key[2] - key[1])
+    assert rep["to_lead_key"] == 1
+    # without lead pictures the cue keeps its time
+    c2 = st.pack_interval(2000, [st.block_bytes(1, 0, True, b"key")], 60)
+    idx = st.block_index(c2, A)
+    b2 = A + len(c2) + 10
+    d2 = bytearray(b2) + bytearray(_cue(2000, 1, A - seg, rel=0))
+    patches, rep = st.cue_patches(st.cue_refs(bytes(d2[b2:]), b2), seg, A, A + len(c2), idx, video=1)
+    for at, b in patches:
+        d2[at] = b
+    assert rep["to_lead_key"] == 0 and st.cue_refs(bytes(d2[b2:]), b2)[0]["t"] == 2000

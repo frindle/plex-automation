@@ -226,18 +226,23 @@ def _fixed(at, ln, old, new):
     return [(at + i, b) for i, b in enumerate(new.to_bytes(ln, "big"))]
 
 
-def cue_patches(refs, seg, A, B, index):
+def cue_patches(refs, seg, A, B, index, video=None):
     """(byte patches, report) that point every cue whose cluster lies in [A, B) at the rebuilt block of its
     track and time. A cue whose block is not in the rebuilt range (a subtitle the replacement lacks) points at
-    the first block of the last rebuilt cluster that starts at or before its time."""
-    by, firsts, first_of = {}, [], {}
+    the first block of the last rebuilt cluster that starts at or before its time. A cue of the video track
+    whose cluster opens with a picture earlier than the cue (the rebuilt keyframe sits at the first leading
+    picture's slot) names that keyframe, with its time: a seek lands on the cue, and the demuxer drops every
+    block before the cue's time, the keyframe among them."""
+    by, firsts, first_of, first_v = {}, [], {}, {}
     for cp, dp, ep, tr, t in index:
         by.setdefault((tr, t), (cp, dp, ep))
+        if tr == video:
+            first_v.setdefault(cp, (cp, dp, ep, t))
         if not firsts or firsts[-1][0] != cp:
             firsts.append((cp, dp, ep, t))
             first_of[cp] = (cp, dp, ep)
     patches, rep = [], {"in_gap": 0, "moved": 0, "unmatched": 0, "with_rel": 0, "block_number": 0,
-                        "rel_to_first": 0}
+                        "rel_to_first": 0, "to_lead_key": 0}
     for r in refs:
         if not A <= seg + r["pos"] < B:
             continue
@@ -249,13 +254,19 @@ def cue_patches(refs, seg, A, B, index):
             rep["unmatched"] += 1
             hit = next((f[:3] for f in reversed(firsts) if f[3] <= r["t"]), firsts[0][:3])
         cp, dp, ep = hit
-        if r["rel_at"] is not None and ep - dp >= 1 << (8 * r["rel_len"]):
+        one = []
+        fv = first_v.get(cp) if r["track"] == video else None
+        if fv and fv[3] < r["t"] and r.get("t_at") is not None:
+            cp, dp, ep = fv[:3]
+            one += _fixed(r["t_at"], r["t_len"], r["t"], fv[3])
+            rep["to_lead_key"] += 1
+        elif r["rel_at"] is not None and ep - dp >= 1 << (8 * r["rel_len"]):
             # The block sits too deep in its cluster for this cue's offset field (a copied
             # cluster can be bigger than the one it replaced): point at the cluster's first
             # block instead, as for a cue whose block is gone. A player seeks by the cluster.
             cp, dp, ep = first_of[cp]
             rep["rel_to_first"] += 1
-        one = _fixed(r["pos_at"], r["pos_len"], r["pos"], cp - seg)
+        one += _fixed(r["pos_at"], r["pos_len"], r["pos"], cp - seg)
         if r["rel_at"] is not None:
             one += _fixed(r["rel_at"], r["rel_len"], r["rel"], ep - dp)
         rep["moved"] += bool(one)
@@ -357,10 +368,10 @@ def cue_refs(buf, base=0) -> list:
     for eid, ps, pe in children(buf):
         if eid != CUEPOINT:
             continue
-        t, tps = 0, []
+        t, t_at, t_len, tps = 0, None, 0, []
         for e, a, b in children(buf, ps, pe):
             if e == CUETIME:
-                t = _u(buf[a:b])
+                t, t_at, t_len = _u(buf[a:b]), base + a, b - a
             elif e == CUETRACKPOS:
                 r = dict(track=0, pos=None, pos_at=None, pos_len=0, rel=None, rel_at=None, rel_len=0, block_num=False)
                 for e2, a2, b2 in children(buf, a, b):
@@ -375,7 +386,7 @@ def cue_refs(buf, base=0) -> list:
                 if r["pos"] is not None:
                     tps.append(r)
         for r in tps:
-            r["t"] = t
+            r.update(t=t, t_at=t_at, t_len=t_len)
         out += tps
     return out
 
@@ -899,6 +910,162 @@ def h264_pps_info(pps: bytes) -> dict:
     except (IndexError, ValueError):
         pass
     return info
+
+
+# ---------------------------------------------------------------- parameter-set ids
+# The rebuilt stretch must never redefine a parameter set the original uses: a decoder (or the H.264
+# parser) that keeps its sets across a seek, or reads only up to the first slice, would decode the
+# original's pictures after B with ours. So our sets get ids the original does not use. libx264 takes
+# one (sps-id sets its SPS and PPS id); for the other encoders the ids are rewritten here, in our sets and
+# in every slice header. A PPS id of 15..30 is 9 bits as ue(v), the 0 the encoders write is 1 bit: the
+# slice data behind it moves by exactly one byte, so CABAC and entry-point alignment stay valid.
+
+PPS_REWRITE_IDS = range(15, 31)
+
+
+def _unesc(b: bytes) -> bytes:
+    return b.replace(b"\x00\x00\x03", b"\x00\x00")
+
+
+def _esc(b: bytes) -> bytes:
+    out = re.sub(rb"\x00\x00(?=[\x00-\x03])", b"\x00\x00\x03", b)
+    return out + b"\x03" if b.endswith(b"\x00\x00") else out  # cabac_zero_words at the end
+
+
+def _ue(k: int):
+    v = k + 1
+    return v, 2 * v.bit_length() - 1
+
+
+def _splice_bits(rbsp: bytes, lo: int, hi: int, new) -> bytes:
+    """rbsp with the bits [lo, hi) of its payload (before the trailing bits) replaced by new [(value, nbits)]"""
+    total, n = len(rbsp) * 8, int.from_bytes(rbsp, "big")
+    if not n:
+        raise ValueError("no trailing bits")
+    tz = (n & -n).bit_length() - 1
+    n >>= tz + 1
+    tail = total - tz - 1 - hi
+    out, outn = n >> (tail + hi - lo), lo
+    for v, k in new:
+        out, outn = out << k | v, outn + k
+    out, outn = out << tail | n & ((1 << tail) - 1), outn + tail
+    out, outn = out << 1 | 1, outn + 1
+    pad = -outn % 8
+    return (out << pad).to_bytes((outn + pad) // 8, "big")
+
+
+def _hevc_sps_id_pos(rbsp: bytes) -> int:
+    r = Bits(rbsp)
+    r.u(4)
+    m = r.u(3)
+    r.u(1)
+    r.u(96)
+    if m:
+        fl = [(r.u(1), r.u(1)) for _ in range(m)]
+        for _ in range(m, 8):
+            r.u(2)
+        for pp, lp in fl:
+            r.u(88 if pp else 0)
+            r.u(8 if lp else 0)
+    return r.i
+
+
+def ps_ids(codec: str, nals) -> tuple:
+    """(vps ids, sps ids, pps ids) of the parameter sets in nals"""
+    vps, sps, pps = set(), set(), set()
+    try:
+        for x in nals:
+            if codec == "V_MPEG4/ISO/AVC":
+                t, r = x[0] & 0x1F, Bits(_unesc(x[1:]))
+                if t == 7:
+                    r.u(24)
+                    sps.add(r.ue())
+                elif t == 8:
+                    pps.add(r.ue())
+            else:
+                t, rb = (x[0] >> 1) & 0x3F, _unesc(x[2:])
+                if t == 32:
+                    vps.add(rb[0] >> 4)
+                elif t == 33:
+                    r = Bits(rb)
+                    r.i = _hevc_sps_id_pos(rb)
+                    sps.add(r.ue())
+                elif t == 34:
+                    r = Bits(rb)
+                    pps.add(r.ue())
+    except (IndexError, ValueError):
+        raise Refuse("the original's parameter sets cannot be read") from None
+    return vps, sps, pps
+
+
+def free_id(used, ids) -> int:
+    i = next((i for i in ids if i not in used), None)
+    if i is None:
+        raise Refuse("the original uses every parameter set id the rebuilt stretch could take")
+    return i
+
+
+def pick_ps_ids(codec: str, nals) -> dict:
+    """ids for our sets that no set of the original has: {"sps", "pps"} (HEVC also "vps")"""
+    vps, sps, pps = ps_ids(codec, nals)
+    ids = {"sps": free_id(sps, range(32 if codec == "V_MPEG4/ISO/AVC" else 16)), "pps": free_id(pps, PPS_REWRITE_IDS)}
+    if codec != "V_MPEG4/ISO/AVC":
+        ids["vps"] = free_id(vps, range(16))
+    return ids
+
+
+def _zero(*ids):
+    if any(ids):
+        raise ToolError("the encoder wrote a parameter set id other than 0")
+
+
+def set_nal_ids(codec: str, nal: bytes, ids: dict) -> bytes:
+    """nal with the ids of the original's sets avoided: our sets (ids all 0) get ids, our slices the PPS id"""
+    avc = codec == "V_MPEG4/ISO/AVC"
+    hdr = 1 if avc else 2
+    t = nal[0] & 0x1F if avc else (nal[0] >> 1) & 0x3F
+    rb = _unesc(nal[hdr:])
+    if avc and t == 7:
+        r = Bits(rb)
+        r.u(24)
+        lo = r.i
+        _zero(r.ue())
+        return nal[:hdr] + _esc(_splice_bits(rb, lo, r.i, [_ue(ids["sps"])]))
+    if (avc and t == 8) or (not avc and t == 34):
+        r = Bits(rb)
+        _zero(r.ue(), r.ue())
+        return nal[:hdr] + _esc(_splice_bits(rb, 0, r.i, [_ue(ids["pps"]), _ue(ids["sps"])]))
+    if not avc and t == 32:
+        _zero(rb[0] >> 4)
+        return nal[:hdr] + _esc(_splice_bits(rb, 0, 4, [(ids["vps"], 4)]))
+    if not avc and t == 33:
+        lo = _hevc_sps_id_pos(rb)
+        r = Bits(rb)
+        r.i = lo
+        _zero(r.ue(), rb[0] >> 4)
+        rb = _splice_bits(rb, lo, r.i, [_ue(ids["sps"])])
+        return nal[:hdr] + _esc(_splice_bits(rb, 0, 4, [(ids["vps"], 4)]))
+    if not (t in (1, 5) if avc else t <= 9 or 16 <= t <= 21):
+        return nal
+    r = Bits(rb[:32])
+    if avc:
+        r.ue()
+        r.ue()
+    else:
+        r.u(2 if 16 <= t <= 23 else 1)
+    p = r.i
+    _zero(r.ue())
+    q, k = divmod(p, 8)
+    v = (rb[q] >> (8 - k)) << 9 | (ids["pps"] + 1)
+    v = v << (7 - k) | rb[q] & ((1 << (7 - k)) - 1)
+    return nal[:hdr] + _esc(rb[:q] + v.to_bytes(2, "big") + rb[q + 1:])
+
+
+def set_ids(codec: str, data: bytes, n: int, ids) -> bytes:
+    """length-prefixed NAL units with set_nal_ids applied to each"""
+    if not ids:
+        return data
+    return length_prefixed([set_nal_ids(codec, x, ids) for x in split_nals(data, n)], n)
 
 
 # ---------------------------------------------------------------- ffmpeg helpers
@@ -1796,7 +1963,7 @@ def plan(a, rep, work):
         aux_by[i] += x
 
     # ---- video: copy or encode
-    end_extra = b""
+    keep_ps, pid = b"", None
     vpk = None
     rate_info = {}
     chunks = []
@@ -1811,10 +1978,11 @@ def plan(a, rep, work):
     else:
         strat[vt["number"]]["strategy"] = "encode"
         strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, hdr)
+        # our parameter sets never take an id the original's sets use; the original's go in front of ours at
+        # every rebuilt keyframe (a consumer that rebuilds its sets from the last in-band ones keeps both)
+        keep_ps = length_prefixed(pv["nals"], nal_len)
         if enc != "libx264":
-            # our parameter sets reuse the original's ids (only x264 can take others), so the original's go
-            # back in band at the end of the gap or the pictures after B decode with ours
-            end_extra = length_prefixed(pv["nals"], nal_len)
+            pid = pick_ps_ids(vt["codec"], pv["nals"])
         tight, base = [], []
         ps_est = 250
         if enc == "libx264":
@@ -1823,16 +1991,20 @@ def plan(a, rep, work):
             ours = parse_cp(vt["codec"], next(iter(MkvLayout(probe_out).tracks.values()))["private"])
             ps_identical = ours["nals"] == pv["nals"]
             if not ps_identical:
-                sps0 = h264_sps_info(next(n for n in pv["nals"] if n[0] & 0x1F == 7)).get("sps_id", 0)
-                sps_id = (sps0 + 1) % 32
+                # x264's sps-id is its SPS id and its PPS id: one that no SPS and no PPS of the original uses
+                sps, pps = ps_ids(vt["codec"], pv["nals"])[1:]
+                sps_id = free_id(sps | pps, range(32))
                 v["x264"], _ = x264_params(pv, sps_id)
+            else:
+                keep_ps = b""
             ps_est = sum(len(x) + nal_len for x in ours["nals"])
+        ps_est += len(keep_ps)
         for i, iv in enumerate(ivs):
             dur_i = secs(iv["end_t"] - iv["t"])
             nfr = (kidx[i + 1] if i + 1 < len(kidx) else N) - kidx[i]
             base.append(len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], True, d, du)
                                                     for n_, x, d, du in sorted(aux_by[i], key=lambda z: z[1])])))
-            vb = iv["end_pos"] - iv["pos"] - base[i] - ps_est - nfr * 8 - 16 - (len(end_extra) if i == len(ivs) - 1 else 0)
+            vb = iv["end_pos"] - iv["pos"] - base[i] - ps_est - nfr * (12 if pid else 8) - 16
             if vb < 2000 or dur_i <= 0:
                 raise Refuse("interval %d has no room for video (%d bytes)" % (i, vb))
             tight.append(vb * 8 / dur_i)
@@ -1857,22 +2029,22 @@ def plan(a, rep, work):
     return SimpleNamespace(
         a=a, rep=rep, work=work, orig=orig, src=src, truth=truth, sc=sc, tk=tk, secs=secs, otr=otr, vt=vt, vtn=vtn,
         nal_len=nal_len, ivs=ivs, ivt=ivt, end_t=end_t, A=A, B=B, ca=ca, cb=cb, cA=cA, cB=cB, gap_s=gap_s, lost=lost,
-        nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, end_extra=end_extra,
+        nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
         copy_video=strat[vtn]["strategy"] == "copy")
 
 
 def vpackets(S, path, slots):
-    """our packets in decode order, each moved to the original's time slot of the same display rank"""
+    """our packets in decode order, each moved to the original's time slot of the same display rank. Every
+    keyframe starts with the original's parameter sets and then ours (other ids, see pick_ps_ids)"""
     m2, pk = read_stream(path)
     ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
-    inb = length_prefixed(ours["nals"], S.nal_len)
-    vs = [(ts_, key, convert_nal_length(data, ours["nal_len"], S.nal_len)) for tr, ts_, key, data, _d in pk
-          if tr == m2.vtrack]
+    pre = S.keep_ps + set_ids(S.vt["codec"], length_prefixed(ours["nals"], S.nal_len), S.nal_len, S.pid)
+    vs = [(ts_, key, set_ids(S.vt["codec"], convert_nal_length(data, ours["nal_len"], S.nal_len), S.nal_len, S.pid))
+          for tr, ts_, key, data, _d in pk if tr == m2.vtrack]
     new_t = retime([round(x[0] * 1e6) for x in vs], slots)
-    return [(nt, key, inb + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
-
+    return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
 
 
 def build_chunk(S, c):
@@ -1894,22 +2066,18 @@ def build_chunk(S, c):
         if [allv[j][0] for j in starts] != want:
             raise ToolError("encoder keyframes at %s, cues at %s" % ([allv[j][0] for j in starts][:5], want[:5]))
         vpk = {i0 + j: allv[starts[j]:starts[j + 1] if j + 1 < len(starts) else None] for j in range(i1 - i0)}
-        if i1 == len(ivs) and S.end_extra:
-            t_, k_, d_ = vpk[i1 - 1][-1]
-            vpk[i1 - 1][-1] = (t_, k_, d_ + S.end_extra)
     parts, per = [], []
     for i in range(i0, i1):
         iv = ivs[i]
         avail = iv["end_pos"] - iv["pos"]
         tries, br = 0, (0 if S.copy_video else ch["bps"])
-        extra = len(S.end_extra) if i == len(ivs) - 1 else 0  # the original's parameter sets: not shrinkable
         while True:
             blob, blocks = interval_blob(iv["t"], vtn, vpk[i], S.aux_by[i], avail)
             if blob:
                 break
             tries += 1
             used = len(cluster_bytes(iv["t"], blocks))
-            vbytes = sum(len(d_) for _t, _k, d_ in vpk[i]) - extra
+            vbytes = sum(len(d_) for _t, _k, d_ in vpk[i])
             if S.copy_video or tries > MAX_RETRY:
                 raise Refuse("interval %d needs %d bytes, has %d (picture %d, other tracks %d; copy or %d retries)" % (
                     i, used, avail, vbytes, sum(len(x[2]) for x in S.aux_by[i]), MAX_RETRY))
@@ -1927,9 +2095,6 @@ def build_chunk(S, c):
                               one, frames=k1 - k0))
             vpk[i] = vpackets(S, one, S.target[k0:k1])
             _rm_quiet(one)
-            if i == len(ivs) - 1 and S.end_extra:
-                t_, k_, d_ = vpk[i][-1]
-                vpk[i][-1] = (t_, k_, d_ + S.end_extra)
         parts.append(blob)
         used_b = len(cluster_bytes(iv["t"], blocks))
         used_b += 1 if avail - used_b == 1 else 0
@@ -1963,7 +2128,7 @@ def end_patches(S, index):
         if k < 0:
             raise ToolError("the picture at B was not found in its cluster")
         patches = [(S.nxt[0] + k + o_, nb) for o_, nb in S.bpatch]
-    cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index)
+    cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index, S.vtn)
     return patches, cpatch, cue_rep
 
 
@@ -2044,7 +2209,7 @@ def prove(a, rep):
         "encode_phase_s": round(enc_total, 1), "orig_nal_type_at_B": t_b, "orig_nal_class_at_B": nal_class(vt["codec"], t_b),
         "bla_patched_bytes": len(S.bpatch) if strat[vtn]["strategy"] == "encode" else 0, "copy_exact": exact,
         "cues": dict(cue_rep, patched_bytes=len(cpatch)),
-        "params": {"sps_pps_identical": S.ps_identical, "sps_id": S.sps_id, "end_extra_bytes": len(S.end_extra)},
+        "params": {"sps_pps_identical": S.ps_identical, "sps_id": S.sps_id, "keyframe_orig_sets_bytes": len(S.keep_ps), "ps_ids": S.pid},
         "gap_stats": {str(k): {"bytes": s[0], "packets": s[1]} for k, s in S.stats.items()},
         "sub_events_in_gap": {str(t["number"]): len(S.ogap.get(t["number"], [])) for t in otr if t["type"] == 17}
         if truth else None,
