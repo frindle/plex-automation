@@ -118,6 +118,93 @@ class Download(unittest.TestCase):
         self.assertEqual(self.fetch(), (len(BLOB), True, 1))
 
 
+DQ = {"polls": 0, "status": ["deciding", "processing", "available"], "seen": [], "deleted": []}
+
+
+class Q(http.server.BaseHTTPRequestHandler):
+    """A server download queue: queue 7, item 3 converts in a few polls, then its media is BLOB."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, code, doc):
+        b = json.dumps({"MediaContainer": doc}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_POST(self):
+        DQ["seen"].append(("POST", self.path, self.headers.get("X-Plex-Client-Identifier"), self.headers.get("X-Plex-Token")))
+        if self.path == "/downloadQueue":
+            return self._json(200, {"DownloadQueue": [{"id": 7, "status": "deciding"}]})
+        if self.path.startswith("/downloadQueue/7/add?"):
+            return self._json(200, {"AddedQueueItems": [{"key": "/library/metadata/42", "id": 3}]})
+        self._json(404, {})
+
+    def do_GET(self):
+        DQ["seen"].append(("GET", self.path, self.headers.get("X-Plex-Client-Identifier"), self.headers.get("X-Plex-Token")))
+        if self.path == "/downloadQueue/7/items/3":
+            st = DQ["status"][min(DQ["polls"], len(DQ["status"]) - 1)]
+            DQ["polls"] += 1
+            return self._json(200, {"DownloadQueueItem": [{"id": 3, "status": st, "error": "boom" if st == "error" else None,
+                                                           "DecisionResult": {"directPlayDecisionCode": 3000},
+                                                           "TranscodeSession": {"progress": 50.0, "speed": 4.1}}]})
+        if self.path == "/downloadQueue/7/item/3/media":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(BLOB)))
+            self.end_headers()
+            self.wfile.write(BLOB)
+            return
+        self._json(404, {})
+
+    def do_DELETE(self):
+        DQ["deleted"].append(self.path)
+        self._json(200, {})
+
+
+class Convert(unittest.TestCase):
+    def setUp(self):
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Q)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        DQ.update(polls=0, status=["deciding", "processing", "available"], seen=[], deleted=[])
+        os.environ["PLEX_URL"] = f"http://127.0.0.1:{self.srv.server_port}"
+        os.environ["PLEX_TOKEN"] = "tok"
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def run_it(self):
+        import io
+        import plex_e2e as e
+        sink = io.BytesIO()
+        return e.convert_download(e.Plex(), "42", sink, 60, {"videoQuality": "60"}, poll_s=0.01, read_timeout_s=10), sink
+
+    def test_the_converted_file_is_fetched_once_available_and_the_item_removed(self):
+        import hashlib
+        import urllib.parse
+        out, sink = self.run_it()
+        self.assertEqual((out["status"], out["n"], out["fetch_err"]), ("available", len(BLOB), ""))
+        self.assertEqual(out["sha"], hashlib.sha256(BLOB).hexdigest())
+        self.assertEqual(sink.getvalue(), BLOB)
+        self.assertEqual(out["decision"]["directPlayDecisionCode"], 3000)
+        self.assertEqual(DQ["deleted"], ["/downloadQueue/7/items/3"])
+        add = next(p for m, p, _, _ in DQ["seen"] if "/add?" in p)
+        q = dict(urllib.parse.parse_qsl(add.split("?", 1)[1]))
+        self.assertEqual((q["keys"], q["path"], q["videoQuality"], q["context"]), ("/library/metadata/42", "/library/metadata/42", "60", "static"))
+        self.assertTrue(all(c == "e2e-harness-convert" and t == "tok" and "tok" not in p for _, p, c, t in DQ["seen"]))
+
+    def test_a_failed_conversion_is_not_fetched_but_still_removed(self):
+        DQ["status"] = ["processing", "error"]
+        out, sink = self.run_it()
+        self.assertEqual((out["status"], out["error"], out["n"]), ("error", "boom", 0))
+        self.assertFalse(any("/media" in p for _, p, _, _ in DQ["seen"]))
+        self.assertEqual(DQ["deleted"], ["/downloadQueue/7/items/3"])
+
+
 class Pure(unittest.TestCase):
     def test_first_segment_of_a_whole_file_playlist(self):
         import plex_e2e as e

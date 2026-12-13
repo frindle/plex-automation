@@ -1734,17 +1734,18 @@ def sc_l():
     _end(scn, id, t0, ev0)
 
 
-def fetch_resuming(base, token, key, size, budget_s, read_timeout_s=120, client="e2e-harness-download"):
-    """Download a part the way the Plex app's download queue does: one GET, and when the server goes quiet
-    for `read_timeout_s` or drops the connection, the same GET again from the byte reached (Range), until
-    all `size` bytes came or `budget_s` ran out. A server that answers a resume with the whole file (200)
-    is read again from the start. Returns (bytes, sha256 hex, longest wait for data in seconds, resumes,
-    last error or "")."""
+def fetch_resuming(base, token, path, size, budget_s, read_timeout_s=120, client="e2e-harness-download", sink=None):
+    """Download `path` (query included) the way the Plex app's download queue does: one GET, and when the
+    server goes quiet for `read_timeout_s` or drops the connection, the same GET again from the byte reached
+    (Range), until all `size` bytes came (0: the length the first reply gives) or `budget_s` ran out. A
+    server that answers a resume with the whole file (200) is read again from the start. `sink`, a binary
+    file, gets the bytes. Returns (bytes, sha256 hex, longest wait for data in seconds, resumes, last error;
+    "" once every byte came)."""
     u = urllib.parse.urlparse(base)
     h, n, longest, resumes, err = hashlib.sha256(), 0, 0.0, -1, ""
     end = last = time.time()
     end += budget_s
-    while n < size and time.time() < end:
+    while (not size or n < size) and time.time() < end:
         resumes += 1
         if resumes:
             time.sleep(2)
@@ -1753,31 +1754,42 @@ def fetch_resuming(base, token, key, size, budget_s, read_timeout_s=120, client=
             hdr["Range"] = f"bytes={n}-"
         conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=read_timeout_s)
         try:
-            conn.request("GET", key + "?download=1", headers=hdr)
+            conn.request("GET", path, headers=hdr)
             r = conn.getresponse()
-            if r.status == 200 and n:
-                h, n = hashlib.sha256(), 0
-            elif r.status != (206 if n else 200):
+            if r.status == 200:
+                size = size or _int(r.getheader("Content-Length"))
+                if n:
+                    h, n = hashlib.sha256(), 0
+                    if sink:
+                        sink.seek(0)
+                        sink.truncate()
+            elif r.status != 206 or not n:
                 err = f"HTTP {r.status}"
                 if r.status < 500:
                     break  # a refusal, not a server that is busy: asking again changes nothing
                 continue
-            while n < size:
-                b = r.read(min(MIB, size - n))
+            while not size or n < size:
+                b = r.read(min(MIB, size - n) if size else MIB)
                 if not b:
-                    err = "the server ended the reply early"
+                    if size:
+                        err = "the server ended the reply early"
+                    else:
+                        size = n  # a reply with no length ends where the file does
                     break
                 now = time.time()
                 longest, last = max(longest, now - last), now
                 h.update(b)
+                if sink:
+                    sink.write(b)
                 n += len(b)
         except (OSError, http.client.HTTPException) as e:  # a quiet server raises TimeoutError (an OSError)
             err = type(e).__name__
         finally:
             conn.close()
-    if n < size:
+    done = bool(size) and n >= size
+    if not done:
         longest = max(longest, time.time() - last)
-    return n, h.hexdigest(), longest, max(resumes, 0), err
+    return n, h.hexdigest(), longest, max(resumes, 0), "" if done else err
 
 
 def sc_ld():
@@ -1808,7 +1820,7 @@ def sc_ld():
     say("INFO", scn, f"download {size >> 20} MiB through the lost stretch {from_s:.0f}s to {to_s:.0f}s "
         f"({(hi - lo) >> 20} MiB); budget {budget}s")
     t0, ev0 = time.time(), events_size()
-    n, sha, gap, resumes, err = fetch_resuming(plex.base, plex.token, part["key"], size, budget,
+    n, sha, gap, resumes, err = fetch_resuming(plex.base, plex.token, part["key"] + "?download=1", size, budget,
                                                _int(os.environ.get("E2E_LD_READ_TIMEOUT_S"), 120))
     check(scn, n == size, f"received {n} of {size} bytes in {time.time() - t0:.0f}s ({resumes} resume(s)"
           f"{'; last error ' + err if err else ''})")
@@ -1833,6 +1845,186 @@ def sc_ld():
     nerr, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40)
     check(scn, nerr == 0, f"a full decode of the stretch ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is clean "
           f"({'not run: ' + first if nerr is None else str(nerr) + ' error line(s)'}{': ' + first if nerr else ''})")
+    _end(scn, id, t0, ev0)
+
+
+# ---- LT: a converted download through a lost stretch ---------------------------------------------
+
+DQ_CLIENT = "e2e-harness-convert"
+# What the iOS app asks for when it converts a download (a 720p 4 Mbps download); E2E_LT_PARAMS (JSON) adds to or
+# replaces these, so a job can copy a real device's request without a change here.
+DQ_PARAMS = {"directPlay": "0", "directStream": "1", "directStreamAudio": "1", "protocol": "http", "context": "static",
+             "location": "lan", "fastSeek": "1", "mediaIndex": "0", "partIndex": "0", "videoResolution": "1280x720",
+             "maxVideoBitrate": "4000", "videoBitrate": "4000", "videoQuality": "74", "subtitles": "auto",
+             "subtitleSize": "100", "audioBoost": "100", "transcodeType": "video",
+             "X-Plex-Client-Profile-Extra": "add-transcode-target(type=videoProfile&context=static&protocol=http"
+                                            "&container=mp4&videoCodec=h264&audioCodec=aac,ac3,eac3&subtitleCodec=mov_text)"}
+
+
+def _dq(plex, method, path, params=None, timeout=30):
+    """(status, MediaContainer dict) of a download queue call, made as the iOS app makes it. Never raises."""
+    url = plex.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    h = {"Accept": "application/json", "X-Plex-Token": plex.token, "X-Plex-Client-Identifier": DQ_CLIENT,
+         "X-Plex-Product": "Plex for iOS", "X-Plex-Platform": "iOS", "X-Plex-Device": "iPad"}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method=method, headers=h), timeout=timeout) as r:
+            st, body = r.status, r.read(8 << 20)
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+    except (urllib.error.URLError, OSError, http.client.HTTPException):
+        return 0, {}
+    try:
+        return st, (json.loads(body).get("MediaContainer") or {}) if body else {}
+    except (ValueError, AttributeError):
+        return st, {}
+
+
+def _first(v):
+    """Plex's JSON gives a child element as a list or as one object."""
+    return (v[0] if v else {}) if isinstance(v, list) else (v or {})
+
+
+def convert_download(plex, rk, sink, budget_s, params=None, poll_s=10, read_timeout_s=120, log=None):
+    """The app's converted download of item `rk` through the server's download queue: get the queue, add the
+    item with the conversion settings, wait while the server converts it, fetch the result into `sink` (a
+    binary file; resuming like the app), then take the item off the queue. Returns a dict: status (the item's
+    last status), error, decision and transcode (the item's DecisionResult and TranscodeSession), n, sha, gap
+    (longest wait for data while fetching), resumes, fetch_err, secs."""
+    out = {"status": "", "error": "", "decision": {}, "transcode": {}, "n": 0, "sha": "", "gap": 0.0, "resumes": 0,
+           "fetch_err": "", "secs": 0}
+    t0 = time.time()
+    end = t0 + budget_s
+    st, mc = _dq(plex, "POST", "/downloadQueue")
+    q = _first(mc.get("DownloadQueue")).get("id")
+    if st != 200 or q is None:
+        out["error"] = f"no download queue (HTTP {st})"
+        return out
+    key, sid = f"/library/metadata/{rk}", uuid.uuid4().hex
+    p = dict(DQ_PARAMS, **(params or {}))
+    p.update(keys=key, path=key, session=sid, transcodeSessionId=sid)
+    st, mc = _dq(plex, "POST", f"/downloadQueue/{q}/add", p)
+    added = mc.get("AddedQueueItems") or []
+    item = next((a.get("id") for a in added if a.get("key") == key), _first(added).get("id"))
+    if st != 200 or item is None:
+        out["error"] = f"the item was not added (HTTP {st})"
+        return out
+    try:
+        said, said_at = "", 0.0
+        while time.time() < end:
+            st, mc = _dq(plex, "GET", f"/downloadQueue/{q}/items/{item}")
+            it = _first(mc.get("DownloadQueueItem"))
+            out.update(status=it.get("status") or "", error=it.get("error") or "",
+                       decision=_first(it.get("DecisionResult")) or out["decision"],
+                       transcode=_first(it.get("TranscodeSession")) or out["transcode"])
+            if log and (out["status"] != said or time.time() - said_at >= 60):
+                tc = out["transcode"]
+                log(f"queue item {out['status'] or 'HTTP ' + str(st)} after {time.time() - t0:.0f}s"
+                    + (f", converted {float(tc.get('progress') or 0):.0f}% at {tc.get('speed', '?')}x" if tc else ""))
+                said, said_at = out["status"], time.time()
+            if out["status"] in ("available", "error", "expired"):
+                break
+            time.sleep(poll_s)
+        if out["status"] == "available":
+            n, sha, gap, resumes, err = fetch_resuming(plex.base, plex.token, f"/downloadQueue/{q}/item/{item}/media", 0,
+                                                       max(60.0, end - time.time()), read_timeout_s, DQ_CLIENT, sink)
+            out.update(n=n, sha=sha, gap=gap, resumes=resumes, fetch_err=err)
+    finally:
+        _dq(plex, "DELETE", f"/downloadQueue/{q}/items/{item}")
+        out["secs"] = int(time.time() - t0)
+    return out
+
+
+def _duration_s(path):
+    """Length of a media file in seconds by ffprobe; 0 when it cannot tell."""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                           capture_output=True, text=True, timeout=300)
+        return float(r.stdout.strip() or 0)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0.0
+
+
+def sc_lt():
+    """LT: the app's converted download (Plex converts it to a smaller file first, then the app fetches that)
+    of a row with a lost stretch (the test-dead file lists it, as for L), with no player. The transcoder reads
+    the file through tierfs at full speed, the promote meets the stretch, and the live stitch must rebuild it
+    while the conversion waits. Pass: the server converts it (not the original) within E2E_LT_BUDGET_S
+    (default 3000), the whole result comes, its length matches the movie's, a full decode of the stretch in
+    it is clean, live_rebuild_started was raised and live_rebuild_failed was not, and the row is whole after.
+    Env: E2E_LT_ID (default E2E_L_ID, then the try row), E2E_LT_PARAMS (JSON; conversion settings over
+    DQ_PARAMS), E2E_LT_DIR (where the result is put; default /state/sync-test; removed after unless
+    E2E_LT_KEEP=1), E2E_LT_READ_TIMEOUT_S (default 120), E2E_L_WHOLE_S (default 2400)."""
+    scn = "LT"
+    plex = Plex()
+    id = os.environ.get("E2E_LT_ID") or os.environ.get("E2E_L_ID") or try_id()
+    row = row_of(id) if id else None
+    if not check(scn, bool(row) and row["state"] == "offloaded",
+                 f"the row is offloaded (state {row['state'] if row else 'not found'})"):
+        return
+    lo, hi = _dead_span(id)
+    if not check(scn, hi > lo, "the test-dead file lists a lost stretch for the row"):
+        return
+    md, size = _meta(plex, row.get("rating_key")), _int(row["size"])
+    dur_s = _int(md.get("duration")) / 1000
+    if not check(scn, _part(md, size) is not None and dur_s > 0, "Plex has a part of the row's size and a duration"):
+        return
+    try:
+        params = json.loads(os.environ.get("E2E_LT_PARAMS") or "{}")
+    except ValueError:
+        params = None
+    if not check(scn, isinstance(params, dict), "E2E_LT_PARAMS is a JSON object (or unset)"):
+        return
+    d = os.environ.get("E2E_LT_DIR") or "/state/sync-test"
+    os.makedirs(d, exist_ok=True)
+    kbps = _int(params.get("maxVideoBitrate") or DQ_PARAMS["maxVideoBitrate"]) + 640
+    need = int(dur_s * kbps * 1000 / 8 * 1.5)
+    free = os.statvfs(d).f_bavail * os.statvfs(d).f_frsize
+    if not check(scn, free > need, f"room for the result ({free >> 30} GiB free, about {need >> 30} GiB needed)"):
+        return
+    from_s, to_s = _ms_at(md, row, lo) / 1000, _ms_at(md, row, hi) / 1000
+    budget = _int(os.environ.get("E2E_LT_BUDGET_S"), 3000)
+    say("INFO", scn, f"converted download of a {dur_s / 60:.0f} min movie through the lost stretch {from_s:.0f}s to "
+        f"{to_s:.0f}s ({(hi - lo) >> 20} MiB); budget {budget}s")
+    out_path = os.path.join(d, f"e2e-lt-{id[:8]}.part")
+    t0, ev0 = time.time(), events_size()
+    try:
+        with open(out_path, "wb") as f:
+            res = convert_download(plex, row.get("rating_key"), f, budget, params,
+                                   read_timeout_s=_int(os.environ.get("E2E_LT_READ_TIMEOUT_S"), 120),
+                                   log=lambda t: say("INFO", scn, t))
+        dr, tc = res["decision"], res["transcode"]
+        say("INFO", scn, f"decision: direct play {dr.get('directPlayDecisionCode', '?')} "
+            f"({str(dr.get('directPlayDecisionText', ''))[:80]}), transcode {dr.get('transcodeDecisionCode', '?')}; "
+            f"video {tc.get('videoDecision', '?')}, audio {tc.get('audioDecision', '?')}, container {tc.get('container', '?')}")
+        check(scn, res["status"] == "available", f"the server converted it in {res['secs']}s (last status "
+              f"{res['status'] or '?'}{'; error ' + str(res['error'])[:120] if res['error'] else ''})")
+        check(scn, str(dr.get("directPlayDecisionCode", "")) != "1000",
+              "the server converted the file rather than handing over the original")
+        check(scn, res["n"] > 0 and not res["fetch_err"], f"fetched the result: {res['n'] >> 20} MiB "
+              f"({res['resumes']} resume(s){'; last error ' + res['fetch_err'] if res['fetch_err'] else ''})")
+        al = alert_kinds_since(t0)
+        check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
+        check(scn, not al.get("live_rebuild_failed"), "no live_rebuild_failed alert")
+        if res["n"]:
+            got = _duration_s(out_path)
+            check(scn, abs(got - dur_s) <= max(5.0, dur_s * 0.01),
+                  f"the result is as long as the movie ({got:.0f}s against {dur_s:.0f}s)")
+            nerr, first = _decode_errors(out_path, from_s - 20, (to_s - from_s) + 40)
+            check(scn, nerr == 0, f"a full decode of the stretch in the result ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is "
+                  f"clean ({'not run: ' + first if nerr is None else str(nerr) + ' error line(s)'}{': ' + first if nerr else ''})")
+    finally:
+        if os.environ.get("E2E_LT_KEEP") != "1":
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+    whole_by = time.time() + _int(os.environ.get("E2E_L_WHOLE_S"), 2400)
+    r = row_of(id)
+    while r and r["state"] != "whole" and time.time() < whole_by:
+        time.sleep(15)
+        r = row_of(id)
+    check(scn, bool(r) and r["state"] == "whole", f"the row is whole again (state {r['state'] if r else '?'}, "
+          f"{time.time() - t0:.0f}s after the start)")
     _end(scn, id, t0, ev0)
 
 
@@ -2381,7 +2573,7 @@ def sc_audit():
 
 SCEN = {"diag": sc_diag, "up": sc_up, "state": sc_state, "AB": sc_ab, "I": sc_i, "stop": sc_stop, "C": sc_c,
         "D": sc_d, "E": sc_e, "F": sc_f, "G": sc_g, "H": sc_h, "N": sc_n, "fail": sc_fail, "unfail": sc_unfail,
-        "T": sc_t, "L": sc_l, "LD": sc_ld, "S": sc_s, "Z": sc_z, "M": sc_m, "K": sc_k, "W": sc_w, "P": sc_p, "R": sc_r, "audit": sc_audit}
+        "T": sc_t, "L": sc_l, "LD": sc_ld, "LT": sc_lt, "S": sc_s, "Z": sc_z, "M": sc_m, "K": sc_k, "W": sc_w, "P": sc_p, "R": sc_r, "audit": sc_audit}
 
 
 def _load_extras(quiet=False):
