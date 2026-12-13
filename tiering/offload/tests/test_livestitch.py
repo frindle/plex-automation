@@ -32,6 +32,11 @@ def env(tmp_path, monkeypatch):
     e.db.close()
 
 
+@pytest.fixture(autouse=True)
+def _no_fetch_pauses(monkeypatch):
+    monkeypatch.setattr(ls, "FETCH_PAUSES", ())  # tests that want the re-reads set their own
+
+
 class FakeRescue:
     """Takes the dead chunk, writes 0x5A over it at the next tick and records the stretch as
     applied. `extra`: [(pos, byte)] written outside the stretch too; `keep`: their original
@@ -436,6 +441,26 @@ def _rescue(stub, picks, encoder=("libx264", "veryfast"), build=_build, on_error
                      plan=_plan, build=build, on_error=on_error)
 
 
+def _net(fpath):
+    """(chunk offsets listed, chunk offsets held) the way tierfs reads the fill file"""
+    listed, held = set(), set()
+    for ln in open(fpath).read().split("\n")[:-1]:
+        w = ln.split()
+        if len(w) == 2 and w[0] == "hold":
+            held.add(int(w[1]))
+        elif len(w) == 2 and w[0] == "open":
+            held.discard(int(w[1]))
+        elif len(w) == 1 and w[0].isdigit():
+            listed.add(int(w[0]))
+    return listed, held
+
+
+def _avail(fpath, off):
+    """may a reader take the chunk at off: listed and not held (tierfs's rule)"""
+    listed, held = _net(fpath)
+    return off in listed and off not in held
+
+
 def _wait(r, s=10.0):
     t = time.monotonic() + s
     while r.pending() and time.monotonic() < t:
@@ -458,8 +483,9 @@ def test_rebuild_writes_the_stretch_lists_it_and_keeps_the_patched_byte(stub):
     assert got[A:B] == b"\xaa" * (B - A)
     assert got[:A] == stub.data[:A] and got[B:PATCH_AT] == stub.data[B:PATCH_AT]
     assert got[PATCH_AT] == 0x77 and ls.undo(stub.path, ID) == [(PATCH_AT, stub.data[PATCH_AT])]
-    listed = open(stub.fpath).read().split()
-    assert sorted(int(x) for x in listed) == [KIB + 4 * KIB, KIB + 5 * KIB]  # chunks 4 and 5
+    lines = open(stub.fpath).read().split("\n")[:-1]
+    assert sorted(int(x) for x in lines if x.isdigit()) == [KIB + 4 * KIB, KIB + 5 * KIB]  # chunks 4 and 5
+    assert _net(stub.fpath)[1] == set()  # nothing is held at the end
     assert picks == [None]
 
 
@@ -552,7 +578,7 @@ def test_a_dead_chunk_in_what_a_waiting_stretch_reads_widens_it_and_the_bytes_be
     assert got[A:B] == b"\xaa" * (B - A) and got[:A] == stub.data[:A] and got[B:PATCH_AT] == stub.data[B:PATCH_AT]
     assert ls.edges(stub.path, ID) == {(3 * KIB, A): _b3(stub.data[3 * KIB:A]),
                                        (B, 10 * KIB): _b3(stub.data[B:10 * KIB])}
-    assert sorted(int(x) for x in open(stub.fpath).read().split()) == [KIB + k * KIB for k in range(3, 8)]
+    assert sorted(_net(stub.fpath)[0]) == [KIB + k * KIB for k in range(3, 8)]
 
 
 def test_a_waiting_stretch_that_reads_a_new_dead_chunk_becomes_one_with_it(stub):
@@ -700,8 +726,9 @@ def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
     assert pick() == ("hevc_nvenc", None) and len(calls) == 2
 
 
-@pytest.mark.parametrize("enc,fails,ok", [(("hevc_nvenc", None), 2, True), (("hevc_nvenc", None), 3, False),
-                                          (("libx265", "veryfast"), 1, False)])
+@pytest.mark.parametrize("enc,fails,ok", [(("hevc_nvenc", None), 2, True), (("hevc_nvenc", None), 3, True),
+                                          (("hevc_nvenc", None), 6, False),
+                                          (("libx265", "veryfast"), 1, True), (("libx265", "veryfast"), 3, False)])
 def test_a_failed_gpu_encode_is_tried_again_before_the_stretch_gives_up(stub, monkeypatch, enc, fails, ok):
     monkeypatch.setattr(ls, "GPU_WAIT_S", 0.01)
     n = [0]
@@ -761,3 +788,342 @@ def test_players_are_kept_waiting_while_a_wrong_chunk_is_re_read(env):
     th.join()
     assert seen, "no wait line while the wrong chunk was re-read"
     assert not r.ok  # no rebuild here: the chunk fails as before
+
+
+# ---- readers never see a chunk of a stretch before its rebuilt bytes are final
+
+def _half_chunk_cues(monkeypatch):
+    """cues half a chunk into every second chunk: the stretch [A, B) = [4.5, 6.5) x 4 KiB starts and ends
+    inside chunks 3 and 5, which the fill lists with the original's bytes as ordinary chunks"""
+    cues = [(10 * k, KIB // 2 + 2 * KIB * k) for k in range(8)]
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+
+
+def _off(k):
+    return KIB + k * KIB
+
+
+def test_a_reader_at_a_chunk_of_a_pending_stretch_gets_only_rebuilt_bytes(stub, monkeypatch):
+    _half_chunk_cues(monkeypatch)
+    A, B = KIB // 2 + 4 * KIB, KIB // 2 + 6 * KIB
+    with open(stub.fpath, "w") as f:  # the fill got to the chunks beside the stretch before the dead one
+        f.write(f"{_off(3)}\n{_off(5)}\n")
+    go, built0 = threading.Event(), threading.Event()
+
+    def build(S, c):
+        if c == 1:
+            built0.set()  # the first piece is written and listed before this
+        go.wait(10)
+        return _build(S, c)
+    got = {}
+
+    def reader(k):  # a stream, a download or a converted download that is at the fill front
+        t = time.monotonic() + 10
+        while not _avail(stub.fpath, _off(k)) and time.monotonic() < t:
+            time.sleep(0.005)
+        got[k] = (open(stub.path, "rb").read()[_off(k):_off(k) + KIB], _avail(stub.fpath, _off(k)))
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)
+        # the dead chunk's stretch holds the listed chunk 3 and 5 too: a read of them waits
+        assert not _avail(stub.fpath, _off(3)) and not _avail(stub.fpath, _off(5))
+        ths = [threading.Thread(target=reader, args=(k,)) for k in (3, 4, 5)]
+        for t in ths:
+            t.start()
+        r.seen(set(range(14)) - {4})
+        time.sleep(0.3)
+        assert got == {}  # nothing of the stretch was rebuilt yet: every reader still waits
+        go.set()
+        for t in ths:
+            t.join(10)
+        _wait(r)
+    finally:
+        go.set()
+        r.close()
+    orig = stub.data
+    # chunk 3 holds the original up to A and the rebuilt bytes from A: never the original's bytes after A
+    assert got[3][0] == orig[_off(3):A] + b"\xaa" * (_off(4) - A)
+    assert got[4][0] == b"\xaa" * KIB
+    assert got[5][0] == b"\xaa" * (B - _off(5)) + orig[B:_off(6)]
+    assert all(v[1] for v in got.values())
+    assert _net(stub.fpath)[1] == set()  # all released at the end
+
+
+def test_the_chunk_of_the_stretch_end_is_released_only_after_its_part_is_rebuilt(stub, monkeypatch):
+    _half_chunk_cues(monkeypatch)
+    with open(stub.fpath, "w") as f:
+        f.write(f"{_off(3)}\n{_off(5)}\n")
+    built0, go = threading.Event(), threading.Event()
+
+    def build(S, c):
+        if c == 1:
+            built0.set()
+            go.wait(10)
+        return _build(S, c)
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        assert built0.wait(10)  # piece 0 is written: it ends inside chunk 4
+        assert _avail(stub.fpath, _off(3))  # the chunk at A has all of its part of the stretch
+        assert not _avail(stub.fpath, _off(4)) and not _avail(stub.fpath, _off(5))
+        go.set()
+        _wait(r)
+    finally:
+        go.set()
+        r.close()
+    assert _avail(stub.fpath, _off(4)) and _avail(stub.fpath, _off(5))
+
+
+def test_the_chunk_of_the_late_patches_is_released_after_the_patches(stub, monkeypatch):
+    # the picture at B is patched after the last piece: the chunk it lies in stays held until then
+    late = _off(7)  # a middle chunk beyond the stretch, listed by the fill before the rebuild
+    with open(stub.fpath, "w") as f:
+        f.write(f"{late}\n")
+    seen = []
+    monkeypatch.setattr(sx, "end_patches", lambda S, index: ([(late + 5, 0x77)], [], {"ok": 1}))
+    monkeypatch.setattr(ls.Rescue, "_late", lambda self, S, job: {7})
+    real = sx.write_patches
+
+    def spy(path, patches):
+        seen.append(_avail(stub.fpath, late))  # a reader at the chunk during the patch
+        return real(path, patches)
+    monkeypatch.setattr(sx, "write_patches", spy)
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert seen == [False]
+    assert _avail(stub.fpath, late) and open(stub.path, "rb").read()[late + 5] == 0x77
+
+
+def test_a_restart_holds_the_chunks_of_a_stretch_still_to_rebuild_and_opens_stale_holds(stub):
+    A, B = 5 * KIB, 7 * KIB
+    _write_record(stub, "/r/kept.mkv", [_record(stub, A, B, "building")])
+    with open(stub.fpath, "w") as f:  # a hold of a stretch that was lost with the old runner
+        f.write(f"{_off(9)}\n{_off(4)}\nhold {_off(9)}\n")
+    r = _rescue(stub, [])
+    try:
+        listed, held = _net(stub.fpath)
+        assert held == {_off(4), _off(5)}  # the resumed stretch's chunks, the stale one is open
+    finally:
+        r.close()
+
+
+def test_the_lines_of_an_applied_stretch_lost_with_a_power_cut_are_written_again(stub):
+    A, B = 5 * KIB, 7 * KIB
+    _write_record(stub, "/r/kept.mkv", [_record(stub, A, B, "applied")])
+    r = _rescue(stub, [])
+    try:
+        assert _net(stub.fpath) == ({_off(4), _off(5)}, set())
+    finally:
+        r.close()
+
+
+def test_abandon_with_nothing_rebuilt_gives_the_held_chunks_back(stub):
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        assert _net(stub.fpath)[1] == {_off(4), _off(5)}
+        r.close()
+        assert not r.abandon()  # no record: nothing was written
+        assert _net(stub.fpath)[1] == set()
+    finally:
+        r.close()
+
+
+def test_a_chunk_is_listable_only_once_the_chunks_through_the_next_cue_are_verified(stub):
+    r = _rescue(stub, [])
+    try:
+        # cues at 1, 3, 5, ... x 4 KiB: chunk 2 ends at 4 x 4 KiB, the next cue is at 5: chunk 4
+        assert not r.listable(2, {2}) and not r.listable(2, {2, 3})
+        assert r.listable(2, {2, 3, 4})
+        assert r.listable(13, {13})  # the last chunk: no cue after it
+    finally:
+        r.close()
+
+
+# ---- the GPU, the order of the pieces and the reads of the replacement
+
+def test_a_gpu_that_cannot_encode_hands_the_stretch_to_the_cpu_encoder(stub, monkeypatch):
+    monkeypatch.setattr(ls, "GPU_WAIT_S", 0.01)
+    encs = []
+
+    def plan(a, rep, work):
+        encs.append(a.video_encoder)
+        S = _plan(a, rep, work)
+        S.enc = a.video_encoder
+        return S
+
+    def build(S, c):
+        if S.enc.endswith("_nvenc"):
+            raise sx.ToolError("ffmpeg failed: no encode session")
+        return _build(S, c)
+
+    def pick(remote=None):
+        return BytesReader(os.urandom(SIZE)), "/r/other.mkv"
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("hevc_nvenc", None), plan=plan, build=build)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert encs == ["hevc_nvenc", "libx265"]  # planned again for the CPU, every piece anew
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+    assert open(stub.path, "rb").read()[5 * KIB:7 * KIB] == b"\xaa" * (2 * KIB)
+    assert _net(stub.fpath)[1] == set()
+
+
+def test_the_piece_a_viewer_waits_at_is_built_first_and_the_wish_is_read_again(stub, monkeypatch):
+    monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
+    order, wish = [], [6 * KIB + 100]  # in the second piece of [5, 7) x 4 KiB
+
+    def build(S, c):
+        order.append(c)
+        wish[0] = 5 * KIB  # the viewer seeks back to the start of the stretch
+        return _build(S, c)
+
+    def pick(remote=None):
+        return BytesReader(os.urandom(SIZE)), "/r/other.mkv"
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=build, want=lambda: wish[0])
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert order == [1, 0]
+
+
+def test_a_cut_read_of_the_replacement_is_read_again_before_the_answer_is_cut(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "SERVE_PIECE", 64 * 1024)
+    monkeypatch.setattr(ls, "FETCH_PAUSES", (0.0, 0.0))
+    data = os.urandom(3 * 64 * 1024)
+
+    class Flaky(CountingReader):
+        def read_range(self, remote, off, n):
+            super().read_range(remote, off, n)
+            if len(self.calls) == 1:
+                raise TimeoutError("one read timed out")
+            if len(self.calls) == 2:
+                return b"\0" * n  # AltMount zero-fills what it did not fetch in time
+            return self.data[off:off + n]
+    rd = Flaky(data)
+    p = ls._Pieces(rd, "r", len(data), str(tmp_path / "part"))
+    try:
+        assert p.piece(0) == data[:64 * 1024]
+        assert len(rd.calls) >= 3 and 0 not in p.bad
+    finally:
+        p.close()
+
+
+def test_the_cache_is_not_kept_beyond_the_free_space_the_fill_still_needs(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "SERVE_PIECE", 64 * 1024)
+    data = os.urandom(4 * 64 * 1024)
+    rd = CountingReader(data)
+    p = ls._Pieces(rd, "r", len(data), str(tmp_path / "part"), floor=lambda: 1 << 60)  # more than any disk
+    try:
+        assert p.piece(0) == data[:64 * 1024]  # still served
+        p.pool.shutdown(wait=True)
+        assert p.kept == 0 and not p.have and rd.calls == [0]  # not kept, nothing read ahead to be thrown away
+    finally:
+        p.close()
+
+
+# ---- the fill loop
+
+class LagRescue(FakeRescue):
+    """a rescue whose listable() holds a chunk until the next one is verified"""
+
+    def __call__(self, row, stub, fpath, cs, n, want):
+        self.n = n
+        return super().__call__(row, stub, fpath, cs, n, want)
+
+    def listable(self, k, done):
+        return k + 1 >= self.n or k + 1 in done
+
+
+def test_the_fill_lists_a_chunk_only_after_the_chunks_the_rescue_waits_for(env):
+    row = st.get(env.db, ID)
+    fill = ops.fill_path(str(env.root / "manifests"), ID)
+    cs = 4 * MIB
+    snap = {}
+
+    class Spy(FakeReader):
+        def read_range(self, remote_path, offset, length):
+            if offset == row["head_len"] + cs:  # chunk 1 is asked for: chunk 0 is verified, not listed
+                with open(fill, "rb") as f:
+                    snap["lines"] = f.read().split()
+            return super().read_range(remote_path, offset, length)
+    r = env.promote(Spy(env.data), urgent=lambda: False, rescue=LagRescue())
+    assert r.ok
+    assert str(row["head_len"]).encode() not in snap["lines"]
+
+
+class WideRescue(FakeRescue):
+    """takes chunk 0 and owns chunk 1 too (the stretch widened over its neighbour)"""
+
+    def __init__(self):
+        super().__init__()
+        self.taken_ev = threading.Event()
+
+    def span(self):
+        lo, hi = super().span()
+        return lo, min(hi + self.cs, self.row["size"] - self.row["tail_len"])
+
+    def take(self, idx):
+        self.taken_ev.set()
+        return super().take(idx)
+
+    def owned(self):
+        return ({self.taken, self.taken + 1} if self.taken is not None and not self.wrote else set())
+
+    def finished(self):
+        out = super().finished()
+        return out | {self.taken + 1} if self.wrote else out
+
+
+def test_a_fetch_error_on_a_chunk_the_rescue_owns_does_not_end_the_promote(env):
+    row = st.get(env.db, ID)
+    fake = WideRescue()
+
+    class Down(FakeReader):
+        def read_range(self, remote_path, offset, length):
+            if offset == row["head_len"] + 4 * MIB:  # the neighbour: its error comes after the take
+                fake.taken_ev.wait(10)
+                raise ConnectionError("articles missing")
+            return super().read_range(remote_path, offset, length)
+    r = env.promote(Down(env.data, corrupt_at=row["head_len"] + 10), urgent=lambda: True, rescue=fake)
+    assert fake.taken == 0 and r.ok and r.state == "whole", r
+
+
+def test_the_fill_reads_what_the_rescue_owns_before_what_it_has_finished(env):
+    calls = []
+
+    class Spy(FakeRescue):
+        def owned(self):
+            calls.append("owned")
+            return super().owned()
+
+        def finished(self):
+            calls.append("finished")
+            return super().finished()
+    env.promote(FakeReader(env.data), urgent=lambda: False, rescue=Spy())
+    # a chunk listed between the two reads is in both sets, never in neither
+    assert calls[:2] == ["owned", "finished"]
+
+
+def test_the_promote_reserves_room_for_the_rebuilds_files_when_a_rescue_is_given(env, monkeypatch):
+    row = st.get(env.db, ID)
+    total = 1 << 40
+    todo_bytes = row["size"]
+
+    def du(path):
+        return SimpleNamespace(total=total, used=0, free=todo_bytes + ops.RESTORE_SPACE_MARGIN + 1024)
+    monkeypatch.setattr(ops.shutil, "disk_usage", du)
+    assert env.promote(FakeReader(env.data), urgent=lambda: False).ok

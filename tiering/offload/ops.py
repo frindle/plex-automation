@@ -1618,7 +1618,9 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         # take a promote that fits it
         todo = len(chunk_digests) - len(_read_fill(fpath, head_len, chunk_size, len(chunk_digests)))
         du = shutil.disk_usage(os.path.dirname(stub) or ".")
-        if todo and du.free < todo * chunk_size + min(RESTORE_SPACE_MARGIN, du.total // 100):
+        # a live stitch also keeps the replacement release's cache and ffmpeg's pieces beside the stub
+        spare = livestitch.WORK_MARGIN if rescue is not None else 0
+        if todo and du.free < todo * chunk_size + min(RESTORE_SPACE_MARGIN, du.total // 100) + spare:
             return _stall_players(db, id, fpath, head_len, "promote_disk_full",
                                   "not enough free space beside the stub to fill the middle", step)
         try:
@@ -2188,6 +2190,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     os.write(ffd, f"failed {o}\n".encode())
             raise ChunkMismatch(dead[0] if dead else start) from err
         owned: set = set()
+        unlisted: set = set()  # verified and written, not in the fill file yet (a rescue is watching)
         last_wait = 0.0
         # chunk -> when a read of it last came back with wrong bytes: its re-reads are under way. Players
         # are kept waiting meanwhile (wait lines): after TIERFS_FILL_STALL_S of no listing they read
@@ -2201,15 +2204,32 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 # a neighbour of a stretch being rebuilt: one re-read, not the ladder
                 return resc is not None and resc.active() and bool({idx - 1, idx + 1} & resc.owned())
             return ask
+        listable = getattr(resc, "listable", None)
+
+        def flush():
+            # A chunk goes into the fill file once the chunks through the next video cue are verified:
+            # a stretch that starts at a cue inside it takes it first, so no reader has its bytes
+            # of a stretch that is rebuilt later. The rebuild lists the chunks it owns.
+            for k in sorted(unlisted):
+                if k in owned:
+                    unlisted.discard(k)
+                elif listable is None or listable(k, done):
+                    try:
+                        os.write(ffd, f"{start + k * chunk_size}\n".encode())
+                    except OSError as e:
+                        raise LocalWriteError(e) from e
+                    unlisted.discard(k)
         while len(done) < n_chunks or (resc is not None and resc.pending()):
             needed: list = []
             if resc is not None:
                 err = resc.error()
                 if err is not None:
                     gave_up(err)
+                owned = resc.owned()  # before finished(): a chunk listed in between is in both
                 done |= resc.finished()
                 resc.seen(done)
-                owned, needed = resc.owned(), resc.needed()
+                needed = resc.needed()
+                flush()
                 if owned - done and not resc.pending():  # never expected: chunks nobody will write
                     raise ChunkMismatch(start + min(owned - done) * chunk_size)
             rereading = any(i in suspect for i in busy.values())
@@ -2288,10 +2308,13 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             # no copy has it: the live stitch rebuilds the stretch around it
                             log.warning("chunk at %d is gone from every copy; rebuilding its stretch", off)
                             owned = resc.owned()
+                            done |= resc.finished()
                             continue
+                        if resc is not None and idx in resc.owned():
+                            continue  # the rebuild writes it: this fetch's error is no one's
                         os.write(ffd, f"failed {off}\n".encode())
                     raise
-                if idx in owned:
+                if idx in owned or (resc is not None and (idx in resc.owned() or idx in resc.finished())):
                     continue  # a rebuild took this chunk while it was out: the rebuild writes it
                 try:
                     view = memoryview(data)
@@ -2299,12 +2322,17 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     while w_ < n:
                         w_ += os.pwrite(fd, view[w_:], off + w_)
                     os.fdatasync(fd)
-                    os.write(ffd, f"{off}\n".encode())
+                    if resc is None:
+                        os.write(ffd, f"{off}\n".encode())
                 except OSError as e:  # the local stub or fill file, not the reader
                     raise LocalWriteError(e) from e
                 done.add(idx)
-        if resc is not None and (err := resc.error()) is not None:
-            gave_up(err)  # after its last chunk was listed: the patch at B or the cues failed
+                if resc is not None:
+                    unlisted.add(idx)
+        if resc is not None:
+            flush()
+            if (err := resc.error()) is not None:
+                gave_up(err)  # after its last chunk was listed: the patch at B or the cues failed
         try:
             os.fsync(fd)
         except OSError as e:
