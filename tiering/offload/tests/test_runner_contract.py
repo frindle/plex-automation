@@ -226,7 +226,9 @@ def test_live_session_promote_goes_first_and_wide_while_the_others_pause(tmp_pat
     r = Rig(tmp_path, monkeypatch, names=("Alpha", "Beta"), promote_concurrency=1)
     try:
         a, b = (x["id"] for x in sorted(st.list_files(r.db), key=lambda x: x["id"]))
-        st.upsert(r.db, {"id": b, "rating_key": "77"})
+        # a real offloaded row has its L (only a substitute still being built has none)
+        st.upsert(r.db, {"id": a, "lib_path": str(tmp_path / "Alpha.mkv")})
+        st.upsert(r.db, {"id": b, "rating_key": "77", "lib_path": str(tmp_path / "Beta.mkv")})
         monkeypatch.setattr(plex_watch, "sessions", lambda: [{"ratingKey": "77", "file": None}])
         b_in, release_b, a_in, a_resumed = (threading.Event() for _ in range(4))
         seen = {}
