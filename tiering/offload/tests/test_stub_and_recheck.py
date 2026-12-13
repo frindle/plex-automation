@@ -135,3 +135,26 @@ def test_a_mismatch_pause_never_runs_past_the_copys_time_budget(monkeypatch):
     with pytest.raises(ops.ChunkMismatch):
         ops._fetch_from(R(), "/r", 0, 4, b"\0" * 32, 5.0, abort=ab, mismatch_pauses=(2.0, 10.0, 30.0))
     assert waited and all(w <= 5.0 for w in waited) and sum(waited) <= 5.0, waited
+
+
+def test_a_neighbour_of_a_stretch_being_rebuilt_gets_one_re_read(monkeypatch):
+    # the gone run goes on: each neighbour sitting out the whole ladder kept the rebuild waiting
+    class R:
+        def __init__(self):
+            self.n = 0
+
+        def read_range(self, p, off, n):
+            self.n += 1
+            return b"x" * n
+    slept = []
+    monkeypatch.setattr(ops, "_sleep", slept.append)
+    monkeypatch.setattr(ops, "MISMATCH_PAUSES", (2.0, 10.0, 30.0))
+    monkeypatch.setattr(ops, "QUICK_PAUSES", (2.0,))
+    r = R()
+    with pytest.raises(ops.ChunkMismatch):
+        ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 600.0, quick=lambda: True)
+    assert r.n == 2 and slept == [2.0]
+    r, slept[:] = R(), []
+    with pytest.raises(ops.ChunkMismatch):
+        ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 600.0, quick=lambda: False)
+    assert r.n == 4 and slept == [2.0, 10.0, 30.0]  # no rebuild next to it: the whole ladder

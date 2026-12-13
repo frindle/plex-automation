@@ -2021,19 +2021,19 @@ class _Sources:
             return True
 
 
-def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_first=False):
+def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_first=False, quick=None):
     """One chunk, checked against the chunk list, from the first copy in ``remote`` (a
     _Sources, or one path) that has it; ``other_first`` starts on the second copy (a
     hedge). A copy with another behind it is given TIERING_PROMOTE_SWITCH_S of retries,
     the last copy all of retry_s. The last copy's error is the one raised: a fetch error,
-    ShortRead, or ChunkMismatch (its second hash mismatch)."""
+    ShortRead, or ChunkMismatch (its second hash mismatch). `quick`: see _fetch_from."""
     src = remote if isinstance(remote, _Sources) else _Sources([remote])
     order = src.order(other_first)
     switch = min(retry_s, _env_s("TIERING_PROMOTE_SWITCH_S", DEFAULT_SWITCH_S))
     for i, path in enumerate(order):
         last = i == len(order) - 1
         try:
-            return _fetch_from(reader, path, off, n, digest, retry_s if last else switch, abort)
+            return _fetch_from(reader, path, off, n, digest, retry_s if last else switch, abort, quick=quick)
         except _Aborted:
             raise
         except Exception as e:
@@ -2046,15 +2046,19 @@ def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_firs
 
 
 MISMATCH_PAUSES = (2.0, 10.0, 30.0)  # waits before the re-reads of a chunk that hashed wrong
+# A chunk next to a stretch the live stitch is already rebuilding gets one re-read: the gone run
+# goes on, and each neighbour that sat out the whole ladder (about 45 s) kept the stretch growing
+# and its plan waiting while the viewer came closer. The first gone chunk still gets the ladder.
+QUICK_PAUSES = (2.0,)
 
 
 def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
-                mismatch_pauses=None):
+                mismatch_pauses=None, quick=None):
     """One chunk from one copy, checked against the chunk list. A fetch error is retried
     with backoff for up to retry_s. A hash mismatch is re-read after each of
     `mismatch_pauses` (AltMount zero-fills a segment it did not fetch in time and still
     answers 206, so a wrong read can pass); the one after the last pause raises
-    ChunkMismatch."""
+    ChunkMismatch. `quick()`, asked at each mismatch: True uses QUICK_PAUSES instead."""
     if mismatch_pauses is None:
         mismatch_pauses = MISMATCH_PAUSES
     deadline, delay, bad = None, 1.0, 0
@@ -2079,9 +2083,10 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
         if blake3.blake3(data).digest() == digest:
             return data
         bad += 1
-        if bad > len(mismatch_pauses) or _mono() - started >= retry_s > 0:
+        pauses = QUICK_PAUSES if quick is not None and quick() else mismatch_pauses
+        if bad > len(pauses) or _mono() - started >= retry_s > 0:
             raise ChunkMismatch(off)  # the re-reads are used up, or this copy's time is
-        pause = mismatch_pauses[bad - 1]
+        pause = pauses[bad - 1]
         if retry_s > 0:
             pause = max(0.0, min(pause, retry_s - (_mono() - started)))  # never past this copy's time
         log.warning("chunk at %d: wrong bytes; reading it again in %.0fs", off, pause)
@@ -2184,6 +2189,11 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             raise ChunkMismatch(dead[0] if dead else start) from err
         owned: set = set()
         last_wait = 0.0
+
+        def quick(idx):  # a neighbour of a stretch being rebuilt: one re-read, not the ladder
+            if resc is None:
+                return None
+            return lambda: resc.active() and bool({idx - 1, idx + 1} & resc.owned())
         while len(done) < n_chunks or (resc is not None and resc.pending()):
             needed: list = []
             if resc is not None:
@@ -2225,7 +2235,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     cursor = (idx + 1) % n_chunks
                 off = start + idx * chunk_size
                 fut = pool.submit(_fetch_chunk, reader, src, off,
-                                  min(chunk_size, end - off), digests[idx], retry_s, abort)
+                                  min(chunk_size, end - off), digests[idx], retry_s, abort, False, quick(idx))
                 busy[fut] = idx
                 started[fut] = _mono()
                 taken.add(idx)
@@ -2240,7 +2250,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         off = start + idx * chunk_size
                         log.info("chunk at %d is slow; asking the twin for it too", off)
                         h = pool.submit(_fetch_chunk, reader, src, off, min(chunk_size, end - off),
-                                        digests[idx], retry_s, abort, True)
+                                        digests[idx], retry_s, abort, True, quick(idx))
                         busy[h] = idx
                         started[h] = now
             tick = min(1.0, hedge_s) if hot and hedge_s else 1.0
