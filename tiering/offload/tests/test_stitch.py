@@ -673,7 +673,7 @@ def test_grid_fit_refuses_a_rate_change():
 
 
 def test_lost_layout_takes_each_track_from_where_the_stored_packets_stop():
-    before = [(1, 0), (2, 0), (2, 32), (3, 10)]
+    before = [(1, 0, 1), (2, 0, 1), (2, 32, 1), (3, 10, 1)]
     after = [(1, 1000), (2, 990), (3, 1500)]
     lay = st.lost_layout(before, after, 1, [100, 500], 1000, {2: 32}, {2})
     assert lay[2] == (64, 990, [64, 490])     # audio: after the last stored frame; ahead of B like mkvmerge stores it
@@ -681,6 +681,12 @@ def test_lost_layout_takes_each_track_from_where_the_stored_packets_stop():
     assert 1 not in lay
     assert st.place(2, 970, lay, [100, 500], 1000, 1) == 1
     assert st.place(2, 995, lay, [100, 500], 1000, 1) is None   # B's cluster already holds it
+
+
+def test_lost_layout_starts_audio_after_the_last_frame_of_a_laced_block():
+    # 12-13: an AC-3 block of 8 laced frames stored last before A; the gap started at its second frame
+    lay = st.lost_layout([(1, 0, 1), (2, 0, 8)], [(1, 1000), (2, 990)], 1, [100, 500], 1000, {2: 32}, {2})
+    assert lay[2] == (256, 990, [256, 490])
 
 
 def test_lost_copy_zeroes_only_the_gap(tmp_path):
@@ -706,6 +712,7 @@ def test_packet_ticks_are_whole_ticks():
     assert isinstance(st.packet_ticks(0, 1000000, [0, 31, 63, 95]), int)
     assert st.packet_ticks(32000000, 1000000, []) == 32
     assert st.packet_ticks(0, 1000000, [5]) == 1
+    assert st.packet_ticks(0, 1000000, [0, 256, 512], [8, 8, 8]) == 32   # laced: a step holds 8 frames
 
 
 def _one_interval(tmp_path, monkeypatch, first_bytes, copy=False, miss=1.3):
