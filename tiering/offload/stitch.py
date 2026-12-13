@@ -132,10 +132,18 @@ def void(n: int) -> bytes:
     raise ValueError("void too large")
 
 
+class Laced(bytes):
+    """A laced block's data: the lace header and its frames, as read. `lace` is the block's lacing
+    bits (0x02 Xiph, 0x04 fixed, 0x06 EBML), written back with it: without them a player takes the
+    lace header and all the frames for one frame (smoke L: E-AC-3 errors through a copied stretch)."""
+    lace = 0
+
+
 def block_bytes(track: int, rel: int, key: bool, data: bytes, dur: int | None = None) -> bytes:
     if not -32768 <= rel <= 32767:
         raise ToolError("block time does not fit the cluster (%d ticks)" % rel)
-    hdr = enc_size(track) + struct.pack(">hB", rel, 0x80 if (key and dur is None) else 0)
+    fl = (0x80 if (key and dur is None) else 0) | getattr(data, "lace", 0)
+    hdr = enc_size(track) + struct.pack(">hB", rel, fl)
     if dur is None:
         return element(SIMPLEBLOCK, hdr + data)
     return element(BLOCKGROUP, element(BLOCK, hdr + data) + element(BLOCKDUR, uint(dur)))
@@ -385,7 +393,11 @@ def parse_cluster(buf):
         tr, p = read_size(buf, a)
         rel = int.from_bytes(buf[p:p + 2], "big", signed=True)
         fl = buf[p + 2]
-        return (tr, ts + rel, bool(fl & 0x80) if key is None else key, bytes(buf[p + 3:b]), dur)
+        data = bytes(buf[p + 3:b])
+        if fl & 0x06:
+            data = Laced(data)
+            data.lace = fl & 0x06
+        return (tr, ts + rel, bool(fl & 0x80) if key is None else key, data, dur)
 
     for eid, ps, pe in children(buf):
         if eid == TIMESTAMP:

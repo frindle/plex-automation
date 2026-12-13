@@ -70,6 +70,26 @@ def test_cluster_round_trip():
                    (3, 123461, True, b"hello", 2000)]
 
 
+def test_laced_blocks_keep_their_lacing_when_copied():
+    # a laced audio block (several frames behind a lace header) read and written again keeps its
+    # lacing bits: without them a player decodes the lace header plus all frames as one frame
+    frames = b"\x02" + bytes([3, 3]) + b"aaabbbccc"  # Xiph lacing: 3 frames, sizes 3, 3, rest
+    raw = st.enc_size(2) + struct.pack(">hB", 7, 0x80 | 0x02) + frames
+    plain = st.block_bytes(2, 9, True, b"one frame")
+    buf = st.cluster_bytes(1000, [st.element(st.SIMPLEBLOCK, raw), plain])
+    _, p = st.read_id(buf, 0)
+    _, p = st.read_size(buf, p)
+    _, got = st.parse_cluster(buf[p:])
+    (tr, t, key, data, dur), second = got
+    assert (tr, t, key, data, dur) == (2, 1007, True, frames, None) and data.lace == 0x02
+    assert getattr(second[3], "lace", 0) == 0
+    # written back: the same flags byte, as a SimpleBlock and inside a BlockGroup
+    again = st.block_bytes(2, 7, True, data)
+    assert again == st.element(st.SIMPLEBLOCK, raw)
+    _, got2 = st.parse_cluster(st.element(st.TIMESTAMP, st.uint(0)) + st.block_bytes(2, 7, True, data, dur=32))
+    assert got2[0][3] == frames and got2[0][3].lace == 0x02 and got2[0][4] == 32
+
+
 def _track(num, ty, codec, **kw):
     p = st.element(st.TRACKNUMBER, st.uint(num)) + st.element(st.TRACKTYPE, st.uint(ty))
     p += st.element(st.CODECID, codec.encode())
