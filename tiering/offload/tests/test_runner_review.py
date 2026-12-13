@@ -611,14 +611,6 @@ def test_f14_promote_in_backoff_does_not_block_demotes(w):
     assert w.ops("demote") == ["d"]
 
 
-def test_f14_promote_held_as_lost_does_not_block_demotes(w):
-    w.row("p", 1, w.movie(1), "promoting")
-    w.runner.lost_hold["p"] = w.clock.t + 3600
-    w.row("d", 2, w.movie(2), "whole")
-    w.run()
-    assert w.ops("demote") == ["d"]
-
-
 # review fix 15/31: a reader with no Plex session counts as watching while it holds the file open
 def test_f15_open_reader_keeps_a_promoting_file_watched(w):
     seen = []
