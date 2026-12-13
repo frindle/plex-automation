@@ -65,6 +65,7 @@ MAX_JOBS = 4  # separate stretches in one file
 SERVE_PIECE = 4 << 20
 SERVE_AHEAD = 8  # pieces read at once ahead of the reader
 SERVE_KEEP = 16 << 30  # most bytes of the replacement kept on disk during one rebuild
+SERVE_BAD_S = 60.0  # a piece that came back cut is not read ahead again for this long
 ZERO_RUN = bytes(64 * 1024)  # AltMount zero-fills a segment it could not fetch
 STATE = "state.json"
 
@@ -165,8 +166,10 @@ class _Pieces:
         self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
         self.have: set[int] = set()
         self.kept = 0
+        self.nokeep = False  # the disk refused a write: serve straight from the release
+        self.bad: dict[int, float] = {}  # piece -> when it last came back cut: not read ahead for SERVE_BAD_S
         self.lock = threading.Lock()
-        self.busy: dict[int, threading.Event] = {}
+        self.busy: dict[int, list] = {}  # piece -> [Event, its bytes or None] while one thread fetches it
         self.users, self.closed = 0, False  # the fd closes after its last use, never under one
         self.pool = ThreadPoolExecutor(SERVE_AHEAD, thread_name_prefix="stitch-ahead")
 
@@ -198,47 +201,66 @@ class _Pieces:
             data = self.reader.read_range(self.remote, k * SERVE_PIECE, n)
         except Exception as e:  # noqa: BLE001  # the caller fails this answer only
             log.warning("replacement read of piece %d failed: %s", k, type(e).__name__)
-            return None
-        if len(data) != n or ZERO_RUN in data:
+            data = None
+        if data is not None and (len(data) != n or ZERO_RUN in data):
             log.warning("replacement read of piece %d is short or holds missing segments", k)
-            return None
+            data = None
         with self.lock:
-            keep = self.kept + n <= SERVE_KEEP
+            if data is None:
+                self.bad[k] = time.monotonic()
+                return None
+            self.bad.pop(k, None)
+            keep = not self.nokeep and k not in self.have and self.kept + n <= SERVE_KEEP
             if keep:
                 self.kept += n
-        if keep and self._disk(os.pwrite, data, k * SERVE_PIECE) == n:
+        if keep:
+            ok = self._disk(os.pwrite, data, k * SERVE_PIECE) == n
             with self.lock:
-                self.have.add(k)
+                if ok:
+                    self.have.add(k)
+                else:
+                    self.kept -= n
+                    self.nokeep = not self.closed
         return data
 
     def _get(self, k, wait=True):
-        while True:
-            with self.lock:
-                if k in self.have:
-                    break
-                ev = self.busy.get(k)
-                mine = ev is None
-                if mine:
-                    ev = self.busy[k] = threading.Event()
-            if mine:
-                try:
-                    return self._fetch(k)
-                finally:
-                    with self.lock:
-                        self.busy.pop(k, None)
-                    ev.set()
-            if not wait:
+        n = self._len(k)
+        with self.lock:
+            if self.closed:
                 return None
-            ev.wait()  # then kept, or fetched again here
-        data = self._disk(os.pread, self._len(k), k * SERVE_PIECE)
-        return data if data is not None and len(data) == self._len(k) else self._fetch(k)
+            hit = k in self.have
+            slot = None if hit else self.busy.get(k)
+            mine = not hit and slot is None
+            if mine:
+                slot = self.busy[k] = [threading.Event(), None]
+        if hit:
+            data = self._disk(os.pread, n, k * SERVE_PIECE)
+            if data is not None and len(data) == n:
+                return data
+            return None if self.closed else self._fetch(k)
+        if mine:
+            try:
+                slot[1] = self._fetch(k)
+                return slot[1]
+            finally:
+                with self.lock:
+                    self.busy.pop(k, None)
+                slot[0].set()
+        if not wait:
+            return None
+        slot[0].wait()
+        return slot[1]  # the fetch this thread waited on: its bytes, or None when it came back cut
 
     def piece(self, k):
-        """Piece k, or None when the release cannot give it whole. Starts the next pieces."""
+        """Piece k, or None when the release cannot give it whole. Starts the next pieces while
+        they can be kept."""
         last = (self.size - 1) // SERVE_PIECE
+        now = time.monotonic()
         for j in range(k + 1, min(last, k + SERVE_AHEAD) + 1):
             with self.lock:
-                skip = j in self.have or j in self.busy
+                if self.closed or self.nokeep or self.kept + SERVE_PIECE > SERVE_KEEP:
+                    break  # what is read ahead would not be kept
+                skip = j in self.have or j in self.busy or now - self.bad.get(j, -SERVE_BAD_S) < SERVE_BAD_S
             if not skip:
                 with contextlib.suppress(RuntimeError):  # closed
                     self.pool.submit(self._get, j, False)
@@ -328,7 +350,11 @@ class _Serve:
                 except Exception as e:  # noqa: BLE001  # trouble ends this answer only
                     log.warning("replacement read at %d failed: %s", pos, type(e).__name__)
 
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        try:
+            self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        except BaseException:
+            pieces.close()
+            raise
         self.srv.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}{path}"
         threading.Thread(target=self.srv.serve_forever, name="stitch-serve", daemon=True).start()

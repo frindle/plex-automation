@@ -301,8 +301,85 @@ def test_a_piece_with_missing_segments_is_refused_and_not_kept(tmp_path, monkeyp
         assert p.piece(0) == data[:256 * 1024]
         p.pool.shutdown(wait=True)
         assert 1 not in p.have
+        assert rd.calls.count(256 * 1024) == 1  # a cut piece is not read ahead again right away
     finally:
         p.close()
+
+
+def test_no_read_ahead_once_the_disk_budget_is_used(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "SERVE_PIECE", 64 * 1024)
+    data = os.urandom(12 * 64 * 1024)
+    rd = CountingReader(data)
+    p = ls._Pieces(rd, "r", len(data), str(tmp_path / "part"))
+    try:
+        p.kept = ls.SERVE_KEEP  # full: nothing more is kept, so nothing is read ahead to be thrown away
+        for k in range(6):
+            assert p.piece(k) == data[k * 64 * 1024:(k + 1) * 64 * 1024]
+        p.pool.shutdown(wait=True)
+        assert rd.calls == [k * 64 * 1024 for k in range(6)]
+    finally:
+        p.close()
+
+
+def test_a_failed_disk_write_stops_keeping_and_read_ahead(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "SERVE_PIECE", 64 * 1024)
+    data = os.urandom(4 * 64 * 1024)
+    rd = CountingReader(data)
+    p = ls._Pieces(rd, "r", len(data), str(tmp_path / "part"))
+
+    def full(*a):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ls.os, "pwrite", full)
+    try:
+        assert p.piece(0) == data[:64 * 1024]  # still served, straight from the release
+        p.pool.shutdown(wait=True)
+        assert p.nokeep and p.kept == 0 and not p.have
+    finally:
+        monkeypatch.undo()
+        p.close()
+
+
+def test_a_waiting_reader_gets_the_bytes_of_the_fetch_it_waited_on(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "SERVE_PIECE", 64 * 1024)
+    data = os.urandom(2 * 64 * 1024)
+    gate, inside = threading.Event(), threading.Event()
+
+    class Slow(CountingReader):
+        def read_range(self, remote, off, n):
+            if off == 0:
+                inside.set()
+                gate.wait(10)
+            return super().read_range(remote, off, n)
+
+    rd = Slow(data)
+    p = ls._Pieces(rd, "r", len(data), str(tmp_path / "part"))
+    p.kept = ls.SERVE_KEEP  # not kept on disk: without handing over, the waiter would read it again
+    got = {}
+    try:
+        a = threading.Thread(target=lambda: got.setdefault("a", p._get(0)))
+        a.start()
+        assert inside.wait(10)
+        b = threading.Thread(target=lambda: got.setdefault("b", p._get(0)))
+        b.start()
+        time.sleep(0.2)
+        gate.set()
+        a.join(10)
+        b.join(10)
+        assert got["a"] == got["b"] == data[:64 * 1024]
+        assert rd.calls.count(0) == 1
+    finally:
+        gate.set()
+        p.close()
+
+
+def test_a_closed_cache_reads_nothing(tmp_path):
+    data = os.urandom(1000)
+    rd = CountingReader(data)
+    p = ls._Pieces(rd, "r", len(data), str(tmp_path / "part"))
+    p.close()
+    assert p.piece(0) is None
+    assert rd.calls == []
 
 
 def test_serve_cuts_the_answer_at_missing_segments(tmp_path):
