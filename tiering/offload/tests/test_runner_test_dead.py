@@ -1,7 +1,11 @@
 """The test-only switch that makes a stretch of one row read as gone (runner._test_dead,
 runner._ZeroRanges), used to watch a live stitch on a real file."""
 import json
+from types import SimpleNamespace
 
+import pytest
+
+from tiering.offload import livestitch
 from tiering.offload import runner as R
 
 
@@ -46,3 +50,21 @@ def test_env_names_the_file(tmp_path, monkeypatch):
     p.write_text(json.dumps({"c" * 16: [[0, 4]]}))
     monkeypatch.setenv("TIERING_TEST_DEAD_FILE", str(p))
     assert R._test_dead("c" * 16) == [(0, 4)]
+
+
+def test_a_test_donor_is_the_release_to_rebuild_from(tmp_path, monkeypatch):
+    f = tmp_path / "donor.mkv"
+    f.write_bytes(bytes(range(256)))
+    p = tmp_path / "donor.json"
+    p.write_text(json.dumps({"d" * 16: str(f), "e" * 16: str(tmp_path / "missing.mkv")}))
+    monkeypatch.setenv("TIERING_TEST_DONOR_FILE", str(p))
+    assert R._test_donor("e" * 16) is None and R._test_donor("x" * 16) is None
+    live = R.LiveStitch(SimpleNamespace(db="unused", alerts=str(tmp_path / "a.jsonl"), alert_channel=None))
+    live.id = "d" * 16
+    reader, remote = live.pick()  # no search: the deps are never built
+    assert remote == str(f) and reader.size(remote) == 256
+    assert reader.read_range(remote, 250, 10) == bytes(range(250, 256))
+    assert live.pick(remote=remote)[1] == remote  # a resume keeps it
+    with pytest.raises(livestitch.RescueError):
+        live.pick(skip=[remote])  # it failed: no search in its place
+    assert live.used == []  # nothing to drop from AltMount after the promote

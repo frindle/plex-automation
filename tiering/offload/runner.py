@@ -563,6 +563,34 @@ def _test_dead(id, path=None) -> list:
         return []
 
 
+TEST_DONOR_FILE = "/state/test-donor.json"
+
+
+def _test_donor(id, path=None):
+    """The local file TEST_DONOR_FILE (or TIERING_TEST_DONOR_FILE) names for row `id`:
+    {"<row id>": "<path>"}, a live test's release to rebuild from in place of a search, so a smoke of
+    what the viewer sees needs no indexer. No file, a bad file, no entry or no such file: None."""
+    path = path or os.environ.get("TIERING_TEST_DONOR_FILE") or TEST_DONOR_FILE
+    try:
+        with open(path) as f:
+            p = json.load(f).get(id)
+        return p if isinstance(p, str) and os.path.isfile(p) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+class _LocalReader:
+    """A local file read the way the live stitch reads a release (size, read_range)."""
+
+    def size(self, remote):
+        return os.path.getsize(remote)
+
+    def read_range(self, remote, off, n):
+        with open(remote, "rb") as f:
+            f.seek(off)
+            return f.read(n)
+
+
 class _ZeroRanges:
     """A reader that answers zeros inside `spans`, as AltMount does for articles that are gone.
     Everything else goes to the real reader."""
@@ -632,6 +660,13 @@ class LiveStitch:
         from . import livestitch
         from . import state as st
         from . import substitute as sub
+        donor = _test_donor(self.id)
+        if donor:
+            if donor in skip:
+                raise livestitch.RescueError("the test's local release already failed")
+            log.warning("live stitch of %s: TEST, rebuilding from a local file (%s)", self.id[:8],
+                        os.environ.get("TIERING_TEST_DONOR_FILE") or TEST_DONOR_FILE)
+            return _LocalReader(), donor
         d = self._deps()
         if remote:
             try:
