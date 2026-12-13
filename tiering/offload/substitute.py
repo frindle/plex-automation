@@ -1571,6 +1571,13 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
     """The one switch target: pick the release, import it, make it the row's file. This is the
     `restore` callable `switch_live` and `auto_switch` take (signature `(db, row, apply, keep_name)`
     via `make_restore`). A failure changes nothing and its reason says why the player was left."""
+    if apply and row.get("state") == "whole" and row.get("lib_path") and d.open_holders is not None:
+        # a local file someone is reading is never swapped (build checks again before and after
+        # the fetch). Asked first, so a retry while a viewer holds it costs no indexer search,
+        # grab or import: the runner asks again every minute for as long as the file stays open
+        lib, why = ops._resolve_lib(row["lib_path"], d.path_map)
+        if not why and _local_open(lib, d):
+            return ops.Result(False, row["state"], int(row.get("step") or 0), LOCAL_OPEN)
     pick = choose(db, row, d, apply)
     said = {"why": pick.get("why") or {}, "rejected": (pick.get("rejected") or [])[:MAX_NAMED]}
     if not pick["ok"]:

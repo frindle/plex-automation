@@ -146,6 +146,16 @@ def test_arr_sync_with_no_client_says_no_arr():
 
 # ---- a local original is proven before it leaves L
 
+def test_a_local_swap_while_the_file_is_open_searches_and_imports_nothing(tmp_path, monkeypatch):
+    # the runner retries every minute while a viewer holds the file: no retry may cost a grab
+    w = local_world(tmp_path, monkeypatch)
+    w.deps.open_holders = lambda path: [4242]
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.LOCAL_OPEN
+    assert w.scored == [] and not w.importer.calls
+    assert not os.path.islink(w.lib) and os.stat(w.lib).st_ino == w.ino
+
+
 def test_a_local_swap_whose_hash_build_fails_leaves_the_local_file_in_l(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
     monkeypatch.setattr(w.sub, "hash_build", lambda *a, **k: False)
