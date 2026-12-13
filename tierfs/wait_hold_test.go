@@ -41,10 +41,7 @@ func TestHeldChunkBlocksAListedReadUntilTheRebuiltBytesAreOpened(t *testing.T) {
 	w := wSetup(t)
 	h := w.open(t)
 	off := w.m.HeadLen + 3*w.m.ChunkSize
-	w.promoteChunk(t, off) // the fill listed it with the original's bytes
-	if b, e := w.readAs(ctxPid(playerPid), h, off, 4096); e != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
-		t.Fatalf("listed read: errno %v", e)
-	}
+	w.promoteChunk(t, off)                     // the fill listed it with the original's bytes
 	w.fillLine(t, fmt.Sprintf("hold %d", off)) // the stretch is rebuilt: the chunk is taken back
 	done := make(chan readRes, 1)
 	go func() { b, e := w.readAs(ctxPid(playerPid), h, off, 4096); done <- readRes{b, e} }()

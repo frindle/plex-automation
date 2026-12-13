@@ -578,7 +578,7 @@ def test_a_dead_chunk_in_what_a_waiting_stretch_reads_widens_it_and_the_bytes_be
     assert got[A:B] == b"\xaa" * (B - A) and got[:A] == stub.data[:A] and got[B:PATCH_AT] == stub.data[B:PATCH_AT]
     assert ls.edges(stub.path, ID) == {(3 * KIB, A): _b3(stub.data[3 * KIB:A]),
                                        (B, 10 * KIB): _b3(stub.data[B:10 * KIB])}
-    assert sorted(int(x) for x in open(stub.fpath).read().split()) == [KIB + k * KIB for k in range(3, 8)]
+    assert sorted(_net(stub.fpath)[0]) == [KIB + k * KIB for k in range(3, 8)]
 
 
 def test_a_waiting_stretch_that_reads_a_new_dead_chunk_becomes_one_with_it(stub):
@@ -1063,7 +1063,6 @@ def test_the_fill_lists_a_chunk_only_after_the_chunks_the_rescue_waits_for(env):
     r = env.promote(Spy(env.data), urgent=lambda: False, rescue=LagRescue())
     assert r.ok
     assert str(row["head_len"]).encode() not in snap["lines"]
-    assert str(row["head_len"]).encode() in open(fill, "rb").read().split() or True
 
 
 class WideRescue(FakeRescue):
