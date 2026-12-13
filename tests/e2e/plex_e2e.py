@@ -32,6 +32,7 @@ stream reads in M, default 64), E2E_SECOND_ROLE (a pick.json role whose row M ma
 E2E_WINDOW_S (how long W samples the runner, default 120), E2E_ATTACH_S (how long W waits for another
 scenario's play of the try row before it starts its own, default 0: set it when W runs beside S).
 """
+import collections
 import hashlib
 import http.client
 import json
@@ -1570,16 +1571,24 @@ class _Viewer:
         return self.buffered - self.played
 
 
-def _decode_errors(path, start_s, length_s):
-    """Error lines of a full decode (every stream) of [start_s, start_s + length_s] of `path`."""
+def _decode_lines(path, start_s, length_s):
+    r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-threads", "4",
+                        "-ss", f"{max(0.0, start_s):.3f}", "-t", f"{length_s:.3f}", "-i", path,
+                        "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"],
+                       capture_output=True, text=True, timeout=1800)
+    return [re.sub(r" @ 0x[0-9a-f]+\]", "]", ln) for ln in r.stderr.splitlines() if ln.strip()]
+
+
+def _decode_errors(path, start_s, length_s, original=None):
+    """Error lines of a full decode (every stream) of [start_s, start_s + length_s] of `path`. With
+    `original` (a copy of the file as it was before the offload) only those its decode of the same span
+    does not give too: some releases decode with warnings of their own (a live 12-13 file gave 853)."""
     try:
-        r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-threads", "4",
-                            "-ss", f"{max(0.0, start_s):.3f}", "-t", f"{length_s:.3f}", "-i", path,
-                            "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"],
-                           capture_output=True, text=True, timeout=1800)
+        lines = _decode_lines(path, start_s, length_s)
+        if original and os.path.isfile(original):
+            lines = list((collections.Counter(lines) - collections.Counter(_decode_lines(original, start_s, length_s))).elements())
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, type(e).__name__
-    lines = [ln for ln in r.stderr.splitlines() if ln.strip()]
     return len(lines), (mask_paths(lines[0])[:160] if lines else "")
 
 
@@ -1600,7 +1609,8 @@ def sc_l():
     E2E_L_START_S (where the play starts; default 60 s before the end of the head), E2E_L_STALL_S
     (longest wait a viewer may see after the start, default 5), E2E_L_DIRECT (1: stream copy, the
     default; 0: a re-encode), E2E_L_WHOLE_S (how long to wait for the row to be whole after, default
-    2400). Then the alerts, the row's events and a full decode of the seam."""
+    2400), E2E_L_ORIGINAL (a copy of the file before the offload: the seam's decode may give only the
+    errors that its own does too). Then the alerts, the row's events and a full decode of the seam."""
     scn = "L"
     plex = Plex()
     id = os.environ.get("E2E_L_ID") or try_id()
@@ -1735,7 +1745,7 @@ def sc_l():
                  f"{time.time() - t0:.0f}s after the start)"):
         _end(scn, id, t0, ev0)
         return
-    n, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40)
+    n, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40, os.environ.get("E2E_L_ORIGINAL"))
     check(scn, n == 0, f"a full decode of the seam ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is clean "
           f"({'not run: ' + first if n is None else str(n) + ' error line(s)'}{': ' + first if n else ''})")
     _end(scn, id, t0, ev0)
@@ -1849,7 +1859,7 @@ def sc_ld():
         check(scn, _local_sha(r, 0, size) == sha, "the download is byte-identical to the file on disk now")
         say("INFO", scn, "the download " + ("equals" if sha == row.get("sha256") else "differs from")
             + " the original release (a rebuilt stretch differs)")
-    nerr, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40)
+    nerr, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40, os.environ.get("E2E_L_ORIGINAL"))
     check(scn, nerr == 0, f"a full decode of the stretch ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is clean "
           f"({'not run: ' + first if nerr is None else str(nerr) + ' error line(s)'}{': ' + first if nerr else ''})")
     _end(scn, id, t0, ev0)

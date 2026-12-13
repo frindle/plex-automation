@@ -249,6 +249,23 @@ class Pure(unittest.TestCase):
         self.assertEqual(e.waits_over(m, 5), (2.0, 10.0))
         self.assertEqual(e.waits_over({}, 30), (None, None))
 
+    def test_a_seam_may_give_only_the_decode_errors_the_original_gives_too(self):
+        import tempfile
+        from unittest import mock
+        import plex_e2e as e
+        out = {"ours": ["[null @ 0x1] dts 2 >= 2", "[null @ 0x2] dts 2 >= 2", "[aac @ 0x3] bad frame"],
+               "orig": ["[null @ 0x9] dts 2 >= 2", "[null @ 0x8] dts 2 >= 2"]}
+
+        def run(a, **k):
+            return mock.Mock(stderr="\n".join(out[os.path.basename(a[a.index("-i") + 1])]))
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(e.subprocess, "run", run):
+            ours, orig = os.path.join(d, "ours"), os.path.join(d, "orig")
+            open(orig, "w").close()
+            self.assertEqual(e._decode_errors(ours, 0, 10)[0], 3)
+            self.assertEqual(e._decode_errors(ours, 0, 10, orig), (1, "[aac] bad frame"))
+            self.assertEqual(e._decode_errors(ours, 0, 10, os.path.join(d, "gone"))[0], 3)
+
 
 class LtSourceBytes(unittest.TestCase):
     def test_a_stretch_served_differently_from_the_rebuilt_file_is_named(self):
