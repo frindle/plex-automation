@@ -184,6 +184,14 @@ def test_planned_sharing_ids_with_our_nzb_is_not_an_alternative(tmp_path, monkey
     assert len(w.scored) == 1  # searched: the planned one was the same upload
 
 
+def test_releases_a_live_rebuild_gave_up_on_are_not_picked_again(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    res = w.sub.choose(w.db, w.row, w.deps, True, avoid=frozenset({"p1", "z9"}))
+    assert res["ok"] and res["source"] == "unplanned"  # the planned one was tried live already
+    assert {"title": "the planned alternative", "why": "tried live already"} in res["rejected"]
+    assert len(w.scored) == 1 and {"o1", "o2", "p1", "p2", "z9"} <= w.scored[0]
+
+
 def test_none_found_leaves_everything_alone(tmp_path, monkeypatch):
     w = world(tmp_path, monkeypatch, planned_stat="missing", found=None)
     r = w.sub.substitute_release(w.db, w.row, w.deps)

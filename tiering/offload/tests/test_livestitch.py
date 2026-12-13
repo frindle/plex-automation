@@ -451,7 +451,7 @@ def _build(S, c):
 
 
 def _rescue(stub, picks, encoder=("libx264", "veryfast"), build=_build, on_error=None):
-    def pick(remote=None):
+    def pick(remote=None, skip=()):
         picks.append(remote)
         return BytesReader(os.urandom(SIZE)), remote or "/r/other.mkv"
     return ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=encoder,
@@ -744,10 +744,12 @@ def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
 
 
 @pytest.mark.parametrize("enc,fails,ok", [(("hevc_nvenc", None), 2, True), (("hevc_nvenc", None), 3, True),
-                                          (("hevc_nvenc", None), 6, False),
-                                          (("libx265", "veryfast"), 1, True), (("libx265", "veryfast"), 3, False)])
-def test_a_failed_gpu_encode_is_tried_again_before_the_stretch_gives_up(stub, monkeypatch, enc, fails, ok):
+                                          (("hevc_nvenc", None), 6, True), (("hevc_nvenc", None), 99, False),
+                                          (("libx265", "veryfast"), 1, True), (("libx265", "veryfast"), 3, True),
+                                          (("libx265", "veryfast"), 99, False)])
+def test_a_failed_encode_is_tried_again_until_no_release_is_left(stub, monkeypatch, enc, fails, ok):
     monkeypatch.setattr(ls, "GPU_WAIT_S", 0.01)
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
     n = [0]
 
     def build(S, c):
@@ -1144,3 +1146,105 @@ def test_the_promote_reserves_room_for_the_rebuilds_files_when_a_rescue_is_given
         return SimpleNamespace(total=total, used=0, free=todo_bytes + ops.RESTORE_SPACE_MARGIN + 1024)
     monkeypatch.setattr(ops.shutil, "disk_usage", du)
     assert env.promote(FakeReader(env.data), urgent=lambda: False).ok
+
+
+# ---- what a stretch whose rebuild failed tries next (it never just stops there)
+
+def _picker(picks):
+    def pick(remote=None, skip=()):
+        picks.append(list(skip))
+        return BytesReader(os.urandom(SIZE)), f"/r/other{len(picks)}.mkv"
+    return pick
+
+
+def _repl_plan(a, rep, work):
+    S = _plan(a, rep, work)
+    S.repl = a.repl
+    return S
+
+
+def _run(r):
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+
+
+def test_a_release_whose_plan_does_not_fit_gives_way_to_the_next(stub):
+    picks, told, n = [], [], [0]
+
+    def plan(a, rep, work):
+        n[0] += 1
+        if n[0] == 1:
+            raise sx.Refuse("replacement does not line up after the gap (900 ms, confidence 0.80): other cut or speed")
+        return _plan(a, rep, work)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker(picks), encoder=("libx264", "veryfast"),
+                  plan=plan, build=_build, on_error=told.append)
+    _run(r)
+    assert r.error() is None and not told and picks == [[], ["/r/other1.mkv"]]
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+    assert open(stub.path, "rb").read()[5 * KIB:7 * KIB] == b"\xaa" * (2 * KIB)
+
+
+def test_a_refusal_of_the_original_itself_tries_no_other_release(stub):
+    picks, told = [], []
+
+    def plan(a, rep, work):
+        raise sx.OrigRefuse("the frames around the gap do not follow one constant rate")
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker(picks), encoder=("libx264", "veryfast"),
+                  plan=plan, build=_build, on_error=told.append)
+    _run(r)
+    assert isinstance(r.error(), sx.OrigRefuse) and picks == [[]] and told == [r.error()]
+
+
+def test_a_piece_that_failed_is_built_again_and_the_pieces_built_stay(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    picks, order = [], []
+
+    def build(S, c):
+        order.append(c)
+        if order == [0, 1]:
+            raise OSError("a read of the replacement failed")
+        return _build(S, c)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker(picks), encoder=("libx264", "veryfast"),
+                  plan=_plan, build=build)
+    _run(r)
+    assert r.error() is None and order == [0, 1, 1] and picks == [[]]  # the same release, piece 0 kept
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+    assert _net(stub.fpath)[1] == set()  # nothing left held
+
+
+def test_a_piece_the_release_cannot_fit_is_built_from_the_next_and_the_first_pieces_stay(stub):
+    picks, calls = [], []
+
+    def build(S, c):
+        calls.append((S.repl, c))
+        if len(calls) == 2:
+            raise sx.Refuse("interval 3 needs 900 bytes, has 800")
+        return _build(S, c)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker(picks), encoder=("libx264", "veryfast"),
+                  plan=_repl_plan, build=build)
+    _run(r)
+    assert r.error() is None and picks == [[], ["/r/other1.mkv"]]
+    (u1, c0), (u1b, c1), (u2, c1b) = calls
+    assert (c0, c1, c1b) == (0, 1, 1) and u1 == u1b != u2  # piece 0 of the first release stays
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_the_error_stands_only_once_every_release_was_tried(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "GPU_TRIES", 1)
+    picks, told = [], []
+
+    def build(S, c):
+        raise sx.ToolError("ffmpeg failed")
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker(picks), encoder=("libx264", "veryfast"),
+                  plan=_plan, build=build, on_error=told.append)
+    _run(r)
+    assert isinstance(r.error(), sx.ToolError) and told == [r.error()]
+    assert picks == [[], ["/r/other1.mkv"], ["/r/other1.mkv", "/r/other2.mkv"],
+                     ["/r/other1.mkv", "/r/other2.mkv", "/r/other3.mkv"]]
+    assert len(r.failures) == ls.MAX_RELEASES * (1 + len(ls.RETRY_PAUSES))
+    assert not ls.applied(stub.path, ID)

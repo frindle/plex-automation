@@ -389,12 +389,13 @@ def sweep_imports(db, d: Deps) -> int:
     return n
 
 
-def choose(db, row, d: Deps, apply=True) -> dict:
+def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
     "facts": what the pick was measured as, "why", "rejected"} or {"ok": False, "reason": str,
     "why", "rejected"}. "why" counts the dropped candidates by reason and "rejected" names
-    them ({title, why}), so the caller can say why each one was not taken."""
+    them ({title, why}), so the caller can say why each one was not taken. `avoid`: message-ids of
+    releases a live rebuild already tried and gave up on; none of them is picked again."""
     id = row["id"]
     if apply:
         sweep_imports(db, d)
@@ -480,6 +481,10 @@ def choose(db, row, d: Deps, apply=True) -> dict:
         if raw is not None and not dead_planned:
             if not planned_ids or planned_ids & own:
                 dead_planned = True  # no ids, or the same upload: not an alternative
+            elif planned_ids & avoid:
+                dead_planned = True  # a live rebuild tried it and gave up on it
+                why["tried live already"] = 1
+                rejected.append({"title": "the planned alternative", "why": "tried live already"})
             else:
                 v = stat(raw, "the planned alternative")
                 no = accept(None, raw) if v == "ok" and d.probe else None
@@ -515,7 +520,7 @@ def choose(db, row, d: Deps, apply=True) -> dict:
     if d.fit is not None:
         kw["fit"] = d.fit(accept=accept if d.probe else None)
     try:
-        sc = d.score(row, d.indexers, frozenset(own | planned_ids | bad_ids), stop_at=1, verify=verify, **kw)
+        sc = d.score(row, d.indexers, frozenset(own | planned_ids | bad_ids | avoid), stop_at=1, verify=verify, **kw)
     except Exception as e:  # noqa: BLE001  # no indexer answered, or any other fault
         soon()
         return _fail(f"live search failed ({type(e).__name__}); leaving the player alone",

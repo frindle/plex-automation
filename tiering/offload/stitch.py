@@ -72,6 +72,11 @@ class Refuse(Exception):
     pass
 
 
+class OrigRefuse(Refuse):
+    """the original's own layout around the stretch cannot take a rebuilt one there: no other
+    release or encoder changes that (the live stitch does not try them)"""
+
+
 class ToolError(Exception):
     pass
 
@@ -142,7 +147,7 @@ class Laced(bytes):
 def block_bytes(track: int, rel: int, key: bool, data: bytes, dur: int | None = None) -> bytes:
     if not -32768 <= rel <= 32767:
         # the plan's times are wrong, whichever encoder runs: no retry, no other encoder
-        raise Refuse("block time does not fit the cluster (%d ticks)" % rel)
+        raise OrigRefuse("block time does not fit the cluster (%d ticks)" % rel)
     fl = (0x80 if (key and dur is None) else 0) | getattr(data, "lace", 0)
     hdr = enc_size(track) + struct.pack(">hB", rel, fl)
     if dur is None:
@@ -221,7 +226,7 @@ def block_index(buf, base):
 def _fixed(at, ln, old, new):
     """byte patches that store new in the ln-byte unsigned integer at offset at"""
     if new >= 1 << (8 * ln):
-        raise Refuse("a cue entry has no room for its new value (%d bytes)" % ln)
+        raise OrigRefuse("a cue entry has no room for its new value (%d bytes)" % ln)
     if new == old:
         return []
     return [(at + i, b) for i, b in enumerate(new.to_bytes(ln, "big"))]
@@ -995,14 +1000,14 @@ def ps_ids(codec: str, nals) -> tuple:
                     r = Bits(rb)
                     pps.add(r.ue())
     except (IndexError, ValueError):
-        raise Refuse("the original's parameter sets cannot be read") from None
+        raise OrigRefuse("the original's parameter sets cannot be read") from None
     return vps, sps, pps
 
 
 def free_id(used, ids) -> int:
     i = next((i for i in ids if i not in used), None)
     if i is None:
-        raise Refuse("the original uses every parameter set id the rebuilt stretch could take")
+        raise OrigRefuse("the original uses every parameter set id the rebuilt stretch could take")
     return i
 
 
@@ -1203,7 +1208,7 @@ def find_offset(src, repl, cA, cB, tail, rep):
     ws = max(0.0, cA - 2 - 90)
     wlen = min(90.0, cA - 2 - ws)
     if wlen < 10:
-        raise Refuse("less than 10 s of original audio before the gap")
+        raise OrigRefuse("less than 10 s of original audio before the gap")
 
     def after(off):
         return align(src, repl, cB + 0.5, tail, search=2.0, off0=off) if tail >= 5 else None
@@ -1594,7 +1599,7 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
     sc, vtn = orig.scale, vt["number"]
     w = [(t, p) for t, p in vcues if p < A and t >= ca[0] - round(60 * NS / sc)]
     if not w:
-        raise Refuse("no intact video cue in the minute before the gap")
+        raise OrigRefuse("no intact video cue in the minute before the gap")
     t_w0, w0 = w[0]
     before, wst = [], {}
     for _p, _e, _ts, bl in orig.clusters(w0, A):
@@ -1605,7 +1610,7 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
             x[1] += 1
     win_s = (ca[0] - t_w0) * sc / NS
     if win_s < 5:
-        raise Refuse("less than 5 s of intact file before the gap")
+        raise OrigRefuse("less than 5 s of intact file before the gap")
     stats = {tr: [x[0] * gap_s / win_s, x[1] * gap_s / win_s] for tr, x in wst.items()}
     vbefore = [t for tr, t in before if tr == vtn]
     rf = Fraction(ovs.get("r_frame_rate") or "0/1")
@@ -1615,10 +1620,10 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
         if fit:
             break
     if not fit:
-        raise Refuse("the frames around the gap do not follow one constant rate")
+        raise OrigRefuse("the frames around the gap do not follow one constant rate")
     on = set(grid_ticks(fit, sc, ivt[0], end_t + 1))
     if any(t not in on for t in ivt + [end_t]):
-        raise Refuse("a cue inside the gap is off the frame grid")
+        raise OrigRefuse("a cue inside the gap is off the frame grid")
     ovid = gap_ticks(fit, sc, vbefore, [t for t, _d in after_v], ivt[0], end_t)
     audio = {t["number"] for t in otr if t["type"] == 2}
     dur = {n: packet_ticks(orig.tracks[n]["dd"], sc, [t for tr, t in before if tr == n]) for n in audio}
@@ -1698,14 +1703,14 @@ def plan(a, rep, work):
     else:
         ca, cb = find_cue(vcues, tk(a.t0)), find_cue(vcues, tk(a.t0 + a.len))
     if not ca or not cb or cb[1] <= ca[1]:
-        raise Refuse("no video cue pair around the requested gap")
+        raise OrigRefuse("no video cue pair around the requested gap")
     A, B = ca[1], cb[1]
     gap_s = secs(cb[0] - ca[0])
     cA, cB = secs(ca[0]), secs(cb[0])
     pos = [p for p in vcues if A <= p[1] <= B]
     ivs = [dict(pos=p, t=t, end_pos=pos[i + 1][1], end_t=pos[i + 1][0]) for i, (t, p) in enumerate(pos[:-1])]
     if not ivs:
-        raise Refuse("gap holds no cue interval")
+        raise OrigRefuse("gap holds no cue interval")
     lost = bool(a.lost or a.synth_lost)
     src = a.orig
     if a.synth_lost:
