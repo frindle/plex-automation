@@ -4,7 +4,8 @@
 Long-running by default (one tick every few seconds; each source runs at most once per its interval slot, concurrently
 and isolated). `--once` runs every configured source one time and exits; `--once --dry-run` prints per-measurement
 point counts and the distinct tag keys (never values) and writes nothing, not even state. A source whose env vars or
-mounts are missing logs one line and is skipped. Logs carry counts only.
+mounts are missing logs one line and is skipped. Logs carry counts only, except one `plex client <id> = <title> (<product>, <platform>), ...` line per Plex client per hour
+(no user, no media), which the private error digest reads from Loki to name a device.
 """
 import argparse
 import concurrent.futures as cf
@@ -54,7 +55,10 @@ def src_sab(env, own, shared, now):
 def src_plex(env, own, shared, now):
     url = c.require(env, "plex", "METRICS_PLEX_URL", "TIERING_PLEX_URL", "PLEX_URL")
     token = c.require(env, "plex", "PLEX_TOKEN")
-    return c.build_plex(c.fetch_plex(url, token), now)
+    doc = c.fetch_plex(url, token)
+    for ln in c.client_lines(doc, own.setdefault("clients", {}), now):
+        log(ln)
+    return c.build_plex(doc, now)
 
 
 def src_sync(env, own, shared, now):

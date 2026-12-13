@@ -317,6 +317,27 @@ def build_plex(sessions_doc, now):
     return out
 
 
+CLIENT_REPEAT_S = 3600
+
+
+def client_lines(sessions_doc, seen, now):
+    """One line per Plex client (Player.machineIdentifier) not logged in the last CLIENT_REPEAT_S; `seen` {id: t} is
+    updated in place. The error digest (private) reads these lines from Loki to name a device; they never go to Influx."""
+    meta = ((sessions_doc or {}).get("MediaContainer") or {}).get("Metadata") or []
+    out = []
+    for m in meta:
+        p = m.get("Player") or {}
+        cid = str(p.get("machineIdentifier") or "").strip()
+        if not cid or now - seen.get(cid, -CLIENT_REPEAT_S) < CLIENT_REPEAT_S:
+            continue
+        seen[cid] = now
+        f = [" ".join(str(p.get(k) or "").split()) for k in ("title", "product", "platform", "address")]
+        out.append("plex client %s = %s (%s, %s), address %s, local %s" % (cid, *f, bool(p.get("local"))))
+    for k in [k for k, t in seen.items() if now - t > 2 * CLIENT_REPEAT_S]:
+        del seen[k]
+    return out
+
+
 def fetch_plex(url, token, get=http_json):
     return get(url.rstrip("/") + "/status/sessions", headers={"Accept": "application/json", "X-Plex-Token": token})
 

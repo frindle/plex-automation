@@ -217,6 +217,20 @@ def test_build_plex_decisions_and_bandwidth():
     assert "streams=0i" in c.build_plex({"MediaContainer": {"size": 0}}, NOW)[0]
 
 
+def test_client_lines_name_once_per_hour():
+    doc = {"MediaContainer": {"Metadata": [
+        {"Player": {"machineIdentifier": "AAA-1", "title": "Den  TV", "product": "Plex for X", "platform": "Roku",
+                    "address": "192.0.2.5", "local": True}},
+        {"Player": {"machineIdentifier": "AAA-1", "title": "Den TV"}},
+        {"Player": {"title": "no id"}}, {}]}}
+    seen = {}
+    assert c.client_lines(doc, seen, NOW) == [
+        "plex client AAA-1 = Den TV (Plex for X, Roku), address 192.0.2.5, local True"]
+    assert c.client_lines(doc, seen, NOW + 600) == []
+    assert len(c.client_lines(doc, seen, NOW + 3601)) == 1
+    assert c.client_lines(None, seen, NOW) == []
+
+
 def test_parse_ledger_ignores_path_and_bad_lines():
     txt = f"{HASH.upper()}\t1799990000\t/some/path\nbad\n\nxyz\tnotanumber\tp\n"
     assert c.parse_ledger(txt) == [(HASH, 1799990000)]
