@@ -10346,7 +10346,7 @@ def plex_remove_stale_versions(plex_keys):
                 except Exception as e:  # noqa: BLE001
                     log.error(f'[plex-stale] could not turn allowMediaDeletion back off: {e}')
                     record_activity('plex-stale', 'allowMediaDeletion could not be turned back off; next run retries')
-    removed = sum(int(v.split()[1]) for v in out.values() if v.startswith('removed '))
+    removed = sum(int(m.group(1)) for m in (re.match(r'removed (\d+)', v) for v in out.values()) if m)
     if removed:
         log.info(f'[plex-stale] removed {removed} leftover version(s) from {len(todo)} item(s)')
         record_activity('plex-stale', f'removed {removed} leftover Plex version(s) whose files were gone')
