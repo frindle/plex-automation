@@ -74,6 +74,11 @@ services:
       PLEX_TOKEN: ${PLEX_TOKEN}
       # Daily duplicate cleanup: off | dry (plan only, report in /data/plex_dupe_fix_last.json) | apply.
       PLEX_DUPE_FIX_DAILY: "${PLEX_DUPE_FIX_DAILY:-dry}"
+      # Remove a Plex version whose files are gone when another version plays (daily and 20 min after an
+      # upgrade import). allowMediaDeletion is turned on only around the removals. 0 = off.
+      PLEX_STALE_REMOVE: "${PLEX_STALE_REMOVE:-1}"
+      # Drop an HEVC/AV1 upgrade grab that is noticeably smaller than the x264 file it replaces. 0 = off.
+      HEVC_SHRINK_VETO: "${HEVC_SHRINK_VETO:-1}"
       # Seerr allows one webhook URL: set this to the receiver that used to own it and every POST to
       # /webhook/seerr is forwarded there (raw body). AUTH is the whole Authorization header value. Empty = off.
       SEERR_FORWARD_URL: "${SEERR_FORWARD_URL:-}"

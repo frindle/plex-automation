@@ -211,11 +211,18 @@ Every other path that deletes or unlinks a library file asks Plex first, with th
 | --- | --- | --- |
 | Glacier release, dropping the ` - glacier-tmp` stopgap link | release waits (`[watch] guard glacier_link_playing`) | releases as before |
 | `/plex-dupe-fix?apply=1` (and the daily run) | loser kept: `skipped: playing now; next run` | nothing deleted |
+| Leftover-version sweep (`PLEX_STALE_REMOVE`) | that version kept: `skipped (playing or back on disk)` | nothing removed |
 | arr health broken-file repair (`ARR_HEALTH_APPLY=1`) | `waiting: someone is playing it` | waits |
 | `/orphan-scan?delete=1` | counted in `skipped_playing` | nothing deleted |
 | `/delete-paths?apply=1` | listed under `skipped` | nothing deleted |
 
 Dry runs never ask Plex. `STREAM_GUARD=off` turns the guard off (default `on`). The offload tier has its own check (open file handles and Plex sessions), and downloads-only cleanups never touch a library file, so neither goes through this guard.
+
+### Leftover Plex versions
+
+When an upgrade replaces a file, a Plex scan marks the old version unavailable but never removes it, and Plex still picks it as the best version and refuses the real one ("lacking permission to direct play part N"): the client buffers. Once a day, and 20 minutes (`PLEX_STALE_DELAY_S`) after each upgrade import, a version is removed from Plex when Plex and this container both see all its files gone (a dangling offload link counts as present), the folder is there, another version is fully on disk and nobody is playing it. Plex refuses a version delete unless `allowMediaDeletion` is on, so the sweep turns it on only around the removals and back off after (a marker file turns it off again after a crash). Activity type `plex-stale`.
+
+Upgrade grabs that are HEVC or AV1 and smaller than 0.4 times the x264 file they replace, at the same or a lower resolution and source tier, are dropped with blocklist before the advisor is asked (`HEVC_SHRINK_VETO`, activity type `hevc-shrink`): in x264 terms that is a noticeably smaller picture.
 
 ## Abandoned files audit
 

@@ -190,7 +190,7 @@ def _grab_world(mp, mode):
     mp.setattr(aw, 'record_activity', lambda *a, **k: None)
     mp.setattr(aw.time, 'sleep', lambda s: None)
 
-    def extra(source, data, download_id, facts=None):
+    def extra(source, data, download_id, facts=None, existing=None):
         extra_calls.append(download_id)
         return {'existing_quality': 'WEBDL-1080p', 'freeleech': 'full', 'seeders': 12}
     mp.setattr(aw, '_upgrade_gate_extra', extra)
