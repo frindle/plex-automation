@@ -156,6 +156,23 @@ def test_a_watched_dead_chunk_is_rebuilt_and_the_stitched_file_kept(env):
     assert fake.closed and not os.path.exists(ls.work_dir(env.stub, ID))
 
 
+def test_the_follow_up_is_queued_before_the_stitched_sha256_is_kept(env, monkeypatch):
+    # a stop between the two writes must never leave the stitched hash with no follow-up
+    reader, row = _dead_reader(env)
+    was = row["sha256"]
+    seen = []
+    real = st.update_if
+
+    def update_if(db, id, expect_state, **kw):
+        if "sha256" in kw and kw["sha256"] != was:
+            seen.append(st.kv_get(env.db, "stitched_pending", {}).get(ID, {}).get("was"))
+        return real(db, id, expect_state, **kw)
+    monkeypatch.setattr(st, "update_if", update_if)
+    r = env.promote(reader, urgent=lambda: True, rescue=FakeRescue())
+    assert r.ok and r.state == "whole", r
+    assert seen == [was]
+
+
 def test_a_byte_changed_outside_the_stretch_fails_the_promote(env):
     reader, row = _dead_reader(env)
     tail_byte = row["size"] - 100  # the local tail: no fetch overwrites it

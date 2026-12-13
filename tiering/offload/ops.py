@@ -1682,12 +1682,16 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             # pass drives it once nobody plays the file (a Plex-idle, no-open-reader background
             # replace swaps a qualifying whole release in, and retries on its cooldown).
             rep = (livestitch.load_state(stub, id) or {}).get("report") or []
-            if not st.update_if(db, id, "promoting", sha256=got):
-                raise _StateMoved("row left state promoting before the stitched sha256 was kept")
-            st.log_event(db, id, "stitched", {"ranges": spans, "was": row["sha256"], "report": rep})
+            # the follow-up goes in first: a stop between the two writes must not leave the stitched
+            # hash kept with no follow-up queued (a resumed step 2 then sees its own hash and no
+            # stretch, and the original's hash would be lost). An entry whose row still has `was`
+            # is kept while the row is promoting, so a resumed step 2 finds it.
             st.kv_update(db, "stitched_pending",
                          lambda cur: {**(cur or {}), str(id): {"was": row["sha256"], "since": time.time()}},
                          {})
+            if not st.update_if(db, id, "promoting", sha256=got):
+                raise _StateMoved("row left state promoting before the stitched sha256 was kept")
+            st.log_event(db, id, "stitched", {"ranges": spans, "was": row["sha256"], "report": rep})
             row["sha256"] = got
         _record(db, id, 2, "promoting", after_step)
         step = 2
