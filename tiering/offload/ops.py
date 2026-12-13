@@ -109,6 +109,9 @@ RETRY_MAX_DELAY = 30.0
 DEFAULT_SWITCH_S = 20.0  # a copy that fails a chunk this long gives way to the twin
 DEFAULT_HEDGE_S = 10.0  # while watched, a chunk still out after this long is asked of the twin too
 FAILED_HOLD_S = 1.5  # a failed line from a spent retry budget stays this long (tierfs polls every 0.2 s at most)
+PROBE_CHUNKS = 8  # chunks read once to tell a gone release from a gone chunk (_probe_gone)
+PROBE_FETCHES = 4  # of them at once
+PROBE_S = 15.0  # a probe read still out after this long counts as unknown
 _sleep = time.sleep  # tests patch these two
 _mono = time.monotonic
 
@@ -2103,6 +2106,74 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
             _sleep(pause)
 
 
+def _gone(right, wrong) -> bool:
+    """The release is gone, not one chunk of it: at least 3 of the probed chunks read wrong, and two
+    in three of those that could be read at all."""
+    return wrong >= 3 and 3 * wrong >= 2 * (right + wrong)
+
+
+def _probe_picks(idx, n_chunks, skip) -> list:
+    """Up to PROBE_CHUNKS chunks after idx to probe: the next, the one after, the fourth, then five
+    spread evenly to the last chunk. Each is the first chunk at or after its place that is not in
+    `skip` (local, a rebuild's, or being fetched) and not picked yet."""
+    last = n_chunks - 1
+    places = [idx + 1, idx + 2, idx + 4]
+    if last > idx + 4:
+        places += [idx + 4 + (last - idx - 4) * i // 5 for i in range(1, 6)]
+    picks: list = []
+    for k in places:
+        while k <= last and (k in skip or k in picks):
+            k += 1
+        if k <= last:
+            picks.append(k)
+    return picks[:PROBE_CHUNKS]
+
+
+def _probe_chunk(reader, paths, off, n, digest) -> str:
+    """One read of a chunk from each copy until one has it, checked against the chunk list and
+    never read again: "right", "wrong" (a copy answered with other bytes and none with the right
+    ones) or "unknown" (every read failed or came short)."""
+    wrong = False
+    for path in paths:
+        try:
+            data = reader.read_range(path, off, n)
+        except Exception:
+            continue
+        if len(data) != n:
+            continue
+        if blake3.blake3(data).digest() == digest:
+            return "right"
+        wrong = True
+    return "wrong" if wrong else "unknown"
+
+
+def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None) -> bool:
+    """Is the whole release gone? Asked when a chunk no copy has is about to go to the live stitch:
+    a gone release is rebuilt as one stretch from here on, where finding its chunks one by one
+    (each after its re-reads) would never let the rebuild start. `picks` (_probe_picks) are read
+    once each, PROBE_FETCHES at a time; `tick()` is called while reads are out (the fill's wait
+    lines). Fewer than 3 chunks to probe say nothing."""
+    if len(picks) < 3:
+        return False
+    pool = ThreadPoolExecutor(max_workers=PROBE_FETCHES, thread_name_prefix="promote-probe")
+    try:
+        futs = [pool.submit(_probe_chunk, reader, paths, start + k * chunk_size,
+                            min(chunk_size, end - (start + k * chunk_size)), digests[k]) for k in picks]
+        out, until = set(futs), _mono() + PROBE_S
+        while out and _mono() < until:
+            _done, out = _wait_futures(out, timeout=min(1.0, max(0.0, until - _mono())))
+            if out and tick is not None:
+                tick()
+        got = [f.result() if f.done() else "unknown" for f in futs]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    right, wrong = got.count("right"), got.count("wrong")
+    gone = _gone(right, wrong)
+    log.warning("probe of %d chunks after a gone one: %d right, %d wrong, %d unknown: %s", len(got), right,
+                wrong, len(got) - right - wrong, "the release is gone" if gone else "the release is still there")
+    return gone
+
+
 def recheck_chunk_verdict(row, reader, offset, manifest_dir, pauses=(0.0,)) -> str:
     """"right" when the chunk of the middle that holds `offset` reads right from the exact
     copy now: one read after each pause, checked against the chunk list. A bad_chunk from
@@ -2196,6 +2267,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         owned: set = set()
         unlisted: set = set()  # verified and written, not in the fill file yet (a rescue is watching)
         last_wait = 0.0
+        gone = False  # the release is gone (_probe_gone said so once): a stretch for all the rest
         # chunk -> when a read of it last came back with wrong bytes: its re-reads are under way. Players
         # are kept waiting meanwhile (wait lines): after TIERFS_FILL_STALL_S of no listing they read
         # the remote instead, and a stretch gone from Usenet then reaches them as zeros, or a test's
@@ -2209,6 +2281,12 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 return resc is not None and resc.active() and bool({idx - 1, idx + 1} & resc.owned())
             return ask
         listable = getattr(resc, "listable", None)
+
+        def wait_line():  # players keep waiting while a chunk is re-read, probed or a stretch rebuilt
+            nonlocal last_wait
+            if _mono() - last_wait >= STITCH_WAIT_LINE_S:
+                os.write(ffd, b"wait\n")
+                last_wait = _mono()
 
         def flush():
             # A chunk goes into the fill file once the chunks through the next video cue are verified:
@@ -2237,9 +2315,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 if owned - done and not resc.pending():  # never expected: chunks nobody will write
                     raise ChunkMismatch(start + min(owned - done) * chunk_size)
             rereading = any(i in suspect for i in busy.values())
-            if (rereading or (resc is not None and resc.pending())) and _mono() - last_wait >= STITCH_WAIT_LINE_S:
-                os.write(ffd, b"wait\n")  # players keep waiting while a chunk is re-read or a stretch rebuilt
-                last_wait = _mono()
+            if rereading or (resc is not None and resc.pending()):
+                wait_line()
             w = want() if want else None
             if w is not None and w != last_want:
                 last_want = w
@@ -2308,15 +2385,26 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                     off, type(e).__name__)
                         continue
                     if isinstance(e, ChunkMismatch):
-                        if resc is not None and (hot or resc.active()) and resc.take(idx):
-                            # no copy has it: the live stitch rebuilds the stretch around it
-                            log.warning("chunk at %d is gone from every copy; rebuilding its stretch", off)
-                            owned = resc.owned()
-                            done |= resc.finished()
-                            continue
+                        if resc is not None and (hot or resc.active()):
+                            if not gone and idx not in resc.owned():
+                                # this chunk, or the whole release? (asked once more for each chunk that is
+                                # not in a stretch, until the answer is "gone")
+                                gone = _probe_gone(reader, src.order(), _probe_picks(
+                                    idx, n_chunks, done | resc.owned() | set(busy.values())),
+                                    start, end, chunk_size, digests, wait_line)
+                            if gone:
+                                resc.seen(done)  # the rest is every chunk that is not local now
+                            if resc.take(idx, rest=gone):
+                                # no copy has it: the live stitch rebuilds the stretch around it
+                                log.warning("chunk at %d is gone from every copy; rebuilding its stretch", off)
+                                owned = resc.owned()
+                                done |= resc.finished()
+                                continue
                         if resc is not None and idx in resc.owned():
                             continue  # the rebuild writes it: this fetch's error is no one's
                         os.write(ffd, f"failed {off}\n".encode())
+                    elif resc is not None and idx in resc.owned():
+                        continue  # a read error of a chunk a rebuild took while it was out
                     raise
                 if idx in owned or (resc is not None and (idx in resc.owned() or idx in resc.finished())):
                     continue  # a rebuild took this chunk while it was out: the rebuild writes it
