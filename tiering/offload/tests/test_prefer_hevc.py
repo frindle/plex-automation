@@ -79,8 +79,9 @@ def test_starved_hevc_keeps_the_old_order():
 
 
 def test_resolution_still_comes_first():
-    assert pick(ROW, ("Movie.2020.1080p.WEB-DL.x265-AAA", 3 * GB),
-                ("Movie.2020.2160p.WEB-DL.H264-ZZZ", 15 * GB)) == "Movie.2020.2160p.WEB-DL.H264-ZZZ"
+    # the source's resolution before any other, HEVC or not
+    assert pick(ROW, ("Movie.2020.2160p.WEB-DL.x265-AAA", 8 * GB),
+                ("Movie.2020.1080p.WEB-DL.H264-ZZZ", 4 * GB)) == "Movie.2020.1080p.WEB-DL.H264-ZZZ"
 
 
 @pytest.mark.parametrize("own,size,title,lsize,expect", [

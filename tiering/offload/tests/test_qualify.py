@@ -211,16 +211,37 @@ def test_4k_source_with_only_1080p_left_is_a_marked_downgrade():
         s.close()
 
 
-def test_1080p_source_is_not_a_downgrade_and_prefers_4k():
-    s, ix = idx(("Movie.2020.1080p.WEB-DL-A", make_nzb(["hd@t"])),
-                ("Movie.2020.2160p.WEB-DL-B", make_nzb(["uhd@t"])))
+def test_1080p_source_keeps_a_1080p_restore_path_before_4k():
+    # a live rebuild can only cut the same picture size into the file a viewer plays
+    s, ix = idx(("Movie.2020.2160p.WEB-DL-B", make_nzb(["uhd@t"])),
+                ("Movie.2020.1080p.WEB-DL-A", make_nzb(["hd@t"])))
+    try:
+        row = {"release_name": "Movie.2020.1080p.X-GRP", "title": "Movie", "year": 2020}
+        sc = q.score_restore(row, ix, frozenset(IDS), stop_at=1)
+        assert sc["candidate"]["title"] == "Movie.2020.1080p.WEB-DL-A"
+        assert sc["best"] == 1080 and sc["downgrade"] is False
+    finally:
+        s.close()
+
+
+def test_1080p_source_with_only_4k_left_takes_it_and_is_no_downgrade():
+    s, ix = idx(("Movie.2020.2160p.WEB-DL-B", make_nzb(["uhd@t"])),
+                ("Movie.2020.720p.WEB-DL-C", make_nzb(["sd@t"])))
     try:
         row = {"release_name": "Movie.2020.1080p.X-GRP", "title": "Movie", "year": 2020}
         sc = q.score_restore(row, ix, frozenset(IDS), stop_at=1)
         assert sc["candidate"]["title"] == "Movie.2020.2160p.WEB-DL-B"
-        assert sc["downgrade"] is False
+        assert sc["count"] == 1 and sc["downgrade"] is False and sc["below_floor"] == 1
     finally:
         s.close()
+
+
+def test_nearest_first_order():
+    def order(src):
+        return sorted([480, 720, 1080, 2160], key=q._nearest_first(src))
+    assert order(1080) == [1080, 2160, 720, 480]
+    assert order(2160) == [2160, 1080, 720, 480]
+    assert order(0) == [2160, 1080, 720, 480]  # an unknown source: highest first
 
 
 def test_same_release_other_indexer_same_nzb_does_not_count_but_different_nzb_does():
