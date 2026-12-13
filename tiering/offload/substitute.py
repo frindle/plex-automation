@@ -1442,6 +1442,10 @@ def _thread(fn):
 
 _hashing: set = set()
 _hashing_mu = threading.Lock()
+# Set when the process is asked to stop (the runner's SIGTERM): every hash build, whichever thread
+# runs it, ends at its next chunk and leaves its manifest pending for the next start. Without it
+# a build reading a whole file through the mount held the runner's shutdown until it was killed.
+STOP = threading.Event()
 
 
 def hash_build(db, nid, d: Deps, *, stop: threading.Event | None = None) -> bool | None:
@@ -1512,7 +1516,7 @@ def _hash_build(db, nid, d, stop):
         _stub_part(row["stub_path"], 0, head, row["head_b3"], sha, "head")
         checked = 0
         while off < mid_end:
-            if stop is not None and stop.is_set():
+            if STOP.is_set() or (stop is not None and stop.is_set()):
                 return False
             if len(sums) - checked >= HASH_RECHECK_CHUNKS:
                 checked = len(sums)
@@ -1567,6 +1571,13 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
     """The one switch target: pick the release, import it, make it the row's file. This is the
     `restore` callable `switch_live` and `auto_switch` take (signature `(db, row, apply, keep_name)`
     via `make_restore`). A failure changes nothing and its reason says why the player was left."""
+    if apply and row.get("state") == "whole" and row.get("lib_path") and d.open_holders is not None:
+        # a local file someone is reading is never swapped (build checks again before and after
+        # the fetch). Asked first, so a retry while a viewer holds it costs no indexer search,
+        # grab or import: the runner asks again every minute for as long as the file stays open
+        lib, why = ops._resolve_lib(row["lib_path"], d.path_map)
+        if not why and _local_open(lib, d):
+            return ops.Result(False, row["state"], int(row.get("step") or 0), LOCAL_OPEN)
     pick = choose(db, row, d, apply)
     said = {"why": pick.get("why") or {}, "rejected": (pick.get("rejected") or [])[:MAX_NAMED]}
     if not pick["ok"]:
