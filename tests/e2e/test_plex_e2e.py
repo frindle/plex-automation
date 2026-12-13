@@ -267,26 +267,59 @@ class LtSourceBytes(unittest.TestCase):
             self.assertEqual(e.torn_blocks(row, {0: [h(good)], mib: [h(good), h(old)]}, 2 * mib), [mib])
             self.assertIsNone(e.torn_blocks({"state": "offloaded", "lib_path": p}, {0: [h(good)]}, 2 * mib))
 
-    def test_the_sampler_reads_every_block_of_the_stretch(self):
-        import tempfile
+    def test_the_sampler_reads_every_block_through_the_server_once_the_rebuild_started(self):
+        import hashlib
+        from unittest import mock
         import plex_e2e as e
         mib = e.MIB
-        with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "f.mkv")
-            with open(p, "wb") as f:
-                f.write(b"a" * (2 * mib + 10))
-            halt, blocks, errs = threading.Event(), {}, []
-            t = threading.Thread(target=e.sample_stretch, args=(p, 0, 2 * mib + 10, halt, blocks, errs, mib, 0.01))
+        data = b"a" * (2 * mib + 10)
+        calls, go = [], threading.Event()
+
+        def fake_read(plex, key, start, length, out, client):  # the server answers a range of the part
+            calls.append((key, start, length))
+            b = data[start:start + length]
+            out.update(status=206, n=len(b), sha=hashlib.sha256(b).hexdigest())
+
+        halt, blocks, errs = threading.Event(), {}, []
+        with mock.patch.object(e, "_range_read", fake_read):
+            t = threading.Thread(target=e.sample_stretch, args=(None, "/library/parts/1/2/file.mkv", 0, len(data), halt,
+                                                                blocks, errs, go.is_set, mib, 0.01))
             t.start()
-            for _ in range(200):
+            halt.wait(0.05)
+            self.assertEqual(calls, [])  # nothing is read before the rebuild started
+            go.set()
+            for _ in range(500):
                 if len(blocks) == 3:
                     break
                 halt.wait(0.01)
             halt.set()
-            t.join(5)
-            self.assertEqual(sorted(blocks), [0, mib, 2 * mib])
-            self.assertEqual(errs, [])
+            t.join(10)
+        self.assertEqual(sorted(blocks), [0, mib, 2 * mib])
+        self.assertEqual(blocks[2 * mib][0], hashlib.sha256(b"a" * 10).hexdigest())
+        self.assertTrue(all(k == "/library/parts/1/2/file.mkv" for k, _, _ in calls))
+        self.assertEqual(errs, [])
 
+    def test_a_sampler_read_the_server_did_not_answer_with_the_range_is_an_error_not_a_block(self):
+        from unittest import mock
+        import plex_e2e as e
+        mib = e.MIB
+
+        def whole_file(plex, key, start, length, out, client):  # range ignored: 200 from byte 0
+            out.update(status=200, n=length, sha="x")
+
+        halt, blocks, errs = threading.Event(), {}, []
+        with mock.patch.object(e, "_range_read", whole_file):
+            t = threading.Thread(target=e.sample_stretch, args=(None, "k", 0, mib, halt, blocks, errs, lambda: True,
+                                                                mib, 0.01))
+            t.start()
+            for _ in range(500):
+                if errs:
+                    break
+                halt.wait(0.01)
+            halt.set()
+            t.join(10)
+        self.assertEqual(blocks, {})
+        self.assertIn("200", errs[0])
 
 if __name__ == "__main__":
     unittest.main()

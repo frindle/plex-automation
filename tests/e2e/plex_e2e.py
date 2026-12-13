@@ -1990,21 +1990,26 @@ def lt_runs(env):
     return out
 
 
-def sample_stretch(path, lo, hi, stop, blocks, errors, step=MIB, pause=1.0):
-    """Read [lo, hi) of `path` (the library file: tierfs serves it while the row is offloaded) in `step`
-    blocks, pass after pass until `stop` is set, as the converting server reads it. blocks[offset] collects the
-    sha256 of every read of that block; errors, the reads that failed."""
+def sample_stretch(plex, key, lo, hi, stop, blocks, errors, ready, step=MIB, pause=1.0):
+    """Read [lo, hi) of a part through the server (`key`, the part's path) in `step` blocks, pass after pass
+    from the time ready() is true until `stop` is set. The server is a player to tierfs, so it gets what a
+    converting or playing server gets: the bytes the promote and the live stitch wrote. (A process of ours
+    reading the library file is an unlisted reader, served from the remote: the old release's bytes, which
+    the test-dead stretch only pretends are gone, so it could never match the rebuilt file.) It starts once the
+    rebuild has (ready): reading the stretch earlier would ask tierfs for it ahead of the conversions.
+    blocks[offset] collects the sha256 of every whole read of that block; errors, the reads that failed."""
+    while not stop.is_set() and not ready():
+        stop.wait(5)
     while not stop.is_set():
         for off in range(lo, hi, step):
             if stop.is_set():
                 return
-            try:
-                with open(path, "rb") as f:
-                    f.seek(off)
-                    raw = f.read(min(step, hi - off))
-                blocks.setdefault(off, []).append(hashlib.sha256(raw).hexdigest())
-            except OSError as e:
-                errors.append(f"{type(e).__name__} at {off}")
+            n, out = min(step, hi - off), {}
+            _range_read(plex, key, off, n, out, "e2e-harness-sampler")
+            if out.get("status") == 206 and out.get("n") == n:
+                blocks.setdefault(off, []).append(out["sha"])
+            else:
+                errors.append(f"{out.get('error') or out.get('status')} ({out.get('n')} of {n} bytes) at {off}")
         stop.wait(pause)
 
 
@@ -2053,7 +2058,7 @@ def sc_lt():
                 scn, _part(md, size) is not None and dur_s > 0, f"Plex has a part of row {id[:8]}'s size and a duration"):
             return
         rows[id] = {"row": row, "dur_s": dur_s, "from_s": _ms_at(md, row, lo) / 1000, "to_s": _ms_at(md, row, hi) / 1000,
-                    "mib": (hi - lo) >> 20}
+                    "mib": (hi - lo) >> 20, "key": _part(md, size)["key"], "size": size}
     d = os.environ.get("E2E_LT_DIR") or "/state/sync-test"
     os.makedirs(d, exist_ok=True)
     need = 0
@@ -2085,14 +2090,21 @@ def sc_lt():
                         "transcode": {}, "n": 0, "fetch_err": "", "resumes": 0, "secs": int(time.time() - t0)}
 
     threads = [threading.Thread(target=one, args=(r,), daemon=True) for r in runs]
-    # a re-encoded result decodes clean whatever the transcoder read, so the bytes tierfs serves for each
-    # stretch are sampled beside the conversions and compared with the rebuilt file afterwards
+    # a re-encoded result decodes clean whatever the transcoder read, so the bytes tierfs serves a player for
+    # each stretch, and 8 MiB each side (a rebuild that rewrote bytes a player already had would tear there),
+    # are sampled beside the conversions and compared with the rebuilt file afterwards
     halt = threading.Event()
+
+    def started(id):
+        return lambda: any(str(j.get("id") or "")[:8] == id[:8] and (j.get("kind") or j.get("type")) ==
+                           "live_rebuild_started" for j in alerts_since(t0))
+
     for id, rw in rows.items():
         lo, hi = _dead_span(id)
+        lo, hi = max(0, lo - 8 * MIB), min(rw["size"], hi + 8 * MIB)
         rw.update(hi=hi, blocks={}, errors=[])
-        rw["sampler"] = threading.Thread(target=sample_stretch, args=(rw["row"].get("lib_path") or "", lo, hi, halt,
-                                                                     rw["blocks"], rw["errors"]), daemon=True)
+        rw["sampler"] = threading.Thread(target=sample_stretch, args=(plex, rw["key"], lo, hi, halt, rw["blocks"],
+                                                                     rw["errors"], started(id)), daemon=True)
     for t in threads + [rw["sampler"] for rw in rows.values()]:
         t.start()
     for t in threads:
@@ -2147,7 +2159,8 @@ def sc_lt():
         rw = rows[id]
         bad = torn_blocks(r, rw["blocks"], rw["hi"]) if r else None
         check(scn, bool(rw["blocks"]) and bad is not None and not bad,
-              f"row {id[:8]}: the bytes tierfs served for the lost stretch while the conversions ran ({len(rw['blocks'])} "
+              f"row {id[:8]}: the bytes the server got for the lost stretch and 8 MiB each side while the conversions "
+              f"ran ({len(rw['blocks'])} "
               f"block(s) read, {len(rw['errors'])} failed read(s)) equal the rebuilt file"
               f"{'; differing blocks at MiB ' + str([o >> 20 for o in bad[:5]]) if bad else ''}"
               f"{'; no block was read or the file on disk is not there to compare' if not rw['blocks'] or bad is None else ''}")
