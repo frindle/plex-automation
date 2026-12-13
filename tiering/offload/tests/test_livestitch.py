@@ -1163,11 +1163,15 @@ def _repl_plan(a, rep, work):
     return S
 
 
-def _run(r):
+def _run(r, s=10.0):
+    """take the stretch and let the rescue finish; the caller checks how it ended"""
     try:
         assert r.take(4)
         r.seen(set(range(14)) - {4})
-        _wait(r)
+        t = time.monotonic() + s
+        while r.pending() and time.monotonic() < t:
+            time.sleep(0.02)
+        assert not r.pending()
     finally:
         r.close()
 
