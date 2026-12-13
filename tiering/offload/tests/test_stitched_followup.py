@@ -105,6 +105,16 @@ def test_a_promoting_row_keeps_its_pending_entry(tmp_path, monkeypatch):
     assert OLD in pending(h) and h.calls == []
 
 
+def test_a_promoting_row_still_at_was_keeps_its_pending_entry(tmp_path, monkeypatch):
+    # the promote queued the follow-up and has not yet kept the stitched hash
+    w = local_world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    _set_state(h, w, state="promoting", sha256=WAS)
+    queue(h)
+    settle(h)
+    assert OLD in pending(h) and h.calls == []
+
+
 def test_a_title_in_the_hot_set_is_not_replaced_yet(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
     h = runner_for(tmp_path, monkeypatch, w)

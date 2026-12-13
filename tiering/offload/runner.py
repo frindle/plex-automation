@@ -3133,8 +3133,10 @@ class Runner:
         gone = []
         for id, ent in pend.items():
             row = self.state.get(db, id)
+            # a promoting row still at `was` is a promote between queueing its follow-up and
+            # keeping the stitched hash: the entry stays for it
             if row is None or row["state"] not in ("whole", "offloaded", "failed", "promoting") \
-                    or row.get("sha256") == ent.get("was"):
+                    or (row.get("sha256") == ent.get("was") and row["state"] != "promoting"):
                 gone.append(id)
         if gone:
             self._stitched_drop(db, gone)
