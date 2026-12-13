@@ -209,7 +209,8 @@ def test_a_rebuild_that_gives_up_with_nothing_written_only_fails_its_dead_chunk(
     r = env.promote(FakeReader(env.data, corrupt_at=dead + 10), urgent=lambda: True, rescue=fake)
     assert not r.ok and r.state == "failed"
     lines = _fill(env).split("\n")[:-1]
-    assert lines[-1] == f"failed {dead}" and set(lines[:-1]) <= {str(row["head_len"])}  # chunk 0 stands
+    # chunk 0 stands; wait lines went out while the dead chunk was re-read
+    assert lines[-1] == f"failed {dead}" and set(lines[:-1]) - {"wait"} <= {str(row["head_len"])}
 
 
 def test_a_rebuild_that_fails_after_its_last_chunk_was_listed_fails_the_file_as_a_chunk_mismatch(env):
