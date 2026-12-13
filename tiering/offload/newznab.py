@@ -37,6 +37,7 @@ import hashlib
 import http.client
 import io
 import json
+import logging
 import os
 import re
 import ssl
@@ -52,6 +53,8 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, field, replace
+
+log = logging.getLogger(__name__)
 
 NZB_MAX = 100 * 1024 * 1024
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -721,6 +724,7 @@ class NewznabClient:
         self._opener.addheaders = [("User-Agent", USER_AGENT)]
         self.grabs = 0
         self.searches = 0
+        self._said: dict[int, str] = {}  # indexer place -> why a search last skipped it
 
     # -- persistence (optional): the budgets must outlive a restart of the runner
     #
@@ -1190,19 +1194,32 @@ class NewznabClient:
         out = SearchResult()
         out.total = len(self.indexers)
         waiting = 0  # failed only because it is dropped, out of budget or rate limited
-        for ix in self.indexers:
+        for n, ix in enumerate(self.indexers, 1):
             try:
                 out.extend(self.search_indexer(ix, **kw))
-            except (IndexerDropped, SearchBudgetSpent, RateLimited):
+            except (IndexerDropped, SearchBudgetSpent, RateLimited) as e:
                 out.failed += 1
                 waiting += 1
-            except NewznabError:
+                self._skipped(n, e)
+            except NewznabError as e:
                 out.failed += 1
+                self._skipped(n, e)
+            else:
+                self._said.pop(n, None)
         if out.failed == out.total:
             if waiting == out.total:
                 raise IndexersUnavailable("every indexer is dropped, out of budget or rate limited")
             raise NewznabError("all indexers failed")
         return out
+
+    def _skipped(self, n: int, e: NewznabError) -> None:
+        """Log an indexer a search skipped, once until its reason changes or it answers again.
+        It is named by its place in NEWZNAB_INDEXERS, never by its name."""
+        why = type(e).__name__
+        if self._said.get(n) != why:
+            self._said[n] = why
+            log.warning("indexer %d of %d skipped: %s (%s); searches are partial until it answers",
+                        n, len(self.indexers), why, e)
 
     def _parse(self, ix: Indexer, raw: bytes) -> list[Release]:
         try:

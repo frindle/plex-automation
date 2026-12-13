@@ -255,6 +255,23 @@ def test_an_indexers_own_search_cap_skips_only_that_indexer():
     assert [r.indexer for r in second] == ["one"]
 
 
+def test_a_skipped_indexer_is_logged_once_by_its_place_not_its_name(caplog):
+    rel = {"g1": {"title": "Movie.2020.1080p-A", "nzb": make_nzb(["a@x"])}}
+    s1, s2 = FakeNewznab(rel), FakeNewznab(rel)
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", s1.url, "nzkey"),
+                              nz.Indexer("hidden-name", s2.url, "nzkey", search_budget=1)], search_budget=5)
+        with caplog.at_level("WARNING", logger=nz.log.name):
+            for _ in range(3):
+                c.search(title="Movie", imdb_id="tt1")
+    finally:
+        s1.close()
+        s2.close()
+    said = [r.getMessage() for r in caplog.records if r.name == nz.log.name]
+    assert len(said) == 1 and "indexer 2 of 2 skipped: SearchBudgetSpent" in said[0]
+    assert "hidden-name" not in caplog.text and s2.url not in caplog.text and "nzkey" not in caplog.text
+
+
 def test_an_indexers_own_grab_cap_replaces_the_default():
     rel = {f"g{i}": {"title": f"Movie.2020.1080p-{i}", "nzb": make_nzb([f"{i}@x"])} for i in range(3)}
     s = FakeNewznab(rel)
