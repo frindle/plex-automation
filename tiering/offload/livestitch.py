@@ -772,7 +772,7 @@ class Rescue:
         try:
             # the release to rebuild from first: its search, import and probe take minutes, and
             # the promote spends that time filling what the stretch reads around it (`need`)
-            self._source()
+            self._first_source()
             while not self._stop.is_set():
                 w = self._want() if self._want else None  # the stretch a viewer waits at goes first
                 with self._cv:
@@ -1077,6 +1077,29 @@ class Rescue:
                 self._serve = _Serve(reader, remote, size, cache, self._floor)
                 self._src = (reader, remote)
         return self._src
+
+    def _first_source(self):
+        """the pick before any stretch is planned, tried again as a pick inside a rebuild is (_again):
+        RETRY_PAUSES, then the longest pause, PICK_TRIES rounds in all; only then does its error stand"""
+        n, per = 0, 1 + len(RETRY_PAUSES)
+        while True:
+            try:
+                return self._source()
+            except (_Stopped, RescueError):
+                raise
+            except Exception as e:  # noqa: BLE001  # an indexer or an import that may answer later
+                if self._stop.is_set():
+                    raise _Stopped() from None
+                n += 1
+                why = f"{type(e).__name__}: {e}"[:200]
+                self.failures.append(why)
+                if n >= PICK_TRIES * per:
+                    raise
+                pause = RETRY_PAUSES[min((n - 1) % per, len(RETRY_PAUSES) - 1)]
+                log.warning("live stitch of %s: no release to rebuild from yet (%s); picking again in %.0f s",
+                            self.id[:8], why, pause)
+                if self._stop.wait(pause):
+                    raise _Stopped() from None
 
     def _again(self, job, e):
         """The stretch's rebuild failed with e. It is not left there while anything is left to try
