@@ -121,6 +121,18 @@ func (h *handle) wantNow() {
 	h.noteWant(h.m.HeadLen)
 }
 
+// anyHeld reports whether a chunk in [first, last] is held back by the live stitch. A read of
+// one never goes to the remote, whether the runner is paused, restarting or silent: the remote
+// copy of the stretch is gone or is not the rebuilt bytes, and the rebuild comes back.
+func (h *handle) anyHeld(first, last int64) bool {
+	for c := first; c <= last; c += h.ck.size {
+		if h.fill.isHeld(c) {
+			return true
+		}
+	}
+	return false
+}
+
 // firstMissing returns the start of the first chunk in [first, last] that the
 // fill file does not list yet.
 func (h *handle) firstMissing(first, last int64) (int64, bool) {
@@ -271,12 +283,20 @@ func (h *handle) switchStub(from *os.File) bool {
 	return true
 }
 
+// holdLook is how stale the fill listing may be when a read of a listed chunk is let through.
+const holdLook = 20 * time.Millisecond
+
 // longWait: a player read that waits this long for the promote is logged (a stall the viewer may see).
 const longWait = 3 * time.Second
 
 // waitChunks waits until the fill listing has every chunk in [first, last], for reads of f.
 // errStubMoved: the stub path names another file than f, so the listing is no guide to f.
 func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n int64) error {
+	// A hold line may have come since the listing was read: look again before a listed chunk is served
+	// (not when the promote is over and the stub is whole).
+	if !h.allDone.Load() {
+		h.fill.refreshEvery(time.Now(), holdLook)
+	}
 	if _, miss := h.firstMissing(first, last); !miss {
 		return nil
 	}
@@ -286,7 +306,7 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		return nil
 	}
 	srv := h.srv
-	if srv.runnerPaused() {
+	if srv.runnerPaused() && !h.anyHeld(first, last) {
 		// No promote will start: skip the wait. The want still goes out for a runner that resumes.
 		if miss, ok := h.firstMissing(first, last); ok {
 			h.sendWant(miss, true)
@@ -294,7 +314,7 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		srv.m.PausedRemote.Add(1)
 		return errFillStalled
 	}
-	if sa := h.stalledAt.Load(); sa != 0 && time.Since(time.Unix(0, sa)) < stallMemory && !h.fill.lastProgress().After(time.Unix(0, sa)) {
+	if sa := h.stalledAt.Load(); sa != 0 && time.Since(time.Unix(0, sa)) < stallMemory && !h.fill.lastProgress().After(time.Unix(0, sa)) && !h.anyHeld(first, last) {
 		// The promote was found stalled a moment ago and has listed nothing since: do not wait it
 		// out again. The want still goes out, so a runner that comes back picks it up.
 		if miss, ok := h.firstMissing(first, last); ok {
@@ -345,14 +365,15 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		if lp := h.fill.lastProgress(); lp.After(since) {
 			since = lp
 		}
-		if nf := srv.cfg.NoFill; nf > 0 && nf < srv.cfg.WaitTimeout && time.Since(start) >= nf && !h.fillFileExists() {
+		held := h.anyHeld(first, last)
+		if nf := srv.cfg.NoFill; !held && nf > 0 && nf < srv.cfg.WaitTimeout && time.Since(start) >= nf && !h.fillFileExists() {
 			// No promote has started (the runner is down). Like a stall, and remembered the same
 			// way until the fill file lists chunks.
 			srv.m.FillStalls.Add(1)
 			h.stalledAt.Store(time.Now().UnixNano())
 			return errFillStalled
 		}
-		if st := srv.cfg.FillStall; st > 0 && st < srv.cfg.WaitTimeout && time.Since(since) >= st {
+		if st := srv.cfg.FillStall; !held && st > 0 && st < srv.cfg.WaitTimeout && time.Since(since) >= st {
 			srv.m.FillStalls.Add(1)
 			h.stalledAt.Store(time.Now().UnixNano())
 			return errFillStalled
