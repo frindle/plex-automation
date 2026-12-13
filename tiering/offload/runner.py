@@ -105,6 +105,7 @@ WEEKLY_RETRY = 3600.0  # after a failed weekly check, wait this long before tryi
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
 MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker checked at most this often
+READER_CHECK_TTL = 20.0  # the open-reader scan of a promoting file is reused this long
 WATCHED_TTL = 600.0  # a file counts as watched this long after its last want or live-session sighting
 YIELD_POLL = 0.5  # a paused promote or demote looks this often for the watched promotes to end
 HEAD_FRAC = 0.20  # the head kept on disk is at least this share of the file ...
@@ -829,10 +830,12 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
 
     substitute = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
-        def substitute(db, row, apply, keep_name=True):
+        def substitute(db, row, apply, keep_name=True, plex_idle=None):
             # clients and the substitute's deps are built on use, like restore's
             from . import substitute as sub
             d = wiring.substitute_deps(cfg, short_lived=short_lived)
+            if plex_idle is not None and hasattr(d, "plex_idle"):
+                d.plex_idle = plex_idle  # asked again by the build before the swap is committed
             return sub.make_restore(d)(db, row, apply, keep_name)
 
     hash_resume = None
@@ -990,6 +993,8 @@ class Runner:
         self.flag_seq = 0  # last events row read for weekly flags
         self.want_last: dict = {}  # id -> start of the last wanted attempt (kept in kv)
         self.want_off: dict = {}  # id -> newest offset a player waits at
+        self.reader_stub: dict = {}  # id -> stub path of a running promote (for the open-reader check)
+        self.reader_seen: dict = {}  # id -> (time, a reader holds the stub open)
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
         self.durations: dict = {}  # id -> play time in ms, from Plex (sets the head)
         self.tail_events: list = []  # bad_chunk and slot_timeout events for the pass
@@ -3089,7 +3094,9 @@ class Runner:
                     self._kv_set(db, "replace_next", mark(self._kv_get(db, "replace_next", {})))
             log.warning("background replace %s (%s)", id, why)
             with self._grab(db, id):
-                res = self.deps.substitute(db, row, True)
+                kw = {"plex_idle": lambda: self._plex_idle(row)} \
+                    if _takes(self.deps.substitute, "plex_idle") else {}
+                res = self.deps.substitute(db, row, True, **kw)
         except Exception as e:  # noqa: BLE001
             log.error("background replace %s raised %s", id, type(e).__name__)
             self._once("background_replace_failed", id, why=why, reason=type(e).__name__)
@@ -3122,7 +3129,7 @@ class Runner:
         gone = []
         for id, ent in pend.items():
             row = self.state.get(db, id)
-            if row is None or row["state"] not in ("whole", "offloaded", "failed") \
+            if row is None or row["state"] not in ("whole", "offloaded", "failed", "promoting") \
                     or row.get("sha256") == ent.get("was"):
                 gone.append(id)
         if gone:
@@ -3133,6 +3140,11 @@ class Runner:
             with self.mu:
                 if id in gone or id in self.stitching or id in self.replacing \
                         or id in self.promote_running or id in self.demote_running:
+                    continue
+                # a title in the hot set (played lately, in progress) would only be promoted
+                # straight back: the entry stays pending until it leaves the set
+                rk = (self.state.get(db, id) or {}).get("rating_key")
+                if rk is not None and rk in self.desired_rks:
                     continue
                 if not self._replace_due(db, id):
                     continue
@@ -3377,6 +3389,8 @@ class Runner:
                 continue
             if not cur or cur["state"] != "offloaded":
                 continue  # retired by a later substitute, or failed: its file is not fetched
+            if not cur.get("lib_path"):
+                continue  # not linked yet: the local swap in progress owns its hash build
             self.hash_resumed.add(id)
 
             def run(id=id):
@@ -3472,12 +3486,34 @@ class Runner:
     def _is_watched(self, id, now=None) -> bool:
         """Someone is watching this file (call with self.mu held or not: a dict read)."""
         t = self.watched.get(id)
-        return t is not None and (now if now is not None else self.clock()) - t < WATCHED_TTL
+        if t is not None and (now if now is not None else self.clock()) - t < WATCHED_TTL:
+            return True
+        return self._reader_open(id)
+
+    def _reader_open(self, id) -> bool:
+        """A reader (a download, a converted download, a copy: no Plex session, and no want while
+        it stays behind the fill) still has the file open through tierfs, which holds the stub
+        open for each reader handle. Only for a running promote; the scan is reused for
+        READER_CHECK_TTL. Not sure counts as open. Never call with self.mu held."""
+        stub = self.reader_stub.get(id)
+        if not stub or self.deps.open_holders is None:
+            return False
+        now = self.clock()
+        seen = self.reader_seen.get(id)
+        if seen is not None and now - seen[0] < READER_CHECK_TTL:
+            return seen[1]
+        try:
+            held = bool(self.deps.open_holders(stub))
+        except Exception:  # noqa: BLE001
+            held = True
+        self.reader_seen[id] = (now, held)
+        return held
 
     def _watched_running(self, but=None) -> bool:
         now = self.clock()
         with self.mu:
-            return any(o != but and self._is_watched(o, now) for o in self.promote_running)
+            running = [o for o in self.promote_running if o != but]
+        return any(self._is_watched(o, now) for o in running)
 
     def _yield_to_watched(self, id=None):
         """Block while a promote someone is watching runs, unless `id` is watched too.
@@ -4036,7 +4072,10 @@ class Runner:
                 self.disk[r["id"]] = d
                 usable.append(r)
         dcands = usable
-        block = self._demote_block(now, promotes_planned=bool(pjobs))
+        # a promote sitting in its retry delay (or held as lost) cannot start: it must not block demotes
+        block = self._demote_block(now, promotes_planned=any(
+            self.retry_after.get(r["id"], 0) <= now and r["id"] not in self.lost_hold
+            for _, r in pjobs))
         n = self._tonight(now)
         tried = n.setdefault("tried", []) if n is not None else []
         with self.mu:  # nzb_/import_unsure rows wait out their retry delay
@@ -4247,6 +4286,7 @@ class Runner:
                     log.info("promote %s waits for the substitute's hash build", id)
                 return
             log.info("promote start %s%s", id, " (wanted)" if wanted else "")
+            self.reader_stub[id] = cur.get("stub_path")
             kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._is_watched(id),
                   "pause": lambda: self._yield_to_watched(id)}
             res = self.deps.promote(db, cur, True, **{k: v for k, v in kw.items()
@@ -4263,6 +4303,8 @@ class Runner:
                 self.promote_started.pop(id, None)
                 self.want_off.pop(id, None)
                 self.watched.pop(id, None)
+                self.reader_stub.pop(id, None)
+                self.reader_seen.pop(id, None)
 
     def _after(self, db, id, what, res):
         if not str(res.reason or "").startswith(BUSY_PREFIX):

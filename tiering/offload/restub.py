@@ -31,7 +31,7 @@ import time
 
 import blake3
 
-from . import ops, paths
+from . import livestitch, ops, paths
 from . import state as st
 
 log = logging.getLogger("tiering.restub")
@@ -139,9 +139,15 @@ def _stub_problem(stub, man) -> str:
     if ls.st_size != man["size"]:
         return f"wrong size {ls.st_size}"
     try:
-        if ops._b3_range(stub, 0, man["head_len"]) != man["head_b3"]:
+        # a live-stitched stub carries patches (cues) in its ends: hash with the original bytes put back
+        try:
+            undo = sorted(livestitch.undo(stub, man["id"])) or None
+        except (KeyError, TypeError, ValueError):  # an unreadable record: judged without it
+            undo = None
+        if ops._b3_range(stub, 0, man["head_len"], undo=undo) != man["head_b3"]:
             return "head does not match"
-        if ops._b3_range(stub, man["size"] - man["tail_len"], man["tail_len"]) != man["tail_b3"]:
+        if ops._b3_range(stub, man["size"] - man["tail_len"], man["tail_len"],
+                         undo=undo) != man["tail_b3"]:
             return "tail does not match"
     except (OSError, ops.OpsError) as e:
         return f"unreadable: {type(e).__name__}"
@@ -296,6 +302,9 @@ def _build_stub(reader, plan) -> None:
         # the old stub's fill file says which chunks of ITS middle are on disk; the rebuilt stub
         # has none, so the stale file goes first: a crash between the two then only means a
         # refill, never a stub that claims chunks it does not hold
+        # its live-stitch record goes first too: it marks stretches of the old stub as rebuilt,
+        # and a fill that trusted it would skip them and leave holes of zeros
+        livestitch.drop(stub, plan["man"]["id"])
         if plan.get("fill"):
             ops._rm(plan["fill"])
         os.rename(tmp, stub)
