@@ -2061,6 +2061,10 @@ MISMATCH_PAUSES = (2.0, 10.0, 30.0)  # waits before the re-reads of a chunk that
 # goes on, and each neighbour that sat out the whole ladder (about 45 s) kept the stretch growing
 # and its plan waiting while the viewer came closer. The first gone chunk still gets the ladder.
 QUICK_PAUSES = (2.0,)
+# the wrong read of a chunk at which a rescue picks its release while someone watches (warm): the
+# re-reads (MISMATCH_PAUSES, about 45 s) and the probe of the release take a minute, and the pick
+# another minute or more (12-13 L smoke: 74 s, while tierfs held a player's read 62 s)
+WARM_AT = 2
 
 
 def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
@@ -2276,10 +2280,16 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         # the remote instead, and a stretch gone from Usenet then reaches them as zeros, or a test's
         # original bytes next to rebuilt ones (smoke LD: a download that matched neither).
         suspect: dict = {}
+        wrong_n: dict = {}  # chunk -> its wrong reads so far
 
         def quick(idx):  # asked at each wrong read of chunk idx
             def ask():
                 suspect[idx] = _mono()
+                wrong_n[idx] = wrong_n.get(idx, 0) + 1
+                if wrong_n[idx] == WARM_AT and resc is not None and urgent is not None and urgent():
+                    warm = getattr(resc, "warm", None)
+                    if warm is not None:
+                        warm()  # returns at once: the pick runs in the rescue's thread
                 # a neighbour of a stretch being rebuilt: one re-read, not the ladder
                 return resc is not None and resc.active() and bool({idx - 1, idx + 1} & resc.owned())
             return ask

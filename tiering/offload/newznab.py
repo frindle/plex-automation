@@ -1411,6 +1411,26 @@ def _subject_name(subject: str) -> str:
 _SAMPLE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])")
 
 
+def nzb_named_resolution(raw: bytes) -> int:
+    """The resolution an NZB's names say: its head's name and its files' subjects (par2s and
+    samples aside), when each of them that says one says the same; 0 when none says one, they
+    disagree, or the bytes are no NZB. Obfuscated names say nothing."""
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return 0
+    ns = root.tag[1:].split("}", 1)[0] if root.tag.startswith("{") else ""
+    q = (lambda t: f"{{{ns}}}{t}") if ns else (lambda t: t)
+    names = [m.text or "" for h in root.findall(q("head")) for m in h.findall(q("meta"))
+             if (m.get("type") or "").lower() == "name"]
+    for f in root.findall(q("file")):
+        n = _subject_name(f.get("subject") or "")
+        if ".par2" not in n.lower() and not _SAMPLE.search(n.lower()):
+            names.append(n)
+    said = {r for r in map(parse_resolution, names) if r}
+    return said.pop() if len(said) == 1 else 0
+
+
 def _same_key(subject: str) -> str:
     return _title_key(re.sub(r"\.(?:mkv|mp4|avi|m4v|ts|rar|r\d\d|par2|nfo|sfv|\d{3})\b", " ",
                              _subject_name(subject).lower()))

@@ -55,6 +55,7 @@ import blake3
 
 from . import ops
 from . import probe as probe_mod
+from .newznab import nzb_named_resolution
 from . import qualify
 from . import state as st
 
@@ -419,6 +420,15 @@ def sweep_imports(db, d: Deps) -> int:
     return n
 
 
+_RES_CLASSES = (2160, 1080, 720)
+
+
+def _other_res(named: int, ours: int) -> bool:
+    """an NZB whose names say another resolution class than the source's: same_cut always
+    refuses those. Unsaid or unknown on either side refuses nothing."""
+    return named in _RES_CLASSES and ours in _RES_CLASSES and named != ours
+
+
 def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
@@ -515,6 +525,11 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
                 dead_planned = True  # a live rebuild tried it and gave up on it
                 why["tried live already"] = 1
                 rejected.append({"title": "the planned alternative", "why": "tried live already"})
+            elif d.probe and _other_res(nzb_named_resolution(raw), qualify.source_resolution(row)):
+                # same_cut would refuse it after its import (12-13 L smoke: 11 s while a viewer waited)
+                dead_planned = True
+                why["another resolution by its name"] = 1
+                rejected.append({"title": "the planned alternative", "why": "another resolution by its name"})
             else:
                 v = stat(raw, "the planned alternative")
                 no = accept(None, raw) if v == "ok" and d.probe else None

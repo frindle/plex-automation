@@ -165,6 +165,13 @@ _ENC_CACHE: dict = {}  # codec -> (monotonic time, (encoder, preset))
 ENC_RECHECK_S = 60.0  # the GPU is shared (Plex transcodes on it too): look again this often
 GPU_TRIES = 3  # a GPU encode of a piece that fails is tried this many times in all,
 GPU_WAIT_S = 5.0  # this far apart (a busy GPU frees its encode sessions as transcodes end)
+HEVC = "V_MPEGH/ISO/HEVC"
+# An HEVC picture up to this size is rebuilt by libx265 with the original's SPS (stitch.share_sps): Plex's
+# GPU transcode stops at an SPS that changes mid-stream (exit 218 in a live test, 12-12), and the GPU's
+# encoder cannot write the original's. Its intervals encode side by side (stitch.enc_intervals): about
+# 3x realtime at 1080p on the host (12-13). A larger picture is too slow so and goes to the GPU.
+X265_LIVE_MAX_PX = 1920 * 1088
+X265_LIVE_PRESET = "superfast"  # 0.93x realtime per encode, ultrafast 1.10x (12-13): the better picture
 
 
 def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
@@ -181,8 +188,18 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
         except (OSError, subprocess.SubprocessError):
             ok = False
         hit = _ENC_CACHE[codec] = (now(), (gpu, None) if ok else
-                                   (("libx265", "veryfast") if hevc else ("libx264", "veryfast")))
+                                   (("libx265", X265_LIVE_PRESET) if hevc else ("libx264", "veryfast")))
     return hit[1]
+
+
+def live_encoder(codec: str, w: int, h: int, pick=None) -> tuple:
+    """(encoder, preset, encoder when the SPS cannot be kept) of a live rebuild: libx265 first for an
+    HEVC picture up to X265_LIVE_MAX_PX, so the stretch keeps the original's SPS; the GPU's encoder when
+    it cannot (the stretch then has its own sets either way) or for anything else, the CPU's without one"""
+    enc, preset = (pick or pick_encoder)(codec)
+    if codec == HEVC and w and h and w * h <= X265_LIVE_MAX_PX:
+        return "libx265", X265_LIVE_PRESET, (enc if enc.endswith("_nvenc") else None)
+    return enc, preset, None
 
 
 class _Pieces:
@@ -444,7 +461,7 @@ class Rescue:
     are made one, so none waits for a chunk only a later one writes."""
 
     def __init__(self, row, stub, fpath, chunk_size, n_chunks, pick, want=None, encoder=None,
-                 plan=None, build=None, on_error=None):
+                 plan=None, build=None, on_error=None, on_take=None):
         self.id, self.stub, self.fpath = row["id"], stub, fpath
         self.cs, self.n = chunk_size, n_chunks
         self.start, self.end = row["head_len"], row["size"] - row["tail_len"]
@@ -454,6 +471,8 @@ class Rescue:
         self.local_tail = row.get("punch_hi") or self.end
         self._pick, self._want, self._enc = pick, want, encoder
         self._on_error = on_error  # told why when the rebuild gives up (an alert), never raises into it
+        self._on_take = on_take  # told once, in a thread of its own, when the first stretch is taken (an alert)
+        self._told = False
         self._plan, self._build = plan or sx.plan, build or sx.build_chunk
         self.work = work_dir(stub, self.id)
         self._cv = threading.Condition()
@@ -534,6 +553,7 @@ class Rescue:
             if not group and len(self._jobs) >= MAX_JOBS:
                 return False
             self._jobs = [j for j in self._jobs if not _among(j, group)] + [new]
+            tell, self._told = not self._told and self._on_take is not None, True
             if len(new["dead"]) > 1:
                 log.info("live stitch of %s: a stretch of %.0f s for %d chunks", self.id[:8],
                          new["t"][1] - new["t"][0], len(new["dead"]))
@@ -545,8 +565,27 @@ class Rescue:
             with self._cv:
                 self._err = RescueError(f"the fill file could not be written: {type(e).__name__}")
                 self._cv.notify_all()
+        if tell:  # an alert never holds up the fill
+            threading.Thread(target=self._tell, name=f"stitch-told-{self.id[:8]}", daemon=True).start()
         self._start()
         return True
+
+    def _tell(self):
+        try:
+            self._on_take()
+        except Exception as e:  # noqa: BLE001  # a lost alert never stops the rebuild
+            log.warning("live stitch alert not sent: %s", type(e).__name__)
+
+    def warm(self) -> None:
+        """A chunk came back wrong again while someone watches: the release to rebuild from is
+        picked now, in the rescue's thread, while the fill still re-reads the chunk (about 45 s)
+        and probes the release, so a stretch taken after that is planned at once. The pick takes
+        a minute or more (search, article checks, imports). No stretch is made here: if the chunk
+        reads right after all, nothing more happens, and the import goes with the promote's."""
+        with self._cv:
+            if self._err is not None or self._stop.is_set() or self._src is not None:
+                return
+        self._start()
 
     def listable(self, k, done) -> bool:
         """May the fill list chunk k? Only once the chunks through the one that holds the first video
@@ -846,7 +885,7 @@ class Rescue:
                     cpu = "libx265" if "hevc" in str(e) else "libx264"
                     log.warning("live stitch of %s: the GPU encode failed; the CPU (%s) takes over",
                                 self.id[:8], cpu)
-                    self._enc = (cpu, "veryfast")
+                    self._enc = (cpu, X265_LIVE_PRESET if cpu == "libx265" else "veryfast")
                     self._again_state(job)
                 except (_Stopped, RescueError):
                     raise  # closed, or a fault of the stretch's layout no release changes
@@ -859,10 +898,18 @@ class Rescue:
         except Exception as e:  # noqa: BLE001  # any fault: the fill fails the file as before
             if self._stop.is_set():
                 return  # closed under a step (its server went, ffmpeg failed): not a failure
-            log.warning("live stitch of %s gave up: %s: %s", self.id[:8], type(e).__name__, e)
             with self._cv:
-                self._err = e
-                self._cv.notify_all()
+                early = not self._jobs
+                if early:  # a pick started early (warm) and no stretch was taken: a take() picks again
+                    self._thread = None
+                else:
+                    self._err = e
+                    self._cv.notify_all()
+            if early:
+                log.warning("live stitch of %s: the early pick found no release (%s: %s); a stretch taken "
+                            "later picks again", self.id[:8], type(e).__name__, str(e)[:200])
+                return
+            log.warning("live stitch of %s gave up: %s: %s", self.id[:8], type(e).__name__, e)
             if self._on_error is not None:
                 try:
                     self._on_error(e)
@@ -873,11 +920,12 @@ class Rescue:
         # 1. the release to rebuild from (one for every stretch of this file)
         _reader, remote = self._source()
         if self._enc:
-            enc, preset = self._enc
+            (enc, preset), unshared = self._enc, None
         else:
             m = sx.open_layout(self.stub)
             try:
-                enc, preset = pick_encoder(m.tracks[m.vtrack]["codec"])
+                vt = m.tracks[m.vtrack]
+                enc, preset, unshared = live_encoder(vt["codec"], vt.get("w"), vt.get("h"))
             finally:
                 m.f.close()
         try:  # the original's subtitle packets of the stretch, kept at offload (picture ones cannot be remade)
@@ -887,7 +935,7 @@ class Rescue:
             subs = None
         a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
-                            video_preset=preset, out=self.work, subs=subs,
+                            video_preset=preset, video_unshared=unshared, out=self.work, subs=subs,
                             # pieces an earlier try encoded stay: the rest is encoded as well (a copied
                             # rest leaves the picture at B unpatched beside an encoded piece)
                             video_copy=not (job.get("built") and job.get("built_copy") is False))
@@ -895,6 +943,7 @@ class Rescue:
         t0 = time.monotonic()
         S = self._plan(a, {}, os.path.join(self.work, "work"))  # may refuse: nothing written yet
         S.placed_v = []
+        enc = getattr(S, "enc", None) or enc  # the plan hands a stretch that cannot keep the SPS to the GPU
         log.info("live stitch of %s: planned in %.0f s, %s", self.id[:8], time.monotonic() - t0,
                  "; ".join("%s %s %s%s" % (t.get("type"), t.get("codec"), t.get("strategy"),
                                            " (%s)" % ", ".join(t["notes"]) if t.get("notes") else "")
@@ -992,7 +1041,7 @@ class Rescue:
             with self._cv:
                 job["state"] = "applied"
                 self.report.append({"A": job["A"], "B": job["B"], "seconds": round(S.gap_s, 1),
-                                    "wall_s": round(wall, 1), "encoder": enc,
+                                    "wall_s": round(wall, 1), "encoder": enc, "sps_shared": getattr(S, "sps_shared", None),
                                     "x_realtime": round(S.gap_s / wall, 2) if wall else None,
                                     "cues": cue_rep, "loses": sorted({x for t in S.strat.values()
                                                                       for x in t.get("loses", [])})})

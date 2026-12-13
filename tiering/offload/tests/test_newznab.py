@@ -372,3 +372,26 @@ def test_a_longer_strike_is_kept_in_the_state_file_and_not_cut_short(tmp_path):
     assert c2.is_bad(rel) and not c2.is_bad(short)
     wall[0] += long_ttl
     assert not mk().is_bad(rel)
+
+
+def _nzb_of(names, head=None):
+    meta = f'<head><meta type="name">{head}</meta></head>' if head else ""
+    files = "".join(f'<file subject="&quot;{n}&quot; yEnc (1/9)"><segments><segment number="1">a@b</segment>'
+                    f'</segments></file>' for n in names)
+    return f'<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">{meta}{files}</nzb>'.encode()
+
+
+@pytest.mark.parametrize("names,head,res", [
+    (["Show.S01E02.2160p.WEB.mkv", "Show.S01E02.2160p.WEB.par2"], None, 2160),
+    (["Show.S01E02.1080p.WEB.mkv"], "Show.S01E02.1080p.WEB", 1080),
+    (["a8f3c9d0e1.mkv", "a8f3c9d0e1.vol01+02.par2"], None, 0),  # obfuscated: says nothing
+    (["a8f3c9d0e1.mkv"], "Show.S01E02.720p.WEB", 720),  # the head names it
+    (["Show.S01E02.1080p.mkv"], "Show.S01E02.2160p", 0),  # they disagree: nothing
+    (["Show.S01E02.1080p.mkv", "Show.S01E02.720p.sample.mkv"], None, 1080),  # a sample says nothing
+])
+def test_nzb_named_resolution(names, head, res):
+    assert nz.nzb_named_resolution(_nzb_of(names, head)) == res
+
+
+def test_nzb_named_resolution_of_no_nzb_is_zero():
+    assert nz.nzb_named_resolution(b"not xml") == 0
