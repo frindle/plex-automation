@@ -56,6 +56,7 @@ def bad_middle():
 def test_a_local_swap_that_defers_after_the_fetch_removes_its_import_and_waits(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
     imp = jobs(w)
+    w.deps.plex_idle = lambda: True  # the background replace: it waits out a deferral
     n = []
     def late(path):  # clear before the fetch (two checks), a reader by the time it is hashed
         n.append(1)
@@ -70,6 +71,17 @@ def test_a_local_swap_that_defers_after_the_fetch_removes_its_import_and_waits(t
     w.t[0] += w.sub.DEFER_S + 1
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
 
+
+
+def test_a_live_switch_is_not_held_back_by_a_background_deferral(tmp_path, monkeypatch):
+    """auto_switch calls the same substitute without plex_idle: a viewer at a dead stretch."""
+    w = local_world(tmp_path, monkeypatch)
+    jobs(w)
+    w.sub._defer_until(w.db, OLD, w.sub.LOCAL_OPEN, w.deps)
+    w.deps.plex_idle = lambda: True
+    assert w.sub.substitute_release(w.db, w.row, w.deps).reason == w.sub.LOCAL_OPEN
+    w.deps.plex_idle = None
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
 
 def test_a_failed_proof_removes_its_import(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch, data=bad_middle())

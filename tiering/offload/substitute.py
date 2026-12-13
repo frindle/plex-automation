@@ -1670,7 +1670,9 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
     """The one switch target: pick the release, import it, make it the row's file. This is the
     `restore` callable `switch_live` and `auto_switch` take (signature `(db, row, apply, keep_name)`
     via `make_restore`). A failure changes nothing and its reason says why the player was left."""
-    if apply:
+    if apply and d.plex_idle is not None:
+        # only the background replace (it passes plex_idle) waits out a deferral: a live switch
+        # for a viewer at a dead stretch is never held back by one
         wait = _deferred(db, row["id"], d)
         if wait:
             return ops.Result(False, row["state"], int(row.get("step") or 0), wait)

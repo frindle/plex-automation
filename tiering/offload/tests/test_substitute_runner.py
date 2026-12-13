@@ -300,8 +300,25 @@ def test_a_reader_that_opens_during_the_fetch_stops_the_link(tmp_path, monkeypat
 def test_the_deferral_reason_is_the_one_the_runner_knows(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch)
     h = runner_for(tmp_path, monkeypatch, w)
-    assert h.runner.LOCAL_OPEN == w.sub.LOCAL_OPEN
+    assert (h.runner.LOCAL_OPEN, h.runner.READS_SPENT, h.runner.STOPPED) == \
+        (w.sub.LOCAL_OPEN, w.sub.READS_SPENT, w.sub.STOPPED)
 
+
+
+@pytest.mark.parametrize("which", ["READS_SPENT", "STOPPED"])
+def test_a_spent_read_cap_or_a_stop_uses_no_try_and_raises_no_alert(tmp_path, monkeypatch, which):
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    alerts, n = [], []
+    h.run._once = lambda *a, **k: alerts.append(a)
+
+    def deferred(db, row, apply, *a, **k):
+        n.append(1)
+        return w.sub.ops.Result(False, row["state"], 0, getattr(w.sub, which))
+    h.deps.substitute = deferred
+    assert h.run._replace_one(OLD, "x") is False
+    assert h.run._replace_one(OLD, "x") is False  # no cooldown was kept: asked again
+    assert len(n) == 2 and alerts == []
 
 @pytest.mark.parametrize("outcome", ["no_player_control", "mapping_failed", None])
 def test_a_dead_remote_is_not_replaced_when_plex_gave_another_answer(
