@@ -67,7 +67,8 @@ for gop in ("open-gop=1", "open-gop=0"):  # CRA keyframes with leading pictures,
     assert want[0] == 0 and want[2] == 96 * 320 * 240 * 3 // 2 and not want[3], want
     ids = {"vps": 1, "sps": of["sps_id"], "pps": 15, "pps2": 7, "share": True, "rps": of["log2_max_poc_lsb"]}
     moved = list(st.split_nals(st.set_ids(C, st.length_prefixed(ours, 4), 4, ids), 4))
-    assert sorted({typ(n) for n in moved} & {32, 33, 34}) == [34] and sum(typ(n) == 34 for n in moved) == 2
+    pps_n = sum(typ(n) == 34 for n in ours)  # a raw stream repeats its sets at each keyframe
+    assert sorted({typ(n) for n in moved} & {32, 33, 34}) == [34] and sum(typ(n) == 34 for n in moved) == 2 * pps_n
     got = decode([n for n in ours if typ(n) == 32] + [sps1] + moved)
     assert got == want, (gop, got, want)
     bad = decode([n if typ(n) != 33 else sps1 for n in ours])  # the slices as libx265 wrote them
