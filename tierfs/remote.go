@@ -243,6 +243,7 @@ type stream struct {
 	done    chan struct{} // closed when the producer goroutine exits
 
 	budget    *byteBudget   // charged with every byte received; the stream stops when it is spent (nil: not a background reader's)
+	dead      [][2]int64    // ranges a live test reads as gone (testDeadPath): zero-filled as they arrive
 	warm      bool          // started ahead of any reader; no slot deadline until attached
 	attached  atomic.Bool   // a reader has called readAt
 	attachSig chan struct{} // first reader -> acquire
@@ -276,6 +277,10 @@ func (r *Remote) startStream(id, remotePath string, start, limit int64, ck *chun
 		dataSig: make(chan struct{}, 1), roomSig: make(chan struct{}, 1), done: make(chan struct{}),
 		attachSig: make(chan struct{}, 1), warm: warm, budget: budget,
 		low: start, end: start, maxPos: start,
+		dead: deadSpans(testDeadPath(), id),
+	}
+	if len(s.dead) > 0 {
+		log.Printf("stream %s: TEST, %d stretch(es) read as gone", id, len(s.dead))
 	}
 	s.touch()
 	go s.run()
@@ -582,6 +587,7 @@ func (s *stream) run() {
 			}
 			continue
 		}
+		zeroDead(s.dead, end, (*bp)[:n])
 		if s.ck != nil && s.ck.pending {
 			if hasZeroRun((*bp)[:n]) {
 				// No hash to check against yet. A zero run may be a segment the provider
