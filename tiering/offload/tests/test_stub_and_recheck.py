@@ -148,6 +148,8 @@ def test_a_neighbour_of_a_stretch_being_rebuilt_gets_one_re_read(monkeypatch):
             return b"x" * n
     slept = []
     monkeypatch.setattr(ops, "_sleep", slept.append)
+    monkeypatch.setattr(ops, "MISMATCH_PAUSES", (2.0, 10.0, 30.0))
+    monkeypatch.setattr(ops, "QUICK_PAUSES", (2.0,))
     r = R()
     with pytest.raises(ops.ChunkMismatch):
         ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 600.0, quick=lambda: True)
