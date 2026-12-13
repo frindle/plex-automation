@@ -1181,7 +1181,9 @@ def test_the_fill_reads_what_the_rescue_owns_before_what_it_has_finished(env):
     assert calls[:2] == ["owned", "finished"]
 
 
-def test_the_promote_reserves_room_for_the_rebuilds_files_when_a_rescue_is_given(env, monkeypatch):
+def test_a_promote_with_a_rescue_needs_no_room_for_a_rebuild_up_front(env, monkeypatch):
+    # room for the fill and its margin, not for ls.WORK_MARGIN: a promote that never rebuilds
+    # must not stall on a fullish disk (it did on every disk under 2 GiB spare, CI's included)
     row = st.get(env.db, ID)
     total = 1 << 40
     todo_bytes = row["size"]
@@ -1189,7 +1191,8 @@ def test_the_promote_reserves_room_for_the_rebuilds_files_when_a_rescue_is_given
     def du(path):
         return SimpleNamespace(total=total, used=0, free=todo_bytes + ops.RESTORE_SPACE_MARGIN + 1024)
     monkeypatch.setattr(ops.shutil, "disk_usage", du)
-    assert env.promote(FakeReader(env.data), urgent=lambda: False).ok
+    assert todo_bytes + ops.RESTORE_SPACE_MARGIN + 1024 < todo_bytes + ops.RESTORE_SPACE_MARGIN + ls.WORK_MARGIN
+    assert env.promote(FakeReader(env.data), urgent=lambda: False, rescue=FakeRescue()).ok
 
 
 # ---- what a stretch whose rebuild failed tries next (it never just stops there)
