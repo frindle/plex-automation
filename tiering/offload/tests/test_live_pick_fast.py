@@ -117,7 +117,7 @@ def test_a_live_pick_that_finds_nothing_says_why(monkeypatch, caplog, tmp_path):
     rid = "abcdef0123456789"
     monkeypatch.setattr(st, "open_existing_db", lambda p: DB())
     monkeypatch.setattr(st, "get", lambda db, i: {"id": i})
-    monkeypatch.setattr(sub, "choose", lambda db, row, d, apply: {
+    monkeypatch.setattr(sub, "choose", lambda db, row, d, apply, avoid=frozenset(): {
         "ok": False, "reason": "no usable release found: x",
         "why": {"articles gone": 1, "it cannot be imported or read (ImportFailed)": 3},
         "rejected": [{"title": "Rel-A", "why": "articles gone"}]})
@@ -144,6 +144,39 @@ def test_a_live_pick_that_finds_nothing_says_why(monkeypatch, caplog, tmp_path):
     resc._on_error(ls.RescueError("no release to rebuild from"))
     recs = [json.loads(x) for x in alerts.read_text().splitlines()]
     assert recs[-1]["kind"] == "live_rebuild_failed" and "no release" in recs[-1]["reason"]
+    assert recs[-1]["releases"] == 1 and recs[-1]["tries"] == []
+
+
+def test_a_release_the_rebuild_gave_up_on_is_not_picked_again(monkeypatch, tmp_path):
+    """12-12 (Penn: we don't just give up): a stretch the first release cannot rebuild goes to the
+    next one; the pick is told the message-ids of those tried, so the search skips them"""
+    from types import SimpleNamespace
+
+    from tiering.offload import runner as R
+    from tiering.offload import state as st
+    from tiering.offload import substitute as sub
+
+    class DB:
+        def close(self):
+            pass
+
+    asked = []
+
+    def choose(db, row, d, apply, avoid=frozenset()):
+        asked.append(avoid)
+        n = len(asked)
+        return {"ok": True, "source": "unplanned", "nzb": b"rel%d" % n, "title": "t", "remote": f"/r/{n}.mkv"}
+    monkeypatch.setattr(st, "open_existing_db", lambda p: DB())
+    monkeypatch.setattr(st, "get", lambda db, i: {"id": i})
+    monkeypatch.setattr(sub, "choose", choose)
+    live = R.LiveStitch(SimpleNamespace(db="unused", alerts=str(tmp_path / "a.jsonl"), alert_channel=None))
+    live.d = SimpleNamespace(reader="R", ids_of=lambda raw: {raw.decode() + "-a@x", raw.decode() + "-b@x"})
+    live.id, live.row = "abcdef0123456789", {"id": "abcdef0123456789"}
+    assert live.pick() == ("R", "/r/1.mkv")
+    assert live.pick(skip=["/r/1.mkv"]) == ("R", "/r/2.mkv")
+    assert live.pick(skip=["/r/1.mkv", "/r/2.mkv", None]) == ("R", "/r/3.mkv")
+    assert asked == [frozenset(), {"rel1-a@x", "rel1-b@x"}, {"rel1-a@x", "rel1-b@x", "rel2-a@x", "rel2-b@x"}]
+    assert live.used == ["/r/1.mkv", "/r/2.mkv", "/r/3.mkv"]  # all dropped from AltMount after the promote
 
 
 def test_the_live_deps_sample_the_articles_and_try_more_releases(monkeypatch):

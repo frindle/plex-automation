@@ -13,7 +13,8 @@ One Rescue per promote. The promote's fill loop (ops._fill_middle) calls:
     seen(done)     the chunks that are local now
     finished()     chunks a rebuild wrote and listed in the fill file
     pending()      a rebuild is under way (the fill does not end before it)
-    error()        the rebuild gave up: the fill fails the file as before
+    error()        nothing is left to try (see _again): the fill fails the file as before, and
+                   the whole file is switched after the stream
     abandon()      after error(): the original bytes go back under the patches
     idle(s)        wait up to s seconds for news
     close()         no rebuild writes after it returns
@@ -69,6 +70,8 @@ LOOK_BACK_S = 95.0  # the plan lines audio up over 90 s before A
 LOOK_AHEAD_S = 30.0  # and over 20 s after B
 MAX_GAP_S = 900.0  # more damage than this: the whole-file switch instead
 MAX_JOBS = 4  # separate stretches in one file
+MAX_RELEASES = 4  # releases one file's rebuild tries before its error stands (see _again)
+RETRY_PAUSES = (10.0, 30.0)  # a stretch whose build failed is tried again with the same release after each
 SERVE_PIECE = 4 << 20
 SERVE_AHEAD = 8  # pieces read at once ahead of the reader
 SERVE_KEEP = 16 << 30  # most bytes of the replacement kept on disk during one rebuild
@@ -446,6 +449,8 @@ class Rescue:
         self._serve = None
         self._src = None  # (reader, remote)
         self._src_remote = None
+        self._tried: list = []  # the releases (remote paths) given up on for this file
+        self.failures: list = []  # why each try failed, for the alert when none is left
         self._cues = None
         self._scale = 1e9
         self.report: list = []
@@ -783,11 +788,18 @@ class Rescue:
                     self._one(job)
                 except _GpuGaveUp as e:
                     # the GPU cannot encode this file now (its sessions are taken, or the format is
-                    # not one it takes): the CPU encoder plans the stretch again, every piece anew
+                    # not one it takes): the CPU encoder plans the stretch again (the pieces built stay)
                     cpu = "libx265" if "hevc" in str(e) else "libx264"
                     log.warning("live stitch of %s: the GPU encode failed; the CPU (%s) takes over",
                                 self.id[:8], cpu)
                     self._enc = (cpu, "veryfast")
+                    self._again_state(job)
+                except (_Stopped, RescueError):
+                    raise  # closed, or a fault of the stretch's layout no release changes
+                except Exception as e:  # noqa: BLE001  # the next thing to try, or the error stands
+                    if self._stop.is_set():
+                        raise _Stopped() from None
+                    self._again(job, e)
         except _Stopped:
             pass
         except Exception as e:  # noqa: BLE001  # any fault: the fill fails the file as before
@@ -845,9 +857,22 @@ class Rescue:
                 job["edges"], job["late"], job["state"] = edges, late, "building"
             self._save(remote)
             self._hold(job["chunks"] | late)
-        # 3. the chunks, the one a viewer waits at first
+        # 3. the chunks, the one a viewer waits at first. Pieces an earlier try wrote stay: each lies
+        # between two of the original's cues (the same ones whatever the release or encoder), so the
+        # rest joins them, and a viewer who read them reads on without a seam
+        if job.get("built_n") != len(S.chunks):  # never expected: the cut of the stretch moved
+            job["built"], job["built_n"] = {}, len(S.chunks)
+        built = job["built"]  # piece index -> (position, length) of what an earlier try wrote
         index, written = [], []
-        todo = list(range(len(S.chunks)))
+        if built:
+            with open(self.stub, "rb") as f:
+                for pos, n in sorted(built.values()):
+                    f.seek(pos)
+                    index += sx.block_index(f.read(n), pos)
+                    written.append((pos, pos + n))
+            with self._writing():
+                self._list(job, written)  # the step above held them again: readers have them back
+        todo = [c for c in range(len(S.chunks)) if c not in built]
         fd = os.open(self.stub, os.O_WRONLY)
         try:
             while todo:
@@ -860,6 +885,7 @@ class Rescue:
                     _pwrite_all(fd, blob, pos)
                     os.fdatasync(fd)
                     written.append((pos, pos + len(blob)))
+                    built[c] = (pos, len(blob))
                     self._list(job, written)  # the bytes are on disk: now the chunks they complete
                 index += sx.block_index(blob, pos)
             # 4. what changes outside the stretch: the picture at B, the cues
@@ -1025,15 +1051,67 @@ class Rescue:
             t0 = time.monotonic()
             if self._src_remote:  # resume: the same release, or another one when it is gone
                 reader, remote = self._pick(remote=self._src_remote)
+            elif self._tried:  # one that is none of those given up on
+                reader, remote = self._pick(skip=list(self._tried))
             else:
                 reader, remote = self._pick()
             size = int(reader.size(remote))
             log.info("live stitch of %s: the release to rebuild from is ready in %.0f s", self.id[:8],
                      time.monotonic() - t0)
+            # a cache of its own: the one before may still be closing
+            cache = os.path.join(self.work, f"r{len(self._tried)}") if self._tried else self.work
+            os.makedirs(cache, exist_ok=True)
             with self._writing():
-                self._serve = _Serve(reader, remote, size, self.work, self._floor)
+                self._serve = _Serve(reader, remote, size, cache, self._floor)
                 self._src = (reader, remote)
         return self._src
+
+    def _again(self, job, e):
+        """The stretch's rebuild failed with e. It is not left there while anything is left to try
+        (the viewer keeps waiting at it and sees no error): a fault that may pass (a read of the
+        replacement, an encode) is tried again with the same release after RETRY_PAUSES; a plan
+        that release cannot meet (another cut or speed, timing, room), or a fault that stays, gives
+        way to the next release. The pieces already written stay. Only after MAX_RELEASES, or a
+        refusal the original itself causes (sx.OrigRefuse: no release changes it), does e stand."""
+        why = f"{type(e).__name__}: {e}"[:200]
+        self.failures.append(why)
+        if job["state"] == "applied" or isinstance(e, sx.OrigRefuse):
+            raise e  # its records failed after it stood, or no release can rebuild it
+        tries = job["tries"] = job.get("tries", 0) + 1
+        self._again_state(job)
+        if not isinstance(e, sx.Refuse) and tries <= len(RETRY_PAUSES):
+            log.warning("live stitch of %s: the stretch at %d failed (%s); again in %.0f s",
+                        self.id[:8], job["A"], why, RETRY_PAUSES[tries - 1])
+            if self._stop.wait(RETRY_PAUSES[tries - 1]):
+                raise _Stopped() from None
+            return
+        if len(self._tried) + 1 >= MAX_RELEASES:
+            raise e
+        log.warning("live stitch of %s: release %d cannot rebuild the stretch at %d (%s); trying the next",
+                    self.id[:8], len(self._tried) + 1, job["A"], why)
+        with self._wlock:
+            serve, self._serve = self._serve, None
+            src, self._src = self._src, None
+        if serve is not None:
+            serve.close()
+        self._tried.append(src[1] if src else self._src_remote)
+        self._src_remote = None
+        with self._cv:
+            for j in self._jobs:
+                j["tries"] = 0
+
+    def _again_state(self, job):
+        """before a stretch is tried again: the bytes under any patch it wrote go back (its plan reads
+        the cues and the picture at B as they were), and one that failed while planning waits again"""
+        with self._cv:
+            if job["state"] == "planning":
+                job["state"] = "wait"
+            undo, job["undo"], job["seq"] = job["undo"], [], 0
+        if undo:
+            with self._writing():
+                sx.write_patches(self.stub, [(p, b) for p, b in undo])
+                _fsync_path(self.stub)
+                self._save(self._src[1] if self._src else self._src_remote)
 
     def _save(self, remote):
         with self._cv:

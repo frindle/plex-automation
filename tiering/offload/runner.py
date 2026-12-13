@@ -614,6 +614,7 @@ class LiveStitch:
 
     def __init__(self, cfg):
         self.cfg, self.used, self.d = cfg, [], None
+        self.ids: dict = {}  # remote -> the message-ids of its NZB, to skip it when it failed
         self.told = False  # the "a stretch is lost while it plays" alert went out
 
     def _alert(self, kind, **detail):
@@ -628,7 +629,7 @@ class LiveStitch:
             self.d = wiring.substitute_deps(self.cfg, live=True)
         return self.d
 
-    def pick(self, remote=None):
+    def pick(self, remote=None, skip=()):
         from . import livestitch
         from . import state as st
         from . import substitute as sub
@@ -651,9 +652,11 @@ class LiveStitch:
         db = st.open_existing_db(self.cfg.db)
         try:
             row = st.get(db, self.id) or self.row
-            log.info("live stitch of %s: picking a release to rebuild from%s", self.id[:8],
-                     " (the planned alternative first)" if row.get("nzb_path2") else "")
-            res = sub.choose(db, row, d, apply=True)
+            log.info("live stitch of %s: picking a release to rebuild from%s%s", self.id[:8],
+                     " (the planned alternative first)" if row.get("nzb_path2") else "",
+                     f" (not the {len(skip)} that failed)" if skip else "")
+            avoid = frozenset().union(*(self.ids.get(r, ()) for r in skip))
+            res = sub.choose(db, row, d, apply=True, avoid=avoid)
         finally:
             db.close()
         took = time.monotonic() - t0
@@ -666,15 +669,20 @@ class LiveStitch:
         log.info("live stitch of %s: picked %s (%s) in %.0f s", self.id[:8], res.get("title") or "?",
                  res.get("source"), took)
         self.used.append(res["remote"])
+        try:
+            self.ids[res["remote"]] = frozenset(d.ids_of(res["nzb"]))
+        except Exception:  # noqa: BLE001  # unreadable: a later pick cannot skip it by its articles
+            log.warning("live stitch of %s: the picked release's message-ids are unreadable", self.id[:8])
         return d.reader, res["remote"]
 
     def make(self, row, stub, fpath, chunk_size, n_chunks, want):
         from . import livestitch
         self.id, self.row = row["id"], dict(row)
-        return livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want,
-                                 on_error=lambda e: self._alert(
-                                     "live_rebuild_failed",
-                                     reason=f"{type(e).__name__}: {e}"[:300]))
+        r = livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want,
+                              on_error=lambda e: self._alert(
+                                  "live_rebuild_failed", reason=f"{type(e).__name__}: {e}"[:300],
+                                  releases=len(r._tried) + 1, tries=r.failures[-12:]))
+        return r
 
     def release(self, db):
         if not self.used:
