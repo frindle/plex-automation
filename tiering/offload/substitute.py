@@ -266,6 +266,34 @@ def hdr_kept(own, new) -> str | None:
     return None
 
 
+def _relabel(f: dict, lang: str) -> dict:
+    """`f` with every unlabelled sound track (and its entry in `audio`) put in `lang`."""
+    out = dict(f)
+    if f.get("audio_tracks") is not None:
+        out["audio_tracks"] = [t if t.get("lang") else {**t, "lang": lang} for t in f["audio_tracks"]]
+    out["audio"] = [x or lang for x in (f.get("audio") or [])]
+    return out
+
+
+def assume_lang(own: dict, new: dict) -> tuple:
+    """`own` and `new`, where one file's sound is wholly unlabelled (no main track has a language)
+    and the other's main tracks are all in one language, with the unlabelled one taken to be in
+    that language. Muxers often leave the original sound unlabelled, and a release whose name
+    says another language was dropped before it got here (qualify: "other language words in its
+    name"). With two languages on the labelled side, which one an unlabelled track holds cannot
+    be told: nothing is assumed and the bar below decides as before."""
+    def langs(f):
+        mains = [t for t in _tracks(f) if not t.get("commentary")]
+        return mains, {t["lang"] for t in mains if t.get("lang")}
+    mo, lo = langs(own)
+    mn, ln = langs(new)
+    if mo and mn and not lo and len(ln) == 1:
+        return _relabel(own, next(iter(ln))), new
+    if mo and mn and not ln and len(lo) == 1:
+        return own, _relabel(new, next(iter(lo)))
+    return own, new
+
+
 def same_cut(own: dict, new: dict, d: Deps) -> str | None:
     """None when `new` is the same cut at the same resolution with sound and subtitles at least
     as good as `own`, else why not. A fact that cannot be read counts as a difference: nothing
@@ -274,7 +302,8 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
     refused. HDR: every HDR layer we have (`hdr_kept`). Sound: every language and commentary we have, with at least as many
     channels and a lossless codec where ours is (`audio_covered`). Subtitles are held to the same bar only when ours has any, and a forced
     subtitle track of ours (it translates the foreign-language parts) needs a forced track in the
-    same language in `new`; if its subtitle streams cannot be read, that is refused too."""
+    same language in `new`; if its subtitle streams cannot be read, that is refused too. A file
+    whose sound is wholly unlabelled is taken to be in the other's one language (`assume_lang`)."""
     a, b = own.get("duration_s"), new.get("duration_s")
     if not b:
         return "its run time cannot be read, so the same cut cannot be proved"
@@ -296,6 +325,7 @@ def same_cut(own: dict, new: dict, d: Deps) -> str | None:
         return bad
     if not new.get("audio"):
         return "no sound track was found in it"
+    own, new = assume_lang(own, new)  # one side unlabelled: the other's one language
     if _first(own.get("audio")) != _first(new.get("audio")):
         return "its first sound track is in another language, or one of the two is not labelled"
     bad = audio_covered(_tracks(own), _tracks(new))  # every language and commentary of ours
