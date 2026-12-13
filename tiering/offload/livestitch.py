@@ -45,6 +45,7 @@ import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -62,6 +63,8 @@ LOOK_AHEAD_S = 30.0  # and over 20 s after B
 MAX_GAP_S = 900.0  # more damage than this: the whole-file switch instead
 MAX_JOBS = 4  # separate stretches in one file
 SERVE_PIECE = 4 << 20
+SERVE_AHEAD = 8  # pieces read at once ahead of the reader
+SERVE_KEEP = 16 << 30  # most bytes of the replacement kept on disk during one rebuild
 ZERO_RUN = bytes(64 * 1024)  # AltMount zero-fills a segment it could not fetch
 STATE = "state.json"
 
@@ -151,11 +154,119 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
     return hit[1]
 
 
+class _Pieces:
+    """The replacement's bytes in SERVE_PIECE pieces, kept in a sparse file once fetched and
+    fetched SERVE_AHEAD at a time ahead of the reader. The plan decodes the same minutes of the
+    replacement several times; read from Usenet one 4 MiB request after another, a 2160p
+    plan took 23 minutes in a live test while the viewer waited."""
+
+    def __init__(self, reader, remote, size, path):
+        self.reader, self.remote, self.size, self.path = reader, remote, size, path
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        self.have: set[int] = set()
+        self.kept = 0
+        self.lock = threading.Lock()
+        self.busy: dict[int, threading.Event] = {}
+        self.users, self.closed = 0, False  # the fd closes after its last use, never under one
+        self.pool = ThreadPoolExecutor(SERVE_AHEAD, thread_name_prefix="stitch-ahead")
+
+    def _len(self, k):
+        return min(SERVE_PIECE, self.size - k * SERVE_PIECE)
+
+    def _disk(self, fn, *a):
+        with self.lock:
+            if self.closed:
+                return None
+            self.users += 1
+        try:
+            return fn(self.fd, *a)
+        except OSError as e:  # a full disk: serve without keeping
+            log.warning("replacement cache: %s", type(e).__name__)
+            return None
+        finally:
+            with self.lock:
+                self.users -= 1
+                last = self.closed and self.users == 0
+            if last:
+                self._shut()
+
+    def _fetch(self, k):
+        """Piece k from the release, kept on disk; None when it is cut or holds zeros
+        (AltMount zero-fills a segment it could not fetch)."""
+        n = self._len(k)
+        try:
+            data = self.reader.read_range(self.remote, k * SERVE_PIECE, n)
+        except Exception as e:  # noqa: BLE001  # the caller fails this answer only
+            log.warning("replacement read of piece %d failed: %s", k, type(e).__name__)
+            return None
+        if len(data) != n or ZERO_RUN in data:
+            log.warning("replacement read of piece %d is short or holds missing segments", k)
+            return None
+        with self.lock:
+            keep = self.kept + n <= SERVE_KEEP
+            if keep:
+                self.kept += n
+        if keep and self._disk(os.pwrite, data, k * SERVE_PIECE) == n:
+            with self.lock:
+                self.have.add(k)
+        return data
+
+    def _get(self, k, wait=True):
+        while True:
+            with self.lock:
+                if k in self.have:
+                    break
+                ev = self.busy.get(k)
+                mine = ev is None
+                if mine:
+                    ev = self.busy[k] = threading.Event()
+            if mine:
+                try:
+                    return self._fetch(k)
+                finally:
+                    with self.lock:
+                        self.busy.pop(k, None)
+                    ev.set()
+            if not wait:
+                return None
+            ev.wait()  # then kept, or fetched again here
+        data = self._disk(os.pread, self._len(k), k * SERVE_PIECE)
+        return data if data is not None and len(data) == self._len(k) else self._fetch(k)
+
+    def piece(self, k):
+        """Piece k, or None when the release cannot give it whole. Starts the next pieces."""
+        last = (self.size - 1) // SERVE_PIECE
+        for j in range(k + 1, min(last, k + SERVE_AHEAD) + 1):
+            with self.lock:
+                skip = j in self.have or j in self.busy
+            if not skip:
+                with contextlib.suppress(RuntimeError):  # closed
+                    self.pool.submit(self._get, j, False)
+        return self._get(k)
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            last = self.users == 0
+        if last:
+            self._shut()
+
+    def _shut(self):
+        os.close(self.fd)
+        with contextlib.suppress(OSError):
+            os.unlink(self.path)
+
+
 class _Serve:
     """The replacement, served read-only on 127.0.0.1 under a random path, so ffmpeg reads it
-    with Range requests and never sees a credential."""
+    with Range requests and never sees a credential. Reads go through _Pieces."""
 
-    def __init__(self, reader, remote, size):
+    def __init__(self, reader, remote, size, cache_dir):
+        os.makedirs(cache_dir, exist_ok=True)
+        pieces = self.pieces = _Pieces(reader, remote, size, os.path.join(cache_dir, "replacement.part"))
         token = secrets.token_hex(16)
         name = quote(os.path.basename(str(remote).replace("\\", "/")) or "r.mkv")
         path = f"/{token}/{name}"
@@ -205,16 +316,16 @@ class _Serve:
                 pos, hi = r
                 try:
                     while pos <= hi:
-                        n = min(SERVE_PIECE, hi - pos + 1)
-                        data = reader.read_range(remote, pos, n)
-                        if len(data) != n or ZERO_RUN in data:
-                            log.warning("replacement read at %d is short or holds missing segments", pos)
+                        k, off = divmod(pos, SERVE_PIECE)
+                        data = pieces.piece(k)
+                        if data is None:
                             return  # a cut answer: ffmpeg fails instead of taking zeros
+                        data = data[off:off + hi - pos + 1]
                         self.wfile.write(data)
-                        pos += n
+                        pos += len(data)
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # ffmpeg seeks by dropping the connection
-                except Exception as e:  # noqa: BLE001  # reader trouble ends this answer only
+                except Exception as e:  # noqa: BLE001  # trouble ends this answer only
                     log.warning("replacement read at %d failed: %s", pos, type(e).__name__)
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -225,6 +336,7 @@ class _Serve:
     def close(self):
         self.srv.shutdown()
         self.srv.server_close()
+        self.pieces.close()
 
 
 class _Stopped(Exception):
@@ -699,7 +811,7 @@ class Rescue:
             log.info("live stitch of %s: the release to rebuild from is ready in %.0f s", self.id[:8],
                      time.monotonic() - t0)
             with self._writing():
-                self._serve = _Serve(reader, remote, size)
+                self._serve = _Serve(reader, remote, size, self.work)
                 self._src = (reader, remote)
         return self._src
 
