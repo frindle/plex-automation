@@ -293,6 +293,7 @@ def test_a_reader_that_opens_during_the_fetch_stops_the_link(tmp_path, monkeypat
     assert os.path.exists(w.lib) and not os.path.islink(w.lib) and os.stat(w.lib).st_ino == w.ino
     assert w.st.by_path(w.db, w.lib)["id"] == OLD
     w.deps.open_holders = real
+    w.t[0] += w.sub.DEFER_S + 1  # the deferral keeps the row alone for a while
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok
 
 

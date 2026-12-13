@@ -250,5 +250,43 @@ class Pure(unittest.TestCase):
         self.assertEqual(e.waits_over({}, 30), (None, None))
 
 
+class LtSourceBytes(unittest.TestCase):
+    def test_a_stretch_served_differently_from_the_rebuilt_file_is_named(self):
+        import tempfile
+        import plex_e2e as e
+        mib = e.MIB
+        good, old = b"g" * mib, b"o" * mib
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "f.mkv")
+            with open(p, "wb") as f:
+                f.write(good + good)
+            row = {"state": "whole", "lib_path": p}
+            h = lambda b: __import__("hashlib").sha256(b).hexdigest()  # noqa: E731
+            self.assertEqual(e.torn_blocks(row, {0: [h(good)], mib: [h(good), h(good)]}, 2 * mib), [])
+            # a read of the second block served the bytes of the dead stretch, not the rebuilt ones
+            self.assertEqual(e.torn_blocks(row, {0: [h(good)], mib: [h(good), h(old)]}, 2 * mib), [mib])
+            self.assertIsNone(e.torn_blocks({"state": "offloaded", "lib_path": p}, {0: [h(good)]}, 2 * mib))
+
+    def test_the_sampler_reads_every_block_of_the_stretch(self):
+        import tempfile
+        import plex_e2e as e
+        mib = e.MIB
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "f.mkv")
+            with open(p, "wb") as f:
+                f.write(b"a" * (2 * mib + 10))
+            halt, blocks, errs = threading.Event(), {}, []
+            t = threading.Thread(target=e.sample_stretch, args=(p, 0, 2 * mib + 10, halt, blocks, errs, mib, 0.01))
+            t.start()
+            for _ in range(200):
+                if len(blocks) == 3:
+                    break
+                halt.wait(0.01)
+            halt.set()
+            t.join(5)
+            self.assertEqual(sorted(blocks), [0, mib, 2 * mib])
+            self.assertEqual(errs, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,157 @@
+"""Background swap, review fixes: a deferred or failed swap removes its import and waits before
+trying again, a release that failed its proof is not taken again, the read cap and a stop are
+deferrals and not a bad release, and the hold of a local original goes when its substitute is gone."""
+import os
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import test_substitute as TS  # noqa: E402
+from test_substitute_round2 import local_world  # noqa: E402
+from test_substitute_swap import OLD  # noqa: E402
+
+MIB = 1 << 20
+
+
+class JobImporter(TS.Importer):
+    def __init__(self):
+        super().__init__()
+        self.removed = []
+
+    def job_of(self, remote):
+        return f"job{len(self.calls)}"
+
+    def remove(self, job):
+        self.removed.append(job)
+
+
+class Cap:
+    def __init__(self, ok):
+        self.ok, self.took = ok, 0
+
+    def available(self):
+        return self.ok
+
+    def take(self):
+        self.took += 1
+        return self.ok
+
+
+def jobs(w):
+    w.deps.importer = w.importer = JobImporter()
+    w.deps.clock = lambda: w.t[0]
+    return w.importer
+
+
+def bad_middle():
+    bad = bytearray(TS.DATA)
+    bad[30 * MIB:30 * MIB + 200 * 1024] = b"\0" * (200 * 1024)
+    return bytes(bad)
+
+
+def test_a_local_swap_that_defers_after_the_fetch_removes_its_import_and_waits(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    imp = jobs(w)
+    n = []
+    def late(path):  # clear before the fetch (two checks), a reader by the time it is hashed
+        n.append(1)
+        return [] if len(n) <= 2 else [4242]
+    w.deps.open_holders = late
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.LOCAL_OPEN
+    assert imp.removed == ["job1"] and len(imp.calls) == 1
+    w.deps.open_holders = lambda p: []
+    r = w.sub.substitute_release(w.db, w.row, w.deps)  # inside the cooldown: nothing is imported
+    assert not r.ok and r.reason == w.sub.LOCAL_OPEN and len(imp.calls) == 1
+    w.t[0] += w.sub.DEFER_S + 1
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+
+
+def test_a_failed_proof_removes_its_import(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch, data=bad_middle())
+    imp = jobs(w)
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and imp.removed == ["job1"]
+
+
+def test_a_planned_release_that_failed_its_proof_is_not_picked_again(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch, data=bad_middle())
+    jobs(w)
+    assert not w.sub.substitute_release(w.db, w.row, w.deps).ok
+    assert w.sub.bad_releases(w.db, OLD) == ["plan.nzb"]
+    assert w.scored == []
+    w.sub.substitute_release(w.db, w.row, w.deps)
+    assert w.scored  # the indexers were asked: the failed release is not picked again
+
+
+def test_a_spent_read_cap_defers_before_anything_is_imported(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    imp = jobs(w)
+    w.deps.reads = Cap(False)
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.READS_SPENT
+    assert imp.calls == [] and w.scored == [] and w.sub.bad_releases(w.db, OLD) == []
+
+
+def test_a_cap_spent_during_the_swap_is_a_deferral_not_a_bad_release(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    imp = jobs(w)
+    cap = Cap(True)
+    w.deps.reads = cap
+    cap.take = lambda: setattr(cap, "ok", False) or False  # spent between the peek and the take
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.READS_SPENT
+    assert imp.removed == ["job1"] and w.sub.bad_releases(w.db, OLD) == []
+
+
+def test_a_runner_stop_during_the_read_is_not_a_failed_proof(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    imp = jobs(w)
+    monkeypatch.setattr(w.sub, "STOP", threading.Event())
+    w.sub.STOP.set()
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.STOPPED
+    assert imp.removed == ["job1"] and w.sub.bad_releases(w.db, OLD) == []
+
+
+def swapped_local(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = TS.new_row(w)["id"]
+    with w.db:
+        w.db.execute("UPDATE files SET updated_ts=? WHERE id=?", (time.time() - 30 * 86400, OLD))
+    return w, nid
+
+
+def test_the_hold_goes_when_its_substitute_row_was_deleted(tmp_path, monkeypatch):
+    w, nid = swapped_local(tmp_path, monkeypatch)
+    with w.db:
+        w.db.execute("DELETE FROM files WHERE id=?", (nid,))
+    assert w.sub.prune_holds(w.db, w.deps) == 1
+    assert not os.path.lexists(w.held) and nid not in w.sub.undo_all(w.db)
+
+
+def test_the_hold_goes_when_the_substitute_failed_and_lost_the_path(tmp_path, monkeypatch):
+    w, nid = swapped_local(tmp_path, monkeypatch)
+    with w.db:
+        w.db.execute("UPDATE files SET state='failed', lib_path='/gone/x' WHERE id=?", (nid,))
+    assert w.sub.prune_holds(w.db, w.deps) == 1 and not os.path.lexists(w.held)
+
+
+def test_the_hold_stays_while_a_failed_substitute_still_owns_the_path(tmp_path, monkeypatch):
+    w, nid = swapped_local(tmp_path, monkeypatch)
+    with w.db:
+        w.db.execute("UPDATE files SET state='failed' WHERE id=?", (nid,))
+    assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
+
+
+def test_the_hold_of_a_deleted_substitute_waits_for_the_grace_days(tmp_path, monkeypatch):
+    w, nid = swapped_local(tmp_path, monkeypatch)
+    with w.db:
+        w.db.execute("DELETE FROM files WHERE id=?", (nid,))
+        w.db.execute("UPDATE files SET updated_ts=? WHERE id=?", (time.time(), OLD))
+    assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)

@@ -1983,6 +1983,38 @@ def lt_runs(env):
     return out
 
 
+def sample_stretch(path, lo, hi, stop, blocks, errors, step=MIB, pause=1.0):
+    """Read [lo, hi) of `path` (the library file: tierfs serves it while the row is offloaded) in `step`
+    blocks, pass after pass until `stop` is set, as the converting server reads it. blocks[offset] collects the
+    sha256 of every read of that block; errors, the reads that failed."""
+    while not stop.is_set():
+        for off in range(lo, hi, step):
+            if stop.is_set():
+                return
+            try:
+                with open(path, "rb") as f:
+                    f.seek(off)
+                    raw = f.read(min(step, hi - off))
+                blocks.setdefault(off, []).append(hashlib.sha256(raw).hexdigest())
+            except OSError as e:
+                errors.append(f"{type(e).__name__} at {off}")
+        stop.wait(pause)
+
+
+def torn_blocks(row, blocks, hi, step=MIB):
+    """The offsets whose served bytes (any read) differ from the same block of the whole file now (the rebuilt
+    bytes): a read that got the dead stretch's old bytes, zeros or a torn seam shows here. None when the file
+    on disk is not there to compare with."""
+    out = []
+    for off, shas in sorted(blocks.items()):
+        want = _local_sha(row, off, min(step, hi - off))
+        if want is None:
+            return None
+        if any(s != want for s in shas):
+            out.append(off)
+    return out
+
+
 def sc_lt():
     """LT: the app's converted downloads (Plex converts the movie to a smaller file first, then the app fetches
     that) of rows with a lost stretch (the test-dead file lists it, as for L), with no player, several at once.
@@ -2046,10 +2078,21 @@ def sc_lt():
                         "transcode": {}, "n": 0, "fetch_err": "", "resumes": 0, "secs": int(time.time() - t0)}
 
     threads = [threading.Thread(target=one, args=(r,), daemon=True) for r in runs]
-    for t in threads:
+    # a re-encoded result decodes clean whatever the transcoder read, so the bytes tierfs serves for each
+    # stretch are sampled beside the conversions and compared with the rebuilt file afterwards
+    halt = threading.Event()
+    for id, rw in rows.items():
+        lo, hi = _dead_span(id)
+        rw.update(hi=hi, blocks={}, errors=[])
+        rw["sampler"] = threading.Thread(target=sample_stretch, args=(rw["row"].get("lib_path") or "", lo, hi, halt,
+                                                                     rw["blocks"], rw["errors"]), daemon=True)
+    for t in threads + [rw["sampler"] for rw in rows.values()]:
         t.start()
     for t in threads:
         t.join(budget + 600)
+    halt.set()
+    for rw in rows.values():
+        rw["sampler"].join(30)
     try:
         for r in runs:
             lab, res, rw = r["label"], r.get("res"), rows[r["id"]]
@@ -2094,6 +2137,13 @@ def sc_lt():
             r = row_of(id)
         check(scn, bool(r) and r["state"] == "whole", f"row {id[:8]} is whole again (state {r['state'] if r else '?'}, "
               f"{time.time() - t0:.0f}s after the start)")
+        rw = rows[id]
+        bad = torn_blocks(r, rw["blocks"], rw["hi"]) if r else None
+        check(scn, bool(rw["blocks"]) and bad is not None and not bad,
+              f"row {id[:8]}: the bytes tierfs served for the lost stretch while the conversions ran ({len(rw['blocks'])} "
+              f"block(s) read, {len(rw['errors'])} failed read(s)) equal the rebuilt file"
+              f"{'; differing blocks at MiB ' + str([o >> 20 for o in bad[:5]]) if bad else ''}"
+              f"{'; no block was read or the file on disk is not there to compare' if not rw['blocks'] or bad is None else ''}")
         _end(scn, id, t0, ev0)
 
 
