@@ -64,5 +64,25 @@ class T(unittest.TestCase):
         self.assertEqual(SEEN[-1][2], PLAYER)
 
 
+class Pure(unittest.TestCase):
+    def test_first_segment_of_a_whole_file_playlist(self):
+        import plex_e2e as e
+        segs = [(1.0, "s%d" % k) for k in range(6600)]
+        self.assertEqual(e.first_segment(segs, 6600.0, 1278.0), (1278, 1278.0))
+
+    def test_first_segment_of_a_playlist_from_the_offset(self):
+        import plex_e2e as e
+        segs = [(2.0, "s%d" % k) for k in range(2661)]
+        self.assertEqual(e.first_segment(segs, 6600.0, 1278.0), (0, 0.0))
+
+    def test_waits_over(self):
+        import plex_e2e as e
+        m = {'tierfs_wait_seconds_bucket{le="10"}': 4.0, 'tierfs_wait_seconds_bucket{le="30"}': 5.0,
+             'tierfs_wait_seconds_bucket{le="60"}': 5.0, 'tierfs_wait_seconds_bucket{le="+Inf"}': 6.0}
+        self.assertEqual(e.waits_over(m, 30), (1.0, 30.0))
+        self.assertEqual(e.waits_over(m, 5), (2.0, 10.0))
+        self.assertEqual(e.waits_over({}, 30), (None, None))
+
+
 if __name__ == "__main__":
     unittest.main()

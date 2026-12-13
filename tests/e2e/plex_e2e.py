@@ -128,6 +128,40 @@ def tierfs_healthy():
         return False
 
 
+def tierfs_metrics():
+    """{series: value} of tierfs's /metrics (series as written, labels included); {} when it does not answer."""
+    spec = os.environ.get("TIERFS_HTTP") or "127.0.0.1:9109"
+    host, _, port = spec.rpartition(":")
+    if host in ("", "0.0.0.0", "::", "[::]"):
+        host = "127.0.0.1"
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/metrics", timeout=5) as r:
+            body = r.read().decode("utf-8", "replace")
+    except Exception:
+        return {}
+    out = {}
+    for ln in body.splitlines():
+        k, _, v = ln.rpartition(" ")
+        if k and not ln.startswith("#"):
+            try:
+                out[k] = float(v)
+            except ValueError:
+                pass
+    return out
+
+
+def waits_over(m, bound):
+    """How many player reads in metrics `m` waited longer than the smallest wait bucket at or above `bound`
+    seconds, and that bucket; (None, None) when tierfs gave no wait histogram."""
+    pre = 'tierfs_wait_seconds_bucket{le="'
+    les = sorted(float(k[len(pre):-2]) for k in m if k.startswith(pre) and not k.endswith('+Inf"}'))
+    le = next((b for b in les if b >= bound), None)
+    total = m.get(pre + '+Inf"}')
+    if le is None or total is None:
+        return None, None
+    return total - m[pre + "%g" % le + '"}'], le
+
+
 def client_id(role):
     """A client identifier that is the same on every run of this install (one Plex Devices entry per role, not
     one per run): derived from the Plex address and the player id, never random."""
@@ -1482,6 +1516,18 @@ def _hls_segments(body):
     return out
 
 
+def first_segment(segs, dur_s, start_s):
+    """(index, seconds before it) of the segment a play that starts at `start_s` of a `dur_s` file asks
+    for first: Plex may list the whole file even for a session started at an offset."""
+    total = sum(d for d, _ in segs)
+    skip = total - (dur_s - start_s) if total > dur_s - start_s + 30 else 0.0
+    i, acc = 0, 0.0
+    while i < len(segs) - 1 and acc + segs[i][0] <= skip:
+        acc += segs[i][0]
+        i += 1
+    return i, acc
+
+
 class _Viewer:
     """A player at 1x: it starts once `start_s` of media is in, plays while it has media, and
     stalls when it runs out. `stalls` are (media second, seconds waited) after the start."""
@@ -1578,6 +1624,7 @@ def sc_l():
         params.update({"maxVideoBitrate": 8000, "videoResolution": "1920x1080", "videoQuality": 80})
     v = _Viewer()
     gone_at = None
+    blocked = {"since": None, "longest": 0.0, "stop": False}
     try:
         plex.raw(base + "decision", params, hdr, timeout=60)
         st, body = plex.raw(base + "start.m3u8", params, hdr, timeout=120)
@@ -1594,8 +1641,25 @@ def sc_l():
                 time.sleep(2)
         if not check(scn, bool(segs), f"the media playlist lists segments ({len(segs)})"):
             return
+        # Plex may list the whole file even when the session starts at `offset`: asking for segment 0 then
+        # restarts the transcode at the start of the file, and the play never comes near the stretch
+        i, acc = first_segment(segs, dur_s, start_s)
+        say("INFO", scn, f"the playlist holds {len(segs)} segments ({sum(d for d, _ in segs):.0f}s); the play starts at "
+            f"segment {i} ({acc:.0f}s)")
+
+        def watch_tierfs():  # a transcode blocked on tierfs is a stall to come, whatever the segments say
+            while not blocked["stop"]:
+                n, now = tierfs_metrics().get("tierfs_waiting_reads"), time.time()
+                if n:
+                    blocked["since"] = blocked["since"] or now
+                    blocked["longest"] = max(blocked["longest"], now - blocked["since"])
+                else:
+                    blocked["since"] = None
+                time.sleep(2)
+        m0 = tierfs_metrics()
+        threading.Thread(target=watch_tierfs, name="e2e-l-tierfs", daemon=True).start()
         seg_budget = _int(os.environ.get("E2E_SWAP_BUDGET_S"), 900)
-        i, last_seen = 0, time.time()
+        last_seen = time.time()
         while i < len(segs) and start_s + v.played < end_s:
             room = v.ahead(time.time())
             if room > 30:
@@ -1638,6 +1702,15 @@ def sc_l():
     finally:
         st, _ = plex.raw(base + "stop", {"session": sid}, hdr, timeout=30)
         say("INFO", scn, f"transcode session stopped (HTTP {st})")
+        blocked["stop"] = True
+    time.sleep(5)  # a read still blocked when the session stopped counts its wait as it ends
+    bound = float(os.environ.get("E2E_L_TIERFS_WAIT_S") or 30)
+    n0, _ = waits_over(m0, bound)
+    n1, le = waits_over(tierfs_metrics(), bound)
+    if check(scn, n0 is not None and n1 is not None, "tierfs reports its read waits (/metrics)"):
+        check(scn, n1 - n0 == 0 and blocked["longest"] <= bound,
+              f"no player read waited on tierfs longer than {le:g}s (such waits: {n1 - n0:.0f}; longest blocked "
+              f"span seen: {blocked['longest']:.0f}s)")
     al = alert_kinds_since(t0)
     check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
     check(scn, not al.get("live_rebuild_failed"), "no live_rebuild_failed alert")

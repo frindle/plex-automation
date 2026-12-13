@@ -285,6 +285,46 @@ def test_alignment_finds_known_lag():
     assert st.best_lag(a, noise, maxlag)[1] < 0.3
 
 
+class FakeAlign:
+    """align() answers per window: the short one before the gap, the full one, the one after the gap"""
+    def __init__(self, short, full, after):
+        self.short, self.full, self.after, self.calls = short, full, after, []
+
+    def __call__(self, po, pr, ws, wlen, search=15.0, off0=0.0):
+        kind = "after" if search == 2.0 else "short" if wlen == st.QUICK_ALIGN_S else "full"
+        self.calls.append(kind)
+        return getattr(self, kind)
+
+
+def test_find_offset_keeps_a_clear_short_match_confirmed_after_the_gap(monkeypatch):
+    fa = FakeAlign(short=(1.25, 0.9), full=(1.0, 0.7), after=(1.26, 0.8))
+    monkeypatch.setattr(st, "align", fa)
+    rep = {}
+    assert st.find_offset("o", "r", 600.0, 700.0, 20.0, rep) == 1.25
+    assert fa.calls == ["short", "after"]  # no 90 s read of the replacement
+    assert rep["align"]["window_s"] == st.QUICK_ALIGN_S
+
+
+def test_find_offset_uses_the_full_window_when_the_short_one_is_unclear_or_unconfirmed(monkeypatch):
+    for short in ((1.0, 0.4), (9.0, 0.9)):  # unclear; clear but the audio after the gap disagrees
+        fa = FakeAlign(short=short, full=(1.0, 0.7), after=(1.0, 0.9))
+        monkeypatch.setattr(st, "align", fa)
+        rep = {}
+        assert st.find_offset("o", "r", 600.0, 700.0, 20.0, rep) == 1.0
+        assert "full" in fa.calls and rep["align"]["window_s"] == 90.0
+
+
+def test_find_offset_refuses_like_before(monkeypatch):
+    monkeypatch.setattr(st, "align", FakeAlign(short=(1.0, 0.2), full=(1.0, 0.2), after=(1.0, 0.9)))
+    with pytest.raises(st.Refuse):
+        st.find_offset("o", "r", 600.0, 700.0, 20.0, {})
+    monkeypatch.setattr(st, "align", FakeAlign(short=(1.0, 0.9), full=(1.0, 0.7), after=(1.5, 0.9)))
+    with pytest.raises(st.Refuse):
+        st.find_offset("o", "r", 600.0, 700.0, 20.0, {})  # other cut: the audio after the gap moved
+    with pytest.raises(st.Refuse):
+        st.find_offset("o", "r", 5.0, 700.0, 20.0, {})  # under 10 s of audio before the gap
+
+
 def test_match_offsets_and_pool():
     o = [(1.0, True, b"a", None), (2.0, False, b"b", None), (3.0, False, b"c", None)]
     r = [(5.01, True, b"a", None), (6.01, False, b"b", None), (9.0, False, b"x", None)]
