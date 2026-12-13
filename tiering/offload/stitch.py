@@ -1965,10 +1965,12 @@ def lost_layout(before, after, vtrack, ivt, end_t, dur, audio):
     """aux_layout for a gap that cannot be read. The gap holds each track's packets after the last one stored
     before A and before the first one stored at B. Interval i takes them from its cue time moved by the
     track's shift at B (mkvmerge stores audio a little ahead of a keyframe), when that shift is small.
-    before / after: (track, ticks) in storage order; dur: ticks per packet of the audio tracks."""
+    before: (track, ticks, frames) in storage order, after: (track, ticks); dur: ticks per frame of the audio tracks."""
     last, first = {}, {}
-    for tr, t in before:
+    for tr, t, nf in before:
         if tr != vtrack:
+            # a laced block's later frames are stored at its time too (12-13: 7 AC-3 frames written twice)
+            t += (nf - 1) * dur.get(tr, 0)
             last[tr] = max(last.get(tr, t), t)
     for tr, t in after:
         if tr != vtrack:
@@ -2006,13 +2008,14 @@ def lost_copy(src, dst, A, B):
         os.close(fd)
 
 
-def packet_ticks(dd, sc, ts):
-    """whole ticks per packet of an audio track: its default duration, else the median step between its
-    stored packets (a median of an even count can fall between two ticks; packet times are whole ticks)"""
+def packet_ticks(dd, sc, ts, nf=None):
+    """whole ticks per frame of an audio track: its default duration, else the median step between its
+    stored packets over the frames each holds (nf; a laced block holds several) (a median of an even count can
+    fall between two ticks; packet times are whole ticks)"""
     if dd:
         return max(1, round(dd / sc))
-    ts = sorted(ts)
-    diffs = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+    tn = sorted(zip(ts, nf or [1] * len(ts)))
+    diffs = [(b - a) / n for (a, n), (b, _m) in zip(tn, tn[1:]) if b > a]
     return max(1, round(statistics.median(diffs))) if diffs else 1
 
 
@@ -2039,7 +2042,7 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
     before, wst = [], {}
     for _p, _e, _ts, bl in orig.clusters(w0, A):
         for tr, t, _k, d, _du in bl:
-            before.append((tr, t))
+            before.append((tr, t, d[0] + 1 if getattr(d, "lace", 0) and d else 1))
             x = wst.setdefault(tr, [0, 0])
             x[0] += len(d)
             x[1] += 1
@@ -2047,7 +2050,7 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
     if win_s < 5:
         raise OrigRefuse("less than 5 s of intact file before the gap")
     stats = {tr: [x[0] * gap_s / win_s, x[1] * gap_s / win_s] for tr, x in wst.items()}
-    vbefore = [t for tr, t in before if tr == vtn]
+    vbefore = [t for tr, t, _n in before if tr == vtn]
     rf = Fraction(ovs.get("r_frame_rate") or "0/1")
     fit = None
     for dd in ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []):
@@ -2061,7 +2064,10 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
         raise OrigRefuse("a cue inside the gap is off the frame grid")
     ovid = gap_ticks(fit, sc, vbefore, [t for t, _d in after_v], ivt[0], end_t)
     audio = {t["number"] for t in otr if t["type"] == 2}
-    dur = {n: packet_ticks(orig.tracks[n]["dd"], sc, [t for tr, t in before if tr == n]) for n in audio}
+    dur = {}
+    for n in audio:
+        mine = [(t, k) for tr, t, k in before if tr == n]
+        dur[n] = packet_ticks(orig.tracks[n]["dd"], sc, [t for t, _k in mine], [k for _t, k in mine])
     lay = lost_layout(before, after, vtn, ivt, end_t, dur, audio)
     rep["lost"] = {"window_s": round(win_s, 1), "frame_ns": round(fit[1], 3), "frames": len(ovid)}
     return stats, ovid, lay
