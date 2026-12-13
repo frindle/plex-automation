@@ -1623,9 +1623,9 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         # take a promote that fits it
         todo = len(chunk_digests) - len(_read_fill(fpath, head_len, chunk_size, len(chunk_digests)))
         du = shutil.disk_usage(os.path.dirname(stub) or ".")
-        # a live stitch also keeps the replacement release's cache and ffmpeg's pieces beside the stub
-        spare = livestitch.WORK_MARGIN if rescue is not None else 0
-        if todo and du.free < todo * chunk_size + min(RESTORE_SPACE_MARGIN, du.total // 100) + spare:
+        # no room is kept for a live rebuild here: most promotes never rebuild, and its replacement cache
+        # keeps a piece only while the fill's remaining chunks and livestitch.WORK_MARGIN stay free
+        if todo and du.free < todo * chunk_size + min(RESTORE_SPACE_MARGIN, du.total // 100):
             return _stall_players(db, id, fpath, head_len, "promote_disk_full",
                                   "not enough free space beside the stub to fill the middle", step)
         try:
