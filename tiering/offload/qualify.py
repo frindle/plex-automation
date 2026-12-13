@@ -479,6 +479,7 @@ class Fit:
     accept: object = None
     max_refused: int = 3
     same_res: bool = True  # a candidate whose name gives another resolution than the source's is dropped unread
+    donor: bool = False  # a live rebuild's source, scaled into our picture: every class from 720p up, nearest first
 
 
 def name_tags(row: dict, tags) -> frozenset:
@@ -545,6 +546,8 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     """
     ident = identity(row)
     floor = resolution_floor(source_resolution(row))
+    if fit and fit.donor:
+        floor = min(floor, 720)  # the lower classes come last (_nearest_first); below 720p is an SD upscale
     if found is None:
         found = _search(indexers, ident)
     partial = bool(getattr(found, "partial", False))
@@ -596,7 +599,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             unfit += 1
             drop(rel, "another cut by its name")
             continue
-        if fit and fit.same_res and src_res and rel.resolution and rel.resolution != src_res:
+        if fit and fit.same_res and not fit.donor and src_res and rel.resolution and rel.resolution != src_res:
             unfit += 1
             drop(rel, "another resolution by its name")
             continue
@@ -604,7 +607,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             unfit += 1
             drop(rel, "other language words in its name")
             continue
-        if fit and src_res and rel.resolution == src_res and picture_kept(rel, row) is False:
+        if fit and not fit.donor and src_res and rel.resolution == src_res and picture_kept(rel, row) is False:
             unfit += 1
             drop(rel, "a noticeably smaller picture than ours by its size")
             continue

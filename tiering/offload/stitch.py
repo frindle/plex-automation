@@ -846,6 +846,158 @@ def frame_shift(o_frames, r_frames, guess, search):
     return best[1], margin
 
 
+# ---------------------------------------------------------------- a donor of another size or HDR
+
+# A live rebuild may take a release of any resolution class (a 2160p one for our 1080p file, or the other way
+# round): its picture is cropped of its bars, scaled into our active picture and padded back to our frame,
+# and an HDR one is tonemapped for our SDR file. A whole-file swap never gets here with another size.
+HDR_TRC = ("smpte2084", "arib-std-b67")
+DONOR_ASPECT_TOL = 0.01  # active pictures further apart in aspect are framed otherwise (open matte, IMAX)
+DONOR_AREA_S = 20.0      # cropdetect reads the keyframes of this much before the gap (the quick align read it)
+# The framing proof: per frame, both 32x18 grey pictures less their mean and divided by their mean |deviation|,
+# then the mean |difference|. The same picture scores near 0 whatever its grade or contrast; two unrelated
+# ones about 1.41 (sqrt 2, for independent pictures of the same spread). Above this, it is another framing.
+DONOR_FRAME_MAX = 0.5
+DONOR_FLAT = 2.0         # a frame whose 32x18 grey deviates less than this (0-255) on average proves nothing
+_FILTERS: set | None = None
+
+
+def need_filters(names):
+    """Refuse unless this ffmpeg has every filter in `names` (zscale needs an ffmpeg built with zimg)"""
+    global _FILTERS
+    if _FILTERS is None:
+        out = run(["ffmpeg", "-hide_banner", "-filters"]).stdout.decode("utf-8", "replace")
+        _FILTERS = {ln.split()[1] for ln in out.splitlines() if len(ln.split()) > 2}
+    gone = [n for n in names if n not in _FILTERS]
+    if gone:
+        raise Refuse("this ffmpeg lacks the %s filter needed to fit this release into our picture" % ", ".join(gone))
+
+
+def _sar(st):
+    a, _, b = str(st.get("sample_aspect_ratio") or "1:1").partition(":")
+    try:
+        return (int(a) / int(b)) if int(a) and int(b or 0) else 1.0
+    except ValueError:
+        return 1.0
+
+
+def active_area(path, start, dur, w, h):
+    """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes in [start,
+    start+dur): the largest area any of them shows (a dark scene alone looks barred). The whole frame
+    when cropdetect says nothing."""
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-skip_frame", "nokey", "-ss", "%.3f" % max(0.0, start),
+             "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
+             "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0", "-f", "null", "-"])
+    m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
+    if not m:
+        return (w, h, 0, 0)
+    cw, ch, cx, cy = (int(x) for x in m[-1])
+    if not cw or not ch or cw > w or ch > h:
+        return (w, h, 0, 0)
+    return (cw, ch, cx - cx % 2, cy - cy % 2)
+
+
+def tonemap_vf(rv, pix_fmt):
+    """HDR (PQ or HLG) to SDR BT.709 limited range in `pix_fmt`, hable, from the replacement's own tags"""
+    rng = {"pc": "full", "jpeg": "full"}.get(rv.get("color_range"), "limited")
+    return ("zscale=tin=%s:min=%s:pin=%s:rin=%s:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+            "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=limited,format=%s" % (
+                rv["color_transfer"], rv.get("color_space") or "bt2020nc", rv.get("color_primaries") or "bt2020",
+                rng, pix_fmt))
+
+
+def donor_vf(osz, oa, rsz, ra, o_sar=1.0, r_sar=1.0, tone=None):
+    """v's extra filters that put a replacement of size `rsz` (its picture `ra` = (w, h, x, y) inside its
+    bars) into ours of size `osz` (ours `oa`): crop its bars (pre_vf), scale to our active picture (fit) and
+    pad back to our frame (post_vf); `tone` runs at the smaller of the two pictures. Refuse when the two
+    pictures differ in aspect by more than DONOR_ASPECT_TOL."""
+    (ow, oh), (rw, rh) = osz, rsz
+    (aw, ah, ax, ay), (bw, bh, bx, by) = oa, ra
+    oasp, rasp = aw * o_sar / ah, bw * r_sar / bh
+    if abs(rasp / oasp - 1) > DONOR_ASPECT_TOL:
+        raise Refuse("it is framed otherwise: %.3f:1 inside its bars against our %.3f:1 (open matte or IMAX)" % (
+            rasp, oasp))
+    pre = ["crop=%d:%d:%d:%d" % (bw, bh, bx, by)] if (bw, bh) != (rw, rh) else []
+    post = ["pad=%d:%d:%d:%d:black" % (ow, oh, ax, ay)] if (aw, ah) != (ow, oh) else []
+    if tone and bw * bh > aw * ah:
+        post.insert(0, tone)  # tonemapped at the smaller picture: a 2160p donor of a 1080p file, a quarter of the pixels
+    elif tone:
+        pre.append(tone)
+    out = {}
+    if pre:
+        out["pre_vf"] = ",".join(pre)
+    if post:
+        out["fit"], out["post_vf"] = (aw, ah), ",".join(post)
+    return out
+
+
+def framing_cost(o_frames, r_frames, d, search=0.1):
+    """the framing proof's score (see DONOR_FRAME_MAX) of grey frames [(pts_s, bytes)], each of ours paired
+    with the replacement's nearest to it, at the shift within `search` of `d` that scores best. None when
+    fewer than 5 frames of ours are not flat (DONOR_FLAT) or fewer than 80% of them pair."""
+    def norm(b):
+        m = sum(b) / len(b)
+        dev = sum(abs(x - m) for x in b) / len(b)
+        return dev, [(x - m) / max(dev, 1e-6) for x in b]
+    on = [(t, n) for t, (dev, n) in ((t, norm(b)) for t, b in o_frames) if dev >= DONOR_FLAT]
+    if len(on) < 5 or len(r_frames) < 5:
+        return None
+    rt = [t for t, _ in r_frames]
+    rn = [norm(b)[1] for _, b in r_frames]
+    step = statistics.median(b - a for a, b in zip(rt, rt[1:]))
+    best = None
+    for t in rt:
+        dd = t - on[0][0]
+        if abs(dd - d) > search:
+            continue
+        cost, n = 0.0, 0
+        for ot, ob in on:
+            j = bisect.bisect_left(rt, ot + dd - step / 2)
+            if j >= len(rt) or abs(rt[j] - (ot + dd)) > step / 2:
+                continue
+            cost += sum(abs(x - y) for x, y in zip(ob, rn[j])) / len(ob)
+            n += 1
+        if n >= len(on) * 0.8 and (best is None or cost / n < best):
+            best = cost / n
+    return best
+
+
+def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep):
+    """v's extra filters (donor_vf) for a replacement of another picture size than ours or HDR for our SDR
+    file, with the framing proved on the frames before the gap: {} for one of our size and transfer, so its
+    commands are unchanged. Refuse: an SDR picture for our HDR one, framed otherwise, or not proved."""
+    o_trc, r_trc = ovs.get("color_transfer"), rv.get("color_transfer")
+    if o_trc in HDR_TRC and r_trc not in HDR_TRC:
+        raise Refuse("its picture is not HDR (%s): it cannot fill our %s picture" % (r_trc or "untagged", o_trc))
+    tone = tonemap_vf(rv, ovs.get("pix_fmt") or "yuv420p") if r_trc in HDR_TRC and o_trc not in HDR_TRC else None
+    rsz = (int(rv.get("width") or 0), int(rv.get("height") or 0))
+    if rsz == tuple(osz) and not tone:
+        return {}
+    need_filters((("zscale", "tonemap") if tone else ()) + (("cropdetect",) if rsz != tuple(osz) else ()))
+    if rsz == tuple(osz):
+        rep["donor"] = {"tonemap": r_trc}
+        return {"pre_vf": tone}
+    if not all(rsz):
+        raise Refuse("its picture size cannot be read")
+    t0 = max(0.0, cA - 0.5 - DONOR_AREA_S)
+    oa = active_area(src, t0, cA - 0.5 - t0, *osz)
+    ra = active_area(repl, t0 + voff, cA - 0.5 - t0, *rsz)
+    out = donor_vf(osz, oa, rsz, ra, _sar(ovs), _sar(rv), tone)
+    # the proof compares the two active pictures; a tonemap runs on a small copy, enough for 32x18 grey
+    crop = lambda a, sz: "crop=%d:%d:%d:%d" % a if a[:2] != tuple(sz) else ""  # noqa: E731
+    rvf = ",".join(x for x in (crop(ra, rsz), tone and "scale=64:36:flags=area," + tone) if x)
+    o = grey_frames(src, cA - 3.5, 3.0, crop(oa, osz))
+    r = grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf)
+    cost = framing_cost(o, r, voff)
+    rep["donor"] = {"size": list(rsz), "ours": list(osz), "area": [list(ra), list(oa)], "tonemap": r_trc if tone else None,
+                    "framing": None if cost is None else round(cost, 3), "filters": out}
+    if cost is None:
+        raise Refuse("its framing cannot be proved: the frames before the gap are too dark or do not pair")
+    if cost > DONOR_FRAME_MAX:
+        raise Refuse("it is framed otherwise: its picture differs from ours by %.2f (over %.2f)" % (cost, DONOR_FRAME_MAX))
+    return out
+
+
 class Bits:
     def __init__(self, b):
         self.b, self.i = b, 0
@@ -1337,11 +1489,13 @@ def envelope(path, start, dur, track=0, rate=1000):
 GREY_W, GREY_H = 32, 18
 
 
-def grey_frames(path, start, dur):
-    """[(pts_s on the file's clock, 32x18 grey bytes)] of the first video track for frames in [start, start+dur)"""
+def grey_frames(path, start, dur, vf=""):
+    """[(pts_s on the file's clock, 32x18 grey bytes)] of the first video track for frames in [start, start+dur),
+    after the filters `vf` (a crop of its bars, say)"""
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-copyts", "-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur,
              "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough",
-             "-vf", "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H), "-f", "rawvideo", "-"])
+             "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H),
+             "-f", "rawvideo", "-"])
     pts = [float(m) for m in re.findall(rb"pts_time:\s*(-?[0-9.]+)", r.stderr)]
     n = GREY_W * GREY_H
     out = []
@@ -1641,10 +1795,17 @@ def x265_threads() -> list:
     return ["pools=%d" % max(1, min(X265_POOL, n)), "frame-threads=%d" % X265_FRAME_THREADS]
 
 
+def video_filter(v):
+    """fps and our picture size; a donor of another size or HDR adds donor_fit's filters around them"""
+    w, h = v.get("fit") or (v["w"], v["h"])
+    core = "fps=%s,scale=%d:%d:flags=lanczos" % (v["fps"], w, h)
+    return ",".join(x for x in (v.get("pre_vf"), core, v.get("post_vf")) if x)
+
+
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     a = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", src,
          "-map", "0:v:0", "-an", "-sn", "-dn",
-         "-vf", "fps=%s,scale=%d:%d:flags=lanczos" % (v["fps"], v["w"], v["h"]),
+         "-vf", video_filter(v),
          "-c:v", v["enc"], "-pix_fmt", nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else v["pix_fmt"],
          "-b:v", str(int(bps)), "-maxrate", str(int(maxrate)),
          "-bufsize", str(int(bufsize)), "-g", "100000", "-forced-idr", "1"]
@@ -2340,7 +2501,9 @@ def plan(a, rep, work):
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
              range=ovs.get("color_range"), hdr=hdr, x264=[], x265=[], preset=getattr(a, "video_preset", None))
     rv = next((s for s in rstreams if s.get("codec_type") == "video"), {})
-    if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer"):
+    v.update(donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
+    if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer") and not (
+            rep.get("donor") or {}).get("tonemap"):
         rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
             rv.get("color_transfer"), ovs.get("color_transfer")))
     ps_identical = None

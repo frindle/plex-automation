@@ -1,0 +1,257 @@
+"""A live rebuild's donor may be of any resolution class: the same first, then higher, then lower.
+Its picture is cropped, scaled and padded into ours (tonemapped when it is HDR and ours is not),
+with the framing proved; a whole-file swap keeps the same-class rules."""
+import dataclasses
+import os
+import random
+import sys
+from fractions import Fraction
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import pytest  # noqa: E402
+import test_substitute as TS  # noqa: E402
+from fakes_intake import FakeNewznab, make_nzb  # noqa: E402
+from test_substitute_swap import facts  # noqa: E402
+
+from tiering.offload import newznab as nz  # noqa: E402
+from tiering.offload import qualify as q  # noqa: E402
+from tiering.offload import stitch as st  # noqa: E402
+
+GB = 1_000_000_000
+
+
+# ---- same_cut: donor against swap
+
+def test_another_class_is_a_donor_but_never_a_swap(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    for new in (facts(width=3840, height=2160), facts(width=1280, height=720), facts(width=3840, height=1600)):
+        assert "resolution" in w.sub.same_cut(facts(), new, w.deps)
+        assert w.sub.same_cut(facts(), new, w.deps, donor=True) is None
+
+
+def test_a_smaller_picture_by_its_size_is_a_donor_but_never_a_swap(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    own, new = facts(size=10 * GB, vcodec="h264"), facts(size=GB, vcodec="h264")
+    assert "smaller picture" in w.sub.same_cut(own, new, w.deps)
+    assert w.sub.same_cut(own, new, w.deps, donor=True) is None
+
+
+def test_an_sdr_release_never_fills_our_hdr_picture(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    own = facts(hdr=["pq"])
+    for new in (facts(hdr=[]), facts(width=3840, height=2160, hdr=[])):
+        assert "HDR10" in w.sub.same_cut(own, new, w.deps, donor=True)
+    assert "HDR10" in w.sub.same_cut(own, facts(hdr=[]), w.deps)
+
+
+def test_our_dolby_vision_over_hdr10_needs_only_hdr10_in_a_donor(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    own, new = facts(hdr=["dv", "pq"]), facts(width=3840, height=2160, hdr=["pq"])
+    assert w.sub.same_cut(own, new, w.deps, donor=True) is None
+    assert "Dolby Vision" in w.sub.same_cut(own, facts(hdr=["pq"]), w.deps)
+    # a Dolby Vision picture with no HDR10 under it (profile 5) still never fills an SDR one
+    assert "profile 5" in w.sub.same_cut(facts(hdr=[]), facts(hdr=["dv"]), w.deps, donor=True)
+
+
+def test_a_donor_still_needs_the_same_cut_and_sound(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    assert "cut" in w.sub.same_cut(facts(), facts(width=3840, height=2160, duration_s=6000.0), w.deps, donor=True)
+    assert "first sound" in w.sub.same_cut(facts(), facts(width=1280, height=720, audio=["fra", "eng"]),
+                                           w.deps, donor=True)
+
+
+@pytest.mark.parametrize("donor", [True, False])
+def test_a_planned_alternative_of_another_class_is_imported_only_as_a_donor(tmp_path, monkeypatch, donor):
+    w = TS.world(tmp_path, monkeypatch, found=None)
+    monkeypatch.setattr(w.sub, "nzb_named_resolution", lambda raw: 2160 if raw == b"p1,p2" else 0)
+    d = dataclasses.replace(w.deps, probe=lambda head: {}, donor=donor)
+    w.sub.choose(w.db, {**w.row, "release_name": "Movie.2000.1080p.BluRay"}, d, True)
+    assert bool(w.importer.calls and w.importer.calls[0][0] == b"p1,p2") is donor
+
+
+# ---- the search order: same, then higher, then lower
+
+ROW = {"release_name": "Movie.2020.1080p.WEB-DL.H264-GRP", "title": "Movie", "year": 2020, "size": 4 * GB}
+RELS = [("Movie.2020.720p.WEB-DL.H264-AAA", 2 * GB), ("Movie.2020.2160p.WEB-DL.x265-BBB", 12 * GB),
+        ("Movie.2020.1080p.WEB-DL.H264-CCC", 4 * GB), ("Movie.2020.480p.WEB-DL.H264-DDD", GB)]
+
+
+def tried(fit_kw, takes=()):
+    s = FakeNewznab({f"g{i}": {"title": t, "nzb": make_nzb([f"m{i}@t"]), "size": n} for i, (t, n) in enumerate(RELS)})
+    ix = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")])
+    order = []
+
+    def accept(rel, raw):
+        order.append(rel.title.split(".")[2])
+        return None if order[-1] in takes else "not this one"
+    try:
+        sc = q.score_restore(ROW, ix, frozenset({"own@t"}), stop_at=1, verify=lambda raw: True,
+                             fit=q.Fit(accept=accept, max_refused=10, **fit_kw))
+    finally:
+        s.close()
+    return order, sc
+
+
+def test_a_donor_search_tries_the_same_class_then_higher_then_lower():
+    order, sc = tried({"donor": True})
+    assert order == ["1080p", "2160p", "720p"]  # 480p: below 720p, an SD upscale
+    assert sc["why"].get("below the quality floor") == 1
+
+
+def test_a_lower_class_is_taken_only_when_nothing_else_is_left():
+    order, sc = tried({"donor": True}, takes=("2160p", "720p"))
+    assert order == ["1080p", "2160p"] and "2160p" in sc["candidate"]["title"]
+    order, sc = tried({"donor": True}, takes=("720p",))
+    assert order == ["1080p", "2160p", "720p"] and "720p" in sc["candidate"]["title"]
+
+
+def test_a_swap_search_keeps_the_same_class():
+    order, sc = tried({})
+    assert order == ["1080p"]
+    assert sc["why"].get("another resolution by its name") == 1
+
+
+# ---- the filters that put a donor's picture into ours
+
+def test_a_scope_donor_with_bars_goes_into_our_barred_frame():
+    f = st.donor_vf((1920, 1080), (1920, 800, 0, 140), (3840, 2160), (3840, 1600, 0, 280))
+    assert f == {"pre_vf": "crop=3840:1600:0:280", "fit": (1920, 800), "post_vf": "pad=1920:1080:0:140:black"}
+    v = dict(fps=Fraction(24000, 1001), w=1920, h=1080, **f)
+    assert st.video_filter(v) == ("crop=3840:1600:0:280,fps=24000/1001,scale=1920:800:flags=lanczos,"
+                                  "pad=1920:1080:0:140:black")
+
+
+def test_a_full_frame_donor_of_another_size_is_only_scaled():
+    assert st.donor_vf((1920, 1080), (1920, 1080, 0, 0), (3840, 2160), (3840, 2160, 0, 0)) == {}
+    assert st.donor_vf((3840, 2160), (3840, 2160, 0, 0), (1280, 720), (1280, 720, 0, 0)) == {}
+
+
+@pytest.mark.parametrize("ra", [(3840, 2160, 0, 0), (3840, 1920, 0, 120), (2880, 2160, 480, 0)])
+def test_a_donor_framed_otherwise_is_refused(ra):
+    # ours 2.40:1 inside its bars; an open-matte 16:9, an IMAX 2:1 and a 4:3 donor
+    with pytest.raises(st.Refuse, match="framed otherwise"):
+        st.donor_vf((1920, 1080), (1920, 800, 0, 140), (3840, 2160), ra)
+
+
+def test_a_donor_within_one_percent_of_our_aspect_is_taken():
+    f = st.donor_vf((1920, 1080), (1920, 800, 0, 140), (3840, 2160), (3840, 1616, 0, 272))
+    assert f["fit"] == (1920, 800)
+
+
+def test_the_tonemap_runs_on_the_smaller_picture():
+    tone = st.tonemap_vf({"color_transfer": "smpte2084", "color_space": "bt2020nc", "color_primaries": "bt2020",
+                          "color_range": "tv"}, "yuv420p")
+    assert tone.startswith("zscale=tin=smpte2084:min=bt2020nc:pin=bt2020:rin=limited:t=linear")
+    assert "tonemap=tonemap=hable" in tone and tone.endswith("format=yuv420p")
+    big = st.donor_vf((1920, 1080), (1920, 800, 0, 140), (3840, 2160), (3840, 1600, 0, 280), tone=tone)
+    assert big["post_vf"] == tone + ",pad=1920:1080:0:140:black" and tone not in big["pre_vf"]
+    small = st.donor_vf((3840, 2160), (3840, 2160, 0, 0), (1920, 1080), (1920, 1080, 0, 0), tone=tone)
+    assert small == {"pre_vf": tone}
+
+
+def test_hlg_is_tonemapped_from_its_own_transfer():
+    tone = st.tonemap_vf({"color_transfer": "arib-std-b67"}, "yuv420p10le")
+    assert "tin=arib-std-b67:min=bt2020nc:pin=bt2020:rin=limited" in tone and tone.endswith("format=yuv420p10le")
+
+
+def test_our_command_is_unchanged_without_donor_filters():
+    v = dict(enc="libx264", fps=Fraction(24000, 1001), w=1920, h=1080, pix_fmt="yuv420p", primaries="bt709",
+             trc="bt709", space="bt709", range="tv", hdr={"master": None, "cll": None}, x264=[], x265=[], preset=None)
+    cmd = st.video_cmd(v, "in.mkv", 1.0, 2.0, 4e6, 8e6, 8e6, [], "out.mkv")
+    assert cmd[cmd.index("-vf") + 1] == "fps=24000/1001,scale=1920:1080:flags=lanczos"
+
+
+# ---- donor_fit: what the plan adds for a replacement
+
+OURS = {"color_transfer": "bt709", "pix_fmt": "yuv420p", "sample_aspect_ratio": "1:1"}
+PQ = {"color_transfer": "smpte2084", "color_space": "bt2020nc", "color_primaries": "bt2020", "color_range": "tv"}
+
+
+@pytest.fixture
+def tools(monkeypatch):
+    seen = {"filters": [], "areas": {}, "grey": {}}
+
+    def no_run(cmd, check=True):
+        raise AssertionError("ffmpeg run for a donor that needs nothing: %s" % cmd[:3])
+    monkeypatch.setattr(st, "run", no_run)
+    monkeypatch.setattr(st, "need_filters", lambda names: seen["filters"].append(tuple(names)))
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h: seen["areas"].get(path, (w, h, 0, 0)))
+    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="": seen["grey"][path])
+    return seen
+
+
+def frames(seed, t0=0.0, n=40, flat=False, gain=1.0, lift=0):
+    rnd = random.Random(seed)
+    out = []
+    for i in range(n):
+        px = [16] * (st.GREY_W * st.GREY_H) if flat else [rnd.randrange(30, 220) for _ in range(st.GREY_W * st.GREY_H)]
+        out.append((t0 + i / 24, bytes(min(255, int(x * gain) + lift) for x in px)))
+    return out
+
+
+def test_a_donor_of_our_size_and_transfer_changes_nothing(tools):
+    rep = {}
+    assert st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1920, "height": 1080,
+                                                                    "color_transfer": "bt709"}, rep) == {}
+    assert rep == {} and tools["filters"] == []
+
+
+def test_an_sdr_donor_for_our_hdr_file_is_refused(tools):
+    with pytest.raises(st.Refuse, match="not HDR"):
+        st.donor_fit("o", "r", 600.0, 0.0, (3840, 2160), {**OURS, **PQ},
+                     {"width": 1920, "height": 1080, "color_transfer": "bt709"}, {})
+
+
+def test_an_hdr_donor_of_our_size_for_our_hdr_file_is_not_tonemapped(tools):
+    assert st.donor_fit("o", "r", 600.0, 0.0, (3840, 2160), {**OURS, **PQ}, {"width": 3840, "height": 2160, **PQ},
+                        {}) == {}
+
+
+def test_an_hdr_donor_of_our_size_is_tonemapped_for_our_sdr_file(tools):
+    rep = {}
+    f = st.donor_fit("o", "r", 600.0, 0.0, (1920, 1080), OURS, {"width": 1920, "height": 1080, **PQ}, rep)
+    assert f == {"pre_vf": st.tonemap_vf(PQ, "yuv420p")} and rep["donor"]["tonemap"] == "smpte2084"
+    assert tools["filters"] == [("zscale", "tonemap")]
+
+
+def test_a_4k_scope_donor_is_fitted_and_its_framing_proved(tools):
+    tools["areas"].update(o=(1920, 800, 0, 140), r=(3840, 1600, 0, 280))
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0, gain=0.8, lift=12))
+    rep = {}
+    f = st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 3840, "height": 2160}, rep)
+    assert f == {"pre_vf": "crop=3840:1600:0:280", "fit": (1920, 800), "post_vf": "pad=1920:1080:0:140:black"}
+    assert rep["donor"]["framing"] < 0.05 and tools["filters"] == [("cropdetect",)]
+
+
+def test_a_donor_whose_picture_differs_from_ours_is_refused(tools):
+    tools["areas"].update(o=(1920, 800, 0, 140), r=(3840, 1600, 0, 280))
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(2, t0=598.0))
+    rep = {}
+    with pytest.raises(st.Refuse, match="framed otherwise"):
+        st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 3840, "height": 2160}, rep)
+    assert rep["donor"]["framing"] > 1.0  # unrelated pictures: about sqrt 2
+
+
+def test_a_donor_framed_otherwise_by_cropdetect_is_refused_before_the_proof(tools):
+    tools["areas"].update(o=(1920, 800, 0, 140), r=(3840, 2160, 0, 0))
+    with pytest.raises(st.Refuse, match="framed otherwise"):
+        st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 3840, "height": 2160}, {})
+
+
+def test_a_framing_that_cannot_be_proved_is_refused(tools):
+    tools["grey"].update(o=frames(1, t0=596.5, flat=True), r=frames(1, t0=598.0, flat=True))
+    with pytest.raises(st.Refuse, match="cannot be proved"):
+        st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
+
+
+def test_a_missing_filter_refuses_the_release(monkeypatch):
+    class R:
+        stdout = b"Filters:\n T.. = Timeline support\n ... cropdetect        V->V       Auto-detect\n"
+    monkeypatch.setattr(st, "_FILTERS", None)
+    monkeypatch.setattr(st, "run", lambda cmd, check=True: R())
+    st.need_filters(("cropdetect",))
+    with pytest.raises(st.Refuse, match="zscale"):
+        st.need_filters(("cropdetect", "zscale"))

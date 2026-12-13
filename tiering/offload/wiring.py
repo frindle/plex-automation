@@ -165,7 +165,8 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
     """The live substitute's dependencies (`substitute.Deps`) on the shared clients.
     `short_lived`: the caller's process ends soon, so the hash build is left to the runner.
     `live`: for a live stitch, which a viewer waits on: a candidate's articles are checked by a
-    sample (`qualify.stat_sample`), not one by one, and more candidates are tried."""
+    sample (`qualify.stat_sample`), not one by one, and more candidates are tried, of any
+    resolution class (`donor`: the pick only fills a stretch, scaled into our picture)."""
     e = dict(os.environ if env is None else env)
     c = clients(e)
     qualify, sub, nz, ops, notify, probe = (
@@ -186,7 +187,8 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
         notify=notify.notify_from_env(), arr=notify.arr_sync_from_env(),
         manifest_dir=cfg.manifests,
         tierfs_mount=cfg.tierfs_mount, path_map=cfg.path_map,
-        fit=functools.partial(qualify.Fit, max_refused=LIVE_MAX_REFUSED) if live else qualify.Fit,
+        fit=functools.partial(qualify.Fit, max_refused=LIVE_MAX_REFUSED, donor=True) if live else qualify.Fit,
+        donor=live,
         probe=probe.probe_bytes, spawn=sub.no_spawn if short_lived else None,
         reads=read_counter(e),
         open_holders=lambda path: _mod("ops").scan_open_holders(path, ignore_comm=()),
