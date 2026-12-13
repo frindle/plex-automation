@@ -1576,6 +1576,15 @@ def _decode_errors(path, start_s, length_s):
     return len(lines), (mask_paths(lines[0])[:160] if lines else "")
 
 
+def _dead_span(id):
+    """(first byte, end) of the stretches the runner's test-dead file lists for the row; (0, 0) when none."""
+    try:
+        spans = json.load(open(os.environ.get("TIERING_TEST_DEAD_FILE") or "/state/test-dead.json")).get(id) or []
+        return min(int(s[0]) for s in spans), max(int(s[1]) for s in spans)
+    except (OSError, ValueError, AttributeError, TypeError, IndexError):
+        return 0, 0
+
+
 def sc_l():
     """L: a stretch of a row is gone from Usenet (the runner's test-dead file lists it) and a server
     transcode plays through it at 1x like a viewer, with no player: the live stitch must rebuild the
@@ -1596,13 +1605,9 @@ def sc_l():
     dur_s = _int(md.get("duration")) / 1000
     if not check(scn, dur_s > 0, "Plex lists the row with a duration"):
         return
-    try:
-        spans = json.load(open(os.environ.get("TIERING_TEST_DEAD_FILE") or "/state/test-dead.json")).get(id) or []
-    except (OSError, ValueError, AttributeError):
-        spans = []
-    if not check(scn, bool(spans), "the test-dead file lists a lost stretch for the row"):
+    lo, hi = _dead_span(id)
+    if not check(scn, hi > lo, "the test-dead file lists a lost stretch for the row"):
         return
-    lo, hi = min(int(s[0]) for s in spans), max(int(s[1]) for s in spans)
     from_s = float(os.environ.get("E2E_L_FROM_S") or _ms_at(md, row, lo) / 1000)
     to_s = float(os.environ.get("E2E_L_TO_S") or _ms_at(md, row, hi) / 1000)
     head_s = _ms_at(md, row, _int(row.get("head_len"))) / 1000
@@ -1726,6 +1731,108 @@ def sc_l():
     n, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40)
     check(scn, n == 0, f"a full decode of the seam ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is clean "
           f"({'not run: ' + first if n is None else str(n) + ' error line(s)'}{': ' + first if n else ''})")
+    _end(scn, id, t0, ev0)
+
+
+def fetch_resuming(base, token, key, size, budget_s, read_timeout_s=120, client="e2e-harness-download"):
+    """Download a part the way the Plex app's download queue does: one GET, and when the server goes quiet
+    for `read_timeout_s` or drops the connection, the same GET again from the byte reached (Range), until
+    all `size` bytes came or `budget_s` ran out. A server that answers a resume with the whole file (200)
+    is read again from the start. Returns (bytes, sha256 hex, longest wait for data in seconds, resumes,
+    last error or "")."""
+    u = urllib.parse.urlparse(base)
+    h, n, longest, resumes, err = hashlib.sha256(), 0, 0.0, -1, ""
+    end = last = time.time()
+    end += budget_s
+    while n < size and time.time() < end:
+        resumes += 1
+        if resumes:
+            time.sleep(2)
+        hdr = {"X-Plex-Token": token, "X-Plex-Client-Identifier": client, "X-Plex-Platform": "Android"}
+        if n:
+            hdr["Range"] = f"bytes={n}-"
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=read_timeout_s)
+        try:
+            conn.request("GET", key + "?download=1", headers=hdr)
+            r = conn.getresponse()
+            if r.status == 200 and n:
+                h, n = hashlib.sha256(), 0
+            elif r.status != (206 if n else 200):
+                err = f"HTTP {r.status}"
+                if r.status < 500:
+                    break  # a refusal, not a server that is busy: asking again changes nothing
+                continue
+            while n < size:
+                b = r.read(min(MIB, size - n))
+                if not b:
+                    err = "the server ended the reply early"
+                    break
+                now = time.time()
+                longest, last = max(longest, now - last), now
+                h.update(b)
+                n += len(b)
+        except (OSError, http.client.HTTPException) as e:  # a quiet server raises TimeoutError (an OSError)
+            err = type(e).__name__
+        finally:
+            conn.close()
+    if n < size:
+        longest = max(longest, time.time() - last)
+    return n, h.hexdigest(), longest, max(resumes, 0), err
+
+
+def sc_ld():
+    """LD: the Plex app's Download of a row with a lost stretch (the test-dead file lists it, as for L), with
+    no player: the server reads the file at full speed, the promote meets the stretch, and the live stitch
+    must rebuild it while the download waits and asks again from where it got to (fetch_resuming). Pass:
+    every byte comes within E2E_LD_BUDGET_S (default 2400), the download equals the file on disk once the
+    row is whole (the rebuilt stretch: never zeros or bytes that are not in the file), a decode of the
+    stretch is clean, live_rebuild_started was raised and live_rebuild_failed was not. Env: E2E_LD_ID
+    (default E2E_L_ID, then the try row), E2E_LD_READ_TIMEOUT_S (default 120), E2E_LD_STALL_S (longest
+    wait for data allowed; default the budget), E2E_L_WHOLE_S (default 2400)."""
+    scn = "LD"
+    plex = Plex()
+    id = os.environ.get("E2E_LD_ID") or os.environ.get("E2E_L_ID") or try_id()
+    row = row_of(id) if id else None
+    if not check(scn, bool(row) and row["state"] == "offloaded",
+                 f"the row is offloaded (state {row['state'] if row else 'not found'})"):
+        return
+    lo, hi = _dead_span(id)
+    if not check(scn, hi > lo, "the test-dead file lists a lost stretch for the row"):
+        return
+    md, size = _meta(plex, row.get("rating_key")), _int(row["size"])
+    part = _part(md, size)
+    if not check(scn, part is not None, "Plex has a part of the row's size"):
+        return
+    from_s, to_s = _ms_at(md, row, lo) / 1000, _ms_at(md, row, hi) / 1000
+    budget = _int(os.environ.get("E2E_LD_BUDGET_S"), 2400)
+    say("INFO", scn, f"download {size >> 20} MiB through the lost stretch {from_s:.0f}s to {to_s:.0f}s "
+        f"({(hi - lo) >> 20} MiB); budget {budget}s")
+    t0, ev0 = time.time(), events_size()
+    n, sha, gap, resumes, err = fetch_resuming(plex.base, plex.token, part["key"], size, budget,
+                                               _int(os.environ.get("E2E_LD_READ_TIMEOUT_S"), 120))
+    check(scn, n == size, f"received {n} of {size} bytes in {time.time() - t0:.0f}s ({resumes} resume(s)"
+          f"{'; last error ' + err if err else ''})")
+    stall = float(os.environ.get("E2E_LD_STALL_S") or budget)
+    check(scn, gap <= stall, f"the longest wait for data was {gap:.0f}s (bound {stall:.0f}s)")
+    al = alert_kinds_since(t0)
+    check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
+    check(scn, not al.get("live_rebuild_failed"), "no live_rebuild_failed alert")
+    whole_by = time.time() + _int(os.environ.get("E2E_L_WHOLE_S"), 2400)
+    r = row_of(id)
+    while r and r["state"] != "whole" and time.time() < whole_by:
+        time.sleep(15)
+        r = row_of(id)
+    if not check(scn, bool(r) and r["state"] == "whole", f"the row is whole again (state {r['state'] if r else '?'}, "
+                 f"{time.time() - t0:.0f}s after the start)"):
+        _end(scn, id, t0, ev0)
+        return
+    if n == size:
+        check(scn, _local_sha(r, 0, size) == sha, "the download is byte-identical to the file on disk now")
+        say("INFO", scn, "the download " + ("equals" if sha == row.get("sha256") else "differs from")
+            + " the original release (a rebuilt stretch differs)")
+    nerr, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40)
+    check(scn, nerr == 0, f"a full decode of the stretch ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is clean "
+          f"({'not run: ' + first if nerr is None else str(nerr) + ' error line(s)'}{': ' + first if nerr else ''})")
     _end(scn, id, t0, ev0)
 
 
@@ -2274,7 +2381,7 @@ def sc_audit():
 
 SCEN = {"diag": sc_diag, "up": sc_up, "state": sc_state, "AB": sc_ab, "I": sc_i, "stop": sc_stop, "C": sc_c,
         "D": sc_d, "E": sc_e, "F": sc_f, "G": sc_g, "H": sc_h, "N": sc_n, "fail": sc_fail, "unfail": sc_unfail,
-        "T": sc_t, "L": sc_l, "S": sc_s, "Z": sc_z, "M": sc_m, "K": sc_k, "W": sc_w, "P": sc_p, "R": sc_r, "audit": sc_audit}
+        "T": sc_t, "L": sc_l, "LD": sc_ld, "S": sc_s, "Z": sc_z, "M": sc_m, "K": sc_k, "W": sc_w, "P": sc_p, "R": sc_r, "audit": sc_audit}
 
 
 def _load_extras(quiet=False):

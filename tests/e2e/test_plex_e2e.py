@@ -64,6 +64,60 @@ class T(unittest.TestCase):
         self.assertEqual(SEEN[-1][2], PLAYER)
 
 
+BLOB = bytes(range(256)) * (3 * 4096)  # 3 MiB
+DL = {"drop": True, "range": True, "asks": []}
+
+
+class D(http.server.BaseHTTPRequestHandler):
+    """A part download that drops the first connection after 1 MiB, and honours Range unless told not to."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        rng = self.headers.get("Range") if DL["range"] else None
+        DL["asks"].append(rng)
+        start = int(rng.split("=")[1].rstrip("-")) if rng else 0
+        body = BLOB[start:]
+        self.send_response(206 if rng else 200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if DL["drop"]:
+            DL["drop"] = False
+            self.wfile.write(body[:1 << 20])
+            self.wfile.flush()
+            self.connection.shutdown(2)
+            return
+        self.wfile.write(body)
+
+
+class Download(unittest.TestCase):
+    def setUp(self):
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), D)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        DL.update(drop=True, range=True, asks=[])
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def fetch(self):
+        import hashlib
+        import plex_e2e as e
+        n, sha, _, resumes, _ = e.fetch_resuming(f"http://127.0.0.1:{self.srv.server_port}", "tok", "/library/parts/1/f.mkv",
+                                                 len(BLOB), 60, read_timeout_s=10)
+        return n, sha == hashlib.sha256(BLOB).hexdigest(), resumes
+
+    def test_a_dropped_download_goes_on_from_the_byte_reached(self):
+        self.assertEqual(self.fetch(), (len(BLOB), True, 1))
+        self.assertEqual(DL["asks"], [None, "bytes=1048576-"])
+
+    def test_a_server_that_ignores_range_is_read_again_from_the_start(self):
+        DL["range"] = False
+        self.assertEqual(self.fetch(), (len(BLOB), True, 1))
+
+
 class Pure(unittest.TestCase):
     def test_first_segment_of_a_whole_file_playlist(self):
         import plex_e2e as e
