@@ -2112,6 +2112,19 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
             _sleep(pause)
 
 
+def _beside(idx, owned, suspect) -> bool:
+    """Chunk idx is next to a rebuild's chunk (owned), or to a run of chunks being re-read after a wrong
+    read (suspect) that is. 12-13 LT smoke: chunks of one gone run, read at once, each sat out its
+    ladder until the one before it was taken, so the run was found at one chunk per 7-15 s."""
+    for step in (-1, 1):
+        k = idx + step
+        while k in suspect and k not in owned:
+            k += step
+        if k in owned:
+            return True
+    return False
+
+
 def _gone(right, wrong) -> bool:
     """The release is gone, not one chunk of it: at least 3 of the probed chunks read wrong, and two
     in three of those that could be read at all."""
@@ -2290,8 +2303,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     warm = getattr(resc, "warm", None)
                     if warm is not None:
                         warm()  # returns at once: the pick runs in the rescue's thread
-                # a neighbour of a stretch being rebuilt: one re-read, not the ladder
-                return resc is not None and resc.active() and bool({idx - 1, idx + 1} & resc.owned())
+                # beside a stretch being rebuilt, or a run of wrong reads that is: one re-read, not the ladder
+                return resc is not None and resc.active() and _beside(idx, resc.owned(), suspect)
             return ask
         listable = getattr(resc, "listable", None)
 
