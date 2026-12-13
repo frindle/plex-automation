@@ -2189,11 +2189,18 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             raise ChunkMismatch(dead[0] if dead else start) from err
         owned: set = set()
         last_wait = 0.0
+        # chunk -> when a read of it last came back with wrong bytes: its re-reads are under way. Players
+        # are kept waiting meanwhile (wait lines): after TIERFS_FILL_STALL_S of no listing they read
+        # the remote instead, and a stretch gone from Usenet then reaches them as zeros, or a test's
+        # original bytes next to rebuilt ones (smoke LD: a download that matched neither).
+        suspect: dict = {}
 
-        def quick(idx):  # a neighbour of a stretch being rebuilt: one re-read, not the ladder
-            if resc is None:
-                return None
-            return lambda: resc.active() and bool({idx - 1, idx + 1} & resc.owned())
+        def quick(idx):  # asked at each wrong read of chunk idx
+            def ask():
+                suspect[idx] = _mono()
+                # a neighbour of a stretch being rebuilt: one re-read, not the ladder
+                return resc is not None and resc.active() and bool({idx - 1, idx + 1} & resc.owned())
+            return ask
         while len(done) < n_chunks or (resc is not None and resc.pending()):
             needed: list = []
             if resc is not None:
@@ -2205,9 +2212,10 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 owned, needed = resc.owned(), resc.needed()
                 if owned - done and not resc.pending():  # never expected: chunks nobody will write
                     raise ChunkMismatch(start + min(owned - done) * chunk_size)
-                if resc.pending() and _mono() - last_wait >= STITCH_WAIT_LINE_S:
-                    os.write(ffd, b"wait\n")  # players keep waiting while the stretch is rebuilt
-                    last_wait = _mono()
+            rereading = any(i in suspect for i in busy.values())
+            if (rereading or (resc is not None and resc.pending())) and _mono() - last_wait >= STITCH_WAIT_LINE_S:
+                os.write(ffd, b"wait\n")  # players keep waiting while a chunk is re-read or a stretch rebuilt
+                last_wait = _mono()
             w = want() if want else None
             if w is not None and w != last_want:
                 last_want = w
@@ -2262,6 +2270,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             for fut in sorted(finished, key=lambda f: busy[f]):
                 idx = busy.pop(fut)
                 started.pop(fut, None)
+                if idx not in busy.values():
+                    suspect.pop(idx, None)
                 if idx in done:
                     continue  # the other copy brought it first
                 off = start + idx * chunk_size
