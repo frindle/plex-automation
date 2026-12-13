@@ -823,7 +823,8 @@ def test_hevc_sets_and_slices_move_to_ids_the_original_does_not_use(sub):
     r = _read(st.set_nal_ids(HEVC, pps, ids), 2)
     assert (r.ue(), r.ue(), r.u(4)) == (20, 5, 0b0101)
     o = st.set_nal_ids(HEVC, sps, ids)
-    assert st.ps_ids(HEVC, [o]) == ({2}, {5}, set()) and o[:2] == sps[:2]
+    assert st.ps_ids(HEVC, [o]) == (set(), {5}, set()) and o[:2] == sps[:2]
+    assert _read(o, 2).u(4) == 2  # the SPS names our VPS
     # IDR slice segment (type 19): first_slice flag, no_output_of_prior_pics, pps id, data
     sl = bytes([19 << 1, 1]) + _bits("1", "0", _ue(0), "110011" * 9)
     r = _read(st.set_nal_ids(HEVC, sl, ids), 2)
