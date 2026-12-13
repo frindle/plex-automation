@@ -812,6 +812,26 @@ ARR_GIVE_UP_S = 24 * 3600.0
 ARR_RESCAN_EVERY_S = 3600.0  # the rescan is sent again at most this often while the record is old
 HASH_SIZE_NOTE = "the size of the release changed"
 HASH_RECHECK_CHUNKS = 256  # the row's state is read again this often (1 GiB) while its hash is built
+# Waits before each new read of a chunk whose read raised (AltMount closed the stream early: an
+# IncompleteRead). Seen live: one such fault 10 GB in stopped the build, which starts again at 0.
+HASH_READ_PAUSES = (2.0, 10.0, 30.0)
+
+
+class _ReadFault(Exception):
+    """A chunk could not be read even after HASH_READ_PAUSES: a fault of the read path, not
+    proof that the release is bad."""
+
+
+def _read_chunk(reader, remote, off, n):
+    for i in range(len(HASH_READ_PAUSES) + 1):
+        try:
+            return reader.read_range(remote, off, n)
+        except Exception as e:  # noqa: BLE001
+            if i == len(HASH_READ_PAUSES) or STOP.is_set():
+                raise _ReadFault(f"read at {off} failed: {str(e) or type(e).__name__}") from e
+            log.warning("substitute hash build: read at %d failed (%s); again in %.0fs",
+                        off, type(e).__name__, HASH_READ_PAUSES[i])
+            time.sleep(HASH_READ_PAUSES[i])
 TMP = ".sub-tmp-"  # L's name + TMP + the new id: the link or file in transit during a swap
 HOLD = ".held"  # a local original that a swap took out of the library: <stub root>/<id>.held
 
@@ -1582,7 +1602,8 @@ def _stub_part(stub, off, n, want_b3, sha, what):
 
 def _hash_build(db, nid, d, stop, out):
     # out["kind"]: why it did not finish: cap (read budget spent), stop (the runner stops), proof
-    # (the release itself is bad: a zero run, a short read, a wrong size)
+    # (the release itself is bad: a zero run, a short read, a wrong size), fault (a read kept
+    # failing: tried again later, the release is not marked bad)
     row = st.get(db, nid)
     if row is None:
         return False
@@ -1623,7 +1644,7 @@ def _hash_build(db, nid, d, stop, out):
                     log.warning("%s: substitute hash build stopped: the row was retired", nid)
                     return None  # the rest of a retired row's file is never fetched
             n = min(cs, mid_end - off)
-            raw = d.reader.read_range(remote, off, n)
+            raw = _read_chunk(d.reader, remote, off, n)
             if len(raw) != n:
                 raise ops.OpsError(f"short read at {off}")
             if has_zero_run(raw):
@@ -1634,7 +1655,7 @@ def _hash_build(db, nid, d, stop, out):
         _stub_part(row["stub_path"], mid_end, tail, row["tail_b3"], sha, "tail")
     except Exception as e:  # noqa: BLE001
         log.error("%s: substitute hash build stopped: %s", nid, e)
-        out["kind"] = "proof"
+        out["kind"] = "fault" if isinstance(e, _ReadFault) else "proof"
         st.log_event(db, nid, "substitute_hash_failed", {"reason": str(e)[:200], "offset": off})
         return False
     blob = b"".join(sums)
