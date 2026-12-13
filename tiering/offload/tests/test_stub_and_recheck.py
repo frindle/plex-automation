@@ -158,3 +158,11 @@ def test_a_neighbour_of_a_stretch_being_rebuilt_gets_one_re_read(monkeypatch):
     with pytest.raises(ops.ChunkMismatch):
         ops._fetch_from(r, "/r", 0, 4, b"\0" * 32, 600.0, quick=lambda: False)
     assert r.n == 4 and slept == [2.0, 10.0, 30.0]  # no rebuild next to it: the whole ladder
+
+
+def test_a_run_of_wrong_reads_beside_a_stretch_is_beside_it_too():
+    owned, suspect = {10, 11}, {12, 13, 14, 16}
+    assert ops._beside(12, owned, suspect) and ops._beside(14, owned, suspect)  # 12-14 read wrong together
+    assert ops._beside(9, owned, set())
+    assert not ops._beside(16, owned, suspect)  # 15 is not being re-read: the run stops there
+    assert not ops._beside(14, owned, {14})  # nothing between it and the stretch reads wrong
