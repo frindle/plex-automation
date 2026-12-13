@@ -49,6 +49,8 @@ CHUNK_S = 30.0           # video is encoded in chunks of whole cue intervals, ea
 COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
 COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
 HASH_WINDOW_S = 60.0
+QUICK_ALIGN_S = 20.0     # the audio match tries this much before the gap first ...
+QUICK_CONF = 0.6         # ... and keeps it only this clear and confirmed after the gap
 
 # EBML element ids
 EBML_HDR, SEGMENT, SEEKHEAD, SEEK, SEEKID, SEEKPOS = 0x1A45DFA3, 0x18538067, 0x114D9B74, 0x4DBB, 0x53AB, 0x53AC
@@ -1011,6 +1013,45 @@ def align(po, pr, ws, wlen, search=15.0, off0=0.0):
     return off1 + lag2 / 1000, conf
 
 
+def find_offset(src, repl, cA, cB, tail, rep):
+    """replacement time - original time from the audio before the gap, confirmed after it.
+
+    A short window is tried first: the replacement is read over the network, and the full 90 s
+    window (120 s of a 2160p remux with the search) took 4 minutes in a live test. The short
+    window's answer is kept only when it is clear and the audio after the gap agrees with it;
+    otherwise the full window decides, as before (its read covers the short one's)."""
+    ws = max(0.0, cA - 2 - 90)
+    wlen = min(90.0, cA - 2 - ws)
+    if wlen < 10:
+        raise Refuse("less than 10 s of original audio before the gap")
+
+    def after(off):
+        return align(src, repl, cB + 0.5, tail, search=2.0, off0=off) if tail >= 5 else None
+
+    def agrees(ab, off):
+        return ab is None or (ab[1] >= MIN_CONF and abs(ab[0] - off) <= MAX_DRIFT_S)
+
+    if wlen > QUICK_ALIGN_S and tail >= 5:
+        qoff, qconf = align(src, repl, cA - 2 - QUICK_ALIGN_S, QUICK_ALIGN_S)
+        if qconf >= QUICK_CONF:
+            ab = after(qoff)
+            if agrees(ab, qoff):
+                rep["align"] = {"offset_s": round(qoff, 4), "confidence": round(qconf, 4), "window_s": QUICK_ALIGN_S}
+                rep["align_after_gap"] = {"offset_s": round(ab[0], 4), "confidence": round(ab[1], 4)}
+                return qoff
+    off, conf = align(src, repl, ws, wlen)
+    rep["align"] = {"offset_s": round(off, 4), "confidence": round(conf, 4), "window_s": round(wlen, 1)}
+    if conf < MIN_CONF:
+        raise Refuse("alignment confidence %.2f below %.2f" % (conf, MIN_CONF))
+    ab = after(off)
+    if ab is not None:
+        rep["align_after_gap"] = {"offset_s": round(ab[0], 4), "confidence": round(ab[1], 4)}
+        if not agrees(ab, off):
+            raise Refuse("replacement does not line up after the gap (%.0f ms, confidence %.2f): other cut or speed" % (
+                (ab[0] - off) * 1000, ab[1]))
+    return off
+
+
 # ---------------------------------------------------------------- strategy: copy vs encode
 
 def window_packets(m, t_lo, t_hi, want=None, hashed=False):
@@ -1550,21 +1591,8 @@ def plan(a, rep, work):
         pass
 
     # ---- align
-    ws = max(0.0, cA - 2 - 90)
-    wlen = min(90.0, cA - 2 - ws)
-    if wlen < 10:
-        raise Refuse("less than 10 s of original audio before the gap")
-    off, conf = align(src, repl, ws, wlen)
-    rep["align"] = {"offset_s": round(off, 4), "confidence": round(conf, 4)}
-    if conf < MIN_CONF:
-        raise Refuse("alignment confidence %.2f below %.2f" % (conf, MIN_CONF))
     tail = min(20.0, secs(orig.duration) - cB - 1.0) if orig.duration else 0.0
-    if tail >= 5:
-        off_b, conf_b = align(src, repl, cB + 0.5, tail, search=2.0, off0=off)
-        rep["align_after_gap"] = {"offset_s": round(off_b, 4), "confidence": round(conf_b, 4)}
-        if conf_b < MIN_CONF or abs(off_b - off) > MAX_DRIFT_S:
-            raise Refuse("replacement does not line up after the gap (%.0f ms, confidence %.2f): other cut or speed" % (
-                (off_b - off) * 1000, conf_b))
+    off = find_offset(src, repl, cA, cB, tail, rep)
     voff, vmargin = video_align(src, repl, cA - 0.5, off)
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
