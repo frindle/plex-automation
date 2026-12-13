@@ -1252,3 +1252,91 @@ def test_the_error_stands_only_once_every_release_was_tried(stub, monkeypatch):
                      ["/r/other1.mkv", "/r/other2.mkv", "/r/other3.mkv"]]
     assert len(r.failures) == ls.MAX_RELEASES * (1 + len(ls.RETRY_PAUSES))
     assert not ls.applied(stub.path, ID)
+
+
+def _fails_second_piece(calls):
+    def build(S, c):
+        calls.append(c)
+        if len(calls) == 2:
+            raise sx.Refuse("interval 3 needs 900 bytes, has 800")
+        return _build(S, c)
+    return build
+
+
+def test_the_next_release_encodes_the_rest_when_the_pieces_kept_were_encoded(stub):
+    # a copied rest beside an encoded piece leaves the picture at B unpatched: the next plan is told
+    asked, calls = [], []
+
+    def plan(a, rep, work):
+        asked.append(a.video_copy)
+        S = _repl_plan(a, rep, work)
+        S.copy_video = False
+        return S
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), encoder=("libx264", "veryfast"),
+                  plan=plan, build=_fails_second_piece(calls))
+    _run(r)
+    assert r.error() is None and asked == [True, False] and calls == [0, 1, 1]
+
+
+def test_a_plan_that_copies_beside_encoded_pieces_gives_way_to_the_next_release(stub):
+    picks, asked, calls = [], [], []
+
+    def plan(a, rep, work):
+        asked.append(a.video_copy)
+        S = _repl_plan(a, rep, work)
+        S.copy_video = len(asked) == 2  # the second release's plan copies the picture anyway
+        return S
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker(picks), encoder=("libx264", "veryfast"),
+                  plan=plan, build=_fails_second_piece(calls))
+    _run(r)
+    assert r.error() is None and asked == [True, False, False] and calls == [0, 1, 1]
+    assert picks == [[], ["/r/other1.mkv"], ["/r/other1.mkv", "/r/other2.mkv"]]
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_a_late_chunk_only_an_earlier_try_patched_is_released(stub, monkeypatch):
+    with open(stub.fpath, "w") as f:  # middle chunks beyond the stretch, listed by the fill
+        f.write(f"{_off(7)}\n{_off(8)}\n")
+    n = [0]
+
+    def late(self, S, job):
+        n[0] += 1
+        return {7} if n[0] == 1 else {8}  # the first release's patch at B lands in 7, the next one's in 8
+    monkeypatch.setattr(ls.Rescue, "_late", late)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), encoder=("libx264", "veryfast"),
+                  plan=_repl_plan, build=_fails_second_piece([]))
+    _run(r)
+    assert r.error() is None and n[0] >= 2
+    assert _net(stub.fpath)[1] == set()  # 7 is not left held
+    assert _avail(stub.fpath, _off(7)) and _avail(stub.fpath, _off(8))
+
+
+def test_a_pick_that_failed_takes_no_turn_of_a_release(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    picks = []
+
+    def pick(remote=None, skip=()):
+        picks.append(list(skip))
+        if len(picks) <= 3:
+            raise OSError("the indexer did not answer")
+        return BytesReader(os.urandom(SIZE)), "/r/ok.mkv"
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build)
+    _run(r)
+    assert r.error() is None and picks == [[], [], [], []] and r._tried == []
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_a_pick_that_keeps_failing_stands_after_pick_tries(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "PICK_TRIES", 2)
+    picks, told = [], []
+
+    def pick(remote=None, skip=()):
+        picks.append(list(skip))
+        raise OSError("the indexer did not answer")
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build, on_error=told.append)
+    _run(r)
+    assert isinstance(r.error(), OSError) and told == [r.error()]
+    assert len(picks) == ls.PICK_TRIES * (1 + len(ls.RETRY_PAUSES)) and r._tried == []

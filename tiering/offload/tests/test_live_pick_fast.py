@@ -197,3 +197,50 @@ def test_the_live_deps_sample_the_articles_and_try_more_releases(monkeypatch):
     bg = wiring.substitute_deps(cfg, env={})
     assert bg.stat_raw(b"y") == "ok" and "full" in seen
     assert bg.fit().max_refused == q.Fit().max_refused
+
+
+def _live_with(monkeypatch, tmp_path, choose):
+    from types import SimpleNamespace
+
+    from tiering.offload import runner as R
+    from tiering.offload import state as st
+    from tiering.offload import substitute as sub
+
+    class DB:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(st, "open_existing_db", lambda p: DB())
+    monkeypatch.setattr(st, "get", lambda db, i: {"id": i})
+    monkeypatch.setattr(sub, "choose", choose)
+    live = R.LiveStitch(SimpleNamespace(db="unused", alerts=str(tmp_path / "a.jsonl"), alert_channel=None))
+    live.d = SimpleNamespace(reader="R", ids_of=lambda raw: {raw.decode() + "-a@x", raw.decode() + "-b@x"})
+    live.id, live.row = "abcdef0123456789", {"id": "abcdef0123456789"}
+    return live
+
+
+def test_a_release_that_failed_before_a_restart_is_not_picked_again(monkeypatch, tmp_path):
+    """resumed after a restart, the message-ids of a release that failed are not known, so the search
+    may offer it again: it is known by its path, its ids are noted and the next pick skips it"""
+    asked = []
+
+    def choose(db, row, d, apply, avoid=frozenset()):
+        asked.append(set(avoid))
+        n = 2 if avoid else 1
+        return {"ok": True, "source": "unplanned", "nzb": b"rel%d" % n, "title": "t", "remote": f"/r/{n}.mkv"}
+    live = _live_with(monkeypatch, tmp_path, choose)
+    assert live.pick(skip=["/r/1.mkv"]) == ("R", "/r/2.mkv")
+    assert asked == [set(), {"rel1-a@x", "rel1-b@x"}]
+    assert live.used == ["/r/2.mkv"]
+
+
+def test_the_pick_stands_when_only_a_release_that_failed_is_left(monkeypatch, tmp_path):
+    import pytest
+
+    from tiering.offload import livestitch as ls
+
+    def choose(db, row, d, apply, avoid=frozenset()):
+        return {"ok": True, "source": "unplanned", "nzb": b"rel1", "title": "t", "remote": "/r/1.mkv"}
+    live = _live_with(monkeypatch, tmp_path, choose)
+    with pytest.raises(ls.RescueError, match="already failed"):
+        live.pick(skip=["/r/1.mkv"])

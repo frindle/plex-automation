@@ -656,7 +656,22 @@ class LiveStitch:
                      " (the planned alternative first)" if row.get("nzb_path2") else "",
                      f" (not the {len(skip)} that failed)" if skip else "")
             avoid = frozenset().union(*(self.ids.get(r, ()) for r in skip))
-            res = sub.choose(db, row, d, apply=True, avoid=avoid)
+            for _ in range(len(skip) + 1):
+                res = sub.choose(db, row, d, apply=True, avoid=avoid)
+                if not res.get("ok") or res.get("remote") not in skip:
+                    break
+                # a release that failed, picked again: its message-ids were unknown (one resumed after a
+                # restart, or unreadable then); now they are known, and the next pick skips it
+                try:
+                    ids = frozenset(d.ids_of(res["nzb"]))
+                except Exception:  # noqa: BLE001
+                    ids = frozenset()
+                if not ids or ids <= avoid:
+                    raise livestitch.RescueError("the only release left to rebuild from already failed")
+                self.ids[res["remote"]] = ids
+                avoid |= ids
+            else:
+                raise livestitch.RescueError("every release left to rebuild from already failed")
         finally:
             db.close()
         took = time.monotonic() - t0
@@ -678,10 +693,13 @@ class LiveStitch:
     def make(self, row, stub, fpath, chunk_size, n_chunks, want):
         from . import livestitch
         self.id, self.row = row["id"], dict(row)
+        box = []  # the rescue, for its error alert (it may fail before the name below is bound)
         r = livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want,
                               on_error=lambda e: self._alert(
                                   "live_rebuild_failed", reason=f"{type(e).__name__}: {e}"[:300],
-                                  releases=len(r._tried) + 1, tries=r.failures[-12:]))
+                                  releases=len(box[0]._tried) + 1 if box else None,
+                                  tries=box[0].failures[-12:] if box else None))
+        box.append(r)
         return r
 
     def release(self, db):

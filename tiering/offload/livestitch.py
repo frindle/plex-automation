@@ -71,6 +71,7 @@ LOOK_AHEAD_S = 30.0  # and over 20 s after B
 MAX_GAP_S = 900.0  # more damage than this: the whole-file switch instead
 MAX_JOBS = 4  # separate stretches in one file
 MAX_RELEASES = 4  # releases one file's rebuild tries before its error stands (see _again)
+PICK_TRIES = 6  # picks of a release that fail in a row (no release tried) before the error stands
 RETRY_PAUSES = (10.0, 30.0)  # a stretch whose build failed is tried again with the same release after each
 SERVE_PIECE = 4 << 20
 SERVE_AHEAD = 8  # pieces read at once ahead of the reader
@@ -833,7 +834,10 @@ class Rescue:
             subs = None
         a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
-                            video_preset=preset, out=self.work, subs=subs)
+                            video_preset=preset, out=self.work, subs=subs,
+                            # pieces an earlier try encoded stay: the rest is encoded as well (a copied
+                            # rest leaves the picture at B unpatched beside an encoded piece)
+                            video_copy=not (job.get("built") and job.get("built_copy") is False))
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
         t0 = time.monotonic()
         S = self._plan(a, {}, os.path.join(self.work, "work"))  # may refuse: nothing written yet
@@ -854,14 +858,22 @@ class Rescue:
         # (again, when the stretch is rebuilt a second time)
         with self._writing():
             with self._cv:
+                others = {k for x in self._jobs if x is not job and x["state"] != "applied"
+                          for k in x["chunks"] | x["late"]}
+                stale = job["late"] - late - job["chunks"] - others  # an earlier try's, held for nothing now
                 job["edges"], job["late"], job["state"] = edges, late, "building"
             self._save(remote)
+            self._open(stale)
             self._hold(job["chunks"] | late)
         # 3. the chunks, the one a viewer waits at first. Pieces an earlier try wrote stay: each lies
         # between two of the original's cues (the same ones whatever the release or encoder), so the
         # rest joins them, and a viewer who read them reads on without a seam
         if job.get("built_n") != len(S.chunks):  # never expected: the cut of the stretch moved
             job["built"], job["built_n"] = {}, len(S.chunks)
+        if not job["built"]:
+            job["built_copy"] = getattr(S, "copy_video", False)  # how the pieces this try writes are made (see the plan's video_copy)
+        elif job["built_copy"] is False and getattr(S, "copy_video", False):  # never expected: the plan was told to encode
+            raise sx.Refuse("the pieces written are encoded and this release's plan copies the picture")
         built = job["built"]  # piece index -> (position, length) of what an earlier try wrote
         index, written = [], []
         if built:
@@ -1084,6 +1096,18 @@ class Rescue:
                         self.id[:8], job["A"], why, RETRY_PAUSES[tries - 1])
             if self._stop.wait(RETRY_PAUSES[tries - 1]):
                 raise _Stopped() from None
+            return
+        if self._src is None and not self._src_remote:
+            # the pick itself failed (an indexer or an import): it tried no release, so it takes none of
+            # their turns; it is tried again after the longest pause, PICK_TRIES times in all
+            job["pick_fails"] = job.get("pick_fails", 0) + 1
+            if job["pick_fails"] >= PICK_TRIES:
+                raise e
+            log.warning("live stitch of %s: no release to rebuild from yet (%s); picking again in %.0f s",
+                        self.id[:8], why, RETRY_PAUSES[-1])
+            if self._stop.wait(RETRY_PAUSES[-1]):
+                raise _Stopped() from None
+            job["tries"] = 0
             return
         if len(self._tried) + 1 >= MAX_RELEASES:
             raise e
