@@ -1442,6 +1442,10 @@ def _thread(fn):
 
 _hashing: set = set()
 _hashing_mu = threading.Lock()
+# Set when the process is asked to stop (the runner's SIGTERM): every hash build, whichever thread
+# runs it, ends at its next chunk and leaves its manifest pending for the next start. Without it
+# a build reading a whole file through the mount held the runner's shutdown until it was killed.
+STOP = threading.Event()
 
 
 def hash_build(db, nid, d: Deps, *, stop: threading.Event | None = None) -> bool | None:
@@ -1512,7 +1516,7 @@ def _hash_build(db, nid, d, stop):
         _stub_part(row["stub_path"], 0, head, row["head_b3"], sha, "head")
         checked = 0
         while off < mid_end:
-            if stop is not None and stop.is_set():
+            if STOP.is_set() or (stop is not None and stop.is_set()):
                 return False
             if len(sums) - checked >= HASH_RECHECK_CHUNKS:
                 checked = len(sums)

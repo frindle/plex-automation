@@ -4993,8 +4993,13 @@ def main(argv=None, env=None, deps=None) -> int:
                 return 1
             return 0
         srv = start_health_server(runner, cfg.http)
+        from . import substitute as sub
+
+        def on_stop(*_):
+            runner.stop.set()
+            sub.STOP.set()  # a hash build must not hold the shutdown (join waits for its thread)
         for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, lambda *_: runner.stop.set())
+            signal.signal(sig, on_stop)
         runner.sleep = lambda s: runner.stop.wait(s)
         try:
             runner.relink_moved_mount()

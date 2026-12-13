@@ -4,6 +4,7 @@ stub, the manifest and the library link."""
 import json
 import os
 import sys
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -275,6 +276,21 @@ def test_hash_build_stops_on_a_zero_run_and_stays_pending(tmp_path, monkeypatch)
     assert man(w, row["id"])["pending"] is True
     assert not os.path.exists(os.path.join(str(tmp_path / "man"), f"{row['id']}.chunks"))
     assert [e for e in w.st.events(w.db, row["id"]) if e["kind"] == "substitute_hash_failed"]
+
+
+def test_hash_build_ends_at_once_when_the_process_is_stopping(tmp_path, monkeypatch):
+    # a runner shutdown (SIGTERM) must not wait for a whole-file read through the mount
+    w = world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    row = new_row(w)
+    reads = []
+    real = w.deps.reader.read_range
+    monkeypatch.setattr(w.deps.reader, "read_range", lambda *a: reads.append(a) or real(*a))
+    monkeypatch.setattr(w.sub, "STOP", threading.Event())
+    w.sub.STOP.set()
+    assert w.sub.hash_build(w.db, row["id"], w.deps) is False
+    assert reads == [] and man(w, row["id"])["pending"] is True
+    assert not [e for e in w.st.events(w.db, row["id"]) if e["kind"] == "substitute_hash_failed"]
 
 
 def test_switch_happens_while_the_hash_is_still_being_built(tmp_path, monkeypatch):
