@@ -273,7 +273,21 @@ def _matches(rel_title: str, ident: dict, strict: bool = False) -> bool:
                          strict=strict)
 
 
-def _search(indexers, ident: dict):
+def _enough_for(row: dict, ident: dict):
+    """When the primary indexer's answer settles a search of ``row``: it lists the row's own release
+    by name and a candidate of the quality floor or better (what the exact-NZB and restore steps
+    read). Otherwise the backup indexers are asked too."""
+    name, floor = release_name_of(row), resolution_floor(source_resolution(row))
+
+    def enough(rels) -> bool:
+        ok = [r for r in rels if _matches(r.title, ident, getattr(r, "no_id", False))
+              and not getattr(r, "fallback", False)]
+        return (any(_same_name(r.title, name) for r in ok)
+                and any(r.resolution >= floor for r in ok))
+    return enough
+
+
+def _search(indexers, ident: dict, enough=None):
     kw = {}
     daily = ident.get("series_type") == "daily" or (
         ident.get("air_date") and ident["season"] is None and ident["episode"] is None)
@@ -283,13 +297,18 @@ def _search(indexers, ident: dict):
         kw["absolute"] = ident["absolute"]  # asked when the episode search finds nothing
     return indexers.search(title=base_title(ident["title"] or ""), imdb_id=ident["imdb_id"],
                            tvdb_id=ident["tvdb_id"], season=ident["season"],
-                           episode=ident["episode"], **kw)
+                           episode=ident["episode"], enough=enough, **kw)
 
 
 def _search_packs(indexers, ident: dict):
-    """Season pack listings of the row's season (a search by season alone)."""
+    """Season pack listings of the row's season (a search by season alone). The primary's answer
+    settles it when it lists a pack of this show and season."""
+    def enough(rels) -> bool:
+        return any(pack_matches(r.title, ident["title"] or "", ident["season"],
+                                ident.get("alt_titles") or (), strict=getattr(r, "no_id", False))
+                   for r in rels)
     return indexers.search(title=base_title(ident["title"] or ""), imdb_id=ident["imdb_id"],
-                           tvdb_id=ident["tvdb_id"], season=ident["season"])
+                           tvdb_id=ident["tvdb_id"], season=ident["season"], enough=enough)
 
 
 _SOFT = ("auth", "quota")  # a provider that cannot be asked at all
@@ -549,7 +568,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     if fit and fit.donor:
         floor = min(floor, 720)  # the lower classes come last (_nearest_first); below 720p is an SD upscale
     if found is None:
-        found = _search(indexers, ident)
+        found = _search(indexers, ident, _enough_for(row, ident))
     partial = bool(getattr(found, "partial", False))
     unsure = partial or own_ids is None
     own_name = _clean(release_name_of(row))
@@ -1323,7 +1342,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     def searched():
         """The one search of this qualify, shared by the exact-NZB and restore steps."""
         if not memo:
-            memo.append(_search(indexers, identity(row)))
+            memo.append(_search(indexers, identity(row), _enough_for(row, identity(row))))
         return memo[0]
 
     pack_memo: list = []
