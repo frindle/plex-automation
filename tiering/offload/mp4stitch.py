@@ -263,23 +263,19 @@ def is_mp4(path) -> bool:
 def frame_types(lay, D):
     """(display rank of each sample of D, {rank: x264/x265 qpfile type}) for one GOP D (decode indexes from
     its sync sample). A sample shown after all earlier ones is an anchor (I at the sync sample, else P); the
-    run of rising ranks after an anchor are referenced B pictures, the rest after them plain b's: the coded
-    order x264 and x265 make with B pyramids, so forcing these types gives back the original's order."""
+    one coded right after an anchor is its referenced B, the rest plain b's. x265 keeps one B-ref per run and
+    x264 (at the preset's ref count) demotes a second, so a forced second B-ref would not keep its place."""
     order = sorted(D, key=lambda i: lay.cts[i])
     rank = {i: r for r, i in enumerate(order)}
-    ty, top, inc, last = {}, None, True, None
+    ty, top, first = {}, None, False
     for i in D:
         r = rank[i]
         if top is None or r > top:
             ty[r] = "I" if i in lay.syncset else "P"
-            top, inc, last = r, True, None
+            top, first = r, True
         else:
-            if inc and (last is None or r > last):
-                ty[r] = "B"
-            else:
-                inc = False
-                ty[r] = "b"
-            last = r
+            ty[r] = "B" if first else "b"
+            first = False
     return rank, ty
 
 
@@ -480,8 +476,10 @@ def _enc_cmd(S, qpf, out, bf):
             k, val = x.split("=")
             cmd += ["--" + k, val]
         return cmd
-    return ["x264", "--demuxer", "y4m"] + cmd + ["--keyint", "infinite", "--scenecut", "0", "--b-pyramid", "normal",
-                                                 "--quiet", "-"]
+    # x264's CQP mode resets qpmin/qpmax to [qp - 6log2(ipratio), qp + 6log2(pbratio)] (23..29 at the defaults) and
+    # clamps qpfile QPs into it; wide ratios open the full 0..51 (job 1563: 48 of 48 frames at their qpfile QP)
+    return ["x264", "--demuxer", "y4m"] + cmd + ["--ipratio", "32", "--pbratio", "32", "--keyint", "infinite",
+                                                 "--scenecut", "0", "--b-pyramid", "normal", "--quiet", "-"]
 
 
 def _dec_cmd(S, ss, n):
