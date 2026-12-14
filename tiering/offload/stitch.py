@@ -881,12 +881,12 @@ def _sar(st):
         return 1.0
 
 
-def active_area(path, start, dur, w, h):
-    """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes in [start,
-    start+dur): the largest area any of them shows (a dark scene alone looks barred). The whole frame
-    when cropdetect says nothing."""
-    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-skip_frame", "nokey", "-ss", "%.3f" % max(0.0, start),
-             "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
+def active_area(path, start, dur, w, h, keys=True):
+    """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes (every frame
+    with keys=False) in [start, start+dur): the largest area any of them shows (a dark scene alone looks
+    barred). The whole frame when cropdetect says nothing."""
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats"] + (["-skip_frame", "nokey"] if keys else []) +
+            ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
              "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0", "-f", "null", "-"])
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
     if not m:
@@ -895,6 +895,21 @@ def active_area(path, start, dur, w, h):
     if not cw or not ch or cw > w or ch > h:
         return (w, h, 0, 0)
     return (cw, ch, cx - cx % 2, cy - cy % 2)
+
+
+def cut_to(oa, o_sar, ra, r_sar):
+    """ra cut, centred, to the aspect of our picture oa: an open-matte release keeps only the picture ours
+    shows. One with less picture than ours (ours IMAX, theirs scope) is zoomed by it, and the framing proof
+    refuses that."""
+    (aw, ah, _x, _y), (bw, bh, bx, by) = oa, ra
+    oasp, rasp = aw * o_sar / ah, bw * r_sar / bh
+    if abs(rasp / oasp - 1) <= DONOR_ASPECT_TOL:
+        return ra
+    if rasp > oasp:
+        nw = round(bh * oasp / r_sar) // 2 * 2
+        return (nw, bh, (bx + (bw - nw) // 2) // 2 * 2, by)
+    nh = round(bw * r_sar / oasp) // 2 * 2
+    return (bw, nh, bx, (by + (bh - nh) // 2) // 2 * 2)
 
 
 def tonemap_vf(rv, pix_fmt):
@@ -980,8 +995,12 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep):
     if not all(rsz):
         raise Refuse("its picture size cannot be read")
     t0 = max(0.0, cA - 0.5 - DONOR_AREA_S)
-    oa = active_area(src, t0, cA - 0.5 - t0, *osz)
-    ra = active_area(repl, t0 + voff, cA - 0.5 - t0, *rsz)
+    span = cA - 0.5 - t0
+    oa, ra = active_area(src, t0, span, *osz), active_area(repl, t0 + voff, span, *rsz)
+    if cut_to(oa, _sar(ovs), ra, _sar(rv)) != ra:
+        # two encodes' keyframes are different frames, and a dark one looks barred: read every frame of both
+        oa, ra = active_area(src, t0, span, *osz, keys=False), active_area(repl, t0 + voff, span, *rsz, keys=False)
+    ra = cut_to(oa, _sar(ovs), ra, _sar(rv))
     out = donor_vf(osz, oa, rsz, ra, _sar(ovs), _sar(rv), tone)
     # the proof compares the two active pictures; a tonemap runs on a small copy, enough for 32x18 grey
     crop = lambda a, sz: "crop=%d:%d:%d:%d" % a if a[:2] != tuple(sz) else ""  # noqa: E731

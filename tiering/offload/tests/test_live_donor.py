@@ -178,7 +178,8 @@ def tools(monkeypatch):
         raise AssertionError("ffmpeg run for a donor that needs nothing: %s" % cmd[:3])
     monkeypatch.setattr(st, "run", no_run)
     monkeypatch.setattr(st, "need_filters", lambda names: seen["filters"].append(tuple(names)))
-    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h: seen["areas"].get(path, (w, h, 0, 0)))
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True:
+                        seen["areas"].get((path, keys), seen["areas"].get(path, (w, h, 0, 0))))
     monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="": seen["grey"][path])
     return seen
 
@@ -235,10 +236,31 @@ def test_a_donor_whose_picture_differs_from_ours_is_refused(tools):
     assert rep["donor"]["framing"] > 1.0  # unrelated pictures: about sqrt 2
 
 
-def test_a_donor_framed_otherwise_by_cropdetect_is_refused_before_the_proof(tools):
+def test_an_open_matte_donor_is_cut_to_our_picture_and_proved(tools):
     tools["areas"].update(o=(1920, 800, 0, 140), r=(3840, 2160, 0, 0))
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0))
+    f = st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 3840, "height": 2160}, {})
+    assert f == {"pre_vf": "crop=3840:1600:0:280", "fit": (1920, 800), "post_vf": "pad=1920:1080:0:140:black"}
+
+
+def test_a_donor_with_less_picture_than_ours_is_refused_by_the_proof(tools):
+    tools["areas"].update(o=(1920, 1080, 0, 0), r=(3840, 1600, 0, 280))  # ours IMAX 16:9, theirs scope
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(2, t0=598.0))
     with pytest.raises(st.Refuse, match="framed otherwise"):
         st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 3840, "height": 2160}, {})
+
+
+def test_a_dark_keyframe_is_read_again_over_every_frame(tools):
+    # live 12-13: our keyframes were dark at the sides (1.667:1); every frame of both shows the whole picture
+    tools["areas"].update({("o", True): (1800, 1080, 60, 0)}, r=(1280, 720, 0, 0))
+    tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0, gain=0.8, lift=12))
+    assert st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {}) == {}
+
+
+def test_cut_to_keeps_the_middle_of_a_wider_or_taller_picture():
+    assert st.cut_to((1920, 800, 0, 140), 1.0, (3840, 2160, 0, 0), 1.0) == (3840, 1600, 0, 280)
+    assert st.cut_to((1440, 1080, 240, 0), 1.0, (1920, 1080, 0, 0), 1.0) == (1440, 1080, 240, 0)
+    assert st.cut_to((1920, 800, 0, 140), 1.0, (3840, 1616, 0, 272), 1.0) == (3840, 1616, 0, 272)
 
 
 def test_a_framing_that_cannot_be_proved_is_refused(tools):
