@@ -555,6 +555,8 @@ def parse_prom(text):
         if v is None:
             continue
         name, le = m.group(1), m.group(2)
+        if le == "+Inf":  # the same number as _count
+            continue
         if le is not None and name.endswith("_bucket") and le != "+Inf":
             hist.setdefault(name[:-7], {"le": []})["le"].append((float(le), v))
         else:

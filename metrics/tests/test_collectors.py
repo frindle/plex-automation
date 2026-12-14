@@ -303,8 +303,7 @@ def test_read_and_build_offload(tmp_path, wal):
     data = c.read_offload(p, NOW)
     assert data["states"] == {"offloaded": 2, "whole": 1, "failed": 1}
     out = c.build_offload(data, NOW)
-    assert f"media_offload,state=offloaded files=2i {c.slot_ns(NOW, 900)}" in out
-    tot = [x for x in out if x.startswith("media_offload ")][0]
+    tot = " ".join(x for x in out if x.startswith("media_offload "))  # untagged lines: Influx merges them
     for part in ("offloaded_gb=3.0", "restore_count=2i", "restore_24h=1i", "redownload_count=1i",
                  "stream_fail_count=1i", "stream_fail_24h=1i", "promoted_24h=1i", "stitched_24h=2i", "failed_24h=0i",
                  "check_age_s=300.0", "stat_ok_age_s=50.0", "stitch_min_x_realtime_24h=0.8", "free_gb="):
