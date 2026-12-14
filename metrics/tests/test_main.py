@@ -21,9 +21,9 @@ def test_dry_run_reports_counts_and_tag_keys_not_values(tmp_path, capsys, monkey
     db = tmp_path / "t.db"
     import sqlite3
     d = sqlite3.connect(db)
-    d.executescript("CREATE TABLE files (id TEXT, state TEXT, size INTEGER);"
+    d.executescript("CREATE TABLE files (id TEXT, state TEXT, size INTEGER, last_check_ts REAL, last_stat_ok_ts REAL);"
                     "CREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT, ts REAL, kind TEXT, detail TEXT);"
-                    "INSERT INTO files VALUES ('1','offloaded',10);")
+                    "INSERT INTO files VALUES ('1','offloaded',10,NULL,NULL);")
     d.commit()
     d.close()
     (tmp_path / "grab-sync.tsv").write_text("h" * 40 + "\t1799999000\t/p\n")

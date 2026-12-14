@@ -113,6 +113,7 @@ class Settings:
         self.crash_loop_n = max(1, int(_num(env, "SUPERVISE_CRASH_LOOP_N", 3)))
         # The same file the runner writes: TIERING_ALERTS, else alerts.jsonl next to TIERING_DB.
         base = env.get("TIERING_DB") or self.pause_file
+        self.prom = os.path.join(os.path.dirname(os.path.abspath(base)), "tierfs-metrics.prom")
         self.alerts = (env.get("SUPERVISE_ALERTS") or env.get("TIERING_ALERTS")
                        or os.path.join(os.path.dirname(os.path.abspath(base)), "alerts.jsonl"))
 
@@ -165,6 +166,20 @@ def healthy(url: str, timeout: float = 3.0) -> bool:
             return r.status == 200
     except Exception:  # refused, timed out, HTTP error, garbled reply: all mean "not healthy"
         return False
+
+
+def snapshot_metrics(url: str, path: str, timeout: float = 3.0) -> None:
+    """Copy tierfs's /metrics to `path` (tmp + rename) for the media-metrics collector, which cannot reach
+    tierfs's loopback. Best effort: a failure leaves the old file to age out."""
+    try:
+        with _OPENER.open(url.replace("/healthz", "/metrics"), timeout=timeout) as r:
+            body = r.read(1 << 20)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(body)
+        os.replace(tmp, path)
+    except Exception as e:  # noqa: BLE001
+        log(f"metrics snapshot: {type(e).__name__}")
 
 
 def stop(name: str, proc, timeout: float) -> None:
@@ -312,6 +327,7 @@ class Supervisor:
         quick_deaths = 0
         alerted = False
         was_paused = False
+        next_prom = 0.0
         while True:
             if self.signal:
                 log(f"signal {self.signal}: stopping the runner, then tierfs")
@@ -363,6 +379,9 @@ class Supervisor:
                         "(tierfs stays up)")
                     runner, next_start = None, now + backoff
                     backoff = min(backoff * 2, s.backoff_max)
+            if now >= next_prom:
+                next_prom = now + 60
+                snapshot_metrics(s.tierfs_url, s.prom)
             self.sleep(TICK)
 
 

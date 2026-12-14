@@ -278,10 +278,17 @@ def make_db(path, wal=False):
     db = sqlite3.connect(path)
     if wal:
         db.execute("PRAGMA journal_mode=WAL")
-    db.executescript("""CREATE TABLE files (id TEXT PRIMARY KEY, state TEXT, size INTEGER);
+    db.executescript("""CREATE TABLE files (id TEXT PRIMARY KEY, state TEXT, size INTEGER, last_check_ts REAL,
+                                            last_stat_ok_ts REAL);
                         CREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT, ts REAL, kind TEXT, detail TEXT);""")
-    db.executemany("INSERT INTO files VALUES (?,?,?)", [("1", "offloaded", 2_000_000_000), ("2", "offloaded", 1_000_000_000),
-                                                       ("3", "whole", 5), ("4", "failed", 7)])
+    db.executemany("INSERT INTO files VALUES (?,?,?,?,?)",
+                   [("1", "offloaded", 2_000_000_000, NOW - 100, NOW - 50), ("2", "offloaded", 1_000_000_000, NOW - 300, NOW - 20),
+                    ("3", "whole", 5, None, None), ("4", "failed", 7, None, None)])
+    rep = [{"encoder": "hevc_nvenc", "x_realtime": 3.5}, {"encoder": "libx265", "x_realtime": 0.8},
+           {"encoder": "weird", "x_realtime": None}]
+    db.execute("INSERT INTO events (id, ts, kind, detail) VALUES ('x', ?, 'stitched', ?)",
+               (NOW - 30, json.dumps({"report": rep})))
+    db.execute("INSERT INTO events (id, ts, kind, detail) VALUES ('x', ?, 'stitched', 'not json')", (NOW - 31,))
     db.executemany("INSERT INTO events (id, ts, kind, detail) VALUES ('x', ?, ?, '{}')",
                    [(NOW - 10, "restore_done"), (NOW - 5 * 86400, "restore_done"), (NOW - 20, "bad_chunk"),
                     (NOW - 3, "redownload_requested"), (NOW - 99, "promoted")])
@@ -299,8 +306,13 @@ def test_read_and_build_offload(tmp_path, wal):
     assert f"media_offload,state=offloaded files=2i {c.slot_ns(NOW, 900)}" in out
     tot = [x for x in out if x.startswith("media_offload ")][0]
     for part in ("offloaded_gb=3.0", "restore_count=2i", "restore_24h=1i", "redownload_count=1i",
-                 "stream_fail_count=1i", "stream_fail_24h=1i"):
+                 "stream_fail_count=1i", "stream_fail_24h=1i", "promoted_24h=1i", "stitched_24h=2i", "failed_24h=0i",
+                 "check_age_s=300.0", "stat_ok_age_s=50.0", "stitch_min_x_realtime_24h=0.8", "free_gb="):
         assert part in tot
+    assert f"media_offload,state=offloaded files=2i,gb=3.0 {c.slot_ns(NOW, 900)}" in out
+    ts = c.slot_ns(NOW, 900)
+    assert f"media_offload,encoder=nvenc stitch_pieces_24h=1i {ts}" in out
+    assert f"media_offload,encoder=other stitch_pieces_24h=1i {ts}" in out
 
 
 def test_read_offload_is_read_only(tmp_path):
@@ -385,3 +397,41 @@ def test_release_lag_changed_then_unchanged(tmp_path):
 
 def test_release_lag_missing_dir_quiet(tmp_path):
     assert c.read_release_lag(str(tmp_path / "nope"), {"x": [1, 2]}) == ([], {"x": [1, 2]}, 0)
+
+
+PROM = """# TYPE tierfs_manifests gauge
+tierfs_manifests 4
+tierfs_wait_reads_total 7
+tierfs_bg_budget_left_bytes 123
+# TYPE tierfs_wait_seconds histogram
+tierfs_wait_seconds_bucket{le="0.5"} 2
+tierfs_wait_seconds_bucket{le="1"} 3
+tierfs_wait_seconds_bucket{le="5"} 5
+tierfs_wait_seconds_bucket{le="+Inf"} 7
+tierfs_wait_seconds_sum 40.5
+tierfs_wait_seconds_count 7
+tierfs_remote_ttfb_seconds_bucket{le="1"} 9
+tierfs_remote_ttfb_seconds_bucket{le="+Inf"} 10
+tierfs_remote_ttfb_seconds_sum 2.5
+tierfs_remote_ttfb_seconds_count 10
+garbage line
+"""
+
+
+def test_build_tierfs_fields():
+    (ln,) = c.build_tierfs(PROM, NOW)
+    for part in ("manifests=4i", "wait_reads_total=7i", "bg_budget_left_bytes=123i", "wait_count=7i",
+                 "wait_sum_s=40.5", "wait_over_1s=4i", "wait_over_5s=2i", "ttfb_count=10i", "ttfb_sum_s=2.5"):
+        assert part in ln
+    assert ln.startswith("media_tierfs ") and ln.endswith(f" {c.slot_ns(NOW, 60)}")
+    assert "bucket" not in ln
+
+
+def test_read_tierfs_skips_missing_and_stale(tmp_path):
+    p = tmp_path / "tierfs-metrics.prom"
+    assert c.read_tierfs(str(p), NOW) is None
+    p.write_text(PROM)
+    os.utime(p, (NOW - 301, NOW - 301))
+    assert c.read_tierfs(str(p), NOW) is None
+    os.utime(p, (NOW - 10, NOW - 10))
+    assert c.read_tierfs(str(p), NOW) == PROM
