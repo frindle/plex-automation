@@ -30,7 +30,8 @@ CODEC = {b"avc1": AVC, b"avc3": AVC, b"hvc1": HEVC, b"hev1": HEVC, b"av01": "V_A
 KIND = {b"vide": 1, b"soun": 2, b"subt": 17, b"text": 17, b"sbtl": 17}
 MAX_GOP = 600  # frames; a longer GOP is one encode too long to hold
 MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen
-HARD_PASSES = 9  # then the GOP fails
+SPREAD_PASS = 6  # from this encode a frame still too big freezes the rest of its GOP: a freeze can push the frames after it over
+HARD_PASSES = 9  # then a frozen plain b still too big is dropped (filler only); anything else fails the GOP
 FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
 JOBS = 2  # GOPs encoded side by side
 CHUNK_S = 30
@@ -584,7 +585,8 @@ def _qp_step(size, slot):
 def _encode_gop(S, g):
     """(the GOP's samples in decode order, each exactly its slot's size; report). Raised QP where a frame is
     too big; a frame whose size will not fall, or still too big after MAX_PASSES, is frozen: it and the
-    frames since the anchor before it show that anchor's picture (cheap to code: nothing changes)."""
+    frames since the anchor before it show that anchor's picture (cheap to code: nothing changes); from
+    SPREAD_PASS the rest of the GOP with it. A frozen plain b too big for its slot at the end is dropped."""
     iv, o, codec = S.ivs[g], S.orig, S.vt["codec"]
     D = list(range(iv["s"], iv["e"]))
     n = len(D)
@@ -624,6 +626,12 @@ def _encode_gop(S, g):
             over = [j for j in range(n) if sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
             if not over:
                 break
+            drop = [j for j in over if ty[rank[D[j]]] == "b" and rank[D[j]] in frozen]
+            if pas == HARD_PASSES - 1 and len(drop) == len(over):
+                for j in drop:  # nothing refers to a plain b: without it the player holds the picture before
+                    pay[j] = b""
+                sizes = [len(b) for b in pay]
+                break
             if pas == HARD_PASSES - 1:
                 raise sx.ToolError("%d frames still bigger than their slots after %d encodes: %s" % (
                     len(over), HARD_PASSES, " ".join("%s%d:%d>%d@%d%s" % (ty[rank[D[j]]], rank[D[j]], sizes[j], slot[j],
@@ -638,7 +646,7 @@ def _encode_gop(S, g):
                     qp[0] = 51 if stuck else min(51, qp[0] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
                 elif stuck or pas + 1 >= MAX_PASSES:
                     a0 = max(x for x in anchors if x < r)
-                    for x in range(a0 + 1, r + 1):
+                    for x in range(a0 + 1, n if pas + 1 >= SPREAD_PASS else r + 1):
                         frozen.setdefault(x, a0)
                         qp[x] = 51  # a low QP spends bytes refining the anchor's picture; at 51 the copy is all skip
                 else:
@@ -658,7 +666,7 @@ def _encode_gop(S, g):
             q = sorted(qp[r] for r in range(n) if ty[r] == t and r not in frozen)
             if q:
                 S.qp_seed[t] = q[len(q) // 2]
-    return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "grey": bool(grey),
+    return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "dropped": sizes.count(0), "grey": bool(grey),
                  "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3),
                  "wall_s": round(time.monotonic() - t0, 1)}
 
