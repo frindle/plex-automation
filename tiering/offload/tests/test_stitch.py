@@ -1643,6 +1643,21 @@ def test_balance_aux_moves_audio_ahead_out_of_a_full_interval():
     assert blob is not None and len(blob) == 300_000
 
 
+def test_balance_aux_passes_audio_back_through_a_run_of_tight_intervals():
+    # a silent fade to black: two tight seconds after a full one; the second's packets go through the first
+    ivs, pos = [], 0
+    for k, size in enumerate((300_000, 9_000, 9_000)):
+        ivs.append(dict(t=k * 1000, end_t=(k + 1) * 1000, pos=pos, end_pos=pos + size))
+        pos += size
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
+    kidx, N = [0, 24, 48], 72
+    assert st.balance_aux(ivs, aux_by, kidx, N, 100, None)
+    assert all(st.room_bytes(ivs, i, aux_by[i], kidx, N, 100, None)[1] >= st.ROOM_WANT for i in (1, 2))
+    times = [x[1] for i in range(3) for x in sorted(aux_by[i], key=lambda z: z[1])]
+    assert times == sorted(times) and len(times) == 90  # nothing lost, still in time order across intervals
+    assert st.balance_aux(ivs, [list(a) for a in aux_by], kidx, N, 100, None) == 0
+
+
 def test_balance_aux_leaves_intervals_with_room_alone():
     ivs = [dict(t=k * 1000, end_t=(k + 1) * 1000, pos=k * 100_000, end_pos=(k + 1) * 100_000) for k in range(3)]
     aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]

@@ -2204,35 +2204,39 @@ def room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid):
     return base, iv["end_pos"] - iv["pos"] - base - ps_est - nfr * (12 if pid else 8) - 16
 
 
-def balance_aux(ivs, aux_by, kidx, N, ps_est, pid):
+def balance_aux(ivs, aux_by, kidx, N, ps_est, pid, early_depth=8):
     """Move other-track packets out of an interval with under ROOM_MIN bytes left for video: its earliest into
     the interval before (stored ahead of their time, as mkvmerge stores audio), else its latest into the one
-    after, until it has ROOM_WANT and while the neighbour keeps ROOM_WANT. 12-13: a near-silent second whose
-    original audio took 4.8 kB got 16 kB of our constant-rate audio; a black second's original video took 2.4 kB.
-    Each track's packets stay in time order. Returns the number moved."""
+    after, until it has ROOM_WANT and while the neighbour keeps ROOM_WANT. A neighbour short of that passes its
+    own earliest on the same way, up to early_depth intervals back (one forward): a silent fade to black is
+    several tight seconds in a row. 12-13: a near-silent second whose original audio took 4.8 kB got 16 kB of
+    our constant-rate audio; a black second's original video took 2.4 kB. Packets only cross the boundary
+    between two intervals, so each track's stay in time order. Returns the number moved."""
     moved = 0
 
     def room(j):
         return room_bytes(ivs, j, aux_by[j], kidx, N, ps_est, pid)[1]
-    for i in range(len(ivs)):
-        if room(i) >= ROOM_MIN:
-            continue
-        for j, early in ((i - 1, True), (i + 1, False)):
-            if not 0 <= j < len(ivs):
-                continue
-            while aux_by[i] and room(i) < ROOM_WANT:
-                x = (min if early else max)(aux_by[i], key=lambda z: z[1])
-                if not -32768 <= x[1] - ivs[j]["t"] <= 32767:
-                    break
-                aux_by[i].remove(x)
+
+    def free(j, early, depth):
+        nonlocal moved
+        k = j - 1 if early else j + 1
+        while room(j) < ROOM_WANT:
+            if depth == 0 or not aux_by[j] or not 0 <= k < len(ivs):
+                return False
+            x = (min if early else max)(aux_by[j], key=lambda z: z[1])
+            if not -32768 <= x[1] - ivs[k]["t"] <= 32767:
+                return False
+            aux_by[j].remove(x)
+            aux_by[k].append(x)
+            if room(k) < ROOM_WANT and not free(k, early, depth - 1):
+                aux_by[k].remove(x)
                 aux_by[j].append(x)
-                if room(j) < ROOM_WANT:
-                    aux_by[j].remove(x)
-                    aux_by[i].append(x)
-                    break
-                moved += 1
-            if room(i) >= ROOM_MIN:
-                break
+                return False
+            moved += 1
+        return True
+    for i in range(len(ivs)):
+        if room(i) < ROOM_MIN and not free(i, True, early_depth):
+            free(i, False, 1)
     return moved
 
 
