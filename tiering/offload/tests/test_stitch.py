@@ -805,14 +805,15 @@ def test_a_libx265_interval_with_a_keyframe_off_its_cue_is_an_encode_error(tmp_p
 
 def _tight_interval(tmp_path, monkeypatch, avail, floor_bytes):
     """build_chunk on one 1 s interval of `avail` bytes whose normal picture is always 50 kB and whose
-    floor_v picture is `floor_bytes`. Returns (S, the v of every encode, build_chunk's result)."""
+    floor_v pictures are `floor_bytes` (one per rung). Returns (S, the v of every encode, build_chunk's result)."""
     from fractions import Fraction
     from types import SimpleNamespace
     cmds = []
     monkeypatch.setattr(st, "video_cmd", lambda v, *a, **k: ("enc", v))
 
     def vpackets(S, path, slots):
-        total = floor_bytes if "scale=32:-2" in (cmds[-1][1].get("pre_vf") or "") else 50_000
+        pre = cmds[-1][1].get("pre_vf") or ""
+        total = next((b for f, b in zip(st.FLOORS, floor_bytes) if f + "," + st.FREEZE in pre), 50_000)
         return [(t, i == 0, bytes(total // len(slots))) for i, t in enumerate(slots)]
     monkeypatch.setattr(st, "vpackets", vpackets)
     slots = list(range(0, 1000, 1000 // 24))[:24]
@@ -830,18 +831,25 @@ def test_an_interval_no_normal_picture_fits_gets_floor_v_s_picture_not_a_refusal
                                                                                 retries):
     # 12-14: interval 40 left 1678 bytes for video and the live rebuild refused mid-stream. Under ROOM_MIN the
     # last resort comes at the first miss; above it, after the lower-rate retries
-    S, cmds, build = _tight_interval(tmp_path, monkeypatch, avail, 960)
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, avail, (960, 480))
     pos, blob, per = build()
-    assert len(blob) == avail and per[0]["retries"] == retries and per[0]["floor"] is True
-    assert cmds[-1][1]["x265"] == ["a=1", "qpmin=51"] and cmds[-1][1]["pre_vf"] == "crop=1:1,scale=32:-2"
+    assert len(blob) == avail and per[0]["retries"] == retries and per[0]["floor"] == 1
+    assert cmds[-1][1]["x265"] == ["a=1", "qpmin=51", "wpp=0"]
+    assert cmds[-1][1]["pre_vf"] == "crop=1:1,scale=32:-2," + st.FREEZE
     assert S.v == {"enc": "libx265", "x265": ["a=1"], "pre_vf": "crop=1:1"}  # the stretch's own v is untouched
 
 
-def test_an_interval_floor_v_s_picture_does_not_fit_either_is_refused(tmp_path, monkeypatch):
-    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, 5_000)
+def test_an_interval_the_blurred_stills_miss_gets_the_black_one(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (5_000, 5_000, 480))
+    pos, blob, per = build()
+    assert len(blob) == 2_000 and per[0]["floor"] == 3 and "lutyuv=y=minval" in cmds[-1][1]["pre_vf"]
+
+
+def test_an_interval_no_floor_v_picture_fits_either_is_refused(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (5_000,) * len(st.FLOORS))
     with pytest.raises(st.Refuse, match="floor_v"):
         build()
-    assert len(cmds) == 2  # the chunk's encode, then floor_v's once
+    assert len(cmds) == 1 + len(st.FLOORS)  # the chunk's encode, then each floor_v picture once
 
 
 def test_chunk_rate_leaves_out_an_interval_only_floor_v_s_picture_fits():

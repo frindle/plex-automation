@@ -2247,14 +2247,21 @@ def video_room(ivs, i, aux_i, kidx, N, ps_est, pid, secs):
     return base, (vb * 8 / dur_i if vb >= ROOM_MIN else None)
 
 
-def floor_v(v):
+# floor_v's pictures, tried in turn, dearest first: the interval's first frame held (every later frame a skip),
+# smeared through 32 pixels, then 8, then black. 12-14 labs, 1 s of 1080p: 1903, 1619 and 1472 bytes
+FLOORS = ("scale=32:-2", "scale=8:-2", "lutyuv=y=minval:u=(maxval+minval)/2:v=(maxval+minval)/2")
+FREEZE = "split[flra][flrb];[flra][flrb]freezeframes=first=1:last=2147483647:replace=0"  # freezeframes takes two inputs
+
+
+def floor_v(v, rung=0):
     """v for the last resort of an interval no normal picture fits (12-14: 1678 bytes where the original's
-    picture, a near-black second, took about that): the donor's picture smeared through 32 pixels across, at
-    the coarsest quantizer the encoder keeps its rate control at (the SPS does not change with either, and each
-    keyframe carries its own encode's PPS). A blur where the original was all but empty, never a stall."""
-    f = dict(v, pre_vf=",".join(x for x in (v.get("pre_vf"), "scale=32:-2") if x))
+    picture, a near-black second, took about that): the donor's first frame of it held, smeared as FLOORS[rung]
+    says, at the coarsest quantizer the encoder keeps its rate control at (the SPS does not change with any of
+    it, and each keyframe carries its own encode's PPS). A still where the original was all but empty, never a stall."""
+    f = dict(v, pre_vf=",".join(x for x in (v.get("pre_vf"), FLOORS[rung], FREEZE) if x))
     if v.get("enc") == "libx265":
-        f["x265"] = list(v.get("x265") or []) + ["qpmin=51"]
+        # wpp is a PPS flag (each keyframe sends its own encode's PPS): off, a skip frame costs ~40 bytes, not ~77
+        f["x265"] = list(v.get("x265") or []) + ["qpmin=51", "wpp=0"]
     elif v.get("enc") == "libx264":
         f["x264"] = list(v["x264"]) + ["qpmin=51"]
     return f
@@ -2933,7 +2940,7 @@ def build_chunk(S, c):
     for i in range(i0, i1):
         iv = ivs[i]
         avail = iv["end_pos"] - iv["pos"]
-        tries, br, floor = 0, (0 if S.copy_video else rate.get(i, ch["bps"])), False
+        tries, br, floor = 0, (0 if S.copy_video else rate.get(i, ch["bps"])), 0
         while True:
             blob, blocks = interval_blob(iv["t"], vtn, vpk[i], S.aux_by[i], avail)
             if blob:
@@ -2943,15 +2950,15 @@ def build_chunk(S, c):
             vbytes = sum(len(d_) for _t, _k, d_ in vpk[i])
             k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
             dur_i = (k1 - k0) / float(S.fps)
-            if S.copy_video or floor or dur_i <= 0:
+            if S.copy_video or floor >= len(FLOORS) or dur_i <= 0:
                 raise Refuse("interval %d needs %d bytes, has %d (picture %d, other tracks %d; %s)" % (
                     i, used, avail, vbytes, sum(len(x[2]) for x in S.aux_by[i]),
-                    "copy" if S.copy_video else "%d retries and floor_v's picture" % (tries - 1)))
+                    "copy" if S.copy_video else "%d retries, the last %d floor_v's pictures" % (tries - 1, floor)))
             room_v = vbytes - (used - avail)
             vb = room_bytes(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid)[1]
-            floor = room_v <= 0 or tries > MAX_RETRY or vb < ROOM_MIN
-            if floor:
-                v, br = floor_v(S.v), max(vb, ROOM_MIN // 4) * 8 / dur_i
+            if floor or room_v <= 0 or tries > MAX_RETRY or vb < ROOM_MIN:
+                v, br = floor_v(S.v, floor), max(vb, ROOM_MIN // 4) * 8 / dur_i
+                floor += 1
             else:
                 # this interval alone again: the rate it was asked for, scaled by how far its picture
                 # missed the room (the encoder misses short intervals by more than a fixed step covers),
