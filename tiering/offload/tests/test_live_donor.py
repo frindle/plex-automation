@@ -243,8 +243,21 @@ def test_an_open_matte_donor_is_cut_to_our_picture_and_proved(tools):
     assert f == {"pre_vf": "crop=3840:1600:0:280", "fit": (1920, 800), "post_vf": "pad=1920:1080:0:140:black"}
 
 
-def test_a_donor_with_less_picture_than_ours_is_refused_by_the_proof(tools):
+def test_a_donor_with_less_picture_than_ours_goes_inside_ours_with_bars(tools, monkeypatch):
     tools["areas"].update(o=(1920, 1080, 0, 0), r=(3840, 1600, 0, 280))  # ours IMAX 16:9, theirs scope
+    mid, other = frames(1, t0=596.5), frames(2, t0=598.0)
+    # the cut donor (its middle 16:9) is not our picture; the whole donor is the middle band of ours
+    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="": {
+        ("o", ""): frames(3, t0=596.5), ("o", "crop=1920:800:0:140"): mid,
+        ("r", "crop=2844:1600:498:280"): other, ("r", "crop=3840:1600:0:280"): frames(1, t0=598.0)}[(path, vf)])
+    rep = {}
+    f = st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 3840, "height": 2160}, rep)
+    assert f == {"pre_vf": "crop=3840:1600:0:280", "fit": (1920, 800), "post_vf": "pad=1920:1080:0:140:black"}
+    assert rep["donor"]["boxed"] is True
+
+
+def test_a_donor_that_is_not_our_picture_either_way_is_refused(tools):
+    tools["areas"].update(o=(1920, 1080, 0, 0), r=(3840, 1600, 0, 280))
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(2, t0=598.0))
     with pytest.raises(st.Refuse, match="framed otherwise"):
         st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 3840, "height": 2160}, {})
@@ -263,10 +276,16 @@ def test_cut_to_keeps_the_middle_of_a_wider_or_taller_picture():
     assert st.cut_to((1920, 800, 0, 140), 1.0, (3840, 1616, 0, 272), 1.0) == (3840, 1616, 0, 272)
 
 
-def test_a_framing_that_cannot_be_proved_is_refused(tools):
+def test_a_fade_too_dark_to_prove_is_taken_when_both_bars_agree(tools):
+    tools["grey"].update(o=frames(1, t0=596.5, flat=True), r=frames(1, t0=598.0, flat=True))
+    assert st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {}) == {}
+
+
+def test_a_cut_that_cannot_be_proved_is_refused(tools):
+    tools["areas"].update(o=(1920, 800, 0, 140), r=(3840, 2160, 0, 0))
     tools["grey"].update(o=frames(1, t0=596.5, flat=True), r=frames(1, t0=598.0, flat=True))
     with pytest.raises(st.Refuse, match="cannot be proved"):
-        st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1280, "height": 720}, {})
+        st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 3840, "height": 2160}, {})
 
 
 def test_a_missing_filter_refuses_the_release(monkeypatch):
