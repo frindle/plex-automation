@@ -1,11 +1,11 @@
-"""The Plex Transcoder wrapper (tiering/plex-transcoder-wrap.sh) changes only GPU chains of listed inputs: it drops
+"""The Plex Transcoder wrapper (tiering/offload/plex-transcoder-wrap.sh) changes only GPU chains of listed inputs: it drops
 `-hwaccel_output_format cuda` when Plex's chain starts with hwupload and the input, as given or as it resolves, is
 in tiering's list (or no list can be read)."""
 import os
 import subprocess
 import tempfile
 
-INIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "plex-transcoder-wrap.sh")
+INIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plex-transcoder-wrap.sh")  # in offload/: the image has it too
 GPU = ["-hwaccel", "cuda", "-hwaccel_output_format:0", "cuda"]
 CHAIN = ["-filter_complex", "[0:0]hwupload[0];[0]scale_cuda=w=1280:h=720[1]"]
 
