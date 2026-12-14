@@ -2073,8 +2073,13 @@ def _articles_gone(db, id, row) -> bool:
     zero-fill of a slow fetch, and a viewer is not kept waiting through the re-reads (12-13 smoke:
     79 s of them before the stretch was taken, a player's read held 70 s)."""
     try:
-        ok = float(row.get("last_stat_ok_ts") or 0)
-        return any(e["kind"] == "articles_gone" and float(e["ts"]) > ok for e in st.events(db, id))
+        ok, gone = float(row.get("last_stat_ok_ts") or 0), False
+        for e in st.events(db, id):  # oldest first
+            if e["kind"] == "offloaded":
+                gone = False  # a new upload: new articles
+            elif e["kind"] == "articles_gone" and float(e["ts"]) > ok:
+                gone = True
+        return gone
     except Exception:  # noqa: BLE001  # cannot tell: the ladder, as before
         return False
 
