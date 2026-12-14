@@ -1545,6 +1545,31 @@ def test_a_long_gap_built_piece_by_piece_in_any_order_is_the_gap_built_from_one_
     assert by == {1: [100000 + 1000 * k for k in range(60)], 2: _enc_ticks(48000, 1536), 3: COPY_TICKS, 5: [131000]}
 
 
+def test_a_long_gap_moves_audio_next_door_from_an_interval_its_audio_fills(tmp_path, monkeypatch):
+    # 12-14 (1464): a long gap's packets come a block at a time, after the plan, so build_chunk balances them
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch, blocks=((0, 6),))
+    S.chunks, S.aux_of, S.aux_blocks = [dict(i0=0, i1=3, k0=0, k1=30), dict(i0=3, i1=6, k0=30, k1=60)], [0, 0], [(0, 6, 0, 2)]
+    pos = 5000
+    for iv, size in zip(S.ivs, (40_000, 8_000, 40_000, 40_000, 40_000, 40_000)):
+        iv["pos"], iv["end_pos"] = pos, pos + size
+        pos += size
+    keys = {S.target[k] for k in S.kidx}
+    monkeypatch.setattr(st, "vpackets", lambda S_, path, slots: [(t, t in keys, b"v%d" % t) for t in slots])
+    st.aux_fill(S, 0)
+    def room(i):
+        return st.room_bytes(S.ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid)[1]
+    n1 = len(S.aux_by[1])
+    assert room(1) < st.ROOM_MIN  # its 10 s of two tracks' packets leave no room in 8 kB
+    at, blob, per = st.build_chunk(S, 0)
+    assert at == 5000 and len(blob) == 88_000 and [p["budget"] for p in per] == [40_000, 8_000, 40_000]
+    assert room(1) >= st.ROOM_WANT and len(S.aux_by[1]) < n1 and per[1]["floor"] == 0
+    by = {}
+    for *_, tr, t in st.block_index(blob, 5000):
+        by.setdefault(tr, []).append(t)
+    assert all(ts == sorted(set(ts)) for ts in by.values())  # each track's packets once, in order
+    assert sum(len(by[tr]) for tr in (2, 3)) == sum(len(S.aux_by[i]) for i in range(3))
+
+
 def test_a_short_gap_is_built_from_what_its_plan_made(tmp_path, monkeypatch):
     def no_block(S, i0, i1):
         raise AssertionError("a short gap has no blocks")
