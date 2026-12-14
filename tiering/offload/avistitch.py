@@ -133,8 +133,8 @@ def parse_vol(data):
     b.get(1)
     d["res"] = b.get(16)
     b.get(1)
-    if b.get(1):
-        b.get(_tbits(d["res"]))
+    d["fixed"] = b.get(1)
+    d["finc"] = b.get(_tbits(d["res"])) if d["fixed"] else 0
     d["tbits"] = _tbits(d["res"])
     b.get(1)
     d["w"] = b.get(13)
@@ -480,12 +480,19 @@ def _gop_data(m, s, e):
     return [struct_of_data(m._read(m.offs[k], m.sizes[k]), vol["tbits"]) for k in range(s, e)], vol
 
 
-def _time_why(m, vol):
-    """why our time base cannot be written in the original's vop_time_increment bits, or None"""
+def _vop_inc(m, vol):
+    """the pts step per frame in 1/vol res: the VOL's fixed increment, else the header's frame duration"""
+    if vol.get("fixed"):
+        return vol["finc"]
     vt = m.tracks[m.vtrack]
-    res = Fraction(vt["rate"], vt["tick"]).numerator
-    if res > 65535 or _tbits(res) > vol["tbits"]:
-        return "a frame rate that needs a finer time base than the original's"
+    return max(1, round(vol["res"] * vt["tick"] / vt["rate"]))
+
+
+def _time_why(m, vol):
+    """why the encoder cannot write the original's time base (resolution and increment bits), or None"""
+    res = vol.get("res", 0)
+    if not 0 < res <= 65535 or not 0 < _vop_inc(m, vol) < res:
+        return "a time base the encoder cannot write"
     return None
 
 
@@ -577,8 +584,8 @@ def _read_packets(path):
     return out
 
 
-def _enc_cmd(S, ctl, out, bf):
-    return ["vopenc", ctl, out, "bf=%d" % bf] + S.enc_args
+def _enc_cmd(S, ctl, out, bf, vol):
+    return ["vopenc", ctl, out, "bf=%d" % bf, "tb=%d/%d" % (vol["res"], _vop_inc(S.orig, vol))] + S.enc_args
 
 
 def _kept_chunks(f, kept, orig, s, e, tbits):
@@ -622,7 +629,7 @@ def _encode_gop(S, g):
         for pas in range(HARD_PASSES):
             with open(ctl, "w") as f:
                 f.writelines("%d %s %d\n" % (d, ty[d], q[d]) for d in range(n))
-            m4._run_pair(m4._dec_cmd(S, ss, n), _enc_cmd(S, ctl, es, _longest_run(slots)), n, frozen, grey, 1, base + ".err")
+            m4._run_pair(m4._dec_cmd(S, ss, n), _enc_cmd(S, ctl, es, _longest_run(slots), vol), n, frozen, grey, 1, base + ".err")
             pk = _read_packets(es)
             if [p[1] for p in pk] != corder or [p[0] for p in pk] != [ty[d] for d in corder]:
                 raise sx.ToolError("the encode's frame order is not the original's")

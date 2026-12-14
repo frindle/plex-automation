@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
     }
     fclose(fc);
 
-    int W = 0, H = 0, fn = 0, fd = 1;
+    int W = 0, H = 0, fn = 0, fd = 1, tres = 0, tinc = 1;
     if (!fgets(line, sizeof line, stdin) || strncmp(line, "YUV4MPEG2", 9)) die("not a y4m stream", 0);
     for (char *p = strtok(line + 9, " \n"); p; p = strtok(NULL, " \n")) {
         if (*p == 'W') W = atoi(p + 1);
@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
     if (!c) die("no such encoder", AVERROR_ENCODER_NOT_FOUND);
     ctx = avcodec_alloc_context3(c);
     ctx->width = W; ctx->height = H; ctx->pix_fmt = AV_PIX_FMT_YUV420P;
-    ctx->time_base = (AVRational){fd, fn}; ctx->framerate = (AVRational){fn, fd};
+    ctx->time_base = (AVRational){fd, fn}; ctx->framerate = (AVRational){fn, fd};   /* tb= below overrides */
     ctx->gop_size = 600;
     ctx->flags |= AV_CODEC_FLAG_QSCALE;
     /* never let the encoder pick types: fixed-count B strategy (0) is overridden by our per-frame types, scene cut off */
@@ -94,6 +94,10 @@ int main(int argc, char **argv) {
         *eq = 0;
         if (!strcmp(argv[i], "codec")) continue;
         if (!strcmp(argv[i], "bf")) { bf = atoi(eq + 1); continue; }
+        /* tb=<res>/<inc>: the VOL's time resolution and the pts step per frame */
+        if (!strcmp(argv[i], "tb")) {
+            if (sscanf(eq + 1, "%d/%d", &tres, &tinc) != 2 || tres < 1 || tres > 65535 || tinc < 1) die("bad tb", 0);
+            ctx->time_base = (AVRational){1, tres}; ctx->framerate = (AVRational){tres, tinc}; continue; }
         if (!strcmp(argv[i], "intra_matrix")) { ctx->intra_matrix = parse_matrix(eq + 1); continue; }
         if (!strcmp(argv[i], "inter_matrix")) { ctx->inter_matrix = parse_matrix(eq + 1); continue; }
         /* vtag is an ffmpeg CLI option, not an AVOption: set the fourcc on the context the way the CLI does */
@@ -127,7 +131,7 @@ int main(int argc, char **argv) {
             for (int y = 0; y < h; y++)
                 if (fread(fr->data[p] + (size_t)y * fr->linesize[p], 1, w, stdin) != (size_t)w) die("short y4m frame", 0);
         }
-        fr->pts = idx;
+        fr->pts = (int64_t)idx * tinc;
         fr->pict_type = ctype[idx] == 'I' ? AV_PICTURE_TYPE_I : ctype[idx] == 'P' ? AV_PICTURE_TYPE_P : AV_PICTURE_TYPE_B;
         fr->quality = cq[idx] * FF_QP2LAMBDA;
         if (ctype[idx] == 'I') fr->flags |= AV_FRAME_FLAG_KEY; else fr->flags &= ~AV_FRAME_FLAG_KEY;

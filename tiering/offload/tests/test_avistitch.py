@@ -171,3 +171,12 @@ def test_blockers_names_why(tmp_path):
     assert av.blockers(str(p)).startswith("avi stitch cannot read")
     make_avi(p, gop(), [1, 0, 0, 0])
     assert av.blockers(str(p)) == "too few frames or keyframes"
+
+
+def test_time_base_increment_and_refusals():
+    m = SimpleNamespace(tracks={1: dict(rate=30000, tick=1001)}, vtrack=1)
+    v = av.parse_vol(b"\xff" + vol(30000, 640, 352))
+    assert v["fixed"] == 0 and av._vop_inc(m, v) == 1001 and av._time_why(m, v) is None
+    assert av._vop_inc(m, dict(v, fixed=1, finc=500)) == 500
+    assert av._time_why(m, dict(v, res=0)) and av._time_why(m, dict(v, fixed=1, finc=0))
+    assert av._time_why(m, dict(v, res=70000))

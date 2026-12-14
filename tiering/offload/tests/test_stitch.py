@@ -213,7 +213,8 @@ def test_rebuild_blockers_refuses_avi_and_garbage(tmp_path):
     for name, data in (("a.avi", b"RIFF\0\0\0\0AVI LIST" + b"\0" * 100), ("e.mkv", b"")):
         p = tmp_path / name
         p.write_bytes(data)
-        assert st.rebuild_blockers(str(p)).startswith("not Matroska stitch can read")
+        assert st.rebuild_blockers(str(p)).startswith(
+            "avi stitch cannot read" if name.endswith(".avi") else "not Matroska stitch can read")
 
 
 def test_cluster_range_rejects_other_elements(tmp_path):
