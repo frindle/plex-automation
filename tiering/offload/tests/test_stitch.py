@@ -3,6 +3,7 @@ helpers and the envelope alignment. Pure Python, no ffmpeg."""
 import os
 import random
 import struct
+from fractions import Fraction
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1494,3 +1495,44 @@ def test_a_short_gap_is_built_from_what_its_plan_made(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "aux_block", no_block)
     per, rates = _one_interval(tmp_path, monkeypatch, 50_000)
     assert per[0]["retries"] == 0 and rates == []
+
+
+def test_std_fps_tells_24_from_24000_1001_in_millisecond_times():
+    for f in (Fraction(24), Fraction(24000, 1001), Fraction(25)):
+        ts = [round(k * 1e9 / f / 1e6) for k in range(1440)]
+        assert st.std_fps(st.mean_period(ts, 1e6)) == f
+    assert st.std_fps(41_000_000) is None
+
+
+def test_grid_fit_takes_a_24_fps_file_whose_default_duration_says_42_ms():
+    # 12-13: a 24 fps file stored with a 42 ms DefaultDuration; its ms times step 42, 42, 41
+    ts = [round(k * 1e9 / 24 / 1e6) for k in range(400)]
+    assert st.grid_fit(ts[:100] + ts[300:], 42_000_000, 1e6) is None
+    dd = float(st.NS / st.std_fps(st.mean_period(ts[:100], 1e6)))
+    fit = st.grid_fit(ts[:100] + ts[300:], dd, 1e6)
+    assert fit and st.grid_ticks(fit, 1e6, ts[0], ts[-1] + 1) == ts
+
+
+def test_balance_aux_moves_audio_ahead_out_of_a_full_interval():
+    # three 1 s intervals; the middle one is 9 kB and its 30 audio packets take 7.5 kB of it
+    ivs, pos = [], 0
+    for k, size in enumerate((300_000, 9_000, 300_000)):
+        ivs.append(dict(t=k * 1000, end_t=(k + 1) * 1000, pos=pos, end_pos=pos + size))
+        pos += size
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
+    kidx, N = [0, 24, 48], 72
+    assert st.room_bytes(ivs, 1, aux_by[1], kidx, N, 100, None)[1] < st.ROOM_MIN
+    with pytest.raises(st.Refuse):
+        st.video_room(ivs, 1, aux_by[1], kidx, N, 100, None, lambda t: t / 1000)
+    moved = st.balance_aux(ivs, aux_by, kidx, N, 100, None)
+    assert moved and st.room_bytes(ivs, 1, aux_by[1], kidx, N, 100, None)[1] >= st.ROOM_WANT
+    assert len(aux_by[0]) == 30 + moved and len(aux_by[2]) == 30
+    assert max(x[1] for x in aux_by[0]) < min(x[1] for x in aux_by[1])  # the earliest went, in order
+    blob, _ = st.interval_blob(ivs[0]["t"], 1, [(0, True, b"v" * 1000)], aux_by[0], 300_000)
+    assert blob is not None and len(blob) == 300_000
+
+
+def test_balance_aux_leaves_intervals_with_room_alone():
+    ivs = [dict(t=k * 1000, end_t=(k + 1) * 1000, pos=k * 100_000, end_pos=(k + 1) * 100_000) for k in range(3)]
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
+    assert st.balance_aux(ivs, aux_by, [0, 24, 48], 72, 100, None) == 0

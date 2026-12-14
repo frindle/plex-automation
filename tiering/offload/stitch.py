@@ -1944,6 +1944,25 @@ def aux_layout(iv_blocks, after, vtrack, ivt, end_t):
     return out
 
 
+STD_FPS = (Fraction(24000, 1001), Fraction(24), Fraction(25), Fraction(30000, 1001), Fraction(30), Fraction(50),
+           Fraction(60000, 1001), Fraction(60))
+
+
+def std_fps(period_ns):
+    """the standard frame rate whose frame period is within 0.03% of period_ns, else None. Whole-millisecond
+    times over a minute give the period to about 0.002%, and 24 and 24000/1001 are 0.1% apart."""
+    if not period_ns:
+        return None
+    f = min(STD_FPS, key=lambda x: abs(NS / x - period_ns))
+    return f if abs(float(NS / f) - period_ns) <= period_ns * 3e-4 else None
+
+
+def mean_period(ticks, sc):
+    """mean frame period in ns of these frame times (ticks), or 0"""
+    ts = sorted(set(ticks))
+    return (ts[-1] - ts[0]) * sc / (len(ts) - 1) if len(ts) > 1 else 0
+
+
 def grid_fit(times, dd, sc):
     """(phase_ns, dd) when every tick time is round((phase + k * dd) / sc) for some integer k, else None: the
     frames do not follow one constant rate. A muxer that floors instead fits too, with the phase half a tick
@@ -2057,7 +2076,9 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
     vbefore = [t for tr, t, _n in before if tr == vtn]
     rf = Fraction(ovs.get("r_frame_rate") or "0/1")
     fit = None
-    for dd in ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []):
+    # 12-13: a 24 fps file with a 24000/1001 header and a 42 ms DefaultDuration (its ms times step 42, 42, 41)
+    sf = std_fps(mean_period(vbefore, sc))
+    for dd in ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []) + ([float(NS / sf)] if sf else []):
         fit = grid_fit(vbefore + [t for t, _d in after_v], dd, sc)
         if fit:
             break
@@ -2129,15 +2150,57 @@ def loses_text(kind, t, prof, v=None, hdr=None):
     return out
 
 
+ROOM_MIN = 2000    # video bytes a cue interval must leave, or the stretch is refused
+ROOM_WANT = 4000   # what balance_aux gives an interval under ROOM_MIN, when a neighbour can spare it
+
+
+def room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid):
+    """(bytes the other tracks' packets aux_i take in cue interval i, bytes left there for its picture)"""
+    iv = ivs[i]
+    nfr = (kidx[i + 1] if i + 1 < len(kidx) else N) - kidx[i]
+    base = len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], True, d, du)
+                                       for n_, x, d, du in sorted(aux_i, key=lambda z: z[1])]))
+    return base, iv["end_pos"] - iv["pos"] - base - ps_est - nfr * (12 if pid else 8) - 16
+
+
+def balance_aux(ivs, aux_by, kidx, N, ps_est, pid):
+    """Move other-track packets out of an interval with under ROOM_MIN bytes left for video: its earliest into
+    the interval before (stored ahead of their time, as mkvmerge stores audio), else its latest into the one
+    after, until it has ROOM_WANT and while the neighbour keeps ROOM_WANT. 12-13: a near-silent second whose
+    original audio took 4.8 kB got 16 kB of our constant-rate audio; a black second's original video took 2.4 kB.
+    Each track's packets stay in time order. Returns the number moved."""
+    moved = 0
+
+    def room(j):
+        return room_bytes(ivs, j, aux_by[j], kidx, N, ps_est, pid)[1]
+    for i in range(len(ivs)):
+        if room(i) >= ROOM_MIN:
+            continue
+        for j, early in ((i - 1, True), (i + 1, False)):
+            if not 0 <= j < len(ivs):
+                continue
+            while aux_by[i] and room(i) < ROOM_WANT:
+                x = (min if early else max)(aux_by[i], key=lambda z: z[1])
+                if not -32768 <= x[1] - ivs[j]["t"] <= 32767:
+                    break
+                aux_by[i].remove(x)
+                aux_by[j].append(x)
+                if room(j) < ROOM_WANT:
+                    aux_by[j].remove(x)
+                    aux_by[i].append(x)
+                    break
+                moved += 1
+            if room(i) >= ROOM_MIN:
+                break
+    return moved
+
+
 def video_room(ivs, i, aux_i, kidx, N, ps_est, pid, secs):
     """(bytes the other tracks' packets aux_i take in cue interval i, bits per second its picture may use)"""
     iv = ivs[i]
     dur_i = secs(iv["end_t"] - iv["t"])
-    nfr = (kidx[i + 1] if i + 1 < len(kidx) else N) - kidx[i]
-    base = len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], True, d, du)
-                                       for n_, x, d, du in sorted(aux_i, key=lambda z: z[1])]))
-    vb = iv["end_pos"] - iv["pos"] - base - ps_est - nfr * (12 if pid else 8) - 16
-    if vb < 2000 or dur_i <= 0:
+    base, vb = room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid)
+    if vb < ROOM_MIN or dur_i <= 0:
         raise Refuse("interval %d has no room for video (%d bytes)" % (i, vb))
     return base, vb * 8 / dur_i
 
@@ -2560,7 +2623,8 @@ def plan(a, rep, work):
         enc = "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
     if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc")):
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
-    fps = Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else Fraction(ovs.get("r_frame_rate", "24/1"))
+    fps = std_fps(mean_period(target, orig.scale)) or (
+        Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else Fraction(ovs.get("r_frame_rate", "24/1")))
     v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
              range=ovs.get("color_range"), hdr=hdr, x264=[], x265=[], preset=getattr(a, "video_preset", None))
@@ -2711,6 +2775,10 @@ def plan(a, rep, work):
                 keep_ps = b""
             ps_est = sum(len(x) + nal_len for x in ours["nals"])
         ps_est += len(keep_ps)
+        if not long_gap:
+            nb = balance_aux(ivs, aux_by, kidx, N, ps_est, pid)
+            if nb:
+                rep.setdefault("warnings", []).append("%d other-track packets moved next door for video room" % nb)
         for i in range(0 if long_gap else len(ivs)):
             b_, r_ = video_room(ivs, i, aux_by[i], kidx, N, ps_est, pid, secs)
             base.append(b_)
