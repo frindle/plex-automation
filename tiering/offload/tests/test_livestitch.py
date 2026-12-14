@@ -1873,3 +1873,9 @@ def test_articles_gone_before_the_last_complete_stat_do_not_count(env):
     assert ops._articles_gone(env.db, ID, st.get(env.db, ID))
     st.update_if(env.db, ID, st.get(env.db, ID)["state"], last_stat_ok_ts=time.time() + 1)
     assert not ops._articles_gone(env.db, ID, st.get(env.db, ID))
+
+
+def test_articles_gone_before_the_copy_was_uploaded_again_do_not_count(env):
+    st.log_event(env.db, ID, "articles_gone", {"articles": 3})
+    st.log_event(env.db, ID, "offloaded", {"stub": "again"})
+    assert not ops._articles_gone(env.db, ID, st.get(env.db, ID))
