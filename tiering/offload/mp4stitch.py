@@ -476,8 +476,10 @@ def _enc_cmd(S, qpf, out, bf):
             k, val = x.split("=")
             cmd += ["--" + k, val]
         return cmd
-    return ["x264", "--demuxer", "y4m"] + cmd + ["--keyint", "infinite", "--scenecut", "0", "--b-pyramid", "normal",
-                                                 "--quiet", "-"]
+    # x264's CQP mode resets qpmin/qpmax to [qp - 6log2(ipratio), qp + 6log2(pbratio)] (23..29 at the defaults) and
+    # clamps qpfile QPs into it; wide ratios open the full 0..51 (job 1563: 48 of 48 frames at their qpfile QP)
+    return ["x264", "--demuxer", "y4m"] + cmd + ["--ipratio", "32", "--pbratio", "32", "--keyint", "infinite",
+                                                 "--scenecut", "0", "--b-pyramid", "normal", "--quiet", "-"]
 
 
 def _dec_cmd(S, ss, n):
