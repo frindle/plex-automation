@@ -3282,7 +3282,7 @@ class Runner:
             self._spawn(lambda id=id: self._stitched_one(id))
 
     def _plex_list(self, db, pend):
-        """`plex-sps.list` beside the tierfs mount, for the Plex Transcoder wrapper (tiering/plex-transcoder-wrap.sh),
+        """`plex-sps.list` beside the tierfs mount, for the Plex Transcoder wrapper (tiering/offload/plex-transcoder-wrap.sh),
         which keeps a GPU transcode's frames on the GPU unless its input is listed: the mount itself (an offloaded
         file may get a rebuilt stretch while it plays) and each whole file holding a rebuilt piece that kept no SPS
         of the original's (a GPU transcode stops at a new SPS). Plex maps that directory at the same path. Written

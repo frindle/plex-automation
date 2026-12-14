@@ -8,7 +8,7 @@
 # offloaded files (a live rebuild may land while they play) and whole files holding a rebuilt piece with its own SPS.
 # Decoding to memory costs the stream about 0.7 of a core at 4K (0.14 at 1080p), so every other file keeps the GPU
 # path. With no list configured or readable, every GPU chain is changed (plays, at that cost).
-# Mount: <this repo>/tiering/plex-transcoder-wrap.sh:/custom-cont-init.d/90-plex-transcoder-wrap.sh:ro
+# Mount: <this repo>/tiering/offload/plex-transcoder-wrap.sh:/custom-cont-init.d/90-plex-transcoder-wrap.sh:ro
 # Env:   TIERING_SPS_LIST=<TIERFS_MOUNT>/plex-sps.list
 # Undo: drop the mount and recreate the container (the image's binary is back).
 T="/usr/lib/plexmediaserver/Plex Transcoder"
