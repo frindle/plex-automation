@@ -794,14 +794,13 @@ def _plan(orig, a, rep, work):
     v.update(sx.donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
     fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
     # our VOL replaces the original's; the decoder must rebuild what the encoder reconstructs
+    # no idct=xvid: on x86 it is the SSE2 IDCT, whose coefficient permutation the mpeg4 encoder asserts against
     args = ["flags=+bitexact", "vtag=" + vt["fourcc"].decode("latin1")]
     if first["quant_type"]:
         args.append("mpeg_quant=1")
         for k in ("intra", "inter"):
             if first[k]:
                 args.append("%s_matrix=%s" % (k, ",".join(map(str, first[k]))))
-    if any(b"XviD" in u for u in user_units(structs[0][0][0][0])):
-        args.append("idct=xvid")
     vtn = vt["number"]
     return SimpleNamespace(
         avi=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
