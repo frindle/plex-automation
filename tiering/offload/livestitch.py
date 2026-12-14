@@ -196,9 +196,12 @@ def live_encoder(codec: str, w: int, h: int, pick=None) -> tuple:
     """(encoder, preset, encoder when the SPS cannot be kept) of a live rebuild: libx265 first for an
     HEVC picture up to X265_LIVE_MAX_PX, so the stretch keeps the original's SPS; the GPU's encoder when
     it cannot (the stretch then has its own sets either way) or for anything else, the CPU's without one.
-    TIERING_HEVC_LIVE_GPU=1: the GPU's encoder first for HEVC too (no CPU taken; the stretch has its own SPS)"""
+    TIERING_HEVC_LIVE_GPU=1: the GPU's encoder first for HEVC too (no CPU taken; the stretch has its own SPS);
+    =4k: so for pictures above 1440p only (libx265 does 2160p at about 1.15x with half the host, too little
+    for a whole lost file with Plex busy or two streams at once; 1080p it does at about 2.4x)"""
     enc, preset = (pick or pick_encoder)(codec)
-    if enc.endswith("_nvenc") and os.environ.get("TIERING_HEVC_LIVE_GPU") == "1":
+    g = os.environ.get("TIERING_HEVC_LIVE_GPU")
+    if enc.endswith("_nvenc") and (g == "1" or (g == "4k" and (w or 0) * (h or 0) > 2560 * 1440)):
         return enc, preset, None  # set once Plex's transcoder runs through an SPS change (lab 12-13, its wrapper)
     if codec == HEVC and w and h and w * h <= X265_LIVE_MAX_PX:
         return "libx265", X265_LIVE_PRESET, (enc if enc.endswith("_nvenc") else None)
