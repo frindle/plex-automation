@@ -625,7 +625,10 @@ def _encode_gop(S, g):
             if not over:
                 break
             if pas == HARD_PASSES - 1:
-                raise sx.ToolError("%d frames still bigger than their slots after %d encodes" % (len(over), HARD_PASSES))
+                raise sx.ToolError("%d frames still bigger than their slots after %d encodes: %s" % (
+                    len(over), HARD_PASSES, " ".join("%s%d:%d>%d@%d%s" % (ty[rank[D[j]]], rank[D[j]], sizes[j], slot[j],
+                                                                         qp[rank[D[j]]], "f" if rank[D[j]] in frozen else "")
+                                                     for j in over[:6])))
             for j in over:
                 r = rank[D[j]]
                 stuck = j in last and sizes[j] > 0.97 * last[j]
@@ -637,6 +640,7 @@ def _encode_gop(S, g):
                     a0 = max(x for x in anchors if x < r)
                     for x in range(a0 + 1, r + 1):
                         frozen.setdefault(x, a0)
+                        qp[x] = 51  # a low QP spends bytes refining the anchor's picture; at 51 the copy is all skip
                 else:
                     qp[r] = min(51, qp[r] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
             for j in set(range(n)) - set(over):
