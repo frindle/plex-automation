@@ -738,7 +738,7 @@ def _one_interval(tmp_path, monkeypatch, first_bytes, copy=False, miss=1.3):
     S = SimpleNamespace(
         chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=copy,
         ivs=[{"t": 0, "pos": 5000, "end_pos": 5000 + avail, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
-        target=list(range(0, 1000, 1000 // 24))[:24], aux_by=[[]], placed_v=[], v={}, repl="r",
+        target=list(range(0, 1000, 1000 // 24))[:24], aux_by=[[]], placed_v=[], v={}, repl="r", ps_est=0, pid=None,
         tmp=lambda name: str(tmp_path / name), timed=timed, v_start=lambda k: 0.0,
         vpk={0: [(t, i == 0, bytes(first_bytes // 24)) for i, t in enumerate(range(0, 1000, 1000 // 24)[:24])]})
     pos, blob, per = st.build_chunk(S, 0)
@@ -801,6 +801,54 @@ def test_a_libx265_interval_with_a_keyframe_off_its_cue_is_an_encode_error(tmp_p
     with pytest.raises(st.ToolError, match="keyframes"):
         st.build_chunk(S, 0)
 
+
+
+def _tight_interval(tmp_path, monkeypatch, avail, floor_bytes):
+    """build_chunk on one 1 s interval of `avail` bytes whose normal picture is always 50 kB and whose
+    floor_v picture is `floor_bytes`. Returns (S, the v of every encode, build_chunk's result)."""
+    from fractions import Fraction
+    from types import SimpleNamespace
+    cmds = []
+    monkeypatch.setattr(st, "video_cmd", lambda v, *a, **k: ("enc", v))
+
+    def vpackets(S, path, slots):
+        total = floor_bytes if "scale=32:-2" in (cmds[-1][1].get("pre_vf") or "") else 50_000
+        return [(t, i == 0, bytes(total // len(slots))) for i, t in enumerate(slots)]
+    monkeypatch.setattr(st, "vpackets", vpackets)
+    slots = list(range(0, 1000, 1000 // 24))[:24]
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=False,
+        ivs=[{"t": 0, "pos": 5000, "end_pos": 5000 + avail, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
+        target=slots, aux_by=[[]], placed_v=[], v={"enc": "libx265", "x265": ["a=1"], "pre_vf": "crop=1:1"},
+        repl="r", ps_est=0, pid=None, tmp=lambda name: str(tmp_path / name), timed=cmds.append,
+        v_start=lambda k: 0.0)
+    return S, cmds, (lambda: st.build_chunk(S, 0))
+
+
+@pytest.mark.parametrize("avail,retries", [(2_000, 1), (3_000, st.MAX_RETRY + 1)])
+def test_an_interval_no_normal_picture_fits_gets_floor_v_s_picture_not_a_refusal(tmp_path, monkeypatch, avail,
+                                                                                retries):
+    # 12-14: interval 40 left 1678 bytes for video and the live rebuild refused mid-stream. Under ROOM_MIN the
+    # last resort comes at the first miss; above it, after the lower-rate retries
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, avail, 960)
+    pos, blob, per = build()
+    assert len(blob) == avail and per[0]["retries"] == retries and per[0]["floor"] is True
+    assert cmds[-1][1]["x265"] == ["a=1", "qpmin=51"] and cmds[-1][1]["pre_vf"] == "crop=1:1,scale=32:-2"
+    assert S.v == {"enc": "libx265", "x265": ["a=1"], "pre_vf": "crop=1:1"}  # the stretch's own v is untouched
+
+
+def test_an_interval_floor_v_s_picture_does_not_fit_either_is_refused(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, 5_000)
+    with pytest.raises(st.Refuse, match="floor_v"):
+        build()
+    assert len(cmds) == 2  # the chunk's encode, then floor_v's once
+
+
+def test_chunk_rate_leaves_out_an_interval_only_floor_v_s_picture_fits():
+    ivs = [dict(t=k * 1000, end_t=(k + 1) * 1000) for k in range(3)]
+    bps, maxr = st.chunk_rate(ivs, 0, 3, [1e6, None, 2e6], lambda t: t / 1000)
+    assert maxr == 0.95e6 and bps == min(0.9 * 3e6 / 3, 0.85 * maxr)
+    assert st.chunk_rate(ivs, 0, 3, [None] * 3, lambda t: t / 1000)[0] > 0
 
 def test_a_copied_picture_that_does_not_fit_is_refused_without_an_encode(tmp_path, monkeypatch):
     with pytest.raises(st.Refuse, match="picture 100008"):
@@ -1522,8 +1570,7 @@ def test_balance_aux_moves_audio_ahead_out_of_a_full_interval():
     aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
     kidx, N = [0, 24, 48], 72
     assert st.room_bytes(ivs, 1, aux_by[1], kidx, N, 100, None)[1] < st.ROOM_MIN
-    with pytest.raises(st.Refuse):
-        st.video_room(ivs, 1, aux_by[1], kidx, N, 100, None, lambda t: t / 1000)
+    assert st.video_room(ivs, 1, aux_by[1], kidx, N, 100, None, lambda t: t / 1000)[1] is None  # floor_v's only
     moved = st.balance_aux(ivs, aux_by, kidx, N, 100, None)
     assert moved and st.room_bytes(ivs, 1, aux_by[1], kidx, N, 100, None)[1] >= st.ROOM_WANT
     assert len(aux_by[0]) == 30 + moved and len(aux_by[2]) == 30
