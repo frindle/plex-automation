@@ -36,6 +36,7 @@ services:
     pid: host
     devices:
       - /dev/fuse
+      # - /dev/dri  # Intel Quick Sync (TIERING_QSV=1): hevc_qsv rebuilds a stretch under the original's SPS
     cap_add:
       - SYS_ADMIN
       - SYS_PTRACE
