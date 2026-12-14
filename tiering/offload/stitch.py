@@ -2914,6 +2914,11 @@ def build_chunk(S, c):
     ch, ivs, vtn = S.chunks[c], S.ivs, S.vtn
     i0, i1 = ch["i0"], ch["i1"]
     blk = aux_fill(S, c) if getattr(S, "aux_blocks", None) else None
+    if blk is not None:
+        # a long gap's packets are known only now (the plan balanced a short gap's): move some next door where an
+        # interval has no room for a picture (12-14, 1464: 1678 bytes for 1 s of 1080p left by its audio)
+        # shortcut: within this chunk only, so an interval at a chunk's edge borrows from one side
+        balance_aux(ivs[i0:i1], S.aux_by[i0:i1], S.kidx[i0:i1], ch["k1"], S.ps_est, S.pid)
     if blk is not None and "bps" not in ch:
         # a long gap: the chunk's rate from the room its intervals leave around this block's packets
         tight = [video_room(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs)[1] for i in range(i0, i1)]
