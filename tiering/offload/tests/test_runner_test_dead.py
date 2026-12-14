@@ -45,6 +45,16 @@ def test_zeros_only_inside_the_spans():
     assert z.size("r") == 100  # everything else goes to the real reader
 
 
+def test_articles_of_the_spans_read_as_gone_too():
+    data = bytes(range(1, 101))
+    inner = Inner(data)
+    inner.read_articles = lambda remote, off, n: data[off:off + n]
+    z = R._ZeroRanges(inner, [(10, 20)])
+    assert z.read_articles("r", 5, 10) == data[5:10] + bytes(5)
+    inner.read_articles = lambda remote, off, n: None
+    assert z.read_articles("r", 5, 10) is None  # cannot tell stays cannot tell
+
+
 def test_env_names_the_file(tmp_path, monkeypatch):
     p = tmp_path / "dead.json"
     p.write_text(json.dumps({"c" * 16: [[0, 4]]}))

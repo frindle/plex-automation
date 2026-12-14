@@ -2115,7 +2115,14 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
         if blake3.blake3(data).digest() == digest:
             return data
         bad += 1
-        pauses = QUICK_PAUSES if quick is not None and quick() else mismatch_pauses
+        q = quick is not None and quick()
+        if bad == 1 and (got := _from_articles(reader, remote_path, off, n)) is not None:
+            if blake3.blake3(got).digest() == digest:
+                log.warning("chunk at %d: wrong bytes from the copy, right ones from its articles", off)
+                return got
+            log.warning("chunk at %d: its articles hold other bytes (or none) too; no re-reads", off)
+            raise ChunkMismatch(off)  # no re-read changes that
+        pauses = QUICK_PAUSES if q else mismatch_pauses
         if bad > len(pauses) or _mono() - started >= retry_s > 0:
             raise ChunkMismatch(off)  # the re-reads are used up, or this copy's time is
         pause = pauses[bad - 1]
@@ -2127,6 +2134,21 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                 raise _Aborted()
         else:
             _sleep(pause)
+
+
+def _from_articles(reader, remote_path, off, n):
+    """The chunk read straight from the providers (`reader.read_articles`, usenet_read: CRC-checked, an
+    article no provider has as zeros, like AltMount), or None when that cannot be told (no such reader,
+    a packed upload, a provider down). It settles a wrong read at once: AltMount's zero-fill of a slow
+    fetch, or articles gone, without re-reads after pauses (12-14 smokes: about 45 s, a player waiting)."""
+    fn = getattr(reader, "read_articles", None)
+    if fn is None:
+        return None
+    try:
+        b = fn(remote_path, off, n)
+    except Exception:  # noqa: BLE001  # cannot tell: the re-reads, as before
+        return None
+    return b if b is not None and len(b) == n else None
 
 
 def _beside(idx, owned, suspect) -> bool:

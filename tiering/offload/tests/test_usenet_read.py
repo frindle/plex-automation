@@ -136,10 +136,62 @@ def test_a_missing_article_cannot_tell(srv):
     u = ur.UsenetFile(nzb_of(("x.mkv", ids, 3000)), srv.cfg(), len(data))
     try:
         assert u.read(0, 100) == data[:100]
-        with pytest.raises(ur.CannotTell):
+        with pytest.raises(ur.ArticleMissing):
             u.read(5000, 100)  # in the third part
     finally:
         u.close()
+
+
+def test_a_missing_first_part_is_no_verdict_on_the_range(srv):
+    data = os.urandom(10_000)
+    ids = [f"m{i}@t" for i in range(4)]
+    post(srv, data, ids)
+    del srv.bodies[ids[0]]  # the file cannot be found, so nothing is known of the range asked
+    u = ur.UsenetFile(nzb_of(("x.mkv", ids, 3000)), srv.cfg(), len(data))
+    try:
+        with pytest.raises(ur.CannotTell) as e:
+            u.read(5000, 100)
+        assert not isinstance(e.value, ur.ArticleMissing)
+    finally:
+        u.close()
+
+
+def _articles(monkeypatch, tmp_path, srvs, nzb, size):
+    from tiering.offload import nntp_stat
+    from tiering.offload import runner as R
+    cfgs = {"primary": srvs[0].cfg(), "secondary": srvs[1].cfg() if len(srvs) > 1 else None}
+    monkeypatch.setattr(nntp_stat.ProviderCfg, "from_env", classmethod(lambda cls, n, env=None: cfgs[n]))
+    f = tmp_path / "x.nzb"
+    f.write_bytes(nzb)
+    return R._Articles(None, {"/r": str(f)}, size, lambda p: open(p, "rb").read())
+
+
+def test_articles_come_from_whichever_provider_has_them(srv, monkeypatch, tmp_path):
+    data = os.urandom(10_000)
+    ids = [f"m{i}@t" for i in range(4)]
+    post(srv, data, ids)
+    two = FakeNntp([])
+    try:
+        post(two, data, ids)
+        del srv.bodies[ids[2]]
+        a = _articles(monkeypatch, tmp_path, [srv, two], nzb_of(("x.mkv", ids, 3000)), len(data))
+        assert a.read_articles("/r", 5000, 100) == data[5000:5100]
+        del two.bodies[ids[2]]
+        a2 = _articles(monkeypatch, tmp_path, [srv, two], nzb_of(("x.mkv", ids, 3000)), len(data))
+        assert a2.read_articles("/r", 5000, 100) == bytes(100)  # on no provider: zeros, as AltMount
+        assert a2.read_articles("/other", 0, 10) is None  # no NZB for that copy
+        a.close()
+        a2.close()
+    finally:
+        two.close()
+
+
+def test_articles_of_a_packed_upload_cannot_tell(srv, monkeypatch, tmp_path):
+    ids = [f"r{i}@t" for i in range(3)]
+    post(srv, os.urandom(9000), ids)
+    a = _articles(monkeypatch, tmp_path, [srv], nzb_of(("x.r00", ids, 3000)), 50_000)
+    assert a.read_articles("/r", 0, 10) is None
+    a.close()
 
 
 def test_a_provider_that_refuses_cannot_tell(srv):

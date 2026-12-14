@@ -29,6 +29,10 @@ class CannotTell(Exception):
     """The range cannot be read from the provider. Never a verdict on the copy."""
 
 
+class ArticleMissing(CannotTell):
+    """An article of the range is not on the provider; the posted file itself was found."""
+
+
 def _kv(line: bytes) -> dict:
     """``=ybegin part=1 total=9 line=128 size=123 name=a b.mkv`` -> {"part": "1", ...}.
     ``name`` is last and may hold spaces, so it is cut off first."""
@@ -142,7 +146,7 @@ class UsenetFile:
                     raise
                 continue
             if lines is None:
-                raise CannotTell("article not on the provider")
+                raise ArticleMissing("article not on the provider")
             return lines
         raise CannotTell("unreachable")
 
@@ -190,6 +194,7 @@ class UsenetFile:
             except CannotTell as e:
                 if self.ids is None:
                     self.failed = str(e)  # no file to read: the same for every chunk
+                    raise CannotTell(self.failed) from None  # a probed part, not one of the range
                 raise
 
     def close(self):

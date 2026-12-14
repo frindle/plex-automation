@@ -604,12 +604,70 @@ class _ZeroRanges:
         self.inner, self.spans = inner, spans
 
     def read_range(self, remote, off, n):
-        b = self.inner.read_range(remote, off, n)
+        return self._zero(self.inner.read_range(remote, off, n), off)
+
+    def read_articles(self, remote, off, n):  # the articles of a test-dead stretch are gone too
+        b = self.inner.read_articles(remote, off, n)
+        return None if b is None else self._zero(b, off)
+
+    def _zero(self, b, off):
         for lo, hi in self.spans:
             a, z = max(lo, off), min(hi, off + len(b))
             if a < z:
                 b = b[:a - off] + bytes(z - a) + b[z - off:]
         return b
+
+    def __getattr__(self, k):
+        return getattr(self.inner, k)
+
+
+class _Articles:
+    """The reader, plus read_articles(remote, off, n): the posted file's bytes read straight from the
+    providers (usenet_read, CRC-checked), with zeros where no provider has an article (as AltMount
+    serves it), or None when that cannot be told (a packed upload, no provider, a link down). The
+    promote settles a chunk that hashed wrong with it at once, not by re-reads after pauses.
+    `nzbs`: {remote path: its NZB file}; `read_nzb`: ops._read_restore_nzb."""
+
+    def __init__(self, inner, nzbs, size, read_nzb):
+        self.inner, self.nzbs, self.size, self.read_nzb = inner, nzbs, size, read_nzb
+        self.files: dict = {}
+        self.mu = threading.Lock()
+
+    def _files(self, remote):
+        with self.mu:
+            if remote not in self.files:
+                ur = importlib.import_module(f"{__package__}.usenet_read")
+                nntp = importlib.import_module(f"{__package__}.nntp_stat")
+                fs = []
+                try:
+                    raw = self.read_nzb(self.nzbs[remote]) if self.nzbs.get(remote) else None
+                except (OSError, EOFError):
+                    raw = None
+                for name in ("primary", "secondary") if raw else ():
+                    pc = nntp.ProviderCfg.from_env(name)
+                    if pc is not None:
+                        fs.append(ur.UsenetFile(raw, pc, self.size))
+                self.files[remote] = fs
+            return self.files[remote]
+
+    def read_articles(self, remote, off, n):
+        ur = importlib.import_module(f"{__package__}.usenet_read")
+        fs, missing = self._files(remote), 0
+        for f in fs:  # AltMount reads an article from whichever provider has it
+            try:
+                return f.read(off, n)
+            except ur.ArticleMissing:
+                missing += 1
+            except ur.CannotTell:
+                pass
+        # shortcut: two providers each lacking a different article of one chunk reads as gone here
+        return bytes(n) if fs and missing == len(fs) else None
+
+    def close(self):
+        with self.mu:
+            for fs in self.files.values():
+                for f in fs:
+                    f.close()
 
     def __getattr__(self, k):
         return getattr(self.inner, k)
@@ -778,8 +836,14 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         if dead:
             log.warning("promote %s: TEST, %d stretch(es) read as gone (%s)", row["id"], len(dead),
                         os.environ.get("TIERING_TEST_DEAD_FILE") or TEST_DEAD_FILE)
-        res = ops.promote(db, row["id"], _ZeroRanges(reader, dead) if dead else reader,
-                          apply=apply, manifest_dir=cfg.manifests, path_map=cfg.path_map, **kw)
+        arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path"),
+                                  row.get("twin_remote_path"): row.get("twin_nzb_path")},
+                         int(row.get("size") or 0), ops._read_restore_nzb)
+        try:
+            res = ops.promote(db, row["id"], _ZeroRanges(arts, dead) if dead else arts,
+                              apply=apply, manifest_dir=cfg.manifests, path_map=cfg.path_map, **kw)
+        finally:
+            arts.close()
         if rescue is not None and res.ok:
             rescue.release(db)
         return res
