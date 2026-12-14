@@ -594,7 +594,7 @@ def _encode_gop(S, g):
     with S.lock:
         seed = dict(S.qp_seed)
     qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
-    frozen, grey, last = {}, set(), {}
+    frozen, grey, last, was_over = {}, set(), {}, set()
     ss = o.cts[iv["s"]] / o.timescale + S.clk + S.voff - 0.3 / S.fr_r
     base = os.path.join(S.work, "g%d" % g)
     qpf, es = base + ".qp", base + (".hevc" if codec == HEVC else ".264")
@@ -652,8 +652,10 @@ def _encode_gop(S, g):
                     # then frozen); a bigger jump looks better than a frozen frame, which only comes once passes run out
                     step = max(1, math.ceil(_qp_step(sizes[j], slot[j])))
                     qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck else step))
+            was_over.update(rank[D[j]] for j in over)
             for j in set(range(n)) - set(over):
-                if sizes[j] < 0.5 * slot[j] and rank[D[j]] not in frozen:
+                # never lower a frame that has been too big: it swings back over (job 1572: P11 23->26->23, over at 23 three times)
+                if sizes[j] < 0.5 * slot[j] and rank[D[j]] not in frozen and rank[D[j]] not in was_over:
                     qp[rank[D[j]]] = max(10, qp[rank[D[j]]] + round(_qp_step(sizes[j], slot[j]) / 2))
             last = {j: sizes[j] for j in over}  # stuck: over again and no 3% smaller for the higher QP
     finally:
