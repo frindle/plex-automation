@@ -743,6 +743,34 @@ def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
     assert pick() == ("hevc_nvenc", None) and len(calls) == 2
 
 
+def test_hevc_qsv_is_probed_only_when_switched_on_and_after_nvenc(monkeypatch):
+    def pick(qsv, ok):
+        monkeypatch.setattr(ls, "_ENC_CACHE", {})
+        monkeypatch.delenv("TIERING_QSV", raising=False)
+        if qsv:
+            monkeypatch.setenv("TIERING_QSV", "1")
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0 if any(e in cmd for e in ok) else 1)
+        return ls.pick_encoder("V_MPEGH/ISO/HEVC", run=run, now=lambda: 0.0), calls
+    got, calls = pick(False, ("hevc_qsv",))  # off: the one NVENC probe, as before
+    assert got == ("libx265", ls.X265_LIVE_PRESET) and len(calls) == 1 and "hevc_qsv" not in calls[0]
+    assert calls[0] == ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=256x144:d=0.2",
+                        "-c:v", "hevc_nvenc", "-f", "null", "-"]
+    got, calls = pick(True, ("hevc_qsv",))
+    assert got == ("hevc_qsv", None) and len(calls) == 2 and "-init_hw_device" in calls[1]
+    assert pick(True, ("hevc_nvenc", "hevc_qsv"))[0] == ("hevc_nvenc", None)
+    assert pick(True, ())[0] == ("libx265", ls.X265_LIVE_PRESET)
+
+
+def test_a_live_hevc_rebuild_falls_back_to_qsv_when_libx265_cannot_keep_the_sps():
+    assert ls.live_encoder("V_MPEGH/ISO/HEVC", 1920, 1080, pick=lambda c: ("hevc_qsv", None)) == (
+        "libx265", "superfast", "hevc_qsv")
+    assert ls.live_encoder("V_MPEGH/ISO/HEVC", 3840, 2160, pick=lambda c: ("hevc_qsv", None)) == ("hevc_qsv", None, None)
+
+
 @pytest.mark.parametrize("codec,w,h,gpu,want", [
     ("V_MPEGH/ISO/HEVC", 1920, 1080, True, ("libx265", "superfast", "hevc_nvenc")),  # keeps the SPS; GPU if not
     ("V_MPEGH/ISO/HEVC", 1920, 800, False, ("libx265", "superfast", None)),
