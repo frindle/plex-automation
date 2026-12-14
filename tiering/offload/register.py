@@ -668,7 +668,7 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
     if complete and radarrs and sonarrs:  # one arr alone does not list the other's files
         for row in state.list_files(db):
             lp = row.get("lib_path")
-            if lp and lp not in listed:
+            if lp and lp not in listed and row.get("state") != "failed":  # a failed row's file was replaced or removed on purpose
                 out["unlisted"] += 1
                 log.info("register: the arrs no longer list row %s", row.get("id"))
                 if apply:
