@@ -1000,16 +1000,27 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep):
     if cut_to(oa, _sar(ovs), ra, _sar(rv)) != ra:
         # two encodes' keyframes are different frames, and a dark one looks barred: read every frame of both
         oa, ra = active_area(src, t0, span, *osz, keys=False), active_area(repl, t0 + voff, span, *rsz, keys=False)
-    ra = cut_to(oa, _sar(ovs), ra, _sar(rv))
-    out = donor_vf(osz, oa, rsz, ra, _sar(ovs), _sar(rv), tone)
+    ra0, ra = ra, cut_to(oa, _sar(ovs), ra, _sar(rv))
     # the proof compares the two active pictures; a tonemap runs on a small copy, enough for 32x18 grey
     crop = lambda a, sz: "crop=%d:%d:%d:%d" % a if a[:2] != tuple(sz) else ""  # noqa: E731
-    rvf = ",".join(x for x in (crop(ra, rsz), tone and "scale=64:36:flags=area," + tone) if x)
-    o = grey_frames(src, cA - 3.5, 3.0, crop(oa, osz))
-    r = grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf)
-    cost = framing_cost(o, r, voff)
+
+    def proof(oa, ra):
+        rvf = ",".join(x for x in (crop(ra, rsz), tone and "scale=64:36:flags=area," + tone) if x)
+        return framing_cost(grey_frames(src, cA - 3.5, 3.0, crop(oa, osz)),
+                            grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf), voff)
+    cost, boxed = proof(oa, ra), False
+    if ra != ra0 and (cost is None or cost > DONOR_FRAME_MAX):
+        # less picture than ours (ours IMAX, theirs scope): when it is the middle of ours it goes inside ours
+        # with bars for this stretch, a visible change but no stall
+        ob = cut_to(ra0, _sar(rv), oa, _sar(ovs))
+        bcost = proof(ob, ra0)
+        if bcost is not None and bcost <= DONOR_FRAME_MAX:
+            oa, ra, cost, boxed = ob, ra0, bcost, True
+    out = donor_vf(osz, oa, rsz, ra, _sar(ovs), _sar(rv), tone)
     rep["donor"] = {"size": list(rsz), "ours": list(osz), "area": [list(ra), list(oa)], "tonemap": r_trc if tone else None,
-                    "framing": None if cost is None else round(cost, 3), "filters": out}
+                    "framing": None if cost is None else round(cost, 3), "boxed": boxed, "filters": out}
+    if cost is None and ra == ra0:
+        return out  # too dark (a fade) to prove, but both bars agree over every frame read: as dark to the eye
     if cost is None:
         raise Refuse("its framing cannot be proved: the frames before the gap are too dark or do not pair")
     if cost > DONOR_FRAME_MAX:
