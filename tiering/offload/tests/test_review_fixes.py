@@ -231,7 +231,7 @@ def test_search_reports_partial_and_failed():
     bad = FakeNewznab({})
     bad.fail = True
     try:
-        c = nz.NewznabClient([nz.Indexer("a", good.url, "nzkey"), nz.Indexer("b", bad.url, "nzkey")])
+        c = nz.NewznabClient([nz.Indexer("b", bad.url, "nzkey"), nz.Indexer("a", good.url, "nzkey")])
         res = c.search(title="Movie")
         assert res.partial and res.failed == 1 and res.total == 2 and len(res) == 1
         full = nz.NewznabClient([nz.Indexer("a", good.url, "nzkey")]).search(title="Movie")
@@ -252,8 +252,8 @@ def test_qualify_unsure_restore_check_is_a_fail(tmp_path):
         importer = am.ImportClient(w.am.url, APIKEY, reader=reader, mount_path="/mnt/am",
                                    poll_interval=0, sleep=lambda s: None)
         # the second indexer is down: the exact NZB is found, the restore check is partial
-        two = nz.NewznabClient([nz.Indexer("one", w.nz.url, "nzkey"),
-                                nz.Indexer("two", down.url, "nzkey")])
+        two = nz.NewznabClient([nz.Indexer("two", down.url, "nzkey"),
+                                nz.Indexer("one", w.nz.url, "nzkey")])
         p, s = ns.Checker(w.prim.cfg()), ns.Checker(w.sec.cfg())
         try:
             r = q.qualify(w.row, reader=reader, importer=importer, indexers=two,

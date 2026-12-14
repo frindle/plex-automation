@@ -1181,8 +1181,11 @@ class NewznabClient:
                 break
         return out
 
-    def search(self, **kw) -> SearchResult:
-        """Search every indexer.
+    def search(self, *, enough=None, **kw) -> SearchResult:
+        """Search the indexers in NEWZNAB_INDEXERS order: the first is primary, the rest backup.
+
+        A backup is asked only while ``enough(releases so far)`` is false (default: at least
+        one release), so one that was not asked is no failure. Pass ``lambda r: False`` to ask all.
 
         An indexer that fails (or is dropped, or has spent its budget) is skipped and
         the result says so: ``.partial`` is true and ``.failed`` counts them. A partial
@@ -1192,9 +1195,13 @@ class NewznabClient:
         if not self.indexers:
             raise NewznabError("no indexers configured")
         out = SearchResult()
-        out.total = len(self.indexers)
         waiting = 0  # failed only because it is dropped, out of budget or rate limited
+        enough = enough or bool
+        asked = 0
         for n, ix in enumerate(self.indexers, 1):
+            if asked and enough(out):
+                break
+            asked += 1
             try:
                 out.extend(self.search_indexer(ix, **kw))
             except (IndexerDropped, SearchBudgetSpent, RateLimited) as e:
@@ -1206,6 +1213,7 @@ class NewznabClient:
                 self._skipped(n, e)
             else:
                 self._said.pop(n, None)
+        out.total = asked
         if out.failed == out.total:
             if waiting == out.total:
                 raise IndexersUnavailable("every indexer is dropped, out of budget or rate limited")
