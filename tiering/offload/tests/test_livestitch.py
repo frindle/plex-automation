@@ -758,6 +758,13 @@ def test_a_live_hevc_rebuild_up_to_1080p_is_encoded_to_keep_the_original_sps(cod
     assert ls.live_encoder(codec, w, h, pick=lambda c: picked) == want
 
 
+@pytest.mark.parametrize("gpu,want", [(True, ("hevc_nvenc", None, None)), (False, ("libx265", "superfast", None))])
+def test_with_hevc_live_gpu_set_an_hevc_rebuild_goes_to_the_gpu_when_it_opens(monkeypatch, gpu, want):
+    monkeypatch.setenv("TIERING_HEVC_LIVE_GPU", "1")
+    picked = ("hevc_nvenc", None) if gpu else ("libx265", ls.X265_LIVE_PRESET)
+    assert ls.live_encoder("V_MPEGH/ISO/HEVC", 3840, 2160, pick=lambda c: picked) == want
+
+
 @pytest.mark.parametrize("enc,fails,ok", [(("hevc_nvenc", None), 2, True), (("hevc_nvenc", None), 3, True),
                                           (("hevc_nvenc", None), 6, True), (("hevc_nvenc", None), 99, False),
                                           (("libx265", "veryfast"), 1, True), (("libx265", "veryfast"), 3, True),
