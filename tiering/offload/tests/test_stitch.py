@@ -1670,3 +1670,59 @@ def test_track_shift_finds_a_donor_stream_that_sits_apart_from_the_first(monkeyp
     assert abs(d - 0.2) < 0.002 and c > 0.9
     d, c = st.track_shift("orig", 0, "repl", 0, 30.0, 0.0)
     assert abs(d) < 0.002
+
+
+def test_qsv_may_share_wants_64_pixel_trees_and_plain_main_profiles():
+    assert st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265()))
+    assert not st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265(ctu_diff=2)))  # 32-pixel trees
+    assert not st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265(min_cb=1)))
+    assert not st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265(profile="00100")))
+    assert not st.qsv_may_share({"stop": "PCM"})
+
+
+def test_qsv_args_and_the_qsv_encode_command(monkeypatch):
+    assert st.qsv_args((0, 0, 0, 0)) == ["-low_power", "0", "-bf", "0"]
+    assert st.qsv_args((1, 2, 3, 1)) == ["-low_power", "1", "-bf", "2", "-refs", "3", "-b_strategy", "1"]
+    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    v, _pv, _cmds = _share_env(monkeypatch, None)
+    v.update(enc="hevc_qsv", nvenc=st.QSV_SHARE[1])
+    a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [5], "o.mkv")
+    assert a[a.index("-init_hw_device") + 1] == "qsv=qs:hw,child_device=/dev/dri/renderD128"
+    assert a.index("-init_hw_device") < a.index("-i") and a[a.index("-pix_fmt") + 1] == "p010le"
+    assert a[a.index("-b_strategy") + 1] == "1" and "-forced_idr" in a and "-forced-idr" not in a
+    assert "-x265-params" not in a and "-no-scenecut" not in a
+    v["nvenc"] = None
+    assert st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv").count("-preset") == 1
+
+
+def test_the_qsv_switch_is_off_unless_set(monkeypatch):
+    for val, want in ((None, False), ("", False), ("0", False), ("1", True)):
+        monkeypatch.delenv("TIERING_QSV", raising=False)
+        if val is not None:
+            monkeypatch.setenv("TIERING_QSV", val)
+        assert st.qsv_on() is want
+    # off: an NVENC or libx265 command carries nothing of QSV's
+    v, _pv, _cmds = _share_env(monkeypatch, None)
+    for enc in ("libx265", "hevc_nvenc"):
+        v.update(enc=enc, nvenc=None)
+        a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+        assert "-init_hw_device" not in a and "-forced-idr" in a and "-forced_idr" not in a
+
+
+def test_share_sps_takes_hevc_qsv_when_its_encoder_writes_the_original_sps(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))
+    monkeypatch.setattr(st, "_QSV_SHARED", {})
+    notes = []
+    ids, shared, _est = _share(v, pv, cmds.append, notes, gpu="hevc_qsv")
+    assert shared and ids["share"] and len(cmds) == 1 and "hevc_qsv" in cmds[0]
+    assert (v["enc"], v["nvenc"]) == ("hevc_qsv", st.QSV_SHARE[0])
+    assert notes == ["the original's SPS (GPU 0 0 0 0)"] and list(st._QSV_SHARED.values()) == [st.QSV_SHARE[0]]
+
+
+def test_share_sps_leaves_hevc_qsv_alone_on_an_original_it_cannot_write(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))
+    pv["nals"][1] = _hevc_sps_x265(min_cb=1, ctu_diff=1)
+    monkeypatch.setattr(st, "_QSV_SHARED", {})
+    notes = []
+    _share(v, pv, cmds.append, notes, gpu="hevc_qsv")
+    assert all("hevc_qsv" not in c for c in cmds) and st._QSV_SHARED == {}

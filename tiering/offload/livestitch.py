@@ -181,13 +181,20 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
     if hit is None or now() - hit[0] >= ENC_RECHECK_S:
         if os.environ.get("TIERING_GPU_LIBS") and gpu_setup.missing():
             gpu_setup.prepare(os.environ, log.warning)  # nvidia-uvm loaded after tiering started: make its nodes now
-        gpu = "hevc_nvenc" if hevc else "h264_nvenc"
-        try:
-            ok = run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=256x144:d=0.2",
-                      "-c:v", gpu, "-f", "null", "-"], capture_output=True, timeout=30).returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            ok = False
-        hit = _ENC_CACHE[codec] = (now(), (gpu, None) if ok else
+        gpus = [("hevc_nvenc" if hevc else "h264_nvenc", [], [])] + (
+            [("hevc_qsv", sx.qsv_device_args(), ["-pix_fmt", "nv12"])] if hevc and sx.qsv_on() else [])
+        found = None
+        for gpu, pre, post in gpus:  # the fastest first; the one that keeps the original's SPS is found in share_sps
+            try:
+                ok = run(["ffmpeg", "-nostdin", "-v", "error"] + pre + [
+                    "-f", "lavfi", "-i", "color=s=256x144:d=0.2"] + post + [
+                    "-c:v", gpu, "-f", "null", "-"], capture_output=True, timeout=30).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+            if ok:
+                found = gpu
+                break
+        hit = _ENC_CACHE[codec] = (now(), (found, None) if found else
                                    (("libx265", X265_LIVE_PRESET) if hevc else ("libx264", "veryfast")))
     return hit[1]
 
@@ -204,7 +211,7 @@ def live_encoder(codec: str, w: int, h: int, pick=None) -> tuple:
     if enc.endswith("_nvenc") and (g == "1" or (g == "4k" and (w or 0) * (h or 0) > 2560 * 1440)):
         return enc, preset, None  # set once Plex's transcoder runs through an SPS change (lab 12-13, its wrapper)
     if codec == HEVC and w and h and w * h <= X265_LIVE_MAX_PX:
-        return "libx265", X265_LIVE_PRESET, (enc if enc.endswith("_nvenc") else None)
+        return "libx265", X265_LIVE_PRESET, (enc if enc.endswith(("_nvenc", "_qsv")) else None)
     return enc, preset, None
 
 
@@ -1064,7 +1071,7 @@ class Rescue:
                 return self._build(S, c)
             except sx.ToolError:
                 if i == GPU_TRIES - 1:
-                    if enc.endswith("_nvenc"):
+                    if enc.endswith(("_nvenc", "_qsv")):
                         raise _GpuGaveUp(enc) from None
                     raise
                 log.info("live stitch of %s: encode failed, again in %.0f s", self.id[:8], GPU_WAIT_S)
