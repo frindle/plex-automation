@@ -21,9 +21,18 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir blake3 numpy
 
+# vopenc: the AVI rebuild's MPEG-4 Part 2 encoder with forced frame types; built apart so the base image gains no compiler
+FROM python:3.15-slim AS vopenc
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev pkg-config libavcodec-dev libavutil-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY tiering/offload/vopenc.c /src/vopenc.c
+RUN mkdir -p /out && gcc -O2 -o /out/vopenc /src/vopenc.c $(pkg-config --cflags --libs libavcodec libavutil)
+
 FROM ${BASE}
 WORKDIR /app
 COPY --from=tierfs /out/tierfs /usr/local/bin/tierfs
+COPY --from=vopenc /out/vopenc /usr/local/bin/vopenc
 COPY tiering/offload ./offload
 # --switch-live maps a play position onto another release with watch_hold.map_offset; ffmpeg runs
 # as watch-align, a name tierfs reads as a background reader (TIERFS_BACKGROUND_COMMS).

@@ -666,7 +666,9 @@ def Mp4Layout(path):  # noqa: N802  # the MP4 container layer and its rebuild li
 
 
 def open_layout(path):
-    from . import mp4stitch
+    from . import avistitch, mp4stitch
+    if avistitch.is_avi(path):
+        return avistitch.AviLayout(path)
     return Mp4Layout(path) if mp4stitch.is_mp4(path) else MkvLayout(path)
 
 
@@ -1770,10 +1772,12 @@ def aux_step_ms(t) -> int:
 def rebuild_blockers(path):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
     offload keeps such a file local."""
-    from . import mp4stitch
+    from . import avistitch, mp4stitch
     try:
         if mp4stitch.is_mp4(path):
             return mp4stitch.blockers(path)
+        if avistitch.is_avi(path):
+            return avistitch.blockers(path)
     except OSError as e:
         return "unreadable (%s)" % type(e).__name__
     try:
@@ -2483,9 +2487,11 @@ def plan(a, rep, work):
     work that grows with the gap. The other tracks' packets are made block by block and each chunk's rate
     with its block, when build_chunk first needs them (aux_block). Its picture is encoded: a copy needs
     every keyframe of the gap checked against the cues before the first piece."""
-    from . import mp4stitch
+    from . import avistitch, mp4stitch
     if mp4stitch.is_mp4(a.orig):
         return mp4stitch.plan(a, rep, work)
+    if avistitch.is_avi(a.orig):
+        return avistitch.plan(a, rep, work)
     orig = open_layout(a.orig)
     sc = orig.scale
     tk = lambda s: round(s * NS / sc)  # noqa: E731
@@ -2921,6 +2927,9 @@ def build_chunk(S, c):
     if getattr(S, "mp4", False):
         from . import mp4stitch
         return mp4stitch.build_chunk(S, c)
+    if getattr(S, "avi", False):
+        from . import avistitch
+        return avistitch.build_chunk(S, c)
     ch, ivs, vtn = S.chunks[c], S.ivs, S.vtn
     i0, i1 = ch["i0"], ch["i1"]
     blk = aux_fill(S, c) if getattr(S, "aux_blocks", None) else None

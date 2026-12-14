@@ -1352,7 +1352,7 @@ def _pwrite_all(fd, data, pos):
 def _index(S, blob, pos) -> list:
     """the block index of a rebuilt piece at pos, less what the end patches never read: a long stretch
     has millions of blocks"""
-    if getattr(S, "mp4", False):  # an MP4 has no cues to patch
+    if getattr(S, "mp4", False) or getattr(S, "avi", False):  # an MP4 or AVI has no cues to patch
         return []
     ix = sx.block_index(blob, pos)
     return sx.cue_index(S.orig.cue_refs, S.vtn, ix) if ix else ix

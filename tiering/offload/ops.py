@@ -1007,18 +1007,21 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         # of the punched range (subkeep), which a live rebuild cannot make from another release
         # an MP4's rebuild needs every byte of the range but the video's (its audio is copied back): KeepTap
         cut = seam_cut(lib, lst.st_size, lay.head_len, lay.tail_len)
-        from . import mp4stitch
-        mp4 = mp4stitch.is_mp4(lib)
-        if mp4 and not cut:  # punched whole, its moov or the bytes beside a lost stretch could be gone
-            return Result(False, state, step, "mp4: no sync-sample cut that keeps the moov on disk")
+        from . import avistitch, mp4stitch
+        avi = avistitch.is_avi(lib)
+        mp4 = avi or mp4stitch.is_mp4(lib)
+        kind = "avi" if avi else "mp4"
+        kmod = avistitch if avi else mp4stitch
+        if mp4 and not cut:  # punched whole, its index or the bytes beside a lost stretch could be gone
+            return Result(False, state, step, f"{kind}: no keyframe cut that keeps the index on disk")
         subs = subkeep.sub_tracks(lib) if cut and not mp4 else {}
         subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
         try:
-            tap = (subkeep.KeepTap(cut[0], cut[1], mp4stitch.keep_spans(lib, *cut), subkeep.path_for(stub, id)) if mp4
+            tap = (subkeep.KeepTap(cut[0], cut[1], kmod.keep_spans(lib, *cut), subkeep.path_for(stub, id)) if mp4
                    else subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None)
         except (OSError, ValueError) as e:
             if mp4:  # without them a lost stretch could not be rebuilt: it stays local
-                return Result(False, state, step, f"mp4: bytes beside the video not kept: {e}")
+                return Result(False, state, step, f"{kind}: bytes beside the video not kept: {e}")
             log.warning("%s: subtitles of the punched range not kept: %s", id, e)
             tap = None
         try:
@@ -1038,7 +1041,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         if kept and "error" in kept:
             if mp4:
                 subkeep.remove(stub, id)
-                return Result(False, state, step, "mp4: bytes beside the video not kept: " + kept["error"])
+                return Result(False, state, step, f"{kind}: bytes beside the video not kept: " + kept["error"])
             log.warning("%s: subtitles of the punched range not kept: %s", id, kept["error"])
         # head_b3/tail_b3 in the row may be left over from an earlier cycle; with the
         # same sha256 the fresh values are the truth and replace them below.
