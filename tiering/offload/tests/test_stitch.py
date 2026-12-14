@@ -845,11 +845,29 @@ def test_an_interval_the_blurred_stills_miss_gets_the_black_one(tmp_path, monkey
     assert len(blob) == 2_000 and per[0]["floor"] == 3 and "lutyuv=y=minval" in cmds[-1][1]["pre_vf"]
 
 
-def test_an_interval_no_floor_v_picture_fits_either_is_refused(tmp_path, monkeypatch):
-    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (5_000,) * len(st.FLOORS))
+def test_an_interval_no_still_fits_keeps_the_black_still_s_keyframe_alone(tmp_path, monkeypatch):
+    # census 1482: 347 bytes for 1 s of 1080p, under a whole black still (~1.5 kB) but over its keyframe
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (24_000,) * len(st.FLOORS))
+    pos, blob, per = build()
+    assert len(blob) == 2_000 and per[0]["floor"] == len(st.FLOORS) + 1
+    assert len(cmds) == 1 + len(st.FLOORS)  # the chunk's encode, then each floor_v picture once; no more encodes
+    assert sum(1 for *_, tr, _t in st.block_index(blob, 5000) if tr == 1) == 1
+
+
+def test_an_interval_not_even_a_keyframe_fits_keeps_its_audio_and_no_picture(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (96_000,) * len(st.FLOORS))
+    S.aux_by = [[(2, 100, bytes(500), None)]]
+    pos, blob, per = build()
+    assert len(blob) == 2_000 and per[0]["floor"] == len(st.FLOORS) + 2
+    assert [tr for *_, tr, _t in st.block_index(blob, 5000)] == [2]
+
+
+def test_an_interval_its_audio_alone_overfills_is_refused(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (96_000,) * len(st.FLOORS))
+    S.aux_by = [[(2, 100, bytes(2_500), None)]]
     with pytest.raises(st.Refuse, match="floor_v"):
         build()
-    assert len(cmds) == 1 + len(st.FLOORS)  # the chunk's encode, then each floor_v picture once
+    assert len(cmds) == 1 + len(st.FLOORS)
 
 
 def test_chunk_rate_leaves_out_an_interval_only_floor_v_s_picture_fits():
