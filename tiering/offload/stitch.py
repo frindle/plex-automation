@@ -1555,6 +1555,17 @@ def grey_frames(path, start, dur, vf=""):
     return out
 
 
+def track_shift(po, oi, pr, ri, cA, off, wlen=20.0, search=0.5):
+    """(seconds to add to `off`, normalised correlation) for replacement audio stream ri against original audio
+    stream oi just before the gap. `off` is measured on the first audio streams; another pair can sit apart in
+    either file (12-13: two live rebuilds' sound came out 200 and 220 ms late from a donor stream other than its first)."""
+    ws = max(0.0, cA - 2 - wlen)
+    o = envelope(po, ws, cA - 2 - ws, oi)
+    r = envelope(pr, ws + off - search, cA - 2 - ws + 2 * search, ri)
+    lag, conf = best_lag(o, r, int(search * 1000))
+    return lag / 1000, conf
+
+
 def video_align(po, pr, t_end, off, wlen=3.0, search=0.3):
     """video offset just before original time t_end, refined from the audio offset `off`"""
     o = grey_frames(po, t_end - wlen, wlen)
@@ -2665,10 +2676,22 @@ def plan(a, rep, work):
             aux += pk
     unmatched = []
     aux_enc = []  # long gap: (track, replacement stream) of the tracks encoded block by block
+    # each encoded sound track's own offset, when its pair of streams is not the first pair `off` was measured on
+    adj, oaud = {}, [t["number"] for t in otr if t["type"] == 2]
+    for t in otr:
+        n = t["number"]
+        if t["type"] != 2 or strat[n]["strategy"] in ("copy", "keep") or rsel[n][0] is None or (rsel[n][0], oaud.index(n)) == (0, 0):
+            continue
+        d_, c_ = track_shift(src, oaud.index(n), repl, rsel[n][0], cA, off)
+        strat[n]["align_ms"] = {"shift": round(d_ * 1000), "confidence": round(c_, 3)}
+        if c_ >= MIN_CONF and abs(d_) > MAX_DRIFT_S / 2:
+            adj[n] = d_
+            rep.setdefault("warnings", []).append("track %d: its donor stream sits %+d ms from the first one's" % (n, round(d_ * 1000)))
 
     def aux_cmd(t, idx, ss, dur):
         """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
         as original track t"""
+        ss += adj.get(t["number"], 0.0)
         cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", repl,
                "-strict", "-2"]
         if t["type"] == 2:

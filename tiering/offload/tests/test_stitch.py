@@ -1536,3 +1536,18 @@ def test_balance_aux_leaves_intervals_with_room_alone():
     ivs = [dict(t=k * 1000, end_t=(k + 1) * 1000, pos=k * 100_000, end_pos=(k + 1) * 100_000) for k in range(3)]
     aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
     assert st.balance_aux(ivs, aux_by, [0, 24, 48], 72, 100, None) == 0
+
+
+def test_track_shift_finds_a_donor_stream_that_sits_apart_from_the_first(monkeypatch):
+    rnd = random.Random(7)
+    sig = [rnd.randint(0, 3000) for _ in range(40_000)]  # 40 s at 1 kHz from time 0
+
+    def env(path, start, dur, track=0, rate=1000):
+        late = 200 if (path, track) == ("repl", 1) else 0  # donor stream 1: 200 ms late against its stream 0
+        i = int(round(start * 1000)) - late
+        return [sig[j] if 0 <= j < len(sig) else 0 for j in range(i, i + int(round(dur * 1000)))]
+    monkeypatch.setattr(st, "envelope", env)
+    d, c = st.track_shift("orig", 0, "repl", 1, 30.0, 0.0)
+    assert abs(d - 0.2) < 0.002 and c > 0.9
+    d, c = st.track_shift("orig", 0, "repl", 0, 30.0, 0.0)
+    assert abs(d) < 0.002
