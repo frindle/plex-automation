@@ -1855,3 +1855,21 @@ def test_no_early_pick_when_nobody_watches(env):
     fake = WarmRescue(reader)
     env.promote(reader, urgent=lambda: False, rescue=fake)
     assert fake.warmed == []
+
+
+def test_articles_a_check_found_gone_cut_the_re_reads_and_pick_the_release_at_once(env, monkeypatch):
+    monkeypatch.setattr(ops, "MISMATCH_PAUSES", (0.0, 0.0, 0.0))  # the ladder: four reads of a wrong chunk
+    st.log_event(env.db, ID, "articles_gone", {"articles": 3})
+    reader, row = _dead_reader(env)
+    fake = WarmRescue(reader)
+    r = env.promote(reader, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    assert fake.warmed == [0]  # at the promote's start, before the chunk is read
+    assert sum(1 for o, n in reader.calls if o <= reader.corrupt_at < o + n) == 2  # one re-read, not three
+
+
+def test_articles_gone_before_the_last_complete_stat_do_not_count(env):
+    st.log_event(env.db, ID, "articles_gone", {"articles": 3})
+    assert ops._articles_gone(env.db, ID, st.get(env.db, ID))
+    st.update_if(env.db, ID, st.get(env.db, ID)["state"], last_stat_ok_ts=time.time() + 1)
+    assert not ops._articles_gone(env.db, ID, st.get(env.db, ID))

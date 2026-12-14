@@ -1630,7 +1630,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                                   "not enough free space beside the stub to fill the middle", step)
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
-                         urgent, pause, rescue)
+                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row))
         except ChunkMismatch as e:
             _fail(db, id, f"chunk mismatch from the remote at offset {e.offset}; nothing swapped",
                   offset=e.offset)
@@ -2067,6 +2067,18 @@ QUICK_PAUSES = (2.0,)
 WARM_AT = 2
 
 
+def _articles_gone(db, id, row) -> bool:
+    """Did a check (the nightly one, or a play-screen open's) confirm articles of this row's copy gone
+    on every provider since its last complete STAT? Then a wrong chunk is that, not AltMount's
+    zero-fill of a slow fetch, and a viewer is not kept waiting through the re-reads (12-13 smoke:
+    79 s of them before the stretch was taken, a player's read held 70 s)."""
+    try:
+        ok = float(row.get("last_stat_ok_ts") or 0)
+        return any(e["kind"] == "articles_gone" and float(e["ts"]) > ok for e in st.events(db, id))
+    except Exception:  # noqa: BLE001  # cannot tell: the ladder, as before
+        return False
+
+
 def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                 mismatch_pauses=None, quick=None):
     """One chunk from one copy, checked against the chunk list. A fetch error is retried
@@ -2241,10 +2253,12 @@ def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
 
 
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
-                 urgent=None, pause=None, rescue=None):
+                 urgent=None, pause=None, rescue=None, gone_known=False):
     """`rescue(row, stub, fpath, chunk_size, n_chunks, want)`, when given, makes the live stitch
     (livestitch.Rescue) that rebuilds a stretch whose chunks no copy can give, while someone
-    watches. Its chunks are not fetched; the fill ends when it has written them."""
+    watches. Its chunks are not fetched; the fill ends when it has written them. `gone_known`: a
+    check confirmed articles of this copy gone (_articles_gone): a wrong chunk gets one re-read,
+    not the ladder, and the release to rebuild from is picked at once."""
     start, end = row["head_len"], row["size"] - row["tail_len"]
     n_chunks = len(digests)
     done = _read_fill(fpath, start, chunk_size, n_chunks)
@@ -2274,6 +2288,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         cursor, last_want, first = 0, None, True
         if rescue is not None:
             resc = rescue(row, stub, fpath, chunk_size, n_chunks, want)
+            if gone_known and urgent is not None and urgent() and getattr(resc, "warm", None) is not None:
+                resc.warm()  # the pick (a minute or more) runs while the fill reaches the gone stretch
 
         def gave_up(err):  # the rebuild gave up: fail the file as without it
             dead = resc.dead_offsets()
@@ -2299,12 +2315,13 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             def ask():
                 suspect[idx] = _mono()
                 wrong_n[idx] = wrong_n.get(idx, 0) + 1
-                if wrong_n[idx] == WARM_AT and resc is not None and urgent is not None and urgent():
+                if (wrong_n[idx] == WARM_AT and not gone_known and resc is not None and urgent is not None
+                        and urgent()):
                     warm = getattr(resc, "warm", None)
                     if warm is not None:
                         warm()  # returns at once: the pick runs in the rescue's thread
                 # beside a stretch being rebuilt, or a run of wrong reads that is: one re-read, not the ladder
-                return resc is not None and resc.active() and _beside(idx, resc.owned(), suspect)
+                return gone_known or (resc is not None and resc.active() and _beside(idx, resc.owned(), suspect))
             return ask
         listable = getattr(resc, "listable", None)
 
