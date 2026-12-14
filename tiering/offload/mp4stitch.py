@@ -652,6 +652,14 @@ def _encode_gop(S, g):
                     # then frozen); a bigger jump looks better than a frozen frame, which only comes once passes run out
                     step = max(1, math.ceil(_qp_step(sizes[j], slot[j])))
                     qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck else step))
+            over_p = [rank[D[j]] for j in over if ty[rank[D[j]]] == "P"]
+            if over_p:
+                # later anchors refer back through this P: each grows next pass, one per pass, until passes run out
+                # (job 1574: P38, P42, P45, P48, P52, P56 each over at their first QP 24, then 37 frames frozen)
+                hit = {rank[D[j]] for j in over}
+                for x in anchors:
+                    if x > min(over_p) and x not in hit and x not in frozen:
+                        qp[x] = min(51, qp[x] + 1)
             was_over.update(rank[D[j]] for j in over)
             for j in set(range(n)) - set(over):
                 # never lower a frame that has been too big: it swings back over (job 1572: P11 23->26->23, over at 23 three times)
