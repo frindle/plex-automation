@@ -582,7 +582,7 @@ def _qp_step(size, slot):
 
 def _encode_gop(S, g):
     """(the GOP's samples in decode order, each exactly its slot's size; report). Raised QP where a frame is
-    too big; a frame whose size will not fall, or still too big after MAX_PASSES, is frozen: it and the
+    too big; a frame whose size will not fall gets a bigger QP jump; one still too big after MAX_PASSES (or at QP 51) is frozen: it and the
     frames since the anchor before it show that anchor's picture (cheap to code: nothing changes); from
     SPREAD_PASS the rest of the GOP with it. A frozen plain b too big for its slot at the end is dropped."""
     iv, o, codec = S.ivs[g], S.orig, S.vt["codec"]
@@ -642,13 +642,16 @@ def _encode_gop(S, g):
                     if qp[0] >= 51:
                         grey.add(0)
                     qp[0] = 51 if stuck else min(51, qp[0] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
-                elif stuck or pas + 1 >= MAX_PASSES:
+                elif pas + 1 >= MAX_PASSES or (stuck and qp[r] >= 51):
                     a0 = max(x for x in anchors if x < r)
                     for x in range(a0 + 1, n if pas + 1 >= SPREAD_PASS else r + 1):
                         frozen.setdefault(x, a0)
                         qp[x] = 51  # a low QP spends bytes refining the anchor's picture; at 51 the copy is all skip
                 else:
-                    qp[r] = min(51, qp[r] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
+                    # stuck: its references moved in the same pass and ate a 1-step raise (job 1569: P 6424 -> 6413 at +1,
+                    # then frozen); a bigger jump looks better than a frozen frame, which only comes once passes run out
+                    step = max(1, math.ceil(_qp_step(sizes[j], slot[j])))
+                    qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck else step))
             for j in set(range(n)) - set(over):
                 if sizes[j] < 0.5 * slot[j] and rank[D[j]] not in frozen:
                     qp[rank[D[j]]] = max(10, qp[rank[D[j]]] + round(_qp_step(sizes[j], slot[j]) / 2))
