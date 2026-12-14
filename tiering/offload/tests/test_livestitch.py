@@ -765,6 +765,14 @@ def test_with_hevc_live_gpu_set_an_hevc_rebuild_goes_to_the_gpu_when_it_opens(mo
     assert ls.live_encoder("V_MPEGH/ISO/HEVC", 3840, 2160, pick=lambda c: picked) == want
 
 
+@pytest.mark.parametrize("w,h,want", [(3840, 2160, ("hevc_nvenc", None, None)),
+                                      (1920, 1080, ("libx265", "superfast", "hevc_nvenc")),
+                                      (2560, 1440, ("libx265", "superfast", "hevc_nvenc"))])
+def test_with_hevc_live_gpu_4k_only_pictures_above_1440p_go_to_the_gpu(monkeypatch, w, h, want):
+    monkeypatch.setenv("TIERING_HEVC_LIVE_GPU", "4k")
+    assert ls.live_encoder("V_MPEGH/ISO/HEVC", w, h, pick=lambda c: ("hevc_nvenc", None)) == want
+
+
 @pytest.mark.parametrize("enc,fails,ok", [(("hevc_nvenc", None), 2, True), (("hevc_nvenc", None), 3, True),
                                           (("hevc_nvenc", None), 6, True), (("hevc_nvenc", None), 99, False),
                                           (("libx265", "veryfast"), 1, True), (("libx265", "veryfast"), 3, True),

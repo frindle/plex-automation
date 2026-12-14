@@ -63,7 +63,8 @@ services:
       TIERING_NEAR_END_EPS: "${TIERING_NEAR_END_EPS:-3}"
       TIERING_NEVER_SECTIONS: "${TIERING_NEVER_SECTIONS:-Adult}"
       TIERING_KEEP_4K: "${TIERING_KEEP_4K:-0}"
-      # "1" once Plex's transcoder runs through an SPS change (its wrapper): live HEVC rebuilds go to the GPU, no CPU
+      # "1" once Plex's transcoder runs through an SPS change (its wrapper): live HEVC rebuilds go to the GPU, no CPU;
+      # "4k": only pictures above 1440p do
       TIERING_HEVC_LIVE_GPU: "${TIERING_HEVC_LIVE_GPU:-0}"
       TIERING_MAX_STREAM_KBPS: "${TIERING_MAX_STREAM_KBPS:-0}"
       # Demote allowlist (tiering/README.md). Required: a blank value refuses all demotes.
