@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/tierfs ./cmd/tierf
 FROM python:3.15-slim AS base
 # fuse3 brings fusermount3, which tierfs mounts and unmounts with.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends fuse3 ca-certificates ffmpeg \
+ && apt-get install -y --no-install-recommends fuse3 ca-certificates ffmpeg x264 x265 \
  && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir blake3 numpy
 

@@ -1,0 +1,767 @@
+"""The live rebuild of a lost stretch of an MP4 (stitch.py does Matroska).
+
+A viewer's player holds the original's moov: every video sample keeps its offset, its size, its decode
+and display time. So the rebuild re-encodes the stretch's pictures from another release into exactly
+the original's slots: the same frame order (each GOP from a sync sample to the next one is one IDR
+encode whose frame types follow the original's, forced with the x264/x265 command line's qpfile), each
+frame no bigger than its slot (the QP raised frame by frame until it fits) and padded to it with a
+filler NAL. Everything else in the punched range (sound, subtitles, boxes) the offload kept byte for
+byte beside the stub (subkeep.KeepTap); the rebuild puts it back unchanged.
+"""
+from __future__ import annotations
+
+import bisect
+import concurrent.futures as cf
+import math
+import os
+import re
+import struct
+import subprocess
+import threading
+import time
+from fractions import Fraction
+from types import SimpleNamespace
+
+from . import stitch as sx
+from . import subkeep
+
+AVC, HEVC = "V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"
+CODEC = {b"avc1": AVC, b"avc3": AVC, b"hvc1": HEVC, b"hev1": HEVC, b"av01": "V_AV1"}
+KIND = {b"vide": 1, b"soun": 2, b"subt": 17, b"text": 17, b"sbtl": 17}
+MAX_GOP = 600  # frames; a longer GOP is one encode too long to hold
+MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen
+HARD_PASSES = 9  # then the GOP fails
+FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
+JOBS = 2  # GOPs encoded side by side
+CHUNK_S = 30
+
+
+# ---------------------------------------------------------------- boxes
+
+def _kids(b, lo, hi):
+    pos = lo
+    while pos + 8 <= hi:
+        sz, typ = struct.unpack_from(">I4s", b, pos)
+        hl = 8
+        if sz == 1:
+            sz, hl = struct.unpack_from(">Q", b, pos + 8)[0], 16
+        elif sz == 0:
+            sz = hi - pos
+        if sz < hl or pos + sz > hi:
+            raise ValueError("box %r runs past its parent" % typ)
+        yield typ, pos + hl, pos + sz
+        pos += sz
+
+
+def _find(b, lo, hi, path):
+    for typ, a, z in _kids(b, lo, hi):
+        if typ == path[0]:
+            return (a, z) if len(path) == 1 else _find(b, a, z, path[1:])
+    return None
+
+
+def top_boxes(f, size):
+    """[(type, position, header length, size)] of the file's top-level boxes"""
+    out, pos = [], 0
+    while pos + 8 <= size:
+        f.seek(pos)
+        h = f.read(16)
+        sz, typ = struct.unpack(">I4s", h[:8])
+        hl = 8
+        if sz == 1:
+            sz, hl = struct.unpack(">Q", h[8:16])[0], 16
+        elif sz == 0:
+            sz = size - pos
+        if sz < hl or pos + sz > size:
+            raise ValueError("top-level box %r runs past the file" % typ)
+        out.append((typ, pos, hl, sz))
+        pos += sz
+        if len(out) > 10000:
+            raise ValueError("more than 10000 top-level boxes")
+    return out
+
+
+def _samples(b, sa, sz_):
+    """(sizes, offsets, decode times, display times, sync indexes) of one stbl, in decode order"""
+    g = lambda n: _find(b, sa, sz_, [n])  # noqa: E731
+    s = g(b"stsz")
+    if s:
+        ssize, cnt = struct.unpack_from(">II", b, s[0] + 4)
+        sizes = list(struct.unpack_from(">%dI" % cnt, b, s[0] + 12)) if ssize == 0 else [ssize] * cnt
+    else:
+        s = g(b"stz2")
+        fs, cnt = b[s[0] + 7], struct.unpack_from(">I", b, s[0] + 8)[0]
+        if fs == 16:
+            sizes = list(struct.unpack_from(">%dH" % cnt, b, s[0] + 12))
+        elif fs == 8:
+            sizes = list(b[s[0] + 12:s[0] + 12 + cnt])
+        else:
+            sizes = [(b[s[0] + 12 + i // 2] >> (4 if i % 2 == 0 else 0)) & 15 for i in range(cnt)]
+    co = g(b"stco")
+    big = co is None
+    if big:
+        co = g(b"co64")
+    nc = struct.unpack_from(">I", b, co[0] + 4)[0]
+    chunks = struct.unpack_from(">%d%s" % (nc, "Q" if big else "I"), b, co[0] + 8)
+    sc = g(b"stsc")
+    ne = struct.unpack_from(">I", b, sc[0] + 4)[0]
+    runs = [struct.unpack_from(">III", b, sc[0] + 8 + 12 * i) for i in range(ne)]
+    offs, si = [], 0
+    for r, (fc, spc, _d) in enumerate(runs):
+        lc = runs[r + 1][0] - 1 if r + 1 < len(runs) else nc
+        for c in range(fc - 1, lc):
+            o = chunks[c]
+            for _ in range(spc):
+                if si >= cnt:
+                    break
+                offs.append(o)
+                o += sizes[si]
+                si += 1
+    if len(offs) != cnt:
+        raise ValueError("stsc/stco name %d samples of %d" % (len(offs), cnt))
+    st = g(b"stts")
+    ne = struct.unpack_from(">I", b, st[0] + 4)[0]
+    dts, t = [], 0
+    for i in range(ne):
+        c, d = struct.unpack_from(">II", b, st[0] + 8 + 8 * i)
+        for _ in range(c):
+            dts.append(t)
+            t += d
+    dts = dts[:cnt]
+    if len(dts) != cnt:
+        raise ValueError("stts names %d samples of %d" % (len(dts), cnt))
+    cts = list(dts)
+    ct = g(b"ctts")
+    if ct:
+        v = b[ct[0]]
+        ne = struct.unpack_from(">I", b, ct[0] + 4)[0]
+        i0 = 0
+        for i in range(ne):
+            c, o = struct.unpack_from(">Ii" if v == 1 else ">II", b, ct[0] + 8 + 8 * i)
+            if v == 0 and o >= 1 << 31:
+                o -= 1 << 32  # a signed offset in a version 0 box (some muxers)
+            for k in range(i0, min(i0 + c, cnt)):
+                cts[k] += o
+            i0 += c
+    ss = g(b"stss")
+    if ss:
+        n = struct.unpack_from(">I", b, ss[0] + 4)[0]
+        sync = sorted(x - 1 for x in struct.unpack_from(">%dI" % n, b, ss[0] + 8))
+    else:
+        sync = list(range(cnt))
+    return sizes, offs, dts, cts, sync
+
+
+class Mp4Layout:
+    """An MP4's moov: the tracks, and the video track's samples in decode order (offset, size, decode and
+    display ticks, sync). Times are the samples' own, before any edit list: the plan measures the one
+    offset to ffmpeg's clock (clock_delta). Attributes the Matroska side has and an MP4 lacks are empty."""
+
+    cue_refs, cues_crc, seg, first_cluster = [], None, 0, 0
+
+    def __init__(self, path):
+        self.f, self.size = sx._open_ro(path)
+        try:
+            self._load()
+        except Exception:
+            self.f.close()
+            raise
+
+    def _read(self, pos, n):
+        self.f.seek(pos)
+        return self.f.read(n)
+
+    def _load(self):
+        tb = top_boxes(self.f, self.size)
+        if any(x[0] in (b"moof", b"mfra") for x in tb):
+            raise sx.Unsupported("fragmented mp4")
+        mv = [x for x in tb if x[0] == b"moov"]
+        if len(mv) != 1:
+            raise sx.Unsupported("%d moov boxes" % len(mv))
+        self.moov = (mv[0][1], mv[0][1] + mv[0][3])
+        self.mdats = [(x[1] + x[2], x[1] + x[3]) for x in tb if x[0] == b"mdat"]
+        b = self._read(mv[0][1] + mv[0][2], mv[0][3] - mv[0][2])
+        if len(b) != mv[0][3] - mv[0][2]:
+            raise ValueError("moov cut short")
+        self.end = self.size
+        self.tracks, self.vtrack, vs = {}, None, None
+        for typ, a, z in _kids(b, 0, len(b)):
+            if typ != b"trak":
+                continue
+            th = _find(b, a, z, [b"tkhd"])
+            tid = struct.unpack_from(">I", b, th[0] + (20 if b[th[0]] == 1 else 12))[0]
+            h = _find(b, a, z, [b"mdia", b"hdlr"])
+            kind = KIND.get(bytes(b[h[0] + 8:h[0] + 12]), 0)
+            md = _find(b, a, z, [b"mdia", b"mdhd"])
+            ts = struct.unpack_from(">I", b, md[0] + (20 if b[md[0]] == 1 else 12))[0]
+            sa, sz_ = _find(b, a, z, [b"mdia", b"minf", b"stbl"])
+            sd = _find(b, sa, sz_, [b"stsd"])
+            ents = list(_kids(b, sd[0] + 8, sd[1]))
+            four = bytes(b[ents[0][1] - 4:ents[0][1]]) if ents else b"????"
+            t = dict(number=tid, type=kind, codec=CODEC.get(four, "mp4:" + four.decode("latin1")) if kind == 1
+                     else "mp4:" + four.decode("latin1"), lang="und", private=b"", timescale=ts,
+                     entries=len(ents), edits=self._edits(b, a, z))
+            if kind == 1 and ents:
+                e = ents[0]
+                t["w"], t["h"] = struct.unpack_from(">HH", b, e[1] + 24)
+                for k, ca, cz in _kids(b, e[1] + 78, e[2]):
+                    if k in (b"avcC", b"hvcC", b"av1C"):
+                        t["private"] = bytes(b[ca:cz])
+            self.tracks[tid] = t
+            if kind == 1:
+                if self.vtrack is not None:
+                    raise sx.Unsupported("more than one video track")
+                self.vtrack, vs = tid, (sa, sz_, b)
+        if self.vtrack is None:
+            raise sx.Unsupported("no video track")
+        sa, sz_, b = vs
+        self.sizes, self.offs, self.dts, self.cts, self.sync = _samples(b, sa, sz_)
+        vt = self.tracks[self.vtrack]
+        self.timescale = vt["timescale"]
+        self.scale = sx.NS / self.timescale  # ns per tick, as MkvLayout's
+        n = len(self.sizes)
+        self.duration = (self.dts[-1] + (self.dts[-1] - self.dts[-2] if n > 1 else 0)) if n else 0
+        self.syncset = set(self.sync)
+
+    @staticmethod
+    def _edits(b, a, z):
+        e = _find(b, a, z, [b"edts", b"elst"])
+        if not e:
+            return []
+        v = b[e[0]]
+        n = struct.unpack_from(">I", b, e[0] + 4)[0]
+        fmt, w = (">QqI", 20) if v == 1 else (">IiI", 12)
+        return [struct.unpack_from(fmt, b, e[0] + 8 + w * i)[:2] for i in range(n)]
+
+    def vcues(self):
+        """[(display ticks, offset)] of the video's sync samples, as MkvLayout's cue clusters"""
+        return [(self.cts[i], self.offs[i]) for i in self.sync]
+
+    def index_at(self, pos):
+        """decode index of the video sample at offset pos"""
+        i = bisect.bisect_left(self.offs, pos)
+        if i >= len(self.offs) or self.offs[i] != pos:
+            raise sx.OrigRefuse("no video sample starts at %d" % pos)
+        return i
+
+    def spans(self, lo, hi):
+        """[(offset, size)] of the video samples inside [lo, hi), in file order"""
+        i, j = bisect.bisect_left(self.offs, lo), bisect.bisect_left(self.offs, hi)
+        return [(self.offs[k], self.sizes[k]) for k in range(i, j)]
+
+
+def is_mp4(path) -> bool:
+    f, _size = sx._open_ro(path)
+    with f:
+        head = f.read(16)
+    return head[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip")
+
+
+# ---------------------------------------------------------------- what the offload checks
+
+def frame_types(lay, D):
+    """(display rank of each sample of D, {rank: x264/x265 qpfile type}) for one GOP D (decode indexes from
+    its sync sample). A sample shown after all earlier ones is an anchor (I at the sync sample, else P); the
+    run of rising ranks after an anchor are referenced B pictures, the rest after them plain b's: the coded
+    order x264 and x265 make with B pyramids, so forcing these types gives back the original's order."""
+    order = sorted(D, key=lambda i: lay.cts[i])
+    rank = {i: r for r, i in enumerate(order)}
+    ty, top, inc, last = {}, None, True, None
+    for i in D:
+        r = rank[i]
+        if top is None or r > top:
+            ty[r] = "I" if i in lay.syncset else "P"
+            top, inc, last = r, True, None
+        else:
+            if inc and (last is None or r > last):
+                ty[r] = "B"
+            else:
+                inc = False
+                ty[r] = "b"
+            last = r
+    return rank, ty
+
+
+def coded_order_ok(lay, D, rank, ty):
+    """x264 and x265 code each anchor, then its referenced B pictures, then the others, each group in display
+    order: the forced types give back the original's decode order only when it is that order"""
+    want, run = [], []
+    for r in range(len(D)):
+        if ty[r] in "IP":
+            want += [r] + sorted(x for x in run if ty[x] == "B") + sorted(x for x in run if ty[x] == "b")
+            run = []
+        else:
+            run.append(r)
+    return not run and want == [rank[i] for i in D]
+
+
+def _longest_run(ty):
+    """the most B frames between two anchors (ty: {display rank: type})"""
+    best = cur = 0
+    for r in range(len(ty)):
+        cur = 0 if ty[r] in "IP" else cur + 1
+        best = max(best, cur)
+    return best
+
+
+def _ps_type(codec, nal):
+    return nal[0] & 31 if codec == AVC else (nal[0] >> 1) & 63
+
+
+def _nal_types(m, i):
+    """NAL unit types of video sample i, read header by header"""
+    hevc = m.tracks[m.vtrack]["codec"] == HEVC
+    out, p, end = [], m.offs[i], m.offs[i] + m.sizes[i]
+    while p + 6 <= end and len(out) < 64:
+        h = m._read(p, 6)
+        n = int.from_bytes(h[:4], "big")
+        if n < 2 or p + 4 + n > end:
+            raise ValueError("a NAL unit runs past its sample")
+        out.append((h[4] >> 1) & 63 if hevc else h[4] & 31)
+        p += 4 + n
+    return out
+
+
+def _gop_why(m, k, nal=True):
+    """why GOP k (from sync sample k to the next) could not be encoded into its slots, or None. nal: read its
+    sync sample's NAL headers too (not on a stub, whose lost bytes read as zeros)"""
+    n = len(m.offs)
+    s = m.sync[k]
+    e = m.sync[k + 1] if k + 1 < len(m.sync) else n
+    hi_c = m.cts[e] if e < n else math.inf
+    if any(m.cts[i] < m.cts[s] for i in range(s, e)):
+        return "leading frames (open GOP)"
+    if any(m.cts[i] >= hi_c for i in range(s, e)):
+        return "frames shown outside their GOP"
+    D = list(range(s, e))
+    rank, ty = frame_types(m, D)
+    if not coded_order_ok(m, D, rank, ty):
+        return "a frame order x264/x265 cannot make"
+    if _longest_run(ty) > 16:
+        return "more than 16 B frames in a row"
+    if not nal:
+        return None
+    t = _nal_types(m, s)
+    if (5 not in t) if m.tracks[m.vtrack]["codec"] == AVC else not any(16 <= x <= 21 for x in t):
+        return "a sync sample that is not an IDR/IRAP picture"
+    return None
+
+
+def blockers(path, lo=None, hi=None):
+    """Why a live rebuild could not fill a lost stretch of this MP4, or None when it can. With lo and hi
+    only the GOPs in the punched range [lo, hi) are read."""
+    try:
+        m = Mp4Layout(path)
+    except (sx.Unsupported, ValueError, struct.error, TypeError, IndexError, OSError) as e:
+        return "mp4 stitch cannot read (%s)" % (str(e)[:80] or type(e).__name__)
+    try:
+        vt = m.tracks[m.vtrack]
+        if vt["codec"] not in (AVC, HEVC):
+            return "video codec %s" % vt["codec"]
+        if vt["entries"] != 1:
+            return "%d video sample entries" % vt["entries"]
+        if not vt["private"]:
+            return "no avcC/hvcC"
+        pv = sx.parse_cp(vt["codec"], vt["private"])
+        if pv["nal_len"] != 4:
+            return "NAL length size %d" % pv["nal_len"]
+        sps = next((x for x in pv["nals"] if x and _ps_type(vt["codec"], x) == SPS[vt["codec"]]), None)
+        if sps is None:
+            return "no SPS in the sample entry"
+        if vt["codec"] == AVC:
+            if sx.h264_sps_info(sps).get("profile") not in (66, 77, 88, 100, 110):
+                return "H.264 profile other than 4:2:0 8/10-bit"
+        else:
+            f = sx.hevc_sps_fields(sps)
+            if f.get("chroma_format_idc") != 1 or f.get("bit_depth_luma") not in (8, 10):
+                return "HEVC other than 4:2:0 8/10-bit"
+        n = len(m.offs)
+        if n < 100 or len(m.sync) < 4:
+            return "too few samples or sync samples"
+        if any(m.offs[i + 1] < m.offs[i] + m.sizes[i] for i in range(n - 1)):
+            return "video samples out of decode order in the file"
+        if 0 in m.sizes:
+            return "empty video samples"
+        if sum(1 for _d, mt in vt["edits"] if mt != -1) > 1:
+            return "an edit list of more than one part"
+        d = [m.dts[i + 1] - m.dts[i] for i in range(n - 1)]
+        dmed = sorted(d)[len(d) // 2]
+        if dmed <= 0 or sum(1 for x in d if abs(x - dmed) > max(1, dmed // 50)) > n // 1000 + 2:
+            return "variable frame rate"
+        gl = [b - a for a, b in zip(m.sync, m.sync[1:] + [n])]
+        if max(gl) > MAX_GOP:
+            return "a GOP of %d frames" % max(gl)
+        if lo is not None and not (m.moov[1] <= lo or m.moov[0] >= hi):
+            return "the moov lies inside the punched range"
+        for k, s in enumerate(m.sync):
+            if lo is not None and not (lo <= m.offs[s] <= hi):  # the GOP at hi: a rebuild ending there joins it
+                continue
+            why = _gop_why(m, k)
+            if why:
+                return why
+        return None
+    except (ValueError, struct.error, IndexError, sx.Unsupported) as e:
+        return "mp4 stitch cannot read (%s)" % (str(e)[:80] or type(e).__name__)
+    finally:
+        m.f.close()
+
+
+def keep_spans(path, lo, hi):
+    """[(offset, size)] of the video samples inside [lo, hi): KeepTap keeps every other byte there"""
+    m = Mp4Layout(path)
+    try:
+        return m.spans(lo, hi)
+    finally:
+        m.f.close()
+
+
+# ---------------------------------------------------------------- the rebuild
+
+PS = {AVC: (7, 8), HEVC: (32, 33, 34)}
+SPS, AUD = {AVC: 7, HEVC: 33}, {AVC: 9, HEVC: 35}
+DROP = {AVC: (6, 9), HEVC: (35, 39, 40)}  # SEI and access unit delimiters: our pictures carry none
+PRESET = {AVC: "veryfast", HEVC: "superfast"}  # 1080p on Unraid: 51-60 and 19-28 fps a pass (lab 1524)
+PRIM = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film", "bt2020"}
+TRC = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear", "bt2020-10", "bt2020-12", "smpte2084",
+       "arib-std-b67"}
+MATRIX = {"bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "bt2020nc", "bt2020c"}
+
+
+def _clock(path, lay, i):
+    """ffmpeg's time of a sample minus its own display time (s): the edit list and the stream start in one
+    number, read where ffprobe names the samples just before sample i by their file offsets"""
+    T = max(0.0, lay.cts[i] / lay.timescale - 3)
+    d = sx.ffprobe_json(path, "-select_streams", "v:0", "-read_intervals", "%.3f%%+#90" % T,
+                        "-show_entries", "format=start_time:packet=pts_time,pos")
+    st = float(d.get("format", {}).get("start_time") or 0)
+    for p in d.get("packets", []):
+        try:
+            pos, pt = int(p["pos"]), float(p["pts_time"])
+        except (KeyError, ValueError):
+            continue
+        k = bisect.bisect_left(lay.offs, pos)
+        if k < len(lay.offs) and lay.offs[k] == pos:
+            return pt - lay.cts[k] / lay.timescale - st
+    raise sx.Refuse("ffprobe names no video sample near the stretch")
+
+
+def _flags(codec, v, sps, ovs):
+    """encoder flags every GOP of the stretch shares: the original's profile and level (H.264), its colour
+    tags and pixel aspect"""
+    hevc, out = codec == HEVC, []
+    if not hevc:
+        sp = sx.h264_sps_info(sps)
+        if sp.get("profile") in sx.PROFILE:
+            out += ["--profile", sx.PROFILE[sp["profile"]]]
+        if sp.get("level"):
+            out += ["--level", "%d.%d" % (sp["level"] // 10, sp["level"] % 10)]
+    for flag, key, ok in (("--colorprim", "primaries", PRIM), ("--transfer", "trc", TRC), ("--colormatrix", "space", MATRIX)):
+        if v.get(key) in ok:
+            out += [flag, v[key]]
+    if v.get("range") in ("tv", "pc"):
+        out += ["--range", {"tv": "limited", "pc": "full"}[v["range"]] if hevc else v["range"]]
+    if re.fullmatch(r"[1-9]\d*:[1-9]\d*", ovs.get("sample_aspect_ratio") or ""):
+        out += ["--sar", ovs["sample_aspect_ratio"]]
+    if v["pix_fmt"] == "yuv420p10le":
+        out += ["--output-depth", "10"]
+    return out
+
+
+def _enc_cmd(S, qpf, out, bf):
+    """x264/x265 on a y4m stdin: one IDR GOP, every frame's type and QP from the qpfile"""
+    cmd = ["--qpfile", qpf, "--qp", "26", "--aud", "--bframes", str(bf), "--b-adapt", "0", "--preset", S.preset,
+           "-o", out] + S.flags
+    if S.vt["codec"] == HEVC:
+        cmd = ["x265", "--input", "-", "--y4m"] + cmd + ["--keyint", "-1", "--no-scenecut", "--no-open-gop",
+                                                         "--b-pyramid", "--rc-lookahead", str(max(20, bf + 1)),
+                                                         "--log-level", "error"]
+        for x in sx.x265_threads():
+            k, val = x.split("=")
+            cmd += ["--" + k, val]
+        return cmd
+    return ["x264", "--demuxer", "y4m"] + cmd + ["--keyint", "infinite", "--scenecut", "0", "--b-pyramid", "normal",
+                                                 "--quiet", "-"]
+
+
+def _dec_cmd(S, ss, n):
+    return ["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.6f" % max(0.0, ss), "-i", S.repl, "-map", "0:v:0", "-an",
+            "-sn", "-dn", "-vf", sx.video_filter(S.v), "-frames:v", str(n), "-pix_fmt", S.v["pix_fmt"], "-strict", "-1",
+            "-f", "yuv4mpegpipe", "-"]
+
+
+def _relay(src, dst, n, frozen, grey, bps):
+    """n frames of a y4m stream from src to dst; a frozen display rank gets its anchor's picture, a grey one
+    flat grey"""
+    hdr = src.readline()
+    m = re.search(rb" W(\d+) H(\d+)", hdr)
+    if not hdr.startswith(b"YUV4MPEG2") or not m:
+        raise sx.ToolError("the decode gave no picture stream")
+    fsz = int(m[1]) * int(m[2]) * 3 // 2 * bps
+    dst.write(hdr)
+    held, keep = {}, set(frozen.values())
+    for r in range(n):
+        buf = src.read(fsz) if src.readline().startswith(b"FRAME") else b""
+        if len(buf) != fsz:
+            raise sx.ToolError("the decode ended at frame %d of %d" % (r, n))
+        if r in grey:
+            buf = (b"\x80" if bps == 1 else b"\x00\x02") * (fsz // bps)
+        elif r in frozen:
+            buf = held[frozen[r]]
+        if r in keep:
+            held[r] = buf
+        dst.write(b"FRAME\n" + buf)
+
+
+def _run_pair(dec, enc, n, frozen, grey, bps, err_path):
+    """decode | relay | encode; ToolError with the tools' last words when any part fails"""
+    why = None
+    with open(err_path, "wb") as err:
+        d = subprocess.Popen(dec, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
+        e = subprocess.Popen(enc, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+        try:
+            _relay(d.stdout, e.stdin, n, frozen, grey, bps)
+            e.stdin.close()
+            if e.wait() != 0:
+                why = "%s exited %d" % (enc[0], e.returncode)
+        except (OSError, sx.ToolError) as x:
+            why = str(x) or type(x).__name__
+        finally:
+            for p in (d, e):
+                if p.poll() is None:
+                    p.kill()
+                p.wait()
+            d.stdout.close()
+            try:
+                e.stdin.close()
+            except OSError:
+                pass
+    if why:
+        with open(err_path, "rb") as f:
+            raise sx.ToolError("%s: %s" % (why, f.read()[-400:].decode("utf-8", "replace")))
+
+
+def _split_aus(es, codec):
+    """[(parameter set NALs, other NALs, start offset)] of each access unit of an Annex B stream, in decode
+    order; SEI and delimiters dropped"""
+    starts = [m.start() for m in re.finditer(b"\x00\x00\x01", es)]
+    aus = []
+    for k, s0 in enumerate(starts):
+        nal = es[s0 + 3:starts[k + 1] if k + 1 < len(starts) else len(es)].rstrip(b"\x00")
+        if not nal:
+            continue
+        t = _ps_type(codec, nal)
+        if t == AUD[codec] or not aus:
+            aus.append(([], [], s0 - (1 if s0 and es[s0 - 1] == 0 else 0)))
+        if t not in DROP[codec]:
+            aus[-1][0 if t in PS[codec] else 1].append(nal)
+    return aus
+
+
+def _display_seq(es_path, aus):
+    """the access unit each frame a decoder shows came from, in display order"""
+    out = sx.run(["ffprobe", "-v", "error", "-show_entries", "frame=pkt_pos", "-of", "csv=p=0", es_path]).stdout.split()
+    starts = [a[2] for a in aus]
+    seq = []
+    for x in out:
+        try:
+            p = int(x.strip(b","))
+        except ValueError:
+            continue
+        seq.append(bisect.bisect_right(starts, p + 4) - 1)
+    return seq
+
+
+def _filler(codec, f):
+    """a filler NAL of exactly f bytes with its 4-byte length"""
+    nal = (b"\x0c" if codec == AVC else b"\x4c\x01") + b"\xff" * (f - FILL_MIN[codec]) + b"\x80"
+    return len(nal).to_bytes(4, "big") + nal
+
+
+def _qp_step(size, slot):
+    return 6 * math.log2(max(size, 1) / (0.9 * slot))
+
+
+def _encode_gop(S, g):
+    """(the GOP's samples in decode order, each exactly its slot's size; report). Raised QP where a frame is
+    too big; a frame whose size will not fall, or still too big after MAX_PASSES, is frozen: it and the
+    frames since the anchor before it show that anchor's picture (cheap to code: nothing changes)."""
+    iv, o, codec = S.ivs[g], S.orig, S.vt["codec"]
+    D = list(range(iv["s"], iv["e"]))
+    n = len(D)
+    rank, ty = frame_types(o, D)
+    slot = [o.sizes[i] for i in D]
+    anchors = sorted(r for r in ty if ty[r] in "IP")
+    with S.lock:
+        seed = dict(S.qp_seed)
+    qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
+    frozen, grey, last = {}, set(), {}
+    ss = o.cts[iv["s"]] / o.timescale + S.clk + S.voff - 0.3 / S.fr_r
+    base = os.path.join(S.work, "g%d" % g)
+    qpf, es = base + ".qp", base + (".hevc" if codec == HEVC else ".264")
+    bf, bps = _longest_run(ty), 2 if S.v["pix_fmt"] == "yuv420p10le" else 1
+    t0 = time.monotonic()
+    try:
+        for pas in range(HARD_PASSES):
+            with open(qpf, "w") as f:
+                f.writelines("%d %s %d\n" % (r, ty[r], qp[r]) for r in range(n))
+            _run_pair(_dec_cmd(S, ss, n), _enc_cmd(S, qpf, es, bf), n, frozen, grey, bps, base + ".err")
+            with open(es, "rb") as f:
+                aus = _split_aus(f.read(), codec)
+            if len(aus) != n:
+                raise sx.ToolError("%d access units from %d frames" % (len(aus), n))
+            if pas == 0:
+                seq = _display_seq(es, aus)
+                if [rank[D[j]] if 0 <= j < n else -1 for j in seq] != list(range(n)):
+                    raise sx.ToolError("the encode's frame order is not the original's")
+            same = aus[0][0] == S.orig_ps  # our sets are the original's: nothing in band, no id changed
+            pay = []
+            for j, (ps, nals, _p) in enumerate(aus):
+                body = sx.length_prefixed(nals, 4) if same else sx.set_ids(codec, sx.length_prefixed(nals, 4), 4, S.pid)
+                if j == 0 and not same:  # the original's sets, then ours under ids the original's never use
+                    body = S.keep_ps + sx.set_ids(codec, sx.length_prefixed(ps, 4), 4, S.pid) + body
+                pay.append(body)
+            sizes = [len(b) for b in pay]
+            over = [j for j in range(n) if sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
+            if not over:
+                break
+            if pas == HARD_PASSES - 1:
+                raise sx.ToolError("%d frames still bigger than their slots after %d encodes" % (len(over), HARD_PASSES))
+            for j in over:
+                r = rank[D[j]]
+                stuck = j in last and sizes[j] > 0.97 * last[j]
+                if r == 0:
+                    if qp[0] >= 51:
+                        grey.add(0)
+                    qp[0] = 51 if stuck else min(51, qp[0] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
+                elif stuck or pas + 1 >= MAX_PASSES:
+                    a0 = max(x for x in anchors if x < r)
+                    for x in range(a0 + 1, r + 1):
+                        frozen.setdefault(x, a0)
+                else:
+                    qp[r] = min(51, qp[r] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
+            for j in set(range(n)) - set(over):
+                if sizes[j] < 0.5 * slot[j] and rank[D[j]] not in frozen:
+                    qp[rank[D[j]]] = max(10, qp[rank[D[j]]] + round(_qp_step(sizes[j], slot[j]) / 2))
+            last = {j: sizes[j] for j in over}  # stuck: over again and no 3% smaller for the higher QP
+    finally:
+        for x in (qpf, es, base + ".err"):
+            sx._rm_quiet(x)
+    out = [b + (_filler(codec, slot[j] - len(b)) if len(b) != slot[j] else b"") for j, b in enumerate(pay)]
+    if [len(b) for b in out] != slot:
+        raise sx.ToolError("a rebuilt sample missed its slot")
+    with S.lock:
+        for t in "IPBb":
+            q = sorted(qp[r] for r in range(n) if ty[r] == t and r not in frozen)
+            if q:
+                S.qp_seed[t] = q[len(q) // 2]
+    return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "grey": bool(grey),
+                 "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3),
+                 "wall_s": round(time.monotonic() - t0, 1)}
+
+
+def plan(a, rep, work):
+    """everything the GOPs of one live rebuild of an MP4 share: the alignment to the replacement, the encoder
+    flags and parameter sets, the GOPs and chunks. No picture is encoded here."""
+    orig = Mp4Layout(a.orig)
+    try:
+        return _plan(orig, a, rep, work)
+    except BaseException:
+        orig.f.close()
+        raise
+
+
+def _plan(orig, a, rep, work):
+    vt = orig.tracks[orig.vtrack]
+    codec, ts = vt["codec"], orig.timescale
+    if codec not in (AVC, HEVC):
+        raise sx.Unsupported("video codec %s" % codec)
+    if getattr(a, "at", None) is None:
+        raise sx.Unsupported("an mp4 is rebuilt only by byte range")
+    kept = getattr(a, "subs", None)
+    if not isinstance(kept, subkeep.Kept) or not kept.lo <= a.at < a.to <= kept.hi:
+        raise sx.OrigRefuse("the offload kept no bytes beside the video for this stretch")
+    ia, ib = orig.index_at(a.at), orig.index_at(a.to)
+    if ia not in orig.syncset or ib not in orig.syncset or ib <= ia:
+        raise sx.OrigRefuse("the stretch does not run from one sync sample to a later one")
+    k0, k1 = bisect.bisect_left(orig.sync, ia), bisect.bisect_left(orig.sync, ib)
+    for k in range(k0, k1):
+        why = _gop_why(orig, k, nal=False)
+        if why:
+            raise sx.OrigRefuse(why)
+    os.makedirs(work, exist_ok=True)
+    src, repl = a.orig, a.repl
+    clk = _clock(src, orig, ia)
+    cA, cB = orig.cts[ia] / ts + clk, orig.cts[ib] / ts + clk
+    gap_s = cB - cA
+    rep.update({"result": "running", "A": a.at, "B": a.to, "gap_seconds": round(gap_s, 3), "container": "mp4",
+                "gops": k1 - k0})
+    rstreams = sx.ffprobe_json(repl, "-show_streams").get("streams", [])
+    tail = min(20.0, orig.duration / ts + clk - cB - 1.0)
+    off = sx.find_offset(src, repl, cA, cB, tail, rep)
+    voff, vmargin = sx.video_align(src, repl, cA - 0.5, off)
+    rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
+                          "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
+    if voff is None or abs(voff - off) > 0.25:
+        rep.setdefault("warnings", []).append("video alignment unusable; using the audio offset for video")
+        voff = off
+    if cA + off < 0:
+        raise sx.Refuse("replacement starts after the gap start")
+    ovs = next((x for x in sx.ffprobe_json(src, "-show_streams").get("streams", []) if x.get("codec_type") == "video"), {})
+    rv = next((x for x in rstreams if x.get("codec_type") == "video"), {})
+    pf = ovs.get("pix_fmt", "yuv420p")
+    if pf not in ("yuv420p", "yuv420p10le"):
+        raise sx.Unsupported("pixel format %s" % pf)  # shortcut: yuvj420p (full-range H.264) too; map it if one turns up
+    fps = sx.std_fps(sx.mean_period(orig.cts[ia:ib], orig.scale)) or Fraction(ovs.get("r_frame_rate") or "24/1")
+    v = dict(enc="x265" if codec == HEVC else "x264", w=vt["w"], h=vt["h"], fps=fps, pix_fmt=pf,
+             primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
+             range=ovs.get("color_range"), hdr=sx.hdr_meta(src), x264=[], x265=[], preset=None)
+    v.update(sx.donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
+    if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer") and not (
+            rep.get("donor") or {}).get("tonemap"):
+        rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
+            rv.get("color_transfer"), ovs.get("color_transfer")))
+    fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
+    # how the original goes on at B: an IDR, or a CRA marked BLA (its sample's NAL header patched in place)
+    n = len(orig.offs)
+    after_v = [(orig.cts[i], orig._read(orig.offs[i], orig.sizes[i])) for i in range(ib, min(ib + 8, n))]
+    dropped, kept_lead, bpatch, why = sx.junction_at_b(codec, 4, after_v)
+    if why or dropped or kept_lead:
+        raise sx.OrigRefuse(why or "leading pictures at B")
+    ps = [x for x in sx.parse_cp(codec, vt["private"])["nals"] if x]
+    sps = next(x for x in ps if _ps_type(codec, x) == SPS[codec])
+    syncs = orig.sync[k0:k1 + 1]
+    ivs = [dict(pos=orig.offs[s], end_pos=orig.offs[e], t=orig.cts[s], end_t=orig.cts[e], s=s, e=e)
+           for s, e in zip(syncs, syncs[1:])]
+    chunks = [dict(i0=i0, i1=i1) for i0, i1 in sx.chunk_ranges([(x["end_t"] - x["t"]) / ts for x in ivs], CHUNK_S)]
+    vtn = vt["number"]
+    return SimpleNamespace(
+        mp4=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
+        gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
+        chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, kept=kept, repl=repl,
+        preset=PRESET[codec], flags=_flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps,
+        pid=sx.pick_ps_ids(codec, ps), qp_seed={}, lock=threading.Lock(), placed_v=[],
+        strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": []}})
+
+
+def build_chunk(S, c):
+    """(file offset, bytes, per-GOP report) of chunk c: its GOPs encoded into the original's video slots and
+    every other byte between them put back from what the offload kept"""
+    ch = S.chunks[c]
+    gs = range(ch["i0"], ch["i1"])
+    with cf.ThreadPoolExecutor(JOBS) as ex:
+        got = list(ex.map(lambda g: _encode_gop(S, g), gs))
+    lo, hi = S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
+    out, p = [], lo
+    for g, (pay, _r) in zip(gs, got):
+        for k, data in zip(range(S.ivs[g]["s"], S.ivs[g]["e"]), pay):
+            o = S.orig.offs[k]
+            if o > p:
+                out.append(S.kept.read(p, o))
+            out.append(data)
+            p = o + len(data)
+    if hi > p:
+        out.append(S.kept.read(p, hi))
+    blob = b"".join(out)
+    if len(blob) != hi - lo:
+        raise sx.ToolError("rebuilt chunk is %d bytes, expected %d" % (len(blob), hi - lo))
+    return lo, blob, [r for _pay, r in got]

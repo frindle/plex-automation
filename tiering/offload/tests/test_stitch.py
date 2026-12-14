@@ -209,9 +209,8 @@ def test_rebuild_blockers(tmp_path, body, cues, why):
     assert st.rebuild_blockers(p) == why
 
 
-def test_rebuild_blockers_refuses_mp4_avi_and_garbage(tmp_path):
-    for name, data in (("a.mp4", b"\0\0\0\x18ftypisom" + b"\0" * 100), ("a.avi", b"RIFF\0\0\0\0AVI LIST" + b"\0" * 100),
-                       ("e.mkv", b"")):
+def test_rebuild_blockers_refuses_avi_and_garbage(tmp_path):
+    for name, data in (("a.avi", b"RIFF\0\0\0\0AVI LIST" + b"\0" * 100), ("e.mkv", b"")):
         p = tmp_path / name
         p.write_bytes(data)
         assert st.rebuild_blockers(str(p)).startswith("not Matroska stitch can read")
@@ -223,13 +222,6 @@ def test_cluster_range_rejects_other_elements(tmp_path):
     m = st.MkvLayout(p)
     with pytest.raises(st.Unsupported):
         list(m.clusters(seg0 + rel[0], m.end))
-
-
-def test_mp4_is_not_this_phase(tmp_path):
-    p = tmp_path / "a.mp4"
-    p.write_bytes(b"\0\0\0\x18ftypisom" + b"\0" * 64)
-    with pytest.raises(st.Unsupported, match="mp4: not in this phase"):
-        st.open_layout(str(p))
 
 
 def test_gap_clusters_repacked_into_same_range(tmp_path):

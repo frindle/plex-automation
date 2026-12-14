@@ -17,7 +17,7 @@ Per track the rebuild strategy is `copy` first (the replacement carries the same
 its packets are moved over untouched, which keeps Dolby Vision, Atmos, TrueHD, DTS-HD, PGS exactly)
 and `encode` as the fallback (re-encode to the original's format into the same byte budget).
 `report.json` lists per track what an encode loses. Containers: `MkvLayout` is the container layer
-(parse, cue positions, cluster packing with Void). `Mp4Layout` is the seam for a later phase
+(parse, cue positions, cluster packing with Void). MP4 goes to mp4stitch (`Mp4Layout`)
 (per-sample sizes from stsz, filler-NAL padding, frame types matched by a qpfile): "mp4: not in this
 phase". Stdlib plus the ffmpeg and ffprobe CLIs only.
 """
@@ -533,7 +533,7 @@ class MkvLayout:
         self.f, self.size = _open_ro(path)
         head = self.f.read(64)
         if head[4:8] in (b"ftyp", b"moov", b"mdat"):
-            raise Unsupported("mp4: not in this phase")
+            raise Unsupported("mp4: not Matroska (mp4stitch reads it)")
         try:
             eid, p = read_id(head, 0)
             sz, p = read_size(head, p)
@@ -660,21 +660,14 @@ class MkvLayout:
     pack = staticmethod(pack_interval)
 
 
-class Mp4Layout:
-    """Seam for the MP4 phase (exact per-sample sizes from stsz, filler-NAL padding, frame types
-    matched with an x264/x265 qpfile). Not in this phase."""
-
-    def __init__(self, path):
-        raise Unsupported("mp4: not in this phase")
+def Mp4Layout(path):  # noqa: N802  # the MP4 container layer and its rebuild live in mp4stitch
+    from . import mp4stitch
+    return mp4stitch.Mp4Layout(path)
 
 
 def open_layout(path):
-    f, _size = _open_ro(path)
-    with f:
-        head = f.read(16)
-    if head[4:8] in (b"ftyp", b"moov", b"mdat") or path.lower().endswith((".mp4", ".m4v", ".mov")):
-        return Mp4Layout(path)
-    return MkvLayout(path)
+    from . import mp4stitch
+    return Mp4Layout(path) if mp4stitch.is_mp4(path) else MkvLayout(path)
 
 
 # ---------------------------------------------------------------- codec private, NAL units, bits
@@ -1777,6 +1770,12 @@ def aux_step_ms(t) -> int:
 def rebuild_blockers(path):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
     offload keeps such a file local."""
+    from . import mp4stitch
+    try:
+        if mp4stitch.is_mp4(path):
+            return mp4stitch.blockers(path)
+    except OSError as e:
+        return "unreadable (%s)" % type(e).__name__
     try:
         m = MkvLayout(path)
     except Exception as e:  # noqa: BLE001  # mp4, avi, damaged: none of them can be rebuilt
@@ -2484,6 +2483,9 @@ def plan(a, rep, work):
     work that grows with the gap. The other tracks' packets are made block by block and each chunk's rate
     with its block, when build_chunk first needs them (aux_block). Its picture is encoded: a copy needs
     every keyframe of the gap checked against the cues before the first piece."""
+    from . import mp4stitch
+    if mp4stitch.is_mp4(a.orig):
+        return mp4stitch.plan(a, rep, work)
     orig = open_layout(a.orig)
     sc = orig.scale
     tk = lambda s: round(s * NS / sc)  # noqa: E731
@@ -2533,8 +2535,7 @@ def plan(a, rep, work):
                            for iv in ivs], after, vtn, ivt, end_t)
     rep.update({"result": "running", "A": A, "B": B, "gap_seconds": round(gap_s, 3), "cue_count": len(ivs),
                 "tracks": [{k: (v if k != "private" else len(v)) for k, v in t.items()} for t in otr],
-                "original_clusters_in_gap": sum(1 for _ in truth.clusters(A, B)) if truth else None,
-                "mp4": "not in this phase"})
+                "original_clusters_in_gap": sum(1 for _ in truth.clusters(A, B)) if truth else None})
     ostreams = ffprobe_json(src, "-show_streams").get("streams", [])
     okind = {1: "video", 2: "audio", 17: "subtitle"}
     oprof = {}
@@ -2917,6 +2918,9 @@ def vpackets(S, path, slots):
 def build_chunk(S, c):
     """(file offset, bytes, per-interval report) of chunk c: its video encoded (or copied) and every cue
     interval in it packed into exactly the original's bytes"""
+    if getattr(S, "mp4", False):
+        from . import mp4stitch
+        return mp4stitch.build_chunk(S, c)
     ch, ivs, vtn = S.chunks[c], S.ivs, S.vtn
     i0, i1 = ch["i0"], ch["i1"]
     blk = aux_fill(S, c) if getattr(S, "aux_blocks", None) else None
