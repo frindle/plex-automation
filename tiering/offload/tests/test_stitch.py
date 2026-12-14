@@ -1612,6 +1612,19 @@ def test_grid_fit_takes_a_24_fps_file_whose_default_duration_says_42_ms():
     assert fit and st.grid_ticks(fit, 1e6, ts[0], ts[-1] + 1) == ts
 
 
+def test_an_interval_with_no_room_for_a_picture_is_planned_and_only_overfilling_audio_refuses():
+    # census 1482: a 4K second 159 bytes short of any picture; its audio alone still fits
+    ivs = [dict(t=0, end_t=1000, pos=0, end_pos=9_000)]
+    secs = lambda t: t / 1000  # noqa: E731
+    fits = [(2, j * 32, b"a" * 290, None) for j in range(30)]
+    base, vb = st.room_bytes(ivs, 0, fits, [0], 24, 100, None)
+    assert vb < 0 and base <= 9_000
+    assert st.video_room(ivs, 0, fits, [0], 24, 100, None, secs) == (base, None)
+    over = [(2, j * 32, b"a" * 310, None) for j in range(30)]
+    with pytest.raises(st.Refuse, match="other tracks"):
+        st.video_room(ivs, 0, over, [0], 24, 100, None, secs)
+
+
 def test_balance_aux_moves_audio_ahead_out_of_a_full_interval():
     # three 1 s intervals; the middle one is 9 kB and its 30 audio packets take 7.5 kB of it
     ivs, pos = [], 0
