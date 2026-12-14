@@ -2242,8 +2242,10 @@ def video_room(ivs, i, aux_i, kidx, N, ps_est, pid, secs):
     iv = ivs[i]
     dur_i = secs(iv["end_t"] - iv["t"])
     base, vb = room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid)
-    if vb <= 0 or dur_i <= 0:
-        raise Refuse("interval %d has no room for video (%d bytes)" % (i, vb))
+    # no room for a picture still builds (build_chunk: the keyframe alone, then none); only other tracks that
+    # overfill the interval on their own refuse (census 1482: a 4K second 159 bytes short of any picture)
+    if dur_i <= 0 or base > iv["end_pos"] - iv["pos"]:
+        raise Refuse("interval %d has no room for its other tracks (%d bytes)" % (i, iv["end_pos"] - iv["pos"] - base))
     return base, (vb * 8 / dur_i if vb >= ROOM_MIN else None)
 
 
