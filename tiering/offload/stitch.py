@@ -2191,7 +2191,7 @@ def loses_text(kind, t, prof, v=None, hdr=None):
     return out
 
 
-ROOM_MIN = 2000    # video bytes a cue interval must leave, or the stretch is refused
+ROOM_MIN = 2000    # video bytes under which no normal picture fits a cue interval: it gets floor_v's picture
 ROOM_WANT = 4000   # what balance_aux gives an interval under ROOM_MIN, when a neighbour can spare it
 
 
@@ -2237,20 +2237,38 @@ def balance_aux(ivs, aux_by, kidx, N, ps_est, pid):
 
 
 def video_room(ivs, i, aux_i, kidx, N, ps_est, pid, secs):
-    """(bytes the other tracks' packets aux_i take in cue interval i, bits per second its picture may use)"""
+    """(bytes the other tracks' packets aux_i take in cue interval i, bits per second its picture may use;
+    None under ROOM_MIN bytes: only floor_v's picture fits there, and it must not hold the chunk's rate down)"""
     iv = ivs[i]
     dur_i = secs(iv["end_t"] - iv["t"])
     base, vb = room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid)
-    if vb < ROOM_MIN or dur_i <= 0:
+    if vb <= 0 or dur_i <= 0:
         raise Refuse("interval %d has no room for video (%d bytes)" % (i, vb))
-    return base, vb * 8 / dur_i
+    return base, (vb * 8 / dur_i if vb >= ROOM_MIN else None)
+
+
+def floor_v(v):
+    """v for the last resort of an interval no normal picture fits (12-14: 1678 bytes where the original's
+    picture, a near-black second, took about that): the donor's picture smeared through 32 pixels across, at
+    the coarsest quantizer the encoder keeps its rate control at (the SPS does not change with either, and each
+    keyframe carries its own encode's PPS). A blur where the original was all but empty, never a stall."""
+    f = dict(v, pre_vf=",".join(x for x in (v.get("pre_vf"), "scale=32:-2") if x))
+    if v.get("enc") == "libx265":
+        f["x265"] = list(v.get("x265") or []) + ["qpmin=51"]
+    elif v.get("enc") == "libx264":
+        f["x264"] = list(v["x264"]) + ["qpmin=51"]
+    return f
 
 
 def chunk_rate(ivs, i0, i1, tight, secs):
-    """(bitrate, maxrate) of the video chunk of cue intervals [i0, i1); tight: video_room's rate of each"""
-    room = sum(r * secs(ivs[i]["end_t"] - ivs[i]["t"]) for i, r in zip(range(i0, i1), tight))
+    """(bitrate, maxrate) of the video chunk of cue intervals [i0, i1); tight: video_room's rate of each (None:
+    left to floor_v's picture, so not counted)"""
+    rs = [(i, r) for i, r in zip(range(i0, i1), tight) if r is not None]
+    if not rs:
+        return 8.0 * ROOM_MIN, 8.0 * ROOM_MIN  # every interval takes floor_v's picture
+    room = sum(r * secs(ivs[i]["end_t"] - ivs[i]["t"]) for i, r in rs)
     dur_c = secs(ivs[i1 - 1]["end_t"] - ivs[i0]["t"])
-    maxr = 0.95 * min(tight)
+    maxr = 0.95 * min(r for _i, r in rs)
     # the chunk's own room: one static stretch no longer holds a long gap to its rate
     return min(0.9 * room / dur_c, 0.85 * maxr), maxr
 
@@ -2915,7 +2933,7 @@ def build_chunk(S, c):
     for i in range(i0, i1):
         iv = ivs[i]
         avail = iv["end_pos"] - iv["pos"]
-        tries, br = 0, (0 if S.copy_video else rate.get(i, ch["bps"]))
+        tries, br, floor = 0, (0 if S.copy_video else rate.get(i, ch["bps"])), False
         while True:
             blob, blocks = interval_blob(iv["t"], vtn, vpk[i], S.aux_by[i], avail)
             if blob:
@@ -2923,27 +2941,32 @@ def build_chunk(S, c):
             tries += 1
             used = len(cluster_bytes(iv["t"], blocks))
             vbytes = sum(len(d_) for _t, _k, d_ in vpk[i])
-            if S.copy_video or tries > MAX_RETRY:
-                raise Refuse("interval %d needs %d bytes, has %d (picture %d, other tracks %d; copy or %d retries)" % (
-                    i, used, avail, vbytes, sum(len(x[2]) for x in S.aux_by[i]), MAX_RETRY))
             k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
             dur_i = (k1 - k0) / float(S.fps)
+            if S.copy_video or floor or dur_i <= 0:
+                raise Refuse("interval %d needs %d bytes, has %d (picture %d, other tracks %d; %s)" % (
+                    i, used, avail, vbytes, sum(len(x[2]) for x in S.aux_by[i]),
+                    "copy" if S.copy_video else "%d retries and floor_v's picture" % (tries - 1)))
             room_v = vbytes - (used - avail)
-            if room_v <= 0 or dur_i <= 0:
-                raise Refuse("interval %d has no room for its picture (%d bytes over)" % (i, used - avail))
-            # this interval alone again: the rate it was asked for, scaled by how far its picture
-            # missed the room (the encoder misses short intervals by more than a fixed step covers),
-            # and always at least 15% lower, so the retries converge
-            br *= min(0.85, 0.9 * room_v / vbytes)
+            vb = room_bytes(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid)[1]
+            floor = room_v <= 0 or tries > MAX_RETRY or vb < ROOM_MIN
+            if floor:
+                v, br = floor_v(S.v), max(vb, ROOM_MIN // 4) * 8 / dur_i
+            else:
+                # this interval alone again: the rate it was asked for, scaled by how far its picture
+                # missed the room (the encoder misses short intervals by more than a fixed step covers),
+                # and always at least 15% lower, so the retries converge
+                v, br = S.v, br * min(0.85, 0.9 * room_v / vbytes)
             one = S.tmp("iv_%d.mkv" % i)
-            S.timed(video_cmd(S.v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5, [],
+            S.timed(video_cmd(v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5, [],
                               one, frames=k1 - k0))
             vpk[i] = vpackets(S, one, S.target[k0:k1])
             _rm_quiet(one)
         parts.append(blob)
         used_b = len(cluster_bytes(iv["t"], blocks))
         used_b += 1 if avail - used_b == 1 else 0
-        per.append({"pos": iv["pos"], "budget": avail, "used": used_b, "void": avail - used_b, "retries": tries})
+        per.append({"pos": iv["pos"], "budget": avail, "used": used_b, "void": avail - used_b, "retries": tries,
+                    "floor": floor})
         if S.copy_video:
             S.placed_v += [(t_, hashlib.sha1(d_).digest()) for t_, _k, d_ in vpk[i]]
     blob = b"".join(parts)
@@ -2964,9 +2987,11 @@ def enc_intervals(S, i0, i1):
     def one(i):
         k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
         tight = video_room(S.ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs)[1]
+        v = S.v if tight else floor_v(S.v)  # under ROOM_MIN: no normal picture fits, so no encode is spent on one
+        tight = tight or 8.0 * ROOM_MIN * float(S.fps) / max(k1 - k0, 1)
         br, out = 0.85 * tight, S.tmp("ivp_%d.mkv" % i)
         try:
-            S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, br, 0.95 * tight,
+            S.timed(video_cmd(v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, br, 0.95 * tight,
                               0.95 * tight, [], out, frames=k1 - k0))
             pk = vpackets(S, out, S.target[k0:k1])
         finally:

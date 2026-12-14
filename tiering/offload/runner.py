@@ -4503,6 +4503,10 @@ class Runner:
         if res.state == "failed":
             self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}")
             self._alert(f"{what}_failed", id, reason=res.reason)
+            if what == "promote" and res.reason in UNOBTAINABLE and _test_dead(id):
+                # a test-dead stretch only reads as gone: no release swap or lost flow for it
+                log.warning("promote %s: TEST row (test-dead file); no switch, replace or lost flow", id)
+                return
             if what == "promote" and res.reason in UNOBTAINABLE:
                 # the exact remote copy cannot be had (a bad chunk on every copy, a remote that
                 # stays short, a remote that cannot be read): if someone is watching, move them
