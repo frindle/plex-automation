@@ -192,6 +192,66 @@ def test_one_failing_indexer_is_skipped():
         bad.close()
 
 
+def _two(first, second):
+    return nz.NewznabClient([nz.Indexer("one", first.url, "nzkey"), nz.Indexer("two", second.url, "nzkey")])
+
+
+def test_primary_answers_backup_is_never_asked():
+    a = FakeNewznab({"g1": {"title": "Movie.2020.1080p-A", "nzb": b"x"}})
+    b = FakeNewznab({"g2": {"title": "Movie.2020.1080p-B", "nzb": b"x"}})
+    try:
+        res = _two(a, b).search(title="Movie")
+    finally:
+        a.close()
+        b.close()
+    assert [r.title for r in res] == ["Movie.2020.1080p-A"] and not b.queries
+    assert not res.partial and res.failed == 0
+
+
+def test_primary_fails_backup_is_asked_and_result_is_partial():
+    a, b = FakeNewznab({}), FakeNewznab({"g2": {"title": "Movie.2020.1080p-B", "nzb": b"x"}})
+    a.fail = True
+    try:
+        res = _two(a, b).search(title="Movie")
+    finally:
+        a.close()
+        b.close()
+    assert [r.title for r in res] == ["Movie.2020.1080p-B"] and res.partial and res.failed == 1
+
+
+def test_primary_without_what_enough_wants_falls_through_to_backup():
+    a = FakeNewznab({"g1": {"title": "Movie.2020.720p-A", "nzb": b"x"}})
+    b = FakeNewznab({"g2": {"title": "Movie.2020.2160p-B", "nzb": b"x"}})
+    try:
+        res = _two(a, b).search(title="Movie", enough=lambda r: any(x.resolution == 2160 for x in r))
+    finally:
+        a.close()
+        b.close()
+    assert sorted(r.title for r in res) == ["Movie.2020.2160p-B", "Movie.2020.720p-A"]
+    assert not res.partial and b.queries
+
+
+def test_primary_empty_asks_backup():
+    a, b = FakeNewznab({}), FakeNewznab({"g2": {"title": "Movie.2020.1080p-B", "nzb": b"x"}})
+    try:
+        res = _two(a, b).search(title="Movie")
+    finally:
+        a.close()
+        b.close()
+    assert len(res) == 1 and b.queries
+
+
+def test_every_asked_indexer_failing_still_raises():
+    a, b = FakeNewznab({}), FakeNewznab({})
+    a.fail = b.fail = True
+    try:
+        with pytest.raises(nz.NewznabError):
+            _two(a, b).search(title="Movie")
+    finally:
+        a.close()
+        b.close()
+
+
 def test_no_indexers_is_an_error_not_an_empty_list():
     with pytest.raises(nz.NewznabError):
         nz.NewznabClient([]).search(title="x")
@@ -245,8 +305,8 @@ def test_an_indexers_own_search_cap_skips_only_that_indexer():
     try:
         c = nz.NewznabClient([nz.Indexer("one", s1.url, "nzkey"),
                               nz.Indexer("two", s2.url, "nzkey", search_budget=1)], search_budget=5)
-        first = c.search(title="Movie", imdb_id="tt1")
-        second = c.search(title="Movie", imdb_id="tt1")
+        first = c.search(title="Movie", imdb_id="tt1", enough=lambda r: False)
+        second = c.search(title="Movie", imdb_id="tt1", enough=lambda r: False)
     finally:
         s1.close()
         s2.close()
@@ -263,7 +323,7 @@ def test_a_skipped_indexer_is_logged_once_by_its_place_not_its_name(caplog):
                               nz.Indexer("hidden-name", s2.url, "nzkey", search_budget=1)], search_budget=5)
         with caplog.at_level("WARNING", logger=nz.log.name):
             for _ in range(3):
-                c.search(title="Movie", imdb_id="tt1")
+                c.search(title="Movie", imdb_id="tt1", enough=lambda r: False)
     finally:
         s1.close()
         s2.close()
