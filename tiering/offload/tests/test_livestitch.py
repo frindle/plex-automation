@@ -746,7 +746,8 @@ def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
 @pytest.mark.parametrize("codec,w,h,gpu,want", [
     ("V_MPEGH/ISO/HEVC", 1920, 1080, True, ("libx265", "superfast", "hevc_nvenc")),  # keeps the SPS; GPU if not
     ("V_MPEGH/ISO/HEVC", 1920, 800, False, ("libx265", "superfast", None)),
-    ("V_MPEGH/ISO/HEVC", 3840, 2160, True, ("hevc_nvenc", None, None)),  # too slow on the CPU
+    ("V_MPEGH/ISO/HEVC", 3840, 2160, True, ("libx265", "superfast", "hevc_nvenc")),
+    ("V_MPEGH/ISO/HEVC", 7680, 4320, True, ("hevc_nvenc", None, None)),  # too slow on the CPU
     ("V_MPEGH/ISO/HEVC", 3840, 2160, False, ("libx265", "superfast", None)),
     ("V_MPEG4/ISO/AVC", 1920, 1080, True, ("h264_nvenc", None, None)),
     ("V_MPEG4/ISO/AVC", 1920, 1080, False, ("libx264", "veryfast", None))])

@@ -169,8 +169,8 @@ HEVC = "V_MPEGH/ISO/HEVC"
 # An HEVC picture up to this size is rebuilt by libx265 with the original's SPS (stitch.share_sps): Plex's
 # GPU transcode stops at an SPS that changes mid-stream (exit 218 in a live test, 12-12), and the GPU's
 # encoder cannot write the original's. Its intervals encode side by side (stitch.enc_intervals): about
-# 3x realtime at 1080p on the host (12-13). A larger picture is too slow so and goes to the GPU.
-X265_LIVE_MAX_PX = 1920 * 1088
+# 3x realtime at 1080p, 1.15x at 2160p on the host with Plex idle (12-13). Up to DCI 4K.
+X265_LIVE_MAX_PX = 4096 * 2160
 X265_LIVE_PRESET = "superfast"  # 0.93x realtime per encode, ultrafast 1.10x (12-13): the better picture
 
 
