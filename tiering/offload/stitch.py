@@ -2955,10 +2955,17 @@ def build_chunk(S, c):
             vbytes = sum(len(d_) for _t, _k, d_ in vpk[i])
             k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
             dur_i = (k1 - k0) / float(S.fps)
-            if S.copy_video or floor >= len(FLOORS) or dur_i <= 0:
+            if S.copy_video or floor >= len(FLOORS) + 2 or dur_i <= 0:
                 raise Refuse("interval %d needs %d bytes, has %d (picture %d, other tracks %d; %s)" % (
                     i, used, avail, vbytes, sum(len(x[2]) for x in S.aux_by[i]),
                     "copy" if S.copy_video else "%d retries, the last %d floor_v's pictures" % (tries - 1, floor)))
+            if floor >= len(FLOORS):
+                # past the black still (census 1482: 347 bytes for 1 s of 1080p): its keyframe alone, held for the
+                # interval, then no picture at all, the last one shown held to the next keyframe. Each interval
+                # starts with its own IDR (forced-idr, no open GOP), so the next one decodes either way.
+                vpk[i] = vpk[i][:1] if floor == len(FLOORS) else []
+                floor += 1
+                continue
             room_v = vbytes - (used - avail)
             vb = room_bytes(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid)[1]
             if floor or room_v <= 0 or tries > MAX_RETRY or vb < ROOM_MIN:
