@@ -54,7 +54,7 @@ services:
       TIERING_DEMOTE_GB_PER_NIGHT: "${TIERING_DEMOTE_GB_PER_NIGHT:-200}"
       # Whole-file remote reads per rolling 20 h; background ones (qualify, monthly sample,
       # substitute hash build) wait when it is spent, promote and restore are only counted.
-      TIERING_MAX_BG_READS: "${TIERING_MAX_BG_READS:-25}"
+      TIERING_MAX_BG_READS: "${TIERING_MAX_BG_READS:-}"
       TIERING_IDLE_DAYS: "${TIERING_IDLE_DAYS:-60}"
       TIERING_ATIME_COUNTS: "${TIERING_ATIME_COUNTS:-plex}"
       # Days a new import stays whole. 0: an unwatched import is offloaded like any
@@ -111,7 +111,7 @@ services:
       TIERFS_PLAYER_COMMS: "${TIERFS_PLAYER_COMMS:-}"
       TIERFS_STREAM_COMMS: "${TIERFS_STREAM_COMMS:-}"
       # Remote bytes per UTC day for the scanner, analysis jobs, Optimize and unlisted readers (0: none).
-      TIERFS_BG_BYTES_PER_DAY: "${TIERFS_BG_BYTES_PER_DAY:-100GiB}"
+      TIERFS_BG_BYTES_PER_DAY: "${TIERFS_BG_BYTES_PER_DAY:-}"
       # Seconds a player waits on a promote that makes no progress before reading from the remote.
       TIERFS_FILL_STALL_S: "${TIERFS_FILL_STALL_S:-10}"
       # No fill file after this many seconds: no promote has started, so the read goes to the remote.

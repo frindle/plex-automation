@@ -56,6 +56,9 @@ type Config struct {
 	// RunnerPauseFile: while it exists, a player read that would wait on the promote goes to
 	// the remote at once ("": off).
 	RunnerPauseFile string
+	// PlayerWaits: a player read of a chunk the promote has not listed waits for it, as before
+	// the remote-first read (tests of the wait path). Off: the verified remote serves it at once.
+	PlayerWaits bool
 }
 
 type entry struct {

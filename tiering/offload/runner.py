@@ -1432,8 +1432,8 @@ class Runner:
             if summary.get("finished") is False:
                 log.warning("nightly check stopped at its time budget; %d rows go first tomorrow",
                             len(summary.get("unreached") or []))
-            log.info("nightly check done; whole-file remote reads in the last %d h: %s of %d",
-                     int(bgreads.WINDOW_S // 3600), self.reads.used(), self.cfg.max_bg_reads)
+            log.info("nightly check done; whole-file remote reads in the last %d h: %s",
+                     int(bgreads.WINDOW_S // 3600), self.reads.used())
         except Exception as e:
             self._alert("weekly_failed", "-", reason=f"{type(e).__name__}: {e}")
             self.weekly_retry_at = self.clock() + WEEKLY_RETRY  # demotes stay blocked meanwhile

@@ -3,14 +3,14 @@
 Every whole-file read of the remote copy is entered with its time: qualify's step 3, the
 monthly sample, a substitute's hash build (background: `take()` first, no read when it
 answers False) and a promote or a restore (a viewer is waiting: `note()`, never refused).
-The limit, TIERING_MAX_BG_READS, is the most whole-file reads in the last WINDOW_S seconds
-after which a background read may no longer start; the viewer-driven ones count toward it
+The limit, TIERING_MAX_BG_READS (unset: none), is the most whole-file reads in the last WINDOW_S
+seconds after which a background read may no longer start; the viewer-driven ones count toward it
 too. A counter that cannot be read or written refuses a background read and never a
 viewer's.
 
 This counts the runner's own whole-file reads. Reads that come through the tierfs mount (Plex
 analysis, Optimize, subtitle sync, backups) have their own byte budget inside tierfs
-(TIERFS_BG_BYTES_PER_DAY, per UTC day, kept across restarts in `bg_budget.json` in the
+(TIERFS_BG_BYTES_PER_DAY, unset: none, per UTC day, kept across restarts in `bg_budget.json` in the
 manifests folder; see tierfs/README.md). The two are separate on purpose: this one counts
 reads the runner starts, in whole files, over a sliding window; tierfs counts the bytes the
 mount fetched from the provider for readers the runner never sees. Neither can stand in for
@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import sys
 import threading
 import time
 import urllib.parse
@@ -29,7 +30,7 @@ log = logging.getLogger(__name__)
 
 KEY = "bg_reads"
 WINDOW_S = 20 * 3600.0  # a night's demote window plus slack, so one night cannot spend twice
-DEFAULT_MAX = 25  # whole-file reads per window; a night's byte cap holds fewer files than this
+DEFAULT_MAX = sys.maxsize  # no cap: set TIERING_MAX_BG_READS only for a provider that limits downloads
 
 
 def max_from_env(env) -> int:

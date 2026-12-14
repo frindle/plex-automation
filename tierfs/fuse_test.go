@@ -80,6 +80,7 @@ func startFuse(t *testing.T, mod func(*Config)) *fuseEnv {
 		// (it keeps the remote stream) unless a test says otherwise.
 		BackgroundComms: []string{selfComm(t)},
 		FillPoll:        20 * time.Millisecond,
+		PlayerWaits:     true, // the wait-path tests; wait_remote_test.go covers the remote-first read
 		Remote: RemoteConfig{
 			Base: e.rs.URL, User: testUser, Pass: testPass, ReadAhead: 16 << 20, MaxStreams: 8,
 		},

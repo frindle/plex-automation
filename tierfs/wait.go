@@ -180,6 +180,10 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 		}
 		f := h.stubFile()
 		if !h.allDone.Load() || h.holeIn(f, off, n) {
+			if h.remoteNow(first, last) && h.readMid(ctx, p, off, false) == nil {
+				return true, nil
+			}
+			// A bad or unreachable chunk: wait on the promote, whose rebuild fills a lost stretch.
 			if err := h.waitChunks(ctx, f, first, last, off, n); err != nil && !errors.Is(err, errStubMoved) {
 				if errors.Is(err, errFillStalled) || (errors.Is(err, errNoData) && h.stubAt(f) == stubOrphaned) {
 					return true, h.readMid(ctx, p, off, false)
@@ -280,6 +284,27 @@ func (h *handle) switchStub(from *os.File) bool {
 	h.oldStubs = append(h.oldStubs, h.stub)
 	h.stub = f
 	h.fill.reset()
+	return true
+}
+
+// remoteNow: a chunk of [first, last] is not listed yet and none is held for a rebuild, so the
+// verified remote serves the read now rather than the player waiting for the promote. The want
+// still goes out, so the promote fills the stub for the reads after this one.
+func (h *handle) remoteNow(first, last int64) bool {
+	if h.srv.cfg.PlayerWaits || h.allDone.Load() {
+		return false
+	}
+	now := time.Now()
+	h.fill.refreshEvery(now, holdLook)
+	if _, missing := h.firstMissing(first, last); missing {
+		h.fill.refresh(now) // a hold line or the chunk may have come since: never go remote on a stale view
+	}
+	miss, missing := h.firstMissing(first, last)
+	if !missing || h.anyHeld(first, last) {
+		return false
+	}
+	h.noteWant(miss)
+	h.srv.m.RemoteFirst.Add(1)
 	return true
 }
 

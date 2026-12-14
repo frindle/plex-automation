@@ -15,7 +15,7 @@ Environment (all read by the client constructors, none logged):
   TIERING_NEWZNAB_STATE                 indexer budgets, kept across restarts
                                         (default: "newznab_state.json" next to TIERING_DB)
   TIERING_WEEKLY_REPORT                 weekly report (default: "weekly_report.md" next to TIERING_DB)
-  TIERING_MAX_BG_READS                  whole-file remote reads per rolling 20 h (default 25), counted in
+  TIERING_MAX_BG_READS                  whole-file remote reads per rolling 20 h (default: no cap), counted in
                                         TIERING_DB; background reads wait when it is spent (see bgreads.py)
   ESCALATION_QUEUE_URL, ESCALATION_QUEUE_TOKEN, ESCALATION_REPO
                                         optional, all three or none: an indexer answer the client

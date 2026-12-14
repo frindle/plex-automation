@@ -1,0 +1,91 @@
+package tierfs
+
+import (
+	"bytes"
+	"fmt"
+	"testing"
+	"time"
+)
+
+// Remote-first player reads (PlayerWaits off, as in production): a chunk the promote has not
+// listed comes from the verified remote at once; a held chunk still waits for its rebuild; a
+// remote that fails sends the read back to the wait.
+
+func TestRemoteFirstUnlistedChunkDoesNotWait(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	h := w.open(t)
+	off := w.m.HeadLen + 3*w.m.ChunkSize
+	start := time.Now()
+	b, errno := w.readAs(ctxPid(playerPid), h, off+100, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off+100:off+100+4096]) {
+		t.Fatalf("errno %v", errno)
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Errorf("took %v", el)
+	}
+	if got := w.wants(t); len(got) != 1 || got[0] != off {
+		t.Errorf("want events = %v, want one at %d", got, off)
+	}
+	if w.s.m.RemoteFirst.Load() != 1 || w.s.m.WaitReads.Load() != 0 {
+		t.Errorf("remote-first %d, waits %d", w.s.m.RemoteFirst.Load(), w.s.m.WaitReads.Load())
+	}
+	// Once the promote lists it, the stub serves it.
+	w.promoteChunk(t, off)
+	local := w.s.m.BytesLocal.Load()
+	if _, errno := w.readAs(ctxPid(playerPid), h, off+8192, 4096); errno != 0 || w.s.m.BytesLocal.Load() != local+4096 {
+		t.Fatalf("listed read: errno %v, local %d -> %d", errno, local, w.s.m.BytesLocal.Load())
+	}
+	if w.s.m.RemoteFirst.Load() != 1 {
+		t.Errorf("a listed chunk went to the remote")
+	}
+}
+
+func TestRemoteFirstHeldChunkStillWaitsForTheRebuild(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	h := w.open(t)
+	off := w.m.HeadLen + 5*w.m.ChunkSize
+	w.fillLine(t, fmt.Sprintf("hold %d", off))
+	done := make(chan readRes, 1)
+	go func() { b, e := w.readAs(ctxPid(playerPid), h, off, 4096); done <- readRes{b, e} }()
+	select {
+	case r := <-done:
+		t.Fatalf("the read ended (errno %v) while the chunk was held", r.err)
+	case <-time.After(400 * time.Millisecond):
+	}
+	if w.rs.reqCount() != 0 || w.s.m.RemoteFirst.Load() != 0 {
+		t.Fatalf("remote requests %d, remote-first %d", w.rs.reqCount(), w.s.m.RemoteFirst.Load())
+	}
+	nb := w.rebuild(t, off)
+	w.fillLine(t, fmt.Sprint(off))
+	w.fillLine(t, fmt.Sprintf("open %d", off))
+	if r := <-done; r.err != 0 || !bytes.Equal(r.b, nb[:4096]) {
+		t.Fatalf("errno %v, rebuilt=%v", r.err, bytes.Equal(r.b, nb[:4096]))
+	}
+}
+
+func TestRemoteFirstBadRemoteFallsBackToTheWait(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	h := w.open(t)
+	off := w.m.HeadLen + 4*w.m.ChunkSize
+	w.rs.zeroLo.Store(off)
+	w.rs.zeroHi.Store(off + w.m.ChunkSize)
+	w.rs.zeroTimes.Store(1000)             // the chunk never verifies from the remote
+	w.fillLine(t, fmt.Sprint(w.m.HeadLen)) // a promote is running, so the wait is not cut short
+	done := make(chan readRes, 1)
+	go func() { b, e := w.readAs(ctxPid(playerPid), h, off+100, 4096); done <- readRes{b, e} }()
+	select {
+	case r := <-done:
+		t.Fatalf("the read ended (errno %v) before the promote listed the chunk", r.err)
+	case <-time.After(600 * time.Millisecond):
+	}
+	w.promoteChunk(t, off)
+	if r := <-done; r.err != 0 || !bytes.Equal(r.b, w.data[off+100:off+100+4096]) {
+		t.Fatalf("errno %v", r.err)
+	}
+	if w.s.m.RemoteFirst.Load() != 1 || w.s.m.WaitReads.Load() != 1 {
+		t.Errorf("remote-first %d, waits %d", w.s.m.RemoteFirst.Load(), w.s.m.WaitReads.Load())
+	}
+}
