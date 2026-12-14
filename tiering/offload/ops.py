@@ -460,7 +460,7 @@ def _stitch_problem(stub, row, mpath, cpath, spans, undo, edges) -> str:
 
 def seam_cut(path, size: int, head_len: int, tail_len: int):
     """(lo, hi) for a Matroska file: the first video cue cluster at or after head_len and
-    the last one at or before the tail. Punching only [lo, hi) keeps the two seams
+    the last one at or before the tail (for an MP4 the video's sync samples, the moov never cut). Punching only [lo, hi) keeps the two seams
     [head_len, lo) and [hi, size - tail_len) on disk, so a lost middle can be rebuilt
     from another release starting and ending on a cluster start (stitch.py) and the
     rebuild never needs a byte of the old middle. None for anything else (no cues, not
@@ -469,9 +469,10 @@ def seam_cut(path, size: int, head_len: int, tail_len: int):
     from . import stitch
     mid_end = size - tail_len
     try:
-        lay = stitch.MkvLayout(path)
+        lay = stitch.open_layout(path)
         try:
             pos = [p for _t, p in lay.vcues() if head_len <= p <= mid_end]
+            moov = getattr(lay, "moov", None)
         finally:
             lay.f.close()
     except Exception as e:  # any parse failure only means no seams
@@ -480,7 +481,7 @@ def seam_cut(path, size: int, head_len: int, tail_len: int):
     if len(pos) < 2:
         return None
     lo, hi = min(pos), max(pos)
-    if hi - lo < (mid_end - head_len) // 2:
+    if hi - lo < (mid_end - head_len) // 2 or (moov and lo < moov[1] and moov[0] < hi):
         return None
     return lo, hi
 
@@ -1004,12 +1005,20 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             return Result(True, state, step, "dry run", dry_run=True)
         # the punch is cue-aligned when it can be; the same read keeps the subtitle packets
         # of the punched range (subkeep), which a live rebuild cannot make from another release
+        # an MP4's rebuild needs every byte of the range but the video's (its audio is copied back): KeepTap
         cut = seam_cut(lib, lst.st_size, lay.head_len, lay.tail_len)
-        subs = subkeep.sub_tracks(lib) if cut else {}
+        from . import mp4stitch
+        mp4 = mp4stitch.is_mp4(lib)
+        if mp4 and not cut:  # punched whole, its moov or the bytes beside a lost stretch could be gone
+            return Result(False, state, step, "mp4: no sync-sample cut that keeps the moov on disk")
+        subs = subkeep.sub_tracks(lib) if cut and not mp4 else {}
         subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
         try:
-            tap = subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None
-        except OSError as e:
+            tap = (subkeep.KeepTap(cut[0], cut[1], mp4stitch.keep_spans(lib, *cut), subkeep.path_for(stub, id)) if mp4
+                   else subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None)
+        except (OSError, ValueError) as e:
+            if mp4:  # without them a lost stretch could not be rebuilt: it stays local
+                return Result(False, state, step, f"mp4: bytes beside the video not kept: {e}")
             log.warning("%s: subtitles of the punched range not kept: %s", id, e)
             tap = None
         try:
@@ -1027,6 +1036,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         if bad:
             return Result(False, state, step, bad)
         if kept and "error" in kept:
+            if mp4:
+                subkeep.remove(stub, id)
+                return Result(False, state, step, "mp4: bytes beside the video not kept: " + kept["error"])
             log.warning("%s: subtitles of the punched range not kept: %s", id, kept["error"])
         # head_b3/tail_b3 in the row may be left over from an earlier cycle; with the
         # same sha256 the fresh values are the truth and replace them below.
