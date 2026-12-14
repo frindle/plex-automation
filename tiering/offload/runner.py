@@ -3251,6 +3251,7 @@ class Runner:
         one alert is raised, and the next try is after the cooldown. The exact original was
         already sought before the stitch (every copy and twin the promote could read)."""
         pend = self._kv_get(db, "stitched_pending", {}) or {}
+        self._plex_list(db, pend)
         if not pend:
             return
         gone = []
@@ -3279,6 +3280,40 @@ class Runner:
                     continue
                 self.stitching.add(id)
             self._spawn(lambda id=id: self._stitched_one(id))
+
+    def _plex_list(self, db, pend):
+        """`plex-sps.list` beside the tierfs mount, for the Plex Transcoder wrapper (tiering/plex-transcoder-wrap.sh),
+        which keeps a GPU transcode's frames on the GPU unless its input is listed: the mount itself (an offloaded
+        file may get a rebuilt stretch while it plays) and each whole file holding a rebuilt piece that kept no SPS
+        of the original's (a GPU transcode stops at a new SPS). Plex maps that directory at the same path. Written
+        only when it changes; never fails the pass."""
+        if not self.cfg.tierfs_mount:
+            return
+        lines = ["prefix " + self.cfg.tierfs_mount.rstrip("/") + "/"]
+        for id in sorted(pend):
+            row = self.state.get(db, id)
+            if not row or row["state"] != "whole" or not row.get("lib_path"):
+                continue
+            rep = []
+            for e in self.state.events(db, id):  # oldest first: the latest stitch counts
+                if e["kind"] == "stitched":
+                    rep = (e.get("detail") or {}).get("report") or []
+            if any(isinstance(p, dict) and p.get("sps_shared") is not True for p in rep) or not rep:
+                lines.append("path " + row["lib_path"])
+        text = "\n".join(lines) + "\n"
+        path = os.path.join(os.path.dirname(self.cfg.tierfs_mount.rstrip("/")), "plex-sps.list")
+        try:
+            with open(path) as f:
+                if f.read() == text:
+                    return
+        except OSError:
+            pass
+        try:
+            with open(path + ".tmp", "w") as f:
+                f.write(text)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            log.warning("plex-sps.list not written: %s", e)
 
     def _stitched_one(self, id):
         try:

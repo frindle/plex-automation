@@ -141,3 +141,21 @@ def test_the_substitute_is_given_a_plex_recheck(tmp_path, monkeypatch):
     assert len(got) == 1 and callable(got[0])
     h.run._plex_idle = lambda row: False
     assert got[0]() is False
+
+
+def test_the_plex_list_names_the_mount_and_stitched_files_with_a_new_sps(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch, planned=None, found=None)
+    (tmp_path / "shared").mkdir()
+    fs = str(tmp_path / "shared" / "fs")
+    h = runner_for(tmp_path, monkeypatch, w, TIERFS_MOUNT=fs)
+    lst = tmp_path / "shared" / "plex-sps.list"
+    db = h.run._open()
+    settle(h)  # nothing pending: the mount alone
+    assert lst.read_text().splitlines() == ["prefix " + fs + "/"]
+    w.st.log_event(db, OLD, "stitched", {"report": [{"encoder": "hevc_nvenc", "sps_shared": False}]})
+    queue(h)
+    settle(h)  # nothing qualifies for a replace: the entry and the stitched file stay
+    assert lst.read_text().splitlines() == ["prefix " + fs + "/", "path " + w.lib]
+    w.st.log_event(db, OLD, "stitched", {"report": [{"encoder": "libx265", "sps_shared": True}]})
+    settle(h)  # the latest stitch kept the original's SPS everywhere
+    assert lst.read_text().splitlines() == ["prefix " + fs + "/"]
