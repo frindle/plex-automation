@@ -582,7 +582,7 @@ def _qp_step(size, slot):
 
 def _encode_gop(S, g):
     """(the GOP's samples in decode order, each exactly its slot's size; report). Raised QP where a frame is
-    too big; a frame whose size will not fall, or still too big after MAX_PASSES, is frozen: it and the
+    too big; a frame whose size will not fall gets a bigger QP jump; one still too big after MAX_PASSES (or at QP 51) is frozen: it and the
     frames since the anchor before it show that anchor's picture (cheap to code: nothing changes); from
     SPREAD_PASS the rest of the GOP with it. A frozen plain b too big for its slot at the end is dropped."""
     iv, o, codec = S.ivs[g], S.orig, S.vt["codec"]
@@ -594,7 +594,7 @@ def _encode_gop(S, g):
     with S.lock:
         seed = dict(S.qp_seed)
     qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
-    frozen, grey, last = {}, set(), {}
+    frozen, grey, last, was_over = {}, set(), {}, set()
     ss = o.cts[iv["s"]] / o.timescale + S.clk + S.voff - 0.3 / S.fr_r
     base = os.path.join(S.work, "g%d" % g)
     qpf, es = base + ".qp", base + (".hevc" if codec == HEVC else ".264")
@@ -642,15 +642,28 @@ def _encode_gop(S, g):
                     if qp[0] >= 51:
                         grey.add(0)
                     qp[0] = 51 if stuck else min(51, qp[0] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
-                elif stuck or pas + 1 >= MAX_PASSES:
+                elif pas + 1 >= MAX_PASSES or (stuck and qp[r] >= 51):
                     a0 = max(x for x in anchors if x < r)
                     for x in range(a0 + 1, n if pas + 1 >= SPREAD_PASS else r + 1):
                         frozen.setdefault(x, a0)
                         qp[x] = 51  # a low QP spends bytes refining the anchor's picture; at 51 the copy is all skip
                 else:
-                    qp[r] = min(51, qp[r] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
+                    # stuck: its references moved in the same pass and ate a 1-step raise (job 1569: P 6424 -> 6413 at +1,
+                    # then frozen); a bigger jump looks better than a frozen frame, which only comes once passes run out
+                    step = max(1, math.ceil(_qp_step(sizes[j], slot[j])))
+                    qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck else step))
+            over_p = [rank[D[j]] for j in over if ty[rank[D[j]]] == "P"]
+            if over_p:
+                # later anchors refer back through this P: each grows next pass, one per pass, until passes run out
+                # (job 1574: P38, P42, P45, P48, P52, P56 each over at their first QP 24, then 37 frames frozen)
+                hit = {rank[D[j]] for j in over}
+                for x in anchors:
+                    if x > min(over_p) and x not in hit and x not in frozen:
+                        qp[x] = min(51, qp[x] + 1)
+            was_over.update(rank[D[j]] for j in over)
             for j in set(range(n)) - set(over):
-                if sizes[j] < 0.5 * slot[j] and rank[D[j]] not in frozen:
+                # never lower a frame that has been too big: it swings back over (job 1572: P11 23->26->23, over at 23 three times)
+                if sizes[j] < 0.5 * slot[j] and rank[D[j]] not in frozen and rank[D[j]] not in was_over:
                     qp[rank[D[j]]] = max(10, qp[rank[D[j]]] + round(_qp_step(sizes[j], slot[j]) / 2))
             last = {j: sizes[j] for j in over}  # stuck: over again and no 3% smaller for the higher QP
     finally:
