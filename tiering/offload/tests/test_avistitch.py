@@ -181,3 +181,9 @@ def test_time_base_increment_and_refusals():
     assert av._vop_inc(m, dict(v, fixed=1, finc=500)) == 500
     assert av._time_why(m, dict(v, res=0)) and av._time_why(m, dict(v, fixed=1, finc=0))
     assert av._time_why(m, dict(v, res=70000))
+
+
+def test_read_packets_divides_pts_by_the_frame_step(tmp_path):
+    f = tmp_path / "o.vop"
+    f.write_bytes(b"".join(struct.pack(">IcI", 2, t, pts) + b"xy" for t, pts in ((b"I", 0), (b"P", 3003), (b"B", 1001))))
+    assert [(t, i) for t, i, _ in av._read_packets(str(f), 1001)] == [("I", 0), ("P", 3), ("B", 1)]

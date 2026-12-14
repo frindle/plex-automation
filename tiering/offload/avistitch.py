@@ -570,14 +570,14 @@ def keep_spans(path, lo, hi):
 
 # ---------------------------------------------------------------- the rebuild
 
-def _read_packets(path):
-    """[(type char, pts, payload)] in coded order from vopenc's output"""
+def _read_packets(path, inc=1):
+    """[(type char, display index, payload)] in coded order from vopenc's output; its pts counts inc per frame"""
     out, p = [], 0
     with open(path, "rb") as f:
         b = f.read()
     while p + 9 <= len(b):
         n, t, pts = struct.unpack_from(">IcI", b, p)
-        out.append((t.decode("latin1"), pts, b[p + 9:p + 9 + n]))
+        out.append((t.decode("latin1"), pts // inc, b[p + 9:p + 9 + n]))
         p += 9 + n
     if p != len(b):
         raise sx.ToolError("vopenc's output is cut short")
@@ -630,9 +630,10 @@ def _encode_gop(S, g):
             with open(ctl, "w") as f:
                 f.writelines("%d %s %d\n" % (d, ty[d], q[d]) for d in range(n))
             m4._run_pair(m4._dec_cmd(S, ss, n), _enc_cmd(S, ctl, es, _longest_run(slots), vol), n, frozen, grey, 1, base + ".err")
-            pk = _read_packets(es)
+            pk = _read_packets(es, _vop_inc(o, vol))
             if [p[1] for p in pk] != corder or [p[0] for p in pk] != [ty[d] for d in corder]:
-                raise sx.ToolError("the encode's frame order is not the original's")
+                raise sx.ToolError("the encode's frame order is not the original's: expected %s, got %s" % (
+                    " ".join("%s%d" % (ty[d], d) for d in corder[:12]), " ".join("%s%d" % (t, i) for t, i, _b in pk[:12])))
             vops = {p[1]: p[2] for p in pk}
             cut = vops[0].find(SC_VOP)
             if cut < 0 or any(not vops[d].startswith(SC_VOP) for d in range(1, n)):
