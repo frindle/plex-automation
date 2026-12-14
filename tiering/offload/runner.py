@@ -104,6 +104,8 @@ CHECK_EVERY_H = 24.0  # the integrity check runs nightly: when the last start is
 CHECK_MAX_H = 4.0  # ... and stops starting rows after this long, to go on the next night (TIERING_CHECK_MAX_H)
 REDOWNLOAD_MAX = 3  # lost rows acted on per night (TIERING_REDOWNLOAD_MAX_PER_NIGHT)
 WEEKLY_RETRY = 3600.0  # after a failed weekly check, wait this long before trying again
+PAGE_CHECK_FRESH = 1800.0  # a play-screen open re-checks an offloaded row last checked longer ago than this
+PAGE_OPEN_TTL = 120.0  # a play-screen open the checker has not reached in this long is dropped
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
 MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker checked at most this often
@@ -412,6 +414,9 @@ class Deps:
     gate: Callable
     register: Callable | None = None  # register(db, apply) -> dict, once a night
     weekly: Callable | None = None  # weekly(db) runs weekly.run_weekly; flags come as events
+    # page_opens(stop) yields the rating key of each play-screen open (plex_watch.page_opens);
+    # None: no check on a play-screen open
+    page_opens: Callable | None = None
     # arrs() -> redownload.Arrs (built on first use) and altmount_ok() -> bool; None: no
     # automatic re-download
     arrs: Callable | None = None
@@ -953,6 +958,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
                 settle_arr=settle_arr, original_held=original_held, fill_marker=fill_marker, grab=grab,
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt,
+                page_opens=plex_watch.page_opens if weekly is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None)
 
 
@@ -1068,6 +1074,9 @@ class Runner:
         self.weekly_running = False
         self.weekly_tried = False
         self.weekly_retry_at = 0.0
+        self.check_mu = threading.Lock()  # one integrity check at a time: the scheduled one or a page open's
+        self.page_q: collections.OrderedDict = collections.OrderedDict()  # rating key -> when it opened
+        self.page_wake = threading.Event()
         self._redl = None  # redownload.Redownload, built on first use
         self._redl_mu = threading.Lock()  # one build, from the main loop or a thread
         self._lost_running = False  # a lost pass (confirming, restoring, acting) is running
@@ -1387,8 +1396,8 @@ class Runner:
         the start of the demote window. It runs on its own thread; demotes wait."""
         if not self._weekly_due(now) or self.weekly_running or now < self.weekly_retry_at:
             return
-        if self.weekly_tried and night_start(now, self.cfg.window) is None:
-            return
+        if self.weekly_tried and self.cfg.check_every_h >= 24 and night_start(now, self.cfg.window) is None:
+            return  # a daily check waits for the night; a more frequent one starts when due
         self.weekly_tried = True
         self.weekly_running = True
         self._spawn(self._weekly_worker)
@@ -1411,7 +1420,8 @@ class Runner:
             if _accepts(fn, "monthly"):  # the full read sample: once in the first week of a month
                 first_week = datetime.fromtimestamp(started, timezone.utc).day <= 7
                 kw["monthly"] = first_week and self._kv_get(db, "full_read_month") != month
-            fn(db, **kw)
+            with self.check_mu:
+                fn(db, **kw)
             # the start time, not the end: a long run must not push every night later
             self.weekly_last = started
             self._kv_set(db, "weekly_last_ts", started)
@@ -1429,6 +1439,56 @@ class Runner:
             self.weekly_retry_at = self.clock() + WEEKLY_RETRY  # demotes stay blocked meanwhile
         finally:
             self.weekly_running = False
+
+    # ---- the check on a play-screen open
+
+    def _page_feed_forever(self):
+        """Queue each play-screen open Plex reports; the newest replaces an older one of the same title."""
+        wait = 30.0
+        while not self.stop.is_set():
+            try:
+                for rk in self.deps.page_opens(self.stop):
+                    wait = 30.0
+                    with self.mu:
+                        self.page_q.pop(rk, None)
+                        self.page_q[rk] = self.clock()
+                    self.page_wake.set()
+            except Exception as e:  # noqa: BLE001  # the feed comes back; the nightly check still runs
+                log.warning("play-screen feed: %s; again in %.0f s", type(e).__name__, wait)
+                wait = min(wait * 2, 600.0)
+            self.stop.wait(wait)
+
+    def _page_check_forever(self):
+        db = self._open()
+        while not self.stop.is_set():
+            self.page_wake.wait(60)
+            self.page_wake.clear()
+            while not self.stop.is_set():
+                with self.mu:
+                    if not self.page_q:
+                        break
+                    rk, ts = self.page_q.popitem(last=True)  # the newest open first
+                if self.clock() - ts <= PAGE_OPEN_TTL:
+                    try:
+                        self._page_check(db, rk)
+                    except Exception as e:  # noqa: BLE001
+                        log.error("play-screen check failed: %s: %s", type(e).__name__, e)
+
+    def _page_check(self, db, rk) -> bool:
+        """A play-screen open checks its offloaded rows now (a STAT of every article, as the nightly
+        check does), so a lost part is repaired before a play. Skipped while another check runs."""
+        now = self.clock()
+        ids = {r["id"] for r in self.state.list_files(db, "offloaded")
+               if str(r.get("rating_key")) == str(rk) and now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH}
+        if not ids or not self.check_mu.acquire(blocking=False):
+            return False
+        try:
+            log.info("play-screen open: checking %d offloaded row(s) now", len(ids))
+            self.deps.weekly(db, only=ids, monthly=False,
+                             lost_hook=lambda lost, info: self._on_lost(db, lost, info))
+        finally:
+            self.check_mu.release()
+        return True
 
     # ---- lost files and the automatic re-download
 
@@ -4784,6 +4844,9 @@ class Runner:
             threading.Thread(target=self.follow_forever, daemon=True).start()
         guard = threading.Thread(target=self._arr_guard_forever, daemon=True)
         guard.start()
+        if self.cfg.apply and self.deps.page_opens is not None and self.deps.weekly is not None:
+            threading.Thread(target=self._page_feed_forever, daemon=True).start()
+            threading.Thread(target=self._page_check_forever, daemon=True).start()
         while not self.stop.is_set():
             try:
                 self.run_pass()

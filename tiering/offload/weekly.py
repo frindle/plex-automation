@@ -140,14 +140,15 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                sample_frac: float = 0.05, now: float | None = None,
                alert=None, on_promote=None, attempts_path: str | None = None,
                budget_s: float | None = None, clock=time.time, summary: dict | None = None,
-               lost_hook=None, reads=None) -> list[dict]:
+               lost_hook=None, reads=None, only=None) -> list[dict]:
     """The nightly check. ``budget_s``: stop starting rows once this many seconds have
     passed (rows are taken oldest check first, so the rows not reached go first the next
     night). ``summary`` (a dict) is filled with ``finished``, ``unreached`` (ids),
     ``provider_trouble`` and ``lost`` (rows whose exact file cannot be rebuilt).
     ``lost_hook(lost, info)`` is called once, before the report is written. ``reads`` (a
     ``bgreads.ReadCounter``): each whole-file read of the monthly sample takes one first; a
-    row it cannot be taken for is left for the next rotation."""
+    row it cannot be taken for is left for the next rotation. ``only`` (a set of ids): check
+    just these rows, as a play-screen open asks; no full read, no attempts file, no report."""
     if state is None:
         from . import state as _state
         state = _state
@@ -159,6 +160,8 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
 
     t0 = clock()
     rows = state.list_files(db, "offloaded") + state.list_files(db, "promoting")
+    if only is not None:
+        rows = [r for r in rows if r["id"] in only]
     rows.sort(key=lambda r: (r.get("last_check_ts") or 0, str(r["id"])))
     res: dict[str, dict] = {}
     trouble = False  # a provider could not be asked at some point
@@ -170,7 +173,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     promote: list[dict] = []
     alerts: list[str] = []
     full = {"files": 0, "bytes": 0, "mismatch": 0}
-    ran_full = bool(monthly and reader is not None and rows)
+    ran_full = bool(monthly and reader is not None and rows and only is None)
     picked = ({r["id"] for r in _pick_for_full_read(rows, sample_frac, attempts)}
               if ran_full else set())
 
@@ -441,7 +444,8 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         if last_ok is not None and now - float(last_ok) > STALE_DAYS * 86400:
             raise_alert(row, f"no complete STAT check in over {STALE_DAYS} days")
     live = {r["id"] for r in rows}
-    _save_attempts(attempts_path, {k: v for k, v in attempts.items() if v and k in live})
+    if only is None:  # a one-row check must not drop the other rows' attempts
+        _save_attempts(attempts_path, {k: v for k, v in attempts.items() if v and k in live})
 
     trouble = trouble or bool(dead)
     if summary is not None:
@@ -480,6 +484,8 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     lost = sum(1 for r in res.values() if r["lost"])
     twins_lost = sum(1 for r in res.values() if r.get("twin_lost"))
     twins = sum(1 for r in rows if r.get("twin_nzb_path")) - twins_lost
+    if only is not None:  # the nightly report stays the whole set's
+        return promote
     failed_state = state.list_files(db, "failed")
     _write_report(report_path, now=now, rows=rows, checked=checked, ok=ok,
                   flagged=flagged, failed=failed_rows, unchecked=unchecked_rows,

@@ -266,3 +266,12 @@ def test_single_provider_checks_the_primary_alone(env):
     assert by == {"Bravo": ["missing_segments_primary"], "Charlie": ["no_restore_path"]}
     assert env.sec.stats == 0
     assert env.state.rows[f"{0:016x}"]["last_stat_ok_ts"] == DAY15
+
+
+def test_only_checks_the_named_rows_and_leaves_the_report(tmp_path):
+    e = Env(tmp_path, ["a", "b"])
+    first = sorted(e.state.rows)[0]
+    e.run(only={first}, monthly=False)
+    assert e.state.get(None, first).get("last_check_ts") == DAY15
+    assert all(r.get("last_check_ts") is None for k, r in e.state.rows.items() if k != first)
+    assert not os.path.exists(e.report)  # the nightly report stays the whole set's

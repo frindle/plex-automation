@@ -1477,3 +1477,33 @@ def test_the_demote_skip_reason_is_logged_when_it_changes_not_every_pass(tmp_pat
 def test_the_rebuild_gate_is_on_unless_set_to_0():
     assert runner.Config.from_env({"TIERING_DB": "/x.db"}).rebuild_gate is True
     assert runner.Config.from_env({"TIERING_DB": "/x.db", "TIERING_REBUILD_GATE": "0"}).rebuild_gate is False
+
+
+def test_play_screen_open_checks_its_offloaded_row_now(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.row("a", 10, str(tmp_path / "lib" / "a.mkv"), state="offloaded")
+    w.row("b", 20, str(tmp_path / "lib" / "b.mkv"), state="offloaded")
+    asked = []
+
+    def weekly(db, **kw):
+        asked.append(kw)
+        for id in kw["only"]:
+            w.state.rows[id]["last_check_ts"] = w.clock()
+    w.runner.deps.weekly = weekly
+    assert w.runner._page_check(None, "10")
+    assert asked[0]["only"] == {"a"} and asked[0]["monthly"] is False
+    assert not w.runner._page_check(None, "10")  # checked just now
+    assert not w.runner._page_check(None, "99")  # nothing offloaded behind it
+    with w.runner.check_mu:  # the scheduled check is running
+        assert not w.runner._page_check(None, "20")
+    assert len(asked) == 1
+
+
+def test_a_check_more_often_than_daily_starts_outside_the_night(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=NIGHT + 10 * 3600, check_every_h=4.0)
+    w.runner.deps.weekly = lambda db, **kw: None
+    spawned = []
+    monkeypatch.setattr(w.runner, "_spawn", lambda fn: spawned.append(fn))
+    w.runner.weekly_tried = True
+    w.runner._weekly(None, w.clock())
+    assert spawned
