@@ -14797,6 +14797,12 @@ class GlacierIO:
         _write_json_atomic(GLACIER_STATE, self.doc)
 
 
+def _glacier_ups(now_dt=None):
+    """{disk: (up, why)} for every cold disk."""
+    nd = now_dt or _glacier_now_dt()
+    return {d: glacier_hold.disk1_up(GLACIER_SPIN_DIR, GLACIER_WINDOW, nd, d) for d in glacier_hold.COLD_DISKS}
+
+
 def glacier_tick(now=None, io=None, now_dt=None, sleep=time.sleep):
     """One pass: release when disk1 is up (or the hold was switched off), else hold new candidates;
     Returns a dict of counts."""
@@ -14807,17 +14813,23 @@ def glacier_tick(now=None, io=None, now_dt=None, sleep=time.sleep):
         doc.setdefault('held', {})
         io = io or GlacierIO(doc)
         io.doc = doc
-        up, why = glacier_hold.disk1_up(GLACIER_SPIN_DIR, GLACIER_WINDOW, now_dt or _glacier_now_dt())
-        if doc['held'] and (up or not HOLD_DISK1_UPGRADES):
-            out['release'] = dict(glacier_hold.release_pass(io, doc['held'], sleep=sleep,
-                                                            keep=_glacier_keep))
+        ups = _glacier_ups(now_dt)
+        up, why = ups[glacier_hold.SPIN_DISK]
+        # a hold waits for every disk its old files are on; switched off, everything is released
+        ready = lambda e: all(ups.get(d, (True,))[0] for d in glacier_hold.entry_disks(e))  # noqa: E731
+        if doc['held'] and (not HOLD_DISK1_UPGRADES or any(ready(e) for e in doc['held'].values())):
+            out['release'] = dict(glacier_hold.release_pass(
+                io, doc['held'], sleep=sleep,
+                keep=_glacier_keep if not HOLD_DISK1_UPGRADES else (lambda h, e: not ready(e) or _glacier_keep(h, e))))
             _glacier_checked.clear()
-        elif HOLD_DISK1_UPGRADES and not up:
-            prefixes = glacier_hold.load_index(GLACIER_INDEX, now, GLACIER_INDEX_MAX_AGE_DAYS)
+        elif HOLD_DISK1_UPGRADES and not all(u for u, _ in ups.values()):
+            down = [d for d, (u, _) in ups.items() if not u]
+            prefixes = glacier_hold.load_disk_index(GLACIER_INDEX, now, GLACIER_INDEX_MAX_AGE_DAYS)
             if prefixes:
                 labels = {'sonarr', 'radarr', *[lb.lower() for lb in UPGRADE_LANE_LABELS]}
                 out['hold'] = dict(glacier_hold.hold_pass(io, doc['held'], prefixes, labels, _glacier_checked,
-                                                                  path_map=GLACIER_PATH_MAP, hold_root=GLACIER_HOLD_ROOT))
+                                                                  path_map=GLACIER_PATH_MAP, hold_root=GLACIER_HOLD_ROOT,
+                                                                  down=down))
                 lk = dict(glacier_hold.link_pass(io, doc['held'], prefixes, GLACIER_HOLD_ROOT, GLACIER_PATH_MAP))
                 if lk:
                     out['link'] = lk
@@ -14843,8 +14855,9 @@ def glacier_on_grab(data, source, io=None, sleep=time.sleep, now_dt=None):
     status = 'none'
     for attempt in range(max(GLACIER_GRAB_TRIES, 1)):
         with _glacier_lock:
-            up, _why = glacier_hold.disk1_up(GLACIER_SPIN_DIR, GLACIER_WINDOW, now_dt or _glacier_now_dt())
-            prefixes = None if up else glacier_hold.load_index(GLACIER_INDEX, time.time(), GLACIER_INDEX_MAX_AGE_DAYS)
+            ups = _glacier_ups(now_dt)
+            down = [d for d, (u, _) in ups.items() if not u]
+            prefixes = glacier_hold.load_disk_index(GLACIER_INDEX, time.time(), GLACIER_INDEX_MAX_AGE_DAYS) if down else None
             if not prefixes:
                 return 'inactive'
             doc = _glacier_load()
@@ -14852,7 +14865,7 @@ def glacier_on_grab(data, source, io=None, sleep=time.sleep, now_dt=None):
             io_ = io or GlacierIO(doc)
             io_.doc = doc
             status = glacier_hold.grab_hold(io_, doc['held'], prefixes, source, h, ids,
-                                            path_map=GLACIER_PATH_MAP)
+                                            path_map=GLACIER_PATH_MAP, down=down)
             if status == 'held':
                 _write_json_atomic(GLACIER_STATE, doc)
         if status not in ('not_in_deluge', 'no_grab_history', 'lookup_failed') or attempt + 1 >= GLACIER_GRAB_TRIES:
