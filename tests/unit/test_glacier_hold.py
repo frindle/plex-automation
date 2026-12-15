@@ -840,3 +840,90 @@ def test_plex_hold_folders_apply_keeps_existing_locations(capsys):
     assert puts[0][1]['location'] == ['/data/Media/TV Shows', '/data/Glacier Hold/TV Shows']
     assert p.main(['--plex-url', 'http://x', '--tv', '1', '--movie', '2'], get=_plex_get_fn(), env={}) == 2
     assert p.plan([], {'9': '/a'}) == {'9': 'missing'}
+
+
+# ── a second glacier disk (disk3) ─────────────────────────────────────────────
+
+COLD3_EP = ['/data/Media/TV Shows/Cold3 Show/Season 1/e01.mkv']
+BOTH_EP = COLD_EP + COLD3_EP
+
+
+def wire2(monkeypatch, tmp_path):
+    """Index lists a disk1 show and a disk3 show; the mover's per-disk listings say which is where."""
+    spin = wire(monkeypatch, tmp_path)
+    idx = tmp_path / 'idx'
+    idx.write_text('data/Media/TV Shows/Cold Show\ndata/Media/TV Shows/Cold3 Show\n')
+    os.utime(idx, (NOW, NOW))
+    (tmp_path / 'idx.disk1').write_text('data/Media/TV Shows/Cold Show\n')
+    (tmp_path / 'idx.disk3').write_text('data/Media/TV Shows/Cold3 Show\n')
+    return spin
+
+
+def test_disk_index_splits_by_listing_and_defaults_to_disk1(tmp_path):
+    idx = tmp_path / 'idx'
+    idx.write_text('a\nb\nc\n')
+    os.utime(idx, (NOW, NOW))
+    assert gh.load_disk_index(str(idx), NOW) == {'disk1': frozenset('abc'), 'disk3': frozenset()}   # no listings: as before
+    (tmp_path / 'idx.disk3').write_text('c\nstale\n')
+    assert gh.load_disk_index(str(idx), NOW) == {'disk1': frozenset('ab'), 'disk3': frozenset('c')}
+    assert gh.load_disk_index(str(idx), NOW + 9 * 86400) is None
+
+
+def test_disk3_item_stays_held_while_only_disk1_is_up_and_goes_when_disk3_is(monkeypatch, tmp_path):
+    spin = wire2(monkeypatch, tmp_path)
+    w = World()
+    w.add(H1, 'Sonarr', 'sonarr-upgrade', COLD3_EP)
+    out = aw.glacier_tick(now=NOW, io=FakeIO(w), now_dt=NOON)
+    assert out['hold']['held'] == 1
+    write_spin(spin, 'spin-1.tsv', [(1, 'disk1', 'up')])
+    out = aw.glacier_tick(now=NOW + 60, io=FakeIO(w), now_dt=NOON)
+    assert 'release' not in out and w.torrents[H1]['label'] == gh.HOLD_LABEL
+    write_spin(spin, 'spin-1.tsv', [(1, 'disk1', 'up'), (2, 'disk3', 'up')])
+    out = aw.glacier_tick(now=NOW + 120, io=FakeIO(w), now_dt=NOON)
+    assert out['release']['released'] == 1 and w.torrents[H1]['label'] == 'sonarr-upgrade'
+
+
+def test_disk3_item_is_held_even_when_disk1_is_up(monkeypatch, tmp_path):
+    spin = wire2(monkeypatch, tmp_path)
+    write_spin(spin, 'spin-1.tsv', [(1, 'disk1', 'up')])
+    w = World()
+    w.add(H1, 'Sonarr', 'sonarr-upgrade', COLD3_EP)
+    w.add(H2, 'Sonarr', 'sonarr-upgrade', COLD_EP)
+    out = aw.glacier_tick(now=NOW, io=FakeIO(w), now_dt=NOON)
+    assert out['hold']['held'] == 1 and w.torrents[H1]['label'] == gh.HOLD_LABEL
+    assert w.torrents[H2]['label'] == 'sonarr-upgrade'            # disk1 is up: nothing to protect
+
+
+def test_disk1_item_is_unchanged_disk3_state_does_not_matter(monkeypatch, tmp_path):
+    spin = wire2(monkeypatch, tmp_path)
+    w = World()
+    w.add(H1, 'Sonarr', 'sonarr-upgrade', COLD_EP)
+    aw.glacier_tick(now=NOW, io=FakeIO(w), now_dt=NOON)
+    write_spin(spin, 'spin-1.tsv', [(1, 'disk3', 'up')])
+    assert 'release' not in aw.glacier_tick(now=NOW + 60, io=FakeIO(w), now_dt=NOON)
+    write_spin(spin, 'spin-1.tsv', [(1, 'disk3', 'up'), (2, 'disk1', 'up')])
+    assert aw.glacier_tick(now=NOW + 120, io=FakeIO(w), now_dt=NOON)['release']['released'] == 1
+
+
+def test_hold_on_both_disks_waits_for_both(monkeypatch, tmp_path):
+    spin = wire2(monkeypatch, tmp_path)
+    w = World()
+    w.add(H1, 'Sonarr', 'sonarr-upgrade', BOTH_EP)
+    aw.glacier_tick(now=NOW, io=FakeIO(w), now_dt=NOON)
+    assert aw._glacier_load()['held'][H1]['disks'] == ['disk1', 'disk3']
+    write_spin(spin, 'spin-1.tsv', [(1, 'disk1', 'up')])
+    assert 'release' not in aw.glacier_tick(now=NOW + 60, io=FakeIO(w), now_dt=NOON)
+    write_spin(spin, 'spin-1.tsv', [(1, 'disk1', 'up'), (2, 'disk3', 'up')])
+    assert aw.glacier_tick(now=NOW + 120, io=FakeIO(w), now_dt=NOON)['release']['released'] == 1
+
+
+def test_old_state_entry_without_disks_waits_for_disk1_only(monkeypatch, tmp_path):
+    spin = wire2(monkeypatch, tmp_path)
+    w = World()
+    w.add(H1, 'Sonarr', 'sonarr-upgrade', COLD_EP)
+    aw.glacier_tick(now=NOW, io=FakeIO(w), now_dt=NOON)
+    doc = aw._glacier_load()
+    doc['held'][H1].pop('disks')
+    aw._write_json_atomic(aw.GLACIER_STATE, doc)
+    write_spin(spin, 'spin-1.tsv', [(1, 'disk1', 'up')])
+    assert aw.glacier_tick(now=NOW + 60, io=FakeIO(w), now_dt=NOON)['release']['released'] == 1

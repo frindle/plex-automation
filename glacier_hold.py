@@ -44,6 +44,10 @@ the movie folder; anything else = its first three path parts. A file is on disk1
 and '#' lines are ignored. The file's mtime is the freshness signal: missing, empty or older than
 GLACIER_INDEX_MAX_AGE_DAYS (default 3) means the hold is inactive.
 
+Second glacier disk: the mover also keeps one listing per cold disk beside the index (`<index>.disk1`,
+`<index>.disk3`, same format). load_disk_index reads them; a unit in none of them counts as disk1's (what every
+unit was before disk3). A hold records the disks its old files are on and is released only when all of them are up.
+
 "Disk1 is up" = the newest disk1 row in the spin logger's spin-*.tsv says up (rows are
 `epoch<TAB>disk<TAB>up|down`), or local time is inside the nightly window (GLACIER_WINDOW, 22:00-06:00).
 
@@ -58,6 +62,7 @@ HOLD_LABEL = 'glacier-hold'
 DEFAULT_WINDOW = '22:00-06:00'
 INDEX_MAX_AGE_DAYS = 3
 SPIN_DISK = 'disk1'
+COLD_DISKS = ('disk1', 'disk3')   # the mover's glacier disks, in fill order; the first one is the default
 WATCHED_STATES = ('downloading', 'importpending')   # arr states in which an import is still ahead
 LINK_MARK = ' - glacier-tmp'
 DEFAULT_HOLD_ROOT = 'data/Glacier Hold'   # share-relative; the container path comes from the path map
@@ -123,9 +128,9 @@ def newest_disk1_state(spin_dir, disk=SPIN_DISK, max_files=3):
     return best
 
 
-def disk1_up(spin_dir, window_spec, now_dt):
-    """(up, why) with why one of 'spin', 'window', 'down'."""
-    row = newest_disk1_state(spin_dir)
+def disk1_up(spin_dir, window_spec, now_dt, disk=SPIN_DISK):
+    """(up, why) with why one of 'spin', 'window', 'down'. `disk` defaults to disk1."""
+    row = newest_disk1_state(spin_dir, disk)
     if row is not None and row[1]:
         return True, 'spin'
     if in_window(now_dt, window_spec):
@@ -158,6 +163,24 @@ def load_index(path, now, max_age_days=INDEX_MAX_AGE_DAYS):
     return frozenset(prefixes) if prefixes else None
 
 
+def load_disk_index(path, now, max_age_days=INDEX_MAX_AGE_DAYS, disks=COLD_DISKS):
+    """{disk: frozenset of units} or None (same rules as load_index). The mover keeps one listing per cold disk
+    beside the index (`<index>.<disk>`). A unit in the index but in no listing counts as the first disk's, which
+    is what every unit was before disk3 existed. A missing listing is an empty one."""
+    allp = load_index(path, now, max_age_days)
+    if allp is None:
+        return None
+    per = {}
+    for d in disks:
+        try:
+            with open(f'{path}.{d}', encoding='utf-8', errors='replace') as fh:
+                per[d] = {_norm(line) for line in fh if line.strip() and not line.lstrip().startswith('#')} - {''}
+        except OSError:
+            per[d] = set()
+    per[disks[0]] |= allp.difference(*per.values())
+    return {d: frozenset(u & allp) for d, u in per.items()}
+
+
 DEFAULT_PATH_MAP = ('/data', 'data')   # arr container path prefix -> share path prefix
 
 
@@ -173,11 +196,25 @@ def to_share(path, path_map=DEFAULT_PATH_MAP):
 def on_disk1(path, prefixes, path_map=DEFAULT_PATH_MAP):
     """True when the file path starts with a listed unit followed by '/' (whole components; the unit
     itself is a folder, so a path equal to a unit is not a file in it)."""
+    if isinstance(prefixes, dict):   # per-disk index: on any cold disk
+        prefixes = frozenset().union(*prefixes.values())
     p = to_share(path, path_map)
     if not p or not prefixes:
         return False
     parts = p.split('/')
     return any('/'.join(parts[:i]) in prefixes for i in range(1, len(parts)))
+
+
+def disks_of(paths, prefixes, path_map=DEFAULT_PATH_MAP):
+    """Cold disks holding any of paths. A plain set of prefixes is the first disk's."""
+    if not isinstance(prefixes, dict):
+        prefixes = {SPIN_DISK: prefixes}
+    return {d for d, pf in prefixes.items() if any(on_disk1(p, pf, path_map) for p in paths)}
+
+
+def entry_disks(entry):
+    """The disks a hold waits for. Holds written before disk3 have no list: disk1."""
+    return entry.get('disks') or [SPIN_DISK]
 
 
 # ── the stopgap link ──────────────────────────────────────────────────────────
@@ -254,11 +291,11 @@ class Counts(dict):
         self[key] = self.get(key, 0) + n
 
 
-def _hold_one(io, state, h, label, who, old_paths, hold_label):
+def _hold_one(io, state, h, label, who, old_paths, hold_label, disks=None):
     """Record the way back, then relabel. True when held."""
     state[h] = {'label': label or who.lower(), 'who': who, 'since': io.now(), 'link': None, 'folder': None,
                 'scan_root': None, 'old': old_paths[0] if len(old_paths) == 1 else None,
-                'multi': len(old_paths) > 1, 'link_done': False}
+                'multi': len(old_paths) > 1, 'link_done': False, 'disks': sorted(disks or [SPIN_DISK])}
     io.save(state)                   # record first: a crash after the label change must not lose the way back
     try:
         io.set_label(h, hold_label)
@@ -321,7 +358,7 @@ def link_pass(io, state, prefixes, hold_root=DEFAULT_HOLD_ROOT, path_map=DEFAULT
     return c
 
 
-def grab_hold(io, state, prefixes, who, h, ids, hold_label=HOLD_LABEL, path_map=DEFAULT_PATH_MAP):
+def grab_hold(io, state, prefixes, who, h, ids, hold_label=HOLD_LABEL, path_map=DEFAULT_PATH_MAP, down=None):
     """Hold a download at grab time. `ids` are the episode ids (Sonarr) or movie ids (Radarr) it is for.
     Returns a status; 'not_in_deluge', 'no_grab_history' and 'lookup_failed' are worth a retry."""
     if h in state:
@@ -336,17 +373,18 @@ def grab_hold(io, state, prefixes, who, h, ids, hold_label=HOLD_LABEL, path_map=
         paths = io.old_paths(who, recs)
         if not paths:
             return 'not_upgrade'
-        if not any(on_disk1(p, prefixes, path_map) for p in paths):
+        ds = disks_of(paths, prefixes, path_map)
+        if not ds or (down is not None and not ds & set(down)):
             return 'old_file_elsewhere'
         if not io.has_grab(who, h):
             return 'no_grab_history'
     except Exception:  # noqa: BLE001
         return 'lookup_failed'
-    return 'held' if _hold_one(io, state, h, info.get('label'), who, paths, hold_label) else 'hold_failed'
+    return 'held' if _hold_one(io, state, h, info.get('label'), who, paths, hold_label, ds) else 'hold_failed'
 
 
 def hold_pass(io, state, prefixes, labels, checked, hold_label=HOLD_LABEL, path_map=DEFAULT_PATH_MAP,
-              hold_root=DEFAULT_HOLD_ROOT):
+              hold_root=DEFAULT_HOLD_ROOT, down=None):
     """Completion-time fallback: hold finished upgrade downloads whose current file is on disk1 and link them.
     `state` is {hash: entry} and is mutated; io.save(state) persists it and is called BEFORE each step with
     an effect. `checked` is a set of hashes already judged, so each download is looked at once. Returns Counts."""
@@ -383,7 +421,10 @@ def hold_pass(io, state, prefixes, labels, checked, hold_label=HOLD_LABEL, path_
                 checked.add(h)
                 c.bump('not_upgrade')
                 continue
-            if not any(on_disk1(p, prefixes, path_map) for p in paths):
+            ds = disks_of(paths, prefixes, path_map)
+            if ds and down is not None and not ds & set(down):
+                continue             # its disk is up: not judged, so a later pass can hold it once that disk sleeps
+            if not ds:
                 checked.add(h)
                 c.bump('old_file_elsewhere')
                 continue
@@ -394,7 +435,7 @@ def hold_pass(io, state, prefixes, labels, checked, hold_label=HOLD_LABEL, path_
         except Exception:  # noqa: BLE001
             c.bump('lookup_failed')  # not marked checked: tried again next pass
             continue
-        if not _hold_one(io, state, h, info.get('label'), who, paths, hold_label):
+        if not _hold_one(io, state, h, info.get('label'), who, paths, hold_label, ds):
             c.bump('hold_failed')
             continue
         checked.add(h)
