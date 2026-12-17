@@ -275,15 +275,16 @@ def _matches(rel_title: str, ident: dict, strict: bool = False) -> bool:
 
 def _enough_for(row: dict, ident: dict):
     """When the primary indexer's answer settles a search of ``row``: it lists the row's own release
-    by name and a candidate of the quality floor or better (what the exact-NZB and restore steps
-    read). Otherwise the backup indexers are asked too."""
+    by name and a candidate of the quality floor or better under another name (what the exact-NZB
+    and restore steps read). A listing of the own name alone may be our own upload, which restore
+    excludes, so then the backup indexers are asked too."""
     name, floor = release_name_of(row), resolution_floor(source_resolution(row))
 
     def enough(rels) -> bool:
         ok = [r for r in rels if _matches(r.title, ident, getattr(r, "no_id", False))
               and not getattr(r, "fallback", False)]
         return (any(_same_name(r.title, name) for r in ok)
-                and any(r.resolution >= floor for r in ok))
+                and any(r.resolution >= floor and not _same_name(r.title, name) for r in ok))
     return enough
 
 
