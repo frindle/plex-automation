@@ -41,3 +41,48 @@ def test_wrong_after_every_pause_is_a_mismatch(monkeypatch):
     with pytest.raises(ops.ChunkMismatch):
         ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 30.0)
     assert r.reads == len(ops.MISMATCH_PAUSES) + 1 and sleeps == pytest.approx(list(ops.MISMATCH_PAUSES), abs=0.5)
+
+
+class ArticleReader(Reader):
+    """The copy reads wrong every time; its articles (read_articles) give `arts`."""
+
+    def __init__(self, arts):
+        super().__init__(99)
+        self.arts, self.asked = arts, 0
+
+    def read_articles(self, path, off, n):
+        self.asked += 1
+        if isinstance(self.arts, Exception):
+            raise self.arts
+        return self.arts
+
+
+def test_a_wrong_read_whose_articles_are_right_takes_them_at_once(monkeypatch):
+    from tiering.offload import ops
+    sleeps = []
+    monkeypatch.setattr(ops, "_sleep", sleeps.append)
+    r = ArticleReader(GOOD)
+    assert ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 30.0) == GOOD
+    assert r.reads == 1 and r.asked == 1 and sleeps == []
+
+
+def test_a_wrong_read_whose_articles_are_gone_is_a_mismatch_at_once(monkeypatch):
+    from tiering.offload import ops
+    sleeps = []
+    monkeypatch.setattr(ops, "_sleep", sleeps.append)
+    r = ArticleReader(bytes(64))  # no provider has them: zeros, as AltMount serves them
+    with pytest.raises(ops.ChunkMismatch):
+        ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 30.0)
+    assert r.reads == 1 and r.asked == 1 and sleeps == []
+
+
+@pytest.mark.parametrize("arts", [None, b"short", RuntimeError("link down")])
+def test_articles_that_cannot_tell_leave_the_re_reads(monkeypatch, arts):
+    from tiering.offload import ops
+    sleeps = []
+    monkeypatch.setattr(ops, "_sleep", sleeps.append)
+    monkeypatch.setattr(ops, "MISMATCH_PAUSES", (2.0, 10.0, 30.0))
+    r = ArticleReader(arts)
+    with pytest.raises(ops.ChunkMismatch):
+        ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 30.0)
+    assert r.asked == 1 and r.reads == len(ops.MISMATCH_PAUSES) + 1 and len(sleeps) == 3
