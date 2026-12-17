@@ -700,9 +700,12 @@ def born_hash() -> bool:
     return os.environ.get("TIERING_BORN_HASH") == "1"
 
 
-def _build(db, id, pick, d: Deps, born=None) -> ops.Result:
+def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     """`born` ({"dir": the movie's share folder, "row": its facts}): an import with no old row.
-    `id` is then the new row's own id, and the file is linked into the folder, not swapped in."""
+    `id` is then the new row's own id, and the file is linked into the folder, not swapped in.
+    `nohash`: an ordinary swap that never reads the middle (an upgrade): the original is kept
+    for the grace days instead of a sha256 (TIERING_BORN_HASH=1 turns it off)."""
+    nohash = nohash and not born and not born_hash()
     row = born["row"] if born else st.get(db, id)
     if not born and (row is None or row["state"] not in ("offloaded", "failed", "whole")):
         return ops.Result(False, row and row["state"], 0, "row cannot be substituted now")
@@ -773,7 +776,7 @@ def _build(db, id, pick, d: Deps, born=None) -> ops.Result:
     except Exception as e:  # noqa: BLE001  # import, size, layout, remote faults
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     ext = os.path.splitext(remote)[1]
-    if born and ext.lower() != ".mkv":
+    if (born or nohash) and ext.lower() != ".mkv":
         return fail(f"the imported file is {ext or 'unnamed'}, not .mkv")
     name = ops._restore_name(remote, lib, not born)
     bad = ops._restore_name_ok(name, lib)
@@ -792,7 +795,7 @@ def _build(db, id, pick, d: Deps, born=None) -> ops.Result:
     target = os.path.join(d.tierfs_mount, f"{nid}{ext}") if d.tierfs_mount else stub
     dead = None if born else f"{DEAD_PREFIX}{id}-{os.path.basename(share)}"
     rec = {"op": "swap", "phase": "prepared", "old": None if born else id, "nid": nid,
-           "lib": None if born else lib, "born": bool(born),
+           "lib": None if born else lib, "born": bool(born), "nohash": nohash,
            "new_lib": new_lib, "share": None if born else share, "new_share": new_share,
            "old_name": old_name, "target": target, "stub": stub, "ext": ext,
            "local": local, "held": held, "old_ino": old_ino, "osize": osize,
@@ -819,7 +822,7 @@ def _build(db, id, pick, d: Deps, born=None) -> ops.Result:
         if (_hash_region(stub, 0, lay.head_len) != head_b3
                 or _hash_region(stub, size - lay.tail_len, lay.tail_len) != tail_b3):
             raise ops.OpsError("the stub on disk does not match what was written")
-        if born:  # the stub's head and tail are what a rebuild reads: it must be one it can fill
+        if born or nohash:  # the stub's head and tail are what a rebuild reads: it must be one it can fill
             from . import stitch
             why = stitch.rebuild_blockers(stub)
             if why:
@@ -832,7 +835,7 @@ def _build(db, id, pick, d: Deps, born=None) -> ops.Result:
                 "remote_path": remote, "head_b3": head_b3,
                 "tail_b3": tail_b3, "chunk_size": ops.CHUNK_SIZE,
                 "pending": True}
-    if born:
+    if born or nohash:
         manifest["born"] = True  # the runner leaves its hash build to TIERING_BORN_HASH
     ops.write_manifest(d.manifest_dir, manifest)
     keep = {k: row.get(k) for k in ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
@@ -846,7 +849,7 @@ def _build(db, id, pick, d: Deps, born=None) -> ops.Result:
     if d.tierfs_mount and not ops._wait_for(lambda: ops._mount_serves(target, size), d.mount_wait):
         _rollback_prepared(db, rec, d)
         return fail("tierfs did not serve the new entry in time")
-    if local:
+    if local and not nohash:
         # a local original has no fault: it is moved out of L only for a substitute that is
         # proven. The whole file is read now (L keeps serving the local copy meanwhile); a zero
         # run, a short read or a spent read budget leaves L and the local file as they were
@@ -1166,6 +1169,7 @@ def _complete(db, rec, d: Deps) -> str | None:
     would leave L pointing at a stub that is removed, so the swap is finished or kept."""
     id, nid = rec["old"], rec["nid"]
     born = bool(rec.get("born"))
+    rec.setdefault("swapped", time.time())  # a no-hash original is kept this long past the swap
     rec.update(winner=nid, winner_lib=rec["new_share"], loser=id, loser_lib=rec["dead"],
                winner_state="offloaded", winner_note=None)
     state = _link_state(rec)
@@ -1229,7 +1233,8 @@ def _complete(db, rec, d: Deps) -> str | None:
     if not born:  # a born file has no original to go back to
         _put(db, UNDO_KEY, nid, {k: rec.get(k) for k in (
             "old", "lib", "new_lib", "share", "new_share", "old_name", "ext", "target", "dead",
-            "old_state", "old_note", "local", "held", "old_ino", "release", "osize")})
+            "old_state", "old_note", "local", "held", "old_ino", "release", "osize", "nohash",
+            "swapped")})
     if rec.get("watch"):
         _put(db, PLEX_KEY, nid, {"path": rec["new_share"], "ts": d.clock(), **rec["watch"]})
     _arr_track(db, d, nid, rec["new_share"], rec["size"], (st.get(db, nid) or {}).get("kind"))
@@ -1237,7 +1242,7 @@ def _complete(db, rec, d: Deps) -> str | None:
     log.info("%s: substitute %s is the row's file (%s); hashing in the background", id, nid,
              rec["source"])
     _notify(db, d, nid, rec["new_share"])
-    if born and not born_hash():
+    if rec.get("nohash") or (born and not born_hash()):
         return None  # the middle is not read now; the runner hashes it only with TIERING_BORN_HASH=1
     if (st.get(db, nid) or {}).get("sha256"):  # proven before the link (a local original)
         with db:
@@ -1404,6 +1409,17 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
     return None
 
 
+def _unproven(db, nid, u, new) -> bool:
+    """The substitute is not proven: no sha256 yet, or for a no-hash swap (an upgrade) the grace
+    days since the swap are not over; or the arr has not taken the new file."""
+    if _one(db, ARR_KEY, nid) is not None:
+        return True
+    if u.get("nohash"):
+        g = hold_grace_days()
+        return g <= 0 or time.time() - float(u.get("swapped") or 0) < g * 86400
+    return not new.get("sha256")
+
+
 def original_held(db, id) -> bool:
     """True while the original `id` of a swap must be kept: its substitute is not proven yet
     (a hash build that has not ended gives it no sha256), the arr has not taken the new file
@@ -1413,8 +1429,7 @@ def original_held(db, id) -> bool:
             if u.get("old") != id:
                 continue
             new = st.get(db, nid)
-            if new is not None and new["state"] == "offloaded" and (
-                    not new.get("sha256") or _one(db, ARR_KEY, nid) is not None):
+            if new is not None and new["state"] == "offloaded" and _unproven(db, nid, u, new):
                 return True
         return any(r.get("old") == id for r in journal_all(db).values())
     except Exception:  # noqa: BLE001  # cannot tell: keep it
@@ -1453,7 +1468,7 @@ def hold_grace_days() -> float:
 
 def prune_holds(db, d: Deps) -> int:
     """Remove the hold of a local original once the substitute is proven (its sha256 is
-    recorded), the arr has taken the new file, and the grace days passed since the proof (the
+    recorded; a no-hash upgrade: the grace days since the swap), the arr has taken the new file, and the grace days passed since the proof (the
     original row's `updated_ts`, which the proof moves). Only the very file that was moved there
     (its inode) is removed, and the undo record goes with it: after this, undo is not possible.
     A hold whose substitute is not proven or is gone stays. Returns how many were removed."""
@@ -1472,10 +1487,11 @@ def prune_holds(db, d: Deps) -> int:
                                  and new.get("lib_path") != u.get("new_share"))
         if not orphan and (new is None or old is None
                            or new["state"] not in ("offloaded", "promoting", "whole")
-                           or not new.get("sha256") or _one(db, ARR_KEY, nid) is not None):
+                           or _unproven(db, nid, u, new)):
             continue
         try:
-            since = (old or {}).get("updated_ts") or os.lstat(held).st_ctime  # the move into the hold
+            # the move into the hold; a no-hash swap has no proof to restart it
+            since = u["swapped"] if u.get("nohash") else (old or {}).get("updated_ts") or os.lstat(held).st_ctime
         except OSError:
             continue
         if time.time() - float(since) < grace * 86400:

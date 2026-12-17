@@ -8,6 +8,10 @@ tierfs through AltMount. `python -m offload.born --nzb PATH --movie-id N [--dry-
    `born`, probes the stub (`stitch.rebuild_blockers`: MKV, one AVC or HEVC video track, an
    encoder for each sound track, cues) and links it into the movie's folder; a failed probe
    discards the import and everything made for it;
+   A movie that has a file is upgraded in place when that file is a tiering row: the ordinary
+   swap (`_build(..., nohash=True)`), same probe, no hash; the old file is kept for the grace days
+   (`substitute._unproven`). Kept identity check: `name_change` (same Plex item). Skipped: none
+   else in `_build` assumes the same release or quality.
 3. `_complete` asks Radarr to rescan the movie (the same RescanMovie a substitute sends).
 
 The middle is not hashed unless TIERING_BORN_HASH=1 (see `substitute.born_hash`). Movies only.
@@ -56,8 +60,6 @@ def reject(raw: bytes) -> str | None:
 def born_import(db, raw: bytes, title: str, movie: dict, pairs, d: sub.Deps, *, apply=True) -> ops.Result:
     """Check the NZB and, unless `apply` is off, import it into `movie`'s folder (Radarr's movie
     record). The Result's reason says what was done, or why not."""
-    if movie.get("hasFile"):  # its file would stay beside the new one: replacing it is not built yet
-        return ops.Result(False, None, 0, "the movie already has a file")
     why = reject(raw)
     if why:
         return ops.Result(False, None, 0, f"rejected: {why}")
@@ -67,8 +69,26 @@ def born_import(db, raw: bytes, title: str, movie: dict, pairs, d: sub.Deps, *, 
     folder = register.map_path(str(movie.get("path") or ""), pairs)
     if not folder:
         return ops.Result(False, None, 0, "the movie has no folder")
+    old = None
+    if movie.get("hasFile"):  # upgraded in place: the tiering row that is its file is swapped
+        lib = register.map_path(str((movie.get("movieFile") or {}).get("path") or ""), pairs)
+        old = st.by_path(db, lib) if lib else None
+        if old is None:
+            return ops.Result(False, None, 0, "the movie's file is not a tiering row")
+        if old["state"] not in ("offloaded", "failed", "whole"):
+            return ops.Result(False, old["state"], 0, f"the movie's row is {old['state']}, not swappable")
     if not apply:
+        if old:
+            return ops.Result(True, None, 0, f"would upgrade {old['id']} with {title} and rescan movie {movie.get('id')}")
         return ops.Result(True, None, 0, f"would import {title} into {folder} and rescan movie {movie.get('id')}")
+    if old:
+        with ops._id_lock(db, old["id"]) as mine:
+            if not mine:
+                return ops.Result(False, None, 0, ops._BUSY)
+            res = sub._build(db, old["id"], {"title": title, "source": "born", "path": None, "nzb": raw},
+                             d, nohash=True)
+        return ops.Result(res.ok, "offloaded" if res.ok else None, 0,
+                          f"upgraded {old['id']}" if res.ok else res.reason)
     id = ops.new_id(db)
     facts = {"title": movie.get("title"), "year": movie.get("year"), "imdb_id": movie.get("imdbId"),
              "kind": "movie"}
@@ -84,6 +104,8 @@ def main(argv=None, env=None, deps=None, radarrs=None) -> int:
     ap = argparse.ArgumentParser(prog="offload.born", description=__doc__.split("\n")[0])
     ap.add_argument("--nzb", required=True)
     ap.add_argument("--movie-id", type=int, required=True)
+    ap.add_argument("--radarr", type=int, default=0,
+                    help="index in TIERING's RADARR_URL list; movie ids are per instance")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
     e = os.environ if env is None else env
@@ -94,6 +116,13 @@ def main(argv=None, env=None, deps=None, radarrs=None) -> int:
         d = deps or wiring.substitute_deps(cfg, env)
         if radarrs is None:
             radarrs = register.clients_from_env(e)[0]
+        if not 0 <= args.radarr < len(radarrs):
+            log.error("--radarr %s: %d Radarr instance(s) configured", args.radarr, len(radarrs))
+            return 2
+        radarrs = [radarrs[args.radarr]]  # the lookup and the rescan both go to this one
+        if deps is None:
+            from . import notify
+            d.notify = notify.notify_from_env(env=e, radarrs=radarrs, sonarrs=[])
         pairs = paths.parse_path_map(e.get("TIERING_ARR_PATH_MAP") or "")
         raw = ops._read_restore_nzb(args.nzb)
         db = st.open_db(cfg.db)

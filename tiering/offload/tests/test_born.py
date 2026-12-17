@@ -8,7 +8,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
+import time  # noqa: E402
+
 import pytest  # noqa: E402
+import test_substitute_round2 as R2  # noqa: E402
 import test_substitute as TS  # noqa: E402
 import test_substitute_real_path as RP  # noqa: E402
 
@@ -33,9 +36,9 @@ class Radarr:
         return MOVIE
 
 
-def born_world(tmp_path, monkeypatch, raw=GOOD, stat="ok", blockers=None, **kw):
+def born_world(tmp_path, monkeypatch, raw=GOOD, stat="ok", blockers=None, base=TS.world, **kw):
     from offload import stitch
-    w = TS.world(tmp_path, monkeypatch, **kw)
+    w = base(tmp_path, monkeypatch, **kw)
     w.stat[raw] = stat
     w.importer.remote = REMOTE
     w.reader.files[REMOTE] = TS.DATA
@@ -65,15 +68,6 @@ def test_dry_run_checks_and_changes_nothing(tmp_path, monkeypatch):
     w = born_world(tmp_path, monkeypatch)
     r = run(w, apply=False)
     assert r.ok and r.reason.startswith("would import")
-    assert not w.importer.calls
-    nothing_left(w)
-
-
-def test_a_movie_that_already_has_a_file_is_refused(tmp_path, monkeypatch):
-    w = born_world(tmp_path, monkeypatch)
-    w.movie["hasFile"] = True
-    r = run(w)
-    assert not r.ok and r.reason == "the movie already has a file"
     assert not w.importer.calls
     nothing_left(w)
 
@@ -173,3 +167,138 @@ def test_the_runner_skips_a_born_rows_hash_unless_asked(tmp_path, monkeypatch):
     run_._resume_hashes()
     run_.join()
     assert "pending" not in TS.man(w, row["id"]) and w.st.get(w.db, row["id"])["sha256"]
+
+
+# ---- an upgrade of the movie's own file: the ordinary swap, no hash, held for the grace days
+
+OLD = "aaaaaaaaaaaaaaaa"
+
+
+def has_file(w, path="/movies/Movie.mkv"):
+    w.movie.update(hasFile=True, movieFile={"path": path})
+
+
+def upgraded(tmp_path, monkeypatch, **kw):
+    w = born_world(tmp_path, monkeypatch, **kw)
+    has_file(w)
+    w.deps.spawn = w.bg.append
+    return w
+
+
+def swapped_ago(w, nid, days):
+    u = w.sub.undo_all(w.db)[nid]
+    w.sub._put(w.db, w.sub.UNDO_KEY, nid, {**u, "swapped": time.time() - days * 86400})
+    with w.db:  # the orphan cleanup's own clock must not be what holds it
+        w.db.execute("UPDATE files SET updated_ts=? WHERE id=?", (time.time() - days * 86400, OLD))
+
+
+def test_upgrade_of_an_offloaded_row_is_held_for_the_grace_days(tmp_path, monkeypatch):
+    monkeypatch.delenv("TIERING_BORN_HASH", raising=False)
+    w = upgraded(tmp_path, monkeypatch)
+    r = run(w)
+    assert r.ok and r.reason == f"upgraded {OLD}", r.reason
+    nid = w.st.by_path(w.db, str(tmp_path / "lib" / "Movie.mkv"))["id"]
+    assert nid != OLD and w.st.get(w.db, OLD)["state"] == "failed"
+    assert os.path.basename(os.readlink(w.lib)) == f"{nid}.mkv"
+    assert not w.bg and "sha256" in w.st.get(w.db, nid) and not w.st.get(w.db, nid)["sha256"]
+    m = TS.man(w, nid)
+    assert m["born"] is True and m["pending"] is True
+    u = w.sub.undo_all(w.db)[nid]
+    assert u["nohash"] is True and u["swapped"] > 0
+    w.sub._del(w.db, w.sub.ARR_KEY, nid)  # the arr took the new file
+    assert w.sub.original_held(w.db, OLD) is True
+    swapped_ago(w, nid, 3)
+    assert w.sub.original_held(w.db, OLD) is True
+    swapped_ago(w, nid, 8)
+    assert w.sub.original_held(w.db, OLD) is False
+
+
+def test_the_arr_not_taking_an_upgrade_keeps_the_original_past_the_grace_days(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch)
+    assert run(w).ok
+    nid = w.st.by_path(w.db, str(tmp_path / "lib" / "Movie.mkv"))["id"]
+    swapped_ago(w, nid, 30)
+    w.sub._put(w.db, w.sub.ARR_KEY, nid, {"since": 1})
+    assert w.sub.original_held(w.db, OLD) is True
+
+
+def test_upgrade_of_a_local_row_keeps_the_hold_until_the_grace_days(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch, base=R2.local_world)
+    assert run(w).ok
+    nid = w.st.by_path(w.db, str(tmp_path / "lib" / "Movie.mkv"))["id"]
+    assert not w.bg and not w.st.get(w.db, nid)["sha256"]
+    assert os.stat(w.held).st_ino == w.ino
+    w.sub._del(w.db, w.sub.ARR_KEY, nid)
+    swapped_ago(w, nid, 3)
+    assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
+    swapped_ago(w, nid, 8)
+    assert w.sub.prune_holds(w.db, w.deps) == 1
+    assert not os.path.lexists(w.held) and nid not in w.sub.undo_all(w.db)
+
+
+def test_born_hash_setting_turns_the_upgrade_back_into_a_hashed_swap(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERING_BORN_HASH", "1")
+    w = upgraded(tmp_path, monkeypatch)
+    assert run(w).ok
+    nid = w.st.by_path(w.db, str(tmp_path / "lib" / "Movie.mkv"))["id"]
+    assert len(w.bg) == 1 and "born" not in TS.man(w, nid)
+    assert not w.sub.undo_all(w.db)[nid].get("nohash")
+
+
+def test_a_movie_whose_file_is_not_a_row_is_refused(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch)
+    has_file(w, "/movies/Other.mkv")
+    r = run(w)
+    assert not r.ok and r.reason == "the movie's file is not a tiering row"
+    assert not w.importer.calls
+    nothing_left(w)
+
+
+def test_a_row_in_another_state_is_refused(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch)
+    with w.db:
+        w.db.execute("UPDATE files SET state='promoting' WHERE id=?", (OLD,))
+    r = run(w)
+    assert not r.ok and "promoting" in r.reason and not w.importer.calls
+
+
+def test_dry_run_of_an_upgrade_changes_nothing(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch)
+    r = run(w, apply=False)
+    assert r.ok and r.reason.startswith(f"would upgrade {OLD}")
+    assert not w.importer.calls and not w.sub.undo_all(w.db)
+    nothing_left(w)
+
+
+def test_a_failed_probe_leaves_the_upgraded_file_alone(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch, blockers="video codec V_MPEG2")
+    r = run(w)
+    assert not r.ok and "video codec V_MPEG2" in r.reason
+    assert os.path.basename(os.readlink(w.lib)) == f"{OLD}.mkv" and not w.sub.undo_all(w.db)
+    assert w.st.get(w.db, OLD)["state"] == "offloaded"
+
+
+def test_radarr_option_picks_the_instance(tmp_path, monkeypatch, caplog):
+    from offload import born
+    w = born_world(tmp_path, monkeypatch)
+    h = RP.hand(tmp_path, monkeypatch, w)
+    h.env["TIERING_ARR_PATH_MAP"] = f"/movies={tmp_path / 'lib'}"
+    p = tmp_path / "Movie.nzb"
+    p.write_bytes(GOOD)
+
+    class Named:
+        def __init__(self, title, asked):
+            self.title, self.asked = title, asked
+
+        def get(self, path):
+            self.asked.append(self.title)
+            return {**MOVIE, "title": self.title, "path": "/movies"}
+
+    asked = []
+    two = [Named("First", asked), Named("Second", asked)]
+    args = ["--nzb", str(p), "--movie-id", "7", "--dry-run"]
+    with caplog.at_level("INFO"):
+        assert born.main(args + ["--radarr", "1"], env=h.env, deps=w.deps, radarrs=two) == 0
+        assert asked == ["Second"]
+        assert born.main(args + ["--radarr", "2"], env=h.env, deps=w.deps, radarrs=two) == 2
+    assert "--radarr 2: 2 Radarr" in caplog.text and asked == ["Second"]
