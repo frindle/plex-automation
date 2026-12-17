@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import glob
 import hashlib
 import json
 import math
@@ -1516,9 +1517,21 @@ def qsv_on() -> bool:
     return os.environ.get("TIERING_QSV", "0") not in ("", "0")
 
 
+DRM_SYSFS = "/sys/class/drm"
+
+
 def qsv_device_args() -> list:
     """the QSV device ffmpeg opens first (frames stay in system memory: the encoder uploads them itself)"""
-    return ["-init_hw_device", "qsv=qs:hw,child_device=" + os.environ.get("TIERING_QSV_DEVICE", "/dev/dri/renderD128")]
+    dev = os.environ.get("TIERING_QSV_DEVICE") or "/dev/dri/renderD128"
+    if not os.environ.get("TIERING_QSV_DEVICE"):  # with another vendor's card present the Intel node is not always renderD128
+        for v in sorted(glob.glob(DRM_SYSFS + "/renderD*/device/vendor")):
+            try:
+                if open(v).read().strip() == "0x8086":
+                    dev = "/dev/dri/" + v.split("/")[-3]
+                    break
+            except OSError:
+                pass
+    return ["-init_hw_device", "qsv=qs:hw,child_device=" + dev]
 
 
 def qsv_args(s) -> list:
@@ -2457,17 +2470,20 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
         of = {"stop": "the original's SPS cannot be read"}
     enc0, preset0 = v["enc"], v.get("preset")
     tries, whys, key = [], [], None
-    sets, cache, may = (QSV_SHARE, _QSV_SHARED, qsv_may_share) if gpu == "hevc_qsv" else (
-        NVENC_SHARE, _NV_SHARED, nvenc_may_share)
-    if gpu and may(of):
-        key = (osps[0], v["w"], v["h"], v["pix_fmt"])
-        known = cache.get(key, False)
-        if known is None:
-            whys.append("no GPU setting writes it")
-        tries += [(gpu, None, [], s) for s in ((known,) if known else sets if known is False else ())]
-    elif gpu and not of.get("stop"):
-        whys.append("the GPU's encoder cannot write it (%d-pixel trees, %d reference sets)" % (
-            1 << (of["log2_min_cb"] + of["log2_diff_max_min_cb"]), of.get("num_st_rps", 0)))
+    gpus = (gpu,) if isinstance(gpu, str) else tuple(gpu or ())  # every GPU that opens, fastest first
+    kit = {g: ((QSV_SHARE, _QSV_SHARED, qsv_may_share) if g == "hevc_qsv" else (NVENC_SHARE, _NV_SHARED, nvenc_may_share))
+           for g in gpus}
+    for g in gpus:
+        sets, cache, may = kit[g]
+        if may(of):
+            key = (osps[0], v["w"], v["h"], v["pix_fmt"])
+            known = cache.get(key, False)
+            if known is None:
+                whys.append("no GPU setting writes it")
+            tries += [(g, None, [], s) for s in ((known,) if known else sets if known is False else ())]
+        elif not of.get("stop"):
+            whys.append("the GPU's encoder cannot write it (%d-pixel trees, %d reference sets)" % (
+                1 << (of["log2_min_cb"] + of["log2_diff_max_min_cb"]), of.get("num_st_rps", 0)))
     if enc0 == "libx265":
         x, why = x265_match(of)
         if why:
@@ -2476,10 +2492,11 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
             tries.append(("libx265", preset0, x, None))
     elif of.get("stop"):
         whys.append(of["stop"])
-    nv_compared, nv_failed = 0, False
-    last_nv = max((i for i, t in enumerate(tries) if t[3] is not None), default=-1)
+    nv_compared, nv_failed = dict.fromkeys(gpus, 0), dict.fromkeys(gpus, False)
+    last_nv = {g: max(i for i, t in enumerate(tries) if t[0] == g and t[3] is not None) for g in gpus
+               if any(t[0] == g and t[3] is not None for t in tries)}
     for i, (enc, preset, x, s) in enumerate(tries):
-        if s is not None and nv_failed:
+        if s is not None and nv_failed[enc]:
             continue  # the GPU did not encode (its sessions taken, a driver fault): the others fail so too
         v.update(enc=enc, preset=preset, x265=x, nvenc=s)
         probe_out = tmp("sps_probe.mkv")
@@ -2507,16 +2524,17 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
             except (ToolError, ValueError) as e:
                 w = ["our sets cannot point at the original's SPS: %s" % e]
         if s is not None:
-            nv_failed = nv_failed or bool(nf.get("failed"))
-            nv_compared += not nf.get("failed")
-            if w and nv_compared == len(sets):
+            sets, cache, _ = kit[enc]
+            nv_failed[enc] = nv_failed[enc] or bool(nf.get("failed"))
+            nv_compared[enc] += not nf.get("failed")
+            if w and nv_compared[enc] == len(sets):
                 cache[key] = None  # every setting compared and none kept it: not probed again for this format
         if not w:
             if s is not None:
-                cache[key] = s
+                kit[enc][1][key] = s
             notes.append("the original's SPS" + (" (GPU %s)" % " ".join(map(str, s)) if s else ""))
             return ids, True, est
-        if s is None or i == last_nv or nv_failed:  # the CPU's try or the last GPU one: its reason stands
+        if s is None or i == last_nv[enc] or nv_failed[enc]:  # the CPU's try or the last GPU one: its reason stands
             whys.append(("GPU: " if s is not None else "") + "; ".join(w[:6]))
     v.update(enc=enc0, preset=preset0, x265=[], nvenc=None)
     notes.append("own SPS: " + "; ".join(whys))
@@ -2887,6 +2905,8 @@ def plan(a, rep, work):
         if enc in ("libx265", "hevc_nvenc", "hevc_qsv"):
             unshared = getattr(a, "video_unshared", None)
             gpu = enc if enc in ("hevc_nvenc", "hevc_qsv") else unshared
+            if getattr(a, "video_gpus", None):
+                gpu = tuple(dict.fromkeys(([enc] if enc in ("hevc_nvenc", "hevc_qsv") else []) + list(a.video_gpus)))
             pid, sps_shared, ps_est = share_sps(v, vt, pv, pid, repl, r_start, tmp, strat[vtn]["notes"], gpu=gpu)
             if not sps_shared and v["enc"] == "libx265" and unshared:
                 # libx265 was chosen to keep the original's SPS; with its own sets anyway, the faster

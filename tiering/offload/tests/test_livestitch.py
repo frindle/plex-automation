@@ -1917,3 +1917,15 @@ def test_articles_gone_before_the_copy_was_uploaded_again_do_not_count(env):
     st.log_event(env.db, ID, "articles_gone", {"articles": 3})
     st.log_event(env.db, ID, "offloaded", {"stub": "again"})
     assert not ops._articles_gone(env.db, ID, st.get(env.db, ID))
+
+
+def test_every_gpu_that_opens_is_listed_fastest_first(monkeypatch):
+    def look(qsv):
+        monkeypatch.setattr(ls, "_ENC_CACHE", {})
+        monkeypatch.delenv("TIERING_QSV", raising=False)
+        if qsv:
+            monkeypatch.setenv("TIERING_QSV", "1")
+        got = ls.pick_encoder("V_MPEGH/ISO/HEVC", run=lambda cmd, **kw: SimpleNamespace(returncode=0), now=lambda: 0.0)
+        return got, ls.open_gpus("V_MPEGH/ISO/HEVC")
+    assert look(True) == (("hevc_nvenc", None), ("hevc_nvenc", "hevc_qsv"))
+    assert look(False) == (("hevc_nvenc", None), ("hevc_nvenc",))

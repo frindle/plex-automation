@@ -1726,3 +1726,36 @@ def test_share_sps_leaves_hevc_qsv_alone_on_an_original_it_cannot_write(monkeypa
     notes = []
     _share(v, pv, cmds.append, notes, gpu="hevc_qsv")
     assert all("hevc_qsv" not in c for c in cmds) and st._QSV_SHARED == {}
+
+
+def _both_gpus(monkeypatch, orig_sps):
+    v, pv, cmds = _share_env(monkeypatch, orig_sps)
+    pv["nals"][1] = orig_sps
+    monkeypatch.setattr(st, "_NV_SHARED", {})
+    monkeypatch.setattr(st, "_QSV_SHARED", {})
+    return v, pv, cmds
+
+
+def test_share_sps_given_both_gpus_takes_the_one_that_may_write_the_original(monkeypatch):
+    v, pv, cmds = _both_gpus(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))  # 64-pixel trees
+    _ids, shared, _est = _share(v, pv, cmds.append, [], gpu=("hevc_nvenc", "hevc_qsv"))
+    assert shared and len(cmds) == 1 and "hevc_qsv" in cmds[0] and "hevc_nvenc" not in cmds[0]
+    assert (v["enc"], v["nvenc"]) == ("hevc_qsv", st.QSV_SHARE[0])
+    v, pv, cmds = _both_gpus(monkeypatch, _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS))  # 32-pixel trees
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [pv["nals"][0], pv["nals"][1], pv["nals"][2]],
+                                                           "nal_len": 4})
+    _ids, shared, _est = _share(v, pv, cmds.append, [], gpu=("hevc_nvenc", "hevc_qsv"))
+    assert shared and all("hevc_qsv" not in c for c in cmds) and v["enc"] == "hevc_nvenc"
+
+
+def test_qsv_device_is_the_env_then_the_intel_render_node_then_renderD128(monkeypatch, tmp_path):
+    monkeypatch.setattr(st, "DRM_SYSFS", str(tmp_path))
+    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    dev = lambda: st.qsv_device_args()[1].split("child_device=")[1]  # noqa: E731
+    assert dev() == "/dev/dri/renderD128"
+    for n, vendor in (("renderD128", "0x10de"), ("renderD129", "0x8086")):
+        (tmp_path / n / "device").mkdir(parents=True)
+        (tmp_path / n / "device" / "vendor").write_text(vendor + "\n")
+    assert dev() == "/dev/dri/renderD129"
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD130")
+    assert dev() == "/dev/dri/renderD130"

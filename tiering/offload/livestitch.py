@@ -174,6 +174,13 @@ X265_LIVE_MAX_PX = 4096 * 2160
 X265_LIVE_PRESET = "superfast"  # 0.93x realtime per encode, ultrafast 1.10x (12-13): the better picture
 
 
+_GPUS: dict = {}  # codec -> every GPU encoder that opened at the last look, fastest first
+
+
+def open_gpus(codec: str) -> tuple:
+    return _GPUS.get(codec, ())
+
+
 def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
     """(encoder, preset): the GPU's when ffmpeg can open it now, else the CPU's at a fast preset."""
     hevc = codec == "V_MPEGH/ISO/HEVC"
@@ -183,7 +190,7 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
             gpu_setup.prepare(os.environ, log.warning)  # nvidia-uvm loaded after tiering started: make its nodes now
         gpus = [("hevc_nvenc" if hevc else "h264_nvenc", [], [])] + (
             [("hevc_qsv", sx.qsv_device_args(), ["-pix_fmt", "nv12"])] if hevc and sx.qsv_on() else [])
-        found = None
+        found, opened = None, []
         for gpu, pre, post in gpus:  # the fastest first; the one that keeps the original's SPS is found in share_sps
             try:
                 ok = run(["ffmpeg", "-nostdin", "-v", "error"] + pre + [
@@ -192,8 +199,9 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
             except (OSError, subprocess.SubprocessError):
                 ok = False
             if ok:
-                found = gpu
-                break
+                found = found or gpu
+                opened.append(gpu)
+        _GPUS[codec] = tuple(opened)
         hit = _ENC_CACHE[codec] = (now(), (found, None) if found else
                                    (("libx265", X265_LIVE_PRESET) if hevc else ("libx264", "veryfast")))
     return hit[1]
@@ -933,12 +941,13 @@ class Rescue:
         # 1. the release to rebuild from (one for every stretch of this file)
         _reader, remote = self._source()
         if self._enc:
-            (enc, preset), unshared = self._enc, None
+            (enc, preset), unshared, gpus = self._enc, None, ()
         else:
             m = sx.open_layout(self.stub)
             try:
                 vt = m.tracks[m.vtrack]
                 enc, preset, unshared = live_encoder(vt["codec"], vt.get("w"), vt.get("h"))
+                gpus = open_gpus(vt["codec"])
             finally:
                 m.f.close()
         try:  # the original's subtitle packets of the stretch, kept at offload (picture ones cannot be remade)
@@ -948,7 +957,8 @@ class Rescue:
             subs = None
         a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
-                            video_preset=preset, video_unshared=unshared, out=self.work, subs=subs,
+                            video_preset=preset, video_unshared=unshared,
+                            video_gpus=gpus, out=self.work, subs=subs,
                             # pieces an earlier try encoded stay: the rest is encoded as well (a copied
                             # rest leaves the picture at B unpatched beside an encoded piece)
                             video_copy=not (job.get("built") and job.get("built_copy") is False))

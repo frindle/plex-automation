@@ -1,0 +1,13 @@
+# Optional, with docker-compose.tiering.yml: lets the offload tier's live stitch re-encode with Intel Quick Sync
+# (hevc_qsv, TIERING_QSV=1) next to NVENC: each file goes to whichever GPU can write the original's SPS (64-pixel
+# trees for Quick Sync, 32 for NVENC) before libx265 is tried. Load it with
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.tiering.yml:docker-compose.tiering-qsv.yml
+# The host needs the Intel GPU driver loaded (/dev/dri present), or tiering will not start. The render node is
+# found by its Intel vendor id; set TIERING_QSV_DEVICE (e.g. /dev/dri/renderD129) to name it instead.
+services:
+  tiering:
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      TIERING_QSV: "1"
+      TIERING_QSV_DEVICE: "${TIERING_QSV_DEVICE:-}"

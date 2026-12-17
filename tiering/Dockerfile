@@ -16,8 +16,12 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/tierfs ./cmd/tierf
 
 FROM python:3.15-slim AS base
 # fuse3 brings fusermount3, which tierfs mounts and unmounts with.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends fuse3 ca-certificates ffmpeg x264 x265 \
+# amd64 also gets Intel's Quick Sync runtime (non-free), for TIERING_QSV (docker-compose.tiering-qsv.yml).
+RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+      sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources; \
+      qsv="intel-media-va-driver-non-free libvpl2 libmfx-gen1.2"; fi \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends fuse3 ca-certificates ffmpeg x264 x265 $qsv \
  && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir blake3 numpy
 
