@@ -1,7 +1,12 @@
 """avistitch: the AVI layout, what the offload keeps, the VOP structure read back, display order, N-VOPs, filler. Pure Python."""
 import os
+import re
+import shutil
 import struct
+import subprocess
 import sys
+import threading
+from fractions import Fraction
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,9 +39,9 @@ def chunk(cid, data):
     return cid + struct.pack("<I", len(data)) + data + (b"\x00" if len(data) & 1 else b"")
 
 
-def make_avi(path, payloads, keys, absolute=False, rate=25):
-    strh = b"vids" + b"XVID" + struct.pack("<IHHIIIIIIII", 0, 0, 0, 0, 1, rate, 0, len(payloads), 0, 0, 0) + b"\x00" * 8
-    strf = struct.pack("<IiiHH4sIiiII", 40, 64, 48, 1, 24, b"XVID", 0, 0, 0, 0, 0)
+def make_avi(path, payloads, keys, absolute=False, rate=25, w=64, h=48, fourcc=b"XVID"):
+    strh = b"vids" + fourcc + struct.pack("<IHHIIIIIIII", 0, 0, 0, 0, 1, rate, 0, len(payloads), 0, 0, 0) + b"\x00" * 8
+    strf = struct.pack("<IiiHH4sIiiII", 40, w, h, 1, 24, fourcc, 0, 0, 0, 0, 0)
     strl = b"strl" + chunk(b"strh", strh) + chunk(b"strf", strf)
     hdrl = b"hdrl" + chunk(b"avih", b"\x00" * 56) + chunk(b"LIST", strl)
     movi_body, ents, pos = b"", [], 4  # offsets count from the 'movi' fourcc
@@ -187,3 +192,140 @@ def test_read_packets_divides_pts_by_the_frame_step(tmp_path):
     f = tmp_path / "o.vop"
     f.write_bytes(b"".join(struct.pack(">IcI", 2, t, pts) + b"xy" for t, pts in ((b"I", 0), (b"P", 3003), (b"B", 1001))))
     assert [(t, i) for t, i, _ in av._read_packets(str(f), 1001)] == [("I", 0), ("P", 3), ("B", 1)]
+
+
+def test_a_b_vop_is_padded_in_front_so_nothing_follows_it():
+    v = vop(2, 1, b"\x10\x20")
+    b = av.pad_vop(v, 100, front=True)
+    assert len(b) == 100 and b.startswith(av.SC_UDATA) and b.endswith(v) and b"\x00\x00\x01" not in b[4:-len(v)]
+    assert av.pad_vop(v, len(v) + 2, front=True) == b"\x00\x00" + v
+
+
+# ---------------------------------------------------------------- a real rebuild with ffmpeg and vopenc
+
+GOP, NFR, W, H = 25, 100, 128, 96
+
+
+def _build_vopenc(tmp):
+    exe = shutil.which("vopenc")
+    if exe:
+        return exe
+    if not (shutil.which("cc") and shutil.which("pkg-config")):
+        return None
+    out = str(tmp / "vopenc")
+    flags = subprocess.run(["pkg-config", "--cflags", "--libs", "libavcodec", "libavutil"], capture_output=True, text=True)
+    if flags.returncode:
+        return None
+    r = subprocess.run(["cc", "-O1", "-o", out, os.path.join(HERE, "..", "vopenc.c")] + flags.stdout.split(), capture_output=True)
+    return out if r.returncode == 0 else None
+
+
+@pytest.fixture(scope="module")
+def vopenc_dir(tmp_path_factory):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    d = tmp_path_factory.mktemp("bin")
+    exe = _build_vopenc(d)
+    if not exe:
+        pytest.skip("vopenc cannot be built here")
+    return os.path.dirname(exe)
+
+
+def _es_vops(es):
+    """[bytes] one per VOP in coded order; the headers before a VOP ride with it"""
+    units = [(m.start(), es[m.start() + 3]) for m in re.finditer(b"\x00\x00\x01", es)]
+    out, cur = [], None
+    for i, (s, c) in enumerate(units):
+        cur = s if cur is None else cur
+        if c == 0xb6:
+            out.append(es[cur:units[i + 1][0] if i + 1 < len(units) else len(es)])
+            cur = None
+    return out
+
+
+def _pack(vops, tbits):
+    """packed bitstream chunks: an anchor with the first B after it, the other Bs alone, then a not-coded VOP at the anchor's time"""
+    ty = [av.vop_head(v[v.find(av.SC_VOP) + 4:v.find(av.SC_VOP) + 8], tbits) for v in vops]
+    out, i = [], 0
+    while i < len(vops):
+        j = i + 1
+        while j < len(vops) and ty[j][0] == 2:
+            j += 1
+        if j == i + 1:
+            out.append(vops[i])
+        else:
+            out += [vops[i] + vops[i + 1]] + vops[i + 2:j] + [av.nvop(1, ty[i][1], ty[i][2], tbits)]
+        i = j
+    return out
+
+
+def _rebuild(tmp, bf, packed, args=()):
+    """(ffmpeg's error lines, lowest PSNR of a frame) of the AVI with its two middle GOPs rebuilt by _encode_gop"""
+    types = ["I" if i % GOP == 0 else "P" if (i % GOP) % (bf + 1) == 0 or i % GOP == GOP - 1 else "B" for i in range(NFR)]
+    (tmp / "c.ctl").write_text("".join("%d %s %d\n" % (i, t, {"I": 4, "P": 6, "B": 10}[t]) for i, t in enumerate(types)))
+    src = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=25:duration=%d" % (W, H, NFR // 25)]
+    y4m = subprocess.run(src + ["-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-"], capture_output=True, check=True).stdout
+    subprocess.run(["vopenc", str(tmp / "c.ctl"), str(tmp / "c.pk"), "bf=%d" % bf, "tb=25/1", "flags=+bitexact"] + list(args),
+                   input=y4m, capture_output=True, check=True)
+    b, p, es = (tmp / "c.pk").read_bytes(), 0, b""
+    while p + 9 <= len(b):
+        n = struct.unpack_from(">I", b, p)[0]
+        es += b[p + 9:p + 9 + n]
+        p += 9 + n
+    tb = av.parse_vol(es)["tbits"]
+    ch = _es_vops(es)
+    if packed:
+        ch = _pack(ch, tb)
+    keys = [av.vop_head(c[c.find(av.SC_VOP) + 4:c.find(av.SC_VOP) + 8], tb)[0] == 0 for c in ch]
+    orig = tmp / "o.avi"
+    make_avi(orig, ch, keys, w=W, h=H)
+    subprocess.run(src + ["-c:v", "ffv1", str(tmp / "r.mkv")], check=True)
+    m = av.AviLayout(str(orig))
+    try:
+        sy = m.sync
+        lo, hi = m.offs[sy[1]], m.offs[sy[3]]
+        sp = av.keep_spans(str(orig), lo, hi)
+        data, runs, at, fo, kept_bytes = orig.read_bytes(), [], lo, 0, b""
+        for o, n in sp + [(hi, 0)]:  # what KeepTap writes: every byte outside the VOP bodies, as runs
+            if o > at:
+                runs.append((at, o - at, fo))
+                kept_bytes += data[at:o]
+                fo += o - at
+            at = o + n
+        (tmp / "k").write_bytes(kept_bytes)
+        kept = subkeep.Kept(str(tmp / "k"), lo, hi, runs)
+        ivs = [dict(pos=m.offs[a], end_pos=m.offs[z], t=m.cts[a], end_t=m.cts[z], s=a, e=z) for a, z in zip(sy[1:3], sy[2:4])]
+        first = av.parse_vol(m._read(m.offs[0], m.sizes[0]))
+        enc = ["flags=+bitexact", "vtag=XVID"] + [a for a in args if a.startswith("mpeg_quant")]
+        S = SimpleNamespace(kept=kept, orig=m, ivs=ivs, work=str(tmp), repl=str(tmp / "r.mkv"), enc_args=enc, struct={}, qp_seed={},
+                            lock=threading.Lock(), clk=0.0, voff=0.0, fr_r=25.0, v=dict(fps=Fraction(25), w=W, h=H, pix_fmt="yuv420p"))
+        assert first["quant_type"] == (1 if "mpeg_quant=1" in args else 0)
+        out = bytearray(data)
+        for g in range(len(ivs)):
+            pay, rep = av._encode_gop(S, g)
+            for k, d in zip(range(ivs[g]["s"], ivs[g]["e"]), pay):
+                out[m.offs[k]:m.offs[k] + len(d)] = d
+    finally:
+        m.f.close()
+    reb = tmp / "rebuilt.avi"
+    reb.write_bytes(bytes(out))
+    dec = lambda f: subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(f), "-f", "null", "-"], capture_output=True, text=True).stderr
+    assert not dec(orig).strip()
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(orig), "-i", str(reb), "-filter_complex",
+                    "[0:v:0][1:v:0]psnr=stats_file=" + str(tmp / "psnr.log"), "-f", "null", "-"], capture_output=True, check=True)
+    v = [100.0 if x == "inf" else float(x) for x in re.findall(r"psnr_avg:(\S+)", (tmp / "psnr.log").read_text())]
+    assert len(v) == len(ch) or packed
+    return [x for x in dec(reb).splitlines() if x.strip()], min(v)
+
+
+@pytest.mark.parametrize("name,bf,packed,args", [
+    ("no_b", 0, False, []),
+    ("xvid_b_1vop", 2, False, []),
+    ("xvid_packed", 2, True, []),
+    ("xvid_mpegq", 2, False, ["mpeg_quant=1"]),
+])
+def test_rebuilt_gops_decode_clean(tmp_path, monkeypatch, vopenc_dir, name, bf, packed, args):
+    """B VOPs are padded in front: libavcodec cannot decode a B VOP followed by a user-data unit in its chunk"""
+    monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
+    errs, low = _rebuild(tmp_path, bf, packed, args)
+    assert errs == [] and low >= 20

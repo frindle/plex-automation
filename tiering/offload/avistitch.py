@@ -84,12 +84,14 @@ def nvop(ct, m, inc, tbits):
     return SC_VOP + int(s, 2).to_bytes(len(s) // 8, "big")
 
 
-def pad_vop(b, n):
-    """b grown to n bytes: a user-data unit of 0xFF bytes (never 00 00 01) when 4 bytes fit, else zeros"""
+def pad_vop(b, n, front=False):
+    """b grown to n bytes: a user-data unit of 0xFF bytes (never 00 00 01) when 4 bytes fit, else zeros; after the
+    VOP, or before it when front (a B VOP must end its chunk's data: libavcodec fails on user data after one)"""
     room = n - len(b)
     if room < 0:
         raise ValueError("a VOP bigger than its slot")
-    return b + SC_UDATA + b"\xff" * (room - 4) if room >= 4 else b + b"\x00" * room
+    pad = SC_UDATA + b"\xff" * (room - 4) if room >= 4 else b"\x00" * room
+    return pad + b if front else b + pad
 
 
 def _matrix(b):
@@ -690,7 +692,7 @@ def _encode_gop(S, g):
         if not s.coded:  # the original's frame was not coded: so is ours, at the time our encoder gave it
             nv = nvop(h[0], h[1], h[2], ours["tbits"])
         else:
-            nv = pad_vop(vops[d], budget[d])
+            nv = pad_vop(vops[d], budget[d], front=ty[d] == "B")
             if s.ph is not None:  # the anchor was packed earlier: its slot shows it, at the anchor's time
                 nv2 = nvop(h[0], 0, h[2], ours["tbits"])
                 if len(nv2) > chs[s.ph][1][0].ln:
