@@ -329,6 +329,9 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64, budgeted bool
 			return err
 		}
 		h.dropStream()
+		if errors.Is(err, errRemoteRetrying) {
+			return err // a remote-first try gave way to the wait: no failure to remember
+		}
 		if errors.Is(err, errBgBudget) {
 			if budgeted {
 				return err

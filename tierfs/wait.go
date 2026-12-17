@@ -180,7 +180,7 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 		}
 		f := h.stubFile()
 		if !h.allDone.Load() || h.holeIn(f, off, n) {
-			if h.remoteNow(first, last) && h.readMid(ctx, p, off, false) == nil {
+			if h.remoteNow(first, last) && h.readMid(context.WithValue(ctx, remoteFirstKey{}, true), p, off, false) == nil {
 				return true, nil
 			}
 			// A bad or unreachable chunk: wait on the promote, whose rebuild fills a lost stretch.

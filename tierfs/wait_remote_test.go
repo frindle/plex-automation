@@ -89,3 +89,26 @@ func TestRemoteFirstBadRemoteFallsBackToTheWait(t *testing.T) {
 		t.Errorf("remote-first %d, waits %d", w.s.m.RemoteFirst.Load(), w.s.m.WaitReads.Load())
 	}
 }
+
+func TestRemoteFirstDownRemoteGivesWayAtOnce(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	h := w.open(t)
+	off := w.m.HeadLen + 6*w.m.ChunkSize
+	w.rs.failFirst.Store(1000)             // every request answers 503
+	w.fillLine(t, fmt.Sprint(w.m.HeadLen)) // a promote is running, so the wait is not cut short
+	done := make(chan readRes, 1)
+	go func() { b, e := w.readAs(ctxPid(playerPid), h, off+100, 4096); done <- readRes{b, e} }()
+	// The remote's retry window is 1.5 s: the read must be on the promote's wait well before it ends.
+	deadline := time.Now().Add(700 * time.Millisecond)
+	for w.s.m.WaitReads.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if w.s.m.RemoteFirst.Load() != 1 || w.s.m.WaitReads.Load() != 1 {
+		t.Fatalf("after %v: remote-first %d, waits %d", 700*time.Millisecond, w.s.m.RemoteFirst.Load(), w.s.m.WaitReads.Load())
+	}
+	w.promoteChunk(t, off)
+	if r := <-done; r.err != 0 || !bytes.Equal(r.b, w.data[off+100:off+100+4096]) {
+		t.Fatalf("errno %v", r.err)
+	}
+}

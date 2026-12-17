@@ -28,6 +28,8 @@ var (
 	errStreamClosed = errors.New("stream closed")
 	// errSlotTimeout means no stream slot freed up within SlotWait.
 	errSlotTimeout = errors.New("no stream slot became free in time")
+	// errRemoteRetrying: a remote-first read (remoteFirstKey) gives way at the remote's first error.
+	errRemoteRetrying = errors.New("the remote failed and is being retried")
 	// ErrNoRoom means the stream is full and a new one should be started.
 	errOutOfWindow = errors.New("offset outside stream window")
 )
@@ -240,6 +242,7 @@ type stream struct {
 	parked  atomic.Bool   // buffer full, waiting for the reader
 	frozen  atomic.Bool   // kept only for a read that comes back: fetch nothing more (see handle.demoteStream)
 	recv    atomic.Int64  // bytes received, in pieces, for stall detection
+	failing atomic.Bool   // the last fetch failed and is being retried
 	done    chan struct{} // closed when the producer goroutine exits
 
 	budget    *byteBudget   // charged with every byte received; the stream stops when it is spent (nil: not a background reader's)
@@ -495,6 +498,8 @@ func (s *stream) run() {
 		}
 		s.r.m.RemoteErrors.Add(1)
 		log.Printf("stream %s: remote error: %v", s.id, err)
+		s.failing.Store(true)
+		notify(s.dataSig)
 		closeBody()
 		if failStart.IsZero() {
 			failStart = began
@@ -617,6 +622,7 @@ func (s *stream) run() {
 			}
 		}
 		failStart, backoff = time.Time{}, 250*time.Millisecond
+		s.failing.Store(false)
 		s.mu.Lock()
 		s.chunks = append(s.chunks, chunk{off: end, buf: bp, n: n})
 		s.end += int64(n)
@@ -625,10 +631,15 @@ func (s *stream) run() {
 	}
 }
 
+// remoteFirstKey marks the context of a remote-first player read: it does not wait out the
+// remote's retry window, as the promote it falls back to retries the same remote itself.
+type remoteFirstKey struct{}
+
 // readAt fills p with the bytes at [off, off+len(p)), waiting for the
 // producer as needed. It never returns partial data: it is all of p or an
 // error. errOutOfWindow means off is behind the retained data.
 func (s *stream) readAt(ctx context.Context, p []byte, off int64) error {
+	quick := ctx.Value(remoteFirstKey{}) != nil
 	s.touch()
 	if s.attached.CompareAndSwap(false, true) {
 		notify(s.attachSig)
@@ -659,6 +670,10 @@ func (s *stream) readAt(ctx context.Context, p []byte, off int64) error {
 			err := s.err
 			s.mu.Unlock()
 			return err
+		}
+		if quick && s.failing.Load() {
+			s.mu.Unlock()
+			return errRemoteRetrying
 		}
 		end := s.end
 		s.mu.Unlock()
