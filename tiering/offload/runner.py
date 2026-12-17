@@ -3542,11 +3542,16 @@ class Runner:
                 continue  # a build that stopped waits out its back-off
             try:
                 with open(os.path.join(self.cfg.manifests, n)) as f:
-                    pending = json.load(f).get("pending") is True
+                    man = json.load(f)
+                pending = man.get("pending") is True
             except (OSError, ValueError, AttributeError):
                 continue
             if not pending:
                 continue
+            if man.get("born") is True:  # a whole read of its middle from usenet: only when asked for
+                from . import substitute as sub
+                if not sub.born_hash():
+                    continue
             try:
                 cur = self.state.get(self.db(), id)
             except Exception:  # noqa: BLE001  # asked again at the next pass
