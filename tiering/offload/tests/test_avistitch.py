@@ -217,7 +217,13 @@ def _build_vopenc(tmp):
     if flags.returncode:
         return None
     r = subprocess.run(["cc", "-O1", "-o", out, os.path.join(HERE, "..", "vopenc.c")] + flags.stdout.split(), capture_output=True)
-    return out if r.returncode == 0 else None
+    if r.returncode:
+        return None
+    try:  # a noexec temp dir cannot run it
+        subprocess.run([out], capture_output=True)
+    except OSError:
+        return None
+    return out
 
 
 @pytest.fixture(scope="module")
@@ -265,8 +271,9 @@ def _rebuild(tmp, bf, packed, args=()):
     (tmp / "c.ctl").write_text("".join("%d %s %d\n" % (i, t, {"I": 4, "P": 6, "B": 10}[t]) for i, t in enumerate(types)))
     src = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=25:duration=%d" % (W, H, NFR // 25)]
     y4m = subprocess.run(src + ["-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-"], capture_output=True, check=True).stdout
-    subprocess.run(["vopenc", str(tmp / "c.ctl"), str(tmp / "c.pk"), "bf=%d" % bf, "tb=25/1", "flags=+bitexact"] + list(args),
-                   input=y4m, capture_output=True, check=True)
+    r = subprocess.run(["vopenc", str(tmp / "c.ctl"), str(tmp / "c.pk"), "bf=%d" % bf, "tb=25/1", "flags=+bitexact"] + list(args),
+                       input=y4m, capture_output=True)
+    assert r.returncode == 0, r.stderr[-500:]
     b, p, es = (tmp / "c.pk").read_bytes(), 0, b""
     while p + 9 <= len(b):
         n = struct.unpack_from(">I", b, p)[0]
@@ -309,7 +316,9 @@ def _rebuild(tmp, bf, packed, args=()):
         m.f.close()
     reb = tmp / "rebuilt.avi"
     reb.write_bytes(bytes(out))
-    dec = lambda f: subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(f), "-f", "null", "-"], capture_output=True, text=True).stderr
+    def dec(f):
+        return subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(f), "-f", "null", "-"], capture_output=True, text=True).stderr
+
     assert not dec(orig).strip()
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(orig), "-i", str(reb), "-filter_complex",
                     "[0:v:0][1:v:0]psnr=stats_file=" + str(tmp / "psnr.log"), "-f", "null", "-"], capture_output=True, check=True)
