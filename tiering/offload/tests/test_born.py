@@ -302,3 +302,93 @@ def test_radarr_option_picks_the_instance(tmp_path, monkeypatch, caplog):
         assert asked == ["Second"]
         assert born.main(args + ["--radarr", "2"], env=h.env, deps=w.deps, radarrs=two) == 2
     assert "--radarr 2: 2 Radarr" in caplog.text and asked == ["Second"]
+
+
+# ---- the moviefile's quality, set after a good import
+
+REL = {"quality": {"quality": {"id": 30, "name": "Remux-1080p"}, "revision": {"version": 1}},
+       "releaseGroup": "GRP", "edition": ""}
+
+
+class QRadarr:
+    def __init__(self, statuses=("queued", "completed"), put_error=None):
+        self.statuses, self.put_error = list(statuses), put_error
+        self.posts, self.puts = [], []
+
+    def get(self, path):
+        if path == "/api/v3/movie/7":
+            return {**MOVIE, "path": "/movies", "movieFile": {"id": 11}}
+        if path == "/api/v3/command/5":
+            return {"status": self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]}
+        assert path == "/api/v3/moviefile/11", path
+        return {"id": 11, "edition": "x", "quality": "old"}
+
+    def post(self, path, body):
+        self.posts.append((path, body))
+        return {"id": 5}
+
+    def put(self, path, body):
+        if self.put_error:
+            raise self.put_error
+        self.puts.append((path, body))
+
+
+def qmain(tmp_path, monkeypatch, radarr, *extra, sidecar=REL, dry=False):
+    import json
+    from offload import born
+    w = born_world(tmp_path, monkeypatch)
+    h = RP.hand(tmp_path, monkeypatch, w)
+    h.env["TIERING_ARR_PATH_MAP"] = f"/movies={tmp_path / 'lib'}"
+    p = tmp_path / "Movie.nzb"
+    p.write_bytes(GOOD)
+    if sidecar is not None:
+        (tmp_path / "Movie.json").write_text(json.dumps(sidecar))
+    naps = []
+    args = ["--nzb", str(p), "--movie-id", "7", *extra] + (["--dry-run"] if dry else [])
+    clock = iter(range(0, 100000, 5))
+    rc = born.main(args, env=h.env, deps=w.deps, radarrs=[radarr], sleep=naps.append,
+                   clock=lambda: next(clock))
+    return rc, w, naps
+
+
+def test_quality_is_set_after_our_own_rescan_completes(tmp_path, monkeypatch):
+    r = QRadarr()
+    rc, w, naps = qmain(tmp_path, monkeypatch, r)
+    assert rc == 0 and w.importer.calls
+    assert r.posts == [("/api/v3/command", {"name": "RescanMovie", "movieId": 7})] and naps == [5.0]
+    (path, body), = r.puts
+    assert path == "/api/v3/moviefile/11" and body["quality"] == REL["quality"]
+    assert body["releaseGroup"] == "GRP" and body["edition"] == "x"  # empty values are not applied
+
+
+def test_no_sidecar_sets_nothing(tmp_path, monkeypatch, caplog):
+    r = QRadarr()
+    rc, w, _ = qmain(tmp_path, monkeypatch, r, sidecar=None)
+    assert rc == 0 and w.importer.calls and not r.posts and not r.puts
+    assert "quality not set" in caplog.text
+
+
+@pytest.mark.parametrize("kw", [{"statuses": ["failed"]}, {"statuses": ["queued"]},
+                                {"put_error": "ArrError"}])
+def test_a_failed_quality_step_returns_3_and_keeps_the_import(tmp_path, monkeypatch, kw):
+    from offload import register
+    if kw.get("put_error"):
+        kw = {"put_error": register.ArrError("arr status 500")}
+    rc, w, _ = qmain(tmp_path, monkeypatch, QRadarr(**kw))
+    assert rc == 3 and len(w.importer.calls) == 1
+    assert w.db.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 2
+
+
+def test_dry_run_does_not_rescan_or_put(tmp_path, monkeypatch):
+    r = QRadarr()
+    rc, w, _ = qmain(tmp_path, monkeypatch, r, dry=True)
+    assert rc == 0 and not r.posts and not r.puts
+
+
+def test_release_json_overrides_the_sidecar(tmp_path, monkeypatch):
+    import json
+    other = {"quality": {"quality": {"id": 7, "name": "Bluray-1080p"}}}
+    (tmp_path / "other.json").write_text(json.dumps(other))
+    r = QRadarr()
+    rc, _, _ = qmain(tmp_path, monkeypatch, r, "--release-json", str(tmp_path / "other.json"))
+    assert rc == 0 and r.puts[0][1]["quality"] == other["quality"]

@@ -13,6 +13,10 @@ tierfs through AltMount. `python -m offload.born --nzb PATH --movie-id N [--dry-
    (`substitute._unproven`). Kept identity check: `name_change` (same Plex item). Skipped: none
    else in `_build` assumes the same release or quality.
 3. `_complete` asks Radarr to rescan the movie (the same RescanMovie a substitute sends).
+4. The upgraded file keeps the old name, so Radarr's moviefile would still show the old quality.
+   After a good import `_set_quality` sends its own RescanMovie (queued behind the one above),
+   waits for it, then writes the release's quality (the `--release-json` file, or the NZB's
+   `.json` sidecar) onto the moviefile. A failure there ends the run with 3.
 
 The middle is not hashed unless TIERING_BORN_HASH=1 (see `substitute.born_hash`). Movies only.
 """
@@ -20,10 +24,12 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import logging
 import os
 import re
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 from . import ops, paths, register, state as st, substitute as sub
@@ -100,12 +106,46 @@ def born_import(db, raw: bytes, title: str, movie: dict, pairs, d: sub.Deps, *, 
     return ops.Result(res.ok, "offloaded" if res.ok else None, 0, f"imported as {id}" if res.ok else res.reason)
 
 
-def main(argv=None, env=None, deps=None, radarrs=None) -> int:
+_DONE = ("completed", "failed", "aborted")
+
+
+def _set_quality(c, movie_id: int, rel: dict, sleep, clock, timeout: float = 600.0, every: float = 5.0) -> str | None:
+    """Rescan the movie, wait for that command, then put `rel`'s non-empty values on its moviefile.
+    None when done, else a short reason (no titles or paths)."""
+    try:
+        cid = (c.post("/api/v3/command", {"name": "RescanMovie", "movieId": movie_id}) or {}).get("id")
+        if cid is None:
+            return "rescan command not accepted"
+        end = clock() + timeout
+        while True:
+            status = (c.get(f"/api/v3/command/{cid}") or {}).get("status")
+            if status in _DONE:
+                break
+            if clock() >= end:
+                return "rescan timed out"
+            sleep(every)
+        if status != "completed":
+            return f"rescan {status}"
+        fid = (c.get(f"/api/v3/movie/{movie_id}").get("movieFile") or {}).get("id")  # a rescan can change it
+        if fid is None:
+            return "the movie has no file after the rescan"
+        mf = c.get(f"/api/v3/moviefile/{fid}")
+        mf.update({k: v for k, v in rel.items() if v})
+        c.put(f"/api/v3/moviefile/{fid}", mf)
+        log.info("movie %s: quality set to %s", movie_id, (mf.get("quality") or {}).get("quality", {}).get("name"))
+    except (register.ArrError, AttributeError, TypeError) as ex:
+        return f"{type(ex).__name__} {ex}" if isinstance(ex, register.ArrError) else "unexpected Radarr answer"
+    return None
+
+
+def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=time.monotonic) -> int:
     ap = argparse.ArgumentParser(prog="offload.born", description=__doc__.split("\n")[0])
     ap.add_argument("--nzb", required=True)
     ap.add_argument("--movie-id", type=int, required=True)
     ap.add_argument("--radarr", type=int, default=0,
                     help="index in TIERING's RADARR_URL list; movie ids are per instance")
+    ap.add_argument("--release-json", help="Radarr release fields (quality, releaseGroup) for the moviefile; "
+                    "default: the NZB's .json sidecar")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
     e = os.environ if env is None else env
@@ -142,7 +182,24 @@ def main(argv=None, env=None, deps=None, radarrs=None) -> int:
     title = re.sub(r"\.nzb(\.gz)?$", "", os.path.basename(args.nzb), flags=re.I)
     res = born_import(db, raw, title, movie, pairs, d, apply=not args.dry_run)
     log.info("%s%s", "dry run: " if args.dry_run else "", res.reason)
-    return 0 if res.ok else 1
+    if not res.ok:
+        return 1
+    if args.dry_run:
+        return 0
+    rj = args.release_json or re.sub(r"\.nzb(\.gz)?$", "", args.nzb, flags=re.I) + ".json"
+    try:
+        with open(rj) as f:
+            rel = json.load(f)
+        if not isinstance(rel, dict):
+            raise ValueError
+    except (OSError, ValueError):  # missing or unreadable: the import still counts
+        log.warning("quality: no usable release file; quality not set")
+        return 0
+    why = _set_quality(radarrs[0], args.movie_id, rel, sleep, clock)
+    if why:
+        log.error("movie %s imported, quality not set: %s", args.movie_id, why)
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
