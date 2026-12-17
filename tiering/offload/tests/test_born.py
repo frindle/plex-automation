@@ -69,6 +69,15 @@ def test_dry_run_checks_and_changes_nothing(tmp_path, monkeypatch):
     nothing_left(w)
 
 
+def test_a_movie_that_already_has_a_file_is_refused(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch)
+    w.movie["hasFile"] = True
+    r = run(w)
+    assert not r.ok and r.reason == "the movie already has a file"
+    assert not w.importer.calls
+    nothing_left(w)
+
+
 def test_dry_run_from_the_command_line(tmp_path, monkeypatch, caplog):
     from offload import born
     w = born_world(tmp_path, monkeypatch)

@@ -56,6 +56,8 @@ def reject(raw: bytes) -> str | None:
 def born_import(db, raw: bytes, title: str, movie: dict, pairs, d: sub.Deps, *, apply=True) -> ops.Result:
     """Check the NZB and, unless `apply` is off, import it into `movie`'s folder (Radarr's movie
     record). The Result's reason says what was done, or why not."""
+    if movie.get("hasFile"):  # its file would stay beside the new one: replacing it is not built yet
+        return ops.Result(False, None, 0, "the movie already has a file")
     why = reject(raw)
     if why:
         return ops.Result(False, None, 0, f"rejected: {why}")
