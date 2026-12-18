@@ -16,8 +16,9 @@ MOVIES = [f"Movies/Film {c} (200{i})/Film.{c}.200{i}.1080p.WEB-GRP.mkv"
 
 
 def test_a_fifth_of_the_file_stays_local_at_the_front(stack):
-    """The head that stays on disk is 20% of the file, rounded up to a whole chunk."""
-    f = stack.add("m", MOVIES[0], size=120 * S.MIB)
+    """The head that stays on disk is 20% of the file, rounded up to a whole chunk, for a file
+    where 20 % is less than 20 minutes of play (a 60-minute one)."""
+    f = stack.add("m", MOVIES[0], size=120 * S.MIB, minutes=60)
     stack.start()
     stack.wait_state(f, "offloaded", timeout=120)
     row = stack.row(f)
