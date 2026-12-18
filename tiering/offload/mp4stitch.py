@@ -440,17 +440,16 @@ def blockers(path, lo=None, hi=None):
             return "a GOP of %d frames" % max(gl)
         if lo is not None and not (m.moov[1] <= lo or m.moov[0] >= hi):
             return "the moov lies inside the punched range"
+        worst = 0  # the most leading pictures after any sync sample: any of them can be the end of a lost stretch
         for k, s in enumerate(m.sync):
             if lo is not None and not (lo <= m.offs[s] <= hi):  # the GOP at hi: a rebuild ending there joins it
                 continue
             why = _gop_why(m, k)
             if why:
                 return why
-            if k and vt["codec"] == HEVC:  # any of them can be the end of a lost stretch
-                why = _held_why(m, _lead_after(m, s))
-                if why:
-                    return why
-        return None
+            if k and vt["codec"] == HEVC:
+                worst = max(worst, _lead_after(m, s))
+        return _held_why(m, worst) if worst else None  # once: it sorts every decode-time step
     except (ValueError, struct.error, IndexError, sx.Unsupported) as e:
         return "mp4 stitch cannot read (%s)" % (str(e)[:80] or type(e).__name__)
     finally:
