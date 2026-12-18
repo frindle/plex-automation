@@ -112,10 +112,9 @@ MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker chec
 READER_CHECK_TTL = 20.0  # the open-reader scan of a promoting file is reused this long
 WATCHED_TTL = 600.0  # a file counts as watched this long after its last want or live-session sighting
 YIELD_POLL = 0.5  # a paused promote or demote looks this often for the watched promotes to end
-HEAD_FRAC = 0.20  # the head kept on disk is at least this share of the file ...
-HEAD_MIN_S = 1200.0  # ... and at least this much play time (TIERING_HEAD_MIN_S)
+HEAD_FRAC = 0.20  # the head kept on disk is at most this share of the file (the cap) ...
+HEAD_MIN_S = 1200.0  # ... and holds this much play time (TIERING_HEAD_MIN_S), whichever is smaller
 MIN_PLAY_S = 1800.0  # a file with less play time than this stays whole (TIERING_MIN_PLAY_S)
-MIN_OFFLOAD_FRAC = 0.20  # a file whose middle would be under this share of it stays whole
 ATIME_EVERY = 600.0  # whole files are checked for a read this often (a stat of each)
 ATIME_SLACK = 1.0  # an access time this much newer than the one we noted is a read
 # Plex reads a new or replaced file for its own analysis (previews, intro and credits
@@ -4364,20 +4363,17 @@ class Runner:
         return self.counts
 
     def _head_frac(self, row):
-        """The head share for a new offload: max(20 %, TIERING_HEAD_MIN_S of play time), so a
+        """The head share for a new offload: the smaller of 20 % and TIERING_HEAD_MIN_S of play time, so a
         player always starts with that much on local disk. The play time is Plex's, else the
         one Radarr or Sonarr measured from the file (``play_ms``; never a show's listed slot
         length, which runs longer than the file and would shrink the head). (None, why) when
-        neither has one, the file plays under TIERING_MIN_PLAY_S (a half-hour show), or the
-        head would leave too little to offload."""
+        neither has one or the file plays under TIERING_MIN_PLAY_S (a half-hour show)."""
         ms = self.durations.get(row["id"]) or row.get("play_ms")
         if not ms or ms <= 0:
             return None, "no play time from Plex or the arr (the head is sized by it)"
         if ms < self.cfg.min_play_s * 1000.0:
             return None, f"under {self.cfg.min_play_s / 60:.0f} minutes of play"
-        frac = max(HEAD_FRAC, self.cfg.head_min_s * 1000.0 / ms)
-        if frac > 1.0 - MIN_OFFLOAD_FRAC:
-            return None, f"too short for a {self.cfg.head_min_s / 60:.0f}-minute head"
+        frac = min(HEAD_FRAC, self.cfg.head_min_s * 1000.0 / ms)
         return frac, ""
 
     @staticmethod

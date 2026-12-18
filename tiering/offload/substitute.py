@@ -104,6 +104,7 @@ class Deps:
     path_map: object = None
     mount_wait: float = 30.0
     head_frac: float | None = None
+    head_min_s: float = 1200.0  # TIERING_HEAD_MIN_S: a swap keeps this much play time as its head
     clock: Callable = time.time
     spawn: Callable = None  # spawn(fn): run the hash build; default: a daemon thread
     cooldown_s: float = SEARCH_COOLDOWN_S
@@ -772,8 +773,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             _note_import(db, d, remote, id)
         imported.append(remote)
         size = int(d.reader.size(remote))
-        lay = ops.plan_layout(share, size, d.head_frac) if d.head_frac is not None \
-            else ops.plan_layout(share, size)
+        lay = ops.plan_layout(share, size, d.head_frac if d.head_frac is not None
+                              else ops.head_share(row.get("play_ms"), d.head_min_s))
     except Exception as e:  # noqa: BLE001  # import, size, layout, remote faults
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     ext = os.path.splitext(remote)[1]

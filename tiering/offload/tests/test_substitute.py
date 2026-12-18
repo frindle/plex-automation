@@ -447,3 +447,15 @@ def test_hash_build_of_a_row_retired_after_its_last_read_writes_no_hash(tmp_path
     assert w.st.get(w.db, row["id"])["sha256"] == row["sha256"]
     assert man(w, row["id"])["pending"] is True
     assert [e for e in w.st.events(w.db, row["id"]) if e["kind"] == "substitute_hash_failed"]
+
+
+@pytest.mark.parametrize("play_ms,want", [(None, 0.20), (7200 * 1000, 1 / 6), (1500 * 1000, 0.20)])
+def test_a_swap_head_head_is_the_smaller_of_twenty_minutes_and_twenty_percent(tmp_path, monkeypatch, play_ms, want):
+    from offload import ops
+    w = world(tmp_path, monkeypatch)
+    w.st.upsert(w.db, {"id": "aaaaaaaaaaaaaaaa", "play_ms": play_ms})
+    seen = []
+    real = ops.plan_layout
+    monkeypatch.setattr(ops, "plan_layout", lambda lib, size, frac=0.20: seen.append(frac) or real(lib, size, frac))
+    assert w.sub.substitute_release(w.db, w.st.get(w.db, "aaaaaaaaaaaaaaaa"), w.deps).ok
+    assert seen == [pytest.approx(want)]

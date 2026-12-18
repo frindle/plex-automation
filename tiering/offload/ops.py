@@ -155,6 +155,14 @@ def _point(name: str) -> None:
 # layout, ids, atomic writes
 
 
+def head_share(play_ms, head_min_s: float = 1200.0) -> float:
+    """The head share: the smaller of 0.20 and the share that holds head_min_s of play.
+    0.20 when play time is unknown."""
+    if not play_ms or play_ms <= 0:
+        return 0.20
+    return min(0.20, head_min_s * 1000.0 / play_ms)
+
+
 def plan_layout(lib_path, size: int, head_frac: float = 0.20) -> Layout:
     """head_len = ceil(size * head_frac) rounded up to 1 MiB;
     tail_len = 32 MiB + size mod 1 MiB, so the middle is 1 MiB aligned."""
