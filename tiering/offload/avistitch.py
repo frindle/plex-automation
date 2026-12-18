@@ -15,6 +15,7 @@ import bisect
 import concurrent.futures as cf
 import math
 import os
+import sys
 import re
 import struct
 import threading
@@ -501,6 +502,8 @@ def _time_why(m, vol):
 def _unproven(vol, types):
     """shortcut: real-file lab 4 (12-17) passed only Xvid without B-VOPs; B-VOPs (packed or not) and MPEG
     quantization froze. Refused until a lab passes them, then delete this."""
+    if os.environ.get("AVS_LAB_ALLOW"):  # LAB BRANCH ONLY: the diagnosis lab measures the refused classes
+        return None
     if vol["quant_type"]:
         return "MPEG quantization (the live rebuild is not proven on it yet)"
     if "B" in types:
@@ -610,7 +613,8 @@ def _read_packets(path, inc=1):
 
 
 def _enc_cmd(S, ctl, out, bf, vol):
-    return ["vopenc", ctl, out, "bf=%d" % bf, "tb=%d/%d" % (vol["res"], _vop_inc(S.orig, vol))] + S.enc_args
+    return ["vopenc", ctl, out, "bf=%d" % bf, "tb=%d/%d" % (vol["res"], _vop_inc(S.orig, vol))] + S.enc_args + os.environ.get(
+        "AVS_EARGS", "").split()  # LAB BRANCH ONLY
 
 
 def _kept_chunks(f, kept, orig, s, e, tbits):
@@ -625,6 +629,22 @@ def _gop_struct(S, g):
         vol = parse_vol(pre)
         chs = _kept_chunks(f, S.kept, o, iv["s"], iv["e"], vol["tbits"])
     return chs, frame_plan(chs), vol
+
+
+def _dbg(g, pas, n, vol, ty, slots, sizes, budget, q, over, frozen):
+    import json
+    import statistics as st
+    r = {"g": g, "pass": pas, "n": n, "mbs": ((vol["w"] + 15) // 16) * ((vol["h"] + 15) // 16), "frozen": len(frozen)}
+    for t in "IPB":
+        ds = [d for d in range(n) if ty[d] == t and slots[d].coded]
+        if not ds:
+            continue
+        b = sorted(budget[d] for d in ds)
+        rat = sorted(sizes[d] / max(1, budget[d]) for d in ds)
+        r[t] = {"k": len(ds), "over": sum(1 for d in over if ty[d] == t), "budget_p10_50_90": [b[len(b) // 10], b[len(b) // 2], b[len(b) * 9 // 10]],
+                "ours_med": int(st.median(sizes[d] for d in ds)), "ratio_med": round(rat[len(rat) // 2], 2), "ratio_max": round(rat[-1], 2),
+                "q": [min(q[d] for d in ds), max(q[d] for d in ds)], "fz": sum(1 for d in ds if d in frozen)}
+    print("DBG " + json.dumps(r, separators=(",", ":")), file=sys.stderr, flush=True)
 
 
 def _encode_gop(S, g):
@@ -673,6 +693,8 @@ def _encode_gop(S, g):
                 raise sx.ToolError("the VOL and user data are bigger than the keyframe's chunk")
             sizes = [len(vops[d]) for d in range(n)]
             over = [d for d in range(n) if slots[d].coded and sizes[d] > budget[d]]
+            if os.environ.get("AVS_DEBUG"):  # LAB BRANCH ONLY: numbers per pass, no names
+                _dbg(g, pas, n, vol, ty, slots, sizes, budget, q, over, frozen)
             if not over:
                 break
             if pas == HARD_PASSES - 1:
