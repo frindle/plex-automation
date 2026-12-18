@@ -238,8 +238,9 @@ class AviLayout:
     def _load(self):
         h = self._read(0, 12)
         riff_end = min(self.size, 8 + struct.unpack_from("<I", h, 4)[0])
-        if self.size >= riff_end + 12 and self._read(riff_end + (riff_end & 1), 4) == b"RIFF":
-            raise sx.Unsupported("OpenDML (more than one RIFF)")
+        # OpenDML: more RIFF lists (AVIX) follow; idx1 then holds only the first one's chunks, the video's standard
+        # indexes (ix##, found by the super index of its stream header) hold them all
+        self.odml = self.size >= riff_end + 12 and self._read(riff_end + (riff_end & 1), 4) == b"RIFF"
         pos, hdrl, movi, idx = 12, None, None, None
         while pos + 8 <= riff_end:
             cid, sz = struct.unpack("<4sI", self._read(pos, 8))
@@ -253,11 +254,10 @@ class AviLayout:
             elif cid == b"idx1":
                 idx = (pos + 8, end)
             pos = end + (sz & 1)
-        if hdrl is None or movi is None or idx is None:
+        if hdrl is None or movi is None or (idx is None and not self.odml):
             raise sx.Unsupported("no hdrl, movi or idx1")
-        if hdrl[1] - hdrl[0] > 1 << 20 or idx[1] > self.size or hdrl[1] > self.size:
+        if hdrl[1] - hdrl[0] > 1 << 20 or (idx and idx[1] > self.size) or hdrl[1] > self.size:
             raise ValueError("header list or idx1 unreadable")
-        self.moov = (idx[0] - 8, idx[1])  # the index: a punch must leave it on disk (ops.seam_cut)
         self.end = self.size
         b = self._read(hdrl[0], hdrl[1] - hdrl[0])
         self.tracks, self.vtrack = {}, None
@@ -267,6 +267,13 @@ class AviLayout:
         if self.vtrack is None:
             raise sx.Unsupported("no video stream")
         vt = self.tracks[self.vtrack]
+        self.ixstart = None
+        if vt.get("indx") and (self.odml or idx is None):
+            self._load_odml(vt, idx, hdrl[0])
+            return
+        if self.odml:
+            raise sx.Unsupported("OpenDML without a video super index")
+        self.moov = (idx[0] - 8, idx[1])  # the index: a punch must leave it on disk (ops.seam_cut)
         ent = struct.iter_unpack("<4sIII", self._read(idx[0], idx[1] - idx[0]))
         want = {b"%02ddc" % self.vtrack, b"%02ddb" % self.vtrack}
         ents = [e for e in ent if e[0] in want]
@@ -280,13 +287,45 @@ class AviLayout:
             base = 0
         else:
             raise sx.Unsupported("idx1 offsets match no chunk")
-        self.offs = [base + e[2] + 8 for e in ents]
-        self.sizes = [e[3] for e in ents]
-        self.sync = [i for i, e in enumerate(ents) if e[1] & 0x10]
+        self._set([base + e[2] + 8 for e in ents], [e[3] for e in ents], [i for i, e in enumerate(ents) if e[1] & 0x10])
+
+    def _load_odml(self, vt, idx, hdrl0):
+        """chunks from the video's standard indexes: the super index (indx) lists the ix## chunks, each holds
+        entries (offset from its base to the chunk's payload, size; bit 31 of the size set: not a keyframe)"""
+        a, z = (x + hdrl0 for x in vt["indx"])  # offsets in the header list's bytes -> the file's
+        wl, _sub, typ, n, cid = struct.unpack_from("<HBBI4s", self._read(a, 12))
+        want = {b"%02ddc" % self.vtrack, b"%02ddb" % self.vtrack}
+        if wl != 4 or typ != 0 or cid not in want or 24 + 16 * n > z - a:
+            raise sx.Unsupported("a video super index it cannot read")
+        offs, sizes, sync, spans = [], [], [], []
+        for pos, _sz, _dur in struct.iter_unpack("<QII", self._read(a + 24, 16 * n)):
+            name, csz = struct.unpack("<4sI", self._read(pos, 8))
+            if name != b"ix%02d" % self.vtrack or not 24 <= csz <= 1 << 26 or pos + 8 + csz > self.size:
+                raise ValueError("a super index entry that is not the video's index")
+            body = self._read(pos + 8, csz)
+            wl, _sub, typ, k, cid, base = struct.unpack_from("<HBBI4sQ", body)
+            if wl != 2 or typ != 1 or cid not in want or 24 + 8 * k > csz:
+                raise sx.Unsupported("a video index of a kind it cannot read")
+            for off, size in struct.iter_unpack("<II", body[24:24 + 8 * k]):
+                if not size >> 31:
+                    sync.append(len(offs))
+                offs.append(base + off)
+                sizes.append(size & 0x7fffffff)
+            spans.append((pos, pos + 8 + csz + (csz & 1)))
+        if not offs or self._read(offs[0] - 8, 4) not in want:
+            raise sx.Unsupported("the video index offsets match no chunk")
+        self.ixstart = min(s0 for s0, _e in spans)
+        # the indexes sit after the chunks of their RIFF: a punch must leave them, and everything past the first, on disk
+        self.moov = (min(self.ixstart, idx[0] - 8) if idx else self.ixstart, max(max(e for _s, e in spans), idx[1] if idx else 0))
+        self._set(offs, sizes, sync)
+
+    def _set(self, offs, sizes, sync):
+        vt = self.tracks[self.vtrack]
+        self.offs, self.sizes, self.sync = offs, sizes, sync
         self.syncset = set(self.sync)
         self.timescale = vt["rate"]
         self.scale = sx.NS / self.timescale  # ns per tick, as MkvLayout's
-        self.dts = [vt["start"] + i * vt["tick"] for i in range(len(ents))]
+        self.dts = [vt["start"] + i * vt["tick"] for i in range(len(offs))]
         self.cts = self.dts
         self.duration = self.dts[-1] + vt["tick"]
 
@@ -294,8 +333,8 @@ class AviLayout:
         t = dict(number=n, type=0, codec="avi:?", lang="und", private=b"", entries=1)
         for cid, a, z in _kids(b, lo, hi):
             if cid == b"indx":
-                raise sx.Unsupported("OpenDML index")
-            if cid == b"strh":
+                t["indx"] = (a, z)
+            elif cid == b"strh":
                 kind = b[a:a + 4]
                 sc, rate, start = struct.unpack_from("<III", b, a + 20)
                 t.update(type=1 if kind == b"vids" else 2 if kind == b"auds" else 0, tick=sc, rate=rate, start=start,
@@ -314,7 +353,7 @@ class AviLayout:
 
     def vcues(self):
         """[(display ticks, offset)] of the video's keyframes, as MkvLayout's cue clusters"""
-        return [(self.cts[i], self.offs[i]) for i in self.sync]
+        return [(self.cts[i], self.offs[i]) for i in self.sync if self.ixstart is None or self.offs[i] < self.ixstart]
 
     def index_at(self, pos):
         """index of the video chunk whose payload starts at pos"""
@@ -524,6 +563,8 @@ def blockers(path, lo=None, hi=None):
         return "avi stitch cannot read (%s)" % (str(e)[:80] or type(e).__name__)
     try:
         vt = m.tracks[m.vtrack]
+        # DIV3 (msmpeg4v3) stays refused: its key frame ends in a 17-bit extension header (the rounding flip-flop) that
+        # libavcodec reads only when 17..24 bits follow the picture, so the frame cannot be padded to its slot
         if vt["codec"] != MPEG4:
             return "video codec %s" % vt["codec"]
         n = len(m.offs)
