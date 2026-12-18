@@ -32,6 +32,9 @@ MAX_GOP = 600  # frames; a longer GOP is one encode too long to hold
 MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen (a plain b: dropped)
 LATE_QP = 40  # but a P or B under this QP takes bigger QP jumps first: soft frames look better than a frozen picture
 SPREAD_PASS = 6  # from this encode a frame still too big freezes the rest of its GOP: a freeze can push the frames after it over
+LATE_BUMP = 2  # from the fifth encode, while any frame is too big, every other frame's QP also rises this much: one frame's raise
+# makes the frames that refer to it bigger, so frames once in their slots went over one after another (lab 1815: 1-26 new ones a
+# pass, then 179 and 118 frames frozen); a GOP-wide raise shrinks them all together, so nothing a raise touches grows
 HARD_PASSES = 9  # then a plain b still too big is dropped (filler only); anything else fails the GOP
 ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is hung, not slow: a failed encode, tried again
 FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
@@ -674,8 +677,8 @@ def _encode_gop(S, g):
     """(the GOP's samples in decode order, each exactly its slot's size; report). Raised QP where a frame is
     too big; a frame whose size will not fall gets a bigger QP jump; one still too big after MAX_PASSES (or at QP 51) is frozen: it and the
     frames since the anchor before it show that anchor's picture (cheap to code: nothing changes); from
-    SPREAD_PASS the rest of the GOP with it. A P or B under LATE_QP takes bigger jumps first, until two encodes
-    before the last. A plain b still too big after MAX_PASSES is dropped instead: nothing refers to it, so the
+    SPREAD_PASS the rest of the GOP with it. A P or B under LATE_QP takes bigger jumps first, until the encode
+    before the last. From the fifth encode the QP of every frame not too big rises LATE_BUMP a pass as well. A plain b still too big after MAX_PASSES is dropped instead: nothing refers to it, so the
     player holds the picture before for that one frame (jobs 1788/1791: a frozen b 10 bytes over its 180-byte
     slot froze the 234 frames after it)."""
     iv, o, codec = S.ivs[g], S.orig, S.vt["codec"]
@@ -763,7 +766,7 @@ def _encode_gop(S, g):
                 elif ty[r] == "b" and (pas + 1 >= MAX_PASSES or r in frozen or (stuck and qp[r] >= 51)):
                     dropped.add(r)
                     qp[r] = 51  # its bytes are thrown away: the cheapest encode
-                elif (pas + 1 >= MAX_PASSES and qp[r] >= LATE_QP) or pas + 3 >= HARD_PASSES or (stuck and qp[r] >= 51):
+                elif (pas + 1 >= MAX_PASSES and qp[r] >= LATE_QP) or pas + 2 >= HARD_PASSES or (stuck and qp[r] >= 51):
                     a0 = max(x for x in anchors if x < r)
                     for x in range(a0 + 1, n if pas + 1 >= SPREAD_PASS else r + 1):
                         frozen.setdefault(x, a0)
@@ -773,8 +776,9 @@ def _encode_gop(S, g):
                     # then frozen); a bigger jump looks better than a frozen frame, which only comes once passes run out
                     step = max(1, math.ceil(_qp_step(sizes[j], slot[j])))
                     qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck or pas + 1 >= MAX_PASSES else step))
+            late = pas + 2 >= MAX_PASSES
             over_p = [rank[D[j]] for j in over if ty[rank[D[j]]] == "P"]
-            if over_p:
+            if over_p and not late:  # late, the GOP-wide raise below covers them
                 # later anchors refer back through this P: each grows next pass, one per pass, until passes run out
                 # (job 1574: P38, P42, P45, P48, P52, P56 each over at their first QP 24, then 37 frames frozen)
                 hit = {rank[D[j]] for j in over}
@@ -783,9 +787,14 @@ def _encode_gop(S, g):
                         qp[x] = min(51, qp[x] + 1)
             was_over.update(rank[D[j]] for j in over)
             for j in set(range(n)) - set(over):
+                r = rank[D[j]]
+                if r in frozen:
+                    continue
+                if late:  # GOP-wide, never lowered: a lowered frame swings back over, and its raise ripples like any other
+                    qp[r] = min(51, qp[r] + LATE_BUMP)
                 # never lower a frame that has been too big: it swings back over (job 1572: P11 23->26->23, over at 23 three times)
-                if sizes[j] < 0.5 * slot[j] and rank[D[j]] not in frozen and rank[D[j]] not in was_over:
-                    qp[rank[D[j]]] = max(10, qp[rank[D[j]]] + round(_qp_step(sizes[j], slot[j]) / 2))
+                elif sizes[j] < 0.5 * slot[j] and r not in was_over:
+                    qp[r] = max(10, qp[r] + round(_qp_step(sizes[j], slot[j]) / 2))
             last = {j: sizes[j] for j in over}  # stuck: over again and no 3% smaller for the higher QP
     finally:
         for x in (qpf, es, base + ".err"):

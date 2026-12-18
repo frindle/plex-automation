@@ -8,7 +8,7 @@ import pytest
 from tiering.offload import ops
 from tiering.offload import runner as rn
 from tiering.offload import stitch as sx
-from tiering.offload.tests.test_ops import ID, Env, _punch_supported
+from tiering.offload.tests.test_ops import Env, _punch_supported
 from tiering.offload.tests.test_stitch import make_mkv
 
 
