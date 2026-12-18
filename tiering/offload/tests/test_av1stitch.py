@@ -304,3 +304,15 @@ def test_an_av1_file_no_encoder_here_matches_stays_local(av1_ffmpeg, tmp_path):
     why = st.rebuild_blockers(orig)
     assert why.startswith("no AV1 encoder here writes its sequence header (libsvtav1 preset 10: ")
     assert "separate_uv_delta_q" in why and "libaom-av1: " in why and "libsvtav1 preset 2: " in why
+
+
+def test_an_av1_original_no_encoder_here_matches_is_refused_for_every_release(av1_ffmpeg, tmp_path):
+    # OrigRefuse: the live stitch does not retry it nor try the next release (no release changes the original's header)
+    if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
+        pytest.skip("no librav1e")
+    orig, donor, out = str(tmp_path / "rav1e.mkv"), str(tmp_path / "donor.mkv"), str(tmp_path / "out")
+    _ff(*SRC, "-pix_fmt", "yuv420p10le", "-c:v", "librav1e", "-speed", "10", "-qp", "100", "-g", str(FPS), "-c:a", "ac3", orig)
+    _ff(*SRC, *DONORS["sdr"], "-c:a", "ac3", donor)
+    code = st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", out])
+    rep = json.load(open(out + "/report.json"))
+    assert code == 4 and rep["result"].startswith("refused: no AV1 encoder here writes the original's sequence header ("), rep
