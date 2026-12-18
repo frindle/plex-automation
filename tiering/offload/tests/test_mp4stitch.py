@@ -63,6 +63,44 @@ def test_relay_freezes_and_greys_frames():
         m4._relay(src, io.BytesIO(), 5, {}, set(), 1)  # the decode gave fewer frames than asked
 
 
+def test_relay_pick_list_repeats_and_skips_frames():
+    hdr = b"YUV4MPEG2 W2 H2 F24:1 C420jpeg\n"
+    frames = [bytes([i]) * 6 for i in (10, 20, 30, 40, 50)]
+    mk = lambda: io.BytesIO(hdr + b"".join(b"FRAME\n" + f for f in frames))  # noqa: E731
+    dst = io.BytesIO()
+    m4._relay(mk(), dst, 5, {3: 2}, {4}, 1, [0, 0, 2, 3, 4])  # frame 1 skipped, frame 0 repeated
+    out = dst.getvalue()[len(hdr):].split(b"FRAME\n")[1:]
+    assert out == [frames[0], frames[0], frames[2], frames[2], b"\x80" * 6]  # rank 3 frozen to rank 2, rank 4 grey
+    with pytest.raises(st.ToolError):
+        m4._relay(mk(), io.BytesIO(), 3, {}, set(), 1, [0, 2, 5])  # frame 5 is past the end
+
+
+def test_pick_frames_identity_for_even_gop_and_nearest_for_vfr():
+    fr = 24000 / 1001
+    assert m4._pick_frames([r / fr for r in range(6)], fr) == list(range(6))
+    # 1001/24000 steps, then 1001/30000: the faster stretch's frames fall nearer to every frame of the 24 decode
+    T, t = [], 0.0
+    for d in [1001 / 24000] * 3 + [1001 / 30000] * 3:
+        T.append(t)
+        t += d
+    k = m4._pick_frames(T, fr)
+    assert k[:3] == [0, 1, 2] and k == sorted(k) and k[-1] == round((T[-1] - T[0]) * fr)
+
+
+def _dts_lay(steps):
+    dts = [0]
+    for d in steps:
+        dts.append(dts[-1] + d)
+    return SimpleNamespace(dts=dts, offs=list(dts))
+
+
+def test_vfr_is_not_refused_but_non_increasing_decode_times_are():
+    vfr = _dts_lay([1001] * 50 + [800] * 50)
+    assert m4._is_vfr(vfr) and m4._timing_why(vfr) is None
+    assert not m4._is_vfr(_dts_lay([1001] * 100))
+    assert m4._timing_why(_dts_lay([1001] * 50 + [0] + [1001] * 49)) == "decode times that do not increase"
+
+
 def test_open_layout_sends_mp4_to_mp4stitch(tmp_path):
     p = tmp_path / "a.mp4"
     p.write_bytes(b"\0\0\0\x18ftypisom" + b"\0" * 64)

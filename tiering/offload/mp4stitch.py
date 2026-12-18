@@ -344,6 +344,27 @@ def _gop_why(m, k, nal=True):
     return None
 
 
+def _is_vfr(m):
+    """True when the video's decode-time steps are not (nearly) all one value"""
+    n = len(m.offs)
+    d = [m.dts[i + 1] - m.dts[i] for i in range(n - 1)]
+    dmed = sorted(d)[len(d) // 2]
+    return dmed <= 0 or sum(1 for x in d if abs(x - dmed) > max(1, dmed // 50)) > n // 1000 + 2
+
+
+def _timing_why(m):
+    """why the sample times cannot be mapped onto a replacement's frames, or None"""
+    if any(m.dts[i + 1] <= m.dts[i] for i in range(len(m.offs) - 1)):
+        return "decode times that do not increase"
+    return None
+
+
+def _pick_frames(T, fr):
+    """for each display rank (times T, ascending) the index of the nearest frame of a decode at rate fr that
+    starts at T[0]"""
+    return [max(0, round((t - T[0]) * fr)) for t in T]
+
+
 def blockers(path, lo=None, hi=None):
     """Why a live rebuild could not fill a lost stretch of this MP4, or None when it can. With lo and hi
     only the GOPs in the punched range [lo, hi) are read."""
@@ -381,10 +402,9 @@ def blockers(path, lo=None, hi=None):
             return "empty video samples"
         if sum(1 for _d, mt in vt["edits"] if mt != -1) > 1:
             return "an edit list of more than one part"
-        d = [m.dts[i + 1] - m.dts[i] for i in range(n - 1)]
-        dmed = sorted(d)[len(d) // 2]
-        if dmed <= 0 or sum(1 for x in d if abs(x - dmed) > max(1, dmed // 50)) > n // 1000 + 2:
-            return "variable frame rate"
+        why = _timing_why(m)
+        if why:
+            return why
         gl = [b - a for a, b in zip(m.sync, m.sync[1:] + [n])]
         if max(gl) > MAX_GOP:
             return "a GOP of %d frames" % max(gl)
@@ -482,15 +502,16 @@ def _enc_cmd(S, qpf, out, bf):
                                                  "--scenecut", "0", "--b-pyramid", "normal", "--quiet", "-"]
 
 
-def _dec_cmd(S, ss, n):
+def _dec_cmd(S, ss, n, fps=None):
+    v = dict(S.v, fps=fps) if fps else S.v  # a copy: S.v is shared by the GOPs encoding side by side
     return ["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.6f" % max(0.0, ss), "-i", S.repl, "-map", "0:v:0", "-an",
-            "-sn", "-dn", "-vf", sx.video_filter(S.v), "-frames:v", str(n), "-pix_fmt", S.v["pix_fmt"], "-strict", "-1",
+            "-sn", "-dn", "-vf", sx.video_filter(v), "-frames:v", str(n), "-pix_fmt", S.v["pix_fmt"], "-strict", "-1",
             "-f", "yuv4mpegpipe", "-"]
 
 
-def _relay(src, dst, n, frozen, grey, bps):
+def _relay(src, dst, n, frozen, grey, bps, pick=None):
     """n frames of a y4m stream from src to dst; a frozen display rank gets its anchor's picture, a grey one
-    flat grey"""
+    flat grey. With pick, rank r gets decoded frame pick[r] (repeated or skipped as needed), else frame r"""
     hdr = src.readline()
     m = re.search(rb" W(\d+) H(\d+)", hdr)
     if not hdr.startswith(b"YUV4MPEG2") or not m:
@@ -498,10 +519,13 @@ def _relay(src, dst, n, frozen, grey, bps):
     fsz = int(m[1]) * int(m[2]) * 3 // 2 * bps
     dst.write(hdr)
     held, keep = {}, set(frozen.values())
+    cur, buf = -1, b""
     for r in range(n):
-        buf = src.read(fsz) if src.readline().startswith(b"FRAME") else b""
-        if len(buf) != fsz:
-            raise sx.ToolError("the decode ended at frame %d of %d" % (r, n))
+        while cur < (r if pick is None else pick[r]):
+            buf = src.read(fsz) if src.readline().startswith(b"FRAME") else b""
+            if len(buf) != fsz:
+                raise sx.ToolError("the decode ended at frame %d of %d" % (cur + 1, n))
+            cur += 1
         if r in grey:
             buf = (b"\x80" if bps == 1 else b"\x00\x02") * (fsz // bps)
         elif r in frozen:
@@ -511,14 +535,14 @@ def _relay(src, dst, n, frozen, grey, bps):
         dst.write(b"FRAME\n" + buf)
 
 
-def _run_pair(dec, enc, n, frozen, grey, bps, err_path):
+def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None):
     """decode | relay | encode; ToolError with the tools' last words when any part fails"""
     why = None
     with open(err_path, "wb") as err:
         d = subprocess.Popen(dec, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
         e = subprocess.Popen(enc, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
         try:
-            _relay(d.stdout, e.stdin, n, frozen, grey, bps)
+            _relay(d.stdout, e.stdin, n, frozen, grey, bps, pick)
             e.stdin.close()
             if e.wait() != 0:
                 why = "%s exited %d" % (enc[0], e.returncode)
@@ -595,7 +619,12 @@ def _encode_gop(S, g):
         seed = dict(S.qp_seed)
     qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
     frozen, grey, last, was_over = {}, set(), {}, set()
-    ss = o.cts[iv["s"]] / o.timescale + S.clk + S.voff - 0.3 / S.fr_r
+    ss, nf, fps, pick = o.cts[iv["s"]] / o.timescale + S.clk + S.voff - 0.3 / S.fr_r, n, None, None
+    if S.vfr:  # each display rank takes the replacement's frame nearest its own time
+        T = [c / o.timescale + S.clk + S.voff for c in sorted(o.cts[i] for i in D)]
+        fps = S.fr_dec
+        ss, pick = T[0] - 0.3 / float(fps), _pick_frames(T, float(fps))
+        nf = pick[-1] + 1
     base = os.path.join(S.work, "g%d" % g)
     qpf, es = base + ".qp", base + (".hevc" if codec == HEVC else ".264")
     bf, bps = _longest_run(ty), 2 if S.v["pix_fmt"] == "yuv420p10le" else 1
@@ -604,7 +633,7 @@ def _encode_gop(S, g):
         for pas in range(HARD_PASSES):
             with open(qpf, "w") as f:
                 f.writelines("%d %s %d\n" % (r, ty[r], qp[r]) for r in range(n))
-            _run_pair(_dec_cmd(S, ss, n), _enc_cmd(S, qpf, es, bf), n, frozen, grey, bps, base + ".err")
+            _run_pair(_dec_cmd(S, ss, nf, fps), _enc_cmd(S, qpf, es, bf), n, frozen, grey, bps, base + ".err", pick)
             with open(es, "rb") as f:
                 aus = _split_aus(f.read(), codec)
             if len(aus) != n:
@@ -744,6 +773,13 @@ def _plan(orig, a, rep, work):
         rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
             rv.get("color_transfer"), ovs.get("color_transfer")))
     fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
+    vfr = _is_vfr(orig)
+    try:
+        fr_dec = Fraction(rv.get("r_frame_rate") or "0/1")
+    except (ValueError, ZeroDivisionError):
+        fr_dec = Fraction(0)
+    if not 0 < fr_dec <= 120:
+        fr_dec = fps
     # how the original goes on at B: an IDR, or a CRA marked BLA (its sample's NAL header patched in place)
     n = len(orig.offs)
     after_v = [(orig.cts[i], orig._read(orig.offs[i], orig.sizes[i])) for i in range(ib, min(ib + 8, n))]
@@ -760,7 +796,7 @@ def _plan(orig, a, rep, work):
     return SimpleNamespace(
         mp4=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
-        chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, kept=kept, repl=repl,
+        chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
         preset=PRESET[codec], flags=_flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps,
         pid=sx.pick_ps_ids(codec, ps), qp_seed={}, lock=threading.Lock(), placed_v=[],
         strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": []}})
