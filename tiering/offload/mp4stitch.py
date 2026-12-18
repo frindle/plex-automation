@@ -706,6 +706,7 @@ def _encode_gop(S, g):
     qpf, es = base + ".qp", base + (".hevc" if codec == HEVC else ".264")
     bf, bps = _longest_run(ty), 2 if S.v["pix_fmt"] == "yuv420p10le" else 1
     t0 = time.monotonic()
+    old = os.environ.get("MP4S_FIT_OLD") == "1"  # lab only: the fit loop before a3c24d2
     try:
         for pas in range(HARD_PASSES):
             with open(qpf, "w") as f:
@@ -775,7 +776,7 @@ def _encode_gop(S, g):
                 elif ty[r] == "b" and (pas + 1 >= MAX_PASSES or r in frozen or (stuck and qp[r] >= 51)):
                     dropped.add(r)
                     qp[r] = 51  # its bytes are thrown away: the cheapest encode
-                elif (pas + 1 >= MAX_PASSES and qp[r] >= LATE_QP) or pas + 2 >= HARD_PASSES or (stuck and qp[r] >= 51):
+                elif (pas + 1 >= MAX_PASSES and qp[r] >= LATE_QP) or pas + (3 if old else 2) >= HARD_PASSES or (stuck and qp[r] >= 51):
                     a0 = max(x for x in anchors if x < r)
                     for x in range(a0 + 1, n if pas + 1 >= SPREAD_PASS else r + 1):
                         frozen.setdefault(x, a0)
@@ -785,7 +786,7 @@ def _encode_gop(S, g):
                     # then frozen); a bigger jump looks better than a frozen frame, which only comes once passes run out
                     step = max(1, math.ceil(_qp_step(sizes[j], slot[j])))
                     qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck or pas + 1 >= MAX_PASSES else step))
-            late = pas + 2 >= MAX_PASSES
+            late = pas + 2 >= MAX_PASSES and not old
             over_p = [rank[D[j]] for j in over if ty[rank[D[j]]] == "P"]
             if over_p and not late:  # late, the GOP-wide raise below covers them
                 # later anchors refer back through this P: each grows next pass, one per pass, until passes run out
