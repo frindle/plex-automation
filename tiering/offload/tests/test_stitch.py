@@ -113,11 +113,11 @@ DEFAULT_TRACKS = (_track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, dd=41708333)
                   + _track(2, 2, "A_EAC3", lang="fre", ch=6) + _track(3, 17, "S_TEXT/UTF8", lang="eng"))
 
 
-def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True):
+def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=None):
     ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
     info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", 8000.0)))
     tracks = st.element(st.TRACKS, tracks_body)
-    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
+    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, vdata or b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
                 for i in range(n_clusters)]
     # SeekHead and Cues have fixed sizes, so positions can be computed with placeholders
     def seek(eid, pos):
@@ -193,7 +193,8 @@ def test_parse_tracks_reads_the_bit_depth(tmp_path):
 @pytest.mark.parametrize("body,cues,why", [
     (DEFAULT_TRACKS, True, None),
     (_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=16), True, None),
-    (_track(1, 1, "V_AV1", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "video codec V_AV1"),
+    (_track(1, 1, "V_AV1", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "AV1 key frame cannot be read"),
+    (_track(1, 1, "V_VP9", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "video codec V_VP9"),
     (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_VORBIS", ch=2), True,
      "no encoder for audio A_VORBIS"),
     (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=20), True,

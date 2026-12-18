@@ -184,14 +184,17 @@ def open_gpus(codec: str) -> tuple:
 def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
     """(encoder, preset): the GPU's when ffmpeg can open it now, else the CPU's at a fast preset."""
     hevc = codec == "V_MPEGH/ISO/HEVC"
+    fam = "av1" if codec == "V_AV1" else "hevc" if hevc else "h264"
     hit = _ENC_CACHE.get(codec)
     if hit is None or now() - hit[0] >= ENC_RECHECK_S:
         if os.environ.get("TIERING_GPU_LIBS") and gpu_setup.missing():
             gpu_setup.prepare(os.environ, log.warning)  # nvidia-uvm loaded after tiering started: make its nodes now
-        gpus = [("hevc_nvenc" if hevc else "h264_nvenc", [], [])] + (
-            [("hevc_qsv", sx.qsv_device_args(), ["-pix_fmt", "nv12"])] if hevc and sx.qsv_on() else [])
+        gpus = [(fam + "_nvenc", [], [])] + (
+            [(fam + "_qsv", sx.qsv_device_args(), ["-pix_fmt", "nv12"])] if fam != "h264" and sx.qsv_on() else [])
         found, opened = None, []
-        for gpu, pre, post in gpus:  # the fastest first; the one that keeps the original's SPS is found in share_sps
+        # the fastest first; the one that keeps the original's SPS is found in share_sps (AV1: stitch.av1_fit,
+        # which also picks libsvtav1's preset)
+        for gpu, pre, post in gpus:
             try:
                 ok = run(["ffmpeg", "-nostdin", "-v", "error"] + pre + [
                     "-f", "lavfi", "-i", "color=s=256x144:d=0.2"] + post + [
@@ -202,7 +205,7 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
                 found = found or gpu
                 opened.append(gpu)
         _GPUS[codec] = tuple(opened)
-        hit = _ENC_CACHE[codec] = (now(), (found, None) if found else
+        hit = _ENC_CACHE[codec] = (now(), (found, None) if found else ("libsvtav1", None) if fam == "av1" else
                                    (("libx265", X265_LIVE_PRESET) if hevc else ("libx264", "veryfast")))
     return hit[1]
 
@@ -903,10 +906,10 @@ class Rescue:
                 except _GpuGaveUp as e:
                     # the GPU cannot encode this file now (its sessions are taken, or the format is
                     # not one it takes): the CPU encoder plans the stretch again (the pieces built stay)
-                    cpu = "libx265" if "hevc" in str(e) else "libx264"
+                    cpu = "libsvtav1" if "av1" in str(e) else "libx265" if "hevc" in str(e) else "libx264"
                     log.warning("live stitch of %s: the GPU encode failed; the CPU (%s) takes over",
                                 self.id[:8], cpu)
-                    self._enc = (cpu, X265_LIVE_PRESET if cpu == "libx265" else "veryfast")
+                    self._enc = (cpu, {"libx265": X265_LIVE_PRESET, "libx264": "veryfast"}.get(cpu))
                     self._again_state(job)
                 except (_Stopped, RescueError):
                     raise  # closed, or a fault of the stretch's layout no release changes
