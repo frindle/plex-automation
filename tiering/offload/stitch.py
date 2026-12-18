@@ -1789,7 +1789,7 @@ def av1_fit(v, seq, tries, tmp, run=None):
                 w = _AV1_FIT[key] = av1_seq_why(v["av1"], av1_orig(m.tracks[m.vtrack]["private"], pk[0][3])[2])
             except (ToolError, OSError) as e:  # the encoder refused the settings, or the GPU is busy: the next try
                 w = ["the encode failed: %s" % str(e)[-120:]]
-            except (Unsupported, IndexError) as e:
+            except (Unsupported, ValueError, IndexError) as e:  # what av1_ours catches on the same parse
                 w = [str(e) or "nothing encoded"]
             finally:
                 _rm_quiet(out)
