@@ -71,6 +71,9 @@ def test_relay_pick_list_repeats_and_skips_frames():
     m4._relay(mk(), dst, 5, {3: 2}, {4}, 1, [0, 0, 2, 3, 4])  # frame 1 skipped, frame 0 repeated
     out = dst.getvalue()[len(hdr):].split(b"FRAME\n")[1:]
     assert out == [frames[0], frames[0], frames[2], frames[2], b"\x80" * 6]  # rank 3 frozen to rank 2, rank 4 grey
+    dst = io.BytesIO()
+    m4._relay(mk(), dst, 3, {1: 0}, {0}, 1, [0, 0, 0])  # a repeat after a grey or frozen rank is the decoded frame
+    assert dst.getvalue()[len(hdr):].split(b"FRAME\n")[1:] == [b"\x80" * 6, b"\x80" * 6, frames[0]]
     with pytest.raises(st.ToolError):
         m4._relay(mk(), io.BytesIO(), 3, {}, set(), 1, [0, 2, 5])  # frame 5 is past the end
 

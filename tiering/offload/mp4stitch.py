@@ -526,13 +526,14 @@ def _relay(src, dst, n, frozen, grey, bps, pick=None):
             if len(buf) != fsz:
                 raise sx.ToolError("the decode ended at frame %d of %d" % (cur + 1, n))
             cur += 1
+        out = buf  # buf stays the decoded frame: a repeated pick must not repeat a grey or frozen picture
         if r in grey:
-            buf = (b"\x80" if bps == 1 else b"\x00\x02") * (fsz // bps)
+            out = (b"\x80" if bps == 1 else b"\x00\x02") * (fsz // bps)
         elif r in frozen:
-            buf = held[frozen[r]]
+            out = held[frozen[r]]
         if r in keep:
-            held[r] = buf
-        dst.write(b"FRAME\n" + buf)
+            held[r] = out
+        dst.write(b"FRAME\n" + out)
 
 
 def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None):
