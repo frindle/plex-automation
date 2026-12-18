@@ -539,7 +539,7 @@ def _enc_cmd(S, qpf, out, bf, lead=0, keyint=-1):
         for x in sx.x265_threads():
             k, val = x.split("=")
             cmd += ["--" + k, val]
-        return cmd
+        return cmd + os.environ.get("MP4S_X265_EXTRA", "").split()  # lab only
     # x264's CQP mode resets qpmin/qpmax to [qp - 6log2(ipratio), qp + 6log2(pbratio)] (23..29 at the defaults) and
     # clamps qpfile QPs into it; wide ratios open the full 0..51 (job 1563: 48 of 48 frames at their qpfile QP)
     return ["x264", "--demuxer", "y4m"] + cmd + ["--ipratio", "32", "--pbratio", "32", "--keyint", "infinite",
