@@ -16,7 +16,7 @@
 #define MAXF 100000
 static char ctype[MAXF]; static int cq[MAXF], cord[MAXF], nctl; static float ck[MAXF];
 static AVCodecContext *ctx; static AVPacket *pkt; static FILE *fo;
-static int npkt, nbytes;
+static int npkt, nbytes, mek;  /* mek: LAB BRANCH ONLY (AVS_MEK) */
 
 static void die(const char *what, int err) {
     char b[128] = "";
@@ -44,7 +44,7 @@ static void put32(unsigned v) { fputc(v >> 24, fo); fputc(v >> 16, fo); fputc(v 
 static void me_lambda(void) {
     if (npkt < 1 || npkt >= nctl) return;
     int cur = cord[npkt], prev = cord[npkt - 1], r;
-    if ((r = av_opt_set_int(ctx, "mepc", 256 * cq[cur] / (cq[prev] * ck[prev]) + 0.5, AV_OPT_SEARCH_CHILDREN)) < 0) die("mepc", r);
+    if ((r = av_opt_set_int(ctx, "mepc", 256 * cq[cur] * (mek ? ck[cur] : 1) / (cq[prev] * ck[prev]) + 0.5, AV_OPT_SEARCH_CHILDREN)) < 0) die("mepc", r);
 }
 
 static void drain(void) {
@@ -53,7 +53,8 @@ static void drain(void) {
         char t = '?'; int q = -1; size_t sz;
         const uint8_t *sd = av_packet_get_side_data(pkt, AV_PKT_DATA_QUALITY_STATS, &sz);
         if (sd && sz >= 5) { q = AV_RL32(sd) / FF_QP2LAMBDA; t = av_get_picture_type_char(sd[4]); }
-        fprintf(stderr, "pkt %d pts %lld type %c q %d size %d\n", npkt, (long long)pkt->pts, t, q, pkt->size);
+        fprintf(stderr, "pkt %d pts %lld type %c q %d size %d st %.400s", npkt, (long long)pkt->pts, t, q, pkt->size,
+                ctx->stats_out && *ctx->stats_out ? ctx->stats_out : "-\n");  /* st: LAB BRANCH ONLY (AVS_STATS) */
         put32(pkt->size); fputc(t, fo); put32((unsigned)pkt->pts);
         fwrite(pkt->data, 1, pkt->size, fo);
         npkt++; nbytes += pkt->size;
@@ -124,6 +125,8 @@ int main(int argc, char **argv) {
         if ((r = av_opt_set(ctx, argv[i], eq + 1, AV_OPT_SEARCH_CHILDREN)) < 0) die(argv[i], r);
     }
     ctx->max_b_frames = bf >= 0 ? bf : maxb;
+    if (getenv("AVS_STATS")) ctx->flags |= AV_CODEC_FLAG_PASS1;  /* LAB BRANCH ONLY: per-picture bit split */
+    mek = getenv("AVS_MEK") != NULL;  /* LAB BRANCH ONLY: motion search at the picture's own multiplied lambda */
     if ((r = avcodec_open2(ctx, c, NULL)) < 0) die("avcodec_open2", r);
 
     fo = fopen(argv[2], "wb");

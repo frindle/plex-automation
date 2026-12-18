@@ -652,6 +652,26 @@ def _dbg(g, pas, n, vol, ty, slots, sizes, budget, q, over, frozen):
     print("DBG " + json.dumps(r, separators=(",", ":")), file=sys.stderr, flush=True)
 
 
+def _dbg_over(g, pas, ty, slots, sizes, room, budget, q, lam, over, frozen, mate, corder, errp):
+    """LAB BRANCH ONLY: each VOP over its room, with libavcodec's bit split of it (AVS_STATS) and its neighbours"""
+    import json
+    import re
+    st = {}
+    try:
+        for ln in open(errp, errors="replace"):
+            m = re.match(r"pkt (\d+) .* st (.*)", ln)
+            if m and int(m.group(1)) < len(corder):
+                st[corder[int(m.group(1))]] = {k: int(v) for k, v in re.findall(r"(itex|ptex|mv|misc|icount|skipcount|hbits|fcode|bcode):(-?\d+)", m.group(2))}
+    except OSError:
+        pass
+    for d in over[:6]:
+        m = mate.get(d)
+        r = {"g": g, "pass": pas, "d": d, "t": ty[d], "size": sizes[d], "room": room[d], "budget": budget[d], "q": q[d], "lam": lam[d],
+             "mate": [ty[m], budget[m], sizes[m]] if m is not None else None, "st": st.get(d),
+             "nb": [[ty[x], budget[x], sizes[x], q[x], x in frozen] for x in range(max(0, d - 3), min(len(ty), d + 4)) if x != d]}
+        print("OVR " + json.dumps(r, separators=(",", ":")), file=sys.stderr, flush=True)
+
+
 def _encode_gop(S, g):
     """(the GOP's chunk payloads, each exactly its chunk's size; report). The quantizer of a VOP over its slot
     is raised in proportion. A packed chunk's anchor and B VOP share the chunk's bytes: each may take what the
@@ -710,6 +730,8 @@ def _encode_gop(S, g):
             over = [d for d in range(n) if slots[d].coded and sizes[d] > room[d]]
             if os.environ.get("AVS_DEBUG"):  # LAB BRANCH ONLY: numbers per pass, no names
                 _dbg(g, pas, n, vol, ty, slots, sizes, room, q, over, frozen)
+                if over:
+                    _dbg_over(g, pas, ty, slots, sizes, room, budget, q, lam, over, frozen, mate, corder, base + ".err")
             if not over:
                 break
             if pas == HARD_PASSES - 1:
@@ -734,7 +756,7 @@ def _encode_gop(S, g):
                     lam[d] = LAMS[-1] if pas + 1 >= MAX_PASSES else next(x for x in LAMS if x > lam[d])
                 else:
                     a0 = max(x for x in anchors if x < d)
-                    if last_try or (ty[d] != "B" and pas + 1 >= SPREAD_PASS):
+                    if last_try or (ty[d] != "B" and pas + 1 >= SPREAD_PASS and not os.environ.get("AVS_NOSPREAD")):  # LAB: AVS_NOSPREAD
                         end = n
                     else:  # a B VOP between two anchors of one picture is all skipped blocks: its next anchor freezes too
                         end = min(x for x in anchors if x > d) + 1 if ty[d] == "B" else d + 1
