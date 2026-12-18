@@ -345,3 +345,20 @@ def test_rebuilt_gops_decode_clean(tmp_path, monkeypatch, vopenc_dir, name, bf, 
     errs, low, got = _rebuild(tmp_path, bf, packed, args)
     assert errs == [] and low >= 20
     assert got == why
+
+
+def test_video_align_counts_from_each_files_start_time(tmp_path):
+    """a donor whose first frame is stamped 0.2 s has frames 0.2 s later on its own clock than a plain -ss lands
+    them: the offset the decodes seek by has to count from its start time (lab 14: Xvid rebuilt a frame late)"""
+    o, r = str(tmp_path / "o.mkv"), str(tmp_path / "r.mkv")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=8",
+                    "-c:v", "mpeg4", "-q:v", "2", "-g", "25", o], check=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", o, "-c", "copy", "-output_ts_offset", "0.2", r], check=True)
+    assert float(av.sx.ffprobe_json(r, "-show_entries", "format=start_time")["format"]["start_time"]) == pytest.approx(0.2)
+    voff, margin = av.sx.video_align(o, r, 6.0, 0.0)
+    assert voff == pytest.approx(0.0, abs=1e-3) and margin > 0
+
+    def first(p, ss):
+        return subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % ss, "-i", p, "-frames:v", "1",
+                               "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+    assert first(r, 5.0 + voff) == first(o, 5.0)
