@@ -21,7 +21,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import born, paths, register as reg
+from . import born, newznab, paths, register as reg
 
 log = logging.getLogger(__name__)
 RETRY_AFTER = timedelta(days=14)
@@ -56,7 +56,9 @@ def qual(x):
 
 
 def _fetch(url):
-    return urllib.request.urlopen(url, timeout=120).read()  # the NZB only, small
+    # newznab's User-Agent: indexers behind Cloudflare answer urllib's default with 403 (error 1010)
+    rq = urllib.request.Request(url, headers={"User-Agent": newznab.USER_AGENT})
+    return urllib.request.urlopen(rq, timeout=120).read()  # the NZB only, small
 
 
 def _save(path, data):

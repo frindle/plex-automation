@@ -245,3 +245,20 @@ def test_privacy(world, caplog, capsys):
     assert "born_batch: imported=0 picked=1" in caplog.text
     assert MARK not in caplog.text and MARK not in out.out and MARK not in out.err
     assert MARK not in open(world.state).read()
+
+
+def test_fetch_sends_newznab_user_agent(world, monkeypatch):
+    # urllib's default "Python-urllib/3.x" gets Cloudflare's 403 (1010) from indexers
+    seen = {}
+
+    class R:
+        def read(self):
+            return b"<nzb/>"
+
+    def fake(rq, timeout):
+        seen["ua"] = rq.get_header("User-agent")
+        return R()
+
+    monkeypatch.setattr(bb.urllib.request, "urlopen", fake)
+    assert bb._fetch("https://indexer.invalid/api?t=get") == b"<nzb/>"
+    assert seen["ua"] == bb.newznab.USER_AGENT
