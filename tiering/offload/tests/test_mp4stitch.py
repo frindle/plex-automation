@@ -1,7 +1,6 @@
 """mp4stitch: frame types and coded order, access-unit split, filler, the y4m relay. Pure Python, no ffmpeg."""
 import io
 import os
-import re
 import shutil
 import subprocess
 import sys
