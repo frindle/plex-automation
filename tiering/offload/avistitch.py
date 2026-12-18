@@ -829,18 +829,42 @@ def _clock(path, lay):
 def _bdelay(path, lay, clk, t):
     """how much later than its chunk's time ffmpeg stamps a decoded frame (s). With B-VOPs the decoder holds
     each anchor back a frame and AVI has no reorder times: frames come out stamped one frame late, and the
-    decode's -ss and video_align go by those stamps. Read off the first keyframe decoded at or before t"""
-    d = sx.ffprobe_json(path, "-select_streams", "v:0", "-read_intervals", "%.3f%%+#8" % max(0.0, t),
-                        "-show_entries", "frame=key_frame,best_effort_timestamp_time")
-    st = next((float(f["best_effort_timestamp_time"]) for f in d.get("frames", [])
-               if f.get("key_frame") == 1 and f.get("best_effort_timestamp_time") not in (None, "N/A")), None)
+    decode's -ss and video_align go by those stamps. Read off the first keyframe that follows a B frame in
+    one decode: a DX50 stream (no vol_control_parameters) is guessed low_delay until its first B-VOP, so the
+    keyframe a fresh decode starts on is stamped on time and the later ones a frame late"""
     keys = [lay.cts[s] / lay.timescale + clk for s in lay.sync]
-    k = max((x for x in keys if st is not None and x <= st + 1e-3), default=None)
+    i = max((j for j, x in enumerate(keys) if x <= t + 1e-3), default=0)
     vt = lay.tracks[lay.vtrack]
+    st, j = None, i
+    while st is None:
+        j = max(0, j - 1)
+        d = sx.ffprobe_json(path, "-select_streams", "v:0", "-read_intervals", "%.3f%%%.3f" % (max(0.0, keys[j]), keys[i] + 0.5),
+                            "-show_entries", "frame=key_frame,pict_type,best_effort_timestamp_time")
+        seen_b, kf = False, []
+        for f in d.get("frames", []):
+            if f.get("best_effort_timestamp_time") in (None, "N/A"):
+                continue
+            if f.get("key_frame") == 1:
+                kf.append(float(f["best_effort_timestamp_time"]))
+                if seen_b:
+                    st = kf[-1]
+                    break
+            seen_b = seen_b or f.get("pict_type") == "B"
+        if st is None and (j == 0 or keys[i] - keys[j] >= 60):
+            st = kf[-1] if kf else None  # no B-VOPs to be found: the delay of such a stream is steady
+            break
+    k = max((x for x in keys if st is not None and x <= st + 1e-3), default=None)
     n = round((st - k) * vt["rate"] / vt["tick"]) if k is not None else None
     if n is None or not 0 <= n <= 2:
         raise sx.Unsupported("ffmpeg's frame times sit %s frames off the chunks'" % n)
     return n * vt["tick"] / vt["rate"]
+
+
+def _decode_start_shifts(path):
+    """whether ffmpeg guesses low_delay wrong at the start of a decode (DX50: no vol_control_parameters, B-VOPs): the
+    per-GOP decodes of the replacement then stamp their first frames a frame earlier than a continuous one"""
+    r = sx.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#60", "-show_entries", "frame=pts", path])
+    return b"low_delay flag set incorrectly" in r.stderr
 
 
 def plan(a, rep, work):
@@ -907,6 +931,8 @@ def _plan(orig, a, rep, work):
         raise sx.Refuse("replacement starts after the gap start")
     ovs = next((x for x in sx.ffprobe_json(src, "-show_streams").get("streams", []) if x.get("codec_type") == "video"), {})
     rv = next((x for x in rstreams if x.get("codec_type") == "video"), {})
+    if rv.get("codec_name") == "mpeg4" and _decode_start_shifts(repl):
+        raise sx.Unsupported("replacement's frame times depend on where a decode starts (MPEG-4 without vol_control_parameters)")
     if ovs.get("pix_fmt", "yuv420p") != "yuv420p":
         raise sx.Unsupported("pixel format %s" % ovs.get("pix_fmt"))
     fps = Fraction(vt["rate"], vt["tick"])
