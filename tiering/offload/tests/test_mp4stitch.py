@@ -355,3 +355,38 @@ def test_late_an_over_p_raises_the_anchors_after_it_even_with_room(tmp_path, mon
     _fit_gop(tmp_path, monkeypatch, [200] * 9, base, seen=seen)
     assert seen[4][8] == seen[3][8] + m4.LATE_BUMP  # P8, at a quarter of its slot, rose with P4 over in the first late pass
     assert seen[4][0] == seen[3][0]  # the I, before the over P, did not
+
+
+def _zero_stub(tmp, monkeypatch, args, g0=2, g1=5):
+    """(orig, repl, a) with the original's bytes of GOPs g0..g1-1 read as zeros after the first sample, as the stub
+    of a stretch lost on every Usenet copy reads them live; the kept bytes are the intact file's"""
+    orig, repl = _fixture(tmp, args)
+    data = orig.read_bytes()
+    m = m4.Mp4Layout(str(orig))
+    try:
+        lo, hi = m.offs[m.sync[g0]], m.offs[m.sync[g1]]
+        kept = _kept(tmp, data, m, lo, hi)
+        z0 = m.offs[m.sync[g0] + 1]
+    finally:
+        m.f.close()
+    orig.write_bytes(data[:z0] + bytes(hi - z0) + data[hi:])
+    return orig, repl, SimpleNamespace(orig=str(orig), repl=str(repl), at=lo, to=hi, subs=kept)
+
+
+
+@NEED_ENC
+def test_zeroed_stretch_of_the_stub_plans_with_a_release_of_another_size(tmp_path, monkeypatch):
+    """smoke 1900: the stub reads a lost stretch as zeros. With a release of another size, donor_fit reads the
+    original's keyframes before A (-skip_frame nokey); its decoder runs on into the zeros, and ffmpeg failed the
+    whole call on its error rate (each zeroed sample an error, only a few keyframes decoded)"""
+    monkeypatch.setattr(m4, "OPEN_GOP", True)
+    monkeypatch.setattr(st, "find_offset", lambda *a: 0.0)
+    monkeypatch.setattr(st, "video_align", lambda *a: (0.0, 1.0))
+    _o, _r, a = _zero_stub(tmp_path, monkeypatch, HEVC_OG)
+    small = tmp_path / "small.mkv"
+    subprocess.run(SRC + ["-vf", "scale=160:90", "-c:v", "ffv1", str(small)], check=True)
+    a.repl = str(small)
+    rep = {}
+    S = m4.plan(a, rep, str(tmp_path / "w"))
+    S.orig.f.close()
+    assert rep["donor"]["size"] == [160, 90]

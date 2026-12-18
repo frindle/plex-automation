@@ -899,7 +899,10 @@ def active_area(path, start, dur, w, h, keys=True):
     """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes (every frame
     with keys=False) in [start, start+dur): the largest area any of them shows (a dark scene alone looks
     barred). The whole frame when cropdetect says nothing."""
-    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats"] + (["-skip_frame", "nokey"] if keys else []) +
+    # -max_error_rate 1: the decoder reads on past the window, and when that runs into a lost stretch the stub reads
+    # as zeros (an MP4's index hands each zeroed sample to it, an error each) ffmpeg failed the call on its error
+    # rate, keyframes alone being few (smoke 1900). The frames in the window are what count
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
             ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
              "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0", "-f", "null", "-"])
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
@@ -1980,7 +1983,8 @@ GREY_W, GREY_H = 32, 18
 def grey_frames(path, start, dur, vf=""):
     """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
     (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do"""
-    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-copyts", "-start_at_zero", "-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur,
+    # -max_error_rate 1: a window that ends at a stretch the stub reads as zeros is still read (see active_area)
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero", "-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur,
              "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough",
              "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H),
              "-f", "rawvideo", "-"])
