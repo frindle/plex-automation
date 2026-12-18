@@ -1,6 +1,7 @@
 """mp4stitch: frame types and coded order, access-unit split, filler, the y4m relay. Pure Python, no ffmpeg."""
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 import pytest  # noqa: E402
 from tiering.offload import mp4stitch as m4  # noqa: E402
 from tiering.offload import stitch as st  # noqa: E402
+from tiering.offload import subkeep  # noqa: E402
 
 
 def _lay(cts, sync=(0,)):
@@ -134,3 +136,122 @@ def test_dolby_vision_sample_entry_is_rebuilt_like_hvc1(tmp_path):
     assert st.rebuild_blockers(str(dv)) is None
     dv.write_bytes(b.replace(b"hvc1", b"dvhe"))
     assert st.rebuild_blockers(str(dv)) is None
+
+
+# ---------------------------------------------------------------- a real rebuild of an open-GOP MP4
+
+NEED_ENC = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("x265")), reason="needs ffmpeg and the x265 command line")
+NEED_FF = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg with libx264 and libx265")
+SRC = ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=192x108:rate=24:duration=12", "-y"]
+HEVC_OG = ["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-x265-params",
+           "open-gop=1:keyint=48:min-keyint=24:bframes=4:scenecut=0:crf=14:log-level=none"]
+AVC_OG = ["-c:v", "libx264", "-crf", "14", "-x264-params", "open-gop=1:keyint=48:min-keyint=24:bframes=3:scenecut=0"]
+
+
+def _fixture(tmp, args):
+    orig, repl = tmp / "o.mp4", tmp / "r.mkv"
+    r = subprocess.run(SRC + args + [str(orig)], capture_output=True)
+    if r.returncode:
+        pytest.skip("encoder missing: %s" % r.stderr[-100:])
+    subprocess.run(SRC + ["-c:v", "ffv1", str(repl)], check=True)
+    return orig, repl
+
+
+def _frames(path):
+    """{pts: md5} of every picture ffmpeg decodes, and its error output"""
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:v:0", "-f", "framemd5", "-"],
+                       capture_output=True, text=True)
+    fr = {}
+    for ln in r.stdout.splitlines():
+        if ln and not ln.startswith("#"):
+            f = [x.strip() for x in ln.split(",")]
+            fr[int(f[2])] = f[5]
+    return fr, r.stderr
+
+
+def _kept(tmp, data, m, lo, hi):
+    """what a KeepTap keeps for [lo, hi): every byte but the video samples'"""
+    runs, at, fo, out = [], lo, 0, b""
+    for o, n in m4.keep_spans(str(tmp / "o.mp4"), lo, hi) + [(hi, 0)]:
+        if o > at:
+            runs.append((at, o - at, fo))
+            out += data[at:o]
+            fo += o - at
+        at = o + n
+    (tmp / "k").write_bytes(out)
+    return subkeep.Kept(str(tmp / "k"), lo, hi, runs)
+
+
+def _rebuild(tmp, monkeypatch, args, g0=2, g1=5):
+    """(the rebuilt file's bytes, the original's, the plan, [lo, hi) of the stretch) after the module's own plan and build_chunk
+    rebuilt the GOPs g0..g1-1 of the original from a replacement of the same picture, and the plan's patch at B went in"""
+    orig, repl = _fixture(tmp, args)
+    monkeypatch.setattr(st, "find_offset", lambda *a: 0.0)
+    monkeypatch.setattr(st, "video_align", lambda *a, **k: (0.0, 1.0))
+    data = orig.read_bytes()
+    m = m4.Mp4Layout(str(orig))
+    try:
+        lo, hi = m.offs[m.sync[g0]], m.offs[m.sync[g1]]
+        a = SimpleNamespace(orig=str(orig), repl=str(repl), at=lo, to=hi, subs=_kept(tmp, data, m, lo, hi))
+    finally:
+        m.f.close()
+    S = m4.plan(a, {}, str(tmp / "w"))
+    out = bytearray(data)
+    try:
+        for c in range(len(S.chunks)):
+            pos, blob, _reps = m4.build_chunk(S, c)
+            out[pos:pos + len(blob)] = blob
+        for o, v in S.bpatch:
+            out[S.nxt[0] + o] = v
+    finally:
+        S.orig.f.close()
+    return bytes(out), data, S, (lo, hi)
+
+
+@NEED_ENC
+def test_hevc_open_gop_stretch_is_rebuilt_with_the_rasl_after_it_dropped(tmp_path, monkeypatch):
+    assert st.rebuild_blockers(str(_fixture(tmp_path, HEVC_OG)[0])) is None
+    out, data, S, (lo, hi) = _rebuild(tmp_path, monkeypatch, HEVC_OG)
+    reb = tmp_path / "rebuilt.mp4"
+    reb.write_bytes(out)
+    o, _ = _frames(tmp_path / "o.mp4")
+    r, err = _frames(reb)
+    assert err == ""  # a clean decode at -v error
+    m = m4.Mp4Layout(str(tmp_path / "o.mp4"))
+    try:
+        ia, ib = m.index_at(lo), m.index_at(hi)
+        shown = {m.cts[i] for i in range(ia, ib)}
+        held = {m.cts[i] for i in range(ib + 1, ib + 1 + m4._lead_after(m, ib))}
+        assert m4._lead_after(m, ia) > 0  # the stretch opens on a CRA with leading pictures: rebuilt as RADL
+    finally:
+        m.f.close()
+    fr, base = m.timescale // 24, min(m.cts)  # ffmpeg counts in frames from the first picture
+    held = {(t - base) // fr + min(o) for t in held}
+    shown = {(t - base) // fr + min(o) for t in shown}
+    assert 0 < len(held) <= m4.MAX_HELD and set(o) - set(r) == held and set(r) <= set(o)  # k pictures skipped, none else
+    assert shown - held == shown and len(r) == len(o) - len(held)
+    for t in set(r) - shown:  # every picture outside the stretch decodes to the same bytes
+        assert r[t] == o[t], t
+    assert sum(1 for t in shown if r[t] != o[t]) > 0  # the stretch really was re-encoded
+    # every byte outside the stretch is the original's but the BLA patch
+    patch = {S.nxt[0] + k: v for k, v in S.bpatch}
+    assert patch and all(out[i] == data[i] or patch.get(i) == out[i] for i in range(len(out)) if not lo <= i < hi)
+    assert [i for i in range(len(out)) if not lo <= i < hi and out[i] != data[i]] == sorted(patch)
+    assert len(out) == len(data)
+
+
+@NEED_FF
+def test_a_stretch_end_with_more_skipped_pictures_than_the_cap_is_refused(tmp_path, monkeypatch):
+    orig, _ = _fixture(tmp_path, HEVC_OG)
+    assert st.rebuild_blockers(str(orig)) is None
+    monkeypatch.setattr(m4, "MAX_HELD", 0)
+    assert "leading pictures after the stretch would be skipped" in st.rebuild_blockers(str(orig))
+    with pytest.raises(st.OrigRefuse, match=r"\d+ leading pictures after the stretch"):
+        _rebuild(tmp_path, monkeypatch, HEVC_OG)
+
+
+@NEED_FF
+def test_h264_open_gop_is_still_refused_with_its_reason(tmp_path):
+    # leading B pictures after an H.264 IDR are invalid, and after a non-IDR I they refer to pictures the rebuilt GOP before lacks
+    orig, _ = _fixture(tmp_path, AVC_OG)
+    assert st.rebuild_blockers(str(orig)) == "leading frames (open GOP)"

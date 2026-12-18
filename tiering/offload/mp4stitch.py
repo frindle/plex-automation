@@ -35,6 +35,8 @@ HARD_PASSES = 9  # then a frozen plain b still too big is dropped (filler only);
 FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
 JOBS = 2  # GOPs encoded side by side
 CHUNK_S = 30
+MAX_HELD = 8  # pictures a decoder drops after the stretch (RASL after the CRA marked BLA): the last rebuilt frame is held for them
+MAX_HELD_S = 0.34  # and for no longer than this
 
 
 # ---------------------------------------------------------------- boxes
@@ -327,7 +329,13 @@ def _gop_why(m, k, nal=True):
     e = m.sync[k + 1] if k + 1 < len(m.sync) else n
     hi_c = m.cts[e] if e < n else math.inf
     if any(m.cts[i] < m.cts[s] for i in range(s, e)):
-        return "leading frames (open GOP)"
+        # HEVC: the leading pictures are rebuilt as RADL pictures of an IDR_W_RADL (x265 --radl). H.264 has no such
+        # picture: leading pictures after an IDR are invalid and after a non-IDR I they refer to pictures the rebuild lacks.
+        if m.tracks[m.vtrack]["codec"] != HEVC:
+            return "leading frames (open GOP)"
+        # the rebuilt IDR flushes the pictures before it: all of them must be shown before the first leading picture
+        if k and max(m.cts[m.sync[k - 1]:s]) >= min(m.cts[s:e]):
+            return "leading frames shown before the previous GOP's last"
     if any(m.cts[i] >= hi_c for i in range(s, e)):
         return "frames shown outside their GOP"
     D = list(range(s, e))
@@ -342,6 +350,28 @@ def _gop_why(m, k, nal=True):
     if (5 not in t) if m.tracks[m.vtrack]["codec"] == AVC else not any(16 <= x <= 21 for x in t):
         return "a sync sample that is not an IDR/IRAP picture"
     return None
+
+
+def _held_why(m, k):
+    """why k pictures a decoder will skip after the stretch cannot be held on the last rebuilt frame, or None. Their
+    samples keep their moov slots, so (unlike Matroska, where the rebuilt gap takes over their display times) the
+    viewer sees the last rebuilt frame for them."""
+    d = sorted(m.dts[i + 1] - m.dts[i] for i in range(len(m.dts) - 1))
+    held = k * d[len(d) // 2] / m.timescale if d else 0.0
+    if k > MAX_HELD or held > MAX_HELD_S:
+        return "%d leading pictures after the stretch would be skipped (%.2f s held; at most %d and %.2f s)" % (
+            k, held, MAX_HELD, MAX_HELD_S)
+    return None
+
+
+def _lead_after(m, i):
+    """how many samples right after sample i are shown before it (an open GOP's leading pictures); in a CRA's GOP
+    all of them are RASL or RADL, so this is the most a decoder would skip"""
+    n = len(m.cts)
+    j = i + 1
+    while j < n and m.cts[j] < m.cts[i]:
+        j += 1
+    return j - i - 1
 
 
 def _is_vfr(m):
@@ -416,6 +446,10 @@ def blockers(path, lo=None, hi=None):
             why = _gop_why(m, k)
             if why:
                 return why
+            if k and vt["codec"] == HEVC:  # any of them can be the end of a lost stretch
+                why = _held_why(m, _lead_after(m, s))
+                if why:
+                    return why
         return None
     except (ValueError, struct.error, IndexError, sx.Unsupported) as e:
         return "mp4 stitch cannot read (%s)" % (str(e)[:80] or type(e).__name__)
@@ -484,14 +518,16 @@ def _flags(codec, v, sps, ovs):
     return out
 
 
-def _enc_cmd(S, qpf, out, bf):
-    """x264/x265 on a y4m stdin: one IDR GOP, every frame's type and QP from the qpfile"""
+def _enc_cmd(S, qpf, out, bf, lead=0, keyint=-1):
+    """x264/x265 on a y4m stdin: one IDR GOP, every frame's type and QP from the qpfile. lead: the GOP's leading
+    pictures (HEVC): the IDR is then the keyint-th frame and the lead frames before it become its RADL pictures"""
     cmd = ["--qpfile", qpf, "--qp", "26", "--aud", "--bframes", str(bf), "--b-adapt", "0", "--preset", S.preset,
            "-o", out] + S.flags
     if S.vt["codec"] == HEVC:
-        cmd = ["x265", "--input", "-", "--y4m"] + cmd + ["--keyint", "-1", "--no-scenecut", "--no-open-gop",
-                                                         "--b-pyramid", "--rc-lookahead", str(max(20, bf + 1)),
-                                                         "--log-level", "error"]
+        kf = ["--keyint", str(keyint), "--min-keyint", str(keyint), "--radl", str(lead)] if lead else ["--keyint", "-1"]
+        cmd = ["x265", "--input", "-", "--y4m"] + cmd + kf + ["--no-scenecut", "--no-open-gop",
+                                                              "--b-pyramid", "--rc-lookahead", str(max(20, bf + 1)),
+                                                              "--log-level", "error"]
         for x in sx.x265_threads():
             k, val = x.split("=")
             cmd += ["--" + k, val]
@@ -525,7 +561,7 @@ def _blur(buf, w, h):
     return bytes(out)
 
 
-def _relay(src, dst, n, frozen, grey, bps, pick=None, soft=None):
+def _relay(src, dst, n, frozen, grey, bps, pick=None, soft=None, pre=0):
     """n frames of a y4m stream from src to dst; a frozen display rank gets its anchor's picture, a grey one
     flat grey, a soft one (rank -> k, 8-bit only) k passes of _blur. With pick, rank r gets decoded frame pick[r]
     (repeated or skipped as needed), else frame r"""
@@ -535,6 +571,8 @@ def _relay(src, dst, n, frozen, grey, bps, pick=None, soft=None):
         raise sx.ToolError("the decode gave no picture stream")
     fsz = int(m[1]) * int(m[2]) * 3 // 2 * bps
     dst.write(hdr)
+    for _ in range(pre):  # flat grey pictures ahead of the GOP: an encode's own first IDR, which the caller drops
+        dst.write(b"FRAME\n" + (b"\x80" if bps == 1 else b"\x00\x02") * (fsz // bps))
     held, keep = {}, set(frozen.values())
     cur, buf = -1, b""
     for r in range(n):
@@ -556,14 +594,14 @@ def _relay(src, dst, n, frozen, grey, bps, pick=None, soft=None):
         dst.write(b"FRAME\n" + out)
 
 
-def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None):
+def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None, pre=0):
     """decode | relay | encode; ToolError with the tools' last words when any part fails"""
     why = None
     with open(err_path, "wb") as err:
         d = subprocess.Popen(dec, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
         e = subprocess.Popen(enc, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
         try:
-            _relay(d.stdout, e.stdin, n, frozen, grey, bps, pick, soft)
+            _relay(d.stdout, e.stdin, n, frozen, grey, bps, pick, soft, pre)
             e.stdin.close()
             if e.wait() != 0:
                 why = "%s exited %d" % (enc[0], e.returncode)
@@ -640,7 +678,12 @@ def _encode_gop(S, g):
         seed = dict(S.qp_seed)
     qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
     frozen, grey, last, was_over = {}, set(), {}, set()
-    ss, nf, fps, pick = o.cts[iv["s"]] / o.timescale + S.clk + S.voff - 0.3 / S.fr_r, n, None, None
+    ss, nf, fps, pick = min(o.cts[i] for i in D) / o.timescale + S.clk + S.voff - 0.3 / S.fr_r, n, None, None
+    lead = rank[iv["s"]]  # leading pictures: shown before the sync sample (an open GOP's)
+    # with leading pictures the IDR must be the keyint-th frame: grey frames ahead of it make the count up, and
+    # their access units (and the first IDR, theirs) are dropped
+    keyint = max(n - lead, lead + 1) if lead else -1
+    pre = keyint - lead if lead else 0
     if S.vfr:  # each display rank takes the replacement's frame nearest its own time
         T = [c / o.timescale + S.clk + S.voff for c in sorted(o.cts[i] for i in D)]
         fps = S.fr_dec
@@ -653,16 +696,25 @@ def _encode_gop(S, g):
     try:
         for pas in range(HARD_PASSES):
             with open(qpf, "w") as f:
-                f.writelines("%d %s %d\n" % (r, ty[r], qp[r]) for r in range(n))
-            _run_pair(_dec_cmd(S, ss, nf, fps), _enc_cmd(S, qpf, es, bf), n, frozen, grey, bps, base + ".err", pick)
+                if pre:
+                    f.write("0 I 26\n" + "".join("%d P 26\n" % j for j in range(1, pre)))  # all P: no mini-GOP reaches into the GOP
+                f.writelines("%d %s %d\n" % (pre + r, ty[r], qp[r]) for r in range(n))
+            _run_pair(_dec_cmd(S, ss, nf, fps), _enc_cmd(S, qpf, es, bf, lead, keyint), n, frozen, grey, bps, base + ".err",
+                      pick, pre=pre)
             with open(es, "rb") as f:
                 aus = _split_aus(f.read(), codec)
-            if len(aus) != n:
-                raise sx.ToolError("%d access units from %d frames" % (len(aus), n))
+            if len(aus) != pre + n:
+                raise sx.ToolError("%d access units from %d frames" % (len(aus), pre + n))
             if pas == 0:
                 seq = _display_seq(es, aus)
-                if [rank[D[j]] if 0 <= j < n else -1 for j in seq] != list(range(n)):
-                    raise sx.ToolError("the encode's frame order is not the original's")
+                if len(seq) != pre + n or [rank[D[j - pre]] if 0 <= j - pre < n else -1 for j in seq[pre:]] != list(range(n)):
+                    raise sx.ToolError("the encode's frame order is not the original's (%s against %s)" % (
+                        [j - pre for j in seq[pre:pre + 8]], [rank[D[j]] for j in range(min(n, 8))]) + " pre=%d lead=%d keyint=%d types=%s" % (
+                        pre, lead, keyint, [_ps_type(codec, a[1][0]) for a in aus[max(0, pre - 3):pre + 8]]))
+            if pre:  # the GOP is what follows the grey ones: its IDR_W_RADL, the RADL pictures, the rest, under the first IDR's sets
+                if not aus[pre][1] or _ps_type(codec, aus[pre][1][0]) != 19:
+                    raise sx.ToolError("the encode's IDR is not where the grey frames end")
+                aus = [(aus[0][0], aus[pre][1], aus[pre][2])] + aus[pre + 1:]
             same = aus[0][0] == S.orig_ps  # our sets are the original's: nothing in band, no id changed
             pay = []
             for j, (ps, nals, _p) in enumerate(aus):
@@ -688,10 +740,13 @@ def _encode_gop(S, g):
             for j in over:
                 r = rank[D[j]]
                 stuck = j in last and sizes[j] > 0.97 * last[j]
-                if r == 0:
-                    if qp[0] >= 51:
-                        grey.add(0)
-                    qp[0] = 51 if stuck else min(51, qp[0] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
+                if ty[r] == "I":
+                    if qp[r] >= 51:
+                        grey.add(r)
+                    qp[r] = 51 if stuck else min(51, qp[r] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
+                elif r < lead and (pas + 1 >= MAX_PASSES or (stuck and qp[r] >= 51)):
+                    grey.add(r)  # a leading picture has no anchor before it to copy: flat grey costs nothing
+                    qp[r] = 51
                 elif pas + 1 >= MAX_PASSES or (stuck and qp[r] >= 51):
                     a0 = max(x for x in anchors if x < r)
                     for x in range(a0 + 1, n if pas + 1 >= SPREAD_PASS else r + 1):
@@ -803,10 +858,13 @@ def _plan(orig, a, rep, work):
         fr_dec = fps
     # how the original goes on at B: an IDR, or a CRA marked BLA (its sample's NAL header patched in place)
     n = len(orig.offs)
-    after_v = [(orig.cts[i], orig._read(orig.offs[i], orig.sizes[i])) for i in range(ib, min(ib + 8, n))]
+    after_v = [(orig.cts[i], orig._read(orig.offs[i], orig.sizes[i])) for i in range(ib, min(ib + 1 + MAX_HELD + 16, n))]
     dropped, kept_lead, bpatch, why = sx.junction_at_b(codec, 4, after_v)
-    if why or dropped or kept_lead:
-        raise sx.OrigRefuse(why or "leading pictures at B")
+    why = why or _held_why(orig, len(dropped))
+    if not why and kept_lead and min(kept_lead) <= max(orig.cts[ia:ib]):
+        why = "leading pictures after the stretch show before rebuilt ones"
+    if why:
+        raise sx.OrigRefuse(why)
     ps = [x for x in sx.parse_cp(codec, vt["private"])["nals"] if x]
     sps = next(x for x in ps if _ps_type(codec, x) == SPS[codec])
     syncs = orig.sync[k0:k1 + 1]
