@@ -254,3 +254,9 @@ def test_h264_open_gop_is_still_refused_with_its_reason(tmp_path):
     # leading B pictures after an H.264 IDR are invalid, and after a non-IDR I they refer to pictures the rebuilt GOP before lacks
     orig, _ = _fixture(tmp_path, AVC_OG)
     assert st.rebuild_blockers(str(orig)) == "leading frames (open GOP)"
+def test_an_encoder_hung_after_its_last_frame_fails_the_encode_and_does_not_stall(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "ENC_DRAIN_S", 1)
+    dec = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'YUV4MPEG2 W2 H2 F25:1 C420\\nFRAME\\n' + bytes(6))"]
+    enc = [sys.executable, "-c", "import sys, time; sys.stdin.buffer.read(); time.sleep(600)"]
+    with pytest.raises(st.ToolError, match="still running 1 s after its last frame"):
+        m4._run_pair(dec, enc, 1, {}, set(), 1, str(tmp_path / "err"))
