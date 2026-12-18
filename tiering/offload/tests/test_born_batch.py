@@ -127,6 +127,13 @@ def test_skips_remux_and_not_offloaded_and_orders_by_size(world):
     assert r.searched == [2, 1]  # 4 has no row, 3 is Remux, 5 is not offloaded
 
 
+def test_local_takes_whole_rows_too(world):
+    r = Radarr([movie(1, 9), movie(5, 2), movie(6, 4)], {1: [rel("x")], 5: [rel("y")], 6: [rel("z")]})
+    world.row(1), world.row(5, "whole"), world.row(6, "promoting")
+    world.go(r, "--limit", "9", "--local")
+    assert r.searched == [5, 1]  # 6 is neither offloaded nor whole
+
+
 def test_reject_goes_to_next_and_all_rejected_is_no_remux(world):
     world.nzbs = {"a": b"BAD", "b": b"GOOD", "c": b"BAD"}
     r = Radarr([movie(1, 1), movie(2, 2)], {1: [rel("a", 9), rel("b", 5)],

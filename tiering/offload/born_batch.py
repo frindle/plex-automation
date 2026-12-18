@@ -1,5 +1,7 @@
 """Walk the Radarr library and upgrade offloaded movies to usenet Remux releases with offload.born.
-`python -m offload.born_batch [--radarr I] [--limit K] [--apply] [--state PATH]`
+`python -m offload.born_batch [--radarr I] [--limit K] [--apply] [--local] [--state PATH]`
+--local also takes movies whose file is local (a whole row): born swaps it for the offloaded Remux
+and keeps the local original for the grace days.
 
 Per movie (smallest file first): the interactive search is filtered to usenet Remux of the file's
 resolution that carry every HDR feature the file has; the best three by score are read as NZBs only,
@@ -91,6 +93,7 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
     ap.add_argument("--limit", type=int, default=1, help="stop after K movies imported (K picks in a dry run)")
     ap.add_argument("--apply", action="store_true", help="import for real; default is a dry run")
     ap.add_argument("--state", help="default: born-batch.json next to the tiering db")
+    ap.add_argument("--local", action="store_true", help="also local (whole) rows, not only offloaded ones")
     ap.add_argument("--max-fails", type=int, default=3, help="stop after N consecutive failed movies")
     ap.add_argument("--max-minutes", type=float, default=50, help="stop starting movies after M minutes")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
@@ -148,8 +151,8 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                     continue
                 row = db.execute("SELECT id, state FROM files WHERE lib_path=?",
                                  (reg.map_path(f["path"], pairs),)).fetchone()
-                if row and row[1] == "offloaded":
-                    cands.append((f.get("size") or 0, m, f, row[0]))
+                if row and (row[1] == "offloaded" or (args.local and row[1] == "whole")):
+                    cands.append((f.get("size") or 0, m, f, row[0], row[1]))
         except Exception as ex:  # noqa: BLE001
             log.error("r%d: library list failed: %s", i, type(ex).__name__)
             n["failed"] += 1
@@ -159,7 +162,7 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                 break
             continue
         cands.sort(key=lambda x: x[0])
-        for size, m, f, rowid in cands:
+        for size, m, f, rowid, rstate in cands:
             if done():
                 stop = True
                 break
@@ -171,7 +174,7 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
             if _skip(state.get(key), args.apply, datetime.now(timezone.utc)):
                 n["skipped"] += 1
                 continue
-            tag = f"{key} row={rowid} {size / 1e9:.1f}GB"
+            tag = f"{key} row={rowid} {rstate} {size / 1e9:.1f}GB"
             nzb = os.path.join(tmpdir, key + ".nzb")
             side = os.path.join(tmpdir, key + ".json")
             kept = False
