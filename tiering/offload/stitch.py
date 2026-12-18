@@ -1609,9 +1609,9 @@ GREY_W, GREY_H = 32, 18
 
 
 def grey_frames(path, start, dur, vf=""):
-    """[(pts_s on the file's clock, 32x18 grey bytes)] of the first video track for frames in [start, start+dur),
-    after the filters `vf` (a crop of its bars, say)"""
-    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-copyts", "-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur,
+    """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
+    (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do"""
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-copyts", "-start_at_zero", "-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur,
              "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough",
              "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H),
              "-f", "rawvideo", "-"])
