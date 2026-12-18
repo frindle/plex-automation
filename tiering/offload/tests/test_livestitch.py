@@ -765,6 +765,27 @@ def test_hevc_qsv_is_probed_only_when_switched_on_and_after_nvenc(monkeypatch):
     assert pick(True, ())[0] == ("libx265", ls.X265_LIVE_PRESET)
 
 
+def test_a_live_av1_rebuild_asks_the_gpus_first_then_libsvtav1(monkeypatch):
+    def pick(qsv, ok):
+        monkeypatch.setattr(ls, "_ENC_CACHE", {})
+        monkeypatch.setattr(ls, "_GPUS", {})
+        monkeypatch.delenv("TIERING_QSV", raising=False)
+        if qsv:
+            monkeypatch.setenv("TIERING_QSV", "1")
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd[cmd.index("-c:v") + 1])
+            return SimpleNamespace(returncode=0 if calls[-1] in ok else 1)
+        return ls.pick_encoder("V_AV1", run=run, now=lambda: 0.0), calls, ls.open_gpus("V_AV1")
+    assert pick(False, ("av1_qsv",)) == (("libsvtav1", None), ["av1_nvenc"], ())  # its preset: stitch.av1_fit
+    assert pick(True, ("av1_qsv",)) == (("av1_qsv", None), ["av1_nvenc", "av1_qsv"], ("av1_qsv",))
+    assert pick(True, ("av1_nvenc", "av1_qsv")) == (("av1_nvenc", None), ["av1_nvenc", "av1_qsv"], ("av1_nvenc", "av1_qsv"))
+    assert pick(True, ()) == (("libsvtav1", None), ["av1_nvenc", "av1_qsv"], ())
+    for picked in (("av1_qsv", None), ("libsvtav1", None)):
+        assert ls.live_encoder("V_AV1", 1920, 1080, pick=lambda c: picked) == picked + (None,)
+
+
 def test_a_live_hevc_rebuild_falls_back_to_qsv_when_libx265_cannot_keep_the_sps():
     assert ls.live_encoder("V_MPEGH/ISO/HEVC", 1920, 1080, pick=lambda c: ("hevc_qsv", None)) == (
         "libx265", "superfast", "hevc_qsv")

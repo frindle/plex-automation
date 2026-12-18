@@ -8,7 +8,7 @@ tierfs through AltMount. `python -m offload.born --nzb PATH --movie-id N [--dry-
    a sample, par2) beside it; no 7z, zip or numbered splits, no two media files; and every
    article STATed;
 2. `substitute._build` with no old row imports it, writes the stub and a pending manifest marked
-   `born`, probes the stub (`stitch.rebuild_blockers`: MKV, one AVC or HEVC video track, an
+   `born`, probes the stub (`stitch.rebuild_blockers`: MKV, one AVC, HEVC or AV1 video track, an
    encoder for each sound track, cues) and links it into the movie's folder; a failed probe
    discards the import and everything made for it;
    A movie that has a file is upgraded in place when that file is a tiering row: the ordinary
