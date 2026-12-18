@@ -265,13 +265,27 @@ def _pack(vops, tbits):
     return out
 
 
-def _rebuild(tmp, bf, packed, args=()):
-    """(ffmpeg's error lines, lowest PSNR of a frame, blockers of the original) of the AVI with its two middle GOPs
-    rebuilt by _encode_gop"""
+def _src(seed=None):
+    """the test picture, with noise of that seed"""
+    return ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=25:duration=%d%s" % (
+        W, H, NFR // 25, ",noise=alls=8:allf=t:all_seed=%d" % seed if seed else "")]
+
+
+STILL = (28, 32)  # tight: the original stands still from this anchor to the next one
+
+
+def _rebuild(tmp, bf, packed, args=(), tight=False):
+    """(ffmpeg's error lines, lowest PSNR of a frame, blockers of the original, _encode_gop's reports) of the AVI with
+    its two middle GOPs rebuilt by _encode_gop. tight: B slots as small as ours come out (the top quantizer, and
+    other noise in the replacement), and a still stretch whose VOPs are smaller than any of a moving picture"""
     types = ["I" if i % GOP == 0 else "P" if (i % GOP) % (bf + 1) == 0 or i % GOP == GOP - 1 else "B" for i in range(NFR)]
-    (tmp / "c.ctl").write_text("".join("%d %s %d\n" % (i, t, {"I": 4, "P": 6, "B": 10}[t]) for i, t in enumerate(types)))
-    src = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=25:duration=%d" % (W, H, NFR // 25)]
+    (tmp / "c.ctl").write_text("".join("%d %s %d\n" % (i, t, {"I": 4, "P": 6, "B": 31 if tight else 10}[t]) for i, t in enumerate(types)))
+    src = _src(1 if tight else None)
     y4m = subprocess.run(src + ["-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-"], capture_output=True, check=True).stdout
+    if tight:
+        y4m, h, fs = bytearray(y4m), y4m.index(b"\n") + 1, 6 + W * H * 3 // 2
+        for i in range(STILL[0] + 1, STILL[1]):
+            y4m[h + i * fs:h + (i + 1) * fs] = y4m[h + STILL[0] * fs:h + (STILL[0] + 1) * fs]
     r = subprocess.run(["vopenc", str(tmp / "c.ctl"), str(tmp / "c.pk"), "bf=%d" % bf, "tb=25/1", "flags=+bitexact"] + list(args),
                        input=y4m, capture_output=True)
     assert r.returncode == 0, r.stderr[-500:]
@@ -288,7 +302,7 @@ def _rebuild(tmp, bf, packed, args=()):
     orig = tmp / "o.avi"
     make_avi(orig, ch, keys, w=W, h=H)
     why = av.blockers(str(orig))
-    subprocess.run(src + ["-c:v", "ffv1", str(tmp / "r.mkv")], check=True)
+    subprocess.run(_src(2 if tight else None) + ["-c:v", "ffv1", str(tmp / "r.mkv")], check=True)
     m = av.AviLayout(str(orig))
     try:
         sy = m.sync
@@ -305,13 +319,14 @@ def _rebuild(tmp, bf, packed, args=()):
         kept = subkeep.Kept(str(tmp / "k"), lo, hi, runs)
         ivs = [dict(pos=m.offs[a], end_pos=m.offs[z], t=m.cts[a], end_t=m.cts[z], s=a, e=z) for a, z in zip(sy[1:3], sy[2:4])]
         first = av.parse_vol(m._read(m.offs[0], m.sizes[0]))
-        enc = ["flags=+bitexact", "vtag=XVID"] + [a for a in args if a.startswith("mpeg_quant")]
+        enc = ["flags=+bitexact", "vtag=XVID"] + av.ENC_RD + [a for a in args if a.startswith("mpeg_quant")]
         S = SimpleNamespace(kept=kept, orig=m, ivs=ivs, work=str(tmp), repl=str(tmp / "r.mkv"), enc_args=enc, struct={}, qp_seed={},
                             lock=threading.Lock(), clk=0.0, voff=0.0, fr_r=25.0, v=dict(fps=Fraction(25), w=W, h=H, pix_fmt="yuv420p"))
         assert first["quant_type"] == (1 if "mpeg_quant=1" in args else 0)
-        out = bytearray(data)
+        out, reps = bytearray(data), []
         for g in range(len(ivs)):
             pay, rep = av._encode_gop(S, g)
+            reps.append(rep)
             for k, d in zip(range(ivs[g]["s"], ivs[g]["e"]), pay):
                 out[m.offs[k]:m.offs[k] + len(d)] = d
     finally:
@@ -326,7 +341,7 @@ def _rebuild(tmp, bf, packed, args=()):
                     "[0:v:0][1:v:0]psnr=stats_file=" + str(tmp / "psnr.log"), "-f", "null", "-"], capture_output=True, check=True)
     v = [100.0 if x == "inf" else float(x) for x in re.findall(r"psnr_avg:(\S+)", (tmp / "psnr.log").read_text())]
     assert len(v) == len(ch) or packed
-    return [x for x in dec(reb).splitlines() if x.strip()], min(v), why
+    return [x for x in dec(reb).splitlines() if x.strip()], min(v), why, reps
 
 
 B_WHY = "B-VOPs (the live rebuild is not proven on them yet)"
@@ -342,9 +357,42 @@ def test_rebuilt_gops_decode_clean(tmp_path, monkeypatch, vopenc_dir, name, bf, 
     """B VOPs are padded in front: libavcodec cannot decode a B VOP followed by a user-data unit in its chunk.
     Offload refuses the classes real-file lab 4 froze (blockers), while the rebuild itself keeps being tested."""
     monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
-    errs, low, got = _rebuild(tmp_path, bf, packed, args)
+    errs, low, got, reps = _rebuild(tmp_path, bf, packed, args)
     assert errs == [] and low >= 20
     assert got == why
+    assert not any(r["frozen"] or r["lam"] for r in reps)
+
+
+def test_tight_b_slots_fit_and_a_b_vop_never_freezes_its_gop(tmp_path, monkeypatch, vopenc_dir):
+    """A packed chunk's B VOP takes the bytes its anchor leaves; one alone, at quantizer 31, gets the lambda. The
+    original's still stretch has slots no moving picture fits: only it freezes, not the rest of the GOP."""
+    monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
+    lam = {}
+    for packed in (False, True):
+        d = tmp_path / str(packed)
+        d.mkdir()
+        errs, _low, _why, reps = _rebuild(d, 2, packed, tight=True)
+        assert errs == [] and sum(r["frozen"] for r in reps) <= STILL[1] - STILL[0] - 1
+        lam[packed] = sum(r["lam"] for r in reps)
+    assert lam[True] < lam[False]
+
+
+def test_vopenc_multiplies_one_frames_lambda(tmp_path, monkeypatch, vopenc_dir):
+    """the 4th ctl column shrinks a B VOP at quantizer 31 and leaves the P VOPs coded after it alone (libavcodec
+    would search their motion with the B VOP's lambda); refused off quantizer 31 and above 8"""
+    monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
+    y4m = subprocess.run(_src(1) + ["-frames:v", "25", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-"], capture_output=True, check=True).stdout
+
+    def enc(k, q=31):
+        (tmp_path / "c.ctl").write_text("".join(
+            "%d %s\n" % (i, "I 4" if i == 0 else "P 8" if i % 2 == 0 else "B %d %g" % (q, k)) for i in range(25)))
+        r = subprocess.run(["vopenc", str(tmp_path / "c.ctl"), str(tmp_path / "c.pk"), "bf=1", "tb=25/1", "flags=+bitexact"] + av.ENC_RD,
+                           input=y4m, capture_output=True)
+        return r.returncode or {t: sum(len(b) for x, _i, b in av._read_packets(str(tmp_path / "c.pk")) if x == t) for t in "PB"}
+
+    one, top = enc(1), enc(8)
+    assert top["B"] < 0.5 * one["B"] and abs(top["P"] - one["P"]) < 0.03 * one["P"]
+    assert enc(9) == 1 and enc(2, q=30) == 1
 
 
 def test_video_align_counts_from_each_files_start_time(tmp_path):
