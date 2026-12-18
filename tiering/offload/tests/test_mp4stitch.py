@@ -207,8 +207,15 @@ def _rebuild(tmp, monkeypatch, args, g0=2, g1=5):
     return bytes(out), data, S, (lo, hi)
 
 
+@NEED_FF
+def test_hevc_open_gop_is_refused_while_the_switch_is_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "OPEN_GOP", False)
+    assert st.rebuild_blockers(str(_fixture(tmp_path, HEVC_OG)[0])) == "leading frames (open GOP)"
+
+
 @NEED_ENC
 def test_hevc_open_gop_stretch_is_rebuilt_with_the_rasl_after_it_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "OPEN_GOP", True)
     assert st.rebuild_blockers(str(_fixture(tmp_path, HEVC_OG)[0])) is None
     out, data, S, (lo, hi) = _rebuild(tmp_path, monkeypatch, HEVC_OG)
     reb = tmp_path / "rebuilt.mp4"
@@ -241,6 +248,7 @@ def test_hevc_open_gop_stretch_is_rebuilt_with_the_rasl_after_it_dropped(tmp_pat
 
 @NEED_FF
 def test_a_stretch_end_with_more_skipped_pictures_than_the_cap_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "OPEN_GOP", True)
     orig, _ = _fixture(tmp_path, HEVC_OG)
     assert st.rebuild_blockers(str(orig)) is None
     monkeypatch.setattr(m4, "MAX_HELD", 0)

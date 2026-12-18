@@ -39,6 +39,8 @@ JOBS = 2  # GOPs encoded side by side
 CHUNK_S = 30
 MAX_HELD = 8  # pictures a decoder drops after the stretch (RASL after the CRA marked BLA): the last rebuilt frame is held for them
 MAX_HELD_S = 0.34  # and for no longer than this
+# HEVC open-GOP rebuilds: off until the fit loop stops freezing them (lab 1815 froze 179 and 118 frames in 2 of 6 files)
+OPEN_GOP = os.environ.get("TIERING_MP4_OPEN_GOP", "0").strip() == "1"
 
 
 # ---------------------------------------------------------------- boxes
@@ -333,7 +335,7 @@ def _gop_why(m, k, nal=True):
     if any(m.cts[i] < m.cts[s] for i in range(s, e)):
         # HEVC: the leading pictures are rebuilt as RADL pictures of an IDR_W_RADL (x265 --radl). H.264 has no such
         # picture: leading pictures after an IDR are invalid and after a non-IDR I they refer to pictures the rebuild lacks.
-        if m.tracks[m.vtrack]["codec"] != HEVC:
+        if m.tracks[m.vtrack]["codec"] != HEVC or not OPEN_GOP:
             return "leading frames (open GOP)"
         # the rebuilt IDR flushes the pictures before it: all of them must be shown before the first leading picture
         if k and max(m.cts[m.sync[k - 1]:s]) >= min(m.cts[s:e]):
