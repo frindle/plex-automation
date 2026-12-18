@@ -498,6 +498,28 @@ def _time_why(m, vol):
     return None
 
 
+def _unproven(vol, types):
+    """shortcut: real-file lab 4 (12-17) passed only Xvid without B-VOPs; B-VOPs (packed or not) and MPEG
+    quantization froze. Refused until a lab passes them, then delete this."""
+    if vol["quant_type"]:
+        return "MPEG quantization (the live rebuild is not proven on it yet)"
+    if "B" in types:
+        return "B-VOPs (the live rebuild is not proven on them yet)"
+    return None
+
+
+def _sampled_types(m, vol):
+    """VOP types of the first GOP and of 300 chunks 40% in (where lab 4's classifier looks)"""
+    n, out = len(m.offs), set()
+    i0 = n * 4 // 10
+    for i in list(range(m.sync[0], m.sync[1])) + list(range(i0, min(n, i0 + 300))):
+        try:
+            out |= {v.t for v in struct_of_data(m._read(m.offs[i], min(m.sizes[i], 1 << 20)), vol["tbits"])[1]}
+        except ValueError:  # an empty or VOP-less chunk (a dropped frame) says nothing about B-VOPs
+            pass
+    return out
+
+
 def blockers(path, lo=None, hi=None):
     """Why a live rebuild could not fill a lost stretch of this AVI, or None when it can. With lo and hi the
     chunks in the punched range [lo, hi) are read and checked; without, the layout and the first keyframe."""
@@ -533,7 +555,8 @@ def blockers(path, lo=None, hi=None):
                 vol = parse_vol(pre)
             else:
                 chs, vol = _gop_data(m, s, e)
-            why = vol_why(vol) or _time_why(m, vol)
+            why = vol_why(vol) or _time_why(m, vol) or _unproven(vol, _sampled_types(m, vol) if lo is None else {
+                x.t for x in frame_plan(chs)})
             if why:
                 return why
             if first is None:

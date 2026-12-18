@@ -266,7 +266,8 @@ def _pack(vops, tbits):
 
 
 def _rebuild(tmp, bf, packed, args=()):
-    """(ffmpeg's error lines, lowest PSNR of a frame) of the AVI with its two middle GOPs rebuilt by _encode_gop"""
+    """(ffmpeg's error lines, lowest PSNR of a frame, blockers of the original) of the AVI with its two middle GOPs
+    rebuilt by _encode_gop"""
     types = ["I" if i % GOP == 0 else "P" if (i % GOP) % (bf + 1) == 0 or i % GOP == GOP - 1 else "B" for i in range(NFR)]
     (tmp / "c.ctl").write_text("".join("%d %s %d\n" % (i, t, {"I": 4, "P": 6, "B": 10}[t]) for i, t in enumerate(types)))
     src = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=25:duration=%d" % (W, H, NFR // 25)]
@@ -286,6 +287,7 @@ def _rebuild(tmp, bf, packed, args=()):
     keys = [av.vop_head(c[c.find(av.SC_VOP) + 4:c.find(av.SC_VOP) + 8], tb)[0] == 0 for c in ch]
     orig = tmp / "o.avi"
     make_avi(orig, ch, keys, w=W, h=H)
+    why = av.blockers(str(orig))
     subprocess.run(src + ["-c:v", "ffv1", str(tmp / "r.mkv")], check=True)
     m = av.AviLayout(str(orig))
     try:
@@ -324,17 +326,22 @@ def _rebuild(tmp, bf, packed, args=()):
                     "[0:v:0][1:v:0]psnr=stats_file=" + str(tmp / "psnr.log"), "-f", "null", "-"], capture_output=True, check=True)
     v = [100.0 if x == "inf" else float(x) for x in re.findall(r"psnr_avg:(\S+)", (tmp / "psnr.log").read_text())]
     assert len(v) == len(ch) or packed
-    return [x for x in dec(reb).splitlines() if x.strip()], min(v)
+    return [x for x in dec(reb).splitlines() if x.strip()], min(v), why
 
 
-@pytest.mark.parametrize("name,bf,packed,args", [
-    ("no_b", 0, False, []),
-    ("xvid_b_1vop", 2, False, []),
-    ("xvid_packed", 2, True, []),
-    ("xvid_mpegq", 2, False, ["mpeg_quant=1"]),
+B_WHY = "B-VOPs (the live rebuild is not proven on them yet)"
+
+
+@pytest.mark.parametrize("name,bf,packed,args,why", [
+    ("no_b", 0, False, [], None),
+    ("xvid_b_1vop", 2, False, [], B_WHY),
+    ("xvid_packed", 2, True, [], B_WHY),
+    ("xvid_mpegq", 2, False, ["mpeg_quant=1"], "MPEG quantization (the live rebuild is not proven on it yet)"),
 ])
-def test_rebuilt_gops_decode_clean(tmp_path, monkeypatch, vopenc_dir, name, bf, packed, args):
-    """B VOPs are padded in front: libavcodec cannot decode a B VOP followed by a user-data unit in its chunk"""
+def test_rebuilt_gops_decode_clean(tmp_path, monkeypatch, vopenc_dir, name, bf, packed, args, why):
+    """B VOPs are padded in front: libavcodec cannot decode a B VOP followed by a user-data unit in its chunk.
+    Offload refuses the classes real-file lab 4 froze (blockers), while the rebuild itself keeps being tested."""
     monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
-    errs, low = _rebuild(tmp_path, bf, packed, args)
+    errs, low, got = _rebuild(tmp_path, bf, packed, args)
     assert errs == [] and low >= 20
+    assert got == why
