@@ -742,6 +742,15 @@ def _encode_gop(S, g):
                     pay[j] = b""
             sizes = [len(b) for b in pay]
             over = [j for j in range(n) if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
+            if os.environ.get("MP4S_DEBUG"):  # lab only: one line a pass
+                import sys as _s
+                _s.stderr.write("MP4DBG g=%d pas=%d n=%d lead=%d pre=%d keyint=%d frozen=%d dropped=%d grey=%d over=%d %s | slots %s\n" % (
+                    g, pas, n, lead, pre, keyint, len(frozen), len(dropped), len(grey), len(over),
+                    " ".join("%s%d:%d>%d@%d%s" % (ty[rank[D[j]]], rank[D[j]], sizes[j], slot[j], qp[rank[D[j]]],
+                                                 "f" if rank[D[j]] in frozen else "") for j in over[:10]),
+                    " ".join("%s=%d/%d" % (t, sum(slot[j] for j in range(n) if ty[rank[D[j]]] == t) // max(1, sum(1 for j in range(n) if ty[rank[D[j]]] == t)),
+                                           sum(sizes[j] for j in range(n) if ty[rank[D[j]]] == t) // max(1, sum(1 for j in range(n) if ty[rank[D[j]]] == t)))
+                             for t in "IPBb")))
             if pas == HARD_PASSES - 1:
                 for j in over:
                     if ty[rank[D[j]]] == "b":
@@ -905,7 +914,7 @@ def _plan(orig, a, rep, work):
         mp4=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
         chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
-        preset=PRESET[codec], flags=_flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps,
+        preset=os.environ.get("MP4S_PRESET") or PRESET[codec], flags=_flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps,
         pid=sx.pick_ps_ids(codec, ps), qp_seed={}, lock=threading.Lock(), placed_v=[],
         strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": []}})
 
