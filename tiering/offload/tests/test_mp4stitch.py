@@ -277,10 +277,11 @@ def test_a_hung_tool_run_with_a_timeout_fails_instead_of_stalling():
         st.run([sys.executable, "-c", "import time; time.sleep(600)"], timeout=1)
 
 
-def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6):
+def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen=None):
     """_encode_gop on a fake encoder: 9 frames I0 b1 B2 b3 P4 b5 B6 b7 P8 (decode order I0 P4 B2 b1 b3 P8 B6 b5 b7),
     each frame's sample `base[rank] * 2 ** (-(qp - 26) / div)` bytes, a frozen one 6; slots in decode order. refs
-    {rank: [ranks]}: a frame also grows `2 ** ((qp - 26) / rdiv)` with each reference's QP (a softer reference costs bytes)"""
+    {rank: [ranks]}: a frame also grows `2 ** ((qp - 26) / rdiv)` with each reference's QP (a softer reference costs bytes);
+    seen, a list, gets each encode's {rank: qp}"""
     import threading
     ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(slots), timescale=24000)
@@ -292,6 +293,8 @@ def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6):
 
     def run_pair(dec, enc, n, frozen, grey, bps, err, pick=None, pre=0):
         qp = {int(x.split()[0]): int(x.split()[2]) for x in open(enc[0])}
+        if seen is not None:
+            seen.append(qp)
         with open(enc[1], "wb") as f:
             for r in ranks:
                 grow = 2 ** sum((qp[x] - 26) / rdiv for x in (refs or {}).get(r, ()))
@@ -321,8 +324,23 @@ def test_a_p_under_late_qp_takes_a_bigger_jump_before_it_is_frozen(tmp_path, mon
 
 def test_frames_pushed_over_by_their_references_raise_late_are_fitted_without_freezing(tmp_path, monkeypatch):
     # lab 1815: each raise made the frames referring to the raised one bigger, so frames in their slots went over one after
-    # another until the passes ran out and 179 frames froze; late, the whole GOP rises together and nothing freezes
+    # another until the passes ran out and 179 frames froze; this ripple must still fit without freezing
     base = [50, 140, 150, 140, 185, 140, 150, 140, 185]
     refs = {4: [0], 8: [4], 2: [0, 4], 6: [4, 8], 1: [0, 2], 3: [2, 4], 5: [4, 6], 7: [6, 8]}
     out, rep = _fit_gop(tmp_path, monkeypatch, [200] * 9, base, div=10, refs=refs, rdiv=9)
     assert rep["frozen"] == 0 and rep["dropped"] == 0
+
+
+def test_the_late_raise_leaves_the_i_and_frames_with_room_alone(tmp_path, monkeypatch):
+    # lab 1836: the GOP-wide raise took the I to 16% of its slot and frames frozen on its picture no longer fit; only a P or
+    # B near its slot is at risk of being pushed over, so only those rise with it
+    base = [50] * 9
+    base[4] = 230  # P4 is over until the sixth encode
+    base[6] = 185  # B6 sits at 92% of its slot
+    seen = []
+    _fit_gop(tmp_path, monkeypatch, [200] * 9, base, seen=seen)
+    assert len(seen) >= 5
+    # seen[3] is the last encode before the late rules: early, frames under half their slot were lowered
+    assert seen[-1][0] == seen[3][0]  # the I
+    assert seen[-1][2] == seen[3][2] and seen[-1][1] == seen[3][1]  # B2 and b1, far under their slots
+    assert seen[-1][6] > seen[3][6]  # B6, near its slot, rose with the late raise
