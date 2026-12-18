@@ -656,7 +656,7 @@ def _encode_gop(S, g):
         if not slots[d].coded:  # a dropped frame shows the anchor before it
             frozen[d] = max(x for x in anchors if x < d)
             q[d] = 31
-    ss = o.cts[iv["s"]] / o.timescale + S.clk + S.voff - 0.3 / S.fr_r
+    ss = o.cts[iv["s"]] / o.timescale + S.clk + S.bdelay + S.voff - 0.3 / S.fr_r
     base = os.path.join(S.work, "g%d" % g)
     ctl, es = base + ".ctl", base + ".vop"
     t0 = time.monotonic()
@@ -775,6 +775,23 @@ def _clock(path, lay):
     return float(d.get("format", {}).get("start_time") or 0) - lay.cts[0] / lay.timescale
 
 
+def _bdelay(path, lay, clk, t):
+    """how much later than its chunk's time ffmpeg stamps a decoded frame (s). With B-VOPs the decoder holds
+    each anchor back a frame and AVI has no reorder times: frames come out stamped one frame late, and the
+    decode's -ss and video_align go by those stamps. Read off the first keyframe decoded at or before t"""
+    d = sx.ffprobe_json(path, "-select_streams", "v:0", "-read_intervals", "%.3f%%+#8" % max(0.0, t),
+                        "-show_entries", "frame=key_frame,best_effort_timestamp_time")
+    st = next((float(f["best_effort_timestamp_time"]) for f in d.get("frames", [])
+               if f.get("key_frame") == 1 and f.get("best_effort_timestamp_time") not in (None, "N/A")), None)
+    keys = [lay.cts[s] / lay.timescale + clk for s in lay.sync]
+    k = max((x for x in keys if st is not None and x <= st + 1e-3), default=None)
+    vt = lay.tracks[lay.vtrack]
+    n = round((st - k) * vt["rate"] / vt["tick"]) if k is not None else None
+    if n is None or not 0 <= n <= 2:
+        raise sx.Unsupported("ffmpeg's frame times sit %s frames off the chunks'" % n)
+    return n * vt["tick"] / vt["rate"]
+
+
 def plan(a, rep, work):
     """everything the GOPs of one live rebuild of an AVI share: the alignment to the replacement, the encoder
     settings, the GOPs and chunks. No picture is encoded here."""
@@ -828,6 +845,7 @@ def _plan(orig, a, rep, work):
     rstreams = sx.ffprobe_json(repl, "-show_streams").get("streams", [])
     tail = min(20.0, orig.duration / ts + clk - cB - 1.0)
     off = sx.find_offset(src, repl, cA, cB, tail, rep)
+    bdelay = _bdelay(src, orig, clk, cA - 3.5)
     voff, vmargin = sx.video_align(src, repl, cA - 0.5, off)
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
@@ -856,7 +874,7 @@ def _plan(orig, a, rep, work):
                 args.append("%s_matrix=%s" % (k, ",".join(map(str, first[k]))))
     vtn = vt["number"]
     return SimpleNamespace(
-        avi=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
+        avi=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk, bdelay=bdelay,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=[], bpatch=None, ivs=ivs,
         chunks=chunks, copy_video=False, enc="mpeg4", v=v, voff=voff, fr_r=fr_r, kept=kept, repl=repl,
         enc_args=args, struct=structs, qp_seed={}, lock=threading.Lock(), placed_v=[],
