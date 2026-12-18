@@ -29,9 +29,14 @@ from . import subkeep
 MPEG4 = "V_MPEG4/ISO/ASP"
 FOURCC = {b"XVID", b"DX50", b"DIVX", b"FMP4", b"MP4V"}
 MAX_GOP = 600  # frames; vopenc holds 100000 and one encode of more is too long
-MAX_PASSES = 5  # encodes of one GOP before a VOP still bigger than its slot is frozen
-SPREAD_PASS = 6  # from this encode a VOP still too big freezes the rest of its GOP
+MAX_PASSES = 5  # from this encode a VOP still too big goes straight to the top lambda multiplier, then is frozen
+SPREAD_PASS = 6  # from this encode an anchor still too big freezes the rest of its GOP
 HARD_PASSES = 9  # then a GOP that still does not fit fails
+SOFT = (1, 3, 8)  # blur passes of a keyframe still too big at quantizer 31, in turn; then it goes grey
+LAMS = (1, 2, 8)  # lambda multipliers of a VOP still too big at quantizer 31, in turn (vopenc takes up to 8)
+# rate-distortion block decisions, with a B VOP's plain direct mode and every block without its residual among the
+# choices: what a multiplied lambda turns to. No trellis=1: it fits no more and halves the speed.
+ENC_RD = ["mbd=2", "mpv_flags=+mv0+skip_rd"]
 JOBS = 2
 CHUNK_S = 30
 QSEED = {"I": 5, "P": 7, "B": 9}
@@ -498,28 +503,6 @@ def _time_why(m, vol):
     return None
 
 
-def _unproven(vol, types):
-    """shortcut: real-file lab 4 (12-17) passed only Xvid without B-VOPs; B-VOPs (packed or not) and MPEG
-    quantization froze. Refused until a lab passes them, then delete this."""
-    if vol["quant_type"]:
-        return "MPEG quantization (the live rebuild is not proven on it yet)"
-    if "B" in types:
-        return "B-VOPs (the live rebuild is not proven on them yet)"
-    return None
-
-
-def _sampled_types(m, vol):
-    """VOP types of the first GOP and of 300 chunks 40% in (where lab 4's classifier looks)"""
-    n, out = len(m.offs), set()
-    i0 = n * 4 // 10
-    for i in list(range(m.sync[0], m.sync[1])) + list(range(i0, min(n, i0 + 300))):
-        try:
-            out |= {v.t for v in struct_of_data(m._read(m.offs[i], min(m.sizes[i], 1 << 20)), vol["tbits"])[1]}
-        except ValueError:  # an empty or VOP-less chunk (a dropped frame) says nothing about B-VOPs
-            pass
-    return out
-
-
 def blockers(path, lo=None, hi=None):
     """Why a live rebuild could not fill a lost stretch of this AVI, or None when it can. With lo and hi the
     chunks in the punched range [lo, hi) are read and checked; without, the layout and the first keyframe."""
@@ -555,8 +538,7 @@ def blockers(path, lo=None, hi=None):
                 vol = parse_vol(pre)
             else:
                 chs, vol = _gop_data(m, s, e)
-            why = vol_why(vol) or _time_why(m, vol) or _unproven(vol, _sampled_types(m, vol) if lo is None else {
-                x.t for x in frame_plan(chs)})
+            why = vol_why(vol) or _time_why(m, vol)
             if why:
                 return why
             if first is None:
@@ -629,8 +611,13 @@ def _gop_struct(S, g):
 
 def _encode_gop(S, g):
     """(the GOP's chunk payloads, each exactly its chunk's size; report). The quantizer of a VOP over its slot
-    is raised in proportion; one still too big after MAX_PASSES is frozen: it and the frames since the anchor
-    before it show that anchor's picture; from SPREAD_PASS the rest of the GOP with it"""
+    is raised in proportion. A packed chunk's anchor and B VOP share the chunk's bytes: each may take what the
+    other leaves. One still too big at quantizer 31 gets its lambda multiplied (LAMS; vopenc: it ends as blocks
+    without residual, a B VOP as the picture between its anchors); the keyframe instead is softened (SOFT), then grey.
+    One too big even then is frozen: it and the
+    frames since the anchor before it show that anchor's picture. Nothing refers to a B VOP: it freezes up to
+    its next anchor and no further; an anchor from SPREAD_PASS the rest of the GOP with it, and so does any VOP
+    too big in the last encode but one"""
     iv, o = S.ivs[g], S.orig
     chs, slots, vol = S.struct.pop(g, None) or _gop_struct(S, g)
     n = len(slots)
@@ -640,12 +627,17 @@ def _encode_gop(S, g):
     with S.lock:
         seed = dict(S.qp_seed)
     q = [seed.get(t, QSEED[t]) for t in ty]
-    frozen, grey, last, was_over = {}, set(), {}, set()
+    lam = [1] * n
+    at = {s.ref: d for d, s in enumerate(slots)}
+    mate = {d: at[(j, 1 - v)] for (j, v), d in at.items() if (j, 1 - v) in at}  # the two VOPs of a packed chunk
+    frozen, grey, last, was_over, soft = {}, set(), {}, set(), {}
     for d in range(1, n):
         if not slots[d].coded:  # a dropped frame shows the anchor before it
             frozen[d] = max(x for x in anchors if x < d)
             q[d] = 31
-    ss = o.cts[iv["s"]] / o.timescale + S.clk + S.voff - 0.3 / S.fr_r
+    ss = o.cts[iv["s"]] / o.timescale + S.clk + S.bdelay + S.voff - 0.3 / S.fr_r
+    # a VOL of ours without B-VOPs says low_delay, and ffmpeg would drop the original's frame of delay from there
+    bf = max(_longest_run(slots), 1 if S.bdelay else 0)
     base = os.path.join(S.work, "g%d" % g)
     ctl, es = base + ".ctl", base + ".vop"
     t0 = time.monotonic()
@@ -653,8 +645,8 @@ def _encode_gop(S, g):
     try:
         for pas in range(HARD_PASSES):
             with open(ctl, "w") as f:
-                f.writelines("%d %s %d\n" % (d, ty[d], q[d]) for d in range(n))
-            m4._run_pair(m4._dec_cmd(S, ss, n), _enc_cmd(S, ctl, es, _longest_run(slots), vol), n, frozen, grey, 1, base + ".err")
+                f.writelines("%d %s %d %g\n" % (d, ty[d], q[d], lam[d]) for d in range(n))
+            m4._run_pair(m4._dec_cmd(S, ss, n), _enc_cmd(S, ctl, es, bf, vol), n, frozen, grey, 1, base + ".err", soft=soft)
             pk = _read_packets(es, _vop_inc(o, vol))
             if [p[1] for p in pk] != corder or [p[0] for p in pk] != [ty[d] for d in corder]:
                 raise sx.ToolError("the encode's frame order is not the original's: expected %s, got %s" % (
@@ -672,26 +664,40 @@ def _encode_gop(S, g):
             if budget[0] < 0:
                 raise sx.ToolError("the VOL and user data are bigger than the keyframe's chunk")
             sizes = [len(vops[d]) for d in range(n)]
-            over = [d for d in range(n) if slots[d].coded and sizes[d] > budget[d]]
+            # what a VOP may take: its slot and, in a packed chunk, the bytes the other VOP leaves
+            room = [budget[d] + max(0, budget[mate[d]] - sizes[mate[d]]) if d in mate else budget[d] for d in range(n)]
+            over = [d for d in range(n) if slots[d].coded and sizes[d] > room[d]]
             if not over:
                 break
             if pas == HARD_PASSES - 1:
                 raise sx.ToolError("%d VOPs still bigger than their slots after %d encodes: %s" % (len(over), HARD_PASSES, " ".join(
-                    "%s%d:%d>%d@%d%s" % (ty[d], d, sizes[d], budget[d], q[d], "f" if d in frozen else "") for d in over[:6])))
+                    "%s%d:%d>%d@%d%s" % (ty[d], d, sizes[d], room[d], q[d], "f" if d in frozen else "") for d in over[:6])))
+            last_try = pas + 2 >= HARD_PASSES  # the next encode must fit: nothing new may come out of this one
             for d in over:
                 stuck = d in last and sizes[d] > 0.97 * last[d]
-                nq = max(q[d] + 1, math.ceil(q[d] * sizes[d] / (0.9 * budget[d])))
+                nq = max(q[d] + 1, math.ceil(q[d] * sizes[d] / (0.9 * room[d])))
                 if d == 0:
-                    if q[0] >= 31:
-                        grey.add(0)
+                    if q[0] >= 31:  # a softer picture first: a grey keyframe leaves every P after it the whole picture to paint
+                        k = next((x for x in SOFT if x > soft.get(0, 0)), None)
+                        if k is None or last_try:
+                            grey.add(0)
+                        else:
+                            soft[0] = k
                     q[0] = 31 if stuck else min(31, nq)
-                elif pas + 1 >= MAX_PASSES or (stuck and q[d] >= 31):
-                    a0 = max(x for x in anchors if x < d)
-                    for x in range(a0 + 1, n if pas + 1 >= SPREAD_PASS else d + 1):
-                        frozen.setdefault(x, a0)
-                        q[x] = 31  # a frozen frame repeats its anchor: at the top quantizer it is all skip
+                elif q[d] < 31 and (pas + 1 < MAX_PASSES or d not in was_over) and not last_try:
+                    q[d] = min(31, max(nq, q[d] + 3) if stuck else nq)  # also one first too big late: a frame before it changed
+                elif lam[d] < LAMS[-1] and d not in frozen and not last_try:
+                    q[d] = 31
+                    lam[d] = LAMS[-1] if pas + 1 >= MAX_PASSES else next(x for x in LAMS if x > lam[d])
                 else:
-                    q[d] = min(31, max(nq, q[d] + 3) if stuck else nq)
+                    a0 = max(x for x in anchors if x < d)
+                    if last_try or (ty[d] != "B" and pas + 1 >= SPREAD_PASS):
+                        end = n
+                    else:  # a B VOP between two anchors of one picture is all skipped blocks: its next anchor freezes too
+                        end = min(x for x in anchors if x > d) + 1 if ty[d] == "B" else d + 1
+                    for x in range(a0 + 1, end):
+                        frozen.setdefault(x, a0)
+                        q[x], lam[x] = 31, 1  # a frozen frame repeats its anchor: at the top quantizer it is all skip
             over_p = [d for d in over if ty[d] == "P"]
             if over_p:  # later anchors refer back through this P: each grows next pass
                 hit = set(over)
@@ -699,10 +705,15 @@ def _encode_gop(S, g):
                     if x > min(over_p) and x not in hit and x not in frozen:
                         q[x] = min(31, q[x] + 1)
             was_over.update(over)
-            for d in set(range(n)) - set(over):
-                # never lower a VOP that has been too big: it swings back over
-                if slots[d].coded and sizes[d] < 0.5 * budget[d] and d not in frozen and d not in was_over:
-                    q[d] = max(2, round(q[d] * (max(sizes[d], 1) / (0.9 * budget[d])) ** 0.5))
+            for d in set(range(n)) - set(over) if pas == 0 else ():
+                # lowered once, after the first encode, by 3 at most: a lowered VOP changes every frame that refers to it,
+                # and in a long GOP (DX50, 300 frames) lowering every pass kept pushing other VOPs over until the GOP froze.
+                # Never one that has been too big (it swings back over), nor one whose chunk's other VOP needs its bytes
+                m = mate.get(d, d)
+                if slots[d].coded and sizes[d] < 0.5 * budget[d] and d not in frozen and d not in was_over and (
+                        m == d or (sizes[d] + sizes[m] < 0.5 * (budget[d] + budget[m]) and m not in was_over)):
+                    nq = max(2, round(q[d] * (max(sizes[d], 1) / (0.9 * budget[d])) ** 0.5))
+                    q[d] = max(nq, q[d] - 3)
             last = {d: sizes[d] for d in over}
     finally:
         for x in (ctl, es, es + ".extra", base + ".err"):
@@ -715,7 +726,8 @@ def _encode_gop(S, g):
         if not s.coded:  # the original's frame was not coded: so is ours, at the time our encoder gave it
             nv = nvop(h[0], h[1], h[2], ours["tbits"])
         else:
-            nv = pad_vop(vops[d], budget[d], front=ty[d] == "B")
+            m = mate.get(d)  # a packed chunk's bytes go where its two VOPs need them
+            nv = pad_vop(vops[d], budget[d] if m is None else max(sizes[d], budget[d] + min(0, budget[m] - sizes[m])), front=ty[d] == "B")
             if s.ph is not None:  # the anchor was packed earlier: its slot shows it, at the anchor's time
                 nv2 = nvop(h[0], 0, h[2], ours["tbits"])
                 if len(nv2) > chs[s.ph][1][0].ln:
@@ -738,7 +750,8 @@ def _encode_gop(S, g):
             if qs:
                 S.qp_seed[t] = qs[len(qs) // 2]
     return pay, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "dropped": sum(1 for s in slots if not s.coded),
-                 "grey": bool(grey), "qp": [min(q), max(q)], "fill": round(sum(sizes) / max(1, sum(budget)), 3),
+                 "grey": bool(grey), "soft": soft.get(0, 0), "qp": [min(q), max(q)], "lam": sum(1 for x in lam if x > 1),
+                 "fill": round(sum(sizes) / max(1, sum(budget)), 3),
                  "wall_s": round(time.monotonic() - t0, 1)}
 
 
@@ -746,6 +759,49 @@ def _clock(path, lay):
     """ffmpeg's start time of the file minus the first chunk's own time (s)"""
     d = sx.ffprobe_json(path, "-show_entries", "format=start_time")
     return float(d.get("format", {}).get("start_time") or 0) - lay.cts[0] / lay.timescale
+
+
+def _bdelay(path, lay, clk, t):
+    """how much later than its chunk's time ffmpeg stamps a decoded frame (s). With B-VOPs the decoder holds
+    each anchor back a frame and AVI has no reorder times: frames come out stamped one frame late, and the
+    decode's -ss and video_align go by those stamps. Read off the first keyframe that follows a B frame in
+    one decode: a DX50 stream (no vol_control_parameters) is guessed low_delay until its first B-VOP, so the
+    keyframe a fresh decode starts on is stamped on time and the later ones a frame late"""
+    keys = [lay.cts[s] / lay.timescale + clk for s in lay.sync]
+    i = max((j for j, x in enumerate(keys) if x <= t + 1e-3), default=0)
+    vt = lay.tracks[lay.vtrack]
+    st, j = None, i
+    while st is None:
+        j = max(0, j - 1)
+        d = sx.ffprobe_json(path, "-select_streams", "v:0", "-read_intervals", "%.3f%%%.3f" % (max(0.0, keys[j]), keys[i] + 0.5),
+                            "-show_entries", "frame=key_frame,pict_type,best_effort_timestamp_time")
+        seen_b, kf = False, []
+        for f in d.get("frames", []):
+            if f.get("best_effort_timestamp_time") in (None, "N/A"):
+                continue
+            if f.get("key_frame") == 1:
+                kf.append(float(f["best_effort_timestamp_time"]))
+                if seen_b:  # the last of a keyframe run: a frame late, the others land on the next ones' times
+                    st = kf[-1]
+                continue
+            if st is not None:
+                break
+            seen_b = seen_b or f.get("pict_type") == "B"
+        if st is None and (j == 0 or keys[i] - keys[j] >= 60):
+            st = kf[-1] if kf else None  # no B-VOPs to be found: the delay of such a stream is steady
+            break
+    k = max((x for x in keys if st is not None and x <= st + 1e-3), default=None)
+    n = round((st - k) * vt["rate"] / vt["tick"]) if k is not None else None
+    if n is None or not 0 <= n <= 2:
+        raise sx.Unsupported("ffmpeg's frame times sit %s frames off the chunks'" % n)
+    return n * vt["tick"] / vt["rate"]
+
+
+def _decode_start_shifts(path):
+    """whether ffmpeg guesses low_delay wrong at the start of a decode (DX50: no vol_control_parameters, B-VOPs): the
+    per-GOP decodes of the replacement then stamp their first frames a frame earlier than a continuous one"""
+    r = sx.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#60", "-show_entries", "frame=pts", path])
+    return b"low_delay flag set incorrectly" in r.stderr
 
 
 def plan(a, rep, work):
@@ -801,6 +857,7 @@ def _plan(orig, a, rep, work):
     rstreams = sx.ffprobe_json(repl, "-show_streams").get("streams", [])
     tail = min(20.0, orig.duration / ts + clk - cB - 1.0)
     off = sx.find_offset(src, repl, cA, cB, tail, rep)
+    bdelay = _bdelay(src, orig, clk, cA - 3.5)
     voff, vmargin = sx.video_align(src, repl, cA - 0.5, off)
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
@@ -811,6 +868,8 @@ def _plan(orig, a, rep, work):
         raise sx.Refuse("replacement starts after the gap start")
     ovs = next((x for x in sx.ffprobe_json(src, "-show_streams").get("streams", []) if x.get("codec_type") == "video"), {})
     rv = next((x for x in rstreams if x.get("codec_type") == "video"), {})
+    if rv.get("codec_name") == "mpeg4" and _decode_start_shifts(repl):
+        raise sx.Unsupported("replacement's frame times depend on where a decode starts (MPEG-4 without vol_control_parameters)")
     if ovs.get("pix_fmt", "yuv420p") != "yuv420p":
         raise sx.Unsupported("pixel format %s" % ovs.get("pix_fmt"))
     fps = Fraction(vt["rate"], vt["tick"])
@@ -821,7 +880,7 @@ def _plan(orig, a, rep, work):
     fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
     # our VOL replaces the original's; the decoder must rebuild what the encoder reconstructs
     # no idct=xvid: on x86 it is the SSE2 IDCT, whose coefficient permutation the mpeg4 encoder asserts against
-    args = ["flags=+bitexact", "vtag=" + vt["fourcc"].decode("latin1")]
+    args = ["flags=+bitexact", "vtag=" + vt["fourcc"].decode("latin1")] + ENC_RD
     if first["quant_type"]:
         args.append("mpeg_quant=1")
         for k in ("intra", "inter"):
@@ -829,7 +888,7 @@ def _plan(orig, a, rep, work):
                 args.append("%s_matrix=%s" % (k, ",".join(map(str, first[k]))))
     vtn = vt["number"]
     return SimpleNamespace(
-        avi=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
+        avi=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk, bdelay=bdelay,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=[], bpatch=None, ivs=ivs,
         chunks=chunks, copy_video=False, enc="mpeg4", v=v, voff=voff, fr_r=fr_r, kept=kept, repl=repl,
         enc_args=args, struct=structs, qp_seed={}, lock=threading.Lock(), placed_v=[],
