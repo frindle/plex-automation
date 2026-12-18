@@ -356,8 +356,16 @@ def _body_spans(data, base, tbits):
     return [(base + v.off + 8, v.ln - 8) for v in _vops(heads, len(data), tbits) if v.coded and v.ln > 8]
 
 
+def _empty_chunk():
+    """an empty chunk (an encoder's dropped frame: the player repeats the picture before it) is a frame that was not
+    coded and has no bytes, not even a not-coded VOP; the rebuild writes it back empty"""
+    return b"", [Vop(t="P", m=0, inc=0, coded=False, off=0, ln=0)]
+
+
 def struct_of_data(data, tbits):
     """(prefix bytes before the first VOP, [Vop]) of a whole chunk payload"""
+    if not data:
+        return _empty_chunk()
     heads = [(m.start(), data[m.start() + 4:m.start() + 8]) for m in re.finditer(SC_VOP, data)]
     if not heads:
         raise ValueError("a video chunk without a VOP")
@@ -400,6 +408,8 @@ def raw_of_kept(f, kept, pos, size):
 
 def struct_of_kept(f, kept, pos, size, tbits):
     """the same as struct_of_data, read from what the offload kept (the VOP bodies are gone)"""
+    if not size:
+        return _empty_chunk()
     pre, heads = raw_of_kept(f, kept, pos, size)
     return pre, _vops(heads, size, tbits)
 
@@ -411,6 +421,8 @@ def frame_plan(chs):
     that follow it in the file. Packed (a chunk of an anchor and a B): a chunk is a frame time; the B is its
     frame, a lone not-coded VOP shows the anchor waiting. ValueError with the reason when no such order."""
     slots = []
+    if any(not vs[0].ln for _p, vs in chs) and any(len(vs) > 1 or vs[0].t == "B" for _p, vs in chs):
+        raise ValueError("an empty video chunk in a GOP with B VOPs")  # whether it stands for an anchor or a B is not known
     if any(len(c[1]) > 1 for c in chs):
         held = None
         for j, (_p, vs) in enumerate(chs):
@@ -524,15 +536,11 @@ def blockers(path, lo=None, hi=None):
             return "a GOP of %d frames" % max(gl)
         if lo is not None and not (m.moov[1] <= lo or m.moov[0] >= hi):
             return "the index lies inside the punched range"
-        if lo is None and 0 in m.sizes:
-            return "empty video chunks"
         first = None
         for k, s in enumerate(m.sync):
             if lo is not None and not lo <= m.offs[s] < hi:
                 continue
             e = m.sync[k + 1] if k + 1 < len(m.sync) else n
-            if lo is not None and 0 in m.sizes[s:e]:
-                return "empty video chunks"
             if lo is None:  # the layout and one keyframe's VOL
                 pre = m._read(m.offs[s], min(m.sizes[s], 4096))
                 vol = parse_vol(pre)
@@ -724,7 +732,7 @@ def _encode_gop(S, g):
         ln = chs[j][1][v].ln
         h = vop_head(vops[d][4:8], ours["tbits"])
         if not s.coded:  # the original's frame was not coded: so is ours, at the time our encoder gave it
-            nv = nvop(h[0], h[1], h[2], ours["tbits"])
+            nv = nvop(h[0], h[1], h[2], ours["tbits"]) if ln else b""
         else:
             m = mate.get(d)  # a packed chunk's bytes go where its two VOPs need them
             nv = pad_vop(vops[d], budget[d] if m is None else max(sizes[d], budget[d] + min(0, budget[m] - sizes[m])), front=ty[d] == "B")

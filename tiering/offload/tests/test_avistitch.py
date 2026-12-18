@@ -275,7 +275,7 @@ def _src(seed=None):
 STILL = (28, 32)  # tight: the original stands still from this anchor to the next one
 
 
-def _rebuild(tmp, bf, packed, args=(), tight=False, types=None, dx50=False):
+def _rebuild(tmp, bf, packed, args=(), tight=False, types=None, dx50=False, empty=()):
     """(ffmpeg's error lines, lowest PSNR of a frame, blockers of the original, _encode_gop's reports) of the AVI with
     all GOPs but its first and last rebuilt by _encode_gop (types: the frame types, else GOP-long ones; dx50: _dx50_like). tight: B slots as small as ours come out (the top quantizer, and
     other noise in the replacement), and a still stretch whose VOPs are smaller than any of a moving picture"""
@@ -302,6 +302,8 @@ def _rebuild(tmp, bf, packed, args=(), tight=False, types=None, dx50=False):
     if dx50:  # what ffmpeg knows packed B-VOPs by
         ch = [c.replace(av.SC_VOP, b"\x00\x00\x01\xb2DivX503b1393p" + av.SC_VOP, 1) if b"\x00\x00\x01\x20" in c else c for c in ch]
     keys = [av.vop_head(c[c.find(av.SC_VOP) + 4:c.find(av.SC_VOP) + 8], tb)[0] == 0 for c in ch]
+    for i in empty:  # an encoder's dropped frames: chunks of no bytes
+        ch[i] = b""
     orig = tmp / "o.avi"
     make_avi(tmp / "x.avi" if dx50 else orig, ch, keys, w=W, h=H)
     if dx50:
@@ -347,7 +349,7 @@ def _rebuild(tmp, bf, packed, args=(), tight=False, types=None, dx50=False):
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(orig), "-i", str(reb), "-filter_complex",
                     "[0:v:0][1:v:0]psnr=stats_file=" + str(tmp / "psnr.log"), "-f", "null", "-"], capture_output=True, check=True)
     v = [100.0 if x == "inf" else float(x) for x in re.findall(r"psnr_avg:(\S+)", (tmp / "psnr.log").read_text())]
-    assert len(v) == len(ch) or packed
+    assert len(v) == len(ch) - len(empty) or packed
     return list((dec(reb) - base).elements()), min(v), why, reps
 
 
@@ -514,3 +516,32 @@ def test_video_align_counts_from_each_files_start_time(tmp_path):
         return subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % ss, "-i", p, "-frames:v", "1",
                                "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
     assert first(r, 5.0 + voff) == first(o, 5.0)
+
+
+def _frames(f):
+    return int(av.sx.ffprobe_json(str(f), "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames")["streams"][0]["nb_read_frames"])
+
+
+def test_empty_chunks_are_kept_outside_the_stretch_and_rebuilt_empty_inside(tmp_path, monkeypatch, vopenc_dir):
+    """real-file lab (12-19): dropped frames written as 0-byte chunks no longer refuse a file. They are not-coded
+    frames that stay empty; every other chunk is rebuilt, the frame count and every byte outside the stretch hold"""
+    monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
+    empty = (10, 30, 31, 60, 90)  # 30, 31 and 60 lie in the rebuilt stretch (chunks 25..75), 10 and 90 outside
+    errs, low, why, reps = _rebuild(tmp_path, 0, False, empty=empty)
+    assert errs == [] and low >= 20 and why is None
+    assert sum(r["dropped"] for r in reps) == 3
+    m = av.AviLayout(str(tmp_path / "o.avi"))
+    try:
+        assert [i for i, n in enumerate(m.sizes) if not n] == list(empty)
+        lo, hi = m.offs[m.sync[1]], m.offs[m.sync[-1]]
+    finally:
+        m.f.close()
+    assert av.blockers(str(tmp_path / "o.avi"), lo, hi) is None
+    a, b = (tmp_path / "o.avi").read_bytes(), (tmp_path / "rebuilt.avi").read_bytes()
+    assert len(a) == len(b) and a[:lo] == b[:lo] and a[hi:] == b[hi:] and a[lo:hi] != b[lo:hi]
+    assert _frames(tmp_path / "rebuilt.avi") == _frames(tmp_path / "o.avi") == NFR - len(empty)
+    m = av.AviLayout(str(tmp_path / "rebuilt.avi"))
+    try:
+        assert [i for i, n in enumerate(m.sizes) if not n] == list(empty)
+    finally:
+        m.f.close()
