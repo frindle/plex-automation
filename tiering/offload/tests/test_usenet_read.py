@@ -156,6 +156,142 @@ def test_a_missing_first_part_is_no_verdict_on_the_range(srv):
         u.close()
 
 
+# ------------------------------------------------------------------ RAR5 volume sets
+
+def _vint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        out.append(n & 0x7F | (0x80 if n > 0x7F else 0))
+        n >>= 7
+        if not n:
+            return bytes(out)
+
+
+def _block(typ, flags, fields=b"", extra=b"", dsize=None) -> bytes:
+    body = _vint(typ) + _vint(flags | (1 if extra else 0) | (2 if dsize is not None else 0))
+    body += (_vint(len(extra)) if extra else b"") + (_vint(dsize) if dsize is not None else b"")
+    body += fields + extra
+    head = _vint(len(body)) + body
+    return zlib.crc32(head).to_bytes(4, "little") + head
+
+
+def rar_volume(j, v, usize, piece, method=0, extra=b"", name=b"movie.mkv", dsize=None) -> bytes:
+    """Volume j of v, byte for byte as RAR5 writes a stored file split over volumes."""
+    main = _block(1, 0, _vint(1 | (2 if j > 1 else 0)) + (_vint(j - 1) if j > 1 else b""))
+    ff = (_vint(0) + _vint(usize) + _vint(0) + _vint(method << 7) + _vint(0) +
+          _vint(len(name)) + name)
+    fh = _block(2, (8 if j > 1 else 0) | (16 if j < v else 0), ff, extra,
+                len(piece) if dsize is None else dsize)
+    return (ur.RAR5_SIG + main + fh + piece +
+            _block(5, 0, _vint(1 if j < v else 0)))
+
+
+def rar_set(srv, data, pieces, parts=4, subjects=None, **kw) -> bytes:
+    """Post ``data`` as RAR5 volumes holding ``pieces`` sizes; returns the NZB."""
+    assert sum(pieces) == len(data)
+    files, at = [], 0
+    for j, n in enumerate(pieces, 1):
+        ids = [f"v{j}p{i}@t" for i in range(parts)]
+        vol = rar_volume(j, len(pieces), len(data), data[at:at + n], **kw)
+        post(srv, vol, ids)
+        subj = (subjects[j - 1] if subjects else
+                f"[{j}/9] - &quot;x.part{j:02d}.rar&quot; yEnc (1/{parts})")
+        files.append((subj, ids, 1000))
+        at += n
+    return nzb_of(*files)
+
+
+def _rar_reader(srv, data, pieces, **kw):
+    return ur.UsenetFile(rar_set(srv, data, pieces, **kw), srv.cfg(), len(data))
+
+
+RAR_DATA = os.urandom(4500)
+RAR_PIECES = [999, 1000, 1000, 1000, 501]
+
+
+def test_a_stored_rar5_set_reads_across_volumes(srv):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES)
+    try:
+        for off, n in ((0, 10), (990, 20), (1500, 100), (3999, 100), (4400, 100),
+                       (900, 1300), (500, 3500), (0, 4500)):
+            assert u.read(off, n) == RAR_DATA[off:off + n], (off, n)
+    finally:
+        u.close()
+
+
+def test_a_single_volume_and_a_two_volume_set(srv):
+    for pieces in ([4500], [2000, 2500]):
+        srv.bodies.clear()
+        u = _rar_reader(srv, RAR_DATA, pieces)
+        try:
+            assert u.read(1900, 400) == RAR_DATA[1900:2300]
+            assert u.read(0, 4500) == RAR_DATA
+        finally:
+            u.close()
+
+
+def test_a_volume_that_differs_from_the_prediction_gives_no_bytes(srv):
+    u = _rar_reader(srv, RAR_DATA, [999, 1000, 900, 1000, 601])
+    try:
+        assert u.read(1500, 10) == RAR_DATA[1500:1510]  # volume 2 is as predicted
+        with pytest.raises(ur.CannotTell):
+            u.read(2100, 10)
+        with pytest.raises(ur.CannotTell):
+            u.read(1900, 400)
+    finally:
+        u.close()
+
+
+@pytest.mark.parametrize("kw", [
+    dict(method=3), dict(extra=_vint(5) + _vint(1) + b"\0" * 4), dict(name=b"")])
+def test_a_compressed_or_encrypted_set_cannot_tell(srv, kw):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, **kw)
+    try:
+        with pytest.raises(ur.CannotTell):
+            u.read(0, 10)
+        served = srv.bodies_served
+        with pytest.raises(ur.CannotTell):
+            u.read(0, 10)
+        assert srv.bodies_served == served  # failure while mapping is remembered
+    finally:
+        u.close()
+
+
+def test_a_rar_set_of_another_size_cannot_tell(srv):
+    u = ur.UsenetFile(rar_set(srv, RAR_DATA, RAR_PIECES), srv.cfg(), len(RAR_DATA) + 1)
+    with pytest.raises(ur.CannotTell):
+        u.read(0, 10)
+    u.close()
+
+
+def test_obfuscated_volume_names_cannot_tell(srv):
+    subj = [f"&quot;{i:08x}&quot; yEnc" for i in range(5)]
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, subjects=subj)
+    with pytest.raises(ur.CannotTell):
+        u.read(0, 10)
+    u.close()
+
+
+def test_volumes_that_are_not_one_to_v_cannot_tell(srv):
+    nzb = rar_set(srv, RAR_DATA, RAR_PIECES).replace(b"part03", b"part07")
+    u = ur.UsenetFile(nzb, srv.cfg(), len(RAR_DATA))
+    with pytest.raises(ur.CannotTell):
+        u.read(0, 10)
+    u.close()
+
+
+def test_a_missing_article_of_a_rar_range_is_missing(srv):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES)
+    try:
+        assert u.read(0, 10) == RAR_DATA[:10]
+        del srv.bodies["v3p2@t"]
+        with pytest.raises(ur.ArticleMissing):
+            u.read(1999 + 400, 100)  # in volume 3, third part
+        assert u.read(0, 10) == RAR_DATA[:10]  # a range failure is not remembered
+    finally:
+        u.close()
+
+
 def _articles(monkeypatch, tmp_path, srvs, nzb, size):
     from tiering.offload import nntp_stat
     from tiering.offload import runner as R

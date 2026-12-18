@@ -7,19 +7,25 @@ reads, on articles whose CRC-checked bytes are ``L``'s). ``UsenetFile.read`` set
 which: it fetches the articles that cover the range with BODY, decodes them, checks each
 part's CRC32 and returns the bytes the upload really holds.
 
-It only answers for an upload that posts the file itself: the NZB must hold a file
-whose yEnc size is the local size, cut into parts of one size (all but the last). A
-packed upload (RAR volumes) or anything unexpected gives None ("cannot tell"), and so
-does a provider that cannot be asked. It never raises for those.
+It only answers for an upload that holds the file's bytes at a place it can prove: a
+file posted itself (yEnc size is the local size), or one STORED (method 0, unencrypted)
+in a RAR5 ``.partN.rar`` volume set, whose headers must say exactly where each volume's
+slice sits. Parts must be of one size (all but the last). Compressed or encrypted sets,
+RAR4, obfuscated names and anything else unexpected is "cannot tell", and so is a
+provider that cannot be asked. Bytes are never returned from a guessed position.
 """
 from __future__ import annotations
 
 import io
+import re
 import threading
 import zlib
 from xml.etree.ElementTree import ParseError, iterparse
 
 from .nntp_stat import NntpUnavailable, ProviderCfg, _Conn
+
+RAR5_SIG = b"Rar!\x1a\x07\x01\x00"
+MAX_VOLUMES = 127  # shortcut: a bigger set has a 2-byte volume-number vint, parse it when one shows up
 
 MAX_FILES_PROBED = 3  # NZB files (largest first) whose first part is fetched to find L
 _T = bytes((i - 42) & 0xFF for i in range(256))
@@ -91,15 +97,21 @@ def ydecode(lines: list[bytes]) -> tuple[dict, bytes]:
 
 
 def nzb_files(nzb_bytes: bytes) -> list[list[str]]:
-    """Each NZB file's message-ids in part order. A file whose numbers are not 1..n
-    is left out: its parts cannot be placed."""
+    """Each NZB file's message-ids in part order, largest file first."""
+    return [ids for _, ids in nzb_entries(nzb_bytes)]
+
+
+def nzb_entries(nzb_bytes: bytes) -> list[tuple[str, list[str]]]:
+    """Each NZB file's (subject, message-ids in part order), largest first. A file whose
+    numbers are not 1..n is left out: its parts cannot be placed."""
     files = []
     try:
         segs: list = []
+        subject = ""
         for ev, el in iterparse(io.BytesIO(nzb_bytes), events=("start", "end")):
             tag = el.tag.rsplit("}", 1)[-1]
             if ev == "start" and tag == "file":
-                segs = []
+                segs, subject = [], el.get("subject") or ""
             elif ev == "end" and tag == "segment":
                 t = (el.text or "").strip()
                 try:
@@ -110,12 +122,66 @@ def nzb_files(nzb_bytes: bytes) -> list[list[str]]:
                 segs.sort()
                 if segs and [s[0] for s in segs] == list(range(1, len(segs) + 1)) and \
                         all(s[2] for s in segs):
-                    files.append((sum(s[1] for s in segs), [s[2] for s in segs]))
+                    files.append((sum(s[1] for s in segs), subject, [s[2] for s in segs]))
                 el.clear()
     except ParseError:
         return []
     files.sort(key=lambda f: -f[0])
-    return [ids for _, ids in files]
+    return [(subj, ids) for _, subj, ids in files]
+
+
+def rar5_head(data: bytes) -> dict:
+    """First file header of a RAR5 volume's first part, strictly parsed (header CRCs
+    checked): volume number (0 when the field is absent), name, unpacked size, split
+    flags, and where its data sits (offset, size). Raises CannotTell for anything not
+    plainly a stored, unencrypted, non-directory file in a volume set."""
+    from .rar_peek import _vint  # lazy: rar_peek imports ydecode from here
+    if not data.startswith(RAR5_SIG):
+        raise CannotTell("not a RAR5 volume")
+    i, out = len(RAR5_SIG), {}
+    for want in (1, 2):
+        try:
+            crc = int.from_bytes(data[i:i + 4], "little")
+            hsize, j = _vint(data, i + 4)
+            end = j + hsize
+            typ, k = _vint(data, j)
+            flags, k = _vint(data, k)
+            extra = dsize = 0
+            if flags & 1:
+                extra, k = _vint(data, k)
+            if flags & 2:
+                dsize, k = _vint(data, k)
+            if end > len(data) or extra > hsize or zlib.crc32(data[i + 4:end]) != crc:
+                raise CannotTell("rar header")
+            if typ != want:
+                raise CannotTell("rar block order")
+            if want == 1:
+                af, k = _vint(data, k)
+                out["vol"] = _vint(data, k)[0] if af & 2 else 0
+                if not af & 1:
+                    raise CannotTell("rar not a volume")
+                i = end + dsize
+                continue
+            ff, k = _vint(data, k)
+            usize, k = _vint(data, k)
+            _attr, k = _vint(data, k)
+            k += (4 if ff & 2 else 0) + (4 if ff & 4 else 0)
+            comp, k = _vint(data, k)
+            _os, k = _vint(data, k)
+            nlen, k = _vint(data, k)
+            area, p = data[end - extra:end], 0
+            while p < len(area):
+                sz, p2 = _vint(area, p)
+                if sz == 0 or _vint(area, p2)[0] == 0x01:
+                    raise CannotTell("rar extra record")
+                p = p2 + sz
+        except (TypeError, IndexError):  # _vint returned None / ran off the bytes
+            raise CannotTell("rar header") from None
+        if ff & 9 or comp >> 7 & 7 or not flags & 2 or nlen == 0 or k + nlen > end:
+            raise CannotTell("rar not stored")
+        out.update(name=data[k:k + nlen], usize=usize, before=bool(flags & 8),
+                   after=bool(flags & 16), doff=end, dsize=dsize)
+    return out
 
 
 class UsenetFile:
@@ -130,6 +196,9 @@ class UsenetFile:
         self.conn = None
         self.ids: list[str] | None = None  # the file's parts, once found
         self.part = 0  # bytes per part (all but the last)
+        self.vols: list[list[str]] | None = None  # a RAR5 set's volumes, once found
+        self.first: dict = {}  # message-id -> decoded first part of a volume
+        self.lay: dict = {}  # volume index -> (ids, part size, volume size, start, off, len)
         self.failed = None  # why it cannot answer, once known
 
     def _body(self, mid: str) -> list[bytes]:
@@ -156,8 +225,8 @@ class UsenetFile:
             self.conn = None
 
     def _find(self):
-        files = nzb_files(self.nzb_bytes)
-        for ids in files[:MAX_FILES_PROBED]:
+        entries = nzb_entries(self.nzb_bytes)
+        for _subj, ids in entries[:MAX_FILES_PROBED]:
             info, data = ydecode(self._body(ids[0]))
             if info["size"] != self.size:
                 continue
@@ -168,17 +237,106 @@ class UsenetFile:
                 raise CannotTell("parts are not one size")
             self.ids, self.part = ids, p
             return
-        raise CannotTell("no posted file of this size")
+        self._find_rar(entries)
+
+    def _first(self, mid: str):
+        if mid not in self.first:
+            self.first[mid] = ydecode(self._body(mid))
+        return self.first[mid]
+
+    def _find_rar(self, entries):
+        """The NZB's ``.partN.rar`` files as volumes 1..V; the local file stored in them."""
+        from .rar_peek import _PART  # lazy: rar_peek imports ydecode from here
+        vols = []
+        for subj, ids in entries:
+            q = re.search(r'"([^"]+)"', subj)
+            m = _PART.search(q.group(1) if q else subj.strip())
+            if m:
+                vols.append((int(m.group(1)), ids))
+        vols.sort(key=lambda v: v[0])
+        if not vols:
+            raise CannotTell("no posted file of this size")
+        if [n for n, _ in vols] != list(range(1, len(vols) + 1)) or len(vols) > MAX_VOLUMES:
+            raise CannotTell("rar volumes are not 1..V")
+        self.vols = [ids for _, ids in vols]
+        h1 = rar5_head(self._first(self.vols[0][0])[1])
+        v = len(self.vols)
+        if h1["vol"] or h1["usize"] != self.size or h1["before"] or h1["after"] != (v > 1):
+            raise CannotTell("rar first volume")
+        self.head1, self.d1 = h1, h1["dsize"]
+        if v == 1:
+            if self.d1 != self.size:
+                raise CannotTell("rar data size")
+        else:
+            h2 = rar5_head(self._first(self.vols[1][0])[1])
+            self.h2, self.d2 = h2["doff"], h2["dsize"]
+            if self.d2 <= 0 or self.d1 + (v - 2) * self.d2 >= self.size:
+                raise CannotTell("rar data size")
+        for k in range(min(v, 2)):
+            self._volume(k)
+
+    def _span(self, v: int):
+        """Predicted (start in the file, data offset in the volume, data length) of volume v."""
+        if v == 0:
+            return 0, self.head1["doff"], self.d1
+        start = self.d1 + (v - 1) * self.d2
+        return start, self.h2, (self.d2 if v < len(self.vols) - 1 else self.size - start)
+
+    def _volume(self, v: int):
+        """Volume v's (ids, part size, volume size, start, data offset, data length), checked
+        once against its own first part: what the headers predicted must be what it says."""
+        if v in self.lay:
+            return self.lay[v]
+        ids, n = self.vols[v], len(self.vols)
+        start, off, ln = self._span(v)
+        info, data = self._first(ids[0])
+        if info["begin"] != 1 or not data:
+            raise CannotTell("first part does not start the file")
+        p, vsize = len(data), info["size"]
+        if (len(ids) - 1) * p >= vsize or len(ids) * p < vsize:
+            raise CannotTell("parts are not one size")
+        if v:
+            h = rar5_head(data)
+            h1 = self.head1
+            if (h["vol"] != v or h["name"] != h1["name"] or h["usize"] != self.size or
+                    not h["before"] or h["after"] != (v < n - 1) or h["doff"] != off or
+                    h["dsize"] != ln):
+                raise CannotTell("rar volume differs from the prediction")
+        if off + ln > vsize:
+            raise CannotTell("rar data past the volume")
+        self.lay[v] = (ids, p, vsize, start, off, ln)
+        return self.lay[v]
+
+    def _read_rar(self, off: int, n: int) -> bytes:
+        out = bytearray()
+        for v in range(len(self.vols)):
+            start, doff, ln = self._span(v)
+            a, b = max(off, start), min(off + n, start + ln)
+            if a >= b:
+                continue
+            ids, p, vsize, *_ = self._volume(v)
+            q, e = doff + a - start, doff + b - start
+            for k in range(q // p, (e - 1) // p + 1):
+                mid = ids[k]
+                info, data = self.first[mid] if mid in self.first else ydecode(self._body(mid))
+                if info["begin"] != k * p + 1 or info["size"] != vsize:
+                    raise CannotTell("part out of place")
+                out += data[max(q - k * p, 0):e - k * p]
+        if len(out) != n:
+            raise CannotTell("rar range")
+        return bytes(out)
 
     def read(self, off: int, n: int) -> bytes:
         with self.mu:
             if self.failed:
                 raise CannotTell(self.failed)
             try:
-                if self.ids is None:
+                if self.ids is None and self.vols is None:
                     self._find()
                 if off < 0 or n <= 0 or off + n > self.size:
                     raise CannotTell("range outside the file")
+                if self.vols is not None:
+                    return self._read_rar(off, n)
                 p = self.part
                 out = bytearray()
                 for k in range(off // p, (off + n - 1) // p + 1):
@@ -192,7 +350,7 @@ class UsenetFile:
                 self.failed = f"provider {e.kind}"  # do not keep knocking tonight
                 raise CannotTell(self.failed) from None
             except CannotTell as e:
-                if self.ids is None:
+                if self.ids is None and (self.vols is None or len(self.lay) < min(len(self.vols), 2)):
                     self.failed = str(e)  # no file to read: the same for every chunk
                     raise CannotTell(self.failed) from None  # a probed part, not one of the range
                 raise
