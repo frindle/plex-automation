@@ -1,6 +1,8 @@
 """mp4stitch: frame types and coded order, access-unit split, filler, the y4m relay. Pure Python, no ffmpeg."""
 import io
 import os
+import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -110,3 +112,25 @@ def test_open_layout_sends_mp4_to_mp4stitch(tmp_path):
     with pytest.raises(st.Unsupported, match="moov"):
         st.open_layout(str(p))
     assert st.rebuild_blockers(str(p)).startswith("mp4 stitch cannot read")
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg with libx265")
+def test_dolby_vision_sample_entry_is_rebuilt_like_hvc1(tmp_path):
+    p = tmp_path / "a.mp4"
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=25", "-frames:v", "150",
+                        "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-x265-params", "keyint=25:min-keyint=25:bframes=0:log-level=none",
+                        "-tag:v", "hvc1", "-y", str(p)], capture_output=True)
+    if r.returncode:
+        pytest.skip("no libx265")
+    assert st.rebuild_blockers(str(p)) is None
+    b = p.read_bytes()
+    assert b.count(b"hvc1") == 1
+    dv = tmp_path / "dv.mp4"
+    # same layout; the sample entry's size is unchanged by the fourcc swap, and a dvcC child is not read by the parser
+    dv.write_bytes(b.replace(b"hvc1", b"dvh1"))
+    lay = m4.Mp4Layout(str(dv))
+    assert lay.tracks[lay.vtrack]["codec"] == m4.HEVC and lay.tracks[lay.vtrack]["private"]
+    lay.f.close()
+    assert st.rebuild_blockers(str(dv)) is None
+    dv.write_bytes(b.replace(b"hvc1", b"dvhe"))
+    assert st.rebuild_blockers(str(dv)) is None
