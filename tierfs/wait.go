@@ -180,7 +180,8 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 		}
 		f := h.stubFile()
 		if !h.allDone.Load() || h.holeIn(f, off, n) {
-			if h.remoteNow(first, last) && h.readMid(context.WithValue(ctx, remoteFirstKey{}, true), p, off, false) == nil {
+			if through, ok := h.cueThrough(first, off+n); ok && h.remoteNow(first, last) &&
+				h.readMid(context.WithValue(ctx, remoteFirstKey{}, through), p, off, false) == nil {
 				return true, nil
 			}
 			// A bad or unreachable chunk: wait on the promote, whose rebuild fills a lost stretch.
@@ -306,6 +307,37 @@ func (h *handle) remoteNow(first, last int64) bool {
 	h.noteWant(miss)
 	h.srv.m.RemoteFirst.Add(1)
 	return true
+}
+
+// cueAheadMax is the furthest a remote-first read looks ahead, held in memory by its stream. A file
+// whose video cues are further apart is not read remote-first: its reads wait for the promote, whose
+// fill holds a chunk back the same way on disk. A manifest without cue_gap (written before it was
+// measured) gets this much: wider than the cue gap of nearly every file (10 s of 50 Mbit/s is 60 MiB).
+const cueAheadMax = 64 << 20
+
+// cueThrough is where the remote must be verified up to before a remote-first read of the chunks from
+// first to end is
+// served: through the chunk holding the first video cue after the read's last chunk, as
+// livestitch.listable holds back the fill. A stretch lost past that chunk starts its rebuild at that
+// cue or later, so it rewrites none of the bytes served; one lost before it fails the read, which
+// then waits for the promote, whose stitch takes the chunks first. False: the cues are too far
+// apart, or the remote already failed to verify a chunk this read would need.
+func (h *handle) cueThrough(first, end int64) (int64, bool) {
+	gap := int64(cueAheadMax)
+	if h.m.CueGap != nil {
+		gap = *h.m.CueGap
+	}
+	if gap > cueAheadMax {
+		return 0, false
+	}
+	through := end
+	if gap > 0 {
+		through = min(h.ck.alignDown(h.ck.alignDown(end-1)+h.ck.size+gap)+h.ck.size, h.m.MidEnd())
+	}
+	if b := h.badRemote.Load(); b >= first && b < through {
+		return 0, false
+	}
+	return through, true
 }
 
 // holdLook is how stale the fill listing may be when a read of a listed chunk is let through.

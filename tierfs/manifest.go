@@ -37,6 +37,11 @@ type Manifest struct {
 	// the zero runs a provider-less segment leaves, until the manifest is
 	// rewritten with chunks_b3 and without this flag.
 	Pending bool `json:"pending,omitempty"`
+	// CueGap bounds, in bytes, how far the next video cue is from any byte of the middle (nil: not
+	// measured, see cueThrough). A live stitch rebuilds a lost stretch from the last video cue
+	// before it, so it rewrites chunks before the lost one: a remote-first read waits until the
+	// remote has verified that far ahead, as the fill does before it lists a chunk.
+	CueGap *int64 `json:"cue_gap,omitempty"`
 }
 
 var (
@@ -69,6 +74,8 @@ func (m *Manifest) Validate() error {
 		return errors.New("reserved id")
 	case m.ChunkSize <= 0 || m.ChunkSize > 16<<20:
 		return errors.New("bad chunk_size")
+	case m.CueGap != nil && *m.CueGap < 0:
+		return errors.New("bad cue_gap")
 	case m.Pending && m.ChunksB3 != "":
 		return errors.New("pending manifest has chunks_b3")
 	case !m.Pending && len(m.ChunksB3) != 64:
