@@ -197,7 +197,8 @@ class UsenetFile:
         self.ids: list[str] | None = None  # the file's parts, once found
         self.part = 0  # bytes per part (all but the last)
         self.vols: list[list[str]] | None = None  # a RAR5 set's volumes, once found
-        self.first: dict = {}  # message-id -> decoded first part of a volume
+        # shortcut: keeps whole first parts (one per volume touched, <= ~100 MB for 127), keep only headers if a long reader shows up
+        self.first: dict = {}  # message-id -> decoded first part of a probed file or volume
         self.lay: dict = {}  # volume index -> (ids, part size, volume size, start, off, len)
         self.failed = None  # why it cannot answer, once known
 
@@ -227,7 +228,7 @@ class UsenetFile:
     def _find(self):
         entries = nzb_entries(self.nzb_bytes)
         for _subj, ids in entries[:MAX_FILES_PROBED]:
-            info, data = ydecode(self._body(ids[0]))
+            info, data = self._first(ids[0])  # cached: a RAR set's probed volumes are reused
             if info["size"] != self.size:
                 continue
             if info["begin"] != 1 or not data:
