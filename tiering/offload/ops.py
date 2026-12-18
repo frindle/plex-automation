@@ -489,7 +489,9 @@ def seam_cut(path, size: int, head_len: int, tail_len: int):
     if len(pos) < 2:
         return None
     lo, hi = min(pos), max(pos)
-    if hi - lo < (mid_end - head_len) // 2 or (moov and lo < moov[1] and moov[0] < hi):
+    if moov and lo < moov[1] and moov[0] < hi:
+        return None
+    if hi - lo < (mid_end - head_len) // 2 and not moov:  # an AVI or MP4 with no cut stays local: any cut saves more than none
         return None
     return lo, hi
 
@@ -1022,6 +1024,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         kmod = avistitch if avi else mp4stitch
         if mp4 and not cut:  # punched whole, its index or the bytes beside a lost stretch could be gone
             return Result(False, state, step, f"{kind}: no keyframe cut that keeps the index on disk")
+        # every GOP of the punch, not only the first keyframe's (rebuild_blockers): a stretch the rebuild would refuse keeps the file local now, not mid-stream
+        if avi and (why := avistitch.blockers(lib, *cut)):
+            return Result(False, state, step, f"avi: {why}")
         subs = subkeep.sub_tracks(lib) if cut and not mp4 else {}
         subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
         try:

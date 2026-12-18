@@ -59,6 +59,39 @@ def make_avi(path, payloads, keys, absolute=False, rate=25, w=64, h=48, fourcc=b
         f.write(b"RIFF" + struct.pack("<I", len(body)) + body)
 
 
+def make_odml(path, payloads, keys, split, rate=25, w=64, h=48, fourcc=b"XVID"):
+    """an OpenDML AVI as ffmpeg writes a file over 1 GB (which ffmpeg cannot be made to write small): chunks 0..split-1 in
+    the first RIFF with their standard index (ix00) and an idx1 of those chunks only, the rest in a RIFF AVIX with its own
+    ix00; the video's stream header holds the super index (indx) of the two"""
+    def hdrl(sup):
+        strh = b"vids" + fourcc + struct.pack("<IHHIIIIIIII", 0, 0, 0, 0, 1, rate, 0, len(payloads), 0, 0, 0) + b"\x00" * 8
+        strf = struct.pack("<IiiHH4sIiiII", 40, w, h, 1, 24, fourcc, 0, 0, 0, 0, 0)
+        indx = struct.pack("<HBBI4s12x", 4, 0, 0, len(sup), b"00dc") + b"".join(struct.pack("<QII", *e) for e in sup)
+        strl = b"strl" + chunk(b"strh", strh) + chunk(b"strf", strf) + chunk(b"indx", indx)
+        return b"hdrl" + chunk(b"avih", b"\x00" * 56) + chunk(b"LIST", strl) + chunk(b"LIST", b"odml" + chunk(b"dmlh", b"\x00" * 4))
+
+    def segment(pos, pls, ks):
+        """(movi LIST, its chunks' (payload position, size, key) and the ix chunk's position) for a LIST at pos"""
+        body, ents, p = b"", [], pos + 12
+        for pl, k in zip(pls, ks):
+            ents.append((p + 8, len(pl), k))
+            body += chunk(b"00dc", pl)
+            p += 8 + len(pl) + (len(pl) & 1)
+        ix = struct.pack("<HBBI4sQI", 2, 0, 1, len(ents), b"00dc", pos + 8, 0) + b"".join(
+            struct.pack("<II", o - (pos + 8), n | (0 if k else 1 << 31)) for o, n, k in ents)
+        return b"LIST" + struct.pack("<I", 4 + len(body) + 8 + len(ix)) + b"movi" + body + chunk(b"ix00", ix), ents, p
+
+    top = 12 + 8 + len(hdrl([(0, 0, 0)] * 2))  # the first movi LIST
+    m1, e1, ixpos = segment(top, payloads[:split], keys[:split])
+    idx1 = b"".join(struct.pack("<4sIII", b"00dc", 0x10 if k else 0, o - 8 - (top + 8), n) for o, n, k in e1)
+    first = b"AVI " + chunk(b"LIST", hdrl([(ixpos, 0, split), (0, 0, 0)])) + m1 + chunk(b"idx1", idx1)
+    ax = 8 + len(first)  # the AVIX RIFF
+    m2, _e2, ixpos2 = segment(ax + 12, payloads[split:], keys[split:])
+    first = b"AVI " + chunk(b"LIST", hdrl([(ixpos, 0, split), (ixpos2, 0, len(payloads) - split)])) + m1 + chunk(b"idx1", idx1)
+    with open(path, "wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", len(first)) + first + b"RIFF" + struct.pack("<I", 4 + len(m2)) + b"AVIX" + m2)
+
+
 def gop():
     key = vol() + vop(0, 0, b"\x11\x22\x33\x44\x55")
     return [key, vop(1, 1, b"\xaa" * 7), vop(1, 2, b"\xbb" * 4, coded=0)[:8], vop(2, 3, b"\xcc" * 6)]
@@ -275,7 +308,7 @@ def _src(seed=None):
 STILL = (28, 32)  # tight: the original stands still from this anchor to the next one
 
 
-def _rebuild(tmp, bf, packed, args=(), tight=False, types=None, dx50=False):
+def _rebuild(tmp, bf, packed, args=(), tight=False, types=None, dx50=False, empty=(), odml=0):
     """(ffmpeg's error lines, lowest PSNR of a frame, blockers of the original, _encode_gop's reports) of the AVI with
     all GOPs but its first and last rebuilt by _encode_gop (types: the frame types, else GOP-long ones; dx50: _dx50_like). tight: B slots as small as ours come out (the top quantizer, and
     other noise in the replacement), and a still stretch whose VOPs are smaller than any of a moving picture"""
@@ -302,8 +335,13 @@ def _rebuild(tmp, bf, packed, args=(), tight=False, types=None, dx50=False):
     if dx50:  # what ffmpeg knows packed B-VOPs by
         ch = [c.replace(av.SC_VOP, b"\x00\x00\x01\xb2DivX503b1393p" + av.SC_VOP, 1) if b"\x00\x00\x01\x20" in c else c for c in ch]
     keys = [av.vop_head(c[c.find(av.SC_VOP) + 4:c.find(av.SC_VOP) + 8], tb)[0] == 0 for c in ch]
+    for i in empty:  # an encoder's dropped frames: chunks of no bytes
+        ch[i] = b""
     orig = tmp / "o.avi"
-    make_avi(tmp / "x.avi" if dx50 else orig, ch, keys, w=W, h=H)
+    if odml:
+        make_odml(orig, ch, keys, odml, w=W, h=H)
+    else:
+        make_avi(tmp / "x.avi" if dx50 else orig, ch, keys, w=W, h=H)
     if dx50:
         _dx50_like(tmp / "x.avi", orig)
     why = av.blockers(str(orig))
@@ -347,7 +385,7 @@ def _rebuild(tmp, bf, packed, args=(), tight=False, types=None, dx50=False):
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(orig), "-i", str(reb), "-filter_complex",
                     "[0:v:0][1:v:0]psnr=stats_file=" + str(tmp / "psnr.log"), "-f", "null", "-"], capture_output=True, check=True)
     v = [100.0 if x == "inf" else float(x) for x in re.findall(r"psnr_avg:(\S+)", (tmp / "psnr.log").read_text())]
-    assert len(v) == len(ch) or packed
+    assert len(v) == len(ch) - len(empty) or packed
     return list((dec(reb) - base).elements()), min(v), why, reps
 
 
@@ -514,3 +552,103 @@ def test_video_align_counts_from_each_files_start_time(tmp_path):
         return subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % ss, "-i", p, "-frames:v", "1",
                                "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
     assert first(r, 5.0 + voff) == first(o, 5.0)
+
+
+def _frames(f):
+    return int(av.sx.ffprobe_json(str(f), "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames")["streams"][0]["nb_read_frames"])
+
+
+def test_empty_chunks_are_kept_outside_the_stretch_and_rebuilt_empty_inside(tmp_path, monkeypatch, vopenc_dir):
+    """real-file lab (12-19): dropped frames written as 0-byte chunks no longer refuse a file. They are not-coded
+    frames that stay empty; every other chunk is rebuilt, the frame count and every byte outside the stretch hold"""
+    monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
+    empty = (10, 30, 31, 60, 90)  # 30, 31 and 60 lie in the rebuilt stretch (chunks 25..75), 10 and 90 outside
+    errs, low, why, reps = _rebuild(tmp_path, 0, False, empty=empty)
+    assert errs == [] and low >= 20 and why is None
+    assert sum(r["dropped"] for r in reps) == 3
+    m = av.AviLayout(str(tmp_path / "o.avi"))
+    try:
+        assert [i for i, n in enumerate(m.sizes) if not n] == list(empty)
+        lo, hi = m.offs[m.sync[1]], m.offs[m.sync[-1]]
+    finally:
+        m.f.close()
+    assert av.blockers(str(tmp_path / "o.avi"), lo, hi) is None
+    a, b = (tmp_path / "o.avi").read_bytes(), (tmp_path / "rebuilt.avi").read_bytes()
+    assert len(a) == len(b) and a[:lo] == b[:lo] and a[hi:] == b[hi:] and a[lo:hi] != b[lo:hi]
+    assert _frames(tmp_path / "rebuilt.avi") == _frames(tmp_path / "o.avi") == NFR - len(empty)
+    m = av.AviLayout(str(tmp_path / "rebuilt.avi"))
+    try:
+        assert [i for i, n in enumerate(m.sizes) if not n] == list(empty)
+    finally:
+        m.f.close()
+
+
+def test_opendml_chunks_are_read_through_the_standard_indexes(tmp_path):
+    pl = [vol() + vop(0, 0, b"\x11" * 5) if i % 25 == 0 else vop(1, i % 25, bytes([i]) * 7) for i in range(130)]
+    keys = [i % 25 == 0 for i in range(len(pl))]
+    one, two = tmp_path / "one.avi", tmp_path / "two.avi"
+    make_avi(one, pl, keys)
+    make_odml(two, pl, keys, 80)
+    assert len(two.read_bytes()) > len(one.read_bytes()) and two.read_bytes().count(b"RIFF") == 2
+    m = av.AviLayout(str(two))
+    try:
+        assert [m._read(o, n) for o, n in zip(m.offs, m.sizes)] == pl
+        assert m.sync == [i for i in range(len(pl)) if keys[i]] and m.odml
+        ix = m.ixstart
+        assert m.moov[0] == ix < m.offs[80] and m.offs[79] < ix and [o for _t, o in m.vcues()] == [m.offs[i] for i in m.sync if i < 80]
+    finally:
+        m.f.close()
+    assert av.blockers(str(two)) is None  # 130 frames, 6 keyframes
+    assert av.blockers(str(two), m.offs[25], m.offs[75]) is None
+    assert av.blockers(str(two), m.offs[25], m.offs[100]) == "the index lies inside the punched range"
+
+
+@pytest.mark.parametrize("empty", [(), (30, 60)])
+def test_opendml_gops_are_rebuilt_in_place(tmp_path, monkeypatch, vopenc_dir, empty):
+    """real-file lab (12-19): a file over 1 GB (RIFF AVIX, indx/ix00) was refused. The stretch lies in its first RIFF, the
+    indexes after it; the layout comes from them and every byte outside the stretch is the original's"""
+    monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
+    errs, low, why, _reps = _rebuild(tmp_path, 0, False, odml=80, empty=empty)
+    assert errs == [] and low >= 20 and why is None
+    m = av.AviLayout(str(tmp_path / "o.avi"))
+    try:
+        assert m.odml and len(m.offs) == NFR
+        lo, hi = m.offs[m.sync[1]], m.offs[m.sync[-1]]
+    finally:
+        m.f.close()
+    assert av.blockers(str(tmp_path / "o.avi"), lo, hi) is None
+    a, b = (tmp_path / "o.avi").read_bytes(), (tmp_path / "rebuilt.avi").read_bytes()
+    assert len(a) == len(b) and a[:lo] == b[:lo] and a[hi:] == b[hi:] and a[lo:hi] != b[lo:hi]
+    assert _frames(tmp_path / "rebuilt.avi") == _frames(tmp_path / "o.avi") == NFR - len(empty)
+
+
+def _frames(f):
+    return int(av.sx.ffprobe_json(str(f), "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames")["streams"][0]["nb_read_frames"])
+
+
+def test_a_punch_with_a_gop_the_rebuild_would_refuse_is_found_before_the_offload(tmp_path):
+    pl = [vol() + vop(0, 0, b"\x11" * 5) if i % 25 == 0 else vop(2 if i == 40 else 1, i % 25, bytes([i]) * 7) for i in range(130)]
+    pl[42] = b""  # an empty chunk in the GOP with a B VOP (25..49)
+    keys = [i % 25 == 0 for i in range(len(pl))]
+    p = tmp_path / "o.avi"
+    make_avi(p, pl, keys)
+    m = av.AviLayout(str(p))
+    m.f.close()
+    assert av.blockers(str(p)) is None  # rebuild_blockers' look: the layout and the first keyframe
+    assert "B VOPs" in av.blockers(str(p), m.offs[25], m.offs[75])  # the offload's: every GOP of its punch
+    assert av.blockers(str(p), m.offs[50], m.offs[100]) is None
+
+
+def test_an_opendml_file_is_cut_inside_its_first_riff_however_short(tmp_path):
+    from tiering.offload import ops
+    pl = [vol() + vop(0, 0, b"\x11" * 5) if i % 25 == 0 else vop(1, i % 25, bytes([i]) * 7) for i in range(130)]
+    keys = [i % 25 == 0 for i in range(len(pl))]
+    p = tmp_path / "two.avi"
+    make_odml(p, pl, keys, 80)
+    size = p.stat().st_size
+    m = av.AviLayout(str(p))
+    m.f.close()
+    head, tail = m.offs[10], size - m.offs[125]
+    assert m.offs[75] - m.offs[25] < (size - tail - head) // 2  # less than half the middle
+    assert ops.seam_cut(str(p), size, head, tail) == (m.offs[25], m.offs[75])
+    assert av.blockers(str(p), m.offs[25], m.offs[75]) is None
