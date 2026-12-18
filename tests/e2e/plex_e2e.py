@@ -2212,7 +2212,9 @@ def sc_s():
     far, back = max(int(size * 0.6), head + 256 * MIB), head + 96 * MIB
     _seek("S", plex, rk, _ms_at(md, row, far), "forward into the middle", _wait_s())
     wants = want_offsets(ev0, id)
-    if os.environ.get("TIERFS_EVENTS") and row["state"] == "offloaded":
+    if (manifest_of(id) or {}).get("pending"):  # a born row waiting for its hash build reads the middle remote, with no want events
+        say("INFO", "S", f"the row's manifest is pending: no want events expected ({len(wants)} seen)")
+    elif os.environ.get("TIERFS_EVENTS") and row["state"] == "offloaded":
         check("S", any(o >= head + 128 * MIB for o in wants),
               f"tierfs asked for bytes far past the head, at the seek target ({len(wants)} want events)")
     _seek("S", plex, rk, _ms_at(md, row, back), "backwards, to the middle before the first fetch point", _wait_s())
