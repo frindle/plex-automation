@@ -32,6 +32,7 @@ MAX_GOP = 600  # frames; vopenc holds 100000 and one encode of more is too long
 MAX_PASSES = 5  # from this encode a VOP still too big goes straight to the top lambda multiplier, then is frozen
 SPREAD_PASS = 6  # from this encode an anchor still too big freezes the rest of its GOP
 HARD_PASSES = 9  # then a GOP that still does not fit fails
+SOFT = (1, 3, 8)  # blur passes of a keyframe still too big at quantizer 31, in turn; then it goes grey
 LAMS = (1, 2, 8)  # lambda multipliers of a VOP still too big at quantizer 31, in turn (vopenc takes up to 8)
 # rate-distortion block decisions, with a B VOP's plain direct mode and every block without its residual among the
 # choices: what a multiplied lambda turns to. No trellis=1: it fits no more and halves the speed.
@@ -635,7 +636,8 @@ def _encode_gop(S, g):
     """(the GOP's chunk payloads, each exactly its chunk's size; report). The quantizer of a VOP over its slot
     is raised in proportion. A packed chunk's anchor and B VOP share the chunk's bytes: each may take what the
     other leaves. One still too big at quantizer 31 gets its lambda multiplied (LAMS; vopenc: it ends as blocks
-    without residual, a B VOP as the picture between its anchors). One too big even then is frozen: it and the
+    without residual, a B VOP as the picture between its anchors); the keyframe instead is softened (SOFT), then grey.
+    One too big even then is frozen: it and the
     frames since the anchor before it show that anchor's picture. Nothing refers to a B VOP: it freezes up to
     its next anchor and no further; an anchor from SPREAD_PASS the rest of the GOP with it, and so does any VOP
     too big in the last encode but one"""
@@ -651,7 +653,7 @@ def _encode_gop(S, g):
     lam = [1] * n
     at = {s.ref: d for d, s in enumerate(slots)}
     mate = {d: at[(j, 1 - v)] for (j, v), d in at.items() if (j, 1 - v) in at}  # the two VOPs of a packed chunk
-    frozen, grey, last, was_over = {}, set(), {}, set()
+    frozen, grey, last, was_over, soft = {}, set(), {}, set(), {}
     for d in range(1, n):
         if not slots[d].coded:  # a dropped frame shows the anchor before it
             frozen[d] = max(x for x in anchors if x < d)
@@ -665,7 +667,7 @@ def _encode_gop(S, g):
         for pas in range(HARD_PASSES):
             with open(ctl, "w") as f:
                 f.writelines("%d %s %d %g\n" % (d, ty[d], q[d], lam[d]) for d in range(n))
-            m4._run_pair(m4._dec_cmd(S, ss, n), _enc_cmd(S, ctl, es, _longest_run(slots), vol), n, frozen, grey, 1, base + ".err")
+            m4._run_pair(m4._dec_cmd(S, ss, n), _enc_cmd(S, ctl, es, _longest_run(slots), vol), n, frozen, grey, 1, base + ".err", soft)
             pk = _read_packets(es, _vop_inc(o, vol))
             if [p[1] for p in pk] != corder or [p[0] for p in pk] != [ty[d] for d in corder]:
                 raise sx.ToolError("the encode's frame order is not the original's: expected %s, got %s" % (
@@ -696,8 +698,12 @@ def _encode_gop(S, g):
                 stuck = d in last and sizes[d] > 0.97 * last[d]
                 nq = max(q[d] + 1, math.ceil(q[d] * sizes[d] / (0.9 * room[d])))
                 if d == 0:
-                    if q[0] >= 31:
-                        grey.add(0)
+                    if q[0] >= 31:  # a softer picture first: a grey keyframe leaves every P after it the whole picture to paint
+                        k = next((x for x in SOFT if x > soft.get(0, 0)), None)
+                        if k is None or last_try:
+                            grey.add(0)
+                        else:
+                            soft[0] = k
                     q[0] = 31 if stuck else min(31, nq)
                 elif q[d] < 31 and (pas + 1 < MAX_PASSES or d not in was_over) and not last_try:
                     q[d] = min(31, max(nq, q[d] + 3) if stuck else nq)  # also one first too big late: a frame before it changed
@@ -764,7 +770,7 @@ def _encode_gop(S, g):
             if qs:
                 S.qp_seed[t] = qs[len(qs) // 2]
     return pay, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "dropped": sum(1 for s in slots if not s.coded),
-                 "grey": bool(grey), "qp": [min(q), max(q)], "lam": sum(1 for x in lam if x > 1),
+                 "grey": bool(grey), "soft": soft.get(0, 0), "qp": [min(q), max(q)], "lam": sum(1 for x in lam if x > 1),
                  "fill": round(sum(sizes) / max(1, sum(budget)), 3),
                  "wall_s": round(time.monotonic() - t0, 1)}
 

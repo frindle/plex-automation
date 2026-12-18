@@ -399,3 +399,19 @@ def test_vopenc_multiplies_one_frames_lambda(tmp_path, monkeypatch, vopenc_dir):
     one, top = enc(1), enc(8)
     assert top["B"] < 0.5 * one["B"] and abs(top["P"] - one["P"]) < 0.03 * one["P"]
     assert enc(9) == 1 and enc(2, q=30) == 1
+
+
+def test_a_soft_keyframe_keeps_its_size_and_shapes_and_loses_detail():
+    import io
+    w, h = 8, 4
+    luma = bytes((255 if (x + y) % 2 else 0) for y in range(h) for x in range(w))  # finest detail there is
+    pic = luma + bytes([100]) * (w // 2 * h // 2) + bytes([150]) * (w // 2 * h // 2)
+    b = av.m4._blur(pic, w, h)
+    assert len(b) == len(pic)
+    assert max(b[:w * h]) - min(b[:w * h]) < 100  # the checkerboard is near flat grey now
+    assert set(b[w * h:w * h + 8]) == {100} and set(b[-8:]) == {150}  # flat planes stay flat
+    hdr = b"YUV4MPEG2 W%d H%d F25:1 C420jpeg\n" % (w, h)
+    for soft, want in ((None, pic), ({0: 1}, b), ({0: 2}, av.m4._blur(b, w, h))):
+        out = io.BytesIO()
+        av.m4._relay(io.BytesIO(hdr + b"FRAME\n" + pic), out, 1, {}, set(), 1, soft)
+        assert out.getvalue() == hdr + b"FRAME\n" + want
