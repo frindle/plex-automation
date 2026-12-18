@@ -60,6 +60,7 @@ These names apply to each library file system.
   - A file neither gives a play time for is not offloaded ("no play time from Plex or the arr").
   - A file under `TIERING_MIN_PLAY_S` (default 1800, 30 minutes) of play is not offloaded ("under 30 minutes of play"): a half-hour show stays whole.
   - Examples: a 2-hour film keeps 20 minutes (about 17%), a 45-minute episode 20% (9 minutes); a 22- or 29-minute episode stays whole.
+  - A swap or born import sizes its head the same way, from the old row's play time or else the new file's own (read from its first bytes); 20% when neither is known.
   - The layout is chosen only on a fresh demote. A resumed demote keeps the `head_len` in its manifest.
   - It is rounded up to a 1 MiB boundary.
   - `tail_len` is 32 MiB plus `size mod 1 MiB`, so the middle starts and ends on 1 MiB boundaries. Page-rounded tail reads then never reach into the middle.

@@ -702,6 +702,17 @@ def born_hash() -> bool:
     return os.environ.get("TIERING_BORN_HASH") == "1"
 
 
+def _probed_ms(d, remote, size):
+    """A born import has no play time yet: the new file's own, from its first bytes; None if unread."""
+    if not d.probe:
+        return None
+    try:
+        s = d.probe(_read_region(d.reader, remote, 0, min(d.probe_len, size), "start")).get("duration_s")
+    except Exception:  # noqa: BLE001  # a probe fault only costs the 20 % fallback
+        return None
+    return int(s * 1000) if s else None
+
+
 def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     """`born` ({"dir": the movie's share folder, "row": its facts}): an import with no old row.
     `id` is then the new row's own id, and the file is linked into the folder, not swapped in.
@@ -773,8 +784,9 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             _note_import(db, d, remote, id)
         imported.append(remote)
         size = int(d.reader.size(remote))
+        pms = row.get("play_ms") or _probed_ms(d, remote, size)
         lay = ops.plan_layout(share, size, d.head_frac if d.head_frac is not None
-                              else ops.head_share(row.get("play_ms"), d.head_min_s))
+                              else ops.head_share(pms, d.head_min_s))
     except Exception as e:  # noqa: BLE001  # import, size, layout, remote faults
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     ext = os.path.splitext(remote)[1]
@@ -842,6 +854,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     ops.write_manifest(d.manifest_dir, manifest)
     keep = {k: row.get(k) for k in ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
                                     "kind", "is4k", "rating_key", "play_ms")}
+    keep["play_ms"] = keep["play_ms"] or pms
     st.upsert(db, {"id": nid, "lib_path": None, "stub_path": stub, "remote_path": remote,
                    "size": size, "mtime_ns": sst.st_mtime_ns, "head_len": lay.head_len,
                    "tail_len": lay.tail_len, "head_b3": manifest["head_b3"],

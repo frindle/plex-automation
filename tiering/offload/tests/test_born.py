@@ -178,6 +178,18 @@ def test_import_makes_a_born_row_and_defers_its_hash(tmp_path, monkeypatch):
     assert [e["kind"] for e in w.st.events(w.db, row["id"])].count("born") == 1
 
 
+@pytest.mark.parametrize("probed,frac,play_ms", [({"duration_s": 7200.0}, 1 / 6, 7200000), ({}, 0.20, None)])
+def test_a_born_head_is_the_smaller_of_twenty_minutes_and_twenty_percent_of_the_new_files_play(
+        tmp_path, monkeypatch, probed, frac, play_ms):
+    from offload import ops
+    w = born_world(tmp_path, monkeypatch)
+    w.deps.probe = lambda head: probed
+    assert run(w).ok
+    row = w.st.get(w.db, w.db.execute("SELECT id FROM files WHERE id!='aaaaaaaaaaaaaaaa'").fetchone()[0])
+    assert row["head_len"] == ops.plan_layout("x", TS.SIZE, frac).head_len
+    assert row["play_ms"] == play_ms
+
+
 def test_a_failed_probe_discards_the_import(tmp_path, monkeypatch):
     w = born_world(tmp_path, monkeypatch, blockers="video codec V_MPEG2")
     r = run(w)
