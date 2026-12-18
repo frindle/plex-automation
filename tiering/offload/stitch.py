@@ -67,6 +67,7 @@ PRE_ROLL_S = 2.0         # the encode of a block starts this long before it: the
 X265_POOL = 11           # threads of one encode's pool (at most the CPUs this process may use)
 X265_FRAME_THREADS = 4   # pictures one encode works on at once
 X265_JOBS = 4            # cue intervals of a chunk libx265 encodes at once, each on its own (enc_intervals)
+ENC_TIMEOUT_S = (300, 10)  # a video encode still running after 300 s + 10 s per media second is hung, not slow (x265 3.5 hung after its last frame on claude-sandbox 12-18): a failed encode, tried again
 
 # EBML element ids
 EBML_HDR, SEGMENT, SEEKHEAD, SEEK, SEEKID, SEEKPOS = 0x1A45DFA3, 0x18538067, 0x114D9B74, 0x4DBB, 0x53AB, 0x53AC
@@ -1902,8 +1903,11 @@ def av1_blockers(m, vt):
 
 # ---------------------------------------------------------------- ffmpeg helpers
 
-def run(cmd, check=True):
-    r = subprocess.run(cmd, capture_output=True)
+def run(cmd, check=True, timeout=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ToolError("%s still running after %d s" % (cmd[0], timeout)) from None
     if check and r.returncode:
         raise ToolError("%s failed: %s" % (cmd[0], r.stderr[-400:].decode("utf-8", "replace")))
     return r
@@ -3158,7 +3162,7 @@ def plan(a, rep, work):
 
     def timed(cmd):  # encodes of one chunk's intervals run side by side (enc_intervals): their seconds add up
         t = time.time()
-        run(cmd)
+        run(cmd, timeout=ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * float(cmd[cmd.index("-t") + 1]) if "-t" in cmd else None)
         with clock_lock:
             clock["enc_wall"] += time.time() - t
 

@@ -32,6 +32,7 @@ MAX_GOP = 600  # frames; a longer GOP is one encode too long to hold
 MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen
 SPREAD_PASS = 6  # from this encode a frame still too big freezes the rest of its GOP: a freeze can push the frames after it over
 HARD_PASSES = 9  # then a frozen plain b still too big is dropped (filler only); anything else fails the GOP
+ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is hung, not slow: a failed encode, tried again
 FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
 JOBS = 2  # GOPs encoded side by side
 CHUNK_S = 30
@@ -565,8 +566,12 @@ def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None):
         try:
             _relay(d.stdout, e.stdin, n, frozen, grey, bps, pick, soft)
             e.stdin.close()
-            if e.wait() != 0:
-                why = "%s exited %d" % (enc[0], e.returncode)
+            try:  # x265 3.5 can hang in its thread pool after the last frame (claude-sandbox 12-18, all threads in futex)
+                rc = e.wait(timeout=ENC_DRAIN_S)
+            except subprocess.TimeoutExpired:
+                raise sx.ToolError("%s still running %d s after its last frame" % (enc[0], ENC_DRAIN_S)) from None
+            if rc != 0:
+                why = "%s exited %d" % (enc[0], rc)
         except (OSError, sx.ToolError) as x:
             why = str(x) or type(x).__name__
         finally:
