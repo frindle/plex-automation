@@ -44,8 +44,8 @@ JOBS = 2  # GOPs encoded side by side
 CHUNK_S = 30
 MAX_HELD = 8  # pictures a decoder drops after the stretch (RASL after the CRA marked BLA): the last rebuilt frame is held for them
 MAX_HELD_S = 0.34  # and for no longer than this
-# HEVC open-GOP rebuilds: off until the fit loop stops freezing them (lab 1815 froze 179 and 118 frames in 2 of 6 files)
-OPEN_GOP = os.environ.get("TIERING_MP4_OPEN_GOP", "0").strip() == "1"
+# HEVC open-GOP rebuilds: on since the fit loop stopped freezing them (labs 1815/1836/1853); TIERING_MP4_OPEN_GOP=0 turns them off
+OPEN_GOP = os.environ.get("TIERING_MP4_OPEN_GOP", "1").strip() == "1"
 
 
 # ---------------------------------------------------------------- boxes
