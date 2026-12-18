@@ -675,6 +675,19 @@ def open_layout(path):
     return Mp4Layout(path) if mp4stitch.is_mp4(path) else MkvLayout(path)
 
 
+def cue_gap(stub_path, head_len):
+    """Upper bound in bytes on the distance from any byte of the middle to the next video cue
+    (tierfs holds a remote-first read back by it, see livestitch.listable). 0: the layout has no
+    video cues, so take() never stitches it. None: it could not be read; write no key then."""
+    try:
+        pos = sorted(p for _t, p in open_layout(stub_path).vcues())
+    except Exception:  # noqa: BLE001  # unsupported container, unreadable index
+        return None
+    if not pos:
+        return 0
+    return max([b - a for a, b in zip(pos, pos[1:])] + [pos[0] - head_len, 0])
+
+
 # ---------------------------------------------------------------- codec private, NAL units, bits
 
 def parse_cp(codec: str, cp: bytes) -> dict:

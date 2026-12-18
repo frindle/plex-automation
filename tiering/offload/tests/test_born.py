@@ -444,3 +444,12 @@ def test_release_json_overrides_the_sidecar(tmp_path, monkeypatch):
     r = QRadarr()
     rc, _, _ = qmain(tmp_path, monkeypatch, r, "--release-json", str(tmp_path / "other.json"))
     assert rc == 0 and r.puts[0][1]["quality"] == other["quality"]
+
+
+def test_pending_manifest_carries_cue_gap(tmp_path, monkeypatch):
+    from offload import stitch
+    w = born_world(tmp_path, monkeypatch)
+    monkeypatch.setattr(stitch, "cue_gap", lambda stub, head_len: 4321)
+    assert run(w).ok
+    new = w.db.execute("SELECT id FROM files WHERE id!='aaaaaaaaaaaaaaaa'").fetchall()
+    assert TS.man(w, new[0][0])["cue_gap"] == 4321

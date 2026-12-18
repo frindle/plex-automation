@@ -1142,13 +1142,18 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         _rm(fill_path(manifest_dir, id))  # a fill file left by an earlier cycle is stale
         write_chunks(manifest_dir, id, chunks_blob)
         _point("offload.chunks_written")
-        write_manifest(manifest_dir, {
+        man = {
             "v": 1, "id": id, "ext": ext, "size": size, "mtime_ns": mtime_ns,
             "head_len": head_len, "tail_len": tail_len, "stub_path": stub,
             "remote_path": cur["remote_path"], "sha256": cur["sha256"],
             "head_b3": cur["head_b3"], "tail_b3": cur["tail_b3"],
             "chunk_size": CHUNK_SIZE, "chunks_b3": blake3.blake3(chunks_blob).hexdigest(),
-        })
+        }
+        from . import stitch
+        gap = stitch.cue_gap(stub, head_len)
+        if gap is not None:  # unknown: tierfs keeps its default lookahead
+            man["cue_gap"] = gap
+        write_manifest(manifest_dir, man)
         _point("offload.manifest_written")
         _record_off(db, id, 3, after_step)
         step = 3

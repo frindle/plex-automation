@@ -849,6 +849,10 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
                 "remote_path": remote, "head_b3": head_b3,
                 "tail_b3": tail_b3, "chunk_size": ops.CHUNK_SIZE,
                 "pending": True}
+    from . import stitch as _sx
+    gap = _sx.cue_gap(stub, lay.head_len)
+    if gap is not None:  # unknown: tierfs keeps its default lookahead
+        manifest["cue_gap"] = gap
     if born or nohash:
         manifest["born"] = True  # the runner leaves its hash build to TIERING_BORN_HASH
     ops.write_manifest(d.manifest_dir, manifest)

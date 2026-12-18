@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, bgreads, escalate, hotset, paths, plex_watch, subkeep
+from . import alerting, bgreads, escalate, hotset, ops, paths, plex_watch, stitch, subkeep
 
 log = logging.getLogger("tiering.runner")
 
@@ -102,6 +102,7 @@ HISTORY_DROP = 0.20  # a Plex history this much shorter than last time is not tr
 HISTORY_EDGE = 120.0  # plays this close to the window edge are not counted as expected
 CHECK_EVERY_H = 24.0  # the integrity check runs nightly: when the last start is this old (TIERING_CHECK_EVERY_H)
 CHECK_MAX_H = 4.0  # ... and stops starting rows after this long, to go on the next night (TIERING_CHECK_MAX_H)
+CUE_GAP_BATCH = 200  # manifests given a cue_gap per pass
 REDOWNLOAD_MAX = 3  # lost rows acted on per night (TIERING_REDOWNLOAD_MAX_PER_NIGHT)
 WEEKLY_RETRY = 3600.0  # after a failed weekly check, wait this long before trying again
 PAGE_CHECK_FRESH = 1800.0  # a play-screen open re-checks an offloaded row last checked longer ago than this
@@ -272,6 +273,7 @@ class Config:
     l_gone_days: float = GONE_DAYS
     auto_switch: bool = True  # TIERING_AUTO_SWITCH: move watchers to the restore path on an unrepairable chunk
     arr_guard_s: float = 15.0  # TIERING_ARR_GUARD_S: arr_guard's own timer, apart from the passes
+    cue_gap_backfill: bool = True  # TIERING_CUE_GAP_BACKFILL: add cue_gap to older manifests, 200 per pass
     auto_replace: bool = True  # TIERING_AUTO_REPLACE: replace a dead remote, or a local file with no exact NZB, by a qualifying release (only acts with apply)
 
     @classmethod
@@ -348,6 +350,7 @@ class Config:
                 else e["TIERING_ORPHAN_GRACE_DAYS"])),
             auto_restore=_flag(e.get("TIERING_AUTO_RESTORE")),
             rebuild_gate=e.get("TIERING_REBUILD_GATE", "1").strip() != "0",
+            cue_gap_backfill=e.get("TIERING_CUE_GAP_BACKFILL", "1").strip() != "0",
             check_every_h=max(0.1, float(e.get("TIERING_CHECK_EVERY_H") or CHECK_EVERY_H)),
             check_max_h=max(0.01, float(e.get("TIERING_CHECK_MAX_H") or CHECK_MAX_H)),
             auto_redownload=e.get("TIERING_AUTO_REDOWNLOAD", "1").strip().lower()
@@ -1099,6 +1102,7 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
+        self.cue_gap_unknown: set = set()  # ids whose cue_gap could not be told: not retried this process
         self.guard_alerted: set = set()  # arr_guard names alerted as unmatched, once per process
         self.busy_since: dict = {}  # id -> (first, last) time a promote or demote found its lock held (until it does not)
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
@@ -4130,6 +4134,44 @@ class Runner:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def _cue_gap_backfill(self, rows):
+        """Manifests written before cue_gap existed get it: at most CUE_GAP_BATCH per pass, only
+        offloaded rows with a settled (not pending) manifest. The runner is the manifest's one
+        writer; a manifest that changed while the stub was read is left for the next pass. A row
+        whose gap cannot be told is not tried again until the process restarts."""
+        cfg = self.cfg
+        if not (cfg.cue_gap_backfill and cfg.apply and cfg.manifests):
+            return
+        done = skipped = 0
+        for r in rows:
+            if done >= CUE_GAP_BATCH:
+                break
+            if r["state"] != "offloaded" or r["id"] in self.cue_gap_unknown:
+                continue
+            mpath = ops.manifest_path(cfg.manifests, r["id"])
+            try:
+                before = os.stat(mpath).st_mtime_ns
+                with open(mpath) as f:
+                    man = json.load(f)
+                if "cue_gap" in man or man.get("pending") or not man.get("stub_path"):
+                    continue
+                gap = stitch.cue_gap(man["stub_path"], int(man.get("head_len") or 0))
+                if gap is None:
+                    self.cue_gap_unknown.add(r["id"])
+                    skipped += 1
+                    continue
+                with open(mpath) as f:
+                    again = json.load(f)
+                if os.stat(mpath).st_mtime_ns != before or again != man:
+                    continue
+                man["cue_gap"] = gap
+                ops.write_manifest(cfg.manifests, man)
+                done += 1
+            except (OSError, ValueError):
+                continue
+        if done or skipped:
+            log.info("cue_gap backfill: %d written, %d unknown", done, skipped)
+
     def _pass(self, now, wait):
         db = self.db()
         cfg, st = self.cfg, self.state
@@ -4162,6 +4204,7 @@ class Runner:
         self._ops_events(db)
         rows = st.list_files(db)
         self._sync_markers(db, rows)
+        self._cue_gap_backfill(rows)
 
         path_rks = {}
         by_rk_item = {}
