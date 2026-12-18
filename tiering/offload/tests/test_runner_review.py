@@ -611,6 +611,22 @@ def test_f14_promote_in_backoff_does_not_block_demotes(w):
     assert w.ops("demote") == ["d"]
 
 
+# a promote whose substitute is still being hashed (a born row: maybe never) cannot start: it must not block demotes
+def test_promote_waiting_for_a_hash_build_does_not_block_demotes(w):
+    with open(os.path.join(w.cfg.manifests, "p.json"), "w") as f:
+        json.dump({"pending": True, "born": True}, f)
+    w.row("p", 1, w.movie(1), "offloaded")
+    w.state.evlog.append(("p", "weekly_flag", {"reasons": []}))
+    w.row("d", 2, w.movie(2), "whole")
+    w.run()
+    w.run()
+    assert w.ops("promote") == []
+    assert w.ops("demote") == ["d"]
+    os.remove(os.path.join(w.cfg.manifests, "p.json"))  # the build ended: the promote runs
+    w.run()
+    assert w.ops("promote") == ["p"]
+
+
 # review fix 15/31: a reader with no Plex session counts as watching while it holds the file open
 def test_f15_open_reader_keeps_a_promoting_file_watched(w):
     seen = []

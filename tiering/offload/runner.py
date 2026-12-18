@@ -4258,6 +4258,13 @@ class Runner:
         pjobs = [(hotset.Action("promote", r.get("rating_key"),
                                 "flagged" if r["id"] in self.flagged else "resume", 1), r)
                  for r in sorted(extra, key=lambda r: r["id"])] + pjobs
+        # a substitute still being hashed cannot start its promote (a born row's build runs only
+        # when asked for, so maybe never): planned, it would hold every demote until the build ends
+        held = {r["id"] for _, r in pjobs if r["state"] == "offloaded" and self._hash_pending(r["id"])}
+        for id in held - self.hash_waiting:
+            self.hash_waiting.add(id)
+            log.info("promote %s waits for the substitute's hash build", id)
+        pjobs = [(a, r) for a, r in pjobs if r["id"] not in held]
         keep = {r["id"] for r in rows if r["state"] in ACTIVE_STATES}
         if self.flagged - keep:  # promoted, gone or no longer ours
             self.flagged &= keep
