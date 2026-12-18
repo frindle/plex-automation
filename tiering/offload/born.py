@@ -2,8 +2,11 @@
 the offloaded state. Only its head and tail are downloaded; the middle stays on usenet, served by
 tierfs through AltMount. `python -m offload.born --nzb PATH --movie-id N [--dry-run]`.
 
-1. the NZB is checked before anything is downloaded: one posted media file (par2 allowed), no
-   RAR, 7z or zip parts, an `.mkv` (or a name that does not say), and every article STATed;
+1. the NZB is checked before anything is downloaded: either one posted media file (an `.mkv`, or
+   a name that does not say) or a RAR volume set (AltMount streams stored RARs; a passworded one
+   is refused after a peek at the first volume), with only small extras (nfo, srr, sfv, subtitles,
+   a sample, par2) beside it; no 7z, zip or numbered splits, no two media files; and every
+   article STATed;
 2. `substitute._build` with no old row imports it, writes the stub and a pending manifest marked
    `born`, probes the stub (`stitch.rebuild_blockers`: MKV, one AVC or HEVC video track, an
    encoder for each sound track, cues) and links it into the movie's folder; a failed probe
@@ -36,28 +39,42 @@ from . import ops, paths, register, state as st, substitute as sub
 
 log = logging.getLogger(__name__)
 
-# .rar, .r00, .part01.rar, .7z, .zip, .001: parts of an archive, which AltMount may or may not serve
-_ARCHIVE = re.compile(r"\.(?:rar|r\d{2,3}|7z|zip|\d{3})$", re.I)
+_RAR = re.compile(r"\.(?:rar|r\d{2,3})$", re.I)  # .rar, .part01.rar, .r00
+_OTHER_ARCHIVE = re.compile(r"\.(?:7z|zip|\d{3})$", re.I)  # AltMount is not proven on these here
+_EXTRAS = (".nfo", ".srr", ".sfv", ".txt", ".jpg", ".jpeg", ".png", ".url", ".srt", ".idx", ".sub")
+_SAMPLE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])", re.I)
+
+
+def _names(raw: bytes) -> list[str]:
+    """The posted file names of an NZB; ET.ParseError if it is not one."""
+    names = []
+    for _, el in ET.iterparse(io.BytesIO(raw), events=("end",)):
+        if el.tag.rsplit("}", 1)[-1] == "file":
+            subj = el.get("subject") or ""
+            q = re.search(r'"([^"]+)"', subj)
+            names.append(q.group(1) if q else subj)
+            el.clear()
+    return names
 
 
 def reject(raw: bytes) -> str | None:
     """Why this NZB is not taken, or None. Reads only the NZB: nothing is downloaded."""
-    names = []
     try:
-        for _, el in ET.iterparse(io.BytesIO(raw), events=("end",)):
-            if el.tag.rsplit("}", 1)[-1] == "file":
-                subj = el.get("subject") or ""
-                q = re.search(r'"([^"]+)"', subj)
-                names.append(q.group(1) if q else subj)
-                el.clear()
+        names = _names(raw)
     except ET.ParseError:
         return "not an NZB"
-    data = [n for n in names if ".par2" not in n.lower()]
-    if any(_ARCHIVE.search(n.strip()) for n in data):
-        return "RAR, 7z or zip parts"
+    data = [n.strip() for n in names if ".par2" not in n.lower()]
+    if any(_OTHER_ARCHIVE.search(n) for n in data):
+        return "7z, zip or numbered parts"
+    rars = [n for n in data if _RAR.search(n)]
+    rest = [n for n in data if n not in rars and not _SAMPLE.search(n)]  # a sample is ignored
+    rest = [n for n in rest if os.path.splitext(n)[1].lower() not in _EXTRAS]
+    if rars:
+        return "RAR parts with other files" if rest else None
+    data = rest
     if len(data) != 1:
         return f"{len(data)} posted files, not one"
-    ext = os.path.splitext(data[0].strip())[1].lower()
+    ext = os.path.splitext(data[0])[1].lower()
     if ext not in (".mkv", ""):  # no extension: obfuscated; the imported name is checked again
         return f"{ext} is not .mkv"
     return None
@@ -69,6 +86,9 @@ def born_import(db, raw: bytes, title: str, movie: dict, pairs, d: sub.Deps, *, 
     why = reject(raw)
     if why:
         return ops.Result(False, None, 0, f"rejected: {why}")
+    if d.peek and any(_RAR.search(n) for n in _names(raw)):
+        if d.peek(raw) == "encrypted":  # "unknown" goes on: the peek fails open
+            return ops.Result(False, None, 0, "rejected: passworded RAR")
     got = d.stat_raw(raw)  # qualify.stat_nzb_bytes: every article, on every provider
     if got != "ok":
         return ops.Result(False, None, 0, f"rejected: articles {got}")

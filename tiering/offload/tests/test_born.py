@@ -88,10 +88,12 @@ def test_dry_run_from_the_command_line(tmp_path, monkeypatch, caplog):
 
 @pytest.mark.parametrize("raw,why", [
     (nzb("a.mkv", "b.mkv"), "2 posted files"),
-    (nzb("Movie.part01.rar", "Movie.part02.rar"), "RAR"),
-    (nzb("Movie.r00"), "RAR"),
-    (nzb("Movie.7z.001"), "RAR"),
-    (nzb("Movie.zip"), "RAR"),
+    (nzb("Movie.part01.rar", "Movie.part02.rar", "Movie.mkv"), "RAR parts with other files"),
+    (nzb("Movie.7z.001"), "7z, zip"),
+    (nzb("Movie.7z"), "7z, zip"),
+    (nzb("Movie.zip"), "7z, zip"),
+    (nzb("Movie.001", "Movie.002"), "7z, zip"),
+    (nzb("a.mkv", "a.sample.mkv", "b.mkv"), "2 posted files"),
     (nzb("Movie.mp4"), "not .mkv"),
     (nzb("Movie.par2"), "0 posted files"),
     (b"not xml", "not an NZB"),
@@ -102,6 +104,44 @@ def test_nzb_rejects(tmp_path, monkeypatch, raw, why):
     assert not r.ok and why in r.reason and r.reason.startswith("rejected")
     assert not w.importer.calls  # nothing was fetched
     nothing_left(w)
+
+
+@pytest.mark.parametrize("raw", [
+    nzb("Movie.part01.rar", "Movie.part02.rar", "Movie.par2"),
+    nzb("Movie.rar", "Movie.r00", "Movie.r01"),
+    nzb("Movie.part01.rar", "Movie.nfo", "Movie.srr", "Movie.sfv"),
+    nzb("Movie.mkv", "Movie.nfo", "Sample-Movie.mkv"),
+    nzb("d41d8cd98f00b204e9800998ecf8427e"),
+])
+def test_nzb_accepts(raw):
+    from offload import born
+    assert born.reject(raw) is None
+
+
+RARS = nzb("Movie.part01.rar", "Movie.part02.rar")
+
+
+def test_a_passworded_rar_set_is_rejected_before_stat(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch, raw=RARS)
+    w.deps.peek = lambda raw: "encrypted"
+    w.deps.stat_raw = lambda raw: pytest.fail("stat_raw called")
+    r = run(w)
+    assert not r.ok and r.reason == "rejected: passworded RAR"
+    assert not w.importer.calls
+
+
+@pytest.mark.parametrize("word", ["unknown", "clear"])
+def test_an_unpeeked_rar_set_goes_on(tmp_path, monkeypatch, word):
+    w = born_world(tmp_path, monkeypatch, raw=RARS)
+    w.deps.peek = lambda raw: word
+    r = run(w, apply=False)
+    assert r.ok and r.reason.startswith("would import")
+
+
+def test_an_mkv_is_not_peeked(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch)
+    w.deps.peek = lambda raw: pytest.fail("peeked")
+    assert run(w, apply=False).ok
 
 
 def test_an_article_that_is_gone_rejects_before_any_import(tmp_path, monkeypatch):

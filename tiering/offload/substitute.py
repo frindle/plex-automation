@@ -117,6 +117,7 @@ class Deps:
     arr: object = None  # check(row, share, size) -> "synced"|"pending"|"unknown": the arr's file record
     plex_idle: Callable | None = None  # asked again before the swap is committed and while the hash is built: False defers it
     open_holders: Callable | None = None  # open_holders(path) -> pids with the file open; a local original is swapped out only while none does
+    peek: Callable | None = None  # peek(raw) -> "encrypted"|"clear"|"unknown" (rar_peek): born refuses an encrypted RAR set; None = unknown
     donor: bool = False  # a live rebuild's source, scaled into our picture: any resolution class (same_cut donor)
 
 

@@ -173,6 +173,8 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
         _mod(n) for n in ("qualify", "substitute", "newznab", "ops", "notify", "probe"))
     providers = qualify.present((("secondary", c.stat_secondary), ("primary", c.stat_primary)))
     dead: dict = {}
+    peek_cfg = next((getattr(x, "cfg", None) for x in (c.stat_primary, c.stat_secondary)
+                     if isinstance(getattr(x, "cfg", None), qualify.ProviderCfg)), None)
 
     def stat_raw(raw):
         if live:
@@ -190,6 +192,7 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
         fit=functools.partial(qualify.Fit, max_refused=LIVE_MAX_REFUSED, donor=True) if live else qualify.Fit,
         donor=live,
         probe=probe.probe_bytes, spawn=sub.no_spawn if short_lived else None,
+        peek=lambda raw: _mod("rar_peek").peek(raw, peek_cfg),
         reads=read_counter(e),
         open_holders=lambda path: _mod("ops").scan_open_holders(path, ignore_comm=()),
         plex=_mod("plex_watch").WatchState() if e.get("PLEX_URL") and e.get("PLEX_TOKEN") else None,
