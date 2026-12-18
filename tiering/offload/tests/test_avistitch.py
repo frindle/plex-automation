@@ -624,3 +624,31 @@ def test_opendml_gops_are_rebuilt_in_place(tmp_path, monkeypatch, vopenc_dir, em
 
 def _frames(f):
     return int(av.sx.ffprobe_json(str(f), "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames")["streams"][0]["nb_read_frames"])
+
+
+def test_a_punch_with_a_gop_the_rebuild_would_refuse_is_found_before_the_offload(tmp_path):
+    pl = [vol() + vop(0, 0, b"\x11" * 5) if i % 25 == 0 else vop(2 if i == 40 else 1, i % 25, bytes([i]) * 7) for i in range(130)]
+    pl[42] = b""  # an empty chunk in the GOP with a B VOP (25..49)
+    keys = [i % 25 == 0 for i in range(len(pl))]
+    p = tmp_path / "o.avi"
+    make_avi(p, pl, keys)
+    m = av.AviLayout(str(p))
+    m.f.close()
+    assert av.blockers(str(p)) is None  # rebuild_blockers' look: the layout and the first keyframe
+    assert "B VOPs" in av.blockers(str(p), m.offs[25], m.offs[75])  # the offload's: every GOP of its punch
+    assert av.blockers(str(p), m.offs[50], m.offs[100]) is None
+
+
+def test_an_opendml_file_is_cut_inside_its_first_riff_however_short(tmp_path):
+    from tiering.offload import ops
+    pl = [vol() + vop(0, 0, b"\x11" * 5) if i % 25 == 0 else vop(1, i % 25, bytes([i]) * 7) for i in range(130)]
+    keys = [i % 25 == 0 for i in range(len(pl))]
+    p = tmp_path / "two.avi"
+    make_odml(p, pl, keys, 80)
+    size = p.stat().st_size
+    m = av.AviLayout(str(p))
+    m.f.close()
+    head, tail = m.offs[10], size - m.offs[125]
+    assert m.offs[75] - m.offs[25] < (size - tail - head) // 2  # less than half the middle
+    assert ops.seam_cut(str(p), size, head, tail) == (m.offs[25], m.offs[75])
+    assert av.blockers(str(p), m.offs[25], m.offs[75]) is None
