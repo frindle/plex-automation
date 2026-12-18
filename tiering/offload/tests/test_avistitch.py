@@ -415,3 +415,61 @@ def test_a_soft_keyframe_keeps_its_size_and_shapes_and_loses_detail():
         out = io.BytesIO()
         av.m4._relay(io.BytesIO(hdr + b"FRAME\n" + pic), out, 1, {}, set(), 1, soft)
         assert out.getvalue() == hdr + b"FRAME\n" + want
+
+
+def _dx50_like(src, dst):
+    """src (an Xvid AVI with B-VOPs) with every VOL's vol_control_parameters taken out, as DivX 5 writes them;
+    the freed bits become zero bytes before the next start code so no chunk changes size"""
+    shutil.copyfile(src, dst)
+    m = av.AviLayout(str(src))
+    n = 0
+    with open(dst, "r+b") as f:
+        for o, sz in zip(m.offs, m.sizes):
+            p = m._read(o, sz)
+            h = re.search(b"\x00\x00\x01[\x20-\x2f]", p)
+            if not h:
+                continue
+            nx = p.find(b"\x00\x00\x01", h.end())
+            nx = len(p) if nx < 0 else nx
+            s = "".join(format(x, "08b") for x in p[h.end():nx])
+            i = 1 + 8 + (1 + 4 + 3 if s[9] == "1" else 1)  # random_accessible, type, is_object_layer_identifier, aspect
+            i += 4 + (16 if int(s[i:i + 4], 2) == 15 else 0)
+            assert s[i] == "1"  # vol_control_parameters present
+            j = i + 1 + 3 + 1 + (79 if s[i + 4] == "1" else 0)  # chroma, low_delay, vbv flag (+ its 79 bits)
+            core = s[:i] + "0" + s[j:]
+            core = core.rstrip("1")[:-1] if core.rstrip("1").endswith("0") else core  # the old stuffing
+            core += "0" + "1" * (-(len(core) + 1) % 8)
+            new = bytes(int(core[k:k + 8], 2) for k in range(0, len(core), 8))
+            new = new.ljust(nx - h.end(), b"\x00")
+            assert len(new) == nx - h.end()
+            f.seek(o + h.end())
+            f.write(new)
+            n += 1
+    assert n
+
+
+def _xvid_b(tmp, name):
+    avi = tmp / (name + ".avi")
+    subprocess.run(_src() + ["-t", "6", "-c:v", "libxvid", "-bf", "1", "-g", "25", "-q:v", "4", "-vtag", "XVID", str(avi)], check=True)
+    return avi
+
+
+def test_bdelay_measures_after_a_b_vop_and_dx50_donors_are_refused(tmp_path):
+    """DX50 streams are decoded with low_delay guessed on until the first B-VOP: a fresh decode stamps its first
+    keyframe on time, a continuous one a frame late. Xvid has the one frame everywhere"""
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    xv = _xvid_b(tmp_path, "xv")
+    dx = tmp_path / "dx.avi"
+    _dx50_like(xv, dx)
+    for f, shifts in ((xv, False), (dx, True)):
+        m = av.AviLayout(str(f))
+        try:
+            assert av._decode_start_shifts(str(f)) is shifts
+            assert av._bdelay(str(f), m, 0.0, 3.0) == pytest.approx(0.04)
+            first = av.sx.ffprobe_json(str(f), "-select_streams", "v:0", "-read_intervals", "3.000%+#8",
+                                       "-show_entries", "frame=key_frame,best_effort_timestamp_time")["frames"]
+            at = next(float(x["best_effort_timestamp_time"]) for x in first if x.get("key_frame") == 1)
+            assert at == pytest.approx(m.cts[m.sync[2]] / m.timescale + (0.0 if shifts else 0.04))  # the old reading
+        finally:
+            m.f.close()
