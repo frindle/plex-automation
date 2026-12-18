@@ -710,6 +710,7 @@ def _encode_gop(S, g):
     t0 = time.monotonic()
     old = os.environ.get("MP4S_FIT_OLD") == "1"  # lab only: the fit loop before a3c24d2
     allb = os.environ.get("MP4S_FIT_ALL") == "1"  # lab only: a3c24d2's late raise of every frame
+    fv = os.environ.get("MP4S_FIT_V", "")  # lab only: nonear = the late raise without LATE_NEAR; chain = late, an over P raises the anchors after it
     try:
         for pas in range(HARD_PASSES):
             with open(qpf, "w") as f:
@@ -791,13 +792,15 @@ def _encode_gop(S, g):
                     qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck or pas + 1 >= MAX_PASSES else step))
             late = pas + 2 >= MAX_PASSES and not old
             over_p = [rank[D[j]] for j in over if ty[rank[D[j]]] == "P"]
-            if over_p and not late:  # late, the GOP-wide raise below covers them
+            chained = set()
+            if over_p and (not late or fv == "chain"):  # late, the GOP-wide raise below covers them
                 # later anchors refer back through this P: each grows next pass, one per pass, until passes run out
                 # (job 1574: P38, P42, P45, P48, P52, P56 each over at their first QP 24, then 37 frames frozen)
                 hit = {rank[D[j]] for j in over}
                 for x in anchors:
-                    if x > min(over_p) and x not in hit and x not in frozen:
-                        qp[x] = min(51, qp[x] + 1)
+                    if x > min(over_p) and x not in hit and x not in frozen and not (late and x in set(frozen.values())):
+                        qp[x] = min(51, qp[x] + (LATE_BUMP if late else 1))
+                        chained.add(x)
             was_over.update(rank[D[j]] for j in over)
             copied = set(frozen.values())
             for j in set(range(n)) - set(over):
@@ -805,7 +808,7 @@ def _encode_gop(S, g):
                 if r in frozen:
                     continue
                 if late:  # never lowered: a lowered frame swings back over, and its raise ripples like any other
-                    if allb or (ty[r] != "I" and r not in copied and sizes[j] >= LATE_NEAR * slot[j]):
+                    if allb or (r not in chained and ty[r] != "I" and r not in copied and (fv == "nonear" or sizes[j] >= LATE_NEAR * slot[j])):
                         qp[r] = min(51, qp[r] + LATE_BUMP)
                 # never lower a frame that has been too big: it swings back over (job 1572: P11 23->26->23, over at 23 three times)
                 elif sizes[j] < 0.5 * slot[j] and r not in was_over:
