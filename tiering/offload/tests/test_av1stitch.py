@@ -217,6 +217,9 @@ CASES = {  # the original's encode, its donor, stitch's own arguments, the encod
                "sdr", ["--synth-lost"], "libsvtav1 preset 8"),
     "hdr10": (["-vf", PQ, "-pix_fmt", "yuv420p10le", "-c:v", "libsvtav1", "-preset", "6", "-crf", "30", "-g", "24",
                "-svtav1-params", HDR10], "hdr", [], "libsvtav1 preset 6"),
+    # the library's AV1 (diagnosis 1726): SVT preset 3 to 6 tools with separate_uv_delta_q (_uv_delta makes it)
+    "svt p4 split chroma": (["-pix_fmt", "yuv420p10le", "-c:v", "libsvtav1", "-preset", "4", "-crf", "30", "-g", "24"],
+                            "sdr", [], "libsvtav1 preset 6, diff_uv_delta added"),
     "8-bit libaom": (["-pix_fmt", "yuv420p", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-lag-in-frames", "0",
                       "-crf", "30", "-b:v", "0", "-g", "24", "-keyint_min", "24"], "sdr", [], "libaom-av1"),
 }
@@ -243,11 +246,63 @@ def _video(path):
     return m.tracks[m.vtrack]["private"], [(round(t, 6), key, data) for tr, t, key, data, _d in pk if tr == m.vtrack]
 
 
+def _ivf(path):
+    d = open(path, "rb").read()
+    i, out = 32, []
+    while i < len(d):
+        n = int.from_bytes(d[i:i + 4], "little")
+        out.append((d[i:i + 12], d[i + 12:i + 12 + n]))
+        i += 12 + n
+    return d[:32], out
+
+
+def _uv_delta(src, dst):
+    """src's AV1 video as IVF dst, its sequence headers with separate_uv_delta_q and its frames with diff_uv_delta 0:
+    the header of the library's SVT-AV1 files (SVT-AV1 2.3 writes none whose frames decode)"""
+    ivf = dst + ".in.ivf"
+    _ff("-i", src, "-map", "0:v", "-c", "copy", ivf)
+    head, pk = _ivf(ivf)
+    plans, out = st.av1_uv_plans(ivf), [head]
+    assert len(plans) == len(pk)
+    for (fh, data), (_n, plan) in zip(pk, plans):
+        q = b""
+        for (t, o, p), u in zip(st.split_obus(data), plan):
+            if t == 1:
+                i = u[1]["separate_uv_delta_q"][0]
+                b = "".join(format(x, "08b") for x in p)
+                p = int(b[:i] + "1" + b[i + 1:], 2).to_bytes(len(p), "big")
+                o = o[:1] + st.leb128(len(p)) + p
+            q += st.av1_uv_edit(o, p, u) if t in (3, 6, 7) else o
+        out.append(len(q).to_bytes(4, "little") + fh[4:] + q)
+    open(dst, "wb").write(b"".join(out))
+
+
+def test_frames_given_diff_uv_delta_decode_to_the_same_picture(av1_ffmpeg, tmp_path):
+    a, b = str(tmp_path / "a.ivf"), str(tmp_path / "b.ivf")
+    _ff("-f", "lavfi", "-i", "testsrc2=s=%dx%d:r=%d:d=3" % (W, H, FPS), "-pix_fmt", "yuv420p10le", "-c:v", "libsvtav1",
+        "-preset", "4", "-crf", "30", "-g", "24", a)
+    _uv_delta(a, b)
+    md5 = lambda p, d: subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-c:v", d, "-i", p, "-f", "framemd5", "-"],  # noqa: E731
+                                      capture_output=True, text=True, check=True).stdout.split("\n#", 99)[-1]
+    for dec in ("libdav1d", "libaom-av1"):
+        assert md5(a, dec) == md5(b, dec) and md5(b, dec).count("\n0,") >= 3 * FPS - 1
+    plans = st.av1_uv_plans(b)
+    fh = [f for _n, pl in plans for t, f, _e in pl if t in (3, 6, 7) and f["show_existing_frame"][1] == 0]
+    seqs = [f for _n, pl in plans for t, f, _e in pl if t == 1]
+    assert seqs and all(f["separate_uv_delta_q"][1] == 1 for f in seqs)
+    assert len(fh) >= 3 * FPS and all(f["diff_uv_delta"][1] == 0 for f in fh)
+
+
 @pytest.mark.parametrize("case", list(CASES))
 def test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release(av1_ffmpeg, tmp_path, case):
     enc, donor_kind, args, by = CASES[case]
     orig, donor, out = str(tmp_path / "orig.mkv"), str(tmp_path / "donor.mkv"), str(tmp_path / "out")
     _ff(*SRC, *enc, "-c:a", "ac3", "-b:a", "96k", orig)
+    if case == "svt p4 split chroma":
+        _uv_delta(orig, str(tmp_path / "v.ivf"))
+        _ff("-i", str(tmp_path / "v.ivf"), "-i", orig, "-map", "0:v", "-map", "1:a", "-c", "copy", str(tmp_path / "o2.mkv"))
+        shutil.move(str(tmp_path / "o2.mkv"), orig)
+        assert st.av1_seq_fields(st.split_obus(_video(orig)[0][4:])[0][2])["separate_uv_delta_q"] == 1
     _ff(*SRC, *DONORS[donor_kind], "-c:a", "ac3", "-b:a", "128k", donor)
     assert st.rebuild_blockers(orig) is None
     code = st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", out, *args])

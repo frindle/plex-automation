@@ -1681,10 +1681,12 @@ AV1_SAME = ("seq_profile", "still_picture", "operating_point_idc", "max_frame_wi
 AV1_DV = b"\x04\xb5\x00\x3b"  # a metadata OBU of ITU-T T.35 type, country 0xB5, provider 0x003B: Dolby Vision's RPU
 
 
-def av1_seq_why(of: dict, nf: dict) -> list:
-    """the fields that keep frames written under sequence header nf from decoding under of; empty: they do"""
+def av1_seq_why(of: dict, nf: dict, uv=False) -> list:
+    """the fields that keep frames written under sequence header nf from decoding under of; empty: they do.
+    uv: our frames get diff_uv_delta (av1_uv_edit), so a header of ours without separate_uv_delta_q will do"""
     stop = of.get("stop") or nf.get("stop")
-    return [stop] if stop else [k for k in AV1_SAME if of.get(k, 0) != nf.get(k, 0)]
+    return [stop] if stop else [k for k in AV1_SAME if of.get(k, 0) != nf.get(k, 0)
+                                and not (uv and k == "separate_uv_delta_q" and of[k] and not nf.get(k))]
 
 
 def av1_key_why(data: bytes):
@@ -1793,28 +1795,89 @@ def av1_fit(v, seq, tries, tmp, run=None):
                 w = [str(e) or "nothing encoded"]
             finally:
                 _rm_quiet(out)
-        if not w:
-            v.update(enc=enc, preset=preset)
+        # SVT-AV1 2.3 writes no frame that decodes once its header has separate_uv_delta_q (unequal chroma offsets):
+        # its header without it does, with diff_uv_delta put into every frame (113 of the library's 117 AV1 files)
+        if not w or w == ["separate_uv_delta_q"] and v["av1"].get("separate_uv_delta_q"):
+            v.update(enc=enc, preset=preset, uv_bit=bool(w))
             return None
         whys.append("%s%s: %s%s" % (enc, " preset " + preset if preset else "", ", ".join(w[:4]),
                                     " and %d more" % (len(w) - 4) if len(w) > 4 else ""))
     return "; ".join(whys)
 
 
-def av1_ours(S, data: bytes, key: bool, private: bytes) -> bytes:
+def av1_ours(S, data: bytes, key: bool, private: bytes, uv=None) -> bytes:
     """the frame OBUs of a block of our encode, once they are known to decode under the original's sequence
-    header (a key frame's own header is compared again: av1_fit's probe was a blank picture)"""
+    header (a key frame's own header is compared again: av1_fit's probe was a blank picture); uv, the block's
+    av1_uv_plans entry, puts diff_uv_delta into its frame headers"""
     of = S.v["av1"]
     try:
         ob = split_obus(data)
-        w = (av1_seq_why(of, av1_orig(private, data)[2]) or [av1_key_why(data)]) if key else [None]
+        w = (av1_seq_why(of, av1_orig(private, data)[2], uv is not None) or [av1_key_why(data)]) if key else [None]
         if any(av1_size_override(p, of) for t, _o, p in ob if t in (3, 6, 7)):
             w = ["a frame with its own size"]
     except (Unsupported, ValueError, IndexError) as e:
         w = [str(e) or "unreadable"]
     if w[0]:
         raise ToolError("the encoder's AV1 does not decode under the original's sequence header: %s" % ", ".join(w[:6]))
+    if uv is not None:
+        if uv[0] != len(data) or len(uv[1]) != len(ob):
+            raise ToolError("ffmpeg's AV1 header trace does not match our block")
+        ob = [(t, av1_uv_edit(o, p, u) if t in (3, 6, 7) else o, p) for (t, o, p), u in zip(ob, uv[1])]
     return b"".join(o for t, o, _p in ob if t in (3, 4, 6, 7))
+
+
+_AV1_TRACE = re.compile(r"(\d+) +(\S+) +([01]+) = (-?\d+)$")
+_OBU_HEAD = ("obu_forbidden_bit", "obu_type", "obu_extension_flag", "obu_has_size_field", "obu_reserved_1bit",
+             "temporal_id", "spatial_id", "extension_header_reserved_3bits", "obu_size")
+
+
+def av1_uv_plans(path) -> list:
+    """[(its size, [(type, {field: (bit, value)}, header end bit) per OBU]) per video packet of path], read off
+    ffmpeg's AV1 header trace: a field's first occurrence, bits counted from the start of the OBU's payload"""
+    err = run(["ffmpeg", "-nostdin", "-v", "trace", "-i", path, "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers",
+               "-f", "null", "-"]).stderr.decode("utf-8", "replace")
+    out, obu = [], None
+    for ln in err.splitlines():
+        t = ln.partition("[trace_headers @ ")[2].partition("] ")[2].strip()
+        if t.startswith("Packet: "):
+            out.append((int(t.split()[1]), []))
+            obu = None
+        elif t == "OBU header":
+            obu = None
+            if out:  # not CodecPrivate's
+                out[-1][1].append(obu := {"type": None, "f": {}, "base": 0, "last": 0, "end": None})
+        elif obu is not None and (m := _AV1_TRACE.match(t)):
+            pos, name, nb, val = int(m[1]), m[2], len(m[3]), int(m[4])
+            if name in _OBU_HEAD:
+                obu["base"], obu["type"] = pos + nb, val if name == "obu_type" else obu["type"]
+                continue
+            pos -= obu["base"]
+            if name in ("zero_bit", "trailing_one_bit") and obu["end"] is None:  # the byte alignment or trailing bits
+                obu["end"] = obu["last"]
+            obu["f"].setdefault(name, (pos, val))
+            obu["last"] = max(obu["last"], pos + nb)
+        elif obu is not None and t == "Tile Group" and obu["end"] is None:
+            obu["end"] = obu["last"]
+    return [(n, [(o["type"], o["f"], o["last"] if o["end"] is None else o["end"]) for o in obs]) for n, obs in out]
+
+
+def av1_uv_edit(o: bytes, p: bytes, plan) -> bytes:
+    """frame (header) OBU o, payload p, with diff_uv_delta 0 after its Y DC delta: what a header with
+    separate_uv_delta_q reads there and ours did not write. U and V keep the same deltas: the same picture"""
+    t, f, end = plan
+    if "delta_q_u_dc.delta_coded" not in f:
+        if f.get("show_existing_frame", (0, 0))[1] == 1:  # no quantization of its own
+            return o
+        raise ToolError("ffmpeg's AV1 header trace did not read a frame header of ours")
+    ins, val = f["delta_q_u_dc.delta_coded"]
+    b = "".join(format(x, "08b") for x in p)
+    k = -(-end // 8)
+    if b[ins:ins + 1] != str(val) or (b[end:8 * k].strip("0") if t == 6 else b[end:] != "1".ljust(len(b) - end, "0")):
+        raise ToolError("ffmpeg's AV1 header trace does not fit a frame header of ours")
+    h = b[:ins] + "0" + b[ins:end] + ("" if t == 6 else "1")
+    h += "0" * (-len(h) % 8)
+    q = int(h, 2).to_bytes(len(h) // 8, "big") + (p[k:] if t == 6 else b"")
+    return o[:1 + (o[0] >> 2 & 1)] + leb128(len(q)) + q
 
 
 def av1_blockers(m, vt):
@@ -3217,7 +3280,8 @@ def plan(a, rep, work):
                 raise (Unsupported if "the encode failed" in why else OrigRefuse)(
                     "no AV1 encoder here writes the original's sequence header (%s)" % why)
             enc, keep_ps, ps_est = v["enc"], seq + meta, 0
-            strat[vtn]["notes"].append("the original's sequence header (%s)" % " preset ".join(filter(None, (enc, v["preset"]))))
+            strat[vtn]["notes"].append("the original's sequence header (%s%s)" % (" preset ".join(filter(None, (enc, v["preset"]))),
+                                                                                ", diff_uv_delta added" * v["uv_bit"]))
         elif enc != "libx264":
             pid = pick_ps_ids(vt["codec"], pv["nals"])
         if enc in ("libx265", "hevc_nvenc", "hevc_qsv"):
@@ -3296,9 +3360,12 @@ def vpackets(S, path, slots):
     keyframe starts with the original's parameter sets and then ours (other ids, see pick_ps_ids)"""
     m2, pk = read_stream(path)
     if S.vt["codec"] == "V_AV1":
-        pre = S.keep_ps
-        vs = [(ts_, key, av1_ours(S, data, key, m2.tracks[m2.vtrack]["private"]))
-              for tr, ts_, key, data, _d in pk if tr == m2.vtrack]
+        pre, ours = S.keep_ps, [x for x in pk if x[0] == m2.vtrack]
+        uv = av1_uv_plans(path) if S.v.get("uv_bit") else [None] * len(ours)
+        if len(uv) != len(ours):
+            raise ToolError("ffmpeg's AV1 header trace has %d packets, our encode %d" % (len(uv), len(ours)))
+        vs = [(ts_, key, av1_ours(S, data, key, m2.tracks[m2.vtrack]["private"], u))
+              for (_tr, ts_, key, data, _d), u in zip(ours, uv)]
         new_t = retime([round(x[0] * 1e6) for x in vs], slots)
         return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
     ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
