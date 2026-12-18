@@ -780,21 +780,24 @@ def _encode_gop(S, g):
                     qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck or pas + 1 >= MAX_PASSES else step))
             late = pas + 2 >= MAX_PASSES
             over_p = [rank[D[j]] for j in over if ty[rank[D[j]]] == "P"]
-            if over_p and not late:  # late, the GOP-wide raise below covers them
+            copied = set(frozen.values())
+            chained = set()
+            if over_p:
                 # later anchors refer back through this P: each grows next pass, one per pass, until passes run out
-                # (job 1574: P38, P42, P45, P48, P52, P56 each over at their first QP 24, then 37 frames frozen)
+                # (job 1574: P38, P42, P45, P48, P52, P56 each over at their first QP 24, then 37 frames frozen); late too,
+                # where the near-slot raise below missed them (lab 1853: anchors under 80% of their slot rippled over, 184 frozen)
                 hit = {rank[D[j]] for j in over}
                 for x in anchors:
-                    if x > min(over_p) and x not in hit and x not in frozen:
-                        qp[x] = min(51, qp[x] + 1)
+                    if x > min(over_p) and x not in hit and x not in frozen and not (late and x in copied):
+                        qp[x] = min(51, qp[x] + (LATE_BUMP if late else 1))
+                        chained.add(x)
             was_over.update(rank[D[j]] for j in over)
-            copied = set(frozen.values())
             for j in set(range(n)) - set(over):
                 r = rank[D[j]]
                 if r in frozen:
                     continue
                 if late:  # never lowered: a lowered frame swings back over, and its raise ripples like any other
-                    if ty[r] != "I" and r not in copied and sizes[j] >= LATE_NEAR * slot[j]:
+                    if r not in chained and ty[r] != "I" and r not in copied and sizes[j] >= LATE_NEAR * slot[j]:
                         qp[r] = min(51, qp[r] + LATE_BUMP)
                 # never lower a frame that has been too big: it swings back over (job 1572: P11 23->26->23, over at 23 three times)
                 elif sizes[j] < 0.5 * slot[j] and r not in was_over:

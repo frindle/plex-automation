@@ -344,3 +344,14 @@ def test_the_late_raise_leaves_the_i_and_frames_with_room_alone(tmp_path, monkey
     assert seen[-1][0] == seen[3][0]  # the I
     assert seen[-1][2] == seen[3][2] and seen[-1][1] == seen[3][1]  # B2 and b1, far under their slots
     assert seen[-1][6] > seen[3][6]  # B6, near its slot, rose with the late raise
+
+
+def test_late_an_over_p_raises_the_anchors_after_it_even_with_room(tmp_path, monkeypatch):
+    # lab 1853: late, only frames within 20% of their slot rose with the raise; anchors after an over P with more room
+    # grew past their slots a pass later (they refer back through it) and 184 frames froze; lab 1859: they rise with it
+    base = [50] * 9
+    base[4] = 230  # P4 is over until the sixth encode
+    seen = []
+    _fit_gop(tmp_path, monkeypatch, [200] * 9, base, seen=seen)
+    assert seen[4][8] == seen[3][8] + m4.LATE_BUMP  # P8, at a quarter of its slot, rose with P4 over in the first late pass
+    assert seen[4][0] == seen[3][0]  # the I, before the over P, did not
