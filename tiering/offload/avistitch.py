@@ -726,14 +726,15 @@ def _encode_gop(S, g):
                     if x > min(over_p) and x not in hit and x not in frozen:
                         q[x] = min(31, q[x] + 1)
             was_over.update(over)
-            for d in set(range(n)) - set(over):
-                # never lower a VOP that has been too big: it swings back over; nor one whose chunk's other VOP
-                # needs the bytes it leaves
+            for d in set(range(n)) - set(over) if pas == 0 else ():
+                # lowered once, after the first encode, by 3 at most: a lowered VOP changes every frame that refers to it,
+                # and in a long GOP (DX50, 300 frames) lowering every pass kept pushing other VOPs over until the GOP froze.
+                # Never one that has been too big (it swings back over), nor one whose chunk's other VOP needs its bytes
                 m = mate.get(d, d)
-                if pas + 1 < MAX_PASSES and slots[d].coded and sizes[d] < 0.5 * budget[d] and d not in frozen and d not in was_over and (
+                if slots[d].coded and sizes[d] < 0.5 * budget[d] and d not in frozen and d not in was_over and (
                         m == d or (sizes[d] + sizes[m] < 0.5 * (budget[d] + budget[m]) and m not in was_over)):
                     nq = max(2, round(q[d] * (max(sizes[d], 1) / (0.9 * budget[d])) ** 0.5))
-                    q[d] = max(nq, q[d] - 3) if ty[d] == "B" else nq  # a B VOP's size climbs steeply as its quantizer falls
+                    q[d] = max(nq, q[d] - 3)
             last = {d: sizes[d] for d in over}
     finally:
         for x in (ctl, es, es + ".extra", base + ".err"):
