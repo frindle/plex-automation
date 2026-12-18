@@ -260,3 +260,43 @@ def test_an_encoder_hung_after_its_last_frame_fails_the_encode_and_does_not_stal
     enc = [sys.executable, "-c", "import sys, time; sys.stdin.buffer.read(); time.sleep(600)"]
     with pytest.raises(st.ToolError, match="still running 1 s after its last frame"):
         m4._run_pair(dec, enc, 1, {}, set(), 1, str(tmp_path / "err"))
+
+
+def _fit_gop(tmp_path, monkeypatch, slots, base, div=36):
+    """_encode_gop on a fake encoder: 9 frames I0 b1 B2 b3 P4 b5 B6 b7 P8 (decode order I0 P4 B2 b1 b3 P8 B6 b5 b7),
+    each frame's sample `base[rank] * 2 ** (-(qp - 26) / div)` bytes, a frozen one 6; slots in decode order"""
+    import threading
+    ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(slots), timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 9}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={},
+                        clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[])
+    monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
+    monkeypatch.setattr(m4, "_enc_cmd", lambda S, qpf, es, *a, **k: [qpf, es])
+    monkeypatch.setattr(m4, "_display_seq", lambda es, aus: [ranks.index(r) for r in range(9)])
+
+    def run_pair(dec, enc, n, frozen, grey, bps, err, pick=None, pre=0):
+        qp = {int(x.split()[0]): int(x.split()[2]) for x in open(enc[0])}
+        with open(enc[1], "wb") as f:
+            for r in ranks:
+                size = 6 if r in frozen else round(base[r] * 2 ** (-(qp[r] - 26) / div))
+                f.write(b"\0\0\0\1\x09\xf0\0\0\0\1" + (b"\x25" if r == 0 else b"\x21") + b"\x11" * max(1, size - 5))
+    monkeypatch.setattr(m4, "_run_pair", run_pair)
+    out, rep = m4._encode_gop(S, 0)
+    assert [len(b) for b in out] == list(slots)
+    return out, rep
+
+
+def test_a_plain_b_too_big_for_its_slot_is_dropped_and_freezes_nothing(tmp_path, monkeypatch):
+    # b1 (decode index 3) has an 8-byte slot: no picture fits; the old rule froze it, then the whole GOP after it
+    out, rep = _fit_gop(tmp_path, monkeypatch, [200, 200, 200, 8, 200, 200, 200, 200, 200], [50] * 9)
+    assert rep["frozen"] == 0 and rep["dropped"] == 1
+    assert out[3] == m4._filler(m4.AVC, 8)  # filler only: the player holds the picture before
+    assert all(out[j][4:5] in (b"\x25", b"\x21") for j in range(9) if j != 3)
+
+
+def test_a_p_under_late_qp_takes_a_bigger_jump_before_it_is_frozen(tmp_path, monkeypatch):
+    # P4 shrinks slowly with QP and is still over at the fifth encode (QP 33): it fits at 36 instead of freezing 4 frames
+    base = [50] * 9
+    base[4] = 230
+    out, rep = _fit_gop(tmp_path, monkeypatch, [200] * 9, base)
+    assert rep["frozen"] == 0 and rep["dropped"] == 0 and rep["passes"] == 6

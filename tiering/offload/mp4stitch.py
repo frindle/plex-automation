@@ -29,9 +29,10 @@ AVC, HEVC = "V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"
 CODEC = {b"avc1": AVC, b"avc3": AVC, b"hvc1": HEVC, b"hev1": HEVC, b"dvh1": HEVC, b"dvhe": HEVC, b"av01": "V_AV1"}
 KIND = {b"vide": 1, b"soun": 2, b"subt": 17, b"text": 17, b"sbtl": 17}
 MAX_GOP = 600  # frames; a longer GOP is one encode too long to hold
-MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen
+MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen (a plain b: dropped)
+LATE_QP = 40  # but a P or B under this QP takes bigger QP jumps first: soft frames look better than a frozen picture
 SPREAD_PASS = 6  # from this encode a frame still too big freezes the rest of its GOP: a freeze can push the frames after it over
-HARD_PASSES = 9  # then a frozen plain b still too big is dropped (filler only); anything else fails the GOP
+HARD_PASSES = 9  # then a plain b still too big is dropped (filler only); anything else fails the GOP
 ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is hung, not slow: a failed encode, tried again
 FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
 JOBS = 2  # GOPs encoded side by side
@@ -671,7 +672,10 @@ def _encode_gop(S, g):
     """(the GOP's samples in decode order, each exactly its slot's size; report). Raised QP where a frame is
     too big; a frame whose size will not fall gets a bigger QP jump; one still too big after MAX_PASSES (or at QP 51) is frozen: it and the
     frames since the anchor before it show that anchor's picture (cheap to code: nothing changes); from
-    SPREAD_PASS the rest of the GOP with it. A frozen plain b too big for its slot at the end is dropped."""
+    SPREAD_PASS the rest of the GOP with it. A P or B under LATE_QP takes bigger jumps first, until two encodes
+    before the last. A plain b still too big after MAX_PASSES is dropped instead: nothing refers to it, so the
+    player holds the picture before for that one frame (jobs 1788/1791: a frozen b 10 bytes over its 180-byte
+    slot froze the 234 frames after it)."""
     iv, o, codec = S.ivs[g], S.orig, S.vt["codec"]
     D = list(range(iv["s"], iv["e"]))
     n = len(D)
@@ -681,7 +685,7 @@ def _encode_gop(S, g):
     with S.lock:
         seed = dict(S.qp_seed)
     qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
-    frozen, grey, last, was_over = {}, set(), {}, set()
+    frozen, grey, last, was_over, dropped = {}, set(), {}, set(), set()
     ss, nf, fps, pick = min(o.cts[i] for i in D) / o.timescale + S.clk + S.voff - 0.3 / S.fr_r, n, None, None
     lead = rank[iv["s"]]  # leading pictures: shown before the sync sample (an open GOP's)
     # with leading pictures the IDR must be the keyint-th frame: grey frames ahead of it make the count up, and
@@ -726,15 +730,18 @@ def _encode_gop(S, g):
                 if j == 0 and not same:  # the original's sets, then ours under ids the original's never use
                     body = S.keep_ps + sx.set_ids(codec, sx.length_prefixed(ps, 4), 4, S.pid) + body
                 pay.append(body)
-            sizes = [len(b) for b in pay]
-            over = [j for j in range(n) if sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
-            if not over:
-                break
-            drop = [j for j in over if ty[rank[D[j]]] == "b" and rank[D[j]] in frozen]
-            if pas == HARD_PASSES - 1 and len(drop) == len(over):
-                for j in drop:  # nothing refers to a plain b: without it the player holds the picture before
+            for j in range(n):
+                if rank[D[j]] in dropped:  # nothing refers to a plain b: without it the player holds the picture before
                     pay[j] = b""
+            sizes = [len(b) for b in pay]
+            over = [j for j in range(n) if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
+            if pas == HARD_PASSES - 1:
+                for j in over:
+                    if ty[rank[D[j]]] == "b":
+                        pay[j] = b""
                 sizes = [len(b) for b in pay]
+                over = [j for j in over if pay[j]]
+            if not over:
                 break
             if pas == HARD_PASSES - 1:
                 raise sx.ToolError("%d frames still bigger than their slots after %d encodes: %s" % (
@@ -751,7 +758,10 @@ def _encode_gop(S, g):
                 elif r < lead and (pas + 1 >= MAX_PASSES or (stuck and qp[r] >= 51)):
                     grey.add(r)  # a leading picture has no anchor before it to copy: flat grey costs nothing
                     qp[r] = 51
-                elif pas + 1 >= MAX_PASSES or (stuck and qp[r] >= 51):
+                elif ty[r] == "b" and (pas + 1 >= MAX_PASSES or r in frozen or (stuck and qp[r] >= 51)):
+                    dropped.add(r)
+                    qp[r] = 51  # its bytes are thrown away: the cheapest encode
+                elif (pas + 1 >= MAX_PASSES and qp[r] >= LATE_QP) or pas + 3 >= HARD_PASSES or (stuck and qp[r] >= 51):
                     a0 = max(x for x in anchors if x < r)
                     for x in range(a0 + 1, n if pas + 1 >= SPREAD_PASS else r + 1):
                         frozen.setdefault(x, a0)
@@ -760,7 +770,7 @@ def _encode_gop(S, g):
                     # stuck: its references moved in the same pass and ate a 1-step raise (job 1569: P 6424 -> 6413 at +1,
                     # then frozen); a bigger jump looks better than a frozen frame, which only comes once passes run out
                     step = max(1, math.ceil(_qp_step(sizes[j], slot[j])))
-                    qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck else step))
+                    qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck or pas + 1 >= MAX_PASSES else step))
             over_p = [rank[D[j]] for j in over if ty[rank[D[j]]] == "P"]
             if over_p:
                 # later anchors refer back through this P: each grows next pass, one per pass, until passes run out
