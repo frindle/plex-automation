@@ -26,7 +26,7 @@ from . import stitch as sx
 from . import subkeep
 
 AVC, HEVC = "V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"
-CODEC = {b"avc1": AVC, b"avc3": AVC, b"hvc1": HEVC, b"hev1": HEVC, b"av01": "V_AV1"}
+CODEC = {b"avc1": AVC, b"avc3": AVC, b"hvc1": HEVC, b"hev1": HEVC, b"dvh1": HEVC, b"dvhe": HEVC, b"av01": "V_AV1"}
 KIND = {b"vide": 1, b"soun": 2, b"subt": 17, b"text": 17, b"sbtl": 17}
 MAX_GOP = 600  # frames; a longer GOP is one encode too long to hold
 MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen
