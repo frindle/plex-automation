@@ -699,6 +699,8 @@ def _encode_gop(S, g):
             frozen[d] = max(x for x in anchors if x < d)
             q[d] = 31
     ss = o.cts[iv["s"]] / o.timescale + S.clk + S.bdelay + S.voff - 0.3 / S.fr_r
+    # a VOL of ours without B-VOPs says low_delay, and ffmpeg would drop the original's frame of delay from there
+    bf = max(_longest_run(slots), 1 if S.bdelay else 0)
     base = os.path.join(S.work, "g%d" % g)
     ctl, es = base + ".ctl", base + ".vop"
     t0 = time.monotonic()
@@ -707,7 +709,7 @@ def _encode_gop(S, g):
         for pas in range(HARD_PASSES):
             with open(ctl, "w") as f:
                 f.writelines("%d %s %d %g\n" % (d, ty[d], q[d], lam[d]) for d in range(n))
-            m4._run_pair(m4._dec_cmd(S, ss, n), _enc_cmd(S, ctl, es, _longest_run(slots), vol), n, frozen, grey, 1, base + ".err", soft)
+            m4._run_pair(m4._dec_cmd(S, ss, n), _enc_cmd(S, ctl, es, bf, vol), n, frozen, grey, 1, base + ".err", soft)
             pk = _read_packets(es, _vop_inc(o, vol))
             if [p[1] for p in pk] != corder or [p[0] for p in pk] != [ty[d] for d in corder]:
                 raise sx.ToolError("the encode's frame order is not the original's: expected %s, got %s" % (
@@ -846,9 +848,11 @@ def _bdelay(path, lay, clk, t):
                 continue
             if f.get("key_frame") == 1:
                 kf.append(float(f["best_effort_timestamp_time"]))
-                if seen_b:
+                if seen_b:  # the last of a keyframe run: a frame late, the others land on the next ones' times
                     st = kf[-1]
-                    break
+                continue
+            if st is not None:
+                break
             seen_b = seen_b or f.get("pict_type") == "B"
         if st is None and (j == 0 or keys[i] - keys[j] >= 60):
             st = kf[-1] if kf else None  # no B-VOPs to be found: the delay of such a stream is steady

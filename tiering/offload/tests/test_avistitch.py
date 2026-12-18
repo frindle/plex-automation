@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import threading
+from collections import Counter
 from fractions import Fraction
 from types import SimpleNamespace
 
@@ -274,11 +275,11 @@ def _src(seed=None):
 STILL = (28, 32)  # tight: the original stands still from this anchor to the next one
 
 
-def _rebuild(tmp, bf, packed, args=(), tight=False):
+def _rebuild(tmp, bf, packed, args=(), tight=False, types=None, dx50=False):
     """(ffmpeg's error lines, lowest PSNR of a frame, blockers of the original, _encode_gop's reports) of the AVI with
-    its two middle GOPs rebuilt by _encode_gop. tight: B slots as small as ours come out (the top quantizer, and
+    all GOPs but its first and last rebuilt by _encode_gop (types: the frame types, else GOP-long ones; dx50: _dx50_like). tight: B slots as small as ours come out (the top quantizer, and
     other noise in the replacement), and a still stretch whose VOPs are smaller than any of a moving picture"""
-    types = ["I" if i % GOP == 0 else "P" if (i % GOP) % (bf + 1) == 0 or i % GOP == GOP - 1 else "B" for i in range(NFR)]
+    types = types or ["I" if i % GOP == 0 else "P" if (i % GOP) % (bf + 1) == 0 or i % GOP == GOP - 1 else "B" for i in range(NFR)]
     (tmp / "c.ctl").write_text("".join("%d %s %d\n" % (i, t, {"I": 4, "P": 6, "B": 31 if tight else 10}[t]) for i, t in enumerate(types)))
     src = _src(1 if tight else None)
     y4m = subprocess.run(src + ["-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-"], capture_output=True, check=True).stdout
@@ -298,15 +299,19 @@ def _rebuild(tmp, bf, packed, args=(), tight=False):
     ch = _es_vops(es)
     if packed:
         ch = _pack(ch, tb)
+    if dx50:  # what ffmpeg knows packed B-VOPs by
+        ch = [c.replace(av.SC_VOP, b"\x00\x00\x01\xb2DivX503b1393p" + av.SC_VOP, 1) if b"\x00\x00\x01\x20" in c else c for c in ch]
     keys = [av.vop_head(c[c.find(av.SC_VOP) + 4:c.find(av.SC_VOP) + 8], tb)[0] == 0 for c in ch]
     orig = tmp / "o.avi"
-    make_avi(orig, ch, keys, w=W, h=H)
+    make_avi(tmp / "x.avi" if dx50 else orig, ch, keys, w=W, h=H)
+    if dx50:
+        _dx50_like(tmp / "x.avi", orig)
     why = av.blockers(str(orig))
     subprocess.run(_src(2 if tight else None) + ["-c:v", "ffv1", str(tmp / "r.mkv")], check=True)
     m = av.AviLayout(str(orig))
     try:
         sy = m.sync
-        lo, hi = m.offs[sy[1]], m.offs[sy[3]]
+        lo, hi = m.offs[sy[1]], m.offs[sy[-1]]
         sp = av.keep_spans(str(orig), lo, hi)
         data, runs, at, fo, kept_bytes = orig.read_bytes(), [], lo, 0, b""
         for o, n in sp + [(hi, 0)]:  # what KeepTap writes: every byte outside the VOP bodies, as runs
@@ -317,11 +322,11 @@ def _rebuild(tmp, bf, packed, args=(), tight=False):
             at = o + n
         (tmp / "k").write_bytes(kept_bytes)
         kept = subkeep.Kept(str(tmp / "k"), lo, hi, runs)
-        ivs = [dict(pos=m.offs[a], end_pos=m.offs[z], t=m.cts[a], end_t=m.cts[z], s=a, e=z) for a, z in zip(sy[1:3], sy[2:4])]
+        ivs = [dict(pos=m.offs[a], end_pos=m.offs[z], t=m.cts[a], end_t=m.cts[z], s=a, e=z) for a, z in zip(sy[1:-1], sy[2:])]
         first = av.parse_vol(m._read(m.offs[0], m.sizes[0]))
         enc = ["flags=+bitexact", "vtag=XVID"] + av.ENC_RD + [a for a in args if a.startswith("mpeg_quant")]
         S = SimpleNamespace(kept=kept, orig=m, ivs=ivs, work=str(tmp), repl=str(tmp / "r.mkv"), enc_args=enc, struct={}, qp_seed={},
-                            lock=threading.Lock(), clk=0.0, bdelay=0.0, voff=0.0, fr_r=25.0, v=dict(fps=Fraction(25), w=W, h=H, pix_fmt="yuv420p"))
+                            lock=threading.Lock(), clk=0.0, bdelay=av._bdelay(str(orig), m, 0.0, 1.0), voff=0.0, fr_r=25.0, v=dict(fps=Fraction(25), w=W, h=H, pix_fmt="yuv420p"))
         assert first["quant_type"] == (1 if "mpeg_quant=1" in args else 0)
         out, reps = bytearray(data), []
         for g in range(len(ivs)):
@@ -334,14 +339,16 @@ def _rebuild(tmp, bf, packed, args=(), tight=False):
     reb = tmp / "rebuilt.avi"
     reb.write_bytes(bytes(out))
     def dec(f):
-        return subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(f), "-f", "null", "-"], capture_output=True, text=True).stderr
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(f), "-f", "null", "-"], capture_output=True, text=True).stderr
+        return Counter(re.sub(r" @ 0x[0-9a-f]+", "", x) for x in r.splitlines() if x.strip())
 
-    assert not dec(orig).strip()
+    base = dec(orig)
+    assert not base or dx50  # a DX50 decode guesses low_delay on until its first B-VOP
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(orig), "-i", str(reb), "-filter_complex",
                     "[0:v:0][1:v:0]psnr=stats_file=" + str(tmp / "psnr.log"), "-f", "null", "-"], capture_output=True, check=True)
     v = [100.0 if x == "inf" else float(x) for x in re.findall(r"psnr_avg:(\S+)", (tmp / "psnr.log").read_text())]
     assert len(v) == len(ch) or packed
-    return [x for x in dec(reb).splitlines() if x.strip()], min(v), why, reps
+    return list((dec(reb) - base).elements()), min(v), why, reps
 
 
 B_WHY = "B-VOPs (the live rebuild is not proven on them yet)"
@@ -365,6 +372,26 @@ def test_rebuilt_gops_decode_clean(tmp_path, monkeypatch, vopenc_dir, name, bf, 
     m = av.AviLayout(str(tmp_path / "o.avi"))
     try:
         assert av._bdelay(str(tmp_path / "o.avi"), m, 0.0, 1.0) == pytest.approx(0.04 if bf else 0.0)
+    finally:
+        m.f.close()
+
+
+def test_b_less_gops_keep_the_decoders_delay(tmp_path, monkeypatch, vopenc_dir):
+    """real-file lab 14b (12-18, DX50): GOPs without a B-VOP (keyframe runs, P-only GOPs) in a stream with them were
+    encoded low_delay; ffmpeg then shows the frames from there to the next B-VOP a slot early"""
+    monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
+
+    def gop(n):
+        return "".join("I" if i == 0 else "P" if i % 2 == 0 or i == n - 1 else "B" for i in range(n))
+    errs, low, _why, _reps = _rebuild(tmp_path, 1, True, types=list(gop(25) + "IIIII" + "I" + "P" * 19 + gop(25) * 2), dx50=True)
+
+    def types(f):
+        return [x["pict_type"] for x in av.sx.ffprobe_json(str(tmp_path / f), "-show_entries", "frame=pict_type")["frames"]]
+    assert types("rebuilt.avi") == types("o.avi")
+    assert errs == [] and low >= 20
+    m = av.AviLayout(str(tmp_path / "o.avi"))
+    try:  # read off the keyframe run at 1 s: each but the last is stamped on the next one's time
+        assert av._bdelay(str(tmp_path / "o.avi"), m, 0.0, 1.0) == pytest.approx(0.04)
     finally:
         m.f.close()
 
