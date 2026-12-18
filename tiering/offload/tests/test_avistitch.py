@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import threading
+from collections import Counter
 from fractions import Fraction
 from types import SimpleNamespace
 
@@ -265,13 +266,27 @@ def _pack(vops, tbits):
     return out
 
 
-def _rebuild(tmp, bf, packed, args=()):
-    """(ffmpeg's error lines, lowest PSNR of a frame, blockers of the original) of the AVI with its two middle GOPs
-    rebuilt by _encode_gop"""
-    types = ["I" if i % GOP == 0 else "P" if (i % GOP) % (bf + 1) == 0 or i % GOP == GOP - 1 else "B" for i in range(NFR)]
-    (tmp / "c.ctl").write_text("".join("%d %s %d\n" % (i, t, {"I": 4, "P": 6, "B": 10}[t]) for i, t in enumerate(types)))
-    src = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=25:duration=%d" % (W, H, NFR // 25)]
+def _src(seed=None):
+    """the test picture, with noise of that seed"""
+    return ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=25:duration=%d%s" % (
+        W, H, NFR // 25, ",noise=alls=8:allf=t:all_seed=%d" % seed if seed else "")]
+
+
+STILL = (28, 32)  # tight: the original stands still from this anchor to the next one
+
+
+def _rebuild(tmp, bf, packed, args=(), tight=False, types=None, dx50=False):
+    """(ffmpeg's error lines, lowest PSNR of a frame, blockers of the original, _encode_gop's reports) of the AVI with
+    all GOPs but its first and last rebuilt by _encode_gop (types: the frame types, else GOP-long ones; dx50: _dx50_like). tight: B slots as small as ours come out (the top quantizer, and
+    other noise in the replacement), and a still stretch whose VOPs are smaller than any of a moving picture"""
+    types = types or ["I" if i % GOP == 0 else "P" if (i % GOP) % (bf + 1) == 0 or i % GOP == GOP - 1 else "B" for i in range(NFR)]
+    (tmp / "c.ctl").write_text("".join("%d %s %d\n" % (i, t, {"I": 4, "P": 6, "B": 31 if tight else 10}[t]) for i, t in enumerate(types)))
+    src = _src(1 if tight else None)
     y4m = subprocess.run(src + ["-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-"], capture_output=True, check=True).stdout
+    if tight:
+        y4m, h, fs = bytearray(y4m), y4m.index(b"\n") + 1, 6 + W * H * 3 // 2
+        for i in range(STILL[0] + 1, STILL[1]):
+            y4m[h + i * fs:h + (i + 1) * fs] = y4m[h + STILL[0] * fs:h + (STILL[0] + 1) * fs]
     r = subprocess.run(["vopenc", str(tmp / "c.ctl"), str(tmp / "c.pk"), "bf=%d" % bf, "tb=25/1", "flags=+bitexact"] + list(args),
                        input=y4m, capture_output=True)
     assert r.returncode == 0, r.stderr[-500:]
@@ -284,15 +299,19 @@ def _rebuild(tmp, bf, packed, args=()):
     ch = _es_vops(es)
     if packed:
         ch = _pack(ch, tb)
+    if dx50:  # what ffmpeg knows packed B-VOPs by
+        ch = [c.replace(av.SC_VOP, b"\x00\x00\x01\xb2DivX503b1393p" + av.SC_VOP, 1) if b"\x00\x00\x01\x20" in c else c for c in ch]
     keys = [av.vop_head(c[c.find(av.SC_VOP) + 4:c.find(av.SC_VOP) + 8], tb)[0] == 0 for c in ch]
     orig = tmp / "o.avi"
-    make_avi(orig, ch, keys, w=W, h=H)
+    make_avi(tmp / "x.avi" if dx50 else orig, ch, keys, w=W, h=H)
+    if dx50:
+        _dx50_like(tmp / "x.avi", orig)
     why = av.blockers(str(orig))
-    subprocess.run(src + ["-c:v", "ffv1", str(tmp / "r.mkv")], check=True)
+    subprocess.run(_src(2 if tight else None) + ["-c:v", "ffv1", str(tmp / "r.mkv")], check=True)
     m = av.AviLayout(str(orig))
     try:
         sy = m.sync
-        lo, hi = m.offs[sy[1]], m.offs[sy[3]]
+        lo, hi = m.offs[sy[1]], m.offs[sy[-1]]
         sp = av.keep_spans(str(orig), lo, hi)
         data, runs, at, fo, kept_bytes = orig.read_bytes(), [], lo, 0, b""
         for o, n in sp + [(hi, 0)]:  # what KeepTap writes: every byte outside the VOP bodies, as runs
@@ -303,15 +322,16 @@ def _rebuild(tmp, bf, packed, args=()):
             at = o + n
         (tmp / "k").write_bytes(kept_bytes)
         kept = subkeep.Kept(str(tmp / "k"), lo, hi, runs)
-        ivs = [dict(pos=m.offs[a], end_pos=m.offs[z], t=m.cts[a], end_t=m.cts[z], s=a, e=z) for a, z in zip(sy[1:3], sy[2:4])]
+        ivs = [dict(pos=m.offs[a], end_pos=m.offs[z], t=m.cts[a], end_t=m.cts[z], s=a, e=z) for a, z in zip(sy[1:-1], sy[2:])]
         first = av.parse_vol(m._read(m.offs[0], m.sizes[0]))
-        enc = ["flags=+bitexact", "vtag=XVID"] + [a for a in args if a.startswith("mpeg_quant")]
+        enc = ["flags=+bitexact", "vtag=XVID"] + av.ENC_RD + [a for a in args if a.startswith("mpeg_quant")]
         S = SimpleNamespace(kept=kept, orig=m, ivs=ivs, work=str(tmp), repl=str(tmp / "r.mkv"), enc_args=enc, struct={}, qp_seed={},
-                            lock=threading.Lock(), clk=0.0, voff=0.0, fr_r=25.0, v=dict(fps=Fraction(25), w=W, h=H, pix_fmt="yuv420p"))
+                            lock=threading.Lock(), clk=0.0, bdelay=av._bdelay(str(orig), m, 0.0, 1.0), voff=0.0, fr_r=25.0, v=dict(fps=Fraction(25), w=W, h=H, pix_fmt="yuv420p"))
         assert first["quant_type"] == (1 if "mpeg_quant=1" in args else 0)
-        out = bytearray(data)
+        out, reps = bytearray(data), []
         for g in range(len(ivs)):
             pay, rep = av._encode_gop(S, g)
+            reps.append(rep)
             for k, d in zip(range(ivs[g]["s"], ivs[g]["e"]), pay):
                 out[m.offs[k]:m.offs[k] + len(d)] = d
     finally:
@@ -319,32 +339,164 @@ def _rebuild(tmp, bf, packed, args=()):
     reb = tmp / "rebuilt.avi"
     reb.write_bytes(bytes(out))
     def dec(f):
-        return subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(f), "-f", "null", "-"], capture_output=True, text=True).stderr
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(f), "-f", "null", "-"], capture_output=True, text=True).stderr
+        return Counter(re.sub(r" @ 0x[0-9a-f]+", "", x) for x in r.splitlines() if x.strip())
 
-    assert not dec(orig).strip()
+    base = dec(orig)
+    assert not base or dx50  # a DX50 decode guesses low_delay on until its first B-VOP
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(orig), "-i", str(reb), "-filter_complex",
                     "[0:v:0][1:v:0]psnr=stats_file=" + str(tmp / "psnr.log"), "-f", "null", "-"], capture_output=True, check=True)
     v = [100.0 if x == "inf" else float(x) for x in re.findall(r"psnr_avg:(\S+)", (tmp / "psnr.log").read_text())]
     assert len(v) == len(ch) or packed
-    return [x for x in dec(reb).splitlines() if x.strip()], min(v), why
-
-
-B_WHY = "B-VOPs (the live rebuild is not proven on them yet)"
+    return list((dec(reb) - base).elements()), min(v), why, reps
 
 
 @pytest.mark.parametrize("name,bf,packed,args,why", [
     ("no_b", 0, False, [], None),
-    ("xvid_b_1vop", 2, False, [], B_WHY),
-    ("xvid_packed", 2, True, [], B_WHY),
-    ("xvid_mpegq", 2, False, ["mpeg_quant=1"], "MPEG quantization (the live rebuild is not proven on it yet)"),
+    ("xvid_b_1vop", 2, False, [], None),
+    ("xvid_packed", 2, True, [], None),
+    ("xvid_mpegq", 2, False, ["mpeg_quant=1"], None),
 ])
 def test_rebuilt_gops_decode_clean(tmp_path, monkeypatch, vopenc_dir, name, bf, packed, args, why):
     """B VOPs are padded in front: libavcodec cannot decode a B VOP followed by a user-data unit in its chunk.
-    Offload refuses the classes real-file lab 4 froze (blockers), while the rebuild itself keeps being tested."""
+    B-VOPs, packed or not, and MPEG quantization are rebuilt, not refused (real-file lab 14c, 12-18)."""
     monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
-    errs, low, got = _rebuild(tmp_path, bf, packed, args)
+    errs, low, got, reps = _rebuild(tmp_path, bf, packed, args)
     assert errs == [] and low >= 20
     assert got == why
+    assert not any(r["frozen"] or r["lam"] for r in reps)
+    # real-file lab 5 (12-18): with B-VOPs ffmpeg stamps frames a frame late; the decode fed the encoder the frame before
+    m = av.AviLayout(str(tmp_path / "o.avi"))
+    try:
+        assert av._bdelay(str(tmp_path / "o.avi"), m, 0.0, 1.0) == pytest.approx(0.04 if bf else 0.0)
+    finally:
+        m.f.close()
+
+
+def test_b_less_gops_keep_the_decoders_delay(tmp_path, monkeypatch, vopenc_dir):
+    """real-file lab 14b (12-18, DX50): GOPs without a B-VOP (keyframe runs, P-only GOPs) in a stream with them were
+    encoded low_delay; ffmpeg then shows the frames from there to the next B-VOP a slot early"""
+    monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
+
+    def gop(n):
+        return "".join("I" if i == 0 else "P" if i % 2 == 0 or i == n - 1 else "B" for i in range(n))
+    errs, low, _why, _reps = _rebuild(tmp_path, 1, True, types=list(gop(25) + "IIIII" + "I" + "P" * 19 + gop(25) * 2), dx50=True)
+
+    def types(f):
+        return [x["pict_type"] for x in av.sx.ffprobe_json(str(tmp_path / f), "-show_entries", "frame=pict_type")["frames"]]
+    assert types("rebuilt.avi") == types("o.avi")
+    assert errs == [] and low >= 20
+    m = av.AviLayout(str(tmp_path / "o.avi"))
+    try:  # read off the keyframe run at 1 s: each but the last is stamped on the next one's time
+        assert av._bdelay(str(tmp_path / "o.avi"), m, 0.0, 1.0) == pytest.approx(0.04)
+    finally:
+        m.f.close()
+
+
+def test_tight_b_slots_fit_and_a_b_vop_never_freezes_its_gop(tmp_path, monkeypatch, vopenc_dir):
+    """A packed chunk's B VOP takes the bytes its anchor leaves; one alone, at quantizer 31, gets the lambda. The
+    original's still stretch has slots no moving picture fits: only it freezes, not the rest of the GOP."""
+    monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
+    lam = {}
+    for packed in (False, True):
+        d = tmp_path / str(packed)
+        d.mkdir()
+        errs, _low, _why, reps = _rebuild(d, 2, packed, tight=True)
+        assert errs == [] and sum(r["frozen"] for r in reps) <= STILL[1] - STILL[0] - 1
+        lam[packed] = sum(r["lam"] for r in reps)
+    assert lam[True] < lam[False]
+
+
+def test_vopenc_multiplies_one_frames_lambda(tmp_path, monkeypatch, vopenc_dir):
+    """the 4th ctl column shrinks a B VOP at quantizer 31 and leaves the P VOPs coded after it alone (libavcodec
+    would search their motion with the B VOP's lambda); refused off quantizer 31 and above 8"""
+    monkeypatch.setenv("PATH", vopenc_dir + os.pathsep + os.environ["PATH"])
+    y4m = subprocess.run(_src(1) + ["-frames:v", "25", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-"], capture_output=True, check=True).stdout
+
+    def enc(k, q=31):
+        (tmp_path / "c.ctl").write_text("".join(
+            "%d %s\n" % (i, "I 4" if i == 0 else "P 8" if i % 2 == 0 else "B %d %g" % (q, k)) for i in range(25)))
+        r = subprocess.run(["vopenc", str(tmp_path / "c.ctl"), str(tmp_path / "c.pk"), "bf=1", "tb=25/1", "flags=+bitexact"] + av.ENC_RD,
+                           input=y4m, capture_output=True)
+        return r.returncode or {t: sum(len(b) for x, _i, b in av._read_packets(str(tmp_path / "c.pk")) if x == t) for t in "PB"}
+
+    one, top = enc(1), enc(8)
+    assert top["B"] < 0.5 * one["B"] and abs(top["P"] - one["P"]) < 0.03 * one["P"]
+    assert enc(9) == 1 and enc(2, q=30) == 1
+
+
+def test_a_soft_keyframe_keeps_its_size_and_shapes_and_loses_detail():
+    import io
+    w, h = 8, 4
+    luma = bytes((255 if (x + y) % 2 else 0) for y in range(h) for x in range(w))  # finest detail there is
+    pic = luma + bytes([100]) * (w // 2 * h // 2) + bytes([150]) * (w // 2 * h // 2)
+    b = av.m4._blur(pic, w, h)
+    assert len(b) == len(pic)
+    assert max(b[:w * h]) - min(b[:w * h]) < 100  # the checkerboard is near flat grey now
+    assert set(b[w * h:w * h + 8]) == {100} and set(b[-8:]) == {150}  # flat planes stay flat
+    hdr = b"YUV4MPEG2 W%d H%d F25:1 C420jpeg\n" % (w, h)
+    for soft, want in ((None, pic), ({0: 1}, b), ({0: 2}, av.m4._blur(b, w, h))):
+        out = io.BytesIO()
+        av.m4._relay(io.BytesIO(hdr + b"FRAME\n" + pic), out, 1, {}, set(), 1, soft=soft)
+        assert out.getvalue() == hdr + b"FRAME\n" + want
+
+
+def _dx50_like(src, dst):
+    """src (an Xvid AVI with B-VOPs) with every VOL's vol_control_parameters taken out, as DivX 5 writes them;
+    the freed bits become zero bytes before the next start code so no chunk changes size"""
+    shutil.copyfile(src, dst)
+    m = av.AviLayout(str(src))
+    n = 0
+    with open(dst, "r+b") as f:
+        for o, sz in zip(m.offs, m.sizes):
+            p = m._read(o, sz)
+            h = re.search(b"\x00\x00\x01[\x20-\x2f]", p)
+            if not h:
+                continue
+            nx = p.find(b"\x00\x00\x01", h.end())
+            nx = len(p) if nx < 0 else nx
+            s = "".join(format(x, "08b") for x in p[h.end():nx])
+            i = 1 + 8 + (1 + 4 + 3 if s[9] == "1" else 1)  # random_accessible, type, is_object_layer_identifier, aspect
+            i += 4 + (16 if int(s[i:i + 4], 2) == 15 else 0)
+            assert s[i] == "1"  # vol_control_parameters present
+            j = i + 1 + 3 + 1 + (79 if s[i + 4] == "1" else 0)  # chroma, low_delay, vbv flag (+ its 79 bits)
+            core = s[:i] + "0" + s[j:]
+            core = core.rstrip("1")[:-1] if core.rstrip("1").endswith("0") else core  # the old stuffing
+            core += "0" + "1" * (-(len(core) + 1) % 8)
+            new = bytes(int(core[k:k + 8], 2) for k in range(0, len(core), 8))
+            new = new.ljust(nx - h.end(), b"\x00")
+            assert len(new) == nx - h.end()
+            f.seek(o + h.end())
+            f.write(new)
+            n += 1
+    assert n
+
+
+def _xvid_b(tmp, name):
+    avi = tmp / (name + ".avi")
+    subprocess.run(_src() + ["-t", "6", "-c:v", "libxvid", "-bf", "1", "-g", "25", "-q:v", "4", "-vtag", "XVID", str(avi)], check=True)
+    return avi
+
+
+def test_bdelay_measures_after_a_b_vop_and_dx50_donors_are_refused(tmp_path):
+    """DX50 streams are decoded with low_delay guessed on until the first B-VOP: a fresh decode stamps its first
+    keyframe on time, a continuous one a frame late. Xvid has the one frame everywhere"""
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    xv = _xvid_b(tmp_path, "xv")
+    dx = tmp_path / "dx.avi"
+    _dx50_like(xv, dx)
+    for f, shifts in ((xv, False), (dx, True)):
+        m = av.AviLayout(str(f))
+        try:
+            assert av._decode_start_shifts(str(f)) is shifts
+            assert av._bdelay(str(f), m, 0.0, 3.0) == pytest.approx(0.04)
+            first = av.sx.ffprobe_json(str(f), "-select_streams", "v:0", "-read_intervals", "3.000%+#8",
+                                       "-show_entries", "frame=key_frame,best_effort_timestamp_time")["frames"]
+            at = next(float(x["best_effort_timestamp_time"]) for x in first if x.get("key_frame") == 1)
+            assert at == pytest.approx(m.cts[m.sync[2]] / m.timescale + (0.0 if shifts else 0.04))  # the old reading
+        finally:
+            m.f.close()
 
 
 def test_video_align_counts_from_each_files_start_time(tmp_path):

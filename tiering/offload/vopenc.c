@@ -1,5 +1,8 @@
 /* vopenc: encode y4m (stdin) with libavcodec, forcing each frame's picture type and quantizer from a ctl file.
- * usage: vopenc <ctl> <out> [key=value ...] < in.y4m   (ctl lines: "<idx> <I|P|B> <q 1-31>", display order)
+ * usage: vopenc <ctl> <out> [key=value ...] < in.y4m   (ctl lines: "<idx> <I|P|B> <q 1-31> [<k 1-8>]", display order)
+ * k multiplies the frame's lambda at q 31, where the quantizer cannot rise: rate-distortion block decisions (mbd=2)
+ * then drop residual and motion vectors for fewer bits (a B VOP ends as direct-mode blocks, 1 bit each). No more
+ * than 8: a B VOP is at that floor by then, and from about 16 the sizes stop falling as k rises.
  * out = per packet, coded order: [u32 BE size][u8 type][u32 BE pts][payload]; extradata -> <out>.extra
  * intra_matrix= / inter_matrix= take 64 comma-separated values in raster order (mpeg_quant=1 uses them) */
 #include <stdio.h>
@@ -11,7 +14,7 @@
 #include <libavutil/intreadwrite.h>
 
 #define MAXF 100000
-static char ctype[MAXF]; static int cq[MAXF];
+static char ctype[MAXF]; static int cq[MAXF], cord[MAXF], nctl; static float ck[MAXF];
 static AVCodecContext *ctx; static AVPacket *pkt; static FILE *fo;
 static int npkt, nbytes;
 
@@ -35,9 +38,18 @@ static uint16_t *parse_matrix(const char *v) {
 }
 static void put32(unsigned v) { fputc(v >> 24, fo); fputc(v >> 16, fo); fputc(v >> 8, fo); fputc(v, fo); }
 
+/* libavcodec at a fixed qscale searches a picture's motion with the lambda of the picture coded before it: a B VOP
+ * with a P's low lambda (costly vectors), and the P after a B at q 31 times k with a lambda so high it finds no
+ * motion and grows. Each call codes at most one picture, the next in coded order: scale its search back to its own q. */
+static void me_lambda(void) {
+    if (npkt < 1 || npkt >= nctl) return;
+    int cur = cord[npkt], prev = cord[npkt - 1], r;
+    if ((r = av_opt_set_int(ctx, "mepc", 256 * cq[cur] / (cq[prev] * ck[prev]) + 0.5, AV_OPT_SEARCH_CHILDREN)) < 0) die("mepc", r);
+}
+
 static void drain(void) {
     int r;
-    while ((r = avcodec_receive_packet(ctx, pkt)) >= 0) {
+    while (me_lambda(), (r = avcodec_receive_packet(ctx, pkt)) >= 0) {
         char t = '?'; int q = -1; size_t sz;
         const uint8_t *sd = av_packet_get_side_data(pkt, AV_PKT_DATA_QUALITY_STATS, &sz);
         if (sd && sz >= 5) { q = AV_RL32(sd) / FF_QP2LAMBDA; t = av_get_picture_type_char(sd[4]); }
@@ -52,20 +64,26 @@ static void drain(void) {
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: vopenc <ctl> <out> [key=value ...] < in.y4m\n"); return 2; }
-    int n = 0, run = 0, maxb = 0, r, bf = -1;
+    int n = 0, run = 0, maxb = 0, r, bf = -1, nb = 0, nc = 0;
     const char *codec = "mpeg4";
     char line[1024];
 
     FILE *fc = fopen(argv[1], "r");
     if (!fc) die("open ctl", 0);
     while (fgets(line, sizeof line, fc)) {
-        int idx, q; char t;
-        if (sscanf(line, "%d %c %d", &idx, &t, &q) != 3 || idx != n || n >= MAXF || !strchr("IPB", t) || q < 1 || q > 31)
-            die("bad ctl line (idx must be 0,1,2.. in order)", 0);
-        ctype[n] = t; cq[n++] = q;
+        int idx, q; float k = 1; char t;
+        if (sscanf(line, "%d %c %d %f", &idx, &t, &q, &k) < 3 || idx != n || n >= MAXF || !strchr("IPB", t) || q < 1 || q > 31
+            || k < 1 || k > 8 || (k > 1 && q != 31))
+            die("bad ctl line (idx must be 0,1,2.. in order; k 1-8, above 1 only at q 31)", 0);
+        ctype[n] = t; cq[n] = q; ck[n] = k;
+        /* coded order: an anchor, then the B frames shown before it */
+        if (t == 'B') nb++; else { cord[nc++] = n; while (nb) cord[nc++] = n - nb--; }
+        n++;
         run = t == 'B' ? run + 1 : 0; if (run > maxb) maxb = run;
     }
     fclose(fc);
+    while (nb) cord[nc++] = n - nb--;
+    nctl = n;
 
     int W = 0, H = 0, fn = 0, fd = 1, tres = 0, tinc = 1;
     if (!fgets(line, sizeof line, stdin) || strncmp(line, "YUV4MPEG2", 9)) die("not a y4m stream", 0);
@@ -133,12 +151,14 @@ int main(int argc, char **argv) {
         }
         fr->pts = (int64_t)idx * tinc;
         fr->pict_type = ctype[idx] == 'I' ? AV_PICTURE_TYPE_I : ctype[idx] == 'P' ? AV_PICTURE_TYPE_P : AV_PICTURE_TYPE_B;
-        fr->quality = cq[idx] * FF_QP2LAMBDA;
+        fr->quality = cq[idx] * FF_QP2LAMBDA * ck[idx];
         if (ctype[idx] == 'I') fr->flags |= AV_FRAME_FLAG_KEY; else fr->flags &= ~AV_FRAME_FLAG_KEY;
+        me_lambda();
         if ((r = avcodec_send_frame(ctx, fr)) < 0) die("send_frame", r);
         drain();
         idx++;
     }
+    me_lambda();
     if ((r = avcodec_send_frame(ctx, NULL)) < 0) die("flush", r);
     drain();
     fclose(fo);

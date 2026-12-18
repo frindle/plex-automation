@@ -509,9 +509,26 @@ def _dec_cmd(S, ss, n, fps=None):
             "-f", "yuv4mpegpipe", "-"]
 
 
-def _relay(src, dst, n, frozen, grey, bps, pick=None):
+def _blur(buf, w, h):
+    """an 8-bit 4:2:0 picture through a [1 2 1] filter across and down: shapes kept, fine detail gone"""
+    out, o = bytearray(), 0
+    for pw, ph in ((w, h), ((w + 1) // 2, (h + 1) // 2), ((w + 1) // 2, (h + 1) // 2)):
+        rows = []
+        for y in range(ph):
+            r = buf[o + y * pw:o + (y + 1) * pw]
+            rows.append(r if pw < 3 else bytes([(3 * r[0] + r[1] + 2) >> 2]) + bytes(
+                (a + 2 * b + c + 2) >> 2 for a, b, c in zip(r, r[1:], r[2:])) + bytes([(r[-2] + 3 * r[-1] + 2) >> 2]))
+        for y in range(ph):
+            a, b, c = rows[max(0, y - 1)], rows[y], rows[min(ph - 1, y + 1)]
+            out += bytes((x + 2 * v + z + 2) >> 2 for x, v, z in zip(a, b, c))
+        o += pw * ph
+    return bytes(out)
+
+
+def _relay(src, dst, n, frozen, grey, bps, pick=None, soft=None):
     """n frames of a y4m stream from src to dst; a frozen display rank gets its anchor's picture, a grey one
-    flat grey. With pick, rank r gets decoded frame pick[r] (repeated or skipped as needed), else frame r"""
+    flat grey, a soft one (rank -> k, 8-bit only) k passes of _blur. With pick, rank r gets decoded frame pick[r]
+    (repeated or skipped as needed), else frame r"""
     hdr = src.readline()
     m = re.search(rb" W(\d+) H(\d+)", hdr)
     if not hdr.startswith(b"YUV4MPEG2") or not m:
@@ -531,19 +548,22 @@ def _relay(src, dst, n, frozen, grey, bps, pick=None):
             out = (b"\x80" if bps == 1 else b"\x00\x02") * (fsz // bps)
         elif r in frozen:
             out = held[frozen[r]]
+        elif soft and soft.get(r) and bps == 1:
+            for _ in range(soft[r]):
+                out = _blur(out, int(m[1]), int(m[2]))
         if r in keep:
             held[r] = out
         dst.write(b"FRAME\n" + out)
 
 
-def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None):
+def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None):
     """decode | relay | encode; ToolError with the tools' last words when any part fails"""
     why = None
     with open(err_path, "wb") as err:
         d = subprocess.Popen(dec, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
         e = subprocess.Popen(enc, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
         try:
-            _relay(d.stdout, e.stdin, n, frozen, grey, bps, pick)
+            _relay(d.stdout, e.stdin, n, frozen, grey, bps, pick, soft)
             e.stdin.close()
             if e.wait() != 0:
                 why = "%s exited %d" % (enc[0], e.returncode)
