@@ -321,7 +321,7 @@ def _rebuild(tmp, bf, packed, args=(), tight=False):
         first = av.parse_vol(m._read(m.offs[0], m.sizes[0]))
         enc = ["flags=+bitexact", "vtag=XVID"] + av.ENC_RD + [a for a in args if a.startswith("mpeg_quant")]
         S = SimpleNamespace(kept=kept, orig=m, ivs=ivs, work=str(tmp), repl=str(tmp / "r.mkv"), enc_args=enc, struct={}, qp_seed={},
-                            lock=threading.Lock(), clk=0.0, voff=0.0, fr_r=25.0, v=dict(fps=Fraction(25), w=W, h=H, pix_fmt="yuv420p"))
+                            lock=threading.Lock(), clk=0.0, bdelay=0.0, voff=0.0, fr_r=25.0, v=dict(fps=Fraction(25), w=W, h=H, pix_fmt="yuv420p"))
         assert first["quant_type"] == (1 if "mpeg_quant=1" in args else 0)
         out, reps = bytearray(data), []
         for g in range(len(ivs)):
@@ -361,6 +361,12 @@ def test_rebuilt_gops_decode_clean(tmp_path, monkeypatch, vopenc_dir, name, bf, 
     assert errs == [] and low >= 20
     assert got == why
     assert not any(r["frozen"] or r["lam"] for r in reps)
+    # real-file lab 5 (12-18): with B-VOPs ffmpeg stamps frames a frame late; the decode fed the encoder the frame before
+    m = av.AviLayout(str(tmp_path / "o.avi"))
+    try:
+        assert av._bdelay(str(tmp_path / "o.avi"), m, 0.0, 1.0) == pytest.approx(0.04 if bf else 0.0)
+    finally:
+        m.f.close()
 
 
 def test_tight_b_slots_fit_and_a_b_vop_never_freezes_its_gop(tmp_path, monkeypatch, vopenc_dir):
