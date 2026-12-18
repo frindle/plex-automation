@@ -142,3 +142,8 @@ def test_an_encoder_hung_after_its_last_frame_fails_the_encode_and_does_not_stal
     enc = [sys.executable, "-c", "import sys, time; sys.stdin.buffer.read(); time.sleep(600)"]
     with pytest.raises(st.ToolError, match="still running 1 s after its last frame"):
         m4._run_pair(dec, enc, 1, {}, set(), 1, str(tmp_path / "err"))
+
+
+def test_a_hung_tool_run_with_a_timeout_fails_instead_of_stalling():
+    with pytest.raises(st.ToolError, match="still running after 1 s"):
+        st.run([sys.executable, "-c", "import time; time.sleep(600)"], timeout=1)
