@@ -3203,14 +3203,19 @@ def plan(a, rep, work):
         if av1:
             # the stretch stays in the original's coded video sequence: its sequence header (and HDR10 metadata)
             # goes in front of every rebuilt key frame as it is, and the encoder is one whose frames it decodes
+            # what the original's header or Dolby Vision rules out no other release changes: OrigRefuse, not retried
             if hdr.get("dv"):
-                raise Unsupported("Dolby Vision in AV1")
-            seq, meta, v["av1"] = av1_orig(vt["private"], after_v[0][1] if after_v else b"")
+                raise OrigRefuse("Dolby Vision in AV1")
+            try:
+                seq, meta, v["av1"] = av1_orig(vt["private"], after_v[0][1] if after_v else b"")
+            except Unsupported as e:
+                raise OrigRefuse(str(e)) from None
             gpus = [g for g in [enc] + list(getattr(a, "video_gpus", None) or ()) if g.endswith(("_nvenc", "_qsv"))]
             why = av1_fit(v, seq, list(dict.fromkeys([(g, None) for g in gpus] + [(enc, None)] * (enc == "libaom-av1")
                                                      + list(AV1_CPU))), tmp)
-            if why:
-                raise Unsupported("no AV1 encoder here writes the original's sequence header (%s)" % why)
+            if why:  # a failed encode (a busy GPU) may pass; a header no encoder here writes does not
+                raise (Unsupported if "the encode failed" in why else OrigRefuse)(
+                    "no AV1 encoder here writes the original's sequence header (%s)" % why)
             enc, keep_ps, ps_est = v["enc"], seq + meta, 0
             strat[vtn]["notes"].append("the original's sequence header (%s)" % " preset ".join(filter(None, (enc, v["preset"]))))
         elif enc != "libx264":
