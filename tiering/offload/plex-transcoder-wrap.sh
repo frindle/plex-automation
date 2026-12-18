@@ -8,6 +8,11 @@
 # offloaded files (a live rebuild may land while they play) and whole files holding a rebuilt piece with its own SPS.
 # Decoding to memory costs the stream about 0.7 of a core at 4K (0.14 at 1080p), so every other file keeps the GPU
 # path. With no list configured or readable, every GPU chain is changed (plays, at that cost).
+# Quick Sync (VAAPI) stops at a new SPS the same way (lab 12-18, exit 218), but there decoding to memory is slower than
+# realtime at 4K (21-25 fps), so a listed input decodes on the CPU instead (37-52 fps at 4K): its -hwaccel options go,
+# Plex's own -filter_hw_device and hwupload put the frames on the GPU for the scale and encode. Only "path" lines count
+# for it (files holding a piece with its own SPS): live rebuilds here keep the original's SPS (libx265; survey 12-17,
+# 110 of 110 HEVC files), so offloaded files keep the GPU decode.
 # Mount: <this repo>/tiering/offload/plex-transcoder-wrap.sh:/custom-cont-init.d/90-plex-transcoder-wrap.sh:ro
 # Env:   TIERING_SPS_LIST=<TIERFS_MOUNT>/plex-sps.list
 # Undo: drop the mount and recreate the container (the image's binary is back).
@@ -24,33 +29,47 @@ q=$(printf %s "${TIERING_SPS_LIST:-}" | sed "s/'/'\\\\''/g")
 # filters"). When Plex's chain starts with hwupload anyway, decoding to memory lets the same chain run through the
 # switch: hwupload puts the frames back on the GPU. Every other command line goes through unchanged.
 # Only inputs in the list L are changed (see the init script): "prefix <dir>/" or "path <file>" lines, matched against
-# the input as given and as it resolves.
+# the input as given and as it resolves. A VAAPI chain (Quick Sync) decodes on the CPU instead, for "path" lines only.
+# shortcut: an offloaded file whose live rebuild cannot keep the SPS stops at that stretch on Quick Sync until Plex
+# restarts the transcode; list it as a path when such a stretch is written if it shows up in the stitch reports.
 real="$(dirname "$0")/Plex Transcoder.real"
-listed() {
-  r=$(readlink -f "$1" 2>/dev/null) || r=$1
+listed() {  # 0: a path line, 2: under a prefix line only, 1: not listed
+  r=$(readlink -f "$1" 2>/dev/null) || r=$1; got=1
   while read -r k v; do
     case $k in
-      prefix) case $1 in "$v"*) return 0 ;; esac; case $r in "$v"*) return 0 ;; esac ;;
+      prefix) case $1 in "$v"*) got=2 ;; esac; case $r in "$v"*) got=2 ;; esac ;;
       path) if [ "$1" = "$v" ] || [ "$r" = "$v" ]; then return 0; fi ;;
     esac
   done < "$L"
-  return 1
+  return $got
 }
-up=0; hit=0; prev=
+up=0; hit=0; path=0; fhd=0; hw=; prev=
 for a; do
   case $a in *"]hwupload"*) up=1 ;; esac
-  if [ "$prev" = -i ] && { [ -z "$L" ] || [ ! -r "$L" ] || listed "$a"; }; then hit=1; fi
+  case $prev in
+    -i) if [ -z "$L" ] || [ ! -r "$L" ]; then hit=1; else listed "$a"; case $? in 0) hit=1; path=1 ;; 2) hit=1 ;; esac; fi ;;
+    -hwaccel | -hwaccel:*) hw=$a ;;
+    -filter_hw_device) fhd=1 ;;
+  esac
   prev=$a
 done
-if [ "$up" = 1 ] && [ "$hit" = 1 ]; then
+mode=
+if [ "$up" = 1 ]; then
+  if [ "$hw" = vaapi ]; then [ "$path" = 1 ] && [ "$fhd" = 1 ] && mode=vaapi; elif [ "$hit" = 1 ]; then mode=cuda; fi
+fi
+if [ -n "$mode" ]; then
   n=$#; i=0
   while [ "$i" -lt "$n" ]; do
     a=$1; shift; i=$((i + 1))
-    case $a in
-      -hwaccel_output_format | -hwaccel_output_format:*)
-        # $1 is the next original argument only while some remain (the kept ones rotate to the end)
-        if [ "$i" -lt "$n" ] && [ "$1" = cuda ]; then shift; i=$((i + 1)); continue; fi ;;
-    esac
+    # $1 is the next original argument only while some remain (the kept ones rotate to the end)
+    if [ "$i" -lt "$n" ]; then
+      case $mode:$a in
+        cuda:-hwaccel_output_format | cuda:-hwaccel_output_format:*)
+          if [ "$1" = cuda ]; then shift; i=$((i + 1)); continue; fi ;;
+        vaapi:-hwaccel | vaapi:-hwaccel:* | vaapi:-hwaccel_device | vaapi:-hwaccel_device:* | vaapi:-hwaccel_output_format | vaapi:-hwaccel_output_format:*)
+          shift; i=$((i + 1)); continue ;;
+      esac
+    fi
     set -- "$@" "$a"
   done
 fi

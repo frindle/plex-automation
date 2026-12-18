@@ -56,6 +56,34 @@ def test_only_listed_inputs_lose_the_gpu_frames():
         assert run(d, [*GPU, "-i", plain, *CHAIN], "") == ["-hwaccel", "cuda", "-i", plain, *CHAIN]
 
 
+
+VA = ["-init_hw_device", "vaapi=vaapi:/dev/dri/renderD128", "-hwaccel:0", "vaapi", "-hwaccel_device:0", "vaapi",
+      "-hwaccel_output_format:0", "vaapi"]
+VACHAIN = ["-filter_complex", "[0:0]hwupload[0];[0]scale_vaapi=w=1280:h=720:format=nv12[1];[1]hwupload[2]",
+           "-filter_hw_device", "vaapi"]
+
+
+def test_quick_sync_decodes_on_the_cpu_only_for_path_lines():
+    with tempfile.TemporaryDirectory() as d:
+        mount, lib = os.path.join(d, "fs"), os.path.join(d, "lib")
+        os.makedirs(mount)
+        os.makedirs(lib)
+        stitched, offloaded = os.path.join(lib, "stitched.mkv"), os.path.join(mount, "id1.mkv")
+        for p in (stitched, offloaded):
+            open(p, "w").close()
+        lst = os.path.join(d, "plex-sps.list")
+        with open(lst, "w") as f:
+            f.write(f"prefix {mount}/\npath {stitched}\n")
+        assert run(d, [*VA, "-i", stitched, *VACHAIN], lst) == [VA[0], VA[1], "-i", stitched, *VACHAIN]
+        for args in ([*VA, "-i", offloaded, *VACHAIN],  # offloaded: live rebuilds keep the SPS, the GPU decode stays
+                     [*VA, "-i", stitched, *VACHAIN[:2]],  # no -filter_hw_device: hwupload would have no device
+                     [*VA, "-i", stitched, "-vf", "scale_vaapi=w=1280:h=720"]):  # no hwupload in the chain
+            assert run(d, args, lst) == args
+        # no list: the GPU decode stays (the CPU decode of every Quick Sync transcode costs too much)
+        assert run(d, [*VA, "-i", stitched, *VACHAIN], "") == [*VA, "-i", stitched, *VACHAIN]
+
+
 if __name__ == "__main__":
     test_only_listed_inputs_lose_the_gpu_frames()
+    test_quick_sync_decodes_on_the_cpu_only_for_path_lines()
     print("ok")
