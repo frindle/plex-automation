@@ -277,18 +277,18 @@ def test_a_hung_tool_run_with_a_timeout_fails_instead_of_stalling():
         st.run([sys.executable, "-c", "import time; time.sleep(600)"], timeout=1)
 
 
-def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen=None):
+def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen=None, wpp=0):
     """_encode_gop on a fake encoder: 9 frames I0 b1 B2 b3 P4 b5 B6 b7 P8 (decode order I0 P4 B2 b1 b3 P8 B6 b5 b7),
     each frame's sample `base[rank] * 2 ** (-(qp - 26) / div)` bytes, a frozen one 6; slots in decode order. refs
     {rank: [ranks]}: a frame also grows `2 ** ((qp - 26) / rdiv)` with each reference's QP (a softer reference costs bytes);
-    seen, a list, gets each encode's {rank: qp}"""
+    seen, a list, gets each encode's {rank: qp}; wpp: bytes every frame costs while wavefronts are on (not tight)"""
     import threading
     ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(slots), timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 9}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={},
                         clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"")
     monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
-    monkeypatch.setattr(m4, "_enc_cmd", lambda S, qpf, es, *a, **k: [qpf, es])
+    monkeypatch.setattr(m4, "_enc_cmd", lambda S, qpf, es, bf, lead=0, keyint=-1, tight=False: [qpf, es, tight])
     monkeypatch.setattr(m4, "_display_seq", lambda es, aus: [ranks.index(r) for r in range(9)])
 
     def run_pair(dec, enc, n, frozen, grey, bps, err, pick=None, pre=0):
@@ -298,7 +298,7 @@ def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen
         with open(enc[1], "wb") as f:
             for r in ranks:
                 grow = 2 ** sum((qp[x] - 26) / rdiv for x in (refs or {}).get(r, ()))
-                size = 6 if r in frozen else round(base[r] * 2 ** (-(qp[r] - 26) / div) * grow)
+                size = (6 if r in frozen else round(base[r] * 2 ** (-(qp[r] - 26) / div) * grow)) + (0 if enc[2] else wpp)
                 f.write(b"\0\0\0\1\x09\xf0\0\0\0\1" + (b"\x25" if r == 0 else b"\x21") + b"\x11" * max(1, size - 5))
     monkeypatch.setattr(m4, "_run_pair", run_pair)
     out, rep = m4._encode_gop(S, 0)
@@ -312,6 +312,14 @@ def test_a_plain_b_too_big_for_its_slot_is_dropped_and_freezes_nothing(tmp_path,
     assert rep["frozen"] == 0 and rep["dropped"] == 1
     assert out[3] == m4._filler(m4.AVC, 8)  # filler only: the player holds the picture before
     assert all(out[j][4:5] in (b"\x25", b"\x21") for j in range(9) if j != 3)
+
+
+def test_a_frozen_frame_still_too_big_is_coded_without_wavefronts(tmp_path, monkeypatch):
+    # lab 2037, 7dc30339: a frozen B at QP 51 took 100 bytes of its 96-byte slot; wavefronts cost a skip frame ~37 bytes
+    base = [50] * 9
+    base[2] = 1000
+    out, rep = _fit_gop(tmp_path, monkeypatch, [200, 200, 20, 200, 200, 200, 200, 200, 200], base, wpp=30)
+    assert rep["tight"] and rep["frozen"] >= 1
 
 
 def test_a_p_under_late_qp_takes_a_bigger_jump_before_it_is_frozen(tmp_path, monkeypatch):
@@ -432,3 +440,50 @@ def test_hevc_stretch_falls_back_to_its_own_sets_when_the_original_is_not_sharea
     reb = tmp_path / "rebuilt.mp4"
     reb.write_bytes(out)
     assert _frames(reb)[1] == ""
+
+
+
+def test_an_original_coded_bigger_than_it_shows_is_padded_where_its_crop_shows_it():
+    of = {"chroma_format_idc": 1, "log2_min_cb": 4, "width": 1280, "height": 736, "conf_win": (0, 0, 0, 8)}
+    assert m4._share_pad(of, 1280, 720) == (1280, 736, 0, 0)  # 627818a3: libx265 codes 720 rows, a multiple of 16
+    assert m4._share_pad(dict(of, conf_win=(0, 0, 4, 4)), 1280, 720) == (1280, 736, 0, 8)
+    assert m4._share_pad(dict(of, height=1088, conf_win=(0, 0, 0, 4)), 1280, 1080) is None  # libx265's own 1088
+    assert m4._share_pad(of, 1280, 704) is None  # the crop shows another size
+    assert m4._share_pad({"stop": "not HEVC"}, 1280, 720) is None
+
+
+def test_libx265_pyramid_follows_the_originals_reorder_and_tight_drops_wavefronts():
+    S = SimpleNamespace(vt={"codec": m4.HEVC}, preset="fast", flags=[], share_x=[], of={"reorder": 1})
+    cmd = m4._enc_cmd(S, "q", "o", 3)
+    assert "--no-b-pyramid" in cmd and "--b-pyramid" not in cmd and "--no-wpp" not in cmd
+    S.of = {"reorder": 2}
+    assert "--b-pyramid" in m4._enc_cmd(S, "q", "o", 3)
+    S.of = {"stop": "not HEVC"}
+    cmd = m4._enc_cmd(S, "q", "o", 3, tight=True)
+    assert "--b-pyramid" in cmd and "--no-wpp" in cmd
+
+
+@NEED_ENC
+def test_hevc_original_coded_taller_than_it_shows_shares_its_sps(tmp_path, monkeypatch):
+    """627818a3: coded 1280x736, the SPS cropping 16 rows, reorder 1. Our pictures padded to the coded size, and libx265
+    without a B-pyramid, decode under the original's SPS"""
+    raw = tmp_path / "o.hevc"
+    r = subprocess.run(SRC + ["-vf", "pad=192:128", "-c:v", "libx265", "-x265-params",
+                              "ctu=32:min-cu-size=16:bframes=3:b-pyramid=0:open-gop=0:keyint=48:min-keyint=24:scenecut=0:crf=14:"
+                              "log-level=none", "-bsf:v", "hevc_metadata=crop_bottom=20", str(raw)], capture_output=True)
+    if r.returncode:
+        pytest.skip("encoder missing: %s" % r.stderr[-100:])
+    args = ["-c:v", "copy", "-tag:v", "hvc1"]
+    orig, repl = tmp_path / "o.mp4", tmp_path / "r.mkv"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-r", "24", "-i", str(raw), "-y"] + args + [str(orig)], check=True)
+    subprocess.run(SRC + ["-c:v", "ffv1", str(repl)], check=True)
+    monkeypatch.setattr(sys.modules[__name__], "_fixture", lambda tmp, a: (orig, repl))
+    out, data, S, (lo, hi) = _rebuild(tmp_path, monkeypatch, args)
+    assert S.of["height"] == 128 and S.of["conf_win"] == (0, 0, 0, 10) and S.of["reorder"] == 1
+    assert S.pad == (192, 128, 0, 0)
+    assert S.sps_shared is True, getattr(S, "share_why", None)
+    assert not _stretch_nal_types(out, data, S, lo, hi) & {32, 33}
+    reb = tmp_path / "rebuilt.mp4"
+    reb.write_bytes(out)
+    fr, err = _frames(reb)
+    assert err == "" and len(fr) == len(_frames(orig)[0])

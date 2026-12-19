@@ -529,16 +529,19 @@ def _flags(codec, v, sps, ovs):
 X265_BOOL = {"amp", "sao", "temporal-mvp", "strong-intra-smoothing", "rect"}  # switches on the CLI: --k or --no-k
 
 
-def _enc_cmd(S, qpf, out, bf, lead=0, keyint=-1):
+def _enc_cmd(S, qpf, out, bf, lead=0, keyint=-1, tight=False):
     """x264/x265 on a y4m stdin: one IDR GOP, every frame's type and QP from the qpfile. lead: the GOP's leading
-    pictures (HEVC): the IDR is then the keyint-th frame and the lead frames before it become its RADL pictures"""
+    pictures (HEVC): the IDR is then the keyint-th frame and the lead frames before it become its RADL pictures.
+    tight: a frame at the floor is still too big; libx265 then codes without wavefronts (a skip frame ~40 bytes, not ~77)"""
     cmd = ["--qpfile", qpf, "--qp", "26", "--aud", "--bframes", str(bf), "--b-adapt", "0", "--preset", S.preset,
            "-o", out] + S.flags
     if S.vt["codec"] == HEVC:
         kf = ["--keyint", str(keyint), "--min-keyint", str(keyint), "--radl", str(lead)] if lead else ["--keyint", "-1"]
-        cmd = ["x265", "--input", "-", "--y4m"] + cmd + kf + ["--no-scenecut", "--no-open-gop",
-                                                              "--b-pyramid", "--rc-lookahead", str(max(20, bf + 1)),
-                                                              "--log-level", "error"]
+        # a B-pyramid makes libx265 write reorder 2: over an original's 1 its SPS cannot decode our slices (627818a3)
+        pyr = "--b-pyramid" if S.of.get("reorder", 2) >= 2 else "--no-b-pyramid"
+        cmd = ["x265", "--input", "-", "--y4m"] + cmd + kf + ["--no-scenecut", "--no-open-gop", pyr,
+                                                              "--rc-lookahead", str(max(20, bf + 1)),
+                                                              "--log-level", "error"] + ["--no-wpp"] * tight
         for x in sx.x265_threads() + S.share_x:
             k, val = x.split("=")
             cmd += ["--" + ("no-" * (val == "0") + k)] if k in X265_BOOL else ["--" + k, val]
@@ -549,10 +552,11 @@ def _enc_cmd(S, qpf, out, bf, lead=0, keyint=-1):
                                                  "--scenecut", "0", "--b-pyramid", "normal", "--quiet", "-"]
 
 
-def _dec_cmd(S, ss, n, fps=None):
+def _dec_cmd(S, ss, n, fps=None, pad=None):
     v = dict(S.v, fps=fps) if fps else S.v  # a copy: S.v is shared by the GOPs encoding side by side
+    vf = sx.video_filter(v) + (",pad=%d:%d:%d:%d" % pad if pad else "")
     return ["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.6f" % max(0.0, ss), "-i", S.repl, "-map", "0:v:0", "-an",
-            "-sn", "-dn", "-vf", sx.video_filter(v), "-frames:v", str(n), "-pix_fmt", S.v["pix_fmt"], "-strict", "-1",
+            "-sn", "-dn", "-vf", vf, "-frames:v", str(n), "-pix_fmt", S.v["pix_fmt"], "-strict", "-1",
             "-f", "yuv4mpegpipe", "-"]
 
 
@@ -711,14 +715,16 @@ def _encode_gop(S, g):
     qpf, es = base + ".qp", base + (".hevc" if codec == HEVC else ".264")
     bf, bps = _longest_run(ty), 2 if S.v["pix_fmt"] == "yuv420p10le" else 1
     t0 = time.monotonic()
+    pad, tight, pas = S.pad if S.share_x else None, False, -1
     try:
-        for pas in range(HARD_PASSES):
+        while pas + 1 < HARD_PASSES:
+            pas += 1
             with open(qpf, "w") as f:
                 if pre:
                     f.write("0 I 26\n" + "".join("%d P 26\n" % j for j in range(1, pre)))  # all P: no mini-GOP reaches into the GOP
                 f.writelines("%d %s %d\n" % (pre + r, ty[r], qp[r]) for r in range(n))
-            _run_pair(_dec_cmd(S, ss, nf, fps), _enc_cmd(S, qpf, es, bf, lead, keyint), n, frozen, grey, bps, base + ".err",
-                      pick, pre=pre)
+            _run_pair(_dec_cmd(S, ss, nf, fps, pad), _enc_cmd(S, qpf, es, bf, lead, keyint, tight), n, frozen, grey, bps,
+                      base + ".err", pick, pre=pre)
             with open(es, "rb") as f:
                 aus = _split_aus(f.read(), codec)
             if len(aus) != pre + n:
@@ -734,7 +740,13 @@ def _encode_gop(S, g):
                     raise sx.ToolError("the encode's IDR is not where the grey frames end")
                 aus = [(aus[0][0], aus[pre][1], aus[pre][2])] + aus[pre + 1:]
             same = aus[0][0] == S.orig_ps  # our sets are the original's: nothing in band, no id changed
-            ids = None if same or not S.share_x else _share_ids(S, aus[0][0])
+            ids = None if same or not S.share_x else _share_ids(S, aus[0][0], pad)
+            if pad and not ids:  # padded for a share the SPS refused: the pass again at the picture's own size, our own sets
+                pad = None
+                with S.lock:
+                    S.pad = None
+                pas -= 1
+                continue
             ids_j = ids or S.pid
             pay = []
             for j, (ps, nals, _p) in enumerate(aus):
@@ -760,6 +772,7 @@ def _encode_gop(S, g):
                     len(over), HARD_PASSES, " ".join("%s%d:%d>%d@%d%s" % (ty[rank[D[j]]], rank[D[j]], sizes[j], slot[j],
                                                                          qp[rank[D[j]]], "f" if rank[D[j]] in frozen else "")
                                                      for j in over[:6])))
+            tight = tight or pas + 2 >= HARD_PASSES or any(qp[rank[D[j]]] >= 51 or rank[D[j]] in frozen for j in over)
             for j in over:
                 r = rank[D[j]]
                 stuck = j in last and sizes[j] > 0.97 * last[j]
@@ -822,15 +835,18 @@ def _encode_gop(S, g):
             if q:
                 S.qp_seed[t] = q[len(q) // 2]
     return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "dropped": sizes.count(0), "grey": bool(grey),
-                 "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3),
+                 "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3), "tight": tight,
                  "wall_s": round(time.monotonic() - t0, 1)}
 
 
-def _share_ids(S, ps):
-    """ids that point our encode's PPS at the original's SPS, or None (our own sets then go in band, as before)"""
+def _share_ids(S, ps, pad=None):
+    """ids that point our encode's PPS at the original's SPS, or None (our own sets then go in band, as before).
+    pad: our pictures were padded to the original's coded size, each where the original's crop shows it"""
     try:
         nsps = [n for n in ps if _ps_type(HEVC, n) == SPS[HEVC]]
         nf = sx.hevc_sps_fields(nsps[0]) if len(nsps) == 1 else {"stop": "%d SPSs" % len(nsps)}
+        if pad and nf.get("conf_win") == (0, 0, 0, 0):
+            nf = dict(nf, conf_win=S.of["conf_win"])  # the crop is the SPS's alone: our slices decode the same under it
         ids, why = sx.share_ids(S.of, nf, S.share_ref, HEVC, S.orig_ps, S.pid)
         if not why:
             sx.set_ids(HEVC, sx.length_prefixed(ps, 4), 4, ids)  # our sets can be pointed at it
@@ -839,6 +855,18 @@ def _share_ids(S, ps):
     except (sx.ToolError, IndexError, ValueError) as e:
         S.share_why = ["%s: %s" % (type(e).__name__, e)]
     return None
+
+
+def _share_pad(of, w, h):
+    """(width, height, x, y): our w x h pictures padded for an original coded bigger than it shows, its SPS cropping the
+    rest (627818a3: 1280x736, the bottom 16 rows cropped); None where libx265 codes the original's size itself"""
+    if of.get("stop") or of.get("chroma_format_idc") != 1:
+        return None
+    cu, (left, right, top, bottom) = 1 << of["log2_min_cb"], of["conf_win"]
+    if (of["width"] - 2 * (left + right), of["height"] - 2 * (top + bottom)) != (w, h) or (
+            of["width"], of["height"]) == (-(-w // cu) * cu, -(-h // cu) * cu):
+        return None
+    return of["width"], of["height"], 2 * left, 2 * top
 
 
 def plan(a, rep, work):
@@ -939,6 +967,7 @@ def _plan(orig, a, rep, work):
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
         chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
         preset=PRESET[codec], flags=_flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None,
+        pad=_share_pad(of, vt["w"], vt["h"]) if share_x else None,
         share_ref=next((int(p[4:]) for p in share_x if p.startswith("ref=")), None),
         pid=sx.pick_ps_ids(codec, ps), qp_seed={}, lock=threading.Lock(), placed_v=[],
         strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": []}})
