@@ -301,3 +301,17 @@ def test_remux_file_is_candidate_only_in_keep_mode(world):
     assert r.searched == []
     world.go(r, "--keep")
     assert r.searched == [1]
+
+
+def test_keep_own_release_listed_needs_a_gain(world):
+    own = "X.2160p.WEB-DL.TrueHD.7.1.Atmos-G"
+    m = movie(1, 10)
+    m["movieFile"]["sceneName"] = own
+    r = Radarr([m], {1: [
+        rel("a", 9, size=10, name="WEBDL-2160p", title=own),
+        rel("b", 9, size=10, name="WEBDL-2160p", title="X.2160p.WEB-DL.TrueHD.7.1.Atmos-H")]}, mi=ATMOS)
+    world.row(1)
+    world.go(r, "--keep")
+    assert world.fetched == [] and world.calls == []
+    e = world.st()["r0-m1"]
+    assert (e["status"], e["why"]) == ("no_keep", "our release is still listed and no copy gains anything")

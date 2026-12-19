@@ -94,17 +94,23 @@ def _pick(c, m, need, res):
 
 
 def _pick_keep(c, m, rec):
-    """The (at most 3) usenet releases that lose no axis of our file, most gains first."""
+    """The (at most 3) usenet releases that lose no axis of our file, most gains first, and why none
+    when it is empty. While our own release is still listed the row offloads as it is, so only a copy
+    that gains something is worth a swap."""
+    rels = [r for r in c.get("/api/v3/release", movieId=m["id"]) or [] if r.get("protocol") == "usenet"]
+    own = (rec.get("name") or "").lower()
+    listed = any((r.get("title") or "").lower() == own for r in rels)
     out = []
-    for r in c.get("/api/v3/release", movieId=m["id"]) or []:
-        if r.get("protocol") != "usenet":
+    for r in rels:
+        if (r.get("title") or "").lower() == own:
             continue
         rel = [r["title"], qual(r).get("resolution") or 0, r.get("size") or 0]
         lost, unk, gained = pickrules.judge(rec, rel, newznab.edition_of, newznab.language_tags)
-        if not lost and not unk:
+        if not lost and not unk and (gained or not listed):
             out.append((len(gained), r))
     out.sort(key=lambda x: (-x[0], -(x[1].get("customFormatScore") or 0), -(x[1].get("size") or 0)))
-    return [r for _, r in out[:3]]
+    why = "our release is still listed and no copy gains anything" if listed else "no usenet copy keeps every axis"
+    return [r for _, r in out[:3]], why
 
 
 def _own_rec(m, f):
@@ -218,14 +224,16 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                 need = hdr_need((f.get("mediaInfo") or {}).get("videoDynamicRangeType"))
                 tag += f" {res}p hdr={','.join(sorted(need)) or '-'}"
                 prior = state.get(key) or {}
+                status, why = "no_remux", "no matching usenet Remux"
                 if args.apply and prior.get("status") == "picked" and os.path.exists(prior.get("nzb") or "") \
                         and os.path.exists(side):
                     rels = [None]  # reuse: no search
                     nzb = prior["nzb"]
+                elif args.keep:
+                    status = "no_keep"
+                    rels, why = _pick_keep(c, m, _own_rec(m, f))
                 else:
-                    rels = _pick_keep(c, m, _own_rec(m, f)) if args.keep else _pick(c, m, need, res)
-                status, why = ("no_keep", "no usenet copy keeps every axis") if args.keep \
-                    else ("no_remux", "no matching usenet Remux")
+                    rels = _pick(c, m, need, res)
                 refused = False
                 for r in rels:
                     if r is not None:
