@@ -674,6 +674,22 @@ def test_frame_grid_fits_a_period_a_nanosecond_off_across_a_long_gap():
     assert len(got) == 60260 and max(abs(a - b) for a, b in zip(got, ts[1440:61700])) <= 1
 
 
+def test_gap_frames_put_a_cue_a_tick_off_the_grid_on_its_frame():
+    # 12-19 (2229): cues of a Blu-ray remux 1 ms off the grid fitted on both sides of the gap
+    ts = [int(k * DD24 / 1e6 + 0.5) for k in range(400)]
+    before, after = ts[:98], ts[300:]
+    fit = st.grid_fit(before + after, DD24, 1e6)
+    ivt = [ts[100], ts[148] + 1, ts[196] - 1, ts[244]]
+    got = st.gap_frames(fit, 1e6, before, after, ivt, ts[300])
+    want = list(ts[98:300])
+    want[148 - 98], want[196 - 98] = ts[148] + 1, ts[196] - 1
+    assert got == want
+    # B's cue a tick late: the grid frame it takes is B's own, not a gap frame
+    assert st.gap_frames(fit, 1e6, before, ts[301:], [ts[100]], ts[300] + 1) == ts[98:300]
+    with pytest.raises(st.OrigRefuse):
+        st.gap_frames(fit, 1e6, before, after, [ts[100], ts[148] + 2], ts[300])
+
+
 def test_frame_grid_still_refuses_a_rate_change():
     ts = [round(k * DD24 / 1e6) for k in range(1440)]
     ts += [ts[-1] + round(k * 1e9 / 25 / 1e6) for k in range(1, 240)]

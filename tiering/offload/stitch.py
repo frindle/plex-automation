@@ -2556,6 +2556,22 @@ def gap_ticks(fit, sc, vbefore, vafter, t_a, end_t):
     return [t for t in grid_ticks(fit, sc, lo, end_t) if t not in skip]
 
 
+def gap_frames(fit, sc, vbefore, vafter, ivt, end_t):
+    """gap_ticks with each cue of the gap (ivt) and B's (end_t) on a frame. A cue a tick off the grid takes
+    the place of the grid frame next to it; one further off is refused (the rate changed). 12-19 (2229): a
+    Blu-ray remux's ms times jitter, so 72 of 1267 cues of a 68-min gap round a tick off the one grid that
+    fits both sides."""
+    on = set(grid_ticks(fit, sc, ivt[0] - 1, end_t + 2))
+    snap = {}
+    for t in ivt + [end_t]:
+        if t not in on:
+            near = [g for g in (t - 1, t + 1) if g in on]
+            if len(near) != 1:
+                raise OrigRefuse("a cue inside the gap is off the frame grid")
+            snap[near[0]] = t
+    return [x for x in (snap.get(t, t) for t in gap_ticks(fit, sc, vbefore, vafter, ivt[0], end_t)) if x < end_t]
+
+
 def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap_s, rep):
     """(stats, video frame times, aux layout) for a gap whose bytes cannot be read: rates from the intact
     minute before it, frame times from a constant-rate grid fitted on both sides, packet ranges from the
@@ -2585,10 +2601,7 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
                      ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []) + ([float(NS / sf)] if sf else []), sc)
     if not fit:
         raise OrigRefuse("the frames around the gap do not follow one constant rate")
-    on = set(grid_ticks(fit, sc, ivt[0], end_t + 1))
-    if any(t not in on for t in ivt + [end_t]):
-        raise OrigRefuse("a cue inside the gap is off the frame grid")
-    ovid = gap_ticks(fit, sc, vbefore, [t for t, _d in after_v], ivt[0], end_t)
+    ovid = gap_frames(fit, sc, vbefore, [t for t, _d in after_v], ivt, end_t)
     audio = {t["number"] for t in otr if t["type"] == 2}
     dur = {}
     for n in audio:
