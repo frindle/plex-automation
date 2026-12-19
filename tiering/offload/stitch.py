@@ -17,7 +17,7 @@ Per track the rebuild strategy is `copy` first (the replacement carries the same
 its packets are moved over untouched, which keeps Dolby Vision, Atmos, TrueHD, DTS-HD, PGS exactly)
 and `encode` as the fallback (re-encode to the original's format into the same byte budget).
 `report.json` lists per track what an encode loses. Containers: `MkvLayout` is the container layer
-(parse, cue positions, cluster packing with Void). `Mp4Layout` is the seam for a later phase
+(parse, cue positions, cluster packing with Void). MP4 goes to mp4stitch (`Mp4Layout`)
 (per-sample sizes from stsz, filler-NAL padding, frame types matched by a qpfile): "mp4: not in this
 phase". Stdlib plus the ffmpeg and ffprobe CLIs only.
 """
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import glob
 import hashlib
 import json
 import math
@@ -34,6 +35,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -65,6 +67,7 @@ PRE_ROLL_S = 2.0         # the encode of a block starts this long before it: the
 X265_POOL = 11           # threads of one encode's pool (at most the CPUs this process may use)
 X265_FRAME_THREADS = 4   # pictures one encode works on at once
 X265_JOBS = 4            # cue intervals of a chunk libx265 encodes at once, each on its own (enc_intervals)
+ENC_TIMEOUT_S = (300, 10)  # a video encode still running after 300 s + 10 s per media second is hung, not slow (x265 3.5 hung after its last frame on claude-sandbox 12-18): a failed encode, tried again
 
 # EBML element ids
 EBML_HDR, SEGMENT, SEEKHEAD, SEEK, SEEKID, SEEKPOS = 0x1A45DFA3, 0x18538067, 0x114D9B74, 0x4DBB, 0x53AB, 0x53AC
@@ -533,7 +536,7 @@ class MkvLayout:
         self.f, self.size = _open_ro(path)
         head = self.f.read(64)
         if head[4:8] in (b"ftyp", b"moov", b"mdat"):
-            raise Unsupported("mp4: not in this phase")
+            raise Unsupported("mp4: not Matroska (mp4stitch reads it)")
         try:
             eid, p = read_id(head, 0)
             sz, p = read_size(head, p)
@@ -660,21 +663,29 @@ class MkvLayout:
     pack = staticmethod(pack_interval)
 
 
-class Mp4Layout:
-    """Seam for the MP4 phase (exact per-sample sizes from stsz, filler-NAL padding, frame types
-    matched with an x264/x265 qpfile). Not in this phase."""
-
-    def __init__(self, path):
-        raise Unsupported("mp4: not in this phase")
+def Mp4Layout(path):  # noqa: N802  # the MP4 container layer and its rebuild live in mp4stitch
+    from . import mp4stitch
+    return mp4stitch.Mp4Layout(path)
 
 
 def open_layout(path):
-    f, _size = _open_ro(path)
-    with f:
-        head = f.read(16)
-    if head[4:8] in (b"ftyp", b"moov", b"mdat") or path.lower().endswith((".mp4", ".m4v", ".mov")):
-        return Mp4Layout(path)
-    return MkvLayout(path)
+    from . import avistitch, mp4stitch
+    if avistitch.is_avi(path):
+        return avistitch.AviLayout(path)
+    return Mp4Layout(path) if mp4stitch.is_mp4(path) else MkvLayout(path)
+
+
+def cue_gap(stub_path, head_len):
+    """Upper bound in bytes on the distance from any byte of the middle to the next video cue
+    (tierfs holds a remote-first read back by it, see livestitch.listable). 0: the layout has no
+    video cues, so take() never stitches it. None: it could not be read; write no key then."""
+    try:
+        pos = sorted(p for _t, p in open_layout(stub_path).vcues())
+    except Exception:  # noqa: BLE001  # unsupported container, unreadable index
+        return None
+    if not pos:
+        return 0
+    return max([b - a for a, b in zip(pos, pos[1:])] + [pos[0] - head_len, 0])
 
 
 # ---------------------------------------------------------------- codec private, NAL units, bits
@@ -781,6 +792,9 @@ def junction_at_b(codec, nal_len, after_video):
     if not after_video:
         return [], [], [], None
     t0, d0 = after_video[0]
+    if codec == "V_AV1":  # a block is one shown frame, in display order: none after B shows before it
+        why = av1_key_why(d0)
+        return [], [], [], why and "the picture at the end of the gap is " + why
     cls = nal_class(codec, first_picture_nal(codec, d0, nal_len))
     lead = []
     for t, d in after_video[1:]:
@@ -881,12 +895,15 @@ def _sar(st):
         return 1.0
 
 
-def active_area(path, start, dur, w, h):
-    """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes in [start,
-    start+dur): the largest area any of them shows (a dark scene alone looks barred). The whole frame
-    when cropdetect says nothing."""
-    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-skip_frame", "nokey", "-ss", "%.3f" % max(0.0, start),
-             "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
+def active_area(path, start, dur, w, h, keys=True):
+    """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes (every frame
+    with keys=False) in [start, start+dur): the largest area any of them shows (a dark scene alone looks
+    barred). The whole frame when cropdetect says nothing."""
+    # -max_error_rate 1: the decoder reads on past the window, and when that runs into a lost stretch the stub reads
+    # as zeros (an MP4's index hands each zeroed sample to it, an error each) ffmpeg failed the call on its error
+    # rate, keyframes alone being few (smoke 1900). The frames in the window are what count
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
+            ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
              "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0", "-f", "null", "-"])
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
     if not m:
@@ -895,6 +912,21 @@ def active_area(path, start, dur, w, h):
     if not cw or not ch or cw > w or ch > h:
         return (w, h, 0, 0)
     return (cw, ch, cx - cx % 2, cy - cy % 2)
+
+
+def cut_to(oa, o_sar, ra, r_sar):
+    """ra cut, centred, to the aspect of our picture oa: an open-matte release keeps only the picture ours
+    shows. One with less picture than ours (ours IMAX, theirs scope) is zoomed by it, and the framing proof
+    refuses that."""
+    (aw, ah, _x, _y), (bw, bh, bx, by) = oa, ra
+    oasp, rasp = aw * o_sar / ah, bw * r_sar / bh
+    if abs(rasp / oasp - 1) <= DONOR_ASPECT_TOL:
+        return ra
+    if rasp > oasp:
+        nw = round(bh * oasp / r_sar) // 2 * 2
+        return (nw, bh, (bx + (bw - nw) // 2) // 2 * 2, by)
+    nh = round(bw * r_sar / oasp) // 2 * 2
+    return (bw, nh, bx, (by + (bh - nh) // 2) // 2 * 2)
 
 
 def tonemap_vf(rv, pix_fmt):
@@ -980,17 +1012,32 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep):
     if not all(rsz):
         raise Refuse("its picture size cannot be read")
     t0 = max(0.0, cA - 0.5 - DONOR_AREA_S)
-    oa = active_area(src, t0, cA - 0.5 - t0, *osz)
-    ra = active_area(repl, t0 + voff, cA - 0.5 - t0, *rsz)
-    out = donor_vf(osz, oa, rsz, ra, _sar(ovs), _sar(rv), tone)
+    span = cA - 0.5 - t0
+    oa, ra = active_area(src, t0, span, *osz), active_area(repl, t0 + voff, span, *rsz)
+    if cut_to(oa, _sar(ovs), ra, _sar(rv)) != ra:
+        # two encodes' keyframes are different frames, and a dark one looks barred: read every frame of both
+        oa, ra = active_area(src, t0, span, *osz, keys=False), active_area(repl, t0 + voff, span, *rsz, keys=False)
+    ra0, ra = ra, cut_to(oa, _sar(ovs), ra, _sar(rv))
     # the proof compares the two active pictures; a tonemap runs on a small copy, enough for 32x18 grey
     crop = lambda a, sz: "crop=%d:%d:%d:%d" % a if a[:2] != tuple(sz) else ""  # noqa: E731
-    rvf = ",".join(x for x in (crop(ra, rsz), tone and "scale=64:36:flags=area," + tone) if x)
-    o = grey_frames(src, cA - 3.5, 3.0, crop(oa, osz))
-    r = grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf)
-    cost = framing_cost(o, r, voff)
+
+    def proof(oa, ra):
+        rvf = ",".join(x for x in (crop(ra, rsz), tone and "scale=64:36:flags=area," + tone) if x)
+        return framing_cost(grey_frames(src, cA - 3.5, 3.0, crop(oa, osz)),
+                            grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf), voff)
+    cost, boxed = proof(oa, ra), False
+    if ra != ra0 and (cost is None or cost > DONOR_FRAME_MAX):
+        # less picture than ours (ours IMAX, theirs scope): when it is the middle of ours it goes inside ours
+        # with bars for this stretch, a visible change but no stall
+        ob = cut_to(ra0, _sar(rv), oa, _sar(ovs))
+        bcost = proof(ob, ra0)
+        if bcost is not None and bcost <= DONOR_FRAME_MAX:
+            oa, ra, cost, boxed = ob, ra0, bcost, True
+    out = donor_vf(osz, oa, rsz, ra, _sar(ovs), _sar(rv), tone)
     rep["donor"] = {"size": list(rsz), "ours": list(osz), "area": [list(ra), list(oa)], "tonemap": r_trc if tone else None,
-                    "framing": None if cost is None else round(cost, 3), "filters": out}
+                    "framing": None if cost is None else round(cost, 3), "boxed": boxed, "filters": out}
+    if cost is None and ra == ra0:
+        return out  # too dark (a fade) to prove, but both bars agree over every frame read: as dark to the eye
     if cost is None:
         raise Refuse("its framing cannot be proved: the frames before the gap are too dark or do not pair")
     if cost > DONOR_FRAME_MAX:
@@ -1478,10 +1525,405 @@ def nvenc_may_share(of: dict) -> bool:
             and of.get("num_st_rps", 0) >= 4)
 
 
+# hevc_qsv settings tried, best first, for an original Intel's encoder may have written (TIERING_QSV on). Its
+# trees are 64 pixels like libx265's, so it may match what NVENC cannot; which of its other SPS fields (reference
+# sets, transform depth, AMP, picture buffer, VUI) follow these options is not known: offload.qsv_survey on a
+# box with the iGPU answers it. (low_power: 1 is VDENC, 0 the full encoder; B-frames; references or 0 for the
+# default; B-frame reference strategy or 0 for the default)
+QSV_SHARE = ((0, 0, 0, 0), (0, 3, 0, 1), (1, 0, 0, 0), (0, 0, 3, 0), (1, 2, 0, 1))
+_QSV_SHARED: dict = {}  # (original SPS, w, h, pix_fmt) -> the QSV_SHARE entry that keeps it, or None: none does
+
+
+def qsv_on() -> bool:
+    return os.environ.get("TIERING_QSV", "0") not in ("", "0")
+
+
+DRM_SYSFS = "/sys/class/drm"
+
+
+def qsv_device_args() -> list:
+    """the QSV device ffmpeg opens first (frames stay in system memory: the encoder uploads them itself)"""
+    dev = os.environ.get("TIERING_QSV_DEVICE") or "/dev/dri/renderD128"
+    if not os.environ.get("TIERING_QSV_DEVICE"):  # with another vendor's card present the Intel node is not always renderD128
+        for v in sorted(glob.glob(DRM_SYSFS + "/renderD*/device/vendor")):
+            try:
+                if open(v).read().strip() == "0x8086":
+                    dev = "/dev/dri/" + v.split("/")[-3]
+                    break
+            except OSError:
+                pass
+    return ["-init_hw_device", "qsv=qs:hw,child_device=" + dev]
+
+
+def qsv_args(s) -> list:
+    lp, bf, refs, bs = s
+    return (["-low_power", str(lp), "-bf", str(bf)] + (["-refs", str(refs)] if refs else [])
+            + (["-b_strategy", str(bs)] if bs else []))
+
+
+def qsv_may_share(of: dict) -> bool:
+    """whether hevc_qsv may write the original's SPS: Main or Main 10 with 64-pixel trees, 8-pixel minimum
+    units and 4-pixel minimum transforms, as Intel's encoder codes them, no scaling list"""
+    return (not of.get("stop") and of["profile_idc"] in (1, 2) and not of["max_sub_layers_minus1"]
+            and of["log2_min_cb"] + of["log2_diff_max_min_cb"] == 6 and of["log2_min_cb"] == 3
+            and of["log2_min_tb"] == 2 and not of["scaling_list"])
+
+
+# ---------------------------------------------------------------- AV1: OBUs and the sequence header
+
+def leb128(n: int) -> bytes:
+    out = bytearray()
+    while n > 0x7F:
+        out.append(0x80 | n & 0x7F)
+        n >>= 7
+    return bytes(out) + bytes([n])
+
+
+def split_obus(data: bytes) -> list:
+    """[(type, the OBU, its payload)] of a Matroska AV1 block or of av1C's configOBUs. The last OBU of a block
+    may come without a size field: every OBU returned has one, so another may follow it. ValueError when the
+    bytes are not OBUs"""
+    out, i = [], 0
+    try:
+        while i < len(data):
+            h = data[i]
+            p = i + 1 + (h >> 2 & 1)
+            n = len(data) - p
+            if h & 2:
+                n = k = 0
+                while True:
+                    n |= (data[p] & 0x7F) << k
+                    p, k = p + 1, k + 7
+                    if not data[p - 1] & 0x80:
+                        break
+            if h & 0x80 or p + n > len(data):
+                raise ValueError("not an OBU")
+            out.append((h >> 3 & 15, bytes([h | 2]) + data[i + 1:i + 1 + (h >> 2 & 1)] + leb128(n) + data[p:p + n],
+                        data[p:p + n]))
+            i = p + n
+    except IndexError:
+        raise ValueError("not an OBU") from None
+    return out
+
+
+def av1_seq_fields(p: bytes) -> dict:
+    """the fields of a sequence header OBU's payload; "stop" names a layout this does not read (no stretch is
+    rebuilt under it)"""
+    r, f = Bits(p), {}
+
+    def u(k, n):
+        f[k] = r.u(n)
+        return f[k]
+    try:
+        u("seq_profile", 3)
+        u("still_picture", 1)
+        if r.u(1):
+            return dict(f, stop="a still picture header")
+        if r.u(1):  # timing_info
+            f["timing"] = [r.u(32), r.u(32), r.u(1)]
+            if f["timing"][2]:
+                z = 0
+                while not r.u(1):
+                    z += 1
+                f["timing"].append(r.u(z) + (1 << z) - 1)
+            if r.u(1):
+                return dict(f, stop="decoder model info")
+        delay = r.u(1)
+        if r.u(5):
+            return dict(f, stop="more than one operating point")
+        u("operating_point_idc", 12)
+        if u("seq_level_idx", 5) > 7:
+            u("seq_tier", 1)
+        if delay and r.u(1):
+            u("initial_display_delay_minus_1", 4)
+        wb, hb = u("frame_width_bits_minus_1", 4), u("frame_height_bits_minus_1", 4)
+        u("max_frame_width_minus_1", wb + 1)
+        u("max_frame_height_minus_1", hb + 1)
+        if r.u(1):
+            return dict(f, stop="frame id numbers")
+        for k in ("use_128x128_superblock", "enable_filter_intra", "enable_intra_edge_filter",
+                  "enable_interintra_compound", "enable_masked_compound", "enable_warped_motion", "enable_dual_filter"):
+            u(k, 1)
+        if u("enable_order_hint", 1):
+            u("enable_jnt_comp", 1)
+            u("enable_ref_frame_mvs", 1)
+        f["screen_content_tools"] = 2 if r.u(1) else r.u(1)  # 2: every frame chooses
+        f["integer_mv"] = (2 if r.u(1) else r.u(1)) if f["screen_content_tools"] else 2
+        if f["enable_order_hint"]:
+            u("order_hint_bits_minus_1", 3)
+        for k in ("enable_superres", "enable_cdef", "enable_restoration"):
+            u(k, 1)
+        hb = r.u(1)
+        f["bit_depth"] = (12 if r.u(1) else 10) if f["seq_profile"] == 2 and hb else 10 if hb else 8
+        f["mono_chrome"] = 0 if f["seq_profile"] == 1 else r.u(1)
+        f["color"] = [r.u(8), r.u(8), r.u(8)] if r.u(1) else [2, 2, 2]
+        if f["mono_chrome"]:
+            u("color_range", 1)
+            f["subsampling"] = (1, 1)
+        elif f["color"] == [1, 13, 0]:  # sRGB: full range 4:4:4, no bits
+            f["color_range"], f["subsampling"] = 1, (0, 0)
+        else:
+            u("color_range", 1)
+            if f["seq_profile"] == 2 and f["bit_depth"] == 12:
+                x = r.u(1)
+                f["subsampling"] = (x, r.u(1) if x else 0)
+            else:
+                f["subsampling"] = ((1, 1), (0, 0), (1, 0))[f["seq_profile"]]
+            if f["subsampling"] == (1, 1):
+                u("chroma_sample_position", 2)
+        if not f["mono_chrome"]:
+            u("separate_uv_delta_q", 1)
+        u("film_grain_params_present", 1)
+    except IndexError:
+        return {"stop": "a sequence header that cannot be read"}
+    return f
+
+
+# The sequence header fields a frame's bits are read by: a frame of ours decodes under the original's header
+# when ours has the same of these. The fields left out change no decoded picture:
+# - seq_level_idx and seq_tier name the conformance point the stream claims; the original's claim stays, and
+#   a stretch of the same picture size at no more than the original's bytes stays under it;
+# - timing_info without a decoder model is a frame rate hint (Matroska's block times are the clock), and
+#   initial_display_delay a buffering hint; neither puts a bit into a frame;
+# - the colour description, colour range and chroma sample position say how decoded samples are shown, and
+#   the original's stay in force (what they change in the syntax, mono_chrome and subsampling, is compared);
+# - frame_width_bits and frame_height_bits size a field only a frame with frame_size_override_flag carries:
+#   av1_ours refuses such a frame of ours.
+AV1_SAME = ("seq_profile", "still_picture", "operating_point_idc", "max_frame_width_minus_1",
+            "max_frame_height_minus_1", "use_128x128_superblock", "enable_filter_intra", "enable_intra_edge_filter",
+            "enable_interintra_compound", "enable_masked_compound", "enable_warped_motion", "enable_dual_filter",
+            "enable_order_hint", "enable_jnt_comp", "enable_ref_frame_mvs", "screen_content_tools", "integer_mv",
+            "order_hint_bits_minus_1", "enable_superres", "enable_cdef", "enable_restoration", "bit_depth",
+            "mono_chrome", "subsampling", "separate_uv_delta_q", "film_grain_params_present")
+AV1_DV = b"\x04\xb5\x00\x3b"  # a metadata OBU of ITU-T T.35 type, country 0xB5, provider 0x003B: Dolby Vision's RPU
+
+
+def av1_seq_why(of: dict, nf: dict, uv=False) -> list:
+    """the fields that keep frames written under sequence header nf from decoding under of; empty: they do.
+    uv: our frames get diff_uv_delta (av1_uv_edit), so a header of ours without separate_uv_delta_q will do"""
+    stop = of.get("stop") or nf.get("stop")
+    return [stop] if stop else [k for k in AV1_SAME if of.get(k, 0) != nf.get(k, 0)
+                                and not (uv and k == "separate_uv_delta_q" and of[k] and not nf.get(k))]
+
+
+def av1_key_why(data: bytes):
+    """None when the block starts with a key frame that shows itself (it refreshes every reference slot: a
+    decoder may start there, whatever came before), else what it starts with. A hidden key frame, shown
+    later by show_existing_frame, is AV1's open GOP: frames after it may use ones before it"""
+    try:
+        b = next(p for t, _o, p in split_obus(data) if t in (3, 6))[0]
+    except (ValueError, IndexError, StopIteration):
+        return "unreadable"
+    if b & 0xF0 == 0x10:  # show_existing_frame 0, frame_type KEY_FRAME, show_frame 1
+        return None
+    return "a forward key frame" if b & 0x80 or not b & 0x60 else "not a key frame"
+
+
+def av1_size_override(p: bytes, f: dict) -> int:
+    """frame_size_override_flag of a frame (header) OBU's payload under sequence header fields f"""
+    r = Bits(p)
+    if r.u(1):  # show_existing_frame: no frame size
+        return 0
+    ft, show = r.u(2), r.u(1)
+    r.u((not show) + (ft != 3 and not (ft == 0 and show)) + 1)  # showable_frame, error_resilient_mode, disable_cdf_update
+    if (r.u(1) if f["screen_content_tools"] == 2 else f["screen_content_tools"]) and f["integer_mv"] == 2:
+        r.u(1)  # force_integer_mv
+    return 1 if ft == 3 else r.u(1)
+
+
+def av1_orig(private: bytes, block: bytes):
+    """(sequence header OBU, HDR10 metadata OBUs, the header's fields) in force at a key frame block of the
+    original: the block's own before CodecPrivate's (ffmpeg's libsvtav1 puts a header there that its frames do
+    not use). Unsupported names what no stretch is rebuilt around"""
+    try:
+        both = [split_obus(block), split_obus(private[4:]) if private[:1] == b"\x81" else []]
+    except ValueError:
+        raise Unsupported("AV1 key frame cannot be read") from None
+    if any(t == 5 and p[:4] == AV1_DV for ob in both for t, _o, p in ob):
+        raise Unsupported("Dolby Vision in AV1")
+    seq = next((x for ob in both for x in ob if x[0] == 1), None)
+    f = av1_seq_fields(seq[2]) if seq else {"stop": "no sequence header"}
+    if f.get("stop"):
+        raise Unsupported("AV1 with " + f["stop"])
+    # content light level (1) and mastering display (2)
+    meta = [b"".join(o for t, o, p in ob if t == 5 and p[:1] in (b"\x01", b"\x02")) for ob in both]
+    return seq[1], meta[0] or meta[1], f
+
+
+# libaom's switch for each tool of the sequence header
+AOM_TOOLS = (("enable-filter-intra", "enable_filter_intra"), ("enable-intra-edge-filter", "enable_intra_edge_filter"),
+             ("enable-interintra-comp", "enable_interintra_compound"), ("enable-masked-comp", "enable_masked_compound"),
+             ("enable-warped-motion", "enable_warped_motion"), ("enable-dual-filter", "enable_dual_filter"),
+             ("enable-order-hint", "enable_order_hint"), ("enable-dist-wtd-comp", "enable_jnt_comp"),
+             ("enable-ref-frame-mvs", "enable_ref_frame_mvs"), ("enable-cdef", "enable_cdef"),
+             ("enable-restoration", "enable_restoration"))
+# a film grain table of one entry without grain: libaom then writes film_grain_params_present and adds none
+AV1_NO_GRAIN = ("filmgrn1\nE 0 9223372036854775807 0 0 1\n\tp 0 6 0 8 0 0 128 192 256 128 192 256\n"
+                "\tsY 0 \n\tsCb 0 \n\tsCr 0 \n\tcY \n\tcCb 0\n\tcCr 0\n")
+# The CPU encodes tried in turn for an AV1 original, one per set of tools they write into the sequence header
+# (labs, ffmpeg 7.1 with SVT-AV1 2.3 and libaom 3, 180p to 1080p, 8 and 10 bit). libsvtav1 takes switches for
+# cdef, restoration and film grain only; its other tools follow the preset: 10 has warped motion, the intra
+# edge filter and reference MVs, 8 inter-intra compounds too, 6 filter-intra too, 2 masked and distance-weighted
+# compounds too. libaom writes what av1_params asks, in realtime usage without inter-intra, dual filter,
+# distance-weighted compounds or restoration.
+# shortcut: libaom's good-quality usage, which writes those four, codes a second key frame after every forced
+# one, so no interval of it fits the cues; an original with them and a tool libsvtav1 lacks is refused. Add
+# that usage when a libaom keeps to the forced key frames.
+AV1_CPU = (("libsvtav1", "10"), ("libaom-av1", None), ("libsvtav1", "8"), ("libsvtav1", "6"), ("libsvtav1", "2"))
+AV1_ENCS = ("libsvtav1", "libaom-av1", "av1_nvenc", "av1_qsv")
+_AV1_FIT: dict = {}  # (original sequence header, w, h, pix_fmt, encoder, preset) -> av1_seq_why of what it writes
+
+
+def av1_params(v) -> list:
+    """the encoder's switches for the tools of the original's sequence header, v["av1"]"""
+    g = lambda k: v["av1"].get(k, 0)  # noqa: E731
+    if v["enc"] == "libsvtav1":
+        return ["mbr-overshoot-pct=0", "enable-cdef=%d" % g("enable_cdef"),
+                "enable-restoration=%d" % g("enable_restoration")] + (
+            ["film-grain=1", "film-grain-denoise=0"] if g("film_grain_params_present") else [])
+    return ["sb-size=%d" % (128 if g("use_128x128_superblock") else 64)] + ["%s=%d" % (o, g(k)) for o, k in AOM_TOOLS] + (
+        ["film-grain-table=" + v["grain"]] if g("film_grain_params_present") else [])
+
+
+def av1_fit(v, seq, tries, tmp, run=None):
+    """None once v's enc and preset are the first (encoder, preset) of tries whose frames decode under the
+    original's sequence header (OBU seq, fields v["av1"]), as a 3-frame encode of a blank picture of its size
+    shows; else why each try does not"""
+    run = run or globals()["run"]
+    if v["av1"].get("film_grain_params_present"):
+        v["grain"] = tmp("av1_nograin.tbl")
+        with open(v["grain"], "w") as fh:
+            fh.write(AV1_NO_GRAIN)
+    whys = []
+    for enc, preset in tries:
+        key = (seq, v["w"], v["h"], v["pix_fmt"], enc, preset)
+        w, out = _AV1_FIT.get(key), tmp("av1_probe.mkv")
+        if w is None:
+            try:
+                run(video_cmd(dict(v, enc=enc, preset=preset, pre_vf=None, post_vf=None, fit=None),
+                              ["-f", "lavfi", "-i", "color=s=%dx%d:r=%s" % (v["w"], v["h"], v["fps"])],
+                              0, 1.0, 2e6, 4e6, 4e6, [], out, frames=3))
+                m, pk = read_stream(out)
+                m.f.close()
+                w = _AV1_FIT[key] = av1_seq_why(v["av1"], av1_orig(m.tracks[m.vtrack]["private"], pk[0][3])[2])
+            except (ToolError, OSError) as e:  # the encoder refused the settings, or the GPU is busy: the next try
+                w = ["the encode failed: %s" % str(e)[-120:]]
+            except (Unsupported, ValueError, IndexError) as e:  # what av1_ours catches on the same parse
+                w = [str(e) or "nothing encoded"]
+            finally:
+                _rm_quiet(out)
+        # SVT-AV1 2.3 writes no frame that decodes once its header has separate_uv_delta_q (unequal chroma offsets):
+        # its header without it does, with diff_uv_delta put into every frame (113 of the library's 117 AV1 files)
+        if not w or w == ["separate_uv_delta_q"] and v["av1"].get("separate_uv_delta_q"):
+            v.update(enc=enc, preset=preset, uv_bit=bool(w))
+            return None
+        whys.append("%s%s: %s%s" % (enc, " preset " + preset if preset else "", ", ".join(w[:4]),
+                                    " and %d more" % (len(w) - 4) if len(w) > 4 else ""))
+    return "; ".join(whys)
+
+
+def av1_ours(S, data: bytes, key: bool, private: bytes, uv=None) -> bytes:
+    """the frame OBUs of a block of our encode, once they are known to decode under the original's sequence
+    header (a key frame's own header is compared again: av1_fit's probe was a blank picture); uv, the block's
+    av1_uv_plans entry, puts diff_uv_delta into its frame headers"""
+    of = S.v["av1"]
+    try:
+        ob = split_obus(data)
+        w = (av1_seq_why(of, av1_orig(private, data)[2], uv is not None) or [av1_key_why(data)]) if key else [None]
+        if any(av1_size_override(p, of) for t, _o, p in ob if t in (3, 6, 7)):
+            w = ["a frame with its own size"]
+    except (Unsupported, ValueError, IndexError) as e:
+        w = [str(e) or "unreadable"]
+    if w[0]:
+        raise ToolError("the encoder's AV1 does not decode under the original's sequence header: %s" % ", ".join(w[:6]))
+    if uv is not None:
+        if uv[0] != len(data) or len(uv[1]) != len(ob):
+            raise ToolError("ffmpeg's AV1 header trace does not match our block")
+        ob = [(t, av1_uv_edit(o, p, u) if t in (3, 6, 7) else o, p) for (t, o, p), u in zip(ob, uv[1])]
+    return b"".join(o for t, o, _p in ob if t in (3, 4, 6, 7))
+
+
+_AV1_TRACE = re.compile(r"(\d+) +(\S+) +([01]+) = (-?\d+)$")
+_OBU_HEAD = ("obu_forbidden_bit", "obu_type", "obu_extension_flag", "obu_has_size_field", "obu_reserved_1bit",
+             "temporal_id", "spatial_id", "extension_header_reserved_3bits", "obu_size")
+
+
+def av1_uv_plans(path) -> list:
+    """[(its size, [(type, {field: (bit, value)}, header end bit) per OBU]) per video packet of path], read off
+    ffmpeg's AV1 header trace: a field's first occurrence, bits counted from the start of the OBU's payload"""
+    err = run(["ffmpeg", "-nostdin", "-v", "trace", "-i", path, "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers",
+               "-f", "null", "-"]).stderr.decode("utf-8", "replace")
+    out, obu = [], None
+    for ln in err.splitlines():
+        t = ln.partition("[trace_headers @ ")[2].partition("] ")[2].strip()
+        if t.startswith("Packet: "):
+            out.append((int(t.split()[1]), []))
+            obu = None
+        elif t == "OBU header":
+            obu = None
+            if out:  # not CodecPrivate's
+                out[-1][1].append(obu := {"type": None, "f": {}, "base": 0, "last": 0, "end": None})
+        elif obu is not None and (m := _AV1_TRACE.match(t)):
+            pos, name, nb, val = int(m[1]), m[2], len(m[3]), int(m[4])
+            if name in _OBU_HEAD:
+                obu["base"], obu["type"] = pos + nb, val if name == "obu_type" else obu["type"]
+                continue
+            pos -= obu["base"]
+            if name in ("zero_bit", "trailing_one_bit") and obu["end"] is None:  # the byte alignment or trailing bits
+                obu["end"] = obu["last"]
+            obu["f"].setdefault(name, (pos, val))
+            obu["last"] = max(obu["last"], pos + nb)
+        elif obu is not None and t == "Tile Group" and obu["end"] is None:
+            obu["end"] = obu["last"]
+    return [(n, [(o["type"], o["f"], o["last"] if o["end"] is None else o["end"]) for o in obs]) for n, obs in out]
+
+
+def av1_uv_edit(o: bytes, p: bytes, plan) -> bytes:
+    """frame (header) OBU o, payload p, with diff_uv_delta 0 after its Y DC delta: what a header with
+    separate_uv_delta_q reads there and ours did not write. U and V keep the same deltas: the same picture"""
+    t, f, end = plan
+    if "delta_q_u_dc.delta_coded" not in f:
+        if f.get("show_existing_frame", (0, 0))[1] == 1:  # no quantization of its own
+            return o
+        raise ToolError("ffmpeg's AV1 header trace did not read a frame header of ours")
+    ins, val = f["delta_q_u_dc.delta_coded"]
+    b = "".join(format(x, "08b") for x in p)
+    k = -(-end // 8)
+    if b[ins:ins + 1] != str(val) or (b[end:8 * k].strip("0") if t == 6 else b[end:] != "1".ljust(len(b) - end, "0")):
+        raise ToolError("ffmpeg's AV1 header trace does not fit a frame header of ours")
+    h = b[:ins] + "0" + b[ins:end] + ("" if t == 6 else "1")
+    h += "0" * (-len(h) % 8)
+    q = int(h, 2).to_bytes(len(h) // 8, "big") + (p[k:] if t == 6 else b"")
+    return o[:1 + (o[0] >> 2 & 1)] + leb128(len(q)) + q
+
+
+def av1_blockers(m, vt):
+    """why no stretch of this file's AV1 picture could be rebuilt, or None: read off the key frames at its first
+    two cue points (a stub keeps them) and what the CPU encoders here write (a GPU may be taken on the day)"""
+    try:
+        for _t, pos in m.vcues()[:2]:
+            d = next(d for _p, _e, _ts, bl in m.clusters(pos, pos + 1) for tr, _t2, _k, d, _du in bl if tr == vt["number"])
+            seq, _meta, f = av1_orig(vt["private"], d)
+            if av1_key_why(d):
+                return "AV1 cue point is " + av1_key_why(d)
+    except Unsupported as e:
+        return str(e)
+    except (StopIteration, ValueError, IndexError, OSError):
+        return "AV1 key frame cannot be read"
+    pf = "gray" if f["mono_chrome"] else {(1, 1): "yuv420p", (1, 0): "yuv422p", (0, 0): "yuv444p"}[f["subsampling"]]
+    v = dict(w=vt["w"], h=vt["h"], fps=24, hdr={}, av1=f, pix_fmt=pf + ("%dle" % f["bit_depth"] if f["bit_depth"] > 8 else ""))
+    with tempfile.TemporaryDirectory() as d:
+        why = av1_fit(v, seq, AV1_CPU, lambda n: os.path.join(d, n))
+    return why and "no AV1 encoder here writes its sequence header (%s)" % why
+
+
 # ---------------------------------------------------------------- ffmpeg helpers
 
-def run(cmd, check=True):
-    r = subprocess.run(cmd, capture_output=True)
+def run(cmd, check=True, timeout=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ToolError("%s still running after %d s" % (cmd[0], timeout)) from None
     if check and r.returncode:
         raise ToolError("%s failed: %s" % (cmd[0], r.stderr[-400:].decode("utf-8", "replace")))
     return r
@@ -1539,9 +1981,10 @@ GREY_W, GREY_H = 32, 18
 
 
 def grey_frames(path, start, dur, vf=""):
-    """[(pts_s on the file's clock, 32x18 grey bytes)] of the first video track for frames in [start, start+dur),
-    after the filters `vf` (a crop of its bars, say)"""
-    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-copyts", "-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur,
+    """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
+    (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do"""
+    # -max_error_rate 1: a window that ends at a stretch the stub reads as zeros is still read (see active_area)
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero", "-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur,
              "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough",
              "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H),
              "-f", "rawvideo", "-"])
@@ -1553,6 +1996,17 @@ def grey_frames(path, start, dur, vf=""):
         if len(b) == n and start <= t < start + dur:
             out.append((t, b))
     return out
+
+
+def track_shift(po, oi, pr, ri, cA, off, wlen=20.0, search=0.5):
+    """(seconds to add to `off`, normalised correlation) for replacement audio stream ri against original audio
+    stream oi just before the gap. `off` is measured on the first audio streams; another pair can sit apart in
+    either file (12-13: two live rebuilds' sound came out 200 and 220 ms late from a donor stream other than its first)."""
+    ws = max(0.0, cA - 2 - wlen)
+    o = envelope(po, ws, cA - 2 - ws, oi)
+    r = envelope(pr, ws + off - search, cA - 2 - ws + 2 * search, ri)
+    lag, conf = best_lag(o, r, int(search * 1000))
+    return lag / 1000, conf
 
 
 def video_align(po, pr, t_end, off, wlen=3.0, search=0.3):
@@ -1736,6 +2190,14 @@ def aux_step_ms(t) -> int:
 def rebuild_blockers(path):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
     offload keeps such a file local."""
+    from . import avistitch, mp4stitch
+    try:
+        if mp4stitch.is_mp4(path):
+            return mp4stitch.blockers(path)
+        if avistitch.is_avi(path):
+            return avistitch.blockers(path)
+    except OSError as e:
+        return "unreadable (%s)" % type(e).__name__
     try:
         m = MkvLayout(path)
     except Exception as e:  # noqa: BLE001  # mp4, avi, damaged: none of them can be rebuilt
@@ -1745,7 +2207,7 @@ def rebuild_blockers(path):
         vt = [t for t in tr if t["type"] == 1]
         if len(vt) != 1:
             return "%d video tracks" % len(vt)
-        if vt[0]["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"):
+        if vt[0]["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1"):
             return "video codec %s" % vt[0]["codec"]
         other = sorted({t["type"] for t in tr if t["type"] not in (1, 2, 17)})
         if other:
@@ -1756,7 +2218,7 @@ def rebuild_blockers(path):
             return "no encoder for audio %s" % ",".join(audio)
         if not m.vcues():
             return "no video cues"
-        return None
+        return av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else None
     finally:
         m.f.close()
 
@@ -1819,6 +2281,11 @@ def nvenc_pix_fmt(pf):
     return {"yuv420p10le": "p010le", "yuv444p10le": "yuv444p16le"}.get(pf, pf)
 
 
+def qsv_pix_fmt(pf):
+    """QSV takes system-memory frames as nv12 or p010le"""
+    return {"yuv420p": "nv12", "yuv420p10le": "p010le"}.get(pf, pf)
+
+
 def chunk_ranges(durs, chunk_s):
     """consecutive interval index ranges [i0, i1), each closed once it holds chunk_s seconds; a short tail
     joins the chunk before it"""
@@ -1852,12 +2319,20 @@ def video_filter(v):
 
 
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
-    a = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", src,
+    qsv = v["enc"].endswith("_qsv")
+    svt = v["enc"] == "libsvtav1"
+    pf = nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else qsv_pix_fmt(v["pix_fmt"]) if qsv else v["pix_fmt"]
+    a = ["ffmpeg", "-nostdin", "-v", "error", "-y"] + (qsv_device_args() if qsv else []) + [
+         "-ss", "%.6f" % ss, "-t", "%.6f" % dur, *(src if isinstance(src, list) else ["-i", src]),
          "-map", "0:v:0", "-an", "-sn", "-dn",
          "-vf", video_filter(v),
-         "-c:v", v["enc"], "-pix_fmt", nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else v["pix_fmt"],
-         "-b:v", str(int(bps)), "-maxrate", str(int(maxrate)),
-         "-bufsize", str(int(bufsize)), "-g", "100000", "-forced-idr", "1"]
+         "-c:v", v["enc"], "-pix_fmt", pf,
+         # libsvtav1 holds a rate only as the cap of a CRF encode: its one-pass VBR ran 2 to 3 times over on
+         # the first GOP (1080p labs), the cap with no overshoot allowed (av1_params) stayed within 1.3 times
+         *(["-crf", "20", "-maxrate", str(int(bps))] if svt else ["-b:v", str(int(bps)), "-maxrate", str(int(maxrate))]),
+         "-bufsize", str(int(bufsize)), "-g", "100000"]
+    if not svt and v["enc"] != "libaom-av1":  # the two take a forced key frame as one without the option
+        a += ["-forced_idr" if qsv else "-forced-idr", "1"]
     if keys:
         a += ["-force_key_frames", "expr:" + "+".join("eq(n,%d)" % k for k in keys)]
     for flag, k in (("-color_primaries", "primaries"), ("-color_trc", "trc"), ("-colorspace", "space"),
@@ -1885,6 +2360,13 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
         if hdr["cll"]:
             p.append("max-cll=" + hdr["cll"])
         a += ["-x265-params", ":".join(p)]
+    elif svt:
+        a += ["-preset", v["preset"], "-svtav1-params", ":".join(av1_params(v))]
+    elif v["enc"] == "libaom-av1":
+        a += ["-usage", "realtime", "-lag-in-frames", "0", "-cpu-used", "6", "-row-mt", "1",
+              "-aom-params", ":".join(av1_params(v))]
+    elif qsv:  # v["nvenc"] holds the QSV_SHARE entry of the GPU's encoder, whichever it is
+        a += (qsv_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "veryfast"]) + ["-adaptive_i", "0", "-adaptive_b", "0"]
     else:
         a += (nvenc_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "p5"]) + ["-no-scenecut", "1"]
     if frames:
@@ -1942,6 +2424,25 @@ def aux_layout(iv_blocks, after, vtrack, ivt, end_t):
         nxt = [t for tr2, t in after if tr2 == tr and t > last[tr]]
         out[tr] = (min(x for x in f if x is not None), min(nxt) if nxt else max(last[tr] + 1, end_t), starts)
     return out
+
+
+STD_FPS = (Fraction(24000, 1001), Fraction(24), Fraction(25), Fraction(30000, 1001), Fraction(30), Fraction(50),
+           Fraction(60000, 1001), Fraction(60))
+
+
+def std_fps(period_ns):
+    """the standard frame rate whose frame period is within 0.03% of period_ns, else None. Whole-millisecond
+    times over a minute give the period to about 0.002%, and 24 and 24000/1001 are 0.1% apart."""
+    if not period_ns:
+        return None
+    f = min(STD_FPS, key=lambda x: abs(NS / x - period_ns))
+    return f if abs(float(NS / f) - period_ns) <= period_ns * 3e-4 else None
+
+
+def mean_period(ticks, sc):
+    """mean frame period in ns of these frame times (ticks), or 0"""
+    ts = sorted(set(ticks))
+    return (ts[-1] - ts[0]) * sc / (len(ts) - 1) if len(ts) > 1 else 0
 
 
 def grid_fit(times, dd, sc):
@@ -2057,7 +2558,9 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
     vbefore = [t for tr, t, _n in before if tr == vtn]
     rf = Fraction(ovs.get("r_frame_rate") or "0/1")
     fit = None
-    for dd in ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []):
+    # 12-13: a 24 fps file with a 24000/1001 header and a 42 ms DefaultDuration (its ms times step 42, 42, 41)
+    sf = std_fps(mean_period(vbefore, sc))
+    for dd in ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []) + ([float(NS / sf)] if sf else []):
         fit = grid_fit(vbefore + [t for t, _d in after_v], dd, sc)
         if fit:
             break
@@ -2111,7 +2614,8 @@ def loses_text(kind, t, prof, v=None, hdr=None):
             out.append("encode: Dolby Vision RPU missing in gap")
         if hdr and hdr.get("hdr10plus"):
             out.append("encode: HDR10+ dynamic metadata missing in gap")
-        if v and v["enc"] not in ("libx264", "libx265") and hdr and (hdr["master"] or hdr["cll"]):
+        # AV1 keeps them: every rebuilt key frame carries the original's metadata OBUs
+        if v and v["enc"] not in ("libx264", "libx265") + AV1_ENCS and hdr and (hdr["master"] or hdr["cll"]):
             out.append("encode: HDR10 static metadata not passed to this encoder")
     elif kind == 2:
         p = (prof or "")
@@ -2129,24 +2633,97 @@ def loses_text(kind, t, prof, v=None, hdr=None):
     return out
 
 
-def video_room(ivs, i, aux_i, kidx, N, ps_est, pid, secs):
-    """(bytes the other tracks' packets aux_i take in cue interval i, bits per second its picture may use)"""
+ROOM_MIN = 2000    # video bytes under which no normal picture fits a cue interval: it gets floor_v's picture
+ROOM_WANT = 4000   # what balance_aux gives an interval under ROOM_MIN, when a neighbour can spare it
+
+
+def room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid):
+    """(bytes the other tracks' packets aux_i take in cue interval i, bytes left there for its picture)"""
     iv = ivs[i]
-    dur_i = secs(iv["end_t"] - iv["t"])
     nfr = (kidx[i + 1] if i + 1 < len(kidx) else N) - kidx[i]
     base = len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], True, d, du)
                                        for n_, x, d, du in sorted(aux_i, key=lambda z: z[1])]))
-    vb = iv["end_pos"] - iv["pos"] - base - ps_est - nfr * (12 if pid else 8) - 16
-    if vb < 2000 or dur_i <= 0:
-        raise Refuse("interval %d has no room for video (%d bytes)" % (i, vb))
-    return base, vb * 8 / dur_i
+    return base, iv["end_pos"] - iv["pos"] - base - ps_est - nfr * (12 if pid else 8) - 16
+
+
+def balance_aux(ivs, aux_by, kidx, N, ps_est, pid, early_depth=8):
+    """Move other-track packets out of an interval with under ROOM_MIN bytes left for video: its earliest into
+    the interval before (stored ahead of their time, as mkvmerge stores audio), else its latest into the one
+    after, until it has ROOM_WANT and while the neighbour keeps ROOM_WANT. A neighbour short of that passes its
+    own earliest on the same way, up to early_depth intervals back (one forward): a silent fade to black is
+    several tight seconds in a row. 12-13: a near-silent second whose original audio took 4.8 kB got 16 kB of
+    our constant-rate audio; a black second's original video took 2.4 kB. Packets only cross the boundary
+    between two intervals, so each track's stay in time order. Returns the number moved."""
+    moved = 0
+
+    def room(j):
+        return room_bytes(ivs, j, aux_by[j], kidx, N, ps_est, pid)[1]
+
+    def free(j, early, depth):
+        nonlocal moved
+        k = j - 1 if early else j + 1
+        while room(j) < ROOM_WANT:
+            if depth == 0 or not aux_by[j] or not 0 <= k < len(ivs):
+                return False
+            x = (min if early else max)(aux_by[j], key=lambda z: z[1])
+            if not -32768 <= x[1] - ivs[k]["t"] <= 32767:
+                return False
+            aux_by[j].remove(x)
+            aux_by[k].append(x)
+            if room(k) < ROOM_WANT and not free(k, early, depth - 1):
+                aux_by[k].remove(x)
+                aux_by[j].append(x)
+                return False
+            moved += 1
+        return True
+    for i in range(len(ivs)):
+        if room(i) < ROOM_MIN and not free(i, True, early_depth):
+            free(i, False, 1)
+    return moved
+
+
+def video_room(ivs, i, aux_i, kidx, N, ps_est, pid, secs):
+    """(bytes the other tracks' packets aux_i take in cue interval i, bits per second its picture may use;
+    None under ROOM_MIN bytes: only floor_v's picture fits there, and it must not hold the chunk's rate down)"""
+    iv = ivs[i]
+    dur_i = secs(iv["end_t"] - iv["t"])
+    base, vb = room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid)
+    # no room for a picture still builds (build_chunk: the keyframe alone, then none); only other tracks that
+    # overfill the interval on their own refuse (census 1482: a 4K second 159 bytes short of any picture)
+    if dur_i <= 0 or base > iv["end_pos"] - iv["pos"]:
+        raise Refuse("interval %d has no room for its other tracks (%d bytes)" % (i, iv["end_pos"] - iv["pos"] - base))
+    return base, (vb * 8 / dur_i if vb >= ROOM_MIN else None)
+
+
+# floor_v's pictures, tried in turn, dearest first: the interval's first frame held (every later frame a skip),
+# smeared through 32 pixels, then 8, then black. 12-14 labs, 1 s of 1080p: 1903, 1619 and 1472 bytes
+FLOORS = ("scale=32:-2", "scale=8:-2", "lutyuv=y=minval:u=(maxval+minval)/2:v=(maxval+minval)/2")
+FREEZE = "split[flra][flrb];[flra][flrb]freezeframes=first=1:last=2147483647:replace=0"  # freezeframes takes two inputs
+
+
+def floor_v(v, rung=0):
+    """v for the last resort of an interval no normal picture fits (12-14: 1678 bytes where the original's
+    picture, a near-black second, took about that): the donor's first frame of it held, smeared as FLOORS[rung]
+    says, at the coarsest quantizer the encoder keeps its rate control at (the SPS does not change with any of
+    it, and each keyframe carries its own encode's PPS). A still where the original was all but empty, never a stall."""
+    f = dict(v, pre_vf=",".join(x for x in (v.get("pre_vf"), FLOORS[rung], FREEZE) if x))
+    if v.get("enc") == "libx265":
+        # wpp is a PPS flag (each keyframe sends its own encode's PPS): off, a skip frame costs ~40 bytes, not ~77
+        f["x265"] = list(v.get("x265") or []) + ["qpmin=51", "wpp=0"]
+    elif v.get("enc") == "libx264":
+        f["x264"] = list(v["x264"]) + ["qpmin=51"]
+    return f
 
 
 def chunk_rate(ivs, i0, i1, tight, secs):
-    """(bitrate, maxrate) of the video chunk of cue intervals [i0, i1); tight: video_room's rate of each"""
-    room = sum(r * secs(ivs[i]["end_t"] - ivs[i]["t"]) for i, r in zip(range(i0, i1), tight))
+    """(bitrate, maxrate) of the video chunk of cue intervals [i0, i1); tight: video_room's rate of each (None:
+    left to floor_v's picture, so not counted)"""
+    rs = [(i, r) for i, r in zip(range(i0, i1), tight) if r is not None]
+    if not rs:
+        return 8.0 * ROOM_MIN, 8.0 * ROOM_MIN  # every interval takes floor_v's picture
+    room = sum(r * secs(ivs[i]["end_t"] - ivs[i]["t"]) for i, r in rs)
     dur_c = secs(ivs[i1 - 1]["end_t"] - ivs[i0]["t"])
-    maxr = 0.95 * min(tight)
+    maxr = 0.95 * min(r for _i, r in rs)
     # the chunk's own room: one static stretch no longer holds a long gap to its rate
     return min(0.9 * room / dur_c, 0.85 * maxr), maxr
 
@@ -2260,6 +2837,17 @@ def cue_index(refs, video, index):
     return out
 
 
+def share_ids(of, nf, refs, codec, nals, pid):
+    """(ids for set_ids, why not as a list) of an encode whose SPS fields nf the original's SPS fields of decodes"""
+    w = sps_share_why(of, nf, refs)
+    ids = dict(pid, sps=of.get("sps_id"), share=True)
+    if not w and nf["num_st_rps"] < of["num_st_rps"]:
+        ids.update(rps=of["log2_max_poc_lsb"], pps2=next((k for k in PPS_RPS_IDS if k not in ps_ids(codec, nals)[2]), None))
+        if ids["pps2"] is None:
+            w = ["the original uses every PPS id of 7..14"]
+    return ids, w
+
+
 def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
     """(ids, shared, bytes our sets take at a keyframe) of an HEVC stretch: when a 3-frame probe writes slices
     the original's SPS decodes, the stretch keeps that encode and sends no VPS or SPS (ids["share"]); else it
@@ -2277,15 +2865,20 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
         of = {"stop": "the original's SPS cannot be read"}
     enc0, preset0 = v["enc"], v.get("preset")
     tries, whys, key = [], [], None
-    if gpu and nvenc_may_share(of):
-        key = (osps[0], v["w"], v["h"], v["pix_fmt"])
-        known = _NV_SHARED.get(key, False)
-        if known is None:
-            whys.append("no GPU setting writes it")
-        tries += [(gpu, None, [], s) for s in ((known,) if known else NVENC_SHARE if known is False else ())]
-    elif gpu and not of.get("stop"):
-        whys.append("the GPU's encoder cannot write it (%d-pixel trees, %d reference sets)" % (
-            1 << (of["log2_min_cb"] + of["log2_diff_max_min_cb"]), of.get("num_st_rps", 0)))
+    gpus = (gpu,) if isinstance(gpu, str) else tuple(gpu or ())  # every GPU that opens, fastest first
+    kit = {g: ((QSV_SHARE, _QSV_SHARED, qsv_may_share) if g == "hevc_qsv" else (NVENC_SHARE, _NV_SHARED, nvenc_may_share))
+           for g in gpus}
+    for g in gpus:
+        sets, cache, may = kit[g]
+        if may(of):
+            key = (osps[0], v["w"], v["h"], v["pix_fmt"])
+            known = cache.get(key, False)
+            if known is None:
+                whys.append("no GPU setting writes it")
+            tries += [(g, None, [], s) for s in ((known,) if known else sets if known is False else ())]
+        elif not of.get("stop"):
+            whys.append("the GPU's encoder cannot write it (%d-pixel trees, %d reference sets)" % (
+                1 << (of["log2_min_cb"] + of["log2_diff_max_min_cb"]), of.get("num_st_rps", 0)))
     if enc0 == "libx265":
         x, why = x265_match(of)
         if why:
@@ -2294,10 +2887,11 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
             tries.append(("libx265", preset0, x, None))
     elif of.get("stop"):
         whys.append(of["stop"])
-    nv_compared, nv_failed = 0, False
-    last_nv = max((i for i, t in enumerate(tries) if t[3] is not None), default=-1)
+    nv_compared, nv_failed = dict.fromkeys(gpus, 0), dict.fromkeys(gpus, False)
+    last_nv = {g: max(i for i, t in enumerate(tries) if t[0] == g and t[3] is not None) for g in gpus
+               if any(t[0] == g and t[3] is not None for t in tries)}
     for i, (enc, preset, x, s) in enumerate(tries):
-        if s is not None and nv_failed:
+        if s is not None and nv_failed[enc]:
             continue  # the GPU did not encode (its sessions taken, a driver fault): the others fail so too
         v.update(enc=enc, preset=preset, x265=x, nvenc=s)
         probe_out = tmp("sps_probe.mkv")
@@ -2312,29 +2906,24 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
             nf = {"stop": "its SPS cannot be read"}
         finally:
             _rm_quiet(probe_out)
-        w = sps_share_why(of, nf, next((int(p[4:]) for p in x if p.startswith("ref=")), None))
-        ids = dict(pid, sps=of.get("sps_id"), share=True)
-        if not w and nf["num_st_rps"] < of["num_st_rps"]:
-            ids.update(rps=of["log2_max_poc_lsb"],
-                       pps2=next((k for k in PPS_RPS_IDS if k not in ps_ids(vt["codec"], pv["nals"])[2]), None))
-            if ids["pps2"] is None:
-                w = ["the original uses every PPS id of 7..14"]
+        ids, w = share_ids(of, nf, next((int(p[4:]) for p in x if p.startswith("ref=")), None), vt["codec"], pv["nals"], pid)
         if not w:
             try:
                 est = len(set_ids(vt["codec"], length_prefixed(ours["nals"], pv["nal_len"]), pv["nal_len"], ids))
             except (ToolError, ValueError) as e:
                 w = ["our sets cannot point at the original's SPS: %s" % e]
         if s is not None:
-            nv_failed = nv_failed or bool(nf.get("failed"))
-            nv_compared += not nf.get("failed")
-            if w and nv_compared == len(NVENC_SHARE):
-                _NV_SHARED[key] = None  # every setting compared and none kept it: not probed again for this format
+            sets, cache, _ = kit[enc]
+            nv_failed[enc] = nv_failed[enc] or bool(nf.get("failed"))
+            nv_compared[enc] += not nf.get("failed")
+            if w and nv_compared[enc] == len(sets):
+                cache[key] = None  # every setting compared and none kept it: not probed again for this format
         if not w:
             if s is not None:
-                _NV_SHARED[key] = s
+                kit[enc][1][key] = s
             notes.append("the original's SPS" + (" (GPU %s)" % " ".join(map(str, s)) if s else ""))
             return ids, True, est
-        if s is None or i == last_nv or nv_failed:  # the CPU's try or the last GPU one: its reason stands
+        if s is None or i == last_nv[enc] or nv_failed[enc]:  # the CPU's try or the last GPU one: its reason stands
             whys.append(("GPU: " if s is not None else "") + "; ".join(w[:6]))
     v.update(enc=enc0, preset=preset0, x265=[], nvenc=None)
     notes.append("own SPS: " + "; ".join(whys))
@@ -2349,13 +2938,18 @@ def plan(a, rep, work):
     work that grows with the gap. The other tracks' packets are made block by block and each chunk's rate
     with its block, when build_chunk first needs them (aux_block). Its picture is encoded: a copy needs
     every keyframe of the gap checked against the cues before the first piece."""
+    from . import avistitch, mp4stitch
+    if mp4stitch.is_mp4(a.orig):
+        return mp4stitch.plan(a, rep, work)
+    if avistitch.is_avi(a.orig):
+        return avistitch.plan(a, rep, work)
     orig = open_layout(a.orig)
     sc = orig.scale
     tk = lambda s: round(s * NS / sc)  # noqa: E731
     secs = lambda t: t * sc / NS  # noqa: E731
     otr = sorted(orig.tracks.values(), key=lambda t: t["number"])
     vt = next((t for t in otr if t["type"] == 1), None)
-    if vt is None or vt["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"):
+    if vt is None or vt["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1"):
         raise Unsupported("video codec %s" % (vt or {}).get("codec"))
     vcues = orig.vcues()
     if getattr(a, "at", None) is not None:
@@ -2398,8 +2992,7 @@ def plan(a, rep, work):
                            for iv in ivs], after, vtn, ivt, end_t)
     rep.update({"result": "running", "A": A, "B": B, "gap_seconds": round(gap_s, 3), "cue_count": len(ivs),
                 "tracks": [{k: (v if k != "private" else len(v)) for k, v in t.items()} for t in otr],
-                "original_clusters_in_gap": sum(1 for _ in truth.clusters(A, B)) if truth else None,
-                "mp4": "not in this phase"})
+                "original_clusters_in_gap": sum(1 for _ in truth.clusters(A, B)) if truth else None})
     ostreams = ffprobe_json(src, "-show_streams").get("streams", [])
     okind = {1: "video", 2: "audio", 17: "subtitle"}
     oprof = {}
@@ -2555,12 +3148,13 @@ def plan(a, rep, work):
     N = len(target)
     rep["video_target"] = {"frames": N, "lead_at_A": sum(1 for t in ovid if t < ivt[0]), "rasl_dropped_at_B": len(dropped),
                            "radl_kept_at_B": len(kept_lead)}
-    enc = a.video_encoder
+    enc, av1 = a.video_encoder, vt["codec"] == "V_AV1"
     if enc == "auto":
-        enc = "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
-    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc")):
+        enc = "libsvtav1" if av1 else "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
+    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc")) or av1 != (enc in AV1_ENCS):
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
-    fps = Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else Fraction(ovs.get("r_frame_rate", "24/1"))
+    fps = std_fps(mean_period(target, orig.scale)) or (
+        Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else Fraction(ovs.get("r_frame_rate", "24/1")))
     v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
              range=ovs.get("color_range"), hdr=hdr, x264=[], x265=[], preset=getattr(a, "video_preset", None))
@@ -2590,7 +3184,7 @@ def plan(a, rep, work):
 
     def timed(cmd):  # encodes of one chunk's intervals run side by side (enc_intervals): their seconds add up
         t = time.time()
-        run(cmd)
+        run(cmd, timeout=ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * float(cmd[cmd.index("-t") + 1]) if "-t" in cmd else None)
         with clock_lock:
             clock["enc_wall"] += time.time() - t
 
@@ -2601,10 +3195,22 @@ def plan(a, rep, work):
             aux += pk
     unmatched = []
     aux_enc = []  # long gap: (track, replacement stream) of the tracks encoded block by block
+    # each encoded sound track's own offset, when its pair of streams is not the first pair `off` was measured on
+    adj, oaud = {}, [t["number"] for t in otr if t["type"] == 2]
+    for t in otr:
+        n = t["number"]
+        if t["type"] != 2 or strat[n]["strategy"] in ("copy", "keep") or rsel[n][0] is None or (rsel[n][0], oaud.index(n)) == (0, 0):
+            continue
+        d_, c_ = track_shift(src, oaud.index(n), repl, rsel[n][0], cA, off)
+        strat[n]["align_ms"] = {"shift": round(d_ * 1000), "confidence": round(c_, 3)}
+        if c_ >= MIN_CONF and abs(d_) > MAX_DRIFT_S / 2:
+            adj[n] = d_
+            rep.setdefault("warnings", []).append("track %d: its donor stream sits %+d ms from the first one's" % (n, round(d_ * 1000)))
 
     def aux_cmd(t, idx, ss, dur):
         """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
         as original track t"""
+        ss += adj.get(t["number"], 0.0)
         cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", repl,
                "-strict", "-2"]
         if t["type"] == 2:
@@ -2683,11 +3289,32 @@ def plan(a, rep, work):
         # our parameter sets never take an id the original's sets use; the original's go in front of ours at
         # every rebuilt keyframe (a consumer that rebuilds its sets from the last in-band ones keeps both)
         keep_ps = length_prefixed(pv["nals"], nal_len)
-        if enc != "libx264":
+        if av1:
+            # the stretch stays in the original's coded video sequence: its sequence header (and HDR10 metadata)
+            # goes in front of every rebuilt key frame as it is, and the encoder is one whose frames it decodes
+            # what the original's header or Dolby Vision rules out no other release changes: OrigRefuse, not retried
+            if hdr.get("dv"):
+                raise OrigRefuse("Dolby Vision in AV1")
+            try:
+                seq, meta, v["av1"] = av1_orig(vt["private"], after_v[0][1] if after_v else b"")
+            except Unsupported as e:
+                raise OrigRefuse(str(e)) from None
+            gpus = [g for g in [enc] + list(getattr(a, "video_gpus", None) or ()) if g.endswith(("_nvenc", "_qsv"))]
+            why = av1_fit(v, seq, list(dict.fromkeys([(g, None) for g in gpus] + [(enc, None)] * (enc == "libaom-av1")
+                                                     + list(AV1_CPU))), tmp)
+            if why:  # a failed encode (a busy GPU) may pass; a header no encoder here writes does not
+                raise (Unsupported if "the encode failed" in why else OrigRefuse)(
+                    "no AV1 encoder here writes the original's sequence header (%s)" % why)
+            enc, keep_ps, ps_est = v["enc"], seq + meta, 0
+            strat[vtn]["notes"].append("the original's sequence header (%s%s)" % (" preset ".join(filter(None, (enc, v["preset"]))),
+                                                                                ", diff_uv_delta added" * v["uv_bit"]))
+        elif enc != "libx264":
             pid = pick_ps_ids(vt["codec"], pv["nals"])
-        if enc in ("libx265", "hevc_nvenc"):
+        if enc in ("libx265", "hevc_nvenc", "hevc_qsv"):
             unshared = getattr(a, "video_unshared", None)
-            gpu = enc if enc == "hevc_nvenc" else unshared
+            gpu = enc if enc in ("hevc_nvenc", "hevc_qsv") else unshared
+            if getattr(a, "video_gpus", None):
+                gpu = tuple(dict.fromkeys(([enc] if enc in ("hevc_nvenc", "hevc_qsv") else []) + list(a.video_gpus)))
             pid, sps_shared, ps_est = share_sps(v, vt, pv, pid, repl, r_start, tmp, strat[vtn]["notes"], gpu=gpu)
             if not sps_shared and v["enc"] == "libx265" and unshared:
                 # libx265 was chosen to keep the original's SPS; with its own sets anyway, the faster
@@ -2711,6 +3338,10 @@ def plan(a, rep, work):
                 keep_ps = b""
             ps_est = sum(len(x) + nal_len for x in ours["nals"])
         ps_est += len(keep_ps)
+        if not long_gap:
+            nb = balance_aux(ivs, aux_by, kidx, N, ps_est, pid)
+            if nb:
+                rep.setdefault("warnings", []).append("%d other-track packets moved next door for video room" % nb)
         for i in range(0 if long_gap else len(ivs)):
             b_, r_ = video_room(ivs, i, aux_by[i], kidx, N, ps_est, pid, secs)
             base.append(b_)
@@ -2754,6 +3385,15 @@ def vpackets(S, path, slots):
     """our packets in decode order, each moved to the original's time slot of the same display rank. Every
     keyframe starts with the original's parameter sets and then ours (other ids, see pick_ps_ids)"""
     m2, pk = read_stream(path)
+    if S.vt["codec"] == "V_AV1":
+        pre, ours = S.keep_ps, [x for x in pk if x[0] == m2.vtrack]
+        uv = av1_uv_plans(path) if S.v.get("uv_bit") else [None] * len(ours)
+        if len(uv) != len(ours):
+            raise ToolError("ffmpeg's AV1 header trace has %d packets, our encode %d" % (len(uv), len(ours)))
+        vs = [(ts_, key, av1_ours(S, data, key, m2.tracks[m2.vtrack]["private"], u))
+              for (_tr, ts_, key, data, _d), u in zip(ours, uv)]
+        new_t = retime([round(x[0] * 1e6) for x in vs], slots)
+        return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
     ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
     pre = S.keep_ps + set_ids(S.vt["codec"], length_prefixed(ours["nals"], S.nal_len), S.nal_len, S.pid)
     vs = [(ts_, key, set_ids(S.vt["codec"], convert_nal_length(data, ours["nal_len"], S.nal_len), S.nal_len, S.pid))
@@ -2765,9 +3405,20 @@ def vpackets(S, path, slots):
 def build_chunk(S, c):
     """(file offset, bytes, per-interval report) of chunk c: its video encoded (or copied) and every cue
     interval in it packed into exactly the original's bytes"""
+    if getattr(S, "mp4", False):
+        from . import mp4stitch
+        return mp4stitch.build_chunk(S, c)
+    if getattr(S, "avi", False):
+        from . import avistitch
+        return avistitch.build_chunk(S, c)
     ch, ivs, vtn = S.chunks[c], S.ivs, S.vtn
     i0, i1 = ch["i0"], ch["i1"]
     blk = aux_fill(S, c) if getattr(S, "aux_blocks", None) else None
+    if blk is not None:
+        # a long gap's packets are known only now (the plan balanced a short gap's): move some next door where an
+        # interval has no room for a picture (12-14, 1464: 1678 bytes for 1 s of 1080p left by its audio)
+        # shortcut: within this chunk only, so an interval at a chunk's edge borrows from one side
+        balance_aux(ivs[i0:i1], S.aux_by[i0:i1], S.kidx[i0:i1], ch["k1"], S.ps_est, S.pid)
     if blk is not None and "bps" not in ch:
         # a long gap: the chunk's rate from the room its intervals leave around this block's packets
         tight = [video_room(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs)[1] for i in range(i0, i1)]
@@ -2794,7 +3445,7 @@ def build_chunk(S, c):
     for i in range(i0, i1):
         iv = ivs[i]
         avail = iv["end_pos"] - iv["pos"]
-        tries, br = 0, (0 if S.copy_video else rate.get(i, ch["bps"]))
+        tries, br, floor = 0, (0 if S.copy_video else rate.get(i, ch["bps"])), 0
         while True:
             blob, blocks = interval_blob(iv["t"], vtn, vpk[i], S.aux_by[i], avail)
             if blob:
@@ -2802,27 +3453,39 @@ def build_chunk(S, c):
             tries += 1
             used = len(cluster_bytes(iv["t"], blocks))
             vbytes = sum(len(d_) for _t, _k, d_ in vpk[i])
-            if S.copy_video or tries > MAX_RETRY:
-                raise Refuse("interval %d needs %d bytes, has %d (picture %d, other tracks %d; copy or %d retries)" % (
-                    i, used, avail, vbytes, sum(len(x[2]) for x in S.aux_by[i]), MAX_RETRY))
             k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
             dur_i = (k1 - k0) / float(S.fps)
+            if S.copy_video or floor >= len(FLOORS) + 2 or dur_i <= 0:
+                raise Refuse("interval %d needs %d bytes, has %d (picture %d, other tracks %d; %s)" % (
+                    i, used, avail, vbytes, sum(len(x[2]) for x in S.aux_by[i]),
+                    "copy" if S.copy_video else "%d retries, the last %d floor_v's pictures" % (tries - 1, floor)))
+            if floor >= len(FLOORS):
+                # past the black still (census 1482: 347 bytes for 1 s of 1080p): its keyframe alone, held for the
+                # interval, then no picture at all, the last one shown held to the next keyframe. Each interval
+                # starts with its own IDR (forced-idr, no open GOP), so the next one decodes either way.
+                vpk[i] = vpk[i][:1] if floor == len(FLOORS) else []
+                floor += 1
+                continue
             room_v = vbytes - (used - avail)
-            if room_v <= 0 or dur_i <= 0:
-                raise Refuse("interval %d has no room for its picture (%d bytes over)" % (i, used - avail))
-            # this interval alone again: the rate it was asked for, scaled by how far its picture
-            # missed the room (the encoder misses short intervals by more than a fixed step covers),
-            # and always at least 15% lower, so the retries converge
-            br *= min(0.85, 0.9 * room_v / vbytes)
+            vb = room_bytes(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid)[1]
+            if floor or room_v <= 0 or tries > MAX_RETRY or vb < ROOM_MIN:
+                v, br = floor_v(S.v, floor), max(vb, ROOM_MIN // 4) * 8 / dur_i
+                floor += 1
+            else:
+                # this interval alone again: the rate it was asked for, scaled by how far its picture
+                # missed the room (the encoder misses short intervals by more than a fixed step covers),
+                # and always at least 15% lower, so the retries converge
+                v, br = S.v, br * min(0.85, 0.9 * room_v / vbytes)
             one = S.tmp("iv_%d.mkv" % i)
-            S.timed(video_cmd(S.v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5, [],
+            S.timed(video_cmd(v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5, [],
                               one, frames=k1 - k0))
             vpk[i] = vpackets(S, one, S.target[k0:k1])
             _rm_quiet(one)
         parts.append(blob)
         used_b = len(cluster_bytes(iv["t"], blocks))
         used_b += 1 if avail - used_b == 1 else 0
-        per.append({"pos": iv["pos"], "budget": avail, "used": used_b, "void": avail - used_b, "retries": tries})
+        per.append({"pos": iv["pos"], "budget": avail, "used": used_b, "void": avail - used_b, "retries": tries,
+                    "floor": floor})
         if S.copy_video:
             S.placed_v += [(t_, hashlib.sha1(d_).digest()) for t_, _k, d_ in vpk[i]]
     blob = b"".join(parts)
@@ -2843,9 +3506,11 @@ def enc_intervals(S, i0, i1):
     def one(i):
         k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
         tight = video_room(S.ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs)[1]
+        v = S.v if tight else floor_v(S.v)  # under ROOM_MIN: no normal picture fits, so no encode is spent on one
+        tight = tight or 8.0 * ROOM_MIN * float(S.fps) / max(k1 - k0, 1)
         br, out = 0.85 * tight, S.tmp("ivp_%d.mkv" % i)
         try:
-            S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, br, 0.95 * tight,
+            S.timed(video_cmd(v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, br, 0.95 * tight,
                               0.95 * tight, [], out, frames=k1 - k0))
             pk = vpackets(S, out, S.target[k0:k1])
         finally:
@@ -2952,7 +3617,7 @@ def prove(a, rep):
     for _p, _e, _ts, blocks in orig.clusters(B, B + 1):
         for tr, _t, _k, data, _d in blocks:
             if tr == vtn:
-                t_b = first_picture_nal(vt["codec"], data, nal_len)
+                t_b = None if vt["codec"] == "V_AV1" else first_picture_nal(vt["codec"], data, nal_len)
                 break
     for n, s in strat.items():
         s.setdefault("loses", [])
@@ -3098,7 +3763,7 @@ def main(argv=None):
     ap.add_argument("--lost", action="store_true", help="the original's bytes inside the gap cannot be read")
     ap.add_argument("--synth-lost", action="store_true",
                     help="proof of --lost: build from a copy with the gap zeroed, check against the real original")
-    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc"])
+    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc", "hevc_qsv", *AV1_ENCS])
     a = ap.parse_args(argv)
     if a.synth_copy and a.synth_shift is None:
         ap.error("--synth-copy needs --synth-shift")

@@ -46,7 +46,8 @@ downloadId.
 | `media_sync` | 5 min / 30 min | app (ledger points, when known); folder (size points) | ledger: `landed`, `grab_to_land_min`, `complete_to_land_min`; sizes: `size_bytes`, `files`, `partial` |
 | `media_plex` | 1 min | none | `streams`, `direct_play`, `direct_stream`, `transcode`, `bandwidth_kbps` |
 | `media_release_lag` | 15 min | type (movie/episode), resolution (2160p/1080p/720p/sd/unknown), freeleech (1/0) | `lag_s`, `lag_any_res_s`, `usenet_minus_grab_s`, `grab_minus_publish_s` (omitted when null); `on_usenet_same_res`, `on_usenet_any_res` (0/1); `arr_item_id` |
-| `media_offload` | 15 min | state (per-state points) | `files`; `offloaded_gb`, `restore_count/_24h`, `redownload_count/_24h`, `stream_fail_count/_24h` |
+| `media_offload` | 15 min | state (per-state points) | `files`; `offloaded_gb`, `restore_count/_24h`, `redownload_count/_24h`, `stream_fail_count/_24h`; `gb` per state; `<kind>_24h` for promote_start, promoted, stitched, failed, restore_failed, promote_short_read, promote_short_remote, promote_read_error, promote_unreadable_remote, promote_stub_damaged, promote_stub_unrepairable, lost_exact_file, lost_restore_failed; `free_gb` (cache disk), `check_age_s`, `stat_ok_age_s` (oldest check among offloaded rows); tag `encoder` (libx265, nvenc, qsv, copy, other): `stitch_pieces_24h`; `stitch_min_x_realtime_24h` (slowest live-rebuild piece) |
+| `media_tierfs` | 1 min | none | tierfs counters/gauges as `tierfs_*` minus the prefix (`bytes_local_total`, `wait_reads_total`, `active_streams`, ...); `wait_count`, `wait_sum_s`, `wait_over_<b>s` (player waits longer than b s = viewer pauses), `ttfb_count`, `ttfb_sum_s` |
 
 * **media_grab**: radarr/sonarr `/api/v3/history`, events grabbed / downloadFolderImported / downloadFailed, joined on
   downloadId. Time = grab time plus a stable sub-second offset hashed from the downloadId. The first run backfills all
@@ -77,3 +78,7 @@ downloadId.
   `offloaded_gb` = sum of `files.size` where state is offloaded. `restore_count` = `events` kind `restore_done`,
   `redownload_count` = kind `redownload_requested`. There is no AltMount "stream failure" counter in the db: the
   closest recorded signal is the `bad_chunk` event (tierfs read hit a bad chunk), reported as `stream_fail_*`.
+* **media_tierfs**: tierfs serves /metrics only on the tiering container's loopback, so `offload.supervise` copies it to
+  `tierfs-metrics.prom` next to the tiering db every 60 s (needs the tiering redeploy); the collector reads it from
+  `/tiering` (`METRICS_TIERFS_PROM` overrides) and emits nothing when it is missing or older than 5 min. Counters are
+  totals since tierfs started and reset on a restart: graph them with `non_negative_derivative`, not raw.

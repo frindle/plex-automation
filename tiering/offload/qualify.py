@@ -55,6 +55,7 @@ import tempfile
 import threading
 import time
 import zlib
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import xml.etree.ElementTree as ET
@@ -62,11 +63,12 @@ from xml.etree.ElementTree import ParseError
 
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
 from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, Release, archive_nzb, nzb_segment_ids, parse_resolution,
-                      read_archived, title_matches, edition_of, language_tags)
-from .newznab import (_after_title, _clean as _nz_clean, _DATE, base_title, episode_nzb, episode_span,
+                      read_archived, title_matches, edition_of, english_kept, language_tags)
+from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
 from .nntp_stat import NntpUnavailable, ProviderCfg, iter_nzb_ids
 from .usenet_read import CannotTell, UsenetFile
+from . import probe as probe_mod
 from . import rar_peek
 
 _ERRORS = (AltMountError, NewznabError, NntpUnavailable, OSError, ParseError,
@@ -133,8 +135,20 @@ def resolution_floor(src_res: int) -> int:
     return 720 if 0 < src_res < 1080 else 1080
 
 
+SRC_PROBE_LEN = 8 * 1024 * 1024  # = substitute.PROBE_LEN: the head probed for the picture class
+
+
+@lru_cache(maxsize=4096)
+def _probe_res(path: str, size: int, mtime_ns: int) -> int:
+    try:
+        with open(path, "rb") as f:
+            return int(probe_mod.probe_bytes(f.read(SRC_PROBE_LEN)).get("res") or 0)
+    except Exception:
+        return 0
+
+
 def source_resolution(row: dict) -> int:
-    """The source's resolution, from ``is4k`` or the name; 0 when unknown."""
+    """The source's resolution, from ``is4k``, the name, else its file's head probed; 0 when unknown."""
     if row.get("is4k"):
         return 2160
     for k in ("release_name", "lib_path"):
@@ -142,6 +156,13 @@ def source_resolution(row: dict) -> int:
             r = parse_resolution(os.path.basename(str(row[k])))
             if r:
                 return r
+    lp = row.get("lib_path")
+    if lp:
+        try:
+            st = os.stat(lp)
+        except OSError:
+            return 0
+        return _probe_res(str(lp), st.st_size, st.st_mtime_ns)
     return 0
 
 
@@ -259,21 +280,46 @@ def identity(row: dict) -> dict:
 
 
 def _clean(s: str) -> str:
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", s.lower()).split())
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", fold(s)).split())
 
 
-def _matches(rel_title: str, ident: dict, strict: bool = False) -> bool:
+# A movie's listings carry the year of its festival or home release as often as the one the
+# arr has (Terrifier: 2016 in every name, 2018 in Radarr; Woman of the Hour 2023/2024). A
+# listing the indexer tagged with this movie's own imdb id may be this many years off.
+ID_YEAR_SLACK = 2
+
+
+def _matches(rel_title: str, ident: dict, strict: bool = False, imdb: int | None = None) -> bool:
     """Is a listing a release of this row's series and episode (``title_matches``, with the
     row's alternate titles, air date, absolute number, earlier numbering and the episodes a
-    multi-episode file holds). ``strict`` for a listing no id filtered (``Release.no_id``)."""
+    multi-episode file holds). ``strict`` for a listing no id filtered (``Release.no_id``);
+    ``imdb`` the listing's own imdb attribute (``Release.imdb``): when it is the row's, the
+    year may be ``ID_YEAR_SLACK`` off."""
+    own = str(ident.get("imdb_id") or "").lower().removeprefix("tt").lstrip("0")
+    slack = ID_YEAR_SLACK if imdb and own and str(imdb) == own and not strict else 0
     return title_matches(rel_title, ident["title"] or "", ident["year"], ident["season"],
                          ident["episode"], alt_titles=ident.get("alt_titles") or (),
                          air_date=ident.get("air_date"), absolute=ident.get("absolute"),
                          alt_numbers=ident.get("alt_numbers") or (), span=ident.get("span") or 0,
-                         strict=strict)
+                         strict=strict, year_slack=slack)
 
 
-def _search(indexers, ident: dict):
+def _enough_for(row: dict, ident: dict):
+    """When the primary indexer's answer settles a search of ``row``: it lists the row's own release
+    by name and a candidate of the quality floor or better under another name (what the exact-NZB
+    and restore steps read). A listing of the own name alone may be our own upload, which restore
+    excludes, so then the backup indexers are asked too."""
+    name, floor = release_name_of(row), resolution_floor(source_resolution(row))
+
+    def enough(rels) -> bool:
+        ok = [r for r in rels if _matches(r.title, ident, getattr(r, "no_id", False), getattr(r, "imdb", None))
+              and not getattr(r, "fallback", False)]
+        return (any(_same_name(r.title, name) for r in ok)
+                and any(r.resolution >= floor and not _same_name(r.title, name) for r in ok))
+    return enough
+
+
+def _search(indexers, ident: dict, enough=None):
     kw = {}
     daily = ident.get("series_type") == "daily" or (
         ident.get("air_date") and ident["season"] is None and ident["episode"] is None)
@@ -283,13 +329,18 @@ def _search(indexers, ident: dict):
         kw["absolute"] = ident["absolute"]  # asked when the episode search finds nothing
     return indexers.search(title=base_title(ident["title"] or ""), imdb_id=ident["imdb_id"],
                            tvdb_id=ident["tvdb_id"], season=ident["season"],
-                           episode=ident["episode"], **kw)
+                           episode=ident["episode"], enough=enough, **kw)
 
 
 def _search_packs(indexers, ident: dict):
-    """Season pack listings of the row's season (a search by season alone)."""
+    """Season pack listings of the row's season (a search by season alone). The primary's answer
+    settles it when it lists a pack of this show and season."""
+    def enough(rels) -> bool:
+        return any(pack_matches(r.title, ident["title"] or "", ident["season"],
+                                ident.get("alt_titles") or (), strict=getattr(r, "no_id", False))
+                   for r in rels)
     return indexers.search(title=base_title(ident["title"] or ""), imdb_id=ident["imdb_id"],
-                           tvdb_id=ident["tvdb_id"], season=ident["season"])
+                           tvdb_id=ident["tvdb_id"], season=ident["season"], enough=enough)
 
 
 _SOFT = ("auth", "quota")  # a provider that cannot be asked at all
@@ -549,7 +600,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     if fit and fit.donor:
         floor = min(floor, 720)  # the lower classes come last (_nearest_first); below 720p is an SD upscale
     if found is None:
-        found = _search(indexers, ident)
+        found = _search(indexers, ident, _enough_for(row, ident))
     partial = bool(getattr(found, "partial", False))
     unsure = partial or own_ids is None
     own_name = _clean(release_name_of(row))
@@ -569,7 +620,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     for rel in [*found, *(packs or ())]:
         is_pack = False
         no_id = getattr(rel, "no_id", False)
-        if not _matches(rel.title, ident, no_id):
+        if not _matches(rel.title, ident, no_id, getattr(rel, "imdb", None)):
             if packs is not None and ident["season"] is not None and pack_matches(
                     rel.title, ident["title"] or "", ident["season"], ident.get("alt_titles") or (),
                     strict=no_id):
@@ -603,9 +654,9 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             unfit += 1
             drop(rel, "another resolution by its name")
             continue
-        if fit and language_tags(rel.title, ident["title"]) != own_lang:
+        if fit and not english_kept(rel.title, ident["title"], own_lang):
             unfit += 1
-            drop(rel, "other language words in its name")
+            drop(rel, "no English sound or burned-in subtitles by its name")
             continue
         if fit and not fit.donor and src_res and rel.resolution == src_res and picture_kept(rel, row) is False:
             unfit += 1
@@ -1014,7 +1065,7 @@ def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: in
         if not _same_show(rel, ident):
             continue
         if (title and own_group and own_group in _dash_words(rel.title)
-                and _matches(rel.title, ident, getattr(rel, "no_id", False))
+                and _matches(rel.title, ident, getattr(rel, "no_id", False), getattr(rel, "imdb", None))
                 and edition_of(rel.title, title) == own_ed
                 and language_tags(rel.title, title) == own_lang):
             tier = 0
@@ -1323,7 +1374,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     def searched():
         """The one search of this qualify, shared by the exact-NZB and restore steps."""
         if not memo:
-            memo.append(_search(indexers, identity(row)))
+            memo.append(_search(indexers, identity(row), _enough_for(row, identity(row))))
         return memo[0]
 
     pack_memo: list = []

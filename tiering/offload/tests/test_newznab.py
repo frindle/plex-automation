@@ -192,6 +192,66 @@ def test_one_failing_indexer_is_skipped():
         bad.close()
 
 
+def _two(first, second):
+    return nz.NewznabClient([nz.Indexer("one", first.url, "nzkey"), nz.Indexer("two", second.url, "nzkey")])
+
+
+def test_primary_answers_backup_is_never_asked():
+    a = FakeNewznab({"g1": {"title": "Movie.2020.1080p-A", "nzb": b"x"}})
+    b = FakeNewznab({"g2": {"title": "Movie.2020.1080p-B", "nzb": b"x"}})
+    try:
+        res = _two(a, b).search(title="Movie")
+    finally:
+        a.close()
+        b.close()
+    assert [r.title for r in res] == ["Movie.2020.1080p-A"] and not b.queries
+    assert not res.partial and res.failed == 0
+
+
+def test_primary_fails_backup_is_asked_and_result_is_partial():
+    a, b = FakeNewznab({}), FakeNewznab({"g2": {"title": "Movie.2020.1080p-B", "nzb": b"x"}})
+    a.fail = True
+    try:
+        res = _two(a, b).search(title="Movie")
+    finally:
+        a.close()
+        b.close()
+    assert [r.title for r in res] == ["Movie.2020.1080p-B"] and res.partial and res.failed == 1
+
+
+def test_primary_without_what_enough_wants_falls_through_to_backup():
+    a = FakeNewznab({"g1": {"title": "Movie.2020.720p-A", "nzb": b"x"}})
+    b = FakeNewznab({"g2": {"title": "Movie.2020.2160p-B", "nzb": b"x"}})
+    try:
+        res = _two(a, b).search(title="Movie", enough=lambda r: any(x.resolution == 2160 for x in r))
+    finally:
+        a.close()
+        b.close()
+    assert sorted(r.title for r in res) == ["Movie.2020.2160p-B", "Movie.2020.720p-A"]
+    assert not res.partial and b.queries
+
+
+def test_primary_empty_asks_backup():
+    a, b = FakeNewznab({}), FakeNewznab({"g2": {"title": "Movie.2020.1080p-B", "nzb": b"x"}})
+    try:
+        res = _two(a, b).search(title="Movie")
+    finally:
+        a.close()
+        b.close()
+    assert len(res) == 1 and b.queries
+
+
+def test_every_asked_indexer_failing_still_raises():
+    a, b = FakeNewznab({}), FakeNewznab({})
+    a.fail = b.fail = True
+    try:
+        with pytest.raises(nz.NewznabError):
+            _two(a, b).search(title="Movie")
+    finally:
+        a.close()
+        b.close()
+
+
 def test_no_indexers_is_an_error_not_an_empty_list():
     with pytest.raises(nz.NewznabError):
         nz.NewznabClient([]).search(title="x")
@@ -245,8 +305,8 @@ def test_an_indexers_own_search_cap_skips_only_that_indexer():
     try:
         c = nz.NewznabClient([nz.Indexer("one", s1.url, "nzkey"),
                               nz.Indexer("two", s2.url, "nzkey", search_budget=1)], search_budget=5)
-        first = c.search(title="Movie", imdb_id="tt1")
-        second = c.search(title="Movie", imdb_id="tt1")
+        first = c.search(title="Movie", imdb_id="tt1", enough=lambda r: False)
+        second = c.search(title="Movie", imdb_id="tt1", enough=lambda r: False)
     finally:
         s1.close()
         s2.close()
@@ -263,7 +323,7 @@ def test_a_skipped_indexer_is_logged_once_by_its_place_not_its_name(caplog):
                               nz.Indexer("hidden-name", s2.url, "nzkey", search_budget=1)], search_budget=5)
         with caplog.at_level("WARNING", logger=nz.log.name):
             for _ in range(3):
-                c.search(title="Movie", imdb_id="tt1")
+                c.search(title="Movie", imdb_id="tt1", enough=lambda r: False)
     finally:
         s1.close()
         s2.close()
@@ -412,3 +472,35 @@ def test_nzb_named_resolution(names, head, res):
 
 def test_nzb_named_resolution_of_no_nzb_is_zero():
     assert nz.nzb_named_resolution(b"not xml") == 0
+
+
+def test_accented_titles_match_plain_release_names():
+    """Release names are ASCII: "The Protégé" is "The.Protege", "Pokémon" is "Pokemon" (12-19: the
+    library scan found nothing for "The Protégé (2021)" while its releases were listed)."""
+    assert nz.title_matches("The.Protege.2021.1080p.BluRay.x264-GRP", "The Protégé", 2021)
+    assert nz.title_matches("Pokemon.Detective.Pikachu.2019.2160p.WEB-DL", "Pokémon Detective Pikachu", 2019)
+    assert nz.title_matches("Amelie.2001.1080p.BluRay", "Amélie", 2001)
+    assert nz.title_matches("Les.Miserables.2012.1080p", "Les Misérables", 2012)
+    assert nz.title_matches("Shogun.2024.S01E01.2160p.WEB", "Shōgun (2024)", None, 1, 1)
+    assert nz.title_matches("Aeon.Flux.2005.1080p", "Æon Flux", 2005)
+    assert not nz.title_matches("The.Protege.Returns.2021.1080p", "The Protégé", 2021)
+
+
+def test_a_listing_keeps_its_imdb_attribute():
+    ix = nz.Indexer("x", "http://x", "k")
+    raw = ('<?xml version="1.0"?><rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>'
+           '<item><title>Terrifier.2016.2160p.UHD.BluRay.REMUX-GRP</title><guid>g1</guid>'
+           '<newznab:attr name="size" value="5"/><newznab:attr name="imdb" value="4281724"/></item>'
+           '<item><title>Terrifier.2016.1080p</title><guid>g2</guid><newznab:attr name="imdb" value="tt0004281"/></item>'
+           '<item><title>Other.2016.1080p</title><guid>g3</guid><newznab:attr name="imdb" value="0000000"/></item>'
+           '</channel></rss>').encode()
+    rels = nz.NewznabClient([ix])._parse(ix, raw)
+    assert [r.imdb for r in rels] == [4281724, 4281, None]
+
+
+def test_a_year_off_by_up_to_the_slack_matches_only_with_it():
+    assert not nz.title_matches("Terrifier.2016.2160p.UHD.BluRay.REMUX-GRP", "Terrifier", 2018)
+    assert nz.title_matches("Terrifier.2016.2160p.UHD.BluRay.REMUX-GRP", "Terrifier", 2018, year_slack=2)
+    assert not nz.title_matches("Terrifier.2015.2160p.UHD.BluRay.REMUX-GRP", "Terrifier", 2018, year_slack=2)
+    assert not nz.title_matches("Terrifier.2.2016.2160p", "Terrifier", 2018, year_slack=2)
+    assert not nz.title_matches("Terrifier.2160p.UHD.BluRay", "Terrifier", 2018, year_slack=2)

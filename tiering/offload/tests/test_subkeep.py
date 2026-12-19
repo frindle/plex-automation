@@ -267,3 +267,36 @@ def test_scan_feeds_the_tap_every_block_in_order(tmp_path):
     finally:
         tap.close()
     assert subkeep.load(side, starts[2], starts[9], SHA)[1] == expected(starts, 2, 9)
+
+
+@pytest.mark.parametrize("step", [1, 7, 1000])
+def test_an_mp4_keeps_every_byte_beside_the_video_samples_and_gives_them_back(tmp_path, step):
+    data = bytes(range(256)) * 4
+    lo, hi, spans = 100, 900, [(90, 20), (300, 50), (351, 9), (880, 40)]
+    p = str(tmp_path / "keep")
+    t = subkeep.KeepTap(lo, hi, spans, p)
+    for off in range(0, len(data), step):
+        t.feed(off, data[off:off + step])
+    assert "error" not in t.commit("ab" * 32)
+    k = subkeep.load(p, 120, 880, "ab" * 32)
+    assert k.read(120, 300) == data[120:300] and k.read(350, 351) == data[350:351]
+    assert k.read(360, 880) == data[360:880]
+    with pytest.raises(ValueError):
+        k.read(299, 301)  # a video byte
+    with pytest.raises(ValueError):
+        subkeep.load(p, 50, 880)
+
+
+def test_covers_subs_reads_only_the_header_and_the_sha(tmp_path):
+    data, starts = make_mkv([30_000] * 12)
+    keep(tmp_path, data, starts[2], starts[9])  # .subs-x, one subtitle track
+    stub = str(tmp_path / "stub.mkv")
+    assert subkeep.covers_subs(stub, "x", SHA, 1)
+    assert not subkeep.covers_subs(stub, "x", SHA, 2)  # ours has more subtitle tracks than were kept
+    assert not subkeep.covers_subs(stub, "x", "cd" * 32, 1)  # kept for another file
+    assert not subkeep.covers_subs(stub, "y", SHA, 0)  # nothing kept
+    assert not subkeep.covers_subs(None, "x", SHA, 0)
+    k = subkeep.KeepTap(0, 4, [], subkeep.path_for(stub, "m"))
+    k.feed(0, b"abcd")
+    assert "error" not in k.commit(SHA)
+    assert subkeep.covers_subs(stub, "m", SHA, 9)  # an MP4 keeps every byte but the video samples

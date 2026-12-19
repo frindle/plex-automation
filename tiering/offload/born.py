@@ -1,0 +1,226 @@
+"""Born-offloaded import (pilot): a movie release found through usenet is imported straight into
+the offloaded state. Only its head and tail are downloaded; the middle stays on usenet, served by
+tierfs through AltMount. `python -m offload.born --nzb PATH --movie-id N [--dry-run]`.
+
+1. the NZB is checked before anything is downloaded: either one posted media file (an `.mkv`, or
+   a name that does not say) or a RAR volume set (AltMount streams stored RARs; a passworded one
+   is refused after a peek at the first volume), with only small extras (nfo, srr, sfv, subtitles,
+   a sample, par2) beside it; no 7z, zip or numbered splits, no two media files; and every
+   article STATed;
+2. `substitute._build` with no old row imports it, writes the stub and a pending manifest marked
+   `born`, probes the stub (`stitch.rebuild_blockers`: MKV, one AVC, HEVC or AV1 video track, an
+   encoder for each sound track, cues) and links it into the movie's folder; a failed probe
+   discards the import and everything made for it;
+   A movie that has a file is upgraded in place when that file is a tiering row: the ordinary
+   swap (`_build(..., nohash=True)`), same probe, no hash; the old file is kept for the grace days
+   (`substitute._unproven`). Kept identity check: `name_change` (same Plex item). Skipped: none
+   else in `_build` assumes the same release or quality.
+3. `_complete` asks Radarr to rescan the movie (the same RescanMovie a substitute sends).
+4. The upgraded file keeps the old name, so Radarr's moviefile would still show the old quality.
+   After a good import `_set_quality` sends its own RescanMovie (queued behind the one above),
+   waits for it, then writes the release's quality (the `--release-json` file, or the NZB's
+   `.json` sidecar) onto the moviefile. A failure there ends the run with 3.
+
+The middle is not hashed unless TIERING_BORN_HASH=1 (see `substitute.born_hash`). Movies only.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import logging
+import os
+import re
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+from . import ops, paths, register, state as st, substitute as sub
+
+log = logging.getLogger(__name__)
+
+_RAR = re.compile(r"\.(?:rar|r\d{2,3})$", re.I)  # .rar, .part01.rar, .r00
+_OTHER_ARCHIVE = re.compile(r"\.(?:7z|zip|\d{3})$", re.I)  # AltMount is not proven on these here
+_EXTRAS = (".nfo", ".srr", ".sfv", ".txt", ".jpg", ".jpeg", ".png", ".url", ".srt", ".idx", ".sub")
+_SAMPLE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])", re.I)
+
+
+def _names(raw: bytes) -> list[str]:
+    """The posted file names of an NZB; ET.ParseError if it is not one."""
+    names = []
+    for _, el in ET.iterparse(io.BytesIO(raw), events=("end",)):
+        if el.tag.rsplit("}", 1)[-1] == "file":
+            subj = el.get("subject") or ""
+            q = re.search(r'"([^"]+)"', subj)
+            names.append(q.group(1) if q else subj)
+            el.clear()
+    return names
+
+
+def reject(raw: bytes) -> str | None:
+    """Why this NZB is not taken, or None. Reads only the NZB: nothing is downloaded."""
+    try:
+        names = _names(raw)
+    except ET.ParseError:
+        return "not an NZB"
+    data = [n.strip() for n in names if ".par2" not in n.lower()]
+    if any(_OTHER_ARCHIVE.search(n) for n in data):
+        return "7z, zip or numbered parts"
+    rars = [n for n in data if _RAR.search(n)]
+    rest = [n for n in data if n not in rars and not _SAMPLE.search(n)]  # a sample is ignored
+    rest = [n for n in rest if os.path.splitext(n)[1].lower() not in _EXTRAS]
+    if rars:
+        return "RAR parts with other files" if rest else None
+    data = rest
+    if len(data) != 1:
+        return f"{len(data)} posted files, not one"
+    ext = os.path.splitext(data[0])[1].lower()
+    if ext not in (".mkv", ""):  # no extension: obfuscated; the imported name is checked again
+        return f"{ext} is not .mkv"
+    return None
+
+
+def born_import(db, raw: bytes, title: str, movie: dict, pairs, d: sub.Deps, *, apply=True) -> ops.Result:
+    """Check the NZB and, unless `apply` is off, import it into `movie`'s folder (Radarr's movie
+    record). The Result's reason says what was done, or why not."""
+    why = reject(raw)
+    if why:
+        return ops.Result(False, None, 0, f"rejected: {why}")
+    if d.peek and any(_RAR.search(n) for n in _names(raw)):
+        if d.peek(raw) == "encrypted":  # "unknown" goes on: the peek fails open
+            return ops.Result(False, None, 0, "rejected: passworded RAR")
+    got = d.stat_raw(raw)  # qualify.stat_nzb_bytes: every article, on every provider
+    if got != "ok":
+        return ops.Result(False, None, 0, f"rejected: articles {got}")
+    folder = register.map_path(str(movie.get("path") or ""), pairs)
+    if not folder:
+        return ops.Result(False, None, 0, "the movie has no folder")
+    old = None
+    if movie.get("hasFile"):  # upgraded in place: the tiering row that is its file is swapped
+        lib = register.map_path(str((movie.get("movieFile") or {}).get("path") or ""), pairs)
+        old = st.by_path(db, lib) if lib else None
+        if old is None:
+            return ops.Result(False, None, 0, "the movie's file is not a tiering row")
+        if old["state"] not in ("offloaded", "failed", "whole"):
+            return ops.Result(False, old["state"], 0, f"the movie's row is {old['state']}, not swappable")
+    if not apply:
+        if old:
+            return ops.Result(True, None, 0, f"would upgrade {old['id']} with {title} and rescan movie {movie.get('id')}")
+        return ops.Result(True, None, 0, f"would import {title} into {folder} and rescan movie {movie.get('id')}")
+    if old:
+        with ops._id_lock(db, old["id"]) as mine:
+            if not mine:
+                return ops.Result(False, None, 0, ops._BUSY)
+            res = sub._build(db, old["id"], {"title": title, "source": "born", "path": None, "nzb": raw},
+                             d, nohash=True)
+        return ops.Result(res.ok, "offloaded" if res.ok else None, 0,
+                          f"upgraded {old['id']}" if res.ok else res.reason)
+    id = ops.new_id(db)
+    facts = {"title": movie.get("title"), "year": movie.get("year"), "imdb_id": movie.get("imdbId"),
+             "kind": "movie"}
+    pick = {"title": title, "source": "born", "path": None, "nzb": raw}
+    with ops._id_lock(db, id) as mine:
+        if not mine:
+            return ops.Result(False, None, 0, ops._BUSY)
+        res = sub._build(db, id, pick, d, born={"dir": folder, "row": facts})
+    return ops.Result(res.ok, "offloaded" if res.ok else None, 0, f"imported as {id}" if res.ok else res.reason)
+
+
+_DONE = ("completed", "failed", "aborted")
+
+
+def _set_quality(c, movie_id: int, rel: dict, sleep, clock, timeout: float = 600.0, every: float = 5.0) -> str | None:
+    """Rescan the movie, wait for that command, then put `rel`'s non-empty values on its moviefile.
+    None when done, else a short reason (no titles or paths)."""
+    try:
+        cid = (c.post("/api/v3/command", {"name": "RescanMovie", "movieId": movie_id}) or {}).get("id")
+        if cid is None:
+            return "rescan command not accepted"
+        end = clock() + timeout
+        while True:
+            status = (c.get(f"/api/v3/command/{cid}") or {}).get("status")
+            if status in _DONE:
+                break
+            if clock() >= end:
+                return "rescan timed out"
+            sleep(every)
+        if status != "completed":
+            return f"rescan {status}"
+        fid = (c.get(f"/api/v3/movie/{movie_id}").get("movieFile") or {}).get("id")  # a rescan can change it
+        if fid is None:
+            return "the movie has no file after the rescan"
+        mf = c.get(f"/api/v3/moviefile/{fid}")
+        mf.update({k: v for k, v in rel.items() if v})
+        c.put(f"/api/v3/moviefile/{fid}", mf)
+        log.info("movie %s: quality set to %s", movie_id, (mf.get("quality") or {}).get("quality", {}).get("name"))
+    except (register.ArrError, AttributeError, TypeError) as ex:
+        return f"{type(ex).__name__} {ex}" if isinstance(ex, register.ArrError) else "unexpected Radarr answer"
+    return None
+
+
+def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=time.monotonic) -> int:
+    ap = argparse.ArgumentParser(prog="offload.born", description=__doc__.split("\n")[0])
+    ap.add_argument("--nzb", required=True)
+    ap.add_argument("--movie-id", type=int, required=True)
+    ap.add_argument("--radarr", type=int, default=0,
+                    help="index in TIERING's RADARR_URL list; movie ids are per instance")
+    ap.add_argument("--release-json", help="Radarr release fields (quality, releaseGroup) for the moviefile; "
+                    "default: the NZB's .json sidecar")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(sys.argv[1:] if argv is None else argv)
+    e = os.environ if env is None else env
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        from . import runner, wiring
+        cfg = runner.Config.from_env(env)
+        d = deps or wiring.substitute_deps(cfg, env)
+        if radarrs is None:
+            radarrs = register.clients_from_env(e)[0]
+        if not 0 <= args.radarr < len(radarrs):
+            log.error("--radarr %s: %d Radarr instance(s) configured", args.radarr, len(radarrs))
+            return 2
+        radarrs = [radarrs[args.radarr]]  # the lookup and the rescan both go to this one
+        if deps is None:
+            from . import notify
+            d.notify = notify.notify_from_env(env=e, radarrs=radarrs, sonarrs=[])
+        pairs = paths.parse_path_map(e.get("TIERING_ARR_PATH_MAP") or "")
+        raw = ops._read_restore_nzb(args.nzb)
+        db = st.open_db(cfg.db)
+    except Exception as ex:  # noqa: BLE001  # a setting or file that cannot be read
+        log.error("settings: %s: %s", type(ex).__name__, ex)
+        return 2
+    movie = None
+    for c in radarrs:
+        try:
+            movie = c.get(f"/api/v3/movie/{args.movie_id}")
+            break
+        except register.ArrError as ex:
+            log.warning("movie lookup failed: %s", ex)
+    if not movie:
+        log.error("no Radarr knows movie %s", args.movie_id)
+        return 2
+    title = re.sub(r"\.nzb(\.gz)?$", "", os.path.basename(args.nzb), flags=re.I)
+    res = born_import(db, raw, title, movie, pairs, d, apply=not args.dry_run)
+    log.info("%s%s", "dry run: " if args.dry_run else "", res.reason)
+    if not res.ok:
+        return 1
+    if args.dry_run:
+        return 0
+    rj = args.release_json or re.sub(r"\.nzb(\.gz)?$", "", args.nzb, flags=re.I) + ".json"
+    try:
+        with open(rj) as f:
+            rel = json.load(f)
+        if not isinstance(rel, dict):
+            raise ValueError
+    except (OSError, ValueError):  # missing or unreadable: the import still counts
+        log.warning("quality: no usable release file; quality not set")
+        return 0
+    why = _set_quality(radarrs[0], args.movie_id, rel, sleep, clock)
+    if why:
+        log.error("movie %s imported, quality not set: %s", args.movie_id, why)
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

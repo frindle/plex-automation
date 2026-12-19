@@ -266,3 +266,34 @@ def test_single_provider_checks_the_primary_alone(env):
     assert by == {"Bravo": ["missing_segments_primary"], "Charlie": ["no_restore_path"]}
     assert env.sec.stats == 0
     assert env.state.rows[f"{0:016x}"]["last_stat_ok_ts"] == DAY15
+
+
+def test_only_checks_the_named_rows_and_leaves_the_report(tmp_path):
+    e = Env(tmp_path, ["a", "b"])
+    first = sorted(e.state.rows)[0]
+    e.run(only={first}, monthly=False)
+    assert e.state.get(None, first).get("last_check_ts") == DAY15
+    assert all(r.get("last_check_ts") is None for k, r in e.state.rows.items() if k != first)
+    assert not os.path.exists(e.report)  # the nightly report stays the whole set's
+
+
+@pytest.mark.parametrize("bad", [False, True])
+def test_a_stored_alternative_a_swap_found_junk_is_replaced(tmp_path, bad):
+    # 12-19: a planned alternative AltMount cannot open stayed the restore path forever; a swap now marks it
+    # (substitute.DURABLE_REFUSALS) and the weekly check searches past it
+    e = Env(tmp_path, ["Alpha"])
+    try:
+        rid = f"{0:016x}"
+        n2 = nz.archive_nzb(make_nzb(["alt-Alpha@t"]), str(tmp_path / "arch"), "Alpha.2020.1080p.WEB-DL-ALT")
+        e.state.rows[rid]["nzb_path2"] = n2
+        if bad:
+            e.state.kv[f"substitute_bad:{rid}"] = [n2]
+        promote = e.run()
+        row = e.state.rows[rid]
+        if not bad:
+            assert promote == [] and "stored alternative" in row["restore_note"]
+        else:  # the only other upload is the junk one: searched past, none left
+            assert [r["promote_reasons"] for r in promote] == [["no_restore_path"]]
+            assert row["nzb_path2"] is None and row["restore_score"] == 0
+    finally:
+        e.close()

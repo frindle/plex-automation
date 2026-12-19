@@ -1,0 +1,997 @@
+"""The live rebuild of a lost stretch of an MP4 (stitch.py does Matroska).
+
+A viewer's player holds the original's moov: every video sample keeps its offset, its size, its decode
+and display time. So the rebuild re-encodes the stretch's pictures from another release into exactly
+the original's slots: the same frame order (each GOP from a sync sample to the next one is one IDR
+encode whose frame types follow the original's, forced with the x264/x265 command line's qpfile), each
+frame no bigger than its slot (the QP raised frame by frame until it fits) and padded to it with a
+filler NAL. Everything else in the punched range (sound, subtitles, boxes) the offload kept byte for
+byte beside the stub (subkeep.KeepTap); the rebuild puts it back unchanged.
+"""
+from __future__ import annotations
+
+import bisect
+import concurrent.futures as cf
+import math
+import os
+import re
+import struct
+import subprocess
+import threading
+import time
+from fractions import Fraction
+from types import SimpleNamespace
+
+from . import stitch as sx
+from . import subkeep
+
+AVC, HEVC = "V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"
+CODEC = {b"avc1": AVC, b"avc3": AVC, b"hvc1": HEVC, b"hev1": HEVC, b"dvh1": HEVC, b"dvhe": HEVC, b"av01": "V_AV1"}
+KIND = {b"vide": 1, b"soun": 2, b"subt": 17, b"text": 17, b"sbtl": 17}
+MAX_GOP = 600  # frames; a longer GOP is one encode too long to hold
+MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen (a plain b: dropped)
+LATE_QP = 40  # but a P or B under this QP takes bigger QP jumps first: soft frames look better than a frozen picture
+SPREAD_PASS = 6  # from this encode a frame still too big freezes the rest of its GOP: a freeze can push the frames after it over
+LATE_BUMP = 2  # from the fifth encode, while any frame is too big, every other frame's QP also rises this much: one frame's raise
+# makes the frames that refer to it bigger, so frames once in their slots went over one after another (lab 1815: 1-26 new ones a
+# pass, then 179 and 118 frames frozen); a GOP-wide raise shrinks them all together, so nothing a raise touches grows
+LATE_NEAR = 0.8  # ...but only frames within 20% of their slot, never the I or an anchor frozen frames copy: lab 1836 raised the I
+# five times to 16% of its slot, and frames frozen on a picture that soft no longer fit at QP 51 (B35 244 bytes, slot 129)
+HARD_PASSES = 9  # then a plain b still too big is dropped (filler only); anything else fails the GOP
+ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is hung, not slow: a failed encode, tried again
+FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
+JOBS = 2  # GOPs encoded side by side
+CHUNK_S = 30
+MAX_HELD = 8  # pictures a decoder drops after the stretch (RASL after the CRA marked BLA): the last rebuilt frame is held for them
+MAX_HELD_S = 0.34  # and for no longer than this
+# HEVC open-GOP rebuilds: on since the fit loop stopped freezing them (labs 1815/1836/1853); TIERING_MP4_OPEN_GOP=0 turns them off
+OPEN_GOP = os.environ.get("TIERING_MP4_OPEN_GOP", "1").strip() == "1"
+
+
+# ---------------------------------------------------------------- boxes
+
+def _kids(b, lo, hi):
+    pos = lo
+    while pos + 8 <= hi:
+        sz, typ = struct.unpack_from(">I4s", b, pos)
+        hl = 8
+        if sz == 1:
+            sz, hl = struct.unpack_from(">Q", b, pos + 8)[0], 16
+        elif sz == 0:
+            sz = hi - pos
+        if sz < hl or pos + sz > hi:
+            raise ValueError("box %r runs past its parent" % typ)
+        yield typ, pos + hl, pos + sz
+        pos += sz
+
+
+def _find(b, lo, hi, path):
+    for typ, a, z in _kids(b, lo, hi):
+        if typ == path[0]:
+            return (a, z) if len(path) == 1 else _find(b, a, z, path[1:])
+    return None
+
+
+def top_boxes(f, size):
+    """[(type, position, header length, size)] of the file's top-level boxes"""
+    out, pos = [], 0
+    while pos + 8 <= size:
+        f.seek(pos)
+        h = f.read(16)
+        sz, typ = struct.unpack(">I4s", h[:8])
+        hl = 8
+        if sz == 1:
+            sz, hl = struct.unpack(">Q", h[8:16])[0], 16
+        elif sz == 0:
+            sz = size - pos
+        if sz < hl or pos + sz > size:
+            raise ValueError("top-level box %r runs past the file" % typ)
+        out.append((typ, pos, hl, sz))
+        pos += sz
+        if len(out) > 10000:
+            raise ValueError("more than 10000 top-level boxes")
+    return out
+
+
+def _samples(b, sa, sz_):
+    """(sizes, offsets, decode times, display times, sync indexes) of one stbl, in decode order"""
+    g = lambda n: _find(b, sa, sz_, [n])  # noqa: E731
+    s = g(b"stsz")
+    if s:
+        ssize, cnt = struct.unpack_from(">II", b, s[0] + 4)
+        sizes = list(struct.unpack_from(">%dI" % cnt, b, s[0] + 12)) if ssize == 0 else [ssize] * cnt
+    else:
+        s = g(b"stz2")
+        fs, cnt = b[s[0] + 7], struct.unpack_from(">I", b, s[0] + 8)[0]
+        if fs == 16:
+            sizes = list(struct.unpack_from(">%dH" % cnt, b, s[0] + 12))
+        elif fs == 8:
+            sizes = list(b[s[0] + 12:s[0] + 12 + cnt])
+        else:
+            sizes = [(b[s[0] + 12 + i // 2] >> (4 if i % 2 == 0 else 0)) & 15 for i in range(cnt)]
+    co = g(b"stco")
+    big = co is None
+    if big:
+        co = g(b"co64")
+    nc = struct.unpack_from(">I", b, co[0] + 4)[0]
+    chunks = struct.unpack_from(">%d%s" % (nc, "Q" if big else "I"), b, co[0] + 8)
+    sc = g(b"stsc")
+    ne = struct.unpack_from(">I", b, sc[0] + 4)[0]
+    runs = [struct.unpack_from(">III", b, sc[0] + 8 + 12 * i) for i in range(ne)]
+    offs, si = [], 0
+    for r, (fc, spc, _d) in enumerate(runs):
+        lc = runs[r + 1][0] - 1 if r + 1 < len(runs) else nc
+        for c in range(fc - 1, lc):
+            o = chunks[c]
+            for _ in range(spc):
+                if si >= cnt:
+                    break
+                offs.append(o)
+                o += sizes[si]
+                si += 1
+    if len(offs) != cnt:
+        raise ValueError("stsc/stco name %d samples of %d" % (len(offs), cnt))
+    st = g(b"stts")
+    ne = struct.unpack_from(">I", b, st[0] + 4)[0]
+    dts, t = [], 0
+    for i in range(ne):
+        c, d = struct.unpack_from(">II", b, st[0] + 8 + 8 * i)
+        for _ in range(c):
+            dts.append(t)
+            t += d
+    dts = dts[:cnt]
+    if len(dts) != cnt:
+        raise ValueError("stts names %d samples of %d" % (len(dts), cnt))
+    cts = list(dts)
+    ct = g(b"ctts")
+    if ct:
+        v = b[ct[0]]
+        ne = struct.unpack_from(">I", b, ct[0] + 4)[0]
+        i0 = 0
+        for i in range(ne):
+            c, o = struct.unpack_from(">Ii" if v == 1 else ">II", b, ct[0] + 8 + 8 * i)
+            if v == 0 and o >= 1 << 31:
+                o -= 1 << 32  # a signed offset in a version 0 box (some muxers)
+            for k in range(i0, min(i0 + c, cnt)):
+                cts[k] += o
+            i0 += c
+    ss = g(b"stss")
+    if ss:
+        n = struct.unpack_from(">I", b, ss[0] + 4)[0]
+        sync = sorted(x - 1 for x in struct.unpack_from(">%dI" % n, b, ss[0] + 8))
+    else:
+        sync = list(range(cnt))
+    return sizes, offs, dts, cts, sync
+
+
+class Mp4Layout:
+    """An MP4's moov: the tracks, and the video track's samples in decode order (offset, size, decode and
+    display ticks, sync). Times are the samples' own, before any edit list: the plan measures the one
+    offset to ffmpeg's clock (clock_delta). Attributes the Matroska side has and an MP4 lacks are empty."""
+
+    cue_refs, cues_crc, seg, first_cluster = [], None, 0, 0
+
+    def __init__(self, path):
+        self.f, self.size = sx._open_ro(path)
+        try:
+            self._load()
+        except Exception:
+            self.f.close()
+            raise
+
+    def _read(self, pos, n):
+        self.f.seek(pos)
+        return self.f.read(n)
+
+    def _load(self):
+        tb = top_boxes(self.f, self.size)
+        if any(x[0] in (b"moof", b"mfra") for x in tb):
+            raise sx.Unsupported("fragmented mp4")
+        mv = [x for x in tb if x[0] == b"moov"]
+        if len(mv) != 1:
+            raise sx.Unsupported("%d moov boxes" % len(mv))
+        self.moov = (mv[0][1], mv[0][1] + mv[0][3])
+        self.mdats = [(x[1] + x[2], x[1] + x[3]) for x in tb if x[0] == b"mdat"]
+        b = self._read(mv[0][1] + mv[0][2], mv[0][3] - mv[0][2])
+        if len(b) != mv[0][3] - mv[0][2]:
+            raise ValueError("moov cut short")
+        self.end = self.size
+        self.tracks, self.vtrack, vs = {}, None, None
+        for typ, a, z in _kids(b, 0, len(b)):
+            if typ != b"trak":
+                continue
+            th = _find(b, a, z, [b"tkhd"])
+            tid = struct.unpack_from(">I", b, th[0] + (20 if b[th[0]] == 1 else 12))[0]
+            h = _find(b, a, z, [b"mdia", b"hdlr"])
+            kind = KIND.get(bytes(b[h[0] + 8:h[0] + 12]), 0)
+            md = _find(b, a, z, [b"mdia", b"mdhd"])
+            ts = struct.unpack_from(">I", b, md[0] + (20 if b[md[0]] == 1 else 12))[0]
+            sa, sz_ = _find(b, a, z, [b"mdia", b"minf", b"stbl"])
+            sd = _find(b, sa, sz_, [b"stsd"])
+            ents = list(_kids(b, sd[0] + 8, sd[1]))
+            four = bytes(b[ents[0][1] - 4:ents[0][1]]) if ents else b"????"
+            t = dict(number=tid, type=kind, codec=CODEC.get(four, "mp4:" + four.decode("latin1")) if kind == 1
+                     else "mp4:" + four.decode("latin1"), lang="und", private=b"", timescale=ts,
+                     entries=len(ents), edits=self._edits(b, a, z))
+            if kind == 1 and ents:
+                e = ents[0]
+                t["w"], t["h"] = struct.unpack_from(">HH", b, e[1] + 24)
+                for k, ca, cz in _kids(b, e[1] + 78, e[2]):
+                    if k in (b"avcC", b"hvcC", b"av1C"):
+                        t["private"] = bytes(b[ca:cz])
+            self.tracks[tid] = t
+            if kind == 1:
+                if self.vtrack is not None:
+                    raise sx.Unsupported("more than one video track")
+                self.vtrack, vs = tid, (sa, sz_, b)
+        if self.vtrack is None:
+            raise sx.Unsupported("no video track")
+        sa, sz_, b = vs
+        self.sizes, self.offs, self.dts, self.cts, self.sync = _samples(b, sa, sz_)
+        vt = self.tracks[self.vtrack]
+        self.timescale = vt["timescale"]
+        self.scale = sx.NS / self.timescale  # ns per tick, as MkvLayout's
+        n = len(self.sizes)
+        self.duration = (self.dts[-1] + (self.dts[-1] - self.dts[-2] if n > 1 else 0)) if n else 0
+        self.syncset = set(self.sync)
+
+    @staticmethod
+    def _edits(b, a, z):
+        e = _find(b, a, z, [b"edts", b"elst"])
+        if not e:
+            return []
+        v = b[e[0]]
+        n = struct.unpack_from(">I", b, e[0] + 4)[0]
+        fmt, w = (">QqI", 20) if v == 1 else (">IiI", 12)
+        return [struct.unpack_from(fmt, b, e[0] + 8 + w * i)[:2] for i in range(n)]
+
+    def vcues(self):
+        """[(display ticks, offset)] of the video's sync samples, as MkvLayout's cue clusters"""
+        return [(self.cts[i], self.offs[i]) for i in self.sync]
+
+    def index_at(self, pos):
+        """decode index of the video sample at offset pos"""
+        i = bisect.bisect_left(self.offs, pos)
+        if i >= len(self.offs) or self.offs[i] != pos:
+            raise sx.OrigRefuse("no video sample starts at %d" % pos)
+        return i
+
+    def spans(self, lo, hi):
+        """[(offset, size)] of the video samples inside [lo, hi), in file order"""
+        i, j = bisect.bisect_left(self.offs, lo), bisect.bisect_left(self.offs, hi)
+        return [(self.offs[k], self.sizes[k]) for k in range(i, j)]
+
+
+def is_mp4(path) -> bool:
+    f, _size = sx._open_ro(path)
+    with f:
+        head = f.read(16)
+    return head[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip")
+
+
+# ---------------------------------------------------------------- what the offload checks
+
+def frame_types(lay, D):
+    """(display rank of each sample of D, {rank: x264/x265 qpfile type}) for one GOP D (decode indexes from
+    its sync sample). A sample shown after all earlier ones is an anchor (I at the sync sample, else P); the
+    one coded right after an anchor is its referenced B, the rest plain b's. x265 keeps one B-ref per run and
+    x264 (at the preset's ref count) demotes a second, so a forced second B-ref would not keep its place."""
+    order = sorted(D, key=lambda i: lay.cts[i])
+    rank = {i: r for r, i in enumerate(order)}
+    ty, top, first = {}, None, False
+    for i in D:
+        r = rank[i]
+        if top is None or r > top:
+            ty[r] = "I" if i in lay.syncset else "P"
+            top, first = r, True
+        else:
+            ty[r] = "B" if first else "b"
+            first = False
+    return rank, ty
+
+
+def coded_order_ok(lay, D, rank, ty):
+    """x264 and x265 code each anchor, then its referenced B pictures, then the others, each group in display
+    order: the forced types give back the original's decode order only when it is that order"""
+    want, run = [], []
+    for r in range(len(D)):
+        if ty[r] in "IP":
+            want += [r] + sorted(x for x in run if ty[x] == "B") + sorted(x for x in run if ty[x] == "b")
+            run = []
+        else:
+            run.append(r)
+    return not run and want == [rank[i] for i in D]
+
+
+def _longest_run(ty):
+    """the most B frames between two anchors (ty: {display rank: type})"""
+    best = cur = 0
+    for r in range(len(ty)):
+        cur = 0 if ty[r] in "IP" else cur + 1
+        best = max(best, cur)
+    return best
+
+
+def _ps_type(codec, nal):
+    return nal[0] & 31 if codec == AVC else (nal[0] >> 1) & 63
+
+
+def _nal_types(m, i):
+    """NAL unit types of video sample i, read header by header"""
+    hevc = m.tracks[m.vtrack]["codec"] == HEVC
+    out, p, end = [], m.offs[i], m.offs[i] + m.sizes[i]
+    while p + 6 <= end and len(out) < 64:
+        h = m._read(p, 6)
+        n = int.from_bytes(h[:4], "big")
+        if n < 2 or p + 4 + n > end:
+            raise ValueError("a NAL unit runs past its sample")
+        out.append((h[4] >> 1) & 63 if hevc else h[4] & 31)
+        p += 4 + n
+    return out
+
+
+def _gop_why(m, k, nal=True):
+    """why GOP k (from sync sample k to the next) could not be encoded into its slots, or None. nal: read its
+    sync sample's NAL headers too (not on a stub, whose lost bytes read as zeros)"""
+    n = len(m.offs)
+    s = m.sync[k]
+    e = m.sync[k + 1] if k + 1 < len(m.sync) else n
+    hi_c = m.cts[e] if e < n else math.inf
+    if any(m.cts[i] < m.cts[s] for i in range(s, e)):
+        # HEVC: the leading pictures are rebuilt as RADL pictures of an IDR_W_RADL (x265 --radl). H.264 has no such
+        # picture: leading pictures after an IDR are invalid and after a non-IDR I they refer to pictures the rebuild lacks.
+        if m.tracks[m.vtrack]["codec"] != HEVC or not OPEN_GOP:
+            return "leading frames (open GOP)"
+        # the rebuilt IDR flushes the pictures before it: all of them must be shown before the first leading picture
+        if k and max(m.cts[m.sync[k - 1]:s]) >= min(m.cts[s:e]):
+            return "leading frames shown before the previous GOP's last"
+    if any(m.cts[i] >= hi_c for i in range(s, e)):
+        return "frames shown outside their GOP"
+    D = list(range(s, e))
+    rank, ty = frame_types(m, D)
+    if not coded_order_ok(m, D, rank, ty):
+        return "a frame order x264/x265 cannot make"
+    if _longest_run(ty) > 16:
+        return "more than 16 B frames in a row"
+    if not nal:
+        return None
+    t = _nal_types(m, s)
+    if (5 not in t) if m.tracks[m.vtrack]["codec"] == AVC else not any(16 <= x <= 21 for x in t):
+        return "a sync sample that is not an IDR/IRAP picture"
+    return None
+
+
+def _held_why(m, k):
+    """why k pictures a decoder will skip after the stretch cannot be held on the last rebuilt frame, or None. Their
+    samples keep their moov slots, so (unlike Matroska, where the rebuilt gap takes over their display times) the
+    viewer sees the last rebuilt frame for them."""
+    d = sorted(m.dts[i + 1] - m.dts[i] for i in range(len(m.dts) - 1))
+    held = k * d[len(d) // 2] / m.timescale if d else 0.0
+    if k > MAX_HELD or held > MAX_HELD_S:
+        return "%d leading pictures after the stretch would be skipped (%.2f s held; at most %d and %.2f s)" % (
+            k, held, MAX_HELD, MAX_HELD_S)
+    return None
+
+
+def _lead_after(m, i):
+    """how many samples right after sample i are shown before it (an open GOP's leading pictures); in a CRA's GOP
+    all of them are RASL or RADL, so this is the most a decoder would skip"""
+    n = len(m.cts)
+    j = i + 1
+    while j < n and m.cts[j] < m.cts[i]:
+        j += 1
+    return j - i - 1
+
+
+def _is_vfr(m):
+    """True when the video's decode-time steps are not (nearly) all one value"""
+    n = len(m.offs)
+    d = [m.dts[i + 1] - m.dts[i] for i in range(n - 1)]
+    dmed = sorted(d)[len(d) // 2]
+    return dmed <= 0 or sum(1 for x in d if abs(x - dmed) > max(1, dmed // 50)) > n // 1000 + 2
+
+
+def _timing_why(m):
+    """why the sample times cannot be mapped onto a replacement's frames, or None"""
+    if any(m.dts[i + 1] <= m.dts[i] for i in range(len(m.offs) - 1)):
+        return "decode times that do not increase"
+    return None
+
+
+def _pick_frames(T, fr):
+    """for each display rank (times T, ascending) the index of the nearest frame of a decode at rate fr that
+    starts at T[0]"""
+    return [max(0, round((t - T[0]) * fr)) for t in T]
+
+
+def blockers(path, lo=None, hi=None):
+    """Why a live rebuild could not fill a lost stretch of this MP4, or None when it can. With lo and hi
+    only the GOPs in the punched range [lo, hi) are read."""
+    try:
+        m = Mp4Layout(path)
+    except (sx.Unsupported, ValueError, struct.error, TypeError, IndexError, OSError) as e:
+        return "mp4 stitch cannot read (%s)" % (str(e)[:80] or type(e).__name__)
+    try:
+        vt = m.tracks[m.vtrack]
+        if vt["codec"] not in (AVC, HEVC):
+            return "video codec %s" % vt["codec"]
+        if vt["entries"] != 1:
+            return "%d video sample entries" % vt["entries"]
+        if not vt["private"]:
+            return "no avcC/hvcC"
+        pv = sx.parse_cp(vt["codec"], vt["private"])
+        if pv["nal_len"] != 4:
+            return "NAL length size %d" % pv["nal_len"]
+        sps = next((x for x in pv["nals"] if x and _ps_type(vt["codec"], x) == SPS[vt["codec"]]), None)
+        if sps is None:
+            return "no SPS in the sample entry"
+        if vt["codec"] == AVC:
+            if sx.h264_sps_info(sps).get("profile") not in (66, 77, 88, 100, 110):
+                return "H.264 profile other than 4:2:0 8/10-bit"
+        else:
+            f = sx.hevc_sps_fields(sps)
+            if f.get("chroma_format_idc") != 1 or f.get("bit_depth_luma") not in (8, 10):
+                return "HEVC other than 4:2:0 8/10-bit"
+        n = len(m.offs)
+        if n < 100 or len(m.sync) < 4:
+            return "too few samples or sync samples"
+        if any(m.offs[i + 1] < m.offs[i] + m.sizes[i] for i in range(n - 1)):
+            return "video samples out of decode order in the file"
+        if 0 in m.sizes:
+            return "empty video samples"
+        if sum(1 for _d, mt in vt["edits"] if mt != -1) > 1:
+            return "an edit list of more than one part"
+        why = _timing_why(m)
+        if why:
+            return why
+        gl = [b - a for a, b in zip(m.sync, m.sync[1:] + [n])]
+        if max(gl) > MAX_GOP:
+            return "a GOP of %d frames" % max(gl)
+        if lo is not None and not (m.moov[1] <= lo or m.moov[0] >= hi):
+            return "the moov lies inside the punched range"
+        worst = 0  # the most leading pictures after any sync sample: any of them can be the end of a lost stretch
+        for k, s in enumerate(m.sync):
+            if lo is not None and not (lo <= m.offs[s] <= hi):  # the GOP at hi: a rebuild ending there joins it
+                continue
+            why = _gop_why(m, k)
+            if why:
+                return why
+            if k and vt["codec"] == HEVC:
+                worst = max(worst, _lead_after(m, s))
+        return _held_why(m, worst) if worst else None  # once: it sorts every decode-time step
+    except (ValueError, struct.error, IndexError, sx.Unsupported) as e:
+        return "mp4 stitch cannot read (%s)" % (str(e)[:80] or type(e).__name__)
+    finally:
+        m.f.close()
+
+
+def keep_spans(path, lo, hi):
+    """[(offset, size)] of the video samples inside [lo, hi): KeepTap keeps every other byte there"""
+    m = Mp4Layout(path)
+    try:
+        return m.spans(lo, hi)
+    finally:
+        m.f.close()
+
+
+# ---------------------------------------------------------------- the rebuild
+
+PS = {AVC: (7, 8), HEVC: (32, 33, 34)}
+SPS, AUD = {AVC: 7, HEVC: 33}, {AVC: 9, HEVC: 35}
+DROP = {AVC: (6, 9), HEVC: (35, 39, 40)}  # SEI and access unit delimiters: our pictures carry none
+PRESET = {AVC: "veryfast", HEVC: "superfast"}  # 1080p on Unraid: 51-60 and 19-28 fps a pass (lab 1524)
+PRIM = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film", "bt2020"}
+TRC = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear", "bt2020-10", "bt2020-12", "smpte2084",
+       "arib-std-b67"}
+MATRIX = {"bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "bt2020nc", "bt2020c"}
+
+
+def _clock(path, lay, i):
+    """ffmpeg's time of a sample minus its own display time (s): the edit list and the stream start in one
+    number, read where ffprobe names the samples just before sample i by their file offsets"""
+    T = max(0.0, lay.cts[i] / lay.timescale - 3)
+    d = sx.ffprobe_json(path, "-select_streams", "v:0", "-read_intervals", "%.3f%%+#90" % T,
+                        "-show_entries", "format=start_time:packet=pts_time,pos")
+    st = float(d.get("format", {}).get("start_time") or 0)
+    for p in d.get("packets", []):
+        try:
+            pos, pt = int(p["pos"]), float(p["pts_time"])
+        except (KeyError, ValueError):
+            continue
+        k = bisect.bisect_left(lay.offs, pos)
+        if k < len(lay.offs) and lay.offs[k] == pos:
+            return pt - lay.cts[k] / lay.timescale - st
+    raise sx.Refuse("ffprobe names no video sample near the stretch")
+
+
+def _flags(codec, v, sps, ovs):
+    """encoder flags every GOP of the stretch shares: the original's profile and level (H.264), its colour
+    tags and pixel aspect"""
+    hevc, out = codec == HEVC, []
+    if not hevc:
+        sp = sx.h264_sps_info(sps)
+        if sp.get("profile") in sx.PROFILE:
+            out += ["--profile", sx.PROFILE[sp["profile"]]]
+        if sp.get("level"):
+            out += ["--level", "%d.%d" % (sp["level"] // 10, sp["level"] % 10)]
+    for flag, key, ok in (("--colorprim", "primaries", PRIM), ("--transfer", "trc", TRC), ("--colormatrix", "space", MATRIX)):
+        if v.get(key) in ok:
+            out += [flag, v[key]]
+    if v.get("range") in ("tv", "pc"):
+        out += ["--range", {"tv": "limited", "pc": "full"}[v["range"]] if hevc else v["range"]]
+    if re.fullmatch(r"[1-9]\d*:[1-9]\d*", ovs.get("sample_aspect_ratio") or ""):
+        out += ["--sar", ovs["sample_aspect_ratio"]]
+    if v["pix_fmt"] == "yuv420p10le":
+        out += ["--output-depth", "10"]
+    return out
+
+
+X265_BOOL = {"amp", "sao", "temporal-mvp", "strong-intra-smoothing", "rect"}  # switches on the CLI: --k or --no-k
+
+
+def _enc_cmd(S, qpf, out, bf, lead=0, keyint=-1, tight=False):
+    """x264/x265 on a y4m stdin: one IDR GOP, every frame's type and QP from the qpfile. lead: the GOP's leading
+    pictures (HEVC): the IDR is then the keyint-th frame and the lead frames before it become its RADL pictures.
+    tight: a frame at the floor is still too big; libx265 then codes without wavefronts (a skip frame ~40 bytes, not ~77)"""
+    cmd = ["--qpfile", qpf, "--qp", "26", "--aud", "--bframes", str(bf), "--b-adapt", "0", "--preset", S.preset,
+           "-o", out] + S.flags
+    if S.vt["codec"] == HEVC:
+        kf = ["--keyint", str(keyint), "--min-keyint", str(keyint), "--radl", str(lead)] if lead else ["--keyint", "-1"]
+        # a B-pyramid makes libx265 write reorder 2: over an original's 1 its SPS cannot decode our slices (627818a3)
+        pyr = "--b-pyramid" if S.of.get("reorder", 2) >= 2 else "--no-b-pyramid"
+        cmd = ["x265", "--input", "-", "--y4m"] + cmd + kf + ["--no-scenecut", "--no-open-gop", pyr,
+                                                              "--rc-lookahead", str(max(20, bf + 1)),
+                                                              "--log-level", "error"] + ["--no-wpp"] * tight
+        for x in sx.x265_threads() + S.share_x:
+            k, val = x.split("=")
+            cmd += ["--" + ("no-" * (val == "0") + k)] if k in X265_BOOL else ["--" + k, val]
+        return cmd
+    # x264's CQP mode resets qpmin/qpmax to [qp - 6log2(ipratio), qp + 6log2(pbratio)] (23..29 at the defaults) and
+    # clamps qpfile QPs into it; wide ratios open the full 0..51 (job 1563: 48 of 48 frames at their qpfile QP)
+    return ["x264", "--demuxer", "y4m"] + cmd + ["--ipratio", "32", "--pbratio", "32", "--keyint", "infinite",
+                                                 "--scenecut", "0", "--b-pyramid", "normal", "--quiet", "-"]
+
+
+def _dec_cmd(S, ss, n, fps=None, pad=None):
+    v = dict(S.v, fps=fps) if fps else S.v  # a copy: S.v is shared by the GOPs encoding side by side
+    vf = sx.video_filter(v) + (",pad=%d:%d:%d:%d" % pad if pad else "")
+    return ["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.6f" % max(0.0, ss), "-i", S.repl, "-map", "0:v:0", "-an",
+            "-sn", "-dn", "-vf", vf, "-frames:v", str(n), "-pix_fmt", S.v["pix_fmt"], "-strict", "-1",
+            "-f", "yuv4mpegpipe", "-"]
+
+
+def _blur(buf, w, h):
+    """an 8-bit 4:2:0 picture through a [1 2 1] filter across and down: shapes kept, fine detail gone"""
+    out, o = bytearray(), 0
+    for pw, ph in ((w, h), ((w + 1) // 2, (h + 1) // 2), ((w + 1) // 2, (h + 1) // 2)):
+        rows = []
+        for y in range(ph):
+            r = buf[o + y * pw:o + (y + 1) * pw]
+            rows.append(r if pw < 3 else bytes([(3 * r[0] + r[1] + 2) >> 2]) + bytes(
+                (a + 2 * b + c + 2) >> 2 for a, b, c in zip(r, r[1:], r[2:])) + bytes([(r[-2] + 3 * r[-1] + 2) >> 2]))
+        for y in range(ph):
+            a, b, c = rows[max(0, y - 1)], rows[y], rows[min(ph - 1, y + 1)]
+            out += bytes((x + 2 * v + z + 2) >> 2 for x, v, z in zip(a, b, c))
+        o += pw * ph
+    return bytes(out)
+
+
+def _relay(src, dst, n, frozen, grey, bps, pick=None, soft=None, pre=0):
+    """n frames of a y4m stream from src to dst; a frozen display rank gets its anchor's picture, a grey one
+    flat grey, a soft one (rank -> k, 8-bit only) k passes of _blur. With pick, rank r gets decoded frame pick[r]
+    (repeated or skipped as needed), else frame r"""
+    hdr = src.readline()
+    m = re.search(rb" W(\d+) H(\d+)", hdr)
+    if not hdr.startswith(b"YUV4MPEG2") or not m:
+        raise sx.ToolError("the decode gave no picture stream")
+    fsz = int(m[1]) * int(m[2]) * 3 // 2 * bps
+    dst.write(hdr)
+    for _ in range(pre):  # flat grey pictures ahead of the GOP: an encode's own first IDR, which the caller drops
+        dst.write(b"FRAME\n" + (b"\x80" if bps == 1 else b"\x00\x02") * (fsz // bps))
+    held, keep = {}, set(frozen.values())
+    cur, buf = -1, b""
+    for r in range(n):
+        while cur < (r if pick is None else pick[r]):
+            buf = src.read(fsz) if src.readline().startswith(b"FRAME") else b""
+            if len(buf) != fsz:
+                raise sx.ToolError("the decode ended at frame %d of %d" % (cur + 1, n))
+            cur += 1
+        out = buf  # buf stays the decoded frame: a repeated pick must not repeat a grey or frozen picture
+        if r in grey:
+            out = (b"\x80" if bps == 1 else b"\x00\x02") * (fsz // bps)
+        elif r in frozen:
+            out = held[frozen[r]]
+        elif soft and soft.get(r) and bps == 1:
+            for _ in range(soft[r]):
+                out = _blur(out, int(m[1]), int(m[2]))
+        if r in keep:
+            held[r] = out
+        dst.write(b"FRAME\n" + out)
+
+
+def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None, pre=0):
+    """decode | relay | encode; ToolError with the tools' last words when any part fails"""
+    why = None
+    with open(err_path, "wb") as err:
+        d = subprocess.Popen(dec, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
+        e = subprocess.Popen(enc, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+        try:
+            _relay(d.stdout, e.stdin, n, frozen, grey, bps, pick, soft, pre)
+            e.stdin.close()
+            try:  # x265 3.5 can hang in its thread pool after the last frame (claude-sandbox 12-18, all threads in futex)
+                rc = e.wait(timeout=ENC_DRAIN_S)
+            except subprocess.TimeoutExpired:
+                raise sx.ToolError("%s still running %d s after its last frame" % (enc[0], ENC_DRAIN_S)) from None
+            if rc != 0:
+                why = "%s exited %d" % (enc[0], rc)
+        except (OSError, sx.ToolError) as x:
+            why = str(x) or type(x).__name__
+        finally:
+            for p in (d, e):
+                if p.poll() is None:
+                    p.kill()
+                p.wait()
+            d.stdout.close()
+            try:
+                e.stdin.close()
+            except OSError:
+                pass
+    if why:
+        with open(err_path, "rb") as f:
+            raise sx.ToolError("%s: %s" % (why, f.read()[-400:].decode("utf-8", "replace")))
+
+
+def _split_aus(es, codec):
+    """[(parameter set NALs, other NALs, start offset)] of each access unit of an Annex B stream, in decode
+    order; SEI and delimiters dropped"""
+    starts = [m.start() for m in re.finditer(b"\x00\x00\x01", es)]
+    aus = []
+    for k, s0 in enumerate(starts):
+        nal = es[s0 + 3:starts[k + 1] if k + 1 < len(starts) else len(es)].rstrip(b"\x00")
+        if not nal:
+            continue
+        t = _ps_type(codec, nal)
+        if t == AUD[codec] or not aus:
+            aus.append(([], [], s0 - (1 if s0 and es[s0 - 1] == 0 else 0)))
+        if t not in DROP[codec]:
+            aus[-1][0 if t in PS[codec] else 1].append(nal)
+    return aus
+
+
+def _display_seq(es_path, aus):
+    """the access unit each frame a decoder shows came from, in display order"""
+    out = sx.run(["ffprobe", "-v", "error", "-show_entries", "frame=pkt_pos", "-of", "csv=p=0", es_path]).stdout.split()
+    starts = [a[2] for a in aus]
+    seq = []
+    for x in out:
+        try:
+            p = int(x.strip(b","))
+        except ValueError:
+            continue
+        seq.append(bisect.bisect_right(starts, p + 4) - 1)
+    return seq
+
+
+def _filler(codec, f):
+    """a filler NAL of exactly f bytes with its 4-byte length"""
+    nal = (b"\x0c" if codec == AVC else b"\x4c\x01") + b"\xff" * (f - FILL_MIN[codec]) + b"\x80"
+    return len(nal).to_bytes(4, "big") + nal
+
+
+def _qp_step(size, slot):
+    return 6 * math.log2(max(size, 1) / (0.9 * slot))
+
+
+def _encode_gop(S, g):
+    """(the GOP's samples in decode order, each exactly its slot's size; report). Raised QP where a frame is
+    too big; a frame whose size will not fall gets a bigger QP jump; one still too big after MAX_PASSES (or at QP 51) is frozen: it and the
+    frames since the anchor before it show that anchor's picture (cheap to code: nothing changes); from
+    SPREAD_PASS the rest of the GOP with it. A P or B under LATE_QP takes bigger jumps first, until the encode
+    before the last. From the fifth encode the QP of every P or B near its slot (LATE_NEAR) rises LATE_BUMP a pass as well. A plain b still too big after MAX_PASSES is dropped instead: nothing refers to it, so the
+    player holds the picture before for that one frame (jobs 1788/1791: a frozen b 10 bytes over its 180-byte
+    slot froze the 234 frames after it)."""
+    iv, o, codec = S.ivs[g], S.orig, S.vt["codec"]
+    D = list(range(iv["s"], iv["e"]))
+    n = len(D)
+    rank, ty = frame_types(o, D)
+    slot = [o.sizes[i] for i in D]
+    anchors = sorted(r for r in ty if ty[r] in "IP")
+    with S.lock:
+        seed = dict(S.qp_seed)
+    qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
+    frozen, grey, last, was_over, dropped = {}, set(), {}, set(), set()
+    ss, nf, fps, pick = min(o.cts[i] for i in D) / o.timescale + S.clk + S.voff - 0.3 / S.fr_r, n, None, None
+    lead = rank[iv["s"]]  # leading pictures: shown before the sync sample (an open GOP's)
+    # with leading pictures the IDR must be the keyint-th frame: grey frames ahead of it make the count up, and
+    # their access units (and the first IDR, theirs) are dropped
+    keyint = max(n - lead, lead + 1) if lead else -1
+    pre = keyint - lead if lead else 0
+    if S.vfr:  # each display rank takes the replacement's frame nearest its own time
+        T = [c / o.timescale + S.clk + S.voff for c in sorted(o.cts[i] for i in D)]
+        fps = S.fr_dec
+        ss, pick = T[0] - 0.3 / float(fps), _pick_frames(T, float(fps))
+        nf = pick[-1] + 1
+    base = os.path.join(S.work, "g%d" % g)
+    qpf, es = base + ".qp", base + (".hevc" if codec == HEVC else ".264")
+    bf, bps = _longest_run(ty), 2 if S.v["pix_fmt"] == "yuv420p10le" else 1
+    t0 = time.monotonic()
+    pad, tight, pas = S.pad if S.share_x else None, False, -1
+    try:
+        while pas + 1 < HARD_PASSES:
+            pas += 1
+            with open(qpf, "w") as f:
+                if pre:
+                    f.write("0 I 26\n" + "".join("%d P 26\n" % j for j in range(1, pre)))  # all P: no mini-GOP reaches into the GOP
+                f.writelines("%d %s %d\n" % (pre + r, ty[r], qp[r]) for r in range(n))
+            _run_pair(_dec_cmd(S, ss, nf, fps, pad), _enc_cmd(S, qpf, es, bf, lead, keyint, tight), n, frozen, grey, bps,
+                      base + ".err", pick, pre=pre)
+            with open(es, "rb") as f:
+                aus = _split_aus(f.read(), codec)
+            if len(aus) != pre + n:
+                raise sx.ToolError("%d access units from %d frames" % (len(aus), pre + n))
+            if pas == 0:
+                seq = _display_seq(es, aus)
+                if len(seq) != pre + n or [rank[D[j - pre]] if 0 <= j - pre < n else -1 for j in seq[pre:]] != list(range(n)):
+                    raise sx.ToolError("the encode's frame order is not the original's (%s against %s)" % (
+                        [j - pre for j in seq[pre:pre + 8]], [rank[D[j]] for j in range(min(n, 8))]) + " pre=%d lead=%d keyint=%d types=%s" % (
+                        pre, lead, keyint, [_ps_type(codec, a[1][0]) for a in aus[max(0, pre - 3):pre + 8]]))
+            if pre:  # the GOP is what follows the grey ones: its IDR_W_RADL, the RADL pictures, the rest, under the first IDR's sets
+                if not aus[pre][1] or _ps_type(codec, aus[pre][1][0]) != 19:
+                    raise sx.ToolError("the encode's IDR is not where the grey frames end")
+                aus = [(aus[0][0], aus[pre][1], aus[pre][2])] + aus[pre + 1:]
+            same = aus[0][0] == S.orig_ps  # our sets are the original's: nothing in band, no id changed
+            ids = None if same or not S.share_x else _share_ids(S, aus[0][0], pad)
+            if pad and not ids:  # padded for a share the SPS refused: the pass again at the picture's own size, our own sets
+                pad = None
+                with S.lock:
+                    S.pad = None
+                pas -= 1
+                continue
+            ids_j = ids or S.pid
+            pay = []
+            for j, (ps, nals, _p) in enumerate(aus):
+                body = sx.length_prefixed(nals, 4) if same else sx.set_ids(codec, sx.length_prefixed(nals, 4), 4, ids_j)
+                if j == 0 and not same:  # our sets under ids the original's never use (shared: only our PPS, at its SPS)
+                    body = (b"" if ids else S.keep_ps) + sx.set_ids(codec, sx.length_prefixed(ps, 4), 4, ids_j) + body
+                pay.append(body)
+            for j in range(n):
+                if rank[D[j]] in dropped:  # nothing refers to a plain b: without it the player holds the picture before
+                    pay[j] = b""
+            sizes = [len(b) for b in pay]
+            over = [j for j in range(n) if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
+            if pas == HARD_PASSES - 1:
+                for j in over:
+                    if ty[rank[D[j]]] == "b":
+                        pay[j] = b""
+                sizes = [len(b) for b in pay]
+                over = [j for j in over if pay[j]]
+            if not over:
+                break
+            if pas == HARD_PASSES - 1:
+                raise sx.ToolError("%d frames still bigger than their slots after %d encodes: %s" % (
+                    len(over), HARD_PASSES, " ".join("%s%d:%d>%d@%d%s" % (ty[rank[D[j]]], rank[D[j]], sizes[j], slot[j],
+                                                                         qp[rank[D[j]]], "f" if rank[D[j]] in frozen else "")
+                                                     for j in over[:6])))
+            tight = tight or pas + 2 >= HARD_PASSES or any(qp[rank[D[j]]] >= 51 or rank[D[j]] in frozen for j in over)
+            for j in over:
+                r = rank[D[j]]
+                stuck = j in last and sizes[j] > 0.97 * last[j]
+                if ty[r] == "I":
+                    if qp[r] >= 51:
+                        grey.add(r)
+                    qp[r] = 51 if stuck else min(51, qp[r] + max(1, math.ceil(_qp_step(sizes[j], slot[j]))))
+                elif r < lead and (pas + 1 >= MAX_PASSES or (stuck and qp[r] >= 51)):
+                    grey.add(r)  # a leading picture has no anchor before it to copy: flat grey costs nothing
+                    qp[r] = 51
+                elif ty[r] == "b" and (pas + 1 >= MAX_PASSES or r in frozen or (stuck and qp[r] >= 51)):
+                    dropped.add(r)
+                    qp[r] = 51  # its bytes are thrown away: the cheapest encode
+                elif (pas + 1 >= MAX_PASSES and qp[r] >= LATE_QP) or pas + 2 >= HARD_PASSES or (stuck and qp[r] >= 51):
+                    a0 = max(x for x in anchors if x < r)
+                    for x in range(a0 + 1, n if pas + 1 >= SPREAD_PASS else r + 1):
+                        frozen.setdefault(x, a0)
+                        qp[x] = 51  # a low QP spends bytes refining the anchor's picture; at 51 the copy is all skip
+                else:
+                    # stuck: its references moved in the same pass and ate a 1-step raise (job 1569: P 6424 -> 6413 at +1,
+                    # then frozen); a bigger jump looks better than a frozen frame, which only comes once passes run out
+                    step = max(1, math.ceil(_qp_step(sizes[j], slot[j])))
+                    qp[r] = min(51, qp[r] + (max(3, 2 * step) if stuck or pas + 1 >= MAX_PASSES else step))
+            late = pas + 2 >= MAX_PASSES
+            over_p = [rank[D[j]] for j in over if ty[rank[D[j]]] == "P"]
+            copied = set(frozen.values())
+            chained = set()
+            if over_p:
+                # later anchors refer back through this P: each grows next pass, one per pass, until passes run out
+                # (job 1574: P38, P42, P45, P48, P52, P56 each over at their first QP 24, then 37 frames frozen); late too,
+                # where the near-slot raise below missed them (lab 1853: anchors under 80% of their slot rippled over, 184 frozen)
+                hit = {rank[D[j]] for j in over}
+                for x in anchors:
+                    if x > min(over_p) and x not in hit and x not in frozen and not (late and x in copied):
+                        qp[x] = min(51, qp[x] + (LATE_BUMP if late else 1))
+                        chained.add(x)
+            was_over.update(rank[D[j]] for j in over)
+            for j in set(range(n)) - set(over):
+                r = rank[D[j]]
+                if r in frozen:
+                    continue
+                if late:  # never lowered: a lowered frame swings back over, and its raise ripples like any other
+                    if r not in chained and ty[r] != "I" and r not in copied and sizes[j] >= LATE_NEAR * slot[j]:
+                        qp[r] = min(51, qp[r] + LATE_BUMP)
+                # never lower a frame that has been too big: it swings back over (job 1572: P11 23->26->23, over at 23 three times)
+                elif sizes[j] < 0.5 * slot[j] and r not in was_over:
+                    qp[r] = max(10, qp[r] + round(_qp_step(sizes[j], slot[j]) / 2))
+            last = {j: sizes[j] for j in over}  # stuck: over again and no 3% smaller for the higher QP
+    finally:
+        for x in (qpf, es, base + ".err"):
+            sx._rm_quiet(x)
+    out = [b + (_filler(codec, slot[j] - len(b)) if len(b) != slot[j] else b"") for j, b in enumerate(pay)]
+    if [len(b) for b in out] != slot:
+        raise sx.ToolError("a rebuilt sample missed its slot")
+    with S.lock:
+        if codec == HEVC:
+            S.sps_shared = (same or bool(ids)) and S.sps_shared is not False
+        for t in "IPBb":
+            q = sorted(qp[r] for r in range(n) if ty[r] == t and r not in frozen)
+            if q:
+                S.qp_seed[t] = q[len(q) // 2]
+    return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "dropped": sizes.count(0), "grey": bool(grey),
+                 "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3), "tight": tight,
+                 "wall_s": round(time.monotonic() - t0, 1)}
+
+
+def _share_ids(S, ps, pad=None):
+    """ids that point our encode's PPS at the original's SPS, or None (our own sets then go in band, as before).
+    pad: our pictures were padded to the original's coded size, each where the original's crop shows it"""
+    try:
+        nsps = [n for n in ps if _ps_type(HEVC, n) == SPS[HEVC]]
+        nf = sx.hevc_sps_fields(nsps[0]) if len(nsps) == 1 else {"stop": "%d SPSs" % len(nsps)}
+        if pad and nf.get("conf_win") == (0, 0, 0, 0):
+            nf = dict(nf, conf_win=S.of["conf_win"])  # the crop is the SPS's alone: our slices decode the same under it
+        ids, why = sx.share_ids(S.of, nf, S.share_ref, HEVC, S.orig_ps, S.pid)
+        if not why:
+            sx.set_ids(HEVC, sx.length_prefixed(ps, 4), 4, ids)  # our sets can be pointed at it
+            return ids
+        S.share_why = why
+    except (sx.ToolError, IndexError, ValueError) as e:
+        S.share_why = ["%s: %s" % (type(e).__name__, e)]
+    return None
+
+
+def _share_pad(of, w, h):
+    """(width, height, x, y): our w x h pictures padded for an original coded bigger than it shows, its SPS cropping the
+    rest (627818a3: 1280x736, the bottom 16 rows cropped); None where libx265 codes the original's size itself"""
+    if of.get("stop") or of.get("chroma_format_idc") != 1:
+        return None
+    cu, (left, right, top, bottom) = 1 << of["log2_min_cb"], of["conf_win"]
+    if (of["width"] - 2 * (left + right), of["height"] - 2 * (top + bottom)) != (w, h) or (
+            of["width"], of["height"]) == (-(-w // cu) * cu, -(-h // cu) * cu):
+        return None
+    return of["width"], of["height"], 2 * left, 2 * top
+
+
+def plan(a, rep, work):
+    """everything the GOPs of one live rebuild of an MP4 share: the alignment to the replacement, the encoder
+    flags and parameter sets, the GOPs and chunks. No picture is encoded here."""
+    orig = Mp4Layout(a.orig)
+    try:
+        return _plan(orig, a, rep, work)
+    except BaseException:
+        orig.f.close()
+        raise
+
+
+def _plan(orig, a, rep, work):
+    vt = orig.tracks[orig.vtrack]
+    codec, ts = vt["codec"], orig.timescale
+    if codec not in (AVC, HEVC):
+        raise sx.Unsupported("video codec %s" % codec)
+    if getattr(a, "at", None) is None:
+        raise sx.Unsupported("an mp4 is rebuilt only by byte range")
+    kept = getattr(a, "subs", None)
+    if not isinstance(kept, subkeep.Kept) or not kept.lo <= a.at < a.to <= kept.hi:
+        raise sx.OrigRefuse("the offload kept no bytes beside the video for this stretch")
+    ia, ib = orig.index_at(a.at), orig.index_at(a.to)
+    if ia not in orig.syncset or ib not in orig.syncset or ib <= ia:
+        raise sx.OrigRefuse("the stretch does not run from one sync sample to a later one")
+    k0, k1 = bisect.bisect_left(orig.sync, ia), bisect.bisect_left(orig.sync, ib)
+    for k in range(k0, k1):
+        why = _gop_why(orig, k, nal=False)
+        if why:
+            raise sx.OrigRefuse(why)
+    os.makedirs(work, exist_ok=True)
+    src, repl = a.orig, a.repl
+    clk = _clock(src, orig, ia)
+    cA, cB = orig.cts[ia] / ts + clk, orig.cts[ib] / ts + clk
+    gap_s = cB - cA
+    rep.update({"result": "running", "A": a.at, "B": a.to, "gap_seconds": round(gap_s, 3), "container": "mp4",
+                "gops": k1 - k0})
+    rstreams = sx.ffprobe_json(repl, "-show_streams").get("streams", [])
+    tail = min(20.0, orig.duration / ts + clk - cB - 1.0)
+    off = sx.find_offset(src, repl, cA, cB, tail, rep)
+    voff, vmargin = sx.video_align(src, repl, cA - 0.5, off)
+    rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
+                          "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
+    if voff is None or abs(voff - off) > 0.25:
+        rep.setdefault("warnings", []).append("video alignment unusable; using the audio offset for video")
+        voff = off
+    if cA + off < 0:
+        raise sx.Refuse("replacement starts after the gap start")
+    ovs = next((x for x in sx.ffprobe_json(src, "-show_streams").get("streams", []) if x.get("codec_type") == "video"), {})
+    rv = next((x for x in rstreams if x.get("codec_type") == "video"), {})
+    pf = ovs.get("pix_fmt", "yuv420p")
+    if pf not in ("yuv420p", "yuv420p10le"):
+        raise sx.Unsupported("pixel format %s" % pf)  # shortcut: yuvj420p (full-range H.264) too; map it if one turns up
+    fps = sx.std_fps(sx.mean_period(orig.cts[ia:ib], orig.scale)) or Fraction(ovs.get("r_frame_rate") or "24/1")
+    v = dict(enc="x265" if codec == HEVC else "x264", w=vt["w"], h=vt["h"], fps=fps, pix_fmt=pf,
+             primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
+             range=ovs.get("color_range"), hdr=sx.hdr_meta(src), x264=[], x265=[], preset=None)
+    v.update(sx.donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
+    if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer") and not (
+            rep.get("donor") or {}).get("tonemap"):
+        rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
+            rv.get("color_transfer"), ovs.get("color_transfer")))
+    fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
+    vfr = _is_vfr(orig)
+    try:
+        fr_dec = Fraction(rv.get("r_frame_rate") or "0/1")
+    except (ValueError, ZeroDivisionError):
+        fr_dec = Fraction(0)
+    if not 0 < fr_dec <= 120:
+        fr_dec = fps
+    # how the original goes on at B: an IDR, or a CRA marked BLA (its sample's NAL header patched in place)
+    n = len(orig.offs)
+    after_v = [(orig.cts[i], orig._read(orig.offs[i], orig.sizes[i])) for i in range(ib, min(ib + 1 + MAX_HELD + 16, n))]
+    dropped, kept_lead, bpatch, why = sx.junction_at_b(codec, 4, after_v)
+    why = why or _held_why(orig, len(dropped))
+    if not why and kept_lead and min(kept_lead) <= max(orig.cts[ia:ib]):
+        why = "leading pictures after the stretch show before rebuilt ones"
+    if why:
+        raise sx.OrigRefuse(why)
+    ps = [x for x in sx.parse_cp(codec, vt["private"])["nals"] if x]
+    sps = next(x for x in ps if _ps_type(codec, x) == SPS[codec])
+    of, share_x = {"stop": "not HEVC"}, []
+    if codec == HEVC:
+        try:
+            of = sx.hevc_sps_fields(sps)
+            # the frame order is the original's: our bframes and b-pyramid stay, and _share_ids checks the SPS they make
+            share_x = [p for p in sx.x265_match(of)[0] if p.split("=")[0] not in ("bframes", "b-pyramid")]
+        except (IndexError, ValueError):
+            pass
+    syncs = orig.sync[k0:k1 + 1]
+    ivs = [dict(pos=orig.offs[s], end_pos=orig.offs[e], t=orig.cts[s], end_t=orig.cts[e], s=s, e=e)
+           for s, e in zip(syncs, syncs[1:])]
+    chunks = [dict(i0=i0, i1=i1) for i0, i1 in sx.chunk_ranges([(x["end_t"] - x["t"]) / ts for x in ivs], CHUNK_S)]
+    vtn = vt["number"]
+    return SimpleNamespace(
+        mp4=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
+        gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
+        chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
+        preset=PRESET[codec], flags=_flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None,
+        pad=_share_pad(of, vt["w"], vt["h"]) if share_x else None,
+        share_ref=next((int(p[4:]) for p in share_x if p.startswith("ref=")), None),
+        pid=sx.pick_ps_ids(codec, ps), qp_seed={}, lock=threading.Lock(), placed_v=[],
+        strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": []}})
+
+
+def build_chunk(S, c):
+    """(file offset, bytes, per-GOP report) of chunk c: its GOPs encoded into the original's video slots and
+    every other byte between them put back from what the offload kept"""
+    ch = S.chunks[c]
+    gs = range(ch["i0"], ch["i1"])
+    with cf.ThreadPoolExecutor(JOBS) as ex:
+        got = list(ex.map(lambda g: _encode_gop(S, g), gs))
+    lo, hi = S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
+    out, p = [], lo
+    for g, (pay, _r) in zip(gs, got):
+        for k, data in zip(range(S.ivs[g]["s"], S.ivs[g]["e"]), pay):
+            o = S.orig.offs[k]
+            if o > p:
+                out.append(S.kept.read(p, o))
+            out.append(data)
+            p = o + len(data)
+    if hi > p:
+        out.append(S.kept.read(p, hi))
+    blob = b"".join(out)
+    if len(blob) != hi - lo:
+        raise sx.ToolError("rebuilt chunk is %d bytes, expected %d" % (len(blob), hi - lo))
+    return lo, blob, [r for _pay, r in got]

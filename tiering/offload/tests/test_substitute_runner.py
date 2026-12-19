@@ -153,6 +153,21 @@ def test_an_unobtainable_promote_tries_replace_then_the_lost_file_flow(tmp_path,
     assert h2.lost and h2.lost[0][0] == OLD  # nothing qualified: the old flow
 
 
+
+def test_an_unobtainable_promote_of_a_test_dead_row_swaps_nothing(tmp_path, monkeypatch):
+    import json
+    from offload import ops
+    dead = tmp_path / "dead.json"
+    dead.write_text(json.dumps({OLD: [[0, 10]]}))
+    monkeypatch.setenv("TIERING_TEST_DEAD_FILE", str(dead))
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    switched = []
+    h.run._auto_switch = lambda *a, **k: switched.append(a) or "no_session"
+    h.run._after(w.db, OLD, "promote", ops.Result(False, "failed", 0, "chunk mismatch"))
+    h.run.join()
+    assert owner_id(w) == OLD and h.lost == [] and h.calls == [] and switched == []
+
 def _demote_rig(tmp_path, monkeypatch, reasons, **cfgkw):
     from test_runner_contract import Rig
     from tiering.offload import state as st

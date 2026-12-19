@@ -1,0 +1,489 @@
+"""mp4stitch: frame types and coded order, access-unit split, filler, the y4m relay. Pure Python, no ffmpeg."""
+import io
+import os
+import shutil
+import subprocess
+import sys
+from types import SimpleNamespace
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import pytest  # noqa: E402
+from tiering.offload import mp4stitch as m4  # noqa: E402
+from tiering.offload import stitch as st  # noqa: E402
+from tiering.offload import subkeep  # noqa: E402
+
+
+def _lay(cts, sync=(0,)):
+    return SimpleNamespace(cts=list(cts), syncset=set(sync))
+
+
+def test_pyramid_order_x264_makes_is_typed_and_accepted():
+    # decode order I0 P4 B2 b1 b3: the run of rising ranks after P4 is the referenced B, the rest b
+    lay = _lay([0, 4, 2, 1, 3])
+    D = list(range(5))
+    rank, ty = m4.frame_types(lay, D)
+    assert ty == {0: "I", 4: "P", 2: "B", 1: "b", 3: "b"}
+    assert m4.coded_order_ok(lay, D, rank, ty) and m4._longest_run(ty) == 3
+
+
+def test_an_order_the_encoders_cannot_make_is_refused():
+    # I0 P4 B2 b3 b1: x264 codes the b's in display order (1 before 3)
+    lay = _lay([0, 4, 2, 3, 1])
+    D = list(range(5))
+    rank, ty = m4.frame_types(lay, D)
+    assert not m4.coded_order_ok(lay, D, rank, ty)
+
+
+def test_access_units_split_on_delimiters_and_drop_sei():
+    sc = b"\x00\x00\x00\x01"
+    aud, sps, pps, sei, idr, sl = b"\x09\xf0", b"\x67\x64\x00\x28", b"\x68\xee", b"\x06\x05\x01", b"\x65\x88", b"\x41\x9a"
+    es = sc + aud + sc + sps + sc + pps + sc + sei + sc + idr + sc + aud + sc + sl
+    aus = m4._split_aus(es, m4.AVC)
+    assert [(a[0], a[1]) for a in aus] == [([sps, pps], [idr]), ([], [sl])]
+    assert aus[0][2] == 0 and es[aus[1][2]:].startswith(sc + aud)
+
+
+@pytest.mark.parametrize("codec", [m4.AVC, m4.HEVC])
+def test_filler_is_exactly_its_size(codec):
+    for f in (m4.FILL_MIN[codec], 100, 5000):
+        b = m4._filler(codec, f)
+        assert len(b) == f and int.from_bytes(b[:4], "big") == f - 4 and b.endswith(b"\x80")
+        assert m4._ps_type(codec, b[4:]) == (12 if codec == m4.AVC else 38)
+
+
+def test_relay_freezes_and_greys_frames():
+    hdr = b"YUV4MPEG2 W2 H2 F24:1 C420jpeg\n"
+    frames = [bytes([i]) * 6 for i in (10, 20, 30, 40)]
+    src = io.BytesIO(hdr + b"".join(b"FRAME\n" + f for f in frames))
+    dst = io.BytesIO()
+    m4._relay(src, dst, 4, {2: 1, 3: 1}, {1}, 1)
+    out = dst.getvalue()[len(hdr):].split(b"FRAME\n")[1:]
+    assert out == [frames[0], b"\x80" * 6, b"\x80" * 6, b"\x80" * 6]  # 1 is grey, so are the frames frozen to it
+    src.seek(0)
+    with pytest.raises(st.ToolError):
+        m4._relay(src, io.BytesIO(), 5, {}, set(), 1)  # the decode gave fewer frames than asked
+
+
+def test_relay_pick_list_repeats_and_skips_frames():
+    hdr = b"YUV4MPEG2 W2 H2 F24:1 C420jpeg\n"
+    frames = [bytes([i]) * 6 for i in (10, 20, 30, 40, 50)]
+    mk = lambda: io.BytesIO(hdr + b"".join(b"FRAME\n" + f for f in frames))  # noqa: E731
+    dst = io.BytesIO()
+    m4._relay(mk(), dst, 5, {3: 2}, {4}, 1, [0, 0, 2, 3, 4])  # frame 1 skipped, frame 0 repeated
+    out = dst.getvalue()[len(hdr):].split(b"FRAME\n")[1:]
+    assert out == [frames[0], frames[0], frames[2], frames[2], b"\x80" * 6]  # rank 3 frozen to rank 2, rank 4 grey
+    dst = io.BytesIO()
+    m4._relay(mk(), dst, 3, {1: 0}, {0}, 1, [0, 0, 0])  # a repeat after a grey or frozen rank is the decoded frame
+    assert dst.getvalue()[len(hdr):].split(b"FRAME\n")[1:] == [b"\x80" * 6, b"\x80" * 6, frames[0]]
+    with pytest.raises(st.ToolError):
+        m4._relay(mk(), io.BytesIO(), 3, {}, set(), 1, [0, 2, 5])  # frame 5 is past the end
+
+
+def test_pick_frames_identity_for_even_gop_and_nearest_for_vfr():
+    fr = 24000 / 1001
+    assert m4._pick_frames([r / fr for r in range(6)], fr) == list(range(6))
+    # 1001/24000 steps, then 1001/30000: the faster stretch's frames fall nearer to every frame of the 24 decode
+    T, t = [], 0.0
+    for d in [1001 / 24000] * 3 + [1001 / 30000] * 3:
+        T.append(t)
+        t += d
+    k = m4._pick_frames(T, fr)
+    assert k[:3] == [0, 1, 2] and k == sorted(k) and k[-1] == round((T[-1] - T[0]) * fr)
+
+
+def _dts_lay(steps):
+    dts = [0]
+    for d in steps:
+        dts.append(dts[-1] + d)
+    return SimpleNamespace(dts=dts, offs=list(dts))
+
+
+def test_vfr_is_not_refused_but_non_increasing_decode_times_are():
+    vfr = _dts_lay([1001] * 50 + [800] * 50)
+    assert m4._is_vfr(vfr) and m4._timing_why(vfr) is None
+    assert not m4._is_vfr(_dts_lay([1001] * 100))
+    assert m4._timing_why(_dts_lay([1001] * 50 + [0] + [1001] * 49)) == "decode times that do not increase"
+
+
+def test_open_layout_sends_mp4_to_mp4stitch(tmp_path):
+    p = tmp_path / "a.mp4"
+    p.write_bytes(b"\0\0\0\x18ftypisom" + b"\0" * 64)
+    with pytest.raises(st.Unsupported, match="moov"):
+        st.open_layout(str(p))
+    assert st.rebuild_blockers(str(p)).startswith("mp4 stitch cannot read")
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg with libx265")
+def test_dolby_vision_sample_entry_is_rebuilt_like_hvc1(tmp_path):
+    p = tmp_path / "a.mp4"
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=25", "-frames:v", "150",
+                        "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-x265-params", "keyint=25:min-keyint=25:bframes=0:log-level=none",
+                        "-tag:v", "hvc1", "-y", str(p)], capture_output=True)
+    if r.returncode:
+        pytest.skip("no libx265")
+    assert st.rebuild_blockers(str(p)) is None
+    b = p.read_bytes()
+    assert b.count(b"hvc1") == 1
+    dv = tmp_path / "dv.mp4"
+    # same layout; the sample entry's size is unchanged by the fourcc swap, and a dvcC child is not read by the parser
+    dv.write_bytes(b.replace(b"hvc1", b"dvh1"))
+    lay = m4.Mp4Layout(str(dv))
+    assert lay.tracks[lay.vtrack]["codec"] == m4.HEVC and lay.tracks[lay.vtrack]["private"]
+    lay.f.close()
+    assert st.rebuild_blockers(str(dv)) is None
+    dv.write_bytes(b.replace(b"hvc1", b"dvhe"))
+    assert st.rebuild_blockers(str(dv)) is None
+
+
+# ---------------------------------------------------------------- a real rebuild of an open-GOP MP4
+
+NEED_ENC = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("x265")), reason="needs ffmpeg and the x265 command line")
+NEED_FF = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg with libx264 and libx265")
+SRC = ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=192x108:rate=24:duration=12", "-y"]
+HEVC_OG = ["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-x265-params",
+           "open-gop=1:keyint=48:min-keyint=24:bframes=4:scenecut=0:crf=14:log-level=none"]
+AVC_OG = ["-c:v", "libx264", "-crf", "14", "-x264-params", "open-gop=1:keyint=48:min-keyint=24:bframes=3:scenecut=0"]
+
+
+def _fixture(tmp, args):
+    orig, repl = tmp / "o.mp4", tmp / "r.mkv"
+    r = subprocess.run(SRC + args + [str(orig)], capture_output=True)
+    if r.returncode:
+        pytest.skip("encoder missing: %s" % r.stderr[-100:])
+    subprocess.run(SRC + ["-c:v", "ffv1", str(repl)], check=True)
+    return orig, repl
+
+
+def _frames(path):
+    """{pts: md5} of every picture ffmpeg decodes, and its error output"""
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:v:0", "-f", "framemd5", "-"],
+                       capture_output=True, text=True)
+    fr = {}
+    for ln in r.stdout.splitlines():
+        if ln and not ln.startswith("#"):
+            f = [x.strip() for x in ln.split(",")]
+            fr[int(f[2])] = f[5]
+    return fr, r.stderr
+
+
+def _kept(tmp, data, m, lo, hi):
+    """what a KeepTap keeps for [lo, hi): every byte but the video samples'"""
+    runs, at, fo, out = [], lo, 0, b""
+    for o, n in m4.keep_spans(str(tmp / "o.mp4"), lo, hi) + [(hi, 0)]:
+        if o > at:
+            runs.append((at, o - at, fo))
+            out += data[at:o]
+            fo += o - at
+        at = o + n
+    (tmp / "k").write_bytes(out)
+    return subkeep.Kept(str(tmp / "k"), lo, hi, runs)
+
+
+def _rebuild(tmp, monkeypatch, args, g0=2, g1=5):
+    """(the rebuilt file's bytes, the original's, the plan, [lo, hi) of the stretch) after the module's own plan and build_chunk
+    rebuilt the GOPs g0..g1-1 of the original from a replacement of the same picture, and the plan's patch at B went in"""
+    orig, repl = _fixture(tmp, args)
+    monkeypatch.setattr(st, "find_offset", lambda *a: 0.0)
+    monkeypatch.setattr(st, "video_align", lambda *a, **k: (0.0, 1.0))
+    data = orig.read_bytes()
+    m = m4.Mp4Layout(str(orig))
+    try:
+        lo, hi = m.offs[m.sync[g0]], m.offs[m.sync[g1]]
+        a = SimpleNamespace(orig=str(orig), repl=str(repl), at=lo, to=hi, subs=_kept(tmp, data, m, lo, hi))
+    finally:
+        m.f.close()
+    S = m4.plan(a, {}, str(tmp / "w"))
+    out = bytearray(data)
+    try:
+        for c in range(len(S.chunks)):
+            pos, blob, _reps = m4.build_chunk(S, c)
+            out[pos:pos + len(blob)] = blob
+        for o, v in S.bpatch:
+            out[S.nxt[0] + o] = v
+    finally:
+        S.orig.f.close()
+    return bytes(out), data, S, (lo, hi)
+
+
+@NEED_FF
+def test_hevc_open_gop_is_refused_while_the_switch_is_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "OPEN_GOP", False)
+    assert st.rebuild_blockers(str(_fixture(tmp_path, HEVC_OG)[0])) == "leading frames (open GOP)"
+
+
+@NEED_ENC
+def test_hevc_open_gop_stretch_is_rebuilt_with_the_rasl_after_it_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "OPEN_GOP", True)
+    assert st.rebuild_blockers(str(_fixture(tmp_path, HEVC_OG)[0])) is None
+    out, data, S, (lo, hi) = _rebuild(tmp_path, monkeypatch, HEVC_OG)
+    reb = tmp_path / "rebuilt.mp4"
+    reb.write_bytes(out)
+    o, _ = _frames(tmp_path / "o.mp4")
+    r, err = _frames(reb)
+    assert err == ""  # a clean decode at -v error
+    m = m4.Mp4Layout(str(tmp_path / "o.mp4"))
+    try:
+        ia, ib = m.index_at(lo), m.index_at(hi)
+        shown = {m.cts[i] for i in range(ia, ib)}
+        held = {m.cts[i] for i in range(ib + 1, ib + 1 + m4._lead_after(m, ib))}
+        assert m4._lead_after(m, ia) > 0  # the stretch opens on a CRA with leading pictures: rebuilt as RADL
+    finally:
+        m.f.close()
+    fr, base = m.timescale // 24, min(m.cts)  # ffmpeg counts in frames from the first picture
+    held = {(t - base) // fr + min(o) for t in held}
+    shown = {(t - base) // fr + min(o) for t in shown}
+    assert 0 < len(held) <= m4.MAX_HELD and set(o) - set(r) == held and set(r) <= set(o)  # k pictures skipped, none else
+    assert shown - held == shown and len(r) == len(o) - len(held)
+    for t in set(r) - shown:  # every picture outside the stretch decodes to the same bytes
+        assert r[t] == o[t], t
+    assert sum(1 for t in shown if r[t] != o[t]) > 0  # the stretch really was re-encoded
+    # every byte outside the stretch is the original's but the BLA patch
+    patch = {S.nxt[0] + k: v for k, v in S.bpatch}
+    assert patch and all(out[i] == data[i] or patch.get(i) == out[i] for i in range(len(out)) if not lo <= i < hi)
+    assert [i for i in range(len(out)) if not lo <= i < hi and out[i] != data[i]] == sorted(patch)
+    assert len(out) == len(data)
+
+
+@NEED_FF
+def test_a_stretch_end_with_more_skipped_pictures_than_the_cap_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "OPEN_GOP", True)
+    orig, _ = _fixture(tmp_path, HEVC_OG)
+    assert st.rebuild_blockers(str(orig)) is None
+    monkeypatch.setattr(m4, "MAX_HELD", 0)
+    assert "leading pictures after the stretch would be skipped" in st.rebuild_blockers(str(orig))
+    with pytest.raises(st.OrigRefuse, match=r"\d+ leading pictures after the stretch"):
+        _rebuild(tmp_path, monkeypatch, HEVC_OG)
+
+
+@NEED_FF
+def test_h264_open_gop_is_still_refused_with_its_reason(tmp_path):
+    # leading B pictures after an H.264 IDR are invalid, and after a non-IDR I they refer to pictures the rebuilt GOP before lacks
+    orig, _ = _fixture(tmp_path, AVC_OG)
+    assert st.rebuild_blockers(str(orig)) == "leading frames (open GOP)"
+
+
+def test_an_encoder_hung_after_its_last_frame_fails_the_encode_and_does_not_stall(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "ENC_DRAIN_S", 1)
+    dec = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'YUV4MPEG2 W2 H2 F25:1 C420\\nFRAME\\n' + bytes(6))"]
+    enc = [sys.executable, "-c", "import sys, time; sys.stdin.buffer.read(); time.sleep(600)"]
+    with pytest.raises(st.ToolError, match="still running 1 s after its last frame"):
+        m4._run_pair(dec, enc, 1, {}, set(), 1, str(tmp_path / "err"))
+
+
+def test_a_hung_tool_run_with_a_timeout_fails_instead_of_stalling():
+    with pytest.raises(st.ToolError, match="still running after 1 s"):
+        st.run([sys.executable, "-c", "import time; time.sleep(600)"], timeout=1)
+
+
+def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen=None, wpp=0):
+    """_encode_gop on a fake encoder: 9 frames I0 b1 B2 b3 P4 b5 B6 b7 P8 (decode order I0 P4 B2 b1 b3 P8 B6 b5 b7),
+    each frame's sample `base[rank] * 2 ** (-(qp - 26) / div)` bytes, a frozen one 6; slots in decode order. refs
+    {rank: [ranks]}: a frame also grows `2 ** ((qp - 26) / rdiv)` with each reference's QP (a softer reference costs bytes);
+    seen, a list, gets each encode's {rank: qp}; wpp: bytes every frame costs while wavefronts are on (not tight)"""
+    import threading
+    ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(slots), timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 9}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={},
+                        clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"")
+    monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
+    monkeypatch.setattr(m4, "_enc_cmd", lambda S, qpf, es, bf, lead=0, keyint=-1, tight=False: [qpf, es, tight])
+    monkeypatch.setattr(m4, "_display_seq", lambda es, aus: [ranks.index(r) for r in range(9)])
+
+    def run_pair(dec, enc, n, frozen, grey, bps, err, pick=None, pre=0):
+        qp = {int(x.split()[0]): int(x.split()[2]) for x in open(enc[0])}
+        if seen is not None:
+            seen.append(qp)
+        with open(enc[1], "wb") as f:
+            for r in ranks:
+                grow = 2 ** sum((qp[x] - 26) / rdiv for x in (refs or {}).get(r, ()))
+                size = (6 if r in frozen else round(base[r] * 2 ** (-(qp[r] - 26) / div) * grow)) + (0 if enc[2] else wpp)
+                f.write(b"\0\0\0\1\x09\xf0\0\0\0\1" + (b"\x25" if r == 0 else b"\x21") + b"\x11" * max(1, size - 5))
+    monkeypatch.setattr(m4, "_run_pair", run_pair)
+    out, rep = m4._encode_gop(S, 0)
+    assert [len(b) for b in out] == list(slots)
+    return out, rep
+
+
+def test_a_plain_b_too_big_for_its_slot_is_dropped_and_freezes_nothing(tmp_path, monkeypatch):
+    # b1 (decode index 3) has an 8-byte slot: no picture fits; the old rule froze it, then the whole GOP after it
+    out, rep = _fit_gop(tmp_path, monkeypatch, [200, 200, 200, 8, 200, 200, 200, 200, 200], [50] * 9)
+    assert rep["frozen"] == 0 and rep["dropped"] == 1
+    assert out[3] == m4._filler(m4.AVC, 8)  # filler only: the player holds the picture before
+    assert all(out[j][4:5] in (b"\x25", b"\x21") for j in range(9) if j != 3)
+
+
+def test_a_frozen_frame_still_too_big_is_coded_without_wavefronts(tmp_path, monkeypatch):
+    # lab 2037, 7dc30339: a frozen B at QP 51 took 100 bytes of its 96-byte slot; wavefronts cost a skip frame ~37 bytes
+    base = [50] * 9
+    base[2] = 1000
+    out, rep = _fit_gop(tmp_path, monkeypatch, [200, 200, 20, 200, 200, 200, 200, 200, 200], base, wpp=30)
+    assert rep["tight"] and rep["frozen"] >= 1
+
+
+def test_a_p_under_late_qp_takes_a_bigger_jump_before_it_is_frozen(tmp_path, monkeypatch):
+    # P4 shrinks slowly with QP and is still over at the fifth encode (QP 33): it fits at 36 instead of freezing 4 frames
+    base = [50] * 9
+    base[4] = 230
+    out, rep = _fit_gop(tmp_path, monkeypatch, [200] * 9, base)
+    assert rep["frozen"] == 0 and rep["dropped"] == 0 and rep["passes"] == 6
+
+
+def test_frames_pushed_over_by_their_references_raise_late_are_fitted_without_freezing(tmp_path, monkeypatch):
+    # lab 1815: each raise made the frames referring to the raised one bigger, so frames in their slots went over one after
+    # another until the passes ran out and 179 frames froze; this ripple must still fit without freezing
+    base = [50, 140, 150, 140, 185, 140, 150, 140, 185]
+    refs = {4: [0], 8: [4], 2: [0, 4], 6: [4, 8], 1: [0, 2], 3: [2, 4], 5: [4, 6], 7: [6, 8]}
+    out, rep = _fit_gop(tmp_path, monkeypatch, [200] * 9, base, div=10, refs=refs, rdiv=9)
+    assert rep["frozen"] == 0 and rep["dropped"] == 0
+
+
+def test_the_late_raise_leaves_the_i_and_frames_with_room_alone(tmp_path, monkeypatch):
+    # lab 1836: the GOP-wide raise took the I to 16% of its slot and frames frozen on its picture no longer fit; only a P or
+    # B near its slot is at risk of being pushed over, so only those rise with it
+    base = [50] * 9
+    base[4] = 230  # P4 is over until the sixth encode
+    base[6] = 185  # B6 sits at 92% of its slot
+    seen = []
+    _fit_gop(tmp_path, monkeypatch, [200] * 9, base, seen=seen)
+    assert len(seen) >= 5
+    # seen[3] is the last encode before the late rules: early, frames under half their slot were lowered
+    assert seen[-1][0] == seen[3][0]  # the I
+    assert seen[-1][2] == seen[3][2] and seen[-1][1] == seen[3][1]  # B2 and b1, far under their slots
+    assert seen[-1][6] > seen[3][6]  # B6, near its slot, rose with the late raise
+
+
+def test_late_an_over_p_raises_the_anchors_after_it_even_with_room(tmp_path, monkeypatch):
+    # lab 1853: late, only frames within 20% of their slot rose with the raise; anchors after an over P with more room
+    # grew past their slots a pass later (they refer back through it) and 184 frames froze; lab 1859: they rise with it
+    base = [50] * 9
+    base[4] = 230  # P4 is over until the sixth encode
+    seen = []
+    _fit_gop(tmp_path, monkeypatch, [200] * 9, base, seen=seen)
+    assert seen[4][8] == seen[3][8] + m4.LATE_BUMP  # P8, at a quarter of its slot, rose with P4 over in the first late pass
+    assert seen[4][0] == seen[3][0]  # the I, before the over P, did not
+
+
+def _zero_stub(tmp, monkeypatch, args, g0=2, g1=5):
+    """(orig, repl, a) with the original's bytes of GOPs g0..g1-1 read as zeros after the first sample, as the stub
+    of a stretch lost on every Usenet copy reads them live; the kept bytes are the intact file's"""
+    orig, repl = _fixture(tmp, args)
+    data = orig.read_bytes()
+    m = m4.Mp4Layout(str(orig))
+    try:
+        lo, hi = m.offs[m.sync[g0]], m.offs[m.sync[g1]]
+        kept = _kept(tmp, data, m, lo, hi)
+        z0 = m.offs[m.sync[g0] + 1]
+    finally:
+        m.f.close()
+    orig.write_bytes(data[:z0] + bytes(hi - z0) + data[hi:])
+    return orig, repl, SimpleNamespace(orig=str(orig), repl=str(repl), at=lo, to=hi, subs=kept)
+
+
+
+@NEED_ENC
+def test_zeroed_stretch_of_the_stub_plans_with_a_release_of_another_size(tmp_path, monkeypatch):
+    """smoke 1900: the stub reads a lost stretch as zeros. With a release of another size, donor_fit reads the
+    original's keyframes before A (-skip_frame nokey); its decoder runs on into the zeros, and ffmpeg failed the
+    whole call on its error rate (each zeroed sample an error, only a few keyframes decoded)"""
+    monkeypatch.setattr(m4, "OPEN_GOP", True)
+    monkeypatch.setattr(st, "find_offset", lambda *a: 0.0)
+    monkeypatch.setattr(st, "video_align", lambda *a: (0.0, 1.0))
+    _o, _r, a = _zero_stub(tmp_path, monkeypatch, HEVC_OG)
+    small = tmp_path / "small.mkv"
+    subprocess.run(SRC + ["-vf", "scale=160:90", "-c:v", "ffv1", str(small)], check=True)
+    a.repl = str(small)
+    rep = {}
+    S = m4.plan(a, rep, str(tmp_path / "w"))
+    S.orig.f.close()
+    assert rep["donor"]["size"] == [160, 90]
+
+
+# ---------------------------------------------------------------- the rebuilt stretch decodes under the original's SPS
+
+HEVC_CG = ["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-x265-params",
+           "open-gop=0:keyint=48:min-keyint=24:bframes=4:scenecut=0:crf=14:log-level=none"]
+
+
+def _stretch_nal_types(out, data, S, lo, hi):
+    """NAL types of every video sample of [lo, hi) in the rebuilt file"""
+    got = set()
+    for o, n in zip(S.orig.offs, S.orig.sizes):
+        if lo <= o < hi:
+            p = o
+            while p < o + n:
+                ln = int.from_bytes(out[p:p + 4], "big")
+                got.add((out[p + 4] >> 1) & 0x3F)
+                p += 4 + ln
+    return got
+
+
+@NEED_ENC
+def test_hevc_stretch_decodes_under_the_originals_sps_with_none_of_its_own(tmp_path, monkeypatch):
+    out, data, S, (lo, hi) = _rebuild(tmp_path, monkeypatch, HEVC_CG)
+    assert S.sps_shared is True
+    assert not _stretch_nal_types(out, data, S, lo, hi) & {32, 33}
+    reb = tmp_path / "rebuilt.mp4"
+    reb.write_bytes(out)
+    r, err = _frames(reb)
+    assert err == "" and len(r) == len(_frames(tmp_path / "o.mp4")[0])
+
+
+@NEED_ENC
+def test_hevc_stretch_falls_back_to_its_own_sets_when_the_original_is_not_shareable(tmp_path, monkeypatch):
+    # x265_match refuses this original: our own sets stay in band
+    monkeypatch.setattr(m4.sx, "x265_match", lambda of: ([], "refused"))
+    out, data, S, (lo, hi) = _rebuild(tmp_path, monkeypatch, HEVC_CG)
+    assert S.sps_shared is False
+    assert {32, 33} <= _stretch_nal_types(out, data, S, lo, hi)
+    reb = tmp_path / "rebuilt.mp4"
+    reb.write_bytes(out)
+    assert _frames(reb)[1] == ""
+
+
+
+def test_an_original_coded_bigger_than_it_shows_is_padded_where_its_crop_shows_it():
+    of = {"chroma_format_idc": 1, "log2_min_cb": 4, "width": 1280, "height": 736, "conf_win": (0, 0, 0, 8)}
+    assert m4._share_pad(of, 1280, 720) == (1280, 736, 0, 0)  # 627818a3: libx265 codes 720 rows, a multiple of 16
+    assert m4._share_pad(dict(of, conf_win=(0, 0, 4, 4)), 1280, 720) == (1280, 736, 0, 8)
+    assert m4._share_pad(dict(of, height=1088, conf_win=(0, 0, 0, 4)), 1280, 1080) is None  # libx265's own 1088
+    assert m4._share_pad(of, 1280, 704) is None  # the crop shows another size
+    assert m4._share_pad({"stop": "not HEVC"}, 1280, 720) is None
+
+
+def test_libx265_pyramid_follows_the_originals_reorder_and_tight_drops_wavefronts():
+    S = SimpleNamespace(vt={"codec": m4.HEVC}, preset="fast", flags=[], share_x=[], of={"reorder": 1})
+    cmd = m4._enc_cmd(S, "q", "o", 3)
+    assert "--no-b-pyramid" in cmd and "--b-pyramid" not in cmd and "--no-wpp" not in cmd
+    S.of = {"reorder": 2}
+    assert "--b-pyramid" in m4._enc_cmd(S, "q", "o", 3)
+    S.of = {"stop": "not HEVC"}
+    cmd = m4._enc_cmd(S, "q", "o", 3, tight=True)
+    assert "--b-pyramid" in cmd and "--no-wpp" in cmd
+
+
+@NEED_ENC
+def test_hevc_original_coded_taller_than_it_shows_shares_its_sps(tmp_path, monkeypatch):
+    """627818a3: coded 1280x736, the SPS cropping 16 rows, reorder 1. Our pictures padded to the coded size, and libx265
+    without a B-pyramid, decode under the original's SPS"""
+    raw = tmp_path / "o.hevc"
+    r = subprocess.run(SRC + ["-vf", "pad=192:128", "-c:v", "libx265", "-x265-params",
+                              "ctu=32:min-cu-size=16:bframes=3:b-pyramid=0:open-gop=0:keyint=48:min-keyint=24:scenecut=0:crf=14:"
+                              "log-level=none", "-bsf:v", "hevc_metadata=crop_bottom=20", str(raw)], capture_output=True)
+    if r.returncode:
+        pytest.skip("encoder missing: %s" % r.stderr[-100:])
+    args = ["-c:v", "copy", "-tag:v", "hvc1"]
+    orig, repl = tmp_path / "o.mp4", tmp_path / "r.mkv"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-r", "24", "-i", str(raw), "-y"] + args + [str(orig)], check=True)
+    subprocess.run(SRC + ["-c:v", "ffv1", str(repl)], check=True)
+    monkeypatch.setattr(sys.modules[__name__], "_fixture", lambda tmp, a: (orig, repl))
+    out, data, S, (lo, hi) = _rebuild(tmp_path, monkeypatch, args)
+    assert S.of["height"] == 128 and S.of["conf_win"] == (0, 0, 0, 10) and S.of["reorder"] == 1
+    assert S.pad == (192, 128, 0, 0)
+    assert S.sps_shared is True, getattr(S, "share_why", None)
+    assert not _stretch_nal_types(out, data, S, lo, hi) & {32, 33}
+    reb = tmp_path / "rebuilt.mp4"
+    reb.write_bytes(out)
+    fr, err = _frames(reb)
+    assert err == "" and len(fr) == len(_frames(orig)[0])

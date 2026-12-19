@@ -64,6 +64,7 @@ type Metrics struct {
 	BgRefused       atomic.Int64 // background or unlisted reads refused: budget spent
 	FillStalls      atomic.Int64 // player reads served from the remote because the promote made no progress
 	PausedRemote    atomic.Int64 // player reads sent to the remote at once because the runner is paused
+	RemoteFirst     atomic.Int64 // player reads of an unlisted, unheld chunk served from the remote, not waited for
 	PendingZeroRuns atomic.Int64 // chunks of a pending manifest served with a zero run after a second fetch
 	// BgLeft reports the bytes of the daily background budget left. It is asked at every scrape.
 	BgLeft func() int64
@@ -109,6 +110,7 @@ func (m *Metrics) WriteProm(w io.Writer) {
 	g("tierfs_bg_budget_refused_total", "counter", "Background or unlisted reads refused because the daily remote byte budget was spent.", m.BgRefused.Load())
 	g("tierfs_bg_budget_left_bytes", "gauge", "Remote bytes the background and unlisted readers may still read today.", m.bgLeft())
 	g("tierfs_paused_remote_reads_total", "counter", "Player reads served from the remote at once because the runner is paused.", m.PausedRemote.Load())
+	g("tierfs_remote_first_reads_total", "counter", "Player reads of a chunk the promote had not listed, served from the verified remote instead of waiting.", m.RemoteFirst.Load())
 	g("tierfs_fill_stalls_total", "counter", "Player reads served from the remote because the promote made no progress.", m.FillStalls.Load())
 	g("tierfs_pending_zero_runs_total", "counter", "Chunks of a pending manifest served with a zero run after a second fetch.", m.PendingZeroRuns.Load())
 	g("tierfs_manifests", "gauge", "Valid manifests currently loaded.", m.Manifests.Load())

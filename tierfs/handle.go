@@ -44,6 +44,7 @@ type handle struct {
 	lastErr    error
 	lastErrAt0 int64 // start of the chunk the last remote error hit
 	lastErrAt  time.Time
+	badRemote  atomic.Int64           // a chunk the remote failed to verify (-1: none): no remote-first read looks past it
 	cur        atomic.Pointer[stream] // mirror of st, so close can cancel without mu
 	cur2       atomic.Pointer[stream] // mirror of st2
 	st2Timer   *time.Timer            // expires st2; guarded by mu
@@ -99,6 +100,7 @@ func (s *Server) openHandle(e *entry) (*handle, error) {
 	}
 	h := &handle{srv: s, m: m, stub: f, ck: &chunkCheck{base: m.HeadLen, size: m.ChunkSize, sums: e.sums, pending: m.Pending},
 		fill: newFillView(filepath.Join(s.cfg.Manifests, m.ID+".fill"))}
+	h.badRemote.Store(-1)
 	s.m.OpenHandles.Add(1)
 	s.ev.Emit(m.ID, "open", 0, 0)
 	return h, nil
@@ -329,6 +331,9 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64, budgeted bool
 			return err
 		}
 		h.dropStream()
+		if errors.Is(err, errRemoteRetrying) {
+			return err // a remote-first try gave way to the wait: no failure to remember
+		}
 		if errors.Is(err, errBgBudget) {
 			if budgeted {
 				return err
@@ -342,9 +347,16 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64, budgeted bool
 			continue // idle timeout or race with a trim: start a fresh stream
 		}
 		var bc *badChunkError
-		if errors.As(err, &bc) && (bc.Offset < h.ck.alignDown(off) || bc.Offset >= off+int64(len(p))) {
+		reach := off + int64(len(p))
+		if t, ok := ctx.Value(remoteFirstKey{}).(int64); ok && t > reach {
+			reach = t // a remote-first read needs the chunks through its lookahead verified
+		}
+		if errors.As(err, &bc) && (bc.Offset < h.ck.alignDown(off) || bc.Offset >= reach) {
 			// The stream ran ahead into a bad chunk this read does not need.
 			continue
+		}
+		if errors.As(err, &bc) {
+			h.badRemote.Store(bc.Offset)
 		}
 		if ctx.Err() == nil && !errors.As(err, &bc) { // a bad chunk says nothing about other chunks
 			h.lastErr, h.lastErrAt, h.lastErrAt0 = err, time.Now(), h.ck.alignDown(off)

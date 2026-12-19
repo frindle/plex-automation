@@ -743,10 +743,62 @@ def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
     assert pick() == ("hevc_nvenc", None) and len(calls) == 2
 
 
+def test_hevc_qsv_is_probed_only_when_switched_on_and_after_nvenc(monkeypatch):
+    def pick(qsv, ok):
+        monkeypatch.setattr(ls, "_ENC_CACHE", {})
+        monkeypatch.delenv("TIERING_QSV", raising=False)
+        if qsv:
+            monkeypatch.setenv("TIERING_QSV", "1")
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0 if any(e in cmd for e in ok) else 1)
+        return ls.pick_encoder("V_MPEGH/ISO/HEVC", run=run, now=lambda: 0.0), calls
+    got, calls = pick(False, ("hevc_qsv",))  # off: the one NVENC probe, as before
+    assert got == ("libx265", ls.X265_LIVE_PRESET) and len(calls) == 1 and "hevc_qsv" not in calls[0]
+    assert calls[0] == ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=256x144:d=0.2",
+                        "-c:v", "hevc_nvenc", "-f", "null", "-"]
+    got, calls = pick(True, ("hevc_qsv",))
+    assert got == ("hevc_qsv", None) and len(calls) == 2 and "-init_hw_device" in calls[1]
+    assert pick(True, ("hevc_nvenc", "hevc_qsv"))[0] == ("hevc_nvenc", None)
+    assert pick(True, ())[0] == ("libx265", ls.X265_LIVE_PRESET)
+
+
+def test_a_live_av1_rebuild_asks_the_gpus_first_then_libsvtav1(monkeypatch):
+    def pick(qsv, ok):
+        monkeypatch.setattr(ls, "_ENC_CACHE", {})
+        monkeypatch.setattr(ls, "_GPUS", {})
+        monkeypatch.delenv("TIERING_QSV", raising=False)
+        if qsv:
+            monkeypatch.setenv("TIERING_QSV", "1")
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd[cmd.index("-c:v") + 1])
+            return SimpleNamespace(returncode=0 if calls[-1] in ok else 1)
+        return ls.pick_encoder("V_AV1", run=run, now=lambda: 0.0), calls, ls.open_gpus("V_AV1")
+    assert pick(False, ("av1_qsv",)) == (("libsvtav1", None), ["av1_nvenc"], ())  # its preset: stitch.av1_fit
+    assert pick(True, ("av1_qsv",)) == (("av1_qsv", None), ["av1_nvenc", "av1_qsv"], ("av1_qsv",))
+    assert pick(True, ("av1_nvenc", "av1_qsv")) == (("av1_nvenc", None), ["av1_nvenc", "av1_qsv"], ("av1_nvenc", "av1_qsv"))
+    assert pick(True, ()) == (("libsvtav1", None), ["av1_nvenc", "av1_qsv"], ())
+    for picked in (("av1_qsv", None), ("libsvtav1", None)):
+        assert ls.live_encoder("V_AV1", 1920, 1080, pick=lambda c: picked) == picked + (None,)
+
+
+def test_a_live_hevc_rebuild_falls_back_to_qsv_when_libx265_cannot_keep_the_sps():
+    assert ls.live_encoder("V_MPEGH/ISO/HEVC", 1920, 1080, pick=lambda c: ("hevc_qsv", None)) == (
+        "libx265", "superfast", "hevc_qsv")
+    assert ls.live_encoder("V_MPEGH/ISO/HEVC", 3840, 2160, pick=lambda c: ("hevc_qsv", None)) == (
+        "libx265", "superfast", "hevc_qsv")
+    assert ls.live_encoder("V_MPEGH/ISO/HEVC", 7680, 4320, pick=lambda c: ("hevc_qsv", None)) == ("hevc_qsv", None, None)
+
+
 @pytest.mark.parametrize("codec,w,h,gpu,want", [
     ("V_MPEGH/ISO/HEVC", 1920, 1080, True, ("libx265", "superfast", "hevc_nvenc")),  # keeps the SPS; GPU if not
     ("V_MPEGH/ISO/HEVC", 1920, 800, False, ("libx265", "superfast", None)),
-    ("V_MPEGH/ISO/HEVC", 3840, 2160, True, ("hevc_nvenc", None, None)),  # too slow on the CPU
+    ("V_MPEGH/ISO/HEVC", 3840, 2160, True, ("libx265", "superfast", "hevc_nvenc")),
+    ("V_MPEGH/ISO/HEVC", 7680, 4320, True, ("hevc_nvenc", None, None)),  # too slow on the CPU
     ("V_MPEGH/ISO/HEVC", 3840, 2160, False, ("libx265", "superfast", None)),
     ("V_MPEG4/ISO/AVC", 1920, 1080, True, ("h264_nvenc", None, None)),
     ("V_MPEG4/ISO/AVC", 1920, 1080, False, ("libx264", "veryfast", None))])
@@ -755,6 +807,21 @@ def test_a_live_hevc_rebuild_up_to_1080p_is_encoded_to_keep_the_original_sps(cod
     picked = (("hevc_nvenc" if hevc else "h264_nvenc"), None) if gpu else \
         (("libx265", ls.X265_LIVE_PRESET) if hevc else ("libx264", "veryfast"))
     assert ls.live_encoder(codec, w, h, pick=lambda c: picked) == want
+
+
+@pytest.mark.parametrize("gpu,want", [(True, ("hevc_nvenc", None, None)), (False, ("libx265", "superfast", None))])
+def test_with_hevc_live_gpu_set_an_hevc_rebuild_goes_to_the_gpu_when_it_opens(monkeypatch, gpu, want):
+    monkeypatch.setenv("TIERING_HEVC_LIVE_GPU", "1")
+    picked = ("hevc_nvenc", None) if gpu else ("libx265", ls.X265_LIVE_PRESET)
+    assert ls.live_encoder("V_MPEGH/ISO/HEVC", 3840, 2160, pick=lambda c: picked) == want
+
+
+@pytest.mark.parametrize("w,h,want", [(3840, 2160, ("hevc_nvenc", None, None)),
+                                      (1920, 1080, ("libx265", "superfast", "hevc_nvenc")),
+                                      (2560, 1440, ("libx265", "superfast", "hevc_nvenc"))])
+def test_with_hevc_live_gpu_4k_only_pictures_above_1440p_go_to_the_gpu(monkeypatch, w, h, want):
+    monkeypatch.setenv("TIERING_HEVC_LIVE_GPU", "4k")
+    assert ls.live_encoder("V_MPEGH/ISO/HEVC", w, h, pick=lambda c: ("hevc_nvenc", None)) == want
 
 
 @pytest.mark.parametrize("enc,fails,ok", [(("hevc_nvenc", None), 2, True), (("hevc_nvenc", None), 3, True),
@@ -1847,3 +1914,39 @@ def test_no_early_pick_when_nobody_watches(env):
     fake = WarmRescue(reader)
     env.promote(reader, urgent=lambda: False, rescue=fake)
     assert fake.warmed == []
+
+
+def test_articles_a_check_found_gone_cut_the_re_reads_and_pick_the_release_at_once(env, monkeypatch):
+    monkeypatch.setattr(ops, "MISMATCH_PAUSES", (0.0, 0.0, 0.0))  # the ladder: four reads of a wrong chunk
+    st.log_event(env.db, ID, "articles_gone", {"articles": 3})
+    reader, row = _dead_reader(env)
+    fake = WarmRescue(reader)
+    r = env.promote(reader, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    assert fake.warmed == [0]  # at the promote's start, before the chunk is read
+    assert sum(1 for o, n in reader.calls if o <= reader.corrupt_at < o + n) == 2  # one re-read, not three
+
+
+def test_articles_gone_before_the_last_complete_stat_do_not_count(env):
+    st.log_event(env.db, ID, "articles_gone", {"articles": 3})
+    assert ops._articles_gone(env.db, ID, st.get(env.db, ID))
+    st.update_if(env.db, ID, st.get(env.db, ID)["state"], last_stat_ok_ts=time.time() + 1)
+    assert not ops._articles_gone(env.db, ID, st.get(env.db, ID))
+
+
+def test_articles_gone_before_the_copy_was_uploaded_again_do_not_count(env):
+    st.log_event(env.db, ID, "articles_gone", {"articles": 3})
+    st.log_event(env.db, ID, "offloaded", {"stub": "again"})
+    assert not ops._articles_gone(env.db, ID, st.get(env.db, ID))
+
+
+def test_every_gpu_that_opens_is_listed_fastest_first(monkeypatch):
+    def look(qsv):
+        monkeypatch.setattr(ls, "_ENC_CACHE", {})
+        monkeypatch.delenv("TIERING_QSV", raising=False)
+        if qsv:
+            monkeypatch.setenv("TIERING_QSV", "1")
+        got = ls.pick_encoder("V_MPEGH/ISO/HEVC", run=lambda cmd, **kw: SimpleNamespace(returncode=0), now=lambda: 0.0)
+        return got, ls.open_gpus("V_MPEGH/ISO/HEVC")
+    assert look(True) == (("hevc_nvenc", None), ("hevc_nvenc", "hevc_qsv"))
+    assert look(False) == (("hevc_nvenc", None), ("hevc_nvenc",))

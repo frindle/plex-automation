@@ -231,7 +231,7 @@ def test_search_reports_partial_and_failed():
     bad = FakeNewznab({})
     bad.fail = True
     try:
-        c = nz.NewznabClient([nz.Indexer("a", good.url, "nzkey"), nz.Indexer("b", bad.url, "nzkey")])
+        c = nz.NewznabClient([nz.Indexer("b", bad.url, "nzkey"), nz.Indexer("a", good.url, "nzkey")])
         res = c.search(title="Movie")
         assert res.partial and res.failed == 1 and res.total == 2 and len(res) == 1
         full = nz.NewznabClient([nz.Indexer("a", good.url, "nzkey")]).search(title="Movie")
@@ -252,8 +252,8 @@ def test_qualify_unsure_restore_check_is_a_fail(tmp_path):
         importer = am.ImportClient(w.am.url, APIKEY, reader=reader, mount_path="/mnt/am",
                                    poll_interval=0, sleep=lambda s: None)
         # the second indexer is down: the exact NZB is found, the restore check is partial
-        two = nz.NewznabClient([nz.Indexer("one", w.nz.url, "nzkey"),
-                                nz.Indexer("two", down.url, "nzkey")])
+        two = nz.NewznabClient([nz.Indexer("two", down.url, "nzkey"),
+                                nz.Indexer("one", w.nz.url, "nzkey")])
         p, s = ns.Checker(w.prim.cfg()), ns.Checker(w.sec.cfg())
         try:
             r = q.qualify(w.row, reader=reader, importer=importer, indexers=two,
@@ -545,3 +545,35 @@ def test_missing_year_needs_an_exact_title():
 def test_gz_nzb_still_reads_after_unique_temp(tmp_path):
     p = nz.archive_nzb(make_nzb(["a@x"]), str(tmp_path), "n")
     assert gzip.decompress(open(p, "rb").read()) == make_nzb(["a@x"])
+
+
+# ---- source resolution probed from the file's head when the name says nothing
+
+def test_source_resolution_probes_head_when_name_silent(tmp_path, monkeypatch):
+    f = tmp_path / "Show - S10E11.mp4"
+    f.write_bytes(b"x" * 100)
+    calls = []
+    monkeypatch.setattr(q.probe_mod, "probe_bytes", lambda d: calls.append(len(d)) or {"res": 720})
+    row = {"lib_path": str(f)}
+    assert q.source_resolution(row) == 720 and q.resolution_floor(720) == 720
+    assert q.source_resolution(row) == 720
+    assert calls == [100]  # cached; bounded read
+
+
+def test_source_resolution_named_does_not_probe(tmp_path, monkeypatch):
+    f = tmp_path / "Show.1080p.mp4"
+    f.write_bytes(b"x")
+    monkeypatch.setattr(q.probe_mod, "probe_bytes", lambda d: 1 / 0)
+    assert q.source_resolution({"lib_path": str(f)}) == 1080
+
+
+def test_source_resolution_probe_failures_give_zero(tmp_path, monkeypatch):
+    f = tmp_path / "Show - S10E12.mp4"
+    f.write_bytes(b"y")
+    assert q.source_resolution({"lib_path": str(tmp_path / "gone.mp4")}) == 0
+    monkeypatch.setattr(q.probe_mod, "probe_bytes", lambda d: {"res": None})
+    assert q.source_resolution({"lib_path": str(f)}) == 0
+    g = tmp_path / "Show - S10E13.mp4"
+    g.write_bytes(b"z")
+    monkeypatch.setattr(q.probe_mod, "probe_bytes", lambda d: 1 / 0)
+    assert q.source_resolution({"lib_path": str(g)}) == 0

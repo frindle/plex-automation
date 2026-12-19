@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math"
 	"os"
 	"sync"
 	"time"
@@ -11,9 +12,9 @@ import (
 
 // DefaultBgBytesPerDay is the most remote bytes the background and unlisted
 // readers may fetch from the provider in one UTC day (TIERFS_BG_BYTES_PER_DAY).
-// A whole-file analysis of a remux is tens of GiB, so a library-wide Analyze
-// would otherwise move terabytes from the provider.
-const DefaultBgBytesPerDay int64 = 100 << 30
+// No cap: Plex's analysis of an offloaded file must work as on a local one. Set
+// TIERFS_BG_BYTES_PER_DAY only for a provider that limits downloads.
+const DefaultBgBytesPerDay int64 = math.MaxInt64
 
 // DefaultBgBudgetFile is the file name of the persisted counter, inside the
 // manifests folder unless TIERFS_BG_BUDGET_FILE says otherwise. The manifest

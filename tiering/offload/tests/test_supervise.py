@@ -779,3 +779,27 @@ def test_a_pause_resets_the_crash_loop_count(tmp_path):
                                      "SUPERVISE_CRASH_LOOP_N": "3"})
     assert rc == 0
     assert not alerts.exists() or alerts.read_text() == ""
+
+
+def test_snapshot_metrics_writes_atomically_and_fails_silently(tmp_path):
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            ok = self.path == "/metrics"
+            self.send_response(200 if ok else 404)
+            self.end_headers()
+            self.wfile.write(b"tierfs_manifests 3\n")
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    out = tmp_path / "tierfs-metrics.prom"
+    sv.snapshot_metrics(f"http://127.0.0.1:{srv.server_port}/healthz", str(out))
+    srv.shutdown()
+    assert out.read_text() == "tierfs_manifests 3\n" and not (tmp_path / "tierfs-metrics.prom.tmp").exists()
+    sv.snapshot_metrics("http://127.0.0.1:1/healthz", str(out))  # refused: no raise, old file kept
+    assert out.exists()
+    assert settings(tmp_path, TIERING_DB=str(tmp_path / "d" / "tiering.db")).prom == str(tmp_path / "d" / "tierfs-metrics.prom")

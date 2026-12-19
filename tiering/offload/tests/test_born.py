@@ -1,0 +1,455 @@
+"""Born-offloaded import (offload.born): the NZB checks, the import with no old row, the deferred
+hash and the rollback of a failed probe. The substitute's fakes (test_substitute.world) stand in
+for AltMount and the providers; the stub, manifest, row and library link are real."""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import time  # noqa: E402
+
+import pytest  # noqa: E402
+import test_substitute_round2 as R2  # noqa: E402
+import test_substitute as TS  # noqa: E402
+import test_substitute_real_path as RP  # noqa: E402
+
+_forget_lazy_imports = RP._forget_lazy_imports
+
+REMOTE = "/new/Born.2000.Remux.mkv"
+MOVIE = {"id": 7, "title": "Movie", "year": 2000, "imdbId": "tt1", "path": "/movies/Movie (2000)"}
+
+
+def nzb(*names):
+    files = "".join(f'<file subject="x &quot;{n}&quot; yEnc (1/2)"><segments>'
+                    f'<segment bytes="10" number="1">{n}@a</segment></segments></file>' for n in names)
+    return f'<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">{files}</nzb>'.encode()
+
+
+GOOD = nzb("Movie.2000.2160p.Remux.mkv", "Movie.2000.2160p.Remux.par2")
+
+
+class Radarr:
+    def get(self, path):
+        assert path == "/api/v3/movie/7"
+        return MOVIE
+
+
+def born_world(tmp_path, monkeypatch, raw=GOOD, stat="ok", blockers=None, base=TS.world, **kw):
+    from offload import stitch
+    w = base(tmp_path, monkeypatch, **kw)
+    w.stat[raw] = stat
+    w.importer.remote = REMOTE
+    w.reader.files[REMOTE] = TS.DATA
+    w.notified = []
+    w.deps.notify = lambda row, share: w.notified.append((row["id"], share))
+    monkeypatch.setattr(stitch, "rebuild_blockers", lambda p: blockers)
+    w.pairs = [("/movies", str(tmp_path / "lib"))]
+    w.movie = {**MOVIE, "path": "/movies"}  # the share folder is the test's lib dir
+    w.raw = raw
+    return w
+
+
+def run(w, apply=True):
+    from offload import born
+    return born.born_import(w.db, w.raw, "Movie.2000.2160p.Remux", w.movie, w.pairs, w.deps, apply=apply)
+
+
+def nothing_left(w):
+    assert os.listdir(w.tmp / "stubs") == ["aaaaaaaaaaaaaaaa.mkv"]
+    assert os.listdir(w.tmp / "man") == []
+    assert os.listdir(w.tmp / "lib") == ["Movie.mkv"]  # the old row's link only
+    assert w.db.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
+    assert not w.notified
+
+
+def test_dry_run_checks_and_changes_nothing(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch)
+    r = run(w, apply=False)
+    assert r.ok and r.reason.startswith("would import")
+    assert not w.importer.calls
+    nothing_left(w)
+
+
+def test_dry_run_from_the_command_line(tmp_path, monkeypatch, caplog):
+    from offload import born
+    w = born_world(tmp_path, monkeypatch)
+    h = RP.hand(tmp_path, monkeypatch, w)
+    h.env["TIERING_ARR_PATH_MAP"] = f"/movies={tmp_path / 'lib'}"
+    p = tmp_path / "Movie.nzb"
+    p.write_bytes(GOOD)
+    with caplog.at_level("INFO"):
+        rc = born.main(["--nzb", str(p), "--movie-id", "7", "--dry-run"], env=h.env, deps=w.deps,
+                       radarrs=[Radarr()])
+    assert rc == 0 and "dry run: would import" in caplog.text
+    assert not w.importer.calls
+
+
+@pytest.mark.parametrize("raw,why", [
+    (nzb("a.mkv", "b.mkv"), "2 posted files"),
+    (nzb("Movie.part01.rar", "Movie.part02.rar", "Movie.mkv"), "RAR parts with other files"),
+    (nzb("Movie.7z.001"), "7z, zip"),
+    (nzb("Movie.7z"), "7z, zip"),
+    (nzb("Movie.zip"), "7z, zip"),
+    (nzb("Movie.001", "Movie.002"), "7z, zip"),
+    (nzb("a.mkv", "a.sample.mkv", "b.mkv"), "2 posted files"),
+    (nzb("Movie.mp4"), "not .mkv"),
+    (nzb("Movie.par2"), "0 posted files"),
+    (b"not xml", "not an NZB"),
+])
+def test_nzb_rejects(tmp_path, monkeypatch, raw, why):
+    w = born_world(tmp_path, monkeypatch, raw=raw)
+    r = run(w)
+    assert not r.ok and why in r.reason and r.reason.startswith("rejected")
+    assert not w.importer.calls  # nothing was fetched
+    nothing_left(w)
+
+
+@pytest.mark.parametrize("raw", [
+    nzb("Movie.part01.rar", "Movie.part02.rar", "Movie.par2"),
+    nzb("Movie.rar", "Movie.r00", "Movie.r01"),
+    nzb("Movie.part01.rar", "Movie.nfo", "Movie.srr", "Movie.sfv"),
+    nzb("Movie.mkv", "Movie.nfo", "Sample-Movie.mkv"),
+    nzb("d41d8cd98f00b204e9800998ecf8427e"),
+])
+def test_nzb_accepts(raw):
+    from offload import born
+    assert born.reject(raw) is None
+
+
+RARS = nzb("Movie.part01.rar", "Movie.part02.rar")
+
+
+def test_a_passworded_rar_set_is_rejected_before_stat(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch, raw=RARS)
+    w.deps.peek = lambda raw: "encrypted"
+    w.deps.stat_raw = lambda raw: pytest.fail("stat_raw called")
+    r = run(w)
+    assert not r.ok and r.reason == "rejected: passworded RAR"
+    assert not w.importer.calls
+
+
+@pytest.mark.parametrize("word", ["unknown", "clear"])
+def test_an_unpeeked_rar_set_goes_on(tmp_path, monkeypatch, word):
+    w = born_world(tmp_path, monkeypatch, raw=RARS)
+    w.deps.peek = lambda raw: word
+    r = run(w, apply=False)
+    assert r.ok and r.reason.startswith("would import")
+
+
+def test_an_mkv_is_not_peeked(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch)
+    w.deps.peek = lambda raw: pytest.fail("peeked")
+    assert run(w, apply=False).ok
+
+
+def test_an_article_that_is_gone_rejects_before_any_import(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch, stat="missing")
+    r = run(w)
+    assert not r.ok and "articles missing" in r.reason and not w.importer.calls
+    nothing_left(w)
+
+
+def test_an_imported_file_that_is_not_mkv_is_discarded(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch)
+    w.importer.remote = "/new/Born.mp4"
+    w.reader.files["/new/Born.mp4"] = TS.DATA
+    r = run(w)
+    assert not r.ok and "not .mkv" in r.reason
+    nothing_left(w)
+
+
+def test_import_makes_a_born_row_and_defers_its_hash(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch)
+    r = run(w)
+    assert r.ok, r.reason
+    new = w.db.execute("SELECT id FROM files WHERE id!='aaaaaaaaaaaaaaaa'").fetchall()
+    assert len(new) == 1
+    row = w.st.get(w.db, new[0][0])
+    share = str(tmp_path / "lib" / "Born.2000.Remux.mkv")
+    assert row["state"] == "offloaded" and row["kind"] == "movie" and row["imdb_id"] == "tt1"
+    assert row["lib_path"] == share and os.path.islink(share)
+    m = TS.man(w, row["id"])
+    assert m["born"] is True and m["pending"] is True
+    assert os.stat(row["stub_path"]).st_blocks * 512 < TS.SIZE  # a hole, not the file
+    assert not w.bg  # no hash build was started
+    assert w.notified == [(row["id"], row["lib_path"])]  # Radarr is asked to rescan
+    assert [e["kind"] for e in w.st.events(w.db, row["id"])].count("born") == 1
+
+
+@pytest.mark.parametrize("probed,frac,play_ms", [({"duration_s": 7200.0}, 1 / 6, 7200000), ({}, 0.20, None)])
+def test_a_born_head_is_the_smaller_of_twenty_minutes_and_twenty_percent_of_the_new_files_play(
+        tmp_path, monkeypatch, probed, frac, play_ms):
+    from offload import ops
+    w = born_world(tmp_path, monkeypatch)
+    w.deps.probe = lambda head: probed
+    assert run(w).ok
+    row = w.st.get(w.db, w.db.execute("SELECT id FROM files WHERE id!='aaaaaaaaaaaaaaaa'").fetchone()[0])
+    assert row["head_len"] == ops.plan_layout("x", TS.SIZE, frac).head_len
+    assert row["play_ms"] == play_ms
+
+
+def test_a_failed_probe_discards_the_import(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch, blockers="video codec V_MPEG2")
+    r = run(w)
+    assert not r.ok and "video codec V_MPEG2" in r.reason
+    nothing_left(w)
+
+
+def _born_row(tmp_path, monkeypatch):
+    w = born_world(tmp_path, monkeypatch)
+    assert run(w).ok
+    h = RP.hand(tmp_path, monkeypatch, w)
+    w.deps.spawn = w.bg.append
+    row = w.st.get(w.db, w.db.execute("SELECT id FROM files WHERE id!='aaaaaaaaaaaaaaaa'").fetchone()[0])
+    return w, h, row
+
+
+def test_the_runner_skips_a_born_rows_hash_unless_asked(tmp_path, monkeypatch):
+    w, h, row = _born_row(tmp_path, monkeypatch)
+    monkeypatch.delenv("TIERING_BORN_HASH", raising=False)
+    n = len(w.reader.reads)
+    run_ = h.runner.Runner(h.runner.Config.from_env(h.env), h.deps)
+    run_._resume_hashes()
+    run_.join()
+    assert len(w.reader.reads) == n and not run_.hash_resumed
+    assert TS.man(w, row["id"])["pending"] is True
+    monkeypatch.setenv("TIERING_BORN_HASH", "1")
+    run_._resume_hashes()
+    run_.join()
+    assert "pending" not in TS.man(w, row["id"]) and w.st.get(w.db, row["id"])["sha256"]
+
+
+# ---- an upgrade of the movie's own file: the ordinary swap, no hash, held for the grace days
+
+OLD = "aaaaaaaaaaaaaaaa"
+
+
+def has_file(w, path="/movies/Movie.mkv"):
+    w.movie.update(hasFile=True, movieFile={"path": path})
+
+
+def upgraded(tmp_path, monkeypatch, **kw):
+    w = born_world(tmp_path, monkeypatch, **kw)
+    has_file(w)
+    w.deps.spawn = w.bg.append
+    return w
+
+
+def swapped_ago(w, nid, days):
+    u = w.sub.undo_all(w.db)[nid]
+    w.sub._put(w.db, w.sub.UNDO_KEY, nid, {**u, "swapped": time.time() - days * 86400})
+    with w.db:  # the orphan cleanup's own clock must not be what holds it
+        w.db.execute("UPDATE files SET updated_ts=? WHERE id=?", (time.time() - days * 86400, OLD))
+
+
+def test_upgrade_of_an_offloaded_row_is_held_for_the_grace_days(tmp_path, monkeypatch):
+    monkeypatch.delenv("TIERING_BORN_HASH", raising=False)
+    w = upgraded(tmp_path, monkeypatch)
+    r = run(w)
+    assert r.ok and r.reason == f"upgraded {OLD}", r.reason
+    nid = w.st.by_path(w.db, str(tmp_path / "lib" / "Movie.mkv"))["id"]
+    assert nid != OLD and w.st.get(w.db, OLD)["state"] == "failed"
+    assert os.path.basename(os.readlink(w.lib)) == f"{nid}.mkv"
+    assert not w.bg and "sha256" in w.st.get(w.db, nid) and not w.st.get(w.db, nid)["sha256"]
+    m = TS.man(w, nid)
+    assert m["born"] is True and m["pending"] is True
+    u = w.sub.undo_all(w.db)[nid]
+    assert u["nohash"] is True and u["swapped"] > 0
+    w.sub._del(w.db, w.sub.ARR_KEY, nid)  # the arr took the new file
+    assert w.sub.original_held(w.db, OLD) is True
+    swapped_ago(w, nid, 3)
+    assert w.sub.original_held(w.db, OLD) is True
+    swapped_ago(w, nid, 8)
+    assert w.sub.original_held(w.db, OLD) is False
+
+
+def test_the_arr_not_taking_an_upgrade_keeps_the_original_past_the_grace_days(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch)
+    assert run(w).ok
+    nid = w.st.by_path(w.db, str(tmp_path / "lib" / "Movie.mkv"))["id"]
+    swapped_ago(w, nid, 30)
+    w.sub._put(w.db, w.sub.ARR_KEY, nid, {"since": 1})
+    assert w.sub.original_held(w.db, OLD) is True
+
+
+def test_upgrade_of_a_local_row_keeps_the_hold_until_the_grace_days(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch, base=R2.local_world)
+    assert run(w).ok
+    nid = w.st.by_path(w.db, str(tmp_path / "lib" / "Movie.mkv"))["id"]
+    assert not w.bg and not w.st.get(w.db, nid)["sha256"]
+    assert os.stat(w.held).st_ino == w.ino
+    w.sub._del(w.db, w.sub.ARR_KEY, nid)
+    swapped_ago(w, nid, 3)
+    assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
+    swapped_ago(w, nid, 8)
+    assert w.sub.prune_holds(w.db, w.deps) == 1
+    assert not os.path.lexists(w.held) and nid not in w.sub.undo_all(w.db)
+
+
+def test_born_hash_setting_turns_the_upgrade_back_into_a_hashed_swap(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERING_BORN_HASH", "1")
+    w = upgraded(tmp_path, monkeypatch)
+    assert run(w).ok
+    nid = w.st.by_path(w.db, str(tmp_path / "lib" / "Movie.mkv"))["id"]
+    assert len(w.bg) == 1 and "born" not in TS.man(w, nid)
+    assert not w.sub.undo_all(w.db)[nid].get("nohash")
+
+
+def test_a_movie_whose_file_is_not_a_row_is_refused(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch)
+    has_file(w, "/movies/Other.mkv")
+    r = run(w)
+    assert not r.ok and r.reason == "the movie's file is not a tiering row"
+    assert not w.importer.calls
+    nothing_left(w)
+
+
+def test_a_row_in_another_state_is_refused(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch)
+    with w.db:
+        w.db.execute("UPDATE files SET state='promoting' WHERE id=?", (OLD,))
+    r = run(w)
+    assert not r.ok and "promoting" in r.reason and not w.importer.calls
+
+
+def test_dry_run_of_an_upgrade_changes_nothing(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch)
+    r = run(w, apply=False)
+    assert r.ok and r.reason.startswith(f"would upgrade {OLD}")
+    assert not w.importer.calls and not w.sub.undo_all(w.db)
+    nothing_left(w)
+
+
+def test_a_failed_probe_leaves_the_upgraded_file_alone(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch, blockers="video codec V_MPEG2")
+    r = run(w)
+    assert not r.ok and "video codec V_MPEG2" in r.reason
+    assert os.path.basename(os.readlink(w.lib)) == f"{OLD}.mkv" and not w.sub.undo_all(w.db)
+    assert w.st.get(w.db, OLD)["state"] == "offloaded"
+
+
+def test_radarr_option_picks_the_instance(tmp_path, monkeypatch, caplog):
+    from offload import born
+    w = born_world(tmp_path, monkeypatch)
+    h = RP.hand(tmp_path, monkeypatch, w)
+    h.env["TIERING_ARR_PATH_MAP"] = f"/movies={tmp_path / 'lib'}"
+    p = tmp_path / "Movie.nzb"
+    p.write_bytes(GOOD)
+
+    class Named:
+        def __init__(self, title, asked):
+            self.title, self.asked = title, asked
+
+        def get(self, path):
+            self.asked.append(self.title)
+            return {**MOVIE, "title": self.title, "path": "/movies"}
+
+    asked = []
+    two = [Named("First", asked), Named("Second", asked)]
+    args = ["--nzb", str(p), "--movie-id", "7", "--dry-run"]
+    with caplog.at_level("INFO"):
+        assert born.main(args + ["--radarr", "1"], env=h.env, deps=w.deps, radarrs=two) == 0
+        assert asked == ["Second"]
+        assert born.main(args + ["--radarr", "2"], env=h.env, deps=w.deps, radarrs=two) == 2
+    assert "--radarr 2: 2 Radarr" in caplog.text and asked == ["Second"]
+
+
+# ---- the moviefile's quality, set after a good import
+
+REL = {"quality": {"quality": {"id": 30, "name": "Remux-1080p"}, "revision": {"version": 1}},
+       "releaseGroup": "GRP", "edition": ""}
+
+
+class QRadarr:
+    def __init__(self, statuses=("queued", "completed"), put_error=None):
+        self.statuses, self.put_error = list(statuses), put_error
+        self.posts, self.puts = [], []
+
+    def get(self, path):
+        if path == "/api/v3/movie/7":
+            return {**MOVIE, "path": "/movies", "movieFile": {"id": 11}}
+        if path == "/api/v3/command/5":
+            return {"status": self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]}
+        assert path == "/api/v3/moviefile/11", path
+        return {"id": 11, "edition": "x", "quality": "old"}
+
+    def post(self, path, body):
+        self.posts.append((path, body))
+        return {"id": 5}
+
+    def put(self, path, body):
+        if self.put_error:
+            raise self.put_error
+        self.puts.append((path, body))
+
+
+def qmain(tmp_path, monkeypatch, radarr, *extra, sidecar=REL, dry=False):
+    import json
+    from offload import born
+    w = born_world(tmp_path, monkeypatch)
+    h = RP.hand(tmp_path, monkeypatch, w)
+    h.env["TIERING_ARR_PATH_MAP"] = f"/movies={tmp_path / 'lib'}"
+    p = tmp_path / "Movie.nzb"
+    p.write_bytes(GOOD)
+    if sidecar is not None:
+        (tmp_path / "Movie.json").write_text(json.dumps(sidecar))
+    naps = []
+    args = ["--nzb", str(p), "--movie-id", "7", *extra] + (["--dry-run"] if dry else [])
+    clock = iter(range(0, 100000, 5))
+    rc = born.main(args, env=h.env, deps=w.deps, radarrs=[radarr], sleep=naps.append,
+                   clock=lambda: next(clock))
+    return rc, w, naps
+
+
+def test_quality_is_set_after_our_own_rescan_completes(tmp_path, monkeypatch):
+    r = QRadarr()
+    rc, w, naps = qmain(tmp_path, monkeypatch, r)
+    assert rc == 0 and w.importer.calls
+    assert r.posts == [("/api/v3/command", {"name": "RescanMovie", "movieId": 7})] and naps == [5.0]
+    (path, body), = r.puts
+    assert path == "/api/v3/moviefile/11" and body["quality"] == REL["quality"]
+    assert body["releaseGroup"] == "GRP" and body["edition"] == "x"  # empty values are not applied
+
+
+def test_no_sidecar_sets_nothing(tmp_path, monkeypatch, caplog):
+    r = QRadarr()
+    rc, w, _ = qmain(tmp_path, monkeypatch, r, sidecar=None)
+    assert rc == 0 and w.importer.calls and not r.posts and not r.puts
+    assert "quality not set" in caplog.text
+
+
+@pytest.mark.parametrize("kw", [{"statuses": ["failed"]}, {"statuses": ["queued"]},
+                                {"put_error": "ArrError"}])
+def test_a_failed_quality_step_returns_3_and_keeps_the_import(tmp_path, monkeypatch, kw):
+    from offload import register
+    if kw.get("put_error"):
+        kw = {"put_error": register.ArrError("arr status 500")}
+    rc, w, _ = qmain(tmp_path, monkeypatch, QRadarr(**kw))
+    assert rc == 3 and len(w.importer.calls) == 1
+    assert w.db.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 2
+
+
+def test_dry_run_does_not_rescan_or_put(tmp_path, monkeypatch):
+    r = QRadarr()
+    rc, w, _ = qmain(tmp_path, monkeypatch, r, dry=True)
+    assert rc == 0 and not r.posts and not r.puts
+
+
+def test_release_json_overrides_the_sidecar(tmp_path, monkeypatch):
+    import json
+    other = {"quality": {"quality": {"id": 7, "name": "Bluray-1080p"}}}
+    (tmp_path / "other.json").write_text(json.dumps(other))
+    r = QRadarr()
+    rc, _, _ = qmain(tmp_path, monkeypatch, r, "--release-json", str(tmp_path / "other.json"))
+    assert rc == 0 and r.puts[0][1]["quality"] == other["quality"]
+
+
+def test_pending_manifest_carries_cue_gap(tmp_path, monkeypatch):
+    from offload import stitch
+    w = born_world(tmp_path, monkeypatch)
+    monkeypatch.setattr(stitch, "cue_gap", lambda stub, head_len: 4321)
+    assert run(w).ok
+    new = w.db.execute("SELECT id FROM files WHERE id!='aaaaaaaaaaaaaaaa'").fetchall()
+    assert TS.man(w, new[0][0])["cue_gap"] == 4321

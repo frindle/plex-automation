@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -23,6 +24,42 @@ TIMEOUT = 30
 
 class PlexError(RuntimeError):
     pass
+
+
+# A client opening a title's play screen asks GET /library/metadata/<rk>?<options>. Our own reads
+# (here and in switch_live) send no query, so they never count; sub-paths (children) do not either.
+_PAGE_REQ = re.compile(r"\bRequest: \[[^\]]*\] GET /library/metadata/(\d+)\?")
+
+
+def page_key(message):
+    """The rating key a Plex log message shows a play screen opening for, else None."""
+    m = _PAGE_REQ.search(message or "")
+    return m.group(1) if m else None
+
+
+def page_opens(stop=None, timeout=90):
+    """Yield the rating key of each play-screen open, from Plex's log feed (DEBUG lines, on by
+    default). Ends, or raises, when the feed does; the caller reconnects."""
+    base = os.environ.get("PLEX_URL", "").rstrip("/")
+    token = os.environ.get("PLEX_TOKEN", "")
+    if not base or not token:
+        raise PlexError("PLEX_URL and PLEX_TOKEN must be set")
+    req = urllib.request.Request(base + "/:/eventsource/notifications?filters=log",
+                                 headers={"Accept": "text/event-stream", "X-Plex-Token": token})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for raw in r:
+            if stop is not None and stop.is_set():
+                return
+            line = raw.decode("utf-8", "replace")
+            if not line.startswith("data:"):
+                continue
+            try:
+                msg = (json.loads(line[5:]).get("LogSentNotification") or {}).get("message")
+            except (ValueError, AttributeError):
+                continue
+            rk = page_key(msg)
+            if rk:
+                yield rk
 
 
 def _get(path, params=None, start=None, size=None, token=None):

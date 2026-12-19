@@ -28,6 +28,8 @@ var (
 	errStreamClosed = errors.New("stream closed")
 	// errSlotTimeout means no stream slot freed up within SlotWait.
 	errSlotTimeout = errors.New("no stream slot became free in time")
+	// errRemoteRetrying: a remote-first read (remoteFirstKey) gives way at the remote's first error.
+	errRemoteRetrying = errors.New("the remote failed and is being retried")
 	// ErrNoRoom means the stream is full and a new one should be started.
 	errOutOfWindow = errors.New("offset outside stream window")
 )
@@ -240,6 +242,7 @@ type stream struct {
 	parked  atomic.Bool   // buffer full, waiting for the reader
 	frozen  atomic.Bool   // kept only for a read that comes back: fetch nothing more (see handle.demoteStream)
 	recv    atomic.Int64  // bytes received, in pieces, for stall detection
+	failing atomic.Bool   // the last fetch failed and is being retried
 	done    chan struct{} // closed when the producer goroutine exits
 
 	budget    *byteBudget   // charged with every byte received; the stream stops when it is spent (nil: not a background reader's)
@@ -253,6 +256,7 @@ type stream struct {
 	low    int64 // first retained byte
 	end    int64 // one past the last fetched byte
 	maxPos int64 // furthest byte the reader has asked for
+	want   int64 // furthest byte a remote-first read needs verified (past the read-ahead)
 	err    error
 }
 
@@ -390,7 +394,7 @@ func (s *stream) waitRoom() bool {
 	idle := s.r.cfg.IdleTimeout
 	for {
 		s.mu.Lock()
-		room := !s.frozen.Load() && s.end-s.maxPos < s.r.cfg.ReadAhead
+		room := !s.frozen.Load() && (s.end-s.maxPos < s.r.cfg.ReadAhead || s.end < s.want)
 		s.mu.Unlock()
 		if room {
 			s.parked.Store(false)
@@ -495,6 +499,8 @@ func (s *stream) run() {
 		}
 		s.r.m.RemoteErrors.Add(1)
 		log.Printf("stream %s: remote error: %v", s.id, err)
+		s.failing.Store(true)
+		notify(s.dataSig)
 		closeBody()
 		if failStart.IsZero() {
 			failStart = began
@@ -617,6 +623,7 @@ func (s *stream) run() {
 			}
 		}
 		failStart, backoff = time.Time{}, 250*time.Millisecond
+		s.failing.Store(false)
 		s.mu.Lock()
 		s.chunks = append(s.chunks, chunk{off: end, buf: bp, n: n})
 		s.end += int64(n)
@@ -625,15 +632,25 @@ func (s *stream) run() {
 	}
 }
 
+// remoteFirstKey marks the context of a remote-first player read: it does not wait out the
+// remote's retry window, as the promote it falls back to retries the same remote itself. Its value
+// (int64) is where the remote must be verified up to before the read is served (handle.cueThrough).
+type remoteFirstKey struct{}
+
 // readAt fills p with the bytes at [off, off+len(p)), waiting for the
 // producer as needed. It never returns partial data: it is all of p or an
 // error. errOutOfWindow means off is behind the retained data.
 func (s *stream) readAt(ctx context.Context, p []byte, off int64) error {
+	through, quick := ctx.Value(remoteFirstKey{}).(int64)
 	s.touch()
 	if s.attached.CompareAndSwap(false, true) {
 		notify(s.attachSig)
 	}
 	need := off + int64(len(p))
+	upto := need // verified up to here before p is served
+	if through > upto {
+		upto = min(through, s.limit)
+	}
 	stall := s.r.cfg.Window + 2*time.Second
 	timer := time.NewTimer(stall)
 	defer timer.Stop()
@@ -648,7 +665,10 @@ func (s *stream) readAt(ctx context.Context, p []byte, off int64) error {
 		if need > s.maxPos {
 			s.maxPos = need
 		}
-		if s.end >= need {
+		if upto > s.want {
+			s.want = upto
+		}
+		if s.end >= upto {
 			s.copyOut(p, off)
 			s.trim()
 			s.mu.Unlock()
@@ -659,6 +679,10 @@ func (s *stream) readAt(ctx context.Context, p []byte, off int64) error {
 			err := s.err
 			s.mu.Unlock()
 			return err
+		}
+		if quick && s.failing.Load() {
+			s.mu.Unlock()
+			return errRemoteRetrying
 		}
 		end := s.end
 		s.mu.Unlock()

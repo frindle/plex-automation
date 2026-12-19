@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, bgreads, escalate, hotset, paths, plex_watch, subkeep
+from . import alerting, bgreads, escalate, hotset, ops, paths, plex_watch, stitch, subkeep
 
 log = logging.getLogger("tiering.runner")
 
@@ -102,18 +102,20 @@ HISTORY_DROP = 0.20  # a Plex history this much shorter than last time is not tr
 HISTORY_EDGE = 120.0  # plays this close to the window edge are not counted as expected
 CHECK_EVERY_H = 24.0  # the integrity check runs nightly: when the last start is this old (TIERING_CHECK_EVERY_H)
 CHECK_MAX_H = 4.0  # ... and stops starting rows after this long, to go on the next night (TIERING_CHECK_MAX_H)
+CUE_GAP_BATCH = 200  # manifests given a cue_gap per pass
 REDOWNLOAD_MAX = 3  # lost rows acted on per night (TIERING_REDOWNLOAD_MAX_PER_NIGHT)
 WEEKLY_RETRY = 3600.0  # after a failed weekly check, wait this long before trying again
+PAGE_CHECK_FRESH = 1800.0  # a play-screen open re-checks an offloaded row last checked longer ago than this
+PAGE_OPEN_TTL = 120.0  # a play-screen open the checker has not reached in this long is dropped
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
 MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker checked at most this often
 READER_CHECK_TTL = 20.0  # the open-reader scan of a promoting file is reused this long
 WATCHED_TTL = 600.0  # a file counts as watched this long after its last want or live-session sighting
 YIELD_POLL = 0.5  # a paused promote or demote looks this often for the watched promotes to end
-HEAD_FRAC = 0.20  # the head kept on disk is at least this share of the file ...
-HEAD_MIN_S = 1200.0  # ... and at least this much play time (TIERING_HEAD_MIN_S)
+HEAD_FRAC = 0.20  # the head kept on disk is at most this share of the file (the cap) ...
+HEAD_MIN_S = 1200.0  # ... and holds this much play time (TIERING_HEAD_MIN_S), whichever is smaller
 MIN_PLAY_S = 1800.0  # a file with less play time than this stays whole (TIERING_MIN_PLAY_S)
-MIN_OFFLOAD_FRAC = 0.20  # a file whose middle would be under this share of it stays whole
 ATIME_EVERY = 600.0  # whole files are checked for a read this often (a stat of each)
 ATIME_SLACK = 1.0  # an access time this much newer than the one we noted is a read
 # Plex reads a new or replaced file for its own analysis (previews, intro and credits
@@ -271,6 +273,7 @@ class Config:
     l_gone_days: float = GONE_DAYS
     auto_switch: bool = True  # TIERING_AUTO_SWITCH: move watchers to the restore path on an unrepairable chunk
     arr_guard_s: float = 15.0  # TIERING_ARR_GUARD_S: arr_guard's own timer, apart from the passes
+    cue_gap_backfill: bool = True  # TIERING_CUE_GAP_BACKFILL: add cue_gap to older manifests, 200 per pass
     auto_replace: bool = True  # TIERING_AUTO_REPLACE: replace a dead remote, or a local file with no exact NZB, by a qualifying release (only acts with apply)
 
     @classmethod
@@ -347,6 +350,7 @@ class Config:
                 else e["TIERING_ORPHAN_GRACE_DAYS"])),
             auto_restore=_flag(e.get("TIERING_AUTO_RESTORE")),
             rebuild_gate=e.get("TIERING_REBUILD_GATE", "1").strip() != "0",
+            cue_gap_backfill=e.get("TIERING_CUE_GAP_BACKFILL", "1").strip() != "0",
             check_every_h=max(0.1, float(e.get("TIERING_CHECK_EVERY_H") or CHECK_EVERY_H)),
             check_max_h=max(0.01, float(e.get("TIERING_CHECK_MAX_H") or CHECK_MAX_H)),
             auto_redownload=e.get("TIERING_AUTO_REDOWNLOAD", "1").strip().lower()
@@ -412,6 +416,9 @@ class Deps:
     gate: Callable
     register: Callable | None = None  # register(db, apply) -> dict, once a night
     weekly: Callable | None = None  # weekly(db) runs weekly.run_weekly; flags come as events
+    # page_opens(stop) yields the rating key of each play-screen open (plex_watch.page_opens);
+    # None: no check on a play-screen open
+    page_opens: Callable | None = None
     # arrs() -> redownload.Arrs (built on first use) and altmount_ok() -> bool; None: no
     # automatic re-download
     arrs: Callable | None = None
@@ -563,6 +570,36 @@ def _test_dead(id, path=None) -> list:
         return []
 
 
+# Test only: a row whose remote cannot be read at all, so the "remote unreadable" route (switch the
+# viewer, else replace, else the lost flow) can be run live on one real file. {"<row id>": true}
+TEST_UNREADABLE_FILE = "/state/test-unreadable.json"
+
+
+class TestUnreadable(OSError):
+    """The read error of a test-unreadable row: ops._read_error fails the row after
+    READ_ERROR_LIMIT promotes without waiting out TIERING_READ_ERROR_SPAN_S."""
+    span_s = 0.0
+    __test__ = False  # pytest: not a test class
+
+
+def _test_unreadable(id, path=None) -> bool:
+    path = path or os.environ.get("TIERING_TEST_UNREADABLE_FILE") or TEST_UNREADABLE_FILE
+    try:
+        with open(path) as f:
+            return json.load(f).get(id) is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+class _Unreadable:
+    """A reader that answers every read of the row with TestUnreadable, as a dead server would."""
+
+    def read_range(self, remote, off, n):
+        raise TestUnreadable(5, "test-unreadable row (test file)")  # EIO
+
+    read_articles = read_range
+
+
 TEST_DONOR_FILE = "/state/test-donor.json"
 
 
@@ -599,12 +636,70 @@ class _ZeroRanges:
         self.inner, self.spans = inner, spans
 
     def read_range(self, remote, off, n):
-        b = self.inner.read_range(remote, off, n)
+        return self._zero(self.inner.read_range(remote, off, n), off)
+
+    def read_articles(self, remote, off, n):  # the articles of a test-dead stretch are gone too
+        b = self.inner.read_articles(remote, off, n)
+        return None if b is None else self._zero(b, off)
+
+    def _zero(self, b, off):
         for lo, hi in self.spans:
             a, z = max(lo, off), min(hi, off + len(b))
             if a < z:
                 b = b[:a - off] + bytes(z - a) + b[z - off:]
         return b
+
+    def __getattr__(self, k):
+        return getattr(self.inner, k)
+
+
+class _Articles:
+    """The reader, plus read_articles(remote, off, n): the posted file's bytes read straight from the
+    providers (usenet_read, CRC-checked), with zeros where no provider has an article (as AltMount
+    serves it), or None when that cannot be told (a packed upload, no provider, a link down). The
+    promote settles a chunk that hashed wrong with it at once, not by re-reads after pauses.
+    `nzbs`: {remote path: its NZB file}; `read_nzb`: ops._read_restore_nzb."""
+
+    def __init__(self, inner, nzbs, size, read_nzb):
+        self.inner, self.nzbs, self.size, self.read_nzb = inner, nzbs, size, read_nzb
+        self.files: dict = {}
+        self.mu = threading.Lock()
+
+    def _files(self, remote):
+        with self.mu:
+            if remote not in self.files:
+                ur = importlib.import_module(f"{__package__}.usenet_read")
+                nntp = importlib.import_module(f"{__package__}.nntp_stat")
+                fs = []
+                try:
+                    raw = self.read_nzb(self.nzbs[remote]) if self.nzbs.get(remote) else None
+                except (OSError, EOFError):
+                    raw = None
+                for name in ("primary", "secondary") if raw else ():
+                    pc = nntp.ProviderCfg.from_env(name)
+                    if pc is not None:
+                        fs.append(ur.UsenetFile(raw, pc, self.size))
+                self.files[remote] = fs
+            return self.files[remote]
+
+    def read_articles(self, remote, off, n):
+        ur = importlib.import_module(f"{__package__}.usenet_read")
+        fs, missing = self._files(remote), 0
+        for f in fs:  # AltMount reads an article from whichever provider has it
+            try:
+                return f.read(off, n)
+            except ur.ArticleMissing:
+                missing += 1
+            except ur.CannotTell:
+                pass
+        # shortcut: two providers each lacking a different article of one chunk reads as gone here
+        return bytes(n) if fs and missing == len(fs) else None
+
+    def close(self):
+        with self.mu:
+            for fs in self.files.values():
+                for f in fs:
+                    f.close()
 
     def __getattr__(self, k):
         return getattr(self.inner, k)
@@ -773,8 +868,19 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         if dead:
             log.warning("promote %s: TEST, %d stretch(es) read as gone (%s)", row["id"], len(dead),
                         os.environ.get("TIERING_TEST_DEAD_FILE") or TEST_DEAD_FILE)
-        res = ops.promote(db, row["id"], _ZeroRanges(reader, dead) if dead else reader,
-                          apply=apply, manifest_dir=cfg.manifests, path_map=cfg.path_map, **kw)
+        arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path"),
+                                  row.get("twin_remote_path"): row.get("twin_nzb_path")},
+                         int(row.get("size") or 0), ops._read_restore_nzb)
+        rd = _ZeroRanges(arts, dead) if dead else arts
+        if _test_unreadable(row["id"]):
+            log.warning("promote %s: TEST, every read fails (%s)", row["id"],
+                        os.environ.get("TIERING_TEST_UNREADABLE_FILE") or TEST_UNREADABLE_FILE)
+            rd = _Unreadable()
+        try:
+            res = ops.promote(db, row["id"], rd,
+                              apply=apply, manifest_dir=cfg.manifests, path_map=cfg.path_map, **kw)
+        finally:
+            arts.close()
         if rescue is not None and res.ok:
             rescue.release(db)
         return res
@@ -953,6 +1059,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
                 settle_arr=settle_arr, original_held=original_held, fill_marker=fill_marker, grab=grab,
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt,
+                page_opens=plex_watch.page_opens if weekly is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None)
 
 
@@ -1030,6 +1137,7 @@ class Runner:
         self.rechecking: set = set()  # ids whose bad chunk is being read again
         self.slot_alerted: set = set()  # (night start, id)
         self.ops_alerted: set = set()  # (kind, id), once per id, ever
+        self.cue_gap_unknown: set = set()  # ids whose cue_gap could not be told: not retried this process
         self.guard_alerted: set = set()  # arr_guard names alerted as unmatched, once per process
         self.busy_since: dict = {}  # id -> (first, last) time a promote or demote found its lock held (until it does not)
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
@@ -1068,6 +1176,9 @@ class Runner:
         self.weekly_running = False
         self.weekly_tried = False
         self.weekly_retry_at = 0.0
+        self.check_mu = threading.Lock()  # one integrity check at a time: the scheduled one or a page open's
+        self.page_q: collections.OrderedDict = collections.OrderedDict()  # rating key -> when it opened
+        self.page_wake = threading.Event()
         self._redl = None  # redownload.Redownload, built on first use
         self._redl_mu = threading.Lock()  # one build, from the main loop or a thread
         self._lost_running = False  # a lost pass (confirming, restoring, acting) is running
@@ -1387,8 +1498,8 @@ class Runner:
         the start of the demote window. It runs on its own thread; demotes wait."""
         if not self._weekly_due(now) or self.weekly_running or now < self.weekly_retry_at:
             return
-        if self.weekly_tried and night_start(now, self.cfg.window) is None:
-            return
+        if self.weekly_tried and self.cfg.check_every_h >= 24 and night_start(now, self.cfg.window) is None:
+            return  # a daily check waits for the night; a more frequent one starts when due
         self.weekly_tried = True
         self.weekly_running = True
         self._spawn(self._weekly_worker)
@@ -1411,7 +1522,8 @@ class Runner:
             if _accepts(fn, "monthly"):  # the full read sample: once in the first week of a month
                 first_week = datetime.fromtimestamp(started, timezone.utc).day <= 7
                 kw["monthly"] = first_week and self._kv_get(db, "full_read_month") != month
-            fn(db, **kw)
+            with self.check_mu:
+                fn(db, **kw)
             # the start time, not the end: a long run must not push every night later
             self.weekly_last = started
             self._kv_set(db, "weekly_last_ts", started)
@@ -1422,13 +1534,63 @@ class Runner:
             if summary.get("finished") is False:
                 log.warning("nightly check stopped at its time budget; %d rows go first tomorrow",
                             len(summary.get("unreached") or []))
-            log.info("nightly check done; whole-file remote reads in the last %d h: %s of %d",
-                     int(bgreads.WINDOW_S // 3600), self.reads.used(), self.cfg.max_bg_reads)
+            log.info("nightly check done; whole-file remote reads in the last %d h: %s",
+                     int(bgreads.WINDOW_S // 3600), self.reads.used())
         except Exception as e:
             self._alert("weekly_failed", "-", reason=f"{type(e).__name__}: {e}")
             self.weekly_retry_at = self.clock() + WEEKLY_RETRY  # demotes stay blocked meanwhile
         finally:
             self.weekly_running = False
+
+    # ---- the check on a play-screen open
+
+    def _page_feed_forever(self):
+        """Queue each play-screen open Plex reports; the newest replaces an older one of the same title."""
+        wait = 30.0
+        while not self.stop.is_set():
+            try:
+                for rk in self.deps.page_opens(self.stop):
+                    wait = 30.0
+                    with self.mu:
+                        self.page_q.pop(rk, None)
+                        self.page_q[rk] = self.clock()
+                    self.page_wake.set()
+            except Exception as e:  # noqa: BLE001  # the feed comes back; the nightly check still runs
+                log.warning("play-screen feed: %s; again in %.0f s", type(e).__name__, wait)
+                wait = min(wait * 2, 600.0)
+            self.stop.wait(wait)
+
+    def _page_check_forever(self):
+        db = self._open()
+        while not self.stop.is_set():
+            self.page_wake.wait(60)
+            self.page_wake.clear()
+            while not self.stop.is_set():
+                with self.mu:
+                    if not self.page_q:
+                        break
+                    rk, ts = self.page_q.popitem(last=True)  # the newest open first
+                if self.clock() - ts <= PAGE_OPEN_TTL:
+                    try:
+                        self._page_check(db, rk)
+                    except Exception as e:  # noqa: BLE001
+                        log.error("play-screen check failed: %s: %s", type(e).__name__, e)
+
+    def _page_check(self, db, rk) -> bool:
+        """A play-screen open checks its offloaded rows now (a STAT of every article, as the nightly
+        check does), so a lost part is repaired before a play. Skipped while another check runs."""
+        now = self.clock()
+        ids = {r["id"] for r in self.state.list_files(db, "offloaded")
+               if str(r.get("rating_key")) == str(rk) and now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH}
+        if not ids or not self.check_mu.acquire(blocking=False):
+            return False
+        try:
+            log.info("play-screen open: checking %d offloaded row(s) now", len(ids))
+            self.deps.weekly(db, only=ids, monthly=False,
+                             lost_hook=lambda lost, info: self._on_lost(db, lost, info))
+        finally:
+            self.check_mu.release()
+        return True
 
     # ---- lost files and the automatic re-download
 
@@ -3191,6 +3353,7 @@ class Runner:
         one alert is raised, and the next try is after the cooldown. The exact original was
         already sought before the stitch (every copy and twin the promote could read)."""
         pend = self._kv_get(db, "stitched_pending", {}) or {}
+        self._plex_list(db, pend)
         if not pend:
             return
         gone = []
@@ -3219,6 +3382,40 @@ class Runner:
                     continue
                 self.stitching.add(id)
             self._spawn(lambda id=id: self._stitched_one(id))
+
+    def _plex_list(self, db, pend):
+        """`plex-sps.list` beside the tierfs mount, for the Plex Transcoder wrapper (tiering/offload/plex-transcoder-wrap.sh),
+        which keeps a GPU transcode's frames on the GPU unless its input is listed: the mount itself (an offloaded
+        file may get a rebuilt stretch while it plays) and each whole file holding a rebuilt piece that kept no SPS
+        of the original's (a GPU transcode stops at a new SPS). Plex maps that directory at the same path. Written
+        only when it changes; never fails the pass."""
+        if not self.cfg.tierfs_mount:
+            return
+        lines = ["prefix " + self.cfg.tierfs_mount.rstrip("/") + "/"]
+        for id in sorted(pend):
+            row = self.state.get(db, id)
+            if not row or row["state"] != "whole" or not row.get("lib_path"):
+                continue
+            rep = []
+            for e in self.state.events(db, id):  # oldest first: the latest stitch counts
+                if e["kind"] == "stitched":
+                    rep = (e.get("detail") or {}).get("report") or []
+            if any(isinstance(p, dict) and p.get("sps_shared") is not True for p in rep) or not rep:
+                lines.append("path " + row["lib_path"])
+        text = "\n".join(lines) + "\n"
+        path = os.path.join(os.path.dirname(self.cfg.tierfs_mount.rstrip("/")), "plex-sps.list")
+        try:
+            with open(path) as f:
+                if f.read() == text:
+                    return
+        except OSError:
+            pass
+        try:
+            with open(path + ".tmp", "w") as f:
+                f.write(text)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            log.warning("plex-sps.list not written: %s", e)
 
     def _stitched_one(self, id):
         try:
@@ -3447,11 +3644,16 @@ class Runner:
                 continue  # a build that stopped waits out its back-off
             try:
                 with open(os.path.join(self.cfg.manifests, n)) as f:
-                    pending = json.load(f).get("pending") is True
+                    man = json.load(f)
+                pending = man.get("pending") is True
             except (OSError, ValueError, AttributeError):
                 continue
             if not pending:
                 continue
+            if man.get("born") is True:  # a whole read of its middle from usenet: only when asked for
+                from . import substitute as sub
+                if not sub.born_hash():
+                    continue
             try:
                 cur = self.state.get(self.db(), id)
             except Exception:  # noqa: BLE001  # asked again at the next pass
@@ -3967,6 +4169,44 @@ class Runner:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def _cue_gap_backfill(self, rows):
+        """Manifests written before cue_gap existed get it: at most CUE_GAP_BATCH per pass, only
+        offloaded rows with a settled (not pending) manifest. The runner is the manifest's one
+        writer; a manifest that changed while the stub was read is left for the next pass. A row
+        whose gap cannot be told is not tried again until the process restarts."""
+        cfg = self.cfg
+        if not (cfg.cue_gap_backfill and cfg.apply and cfg.manifests):
+            return
+        done = skipped = 0
+        for r in rows:
+            if done >= CUE_GAP_BATCH:
+                break
+            if r["state"] != "offloaded" or r["id"] in self.cue_gap_unknown:
+                continue
+            mpath = ops.manifest_path(cfg.manifests, r["id"])
+            try:
+                before = os.stat(mpath).st_mtime_ns
+                with open(mpath) as f:
+                    man = json.load(f)
+                if "cue_gap" in man or man.get("pending") or not man.get("stub_path"):
+                    continue
+                gap = stitch.cue_gap(man["stub_path"], int(man.get("head_len") or 0))
+                if gap is None:
+                    self.cue_gap_unknown.add(r["id"])
+                    skipped += 1
+                    continue
+                with open(mpath) as f:
+                    again = json.load(f)
+                if os.stat(mpath).st_mtime_ns != before or again != man:
+                    continue
+                man["cue_gap"] = gap
+                ops.write_manifest(cfg.manifests, man)
+                done += 1
+            except (OSError, ValueError):
+                continue
+        if done or skipped:
+            log.info("cue_gap backfill: %d written, %d unknown", done, skipped)
+
     def _pass(self, now, wait):
         db = self.db()
         cfg, st = self.cfg, self.state
@@ -3999,6 +4239,7 @@ class Runner:
         self._ops_events(db)
         rows = st.list_files(db)
         self._sync_markers(db, rows)
+        self._cue_gap_backfill(rows)
 
         path_rks = {}
         by_rk_item = {}
@@ -4095,6 +4336,13 @@ class Runner:
         pjobs = [(hotset.Action("promote", r.get("rating_key"),
                                 "flagged" if r["id"] in self.flagged else "resume", 1), r)
                  for r in sorted(extra, key=lambda r: r["id"])] + pjobs
+        # a substitute still being hashed cannot start its promote (a born row's build runs only
+        # when asked for, so maybe never): planned, it would hold every demote until the build ends
+        held = {r["id"] for _, r in pjobs if r["state"] == "offloaded" and self._hash_pending(r["id"])}
+        for id in held - self.hash_waiting:
+            self.hash_waiting.add(id)
+            log.info("promote %s waits for the substitute's hash build", id)
+        pjobs = [(a, r) for a, r in pjobs if r["id"] not in held]
         keep = {r["id"] for r in rows if r["state"] in ACTIVE_STATES}
         if self.flagged - keep:  # promoted, gone or no longer ours
             self.flagged &= keep
@@ -4200,20 +4448,17 @@ class Runner:
         return self.counts
 
     def _head_frac(self, row):
-        """The head share for a new offload: max(20 %, TIERING_HEAD_MIN_S of play time), so a
+        """The head share for a new offload: the smaller of 20 % and TIERING_HEAD_MIN_S of play time, so a
         player always starts with that much on local disk. The play time is Plex's, else the
         one Radarr or Sonarr measured from the file (``play_ms``; never a show's listed slot
         length, which runs longer than the file and would shrink the head). (None, why) when
-        neither has one, the file plays under TIERING_MIN_PLAY_S (a half-hour show), or the
-        head would leave too little to offload."""
+        neither has one or the file plays under TIERING_MIN_PLAY_S (a half-hour show)."""
         ms = self.durations.get(row["id"]) or row.get("play_ms")
         if not ms or ms <= 0:
             return None, "no play time from Plex or the arr (the head is sized by it)"
         if ms < self.cfg.min_play_s * 1000.0:
             return None, f"under {self.cfg.min_play_s / 60:.0f} minutes of play"
-        frac = max(HEAD_FRAC, self.cfg.head_min_s * 1000.0 / ms)
-        if frac > 1.0 - MIN_OFFLOAD_FRAC:
-            return None, f"too short for a {self.cfg.head_min_s / 60:.0f}-minute head"
+        frac = min(HEAD_FRAC, self.cfg.head_min_s * 1000.0 / ms)
         return frac, ""
 
     @staticmethod
@@ -4408,6 +4653,10 @@ class Runner:
         if res.state == "failed":
             self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}")
             self._alert(f"{what}_failed", id, reason=res.reason)
+            if what == "promote" and res.reason in UNOBTAINABLE and _test_dead(id):
+                # a test-dead stretch only reads as gone: no release swap or lost flow for it
+                log.warning("promote %s: TEST row (test-dead file); no switch, replace or lost flow", id)
+                return
             if what == "promote" and res.reason in UNOBTAINABLE:
                 # the exact remote copy cannot be had (a bad chunk on every copy, a remote that
                 # stays short, a remote that cannot be read): if someone is watching, move them
@@ -4784,6 +5033,9 @@ class Runner:
             threading.Thread(target=self.follow_forever, daemon=True).start()
         guard = threading.Thread(target=self._arr_guard_forever, daemon=True)
         guard.start()
+        if self.cfg.apply and self.deps.page_opens is not None and self.deps.weekly is not None:
+            threading.Thread(target=self._page_feed_forever, daemon=True).start()
+            threading.Thread(target=self._page_check_forever, daemon=True).start()
         while not self.stop.is_set():
             try:
                 self.run_pass()

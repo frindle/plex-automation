@@ -155,6 +155,14 @@ def _point(name: str) -> None:
 # layout, ids, atomic writes
 
 
+def head_share(play_ms, head_min_s: float = 1200.0) -> float:
+    """The head share: the smaller of 0.20 and the share that holds head_min_s of play.
+    0.20 when play time is unknown."""
+    if not play_ms or play_ms <= 0:
+        return 0.20
+    return min(0.20, head_min_s * 1000.0 / play_ms)
+
+
 def plan_layout(lib_path, size: int, head_frac: float = 0.20) -> Layout:
     """head_len = ceil(size * head_frac) rounded up to 1 MiB;
     tail_len = 32 MiB + size mod 1 MiB, so the middle is 1 MiB aligned."""
@@ -460,7 +468,7 @@ def _stitch_problem(stub, row, mpath, cpath, spans, undo, edges) -> str:
 
 def seam_cut(path, size: int, head_len: int, tail_len: int):
     """(lo, hi) for a Matroska file: the first video cue cluster at or after head_len and
-    the last one at or before the tail. Punching only [lo, hi) keeps the two seams
+    the last one at or before the tail (for an MP4 the video's sync samples, the moov never cut). Punching only [lo, hi) keeps the two seams
     [head_len, lo) and [hi, size - tail_len) on disk, so a lost middle can be rebuilt
     from another release starting and ending on a cluster start (stitch.py) and the
     rebuild never needs a byte of the old middle. None for anything else (no cues, not
@@ -469,9 +477,10 @@ def seam_cut(path, size: int, head_len: int, tail_len: int):
     from . import stitch
     mid_end = size - tail_len
     try:
-        lay = stitch.MkvLayout(path)
+        lay = stitch.open_layout(path)
         try:
             pos = [p for _t, p in lay.vcues() if head_len <= p <= mid_end]
+            moov = getattr(lay, "moov", None)
         finally:
             lay.f.close()
     except Exception as e:  # any parse failure only means no seams
@@ -480,7 +489,9 @@ def seam_cut(path, size: int, head_len: int, tail_len: int):
     if len(pos) < 2:
         return None
     lo, hi = min(pos), max(pos)
-    if hi - lo < (mid_end - head_len) // 2:
+    if moov and lo < moov[1] and moov[0] < hi:
+        return None
+    if hi - lo < (mid_end - head_len) // 2 and not moov:  # an AVI or MP4 with no cut stays local: any cut saves more than none
         return None
     return lo, hi
 
@@ -1004,12 +1015,26 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             return Result(True, state, step, "dry run", dry_run=True)
         # the punch is cue-aligned when it can be; the same read keeps the subtitle packets
         # of the punched range (subkeep), which a live rebuild cannot make from another release
+        # an MP4's rebuild needs every byte of the range but the video's (its audio is copied back): KeepTap
         cut = seam_cut(lib, lst.st_size, lay.head_len, lay.tail_len)
-        subs = subkeep.sub_tracks(lib) if cut else {}
+        from . import avistitch, mp4stitch
+        avi = avistitch.is_avi(lib)
+        mp4 = avi or mp4stitch.is_mp4(lib)
+        kind = "avi" if avi else "mp4"
+        kmod = avistitch if avi else mp4stitch
+        if mp4 and not cut:  # punched whole, its index or the bytes beside a lost stretch could be gone
+            return Result(False, state, step, f"{kind}: no keyframe cut that keeps the index on disk")
+        # every GOP of the punch, not only the first keyframe's (rebuild_blockers): a stretch the rebuild would refuse keeps the file local now, not mid-stream
+        if avi and (why := avistitch.blockers(lib, *cut)):
+            return Result(False, state, step, f"avi: {why}")
+        subs = subkeep.sub_tracks(lib) if cut and not mp4 else {}
         subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
         try:
-            tap = subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None
-        except OSError as e:
+            tap = (subkeep.KeepTap(cut[0], cut[1], kmod.keep_spans(lib, *cut), subkeep.path_for(stub, id)) if mp4
+                   else subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None)
+        except (OSError, ValueError) as e:
+            if mp4:  # without them a lost stretch could not be rebuilt: it stays local
+                return Result(False, state, step, f"{kind}: bytes beside the video not kept: {e}")
             log.warning("%s: subtitles of the punched range not kept: %s", id, e)
             tap = None
         try:
@@ -1027,6 +1052,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         if bad:
             return Result(False, state, step, bad)
         if kept and "error" in kept:
+            if mp4:
+                subkeep.remove(stub, id)
+                return Result(False, state, step, f"{kind}: bytes beside the video not kept: " + kept["error"])
             log.warning("%s: subtitles of the punched range not kept: %s", id, kept["error"])
         # head_b3/tail_b3 in the row may be left over from an earlier cycle; with the
         # same sha256 the fresh values are the truth and replace them below.
@@ -1114,13 +1142,18 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         _rm(fill_path(manifest_dir, id))  # a fill file left by an earlier cycle is stale
         write_chunks(manifest_dir, id, chunks_blob)
         _point("offload.chunks_written")
-        write_manifest(manifest_dir, {
+        man = {
             "v": 1, "id": id, "ext": ext, "size": size, "mtime_ns": mtime_ns,
             "head_len": head_len, "tail_len": tail_len, "stub_path": stub,
             "remote_path": cur["remote_path"], "sha256": cur["sha256"],
             "head_b3": cur["head_b3"], "tail_b3": cur["tail_b3"],
             "chunk_size": CHUNK_SIZE, "chunks_b3": blake3.blake3(chunks_blob).hexdigest(),
-        })
+        }
+        from . import stitch
+        gap = stitch.cue_gap(stub, head_len)
+        if gap is not None:  # unknown: tierfs keeps its default lookahead
+            man["cue_gap"] = gap
+        write_manifest(manifest_dir, man)
         _point("offload.manifest_written")
         _record_off(db, id, 3, after_step)
         step = 3
@@ -1425,7 +1458,8 @@ def _read_error(db, id, e, step):
     st.log_event(db, id, "promote_read_error", {"reason": detail})
     run, first = _strikes(db, id, "promote_read_error")
     now = time.time()
-    if run < READ_ERROR_LIMIT or now - (first or now) < _span_s():
+    span = getattr(e, "span_s", None)  # a test-unreadable row's error (runner.TestUnreadable) needs no 24 h
+    if run < READ_ERROR_LIMIT or now - (first or now) < (_span_s() if span is None else span):
         log.warning("%s: %s", id, detail)
         return Result(False, "promoting", step, detail)
     reason = (f"the remote cannot be read ({run} promotes in a row ended on a read error "
@@ -1630,7 +1664,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                                   "not enough free space beside the stub to fill the middle", step)
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
-                         urgent, pause, rescue)
+                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row))
         except ChunkMismatch as e:
             _fail(db, id, f"chunk mismatch from the remote at offset {e.offset}; nothing swapped",
                   offset=e.offset)
@@ -2067,6 +2101,23 @@ QUICK_PAUSES = (2.0,)
 WARM_AT = 2
 
 
+def _articles_gone(db, id, row) -> bool:
+    """Did a check (the nightly one, or a play-screen open's) confirm articles of this row's copy gone
+    on every provider since its last complete STAT? Then a wrong chunk is that, not AltMount's
+    zero-fill of a slow fetch, and a viewer is not kept waiting through the re-reads (12-13 smoke:
+    79 s of them before the stretch was taken, a player's read held 70 s)."""
+    try:
+        ok, gone = float(row.get("last_stat_ok_ts") or 0), False
+        for e in st.events(db, id):  # oldest first
+            if e["kind"] == "offloaded":
+                gone = False  # a new upload: new articles
+            elif e["kind"] == "articles_gone" and float(e["ts"]) > ok:
+                gone = True
+        return gone
+    except Exception:  # noqa: BLE001  # cannot tell: the ladder, as before
+        return False
+
+
 def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                 mismatch_pauses=None, quick=None):
     """One chunk from one copy, checked against the chunk list. A fetch error is retried
@@ -2098,7 +2149,14 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
         if blake3.blake3(data).digest() == digest:
             return data
         bad += 1
-        pauses = QUICK_PAUSES if quick is not None and quick() else mismatch_pauses
+        q = quick is not None and quick()
+        if bad == 1 and (got := _from_articles(reader, remote_path, off, n)) is not None:
+            if blake3.blake3(got).digest() == digest:
+                log.warning("chunk at %d: wrong bytes from the copy, right ones from its articles", off)
+                return got
+            log.warning("chunk at %d: its articles hold other bytes (or none) too; no re-reads", off)
+            raise ChunkMismatch(off)  # no re-read changes that
+        pauses = QUICK_PAUSES if q else mismatch_pauses
         if bad > len(pauses) or _mono() - started >= retry_s > 0:
             raise ChunkMismatch(off)  # the re-reads are used up, or this copy's time is
         pause = pauses[bad - 1]
@@ -2110,6 +2168,21 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                 raise _Aborted()
         else:
             _sleep(pause)
+
+
+def _from_articles(reader, remote_path, off, n):
+    """The chunk read straight from the providers (`reader.read_articles`, usenet_read: CRC-checked, an
+    article no provider has as zeros, like AltMount), or None when that cannot be told (no such reader,
+    a packed upload, a provider down). It settles a wrong read at once: AltMount's zero-fill of a slow
+    fetch, or articles gone, without re-reads after pauses (12-14 smokes: about 45 s, a player waiting)."""
+    fn = getattr(reader, "read_articles", None)
+    if fn is None:
+        return None
+    try:
+        b = fn(remote_path, off, n)
+    except Exception:  # noqa: BLE001  # cannot tell: the re-reads, as before
+        return None
+    return b if b is not None and len(b) == n else None
 
 
 def _beside(idx, owned, suspect) -> bool:
@@ -2241,10 +2314,12 @@ def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
 
 
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
-                 urgent=None, pause=None, rescue=None):
+                 urgent=None, pause=None, rescue=None, gone_known=False):
     """`rescue(row, stub, fpath, chunk_size, n_chunks, want)`, when given, makes the live stitch
     (livestitch.Rescue) that rebuilds a stretch whose chunks no copy can give, while someone
-    watches. Its chunks are not fetched; the fill ends when it has written them."""
+    watches. Its chunks are not fetched; the fill ends when it has written them. `gone_known`: a
+    check confirmed articles of this copy gone (_articles_gone): a wrong chunk gets one re-read,
+    not the ladder, and the release to rebuild from is picked at once."""
     start, end = row["head_len"], row["size"] - row["tail_len"]
     n_chunks = len(digests)
     done = _read_fill(fpath, start, chunk_size, n_chunks)
@@ -2274,6 +2349,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         cursor, last_want, first = 0, None, True
         if rescue is not None:
             resc = rescue(row, stub, fpath, chunk_size, n_chunks, want)
+            if gone_known and urgent is not None and urgent() and getattr(resc, "warm", None) is not None:
+                resc.warm()  # the pick (a minute or more) runs while the fill reaches the gone stretch
 
         def gave_up(err):  # the rebuild gave up: fail the file as without it
             dead = resc.dead_offsets()
@@ -2299,12 +2376,13 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             def ask():
                 suspect[idx] = _mono()
                 wrong_n[idx] = wrong_n.get(idx, 0) + 1
-                if wrong_n[idx] == WARM_AT and resc is not None and urgent is not None and urgent():
+                if (wrong_n[idx] == WARM_AT and not gone_known and resc is not None and urgent is not None
+                        and urgent()):
                     warm = getattr(resc, "warm", None)
                     if warm is not None:
                         warm()  # returns at once: the pick runs in the rescue's thread
                 # beside a stretch being rebuilt, or a run of wrong reads that is: one re-read, not the ladder
-                return resc is not None and resc.active() and _beside(idx, resc.owned(), suspect)
+                return gone_known or (resc is not None and resc.active() and _beside(idx, resc.owned(), suspect))
             return ask
         listable = getattr(resc, "listable", None)
 

@@ -53,7 +53,7 @@ func rvSetup(t *testing.T, data []byte, base string, rc func(*RemoteConfig), mm 
 		rc(&cfg)
 	}
 	proc := fakeProc(t, map[uint32][2]string{scanPid: {"Plex Media Scan", "1"}})
-	s, err := New(Config{Mount: "/unused", Manifests: mdir, StubRoots: []string{stubs}, PollInterval: time.Hour, Remote: cfg, ProcRoot: proc})
+	s, err := New(Config{Mount: "/unused", Manifests: mdir, StubRoots: []string{stubs}, PollInterval: time.Hour, Remote: cfg, ProcRoot: proc, PlayerWaits: true})
 	if err != nil {
 		t.Fatal(err)
 	}

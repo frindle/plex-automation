@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 import ssl
 import collections
 import contextlib
@@ -170,6 +171,7 @@ class Release:
     # What the indexer says the listing is (its tvdbid, season and episode attributes), None
     # when it does not say. Not part of the listing's identity.
     tvdbid: int | None = field(default=None, compare=False, repr=False)
+    imdb: int | None = field(default=None, compare=False, repr=False)  # its imdb attribute, digits only
     season: int | None = field(default=None, compare=False, repr=False)
     episode: int | None = field(default=None, compare=False, repr=False)
     # Found by the episode search's title fallback (the indexer did not know the tvdbid): a
@@ -232,7 +234,7 @@ def parse_resolution(title: str) -> int:
 # The listing attributes kept on a Release, and the forms an indexer writes them in: "S02",
 # "2", "E05", "05". Anything else ("05/12" for a daily show, a tvdbid of 0) is not said.
 _SAID = {"tvdbid": re.compile(r"0*([1-9][0-9]{0,9})"), "season": re.compile(r"[sS]?0*([0-9]{1,4})"),
-         "episode": re.compile(r"[eE]?0*([0-9]{1,4})")}
+         "episode": re.compile(r"[eE]?0*([0-9]{1,4})"), "imdb": re.compile(r"(?:tt)?0*([1-9][0-9]{0,9})")}
 
 
 def _said_int(name: str, value: str | None) -> int | None:
@@ -240,9 +242,20 @@ def _said_int(name: str, value: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
+# Letters with no accent mark that NFKD leaves whole, spelled the way release names write them.
+_FOLD = str.maketrans({"æ": "ae", "œ": "oe", "ø": "o", "ß": "ss", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ı": "i"})
+
+
+def fold(s: str) -> str:
+    """Lower case with accents taken off: release names are ASCII ("The.Protege" for "The Protégé",
+    "Pokemon" for "Pokémon"), so a title's accented letter must match its plain one."""
+    s = unicodedata.normalize("NFKD", s.lower().translate(_FOLD))
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
 def _clean(s: str) -> str:
     # Release names drop apostrophes ("Greys.Anatomy") and often spell out "&" ("Law.and.Order").
-    s = re.sub(r"['’`]", "", s.lower()).replace("&", " and ")
+    s = re.sub(r"['’`]", "", fold(s)).replace("&", " and ")
     return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
 
 
@@ -364,7 +377,7 @@ def _lead_ok(rest: str, qual: str | None, year, keep=None) -> str | None:
 def title_matches(release_title: str, title: str, year: int | None = None,
                   season: int | None = None, episode: int | None = None, *,
                   alt_titles=(), air_date: str | None = None, absolute: int | None = None,
-                  alt_numbers=(), span: int = 0, strict: bool = False) -> bool:
+                  alt_numbers=(), span: int = 0, strict: bool = False, year_slack: int = 0) -> bool:
     """True when ``release_title`` is a release of the same title (and episode).
 
     With no year (and no episode) there is nothing to tell "Movie" from "Movie Two"
@@ -389,7 +402,7 @@ def title_matches(release_title: str, title: str, year: int | None = None,
     raw = _LEAD_GROUP.sub("", release_title or "")
     for rest, qual in _rests_q(release_title, _forms_q(title, alt_titles)):
         if _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers,
-                         int(span or 0), strict):
+                         int(span or 0), strict, year_slack):
             return True
     return False
 
@@ -509,7 +522,7 @@ def _absolute_matches(rest: str, qual, raw: str, a: int, span: int = 0) -> bool:
 
 
 def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers,
-                  span=0, strict=False) -> bool:
+                  span=0, strict=False, year_slack=0) -> bool:
     nums = [(season, episode), *alt_numbers] if season is not None and episode is not None \
         else list(alt_numbers)
     if nums or air_date or absolute is not None:
@@ -525,7 +538,9 @@ def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, al
                 return True
         return absolute is not None and _absolute_matches(rest, qual, raw, int(absolute), span)
     if year:
-        return rest.split(" ", 1)[0] == str(year)
+        first = rest.split(" ", 1)[0]
+        return first == str(year) or (bool(year_slack) and re.fullmatch(r"(?:19|20)[0-9]{2}", first) is not None
+                                      and abs(int(first) - int(year)) <= year_slack)
     return rest == "" or _STOP.match(rest.split(" ", 1)[0]) is not None
 
 
@@ -611,6 +626,24 @@ def language_tags(name: str, title: str | None = None) -> frozenset:
     empty when the name says nothing, which is the original sound."""
     rest = _after_title(name, title)
     return frozenset(_LANG_SAME.get(w, w) for w in _LANG_RE.findall(rest))
+
+
+_NOT_DUB = frozenset({"multi", "dual", "subbed", "hc", "nordic"})
+# ENG/ENGLISH, or the German "DL" (dual language) tag, but not the DL of WEB-DL ("web dl" once cleaned)
+_ENG_OR_DL = re.compile(r"(?<![a-z0-9])(?:eng|english|(?<!web )dl)(?![a-z0-9])")
+
+
+def english_kept(name: str, title: str | None = None, own: frozenset = frozenset()) -> bool:
+    """Only English sound matters: false when the name adds burned-in subtitles ours lacks, or
+    a dub with no English beside it (a language word or DUBBED, and no MULTi, DUAL, DL or ENG).
+    `own` is language_tags of our file's name; a name with no language word ours lacks is kept."""
+    tags = language_tags(name, title)
+    extra = tags - own
+    if "hc" in extra:
+        return False
+    if not extra - _NOT_DUB:
+        return True
+    return bool(tags & {"multi", "dual"}) or bool(_ENG_OR_DL.search(_after_title(name, title)))
 
 
 class SearchResult(list):
@@ -1181,8 +1214,11 @@ class NewznabClient:
                 break
         return out
 
-    def search(self, **kw) -> SearchResult:
-        """Search every indexer.
+    def search(self, *, enough=None, **kw) -> SearchResult:
+        """Search the indexers in NEWZNAB_INDEXERS order: the first is primary, the rest backup.
+
+        A backup is asked only while ``enough(releases so far)`` is false (default: at least
+        one release), so one that was not asked is no failure. Pass ``lambda r: False`` to ask all.
 
         An indexer that fails (or is dropped, or has spent its budget) is skipped and
         the result says so: ``.partial`` is true and ``.failed`` counts them. A partial
@@ -1192,9 +1228,13 @@ class NewznabClient:
         if not self.indexers:
             raise NewznabError("no indexers configured")
         out = SearchResult()
-        out.total = len(self.indexers)
         waiting = 0  # failed only because it is dropped, out of budget or rate limited
+        enough = enough or bool
+        asked = 0
         for n, ix in enumerate(self.indexers, 1):
+            if asked and enough(out):
+                break
+            asked += 1
             try:
                 out.extend(self.search_indexer(ix, **kw))
             except (IndexerDropped, SearchBudgetSpent, RateLimited) as e:
@@ -1206,6 +1246,7 @@ class NewznabClient:
                 self._skipped(n, e)
             else:
                 self._said.pop(n, None)
+        out.total = asked
         if out.failed == out.total:
             if waiting == out.total:
                 raise IndexersUnavailable("every indexer is dropped, out of budget or rate limited")
@@ -1283,7 +1324,7 @@ class NewznabClient:
         # the link holds the API key: it is never a fallback for the guid
         return Release(title, guid, size, ix.name, parse_resolution(title), link,
                        tvdbid=said.get("tvdbid"), season=said.get("season"),
-                       episode=said.get("episode"), password=password)
+                       episode=said.get("episode"), password=password, imdb=said.get("imdb"))
 
     # -- fetch
     def fetch_nzb(self, rel: Release) -> bytes:

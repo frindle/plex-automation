@@ -9,7 +9,7 @@ come from environment variables or a config file that is not committed.
 ## Goal
 
 The library keeps every file at its path, size and mtime. A file that is
-offloaded keeps its first 20 minutes of play (at least 20% of the file) and its last 32 MB on local disk; a file under
+offloaded keeps its first 20 minutes of play (at most 20% of the file) and its last 32 MB on local disk; a file under
 30 minutes of play is never offloaded. The middle is
 read from Usenet through AltMount's WebDAV. Plex is not told anything changed.
 
@@ -56,11 +56,11 @@ These names apply to each library file system.
   - The stub root is per disk (`${stub_root}` on the same disk as `L`). `TIERFS_STUB_ROOTS` lists them (comma list). tierfs skips a manifest unless `stub_path` is exactly `<one of those roots>/<id><ext>`, and opens it with `O_NOFOLLOW`, then requires a regular file of the manifest's size.
   - Anything else that moves library files between disks (for example a glacier mover) must skip a symlink that points into `${TIERFS_MOUNT}`.
 - `<id>` is 16 lowercase hex characters. It is random, assigned once, and never reused.
-- `head_len` is `ceil(size * head_frac)`. The runner sets `head_frac` per file so the head holds at least `TIERING_HEAD_MIN_S` (default 1200, 20 minutes) of play: `head_frac = max(0.20, TIERING_HEAD_MIN_S * 1000 / duration_ms)`, with the play time from Plex (the part's `duration`, else the media's, else the item's), else `play_ms`, the play time Radarr or Sonarr measured from the file (`mediaInfo.runTime`). A show's listed slot length is never used: it runs longer than the file and would shrink the head.
+- `head_len` is `ceil(size * head_frac)`. The runner sets `head_frac` per file so the head holds `TIERING_HEAD_MIN_S` (default 1200, 20 minutes) of play: `head_frac = min(0.20, TIERING_HEAD_MIN_S * 1000 / duration_ms)`, at most 20% of the file, with the play time from Plex (the part's `duration`, else the media's, else the item's), else `play_ms`, the play time Radarr or Sonarr measured from the file (`mediaInfo.runTime`). A show's listed slot length is never used: it runs longer than the file and would shrink the head.
   - A file neither gives a play time for is not offloaded ("no play time from Plex or the arr").
   - A file under `TIERING_MIN_PLAY_S` (default 1800, 30 minutes) of play is not offloaded ("under 30 minutes of play"): a half-hour show stays whole.
-  - A file whose `head_frac` would pass 0.80 is not offloaded ("too short for a 20-minute head"): it would save too little.
-  - Examples: a 2-hour film keeps 20%, a 45-minute episode about 44%; a 22- or 29-minute episode stays whole.
+  - Examples: a 2-hour film keeps 20 minutes (about 17%), a 45-minute episode 20% (9 minutes); a 22- or 29-minute episode stays whole.
+  - A swap or born import sizes its head the same way, from the old row's play time or else the new file's own (read from its first bytes); 20% when neither is known.
   - The layout is chosen only on a fresh demote. A resumed demote keeps the `head_len` in its manifest.
   - It is rounded up to a 1 MiB boundary.
   - `tail_len` is 32 MiB plus `size mod 1 MiB`, so the middle starts and ends on 1 MiB boundaries. Page-rounded tail reads then never reach into the middle.
@@ -417,7 +417,7 @@ Swaps are automatic. One long-running process applies the hot set.
   - only files that pass `qualify` that night, with the glacier gate "free" and nlink 1;
   - the gate and nlink are looked at again right after `qualify` and before the offload starts, because `qualify` reads the whole file and takes minutes: a torrent that began to seed it meanwhile keeps it whole;
   - capped by `TIERING_DEMOTE_GB_PER_NIGHT` (default 200); a qualify's whole-file read counts against it whatever the verdict, and `qualify` searches the indexers (step 5's search, kept for step 5) before that read, so indexers that cannot answer cost no read; an indexer-caused unsure result pauses the other demotes (the retry delay, or the rest of the night after the last try);
-  - whole-file remote reads are also counted in one rolling 20 hour counter in the state DB (`TIERING_MAX_BG_READS`, default 25, `offload/bgreads.py`): qualify step 3, the monthly sample (both reads) and a substitute's hash build take from it first and are skipped when it is spent; promote and restore are only counted, never refused;
+  - whole-file remote reads are also counted in one rolling 20 hour counter in the state DB (`TIERING_MAX_BG_READS`, default no cap, `offload/bgreads.py`): qualify step 3, the monthly sample (both reads) and a substitute's hash build take from it first and are skipped when it is spent; promote and restore are only counted, never refused;
   - no demotes on a night when any promote is queued or any hash check has failed;
   - optionally only the files in `TIERING_ONLY_PATHS` (see **Config from env**).
 - **A `bad_chunk` event:** the row is NOT failed at once (unless `TIERING_AUTO_RESTORE=1`: then it is failed and restored from the restore path, see "Restore path"). The runner flags a promote for that row (first in line, whether or not the hot set wants the file), keeps the `bad_chunk` event and alert, and notes it in `restore_note`. The promote verifies every chunk against the BLAKE3 list and uses failover and the twin as always: the bad chunk may be a one-off, and a good copy may exist. Only when the promote ends `failed` (a mismatch on every copy) is the exact file lost, and it goes through the automatic re-download.

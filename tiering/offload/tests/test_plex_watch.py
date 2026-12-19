@@ -174,3 +174,12 @@ def test_durations_part_then_media_then_item():
     assert plex_watch._durations(row) == {"/a.mkv": 1000, "/b.mkv": 2000, "/c.mkv": 3000}
     assert plex_watch._durations({"Media": [{"Part": [{"file": "/e.mkv"}]}]}) == {}
     assert plex_watch._norm(row)["durations"]["/a.mkv"] == 1000
+
+
+def test_page_key_counts_client_play_screens_only():
+    req = "Request: [10.0.0.5:51000 (Allowed Network (Subnet))] GET /library/metadata/45733?includeExtras=1 (11 live) #1 Signed-in Token (u)"
+    assert plex_watch.page_key(req) == "45733"
+    assert plex_watch.page_key(req.replace("?includeExtras=1", "")) is None  # our own reads send no query
+    assert plex_watch.page_key(req.replace("45733?", "45733/children?")) is None
+    assert plex_watch.page_key("Completed: [10.0.0.5:51000] 200 GET /library/metadata/45733?x=1 (11 live) 14ms") is None
+    assert plex_watch.page_key(None) is None

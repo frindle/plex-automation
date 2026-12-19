@@ -324,3 +324,15 @@ def test_single_provider_still_fails_on_a_missing_primary_segment(world):
     finally:
         p.close()
     assert not r.ok and r.reasons == ["no_exact_nzb"] and world.am.uploads == []
+
+
+def test_a_listing_tagged_with_the_movies_own_imdb_id_may_carry_a_nearby_year():
+    """12-19 library scan: Terrifier is 2018 in Radarr and 2016 in every release name; Woman of the
+    Hour 2024 and 2023. The indexer's imdb attribute says the listing is this movie."""
+    ident = {"title": "Terrifier", "year": 2018, "season": None, "episode": None, "imdb_id": "tt4281724"}
+    name = "Terrifier.2016.2160p.UHD.BluRay.REMUX.HDR10.HEVC.DTS-HD.MA.5.1-GRP"
+    assert q._matches(name, ident, False, 4281724)
+    assert not q._matches(name, ident, False, None)  # no id attribute: the year must be the row's
+    assert not q._matches(name, ident, False, 1234567)  # another movie's id
+    assert not q._matches(name, ident, True, 4281724)  # a listing no id filtered stays strict
+    assert not q._matches(name, {**ident, "imdb_id": None}, False, 4281724)

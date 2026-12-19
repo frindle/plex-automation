@@ -12,7 +12,9 @@ def test_missing_sources_skip_cleanly_and_dry_run_prints_shape(tmp_path, capsys)
     out = capsys.readouterr().out
     assert rc == 0 and "missing" in out and "source=sab missing: sabnzbd: set SABNZBD_URL" in out
     # a missing release-timing dir is quiet (no "missing" skip): zero points
-    assert json.loads(out[out.index("{"):]) == {"media_release_lag": {"field_keys": [], "points": 0, "tag_keys": []}}
+    # a missing tierfs metrics file is quiet too (tiering down)
+    assert json.loads(out[out.index("{"):]) == {"media_release_lag": {"field_keys": [], "points": 0, "tag_keys": []},
+                                               "media_tierfs": {"field_keys": [], "points": 0, "tag_keys": []}}
     assert "source=release_lag missing" not in out
     assert not (tmp_path / "state").exists()          # dry run writes nothing
 
@@ -21,9 +23,9 @@ def test_dry_run_reports_counts_and_tag_keys_not_values(tmp_path, capsys, monkey
     db = tmp_path / "t.db"
     import sqlite3
     d = sqlite3.connect(db)
-    d.executescript("CREATE TABLE files (id TEXT, state TEXT, size INTEGER);"
+    d.executescript("CREATE TABLE files (id TEXT, state TEXT, size INTEGER, last_check_ts REAL, last_stat_ok_ts REAL);"
                     "CREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT, ts REAL, kind TEXT, detail TEXT);"
-                    "INSERT INTO files VALUES ('1','offloaded',10);")
+                    "INSERT INTO files VALUES ('1','offloaded',10,NULL,NULL);")
     d.commit()
     d.close()
     (tmp_path / "grab-sync.tsv").write_text("h" * 40 + "\t1799999000\t/p\n")

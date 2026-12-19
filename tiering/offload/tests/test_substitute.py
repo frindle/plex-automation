@@ -234,6 +234,39 @@ def test_found_but_not_all_segments_is_not_used(tmp_path, monkeypatch):
     assert not w.importer.calls
 
 
+@pytest.mark.parametrize("fault,durable", [("rar_unreadable", True), ("other", False), ("transport", False),
+                                           ("cut", True), ("subs", False)])
+def test_a_junk_or_other_cut_planned_alternative_is_not_imported_again(tmp_path, monkeypatch, fault, durable):
+    # 12-19: planned alternatives whose rars AltMount cannot open (bad volume number: a junk upload) were imported
+    # again on every swap try and stayed the row's restore path
+    import dataclasses
+    from offload import altmount as am
+    w = world(tmp_path, monkeypatch, found=None)
+    real = w.importer.import_nzb
+
+    def imp(raw, title):
+        if fault in ("rar_unreadable", "other"):
+            w.importer.calls.append((raw, title))
+            raise am.ImportFailed("altmount import failed", fault)
+        if fault == "transport":
+            w.importer.calls.append((raw, title))
+            raise am.AltMountError("altmount trouble while importing")
+        return real(raw, title)
+    w.importer.import_nzb = imp
+    monkeypatch.setattr(w.sub, "own_facts", lambda row, d: {"duration_s": 6000.0})
+    why = {"cut": "another cut: its run time differs by 1000 s",
+           "subs": "fewer subtitle tracks, or lacks a language ours has"}.get(fault)
+    monkeypatch.setattr(w.sub, "same_cut", lambda own, new, d, **k: why)
+    d = dataclasses.replace(w.deps, probe=lambda head: {"duration_s": 5000.0})
+    assert not w.sub.choose(w.db, w.row, d, True)["ok"]
+    assert (w.sub.bad_releases(w.db, w.row["id"]) == ["plan.nzb"]) is durable
+    n = len(w.importer.calls)
+    w.t[0] += 10 * 86400
+    res = w.sub.choose(w.db, w.row, d, True)
+    assert (len(w.importer.calls) == n) is durable  # a lasting refusal is not imported again
+    assert ({"title": "the planned alternative", "why": "failed its proof before"} in res["rejected"]) is durable
+
+
 def test_unchecked_planned_never_guesses(tmp_path, monkeypatch):
     w = world(tmp_path, monkeypatch, planned_stat="unchecked")
     r = w.sub.substitute_release(w.db, w.row, w.deps)
@@ -447,3 +480,15 @@ def test_hash_build_of_a_row_retired_after_its_last_read_writes_no_hash(tmp_path
     assert w.st.get(w.db, row["id"])["sha256"] == row["sha256"]
     assert man(w, row["id"])["pending"] is True
     assert [e for e in w.st.events(w.db, row["id"]) if e["kind"] == "substitute_hash_failed"]
+
+
+@pytest.mark.parametrize("play_ms,want", [(None, 0.20), (7200 * 1000, 1 / 6), (1500 * 1000, 0.20)])
+def test_a_swap_head_head_is_the_smaller_of_twenty_minutes_and_twenty_percent(tmp_path, monkeypatch, play_ms, want):
+    from offload import ops
+    w = world(tmp_path, monkeypatch)
+    w.st.upsert(w.db, {"id": "aaaaaaaaaaaaaaaa", "play_ms": play_ms})
+    seen = []
+    real = ops.plan_layout
+    monkeypatch.setattr(ops, "plan_layout", lambda lib, size, frac=0.20: seen.append(frac) or real(lib, size, frac))
+    assert w.sub.substitute_release(w.db, w.st.get(w.db, "aaaaaaaaaaaaaaaa"), w.deps).ok
+    assert seen == [pytest.approx(want)]

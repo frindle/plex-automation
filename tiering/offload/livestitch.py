@@ -169,25 +169,43 @@ HEVC = "V_MPEGH/ISO/HEVC"
 # An HEVC picture up to this size is rebuilt by libx265 with the original's SPS (stitch.share_sps): Plex's
 # GPU transcode stops at an SPS that changes mid-stream (exit 218 in a live test, 12-12), and the GPU's
 # encoder cannot write the original's. Its intervals encode side by side (stitch.enc_intervals): about
-# 3x realtime at 1080p on the host (12-13). A larger picture is too slow so and goes to the GPU.
-X265_LIVE_MAX_PX = 1920 * 1088
+# 3x realtime at 1080p, 1.15x at 2160p on the host with Plex idle (12-13). Up to DCI 4K.
+X265_LIVE_MAX_PX = 4096 * 2160
 X265_LIVE_PRESET = "superfast"  # 0.93x realtime per encode, ultrafast 1.10x (12-13): the better picture
+
+
+_GPUS: dict = {}  # codec -> every GPU encoder that opened at the last look, fastest first
+
+
+def open_gpus(codec: str) -> tuple:
+    return _GPUS.get(codec, ())
 
 
 def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
     """(encoder, preset): the GPU's when ffmpeg can open it now, else the CPU's at a fast preset."""
     hevc = codec == "V_MPEGH/ISO/HEVC"
+    fam = "av1" if codec == "V_AV1" else "hevc" if hevc else "h264"
     hit = _ENC_CACHE.get(codec)
     if hit is None or now() - hit[0] >= ENC_RECHECK_S:
         if os.environ.get("TIERING_GPU_LIBS") and gpu_setup.missing():
             gpu_setup.prepare(os.environ, log.warning)  # nvidia-uvm loaded after tiering started: make its nodes now
-        gpu = "hevc_nvenc" if hevc else "h264_nvenc"
-        try:
-            ok = run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=256x144:d=0.2",
-                      "-c:v", gpu, "-f", "null", "-"], capture_output=True, timeout=30).returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            ok = False
-        hit = _ENC_CACHE[codec] = (now(), (gpu, None) if ok else
+        gpus = [(fam + "_nvenc", [], [])] + (
+            [(fam + "_qsv", sx.qsv_device_args(), ["-pix_fmt", "nv12"])] if fam != "h264" and sx.qsv_on() else [])
+        found, opened = None, []
+        # the fastest first; the one that keeps the original's SPS is found in share_sps (AV1: stitch.av1_fit,
+        # which also picks libsvtav1's preset)
+        for gpu, pre, post in gpus:
+            try:
+                ok = run(["ffmpeg", "-nostdin", "-v", "error"] + pre + [
+                    "-f", "lavfi", "-i", "color=s=256x144:d=0.2"] + post + [
+                    "-c:v", gpu, "-f", "null", "-"], capture_output=True, timeout=30).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+            if ok:
+                found = found or gpu
+                opened.append(gpu)
+        _GPUS[codec] = tuple(opened)
+        hit = _ENC_CACHE[codec] = (now(), (found, None) if found else ("libsvtav1", None) if fam == "av1" else
                                    (("libx265", X265_LIVE_PRESET) if hevc else ("libx264", "veryfast")))
     return hit[1]
 
@@ -195,10 +213,16 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
 def live_encoder(codec: str, w: int, h: int, pick=None) -> tuple:
     """(encoder, preset, encoder when the SPS cannot be kept) of a live rebuild: libx265 first for an
     HEVC picture up to X265_LIVE_MAX_PX, so the stretch keeps the original's SPS; the GPU's encoder when
-    it cannot (the stretch then has its own sets either way) or for anything else, the CPU's without one"""
+    it cannot (the stretch then has its own sets either way) or for anything else, the CPU's without one.
+    TIERING_HEVC_LIVE_GPU=1: the GPU's encoder first for HEVC too (no CPU taken; the stretch has its own SPS);
+    =4k: so for pictures above 1440p only (libx265 does 2160p at about 1.15x with half the host, too little
+    for a whole lost file with Plex busy or two streams at once; 1080p it does at about 2.4x)"""
     enc, preset = (pick or pick_encoder)(codec)
+    g = os.environ.get("TIERING_HEVC_LIVE_GPU")
+    if enc.endswith("_nvenc") and (g == "1" or (g == "4k" and (w or 0) * (h or 0) > 2560 * 1440)):
+        return enc, preset, None  # set once Plex's transcoder runs through an SPS change (lab 12-13, its wrapper)
     if codec == HEVC and w and h and w * h <= X265_LIVE_MAX_PX:
-        return "libx265", X265_LIVE_PRESET, (enc if enc.endswith("_nvenc") else None)
+        return "libx265", X265_LIVE_PRESET, (enc if enc.endswith(("_nvenc", "_qsv")) else None)
     return enc, preset, None
 
 
@@ -882,10 +906,10 @@ class Rescue:
                 except _GpuGaveUp as e:
                     # the GPU cannot encode this file now (its sessions are taken, or the format is
                     # not one it takes): the CPU encoder plans the stretch again (the pieces built stay)
-                    cpu = "libx265" if "hevc" in str(e) else "libx264"
+                    cpu = "libsvtav1" if "av1" in str(e) else "libx265" if "hevc" in str(e) else "libx264"
                     log.warning("live stitch of %s: the GPU encode failed; the CPU (%s) takes over",
                                 self.id[:8], cpu)
-                    self._enc = (cpu, X265_LIVE_PRESET if cpu == "libx265" else "veryfast")
+                    self._enc = (cpu, {"libx265": X265_LIVE_PRESET, "libx264": "veryfast"}.get(cpu))
                     self._again_state(job)
                 except (_Stopped, RescueError):
                     raise  # closed, or a fault of the stretch's layout no release changes
@@ -920,12 +944,13 @@ class Rescue:
         # 1. the release to rebuild from (one for every stretch of this file)
         _reader, remote = self._source()
         if self._enc:
-            (enc, preset), unshared = self._enc, None
+            (enc, preset), unshared, gpus = self._enc, None, ()
         else:
             m = sx.open_layout(self.stub)
             try:
                 vt = m.tracks[m.vtrack]
                 enc, preset, unshared = live_encoder(vt["codec"], vt.get("w"), vt.get("h"))
+                gpus = open_gpus(vt["codec"])
             finally:
                 m.f.close()
         try:  # the original's subtitle packets of the stretch, kept at offload (picture ones cannot be remade)
@@ -935,7 +960,8 @@ class Rescue:
             subs = None
         a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
-                            video_preset=preset, video_unshared=unshared, out=self.work, subs=subs,
+                            video_preset=preset, video_unshared=unshared,
+                            video_gpus=gpus, out=self.work, subs=subs,
                             # pieces an earlier try encoded stay: the rest is encoded as well (a copied
                             # rest leaves the picture at B unpatched beside an encoded piece)
                             video_copy=not (job.get("built") and job.get("built_copy") is False))
@@ -1042,6 +1068,7 @@ class Rescue:
                 job["state"] = "applied"
                 self.report.append({"A": job["A"], "B": job["B"], "seconds": round(S.gap_s, 1),
                                     "wall_s": round(wall, 1), "encoder": enc, "sps_shared": getattr(S, "sps_shared", None),
+                                    "share_why": getattr(S, "share_why", None),
                                     "x_realtime": round(S.gap_s / wall, 2) if wall else None,
                                     "cues": cue_rep, "loses": sorted({x for t in S.strat.values()
                                                                       for x in t.get("loses", [])})})
@@ -1058,7 +1085,7 @@ class Rescue:
                 return self._build(S, c)
             except sx.ToolError:
                 if i == GPU_TRIES - 1:
-                    if enc.endswith("_nvenc"):
+                    if enc.endswith(("_nvenc", "_qsv")):
                         raise _GpuGaveUp(enc) from None
                     raise
                 log.info("live stitch of %s: encode failed, again in %.0f s", self.id[:8], GPU_WAIT_S)
@@ -1346,6 +1373,8 @@ def _pwrite_all(fd, data, pos):
 def _index(S, blob, pos) -> list:
     """the block index of a rebuilt piece at pos, less what the end patches never read: a long stretch
     has millions of blocks"""
+    if getattr(S, "mp4", False) or getattr(S, "avi", False):  # an MP4 or AVI has no cues to patch
+        return []
     ix = sx.block_index(blob, pos)
     return sx.cue_index(S.orig.cue_refs, S.vtn, ix) if ix else ix
 

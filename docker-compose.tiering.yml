@@ -36,6 +36,7 @@ services:
     pid: host
     devices:
       - /dev/fuse
+      # Intel Quick Sync (/dev/dri): add docker-compose.tiering-qsv.yml to COMPOSE_FILE
     cap_add:
       - SYS_ADMIN
       - SYS_PTRACE
@@ -54,7 +55,7 @@ services:
       TIERING_DEMOTE_GB_PER_NIGHT: "${TIERING_DEMOTE_GB_PER_NIGHT:-200}"
       # Whole-file remote reads per rolling 20 h; background ones (qualify, monthly sample,
       # substitute hash build) wait when it is spent, promote and restore are only counted.
-      TIERING_MAX_BG_READS: "${TIERING_MAX_BG_READS:-25}"
+      TIERING_MAX_BG_READS: "${TIERING_MAX_BG_READS:-}"
       TIERING_IDLE_DAYS: "${TIERING_IDLE_DAYS:-60}"
       TIERING_ATIME_COUNTS: "${TIERING_ATIME_COUNTS:-plex}"
       # Days a new import stays whole. 0: an unwatched import is offloaded like any
@@ -63,6 +64,9 @@ services:
       TIERING_NEAR_END_EPS: "${TIERING_NEAR_END_EPS:-3}"
       TIERING_NEVER_SECTIONS: "${TIERING_NEVER_SECTIONS:-Adult}"
       TIERING_KEEP_4K: "${TIERING_KEEP_4K:-0}"
+      # "1" once Plex's transcoder runs through an SPS change (its wrapper): live HEVC rebuilds go to the GPU, no CPU;
+      # "4k": only pictures above 1440p do
+      TIERING_HEVC_LIVE_GPU: "${TIERING_HEVC_LIVE_GPU:-0}"
       TIERING_MAX_STREAM_KBPS: "${TIERING_MAX_STREAM_KBPS:-0}"
       # Demote allowlist (tiering/README.md). Required: a blank value refuses all demotes.
       # Library paths, or a container path @/state/only-paths.txt, or `all` for no restriction.
@@ -108,7 +112,7 @@ services:
       TIERFS_PLAYER_COMMS: "${TIERFS_PLAYER_COMMS:-}"
       TIERFS_STREAM_COMMS: "${TIERFS_STREAM_COMMS:-}"
       # Remote bytes per UTC day for the scanner, analysis jobs, Optimize and unlisted readers (0: none).
-      TIERFS_BG_BYTES_PER_DAY: "${TIERFS_BG_BYTES_PER_DAY:-100GiB}"
+      TIERFS_BG_BYTES_PER_DAY: "${TIERFS_BG_BYTES_PER_DAY:-}"
       # Seconds a player waits on a promote that makes no progress before reading from the remote.
       TIERFS_FILL_STALL_S: "${TIERFS_FILL_STALL_S:-10}"
       # No fill file after this many seconds: no promote has started, so the read goes to the remote.

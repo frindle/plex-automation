@@ -45,6 +45,16 @@ def test_zeros_only_inside_the_spans():
     assert z.size("r") == 100  # everything else goes to the real reader
 
 
+def test_articles_of_the_spans_read_as_gone_too():
+    data = bytes(range(1, 101))
+    inner = Inner(data)
+    inner.read_articles = lambda remote, off, n: data[off:off + n]
+    z = R._ZeroRanges(inner, [(10, 20)])
+    assert z.read_articles("r", 5, 10) == data[5:10] + bytes(5)
+    inner.read_articles = lambda remote, off, n: None
+    assert z.read_articles("r", 5, 10) is None  # cannot tell stays cannot tell
+
+
 def test_env_names_the_file(tmp_path, monkeypatch):
     p = tmp_path / "dead.json"
     p.write_text(json.dumps({"c" * 16: [[0, 4]]}))
@@ -68,3 +78,17 @@ def test_a_test_donor_is_the_release_to_rebuild_from(tmp_path, monkeypatch):
     with pytest.raises(livestitch.RescueError):
         live.pick(skip=[remote])  # it failed: no search in its place
     assert live.used == []  # nothing to drop from AltMount after the promote
+
+
+def test_a_test_unreadable_row_reads_nothing(tmp_path, monkeypatch):
+    p = tmp_path / "unr.json"
+    p.write_text(json.dumps({"f" * 16: True, "g" * 16: [[0, 4]]}))
+    monkeypatch.setenv("TIERING_TEST_UNREADABLE_FILE", str(p))
+    assert R._test_unreadable("f" * 16)
+    assert not R._test_unreadable("g" * 16) and not R._test_unreadable("x" * 16)  # only a plain true
+    assert not R._test_unreadable("f" * 16, str(tmp_path / "missing.json"))
+    with pytest.raises(R.TestUnreadable) as e:
+        R._Unreadable().read_range("r", 0, 10)
+    assert e.value.errno == 5 and e.value.span_s == 0
+    with pytest.raises(OSError):
+        R._Unreadable().read_articles("r", 0, 10)

@@ -271,6 +271,12 @@ def test_never_deletes_and_logs_unlisted_only_when_every_arr_answered(tmp_path, 
     assert len(st.events) == 1 and len(st.rows) == 1
 
 
+def test_a_failed_row_is_not_logged_as_unlisted(tmp_path, arrs):
+    st = FakeState([{"id": "a" * 16, "lib_path": "/x/a.mkv", "state": "failed"}])
+    assert run(st, [arrs()], [arrs()], tmp_path=tmp_path)["unlisted"] == 0
+    assert not st.events
+
+
 def test_unlisted_is_not_logged_unless_both_radarr_and_sonarr_are_configured(tmp_path, arrs):
     st = FakeState([{"id": "a" * 16, "lib_path": "/x/a.mkv", "state": "whole"}])
     r = arrs()

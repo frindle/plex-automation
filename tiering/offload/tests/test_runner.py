@@ -438,7 +438,7 @@ def test_dry_run_logs_demote_plan(tmp_path, monkeypatch, caplog):
     w.row("d", 2, w.movie(2), "whole")
     with caplog.at_level(logging.INFO, logger="tiering.runner"):
         w.run()
-    assert "plan: demote" in caplog.text and "head 20%" in caplog.text and w.calls == []
+    assert "plan: demote" in caplog.text and "head 17%" in caplog.text and w.calls == []
 
 
 def _timed_movie(w, rk, minutes):
@@ -447,7 +447,7 @@ def _timed_movie(w, rk, minutes):
     return path
 
 
-def test_head_is_twenty_minutes_of_play_or_twenty_percent(tmp_path, monkeypatch, caplog):
+def test_head_is_the_smaller_of_twenty_minutes_and_twenty_percent(tmp_path, monkeypatch, caplog):
     w = World(tmp_path, monkeypatch, demote_bytes_per_night=100 * GB)
     heads = {}
 
@@ -456,8 +456,8 @@ def test_head_is_twenty_minutes_of_play_or_twenty_percent(tmp_path, monkeypatch,
         w.state.set_state(db, row["id"], "offloaded")
         return Res(True, "offloaded")
     w.runner.deps = dataclasses.replace(w.runner.deps, demote=demote)
-    w.row("long", 1, _timed_movie(w, 1, 150), "whole")  # 20 min is 13 %: the 20 % floor
-    w.row("mid", 2, _timed_movie(w, 2, 45), "whole")  # 20 min is 44 %
+    w.row("long", 1, _timed_movie(w, 1, 150), "whole")  # 20 min is 13 %
+    w.row("mid", 2, _timed_movie(w, 2, 45), "whole")  # 20 min is 44 %: the 20 % cap
     w.row("short", 3, _timed_movie(w, 3, 22), "whole")  # a half-hour show: stays whole
     w.row("unknown", 4, _timed_movie(w, 4, 0), "whole")  # no play time from anyone
     w.row("arr", 5, _timed_movie(w, 5, 0), "whole")  # Plex has none, the arr measured 60 min
@@ -466,9 +466,9 @@ def test_head_is_twenty_minutes_of_play_or_twenty_percent(tmp_path, monkeypatch,
     w.state.rows["both"]["play_ms"] = 60 * 60 * 1000
     with caplog.at_level(logging.INFO, logger="tiering.runner"):
         w.run()
-    assert heads["long"] == pytest.approx(0.20)
-    assert heads["mid"] == pytest.approx(20 / 45)
-    assert heads["arr"] == pytest.approx(20 / 60)
+    assert heads["long"] == pytest.approx(20 / 150)
+    assert heads["mid"] == pytest.approx(0.20)
+    assert heads["arr"] == pytest.approx(0.20)
     assert not {"short", "unknown", "both"} & set(heads)
     assert ("demotes skipped by the head rule: no play time from Plex or the arr (the head is "
             "sized by it) 1, under 30 minutes of play 2") in caplog.text
@@ -485,9 +485,9 @@ def test_head_minutes_follow_the_setting(tmp_path, monkeypatch):
         heads[row["id"]] = head_frac
         return Res(True, "offloaded")
     w.runner.deps = dataclasses.replace(w.runner.deps, demote=demote)
-    w.row("ep", 1, _timed_movie(w, 1, 45), "whole")
+    w.row("ep", 1, _timed_movie(w, 1, 120), "whole")
     w.run()
-    assert heads["ep"] == pytest.approx(10 / 45)
+    assert heads["ep"] == pytest.approx(10 / 120)
     assert Config.from_env({"TIERING_DB": "/x", "TIERING_HEAD_MIN_S": "900"}).head_min_s == 900.0
     assert Config.from_env({"TIERING_DB": "/x"}).head_min_s == 1200.0
     assert Config.from_env({"TIERING_DB": "/x"}).min_play_s == 1800.0
@@ -504,7 +504,7 @@ def test_min_play_follows_the_setting(tmp_path, monkeypatch):
     w.runner.deps = dataclasses.replace(w.runner.deps, demote=demote)
     w.row("ep", 1, _timed_movie(w, 1, 26), "whole")
     w.run()
-    assert heads["ep"] == pytest.approx(20 / 26)
+    assert heads["ep"] == pytest.approx(0.20)
 
 
 # ---------------------------------------------------------------- failures
@@ -883,6 +883,7 @@ def test_load_deps_passes_path_map_and_no_stub_root(tmp_path, monkeypatch):
     ops = types.ModuleType(f"{pkg}.ops")
     ops.demote = lambda db, row, **kw: got.update(demote=kw)
     ops.promote = lambda db, id, reader, **kw: got.update(promote=kw) or types.SimpleNamespace(ok=False)
+    ops._read_restore_nzb = lambda path: b""  # the promote's article reader takes it (c73319a)
     alt = types.ModuleType(f"{pkg}.altmount")
     alt.WebDavReader = lambda: "reader"
     monkeypatch.setitem(sys.modules, f"{pkg}.ops", ops)
@@ -1477,3 +1478,41 @@ def test_the_demote_skip_reason_is_logged_when_it_changes_not_every_pass(tmp_pat
 def test_the_rebuild_gate_is_on_unless_set_to_0():
     assert runner.Config.from_env({"TIERING_DB": "/x.db"}).rebuild_gate is True
     assert runner.Config.from_env({"TIERING_DB": "/x.db", "TIERING_REBUILD_GATE": "0"}).rebuild_gate is False
+
+
+def test_play_screen_open_checks_its_offloaded_row_now(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.row("a", 10, str(tmp_path / "lib" / "a.mkv"), state="offloaded")
+    w.row("b", 20, str(tmp_path / "lib" / "b.mkv"), state="offloaded")
+    asked = []
+
+    def weekly(db, **kw):
+        asked.append(kw)
+        for id in kw["only"]:
+            w.state.rows[id]["last_check_ts"] = w.clock()
+    w.runner.deps.weekly = weekly
+    assert w.runner._page_check(None, "10")
+    assert asked[0]["only"] == {"a"} and asked[0]["monthly"] is False
+    assert not w.runner._page_check(None, "10")  # checked just now
+    assert not w.runner._page_check(None, "99")  # nothing offloaded behind it
+    with w.runner.check_mu:  # the scheduled check is running
+        assert not w.runner._page_check(None, "20")
+    assert len(asked) == 1
+
+
+def test_a_check_more_often_than_daily_starts_outside_the_night(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, clock_t=NIGHT + 10 * 3600, check_every_h=4.0)
+    w.runner.deps.weekly = lambda db, **kw: None
+    spawned = []
+    monkeypatch.setattr(w.runner, "_spawn", lambda fn: spawned.append(fn))
+    w.runner.weekly_tried = True
+    w.runner._weekly(None, w.clock())
+    assert spawned
+
+
+@pytest.mark.parametrize("minutes,want", [(120, 1 / 6), (45, 0.20), (100, 0.20)])
+def test_head_is_the_smaller_of_a_fifth_and_twenty_minutes(tmp_path, monkeypatch, minutes, want):
+    w = World(tmp_path, monkeypatch)
+    w.row("film", 1, _timed_movie(w, 1, minutes), "whole")
+    w.runner.durations = {"film": minutes * 60_000}
+    assert w.runner._head_frac(w.state.rows["film"])[0] == pytest.approx(want)

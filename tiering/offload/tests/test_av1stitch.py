@@ -1,0 +1,373 @@
+"""stitch.py's AV1 path: OBUs, the sequence header and its match check, the key frames at a junction, and
+real rebuilds with ffmpeg (an AV1 original, another codec's release as the donor) decoded by libdav1d and libaom."""
+import json
+import re
+import shutil
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from tiering.offload import stitch as st
+from tiering.offload.tests.test_stitch import _track, make_mkv
+
+TOOLS = ("use_128x128_superblock", "enable_filter_intra", "enable_intra_edge_filter", "enable_interintra_compound",
+         "enable_masked_compound", "enable_warped_motion", "enable_dual_filter")
+
+
+def _bits(fields):
+    """the bytes of [(value, width)], closed by a one bit and zeros"""
+    s = "".join(format(v, "0%db" % n) for v, n in fields) + "1"
+    return int(s + "0" * (-len(s) % 8), 2).to_bytes((len(s) + 7) // 8, "big")
+
+
+def _seq(w=1920, h=1080, depth=10, level=8, timing=False, color=None, **kw):
+    """a Main profile sequence header OBU's payload with the tools libsvtav1 preset 10 writes; kw sets others"""
+    f = dict(enable_intra_edge_filter=1, enable_warped_motion=1, enable_order_hint=1, enable_ref_frame_mvs=1, enable_cdef=1)
+    f.update(kw)
+    g = lambda k: f.get(k, 0)  # noqa: E731
+    b = [(0, 3), (g("still"), 1), (g("reduced"), 1), (timing, 1)]
+    if timing:
+        b += [(1001, 32), (24000, 32), (0, 1), (0, 1)]  # no equal_picture_interval, no decoder model
+    b += [(0, 1), (g("ops"), 5), (0, 12), (level, 5)] + [(0, 1)] * (level > 7)
+    b += [(15, 4), (15, 4), (w - 1, 16), (h - 1, 16), (g("frame_ids"), 1)]
+    b += [(g(k), 1) for k in TOOLS] + [(g("enable_order_hint"), 1)]
+    if g("enable_order_hint"):
+        b += [(g("enable_jnt_comp"), 1), (g("enable_ref_frame_mvs"), 1)]
+    b += [(1, 1), (1, 1)]  # every frame chooses its screen content tools and integer MVs
+    if g("enable_order_hint"):
+        b += [(6, 3)]
+    b += [(g("enable_superres"), 1), (g("enable_cdef"), 1), (g("enable_restoration"), 1), (depth > 8, 1), (0, 1)]
+    b += [(1, 1)] + [(c, 8) for c in color] if color else [(0, 1)]
+    return _bits(b + [(0, 1), (0, 2), (0, 1), (g("film_grain_params_present"), 1)])
+
+
+def _obu(t, payload, size=True, ext=None):
+    return (bytes([t << 3 | (4 if ext is not None else 0) | (2 if size else 0)]) + (b"" if ext is None else bytes([ext]))
+            + (st.leb128(len(payload)) if size else b"") + payload)
+
+
+def _av1c(obus=b""):
+    return b"\x81\x08\x0c\x00" + obus
+
+
+KEY = _obu(6, b"\x10" + bytes(9))  # a key frame that shows itself
+
+
+def test_split_obus_gives_every_obu_a_size_field():
+    seq, big = _seq(), bytes(range(256)) * 2
+    got = st.split_obus(_obu(1, seq) + _obu(5, big, ext=0x08) + _obu(6, b"\x10frame", size=False))
+    assert [(t, p) for t, _o, p in got] == [(1, seq), (5, big), (6, b"\x10frame")]
+    assert got[1][1] == _obu(5, big, ext=0x08) and got[2][1] == _obu(6, b"\x10frame")
+    assert st.split_obus(b"".join(o for _t, o, _p in got)) == got
+    assert (st.leb128(127), st.leb128(128), st.leb128(512)) == (b"\x7f", b"\x80\x01", b"\x80\x04")
+    for bad in (b"k0", b"\x8a\x00", _obu(6, b"abc")[:-1], b"\x32\x80"):  # no OBU, forbidden bit, cut short twice
+        with pytest.raises(ValueError):
+            st.split_obus(bad)
+
+
+def test_sequence_header_fields():
+    f = st.av1_seq_fields(_seq(w=3840, h=2160, color=(9, 16, 9), timing=True, enable_restoration=1,
+                               film_grain_params_present=1))
+    assert (f["seq_profile"], f["bit_depth"], f["subsampling"], f["mono_chrome"]) == (0, 10, (1, 1), 0)
+    assert (f["max_frame_width_minus_1"], f["max_frame_height_minus_1"]) == (3839, 2159)
+    assert f["color"] == [9, 16, 9] and f["timing"][:2] == [1001, 24000]
+    assert (f["screen_content_tools"], f["integer_mv"], f["order_hint_bits_minus_1"]) == (2, 2, 6)
+    assert [f[k] for k in ("enable_cdef", "enable_restoration", "film_grain_params_present", "enable_filter_intra",
+                           "enable_warped_motion", "enable_ref_frame_mvs", "enable_jnt_comp")] == [1, 1, 1, 0, 1, 1, 0]
+    assert st.av1_seq_fields(_seq(depth=8))["bit_depth"] == 8
+    for kw, stop in ((dict(reduced=1), "a still picture header"), (dict(ops=1), "more than one operating point"),
+                     (dict(frame_ids=1), "frame id numbers")):
+        assert st.av1_seq_fields(_seq(**kw))["stop"] == stop
+    assert st.av1_seq_fields(_seq()[:5])["stop"] == "a sequence header that cannot be read"
+
+
+def test_frames_decode_under_a_header_with_the_same_tools_only():
+    of = st.av1_seq_fields(_seq())
+    why = lambda **kw: st.av1_seq_why(of, st.av1_seq_fields(_seq(**kw)))  # noqa: E731
+    assert why(level=13, timing=True, color=(9, 16, 9)) == []  # the level, timing and colour put no bit into a frame
+    assert why(enable_restoration=1, enable_filter_intra=1) == ["enable_filter_intra", "enable_restoration"]
+    assert why(depth=8) == ["bit_depth"]
+    assert why(w=1280, h=720) == ["max_frame_width_minus_1", "max_frame_height_minus_1"]
+    assert why(enable_order_hint=0) == ["enable_order_hint", "enable_ref_frame_mvs", "order_hint_bits_minus_1"]
+    assert why(film_grain_params_present=1) == ["film_grain_params_present"]
+    assert why(ops=1) == ["more than one operating point"]
+
+
+def test_a_stretch_ends_only_at_a_key_frame_that_shows_itself():
+    blk = lambda first: _obu(1, _seq()) + _obu(6, first + bytes(8), size=False)  # noqa: E731
+    assert st.av1_key_why(blk(b"\x10")) is None and st.av1_key_why(_obu(3, b"\x10") + _obu(4, b"tiles")) is None
+    assert st.junction_at_b("V_AV1", 4, [(0, blk(b"\x10"))]) == ([], [], [], None)
+    assert st.junction_at_b("V_AV1", 4, []) == ([], [], [], None)
+    # a hidden key frame, one shown again by show_existing_frame, a shown inter frame
+    for first, why in ((b"\x00", "a forward key frame"), (b"\x80", "a forward key frame"), (b"\x30", "not a key frame")):
+        assert st.av1_key_why(blk(first)) == why
+        assert st.junction_at_b("V_AV1", 4, [(0, blk(first))]) == ([], [], [], "the picture at the end of the gap is " + why)
+    assert st.av1_key_why(_obu(1, _seq())) == "unreadable" and st.av1_key_why(b"k0") == "unreadable"
+
+
+def test_a_frame_with_its_own_size_is_seen():
+    f = st.av1_seq_fields(_seq())
+    # show_existing_frame, frame_type, show_frame, disable_cdf_update, allow_screen_content_tools, frame_size_override_flag
+    assert st.av1_size_override(_bits([(0, 1), (0, 2), (1, 1), (0, 1), (0, 1), (0, 1)]), f) == 0
+    assert st.av1_size_override(_bits([(0, 1), (0, 2), (1, 1), (0, 1), (0, 1), (1, 1)]), f) == 1
+    # a hidden inter frame: showable_frame and error_resilient_mode too, and force_integer_mv after the tools bit
+    assert st.av1_size_override(_bits([(0, 1), (1, 2), (0, 1), (1, 1), (0, 1), (0, 1), (1, 1), (0, 1), (1, 1)]), f) == 1
+    assert st.av1_size_override(_bits([(0, 1), (1, 2), (0, 1), (1, 1), (0, 1), (0, 1), (1, 1), (1, 1), (0, 1)]), f) == 0
+    assert st.av1_size_override(_bits([(1, 1), (3, 3)]), f) == 0  # show_existing_frame: no frame of its own
+    assert st.av1_size_override(_bits([(0, 1), (3, 2), (1, 1), (0, 1), (0, 1)]), f) == 1  # a switch frame
+
+
+def test_the_header_in_force_is_the_key_frames_own_then_codec_privates():
+    cp, inband = _obu(1, _seq(enable_restoration=1)), _obu(1, _seq())
+    cll, mdcv, plus = _obu(5, b"\x01\x03\xe8\x01\x90"), _obu(5, b"\x02" + bytes(24)), _obu(5, b"\x04\xb5\x00\x3c\x00\x01\x04")
+    seq, meta, f = st.av1_orig(_av1c(cp), inband + cll + plus + mdcv + KEY)
+    assert (seq, meta, f["enable_restoration"]) == (inband, cll + mdcv, 0)  # HDR10+ is per frame: not carried
+    seq, meta, f = st.av1_orig(_av1c(cp + cll), KEY)
+    assert (seq, meta, f["enable_restoration"]) == (cp, cll, 1)
+    for private, block, why in ((_av1c(), KEY, "AV1 with no sequence header"), (b"", KEY, "AV1 with no sequence header"),
+                                (_av1c(cp), _obu(5, st.AV1_DV + bytes(8)) + KEY, "Dolby Vision in AV1"),
+                                (_av1c(cp), b"k0", "AV1 key frame cannot be read"),
+                                (_av1c(_obu(1, _seq(ops=1))), KEY, "AV1 with more than one operating point")):
+        with pytest.raises(st.Unsupported, match=why):
+            st.av1_orig(private, block)
+
+
+def test_our_frames_are_checked_against_the_original_header():
+    S = SimpleNamespace(v={"av1": st.av1_seq_fields(_seq())})
+    assert st.av1_ours(S, _obu(2, b"") + _obu(1, _seq(level=9)) + KEY, True, b"") == KEY  # their header takes ours' place
+    assert st.av1_ours(S, _obu(3, b"\x30\x00") + _obu(4, b"tiles", size=False), False, b"") == _obu(3, b"\x30\x00") + _obu(4, b"tiles")
+    for data, key, why in ((_obu(1, _seq(enable_cdef=0)) + KEY, True, "enable_cdef"),
+                           (_obu(1, _seq()) + _obu(6, bytes(9)), True, "a forward key frame"),
+                           (KEY, True, "no sequence header"),
+                           (_obu(6, b"\x31" + bytes(9)), False, "a frame with its own size"),
+                           (b"k0", False, "not an OBU")):
+        with pytest.raises(st.ToolError, match=why):
+            st.av1_ours(S, data, key, b"")
+
+
+def test_rebuild_blockers_of_av1(tmp_path, monkeypatch):
+    seq = _obu(1, _seq(w=640, h=360))
+
+    def why(block, cp=b""):
+        p = str(tmp_path / "f.mkv")
+        make_mkv(p, tracks_body=_track(1, 1, "V_AV1", w=640, h=360, cp=_av1c(cp)) + _track(2, 2, "A_OPUS", ch=2), vdata=block)
+        return st.rebuild_blockers(p)
+    tried = []
+    monkeypatch.setattr(st, "av1_fit", lambda v, seq_, tries, tmp: tried.append((v["w"], v["h"], v["pix_fmt"], seq_, tries)))
+    assert why(seq + KEY) is None and why(KEY, cp=seq) is None
+    assert tried == [(640, 360, "yuv420p10le", seq, st.AV1_CPU)] * 2
+    monkeypatch.setattr(st, "av1_fit", lambda *a: "libsvtav1 preset 10: enable_cdef")
+    assert why(seq + KEY) == "no AV1 encoder here writes its sequence header (libsvtav1 preset 10: enable_cdef)"
+    assert why(seq + _obu(6, bytes(9))) == "AV1 cue point is a forward key frame"
+    assert why(seq + _obu(5, st.AV1_DV + bytes(8)) + KEY) == "Dolby Vision in AV1"
+    assert why(KEY) == "AV1 with no sequence header"
+    assert why(_obu(1, _seq(reduced=1)) + KEY) == "AV1 with a still picture header"
+
+
+def test_av1_fit_takes_the_first_encoder_that_writes_the_header(tmp_path, monkeypatch):
+    """the GPU cannot be opened, libsvtav1 writes a restoration filter the original lacks, libaom is told not to"""
+    monkeypatch.setattr(st, "_AV1_FIT", {})
+    seq, cmds = _obu(1, _seq(film_grain_params_present=1)), []
+
+    def run(cmd):
+        cmds.append(cmd)
+        if "av1_nvenc" in cmd:
+            raise st.ToolError("ffmpeg failed: no capable devices found")
+
+    def read_stream(path):
+        ours = _seq(enable_restoration="libsvtav1" in cmds[-1], film_grain_params_present=1, level=4)
+        m = SimpleNamespace(f=SimpleNamespace(close=lambda: None), vtrack=1, tracks={1: {"private": b""}})
+        return m, [(1, 0.0, True, _obu(1, ours) + KEY, None)]
+    monkeypatch.setattr(st, "read_stream", read_stream)
+    tries = [("av1_nvenc", None), ("libsvtav1", "10"), ("libaom-av1", None), ("libsvtav1", "8")]
+    v = dict(enc="libsvtav1", preset=None, w=1920, h=1080, fps=24, pix_fmt="yuv420p10le", hdr={}, av1=st.av1_seq_fields(seq[2:]))
+    tmp = lambda n: str(tmp_path / n)  # noqa: E731
+    assert st.av1_fit(v, seq, tries, tmp, run=run) is None and (v["enc"], v["preset"]) == ("libaom-av1", None)
+    assert [c[c.index("-c:v") + 1] for c in cmds] == ["av1_nvenc", "libsvtav1", "libaom-av1"]
+    assert all(c[c.index("-i") + 1] == "color=s=1920x1080:r=24" and c[c.index("-frames:v") + 1] == "3" for c in cmds)
+    svt, aom = cmds[1], cmds[2]
+    assert svt[svt.index("-preset") + 1] == "10" and "-b:v" not in svt and svt[svt.index("-crf") + 2] == "-maxrate"
+    assert svt[svt.index("-svtav1-params") + 1] == (
+        "mbr-overshoot-pct=0:enable-cdef=1:enable-restoration=0:film-grain=1:film-grain-denoise=0")
+    assert aom[aom.index("-usage") + 1] == "realtime" and "-b:v" in aom and "-forced-idr" not in aom + svt
+    p = aom[aom.index("-aom-params") + 1].split(":")
+    assert p[0] == "sb-size=64" and "enable-warped-motion=1" in p and "enable-restoration=0" in p and "enable-dual-filter=0" in p
+    assert p[-1] == "film-grain-table=" + tmp("av1_nograin.tbl") and open(tmp("av1_nograin.tbl")).read() == st.AV1_NO_GRAIN
+    assert "-forced-idr" in cmds[0]
+    del cmds[:]
+    assert st.av1_fit(v, seq, tries, tmp, run=run) is None and len(cmds) == 1  # only the GPU is asked again
+    assert st.av1_fit(v, seq, tries[:2], tmp, run=run) == (
+        "av1_nvenc: the encode failed: ffmpeg failed: no capable devices found; libsvtav1 preset 10: enable_restoration")
+
+
+# ---------------------------------------------------------------- real rebuilds with ffmpeg
+
+W, H, FPS, DUR, T0, LEN = 320, 180, 24, 18, 13, 3  # the donor is lined up by 10 s of sound before the gap
+SRC = ["-f", "lavfi", "-i", "testsrc2=s=%dx%d:r=%d:d=%d" % (W, H, FPS, DUR), "-f", "lavfi", "-i",
+       "anoisesrc=d=%d:c=white:r=48000:seed=7,volume='0.05+0.95*lt(mod(t*t,3),1)':eval=frame" % DUR]
+PQ = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+HDR10 = "mastering-display=G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)L(1000,0.005):content-light=1000,400"
+DONORS = {"sdr": ["-vf", "scale=480:270", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "16", "-g", "50"],
+          "hdr": ["-vf", "scale=480:270," + PQ, "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-crf", "14",
+                  "-x265-params", "log-level=error", "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+                  "-colorspace", "bt2020nc"]}
+CASES = {  # the original's encode, its donor, stitch's own arguments, the encoder that has to write its header
+    "10-bit": (["-pix_fmt", "yuv420p10le", "-c:v", "libsvtav1", "-preset", "8", "-crf", "30", "-g", "24"],
+               "sdr", ["--synth-lost"], "libsvtav1 preset 8"),
+    "hdr10": (["-vf", PQ, "-pix_fmt", "yuv420p10le", "-c:v", "libsvtav1", "-preset", "6", "-crf", "30", "-g", "24",
+               "-svtav1-params", HDR10], "hdr", [], "libsvtav1 preset 6"),
+    # the library's AV1 (diagnosis 1726): SVT preset 3 to 6 tools with separate_uv_delta_q (_uv_delta makes it)
+    "svt p4 split chroma": (["-pix_fmt", "yuv420p10le", "-c:v", "libsvtav1", "-preset", "4", "-crf", "30", "-g", "24"],
+                            "sdr", [], "libsvtav1 preset 6, diff_uv_delta added"),
+    "8-bit libaom": (["-pix_fmt", "yuv420p", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-lag-in-frames", "0",
+                      "-crf", "30", "-b:v", "0", "-g", "24", "-keyint_min", "24"], "sdr", [], "libaom-av1"),
+}
+
+
+def _ff(*a):
+    r = subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", *a], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    return r.stderr
+
+
+@pytest.fixture(scope="module")
+def av1_ffmpeg():
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    have = subprocess.run(["ffmpeg", "-hide_banner", "-codecs"], capture_output=True, text=True).stdout
+    if any(x not in have for x in ("libsvtav1", "libaom-av1", "libdav1d", "libx264", "libx265")):
+        pytest.skip("this ffmpeg lacks an AV1 encoder or decoder of the test")
+
+
+def _video(path):
+    m, pk = st.read_stream(path)
+    m.f.close()
+    return m.tracks[m.vtrack]["private"], [(round(t, 6), key, data) for tr, t, key, data, _d in pk if tr == m.vtrack]
+
+
+def _ivf(path):
+    d = open(path, "rb").read()
+    i, out = 32, []
+    while i < len(d):
+        n = int.from_bytes(d[i:i + 4], "little")
+        out.append((d[i:i + 12], d[i + 12:i + 12 + n]))
+        i += 12 + n
+    return d[:32], out
+
+
+def _uv_delta(src, dst):
+    """src's AV1 video as IVF dst, its sequence headers with separate_uv_delta_q and its frames with diff_uv_delta 0:
+    the header of the library's SVT-AV1 files (SVT-AV1 2.3 writes none whose frames decode)"""
+    ivf = dst + ".in.ivf"
+    _ff("-i", src, "-map", "0:v", "-c", "copy", ivf)
+    head, pk = _ivf(ivf)
+    plans, out = st.av1_uv_plans(ivf), [head]
+    assert len(plans) == len(pk)
+    for (fh, data), (_n, plan) in zip(pk, plans):
+        q = b""
+        for (t, o, p), u in zip(st.split_obus(data), plan):
+            if t == 1:
+                i = u[1]["separate_uv_delta_q"][0]
+                b = "".join(format(x, "08b") for x in p)
+                p = int(b[:i] + "1" + b[i + 1:], 2).to_bytes(len(p), "big")
+                o = o[:1] + st.leb128(len(p)) + p
+            q += st.av1_uv_edit(o, p, u) if t in (3, 6, 7) else o
+        out.append(len(q).to_bytes(4, "little") + fh[4:] + q)
+    open(dst, "wb").write(b"".join(out))
+
+
+def test_frames_given_diff_uv_delta_decode_to_the_same_picture(av1_ffmpeg, tmp_path):
+    a, b = str(tmp_path / "a.ivf"), str(tmp_path / "b.ivf")
+    _ff("-f", "lavfi", "-i", "testsrc2=s=%dx%d:r=%d:d=3" % (W, H, FPS), "-pix_fmt", "yuv420p10le", "-c:v", "libsvtav1",
+        "-preset", "4", "-crf", "30", "-g", "24", a)
+    _uv_delta(a, b)
+    md5 = lambda p, d: subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-c:v", d, "-i", p, "-f", "framemd5", "-"],  # noqa: E731
+                                      capture_output=True, text=True, check=True).stdout.split("\n#", 99)[-1]
+    for dec in ("libdav1d", "libaom-av1"):
+        assert md5(a, dec) == md5(b, dec) and md5(b, dec).count("\n0,") >= 3 * FPS - 1
+    plans = st.av1_uv_plans(b)
+    fh = [f for _n, pl in plans for t, f, _e in pl if t in (3, 6, 7) and f["show_existing_frame"][1] == 0]
+    seqs = [f for _n, pl in plans for t, f, _e in pl if t == 1]
+    assert seqs and all(f["separate_uv_delta_q"][1] == 1 for f in seqs)
+    assert len(fh) >= 3 * FPS and all(f["diff_uv_delta"][1] == 0 for f in fh)
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release(av1_ffmpeg, tmp_path, case):
+    enc, donor_kind, args, by = CASES[case]
+    orig, donor, out = str(tmp_path / "orig.mkv"), str(tmp_path / "donor.mkv"), str(tmp_path / "out")
+    _ff(*SRC, *enc, "-c:a", "ac3", "-b:a", "96k", orig)
+    if case == "svt p4 split chroma":
+        _uv_delta(orig, str(tmp_path / "v.ivf"))
+        _ff("-i", str(tmp_path / "v.ivf"), "-i", orig, "-map", "0:v", "-map", "1:a", "-c", "copy", str(tmp_path / "o2.mkv"))
+        shutil.move(str(tmp_path / "o2.mkv"), orig)
+        assert st.av1_seq_fields(st.split_obus(_video(orig)[0][4:])[0][2])["separate_uv_delta_q"] == 1
+    _ff(*SRC, *DONORS[donor_kind], "-c:a", "ac3", "-b:a", "128k", donor)
+    assert st.rebuild_blockers(orig) is None
+    code = st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", out, *args])
+    rep = json.load(open(out + "/report.json"))
+    assert (code, rep["result"]) == (0, "ok"), rep
+    stitched, A, B, ck = out + "/stitched.mkv", rep["A"], rep["B"], rep["checks"]
+    vs = next(s for s in rep["strategy"] if s["codec"] == "V_AV1")
+    assert vs["strategy"] == "encode" and vs["notes"] == ["the original's sequence header (%s)" % by]
+    assert all(i["floor"] == 0 for i in rep["intervals"]) and len(rep["intervals"]) == LEN  # a picture in every second
+
+    # 1. both decoders play the whole file without a complaint
+    for dec in ("libdav1d", "libaom-av1"):
+        assert _ff("-xerror", "-c:v", dec, "-i", stitched, "-map", "0:v", "-f", "null", "-") == ""
+    assert ck["ffmpeg_errors"]["stitched"]["count"] == 0
+
+    # 2. every frame is there, at the original's time
+    (cp_o, vo), (cp_s, vn) = _video(orig), _video(stitched)
+    assert len(vn) == DUR * FPS and [x[:2] for x in vn] == [x[:2] for x in vo]
+    assert ck["junction_frames"]["A"]["same_times"] and ck["junction_frames"]["B"]["same_times"]
+    assert all(s["ok"] for s in ck["seek"]) and ck["cluster_starts_match_cues"]
+
+    # 3. outside the stretch only the Cues' offsets into it (and their CRC) changed
+    o, s = open(orig, "rb").read(), open(stitched, "rb").read()
+    diff = [i for i in range(len(o)) if o[i] != s[i] and not A <= i < B]
+    assert len(o) == len(s) and ck["bytes_identical_outside_gap"] and o[A:B] != s[A:B]
+    assert len(diff) <= rep["cues"]["patched_bytes"] + 4 and all(i >= B for i in diff)
+
+    # 4. the sequence header: CodecPrivate as it was, and the original's own in front of every rebuilt key frame
+    assert cp_s == cp_o
+    seq, meta, _f = st.av1_orig(cp_o, next(d for t, _k, d in vo if t == T0 + LEN))
+    keys = [d for t, k, d in vn if k and T0 <= t < T0 + LEN]
+    assert len(keys) == LEN and all(d.startswith(seq + meta) and st.av1_key_why(d) is None for d in keys)
+    assert all([t for t, _o, _p in st.split_obus(d)].count(1) == 1 for d in keys)
+    assert [p[:1] for _t, _o, p in st.split_obus(meta)] == ([b"\x01", b"\x02"] if case == "hdr10" else [])
+    if case == "hdr10":
+        assert st.hdr_meta(stitched) == st.hdr_meta(orig) and st.hdr_meta(orig)["cll"] == "1000,400"
+        assert vs["loses"] == ["encode: picture is re-compressed (not bit-identical)"]
+
+    # 5. the original's frames decode to the same picture as before, the rebuilt ones to one close to it
+    log = str(tmp_path / "psnr.log")
+    _ff("-i", stitched, "-i", orig, "-lavfi", "[0:v][1:v]psnr=stats_file=" + log, "-f", "null", "-")
+    psnr = [float(x) for x in re.findall(r"psnr_avg:(\S+)", open(log).read())]
+    gap = psnr[T0 * FPS:(T0 + LEN) * FPS]
+    assert len(psnr) == DUR * FPS and all(p == float("inf") for p in psnr[:T0 * FPS] + psnr[(T0 + LEN) * FPS:])
+    assert sum(gap) / len(gap) >= 29 and min(gap) >= 25, (sum(gap) / len(gap), min(gap))
+
+
+def test_an_av1_file_no_encoder_here_matches_stays_local(av1_ffmpeg, tmp_path):
+    if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
+        pytest.skip("no librav1e")
+    orig = str(tmp_path / "rav1e.mkv")
+    _ff("-f", "lavfi", "-i", "testsrc2=s=%dx%d:r=%d:d=1" % (W, H, FPS), "-pix_fmt", "yuv420p10le", "-c:v", "librav1e",
+        "-speed", "10", "-qp", "100", "-g", "12", orig)
+    why = st.rebuild_blockers(orig)
+    assert why.startswith("no AV1 encoder here writes its sequence header (libsvtav1 preset 10: ")
+    assert "separate_uv_delta_q" in why and "libaom-av1: " in why and "libsvtav1 preset 2: " in why
+
+
+def test_an_av1_original_no_encoder_here_matches_is_refused_for_every_release(av1_ffmpeg, tmp_path):
+    # OrigRefuse: the live stitch does not retry it nor try the next release (no release changes the original's header)
+    if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
+        pytest.skip("no librav1e")
+    orig, donor, out = str(tmp_path / "rav1e.mkv"), str(tmp_path / "donor.mkv"), str(tmp_path / "out")
+    _ff(*SRC, "-pix_fmt", "yuv420p10le", "-c:v", "librav1e", "-speed", "10", "-qp", "100", "-g", str(FPS), "-c:a", "ac3", orig)
+    _ff(*SRC, *DONORS["sdr"], "-c:a", "ac3", donor)
+    code = st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", out])
+    rep = json.load(open(out + "/report.json"))
+    assert code == 4 and rep["result"].startswith("refused: no AV1 encoder here writes the original's sequence header ("), rep

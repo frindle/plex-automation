@@ -137,7 +137,7 @@ def test_job_finishes_within_the_default_budget(make_stack, job):
     code, n, digest, _ = run_job(stack, f, job)
     assert (code, n, digest) == (0, f["size"], f["sha256"])
     b = budget_file(stack)
-    assert 0 < b["spent_bytes"] < b["limit_bytes"] and b["limit_bytes"] == 100 << 30
+    assert 0 < b["spent_bytes"] < b["limit_bytes"] and b["limit_bytes"] == (1 << 63) - 1
     assert_no_promote(stack, f)
 
 

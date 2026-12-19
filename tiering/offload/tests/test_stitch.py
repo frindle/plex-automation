@@ -3,6 +3,7 @@ helpers and the envelope alignment. Pure Python, no ffmpeg."""
 import os
 import random
 import struct
+from fractions import Fraction
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -112,11 +113,11 @@ DEFAULT_TRACKS = (_track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, dd=41708333)
                   + _track(2, 2, "A_EAC3", lang="fre", ch=6) + _track(3, 17, "S_TEXT/UTF8", lang="eng"))
 
 
-def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True):
+def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=None):
     ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
     info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", 8000.0)))
     tracks = st.element(st.TRACKS, tracks_body)
-    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
+    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, vdata or b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
                 for i in range(n_clusters)]
     # SeekHead and Cues have fixed sizes, so positions can be computed with placeholders
     def seek(eid, pos):
@@ -192,7 +193,8 @@ def test_parse_tracks_reads_the_bit_depth(tmp_path):
 @pytest.mark.parametrize("body,cues,why", [
     (DEFAULT_TRACKS, True, None),
     (_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=16), True, None),
-    (_track(1, 1, "V_AV1", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "video codec V_AV1"),
+    (_track(1, 1, "V_AV1", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "AV1 key frame cannot be read"),
+    (_track(1, 1, "V_VP9", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "video codec V_VP9"),
     (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_VORBIS", ch=2), True,
      "no encoder for audio A_VORBIS"),
     (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=20), True,
@@ -208,12 +210,12 @@ def test_rebuild_blockers(tmp_path, body, cues, why):
     assert st.rebuild_blockers(p) == why
 
 
-def test_rebuild_blockers_refuses_mp4_avi_and_garbage(tmp_path):
-    for name, data in (("a.mp4", b"\0\0\0\x18ftypisom" + b"\0" * 100), ("a.avi", b"RIFF\0\0\0\0AVI LIST" + b"\0" * 100),
-                       ("e.mkv", b"")):
+def test_rebuild_blockers_refuses_avi_and_garbage(tmp_path):
+    for name, data in (("a.avi", b"RIFF\0\0\0\0AVI LIST" + b"\0" * 100), ("e.mkv", b"")):
         p = tmp_path / name
         p.write_bytes(data)
-        assert st.rebuild_blockers(str(p)).startswith("not Matroska stitch can read")
+        assert st.rebuild_blockers(str(p)).startswith(
+            "avi stitch cannot read" if name.endswith(".avi") else "not Matroska stitch can read")
 
 
 def test_cluster_range_rejects_other_elements(tmp_path):
@@ -222,13 +224,6 @@ def test_cluster_range_rejects_other_elements(tmp_path):
     m = st.MkvLayout(p)
     with pytest.raises(st.Unsupported):
         list(m.clusters(seg0 + rel[0], m.end))
-
-
-def test_mp4_is_not_this_phase(tmp_path):
-    p = tmp_path / "a.mp4"
-    p.write_bytes(b"\0\0\0\x18ftypisom" + b"\0" * 64)
-    with pytest.raises(st.Unsupported, match="mp4: not in this phase"):
-        st.open_layout(str(p))
 
 
 def test_gap_clusters_repacked_into_same_range(tmp_path):
@@ -737,7 +732,7 @@ def _one_interval(tmp_path, monkeypatch, first_bytes, copy=False, miss=1.3):
     S = SimpleNamespace(
         chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=copy,
         ivs=[{"t": 0, "pos": 5000, "end_pos": 5000 + avail, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
-        target=list(range(0, 1000, 1000 // 24))[:24], aux_by=[[]], placed_v=[], v={}, repl="r",
+        target=list(range(0, 1000, 1000 // 24))[:24], aux_by=[[]], placed_v=[], v={}, repl="r", ps_est=0, pid=None,
         tmp=lambda name: str(tmp_path / name), timed=timed, v_start=lambda k: 0.0,
         vpk={0: [(t, i == 0, bytes(first_bytes // 24)) for i, t in enumerate(range(0, 1000, 1000 // 24)[:24])]})
     pos, blob, per = st.build_chunk(S, 0)
@@ -800,6 +795,80 @@ def test_a_libx265_interval_with_a_keyframe_off_its_cue_is_an_encode_error(tmp_p
     with pytest.raises(st.ToolError, match="keyframes"):
         st.build_chunk(S, 0)
 
+
+
+def _tight_interval(tmp_path, monkeypatch, avail, floor_bytes):
+    """build_chunk on one 1 s interval of `avail` bytes whose normal picture is always 50 kB and whose
+    floor_v pictures are `floor_bytes` (one per rung). Returns (S, the v of every encode, build_chunk's result)."""
+    from fractions import Fraction
+    from types import SimpleNamespace
+    cmds = []
+    monkeypatch.setattr(st, "video_cmd", lambda v, *a, **k: ("enc", v))
+
+    def vpackets(S, path, slots):
+        pre = cmds[-1][1].get("pre_vf") or ""
+        total = next((b for f, b in zip(st.FLOORS, floor_bytes) if f + "," + st.FREEZE in pre), 50_000)
+        return [(t, i == 0, bytes(total // len(slots))) for i, t in enumerate(slots)]
+    monkeypatch.setattr(st, "vpackets", vpackets)
+    slots = list(range(0, 1000, 1000 // 24))[:24]
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=False,
+        ivs=[{"t": 0, "pos": 5000, "end_pos": 5000 + avail, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
+        target=slots, aux_by=[[]], placed_v=[], v={"enc": "libx265", "x265": ["a=1"], "pre_vf": "crop=1:1"},
+        repl="r", ps_est=0, pid=None, tmp=lambda name: str(tmp_path / name), timed=cmds.append,
+        v_start=lambda k: 0.0)
+    return S, cmds, (lambda: st.build_chunk(S, 0))
+
+
+@pytest.mark.parametrize("avail,retries", [(2_000, 1), (3_000, st.MAX_RETRY + 1)])
+def test_an_interval_no_normal_picture_fits_gets_floor_v_s_picture_not_a_refusal(tmp_path, monkeypatch, avail,
+                                                                                retries):
+    # 12-14: interval 40 left 1678 bytes for video and the live rebuild refused mid-stream. Under ROOM_MIN the
+    # last resort comes at the first miss; above it, after the lower-rate retries
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, avail, (960, 480))
+    pos, blob, per = build()
+    assert len(blob) == avail and per[0]["retries"] == retries and per[0]["floor"] == 1
+    assert cmds[-1][1]["x265"] == ["a=1", "qpmin=51", "wpp=0"]
+    assert cmds[-1][1]["pre_vf"] == "crop=1:1,scale=32:-2," + st.FREEZE
+    assert S.v == {"enc": "libx265", "x265": ["a=1"], "pre_vf": "crop=1:1"}  # the stretch's own v is untouched
+
+
+def test_an_interval_the_blurred_stills_miss_gets_the_black_one(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (5_000, 5_000, 480))
+    pos, blob, per = build()
+    assert len(blob) == 2_000 and per[0]["floor"] == 3 and "lutyuv=y=minval" in cmds[-1][1]["pre_vf"]
+
+
+def test_an_interval_no_still_fits_keeps_the_black_still_s_keyframe_alone(tmp_path, monkeypatch):
+    # census 1482: 347 bytes for 1 s of 1080p, under a whole black still (~1.5 kB) but over its keyframe
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (24_000,) * len(st.FLOORS))
+    pos, blob, per = build()
+    assert len(blob) == 2_000 and per[0]["floor"] == len(st.FLOORS) + 1
+    assert len(cmds) == 1 + len(st.FLOORS)  # the chunk's encode, then each floor_v picture once; no more encodes
+    assert sum(1 for *_, tr, _t in st.block_index(blob, 5000) if tr == 1) == 1
+
+
+def test_an_interval_not_even_a_keyframe_fits_keeps_its_audio_and_no_picture(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (96_000,) * len(st.FLOORS))
+    S.aux_by = [[(2, 100, bytes(500), None)]]
+    pos, blob, per = build()
+    assert len(blob) == 2_000 and per[0]["floor"] == len(st.FLOORS) + 2
+    assert [tr for *_, tr, _t in st.block_index(blob, 5000)] == [2]
+
+
+def test_an_interval_its_audio_alone_overfills_is_refused(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (96_000,) * len(st.FLOORS))
+    S.aux_by = [[(2, 100, bytes(2_500), None)]]
+    with pytest.raises(st.Refuse, match="floor_v"):
+        build()
+    assert len(cmds) == 1 + len(st.FLOORS)
+
+
+def test_chunk_rate_leaves_out_an_interval_only_floor_v_s_picture_fits():
+    ivs = [dict(t=k * 1000, end_t=(k + 1) * 1000) for k in range(3)]
+    bps, maxr = st.chunk_rate(ivs, 0, 3, [1e6, None, 2e6], lambda t: t / 1000)
+    assert maxr == 0.95e6 and bps == min(0.9 * 3e6 / 3, 0.85 * maxr)
+    assert st.chunk_rate(ivs, 0, 3, [None] * 3, lambda t: t / 1000)[0] > 0
 
 def test_a_copied_picture_that_does_not_fit_is_refused_without_an_encode(tmp_path, monkeypatch):
     with pytest.raises(st.Refuse, match="picture 100008"):
@@ -1488,9 +1557,206 @@ def test_a_long_gap_built_piece_by_piece_in_any_order_is_the_gap_built_from_one_
     assert by == {1: [100000 + 1000 * k for k in range(60)], 2: _enc_ticks(48000, 1536), 3: COPY_TICKS, 5: [131000]}
 
 
+def test_a_long_gap_moves_audio_next_door_from_an_interval_its_audio_fills(tmp_path, monkeypatch):
+    # 12-14 (1464): a long gap's packets come a block at a time, after the plan, so build_chunk balances them
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch, blocks=((0, 6),))
+    S.chunks, S.aux_of, S.aux_blocks = [dict(i0=0, i1=3, k0=0, k1=30), dict(i0=3, i1=6, k0=30, k1=60)], [0, 0], [(0, 6, 0, 2)]
+    pos = 5000
+    for iv, size in zip(S.ivs, (40_000, 8_000, 40_000, 40_000, 40_000, 40_000)):
+        iv["pos"], iv["end_pos"] = pos, pos + size
+        pos += size
+    keys = {S.target[k] for k in S.kidx}
+    monkeypatch.setattr(st, "vpackets", lambda S_, path, slots: [(t, t in keys, b"v%d" % t) for t in slots])
+    st.aux_fill(S, 0)
+    def room(i):
+        return st.room_bytes(S.ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid)[1]
+    n1 = len(S.aux_by[1])
+    assert room(1) < st.ROOM_MIN  # its 10 s of two tracks' packets leave no room in 8 kB
+    at, blob, per = st.build_chunk(S, 0)
+    assert at == 5000 and len(blob) == 88_000 and [p["budget"] for p in per] == [40_000, 8_000, 40_000]
+    assert room(1) >= st.ROOM_WANT and len(S.aux_by[1]) < n1 and per[1]["floor"] == 0
+    by = {}
+    for *_, tr, t in st.block_index(blob, 5000):
+        by.setdefault(tr, []).append(t)
+    assert all(ts == sorted(set(ts)) for ts in by.values())  # each track's packets once, in order
+    assert sum(len(by[tr]) for tr in (2, 3)) == sum(len(S.aux_by[i]) for i in range(3))
+
+
 def test_a_short_gap_is_built_from_what_its_plan_made(tmp_path, monkeypatch):
     def no_block(S, i0, i1):
         raise AssertionError("a short gap has no blocks")
     monkeypatch.setattr(st, "aux_block", no_block)
     per, rates = _one_interval(tmp_path, monkeypatch, 50_000)
     assert per[0]["retries"] == 0 and rates == []
+
+
+def test_std_fps_tells_24_from_24000_1001_in_millisecond_times():
+    for f in (Fraction(24), Fraction(24000, 1001), Fraction(25)):
+        ts = [round(k * 1e9 / f / 1e6) for k in range(1440)]
+        assert st.std_fps(st.mean_period(ts, 1e6)) == f
+    assert st.std_fps(41_000_000) is None
+
+
+def test_grid_fit_takes_a_24_fps_file_whose_default_duration_says_42_ms():
+    # 12-13: a 24 fps file stored with a 42 ms DefaultDuration; its ms times step 42, 42, 41
+    ts = [round(k * 1e9 / 24 / 1e6) for k in range(400)]
+    assert st.grid_fit(ts[:100] + ts[300:], 42_000_000, 1e6) is None
+    dd = float(st.NS / st.std_fps(st.mean_period(ts[:100], 1e6)))
+    fit = st.grid_fit(ts[:100] + ts[300:], dd, 1e6)
+    assert fit and st.grid_ticks(fit, 1e6, ts[0], ts[-1] + 1) == ts
+
+
+def test_an_interval_with_no_room_for_a_picture_is_planned_and_only_overfilling_audio_refuses():
+    # census 1482: a 4K second 159 bytes short of any picture; its audio alone still fits
+    ivs = [dict(t=0, end_t=1000, pos=0, end_pos=9_000)]
+    secs = lambda t: t / 1000  # noqa: E731
+    fits = [(2, j * 32, b"a" * 290, None) for j in range(30)]
+    base, vb = st.room_bytes(ivs, 0, fits, [0], 24, 100, None)
+    assert vb < 0 and base <= 9_000
+    assert st.video_room(ivs, 0, fits, [0], 24, 100, None, secs) == (base, None)
+    over = [(2, j * 32, b"a" * 310, None) for j in range(30)]
+    with pytest.raises(st.Refuse, match="other tracks"):
+        st.video_room(ivs, 0, over, [0], 24, 100, None, secs)
+
+
+def test_balance_aux_moves_audio_ahead_out_of_a_full_interval():
+    # three 1 s intervals; the middle one is 9 kB and its 30 audio packets take 7.5 kB of it
+    ivs, pos = [], 0
+    for k, size in enumerate((300_000, 9_000, 300_000)):
+        ivs.append(dict(t=k * 1000, end_t=(k + 1) * 1000, pos=pos, end_pos=pos + size))
+        pos += size
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
+    kidx, N = [0, 24, 48], 72
+    assert st.room_bytes(ivs, 1, aux_by[1], kidx, N, 100, None)[1] < st.ROOM_MIN
+    assert st.video_room(ivs, 1, aux_by[1], kidx, N, 100, None, lambda t: t / 1000)[1] is None  # floor_v's only
+    moved = st.balance_aux(ivs, aux_by, kidx, N, 100, None)
+    assert moved and st.room_bytes(ivs, 1, aux_by[1], kidx, N, 100, None)[1] >= st.ROOM_WANT
+    assert len(aux_by[0]) == 30 + moved and len(aux_by[2]) == 30
+    assert max(x[1] for x in aux_by[0]) < min(x[1] for x in aux_by[1])  # the earliest went, in order
+    blob, _ = st.interval_blob(ivs[0]["t"], 1, [(0, True, b"v" * 1000)], aux_by[0], 300_000)
+    assert blob is not None and len(blob) == 300_000
+
+
+def test_balance_aux_passes_audio_back_through_a_run_of_tight_intervals():
+    # a silent fade to black: two tight seconds after a full one; the second's packets go through the first
+    ivs, pos = [], 0
+    for k, size in enumerate((300_000, 9_000, 9_000)):
+        ivs.append(dict(t=k * 1000, end_t=(k + 1) * 1000, pos=pos, end_pos=pos + size))
+        pos += size
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
+    kidx, N = [0, 24, 48], 72
+    assert st.balance_aux(ivs, aux_by, kidx, N, 100, None)
+    assert all(st.room_bytes(ivs, i, aux_by[i], kidx, N, 100, None)[1] >= st.ROOM_WANT for i in (1, 2))
+    times = [x[1] for i in range(3) for x in sorted(aux_by[i], key=lambda z: z[1])]
+    assert times == sorted(times) and len(times) == 90  # nothing lost, still in time order across intervals
+    assert st.balance_aux(ivs, [list(a) for a in aux_by], kidx, N, 100, None) == 0
+
+
+def test_balance_aux_leaves_intervals_with_room_alone():
+    ivs = [dict(t=k * 1000, end_t=(k + 1) * 1000, pos=k * 100_000, end_pos=(k + 1) * 100_000) for k in range(3)]
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
+    assert st.balance_aux(ivs, aux_by, [0, 24, 48], 72, 100, None) == 0
+
+
+def test_track_shift_finds_a_donor_stream_that_sits_apart_from_the_first(monkeypatch):
+    rnd = random.Random(7)
+    sig = [rnd.randint(0, 3000) for _ in range(40_000)]  # 40 s at 1 kHz from time 0
+
+    def env(path, start, dur, track=0, rate=1000):
+        late = 200 if (path, track) == ("repl", 1) else 0  # donor stream 1: 200 ms late against its stream 0
+        i = int(round(start * 1000)) - late
+        return [sig[j] if 0 <= j < len(sig) else 0 for j in range(i, i + int(round(dur * 1000)))]
+    monkeypatch.setattr(st, "envelope", env)
+    d, c = st.track_shift("orig", 0, "repl", 1, 30.0, 0.0)
+    assert abs(d - 0.2) < 0.002 and c > 0.9
+    d, c = st.track_shift("orig", 0, "repl", 0, 30.0, 0.0)
+    assert abs(d) < 0.002
+
+
+def test_qsv_may_share_wants_64_pixel_trees_and_plain_main_profiles():
+    assert st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265()))
+    assert not st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265(ctu_diff=2)))  # 32-pixel trees
+    assert not st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265(min_cb=1)))
+    assert not st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265(profile="00100")))
+    assert not st.qsv_may_share({"stop": "PCM"})
+
+
+def test_qsv_args_and_the_qsv_encode_command(monkeypatch):
+    assert st.qsv_args((0, 0, 0, 0)) == ["-low_power", "0", "-bf", "0"]
+    assert st.qsv_args((1, 2, 3, 1)) == ["-low_power", "1", "-bf", "2", "-refs", "3", "-b_strategy", "1"]
+    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    v, _pv, _cmds = _share_env(monkeypatch, None)
+    v.update(enc="hevc_qsv", nvenc=st.QSV_SHARE[1])
+    a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [5], "o.mkv")
+    assert a[a.index("-init_hw_device") + 1] == "qsv=qs:hw,child_device=/dev/dri/renderD128"
+    assert a.index("-init_hw_device") < a.index("-i") and a[a.index("-pix_fmt") + 1] == "p010le"
+    assert a[a.index("-b_strategy") + 1] == "1" and "-forced_idr" in a and "-forced-idr" not in a
+    assert "-x265-params" not in a and "-no-scenecut" not in a
+    v["nvenc"] = None
+    assert st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv").count("-preset") == 1
+
+
+def test_the_qsv_switch_is_off_unless_set(monkeypatch):
+    for val, want in ((None, False), ("", False), ("0", False), ("1", True)):
+        monkeypatch.delenv("TIERING_QSV", raising=False)
+        if val is not None:
+            monkeypatch.setenv("TIERING_QSV", val)
+        assert st.qsv_on() is want
+    # off: an NVENC or libx265 command carries nothing of QSV's
+    v, _pv, _cmds = _share_env(monkeypatch, None)
+    for enc in ("libx265", "hevc_nvenc"):
+        v.update(enc=enc, nvenc=None)
+        a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+        assert "-init_hw_device" not in a and "-forced-idr" in a and "-forced_idr" not in a
+
+
+def test_share_sps_takes_hevc_qsv_when_its_encoder_writes_the_original_sps(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))
+    monkeypatch.setattr(st, "_QSV_SHARED", {})
+    notes = []
+    ids, shared, _est = _share(v, pv, cmds.append, notes, gpu="hevc_qsv")
+    assert shared and ids["share"] and len(cmds) == 1 and "hevc_qsv" in cmds[0]
+    assert (v["enc"], v["nvenc"]) == ("hevc_qsv", st.QSV_SHARE[0])
+    assert notes == ["the original's SPS (GPU 0 0 0 0)"] and list(st._QSV_SHARED.values()) == [st.QSV_SHARE[0]]
+
+
+def test_share_sps_leaves_hevc_qsv_alone_on_an_original_it_cannot_write(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))
+    pv["nals"][1] = _hevc_sps_x265(min_cb=1, ctu_diff=1)
+    monkeypatch.setattr(st, "_QSV_SHARED", {})
+    notes = []
+    _share(v, pv, cmds.append, notes, gpu="hevc_qsv")
+    assert all("hevc_qsv" not in c for c in cmds) and st._QSV_SHARED == {}
+
+
+def _both_gpus(monkeypatch, orig_sps):
+    v, pv, cmds = _share_env(monkeypatch, orig_sps)
+    pv["nals"][1] = orig_sps
+    monkeypatch.setattr(st, "_NV_SHARED", {})
+    monkeypatch.setattr(st, "_QSV_SHARED", {})
+    return v, pv, cmds
+
+
+def test_share_sps_given_both_gpus_takes_the_one_that_may_write_the_original(monkeypatch):
+    v, pv, cmds = _both_gpus(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))  # 64-pixel trees
+    _ids, shared, _est = _share(v, pv, cmds.append, [], gpu=("hevc_nvenc", "hevc_qsv"))
+    assert shared and len(cmds) == 1 and "hevc_qsv" in cmds[0] and "hevc_nvenc" not in cmds[0]
+    assert (v["enc"], v["nvenc"]) == ("hevc_qsv", st.QSV_SHARE[0])
+    v, pv, cmds = _both_gpus(monkeypatch, _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS))  # 32-pixel trees
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [pv["nals"][0], pv["nals"][1], pv["nals"][2]],
+                                                           "nal_len": 4})
+    _ids, shared, _est = _share(v, pv, cmds.append, [], gpu=("hevc_nvenc", "hevc_qsv"))
+    assert shared and all("hevc_qsv" not in c for c in cmds) and v["enc"] == "hevc_nvenc"
+
+
+def test_qsv_device_is_the_env_then_the_intel_render_node_then_renderD128(monkeypatch, tmp_path):
+    monkeypatch.setattr(st, "DRM_SYSFS", str(tmp_path))
+    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    dev = lambda: st.qsv_device_args()[1].split("child_device=")[1]  # noqa: E731
+    assert dev() == "/dev/dri/renderD128"
+    for n, vendor in (("renderD128", "0x10de"), ("renderD129", "0x8086")):
+        (tmp_path / n / "device").mkdir(parents=True)
+        (tmp_path / n / "device" / "vendor").write_text(vendor + "\n")
+    assert dev() == "/dev/dri/renderD129"
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD130")
+    assert dev() == "/dev/dri/renderD130"

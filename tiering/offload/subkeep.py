@@ -9,10 +9,15 @@ punched range [lo, hi) and a rebuild puts them back exactly where they were.
 File layout: MAGIC, a 4-byte length and a JSON header, one record per packet (cluster position,
 track, ticks, duration or -1, length, data), the original's sha256 (32 bytes), then the blake3 of
 everything before it. The offload writes it as it reads the file, so no packet is held in memory.
+
+An MP4 keeps more (KeepTap): every byte of [lo, hi) that is no video sample (sound, subtitles, box
+headers), as (position, length, data) records under KEEP_MAGIC. The player holds the moov, so a
+rebuild must put each of those bytes back where it was; only the video samples are re-encoded.
 """
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import struct
@@ -22,6 +27,8 @@ import blake3
 from . import stitch as sx
 
 MAGIC = b"tierfs-subs\x01"
+KEEP_MAGIC = b"tierfs-keep\x01"  # same length as MAGIC
+_KREC = struct.Struct(">QI")  # position, length
 _REC = struct.Struct(">QHqqI")  # cluster position, track, ticks, duration ticks or -1, data length
 MAX_PENDING = 256 << 20  # bytes of one unfinished element held while reading
 
@@ -47,6 +54,8 @@ class Tap:
     read of the file: call feed(off, blk) with every block in order, then commit(sha256), and
     close() in any case. On anything it cannot take apart it sets err and keeps nothing."""
 
+    magic = MAGIC
+
     def __init__(self, lo: int, hi: int, tracks: dict, path: str):
         self.lo, self.hi, self.tracks, self.path = lo, hi, dict(tracks), path
         self.buf, self.base, self.err = bytearray(), lo, None
@@ -55,7 +64,7 @@ class Tap:
         self.h = blake3.blake3()
         self.f = open(path + ".tmp", "wb")
         hdr = json.dumps({"v": 1, "lo": lo, "hi": hi, "tracks": {str(k): v for k, v in self.tracks.items()}}).encode()
-        self._w(MAGIC + struct.pack(">I", len(hdr)) + hdr)
+        self._w(self.magic + struct.pack(">I", len(hdr)) + hdr)
 
     def _w(self, b):
         self.f.write(b)
@@ -169,10 +178,70 @@ class Tap:
         self.bytes += len(data)
 
 
+class KeepTap(Tap):
+    """Tap for an MP4: keeps every byte of [lo, hi) outside `spans`, the video samples there
+    [(offset, size)] sorted by offset."""
+
+    magic = KEEP_MAGIC
+
+    def __init__(self, lo: int, hi: int, spans, path: str):
+        self.spans, self.k = spans, 0
+        super().__init__(lo, hi, {}, path)
+
+    def _drain(self):
+        buf, at, end = self.buf, self.base, self.base + len(self.buf)
+        sp = self.spans
+        while at < end:
+            while self.k < len(sp) and sp[self.k][0] + sp[self.k][1] <= at:
+                self.k += 1
+            if self.k < len(sp) and sp[self.k][0] <= at:  # inside a video sample
+                at = min(end, sp[self.k][0] + sp[self.k][1])
+                continue
+            nxt = min(end, sp[self.k][0]) if self.k < len(sp) else end
+            data = bytes(buf[at - self.base:nxt - self.base])
+            self._w(_KREC.pack(at, len(data)) + data)
+            self.packets += 1
+            self.bytes += len(data)
+            at = nxt
+        self.buf, self.base = bytearray(), end
+
+
+class Kept:
+    """The bytes a KeepTap kept for [lo, hi): read(p, q) gives the original's bytes of [p, q),
+    ValueError where any of them was not kept (a video sample's)."""
+
+    def __init__(self, path, lo, hi, runs):
+        self.path, self.lo, self.hi, self.runs = path, lo, hi, runs  # runs: [(position, length, file offset)]
+        self._pos = [r[0] for r in runs]
+
+    def read(self, p: int, q: int) -> bytes:
+        out, at = [], p
+        i = max(0, bisect.bisect_right(self._pos, p) - 1)
+        with open(self.path, "rb") as f:
+            while at < q and i < len(self.runs):
+                pos, ln, fo = self.runs[i]
+                if pos + ln <= at:
+                    i += 1
+                    continue
+                if pos > at:
+                    break
+                n = min(q, pos + ln) - at
+                f.seek(fo + at - pos)
+                b = f.read(n)
+                if len(b) != n:
+                    raise ValueError("kept file cut short")
+                out.append(b)
+                at += n
+                i += 1
+        if at < q:
+            raise ValueError("byte %d was not kept" % at)
+        return b"".join(out)
+
+
 def load(path: str, lo: int, hi: int, sha256: str | None = None):
     """({track: codec}, [(cluster position, track, ticks, duration or None, data)]) for the
-    clusters in [lo, hi); None when nothing was kept. ValueError when the file is damaged, was
-    kept for another file, or does not cover [lo, hi)."""
+    clusters in [lo, hi); for a KeepTap's file a Kept; None when nothing was kept. ValueError when
+    the file is damaged, was kept for another file, or does not cover [lo, hi)."""
     try:
         f = open(path, "rb")
     except FileNotFoundError:
@@ -187,14 +256,22 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
                 raise ValueError("truncated")
             h.update(b)
             return b
-        if r(len(MAGIC)) != MAGIC:
+        mg = r(len(MAGIC))
+        if mg not in (MAGIC, KEEP_MAGIC):
             raise ValueError("not a kept-subtitle file")
         (n,) = struct.unpack(">I", r(4))
         hd = json.loads(r(n))
         if not hd["lo"] <= lo <= hi <= hd["hi"]:
             raise ValueError("kept range does not cover the rebuild")
         out = []
-        while f.tell() < end:
+        while mg == KEEP_MAGIC and f.tell() < end:
+            pos, ln = _KREC.unpack(r(_KREC.size))
+            fo = f.tell()
+            while ln - (f.tell() - fo) > 0:
+                r(min(1 << 20, ln - (f.tell() - fo)))
+            if pos < hi and pos + ln > lo:
+                out.append((pos, ln, fo))
+        while mg == MAGIC and f.tell() < end:
             pos, tr, t, dur, ln = _REC.unpack(r(_REC.size))
             data = r(ln)
             if lo <= pos < hi:
@@ -206,8 +283,27 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
             raise ValueError("checksum differs")
         if sha256 and sha != sha256:
             raise ValueError("kept for another file")
+    if mg == KEEP_MAGIC:
+        return Kept(path, lo, hi, out)
     return {int(k): v for k, v in hd["tracks"].items()}, out
 
+
+def covers_subs(stub, id, sha256, n: int) -> bool:
+    """True when the kept file beside `stub` puts the original's subtitles back into a rebuild by
+    itself: an MP4's or AVI's (every byte but the video samples) or a Matroska's holding at least `n`
+    subtitle tracks, kept for `sha256`. Reads the header and the sha only; load() checks the rest."""
+    try:
+        with open(path_for(stub, id), "rb") as f:
+            mg = f.read(len(MAGIC))
+            (ln,) = struct.unpack(">I", f.read(4))
+            hd = json.loads(f.read(ln))
+            f.seek(-64, os.SEEK_END)
+            sha = f.read(32).hex()
+        if sha256 and sha != sha256:
+            return False
+        return mg == KEEP_MAGIC or (mg == MAGIC and len(hd.get("tracks") or {}) >= n)
+    except (OSError, TypeError, ValueError, AttributeError, struct.error):
+        return False
 
 def remove(stub, id) -> None:
     for p in (path_for(stub, id), path_for(stub, id) + ".tmp"):

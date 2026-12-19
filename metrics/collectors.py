@@ -25,6 +25,7 @@ HISTORY_MAX_PAGES = 500
 TORRENT_MAP_MAX_AGE_S = 90 * 86400
 M_GRAB, M_ARR, M_SAB, M_SYNC, M_PLEX, M_OFFLOAD, M_LAG = (
     "media_grab", "media_arr_state", "media_sab", "media_sync", "media_plex", "media_offload", "media_release_lag")
+M_TIERFS = "media_tierfs"
 MiB = 1024 * 1024
 
 
@@ -453,6 +454,21 @@ def build_folder_sizes(sizes, now):
 
 
 # ------------------------------------------------------------ media_offload
+# kinds counted for the last 24 h only: promotes, live rebuilds ("stitched") and the ways either goes wrong
+EV_24H = ("promote_start", "promoted", "stitched", "failed", "restore_failed", "promote_short_read",
+          "promote_short_remote", "promote_read_error", "promote_unreadable_remote", "promote_stub_damaged",
+          "promote_stub_unrepairable", "lost_exact_file", "lost_restore_failed")
+ENCODERS = ("libx265", "nvenc", "qsv", "copy", "other")
+
+
+def encoder_of(v):
+    """One of ENCODERS (a fixed tag set) for whatever the stitch report names."""
+    if isinstance(v, (list, tuple)):
+        v = v[0] if v else ""
+    v = str(v or "").lower()
+    return next((e for e in ENCODERS[:4] if e in v), "other")
+
+
 def read_offload(db_path, now):
     """Read the tiering sqlite db read-only. WAL on a read-only mount may refuse mode=ro: retry with immutable=1."""
     last_err = None
@@ -461,16 +477,38 @@ def read_offload(db_path, now):
         try:
             db = sqlite3.connect(uri, uri=True, timeout=10)
             try:
-                states = dict(db.execute("SELECT state, COUNT(*) FROM files GROUP BY state").fetchall())
+                states, sbytes = {}, {}
+                for st, n, b in db.execute("SELECT state, COUNT(*), COALESCE(SUM(size), 0) FROM files GROUP BY state"):
+                    states[st], sbytes[st] = n, b
+                lo = db.execute("SELECT MIN(last_check_ts), MIN(last_stat_ok_ts) FROM files "
+                                "WHERE state='offloaded'").fetchone()
                 size = db.execute("SELECT COALESCE(SUM(size), 0) FROM files WHERE state='offloaded'").fetchone()[0]
                 ev = {}
                 for kind, total, recent in db.execute(
                         "SELECT kind, COUNT(*), SUM(ts >= ?) FROM events WHERE kind IN "
                         "('restore_done','redownload_requested','bad_chunk') GROUP BY kind", (now - 86400,)):
                     ev[kind] = (total, recent or 0)
+                for kind, recent in db.execute(
+                        "SELECT kind, COUNT(*) FROM events WHERE ts >= ? AND kind IN (%s) GROUP BY kind"
+                        % ",".join("?" * len(EV_24H)), (now - 86400, *EV_24H)):
+                    ev[kind] = (recent, recent)
+                pieces = []
+                for (detail,) in db.execute("SELECT detail FROM events WHERE kind='stitched' AND ts >= ?",
+                                            (now - 86400,)):
+                    try:
+                        pieces += [p for p in json.loads(detail).get("report") or [] if isinstance(p, dict)]
+                    except (ValueError, AttributeError):
+                        pass
             finally:
                 db.close()
-            return {"states": states, "offloaded_bytes": size, "events": ev}
+            try:
+                st = os.statvfs(os.path.dirname(os.path.abspath(os.fspath(db_path))))
+                free = st.f_bavail * st.f_frsize
+            except OSError:
+                free = None
+            return {"states": states, "state_bytes": sbytes, "offloaded_bytes": size, "events": ev, "free_bytes": free,
+                    "check_age_s": None if lo[0] is None else now - lo[0],
+                    "stat_ok_age_s": None if lo[1] is None else now - lo[1], "pieces": pieces}
         except sqlite3.Error as e:
             last_err = e
     raise RuntimeError(f"tiering db unreadable: {type(last_err).__name__}")
@@ -480,7 +518,8 @@ def build_offload(data, now):
     ts = slot_ns(now, 900)
     out = []
     for state, n in sorted((data.get("states") or {}).items()):
-        emit(out, M_OFFLOAD, {"state": tagval(state)}, {"files": inum(n)}, ts)
+        emit(out, M_OFFLOAD, {"state": tagval(state)},
+             {"files": inum(n), "gb": (fnum((data.get("state_bytes") or {}).get(state)) or 0.0) / 1e9}, ts)
     ev = data.get("events") or {}
 
     def cnt(kind, i):
@@ -489,8 +528,75 @@ def build_offload(data, now):
          {"offloaded_gb": (fnum(data.get("offloaded_bytes")) or 0.0) / 1e9,
           "restore_count": cnt("restore_done", 0), "restore_24h": cnt("restore_done", 1),
           "redownload_count": cnt("redownload_requested", 0), "redownload_24h": cnt("redownload_requested", 1),
-          "stream_fail_count": cnt("bad_chunk", 0), "stream_fail_24h": cnt("bad_chunk", 1)}, ts)
+          "stream_fail_count": cnt("bad_chunk", 0), "stream_fail_24h": cnt("bad_chunk", 1),
+          **{k + "_24h": cnt(k, 1) for k in EV_24H},
+          "free_gb": None if data.get("free_bytes") is None else fnum(data["free_bytes"]) / 1e9,
+          "check_age_s": fnum(data.get("check_age_s")), "stat_ok_age_s": fnum(data.get("stat_ok_age_s"))}, ts)
+    per, slow = {}, []
+    for p in data.get("pieces") or []:
+        e = encoder_of(p.get("encoder"))
+        per[e] = per.get(e, 0) + 1
+        if fnum(p.get("x_realtime")) is not None:
+            slow.append(fnum(p["x_realtime"]))
+    for e, n in sorted(per.items()):
+        emit(out, M_OFFLOAD, {"encoder": e}, {"stitch_pieces_24h": n}, ts)
+    if slow:
+        emit(out, M_OFFLOAD, {}, {"stitch_min_x_realtime_24h": min(slow)}, ts)
     return out
+
+
+# ------------------------------------------------------------ media_tierfs
+def parse_prom(text):
+    """Prometheus text -> (plain samples {name: float}, histograms {base: {"le": [(bound, cum)], "sum", "count"}})."""
+    plain, hist, rest = {}, {}, []
+    for ln in text.splitlines():
+        m = re.match(r'([A-Za-z_:][\w:]*)(?:\{le="([^"]+)"\})?\s+(\S+)$', ln.strip())
+        v = fnum(m.group(3)) if m else None
+        if v is None:
+            continue
+        name, le = m.group(1), m.group(2)
+        if le == "+Inf":  # the same number as _count
+            continue
+        if le is not None and name.endswith("_bucket") and le != "+Inf":
+            hist.setdefault(name[:-7], {"le": []})["le"].append((float(le), v))
+        else:
+            rest.append((name, v))
+    for name, v in rest:
+        base, _, suf = name.rpartition("_")
+        if base in hist and suf in ("sum", "count"):
+            hist[base][suf] = v
+        else:
+            plain[name] = v
+    return plain, hist
+
+
+def build_tierfs(text, now):
+    """Totals since tierfs started (raw: graph with non_negative_derivative). wait_* = player reads that waited
+    for a promote; wait_over_<b>s = waits longer than bucket bound b (of the bounds >= 1 s tierfs reports)."""
+    plain, hist = parse_prom(text)
+    f = {k[7:]: v for k, v in plain.items() if k.startswith("tierfs_")}
+    for base, pre in (("tierfs_wait_seconds", "wait"), ("tierfs_remote_ttfb_seconds", "ttfb")):
+        h = hist.get(base)
+        if not h or "count" not in h:
+            continue
+        f[pre + "_count"], f[pre + "_sum_s"] = h["count"], h.get("sum")
+        for b, cum in h["le"]:
+            if pre == "wait" and b >= 1:
+                f[f"wait_over_{b:g}s"] = h["count"] - cum
+    out = []
+    emit(out, M_TIERFS, {}, {k: (v if k.endswith("_sum_s") else inum(v)) for k, v in f.items()}, slot_ns(now, 60))
+    return out
+
+
+def read_tierfs(path, now, max_age_s=300):
+    """File text, or None when it is missing or older than max_age_s (tiering down: emit nothing)."""
+    try:
+        if now - os.stat(path).st_mtime > max_age_s:
+            return None
+        with open(path, errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
 
 
 # ------------------------------------------------------------ media_release_lag

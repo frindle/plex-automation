@@ -97,6 +97,12 @@ def src_offload(env, own, shared, now):
     return c.build_offload(c.read_offload(db, now), now)
 
 
+def src_tierfs(env, own, shared, now):
+    db = env.get("METRICS_TIERING_DB", "/tiering/tiering.db")
+    text = c.read_tierfs(env.get("METRICS_TIERFS_PROM") or os.path.join(os.path.dirname(db), "tierfs-metrics.prom"), now)
+    return [] if text is None else c.build_tierfs(text, now)  # missing or stale: tiering is down, say nothing
+
+
 def src_release_lag(env, own, shared, now):
     d = env.get("METRICS_RELEASE_TIMING_DIR", "/tiering/release-timing")
     lines, own["files"], bad = c.read_release_lag(d, own.get("files") or {})
@@ -116,6 +122,7 @@ SOURCES = [
     ("sync_ledger", "sync", 300, src_sync, c.M_SYNC),
     ("sync_sizes", "sync_sizes", 1800, src_sync_sizes, c.M_SYNC),
     ("offload", "offload", 900, src_offload, c.M_OFFLOAD),
+    ("tierfs", "tierfs", 60, src_tierfs, c.M_TIERFS),
     ("release_lag", "release_lag", 900, src_release_lag, c.M_LAG),
 ]
 

@@ -198,9 +198,11 @@ def test_same_cut_demands_resolution_audio_and_subtitles_at_least_as_good(
 
 
 def test_same_cut_demands_every_audio_language_we_have(tmp_path, monkeypatch):
+    # a donor fills our own tracks, so it needs each language; a replacement needs only English (round2)
     w = TS.world(tmp_path, monkeypatch)
     own = facts(audio=["eng", "fra"])
-    assert "sound" in w.sub.same_cut(own, facts(audio=["eng"]), w.deps)
+    assert "sound" in w.sub.same_cut(own, facts(audio=["eng"]), w.deps, donor=True)
+    assert w.sub.same_cut(own, facts(audio=["eng"]), w.deps) is None
 
 
 def test_a_pick_with_fewer_subtitles_is_dropped_before_any_change(tmp_path, monkeypatch):
@@ -218,6 +220,27 @@ def test_a_pick_with_fewer_subtitles_is_dropped_before_any_change(tmp_path, monk
     assert stub and len(calls) == 2
     coherent(w, "old")
 
+
+
+@pytest.mark.parametrize("donor, kept, ok", [(True, True, True), (True, False, False), (False, True, False)])
+def test_a_donor_with_fewer_subtitles_is_taken_only_when_our_kept_subtitles_cover_the_rebuild(
+        tmp_path, monkeypatch, donor, kept, ok):
+    # a live rebuild puts our own kept subtitle packets back (subkeep), so a donor's subtitles do not matter
+    w = TS.world(tmp_path, monkeypatch, found=None)  # only the planned alternative exists
+    row = {**w.row, "head_len": 1, "sha256": "ab" * 32}
+    calls = []
+
+    def probe(data):
+        calls.append(1)
+        return facts() if len(calls) == 1 else facts(subs=[])  # ours, then the pick's
+    w.deps.probe, w.deps.donor = probe, donor
+    if kept:
+        t = w.sub.subkeep.Tap(0, 0, {5: "S_TEXT/UTF8"}, w.sub.subkeep.path_for(row["stub_path"], row["id"]))
+        assert "error" not in t.commit(row["sha256"])
+    r = w.sub.choose(w.db, row, w.deps)
+    assert r["ok"] is ok
+    if not ok:
+        assert any("subtitle" in x["why"] for x in r["rejected"])
 
 # ---- Plex: the same item keeps its watched flag and resume point
 
