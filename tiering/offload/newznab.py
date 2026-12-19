@@ -628,6 +628,24 @@ def language_tags(name: str, title: str | None = None) -> frozenset:
     return frozenset(_LANG_SAME.get(w, w) for w in _LANG_RE.findall(rest))
 
 
+_NOT_DUB = frozenset({"multi", "dual", "subbed", "hc", "nordic"})
+# ENG/ENGLISH, or the German "DL" (dual language) tag, but not the DL of WEB-DL ("web dl" once cleaned)
+_ENG_OR_DL = re.compile(r"(?<![a-z0-9])(?:eng|english|(?<!web )dl)(?![a-z0-9])")
+
+
+def english_kept(name: str, title: str | None = None, own: frozenset = frozenset()) -> bool:
+    """Only English sound matters: false when the name adds burned-in subtitles ours lacks, or
+    a dub with no English beside it (a language word or DUBBED, and no MULTi, DUAL, DL or ENG).
+    `own` is language_tags of our file's name; a name with no language word ours lacks is kept."""
+    tags = language_tags(name, title)
+    extra = tags - own
+    if "hc" in extra:
+        return False
+    if not extra - _NOT_DUB:
+        return True
+    return bool(tags & {"multi", "dual"}) or bool(_ENG_OR_DL.search(_after_title(name, title)))
+
+
 class SearchResult(list):
     """A list of releases that also says how complete the search was.
 
