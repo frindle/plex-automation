@@ -13,6 +13,10 @@
 # Plex's own -filter_hw_device and hwupload put the frames on the GPU for the scale and encode. Only "path" lines count
 # for it (files holding a piece with its own SPS): live rebuilds here keep the original's SPS (libx265; survey 12-17,
 # 110 of 110 HEVC files), so offloaded files keep the GPU decode.
+# Quick Sync HDR tone mapping: Plex's OpenCL branch (hwmap opencl, tonemap_opencl, hwmap back) writes the whole output,
+# then Plex's bundled Intel compute runtime (24.52) aborts at teardown (reference_tracked_object.h:134, SIGABRT; jobs
+# 1979-1980, 12-19) and Plex throws the finished job away and redoes the rest on the CPU. tonemap_vaapi does the tone
+# mapping on the GPU without OpenCL (github.com/Sparxx947/plex-vaapi-tonemap, issue 3: same abort, fixed on an Arc B580).
 # Mount: <this repo>/tiering/offload/plex-transcoder-wrap.sh:/custom-cont-init.d/90-plex-transcoder-wrap.sh:ro
 # Env:   TIERING_SPS_LIST=<TIERFS_MOUNT>/plex-sps.list
 # Undo: drop the mount and recreate the container (the image's binary is back).
@@ -43,11 +47,12 @@ listed() {  # 0: a path line, 2: under a prefix line only, 1: not listed
   done < "$L"
   return $got
 }
-up=0; hit=0; path=0; fhd=0; hw=; prev=
+up=0; hit=0; path=0; fhd=0; hw=; prev=; in=; tm=0
 for a; do
   case $a in *"]hwupload"*) up=1 ;; esac
+  case $a in *dovi*) ;; *"]tonemap_opencl="*) tm=1 ;; esac
   case $prev in
-    -i) if [ -z "$L" ] || [ ! -r "$L" ]; then hit=1; else listed "$a"; case $? in 0) hit=1; path=1 ;; 2) hit=1 ;; esac; fi ;;
+    -i) in=$a; if [ -z "$L" ] || [ ! -r "$L" ]; then hit=1; else listed "$a"; case $? in 0) hit=1; path=1 ;; 2) hit=1 ;; esac; fi ;;
     -hwaccel | -hwaccel:*) hw=$a ;;
     -filter_hw_device) fhd=1 ;;
   esac
@@ -72,6 +77,25 @@ if [ -n "$mode" ]; then
     fi
     set -- "$@" "$a"
   done
+fi
+# Quick Sync tone mapping through OpenCL aborts at teardown after writing everything (see the init script), and Plex then
+# redoes the end on the CPU: tonemap_vaapi replaces that branch. It needs the frames' mastering-display metadata (without
+# it: no frames at all), so only an input whose first frame carries it changes; the probe runs once per file version.
+if [ "$tm" = 1 ] && [ -n "$in" ]; then
+  c="/tmp/plex-tonemap-md/$(printf '%s|%s' "$in" "$(stat -Lc %s:%Y "$in" 2>/dev/null)" | md5sum | cut -c1-32)"
+  if [ ! -f "$c" ]; then
+    mkdir -p "${c%/*}"
+    if timeout 20 "$real" -nostdin -hide_banner -loglevel info -i "$in" -map 0:v:0 -frames:v 1 -vf showinfo -f null - \
+      2>&1 | grep -qi 'mastering display'; then echo y > "$c"; else echo n > "$c"; fi
+  fi
+  if [ "$(cat "$c" 2>/dev/null)" = y ]; then
+    n=$#; i=0
+    while [ "$i" -lt "$n" ]; do
+      a=$1; shift; i=$((i + 1))
+      case $a in *"]tonemap_opencl="*) a=$(printf '%s' "$a" | sed -E 's/\[([^]]+)\]hwmap=derive_device=opencl\[[^]]+\];\[[^]]+\]tonemap_opencl=[^][]*\bformat=([A-Za-z0-9]+)[^][]*\[[^]]+\];\[[^]]+\]hwmap=derive_device=vaapi:reverse=1\[([^]]+)\]/[\1]tonemap_vaapi=format=\2:matrix=bt709:primaries=bt709:transfer=bt709[\3]/g') ;; esac
+      set -- "$@" "$a"
+    done
+  fi
 fi
 exec "$real" "$@"
 WRAP

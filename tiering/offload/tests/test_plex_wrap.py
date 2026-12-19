@@ -83,7 +83,45 @@ def test_quick_sync_decodes_on_the_cpu_only_for_path_lines():
         assert run(d, [*VA, "-i", stitched, *VACHAIN], "") == [*VA, "-i", stitched, *VACHAIN]
 
 
+TM = ("[0:0]hwupload[0];[0]scale_vaapi=w=3840:h=2160:format=p010[1];[1]hwmap=derive_device=opencl[2];"
+      "[2]tonemap_opencl=tonemap=mobius:format=nv12:m=bt709:p=bt709:r=tv[3];[3]hwmap=derive_device=vaapi:reverse=1[4];"
+      "[4]hwupload[5]")  # Plex 1.43.6's chain (job 1980)
+TM_VAAPI = ("[0:0]hwupload[0];[0]scale_vaapi=w=3840:h=2160:format=p010[1];"
+            "[1]tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709[4];[4]hwupload[5]")
+
+
+def test_quick_sync_tone_mapping_moves_off_opencl_only_with_mastering_metadata():
+    with tempfile.TemporaryDirectory() as d:
+        hdr, bare = os.path.join(d, "hdr10.mkv"), os.path.join(d, "bare.mkv")
+        for p in (hdr, bare):
+            open(p, "w").close()
+        w = os.path.join(d, "Plex Transcoder")
+        with open(w, "w") as f:
+            f.write("#!/bin/sh\nL=''\n%s" % body())
+        probes = os.path.join(d, "probes")
+        with open(w + ".real", "w") as f:  # the probe (showinfo) sees mastering-display data only in hdr10.mkv
+            f.write('#!/bin/sh\ncase "$*" in *showinfo*) echo x >> "%s"; case "$*" in *hdr10*) '
+                    'echo "side data - mastering display: has_primaries:1" >&2 ;; esac; exit 0 ;; esac\n'
+                    'for a; do echo "$a"; done\n' % probes)
+        os.chmod(w, 0o755)
+        os.chmod(w + ".real", 0o755)
+
+        def go(*a):
+            return subprocess.run([w, *a], capture_output=True, text=True, check=True).stdout.splitlines()
+
+        args = [*VA, "-i", hdr, "-filter_complex", TM, "-filter_hw_device", "vaapi"]
+        assert go(*args) == [*VA, "-i", hdr, "-filter_complex", TM_VAAPI, "-filter_hw_device", "vaapi"]
+        assert go(*args) == [*VA, "-i", hdr, "-filter_complex", TM_VAAPI, "-filter_hw_device", "vaapi"]
+        assert open(probes).read().count("x") == 1  # probed once per file version
+        for a in ([*VA, "-i", bare, "-filter_complex", TM, "-filter_hw_device", "vaapi"],  # no metadata: no frames
+                  [*VA, "-i", hdr, "-filter_complex", TM.replace("r=tv", "r=tv:apply_dovi=1"), "-filter_hw_device",
+                   "vaapi"],  # Dolby Vision reshaping stays with OpenCL
+                  [*VA, "-i", hdr, *VACHAIN]):  # no tone mapping
+            assert go(*a) == a
+
+
 if __name__ == "__main__":
     test_only_listed_inputs_lose_the_gpu_frames()
     test_quick_sync_decodes_on_the_cpu_only_for_path_lines()
+    test_quick_sync_tone_mapping_moves_off_opencl_only_with_mastering_metadata()
     print("ok")
