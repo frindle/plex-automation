@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 import ssl
 import collections
 import contextlib
@@ -240,9 +241,20 @@ def _said_int(name: str, value: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
+# Letters with no accent mark that NFKD leaves whole, spelled the way release names write them.
+_FOLD = str.maketrans({"æ": "ae", "œ": "oe", "ø": "o", "ß": "ss", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ı": "i"})
+
+
+def fold(s: str) -> str:
+    """Lower case with accents taken off: release names are ASCII ("The.Protege" for "The Protégé",
+    "Pokemon" for "Pokémon"), so a title's accented letter must match its plain one."""
+    s = unicodedata.normalize("NFKD", s.lower().translate(_FOLD))
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
 def _clean(s: str) -> str:
     # Release names drop apostrophes ("Greys.Anatomy") and often spell out "&" ("Law.and.Order").
-    s = re.sub(r"['’`]", "", s.lower()).replace("&", " and ")
+    s = re.sub(r"['’`]", "", fold(s)).replace("&", " and ")
     return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
 
 
