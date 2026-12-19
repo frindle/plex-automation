@@ -1363,6 +1363,21 @@ def test_only_paths_never_blocks_a_promote(tmp_path, monkeypatch):
     assert w.ops("demote") == []  # the pending promote holds this pass's demotes, as before
 
 
+def test_test_hold_row_is_promoted_only_by_a_viewer(tmp_path, monkeypatch):
+    hold = tmp_path / "test-hold.json"
+    hold.write_text('{"p": true}')
+    monkeypatch.setenv("TIERING_TEST_HOLD_FILE", str(hold))
+    w = World(tmp_path, monkeypatch)
+    w.row("p", 2, w.movie(2), "offloaded")
+    w.row("q", 3, w.movie(3), "offloaded")
+    w.deck = [{"ratingKey": "2"}, {"ratingKey": "3"}]
+    w.run()
+    assert w.ops("promote") == ["q"] and w.state.rows["p"]["state"] == "offloaded"
+    w.sessions = [{"ratingKey": "2"}]
+    w.run()
+    assert "p" in w.ops("promote") and w.state.rows["p"]["state"] == "whole"
+
+
 def test_only_paths_file_form_with_comments(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch)
     a, b = _two_whole(w)

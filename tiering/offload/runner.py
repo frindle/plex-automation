@@ -592,6 +592,20 @@ def _test_dead(id, path=None) -> list:
         return []
 
 
+# Test only: an offloaded row the planner never promotes. A smoke re-offloads a row it played today,
+# whose recent reads would bring it straight back; a live viewer's want still promotes it. {"<row id>": true}
+TEST_HOLD_FILE = "/state/test-hold.json"
+
+
+def _test_hold(id, path=None) -> bool:
+    path = path or os.environ.get("TIERING_TEST_HOLD_FILE") or TEST_HOLD_FILE
+    try:
+        with open(path) as f:
+            return json.load(f).get(id) is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 # Test only: a row whose remote cannot be read at all, so the "remote unreadable" route (switch the
 # viewer, else replace, else the lost flow) can be run live on one real file. {"<row id>": true}
 TEST_UNREADABLE_FILE = "/state/test-unreadable.json"
@@ -4389,6 +4403,7 @@ class Runner:
             self.hash_waiting.add(id)
             log.info("promote %s waits for the substitute's hash build", id)
         pjobs = [(a, r) for a, r in pjobs if r["id"] not in held]
+        pjobs = [(a, r) for a, r in pjobs if not (r["state"] == "offloaded" and _test_hold(r["id"]))]
         keep = {r["id"] for r in rows if r["state"] in ACTIVE_STATES}
         if self.flagged - keep:  # promoted, gone or no longer ours
             self.flagged &= keep
