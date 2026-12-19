@@ -25,15 +25,15 @@ def q(name, res):
     return {"quality": {"quality": {"name": name, "resolution": res}}}
 
 
-def rel(n, score=0, size=1, name="Remux-2160p", res=2160, proto="usenet", title="Movie.2160p.Remux", cf=()):
+def rel(n, score=0, size=1, name="Remux-2160p", res=2160, proto="usenet", title=MARK + ".2160p.Remux", cf=()):
     return {"protocol": proto, "quality": q(name, res)["quality"], "title": title, "customFormatScore": score,
             "size": size, "downloadUrl": f"http://x/{MARK}/{n}", "releaseGroup": "G",
             "customFormats": [{"name": x} for x in cf]}
 
 
 class Radarr:
-    def __init__(self, movies, releases=None, dr=""):
-        self.movies, self.releases, self.dr = movies, releases or {}, dr
+    def __init__(self, movies, releases=None, dr="", mi=None):
+        self.movies, self.releases, self.dr, self.mi = movies, releases or {}, dr, mi or {}
         self.searched = []
 
     def get(self, path, **kw):
@@ -43,7 +43,7 @@ class Radarr:
             fid = int(path.rsplit("/", 1)[1])
             for m in self.movies:
                 if m["movieFile"]["id"] == fid:
-                    return {**m["movieFile"], "mediaInfo": {"videoDynamicRangeType": self.dr}}
+                    return {**m["movieFile"], "mediaInfo": {"videoDynamicRangeType": self.dr, **self.mi}}
         assert path == "/api/v3/release"
         self.searched.append(kw["movieId"])
         return self.releases.get(kw["movieId"], [])
@@ -110,7 +110,7 @@ def test_filters_and_best_score(world):
 
 
 def test_hdr_need_subset(world):
-    r = Radarr([movie(1, 5)], {1: [rel("a", 9, title="Movie.Remux"), rel("b", 1, title="Movie.DV.HDR10.Remux")]},
+    r = Radarr([movie(1, 5)], {1: [rel("a", 9, title=MARK + ".Remux"), rel("b", 1, title=MARK + ".DV.HDR10.Remux")]},
                dr="DV HDR10")
     world.row(1)
     world.go(r, "--apply")
@@ -262,3 +262,84 @@ def test_fetch_sends_newznab_user_agent(world, monkeypatch):
     monkeypatch.setattr(bb.urllib.request, "urlopen", fake)
     assert bb._fetch("https://indexer.invalid/api?t=get") == b"<nzb/>"
     assert seen["ua"] == bb.newznab.USER_AGENT
+
+
+ATMOS = {"audioCodec": "TrueHD Atmos", "audioChannels": 7.1}
+
+
+def test_keep_picks_webdl_that_loses_nothing(world):
+    r = Radarr([movie(1, 10)], {1: [
+        rel("a", 9, size=10, name="WEBDL-2160p", title=MARK + ".2160p.WEB-DL.TrueHD.7.1-G"),  # loses Atmos
+        rel("b", 1, size=10, name="WEBDL-2160p", title=MARK + ".2160p.WEB-DL.TrueHD.7.1.Atmos-G"),
+        rel("c", 9, size=10, name="WEBDL-2160p", title=MARK + ".2160p.WEB-DL.TrueHD.7.1.Atmos-G", proto="torrent")]},
+        mi=ATMOS)
+    world.row(1)
+    assert world.go(r, "--apply", "--keep") == 0
+    assert world.fetched == ["http://x/%s/b" % MARK]
+    assert world.calls[0][world.calls[0].index("--movie-id") + 1] == "1"
+    assert world.sidecar["sceneName"] == MARK + ".2160p.WEB-DL.TrueHD.7.1.Atmos-G"
+    assert world.st()["r0-m1"]["status"] == "done"
+
+
+def test_keep_records_no_keep(world):
+    r = Radarr([movie(1, 10)], {1: [rel("a", 9, size=10, name="WEBDL-2160p", title=MARK + ".2160p.WEB-DL.DDP5.1-G"),
+                                   rel("b", 9, size=10, name="WEBDL-1080p", res=1080, title=MARK + ".1080p.WEB-DL.TrueHD.7.1.Atmos")]},
+               mi=ATMOS)
+    world.row(1)
+    world.go(r, "--keep")
+    assert world.fetched == [] and world.calls == []
+    e = world.st()["r0-m1"]
+    assert (e["status"], e["why"]) == ("no_keep", "no usenet copy keeps every axis")
+    assert bb._skip(e, False, datetime.now(timezone.utc))
+    assert not bb._skip(e, False, datetime.now(timezone.utc) + bb.RETRY_AFTER + timedelta(days=1))
+
+
+def test_remux_file_is_candidate_only_in_keep_mode(world):
+    r = Radarr([movie(1, 10, name="Remux-2160p")], {1: [rel("a", size=10, name="WEBDL-2160p", title=MARK + ".2160p.WEB-DL")]})
+    world.row(1)
+    world.go(r)
+    assert r.searched == []
+    world.go(r, "--keep")
+    assert r.searched == [1]
+
+
+def test_keep_own_release_listed_needs_a_gain(world):
+    own = MARK + ".2160p.WEB-DL.TrueHD.7.1.Atmos-G"
+    m = movie(1, 10)
+    m["movieFile"]["sceneName"] = own
+    r = Radarr([m], {1: [
+        rel("a", 9, size=10, name="WEBDL-2160p", title=own),
+        rel("b", 9, size=10, name="WEBDL-2160p", title=MARK + ".2160p.WEB-DL.TrueHD.7.1.Atmos-H")]}, mi=ATMOS)
+    world.row(1)
+    world.go(r, "--keep")
+    assert world.fetched == [] and world.calls == []
+    e = world.st()["r0-m1"]
+    assert (e["status"], e["why"]) == ("no_keep", "our release is still listed and no copy gains anything")
+
+
+def test_keep_and_remux_skip_another_film_under_the_id(world):
+    m = movie(1, 10, name="WEBRip-1080p", res=1080)
+    m.update(title="Taylor Swift City of Lover Concert", year=2020)
+    r = Radarr([m], {1: [
+        rel("a", 9, size=10, name="Bluray-1080p", res=1080, title="Once.2007.BluRay.1080p.DTS-HD.MA5.1.x265.10bit-BeiTai"),
+        rel("b", 1, size=10, name="Bluray-1080p", res=1080, title="Taylor.Swift.City.of.Lover.Concert.2020.1080p.BluRay.DTS-HD.MA.5.1-G")]},
+        mi={"audioCodec": "AAC", "audioChannels": 5.1})
+    world.row(1)
+    world.go(r, "--keep")
+    assert world.fetched == ["http://x/%s/b" % MARK]
+
+
+@pytest.mark.parametrize("title,year,name", [
+    ("Shrek", 2001, "Shrek.2001.REPACK.UHD.BluRay.2160p.DV.HDR.ReMuX.HEVC.TrueHD.Atmos.7.1-RFX"),
+    ("Carl's Date", 2023, "Carls.Date.2023.Short.2160p.DSNP.WEB-DL.Hybrid.H265.DV.HDR.DDP.Atmos.5.1.English.--HONE"),
+    ("Casper's Haunted Christmas", 2000, "Caspers.Haunted.Christmas.2000.1080p.WEBRip.DDP.2.0.10bit.H.265-iVy"),
+    ("Halloweentown II: Kalabar's Revenge", 2001, "Halloweentown.II.Kalabars.Revenge.2001.1080p.BluRay.5.1-LAMA"),
+    ("TMZ Investigates: Tiger King - What Really Went Down", 2020,
+     "TMZ.Investigates.Tiger.King.What.Really.Went.Down.1080p.HULU.WEB-DL.DDP5.1.H.264-NTb"),
+    ("Iliza Shlesinger: Hot Forever", 2022, "Iliza.Shlesinger.Hot.Forever.2022.2160p.HDR.Netflix.WEBRip.DD+.5.1.x265-TrollUHD"),
+    ("Back in Action", 2025, "Back.in.Action.2025.MULTi.VFF.2160p.DV.HDR10P.WEB.EAC3.5.1.Atmos.H265-ESPER"),
+    ("Nutcrackers", 2024, "Nutcrackers.2024.2160p.HULU.WEB-DL.DDP.5.1.DV.HDR.H.265-PiRaTeS"),
+    ("The Right One", 2021, "The.Right.One.2021.BluRay.1080p.DTS-HD.MA.5.1.AVC.REMUX-FraMeSToR")])
+def test_listed_keeps_the_real_picks_of_job_2060(world, title, year, name):
+    r = Radarr([], {1: [rel("a", title=name), rel("b", title=name.replace(str(year), "1977") if str(year) in name else name.replace(".1080p", ".1977.1080p"))]})
+    assert [x["title"] for x in bb._listed(r, {"id": 1, "title": title, "year": year})] == [name]  # 1977: another film
