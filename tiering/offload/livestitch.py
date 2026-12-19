@@ -1130,6 +1130,11 @@ class Rescue:
         out = {k for p in pos for k in self._middle_chunks(p, p + 1)}
         if crc:
             out |= self._middle_chunks(crc[0], crc[2])
+        if any(p >= self.local_tail for p in pos) or (crc and crc[2] > self.local_tail):
+            # tierfs reads the local tail straight from the stub, never held: hold the stretch's last
+            # chunk instead, so a reader going forward (a download) passes B only once the tail's
+            # patches (the cues of most files) are written
+            out |= self._middle_chunks(job["B"] - 1, job["B"])
         return out
 
     def _edges(self, job, undo) -> list:

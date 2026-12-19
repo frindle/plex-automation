@@ -1000,6 +1000,37 @@ def test_the_chunk_of_the_late_patches_is_released_after_the_patches(stub, monke
     assert _avail(stub.fpath, late) and open(stub.path, "rb").read()[late + 5] == 0x77
 
 
+def test_a_cue_patch_in_the_local_tail_holds_the_stretch_end_until_it_is_written(stub, monkeypatch):
+    # 2178: a download right behind the rebuild read the tail's cues before their patch (the tail is
+    # never held), so its copy differed from the file. The stretch's last chunk now waits for the patch.
+    at = SIZE - 100  # in the local tail
+    ref = {"pos": 5 * KIB, "pos_at": at, "pos_len": 1, "rel_at": None, "rel_len": 0}
+    monkeypatch.setattr(sx, "end_patches", lambda S, index: ([], [(at, 0x77)], {"ok": 1}))
+
+    def plan(a, rep, work):
+        S = _plan(a, rep, work)
+        S.copy_video, S.orig = True, SimpleNamespace(cues_crc=None, cue_refs=[ref], seg=0)
+        return S
+    seen = []
+    real = sx.write_patches
+
+    def spy(path, patches):
+        seen.append(_avail(stub.fpath, _off(5)))  # a reader at the stretch's last chunk during the patch
+        return real(path, patches)
+    monkeypatch.setattr(sx, "write_patches", spy)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14,
+                  lambda remote=None, skip=(): (BytesReader(os.urandom(SIZE)), remote or "/r/other.mkv"),
+                  encoder=("libx264", "veryfast"), plan=plan, build=_build)
+    try:
+        assert r.take(4)  # the stretch [5, 7) x 4 KiB: chunks 4 and 5
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert seen == [False]
+    assert _avail(stub.fpath, _off(5)) and open(stub.path, "rb").read()[at] == 0x77
+
+
 def test_a_restart_holds_the_chunks_of_a_stretch_still_to_rebuild_and_opens_stale_holds(stub):
     A, B = 5 * KIB, 7 * KIB
     _write_record(stub, "/r/kept.mkv", [_record(stub, A, B, "building")])
