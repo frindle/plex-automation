@@ -2,10 +2,12 @@
  * Plex's bundled Intel compute runtime (24.52) aborts while the transcoder cleans up (reference_tracked_object.h:134,
  * an OpenCL object released once too often) after a Quick Sync HDR tone-mapped transcode has written everything, and
  * Plex reads the SIGABRT as a failed job and redoes the rest on the CPU (jobs 1979-1985, 12-19).
- * Two layers. Once the transcoder itself has written its output's trailer, OpenCL releases are skipped: the process is
- * about to end and frees everything anyway (the segment muxer's own trailer per segment does not count: only a call
- * from the transcoder's binary). And once main has returned or exit() was called, abort() exits with the code the
- * transcoder chose (a driver destructor at exit). An abort before either is untouched.
+ * Plex's libavutil loads Intel's runtime (libigdrcl.so, from Plex's Drivers folder) with dlopen and calls it through
+ * pointers, so its OpenCL calls cannot be interposed (job 1986). Two rules instead. Once the transcoder itself has
+ * written its output's trailer (av_write_trailer returned >= 0 to a call from the transcoder's binary; the segment
+ * muxer's own per-segment trailers do not count), an abort() called from Intel's runtime exits 0: the output is
+ * complete and flushed. And once main has returned or exit() was called, abort() exits with the code the transcoder
+ * chose (a driver destructor at exit). Any other abort is untouched.
  * Test runs only: when /tmp/plex-exit-guard.log exists, what it did is appended there.
  * Built without libc (-nostdlib): its symbols come from the transcoder's own libc (musl or glibc).
  * Build: cc -O2 -shared -fPIC -nostdlib -fno-stack-protector -o plex-exit-guard.so plex-exit-guard.c */
@@ -14,7 +16,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-static volatile int done, code, ended, skipped;
+static volatile int done, code, ended;
 static int logfd = -1;
 static int (*real_main)(int, char **, char **);
 
@@ -37,6 +39,13 @@ static const char *lib_of(void *addr) {
   return addr && dladdr(addr, &d) && d.dli_fname ? d.dli_fname : "?";
 }
 
+static int intel_runtime(const char *path) {  /* basename starts with libigdrcl */
+  const char *b = path, *w = "libigdrcl";
+  for (const char *c = path; *c; c++) if (*c == '/') b = c + 1;
+  while (*w && *b == *w) { b++; w++; }
+  return !*w;
+}
+
 __attribute__((constructor)) static void init(void) {
   logfd = open("/tmp/plex-exit-guard.log", O_WRONLY | O_APPEND | O_CLOEXEC);
   say("loaded, pid ", getpid());
@@ -50,9 +59,11 @@ void exit(int c) {
 }
 
 void abort(void) {
-  say(lib_of(__builtin_return_address(0)), 0);
+  const char *by = lib_of(__builtin_return_address(0));
+  say(by, 0);
   say("abort() called; after exit: ", done);
   if (done) _exit(code);
+  if (ended && intel_runtime(by)) { say("Intel runtime abort after the output was finished: exit ", 0); _exit(0); }
   ((void (*)(void))dlsym(RTLD_NEXT, "abort"))();
   _exit(134);
 }
@@ -82,24 +93,7 @@ int av_write_trailer(void *s) {
   int r = real ? real(s) : -1;
   int from_exe = real_main && dladdr((void *)real_main, &me) && dladdr(__builtin_return_address(0), &by) &&
                  me.dli_fbase == by.dli_fbase;
-  if (from_exe && r >= 0 && !ended) { ended = 1; say("output finished, OpenCL releases skipped from now; trailer ", r); }
+  if (from_exe && r >= 0 && !ended) { ended = 1; say("output finished; trailer ", r); }
   else if (!from_exe && inner++ < 2) say("a muxer's own trailer (not the end) ", r);
   return r;
 }
-
-/* An OpenCL release after the output is finished: skipped (CL_SUCCESS), the process frees it when it ends. */
-#define RELEASE(name)                                                                     \
-  int name(void *o) {                                                                     \
-    static int (*real)(void *);                                                           \
-    if (ended) { if (skipped++ < 3) say(#name " skipped, count ", skipped); return 0; }   \
-    if (!real) real = (int (*)(void *))dlsym(RTLD_NEXT, #name);                           \
-    return real ? real(o) : -30; /* CL_INVALID_VALUE */                                   \
-  }
-RELEASE(clReleaseContext)
-RELEASE(clReleaseCommandQueue)
-RELEASE(clReleaseMemObject)
-RELEASE(clReleaseKernel)
-RELEASE(clReleaseProgram)
-RELEASE(clReleaseEvent)
-RELEASE(clReleaseDevice)
-RELEASE(clReleaseSampler)

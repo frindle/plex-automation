@@ -1,7 +1,7 @@
 """plex-exit-guard.so (tiering/offload/plex-exit-guard.c): an abort() after the program has chosen its exit code (main
 returned, or exit() was called) exits with that code; an abort before that stays a SIGABRT. Here the abort comes from a
 dlopen()ed library's destructor, as Intel's OpenCL runtime does in Plex's transcoder. And once the program itself has
-written its output's trailer, OpenCL releases are skipped (Intel's runtime aborts on one released once too often)."""
+written its output's trailer, an abort from Intel's runtime (libigdrcl) exits 0."""
 import os
 import shutil
 import subprocess
@@ -54,12 +54,15 @@ def test_an_abort_after_the_exit_code_is_chosen_keeps_that_code():
         assert rc("abort") == -6  # an abort while the program runs is untouched
 
 
-# Stand-ins: libOpenCL whose release aborts the second time (as Intel's runtime does on a double release), libavformat
-# whose av_write_trailer the segment muxer also calls for itself (mux_segment), and a transcoder.
+# Stand-ins: Intel's runtime (named libigdrcl like the real one) whose release aborts, another library that aborts,
+# libavformat whose av_write_trailer the segment muxer also calls for itself (mux_segment), and a transcoder.
 CL = r"""
 #include <stdlib.h>
-static int refs = 1;
-int clReleaseContext(void *o) { (void)o; if (--refs < 0) abort(); return 0; }
+void cl_release(void) { abort(); }
+"""
+OTHER = r"""
+#include <stdlib.h>
+void other_release(void) { abort(); }
 """
 AVF = r"""
 int av_write_trailer(void *s) { (void)s; return 0; }
@@ -69,37 +72,39 @@ XCODE = r"""
 #include <string.h>
 int av_write_trailer(void *s);
 int mux_segment(void);
-int clReleaseContext(void *o);
+void cl_release(void);
+void other_release(void);
 int main(int argc, char **argv) {
-  if (argc > 1 && !strcmp(argv[1], "muxer-only")) mux_segment(); else { mux_segment(); av_write_trailer(0); }
-  clReleaseContext(0);
-  clReleaseContext(0);  /* once too often */
+  if (!strcmp(argv[1], "muxer-only")) mux_segment(); else { mux_segment(); av_write_trailer(0); }
+  if (!strcmp(argv[1], "other")) other_release();
+  cl_release();
   return 7;
 }
 """
 
 
 @pytest.mark.skipif(not CC, reason="no C compiler")
-def test_opencl_releases_after_the_programs_own_trailer_are_skipped():
+def test_an_intel_runtime_abort_after_the_programs_own_trailer_exits_0():
     with tempfile.TemporaryDirectory() as d:
         def cc(*args):
             subprocess.run([CC, *args], check=True, capture_output=True, cwd=d)
-        for name, text in (("cl.c", CL), ("avf.c", AVF), ("x.c", XCODE)):
+        for name, text in (("cl.c", CL), ("other.c", OTHER), ("avf.c", AVF), ("x.c", XCODE)):
             with open(os.path.join(d, name), "w") as f:
                 f.write(text)
         cc("-O2", "-shared", "-fPIC", "-nostdlib", "-fno-stack-protector", "-o", "guard.so", SRC)
-        cc("-shared", "-fPIC", "-o", "libfakecl.so", "cl.c")
+        cc("-shared", "-fPIC", "-o", "libigdrcl.so", "cl.c")
+        cc("-shared", "-fPIC", "-o", "libother.so", "other.c")
         cc("-shared", "-fPIC", "-o", "libfakeavf.so", "avf.c")
-        cc("-o", "x", "x.c", "-L.", "-lfakecl", "-lfakeavf", "-Wl,-rpath," + d)
+        cc("-o", "x", "x.c", "-L.", "-l:libigdrcl.so", "-lother", "-lfakeavf", "-Wl,-rpath," + d)
         env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
         g = {**env, "LD_PRELOAD": os.path.join(d, "guard.so")}
         x = os.path.join(d, "x")
-        assert subprocess.run([x], env=env).returncode == -6  # without the guard: the double release aborts
-        assert subprocess.run([x], env=g).returncode == 7  # the transcoder's own code
+        assert subprocess.run([x, "end"], env=env).returncode == -6  # without the guard: Intel's abort
+        assert subprocess.run([x, "end"], env=g).returncode == 0  # output finished: a clean exit
         assert subprocess.run([x, "muxer-only"], env=g).returncode == -6  # a muxer's trailer is not the end
-
+        assert subprocess.run([x, "other"], env=g).returncode == -6  # another library's abort stays an abort
 
 if __name__ == "__main__":
     test_an_abort_after_the_exit_code_is_chosen_keeps_that_code()
-    test_opencl_releases_after_the_programs_own_trailer_are_skipped()
+    test_an_intel_runtime_abort_after_the_programs_own_trailer_exits_0()
     print("ok")
