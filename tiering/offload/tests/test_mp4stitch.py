@@ -286,7 +286,7 @@ def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen
     ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(slots), timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 9}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={},
-                        clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[])
+                        clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"")
     monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
     monkeypatch.setattr(m4, "_enc_cmd", lambda S, qpf, es, *a, **k: [qpf, es])
     monkeypatch.setattr(m4, "_display_seq", lambda es, aus: [ranks.index(r) for r in range(9)])
@@ -390,3 +390,45 @@ def test_zeroed_stretch_of_the_stub_plans_with_a_release_of_another_size(tmp_pat
     S = m4.plan(a, rep, str(tmp_path / "w"))
     S.orig.f.close()
     assert rep["donor"]["size"] == [160, 90]
+
+
+# ---------------------------------------------------------------- the rebuilt stretch decodes under the original's SPS
+
+HEVC_CG = ["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-x265-params",
+           "open-gop=0:keyint=48:min-keyint=24:bframes=4:scenecut=0:crf=14:log-level=none"]
+
+
+def _stretch_nal_types(out, data, S, lo, hi):
+    """NAL types of every video sample of [lo, hi) in the rebuilt file"""
+    got = set()
+    for o, n in zip(S.orig.offs, S.orig.sizes):
+        if lo <= o < hi:
+            p = o
+            while p < o + n:
+                ln = int.from_bytes(out[p:p + 4], "big")
+                got.add((out[p + 4] >> 1) & 0x3F)
+                p += 4 + ln
+    return got
+
+
+@NEED_ENC
+def test_hevc_stretch_decodes_under_the_originals_sps_with_none_of_its_own(tmp_path, monkeypatch):
+    out, data, S, (lo, hi) = _rebuild(tmp_path, monkeypatch, HEVC_CG)
+    assert S.sps_shared is True
+    assert not _stretch_nal_types(out, data, S, lo, hi) & {32, 33}
+    reb = tmp_path / "rebuilt.mp4"
+    reb.write_bytes(out)
+    r, err = _frames(reb)
+    assert err == "" and len(r) == len(_frames(tmp_path / "o.mp4")[0])
+
+
+@NEED_ENC
+def test_hevc_stretch_falls_back_to_its_own_sets_when_the_original_is_not_shareable(tmp_path, monkeypatch):
+    # x265_match refuses this original: our own sets stay in band
+    monkeypatch.setattr(m4.sx, "x265_match", lambda of: ([], "refused"))
+    out, data, S, (lo, hi) = _rebuild(tmp_path, monkeypatch, HEVC_CG)
+    assert S.sps_shared is False
+    assert {32, 33} <= _stretch_nal_types(out, data, S, lo, hi)
+    reb = tmp_path / "rebuilt.mp4"
+    reb.write_bytes(out)
+    assert _frames(reb)[1] == ""

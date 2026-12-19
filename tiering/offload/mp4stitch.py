@@ -526,6 +526,9 @@ def _flags(codec, v, sps, ovs):
     return out
 
 
+X265_BOOL = {"amp", "sao", "temporal-mvp", "strong-intra-smoothing", "rect"}  # switches on the CLI: --k or --no-k
+
+
 def _enc_cmd(S, qpf, out, bf, lead=0, keyint=-1):
     """x264/x265 on a y4m stdin: one IDR GOP, every frame's type and QP from the qpfile. lead: the GOP's leading
     pictures (HEVC): the IDR is then the keyint-th frame and the lead frames before it become its RADL pictures"""
@@ -536,9 +539,9 @@ def _enc_cmd(S, qpf, out, bf, lead=0, keyint=-1):
         cmd = ["x265", "--input", "-", "--y4m"] + cmd + kf + ["--no-scenecut", "--no-open-gop",
                                                               "--b-pyramid", "--rc-lookahead", str(max(20, bf + 1)),
                                                               "--log-level", "error"]
-        for x in sx.x265_threads():
+        for x in sx.x265_threads() + S.share_x:
             k, val = x.split("=")
-            cmd += ["--" + k, val]
+            cmd += ["--" + ("no-" * (val == "0") + k)] if k in X265_BOOL else ["--" + k, val]
         return cmd
     # x264's CQP mode resets qpmin/qpmax to [qp - 6log2(ipratio), qp + 6log2(pbratio)] (23..29 at the defaults) and
     # clamps qpfile QPs into it; wide ratios open the full 0..51 (job 1563: 48 of 48 frames at their qpfile QP)
@@ -731,11 +734,13 @@ def _encode_gop(S, g):
                     raise sx.ToolError("the encode's IDR is not where the grey frames end")
                 aus = [(aus[0][0], aus[pre][1], aus[pre][2])] + aus[pre + 1:]
             same = aus[0][0] == S.orig_ps  # our sets are the original's: nothing in band, no id changed
+            ids = None if same or not S.share_x else _share_ids(S, aus[0][0])
+            ids_j = ids or S.pid
             pay = []
             for j, (ps, nals, _p) in enumerate(aus):
-                body = sx.length_prefixed(nals, 4) if same else sx.set_ids(codec, sx.length_prefixed(nals, 4), 4, S.pid)
-                if j == 0 and not same:  # the original's sets, then ours under ids the original's never use
-                    body = S.keep_ps + sx.set_ids(codec, sx.length_prefixed(ps, 4), 4, S.pid) + body
+                body = sx.length_prefixed(nals, 4) if same else sx.set_ids(codec, sx.length_prefixed(nals, 4), 4, ids_j)
+                if j == 0 and not same:  # our sets under ids the original's never use (shared: only our PPS, at its SPS)
+                    body = (b"" if ids else S.keep_ps) + sx.set_ids(codec, sx.length_prefixed(ps, 4), 4, ids_j) + body
                 pay.append(body)
             for j in range(n):
                 if rank[D[j]] in dropped:  # nothing refers to a plain b: without it the player holds the picture before
@@ -810,6 +815,8 @@ def _encode_gop(S, g):
     if [len(b) for b in out] != slot:
         raise sx.ToolError("a rebuilt sample missed its slot")
     with S.lock:
+        if codec == HEVC:
+            S.sps_shared = (same or bool(ids)) and S.sps_shared is not False
         for t in "IPBb":
             q = sorted(qp[r] for r in range(n) if ty[r] == t and r not in frozen)
             if q:
@@ -817,6 +824,20 @@ def _encode_gop(S, g):
     return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "dropped": sizes.count(0), "grey": bool(grey),
                  "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3),
                  "wall_s": round(time.monotonic() - t0, 1)}
+
+
+def _share_ids(S, ps):
+    """ids that point our encode's PPS at the original's SPS, or None (our own sets then go in band, as before)"""
+    try:
+        nsps = [n for n in ps if _ps_type(HEVC, n) == SPS[HEVC]]
+        nf = sx.hevc_sps_fields(nsps[0]) if len(nsps) == 1 else {"stop": "%d SPSs" % len(nsps)}
+        ids, why = sx.share_ids(S.of, nf, S.share_ref, HEVC, S.orig_ps, S.pid)
+        if not why:
+            sx.set_ids(HEVC, sx.length_prefixed(ps, 4), 4, ids)  # our sets can be pointed at it
+            return ids
+    except (sx.ToolError, IndexError, ValueError):
+        pass
+    return None
 
 
 def plan(a, rep, work):
@@ -899,6 +920,14 @@ def _plan(orig, a, rep, work):
         raise sx.OrigRefuse(why)
     ps = [x for x in sx.parse_cp(codec, vt["private"])["nals"] if x]
     sps = next(x for x in ps if _ps_type(codec, x) == SPS[codec])
+    of, share_x = {"stop": "not HEVC"}, []
+    if codec == HEVC:
+        try:
+            of = sx.hevc_sps_fields(sps)
+            # the frame order is the original's: our bframes and b-pyramid stay, and _share_ids checks the SPS they make
+            share_x = [p for p in sx.x265_match(of)[0] if p.split("=")[0] not in ("bframes", "b-pyramid")]
+        except (IndexError, ValueError):
+            pass
     syncs = orig.sync[k0:k1 + 1]
     ivs = [dict(pos=orig.offs[s], end_pos=orig.offs[e], t=orig.cts[s], end_t=orig.cts[e], s=s, e=e)
            for s, e in zip(syncs, syncs[1:])]
@@ -908,7 +937,8 @@ def _plan(orig, a, rep, work):
         mp4=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
         chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
-        preset=PRESET[codec], flags=_flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps,
+        preset=PRESET[codec], flags=_flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None,
+        share_ref=next((int(p[4:]) for p in share_x if p.startswith("ref=")), None),
         pid=sx.pick_ps_ids(codec, ps), qp_seed={}, lock=threading.Lock(), placed_v=[],
         strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": []}})
 

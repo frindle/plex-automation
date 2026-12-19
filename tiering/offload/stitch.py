@@ -2837,6 +2837,17 @@ def cue_index(refs, video, index):
     return out
 
 
+def share_ids(of, nf, refs, codec, nals, pid):
+    """(ids for set_ids, why not as a list) of an encode whose SPS fields nf the original's SPS fields of decodes"""
+    w = sps_share_why(of, nf, refs)
+    ids = dict(pid, sps=of.get("sps_id"), share=True)
+    if not w and nf["num_st_rps"] < of["num_st_rps"]:
+        ids.update(rps=of["log2_max_poc_lsb"], pps2=next((k for k in PPS_RPS_IDS if k not in ps_ids(codec, nals)[2]), None))
+        if ids["pps2"] is None:
+            w = ["the original uses every PPS id of 7..14"]
+    return ids, w
+
+
 def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
     """(ids, shared, bytes our sets take at a keyframe) of an HEVC stretch: when a 3-frame probe writes slices
     the original's SPS decodes, the stretch keeps that encode and sends no VPS or SPS (ids["share"]); else it
@@ -2895,13 +2906,7 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
             nf = {"stop": "its SPS cannot be read"}
         finally:
             _rm_quiet(probe_out)
-        w = sps_share_why(of, nf, next((int(p[4:]) for p in x if p.startswith("ref=")), None))
-        ids = dict(pid, sps=of.get("sps_id"), share=True)
-        if not w and nf["num_st_rps"] < of["num_st_rps"]:
-            ids.update(rps=of["log2_max_poc_lsb"],
-                       pps2=next((k for k in PPS_RPS_IDS if k not in ps_ids(vt["codec"], pv["nals"])[2]), None))
-            if ids["pps2"] is None:
-                w = ["the original uses every PPS id of 7..14"]
+        ids, w = share_ids(of, nf, next((int(p[4:]) for p in x if p.startswith("ref=")), None), vt["codec"], pv["nals"], pid)
         if not w:
             try:
                 est = len(set_ids(vt["codec"], length_prefixed(ours["nals"], pv["nal_len"]), pv["nal_len"], ids))
