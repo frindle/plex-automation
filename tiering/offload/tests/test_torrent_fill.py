@@ -1,0 +1,302 @@
+"""The torrent copy in the fill: started at the first chunk no Usenet copy has, then read like a
+twin while it will bring a chunk before the viewer reaches it (ops._fill_middle `torrent`)."""
+
+import collections
+import errno
+import threading
+
+import pytest
+
+from tiering.offload import ops
+from tiering.offload import state as st
+from tiering.offload.tests.test_ops import ID, MIB, Env, FakeReader
+
+PRIMARY, TPATH = "/r/Movie.mkv", "torrent:abc"
+CS = 4 * MIB
+
+
+class NotYet(OSError):
+    not_yet = True
+
+    def __init__(self):
+        super().__init__(errno.EAGAIN, "not yet")
+
+
+class Hook:
+    path = TPATH
+
+    def __init__(self, live=True, eta=0.0, fail_start=False):
+        self.live, self.eta_s, self.fail_start = live, eta, fail_start
+        self.have = None
+
+    def start(self, have, stub):
+        if self.fail_start:
+            raise RuntimeError("deluge down")
+        self.have = have
+
+    def alive(self):
+        return self.live and self.have is not None
+
+    def eta(self, off, n):
+        return self.eta_s
+
+
+class World(FakeReader):
+    """The upload answers zeros inside [lo, hi) (its articles gone); the torrent has a chunk after
+    `polls` reads of it once started, and is never asked before."""
+
+    def __init__(self, data, lo, hi, hook, polls=2, torrent_bad=False):
+        super().__init__(data)
+        self.lo, self.hi, self.hook, self.polls, self.bad = lo, hi, hook, polls, torrent_bad
+        self.by, self.n = [], {}
+        self.lock = threading.Lock()
+
+    def read_range(self, remote_path, offset, length):
+        with self.lock:
+            self.by.append((remote_path, offset))
+        b = bytearray(self.data[offset:offset + length])
+        if remote_path == TPATH:
+            assert self.hook.have is not None, "torrent read before it was started"
+            with self.lock:
+                self.n[offset] = self.n.get(offset, 0) + 1
+                if self.n[offset] <= self.polls:
+                    raise NotYet()
+            if self.bad:
+                b[0] ^= 0xFF
+            return bytes(b)
+        if offset < self.hi and offset + length > self.lo:
+            for i in range(max(offset, self.lo), min(offset + length, self.hi)):
+                b[i - offset] = 0
+        return bytes(b)
+
+    def asked(self, path):
+        return [o for p, o in self.by if p == path]
+
+
+@pytest.fixture(autouse=True)
+def quick_torrent(monkeypatch):
+    monkeypatch.setenv("TIERING_TORRENT_WAIT_S", "0.1")  # one read per fetch: NotYet comes back at once
+
+
+def world(tmp_path, **kw):
+    env = Env(tmp_path, size=60 * MIB)
+    assert env.offload().ok
+    head = st.get(env.db, ID)["head_len"]
+    lo, hi = head + 2 * CS, head + 4 * CS
+    hook = Hook(**{k: kw.pop(k) for k in ("live", "eta", "fail_start") if k in kw})
+    return env, head, lo, hi, hook, World(env.data, lo, hi, hook, **kw)
+
+
+def test_a_lost_stretch_nobody_watches_comes_from_the_torrent(tmp_path):
+    env, head, lo, hi, hook, rd = world(tmp_path)
+    r = env.promote(rd, torrent=hook, urgent=lambda: False)
+    assert r.ok and r.state == "whole"
+    assert env.read_lib() == env.data
+    assert set(rd.asked(TPATH)) == {lo, lo + CS}  # only the lost chunks
+    size = len(env.data)
+    assert (0, head) in hook.have and any(b == size for _, b in hook.have)  # head and tail are never downloaded
+    assert (head, head + CS) in hook.have  # nor a chunk the fill already has
+
+
+def test_a_viewer_far_enough_waits_for_the_torrent(tmp_path):
+    env, head, lo, hi, hook, rd = world(tmp_path, eta=1.0)
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
+    assert r.ok and env.read_lib() == env.data
+
+
+def test_a_torrent_too_slow_for_the_viewer_leaves_the_chunk_to_the_rebuild(tmp_path):
+    # no live stitch here: the row fails as it did without a torrent
+    env, head, lo, hi, hook, rd = world(tmp_path, eta=10_000.0)
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo)
+    assert not r.ok and r.state == "failed"
+    assert hook.have is not None  # it was started: it goes on for the repair
+
+
+@pytest.mark.parametrize("kw", [{"live": False}, {"fail_start": True}])
+def test_a_dead_or_unstartable_torrent_changes_nothing(tmp_path, kw):
+    env, head, lo, hi, hook, rd = world(tmp_path, **kw)
+    r = env.promote(rd, torrent=hook, urgent=lambda: False)
+    assert not r.ok and r.state == "failed"
+
+
+def test_without_a_lost_chunk_the_torrent_is_never_started(tmp_path):
+    env, head, lo, hi, hook, rd = world(tmp_path)
+    rd.lo = rd.hi = 0
+    assert env.promote(rd, torrent=hook).ok
+    assert hook.have is None and rd.asked(TPATH) == []
+
+
+def test_a_torrent_with_other_bytes_is_read_once_per_chunk(tmp_path):
+    env, head, lo, hi, hook, rd = world(tmp_path, polls=0, torrent_bad=True)
+    r = env.promote(rd, torrent=hook, urgent=lambda: False)
+    assert not r.ok and r.state == "failed"
+    reads = collections.Counter(rd.asked(TPATH))
+    assert reads and max(reads.values()) <= 2, reads  # one look after Usenet, one alone; then it is dropped
+    assert sum(reads.values()) <= 3, reads
+
+
+def test_fetch_chunk_raises_the_mismatch_not_the_torrents_not_yet(tmp_path):
+    data = bytes(range(256)) * (CS // 256)
+    hook = Hook()
+    hook.have = []
+    rd = World(data, 0, CS, hook, polls=99)  # the upload holds zeros there
+    src = ops._Sources([PRIMARY, TPATH])
+    import blake3
+    with pytest.raises(ops.ChunkMismatch):
+        ops._fetch_chunk(rd, src, 0, CS, blake3.blake3(data).digest(), 5.0)
+    assert rd.asked(TPATH) == [0]
+
+
+def test_the_torrent_stays_after_the_usenet_copies():
+    src = ops._Sources([PRIMARY, "/r2/Movie.mkv"])
+    src.add(TPATH)
+    assert src.demote(PRIMARY) and src.order() == ["/r2/Movie.mkv", PRIMARY, TPATH]
+    assert src.order(other_first=True) == [PRIMARY, "/r2/Movie.mkv", TPATH]
+    assert len(src) == 2  # no hedge to the torrent
+
+
+def test_a_fetch_error_keeps_the_usenet_error_and_all_its_time(monkeypatch):
+    clock, slept = [0.0], []
+    monkeypatch.setattr(ops, "_mono", lambda: clock[0])
+    monkeypatch.setattr(ops, "_sleep", lambda d: (slept.append(d), clock.__setitem__(0, clock[0] + d)))
+
+    class Down(FakeReader):
+        def read_range(self, path, off, n):
+            if path == TPATH:
+                raise NotYet()
+            raise ConnectionError("provider down")
+
+    src = ops._Sources([PRIMARY])
+    src.add(TPATH)
+    with pytest.raises(ConnectionError):
+        ops._fetch_chunk(Down(b"\0" * CS), src, 0, CS, b"x" * 32, 100.0)
+    assert sum(slept) > 50  # the upload kept its retry budget: the torrent did not shorten it
+
+
+# ---- the hook and the reader dispatch (torrent.py)
+
+from tiering.offload import torrent as tor  # noqa: E402
+
+TWIN = {"info_hash": "abc", "name": "Movie.mkv", "file_index": 0, "file_offset": 0,
+        "file_path": ["Movie.mkv"], "file_length": 64 * MIB, "piece_length": 4 * MIB,
+        "num_pieces": 16, "total": 64 * MIB, "multi": False, "torrent_file": "/nope"}
+
+
+class FakeDeluge:
+    def __init__(self, status):
+        self.s = status
+
+    def status(self, ih, keys, wait=True):
+        return self.s
+
+
+def hook(status, clock=None):
+    c = clock or (lambda: 0.0)
+    return tor.Hook(tor.Cfg(), "/nope.db", ID, TWIN, deluge=FakeDeluge(status), clock=c)
+
+
+def test_eta_counts_the_missing_pieces_before_the_target():
+    pieces = [3] * 4 + [0] * 12
+    h = hook({"pieces": pieces, "state": "Downloading", "download_payload_rate": 4 * MIB})
+    assert h.eta(0, MIB) == 0.0
+    assert h.eta(6 * 4 * MIB, MIB) == 3.0  # pieces 4, 5, 6 at one piece a second
+
+
+def test_eta_cannot_tell_while_checking_or_idle():
+    assert hook({"pieces": [0] * 16, "state": "Checking", "download_payload_rate": 0}).eta(0, 1) is None
+    assert hook({}).eta(0, 1) is None
+    assert hook({"pieces": None, "state": "Seeding", "progress": 100}).eta(60 * MIB, 1) == 0.0
+
+
+def test_alive_until_error_or_stall():
+    t = [0.0]
+    st_ = {"pieces": [3] + [0] * 15, "state": "Downloading", "download_payload_rate": 0}
+    h = hook(st_, clock=lambda: t[0])
+    h._ok = True
+    assert h.alive()
+    t[0] = tor.STALL_S + 5
+    assert not h.alive()  # no new piece for STALL_S
+    h._ok = False
+    assert not h.alive()
+    h2 = hook({"state": "Error"})
+    h2._ok = True
+    assert not h2.alive()
+
+
+@pytest.mark.parametrize("status", [{}, {"pieces": [3] + [0] * 15, "state": "Paused"},
+                                    {"pieces": [3] + [0] * 15, "state": "Queued"}])
+def test_a_torrent_out_of_reach_or_stopped_stops_being_counted_on(status):
+    # Deluge down, the torrent removed or paused by hand: no read will ever come, so the fill must
+    # not wait on it for ever (the live stitch takes the chunk)
+    t = [0.0]
+    h = hook(status, clock=lambda: t[0])
+    h._ok = True
+    assert h.alive()
+    t[0] = tor.STALL_S + 5
+    assert not h.alive()
+
+
+def test_a_torrent_still_starting_or_complete_is_counted_on():
+    t = [0.0]
+    h = hook({}, clock=lambda: t[0])
+    t[0] = tor.STALL_S * 10
+    assert h.alive()  # _ok None: our bytes going in, the hash check
+    h2 = hook({"pieces": None, "state": "Seeding", "progress": 100}, clock=lambda: t[0])
+    h2._ok = True
+    assert h2.alive()
+    t[0] *= 2
+    assert h2.alive()
+
+
+def test_dispatch_sends_torrent_paths_to_the_torrent():
+    class Inner(FakeReader):
+        def read_articles(self, p, o, n):
+            return b"a" * n
+
+    class TR:
+        def read_range(self, p, o, n):
+            return b"t" * n
+
+    d = tor.Dispatch(Inner(b"u" * 10), TR())
+    assert d.read_range(TPATH, 0, 2) == b"tt" and d.read_range(PRIMARY, 0, 2) == b"uu"
+    assert d.read_articles(TPATH, 0, 2) is None and d.read_articles(PRIMARY, 0, 2) == b"aa"
+
+
+def test_janitor_removes_only_what_has_seeded_enough(tmp_path):
+    env = Env(tmp_path)
+    cfg = tor.Cfg()
+    st.kv_set(env.db, "torrent:started:a", {"info_hash": "h1"})
+    st.kv_set(env.db, "torrent:started:b", {"info_hash": "h2"})
+    st.kv_set(env.db, "torrent:started:c", {"info_hash": "h3"})
+
+    class D:
+        removed = []
+
+        def status(self, ih, keys):
+            return {"h1": {"progress": 100, "ratio": 1.2, "seeding_time": 10},
+                    "h2": {"progress": 100, "ratio": 0.3, "seeding_time": 86400},  # owed
+                    "h3": {"progress": 60, "ratio": 5.0, "seeding_time": 99e6}}[ih]  # not complete
+
+        def remove(self, ih, data):
+            self.removed.append((ih, data))
+            return True
+
+    d = D()
+    assert tor.janitor(env.db, cfg, d) == ["a"]
+    assert d.removed == [("h1", True)]
+    assert set(st.kv_list(env.db, "torrent:started:")) == {"b", "c"}
+
+
+def test_janitor_keeps_tracking_a_torrent_deluge_did_not_remove(tmp_path):
+    env = Env(tmp_path)
+    st.kv_set(env.db, "torrent:started:a", {"info_hash": "h1"})
+
+    class D:
+        def status(self, ih, keys):
+            return {"progress": 100, "ratio": 1.5, "seeding_time": 10}
+
+        def remove(self, ih, data):
+            return False
+
+    assert tor.janitor(env.db, tor.Cfg(), D()) == []
+    assert set(st.kv_list(env.db, "torrent:started:")) == {"a"}

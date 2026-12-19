@@ -108,6 +108,12 @@ MAX_STREAM_FETCHES = 32
 RETRY_MAX_DELAY = 30.0
 DEFAULT_SWITCH_S = 20.0  # a copy that fails a chunk this long gives way to the twin
 DEFAULT_HEDGE_S = 10.0  # while watched, a chunk still out after this long is asked of the twin too
+# A byte-identical copy from the local torrent client (torrent.py), read at "torrent:<info hash>": a source
+# only after this promote found a chunk no Usenet copy has. One read of it polls its pieces this long.
+TORRENT_PREFIX = "torrent:"
+DEFAULT_TORRENT_WAIT_S = 20.0
+TORRENT_SLACK_S = 10.0  # a chunk the torrent brings this long after the viewer reaches it still waits for it
+TORRENT_UNKNOWN_ETA_S = 120.0  # what a torrent that cannot tell yet (checking, connecting) is taken to need
 FAILED_HOLD_S = 1.5  # a failed line from a spent retry budget stays this long (tierfs polls every 0.2 s at most)
 PROBE_CHUNKS = 8  # chunks read once to tell a gone release from a gone chunk (_probe_gone)
 PROBE_FETCHES = 4  # of them at once
@@ -1378,6 +1384,7 @@ def promote(
     urgent: Callable[[], bool] | None = None,
     pause: Callable[[], None] | None = None,
     rescue=None,
+    torrent=None,
 ) -> Result:
     """Fill the stub's middle from the remote (every chunk checked against the
     chunk list), verify sha256, swap it over L. On a mismatch nothing is
@@ -1395,13 +1402,16 @@ def promote(
     `rescue` (see _fill_middle) rebuilds a stretch whose chunks no copy can give from another
     release (the live stitch). The stitched file then differs from the original inside the
     stretch: step 2 checks every other byte against the manifest and the chunk list, and the
-    row takes the new sha256."""
+    row takes the new sha256.
+
+    `torrent` (torrent.Hook, or None) is a byte-identical copy in the local torrent client: started
+    at the first chunk no Usenet copy has, then read like a twin (see _fill_middle)."""
     with _id_lock(db, id) as held:
         if not held:
             return Result(False, None, 0, _BUSY)
         try:
             return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
-                            urgent, pause, rescue)
+                            urgent, pause, rescue, torrent)
         except _StateMoved as e:  # someone else failed the row mid-promote: leave their mark
             cur = st.get(db, id) or {}
             return Result(False, cur.get("state"), int(cur.get("step") or 0), str(e))
@@ -1510,7 +1520,7 @@ def _env_s(name: str, default: float) -> float:
 
 
 def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=None, want=None,
-             urgent=None, pause=None, rescue=None) -> Result:
+             urgent=None, pause=None, rescue=None, torrent=None) -> Result:
     row = st.get(db, id)
     if row is None:
         return Result(False, None, 0, "unknown id")
@@ -1664,7 +1674,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                                   "not enough free space beside the stub to fill the middle", step)
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
-                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row))
+                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row), torrent=torrent)
         except ChunkMismatch as e:
             _fail(db, id, f"chunk mismatch from the remote at offset {e.offset}; nothing swapped",
                   offset=e.offset)
@@ -2047,6 +2057,7 @@ class _Sources:
 
     def __init__(self, paths):
         self._paths = list(dict.fromkeys(p for p in paths if p))
+        self._extra = []  # the torrent: always after the Usenet copies, never demoted or hedged to
         self._lock = threading.Lock()
 
     def __len__(self):
@@ -2054,8 +2065,8 @@ class _Sources:
 
     def order(self, other_first=False) -> list:
         with self._lock:
-            o = list(self._paths)
-        return o[1:] + o[:1] if other_first else o
+            o, x = list(self._paths), list(self._extra)
+        return (o[1:] + o[:1] if other_first else o) + x
 
     def demote(self, path) -> bool:
         with self._lock:
@@ -2064,6 +2075,27 @@ class _Sources:
             self._paths.remove(path)
             self._paths.append(path)
             return True
+
+    def add(self, path) -> None:
+        """A copy found mid-promote (the torrent), tried after the others."""
+        with self._lock:
+            if path and path not in self._paths and path not in self._extra:
+                self._extra.append(path)
+
+    def drop(self, path) -> None:
+        """The torrent proved unusable: not read again."""
+        with self._lock:
+            if path in self._extra:
+                self._extra.remove(path)
+
+
+def _is_torrent(path) -> bool:
+    return isinstance(path, str) and path.startswith(TORRENT_PREFIX)
+
+
+def _not_yet(e) -> bool:
+    """The torrent copy has not got these bytes yet (torrent.NotYet; not imported: torrent.py stands alone)."""
+    return bool(getattr(e, "not_yet", False))
 
 
 def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_first=False, quick=None):
@@ -2075,15 +2107,29 @@ def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_firs
     src = remote if isinstance(remote, _Sources) else _Sources([remote])
     order = src.order(other_first)
     switch = min(retry_s, _env_s("TIERING_PROMOTE_SWITCH_S", DEFAULT_SWITCH_S))
+    n_real = sum(1 for p in order if not _is_torrent(p))
+    err = None  # the Usenet copies' error: what is raised when the torrent has not got it yet either
     for i, path in enumerate(order):
         last = i == len(order) - 1
+        if not _is_torrent(path):
+            budget = retry_s if i >= n_real - 1 else switch  # the last Usenet copy keeps all its time
+        elif n_real:
+            budget = 0.0  # after a Usenet copy: one look, so a lost chunk is decided at once
+        else:  # read from the torrent alone (a chunk waiting for it): poll its pieces
+            budget = min(retry_s, _env_s("TIERING_TORRENT_WAIT_S", DEFAULT_TORRENT_WAIT_S))
         try:
-            return _fetch_from(reader, path, off, n, digest, retry_s if last else switch, abort, quick=quick)
+            return _fetch_from(reader, path, off, n, digest, budget, abort, quick=quick)
         except _Aborted:
             raise
         except Exception as e:
+            if not _is_torrent(path) and not isinstance(err, ChunkMismatch):
+                err = e  # a mismatch (the chunk is gone) outranks a fetch error
             if last:
+                if err is not None and _is_torrent(path):
+                    raise err from e
                 raise
+            if _is_torrent(path):
+                continue
             moved = src.demote(path)
             log.warning("chunk at %d: %s from one copy; reading it from the twin%s", off,
                         type(e).__name__, " (first choice from now on)" if moved else "")
@@ -2142,13 +2188,16 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                 deadline = now + retry_s
             if now + delay > deadline or (abort is not None and abort.is_set()):
                 raise
-            log.warning("chunk at %d: %s: %s; retrying in %.0fs", off, type(e).__name__, e, delay)
+            if not _not_yet(e):  # the torrent's "not yet" is expected while it downloads
+                log.warning("chunk at %d: %s: %s; retrying in %.0fs", off, type(e).__name__, e, delay)
             _sleep(delay)
             delay = min(delay * 2, RETRY_MAX_DELAY)
             continue
         if blake3.blake3(data).digest() == digest:
             return data
         bad += 1
+        if _is_torrent(remote_path):
+            raise ChunkMismatch(off)  # its pieces were checked: other bytes mean another file, no re-read helps
         q = quick is not None and quick()
         if bad == 1 and (got := _from_articles(reader, remote_path, off, n)) is not None:
             if blake3.blake3(got).digest() == digest:
@@ -2314,12 +2363,18 @@ def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
 
 
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
-                 urgent=None, pause=None, rescue=None, gone_known=False):
+                 urgent=None, pause=None, rescue=None, gone_known=False, torrent=None):
     """`rescue(row, stub, fpath, chunk_size, n_chunks, want)`, when given, makes the live stitch
     (livestitch.Rescue) that rebuilds a stretch whose chunks no copy can give, while someone
     watches. Its chunks are not fetched; the fill ends when it has written them. `gone_known`: a
     check confirmed articles of this copy gone (_articles_gone): a wrong chunk gets one re-read,
-    not the ladder, and the release to rebuild from is picked at once."""
+    not the ladder, and the release to rebuild from is picked at once.
+
+    `torrent` (torrent.Hook): at the first chunk no copy has, `torrent.start(have, stub)` begins the download
+    of the byte-identical torrent (in the background; `have` is what this file holds, so it is never
+    downloaded) and its path joins the copies, last. A chunk no copy has then waits for the torrent
+    (tor_wait, re-read from it alone) while the torrent will bring it before the viewer reaches it
+    (`torrent.eta`), or nobody watches; otherwise it goes to the live stitch as before."""
     start, end = row["head_len"], row["size"] - row["tail_len"]
     n_chunks = len(digests)
     done = _read_fill(fpath, start, chunk_size, n_chunks)
@@ -2371,6 +2426,33 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         # original bytes next to rebuilt ones (smoke LD: a download that matched neither).
         suspect: dict = {}
         wrong_n: dict = {}  # chunk -> its wrong reads so far
+        tor_on = False  # torrent.start() was asked
+        tor_wrong = False  # a read from the torrent alone failed: it is not asked again
+        tor_wait: set = set()  # chunks no Usenet copy has, waiting for the torrent
+        bps = row["size"] * 1000.0 / float(row.get("play_ms") or 7_200_000)  # bytes per second of play
+
+        def tor_can_wait(idx, off, n) -> bool:
+            nonlocal tor_on
+            if not tor_on:
+                tor_on = True
+                mine = done - (resc.finished() | resc.owned()) if resc is not None else done  # rebuilt bytes are not the original
+                have = [(0, start), (end, row["size"])] + [
+                    (start + k * chunk_size, min(end, start + (k + 1) * chunk_size)) for k in sorted(mine)]
+                try:
+                    torrent.start(have, stub)
+                except Exception as e:  # noqa: BLE001  # the live stitch, as without a torrent
+                    log.warning("torrent did not start: %s: %s", type(e).__name__, e)
+                    return False
+                src.add(torrent.path)
+                log.warning("chunk at %d is gone from every copy; the torrent copy starts", off)
+            if tor_wrong or not torrent.alive() or (resc is not None and idx in resc.owned()):
+                return False
+            if hot and last_want is not None:
+                eta = torrent.eta(off, n)
+                ahead = (off - last_want) / bps  # seconds before the viewer reaches it
+                if (TORRENT_UNKNOWN_ETA_S if eta is None else eta) > ahead + TORRENT_SLACK_S:
+                    return False
+            return True
 
         def quick(idx):  # asked at each wrong read of chunk idx
             def ask():
@@ -2419,7 +2501,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 if owned - done and not resc.pending():  # never expected: chunks nobody will write
                     raise ChunkMismatch(start + min(owned - done) * chunk_size)
             rereading = any(i in suspect for i in busy.values())
-            if rereading or (resc is not None and resc.pending()):
+            tor_wait -= done | owned
+            if rereading or tor_wait or (resc is not None and resc.pending()):
                 wait_line()
             w = want() if want else None
             if w is not None and w != last_want:
@@ -2436,29 +2519,38 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 hot = bool(urgent and urgent())
             width = wide if hot else 1
             taken = set(busy.values())
-            todo = n_chunks - len(done | taken | owned)
-            while len(taken) < width and todo > 0:
+            todo = n_chunks - len(done | taken | owned | tor_wait)
+            tor_slots = max(1, width // 2) - len(taken & tor_wait)  # the rest of the width goes on
+            while len(taken) < width:
                 first_need = next((k for k in needed if k not in done and k not in taken and k not in owned), None)
+                if first_need is None and tor_slots > 0:  # the torrent brings pieces in order: lowest first
+                    first_need = min((k for k in tor_wait if k not in taken), default=None)
                 if first_need is not None:
                     idx = first_need  # what the rebuild reads around its stretch comes first
-                else:
+                    if idx in tor_wait:
+                        tor_slots -= 1
+                    else:
+                        todo -= 1
+                elif todo > 0:
                     idx = cursor
-                    while idx in done or idx in taken or idx in owned:  # first chunk at or after the cursor still to fetch
+                    while idx in done or idx in taken or idx in owned or idx in tor_wait:  # first chunk at or after the cursor still to fetch
                         idx = (idx + 1) % n_chunks
                     cursor = (idx + 1) % n_chunks
+                    todo -= 1
+                else:
+                    break
                 off = start + idx * chunk_size
-                fut = pool.submit(_fetch_chunk, reader, src, off,
+                fut = pool.submit(_fetch_chunk, reader, torrent.path if idx in tor_wait else src, off,
                                   min(chunk_size, end - off), digests[idx], retry_s, abort, False, quick(idx))
                 busy[fut] = idx
                 started[fut] = _mono()
                 taken.add(idx)
-                todo -= 1
             if hot and hedge_s:
                 # someone is watching: a chunk that is slow on one copy is asked of the
                 # other too, and whichever brings it first (checked) is kept
                 now = _mono()
                 for fut, idx in list(busy.items()):
-                    if idx not in hedged and now - started[fut] >= hedge_s:
+                    if idx not in hedged and idx not in tor_wait and now - started[fut] >= hedge_s:
                         hedged.add(idx)
                         off = start + idx * chunk_size
                         log.info("chunk at %d is slow; asking the twin for it too", off)
@@ -2488,12 +2580,25 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         log.warning("chunk at %d: %s from one copy; waiting for the other",
                                     off, type(e).__name__)
                         continue
+                    if idx in tor_wait and not _not_yet(e) and not tor_wrong:
+                        # read from the torrent alone: other bytes there (its verified pieces are another file's)
+                        # or its client failed. Not asked again: asking it again would loop on this chunk
+                        tor_wrong = True
+                        src.drop(torrent.path)
+                        log.warning("chunk at %d: %s from the torrent copy; it is not read again", off,
+                                    type(e).__name__)
+                    if _not_yet(e) or idx in tor_wait:  # the torrent has not got it, or cannot: a chunk no copy has
+                        e = ChunkMismatch(off)
                     if isinstance(e, ChunkMismatch):
+                        if torrent is not None and tor_can_wait(idx, off, n):
+                            tor_wait.add(idx)  # read again from the torrent; players are kept waiting
+                            continue
+                        tor_wait.discard(idx)
                         if resc is not None and (hot or resc.active()):
                             if not gone and idx not in resc.owned() and _mono() >= probe_after:
                                 # this chunk, or the whole release? (asked again for a chunk that is not in a
                                 # stretch PROBE_AGAIN_S after the release was found there, until it is "gone")
-                                gone = _probe_gone(reader, src.order(), _probe_picks(
+                                gone = _probe_gone(reader, [p for p in src.order() if not _is_torrent(p)], _probe_picks(
                                     idx, n_chunks, done | resc.owned() | set(busy.values())),
                                     start, end, chunk_size, digests, wait_line)
                                 if not gone:
@@ -2511,7 +2616,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         os.write(ffd, f"failed {off}\n".encode())
                     elif resc is not None and idx in resc.owned():
                         continue  # a read error of a chunk a rebuild took while it was out
-                    raise
+                    raise e
                 if idx in owned or (resc is not None and (idx in resc.owned() or idx in resc.finished())):
                     continue  # a rebuild took this chunk while it was out: the rebuild writes it
                 try:

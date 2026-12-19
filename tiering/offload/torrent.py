@@ -354,7 +354,10 @@ def _client_factory(cfg):
     if pw is None:
         raise OSError("deluge user not in the auth file")
     return DelugeRPCClient(cfg.deluge_host, cfg.deluge_port, cfg.deluge_user, pw,
-                           decode_utf8=True, automatic_reconnect=False, timeout=20)
+                           decode_utf8=True, automatic_reconnect=False, timeout=10)
+
+
+DOWN_S = 30.0  # a Deluge that failed to answer is not asked again for this long
 
 
 def _broken(e):
@@ -366,18 +369,32 @@ class Deluge:
         self.cfg = cfg
         self._factory = client_factory or _client_factory
         self._c = None
+        self._lock = threading.Lock()  # one socket, used by the fill's threads and the hook's
+        self._down_until = 0.0
 
-    def _call(self, method, *args):
-        for attempt in (0, 1):
-            try:
-                if self._c is None:
-                    self._c = self._factory(self.cfg)
-                    self._c.connect()
-                return self._c.call(method, *args)
-            except Exception as e:
-                if attempt or not _broken(e):
-                    raise
-                self._c = None  # reconnect once
+    def _call(self, method, *args, wait=True):
+        """wait=False (the fill's loop): give up after a second when another call holds the socket.
+        A Deluge that just failed to answer is not asked again for DOWN_S, so a fill that asks it
+        every pass does not wait out a connect timeout each time."""
+        if time.monotonic() < self._down_until:
+            raise OSError("deluge did not answer a moment ago")
+        if not self._lock.acquire(timeout=-1 if wait else 1.0):
+            raise OSError("deluge busy")
+        try:
+            for attempt in (0, 1):
+                try:
+                    if self._c is None:
+                        self._c = self._factory(self.cfg)
+                        self._c.connect()
+                    return self._c.call(method, *args)
+                except Exception as e:
+                    if attempt or not _broken(e):
+                        if _broken(e):
+                            self._down_until = time.monotonic() + DOWN_S
+                        raise
+                    self._c = None  # reconnect once
+        finally:
+            self._lock.release()
 
     def add(self, raw, opts=None) -> str:
         cfg = self.cfg
@@ -405,8 +422,8 @@ class Deluge:
             log.warning("torrent label failed: %s", type(e).__name__)
         return tid
 
-    def status(self, tid, keys) -> dict:
-        return self._call("core.get_torrent_status", tid, keys) or {}
+    def status(self, tid, keys, wait=True) -> dict:
+        return self._call("core.get_torrent_status", tid, keys, wait=wait) or {}
 
     def remove(self, tid, remove_data) -> bool:
         return bool(self._call("core.remove_torrent", tid, remove_data))
@@ -478,7 +495,8 @@ class TorrentReader:
         if hit and t - hit[0] <= 1.0:
             return hit[1]
         try:
-            s = self.deluge.status(ih, ["pieces", "progress", "state", "save_path"])
+            s = self.deluge.status(ih, ["pieces", "progress", "state", "save_path", "download_payload_rate"],
+                                   wait=False)
         except Exception as e:
             raise NotYet(f"deluge unavailable: {type(e).__name__}") from None
         self._cache[ih] = (t, s)
@@ -504,15 +522,15 @@ class TorrentReader:
                      for i in range(a // pl, (a + n - 1) // pl + 1)):
             raise NotYet()
         sp, dd = s.get("save_path") or self.cfg.save_dir_deluge, self.cfg.save_dir_deluge
-        base = self.cfg.save_dir_local + sp[len(dd):] if sp.startswith(dd) else sp
-        try:
-            with open(_local_path(self.cfg, tw, base), "rb") as f:
-                f.seek(off)
-                data = f.read(n)
-        except OSError:
-            raise NotYet("file not readable yet") from None
+        inside = sp == dd or sp.startswith(dd.rstrip("/") + "/")
+        base = self.cfg.save_dir_local + sp[len(dd):] if inside else sp
+        # the pieces are done, so the bytes are on disk: a file that cannot give them is not where this
+        # container sees Deluge's downloads, and waiting will not change that (a plain error drops the torrent)
+        with open(_local_path(self.cfg, tw, base), "rb") as f:
+            f.seek(off)
+            data = f.read(n)
         if len(data) != n:
-            raise NotYet("short read")
+            raise OSError(f"short read of a finished piece: {len(data)} of {n} bytes")
         return data
 
 
@@ -562,3 +580,206 @@ def seed_done(status, cfg) -> bool:
                 or status.get("seeding_time", -1) >= cfg.seed_days * 86400 + cfg.seed_margin_s)
     except (KeyError, TypeError):
         return False
+
+
+# --- the promote's side (ops._fill_middle `torrent`, runner) ---------------------------------
+
+STALL_S = 300.0  # downloading with no new piece this long: the torrent is not counted on
+
+
+class Hook:
+    """One row's torrent copy for ops._fill_middle: `path`, `start(have, stub)`, `alive()`,
+    `eta(off, n)`. start() returns at once; the seeding and the add run in a thread."""
+
+    def __init__(self, cfg, db_path, row_id, twin, deluge=None, clock=time.monotonic):
+        self.cfg, self.db_path, self.row_id, self.twin = cfg, db_path, row_id, twin
+        self.deluge = deluge or Deluge(cfg)
+        self.path = remote_path(twin["info_hash"])
+        self.tr = TorrentReader(self.deluge, cfg, {twin["info_hash"]: twin}, clock)
+        self._clock = clock
+        self._ok = None  # None: not started or starting; then what ensure_started said
+        self._seen = (-1, clock())  # (pieces done, when that count was first seen)
+        self.thread = None
+
+    def start(self, have, stub):
+        def run():
+            try:
+                db = st.open_existing_db(self.db_path)
+                try:
+                    with open(stub, "rb") as f:
+                        self._ok = ensure_started(db, self.cfg, self.row_id, self.twin, self.deluge,
+                                                  lambda o, n: os.pread(f.fileno(), n, o), have)
+                finally:
+                    db.close()
+            except Exception as e:  # noqa: BLE001
+                log.warning("torrent start for %s failed: %s: %s", self.row_id, type(e).__name__, e)
+                self._ok = False
+            self._seen = (-1, self._clock())  # the stall clock starts after the hash check
+
+        self.thread = threading.Thread(target=run, daemon=True, name=f"torrent-{self.row_id}")
+        self.thread.start()
+
+    def _status(self):
+        try:
+            return self.tr._status(self.twin["info_hash"]) or {}
+        except NotYet:
+            return {}
+
+    def alive(self) -> bool:
+        if self._ok is False:
+            return False
+        if self._ok is None:
+            return True  # still starting: our bytes going in, Deluge's hash check
+        s = self._status()
+        if s.get("state") == "Error":
+            return False
+        if s.get("progress", 0) >= 100 or s.get("state") == "Seeding":
+            return True  # every piece is in: its reads answer at once
+        # downloading, paused, queued, gone from the session or Deluge not answering: no new piece
+        # for STALL_S and the torrent is not counted on
+        got = sum(1 for p in (s.get("pieces") or ()) if p == _PIECE_DONE) if s else -1
+        t = self._clock()
+        if got != self._seen[0]:
+            self._seen = (got, t)
+        elif t - self._seen[1] > STALL_S:
+            return False
+        return True
+
+    def eta(self, off, n):
+        """Seconds until the pieces of [off, off+n) of the file are in, or None (cannot tell)."""
+        s = self._status()
+        if not s:
+            return None
+        pieces, pl = s.get("pieces"), self.twin["piece_length"]
+        if pieces is None:
+            return 0.0 if (s.get("progress", 0) >= 100 or s.get("state") == "Seeding") else None
+        last = (self.twin["file_offset"] + off + max(n, 1) - 1) // pl
+        missing = sum(1 for p in pieces[:last + 1] if p != _PIECE_DONE)  # sequential: all before it come first
+        if not missing:
+            return 0.0
+        rate = s.get("download_payload_rate") or 0
+        if s.get("state") != "Downloading" or rate <= 0:
+            return None
+        return missing * pl / rate
+
+
+class Dispatch:
+    """A promote reader that reads torrent:<info hash> paths from the torrent and the rest as before."""
+
+    def __init__(self, inner, tr):
+        self.inner, self.tr = inner, tr
+
+    def read_range(self, remote, off, n):
+        if parse_remote(remote) is not None:
+            return self.tr.read_range(remote, off, n)
+        return self.inner.read_range(remote, off, n)
+
+    def read_articles(self, remote, off, n):
+        if parse_remote(remote) is not None:
+            return None
+        fn = getattr(self.inner, "read_articles", None)
+        return fn(remote, off, n) if fn else None
+
+    def __getattr__(self, k):
+        return getattr(self.inner, k)
+
+
+def hook_for(db, db_path, row, cfg=None):
+    """The row's Hook when the feature is on and a verified twin is on record, else None."""
+    cfg = cfg or load_cfg()
+    if cfg is None:
+        return None
+    twin = twin_of(db, row["id"])
+    if not twin or not os.path.exists(twin.get("torrent_file") or ""):
+        return None
+    return Hook(cfg, db_path, row["id"], twin)
+
+
+# --- the twin scan and the seed janitor (python -m tiering.offload.torrent scan|janitor) ------
+
+def _held(row):
+    return [(0, row["head_len"]), (row["size"] - row["tail_len"], row["size"])]
+
+
+def scan(db, cfg, ids=None, limit=10, now=None, **kw) -> dict:
+    """Look for a verified torrent twin of offloaded rows that have none on record. Without ids a
+    row is asked at most once a week; metadata only, nothing is downloaded."""
+    now = time.time() if now is None else now
+    rows = [st.get(db, i) for i in ids] if ids else st.list_files(db, "offloaded")
+    out = {}
+    for row in rows:
+        if len(out) >= limit:
+            break
+        if not row or row.get("state") != "offloaded" or not row.get("release_name") or not row.get("stub_path"):
+            continue
+        if twin_of(db, row["id"]) or (not ids and not search_due(db, row["id"], now)):
+            continue
+        try:
+            with open(row["stub_path"], "rb") as f:
+                fd = f.fileno()
+                twin = find_twin(cfg, row, lambda o, n: os.pread(fd, n, o), _held(row), **kw)
+        except OSError as e:
+            log.info("torrent twin %s: stub not readable (%s)", row["id"], type(e).__name__)
+            continue
+        if twin:
+            set_twin(db, row["id"], twin)
+            st.log_event(db, row["id"], "torrent_twin", {k: twin[k] for k in ("info_hash", "title", "verified")})
+        else:
+            mark_no_twin(db, row["id"])
+        out[row["id"]] = twin["title"] if twin else None
+    return out
+
+
+def janitor(db, cfg, deluge=None) -> list:
+    """Remove a torrent this module started, and its download, once its seeding meets the
+    tracker's rule (seed_done); never before, so no hit-and-run."""
+    started = st.kv_list(db, "torrent:started:")
+    if not started:
+        return []
+    deluge = deluge or Deluge(cfg)
+    released = []
+    for row_id, d in started.items():
+        ih = (d or {}).get("info_hash")
+        if not ih:
+            continue
+        s = deluge.status(ih, ["progress", "ratio", "seeding_time", "state"])
+        if not s or not seed_done(s, cfg):
+            continue  # still owed (or gone from Deluge by hand: left for a person to look at)
+        if not deluge.remove(ih, True):
+            continue  # asked again at the next pass
+        st.kv_del(db, f"torrent:started:{row_id}")
+        st.log_event(db, row_id, "torrent_released",
+                     {"info_hash": ih, "ratio": s.get("ratio"), "seeding_time": s.get("seeding_time")})
+        released.append(row_id)
+    return released
+
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(prog="python -m tiering.offload.torrent")
+    ap.add_argument("--db", default=os.environ.get("TIERING_DB", ""))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sc = sub.add_parser("scan", help="find verified torrent twins of offloaded rows")
+    sc.add_argument("--id", action="append", help="this row (repeatable); default: rows due")
+    sc.add_argument("--limit", type=int, default=10)
+    sub.add_parser("janitor", help="remove torrents whose seeding is done")
+    a = ap.parse_args(argv)
+    cfg = load_cfg()
+    if cfg is None:
+        print("torrent source is off: no torrent.json with \"enabled\": true")
+        return 1
+    if not a.db:
+        print("--db or TIERING_DB is needed")
+        return 2
+    db = st.open_existing_db(a.db)
+    try:
+        res = scan(db, cfg, a.id, a.limit) if a.cmd == "scan" else janitor(db, cfg)
+    finally:
+        db.close()
+    print(json.dumps(res, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    raise SystemExit(main())

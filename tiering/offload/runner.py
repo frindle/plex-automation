@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, bgreads, escalate, hotset, ops, paths, plex_watch, stitch, subkeep
+from . import alerting, bgreads, escalate, hotset, ops, paths, plex_watch, stitch, subkeep, torrent
 
 log = logging.getLogger("tiering.runner")
 
@@ -872,6 +872,14 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                                   row.get("twin_remote_path"): row.get("twin_nzb_path")},
                          int(row.get("size") or 0), ops._read_restore_nzb)
         rd = _ZeroRanges(arts, dead) if dead else arts
+        try:
+            hook = torrent.hook_for(db, cfg.db, row) if apply and _takes(ops.promote, "torrent") else None
+        except Exception as e:  # noqa: BLE001  # the promote goes on without it
+            log.warning("promote %s: no torrent copy: %s: %s", row["id"], type(e).__name__, e)
+            hook = None
+        if hook is not None:
+            kw["torrent"] = hook
+            rd = torrent.Dispatch(rd, hook.tr)
         if _test_unreadable(row["id"]):
             log.warning("promote %s: TEST, every read fails (%s)", row["id"],
                         os.environ.get("TIERING_TEST_UNREADABLE_FILE") or TEST_UNREADABLE_FILE)
@@ -2695,6 +2703,20 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             log.warning("deferred scans: %s", type(e).__name__)
 
+    def _torrent_janitor(self, db, now):
+        """Hourly: remove torrents this runner started once their seeding meets the tracker's
+        rule (torrent.janitor never removes one sooner, so no hit-and-run)."""
+        if not self.cfg.apply or now < getattr(self, "_torrent_janitor_at", 0.0):
+            return
+        self._torrent_janitor_at = now + 3600.0
+        try:
+            cfg = torrent.load_cfg()
+            if cfg is not None:
+                for id in torrent.janitor(db, cfg):
+                    log.info("%s: torrent seeded to the rule; removed from Deluge", id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("torrent janitor: %s", type(e).__name__)
+
     def _reconcile(self, db, rows, now):
         self._arr_imports(db, rows, now)
         detached = self._detached_load(db)  # once per pass
@@ -4212,6 +4234,7 @@ class Runner:
         cfg, st = self.cfg, self.state
         self._arr_guard(db)
         self._retry_scans(db)
+        self._torrent_janitor(db, now)
         self.refresh_only_paths()
         self._load_persisted(db)
         self._swaps()

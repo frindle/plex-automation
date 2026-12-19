@@ -33,6 +33,7 @@ E2E_WINDOW_S (how long W samples the runner, default 120), E2E_ATTACH_S (how lon
 scenario's play of the try row before it starts its own, default 0: set it when W runs beside S).
 """
 import collections
+import contextlib
 import hashlib
 import http.client
 import json
@@ -1844,8 +1845,12 @@ def sc_ld():
     say("INFO", scn, f"download {size >> 20} MiB through the lost stretch {from_s:.0f}s to {to_s:.0f}s "
         f"({(hi - lo) >> 20} MiB); budget {budget}s")
     t0, ev0 = time.time(), events_size()
+    keep = os.environ.get("E2E_LD_KEEP")  # a path: the downloaded bytes are kept there, compared and decoded
+    sink = open(keep, "w+b") if keep else None
     n, sha, gap, resumes, err = fetch_resuming(plex.base, plex.token, part["key"] + "?download=1", size, budget,
-                                               _int(os.environ.get("E2E_LD_READ_TIMEOUT_S"), 120))
+                                               _int(os.environ.get("E2E_LD_READ_TIMEOUT_S"), 120), sink=sink)
+    if sink:
+        sink.close()
     check(scn, n == size, f"received {n} of {size} bytes in {time.time() - t0:.0f}s ({resumes} resume(s)"
           f"{'; last error ' + err if err else ''})")
     stall = float(os.environ.get("E2E_LD_STALL_S") or budget)
@@ -1863,13 +1868,42 @@ def sc_ld():
         _end(scn, id, t0, ev0)
         return
     if n == size:
-        check(scn, _local_sha(r, 0, size) == sha, "the download is byte-identical to the file on disk now")
+        same = _local_sha(r, 0, size) == sha
+        check(scn, same, "the download is byte-identical to the file on disk now")
+        if not same and keep:
+            say("INFO", scn, "where the download differs from the file on disk: " + _diff_ranges(keep, r["lib_path"]))
         say("INFO", scn, "the download " + ("equals" if sha == row.get("sha256") else "differs from")
             + " the original release (a rebuilt stretch differs)")
     nerr, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40, os.environ.get("E2E_L_ORIGINAL"))
     check(scn, nerr == 0, f"a full decode of the stretch ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is clean "
           f"({'not run: ' + first if nerr is None else str(nerr) + ' error line(s)'}{': ' + first if nerr else ''})")
+    if keep and n == size:  # the copy a device would have, not only the server's file
+        nerr, first = _decode_errors(keep, from_s - 20, (to_s - from_s) + 40, os.environ.get("E2E_L_ORIGINAL"))
+        check(scn, nerr == 0, f"a full decode of the same stretch of the downloaded copy is clean "
+              f"({'not run: ' + first if nerr is None else str(nerr) + ' error line(s)'}{': ' + first if nerr else ''})")
+    if keep:
+        with contextlib.suppress(OSError):
+            os.unlink(keep)
     _end(scn, id, t0, ev0)
+
+
+def _diff_ranges(a, b, limit=12):
+    """The MiB blocks where files a and b differ, merged into ranges: 'lo-hi MiB, ...'."""
+    out = []
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        i = 0
+        while True:
+            x, y = fa.read(MIB), fb.read(MIB)
+            if not x and not y:
+                break
+            if x != y:
+                if out and out[-1][1] == i - 1:
+                    out[-1][1] = i
+                else:
+                    out.append([i, i])
+            i += 1
+    return ", ".join(f"{lo}-{hi} MiB" for lo, hi in out[:limit]) + (f" (+{len(out) - limit} more)" if len(out) > limit else "") \
+        if out else "nowhere (only the length)"
 
 
 # ---- LT: converted downloads through a lost stretch -----------------------------------------------

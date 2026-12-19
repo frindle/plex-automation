@@ -4,6 +4,7 @@ import errno
 import hashlib
 import json
 import random
+import time
 
 import pytest
 
@@ -218,7 +219,7 @@ class FakeDeluge:
     def __init__(self, status=None):
         self.s, self.calls, self.added = status, 0, []
 
-    def status(self, tid, keys):
+    def status(self, tid, keys, wait=True):
         self.calls += 1
         return self.s or {}
 
@@ -269,11 +270,18 @@ def test_reader_pieces_none_seeding_and_cache(tmp_path):
         r.read_range("torrent:ih", 0, 1)
 
 
-def test_reader_short_file_is_not_yet(tmp_path):
+def test_a_finished_piece_it_cannot_read_is_an_error_not_a_wait(tmp_path):
+    # done pieces are on disk: a file short of them, or not where this container looks, will not
+    # change by waiting, so the fill drops the torrent instead of asking it forever
     d, dl, r, _ = _reader_setup(tmp_path, [3, 3, 3, 3])
     (tmp_path / "dl" / "m.mkv").write_bytes(d[:100])
-    with pytest.raises(tt.NotYet):
+    with pytest.raises(OSError) as e:
         r.read_range("torrent:ih", 0, 200)
+    assert not isinstance(e.value, tt.NotYet)
+    (tmp_path / "dl" / "m.mkv").unlink()
+    with pytest.raises(OSError) as e:
+        r.read_range("torrent:ih", 0, 200)
+    assert not isinstance(e.value, tt.NotYet)
 
 
 def test_remote_path():
@@ -368,6 +376,42 @@ def test_deluge_reconnects_once(tmp_path):
     dl = tt.Deluge(cfg_for(tmp_path), client_factory=factory)
     assert dl.status("ih", ["state"]) == {}
     assert len(clients) == 2
+
+
+def test_a_deluge_that_did_not_answer_is_not_asked_again_at_once(tmp_path, monkeypatch):
+    # the fill asks every pass: a down Deluge must not cost a connect timeout each time
+    now = [100.0]
+    monkeypatch.setattr(tt.time, "monotonic", lambda: now[0])
+    made = []
+
+    def factory(cfg):
+        c = FakeClient(fail=("core.get_torrent_status", ConnectionRefusedError()))
+        made.append(c)
+        return c
+
+    dl = tt.Deluge(cfg_for(tmp_path), client_factory=factory)
+    with pytest.raises(ConnectionRefusedError):
+        dl.status("ih", ["state"])
+    n = len(made)
+    with pytest.raises(OSError):
+        dl.status("ih", ["state"], wait=False)
+    assert len(made) == n  # not tried
+    now[0] += tt.DOWN_S + 1
+    with pytest.raises(ConnectionRefusedError):
+        dl.status("ih", ["state"])
+    assert len(made) > n
+
+
+def test_a_busy_socket_does_not_hold_the_fill(tmp_path):
+    dl = tt.Deluge(cfg_for(tmp_path), client_factory=lambda cfg: FakeClient())
+    dl._lock.acquire()  # the start thread is in a long call
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(OSError):
+            dl.status("ih", ["state"], wait=False)
+        assert time.monotonic() - t0 < 3
+    finally:
+        dl._lock.release()
 
 
 # --- config and Jackett ---
