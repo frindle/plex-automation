@@ -48,6 +48,7 @@ import hashlib
 from dataclasses import replace
 import io
 import json
+import logging
 import os
 import random
 import re
@@ -788,7 +789,8 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
 
 
 def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, importer,
-              reader, verify, grabs: int = TWIN_GRABS, own_link: str | None = None):
+              reader, verify, grabs: int = TWIN_GRABS, own_link: str | None = None,
+              uses_path=None):
     """A second upload of the very same file, for a promote to read from when the first
     one fails. It has the same release name, no message-id in common with ``own_ids``,
     ``verify(raw)`` says every article is there, and once imported it has the local
@@ -829,10 +831,13 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
                 break  # a provider could not be asked: more tries would not help
             if not v:
                 continue
+            path = None
             path = importer.import_nzb(raw, name)
             if reader.size(path) != size or not _same_samples(reader, path, lib_path, size):
+                _drop_import(importer, path, uses_path)
                 continue  # the same name, other bytes (a repack, say)
         except _ERRORS:
+            _drop_import(importer, path, uses_path)
             continue
         return {"title": rel.title, "nzb": raw, "remote_path": path}
     return None
@@ -1347,15 +1352,18 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
 
 
 def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_secondary,
-            archive_dir: str, clock=time.time, reads=None) -> QualifyResult:
+            archive_dir: str, clock=time.time, reads=None, uses_path=None) -> QualifyResult:
     """Run the five steps. Every call records an attempt for the row (so ``oldest_first``
     rotates it), whichever way it ends. ``reads`` (a ``bgreads.ReadCounter``): step 3's
     whole-file read takes one from it first and is not started when it is empty."""
     noted: list = []
     try:
-        return _qualify(row, noted, reader=reader, importer=importer, indexers=indexers,
-                        stat_primary=stat_primary, stat_secondary=stat_secondary,
-                        archive_dir=archive_dir, clock=clock, reads=reads)
+        res = _qualify(row, noted, reader=reader, importer=importer, indexers=indexers,
+                       stat_primary=stat_primary, stat_secondary=stat_secondary,
+                       archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path)
+        if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
+            _drop_import(importer, res.fields.get("remote_path"), uses_path)
+        return res
     finally:
         if not noted:
             fn = getattr(indexers, "note_attempt", None)
@@ -1363,8 +1371,22 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
                 fn(release_name_of(row), "keep")
 
 
+def _drop_import(importer, remote, uses_path) -> None:
+    """Remove an import this qualify made and no row will use, by AltMount's job id. Best
+    effort. ``uses_path(path)`` says whether a row holds the path (remote_path or
+    twin_remote_path); without it nothing is removed."""
+    try:
+        job = getattr(importer, "job_of", lambda _r: None)(remote) if remote and uses_path else None
+        if job and not uses_path(remote):
+            importer.remove(job)
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger(__name__).warning("qualify: an unused import could not be removed (%s)",
+                                            type(e).__name__)
+
+
 def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary,
-             stat_secondary, archive_dir: str, clock=time.time, reads=None) -> QualifyResult:
+             stat_secondary, archive_dir: str, clock=time.time, reads=None,
+             uses_path=None) -> QualifyResult:
     fields: dict = {}
     steps: dict = {}
     name = release_name_of(row)
@@ -1924,7 +1946,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         twin = find_twin(searched(), name, nzb_segment_ids(nzb_bytes), str(lib_path),
                          indexers=indexers, importer=importer, reader=reader,
                          verify=lambda raw: _stat_ok(raw, providers, archive_dir, {}),
-                         own_link=own_link)
+                         own_link=own_link, uses_path=uses_path)
     except (IndexersUnavailable, *_ERRORS):
         twin = None
     if twin:

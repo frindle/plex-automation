@@ -112,11 +112,20 @@ def qualify_from_env(env=None):
     qualify = _mod("qualify")
     e = dict(os.environ if env is None else env)
 
+    def uses_path(path):
+        from . import state as st
+        db = st.open_db(e["TIERING_DB"])  # no TIERING_DB: KeyError, and nothing is removed
+        try:
+            return bool(db.execute("SELECT 1 FROM files WHERE remote_path=? OR twin_remote_path=? "
+                                   "LIMIT 1", (path, path)).fetchone())
+        finally:
+            db.close()
+
     def run(row):
         c = clients(e)
         return qualify.qualify(row, reader=c.reader, importer=c.importer, indexers=c.indexers,
                                stat_primary=c.stat_primary, stat_secondary=c.stat_secondary,
-                               archive_dir=c.archive, reads=read_counter(e))
+                               archive_dir=c.archive, reads=read_counter(e), uses_path=uses_path)
     return run
 
 

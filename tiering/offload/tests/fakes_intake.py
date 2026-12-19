@@ -161,6 +161,9 @@ class _AmHandler(_Quiet):
         # like upstream, nzo_ids is read from the query string only
         if q.get("apikey", [""])[0] != o.key:
             return self._json({"status": False, "error": "Invalid API key"})
+        if query.get("name") == ["delete"]:  # SABnzbd history delete
+            o.deleted.append(query["value"][0])
+            return self._json({"status": not o.refuse_delete})
         jid = query.get("nzo_ids", [""])[0]
         job = o.jobs.get(jid)
         slots = []
@@ -219,6 +222,7 @@ class FakeAltMount(_Server):
         self.fail_message = ""  # the fail_message of a Failed slot when `fail` is set
         self.fail_by_nzb = {}  # NZB bytes -> fail_message: only that upload fails
         self.uploads, self.jobs, self.urls = [], {}, []
+        self.deleted, self.refuse_delete = [], False  # job ids of history deletes
         super().__init__(_AmHandler)
 
 

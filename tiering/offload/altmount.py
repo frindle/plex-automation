@@ -30,6 +30,7 @@ import base64
 import hashlib
 import http.client
 import json
+import logging
 import os
 import re
 import ssl
@@ -467,12 +468,20 @@ class ImportClient:
                     word = classify_fail(slot.get("fail_message"),
                                          (release_name, os.path.splitext(release_name)[0],
                                           *nzb_file_names(nzb_bytes)))
+                    self._drop_failed(job_id)  # else the Failed slot stays in AltMount's history
                     if word is None:
                         raise AltMountError("altmount trouble while importing")
                     raise ImportFailed("altmount import failed", word)
             if self._clock() >= deadline:
                 raise ImportTimeout("altmount import not done in time")
             self._sleep(self._poll)
+
+    def _drop_failed(self, job_id: str) -> None:
+        try:
+            self.remove(job_id)
+        except Exception as e:  # noqa: BLE001  # best effort: the ImportFailed still goes up
+            logging.getLogger(__name__).warning(
+                "altmount: a failed import could not be removed (%s)", type(e).__name__)
 
     def _remote_path(self, slot: dict) -> str:
         p = (slot.get("storage") or slot.get("path") or "").replace("\\", "/")

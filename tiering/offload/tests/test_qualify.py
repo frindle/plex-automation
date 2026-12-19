@@ -32,7 +32,7 @@ class World:
                     "title": "Movie", "year": 2020}
         self.archive = str(tmp_path / "arch")
 
-    def run(self, row=None):
+    def run(self, row=None, uses_path=lambda p: False):
         reader = am.WebDavReader(self.dav.url, "u", "p")
         importer = am.ImportClient(self.am.url, APIKEY, reader=reader, mount_path="/mnt/am",
                                    poll_interval=0, sleep=lambda s: None)
@@ -40,7 +40,7 @@ class World:
         p, s = ns.Checker(self.prim.cfg()), ns.Checker(self.sec.cfg())
         try:
             return q.qualify(row or self.row, reader=reader, importer=importer, indexers=indexers,
-                             stat_primary=p, stat_secondary=s, archive_dir=self.archive)
+                             stat_primary=p, stat_secondary=s, archive_dir=self.archive, uses_path=uses_path)
         finally:
             p.close()
             s.close()
@@ -336,3 +336,27 @@ def test_a_listing_tagged_with_the_movies_own_imdb_id_may_carry_a_nearby_year():
     assert not q._matches(name, ident, False, 1234567)  # another movie's id
     assert not q._matches(name, ident, True, 4281724)  # a listing no id filtered stays strict
     assert not q._matches(name, {**ident, "imdb_id": None}, False, 4281724)
+
+
+def _bad_hash(world):
+    bad = bytearray(world.content)
+    bad[20_000:30_000] = b"\0" * 10_000
+    world.dav.files[f"/movies/{REL}/{REL}.mkv"] = bytes(bad)
+
+
+def test_failed_qualify_removes_its_import(world):
+    _bad_hash(world)
+    r = world.run()
+    assert r.reasons == ["hash_mismatch"] and len(world.am.deleted) == 1
+    assert world.am.deleted == [next(iter(world.am.jobs))]
+
+
+def test_passing_qualify_keeps_its_import(world):
+    assert world.run().ok and world.am.deleted == []
+
+
+def test_failed_qualify_keeps_an_import_a_row_uses(world):
+    _bad_hash(world)
+    seen = []
+    r = world.run(uses_path=lambda p: seen.append(p) or True)
+    assert not r.ok and seen == [f"/movies/{REL}/{REL}.mkv"] and world.am.deleted == []

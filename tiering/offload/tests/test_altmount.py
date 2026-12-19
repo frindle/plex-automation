@@ -125,3 +125,38 @@ def test_missing_env_raises(monkeypatch):
     monkeypatch.delenv("ALTMOUNT_API_KEY", raising=False)
     with pytest.raises(am.AltMountError):
         am.ImportClient()
+
+
+def test_failed_import_is_removed_from_history():
+    s = FakeAltMount("", pending_polls=0, fail=True, )
+    s.fail_message = "no media files found"
+    try:
+        with pytest.raises(am.ImportFailed):
+            importer(s).import_nzb(make_nzb(["a@x"]), "n")
+        assert s.deleted == [next(iter(s.jobs))]
+    finally:
+        s.close()
+
+
+def test_failed_removal_still_raises_import_failed():
+    s = FakeAltMount("", pending_polls=0, fail=True)
+    s.fail_message, s.refuse_delete = "no media files found", True
+    try:
+        with pytest.raises(am.ImportFailed):
+            importer(s).import_nzb(make_nzb(["a@x"]), "n")
+        assert len(s.deleted) == 1
+    finally:
+        s.close()
+
+
+def test_timed_out_import_is_not_removed():
+    s = FakeAltMount("/mnt/am/x.mkv", pending_polls=10**9)
+    tick = itertools.count()
+    try:
+        c = am.ImportClient(s.url, APIKEY, poll_interval=0, timeout=5, sleep=lambda x: None,
+                            clock=lambda: next(tick))
+        with pytest.raises(am.ImportTimeout):
+            c.import_nzb(make_nzb(["a@x"]), "n")
+        assert s.deleted == []
+    finally:
+        s.close()
