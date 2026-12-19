@@ -168,6 +168,21 @@ def test_an_unobtainable_promote_of_a_test_dead_row_swaps_nothing(tmp_path, monk
     h.run.join()
     assert owner_id(w) == OLD and h.lost == [] and h.calls == [] and switched == []
 
+def test_an_unreadable_promote_of_a_test_unreadable_row_swaps_nothing(tmp_path, monkeypatch):
+    import json
+    from offload import ops
+    f = tmp_path / "unreadable.json"
+    f.write_text(json.dumps({OLD: True}))
+    monkeypatch.setenv("TIERING_TEST_UNREADABLE_FILE", str(f))
+    w = TS.world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    switched = []
+    h.run._auto_switch = lambda *a, **k: switched.append(a) or "no_session"
+    h.run._after(w.db, OLD, "promote", ops.Result(False, "failed", 0, "remote unreadable"))
+    h.run.join()
+    assert owner_id(w) == OLD and h.lost == [] and h.calls == [] and switched == []
+
+
 def _demote_rig(tmp_path, monkeypatch, reasons, **cfgkw):
     from test_runner_contract import Rig
     from tiering.offload import state as st
