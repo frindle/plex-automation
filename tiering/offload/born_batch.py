@@ -119,6 +119,8 @@ def _pick_keep(c, m, rec):
     for r in rels:
         if (r.get("title") or "").lower() == own:
             continue
+        if (qual(r).get("name") or "").upper() == "BR-DISK":
+            continue  # a full disc (BDMV or ISO) is no playable file to offload (12-19: Wolf Man's COMPLETE.UHD.BLURAY)
         rel = [r["title"], qual(r).get("resolution") or 0, r.get("size") or 0]
         lost, unk, gained = pickrules.judge(rec, rel, newznab.edition_of, newznab.language_tags)
         if not lost and not unk and (gained or not listed):
