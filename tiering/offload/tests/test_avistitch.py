@@ -540,6 +540,8 @@ def test_bdelay_measures_after_a_b_vop_and_dx50_donors_are_refused(tmp_path):
 def test_video_align_counts_from_each_files_start_time(tmp_path):
     """a donor whose first frame is stamped 0.2 s has frames 0.2 s later on its own clock than a plain -ss lands
     them: the offset the decodes seek by has to count from its start time (lab 14: Xvid rebuilt a frame late)"""
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
     o, r = str(tmp_path / "o.mkv"), str(tmp_path / "r.mkv")
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=8",
                     "-c:v", "mpeg4", "-q:v", "2", "-g", "25", o], check=True)
