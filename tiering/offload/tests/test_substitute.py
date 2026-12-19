@@ -234,6 +234,39 @@ def test_found_but_not_all_segments_is_not_used(tmp_path, monkeypatch):
     assert not w.importer.calls
 
 
+@pytest.mark.parametrize("fault,durable", [("rar_unreadable", True), ("other", False), ("transport", False),
+                                           ("cut", True), ("subs", False)])
+def test_a_junk_or_other_cut_planned_alternative_is_not_imported_again(tmp_path, monkeypatch, fault, durable):
+    # 12-19: planned alternatives whose rars AltMount cannot open (bad volume number: a junk upload) were imported
+    # again on every swap try and stayed the row's restore path
+    import dataclasses
+    from offload import altmount as am
+    w = world(tmp_path, monkeypatch, found=None)
+    real = w.importer.import_nzb
+
+    def imp(raw, title):
+        if fault in ("rar_unreadable", "other"):
+            w.importer.calls.append((raw, title))
+            raise am.ImportFailed("altmount import failed", fault)
+        if fault == "transport":
+            w.importer.calls.append((raw, title))
+            raise am.AltMountError("altmount trouble while importing")
+        return real(raw, title)
+    w.importer.import_nzb = imp
+    monkeypatch.setattr(w.sub, "own_facts", lambda row, d: {"duration_s": 6000.0})
+    why = {"cut": "another cut: its run time differs by 1000 s",
+           "subs": "fewer subtitle tracks, or lacks a language ours has"}.get(fault)
+    monkeypatch.setattr(w.sub, "same_cut", lambda own, new, d, **k: why)
+    d = dataclasses.replace(w.deps, probe=lambda head: {"duration_s": 5000.0})
+    assert not w.sub.choose(w.db, w.row, d, True)["ok"]
+    assert (w.sub.bad_releases(w.db, w.row["id"]) == ["plan.nzb"]) is durable
+    n = len(w.importer.calls)
+    w.t[0] += 10 * 86400
+    res = w.sub.choose(w.db, w.row, d, True)
+    assert (len(w.importer.calls) == n) is durable  # a lasting refusal is not imported again
+    assert ({"title": "the planned alternative", "why": "failed its proof before"} in res["rejected"]) is durable
+
+
 def test_unchecked_planned_never_guesses(tmp_path, monkeypatch):
     w = world(tmp_path, monkeypatch, planned_stat="unchecked")
     r = w.sub.substitute_release(w.db, w.row, w.deps)

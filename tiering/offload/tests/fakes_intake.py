@@ -434,6 +434,10 @@ class FakeState:
         self.rows = {r["id"]: dict(r) for r in (rows or [])}
         self.events = []
         self.calls = []
+        self.kv = {}
+
+    def kv_get(self, db, key):
+        return self.kv.get(key)
 
     @staticmethod
     def _check(fields):

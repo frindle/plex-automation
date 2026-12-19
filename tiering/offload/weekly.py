@@ -66,6 +66,7 @@ from datetime import datetime, timezone
 from .newznab import NewznabError, archive_nzb, nzb_segment_ids, read_archived
 from .nntp_stat import NntpUnavailable
 from .qualify import _SOFT, present, score_with_packs, stat_nzb_bytes, stat_status
+from .substitute import BAD_KEY
 
 STALE_DAYS = 3  # an offloaded row without a complete STAT check this long raises an alert
 STREAK = 3
@@ -336,6 +337,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                         ids2 = frozenset()
                     if not ids2 or n2 == nzb or not ids2.isdisjoint(own):
                         n2_dead = True  # the same upload as nzb_path (or empty): no restore path
+                    elif n2 in (state.kv_get(db, f"{BAD_KEY}:{rid}") or ()):
+                        n2_dead = True  # a swap found it junk or another cut (substitute.DURABLE_REFUSALS)
+                        exclude = own | ids2
                     else:
                         status = stat_restore(n2)  # the stored candidate: STAT, no grab
                         if status == "missing":

@@ -129,6 +129,10 @@ STOPPED = "the runner is stopping; deferred"
 DEFER_S = 3600.0  # after a deferral nothing is imported or fetched for this row for this long
 BAD_KEY = "substitute_bad"  # per row: the archived NZBs of releases that failed their proof
 BAD_MAX = 8
+# refusals of the planned alternative that no later try can undo (a junk or broken upload, another cut): it goes on
+# the BAD_KEY list, so it is not imported again and the weekly check finds the row another (12-19: 8 rows, 30 tries)
+DURABLE_REFUSALS = tuple(f"it cannot be imported or read (ImportFailed: {w})"
+                         for w in ("passworded", "rar_unreadable", "no_media")) + ("another cut:",)
 
 
 def _local_open(lib, d: Deps) -> bool:
@@ -516,7 +520,8 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
             new = {**d.probe(head), "size": size}
         except Exception as e:  # noqa: BLE001  # import, read or probe fault, missing segments
             _refuse_import(db, d, job)
-            return f"it cannot be imported or read ({type(e).__name__})"
+            return f"it cannot be imported or read ({type(e).__name__}" + \
+                (f": {e.reason})" if isinstance(e, qualify.ImportFailed) else ")")
         no = same_cut(mine, new, d, donor=d.donor, subs_kept=subs_kept)
         if no is not None:
             _refuse_import(db, d, job)
@@ -580,6 +585,8 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
                                  "not answer); leaving the player alone")
                 dead_planned = True  # its articles are gone, or it is not the same cut
                 no = no or "articles gone"
+                if no.startswith(DURABLE_REFUSALS):
+                    _mark_bad(db, id, p2)
                 why[no] = 1
                 rejected.append({"title": "the planned alternative", "why": no})
     # unplanned: ask the indexers
