@@ -47,6 +47,8 @@ class Cfg:
     deluge_port: int = 58846
     deluge_auth: str = "/mnt/user/appdata/binhex-deluge/auth"
     deluge_user: str = "localclient"
+    deluge_uid: int = 99  # the user and group binhex-deluge writes as (nobody:users on Unraid)
+    deluge_gid: int = 100
     save_dir_deluge: str = "/data/Downloads/tiering"
     save_dir_local: str = "/mnt/user/data/Downloads/tiering"
     torrent_dir: str = "/state/torrents"
@@ -462,7 +464,23 @@ def seed_file(cfg, twin, read_local, have) -> str:
                     continue
                 f.seek(o)
                 f.write(read_local(o, n))
+    _hand_to_deluge(cfg, path)
     return path
+
+
+def _hand_to_deluge(cfg, path):
+    """Deluge must write the pieces it downloads into the file and folders made here: a write it is
+    refused puts the torrent in libtorrent's upload mode, which drops every seed for good (smoke 2205,
+    12-19: root-owned 644 file, 0 seeds of 23 for 17 min)."""
+    if os.geteuid() != 0:
+        return  # shortcut: only a root runner can hand them over; any other must run as Deluge's user
+    top = os.path.abspath(cfg.save_dir_local)
+    p = os.path.abspath(path)
+    while True:
+        os.chown(p, cfg.deluge_uid, cfg.deluge_gid)
+        if p == top or len(p) <= len(top):
+            break
+        p = os.path.dirname(p)
 
 
 class NotYet(OSError):

@@ -213,6 +213,19 @@ def test_seed_file_multifile_path_and_no_clobber(tmp_path):
     assert open(p, "rb").read() == bytes(other)  # nothing overwritten: the one range is not all zero
 
 
+
+def test_seed_file_hands_the_file_and_its_folders_to_deluge(tmp_path, monkeypatch):
+    # a file Deluge cannot write puts the torrent in upload mode: no seed is ever kept (smoke 2205)
+    cfg = cfg_for(tmp_path, deluge_uid=99, deluge_gid=100)
+    calls = []
+    monkeypatch.setattr(tt.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(tt.os, "chown", lambda p, u, g: calls.append((p, u, g)))
+    d = blob(1000)
+    p = tt.seed_file(cfg, _twin(d, "Pack", True, ["sub", "b.mkv"]), reader_of(d), [(0, 1000)])
+    dl = str(tmp_path / "dl")
+    assert calls == [(p, 99, 100), (dl + "/Pack/sub", 99, 100), (dl + "/Pack", 99, 100), (dl, 99, 100)]
+
+
 # --- reader ---
 
 class FakeDeluge:

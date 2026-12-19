@@ -114,6 +114,7 @@ TORRENT_PREFIX = "torrent:"
 DEFAULT_TORRENT_WAIT_S = 20.0
 TORRENT_SLACK_S = 10.0  # a chunk the torrent brings this long after the viewer reaches it still waits for it
 TORRENT_UNKNOWN_ETA_S = 120.0  # what a torrent that cannot tell yet (checking, connecting) is taken to need
+TORRENT_VIEWER_LAG_S = 20.0  # Plex's viewOffset (a player reports every ~10 s, read every 10 s) may be this old
 FAILED_HOLD_S = 1.5  # a failed line from a spent retry budget stays this long (tierfs polls every 0.2 s at most)
 PROBE_CHUNKS = 8  # chunks read once to tell a gone release from a gone chunk (_probe_gone)
 PROBE_FETCHES = 4  # of them at once
@@ -2449,8 +2450,16 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 return False
             if hot and last_want is not None:
                 eta = torrent.eta(off, n)
-                ahead = (off - last_want) / bps  # seconds before the viewer reaches it
-                if (TORRENT_UNKNOWN_ETA_S if eta is None else eta) > ahead + TORRENT_SLACK_S:
+                viewer = getattr(torrent, "viewer", None)
+                pos = viewer() if viewer is not None else None
+                if pos is not None:
+                    # the picture's position: a stream copy reads minutes ahead of it, so the read position
+                    # says nothing of how long the viewer has. shortcut: play time from the mean bitrate,
+                    # off by the file's bitrate swings; read the index if that bites.
+                    left = off / bps - pos - TORRENT_VIEWER_LAG_S
+                else:
+                    left = (off - last_want) / bps + TORRENT_SLACK_S  # seconds before the reader reaches it
+                if (TORRENT_UNKNOWN_ETA_S if eta is None else eta) > left:
                     return False
             return True
 

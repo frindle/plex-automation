@@ -558,6 +558,28 @@ def _arrs_from_env(cfg: Config):
 TEST_DEAD_FILE = "/state/test-dead.json"
 
 
+VIEWER_TTL_S = 10.0
+
+
+def _viewer_pos(row, plex=None, clock=time.monotonic):
+    """For the fill's torrent wait: the play position (s) of the furthest-behind Plex session on this file,
+    read at most every VIEWER_TTL_S; None when none is listed or Plex does not answer."""
+    seen = [None, None]  # (when read, position)
+
+    def pos():
+        now = clock()
+        if seen[0] is None or now - seen[0] >= VIEWER_TTL_S:
+            seen[0] = now
+            try:
+                from . import switch_live  # lazy, as elsewhere here
+                ss = switch_live.find_sessions(plex or switch_live.Plex(), row.get("lib_path"))
+                seen[1] = min((s["view_offset_ms"] / 1000.0 for s in ss), default=None)
+            except Exception:  # noqa: BLE001  # the read position decides, as before
+                seen[1] = None
+        return seen[1]
+    return pos
+
+
 def _test_dead(id, path=None) -> list:
     """The byte ranges TEST_DEAD_FILE (or TIERING_TEST_DEAD_FILE) lists for row `id`:
     {"<row id>": [[lo, hi], ...]}. No file, a bad file or no entry: [] (the normal case)."""
@@ -878,6 +900,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
             log.warning("promote %s: no torrent copy: %s: %s", row["id"], type(e).__name__, e)
             hook = None
         if hook is not None:
+            hook.viewer = _viewer_pos(row)
             kw["torrent"] = hook
             rd = torrent.Dispatch(rd, hook.tr)
         if _test_unreadable(row["id"]):

@@ -300,3 +300,44 @@ def test_janitor_keeps_tracking_a_torrent_deluge_did_not_remove(tmp_path):
 
     assert tor.janitor(env.db, tor.Cfg(), D()) == []
     assert set(st.kv_list(env.db, "torrent:started:")) == {"a"}
+
+
+def test_a_viewer_far_behind_the_reader_waits_for_the_torrent(tmp_path):
+    # a stream copy reads up to the lost chunk at once; the picture is still far back (12-19 smoke 2205)
+    env, head, lo, hi, hook, rd = world(tmp_path, eta=100.0)
+    hook.viewer = lambda: 0.0
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo)
+    assert r.ok and env.read_lib() == env.data
+
+
+def test_a_viewer_close_to_the_lost_chunk_leaves_it_to_the_rebuild(tmp_path):
+    env, head, lo, hi, hook, rd = world(tmp_path, eta=100.0)
+    bps = len(env.data) * 1000.0 / float(st.get(env.db, ID).get("play_ms") or 7_200_000)
+    hook.viewer = lambda: lo / bps - 30.0  # 30 s of picture left, the torrent needs 100 s
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
+    assert not r.ok and r.state == "failed"
+
+
+def test_viewer_pos_takes_the_furthest_behind_session_and_reads_plex_every_10_s():
+    from tiering.offload import runner as R
+
+    class Plex:
+        n = 0
+
+        def get(self, path):
+            Plex.n += 1
+            part = lambda f: {"Part": [{"file": f}]}  # noqa: E731
+            return {"Metadata": [
+                {"ratingKey": "1", "viewOffset": 900_000, "Player": {"machineIdentifier": "a"}, "Media": [part("/m/x.mkv")]},
+                {"ratingKey": "1", "viewOffset": 300_000, "Player": {"machineIdentifier": "b"}, "Media": [part("/m/x.mkv")]},
+                {"ratingKey": "2", "viewOffset": 10_000, "Player": {"machineIdentifier": "c"}, "Media": [part("/m/y.mkv")]}]}
+
+    t = [0.0]
+    pos = R._viewer_pos({"lib_path": "/m/x.mkv"}, plex=Plex(), clock=lambda: t[0])
+    assert pos() == 300.0 and Plex.n == 1
+    t[0] = 5.0
+    assert pos() == 300.0 and Plex.n == 1
+    t[0] = 10.0
+    pos()
+    assert Plex.n == 2
+    assert R._viewer_pos({"lib_path": "/m/z.mkv"}, plex=Plex())() is None
