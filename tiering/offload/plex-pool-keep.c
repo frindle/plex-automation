@@ -9,7 +9,8 @@
  * The decoder's call is told by its call site: the first VAAPI pool with preallocated surfaces that libavcodec sets up is the
  * decoder's (ffmpeg opens the encoder later, on the first filtered frame).
  * PLEX_POOL_PAD=N: the first pool's pictures are rounded up to a multiple of N, so a stretch coded a few lines taller still fits
- * (an x265 1080p original codes 1080 lines; Intel's encoder may code 1088).
+ * (an x265 1080p original codes 1080 lines; Intel's encoder may code 1088). PLEX_POOL_EXTRA=N: N more surfaces in the first pool
+ * only, for a stretch whose stream keeps more reference pictures (a VA-API pool never grows, and -extra_hw_frames pads every pool).
  * Test runs only: when /tmp/plex-pool-keep.log exists, what it did is appended there.
  * Built without libc (-nostdlib), as plex-exit-guard.c: its symbols come from the transcoder's own libc and libavutil.
  * Build: cc -O2 -shared -fPIC -nostdlib -fno-stack-protector -o plex-pool-keep.so plex-pool-keep.c */
@@ -26,7 +27,7 @@ typedef struct {
   int initial_pool_size, format, sw_format, width, height;
 } Frames;
 
-static int logfd = -1, ready, vaapi = -1000, skip = 8, pad;
+static int logfd = -1, ready, vaapi = -1000, skip = 8, pad, extra;
 static void *dec_site;
 static BufRef *kept; /* our own reference to the decoder's first pool, held to the end of the process */
 static int (*real_init)(BufRef *);
@@ -62,6 +63,7 @@ __attribute__((constructor)) static void init(void) {
   logfd = open("/tmp/plex-pool-keep.log", O_WRONLY | O_APPEND | O_CLOEXEC);
   const char *p = getenv("PLEX_POOL_PAD");
   for (; p && *p >= '0' && *p <= '9' && pad < 4096; p++) pad = pad * 10 + (*p - '0');
+  for (p = getenv("PLEX_POOL_EXTRA"); p && *p >= '0' && *p <= '9' && extra < 64; p++) extra = extra * 10 + (*p - '0');
   say("loaded, pid ", getpid());
 }
 
@@ -91,6 +93,7 @@ int av_hwframe_ctx_init(BufRef *ref) {
       f->width = (f->width + pad - 1) / pad * pad;
       f->height = (f->height + pad - 1) / pad * pad;
     }
+    f->initial_pool_size += extra;
     int r = real_init(ref);
     if (r >= 0) kept = buf_ref(ref);
     say("decoder pool set up, width ", f->width);
