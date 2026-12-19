@@ -281,6 +281,15 @@ def test_keep_picks_webdl_that_loses_nothing(world):
     assert world.st()["r0-m1"]["status"] == "done"
 
 
+def test_keep_skips_a_full_disc(world):
+    r = Radarr([movie(1, 10)], {1: [
+        rel("a", 9, size=60, name="BR-DISK", title=MARK + ".2160p.COMPLETE.UHD.BLURAY.TrueHD.7.1.Atmos-G"),
+        rel("b", 1, size=10, name="WEBDL-2160p", title=MARK + ".2160p.WEB-DL.TrueHD.7.1.Atmos-G")]}, mi=ATMOS)
+    world.row(1)
+    assert world.go(r, "--apply", "--keep") == 0
+    assert world.fetched == ["http://x/%s/b" % MARK]
+
+
 def test_keep_records_no_keep(world):
     r = Radarr([movie(1, 10)], {1: [rel("a", 9, size=10, name="WEBDL-2160p", title=MARK + ".2160p.WEB-DL.DDP5.1-G"),
                                    rel("b", 9, size=10, name="WEBDL-1080p", res=1080, title=MARK + ".1080p.WEB-DL.TrueHD.7.1.Atmos")]},
