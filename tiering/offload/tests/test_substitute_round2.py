@@ -66,7 +66,31 @@ def test_each_language_needs_its_own_track(tmp_path, monkeypatch):
     own = facts(audio=["eng", "fra"], audio_tracks=tracks(
         ("eng", "ac3", 6, False), ("fra", "ac3", 6, False)))
     one = facts(audio=["eng"], audio_tracks=tracks(("eng", "ac3", 6, False)))
-    assert "no sound track in fra" in w.sub.same_cut(own, one, w.deps)
+    assert "no sound track in fra" in w.sub.same_cut(own, one, w.deps, donor=True)
+    # a replacement keeps only English (Penn 12-19): the French dub may go, our English may not get worse
+    assert w.sub.same_cut(own, one, w.deps) is None
+    assert "worse than ours" in w.sub.same_cut(own, facts(audio=["eng"], audio_tracks=tracks(
+        ("eng", "aac", 2, False))), w.deps)
+
+
+def test_a_replacement_needs_only_english_sound(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    eng = facts(audio=["eng"], audio_tracks=tracks(("eng", "eac3", 6, False)))
+    # The Rip: ours German first with English beside it, the English-only release is taken
+    dual = facts(audio=["deu", "eng"], audio_tracks=tracks(("deu", "eac3", 6, False), ("eng", "eac3", 6, False)))
+    assert w.sub.same_cut(dual, eng, w.deps) is None
+    # the same German-first layout still has to cover both, as before
+    assert w.sub.same_cut(dual, dual, w.deps) is None
+    # ours English first: a release that opens with German is refused, it would play German first
+    assert "another language" in w.sub.same_cut(eng, dual, w.deps)
+    # a film with no English sound keeps its own language
+    jpn = facts(audio=["jpn"], audio_tracks=tracks(("jpn", "flac", 2, True)))
+    assert "another language" in w.sub.same_cut(jpn, eng, w.deps)
+    # an English commentary of ours is English sound: still needed
+    com = facts(audio=["eng", "deu", "eng"], audio_tracks=tracks(
+        ("eng", "eac3", 6, False), ("deu", "eac3", 6, False), ("eng", "ac3", 2, False, True)))
+    assert "commentary" in w.sub.same_cut(com, eng, w.deps)
+    assert w.sub.english_bar(jpn) is jpn
 
 
 def test_a_wholly_unlabelled_sound_is_taken_as_the_other_files_one_language(tmp_path, monkeypatch):

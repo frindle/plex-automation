@@ -198,9 +198,11 @@ def test_same_cut_demands_resolution_audio_and_subtitles_at_least_as_good(
 
 
 def test_same_cut_demands_every_audio_language_we_have(tmp_path, monkeypatch):
+    # a donor fills our own tracks, so it needs each language; a replacement needs only English (round2)
     w = TS.world(tmp_path, monkeypatch)
     own = facts(audio=["eng", "fra"])
-    assert "sound" in w.sub.same_cut(own, facts(audio=["eng"]), w.deps)
+    assert "sound" in w.sub.same_cut(own, facts(audio=["eng"]), w.deps, donor=True)
+    assert w.sub.same_cut(own, facts(audio=["eng"]), w.deps) is None
 
 
 def test_a_pick_with_fewer_subtitles_is_dropped_before_any_change(tmp_path, monkeypatch):

@@ -298,13 +298,31 @@ def assume_lang(own: dict, new: dict) -> tuple:
     return own, new
 
 
+ENG = "eng"
+
+
+def english_bar(own: dict) -> dict:
+    """`own` as a replacement whose first sound is English must cover it: only English matters
+    (Penn 12-19, "we should just care that there is english audio"), so when ours has English main
+    sound only its English and unlabelled tracks need a match and a German or Nordic dub of ours may
+    go. A file with no English main sound is returned as it is: every language of it is kept."""
+    if not any(t.get("lang") == ENG and not t.get("commentary") for t in _tracks(own)):
+        return own
+    out = dict(own)
+    if own.get("audio_tracks") is not None:
+        out["audio_tracks"] = [t for t in own["audio_tracks"] if t.get("lang") in (ENG, None)]
+    out["audio"] = [x for x in (own.get("audio") or []) if x in (ENG, None)]
+    return out
+
+
 def same_cut(own: dict, new: dict, d: Deps, donor: bool = False) -> str | None:
     """None when `new` is the same cut at the same resolution with sound and subtitles at least
     as good as `own`, else why not. A fact that cannot be read counts as a difference: nothing
     is taken on a guess. The resolution is the class of its width and height together (a
     cropped scope picture is of the class of its width), and an unknown one on either side is
     refused. HDR: every HDR layer we have (`hdr_kept`). Sound: every language and commentary we have, with at least as many
-    channels and a lossless codec where ours is (`audio_covered`). Subtitles are held to the same bar only when ours has any, and a forced
+    channels and a lossless codec where ours is (`audio_covered`); a replacement (not a `donor`) whose first sound is
+    English needs only our English and unlabelled tracks (`english_bar`). Subtitles are held to the same bar only when ours has any, and a forced
     subtitle track of ours (it translates the foreign-language parts) needs a forced track in the
     same language in `new`; if its subtitle streams cannot be read, that is refused too. A file
     whose sound is wholly unlabelled is taken to be in the other's one language (`assume_lang`).
@@ -337,6 +355,8 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False) -> str | None:
     if not new.get("audio"):
         return "no sound track was found in it"
     own, new = assume_lang(own, new)  # one side unlabelled: the other's one language
+    if not donor and _first(new.get("audio")) == ENG:
+        own = english_bar(own)
     if _first(own.get("audio")) != _first(new.get("audio")):
         return "its first sound track is in another language, or one of the two is not labelled"
     bad = audio_covered(_tracks(own), _tracks(new))  # every language and commentary of ours
