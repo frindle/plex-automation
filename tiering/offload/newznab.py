@@ -171,6 +171,7 @@ class Release:
     # What the indexer says the listing is (its tvdbid, season and episode attributes), None
     # when it does not say. Not part of the listing's identity.
     tvdbid: int | None = field(default=None, compare=False, repr=False)
+    imdb: int | None = field(default=None, compare=False, repr=False)  # its imdb attribute, digits only
     season: int | None = field(default=None, compare=False, repr=False)
     episode: int | None = field(default=None, compare=False, repr=False)
     # Found by the episode search's title fallback (the indexer did not know the tvdbid): a
@@ -233,7 +234,7 @@ def parse_resolution(title: str) -> int:
 # The listing attributes kept on a Release, and the forms an indexer writes them in: "S02",
 # "2", "E05", "05". Anything else ("05/12" for a daily show, a tvdbid of 0) is not said.
 _SAID = {"tvdbid": re.compile(r"0*([1-9][0-9]{0,9})"), "season": re.compile(r"[sS]?0*([0-9]{1,4})"),
-         "episode": re.compile(r"[eE]?0*([0-9]{1,4})")}
+         "episode": re.compile(r"[eE]?0*([0-9]{1,4})"), "imdb": re.compile(r"(?:tt)?0*([1-9][0-9]{0,9})")}
 
 
 def _said_int(name: str, value: str | None) -> int | None:
@@ -376,7 +377,7 @@ def _lead_ok(rest: str, qual: str | None, year, keep=None) -> str | None:
 def title_matches(release_title: str, title: str, year: int | None = None,
                   season: int | None = None, episode: int | None = None, *,
                   alt_titles=(), air_date: str | None = None, absolute: int | None = None,
-                  alt_numbers=(), span: int = 0, strict: bool = False) -> bool:
+                  alt_numbers=(), span: int = 0, strict: bool = False, year_slack: int = 0) -> bool:
     """True when ``release_title`` is a release of the same title (and episode).
 
     With no year (and no episode) there is nothing to tell "Movie" from "Movie Two"
@@ -401,7 +402,7 @@ def title_matches(release_title: str, title: str, year: int | None = None,
     raw = _LEAD_GROUP.sub("", release_title or "")
     for rest, qual in _rests_q(release_title, _forms_q(title, alt_titles)):
         if _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers,
-                         int(span or 0), strict):
+                         int(span or 0), strict, year_slack):
             return True
     return False
 
@@ -521,7 +522,7 @@ def _absolute_matches(rest: str, qual, raw: str, a: int, span: int = 0) -> bool:
 
 
 def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, alt_numbers,
-                  span=0, strict=False) -> bool:
+                  span=0, strict=False, year_slack=0) -> bool:
     nums = [(season, episode), *alt_numbers] if season is not None and episode is not None \
         else list(alt_numbers)
     if nums or air_date or absolute is not None:
@@ -537,7 +538,9 @@ def _rest_matches(rest, qual, raw, year, season, episode, air_date, absolute, al
                 return True
         return absolute is not None and _absolute_matches(rest, qual, raw, int(absolute), span)
     if year:
-        return rest.split(" ", 1)[0] == str(year)
+        first = rest.split(" ", 1)[0]
+        return first == str(year) or (bool(year_slack) and re.fullmatch(r"(?:19|20)[0-9]{2}", first) is not None
+                                      and abs(int(first) - int(year)) <= year_slack)
     return rest == "" or _STOP.match(rest.split(" ", 1)[0]) is not None
 
 
@@ -1303,7 +1306,7 @@ class NewznabClient:
         # the link holds the API key: it is never a fallback for the guid
         return Release(title, guid, size, ix.name, parse_resolution(title), link,
                        tvdbid=said.get("tvdbid"), season=said.get("season"),
-                       episode=said.get("episode"), password=password)
+                       episode=said.get("episode"), password=password, imdb=said.get("imdb"))
 
     # -- fetch
     def fetch_nzb(self, rel: Release) -> bytes:

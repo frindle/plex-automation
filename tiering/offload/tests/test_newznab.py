@@ -484,3 +484,23 @@ def test_accented_titles_match_plain_release_names():
     assert nz.title_matches("Shogun.2024.S01E01.2160p.WEB", "Shōgun (2024)", None, 1, 1)
     assert nz.title_matches("Aeon.Flux.2005.1080p", "Æon Flux", 2005)
     assert not nz.title_matches("The.Protege.Returns.2021.1080p", "The Protégé", 2021)
+
+
+def test_a_listing_keeps_its_imdb_attribute():
+    ix = nz.Indexer("x", "http://x", "k")
+    raw = ('<?xml version="1.0"?><rss xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>'
+           '<item><title>Terrifier.2016.2160p.UHD.BluRay.REMUX-GRP</title><guid>g1</guid>'
+           '<newznab:attr name="size" value="5"/><newznab:attr name="imdb" value="4281724"/></item>'
+           '<item><title>Terrifier.2016.1080p</title><guid>g2</guid><newznab:attr name="imdb" value="tt0004281"/></item>'
+           '<item><title>Other.2016.1080p</title><guid>g3</guid><newznab:attr name="imdb" value="0000000"/></item>'
+           '</channel></rss>').encode()
+    rels = nz.NewznabClient([ix])._parse(ix, raw)
+    assert [r.imdb for r in rels] == [4281724, 4281, None]
+
+
+def test_a_year_off_by_up_to_the_slack_matches_only_with_it():
+    assert not nz.title_matches("Terrifier.2016.2160p.UHD.BluRay.REMUX-GRP", "Terrifier", 2018)
+    assert nz.title_matches("Terrifier.2016.2160p.UHD.BluRay.REMUX-GRP", "Terrifier", 2018, year_slack=2)
+    assert not nz.title_matches("Terrifier.2015.2160p.UHD.BluRay.REMUX-GRP", "Terrifier", 2018, year_slack=2)
+    assert not nz.title_matches("Terrifier.2.2016.2160p", "Terrifier", 2018, year_slack=2)
+    assert not nz.title_matches("Terrifier.2160p.UHD.BluRay", "Terrifier", 2018, year_slack=2)
