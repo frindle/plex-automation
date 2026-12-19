@@ -83,7 +83,32 @@ def test_quick_sync_decodes_on_the_cpu_only_for_path_lines():
         assert run(d, [*VA, "-i", stitched, *VACHAIN], "") == [*VA, "-i", stitched, *VACHAIN]
 
 
+def test_opencl_chains_preload_the_exit_guard():
+    """Quick Sync HDR tone mapping runs through OpenCL, whose runtime aborts at teardown after a finished job: chains that
+    use OpenCL get plex-exit-guard.so (next to the transcoder) preloaded, and only when it is there."""
+    ocl = ["-filter_complex", "[0:0]scale_vaapi=format=p010[1];[1]hwmap=derive_device=opencl[2];"
+           "[2]tonemap_opencl=tonemap=mobius:format=nv12[3];[3]hwmap=derive_device=vaapi:reverse=1[4]"]
+    with tempfile.TemporaryDirectory() as d:
+        w = os.path.join(d, "Plex Transcoder")
+        with open(w, "w") as f:
+            f.write("#!/bin/sh\nL=''\n%s" % body())
+        with open(w + ".real", "w") as f:
+            f.write('#!/bin/sh\necho "LD_PRELOAD=${LD_PRELOAD:-}"\n')
+        os.chmod(w, 0o755)
+        os.chmod(w + ".real", 0o755)
+        env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+
+        def go(*args):
+            return subprocess.run([w, *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+        assert go("-i", "x.mkv", *ocl) == "LD_PRELOAD="  # no guard built: nothing preloaded
+        g = os.path.join(d, "plex-exit-guard.so")
+        open(g, "w").close()
+        assert go("-i", "x.mkv", *ocl) == "LD_PRELOAD=" + g
+        assert go("-i", "x.mkv", "-vf", "scale_vaapi=w=1280:h=720") == "LD_PRELOAD="  # no OpenCL: unchanged
+
+
 if __name__ == "__main__":
     test_only_listed_inputs_lose_the_gpu_frames()
     test_quick_sync_decodes_on_the_cpu_only_for_path_lines()
+    test_opencl_chains_preload_the_exit_guard()
     print("ok")

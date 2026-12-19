@@ -13,6 +13,12 @@
 # Plex's own -filter_hw_device and hwupload put the frames on the GPU for the scale and encode. Only "path" lines count
 # for it (files holding a piece with its own SPS): live rebuilds here keep the original's SPS (libx265; survey 12-17,
 # 110 of 110 HEVC files), so offloaded files keep the GPU decode.
+# Quick Sync HDR tone mapping: Plex's OpenCL branch (hwmap opencl, tonemap_opencl, hwmap back) writes the whole output,
+# then Plex's bundled Intel compute runtime (24.52) aborts at teardown (reference_tracked_object.h:134, SIGABRT; jobs
+# 1979-1981, 12-19) and Plex throws the finished job away and redoes the rest on the CPU. For a chain that uses OpenCL,
+# the wrapper preloads plex-exit-guard.so: an abort after the transcoder has chosen its exit code exits with that code.
+# (tonemap_vaapi instead failed: Plex's transcoder has no mastering-display data on frames after a seek, job 1981.)
+# The deploy job builds <this repo>/tiering/offload/plex-exit-guard.c into <Plex appdata>/plex-exit-guard.so (/config).
 # Mount: <this repo>/tiering/offload/plex-transcoder-wrap.sh:/custom-cont-init.d/90-plex-transcoder-wrap.sh:ro
 # Env:   TIERING_SPS_LIST=<TIERFS_MOUNT>/plex-sps.list
 # Undo: drop the mount and recreate the container (the image's binary is back).
@@ -21,6 +27,7 @@ T="/usr/lib/plexmediaserver/Plex Transcoder"
 # an ELF there is a new binary (first start, or the image was updated): it becomes the real one
 [ "$(head -c 4 "$T" | tail -c 3)" = ELF ] && mv -f "$T" "$T.real"
 [ -x "$T.real" ] || { echo "plex-transcoder-wrap: no real binary, nothing done"; exit 0; }
+if [ -r /config/plex-exit-guard.so ]; then cp -f /config/plex-exit-guard.so "${T%/*}/plex-exit-guard.so"; else rm -f "${T%/*}/plex-exit-guard.so"; fi
 q=$(printf %s "${TIERING_SPS_LIST:-}" | sed "s/'/'\\\\''/g")
 { echo '#!/bin/sh'; echo "L='$q'"; cat <<'WRAP'
 # Plex Transcoder wrapper (tiering). A GPU transcode keeps decoded frames on the GPU (-hwaccel_output_format cuda).
@@ -43,9 +50,10 @@ listed() {  # 0: a path line, 2: under a prefix line only, 1: not listed
   done < "$L"
   return $got
 }
-up=0; hit=0; path=0; fhd=0; hw=; prev=
+up=0; hit=0; path=0; fhd=0; hw=; prev=; ocl=0
 for a; do
   case $a in *"]hwupload"*) up=1 ;; esac
+  case $a in *derive_device=opencl*) ocl=1 ;; esac
   case $prev in
     -i) if [ -z "$L" ] || [ ! -r "$L" ]; then hit=1; else listed "$a"; case $? in 0) hit=1; path=1 ;; 2) hit=1 ;; esac; fi ;;
     -hwaccel | -hwaccel:*) hw=$a ;;
@@ -73,6 +81,9 @@ if [ -n "$mode" ]; then
     set -- "$@" "$a"
   done
 fi
+# OpenCL chains (Quick Sync HDR tone mapping): Intel's runtime aborts at teardown after a finished job (see the init script)
+G="$(dirname "$0")/plex-exit-guard.so"
+if [ "$ocl" = 1 ] && [ -r "$G" ]; then LD_PRELOAD="$G${LD_PRELOAD:+:$LD_PRELOAD}"; export LD_PRELOAD; fi
 exec "$real" "$@"
 WRAP
 } > "$T.tmp"
