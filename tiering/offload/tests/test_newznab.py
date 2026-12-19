@@ -472,3 +472,15 @@ def test_nzb_named_resolution(names, head, res):
 
 def test_nzb_named_resolution_of_no_nzb_is_zero():
     assert nz.nzb_named_resolution(b"not xml") == 0
+
+
+def test_accented_titles_match_plain_release_names():
+    """Release names are ASCII: "The Protégé" is "The.Protege", "Pokémon" is "Pokemon" (12-19: the
+    library scan found nothing for "The Protégé (2021)" while its releases were listed)."""
+    assert nz.title_matches("The.Protege.2021.1080p.BluRay.x264-GRP", "The Protégé", 2021)
+    assert nz.title_matches("Pokemon.Detective.Pikachu.2019.2160p.WEB-DL", "Pokémon Detective Pikachu", 2019)
+    assert nz.title_matches("Amelie.2001.1080p.BluRay", "Amélie", 2001)
+    assert nz.title_matches("Les.Miserables.2012.1080p", "Les Misérables", 2012)
+    assert nz.title_matches("Shogun.2024.S01E01.2160p.WEB", "Shōgun (2024)", None, 1, 1)
+    assert nz.title_matches("Aeon.Flux.2005.1080p", "Æon Flux", 2005)
+    assert not nz.title_matches("The.Protege.Returns.2021.1080p", "The Protégé", 2021)

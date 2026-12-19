@@ -64,7 +64,7 @@ from xml.etree.ElementTree import ParseError
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
 from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, Release, archive_nzb, nzb_segment_ids, parse_resolution,
                       read_archived, title_matches, edition_of, language_tags)
-from .newznab import (_after_title, _clean as _nz_clean, _DATE, base_title, episode_nzb, episode_span,
+from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
 from .nntp_stat import NntpUnavailable, ProviderCfg, iter_nzb_ids
 from .usenet_read import CannotTell, UsenetFile
@@ -280,7 +280,7 @@ def identity(row: dict) -> dict:
 
 
 def _clean(s: str) -> str:
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", s.lower()).split())
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", fold(s)).split())
 
 
 def _matches(rel_title: str, ident: dict, strict: bool = False) -> bool:
