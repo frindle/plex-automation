@@ -607,7 +607,7 @@ STALL_S = 300.0  # downloading with no new piece this long: the torrent is not c
 
 class Hook:
     """One row's torrent copy for ops._fill_middle: `path`, `start(have, stub)`, `alive()`,
-    `eta(off, n)`. start() returns at once; the seeding and the add run in a thread."""
+    `eta(off, n)`, `starting()`. start() returns at once; the seeding and the add run in a thread."""
 
     def __init__(self, cfg, db_path, row_id, twin, deluge=None, clock=time.monotonic):
         self.cfg, self.db_path, self.row_id, self.twin = cfg, db_path, row_id, twin
@@ -642,6 +642,10 @@ class Hook:
             return self.tr._status(self.twin["info_hash"]) or {}
         except NotYet:
             return {}
+
+    def starting(self) -> bool:
+        """start() was asked and has not finished: Deluge may not answer the fill yet."""
+        return self.thread is not None and self._ok is None
 
     def alive(self) -> bool:
         if self._ok is False:

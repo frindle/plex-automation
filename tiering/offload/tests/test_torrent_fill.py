@@ -25,8 +25,10 @@ class NotYet(OSError):
 class Hook:
     path = TPATH
 
-    def __init__(self, live=True, eta=0.0, fail_start=False):
-        self.live, self.eta_s, self.fail_start = live, eta, fail_start
+    def __init__(self, live=True, eta=0.0, fail_start=False, complete=False, mute=0):
+        self.live, self.eta_s, self.fail_start, self.complete = live, eta, fail_start, complete
+        self.mute = mute  # its first `mute` eta() calls: still starting, no answer from Deluge
+        self.boot = mute > 0
         self.have = None
 
     def start(self, have, stub):
@@ -37,7 +39,16 @@ class Hook:
     def alive(self):
         return self.live and self.have is not None
 
+    def starting(self):
+        return self.boot
+
     def eta(self, off, n):
+        if self.mute > 0:
+            self.mute -= 1
+            return None
+        self.boot = False
+        if off == 0 and n > CS:  # the whole file: every piece in?
+            return 0.0 if self.complete else None
         return self.eta_s
 
 
@@ -83,7 +94,7 @@ def world(tmp_path, **kw):
     assert env.offload().ok
     head = st.get(env.db, ID)["head_len"]
     lo, hi = head + 2 * CS, head + 4 * CS
-    hook = Hook(**{k: kw.pop(k) for k in ("live", "eta", "fail_start") if k in kw})
+    hook = Hook(**{k: kw.pop(k) for k in ("live", "eta", "fail_start", "complete", "mute") if k in kw})
     return env, head, lo, hi, hook, World(env.data, lo, hi, hook, **kw)
 
 
@@ -104,12 +115,61 @@ def test_a_viewer_far_enough_waits_for_the_torrent(tmp_path):
     assert r.ok and env.read_lib() == env.data
 
 
-def test_a_torrent_too_slow_for_the_viewer_leaves_the_chunk_to_the_rebuild(tmp_path):
-    # no live stitch here: the row fails as it did without a torrent
+def test_with_no_rebuild_a_slow_torrent_is_still_waited_for(tmp_path):
+    # no live stitch here: the torrent is the one copy left, so the fill waits rather than fail the row
     env, head, lo, hi, hook, rd = world(tmp_path, eta=10_000.0)
     r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo)
-    assert not r.ok and r.state == "failed"
+    assert r.ok and env.read_lib() == env.data
+
+
+def test_a_torrent_too_slow_for_the_viewer_leaves_the_chunk_to_the_rebuild(tmp_path):
+    from tiering.offload.tests.test_livestitch import FakeRescue
+    env, head, lo, hi, hook, rd = world(tmp_path, eta=10_000.0)
+    rd.hi = lo + CS  # one lost chunk: what a FakeRescue rebuilds
+    fake = FakeRescue()
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo, rescue=fake)
+    assert r.ok and fake.taken == (lo - head) // CS
     assert hook.have is not None  # it was started: it goes on for the repair
+
+
+def test_a_torrent_whose_client_has_not_answered_yet_is_given_a_moment(tmp_path):
+    # smoke 2210 (12-19): the hook's connect held Deluge's socket, the fill read no status, and a
+    # chunk of a seeding torrent went to a rebuild that then failed the row
+    from tiering.offload.tests.test_livestitch import FakeRescue
+    env, head, lo, hi, hook, rd = world(tmp_path, mute=1)
+    rd.hi = lo + CS
+    fake = FakeRescue()
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo, rescue=fake)
+    assert r.ok and env.read_lib() == env.data
+    assert fake.taken is None
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_rebuild_that_gives_up_hands_its_stretch_to_the_torrent(tmp_path, late):
+    # late: it gave up after its rebuilt chunk was written and listed: the original bytes replace them
+    import shutil
+    from tiering.offload import livestitch as ls
+    from tiering.offload.tests.test_livestitch import FakeRescue
+
+    class Gives(FakeRescue):
+        def abandon(self):
+            shutil.rmtree(ls.work_dir(self.stub, ID), ignore_errors=True)  # the record goes, as revert() does
+            return super().abandon()
+
+    env, head, lo, hi, hook, rd = world(tmp_path, eta=10_000.0)
+    rd.hi = lo + CS
+    fake = Gives(err=not late, late=late)
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    assert fake.abandoned and env.read_lib() == env.data
+
+
+def test_a_complete_torrent_is_read_before_the_usenet_copies(tmp_path):
+    env, head, lo, hi, hook, rd = world(tmp_path, complete=True, polls=0)
+    rd.lo, rd.hi = head, head + CS  # the first chunk is lost; the ones after it are on Usenet
+    r = env.promote(rd, torrent=hook, urgent=lambda: False)
+    assert r.ok and env.read_lib() == env.data
+    assert head + CS in rd.asked(TPATH) and head + CS not in rd.asked(PRIMARY)
 
 
 @pytest.mark.parametrize("kw", [{"live": False}, {"fail_start": True}])
@@ -311,11 +371,14 @@ def test_a_viewer_far_behind_the_reader_waits_for_the_torrent(tmp_path):
 
 
 def test_a_viewer_close_to_the_lost_chunk_leaves_it_to_the_rebuild(tmp_path):
+    from tiering.offload.tests.test_livestitch import FakeRescue
     env, head, lo, hi, hook, rd = world(tmp_path, eta=100.0)
     bps = len(env.data) * 1000.0 / float(st.get(env.db, ID).get("play_ms") or 7_200_000)
     hook.viewer = lambda: lo / bps - 30.0  # 30 s of picture left, the torrent needs 100 s
-    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
-    assert not r.ok and r.state == "failed"
+    rd.hi = lo + CS
+    fake = FakeRescue()
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head, rescue=fake)
+    assert r.ok and fake.taken == (lo - head) // CS
 
 
 def test_viewer_pos_takes_the_furthest_behind_session_and_reads_plex_every_10_s():
