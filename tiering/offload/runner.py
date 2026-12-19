@@ -3346,6 +3346,9 @@ class Runner:
         changed and the caller falls back to what it did before this existed. Never raises."""
         if not self._replace_on():
             return False
+        if _test_hold(id) or _test_unreadable(id) or _test_dead(id):
+            log.info("background replace %s skipped: a test row never takes a real release swap", id)
+            return False
         for _ in range(240):  # a demote that is just ending (it found no exact NZB) holds the row
             if (id not in self.demote_running and id not in self.promote_running) \
                     or self.stop.is_set():

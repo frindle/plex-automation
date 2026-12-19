@@ -42,6 +42,21 @@ def test_the_pass_replaces_only_when_plex_is_idle(tmp_path, monkeypatch):
     assert h.calls == [OLD]
 
 
+def test_a_test_row_is_never_swapped(tmp_path, monkeypatch):
+    # 12-19: the stitched follow-up swapped a real release into a test-held row
+    w = local_world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    hold = tmp_path / "hold.json"
+    hold.write_text('{"%s": true}' % OLD)
+    monkeypatch.setenv("TIERING_TEST_HOLD_FILE", str(hold))
+    queue(h)
+    settle(h)
+    assert h.calls == [] and owner_id(w) == OLD and OLD in pending(h)
+    hold.write_text("{}")
+    settle(h)
+    assert owner_id(w) != OLD and pending(h) == {}
+
+
 def test_a_successful_replace_drops_the_entry(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
     h = runner_for(tmp_path, monkeypatch, w)
