@@ -3,6 +3,7 @@ helpers and the envelope alignment. Pure Python, no ffmpeg."""
 import os
 import random
 import struct
+import subprocess
 from fractions import Fraction
 import sys
 
@@ -1795,6 +1796,34 @@ def test_qsv_device_is_the_env_then_the_intel_render_node_then_renderD128(monkey
     assert dev() == "/dev/dri/renderD129"
     monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD130")
     assert dev() == "/dev/dri/renderD130"
+
+
+def test_with_qsv_on_rebuild_decodes_run_on_the_gpu_but_the_error_check_stays_on_the_cpu(monkeypatch):
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD129")
+    monkeypatch.delenv("TIERING_HWDEC", raising=False)
+    cmds = []
+    monkeypatch.setattr(st, "run", lambda c, **k: cmds.append(c) or subprocess.CompletedProcess(c, 0, b"", b""))
+    v = dict(enc="hevc_qsv", pix_fmt="yuv420p10le", fps=24, w=64, h=64, x264=[], x265=[], hdr={})
+
+    def before_input(c):
+        return c[:c.index("-i")]
+    monkeypatch.setenv("TIERING_QSV", "1")
+    vc = st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+    pre = before_input(vc)
+    assert pre[pre.index("-hwaccel") + 1] == "vaapi" and pre[pre.index("-hwaccel_device") + 1] == "/dev/dri/renderD129"
+    st.active_area("in.mkv", 0, 1, 64, 64)
+    st.grey_frames("in.mkv", 0, 1)
+    st.ssim_at("a.mkv", "b.mkv", 1)
+    st.ffmpeg_errors("in.mkv", 0, 1)
+    aa, gf, ss, fe = cmds
+    assert "-hwaccel" in before_input(aa) and "-hwaccel" in before_input(gf)
+    assert ss.count("-hwaccel") == 2  # each input decodes on the GPU
+    assert "-hwaccel" not in fe  # the software decoder's error reports are the check
+    monkeypatch.setenv("TIERING_HWDEC", "0")
+    assert "-hwaccel" not in st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+    monkeypatch.delenv("TIERING_HWDEC")
+    monkeypatch.setenv("TIERING_QSV", "0")
+    assert "-hwaccel" not in st.video_cmd(dict(v, enc="hevc_nvenc"), "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
 
 
 def test_with_cpu_encodes_off_a_cpu_encoder_is_refused(monkeypatch):

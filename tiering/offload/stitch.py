@@ -917,7 +917,7 @@ def active_area(path, start, dur, w, h, keys=True):
     # as zeros (an MP4's index hands each zeroed sample to it, an error each) ffmpeg failed the call on its error
     # rate, keyframes alone being few (smoke 1900). The frames in the window are what count
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
-            ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
+            hw_dec() + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
              "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0", "-f", "null", "-"])
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
     if not m:
@@ -1555,8 +1555,7 @@ def qsv_on() -> bool:
 DRM_SYSFS = "/sys/class/drm"
 
 
-def qsv_device_args() -> list:
-    """the QSV device ffmpeg opens first (frames stay in system memory: the encoder uploads them itself)"""
+def intel_node() -> str:
     dev = os.environ.get("TIERING_QSV_DEVICE") or "/dev/dri/renderD128"
     if not os.environ.get("TIERING_QSV_DEVICE"):  # with another vendor's card present the Intel node is not always renderD128
         for v in sorted(glob.glob(DRM_SYSFS + "/renderD*/device/vendor")):
@@ -1566,7 +1565,21 @@ def qsv_device_args() -> list:
                     break
             except OSError:
                 pass
-    return ["-init_hw_device", "qsv=qs:hw,child_device=" + dev]
+    return dev
+
+
+def qsv_device_args() -> list:
+    """the QSV device ffmpeg opens first (frames stay in system memory: the encoder uploads them itself)"""
+    return ["-init_hw_device", "qsv=qs:hw,child_device=" + intel_node()]
+
+
+def hw_dec() -> list:
+    """input options that decode on the Intel GPU (VA-API) into system memory, filters and encoder unchanged. H.264,
+    HEVC and AV1 decoding is exact, so the pictures are the ones the CPU decodes; ffmpeg decodes in software what the
+    GPU cannot. With TIERING_QSV on; TIERING_HWDEC=0 turns it off"""
+    if not qsv_on() or os.environ.get("TIERING_HWDEC", "1") == "0":
+        return []
+    return ["-hwaccel", "vaapi", "-hwaccel_device", intel_node()]
 
 
 def qsv_args(s) -> list:
@@ -2001,8 +2014,8 @@ def grey_frames(path, start, dur, vf=""):
     """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
     (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do"""
     # -max_error_rate 1: a window that ends at a stretch the stub reads as zeros is still read (see active_area)
-    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero", "-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur,
-             "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough",
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] + hw_dec() +
+            ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough",
              "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H),
              "-f", "rawvideo", "-"])
     pts = [float(m) for m in re.findall(rb"pts_time:\s*(-?[0-9.]+)", r.stderr)]
@@ -2341,7 +2354,7 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     qsv = v["enc"].endswith("_qsv")
     svt = v["enc"] == "libsvtav1"
     pf = nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else qsv_pix_fmt(v["pix_fmt"]) if qsv else v["pix_fmt"]
-    a = ["ffmpeg", "-nostdin", "-v", "error", "-y"] + (qsv_device_args() if qsv else []) + [
+    a = ["ffmpeg", "-nostdin", "-v", "error", "-y"] + (qsv_device_args() if qsv else []) + hw_dec() + [
          "-ss", "%.6f" % ss, "-t", "%.6f" % dur, *(src if isinstance(src, list) else ["-i", src]),
          "-map", "0:v:0", "-an", "-sn", "-dn",
          "-vf", video_filter(v),
@@ -3722,6 +3735,7 @@ def same_outside(p1, p2, A, B, skip=()):
 
 
 def ffmpeg_errors(path, ss, dur):
+    # the software decoder on purpose: its error reports are the check (a GPU decoder conceals damage silently)
     r = run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % ss, "-t", "%.3f" % dur, "-i", path,
              "-map", "0:v", "-map", "0:a", "-f", "null", "-"], check=False)
     lines = [x for x in r.stderr.decode("utf-8", "replace").splitlines() if x.strip()]
@@ -3745,7 +3759,7 @@ def junction_frames(orig_p, st_p, t, span=1.5):
 
 
 def ssim_at(p1, p2, t):
-    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-ss", "%.3f" % t, "-i", p1, "-ss", "%.3f" % t, "-i", p2,
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats"] + hw_dec() + ["-ss", "%.3f" % t, "-i", p1] + hw_dec() + ["-ss", "%.3f" % t, "-i", p2,
              "-an", "-sn", "-frames:v", "1", "-lavfi", "[0:v:0][1:v:0]ssim", "-f", "null", "-"], check=False)
     m = re.search(r"SSIM .*All:([0-9.]+)", r.stderr.decode("utf-8", "replace"))
     return float(m.group(1)) if m else None

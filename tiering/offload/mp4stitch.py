@@ -555,7 +555,7 @@ def _enc_cmd(S, qpf, out, bf, lead=0, keyint=-1, tight=False):
 def _dec_cmd(S, ss, n, fps=None, pad=None):
     v = dict(S.v, fps=fps) if fps else S.v  # a copy: S.v is shared by the GOPs encoding side by side
     vf = sx.video_filter(v) + (",pad=%d:%d:%d:%d" % pad if pad else "")
-    return ["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.6f" % max(0.0, ss), "-i", S.repl, "-map", "0:v:0", "-an",
+    return ["ffmpeg", "-nostdin", "-v", "error"] + sx.hw_dec() + ["-ss", "%.6f" % max(0.0, ss), "-i", S.repl, "-map", "0:v:0", "-an",
             "-sn", "-dn", "-vf", vf, "-frames:v", str(n), "-pix_fmt", S.v["pix_fmt"], "-strict", "-1",
             "-f", "yuv4mpegpipe", "-"]
 
