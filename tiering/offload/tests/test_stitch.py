@@ -661,6 +661,25 @@ def test_a_block_outside_its_cluster_is_refused_not_retried():
         st.block_bytes(1, -33533, True, b"key")
 
 
+def test_frame_grid_fits_a_period_a_nanosecond_off_across_a_long_gap():
+    # 12-19 (2186): times drift ~1 ns a frame off 24000/1001; a minute before a 42-min gap and 10 s after
+    # it fit no exact 23.976 grid, but one fitted on both sides gives every frame of the gap within a tick
+    # (2199 on the real file: 955 of 60312 a tick off, the same count)
+    real = DD24 - 1.3
+    ts = [round(k * real / 1e6) for k in range(62000)]
+    seen = ts[:1440] + ts[61700:61940]
+    assert st.grid_fit(seen, DD24, 1e6) is None
+    fit = st.frame_grid(seen, [DD24], 1e6)
+    got = st.grid_ticks(fit, 1e6, ts[1440], ts[61700])
+    assert len(got) == 60260 and max(abs(a - b) for a, b in zip(got, ts[1440:61700])) <= 1
+
+
+def test_frame_grid_still_refuses_a_rate_change():
+    ts = [round(k * DD24 / 1e6) for k in range(1440)]
+    ts += [ts[-1] + round(k * 1e9 / 25 / 1e6) for k in range(1, 240)]
+    assert st.frame_grid(ts, [DD24], 1e6) is None
+
+
 def test_grid_fit_refuses_a_rate_change():
     ts = [round(k * DD24 / 1e6) for k in range(100)]
     ts += [ts[-1] + round(k * 1e9 / 30 / 1e6) for k in range(1, 100)]

@@ -2459,6 +2459,27 @@ def grid_fit(times, dd, sc):
     return ((lo + hi) / 2, dd) if lo <= hi else None
 
 
+def frame_grid(times, periods, sc):
+    """grid_fit with the first of these periods (ns) that fits, else with a period fitted on the times
+    themselves when it is within a millionth of the first. 12-19 (2186): a muxer whose times drift a
+    nanosecond a frame off 24000/1001 (0.04 ms every 20 min) fits each side of a 42-min gap alone but no
+    exact grid over both; every cue inside the gap still has to land on the grid found."""
+    for dd in periods:
+        fit = grid_fit(times, dd, sc)
+        if fit:
+            return fit
+    ts = sorted(set(times))
+    if not periods or len(ts) < 3:
+        return None
+    ks = [round((t - ts[0]) * sc / periods[0]) for t in ts]
+    if len(set(ks)) != len(ks):
+        return None  # two frames a period apart at most: not one rate
+    mk, mt = sum(ks) / len(ks), sum(t - ts[0] for t in ts) * sc / len(ts)
+    den = sum((k - mk) ** 2 for k in ks)
+    dd = sum((k - mk) * ((t - ts[0]) * sc - mt) for k, t in zip(ks, ts)) / den if den else 0
+    return grid_fit(ts, dd, sc) if dd and abs(dd / periods[0] - 1) < 1e-6 else None
+
+
 def grid_ticks(fit, sc, lo, hi):
     """the grid's tick times in [lo, hi)"""
     ph, dd = fit
@@ -2560,10 +2581,8 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
     fit = None
     # 12-13: a 24 fps file with a 24000/1001 header and a 42 ms DefaultDuration (its ms times step 42, 42, 41)
     sf = std_fps(mean_period(vbefore, sc))
-    for dd in ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []) + ([float(NS / sf)] if sf else []):
-        fit = grid_fit(vbefore + [t for t, _d in after_v], dd, sc)
-        if fit:
-            break
+    fit = frame_grid(vbefore + [t for t, _d in after_v],
+                     ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []) + ([float(NS / sf)] if sf else []), sc)
     if not fit:
         raise OrigRefuse("the frames around the gap do not follow one constant rate")
     on = set(grid_ticks(fit, sc, ivt[0], end_t + 1))
