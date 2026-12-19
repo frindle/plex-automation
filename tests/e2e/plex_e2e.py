@@ -1611,7 +1611,9 @@ def sc_l():
     (longest wait a viewer may see after the start, default 5), E2E_L_DIRECT (1: stream copy, the
     default; 0: a re-encode), E2E_L_WHOLE_S (how long to wait for the row to be whole after, default
     2400), E2E_L_ORIGINAL (a copy of the file before the offload: the seam's decode may give only the
-    errors that its own does too). Then the alerts, the row's events and a full decode of the seam."""
+    errors that its own does too), E2E_L_SOURCE (torrent: the row's verified torrent copy must bring the
+    stretch, so the torrent starts, no rebuild runs and the file is byte-identical to the release after).
+    Then the alerts, the row's events and a full decode of the seam."""
     scn = "L"
     plex = Plex()
     id = os.environ.get("E2E_L_ID") or try_id()
@@ -1742,7 +1744,12 @@ def sc_l():
             say("INFO", scn, f"{what}, all ahead of the viewer: playback passed the stretch with no stall "
                 f"over {max_stall:.0f}s")
     al = alert_kinds_since(t0)
-    check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
+    tor = os.environ.get("E2E_L_SOURCE") == "torrent"
+    if tor:
+        check(scn, "torrent_started" in event_kinds(id, t0), "the row's torrent copy started")
+        check(scn, not al.get("live_rebuild_started"), f"no rebuild ran: the torrent brought the stretch (alerts: {al or 'none'})")
+    else:
+        check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
     check(scn, not al.get("live_rebuild_failed"), "no live_rebuild_failed alert")
     whole_by = time.time() + _whole_wait(al.get("live_rebuild_failed"))
     r = row_of(id)
@@ -1753,6 +1760,8 @@ def sc_l():
                  f"{time.time() - t0:.0f}s after the start)"):
         _end(scn, id, t0, ev0)
         return
+    if tor and row.get("sha256"):
+        check(scn, _local_sha(r, 0, r["size"]) == row["sha256"], "the file is byte-identical to the release (sha256)")
     n, first = _decode_errors(r["lib_path"], from_s - 20, (to_s - from_s) + 40, os.environ.get("E2E_L_ORIGINAL"))
     check(scn, n == 0, f"a full decode of the seam ({from_s - 20:.0f}s to {to_s + 20:.0f}s) is clean "
           f"({'not run: ' + first if n is None else str(n) + ' error line(s)'}{': ' + first if n else ''})")
