@@ -32,8 +32,8 @@ def rel(n, score=0, size=1, name="Remux-2160p", res=2160, proto="usenet", title=
 
 
 class Radarr:
-    def __init__(self, movies, releases=None, dr=""):
-        self.movies, self.releases, self.dr = movies, releases or {}, dr
+    def __init__(self, movies, releases=None, dr="", mi=None):
+        self.movies, self.releases, self.dr, self.mi = movies, releases or {}, dr, mi or {}
         self.searched = []
 
     def get(self, path, **kw):
@@ -43,7 +43,7 @@ class Radarr:
             fid = int(path.rsplit("/", 1)[1])
             for m in self.movies:
                 if m["movieFile"]["id"] == fid:
-                    return {**m["movieFile"], "mediaInfo": {"videoDynamicRangeType": self.dr}}
+                    return {**m["movieFile"], "mediaInfo": {"videoDynamicRangeType": self.dr, **self.mi}}
         assert path == "/api/v3/release"
         self.searched.append(kw["movieId"])
         return self.releases.get(kw["movieId"], [])
@@ -262,3 +262,42 @@ def test_fetch_sends_newznab_user_agent(world, monkeypatch):
     monkeypatch.setattr(bb.urllib.request, "urlopen", fake)
     assert bb._fetch("https://indexer.invalid/api?t=get") == b"<nzb/>"
     assert seen["ua"] == bb.newznab.USER_AGENT
+
+
+ATMOS = {"audioCodec": "TrueHD Atmos", "audioChannels": 7.1}
+
+
+def test_keep_picks_webdl_that_loses_nothing(world):
+    r = Radarr([movie(1, 10)], {1: [
+        rel("a", 9, size=10, name="WEBDL-2160p", title="X.2160p.WEB-DL.TrueHD.7.1-G"),  # loses Atmos
+        rel("b", 1, size=10, name="WEBDL-2160p", title="X.2160p.WEB-DL.TrueHD.7.1.Atmos-G"),
+        rel("c", 9, size=10, name="WEBDL-2160p", title="X.2160p.WEB-DL.TrueHD.7.1.Atmos-G", proto="torrent")]},
+        mi=ATMOS)
+    world.row(1)
+    assert world.go(r, "--apply", "--keep") == 0
+    assert world.fetched == ["http://x/%s/b" % MARK]
+    assert world.calls[0][world.calls[0].index("--movie-id") + 1] == "1"
+    assert world.sidecar["sceneName"] == "X.2160p.WEB-DL.TrueHD.7.1.Atmos-G"
+    assert world.st()["r0-m1"]["status"] == "done"
+
+
+def test_keep_records_no_keep(world):
+    r = Radarr([movie(1, 10)], {1: [rel("a", 9, size=10, name="WEBDL-2160p", title="X.2160p.WEB-DL.DDP5.1-G"),
+                                   rel("b", 9, size=10, name="WEBDL-1080p", res=1080, title="X.1080p.WEB-DL.TrueHD.7.1.Atmos")]},
+               mi=ATMOS)
+    world.row(1)
+    world.go(r, "--keep")
+    assert world.fetched == [] and world.calls == []
+    e = world.st()["r0-m1"]
+    assert (e["status"], e["why"]) == ("no_keep", "no usenet copy keeps every axis")
+    assert bb._skip(e, False, datetime.now(timezone.utc))
+    assert not bb._skip(e, False, datetime.now(timezone.utc) + bb.RETRY_AFTER + timedelta(days=1))
+
+
+def test_remux_file_is_candidate_only_in_keep_mode(world):
+    r = Radarr([movie(1, 10, name="Remux-2160p")], {1: [rel("a", size=10, name="WEBDL-2160p", title="X.2160p.WEB-DL")]})
+    world.row(1)
+    world.go(r)
+    assert r.searched == []
+    world.go(r, "--keep")
+    assert r.searched == [1]

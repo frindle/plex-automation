@@ -1,7 +1,11 @@
 """Walk the Radarr library and upgrade offloaded movies to usenet Remux releases with offload.born.
-`python -m offload.born_batch [--radarr I] [--limit K] [--apply] [--local] [--state PATH]`
+`python -m offload.born_batch [--radarr I] [--limit K] [--apply] [--local] [--keep] [--state PATH]`
 --local also takes movies whose file is local (a whole row): born swaps it for the offloaded Remux
 and keeps the local original for the grace days.
+
+--keep takes any usenet copy that loses nothing against our file (pickrules.judge: resolution,
+channels, lossless, Atmos, HDR/DV, cut, English audio, no hardsub, not smaller), Remux or not, and
+also movies whose file is already a Remux, so the movie can be offloaded without a whole download.
 
 Per movie (smallest file first): the interactive search is filtered to usenet Remux of the file's
 resolution that carry every HDR feature the file has; the best three by score are read as NZBs only,
@@ -21,7 +25,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from . import born, newznab, paths, register as reg
+from . import born, newznab, paths, pickrules, register as reg
 
 log = logging.getLogger(__name__)
 RETRY_AFTER = timedelta(days=14)
@@ -72,7 +76,7 @@ def _skip(entry, apply, now):
     s = (entry or {}).get("status")
     if s == "done":
         return True
-    if s in ("refused", "no_remux"):
+    if s in ("refused", "no_remux", "no_keep"):
         try:
             return now - datetime.fromisoformat(entry["at"]) < RETRY_AFTER
         except (KeyError, ValueError):
@@ -89,6 +93,30 @@ def _pick(c, m, need, res):
     return rx[:3]
 
 
+def _pick_keep(c, m, rec):
+    """The (at most 3) usenet releases that lose no axis of our file, most gains first."""
+    out = []
+    for r in c.get("/api/v3/release", movieId=m["id"]) or []:
+        if r.get("protocol") != "usenet":
+            continue
+        rel = [r["title"], qual(r).get("resolution") or 0, r.get("size") or 0]
+        lost, unk, gained = pickrules.judge(rec, rel, newznab.edition_of, newznab.language_tags)
+        if not lost and not unk:
+            out.append((len(gained), r))
+    out.sort(key=lambda x: (-x[0], -(x[1].get("customFormatScore") or 0), -(x[1].get("size") or 0)))
+    return [r for _, r in out[:3]]
+
+
+def _own_rec(m, f):
+    name = f.get("sceneName") or os.path.splitext(os.path.basename(f.get("relativePath") or f["path"]))[0]
+    mi = f.get("mediaInfo") or {}
+    return {"title": m["title"], "name": name, "size": f["size"], "res": qual(f).get("resolution"),
+            "cut": sorted(newznab.edition_of(name, m["title"])),
+            "lang": sorted(newznab.language_tags(name, m["title"])),
+            "ours": {k: mi.get(k) for k in ("audioCodec", "audioChannels", "audioLanguages",
+                                            "videoDynamicRangeType", "videoDynamicRange")}}
+
+
 def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, clock=time.monotonic) -> int:
     ap = argparse.ArgumentParser(prog="offload.born_batch", description=__doc__.split("\n")[0])
     ap.add_argument("--radarr", type=int, help="index in RADARR_URL; default every instance")
@@ -96,6 +124,8 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
     ap.add_argument("--apply", action="store_true", help="import for real; default is a dry run")
     ap.add_argument("--state", help="default: born-batch.json next to the tiering db")
     ap.add_argument("--local", action="store_true", help="also local (whole) rows, not only offloaded ones")
+    ap.add_argument("--keep", action="store_true",
+                    help="pick any usenet copy that loses nothing against our file, not only a Remux")
     ap.add_argument("--max-fails", type=int, default=3, help="stop after N consecutive failed movies")
     ap.add_argument("--max-minutes", type=float, default=50, help="stop starting movies after M minutes")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
@@ -128,7 +158,7 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
         return 2
     fetch = fetch or _fetch
     run_born = run_born or (lambda a: born.main(a, env=env))
-    n = dict(imported=0, picked=0, refused=0, no_remux=0, failed=0, skipped=0)
+    n = dict(imported=0, picked=0, refused=0, no_remux=0, no_keep=0, failed=0, skipped=0)
     start, fails, rc = clock(), 0, 0
 
     def record(key, status, why, nzb=None):
@@ -149,7 +179,8 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
             cands = []
             for m in c.get("/api/v3/movie") or []:
                 f = m.get("movieFile") or {}
-                if not m.get("hasFile") or not f.get("path") or "remux" in (qual(f).get("name") or "").lower():
+                if not m.get("hasFile") or not f.get("path") or (
+                        not args.keep and "remux" in (qual(f).get("name") or "").lower()):
                     continue
                 row = db.execute("SELECT id, state FROM files WHERE lib_path=?",
                                  (reg.map_path(f["path"], pairs),)).fetchone()
@@ -192,8 +223,9 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                     rels = [None]  # reuse: no search
                     nzb = prior["nzb"]
                 else:
-                    rels = _pick(c, m, need, res)
-                status, why = "no_remux", "no matching usenet Remux"
+                    rels = _pick_keep(c, m, _own_rec(m, f)) if args.keep else _pick(c, m, need, res)
+                status, why = ("no_keep", "no usenet copy keeps every axis") if args.keep \
+                    else ("no_remux", "no matching usenet Remux")
                 refused = False
                 for r in rels:
                     if r is not None:
@@ -238,8 +270,8 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                 log.error("born_batch: %d failures in a row, stopping", fails)
                 rc, stop = 1, True
                 break
-    log.info("born_batch: imported=%d picked=%d refused=%d no_remux=%d failed=%d skipped=%d",
-             n["imported"], n["picked"], n["refused"], n["no_remux"], n["failed"], n["skipped"])
+    log.info("born_batch: imported=%d picked=%d refused=%d no_remux=%d no_keep=%d failed=%d skipped=%d",
+             n["imported"], n["picked"], n["refused"], n["no_remux"], n["no_keep"], n["failed"], n["skipped"])
     return rc
 
 
