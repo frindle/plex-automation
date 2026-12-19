@@ -84,10 +84,25 @@ def _skip(entry, apply, now):
     return s == "picked" and not apply  # a dry run has nothing more to say about a pick
 
 
+YEAR = re.compile(r"(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])")
+
+
+def _listed(c, m):
+    """Radarr's usenet listings that are this movie: an indexer may file another film under its id
+    (12-19: "Once (2007)" was offered for a Taylor Swift concert)."""
+    alts = [a.get("title") for a in m.get("alternateTitles") or [] if a.get("title")]
+
+    def same(t):  # a name with no year at all ("TMZ.Investigates...1080p") must be the exact title
+        return (newznab.title_matches(t, m["title"], m.get("year"), alt_titles=alts, year_slack=1)
+                or not YEAR.search(t) and newznab.title_matches(t, m["title"], alt_titles=alts))
+    return [r for r in c.get("/api/v3/release", movieId=m["id"]) or []
+            if r.get("protocol") == "usenet" and same(r.get("title") or "")]
+
+
 def _pick(c, m, need, res):
     """The (at most 3) releases to try, best score first."""
-    rels = c.get("/api/v3/release", movieId=m["id"]) or []
-    rx = [r for r in rels if r.get("protocol") == "usenet" and "remux" in (qual(r).get("name") or "").lower()
+    rels = _listed(c, m)
+    rx = [r for r in rels if "remux" in (qual(r).get("name") or "").lower()
           and qual(r).get("resolution") == res and need <= rel_has(r)]
     rx.sort(key=lambda r: (-(r.get("customFormatScore") or 0), -(r.get("size") or 0)))
     return rx[:3]
@@ -97,7 +112,7 @@ def _pick_keep(c, m, rec):
     """The (at most 3) usenet releases that lose no axis of our file, most gains first, and why none
     when it is empty. While our own release is still listed the row offloads as it is, so only a copy
     that gains something is worth a swap."""
-    rels = [r for r in c.get("/api/v3/release", movieId=m["id"]) or [] if r.get("protocol") == "usenet"]
+    rels = _listed(c, m)
     own = (rec.get("name") or "").lower()
     listed = any((r.get("title") or "").lower() == own for r in rels)
     out = []
