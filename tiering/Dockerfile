@@ -23,7 +23,7 @@ RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then \
  && apt-get update \
  && apt-get install -y --no-install-recommends fuse3 ca-certificates ffmpeg x264 x265 $qsv \
  && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir blake3 numpy
+RUN pip install --no-cache-dir blake3 numpy deluge-client==1.10.2
 
 # vopenc: the AVI rebuild's MPEG-4 Part 2 encoder with forced frame types; built apart so the base image gains no compiler
 FROM python:3.15-slim AS vopenc

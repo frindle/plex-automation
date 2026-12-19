@@ -1,0 +1,435 @@
+"""The torrent twin: bencode, matching by piece hashes, seeding the held bytes, the reader."""
+import dataclasses
+import errno
+import hashlib
+import json
+import random
+
+import pytest
+
+from tiering.offload import state as st
+from tiering.offload import torrent as tt
+
+PL = 256 * 1024
+MIB = 1024 * 1024
+
+
+def benc(o):
+    if isinstance(o, int):
+        return b"i%de" % o
+    if isinstance(o, str):
+        o = o.encode()
+    if isinstance(o, bytes):
+        return b"%d:%s" % (len(o), o)
+    if isinstance(o, list):
+        return b"l" + b"".join(benc(x) for x in o) + b"e"
+    return b"d" + b"".join(benc(k) + benc(v) for k, v in sorted(
+        (k.encode() if isinstance(k, str) else k, v) for k, v in o.items())) + b"e"
+
+
+def blob(n, seed=1):
+    return random.Random(seed).randbytes(n)
+
+
+def make_torrent(name, files, pl=PL):
+    """files: [(path parts, bytes)]; one file with no dir -> a single-file torrent."""
+    data = b"".join(d for _, d in files)
+    pieces = b"".join(hashlib.sha1(data[i:i + pl]).digest() for i in range(0, len(data), pl))
+    info = {"name": name, "piece length": pl, "pieces": pieces}
+    if len(files) == 1 and files[0][0] is None:
+        info["length"] = len(data)
+    else:
+        info["files"] = [{"length": len(d), "path": list(p)} for p, d in files]
+    return benc({"announce": "http://t/a", "info": info}), benc(info), data
+
+
+def cfg_for(tmp_path, **kw):
+    return tt.Cfg(torrent_dir=str(tmp_path / "torrents"), save_dir_local=str(tmp_path / "dl"),
+                  save_dir_deluge="/data/dl", search_gap_s=0, **kw)
+
+
+def reader_of(data):
+    return lambda off, n: data[off:off + n]
+
+
+def res(title, size, link="l", seeders=1):
+    return tt.Result(title, size, link, seeders, "TL")
+
+
+# --- bencode ---
+
+def test_parse_single_and_multi(tmp_path):
+    d = blob(3 * PL + 100)
+    raw, info, _ = make_torrent("movie.mkv", [(None, d)])
+    m = tt.parse_torrent(raw)
+    assert m.info_hash == hashlib.sha1(info).hexdigest()
+    assert m.files == [tt.TFile(("movie.mkv",), len(d), 0)] and m.total == len(d)
+    assert len(m.pieces) == 4 * 20 and m.single
+    a, b = blob(1000, 2), blob(PL + 5, 3)
+    raw, info, _ = make_torrent("Show", [(("a.nfo",), a), (("sub", "b.mkv"), b)])
+    m = tt.parse_torrent(raw)
+    assert [f.offset for f in m.files] == [0, 1000] and m.files[1].path == ("sub", "b.mkv")
+    assert m.info_hash == hashlib.sha1(info).hexdigest() and not m.single
+    assert tt.bdecode(b"d1:ai1e1:bl1:xee") == {b"a": 1, b"b": [b"x"]}
+
+
+def test_info_hash_uses_raw_bytes_not_a_reencode():
+    d = blob(PL)
+    raw, info, _ = make_torrent("m.mkv", [(None, d)])
+    # same info dict with the keys out of order: re-encoding would change the hash
+    odd = (b"d4:infod" + b"6:lengthi%de4:name5:m.mkv12:piece lengthi%de6:pieces20:%s" % (
+        len(d), PL, hashlib.sha1(d).digest()) + b"ee")
+    assert tt.parse_torrent(odd).info_hash == hashlib.sha1(odd[7:-1]).hexdigest()
+    assert raw
+
+
+@pytest.mark.parametrize("raw", [
+    b"", b"garbage", b"i12", b"d3:abe", b"5:ab", b"le" + b"x", b"d1:ai1ee" + b"e",
+    b"de", b"d4:infod4:name1:xee", b"l" * 100,
+])
+def test_malformed_is_value_error(raw):
+    with pytest.raises(ValueError):
+        tt.parse_torrent(raw)
+
+
+def test_unsafe_names_rejected():
+    raw, _, _ = make_torrent("Show", [(("..", "x.mkv"), blob(PL))])
+    with pytest.raises(ValueError):
+        tt.parse_torrent(raw)
+
+
+# --- matching ---
+
+ROW_NAME = "The.Hunger.Games.2012.2160p.UHD.BluRay.TrueHD.7.1.HDR.x265-CtrlHD"
+
+
+def _setup(tmp_path, n=6 * PL + 123, name=ROW_NAME + ".mkv"):
+    d = blob(n)
+    raw, _, _ = make_torrent(name, [(None, d)])
+    have = [(0, 3 * PL), (n - 2 * PL, n)]
+    row = {"id": "r1", "size": n, "release_name": ROW_NAME}
+    return d, raw, have, row
+
+
+def test_exact_title_accepted_and_saved(tmp_path):
+    d, raw, have, row = _setup(tmp_path)
+    cfg = cfg_for(tmp_path)
+    queries = []
+
+    def search(c, q):
+        queries.append(q)
+        return [res("Other.Thing", len(d)), res(ROW_NAME.lower(), len(d), "good")]
+
+    tw = tt.find_twin(cfg, row, reader_of(d), have, search=search, fetch=lambda c, link: raw)
+    assert queries == [ROW_NAME]
+    assert tw["info_hash"] == tt.parse_torrent(raw).info_hash
+    assert tw["verified"] == 3 + 2  # 3 head pieces; 2 tail pieces, the last one short
+    assert tw["file_path"] == [ROW_NAME + ".mkv"] and tw["file_offset"] == 0
+    assert tw["num_pieces"] == 7 and tw["multi"] is False
+    with open(tw["torrent_file"], "rb") as f:
+        assert f.read() == raw
+
+
+def test_mismatched_piece_rejected(tmp_path):
+    d, raw, have, row = _setup(tmp_path)
+    bad = bytearray(d)
+    bad[PL + 7] ^= 1
+    tw = tt.find_twin(cfg_for(tmp_path), row, reader_of(bytes(bad)), have,
+                      search=lambda c, q: [res(ROW_NAME, len(d))], fetch=lambda c, link: raw)
+    assert tw is None
+
+
+def test_too_little_held_rejected(tmp_path):
+    d, raw, _, row = _setup(tmp_path)
+    tw = tt.find_twin(cfg_for(tmp_path), row, reader_of(d), [(0, 2 * PL)],
+                      search=lambda c, q: [res(ROW_NAME, len(d))], fetch=lambda c, link: raw)
+    assert tw is None
+
+
+def test_fallback_by_title_and_year_with_size_filter(tmp_path):
+    n = 5 * PL
+    d = blob(n)
+    raw, _, _ = make_torrent("Fatman.2020.1080p.WEB-DL.mkv", [(None, d)])
+    row = {"id": "r2", "size": n, "release_name": "Fatman (2020) WEBDL-1080p"}
+    queries = []
+
+    def search(c, q):
+        queries.append(q)
+        if q == row["release_name"]:
+            return []
+        return [res("Fatman.2020.small", n - 1, "small", 99), res("Fatman.2020.huge", n * 2, "huge", 99),
+                res("Fatman.2020.1080p", n + 10, "ok", 1)]
+
+    got = []
+
+    def fetch(c, link):
+        got.append(link)
+        return raw
+
+    tw = tt.find_twin(cfg_for(tmp_path), row, reader_of(d), [(0, n)], search=search, fetch=fetch)
+    assert queries == ["Fatman (2020) WEBDL-1080p", "fatman 2020"]
+    assert got == ["ok"] and tw["verified"] == 5
+
+
+def test_multifile_second_file_unaligned(tmp_path):
+    a, b = blob(PL + 1000, 5), blob(4 * PL + 77, 6)
+    raw, _, _ = make_torrent("Pack", [(("a.nfo",), a), (("b.mkv",), b)])
+    row = {"id": "r3", "size": len(b), "release_name": "Pack"}
+    tw = tt.find_twin(cfg_for(tmp_path), row, reader_of(b), [(0, len(b))],
+                      search=lambda c, q: [res("Pack", len(b))], fetch=lambda c, link: raw)
+    assert tw["file_index"] == 1 and tw["file_offset"] == len(a) and tw["multi"]
+    assert tw["verified"] == 4  # pieces 2..5; piece 1 straddles into the first file
+    assert tw["file_path"] == ["b.mkv"]
+
+
+# --- seeding the held bytes ---
+
+def _twin(d, name="m.mkv", multi=False, path=None):
+    return {"name": name, "file_path": path or [name], "file_length": len(d), "multi": multi}
+
+
+def test_seed_file_writes_held_ranges_only(tmp_path):
+    cfg = cfg_for(tmp_path)
+    d = blob(3 * MIB)
+    p = tt.seed_file(cfg, _twin(d), reader_of(d), [(0, 100), (3 * MIB - 50, 3 * MIB)])
+    assert p == str(tmp_path / "dl" / "m.mkv")
+    got = open(p, "rb").read()
+    assert len(got) == len(d) and got[:100] == d[:100] and got[-50:] == d[-50:]
+    assert got[100:-50] == bytes(len(d) - 150)
+
+
+def test_seed_file_multifile_path_and_no_clobber(tmp_path):
+    cfg = cfg_for(tmp_path)
+    d = blob(1000)
+    tw = _twin(d, "Pack", True, ["sub", "b.mkv"])
+    p = tt.seed_file(cfg, tw, reader_of(d), [(0, 1000)])
+    assert p == str(tmp_path / "dl" / "Pack" / "sub" / "b.mkv")
+    other = bytearray(open(p, "rb").read())
+    other[500:] = b"\0" * 500
+    other[10] ^= 0xFF  # differing data in the first half
+    open(p, "wb").write(other)
+    tt.seed_file(cfg, tw, reader_of(d), [(0, 1000)])
+    assert open(p, "rb").read() == bytes(other)  # nothing overwritten: the one range is not all zero
+
+
+# --- reader ---
+
+class FakeDeluge:
+    def __init__(self, status=None):
+        self.s, self.calls, self.added = status, 0, []
+
+    def status(self, tid, keys):
+        self.calls += 1
+        return self.s or {}
+
+    def add(self, raw, opts=None):
+        self.added.append(raw)
+        self.s = self.s or {"state": "Downloading"}
+        return "x"
+
+
+def _reader_setup(tmp_path, pieces, **extra):
+    d = blob(4 * PL)
+    cfg = cfg_for(tmp_path)
+    tw = {"name": "m.mkv", "file_path": ["m.mkv"], "file_offset": 0, "piece_length": PL,
+          "file_length": len(d), "multi": False}
+    (tmp_path / "dl").mkdir()
+    (tmp_path / "dl" / "m.mkv").write_bytes(d)
+    dl = FakeDeluge({"pieces": pieces, "progress": 50, "state": "Downloading",
+                     "save_path": "/data/dl", **extra})
+    t = [0.0]
+    return d, dl, tt.TorrentReader(dl, cfg, {"ih": tw}, clock=lambda: t[0]), t
+
+
+def test_reader_reads_complete_pieces_only(tmp_path):
+    d, dl, r, _ = _reader_setup(tmp_path, [3, 3, 0, 3])
+    assert r.read_range("torrent:ih", 10, PL) == d[10:10 + PL]  # pieces 0 and 1
+    with pytest.raises(tt.NotYet) as e:
+        r.read_range("torrent:ih", PL, PL + 1)  # reaches piece 2
+    assert e.value.errno == errno.EAGAIN
+    with pytest.raises(tt.NotYet):
+        r.read_range("torrent:other", 0, 1)
+
+
+def test_reader_pieces_none_seeding_and_cache(tmp_path):
+    d, dl, r, t = _reader_setup(tmp_path, None, state="Seeding")
+    assert r.read_range("torrent:ih", 0, len(d)) == d
+    r.read_range("torrent:ih", 5, 5)
+    assert dl.calls == 1
+    t[0] += 1.5
+    r.read_range("torrent:ih", 5, 5)
+    assert dl.calls == 2
+    dl.s = {"pieces": None, "progress": 10, "state": "Downloading", "save_path": "/data/dl"}
+    t[0] += 2
+    with pytest.raises(tt.NotYet):
+        r.read_range("torrent:ih", 0, 1)
+    dl.s = {}
+    t[0] += 2
+    with pytest.raises(tt.NotYet):  # not in the session
+        r.read_range("torrent:ih", 0, 1)
+
+
+def test_reader_short_file_is_not_yet(tmp_path):
+    d, dl, r, _ = _reader_setup(tmp_path, [3, 3, 3, 3])
+    (tmp_path / "dl" / "m.mkv").write_bytes(d[:100])
+    with pytest.raises(tt.NotYet):
+        r.read_range("torrent:ih", 0, 200)
+
+
+def test_remote_path():
+    assert tt.parse_remote(tt.remote_path("abc")) == "abc" and tt.parse_remote("nzb:x") is None
+
+
+# --- ensure_started, seed_done, kv ---
+
+def test_ensure_started_idempotent(tmp_path):
+    db = st.open_db(str(tmp_path / "s.db"))
+    d = blob(2 * PL)
+    raw, _, _ = make_torrent("m.mkv", [(None, d)])
+    cfg = cfg_for(tmp_path)
+    tf = tmp_path / "x.torrent"
+    tf.write_bytes(raw)
+    tw = dict(_twin(d), info_hash="ih", torrent_file=str(tf))
+    dl = FakeDeluge()
+    assert tt.ensure_started(db, cfg, "r1", tw, dl, reader_of(d), [(0, PL)])
+    assert tt.ensure_started(db, cfg, "r1", tw, dl, reader_of(d), [(0, PL)])
+    assert dl.added == [raw]
+    assert st.kv_get(db, "torrent:started:r1")["info_hash"] == "ih"
+    assert [e["kind"] for e in st.events(db, "r1")] == ["torrent_started"]
+    dl.s = None  # Deluge lost it: added again
+    assert tt.ensure_started(db, cfg, "r1", tw, dl, reader_of(d), [(0, PL)])
+    assert len(dl.added) == 2
+
+
+def test_ensure_started_failure_returns_false(tmp_path):
+    db = st.open_db(str(tmp_path / "s.db"))
+    tw = dict(_twin(b"x" * 10), info_hash="ih", torrent_file=str(tmp_path / "missing"))
+    assert not tt.ensure_started(db, cfg_for(tmp_path), "r1", tw, FakeDeluge(), reader_of(b""), [])
+
+
+def test_seed_done():
+    cfg = tt.Cfg()
+    limit = 21 * 86400 + 43200
+    assert not tt.seed_done({"progress": 100, "ratio": 0.5, "seeding_time": limit - 1}, cfg)
+    assert tt.seed_done({"progress": 100, "ratio": 1.0, "seeding_time": 0}, cfg)
+    assert tt.seed_done({"progress": 100, "ratio": 0.0, "seeding_time": limit}, cfg)
+    assert not tt.seed_done({"progress": 99.9, "ratio": 5, "seeding_time": limit}, cfg)
+    assert not tt.seed_done({"progress": 100}, cfg) and not tt.seed_done({}, cfg)
+
+
+def test_kv_helpers(tmp_path):
+    db = st.open_db(str(tmp_path / "s.db"))
+    assert tt.twin_of(db, "a") is None and tt.search_due(db, "a", 1e9)
+    tt.set_twin(db, "a", {"info_hash": "h"})
+    assert tt.twin_of(db, "a") == {"info_hash": "h"}
+    tt.mark_no_twin(db, "b")
+    ts = st.kv_get(db, "torrent:none:b")
+    assert not tt.search_due(db, "b", ts + 100)
+    assert tt.search_due(db, "b", ts + 7 * 86400)
+
+
+# --- Deluge wrapper ---
+
+class FakeClient:
+    def __init__(self, fail=None, add_result="ih"):
+        self.log, self.fail, self.add_result = [], fail, add_result
+
+    def connect(self):
+        self.log.append("connect")
+
+    def call(self, m, *a):
+        self.log.append(m)
+        if self.fail and m == self.fail[0]:
+            raise self.fail[1]
+        return self.add_result if m == "core.add_torrent_file" else None
+
+
+def test_deluge_add_already_in_session_and_label_failure(tmp_path):
+    raw, _, _ = make_torrent("m.mkv", [(None, blob(PL))])
+    ih = tt.parse_torrent(raw).info_hash
+    c = FakeClient(add_result=None)
+    dl = tt.Deluge(cfg_for(tmp_path), client_factory=lambda cfg: c)
+    assert dl.add(raw) == ih
+    assert "label.set_torrent" in c.log
+    c = FakeClient(fail=("core.add_torrent_file", Exception("Torrent already in session")))
+    assert tt.Deluge(cfg_for(tmp_path), client_factory=lambda cfg: c).add(raw) == ih
+    c = FakeClient(fail=("label.set_torrent", Exception("boom")))
+    assert tt.Deluge(cfg_for(tmp_path), client_factory=lambda cfg: c).add(raw) == "ih"
+
+
+def test_deluge_reconnects_once(tmp_path):
+    clients = []
+
+    def factory(cfg):
+        c = FakeClient(fail=("core.get_torrent_status", ConnectionResetError()) if not clients else None)
+        clients.append(c)
+        return c
+
+    dl = tt.Deluge(cfg_for(tmp_path), client_factory=factory)
+    assert dl.status("ih", ["state"]) == {}
+    assert len(clients) == 2
+
+
+# --- config and Jackett ---
+
+def test_load_cfg(tmp_path, monkeypatch):
+    p = tmp_path / "t.json"
+    assert tt.load_cfg(str(p)) is None
+    p.write_text("{not json")
+    assert tt.load_cfg(str(p)) is None
+    p.write_text(json.dumps({"enabled": False}))
+    assert tt.load_cfg(str(p)) is None
+    p.write_text(json.dumps({"enabled": True, "label": "x", "bogus": 1}))
+    c = tt.load_cfg(str(p))
+    assert c.label == "x" and c.deluge_port == 58846
+    monkeypatch.setenv("TIERING_TORRENT_FILE", str(p))
+    assert tt.load_cfg() == c
+    assert dataclasses.is_dataclass(c)
+
+
+XML = """<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:torznab="http://torznab.com/schemas/2015/feed" version="2.0"><channel>
+<item><title>Fatman.2020.1080p</title><jackettindexer id="tl">TorrentLeech</jackettindexer>
+<link>http://j/dl/1?x=y</link><size>1234</size>
+<torznab:attr name="seeders" value="7"/></item>
+<item><title>No.Link</title><size>5</size></item>
+<item><title>Bare</title><link>http://j/dl/2</link><size>9</size></item>
+</channel></rss>"""
+
+
+def test_search_parses_and_throttles(tmp_path, monkeypatch):
+    key = tmp_path / "ServerConfig.json"
+    key.write_bytes(b"\xef\xbb\xbf" + json.dumps({"APIKey": "SECRET"}).encode())
+    cfg = tt.Cfg(jackett_config=str(key), search_gap_s=30)
+    urls, slept, now = [], [], [1000.0]
+    monkeypatch.setattr(tt, "_clock", lambda: now[0])
+    monkeypatch.setattr(tt, "_sleep", lambda s: (slept.append(s), now.__setitem__(0, now[0] + s)))
+    monkeypatch.setattr(tt, "_last_search", -1e18)
+
+    def get(url, timeout):
+        urls.append(url)
+        return XML.encode()
+
+    out = tt.search(cfg, "Fatman 2020", get=get)
+    assert out == [tt.Result("Fatman.2020.1080p", 1234, "http://j/dl/1?x=y", 7, "TorrentLeech"),
+                   tt.Result("Bare", 9, "http://j/dl/2", 0, "")]
+    assert "t=search" in urls[0] and "q=Fatman+2020" in urls[0] and "apikey=SECRET" in urls[0]
+    assert slept == []
+    now[0] += 10
+    tt.search(cfg, "again", get=get)
+    assert slept == [20.0]
+
+
+def test_failures_do_not_leak_the_key(tmp_path):
+    key = tmp_path / "k.json"
+    key.write_text(json.dumps({"APIKey": "SECRET"}))
+    cfg = tt.Cfg(jackett_config=str(key), search_gap_s=0)
+
+    def get(url, timeout):
+        raise RuntimeError(url)
+
+    with pytest.raises(OSError) as e:
+        tt.search(cfg, "q", get=get)
+    assert "SECRET" not in str(e.value)
+    with pytest.raises(ValueError):
+        tt.fetch_torrent(cfg, "l", get=lambda u, t: b"x" * (tt.MAX_FETCH + 1))
