@@ -59,6 +59,21 @@ def test_read_errors_over_the_span_still_fail_the_row(env, monkeypatch):
     assert row(env)["state"] == "failed"
 
 
+def test_a_test_unreadable_row_fails_without_waiting_out_the_span(env):
+    from tiering.offload.runner import TestUnreadable
+
+    class Dead(FakeReader):
+        def read_range(self, remote_path, offset, length):
+            raise TestUnreadable(5, "test")
+
+    r = None
+    for _ in range(ops.READ_ERROR_LIMIT):  # the default 24 h span stands: only the error type differs
+        r = env.promote(Dead(env.data))
+    assert r.state == "failed" and r.reason == ops.REASON_UNREADABLE
+    assert r.reason in UNOBTAINABLE  # so the runner takes the switch, replace or lost route
+    assert not env.promote(FakeReader(env.data, fail_times=10**6)).ok
+
+
 def test_a_success_between_read_errors_resets_the_run(env, monkeypatch):
     monkeypatch.setenv("TIERING_READ_ERROR_SPAN_S", "0")
     for _ in range(ops.READ_ERROR_LIMIT - 1):

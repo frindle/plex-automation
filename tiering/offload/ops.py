@@ -1458,7 +1458,8 @@ def _read_error(db, id, e, step):
     st.log_event(db, id, "promote_read_error", {"reason": detail})
     run, first = _strikes(db, id, "promote_read_error")
     now = time.time()
-    if run < READ_ERROR_LIMIT or now - (first or now) < _span_s():
+    span = getattr(e, "span_s", None)  # a test-unreadable row's error (runner.TestUnreadable) needs no 24 h
+    if run < READ_ERROR_LIMIT or now - (first or now) < (_span_s() if span is None else span):
         log.warning("%s: %s", id, detail)
         return Result(False, "promoting", step, detail)
     reason = (f"the remote cannot be read ({run} promotes in a row ended on a read error "

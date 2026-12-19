@@ -570,6 +570,36 @@ def _test_dead(id, path=None) -> list:
         return []
 
 
+# Test only: a row whose remote cannot be read at all, so the "remote unreadable" route (switch the
+# viewer, else replace, else the lost flow) can be run live on one real file. {"<row id>": true}
+TEST_UNREADABLE_FILE = "/state/test-unreadable.json"
+
+
+class TestUnreadable(OSError):
+    """The read error of a test-unreadable row: ops._read_error fails the row after
+    READ_ERROR_LIMIT promotes without waiting out TIERING_READ_ERROR_SPAN_S."""
+    span_s = 0.0
+    __test__ = False  # pytest: not a test class
+
+
+def _test_unreadable(id, path=None) -> bool:
+    path = path or os.environ.get("TIERING_TEST_UNREADABLE_FILE") or TEST_UNREADABLE_FILE
+    try:
+        with open(path) as f:
+            return json.load(f).get(id) is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+class _Unreadable:
+    """A reader that answers every read of the row with TestUnreadable, as a dead server would."""
+
+    def read_range(self, remote, off, n):
+        raise TestUnreadable(5, "test-unreadable row (test file)")  # EIO
+
+    read_articles = read_range
+
+
 TEST_DONOR_FILE = "/state/test-donor.json"
 
 
@@ -841,8 +871,13 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path"),
                                   row.get("twin_remote_path"): row.get("twin_nzb_path")},
                          int(row.get("size") or 0), ops._read_restore_nzb)
+        rd = _ZeroRanges(arts, dead) if dead else arts
+        if _test_unreadable(row["id"]):
+            log.warning("promote %s: TEST, every read fails (%s)", row["id"],
+                        os.environ.get("TIERING_TEST_UNREADABLE_FILE") or TEST_UNREADABLE_FILE)
+            rd = _Unreadable()
         try:
-            res = ops.promote(db, row["id"], _ZeroRanges(arts, dead) if dead else arts,
+            res = ops.promote(db, row["id"], rd,
                               apply=apply, manifest_dir=cfg.manifests, path_map=cfg.path_map, **kw)
         finally:
             arts.close()

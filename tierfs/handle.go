@@ -44,7 +44,7 @@ type handle struct {
 	lastErr    error
 	lastErrAt0 int64 // start of the chunk the last remote error hit
 	lastErrAt  time.Time
-	badRemote  atomic.Int64 // a chunk the remote failed to verify (-1: none): no remote-first read looks past it
+	badRemote  atomic.Int64           // a chunk the remote failed to verify (-1: none): no remote-first read looks past it
 	cur        atomic.Pointer[stream] // mirror of st, so close can cancel without mu
 	cur2       atomic.Pointer[stream] // mirror of st2
 	st2Timer   *time.Timer            // expires st2; guarded by mu
