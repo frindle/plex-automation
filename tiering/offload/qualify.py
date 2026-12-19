@@ -283,15 +283,25 @@ def _clean(s: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", fold(s)).split())
 
 
-def _matches(rel_title: str, ident: dict, strict: bool = False) -> bool:
+# A movie's listings carry the year of its festival or home release as often as the one the
+# arr has (Terrifier: 2016 in every name, 2018 in Radarr; Woman of the Hour 2023/2024). A
+# listing the indexer tagged with this movie's own imdb id may be this many years off.
+ID_YEAR_SLACK = 2
+
+
+def _matches(rel_title: str, ident: dict, strict: bool = False, imdb: int | None = None) -> bool:
     """Is a listing a release of this row's series and episode (``title_matches``, with the
     row's alternate titles, air date, absolute number, earlier numbering and the episodes a
-    multi-episode file holds). ``strict`` for a listing no id filtered (``Release.no_id``)."""
+    multi-episode file holds). ``strict`` for a listing no id filtered (``Release.no_id``);
+    ``imdb`` the listing's own imdb attribute (``Release.imdb``): when it is the row's, the
+    year may be ``ID_YEAR_SLACK`` off."""
+    own = str(ident.get("imdb_id") or "").lower().removeprefix("tt").lstrip("0")
+    slack = ID_YEAR_SLACK if imdb and own and str(imdb) == own and not strict else 0
     return title_matches(rel_title, ident["title"] or "", ident["year"], ident["season"],
                          ident["episode"], alt_titles=ident.get("alt_titles") or (),
                          air_date=ident.get("air_date"), absolute=ident.get("absolute"),
                          alt_numbers=ident.get("alt_numbers") or (), span=ident.get("span") or 0,
-                         strict=strict)
+                         strict=strict, year_slack=slack)
 
 
 def _enough_for(row: dict, ident: dict):
@@ -302,7 +312,7 @@ def _enough_for(row: dict, ident: dict):
     name, floor = release_name_of(row), resolution_floor(source_resolution(row))
 
     def enough(rels) -> bool:
-        ok = [r for r in rels if _matches(r.title, ident, getattr(r, "no_id", False))
+        ok = [r for r in rels if _matches(r.title, ident, getattr(r, "no_id", False), getattr(r, "imdb", None))
               and not getattr(r, "fallback", False)]
         return (any(_same_name(r.title, name) for r in ok)
                 and any(r.resolution >= floor and not _same_name(r.title, name) for r in ok))
@@ -610,7 +620,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     for rel in [*found, *(packs or ())]:
         is_pack = False
         no_id = getattr(rel, "no_id", False)
-        if not _matches(rel.title, ident, no_id):
+        if not _matches(rel.title, ident, no_id, getattr(rel, "imdb", None)):
             if packs is not None and ident["season"] is not None and pack_matches(
                     rel.title, ident["title"] or "", ident["season"], ident.get("alt_titles") or (),
                     strict=no_id):
@@ -1055,7 +1065,7 @@ def _find_loose(found, name: str, ident: dict, local_size: int | None, limit: in
         if not _same_show(rel, ident):
             continue
         if (title and own_group and own_group in _dash_words(rel.title)
-                and _matches(rel.title, ident, getattr(rel, "no_id", False))
+                and _matches(rel.title, ident, getattr(rel, "no_id", False), getattr(rel, "imdb", None))
                 and edition_of(rel.title, title) == own_ed
                 and language_tags(rel.title, title) == own_lang):
             tier = 0
