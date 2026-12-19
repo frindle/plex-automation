@@ -62,7 +62,7 @@ from xml.etree.ElementTree import ParseError
 
 from .altmount import AltMountAuthError, AltMountError, ImportFailed, ImportTimeout
 from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFailed, NewznabError, NotNzb, Release, archive_nzb, nzb_segment_ids, parse_resolution,
-                      read_archived, title_matches, edition_of, language_tags)
+                      read_archived, title_matches, edition_of, english_kept, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, base_title, episode_nzb, episode_span,
                       pack_matches)
 from .nntp_stat import NntpUnavailable, ProviderCfg, iter_nzb_ids
@@ -623,9 +623,9 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
             unfit += 1
             drop(rel, "another resolution by its name")
             continue
-        if fit and language_tags(rel.title, ident["title"]) != own_lang:
+        if fit and not english_kept(rel.title, ident["title"], own_lang):
             unfit += 1
-            drop(rel, "other language words in its name")
+            drop(rel, "no English sound or burned-in subtitles by its name")
             continue
         if fit and not fit.donor and src_res and rel.resolution == src_res and picture_kept(rel, row) is False:
             unfit += 1
