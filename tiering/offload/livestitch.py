@@ -1068,6 +1068,7 @@ class Rescue:
                 job["state"] = "applied"
                 self.report.append({"A": job["A"], "B": job["B"], "seconds": round(S.gap_s, 1),
                                     "wall_s": round(wall, 1), "encoder": enc, "sps_shared": getattr(S, "sps_shared", None),
+                                    "share_why": getattr(S, "share_why", None),
                                     "x_realtime": round(S.gap_s / wall, 2) if wall else None,
                                     "cues": cue_rep, "loses": sorted({x for t in S.strat.values()
                                                                       for x in t.get("loses", [])})})

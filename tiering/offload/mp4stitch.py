@@ -835,8 +835,9 @@ def _share_ids(S, ps):
         if not why:
             sx.set_ids(HEVC, sx.length_prefixed(ps, 4), 4, ids)  # our sets can be pointed at it
             return ids
-    except (sx.ToolError, IndexError, ValueError):
-        pass
+        S.share_why = why
+    except (sx.ToolError, IndexError, ValueError) as e:
+        S.share_why = ["%s: %s" % (type(e).__name__, e)]
     return None
 
 
