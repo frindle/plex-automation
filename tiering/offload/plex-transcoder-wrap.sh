@@ -27,7 +27,9 @@ T="/usr/lib/plexmediaserver/Plex Transcoder"
 # an ELF there is a new binary (first start, or the image was updated): it becomes the real one
 [ "$(head -c 4 "$T" | tail -c 3)" = ELF ] && mv -f "$T" "$T.real"
 [ -x "$T.real" ] || { echo "plex-transcoder-wrap: no real binary, nothing done"; exit 0; }
-if [ -r /config/plex-exit-guard.so ]; then cp -f /config/plex-exit-guard.so "${T%/*}/plex-exit-guard.so"; else rm -f "${T%/*}/plex-exit-guard.so"; fi
+# the guard is replaced by rename, never copied over: truncating a library that running transcoders have loaded resets
+# their copy of its data, and the next call through it crashes the transcode (a viewer's session, 12-19 00:10, deploy 20)
+if [ -r /config/plex-exit-guard.so ]; then cp -f /config/plex-exit-guard.so "${T%/*}/.plex-exit-guard.so.tmp" && mv -f "${T%/*}/.plex-exit-guard.so.tmp" "${T%/*}/plex-exit-guard.so"; else rm -f "${T%/*}/plex-exit-guard.so"; fi
 q=$(printf %s "${TIERING_SPS_LIST:-}" | sed "s/'/'\\\\''/g")
 { echo '#!/bin/sh'; echo "L='$q'"; cat <<'WRAP'
 # Plex Transcoder wrapper (tiering). A GPU transcode keeps decoded frames on the GPU (-hwaccel_output_format cuda).
