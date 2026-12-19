@@ -58,6 +58,7 @@ from . import probe as probe_mod
 from .newznab import nzb_named_resolution
 from . import qualify
 from . import state as st
+from . import subkeep
 
 log = logging.getLogger(__name__)
 
@@ -315,7 +316,7 @@ def english_bar(own: dict) -> dict:
     return out
 
 
-def same_cut(own: dict, new: dict, d: Deps, donor: bool = False) -> str | None:
+def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool = False) -> str | None:
     """None when `new` is the same cut at the same resolution with sound and subtitles at least
     as good as `own`, else why not. A fact that cannot be read counts as a difference: nothing
     is taken on a guess. The resolution is the class of its width and height together (a
@@ -329,7 +330,8 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False) -> str | None:
     `donor`: `new` only fills a live rebuild's stretch, scaled and cropped into our own picture
     (stitch.plan proves the framing), so any resolution class and picture size will do; HDR of
     ours still needs HDR in it (an SDR picture cannot fill ours), but not our Dolby Vision layer
-    over an HDR10 or HLG base, which the rebuilt stretch never carries."""
+    over an HDR10 or HLG base, which the rebuilt stretch never carries. `subs_kept` (a donor's only): the
+    rebuild puts back our own kept subtitle packets (subkeep), so its subtitles are not checked."""
     a, b = own.get("duration_s"), new.get("duration_s")
     if not b:
         return "its run time cannot be read, so the same cut cannot be proved"
@@ -362,6 +364,8 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False) -> str | None:
     bad = audio_covered(_tracks(own), _tracks(new))  # every language and commentary of ours
     if bad:
         return bad
+    if donor and subs_kept:
+        return None
     if not _langs_covered(own.get("subs") or [], new.get("subs") or []):
         return "it has fewer subtitle tracks, or lacks a language ours has"
     forced = [x for x in (own.get("subs_forced") or [])]
@@ -481,6 +485,9 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
     rejected: list = []
     own = frozenset(own)
     mine = own_facts(row, d) if d.probe else None
+    # shortcut: a kept file damaged past its header still passes here; its rebuild then takes the donor's subtitles
+    subs_kept = bool(d.donor and mine is not None and subkeep.covers_subs(
+        row.get("stub_path"), id, row.get("sha256"), len(mine.get("subs") or [])))
     taken: dict = {}
 
     def accept(rel, raw):
@@ -510,7 +517,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
         except Exception as e:  # noqa: BLE001  # import, read or probe fault, missing segments
             _refuse_import(db, d, job)
             return f"it cannot be imported or read ({type(e).__name__})"
-        no = same_cut(mine, new, d, donor=d.donor)
+        no = same_cut(mine, new, d, donor=d.donor, subs_kept=subs_kept)
         if no is not None:
             _refuse_import(db, d, job)
         if no is None:

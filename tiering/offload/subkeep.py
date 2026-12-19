@@ -288,6 +288,23 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
     return {int(k): v for k, v in hd["tracks"].items()}, out
 
 
+def covers_subs(stub, id, sha256, n: int) -> bool:
+    """True when the kept file beside `stub` puts the original's subtitles back into a rebuild by
+    itself: an MP4's or AVI's (every byte but the video samples) or a Matroska's holding at least `n`
+    subtitle tracks, kept for `sha256`. Reads the header and the sha only; load() checks the rest."""
+    try:
+        with open(path_for(stub, id), "rb") as f:
+            mg = f.read(len(MAGIC))
+            (ln,) = struct.unpack(">I", f.read(4))
+            hd = json.loads(f.read(ln))
+            f.seek(-64, os.SEEK_END)
+            sha = f.read(32).hex()
+        if sha256 and sha != sha256:
+            return False
+        return mg == KEEP_MAGIC or (mg == MAGIC and len(hd.get("tracks") or {}) >= n)
+    except (OSError, TypeError, ValueError, AttributeError, struct.error):
+        return False
+
 def remove(stub, id) -> None:
     for p in (path_for(stub, id), path_for(stub, id) + ".tmp"):
         try:
