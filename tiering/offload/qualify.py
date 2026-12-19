@@ -55,6 +55,7 @@ import tempfile
 import threading
 import time
 import zlib
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import xml.etree.ElementTree as ET
@@ -67,6 +68,7 @@ from .newznab import (_after_title, _clean as _nz_clean, _DATE, base_title, epis
                       pack_matches)
 from .nntp_stat import NntpUnavailable, ProviderCfg, iter_nzb_ids
 from .usenet_read import CannotTell, UsenetFile
+from . import probe as probe_mod
 from . import rar_peek
 
 _ERRORS = (AltMountError, NewznabError, NntpUnavailable, OSError, ParseError,
@@ -133,8 +135,20 @@ def resolution_floor(src_res: int) -> int:
     return 720 if 0 < src_res < 1080 else 1080
 
 
+SRC_PROBE_LEN = 8 * 1024 * 1024  # = substitute.PROBE_LEN: the head probed for the picture class
+
+
+@lru_cache(maxsize=4096)
+def _probe_res(path: str, size: int, mtime_ns: int) -> int:
+    try:
+        with open(path, "rb") as f:
+            return int(probe_mod.probe_bytes(f.read(SRC_PROBE_LEN)).get("res") or 0)
+    except Exception:
+        return 0
+
+
 def source_resolution(row: dict) -> int:
-    """The source's resolution, from ``is4k`` or the name; 0 when unknown."""
+    """The source's resolution, from ``is4k``, the name, else its file's head probed; 0 when unknown."""
     if row.get("is4k"):
         return 2160
     for k in ("release_name", "lib_path"):
@@ -142,6 +156,13 @@ def source_resolution(row: dict) -> int:
             r = parse_resolution(os.path.basename(str(row[k])))
             if r:
                 return r
+    lp = row.get("lib_path")
+    if lp:
+        try:
+            st = os.stat(lp)
+        except OSError:
+            return 0
+        return _probe_res(str(lp), st.st_size, st.st_mtime_ns)
     return 0
 
 
