@@ -1981,3 +1981,42 @@ def test_every_gpu_that_opens_is_listed_fastest_first(monkeypatch):
         return got, ls.open_gpus("V_MPEGH/ISO/HEVC")
     assert look(True) == (("hevc_nvenc", None), ("hevc_nvenc", "hevc_qsv"))
     assert look(False) == (("hevc_nvenc", None), ("hevc_nvenc",))
+
+
+# ---- TIERING_CPU_ENCODE=0: no video encode on the CPU
+
+def _gpu_probe(ok):
+    def run(cmd, **kw):
+        return SimpleNamespace(returncode=0 if cmd[cmd.index("-c:v") + 1] in ok else 1)
+    return run
+
+
+def test_with_cpu_encodes_off_only_a_gpu_encoder_is_picked(monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setattr(ls, "_ENC_CACHE", {})
+    hevc = "V_MPEGH/ISO/HEVC"
+    pick = lambda ok: (lambda c: ls.pick_encoder(c, run=_gpu_probe(ok), now=lambda: 0.0))  # noqa: E731
+    # a GPU opens: it is the main encoder even for a small HEVC picture (its own SPS, no libx265 first)
+    assert ls.live_encoder(hevc, 1920, 1080, pick=pick(("hevc_nvenc",))) == ("hevc_nvenc", None, None)
+    # none opens: the rebuild is refused through RescueError, which Rescue reports to its on_error
+    monkeypatch.setattr(ls, "_ENC_CACHE", {})
+    for codec in (hevc, "V_AV1", "V_MPEG4/ISO/AVC"):
+        with pytest.raises(ls.RescueError, match="TIERING_CPU_ENCODE"):
+            ls.live_encoder(codec, 1920, 1080, pick=pick(()))
+
+
+def test_with_cpu_encodes_off_a_gpu_failure_does_not_fall_back_to_the_cpu(monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    r = object.__new__(ls.Rescue)
+    errs = []
+    r.__dict__.update(
+        _stop=threading.Event(), _cv=threading.Condition(), _local=set(), _want=None, _enc=None, _err=None,
+        _thread=None, id="abcdefgh", _on_error=errs.append, _first_source=lambda: None,
+        _jobs=[{"state": "wait", "need": set(), "A": 0, "B": 1}])
+
+    def one(job):
+        raise ls._GpuGaveUp("hevc")
+    r._one = one
+    r._main()
+    assert r._enc is None and len(errs) == 1 and isinstance(errs[0], ls.RescueError)
+    assert "TIERING_CPU_ENCODE" in str(errs[0])

@@ -487,3 +487,10 @@ def test_hevc_original_coded_taller_than_it_shows_shares_its_sps(tmp_path, monke
     reb.write_bytes(out)
     fr, err = _frames(reb)
     assert err == "" and len(fr) == len(_frames(orig)[0])
+
+
+def test_with_cpu_encodes_off_an_mp4_rebuild_is_refused(monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    orig = SimpleNamespace(tracks={1: {"codec": m4.HEVC}}, vtrack=1, timescale=1000)
+    with pytest.raises(st.OrigRefuse, match="TIERING_CPU_ENCODE"):
+        m4._plan(orig, SimpleNamespace(at=0), {}, "/nonexistent")

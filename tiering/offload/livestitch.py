@@ -182,7 +182,8 @@ def open_gpus(codec: str) -> tuple:
 
 
 def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
-    """(encoder, preset): the GPU's when ffmpeg can open it now, else the CPU's at a fast preset."""
+    """(encoder, preset): the GPU's when ffmpeg can open it now, else the CPU's at a fast preset
+    (only with TIERING_CPU_ENCODE=1; else RescueError)."""
     hevc = codec == "V_MPEGH/ISO/HEVC"
     fam = "av1" if codec == "V_AV1" else "hevc" if hevc else "h264"
     hit = _ENC_CACHE.get(codec)
@@ -207,6 +208,11 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
         _GPUS[codec] = tuple(opened)
         hit = _ENC_CACHE[codec] = (now(), (found, None) if found else ("libsvtav1", None) if fam == "av1" else
                                    (("libx265", X265_LIVE_PRESET) if hevc else ("libx264", "veryfast")))
+        if not found and not sx.cpu_encode():
+            hit = _ENC_CACHE[codec] = (now(), (None, None))  # nothing the rule allows: the caller refuses
+    enc = hit[1][0]
+    if not enc or (sx.is_cpu_enc(enc) and not sx.cpu_encode()):
+        raise RescueError("no GPU encoder opens and " + sx.CPU_OFF)
     return hit[1]
 
 
@@ -221,7 +227,7 @@ def live_encoder(codec: str, w: int, h: int, pick=None) -> tuple:
     g = os.environ.get("TIERING_HEVC_LIVE_GPU")
     if enc.endswith("_nvenc") and (g == "1" or (g == "4k" and (w or 0) * (h or 0) > 2560 * 1440)):
         return enc, preset, None  # set once Plex's transcoder runs through an SPS change (lab 12-13, its wrapper)
-    if codec == HEVC and w and h and w * h <= X265_LIVE_MAX_PX:
+    if codec == HEVC and w and h and w * h <= X265_LIVE_MAX_PX and sx.cpu_encode():
         return "libx265", X265_LIVE_PRESET, (enc if enc.endswith(("_nvenc", "_qsv")) else None)
     return enc, preset, None
 
@@ -906,6 +912,8 @@ class Rescue:
                 except _GpuGaveUp as e:
                     # the GPU cannot encode this file now (its sessions are taken, or the format is
                     # not one it takes): the CPU encoder plans the stretch again (the pieces built stay)
+                    if not sx.cpu_encode():
+                        raise RescueError("the GPU encode failed and " + sx.CPU_OFF)
                     cpu = "libsvtav1" if "av1" in str(e) else "libx265" if "hevc" in str(e) else "libx264"
                     log.warning("live stitch of %s: the GPU encode failed; the CPU (%s) takes over",
                                 self.id[:8], cpu)

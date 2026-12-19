@@ -1795,3 +1795,17 @@ def test_qsv_device_is_the_env_then_the_intel_render_node_then_renderD128(monkey
     assert dev() == "/dev/dri/renderD129"
     monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD130")
     assert dev() == "/dev/dri/renderD130"
+
+
+def test_with_cpu_encodes_off_a_cpu_encoder_is_refused(monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    cmd = lambda enc: st.video_cmd(dict(enc=enc, pix_fmt="yuv420p", fps=24, w=64, h=64, x264=[], x265=[], hdr={}),  # noqa: E731
+                                   "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+    for enc in ("libx265", "libx264", "libsvtav1", "libaom-av1"):
+        with pytest.raises(st.OrigRefuse, match="TIERING_CPU_ENCODE"):
+            cmd(enc)
+    assert "hevc_nvenc" in cmd("hevc_nvenc")
+    # av1_fit skips the software encoders with the reason instead of running them
+    v = dict(av1={}, w=64, h=64, pix_fmt="yuv420p", fps=24)
+    why = st.av1_fit(v, b"", st.AV1_CPU, lambda n: n)
+    assert "TIERING_CPU_ENCODE" in why and "libsvtav1" in why

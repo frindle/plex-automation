@@ -66,6 +66,18 @@ PRE_ROLL_S = 2.0         # the encode of a block starts this long before it: the
 # add up (2 of 11 threads: 1.95x, 3 of 8: 2.5x). Four of 11 keep half of the 88-thread host for Plex.
 X265_POOL = 11           # threads of one encode's pool (at most the CPUs this process may use)
 X265_FRAME_THREADS = 4   # pictures one encode works on at once
+def cpu_encode() -> bool:
+    """TIERING_CPU_ENCODE=1 lets tiering encode video on the CPU. Off by default: parallel libx265 live
+    rebuilds took every core and the host reached 105 C, so only a GPU encoder (nvenc, qsv, vaapi) may
+    encode video. Read at call time so a test can switch it."""
+    return os.environ.get("TIERING_CPU_ENCODE", "0") == "1"
+
+
+def is_cpu_enc(enc) -> bool:
+    return not str(enc or "").endswith(("_nvenc", "_qsv", "_vaapi"))
+
+
+CPU_OFF = "CPU video encodes are off (TIERING_CPU_ENCODE)"
 X265_JOBS = 4            # cue intervals of a chunk libx265 encodes at once, each on its own (enc_intervals)
 ENC_TIMEOUT_S = (300, 10)  # a video encode still running after 300 s + 10 s per media second is hung, not slow (x265 3.5 hung after its last frame on claude-sandbox 12-18): a failed encode, tried again
 
@@ -1796,6 +1808,9 @@ def av1_fit(v, seq, tries, tmp, run=None):
             fh.write(AV1_NO_GRAIN)
     whys = []
     for enc, preset in tries:
+        if is_cpu_enc(enc) and not cpu_encode():
+            whys.append("%s: %s" % (enc, CPU_OFF))
+            continue
         key = (seq, v["w"], v["h"], v["pix_fmt"], enc, preset)
         w, out = _AV1_FIT.get(key), tmp("av1_probe.mkv")
         if w is None:
@@ -2319,6 +2334,8 @@ def video_filter(v):
 
 
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
+    if is_cpu_enc(v["enc"]) and not cpu_encode():  # the last stop: no path starts a software video encode
+        raise OrigRefuse(CPU_OFF)
     qsv = v["enc"].endswith("_qsv")
     svt = v["enc"] == "libsvtav1"
     pf = nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else qsv_pix_fmt(v["pix_fmt"]) if qsv else v["pix_fmt"]
@@ -3055,6 +3072,8 @@ def plan(a, rep, work):
     if a.synth_shift is not None:
         repl = os.path.join(work, "synth.mkv")
         dur = cB - a.synth_shift + 60
+        if not a.synth_copy and not cpu_encode():  # a lab-only proxy of the original, encoded in software
+            raise OrigRefuse(CPU_OFF)
         if a.synth_copy:
             cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(a.synth_shift), "-i", a.orig, "-t", "%.3f" % dur,
                    "-map", "0:v", "-map", "0:a", "-map", "0:s?", "-c", "copy", "-avoid_negative_ts", "make_zero", repl]
@@ -3181,6 +3200,11 @@ def plan(a, rep, work):
     rep["video_target"] = {"frames": N, "lead_at_A": sum(1 for t in ovid if t < ivt[0]), "rasl_dropped_at_B": len(dropped),
                            "radl_kept_at_B": len(kept_lead)}
     enc, av1 = a.video_encoder, vt["codec"] == "V_AV1"
+    if enc == "auto" and not cpu_encode():  # the GPU encoder of the codec's family that opened, if any
+        fam = "av1" if av1 else "h264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "hevc"
+        enc = next((g for g in getattr(a, "video_gpus", None) or () if g.startswith(fam + "_")), "")
+    if is_cpu_enc(enc) and not cpu_encode() and enc != "auto":
+        raise OrigRefuse(CPU_OFF + (": no GPU encoder is open" if not enc else ""))
     if enc == "auto":
         enc = "libsvtav1" if av1 else "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
     if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc")) or av1 != (enc in AV1_ENCS):

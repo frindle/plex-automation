@@ -68,6 +68,9 @@ services:
       # "4k": only pictures above 1440p do
       TIERING_HEVC_LIVE_GPU: "${TIERING_HEVC_LIVE_GPU:-0}"
       TIERING_MAX_STREAM_KBPS: "${TIERING_MAX_STREAM_KBPS:-0}"
+      # "1" lets tiering encode video on the CPU (libx265 etc.); off keeps video encodes on the GPU only (heat)
+      TIERING_CPU_ENCODE: "${TIERING_CPU_ENCODE:-0}"
+      TIERING_LIVE_STITCH: "${TIERING_LIVE_STITCH:-1}"   # 0 turns the live rebuild of a lost stretch off
       # Demote allowlist (tiering/README.md). Required: a blank value refuses all demotes.
       # Library paths, or a container path @/state/only-paths.txt, or `all` for no restriction.
       TIERING_ONLY_PATHS: "${TIERING_ONLY_PATHS:?set TIERING_ONLY_PATHS in .env: paths, @file, or all}"

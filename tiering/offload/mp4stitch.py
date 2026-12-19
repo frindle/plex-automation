@@ -887,6 +887,8 @@ def _plan(orig, a, rep, work):
         raise sx.Unsupported("video codec %s" % codec)
     if getattr(a, "at", None) is None:
         raise sx.Unsupported("an mp4 is rebuilt only by byte range")
+    if not sx.cpu_encode():  # it drives the x264/x265 programs: no GPU encoder can take its place
+        raise sx.OrigRefuse(sx.CPU_OFF)
     kept = getattr(a, "subs", None)
     if not isinstance(kept, subkeep.Kept) or not kept.lo <= a.at < a.to <= kept.hi:
         raise sx.OrigRefuse("the offload kept no bytes beside the video for this stretch")

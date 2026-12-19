@@ -60,6 +60,13 @@ def _apply_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _cpu_encode_on(monkeypatch):
+    """Production keeps video encodes off the CPU; the tests that encode with libx265 and the like need
+    them, so they run with the switch on. Tests of the rule itself set it to 0."""
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+
+
+@pytest.fixture(autouse=True)
 def _no_grab_delay(monkeypatch):
     # The real client spaces NZB grabs apart; tests do not wait for that.
     monkeypatch.setenv("NEWZNAB_GRAB_INTERVAL", "0")
