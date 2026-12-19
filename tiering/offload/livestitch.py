@@ -191,7 +191,7 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
         if os.environ.get("TIERING_GPU_LIBS") and gpu_setup.missing():
             gpu_setup.prepare(os.environ, log.warning)  # nvidia-uvm loaded after tiering started: make its nodes now
         gpus = [(fam + "_nvenc", [], [])] + (
-            [(fam + "_qsv", sx.qsv_device_args(), ["-pix_fmt", "nv12"])] if fam != "h264" and sx.qsv_on() else [])
+            [(fam + "_qsv", sx.qsv_device_args(), ["-pix_fmt", "nv12"])] if sx.qsv_on() else [])
         found, opened = None, []
         # the fastest first; the one that keeps the original's SPS is found in share_sps (AV1: stitch.av1_fit,
         # which also picks libsvtav1's preset)

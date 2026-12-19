@@ -3209,7 +3209,7 @@ def plan(a, rep, work):
         raise OrigRefuse(CPU_OFF + (": no GPU encoder is open" if not enc else ""))
     if enc == "auto":
         enc = "libsvtav1" if av1 else "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
-    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc")) or av1 != (enc in AV1_ENCS):
+    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc", "h264_qsv")) or av1 != (enc in AV1_ENCS):
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
     fps = std_fps(mean_period(target, orig.scale)) or (
         Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else Fraction(ovs.get("r_frame_rate", "24/1")))
@@ -3821,7 +3821,7 @@ def main(argv=None):
     ap.add_argument("--lost", action="store_true", help="the original's bytes inside the gap cannot be read")
     ap.add_argument("--synth-lost", action="store_true",
                     help="proof of --lost: build from a copy with the gap zeroed, check against the real original")
-    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc", "hevc_qsv", *AV1_ENCS])
+    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc", "hevc_qsv", "h264_qsv", *AV1_ENCS])
     a = ap.parse_args(argv)
     if a.synth_copy and a.synth_shift is None:
         ap.error("--synth-copy needs --synth-shift")

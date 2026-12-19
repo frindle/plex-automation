@@ -765,6 +765,18 @@ def test_hevc_qsv_is_probed_only_when_switched_on_and_after_nvenc(monkeypatch):
     assert pick(True, ())[0] == ("libx265", ls.X265_LIVE_PRESET)
 
 
+def test_a_live_avc_rebuild_asks_h264_qsv_after_nvenc(monkeypatch):
+    monkeypatch.setattr(ls, "_ENC_CACHE", {})
+    monkeypatch.setenv("TIERING_QSV", "1")
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd[cmd.index("-c:v") + 1])
+        return SimpleNamespace(returncode=0 if calls[-1] == "h264_qsv" else 1)
+    assert ls.pick_encoder("V_MPEG4/ISO/AVC", run=run, now=lambda: 0.0) == ("h264_qsv", None)
+    assert calls == ["h264_nvenc", "h264_qsv"]
+
+
 def test_a_live_av1_rebuild_asks_the_gpus_first_then_libsvtav1(monkeypatch):
     def pick(qsv, ok):
         monkeypatch.setattr(ls, "_ENC_CACHE", {})
