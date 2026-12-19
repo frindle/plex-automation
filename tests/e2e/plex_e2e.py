@@ -1681,8 +1681,25 @@ def sc_l():
                 else:
                     blocked["since"] = None
                 time.sleep(2)
+        def report_timeline():  # a real player tells Plex where it is every ~10 s; the runner reads that (viewOffset)
+            while not blocked["stop"]:
+                now, last = time.time(), v.last
+                room = v.buffered - v.played
+                pos = v.played if last is None else v.played + min(now - last, room)
+                state = "playing" if last is not None and now - last < room else "buffering"
+                plex.raw("/:/timeline", {"ratingKey": row["rating_key"], "key": f"/library/metadata/{row['rating_key']}",
+                                         "state": state, "time": int((start_s + pos) * 1000),
+                                         "duration": int(dur_s * 1000), "hasMDE": 1}, hdr, timeout=10)
+                time.sleep(10)
+
+        def plex_pos():
+            ses = [m for m in plex.mc("/status/sessions").get("Metadata") or []
+                   if (m.get("Session") or {}).get("id") == sid
+                   or (m.get("Player") or {}).get("machineIdentifier") == hdr["X-Plex-Client-Identifier"]]
+            return f"Plex lists it at {_int(ses[0].get('viewOffset')) / 1000:.0f}s" if ses else "Plex lists no session"
         m0 = tierfs_metrics()
         threading.Thread(target=watch_tierfs, name="e2e-l-tierfs", daemon=True).start()
+        threading.Thread(target=report_timeline, name="e2e-l-timeline", daemon=True).start()
         seg_budget = _int(os.environ.get("E2E_SWAP_BUDGET_S"), 900)
         last_seen = time.time()
         while i < len(segs) and start_s + v.played < end_s:
@@ -1713,7 +1730,7 @@ def sc_l():
             i += 1
             if i % 30 == 0:
                 say("INFO", scn, f"at {start_s + v.played:.0f}s, {v.buffered - v.played:.0f}s buffered, "
-                    f"{len(v.stalls)} stall(s) so far")
+                    f"{len(v.stalls)} stall(s) so far; {plex_pos()}")
         reached = start_s + v.played
         check(scn, gone_at is None, "the transcoder kept running (a viewer would see a conversion error)"
               + ("" if gone_at is None else f": it ended at {gone_at:.0f}s"))
