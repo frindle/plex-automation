@@ -124,8 +124,8 @@ static void note_eio(int fd) {
   }
 GUARD_READ(ssize_t, read, (int fd, void *b, size_t n), (fd, b, n))
 GUARD_READ(ssize_t, pread, (int fd, void *b, size_t n, off_t o), (fd, b, n, o))
-#ifndef pread64  /* musl makes pread64 a macro for pread */
-GUARD_READ(ssize_t, pread64, (int fd, void *b, size_t n, off64_t o), (fd, b, n, o))
+#ifndef pread64  /* musl may make pread64 a macro for pread; long: the 64-bit offset without off64_t */
+GUARD_READ(ssize_t, pread64, (int fd, void *b, size_t n, long o), (fd, b, n, o))
 #endif
 GUARD_READ(ssize_t, readv, (int fd, const struct iovec *v, int c), (fd, v, c))
 
