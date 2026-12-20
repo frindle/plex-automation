@@ -149,12 +149,21 @@ def _put(data):
     return sha
 
 
-def _atomic(path, data):
+def _atomic(path, data, first_wins=False):
+    """first_wins: a key two workers record at once (an encoder's bytes can differ per run) keeps the first meta, so
+    every later key derived from its outputs is the one the replay computes"""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "wb") as f:
         f.write(data)
-    os.replace(tmp, path)
+    if first_wins:
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+        os.unlink(tmp)
+    else:
+        os.replace(tmp, path)
 
 
 def log(**kw):
@@ -225,7 +234,7 @@ def record(tool, argv, key, meta_path, norm, outs, paths, stdin):
         err = err.replace(p.encode(), paths[p].encode())
     meta = {"argv": norm, "rc": r.returncode, "stdout": _put(r.stdout) if r.stdout else None, "stderr": _put(err) if err else None,
             "outs": [[paths[p], _put(open(p, "rb").read())] for p in outs if os.path.isfile(p)]}
-    _atomic(meta_path, json.dumps(meta, indent=1).encode())
+    _atomic(meta_path, json.dumps(meta, indent=1).encode(), first_wins=True)
 
 
 def replay(meta, by_ph, paths):
