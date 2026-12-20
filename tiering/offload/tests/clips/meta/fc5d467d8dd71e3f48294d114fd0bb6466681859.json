@@ -1,0 +1,34 @@
+{
+ "argv": [
+  "ffmpeg",
+  "-y",
+  "-v",
+  "error",
+  "-f",
+  "lavfi",
+  "-i",
+  "testsrc2=size=128x96:rate=25:duration=4",
+  "-t",
+  "6",
+  "-c:v",
+  "libxvid",
+  "-bf",
+  "1",
+  "-g",
+  "25",
+  "-q:v",
+  "4",
+  "-vtag",
+  "XVID",
+  "{OUT0}.avi"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": null,
+ "outs": [
+  [
+   "{OUT0}.avi",
+   "a2a0b3b9526f09e20859897381f806ea00b107cb816ab0b2678da0deb53ce6b0"
+  ]
+ ]
+}

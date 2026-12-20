@@ -1,0 +1,20 @@
+{
+ "argv": [
+  "vopenc",
+  "{IN:297fad4548a8cf11e75b605e61949a3b5c079aed43837177b79c212e3a504400}.ctl",
+  "{OUT0}.pk",
+  "bf=2",
+  "tb=25/1",
+  "flags=+bitexact",
+  "mpeg_quant=1"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": "acfda2428c132ea988d53daefd69a7972a8eeb505e8444645bfe7abb022757ef",
+ "outs": [
+  [
+   "{OUT0}.pk",
+   "39be9e12026c711f13d399e5bcfa18f68c765e7695298426b04f547fc5358ffe"
+  ]
+ ]
+}

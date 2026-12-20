@@ -62,7 +62,7 @@ def run_shim(tool, *a, env=None):
     import sys
     import os
     return subprocess.run([sys.executable, c.__file__, tool, *a], capture_output=True, text=True,
-                          env={**os.environ, "TIERING_CLIP_DIR": "/nonexistent", "TIERING_CLIP_LOG": "", **(env or {})})
+                          env={**os.environ, "TIERING_CLIP_DIR": "/nonexistent", "TIERING_CLIP_LOG": "", "TIERING_CLIP_RECORD": "", **(env or {})})
 
 
 def test_backstop_exits_98_before_the_real_ffmpeg(monkeypatch, tmp_path):

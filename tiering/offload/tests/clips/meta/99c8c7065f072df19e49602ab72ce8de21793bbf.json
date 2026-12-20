@@ -1,0 +1,21 @@
+{
+ "argv": [
+  "vopenc",
+  "{IN:4be9873cd2c953811b39a1de4ffc7008a56c70e1c808e5d1db2d16b4c78da078}.ctl",
+  "{OUT0}.pk",
+  "bf=1",
+  "tb=25/1",
+  "flags=+bitexact",
+  "mbd=2",
+  "mpv_flags=+mv0+skip_rd"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": "7c55485fbec79460fc03fefacb97c0aa0ce01f8e4adaa93722f07dd3ad6ad80f",
+ "outs": [
+  [
+   "{OUT0}.pk",
+   "825e8d58dd8962427a6421a501c244bdafb1e3987d4ba7e4715c115ba8b87b96"
+  ]
+ ]
+}
