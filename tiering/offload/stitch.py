@@ -4300,10 +4300,11 @@ def _is_av1_dolby_or_plus(p):
 
 def _mkv_start(m):
     """format start_time (s) of a Matroska donor; 0 for any other layout or when ffprobe cannot read it (the old behaviour)"""
-    if not isinstance(m, MkvLayout):
+    path = getattr(m, "path", None)  # only MkvLayout keeps its path
+    if not path:
         return 0.0
     try:
-        return float(ffprobe_json(m.path, "-show_entries", "format=start_time").get("format", {}).get("start_time") or 0)
+        return float(ffprobe_json(path, "-show_entries", "format=start_time").get("format", {}).get("start_time") or 0)
     except Exception:  # shortcut: any probe failure means 0, the old behaviour; upgrade if donors with unprobeable starts show up
         return 0.0
 
