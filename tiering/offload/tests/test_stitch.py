@@ -1935,7 +1935,7 @@ def test_with_qsv_on_rebuild_decodes_run_on_the_gpu_but_the_error_check_stays_on
     aa, gf, ss, fe = cmds
     assert "-hwaccel" in before_input(aa) and "-hwaccel" in before_input(gf)
     assert ss.count("-hwaccel") == 2  # each input decodes on the GPU
-    assert "-hwaccel" not in fe  # the software decoder's error reports are the check
+    assert "-hwaccel" in before_input(fe)  # no software video decode in the checks either
     monkeypatch.setenv("TIERING_HWDEC", "0")
     assert "-hwaccel" not in st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
     monkeypatch.delenv("TIERING_HWDEC")
