@@ -159,7 +159,8 @@ def test_rebuild_blockers_of_av1(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "av1_fit", lambda *a: "libsvtav1 preset 10: enable_cdef")
     assert why(seq + KEY) == "no AV1 encoder here writes its sequence header (libsvtav1 preset 10: enable_cdef)"
     assert why(seq + _obu(6, bytes(9))) == "AV1 cue point is a forward key frame"
-    assert why(seq + _obu(5, st.AV1_DV + bytes(8)) + KEY) is None  # its RPU OBUs are carried from the donor
+    # its RPU OBUs are carried from the donor: past the Dolby Vision check, the (patched) encoder match is what answers
+    assert why(seq + _obu(5, st.AV1_DV + bytes(8)) + KEY) == "no AV1 encoder here writes its sequence header (libsvtav1 preset 10: enable_cdef)"
     assert why(KEY) == "AV1 with no sequence header"
     assert why(_obu(1, _seq(reduced=1)) + KEY) == "AV1 with a still picture header"
 
@@ -500,16 +501,17 @@ def test_add_av1_meta_puts_every_metadata_obu_in_front_of_the_frame_and_after_th
 
 
 def test_vpackets_gives_each_av1_picture_the_donors_obus_for_its_time(monkeypatch):
-    pk = [(1, 0.0, True, KEY, None), (1, 0.04, False, FRAME, None), (1, 0.08, False, FRAME, None)]
+    inter = _obu(3, b"\x30\x00")
+    pk = [(1, 0.0, True, _obu(1, _seq()) + KEY, None), (1, 0.04, False, inter, None), (1, 0.08, False, inter, None)]
     m2 = SimpleNamespace(tracks={1: {"private": _av1c()}}, vtrack=1)
     monkeypatch.setattr(st, "read_stream", lambda path: (m2, pk))
     seq = _obu(1, _seq())
-    S = SimpleNamespace(vt={"codec": "V_AV1"}, keep_ps=seq, v={}, rpus={100: [RPU1], 140: [RPU2], 180: [RPU1 + PLUS]})
+    S = SimpleNamespace(vt={"codec": "V_AV1"}, keep_ps=seq, v={"av1": st.av1_seq_fields(_seq())}, rpus={100: [RPU1], 140: [RPU2], 180: [RPU1 + PLUS]})
     out = st.vpackets(S, "x", [100, 140, 180])
     assert [(t, k) for t, k, _d in out] == [(100, True), (140, False), (180, False)]
-    assert [d for _t, _k, d in out] == [seq + RPU1 + KEY, RPU2 + FRAME, RPU1 + PLUS + FRAME]
+    assert [d for _t, _k, d in out] == [seq + RPU1 + KEY, RPU2 + inter, RPU1 + PLUS + inter]
     S.rpus = None
-    assert [d for _t, _k, d in st.vpackets(S, "x", [100, 140, 180])] == [seq + KEY, FRAME, FRAME]
+    assert [d for _t, _k, d in st.vpackets(S, "x", [100, 140, 180])] == [seq + KEY, inter, inter]
 
 
 def test_donor_rpus_reads_an_av1_donors_metadata_obus_by_display_time(tmp_path):
