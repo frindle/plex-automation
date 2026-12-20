@@ -55,6 +55,21 @@ jobs:
           name: record-log
           path: ${{ runner.temp }}/clips-record.jsonl
 
+  control:
+    # the same av1stitch tests with no shim at all (a preset TIERING_CLIP_SHIM_DIR keeps conftest from installing it)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg x264 x265
+          pip install pytest pytest-xdist blake3 numpy
+          ffmpeg -version | head -1
+          TIERING_CLIP_SHIM_DIR=/tmp python -m pytest -q -n 4 tiering/offload/tests/test_av1stitch.py -k "dead_stretch or gets_a_stretch_under" 2>&1 | tail -15
+
   replay:
     needs: record
     if: always() && needs.record.result == 'success'
@@ -112,3 +127,10 @@ jobs:
           assert n("miss") == 0 and n("record") == 0 and n("hit") > 0
           PY
           done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replay-logs
+          path: |
+            ${{ runner.temp }}/replay1.jsonl
+            ${{ runner.temp }}/replay2.jsonl
