@@ -4261,6 +4261,10 @@ def plan(a, rep, work):
             if el and (vt.get("dv") or (0,))[0] == 7:
                 meta = el_free_meta(meta)
             fb = sum(len(m) + nal_len for m in meta)
+        if (vt["codec"] == "V_MPEGH/ISO/HEVC" and v["enc"] != "libx265" and (hdr["master"] or hdr["cll"])
+                and not any(t in (137, 144) for m in meta for t, _p in sei_msgs(m, True))):
+            meta = meta + [static_sei(hdr)]
+            fb = sum(len(m) + nal_len for m in meta)
         p5 = vt.get("dv") == (5, 0) and vt["codec"] == "V_MPEGH/ISO/HEVC"
         want = {t: secs(t) + voff for t in target}
         if p5:
@@ -4293,7 +4297,9 @@ def plan(a, rep, work):
             got_dv, got_plus = any((x[0] >> 1) & 0x3F == 62 for x in got), any(_is_hdr10plus_sei(x) for x in got)
         strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, dict(
             hdr, dv=bool(hdr["dv"] or vt["codec"] == "V_AV1" and vt.get("dv")) and not got_dv,
-            hdr10plus=hdr["hdr10plus"] and not got_plus, cc=own_cc and not cc))
+            hdr10plus=hdr["hdr10plus"] and not got_plus, cc=own_cc and not cc,
+            **({} if not any(t in (137, 144) for x in meta if (x[0] >> 1) & 0x3F == 39 for t, _p in sei_msgs(x, True))
+               or vt["codec"] != "V_MPEGH/ISO/HEVC" else dict(master=None, cll=None))))
         # our parameter sets never take an id the original's sets use; the original's go in front of ours at
         # every rebuilt keyframe (a consumer that rebuilds its sets from the last in-band ones keeps both)
         keep_ps = length_prefixed(pv["nals"], nal_len)
@@ -4702,6 +4708,17 @@ def sei_nal(msgs, head: bytes) -> bytes:
         out.append(c)
         z = z + 1 if c == 0 else 0
     return head + bytes(out)
+
+
+def static_sei(hdr) -> bytes | None:
+    """one HEVC prefix SEI NAL with the original's mastering display (137) and content light level (144) messages"""
+    msgs = []
+    if hdr.get("master"):
+        n = [int(x) for x in re.findall(r"\d+", hdr["master"])]  # G, B, R, WP, L: the order D.2.28 gives c = 0..2
+        msgs.append((137, struct.pack(">8H2I", *n)))
+    if hdr.get("cll"):
+        msgs.append((144, struct.pack(">2H", *map(int, hdr["cll"].split(",")))))
+    return sei_nal(msgs, b"\x4e\x01") if msgs else None
 
 
 def a53_nal(payload: bytes, hevc: bool) -> bytes:
