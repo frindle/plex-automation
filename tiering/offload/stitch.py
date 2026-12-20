@@ -2350,6 +2350,41 @@ def av1_seq_why(of: dict, nf: dict, fix=False) -> list:
     return [stop] if stop else [k for k in AV1_SAME if of.get(k, 0) != nf.get(k, 0) and k not in skip]
 
 
+# An original whose coding tools no encoder here writes (the symbols of filter-intra, the intra edge filter and
+# the compound modes are in the tile data: no rewrite) gets a stretch that is a coded video sequence of its own:
+# our sequence header in front of each rebuilt key frame, the original's back in force at the key frame at B
+# (AV1 7.5: a new sequence starts at a shown key frame with a sequence header in front of it). What stays the
+# same is the picture a player set up for the original: ffmpeg's av1 decoder takes each new header as it comes
+# but keeps its hardware decoder (VAAPI config and surfaces) as the first header made it, so profile, bit depth,
+# subsampling and the largest frame size cannot change, and the colour fields say how every frame is shown.
+# Matroska's AV1 mapping wants one header for the whole track; libdav1d and ffmpeg's decoder do not hold to it.
+# shortcut: the frame header's render_size is not read (as under the original's header), compare it at a key
+# frame of each when an encoder turns up that renders another size than it codes.
+AV1_OWN_SAME = ("seq_profile", "still_picture", "operating_point_idc", "max_frame_width_minus_1", "max_frame_height_minus_1",
+                "bit_depth", "mono_chrome", "subsampling", "color", "color_range", "chroma_sample_position")
+
+
+def av1_own_why(of: dict, nf: dict) -> list:
+    """the fields that keep frames under sequence header nf from standing in the original's file (header of) as a
+    sequence of their own; empty: they can. Film grain as av1_seq_edits has it: ours may go without the
+    original's, not add one"""
+    stop = of.get("stop") or nf.get("stop")
+    grain = nf.get("film_grain_params_present", 0) > of.get("film_grain_params_present", 0)
+    return [stop] if stop else [k for k in AV1_OWN_SAME if of.get(k) != nf.get(k)] + ["film_grain_params_present"] * grain
+
+
+# shortcut: a key frame at B whose header is in CodecPrivate alone is refused: the rebuilt range ends at B and
+# no byte after it moves, so there is no room to write the header into that block. Such a block is not a key
+# frame by Matroska's mapping and ffmpeg's decoder finds no header after a seek to it; make room (the cluster
+# header moved back) when a file like that turns up.
+def av1_own_end_why(block: bytes):
+    """None when a sequence of our own can end at this block of the original: a shown key frame (av1_key_why)
+    that brings the original's sequence header itself, for a player coming out of our frames; else what it is"""
+    return av1_key_why(block) or (
+        None if any(t == 1 for t, _o, _p in split_obus(block))
+        else "a key frame without a sequence header in its block (one of our own cannot end there)")
+
+
 def av1_key_why(data: bytes):
     """None when the block starts with a key frame that shows itself (it refreshes every reference slot: a
     decoder may start there, whatever came before), else what it starts with. A hidden key frame, shown
@@ -2413,7 +2448,9 @@ AV1_NO_GRAIN = ("filmgrn1\nE 0 9223372036854775807 0 0 1\n\tp 0 6 0 8 0 0 128 19
 # that usage when a libaom keeps to the forced key frames.
 AV1_CPU = (("libsvtav1", "10"), ("libaom-av1", None), ("libsvtav1", "8"), ("libsvtav1", "6"), ("libsvtav1", "2"))
 AV1_ENCS = ("libsvtav1", "libaom-av1", "av1_nvenc", "av1_qsv")
-_AV1_FIT: dict = {}  # (original sequence header, w, h, pix_fmt, encoder, preset) -> av1_seq_why of what it writes
+# (original sequence header, w, h, pix_fmt, encoder, preset) -> av1_seq_why, av1_seq_edits and av1_own_why of what
+# it writes, and that header's (OBU, fields)
+_AV1_FIT: dict = {}
 
 
 def av1_params(v) -> list:
@@ -2430,13 +2467,14 @@ def av1_params(v) -> list:
 def av1_fit(v, seq, tries, tmp, run=None):
     """None once v's enc and preset are the first (encoder, preset) of tries whose frames decode under the
     original's sequence header (OBU seq, fields v["av1"]), as a 3-frame encode of a blank picture of its size
-    shows; else why each try does not"""
+    shows; failing that the first whose frames make a sequence of their own in the original's picture format
+    (av1_own_why; v["av1_own"] is then its header's OBU and fields); else why each try does neither"""
     run = run or globals()["run"]
     if v["av1"].get("film_grain_params_present"):
         v["grain"] = tmp("av1_nograin.tbl")
         with open(v["grain"], "w") as fh:
             fh.write(AV1_NO_GRAIN)
-    whys = []
+    whys, own = [], None
     for enc, preset in tries:
         if is_cpu_enc(enc) and not cpu_encode():
             whys.append("%s: %s" % (enc, CPU_OFF))
@@ -2456,46 +2494,63 @@ def av1_fit(v, seq, tries, tmp, run=None):
                               0, 1.0, 2e6, 4e6, 4e6, [], out, frames=3))
                 m, pk = read_stream(out)
                 m.f.close()
-                nf = av1_orig(m.tracks[m.vtrack]["private"], pk[0][3])[2]
-                w = _AV1_FIT[key] = (av1_seq_why(v["av1"], nf, True), av1_seq_edits(v["av1"], nf))
+                ours, _meta, nf = av1_orig(m.tracks[m.vtrack]["private"], pk[0][3])
+                w = _AV1_FIT[key] = (av1_seq_why(v["av1"], nf, True), av1_seq_edits(v["av1"], nf),
+                                     av1_own_why(v["av1"], nf), (ours, nf))
             except (ToolError, OSError) as e:  # the encoder refused the settings, or the GPU is busy: the next try
-                w = (["the encode failed: %s" % str(e)[-120:]], {})
+                w = (["the encode failed: %s" % str(e)[-120:]], {}, [], None)
             except (Unsupported, ValueError, IndexError) as e:  # what av1_ours catches on the same parse
-                w = ([str(e) or "nothing encoded"], {})
+                w = ([str(e) or "nothing encoded"], {}, [], None)
             finally:
                 _rm_quiet(out)
         # SVT-AV1 2.3 writes no frame that decodes once its header has separate_uv_delta_q (unequal chroma offsets):
         # its header without it does, with diff_uv_delta put into every frame (113 of the library's 117 AV1 files)
         if not w[0]:
-            v.update(enc=enc, preset=preset, av1_ed=w[1])
+            v.update(enc=enc, preset=preset, av1_ed=w[1], av1_own=None)
             return None
-        whys.append("%s%s: %s%s" % (enc, " preset " + preset if preset else "", ", ".join(w[0][:4]),
-                                    " and %d more" % (len(w[0]) - 4) if len(w[0]) > 4 else ""))
+        if w[3] and not w[2]:
+            own = own or (enc, preset, w[3])
+        whys.append("%s%s: %s%s%s" % (enc, " preset " + preset if preset else "", ", ".join(w[0][:4]),
+                                      " and %d more" % (len(w[0]) - 4) if len(w[0]) > 4 else "",
+                                      ", nor one of its own: " + ", ".join(w[2]) if w[2] and w[2] != w[0] else ""))
+    if own:  # the original's header first, whichever try writes it: its stretch plays wherever the original does
+        v.update(enc=own[0], preset=own[1], av1_ed={}, av1_own=own[2])
+        return None
     return "; ".join(whys)
 
 
 def av1_ours(S, data: bytes, key: bool, private: bytes, uv=None) -> bytes:
     """the frame OBUs of a block of our encode, once they are known to decode under the original's sequence
     header (a key frame's own header is compared again: av1_fit's probe was a blank picture); uv, the block's
-    av1_uv_plans entry, puts diff_uv_delta into its frame headers"""
-    of = S.v["av1"]
+    av1_uv_plans entry, puts diff_uv_delta into its frame headers. In a sequence of our own (S.v["av1_own"],
+    av1_fit) a key frame is known to be in the original's picture format and keeps its header in front, then the
+    original's HDR10 metadata (S.keep_ps): at a new sequence header libdav1d drops the metadata it held"""
+    of, own = S.v["av1"], S.v.get("av1_own")
+    rf = own[1] if own else of  # the header our frames are read under
     try:
         ob = split_obus(data)
-        nf = av1_orig(private, data)[2] if key else of
-        w = (av1_seq_why(of, nf, uv is not None) or [av1_key_why(data)]) if key else [None]
-        if key and not w[0] and uv is not None and av1_seq_edits(of, nf) != S.v["av1_ed"]:
-            w = ["the sequence header changed"]
-        if any(av1_size_override(p, of) for t, _o, p in ob if t in (3, 6, 7)):
+        seq, _meta, nf = av1_orig(private, data) if key else (b"", b"", rf)
+        w = [None]
+        if key and own:  # the probe's tools again: its fields are what the frames after this one are read by
+            w = av1_own_why(of, nf) or av1_seq_why(rf, nf) and ["the sequence header changed"] or [av1_key_why(data)]
+        elif key:
+            w = av1_seq_why(of, nf, uv is not None) or [av1_key_why(data)]
+            if not w[0] and uv is not None and av1_seq_edits(of, nf) != S.v["av1_ed"]:
+                w = ["the sequence header changed"]
+        if any(av1_size_override(p, rf) for t, _o, p in ob if t in (3, 6, 7)):
             w = ["a frame with its own size"]
     except (Unsupported, ValueError, IndexError) as e:
         w = [str(e) or "unreadable"]
     if w[0]:
-        raise ToolError("the encoder's AV1 does not decode under the original's sequence header: %s" % ", ".join(w[:6]))
+        raise ToolError("the encoder's AV1 does not %s: %s" % (
+            "make a sequence of its own in the original's picture format" if own
+            else "decode under the original's sequence header", ", ".join(w[:6])))
     if uv is not None:
         if uv[0] != len(data) or len(uv[1]) != len(ob):
             raise ToolError("ffmpeg's AV1 header trace does not match our block")
         ob = [(t, av1_uv_edit(o, p, u, S.v["av1_ed"]) if t in (3, 6, 7) else o, p) for (t, o, p), u in zip(ob, uv[1])]
-    return b"".join(o for t, o, _p in ob if t in (3, 4, 6, 7))
+    fr = b"".join(o for t, o, _p in ob if t in (3, 4, 6, 7))
+    return seq + S.keep_ps + fr if own and key else fr
 
 
 _AV1_TRACE = re.compile(r"(\d+) +(\S+) +([01]+) = (-?\d+)$")
@@ -2600,12 +2655,14 @@ def av1_gpu_encs(pf: str) -> list:
 def av1_blockers(m, vt):
     """why no stretch of this file's AV1 picture could be rebuilt, or None: read off the key frames at its first
     two cue points (a stub keeps them) and what the CPU encoders here write (a GPU may be taken on the day)"""
+    keys = []
     try:
         for _t, pos in m.vcues()[:2]:
             d = next(d for _p, _e, _ts, bl in m.clusters(pos, pos + 1) for tr, _t2, _k, d, _du in bl if tr == vt["number"])
             seq, _meta, f = av1_orig(vt["private"], d)
             if av1_key_why(d):
                 return "AV1 cue point is " + av1_key_why(d)
+            keys.append(d)
     except Unsupported as e:
         return str(e)
     except (StopIteration, ValueError, IndexError, OSError):
@@ -2617,6 +2674,9 @@ def av1_blockers(m, vt):
     tries = AV1_CPU if cpu_encode() else [(g, None) for g in av1_gpu_encs(pf)]
     with tempfile.TemporaryDirectory() as d:
         why = av1_fit(v, seq, tries, lambda n: os.path.join(d, n))
+    # a stretch under a header of our own ends only at a key frame that brings the original's back itself
+    if not why and v.get("av1_own") and (end := next(filter(None, map(av1_own_end_why, keys)), None)):
+        return "AV1 cue point is " + end
     return why and "no AV1 encoder here writes its sequence header (%s)" % why
 
 
@@ -4311,7 +4371,8 @@ def plan(a, rep, work):
         keep_ps = length_prefixed(pv["nals"], nal_len)
         if av1:
             # the stretch stays in the original's coded video sequence: its sequence header (and HDR10 metadata)
-            # goes in front of every rebuilt key frame as it is, and the encoder is one whose frames it decodes
+            # goes in front of every rebuilt key frame as it is, and the encoder is one whose frames it decodes;
+            # with no such encoder here the stretch is a sequence of its own in the same picture format
             # what the original's header or Dolby Vision rules out no other release changes: OrigRefuse, not retried
             try:
                 seq, meta, v["av1"] = av1_orig(vt["private"], after_v[0][1] if after_v else b"")
@@ -4324,8 +4385,18 @@ def plan(a, rep, work):
                 raise (Unsupported if "the encode failed" in why else OrigRefuse)(
                     "no AV1 encoder here writes the original's sequence header (%s)" % why)
             enc, keep_ps, ps_est = v["enc"], seq + meta, 0
-            strat[vtn]["notes"].append("the original's sequence header (%s%s)" % (" preset ".join(filter(None, (enc, v["preset"]))),
-                                                                                ", frame headers rewritten: %s" % ", ".join(AV1_FIXED[k] for k in v["av1_ed"]) if v["av1_ed"] else ""))
+            by = " preset ".join(filter(None, (enc, v["preset"])))
+            if v["av1_own"]:
+                # a sequence of our own (av1_own_why): each rebuilt key frame starts with our header, then the
+                # original's HDR10 metadata, and the key frame at B has to bring the original's header back
+                keep_ps, ps_est = meta, len(v["av1_own"][0])
+                if after_v and not why_b and av1_own_end_why(after_v[0][1]):
+                    why_b = "the picture at the end of the gap is " + av1_own_end_why(after_v[0][1])
+                strat[vtn]["notes"].append("own sequence header (%s): its frames do not decode under the original's (%s)" % (
+                    by, ", ".join(av1_seq_why(v["av1"], v["av1_own"][1], True))))
+            else:
+                strat[vtn]["notes"].append("the original's sequence header (%s%s)" % (
+                    by, ", frame headers rewritten: %s" % ", ".join(AV1_FIXED[k] for k in v["av1_ed"]) if v["av1_ed"] else ""))
         elif enc != "libx264":
             pid = pick_ps_ids(vt["codec"], pv["nals"])
         if enc in ("libx265", "hevc_nvenc", "hevc_qsv"):
@@ -4780,10 +4851,11 @@ def add_meta(data: bytes, n: int, meta, hevc: bool = True, strip: bool = False) 
 
 def vpackets(S, path, slots):
     """our packets in decode order, each moved to the original's time slot of the same display rank. Every
-    keyframe starts with the original's parameter sets and then ours (other ids, see pick_ps_ids)"""
+    keyframe starts with the original's parameter sets and then ours (other ids, see pick_ps_ids); an AV1 one
+    with the original's sequence header, or in a sequence of our own with ours (av1_ours puts it there)"""
     m2, pk = read_stream(path)
     if S.vt["codec"] == "V_AV1":
-        pre, ours = S.keep_ps, [x for x in pk if x[0] == m2.vtrack]
+        pre, ours = b"" if S.v.get("av1_own") else S.keep_ps, [x for x in pk if x[0] == m2.vtrack]
         uv = av1_uv_plans(path) if S.v.get("av1_ed") else [None] * len(ours)
         if len(uv) != len(ours):
             raise ToolError("ffmpeg's AV1 header trace has %d packets, our encode %d" % (len(uv), len(ours)))

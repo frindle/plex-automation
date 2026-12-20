@@ -145,6 +145,47 @@ def test_our_frames_are_checked_against_the_original_header():
             st.av1_ours(S, data, key, b"")
 
 
+def test_a_sequence_of_our_own_needs_the_originals_picture_format_not_its_tools():
+    f = lambda **kw: st.av1_seq_fields(_seq(**kw))  # noqa: E731
+    of = f(enable_filter_intra=1, enable_interintra_compound=1, enable_masked_compound=1, enable_jnt_comp=1)
+    bare = f(enable_intra_edge_filter=0, level=12, timing=True)  # no tool of the census, another level and a frame rate
+    assert st.av1_seq_why(of, bare, True) == ["enable_filter_intra", "enable_intra_edge_filter", "enable_interintra_compound",
+                                              "enable_masked_compound", "enable_jnt_comp"]
+    assert st.av1_own_why(of, bare) == []
+    for nf, why in ((f(depth=8), ["bit_depth"]), (f(w=1280, h=720), ["max_frame_width_minus_1", "max_frame_height_minus_1"]),
+                    (f(color=(9, 16, 9)), ["color"]), (dict(bare, color_range=1), ["color_range"]),
+                    (dict(bare, chroma_sample_position=2), ["chroma_sample_position"]), (dict(bare, seq_profile=1), ["seq_profile"]),
+                    (dict(bare, mono_chrome=1), ["mono_chrome"]), (dict(bare, subsampling=(0, 0)), ["subsampling"]),
+                    (f(ops=1), ["more than one operating point"]), (f(reduced=1), ["a still picture header"]),
+                    (f(film_grain_params_present=1), ["film_grain_params_present"])):  # ours adds no grain to an original without
+        assert st.av1_own_why(of, nf) == why
+    assert st.av1_own_why(f(film_grain_params_present=1), bare) == []  # ours goes without the original's grain
+
+
+def test_a_sequence_of_our_own_ends_only_at_a_key_frame_with_the_originals_header_in_its_block():
+    seq = _obu(1, _seq())
+    assert st.av1_own_end_why(seq + KEY) is None
+    # the header in CodecPrivate alone: no byte goes in at B (the rebuilt range ends there), so nothing brings it back
+    assert st.av1_own_end_why(KEY) == "a key frame without a sequence header in its block (one of our own cannot end there)"
+    assert st.av1_own_end_why(seq + _obu(6, b"\x30" + bytes(9))) == "not a key frame"
+    assert st.av1_own_end_why(seq + _obu(6, bytes(9))) == "a forward key frame"
+
+
+def test_a_key_frame_of_our_own_sequence_keeps_its_header_and_takes_the_originals_hdr10_metadata():
+    ours, cll, inter = _obu(1, _seq(level=9)), _obu(5, b"\x01\x03\xe8\x01\x90"), _obu(3, b"\x30\x00") + _obu(4, b"tiles")
+    S = SimpleNamespace(keep_ps=cll, v={"av1": st.av1_seq_fields(_seq(enable_filter_intra=1)),
+                                        "av1_own": (ours, st.av1_seq_fields(_seq(level=9)))})
+    # the temporal delimiter and the encoder's own metadata go, as under the original's header
+    assert st.av1_ours(S, _obu(2, b"") + ours + _obu(5, b"\x02" + bytes(24)) + KEY, True, b"") == ours + cll + KEY
+    assert st.av1_ours(S, KEY, True, _av1c(ours)) == ours + cll + KEY  # a header the encoder left in its CodecPrivate
+    assert st.av1_ours(S, inter, False, b"") == inter
+    for data, why in ((_obu(1, _seq(depth=8)) + KEY, "a sequence of its own in the original's picture format: bit_depth"),
+                      (_obu(1, _seq(enable_cdef=0)) + KEY, "the sequence header changed"),  # not the probe's tools
+                      (ours + _obu(6, bytes(9)), "a forward key frame"), (KEY, "no sequence header")):
+        with pytest.raises(st.ToolError, match=why):
+            st.av1_ours(S, data, True, b"")
+
+
 def test_rebuild_blockers_of_av1(tmp_path, monkeypatch):
     seq = _obu(1, _seq(w=640, h=360))
 
@@ -163,6 +204,10 @@ def test_rebuild_blockers_of_av1(tmp_path, monkeypatch):
     assert why(seq + _obu(5, st.AV1_DV + bytes(8)) + KEY) == "no AV1 encoder here writes its sequence header (libsvtav1 preset 10: enable_cdef)"
     assert why(KEY) == "AV1 with no sequence header"
     assert why(_obu(1, _seq(reduced=1)) + KEY) == "AV1 with a still picture header"
+    # a header of our own (av1_fit's fallback) ends at a key frame that has the original's in its block
+    monkeypatch.setattr(st, "av1_fit", lambda v, seq_, tries, tmp: v.update(av1_own=(seq_, {})))
+    assert why(seq + KEY) is None
+    assert why(KEY, cp=seq) == "AV1 cue point is a key frame without a sequence header in its block (one of our own cannot end there)"
 
 
 def test_gate_with_cpu_encodes_off_tries_the_gpus_av1_encoders_at_the_files_depth(tmp_path, monkeypatch):
@@ -218,8 +263,25 @@ def test_av1_fit_takes_the_first_encoder_that_writes_the_header(tmp_path, monkey
     assert "-forced-idr" in cmds[0]
     del cmds[:]
     assert st.av1_fit(v, seq, tries, tmp, run=run) is None and len(cmds) == 1  # only the GPU is asked again
-    assert st.av1_fit(v, seq, tries[:2], tmp, run=run) == (
-        "av1_nvenc: the encode failed: ffmpeg failed: no capable devices found; libsvtav1 preset 10: enable_restoration")
+    # neither writes the header: libsvtav1's own, which has the original's picture format, makes the stretch
+    assert st.av1_fit(v, seq, tries[:2], tmp, run=run) is None and (v["enc"], v["preset"], v["av1_ed"]) == ("libsvtav1", "10", {})
+    ours = _seq(enable_restoration=1, film_grain_params_present=1, level=4)
+    assert v["av1_own"] == (_obu(1, ours), st.av1_seq_fields(ours))
+    assert st.av1_fit(v, seq, tries, tmp, run=run) is None and (v["enc"], v["av1_own"]) == ("libaom-av1", None)  # the original's first
+
+
+def test_av1_fit_refuses_an_encoder_that_writes_another_picture_format(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "_AV1_FIT", {})
+    seq, writes = _obu(1, _seq(enable_filter_intra=1)), {"av1_nvenc": _seq(depth=8), "libaom-av1": _seq(color=(9, 16, 9), enable_cdef=0)}
+    cmds = []
+    monkeypatch.setattr(st, "read_stream", lambda path: (
+        SimpleNamespace(f=SimpleNamespace(close=lambda: None), vtrack=1, tracks={1: {"private": b""}}),
+        [(1, 0.0, True, _obu(1, writes[cmds[-1][cmds[-1].index("-c:v") + 1]]) + KEY, None)]))
+    v = dict(enc="libsvtav1", preset=None, w=1920, h=1080, fps=24, pix_fmt="yuv420p10le", hdr={}, av1=st.av1_seq_fields(seq[2:]))
+    assert st.av1_fit(v, seq, [("av1_nvenc", None), ("libaom-av1", None)], lambda n: str(tmp_path / n), run=cmds.append) == (
+        "av1_nvenc: enable_filter_intra, bit_depth, nor one of its own: bit_depth; "
+        "libaom-av1: enable_filter_intra, enable_cdef, nor one of its own: color")
+    assert "av1_own" not in v and v["enc"] == "libsvtav1"
 
 
 def test_av1_fit_probe_picture_carries_the_originals_color_tags(tmp_path, monkeypatch):
@@ -466,6 +528,7 @@ def test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release(av1_ffmpe
 
 def test_an_av1_file_no_encoder_here_matches_stays_local(av1_ffmpeg, tmp_path, monkeypatch):
     monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})  # rav1e's header needs only rewrites, which libaom's frames now take
+    monkeypatch.setattr(st, "av1_own_why", lambda *a: ["color"])  # and no encoder's own header is in its picture format
     if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
         pytest.skip("no librav1e")
     orig = str(tmp_path / "rav1e.mkv")
@@ -478,6 +541,7 @@ def test_an_av1_file_no_encoder_here_matches_stays_local(av1_ffmpeg, tmp_path, m
 
 def test_an_av1_original_no_encoder_here_matches_is_refused_for_every_release(av1_ffmpeg, tmp_path, monkeypatch):
     monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})  # rav1e's header needs only rewrites, which libaom's frames now take
+    monkeypatch.setattr(st, "av1_own_why", lambda *a: ["color"])  # and no encoder's own header is in its picture format
     # OrigRefuse: the live stitch does not retry it nor try the next release (no release changes the original's header)
     if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
         pytest.skip("no librav1e")
@@ -487,6 +551,52 @@ def test_an_av1_original_no_encoder_here_matches_is_refused_for_every_release(av
     code = st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", out])
     rep = json.load(open(out + "/report.json"))
     assert code == 4 and rep["result"].startswith("refused: no AV1 encoder here writes the original's sequence header ("), rep
+
+
+def test_an_av1_original_no_encoder_here_matches_gets_a_stretch_under_a_header_of_our_own(av1_ffmpeg, tmp_path, monkeypatch):
+    """rav1e's tools with the frame header rewrites off: libaom's frames stand between the original's as a coded video
+    sequence of their own, and the original's header is in force again from the key frame at B"""
+    monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})
+    if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
+        pytest.skip("no librav1e")
+    orig, donor, out = str(tmp_path / "rav1e.mkv"), str(tmp_path / "donor.mkv"), str(tmp_path / "out")
+    _ff(*SRC, "-pix_fmt", "yuv420p10le", "-c:v", "librav1e", "-speed", "10", "-qp", "100", "-g", str(FPS), "-c:a", "ac3", orig)
+    _ff(*SRC, *DONORS["sdr"], "-c:a", "ac3", donor)
+    assert st.rebuild_blockers(orig) is None
+    code = st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", out, "--video-encoder", "libaom-av1"])
+    rep = json.load(open(out + "/report.json"))
+    assert (code, rep["result"]) == (0, "ok"), rep
+    stitched, A, B, ck = out + "/stitched.mkv", rep["A"], rep["B"], rep["checks"]
+    vs = next(s for s in rep["strategy"] if s["codec"] == "V_AV1")
+    assert vs["notes"][0].startswith("own sequence header (libaom-av1): its frames do not decode under the original's (")
+
+    # both decoders play into our sequence and out of it without a complaint, every frame at the original's time
+    for dec in ("libdav1d", "libaom-av1"):
+        assert _ff("-xerror", "-c:v", dec, "-i", stitched, "-map", "0:v", "-f", "null", "-") == ""
+    (cp_o, vo), (cp_s, vn) = _video(orig), _video(stitched)
+    assert cp_s == cp_o and len(vn) == DUR * FPS and [x[:2] for x in vn] == [x[:2] for x in vo]
+    assert all(s["ok"] for s in ck["seek"]) and ck["cluster_starts_match_cues"]
+
+    # no byte went in at B: the file is as long as it was and the same outside the stretch (the Cues' offsets apart)
+    o, s = open(orig, "rb").read(), open(stitched, "rb").read()
+    assert len(o) == len(s) and ck["bytes_identical_outside_gap"] and o[A:B] != s[A:B]
+
+    # every rebuilt key frame starts with one header, ours; the key frame at B has the original's in its block
+    at_b = next(d for t, _k, d in vn if abs(t - (T0 + LEN)) < 0.5 / FPS)
+    seq, _meta, of = st.av1_orig(b"", at_b)
+    keys = [d for t, k, d in vn if k and T0 <= t < T0 + LEN]
+    heads = [[(ob, pl) for t, ob, pl in st.split_obus(d) if t == 1] for d in keys]
+    assert len(keys) == LEN and all(len(h) == 1 and d.startswith(h[0][0]) and h[0][0] != seq for h, d in zip(heads, keys))
+    assert all(st.av1_seq_why(of, st.av1_seq_fields(h[0][1])) and not st.av1_own_why(of, st.av1_seq_fields(h[0][1])) for h in heads)
+    assert st.av1_own_end_why(at_b) is None and at_b.startswith(seq)
+
+    # the original's frames on both sides decode to the same picture as before, ours to one close to it
+    log = str(tmp_path / "psnr.log")
+    _ff("-i", stitched, "-i", orig, "-lavfi", "[0:v][1:v]psnr=stats_file=" + log, "-f", "null", "-")
+    psnr = [float(x) for x in re.findall(r"psnr_avg:(\S+)", open(log).read())]
+    gap = psnr[T0 * FPS:(T0 + LEN) * FPS]
+    assert len(psnr) == DUR * FPS and all(p == float("inf") for p in psnr[:T0 * FPS] + psnr[(T0 + LEN) * FPS:])
+    assert sum(gap) / len(gap) >= 29 and min(gap) >= 25, (sum(gap) / len(gap), min(gap))
 
 
 def test_the_header_trace_of_a_newer_ffmpeg_counts_bits_from_after_the_sizes_bytes(monkeypatch):
@@ -539,6 +649,16 @@ def test_vpackets_gives_each_av1_picture_the_donors_obus_for_its_time(monkeypatc
     assert [d for _t, _k, d in out] == [seq + RPU1 + KEY, RPU2 + inter, RPU1 + PLUS + inter]
     S.rpus = None
     assert [d for _t, _k, d in st.vpackets(S, "x", [100, 140, 180])] == [seq + KEY, inter, inter]
+
+
+def test_vpackets_starts_a_key_frame_of_our_own_sequence_with_our_header_not_the_originals(monkeypatch):
+    ours, cll, inter = _obu(1, _seq(enable_cdef=0)), _obu(5, b"\x01\x03\xe8\x01\x90"), _obu(3, b"\x30\x00")
+    pk = [(1, 0.0, True, _obu(2, b"") + ours + KEY, None), (1, 0.04, False, inter, None)]
+    monkeypatch.setattr(st, "read_stream", lambda path: (SimpleNamespace(tracks={1: {"private": _av1c()}}, vtrack=1), pk))
+    S = SimpleNamespace(vt={"codec": "V_AV1"}, keep_ps=cll, rpus={100: [RPU1], 140: [RPU2]},
+                        v={"av1": st.av1_seq_fields(_seq(enable_filter_intra=1)), "av1_own": (ours, st.av1_seq_fields(_seq(enable_cdef=0)))})
+    # our header, the original's HDR10 metadata (libdav1d drops what it held at a new header), the donor's RPU, the frame
+    assert [d for _t, _k, d in st.vpackets(S, "x", [100, 140])] == [ours + cll + RPU1 + KEY, RPU2 + inter]
 
 
 def test_donor_rpus_reads_an_av1_donors_metadata_obus_by_display_time(tmp_path):
