@@ -853,3 +853,33 @@ def test_rebuilt_hevc_pictures_carry_their_samples_rpu_last_and_still_fit_their_
     for i, b in enumerate(out):
         nals = [x for x in st.split_nals(b, 4)]
         assert _RPU(i) in nals and nals.index(_RPU(i)) == max(j for j, x in enumerate(nals) if (x[0] >> 1) & 0x3F != 38)  # RPU before filler only
+
+
+def _mp4_donor(tmp_path, n=12, shift=0):
+    """a donor Mp4Layout over a real file: n samples 0.04 s apart (25 fps, timescale 25000), each a slice and its RPU"""
+    data, offs, sizes = b"", [], []
+    for i in range(n):
+        smp = st.length_prefixed([bytes([1 << 1, 1, i]), _RPU(i)], 4)
+        offs.append(len(data))
+        sizes.append(len(smp))
+        data += smp
+    p = tmp_path / "d.bin"
+    p.write_bytes(data)
+    lay = m4.Mp4Layout.__new__(m4.Mp4Layout)
+    lay.f, lay.size = open(p, "rb"), len(data)
+    cp = bytes(21) + b"\x03\x00" + b"\x00"
+    lay.tracks, lay.vtrack, lay.timescale = {1: {"codec": m4.HEVC, "private": cp}}, 1, 25000
+    lay.scale, lay.end, lay.offs, lay.sizes = st.NS / 25000, len(data), offs, sizes
+    lay.cts, lay.sync, lay.syncset, lay.shift = [i * 1000 for i in range(n)], [0], {0}, shift
+    return lay
+
+
+@pytest.mark.parametrize("dv", [(5, 0), (8, 1)])
+def test_an_mp4_donors_samples_give_their_rpus_by_display_time_at_its_clock(monkeypatch, tmp_path, dv):
+    lay = _mp4_donor(tmp_path, shift=round(0.5 * 25000))  # ffmpeg shows the donor's first picture at 0.5 s
+    monkeypatch.setattr(st, "MkvLayout", lambda p: (_ for _ in ()).throw(st.Unsupported("mp4")))
+    monkeypatch.setattr(m4, "Mp4Layout", lambda p: lay)
+    monkeypatch.setattr(m4, "_clock", lambda path, lay_, i: 0.5)
+    orig, vt, v, rv = _dv_stretch(dv)
+    got = m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.5, 0.0)  # the original's pictures shown from 0.5 s as well
+    assert [got[i][-1] for i in range(2, 8)] == [_RPU(i) for i in range(2, 8)]

@@ -176,6 +176,7 @@ class Mp4Layout:
     offset to ffmpeg's clock (clock_delta). Attributes the Matroska side has and an MP4 lacks are empty."""
 
     cue_refs, cues_crc, seg, first_cluster = [], None, 0, 0
+    shift = 0  # ticks added to display times by vcues and clusters: a donor's ffmpeg-clock offset (see _donor_meta)
 
     def __init__(self, path):
         self.f, self.size = sx._open_ro(path)
@@ -264,7 +265,12 @@ class Mp4Layout:
 
     def vcues(self):
         """[(display ticks, offset)] of the video's sync samples, as MkvLayout's cue clusters"""
-        return [(self.cts[i], self.offs[i]) for i in self.sync]
+        return [(self.cts[i] + self.shift, self.offs[i]) for i in self.sync]
+
+    def clusters(self, lo, hi, strict=False):
+        """MkvLayout's shape for sx.donor_rpus: one cluster of (track, display ticks, key, sample bytes, 0) for the samples in [lo, hi)"""
+        i, j = bisect.bisect_left(self.offs, lo), bisect.bisect_left(self.offs, hi)
+        yield lo, hi, 0, [(self.vtrack, self.cts[k] + self.shift, k in self.syncset, self._read(self.offs[k], self.sizes[k]), 0) for k in range(i, j)]
 
     def index_at(self, pos):
         """decode index of the video sample at offset pos"""
@@ -1207,6 +1213,16 @@ def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff):
         rm = sx.MkvLayout(repl)
     except sx.Unsupported:
         rm = None
+        try:  # an MP4 donor: its samples carry the NALs too, at ffmpeg's clock
+            rm = Mp4Layout(repl)
+        except (sx.Unsupported, ValueError, struct.error, TypeError, IndexError, OSError):
+            rm = None
+        if rm is not None:
+            try:
+                rm.shift = round(_clock(repl, rm, 0) * rm.timescale)
+            except sx.Refuse:
+                rm.f.close()
+                rm = None
     try:
         if p5:
             return {k: [x] for k, x in sx.donor_rpus(rm, want).items()}
