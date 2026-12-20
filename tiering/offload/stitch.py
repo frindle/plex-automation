@@ -2383,9 +2383,10 @@ def gpu_video_filter(v, pf):
         return out
     pre, post = tr(v.get("pre_vf")), tr(v.get("post_vf"))
     w, h = v.get("fit") or (v["w"], v["h"])
+    # the tone map is Quick Sync's VPP, last: tonemap_vaapi refuses frames without mastering-display data (lab 2289,
+    # EINVAL); vpp_qsv tone maps them too. Pads before it stay p010 black, which maps to black
     return ",".join(["hwupload"] + pre + ["fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
-                    + (["tonemap_vaapi=format=%s:t=bt709:m=bt709:p=bt709" % fmt] if tone else [])
-                    + post + ["hwmap=derive_device=qsv", "format=qsv"])
+                    + post + ["hwmap=derive_device=qsv", "format=qsv"] + (["vpp_qsv=format=%s:tonemap=1" % fmt] if tone else []))
 
 
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):

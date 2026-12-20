@@ -1848,18 +1848,17 @@ def test_qsv_rebuild_keeps_frames_on_the_gpu_from_decode_to_encoder(monkeypatch)
     assert "-pix_fmt" not in c
 
 
-def test_gpu_donor_tonemap_sits_right_after_the_scale(monkeypatch):
+def test_gpu_donor_tonemap_is_the_vpp_after_the_map(monkeypatch):
     tone = st.tonemap_vf({"color_transfer": "smpte2084"}, "yuv420p")
     v = dict(TONE_V, **st.donor_vf((1920, 1080), (1920, 800, 0, 140), (3840, 2160), (3840, 1600, 0, 280), tone=tone))
     c = gpu_cmd(monkeypatch, v)
     assert c[c.index("-vf") + 1] == (
         "hwupload,crop=3840:1600:0:280,fps=24000/1001,scale_vaapi=w=1920:h=800:format=p010,"
-        "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709,pad_vaapi=w=1920:h=1080:x=0:y=140,"
-        "hwmap=derive_device=qsv,format=qsv")
+        "pad_vaapi=w=1920:h=1080:x=0:y=140,hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1")
     same = dict(TONE_V, pre_vf=tone)
     assert gpu_cmd(monkeypatch, same)[gpu_cmd(monkeypatch, same).index("-vf") + 1] == (
         "hwupload,fps=24000/1001,scale_vaapi=w=1920:h=1080:format=p010,"
-        "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709,hwmap=derive_device=qsv,format=qsv")
+        "hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1")
 
 
 def test_gpu_floors_use_gpu_filters_and_the_freeze_graph(monkeypatch):
