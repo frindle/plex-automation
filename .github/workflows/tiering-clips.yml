@@ -9,12 +9,13 @@ on:
     branches: [test-clips-record]
   workflow_dispatch:
 
-env:
-  FFMPEG_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+# Both jobs run in the tiering image's own base (python:3.15-slim, Debian), so ffmpeg is the one the tests were
+# written against: a newer static build writes mkv timestamps some av1stitch tests refuse.
 
 jobs:
   record:
     runs-on: ubuntu-latest
+    container: python:3.15-slim
     outputs:
       todo: ${{ steps.have.outputs.todo }}
     steps:
@@ -23,21 +24,13 @@ jobs:
         run: |
           if ls tiering/offload/tests/clips/meta/*.json >/dev/null 2>&1; then echo "todo=no" >> "$GITHUB_OUTPUT"; else echo "todo=yes" >> "$GITHUB_OUTPUT"; fi
       - if: steps.have.outputs.todo == 'yes'
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-      - if: steps.have.outputs.todo == 'yes'
-        run: pip install pytest pytest-xdist blake3
-      - if: steps.have.outputs.todo == 'yes'
-        name: Real encoders (static ffmpeg, x265, x264, vopenc)
+        name: Real encoders (Debian ffmpeg, x265, x264, vopenc) and the test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y x265 x264 libavcodec-dev libavutil-dev pkg-config build-essential
-          sudo mkdir -p /opt/real
-          curl -fsSL "$FFMPEG_URL" | sudo tar -xJ -C /opt/real --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
-          sudo cc -O1 -o /opt/real/vopenc "$GITHUB_WORKSPACE/tiering/offload/vopenc.c" $(pkg-config --cflags --libs libavcodec libavutil)
-          echo /opt/real >> "$GITHUB_PATH"
-          /opt/real/ffmpeg -hide_banner -encoders > "$RUNNER_TEMP/encoders.txt"
+          apt-get update
+          apt-get install -y --no-install-recommends ffmpeg x264 x265 libavcodec-dev libavutil-dev pkg-config gcc libc6-dev
+          pip install pytest pytest-xdist blake3 numpy
+          cc -O1 -o /usr/local/bin/vopenc "$GITHUB_WORKSPACE/tiering/offload/vopenc.c" $(pkg-config --cflags --libs libavcodec libavutil)
+          ffmpeg -hide_banner -encoders > "$RUNNER_TEMP/encoders.txt"; ffmpeg -version | head -1
           for e in libx264 libx265 libsvtav1 libaom-av1 mpeg4 libxvid ffv1; do grep -qw "$e" "$RUNNER_TEMP/encoders.txt" || { echo "missing encoder $e"; exit 1; }; done
           grep -qw librav1e "$RUNNER_TEMP/encoders.txt" || echo "::warning::no librav1e: its tests skip"
       - if: steps.have.outputs.todo == 'yes'
@@ -64,6 +57,7 @@ jobs:
     needs: record
     if: always() && needs.record.result == 'success'
     runs-on: ubuntu-latest
+    container: python:3.15-slim
     steps:
       - uses: actions/checkout@v7
       - if: needs.record.outputs.todo == 'yes'
@@ -71,29 +65,26 @@ jobs:
         with:
           name: clips
           path: tiering/offload/tests/clips
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-      - run: pip install pytest pytest-xdist blake3
-      - name: Static ffmpeg behind a guard that refuses every CPU video encode; no x265, x264 or vopenc at all
+      - name: ffmpeg behind a guard that refuses every CPU video encode; no x265, x264 or vopenc at all
         run: |
-          sudo mkdir -p /opt/ff/real /opt/ff/bin
-          curl -fsSL "$FFMPEG_URL" | sudo tar -xJ -C /opt/ff/real --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
-          sudo cp /opt/ff/real/ffprobe /opt/ff/bin/ffprobe
-          sudo tee /opt/ff/bin/ffmpeg >/dev/null <<'GUARD'
+          apt-get update
+          apt-get install -y --no-install-recommends ffmpeg
+          pip install pytest pytest-xdist blake3 numpy
+          mkdir -p /opt/ff/bin
+          cat > /opt/ff/bin/ffmpeg <<'GUARD'
           #!/bin/bash
           # decode, copy, null, framemd5, y4m and image outputs only; the options after the last -i are the output's
           rest=" $* "; rest="${rest##* -i }"
-          if [[ $rest =~ \ -(c|codec|vcodec)(:v[:0-9]*)?\ (lib[a-z0-9_-]+|mpeg4|ffv1|mpeg2video|libxvid)\  ]]; then
+          if [[ $rest =~ \ -(c|codec|vcodec)(:v[:0-9]*)?\ (lib[a-z0-9_-]+|mpeg4|ffv1|mpeg2video)\  ]]; then
             echo "replay guard: the real ffmpeg was asked for a CPU video encoder: $*" >&2; exit 98
           fi
           last="${@: -1}"
           if [[ $last =~ \.(mkv|mp4|avi|mov|ts|webm|hevc|h264|ivf|m4v)$ ]] && [[ ! $rest =~ \ (-c|-c:v|-codec|-codec:v|-vcodec)\ (copy|[a-z0-9_]*(nvenc|qsv|vaapi)) ]] && [[ ! $rest =~ \ -vn\  ]]; then
             echo "replay guard: the real ffmpeg was asked for a video output with no codec: $*" >&2; exit 98
           fi
-          exec /opt/ff/real/ffmpeg "$@"
+          exec /usr/bin/ffmpeg "$@"
           GUARD
-          sudo chmod +x /opt/ff/bin/ffmpeg
+          chmod +x /opt/ff/bin/ffmpeg
           echo /opt/ff/bin >> "$GITHUB_PATH"
           which x265 x264 vopenc || true
           ls tiering/offload/tests/clips/meta | wc -l; du -sh tiering/offload/tests/clips
