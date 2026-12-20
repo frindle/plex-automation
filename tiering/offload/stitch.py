@@ -4303,8 +4303,16 @@ def extra_video(t2, k, c):
     dropped, lead, bp2, why = junction_at_b(vt2["codec"], nl2, after2)
     if why or dropped or lead:
         raise Refuse("video track %d: %s" % (n2, why or "leading pictures at the end of the gap"))
-    if truth and {t for t, _h in ogap.get(n2, [])} != set(ovid):
-        raise Refuse("video track %d does not show at the first track's frame times" % n2)
+    # its own frame times: the cue of every frame names the cluster it is stored in (the tracks' frames sit a frame apart)
+    B = ivs[-1]["end_pos"]
+    cu = sorted((t, orig.seg + p) for t, tr, p in orig.cues if tr == n2)
+    T2 = sorted({t for t, p in cu if A <= p < B})
+    if not T2 or (truth and T2 != sorted(t for t, _h in ogap.get(n2, []))):
+        raise Refuse("video track %d: its cues do not name the frames in the gap" % n2)
+    kidx2 = [sum(1 for t, p in cu if A <= p < iv["pos"]) for iv in ivs]
+    nxt2 = min((t for t, p in cu if p >= B), default=T2[-1] + 1)
+    c["lay"][n2] = (T2[0], nxt2, [T2[min(j, len(T2) - 1)] for j in kidx2])
+    N2 = len(T2)
     fam = "h264" if vt2["codec"] == "V_MPEG4/ISO/AVC" else "hevc"
     e2 = enc if enc.startswith(fam + "_") else next((g for g in getattr(a, "video_gpus", None) or () if g.startswith(fam + "_")), "")
     if not e2 or is_cpu_enc(e2):  # shortcut: no software path for a further track, add one with the first track's libx26x branches
@@ -4322,7 +4330,7 @@ def extra_video(t2, k, c):
     meta = own_meta(orig, vcues, n2, A, nl2) if vt2["codec"] == "V_MPEGH/ISO/HEVC" else []
     hdr2["hdr10plus"] = any(_is_hdr10plus_sei(x) for x in meta)
     hdr2["dv"] = hdr2["dv"] or any(_is_rpu(x) for x in meta)
-    want = {t: secs(t) + voff for t in target}
+    want = {t: secs(t) + voff for t in T2}
     dn = sorted(x["number"] for x in rm.tracks.values() if x["type"] == 1) if rm else []
     dtr = dn[vi] if vi < len(dn) else None  # the donor's track the pictures come from
     rpus = None
@@ -4344,11 +4352,11 @@ def extra_video(t2, k, c):
     bps = max(0.85 * stats.get(n2, [0, 0])[0] * 8 / gap_s, 2e5)
     out = []
     for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S):
-        k0, k1 = kidx[i0], kidx[i1] if i1 < len(kidx) else N
+        k0, k1 = kidx2[i0], kidx2[i1] if i1 < len(kidx2) else N2
         f = tmp("xv_%d_%d.mkv" % (n2, i0))
-        timed(video_cmd(v2, repl, c["v_start"](k0), (k1 - k0) / float(fps) + 1.0, bps, bps * 1.5, bps * 1.5,
-                        [kidx[i] - k0 for i in range(i0, i1)], f, frames=k1 - k0))
-        pk = vpackets(X, f, target[k0:k1])
+        timed(video_cmd(v2, repl, secs(T2[k0]) + voff - 0.3 / float(fps), (k1 - k0) / float(fps) + 1.0, bps, bps * 1.5, bps * 1.5,
+                        [kidx2[i] - k0 for i in range(i0, i1)], f, frames=k1 - k0))
+        pk = vpackets(X, f, T2[k0:k1])
         _rm_quiet(f)
         out += [(n2, t_, data, None, key, d) for (t_, key, data), d in zip(pk, sorted(p[0] for p in pk))]
     if bp2:
