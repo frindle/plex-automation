@@ -219,6 +219,8 @@ class Mp4Layout:
                 for k, ca, cz in _kids(b, e[1] + 78, e[2]):
                     if k in (b"avcC", b"hvcC", b"av1C"):
                         t["private"] = bytes(b[ca:cz])
+                    elif k in sx.DV_BOXES:
+                        t["dv"] = sx.dovi_conf(bytes(b[ca:cz]))
             self.tracks[tid] = t
             if kind == 1:
                 if self.vtrack is not None:
@@ -417,6 +419,8 @@ def blockers(path, lo=None, hi=None):
             return "video codec %s" % vt["codec"]
         if vt["entries"] != 1:
             return "%d video sample entries" % vt["entries"]
+        if why := sx.dv_blocker(vt["codec"], vt.get("dv")):
+            return why
         if not vt["private"]:
             return "no avcC/hvcC"
         pv = sx.parse_cp(vt["codec"], vt["private"])
