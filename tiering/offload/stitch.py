@@ -1568,13 +1568,15 @@ def intel_node() -> str:
     return dev
 
 
-def qsv_device_args() -> list:
-    """the QSV device ffmpeg opens first (frames stay in system memory: the encoder uploads them itself)"""
+def qsv_device_args(frames=False) -> list:
+    """the QSV device ffmpeg opens first (frames in system memory: the encoder uploads them itself); frames=True: a VA-API device with QSV derived from it, for frames that stay on the GPU"""
+    if frames:
+        return ["-init_hw_device", "vaapi=va:" + intel_node(), "-init_hw_device", "qsv=qs@va", "-filter_hw_device", "va"]
     return ["-init_hw_device", "qsv=qs:hw,child_device=" + intel_node()]
 
 
 def hw_dec() -> list:
-    """input options that decode on the Intel GPU (VA-API) into system memory, filters and encoder unchanged. H.264,
+    """input options that decode on the Intel GPU (VA-API) into system memory (video_cmd's gpu_frames form keeps them on the GPU), filters and encoder unchanged. H.264,
     HEVC and AV1 decoding is exact, so the pictures are the ones the CPU decodes; ffmpeg decodes in software what the
     GPU cannot. With TIERING_QSV on; TIERING_HWDEC=0 turns it off"""
     if not qsv_on() or os.environ.get("TIERING_HWDEC", "1") == "0":
@@ -2348,17 +2350,57 @@ def video_filter(v):
     return ",".join(x for x in (v.get("pre_vf"), core, v.get("post_vf")) if x)
 
 
+GPU_FLOOR_SMALL = "scale_vaapi=w=32:h=18"  # the driver refuses below 32 wide in the 12-20 lab; a lab picks the smallest it takes
+GPU_TONE = re.compile(r"zscale=tin=[^,]*,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+                      r"zscale=t=bt709:m=bt709:r=limited,format=[^,]*")
+
+
+def gpu_frames(v) -> bool:
+    return v["enc"].endswith("_qsv") and bool(hw_dec())
+
+
+def gpu_video_filter(v, pf):
+    """video_filter's form for frames that stay on the GPU (VA-API) from decode to the QSV encoder"""
+    fmt = "p010" if pf.startswith("p010") else "nv12"
+    tone = False
+    gpu = {FLOORS[0]: "scale_vaapi=w=32:h=-2", FLOORS[1]: GPU_FLOOR_SMALL,
+           FLOORS[2]: "drawbox_vaapi=x=0:y=0:w=iw:h=ih:color=black:t=fill"}
+
+    def tr(f):
+        nonlocal tone
+        f, n = GPU_TONE.subn("", f or "")
+        tone = tone or bool(n)
+        out = []
+        for x in filter(None, f.split(",")):
+            m = re.fullmatch(r"pad=(\d+):(\d+):(\d+):(\d+):black", x)
+            if m:
+                x = "pad_vaapi=w=%s:h=%s:x=%s:y=%s" % m.groups()
+            elif x in gpu:
+                x = gpu[x]
+            elif not (x.startswith("crop=") or x == FREEZE):
+                raise Refuse("no GPU form for filter %s" % x.split("=")[0])
+            out.append(x)
+        return out
+    pre, post = tr(v.get("pre_vf")), tr(v.get("post_vf"))
+    w, h = v.get("fit") or (v["w"], v["h"])
+    return ",".join(["hwupload"] + pre + ["fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
+                    + (["tonemap_vaapi=format=%s:t=bt709:m=bt709:p=bt709" % fmt] if tone else [])
+                    + post + ["hwmap=derive_device=qsv", "format=qsv"])
+
+
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     if is_cpu_enc(v["enc"]) and not cpu_encode():  # the last stop: no path starts a software video encode
         raise OrigRefuse(CPU_OFF)
     qsv = v["enc"].endswith("_qsv")
     svt = v["enc"] == "libsvtav1"
     pf = nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else qsv_pix_fmt(v["pix_fmt"]) if qsv else v["pix_fmt"]
-    a = ["ffmpeg", "-nostdin", "-v", "error", "-y"] + (qsv_device_args() if qsv else []) + hw_dec() + [
+    gf = gpu_frames(v)
+    dec = ["-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi"] if gf else hw_dec()
+    a = ["ffmpeg", "-nostdin", "-v", "error", "-y"] + (qsv_device_args(gf) if qsv else []) + dec + [
          "-ss", "%.6f" % ss, "-t", "%.6f" % dur, *(src if isinstance(src, list) else ["-i", src]),
          "-map", "0:v:0", "-an", "-sn", "-dn",
-         "-vf", video_filter(v),
-         "-c:v", v["enc"], "-pix_fmt", pf,
+         "-vf", gpu_video_filter(v, pf) if gf else video_filter(v),
+         "-c:v", v["enc"], *([] if gf else ["-pix_fmt", pf]),  # hw frames: -pix_fmt breaks format negotiation
          # libsvtav1 holds a rate only as the cap of a CRF encode: its one-pass VBR ran 2 to 3 times over on
          # the first GOP (1080p labs), the cap with no overshoot allowed (av1_params) stayed within 1.3 times
          *(["-crf", "20", "-maxrate", str(int(bps))] if svt else ["-b:v", str(int(bps)), "-maxrate", str(int(maxrate))]),

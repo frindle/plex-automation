@@ -1810,7 +1810,8 @@ def test_with_qsv_on_rebuild_decodes_run_on_the_gpu_but_the_error_check_stays_on
     monkeypatch.setenv("TIERING_QSV", "1")
     vc = st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
     pre = before_input(vc)
-    assert pre[pre.index("-hwaccel") + 1] == "vaapi" and pre[pre.index("-hwaccel_device") + 1] == "/dev/dri/renderD129"
+    assert pre[pre.index("-hwaccel") + 1] == "vaapi" and pre[pre.index("-hwaccel_device") + 1] == "va"
+    assert "vaapi=va:/dev/dri/renderD129" in pre
     st.active_area("in.mkv", 0, 1, 64, 64)
     st.grey_frames("in.mkv", 0, 1)
     st.ssim_at("a.mkv", "b.mkv", 1)
@@ -1824,6 +1825,63 @@ def test_with_qsv_on_rebuild_decodes_run_on_the_gpu_but_the_error_check_stays_on
     monkeypatch.delenv("TIERING_HWDEC")
     monkeypatch.setenv("TIERING_QSV", "0")
     assert "-hwaccel" not in st.video_cmd(dict(v, enc="hevc_nvenc"), "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+
+
+GPU_DEV = ["-init_hw_device", "vaapi=va:/dev/dri/renderD129", "-init_hw_device", "qsv=qs@va", "-filter_hw_device", "va"]
+GPU_DEC = ["-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi"]
+TONE_V = dict(enc="h264_qsv", pix_fmt="yuv420p", fps="24000/1001", w=1920, h=1080, x264=[], x265=[], hdr={})
+
+
+def gpu_cmd(monkeypatch, v):
+    monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD129")
+    monkeypatch.delenv("TIERING_HWDEC", raising=False)
+    return st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+
+
+def test_qsv_rebuild_keeps_frames_on_the_gpu_from_decode_to_encoder(monkeypatch):
+    v = dict(enc="hevc_qsv", pix_fmt="yuv420p10le", fps="24000/1001", w=3840, h=2160, x264=[], x265=[], hdr={})
+    c = gpu_cmd(monkeypatch, v)
+    assert c[c.index("-y") + 1:c.index("-ss")] == GPU_DEV + GPU_DEC
+    assert c[c.index("-vf") + 1] == ("hwupload,fps=24000/1001,scale_vaapi=w=3840:h=2160:format=p010,"
+                                      "hwmap=derive_device=qsv,format=qsv")
+    assert "-pix_fmt" not in c
+
+
+def test_gpu_donor_tonemap_sits_right_after_the_scale(monkeypatch):
+    tone = st.tonemap_vf({"color_transfer": "smpte2084"}, "yuv420p")
+    v = dict(TONE_V, **st.donor_vf((1920, 1080), (1920, 800, 0, 140), (3840, 2160), (3840, 1600, 0, 280), tone=tone))
+    c = gpu_cmd(monkeypatch, v)
+    assert c[c.index("-vf") + 1] == (
+        "hwupload,crop=3840:1600:0:280,fps=24000/1001,scale_vaapi=w=1920:h=800:format=p010,"
+        "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709,pad_vaapi=w=1920:h=1080:x=0:y=140,"
+        "hwmap=derive_device=qsv,format=qsv")
+    same = dict(TONE_V, pre_vf=tone)
+    assert gpu_cmd(monkeypatch, same)[gpu_cmd(monkeypatch, same).index("-vf") + 1] == (
+        "hwupload,fps=24000/1001,scale_vaapi=w=1920:h=1080:format=p010,"
+        "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709,hwmap=derive_device=qsv,format=qsv")
+
+
+def test_gpu_floors_use_gpu_filters_and_the_freeze_graph(monkeypatch):
+    for rung, f in enumerate(("scale_vaapi=w=32:h=-2", st.GPU_FLOOR_SMALL, "drawbox_vaapi=x=0:y=0:w=iw:h=ih:color=black:t=fill")):
+        c = gpu_cmd(monkeypatch, st.floor_v(TONE_V, rung))
+        vf = c[c.index("-vf") + 1]
+        assert vf.startswith("hwupload,%s,%s,fps=" % (f, st.FREEZE)), vf
+        assert "scale=" not in vf.replace("scale_vaapi=", "") and "lutyuv" not in vf
+
+
+def test_gpu_form_refuses_a_filter_it_has_no_form_for(monkeypatch):
+    with pytest.raises(st.Refuse, match="no GPU form for filter eq"):
+        gpu_cmd(monkeypatch, dict(TONE_V, pre_vf="eq=brightness=0.1"))
+
+
+def test_cpu_encoder_or_hwdec_off_keeps_the_cpu_filter_command(monkeypatch):
+    c = gpu_cmd(monkeypatch, dict(TONE_V, enc="hevc_nvenc"))
+    assert "-hwaccel_output_format" not in c and c[c.index("-vf") + 1] == st.video_filter(TONE_V) and "-pix_fmt" in c
+    monkeypatch.setenv("TIERING_HWDEC", "0")
+    c = st.video_cmd(TONE_V, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+    assert "-hwaccel_output_format" not in c and c[c.index("-vf") + 1] == st.video_filter(TONE_V) and "-pix_fmt" in c
+    assert c[c.index("-init_hw_device") + 1] == "qsv=qs:hw,child_device=/dev/dri/renderD129"
 
 
 def test_with_cpu_encodes_off_a_cpu_encoder_is_refused(monkeypatch):
