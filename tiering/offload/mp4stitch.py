@@ -248,7 +248,7 @@ class Mp4Layout:
             self.sync = _closed_syncs(self.cts, self.sync)
         self.unitset = set(self.sync)
 
-    def first_key(self, before=None):
+    def first_key(self, before=None, track=None):
         """the first sync sample, or the last one before file position `before`"""
         s = [i for i in self.sync if before is None or self.offs[i] < before]
         return self._read(self.offs[s[-1 if before else 0]], self.sizes[s[-1 if before else 0]]) if s else b""

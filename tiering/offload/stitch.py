@@ -208,17 +208,27 @@ def pack_interval(ts: int, blocks: list, avail: int):
     return c + (void(rem) if rem else b"")
 
 
+def ax_order(z):
+    """where an other-track packet (track, ticks, data, dur[, key, stored-at ticks]) goes among the blocks: where it is stored
+    (a further video track's packets are in decode order, their times are not)"""
+    return z[5] if len(z) > 5 else z[1]
+
+
+def ax_block(ts, z):
+    return block_bytes(z[0], z[1] - ts, z[4] if len(z) > 4 else True, z[2], z[3])
+
+
 def interval_blob(ts: int, vtn: int, vpk_i: list, aux_i: list, avail: int):
     """(the cue interval packed into exactly `avail` bytes or None, its blocks): the video packets vpk_i
     [(ticks, key, data)] with the other tracks' aux_i [(track, ticks, data, dur)] between them by time"""
-    ax = sorted(aux_i, key=lambda z: z[1])
+    ax = sorted(aux_i, key=ax_order)
     blocks, j = [], 0
     for t_, key, data in vpk_i:
-        while j < len(ax) and ax[j][1] <= t_:
-            blocks.append(block_bytes(ax[j][0], ax[j][1] - ts, True, ax[j][2], ax[j][3]))
+        while j < len(ax) and ax_order(ax[j]) <= t_:
+            blocks.append(ax_block(ts, ax[j]))
             j += 1
         blocks.append(block_bytes(vtn, t_ - ts, key, data))
-    blocks += [block_bytes(x[0], x[1] - ts, True, x[2], x[3]) for x in ax[j:]]
+    blocks += [ax_block(ts, x) for x in ax[j:]]
     return pack_interval(ts, blocks, avail), blocks
 
 
@@ -285,6 +295,11 @@ def cue_patches(refs, seg, A, B, index, video=None):
             first_of[cp] = (cp, dp, ep)
     patches, rep = [], {"in_gap": 0, "moved": 0, "unmatched": 0, "with_rel": 0, "block_number": 0,
                         "rel_to_first": 0, "to_lead_key": 0}
+    first_t = {}  # a file with a cue for every frame: only the first of a cluster's cues can name the cluster's keyframe
+    for r in refs:
+        if A <= seg + r["pos"] < B:
+            k_ = (r["track"], r["pos"])
+            first_t[k_] = min(first_t.get(k_, r["t"]), r["t"])
     for r in refs:
         if not A <= seg + r["pos"] < B:
             continue
@@ -298,11 +313,11 @@ def cue_patches(refs, seg, A, B, index, video=None):
         cp, dp, ep = hit
         one = []
         fv = first_v.get(cp) if r["track"] == video else None
-        if fv and fv[3] < r["t"] and r.get("t_at") is not None:
+        if fv and fv[3] < r["t"] and r.get("t_at") is not None and r["t"] == first_t[(r["track"], r["pos"])]:
             cp, dp, ep = fv[:3]
             one += _fixed(r["t_at"], r["t_len"], r["t"], fv[3])
             rep["to_lead_key"] += 1
-        elif r["rel_at"] is not None and ep - dp >= 1 << (8 * r["rel_len"]):
+        if r["rel_at"] is not None and ep - dp >= 1 << (8 * r["rel_len"]):
             # The block sits too deep in its cluster for this cue's offset field (a copied
             # cluster can be bigger than the one it replaced): point at the cluster's first
             # block instead, as for a cue whose block is gone. A player seeks by the cluster.
@@ -632,11 +647,12 @@ class MkvLayout:
         self.vtrack = vt[0] if vt else None
         fill_ps(self)
 
-    def first_key(self, before=None):
-        """the first video key sample of the first cue cluster, or of the last one before file position `before`"""
+    def first_key(self, before=None, track=None):
+        """the first key sample of video track `track` (the first one) of the first cue cluster, or of the last one before
+        file position `before`"""
         pos = [p for _t, p in self.vcues() if before is None or p < before]
         for _p, _e, _ts, blocks in self.clusters(pos[-1 if before else 0], self.end, strict=False) if pos else ():
-            return next((d for tr, _t, k, d, _du in blocks if tr == self.vtrack and k), b"")
+            return next((d for tr, _t, k, d, _du in blocks if tr == (track or self.vtrack) and k), b"")
         return b""
 
     def _read(self, pos, n):
@@ -896,19 +912,19 @@ def fill_ps(m):
     """A video track whose avcC / hvcC lists no parameter sets (avc3 / hev1: Netflix web releases repeat them in
     band at every keyframe) gets the first keyframe's, once, so every reader of parse_cp(...)["nals"] finds them;
     vt["ps_inband"] marks it (stretch_ps). Nothing changes where the file cannot be read: the gate then refuses."""
-    vt = m.tracks.get(m.vtrack)
-    codec = vt and vt["codec"]
-    if codec not in PS_TYPES or len(vt["private"]) < (7 if codec == "V_MPEG4/ISO/AVC" else 23):
-        return
-    pv = parse_cp(codec, vt["private"])
-    if any(pv["nals"]):
-        return
-    try:
-        sets = inband_sets(codec, pv["nal_len"], m.first_key())
-    except Exception:  # noqa: BLE001  # a hole in a stub, a damaged cluster
-        return
-    if sets:
-        vt["private"], vt["ps_inband"] = cp_with_sets(codec, vt["private"], sets), True
+    for vt in [t for t in m.tracks.values() if t["type"] == 1]:
+        codec = vt["codec"]
+        if codec not in PS_TYPES or len(vt["private"]) < (7 if codec == "V_MPEG4/ISO/AVC" else 23):
+            continue
+        pv = parse_cp(codec, vt["private"])
+        if any(pv["nals"]):
+            continue
+        try:
+            sets = inband_sets(codec, pv["nal_len"], m.first_key(None, vt["number"]))
+        except Exception:  # noqa: BLE001  # a hole in a stub, a damaged cluster
+            continue
+        if sets:
+            vt["private"], vt["ps_inband"] = cp_with_sets(codec, vt["private"], sets), True
 
 
 def stretch_ps(m, vt, before, after_data):
@@ -918,7 +934,7 @@ def stretch_ps(m, vt, before, after_data):
     if not vt.get("ps_inband"):
         return vt
     codec, n = vt["codec"], parse_cp(vt["codec"], vt["private"])["nal_len"]
-    now = inband_sets(codec, n, m.first_key(before)) or parse_cp(codec, vt["private"])["nals"]
+    now = inband_sets(codec, n, m.first_key(before, vt.get("number"))) or parse_cp(codec, vt["private"])["nals"]
     end = inband_sets(codec, n, after_data)
     # shortcut: a change between two keyframes inside the stretch is not seen (its data is lost)
     if end and end != now:
@@ -1027,11 +1043,16 @@ JOIN_CAP_S = 30.0  # a stretch's end moves on to a cue whose picture can be join
 
 
 def join_why(m, B):
-    """why the original's first video picture at the cue cluster at B cannot be joined (junction_at_b), or None"""
-    vt = m.tracks[m.vtrack]
+    """why the original's first video picture at the cue cluster at B cannot be joined (junction_at_b), or None; a
+    further video track must be joined too, with no leading pictures (extra_video encodes it as is)"""
     nxt = next(m.clusters(B, m.end, strict=False), None)
-    after_v = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == m.vtrack] if nxt else []
-    return junction_at_b(vt["codec"], parse_cp(vt["codec"], vt["private"])["nal_len"], after_v)[3]
+    for k, n in enumerate(sorted(t["number"] for t in m.tracks.values() if t["type"] == 1)):
+        vt = m.tracks[n]
+        after = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == n] if nxt else []
+        dropped, lead, _p, why = junction_at_b(vt["codec"], parse_cp(vt["codec"], vt["private"])["nal_len"], after)
+        if why or (k and (dropped or lead)):
+            return ("video track %d: " % n if k else "") + (why or "leading pictures at the end of the gap")
+    return None
 
 
 def retime(pts, target):
@@ -1115,7 +1136,7 @@ def _sar(st):
         return 1.0
 
 
-def active_area(path, start, dur, w, h, keys=True):
+def active_area(path, start, dur, w, h, keys=True, vi=0):
     """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes (every frame
     with keys=False) in [start, start+dur): the largest area any of them shows (a dark scene alone looks
     barred). The whole frame when cropdetect says nothing."""
@@ -1123,7 +1144,7 @@ def active_area(path, start, dur, w, h, keys=True):
     # as zeros (an MP4's index hands each zeroed sample to it, an error each) ffmpeg failed the call on its error
     # rate, keyframes alone being few (smoke 1900). The frames in the window are what count
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
-            hw_dec() + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
+            hw_dec() + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn",
              "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0", "-f", "null", "-"])
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
     if not m:
@@ -1232,7 +1253,7 @@ def donor_gpu_blocker(rv):
     return None
 
 
-def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep):
+def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     """v's extra filters (donor_vf) for a replacement of another picture size than ours or HDR for our SDR
     file, with the framing proved on the frames before the gap: {} for one of our size and transfer, so its
     commands are unchanged. Refuse: an SDR picture for our HDR one, framed otherwise, or not proved."""
@@ -1267,18 +1288,18 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep):
         raise Refuse("its picture size cannot be read")
     t0 = max(0.0, cA - 0.5 - DONOR_AREA_S)
     span = cA - 0.5 - t0
-    oa, ra = active_area(src, t0, span, *osz), active_area(repl, t0 + voff, span, *rsz)
+    oa, ra = active_area(src, t0, span, *osz, vi=vo), active_area(repl, t0 + voff, span, *rsz, vi=vr)
     if cut_to(oa, _sar(ovs), ra, _sar(rv)) != ra:
         # two encodes' keyframes are different frames, and a dark one looks barred: read every frame of both
-        oa, ra = active_area(src, t0, span, *osz, keys=False), active_area(repl, t0 + voff, span, *rsz, keys=False)
+        oa, ra = active_area(src, t0, span, *osz, keys=False, vi=vo), active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr)
     ra0, ra = ra, cut_to(oa, _sar(ovs), ra, _sar(rv))
     # the proof compares the two active pictures; a tonemap runs on a small copy, enough for 32x18 grey
     crop = lambda a, sz: "crop=%d:%d:%d:%d" % a if a[:2] != tuple(sz) else ""  # noqa: E731
 
     def proof(oa, ra):
         rvf = ",".join(x for x in (crop(ra, rsz), tone and "scale=64:36:flags=area," + tone) if x)
-        return framing_cost(grey_frames(src, cA - 3.5, 3.0, crop(oa, osz)),
-                            grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf), voff)
+        return framing_cost(grey_frames(src, cA - 3.5, 3.0, crop(oa, osz), vo),
+                            grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf, vr), voff)
     cost, boxed = proof(oa, ra), False
     if ra != ra0 and (cost is None or cost > DONOR_FRAME_MAX):
         # less picture than ours (ours IMAX, theirs scope): when it is the middle of ours it goes inside ours
@@ -2609,12 +2630,12 @@ def envelope(path, start, dur, track=0, rate=1000):
 GREY_W, GREY_H = 32, 18
 
 
-def grey_frames(path, start, dur, vf=""):
+def grey_frames(path, start, dur, vf="", vi=0):
     """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
     (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do"""
     # -max_error_rate 1: a window that ends at a stretch the stub reads as zeros is still read (see active_area)
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] + hw_dec() +
-            ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough",
+            ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
              "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H),
              "-f", "rawvideo", "-"])
     pts = [float(m) for m in re.findall(rb"pts_time:\s*(-?[0-9.]+)", r.stderr)]
@@ -2897,10 +2918,13 @@ def rebuild_blockers(path):
     try:
         tr = list(m.tracks.values())
         vt = [t for t in tr if t["type"] == 1]
-        if len(vt) != 1:
-            return "%d video tracks" % len(vt)
+        if not vt:
+            return "0 video tracks"
         if vt[0]["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1"):
             return "video codec %s" % vt[0]["codec"]
+        for x in vt[1:]:  # each further video track is encoded like the first, on the GPU
+            if x["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"):
+                return "video codec %s on video track %d" % (x["codec"], x["number"])
         other = sorted({t["type"] for t in tr if t["type"] not in (1, 2, 17)})
         if other:
             return "track type %s" % ",".join(map(str, other))
@@ -2910,10 +2934,11 @@ def rebuild_blockers(path):
             return "no encoder for audio %s" % ",".join(audio)
         if not m.vcues():
             return "no video cues"
-        if why := dv_blocker(vt[0]["codec"], vt[0]["dv"], base_colour(vt[0]), carry=True):
-            return why
-        if not cpu_encode() and (why := _mkv_gpu_blocker(vt[0])):
-            return why
+        for x in vt:
+            if why := dv_blocker(x["codec"], x["dv"], base_colour(x), carry=True):
+                return why
+            if not cpu_encode() and (why := _mkv_gpu_blocker(x)):
+                return why
         return av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else None
     finally:
         m.f.close()
@@ -3073,7 +3098,7 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     dec = ["-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi"] if gf else hw_dec()
     a = ["ffmpeg", "-nostdin", "-v", "error", "-y"] + (qsv_device_args(gf) if qsv else []) + dec + [
          "-ss", "%.6f" % ss, "-t", "%.6f" % dur, *(src if isinstance(src, list) else ["-i", src]),
-         "-map", "0:v:0", "-an", "-sn", "-dn",
+         "-map", "0:v:%d" % v.get("vidx", 0), "-an", "-sn", "-dn",
          "-vf", gpu_video_filter(v, pf) if gf else video_filter(v),
          "-c:v", v["enc"], *([] if gf else ["-pix_fmt", pf]),  # hw frames: -pix_fmt breaks format negotiation
          # libsvtav1 holds a rate only as the cap of a CRF encode: its one-pass VBR ran 2 to 3 times over on
@@ -3473,8 +3498,7 @@ def room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid, fb=0):
     fb: bytes of metadata every frame carries besides its picture"""
     iv = ivs[i]
     nfr = (kidx[i + 1] if i + 1 < len(kidx) else N) - kidx[i]
-    base = len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], True, d, du)
-                                       for n_, x, d, du in sorted(aux_i, key=lambda z: z[1])]))
+    base = len(cluster_bytes(iv["t"], [ax_block(iv["t"], z) for z in sorted(aux_i, key=ax_order)]))
     return base, iv["end_pos"] - iv["pos"] - base - ps_est - nfr * ((12 if pid else 8) + fb) - 16
 
 
@@ -3927,6 +3951,8 @@ def plan(a, rep, work):
         rt = [x for x in rtr if x["type"] == t["type"]]
         if t["type"] == 1 and getattr(a, "video_copy", True) is False:
             s["notes"].append("copy not tried: the pieces written before are encoded")
+        elif t["type"] == 1 and n != vtn:
+            s["notes"].append("copy not tried: a further video track is encoded")
         elif t["type"] == 1 and long_gap:
             s["notes"].append("copy not tried: a gap this long is built piece by piece, and a copy needs all of "
                               "its keyframes read first")
@@ -4006,7 +4032,8 @@ def plan(a, rep, work):
     v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
              range=ovs.get("color_range"), hdr=hdr, x264=[], x265=[], preset=getattr(a, "video_preset", None))
-    rv = next((s for s in rstreams if s.get("codec_type") == "video"), {})
+    rvs = [s for s in rstreams if s.get("codec_type") == "video"]
+    rv = rvs[0] if rvs else {}
     v.update(donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
     if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer") and not (
             rep.get("donor") or {}).get("tonemap"):
@@ -4113,6 +4140,12 @@ def plan(a, rep, work):
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
     rep["unmatched"] = unmatched
+    xpatch = []  # (a further video track's picture at B, its BLA byte patches)
+    vts = [x for x in otr if x["type"] == 1]
+    if len(vts) > 1 and long_gap:
+        raise Refuse("a gap this long with %d video tracks" % len(vts))
+    for k, t2 in enumerate(vts[1:], 1):
+        aux += extra_video(t2, k, locals())
     edge = seam_edges(orig, vcues, A, nxt, lay, {t["number"] for t in otr if t["type"] == 2}, strat, tol, rm, rmap,
                       toffs, tk, secs)
     rep["seam_edges"] = {tr: None if e is None else len(e) for tr, e in edge.items()}
@@ -4262,11 +4295,93 @@ def plan(a, rep, work):
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
-        sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus, cc=cc,
+        sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
         aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
         aux_cmd=aux_cmd, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
+
+
+def extra_video(t2, k, c):
+    """[(track, ticks, data, dur, key, stored-at ticks)] of the stretch of video track t2, the k-th of the file: encoded on the GPU
+    as the first track is (own parameter sets, the donor's RPU / HDR10+ SEI of each picture, the donor's k-th video
+    track when it is of t2's size), at the original's rate for the track, a keyframe at every cue time; the first
+    track's room takes what these leave. c: plan's locals. Its pictures sit at the first track's display times."""
+    a, orig, otr, ivs, vtn, strat, oprof, rstreams, rvs, rm, truth, ogap, ovid, nxt, A, cA, voff, off = (
+        c[x] for x in ("a", "orig", "otr", "ivs", "vtn", "strat", "oprof", "rstreams", "rvs", "rm", "truth", "ogap", "ovid",
+                       "nxt", "A", "cA", "voff", "off"))
+    secs, tmp, timed, target, kidx, N, fps, repl, src, enc, stats, gap_s, vcues, rep, xpatch = (
+        c[x] for x in ("secs", "tmp", "timed", "target", "kidx", "N", "fps", "repl", "src", "enc", "stats", "gap_s", "vcues",
+                       "rep", "xpatch"))
+    n2, s2, ovs2 = t2["number"], strat[t2["number"]], oprof.get(t2["number"], {})
+    s2["strategy"] = "encode"
+    after2 = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == n2] if nxt else []
+    vt2 = stretch_ps(orig, t2, A, after2[0][1] if after2 else b"")
+    pv2 = parse_cp(vt2["codec"], vt2["private"])
+    nl2 = pv2["nal_len"]
+    dropped, lead, bp2, why = junction_at_b(vt2["codec"], nl2, after2)
+    if why or dropped or lead:
+        raise Refuse("video track %d: %s" % (n2, why or "leading pictures at the end of the gap"))
+    # its own frame times: the cue of every frame names the cluster it is stored in (the tracks' frames sit a frame apart)
+    B = ivs[-1]["end_pos"]
+    cu = sorted((t, orig.seg + p) for t, tr, p in orig.cues if tr == n2)
+    T2 = sorted({t for t, p in cu if A <= p < B})
+    if not T2 or (truth and T2 != sorted(t for t, _h in ogap.get(n2, []))):
+        raise Refuse("video track %d: its cues do not name the frames in the gap" % n2)
+    kidx2 = [sum(1 for t, p in cu if A <= p < iv["pos"]) for iv in ivs]
+    nxt2 = min((t for t, p in cu if p >= B), default=T2[-1] + 1)
+    c["lay"][n2] = (T2[0], nxt2, [T2[min(j, len(T2) - 1)] for j in kidx2])
+    N2 = len(T2)
+    fam = "h264" if vt2["codec"] == "V_MPEG4/ISO/AVC" else "hevc"
+    e2 = enc if enc.startswith(fam + "_") else next((g for g in getattr(a, "video_gpus", None) or () if g.startswith(fam + "_")), "")
+    if not e2 or is_cpu_enc(e2):  # shortcut: no software path for a further track, add one with the first track's libx26x branches
+        raise Refuse("no GPU encoder for video track %d (%s)" % (n2, fam))
+    vi = k if k < len(rvs) and (int(rvs[k].get("width") or 0), int(rvs[k].get("height") or 0)) == (t2["w"], t2["h"]) else 0
+    rv2 = rvs[vi] if rvs else {}
+    hdr2 = {"master": None, "cll": None, "dv": bool(t2.get("dv")), "hdr10plus": False}
+    v2 = dict(enc=e2, w=t2["w"], h=t2["h"], fps=fps, pix_fmt=ovs2.get("pix_fmt", "yuv420p"), primaries=ovs2.get("color_primaries"),
+              trc=ovs2.get("color_transfer"), space=ovs2.get("color_space"), range=ovs2.get("color_range"), hdr=hdr2, x264=[],
+              x265=[], preset=getattr(a, "video_preset", None), vidx=vi)
+    r2 = {}
+    v2.update(donor_fit(src, repl, cA, voff, (t2["w"], t2["h"]), ovs2, rv2, r2, k, vi))
+    if r2:
+        rep.setdefault("extra_video", {})[str(n2)] = r2
+    meta = own_meta(orig, vcues, n2, A, nl2) if vt2["codec"] == "V_MPEGH/ISO/HEVC" else []
+    hdr2["hdr10plus"] = any(_is_hdr10plus_sei(x) for x in meta)
+    hdr2["dv"] = hdr2["dv"] or any(_is_rpu(x) for x in meta)
+    want = {t: secs(t) + voff for t in T2}
+    dn = sorted(x["number"] for x in rm.tracks.values() if x["type"] == 1) if rm else []
+    dtr = dn[vi] if vi < len(dn) else None  # the donor's track the pictures come from
+    rpus = None
+    if vt2.get("dv") == (5, 0) and vt2["codec"] == "V_MPEGH/ISO/HEVC":
+        if v2.get("pre_vf") or v2.get("post_vf") or v2.get("fit"):
+            raise Refuse("a profile 5 picture takes no filter: it would change the IPT samples")
+        rpus = {j: [x] for j, x in donor_rpus(rm, want, track=dtr).items()}
+        meta = [x for x in meta if not _is_rpu(x)]
+    elif meta:
+        meta, rpus = donor_meta(vt2, v2, rv2, rm, want, meta, track=dtr)
+    got = meta + [x for p in (rpus or {}).values() for x in p]
+    s2["loses"] = loses_text(1, vt2, None, v2, dict(hdr2, dv=hdr2["dv"] and not any(_is_rpu(x) for x in got),
+                                                     hdr10plus=hdr2["hdr10plus"] and not any(_is_hdr10plus_sei(x) for x in got)))
+    pid = pick_ps_ids(vt2["codec"], pv2["nals"])
+    if fam == "hevc":
+        pid, _sh, _est = share_sps(v2, vt2, pv2, pid, repl, cA + off, tmp, s2["notes"],
+                                   gpu=tuple(dict.fromkeys([e2] + list(getattr(a, "video_gpus", None) or ()))))
+    X = SimpleNamespace(vt=vt2, v=v2, keep_ps=length_prefixed(pv2["nals"], nl2), pid=pid, nal_len=nl2, meta=meta, rpus=rpus)
+    bps = max(0.85 * stats.get(n2, [0, 0])[0] * 8 / gap_s, 2e5)
+    out = []
+    for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S):
+        k0, k1 = kidx2[i0], kidx2[i1] if i1 < len(kidx2) else N2
+        f = tmp("xv_%d_%d.mkv" % (n2, i0))
+        timed(video_cmd(v2, repl, secs(T2[k0]) + voff - 0.3 / float(fps), (k1 - k0) / float(fps) + 1.0, bps, bps * 1.5, bps * 1.5,
+                        [kidx2[i] - k0 for i in range(i0, i1)], f, frames=k1 - k0))
+        pk = vpackets(X, f, T2[k0:k1])
+        _rm_quiet(f)
+        out += [(n2, t_, data, None, key, d) for (t_, key, data), d in zip(pk, sorted(p[0] for p in pk))]
+    if bp2:
+        xpatch.append((after2[0][1], bp2))
+    s2["notes"].append("encoded by %s at %d kbps" % (e2, bps / 1000))
+    return out
 
 
 HDR10P = b"\xb5\x00\x3c\x00\x01"  # ITU-T T.35 country 0xB5, provider 0x003C, oriented code 1: HDR10+ (SMPTE ST 2094-40)
@@ -4328,14 +4443,15 @@ def _mkv_start(m):
         return 0.0
 
 
-def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU", av1=False):
+def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU", av1=False, track=None):
     """{key: the donor's NAL (pick) of the picture shown at that time} for a stretch whose pictures each take the
     donor's own. m: the donor's MkvLayout (the original itself when it is readable); want: {key: the picture's time
     in the donor, seconds}. A picture is matched by display time, not packet order: our GOPs differ from the donor's.
     Refuse when any picture of the stretch has no such NAL in the donor."""
     if m is None:
         raise Refuse("the donor's container cannot be read: no per-picture %s" % what)
-    vt = m.tracks[m.vtrack]
+    track = track or m.vtrack  # the donor's video track the pictures come from
+    vt = m.tracks[track]
     if vt["codec"] != ("V_AV1" if av1 else "V_MPEGH/ISO/HEVC"):
         raise Refuse("a stretch with per-picture %s needs a %s donor" % (what, "AV1" if av1 else "HEVC"))
     n, sc = (0 if av1 else parse_cp(vt["codec"], vt["private"])["nal_len"]), m.scale / NS
@@ -4348,14 +4464,14 @@ def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU", av1=False):
     found = {}
     for _p, _e, _ts, blocks in m.clusters(cues[i0][1], cues[i1][1] if i1 else m.end, strict=False):
         for tr, t, _k, d, _du in blocks:
-            if tr == m.vtrack and av1:  # every Dolby / HDR10+ metadata OBU of the donor's temporal unit, in its order
+            if tr == track and av1:  # every Dolby / HDR10+ metadata OBU of the donor's temporal unit, in its order
                 try:
                     r = [o for ty, o, p in split_obus(d) if ty == 5 and pick(p)]
                 except ValueError:
                     r = []
                 if r:
                     found[t * sc - st] = b"".join(r)
-            elif tr == m.vtrack:
+            elif tr == track:
                 r = [x for x in split_nals(d, n) if pick(x)]
                 if r:
                     found[t * sc - st] = bytes(r[-1])
@@ -4394,7 +4510,7 @@ def add_av1_meta(data: bytes, meta: bytes) -> bytes:
     return b"".join(o for _t, o, _p in ob[:k]) + meta + b"".join(o for _t, o, _p in ob[k:])
 
 
-def donor_meta(vt, v, rv, rm, want, meta, plus=None):
+def donor_meta(vt, v, rv, rm, want, meta, plus=None, track=None):
     """(meta, {key: [NAL, ...]}) of a profile 8 / HDR10+ stretch: each picture takes the donor's own RPU (donor also
     profile 8) and HDR10+ SEI for its display time when the donor's picture is our size and format, unfiltered, and
     has them on every picture of the stretch; a kind it cannot give stays in meta, the original's last, repeated"""
@@ -4410,7 +4526,7 @@ def donor_meta(vt, v, rv, rm, want, meta, plus=None):
     per = {k: [] for k in want}
     for pick, what in kinds:
         try:
-            got = donor_rpus(rm, want, pick, what)
+            got = donor_rpus(rm, want, pick, what, track=track)
         except Refuse:
             continue
         for k, x in got.items():
@@ -4700,6 +4816,12 @@ def end_patches(S, index):
         if k < 0:
             raise ToolError("the picture at B was not found in its cluster")
         patches = [(S.nxt[0] + k + o_, nb) for o_, nb in S.bpatch]
+    for d0, bp in S.xpatch:  # a further video track's CRA at B, marked BLA as the first track's is
+        buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
+        k = buf.find(d0)
+        if k < 0:
+            raise ToolError("the picture at B was not found in its cluster")
+        patches += [(S.nxt[0] + k + o_, nb) for o_, nb in bp]
     cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index, S.vtn)
     return patches, cpatch, cue_rep
 
