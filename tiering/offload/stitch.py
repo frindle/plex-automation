@@ -1037,11 +1037,16 @@ JOIN_CAP_S = 30.0  # a stretch's end moves on to a cue whose picture can be join
 
 
 def join_why(m, B):
-    """why the original's first video picture at the cue cluster at B cannot be joined (junction_at_b), or None"""
-    vt = m.tracks[m.vtrack]
+    """why the original's first video picture at the cue cluster at B cannot be joined (junction_at_b), or None; a
+    further video track must be joined too, with no leading pictures (extra_video encodes it as is)"""
     nxt = next(m.clusters(B, m.end, strict=False), None)
-    after_v = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == m.vtrack] if nxt else []
-    return junction_at_b(vt["codec"], parse_cp(vt["codec"], vt["private"])["nal_len"], after_v)[3]
+    for k, n in enumerate(sorted(t["number"] for t in m.tracks.values() if t["type"] == 1)):
+        vt = m.tracks[n]
+        after = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == n] if nxt else []
+        dropped, lead, _p, why = junction_at_b(vt["codec"], parse_cp(vt["codec"], vt["private"])["nal_len"], after)
+        if why or (k and (dropped or lead)):
+            return ("video track %d: " % n if k else "") + (why or "leading pictures at the end of the gap")
+    return None
 
 
 def retime(pts, target):

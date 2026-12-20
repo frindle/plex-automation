@@ -178,9 +178,9 @@ def tools(monkeypatch):
         raise AssertionError("ffmpeg run for a donor that needs nothing: %s" % cmd[:3])
     monkeypatch.setattr(st, "run", no_run)
     monkeypatch.setattr(st, "need_filters", lambda names: seen["filters"].append(tuple(names)))
-    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True:
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0:
                         seen["areas"].get((path, keys), seen["areas"].get(path, (w, h, 0, 0))))
-    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="": seen["grey"][path])
+    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0: seen["grey"][path])
     return seen
 
 
@@ -247,7 +247,7 @@ def test_a_donor_with_less_picture_than_ours_goes_inside_ours_with_bars(tools, m
     tools["areas"].update(o=(1920, 1080, 0, 0), r=(3840, 1600, 0, 280))  # ours IMAX 16:9, theirs scope
     mid, other = frames(1, t0=596.5), frames(2, t0=598.0)
     # the cut donor (its middle 16:9) is not our picture; the whole donor is the middle band of ours
-    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="": {
+    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0: {
         ("o", ""): frames(3, t0=596.5), ("o", "crop=1920:800:0:140"): mid,
         ("r", "crop=2844:1600:498:280"): other, ("r", "crop=3840:1600:0:280"): frames(1, t0=598.0)}[(path, vf)])
     rep = {}
