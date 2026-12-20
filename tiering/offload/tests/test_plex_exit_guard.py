@@ -105,61 +105,44 @@ def test_an_intel_runtime_abort_after_the_programs_own_trailer_exits_0():
         assert subprocess.run([x, "other"], env=g).returncode == -6  # another library's abort stays an abort
 
 
-# A reader of a file that, like tierfs over a lost stretch, fails with EIO from its middle (the stand-in is a second
-# preload under the guard), then exits with the code given.
-EIO = r"""
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <errno.h>
-#include <unistd.h>
-ssize_t read(int fd, void *b, size_t n) {
-  static ssize_t (*r)(int, void *, size_t);
-  if (!r) r = dlsym(RTLD_NEXT, "read");
-  if (fd > 2 && lseek(fd, 0, SEEK_CUR) >= 4) { errno = EIO; return -1; }
-  return r(fd, b, n);
-}
+# A demuxer stand-in: libavformat's av_read_frame returns AVERROR(EIO) from its third packet on (what a failed read of an
+# offloaded input comes back as; end of file is AVERROR_EOF, -541478725), and a reader that, like ffmpeg, ends the input
+# at an error and exits with the code given.
+DEMUX = r"""
+int av_read_frame(void *s, void *p) { static int n; (void)s; (void)p; return ++n < 3 ? 0 : -5; }
 """
 READER = r"""
-#include <fcntl.h>
 #include <stdlib.h>
-#include <unistd.h>
+int av_read_frame(void *, void *);
 int main(int argc, char **argv) {
-  char b[4];
-  int fd = open(argv[1], O_RDONLY);
-  while (read(fd, b, 4) > 0) {}  /* like ffmpeg's demuxer: an error ends the input */
-  if (argc > 3) exit(atoi(argv[3]));
-  return atoi(argv[2]);
+  while (av_read_frame(0, 0) >= 0) {}
+  if (argc > 2) exit(atoi(argv[2]));
+  return atoi(argv[1]);
 }
 """
 
 
 @pytest.mark.skipif(not CC, reason="no C compiler")
-def test_a_read_error_on_a_listed_input_turns_exit_0_into_74():
+def test_a_demuxer_read_error_turns_exit_0_into_74_when_watched():
     with tempfile.TemporaryDirectory() as d:
         def cc(*args):
             subprocess.run([CC, *args], check=True, capture_output=True, cwd=d)
-        for name, text in (("eio.c", EIO), ("r.c", READER)):
+        for name, text in (("demux.c", DEMUX), ("r.c", READER)):
             with open(os.path.join(d, name), "w") as f:
                 f.write(text)
         cc("-O2", "-shared", "-fPIC", "-nostdlib", "-fno-stack-protector", "-o", "guard.so", SRC)
-        cc("-shared", "-fPIC", "-o", "eio.so", "eio.c", "-ldl")
-        cc("-o", "r", "r.c")
-        f1, f2 = os.path.join(d, "a.bin"), os.path.join(d, "b.bin")
-        for p in (f1, f2):
-            with open(p, "wb") as f:
-                f.write(b"x" * 64)
+        cc("-shared", "-fPIC", "-o", "libdemux.so", "demux.c")
+        cc("-o", "r", "r.c", "-L.", "-ldemux", "-Wl,-rpath," + d)
         env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "PLEX_READ_GUARD")}
-        pre = f"{d}/guard.so:{d}/eio.so"
 
-        def rc(*args, guard=f1 + "\n", **kw):
-            e = {**env, "LD_PRELOAD": pre, **({"PLEX_READ_GUARD": guard} if guard else {})}
+        def rc(*args, watch=True, guard=True):
+            e = {**env, **({"LD_PRELOAD": f"{d}/guard.so"} if guard else {}), **({"PLEX_READ_GUARD": "1"} if watch else {})}
             return subprocess.run([f"{d}/r", *args], env=e).returncode
-        assert rc(f1, "0") == 74  # return 0 from main
-        assert rc(f1, "0", "0") == 74  # exit(0)
-        assert rc(f1, "3") == 3  # another code stays
-        assert rc(f2, "0") == 0  # a file that is not listed
-        assert rc(f1, "0", guard="") == 0  # no PLEX_READ_GUARD: nothing is watched
-        assert rc(f1, "0", guard=f2 + "\n" + f1 + "\n") == 74  # one of several lines
+        assert rc("0", guard=False) == 0  # without the guard: a cut-short run looks finished
+        assert rc("0") == 74  # return 0 from main
+        assert rc("0", "0") == 74  # exit(0)
+        assert rc("3") == 3  # another code stays
+        assert rc("0", watch=False) == 0  # PLEX_READ_GUARD not set (unlisted input): nothing is watched
 
 
 # A transcoder stand-in that has called through the guard once (its pointer to the real av_write_trailer is saved), waits
@@ -215,6 +198,6 @@ def test_replacing_the_guard_keeps_running_transcoders_alive():
 if __name__ == "__main__":
     test_an_abort_after_the_exit_code_is_chosen_keeps_that_code()
     test_an_intel_runtime_abort_after_the_programs_own_trailer_exits_0()
-    test_a_read_error_on_a_listed_input_turns_exit_0_into_74()
+    test_a_demuxer_read_error_turns_exit_0_into_74_when_watched()
     test_replacing_the_guard_keeps_running_transcoders_alive()
     print("ok")

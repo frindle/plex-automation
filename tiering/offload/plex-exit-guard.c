@@ -8,11 +8,12 @@
  * muxer's own per-segment trailers do not count), an abort() called from Intel's runtime exits 0: the output is
  * complete and flushed. And once main has returned or exit() was called, abort() exits with the code the transcoder
  * chose (a driver destructor at exit). Any other abort is untouched.
- * Read errors (EIO) on an offloaded input: with PLEX_READ_GUARD set by the wrapper (the listed -i paths, one per line), a
- * read/pread/readv that fails with EIO on an fd that is one of those files is remembered, and an exit code 0 then
- * becomes 74 (EX_IOERR). ffmpeg's demuxer ends the input at a read error other than EAGAIN as if the file had ended and
- * exits 0, so Plex took a cut-short conversion for a finished one (smoke 2349: 893 s of 4287 s kept as available). Other
- * exit codes stay. No -xerror: that stops at any damaged frame.
+ * Read errors: with PLEX_READ_GUARD set by the wrapper (for listed, offloaded inputs only), an av_read_frame that returns
+ * AVERROR(EIO) is remembered and an exit code 0 then becomes 74 (EX_IOERR). A read that fails with EIO (tierfs over a
+ * stretch it cannot rebuild) comes back from the demuxer that way, and ffmpeg ends that input as if the file had ended
+ * and exits 0, so Plex took a cut-short conversion for a finished one (smoke 2349: 893 s of 4287 s kept as available).
+ * Other exit codes stay. Not -xerror: that stops at any damaged frame. (Hooking libc's read does not work: Plex's
+ * transcoder never calls the preloaded read/open; its libavformat symbols are interposable.)
  * Test runs only: when /tmp/plex-exit-guard.log exists, what it did is appended there.
  * Built without libc (-nostdlib): its symbols come from the transcoder's own libc (musl or glibc).
  * Build: cc -O2 -shared -fPIC -nostdlib -fno-stack-protector -o plex-exit-guard.so plex-exit-guard.c */
@@ -21,10 +22,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
-static volatile int done, code, ended, ioerr;
+static volatile int done, code, ended, ioerr, watch;
 static int logfd = -1;
 static int (*real_main)(int, char **, char **);
 
@@ -56,11 +56,12 @@ static int intel_runtime(const char *path) {  /* basename starts with libigdrcl 
 
 __attribute__((constructor)) static void init(void) {
   logfd = open("/tmp/plex-exit-guard.log", O_WRONLY | O_APPEND | O_CLOEXEC);
+  watch = getenv("PLEX_READ_GUARD") != 0;
   say("loaded, pid ", getpid());
 }
 
 static int final(int c) {
-  if (c == 0 && ioerr) { say("read error on an offloaded input: exit ", 74); return 74; }
+  if (c == 0 && ioerr) { say("read error on the input: exit ", 74); return 74; }
   return c;
 }
 
@@ -89,45 +90,14 @@ static int guard_main(int argc, char **argv, char **envp) {
   return c;
 }
 
-/* an EIO on fd that is one of the PLEX_READ_GUARD paths (newline separated) is remembered; errno is kept */
-static void note_eio(int fd) {
-  const char *g = getenv("PLEX_READ_GUARD");
-  char p[32] = "/proc/self/fd/", t[4096];
-  int e = errno, i = 14, n;
-  if (ioerr || !g || !*g) return;
-  char d[12];
-  int k = 0;
-  do { d[k++] = (char)('0' + fd % 10); fd /= 10; } while (fd);
-  while (k) p[i++] = d[--k];
-  p[i] = 0;
-  n = (int)readlink(p, t, sizeof t - 1);
-  for (const char *l = g; n > 0 && *l;) {
-    int m = 0;
-    while (l[m] && l[m] != '\n') m++;
-    if (m == n) {
-      int j = 0;
-      while (j < m && l[j] == t[j]) j++;
-      if (j == m) { ioerr = 1; say("EIO on an offloaded input; path length ", n); break; }
-    }
-    l += m + (l[m] ? 1 : 0);
-  }
-  errno = e;
+/* A demuxer read error comes back from av_read_frame as AVERROR(EIO) (-5); end of file is AVERROR_EOF. */
+int av_read_frame(void *s, void *pkt) {
+  static int (*real)(void *, void *);
+  if (!real) real = (int (*)(void *, void *))dlsym(RTLD_NEXT, "av_read_frame");
+  int r = real(s, pkt);
+  if (r == -EIO && watch && !ioerr) { ioerr = 1; say("read error (EIO) from the demuxer", 0); }
+  return r;
 }
-
-#define GUARD_READ(ret, name, decl, args)                          \
-  ret name decl {                                                  \
-    static ret (*real) decl;                                       \
-    if (!real) real = (ret(*) decl)dlsym(RTLD_NEXT, #name);        \
-    ret r = real args;                                             \
-    if (r < 0 && errno == EIO) note_eio(fd);                       \
-    return r;                                                      \
-  }
-GUARD_READ(ssize_t, read, (int fd, void *b, size_t n), (fd, b, n))
-GUARD_READ(ssize_t, pread, (int fd, void *b, size_t n, off_t o), (fd, b, n, o))
-#ifndef pread64  /* musl may make pread64 a macro for pread; long: the 64-bit offset without off64_t */
-GUARD_READ(ssize_t, pread64, (int fd, void *b, size_t n, long o), (fd, b, n, o))
-#endif
-GUARD_READ(ssize_t, readv, (int fd, const struct iovec *v, int c), (fd, v, c))
 
 /* glibc passes 7 arguments, musl 6: forwarding 7 is harmless on x86_64 and aarch64 (the 7th is ignored) */
 typedef int (*start_fn)(int (*)(int, char **, char **), int, char **, void (*)(void), void (*)(void), void (*)(void),

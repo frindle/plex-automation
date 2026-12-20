@@ -131,8 +131,8 @@ def test_listed_opencl_tone_maps_become_tonemap_vaapi():
 
 
 def test_listed_inputs_get_the_read_error_guard():
-    """A read error (EIO) on a listed input turns exit 0 into 74 through plex-exit-guard.so, which gets the input's paths in
-    PLEX_READ_GUARD. Unlisted inputs, and every input when no list is readable, get neither the preload nor the variable."""
+    """A read error (EIO) on a listed input turns exit 0 into 74 through plex-exit-guard.so, which is preloaded with
+    PLEX_READ_GUARD=1. Unlisted inputs, and every input when no list is readable, get neither the preload nor the variable."""
     with tempfile.TemporaryDirectory() as d:
         mount = os.path.join(d, "fs")
         os.makedirs(mount)
@@ -154,7 +154,7 @@ def test_listed_inputs_get_the_read_error_guard():
             return subprocess.run([w, *args], capture_output=True, text=True, check=True, env=env).stdout
         assert go("-i", listed, "o.mp4") == "LD_PRELOAD=\nRG=|"  # no guard built: nothing
         open(g, "w").close()
-        assert go("-i", listed, "o.mp4") == f"LD_PRELOAD={g}\nRG={listed}\n{os.path.realpath(listed)}\n|"
+        assert go("-i", listed, "o.mp4") == f"LD_PRELOAD={g}\nRG=1|"
         assert go("-i", plain, "o.mp4") == "LD_PRELOAD=\nRG=|"
 
 
