@@ -285,6 +285,15 @@ def test_nal_types_tolerates_zero_padding_but_not_a_unit_running_past_its_sample
         m4._nal_types(lay(nal[:-2]), 0)
 
 
+def test_a_poc_type_2_encode_is_in_order_only_without_reordering(monkeypatch):
+    # Quick Sync codes a no-B GOP with picture order count type 2 (no counts in the slice headers): output order is decode order
+    monkeypatch.setattr(st, "h264_sps_info", lambda sps: {"poc_type": 2, "frame_mbs_only": 1})
+    aus = [([b"\x67"], [b"\x65"], 0)]
+    assert m4._order_why(aus, m4.AVC, ["I"], [0, 1, 2], 0) is None
+    assert "no frame order counts" in m4._order_why(aus, m4.AVC, ["I"], [0, 2, 1], 0)
+    assert "no frame order counts" in m4._order_why(aus, m4.AVC, ["I"], [0, 1, 2], 2)
+
+
 def test_a_sync_sample_inside_a_gop_is_a_non_idr_i_in_the_frame_list(monkeypatch):
     cts = [0, 3, 1, 2, 6, 4, 5, 7]  # the sync sample 4 is shown after everything before it: an anchor
     D = list(range(8))

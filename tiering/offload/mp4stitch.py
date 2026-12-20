@@ -723,6 +723,8 @@ def _order_why(aus, codec, kinds, ranks, reorder):
         sps = next(x for x in aus[0][0] if _ps_type(codec, x) == SPS[codec])
         if codec == AVC:
             f = sx.h264_sps_info(sps)
+            if f.get("poc_type") == 2 and f.get("frame_mbs_only") and not reorder and list(ranks) == sorted(ranks):
+                return None  # no B pictures: output order is decode order, which the counts-free type 2 says itself
             if f.get("poc_type") != 0 or not f.get("frame_mbs_only"):
                 return "the encode's SPS has no frame order counts to read"
             depth, bits = f.get("reorder"), f["poc_bits"]
