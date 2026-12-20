@@ -25,8 +25,8 @@
 # brightness/contrast step after it (procamp_vaapi b=25 c=1.4) matches OpenCL's picture (lab 2304: luma 79, SSIM 0.91).
 # Read errors: a read that fails with EIO on a listed input (a lost stretch tierfs cannot rebuild) makes ffmpeg end that
 # input as if the file had ended and exit 0, so Plex keeps a cut-short download or sync as finished. For every listed
-# input the wrapper preloads plex-exit-guard.so with PLEX_READ_GUARD=1: if the demuxer reports a read error (av_read_frame
-# returns EIO), the exit code 0 of that run becomes 74, and Plex marks the conversion failed (its queue retries).
+# input the wrapper preloads plex-exit-guard.so with PLEX_READ_GUARD=<marker file for the input>: if the demuxer reports a read error (av_read_frame
+# returns EIO), the exit code 0 of that run becomes 74, and Plex marks the conversion failed (its queue retries, in software: the wrapper refuses that run while the marker is under 10 min old).
 # The deploy job builds <this repo>/tiering/offload/plex-exit-guard.c and plex-hdr-meta.c into <Plex appdata> (/config).
 # Mount: <this repo>/tiering/offload/plex-transcoder-wrap.sh:/custom-cont-init.d/90-plex-transcoder-wrap.sh:ro
 # Env:   TIERING_SPS_LIST=<TIERFS_MOUNT>/plex-sps.list
@@ -68,7 +68,7 @@ for a; do
   case $a in *"]hwupload"*) up=1 ;; esac
   case $a in *derive_device=opencl*) ocl=1 ;; esac
   case $prev in
-    -i) if [ -z "$L" ] || [ ! -r "$L" ]; then hit=1; else listed "$a"; [ $? = 1 ] || { hit=1; rg=1; }; fi ;;
+    -i) if [ -z "$L" ] || [ ! -r "$L" ]; then hit=1; else listed "$a"; [ $? = 1 ] || { hit=1; [ -n "$rg" ] || rg="/tmp/plex-read-guard/$(printf %s "$a" | cksum | cut -d" " -f1)"; }; fi ;;
     -hwaccel | -hwaccel:*) hw=$a ;;
   esac
   prev=$a
@@ -103,10 +103,16 @@ elif [ "$mode" = cuda ]; then
     set -- "$@" "$a"
   done
 fi
+# Plex answers the exit 74 with a software retry (a new process start without -hwaccel): a fresh marker (under 10 min) of
+# the guard for this input means the same lost stretch is still there, so the retry fails at once instead of a CPU transcode.
+if [ -n "$rg" ]; then
+  [ -d /tmp/plex-read-guard ] || { mkdir -p /tmp/plex-read-guard && chmod 1777 /tmp/plex-read-guard; } 2>/dev/null
+  if [ -z "$hw" ] && [ -n "$(find "$rg" -mmin -10 2>/dev/null)" ]; then echo "plex-transcoder-wrap: read error on this input a moment ago, no software retry" >&2; exit 74; fi
+fi
 # OpenCL chains (Quick Sync HDR tone mapping): Intel's runtime aborts at teardown after a finished job (see the init script)
 G="$(dirname "$0")/plex-exit-guard.so"; pre=
 if [ -r "$G" ] && { [ "$ocl" = 1 ] || [ -n "$rg" ]; }; then
-  pre=$G; [ -n "$rg" ] && export PLEX_READ_GUARD=1
+  pre=$G; [ -n "$rg" ] && export PLEX_READ_GUARD="$rg"
   [ "$ocl" != 1 ] && [ "$tmv" = 1 ] && pre="$pre:$M"
 elif [ "$tmv" = 1 ]; then pre=$M; fi
 [ -n "$pre" ] && { LD_PRELOAD="$pre${LD_PRELOAD:+:$LD_PRELOAD}"; export LD_PRELOAD; }

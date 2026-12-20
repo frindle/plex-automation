@@ -132,7 +132,7 @@ def test_listed_opencl_tone_maps_become_tonemap_vaapi():
 
 def test_listed_inputs_get_the_read_error_guard():
     """A read error (EIO) on a listed input turns exit 0 into 74 through plex-exit-guard.so, which is preloaded with
-    PLEX_READ_GUARD=1. Unlisted inputs, and every input when no list is readable, get neither the preload nor the variable."""
+    PLEX_READ_GUARD=<marker file for the input>. Unlisted inputs, and every input when no list is readable, get neither the preload nor the variable."""
     with tempfile.TemporaryDirectory() as d:
         mount = os.path.join(d, "fs")
         os.makedirs(mount)
@@ -154,8 +154,22 @@ def test_listed_inputs_get_the_read_error_guard():
             return subprocess.run([w, *args], capture_output=True, text=True, check=True, env=env).stdout
         assert go("-i", listed, "o.mp4") == "LD_PRELOAD=\nRG=|"  # no guard built: nothing
         open(g, "w").close()
-        assert go("-i", listed, "o.mp4") == f"LD_PRELOAD={g}\nRG=1|"
+        mk = "/tmp/plex-read-guard/" + subprocess.run(f"printf %s '{listed}' | cksum | cut -d' ' -f1", shell=True, capture_output=True, text=True).stdout.strip()
+        if os.path.exists(mk):
+            os.remove(mk)
+        assert go("-i", listed, "o.mp4") == f"LD_PRELOAD={g}\nRG={mk}|"
         assert go("-i", plain, "o.mp4") == "LD_PRELOAD=\nRG=|"
+        # the guard tripped a moment ago: Plex's software retry (no -hwaccel) of the same input is refused at once
+        open(mk, "w").close()
+        try:
+            r = subprocess.run([w, "-i", listed, "o.mp4"], capture_output=True, text=True, env=env)
+            assert r.returncode == 74 and r.stdout == ""  # the transcoder did not start
+            assert go("-hwaccel", "vaapi", "-i", listed, "o.mp4").startswith("LD_PRELOAD=")  # a Quick Sync run goes on
+            assert go("-i", plain, "o.mp4") == "LD_PRELOAD=\nRG=|"  # another input too
+            os.utime(mk, (0, 0))  # an old marker is ignored
+            assert go("-i", listed, "o.mp4").startswith("LD_PRELOAD=")
+        finally:
+            os.remove(mk)
 
 
 def test_opencl_chains_preload_the_exit_guard():

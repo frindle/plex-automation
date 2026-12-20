@@ -136,12 +136,14 @@ def test_a_demuxer_read_error_turns_exit_0_into_74_when_watched():
         env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "PLEX_READ_GUARD")}
 
         def rc(*args, watch=True, guard=True):
-            e = {**env, **({"LD_PRELOAD": f"{d}/guard.so"} if guard else {}), **({"PLEX_READ_GUARD": "1"} if watch else {})}
+            e = {**env, **({"LD_PRELOAD": f"{d}/guard.so"} if guard else {}), **({"PLEX_READ_GUARD": f"{d}/marker"} if watch else {})}
             return subprocess.run([f"{d}/r", *args], env=e).returncode
         assert rc("0", guard=False) == 0  # without the guard: a cut-short run looks finished
+        assert rc("3") == 3 and not os.path.exists(f"{d}/marker")  # another code stays, no marker
         assert rc("0") == 74  # return 0 from main
+        assert os.path.exists(f"{d}/marker")  # left for the wrapper's software-retry refusal
+        os.remove(f"{d}/marker")
         assert rc("0", "0") == 74  # exit(0)
-        assert rc("3") == 3  # another code stays
         assert rc("0", watch=False) == 0  # PLEX_READ_GUARD not set (unlisted input): nothing is watched
 
 

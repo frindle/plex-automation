@@ -8,8 +8,8 @@
  * muxer's own per-segment trailers do not count), an abort() called from Intel's runtime exits 0: the output is
  * complete and flushed. And once main has returned or exit() was called, abort() exits with the code the transcoder
  * chose (a driver destructor at exit). Any other abort is untouched.
- * Read errors: with PLEX_READ_GUARD set by the wrapper (for listed, offloaded inputs only), an av_read_frame that returns
- * AVERROR(EIO) is remembered and an exit code 0 then becomes 74 (EX_IOERR). A read that fails with EIO (tierfs over a
+ * Read errors: with PLEX_READ_GUARD (a marker file path) set by the wrapper (for listed, offloaded inputs only), an av_read_frame that returns
+ * AVERROR(EIO) is remembered and an exit code 0 then becomes 74 (EX_IOERR) and the marker file is touched (the wrapper then refuses a CPU rerun). A read that fails with EIO (tierfs over a
  * stretch it cannot rebuild) comes back from the demuxer that way, and ffmpeg ends that input as if the file had ended
  * and exits 0, so Plex took a cut-short conversion for a finished one (smoke 2349: 893 s of 4287 s kept as available).
  * Other exit codes stay. Not -xerror: that stops at any damaged frame. (Hooking libc's read does not work: Plex's
@@ -24,7 +24,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-static volatile int done, code, ended, ioerr, watch;
+static volatile int done, code, ended, ioerr;
+static const char *watch;  /* PLEX_READ_GUARD: the marker file to leave when a read error ends the run */
 static int logfd = -1;
 static int (*real_main)(int, char **, char **);
 
@@ -56,12 +57,18 @@ static int intel_runtime(const char *path) {  /* basename starts with libigdrcl 
 
 __attribute__((constructor)) static void init(void) {
   logfd = open("/tmp/plex-exit-guard.log", O_WRONLY | O_APPEND | O_CLOEXEC);
-  watch = getenv("PLEX_READ_GUARD") != 0;
+  watch = getenv("PLEX_READ_GUARD");
+  if (watch && !*watch) watch = 0;
   say("loaded, pid ", getpid());
 }
 
 static int final(int c) {
-  if (c == 0 && ioerr) { say("read error on the input: exit ", 74); return 74; }
+  if (c == 0 && ioerr) {
+    int m = open(watch, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);  /* the wrapper refuses a software rerun for 10 min */
+    if (m >= 0) close(m);
+    say("read error on the input: exit ", 74);
+    return 74;
+  }
   return c;
 }
 
