@@ -286,6 +286,33 @@ def test_the_rewrites_a_header_needs_are_the_fields_that_only_change_frame_heade
     assert st.av1_seq_why(dict(orig, enable_filter_intra=1, enable_masked_compound=1), ours, True) == [
         "enable_filter_intra", "enable_masked_compound"]
     assert st.av1_seq_edits(dict(orig, order_hint_bits_minus_1=9), ours).get("oh") is None  # a wider order_hint is not ours to make
+    # warped motion and reference MVs: the header only gives inter frames a switch, which ours then turn off
+    bare = dict(ours, enable_warped_motion=0, enable_ref_frame_mvs=0)
+    assert st.av1_seq_edits(ours, bare) == {"wm": 1, "rmv": 1} and st.av1_seq_why(ours, bare, True) == []
+    assert st.av1_seq_edits(bare, ours) == {}  # ours has the switch and may have used it
+    assert st.av1_seq_why(bare, ours, True) == ["enable_warped_motion", "enable_ref_frame_mvs"]
+
+
+def test_an_inter_frame_gets_the_switches_of_warped_motion_and_reference_mvs_turned_off():
+    """the original's header has both tools, ours neither: use_ref_frame_mvs 0 after is_motion_mode_switchable
+    and allow_warped_motion 0 before reduced_tx_set, in inter frames that are not error resilient only"""
+    head = lambda ft, er, rmv, wm: [  # noqa: E731
+        ("show_existing_frame", 0, 1), ("frame_type", ft, 2), ("show_frame", 1, 1)] + er + [
+        ("disable_cdf_update", 0, 1), ("frame_size_override_flag", 0, 1), ("order_hint", 0x25, 7)] + (
+        [("is_motion_mode_switchable", 1, 1)] + rmv if ft == 1 else []) + [
+        ("base_q_idx", 100, 8), ("tx_mode", 1, 1)] + wm + [("reduced_tx_set", 1, 1)]
+    er0, er1 = [("error_resilient_mode", 0, 1)], [("error_resilient_mode", 1, 1)]
+    off = lambda n: [(n, 0, 1)]  # noqa: E731
+    pad = lambda x: int(x + "0" * (-len(x) % 8), 2).to_bytes(-(-len(x) // 8), "big")  # noqa: E731
+    for ours, want in ((head(1, er0, [], []), head(1, er0, off("use_ref_frame_mvs"), off("allow_warped_motion"))),
+                       (head(1, er1, [], []), head(1, er1, [], [])),  # error resilient: the original reads no switch either
+                       (head(0, [], [], []), head(0, [], [], []))):  # a key frame: no motion
+        (b, f, end), w = _hdr(ours), _hdr(want)[0]
+        p, q = pad(b) + b"\x12\x34", pad(w) + b"\x12\x34"
+        assert st.av1_uv_edit(_obu(6, p), p, (6, f, end), {"wm": 1, "rmv": 1}) == _obu(6, q)
+    b, f, end = _hdr(head(1, er0, [], []))
+    p, q = pad(b + "1"), pad(_hdr(head(1, er0, off("use_ref_frame_mvs"), []))[0] + "1")
+    assert st.av1_uv_edit(_obu(3, p), p, (3, f, end), {"rmv": 1}) == _obu(3, q)
 
 
 # ---------------------------------------------------------------- real rebuilds with ffmpeg

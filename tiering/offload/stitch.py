@@ -2308,7 +2308,8 @@ AV1_HDR10P = b"\x04\xb5\x00\x3c"  # the same with provider 0x003C: HDR10+ (per p
 
 
 AV1_FIXED = {"uv": "separate_uv_delta_q", "sct": "screen_content_tools", "lr": "enable_restoration",
-             "oh": "order_hint_bits_minus_1", "grain": "film_grain_params_present"}
+             "oh": "order_hint_bits_minus_1", "grain": "film_grain_params_present", "wm": "enable_warped_motion",
+             "rmv": "enable_ref_frame_mvs"}
 
 
 def av1_seq_edits(of: dict, nf: dict) -> dict:
@@ -2316,7 +2317,9 @@ def av1_seq_edits(of: dict, nf: dict) -> dict:
     that only add or drop a bit or two of a frame header, never one of its tile data (so not the coding tools):
     uv +1 insert diff_uv_delta / -1 delete it; sct delete allow_screen_content_tools (the original has no tools);
     lr zero lr_type for that many planes; oh (bits of ours, bits of theirs) drop the high bits of order_hint;
-    grain append apply_grain 0"""
+    grain append apply_grain 0; wm insert allow_warped_motion 0 and rmv use_ref_frame_mvs 0: of those two tools
+    the sequence header only says that an inter frame's header has the switch (AV1 5.9.2), which tile data and
+    motion vector prediction then go by (read_motion_mode, motion_field_estimation)"""
     g = lambda f, k: f.get(k, 0)  # noqa: E731
     if of.get("stop") or nf.get("stop"):
         return {}
@@ -2331,6 +2334,9 @@ def av1_seq_edits(of: dict, nf: dict) -> dict:
         ed["oh"] = (of["order_hint_bits_minus_1"] + 1, nf["order_hint_bits_minus_1"] + 1)  # 128 frames still tell before from after
     if g(of, "film_grain_params_present") and not g(nf, "film_grain_params_present"):
         ed["grain"] = 1
+    for k in ("wm", "rmv"):  # that way only: a frame of ours with the switch may have turned the tool on
+        if g(of, AV1_FIXED[k]) and not g(nf, AV1_FIXED[k]):
+            ed[k] = 1
     return ed
 
 
@@ -2563,6 +2569,12 @@ def av1_uv_edit(o: bytes, p: bytes, plan, ed=None) -> bytes:
         if any(n.startswith("ref_order_hint") for n in f):
             raise ToolError("an error resilient frame of ours")
         ops.append((at("order_hint", ed["oh"][1])[0], ed["oh"][1] - ed["oh"][0], ""))
+    # an inter frame that is not error resilient (a switch frame's error_resilient_mode is inferred: not traced)
+    if "is_motion_mode_switchable" in f and not f.get("error_resilient_mode", (0, 1))[1]:
+        if ed.get("rmv"):
+            ops.append((at("is_motion_mode_switchable")[0] + 1, 0, "0"))  # use_ref_frame_mvs comes right after it
+        if ed.get("wm"):
+            ops.append((at("reduced_tx_set")[0], 0, "0"))  # allow_warped_motion comes right before it
     if ed.get("grain") and (at("show_frame")[1] or f.get("showable_frame", (0, 0))[1]):
         ops.append((end, 0, "0"))  # film_grain_params end the header
     h = b[:end]
