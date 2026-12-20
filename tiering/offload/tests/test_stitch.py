@@ -2116,3 +2116,16 @@ def test_the_metadata_a_frame_carries_is_taken_off_the_room_for_its_picture():
     ivs = [dict(pos=0, end_pos=100000, t=0, end_t=1000)]
     plain = st.room_bytes(ivs, 0, [], [0], 24, 100, None)[1]
     assert st.room_bytes(ivs, 0, [], [0], 24, 100, None, 300)[1] == plain - 24 * 300
+
+
+def test_a_qsv_encode_keeps_room_for_one_picture():
+    # lab 2362: -bufsize 20155 gave hevc_qsv a 2.5 KB output buffer, and a key frame bigger than it came out empty
+    v = dict(enc="hevc_qsv", pix_fmt="yuv420p10le", fps=24, w=1920, h=1080, hdr={})
+    c = st.video_cmd(v, "in.mkv", 0, 31.0, 17132, 20155, 20155, [], "out.mkv")
+    assert c[c.index("-bufsize") + 1] == str(1920 * 1080) and c[c.index("-b:v") + 1] == "17132"
+    c = st.video_cmd(dict(v, fit=(1280, 720)), "in.mkv", 0, 31.0, 17132, 20155, 20155, [], "out.mkv")
+    assert c[c.index("-bufsize") + 1] == str(1280 * 720)
+    c = st.video_cmd(v, "in.mkv", 0, 1.0, 8e6, 16e6, 16e6, [], "out.mkv")  # a normal rate keeps its own buffer
+    assert c[c.index("-bufsize") + 1] == "16000000"
+    c = st.video_cmd(dict(v, enc="hevc_nvenc"), "in.mkv", 0, 31.0, 17132, 20155, 20155, [], "out.mkv")
+    assert c[c.index("-bufsize") + 1] == "20155"

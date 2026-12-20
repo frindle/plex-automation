@@ -2594,6 +2594,12 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     if is_cpu_enc(v["enc"]) and not cpu_encode():  # the last stop: no path starts a software video encode
         raise OrigRefuse(CPU_OFF)
     qsv = v["enc"].endswith("_qsv")
+    if qsv:
+        # ffmpeg sizes a QSV encoder's output buffer from -bufsize; a picture bigger than it comes out empty ("Invalid
+        # FrameType:0"; lab 2362: one near-empty second held a 31 s piece to 20155 bits). One bit per pixel holds any
+        # picture at the coarsest quantizer; the room checks after the encode still hold every interval to its bytes
+        w, h = v.get("fit") or (v["w"], v["h"])
+        bufsize = max(bufsize, w * h)
     svt = v["enc"] == "libsvtav1"
     pf = nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else qsv_pix_fmt(v["pix_fmt"]) if qsv else v["pix_fmt"]
     gf = gpu_frames(v)
