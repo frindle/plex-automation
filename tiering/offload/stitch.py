@@ -2914,6 +2914,8 @@ def rebuild_blockers(path):
             return why
         if not cpu_encode() and (why := _mkv_gpu_blocker(vt[0])):
             return why
+        if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (vt[0]["dv"] or (0,))[0] == 7 and dv7_layers(m, vt[0])[1]:
+            return "Dolby Vision profile 7 with a full enhancement layer (FEL): its residual cannot be rebuilt on the GPU"
         return av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else None
     finally:
         m.f.close()
@@ -4125,7 +4127,7 @@ def plan(a, rep, work):
 
     # ---- video: copy or encode
     keep_ps, pid = b"", None
-    meta, fb, rpus = [], 0, None
+    meta, fb, rpus, el = [], 0, None, []
     ps_est = 250
     vpk = None
     rate_info = {}
@@ -4141,7 +4143,9 @@ def plan(a, rep, work):
     else:
         strat[vt["number"]]["strategy"] = "encode"
         if vt["codec"] == "V_MPEGH/ISO/HEVC" and (hdr["dv"] or hdr["hdr10plus"]):
-            meta = own_meta(orig, vcues, vtn, A, nal_len)
+            meta = own_meta(orig, vcues, vtn, A, nal_len, el=el)
+            if el and (vt.get("dv") or (0,))[0] == 7:
+                meta = el_free_meta(meta)
             fb = sum(len(m) + nal_len for m in meta)
         p5 = vt.get("dv") == (5, 0) and vt["codec"] == "V_MPEGH/ISO/HEVC"
         want = {t: secs(t) + voff for t in target}
@@ -4153,9 +4157,12 @@ def plan(a, rep, work):
             rpus = {k: [x] for k, x in donor_rpus(rm, want).items()}
             meta = [x for x in meta if (x[0] >> 1) & 0x3F != 62]
         elif meta:
-            meta, rpus = donor_meta(vt, v, rv, rm, want, meta)
+            meta, rpus = donor_meta(vt, v, rv, rm, want, meta, drop_el=bool(el))
         if rpus:
             fb = sum(len(x) + nal_len for x in meta) + max(sum(len(x) + nal_len for x in p) for p in rpus.values())
+        if el:
+            strat[vtn]["notes"].append("Dolby Vision profile 7: the rebuilt pictures carry no enhancement layer (a minimum one, "
+                                       "no residual); their RPUs are the donor's / the original's without the EL mapping")
         got = meta + [x for p in (rpus or {}).values() for x in p]
         strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, dict(
             hdr, dv=hdr["dv"] and not any((x[0] >> 1) & 0x3F == 62 for x in got),
@@ -4267,9 +4274,10 @@ def _is_hdr10plus_sei(nal: bytes) -> bool:
     return nal[i + 1:i + 6] == HDR10P
 
 
-def own_meta(orig, vcues, vtn, A, nal_len, back=4):
+def own_meta(orig, vcues, vtn, A, nal_len, back=4, el=None):
     """[HDR10+ SEI NAL, Dolby Vision RPU NAL] (the ones the original has, bytes as it wrote them) last seen in the
-    `back` cue intervals before A: what every rebuilt picture carries, so a Dolby Vision screen stays in its mode"""
+    `back` cue intervals before A: what every rebuilt picture carries, so a Dolby Vision screen stays in its mode.
+    el: a list that gets True when a profile 7 enhancement layer NAL (type 63) is among them"""
     # shortcut: the repeat (RPU levels and HDR10+ curves are per scene) is only the fallback, for a donor that is not
     # the same kind, size and format or lacks a picture's metadata (donor_meta); a long gap then shows one scene's levels
     pos = [p for _t, p in vcues if p < A][-back:]
@@ -4277,6 +4285,8 @@ def own_meta(orig, vcues, vtn, A, nal_len, back=4):
     for _p, _e, _ts, blocks in orig.clusters(pos[0], A, strict=False) if pos else ():
         for tr, _t, _k, d, _du in blocks:
             for n in split_nals(d, nal_len) if tr == vtn else ():
+                if n and (n[0] >> 1) & 0x3F == 63 and el is not None:
+                    el[:] = [True]
                 if n and (n[0] >> 1) & 0x3F == 62:
                     rpu = bytes(n)
                 elif _is_hdr10plus_sei(n):
@@ -4286,6 +4296,45 @@ def own_meta(orig, vcues, vtn, A, nal_len, back=4):
 
 def _is_rpu(x):
     return bool(x) and (x[0] >> 1) & 0x3F == 62
+
+
+def dv7_layers(m, vt, spots=(0.25, 0.5, 0.75)):
+    """(enhancement layer NALs in the track, an RPU that is not a minimum EL or cannot be read) over one cue interval
+    at each spot of a profile 7 file: the EL of a MEL file is empty (the GPU rebuild drops it and the RPU's EL mapping);
+    a FEL's residual is picture detail no GPU encode can rebuild"""
+    from . import dvrpu
+    cues = m.vcues()
+    n = parse_cp(vt["codec"], vt["private"])["nal_len"]
+    el = full = False
+    for f in spots:
+        i = min(int(len(cues) * f), len(cues) - 2)
+        for _p, _e, _ts, blocks in m.clusters(cues[i][1], cues[i + 1][1], strict=False) if i >= 0 else ():
+            for tr, _t, _k, d, _du in blocks:
+                for x in split_nals(d, n) if tr == m.vtrack else ():
+                    ty = (x[0] >> 1) & 0x3F if x else 0
+                    el |= ty == 63
+                    if ty == 62:
+                        h = dvrpu.parse_rpu(bytes(x))
+                        full |= h is None or bool(h.get("nlq")) and not dvrpu.is_mel(h)
+    return el, el and full
+
+
+def el_free_meta(meta):
+    """profile 7 with its EL in the track: the original's RPU as the rebuilt pictures can carry it, without its EL
+    mapping. Only a minimum EL (no residual) is left out; a full one refuses the original."""
+    from . import dvrpu
+    if any(h is None or h.get("nlq") and not dvrpu.is_mel(h) for h in map(dvrpu.parse_rpu, filter(_is_rpu, meta))):
+        raise OrigRefuse("Dolby Vision profile 7 with a full enhancement layer: its residual cannot be rebuilt")
+    return [no_el(x) if _is_rpu(x) else x for x in meta]
+
+
+def no_el(nal: bytes) -> bytes:
+    """a profile 7 RPU as a base layer alone needs it (no EL mapping); Refuse when it cannot be rewritten"""
+    from . import dvrpu
+    out = dvrpu.drop_el(nal)
+    if out is None:
+        raise Refuse("a Dolby Vision RPU of the stretch cannot be rewritten without its enhancement layer mapping")
+    return out
 
 
 def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU"):
@@ -4325,16 +4374,19 @@ def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU"):
     return out
 
 
-def donor_meta(vt, v, rv, rm, want, meta):
+def donor_meta(vt, v, rv, rm, want, meta, drop_el=False):
     """(meta, {key: [NAL, ...]}) of a profile 8 / HDR10+ stretch: each picture takes the donor's own RPU (donor also
     profile 8) and HDR10+ SEI for its display time when the donor's picture is our size and format, unfiltered, and
-    has them on every picture of the stretch; a kind it cannot give stays in meta, the original's last, repeated"""
+    has them on every picture of the stretch; a kind it cannot give stays in meta, the original's last, repeated.
+    A profile 7 original (its RPU, with or without an EL in the track) takes a profile 7 or 8 donor's. drop_el: the original's
+    track carries an EL that the rebuilt pictures cannot: every RPU they take loses its EL mapping"""
     odv = vt.get("dv")
     dv = [sd for sd in rv.get("side_data_list") or [] if "dv_bl_signal_compatibility_id" in sd]
     same = ((int(rv.get("width") or 0), int(rv.get("height") or 0)) == (vt["w"], vt["h"])
             and rv.get("pix_fmt") == v.get("pix_fmt") and not (v.get("pre_vf") or v.get("post_vf") or v.get("fit")))
     kinds = []
-    if same and odv and odv[0] == 8 and dv and dv[0].get("dv_profile") == 8:
+    if same and odv and dv and (odv[0] == 8 and dv[0].get("dv_profile") == 8
+                                or odv[0] == 7 and dv[0].get("dv_profile") in (7, 8)):
         kinds.append((_is_rpu, "Dolby Vision RPU"))
     if same and any(_is_hdr10plus_sei(x) for x in meta):
         kinds.append((_is_hdr10plus_sei, "HDR10+ SEI"))
@@ -4345,7 +4397,7 @@ def donor_meta(vt, v, rv, rm, want, meta):
         except Refuse:
             continue
         for k, x in got.items():
-            per[k].append(x)
+            per[k].append(no_el(x) if drop_el and pick is _is_rpu else x)
         meta = [x for x in meta if not pick(x)]
     return meta, (per if any(per.values()) else None)
 

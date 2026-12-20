@@ -160,10 +160,12 @@ def is_mel(h) -> bool:
 
 def drop_el(nal: bytes):
     """the RPU NAL without its EL mapping (disable_residual_flag set, the NLQ header and data cut), CRC redone; None when
-    this RPU cannot be rewritten (see parse_rpu) or has no EL mapping to drop"""
+    this RPU cannot be rewritten (see parse_rpu); one with no EL mapping comes back as it is"""
     h = parse_rpu(nal)
-    if h is None or "nlq_data" not in h:
+    if h is None:
         return None
+    if "nlq_data" not in h:
+        return bytes(nal)
     r = h["rbsp"]
     s = bits_of(r, 0, len(r) * 8)
     f, (a, b), (c, d_) = h["flag_pos"], h["nlq_hdr"], h["nlq_data"]
