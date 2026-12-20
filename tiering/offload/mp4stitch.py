@@ -473,15 +473,15 @@ def _gpu_gop_why(m, k):
     takes every picture's type and place, so with it only leading pictures stop a GOP. Without it ffmpeg's encoder
     takes no per-frame types: only IDR first, a fixed number of B frames and an optional pyramid, so only a GOP
     that is regular passes."""
-    # shortcut: leading pictures stay local with qsvenc too (the runtime counts picture order up from the IDR), and
-    # so do the orders _gop_why refuses for x264 (a B after its b frames, deeper pyramids): pictures nothing refers
-    # to would wait in a DPB the encoder's SPS sizes for its own pyramid. Upgrade with a lab on those orders
+    # shortcut: the orders _gop_why refuses for x264 (a B after its b frames, deeper pyramids) stay local with qsvenc
+    # too: pictures nothing refers to would wait in a DPB the encoder's SPS sizes for its own pyramid. Upgrade with a
+    # lab on those orders. Leading pictures (HEVC, _gop_why) are coded after a grey IDR: _qsv_list, _radl_fix
     n = len(m.offs)
     s = m.sync[k]
     D = list(range(s, m.sync[k + 1] if k + 1 < len(m.sync) else n))
     rank, ty = frame_types(m, D)
     if shutil.which("qsvenc"):
-        return "pictures shown before their sync sample, which Quick Sync cannot code" if rank[s] else None
+        return None
     if any(i in m.syncset for i in D[1:]):
         return "a sync sample inside the GOP, which ffmpeg's Quick Sync encoder cannot place"
     got = [rank[i] for i in D]
@@ -685,11 +685,33 @@ def _src_map(n, pick, frozen, grey):
     return m
 
 
-def _qsv_list(D, rank, ty, qp, src):
-    """qsvenc's frame list: a line a picture in decode order, its display rank, type, own QP and decoded picture"""
+def _qsv_list(D, rank, ty, qp, src, pre=0):
+    """qsvenc's frame list: a line a picture in decode order, its display rank, type, own QP and decoded picture.
+    pre: one flat grey IDR ahead of the GOP (rank 0) shifts every rank up by it: the GOP's IDR then has pictures
+    ahead of it to show before it (an open GOP's leading pictures), as the runtime counts order from an IDR"""
     # a sync sample inside the GOP (not the first) is a non-IDR I: a lower-case i
-    return ["%d %s %d %d\n" % (rank[i], "i" if ty[rank[i]] == "I" and i != D[0] else ty[rank[i]], qp[rank[i]],
-                                src[rank[i]]) for i in D]
+    return ["0 I 26 -1\n"] * pre + ["%d %s %d %d\n" % (pre + rank[i], "i" if ty[rank[i]] == "I" and i != D[0] else ty[rank[i]],
+                                                      qp[rank[i]], src[rank[i]]) for i in D]
+
+
+def _radl_fix(aus, ranks, lead):
+    """the encode's access units with the GOP's IDR as IDR_W_RADL and its leading pictures (those with a rank under
+    lead) as RADL pictures, as x265 --radl writes them: Quick Sync writes IDR_N_LP and trailing pictures, and
+    only the NAL type differs (a RADL picture's slice header is a trailing picture's). The IDR is aus[0]"""
+    hevc = []
+    for j, (ps, nals, p) in enumerate(aus):
+        ns = []
+        for x in nals:
+            t = (x[0] >> 1) & 63
+            if j == 0 and t == 20:
+                t = 19
+            elif ranks[j] < lead and t in (0, 1):
+                t += 6
+            elif ranks[j] < lead and t < 32:
+                raise sx.ToolError("a leading picture coded as NAL type %d" % t)
+            ns.append(bytes([(x[0] & 0x81) | t << 1]) + bytes(x[1:]))
+        hevc.append((ps, ns, p))
+    return hevc
 
 
 def _qsvenc_cmd(S, lst, out, bf, reorder, raw, fps):
@@ -987,7 +1009,7 @@ def _encode_gop(S, g):
     # with leading pictures the IDR must be the keyint-th frame: grey frames ahead of it make the count up, and
     # their access units (and the first IDR, theirs) are dropped
     keyint = max(n - lead, lead + 1) if lead else -1
-    pre = keyint - lead if lead else 0
+    pre = (1 if getattr(S, "qsv", None) else keyint - lead) if lead else 0
     if S.vfr:  # each display rank takes the replacement's frame nearest its own time
         T = [c / o.timescale + S.clk + S.voff for c in sorted(o.cts[i] for i in D)]
         fps = S.fr_dec
@@ -998,7 +1020,7 @@ def _encode_gop(S, g):
     bf, bps = _longest_run(ty), 2 if S.v["pix_fmt"] == "yuv420p10le" else 1
     gpu, qsv = S.gpu, getattr(S, "qsv", None)  # qsv: qsvenc's (bf, reorder) for the stretch
     pyr = _qsv_mode(n, bf, [rank[i] for i in D]) if gpu and not qsv else None
-    if gpu and (lead if qsv else pyr is None):
+    if gpu and not qsv and pyr is None:
         raise sx.ToolError("a frame order Quick Sync cannot make")  # the gate refuses these files: not reached
     t0 = time.monotonic()
     pad, tight, pas = S.pad if S.share_x else None, False, -1
@@ -1015,7 +1037,7 @@ def _encode_gop(S, g):
                 if not os.path.getsize(raw):
                     _spool(_dec_cmd(S, ss, nf, fps, pad, raw), raw, nf, fsz, base + ".err")
                 with open(qpf, "w") as f:
-                    f.writelines(_qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey)))
+                    f.writelines(_qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey), pre))
                 _run_one(_qsvenc_cmd(S, qpf, es, *qsv, raw, fps), base + ".err")
                 if not keep:
                     open(raw, "w").close()
@@ -1033,6 +1055,8 @@ def _encode_gop(S, g):
                 aus = _split_aus(f.read(), codec)
             if len(aus) != pre + n:
                 raise sx.ToolError("%d access units from %d frames" % (len(aus), pre + n))
+            if pre and qsv:  # the grey IDR's access unit is dropped, its sets kept for the GOP's IDR
+                aus = _radl_fix([(aus[0][0], aus[1][1], aus[1][2])] + aus[2:], [rank[i] for i in D], lead)
             if pas == 0 and gpu:  # no CPU decode to read the order back: the pictures' kinds
                 why = _gpu_aus_why(aus, codec, [ty[rank[i]] for i in D], *(([rank[i] for i in D], qsv[1]) if qsv else ()))
                 if why:
@@ -1043,7 +1067,7 @@ def _encode_gop(S, g):
                     raise sx.ToolError("the encode's frame order is not the original's (%s against %s)" % (
                         [j - pre for j in seq[pre:pre + 8]], [rank[D[j]] for j in range(min(n, 8))]) + " pre=%d lead=%d keyint=%d types=%s" % (
                         pre, lead, keyint, [_ps_type(codec, a[1][0]) for a in aus[max(0, pre - 3):pre + 8]]))
-            if pre:  # the GOP is what follows the grey ones: its IDR_W_RADL, the RADL pictures, the rest, under the first IDR's sets
+            if pre and not qsv:  # the GOP is what follows the grey ones: its IDR_W_RADL, the RADL pictures, the rest, under the first IDR's sets
                 if not aus[pre][1] or _ps_type(codec, aus[pre][1][0]) != 19:
                     raise sx.ToolError("the encode's IDR is not where the grey frames end")
                 aus = [(aus[0][0], aus[pre][1], aus[pre][2])] + aus[pre + 1:]
