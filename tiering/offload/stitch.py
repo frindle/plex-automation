@@ -1023,10 +1023,30 @@ def framing_cost(o_frames, r_frames, d, search=0.1):
     return best
 
 
+# what Quick Sync decodes (codec -> pixel formats); anything else would fall back to a CPU decode
+GPU_DECODES = {"h264": ("yuv420p", "yuvj420p"), "hevc": ("yuv420p", "yuv420p10le"), "av1": ("yuv420p", "yuv420p10le"),
+               "vp9": ("yuv420p", "yuv420p10le"), "mpeg2video": ("yuv420p",)}
+
+
+def donor_gpu_blocker(rv):
+    """Why Quick Sync cannot decode this donor video stream (ffprobe's), or None; only with CPU video work off.
+    A stream with no codec_name is not judged."""
+    c, pf = rv.get("codec_name"), rv.get("pix_fmt")
+    if cpu_encode() or not c:
+        return None
+    if c not in GPU_DECODES:
+        return "its video is %s, which Quick Sync cannot decode (%s)" % (c, CPU_OFF)
+    if pf and pf not in GPU_DECODES[c]:
+        return "its %s video is %s, which Quick Sync cannot decode (%s)" % (c, pf, CPU_OFF)
+    return None
+
+
 def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep):
     """v's extra filters (donor_vf) for a replacement of another picture size than ours or HDR for our SDR
     file, with the framing proved on the frames before the gap: {} for one of our size and transfer, so its
     commands are unchanged. Refuse: an SDR picture for our HDR one, framed otherwise, or not proved."""
+    if why := donor_gpu_blocker(rv):  # before any frame of it is read
+        raise Refuse(why)
     o_trc, r_trc = ovs.get("color_transfer"), rv.get("color_transfer")
     dv = [sd for sd in rv.get("side_data_list") or [] if "dv_bl_signal_compatibility_id" in sd]
     if dv and dv[0]["dv_bl_signal_compatibility_id"] == 0:  # profile 5: its colours come from the RPU, which an encode drops

@@ -188,6 +188,18 @@ _HEVC = re.compile(r"(?i)(?<![a-z0-9])(?:x\.?265|h\.?265|hevc)(?![a-z0-9])")
 _AV1 = re.compile(r"(?i)(?<![a-z0-9])av1(?![a-z0-9])")
 _HDR = re.compile(r"(?i)(?<![a-z0-9])(?:hdr10\+?|hdr|dv|dovi|dolby[ .-]?vision)(?![a-z0-9])")
 PICTURE_MIN_FRAC = 0.8
+# names of video Quick Sync cannot decode (MPEG-4 ASP, VC-1, H.264 10-bit); MPEG-2 decodes
+_NO_GPU_DEC = re.compile(r"(?i)(?<![a-z0-9])(?:xvid|divx|vc-?1|wmv\d*|hi10p?)(?![a-z0-9])")
+_TEN_BIT = re.compile(r"(?i)(?<![a-z0-9])10[ .-]?bit(?![a-z0-9])")
+
+
+def gpu_undecodable(title: str) -> bool:
+    """True when the name says video Quick Sync cannot decode, so no rebuild could read it with CPU video work off.
+    shortcut: 10bit counts only when no HEVC/AV1 tag shows (those decode 10-bit), upgrade if a name hides its codec"""
+    from .stitch import cpu_encode
+    if cpu_encode():
+        return False
+    return bool(_NO_GPU_DEC.search(title) or (_TEN_BIT.search(title) and not (_HEVC.search(title) or _AV1.search(title))))
 
 
 def _avc_equiv(name: str) -> float:
@@ -654,6 +666,10 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
         if fit and fit.same_res and not fit.donor and src_res and rel.resolution and rel.resolution != src_res:
             unfit += 1
             drop(rel, "another resolution by its name")
+            continue
+        if fit and fit.donor and gpu_undecodable(rel.title):
+            unfit += 1
+            drop(rel, "video the GPU cannot decode by its name (CPU video work is off)")
             continue
         if fit and not english_kept(rel.title, ident["title"], own_lang):
             unfit += 1

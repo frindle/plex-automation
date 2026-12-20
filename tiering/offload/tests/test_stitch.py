@@ -1991,3 +1991,21 @@ def test_join_why_reads_the_first_picture_of_the_cue_cluster(tmp_path, nal_type,
         assert (st.join_why(m, m.vcues()[1][1]) is None) is joinable
     finally:
         m.f.close()
+
+
+@pytest.mark.parametrize("rv,bad", [
+    ({"codec_name": "mpeg4", "pix_fmt": "yuv420p"}, True), ({"codec_name": "vc1", "pix_fmt": "yuv420p"}, True),
+    ({"codec_name": "wmv3"}, True), ({"codec_name": "h264", "pix_fmt": "yuv420p10le"}, True),
+    ({"codec_name": "h264", "pix_fmt": "yuv422p"}, True), ({"codec_name": "hevc", "pix_fmt": "yuv444p"}, True),
+    ({"codec_name": "hevc", "pix_fmt": "yuv420p12le"}, True),
+    ({"codec_name": "h264", "pix_fmt": "yuv420p"}, False), ({"codec_name": "hevc", "pix_fmt": "yuv420p10le"}, False),
+    ({"codec_name": "av1", "pix_fmt": "yuv420p10le"}, False), ({"codec_name": "mpeg2video", "pix_fmt": "yuv420p"}, False),
+    ({}, False)])
+def test_a_donor_the_gpu_cannot_decode_is_refused_with_cpu_off(monkeypatch, rv, bad):
+    monkeypatch.delenv("TIERING_CPU_ENCODE", raising=False)
+    assert bool(st.donor_gpu_blocker(rv)) is bad
+    if bad:
+        with pytest.raises(st.Refuse, match="Quick Sync"):
+            st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (1920, 1080), {}, rv, {})
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+    assert st.donor_gpu_blocker(rv) is None
