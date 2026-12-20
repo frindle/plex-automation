@@ -1013,6 +1013,9 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep):
     file, with the framing proved on the frames before the gap: {} for one of our size and transfer, so its
     commands are unchanged. Refuse: an SDR picture for our HDR one, framed otherwise, or not proved."""
     o_trc, r_trc = ovs.get("color_transfer"), rv.get("color_transfer")
+    dv = [sd for sd in rv.get("side_data_list") or [] if "dv_bl_signal_compatibility_id" in sd]
+    if dv and dv[0]["dv_bl_signal_compatibility_id"] == 0:  # profile 5: its colours come from the RPU, which an encode drops
+        raise Refuse("its picture is Dolby Vision profile %s only: without the RPU its colours are wrong" % dv[0].get("dv_profile"))
     if o_trc in HDR_TRC and r_trc not in HDR_TRC:
         raise Refuse("its picture is not HDR (%s): it cannot fill our %s picture" % (r_trc or "untagged", o_trc))
     tone = tonemap_vf(rv, ovs.get("pix_fmt") or "yuv420p") if r_trc in HDR_TRC and o_trc not in HDR_TRC else None
@@ -2384,9 +2387,13 @@ def gpu_video_filter(v, pf):
     pre, post = tr(v.get("pre_vf")), tr(v.get("post_vf"))
     w, h = v.get("fit") or (v["w"], v["h"])
     # the tone map is Quick Sync's VPP, last: tonemap_vaapi refuses frames without mastering-display data (lab 2289,
-    # EINVAL); vpp_qsv tone maps them too. Pads before it stay p010 black, which maps to black
+    # EINVAL); vpp_qsv tone maps them too. Pads before it stay p010 black, which maps to black. vpp_qsv leaves the
+    # frames tagged PQ (lab 2291): setparams gives them our tags, else the encoder writes PQ and ffmpeg converts on the CPU
+    tags = "setparams=color_primaries=%s:color_trc=%s:colorspace=%s:range=%s" % tuple(
+        v.get(k) if v.get(k) not in (None, "unknown") else d for k, d in
+        (("primaries", "bt709"), ("trc", "bt709"), ("space", "bt709"), ("range", "tv")))
     return ",".join(["hwupload"] + pre + ["fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
-                    + post + ["hwmap=derive_device=qsv", "format=qsv"] + (["vpp_qsv=format=%s:tonemap=1" % fmt] if tone else []))
+                    + post + ["hwmap=derive_device=qsv", "format=qsv"] + (["vpp_qsv=format=%s:tonemap=1" % fmt, tags] if tone else []))
 
 
 def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):

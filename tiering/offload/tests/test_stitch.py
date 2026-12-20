@@ -1854,11 +1854,12 @@ def test_gpu_donor_tonemap_is_the_vpp_after_the_map(monkeypatch):
     c = gpu_cmd(monkeypatch, v)
     assert c[c.index("-vf") + 1] == (
         "hwupload,crop=3840:1600:0:280,fps=24000/1001,scale_vaapi=w=1920:h=800:format=p010,"
-        "pad_vaapi=w=1920:h=1080:x=0:y=140,hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1")
-    same = dict(TONE_V, pre_vf=tone)
+        "pad_vaapi=w=1920:h=1080:x=0:y=140,hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+    same = dict(TONE_V, pre_vf=tone, primaries="bt470bg", space="bt470bg", trc="unknown")  # ours, unknown: bt709
     assert gpu_cmd(monkeypatch, same)[gpu_cmd(monkeypatch, same).index("-vf") + 1] == (
         "hwupload,fps=24000/1001,scale_vaapi=w=1920:h=1080:format=p010,"
-        "hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1")
+        "hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1"
+        ",setparams=color_primaries=bt470bg:color_trc=bt709:colorspace=bt470bg:range=tv")
 
 
 def test_gpu_floors_use_gpu_filters_and_the_freeze_graph(monkeypatch):
@@ -1895,3 +1896,14 @@ def test_with_cpu_encodes_off_a_cpu_encoder_is_refused(monkeypatch):
     v = dict(av1={}, w=64, h=64, pix_fmt="yuv420p", fps=24)
     why = st.av1_fit(v, b"", st.AV1_CPU, lambda n: n)
     assert "TIERING_CPU_ENCODE" in why and "libsvtav1" in why
+
+
+def test_a_dolby_vision_profile_5_donor_is_refused(monkeypatch):
+    monkeypatch.setattr(st, "_FILTERS", {"zscale", "tonemap"})
+    rv = {"color_transfer": "smpte2084", "width": 1920, "height": 1080,
+          "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 5, "dv_bl_signal_compatibility_id": 0}]}
+    with pytest.raises(st.Refuse, match="profile 5"):
+        st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (1920, 1080), {"color_transfer": "bt709"}, rv, {})
+    rv["side_data_list"][0].update(dv_profile=8, dv_bl_signal_compatibility_id=1)  # an HDR10 base layer: tone mapped
+    rep = {}
+    assert "pre_vf" in st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (1920, 1080), {"color_transfer": "bt709"}, rv, rep)
