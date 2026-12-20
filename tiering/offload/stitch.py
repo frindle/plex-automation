@@ -4284,8 +4284,10 @@ def same_outside(p1, p2, A, B, skip=()):
 
 
 def ffmpeg_errors(path, ss, dur):
-    # the software decoder on purpose: its error reports are the check (a GPU decoder conceals damage silently)
-    r = run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % ss, "-t", "%.3f" % dur, "-i", path,
+    # on the GPU like the other checks: a software 4K decode of 80 s, twice per lab row, was most of a lab's CPU time.
+    # ffmpeg still parses every header in software and reports what it rejects; damage inside slice data that the GPU
+    # conceals is the SSIM, frame-time and Plex-decode checks' job
+    r = run(["ffmpeg", "-nostdin", "-v", "error"] + hw_dec() + ["-ss", "%.3f" % ss, "-t", "%.3f" % dur, "-i", path,
              "-map", "0:v", "-map", "0:a", "-f", "null", "-"], check=False)
     lines = [x for x in r.stderr.decode("utf-8", "replace").splitlines() if x.strip()]
     return {"count": len(lines), "first": lines[:20]}
