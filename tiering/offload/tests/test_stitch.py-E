@@ -1,0 +1,2086 @@
+"""stitch.py proof tool: EBML primitives, Void padding, a synthetic segment, cluster writing, NAL
+helpers and the envelope alignment. Pure Python, no ffmpeg."""
+import os
+import random
+import struct
+import subprocess
+from fractions import Fraction
+from types import SimpleNamespace
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import pytest  # noqa: E402
+from tiering.offload import stitch as st  # noqa: E402
+
+
+@pytest.mark.parametrize("v", [0, 1, 126, 127, 128, 16382, 16383, 2 ** 21, 2 ** 28 - 2, 2 ** 35])
+def test_size_round_trip(v):
+    b = st.enc_size(v)
+    assert st.read_size(b, 0) == (v, len(b))
+
+
+def test_vint_edges():
+    assert st.enc_size(126) == b"\xfe"
+    assert len(st.enc_size(127)) == 2           # all ones is "unknown", so 127 needs two bytes
+    assert st.enc_size(5, 4) == b"\x10\x00\x00\x05"
+    assert st.read_size(b"\xff", 0) == (None, 1)
+    assert st.read_size(b"\x01\xff\xff\xff\xff\xff\xff\xff", 0)[0] is None
+    with pytest.raises(ValueError):
+        st.vint_len(0)
+
+
+def test_ids():
+    assert st.read_id(st.enc_id(st.CLUSTER), 0) == (st.CLUSTER, 4)
+    assert st.read_id(st.enc_id(st.TSCALE), 0) == (st.TSCALE, 3)
+    assert st.enc_id(st.VOID) == b"\xec"
+
+
+@pytest.mark.parametrize("n", list(range(2, 21)) + [127, 128, 129, 130, 1000, 16383, 16384, 16385, 300000])
+def test_void_is_exact(n):
+    v = st.void(n)
+    assert len(v) == n
+    eid, p = st.read_id(v, 0)
+    size, p = st.read_size(v, p)
+    assert eid == st.VOID and p + size == n
+
+
+def test_void_one_byte_is_impossible():
+    with pytest.raises(ValueError):
+        st.void(1)
+
+
+@pytest.mark.parametrize("avail_extra", list(range(0, 24)) + [1000, 70000])
+def test_pack_fills_exactly(avail_extra):
+    blocks = [st.block_bytes(1, 0, True, b"x" * 50), st.block_bytes(2, 3, False, b"y" * 9)]
+    need = len(st.cluster_bytes(10, blocks))
+    out = st.pack_interval(10, blocks, need + avail_extra)
+    assert len(out) == need + avail_extra
+    assert st.pack_interval(10, blocks, need - 1) is None
+
+
+def test_cluster_round_trip():
+    blocks = [st.block_bytes(1, 0, True, b"key"), st.block_bytes(1, 40, False, b"delta"),
+              st.block_bytes(3, 5, False, b"hello", dur=2000)]
+    buf = st.cluster_bytes(123456, blocks)
+    eid, p = st.read_id(buf, 0)
+    size, p = st.read_size(buf, p)
+    assert eid == st.CLUSTER and p + size == len(buf)
+    ts, got = st.parse_cluster(buf[p:])
+    assert ts == 123456
+    assert got == [(1, 123456, True, b"key", None), (1, 123496, False, b"delta", None),
+                   (3, 123461, True, b"hello", 2000)]
+
+
+def test_laced_blocks_keep_their_lacing_when_copied():
+    # a laced audio block (several frames behind a lace header) read and written again keeps its
+    # lacing bits: without them a player decodes the lace header plus all frames as one frame
+    frames = b"\x02" + bytes([3, 3]) + b"aaabbbccc"  # Xiph lacing: 3 frames, sizes 3, 3, rest
+    raw = st.enc_size(2) + struct.pack(">hB", 7, 0x80 | 0x02) + frames
+    plain = st.block_bytes(2, 9, True, b"one frame")
+    buf = st.cluster_bytes(1000, [st.element(st.SIMPLEBLOCK, raw), plain])
+    _, p = st.read_id(buf, 0)
+    _, p = st.read_size(buf, p)
+    _, got = st.parse_cluster(buf[p:])
+    (tr, t, key, data, dur), second = got
+    assert (tr, t, key, data, dur) == (2, 1007, True, frames, None) and data.lace == 0x02
+    assert getattr(second[3], "lace", 0) == 0
+    # written back: the same flags byte, as a SimpleBlock and inside a BlockGroup
+    again = st.block_bytes(2, 7, True, data)
+    assert again == st.element(st.SIMPLEBLOCK, raw)
+    _, got2 = st.parse_cluster(st.element(st.TIMESTAMP, st.uint(0)) + st.block_bytes(2, 7, True, data, dur=32))
+    assert got2[0][3] == frames and got2[0][3].lace == 0x02 and got2[0][4] == 32
+
+
+def _track(num, ty, codec, **kw):
+    p = st.element(st.TRACKNUMBER, st.uint(num)) + st.element(st.TRACKTYPE, st.uint(ty))
+    p += st.element(st.CODECID, codec.encode())
+    if "lang" in kw:
+        p += st.element(st.LANGUAGE, kw["lang"].encode())
+    if "dd" in kw:
+        p += st.element(st.DEFDUR, st.uint(kw["dd"]))
+    if "w" in kw:
+        p += st.element(st.VIDEO, st.element(st.PIXW, st.uint(kw["w"])) + st.element(st.PIXH, st.uint(kw["h"])))
+    if "ch" in kw:
+        p += st.element(st.AUDIO, st.element(st.SAMPFREQ, struct.pack(">d", 48000.0))
+                        + st.element(st.CHANNELS, st.uint(kw["ch"]))
+                        + (st.element(st.BITDEPTH, st.uint(kw["bits"])) if "bits" in kw else b""))
+    if "cp" in kw:
+        p += st.element(st.CODECPRIVATE, kw["cp"])
+    return st.element(st.TRACKENTRY, p)
+
+
+DEFAULT_TRACKS = (_track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, dd=41708333)
+                  + _track(2, 2, "A_EAC3", lang="fre", ch=6) + _track(3, 17, "S_TEXT/UTF8", lang="eng"))
+
+
+def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=None):
+    ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
+    info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", 8000.0)))
+    tracks = st.element(st.TRACKS, tracks_body)
+    clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, vdata or b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
+                for i in range(n_clusters)]
+    # SeekHead and Cues have fixed sizes, so positions can be computed with placeholders
+    def seek(eid, pos):
+        return st.element(st.SEEK, st.element(st.SEEKID, st.enc_id(eid)) + st.element(st.SEEKPOS, st.uint(pos, 4)))
+
+    def seekhead(pi, pt, pc):
+        return st.element(st.SEEKHEAD, seek(st.INFO, pi) + seek(st.TRACKS, pt) + seek(st.CUES, pc))
+    sh_len = len(seekhead(0, 0, 0))
+    pos_info = sh_len
+    pos_tracks = pos_info + len(info)
+    pos_cl = pos_tracks + len(tracks)
+    rel, cur = [], pos_cl
+    for c in clusters:
+        rel.append(cur)
+        cur += len(c)
+    pos_cues = cur
+    cues = st.element(st.CUES, b"".join(
+        st.element(st.CUEPOINT, st.element(st.CUETIME, st.uint(i * 2000)) + st.element(
+            st.CUETRACKPOS, st.element(st.CUETRACK, st.uint(1)) + st.element(st.CUECLUSTERPOS, st.uint(r))))
+        for i, r in enumerate(rel))) if cues else st.element(st.CUES, b"")
+    seg = seekhead(pos_info, pos_tracks, pos_cues) + info + tracks + b"".join(clusters) + cues
+    data = ebml + st.enc_id(st.SEGMENT) + st.enc_size(len(seg), 8) + seg
+    with open(path, "wb") as f:
+        f.write(data)
+    return len(ebml) + 4 + 8, rel
+
+
+def test_synthetic_segment_parses(tmp_path):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    m = st.MkvLayout(p)
+    assert m.seg == seg0 and m.scale == 1000000 and m.duration == 8000.0
+    assert m.tracks[1]["codec"] == "V_MPEGH/ISO/HEVC" and (m.tracks[1]["w"], m.tracks[1]["h"]) == (1920, 800)
+    assert m.tracks[1]["dd"] == 41708333
+    assert (m.tracks[2]["lang"], m.tracks[2]["ch"], m.tracks[2]["rate"]) == ("fra", 6, 48000.0)
+    assert m.first_cluster == seg0 + rel[0]
+    assert m.vcues() == [(i * 2000, seg0 + r) for i, r in enumerate(rel)]
+    got = list(m.clusters(seg0 + rel[1], seg0 + rel[3]))
+    assert [g[0] for g in got] == [seg0 + rel[1], seg0 + rel[2]]
+    assert got[0][3][0] == (1, 2000, True, b"k1", None)
+    # the same range read non-strictly up to the Cues stops cleanly
+    assert len(list(m.clusters(m.first_cluster, m.end, strict=False))) == 4
+
+
+def test_audio_encoders_cover_mp2_mp3_and_pcm_by_bit_depth():
+    a = lambda codec, bits=0: st.audio_enc({"codec": codec, "bits": bits})  # noqa: E731
+    assert (a("A_MPEG/L2"), a("A_MPEG/L3"), a("A_EAC3")) == ("mp2", "libmp3lame", "eac3")
+    assert (a("A_PCM/INT/LIT", 16), a("A_PCM/INT/LIT", 24), a("A_PCM/INT/BIG", 24)) == \
+        ("pcm_s16le", "pcm_s24le", "pcm_s24be")
+    assert a("A_PCM/FLOAT/IEEE", 32) == "pcm_f32le"
+    # PCM of a depth nothing makes, or one the file does not state, has no encoder
+    assert a("A_PCM/INT/LIT", 20) is None and a("A_PCM/INT/LIT") is None
+    assert a("A_VORBIS") is None and a("A_PCM/INT/LIT", 16) and "A_PCM/INT/LIT" in st.LOSSLESS
+
+
+def test_mpeg_audio_below_32_khz_takes_the_lower_rates():
+    assert st.fixed_kbps({"codec": "A_MPEG/L2", "rate": 24000.0})[-1] == 160
+    assert st.fixed_kbps({"codec": "A_MPEG/L3", "rate": 48000.0})[-1] == 320
+    assert st.fixed_kbps({"codec": "A_AC3", "rate": 48000.0}) is st.AC3_KBPS
+    assert st.fixed_kbps({"codec": "A_AAC", "rate": 48000.0}) is None
+
+
+def test_parse_tracks_reads_the_bit_depth(tmp_path):
+    p = str(tmp_path / "pcm.mkv")
+    make_mkv(p, tracks_body=_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=24))
+    m = st.MkvLayout(p)
+    try:
+        assert (m.tracks[2]["bits"], m.tracks[1]["bits"]) == (24, 0)
+    finally:
+        m.f.close()
+
+
+@pytest.mark.parametrize("body,cues,why", [
+    (DEFAULT_TRACKS, True, None),
+    (_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=16), True, None),
+    (_track(1, 1, "V_AV1", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "AV1 key frame cannot be read"),
+    (_track(1, 1, "V_VP9", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "video codec V_VP9"),
+    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_VORBIS", ch=2), True,
+     "no encoder for audio A_VORBIS"),
+    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=20), True,
+     "no encoder for audio A_PCM/INT/LIT/20"),
+    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 1, "V_MPEGH/ISO/HEVC", w=640, h=360), True,
+     "2 video tracks"),
+    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 18, "B_VOBBTN"), True, "track type 18"),
+    (DEFAULT_TRACKS, False, "no video cues"),
+])
+def test_rebuild_blockers(tmp_path, body, cues, why):
+    p = str(tmp_path / "f.mkv")
+    make_mkv(p, tracks_body=body, cues=cues)
+    assert st.rebuild_blockers(p) == why
+
+
+def test_rebuild_blockers_refuses_avi_and_garbage(tmp_path):
+    for name, data in (("a.avi", b"RIFF\0\0\0\0AVI LIST" + b"\0" * 100), ("e.mkv", b"")):
+        p = tmp_path / name
+        p.write_bytes(data)
+        assert st.rebuild_blockers(str(p)).startswith(
+            "avi stitch cannot read" if name.endswith(".avi") else "not Matroska stitch can read")
+
+
+def test_cluster_range_rejects_other_elements(tmp_path):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    m = st.MkvLayout(p)
+    with pytest.raises(st.Unsupported):
+        list(m.clusters(seg0 + rel[0], m.end))
+
+
+def test_gap_clusters_repacked_into_same_range(tmp_path):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    A, B = seg0 + rel[1], seg0 + rel[3]
+    avail_each = [rel[2] - rel[1], rel[3] - rel[2]]
+    new = b"".join(st.pack_interval(t, [st.block_bytes(1, 0, True, b"z" * 5)], n) for t, n in zip((2000, 4000), avail_each))
+    assert len(new) == B - A
+    data = bytearray(open(p, "rb").read())
+    data[A:B] = new
+    open(p, "wb").write(bytes(data))
+    m = st.MkvLayout(p)
+    assert [c[0] for c in m.clusters(A, B)] == [A, seg0 + rel[2]]
+    assert m.vcues()[1][1] == A
+
+
+def test_nal_length_conversion():
+    nals = [b"\x40\x01abc", b"\x42\x01" + b"z" * 300]
+    four = st.length_prefixed(nals, 4)
+    two = st.convert_nal_length(four, 4, 2)
+    assert two == st.length_prefixed(nals, 2)
+    assert st.convert_nal_length(two, 2, 4) == four
+    assert list(st.split_nals(four, 4)) == nals
+    with pytest.raises(ValueError):
+        st.convert_nal_length(four, 4, 1)
+    assert st.convert_nal_length(four, 4, 4) is four
+
+
+def test_cra_to_bla():
+    cra = bytes([21 << 1, 0x01]) + b"payload"
+    bla = st.cra_to_bla(cra)
+    assert bla[0] >> 1 == 16 and bla[1:] == cra[1:]
+    # forbidden bit and the layer id's high bit are kept
+    assert st.cra_to_bla(bytes([0x80 | (21 << 1) | 1, 0x09]))[0] == 0x80 | (16 << 1) | 1
+    idr = bytes([19 << 1, 1, 9])
+    assert st.cra_to_bla(idr) == idr
+    assert st.nal_class("V_MPEGH/ISO/HEVC", 21) == "CRA" and st.nal_class("V_MPEGH/ISO/HEVC", 19) == "IDR"
+    assert st.first_picture_nal("V_MPEGH/ISO/HEVC", st.length_prefixed([bytes([39 << 1, 1, 0]), cra], 4), 4) == 21
+
+
+def test_hvcc_and_avcc_parse():
+    vps, sps, pps = bytes([32 << 1, 1, 1]), bytes([33 << 1, 1, 2]), bytes([34 << 1, 1, 3])
+    hv = bytearray(22) + bytes([3])
+    hv[21] = 0xFC | 3
+    for t, n in ((32, vps), (33, sps), (34, pps)):
+        hv += bytes([0x80 | t]) + struct.pack(">H", 1) + struct.pack(">H", len(n)) + n
+    r = st.parse_cp("V_MPEGH/ISO/HEVC", bytes(hv))
+    assert r == {"nal_len": 4, "nals": [vps, sps, pps]}
+    s, p = bytes([0x67, 100, 0, 40]), bytes([0x68, 0xEE])
+    av = bytes([1, 100, 0, 40, 0xFC | 1, 0xE0 | 1]) + struct.pack(">H", len(s)) + s + b"\x01" + struct.pack(">H", len(p)) + p
+    assert st.parse_cp("V_MPEG4/ISO/AVC", av) == {"nal_len": 2, "nals": [s, p]}
+
+
+def test_h264_pps_flags():
+    # pps id 0, sps id 0, cabac 1, ..., weighted_pred 1, transform_8x8_mode 1
+    bits = "1110" "1111" "00" "111" "000" "1" "1"  # ... transform_8x8_mode, stop bit
+    bits += "0" * (-len(bits) % 8)
+    raw = bytes([0x68]) + int(bits, 2).to_bytes(len(bits) // 8, "big")
+    info = st.h264_pps_info(raw)
+    assert info.get("cabac") == 1 and info.get("weighted") == 1 and info.get("t8x8") == 1
+
+
+def test_alignment_finds_known_lag():
+    rng = random.Random(7)
+    sig = [abs(rng.gauss(0, 1)) * (1 + (i // 40) % 3) for i in range(3000)]
+    n, maxlag, start = 1200, 300, 800
+    a = sig[start:start + n]
+    for lag in (-250, -17, 0, 42, 299):
+        b = sig[start - lag - maxlag:start - lag - maxlag + n + 2 * maxlag]
+        got, score = st.best_lag(a, b, maxlag)
+        assert got == lag and score > 0.99
+    noise = [rng.random() for _ in range(n + 2 * maxlag)]
+    assert st.best_lag(a, noise, maxlag)[1] < 0.3
+
+
+class FakeAlign:
+    """align() answers per window: the short one before the gap, the full one, the one after the gap"""
+    def __init__(self, short, full, after):
+        self.short, self.full, self.after, self.calls = short, full, after, []
+
+    def __call__(self, po, pr, ws, wlen, search=15.0, off0=0.0):
+        kind = "after" if search == 2.0 else "short" if wlen == st.QUICK_ALIGN_S else "full"
+        self.calls.append(kind)
+        return getattr(self, kind)
+
+
+def test_find_offset_keeps_a_clear_short_match_confirmed_after_the_gap(monkeypatch):
+    fa = FakeAlign(short=(1.25, 0.9), full=(1.0, 0.7), after=(1.26, 0.8))
+    monkeypatch.setattr(st, "align", fa)
+    rep = {}
+    assert st.find_offset("o", "r", 600.0, 700.0, 20.0, rep) == 1.25
+    assert fa.calls == ["short", "after"]  # no 90 s read of the replacement
+    assert rep["align"]["window_s"] == st.QUICK_ALIGN_S
+
+
+def test_find_offset_uses_the_full_window_when_the_short_one_is_unclear_or_unconfirmed(monkeypatch):
+    for short in ((1.0, 0.4), (9.0, 0.9)):  # unclear; clear but the audio after the gap disagrees
+        fa = FakeAlign(short=short, full=(1.0, 0.7), after=(1.0, 0.9))
+        monkeypatch.setattr(st, "align", fa)
+        rep = {}
+        assert st.find_offset("o", "r", 600.0, 700.0, 20.0, rep) == 1.0
+        assert "full" in fa.calls and rep["align"]["window_s"] == 90.0
+
+
+def test_find_offset_refuses_like_before(monkeypatch):
+    monkeypatch.setattr(st, "align", FakeAlign(short=(1.0, 0.2), full=(1.0, 0.2), after=(1.0, 0.9)))
+    with pytest.raises(st.Refuse):
+        st.find_offset("o", "r", 600.0, 700.0, 20.0, {})
+    monkeypatch.setattr(st, "align", FakeAlign(short=(1.0, 0.9), full=(1.0, 0.7), after=(1.5, 0.9)))
+    with pytest.raises(st.Refuse):
+        st.find_offset("o", "r", 600.0, 700.0, 20.0, {})  # other cut: the audio after the gap moved
+    with pytest.raises(st.Refuse):
+        st.find_offset("o", "r", 5.0, 700.0, 20.0, {})  # under 10 s of audio before the gap
+
+
+def test_match_offsets_and_pool():
+    o = [(1.0, True, b"a", None), (2.0, False, b"b", None), (3.0, False, b"c", None)]
+    r = [(5.01, True, b"a", None), (6.01, False, b"b", None), (9.0, False, b"x", None)]
+    assert st.match_offsets(o, r, 4.0) == [pytest.approx(4.01), pytest.approx(4.01)]
+    assert st.pool([1, 3, 5, 7], 2) == [2.0, 6.0]
+
+
+def test_pick_stream_language_and_fallback():
+    streams = [{"codec_type": "video"}, {"codec_type": "audio", "codec_name": "ac3", "tags": {"language": "eng"}},
+               {"codec_type": "audio", "codec_name": "eac3", "tags": {"language": "fre"}}]
+    assert st.pick_stream(streams, "audio", "fra", set(), "eac3") == (1, "")
+    idx, note = st.pick_stream(streams, "audio", "deu", set())
+    assert idx == 0 and "first" in note
+    assert st.pick_stream(streams, "subtitle", "eng", set())[0] is None
+
+
+def test_pick_stream_takes_the_surround_main_track_not_an_unused_stereo_one():
+    # the release of row 1e5babf2 (job 1144): FLAC stereo, DTS-HD MA 5.1, two AC-3 commentaries.
+    # Ours: DTS-HD MA 5.1 then an E-AC3 5.1 copy of the same mix, then a commentary.
+    def a(codec, ch, comment=False):
+        return {"codec_type": "audio", "codec_name": codec, "channels": ch,
+                "tags": {"language": "eng"}, "disposition": {"comment": int(comment)}}
+    streams = [{"codec_type": "video"}, a("flac", 2), a("dts", 6), a("ac3", 2, True), a("ac3", 2, True)]
+    used = set()
+    i, _ = st.pick_stream(streams, "audio", "eng", used, "dts", och=6)
+    assert i == 1
+    used.add(i)
+    i, _ = st.pick_stream(streams, "audio", "eng", used, "eac3", och=6)
+    assert i == 1  # the same 5.1 source again, never the stereo FLAC
+    i, _ = st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)
+    assert i == 2
+    used.add(i)
+    assert st.pick_stream(streams, "audio", "eng", used, "ac3", och=2, ocomment=True)[0] == 3
+    # a stereo track of ours still takes the unused stereo main track
+    assert st.pick_stream(streams, "audio", "eng", used, "aac", och=2)[0] == 0
+
+
+def test_pick_stream_feeds_a_lossless_track_from_the_lossless_stream_and_reads_commentary_titles():
+    def a(codec, ch, profile=None, title=None):
+        s = {"codec_type": "audio", "codec_name": codec, "channels": ch, "tags": {"language": "eng"}}
+        if profile:
+            s["profile"] = profile
+        if title:
+            s["tags"]["title"] = title
+        return s
+    streams = [a("eac3", 6), a("dts", 6, "DTS-HD MA"), a("ac3", 2, title="Director's Commentary"), a("ac3", 2)]
+    ours_truehd = {"codec_name": "truehd", "channels": 6}
+    assert st._is_lossless(ours_truehd) and st._is_lossless(streams[1]) and not st._is_lossless(streams[0])
+    # our TrueHD 5.1 is made from the DTS-HD MA 5.1, not the lossy E-AC3 listed first
+    assert st.pick_stream(streams, "audio", "eng", set(), "truehd", och=6, olossless=True)[0] == 1
+    # a lossy 5.1 of ours keeps taking the first 5.1
+    assert st.pick_stream(streams, "audio", "eng", set(), "eac3", och=6)[0] == 0
+    # a commentary named only by its title is a commentary: our stereo downmix never gets it
+    assert st._is_comment(streams[2]) and not st._is_comment(streams[3])
+    assert st.pick_stream(streams, "audio", "eng", {0, 1}, "ac3", och=2)[0] == 3
+    assert st.pick_stream(streams, "audio", "eng", {0, 1}, "ac3", och=2, ocomment=True)[0] == 2
+    # subtitles: the commentary key does not apply
+    subs = [{"codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng", "title": "Commentary"}},
+            {"codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}}]
+    assert st.pick_stream(subs, "subtitle", "eng", set(), "subrip")[0] == 0
+
+
+def test_audio_stored_ahead_of_the_keyframe_stays_in_its_cluster():
+    # Cues at 1000 and 2000, gap ends at 3000. Like mkvmerge, each cluster holds the audio frames
+    # (32 ticks apart) from 32 ticks before its keyframe on.
+    ivt, end_t = [1000, 2000], 3000
+    iv0 = [(1, 1000)] + [(2, t) for t in range(968, 1968, 32)]
+    iv1 = [(1, 2000)] + [(2, t) for t in range(1968, 2968, 32)]
+    lay = st.aux_layout([iv0, iv1], [(1, 3000), (2, 2968), (2, 3000)], 1, ivt, end_t)
+    assert lay[2] == (968, 2968, [968, 1968])
+    where = lambda t: st.place(2, t, lay, ivt, end_t, 2)  # noqa: E731
+    assert where(936) is None            # kept in the cluster before A
+    assert where(968) == 0 and where(1936) == 0
+    assert where(1968) == 1 and where(2936) == 1
+    assert where(2968) is None           # kept in the cluster at B
+    # a replacement packet 1 tick off the original's time lands in the same interval
+    assert where(967) == 0 and where(1967) == 1
+
+
+def test_track_without_packets_in_the_gap_splits_by_cue():
+    ivt, end_t = [1000, 2000], 3000
+    lay = st.aux_layout([[(1, 1000)], [(1, 2000)]], [], 1, ivt, end_t)
+    assert lay == {}
+    assert st.place(3, 1500, lay, ivt, end_t, 2) == 0
+    assert st.place(3, 2500, lay, ivt, end_t, 2) == 1
+    assert st.place(3, 3000, lay, ivt, end_t, 2) is None
+
+
+HEVC = "V_MPEGH/ISO/HEVC"
+
+
+def _au(*types, n=4):
+    """an HEVC access unit, length-prefixed, one NAL per type"""
+    return b"".join(st.length_prefixed([bytes([t << 1, 1]) + b"\x80payload"], n) for t in types)
+
+
+def test_retime_maps_by_display_rank():
+    # decode order I P B B -> display ranks 0 3 1 2
+    assert st.retime([0, 125, 42, 83], [1000, 1083, 1042, 1125]) == [1000, 1125, 1042, 1083]
+
+
+def test_retime_refuses_a_missing_frame():
+    with pytest.raises(st.ToolError):
+        st.retime([0, 42, 83], [1000, 1042, 1083, 1125])
+
+
+def test_bla_patches_every_cra_slice_and_nothing_else():
+    data = _au(35, 39, 21, 21)                  # AUD, SEI, two CRA slices
+    patches = st.bla_patches(data, 4)
+    assert len(patches) == 2
+    for off, nb in patches:
+        assert (data[off] >> 1) & 0x3F == 21
+        assert (nb >> 1) & 0x3F == 16           # BLA_W_LP
+        assert nb & 0x81 == data[off] & 0x81    # forbidden bit and layer-id bit kept
+
+
+def test_junction_at_b_drops_rasl_after_a_cra():
+    after = [(1000, _au(21)), (917, _au(8)), (958, _au(8)), (1083, _au(1)), (1042, _au(0))]
+    dropped, kept, patch, why = st.junction_at_b(HEVC, 4, after)
+    assert (dropped, kept, why) == ([917, 958], [], None)
+    assert len(patch) == 1
+
+
+def test_junction_at_b_keeps_radl_and_still_marks_the_cra():
+    after = [(1000, _au(21)), (958, _au(7)), (1042, _au(1))]
+    dropped, kept, patch, why = st.junction_at_b(HEVC, 4, after)
+    assert (dropped, kept, why) == ([], [958], None)
+    assert len(patch) == 1
+
+
+def test_junction_at_b_marks_a_cra_without_leading_pictures():
+    # proof 3: a CRA after rebuilt pictures took its picture order from them and displayed too early
+    after = [(1000, _au(21)), (1083, _au(1)), (1042, _au(0))]
+    dropped, kept, patch, why = st.junction_at_b(HEVC, 4, after)
+    assert (dropped, kept, why) == ([], [], None)
+    assert len(patch) == 1
+
+
+def test_junction_at_b_refuses_a_picture_that_is_not_a_random_access_point():
+    after = [(1000, _au(1)), (1042, _au(0))]
+    assert st.junction_at_b(HEVC, 4, after)[3]
+
+
+def test_bla_patches_clear_no_output_of_prior_pics():
+    data = st.length_prefixed([bytes([21 << 1, 1]) + b"\xc0payload"], 4)
+    patches = dict(st.bla_patches(data, 4))
+    assert patches[4] == 16 << 1
+    assert patches[6] == 0x80                   # first_slice_segment_in_pic_flag kept, the next bit cleared
+
+
+def test_junction_at_b_closed_gop_is_untouched():
+    after = [(1000, _au(19)), (1083, _au(1)), (1042, _au(0))]
+    assert st.junction_at_b(HEVC, 4, after) == ([], [], [], None)
+
+
+def test_junction_at_b_refuses_h264_open_gop():
+    nal = lambda t: st.length_prefixed([bytes([0x60 | t]) + b"\x88x"], 4)  # noqa: E731
+    after = [(1000, nal(1)), (958, nal(1))]
+    assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, after)[3]
+
+
+def test_junction_at_b_refuses_h264_non_idr_even_without_leading_pictures():
+    nal = lambda t: st.length_prefixed([bytes([0x60 | t]) + b"\x88x"], 4)  # noqa: E731
+    assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, [(1000, nal(1)), (1042, nal(1))])[3]
+    assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, [(1000, nal(5)), (1042, nal(1))]) == ([], [], [], None)
+
+
+def test_nvenc_gets_p010_for_10_bit():
+    assert st.nvenc_pix_fmt("yuv420p10le") == "p010le"
+    assert st.nvenc_pix_fmt("yuv420p") == "yuv420p"
+
+
+def test_frame_shift_finds_the_video_offset():
+    rnd = random.Random(7)
+    frames = [bytes(rnd.randrange(256) for _ in range(64)) for _ in range(40)]
+    step = 1001 / 24000
+    o = [(100 + i * step, frames[i + 10]) for i in range(20)]
+    r = [(88 + i * step, frames[i]) for i in range(40)]       # frame i+10 sits at 88 + (i+10)*step
+    off, margin = st.frame_shift(o, r, guess=-11.4, search=0.6)
+    assert off == pytest.approx(-12 + 10 * step, abs=1e-6)
+    assert margin > 1
+
+
+def test_video_cmd_forces_keyframes_by_frame_number():
+    v = dict(enc="hevc_nvenc", w=1920, h=1080, fps="24000/1001", pix_fmt="yuv420p", hdr={"master": None, "cll": None})
+    cmd = st.video_cmd(v, "in.mkv", 10.0, 5.0, 1e6, 2e6, 2e6, [0, 24, 48], "out.mkv", frames=72)
+    assert cmd[cmd.index("-force_key_frames") + 1] == "expr:eq(n,0)+eq(n,24)+eq(n,48)"
+    assert cmd[cmd.index("-frames:v") + 1] == "72"
+
+
+def test_same_outside_allows_only_the_patched_bytes(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(bytes(range(200)))
+    x = bytearray(range(200))
+    x[50:60] = b"\0" * 10       # inside the gap
+    x[150] = 7                  # outside: the patch
+    b.write_bytes(bytes(x))
+    assert st.same_outside(str(a), str(b), 50, 60, skip=[150])
+    assert not st.same_outside(str(a), str(b), 50, 60)
+
+
+def _cue(t, track, pos, rel=None, rel_len=2):
+    tp = st.element(st.CUETRACK, st.uint(track)) + st.element(st.CUECLUSTERPOS, st.uint(pos, 4))
+    if rel is not None:
+        tp += st.element(st.CUERELPOS, st.uint(rel, rel_len))
+    return st.element(st.CUEPOINT, st.element(st.CUETIME, st.uint(t)) + st.element(st.CUETRACKPOS, tp))
+
+
+def test_cue_refs_know_where_their_values_sit():
+    buf = _cue(4000, 3, 0x0102, rel=0x10) + _cue(2000, 1, 7)
+    refs = st.cue_refs(buf, base=500)
+    r = refs[0]
+    assert (r["t"], r["track"], r["pos"], r["rel"], r["pos_len"], r["rel_len"]) == (4000, 3, 0x0102, 0x10, 4, 2)
+    assert buf[r["pos_at"] - 500:r["pos_at"] - 500 + 4] == (0x0102).to_bytes(4, "big")
+    assert buf[r["rel_at"] - 500:r["rel_at"] - 500 + 2] == (0x10).to_bytes(2, "big")
+    assert refs[1]["rel"] is None and refs[1]["rel_at"] is None
+    assert st.parse_cues(buf) == [(2000, 1, 7), (4000, 3, 0x0102)]
+
+
+def test_cue_patches_point_cues_at_the_rebuilt_blocks():
+    seg, A = 100, 1000
+    c1 = st.pack_interval(2000, [st.block_bytes(2, 0, True, b"aud"), st.block_bytes(1, 0, True, b"key1"),
+                                 st.block_bytes(3, 500, True, b"sub", 900)], 80)
+    c2 = st.pack_interval(4000, [st.block_bytes(1, 0, True, b"key2")], 40)
+    gap = c1 + c2
+    B = A + len(gap)
+    idx = st.block_index(gap, A)
+    assert [(tr, t) for *_, tr, t in idx] == [(2, 2000), (1, 2000), (3, 2500), (1, 4000)]
+    cues = (_cue(2000, 1, A - seg, rel=0) + _cue(2500, 3, A - seg + 50, rel=0) + _cue(3000, 3, A - seg + 60, rel=0)
+            + _cue(4000, 1, A + len(c1) - seg, rel=0) + _cue(6000, 1, B - seg, rel=9))
+    base = B + 10
+    data = bytearray(base) + bytearray(cues)
+    refs = st.cue_refs(bytes(data[base:]), base)
+    patches, rep = st.cue_patches(refs, seg, A, B, idx)
+    for at, b in patches:
+        data[at] = b
+    got = {(r["t"], r["track"]): (r["pos"] + seg, r["rel"]) for r in st.cue_refs(bytes(data[base:]), base)}
+    cl1, cl2 = idx[0][0], idx[3][0]
+    rel_of = {(tr, t): ep - dp for _cp, dp, ep, tr, t in idx}
+    assert got[(2000, 1)] == (cl1, rel_of[(1, 2000)])          # video keyframe: same cluster, new offset
+    assert got[(2500, 3)] == (cl1, rel_of[(3, 2500)])          # subtitle cue moved off a cluster that is gone
+    assert got[(3000, 3)] == (cl1, rel_of[(2, 2000)])          # no such subtitle: first block of the cluster before
+    assert got[(4000, 1)] == (cl2, rel_of[(1, 4000)])
+    assert got[(6000, 1)] == (B, 9)                            # outside the gap: untouched
+    assert rep["in_gap"] == 4 and rep["unmatched"] == 1 and rep["with_rel"] == 4
+
+
+def test_cue_offset_too_big_for_its_field_points_at_the_first_block():
+    seg, A = 100, 1000
+    big = b"x" * 300  # pushes the subtitle block past what a 1-byte offset field can hold
+    c1 = st.pack_interval(2000, [st.block_bytes(1, 0, True, big), st.block_bytes(3, 500, True, b"sub", 900)], 400)
+    B = A + len(c1)
+    idx = st.block_index(c1, A)
+    rel_of = {(tr, t): ep - dp for _cp, dp, ep, tr, t in idx}
+    assert rel_of[(3, 2500)] > 255
+    cues = _cue(2500, 3, A - seg, rel=0, rel_len=1)  # the file stored this offset in one byte
+    base = B + 10
+    data = bytearray(base) + bytearray(cues)
+    refs = st.cue_refs(bytes(data[base:]), base)
+    assert refs[0]["rel_len"] == 1
+    patches, rep = st.cue_patches(refs, seg, A, B, idx)
+    for at, b in patches:
+        data[at] = b
+    r = st.cue_refs(bytes(data[base:]), base)[0]
+    assert (r["pos"] + seg, r["rel"]) == (idx[0][0], rel_of[(1, 2000)])
+    assert rep["rel_to_first"] == 1
+
+
+def test_cue_value_that_does_not_fit_is_refused():
+    with pytest.raises(st.Refuse):
+        st._fixed(0, 1, 5, 256)
+    assert st._fixed(10, 2, 5, 5) == []
+    assert st._fixed(10, 2, 5, 0x0102) == [(10, 1), (11, 2)]
+
+
+def test_crc_patch_matches_zlib(tmp_path):
+    import zlib
+    p = tmp_path / "f"
+    p.write_bytes(b"\0" * 6 + b"payload-after-crc")
+    assert st.crc_patch(str(p), (2, 6, 23)) == list(zip(range(2, 6), zlib.crc32(b"payload-after-crc").to_bytes(4, "little")))
+
+
+DD24 = 1e9 * 1001 / 24000  # ns per frame at 23.976
+
+
+@pytest.mark.parametrize("floor,ph", [(False, 0.0), (True, 3e5)])
+def test_grid_fit_finds_the_frame_grid_and_rebuilds_its_ticks(floor, ph):
+    ts = [int((ph + k * DD24) / 1e6 + (0 if floor else 0.5)) for k in range(400)]
+    fit = st.grid_fit(ts[:100] + ts[300:], DD24, 1e6)   # the middle is the lost gap
+    assert fit
+    assert st.grid_ticks(fit, 1e6, ts[0], ts[-1] + 1) == ts
+
+
+def test_gap_ticks_leave_out_a_frame_the_original_dropped_before_the_gap():
+    # 60 s of intact frames before A with one frame missing 33.5 s before it (the original dropped
+    # it): the gap starts at frame 1440 and ends at 1700; the stored frames after B start there
+    ts = [int(k * DD24 / 1e6 + 0.5) for k in range(1800)]  # rounded like grid_ticks
+    drop = 1440 - 804
+    before = ts[:1440]
+    del before[drop]
+    fit = st.grid_fit(before + ts[1700:1760], DD24, 1e6)
+    assert fit
+    got = st.gap_ticks(fit, 1e6, before, ts[1700:1760], ts[1440], ts[1700])
+    assert got == ts[1440:1700]
+    assert ts[drop] not in got  # it timed the rebuilt keyframe 33.5 s early
+
+
+def test_gap_ticks_keep_the_leading_pictures_of_the_keyframe_at_a():
+    # open GOP: the two frames before the cue at A are stored after it (in the gap)
+    ts = [int(k * DD24 / 1e6 + 0.5) for k in range(400)]
+    before = ts[:98]
+    fit = st.grid_fit(before + ts[300:], DD24, 1e6)
+    assert st.gap_ticks(fit, 1e6, before, ts[300:], ts[100], ts[300]) == ts[98:300]
+
+
+def test_a_block_outside_its_cluster_is_refused_not_retried():
+    # a wrong time is the plan's, whichever encoder runs: Refuse, which the live stitch does not retry
+    with pytest.raises(st.Refuse):
+        st.block_bytes(1, -33533, True, b"key")
+
+
+def test_frame_grid_fits_a_period_a_nanosecond_off_across_a_long_gap():
+    # 12-19 (2186): times drift ~1 ns a frame off 24000/1001; a minute before a 42-min gap and 10 s after
+    # it fit no exact 23.976 grid, but one fitted on both sides gives every frame of the gap within a tick
+    # (2199 on the real file: 955 of 60312 a tick off, the same count)
+    real = DD24 - 1.3
+    ts = [round(k * real / 1e6) for k in range(62000)]
+    seen = ts[:1440] + ts[61700:61940]
+    assert st.grid_fit(seen, DD24, 1e6) is None
+    fit = st.frame_grid(seen, [DD24], 1e6)
+    got = st.grid_ticks(fit, 1e6, ts[1440], ts[61700])
+    assert len(got) == 60260 and max(abs(a - b) for a, b in zip(got, ts[1440:61700])) <= 1
+
+
+def test_gap_frames_put_a_cue_a_tick_off_the_grid_on_its_frame():
+    # 12-19 (2229): cues of a Blu-ray remux 1 ms off the grid fitted on both sides of the gap
+    ts = [int(k * DD24 / 1e6 + 0.5) for k in range(400)]
+    before, after = ts[:98], ts[300:]
+    fit = st.grid_fit(before + after, DD24, 1e6)
+    ivt = [ts[100], ts[148] + 1, ts[196] - 1, ts[244]]
+    got = st.gap_frames(fit, 1e6, before, after, ivt, ts[300])
+    want = list(ts[98:300])
+    want[148 - 98], want[196 - 98] = ts[148] + 1, ts[196] - 1
+    assert got == want
+    # B's cue a tick late: the grid frame it takes is B's own, not a gap frame
+    assert st.gap_frames(fit, 1e6, before, ts[301:], [ts[100]], ts[300] + 1) == ts[98:300]
+    with pytest.raises(st.OrigRefuse):
+        st.gap_frames(fit, 1e6, before, after, [ts[100], ts[148] + 2], ts[300])
+
+
+def test_frame_grid_still_refuses_a_rate_change():
+    ts = [round(k * DD24 / 1e6) for k in range(1440)]
+    ts += [ts[-1] + round(k * 1e9 / 25 / 1e6) for k in range(1, 240)]
+    assert st.frame_grid(ts, [DD24], 1e6) is None
+
+
+def test_grid_fit_refuses_a_rate_change():
+    ts = [round(k * DD24 / 1e6) for k in range(100)]
+    ts += [ts[-1] + round(k * 1e9 / 30 / 1e6) for k in range(1, 100)]
+    assert st.grid_fit(ts, DD24, 1e6) is None
+
+
+def test_lost_layout_takes_each_track_from_where_the_stored_packets_stop():
+    before = [(1, 0, 1), (2, 0, 1), (2, 32, 1), (3, 10, 1)]
+    after = [(1, 1000), (2, 990), (3, 1500)]
+    lay = st.lost_layout(before, after, 1, [100, 500], 1000, {2: 32}, {2})
+    assert lay[2] == (64, 990, [64, 490])     # audio: after the last stored frame; ahead of B like mkvmerge stores it
+    assert lay[3] == (100, 1500, [100, 500])  # subtitles: from the first cue, up to the next stored event
+    assert 1 not in lay
+    assert st.place(2, 970, lay, [100, 500], 1000, 1) == 1
+    assert st.place(2, 995, lay, [100, 500], 1000, 1) is None   # B's cluster already holds it
+
+
+def test_lost_layout_starts_audio_after_the_last_frame_of_a_laced_block():
+    # 12-13: an AC-3 block of 8 laced frames stored last before A; the gap started at its second frame
+    lay = st.lost_layout([(1, 0, 1), (2, 0, 8)], [(1, 1000), (2, 990)], 1, [100, 500], 1000, {2: 32}, {2})
+    assert lay[2] == (256, 990, [256, 490])
+
+
+def test_lost_copy_zeroes_only_the_gap(tmp_path):
+    src, dst = tmp_path / "a", tmp_path / "b"
+    data = bytes(random.Random(1).randrange(1, 256) for _ in range(5000))
+    src.write_bytes(data)
+    st.lost_copy(str(src), str(dst), 1000, 3000)
+    out = dst.read_bytes()
+    assert out[:1000] == data[:1000] and out[3000:] == data[3000:] and out[1000:3000] == bytes(2000)
+
+
+def test_chunk_ranges_close_at_the_chunk_length_and_fold_a_short_tail():
+    assert st.chunk_ranges([10] * 7, 30) == [(0, 3), (3, 7)]        # 10 s left over joins the chunk before
+    assert st.chunk_ranges([10] * 8, 30) == [(0, 3), (3, 6), (6, 8)]  # 20 s left over stands alone
+    assert st.chunk_ranges([45, 5], 30) == [(0, 2)]
+    assert st.chunk_ranges([5], 30) == [(0, 1)]
+
+
+def test_packet_ticks_are_whole_ticks():
+    # E-AC3 stored at alternating 31/32 ms steps: the median of an even count is 31.5, a packet time
+    # built from it would not be a tick
+    assert st.packet_ticks(0, 1000000, [0, 31, 63, 94, 126, 157, 189]) == 32
+    assert isinstance(st.packet_ticks(0, 1000000, [0, 31, 63, 95]), int)
+    assert st.packet_ticks(32000000, 1000000, []) == 32
+    assert st.packet_ticks(0, 1000000, [5]) == 1
+    assert st.packet_ticks(0, 1000000, [0, 256, 512], [8, 8, 8]) == 32   # laced: a step holds 8 frames
+
+
+def _one_interval(tmp_path, monkeypatch, first_bytes, copy=False, miss=1.3):
+    """build_chunk on one 1 s cue interval of 24 frames with 100 kB of room. The chunk's encode
+    gives `first_bytes` of picture; an encode of the interval alone gives `miss` times the rate it
+    is asked for. Returns (report, the rates the interval was encoded at again)."""
+    from fractions import Fraction
+    from types import SimpleNamespace
+    avail, rates, asked = 100_000, [], []
+    monkeypatch.setattr(st, "video_cmd", lambda v, src, ss, dur, bps, *a, **k: ("enc", bps))
+
+    def vpackets(S, path, slots):
+        total = first_bytes if len(asked) == 1 else int(miss * asked[-1] / 8)
+        n = len(slots)
+        return [(t, i == 0, bytes(total // n)) for i, t in enumerate(slots)]
+    monkeypatch.setattr(st, "vpackets", vpackets)
+
+    def timed(cmd):
+        asked.append(cmd[1])
+        if len(asked) > 1:
+            rates.append(cmd[1])
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=copy,
+        ivs=[{"t": 0, "pos": 5000, "end_pos": 5000 + avail, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
+        target=list(range(0, 1000, 1000 // 24))[:24], aux_by=[[]], placed_v=[], v={}, repl="r", ps_est=0, pid=None,
+        tmp=lambda name: str(tmp_path / name), timed=timed, v_start=lambda k: 0.0,
+        vpk={0: [(t, i == 0, bytes(first_bytes // 24)) for i, t in enumerate(range(0, 1000, 1000 // 24)[:24])]})
+    pos, blob, per = st.build_chunk(S, 0)
+    assert pos == 5000 and len(blob) == avail
+    return per, rates
+
+
+@pytest.mark.parametrize("miss,retries", [(1.3, 1), (2.0, 2)])
+def test_an_interval_encoded_too_big_is_encoded_again_at_the_rate_its_overshoot_asks_for(tmp_path, monkeypatch,
+                                                                                         miss, retries):
+    per, rates = _one_interval(tmp_path, monkeypatch, 150_000, miss=miss)
+    # 1.3: a fixed 0.8 step from the chunk's 800 kb/s needs two retries; a rate that ignored the miss never fits
+    assert per[0]["retries"] == retries and len(rates) == retries
+    assert all(b < a * 0.86 for a, b in zip([800_000] + rates, rates))  # every retry asks for less
+
+
+def test_libx265_encodes_the_intervals_of_a_chunk_at_once_each_at_its_own_rate(tmp_path, monkeypatch):
+    # one libx265 encode runs at about realtime (12-13): a viewer waiting at a chunk waits for its slowest
+    # interval, not for all of them in turn
+    import threading
+    from fractions import Fraction
+    from types import SimpleNamespace
+    monkeypatch.setattr(st, "X265_JOBS", 3)
+    monkeypatch.setattr(st, "video_cmd", lambda v, src, ss, dur, bps, *a, **k: ("enc", bps, ss))
+    together, asked = threading.Barrier(3, timeout=10), {}
+
+    def timed(cmd):
+        together.wait()  # all three intervals are encoding at once, or this breaks
+        asked[round(cmd[2] * 25)] = cmd[1]
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, i == 0, bytes(800)) for i, t in enumerate(slots)])
+    rooms = [60_000, 100_000, 80_000]
+    ivs, pos = [], 5000
+    for i, r in enumerate(rooms):
+        ivs.append({"t": i * 1000, "pos": pos, "end_pos": pos + r, "end_t": (i + 1) * 1000})
+        pos += r
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=3, k0=0, k1=75, bps=400_000, maxr=450_000)], vtn=1, copy_video=False, ivs=ivs,
+        kidx=[0, 25, 50], N=75, fps=Fraction(25), target=[k * 40 for k in range(75)], aux_by=[[], [], []],
+        placed_v=[], v={"enc": "libx265"}, repl="r", tmp=lambda name: str(tmp_path / name), timed=timed,
+        v_start=lambda k: k / 25, ps_est=0, pid=None, secs=lambda t: t / 1000)
+    p0, blob, per = st.build_chunk(S, 0)
+    assert p0 == 5000 and len(blob) == sum(rooms) and [x["retries"] for x in per] == [0, 0, 0]
+    tight = [st.video_room(ivs, i, [], S.kidx, S.N, 0, None, S.secs)[1] for i in range(3)]
+    assert asked == {0: 0.85 * tight[0], 25: 0.85 * tight[1], 50: 0.85 * tight[2]}
+    assert asked[0] < asked[50] < asked[25]  # each interval's rate follows its own room
+
+
+def test_a_libx265_interval_with_a_keyframe_off_its_cue_is_an_encode_error(tmp_path, monkeypatch):
+    from fractions import Fraction
+    from types import SimpleNamespace
+    monkeypatch.setattr(st, "X265_JOBS", 2)
+    monkeypatch.setattr(st, "video_cmd", lambda *a, **k: ("enc",))
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, i in (0, 5), bytes(10)) for i, t in enumerate(slots)])
+    ivs = [{"t": i * 1000, "pos": 5000 + i * 50_000, "end_pos": 55_000 + i * 50_000, "end_t": (i + 1) * 1000} for i in range(2)]
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=2, k0=0, k1=50, bps=1, maxr=1)], vtn=1, copy_video=False, ivs=ivs, kidx=[0, 25], N=50,
+        fps=Fraction(25), target=[k * 40 for k in range(50)], aux_by=[[], []], placed_v=[], v={"enc": "libx265"},
+        repl="r", tmp=lambda name: str(tmp_path / name), timed=lambda cmd: None, v_start=lambda k: k / 25, ps_est=0,
+        pid=None, secs=lambda t: t / 1000)
+    with pytest.raises(st.ToolError, match="keyframes"):
+        st.build_chunk(S, 0)
+
+
+
+def _tight_interval(tmp_path, monkeypatch, avail, floor_bytes):
+    """build_chunk on one 1 s interval of `avail` bytes whose normal picture is always 50 kB and whose
+    floor_v pictures are `floor_bytes` (one per rung). Returns (S, the v of every encode, build_chunk's result)."""
+    from fractions import Fraction
+    from types import SimpleNamespace
+    cmds = []
+    monkeypatch.setattr(st, "video_cmd", lambda v, *a, **k: ("enc", v))
+
+    def vpackets(S, path, slots):
+        pre = cmds[-1][1].get("pre_vf") or ""
+        total = next((b for f, b in zip(st.FLOORS, floor_bytes) if f + "," + st.FREEZE in pre), 50_000)
+        return [(t, i == 0, bytes(total // len(slots))) for i, t in enumerate(slots)]
+    monkeypatch.setattr(st, "vpackets", vpackets)
+    slots = list(range(0, 1000, 1000 // 24))[:24]
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=False,
+        ivs=[{"t": 0, "pos": 5000, "end_pos": 5000 + avail, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
+        target=slots, aux_by=[[]], placed_v=[], v={"enc": "libx265", "x265": ["a=1"], "pre_vf": "crop=1:1"},
+        repl="r", ps_est=0, pid=None, tmp=lambda name: str(tmp_path / name), timed=cmds.append,
+        v_start=lambda k: 0.0)
+    return S, cmds, (lambda: st.build_chunk(S, 0))
+
+
+@pytest.mark.parametrize("avail,retries", [(2_000, 1), (3_000, st.MAX_RETRY + 1)])
+def test_an_interval_no_normal_picture_fits_gets_floor_v_s_picture_not_a_refusal(tmp_path, monkeypatch, avail,
+                                                                                retries):
+    # 12-14: interval 40 left 1678 bytes for video and the live rebuild refused mid-stream. Under ROOM_MIN the
+    # last resort comes at the first miss; above it, after the lower-rate retries
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, avail, (960, 480))
+    pos, blob, per = build()
+    assert len(blob) == avail and per[0]["retries"] == retries and per[0]["floor"] == 1
+    assert cmds[-1][1]["x265"] == ["a=1", "qpmin=51", "wpp=0"]
+    assert cmds[-1][1]["pre_vf"] == "crop=1:1,scale=32:-2," + st.FREEZE
+    assert S.v == {"enc": "libx265", "x265": ["a=1"], "pre_vf": "crop=1:1"}  # the stretch's own v is untouched
+
+
+def test_an_interval_the_blurred_stills_miss_gets_the_black_one(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (5_000, 5_000, 480))
+    pos, blob, per = build()
+    assert len(blob) == 2_000 and per[0]["floor"] == 3 and "lutyuv=y=minval" in cmds[-1][1]["pre_vf"]
+
+
+def test_an_interval_no_still_fits_keeps_the_black_still_s_keyframe_alone(tmp_path, monkeypatch):
+    # census 1482: 347 bytes for 1 s of 1080p, under a whole black still (~1.5 kB) but over its keyframe
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (24_000,) * len(st.FLOORS))
+    pos, blob, per = build()
+    assert len(blob) == 2_000 and per[0]["floor"] == len(st.FLOORS) + 1
+    assert len(cmds) == 1 + len(st.FLOORS)  # the chunk's encode, then each floor_v picture once; no more encodes
+    assert sum(1 for *_, tr, _t in st.block_index(blob, 5000) if tr == 1) == 1
+
+
+def test_an_interval_not_even_a_keyframe_fits_keeps_its_audio_and_no_picture(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (96_000,) * len(st.FLOORS))
+    S.aux_by = [[(2, 100, bytes(500), None)]]
+    pos, blob, per = build()
+    assert len(blob) == 2_000 and per[0]["floor"] == len(st.FLOORS) + 2
+    assert [tr for *_, tr, _t in st.block_index(blob, 5000)] == [2]
+
+
+def test_an_interval_its_audio_alone_overfills_is_refused(tmp_path, monkeypatch):
+    S, cmds, build = _tight_interval(tmp_path, monkeypatch, 2_000, (96_000,) * len(st.FLOORS))
+    S.aux_by = [[(2, 100, bytes(2_500), None)]]
+    with pytest.raises(st.Refuse, match="floor_v"):
+        build()
+    assert len(cmds) == 1 + len(st.FLOORS)
+
+
+def test_chunk_rate_leaves_out_an_interval_only_floor_v_s_picture_fits():
+    ivs = [dict(t=k * 1000, end_t=(k + 1) * 1000) for k in range(3)]
+    bps, maxr = st.chunk_rate(ivs, 0, 3, [1e6, None, 2e6], lambda t: t / 1000)
+    assert maxr == 0.95e6 and bps == min(0.9 * 3e6 / 3, 0.85 * maxr)
+    assert st.chunk_rate(ivs, 0, 3, [None] * 3, lambda t: t / 1000)[0] > 0
+
+def test_a_copied_picture_that_does_not_fit_is_refused_without_an_encode(tmp_path, monkeypatch):
+    with pytest.raises(st.Refuse, match="picture 100008"):
+        _one_interval(tmp_path, monkeypatch, 100_008, copy=True)
+
+
+def test_a_copied_picture_is_kept_only_when_every_cue_interval_has_the_room_for_it():
+    ivs = [{"t": 0, "pos": 0, "end_pos": 4000, "end_t": 1000}, {"t": 1000, "pos": 4000, "end_pos": 8000, "end_t": 2000}]
+    aux = [[(2, 10, b"a" * 300, None)], [(2, 1010, b"a" * 300, None)]]
+    vpk = [[(0, True, b"v" * 3000)], [(1000, True, b"v" * 3000)]]
+    assert st.copy_overflow(ivs, 1, vpk, aux) is None
+    vpk[1] = [(1000, True, b"v" * 3700)]  # the second interval's picture alone fills its room
+    i, over = st.copy_overflow(ivs, 1, vpk, aux)
+    assert i == 1 and 0 < over < 100
+    blob, _ = st.interval_blob(0, 1, vpk[0], aux[0], 4000)
+    assert len(blob) == 4000  # what fits is packed to exactly the original's bytes
+
+
+# ---------------------------------------------------------------- parameter-set ids and the cue at A
+
+def _bits(*parts):
+    """fields ((value, nbits) or a bit string) joined into rbsp bytes with the stop bit"""
+    b = "".join(x if isinstance(x, str) else format(x[0], "0%db" % x[1]) for x in parts) + "1"
+    return int(b + "0" * (-len(b) % 8), 2).to_bytes((len(b) + 7) // 8, "big")
+
+
+def _ue(k):
+    v, n = st._ue(k)
+    return format(v, "0%db" % n)
+
+
+def _read(nal, hdr):
+    return st.Bits(st._unesc(nal[hdr:]))
+
+
+AVC = "V_MPEG4/ISO/AVC"
+
+
+def _avc_sps(sid):
+    return bytes([0x67, 66, 0, 30]) + _bits(_ue(sid), "0" * 9)
+
+
+def _avc_pps(pid, sid):
+    return bytes([0x68]) + _bits(_ue(pid), _ue(sid), "1" * 20)
+
+
+def _avc_slice(pid, payload, nal=0x65):
+    return bytes([nal]) + _bits(_ue(0), _ue(7), _ue(pid), payload)
+
+
+def test_ps_ids_reads_every_set_of_the_original():
+    nals = [_avc_sps(0), _avc_sps(1), _avc_pps(0, 0), _avc_pps(1, 1)]
+    assert st.ps_ids(AVC, nals) == (set(), {0, 1}, {0, 1})
+    # x264's sps-id is its SPS id and its PPS id: not the first SPS id + 1 (a PPS of the original here)
+    assert st.free_id({0, 1}, range(32)) == 2
+    assert st.pick_ps_ids(AVC, nals) == {"sps": 2, "pps": 15}
+    assert st.pick_ps_ids(AVC, [_avc_sps(0), _avc_pps(0, 0), _avc_pps(15, 0)])["pps"] == 16
+    with pytest.raises(st.Refuse):
+        st.free_id(set(range(32)), range(32))
+
+
+def test_avc_sets_and_slices_move_to_ids_the_original_does_not_use():
+    ids = {"sps": 3, "pps": 17}
+    r = _read(st.set_nal_ids(AVC, _avc_sps(0), ids), 1)
+    r.u(24)
+    assert r.ue() == 3 and r.u(9) == 0
+    r = _read(st.set_nal_ids(AVC, _avc_pps(0, 0), ids), 1)
+    assert (r.ue(), r.ue(), r.u(20)) == (17, 3, (1 << 20) - 1)
+    payload = "1011" * 20 + "0" * 24  # a run of zero bits that needs an emulation prevention byte once shifted
+    nal = _avc_slice(0, payload)
+    out = st.set_nal_ids(AVC, nal, ids)
+    r = _read(out, 1)
+    assert (r.ue(), r.ue(), r.ue()) == (0, 7, 17)
+    old = _read(nal, 1)
+    old.ue(), old.ue(), old.ue()
+    assert r.i - old.i == 8  # the slice data behind the id is the same bits, one byte later
+    assert [r.u(1) for _ in range(len(payload))] == [int(c) for c in payload]
+    assert st.set_nal_ids(AVC, bytes([0x06, 1, 2]), ids) == bytes([0x06, 1, 2])  # SEI untouched
+
+
+def test_nal_escape_round_trips():
+    for raw in (b"\x01\x00\x00\x01\x00\x00\x00\x02", b"\x05\x00\x00\x03\x00\x00\x03", b"\x00\x00\x00\x00\x01"):
+        assert st._unesc(st._esc(raw)) == raw
+        assert b"\x00\x00\x00" not in st._esc(raw) and b"\x00\x00\x01" not in st._esc(raw)
+
+
+def _hevc_sps(vid, sid, sub=False):
+    f = [(vid, 4), (int(sub), 3), "1", "00", "0", "00001", "0" * 32, "0" * 4, "0" * 43, "0", "0" * 8]
+    if sub:
+        f += ["11", "0" * 14, "0" * 88, "0" * 8]  # one sub-layer with profile and level, 7 reserved pairs
+    return bytes([33 << 1, 1]) + _bits(*f, _ue(sid), "10101")
+
+
+@pytest.mark.parametrize("sub", [False, True])
+def test_hevc_sets_and_slices_move_to_ids_the_original_does_not_use(sub):
+    ids = {"vps": 2, "sps": 5, "pps": 20}
+    vps = bytes([32 << 1, 1]) + _bits((0, 4), "11" * 10)
+    pps = bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0101")
+    sps = _hevc_sps(0, 0, sub)
+    assert st.ps_ids(HEVC, [vps, sps, pps]) == ({0}, {0}, {0})
+    assert st.pick_ps_ids(HEVC, [vps, sps, pps]) == {"vps": 1, "sps": 1, "pps": 15}
+    assert _read(st.set_nal_ids(HEVC, vps, ids), 2).u(4) == 2
+    r = _read(st.set_nal_ids(HEVC, pps, ids), 2)
+    assert (r.ue(), r.ue(), r.u(4)) == (20, 5, 0b0101)
+    o = st.set_nal_ids(HEVC, sps, ids)
+    assert st.ps_ids(HEVC, [o]) == (set(), {5}, set()) and o[:2] == sps[:2]
+    assert _read(o, 2).u(4) == 2  # the SPS names our VPS
+    # IDR slice segment (type 19): first_slice flag, no_output_of_prior_pics, pps id, data
+    sl = bytes([19 << 1, 1]) + _bits("1", "0", _ue(0), "110011" * 9)
+    r = _read(st.set_nal_ids(HEVC, sl, ids), 2)
+    assert (r.u(1), r.u(1), r.ue()) == (1, 0, 20)
+    assert [r.u(1) for _ in range(54)] == [int(c) for c in "110011" * 9]
+    sl = bytes([1 << 1, 1]) + _bits("1", _ue(0), "0110" * 8)  # TRAIL_R has no no_output_of_prior_pics flag
+    r = _read(st.set_nal_ids(HEVC, sl, ids), 2)
+    assert (r.u(1), r.ue()) == (1, 20)
+
+
+def _hevc_sps_x265(h=1080, ctu_diff=3, min_cb=0, depth=0, amp=0, dpb=(4, 2, 9), tier="1", profile="00010",
+                   sid=0, conf=None, sets=(), lt=()):
+    """an SPS laid out as libx265 writes one: 1920 x h 10-bit 4:2:0, every field up to the VUI flag; sets are
+    short-term sets as coded, lt (POC lsb, used) long-term pictures"""
+    win = ["1", _ue(conf[0]), _ue(conf[1]), _ue(conf[2]), _ue(conf[3])] if conf else ["0"]
+    ltp = ["1", _ue(len(lt))] + [b for v, u in lt for b in ((v, 8), str(u))] if lt else ["0"]
+    f = [(0, 4), (0, 3), "1", "00", tier, profile, "0" * 32, "1000", "0" * 43, "0", (120, 8),
+         _ue(sid), _ue(1), _ue(1920), _ue(h), *win, _ue(2), _ue(2), _ue(4),
+         "1", _ue(dpb[0]), _ue(dpb[1]), _ue(dpb[2]),
+         _ue(min_cb), _ue(ctu_diff), _ue(0), _ue(3), _ue(depth), _ue(depth),
+         "0", str(amp), "1", "0", _ue(len(sets)), *sets, *ltp, "1", "1", "0", "0"]
+    return bytes([33 << 1, 1]) + _bits(*f)
+
+
+def test_hevc_sps_fields_read_up_to_the_vui():
+    f = st.hevc_sps_fields(_hevc_sps_x265())
+    assert (f["profile_idc"], f["sps_id"], f["width"], f["height"], f["conf_win"]) == (2, 0, 1920, 1080, (0, 0, 0, 0))
+    assert (f["bit_depth_luma"], f["log2_max_poc_lsb"], f["dpb"], f["reorder"], f["latency_plus1"]) == (10, 8, 5, 2, 9)
+    assert (f["log2_min_cb"], f["log2_diff_max_min_cb"], f["log2_min_tb"], f["log2_diff_max_min_tb"]) == (3, 3, 2, 3)
+    assert (f["amp"], f["sao"], f["tmvp"], f["strong_intra"], f["num_st_rps"], f["long_term"]) == (0, 1, 1, 1, 0, 0)
+    assert "stop" not in f
+
+
+# three short-term sets as coded: (-1 used, -3 unused); (-2, +1) both used; the last predicted from the second
+# with a POC step of -1, keeping -2 (now -3) and adding -1, the +1 becoming the picture itself
+_SETS = (_ue(2) + _ue(0) + _ue(0) + "1" + _ue(1) + "0",
+         "0" + _ue(1) + _ue(1) + _ue(1) + "1" + _ue(0) + "1",
+         "1" + "1" + _ue(0) + "1" + "01" + "1")
+
+
+def test_hevc_sps_fields_derive_short_term_sets_and_long_term_pictures():
+    f = st.hevc_sps_fields(_hevc_sps_x265(sets=_SETS, lt=[(5, 1), (200, 0)]))
+    assert "stop" not in f and f["num_st_rps"] == 3
+    assert f["st_rps"] == ((((-1, 1), (-3, 0)), ()), (((-2, 1),), ((1, 1),)), (((-1, 1), (-3, 1)), ()))
+    assert (f["long_term"], f["lt_sps"], f["tmvp"], f["strong_intra"]) == (1, ((5, 1), (200, 0)), 1, 1)
+    of = st.hevc_sps_fields(_hevc_sps_x265())
+    why = " ".join(st.sps_share_why(of, f))
+    assert "num_st_rps" in why and "st_rps" in why and "long_term" in why
+    # the same sets written another way (the third coded in full) decode the same slices
+    alt = _SETS[:2] + ("0" + _ue(2) + _ue(0) + _ue(0) + "1" + _ue(1) + "1",)
+    assert st.sps_share_why(f, st.hevc_sps_fields(_hevc_sps_x265(sets=alt, lt=[(5, 1), (200, 0)]))) == []
+    other = _SETS[:2] + ("0" + _ue(1) + _ue(0) + _ue(0) + "1",)  # a third set of -1 alone
+    assert "st_rps" in " ".join(st.sps_share_why(f, st.hevc_sps_fields(_hevc_sps_x265(sets=other, lt=[(5, 1), (200, 0)]))))
+
+
+def test_x265_match_asks_for_the_originals_coding_tree():
+    p, why = st.x265_match(st.hevc_sps_fields(_hevc_sps_x265()))
+    assert why is None
+    assert {"ctu=64", "min-cu-size=8", "max-tu-size=32", "tu-inter-depth=1", "tu-intra-depth=1", "amp=0", "sao=1",
+            "temporal-mvp=1", "strong-intra-smoothing=1", "log2-max-poc-lsb=8", "bframes=3", "b-pyramid=1",
+            "ref=3"} <= set(p)
+    # a picture buffer of 3 leaves libx265 no B-frames; a latency of 1 leaves it one reordered picture
+    p, _ = st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(2, 0, 0))))
+    assert "bframes=0" in p and "ref=2" in p
+    p, _ = st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(4, 1, 1))))
+    assert "bframes=0" in p
+    # a buffer of 2 (12-13: an original with 1 reference set) leaves it one reference and no B-frames
+    p, why = st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(1, 0, 0))))
+    assert why is None and "bframes=0" in p and "ref=1" in p
+    assert st.x265_match(st.hevc_sps_fields(_hevc_sps_x265(dpb=(0, 0, 0))))[1]  # no room for libx265
+    assert st.x265_match({"stop": "PCM"}) == ([], "PCM")
+
+
+def test_sps_share_why_names_what_the_slices_could_not_be_decoded_with():
+    of = st.hevc_sps_fields(_hevc_sps_x265())
+    assert st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(dpb=(3, 1, 3)))) == []  # less buffer is fine
+    # NVENC's: 32-pixel coding blocks, 1088 rows with 8 cut, 3 TU levels, AMP
+    nv = st.hevc_sps_fields(_hevc_sps_x265(h=1088, ctu_diff=1, min_cb=1, depth=2, amp=1, conf=(0, 0, 0, 4)))
+    why = " ".join(st.sps_share_why(of, nv))
+    for k in ("height", "conf_win", "log2_min_cb", "log2_diff_max_min_cb", "tu_depth_inter", "amp"):
+        assert k in why
+    assert "dpb" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(dpb=(5, 2, 9)))))
+    assert "latency" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(dpb=(4, 2, 0)))))
+    assert "profile 4" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(profile="00100"))))
+
+
+def test_sps_share_why_counts_what_libx265_slices_hold_with_no_b_frames():
+    # libx265 with ref=1 and no B-frames writes a buffer of 3; its slices hold 2, as the original's of 2 does
+    of = st.hevc_sps_fields(_hevc_sps_x265(dpb=(1, 0, 0)))
+    ours = st.hevc_sps_fields(_hevc_sps_x265(dpb=(2, 0, 0)))
+    assert st.sps_share_why(of, ours, 1) == []
+    assert "dpb 3" in " ".join(st.sps_share_why(of, ours))
+    assert "dpb 3" in " ".join(st.sps_share_why(of, ours, 2))
+    assert "dpb" in " ".join(st.sps_share_why(of, st.hevc_sps_fields(_hevc_sps_x265(dpb=(2, 1, 0))), 1))  # reorders
+
+
+def test_a_shared_sps_drops_our_vps_and_sps_and_points_our_pps_at_the_originals():
+    ids = {"vps": 1, "sps": 0, "pps": 15, "share": True}
+    vps = bytes([32 << 1, 1]) + _bits((0, 4), "11" * 10)
+    pps = bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0101")
+    sl = bytes([19 << 1, 1]) + _bits("1", "0", _ue(0), "110011" * 9)
+    out = list(st.split_nals(st.set_ids(HEVC, st.length_prefixed([vps, _hevc_sps_x265(), pps, sl], 4), 4, ids), 4))
+    assert [(x[0] >> 1) & 0x3F for x in out] == [34, 19]
+    r = _read(out[0], 2)
+    assert (r.ue(), r.ue()) == (15, 0)
+    r = _read(out[1], 2)
+    assert (r.u(1), r.u(1), r.ue()) == (1, 0, 15)
+
+
+_PPS0 = bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0", "0", "000", "1101")  # no output flag, no extra bits
+_RPS_IDS = {"vps": 1, "sps": 0, "pps": 15, "pps2": 7, "share": True, "rps": 8}
+
+
+def test_a_shared_sps_with_short_term_sets_gets_a_second_pps_and_one_bit_in_each_slice_with_a_poc():
+    vps = bytes([32 << 1, 1]) + _bits((0, 4), "11" * 10)
+    idr = bytes([19 << 1, 1]) + _bits("1", "0", _ue(0), "110011" * 9)
+    # TRAIL_R: first slice, PPS id, slice_type P, POC lsb 37, the set coded here (one picture back, used), data
+    trail = bytes([1 << 1, 1]) + _bits("1", _ue(0), _ue(1), (37, 8), "0", _ue(1), _ue(0), _ue(0), "1", "0110" * 8)
+    data = st.length_prefixed([vps, _hevc_sps_x265(), _PPS0, idr, trail], 4)
+    out = list(st.split_nals(st.set_ids(HEVC, data, 4, _RPS_IDS), 4))
+    assert [(x[0] >> 1) & 0x3F for x in out] == [34, 34, 19, 1]
+    r = _read(out[0], 2)
+    assert (r.ue(), r.ue(), r.u(2), r.u(3), r.u(4)) == (15, 0, 0, 0, 0b1101)
+    r = _read(out[1], 2)
+    assert (r.ue(), r.ue(), r.u(2), r.u(3), r.u(4)) == (7, 0, 0, 1, 0b1101)  # one slice_reserved_flag
+    r = _read(out[2], 2)
+    assert (r.u(1), r.u(1), r.ue()) == (1, 0, 15)  # an IDR has no POC and no set: as before
+    r = _read(out[3], 2)
+    assert (r.u(1), r.ue(), r.u(1), r.ue(), r.u(8), r.u(1)) == (1, 7, 0, 1, 37, 0)
+    assert r.u(1) == 0  # inter_ref_pic_set_prediction_flag
+    assert (r.ue(), r.ue(), r.ue(), r.u(1)) == (1, 0, 0, 1)
+    assert [r.u(1) for _ in range(32)] == [int(c) for c in "0110" * 8]
+    assert len(out[3]) == len(trail) + 1 and out[3][-4:] == trail[-4:]  # the rest moved by one whole byte
+
+
+def test_slices_a_shared_sps_with_sets_cannot_take_are_refused():
+    trail = bytes([1 << 1, 1]) + _bits("1", _ue(0), _ue(1), (37, 8), "1", "0110" * 8)  # names an SPS set
+    with pytest.raises(st.ToolError):
+        st.set_nal_ids(HEVC, trail, _RPS_IDS)
+    second = bytes([1 << 1, 1]) + _bits("0", _ue(0), "0110" * 8)  # not the picture's first slice
+    with pytest.raises(st.ToolError):
+        st.set_nal_ids(HEVC, second, _RPS_IDS)
+    with pytest.raises(st.ToolError):  # a PPS with an output flag
+        st.set_nal_ids(HEVC, bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0101"), _RPS_IDS)
+
+
+def test_sps_share_why_takes_the_originals_sets_when_ours_has_none():
+    with_sets = st.hevc_sps_fields(_hevc_sps_x265(sets=_SETS[:1]))
+    assert st.sps_share_why(with_sets, st.hevc_sps_fields(_hevc_sps_x265())) == []
+    other = st.hevc_sps_fields(_hevc_sps_x265(sets=(_ue(1) + _ue(0) + _ue(1) + "1",)))  # one set of its own
+    assert "st_rps differ" in st.sps_share_why(with_sets, other)
+
+
+def _share_env(monkeypatch, ours_sps):
+    from fractions import Fraction
+    from types import SimpleNamespace
+    vps = bytes([32 << 1, 1]) + _bits((0, 4), "11" * 10)
+    pps = bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0101")
+    cmds = []
+    monkeypatch.setattr(st, "MkvLayout", lambda path: SimpleNamespace(tracks={1: {"private": b"cp"}}))
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [vps, ours_sps, pps], "nal_len": 4})
+    v = dict(enc="libx265", w=1920, h=1080, fps=Fraction(24000, 1001), pix_fmt="yuv420p10le", primaries=None,
+             trc=None, space=None, range=None, hdr={"master": None, "cll": None}, x264=[], x265=[], preset="veryfast")
+    pv = {"nals": [vps, _hevc_sps_x265(), pps], "nal_len": 4}
+    return v, pv, cmds
+
+
+def test_share_sps_keeps_the_matched_encode_when_the_probe_fits(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))
+    notes = []
+    ids, shared, est = st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0,
+                                    lambda n: "/w/" + n, notes, run=cmds.append)
+    assert shared and ids == {"vps": 1, "sps": 0, "pps": 15, "share": True} and notes == ["the original's SPS"]
+    assert est < 40  # our PPS alone
+    x = cmds[0][cmds[0].index("-x265-params") + 1]
+    assert "ctu=64" in x and "min-cu-size=8" in x and "-frames:v" in cmds[0]
+    a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+    assert "ctu=64" in a[a.index("-x265-params") + 1]  # the stretch is encoded so too
+
+
+def test_every_libx265_encode_names_its_thread_pool(monkeypatch):
+    # libnuma is refused in the container: without pools=N libx265 encodes on one thread (12-13: 0.25x)
+    from fractions import Fraction
+    v = dict(enc="libx265", w=1920, h=1080, fps=Fraction(24000, 1001), pix_fmt="yuv420p10le", primaries=None,
+             trc=None, space=None, range=None, hdr={"master": None, "cll": None}, x264=[], x265=["ctu=64"],
+             preset="ultrafast")
+    monkeypatch.setattr(st.os, "sched_getaffinity", lambda pid: set(range(88)), raising=False)
+    x = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+    p = x[x.index("-x265-params") + 1].split(":")
+    assert "pools=%d" % st.X265_POOL in p and "frame-threads=%d" % st.X265_FRAME_THREADS in p and "ctu=64" in p
+    monkeypatch.setattr(st.os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
+    x = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+    assert "pools=2" in x[x.index("-x265-params") + 1].split(":")  # never more threads than CPUs
+    v["enc"] = "hevc_nvenc"
+    assert "-x265-params" not in st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+
+
+def test_share_sps_keeps_an_original_with_sets_when_ours_codes_its_own(monkeypatch):
+    # the original's SPS has one short-term set (12-13 live test: the GPU's encoder cannot write it, libx265 none)
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))
+    pv["nals"][1] = _hevc_sps_x265(sets=_SETS[:1])
+    vps = pv["nals"][0]
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [vps, _hevc_sps_x265(dpb=(4, 2, 4)), _PPS0],
+                                                           "nal_len": 4})
+    notes = []
+    ids, shared, est = st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0,
+                                    lambda n: "/w/" + n, notes, run=cmds.append)
+    assert shared and notes == ["the original's SPS"]
+    assert ids == {"vps": 1, "sps": 0, "pps": 15, "share": True, "rps": 8, "pps2": 7}
+    assert est < 60  # our two PPSs
+
+
+def test_share_sps_falls_back_when_our_pps_has_fields_the_slice_edit_cannot_take(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))  # its PPS has an output flag
+    pv["nals"][1] = _hevc_sps_x265(sets=_SETS[:1])
+    notes = []
+    pid = {"vps": 1, "sps": 1, "pps": 15}
+    ids, shared, _ = st.share_sps(v, {"codec": HEVC}, pv, pid, "repl", 10.0, lambda n: "/w/" + n, notes,
+                                  run=cmds.append)
+    assert (ids, shared) == (pid, False) and "cannot point at the original's SPS" in notes[0]
+
+
+def test_share_sps_falls_back_to_own_sets_when_the_probe_differs(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(h=1088, conf=(0, 0, 0, 4)))
+    notes = []
+    pid = {"vps": 1, "sps": 1, "pps": 15}
+    ids, shared, est = st.share_sps(v, {"codec": HEVC}, pv, pid, "repl", 10.0, lambda n: "/w/" + n, notes,
+                                    run=cmds.append)
+    assert (ids, shared, est, v["x265"]) == (pid, False, 250, [])
+    assert notes[0].startswith("own SPS: ") and "height 1080, ours 1088" in notes[0]
+
+
+def test_share_sps_falls_back_when_libx265_refuses_the_parameters(monkeypatch):
+    v, pv, _cmds = _share_env(monkeypatch, _hevc_sps_x265())
+    notes = []
+    pid = {"vps": 1, "sps": 1, "pps": 15}
+
+    def refuse(cmd):
+        raise st.ToolError("ffmpeg failed: Invalid argument")
+    ids, shared, est = st.share_sps(v, {"codec": HEVC}, pv, pid, "repl", 10.0, lambda n: "/w/" + n, notes, run=refuse)
+    assert (ids, shared, v["x265"]) == (pid, False, []) and "matched encode failed" in notes[0]
+
+
+# an original the GPU's encoder may have written: 32-pixel trees of 16-pixel blocks, four reference sets
+_NV_SETS = _SETS + ("0" + _ue(1) + _ue(0) + _ue(0) + "1",)
+
+
+def _nv_env(monkeypatch, gpu_sps, cpu_sps, refuse_gpu=False):
+    """share_sps on an NVENC-shaped original: the probe writes gpu_sps on the GPU, cpu_sps on libx265"""
+    v, pv, cmds = _share_env(monkeypatch, None)
+    pv["nals"][1] = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
+    monkeypatch.setattr(st, "_NV_SHARED", {})
+    last = []
+
+    def run(cmd):
+        cmds.append(cmd)
+        last[:] = [cmd]
+        if refuse_gpu and "hevc_nvenc" in cmd:
+            raise st.ToolError("ffmpeg failed: No capable devices found")
+    vps, pps = pv["nals"][0], pv["nals"][2]
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {
+        "nals": [vps, gpu_sps if "hevc_nvenc" in last[0] else cpu_sps, pps], "nal_len": 4})
+    return v, pv, cmds, run
+
+
+def _share(v, pv, run, notes, gpu="hevc_nvenc"):
+    return st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0,
+                        lambda n: "/w/" + n, notes, run=run, gpu=gpu)
+
+
+def test_share_sps_takes_the_gpu_when_its_encoder_writes_the_original_sps(monkeypatch):
+    orig = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
+    v, pv, cmds, run = _nv_env(monkeypatch, orig, _hevc_sps_x265(h=1088))
+    notes = []
+    ids, shared, _est = _share(v, pv, run, notes)
+    assert shared and ids["share"] and len(cmds) == 1 and "hevc_nvenc" in cmds[0]
+    assert (v["enc"], v["nvenc"], v["x265"]) == ("hevc_nvenc", st.NVENC_SHARE[0], [])
+    assert notes == ["the original's SPS (GPU p5 hq 0 disabled 0)"]
+    a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")  # the stretch is encoded with that setting
+    assert a[a.index("-preset") + 1] == "p5" and a[a.index("-b_ref_mode") + 1] == "disabled"
+    assert "-x265-params" not in a and "-refs" not in a
+    cmds.clear()
+    v.update(enc="libx265", nvenc=None)
+    assert _share(v, pv, run, [])[1] and len(cmds) == 1  # the next stretch of that format probes the kept setting only
+
+
+def test_share_sps_tries_the_gpu_settings_then_libx265(monkeypatch):
+    orig = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
+    v, pv, cmds, run = _nv_env(monkeypatch, _hevc_sps_x265(h=1088), orig)
+    notes = []
+    ids, shared, _est = _share(v, pv, run, notes)
+    assert shared and len(cmds) == len(st.NVENC_SHARE) + 1 and "-x265-params" in cmds[-1]
+    assert (v["enc"], v["nvenc"]) == ("libx265", None) and notes == ["the original's SPS"]
+    assert list(st._NV_SHARED.values()) == [None]  # every GPU setting was compared: none is probed again
+    cmds.clear()
+    v["enc"] = "libx265"
+    assert _share(v, pv, run, [])[1] and len(cmds) == 1 and "-x265-params" in cmds[0]
+
+
+def test_a_gpu_that_fails_to_encode_is_not_taken_for_one_that_cannot_write_it(monkeypatch):
+    orig = _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS)
+    v, pv, cmds, run = _nv_env(monkeypatch, orig, _hevc_sps_x265(h=1088), refuse_gpu=True)
+    notes = []
+    pid, shared, est = _share(v, pv, run, notes)
+    assert not shared and est == 250 and len(cmds) == 2  # one GPU probe, then libx265
+    assert (v["enc"], v["nvenc"], v["x265"]) == ("libx265", None, [])
+    assert st._NV_SHARED == {}  # tried again next time: its sessions may have been taken
+    assert notes[0].startswith("own SPS: ") and "GPU: " in notes[0] and "matched encode failed" in notes[0]
+
+
+def test_share_sps_does_not_try_the_gpu_on_an_original_with_64_pixel_trees(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(h=1088))
+    monkeypatch.setattr(st, "_NV_SHARED", {})
+    notes = []
+    _pid, shared, _est = _share(v, pv, cmds.append, notes)
+    assert not shared and len(cmds) == 1 and "-x265-params" in cmds[0]
+    assert "the GPU's encoder cannot write it (64-pixel trees, 0 reference sets)" in notes[0]
+
+
+def test_the_gpu_alone_keeps_its_own_sets_on_an_original_it_cannot_write(monkeypatch):
+    # a 2160p stretch the GPU encodes (libx265 is too slow live): no libx265 probe, no GPU probe
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265())
+    monkeypatch.setattr(st, "_NV_SHARED", {})
+    v.update(enc="hevc_nvenc", preset=None)
+    notes = []
+    pid, shared, est = _share(v, pv, cmds.append, notes)
+    assert (shared, est, cmds, v["enc"]) == (False, 250, [], "hevc_nvenc")
+    assert "64-pixel trees" in notes[0]
+
+
+def test_a_rebuilt_set_that_already_has_ids_is_refused():
+    with pytest.raises(st.ToolError):
+        st.set_nal_ids(AVC, _avc_pps(1, 0), {"sps": 3, "pps": 17})
+
+
+def _vpackets_S(monkeypatch, pk, cp_nals, pid, keep):
+    from types import SimpleNamespace
+    avcc = bytes([1, 66, 0, 30, 0xFC | 3, 0xE0 | 1]) + struct.pack(">H", len(cp_nals[0])) + cp_nals[0] + b"\x01" \
+        + struct.pack(">H", len(cp_nals[1])) + cp_nals[1]
+    m2 = SimpleNamespace(tracks={1: {"private": avcc}}, vtrack=1)
+    monkeypatch.setattr(st, "read_stream", lambda path: (m2, pk))
+    return SimpleNamespace(vt={"codec": AVC}, nal_len=4, keep_ps=keep, pid=pid)
+
+
+def test_every_rebuilt_keyframe_starts_with_the_originals_sets_and_no_set_follows_a_slice(monkeypatch):
+    ids = {"sps": 3, "pps": 17}
+    orig = [_avc_sps(0), _avc_pps(0, 0)]
+    sl_key = _avc_slice(0, "1010" * 8)
+    sl_p = _avc_slice(0, "0011" * 8, nal=0x41)
+    pk = [(1, 0.0, True, st.length_prefixed([sl_key], 4), None), (1, 0.04, False, st.length_prefixed([sl_p], 4), None),
+          (1, 0.08, True, st.length_prefixed([sl_key], 4), None)]
+    S = _vpackets_S(monkeypatch, pk, [_avc_sps(0), _avc_pps(0, 0)], ids, st.length_prefixed(orig, 4))
+    for _t, key, data in st.vpackets(S, "x", [0, 40, 80]):
+        nals = list(st.split_nals(data, 4))
+        types = [n[0] & 0x1F for n in nals]
+        if key:
+            assert types == [7, 8, 7, 8, 5] and nals[:2] == orig  # the original's first, ours (new ids) next
+            assert st.ps_ids(AVC, nals[2:4]) == (set(), {3}, {17})
+        else:
+            assert types == [1]
+        r = _read(nals[-1], 1)  # a slice is the last NAL, and it names our PPS
+        r.ue(), r.ue()
+        assert r.ue() == 17
+    # libx264 (the encoder chose the ids) with sets that differ: the original's in front, nothing rewritten
+    S.pid = None
+    out = st.vpackets(S, "x", [0, 40, 80])
+    assert [n[0] & 0x1F for n in st.split_nals(out[0][2], 4)] == [7, 8, 7, 8, 5]
+    S.keep_ps = b""  # identical sets: only ours
+    out = st.vpackets(S, "x", [0, 40, 80])
+    assert [n[0] & 0x1F for n in st.split_nals(out[0][2], 4)] == [7, 8, 5]
+
+
+def test_lead_pictures_at_a_cue_name_the_first_rebuilt_keyframe_and_its_time():
+    seg, A = 100, 1000
+    # the rebuilt keyframe sits at the first leading picture's slot (1958), the cue is at the first shown picture
+    c1 = st.pack_interval(1958, [st.block_bytes(2, 0, True, b"aud"), st.block_bytes(1, 0, True, b"key"),
+                                 st.block_bytes(1, 42, False, b"p")], 100)
+    B = A + len(c1)
+    idx = st.block_index(c1, A)
+    assert [(tr, t) for *_, tr, t in idx] == [(2, 1958), (1, 1958), (1, 2000)]
+    cues = _cue(2000, 1, A - seg, rel=0)
+    base = B + 10
+    data = bytearray(base) + bytearray(cues)
+    patches, rep = st.cue_patches(st.cue_refs(bytes(data[base:]), base), seg, A, B, idx, video=1)
+    for at, b in patches:
+        data[at] = b
+    r = st.cue_refs(bytes(data[base:]), base)[0]
+    key = idx[1]
+    assert (r["t"], r["pos"] + seg, r["rel"]) == (1958, key[0], key[2] - key[1])
+    assert rep["to_lead_key"] == 1
+    # without lead pictures the cue keeps its time
+    c2 = st.pack_interval(2000, [st.block_bytes(1, 0, True, b"key")], 60)
+    idx = st.block_index(c2, A)
+    b2 = A + len(c2) + 10
+    d2 = bytearray(b2) + bytearray(_cue(2000, 1, A - seg, rel=0))
+    patches, rep = st.cue_patches(st.cue_refs(bytes(d2[b2:]), b2), seg, A, A + len(c2), idx, video=1)
+    for at, b in patches:
+        d2[at] = b
+    assert rep["to_lead_key"] == 0 and st.cue_refs(bytes(d2[b2:]), b2)[0]["t"] == 2000
+
+
+# ---------------------------------------------------------------- a long gap: the other tracks in blocks
+
+def test_an_audio_encode_may_start_on_whole_packets_and_whole_milliseconds_only():
+    assert st.aux_step_ms({"codec": "A_AC3", "rate": 48000}) == 32      # one packet of 1536 samples
+    assert st.aux_step_ms({"codec": "A_AAC", "rate": 48000}) == 64      # three of 1024: one is 21.33 ms
+    assert st.aux_step_ms({"codec": "A_AAC", "rate": 44100}) == 10240   # 441 of them
+    assert st.aux_step_ms({"codec": "A_TRUEHD", "rate": 48000}) == 15360  # no fixed packet: one that every size divides
+    assert st.aux_step_ms({"codec": "A_AC3"}) == 1                      # no rate known
+
+
+def test_the_short_index_of_a_long_gap_gives_the_cue_patches_of_the_whole_one():
+    seg, A = 100, 1000
+    # the first cluster opens with a keyframe at a leading picture's slot, before its cue at 2000
+    c1 = st.pack_interval(1958, [st.block_bytes(2, 0, True, b"aud"), st.block_bytes(1, 0, True, b"key1"),
+                                 st.block_bytes(2, 32, True, b"aud"), st.block_bytes(1, 42, False, b"p"),
+                                 st.block_bytes(2, 64, True, b"aud"), st.block_bytes(1, 84, False, b"p"),
+                                 st.block_bytes(3, 542, True, b"sub", 900)], 120)
+    c2 = st.pack_interval(4000, [st.block_bytes(1, 0, True, b"key2"), st.block_bytes(2, 0, True, b"aud")], 60)
+    B = A + len(c1 + c2)
+    idx = st.block_index(c1 + c2, A)
+    assert len(idx) == 9
+    cues = (_cue(2000, 1, A - seg, rel=0) + _cue(2500, 3, A - seg + 50, rel=0) + _cue(3000, 3, A - seg + 60, rel=0)
+            + _cue(4000, 1, A + len(c1) - seg, rel=0))
+    refs = st.cue_refs(cues, B + 10)
+    short = st.cue_index(refs, 1, idx)
+    # each cluster's first block and first picture, and the blocks a cue names
+    assert [(tr, t) for *_, tr, t in short] == [(2, 1958), (1, 1958), (1, 2000), (3, 2500), (1, 4000)]
+    patches, rep = st.cue_patches(refs, seg, A, B, short, 1)
+    assert (patches, rep) == st.cue_patches(refs, seg, A, B, idx, 1)
+    assert patches and rep["in_gap"] == 4 and rep["to_lead_key"] == 1 and rep["unmatched"] == 1
+
+
+def _long_gap(tmp_path, monkeypatch, codec="A_AC3", rate=48000, frame=1536, blocks=((0, 3), (3, 6))):
+    """The plan of a long gap as aux_block and build_chunk take it: six cue intervals of 10 s and 40 kB from
+    100 s on (1 ms ticks), a chunk each, in `blocks` of intervals. Track 2 is encoded: the stand-in for
+    ffmpeg gives packets of `frame` samples from the encode's start, each at a whole millisecond, and the
+    first ten of an encode that starts inside the gap are not those of one from its start (the encoder has
+    not settled). Track 3 is copied from a replacement that runs 3.5 s later, a packet every 25 ms. Track
+    5 is one subtitle the original kept. Returns (S, track 2's encodes as (ms after its first packet,
+    seconds), the reads of the replacement as (from, to)). One S at a time: the stand-ins are the last one's."""
+    from fractions import Fraction
+    from types import SimpleNamespace
+    ivt, end_t, off, lead, room = [100000 + 10000 * i for i in range(6)], 160000, 3.5, 10, 40_000
+    encs, reads = [], []
+    t2 = {"number": 2, "type": 2, "codec": codec, "rate": rate, "private": b"cfg", "lang": "und"}
+
+    def timed(cmd):
+        if cmd[0] == "aux":
+            encs.append((round((cmd[1] - (ivt[0] - lead) / 1000 - off) * 1000), cmd[2]))
+
+    def read_stream(path, kinds=(1,)):
+        ms, dur = encs[-1]
+        first, rem = divmod(ms * rate, frame * 1000)
+        assert rem == 0, "the encode starts inside a packet of the one from the gap's start"
+        pk, k = [], 0
+        while k * frame / rate < dur:
+            # ffmpeg writes each time as a whole millisecond from the encode's start
+            pk.append((1, round(k * frame * 1000 / rate) / 1000, True,
+                       b"primed" if ms and k < 10 else b"a%d" % (first + k), None))
+            k += 1
+        return SimpleNamespace(tracks={1: {"number": 1, "private": b"cfg"}}), pk
+
+    def window_packets(m, t_lo, t_hi, want=None, hashed=False):
+        reads.append((t_lo, t_hi))
+        pk = [(off + (99999 + 25 * j) / 1000, True, b"c%d" % j, None) for j in range(-200, 2700)]
+        return {7: [p for p in pk if t_lo <= p[0] < t_hi]}
+    monkeypatch.setattr(st, "read_stream", read_stream)
+    monkeypatch.setattr(st, "window_packets", window_packets)
+    monkeypatch.setattr(st, "video_cmd", lambda v, src, ss, dur, bps, *a, **k: ["enc", bps])
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, i == 0, b"v%d" % t) for i, t in enumerate(slots)])
+    S = SimpleNamespace(
+        ivt=ivt, end_t=end_t, tol=2, tk=lambda s: round(s * 1000), secs=lambda t: t / 1000, off=off,
+        lay={2: (ivt[0] - lead, end_t - lead, [t - lead for t in ivt])}, rm="repl", rmap={3: 7}, toffs={3: off},
+        aux_enc=[(t2, 0)], strat={2: {"strategy": "encode", "notes": []}}, aux_made=set(), rep={},
+        aux_cmd=lambda t, idx, ss, dur: ["aux", ss, dur], tmp=lambda name: str(tmp_path / name), timed=timed,
+        kept_by=[[(5, 131000, b"sub", 2000)] if i == 3 else [] for i in range(6)],
+        chunks=[dict(i0=i, i1=i + 1, k0=10 * i, k1=10 * i + 10) for i in range(6)], vtn=1, copy_video=False,
+        ivs=[{"t": t, "pos": 5000 + i * room, "end_pos": 5000 + (i + 1) * room, "end_t": t + 10000}
+             for i, t in enumerate(ivt)],
+        kidx=[10 * i for i in range(6)], N=60, fps=Fraction(1), target=[100000 + 1000 * k for k in range(60)],
+        aux_by=[[] for _ in ivt], placed_v=[], v={}, repl="r", v_start=float, ps_est=0, pid=None,
+        rate_info={"per_chunk": []}, aux_blocks=[(i0, i1, i0, i1) for i0, i1 in blocks],
+        aux_of=[b for b, (i0, i1) in enumerate(blocks) for _ in range(i0, i1)], aux_have=[], aux_done=set())
+    return S, encs, reads
+
+
+def _enc_ticks(rate, frame):
+    """the ticks one encode from the gap's start gives track 2's packets, as far as the gap keeps them"""
+    return [t for t in (99990 + round(k * frame * 1000 / rate) for k in range(60 * rate // frame + 2)) if t < 159988]
+
+
+COPY_TICKS = [99999 + 25 * j for j in range(2400)]  # track 3's, from two ticks before the gap (the tolerance)
+
+
+@pytest.mark.parametrize("codec,rate,frame", [("A_AC3", 48000, 1536), ("A_AAC", 48000, 1024),
+                                              ("A_AAC", 44100, 1024)])
+def test_the_blocks_of_a_long_gap_join_with_no_packet_lost_and_none_twice(tmp_path, monkeypatch, codec, rate, frame):
+    S, encs, reads = _long_gap(tmp_path, monkeypatch, codec, rate, frame)
+    whole = st.aux_block(S, 0, 6)
+    a, b = st.aux_block(S, 0, 3), st.aux_block(S, 3, 6)
+    # every packet in the interval, at the tick and with the bytes that one block of the whole gap gives it:
+    # none of the second encode's first packets is kept
+    assert a + b == whole
+    got = [x for iv in a + b for x in iv]
+    assert [x[1] for x in got if x[0] == 2] == _enc_ticks(rate, frame)
+    assert [x[1] for x in got if x[0] == 3] == COPY_TICKS
+    assert [x for x in got if x[0] == 5] == [(5, 131000, b"sub", 2000)]
+    assert max(x[1] for x in a[2]) < 129988 <= min(x[1] for x in b[0])  # where the two blocks meet
+    # the replacement is read around each block only, a second more on each side
+    assert [round(hi - lo, 3) for lo, hi in reads] == [62.0, 31.998, 32.002]
+    # the second block's encode starts at least PRE_ROLL_S before the block, on a packet of the first one's
+    step = st.aux_step_ms(S.aux_enc[0][0])
+    (ms0, d0), (ms1, d1), (ms2, d2) = encs
+    assert (ms0, ms1) == (0, 0) and d0 == pytest.approx(60.1) and d1 == pytest.approx(30.998)
+    assert ms2 % step == 0 and 2000 <= 29998 - ms2 < 2000 + step
+    assert d2 == pytest.approx(60.1 - ms2 / 1000)
+
+
+def test_a_track_that_cannot_be_encoded_is_left_out_from_the_start_or_fails_the_piece(tmp_path, monkeypatch):
+    def down(cmd):
+        raise st.ToolError("no such encoder")
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
+    S.timed = down
+    a = st.aux_block(S, 0, 3)  # its first block: the track is left out, as in a short gap
+    assert {x[0] for iv in a for x in iv} == {3}
+    assert S.strat[2]["strategy"] == "none" and [u["track"] for u in S.rep["unmatched"]] == [2]
+    assert {x[0] for iv in st.aux_block(S, 3, 6) for x in iv} == {3, 5}  # and it stays out
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
+    st.aux_block(S, 0, 3)
+    S.timed = down
+    with pytest.raises(st.ToolError):  # after a block that has it: the track gets no hole in the middle
+        st.aux_block(S, 3, 6)
+    assert S.strat[2]["strategy"] == "encode" and "unmatched" not in S.rep
+
+
+def test_a_block_is_made_once_and_the_two_used_last_are_kept(monkeypatch):
+    from types import SimpleNamespace
+    made = []
+
+    def aux_block(S, i0, i1):
+        made.append((i0, i1))
+        return [[("x", i)] for i in range(i0, i1)]
+    monkeypatch.setattr(st, "aux_block", aux_block)
+    monkeypatch.setattr(st, "AUX_KEEP", 2)
+    S = SimpleNamespace(aux_blocks=[(0, 2, 0, 1), (2, 4, 1, 2), (4, 6, 2, 3)], aux_of=[0, 1, 2], aux_have=[],
+                        aux_by=[[] for _ in range(6)])
+    assert st.aux_fill(S, 0) == 0 and st.aux_fill(S, 0) == 0
+    assert made == [(0, 2)] and S.aux_by[:2] == [[("x", 0)], [("x", 1)]]
+    st.aux_fill(S, 1)
+    st.aux_fill(S, 2)  # a third block: the one used longest ago goes
+    assert S.aux_have == [1, 2] and S.aux_by[:2] == [[], []] and S.aux_by[2] == [("x", 2)]
+    st.aux_fill(S, 0)  # a viewer who went back: made again
+    assert made == [(0, 2), (2, 4), (4, 6), (0, 2)] and S.aux_have == [2, 0]
+
+
+def _pieces(S, order):
+    """the rebuilt range of _long_gap's S, its pieces built in this order"""
+    got = sorted(st.build_chunk(S, c)[:2] for c in order)
+    assert [pos for pos, _b in got] == [5000 + 40_000 * i for i in range(6)]
+    return b"".join(blob for _pos, blob in got)
+
+
+def test_a_long_gap_built_piece_by_piece_in_any_order_is_the_gap_built_from_one_block(tmp_path, monkeypatch):
+    S, encs, _reads = _long_gap(tmp_path, monkeypatch, blocks=((0, 6),))
+    one = _pieces(S, range(6))
+    assert len(encs) == 1
+    S, encs, reads = _long_gap(tmp_path, monkeypatch)
+    blob = _pieces(S, [3, 4, 0, 5, 1, 2])  # a viewer in the second block first, then what lies behind them
+    assert blob == one and len(blob) == 6 * 40_000
+    assert len(encs) == 2 and len(reads) == 2  # each block made once, whatever the order of its pieces
+    assert S.aux_have == [] and S.aux_by == [[] for _ in range(6)]  # and freed when its last piece was built
+    # each chunk got its rate when it was built, from the room its block's packets leave
+    assert all(ch["maxr"] > ch["bps"] > 0 for ch in S.chunks) and len(S.rate_info["per_chunk"]) == 6
+    # read back as a player reads it: every track's packets once, in order, at their times
+    by = {}
+    for *_, tr, t in st.block_index(blob, 5000):
+        by.setdefault(tr, []).append(t)
+    assert by == {1: [100000 + 1000 * k for k in range(60)], 2: _enc_ticks(48000, 1536), 3: COPY_TICKS, 5: [131000]}
+
+
+def test_a_long_gap_moves_audio_next_door_from_an_interval_its_audio_fills(tmp_path, monkeypatch):
+    # 12-14 (1464): a long gap's packets come a block at a time, after the plan, so build_chunk balances them
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch, blocks=((0, 6),))
+    S.chunks, S.aux_of, S.aux_blocks = [dict(i0=0, i1=3, k0=0, k1=30), dict(i0=3, i1=6, k0=30, k1=60)], [0, 0], [(0, 6, 0, 2)]
+    pos = 5000
+    for iv, size in zip(S.ivs, (40_000, 8_000, 40_000, 40_000, 40_000, 40_000)):
+        iv["pos"], iv["end_pos"] = pos, pos + size
+        pos += size
+    keys = {S.target[k] for k in S.kidx}
+    monkeypatch.setattr(st, "vpackets", lambda S_, path, slots: [(t, t in keys, b"v%d" % t) for t in slots])
+    st.aux_fill(S, 0)
+    def room(i):
+        return st.room_bytes(S.ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid)[1]
+    n1 = len(S.aux_by[1])
+    assert room(1) < st.ROOM_MIN  # its 10 s of two tracks' packets leave no room in 8 kB
+    at, blob, per = st.build_chunk(S, 0)
+    assert at == 5000 and len(blob) == 88_000 and [p["budget"] for p in per] == [40_000, 8_000, 40_000]
+    assert room(1) >= st.ROOM_WANT and len(S.aux_by[1]) < n1 and per[1]["floor"] == 0
+    by = {}
+    for *_, tr, t in st.block_index(blob, 5000):
+        by.setdefault(tr, []).append(t)
+    assert all(ts == sorted(set(ts)) for ts in by.values())  # each track's packets once, in order
+    assert sum(len(by[tr]) for tr in (2, 3)) == sum(len(S.aux_by[i]) for i in range(3))
+
+
+def test_a_short_gap_is_built_from_what_its_plan_made(tmp_path, monkeypatch):
+    def no_block(S, i0, i1):
+        raise AssertionError("a short gap has no blocks")
+    monkeypatch.setattr(st, "aux_block", no_block)
+    per, rates = _one_interval(tmp_path, monkeypatch, 50_000)
+    assert per[0]["retries"] == 0 and rates == []
+
+
+def test_std_fps_tells_24_from_24000_1001_in_millisecond_times():
+    for f in (Fraction(24), Fraction(24000, 1001), Fraction(25)):
+        ts = [round(k * 1e9 / f / 1e6) for k in range(1440)]
+        assert st.std_fps(st.mean_period(ts, 1e6)) == f
+    assert st.std_fps(41_000_000) is None
+
+
+def test_grid_fit_takes_a_24_fps_file_whose_default_duration_says_42_ms():
+    # 12-13: a 24 fps file stored with a 42 ms DefaultDuration; its ms times step 42, 42, 41
+    ts = [round(k * 1e9 / 24 / 1e6) for k in range(400)]
+    assert st.grid_fit(ts[:100] + ts[300:], 42_000_000, 1e6) is None
+    dd = float(st.NS / st.std_fps(st.mean_period(ts[:100], 1e6)))
+    fit = st.grid_fit(ts[:100] + ts[300:], dd, 1e6)
+    assert fit and st.grid_ticks(fit, 1e6, ts[0], ts[-1] + 1) == ts
+
+
+def test_an_interval_with_no_room_for_a_picture_is_planned_and_only_overfilling_audio_refuses():
+    # census 1482: a 4K second 159 bytes short of any picture; its audio alone still fits
+    ivs = [dict(t=0, end_t=1000, pos=0, end_pos=9_000)]
+    secs = lambda t: t / 1000  # noqa: E731
+    fits = [(2, j * 32, b"a" * 290, None) for j in range(30)]
+    base, vb = st.room_bytes(ivs, 0, fits, [0], 24, 100, None)
+    assert vb < 0 and base <= 9_000
+    assert st.video_room(ivs, 0, fits, [0], 24, 100, None, secs) == (base, None)
+    over = [(2, j * 32, b"a" * 310, None) for j in range(30)]
+    with pytest.raises(st.Refuse, match="other tracks"):
+        st.video_room(ivs, 0, over, [0], 24, 100, None, secs)
+
+
+def test_balance_aux_moves_audio_ahead_out_of_a_full_interval():
+    # three 1 s intervals; the middle one is 9 kB and its 30 audio packets take 7.5 kB of it
+    ivs, pos = [], 0
+    for k, size in enumerate((300_000, 9_000, 300_000)):
+        ivs.append(dict(t=k * 1000, end_t=(k + 1) * 1000, pos=pos, end_pos=pos + size))
+        pos += size
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
+    kidx, N = [0, 24, 48], 72
+    assert st.room_bytes(ivs, 1, aux_by[1], kidx, N, 100, None)[1] < st.ROOM_MIN
+    assert st.video_room(ivs, 1, aux_by[1], kidx, N, 100, None, lambda t: t / 1000)[1] is None  # floor_v's only
+    moved = st.balance_aux(ivs, aux_by, kidx, N, 100, None)
+    assert moved and st.room_bytes(ivs, 1, aux_by[1], kidx, N, 100, None)[1] >= st.ROOM_WANT
+    assert len(aux_by[0]) == 30 + moved and len(aux_by[2]) == 30
+    assert max(x[1] for x in aux_by[0]) < min(x[1] for x in aux_by[1])  # the earliest went, in order
+    blob, _ = st.interval_blob(ivs[0]["t"], 1, [(0, True, b"v" * 1000)], aux_by[0], 300_000)
+    assert blob is not None and len(blob) == 300_000
+
+
+def test_balance_aux_passes_audio_back_through_a_run_of_tight_intervals():
+    # a silent fade to black: two tight seconds after a full one; the second's packets go through the first
+    ivs, pos = [], 0
+    for k, size in enumerate((300_000, 9_000, 9_000)):
+        ivs.append(dict(t=k * 1000, end_t=(k + 1) * 1000, pos=pos, end_pos=pos + size))
+        pos += size
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
+    kidx, N = [0, 24, 48], 72
+    assert st.balance_aux(ivs, aux_by, kidx, N, 100, None)
+    assert all(st.room_bytes(ivs, i, aux_by[i], kidx, N, 100, None)[1] >= st.ROOM_WANT for i in (1, 2))
+    times = [x[1] for i in range(3) for x in sorted(aux_by[i], key=lambda z: z[1])]
+    assert times == sorted(times) and len(times) == 90  # nothing lost, still in time order across intervals
+    assert st.balance_aux(ivs, [list(a) for a in aux_by], kidx, N, 100, None) == 0
+
+
+def test_balance_aux_leaves_intervals_with_room_alone():
+    ivs = [dict(t=k * 1000, end_t=(k + 1) * 1000, pos=k * 100_000, end_pos=(k + 1) * 100_000) for k in range(3)]
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]
+    assert st.balance_aux(ivs, aux_by, [0, 24, 48], 72, 100, None) == 0
+
+
+def test_track_shift_finds_a_donor_stream_that_sits_apart_from_the_first(monkeypatch):
+    rnd = random.Random(7)
+    sig = [rnd.randint(0, 3000) for _ in range(40_000)]  # 40 s at 1 kHz from time 0
+
+    def env(path, start, dur, track=0, rate=1000):
+        late = 200 if (path, track) == ("repl", 1) else 0  # donor stream 1: 200 ms late against its stream 0
+        i = int(round(start * 1000)) - late
+        return [sig[j] if 0 <= j < len(sig) else 0 for j in range(i, i + int(round(dur * 1000)))]
+    monkeypatch.setattr(st, "envelope", env)
+    d, c = st.track_shift("orig", 0, "repl", 1, 30.0, 0.0)
+    assert abs(d - 0.2) < 0.002 and c > 0.9
+    d, c = st.track_shift("orig", 0, "repl", 0, 30.0, 0.0)
+    assert abs(d) < 0.002
+
+
+def test_qsv_may_share_wants_64_pixel_trees_and_plain_main_profiles():
+    assert st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265()))
+    assert not st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265(ctu_diff=2)))  # 32-pixel trees
+    assert not st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265(min_cb=1)))
+    assert not st.qsv_may_share(st.hevc_sps_fields(_hevc_sps_x265(profile="00100")))
+    assert not st.qsv_may_share({"stop": "PCM"})
+
+
+def test_qsv_args_and_the_qsv_encode_command(monkeypatch):
+    assert st.qsv_args((0, 0, 0, 0)) == ["-low_power", "0", "-bf", "0"]
+    assert st.qsv_args((1, 2, 3, 1)) == ["-low_power", "1", "-bf", "2", "-refs", "3", "-b_strategy", "1"]
+    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    v, _pv, _cmds = _share_env(monkeypatch, None)
+    v.update(enc="hevc_qsv", nvenc=st.QSV_SHARE[1])
+    a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [5], "o.mkv")
+    assert a[a.index("-init_hw_device") + 1] == "qsv=qs:hw,child_device=/dev/dri/renderD128"
+    assert a.index("-init_hw_device") < a.index("-i") and a[a.index("-pix_fmt") + 1] == "p010le"
+    assert a[a.index("-b_strategy") + 1] == "1" and "-forced_idr" in a and "-forced-idr" not in a
+    assert "-x265-params" not in a and "-no-scenecut" not in a
+    v["nvenc"] = None
+    assert st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv").count("-preset") == 1
+
+
+def test_the_qsv_switch_is_off_unless_set(monkeypatch):
+    for val, want in ((None, False), ("", False), ("0", False), ("1", True)):
+        monkeypatch.delenv("TIERING_QSV", raising=False)
+        if val is not None:
+            monkeypatch.setenv("TIERING_QSV", val)
+        assert st.qsv_on() is want
+    # off: an NVENC or libx265 command carries nothing of QSV's
+    v, _pv, _cmds = _share_env(monkeypatch, None)
+    for enc in ("libx265", "hevc_nvenc"):
+        v.update(enc=enc, nvenc=None)
+        a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+        assert "-init_hw_device" not in a and "-forced-idr" in a and "-forced_idr" not in a
+
+
+def test_share_sps_takes_hevc_qsv_when_its_encoder_writes_the_original_sps(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))
+    monkeypatch.setattr(st, "_QSV_SHARED", {})
+    notes = []
+    ids, shared, _est = _share(v, pv, cmds.append, notes, gpu="hevc_qsv")
+    assert shared and ids["share"] and len(cmds) == 1 and "hevc_qsv" in cmds[0]
+    assert (v["enc"], v["nvenc"]) == ("hevc_qsv", st.QSV_SHARE[0])
+    assert notes == ["the original's SPS (GPU 0 0 0 0)"] and list(st._QSV_SHARED.values()) == [st.QSV_SHARE[0]]
+
+
+def test_share_sps_leaves_hevc_qsv_alone_on_an_original_it_cannot_write(monkeypatch):
+    v, pv, cmds = _share_env(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))
+    pv["nals"][1] = _hevc_sps_x265(min_cb=1, ctu_diff=1)
+    monkeypatch.setattr(st, "_QSV_SHARED", {})
+    notes = []
+    _share(v, pv, cmds.append, notes, gpu="hevc_qsv")
+    assert all("hevc_qsv" not in c for c in cmds) and st._QSV_SHARED == {}
+
+
+def _both_gpus(monkeypatch, orig_sps):
+    v, pv, cmds = _share_env(monkeypatch, orig_sps)
+    pv["nals"][1] = orig_sps
+    monkeypatch.setattr(st, "_NV_SHARED", {})
+    monkeypatch.setattr(st, "_QSV_SHARED", {})
+    return v, pv, cmds
+
+
+def test_share_sps_given_both_gpus_takes_the_one_that_may_write_the_original(monkeypatch):
+    v, pv, cmds = _both_gpus(monkeypatch, _hevc_sps_x265(dpb=(4, 2, 4)))  # 64-pixel trees
+    _ids, shared, _est = _share(v, pv, cmds.append, [], gpu=("hevc_nvenc", "hevc_qsv"))
+    assert shared and len(cmds) == 1 and "hevc_qsv" in cmds[0] and "hevc_nvenc" not in cmds[0]
+    assert (v["enc"], v["nvenc"]) == ("hevc_qsv", st.QSV_SHARE[0])
+    v, pv, cmds = _both_gpus(monkeypatch, _hevc_sps_x265(min_cb=1, ctu_diff=1, sets=_NV_SETS))  # 32-pixel trees
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [pv["nals"][0], pv["nals"][1], pv["nals"][2]],
+                                                           "nal_len": 4})
+    _ids, shared, _est = _share(v, pv, cmds.append, [], gpu=("hevc_nvenc", "hevc_qsv"))
+    assert shared and all("hevc_qsv" not in c for c in cmds) and v["enc"] == "hevc_nvenc"
+
+
+def test_qsv_device_is_the_env_then_the_intel_render_node_then_renderD128(monkeypatch, tmp_path):
+    monkeypatch.setattr(st, "DRM_SYSFS", str(tmp_path))
+    monkeypatch.delenv("TIERING_QSV_DEVICE", raising=False)
+    dev = lambda: st.qsv_device_args()[1].split("child_device=")[1]  # noqa: E731
+    assert dev() == "/dev/dri/renderD128"
+    for n, vendor in (("renderD128", "0x10de"), ("renderD129", "0x8086")):
+        (tmp_path / n / "device").mkdir(parents=True)
+        (tmp_path / n / "device" / "vendor").write_text(vendor + "\n")
+    assert dev() == "/dev/dri/renderD129"
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD130")
+    assert dev() == "/dev/dri/renderD130"
+
+
+def test_with_qsv_on_rebuild_decodes_run_on_the_gpu_but_the_error_check_stays_on_the_cpu(monkeypatch):
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD129")
+    monkeypatch.delenv("TIERING_HWDEC", raising=False)
+    cmds = []
+    monkeypatch.setattr(st, "run", lambda c, **k: cmds.append(c) or subprocess.CompletedProcess(c, 0, b"", b""))
+    v = dict(enc="hevc_qsv", pix_fmt="yuv420p10le", fps=24, w=64, h=64, x264=[], x265=[], hdr={})
+
+    def before_input(c):
+        return c[:c.index("-i")]
+    monkeypatch.setenv("TIERING_QSV", "1")
+    vc = st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+    pre = before_input(vc)
+    assert pre[pre.index("-hwaccel") + 1] == "vaapi" and pre[pre.index("-hwaccel_device") + 1] == "va"
+    assert "vaapi=va:/dev/dri/renderD129" in pre
+    st.active_area("in.mkv", 0, 1, 64, 64)
+    st.grey_frames("in.mkv", 0, 1)
+    st.ssim_at("a.mkv", "b.mkv", 1)
+    st.ffmpeg_errors("in.mkv", 0, 1)
+    aa, gf, ss, fe = cmds
+    assert "-hwaccel" in before_input(aa) and "-hwaccel" in before_input(gf)
+    assert ss.count("-hwaccel") == 2  # each input decodes on the GPU
+    assert "-hwaccel" not in fe  # the software decoder's error reports are the check
+    monkeypatch.setenv("TIERING_HWDEC", "0")
+    assert "-hwaccel" not in st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+    monkeypatch.delenv("TIERING_HWDEC")
+    monkeypatch.setenv("TIERING_QSV", "0")
+    assert "-hwaccel" not in st.video_cmd(dict(v, enc="hevc_nvenc"), "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+
+
+GPU_DEV = ["-init_hw_device", "vaapi=va:/dev/dri/renderD129", "-init_hw_device", "qsv=qs@va", "-filter_hw_device", "va"]
+GPU_DEC = ["-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi"]
+TONE_V = dict(enc="h264_qsv", pix_fmt="yuv420p", fps="24000/1001", w=1920, h=1080, x264=[], x265=[], hdr={})
+
+
+def gpu_cmd(monkeypatch, v):
+    monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setenv("TIERING_QSV_DEVICE", "/dev/dri/renderD129")
+    monkeypatch.delenv("TIERING_HWDEC", raising=False)
+    return st.video_cmd(v, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+
+
+def test_qsv_rebuild_keeps_frames_on_the_gpu_from_decode_to_encoder(monkeypatch):
+    v = dict(enc="hevc_qsv", pix_fmt="yuv420p10le", fps="24000/1001", w=3840, h=2160, x264=[], x265=[], hdr={})
+    c = gpu_cmd(monkeypatch, v)
+    assert c[c.index("-y") + 1:c.index("-ss")] == GPU_DEV + GPU_DEC
+    assert c[c.index("-vf") + 1] == ("hwupload,fps=24000/1001,scale_vaapi=w=3840:h=2160:format=p010,"
+                                      "hwmap=derive_device=qsv,format=qsv")
+    assert "-pix_fmt" not in c
+
+
+def test_gpu_donor_tonemap_is_the_vpp_after_the_map(monkeypatch):
+    tone = st.tonemap_vf({"color_transfer": "smpte2084"}, "yuv420p")
+    v = dict(TONE_V, **st.donor_vf((1920, 1080), (1920, 800, 0, 140), (3840, 2160), (3840, 1600, 0, 280), tone=tone))
+    c = gpu_cmd(monkeypatch, v)
+    assert c[c.index("-vf") + 1] == (
+        "hwupload,crop=3840:1600:0:280,fps=24000/1001,scale_vaapi=w=1920:h=800:format=p010,"
+        "pad_vaapi=w=1920:h=1080:x=0:y=140,hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+    same = dict(TONE_V, pre_vf=tone, primaries="bt470bg", space="bt470bg", trc="unknown")  # ours, unknown: bt709
+    assert gpu_cmd(monkeypatch, same)[gpu_cmd(monkeypatch, same).index("-vf") + 1] == (
+        "hwupload,fps=24000/1001,scale_vaapi=w=1920:h=1080:format=p010,"
+        "hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12:tonemap=1"
+        ",setparams=color_primaries=bt470bg:color_trc=bt709:colorspace=bt470bg:range=tv")
+
+
+def test_gpu_floors_use_gpu_filters_and_the_freeze_graph(monkeypatch):
+    for rung, f in enumerate(("scale_vaapi=w=32:h=-2", st.GPU_FLOOR_SMALL, "drawbox_vaapi=x=0:y=0:w=iw:h=ih:color=black:t=fill")):
+        c = gpu_cmd(monkeypatch, st.floor_v(TONE_V, rung))
+        vf = c[c.index("-vf") + 1]
+        assert vf.startswith("hwupload,%s,%s,fps=" % (f, st.FREEZE)), vf
+        assert "scale=" not in vf.replace("scale_vaapi=", "") and "lutyuv" not in vf
+
+
+def test_gpu_form_refuses_a_filter_it_has_no_form_for(monkeypatch):
+    with pytest.raises(st.Refuse, match="no GPU form for filter eq"):
+        gpu_cmd(monkeypatch, dict(TONE_V, pre_vf="eq=brightness=0.1"))
+
+
+def test_cpu_encoder_or_hwdec_off_keeps_the_cpu_filter_command(monkeypatch):
+    c = gpu_cmd(monkeypatch, dict(TONE_V, enc="hevc_nvenc"))
+    assert "-hwaccel_output_format" not in c and c[c.index("-vf") + 1] == st.video_filter(TONE_V) and "-pix_fmt" in c
+    monkeypatch.setenv("TIERING_HWDEC", "0")
+    c = st.video_cmd(TONE_V, "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+    assert "-hwaccel_output_format" not in c and c[c.index("-vf") + 1] == st.video_filter(TONE_V) and "-pix_fmt" in c
+    assert c[c.index("-init_hw_device") + 1] == "qsv=qs:hw,child_device=/dev/dri/renderD129"
+
+
+def test_with_cpu_encodes_off_a_cpu_encoder_is_refused(monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    cmd = lambda enc: st.video_cmd(dict(enc=enc, pix_fmt="yuv420p", fps=24, w=64, h=64, x264=[], x265=[], hdr={}),  # noqa: E731
+                                   "in.mkv", 0, 1.0, 1e6, 2e6, 2e6, [], "out.mkv")
+    for enc in ("libx265", "libx264", "libsvtav1", "libaom-av1"):
+        with pytest.raises(st.OrigRefuse, match="TIERING_CPU_ENCODE"):
+            cmd(enc)
+    assert "hevc_nvenc" in cmd("hevc_nvenc")
+    # av1_fit skips the software encoders with the reason instead of running them
+    v = dict(av1={}, w=64, h=64, pix_fmt="yuv420p", fps=24)
+    why = st.av1_fit(v, b"", st.AV1_CPU, lambda n: n)
+    assert "TIERING_CPU_ENCODE" in why and "libsvtav1" in why
+
+
+def test_a_dolby_vision_profile_5_donor_is_refused(monkeypatch):
+    monkeypatch.setattr(st, "_FILTERS", {"zscale", "tonemap"})
+    rv = {"color_transfer": "smpte2084", "width": 1920, "height": 1080,
+          "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 5, "dv_bl_signal_compatibility_id": 0}]}
+    with pytest.raises(st.Refuse, match="profile 5"):
+        st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (1920, 1080), {"color_transfer": "bt709"}, rv, {})
+    rv["side_data_list"][0].update(dv_profile=8, dv_bl_signal_compatibility_id=1)  # an HDR10 base layer: tone mapped
+    rep = {}
+    assert "pre_vf" in st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (1920, 1080), {"color_transfer": "bt709"}, rv, rep)
+
+
+# ---------------------------------------------------------------- the offload gate with CPU video encodes off
+def _avcc(profile, depth_minus8=0):
+    s = bytes([0x67, profile, 0, 40]) + _bits(_ue(0), _ue(1), _ue(depth_minus8), _ue(depth_minus8), "0", "0", "1" * 24)
+    p = bytes([0x68, 0xEE])
+    return bytes([1, profile, 0, 40, 0xFF, 0xE1]) + struct.pack(">H", len(s)) + s + b"\x01" + struct.pack(">H", len(p)) + p
+
+
+def _gate_mkv(tmp_path, profile, depth_minus8=0):
+    p = str(tmp_path / "g.mkv")
+    make_mkv(p, tracks_body=_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360, cp=_avcc(profile, depth_minus8))
+             + _track(2, 2, "A_EAC3", ch=6))
+    return p
+
+
+def _gpu_ffmpeg(monkeypatch, ok_for):
+    """ffmpeg opens an encoder only for the pix_fmts in ok_for; returns the commands it was asked"""
+    cmds = []
+    monkeypatch.setattr(st, "_GPU_OPEN", {})
+    monkeypatch.setattr(st, "qsv_on", lambda: False)
+
+    def run(cmd, **kw):
+        cmds.append(cmd)
+        return SimpleNamespace(returncode=0 if cmd[cmd.index("-pix_fmt") + 1] in ok_for else 1)
+    monkeypatch.setattr(st.subprocess, "run", run)
+    return cmds
+
+
+def test_gate_with_cpu_encodes_off_refuses_avi_and_mp4(monkeypatch):
+    from tiering.offload import avistitch, mp4stitch
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setattr(mp4stitch, "is_mp4", lambda p: False)
+    monkeypatch.setattr(avistitch, "is_avi", lambda p: True)
+    monkeypatch.setattr(avistitch, "blockers", lambda p: None)
+    assert "MPEG-4 ASP has no GPU encoder" in st.rebuild_blockers("a.avi")
+    monkeypatch.setattr(avistitch, "is_avi", lambda p: False)
+    monkeypatch.setattr(mp4stitch, "is_mp4", lambda p: True)
+    monkeypatch.setattr(mp4stitch, "blockers", lambda p: None)
+    assert st.rebuild_blockers("a.mp4") == "the MP4 rebuild drives x264/x265: " + st.CPU_OFF
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+    assert st.rebuild_blockers("a.mp4") is None
+    monkeypatch.setattr(mp4stitch, "is_mp4", lambda p: False)
+    monkeypatch.setattr(avistitch, "is_avi", lambda p: True)
+    assert st.rebuild_blockers("a.avi") is None
+
+
+def test_gate_with_cpu_encodes_off_asks_the_gpu_to_open_the_files_picture_format(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    cmds = _gpu_ffmpeg(monkeypatch, {"yuv420p"})
+    assert st.rebuild_blockers(_gate_mkv(tmp_path, 100)) is None  # 8-bit 4:2:0
+    assert "h264_nvenc" in cmds[0]
+    why = st.rebuild_blockers(_gate_mkv(tmp_path, 110, 2))  # Hi10P
+    assert why == "no GPU encoder opens h264 yuv420p10le (%s)" % st.CPU_OFF
+    n = len(cmds)
+    st.rebuild_blockers(_gate_mkv(tmp_path, 110, 2))
+    assert len(cmds) == n  # remembered
+
+
+def test_gate_with_cpu_encodes_on_never_opens_an_encoder(tmp_path, monkeypatch):
+    cmds = _gpu_ffmpeg(monkeypatch, set())
+    assert st.rebuild_blockers(_gate_mkv(tmp_path, 110, 2)) is None and cmds == []
+
+
+def test_gpu_open_test_uploads_the_format_for_qsv(monkeypatch):
+    cmds = []
+    monkeypatch.setattr(st, "_GPU_OPEN", {})
+    monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD128")
+    assert st.gpu_opens("h264_qsv", "yuv420p10le", run=lambda c, **k: cmds.append(c) or SimpleNamespace(returncode=1)) is False
+    assert "format=p010le,hwupload,hwmap=derive_device=qsv,format=qsv" in cmds[0] and "-pix_fmt" not in cmds[0]
+
+
+# ---------------------------------------------------------------- Dolby Vision and HDR10+ in a rebuilt stretch
+
+def _dv_track(num, codec, profile, compat, box=b"dvvC"):
+    rec = bytes([1, 0, profile << 1, 0x10 | 1, compat << 4]) + bytes(19)  # DOVIDecoderConfigurationRecord, 24 bytes
+    mapping = st.element(st.BLOCKADDMAP, st.element(st.BLOCKADDTYPE, st.uint(int.from_bytes(box, "big")))
+                         + st.element(st.BLOCKADDEXTRA, rec))
+    return st.element(st.TRACKENTRY, st.element(st.TRACKNUMBER, st.uint(num)) + st.element(st.TRACKTYPE, st.uint(1))
+                      + st.element(st.CODECID, codec.encode()) + mapping
+                      + st.element(st.VIDEO, st.element(st.PIXW, st.uint(640)) + st.element(st.PIXH, st.uint(360))))
+
+
+def test_the_dolby_vision_record_of_an_mkv_video_track_is_read(tmp_path):
+    p = str(tmp_path / "dv.mkv")
+    make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 8, 1, b"dvcC") + _track(2, 2, "A_EAC3", ch=6))
+    m = st.MkvLayout(p)
+    try:
+        assert m.tracks[1]["dv"] == (8, 1) and m.tracks[2]["dv"] is None
+    finally:
+        m.f.close()
+
+
+@pytest.mark.parametrize("codec,profile,compat,why", [
+    ("V_MPEGH/ISO/HEVC", 5, 0, "Dolby Vision profile 5 only"),
+    ("V_MPEGH/ISO/HEVC", 8, 1, None),   # HDR10 base: a screen without Dolby Vision shows it
+    ("V_MPEGH/ISO/HEVC", 8, 4, None),
+    ("V_MPEGH/ISO/HEVC", 7, 6, None),
+    ("V_AV1", 10, 1, "Dolby Vision in AV1"),
+])
+def test_rebuild_blockers_refuses_dolby_vision_a_rebuilt_stretch_cannot_carry(tmp_path, monkeypatch, codec, profile, compat, why):
+    p = str(tmp_path / "dv.mkv")
+    make_mkv(p, tracks_body=_dv_track(1, codec, profile, compat) + _track(2, 2, "A_OPUS", ch=2))
+    monkeypatch.setattr(st, "_mkv_gpu_blocker", lambda vt: None)
+    monkeypatch.setattr(st, "av1_blockers", lambda m, vt: None)
+    got = st.rebuild_blockers(p)
+    assert (got is None) if why is None else got.startswith(why)
+
+
+def test_rebuild_blockers_refuses_a_profile_5_mp4(monkeypatch):
+    from tiering.offload import mp4stitch as m4
+    t = dict(codec=m4.HEVC, entries=1, private=b"x", dv=(5, 0))
+
+    class Lay:
+        tracks, vtrack, f = {1: t}, 1, SimpleNamespace(close=lambda: None)
+        def __init__(self, path): pass  # noqa: E704
+    monkeypatch.setattr(m4, "Mp4Layout", Lay)
+    assert m4.blockers("a.mp4").startswith("Dolby Vision profile 5 only")
+
+
+RPU = bytes([62 << 1, 1]) + b"\x19rpu-bytes\x00\x01"       # NAL 62, as dovi_tool writes it
+HDRP = bytes([39 << 1, 1, 4, 11]) + st.HDR10P + b"dyn"     # prefix SEI, T.35 payload of HDR10+
+SLICE = bytes([1 << 1, 1]) + b"slice"
+
+
+def test_hdr10plus_sei_is_told_from_other_sei():
+    other = bytes([39 << 1, 1, 5, 11]) + st.HDR10P + b"dyn"   # user_data_unregistered
+    mdcv = bytes([39 << 1, 1, 137, 24]) + bytes(24)
+    assert st._is_hdr10plus_sei(HDRP) and not st._is_hdr10plus_sei(other) and not st._is_hdr10plus_sei(mdcv)
+
+
+def test_own_meta_takes_the_last_rpu_and_sei_before_the_gap(tmp_path):
+    au = lambda *n: st.length_prefixed(list(n), 4)  # noqa: E731
+    p = str(tmp_path / "m.mkv")
+    seg0, rel = make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 8, 1) + _track(2, 2, "A_EAC3", ch=6),
+                         vdata=au(HDRP, SLICE, RPU))
+    m = st.MkvLayout(p)
+    try:
+        assert st.own_meta(m, m.vcues(), 1, seg0 + rel[2], 4) == [HDRP, RPU]
+        assert st.own_meta(m, m.vcues(), 1, seg0 + rel[0], 4) == []   # nothing before the first cluster
+    finally:
+        m.f.close()
+
+
+def test_every_rebuilt_picture_gets_the_rpu_last_and_the_sei_before_its_slices():
+    au = st.length_prefixed([bytes([32 << 1, 1]) + b"vps", SLICE, bytes([1 << 1, 1]) + b"more"], 4)
+    out = st.add_meta(au, 4, [HDRP, RPU])
+    assert list(st.split_nals(out, 4)) == [bytes([32 << 1, 1]) + b"vps", HDRP, SLICE, bytes([1 << 1, 1]) + b"more", RPU]
+    assert st.add_meta(au, 4, [RPU]) == au + st.length_prefixed([RPU], 4)   # a file with no HDR10+: only the RPU
+    assert st.add_meta(st.length_prefixed([SLICE], 4), 4, [HDRP]) == st.length_prefixed([HDRP, SLICE], 4)
+
+
+def test_vpackets_carries_the_metadata_into_every_access_unit_and_not_into_the_sets(monkeypatch):
+    from types import SimpleNamespace
+    hvcc = bytes(21) + bytes([3, 0])  # no parameter sets: nal length 4
+    pk = [(1, 0.0, True, st.length_prefixed([SLICE], 4), None), (1, 0.04, False, st.length_prefixed([SLICE], 4), None)]
+    m2 = SimpleNamespace(tracks={1: {"private": hvcc}}, vtrack=1)
+    monkeypatch.setattr(st, "read_stream", lambda path: (m2, pk))
+    S = SimpleNamespace(vt={"codec": "V_MPEGH/ISO/HEVC"}, nal_len=4, keep_ps=b"", pid=None, meta=[HDRP, RPU])
+    out = st.vpackets(S, "x", [0, 40])
+    assert [list(st.split_nals(d, 4)) for _t, _k, d in out] == [[HDRP, SLICE, RPU]] * 2
+    S.meta = []
+    assert [list(st.split_nals(d, 4)) for _t, _k, d in st.vpackets(S, "x", [0, 40])] == [[SLICE]] * 2
+
+
+def test_the_missing_notes_go_when_the_metadata_is_carried():
+    hdr = dict(master=None, cll=None, dv=True, hdr10plus=True)
+    lost = " ".join(st.loses_text(1, {}, None, None, hdr))
+    assert "Dolby Vision RPU missing" in lost and "HDR10+ dynamic metadata missing" in lost
+    assert not any("missing" in x for x in st.loses_text(1, {}, None, None, dict(hdr, dv=False, hdr10plus=False)))
+
+
+def test_the_metadata_a_frame_carries_is_taken_off_the_room_for_its_picture():
+    ivs = [dict(pos=0, end_pos=100000, t=0, end_t=1000)]
+    plain = st.room_bytes(ivs, 0, [], [0], 24, 100, None)[1]
+    assert st.room_bytes(ivs, 0, [], [0], 24, 100, None, 300)[1] == plain - 24 * 300

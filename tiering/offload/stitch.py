@@ -89,6 +89,7 @@ INFO, TSCALE, DURATION = 0x1549A966, 0x2AD7B1, 0x4489
 TRACKS, TRACKENTRY, TRACKNUMBER, TRACKTYPE, CODECID, CODECPRIVATE = 0x1654AE6B, 0xAE, 0xD7, 0x83, 0x86, 0x63A2
 DEFDUR, LANGUAGE, LANGBCP47, VIDEO, PIXW, PIXH = 0x23E383, 0x22B59C, 0x22B59D, 0xE0, 0xB0, 0xBA
 AUDIO, SAMPFREQ, CHANNELS, BITDEPTH = 0xE1, 0xB5, 0x9F, 0x6264
+BLOCKADDMAP, BLOCKADDTYPE, BLOCKADDEXTRA = 0x41E4, 0x41E7, 0x41ED  # where Matroska keeps the dvcC/dvvC/dvwC record
 CUES, CUEPOINT, CUETIME, CUETRACKPOS, CUETRACK, CUECLUSTERPOS = 0x1C53BB6B, 0xBB, 0xB3, 0xB7, 0xF7, 0xF1
 CUERELPOS, CUEBLOCKNUM = 0xF0, 0x5378
 CLUSTER, TIMESTAMP, SIMPLEBLOCK, BLOCKGROUP, BLOCK, BLOCKDUR, REFBLOCK = 0x1F43B675, 0xE7, 0xA3, 0xA0, 0xA1, 0x9B, 0xFB
@@ -360,12 +361,32 @@ def lang_key(s) -> str:
     return _LANG.get(s, s)
 
 
+DV_BOXES = (b"dvcC", b"dvvC", b"dvwC")  # Dolby Vision configuration record boxes (and Matroska BlockAddIDType values)
+DV_BOXES_INT = {int.from_bytes(x, "big") for x in DV_BOXES}
+
+
+def dovi_conf(rec: bytes):
+    """(dv_profile, dv_bl_signal_compatibility_id) of a DOVIDecoderConfigurationRecord, None when too short"""
+    return (rec[2] >> 1, rec[4] >> 4) if len(rec) >= 5 else None
+
+
+def dv_blocker(codec, dv):
+    """why a file whose video carries this Dolby Vision record cannot have a stretch rebuilt, or None"""
+    if not dv:
+        return None
+    if dv[1] == 0:  # profile 5: no HDR10 base, its colours come from the RPU
+        return "Dolby Vision profile %d only: a rebuilt stretch's colours would be wrong" % dv[0]
+    if codec == "V_AV1":
+        return "Dolby Vision in AV1: its RPU OBUs cannot be carried into a rebuilt stretch"
+    return None
+
+
 def parse_tracks(buf) -> dict:
     out = {}
     for eid, ps, pe in children(buf):
         if eid != TRACKENTRY:
             continue
-        t = dict(number=0, type=0, codec="", private=b"", lang="eng", dd=0, w=0, h=0, rate=0.0, ch=1, bits=0)
+        t = dict(number=0, type=0, codec="", private=b"", lang="eng", dd=0, w=0, h=0, rate=0.0, ch=1, bits=0, dv=None)
         for e, a, b in children(buf, ps, pe):
             if e == TRACKNUMBER:
                 t["number"] = _u(buf[a:b])
@@ -379,6 +400,15 @@ def parse_tracks(buf) -> dict:
                 t["dd"] = _u(buf[a:b])
             elif e in (LANGUAGE, LANGBCP47):
                 t["lang"] = lang_key(bytes(buf[a:b]).decode("ascii", "replace").strip("\0"))
+            elif e == BLOCKADDMAP:
+                bt = ex = None
+                for e2, a2, b2 in children(buf, a, b):
+                    if e2 == BLOCKADDTYPE:
+                        bt = _u(buf[a2:b2])
+                    elif e2 == BLOCKADDEXTRA:
+                        ex = bytes(buf[a2:b2])
+                if bt in DV_BOXES_INT and ex:
+                    t["dv"] = dovi_conf(ex)
             elif e == VIDEO:
                 for e2, a2, b2 in children(buf, a, b):
                     if e2 == PIXW:
@@ -2306,6 +2336,8 @@ def rebuild_blockers(path):
             return "no encoder for audio %s" % ",".join(audio)
         if not m.vcues():
             return "no video cues"
+        if why := dv_blocker(vt[0]["codec"], vt[0]["dv"]):
+            return why
         if not cpu_encode() and (why := _mkv_gpu_blocker(vt[0])):
             return why
         return av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else None
@@ -2806,16 +2838,17 @@ ROOM_MIN = 2000    # video bytes under which no normal picture fits a cue interv
 ROOM_WANT = 4000   # what balance_aux gives an interval under ROOM_MIN, when a neighbour can spare it
 
 
-def room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid):
-    """(bytes the other tracks' packets aux_i take in cue interval i, bytes left there for its picture)"""
+def room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid, fb=0):
+    """(bytes the other tracks' packets aux_i take in cue interval i, bytes left there for its picture);
+    fb: bytes of metadata every frame carries besides its picture"""
     iv = ivs[i]
     nfr = (kidx[i + 1] if i + 1 < len(kidx) else N) - kidx[i]
     base = len(cluster_bytes(iv["t"], [block_bytes(n_, x - iv["t"], True, d, du)
                                        for n_, x, d, du in sorted(aux_i, key=lambda z: z[1])]))
-    return base, iv["end_pos"] - iv["pos"] - base - ps_est - nfr * (12 if pid else 8) - 16
+    return base, iv["end_pos"] - iv["pos"] - base - ps_est - nfr * ((12 if pid else 8) + fb) - 16
 
 
-def balance_aux(ivs, aux_by, kidx, N, ps_est, pid, early_depth=8):
+def balance_aux(ivs, aux_by, kidx, N, ps_est, pid, early_depth=8, fb=0):
     """Move other-track packets out of an interval with under ROOM_MIN bytes left for video: its earliest into
     the interval before (stored ahead of their time, as mkvmerge stores audio), else its latest into the one
     after, until it has ROOM_WANT and while the neighbour keeps ROOM_WANT. A neighbour short of that passes its
@@ -2826,7 +2859,7 @@ def balance_aux(ivs, aux_by, kidx, N, ps_est, pid, early_depth=8):
     moved = 0
 
     def room(j):
-        return room_bytes(ivs, j, aux_by[j], kidx, N, ps_est, pid)[1]
+        return room_bytes(ivs, j, aux_by[j], kidx, N, ps_est, pid, fb)[1]
 
     def free(j, early, depth):
         nonlocal moved
@@ -2851,12 +2884,12 @@ def balance_aux(ivs, aux_by, kidx, N, ps_est, pid, early_depth=8):
     return moved
 
 
-def video_room(ivs, i, aux_i, kidx, N, ps_est, pid, secs):
+def video_room(ivs, i, aux_i, kidx, N, ps_est, pid, secs, fb=0):
     """(bytes the other tracks' packets aux_i take in cue interval i, bits per second its picture may use;
     None under ROOM_MIN bytes: only floor_v's picture fits there, and it must not hold the chunk's rate down)"""
     iv = ivs[i]
     dur_i = secs(iv["end_t"] - iv["t"])
-    base, vb = room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid)
+    base, vb = room_bytes(ivs, i, aux_i, kidx, N, ps_est, pid, fb)
     # no room for a picture still builds (build_chunk: the keyframe alone, then none); only other tracks that
     # overfill the interval on their own refuse (census 1482: a 4K second 159 bytes short of any picture)
     if dur_i <= 0 or base > iv["end_pos"] - iv["pos"]:
@@ -3447,6 +3480,7 @@ def plan(a, rep, work):
 
     # ---- video: copy or encode
     keep_ps, pid = b"", None
+    meta, fb = [], 0
     ps_est = 250
     vpk = None
     rate_info = {}
@@ -3461,7 +3495,12 @@ def plan(a, rep, work):
         chunks = [dict(i0=i0, i1=i1) for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)]
     else:
         strat[vt["number"]]["strategy"] = "encode"
-        strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, hdr)
+        if vt["codec"] == "V_MPEGH/ISO/HEVC" and (hdr["dv"] or hdr["hdr10plus"]):
+            meta = own_meta(orig, vcues, vtn, A, nal_len)
+            fb = sum(len(m) + nal_len for m in meta)
+        rpu = any((m[0] >> 1) & 0x3F == 62 for m in meta)
+        strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, dict(
+            hdr, dv=hdr["dv"] and not rpu, hdr10plus=hdr["hdr10plus"] and len(meta) == rpu))
         # our parameter sets never take an id the original's sets use; the original's go in front of ours at
         # every rebuilt keyframe (a consumer that rebuilds its sets from the last in-band ones keeps both)
         keep_ps = length_prefixed(pv["nals"], nal_len)
@@ -3515,11 +3554,11 @@ def plan(a, rep, work):
             ps_est = sum(len(x) + nal_len for x in ours["nals"])
         ps_est += len(keep_ps)
         if not long_gap:
-            nb = balance_aux(ivs, aux_by, kidx, N, ps_est, pid)
+            nb = balance_aux(ivs, aux_by, kidx, N, ps_est, pid, fb=fb)
             if nb:
                 rep.setdefault("warnings", []).append("%d other-track packets moved next door for video room" % nb)
         for i in range(0 if long_gap else len(ivs)):
-            b_, r_ = video_room(ivs, i, aux_by[i], kidx, N, ps_est, pid, secs)
+            b_, r_ = video_room(ivs, i, aux_by[i], kidx, N, ps_est, pid, secs, fb)
             base.append(b_)
             tight.append(r_)
         # with --lost the gap's video bytes are known only as the room the cues leave around the other tracks
@@ -3550,11 +3589,48 @@ def plan(a, rep, work):
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
-        sps_shared=sps_shared,
+        sps_shared=sps_shared, meta=meta, fb=fb,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
         aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
         aux_cmd=aux_cmd, lay=lay, tol=tol, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
+
+
+HDR10P = b"\xb5\x00\x3c\x00\x01"  # ITU-T T.35 country 0xB5, provider 0x003C, oriented code 1: HDR10+ (SMPTE ST 2094-40)
+
+
+def _is_hdr10plus_sei(nal: bytes) -> bool:
+    if len(nal) < 3 or (nal[0] >> 1) & 0x3F != 39 or nal[2] != 4:  # a prefix SEI NAL whose first message is user_data_registered_itu_t_t35
+        return False
+    i = 3
+    while i < len(nal) and nal[i] == 0xFF:
+        i += 1
+    return nal[i + 1:i + 6] == HDR10P
+
+
+def own_meta(orig, vcues, vtn, A, nal_len, back=4):
+    """[HDR10+ SEI NAL, Dolby Vision RPU NAL] (the ones the original has, bytes as it wrote them) last seen in the
+    `back` cue intervals before A: what every rebuilt picture carries, so a Dolby Vision screen stays in its mode"""
+    # shortcut: the stretch repeats the last picture's metadata (RPU levels and HDR10+ curves are per scene), not
+    # the donor's per-frame metadata; upgrade when a donor's RPUs can be read frame by frame
+    pos = [p for _t, p in vcues if p < A][-back:]
+    sei = rpu = None
+    for _p, _e, _ts, blocks in orig.clusters(pos[0], A, strict=False) if pos else ():
+        for tr, _t, _k, d, _du in blocks:
+            for n in split_nals(d, nal_len) if tr == vtn else ():
+                if n and (n[0] >> 1) & 0x3F == 62:
+                    rpu = bytes(n)
+                elif _is_hdr10plus_sei(n):
+                    sei = bytes(n)
+    return [n for n in (sei, rpu) if n]
+
+
+def add_meta(data: bytes, n: int, meta) -> bytes:
+    """length-prefixed HEVC access unit with the SEI in front of its first picture NAL and the RPU as its last NAL"""
+    sei, rpu = [m for m in meta if (m[0] >> 1) & 0x3F != 62], [m for m in meta if (m[0] >> 1) & 0x3F == 62]
+    nals = list(split_nals(data, n))
+    k = next((i for i, x in enumerate(nals) if x and (x[0] >> 1) & 0x3F < 32), len(nals))
+    return length_prefixed(nals[:k] + sei + nals[k:] + rpu, n)
 
 
 def vpackets(S, path, slots):
@@ -3574,6 +3650,8 @@ def vpackets(S, path, slots):
     pre = S.keep_ps + set_ids(S.vt["codec"], length_prefixed(ours["nals"], S.nal_len), S.nal_len, S.pid)
     vs = [(ts_, key, set_ids(S.vt["codec"], convert_nal_length(data, ours["nal_len"], S.nal_len), S.nal_len, S.pid))
           for tr, ts_, key, data, _d in pk if tr == m2.vtrack]
+    if getattr(S, "meta", None):
+        vs = [(t_, key, add_meta(data, S.nal_len, S.meta)) for t_, key, data in vs]
     new_t = retime([round(x[0] * 1e6) for x in vs], slots)
     return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
 
@@ -3594,10 +3672,10 @@ def build_chunk(S, c):
         # a long gap's packets are known only now (the plan balanced a short gap's): move some next door where an
         # interval has no room for a picture (12-14, 1464: 1678 bytes for 1 s of 1080p left by its audio)
         # shortcut: within this chunk only, so an interval at a chunk's edge borrows from one side
-        balance_aux(ivs[i0:i1], S.aux_by[i0:i1], S.kidx[i0:i1], ch["k1"], S.ps_est, S.pid)
+        balance_aux(ivs[i0:i1], S.aux_by[i0:i1], S.kidx[i0:i1], ch["k1"], S.ps_est, S.pid, fb=S.fb)
     if blk is not None and "bps" not in ch:
         # a long gap: the chunk's rate from the room its intervals leave around this block's packets
-        tight = [video_room(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs)[1] for i in range(i0, i1)]
+        tight = [video_room(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs, S.fb)[1] for i in range(i0, i1)]
         ch["bps"], ch["maxr"] = chunk_rate(ivs, i0, i1, tight, S.secs)
         S.rate_info["per_chunk"].append(chunk_report(ivs, ch, S.secs))
     rate = {}  # interval -> the rate it was encoded at, where not the chunk's
@@ -3643,7 +3721,7 @@ def build_chunk(S, c):
                 floor += 1
                 continue
             room_v = vbytes - (used - avail)
-            vb = room_bytes(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid)[1]
+            vb = room_bytes(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.fb)[1]
             if floor or room_v <= 0 or tries > MAX_RETRY or vb < ROOM_MIN:
                 v, br = floor_v(S.v, floor), max(vb, ROOM_MIN // 4) * 8 / dur_i
                 floor += 1
@@ -3681,7 +3759,7 @@ def enc_intervals(S, i0, i1):
     its own room allows, as the retries in build_chunk give it."""
     def one(i):
         k0, k1 = S.kidx[i], (S.kidx[i + 1] if i + 1 < len(S.kidx) else S.N)
-        tight = video_room(S.ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs)[1]
+        tight = video_room(S.ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs, S.fb)[1]
         v = S.v if tight else floor_v(S.v)  # under ROOM_MIN: no normal picture fits, so no encode is spent on one
         tight = tight or 8.0 * ROOM_MIN * float(S.fps) / max(k1 - k0, 1)
         br, out = 0.85 * tight, S.tmp("ivp_%d.mkv" % i)

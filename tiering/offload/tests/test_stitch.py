@@ -769,7 +769,7 @@ def _one_interval(tmp_path, monkeypatch, first_bytes, copy=False, miss=1.3):
     S = SimpleNamespace(
         chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=copy,
         ivs=[{"t": 0, "pos": 5000, "end_pos": 5000 + avail, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
-        target=list(range(0, 1000, 1000 // 24))[:24], aux_by=[[]], placed_v=[], v={}, repl="r", ps_est=0, pid=None,
+        target=list(range(0, 1000, 1000 // 24))[:24], aux_by=[[]], placed_v=[], v={}, repl="r", ps_est=0, fb=0, pid=None,
         tmp=lambda name: str(tmp_path / name), timed=timed, v_start=lambda k: 0.0,
         vpk={0: [(t, i == 0, bytes(first_bytes // 24)) for i, t in enumerate(range(0, 1000, 1000 // 24)[:24])]})
     pos, blob, per = st.build_chunk(S, 0)
@@ -809,7 +809,7 @@ def test_libx265_encodes_the_intervals_of_a_chunk_at_once_each_at_its_own_rate(t
         chunks=[dict(i0=0, i1=3, k0=0, k1=75, bps=400_000, maxr=450_000)], vtn=1, copy_video=False, ivs=ivs,
         kidx=[0, 25, 50], N=75, fps=Fraction(25), target=[k * 40 for k in range(75)], aux_by=[[], [], []],
         placed_v=[], v={"enc": "libx265"}, repl="r", tmp=lambda name: str(tmp_path / name), timed=timed,
-        v_start=lambda k: k / 25, ps_est=0, pid=None, secs=lambda t: t / 1000)
+        v_start=lambda k: k / 25, ps_est=0, fb=0, pid=None, secs=lambda t: t / 1000)
     p0, blob, per = st.build_chunk(S, 0)
     assert p0 == 5000 and len(blob) == sum(rooms) and [x["retries"] for x in per] == [0, 0, 0]
     tight = [st.video_room(ivs, i, [], S.kidx, S.N, 0, None, S.secs)[1] for i in range(3)]
@@ -827,7 +827,7 @@ def test_a_libx265_interval_with_a_keyframe_off_its_cue_is_an_encode_error(tmp_p
     S = SimpleNamespace(
         chunks=[dict(i0=0, i1=2, k0=0, k1=50, bps=1, maxr=1)], vtn=1, copy_video=False, ivs=ivs, kidx=[0, 25], N=50,
         fps=Fraction(25), target=[k * 40 for k in range(50)], aux_by=[[], []], placed_v=[], v={"enc": "libx265"},
-        repl="r", tmp=lambda name: str(tmp_path / name), timed=lambda cmd: None, v_start=lambda k: k / 25, ps_est=0,
+        repl="r", tmp=lambda name: str(tmp_path / name), timed=lambda cmd: None, v_start=lambda k: k / 25, ps_est=0, fb=0,
         pid=None, secs=lambda t: t / 1000)
     with pytest.raises(st.ToolError, match="keyframes"):
         st.build_chunk(S, 0)
@@ -852,7 +852,7 @@ def _tight_interval(tmp_path, monkeypatch, avail, floor_bytes):
         chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=False,
         ivs=[{"t": 0, "pos": 5000, "end_pos": 5000 + avail, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
         target=slots, aux_by=[[]], placed_v=[], v={"enc": "libx265", "x265": ["a=1"], "pre_vf": "crop=1:1"},
-        repl="r", ps_est=0, pid=None, tmp=lambda name: str(tmp_path / name), timed=cmds.append,
+        repl="r", ps_est=0, fb=0, pid=None, tmp=lambda name: str(tmp_path / name), timed=cmds.append,
         v_start=lambda k: 0.0)
     return S, cmds, (lambda: st.build_chunk(S, 0))
 
@@ -1494,7 +1494,7 @@ def _long_gap(tmp_path, monkeypatch, codec="A_AC3", rate=48000, frame=1536, bloc
         ivs=[{"t": t, "pos": 5000 + i * room, "end_pos": 5000 + (i + 1) * room, "end_t": t + 10000}
              for i, t in enumerate(ivt)],
         kidx=[10 * i for i in range(6)], N=60, fps=Fraction(1), target=[100000 + 1000 * k for k in range(60)],
-        aux_by=[[] for _ in ivt], placed_v=[], v={}, repl="r", v_start=float, ps_est=0, pid=None,
+        aux_by=[[] for _ in ivt], placed_v=[], v={}, repl="r", v_start=float, ps_est=0, fb=0, pid=None,
         rate_info={"per_chunk": []}, aux_blocks=[(i0, i1, i0, i1) for i0, i1 in blocks],
         aux_of=[b for b, (i0, i1) in enumerate(blocks) for _ in range(i0, i1)], aux_have=[], aux_done=set())
     return S, encs, reads
@@ -1978,3 +1978,109 @@ def test_gpu_open_test_uploads_the_format_for_qsv(monkeypatch):
     monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD128")
     assert st.gpu_opens("h264_qsv", "yuv420p10le", run=lambda c, **k: cmds.append(c) or SimpleNamespace(returncode=1)) is False
     assert "format=p010le,hwupload,hwmap=derive_device=qsv,format=qsv" in cmds[0] and "-pix_fmt" not in cmds[0]
+
+
+# ---------------------------------------------------------------- Dolby Vision and HDR10+ in a rebuilt stretch
+
+def _dv_track(num, codec, profile, compat, box=b"dvvC"):
+    rec = bytes([1, 0, profile << 1, 0x10 | 1, compat << 4]) + bytes(19)  # DOVIDecoderConfigurationRecord, 24 bytes
+    mapping = st.element(st.BLOCKADDMAP, st.element(st.BLOCKADDTYPE, st.uint(int.from_bytes(box, "big")))
+                         + st.element(st.BLOCKADDEXTRA, rec))
+    return st.element(st.TRACKENTRY, st.element(st.TRACKNUMBER, st.uint(num)) + st.element(st.TRACKTYPE, st.uint(1))
+                      + st.element(st.CODECID, codec.encode()) + mapping
+                      + st.element(st.VIDEO, st.element(st.PIXW, st.uint(640)) + st.element(st.PIXH, st.uint(360))))
+
+
+def test_the_dolby_vision_record_of_an_mkv_video_track_is_read(tmp_path):
+    p = str(tmp_path / "dv.mkv")
+    make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 8, 1, b"dvcC") + _track(2, 2, "A_EAC3", ch=6))
+    m = st.MkvLayout(p)
+    try:
+        assert m.tracks[1]["dv"] == (8, 1) and m.tracks[2]["dv"] is None
+    finally:
+        m.f.close()
+
+
+@pytest.mark.parametrize("codec,profile,compat,why", [
+    ("V_MPEGH/ISO/HEVC", 5, 0, "Dolby Vision profile 5 only"),
+    ("V_MPEGH/ISO/HEVC", 8, 1, None),   # HDR10 base: a screen without Dolby Vision shows it
+    ("V_MPEGH/ISO/HEVC", 8, 4, None),
+    ("V_MPEGH/ISO/HEVC", 7, 6, None),
+    ("V_AV1", 10, 1, "Dolby Vision in AV1"),
+])
+def test_rebuild_blockers_refuses_dolby_vision_a_rebuilt_stretch_cannot_carry(tmp_path, monkeypatch, codec, profile, compat, why):
+    p = str(tmp_path / "dv.mkv")
+    make_mkv(p, tracks_body=_dv_track(1, codec, profile, compat) + _track(2, 2, "A_OPUS", ch=2))
+    monkeypatch.setattr(st, "_mkv_gpu_blocker", lambda vt: None)
+    monkeypatch.setattr(st, "av1_blockers", lambda m, vt: None)
+    got = st.rebuild_blockers(p)
+    assert (got is None) if why is None else got.startswith(why)
+
+
+def test_rebuild_blockers_refuses_a_profile_5_mp4(monkeypatch):
+    from tiering.offload import mp4stitch as m4
+    t = dict(codec=m4.HEVC, entries=1, private=b"x", dv=(5, 0))
+
+    class Lay:
+        tracks, vtrack, f = {1: t}, 1, SimpleNamespace(close=lambda: None)
+        def __init__(self, path): pass  # noqa: E704
+    monkeypatch.setattr(m4, "Mp4Layout", Lay)
+    assert m4.blockers("a.mp4").startswith("Dolby Vision profile 5 only")
+
+
+RPU = bytes([62 << 1, 1]) + b"\x19rpu-bytes\x00\x01"       # NAL 62, as dovi_tool writes it
+HDRP = bytes([39 << 1, 1, 4, 11]) + st.HDR10P + b"dyn"     # prefix SEI, T.35 payload of HDR10+
+SLICE = bytes([1 << 1, 1]) + b"slice"
+
+
+def test_hdr10plus_sei_is_told_from_other_sei():
+    other = bytes([39 << 1, 1, 5, 11]) + st.HDR10P + b"dyn"   # user_data_unregistered
+    mdcv = bytes([39 << 1, 1, 137, 24]) + bytes(24)
+    assert st._is_hdr10plus_sei(HDRP) and not st._is_hdr10plus_sei(other) and not st._is_hdr10plus_sei(mdcv)
+
+
+def test_own_meta_takes_the_last_rpu_and_sei_before_the_gap(tmp_path):
+    au = lambda *n: st.length_prefixed(list(n), 4)  # noqa: E731
+    p = str(tmp_path / "m.mkv")
+    seg0, rel = make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 8, 1) + _track(2, 2, "A_EAC3", ch=6),
+                         vdata=au(HDRP, SLICE, RPU))
+    m = st.MkvLayout(p)
+    try:
+        assert st.own_meta(m, m.vcues(), 1, seg0 + rel[2], 4) == [HDRP, RPU]
+        assert st.own_meta(m, m.vcues(), 1, seg0 + rel[0], 4) == []   # nothing before the first cluster
+    finally:
+        m.f.close()
+
+
+def test_every_rebuilt_picture_gets_the_rpu_last_and_the_sei_before_its_slices():
+    au = st.length_prefixed([bytes([32 << 1, 1]) + b"vps", SLICE, bytes([1 << 1, 1]) + b"more"], 4)
+    out = st.add_meta(au, 4, [HDRP, RPU])
+    assert list(st.split_nals(out, 4)) == [bytes([32 << 1, 1]) + b"vps", HDRP, SLICE, bytes([1 << 1, 1]) + b"more", RPU]
+    assert st.add_meta(au, 4, [RPU]) == au + st.length_prefixed([RPU], 4)   # a file with no HDR10+: only the RPU
+    assert st.add_meta(st.length_prefixed([SLICE], 4), 4, [HDRP]) == st.length_prefixed([HDRP, SLICE], 4)
+
+
+def test_vpackets_carries_the_metadata_into_every_access_unit_and_not_into_the_sets(monkeypatch):
+    from types import SimpleNamespace
+    hvcc = bytes(21) + bytes([3, 0])  # no parameter sets: nal length 4
+    pk = [(1, 0.0, True, st.length_prefixed([SLICE], 4), None), (1, 0.04, False, st.length_prefixed([SLICE], 4), None)]
+    m2 = SimpleNamespace(tracks={1: {"private": hvcc}}, vtrack=1)
+    monkeypatch.setattr(st, "read_stream", lambda path: (m2, pk))
+    S = SimpleNamespace(vt={"codec": "V_MPEGH/ISO/HEVC"}, nal_len=4, keep_ps=b"", pid=None, meta=[HDRP, RPU])
+    out = st.vpackets(S, "x", [0, 40])
+    assert [list(st.split_nals(d, 4)) for _t, _k, d in out] == [[HDRP, SLICE, RPU]] * 2
+    S.meta = []
+    assert [list(st.split_nals(d, 4)) for _t, _k, d in st.vpackets(S, "x", [0, 40])] == [[SLICE]] * 2
+
+
+def test_the_missing_notes_go_when_the_metadata_is_carried():
+    hdr = dict(master=None, cll=None, dv=True, hdr10plus=True)
+    lost = " ".join(st.loses_text(1, {}, None, None, hdr))
+    assert "Dolby Vision RPU missing" in lost and "HDR10+ dynamic metadata missing" in lost
+    assert not any("missing" in x for x in st.loses_text(1, {}, None, None, dict(hdr, dv=False, hdr10plus=False)))
+
+
+def test_the_metadata_a_frame_carries_is_taken_off_the_room_for_its_picture():
+    ivs = [dict(pos=0, end_pos=100000, t=0, end_t=1000)]
+    plain = st.room_bytes(ivs, 0, [], [0], 24, 100, None)[1]
+    assert st.room_bytes(ivs, 0, [], [0], 24, 100, None, 300)[1] == plain - 24 * 300
