@@ -278,8 +278,9 @@ def test_parse_tracks_reads_the_bit_depth(tmp_path):
      "no encoder for audio A_VORBIS"),
     (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=20), True,
      "no encoder for audio A_PCM/INT/LIT/20"),
-    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 1, "V_MPEGH/ISO/HEVC", w=640, h=360), True,
-     "2 video tracks"),
+    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 1, "V_MPEGH/ISO/HEVC", w=640, h=360), True, None),
+    (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 1, "V_AV1", w=640, h=360), True,
+     "video codec V_AV1 on video track 2"),
     (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 18, "B_VOBBTN"), True, "track type 18"),
     (DEFAULT_TRACKS, False, "no video cues"),
 ])
@@ -2365,7 +2366,7 @@ def test_an_mkv_with_parameter_sets_only_in_band_gets_them_from_its_first_keyfra
         # the keyframe before the stretch has other sets: the rebuild takes those; the one that ends it must agree
         sps2 = bytes([33 << 1, 1, 9])
         key2 = st.length_prefixed([_VPS, sps2, _PPS, _IDR], 4)
-        m.first_key = lambda before=None: key2
+        m.first_key = lambda before=None, track=None: key2
         assert st.parse_cp(vt["codec"], st.stretch_ps(m, vt, 1, key2)["private"])["nals"] == [_VPS, sps2, _PPS]
         with pytest.raises(st.OrigRefuse, match="parameter sets change"):
             st.stretch_ps(m, vt, 1, au)
@@ -2446,3 +2447,27 @@ def test_each_picture_gets_its_sei_before_the_slice_and_its_rpu_last():
     au = st.length_prefixed([bytes([1 << 1, 1, 7])], 4)
     out = st.add_meta(au, 4, [_HP(3), _RPU(3)])
     assert list(st.split_nals(out, 4)) == [_HP(3), bytes([1 << 1, 1, 7]), _RPU(3)]
+
+
+def test_a_further_video_tracks_packets_keep_their_stored_order_and_keyframe_flags():
+    # decode order I P B: the B (time 40) is stored after the P (time 80); other tracks' packets go by time
+    xv = [(2, 0, b"I", None, True, 0), (2, 80, b"P", None, False, 40), (2, 40, b"B", None, False, 80)]
+    aux = xv + [(3, 60, b"a", None)]
+    blob, blocks = st.interval_blob(0, 1, [(0, True, b"v0"), (80, False, b"v1")], aux, 4000)
+    assert blob is not None and len(blob) == 4000
+    assert [(x[3], x[4]) for x in st.block_index(blob, 0)] == [(2, 0), (1, 0), (2, 80), (3, 60), (2, 40), (1, 80)]
+    assert st.room_bytes([dict(t=0, end_pos=4000, pos=0)], 0, aux, [0], 3, 0, None)[0] == len(
+        st.cluster_bytes(0, [st.ax_block(0, z) for z in sorted(aux, key=st.ax_order)]))
+
+
+def test_donor_rpus_read_the_named_donor_track(tmp_path):
+    au = lambda *n: st.length_prefixed(list(n), 4)  # noqa: E731
+    p = str(tmp_path / "d.mkv")
+    make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 8, 1) + _dv_track(2, "V_MPEGH/ISO/HEVC", 8, 1), vdata=au(SLICE, RPU))
+    m = st.MkvLayout(p)
+    try:
+        assert st.donor_rpus(m, {1: 2.0}, track=1) == {1: RPU}
+        with pytest.raises(st.Refuse, match="no Dolby Vision RPU for 1 of 1"):   # track 2 holds b"a" blocks here
+            st.donor_rpus(m, {1: 2.0}, track=2)
+    finally:
+        m.f.close()
