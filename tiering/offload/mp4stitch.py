@@ -19,6 +19,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from fractions import Fraction
@@ -42,6 +43,7 @@ LATE_NEAR = 0.8  # ...but only frames within 20% of their slot, never the I or a
 HARD_PASSES = 9  # then a plain b still too big is dropped (filler only); anything else fails the GOP
 ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is hung, not slow: a failed encode, tried again
 FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
+SPOOL_KEEP = 2 << 30  # bytes of one GOP's decoded pictures kept between encode passes (RAM, or the work folder's page cache)
 JOBS = 2  # GOPs encoded side by side
 CHUNK_S = 30
 MAX_HELD = 8  # pictures a decoder drops after the stretch (RASL after the CRA marked BLA): the last rebuilt frame is held for them
@@ -644,16 +646,28 @@ def _enc_cmd_gpu(S, tq, out, bf, pyr):
     return cmd + ["-f", "hevc" if S.vt["codec"] == HEVC else "h264", out]
 
 
-def _qsv_list(D, rank, ty, qp):
-    """qsvenc's frame list: a line a picture in decode order, its display rank, type and own QP"""
-    return ["%d %s %d\n" % (rank[i], ty[rank[i]], qp[rank[i]]) for i in D]
+def _src_map(n, pick, frozen, grey):
+    """the decoded picture each display rank shows (-1: flat grey): what _relay copies, as indexes. A frozen rank
+    shows its anchor's picture, which an earlier rank has already resolved"""
+    m = []
+    for r in range(n):
+        m.append(-1 if r in grey else m[frozen[r]] if r in frozen else r if pick is None else pick[r])
+    return m
 
 
-def _qsvenc_cmd(S, lst, out, bf, reorder):
-    """qsvenc on a y4m stdin: the list's decode order, types and per-frame QPs; bf and reorder (the stretch's longest
-    B run and reorder depth) size the SPS it writes"""
-    cmd = ["qsvenc", lst, out, "codec=%s" % ("hevc" if S.vt["codec"] == HEVC else "avc"), "dev=%s" % sx.intel_node(),
-           "bf=%d" % bf, "reorder=%d" % reorder]
+def _qsv_list(D, rank, ty, qp, src):
+    """qsvenc's frame list: a line a picture in decode order, its display rank, type, own QP and decoded picture"""
+    return ["%d %s %d %d\n" % (rank[i], ty[rank[i]], qp[rank[i]], src[rank[i]]) for i in D]
+
+
+def _qsvenc_cmd(S, lst, out, bf, reorder, raw, fps):
+    """qsvenc on the decoded pictures in raw: the list's decode order, types and per-frame QPs; bf and reorder (the
+    stretch's longest B run and reorder depth) size the SPS it writes"""
+    cmd = ["qsvenc", lst, out, "src=" + raw, "w=%d" % S.v["w"], "h=%d" % S.v["h"], "depth=%d" % (10 if S.v["pix_fmt"] == "yuv420p10le" else 8),
+           "fps=%d:%d" % (fps or S.v["fps"]).as_integer_ratio(), "codec=%s" % ("hevc" if S.vt["codec"] == HEVC else "avc"),
+           "dev=%s" % sx.intel_node(), "bf=%d" % bf, "reorder=%d" % reorder]
+    if re.fullmatch(r"\d+:\d+", S.v.get("sar") or ""):
+        cmd.append("sar=" + S.v["sar"])
     for key, k in (("prim", "primaries"), ("trc", "trc"), ("matrix", "space"), ("range", "range")):
         if S.v.get(k) in CP[key]:
             cmd.append("%s=%d" % (key, CP[key][S.v[k]]))
@@ -752,14 +766,16 @@ def _order_why(aus, codec, kinds, ranks, reorder):
     return None
 
 
-def _dec_cmd(S, ss, n, fps=None, pad=None):
+def _dec_cmd(S, ss, n, fps=None, pad=None, raw=None):
+    """raw: the pictures as the GPU hands them (NV12 or P010) into that file, with no colour-format conversion in ffmpeg
+    and no pipe; else a y4m stream on stdout"""
     v = dict(S.v, fps=fps) if fps else S.v  # a copy: S.v is shared by the GOPs encoding side by side
     if getattr(S, "gpu", False):  # decode, scale and tone map on the GPU: only the finished pictures cross to memory
         fmt = sx.qsv_pix_fmt(S.v["pix_fmt"])
         return ["ffmpeg", "-nostdin", "-v", "error"] + sx.qsv_device_args(True) + [
             "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi", "-ss", "%.6f" % max(0.0, ss),
             "-i", S.repl, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", sx.gpu_video_filter(v, fmt) + ",hwdownload,format=" + fmt,
-            "-frames:v", str(n), "-pix_fmt", S.v["pix_fmt"], "-strict", "-1", "-f", "yuv4mpegpipe", "-"]
+            "-frames:v", str(n)] + (["-y", "-f", "rawvideo", raw] if raw else ["-pix_fmt", S.v["pix_fmt"], "-strict", "-1", "-f", "yuv4mpegpipe", "-"])
     vf = sx.video_filter(v) + (",pad=%d:%d:%d:%d" % pad if pad else "")
     return ["ffmpeg", "-nostdin", "-v", "error"] + sx.hw_dec() + ["-ss", "%.6f" % max(0.0, ss), "-i", S.repl, "-map", "0:v:0", "-an",
             "-sn", "-dn", "-vf", vf, "-frames:v", str(n), "-pix_fmt", S.v["pix_fmt"], "-strict", "-1",
@@ -847,6 +863,23 @@ def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None, pr
             raise sx.ToolError("%s: %s" % (why, f.read()[-400:].decode("utf-8", "replace")))
 
 
+def _run_one(cmd, err_path):
+    """one tool to its end; ToolError with its last words when it fails"""
+    with open(err_path, "wb") as err:
+        rc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err).returncode
+    if rc:
+        with open(err_path, "rb") as f:
+            raise sx.ToolError("%s exited %d: %s" % (cmd[0], rc, f.read()[-400:].decode("utf-8", "replace")))
+
+
+def _spool(dec, raw, nf, fsz, err_path):
+    """the GOP's decoded pictures into raw, once: every encode pass of it reads the file (no decode, no pipe)"""
+    _run_one(dec, err_path)
+    got = os.path.getsize(raw) if os.path.exists(raw) else 0
+    if got != nf * fsz:
+        raise sx.ToolError("the decode gave %d bytes, not the %d of %d pictures at the original's size" % (got, nf * fsz, nf))
+
+
 def _split_aus(es, codec):
     """[(parameter set NALs, other NALs, start offset)] of each access unit of an Annex B stream, in decode
     order; SEI and delimiters dropped"""
@@ -878,6 +911,13 @@ def _display_seq(es_path, aus):
             continue
         seq.append(bisect.bisect_right(starts, p + 4) - 1)
     return seq
+
+
+def _free(path):
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return 0
 
 
 def _filler(codec, f):
@@ -928,22 +968,33 @@ def _encode_gop(S, g):
         raise sx.ToolError("a frame order Quick Sync cannot make")  # the gate refuses these files: not reached
     t0 = time.monotonic()
     pad, tight, pas = S.pad if S.share_x else None, False, -1
+    raw, fsz = None, 0  # qsvenc: the decoded GOP in a file, once; one too big to keep is decoded again each pass
+    if qsv:
+        fsz = S.v["w"] * S.v["h"] * 3 // 2 * bps
+        keep = nf * fsz <= SPOOL_KEEP
+        fd, raw = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if keep and nf * fsz * 2 < _free("/dev/shm") else S.work)
+        os.close(fd)
     try:
         while pas + 1 < HARD_PASSES:
             pas += 1
             if qsv:
+                if not os.path.getsize(raw):
+                    _spool(_dec_cmd(S, ss, nf, fps, pad, raw), raw, nf, fsz, base + ".err")
                 with open(qpf, "w") as f:
-                    f.writelines(_qsv_list(D, rank, ty, qp))
-                enc = _qsvenc_cmd(S, qpf, es, *qsv)
-            elif gpu:
-                enc = _enc_cmd_gpu(S, _sync_type_qp(qp, ty, frozen), es, bf, pyr)
+                    f.writelines(_qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey)))
+                _run_one(_qsvenc_cmd(S, qpf, es, *qsv, raw, fps), base + ".err")
+                if not keep:
+                    open(raw, "w").close()
             else:
-                with open(qpf, "w") as f:
-                    if pre:
-                        f.write("0 I 26\n" + "".join("%d P 26\n" % j for j in range(1, pre)))  # all P: no mini-GOP reaches into the GOP
-                    f.writelines("%d %s %d\n" % (pre + r, ty[r], qp[r]) for r in range(n))
-                enc = _enc_cmd(S, qpf, es, bf, lead, keyint, tight)
-            _run_pair(_dec_cmd(S, ss, nf, fps, pad), enc, n, frozen, grey, bps, base + ".err", pick, pre=pre)
+                if gpu:
+                    enc = _enc_cmd_gpu(S, _sync_type_qp(qp, ty, frozen), es, bf, pyr)
+                else:
+                    with open(qpf, "w") as f:
+                        if pre:
+                            f.write("0 I 26\n" + "".join("%d P 26\n" % j for j in range(1, pre)))  # all P: no mini-GOP reaches into the GOP
+                        f.writelines("%d %s %d\n" % (pre + r, ty[r], qp[r]) for r in range(n))
+                    enc = _enc_cmd(S, qpf, es, bf, lead, keyint, tight)
+                _run_pair(_dec_cmd(S, ss, nf, fps, pad), enc, n, frozen, grey, bps, base + ".err", pick, pre=pre)
             with open(es, "rb") as f:
                 aus = _split_aus(f.read(), codec)
             if len(aus) != pre + n:
@@ -1045,7 +1096,7 @@ def _encode_gop(S, g):
                     qp[r] = max(10, qp[r] + round(_qp_step(sizes[j], slot[j]) / 2))
             last = {j: sizes[j] for j in over}  # stuck: over again and no 3% smaller for the higher QP
     finally:
-        for x in (qpf, es, base + ".err"):
+        for x in filter(None, (qpf, es, base + ".err", raw)):
             sx._rm_quiet(x)
     out = [b + (_filler(codec, slot[j] - len(b)) if len(b) != slot[j] else b"") for j, b in enumerate(pay)]
     if [len(b) for b in out] != slot:
@@ -1150,7 +1201,7 @@ def _plan(orig, a, rep, work):
     fps = sx.std_fps(sx.mean_period(orig.cts[ia:ib], orig.scale)) or Fraction(ovs.get("r_frame_rate") or "24/1")
     v = dict(enc="x265" if codec == HEVC else "x264", w=vt["w"], h=vt["h"], fps=fps, pix_fmt=pf,
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
-             range=ovs.get("color_range"), hdr=sx.hdr_meta(src), x264=[], x265=[], preset=None)
+             range=ovs.get("color_range"), sar=ovs.get("sample_aspect_ratio"), hdr=sx.hdr_meta(src), x264=[], x265=[], preset=None)
     v.update(sx.donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
     if gpu:
         v["enc"] = "hevc_qsv" if codec == HEVC else "h264_qsv"

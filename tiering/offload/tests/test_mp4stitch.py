@@ -552,6 +552,18 @@ def test_quick_sync_decode_stays_on_the_gpu_until_the_finished_picture(monkeypat
     vf = c[c.index("-vf") + 1]
     assert vf.endswith(",hwdownload,format=nv12") and "scale_vaapi=w=1280:h=720:format=nv12" in vf and "lanczos" not in vf
     assert ["-hwaccel_output_format", "vaapi"] == c[c.index("-hwaccel_output_format"):][:2] and c[c.index("-pix_fmt") + 1] == "yuv420p"
+    r = m4._dec_cmd(S, 12.0, 48, raw="g.raw")  # to the spool: the GPU's NV12 as it is, no swscale, no pipe
+    assert r[-4:] == ["-y", "-f", "rawvideo", "g.raw"] and "-pix_fmt" not in r and "yuv4mpegpipe" not in r
+
+
+def test_spool_decode_must_fill_the_file_with_whole_pictures(tmp_path):
+    raw = tmp_path / "r"
+    cmd = lambda n: ["python3", "-c", "open(%r, 'wb').write(b'x' * %d)" % (str(raw), n)]  # noqa: E731
+    m4._spool(cmd(12), str(raw), 2, 6, str(tmp_path / "e"))
+    with pytest.raises(st.ToolError, match="gave 9 bytes, not the 12"):
+        m4._spool(cmd(9), str(raw), 2, 6, str(tmp_path / "e"))
+    with pytest.raises(st.ToolError, match="exited 1"):
+        m4._run_one(["python3", "-c", "import sys; sys.stderr.write('boom'); sys.exit(1)"], str(tmp_path / "e"))
 
 
 def test_quick_sync_takes_only_donors_it_decodes():
@@ -611,8 +623,8 @@ def test_qsvenc_frame_list_is_the_decode_order_with_each_frames_own_qp():
     ranks = [0, 4, 2, 1, 3, 6, 5]  # a mini-GOP of 2 after one of 4
     D = list(range(7))
     rank, ty = m4.frame_types(_lay(ranks), D)
-    assert m4._qsv_list(D, rank, ty, {r: 20 + r for r in range(7)}) == [
-        "0 I 20\n", "4 P 24\n", "2 B 22\n", "1 b 21\n", "3 b 23\n", "6 P 26\n", "5 B 25\n"]
+    assert m4._qsv_list(D, rank, ty, {r: 20 + r for r in range(7)}, [0, 1, 1, 3, -1, 5, 6]) == [
+        "0 I 20 0\n", "4 P 24 -1\n", "2 B 22 1\n", "1 b 21 1\n", "3 b 23 3\n", "6 P 26 6\n", "5 B 25 5\n"]
     assert (m4._reorder(ranks), m4._reorder([0, 3, 1, 2]), m4._reorder([0, 1, 2]), m4._reorder([])) == (2, 1, 0, 0)
 
 
@@ -628,14 +640,23 @@ def test_with_qsvenc_the_gpu_gate_takes_irregular_gops_but_no_leading_pictures(m
     assert "before their sync sample" in m4._gpu_gop_why(lay([2, 0, 1, 5, 3, 4]), 0)
 
 
+def test_src_map_names_the_decoded_picture_each_rank_shows():
+    # rank 1 grey, ranks 2 and 3 frozen to it (and 4 to 0); a pick list repeats frame 0 and skips frame 1
+    assert m4._src_map(5, None, {2: 1, 3: 1, 4: 0}, {1}) == [0, -1, -1, -1, 0]
+    assert m4._src_map(5, [0, 0, 2, 3, 4], {3: 2}, {4}) == [0, 0, 2, 2, -1]
+    assert m4._src_map(3, [0, 0, 0], {1: 0}, {0}) == [-1, -1, 0]  # the same rules as _relay's tests
+
+
 def test_qsvenc_command_names_the_codec_the_node_the_structure_and_colour_code_points(monkeypatch):
     monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD129")
-    S = SimpleNamespace(v={"pix_fmt": "yuv420p10le", "primaries": "bt2020", "trc": "smpte2084", "space": "unknown", "range": "tv"},
-                        vt={"codec": m4.HEVC})
-    assert m4._qsvenc_cmd(S, "g0.qp", "g0.hevc", 3, 2) == [
-        "qsvenc", "g0.qp", "g0.hevc", "codec=hevc", "dev=/dev/dri/renderD129", "bf=3", "reorder=2", "prim=9", "trc=16", "range=0"]
-    S = SimpleNamespace(v={"pix_fmt": "yuv420p"}, vt={"codec": m4.AVC})
-    assert m4._qsvenc_cmd(S, "l", "o", 0, 0)[3:] == ["codec=avc", "dev=/dev/dri/renderD129", "bf=0", "reorder=0"]
+    S = SimpleNamespace(v={"pix_fmt": "yuv420p10le", "w": 3840, "h": 2160, "fps": Fraction(24000, 1001), "sar": "1:1", "primaries": "bt2020",
+                           "trc": "smpte2084", "space": "unknown", "range": "tv"}, vt={"codec": m4.HEVC})
+    assert m4._qsvenc_cmd(S, "g0.qp", "g0.hevc", 3, 2, "g0.raw", None) == [
+        "qsvenc", "g0.qp", "g0.hevc", "src=g0.raw", "w=3840", "h=2160", "depth=10", "fps=24000:1001", "codec=hevc", "dev=/dev/dri/renderD129",
+        "bf=3", "reorder=2", "sar=1:1", "prim=9", "trc=16", "range=0"]
+    S = SimpleNamespace(v={"pix_fmt": "yuv420p", "w": 640, "h": 360, "fps": Fraction(25), "sar": "N/A"}, vt={"codec": m4.AVC})
+    assert m4._qsvenc_cmd(S, "l", "o", 0, 0, "r", Fraction(30))[3:] == [
+        "src=r", "w=640", "h=360", "depth=8", "fps=30:1", "codec=avc", "dev=/dev/dri/renderD129", "bf=0", "reorder=0"]
 
 
 def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp(tmp_path, monkeypatch):
@@ -643,26 +664,31 @@ def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp
     ranks = [0, 4, 2, 1, 3, 6, 5]  # ffmpeg's Quick Sync encoder cannot order this
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[300, 220, 160, 100, 80, 220, 160], timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
-                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"", gpu=True,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 2, "h": 2}, orig_ps=[], pid=None, share_x=[], keep_ps=b"", gpu=True,
                         qsv=(3, 2))
-    seen, checked = [], []
-    monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
-    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder: [lst, es, bf, reorder])
+    seen, checked, decodes = [], [], []
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: decodes.append(raw) or raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: (decodes.append(("spool", nf, fsz)), open(raw, "wb").write(b"x")))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es, bf, reorder])
     monkeypatch.setattr(m4, "_enc_cmd_gpu", lambda *a: pytest.fail("ffmpeg's encoder is not run when qsvenc is there"))
     monkeypatch.setattr(m4, "_gpu_aus_why", lambda aus, codec, kinds, *a: checked.append((kinds, a)))
     monkeypatch.setattr(m4, "_display_seq", lambda *a: pytest.fail("a GPU encode is never decoded on the CPU"))
 
-    def run_pair(dec, enc, n, frozen, grey, bps, err, pick=None, pre=0):
+    def run_one(enc, err):
         rows = [x.split() for x in open(enc[0])]
         seen.append((rows, enc[2:]))
         with open(enc[1], "wb") as f:
-            for _r, t, q in rows:
+            for _r, t, q, _s in rows:
                 f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * round(400 * 2 ** (-(int(q) - 26) / 6)))
-    monkeypatch.setattr(m4, "_run_pair", run_pair)
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    monkeypatch.setattr(m4, "_run_pair", lambda *a, **k: pytest.fail("qsvenc reads the spool, no pipe"))
     out, _rep = m4._encode_gop(S, 0)
     assert [len(b) for b in out] == lay.sizes
-    assert [(int(r), t) for r, t, _q in seen[0][0]] == list(zip(ranks, "IPBbbPB")) and seen[0][1] == [3, 2]
-    q = {int(r): int(x) for r, _t, x in seen[-1][0]}
+    assert len(seen) > 1 and sum(1 for d in decodes if isinstance(d, tuple)) == 1  # decoded once, every pass reads the file
+    assert not [f for f in os.listdir(tmp_path) if f.startswith("spool-")]
+    assert [int(s) for _r, _t, _q, s in seen[0][0]] == [0, 4, 2, 1, 3, 6, 5]  # each rank shows its own decoded picture
+    assert [(int(r), t) for r, t, _q, _s in seen[0][0]] == list(zip(ranks, "IPBbbPB")) and seen[0][1] == [3, 2]
+    q = {int(r): int(x) for r, _t, x, _s in seen[-1][0]}
     assert q[3] > q[1]  # two b frames of one mini-GOP, each at its own QP: no QP shared by a type
     assert checked == [(list("IPBbbPB"), (ranks, 2))]
     S.qsv = None
