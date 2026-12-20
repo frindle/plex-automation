@@ -568,7 +568,7 @@ def test_the_gpu_gate_passes_only_gops_quick_sync_can_order(monkeypatch):
     assert "Quick Sync cannot make" in m4._gpu_gop_why(lay([2, 0, 1, 5, 3, 4]), 0)  # leading pictures before the sync sample
     monkeypatch.setattr(m4.shutil, "which", lambda n: "/usr/local/bin/qsvenc" if n == "qsvenc" else None)
     assert m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 6, 5]), 0) is None  # qsvenc takes every picture's type and place
-    assert "Quick Sync cannot code" in m4._gpu_gop_why(lay([2, 0, 1, 5, 3, 4]), 0)  # leading pictures stay local
+    assert m4._gpu_gop_why(lay([2, 0, 1, 5, 3, 4]), 0) is None  # leading pictures: coded after a grey IDR
 
 
 def test_access_units_split_on_first_slices_when_the_encoder_writes_no_delimiters():
@@ -675,7 +675,7 @@ def test_qsvenc_frame_list_is_the_decode_order_with_each_frames_own_qp():
     assert (m4._reorder(ranks), m4._reorder([0, 3, 1, 2]), m4._reorder([0, 1, 2]), m4._reorder([])) == (2, 1, 0, 0)
 
 
-def test_with_qsvenc_the_gpu_gate_takes_irregular_gops_but_no_leading_pictures(monkeypatch):
+def test_with_qsvenc_the_gpu_gate_takes_irregular_gops_and_leading_pictures(monkeypatch):
     def lay(cts):
         return SimpleNamespace(cts=cts, offs=cts, sync=[0], syncset={0})
     monkeypatch.setattr(m4.shutil, "which", lambda name: None)  # the image without it: the regular-GOP rule stays
@@ -684,7 +684,24 @@ def test_with_qsvenc_the_gpu_gate_takes_irregular_gops_but_no_leading_pictures(m
     monkeypatch.setattr(m4.shutil, "which", lambda name: "/usr/local/bin/" + name)
     assert m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 6, 5]), 0) is None
     assert m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 8, 6, 5, 7]), 0) is None
-    assert "before their sync sample" in m4._gpu_gop_why(lay([2, 0, 1, 5, 3, 4]), 0)
+    assert m4._gpu_gop_why(lay([2, 0, 1, 5, 3, 4]), 0) is None
+
+
+def test_qsvenc_open_gop_list_has_a_grey_idr_ahead_and_ranks_shifted_by_it():
+    D = list(range(4))
+    rank, ty = m4.frame_types(_lay([2, 0, 1, 3]), D)  # IDR shown third, two leading pictures decoded after it
+    assert m4._qsv_list(D, rank, ty, {r: 20 for r in range(4)}, list(range(4)), 1) == [
+        "0 I 26 -1\n", "3 I 20 2\n", "1 B 20 0\n", "2 b 20 1\n", "4 P 20 3\n"]
+
+
+def test_radl_fix_makes_the_idr_an_idr_w_radl_and_the_leading_pictures_radl():
+    nal = lambda t: bytes([t << 1, 1, 0xAA])  # noqa: E731
+    aus = [(b"ps", [nal(20)], 0), (b"", [nal(35), nal(1)], 0), (b"", [nal(8)], 0), (b"", [nal(1)], 0)]
+    got = m4._radl_fix(aus, [2, 0, 1, 3], 2)
+    assert [[(x[0] >> 1) & 63 for x in a[1]] for a in got] == [[19], [35, 7], [6], [1]]
+    assert got[1][1][0][1:] == b"\x01\xaa"  # only the type moves
+    with pytest.raises(m4.sx.ToolError):
+        m4._radl_fix([aus[0], (b"", [nal(2)], 0)], [1, 0], 1)
 
 
 def test_src_map_names_the_decoded_picture_each_rank_shows():
