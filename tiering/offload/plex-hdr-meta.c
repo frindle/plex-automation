@@ -6,6 +6,8 @@
  * rebuilt stretch may carry none. So libavfilter's GOT slot for av_frame_get_side_data is pointed here: a request for
  * mastering-display data on a frame without it gets the last data a frame did carry, or HDR10 defaults (BT.2020
  * primaries, D65, 1000 nits peak, 0.005 nits black). Every other call is passed through untouched.
+ * PLEX_HDR_PEAK=<nits>: every frame's mastering data is handed over with that peak, and content light level data is hidden,
+ * so the peak is all Intel's tone mapping goes by (its curve on a 1000 nits peak comes out darker than Plex's OpenCL one).
  * Test runs only: when /tmp/plex-hdr-meta.log exists, what it did is appended there.
  * Built without libc (-nostdlib), as plex-exit-guard.c: its symbols come from the transcoder's own libc and libavutil.
  * Build: cc -O2 -shared -fPIC -nostdlib -fno-stack-protector -o plex-hdr-meta.so plex-hdr-meta.c */
@@ -14,6 +16,7 @@
 #include <fcntl.h>
 #include <link.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -22,7 +25,8 @@ typedef struct { int num, den; } Q;
 typedef struct { Q primaries[3][2], white[2], min_lum, max_lum; int has_primaries, has_luminance; } Mastering;
 typedef struct { int type; unsigned char *data; size_t size; void *metadata, *buf; } SideData;
 
-static int logfd = -1, md_type = -1, fakes, reals;
+static int logfd = -1, md_type = -1, cll_type = -1, fakes, reals;
+static long peak;
 static void *(*real_get)(const void *, int);
 static Mastering md = {{{{35400, 50000}, {14600, 50000}}, {{8500, 50000}, {39850, 50000}}, {{6550, 50000}, {2300, 50000}}},
                        {{15635, 50000}, {16450, 50000}}, {50, 10000}, {10000000, 10000}, 1, 1};
@@ -57,18 +61,19 @@ static int same(const char *a, const char *b) {
 }
 
 static void *hooked(const void *frame, int type) {
+  if (peak && type == cll_type) return 0;
   SideData *sd = real_get(frame, type);
   if (type != md_type) return sd;
   if (sd && sd->data && sd->size >= sizeof md) {
     const Mastering *m = (const Mastering *)sd->data;
     if (m->has_primaries && m->has_luminance) {
       md = *m;  /* shortcut: unlocked copy from filter threads; every frame of one stream carries the same values */
+      if (peak) md.max_lum = (Q){(int)(peak * 10000), 10000};
       if (reals++ == 0) say("mastering data on a frame, peak nits x10000: ", m->max_lum.den ? (long)m->max_lum.num * 10000 / m->max_lum.den : -1);
     }
-    return sd;
-  }
+    if (!peak) return sd;
+  } else if (fakes++ < 3) say(reals ? "a frame without mastering data got the last seen, call " : "a frame without mastering data got HDR10 defaults, call ", fakes);
   fake.type = md_type;
-  if (fakes++ < 3) say(reals ? "a frame without mastering data got the last seen, call " : "a frame without mastering data got HDR10 defaults, call ", fakes);
   return &fake;
 }
 
@@ -115,11 +120,15 @@ __attribute__((constructor)) static void init(void) {
   real_get = (void *(*)(const void *, int))dlsym(RTLD_DEFAULT, "av_frame_get_side_data");
   const char *(*name)(int) = (const char *(*)(int))dlsym(RTLD_DEFAULT, "av_frame_side_data_name");
   /* the enum value by its name, in case Plex's libavutil numbers its side data differently */
-  for (int t = 0; name && t < 64 && md_type < 0; t++) {
+  for (int t = 0; name && t < 64; t++) {
     const char *n = name(t);
     if (n && same(n, "Mastering display metadata")) md_type = t;
+    if (n && same(n, "Content light level metadata")) cll_type = t;
   }
+  for (const char *e = getenv("PLEX_HDR_PEAK"); e && *e >= '0' && *e <= '9' && peak < 10000; e++) peak = peak * 10 + (*e - '0');
+  if (peak) md.max_lum = (Q){(int)(peak * 10000), 10000};
   say("mastering display side data type ", md_type);
+  say("peak nits told to tone mapping (0: the frame's own) ", peak);
   if (real_get && md_type >= 0) dl_iterate_phdr(patch, 0);
 }
 
