@@ -4124,17 +4124,22 @@ def plan(a, rep, work):
             meta = own_meta(orig, vcues, vtn, A, nal_len)
             fb = sum(len(m) + nal_len for m in meta)
         p5 = vt.get("dv") == (5, 0) and vt["codec"] == "V_MPEGH/ISO/HEVC"
+        want = {t: secs(t) + voff for t in target}
         if p5:
             # profile 5: every picture carries the donor's RPU for the picture shown at its time, not the last one
             # before the gap (its colours come from the RPU); a picture the donor has none for refuses the stretch
             if v.get("pre_vf") or v.get("post_vf") or v.get("fit"):
                 raise Refuse("a profile 5 picture takes no filter: it would change the IPT samples")
-            rpus = donor_rpus(rm, {t: secs(t) + voff for t in target})
+            rpus = {k: [x] for k, x in donor_rpus(rm, want).items()}
             meta = [x for x in meta if (x[0] >> 1) & 0x3F != 62]
-            fb = sum(len(x) + nal_len for x in meta) + max(len(x) for x in rpus.values()) + nal_len
-        rpu = p5 or any((m[0] >> 1) & 0x3F == 62 for m in meta)
+        elif meta:
+            meta, rpus = donor_meta(vt, v, rv, rm, want, meta)
+        if rpus:
+            fb = sum(len(x) + nal_len for x in meta) + max(sum(len(x) + nal_len for x in p) for p in rpus.values())
+        got = meta + [x for p in (rpus or {}).values() for x in p]
         strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, dict(
-            hdr, dv=hdr["dv"] and not rpu, hdr10plus=hdr["hdr10plus"] and len(meta) == rpu))
+            hdr, dv=hdr["dv"] and not any((x[0] >> 1) & 0x3F == 62 for x in got),
+            hdr10plus=hdr["hdr10plus"] and not any(_is_hdr10plus_sei(x) for x in got)))
         # our parameter sets never take an id the original's sets use; the original's go in front of ours at
         # every rebuilt keyframe (a consumer that rebuilds its sets from the last in-band ones keeps both)
         keep_ps = length_prefixed(pv["nals"], nal_len)
@@ -4245,8 +4250,8 @@ def _is_hdr10plus_sei(nal: bytes) -> bool:
 def own_meta(orig, vcues, vtn, A, nal_len, back=4):
     """[HDR10+ SEI NAL, Dolby Vision RPU NAL] (the ones the original has, bytes as it wrote them) last seen in the
     `back` cue intervals before A: what every rebuilt picture carries, so a Dolby Vision screen stays in its mode"""
-    # shortcut: the stretch repeats the last picture's metadata (RPU levels and HDR10+ curves are per scene), not
-    # the donor's per-frame metadata; upgrade when a donor's RPUs can be read frame by frame
+    # shortcut: the repeat (RPU levels and HDR10+ curves are per scene) is only the fallback, for a donor that is not
+    # the same kind, size and format or lacks a picture's metadata (donor_meta); a long gap then shows one scene's levels
     pos = [p for _t, p in vcues if p < A][-back:]
     sei = rpu = None
     for _p, _e, _ts, blocks in orig.clusters(pos[0], A, strict=False) if pos else ():
@@ -4259,16 +4264,20 @@ def own_meta(orig, vcues, vtn, A, nal_len, back=4):
     return [n for n in (sei, rpu) if n]
 
 
-def donor_rpus(m, want):
-    """{key: the donor's RPU NAL of the picture shown at that time} for a profile 5 stretch. m: the donor's
-    MkvLayout (the original itself when it is readable); want: {key: the picture's time in the donor, seconds}.
-    A picture is matched by display time, not packet order: our GOPs differ from the donor's.
-    Refuse when any picture of the stretch has no RPU in the donor."""
+def _is_rpu(x):
+    return bool(x) and (x[0] >> 1) & 0x3F == 62
+
+
+def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU"):
+    """{key: the donor's NAL (pick) of the picture shown at that time} for a stretch whose pictures each take the
+    donor's own. m: the donor's MkvLayout (the original itself when it is readable); want: {key: the picture's time
+    in the donor, seconds}. A picture is matched by display time, not packet order: our GOPs differ from the donor's.
+    Refuse when any picture of the stretch has no such NAL in the donor."""
     if m is None:
-        raise Refuse("a profile 5 stretch needs the donor's RPUs and its container cannot be read")
+        raise Refuse("the donor's container cannot be read: no per-picture %s" % what)
     vt = m.tracks[m.vtrack]
     if vt["codec"] != "V_MPEGH/ISO/HEVC":
-        raise Refuse("a profile 5 stretch needs a HEVC donor")
+        raise Refuse("a stretch with per-picture %s needs a HEVC donor" % what)
     n, sc = parse_cp(vt["codec"], vt["private"])["nal_len"], m.scale / NS
     cues = [(t * sc, p) for t, p in m.vcues()]
     lo, hi = min(want.values()), max(want.values())
@@ -4278,7 +4287,7 @@ def donor_rpus(m, want):
     for _p, _e, _ts, blocks in m.clusters(cues[i0][1], cues[i1][1] if i1 else m.end, strict=False):
         for tr, t, _k, d, _du in blocks:
             if tr == m.vtrack:
-                r = [x for x in split_nals(d, n) if x and (x[0] >> 1) & 0x3F == 62]
+                r = [x for x in split_nals(d, n) if pick(x)]
                 if r:
                     found[t * sc] = bytes(r[-1])
     ts = sorted(found)
@@ -4292,8 +4301,33 @@ def donor_rpus(m, want):
         else:
             out[k] = found[near]
     if bad:
-        raise Refuse("the donor has no Dolby Vision RPU for %d of %d pictures of the stretch" % (bad, len(want)))
+        raise Refuse("the donor has no %s for %d of %d pictures of the stretch" % (what, bad, len(want)))
     return out
+
+
+def donor_meta(vt, v, rv, rm, want, meta):
+    """(meta, {key: [NAL, ...]}) of a profile 8 / HDR10+ stretch: each picture takes the donor's own RPU (donor also
+    profile 8) and HDR10+ SEI for its display time when the donor's picture is our size and format, unfiltered, and
+    has them on every picture of the stretch; a kind it cannot give stays in meta, the original's last, repeated"""
+    odv = vt.get("dv")
+    dv = [sd for sd in rv.get("side_data_list") or [] if "dv_bl_signal_compatibility_id" in sd]
+    same = ((int(rv.get("width") or 0), int(rv.get("height") or 0)) == (vt["w"], vt["h"])
+            and rv.get("pix_fmt") == v.get("pix_fmt") and not (v.get("pre_vf") or v.get("post_vf") or v.get("fit")))
+    kinds = []
+    if same and odv and odv[0] == 8 and dv and dv[0].get("dv_profile") == 8:
+        kinds.append((_is_rpu, "Dolby Vision RPU"))
+    if same and any(_is_hdr10plus_sei(x) for x in meta):
+        kinds.append((_is_hdr10plus_sei, "HDR10+ SEI"))
+    per = {k: [] for k in want}
+    for pick, what in kinds:
+        try:
+            got = donor_rpus(rm, want, pick, what)
+        except Refuse:
+            continue
+        for k, x in got.items():
+            per[k].append(x)
+        meta = [x for x in meta if not pick(x)]
+    return meta, (per if any(per.values()) else None)
 
 
 def add_meta(data: bytes, n: int, meta) -> bytes:
@@ -4331,8 +4365,8 @@ def vpackets(S, path, slots):
     if getattr(S, "meta", None):
         vs = [(t_, key, add_meta(data, S.nal_len, S.meta)) for t_, key, data in vs]
     new_t = retime([round(x[0] * 1e6) for x in vs], slots)
-    if getattr(S, "rpus", None):  # profile 5: the donor's RPU of the picture at each target time, after the slices
-        vs = [(t_, key, data + length_prefixed([S.rpus[nt]], S.nal_len)) for nt, (t_, key, data) in zip(new_t, vs)]
+    if getattr(S, "rpus", None):  # the donor's own SEI and RPU of the picture at each target time
+        vs = [(t_, key, add_meta(data, S.nal_len, S.rpus[nt])) for nt, (t_, key, data) in zip(new_t, vs)]
     return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
 
 
