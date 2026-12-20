@@ -374,11 +374,13 @@ def dovi_conf(rec: bytes):
     return (rec[2] >> 1, rec[4] >> 4) if len(rec) >= 5 else None
 
 
-def dv_blocker(codec, dv):
-    """why a file whose video carries this Dolby Vision record cannot have a stretch rebuilt, or None"""
+def dv_blocker(codec, dv, colour=None):
+    """why a file whose video carries this Dolby Vision record cannot have a stretch rebuilt, or None.
+    colour: the base layer's (primaries, transfer), which makes a profile 8 with compatibility id 0 an 8.1"""
     if not dv:
         return None
-    if dv[1] == 0:  # profile 5: no HDR10 base, its colours come from the RPU
+    # compatibility id 0 is profile 5 (no HDR10 base, its colours come from the RPU) or a profile 8 that did not say
+    if dv[1] == 0 and not (dv[0] == 8 and colour == (9, 16)):
         return "Dolby Vision profile %d only: a rebuilt stretch's colours would be wrong" % dv[0]
     if codec == "V_AV1":
         return "Dolby Vision in AV1: its RPU OBUs cannot be carried into a rebuilt stretch"
@@ -419,6 +421,10 @@ def parse_tracks(buf) -> dict:
                         t["w"] = _u(buf[a2:b2])
                     elif e2 == PIXH:
                         t["h"] = _u(buf[a2:b2])
+                    elif e2 == 0x55B0:  # Colour: TransferCharacteristics 0x55BA, Primaries 0x55BB (the ISO numbers)
+                        c = {e3: _u(buf[a3:b3]) for e3, a3, b3 in children(buf, a2, b2)}
+                        if 0x55BA in c and 0x55BB in c:
+                            t["colour"] = (c[0x55BB], c[0x55BA])
             elif e == AUDIO:
                 for e2, a2, b2 in children(buf, a, b):
                     if e2 == SAMPFREQ:
@@ -605,6 +611,14 @@ class MkvLayout:
         self._load()
         vt = sorted(t["number"] for t in self.tracks.values() if t["type"] == 1)
         self.vtrack = vt[0] if vt else None
+        fill_ps(self)
+
+    def first_key(self, before=None):
+        """the first video key sample of the first cue cluster, or of the last one before file position `before`"""
+        pos = [p for _t, p in self.vcues() if before is None or p < before]
+        for _p, _e, _ts, blocks in self.clusters(pos[-1 if before else 0], self.end, strict=False) if pos else ():
+            return next((d for tr, _t, k, d, _du in blocks if tr == self.vtrack and k), b"")
+        return b""
 
     def _read(self, pos, n):
         self.f.seek(pos)
@@ -763,6 +777,60 @@ def parse_cp(codec: str, cp: bytes) -> dict:
                 i += 2 + ln
         return {"nal_len": (cp[21] & 3) + 1, "nals": nals}
     return {"nal_len": 4, "nals": []}
+
+
+PS_TYPES = {"V_MPEG4/ISO/AVC": (7, 8), "V_MPEGH/ISO/HEVC": (32, 33, 34)}
+
+
+def inband_sets(codec: str, n: int, data: bytes) -> list:
+    """the parameter set NALs inside one length-prefixed access unit"""
+    return [bytes(x) for x in split_nals(data, n) if x and nal_type(codec, x) in PS_TYPES[codec]]
+
+
+def cp_with_sets(codec: str, cp: bytes, nals) -> bytes:
+    """avcC / hvcC cp with its parameter set arrays replaced by nals (parse_cp reads them back)"""
+    def arr(xs):
+        return len(xs).to_bytes(2, "big") + b"".join(len(x).to_bytes(2, "big") + x for x in xs)
+    if codec == "V_MPEG4/ISO/AVC":
+        sps, pps = [x for x in nals if x[0] & 0x1F == 7], [x for x in nals if x[0] & 0x1F == 8]
+        return cp[:5] + bytes([0xE0 | len(sps)]) + arr(sps)[2:] + bytes([len(pps)]) + arr(pps)[2:]
+    types = sorted({nal_type(codec, x) for x in nals})
+    return cp[:22] + bytes([len(types)]) + b"".join(
+        bytes([0x80 | t]) + arr([x for x in nals if nal_type(codec, x) == t]) for t in types)
+
+
+def fill_ps(m):
+    """A video track whose avcC / hvcC lists no parameter sets (avc3 / hev1: Netflix web releases repeat them in
+    band at every keyframe) gets the first keyframe's, once, so every reader of parse_cp(...)["nals"] finds them;
+    vt["ps_inband"] marks it (stretch_ps). Nothing changes where the file cannot be read: the gate then refuses."""
+    vt = m.tracks.get(m.vtrack)
+    codec = vt and vt["codec"]
+    if codec not in PS_TYPES or len(vt["private"]) < (7 if codec == "V_MPEG4/ISO/AVC" else 23):
+        return
+    pv = parse_cp(codec, vt["private"])
+    if any(pv["nals"]):
+        return
+    try:
+        sets = inband_sets(codec, pv["nal_len"], m.first_key())
+    except Exception:  # noqa: BLE001  # a hole in a stub, a damaged cluster
+        return
+    if sets:
+        vt["private"], vt["ps_inband"] = cp_with_sets(codec, vt["private"], sets), True
+
+
+def stretch_ps(m, vt, before, after_data):
+    """vt for a rebuild of the stretch that starts at file position `before`: an in-band-only track takes the
+    parameter sets of the keyframe before it (the ones in force there, not the file's first keyframe's). OrigRefuse
+    when the keyframe that ends the stretch carries others: a rebuilt keyframe cannot say which."""
+    if not vt.get("ps_inband"):
+        return vt
+    codec, n = vt["codec"], parse_cp(vt["codec"], vt["private"])["nal_len"]
+    now = inband_sets(codec, n, m.first_key(before)) or parse_cp(codec, vt["private"])["nals"]
+    end = inband_sets(codec, n, after_data)
+    # shortcut: a change between two keyframes inside the stretch is not seen (its data is lost)
+    if end and end != now:
+        raise OrigRefuse("its parameter sets change at the keyframe that ends the stretch")
+    return dict(vt, private=cp_with_sets(codec, vt["private"], now))
 
 
 def split_nals(data: bytes, n: int):
@@ -1079,7 +1147,8 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep):
         raise Refuse(why)
     o_trc, r_trc = ovs.get("color_transfer"), rv.get("color_transfer")
     dv = [sd for sd in rv.get("side_data_list") or [] if "dv_bl_signal_compatibility_id" in sd]
-    if dv and dv[0]["dv_bl_signal_compatibility_id"] == 0:  # profile 5: its colours come from the RPU, which an encode drops
+    if dv and dv[0]["dv_bl_signal_compatibility_id"] == 0 and not (  # profile 5: its colours come from the RPU, which an encode drops
+            dv[0].get("dv_profile") == 8 and (r_trc, rv.get("color_primaries")) == ("smpte2084", "bt2020")):
         raise Refuse("its picture is Dolby Vision profile %s only: without the RPU its colours are wrong" % dv[0].get("dv_profile"))
     if o_trc in HDR_TRC and r_trc not in HDR_TRC:
         raise Refuse("its picture is not HDR (%s): it cannot fill our %s picture" % (r_trc or "untagged", o_trc))
@@ -1533,7 +1602,38 @@ def _sps_tail(r, f):
         lt = [(r.u(f["log2_max_poc_lsb"]), r.u(1)) for _ in range(k)]
     f["lt_sps"] = tuple(lt)
     f["tmvp"], f["strong_intra"] = r.u(1), r.u(1)
+    try:
+        f["vui_colour"] = _vui_colour(r)
+    except IndexError:
+        f["vui_colour"] = None
     return f
+
+
+def _vui_colour(r):
+    """(colour primaries, transfer) of the VUI that follows strong_intra_smoothing, or None where it names none"""
+    if not r.u(1):
+        return None
+    if r.u(1) and r.u(8) == 255:  # aspect ratio: Extended_SAR
+        r.u(32)
+    if r.u(1):  # overscan
+        r.u(1)
+    if r.u(1):  # video signal type: format, full range, then the colour description
+        r.u(4)
+        if r.u(1):
+            return r.u(8), r.u(8)
+    return None
+
+
+def base_colour(vt):
+    """(colour primaries, transfer) of a video track's picture: its Colour element, else its SPS's VUI; None when
+    neither says (profile 5's IPT base has none)"""
+    if vt.get("colour"):
+        return vt["colour"]
+    sps = next((n for n in parse_cp(vt["codec"], vt["private"] or b"")["nals"] if n and nal_type(vt["codec"], n) == 33), None)
+    try:
+        return hevc_sps_fields(sps).get("vui_colour") if sps and vt["codec"] == "V_MPEGH/ISO/HEVC" else None
+    except (IndexError, ValueError):
+        return None
 
 
 def hevc_sps_fields(nal: bytes) -> dict:
@@ -2443,7 +2543,7 @@ def rebuild_blockers(path):
             return "no encoder for audio %s" % ",".join(audio)
         if not m.vcues():
             return "no video cues"
-        if why := dv_blocker(vt[0]["codec"], vt[0]["dv"]):
+        if why := dv_blocker(vt[0]["codec"], vt[0]["dv"], base_colour(vt[0])):
             return why
         if not cpu_encode() and (why := _mkv_gpu_blocker(vt[0])):
             return why
@@ -3448,6 +3548,7 @@ def plan(a, rep, work):
 
     # ---- video spec and encode-side facts
     hdr = hdr_meta(src)
+    vt = stretch_ps(orig, vt, A, after_v[0][1] if after_v else b"")
     pv = parse_cp(vt["codec"], vt["private"])
     nal_len = pv["nal_len"]
     dropped, kept_lead, bpatch, why_b = junction_at_b(vt["codec"], nal_len, after_v)

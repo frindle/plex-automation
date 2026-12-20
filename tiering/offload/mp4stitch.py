@@ -238,6 +238,12 @@ class Mp4Layout:
         n = len(self.sizes)
         self.duration = (self.dts[-1] + (self.dts[-1] - self.dts[-2] if n > 1 else 0)) if n else 0
         self.syncset = set(self.sync)
+        sx.fill_ps(self)
+
+    def first_key(self, before=None):
+        """the first sync sample, or the last one before file position `before`"""
+        s = [i for i in self.sync if before is None or self.offs[i] < before]
+        return self._read(self.offs[s[-1 if before else 0]], self.sizes[s[-1 if before else 0]]) if s else b""
 
     @staticmethod
     def _edits(b, a, z):
@@ -478,7 +484,7 @@ def blockers(path, lo=None, hi=None, gpu=False):
             return "video codec %s" % vt["codec"]
         if vt["entries"] != 1:
             return "%d video sample entries" % vt["entries"]
-        if why := sx.dv_blocker(vt["codec"], vt.get("dv")):
+        if why := sx.dv_blocker(vt["codec"], vt.get("dv"), sx.base_colour(vt)):
             return why
         if not vt["private"]:
             return "no avcC/hvcC"
@@ -1179,6 +1185,7 @@ def _plan(orig, a, rep, work):
         why = "leading pictures after the stretch show before rebuilt ones"
     if why:
         raise sx.OrigRefuse(why)
+    vt = sx.stretch_ps(orig, vt, orig.offs[ia], after_v[0][1] if after_v else b"")
     ps = [x for x in sx.parse_cp(codec, vt["private"])["nals"] if x]
     sps = next(x for x in ps if _ps_type(codec, x) == SPS[codec])
     of, share_x = {"stop": "not HEVC"}, []
