@@ -1822,13 +1822,16 @@ def _hash_build(db, nid, d, stop, out):
     def save():
         if sha.state() is None or not sums:
             return
-        now = time.time()
-        for k, v in st.kv_list(db, HASHCK).items():
-            if now - float((v or {}).get("ts") or 0) > HASHCK_TTL_S:
-                st.kv_del(db, HASHCK + k)
-        st.kv_set(db, ck_key, {"remote": remote, "size": size, "head_b3": row["head_b3"],
-                               "tail_b3": row["tail_b3"], "off": off, "ts": now,
-                               "sums": b"".join(sums).hex(), "sha": sha.state().hex()})
+        try:  # a checkpoint that cannot be written never fails the build itself
+            now = time.time()
+            for k, v in st.kv_list(db, HASHCK).items():
+                if now - float((v or {}).get("ts") or 0) > HASHCK_TTL_S:
+                    st.kv_del(db, HASHCK + k)
+            st.kv_set(db, ck_key, {"remote": remote, "size": size, "head_b3": row["head_b3"],
+                                   "tail_b3": row["tail_b3"], "off": off, "ts": now,
+                                   "sums": b"".join(sums).hex(), "sha": sha.state().hex()})
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: substitute hash checkpoint not saved: %s", nid, type(e).__name__)
     try:
         if off == head:  # a resumed build already has the head in its SHA state
             _stub_part(row["stub_path"], 0, head, row["head_b3"], sha, "head")
