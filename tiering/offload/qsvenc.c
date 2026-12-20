@@ -1,16 +1,18 @@
 /* qsvenc: one IDR GOP on Intel Quick Sync (oneVPL, VA-API) with every picture's type and QP forced.
  *
- *   qsvenc <list> <out> codec=avc|hevc dev=/dev/dri/renderD128 bf=N reorder=N
- *          [prim=N trc=N matrix=N range=0|1] < in.y4m
+ *   qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=/dev/dri/renderD128 bf=N reorder=N
+ *          [fps=N:D sar=N:D prim=N trc=N matrix=N range=0|1]
  *
- * stdin: y4m in DISPLAY order, C420 (8-bit) or C420p10 (HEVC Main 10).
- * list:  the pictures in DECODE order, one line each: <display rank> <I|P|B|b> <QP>
+ * src:   decoded pictures, NV12 (8-bit) or P010 (HEVC Main 10) back to back, w x h each, as ffmpeg's rawvideo writes
+ *        them: no conversion on the way in, and any picture can be read by any number of passes.
+ * list:  the pictures in DECODE order, one line each: <display rank> <I|P|B|b> <QP> <src picture, -1 flat grey>
  *        I an IDR, P, B a B other pictures refer to, b a B nothing refers to. QP is the slice QP (the x264/x265
- *        qpfile scale): for 10-bit the API counts from -12, so 12 is added here.
+ *        qpfile scale): for 10-bit the API counts from -12, so 12 is added here. The src picture is the one that
+ *        rank shows: frozen and repeated pictures name the same one, so no caller touches a pixel.
  * out:   the Annex-B stream, one access unit per picture, in the list's order.
  *
  * The encoder runs in EncodedOrder: it reorders nothing and takes each picture's type from us, so any decode
- * order the list gives comes out. Only pictures read but not yet due are held (the reorder depth), never the GOP.
+ * order the list gives comes out.
  *
  * The SPS reorder depth. In EncodedOrder the runtime does not look at the order we submit: it writes the SPS's
  * max_num_reorder_frames (HEVC: sps_max_num_reorder_pics) from GopRefDist and the B-pyramid setting alone
@@ -23,6 +25,8 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <unistd.h>
 #include <va/va.h>
@@ -53,55 +57,48 @@ static void die(const char *what, mfxStatus s) {
 static void need(const char *what, mfxStatus s) { if (s < 0) die(what, s); }
 
 static int W, H, depth = 8;
-static unsigned char *raw;  /* one y4m picture */
 
-/* raw (planar 4:2:0, 16-bit little endian above 8 bits) into a mapped NV12 or P010 surface, edges repeated out to
- * the coded size */
-static void fill(mfxFrameSurface1 *s) {
-    int cw = s->Info.Width, ch = s->Info.Height, pitch = (s->Data.PitchHigh << 16) | s->Data.PitchLow, hw = W / 2, hh = H / 2;
-    const unsigned char *y = raw, *u = raw + (size_t)W * H * (depth > 8 ? 2 : 1), *v = u + (size_t)hw * hh * (depth > 8 ? 2 : 1);
-    for (int r = 0; r < ch; r++) {
-        int sr = r < H ? r : H - 1;
-        if (depth == 8) {
-            unsigned char *d = s->Data.Y + (size_t)r * pitch;
-            memcpy(d, y + (size_t)sr * W, W);
-            memset(d + W, d[W - 1], cw - W);
-        } else {
-            mfxU16 *d = (mfxU16 *)(s->Data.Y + (size_t)r * pitch);
-            const unsigned char *p = y + (size_t)sr * W * 2;
-            for (int c = 0; c < cw; c++) { int sc = c < W ? c : W - 1; d[c] = (p[2 * sc] | p[2 * sc + 1] << 8) << 6; }
-        }
-    }
-    for (int r = 0; r < ch / 2; r++) {
-        int sr = r < hh ? r : hh - 1;
-        for (int c = 0; c < cw / 2; c++) {
-            int sc = c < hw ? c : hw - 1;
-            if (depth == 8) {
-                unsigned char *d = s->Data.UV + (size_t)r * pitch + 2 * c;
-                d[0] = u[(size_t)sr * hw + sc]; d[1] = v[(size_t)sr * hw + sc];
-            } else {
-                mfxU16 *d = (mfxU16 *)(s->Data.UV + (size_t)r * pitch) + 2 * c;
-                const unsigned char *pu = u + ((size_t)sr * hw + sc) * 2, *pv = v + ((size_t)sr * hw + sc) * 2;
-                d[0] = (pu[0] | pu[1] << 8) << 6; d[1] = (pv[0] | pv[1] << 8) << 6;
+/* one NV12 or P010 picture (f; NULL: flat grey) into a mapped surface, edges repeated out to the coded size. The
+ * source already has the surface's layout, so rows are copied whole. */
+static void fill(mfxFrameSurface1 *s, const unsigned char *f) {
+    int cw = s->Info.Width, ch = s->Info.Height, pitch = (s->Data.PitchHigh << 16) | s->Data.PitchLow, b = depth > 8 ? 2 : 1;
+    const unsigned char *uv = f ? f + (size_t)W * H * b : NULL;
+    for (int p = 0; p < 2; p++) {  /* luma, then chroma: W samples a row (chroma: W/2 U V pairs) */
+        int rows = p ? ch / 2 : ch, srcrows = p ? H / 2 : H;
+        for (int r = 0; r < rows; r++) {
+            unsigned char *d = (p ? s->Data.UV : s->Data.Y) + (size_t)r * pitch;
+            if (!f) {
+                if (b == 1) memset(d, 0x80, cw);
+                else for (int c = 0; c < cw; c++) ((mfxU16 *)d)[c] = 0x8000;
+                continue;
             }
+            memcpy(d, (p ? uv : f) + (size_t)(r < srcrows ? r : srcrows - 1) * W * b, (size_t)W * b);
+            if (!p && b == 1) memset(d + W, d[W - 1], cw - W);
+            else if (!p) for (int c = W; c < cw; c++) ((mfxU16 *)d)[c] = ((mfxU16 *)d)[W - 1];
+            else for (int c = W / 2; c < cw / 2; c++) memcpy(d + (size_t)2 * b * c, d + (size_t)2 * b * (W / 2 - 1), 2 * b);
         }
     }
 }
 
 int main(int argc, char **argv) {
-    static int rank[MAXF], qp[MAXF];
-    static char type[MAXF];
-    static mfxFrameSurface1 *held[MAXF];
+    static int rank[MAXF], qp[MAXF], pic[MAXF];
+    static char type[MAXF], seen[MAXF];
     static mfxEncodeCtrl ctl[MAXF];
-    int n = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, nread = 0, naus = 0;
+    int n = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0;
     const char *dev = "/dev/dri/renderD128";
-    char hdr[256], *t;
-    if (argc < 3) die("usage: qsvenc <list> <out> codec=avc|hevc dev=<render node> bf=N reorder=N [prim= trc= matrix= range=] < in.y4m", 0);
+    const char *srcf = NULL;
+    if (argc < 3) die("usage: qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=<render node> bf=N reorder=N [fps=N:D sar=N:D prim= trc= matrix= range=]", 0);
     for (int i = 3; i < argc; i++) {
         char *v = strchr(argv[i], '=');
         if (!v) die("arguments are key=value", 0);
         *v++ = 0;
-        if (!strcmp(argv[i], "codec")) hevc = !strcmp(v, "hevc");
+        if (!strcmp(argv[i], "src")) srcf = v;
+        else if (!strcmp(argv[i], "w")) W = atoi(v);
+        else if (!strcmp(argv[i], "h")) H = atoi(v);
+        else if (!strcmp(argv[i], "depth")) depth = atoi(v);
+        else if (!strcmp(argv[i], "fps")) sscanf(v, "%d:%d", &fn, &fd);
+        else if (!strcmp(argv[i], "sar")) sscanf(v, "%d:%d", &an, &ad);
+        else if (!strcmp(argv[i], "codec")) hevc = !strcmp(v, "hevc");
         else if (!strcmp(argv[i], "dev")) dev = v;
         else if (!strcmp(argv[i], "bf")) bf = atoi(v);
         else if (!strcmp(argv[i], "reorder")) reorder = atoi(v);
@@ -113,29 +110,25 @@ int main(int argc, char **argv) {
     }
     FILE *fl = fopen(argv[1], "r");
     if (!fl) die("cannot open the frame list", 0);
-    while (n < MAXF && fscanf(fl, "%d %c %d", &rank[n], &type[n], &qp[n]) == 3) {
-        if (rank[n] < 0 || rank[n] >= MAXF || !strchr("IPBb", type[n])) die("bad frame list line", 0);
+    while (n < MAXF && fscanf(fl, "%d %c %d %d", &rank[n], &type[n], &qp[n], &pic[n]) == 4) {
+        if (rank[n] < 0 || rank[n] >= MAXF || pic[n] < -1 || !strchr("IPBb", type[n])) die("bad frame list line", 0);
         n++;
     }
     fclose(fl);
     if (!n || type[0] != 'I') die("the frame list must open with an I", 0);
     for (int j = 0; j < n; j++) {  /* a permutation of 0..n-1: every picture read is coded once */
-        if (rank[j] >= n || held[rank[j]]) die("the frame list's ranks are not 0..n-1 once each", 0);
-        held[rank[j]] = (void *)1;
+        if (rank[j] >= n || seen[rank[j]]++) die("the frame list's ranks are not 0..n-1 once each", 0);
     }
-    memset(held, 0, sizeof held);
 
-    if (!fgets(hdr, sizeof hdr, stdin) || strncmp(hdr, "YUV4MPEG2", 9)) die("stdin is not y4m", 0);
-    for (t = strtok(hdr, " \n"); t; t = strtok(NULL, " \n")) {
-        if (*t == 'W') W = atoi(t + 1);
-        else if (*t == 'H') H = atoi(t + 1);
-        else if (*t == 'F') sscanf(t + 1, "%d:%d", &fn, &fd);
-        else if (*t == 'A') sscanf(t + 1, "%d:%d", &an, &ad);
-        else if (*t == 'C') { if (strncmp(t + 1, "420", 3)) die("y4m is not 4:2:0", 0); if (strstr(t, "p10")) depth = 10; else if (strstr(t, "p1")) die("y4m bit depth", 0); }
-    }
-    if (W < 16 || H < 16 || W % 2 || H % 2 || (depth == 10 && !hevc)) die("unsupported picture", 0);
+    if (!srcf || W < 16 || H < 16 || W % 2 || H % 2 || (depth != 8 && depth != 10) || (depth == 10 && !hevc)) die("unsupported picture", 0);
     size_t fsz = (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1);
-    if (!(raw = malloc(fsz))) die("alloc", 0);
+    struct stat sb;
+    int fdr = open(srcf, O_RDONLY);
+    if (fdr < 0 || fstat(fdr, &sb) || sb.st_size < (off_t)fsz) die("cannot read the source pictures", 0);
+    const unsigned char *raw = mmap(NULL, sb.st_size, PROT_READ, MAP_PRIVATE, fdr, 0);
+    if (raw == MAP_FAILED) die("cannot map the source pictures", 0);
+    for (int j = 0; j < n; j++)
+        if ((size_t)(pic[j] + 1) * fsz > (size_t)sb.st_size) die("the frame list names a picture past the source's end", 0);
 
     mfxLoader ld = MFXLoad();
     mfxConfig cfg = ld ? MFXCreateConfig(ld) : NULL;
@@ -204,15 +197,10 @@ int main(int argc, char **argv) {
     for (int j = 0; j <= n; j++) {  /* j == n: drain */
         mfxFrameSurface1 *s = NULL;
         if (j < n) {
-            while (nread <= rank[j]) {  /* read up to the picture now due; the ones before it wait in held */
-                if (!fgets(hdr, sizeof hdr, stdin) || strncmp(hdr, "FRAME", 5) || fread(raw, 1, fsz, stdin) != fsz) die("y4m ends early", 0);
-                need("GetSurfaceForEncode", MFXMemory_GetSurfaceForEncode(ses, &s));
-                need("Map", s->FrameInterface->Map(s, MFX_MAP_WRITE));
-                fill(s);
-                need("Unmap", s->FrameInterface->Unmap(s));
-                held[nread++] = s;
-            }
-            s = held[rank[j]];
+            need("GetSurfaceForEncode", MFXMemory_GetSurfaceForEncode(ses, &s));
+            need("Map", s->FrameInterface->Map(s, MFX_MAP_WRITE));
+            fill(s, pic[j] < 0 ? NULL : raw + (size_t)pic[j] * fsz);
+            need("Unmap", s->FrameInterface->Unmap(s));
             s->Data.FrameOrder = rank[j];
             ctl[j].FrameType = type[j] == 'I' ? MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF
                              : type[j] == 'P' ? MFX_FRAMETYPE_P | MFX_FRAMETYPE_REF
@@ -235,12 +223,13 @@ int main(int argc, char **argv) {
             }
             if (s || !sp) break;  /* draining: until the encoder has no more */
         }
-        if (s) { held[rank[j]] = NULL; s->FrameInterface->Release(s); }  /* the encoder holds its own reference */
+        if (s) s->FrameInterface->Release(s);  /* the encoder holds its own reference */
     }
     if (fclose(fo)) die("write", 0);
     MFXVideoENCODE_Close(ses);
     MFXClose(ses);
     MFXUnload(ld);
+    munmap((void *)raw, sb.st_size);
     vaTerminate(dpy);
     close(fdv);
     fprintf(stderr, "qsvenc: %d pictures in, %d access units out\n", n, naus);
