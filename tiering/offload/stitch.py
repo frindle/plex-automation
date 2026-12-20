@@ -1843,12 +1843,41 @@ AV1_SAME = ("seq_profile", "still_picture", "operating_point_idc", "max_frame_wi
 AV1_DV = b"\x04\xb5\x00\x3b"  # a metadata OBU of ITU-T T.35 type, country 0xB5, provider 0x003B: Dolby Vision's RPU
 
 
-def av1_seq_why(of: dict, nf: dict, uv=False) -> list:
+AV1_FIXED = {"uv": "separate_uv_delta_q", "sct": "screen_content_tools", "lr": "enable_restoration",
+             "oh": "order_hint_bits_minus_1", "grain": "film_grain_params_present"}
+
+
+def av1_seq_edits(of: dict, nf: dict) -> dict:
+    """the frame header rewrites (av1_uv_edit) under which frames written under header nf decode under of: fields
+    that only add or drop a bit or two of a frame header, never one of its tile data (so not the coding tools):
+    uv +1 insert diff_uv_delta / -1 delete it; sct delete allow_screen_content_tools (the original has no tools);
+    lr zero lr_type for that many planes; oh (bits of ours, bits of theirs) drop the high bits of order_hint;
+    grain append apply_grain 0"""
+    g = lambda f, k: f.get(k, 0)  # noqa: E731
+    if of.get("stop") or nf.get("stop"):
+        return {}
+    ed = {}
+    if g(of, "separate_uv_delta_q") != g(nf, "separate_uv_delta_q"):
+        ed["uv"] = g(of, "separate_uv_delta_q") - g(nf, "separate_uv_delta_q")
+    if g(of, "screen_content_tools") == 0 and g(nf, "screen_content_tools") == 2:
+        ed["sct"] = 1
+    if g(of, "enable_restoration") and not g(nf, "enable_restoration"):
+        ed["lr"] = 1 if of["mono_chrome"] else 3
+    if g(of, "enable_order_hint") and g(nf, "enable_order_hint") and g(of, "order_hint_bits_minus_1") < g(nf, "order_hint_bits_minus_1"):
+        ed["oh"] = (of["order_hint_bits_minus_1"] + 1, nf["order_hint_bits_minus_1"] + 1)  # 128 frames still tell before from after
+    if g(of, "film_grain_params_present") and not g(nf, "film_grain_params_present"):
+        ed["grain"] = 1
+    return ed
+
+
+def av1_seq_why(of: dict, nf: dict, fix=False) -> list:
     """the fields that keep frames written under sequence header nf from decoding under of; empty: they do.
-    uv: our frames get diff_uv_delta (av1_uv_edit), so a header of ours without separate_uv_delta_q will do"""
+    fix: our frames get the av1_seq_edits rewrites, so the fields those cover do not count (integer_mv: with no
+    screen content tools in the original, it is never read)"""
     stop = of.get("stop") or nf.get("stop")
-    return [stop] if stop else [k for k in AV1_SAME if of.get(k, 0) != nf.get(k, 0)
-                                and not (uv and k == "separate_uv_delta_q" and of[k] and not nf.get(k))]
+    ed = av1_seq_edits(of, nf) if fix else {}
+    skip = {AV1_FIXED[k] for k in ed} | ({"integer_mv"} if "sct" in ed else set())
+    return [stop] if stop else [k for k in AV1_SAME if of.get(k, 0) != nf.get(k, 0) and k not in skip]
 
 
 def av1_key_why(data: bytes):
@@ -1953,20 +1982,21 @@ def av1_fit(v, seq, tries, tmp, run=None):
                               0, 1.0, 2e6, 4e6, 4e6, [], out, frames=3))
                 m, pk = read_stream(out)
                 m.f.close()
-                w = _AV1_FIT[key] = av1_seq_why(v["av1"], av1_orig(m.tracks[m.vtrack]["private"], pk[0][3])[2])
+                nf = av1_orig(m.tracks[m.vtrack]["private"], pk[0][3])[2]
+                w = _AV1_FIT[key] = (av1_seq_why(v["av1"], nf, True), av1_seq_edits(v["av1"], nf))
             except (ToolError, OSError) as e:  # the encoder refused the settings, or the GPU is busy: the next try
-                w = ["the encode failed: %s" % str(e)[-120:]]
+                w = (["the encode failed: %s" % str(e)[-120:]], {})
             except (Unsupported, ValueError, IndexError) as e:  # what av1_ours catches on the same parse
-                w = [str(e) or "nothing encoded"]
+                w = ([str(e) or "nothing encoded"], {})
             finally:
                 _rm_quiet(out)
         # SVT-AV1 2.3 writes no frame that decodes once its header has separate_uv_delta_q (unequal chroma offsets):
         # its header without it does, with diff_uv_delta put into every frame (113 of the library's 117 AV1 files)
-        if not w or w == ["separate_uv_delta_q"] and v["av1"].get("separate_uv_delta_q"):
-            v.update(enc=enc, preset=preset, uv_bit=bool(w))
+        if not w[0]:
+            v.update(enc=enc, preset=preset, av1_ed=w[1])
             return None
-        whys.append("%s%s: %s%s" % (enc, " preset " + preset if preset else "", ", ".join(w[:4]),
-                                    " and %d more" % (len(w) - 4) if len(w) > 4 else ""))
+        whys.append("%s%s: %s%s" % (enc, " preset " + preset if preset else "", ", ".join(w[0][:4]),
+                                    " and %d more" % (len(w[0]) - 4) if len(w[0]) > 4 else ""))
     return "; ".join(whys)
 
 
@@ -1977,7 +2007,10 @@ def av1_ours(S, data: bytes, key: bool, private: bytes, uv=None) -> bytes:
     of = S.v["av1"]
     try:
         ob = split_obus(data)
-        w = (av1_seq_why(of, av1_orig(private, data)[2], uv is not None) or [av1_key_why(data)]) if key else [None]
+        nf = av1_orig(private, data)[2] if key else of
+        w = (av1_seq_why(of, nf, uv is not None) or [av1_key_why(data)]) if key else [None]
+        if key and not w[0] and uv is not None and av1_seq_edits(of, nf) != S.v["av1_ed"]:
+            w = ["the sequence header changed"]
         if any(av1_size_override(p, of) for t, _o, p in ob if t in (3, 6, 7)):
             w = ["a frame with its own size"]
     except (Unsupported, ValueError, IndexError) as e:
@@ -1987,7 +2020,7 @@ def av1_ours(S, data: bytes, key: bool, private: bytes, uv=None) -> bytes:
     if uv is not None:
         if uv[0] != len(data) or len(uv[1]) != len(ob):
             raise ToolError("ffmpeg's AV1 header trace does not match our block")
-        ob = [(t, av1_uv_edit(o, p, u) if t in (3, 6, 7) else o, p) for (t, o, p), u in zip(ob, uv[1])]
+        ob = [(t, av1_uv_edit(o, p, u, S.v["av1_ed"]) if t in (3, 6, 7) else o, p) for (t, o, p), u in zip(ob, uv[1])]
     return b"".join(o for t, o, _p in ob if t in (3, 4, 6, 7))
 
 
@@ -2026,20 +2059,48 @@ def av1_uv_plans(path) -> list:
     return [(n, [(o["type"], o["f"], o["last"] if o["end"] is None else o["end"]) for o in obs]) for n, obs in out]
 
 
-def av1_uv_edit(o: bytes, p: bytes, plan) -> bytes:
-    """frame (header) OBU o, payload p, with diff_uv_delta 0 after its Y DC delta: what a header with
-    separate_uv_delta_q reads there and ours did not write. U and V keep the same deltas: the same picture"""
+def av1_uv_edit(o: bytes, p: bytes, plan, ed=None) -> bytes:
+    """frame (header) OBU o, payload p, rewritten by ed (av1_seq_edits; default: diff_uv_delta 0 after the Y DC
+    delta, what a header with separate_uv_delta_q reads there and ours did not write; U and V keep the same
+    deltas: the same picture). A bit at a time on the traced positions, then the byte alignment or trailing bits"""
     t, f, end = plan
-    if "delta_q_u_dc.delta_coded" not in f:
-        if f.get("show_existing_frame", (0, 0))[1] == 1:  # no quantization of its own
-            return o
+    ed = ed or {"uv": 1}
+    if f.get("show_existing_frame", (0, 0))[1] == 1:  # no header fields of its own
+        return o
+    if "base_q_idx" not in f:
         raise ToolError("ffmpeg's AV1 header trace did not read a frame header of ours")
-    ins, val = f["delta_q_u_dc.delta_coded"]
     b = "".join(format(x, "08b") for x in p)
     k = -(-end // 8)
-    if b[ins:ins + 1] != str(val) or (b[end:8 * k].strip("0") if t == 6 else b[end:] != "1".ljust(len(b) - end, "0")):
+    if t == 6 and b[end:8 * k].strip("0") or t != 6 and b[end:] != "1".ljust(len(b) - end, "0"):
         raise ToolError("ffmpeg's AV1 header trace does not fit a frame header of ours")
-    h = b[:ins] + "0" + b[ins:end] + ("" if t == 6 else "1")
+
+    def at(name, n=1):  # where a field is, once its bits are the ones the trace read
+        if name not in f or n and b[f[name][0]:f[name][0] + n] != format(f[name][1], "0%db" % n):
+            raise ToolError("ffmpeg's AV1 header trace does not fit a frame header of ours")
+        return f[name]
+    ops = []  # (bit, bits dropped, bits put in)
+    if ed.get("uv") == 1:
+        ops.append((at("delta_q_u_dc.delta_coded")[0], 0, "0"))
+    if ed.get("uv") == -1:
+        ops.append((at("diff_uv_delta")[0], 1, ""))
+        if at("diff_uv_delta")[1]:
+            raise ToolError("a frame with chroma quantizer offsets of its own")
+    if ed.get("sct"):
+        ops.append((at("allow_screen_content_tools")[0], 1, ""))
+        if at("allow_screen_content_tools")[1]:
+            raise ToolError("a frame with screen content tools")
+    if ed.get("lr"):
+        ops.append((at("tx_mode", 0)[0], 0, "00" * ed["lr"]))  # lr_params end where read_tx_mode starts
+    if ed.get("oh"):
+        if any(n.startswith("ref_order_hint") for n in f):
+            raise ToolError("an error resilient frame of ours")
+        ops.append((at("order_hint", ed["oh"][1])[0], ed["oh"][1] - ed["oh"][0], ""))
+    if ed.get("grain") and (at("show_frame")[1] or f.get("showable_frame", (0, 0))[1]):
+        ops.append((end, 0, "0"))  # film_grain_params end the header
+    h = b[:end]
+    for pos, drop, put in sorted(ops, reverse=True):
+        h = h[:pos] + put + h[pos + drop:]
+    h += "" if t == 6 else "1"
     h += "0" * (-len(h) % 8)
     q = int(h, 2).to_bytes(len(h) // 8, "big") + (p[k:] if t == 6 else b"")
     return o[:1 + (o[0] >> 2 & 1)] + leb128(len(q)) + q
@@ -3631,7 +3692,7 @@ def plan(a, rep, work):
                     "no AV1 encoder here writes the original's sequence header (%s)" % why)
             enc, keep_ps, ps_est = v["enc"], seq + meta, 0
             strat[vtn]["notes"].append("the original's sequence header (%s%s)" % (" preset ".join(filter(None, (enc, v["preset"]))),
-                                                                                ", diff_uv_delta added" * v["uv_bit"]))
+                                                                                ", frame headers rewritten: %s" % ", ".join(AV1_FIXED[k] for k in v["av1_ed"]) if v["av1_ed"] else ""))
         elif enc != "libx264":
             pid = pick_ps_ids(vt["codec"], pv["nals"])
         if enc in ("libx265", "hevc_nvenc", "hevc_qsv"):
@@ -3748,7 +3809,7 @@ def vpackets(S, path, slots):
     m2, pk = read_stream(path)
     if S.vt["codec"] == "V_AV1":
         pre, ours = S.keep_ps, [x for x in pk if x[0] == m2.vtrack]
-        uv = av1_uv_plans(path) if S.v.get("uv_bit") else [None] * len(ours)
+        uv = av1_uv_plans(path) if S.v.get("av1_ed") else [None] * len(ours)
         if len(uv) != len(ours):
             raise ToolError("ffmpeg's AV1 header trace has %d packets, our encode %d" % (len(uv), len(ours)))
         vs = [(ts_, key, av1_ours(S, data, key, m2.tracks[m2.vtrack]["private"], u))

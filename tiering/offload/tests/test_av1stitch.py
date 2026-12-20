@@ -222,6 +222,56 @@ def test_av1_fit_takes_the_first_encoder_that_writes_the_header(tmp_path, monkey
         "av1_nvenc: the encode failed: ffmpeg failed: no capable devices found; libsvtav1 preset 10: enable_restoration")
 
 
+def _hdr(fields):
+    """a frame header's [(name, value, width)] as (bit string, the trace's {name: (bit, value)}, end bit)"""
+    f, pos = {}, 0
+    for n, v, w in fields:
+        f.setdefault(n, (pos, v))
+        pos += w
+    return "".join(format(v, "0%db" % w) for _n, v, w in fields), f, pos
+
+
+def test_a_quick_sync_frame_header_is_rewritten_to_the_originals_syntax_bit_for_bit():
+    """ours: diff_uv_delta, allow_screen_content_tools, an 8 bit order_hint and no lr_params or apply_grain; the
+    original's header (no tools bit, 7 bit order_hint, restoration off for 3 planes, film grain off) reads them the other way"""
+    head = lambda sct, oh, uv, lr, grain: [  # noqa: E731
+        ("show_existing_frame", 0, 1), ("frame_type", 1, 2), ("show_frame", 1, 1), ("error_resilient_mode", 0, 1),
+        ("disable_cdf_update", 0, 1)] + sct + [("frame_size_override_flag", 0, 1), ("order_hint", 0xA5 & oh[0], oh[1]),
+        ("base_q_idx", 100, 8), ("delta_q_y_dc.delta_coded", 0, 1)] + uv + [
+        ("delta_q_u_dc.delta_coded", 0, 1), ("delta_q_u_ac.delta_coded", 0, 1)] + lr + [
+        ("tx_mode", 1, 1), ("reduced_tx_set", 1, 1)] + grain
+    ed = {"uv": -1, "sct": 1, "lr": 3, "oh": (7, 8), "grain": 1}
+    ours = head([("allow_screen_content_tools", 0, 1)], (255, 8), [("diff_uv_delta", 0, 1)], [], [])
+    want = head([], (127, 7), [], [("lr_type", 0, 2)] * 3, [("apply_grain", 0, 1)])
+    tiles = b"\x12\x34\x56"
+    for t in (6, 3):
+        b, f, end = _hdr(ours)
+        pad = lambda x: x + "0" * (-len(x) % 8)  # noqa: E731
+        p = int(pad(b) if t == 6 else pad(b + "1"), 2).to_bytes(-(-(end + (t == 3)) // 8), "big") + (tiles if t == 6 else b"")
+        w = _hdr(want)[0]
+        q = int(pad(w) if t == 6 else pad(w + "1"), 2).to_bytes(-(-(len(w) + (t == 3)) // 8), "big") + (tiles if t == 6 else b"")
+        assert st.av1_uv_edit(_obu(t, p), p, (t, f, end), ed) == _obu(t, q)
+        for name in ("sct", "uv"):  # a frame that uses what the original lacks cannot be rewritten
+            bad = [(n, 1 if n in ("allow_screen_content_tools", "diff_uv_delta") else v, w) for n, v, w in ours]
+            b2, f2, e2 = _hdr(bad)
+            p2 = int(pad(b2) if t == 6 else pad(b2 + "1"), 2).to_bytes(-(-(e2 + (t == 3)) // 8), "big")
+            with pytest.raises(st.ToolError, match="a frame with"):
+                st.av1_uv_edit(_obu(t, p2), p2, (t, f2, e2), {name: -1 if name == "uv" else 1})
+
+
+def test_the_rewrites_a_header_needs_are_the_fields_that_only_change_frame_header_syntax():
+    ours = st.av1_seq_fields(_seq())
+    ours.update(separate_uv_delta_q=1, order_hint_bits_minus_1=7, integer_mv=0)
+    orig = dict(ours, screen_content_tools=0, integer_mv=2, enable_restoration=1, film_grain_params_present=1,
+                separate_uv_delta_q=0, order_hint_bits_minus_1=6)
+    assert st.av1_seq_edits(orig, ours) == {"uv": -1, "sct": 1, "lr": 3, "oh": (7, 8), "grain": 1}
+    assert st.av1_seq_why(orig, ours, True) == [] and len(st.av1_seq_why(orig, ours)) == 6
+    # tools whose symbols are in the tile data cannot be rewritten: they stay the reason
+    assert st.av1_seq_why(dict(orig, enable_filter_intra=1, enable_masked_compound=1), ours, True) == [
+        "enable_filter_intra", "enable_masked_compound"]
+    assert st.av1_seq_edits(dict(orig, order_hint_bits_minus_1=9), ours).get("oh") is None  # a wider order_hint is not ours to make
+
+
 # ---------------------------------------------------------------- real rebuilds with ffmpeg
 
 W, H, FPS, DUR, T0, LEN = 320, 180, 24, 18, 13, 3  # the donor is lined up by 10 s of sound before the gap
@@ -371,7 +421,8 @@ def test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release(av1_ffmpe
     assert sum(gap) / len(gap) >= 29 and min(gap) >= 25, (sum(gap) / len(gap), min(gap))
 
 
-def test_an_av1_file_no_encoder_here_matches_stays_local(av1_ffmpeg, tmp_path):
+def test_an_av1_file_no_encoder_here_matches_stays_local(av1_ffmpeg, tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})  # rav1e's header needs only rewrites, which libaom's frames now take
     if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
         pytest.skip("no librav1e")
     orig = str(tmp_path / "rav1e.mkv")
@@ -382,7 +433,8 @@ def test_an_av1_file_no_encoder_here_matches_stays_local(av1_ffmpeg, tmp_path):
     assert "separate_uv_delta_q" in why and "libaom-av1: " in why and "libsvtav1 preset 2: " in why
 
 
-def test_an_av1_original_no_encoder_here_matches_is_refused_for_every_release(av1_ffmpeg, tmp_path):
+def test_an_av1_original_no_encoder_here_matches_is_refused_for_every_release(av1_ffmpeg, tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})  # rav1e's header needs only rewrites, which libaom's frames now take
     # OrigRefuse: the live stitch does not retry it nor try the next release (no release changes the original's header)
     if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
         pytest.skip("no librav1e")
