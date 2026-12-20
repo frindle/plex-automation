@@ -5,8 +5,9 @@
  *
  * src:   decoded pictures, NV12 (8-bit) or P010 (HEVC Main 10) back to back, w x h each, as ffmpeg's rawvideo writes
  *        them: no conversion on the way in, and any picture can be read by any number of passes.
- * list:  the pictures in DECODE order, one line each: <display rank> <I|P|B|b> <QP> <src picture, -1 flat grey>
- *        I an IDR, P, B a B other pictures refer to, b a B nothing refers to. QP is the slice QP (the x264/x265
+ * list:  the pictures in DECODE order, one line each: <display rank> <I|i|P|B|b> <QP> <src picture, -1 flat grey>
+ *        I an IDR, i an I that is not (a sync sample inside the GOP: pictures after it may refer to ones before it),
+ *        P, B a B other pictures refer to, b a B nothing refers to. QP is the slice QP (the x264/x265
  *        qpfile scale): for 10-bit the API counts from -12, so 12 is added here. The src picture is the one that
  *        rank shows: frozen and repeated pictures name the same one, so no caller touches a pixel.
  * out:   the Annex-B stream, one access unit per picture, in the list's order.
@@ -111,7 +112,7 @@ int main(int argc, char **argv) {
     FILE *fl = fopen(argv[1], "r");
     if (!fl) die("cannot open the frame list", 0);
     while (n < MAXF && fscanf(fl, "%d %c %d %d", &rank[n], &type[n], &qp[n], &pic[n]) == 4) {
-        if (rank[n] < 0 || rank[n] >= MAXF || pic[n] < -1 || !strchr("IPBb", type[n])) die("bad frame list line", 0);
+        if (rank[n] < 0 || rank[n] >= MAXF || pic[n] < -1 || !strchr("IiPBb", type[n])) die("bad frame list line", 0);
         n++;
     }
     fclose(fl);
@@ -203,6 +204,7 @@ int main(int argc, char **argv) {
             need("Unmap", s->FrameInterface->Unmap(s));
             s->Data.FrameOrder = rank[j];
             ctl[j].FrameType = type[j] == 'I' ? MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF
+                             : type[j] == 'i' ? MFX_FRAMETYPE_I | MFX_FRAMETYPE_REF
                              : type[j] == 'P' ? MFX_FRAMETYPE_P | MFX_FRAMETYPE_REF
                              : type[j] == 'B' ? MFX_FRAMETYPE_B | MFX_FRAMETYPE_REF : MFX_FRAMETYPE_B;
             ctl[j].QP = (qp[j] < 1 ? 1 : qp[j] > 51 ? 51 : qp[j]) + (depth - 8) * 6;  /* 0 would mean "the stream's QP" */
