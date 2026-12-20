@@ -848,8 +848,8 @@ class MkvLayout:
 
     @property
     def cue_refs(self):
-        if self._cue_src is not None:
-            self._cue_refs, self._cue_src = cue_refs(*self._cue_src[:2], lenient=self._cue_src[2]), None
+        if (src := self._cue_src) is not None:  # one read: livestitch threads share this object
+            self._cue_refs, self._cue_src = cue_refs(*src[:2], lenient=src[2]), None
         return self._cue_refs
 
     def vcues(self):
