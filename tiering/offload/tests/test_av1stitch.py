@@ -222,6 +222,22 @@ def test_av1_fit_takes_the_first_encoder_that_writes_the_header(tmp_path, monkey
         "av1_nvenc: the encode failed: ffmpeg failed: no capable devices found; libsvtav1 preset 10: enable_restoration")
 
 
+def test_av1_fit_probe_picture_carries_the_originals_color_tags(tmp_path, monkeypatch):
+    """lab 2414: av1_qsv at 4K p010 wrote nothing while the blank picture was untagged and -colorspace said bt2020nc"""
+    monkeypatch.setattr(st, "_AV1_FIT", {})
+    seq, cmds = _obu(1, _seq()), []
+    monkeypatch.setattr(st, "read_stream", lambda path: (SimpleNamespace(f=SimpleNamespace(close=lambda: None), vtrack=1,
+                                                          tracks={1: {"private": b""}}), [(1, 0.0, True, _obu(1, _seq()) + KEY, None)]))
+    v = dict(enc="libsvtav1", preset=None, w=3840, h=2160, fps="24000/1001", pix_fmt="yuv420p10le", hdr={}, av1=st.av1_seq_fields(seq[2:]),
+             primaries="bt2020", trc="smpte2084", space="bt2020nc", range="tv")
+    monkeypatch.setattr(st, "hw_dec", lambda: [])
+    st.av1_fit(v, seq, [("av1_qsv", None)], lambda n: str(tmp_path / n), run=cmds.append)
+    c = cmds[0]
+    assert c[c.index("-i") + 1] == ("color=s=3840x2160:r=24000/1001,setparams=color_primaries=bt2020:color_trc=smpte2084:"
+                                    "colorspace=bt2020nc:range=tv")
+    assert c[c.index("-colorspace") + 1] == "bt2020nc"
+
+
 def _hdr(fields):
     """a frame header's [(name, value, width)] as (bit string, the trace's {name: (bit, value)}, end bit)"""
     f, pos = {}, 0

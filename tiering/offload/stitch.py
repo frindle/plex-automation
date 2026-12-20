@@ -1975,10 +1975,16 @@ def av1_fit(v, seq, tries, tmp, run=None):
             continue
         key = (seq, v["w"], v["h"], v["pix_fmt"], enc, preset)
         w, out = _AV1_FIT.get(key), tmp("av1_probe.mkv")
+        # the blank picture carries the original's color tags, as its decoded frames do: on GPU frames ffmpeg cannot
+        # convert an untagged picture to the -colorspace video_cmd asks for (lab 2414: bt2020nc, EINVAL at 4K p010)
+        tags = ":".join("%s=%s" % (n, v[k]) for n, k in (("color_primaries", "primaries"), ("color_trc", "trc"),
+                                                          ("colorspace", "space"), ("range", "range"))
+                        if v.get(k) not in (None, "unknown"))
         if w is None:
             try:
                 run(video_cmd(dict(v, enc=enc, preset=preset, pre_vf=None, post_vf=None, fit=None),
-                              ["-f", "lavfi", "-i", "color=s=%dx%d:r=%s" % (v["w"], v["h"], v["fps"])],
+                              ["-f", "lavfi", "-i", "color=s=%dx%d:r=%s" % (v["w"], v["h"], v["fps"])
+                               + (",setparams=" + tags if tags else "")],
                               0, 1.0, 2e6, 4e6, 4e6, [], out, frames=3))
                 m, pk = read_stream(out)
                 m.f.close()
