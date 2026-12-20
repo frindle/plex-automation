@@ -4779,6 +4779,11 @@ def add_meta(data: bytes, n: int, meta, hevc: bool = True, strip: bool = False) 
     typ = (lambda x: (x[0] >> 1) & 0x3F) if hevc else (lambda x: x[0] & 0x1F)  # noqa: E731
     sei, rpu = [m for m in meta if typ(m) != 62], [m for m in meta if typ(m) == 62]
     nals = [y for x in split_nals(data, n) if (y := drop_a53(x, hevc) if strip else x) is not None]
+    # the encoder writes the donor frame's mastering display / light level at its keyframes: ours (the original's) replace them
+    if hevc and (st := {t for m in sei for t, _p in sei_msgs(m, True)} & {137, 144}):
+        nals = [x if not (ms := sei_msgs(x, True)) or not any(t in st for t, _p in ms) else
+                sei_nal(keep, x[:2]) if (keep := [(t, p) for t, p in ms if t not in st]) else None for x in nals]
+        nals = [x for x in nals if x is not None]
     k = next((i for i, x in enumerate(nals) if x and (typ(x) < 32 if hevc else 1 <= typ(x) <= 5)), len(nals))
     return length_prefixed(nals[:k] + sei + nals[k:] + rpu, n)
 

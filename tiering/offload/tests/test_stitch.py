@@ -2601,3 +2601,13 @@ def test_the_static_note_goes_when_the_rebuilt_pictures_carry_it():
     hdr = dict(master="G(1,2)B(3,4)R(5,6)WP(7,8)L(9,1)", cll="1,2", dv=False, hdr10plus=False)
     assert any("static" in x for x in st.loses_text(1, {}, None, {"enc": "hevc_qsv"}, hdr))
     assert not any("static" in x for x in st.loses_text(1, {}, None, {"enc": "hevc_qsv"}, dict(hdr, master=None, cll=None)))
+
+
+def test_add_meta_replaces_the_encoders_mastering_display_with_the_originals():
+    ours = st.static_sei(dict(master="G(1,2)B(3,4)R(5,6)WP(7,8)L(9,1)", cll="1,2"))
+    enc_md = st.sei_nal([(137, bytes(24)), (5, b"x" * 16)], b"\x4e\x01")  # the encoder's, with another message
+    enc_cll = st.sei_nal([(144, b"\x00\x09\x00\x09")], b"\x4e\x01")
+    sl = b"\x26\x01\xaf"  # an IDR slice
+    au = st.length_prefixed([enc_md, enc_cll, sl], 4)
+    got = list(st.split_nals(st.add_meta(au, 4, [ours]), 4))
+    assert got == [st.sei_nal([(5, b"x" * 16)], b"\x4e\x01"), ours, sl]
