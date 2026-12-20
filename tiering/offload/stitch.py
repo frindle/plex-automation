@@ -4276,7 +4276,7 @@ def _is_hdr10plus_sei(nal: bytes) -> bool:
 def own_meta(orig, vcues, vtn, A, nal_len, back=4, B=None):
     """[HDR10+ SEI NAL, Dolby Vision RPU NAL] (the ones the original has, bytes as it wrote them): what every rebuilt
     picture carries when the donor cannot give its own, so a Dolby Vision screen stays in its mode. The last seen in the
-    `back` cue intervals before A; a kind not found there (those bytes can be lost with the stretch) is the first one
+    `back` cue intervals before A; when none is found there (those bytes can be lost with the stretch), the first ones
     in the `back` intervals from B, then in the file's first `back` intervals"""
     # shortcut: the repeat (RPU levels and HDR10+ curves are per scene) is only the fallback, for a donor that is not
     # the same kind, size and format or lacks a picture's metadata (donor_meta); a long gap then shows one scene's levels
@@ -4294,7 +4294,7 @@ def own_meta(orig, vcues, vtn, A, nal_len, back=4, B=None):
     pos = [p for p in ps if p < A][-back:]
     have = scan(pos[0], A, False) if pos else {}
     for lo_i in ([k for k, p in enumerate(ps) if B is not None and p >= B][:1] if B is not None else []) + [0]:
-        if len(have) == 2 or not ps:
+        if have or not ps:  # one kind found before A: the file lacks the other; reading more (4K: ~100 MB a pass) finds nothing
             break
         hi = ps[lo_i + back] if lo_i + back < len(ps) else orig.end
         have = {**scan(ps[lo_i], hi, True), **have}

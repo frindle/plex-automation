@@ -911,3 +911,12 @@ def test_own_meta_falls_back_to_the_files_head_without_b():
     head = (1, 0, True, st.length_prefixed([bytes([1 << 1, 1, 0]), _RPU(5)], 4), 0)
     orig = SimpleNamespace(end=10**9, clusters=lambda a, b, strict=False: [(0, 0, 0, [head if a == 0 and b < 100 else pic])])
     assert st.own_meta(orig, [(0, 0), (1, 50), (2, 60)], 1, 100, 4, back=2) == [_RPU(5)]
+
+
+def test_own_meta_reads_nothing_past_a_once_one_kind_is_found_before_it():
+    """a profile 8 file without HDR10+: its RPU before A is enough; no read after B or of the head"""
+    pic = (1, 0, True, st.length_prefixed([bytes([1 << 1, 1, 0]), _RPU(9)], 4), 0)
+    reads = []
+    orig = SimpleNamespace(end=10**9, clusters=lambda a, b, strict=False: reads.append((a, b)) or [(0, 0, 0, [pic])])
+    assert st.own_meta(orig, [(0, 0), (1, 50), (2, 200), (3, 250)], 1, 100, 4, back=2, B=200) == [_RPU(9)]
+    assert reads == [(0, 100)]
