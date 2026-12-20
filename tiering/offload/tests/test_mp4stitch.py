@@ -558,13 +558,17 @@ def test_quick_sync_orders_are_the_original_x264_ones_for_regular_gops():
     assert m4._qsv_mode(9, 3, [0, 4, 3, 1, 2, 8, 5, 6, 7]) is None
 
 
-def test_the_gpu_gate_passes_only_gops_quick_sync_can_order():
+def test_the_gpu_gate_passes_only_gops_quick_sync_can_order(monkeypatch):
     def lay(cts):
         return SimpleNamespace(cts=cts, offs=cts, sync=[0], syncset={0})
+    monkeypatch.setattr(m4.shutil, "which", lambda n: None)  # ffmpeg's encoder (deploy 42 in the container: qsvenc is there)
     assert m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 8, 6, 5, 7]), 0) is None  # pyramid, whole mini-GOPs
     assert m4._gpu_gop_why(lay([0, 3, 1, 2, 6, 4, 5, 7]), 0) is None  # two B and a short last mini-GOP
     assert "Quick Sync cannot make" in m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 6, 5]), 0)  # adaptive: a mini-GOP of 2 after one of 4
     assert "Quick Sync cannot make" in m4._gpu_gop_why(lay([2, 0, 1, 5, 3, 4]), 0)  # leading pictures before the sync sample
+    monkeypatch.setattr(m4.shutil, "which", lambda n: "/usr/local/bin/qsvenc" if n == "qsvenc" else None)
+    assert m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 6, 5]), 0) is None  # qsvenc takes every picture's type and place
+    assert "Quick Sync cannot code" in m4._gpu_gop_why(lay([2, 0, 1, 5, 3, 4]), 0)  # leading pictures stay local
 
 
 def test_access_units_split_on_first_slices_when_the_encoder_writes_no_delimiters():
