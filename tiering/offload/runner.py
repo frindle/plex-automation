@@ -259,6 +259,7 @@ class Config:
     only_paths: frozenset = frozenset()  # empty: no allowlist; else only these may be demoted
     only_unset: bool = False  # TIERING_ONLY_PATHS blank or missing: demotes refused (`all` lifts the limit)
     only_spec: str = ""  # "@file" form of TIERING_ONLY_PATHS: re-read at the start of each pass
+    mp4_remux: bool = False  # TIERING_MP4_REMUX=1: an MP4 is remuxed to MKV (mp4remux.py) before its offload
     max_bg_reads: int = bgreads.DEFAULT_MAX  # TIERING_MAX_BG_READS: whole-file remote reads per rolling 20 h
     orphan_grace_days: float = 7.0  # 0 turns the orphan stub cleanup off
     nzb_dir: str = ""  # TIERING_NZB_DIR: the NZB archive; "nzb" beside the database when empty
@@ -342,6 +343,7 @@ class Config:
             only_unset=not (e.get("TIERING_ONLY_PATHS") or "").strip(),
             only_spec=(e.get("TIERING_ONLY_PATHS") or "").strip()
             if (e.get("TIERING_ONLY_PATHS") or "").strip().startswith("@") else "",
+            mp4_remux=(e.get("TIERING_MP4_REMUX") or "").strip() == "1",
             max_bg_reads=bgreads.max_from_env(e),
             nzb_dir=e.get("TIERING_NZB_DIR") or os.path.join(
                 os.path.dirname(os.path.abspath(db)), "nzb"),
@@ -4893,6 +4895,27 @@ class Runner:
             return True
         return bool(loc and loc.get("queued"))
 
+    def _mp4_remux(self, db, row, disk, n) -> bool:
+        """TIERING_MP4_REMUX: a movie that is an MP4 is swapped for a lossless MKV (mp4remux.py). True: the
+        row was handled this pass (remuxed: offloaded as an MKV on the next pass; skipped or refused: unchanged)."""
+        if not self.cfg.mp4_remux or row.get("kind") == "episode" or row.get("season") is not None:
+            return False
+        from . import mp4remux, mp4stitch, notify as notify_mod
+        try:
+            if not mp4stitch.is_mp4(disk):
+                return False
+        except OSError:
+            return False
+        what, why = mp4remux.remux_row(db, row, disk, state=self.state, plex_idle=self._plex_idle,
+                                       notify=notify_mod.notify_from_env())
+        log.info("mp4 remux %s: %s%s", row["id"], what, f" ({why})" if what != "remuxed" else "")
+        if what == "remuxed":  # tried again this night, as an MKV
+            with self.mu:
+                if row["id"] in n.get("tried", []):
+                    n["tried"].remove(row["id"])
+                self._save_night()
+        return True
+
     def _demote_inner(self, db, id, now):
         cfg, st = self.cfg, self.state
         n = self._tonight(now)
@@ -4929,6 +4952,8 @@ class Runner:
                 return
             if os.path.islink(disk) or ls.st_nlink != 1:
                 log.info("demote %s skipped: L is a symlink or has other hardlinks", id)
+                return
+            if self._mp4_remux(db, row, disk, n):
                 return
             why = self.deps.rebuild_blockers(disk) if self.deps.rebuild_blockers else None
             if why:
