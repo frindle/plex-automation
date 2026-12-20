@@ -2149,7 +2149,7 @@ def test_the_dolby_vision_record_of_an_mkv_video_track_is_read(tmp_path):
 
 
 @pytest.mark.parametrize("codec,profile,compat,why", [
-    ("V_MPEGH/ISO/HEVC", 5, 0, "Dolby Vision profile 5 only"),
+    ("V_MPEGH/ISO/HEVC", 5, 0, None),   # its RPUs are copied picture by picture from the donor
     ("V_MPEGH/ISO/HEVC", 8, 1, None),   # HDR10 base: a screen without Dolby Vision shows it
     ("V_MPEGH/ISO/HEVC", 8, 4, None),
     ("V_MPEGH/ISO/HEVC", 7, 6, None),
@@ -2167,7 +2167,7 @@ def test_rebuild_blockers_refuses_dolby_vision_a_rebuilt_stretch_cannot_carry(tm
 def test_profile_8_with_compatibility_id_0_goes_with_a_pq_bt2020_base(tmp_path, monkeypatch):
     colour = st.element(0x55B0, st.element(0x55BA, st.uint(16)) + st.element(0x55BB, st.uint(9)))
     monkeypatch.setattr(st, "_mkv_gpu_blocker", lambda vt: None)
-    for profile, extra, why in ((8, colour, None), (8, b"", "Dolby Vision profile 8 only"), (5, colour, "Dolby Vision profile 5 only")):
+    for profile, extra, why in ((8, colour, None), (8, b"", "Dolby Vision profile 8 only"), (5, colour, None)):
         p = str(tmp_path / ("dv%d%d.mkv" % (profile, len(extra))))
         make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", profile, 0, colour=extra) + _track(2, 2, "A_OPUS", ch=2))
         got = st.rebuild_blockers(p)
@@ -2180,6 +2180,39 @@ def test_the_vui_colour_description_is_read():
     assert st._vui_colour(st.Bits(int(bits + "0" * (-len(bits) % 8), 2).to_bytes((len(bits) + 7) // 8, "big"))) == (9, 16)
     assert st._vui_colour(st.Bits(b"\x00")) is None
     assert st.base_colour({"colour": (1, 1)}) == (1, 1)
+
+
+def test_the_other_carriers_still_refuse_profile_5():
+    assert st.dv_blocker("V_MPEGH/ISO/HEVC", (5, 0)).startswith("Dolby Vision profile 5 only")  # mp4stitch's call
+    assert st.dv_blocker("V_MPEGH/ISO/HEVC", (5, 0), carry=True) is None
+    assert st.dv_blocker("V_AV1", (5, 0), carry=True).startswith("Dolby Vision profile 5 only")
+
+
+def _p5(profile=5, compat=0):
+    return {"side_data_list": [{"dv_profile": profile, "dv_bl_signal_compatibility_id": compat}]}
+
+
+@pytest.mark.parametrize("rv,why", [
+    (dict(_p5(), width=3840, height=2160, pix_fmt="yuv420p10le"), None),
+    (dict(_p5(8, 1), width=3840, height=2160, pix_fmt="yuv420p10le"), "without profile 5 RPUs"),
+    (dict(_p5(8, 0), width=3840, height=2160, pix_fmt="yuv420p10le"), "without profile 5 RPUs"),
+    ({"width": 3840, "height": 2160, "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084"}, "without profile 5 RPUs"),
+    (dict(_p5(), width=1920, height=1080, pix_fmt="yuv420p10le"), "not our size"),
+    (dict(_p5(), width=3840, height=2160, pix_fmt="yuv420p"), "not our size"),
+])
+def test_a_profile_5_original_takes_a_profile_5_donor_of_its_size_only(rv, why):
+    ovs = dict(_p5(), pix_fmt="yuv420p10le")
+    if why:
+        with pytest.raises(st.Refuse, match=why):
+            st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (3840, 2160), ovs, rv, {})
+    else:
+        assert st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (3840, 2160), ovs, rv, {}) == {}
+
+
+def test_a_profile_5_donor_for_an_hdr10_original_is_still_refused():
+    rv = dict(_p5(), width=3840, height=2160, pix_fmt="yuv420p10le")
+    with pytest.raises(st.Refuse, match="Dolby Vision profile 5 only"):
+        st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (3840, 2160), {"color_transfer": "smpte2084", "pix_fmt": "yuv420p10le"}, rv, {})
 
 
 def test_rebuild_blockers_refuses_a_profile_5_mp4(monkeypatch):
@@ -2236,6 +2269,46 @@ def test_vpackets_carries_the_metadata_into_every_access_unit_and_not_into_the_s
     assert [list(st.split_nals(d, 4)) for _t, _k, d in out] == [[HDRP, SLICE, RPU]] * 2
     S.meta = []
     assert [list(st.split_nals(d, 4)) for _t, _k, d in st.vpackets(S, "x", [0, 40])] == [[SLICE]] * 2
+
+
+def test_donor_rpus_are_matched_by_display_time_with_the_donors_offset(tmp_path):
+    au = lambda *n: st.length_prefixed(list(n), 4)  # noqa: E731
+    p = str(tmp_path / "d.mkv")
+    make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 5, 0) + _track(2, 2, "A_EAC3", ch=6), vdata=au(SLICE, RPU))
+    m = st.MkvLayout(p)
+    try:
+        # the donor's pictures sit at 0, 2, 4, 6 s; ours at donor time minus 0.5 s
+        got = st.donor_rpus(m, {1500: 2.0, 3500: 4.0})
+        assert got == {1500: RPU, 3500: RPU}
+        with pytest.raises(st.Refuse, match="no Dolby Vision RPU for 1 of 2"):
+            st.donor_rpus(m, {1: 2.0, 2: 3.0})   # no picture at 3 s
+    finally:
+        m.f.close()
+    q = str(tmp_path / "n.mkv")
+    make_mkv(q, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 5, 0) + _track(2, 2, "A_EAC3", ch=6), vdata=au(SLICE))
+    m = st.MkvLayout(q)
+    try:
+        with pytest.raises(st.Refuse, match="no Dolby Vision RPU for 1 of 1"):
+            st.donor_rpus(m, {1: 2.0})
+    finally:
+        m.f.close()
+    with pytest.raises(st.Refuse, match="cannot be read"):
+        st.donor_rpus(None, {1: 2.0})
+
+
+def test_vpackets_puts_each_pictures_own_rpu_last_in_its_access_unit(monkeypatch):
+    from types import SimpleNamespace
+    hvcc = bytes(21) + bytes([3, 0])
+    r = lambda i: bytes([62 << 1, 1]) + b"rpu%d" % i  # noqa: E731
+    # our encode's decode order is I P B (pts 0, 80, 40 ms); the target slots are 0, 40, 80 in display order
+    pk = [(1, 0.0, True, st.length_prefixed([SLICE], 4), None), (1, 0.08, False, st.length_prefixed([SLICE], 4), None),
+          (1, 0.04, False, st.length_prefixed([SLICE], 4), None)]
+    m2 = SimpleNamespace(tracks={1: {"private": hvcc}}, vtrack=1)
+    monkeypatch.setattr(st, "read_stream", lambda path: (m2, pk))
+    S = SimpleNamespace(vt={"codec": "V_MPEGH/ISO/HEVC"}, nal_len=4, keep_ps=b"", pid=None, meta=[],
+                        rpus={0: r(0), 40: r(1), 80: r(2)})
+    out = st.vpackets(S, "x", [0, 40, 80])
+    assert [(t, list(st.split_nals(d, 4))) for t, _k, d in out] == [(0, [SLICE, r(0)]), (80, [SLICE, r(2)]), (40, [SLICE, r(1)])]
 
 
 def test_the_missing_notes_go_when_the_metadata_is_carried():
