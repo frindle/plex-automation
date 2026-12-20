@@ -2578,3 +2578,36 @@ def test_an_own_sps_qsv_stretch_reorders_no_deeper_than_the_original(monkeypatch
     st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0, lambda n: "/w/" + n,
                  notes, run=run, gpu=None)
     assert len(cmds) == n and v["bf"] == 0  # the fit is kept per original shape: no second probe
+
+
+def test_static_sei_holds_the_mastering_display_and_light_level_messages():
+    hdr = dict(master="G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)", cll="1000,400")
+    nal = st.static_sei(hdr)
+    assert nal[:2] == b"\x4e\x01"
+    assert st.sei_msgs(nal, True) == [
+        (137, b"".join(x.to_bytes(2, "big") for x in (
+            13250, 34500, 7500, 3000, 34000, 16000, 15635, 16450)) + (10000000).to_bytes(4, "big") + (1).to_bytes(4, "big")),
+        (144, (1000).to_bytes(2, "big") + (400).to_bytes(2, "big"))]
+    assert st.sei_msgs(st.static_sei(dict(master=None, cll="1,2")), True) == [(144, b"\0\1\0\2")]
+
+
+def test_static_sei_escapes_zero_runs_and_is_none_without_metadata():
+    nal = st.static_sei(dict(master=None, cll="0,3"))  # 00 00 00 03 needs an emulation prevention byte
+    assert b"\0\0\3\0\3" in nal and st.sei_msgs(nal, True) == [(144, b"\0\0\0\3")]
+    assert st.static_sei(dict(master=None, cll=None)) is None
+
+
+def test_the_static_note_goes_when_the_rebuilt_pictures_carry_it():
+    hdr = dict(master="G(1,2)B(3,4)R(5,6)WP(7,8)L(9,1)", cll="1,2", dv=False, hdr10plus=False)
+    assert any("static" in x for x in st.loses_text(1, {}, None, {"enc": "hevc_qsv"}, hdr))
+    assert not any("static" in x for x in st.loses_text(1, {}, None, {"enc": "hevc_qsv"}, dict(hdr, master=None, cll=None)))
+
+
+def test_add_meta_replaces_the_encoders_mastering_display_with_the_originals():
+    ours = st.static_sei(dict(master="G(1,2)B(3,4)R(5,6)WP(7,8)L(9,1)", cll="1,2"))
+    enc_md = st.sei_nal([(137, bytes(24)), (5, b"x" * 16)], b"\x4e\x01")  # the encoder's, with another message
+    enc_cll = st.sei_nal([(144, b"\x00\x09\x00\x09")], b"\x4e\x01")
+    sl = b"\x26\x01\xaf"  # an IDR slice
+    au = st.length_prefixed([enc_md, enc_cll, sl], 4)
+    got = list(st.split_nals(st.add_meta(au, 4, [ours]), 4))
+    assert got == [st.sei_nal([(5, b"x" * 16)], b"\x4e\x01"), ours, sl]
