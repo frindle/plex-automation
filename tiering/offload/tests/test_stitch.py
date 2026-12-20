@@ -1978,3 +1978,16 @@ def test_gpu_open_test_uploads_the_format_for_qsv(monkeypatch):
     monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD128")
     assert st.gpu_opens("h264_qsv", "yuv420p10le", run=lambda c, **k: cmds.append(c) or SimpleNamespace(returncode=1)) is False
     assert "format=p010le,hwupload,hwmap=derive_device=qsv,format=qsv" in cmds[0] and "-pix_fmt" not in cmds[0]
+
+
+@pytest.mark.parametrize("nal_type,joinable", [(5, True), (1, False)])
+def test_join_why_reads_the_first_picture_of_the_cue_cluster(tmp_path, nal_type, joinable):
+    p = str(tmp_path / "j.mkv")
+    vdata = st.length_prefixed([bytes([0x60 | nal_type]) + b"\x88x"], 4)
+    _seg0, rel = make_mkv(p, vdata=vdata, tracks_body=_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360, cp=_avcc(100))
+                          + _track(2, 2, "A_EAC3", ch=6))
+    m = st.MkvLayout(p)
+    try:
+        assert (st.join_why(m, m.vcues()[1][1]) is None) is joinable
+    finally:
+        m.f.close()

@@ -2027,8 +2027,66 @@ def test_with_cpu_encodes_off_a_gpu_failure_does_not_fall_back_to_the_cpu(monkey
         _jobs=[{"state": "wait", "need": set(), "A": 0, "B": 1}])
 
     def one(job):
-        raise ls._GpuGaveUp("hevc")
+        raise ls._GpuGaveUp("hevc", "Impossible to convert between the formats")
     r._one = one
     r._main()
     assert r._enc is None and len(errs) == 1 and isinstance(errs[0], ls.RescueError)
     assert "TIERING_CPU_ENCODE" in str(errs[0])
+    assert "Impossible to convert" in str(errs[0])
+
+
+def test_an_encode_error_for_a_log_has_no_url_or_address_or_token():
+    e = sx.ToolError("ffmpeg failed: http://10.0.0.5:8080/x?token=abc Error at 192.168.1.2 token=zzz /state/a.mkv: bad")
+    t = ls._why(e)
+    assert "10.0.0" not in t and "192.168" not in t and "abc" not in t and "zzz" not in t
+    assert "/state/a.mkv: bad" in t and len(ls._why("x" * 999, tail=True)) == 400
+
+
+def _open_gop_plan(bad):
+    """a plan that cannot join the picture at the end of any stretch whose B is in `bad`"""
+    def plan(a, rep, work):
+        if a.to in bad:
+            raise sx.JoinRefuse("the picture at the end of the gap is not an IDR")
+        return _plan(a, rep, work)
+    return plan
+
+
+def test_a_stretch_whose_end_picture_cannot_be_joined_ends_at_the_next_cue(stub):
+    r = _rescue(stub, [])
+    r._plan = _open_gop_plan({7 * KIB})
+    try:
+        assert r.take(4)  # [5, 7) x 4 KiB: its B is an open-GOP picture
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 9 * KIB)]  # the next cue, 10 s on: its frames are rebuilt too
+    assert open(stub.path, "rb").read()[5 * KIB:9 * KIB] == b"\xaa" * (4 * KIB)
+
+
+def test_a_widened_stretch_takes_in_the_waiting_one_it_now_touches(stub):
+    r = _rescue(stub, [])
+    r._plan = _open_gop_plan({7 * KIB})
+    try:
+        assert r.take(4) and r.take(10)  # [5, 7) and [11, 13) x 4 KiB, 4 KiB between them
+        r.seen(set(range(14)) - {4, 10})
+        _wait(r)
+    finally:
+        r.close()
+    assert len(ls.applied(stub.path, ID)) == 1 and ls.applied(stub.path, ID)[0][0] == 5 * KIB
+
+
+def test_a_stretch_whose_end_cannot_be_joined_within_the_cap_is_refused_as_before(stub, monkeypatch):
+    monkeypatch.setattr(ls, "MAX_RELEASES", 1)
+    r = _rescue(stub, [])
+    r._plan = _open_gop_plan({k * KIB for k in range(0, 20)})
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        t = time.monotonic() + 10
+        while r.error() is None and time.monotonic() < t:
+            time.sleep(0.02)
+    finally:
+        r.close()
+    assert isinstance(r.error(), sx.JoinRefuse)
+    assert max(j["B"] for j in r._jobs) <= 7 * KIB + 3 * 2 * KIB  # 30 s on at most (cues 10 s apart)

@@ -66,6 +66,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -87,6 +88,7 @@ log = logging.getLogger("tiering.livestitch")
 LOOK_BACK_S = 95.0  # the plan lines audio up over 90 s before A
 LOOK_AHEAD_S = 30.0  # and over 20 s after B
 MAX_JOBS = 4  # separate stretches in one file
+WIDEN_S = 30.0  # a stretch whose end picture cannot be joined (open GOP) ends at a later cue, this far at most
 MAX_RELEASES = 4  # releases one file's rebuild tries before its error stands (see _again)
 PICK_TRIES = 6  # picks of a release that fail in a row (no release tried) before the error stands
 RETRY_PAUSES = (10.0, 30.0)  # a stretch whose build failed is tried again with the same release after each
@@ -472,7 +474,25 @@ class _Stopped(Exception):
 
 
 class _GpuGaveUp(Exception):
-    """the GPU could not encode a piece in GPU_TRIES tries: the stretch is planned again for the CPU"""
+    """the GPU could not encode a piece in GPU_TRIES tries: the stretch is planned again for the CPU;
+    `why` is the last encode error"""
+
+    def __init__(self, enc, why=""):
+        super().__init__(enc)
+        self.why = why
+
+
+_URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S+")
+_IP = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+_SECRET = re.compile(r"(?i)\b(?:api[-_ ]?key|token|passw(?:or)?d|secret|auth\w*)\b\s*[=:]\s*\S+|\bbearer\s+\S+")
+
+
+def _why(e, n=400, tail=False) -> str:
+    """an error's text for a log or an alert: no URL, address or token (paths and names may stay)"""
+    t = " ".join(str(e).split())
+    for rx, rep in ((_SECRET, "<secret>"), (_URL, "<url>"), (_IP, "<ip>")):
+        t = rx.sub(rep, t)
+    return t[-n:] if tail else t[:n]  # a tool's last words say why: tail
 
 
 class Rescue:
@@ -841,6 +861,42 @@ class Rescue:
                     dead.add(k)
         return dead
 
+    def _widen(self, job) -> bool:
+        """The picture at the end of the stretch cannot be joined: B moves to the next video cue, at
+        most WIDEN_S on (its extra frames are rebuilt too), the stretch waits for the chunks around it
+        again, and a stretch it now touches joins it. False: none is left, the refusal stands."""
+        with self._cv:
+            if job["state"] != "planning" or job.get("built") or self._stop.is_set():
+                return False
+            nxt = min(((p, t) for t, p in self._cues if p > job["B"]), default=None)
+            if nxt is None or nxt[0] > self.end or nxt[1] * self._scale / 1e9 - job["t"][1] > WIDEN_S:
+                return False
+            A, B, dead, group = job["A"], nxt[0], set(job["dead"]), []
+            while True:
+                new = self._job_at(A, B)
+                more = [j for j in self._jobs if j is not job and not _among(j, group) and self._tied(new, j)]
+                if not more:
+                    break
+                if any(j["state"] != "wait" for j in more):
+                    return False
+                group += more
+                A, B = min([A] + [j["A"] for j in more]), max([B] + [j["B"] for j in more])
+                for j in more:
+                    dead |= j["dead"]
+            new["dead"] = dead
+            self._jobs = [j for j in self._jobs if j is not job and not _among(j, group)] + [new]
+            log.info("live stitch of %s: the picture at %d cannot be joined; the stretch ends at %d", self.id[:8],
+                     job["B"], new["B"])
+            self._cv.notify_all()
+        try:
+            with self._wlock:
+                self._hold(new["chunks"])
+        except OSError as e:
+            with self._cv:
+                self._err = RescueError(f"the fill file could not be written: {type(e).__name__}")
+                self._cv.notify_all()
+        return True
+
     def _job_at(self, A, B) -> dict:
         cues, s = self._cues, self._scale / 1e9
         ta = next(t for t, p in cues if p == A) * s
@@ -913,14 +969,17 @@ class Rescue:
                     # the GPU cannot encode this file now (its sessions are taken, or the format is
                     # not one it takes): the CPU encoder plans the stretch again (the pieces built stay)
                     if not sx.cpu_encode():
-                        raise RescueError("the GPU encode failed and " + sx.CPU_OFF)
+                        raise RescueError("the GPU encode failed and " + sx.CPU_OFF + ": " + e.why)
                     cpu = "libsvtav1" if "av1" in str(e) else "libx265" if "hevc" in str(e) else "libx264"
-                    log.warning("live stitch of %s: the GPU encode failed; the CPU (%s) takes over",
-                                self.id[:8], cpu)
+                    log.warning("live stitch of %s: the GPU encode failed (%s); the CPU (%s) takes over",
+                                self.id[:8], e.why, cpu)
                     self._enc = (cpu, {"libx265": X265_LIVE_PRESET, "libx264": "veryfast"}.get(cpu))
                     self._again_state(job)
                 except (_Stopped, RescueError):
                     raise  # closed, or a fault of the stretch's layout no release changes
+                except sx.JoinRefuse as e:
+                    if not self._widen(job):
+                        self._again(job, e)
                 except Exception as e:  # noqa: BLE001  # the next thing to try, or the error stands
                     if self._stop.is_set():
                         raise _Stopped() from None
@@ -1091,12 +1150,13 @@ class Rescue:
         for i in range(GPU_TRIES):
             try:
                 return self._build(S, c)
-            except sx.ToolError:
+            except sx.ToolError as e:
+                why = _why(e, tail=True)
                 if i == GPU_TRIES - 1:
                     if enc.endswith(("_nvenc", "_qsv")):
-                        raise _GpuGaveUp(enc) from None
+                        raise _GpuGaveUp(enc, why) from None
                     raise
-                log.info("live stitch of %s: encode failed, again in %.0f s", self.id[:8], GPU_WAIT_S)
+                log.info("live stitch of %s: encode failed (%s), again in %.0f s", self.id[:8], why, GPU_WAIT_S)
                 if self._stop.wait(GPU_WAIT_S):
                     raise _Stopped() from None
         raise AssertionError("unreachable")
@@ -1244,7 +1304,7 @@ class Rescue:
                 if self._stop.is_set():
                     raise _Stopped() from None
                 n += 1
-                why = f"{type(e).__name__}: {e}"[:200]
+                why = f"{type(e).__name__}: {_why(e, 200)}"
                 self.failures.append(why)
                 if n >= PICK_TRIES * per:
                     raise
@@ -1261,7 +1321,7 @@ class Rescue:
         that release cannot meet (another cut or speed, timing, room), or a fault that stays, gives
         way to the next release. The pieces already written stay. Only after MAX_RELEASES, or a
         refusal the original itself causes (sx.OrigRefuse: no release changes it), does e stand."""
-        why = f"{type(e).__name__}: {e}"[:200]
+        why = f"{type(e).__name__}: {_why(e, 200)}"
         self.failures.append(why)
         if job["state"] == "applied" or isinstance(e, sx.OrigRefuse):
             raise e  # its records failed after it stood, or no release can rebuild it

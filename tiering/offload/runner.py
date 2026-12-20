@@ -864,7 +864,7 @@ class LiveStitch:
         r = livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want,
                               on_take=self.started,
                               on_error=lambda e: self._alert(
-                                  "live_rebuild_failed", reason=f"{type(e).__name__}: {e}"[:300],
+                                  "live_rebuild_failed", reason=livestitch._why(f"{type(e).__name__}: {e}", 500),
                                   releases=len(box[0]._tried) + 1 if box else None,
                                   tries=box[0].failures[-12:] if box else None))
         box.append(r)

@@ -103,6 +103,10 @@ class Refuse(Exception):
     pass
 
 
+class JoinRefuse(Refuse):
+    """the original's picture at B cannot be joined (junction_at_b): a later cue may be"""
+
+
 class OrigRefuse(Refuse):
     """the original's own layout around the stretch cannot take a rebuilt one there: no other
     release or encoder changes that (the live stitch does not try them)"""
@@ -826,6 +830,17 @@ def junction_at_b(codec, nal_len, after_video):
     if rasl and cls != "CRA":
         return [], [], [], "RASL pictures after a %s at the end of the gap" % cls
     return rasl, radl, (bla_patches(d0, nal_len) if cls == "CRA" else []), None
+
+
+JOIN_CAP_S = 30.0  # a stretch's end moves on to a cue whose picture can be joined at most this far
+
+
+def join_why(m, B):
+    """why the original's first video picture at the cue cluster at B cannot be joined (junction_at_b), or None"""
+    vt = m.tracks[m.vtrack]
+    nxt = next(m.clusters(B, m.end, strict=False), None)
+    after_v = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == m.vtrack] if nxt else []
+    return junction_at_b(vt["codec"], parse_cp(vt["codec"], vt["private"])["nal_len"], after_v)[3]
 
 
 def retime(pts, target):
@@ -3127,6 +3142,8 @@ def plan(a, rep, work):
         cb = next((c for c in vcues if c[1] == a.to), None)
     else:
         ca, cb = find_cue(vcues, tk(a.t0)), find_cue(vcues, tk(a.t0 + a.len))
+        if cb:  # an end whose picture cannot be joined (open GOP) moves on to a cue whose picture can
+            cb = next((c for c in vcues if cb[0] <= c[0] <= cb[0] + tk(JOIN_CAP_S) and not join_why(orig, c[1])), cb)
     if not ca or not cb or cb[1] <= ca[1]:
         raise OrigRefuse("no video cue pair around the requested gap")
     A, B = ca[1], cb[1]
@@ -3527,7 +3544,7 @@ def plan(a, rep, work):
         other = sum(x[0] for tr, x in stats.items() if tr != vtn) if long_gap else sum(base)
         orig_vbps = ((B - A - other) if lost else stats.get(vt["number"], [0, 0])[0]) * 8 / gap_s
         if why_b:
-            raise Refuse(why_b)
+            raise JoinRefuse(why_b)
         for c, (i0, i1) in enumerate(chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)):
             chunks.append(dict(i0=i0, i1=i1, k0=kidx[i0], k1=kidx[i1] if i1 < len(kidx) else N))
             if not long_gap:  # a long gap: build_chunk sets them, with the chunk's block of the other tracks
