@@ -204,6 +204,8 @@ def test_cut_off_cues_keeps_its_cue_points_and_indexes_the_rest_from_block_heade
         st.cue_refs(data[-60:])  # strict stays strict
     open(p, "wb").write(data[:-9 - 20])  # inside the first cue points
     assert _expect_cues(st.MkvLayout(p), seg0, rel)
+    open(p, "wb").write(data[:data.rindex(st.enc_id(st.CUES))])  # the whole Cues cut off, the SeekHead still names it
+    assert _expect_cues(st.MkvLayout(p), seg0, rel)
 
 
 def _damage_cues(data):
