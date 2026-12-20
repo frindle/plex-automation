@@ -6,8 +6,9 @@
  * rebuilt stretch may carry none. So libavfilter's GOT slot for av_frame_get_side_data is pointed here: a request for
  * mastering-display data on a frame without it gets the last data a frame did carry, or HDR10 defaults (BT.2020
  * primaries, D65, 1000 nits peak, 0.005 nits black). Every other call is passed through untouched.
- * PLEX_HDR_PEAK=<nits>: every frame's mastering data is handed over with that peak, and content light level data is hidden,
- * so the peak is all Intel's tone mapping goes by (its curve on a 1000 nits peak comes out darker than Plex's OpenCL one).
+ * PLEX_HDR_PEAK=<nits>: every frame's mastering data is handed over with that peak (lab 2302: Intel's curve ignores it).
+ * PLEX_HDR_CLL=<MaxCLL>[,<MaxFALL>]: every frame gets that content light level (MaxFALL defaults to a quarter of MaxCLL);
+ * Intel's driver bends its curve by MaxCLL, and with none it assumes 4000 nits, darker than Plex's OpenCL picture.
  * Test runs only: when /tmp/plex-hdr-meta.log exists, what it did is appended there.
  * Built without libc (-nostdlib), as plex-exit-guard.c: its symbols come from the transcoder's own libc and libavutil.
  * Build: cc -O2 -shared -fPIC -nostdlib -fno-stack-protector -o plex-hdr-meta.so plex-hdr-meta.c */
@@ -24,9 +25,12 @@
 typedef struct { int num, den; } Q;
 typedef struct { Q primaries[3][2], white[2], min_lum, max_lum; int has_primaries, has_luminance; } Mastering;
 typedef struct { int type; unsigned char *data; size_t size; void *metadata, *buf; } SideData;
+typedef struct { unsigned max_cll, max_fall; } Light;
 
 static int logfd = -1, md_type = -1, cll_type = -1, fakes, reals;
-static long peak;
+static long peak, cll_seen;
+static Light light;
+static SideData fake_light = {0, (unsigned char *)&light, sizeof light, 0, 0};
 static void *(*real_get)(const void *, int);
 static Mastering md = {{{{35400, 50000}, {14600, 50000}}, {{8500, 50000}, {39850, 50000}}, {{6550, 50000}, {2300, 50000}}},
                        {{15635, 50000}, {16450, 50000}}, {50, 10000}, {10000000, 10000}, 1, 1};
@@ -61,8 +65,13 @@ static int same(const char *a, const char *b) {
 }
 
 static void *hooked(const void *frame, int type) {
-  if (peak && type == cll_type) return 0;
   SideData *sd = real_get(frame, type);
+  if (type == cll_type) {
+    if (sd && sd->data && sd->size >= sizeof light && cll_seen++ == 0) say("content light level on a frame, MaxCLL: ", ((Light *)sd->data)->max_cll);
+    if (!light.max_cll) return sd;
+    fake_light.type = cll_type;
+    return &fake_light;
+  }
   if (type != md_type) return sd;
   if (sd && sd->data && sd->size >= sizeof md) {
     const Mastering *m = (const Mastering *)sd->data;
@@ -127,7 +136,12 @@ __attribute__((constructor)) static void init(void) {
   }
   for (const char *e = getenv("PLEX_HDR_PEAK"); e && *e >= '0' && *e <= '9' && peak < 10000; e++) peak = peak * 10 + (*e - '0');
   if (peak) md.max_lum = (Q){(int)(peak * 10000), 10000};
+  const char *e = getenv("PLEX_HDR_CLL");
+  for (; e && *e >= '0' && *e <= '9' && light.max_cll < 10000; e++) light.max_cll = light.max_cll * 10 + (*e - '0');
+  for (e = e && *e == ',' ? e + 1 : 0; e && *e >= '0' && *e <= '9' && light.max_fall < 10000; e++) light.max_fall = light.max_fall * 10 + (*e - '0');
+  if (light.max_cll && !light.max_fall) light.max_fall = light.max_cll / 4;
   say("mastering display side data type ", md_type);
+  say("MaxCLL told to tone mapping (0: the frame's own) ", light.max_cll);
   say("peak nits told to tone mapping (0: the frame's own) ", peak);
   if (real_get && md_type >= 0) dl_iterate_phdr(patch, 0);
 }

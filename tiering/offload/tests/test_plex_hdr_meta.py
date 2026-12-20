@@ -1,7 +1,7 @@
 """plex-hdr-meta.so (tiering/offload/plex-hdr-meta.c): libavfilter's call to av_frame_get_side_data is hooked. A frame
 without mastering-display data gets the last data seen, or HDR10 defaults (1000 nits); real data and every other side
-data type pass through. PLEX_HDR_PEAK=N makes every mastering request return an N nits peak and hides content light
-level data. Stand-ins: libavutil (types by name: mastering 7, content light level 9), libavfilter.so.9 calling it
+data type pass through. PLEX_HDR_PEAK=N makes every mastering request return an N nits peak; PLEX_HDR_CLL=N[,F] makes
+every content light level request return MaxCLL N, MaxFALL F (N/4 if left out). Stand-ins: libavutil (types by name: mastering 7, content light level 9), libavfilter.so.9 calling it
 through the PLT and through the GOT only (-fno-plt: GLOB_DAT), and a program that queries fake frames."""
 import os
 import shutil
@@ -36,12 +36,13 @@ void *filt_get(const void *, int);
 int main(int argc, char **argv) {
   M other = {.max_lum = {123, 1}, .has_primaries = 1, .has_luminance = 1};
   M real = {.max_lum = {40000000, 10000}, .has_primaries = 1, .has_luminance = 1};  /* 4000 nits */
-  M cll = {.max_lum = {555, 1}};
+  unsigned cll[2] = {555, 222};
   SD a[] = {{3, (void *)&other, sizeof other}, {7, (void *)&real, sizeof real}, {9, (void *)&cll, sizeof cll}};
   Frame fa = {a, 3}, fb = {a, 1};  /* A: real data; B: only the type 3 entry */
   for (int i = 1; i < argc; i++) {
     SD *s = filt_get(argv[i][0] == 'A' ? &fa : &fb, atoi(argv[i] + 1));
-    if (s) printf("%d %d/%d\n", s->type, ((M *)s->data)->max_lum.num, ((M *)s->data)->max_lum.den);
+    if (s && s->type == 9) printf("9 %u,%u\n", ((unsigned *)s->data)[0], ((unsigned *)s->data)[1]);
+    else if (s) printf("%d %d/%d\n", s->type, ((M *)s->data)->max_lum.num, ((M *)s->data)->max_lum.den);
     else puts("NULL");
   }
 }
@@ -66,12 +67,14 @@ def prog(request, tmp_path_factory):
     return d
 
 
-def run(d, *queries, shim=True, peak=None):
-    env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "PLEX_HDR_PEAK")}
+def run(d, *queries, shim=True, peak=None, cll=None):
+    env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "PLEX_HDR_PEAK", "PLEX_HDR_CLL")}
     if shim:
         env["LD_PRELOAD"] = os.path.join(d, "shim.so")
     if peak:
         env["PLEX_HDR_PEAK"] = peak
+    if cll:
+        env["PLEX_HDR_CLL"] = cll
     out = subprocess.run([os.path.join(d, "prog"), *queries], env=env, check=True, capture_output=True, text=True)
     return out.stdout.split("\n")[:-1]
 
@@ -85,9 +88,15 @@ def test_without_the_shim_a_frame_without_mastering_data_gets_none(prog):
 def test_a_frame_without_mastering_data_gets_defaults_then_the_last_seen(prog):
     assert run(prog, "B7") == ["7 10000000/10000"]  # nothing seen yet: HDR10 defaults, 1000 nits
     assert run(prog, "A7", "B7") == ["7 40000000/10000"] * 2  # real data untouched, then remembered
-    assert run(prog, "A3", "A9") == ["3 123/1", "9 555/1"]  # other types, content light level included, untouched
+    assert run(prog, "A3", "A9") == ["3 123/1", "9 555,222"]  # other types, content light level included, untouched
 
 
 @pytest.mark.skipif(not CC, reason="no C compiler")
-def test_peak_overrides_every_frame_and_hides_content_light_level(prog):
-    assert run(prog, "A7", "B7", "A9", "A3", peak="300") == ["7 3000000/10000"] * 2 + ["NULL", "3 123/1"]
+def test_peak_overrides_every_frame(prog):
+    assert run(prog, "A7", "B7", "A9", "A3", peak="300") == ["7 3000000/10000"] * 2 + ["9 555,222", "3 123/1"]
+
+
+@pytest.mark.skipif(not CC, reason="no C compiler")
+def test_content_light_level_given_to_every_frame(prog):
+    assert run(prog, "A9", "B9", "A7", cll="400") == ["9 400,100"] * 2 + ["7 40000000/10000"]
+    assert run(prog, "B9", "A3", cll="1000,300") == ["9 1000,300", "3 123/1"]
