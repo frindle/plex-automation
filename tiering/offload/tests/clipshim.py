@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CLIPS = os.environ.get("TIERING_CLIP_DIR") or os.path.join(HERE, "clips")
 TOOLS = ("ffmpeg", "x265", "x264", "vopenc")
 MISS_RC = 97
-SYSTEM = ("/dev/", "/proc/", "/sys/", "/usr/", "/etc/", "/lib", "/bin/", "/opt/")
+SYSTEM = ("/dev/", "/proc/", "/sys/")  # every other input path is keyed by its content, wherever the runner lives
 
 # ffmpeg options that take no value (anything else takes the next argument)
 NOARG = {"-y", "-n", "-nostdin", "-stdin", "-nostats", "-stats", "-hide_banner", "-an", "-vn", "-sn", "-dn", "-shortest",
@@ -38,6 +38,33 @@ NO_VIDEO_FMT = {"null", "md5", "framemd5", "hash", "framehash", "crc", "framecrc
 NO_VIDEO_EXT = {"png", "jpg", "jpeg", "bmp", "ppm", "pgm", "tif", "tiff", "y4m", "yuv", "raw", "pcm", "wav", "flac", "mp3", "ac3",
                 "eac3", "dts", "aac", "m4a", "mka", "opus", "ogg", "srt", "ass", "vtt", "txt", "json", "md5", "null", "log"}
 CONTAINER_EXT = {"mkv", "mp4", "avi", "mov", "ts", "m2ts", "webm", "m4v", "mpg", "mpeg", "ivf", "hevc", "h264", "h265", "obu"}
+
+# Backstop that does not trust parse_ffmpeg: any codec option anywhere in argv naming one of these is refused before the real ffmpeg runs
+CPU_VIDEO_ENCODERS = {"libx264", "libx264rgb", "libx265", "libsvtav1", "libaom-av1", "librav1e", "libvpx", "libvpx-vp9", "libxvid",
+                      "mpeg4", "mpeg2video", "mpeg1video", "libopenh264", "prores", "prores_ks", "prores_aw", "dnxhd", "ffv1",
+                      "huffyuv", "mjpeg", "libtheora", "h263", "h263p", "msmpeg4", "msmpeg4v2", "wmv1", "wmv2", "flv"}
+# these names are decoders too: before an -i they are an input option and fine
+DECODES_TOO = {"mpeg4", "mpeg2video", "mpeg1video", "prores", "dnxhd", "ffv1", "huffyuv", "mjpeg", "h263", "msmpeg4", "msmpeg4v2",
+               "wmv1", "wmv2", "flv"}
+CODEC_OPT = re.compile(r"-(?:c|codec|vcodec)(?::[A-Za-z0-9_:]+)?")
+MEDIA_NAME = re.compile(r"\.[A-Za-z0-9]{2,5}$")
+BACKSTOP_RC = 98
+
+
+def cpu_encoder_named(argv):
+    """the first CPU video encoder any codec option of argv names, else None (rawvideo and copy are fine)"""
+    last_i = max([n for n, t in enumerate(argv) if t == "-i"] or [-1])
+    for n, t in enumerate(argv[:-1]):
+        v = argv[n + 1].lower()
+        if not CODEC_OPT.fullmatch(t) or v not in CPU_VIDEO_ENCODERS:
+            continue
+        if v in DECODES_TOO and n < last_i:
+            # a decoder choice if the next -i comes before anything that looks like an output file
+            nxt = next(m for m in range(n, len(argv)) if argv[m] == "-i")
+            if not any(MEDIA_NAME.search(x) or x in ("-", "pipe:1") for x in argv[n + 2:nxt]):
+                continue
+        return v
+    return None
 
 
 def parse_ffmpeg(argv):
@@ -183,6 +210,14 @@ def real_tool(tool):
 
 
 def passthrough(argv):
+    if argv[0] != "ffmpeg":  # x265, x264 and vopenc encode by definition: a miss is never a pass-through
+        sys.stderr.write("clipshim: %s is an encoder and has no recording\n" % argv[0])
+        sys.exit(MISS_RC)
+    bad = cpu_encoder_named(argv)
+    if bad:
+        sys.stderr.write("clipshim: backstop refuses to run the real ffmpeg: a codec option names the CPU video encoder %s: %s\n"
+                         % (bad, " ".join(argv)))
+        sys.exit(BACKSTOP_RC)
     real = real_tool(argv[0])
     if not real:
         sys.stderr.write("clipshim: no real %s on PATH\n" % argv[0])
@@ -256,7 +291,9 @@ def replay(meta, by_ph, paths):
 
 def install():
     """Launchers for the tools first on PATH, for this process and its children; removed at exit."""
-    if os.environ.get("TIERING_CLIP_SHIM_DIR") and os.path.isdir(os.environ["TIERING_CLIP_SHIM_DIR"]):
+    d = os.environ.get("TIERING_CLIP_SHIM_DIR")
+    # ours (a worker inherits it) or the control job's own choice; any other preset must not turn the shim off
+    if d and os.path.isdir(d) and (d == os.environ.get("TIERING_CLIP_INSTALLED") or os.environ.get("TIERING_CLIP_CONTROL") == "1"):
         return
     has_ffmpeg = shutil.which("ffmpeg")  # no ffmpeg here: the tests that need one skip, as they do without the shim
     d = tempfile.mkdtemp(prefix="clipshim-")
@@ -267,7 +304,7 @@ def install():
         with open(p, "w") as f:
             f.write('#!/bin/sh\nexec "%s" "%s" %s "$@"\n' % (sys.executable, os.path.join(HERE, "clipshim.py"), tool))
         os.chmod(p, 0o755)
-    os.environ["TIERING_CLIP_SHIM_DIR"] = d
+    os.environ["TIERING_CLIP_SHIM_DIR"] = os.environ["TIERING_CLIP_INSTALLED"] = d
     os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
     atexit.register(shutil.rmtree, d, True)
 

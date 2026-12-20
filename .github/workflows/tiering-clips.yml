@@ -56,7 +56,7 @@ jobs:
           path: ${{ runner.temp }}/clips-record.jsonl
 
   control:
-    # the same av1stitch tests with no shim at all (a preset TIERING_CLIP_SHIM_DIR keeps conftest from installing it)
+    # the same av1stitch tests with no shim at all (TIERING_CLIP_CONTROL=1 makes conftest honor the preset TIERING_CLIP_SHIM_DIR and not install the shim)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -68,7 +68,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg x264 x265
           pip install pytest pytest-xdist blake3 numpy
           ffmpeg -version | head -1
-          TIERING_CLIP_SHIM_DIR=/tmp python -m pytest -q -n 4 tiering/offload/tests/test_av1stitch.py -k "dead_stretch or gets_a_stretch_under" 2>&1 | tail -15
+          TIERING_CLIP_CONTROL=1 TIERING_CLIP_SHIM_DIR=/tmp python -m pytest -q -n 4 tiering/offload/tests/test_av1stitch.py -k "dead_stretch or gets_a_stretch_under" 2>&1 | tail -15
 
   replay:
     needs: record

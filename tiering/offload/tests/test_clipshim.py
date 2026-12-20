@@ -1,4 +1,6 @@
 """What clipshim counts as a CPU video encode: the rule the rest of the suite runs under."""
+import os
+
 import clipshim as c
 
 
@@ -29,3 +31,73 @@ def test_copy_decode_and_hardware_are_not():
     assert not enc("-i", "a.mkv", "-frames:v", "1", "o.png")
     assert not enc("-i", "a.mkv", "-c:v", "hevc_nvenc", "-f", "null", "-")
     assert not enc("-hide_banner", "-encoders")
+
+
+def test_backstop_names_any_cpu_codec_option_wherever_it_sits():
+    f = lambda *a: c.cpu_encoder_named(["ffmpeg", *a])  # noqa: E731
+    assert f("-i", "a", "-c:v:1", "libx264", "-c:v:0", "copy", "o.mkv") == "libx264"  # the last spec wins in ffmpeg, not here
+    assert f("-i", "a", "-c:v:0", "copy", "-c:v:1", "libx265", "o.mkv") == "libx265"
+    assert f("-i", "a", "-newflag", "-c:v", "libsvtav1", "o.mkv") == "libsvtav1"  # an unlisted no-arg flag shifts parse_ffmpeg
+    assert f("-i", "a", "-c:0", "libx264", "o.mkv") == "libx264"
+    assert f("-i", "a", "-codec:v", "LIBX264", "o.mkv") == "libx264"
+    assert f("-i", "a", "-vcodec", "mpeg4", "o.avi") == "mpeg4"
+    assert f("-i", "a", "-c", "ffv1", "o.mkv") == "ffv1"
+    assert f("-i", "a", "-c:v", "libx264", "o1.mkv", "-i", "b", "-f", "null", "-") == "libx264"
+    assert f("-i", "a", "-c:v", "mpeg4", "o1.avi", "-i", "b", "-f", "null", "-") == "mpeg4"
+
+
+def test_backstop_lets_copy_rawvideo_and_decoders_through():
+    f = lambda *a: c.cpu_encoder_named(["ffmpeg", *a])  # noqa: E731
+    assert f("-i", "a", "-c", "copy", "o.mkv") is None
+    assert f("-i", "a", "-c:v", "rawvideo", "-f", "rawvideo", "-") is None
+    assert f("-c:v", "mpeg4", "-i", "a.avi", "-f", "framemd5", "-") is None  # a decoder named before its input
+    assert f("-c:v", "libdav1d", "-i", "a.mkv", "-f", "null", "-") is None
+
+
+def run_shim(tool, *a, env=None):
+    import subprocess
+    import sys
+    import os
+    return subprocess.run([sys.executable, c.__file__, tool, *a], capture_output=True, text=True,
+                          env={**os.environ, "TIERING_CLIP_DIR": "/nonexistent", **(env or {})})
+
+
+def test_backstop_exits_98_before_the_real_ffmpeg_and_encoder_launchers_never_pass_through(tmp_path):
+    r = run_shim("ffmpeg", "-i", "a.mkv", "-newflag", "-c:v:1", "libx264", "-c:v:0", "copy", str(tmp_path / "o.mkv"))
+    assert r.returncode == c.BACKSTOP_RC == 98 and "libx264" in r.stderr
+    for tool in ("x265", "x264", "vopenc"):
+        assert run_shim(tool, "-o", str(tmp_path / "o.bin"), "-").returncode == c.MISS_RC == 97
+
+
+def test_an_input_anywhere_but_dev_proc_sys_is_keyed_by_its_content(monkeypatch):
+    monkeypatch.setattr(c.os.path, "isfile", lambda p: True)
+    monkeypatch.setattr(c, "sha_file", lambda p: "H")
+    for d in ("/opt/runner", "/usr/share", "/etc", "/lib64", "/bin", "/tmp"):
+        norm, _ = c.normalize(["ffmpeg", "-i", d + "/in.mkv", "o.mkv"], [])
+        assert norm[2] == "{IN:H}.mkv", d
+    for d in ("/dev/shm", "/proc/self", "/sys/x"):
+        assert c.normalize(["ffmpeg", "-i", d + "/in.mkv", "o.mkv"], [])[0][2] == d + "/in.mkv"
+
+
+def test_a_preset_shim_dir_does_not_turn_the_shim_off_without_control(tmp_path, monkeypatch):
+    preset = tmp_path / "preset"
+    preset.mkdir()
+    monkeypatch.setenv("TIERING_CLIP_SHIM_DIR", str(preset))
+    monkeypatch.delenv("TIERING_CLIP_INSTALLED", raising=False)
+    monkeypatch.delenv("TIERING_CLIP_CONTROL", raising=False)
+    monkeypatch.setenv("PATH", os.environ["PATH"])  # restored on exit
+    c.install()
+    d = os.environ["TIERING_CLIP_SHIM_DIR"]
+    assert d != str(preset) and os.environ["PATH"].startswith(d) and os.environ["TIERING_CLIP_INSTALLED"] == d
+    c.install()  # a worker with the inherited dir keeps it
+    assert os.environ["TIERING_CLIP_SHIM_DIR"] == d
+
+
+def test_a_preset_shim_dir_is_honoured_with_control(tmp_path, monkeypatch):
+    preset = tmp_path / "preset"
+    preset.mkdir()
+    monkeypatch.setenv("TIERING_CLIP_SHIM_DIR", str(preset))
+    monkeypatch.setenv("TIERING_CLIP_CONTROL", "1")
+    monkeypatch.delenv("TIERING_CLIP_INSTALLED", raising=False)
+    c.install()
+    assert os.environ["TIERING_CLIP_SHIM_DIR"] == str(preset)
