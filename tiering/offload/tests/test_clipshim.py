@@ -1,6 +1,8 @@
 """What clipshim counts as a CPU video encode: the rule the rest of the suite runs under."""
 import os
 
+import pytest
+
 import clipshim as c
 
 
@@ -52,6 +54,7 @@ def test_backstop_lets_copy_rawvideo_and_decoders_through():
     assert f("-i", "a", "-c:v", "rawvideo", "-f", "rawvideo", "-") is None
     assert f("-c:v", "mpeg4", "-i", "a.avi", "-f", "framemd5", "-") is None  # a decoder named before its input
     assert f("-c:v", "libdav1d", "-i", "a.mkv", "-f", "null", "-") is None
+    assert f("-xerror", "-c:v", "libaom-av1", "-i", "a.ivf", "-f", "framemd5", "-") is None
 
 
 def run_shim(tool, *a, env=None):
@@ -59,14 +62,27 @@ def run_shim(tool, *a, env=None):
     import sys
     import os
     return subprocess.run([sys.executable, c.__file__, tool, *a], capture_output=True, text=True,
-                          env={**os.environ, "TIERING_CLIP_DIR": "/nonexistent", **(env or {})})
+                          env={**os.environ, "TIERING_CLIP_DIR": "/nonexistent", "TIERING_CLIP_LOG": "", **(env or {})})
 
 
-def test_backstop_exits_98_before_the_real_ffmpeg_and_encoder_launchers_never_pass_through(tmp_path):
-    r = run_shim("ffmpeg", "-i", "a.mkv", "-newflag", "-c:v:1", "libx264", "-c:v:0", "copy", str(tmp_path / "o.mkv"))
-    assert r.returncode == c.BACKSTOP_RC == 98 and "libx264" in r.stderr
+def test_backstop_exits_98_before_the_real_ffmpeg(monkeypatch, tmp_path):
+    ran = []
+    monkeypatch.setattr(c, "real_tool", lambda t: ran.append(t) or "/bin/false")
+    for argv in (["ffmpeg", "-i", "a.mkv", "-newflag", "-c:v:1", "libx264", "-c:v:0", "copy", str(tmp_path / "o.mkv")],
+                 ["ffmpeg", "-i", "a.mkv", "-vn", "-c:v", "libx265", "o.wav"]):  # whatever the classifier made of them
+        with pytest.raises(SystemExit) as e:
+            c.passthrough(argv)
+        assert e.value.code == 98
+    assert not ran
+
+
+def test_encoder_launchers_never_pass_through_on_a_miss(tmp_path):
     for tool in ("x265", "x264", "vopenc"):
-        assert run_shim(tool, "-o", str(tmp_path / "o.bin"), "-").returncode == c.MISS_RC == 97
+        r = run_shim(tool, "-o", str(tmp_path / "o.bin"), "-")
+        assert r.returncode == c.MISS_RC == 97
+    with pytest.raises(SystemExit) as e:
+        c.passthrough(["x265", "-o", "o.bin", "-"])
+    assert e.value.code == 97
 
 
 def test_an_input_anywhere_but_dev_proc_sys_is_keyed_by_its_content(monkeypatch):

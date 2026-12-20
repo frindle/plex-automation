@@ -45,7 +45,7 @@ CPU_VIDEO_ENCODERS = {"libx264", "libx264rgb", "libx265", "libsvtav1", "libaom-a
                       "huffyuv", "mjpeg", "libtheora", "h263", "h263p", "msmpeg4", "msmpeg4v2", "wmv1", "wmv2", "flv"}
 # these names are decoders too: before an -i they are an input option and fine
 DECODES_TOO = {"mpeg4", "mpeg2video", "mpeg1video", "prores", "dnxhd", "ffv1", "huffyuv", "mjpeg", "h263", "msmpeg4", "msmpeg4v2",
-               "wmv1", "wmv2", "flv"}
+               "wmv1", "wmv2", "flv", "libaom-av1", "libvpx", "libvpx-vp9", "libopenh264"}
 CODEC_OPT = re.compile(r"-(?:c|codec|vcodec)(?::[A-Za-z0-9_:]+)?")
 MEDIA_NAME = re.compile(r"\.[A-Za-z0-9]{2,5}$")
 BACKSTOP_RC = 98
