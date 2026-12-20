@@ -2306,7 +2306,7 @@ def test_vpackets_puts_each_pictures_own_rpu_last_in_its_access_unit(monkeypatch
     m2 = SimpleNamespace(tracks={1: {"private": hvcc}}, vtrack=1)
     monkeypatch.setattr(st, "read_stream", lambda path: (m2, pk))
     S = SimpleNamespace(vt={"codec": "V_MPEGH/ISO/HEVC"}, nal_len=4, keep_ps=b"", pid=None, meta=[],
-                        rpus={0: r(0), 40: r(1), 80: r(2)})
+                        rpus={0: [r(0)], 40: [r(1)], 80: [r(2)]})
     out = st.vpackets(S, "x", [0, 40, 80])
     assert [(t, list(st.split_nals(d, 4))) for t, _k, d in out] == [(0, [SLICE, r(0)]), (80, [SLICE, r(2)]), (40, [SLICE, r(1)])]
 
@@ -2382,3 +2382,67 @@ def test_an_mkv_whose_codec_private_has_its_sets_is_left_alone(tmp_path):
         assert m.tracks[1]["private"] == cp and "ps_inband" not in m.tracks[1]
     finally:
         m.f.close()
+
+
+# ---------------------------------------------------------------- per-picture metadata from a donor (profile 8, HDR10+)
+_RPU = lambda i: bytes([62 << 1, 1, 0x19, i])  # noqa: E731
+_HP = lambda i: bytes([39 << 1, 1, 4, 0x20, 0xB5, 0x00, 0x3C, 0x00, 0x01, i])  # noqa: E731
+
+
+def _donor(rpu=True, hp=True, skip=None, n=12):
+    """a donor MkvLayout stand-in: n pictures 0.04 s apart, each with a slice, its own RPU and HDR10+ SEI"""
+    blocks = []
+    for i in range(n):
+        nals = [bytes([1 << 1, 1, i])]
+        nals += [_HP(i)] if hp and i != skip else []
+        nals += [_RPU(i)] if rpu and i != skip else []
+        blocks.append((1, i * 0.04, True, st.length_prefixed(nals, 4), 0))
+    cp = bytes(21) + b"\x03\x00" + b"\x00"
+    return SimpleNamespace(tracks={1: {"codec": "V_MPEGH/ISO/HEVC", "private": cp}}, vtrack=1, scale=st.NS, end=999,
+                           vcues=lambda: [(0, 0)], clusters=lambda a, b, strict=False: [(0, 0, 0, blocks)])
+
+
+def _dv(profile, compat=1):
+    return {"side_data_list": [{"dv_profile": profile, "dv_bl_signal_compatibility_id": compat}],
+            "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le"}
+
+
+def _stretch(vt_dv=(8, 1), **v):
+    return (dict(codec="V_MPEGH/ISO/HEVC", dv=vt_dv, w=3840, h=2160), dict(pix_fmt="yuv420p10le", **v),
+            {k: k * 0.04 for k in range(1, 10)})
+
+
+def test_a_profile_8_stretch_takes_the_donors_rpu_of_each_picture():
+    vt, v, want = _stretch()
+    last = _RPU(99)
+    meta, per = st.donor_meta(vt, v, _dv(8), _donor(hp=False), want, [last])
+    assert meta == [] and per == {k: [_RPU(k)] for k in want}
+
+
+@pytest.mark.parametrize("rv,v,donor", [
+    (_dv(5, 0), {}, {}),                                        # a profile 5 donor's RPU maps IPT, not our HDR10 base
+    ({**_dv(8), "width": 1920, "height": 1080}, {}, {}),         # another size
+    (_dv(8), {"pre_vf": "scale=1,tonemap"}, {}),                 # a filter on the donor's picture
+    (_dv(8), {}, {"skip": 4}),                                   # one picture without an RPU
+    ({**_dv(8), "side_data_list": []}, {}, {}),                  # not Dolby Vision at all
+])
+def test_a_profile_8_stretch_repeats_the_originals_rpu_when_the_donor_cannot_give_each(rv, v, donor):
+    vt, v0, want = _stretch()
+    meta, per = st.donor_meta(vt, {**v0, **v}, rv, _donor(hp=False, **donor), want, [_RPU(99)])
+    assert meta == [_RPU(99)] and per is None
+
+
+def test_an_hdr10plus_stretch_takes_the_donors_sei_of_each_picture_and_falls_back_without_one():
+    vt, v, want = _stretch(vt_dv=None)
+    meta, per = st.donor_meta(vt, v, _dv(8), _donor(rpu=False), want, [_HP(99)])
+    assert meta == [] and per == {k: [_HP(k)] for k in want}
+    meta, per = st.donor_meta(vt, v, _dv(8), _donor(rpu=False, skip=4), want, [_HP(99)])
+    assert meta == [_HP(99)] and per is None
+    meta, per = st.donor_meta(vt, v, {**_dv(8), "width": 1920}, _donor(rpu=False), want, [_HP(99)])
+    assert meta == [_HP(99)] and per is None
+
+
+def test_each_picture_gets_its_sei_before_the_slice_and_its_rpu_last():
+    au = st.length_prefixed([bytes([1 << 1, 1, 7])], 4)
+    out = st.add_meta(au, 4, [_HP(3), _RPU(3)])
+    assert list(st.split_nals(out, 4)) == [_HP(3), bytes([1 << 1, 1, 7]), _RPU(3)]
