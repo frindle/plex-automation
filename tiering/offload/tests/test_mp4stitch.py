@@ -794,7 +794,7 @@ def _mkv_donor(n=12, hp=False):
 
 def _dv_stretch(dv, **v):
     last = (1, 0, True, st.length_prefixed([bytes([1 << 1, 1, 0]), _RPU(99)], 4), 0)  # the original's last picture before the stretch
-    orig = SimpleNamespace(cts=[i * 1000 for i in range(10)], timescale=25000, vtrack=1, vcues=lambda: [(0, 0)],
+    orig = SimpleNamespace(cts=[i * 1000 for i in range(10)], timescale=25000, vtrack=1, vcues=lambda: [(0, 0)], end=10**9,
                            clusters=lambda a, b, strict=False: [(0, 0, 0, [last])])
     vt = dict(codec=m4.HEVC, dv=dv, w=3840, h=2160)
     rv = {"side_data_list": [{"dv_profile": 8, "dv_bl_signal_compatibility_id": 1}], "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le"}
@@ -885,3 +885,29 @@ def test_an_mp4_donors_samples_give_their_rpus_by_display_time_at_its_clock(monk
     orig, vt, v, rv = _dv_stretch(dv)
     got = m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.5, 0.0, 100)[1]  # the original's pictures shown from 0.5 s as well
     assert [got[i][-1] for i in range(2, 8)] == [_RPU(i) for i in range(2, 8)]
+
+
+def _lost_before_stretch():
+    """a profile 8 original whose intervals before byte A (100) carry no RPU (lost with the stretch); the first after B (200) has RPU 77"""
+    pic = (1, 0, True, st.length_prefixed([bytes([1 << 1, 1, 0])], 4), 0)
+    after = (1, 0, True, st.length_prefixed([bytes([1 << 1, 1, 0]), _RPU(77)], 4), 0)
+    orig, vt, v, rv = _dv_stretch((8, 1))
+    orig.vcues = lambda: [(0, 0), (1, 50), (2, 200), (3, 250)]
+    orig.clusters = lambda a, b, strict=False: [(0, 0, 0, [after if a >= 200 else pic])]
+    return orig, vt, v, rv
+
+
+def test_a_profile_8_stretch_whose_preceding_rpus_are_lost_still_takes_the_donors_and_else_the_first_after_b(monkeypatch):
+    orig, vt, v, rv = _lost_before_stretch()
+    monkeypatch.setattr(st, "MkvLayout", lambda p: _mkv_donor())
+    meta, got = m4._donor_meta(orig, vt, v, rv, "r.mkv", 2, 8, 0.0, 0.0, 100, 200)
+    assert meta == [] and [x[-1] for x in (got[i] for i in range(2, 8))] == [_RPU(i) for i in range(2, 8)]
+    monkeypatch.setattr(st, "MkvLayout", lambda p: (_ for _ in ()).throw(st.Unsupported("mp4")))  # no readable donor
+    assert m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.0, 0.0, 100, 200) == ([_RPU(77)], None)
+
+
+def test_own_meta_falls_back_to_the_files_head_without_b():
+    pic = (1, 0, True, st.length_prefixed([bytes([1 << 1, 1, 0])], 4), 0)
+    head = (1, 0, True, st.length_prefixed([bytes([1 << 1, 1, 0]), _RPU(5)], 4), 0)
+    orig = SimpleNamespace(end=10**9, clusters=lambda a, b, strict=False: [(0, 0, 0, [head if a == 0 and b < 100 else pic])])
+    assert st.own_meta(orig, [(0, 0), (1, 50), (2, 60)], 1, 100, 4, back=2) == [_RPU(5)]

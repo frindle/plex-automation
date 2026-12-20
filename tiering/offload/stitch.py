@@ -4141,7 +4141,7 @@ def plan(a, rep, work):
     else:
         strat[vt["number"]]["strategy"] = "encode"
         if vt["codec"] == "V_MPEGH/ISO/HEVC" and (hdr["dv"] or hdr["hdr10plus"]):
-            meta = own_meta(orig, vcues, vtn, A, nal_len)
+            meta = own_meta(orig, vcues, vtn, A, nal_len, B=B)
             fb = sum(len(m) + nal_len for m in meta)
         p5 = vt.get("dv") == (5, 0) and vt["codec"] == "V_MPEGH/ISO/HEVC"
         want = {t: secs(t) + voff for t in target}
@@ -4152,8 +4152,8 @@ def plan(a, rep, work):
                 raise Refuse("a profile 5 picture takes no filter: it would change the IPT samples")
             rpus = {k: [x] for k, x in donor_rpus(rm, want).items()}
             meta = [x for x in meta if (x[0] >> 1) & 0x3F != 62]
-        elif meta:
-            meta, rpus = donor_meta(vt, v, rv, rm, want, meta)
+        elif meta or vt["codec"] == "V_MPEGH/ISO/HEVC" and (hdr["dv"] or hdr["hdr10plus"]):
+            meta, rpus = donor_meta(vt, v, rv, rm, want, meta, hdr["hdr10plus"])
         elif vt["codec"] == "V_AV1" and (vt.get("dv") or hdr["dv"] or hdr["hdr10plus"]):
             rpus = donor_av1_meta(vt, v, rv, rm, want)
         if rpus and vt["codec"] == "V_AV1":
@@ -4273,21 +4273,32 @@ def _is_hdr10plus_sei(nal: bytes) -> bool:
     return nal[i + 1:i + 6] == HDR10P
 
 
-def own_meta(orig, vcues, vtn, A, nal_len, back=4):
-    """[HDR10+ SEI NAL, Dolby Vision RPU NAL] (the ones the original has, bytes as it wrote them) last seen in the
-    `back` cue intervals before A: what every rebuilt picture carries, so a Dolby Vision screen stays in its mode"""
+def own_meta(orig, vcues, vtn, A, nal_len, back=4, B=None):
+    """[HDR10+ SEI NAL, Dolby Vision RPU NAL] (the ones the original has, bytes as it wrote them): what every rebuilt
+    picture carries when the donor cannot give its own, so a Dolby Vision screen stays in its mode. The last seen in the
+    `back` cue intervals before A; a kind not found there (those bytes can be lost with the stretch) is the first one
+    in the `back` intervals from B, then in the file's first `back` intervals"""
     # shortcut: the repeat (RPU levels and HDR10+ curves are per scene) is only the fallback, for a donor that is not
     # the same kind, size and format or lacks a picture's metadata (donor_meta); a long gap then shows one scene's levels
-    pos = [p for _t, p in vcues if p < A][-back:]
-    sei = rpu = None
-    for _p, _e, _ts, blocks in orig.clusters(pos[0], A, strict=False) if pos else ():
-        for tr, _t, _k, d, _du in blocks:
-            for n in split_nals(d, nal_len) if tr == vtn else ():
-                if n and (n[0] >> 1) & 0x3F == 62:
-                    rpu = bytes(n)
-                elif _is_hdr10plus_sei(n):
-                    sei = bytes(n)
-    return [n for n in (sei, rpu) if n]
+    def scan(lo, hi, first):
+        got = {}
+        for _p, _e, _ts, blocks in orig.clusters(lo, hi, strict=False):
+            for tr, _t, _k, d, _du in blocks:
+                for n in split_nals(d, nal_len) if tr == vtn else ():
+                    k = "rpu" if n and (n[0] >> 1) & 0x3F == 62 else "sei" if _is_hdr10plus_sei(n) else None
+                    if k and not (first and k in got):
+                        got[k] = bytes(n)
+        return got
+
+    ps = [p for _t, p in vcues]
+    pos = [p for p in ps if p < A][-back:]
+    have = scan(pos[0], A, False) if pos else {}
+    for lo_i in ([k for k, p in enumerate(ps) if B is not None and p >= B][:1] if B is not None else []) + [0]:
+        if len(have) == 2 or not ps:
+            break
+        hi = ps[lo_i + back] if lo_i + back < len(ps) else orig.end
+        have = {**scan(ps[lo_i], hi, True), **have}
+    return [have[k] for k in ("sei", "rpu") if k in have]
 
 
 def _is_rpu(x):
@@ -4375,7 +4386,7 @@ def add_av1_meta(data: bytes, meta: bytes) -> bytes:
     return b"".join(o for _t, o, _p in ob[:k]) + meta + b"".join(o for _t, o, _p in ob[k:])
 
 
-def donor_meta(vt, v, rv, rm, want, meta):
+def donor_meta(vt, v, rv, rm, want, meta, plus=None):
     """(meta, {key: [NAL, ...]}) of a profile 8 / HDR10+ stretch: each picture takes the donor's own RPU (donor also
     profile 8) and HDR10+ SEI for its display time when the donor's picture is our size and format, unfiltered, and
     has them on every picture of the stretch; a kind it cannot give stays in meta, the original's last, repeated"""
@@ -4386,7 +4397,7 @@ def donor_meta(vt, v, rv, rm, want, meta):
     kinds = []
     if same and odv and odv[0] == 8 and dv and dv[0].get("dv_profile") == 8:
         kinds.append((_is_rpu, "Dolby Vision RPU"))
-    if same and any(_is_hdr10plus_sei(x) for x in meta):
+    if same and (any(_is_hdr10plus_sei(x) for x in meta) if plus is None else plus):
         kinds.append((_is_hdr10plus_sei, "HDR10+ SEI"))
     per = {k: [] for k in want}
     for pick, what in kinds:

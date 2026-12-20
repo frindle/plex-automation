@@ -1198,16 +1198,14 @@ def plan(a, rep, work):
         raise
 
 
-def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, A):
+def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, A, B=None):
     """(meta, {sample index: [donor's HDR10+ SEI, RPU]} of the stretch's pictures by display time or None). A profile 5
     original refuses without every RPU (its colours come from them); profile 8 / HDR10+ keep what the donor can give,
     and a kind it cannot give stays in meta: the original's last before byte A, repeated on every rebuilt picture"""
     p5 = vt.get("dv") == (5, 0) and vt["codec"] == HEVC
     if vt["codec"] != HEVC or not (vt.get("dv") or v["hdr"]["hdr10plus"]):
         return [], None
-    meta = sx.own_meta(orig, orig.vcues(), orig.vtrack, A, 4)
-    if not (p5 or meta):
-        return [], None
+    meta = sx.own_meta(orig, orig.vcues(), orig.vtrack, A, 4, B=B)
     D = range(ia, ib)
     want = {i: orig.cts[i] / orig.timescale + clk + voff for i in D}
     if p5 and (v.get("pre_vf") or v.get("post_vf") or v.get("fit")):
@@ -1229,7 +1227,7 @@ def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, A):
     try:
         if p5:
             return [x for x in meta if not sx._is_rpu(x)], {k: [x] for k, x in sx.donor_rpus(rm, want).items()}
-        return sx.donor_meta(vt, v, rv, rm, want, meta)
+        return sx.donor_meta(vt, v, rv, rm, want, meta, v["hdr"]["hdr10plus"])
     finally:
         if rm is not None:
             rm.f.close()
@@ -1329,7 +1327,11 @@ def _plan(orig, a, rep, work):
            for s, e in zip(syncs, syncs[1:])]
     chunks = [dict(i0=i0, i1=i1) for i0, i1 in sx.chunk_ranges([(x["end_t"] - x["t"]) / ts for x in ivs], CHUNK_S)]
     vtn = vt["number"]
-    meta, rpus = _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, a.at)
+    meta, rpus = _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, a.at, a.to)
+    got = meta + [x for p in (rpus or {}).values() for x in p]
+    hd = v["hdr"]
+    loses = sx.loses_text(1, vt, None, v, dict(hd, dv=bool(hd["dv"]) and not any(sx._is_rpu(x) for x in got),
+                                               hdr10plus=hd["hdr10plus"] and not any(sx._is_hdr10plus_sei(x) for x in got)))
     qsv = None
     if gpu and shutil.which("qsvenc"):  # one SPS for the stretch: its longest B run and its deepest reorder
         fts = [(frame_types(orig, list(range(x["s"], x["e"]))), x) for x in ivs]
@@ -1343,7 +1345,7 @@ def _plan(orig, a, rep, work):
         pad=_share_pad(of, vt["w"], vt["h"]) if share_x else None,
         share_ref=next((int(p[4:]) for p in share_x if p.startswith("ref=")), None),
         pid=sx.pick_ps_ids(codec, ps), qp_seed={}, lock=threading.Lock(), placed_v=[],
-        strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": []}})
+        strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": loses}})
 
 
 def build_chunk(S, c):

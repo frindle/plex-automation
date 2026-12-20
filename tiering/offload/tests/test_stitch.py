@@ -2236,7 +2236,7 @@ def test_own_meta_takes_the_last_rpu_and_sei_before_the_gap(tmp_path):
     m = st.MkvLayout(p)
     try:
         assert st.own_meta(m, m.vcues(), 1, seg0 + rel[2], 4) == [HDRP, RPU]
-        assert st.own_meta(m, m.vcues(), 1, seg0 + rel[0], 4) == []   # nothing before the first cluster
+        assert st.own_meta(m, m.vcues(), 1, seg0 + rel[0], 4) == [HDRP, RPU]   # nothing before the first cluster: the file's first
     finally:
         m.f.close()
 
