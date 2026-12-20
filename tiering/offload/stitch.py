@@ -1007,13 +1007,16 @@ def bla_patches(data: bytes, nal_len: int):
     return out
 
 
-def junction_at_b(codec, nal_len, after_video):
+def junction_at_b(codec, nal_len, after_video, h264=None):
     """How the original continues at B. after_video: [(ticks, data)] of the video blocks of the cluster at B, in
     decode order. Returns (dropped, kept, patch, why): leading pictures a decoder will skip once the CRA at B is
     marked BLA (their display slots must come from the rebuilt gap), leading pictures it still decodes, the
     byte patches for the IRAP, and a reason when this end cannot be joined.
     A CRA at B is always marked BLA, leading pictures or not: decoded after rebuilt pictures it takes its picture
-    order count from them and can display before the last of them. A BLA starts a fresh sequence."""
+    order count from them and can display before the last of them. A BLA starts a fresh sequence.
+    H.264: a non-IDR I at B (an open GOP) is joined only when h264 = {"sps": h264_sps_info, "pps": fake_il_pps}
+    of the original says our stretch can run under that SPS (h264_open_i_why); its leading pictures (decoded after
+    it, shown before it, non-reference) are dropped like RASL pictures and come from the rebuilt gap."""
     if not after_video:
         return [], [], [], None
     t0, d0 = after_video[0]
@@ -1028,7 +1031,15 @@ def junction_at_b(codec, nal_len, after_video):
         lead.append((t, first_picture_nal(codec, d, nal_len)))
     if codec != "V_MPEGH/ISO/HEVC":
         if cls != "IDR":
-            return [], [], [], "the picture at the end of the gap is not an IDR"
+            if h264 is None:
+                return [], [], [], "the picture at the end of the gap is not an IDR"
+            why = h264_open_i_why(d0, nal_len, h264)
+            if why:
+                return [], [], [], "the picture at the end of the gap " + why
+            if any(t < t0 and any(x and nal_type(codec, x) == 1 and x[0] >> 5 & 3 for x in split_nals(d, nal_len))
+                   for t, d in after_video[1:]):
+                return [], [], [], "a leading picture at the end of the gap is a reference picture"
+            return [t for t, _ in lead], [], [], None
         return [], [t for t, _ in lead], [], None
     if cls not in ("IDR", "CRA", "BLA"):
         return [], [], [], "the picture at the end of the gap is not a random access point"
@@ -1037,6 +1048,104 @@ def junction_at_b(codec, nal_len, after_video):
     if rasl and cls != "CRA":
         return [], [], [], "RASL pictures after a %s at the end of the gap" % cls
     return rasl, radl, (bla_patches(d0, nal_len) if cls == "CRA" else []), None
+
+
+def h264_open_i_why(d0: bytes, nal_len: int, h264: dict):
+    """why the non-IDR picture starting access unit d0 cannot be the end of a rebuilt H.264 stretch, or None. It must
+    be a reference I picture; a non-IDR picture cannot start a new SPS, so our pictures run under the original's
+    (frame pictures only: Quick Sync writes no field or MBAFF pictures), with frame_num and POC continuing
+    ours (h264_open_plan)"""
+    sp = h264["sps"]
+    if not sp.get("frame_mbs_only", 0):
+        return "is not an IDR and the original is coded interlaced (Quick Sync cannot write the pictures that join it)"
+    if "fn_bits" not in sp or sp.get("poc_type") not in (0, 2):
+        return "is not an IDR and the original's picture order count type is not joined"
+    i = h264_open_i(d0, nal_len, h264)
+    if i is None:
+        return "is not an IDR or a reference I picture"
+    return None
+
+
+def h264_open_i(d0: bytes, nal_len: int, h264: dict):
+    """{"frame_num", "poc_lsb"} of the reference I slice that starts access unit d0, or None when the first
+    picture is not a reference I picture or its header cannot be read"""
+    for x in split_nals(d0, nal_len):
+        if not x or x[0] & 0x1F in (6, 7, 8, 9):
+            continue
+        if x[0] & 0x1F != 1 or not x[0] >> 5 & 3:
+            return None
+        try:
+            rb = _unesc(x[1:])
+            h = slice_head(rb, False, 1, h264["sps"], h264["pps"])
+            if h["kind"] not in (2, 4):
+                return None
+            r = Bits(rb)
+            r.i = h["fn"][0]
+            fn = r.u(h264["sps"]["fn_bits"])
+            lsb = None
+            if h["poc"]:
+                r.i = h["poc"][0]
+                lsb = r.u(h264["sps"]["poc_bits"])
+            return {"frame_num": fn, "poc_lsb": lsb}
+        except (IndexError, ValueError, ToolError):
+            return None
+    return None
+
+
+def h264_open_plan(n: int, fn_bits: int, poc_type: int, poc_bits: int, i: dict):
+    """[(frame_num, poc_lsb or None)] for our n pictures (an IDR, then reference P pictures, decoded in display
+    order) in front of the original's I picture i = {"frame_num", "poc_lsb"} so that the I continues them: its frame_num
+    follows our last reference picture's (no gap), and its picture order count (derived against our last
+    picture's, 8.2.1) is above all of ours. None when n pictures cannot do that: n must be congruent to the I's
+    frame_num modulo MaxFrameNum (h264_open_n), and with POC type 0 the steps of at most MaxPicOrderCntLsb/2 - 1
+    must reach a count just below the I's."""
+    mfn = 1 << fn_bits
+    if n < 1 or n % mfn != i["frame_num"] % mfn:
+        return None
+    out = [(j % mfn, 0 if poc_type == 0 else None) for j in range(n)]
+    if poc_type == 2:
+        return out
+    mpoc = 1 << poc_bits
+    if n == 1:
+        return out if 0 < i["poc_lsb"] < mpoc // 2 else None
+    # our last picture's count T = (I's lsb - 2) mod MaxPicOrderCntLsb, reached in n - 1 steps of 1 .. MaxPicOrderCntLsb/2 - 1
+    t = (i["poc_lsb"] - 2) % mpoc
+    while t < n - 1:
+        t += mpoc
+    if t > (n - 1) * (mpoc // 2 - 1):
+        return None
+    base, extra = divmod(t, n - 1)
+    poc = 0
+    for j in range(1, n):
+        poc += base + (1 if j <= extra else 0)
+        out[j] = (j % mfn, poc % mpoc)
+    return out
+
+
+def h264_open_n(i: dict, fn_bits: int, lo: int) -> int:
+    """the smallest picture count of at least lo that h264_open_plan takes for the I picture i: frame_num itself,
+    plus MaxFrameNum as many times as the lead needs"""
+    mfn = 1 << fn_bits
+    f = i["frame_num"] % mfn
+    n = f
+    while n < lo:
+        n += mfn
+    return n
+
+
+def h264_restamp(nal: bytes, sps: dict, pps: dict, new_sps: dict, pps_id: int, fn: int, lsb) -> bytes:
+    """one of our slice NALs (frame_mbs_only, under our SPS sps / pps) as a slice under the original's SPS new_sps: its
+    PPS id (a set of ours that points at that SPS), frame_num and POC lsb written with the original's widths"""
+    rb = _unesc(nal[1:])
+    idr, ref = nal[0] & 0x1F == 5, nal[0] >> 5 & 3
+    try:
+        h = slice_head(rb, idr, ref, sps, pps)
+    except (IndexError, ValueError):
+        raise ToolError("our slice header cannot be read") from None
+    edits = [(*h["pps"], [_ue(pps_id)]), (*h["fn"], [(fn, new_sps["fn_bits"])])]
+    if h["poc"]:
+        edits.append((*h["poc"], [(lsb, new_sps["poc_bits"])]))
+    return nal[:1] + _esc(_rehead(rb, h, edits, pps["cabac"]))
 
 
 JOIN_CAP_S = 30.0  # a stretch's end moves on to a cue whose picture can be joined at most this far
@@ -1788,62 +1897,101 @@ def fake_il_pps(nal: bytes) -> dict:
         raise ToolError("our PPS cannot be read") from None
 
 
+def slice_head(rb: bytes, idr: bool, ref: int, sps: dict, pps: dict) -> dict:
+    """bit positions in a slice's RBSP header (frame_mbs_only 1 or field_pic_flag 0 slices of a progressive-coded
+    frame): {"pps": (lo, hi), "fn": (lo, hi), "ins" (where field_pic_flag goes), "poc": (lo, hi) or None, "end"},
+    "kind" 0 P, 1 B, 2 I, 3 SP, 4 SI. IndexError / ValueError on a header that cannot be read."""
+    r = Bits(rb)
+    r.ue()
+    k = r.ue() % 5
+    p_lo = r.i
+    r.ue()
+    out = {"kind": k, "pps": (p_lo, r.i), "fn": (r.i, r.i + sps["fn_bits"])}
+    r.u(sps["fn_bits"])
+    out["ins"] = r.i
+    if idr:
+        r.ue()
+    out["poc"] = None
+    if sps["poc_type"] == 0:
+        out["poc"] = (r.i, r.i + sps["poc_bits"])
+        r.u(sps["poc_bits"])
+        if pps["bottom_poc"]:
+            r.se()
+    elif sps["poc_type"] != 2:
+        raise ToolError("our slice's picture order count type is not read")
+    if pps["redundant"]:
+        r.ue()
+    if k == 1:
+        r.u(1)
+    if k in (0, 1, 3) and r.u(1):  # num_ref_idx_active_override
+        r.ue()
+        if k == 1:
+            r.ue()
+    for _ in range(2 if k == 1 else 1 if k in (0, 3) else 0):  # ref_pic_list_modification
+        if r.u(1):
+            while r.ue() != 3:
+                r.ue()
+    if (pps["weighted"] and k in (0, 3)) or (pps["bipred"] == 1 and k == 1):
+        raise ToolError("our slice has a prediction weight table")
+    if ref:  # dec_ref_pic_marking
+        if idr:
+            r.u(2)
+        elif r.u(1):
+            while (op := r.ue()) != 0:
+                if op in (1, 3):
+                    r.ue()
+                if op in (2, 3, 6):
+                    r.ue()
+                if op == 4:
+                    r.ue()
+    if pps["cabac"] and k in (0, 1, 3):
+        r.ue()
+    r.se()
+    if pps["dbk"] and r.ue() != 1:
+        r.se()
+        r.se()
+    out["end"] = r.i
+    if r.i > len(rb) * 8:
+        raise IndexError
+    return out
+
+
+def _rehead(rb: bytes, h: dict, edits, cabac: int) -> bytes:
+    """rb with the header bits of edits [(lo, hi, [(value, nbits)])] (apart) replaced. CAVLC slice data follows the
+    header bit by bit; a CABAC slice's data starts on a byte boundary, so its alignment bits (ones) are laid anew"""
+    edits = sorted(edits, key=lambda e: -e[0])
+    if not cabac:
+        for lo, hi, new in edits:
+            rb = _splice_bits(rb, lo, hi, new)
+        return rb
+    end = h["end"]
+    d = (end + 7) // 8
+    head = int.from_bytes(rb[:d], "big") >> (d * 8 - end)
+    for lo, hi, new in edits:
+        low = end - hi
+        nb = sum(n for _v, n in new)
+        mid = 0
+        for v, n in new:
+            mid = mid << n | v
+        end_new = end - (hi - lo) + nb
+        tail = head & ((1 << low) - 1)
+        top = head >> (low + hi - lo)
+        head = ((top << nb | mid) << low) | tail
+        end = end_new
+    pad = -end % 8
+    head = head << pad | (1 << pad) - 1
+    return head.to_bytes((end + pad) // 8, "big") + rb[d:]
+
+
 def fake_il_slice(nal: bytes, sps: dict, pps: dict) -> bytes:
     """a slice NAL with field_pic_flag 0 added behind its frame_num (7.3.3). The bits behind move by one; a CABAC
     slice's data starts on a byte boundary, so its alignment bits are laid anew"""
     rb = _unesc(nal[1:])
-    idr, ref = nal[0] & 0x1F == 5, nal[0] >> 5 & 3
     try:
-        r = Bits(rb)
-        r.ue()
-        k = r.ue() % 5  # 0 P, 1 B, 2 I, 3 SP, 4 SI
-        r.ue()
-        r.u(sps["fn_bits"])
-        ins = r.i
-        if idr:
-            r.ue()
-        if sps["poc_type"] == 0:
-            r.u(sps["poc_bits"])
-            if pps["bottom_poc"]:
-                r.se()
-        elif sps["poc_type"] != 2:
-            raise ToolError("our slice's picture order count type is not read")
-        if pps["redundant"]:
-            r.ue()
-        if k == 1:
-            r.u(1)
-        if k in (0, 1, 3) and r.u(1):  # num_ref_idx_active_override
-            r.ue()
-            if k == 1:
-                r.ue()
-        for _ in range(2 if k == 1 else 1 if k in (0, 3) else 0):  # ref_pic_list_modification
-            if r.u(1):
-                while r.ue() != 3:
-                    r.ue()
-        if (pps["weighted"] and k in (0, 3)) or (pps["bipred"] == 1 and k == 1):
-            raise ToolError("our slice has a prediction weight table")
-        if ref:  # dec_ref_pic_marking
-            if idr:
-                r.u(2)
-            elif r.u(1):
-                while (op := r.ue()) != 0:
-                    if op in (1, 3):
-                        r.ue()
-                    if op in (2, 3, 6):
-                        r.ue()
-                    if op == 4:
-                        r.ue()
-        if pps["cabac"] and k in (0, 1, 3):
-            r.ue()
-        r.se()
-        if pps["dbk"] and r.ue() != 1:
-            r.se()
-            r.se()
-        end = r.i
-        if end > len(rb) * 8:
-            raise IndexError
+        h = slice_head(rb, nal[0] & 0x1F == 5, nal[0] >> 5 & 3, sps, pps)
     except (IndexError, ValueError):
         raise ToolError("our slice header cannot be read") from None
+    ins, end = h["ins"], h["end"]
     if not pps["cabac"]:
         return nal[:1] + _esc(_splice_bits(rb, ins, ins, [(0, 1)]))
     d = (end + 7) // 8
