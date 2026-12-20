@@ -2327,10 +2327,11 @@ def gpu_opens(enc, pix_fmt, run=None, now=time.monotonic) -> bool:
     return hit[1]
 
 
-def _mkv_gpu_blocker(vt):
-    """With CPU encodes off: why no GPU encoder opens with this MKV video track's bit depth and chroma
+def _mkv_gpu_blocker(vt, only_qsv=False):
+    """With CPU encodes off: why no GPU encoder opens with this MKV (or MP4) video track's bit depth and chroma
     (Hi10P has none: h264_nvenc and h264_qsv are 8-bit), or None. AV1 reads them from the av1C's sequence
-    header; one that is not there is read off the key frame by av1_blockers."""
+    header; one that is not there is read off the key frame by av1_blockers. only_qsv: the MP4 rebuild
+    drives Quick Sync alone."""
     if vt["codec"] == "V_AV1":
         try:
             cp = vt["private"] or b""
@@ -2357,7 +2358,7 @@ def _mkv_gpu_blocker(vt):
         chroma, depth = f["chroma_format_idc"], f["bit_depth_luma"]
     pf = "yuv4%sp%s" % ({1: "20", 2: "22", 3: "44"}.get(chroma, "20"), "" if depth == 8 else "%dle" % depth)
     fam = "h264" if avc else "hevc"
-    encs = [fam + "_nvenc"] + ([fam + "_qsv"] if qsv_on() else [])
+    encs = ([] if only_qsv else [fam + "_nvenc"]) + ([fam + "_qsv"] if qsv_on() else [])
     if any(gpu_opens(e, pf) for e in encs):
         return None
     return "no GPU encoder opens %s %s (%s)" % (fam, pf, CPU_OFF)
@@ -2369,7 +2370,7 @@ def rebuild_blockers(path):
     from . import avistitch, mp4stitch
     try:
         if mp4stitch.is_mp4(path):
-            return mp4stitch.blockers(path) or (None if cpu_encode() else "the MP4 rebuild drives x264/x265: " + CPU_OFF)
+            return mp4stitch.blockers(path) if cpu_encode() else mp4stitch.blockers(path, gpu=True)
         if avistitch.is_avi(path):
             return avistitch.blockers(path) or (
                 None if cpu_encode() else "MPEG-4 ASP has no GPU encoder (%s)" % CPU_OFF)

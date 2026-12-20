@@ -1937,7 +1937,7 @@ def _gpu_ffmpeg(monkeypatch, ok_for):
     return cmds
 
 
-def test_gate_with_cpu_encodes_off_refuses_avi_and_mp4(monkeypatch):
+def test_gate_with_cpu_encodes_off_refuses_avi_and_asks_the_mp4_gate_for_the_gpu_path(monkeypatch):
     from tiering.offload import avistitch, mp4stitch
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
     monkeypatch.setattr(mp4stitch, "is_mp4", lambda p: False)
@@ -1946,10 +1946,11 @@ def test_gate_with_cpu_encodes_off_refuses_avi_and_mp4(monkeypatch):
     assert "MPEG-4 ASP has no GPU encoder" in st.rebuild_blockers("a.avi")
     monkeypatch.setattr(avistitch, "is_avi", lambda p: False)
     monkeypatch.setattr(mp4stitch, "is_mp4", lambda p: True)
-    monkeypatch.setattr(mp4stitch, "blockers", lambda p: None)
-    assert st.rebuild_blockers("a.mp4") == "the MP4 rebuild drives x264/x265: " + st.CPU_OFF
+    asked = []
+    monkeypatch.setattr(mp4stitch, "blockers", lambda p, gpu=False: asked.append(gpu))
+    assert st.rebuild_blockers("a.mp4") is None and asked == [True]
     monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
-    assert st.rebuild_blockers("a.mp4") is None
+    assert st.rebuild_blockers("a.mp4") is None and asked == [True, False]
     monkeypatch.setattr(mp4stitch, "is_mp4", lambda p: False)
     monkeypatch.setattr(avistitch, "is_avi", lambda p: True)
     assert st.rebuild_blockers("a.avi") is None
