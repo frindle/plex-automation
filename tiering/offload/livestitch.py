@@ -869,7 +869,8 @@ class Rescue:
             if job["state"] != "planning" or job.get("built") or self._stop.is_set():
                 return False
             nxt = min(((p, t) for t, p in self._cues if p > job["B"]), default=None)
-            if nxt is None or nxt[0] > self.end or nxt[1] * self._scale / 1e9 - job["t"][1] > WIDEN_S:
+            tb0 = job.get("tb0", job["t"][1])  # WIDEN_S counts from the first end, not from the last widening
+            if nxt is None or nxt[0] > self.end or nxt[1] * self._scale / 1e9 - tb0 > WIDEN_S:
                 return False
             A, B, dead, group = job["A"], nxt[0], set(job["dead"]), []
             while True:
@@ -883,7 +884,7 @@ class Rescue:
                 A, B = min([A] + [j["A"] for j in more]), max([B] + [j["B"] for j in more])
                 for j in more:
                     dead |= j["dead"]
-            new["dead"] = dead
+            new["dead"], new["tb0"] = dead, tb0
             self._jobs = [j for j in self._jobs if j is not job and not _among(j, group)] + [new]
             log.info("live stitch of %s: the picture at %d cannot be joined; the stretch ends at %d", self.id[:8],
                      job["B"], new["B"])
