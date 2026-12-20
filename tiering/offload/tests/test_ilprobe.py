@@ -48,3 +48,22 @@ def test_the_picture_timing_sei_gives_pic_struct():
     assert ilprobe.hevc_pic_struct(sei) == 3
     assert ilprobe.hevc_pic_struct(bytes([39 << 1, 1, 5, 1, 0, 0x80])) is None  # another message
     assert ilprobe.hevc_pic_struct(bytes([1 << 1, 1, 1, 1, 0x30, 0x80])) is None  # not an SEI NAL
+
+
+def _blocker(monkeypatch, vui, form="progressive"):
+    from tiering.offload.tests.test_stitch import _hevc_sps_x265
+    sps = _hevc_sps_x265(vui=vui)
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [sps]})
+    monkeypatch.setattr(ilprobe, "packets", lambda m: [])
+    monkeypatch.setattr(ilprobe, "hevc_form", lambda m, vt, pk: {"form": form})
+    return st.hevc_il_blocker(None, {"codec": "V_MPEGH/ISO/HEVC", "private": b""})
+
+
+def test_hevc_field_pictures_and_interlaced_pic_struct_are_named_blockers(monkeypatch):
+    plain = "1" + "0" * 5 + "00"  # a VUI with neither field flag
+    assert _blocker(monkeypatch, "0") is None and _blocker(monkeypatch, plain) is None
+    assert "field_seq_flag 1" in _blocker(monkeypatch, "1" + "0" * 5 + "10")
+    ffip = "1" + "0" * 5 + "01"
+    assert _blocker(monkeypatch, ffip, "progressive") is None  # frame_field_info with pic_struct 0 is progressive
+    assert "pic_struct SEI" in _blocker(monkeypatch, ffip, "frame pictures, pic_struct says interlaced")
+

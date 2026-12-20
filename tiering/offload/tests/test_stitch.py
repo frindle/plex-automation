@@ -1139,7 +1139,7 @@ def test_hevc_sets_and_slices_move_to_ids_the_original_does_not_use(sub):
 
 
 def _hevc_sps_x265(h=1080, ctu_diff=3, min_cb=0, depth=0, amp=0, dpb=(4, 2, 9), tier="1", profile="00010",
-                   sid=0, conf=None, sets=(), lt=()):
+                   sid=0, conf=None, sets=(), lt=(), vui="0"):
     """an SPS laid out as libx265 writes one: 1920 x h 10-bit 4:2:0, every field up to the VUI flag; sets are
     short-term sets as coded, lt (POC lsb, used) long-term pictures"""
     win = ["1", _ue(conf[0]), _ue(conf[1]), _ue(conf[2]), _ue(conf[3])] if conf else ["0"]
@@ -1148,7 +1148,7 @@ def _hevc_sps_x265(h=1080, ctu_diff=3, min_cb=0, depth=0, amp=0, dpb=(4, 2, 9), 
          _ue(sid), _ue(1), _ue(1920), _ue(h), *win, _ue(2), _ue(2), _ue(4),
          "1", _ue(dpb[0]), _ue(dpb[1]), _ue(dpb[2]),
          _ue(min_cb), _ue(ctu_diff), _ue(0), _ue(3), _ue(depth), _ue(depth),
-         "0", str(amp), "1", "0", _ue(len(sets)), *sets, *ltp, "1", "1", "0", "0"]
+         "0", str(amp), "1", "0", _ue(len(sets)), *sets, *ltp, "1", "1", vui, "0"]
     return bytes([33 << 1, 1]) + _bits(*f)
 
 
