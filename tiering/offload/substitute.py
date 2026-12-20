@@ -695,10 +695,16 @@ def _pwrite_all(fd, buf, off):
         done += os.pwrite(fd, view[done:], off + done)
 
 
+class _Stopping(Exception):
+    """The runner is stopping (STOP set) while a swap fetches: it rolls back and is deferred."""
+
+
 def _write_region(reader, remote, fd, off, n, what):
     """Copy remote[off:off+n] into the stub one piece at a time; return its BLAKE3 hex."""
     h, got = blake3.blake3(), 0
     while got < n:
+        if STOP.is_set():  # a shutdown ends the fetch at the next piece, not at the supervisor's kill
+            raise _Stopping()
         raw = _read_piece(reader, remote, off + got, min(ops.CHUNK, n - got), what)
         _pwrite_all(fd, raw, off + got)
         h.update(raw)
@@ -877,6 +883,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
                 raise ops.OpsError(f"cannot be rebuilt from another release ({why})")
     except Exception as e:  # noqa: BLE001  # remote faults, missing segments, disk faults
         _rollback_prepared(db, rec, d)
+        if isinstance(e, _Stopping):
+            return fail(STOPPED)  # not a try and not a bad release
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     manifest = {"v": 1, "id": nid, "ext": ext, "size": size, "mtime_ns": sst.st_mtime_ns,
                 "head_len": lay.head_len, "tail_len": lay.tail_len, "stub_path": stub,

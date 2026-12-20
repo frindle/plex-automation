@@ -492,3 +492,24 @@ def test_a_swap_head_head_is_the_smaller_of_twenty_minutes_and_twenty_percent(tm
     monkeypatch.setattr(ops, "plan_layout", lambda lib, size, frac=0.20: seen.append(frac) or real(lib, size, frac))
     assert w.sub.substitute_release(w.db, w.st.get(w.db, "aaaaaaaaaaaaaaaa"), w.deps).ok
     assert seen == [pytest.approx(want)]
+
+
+def test_a_runner_stop_during_the_fetch_rolls_back_and_defers(tmp_path, monkeypatch):
+    # 12-13..12-20: row 6290d514's swap was killed 13 times mid-fetch by the supervisor after a stop;
+    # a stop now ends the fetch at the next piece, rolls back, and is a deferral (no try, no bad release)
+    w = world(tmp_path, monkeypatch)
+    monkeypatch.setattr(w.sub, "STOP", threading.Event())
+    monkeypatch.setattr(w.sub.ops, "CHUNK", MIB)
+    real, writes = w.sub._pwrite_all, []
+
+    def pwrite(*a):
+        writes.append(a)
+        w.sub.STOP.set()
+        return real(*a)
+    monkeypatch.setattr(w.sub, "_pwrite_all", pwrite)
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.STOPPED
+    assert len(writes) == 1  # ended at the next piece
+    assert os.path.basename(os.readlink(w.lib)) == "aaaaaaaaaaaaaaaa.mkv"
+    assert w.sub.journal_all(w.db) == {} and w.sub.bad_releases(w.db, w.row["id"]) == []
+    assert w.sub._deferred(w.db, w.row["id"], w.deps) == w.sub.STOPPED
