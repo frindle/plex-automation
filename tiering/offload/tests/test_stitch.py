@@ -613,10 +613,13 @@ def _p_slice(fn, lsb):
     return bytes([3 << 5 | 1]) + _bw(body + [(0xA5, 8)])
 
 
-def _h264_after(i_nal, lead_ref=0):
+RECOVERY_SEI = bytes([6, 6, 1, 0xC4, 0x80])  # recovery point, recovery_frame_cnt 0
+
+
+def _h264_after(i_nal, lead_ref=0, sei=True):
     lead = bytes([lead_ref << 5 | 1]) + b"\x88x"
     pic = lambda n: st.length_prefixed([n], 4)  # noqa: E731
-    return [(1000, pic(i_nal)), (917, pic(lead)), (958, pic(lead)), (1083, pic(lead)), (1042, pic(lead))]
+    return [(1000, st.length_prefixed(([RECOVERY_SEI] if sei else []) + [i_nal], 4)), (917, pic(lead)), (958, pic(lead)), (1083, pic(lead)), (1042, pic(lead))]
 
 
 def test_junction_at_b_joins_an_h264_open_gop_under_a_shared_sps_and_drops_the_leading_pictures():
@@ -631,6 +634,16 @@ def test_junction_at_b_refuses_h264_open_gop_when_it_cannot_be_joined():
     assert "reference picture" in st.junction_at_b(AVC, 4, _h264_after(_i_slice(5, 20), lead_ref=2), h)[3]
     assert "interlaced" in st.junction_at_b(AVC, 4, _h264_after(_i_slice(5, 20)), {"sps": dict(H264_SPS, frame_mbs_only=0), "pps": H264_PPS})[3]
     assert st.junction_at_b(AVC, 4, _h264_after(_p_slice(5, 20)), h)[3]  # a P picture is not a join point
+
+
+def test_junction_at_b_refuses_an_h264_i_without_a_recovery_point():
+    h = {"sps": H264_SPS, "pps": H264_PPS}
+    assert "recovery point" in st.junction_at_b(AVC, 4, _h264_after(_i_slice(5, 20), sei=False), h)[3]
+
+
+def test_h264_recovery_point_reads_the_frame_count():
+    assert st.h264_recovery_point(st.length_prefixed([RECOVERY_SEI, _i_slice(5, 20)], 4), 4) == 0
+    assert st.h264_recovery_point(st.length_prefixed([_i_slice(5, 20)], 4), 4) is None
 
 
 def test_h264_open_i_reads_frame_num_and_poc():
@@ -660,17 +673,68 @@ def test_h264_open_plan_refuses_a_count_that_does_not_end_at_the_frame_num():
 
 @pytest.mark.parametrize("cabac", [0, 1])
 def test_h264_restamp_rewrites_pps_id_frame_num_and_poc_and_keeps_the_data(cabac):
-    new = {"fn_bits": 8, "poc_bits": 10}
+    new = {"fn_bits": 8, "poc_bits": 10, "poc_type": 0}
     pps = dict(H264_PPS, cabac=cabac)
     nal = _p_slice(3, 6)
-    if cabac:
-        pytest.skip("cabac slice bytes are built by the lab")
+    if cabac:  # cabac_init_idc after the flags; the data follows on a byte boundary behind ones
+        bits = [(1, 1), st._ue(5), (1, 1), (3, 4), (6, 6), (0, 3), st._ue(0), (1, 1), st._ue(1)]
+        n = sum(k for _v, k in bits)
+        pad = -n % 8
+        v = 0
+        for x, k in bits:
+            v = v << k | x
+        nal = bytes([3 << 5 | 1]) + ((v << pad | (1 << pad) - 1).to_bytes((n + pad) // 8, "big")) + b"\xa5\x5a"
     out = st.h264_restamp(nal, H264_SPS, pps, new, 20, 7, 300)
     rb = st._unesc(out[1:])
     r = st.Bits(rb)
     assert (r.ue(), r.ue(), r.ue(), r.u(8), r.u(10)) == (0, 5, 20, 7, 300)
     assert out[0] == nal[0]
-    assert (r.u(3), r.se(), r.ue(), r.u(8)) == (0, 0, 1, 0xA5)  # flags 3 bits, qp delta, dbk idc, data
+    if cabac:
+        assert (r.u(3), r.ue(), r.se(), r.ue()) == (0, 0, 0, 1)
+        assert r.i <= len(rb) * 8 - 16
+        assert rb[-2:] == b"\xa5\x5a" and set(bin(rb[-3])[2:]) <= {"0", "1"}
+        pad = -r.i % 8
+        assert r.u(pad) == (1 << pad) - 1  # alignment ones, then the data untouched
+    else:
+        assert (r.u(3), r.se(), r.ue(), r.u(8)) == (0, 0, 1, 0xA5)  # flags 3 bits, qp delta, dbk idc, data
+
+
+@pytest.mark.parametrize("nal,why", [
+    (bytes([0x01]) + _p_slice(3, 6)[1:], "not a reference"),                      # nal_ref_idc 0
+    (bytes([3 << 5 | 1]) + _bw([(1, 1), st._ue(6), (1, 1), (3, 4), (6, 6), (1, 1), (0, 4), (1, 1), st._ue(1)]), "not a reference"),  # B slice
+])
+def test_h264_restamp_refuses_pictures_the_frame_num_run_cannot_count(nal, why):
+    with pytest.raises(st.ToolError, match=why):
+        st.h264_restamp(nal, H264_SPS, H264_PPS, {"fn_bits": 8, "poc_bits": 10, "poc_type": 0}, 20, 1, 2)
+
+
+def test_h264_restamp_refuses_memory_management_marking():
+    bits = [(1, 1), st._ue(5), (1, 1), (3, 4), (6, 6), (0, 1), (0, 1), (1, 1), st._ue(1), st._ue(0), (1, 1), st._ue(1)]
+    # adaptive marking: mmco 1 (difference ue 0), then end (0)
+    bits = [(1, 1), st._ue(5), (1, 1), (3, 4), (6, 6), (0, 2), (1, 1), st._ue(1), st._ue(0), st._ue(0), (1, 1), st._ue(1)]
+    nal = bytes([3 << 5 | 1]) + _bw(bits + [(0xA5, 8)])
+    with pytest.raises(st.ToolError, match="not a reference"):
+        st.h264_restamp(nal, H264_SPS, H264_PPS, {"fn_bits": 8, "poc_bits": 10, "poc_type": 0}, 20, 1, 2)
+
+
+def test_og_share_why_names_what_the_original_sps_cannot_carry():
+    o = {"profile": 100, "frame_mbs_only": 1, "fn_bits": 4, "poc_type": 0, "poc_bits": 6, "ref": 4, "wmb": 79, "hmu": 44, "crop": None}
+    ours = dict(o, ref=3)
+    assert st.og_share_why(o, ours, {"cabac": 1}, 1) is None
+    assert "profile has no CABAC" in st.og_share_why(dict(o, profile=66), ours, {"cabac": 1}, 0)
+    assert "8x8" in st.og_share_why(dict(o, profile=77), ours, {"cabac": 0}, 1)
+    assert "reference frames" in st.og_share_why(dict(o, ref=2), ours, {"cabac": 0}, 0)
+    assert "size" in st.og_share_why(o, dict(ours, hmu=67), {"cabac": 0}, 0)
+    assert "order count type" in st.og_share_why(dict(o, poc_type=1), ours, {"cabac": 0}, 0)
+
+
+def test_h264_ctx_finds_the_sps_and_pps_the_i_picture_names():
+    sps = bytes([0x67, 66, 0, 30]) + _bw([st._ue(0), st._ue(0), st._ue(0), st._ue(2), st._ue(1), (0, 1), st._ue(79), st._ue(44), (1, 1), (0, 1), (0, 1), (0, 1)])
+    pps = bytes([0x68]) + _bw([st._ue(0), st._ue(0), (0, 1), (0, 1), st._ue(0), st._ue(0), st._ue(0), (0, 1), (0, 2), st._ue(0), st._ue(0), st._ue(0), (0, 1), (0, 1), (0, 1)])
+    d = st.length_prefixed([RECOVERY_SEI, _i_slice(5, 20)], 4)
+    c = st.h264_ctx([sps, pps], d, 4)
+    assert c["sps"]["fn_bits"] == 4 and c["sps"]["poc_type"] == 0 and c["pps"]["cabac"] == 0
+    assert st.h264_ctx([], d, 4) is None
 
 
 def test_nvenc_gets_p010_for_10_bit():
