@@ -1,6 +1,6 @@
 requests
 flask
 paramiko
-anthropic==2.19.0
+anthropic==2.22.0
 cryptography
 numpy
