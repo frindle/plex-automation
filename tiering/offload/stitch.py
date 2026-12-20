@@ -1798,6 +1798,8 @@ def fake_il_au(data: bytes, n: int, sps: dict, pps: dict, tff: bool) -> bytes:
     for x in split_nals(data, n):
         if x and x[0] & 0x1F == 6:  # the encoder's own SEI (buffering period, timing) belongs to its HRD
             continue
+        if x and x[0] & 0x1F == 7:  # the encoder's in-band SPS is progressive: it must be ours, or it wins over ours
+            x = fake_il_sps(x)
         if x and x[0] & 0x1F in (1, 5):
             out += [sei] * first
             first = False

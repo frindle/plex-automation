@@ -154,3 +154,11 @@ def test_field_order_picks_pic_struct_and_progressive_content_stays_progressive(
     assert [st.fake_il_order(interlaced, f) for f in ("tt", "bt", "bb", "tb", "progressive", None)] \
         == [True, True, False, False, None, None]
     assert st.fake_il_order(frame, "tt") is None and st.fake_il_order({}, "tt") is None
+
+
+def test_an_sps_inside_the_access_unit_is_made_interlaced_too():
+    a, _ = _slice(True, 0, "1010")
+    au = st.length_prefixed([_sps(), _pps(0), a], 4)
+    out = list(st.split_nals(st.fake_il_au(au, 4, SPS, st.fake_il_pps(_pps(0)), True), 4))
+    assert [x[0] & 0x1F for x in out] == [7, 8, 6, 5]
+    assert st.h264_sps_info(out[0])["frame_mbs_only"] == 0
