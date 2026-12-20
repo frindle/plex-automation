@@ -8,11 +8,11 @@
 # offloaded files (a live rebuild may land while they play) and whole files holding a rebuilt piece with its own SPS.
 # Decoding to memory costs the stream about 0.7 of a core at 4K (0.14 at 1080p), so every other file keeps the GPU
 # path. With no list configured or readable, every GPU chain is changed (plays, at that cost).
-# Quick Sync (VAAPI) stops at a new SPS the same way (lab 12-18, exit 218), but there decoding to memory is slower than
-# realtime at 4K (21-25 fps), so a listed input decodes on the CPU instead (37-52 fps at 4K): its -hwaccel options go,
-# Plex's own -filter_hw_device and hwupload put the frames on the GPU for the scale and encode. Only "path" lines count
-# for it (files holding a piece with its own SPS): live rebuilds here keep the original's SPS (libx265; survey 12-17,
-# 110 of 110 HEVC files), so offloaded files keep the GPU decode.
+# Quick Sync (VAAPI) stops at a new SPS the same way (exit 218): rebuilding the chain, ffmpeg's autoscale adds a software
+# scale sized from the first chain, which cannot take VA-API frames. Every VAAPI chain therefore gets the output option
+# -autoscale 0 and keeps its GPU decode, listed or not (Quick Sync rebuilds carry their own SPS; lab 2279, 12-20: through
+# the SPS change the pictures equal a decode to memory on all 2255 frames, 1.1 s of CPU against 33 s for the CPU decode;
+# without an SPS change the output is the same packets).
 # Quick Sync HDR tone mapping: Plex's OpenCL branch (hwmap opencl, tonemap_opencl, hwmap back) writes the whole output,
 # then Plex's bundled Intel compute runtime (24.52) aborts at teardown (reference_tracked_object.h:134, SIGABRT; jobs
 # 1979-1981, 12-19) and Plex throws the finished job away and redoes the rest on the CPU. For a chain that uses OpenCL,
@@ -38,9 +38,9 @@ q=$(printf %s "${TIERING_SPS_LIST:-}" | sed "s/'/'\\\\''/g")
 # filters"). When Plex's chain starts with hwupload anyway, decoding to memory lets the same chain run through the
 # switch: hwupload puts the frames back on the GPU. Every other command line goes through unchanged.
 # Only inputs in the list L are changed (see the init script): "prefix <dir>/" or "path <file>" lines, matched against
-# the input as given and as it resolves. A VAAPI chain (Quick Sync) decodes on the CPU instead, for "path" lines only.
-# shortcut: an offloaded file whose live rebuild cannot keep the SPS stops at that stretch on Quick Sync until Plex
-# restarts the transcode; list it as a path when such a stretch is written if it shows up in the stitch reports.
+# the input as given and as it resolves. A VAAPI chain (Quick Sync) keeps the GPU decode and gets -autoscale 0 before
+# its output (the last argument), whatever its input: ffmpeg then rebuilds the chain at a new SPS without a software scale.
+# An OpenCL (HDR tone map) chain of a "path" input still decodes on the CPU: OpenCL stops at the new SPS regardless.
 real="$(dirname "$0")/Plex Transcoder.real"
 listed() {  # 0: a path line, 2: under a prefix line only, 1: not listed
   r=$(readlink -f "$1" 2>/dev/null) || r=$1; got=1
@@ -65,9 +65,19 @@ for a; do
 done
 mode=
 if [ "$up" = 1 ]; then
-  if [ "$hw" = vaapi ]; then [ "$path" = 1 ] && [ "$fhd" = 1 ] && mode=vaapi; elif [ "$hit" = 1 ]; then mode=cuda; fi
+  # shortcut: an OpenCL tone map still stops at a rebuilt stretch's own SPS with or without -autoscale 0 (lab 2290), so a
+  # file listed as holding one decodes on the CPU there, as before; drop this once plex-pool-keep.so passes its lab
+  if [ "$hw" = vaapi ]; then if [ "$ocl" = 1 ] && [ "$path" = 1 ] && [ "$fhd" = 1 ]; then mode=vaapisw; else mode=vaapi; fi
+  elif [ "$hit" = 1 ]; then mode=cuda; fi
 fi
-if [ -n "$mode" ]; then
+if [ "$mode" = vaapi ]; then
+  n=$#; i=0
+  while [ "$i" -lt "$n" ]; do
+    a=$1; shift; i=$((i + 1))
+    [ "$i" = "$n" ] && set -- "$@" -autoscale 0
+    set -- "$@" "$a"
+  done
+elif [ -n "$mode" ]; then
   n=$#; i=0
   while [ "$i" -lt "$n" ]; do
     a=$1; shift; i=$((i + 1))
@@ -76,7 +86,7 @@ if [ -n "$mode" ]; then
       case $mode:$a in
         cuda:-hwaccel_output_format | cuda:-hwaccel_output_format:*)
           if [ "$1" = cuda ]; then shift; i=$((i + 1)); continue; fi ;;
-        vaapi:-hwaccel | vaapi:-hwaccel:* | vaapi:-hwaccel_device | vaapi:-hwaccel_device:* | vaapi:-hwaccel_output_format | vaapi:-hwaccel_output_format:*)
+        vaapisw:-hwaccel | vaapisw:-hwaccel:* | vaapisw:-hwaccel_device | vaapisw:-hwaccel_device:* | vaapisw:-hwaccel_output_format | vaapisw:-hwaccel_output_format:*)
           shift; i=$((i + 1)); continue ;;
       esac
     fi

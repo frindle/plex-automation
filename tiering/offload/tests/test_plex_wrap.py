@@ -63,24 +63,29 @@ VACHAIN = ["-filter_complex", "[0:0]hwupload[0];[0]scale_vaapi=w=1280:h=720:form
            "-filter_hw_device", "vaapi"]
 
 
-def test_quick_sync_decodes_on_the_cpu_only_for_path_lines():
+def test_quick_sync_chains_keep_the_gpu_decode_and_get_autoscale_0():
+    """lab 2279: at a rebuilt stretch's own SPS a VAAPI chain runs through when ffmpeg adds no software scale on the
+    rebuild (-autoscale 0, an output option: before the output, the last argument), listed input or not"""
     with tempfile.TemporaryDirectory() as d:
         mount, lib = os.path.join(d, "fs"), os.path.join(d, "lib")
         os.makedirs(mount)
         os.makedirs(lib)
-        stitched, offloaded = os.path.join(lib, "stitched.mkv"), os.path.join(mount, "id1.mkv")
-        for p in (stitched, offloaded):
+        stitched, offloaded, plain = os.path.join(lib, "stitched.mkv"), os.path.join(mount, "id1.mkv"), os.path.join(lib, "p.mkv")
+        for p in (stitched, offloaded, plain):
             open(p, "w").close()
         lst = os.path.join(d, "plex-sps.list")
         with open(lst, "w") as f:
             f.write(f"prefix {mount}/\npath {stitched}\n")
-        assert run(d, [*VA, "-i", stitched, *VACHAIN], lst) == [VA[0], VA[1], "-i", stitched, *VACHAIN]
-        for args in ([*VA, "-i", offloaded, *VACHAIN],  # offloaded: live rebuilds keep the SPS, the GPU decode stays
-                     [*VA, "-i", stitched, *VACHAIN[:2]],  # no -filter_hw_device: hwupload would have no device
-                     [*VA, "-i", stitched, "-vf", "scale_vaapi=w=1280:h=720"]):  # no hwupload in the chain
-            assert run(d, args, lst) == args
-        # no list: the GPU decode stays (the CPU decode of every Quick Sync transcode costs too much)
-        assert run(d, [*VA, "-i", stitched, *VACHAIN], "") == [*VA, "-i", stitched, *VACHAIN]
+        for inp in (stitched, offloaded, plain):
+            for li in (lst, ""):
+                assert run(d, [*VA, "-i", inp, *VACHAIN, "out.ts"], li) == [*VA, "-i", inp, *VACHAIN, "-autoscale", "0", "out.ts"]
+        args = [*VA, "-i", stitched, "-vf", "scale_vaapi=w=1280:h=720", "out.ts"]  # no hwupload in the chain: unchanged
+        assert run(d, args, lst) == args
+        # an OpenCL tone map stops at the new SPS anyway (lab 2290): a "path" input decodes on the CPU, others are as above
+        tm = ["-filter_complex", "[0:0]hwupload[0];[0]scale_vaapi=format=p010[1];[1]hwmap=derive_device=opencl[2];"
+              "[2]tonemap_opencl=format=nv12[3];[3]hwmap=derive_device=vaapi:reverse=1[4];[4]hwupload[5]", "-filter_hw_device", "vaapi"]
+        assert run(d, [*VA, "-i", stitched, *tm, "out.ts"], lst) == [VA[0], VA[1], "-i", stitched, *tm, "out.ts"]
+        assert run(d, [*VA, "-i", offloaded, *tm, "out.ts"], lst) == [*VA, "-i", offloaded, *tm, "-autoscale", "0", "out.ts"]
 
 
 def test_opencl_chains_preload_the_exit_guard():
