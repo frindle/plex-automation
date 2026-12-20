@@ -702,9 +702,8 @@ class MkvLayout:
             if first and first[0] == CRC32:
                 self.cues_crc = (ps + first[1], ps + first[2], ps + n)  # crc payload, covered range end
         vt = min((t["number"] for t in self.tracks.values() if t["type"] == 1), default=None)
-        if vt is not None and self.first_cluster is not None and (
-                damaged or not any(tr in (vt, 0) for _t, tr, _p in self.cues)):
-            # the Cues miss video keyframes (damaged, cut off, absent): index them from the block headers
+        if vt is not None and self.first_cluster is not None and damaged:
+            # a damaged or cut-off Cues may miss video keyframes: index them from the block headers
             have = {p for _t, tr, p in self.cues if tr in (vt, 0)}
             self.cues = sorted(self.cues + [c for c in self._key_cues(vt) if c[2] not in have])
 

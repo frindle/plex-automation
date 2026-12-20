@@ -206,26 +206,37 @@ def test_cut_off_cues_keeps_its_cue_points_and_indexes_the_rest_from_block_heade
     assert _expect_cues(st.MkvLayout(p), seg0, rel)
 
 
-def test_missing_cues_are_indexed_from_block_headers_incl_block_groups_and_unknown_size_clusters(tmp_path):
+def _damage_cues(data):
+    """the empty Cues of make_mkv(cues=False) holding one CuePoint that overruns it; the Segment of unknown size so
+    clusters can follow"""
+    cues = st.enc_id(st.CUES) + b"\x80"
+    assert data.count(cues) == 1
+    data = data.replace(cues, st.enc_id(st.CUES) + b"\x83\xbb\x85\x00")
+    at = data.index(st.enc_id(st.SEGMENT)) + 4
+    return data[:at] + b"\x01\xff\xff\xff\xff\xff\xff\xff" + data[at + 8:]
+
+
+def test_damaged_cues_are_indexed_from_block_headers_incl_block_groups_and_unknown_size_clusters(tmp_path):
     p = str(tmp_path / "s.mkv")
-    seg0, rel = make_mkv(p, cues=False)
-    data = bytearray(open(p, "rb").read())
-    # cluster 1 with unknown size, cluster 2 holding its keyframe in a BlockGroup, cluster 3 with only a delta
+    # cluster 1 with unknown size
     hdr = st.enc_id(st.CLUSTER) + st.enc_size(len(st.cluster_bytes(2000, [st.block_bytes(1, 0, True, b"k1"),
                                                                           st.block_bytes(2, 10, False, b"a")])) - 8, 4)
+    seg0, rel = make_mkv(p, cues=False)
+    data = bytearray(open(p, "rb").read())
     i = data.index(hdr)
     data[i + 4:i + 8] = b"\x1f\xff\xff\xff"
-    open(p, "wb").write(bytes(data))
-    assert _expect_cues(st.MkvLayout(p), seg0, rel)
+    open(p, "wb").write(_damage_cues(bytes(data)))
+    m = st.MkvLayout(p)
+    assert m.cue_refs == [] and _expect_cues(m, seg0, rel)
+    # a BlockGroup keyframe, a BlockGroup delta (ReferenceBlock), a cluster whose keyframe is its second block
     c = [st.cluster_bytes(0, [st.element(st.BLOCKGROUP, st.element(st.BLOCK, st.enc_size(1) + b"\x00\x00\x00k") + st.element(st.BLOCKDUR, st.uint(5)))]),
          st.cluster_bytes(1000, [st.element(st.BLOCKGROUP, st.element(st.BLOCK, st.enc_size(1) + b"\x00\x00\x00d") + st.element(st.REFBLOCK, st.uint(1)))]),
          st.cluster_bytes(2000, [st.block_bytes(2, 0, True, b"a"), st.block_bytes(1, 7, True, b"k")])]
     q = str(tmp_path / "g.mkv")
-    seg1, _ = make_mkv(q, n_clusters=0, cues=False)
-    d = open(q, "rb").read()
-    open(q, "ab").write(b"".join(c))
-    m = st.MkvLayout(q)
-    assert m.vcues() == [(0, len(d)), (2007, len(d) + len(c[0]) + len(c[1]))]
+    make_mkv(q, n_clusters=0, cues=False)
+    d = _damage_cues(open(q, "rb").read())
+    open(q, "wb").write(d + b"".join(c))
+    assert st.MkvLayout(q).vcues() == [(0, len(d)), (2007, len(d) + len(c[0]) + len(c[1]))]
 
 
 def test_audio_encoders_cover_mp2_mp3_and_pcm_by_bit_depth():
