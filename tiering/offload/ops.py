@@ -123,6 +123,7 @@ FAILED_HOLD_S = 1.5  # a failed line from a spent retry budget stays this long (
 PROBE_CHUNKS = 8  # chunks read once to tell a gone release from a gone chunk (_probe_gone)
 PROBE_FETCHES = 4  # of them at once
 PROBE_S = 15.0  # a probe read still out after this long counts as unknown
+PROBE_BLIND_X = 3  # a probe that has told nothing yet is waited for this many times PROBE_S
 PROBE_AGAIN_S = 120.0  # after a probe found the release there, the next waits this long: a short lost stretch
 # comes back wrong chunk by chunk, and a probe for each would hold the fill (and the rebuild's chunks) up
 _sleep = time.sleep  # tests patch these two
@@ -2313,7 +2314,15 @@ def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None
         futs = [pool.submit(_probe_chunk, reader, paths, start + k * chunk_size,
                             min(chunk_size, end - (start + k * chunk_size)), digests[k]) for k in picks]
         out, until = set(futs), _mono() + PROBE_S
-        while out and _mono() < until:
+        stretched = False  # PROBE_S out and nothing told: reads queued behind the fill's own get PROBE_BLIND_X x as long
+
+        def told():
+            return any(f.done() and f.exception() is None and f.result() != "unknown" for f in futs)
+        while out:
+            if _mono() >= until:
+                if stretched or told():
+                    break
+                stretched, until = True, until + PROBE_S * (PROBE_BLIND_X - 1)
             _done, out = _wait_futures(out, timeout=min(1.0, max(0.0, until - _mono())))
             if out and tick is not None:
                 tick()
@@ -2322,8 +2331,11 @@ def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None
         pool.shutdown(wait=False, cancel_futures=True)
     right, wrong = got.count("right"), got.count("wrong")
     gone = _gone(right, wrong)
+    if not right and not wrong:
+        gone = None  # nothing could be told: not "still there" (the caller asks again at the next one)
     log.warning("probe of %d chunks after a gone one: %d right, %d wrong, %d unknown: %s", len(got), right,
-                wrong, len(got) - right - wrong, "the release is gone" if gone else "the release is still there")
+                wrong, len(got) - right - wrong, "the release is gone" if gone else "nothing could be told" if gone is None
+                else "the release is still there")
     return gone
 
 
@@ -2529,7 +2541,9 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     if warm is not None:
                         warm()  # returns at once: the pick runs in the rescue's thread
                 # beside a stretch being rebuilt, or a run of wrong reads that is: one re-read, not the ladder
-                return gone_known or (resc is not None and resc.active() and _beside(idx, resc.owned(), suspect))
+                return gone_known or (resc is not None and resc.active() and (
+                    idx in resc.needed()  # a chunk the stretch waits for: it joins the stretch after one re-read
+                    or _beside(idx, resc.owned(), suspect)))
             return ask
         listable = getattr(resc, "listable", None)
 
@@ -2665,7 +2679,9 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                 gone = _probe_gone(reader, [p for p in src.order() if not _is_torrent(p)], _probe_picks(
                                     idx, n_chunks, done | resc.owned() | set(busy.values())),
                                     start, end, chunk_size, digests, wait_line)
-                                if not gone:
+                                if gone is None:  # every read came back unknown: the next gone chunk asks again
+                                    probe_after = 0.0
+                                elif not gone:
                                     probe_after = _mono() + PROBE_AGAIN_S
                             if gone:
                                 resc.seen(done)  # the rest is every chunk that is not local now

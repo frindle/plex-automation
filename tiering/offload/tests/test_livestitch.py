@@ -1587,6 +1587,18 @@ def test_a_probe_read_that_hangs_counts_as_unknown_and_players_are_kept_waiting(
     assert ticks
 
 
+def test_a_probe_whose_reads_all_queue_waits_past_probe_s_and_one_that_told_nothing_is_not_still_there(monkeypatch):
+    monkeypatch.setattr(ops, "PROBE_S", 0.2)
+    slow = [0.0]
+
+    def how(path, k):  # the reads sit behind the fill's own, then answer
+        time.sleep(slow[0])
+        return "wrong"
+    slow[0] = 0.4
+    assert ProbeReader(how).gone(PICKS[:4]) is True  # told after PROBE_S, inside PROBE_S * PROBE_BLIND_X
+    assert ProbeReader(lambda path, k: "down").gone() is None  # nothing told: asked again at the next gone chunk
+
+
 @pytest.fixture
 def big(tmp_path, monkeypatch):
     """a file with 8 chunks in its middle, fetched one at a time"""
