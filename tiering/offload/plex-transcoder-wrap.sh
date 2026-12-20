@@ -17,8 +17,11 @@
 # then Plex's bundled Intel compute runtime (24.52) aborts at teardown (reference_tracked_object.h:134, SIGABRT; jobs
 # 1979-1981, 12-19) and Plex throws the finished job away and redoes the rest on the CPU. For a chain that uses OpenCL,
 # the wrapper preloads plex-exit-guard.so: an abort after the transcoder has chosen its exit code exits with that code.
-# (tonemap_vaapi instead failed: Plex's transcoder has no mastering-display data on frames after a seek, job 1981.)
-# The deploy job builds <this repo>/tiering/offload/plex-exit-guard.c into <Plex appdata>/plex-exit-guard.so (/config).
+# OpenCL also stops at a rebuilt stretch's own SPS: ffmpeg rebuilds the chain and Intel's runtime aborts (rc 134, labs
+# 2290/2296). For a listed input the wrapper swaps that branch for tonemap_vaapi (VA-API only, rebuilt cleanly with
+# -autoscale 0) and preloads plex-hdr-meta.so: Plex's tonemap_vaapi refuses frames without HDR10 mastering data, which
+# Plex's decoder leaves off after a seek (job 1981); the shim hands it the last seen or default data (lab 2301).
+# The deploy job builds <this repo>/tiering/offload/plex-exit-guard.c and plex-hdr-meta.c into <Plex appdata> (/config).
 # Mount: <this repo>/tiering/offload/plex-transcoder-wrap.sh:/custom-cont-init.d/90-plex-transcoder-wrap.sh:ro
 # Env:   TIERING_SPS_LIST=<TIERFS_MOUNT>/plex-sps.list
 # Undo: drop the mount and recreate the container (the image's binary is back).
@@ -30,6 +33,7 @@ T="/usr/lib/plexmediaserver/Plex Transcoder"
 # the guard is replaced by rename, never copied over: truncating a library that running transcoders have loaded resets
 # their copy of its data, and the next call through it crashes the transcode (a viewer's session, 12-19 00:10, deploy 20)
 if [ -r /config/plex-exit-guard.so ]; then cp -f /config/plex-exit-guard.so "${T%/*}/.plex-exit-guard.so.tmp" && mv -f "${T%/*}/.plex-exit-guard.so.tmp" "${T%/*}/plex-exit-guard.so"; else rm -f "${T%/*}/plex-exit-guard.so"; fi
+if [ -r /config/plex-hdr-meta.so ]; then cp -f /config/plex-hdr-meta.so "${T%/*}/.plex-hdr-meta.so.tmp" && mv -f "${T%/*}/.plex-hdr-meta.so.tmp" "${T%/*}/plex-hdr-meta.so"; else rm -f "${T%/*}/plex-hdr-meta.so"; fi
 q=$(printf %s "${TIERING_SPS_LIST:-}" | sed "s/'/'\\\\''/g")
 { echo '#!/bin/sh'; echo "L='$q'"; cat <<'WRAP'
 # Plex Transcoder wrapper (tiering). A GPU transcode keeps decoded frames on the GPU (-hwaccel_output_format cuda).
@@ -40,7 +44,8 @@ q=$(printf %s "${TIERING_SPS_LIST:-}" | sed "s/'/'\\\\''/g")
 # Only inputs in the list L are changed (see the init script): "prefix <dir>/" or "path <file>" lines, matched against
 # the input as given and as it resolves. A VAAPI chain (Quick Sync) keeps the GPU decode and gets -autoscale 0 before
 # its output (the last argument), whatever its input: ffmpeg then rebuilds the chain at a new SPS without a software scale.
-# An OpenCL (HDR tone map) chain of a "path" input still decodes on the CPU: OpenCL stops at the new SPS regardless.
+# An OpenCL (HDR tone map) chain of a listed input becomes tonemap_vaapi with plex-hdr-meta.so preloaded, when that is
+# there: OpenCL stops at the new SPS regardless. Nothing is moved to the CPU.
 real="$(dirname "$0")/Plex Transcoder.real"
 listed() {  # 0: a path line, 2: under a prefix line only, 1: not listed
   r=$(readlink -f "$1" 2>/dev/null) || r=$1; got=1
@@ -52,42 +57,41 @@ listed() {  # 0: a path line, 2: under a prefix line only, 1: not listed
   done < "$L"
   return $got
 }
-up=0; hit=0; path=0; fhd=0; hw=; prev=; ocl=0
+up=0; hit=0; hw=; prev=; ocl=0
 for a; do
   case $a in *"]hwupload"*) up=1 ;; esac
   case $a in *derive_device=opencl*) ocl=1 ;; esac
   case $prev in
-    -i) if [ -z "$L" ] || [ ! -r "$L" ]; then hit=1; else listed "$a"; case $? in 0) hit=1; path=1 ;; 2) hit=1 ;; esac; fi ;;
+    -i) if [ -z "$L" ] || [ ! -r "$L" ]; then hit=1; else listed "$a"; [ $? = 1 ] || hit=1; fi ;;
     -hwaccel | -hwaccel:*) hw=$a ;;
-    -filter_hw_device) fhd=1 ;;
   esac
   prev=$a
 done
-mode=
+M="$(dirname "$0")/plex-hdr-meta.so"
+mode=; tmv=0
 if [ "$up" = 1 ]; then
-  # shortcut: an OpenCL tone map still stops at a rebuilt stretch's own SPS with or without -autoscale 0 (lab 2290), so a
-  # file listed as holding one decodes on the CPU there, as before; drop this once plex-pool-keep.so passes its lab
-  if [ "$hw" = vaapi ]; then if [ "$ocl" = 1 ] && [ "$path" = 1 ] && [ "$fhd" = 1 ]; then mode=vaapisw; else mode=vaapi; fi
+  if [ "$hw" = vaapi ]; then mode=vaapi; [ "$ocl" = 1 ] && [ "$hit" = 1 ] && [ -r "$M" ] && tmv=1
   elif [ "$hit" = 1 ]; then mode=cuda; fi
 fi
 if [ "$mode" = vaapi ]; then
-  n=$#; i=0
+  n=$#; i=0; ocl=0
   while [ "$i" -lt "$n" ]; do
     a=$1; shift; i=$((i + 1))
+    # hwmap to OpenCL, tonemap_opencl (its output format kept), hwmap back: one tonemap_vaapi between the same labels
+    if [ "$tmv" = 1 ]; then case $a in *"]tonemap_opencl="*) a=$(printf '%s' "$a" | sed -E 's/\[([^]]+)\]hwmap=derive_device=opencl\[[^]]+\];\[[^]]+\]tonemap_opencl=[^][]*\bformat=([A-Za-z0-9]+)[^][]*\[[^]]+\];\[[^]]+\]hwmap=derive_device=vaapi:reverse=1\[([^]]+)\]/[\1]tonemap_vaapi=format=\2:matrix=bt709:primaries=bt709:transfer=bt709[\3]/g') ;; esac; fi
+    case $a in *derive_device=opencl*) ocl=1 ;; esac  # a graph of another shape keeps OpenCL, and the exit guard below
     [ "$i" = "$n" ] && set -- "$@" -autoscale 0
     set -- "$@" "$a"
   done
-elif [ -n "$mode" ]; then
+elif [ "$mode" = cuda ]; then
   n=$#; i=0
   while [ "$i" -lt "$n" ]; do
     a=$1; shift; i=$((i + 1))
     # $1 is the next original argument only while some remain (the kept ones rotate to the end)
     if [ "$i" -lt "$n" ]; then
-      case $mode:$a in
-        cuda:-hwaccel_output_format | cuda:-hwaccel_output_format:*)
+      case $a in
+        -hwaccel_output_format | -hwaccel_output_format:*)
           if [ "$1" = cuda ]; then shift; i=$((i + 1)); continue; fi ;;
-        vaapisw:-hwaccel | vaapisw:-hwaccel:* | vaapisw:-hwaccel_device | vaapisw:-hwaccel_device:* | vaapisw:-hwaccel_output_format | vaapisw:-hwaccel_output_format:*)
-          shift; i=$((i + 1)); continue ;;
       esac
     fi
     set -- "$@" "$a"
@@ -95,7 +99,8 @@ elif [ -n "$mode" ]; then
 fi
 # OpenCL chains (Quick Sync HDR tone mapping): Intel's runtime aborts at teardown after a finished job (see the init script)
 G="$(dirname "$0")/plex-exit-guard.so"
-if [ "$ocl" = 1 ] && [ -r "$G" ]; then LD_PRELOAD="$G${LD_PRELOAD:+:$LD_PRELOAD}"; export LD_PRELOAD; fi
+if [ "$ocl" = 1 ] && [ -r "$G" ]; then LD_PRELOAD="$G${LD_PRELOAD:+:$LD_PRELOAD}"; export LD_PRELOAD
+elif [ "$tmv" = 1 ]; then LD_PRELOAD="$M${LD_PRELOAD:+:$LD_PRELOAD}"; export LD_PRELOAD; fi
 exec "$real" "$@"
 WRAP
 } > "$T.tmp"

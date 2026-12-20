@@ -81,11 +81,53 @@ def test_quick_sync_chains_keep_the_gpu_decode_and_get_autoscale_0():
                 assert run(d, [*VA, "-i", inp, *VACHAIN, "out.ts"], li) == [*VA, "-i", inp, *VACHAIN, "-autoscale", "0", "out.ts"]
         args = [*VA, "-i", stitched, "-vf", "scale_vaapi=w=1280:h=720", "out.ts"]  # no hwupload in the chain: unchanged
         assert run(d, args, lst) == args
-        # an OpenCL tone map stops at the new SPS anyway (lab 2290): a "path" input decodes on the CPU, others are as above
+        # an OpenCL tone map without plex-hdr-meta.so next to the transcoder: only -autoscale 0, nothing moves to the CPU
         tm = ["-filter_complex", "[0:0]hwupload[0];[0]scale_vaapi=format=p010[1];[1]hwmap=derive_device=opencl[2];"
-              "[2]tonemap_opencl=format=nv12[3];[3]hwmap=derive_device=vaapi:reverse=1[4];[4]hwupload[5]", "-filter_hw_device", "vaapi"]
-        assert run(d, [*VA, "-i", stitched, *tm, "out.ts"], lst) == [VA[0], VA[1], "-i", stitched, *tm, "out.ts"]
-        assert run(d, [*VA, "-i", offloaded, *tm, "out.ts"], lst) == [*VA, "-i", offloaded, *tm, "-autoscale", "0", "out.ts"]
+              "[2]tonemap_opencl=tonemap=mobius:format=nv12:m=bt709:p=bt709:r=tv[3];[3]hwmap=derive_device=vaapi:reverse=1[4];"
+              "[4]hwupload[5]", "-filter_hw_device", "vaapi"]
+        for inp in (stitched, offloaded, plain):
+            assert run(d, [*VA, "-i", inp, *tm, "out.ts"], lst) == [*VA, "-i", inp, *tm, "-autoscale", "0", "out.ts"]
+
+
+def test_listed_opencl_tone_maps_become_tonemap_vaapi():
+    """OpenCL stops at a rebuilt stretch's own SPS (labs 2290/2296): with plex-hdr-meta.so there, a listed input's OpenCL
+    branch becomes tonemap_vaapi between the same labels (output format kept) and the shim, not the exit guard, is
+    preloaded. Unlisted inputs and graphs of another shape keep OpenCL and the guard."""
+    tm = ["-filter_complex", "[0:0]hwupload[0];[0]scale_vaapi=w=718:h=306:format=p010[1];[1]hwmap=derive_device=opencl[2];"
+          "[2]tonemap_opencl=tonemap=mobius:format=nv12:m=bt709:p=bt709:r=tv[3];[3]hwmap=derive_device=vaapi:reverse=1[4];"
+          "[4]format=vaapi[5]", "-filter_hw_device", "vaapi"]
+    va = ["-filter_complex", "[0:0]hwupload[0];[0]scale_vaapi=w=718:h=306:format=p010[1];"
+          "[1]tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709[4];[4]format=vaapi[5]", "-filter_hw_device", "vaapi"]
+    with tempfile.TemporaryDirectory() as d:
+        mount, lib = os.path.join(d, "fs"), os.path.join(d, "lib")
+        os.makedirs(mount)
+        os.makedirs(lib)
+        stitched, offloaded, plain = os.path.join(lib, "stitched.mkv"), os.path.join(mount, "id1.mkv"), os.path.join(lib, "p.mkv")
+        for p in (stitched, offloaded, plain):
+            open(p, "w").close()
+        lst = os.path.join(d, "plex-sps.list")
+        with open(lst, "w") as f:
+            f.write(f"prefix {mount}/\npath {stitched}\n")
+        m, g = os.path.join(d, "plex-hdr-meta.so"), os.path.join(d, "plex-exit-guard.so")
+        open(m, "w").close()
+        open(g, "w").close()
+        w = os.path.join(d, "Plex Transcoder")
+        with open(w, "w") as f:
+            f.write("#!/bin/sh\nL='%s'\n%s" % (lst, body()))
+        with open(w + ".real", "w") as f:
+            f.write('#!/bin/sh\necho "LD_PRELOAD=${LD_PRELOAD:-}"\nfor a; do echo "$a"; done\n')
+        os.chmod(w, 0o755)
+        os.chmod(w + ".real", 0o755)
+        env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+
+        def go(*args):
+            return subprocess.run([w, *args], capture_output=True, text=True, check=True, env=env).stdout.splitlines()
+        for inp in (stitched, offloaded):
+            assert go(*VA, "-i", inp, *tm, "out.ts") == ["LD_PRELOAD=" + m, *VA, "-i", inp, *va, "-autoscale", "0", "out.ts"]
+        assert go(*VA, "-i", plain, *tm, "out.ts") == ["LD_PRELOAD=" + g, *VA, "-i", plain, *tm, "-autoscale", "0", "out.ts"]
+        odd = ["-filter_complex", "[0:0]hwupload[0];[0]hwmap=derive_device=opencl[2];[2]tonemap_opencl=format=nv12[3];[3]hwdownload[4]"]
+        assert go(*VA, "-i", stitched, *odd, "out.ts") == ["LD_PRELOAD=" + g, *VA, "-i", stitched, *odd, "-autoscale", "0", "out.ts"]
+        assert go(*VA, "-i", stitched, *VACHAIN, "out.ts") == ["LD_PRELOAD=", *VA, "-i", stitched, *VACHAIN, "-autoscale", "0", "out.ts"]
 
 
 def test_opencl_chains_preload_the_exit_guard():
@@ -114,6 +156,7 @@ def test_opencl_chains_preload_the_exit_guard():
 
 if __name__ == "__main__":
     test_only_listed_inputs_lose_the_gpu_frames()
-    test_quick_sync_decodes_on_the_cpu_only_for_path_lines()
+    test_quick_sync_chains_keep_the_gpu_decode_and_get_autoscale_0()
+    test_listed_opencl_tone_maps_become_tonemap_vaapi()
     test_opencl_chains_preload_the_exit_guard()
     print("ok")
