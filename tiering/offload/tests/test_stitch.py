@@ -2446,3 +2446,43 @@ def test_each_picture_gets_its_sei_before_the_slice_and_its_rpu_last():
     au = st.length_prefixed([bytes([1 << 1, 1, 7])], 4)
     out = st.add_meta(au, 4, [_HP(3), _RPU(3)])
     assert list(st.split_nals(out, 4)) == [_HP(3), bytes([1 << 1, 1, 7]), _RPU(3)]
+
+
+# ---- A/53 closed captions carried from the donor's pictures
+CCD = bytes([0xB5, 0x00, 0x31]) + b"GA94" + bytes([3, 0xC2, 0xFF, 0xFC, 0x80, 0x80, 0xFF, 0x00, 0x00, 0x03, 0x01])  # has 00 00 03: needs escaping
+
+
+def test_a53_nal_round_trips_and_is_found_in_both_codecs():
+    for hevc in (False, True):
+        nal = st.a53_nal(CCD, hevc)
+        assert st.sei_msgs(nal, hevc) == [(4, CCD)] and st.is_a53(st.sei_msgs(nal, hevc)[0])
+        assert b"\0\0\0" not in nal and b"\0\0\1" not in nal and b"\0\0\2" not in nal
+    assert st.a53_nal(CCD, False)[0] == 6 and st.a53_nal(CCD, True)[:2] == bytes([39 << 1, 1])
+    assert not st.is_a53((4, bytes([0xB5, 0, 0x3C, 0, 1])))   # HDR10+ is another T.35 message
+
+
+def test_add_meta_puts_h264_captions_before_the_first_slice_and_replaces_ours():
+    sps, slc = bytes([0x67, 1, 2]), bytes([0x65, 9])
+    own = st.a53_nal(b"\xb5\x00\x31GA94\x03old", False)
+    au = st.length_prefixed([bytes([0x09, 0x10]), sps, own, slc], 4)
+    new = st.a53_nal(CCD, False)
+    out = st.add_meta(au, 4, [new], False, True)
+    assert list(st.split_nals(out, 4)) == [bytes([0x09, 0x10]), sps, new, slc]
+    assert list(st.split_nals(st.add_meta(au, 4, [new], False), 4)) == [bytes([0x09, 0x10]), sps, own, new, slc]
+    hv = st.length_prefixed([bytes([32 << 1, 1]) + b"v", SLICE], 4)
+    assert list(st.split_nals(st.add_meta(hv, 4, [st.a53_nal(CCD, True)], True, True), 4))[1:] == [st.a53_nal(CCD, True), SLICE]
+
+
+def test_donor_cc_takes_the_captions_of_the_picture_at_each_time_and_none_where_it_has_none(tmp_path):
+    au = lambda *n: st.length_prefixed(list(n), 4)  # noqa: E731
+    p = str(tmp_path / "c.mkv")
+    make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 5, 0) + _track(2, 2, "A_EAC3", ch=6),
+             vdata=au(st.a53_nal(CCD, True), SLICE))
+    m = st.MkvLayout(p)
+    try:
+        got = st.donor_cc(m, {1500: 2.0, 3500: 4.0}, False)   # an H.264 target from a HEVC donor
+        assert got == {1500: [st.a53_nal(CCD, False)], 3500: [st.a53_nal(CCD, False)]}
+        assert st.donor_cc(m, {1: 2.0, 2: 3.0}, False).keys() == {1}   # no picture at 3 s
+    finally:
+        m.f.close()
+    assert st.donor_cc(None, {1: 2.0}, False) == {}

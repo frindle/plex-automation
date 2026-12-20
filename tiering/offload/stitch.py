@@ -3443,6 +3443,8 @@ def loses_text(kind, t, prof, v=None, hdr=None):
             out.append("encode: Dolby Vision RPU missing in gap")
         if hdr and hdr.get("hdr10plus"):
             out.append("encode: HDR10+ dynamic metadata missing in gap")
+        if hdr and hdr.get("cc"):
+            out.append("encode: closed captions (A/53 SEI) missing in gap")
         # AV1 keeps them: every rebuilt key frame carries the original's metadata OBUs
         if v and v["enc"] not in ("libx264", "libx265") + AV1_ENCS and hdr and (hdr["master"] or hdr["cll"]):
             out.append("encode: HDR10 static metadata not passed to this encoder")
@@ -4126,6 +4128,7 @@ def plan(a, rep, work):
     # ---- video: copy or encode
     keep_ps, pid = b"", None
     meta, fb, rpus = [], 0, None
+    cc = own_cc = False
     ps_est = 250
     vpk = None
     rate_info = {}
@@ -4154,12 +4157,17 @@ def plan(a, rep, work):
             meta = [x for x in meta if (x[0] >> 1) & 0x3F != 62]
         elif meta:
             meta, rpus = donor_meta(vt, v, rv, rm, want, meta)
+        hevc = vt["codec"] == "V_MPEGH/ISO/HEVC"
+        if vt["codec"] in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC") and own_has_cc(orig, vcues, vtn, A, nal_len, hevc):
+            own_cc = True
+            if got := donor_cc(rm, want, hevc):  # each rebuilt picture takes the A/53 captions of the donor's at its time
+                cc, rpus = True, {k: ((rpus or {}).get(k) or []) + got.get(k, []) for k in want}
         if rpus:
             fb = sum(len(x) + nal_len for x in meta) + max(sum(len(x) + nal_len for x in p) for p in rpus.values())
         got = meta + [x for p in (rpus or {}).values() for x in p]
         strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, dict(
             hdr, dv=hdr["dv"] and not any((x[0] >> 1) & 0x3F == 62 for x in got),
-            hdr10plus=hdr["hdr10plus"] and not any(_is_hdr10plus_sei(x) for x in got)))
+            hdr10plus=hdr["hdr10plus"] and not any(_is_hdr10plus_sei(x) for x in got), cc=own_cc and not cc))
         # our parameter sets never take an id the original's sets use; the original's go in front of ours at
         # every rebuilt keyframe (a consumer that rebuilds its sets from the last in-band ones keeps both)
         keep_ps = length_prefixed(pv["nals"], nal_len)
@@ -4248,7 +4256,7 @@ def plan(a, rep, work):
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
-        sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus,
+        sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus, cc=cc,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
         aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
@@ -4350,11 +4358,89 @@ def donor_meta(vt, v, rv, rm, want, meta):
     return meta, (per if any(per.values()) else None)
 
 
-def add_meta(data: bytes, n: int, meta) -> bytes:
-    """length-prefixed HEVC access unit with the SEI in front of its first picture NAL and the RPU as its last NAL"""
-    sei, rpu = [m for m in meta if (m[0] >> 1) & 0x3F != 62], [m for m in meta if (m[0] >> 1) & 0x3F == 62]
-    nals = list(split_nals(data, n))
-    k = next((i for i, x in enumerate(nals) if x and (x[0] >> 1) & 0x3F < 32), len(nals))
+def sei_msgs(nal: bytes, hevc: bool):
+    """[(payload type, payload bytes)] of an SEI NAL (H.264 type 6, HEVC prefix type 39); [] for any other NAL"""
+    if len(nal) < 3 or ((nal[0] >> 1) & 0x3F if hevc else nal[0] & 0x1F) != (39 if hevc else 6):
+        return []
+    b, i, out = nal[2 if hevc else 1:].replace(b"\0\0\3", b"\0\0"), 0, []
+    try:
+        while i < len(b) and not (b[i] == 0x80 and i == len(b) - 1):
+            pt = sz = 0
+            while b[i] == 255:
+                pt, i = pt + 255, i + 1
+            pt, i = pt + b[i], i + 1
+            while b[i] == 255:
+                sz, i = sz + 255, i + 1
+            sz, i = sz + b[i], i + 1
+            out.append((pt, b[i:i + sz]))
+            i += sz
+    except IndexError:
+        pass
+    return out
+
+
+def is_a53(m) -> bool:
+    """an SEI message (type, payload) that is ATSC A/53 closed-caption data: T.35 B5 0031 "GA94" type 3 cc_data"""
+    return m[0] == 4 and m[1][:8] == b"\xb5\x00\x31GA94\x03"
+
+
+def a53_nal(payload: bytes, hevc: bool) -> bytes:
+    """an SEI NAL (H.264 or HEVC prefix) holding one A/53 message"""
+    raw, out, z = b"\x04" + bytes([255] * (len(payload) // 255)) + bytes([len(payload) % 255]) + payload + b"\x80", bytearray(), 0
+    for c in raw:
+        if z >= 2 and c <= 3:  # emulation prevention
+            out.append(3)
+            z = 0
+        out.append(c)
+        z = z + 1 if c == 0 else 0
+    return (b"\x4e\x01" if hevc else b"\x06") + bytes(out)
+
+
+def own_has_cc(orig, vcues, vtn, A, nal_len, hevc, back=4):
+    """whether the original's pictures in the `back` cue intervals before A carry A/53 closed captions"""
+    pos = [p for _t, p in vcues if p < A][-back:]
+    for _p, _e, _ts, blocks in orig.clusters(pos[0], A, strict=False) if pos else ():
+        for tr, _t, _k, d, _du in blocks:
+            if tr == vtn and any(is_a53(m) for x in split_nals(d, nal_len) for m in sei_msgs(x, hevc)):
+                return True
+    return False
+
+
+def donor_cc(m, want, hevc):
+    """{key: [SEI NAL, ...]} of the A/53 closed captions of the donor's picture shown at each time of want (in the
+    original's codec); a key whose picture has none is left out. The donor in readable mode is the file itself."""
+    if m is None or m.tracks[m.vtrack]["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"):
+        return {}
+    vt = m.tracks[m.vtrack]
+    dh = vt["codec"] == "V_MPEGH/ISO/HEVC"
+    n, sc = parse_cp(vt["codec"], vt["private"])["nal_len"], m.scale / NS
+    cues = [(t * sc, p) for t, p in m.vcues()]
+    lo, hi = min(want.values()), max(want.values())
+    i0 = max([i for i, (t, _p) in enumerate(cues) if t <= lo - 1.0] or [0])
+    i1 = next((i for i, (t, _p) in enumerate(cues) if t > hi + 1.0), None)
+    pics = {}
+    for _p, _e, _ts, blocks in m.clusters(cues[i0][1], cues[i1][1] if i1 else m.end, strict=False):
+        for tr, t, _k, d, _du in blocks:
+            if tr == m.vtrack:
+                pics[t * sc] = [x[1] for y in split_nals(d, n) for x in sei_msgs(y, dh) if is_a53(x)]
+    ts = sorted(pics)
+    tol = 0.45 * statistics.median(b - a for a, b in zip(ts, ts[1:])) if len(ts) > 1 else 0.0
+    out = {}
+    for k, x in want.items():
+        j = bisect.bisect_left(ts, x)
+        near = min((ts[i] for i in (j - 1, j) if 0 <= i < len(ts)), key=lambda y: abs(y - x), default=None)
+        if near is not None and abs(near - x) <= tol and pics[near]:
+            out[k] = [a53_nal(p, hevc) for p in pics[near]]
+    return out
+
+
+def add_meta(data: bytes, n: int, meta, hevc: bool = True, strip: bool = False) -> bytes:
+    """length-prefixed access unit with the SEI in front of its first picture NAL and (HEVC) the RPU as its last NAL;
+    strip: our own A/53 captions go, the donor's in meta replace them"""
+    typ = (lambda x: (x[0] >> 1) & 0x3F) if hevc else (lambda x: x[0] & 0x1F)  # noqa: E731
+    sei, rpu = [m for m in meta if typ(m) != 62], [m for m in meta if typ(m) == 62]
+    nals = [x for x in split_nals(data, n) if not (strip and (ms := sei_msgs(x, hevc)) and all(map(is_a53, ms)))]
+    k = next((i for i, x in enumerate(nals) if x and (typ(x) < 32 if hevc else 1 <= typ(x) <= 5)), len(nals))
     return length_prefixed(nals[:k] + sei + nals[k:] + rpu, n)
 
 
@@ -4386,7 +4472,9 @@ def vpackets(S, path, slots):
         vs = [(t_, key, add_meta(data, S.nal_len, S.meta)) for t_, key, data in vs]
     new_t = retime([round(x[0] * 1e6) for x in vs], slots)
     if getattr(S, "rpus", None):  # the donor's own SEI and RPU of the picture at each target time
-        vs = [(t_, key, add_meta(data, S.nal_len, S.rpus[nt])) for nt, (t_, key, data) in zip(new_t, vs)]
+        hevc = S.vt["codec"] == "V_MPEGH/ISO/HEVC"
+        vs = [(t_, key, add_meta(data, S.nal_len, S.rpus[nt], hevc, getattr(S, "cc", False)))
+              for nt, (t_, key, data) in zip(new_t, vs)]
     return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
 
 
