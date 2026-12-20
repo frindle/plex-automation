@@ -1320,6 +1320,25 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     return out
 
 
+def hevc_il_blocker(m, vt):
+    """why an HEVC track's pictures are really interlaced and the GPU rebuild cannot match them, or None. It writes
+    progressive frame pictures with no picture timing SEI: right for the common case (progressive pictures a Matroska
+    field order tag calls interlaced; lab-proven on real rows), wrong for field pictures (VUI field_seq_flag 1: every
+    picture a field, half height) and for frame pictures whose pic_struct SEI says they are interlaced"""
+    sps = next((n for n in parse_cp(vt["codec"], vt["private"] or b"")["nals"] if n and nal_type(vt["codec"], n) == 33), None)
+    try:
+        f = hevc_sps_fields(sps) if sps else {}
+        if f.get("field_seq"):
+            return "HEVC field pictures (VUI field_seq_flag 1): the GPU encoders write frame pictures"
+        if f.get("frame_field_info"):
+            from . import ilprobe
+            if ilprobe.hevc_form(m, vt, ilprobe.packets(m))["form"].startswith("frame pictures"):
+                return "HEVC frame pictures whose pic_struct SEI marks them interlaced: the GPU rebuild writes no picture timing SEI"
+    except (IndexError, ValueError, KeyError, StopIteration):
+        pass
+    return None
+
+
 class Bits:
     def __init__(self, b):
         self.b, self.i = b, 0
@@ -1383,7 +1402,8 @@ def h264_sps_info(sps: bytes) -> dict:
         r.ue()
         r.ue()
         info["frame_mbs_only"] = r.u(1)
-        r.u(2 - info["frame_mbs_only"])
+        info["mbaff"] = 0 if info["frame_mbs_only"] else r.u(1)
+        r.u(1)
         if r.u(1):
             for _ in range(4):
                 r.ue()
@@ -1924,10 +1944,12 @@ def _sps_tail(r, f):
         lt = [(r.u(f["log2_max_poc_lsb"]), r.u(1)) for _ in range(k)]
     f["lt_sps"] = tuple(lt)
     f["tmvp"], f["strong_intra"] = r.u(1), r.u(1)
+    r.scan = None
     try:
         f["vui_colour"] = _vui_colour(r)
     except IndexError:
         f["vui_colour"] = None
+    f["field_seq"], f["frame_field_info"] = r.scan or (None, None)  # None: the VUI is absent or unreadable
     return f
 
 
@@ -1939,11 +1961,22 @@ def _vui_colour(r):
         r.u(32)
     if r.u(1):  # overscan
         r.u(1)
+    colour = None
     if r.u(1):  # video signal type: format, full range, then the colour description
         r.u(4)
         if r.u(1):
-            return r.u(8), r.u(8)
-    return None
+            colour = (r.u(8), r.u(8))
+    try:  # then the matrix, chroma location, neutral chroma, and the two flags that say how fields are coded
+        if colour:
+            r.u(8)
+        if r.u(1):
+            r.ue()
+            r.ue()
+        r.u(1)
+        r.scan = (r.u(1), r.u(1))
+    except (IndexError, ValueError):
+        pass
+    return colour
 
 
 def base_colour(vt):
@@ -2943,6 +2976,8 @@ def rebuild_blockers(path):
             return "Dolby Vision profile 7 on a further video track"
         if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (vt[0]["dv"] or (0,))[0] == 7 and dv7_layers(m, vt[0])[1]:
             return "Dolby Vision profile 7 with a full enhancement layer (FEL): its residual cannot be rebuilt on the GPU"
+        if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (why := hevc_il_blocker(m, vt[0])):  # ilprobe reads the first video track
+            return why
         return av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else None
     finally:
         m.f.close()
