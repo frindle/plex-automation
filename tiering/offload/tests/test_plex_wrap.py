@@ -97,7 +97,7 @@ def test_listed_opencl_tone_maps_become_tonemap_vaapi():
           "[2]tonemap_opencl=tonemap=mobius:format=nv12:m=bt709:p=bt709:r=tv[3];[3]hwmap=derive_device=vaapi:reverse=1[4];"
           "[4]format=vaapi[5]", "-filter_hw_device", "vaapi"]
     va = ["-filter_complex", "[0:0]hwupload[0];[0]scale_vaapi=w=718:h=306:format=p010[1];"
-          "[1]tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709[4];[4]format=vaapi[5]", "-filter_hw_device", "vaapi"]
+          "[1]tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709,procamp_vaapi=b=25:c=1.4[4];[4]format=vaapi[5]", "-filter_hw_device", "vaapi"]
     with tempfile.TemporaryDirectory() as d:
         mount, lib = os.path.join(d, "fs"), os.path.join(d, "lib")
         os.makedirs(mount)

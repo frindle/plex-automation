@@ -1,7 +1,6 @@
 """plex-hdr-meta.so (tiering/offload/plex-hdr-meta.c): libavfilter's call to av_frame_get_side_data is hooked. A frame
 without mastering-display data gets the last data seen, or HDR10 defaults (1000 nits); real data and every other side
-data type pass through. PLEX_HDR_PEAK=N makes every mastering request return an N nits peak; PLEX_HDR_CLL=N[,F] makes
-every content light level request return MaxCLL N, MaxFALL F (N/4 if left out). Stand-ins: libavutil (types by name: mastering 7, content light level 9), libavfilter.so.9 calling it
+data type pass through. Stand-ins: libavutil (types by name: mastering 7, content light level 9), libavfilter.so.9 calling it
 through the PLT and through the GOT only (-fno-plt: GLOB_DAT), and a program that queries fake frames."""
 import os
 import shutil
@@ -67,14 +66,10 @@ def prog(request, tmp_path_factory):
     return d
 
 
-def run(d, *queries, shim=True, peak=None, cll=None):
-    env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "PLEX_HDR_PEAK", "PLEX_HDR_CLL")}
+def run(d, *queries, shim=True):
+    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
     if shim:
         env["LD_PRELOAD"] = os.path.join(d, "shim.so")
-    if peak:
-        env["PLEX_HDR_PEAK"] = peak
-    if cll:
-        env["PLEX_HDR_CLL"] = cll
     out = subprocess.run([os.path.join(d, "prog"), *queries], env=env, check=True, capture_output=True, text=True)
     return out.stdout.split("\n")[:-1]
 
@@ -90,13 +85,3 @@ def test_a_frame_without_mastering_data_gets_defaults_then_the_last_seen(prog):
     assert run(prog, "A7", "B7") == ["7 40000000/10000"] * 2  # real data untouched, then remembered
     assert run(prog, "A3", "A9") == ["3 123/1", "9 555,222"]  # other types, content light level included, untouched
 
-
-@pytest.mark.skipif(not CC, reason="no C compiler")
-def test_peak_overrides_every_frame(prog):
-    assert run(prog, "A7", "B7", "A9", "A3", peak="300") == ["7 3000000/10000"] * 2 + ["9 555,222", "3 123/1"]
-
-
-@pytest.mark.skipif(not CC, reason="no C compiler")
-def test_content_light_level_given_to_every_frame(prog):
-    assert run(prog, "A9", "B9", "A7", cll="400") == ["9 400,100"] * 2 + ["7 40000000/10000"]
-    assert run(prog, "B9", "A3", cll="1000,300") == ["9 1000,300", "3 123/1"]

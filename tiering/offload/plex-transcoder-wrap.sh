@@ -21,6 +21,8 @@
 # 2290/2296). For a listed input the wrapper swaps that branch for tonemap_vaapi (VA-API only, rebuilt cleanly with
 # -autoscale 0) and preloads plex-hdr-meta.so: Plex's tonemap_vaapi refuses frames without HDR10 mastering data, which
 # Plex's decoder leaves off after a seek (job 1981); the shim hands it the last seen or default data (lab 2301).
+# Intel's tone curve ignores the mastering peak and MaxCLL and comes out darker (luma 44 against OpenCL's 76); a GPU
+# brightness/contrast step after it (procamp_vaapi b=25 c=1.4) matches OpenCL's picture (lab 2304: luma 79, SSIM 0.91).
 # The deploy job builds <this repo>/tiering/offload/plex-exit-guard.c and plex-hdr-meta.c into <Plex appdata> (/config).
 # Mount: <this repo>/tiering/offload/plex-transcoder-wrap.sh:/custom-cont-init.d/90-plex-transcoder-wrap.sh:ro
 # Env:   TIERING_SPS_LIST=<TIERFS_MOUNT>/plex-sps.list
@@ -78,7 +80,7 @@ if [ "$mode" = vaapi ]; then
   while [ "$i" -lt "$n" ]; do
     a=$1; shift; i=$((i + 1))
     # hwmap to OpenCL, tonemap_opencl (its output format kept), hwmap back: one tonemap_vaapi between the same labels
-    if [ "$tmv" = 1 ]; then case $a in *"]tonemap_opencl="*) a=$(printf '%s' "$a" | sed -E 's/\[([^]]+)\]hwmap=derive_device=opencl\[[^]]+\];\[[^]]+\]tonemap_opencl=[^][]*\bformat=([A-Za-z0-9]+)[^][]*\[[^]]+\];\[[^]]+\]hwmap=derive_device=vaapi:reverse=1\[([^]]+)\]/[\1]tonemap_vaapi=format=\2:matrix=bt709:primaries=bt709:transfer=bt709[\3]/g') ;; esac; fi
+    if [ "$tmv" = 1 ]; then case $a in *"]tonemap_opencl="*) a=$(printf '%s' "$a" | sed -E 's/\[([^]]+)\]hwmap=derive_device=opencl\[[^]]+\];\[[^]]+\]tonemap_opencl=[^][]*\bformat=([A-Za-z0-9]+)[^][]*\[[^]]+\];\[[^]]+\]hwmap=derive_device=vaapi:reverse=1\[([^]]+)\]/[\1]tonemap_vaapi=format=\2:matrix=bt709:primaries=bt709:transfer=bt709,procamp_vaapi=b=25:c=1.4[\3]/g') ;; esac; fi
     case $a in *derive_device=opencl*) ocl=1 ;; esac  # a graph of another shape keeps OpenCL, and the exit guard below
     [ "$i" = "$n" ] && set -- "$@" -autoscale 0
     set -- "$@" "$a"
