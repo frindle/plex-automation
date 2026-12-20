@@ -35,11 +35,12 @@ RUN mkdir -p /out && gcc -O2 -o /out/vopenc /src/vopenc.c $(pkg-config --cflags 
 
 # qsvenc: the MP4 rebuild's Quick Sync encoder with forced frame types and order (oneVPL); built apart like vopenc.
 # amd64 only, like the Quick Sync runtime in base: elsewhere /out stays empty and mp4stitch keeps its regular-GOP rule.
-# It runs on base's libvpl2 and the libva2 and libva-drm2 ffmpeg brings: the final image gains no package.
+# It runs on base's libvpl2 and the libva2 and libva-drm2 ffmpeg brings: the final image gains no package. g++, not
+# gcc: vpl.pc links libstdc++ (the dispatcher is C++), whose -dev comes with g++.
 FROM python:3.15-slim AS qsvenc
 RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then \
       apt-get update \
-   && apt-get install -y --no-install-recommends gcc libc6-dev pkg-config libvpl-dev libva-dev \
+   && apt-get install -y --no-install-recommends g++ libc6-dev pkg-config libvpl-dev libva-dev \
    && rm -rf /var/lib/apt/lists/*; fi
 COPY tiering/offload/qsvenc.c /src/qsvenc.c
 RUN mkdir -p /out && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
