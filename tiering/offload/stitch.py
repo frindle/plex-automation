@@ -1098,9 +1098,10 @@ def h264_sps_info(sps: bytes) -> dict:
         r = Bits(b[3:])
         info["sps_id"] = r.ue()
         if b[0] in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
-            if r.ue() == 3:
+            info["chroma"] = r.ue()
+            if info["chroma"] == 3:
                 r.u(1)
-            r.ue()
+            info["bit_depth"] = r.ue() + 8
             r.ue()
             r.u(1)
             if r.u(1):
@@ -2222,15 +2223,64 @@ def aux_step_ms(t) -> int:
     return n * 1000 // rate
 
 
+_GPU_OPEN: dict = {}  # (encoder, pix_fmt) -> (monotonic time, opened)
+GPU_OPEN_RECHECK_S = 60.0  # the GPU is shared (Plex transcodes on it too): look again this often
+
+
+def gpu_opens(enc, pix_fmt, run=None, now=time.monotonic) -> bool:
+    """Whether ffmpeg opens GPU encoder enc on a tiny picture of pix_fmt (livestitch.pick_encoder's test,
+    at the file's own picture format), remembered GPU_OPEN_RECHECK_S."""
+    k = (enc, pix_fmt)
+    hit = _GPU_OPEN.get(k)
+    if hit is None or now() - hit[0] >= GPU_OPEN_RECHECK_S:
+        qsv = enc.endswith("_qsv")
+        try:
+            ok = (run or subprocess.run)(["ffmpeg", "-nostdin", "-v", "error"] + (qsv_device_args() if qsv else []) + [
+                "-f", "lavfi", "-i", "color=s=256x144:d=0.2", "-pix_fmt",
+                (qsv_pix_fmt if qsv else nvenc_pix_fmt)(pix_fmt), "-c:v", enc, "-f", "null", "-"],
+                capture_output=True, timeout=30).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        hit = _GPU_OPEN[k] = (now(), ok)
+    return hit[1]
+
+
+def _mkv_gpu_blocker(vt):
+    """With CPU encodes off: why no GPU encoder opens with this MKV video track's bit depth and chroma
+    (Hi10P has none: h264_nvenc and h264_qsv are 8-bit), or None. AV1 is not checked."""
+    # shortcut: AV1's depth and chroma are not read from its sequence header, so a GPU that cannot open
+    # them shows only at runtime; upgrade when an AV1 sequence header parser is at hand
+    if vt["codec"] == "V_AV1":
+        return None
+    avc = vt["codec"] == "V_MPEG4/ISO/AVC"
+    nals = parse_cp(vt["codec"], vt["private"] or b"")["nals"]
+    sps = next((n for n in nals if n and ((n[0] & 0x1F) == 7 if avc else (n[0] >> 1) & 0x3F == 33)), None)
+    if sps is None:
+        return "no SPS in the codec private data"
+    if avc:
+        i = h264_sps_info(sps)
+        chroma, depth = i.get("chroma", 1), i.get("bit_depth", 8)
+    else:
+        f = hevc_sps_fields(sps)
+        chroma, depth = f["chroma_format_idc"], f["bit_depth_luma"]
+    pf = "yuv4%sp%s" % ({1: "20", 2: "22", 3: "44"}.get(chroma, "20"), "" if depth == 8 else "%dle" % depth)
+    fam = "h264" if avc else "hevc"
+    encs = [fam + "_nvenc"] + ([fam + "_qsv"] if qsv_on() else [])
+    if any(gpu_opens(e, pf) for e in encs):
+        return None
+    return "no GPU encoder opens %s %s (%s)" % (fam, pf, CPU_OFF)
+
+
 def rebuild_blockers(path):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
     offload keeps such a file local."""
     from . import avistitch, mp4stitch
     try:
         if mp4stitch.is_mp4(path):
-            return mp4stitch.blockers(path)
+            return mp4stitch.blockers(path) or (None if cpu_encode() else "the MP4 rebuild drives x264/x265: " + CPU_OFF)
         if avistitch.is_avi(path):
-            return avistitch.blockers(path)
+            return avistitch.blockers(path) or (
+                None if cpu_encode() else "MPEG-4 ASP has no GPU encoder (%s)" % CPU_OFF)
     except OSError as e:
         return "unreadable (%s)" % type(e).__name__
     try:
@@ -2253,6 +2303,8 @@ def rebuild_blockers(path):
             return "no encoder for audio %s" % ",".join(audio)
         if not m.vcues():
             return "no video cues"
+        if not cpu_encode() and (why := _mkv_gpu_blocker(vt[0])):
+            return why
         return av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else None
     finally:
         m.f.close()

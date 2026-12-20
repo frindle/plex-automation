@@ -5,6 +5,7 @@ import random
 import struct
 import subprocess
 from fractions import Fraction
+from types import SimpleNamespace
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1907,3 +1908,65 @@ def test_a_dolby_vision_profile_5_donor_is_refused(monkeypatch):
     rv["side_data_list"][0].update(dv_profile=8, dv_bl_signal_compatibility_id=1)  # an HDR10 base layer: tone mapped
     rep = {}
     assert "pre_vf" in st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (1920, 1080), {"color_transfer": "bt709"}, rv, rep)
+
+
+# ---------------------------------------------------------------- the offload gate with CPU video encodes off
+def _avcc(profile, depth_minus8=0):
+    s = bytes([0x67, profile, 0, 40]) + _bits(_ue(0), _ue(1), _ue(depth_minus8), _ue(depth_minus8), "0", "0", "1" * 24)
+    p = bytes([0x68, 0xEE])
+    return bytes([1, profile, 0, 40, 0xFF, 0xE1]) + struct.pack(">H", len(s)) + s + b"\x01" + struct.pack(">H", len(p)) + p
+
+
+def _gate_mkv(tmp_path, profile, depth_minus8=0):
+    p = str(tmp_path / "g.mkv")
+    make_mkv(p, tracks_body=_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360, cp=_avcc(profile, depth_minus8))
+             + _track(2, 2, "A_EAC3", ch=6))
+    return p
+
+
+def _gpu_ffmpeg(monkeypatch, ok_for):
+    """ffmpeg opens an encoder only for the pix_fmts in ok_for; returns the commands it was asked"""
+    cmds = []
+    monkeypatch.setattr(st, "_GPU_OPEN", {})
+    monkeypatch.setattr(st, "qsv_on", lambda: False)
+
+    def run(cmd, **kw):
+        cmds.append(cmd)
+        return SimpleNamespace(returncode=0 if cmd[cmd.index("-pix_fmt") + 1] in ok_for else 1)
+    monkeypatch.setattr(st.subprocess, "run", run)
+    return cmds
+
+
+def test_gate_with_cpu_encodes_off_refuses_avi_and_mp4(monkeypatch):
+    from tiering.offload import avistitch, mp4stitch
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setattr(mp4stitch, "is_mp4", lambda p: False)
+    monkeypatch.setattr(avistitch, "is_avi", lambda p: True)
+    monkeypatch.setattr(avistitch, "blockers", lambda p: None)
+    assert "MPEG-4 ASP has no GPU encoder" in st.rebuild_blockers("a.avi")
+    monkeypatch.setattr(avistitch, "is_avi", lambda p: False)
+    monkeypatch.setattr(mp4stitch, "is_mp4", lambda p: True)
+    monkeypatch.setattr(mp4stitch, "blockers", lambda p: None)
+    assert st.rebuild_blockers("a.mp4") == "the MP4 rebuild drives x264/x265: " + st.CPU_OFF
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+    assert st.rebuild_blockers("a.mp4") is None
+    monkeypatch.setattr(mp4stitch, "is_mp4", lambda p: False)
+    monkeypatch.setattr(avistitch, "is_avi", lambda p: True)
+    assert st.rebuild_blockers("a.avi") is None
+
+
+def test_gate_with_cpu_encodes_off_asks_the_gpu_to_open_the_files_picture_format(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    cmds = _gpu_ffmpeg(monkeypatch, {"yuv420p"})
+    assert st.rebuild_blockers(_gate_mkv(tmp_path, 100)) is None  # 8-bit 4:2:0
+    assert "h264_nvenc" in cmds[0]
+    why = st.rebuild_blockers(_gate_mkv(tmp_path, 110, 2))  # Hi10P
+    assert why == "no GPU encoder opens h264 yuv420p10le (%s)" % st.CPU_OFF
+    n = len(cmds)
+    st.rebuild_blockers(_gate_mkv(tmp_path, 110, 2))
+    assert len(cmds) == n  # remembered
+
+
+def test_gate_with_cpu_encodes_on_never_opens_an_encoder(tmp_path, monkeypatch):
+    cmds = _gpu_ffmpeg(monkeypatch, set())
+    assert st.rebuild_blockers(_gate_mkv(tmp_path, 110, 2)) is None and cmds == []
