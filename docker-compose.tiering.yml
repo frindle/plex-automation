@@ -29,6 +29,10 @@ services:
         BASE: ${TIERING_BASE:-base}   # update.sh: the local base image (see tiering/Dockerfile)
     container_name: tiering
     restart: unless-stopped
+    # A leak or a runaway lab (labs run Python in this container) is killed inside this cgroup, not by the
+    # host's out-of-memory killer: on 2026-12-20 tiering reached 40 GB and Unraid hung.
+    mem_limit: ${TIERING_MEM_LIMIT:-16g}
+    memswap_limit: ${TIERING_MEM_LIMIT:-16g}
     # tierfs reads the reader class (player or background scan) from
     # /proc/<pid>/comm of the reading process, and Plex reads through the user
     # share, so only the share daemon's open file shows that a file is in use:
