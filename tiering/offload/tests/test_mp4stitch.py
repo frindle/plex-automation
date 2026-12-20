@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+from fractions import Fraction
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -286,7 +287,8 @@ def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen
     ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(slots), timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 9}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={},
-                        clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"")
+                        clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"",
+                        gpu=False)
     monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
     monkeypatch.setattr(m4, "_enc_cmd", lambda S, qpf, es, bf, lead=0, keyint=-1, tight=False: [qpf, es, tight])
     monkeypatch.setattr(m4, "_display_seq", lambda es, aus: [ranks.index(r) for r in range(9)])
@@ -489,8 +491,115 @@ def test_hevc_original_coded_taller_than_it_shows_shares_its_sps(tmp_path, monke
     assert err == "" and len(fr) == len(_frames(orig)[0])
 
 
-def test_with_cpu_encodes_off_an_mp4_rebuild_is_refused(monkeypatch):
+def test_with_cpu_encodes_off_an_mp4_rebuild_needs_the_gpu_to_decode_and_open_an_encoder(monkeypatch):
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setattr(st, "hw_dec", lambda: [])
     orig = SimpleNamespace(tracks={1: {"codec": m4.HEVC}}, vtrack=1, timescale=1000)
+    with pytest.raises(st.OrigRefuse, match="no GPU decode"):
+        m4._plan(orig, SimpleNamespace(at=0), {}, "/nonexistent")
+    monkeypatch.setattr(st, "hw_dec", lambda: ["-hwaccel", "vaapi"])
+    monkeypatch.setattr(st, "_mkv_gpu_blocker", lambda vt, only_qsv=False: "no GPU encoder opens hevc yuv420p10le (%s)" % st.CPU_OFF)
     with pytest.raises(st.OrigRefuse, match="TIERING_CPU_ENCODE"):
         m4._plan(orig, SimpleNamespace(at=0), {}, "/nonexistent")
+
+
+# ---- Quick Sync (TIERING_CPU_ENCODE=0): one constant QP per picture type, a regular GOP only
+
+def test_quick_sync_orders_are_the_original_x264_ones_for_regular_gops():
+    assert m4._qsv_order(9, 3, True) == [0, 4, 2, 1, 3, 8, 6, 5, 7]
+    assert m4._qsv_order(9, 3, False) == [0, 4, 1, 2, 3, 8, 5, 6, 7]
+    assert m4._qsv_order(8, 2, False) == [0, 3, 1, 2, 6, 4, 5, 7]  # the last anchor is the GOP's last frame
+    assert m4._qsv_order(5, 0, False) == [0, 1, 2, 3, 4]
+    assert m4._qsv_order(8, 3, True) is None  # a pyramid only over whole mini-GOPs
+    assert m4._qsv_mode(9, 3, [0, 4, 2, 1, 3, 8, 6, 5, 7]) is True and m4._qsv_mode(9, 3, [0, 4, 1, 2, 3, 8, 5, 6, 7]) is False
+    assert m4._qsv_mode(9, 3, [0, 4, 3, 1, 2, 8, 5, 6, 7]) is None
+
+
+def test_the_gpu_gate_passes_only_gops_quick_sync_can_order():
+    def lay(cts):
+        return SimpleNamespace(cts=cts, offs=cts, sync=[0], syncset={0})
+    assert m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 8, 6, 5, 7]), 0) is None  # pyramid, whole mini-GOPs
+    assert m4._gpu_gop_why(lay([0, 3, 1, 2, 6, 4, 5, 7]), 0) is None  # two B and a short last mini-GOP
+    assert "Quick Sync cannot make" in m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 6, 5]), 0)  # adaptive: a mini-GOP of 2 after one of 4
+    assert "Quick Sync cannot make" in m4._gpu_gop_why(lay([2, 0, 1, 5, 3, 4]), 0)  # leading pictures before the sync sample
+
+
+def test_access_units_split_on_first_slices_when_the_encoder_writes_no_delimiters():
+    sc = b"\x00\x00\x00\x01"
+    sps, pps, sei, idr, p0, p1 = b"\x67\x64\x00\x28", b"\x68\xee", b"\x06\x05\x01", b"\x65\x88\x01", b"\x41\xc0\x01", b"\x41\x40\x01"
+    es = sc.join([b"", sps, pps, sei, idr, p0, p1, p0])  # p1: a second slice of the third picture (first_mb != 0)
+    aus = m4._split_aus(es, m4.AVC)
+    assert [(a[0], a[1]) for a in aus] == [([sps, pps], [idr]), ([], [p0, p1]), ([], [p0])]
+
+
+def test_quick_sync_command_sets_one_qp_per_type_and_the_originals_structure(monkeypatch):
+    monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD128")
+    S = SimpleNamespace(v={"enc": "hevc_qsv", "pix_fmt": "yuv420p10le", "primaries": "bt2020", "trc": "smpte2084", "space": "unknown", "range": "tv"},
+                        vt={"codec": m4.HEVC})
+    c = m4._enc_cmd_gpu(S, {"I": 22, "P": 26, "B": 30}, "o.hevc", 3, True)
+    at = lambda f: c[c.index(f) + 1]  # noqa: E731
+    assert at("-global_quality") == str(26 * 118) and at("-i_qoffset") == "-4" and at("-b_qoffset") == "4"
+    assert (at("-bf"), at("-b_strategy"), at("-adaptive_b"), at("-c:v"), at("-refs")) == ("3", "1", "0", "hevc_qsv", "3")
+    assert "format=p010le,hwupload,hwmap=derive_device=qsv,format=qsv" in c and "-color_trc" in c and "-colorspace" not in c
+    assert c[-3:] == ["-f", "hevc", "o.hevc"] and "libx265" not in c and "x265" not in c
+
+
+def test_quick_sync_decode_stays_on_the_gpu_until_the_finished_picture(monkeypatch):
+    monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD128")
+    v = {"enc": "h264_qsv", "w": 1280, "h": 720, "fps": Fraction(24), "pix_fmt": "yuv420p"}
+    S = SimpleNamespace(gpu=True, v=v, repl="r.mkv")
+    c = m4._dec_cmd(S, 12.0, 48)
+    vf = c[c.index("-vf") + 1]
+    assert vf.endswith(",hwdownload,format=nv12") and "scale_vaapi=w=1280:h=720:format=nv12" in vf and "lanczos" not in vf
+    assert ["-hwaccel_output_format", "vaapi"] == c[c.index("-hwaccel_output_format"):][:2] and c[c.index("-pix_fmt") + 1] == "yuv420p"
+
+
+def test_quick_sync_takes_only_donors_it_decodes():
+    assert m4._donor_gpu_why({"codec_name": "hevc", "pix_fmt": "yuv420p10le"}) is None
+    assert m4._donor_gpu_why({"codec_name": "h264", "pix_fmt": "yuv420p"}) is None
+    for rv in ({"codec_name": "h264", "pix_fmt": "yuv420p10le"}, {"codec_name": "mpeg4", "pix_fmt": "yuv420p"},
+               {"codec_name": "vc1", "pix_fmt": "yuv420p"}, {"codec_name": "hevc", "pix_fmt": "yuv444p"}):
+        assert "cannot decode" in m4._donor_gpu_why(rv)
+
+
+def test_a_type_qp_is_the_highest_of_its_live_frames_and_b_joins_the_plain_b():
+    ty = {0: "I", 1: "b", 2: "B", 3: "P", 4: "P"}
+    qp = {0: 20, 1: 30, 2: 28, 3: 25, 4: 27}
+    assert m4._sync_type_qp(qp, ty, {4: 3}) == {"I": 20, "P": 25, "B": 30}  # the frozen P no longer counts
+    assert qp == {0: 20, 1: 30, 2: 30, 3: 25, 4: 27}
+
+
+def test_quick_sync_pictures_are_checked_by_their_slice_types():
+    sc = b"\x00\x00\x00\x01"
+    nal = {"I": b"\x65\x88", "P": b"\x41\xc0", "B": b"\x01\xa0"}
+    mk = lambda ks: m4._split_aus(sc.join([b""] + [nal[k] for k in ks]), m4.AVC)  # noqa: E731
+    assert m4._gpu_aus_why(mk("IPBB"), m4.AVC, ["I", "P", "B", "b"]) is None
+    assert "access unit 2" in m4._gpu_aus_why(mk("IPPB"), m4.AVC, ["I", "P", "B", "b"])
+    assert "IDR" in m4._gpu_aus_why(mk("PPBB"), m4.AVC, ["I", "P", "B", "b"])
+
+
+def test_a_gpu_gop_is_fitted_with_one_qp_per_type_and_its_pictures_are_the_slots_sizes(tmp_path, monkeypatch):
+    import threading
+    ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
+    kind = {0: "I", 4: "P", 8: "P", 2: "B", 6: "B"}
+    hdr = {"I": b"\x65\x88", "P": b"\x41\xc0", "B": b"\x01\xa0"}
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[300, 220, 160, 100, 100, 220, 160, 100, 100], timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 9}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"", gpu=True)
+    seen = []
+    monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
+    monkeypatch.setattr(m4, "_enc_cmd_gpu", lambda S, tq, es, bf, pyr: [dict(tq), es, bf, pyr])
+    monkeypatch.setattr(m4, "_display_seq", lambda *a: pytest.fail("a GPU encode is never decoded on the CPU"))
+
+    def run_pair(dec, enc, n, frozen, grey, bps, err, pick=None, pre=0):
+        tq = enc[0]
+        seen.append((tq, enc[2], enc[3]))
+        with open(enc[1], "wb") as f:
+            for r in ranks:
+                k = kind.get(r, "B")
+                f.write(b"\0\0\0\1" + hdr[k] + b"\x11" * round(400 * 2 ** (-(tq[k] - 26) / 6)))
+    monkeypatch.setattr(m4, "_run_pair", run_pair)
+    out, rep = m4._encode_gop(S, 0)
+    assert [len(b) for b in out] == lay.sizes and rep["frozen"] == 0
+    assert seen[0][1:] == (3, True) and rep["passes"] > 1 and seen[-1][0]["P"] > seen[0][0]["P"]
+    assert all(set(t) == {"I", "P", "B"} for t, _b, _p in seen)
