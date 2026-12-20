@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import bisect
 import concurrent.futures as cf
+import itertools
 import math
 import os
 import re
@@ -30,6 +31,7 @@ from . import subkeep
 AVC, HEVC = "V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"
 CODEC = {b"avc1": AVC, b"avc3": AVC, b"hvc1": HEVC, b"hev1": HEVC, b"dvh1": HEVC, b"dvhe": HEVC, b"av01": "V_AV1"}
 KIND = {b"vide": 1, b"soun": 2, b"subt": 17, b"text": 17, b"sbtl": 17}
+MAX_IDR_GAP_S = 30  # the live stitch moves the end of a stretch on to an IDR at most this far (livestitch.WIDEN_S)
 MAX_GOP = 600  # frames; a longer GOP is one encode too long to hold
 MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen (a plain b: dropped)
 LATE_QP = 40  # but a P or B under this QP takes bigger QP jumps first: soft frames look better than a frozen picture
@@ -238,6 +240,9 @@ class Mp4Layout:
         n = len(self.sizes)
         self.duration = (self.dts[-1] + (self.dts[-1] - self.dts[-2] if n > 1 else 0)) if n else 0
         self.syncset = set(self.sync)
+        if vt["codec"] == AVC:
+            self.sync = _closed_syncs(self.cts, self.sync)
+        self.unitset = set(self.sync)
 
     @staticmethod
     def _edits(b, a, z):
@@ -264,6 +269,16 @@ class Mp4Layout:
         """[(offset, size)] of the video samples inside [lo, hi), in file order"""
         i, j = bisect.bisect_left(self.offs, lo), bisect.bisect_left(self.offs, hi)
         return [(self.offs[k], self.sizes[k]) for k in range(i, j)]
+
+
+def _closed_syncs(cts, sync):
+    """The sync samples an H.264 GOP of the rebuild may start at: nothing shown after one is decoded before it, and
+    it is the first picture shown from there on. Any other sync sample (a non-IDR I the muxer lists, a picture the
+    frames around it cross) stays inside the GOP before it, so a rebuilt stretch starts and ends where nothing
+    crosses. The moov alone says this: it is the same on the file and on its stub."""
+    low = list(itertools.accumulate(reversed(cts), min))[::-1]
+    high = list(itertools.accumulate(cts, max))
+    return [s for k, s in enumerate(sync) if k == 0 or (low[s] == cts[s] and high[s - 1] < cts[s])]
 
 
 def is_mp4(path) -> bool:
@@ -327,6 +342,8 @@ def _nal_types(m, i):
     while p + 6 <= end and len(out) < 64:
         h = m._read(p, 6)
         n = int.from_bytes(h[:4], "big")
+        if out and not n and not m._read(p, end - p).strip(b"\0"):
+            break  # zero padding after the last NAL unit
         if n < 2 or p + 4 + n > end:
             raise ValueError("a NAL unit runs past its sample")
         out.append((h[4] >> 1) & 63 if hevc else h[4] & 31)
@@ -357,11 +374,9 @@ def _gop_why(m, k, nal=True):
         return "a frame order x264/x265 cannot make"
     if _longest_run(ty) > 16:
         return "more than 16 B frames in a row"
-    if not nal:
-        return None
-    t = _nal_types(m, s)
-    if (5 not in t) if m.tracks[m.vtrack]["codec"] == AVC else not any(16 <= x <= 21 for x in t):
-        return "a sync sample that is not an IDR/IRAP picture"
+    # H.264: a GOP may start at a non-IDR I (the rebuild codes it as an IDR); blockers checks the IDRs that can end a stretch
+    if nal and m.tracks[m.vtrack]["codec"] == HEVC and not any(16 <= x <= 21 for x in _nal_types(m, s)):
+        return "a sync sample that is not an IRAP picture"
     return None
 
 
@@ -459,6 +474,8 @@ def _gpu_gop_why(m, k):
     rank, ty = frame_types(m, D)
     if shutil.which("qsvenc"):
         return "pictures shown before their sync sample, which Quick Sync cannot code" if rank[s] else None
+    if any(i in m.syncset for i in D[1:]):
+        return "a sync sample inside the GOP, which ffmpeg's Quick Sync encoder cannot place"
     got = [rank[i] for i in D]
     if _qsv_mode(len(D), _longest_run(ty), got) is None:
         return "a frame order Quick Sync cannot make (%d frames, up to %d B in a row)" % (len(D), _longest_run(ty))
@@ -518,6 +535,7 @@ def blockers(path, lo=None, hi=None, gpu=False):
             return "a GOP of %d frames" % max(gl)
         if lo is not None and not (m.moov[1] <= lo or m.moov[0] >= hi):
             return "the moov lies inside the punched range"
+        idr = []  # H.264: the display times of the IDR pictures that start a GOP
         worst = 0  # the most leading pictures after any sync sample: any of them can be the end of a lost stretch
         for k, s in enumerate(m.sync):
             if lo is not None and not (lo <= m.offs[s] <= hi):  # the GOP at hi: a rebuild ending there joins it
@@ -527,6 +545,12 @@ def blockers(path, lo=None, hi=None, gpu=False):
                 return why
             if k and vt["codec"] == HEVC:
                 worst = max(worst, _lead_after(m, s))
+            elif vt["codec"] == AVC and 5 in _nal_types(m, s):
+                idr.append(m.cts[s] / m.timescale)
+        # a stretch can end only before an IDR (a non-IDR I may have pictures after it that refer to ones before it): when
+        # its end is not one it moves on to the next that is, the live stitch widens it up to MAX_IDR_GAP_S
+        if vt["codec"] == AVC and (not idr or max((b - a for a, b in zip(idr, idr[1:])), default=0) > MAX_IDR_GAP_S):
+            return "no IDR picture within %d s" % MAX_IDR_GAP_S
         return _held_why(m, worst) if worst else None  # once: it sorts every decode-time step
     except (ValueError, struct.error, IndexError, sx.Unsupported) as e:
         return "mp4 stitch cannot read (%s)" % (str(e)[:80] or type(e).__name__)
@@ -646,7 +670,8 @@ def _enc_cmd_gpu(S, tq, out, bf, pyr):
 
 def _qsv_list(D, rank, ty, qp):
     """qsvenc's frame list: a line a picture in decode order, its display rank, type and own QP"""
-    return ["%d %s %d\n" % (rank[i], ty[rank[i]], qp[rank[i]]) for i in D]
+    # a sync sample inside the GOP (not the first) is a non-IDR I: a lower-case i
+    return ["%d %s %d\n" % (rank[i], "i" if ty[rank[i]] == "I" and i != D[0] else ty[rank[i]], qp[rank[i]]) for i in D]
 
 
 def _qsvenc_cmd(S, lst, out, bf, reorder):
@@ -941,7 +966,7 @@ def _encode_gop(S, g):
                 with open(qpf, "w") as f:
                     if pre:
                         f.write("0 I 26\n" + "".join("%d P 26\n" % j for j in range(1, pre)))  # all P: no mini-GOP reaches into the GOP
-                    f.writelines("%d %s %d\n" % (pre + r, ty[r], qp[r]) for r in range(n))
+                    f.writelines("%d %s %d\n" % (pre + r, "i" if ty[r] == "I" and r != lead else ty[r], qp[r]) for r in range(n))
                 enc = _enc_cmd(S, qpf, es, bf, lead, keyint, tight)
             _run_pair(_dec_cmd(S, ss, nf, fps, pad), enc, n, frozen, grey, bps, base + ".err", pick, pre=pre)
             with open(es, "rb") as f:
@@ -1117,7 +1142,7 @@ def _plan(orig, a, rep, work):
     if not isinstance(kept, subkeep.Kept) or not kept.lo <= a.at < a.to <= kept.hi:
         raise sx.OrigRefuse("the offload kept no bytes beside the video for this stretch")
     ia, ib = orig.index_at(a.at), orig.index_at(a.to)
-    if ia not in orig.syncset or ib not in orig.syncset or ib <= ia:
+    if ia not in orig.unitset or ib not in orig.unitset or ib <= ia:
         raise sx.OrigRefuse("the stretch does not run from one sync sample to a later one")
     k0, k1 = bisect.bisect_left(orig.sync, ia), bisect.bisect_left(orig.sync, ib)
     for k in range(k0, k1):
@@ -1174,7 +1199,9 @@ def _plan(orig, a, rep, work):
     n = len(orig.offs)
     after_v = [(orig.cts[i], orig._read(orig.offs[i], orig.sizes[i])) for i in range(ib, min(ib + 1 + MAX_HELD + 16, n))]
     dropped, kept_lead, bpatch, why = sx.junction_at_b(codec, 4, after_v)
-    why = why or _held_why(orig, len(dropped))
+    if why:
+        raise sx.JoinRefuse(why)  # not an IDR (a non-IDR I may have pictures after it that refer to ones before it): the live stitch moves the end on to a later one
+    why = _held_why(orig, len(dropped))
     if not why and kept_lead and min(kept_lead) <= max(orig.cts[ia:ib]):
         why = "leading pictures after the stretch show before rebuilt ones"
     if why:

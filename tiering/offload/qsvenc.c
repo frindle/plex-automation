@@ -4,9 +4,9 @@
  *          [prim=N trc=N matrix=N range=0|1] < in.y4m
  *
  * stdin: y4m in DISPLAY order, C420 (8-bit) or C420p10 (HEVC Main 10).
- * list:  the pictures in DECODE order, one line each: <display rank> <I|P|B|b> <QP>
- *        I an IDR, P, B a B other pictures refer to, b a B nothing refers to. QP is the slice QP (the x264/x265
- *        qpfile scale): for 10-bit the API counts from -12, so 12 is added here.
+ * list:  the pictures in DECODE order, one line each: <display rank> <I|i|P|B|b> <QP>
+ *        I an IDR, i an I that is not (a sync sample inside the GOP: pictures after it may refer to ones before it),
+ *        P, B a B other pictures refer to, b a B nothing refers to. QP is the slice QP (the x264/x265 qpfile scale): for 10-bit the API counts from -12, so 12 is added here.
  * out:   the Annex-B stream, one access unit per picture, in the list's order.
  *
  * The encoder runs in EncodedOrder: it reorders nothing and takes each picture's type from us, so any decode
@@ -114,7 +114,7 @@ int main(int argc, char **argv) {
     FILE *fl = fopen(argv[1], "r");
     if (!fl) die("cannot open the frame list", 0);
     while (n < MAXF && fscanf(fl, "%d %c %d", &rank[n], &type[n], &qp[n]) == 3) {
-        if (rank[n] < 0 || rank[n] >= MAXF || !strchr("IPBb", type[n])) die("bad frame list line", 0);
+        if (rank[n] < 0 || rank[n] >= MAXF || !strchr("IiPBb", type[n])) die("bad frame list line", 0);
         n++;
     }
     fclose(fl);
@@ -215,6 +215,7 @@ int main(int argc, char **argv) {
             s = held[rank[j]];
             s->Data.FrameOrder = rank[j];
             ctl[j].FrameType = type[j] == 'I' ? MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF
+                             : type[j] == 'i' ? MFX_FRAMETYPE_I | MFX_FRAMETYPE_REF
                              : type[j] == 'P' ? MFX_FRAMETYPE_P | MFX_FRAMETYPE_REF
                              : type[j] == 'B' ? MFX_FRAMETYPE_B | MFX_FRAMETYPE_REF : MFX_FRAMETYPE_B;
             ctl[j].QP = (qp[j] < 1 ? 1 : qp[j] > 51 ? 51 : qp[j]) + (depth - 8) * 6;  /* 0 would mean "the stream's QP" */

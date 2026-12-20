@@ -260,9 +260,43 @@ def test_a_stretch_end_with_more_skipped_pictures_than_the_cap_is_refused(tmp_pa
 
 @NEED_FF
 def test_h264_open_gop_is_still_refused_with_its_reason(tmp_path):
-    # leading B pictures after an H.264 IDR are invalid, and after a non-IDR I they refer to pictures the rebuilt GOP before lacks
+    # leading B pictures after a non-IDR I refer to pictures the rebuilt GOP before lacks: such a sync sample starts no GOP,
+    # so this 12 s file has no second GOP start left to rebuild between
     orig, _ = _fixture(tmp_path, AVC_OG)
-    assert st.rebuild_blockers(str(orig)) == "leading frames (open GOP)"
+    assert st.rebuild_blockers(str(orig)) == "too few samples or sync samples"
+
+
+def test_h264_sync_samples_the_frames_around_cross_stay_inside_the_gop_before_them():
+    # sync 4 has leading pictures (an open GOP's non-IDR I): no start; sync 7 has none: a start
+    assert m4._closed_syncs([0, 3, 1, 2, 6, 4, 5, 7, 10, 8, 9], [0, 4, 7]) == [0, 7]
+    # a picture decoded before sync 3 shows after it (the overlap of a splice, as in a Sistas episode): no start; 5 is
+    assert m4._closed_syncs([0, 3, 1, 2, 4, 5, 6], [0, 3, 5]) == [0, 5]
+    assert m4._closed_syncs([0, 2, 1, 3, 4, 6, 5, 7, 8], [0, 4, 7]) == [0, 4, 7]  # nothing crosses: every sync sample starts a GOP
+
+
+def test_nal_types_tolerates_zero_padding_but_not_a_unit_running_past_its_sample():
+    def lay(data):
+        return SimpleNamespace(tracks={0: {"codec": m4.AVC}}, vtrack=0, offs=[0], sizes=[len(data)], _read=lambda o, n: data[o:o + n])
+    nal = (6).to_bytes(4, "big") + b"\x65" + b"\x11" * 5
+    assert m4._nal_types(lay(nal + nal + b"\0" * 9), 0) == [5, 5]
+    with pytest.raises(ValueError, match="runs past"):
+        m4._nal_types(lay(nal + b"\0\0\0\0\x01\x02\x03"), 0)
+    with pytest.raises(ValueError, match="runs past"):
+        m4._nal_types(lay(nal[:-2]), 0)
+
+
+def test_a_sync_sample_inside_a_gop_is_a_non_idr_i_in_the_frame_list(monkeypatch):
+    cts = [0, 3, 1, 2, 6, 4, 5, 7]  # the sync sample 4 is shown after everything before it: an anchor
+    D = list(range(8))
+    rank, ty = m4.frame_types(_lay(cts, sync=(0, 4)), D)
+    lst = m4._qsv_list(D, rank, ty, {r: 20 for r in range(8)})
+    assert [x.split()[1] for x in lst] == ["I", "P", "B", "b", "i", "B", "b", "P"]
+    # without qsvenc ffmpeg's encoder cannot place it; with qsvenc the GOP passes
+    g = SimpleNamespace(cts=cts, offs=cts, sync=[0], syncset={0, 4})
+    monkeypatch.setattr(m4.shutil, "which", lambda name: None)
+    assert "sync sample inside the GOP" in m4._gpu_gop_why(g, 0)
+    monkeypatch.setattr(m4.shutil, "which", lambda name: "/usr/local/bin/" + name)
+    assert m4._gpu_gop_why(g, 0) is None
 
 
 def test_an_encoder_hung_after_its_last_frame_fails_the_encode_and_does_not_stall(tmp_path, monkeypatch):
