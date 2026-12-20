@@ -696,7 +696,7 @@ def test_qsvenc_open_gop_list_has_a_grey_idr_ahead_and_ranks_shifted_by_it():
 
 def test_radl_fix_makes_the_idr_an_idr_w_radl_and_the_leading_pictures_radl():
     nal = lambda t: bytes([t << 1, 1, 0xAA])  # noqa: E731
-    aus = [(b"ps", [nal(20)], 0), (b"", [nal(35), nal(1)], 0), (b"", [nal(0)], 0), (b"", [nal(1)], 0)]
+    aus = [(b"ps", [nal(20)], 0), (b"", [nal(35), nal(1)], 0), (b"", [nal(8)], 0), (b"", [nal(1)], 0)]
     got = m4._radl_fix(aus, [2, 0, 1, 3], 2)
     assert [[(x[0] >> 1) & 63 for x in a[1]] for a in got] == [[19], [35, 7], [6], [1]]
     assert got[1][1][0][1:] == b"\x01\xaa"  # only the type moves

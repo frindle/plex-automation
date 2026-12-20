@@ -696,17 +696,19 @@ def _qsv_list(D, rank, ty, qp, src, pre=0):
 
 def _radl_fix(aus, ranks, lead):
     """the encode's access units with the GOP's IDR as IDR_W_RADL and its leading pictures (those with a rank under
-    lead) as RADL pictures, as x265 --radl writes them: Quick Sync writes IDR_N_LP and trailing pictures, and
+    lead) as RADL pictures, as x265 --radl writes them: Quick Sync writes IDR_N_LP and trailing or RASL pictures, and
     only the NAL type differs (a RADL picture's slice header is a trailing picture's). The IDR is aus[0]"""
     hevc = []
     for j, (ps, nals, p) in enumerate(aus):
         ns = []
         for x in nals:
             t = (x[0] >> 1) & 63
-            if j == 0 and t == 20:
+            if j == 0 and t in (19, 20):
                 t = 19
-            elif ranks[j] < lead and t in (0, 1):
-                t += 6
+            elif j == 0 and t < 32:
+                raise sx.ToolError("the encode's first picture is NAL type %d, not an IDR" % t)
+            elif ranks[j] < lead and t in (0, 1, 8, 9):  # trailing or RASL (the runtime's name for a picture before its IDR)
+                t = 6 + t % 2
             elif ranks[j] < lead and t < 32:
                 raise sx.ToolError("a leading picture coded as NAL type %d" % t)
             ns.append(bytes([(x[0] & 0x81) | t << 1]) + bytes(x[1:]))
