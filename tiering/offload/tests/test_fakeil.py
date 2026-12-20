@@ -66,9 +66,15 @@ def test_sps_is_interlaced_not_mbaff_and_every_height_halves():
 
 
 def test_sps_that_cannot_be_made_interlaced_is_refused():
-    for bad in (_sps(rows=5), _sps(crop=(0, 0, 0, 1)), _sps(d8=0), _sps(vui="hrd")):
+    for bad in (_sps(rows=5), _sps(crop=(0, 0, 0, 1)), _sps(d8=0)):
         with pytest.raises(st.ToolError):
             st.fake_il_sps(bad)
+
+
+def test_an_hrd_is_dropped_and_the_vui_still_reads():
+    out = st.fake_il_sps(_sps(vui="hrd"))
+    assert st.h264_sps_info(out)["frame_mbs_only"] == 0
+    assert _fields(out)[5] == 1
 
 
 SPS = {"fn_bits": 4, "poc_type": 0, "poc_bits": 4}
@@ -136,7 +142,7 @@ def test_access_unit_gets_one_timing_sei_before_its_first_slice():
     a, _ = _slice(True, 0, "1010")
     b, _ = _slice(False, 0, "0110")
     pps = st.fake_il_pps(_pps(0))
-    au = st.length_prefixed([bytes([0x09, 0xF0]), a, b], 4)
+    au = st.length_prefixed([bytes([0x09, 0xF0]), bytes([0x06, 0x00, 0x01, 0x00]), a, b], 4)  # an encoder SEI goes
     for tff, byte in ((True, 0x32), (False, 0x42)):
         out = list(st.split_nals(st.fake_il_au(au, 4, SPS, pps, tff), 4))
         assert [x[0] & 0x1F for x in out] == [9, 6, 5, 1]

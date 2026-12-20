@@ -1376,6 +1376,7 @@ def _h264_vui_reorder(r: Bits):
     if r.u(1):  # timing
         r.u(65)
     hrd = 0
+    r.hrd_at = r.i
     for _ in range(2):  # NAL then VCL HRD parameters
         if r.u(1):
             hrd = 1
@@ -1643,7 +1644,7 @@ def fake_il_order(sp: dict, field_order):
 
 
 def fake_il_sps(nal: bytes) -> bytes:
-    """a progressive SPS (frame_mbs_only 1, no scaling matrix, no HRD) as a frame_mbs_only 0, not MBAFF one of the
+    """a progressive SPS (frame_mbs_only 1, no scaling matrix; an HRD is dropped) as a frame_mbs_only 0, not MBAFF one of the
     same pictures: the map unit rows halve (one per field pair), the bottom and top crop is in units of 4 rows, and
     the VUI says pic_struct_present_flag 1"""
     rb = _unesc(nal[1:])
@@ -1687,9 +1688,8 @@ def fake_il_sps(nal: bytes) -> bytes:
         vui_at = r.i
         if r.u(1):
             _h264_vui_reorder(r)
-            if r.hrd:
-                raise ToolError("our SPS has HRD parameters: the timing SEI would need their delays")
-            vui = (r.ps_at, r.ps_at + 1, [(1, 1)])
+            # an HRD goes (decoding needs none, and the timing SEI would carry its delays): both flags 0
+            vui = (r.hrd_at, r.ps_at + 1, [(0, 1), (0, 1), (1, 1)])
         else:
             vui = (vui_at, vui_at + 1, [(1, 1), (0, 7), (1, 1), (0, 1)])  # no optional field but pic_struct_present
     except (IndexError, ValueError):
@@ -1796,6 +1796,8 @@ def fake_il_au(data: bytes, n: int, sps: dict, pps: dict, tff: bool) -> bytes:
     sei = bytes([0x06, 0x01, 0x01, 0x32 if tff else 0x42, 0x80])
     out, first = [], True
     for x in split_nals(data, n):
+        if x and x[0] & 0x1F == 6:  # the encoder's own SEI (buffering period, timing) belongs to its HRD
+            continue
         if x and x[0] & 0x1F in (1, 5):
             out += [sei] * first
             first = False
