@@ -1361,7 +1361,8 @@ def h264_sps_info(sps: bytes) -> dict:
         r.ue()
         r.ue()
         info["frame_mbs_only"] = r.u(1)
-        r.u(2 - info["frame_mbs_only"])
+        info["mbaff"] = 0 if info["frame_mbs_only"] else r.u(1)
+        r.u(1)
         if r.u(1):
             for _ in range(4):
                 r.ue()
@@ -1902,10 +1903,12 @@ def _sps_tail(r, f):
         lt = [(r.u(f["log2_max_poc_lsb"]), r.u(1)) for _ in range(k)]
     f["lt_sps"] = tuple(lt)
     f["tmvp"], f["strong_intra"] = r.u(1), r.u(1)
+    r.scan = None
     try:
         f["vui_colour"] = _vui_colour(r)
     except IndexError:
         f["vui_colour"] = None
+    f["field_seq"], f["frame_field_info"] = r.scan or (None, None)  # None: the VUI is absent or unreadable
     return f
 
 
@@ -1917,11 +1920,22 @@ def _vui_colour(r):
         r.u(32)
     if r.u(1):  # overscan
         r.u(1)
+    colour = None
     if r.u(1):  # video signal type: format, full range, then the colour description
         r.u(4)
         if r.u(1):
-            return r.u(8), r.u(8)
-    return None
+            colour = (r.u(8), r.u(8))
+    try:  # then the matrix, chroma location, neutral chroma, and the two flags that say how fields are coded
+        if colour:
+            r.u(8)
+        if r.u(1):
+            r.ue()
+            r.ue()
+        r.u(1)
+        r.scan = (r.u(1), r.u(1))
+    except (IndexError, ValueError):
+        pass
+    return colour
 
 
 def base_colour(vt):
