@@ -124,7 +124,9 @@ static void note_eio(int fd) {
   }
 GUARD_READ(ssize_t, read, (int fd, void *b, size_t n), (fd, b, n))
 GUARD_READ(ssize_t, pread, (int fd, void *b, size_t n, off_t o), (fd, b, n, o))
+#ifndef pread64  /* musl makes pread64 a macro for pread */
 GUARD_READ(ssize_t, pread64, (int fd, void *b, size_t n, off64_t o), (fd, b, n, o))
+#endif
 GUARD_READ(ssize_t, readv, (int fd, const struct iovec *v, int c), (fd, v, c))
 
 /* glibc passes 7 arguments, musl 6: forwarding 7 is harmless on x86_64 and aarch64 (the 7th is ignored) */
