@@ -23,7 +23,8 @@ ASIDE = ".swapold"
 
 
 def _run(cmd, run):
-    r = run(cmd, capture_output=True, text=True, timeout=6 * 3600)
+    # lowest CPU priority: a remux and its two hash reads take nothing from streams or other work
+    r = run(cmd, capture_output=True, text=True, timeout=6 * 3600, preexec_fn=lambda: os.nice(19))
     if r.returncode != 0:
         raise RuntimeError(f"{os.path.basename(cmd[0])} failed rc={r.returncode}")
     return r.stdout

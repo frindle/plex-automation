@@ -138,3 +138,22 @@ def test_flag_off_changes_nothing(env):
     r.cfg = runner.Config(db="x", tierfs_mount="/t", manifests="m", stub_roots="s")
     assert r.cfg.mp4_remux is False
     assert r._mp4_remux(None, row, str(mp4), {}) is False and mp4.read_bytes() == b"mp4data"
+
+
+def test_a_refused_mp4_is_not_remuxed_again(env, monkeypatch):
+    # a refusal costs a full copy and two hash reads: the next nights leave it to the normal path
+    tmp, mp4, row = env
+    r = runner.Runner.__new__(runner.Runner)
+    r.cfg = runner.Config(db="x", tierfs_mount="/t", manifests="m", stub_roots="s", mp4_remux=True)
+    kv, calls = {}, []
+    r._kv_get = lambda db, k, default=None: kv.get(k, default)
+    r._kv_set = lambda db, k, v: kv.__setitem__(k, v)
+    r.state, r._plex_idle = State(), lambda row: True
+    from offload import mp4stitch, notify
+    monkeypatch.setattr(mp4stitch, "is_mp4", lambda p: True)
+    monkeypatch.setattr(notify, "notify_from_env", lambda: None)
+    monkeypatch.setattr(mp4remux, "remux_row", lambda *a, **k: calls.append(1) or ("refused", "packet hashes differ"))
+    assert r._mp4_remux(None, row, str(mp4), {}) is True and len(calls) == 1
+    assert r._mp4_remux(None, row, str(mp4), {}) is False and len(calls) == 1
+    mp4.write_bytes(b"a new download")  # another file at the path: asked again
+    assert r._mp4_remux(None, row, str(mp4), {}) is True and len(calls) == 2

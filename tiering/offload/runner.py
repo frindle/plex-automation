@@ -4904,11 +4904,17 @@ class Runner:
         try:
             if not mp4stitch.is_mp4(disk):
                 return False
+            size = os.stat(disk).st_size
         except OSError:
             return False
+        key = f"mp4_remux_refused:{row['id']}"
+        if (self._kv_get(db, key) or {}).get("size") == size:
+            return False  # refused before (a full copy and two hash reads each try): the normal path decides
         what, why = mp4remux.remux_row(db, row, disk, state=self.state, plex_idle=self._plex_idle,
                                        notify=notify_mod.notify_from_env())
         log.info("mp4 remux %s: %s%s", row["id"], what, f" ({why})" if what != "remuxed" else "")
+        if what == "refused":
+            self._kv_set(db, key, {"size": size, "why": str(why)[:200]})
         if what == "remuxed":  # tried again this night, as an MKV
             with self.mu:
                 if row["id"] in n.get("tried", []):
