@@ -419,7 +419,7 @@ def test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release(av1_ffmpe
 
     # 4. the sequence header: CodecPrivate as it was, and the original's own in front of every rebuilt key frame
     assert cp_s == cp_o
-    seq, meta, _f = st.av1_orig(cp_o, next(d for t, _k, d in vo if t == T0 + LEN))
+    seq, meta, _f = st.av1_orig(cp_o, next(d for t, _k, d in vo if abs(t - (T0 + LEN)) < 0.5 / FPS))
     keys = [d for t, k, d in vn if k and T0 <= t < T0 + LEN]
     assert len(keys) == LEN and all(d.startswith(seq + meta) and st.av1_key_why(d) is None for d in keys)
     assert all([t for t, _o, _p in st.split_obus(d)].count(1) == 1 for d in keys)
