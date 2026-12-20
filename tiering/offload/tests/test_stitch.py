@@ -1970,3 +1970,11 @@ def test_gate_with_cpu_encodes_off_asks_the_gpu_to_open_the_files_picture_format
 def test_gate_with_cpu_encodes_on_never_opens_an_encoder(tmp_path, monkeypatch):
     cmds = _gpu_ffmpeg(monkeypatch, set())
     assert st.rebuild_blockers(_gate_mkv(tmp_path, 110, 2)) is None and cmds == []
+
+
+def test_gpu_open_test_uploads_the_format_for_qsv(monkeypatch):
+    cmds = []
+    monkeypatch.setattr(st, "_GPU_OPEN", {})
+    monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD128")
+    assert st.gpu_opens("h264_qsv", "yuv420p10le", run=lambda c, **k: cmds.append(c) or SimpleNamespace(returncode=1)) is False
+    assert "format=p010le,hwupload,hwmap=derive_device=qsv,format=qsv" in cmds[0] and "-pix_fmt" not in cmds[0]

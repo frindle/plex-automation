@@ -2233,11 +2233,14 @@ def gpu_opens(enc, pix_fmt, run=None, now=time.monotonic) -> bool:
     k = (enc, pix_fmt)
     hit = _GPU_OPEN.get(k)
     if hit is None or now() - hit[0] >= GPU_OPEN_RECHECK_S:
-        qsv = enc.endswith("_qsv")
+        # QSV: frames uploaded in that format, as the GPU-frames rebuild feeds them; with system-memory frames
+        # ffmpeg converts an unsupported format to nv12 and the open passes (lab 2320: h264_qsv "took" p010le)
+        fmt = ["-vf", "format=%s,hwupload,hwmap=derive_device=qsv,format=qsv" % qsv_pix_fmt(pix_fmt)] \
+            if enc.endswith("_qsv") else ["-pix_fmt", nvenc_pix_fmt(pix_fmt)]
         try:
-            ok = (run or subprocess.run)(["ffmpeg", "-nostdin", "-v", "error"] + (qsv_device_args() if qsv else []) + [
-                "-f", "lavfi", "-i", "color=s=256x144:d=0.2", "-pix_fmt",
-                (qsv_pix_fmt if qsv else nvenc_pix_fmt)(pix_fmt), "-c:v", enc, "-f", "null", "-"],
+            ok = (run or subprocess.run)(["ffmpeg", "-nostdin", "-v", "error"] + (
+                qsv_device_args(True) if enc.endswith("_qsv") else []) + [
+                "-f", "lavfi", "-i", "color=s=256x144:d=0.2", *fmt, "-c:v", enc, "-f", "null", "-"],
                 capture_output=True, timeout=30).returncode == 0
         except (OSError, subprocess.SubprocessError):
             ok = False
