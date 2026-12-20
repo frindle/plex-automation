@@ -2153,7 +2153,7 @@ def test_the_dolby_vision_record_of_an_mkv_video_track_is_read(tmp_path):
     ("V_MPEGH/ISO/HEVC", 8, 1, None),   # HDR10 base: a screen without Dolby Vision shows it
     ("V_MPEGH/ISO/HEVC", 8, 4, None),
     ("V_MPEGH/ISO/HEVC", 7, 6, None),
-    ("V_AV1", 10, 1, "Dolby Vision in AV1"),
+    ("V_AV1", 10, 1, None),             # its RPU OBUs are copied picture by picture from the donor
 ])
 def test_rebuild_blockers_refuses_dolby_vision_a_rebuilt_stretch_cannot_carry(tmp_path, monkeypatch, codec, profile, compat, why):
     p = str(tmp_path / "dv.mkv")
@@ -2186,6 +2186,8 @@ def test_the_other_carriers_still_refuse_profile_5():
     assert st.dv_blocker("V_MPEGH/ISO/HEVC", (5, 0)).startswith("Dolby Vision profile 5 only")  # mp4stitch's call
     assert st.dv_blocker("V_MPEGH/ISO/HEVC", (5, 0), carry=True) is None
     assert st.dv_blocker("V_AV1", (5, 0), carry=True).startswith("Dolby Vision profile 5 only")
+    assert st.dv_blocker("V_AV1", (10, 1)).startswith("Dolby Vision in AV1")  # mp4stitch's call: no carrying there
+    assert st.dv_blocker("V_AV1", (10, 1), carry=True) is None
 
 
 def _p5(profile=5, compat=0):

@@ -383,7 +383,7 @@ def dv_blocker(codec, dv, colour=None, carry=False):
     # compatibility id 0 is profile 5 (no HDR10 base, its colours come from the RPU) or a profile 8 that did not say
     if dv[1] == 0 and not (dv[0] == 8 and colour == (9, 16)) and not (carry and dv[0] == 5 and codec == "V_MPEGH/ISO/HEVC"):
         return "Dolby Vision profile %d only: a rebuilt stretch's colours would be wrong" % dv[0]
-    if codec == "V_AV1":
+    if codec == "V_AV1" and not carry:  # carry: a Matroska AV1 rebuild copies each picture's RPU OBUs from the donor
         return "Dolby Vision in AV1: its RPU OBUs cannot be carried into a rebuilt stretch"
     return None
 
@@ -2241,6 +2241,7 @@ AV1_SAME = ("seq_profile", "still_picture", "operating_point_idc", "max_frame_wi
             "order_hint_bits_minus_1", "enable_superres", "enable_cdef", "enable_restoration", "bit_depth",
             "mono_chrome", "subsampling", "separate_uv_delta_q", "film_grain_params_present")
 AV1_DV = b"\x04\xb5\x00\x3b"  # a metadata OBU of ITU-T T.35 type, country 0xB5, provider 0x003B: Dolby Vision's RPU
+AV1_HDR10P = b"\x04\xb5\x00\x3c"  # the same with provider 0x003C: HDR10+ (per picture, like the RPU)
 
 
 AV1_FIXED = {"uv": "separate_uv_delta_q", "sct": "screen_content_tools", "lr": "enable_restoration",
@@ -2313,8 +2314,6 @@ def av1_orig(private: bytes, block: bytes):
         both = [split_obus(block), split_obus(private[4:]) if private[:1] == b"\x81" else []]
     except ValueError:
         raise Unsupported("AV1 key frame cannot be read") from None
-    if any(t == 5 and p[:4] == AV1_DV for ob in both for t, _o, p in ob):
-        raise Unsupported("Dolby Vision in AV1")
     seq = next((x for ob in both for x in ob if x[0] == 1), None)
     f = av1_seq_fields(seq[2]) if seq else {"stop": "no sequence header"}
     if f.get("stop"):
@@ -4154,12 +4153,20 @@ def plan(a, rep, work):
             meta = [x for x in meta if (x[0] >> 1) & 0x3F != 62]
         elif meta:
             meta, rpus = donor_meta(vt, v, rv, rm, want, meta)
-        if rpus:
-            fb = sum(len(x) + nal_len for x in meta) + max(sum(len(x) + nal_len for x in p) for p in rpus.values())
-        got = meta + [x for p in (rpus or {}).values() for x in p]
+        elif vt["codec"] == "V_AV1" and (vt.get("dv") or hdr["dv"] or hdr["hdr10plus"]):
+            rpus = donor_av1_meta(vt, v, rv, rm, want)
+        if rpus and vt["codec"] == "V_AV1":
+            fb = max(len(p[0]) for p in rpus.values())
+            av1_has = lambda sig: any(t == 5 and q[:4] == sig for p in rpus.values() for t, _o, q in split_obus(p[0]))  # noqa: E731
+            got_dv, got_plus = av1_has(AV1_DV), av1_has(AV1_HDR10P)
+        else:
+            if rpus:
+                fb = sum(len(x) + nal_len for x in meta) + max(sum(len(x) + nal_len for x in p) for p in rpus.values())
+            got = meta + [x for p in (rpus or {}).values() for x in p]
+            got_dv, got_plus = any((x[0] >> 1) & 0x3F == 62 for x in got), any(_is_hdr10plus_sei(x) for x in got)
         strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, dict(
-            hdr, dv=hdr["dv"] and not any((x[0] >> 1) & 0x3F == 62 for x in got),
-            hdr10plus=hdr["hdr10plus"] and not any(_is_hdr10plus_sei(x) for x in got)))
+            hdr, dv=bool(hdr["dv"] or vt["codec"] == "V_AV1" and vt.get("dv")) and not got_dv,
+            hdr10plus=hdr["hdr10plus"] and not got_plus))
         # our parameter sets never take an id the original's sets use; the original's go in front of ours at
         # every rebuilt keyframe (a consumer that rebuilds its sets from the last in-band ones keeps both)
         keep_ps = length_prefixed(pv["nals"], nal_len)
@@ -4167,8 +4174,6 @@ def plan(a, rep, work):
             # the stretch stays in the original's coded video sequence: its sequence header (and HDR10 metadata)
             # goes in front of every rebuilt key frame as it is, and the encoder is one whose frames it decodes
             # what the original's header or Dolby Vision rules out no other release changes: OrigRefuse, not retried
-            if hdr.get("dv"):
-                raise OrigRefuse("Dolby Vision in AV1")
             try:
                 seq, meta, v["av1"] = av1_orig(vt["private"], after_v[0][1] if after_v else b"")
             except Unsupported as e:
@@ -4288,7 +4293,11 @@ def _is_rpu(x):
     return bool(x) and (x[0] >> 1) & 0x3F == 62
 
 
-def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU"):
+def _is_av1_dolby_or_plus(p):
+    return p[:4] in (AV1_DV, AV1_HDR10P)
+
+
+def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU", av1=False):
     """{key: the donor's NAL (pick) of the picture shown at that time} for a stretch whose pictures each take the
     donor's own. m: the donor's MkvLayout (the original itself when it is readable); want: {key: the picture's time
     in the donor, seconds}. A picture is matched by display time, not packet order: our GOPs differ from the donor's.
@@ -4296,9 +4305,9 @@ def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU"):
     if m is None:
         raise Refuse("the donor's container cannot be read: no per-picture %s" % what)
     vt = m.tracks[m.vtrack]
-    if vt["codec"] != "V_MPEGH/ISO/HEVC":
-        raise Refuse("a stretch with per-picture %s needs a HEVC donor" % what)
-    n, sc = parse_cp(vt["codec"], vt["private"])["nal_len"], m.scale / NS
+    if vt["codec"] != ("V_AV1" if av1 else "V_MPEGH/ISO/HEVC"):
+        raise Refuse("a stretch with per-picture %s needs a %s donor" % (what, "AV1" if av1 else "HEVC"))
+    n, sc = (0 if av1 else parse_cp(vt["codec"], vt["private"])["nal_len"]), m.scale / NS
     cues = [(t * sc, p) for t, p in m.vcues()]
     lo, hi = min(want.values()), max(want.values())
     i0 = max([i for i, (t, _p) in enumerate(cues) if t <= lo - 1.0] or [0])
@@ -4306,7 +4315,14 @@ def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU"):
     found = {}
     for _p, _e, _ts, blocks in m.clusters(cues[i0][1], cues[i1][1] if i1 else m.end, strict=False):
         for tr, t, _k, d, _du in blocks:
-            if tr == m.vtrack:
+            if tr == m.vtrack and av1:  # every Dolby / HDR10+ metadata OBU of the donor's temporal unit, in its order
+                try:
+                    r = [o for ty, o, p in split_obus(d) if ty == 5 and pick(p)]
+                except ValueError:
+                    r = []
+                if r:
+                    found[t * sc] = b"".join(r)
+            elif tr == m.vtrack:
                 r = [x for x in split_nals(d, n) if pick(x)]
                 if r:
                     found[t * sc] = bytes(r[-1])
@@ -4323,6 +4339,26 @@ def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU"):
     if bad:
         raise Refuse("the donor has no %s for %d of %d pictures of the stretch" % (what, bad, len(want)))
     return out
+
+
+def donor_av1_meta(vt, v, rv, rm, want):
+    """{key: [the donor's T.35 Dolby Vision / HDR10+ metadata OBUs of the picture shown at that time, joined]} for
+    an AV1 stretch, or None (the report then says the metadata is lost) when the donor is not AV1 of our size and
+    format, is filtered, or lacks them on a picture"""
+    if ((int(rv.get("width") or 0), int(rv.get("height") or 0)) != (vt["w"], vt["h"]) or rv.get("pix_fmt") != v.get("pix_fmt")
+            or v.get("pre_vf") or v.get("post_vf") or v.get("fit")):
+        return None
+    try:
+        return {k: [x] for k, x in donor_rpus(rm, want, _is_av1_dolby_or_plus, "Dolby Vision / HDR10+ OBU", av1=True).items()}
+    except Refuse:
+        return None
+
+
+def add_av1_meta(data: bytes, meta: bytes) -> bytes:
+    """the temporal unit's OBUs (each with a size field) with the metadata OBUs in front of its first frame (header) OBU"""
+    ob = split_obus(data)
+    k = next((i for i, (t, _o, _p) in enumerate(ob) if t in (3, 6)), len(ob))
+    return b"".join(o for _t, o, _p in ob[:k]) + meta + b"".join(o for _t, o, _p in ob[k:])
 
 
 def donor_meta(vt, v, rv, rm, want, meta):
@@ -4370,6 +4406,8 @@ def vpackets(S, path, slots):
         vs = [(ts_, key, av1_ours(S, data, key, m2.tracks[m2.vtrack]["private"], u))
               for (_tr, ts_, key, data, _d), u in zip(ours, uv)]
         new_t = retime([round(x[0] * 1e6) for x in vs], slots)
+        if getattr(S, "rpus", None):  # the donor's own Dolby Vision / HDR10+ OBUs of the picture at each target time
+            vs = [(t_, key, add_av1_meta(data, S.rpus[nt][0])) for nt, (t_, key, data) in zip(new_t, vs)]
         return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
     ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
     il = getattr(S, "v", {}).get("fake_il")

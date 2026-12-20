@@ -126,7 +126,6 @@ def test_the_header_in_force_is_the_key_frames_own_then_codec_privates():
     seq, meta, f = st.av1_orig(_av1c(cp + cll), KEY)
     assert (seq, meta, f["enable_restoration"]) == (cp, cll, 1)
     for private, block, why in ((_av1c(), KEY, "AV1 with no sequence header"), (b"", KEY, "AV1 with no sequence header"),
-                                (_av1c(cp), _obu(5, st.AV1_DV + bytes(8)) + KEY, "Dolby Vision in AV1"),
                                 (_av1c(cp), b"k0", "AV1 key frame cannot be read"),
                                 (_av1c(_obu(1, _seq(ops=1))), KEY, "AV1 with more than one operating point")):
         with pytest.raises(st.Unsupported, match=why):
@@ -160,7 +159,7 @@ def test_rebuild_blockers_of_av1(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "av1_fit", lambda *a: "libsvtav1 preset 10: enable_cdef")
     assert why(seq + KEY) == "no AV1 encoder here writes its sequence header (libsvtav1 preset 10: enable_cdef)"
     assert why(seq + _obu(6, bytes(9))) == "AV1 cue point is a forward key frame"
-    assert why(seq + _obu(5, st.AV1_DV + bytes(8)) + KEY) == "Dolby Vision in AV1"
+    assert why(seq + _obu(5, st.AV1_DV + bytes(8)) + KEY) is None  # its RPU OBUs are carried from the donor
     assert why(KEY) == "AV1 with no sequence header"
     assert why(_obu(1, _seq(reduced=1)) + KEY) == "AV1 with a still picture header"
 
@@ -480,3 +479,57 @@ def test_the_header_trace_of_a_newer_ffmpeg_counts_bits_from_after_the_sizes_byt
     monkeypatch.setattr(st, "run", lambda cmd: SimpleNamespace(stderr=tr.encode()))
     (n, [(t, f, end)]), = st.av1_uv_plans("x.mkv")
     assert (n, t, f["show_existing_frame"], f["frame_type"], end) == (24, 6, (0, 0), (1, 1), 3)
+
+
+RPU1, RPU2 = _obu(5, st.AV1_DV + b"\x01" * 40), _obu(5, st.AV1_DV + b"\x02" * 200)  # 200 bytes: a two byte obu_size
+PLUS = _obu(5, st.AV1_HDR10P + b"\x00\x01\x07")
+FRAME = _obu(6, b"\x10" + bytes(9))
+
+
+def test_add_av1_meta_puts_every_metadata_obu_in_front_of_the_frame_and_after_the_rest():
+    cll = _obu(5, b"\x01\x03\xe8\x01\x90")
+    # a temporal unit as we write it: frame (header) and tile group OBUs; the metadata goes first, in order
+    tg = _obu(4, b"tiles", size=False)
+    assert st.add_av1_meta(FRAME + tg, RPU1 + PLUS) == RPU1 + PLUS + FRAME + _obu(4, b"tiles")
+    # an existing sequence header and HDR10 metadata stay in front; the last OBU gets a size field
+    assert st.add_av1_meta(_obu(1, _seq()) + cll + FRAME, RPU2) == _obu(1, _seq()) + cll + RPU2 + FRAME
+    got = st.split_obus(st.add_av1_meta(FRAME, RPU1 + RPU2))
+    assert [(t, p[:4]) for t, _o, p in got] == [(5, st.AV1_DV), (5, st.AV1_DV), (6, b"\x10\x00\x00\x00")]
+    assert got[1][1] == RPU2 and len(RPU2) == 1 + 2 + 204  # header, two size bytes, payload: obu_size read back right
+    assert st.add_av1_meta(b"", RPU1) == RPU1
+
+
+def test_vpackets_gives_each_av1_picture_the_donors_obus_for_its_time(monkeypatch):
+    pk = [(1, 0.0, True, KEY, None), (1, 0.04, False, FRAME, None), (1, 0.08, False, FRAME, None)]
+    m2 = SimpleNamespace(tracks={1: {"private": _av1c()}}, vtrack=1)
+    monkeypatch.setattr(st, "read_stream", lambda path: (m2, pk))
+    seq = _obu(1, _seq())
+    S = SimpleNamespace(vt={"codec": "V_AV1"}, keep_ps=seq, v={}, rpus={100: [RPU1], 140: [RPU2], 180: [RPU1 + PLUS]})
+    out = st.vpackets(S, "x", [100, 140, 180])
+    assert [(t, k) for t, k, _d in out] == [(100, True), (140, False), (180, False)]
+    assert [d for _t, _k, d in out] == [seq + RPU1 + KEY, RPU2 + FRAME, RPU1 + PLUS + FRAME]
+    S.rpus = None
+    assert [d for _t, _k, d in st.vpackets(S, "x", [100, 140, 180])] == [seq + KEY, FRAME, FRAME]
+
+
+def test_donor_rpus_reads_an_av1_donors_metadata_obus_by_display_time(tmp_path):
+    seq = _obu(1, _seq(w=640, h=360))
+    p = str(tmp_path / "d.mkv")
+    make_mkv(p, tracks_body=_track(1, 1, "V_AV1", w=640, h=360, cp=_av1c(seq)) + _track(2, 2, "A_OPUS", ch=2),
+             vdata=RPU1 + PLUS + FRAME)
+    m = st.MkvLayout(p)
+    try:
+        got = st.donor_rpus(m, {1500: 2.0, 3500: 4.0}, st._is_av1_dolby_or_plus, av1=True)
+        assert got == {1500: RPU1 + PLUS, 3500: RPU1 + PLUS}
+        with pytest.raises(st.Refuse, match="no Dolby Vision RPU for 1 of 2"):
+            st.donor_rpus(m, {1: 2.0, 2: 3.0}, st._is_av1_dolby_or_plus, av1=True)
+        with pytest.raises(st.Refuse, match="needs a HEVC donor"):
+            st.donor_rpus(m, {1: 2.0})
+        v = dict(pix_fmt="yuv420p10le")
+        rv = dict(width=640, height=360, pix_fmt="yuv420p10le")
+        assert st.donor_av1_meta({"w": 640, "h": 360}, v, rv, m, {1: 2.0}) == {1: [RPU1 + PLUS]}
+        assert st.donor_av1_meta({"w": 640, "h": 360}, v, rv, m, {1: 3.0}) is None  # no picture at 3 s: lost, reported
+        assert st.donor_av1_meta({"w": 1920, "h": 1080}, v, rv, m, {1: 2.0}) is None  # not our size
+        assert st.donor_av1_meta({"w": 640, "h": 360}, dict(v, post_vf="x"), rv, m, {1: 2.0}) is None
+    finally:
+        m.f.close()
