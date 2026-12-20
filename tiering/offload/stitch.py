@@ -295,6 +295,11 @@ def cue_patches(refs, seg, A, B, index, video=None):
             first_of[cp] = (cp, dp, ep)
     patches, rep = [], {"in_gap": 0, "moved": 0, "unmatched": 0, "with_rel": 0, "block_number": 0,
                         "rel_to_first": 0, "to_lead_key": 0}
+    first_t = {}  # a file with a cue for every frame: only the first of a cluster's cues can name the cluster's keyframe
+    for r in refs:
+        if A <= seg + r["pos"] < B:
+            k_ = (r["track"], r["pos"])
+            first_t[k_] = min(first_t.get(k_, r["t"]), r["t"])
     for r in refs:
         if not A <= seg + r["pos"] < B:
             continue
@@ -308,11 +313,11 @@ def cue_patches(refs, seg, A, B, index, video=None):
         cp, dp, ep = hit
         one = []
         fv = first_v.get(cp) if r["track"] == video else None
-        if fv and fv[3] < r["t"] and r.get("t_at") is not None:
+        if fv and fv[3] < r["t"] and r.get("t_at") is not None and r["t"] == first_t[(r["track"], r["pos"])]:
             cp, dp, ep = fv[:3]
             one += _fixed(r["t_at"], r["t_len"], r["t"], fv[3])
             rep["to_lead_key"] += 1
-        elif r["rel_at"] is not None and ep - dp >= 1 << (8 * r["rel_len"]):
+        if r["rel_at"] is not None and ep - dp >= 1 << (8 * r["rel_len"]):
             # The block sits too deep in its cluster for this cue's offset field (a copied
             # cluster can be bigger than the one it replaced): point at the cluster's first
             # block instead, as for a cue whose block is gone. A player seeks by the cluster.
