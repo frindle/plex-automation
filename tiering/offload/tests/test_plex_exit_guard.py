@@ -105,6 +105,48 @@ def test_an_intel_runtime_abort_after_the_programs_own_trailer_exits_0():
         assert subprocess.run([x, "other"], env=g).returncode == -6  # another library's abort stays an abort
 
 
+# A demuxer stand-in: libavformat's av_read_frame returns AVERROR(EIO) from its third packet on (what a failed read of an
+# offloaded input comes back as; end of file is AVERROR_EOF, -541478725), and a reader that, like ffmpeg, ends the input
+# at an error and exits with the code given.
+DEMUX = r"""
+int av_read_frame(void *s, void *p) { static int n; (void)s; (void)p; return ++n < 3 ? 0 : -5; }
+"""
+READER = r"""
+#include <stdlib.h>
+int av_read_frame(void *, void *);
+int main(int argc, char **argv) {
+  while (av_read_frame(0, 0) >= 0) {}
+  if (argc > 2) exit(atoi(argv[2]));
+  return atoi(argv[1]);
+}
+"""
+
+
+@pytest.mark.skipif(not CC, reason="no C compiler")
+def test_a_demuxer_read_error_turns_exit_0_into_74_when_watched():
+    with tempfile.TemporaryDirectory() as d:
+        def cc(*args):
+            subprocess.run([CC, *args], check=True, capture_output=True, cwd=d)
+        for name, text in (("demux.c", DEMUX), ("r.c", READER)):
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+        cc("-O2", "-shared", "-fPIC", "-nostdlib", "-fno-stack-protector", "-o", "guard.so", SRC)
+        cc("-shared", "-fPIC", "-o", "libdemux.so", "demux.c")
+        cc("-o", "r", "r.c", "-L.", "-ldemux", "-Wl,-rpath," + d)
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "PLEX_READ_GUARD")}
+
+        def rc(*args, watch=True, guard=True):
+            e = {**env, **({"LD_PRELOAD": f"{d}/guard.so"} if guard else {}), **({"PLEX_READ_GUARD": f"{d}/marker"} if watch else {})}
+            return subprocess.run([f"{d}/r", *args], env=e).returncode
+        assert rc("0", guard=False) == 0  # without the guard: a cut-short run looks finished
+        assert rc("3") == 3 and not os.path.exists(f"{d}/marker")  # another code stays, no marker
+        assert rc("0") == 74  # return 0 from main
+        assert os.path.exists(f"{d}/marker")  # left for the wrapper's software-retry refusal
+        os.remove(f"{d}/marker")
+        assert rc("0", "0") == 74  # exit(0)
+        assert rc("0", watch=False) == 0  # PLEX_READ_GUARD not set (unlisted input): nothing is watched
+
+
 # A transcoder stand-in that has called through the guard once (its pointer to the real av_write_trailer is saved), waits
 # while the init script replaces the guard, then calls through it again: the last trailer of a viewer's session.
 WAITER = r"""
@@ -158,5 +200,6 @@ def test_replacing_the_guard_keeps_running_transcoders_alive():
 if __name__ == "__main__":
     test_an_abort_after_the_exit_code_is_chosen_keeps_that_code()
     test_an_intel_runtime_abort_after_the_programs_own_trailer_exits_0()
+    test_a_demuxer_read_error_turns_exit_0_into_74_when_watched()
     test_replacing_the_guard_keeps_running_transcoders_alive()
     print("ok")

@@ -8,15 +8,24 @@
  * muxer's own per-segment trailers do not count), an abort() called from Intel's runtime exits 0: the output is
  * complete and flushed. And once main has returned or exit() was called, abort() exits with the code the transcoder
  * chose (a driver destructor at exit). Any other abort is untouched.
+ * Read errors: with PLEX_READ_GUARD (a marker file path) set by the wrapper (for listed, offloaded inputs only), an av_read_frame that returns
+ * AVERROR(EIO) is remembered and an exit code 0 then becomes 74 (EX_IOERR) and the marker file is touched (the wrapper then refuses a CPU rerun). A read that fails with EIO (tierfs over a
+ * stretch it cannot rebuild) comes back from the demuxer that way, and ffmpeg ends that input as if the file had ended
+ * and exits 0, so Plex took a cut-short conversion for a finished one (smoke 2349: 893 s of 4287 s kept as available).
+ * Other exit codes stay. Not -xerror: that stops at any damaged frame. (Hooking libc's read does not work: Plex's
+ * transcoder never calls the preloaded read/open; its libavformat symbols are interposable.)
  * Test runs only: when /tmp/plex-exit-guard.log exists, what it did is appended there.
  * Built without libc (-nostdlib): its symbols come from the transcoder's own libc (musl or glibc).
  * Build: cc -O2 -shared -fPIC -nostdlib -fno-stack-protector -o plex-exit-guard.so plex-exit-guard.c */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <unistd.h>
 
-static volatile int done, code, ended;
+static volatile int done, code, ended, ioerr;
+static const char *watch;  /* PLEX_READ_GUARD: the marker file to leave when a read error ends the run */
 static int logfd = -1;
 static int (*real_main)(int, char **, char **);
 
@@ -48,10 +57,23 @@ static int intel_runtime(const char *path) {  /* basename starts with libigdrcl 
 
 __attribute__((constructor)) static void init(void) {
   logfd = open("/tmp/plex-exit-guard.log", O_WRONLY | O_APPEND | O_CLOEXEC);
+  watch = getenv("PLEX_READ_GUARD");
+  if (watch && !*watch) watch = 0;
   say("loaded, pid ", getpid());
 }
 
+static int final(int c) {
+  if (c == 0 && ioerr) {
+    int m = open(watch, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);  /* the wrapper refuses a software rerun for 10 min */
+    if (m >= 0) close(m);
+    say("read error on the input: exit ", 74);
+    return 74;
+  }
+  return c;
+}
+
 void exit(int c) {
+  c = final(c);
   if (!done) { code = c; done = 1; }
   say("exit() with ", c);
   ((void (*)(int))dlsym(RTLD_NEXT, "exit"))(c);
@@ -69,10 +91,19 @@ void abort(void) {
 }
 
 static int guard_main(int argc, char **argv, char **envp) {
-  int c = real_main(argc, argv, envp);
+  int c = final(real_main(argc, argv, envp));
   code = c; done = 1;
   say("main returned ", c);
   return c;
+}
+
+/* A demuxer read error comes back from av_read_frame as AVERROR(EIO) (-5); end of file is AVERROR_EOF. */
+int av_read_frame(void *s, void *pkt) {
+  static int (*real)(void *, void *);
+  if (!real) real = (int (*)(void *, void *))dlsym(RTLD_NEXT, "av_read_frame");
+  int r = real(s, pkt);
+  if (r == -EIO && watch && !ioerr) { ioerr = 1; say("read error (EIO) from the demuxer", 0); }
+  return r;
 }
 
 /* glibc passes 7 arguments, musl 6: forwarding 7 is harmless on x86_64 and aarch64 (the 7th is ignored) */
