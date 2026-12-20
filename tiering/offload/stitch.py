@@ -2377,12 +2377,20 @@ def av1_own_why(of: dict, nf: dict) -> list:
 # no byte after it moves, so there is no room to write the header into that block. Such a block is not a key
 # frame by Matroska's mapping and ffmpeg's decoder finds no header after a seek to it; make room (the cluster
 # header moved back) when a file like that turns up.
-def av1_own_end_why(block: bytes):
+def av1_own_end_why(block: bytes, meta: bytes = b""):
     """None when a sequence of our own can end at this block of the original: a shown key frame (av1_key_why)
-    that brings the original's sequence header itself, for a player coming out of our frames; else what it is"""
-    return av1_key_why(block) or (
-        None if any(t == 1 for t, _o, _p in split_obus(block))
-        else "a key frame without a sequence header in its block (one of our own cannot end there)")
+    that brings the original's sequence header itself, for a player coming out of our frames, and every kind of
+    the original's HDR10 metadata (meta) in force; else what it is"""
+    if why := av1_key_why(block):
+        return why
+    ob = split_obus(block)
+    if not any(t == 1 for t, _o, _p in ob):
+        return "a key frame without a sequence header in its block (one of our own cannot end there)"
+    kinds = lambda obus: {p[:1] for t, _o, p in obus if t == 5 and p[:1] in (b"\x01", b"\x02")}  # noqa: E731
+    if meta and kinds(split_obus(meta)) - kinds(ob):
+        # dav1d drops mastering display and content light at a new sequence; no byte goes in at B to bring them
+        return "a key frame without the original's HDR10 metadata in its block (a player coming out of our own sequence drops it)"
+    return None
 
 
 def av1_key_why(data: bytes):
@@ -4393,8 +4401,8 @@ def plan(a, rep, work):
                 # a sequence of our own (av1_own_why): each rebuilt key frame starts with our header, then the
                 # original's HDR10 metadata, and the key frame at B has to bring the original's header back
                 keep_ps, ps_est = meta, len(v["av1_own"][0])
-                if after_v and not why_b and av1_own_end_why(after_v[0][1]):
-                    why_b = "the picture at the end of the gap is " + av1_own_end_why(after_v[0][1])
+                if after_v and not why_b and (w := av1_own_end_why(after_v[0][1], meta)):
+                    why_b = "the picture at the end of the gap is " + w
                 strat[vtn]["notes"].append("own sequence header (%s): its frames do not decode under the original's (%s)" % (
                     by, ", ".join(av1_seq_why(v["av1"], v["av1_own"][1], True))))
             else:

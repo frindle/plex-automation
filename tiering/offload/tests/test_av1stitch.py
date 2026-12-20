@@ -169,6 +169,12 @@ def test_a_sequence_of_our_own_ends_only_at_a_key_frame_with_the_originals_heade
     assert st.av1_own_end_why(KEY) == "a key frame without a sequence header in its block (one of our own cannot end there)"
     assert st.av1_own_end_why(seq + _obu(6, b"\x30" + bytes(9))) == "not a key frame"
     assert st.av1_own_end_why(seq + _obu(6, bytes(9))) == "a forward key frame"
+    # HDR10 metadata from CodecPrivate or an earlier key frame only: after our sequence dav1d would go without it
+    cll, mdcv = _obu(5, b"\x01\x03\xe8\x01\x90"), _obu(5, b"\x02" + bytes(24))
+    assert st.av1_own_end_why(seq + cll + mdcv + KEY, cll + mdcv) is None
+    assert st.av1_own_end_why(seq + cll + KEY, cll + mdcv) == (
+        "a key frame without the original's HDR10 metadata in its block (a player coming out of our own sequence drops it)")
+    assert st.av1_own_end_why(seq + KEY, b"") is None
 
 
 def test_a_key_frame_of_our_own_sequence_keeps_its_header_and_takes_the_originals_hdr10_metadata():
