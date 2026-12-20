@@ -76,6 +76,20 @@ def test_backstop_exits_98_before_the_real_ffmpeg(monkeypatch, tmp_path):
     assert not ran
 
 
+def test_backstop_refuses_a_video_output_that_would_get_ffmpegs_default_cpu_encoder(monkeypatch):
+    monkeypatch.setattr(c, "real_tool", lambda t: "/bin/false")
+    d = lambda *a: c.default_encode(["ffmpeg", *a])  # noqa: E731
+    assert d("-i", "a.y4m", "-newflag", "o.mkv")  # misparsed by parse_ffmpeg, still caught
+    assert d("-i", "a.mkv", "-c:a", "copy", "o.mp4")
+    assert not d("-i", "a.mkv", "-c", "copy", "o.mkv")
+    assert not d("-i", "a.mkv", "-c:v", "hevc_qsv", "o.mkv")
+    assert not d("-i", "a.mkv", "-vn", "o.mka") and not d("-i", "a.mkv", "-vn", "o.mp4")
+    assert not d("-i", "a.mkv", "-f", "null", "-") and not d("-i", "a.mkv", "o.png")
+    with pytest.raises(SystemExit) as e:
+        c.passthrough(["ffmpeg", "-i", "a.y4m", "-newflag", "o.mkv"])
+    assert e.value.code == 98
+
+
 def test_encoder_launchers_never_pass_through_on_a_miss(tmp_path):
     for tool in ("x265", "x264", "vopenc"):
         r = run_shim(tool, "-o", str(tmp_path / "o.bin"), "-")

@@ -49,6 +49,8 @@ DECODES_TOO = {"mpeg4", "mpeg2video", "mpeg1video", "prores", "dnxhd", "ffv1", "
 CODEC_OPT = re.compile(r"-(?:c|codec|vcodec)(?::[A-Za-z0-9_:]+)?")
 MEDIA_NAME = re.compile(r"\.[A-Za-z0-9]{2,5}$")
 BACKSTOP_RC = 98
+VIDEO_OUT = re.compile(r"\.(mkv|mp4|avi|mov|ts|webm|hevc|h264|ivf|m4v)$")
+KEEPS_VIDEO = re.compile(r"copy|[a-z0-9_]*(nvenc|qsv|vaapi)")
 
 
 def cpu_encoder_named(argv):
@@ -65,6 +67,15 @@ def cpu_encoder_named(argv):
                 continue
         return v
     return None
+
+
+def default_encode(argv):
+    """the replay guard's second check: a video file last with no copy or GPU video codec and no -vn makes ffmpeg pick a CPU encoder"""
+    last_i = max([n for n, t in enumerate(argv) if t == "-i"] or [0])
+    rest = argv[last_i + 1:]
+    if not VIDEO_OUT.search(argv[-1].lower()) or "-vn" in rest:
+        return False
+    return not any(t in ("-c", "-c:v", "-codec", "-codec:v", "-vcodec") and KEEPS_VIDEO.fullmatch(v.lower()) for t, v in zip(rest, rest[1:]))
 
 
 def parse_ffmpeg(argv):
@@ -217,6 +228,9 @@ def passthrough(argv):
     if bad:
         sys.stderr.write("clipshim: backstop refuses to run the real ffmpeg: a codec option names the CPU video encoder %s: %s\n"
                          % (bad, " ".join(argv)))
+        sys.exit(BACKSTOP_RC)
+    if default_encode(argv):
+        sys.stderr.write("clipshim: backstop refuses to run the real ffmpeg: a video output with no copy or GPU codec: %s\n" % " ".join(argv))
         sys.exit(BACKSTOP_RC)
     real = real_tool(argv[0])
     if not real:
