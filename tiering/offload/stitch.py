@@ -431,35 +431,52 @@ def parse_tracks(buf) -> dict:
     return out
 
 
-def cue_refs(buf, base=0) -> list:
+def cue_refs(buf, base=0, lenient=False) -> list:
     """every CueTrackPositions as a dict: t, track, pos (cluster position relative to the segment data),
     rel (CueRelativePosition or None), and where their payloads sit (absolute when buf starts at file
-    offset base) so they can be rewritten in place"""
+    offset base) so they can be rewritten in place. lenient: a damaged or cut-off Cues keeps the cue points
+    before the damage (the caller checks what they cover) instead of raising"""
     out = []
-    for eid, ps, pe in children(buf):
-        if eid != CUEPOINT:
-            continue
-        t, t_at, t_len, tps = 0, None, 0, []
-        for e, a, b in children(buf, ps, pe):
-            if e == CUETIME:
-                t, t_at, t_len = _u(buf[a:b]), base + a, b - a
-            elif e == CUETRACKPOS:
-                r = dict(track=0, pos=None, pos_at=None, pos_len=0, rel=None, rel_at=None, rel_len=0, block_num=False)
-                for e2, a2, b2 in children(buf, a, b):
-                    if e2 == CUETRACK:
-                        r["track"] = _u(buf[a2:b2])
-                    elif e2 == CUECLUSTERPOS:
-                        r.update(pos=_u(buf[a2:b2]), pos_at=base + a2, pos_len=b2 - a2)
-                    elif e2 == CUERELPOS:
-                        r.update(rel=_u(buf[a2:b2]), rel_at=base + a2, rel_len=b2 - a2)
-                    elif e2 == CUEBLOCKNUM:
-                        r["block_num"] = True
-                if r["pos"] is not None:
-                    tps.append(r)
-        for r in tps:
-            r.update(t=t, t_at=t_at, t_len=t_len)
-        out += tps
+    try:
+        for eid, ps, pe in children(buf):
+            if eid == CUEPOINT:
+                out += _cue_point(buf, base, ps, pe, lenient)
+    except (ValueError, IndexError):
+        if not lenient:
+            raise
     return out
+
+
+def _cue_point(buf, base, ps, pe, lenient):
+    try:
+        return _cue_point_refs(buf, base, ps, pe)
+    except (ValueError, IndexError):
+        if not lenient:
+            raise
+        return []
+
+
+def _cue_point_refs(buf, base, ps, pe):
+    t, t_at, t_len, tps = 0, None, 0, []
+    for e, a, b in children(buf, ps, pe):
+        if e == CUETIME:
+            t, t_at, t_len = _u(buf[a:b]), base + a, b - a
+        elif e == CUETRACKPOS:
+            r = dict(track=0, pos=None, pos_at=None, pos_len=0, rel=None, rel_at=None, rel_len=0, block_num=False)
+            for e2, a2, b2 in children(buf, a, b):
+                if e2 == CUETRACK:
+                    r["track"] = _u(buf[a2:b2])
+                elif e2 == CUECLUSTERPOS:
+                    r.update(pos=_u(buf[a2:b2]), pos_at=base + a2, pos_len=b2 - a2)
+                elif e2 == CUERELPOS:
+                    r.update(rel=_u(buf[a2:b2]), rel_at=base + a2, rel_len=b2 - a2)
+                elif e2 == CUEBLOCKNUM:
+                    r["block_num"] = True
+            if r["pos"] is not None:
+                tps.append(r)
+    for r in tps:
+        r.update(t=t, t_at=t_at, t_len=t_len)
+    return tps
 
 
 def parse_cues(buf) -> list:
@@ -610,6 +627,16 @@ class MkvLayout:
         self.f.seek(pos)
         return self.f.read(n)
 
+    def _seek_target(self, eid, pos):
+        """pos when a SeekHead entry points at an element of that id inside the file, else None: a muxer that
+        wrote a wrong entry must not hide the element (it is then found by walking the top level)"""
+        if not self.seg <= pos < self.end:
+            return None
+        try:
+            return pos if read_id(self._read(pos, 16), 0)[0] == eid else None
+        except (ValueError, IndexError):
+            return None
+
     def level1(self):
         pos = self.seg
         while pos < self.end:
@@ -618,13 +645,15 @@ class MkvLayout:
                 return
             eid, p = read_id(h, 0)
             size, p = read_size(h, p)
+            if size is None and eid == CLUSTER:  # a live-style cluster runs to the next one
+                size = self._find(enc_id(CLUSTER), pos + p, self.end) - pos - p
             yield eid, pos, pos + p, size
             if size is None:
                 return
             pos += p + size
 
     def _load(self):
-        found, seek = {}, {}
+        found, seek, damaged = {}, {}, False
         for eid, hs, ps, size in self.level1():
             if eid == SEEKHEAD:
                 for e, a, b in children(self._read(ps, size)):
@@ -637,16 +666,16 @@ class MkvLayout:
                             elif e2 == SEEKPOS:
                                 spos = _u(buf[a2:b2])
                         if sid is not None and spos is not None:
-                            seek[sid] = self.seg + spos
+                            seek[sid] = self._seek_target(sid, self.seg + spos)
             elif eid in (INFO, TRACKS, CUES):
                 found.setdefault(eid, (ps, size))
             elif eid == CLUSTER:
                 if self.first_cluster is None:
                     self.first_cluster = hs
-                if INFO in found and TRACKS in found and (CUES in found or CUES in seek):
+                if INFO in found and TRACKS in found and (CUES in found or seek.get(CUES)):
                     break
         for eid in (INFO, TRACKS, CUES):
-            if eid not in found and eid in seek:
+            if eid not in found and seek.get(eid):
                 h = self._read(seek[eid], 16)
                 _, p = read_id(h, 0)
                 size, p = read_size(h, p)
@@ -664,11 +693,72 @@ class MkvLayout:
         if CUES in found:
             ps, n = found[CUES]
             buf = self._read(ps, n)
-            self.cue_refs = cue_refs(buf, ps)
+            try:
+                self.cue_refs = cue_refs(buf, ps)
+            except (ValueError, IndexError):  # damaged or cut off: the cue points before the damage
+                self.cue_refs, damaged = cue_refs(buf, ps, lenient=True), True
             self.cues = sorted((r["t"], r["track"], r["pos"]) for r in self.cue_refs)
-            first = next(children(buf), None)
+            first = next(children(buf), None) if not damaged else None
             if first and first[0] == CRC32:
                 self.cues_crc = (ps + first[1], ps + first[2], ps + n)  # crc payload, covered range end
+        vt = min((t["number"] for t in self.tracks.values() if t["type"] == 1), default=None)
+        if vt is not None and self.first_cluster is not None and (
+                damaged or not any(tr in (vt, 0) for _t, tr, _p in self.cues)):
+            # the Cues miss video keyframes (damaged, cut off, absent): index them from the block headers
+            have = {p for _t, tr, p in self.cues if tr in (vt, 0)}
+            self.cues = sorted(self.cues + [c for c in self._key_cues(vt) if c[2] not in have])
+
+    def _key_cues(self, vt):
+        """[(time, track, cluster position relative to the segment data)] of the first video keyframe of
+        every cluster, from the cluster and block headers alone (no block data is read or decoded)"""
+        out, pos, cl, cend, ts = [], self.first_cluster, None, None, 0
+        while pos < self.end:
+            h = self._read(pos, 16)
+            if len(h) < 2:
+                break
+            try:
+                eid, p = read_id(h, 0)
+                size, p = read_size(h, p)
+                if eid == CLUSTER:
+                    cl, cend, pos = pos - self.seg, None if size is None else pos + p + size, pos + p
+                    continue
+                if size is None:
+                    raise ValueError("unknown size")
+                if cl is not None and eid == TIMESTAMP:
+                    ts = _u(h[p:p + size])
+                elif cl is not None and eid in (SIMPLEBLOCK, BLOCKGROUP):
+                    tr, rel, key = self._block_head(pos + p, eid, size)
+                    if tr == vt and key:
+                        out.append((ts + rel, vt, cl))
+                        cl = None
+                        if cend:
+                            pos = cend
+                            continue
+            except (ValueError, IndexError):
+                raise Unsupported("cannot index the clusters at byte %d" % pos) from None
+            pos += p + size
+        return out
+
+    def _block_head(self, ps, eid, size):
+        """(track, time relative to its cluster, is key) of a SimpleBlock, or of the Block of a BlockGroup"""
+        def head(at):
+            h = self._read(at, 12)
+            tr, q = read_size(h, 0)
+            return tr, int.from_bytes(h[q:q + 2], "big", signed=True), h[q + 2]
+        if eid == SIMPLEBLOCK:
+            tr, rel, fl = head(ps)
+            return tr, rel, bool(fl & 0x80)
+        blk, ref, at = None, False, ps
+        while at < ps + size:
+            h = self._read(at, 16)
+            e, p = read_id(h, 0)
+            n, p = read_size(h, p)
+            if n is None:
+                raise ValueError("unknown size")
+            blk = head(at + p) if e == BLOCK else blk
+            ref = ref or e == REFBLOCK
+            at += p + n
+        return (blk[0], blk[1], not ref) if blk else (None, 0, False)
 
     def vcues(self):
         """[(time_ticks, absolute cluster position)] of the first video track, one per cluster"""

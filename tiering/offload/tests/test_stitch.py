@@ -164,6 +164,70 @@ def test_synthetic_segment_parses(tmp_path):
     assert len(list(m.clusters(m.first_cluster, m.end, strict=False))) == 4
 
 
+def _expect_cues(m, seg0, rel):
+    return m.vcues() == [(i * 2000, seg0 + r) for i, r in enumerate(rel)]
+
+
+def _bad_seek(data, eid, pos):
+    """the SeekHead entry of eid pointing at pos"""
+    key = st.element(st.SEEKID, st.enc_id(eid)) + st.enc_id(st.SEEKPOS) + b"\x84"
+    at = data.index(key) + len(key)
+    return data[:at] + pos.to_bytes(4, "big") + data[at + 4:]
+
+
+@pytest.mark.parametrize("where", ["inside a cluster", "past the end"])
+def test_wrong_seekhead_entry_is_ignored_and_the_element_found_by_walking(tmp_path, where):
+    # Ozark S02E06 (bad vint) and Running Point S02E09 (index out of range): the SeekHead's Cues entry
+    # is not an element start / is beyond the file
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    data = open(p, "rb").read()
+    at = rel[1] + 4 + 5  # the first byte after a cluster's id, size and Timestamp header
+    pos = 10 ** 8 if where == "past the end" else at
+    for eid in (st.INFO, st.TRACKS, st.CUES):
+        data = _bad_seek(data, eid, pos)
+    open(p, "wb").write(data)
+    m = st.MkvLayout(p)
+    assert m.scale == 1000000 and m.tracks[1]["codec"] == "V_MPEGH/ISO/HEVC" and _expect_cues(m, seg0, rel)
+    assert st.rebuild_blockers(p) != "not Matroska stitch can read"
+
+
+def test_cut_off_cues_keeps_its_cue_points_and_indexes_the_rest_from_block_headers(tmp_path):
+    # Ozark S01E10: element overruns its parent inside Cues
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p, n_clusters=6)
+    data = open(p, "rb").read()
+    open(p, "wb").write(data[:-9])  # inside the last CuePoint
+    m = st.MkvLayout(p)
+    assert len(m.cue_refs) == 5 and m.cues_crc is None and _expect_cues(m, seg0, rel)
+    with pytest.raises(ValueError):
+        st.cue_refs(data[-60:])  # strict stays strict
+    open(p, "wb").write(data[:-9 - 20])  # inside the first cue points
+    assert _expect_cues(st.MkvLayout(p), seg0, rel)
+
+
+def test_missing_cues_are_indexed_from_block_headers_incl_block_groups_and_unknown_size_clusters(tmp_path):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p, cues=False)
+    data = bytearray(open(p, "rb").read())
+    # cluster 1 with unknown size, cluster 2 holding its keyframe in a BlockGroup, cluster 3 with only a delta
+    hdr = st.enc_id(st.CLUSTER) + st.enc_size(len(st.cluster_bytes(2000, [st.block_bytes(1, 0, True, b"k1"),
+                                                                          st.block_bytes(2, 10, False, b"a")])) - 8, 4)
+    i = data.index(hdr)
+    data[i + 4:i + 8] = b"\x1f\xff\xff\xff"
+    open(p, "wb").write(bytes(data))
+    assert _expect_cues(st.MkvLayout(p), seg0, rel)
+    c = [st.cluster_bytes(0, [st.element(st.BLOCKGROUP, st.element(st.BLOCK, st.enc_size(1) + b"\x00\x00\x00k") + st.element(st.BLOCKDUR, st.uint(5)))]),
+         st.cluster_bytes(1000, [st.element(st.BLOCKGROUP, st.element(st.BLOCK, st.enc_size(1) + b"\x00\x00\x00d") + st.element(st.REFBLOCK, st.uint(1)))]),
+         st.cluster_bytes(2000, [st.block_bytes(2, 0, True, b"a"), st.block_bytes(1, 7, True, b"k")])]
+    q = str(tmp_path / "g.mkv")
+    seg1, _ = make_mkv(q, n_clusters=0, cues=False)
+    d = open(q, "rb").read()
+    open(q, "ab").write(b"".join(c))
+    m = st.MkvLayout(q)
+    assert m.vcues() == [(0, len(d)), (2007, len(d) + len(c[0]) + len(c[1]))]
+
+
 def test_audio_encoders_cover_mp2_mp3_and_pcm_by_bit_depth():
     a = lambda codec, bits=0: st.audio_enc({"codec": codec, "bits": bits})  # noqa: E731
     assert (a("A_MPEG/L2"), a("A_MPEG/L3"), a("A_EAC3")) == ("mp2", "libmp3lame", "eac3")
