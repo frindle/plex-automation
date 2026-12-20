@@ -123,11 +123,39 @@ def test_listed_opencl_tone_maps_become_tonemap_vaapi():
         def go(*args):
             return subprocess.run([w, *args], capture_output=True, text=True, check=True, env=env).stdout.splitlines()
         for inp in (stitched, offloaded):
-            assert go(*VA, "-i", inp, *tm, "out.ts") == ["LD_PRELOAD=" + m, *VA, "-i", inp, *va, "-autoscale", "0", "out.ts"]
+            assert go(*VA, "-i", inp, *tm, "out.ts") == ["LD_PRELOAD=" + g + ":" + m, *VA, "-i", inp, *va, "-autoscale", "0", "out.ts"]
         assert go(*VA, "-i", plain, *tm, "out.ts") == ["LD_PRELOAD=" + g, *VA, "-i", plain, *tm, "-autoscale", "0", "out.ts"]
         odd = ["-filter_complex", "[0:0]hwupload[0];[0]hwmap=derive_device=opencl[2];[2]tonemap_opencl=format=nv12[3];[3]hwdownload[4]"]
         assert go(*VA, "-i", stitched, *odd, "out.ts") == ["LD_PRELOAD=" + g, *VA, "-i", stitched, *odd, "-autoscale", "0", "out.ts"]
-        assert go(*VA, "-i", stitched, *VACHAIN, "out.ts") == ["LD_PRELOAD=", *VA, "-i", stitched, *VACHAIN, "-autoscale", "0", "out.ts"]
+        assert go(*VA, "-i", stitched, *VACHAIN, "out.ts") == ["LD_PRELOAD=" + g, *VA, "-i", stitched, *VACHAIN, "-autoscale", "0", "out.ts"]
+
+
+def test_listed_inputs_get_the_read_error_guard():
+    """A read error (EIO) on a listed input turns exit 0 into 74 through plex-exit-guard.so, which gets the input's paths in
+    PLEX_READ_GUARD. Unlisted inputs, and every input when no list is readable, get neither the preload nor the variable."""
+    with tempfile.TemporaryDirectory() as d:
+        mount = os.path.join(d, "fs")
+        os.makedirs(mount)
+        listed, plain = os.path.join(mount, "id1.mkv"), os.path.join(d, "p.mkv")
+        lst = os.path.join(d, "plex-sps.list")
+        with open(lst, "w") as f:
+            f.write(f"prefix {mount}/\n")
+        g = os.path.join(d, "plex-exit-guard.so")
+        w = os.path.join(d, "Plex Transcoder")
+        with open(w, "w") as f:
+            f.write("#!/bin/sh\nL='%s'\n%s" % (lst, body()))
+        with open(w + ".real", "w") as f:
+            f.write('#!/bin/sh\necho "LD_PRELOAD=${LD_PRELOAD:-}"\nprintf "RG=%s|" "${PLEX_READ_GUARD:-}"\n')
+        os.chmod(w, 0o755)
+        os.chmod(w + ".real", 0o755)
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "PLEX_READ_GUARD")}
+
+        def go(*args):
+            return subprocess.run([w, *args], capture_output=True, text=True, check=True, env=env).stdout
+        assert go("-i", listed, "o.mp4") == "LD_PRELOAD=\nRG=|"  # no guard built: nothing
+        open(g, "w").close()
+        assert go("-i", listed, "o.mp4") == f"LD_PRELOAD={g}\nRG={listed}\n{os.path.realpath(listed)}\n|"
+        assert go("-i", plain, "o.mp4") == "LD_PRELOAD=\nRG=|"
 
 
 def test_opencl_chains_preload_the_exit_guard():
@@ -158,5 +186,6 @@ if __name__ == "__main__":
     test_only_listed_inputs_lose_the_gpu_frames()
     test_quick_sync_chains_keep_the_gpu_decode_and_get_autoscale_0()
     test_listed_opencl_tone_maps_become_tonemap_vaapi()
+    test_listed_inputs_get_the_read_error_guard()
     test_opencl_chains_preload_the_exit_guard()
     print("ok")
