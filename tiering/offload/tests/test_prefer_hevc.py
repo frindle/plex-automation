@@ -106,3 +106,14 @@ def test_a_live_substitute_drops_a_noticeably_smaller_picture_unread():
         assert sc["why"].get("a noticeably smaller picture than ours by its size") == 1
     finally:
         s.close()
+
+
+@pytest.mark.parametrize("title,bad", [
+    ("Movie.2020.720p.BluRay.XviD-A", True), ("Movie.2020.DVDRip.DivX-A", True), ("Movie.2020.1080p.VC-1-A", True),
+    ("Movie.2020.1080p.WMV-A", True), ("Movie.2020.1080p.Hi10P.x264-A", True), ("Movie.2020.1080p.10bit.x264-A", True),
+    ("Movie.2020.1080p.10bit.x265-A", False), ("Movie.2020.1080p.WEB-DL.H264-A", False), ("Movie.2020.MPEG-2-A", False)])
+def test_donor_names_the_gpu_cannot_decode(monkeypatch, title, bad):
+    monkeypatch.delenv("TIERING_CPU_ENCODE", raising=False)
+    assert q.gpu_undecodable(title) is bad
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+    assert q.gpu_undecodable(title) is False

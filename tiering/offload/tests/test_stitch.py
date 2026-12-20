@@ -1978,3 +1978,21 @@ def test_gpu_open_test_uploads_the_format_for_qsv(monkeypatch):
     monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD128")
     assert st.gpu_opens("h264_qsv", "yuv420p10le", run=lambda c, **k: cmds.append(c) or SimpleNamespace(returncode=1)) is False
     assert "format=p010le,hwupload,hwmap=derive_device=qsv,format=qsv" in cmds[0] and "-pix_fmt" not in cmds[0]
+
+
+@pytest.mark.parametrize("rv,bad", [
+    ({"codec_name": "mpeg4", "pix_fmt": "yuv420p"}, True), ({"codec_name": "vc1", "pix_fmt": "yuv420p"}, True),
+    ({"codec_name": "wmv3"}, True), ({"codec_name": "h264", "pix_fmt": "yuv420p10le"}, True),
+    ({"codec_name": "h264", "pix_fmt": "yuv422p"}, True), ({"codec_name": "hevc", "pix_fmt": "yuv444p"}, True),
+    ({"codec_name": "hevc", "pix_fmt": "yuv420p12le"}, True),
+    ({"codec_name": "h264", "pix_fmt": "yuv420p"}, False), ({"codec_name": "hevc", "pix_fmt": "yuv420p10le"}, False),
+    ({"codec_name": "av1", "pix_fmt": "yuv420p10le"}, False), ({"codec_name": "mpeg2video", "pix_fmt": "yuv420p"}, False),
+    ({}, False)])
+def test_a_donor_the_gpu_cannot_decode_is_refused_with_cpu_off(monkeypatch, rv, bad):
+    monkeypatch.delenv("TIERING_CPU_ENCODE", raising=False)
+    assert bool(st.donor_gpu_blocker(rv)) is bad
+    if bad:
+        with pytest.raises(st.Refuse, match="Quick Sync"):
+            st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (1920, 1080), {}, rv, {})
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+    assert st.donor_gpu_blocker(rv) is None
