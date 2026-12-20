@@ -688,6 +688,24 @@ def test_cue_offset_too_big_for_its_field_points_at_the_first_block():
     assert rep["rel_to_first"] == 1
 
 
+def test_cue_for_every_frame_keeps_its_own_block_and_time():
+    seg, A = 100, 1000
+    c1 = st.pack_interval(2000, [st.block_bytes(2, 0, True, b"aud"), st.block_bytes(1, 0, False, b"b0"),
+                                 st.block_bytes(1, 40, False, b"b1")], 80)
+    B = A + len(c1)
+    idx = st.block_index(c1, A)
+    rel_of = {(tr, t): ep - dp for _cp, dp, ep, tr, t in idx}
+    cues = _cue(2000, 1, A - seg, rel=0) + _cue(2040, 1, A - seg, rel=0)
+    base = B + 10
+    data = bytearray(base) + bytearray(cues)
+    refs = st.cue_refs(bytes(data[base:]), base)
+    patches, rep = st.cue_patches(refs, seg, A, B, idx, video=1)
+    for at, b in patches:
+        data[at] = b
+    got = {r["t"]: r["rel"] for r in st.cue_refs(bytes(data[base:]), base)}
+    assert got == {2000: rel_of[(1, 2000)], 2040: rel_of[(1, 2040)]} and rep["to_lead_key"] == 0
+
+
 def test_cue_value_that_does_not_fit_is_refused():
     with pytest.raises(st.Refuse):
         st._fixed(0, 1, 5, 256)
