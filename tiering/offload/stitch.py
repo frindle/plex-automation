@@ -4141,7 +4141,7 @@ def vpackets(S, path, slots):
         new_t = retime([round(x[0] * 1e6) for x in vs], slots)
         return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
     ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
-    il = S.v.get("fake_il")
+    il = getattr(S, "v", {}).get("fake_il")
     conv = lambda data: convert_nal_length(data, ours["nal_len"], S.nal_len)  # noqa: E731
     if il is not None:  # fake-interlaced: our SPS and every picture say interlaced
         sps = next(x for x in ours["nals"] if x[0] & 0x1F == 7)
