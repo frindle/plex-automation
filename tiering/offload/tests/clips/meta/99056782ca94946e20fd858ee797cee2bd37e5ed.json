@@ -1,0 +1,36 @@
+{
+ "argv": [
+  "ffmpeg",
+  "-nostdin",
+  "-v",
+  "error",
+  "-f",
+  "lavfi",
+  "-i",
+  "testsrc2=s=64x64:r=24:d=13",
+  "-pix_fmt",
+  "yuv420p",
+  "-c:v",
+  "libx264",
+  "-bf",
+  "3",
+  "-b-pyramid",
+  "normal",
+  "-sc_threshold",
+  "0",
+  "-g",
+  "1000",
+  "-f",
+  "h264",
+  "{OUT0}.es"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": null,
+ "outs": [
+  [
+   "{OUT0}.es",
+   "d9074bb3e76038711a67a5f262807417f95860573f13799945ac9866574cbe31"
+  ]
+ ]
+}

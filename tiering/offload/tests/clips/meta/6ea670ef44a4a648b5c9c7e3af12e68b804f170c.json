@@ -1,0 +1,24 @@
+{
+ "argv": [
+  "ffmpeg",
+  "-y",
+  "-v",
+  "error",
+  "-f",
+  "lavfi",
+  "-i",
+  "testsrc2=size=128x96:rate=25:duration=4",
+  "-c:v",
+  "ffv1",
+  "{OUT0}.mkv"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": null,
+ "outs": [
+  [
+   "{OUT0}.mkv",
+   "9ec39452c13338b93934777767847f9e4d7f3b94f4ecbc591173f39afd9af92f"
+  ]
+ ]
+}
