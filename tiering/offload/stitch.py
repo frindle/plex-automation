@@ -2044,6 +2044,12 @@ def sps_share_why(of: dict, nf: dict, refs: int | None = None) -> list:
     own = ("num_st_rps", "st_rps") if nf.get("num_st_rps") == 0 else ()  # our slices code every set
     why += ["%s differ" % k if k in ("st_rps", "lt_sps") else "%s %s, ours %s" % (k, of.get(k), nf.get(k))
             for k in SPS_SAME + ("separate_colour_plane",) if k not in own and of.get(k) != nf.get(k)]
+    return why + reorder_why(of, nf, refs)
+
+
+def reorder_why(of: dict, nf: dict, refs: int | None = None) -> list:
+    """why our pictures reorder deeper or hold more than the original's SPS allows ([] when they do not)"""
+    why = []
     need = {"dpb": refs + 1 if refs and nf["reorder"] == 0 else nf["dpb"], "reorder": nf["reorder"]}
     for k in ("dpb", "reorder"):
         if need[k] > of[k]:
@@ -2117,6 +2123,8 @@ def nvenc_may_share(of: dict) -> bool:
 # default; B-frame reference strategy or 0 for the default)
 QSV_SHARE = ((0, 0, 0, 0), (0, 3, 0, 1), (1, 0, 0, 0), (0, 0, 3, 0), (1, 2, 0, 1))
 _QSV_SHARED: dict = {}  # (original SPS, w, h, pix_fmt) -> the QSV_SHARE entry that keeps it, or None: none does
+QSV_OWN_BF = (None, 2, 0)  # an own-SPS stretch's -bf: the encoder's (mini-GOP of 8, reorder 3), 2 (reorder 1), 0
+_QSV_OWN_FIT: dict = {}  # (original's reorder, dpb, latency, w, h, pix_fmt) -> the QSV_OWN_BF entry that fits
 
 
 def qsv_on() -> bool:
@@ -3179,7 +3187,8 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
         a += ["-usage", "realtime", "-lag-in-frames", "0", "-cpu-used", "6", "-row-mt", "1",
               "-aom-params", ":".join(av1_params(v))]
     elif qsv:  # v["nvenc"] holds the QSV_SHARE entry of the GPU's encoder, whichever it is
-        a += (qsv_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "veryfast"]) + ["-adaptive_i", "0", "-adaptive_b", "0"]
+        a += (qsv_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "veryfast"] + (
+            ["-bf", str(v["bf"])] if v.get("bf") is not None else [])) + ["-adaptive_i", "0", "-adaptive_b", "0"]
     else:
         a += (nvenc_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "p5"]) + ["-no-scenecut", "1"]
     if frames:
@@ -3759,6 +3768,7 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
     except (IndexError, ValueError):
         of = {"stop": "the original's SPS cannot be read"}
     enc0, preset0 = v["enc"], v.get("preset")
+    v.pop("bf", None)
     tries, whys, key = [], [], None
     gpus = (gpu,) if isinstance(gpu, str) else tuple(gpu or ())  # every GPU that opens, fastest first
     kit = {g: ((QSV_SHARE, _QSV_SHARED, qsv_may_share) if g == "hevc_qsv" else (NVENC_SHARE, _NV_SHARED, nvenc_may_share))
@@ -3789,18 +3799,7 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
         if s is not None and nv_failed[enc]:
             continue  # the GPU did not encode (its sessions taken, a driver fault): the others fail so too
         v.update(enc=enc, preset=preset, x265=x, nvenc=s)
-        probe_out = tmp("sps_probe.mkv")
-        try:
-            run(video_cmd(v, repl, r_start, 1.0, 2e6, 4e6, 4e6, [], probe_out, frames=3))
-            ours = parse_cp(vt["codec"], next(iter(MkvLayout(probe_out).tracks.values()))["private"])
-            nsps = [n for n in ours["nals"] if (n[0] >> 1) & 0x3F == 33]
-            nf = hevc_sps_fields(nsps[0]) if len(nsps) == 1 else {"stop": "%d SPSs" % len(nsps)}
-        except ToolError as e:  # the encoder refused the parameters, or the GPU is busy: the next try
-            nf = {"stop": "the matched encode failed: %s" % str(e)[-120:], "failed": True}
-        except (IndexError, ValueError, KeyError, StopIteration):
-            nf = {"stop": "its SPS cannot be read"}
-        finally:
-            _rm_quiet(probe_out)
+        nf, ours = probe_sps(v, vt, repl, r_start, tmp, run)
         ids, w = share_ids(of, nf, next((int(p[4:]) for p in x if p.startswith("ref=")), None), vt["codec"], pv["nals"], pid)
         if not w:
             try:
@@ -3821,8 +3820,50 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
         if s is None or i == last_nv[enc] or nv_failed[enc]:  # the CPU's try or the last GPU one: its reason stands
             whys.append(("GPU: " if s is not None else "") + "; ".join(w[:6]))
     v.update(enc=enc0, preset=preset0, x265=[], nvenc=None)
+    if enc0 == "hevc_qsv" and not of.get("stop"):
+        whys.append(qsv_own_fit(v, of, vt, repl, r_start, tmp, run))
     notes.append("own SPS: " + "; ".join(whys))
     return pid, False, est
+
+
+def probe_sps(v, vt, repl, r_start, tmp, run):
+    """(SPS fields, codec private or None) of a 3-frame encode of the stretch under v"""
+    probe_out = tmp("sps_probe.mkv")
+    try:
+        run(video_cmd(v, repl, r_start, 1.0, 2e6, 4e6, 4e6, [], probe_out, frames=3))
+        ours = parse_cp(vt["codec"], next(iter(MkvLayout(probe_out).tracks.values()))["private"])
+        nsps = [n for n in ours["nals"] if (n[0] >> 1) & 0x3F == 33]
+        return (hevc_sps_fields(nsps[0]) if len(nsps) == 1 else {"stop": "%d SPSs" % len(nsps)}), ours
+    except ToolError as e:  # the encoder refused the parameters, or the GPU is busy: the next try
+        return {"stop": "the matched encode failed: %s" % str(e)[-120:], "failed": True}, None
+    except (IndexError, ValueError, KeyError, StopIteration):
+        return {"stop": "its SPS cannot be read"}, None
+    finally:
+        _rm_quiet(probe_out)
+
+
+def qsv_own_fit(v, of, vt, repl, r_start, tmp, run) -> str:
+    """set v["bf"] to the deepest hevc_qsv B-picture setting whose reorder and picture buffer the original's SPS
+    allows, and say which. A demuxer sizes its reorder delay from the stream's first SPS (the original's, in the
+    codec private): a stretch reordering deeper makes ffmpeg guess a decode time past a presentation time and
+    rewrite that frame's time, so a stream copy (Plex's direct stream) shows one frame twice and drops the next
+    (gate 2576: reorder 3 under an original's 2; lab 2602: -bf 2 writes 1, -bf 0 writes 0)"""
+    key = (of["reorder"], of["dpb"], _latency(of), v["w"], v["h"], v["pix_fmt"])
+    bf = _QSV_OWN_FIT.get(key, False)
+    if bf is False:
+        bf, probed = 0, False  # no B-picture fits any original that has P-pictures
+        for b in QSV_OWN_BF:
+            v["bf"] = b
+            nf, _ = probe_sps(v, vt, repl, r_start, tmp, run)
+            probed = probed or not nf.get("failed")
+            if not nf.get("stop") and not reorder_why(of, nf):
+                bf = b
+                break
+        if probed:  # a busy GPU's failed probes are not kept
+            _QSV_OWN_FIT[key] = bf
+    v["bf"] = bf
+    return "B-pictures %s (original's reorder %d, picture buffer %d)" % (
+        "as the encoder sets them" if bf is None else bf, of["reorder"], of["dpb"])
 
 
 def plan(a, rep, work):

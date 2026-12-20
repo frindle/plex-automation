@@ -2549,3 +2549,32 @@ def test_donor_rpus_read_the_named_donor_track(tmp_path):
             st.donor_rpus(m, {1: 2.0}, track=2)
     finally:
         m.f.close()
+
+
+def test_an_own_sps_qsv_stretch_reorders_no_deeper_than_the_original(monkeypatch):
+    # gate 2576: hevc_qsv's own mini-GOP (reorder 3) under an original's reorder 2 made Plex show a frame twice
+    v, pv, cmds = _share_env(monkeypatch, None)
+    pv["nals"][1] = _hevc_sps_x265(h=1088, conf=(0, 0, 0, 4))  # an original nothing shares: own SPS
+    v["enc"] = "hevc_qsv"
+    monkeypatch.setattr(st, "_QSV_OWN_FIT", {})
+    by_bf = {None: _hevc_sps_x265(dpb=(5, 3, 0)), "2": _hevc_sps_x265(dpb=(3, 1, 0)), "0": _hevc_sps_x265(dpb=(2, 0, 0))}
+    last = []
+
+    def run(cmd):
+        cmds.append(cmd)
+        last[:] = [cmd[cmd.index("-bf") + 1] if "-bf" in cmd else None]
+    vps, pps = pv["nals"][0], pv["nals"][2]
+    monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [vps, by_bf[last[0]], pps], "nal_len": 4})
+    notes = []
+    for orig, want in (((4, 2, 0), 2), ((6, 4, 0), None), ((2, 0, 0), 0)):
+        pv["nals"][1] = _hevc_sps_x265(h=1088, conf=(0, 0, 0, 4), dpb=orig)
+        st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0, lambda n: "/w/" + n,
+                     notes, run=run, gpu=None)
+        assert v.get("bf") == want and notes[-1].startswith("own SPS: ")
+        a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+        assert a[a.index("-preset") + 1] == "veryfast"
+        assert (a[a.index("-bf") + 1] if "-bf" in a else None) == (None if want is None else str(want))
+    n = len(cmds)
+    st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0, lambda n: "/w/" + n,
+                 notes, run=run, gpu=None)
+    assert len(cmds) == n and v["bf"] == 0  # the fit is kept per original shape: no second probe
