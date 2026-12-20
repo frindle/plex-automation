@@ -694,3 +694,11 @@ def test_the_display_order_is_read_back_from_a_real_streams_order_counts(tmp_pat
     assert "display order" in m4._order_why(aus, codec, kinds, swapped, depth)
     assert "access unit 0 is a reference picture" in m4._order_why(aus, codec, ["b"] * n, ranks, depth)
     assert "cannot be read" in m4._order_why([([], a[1], a[2]) for a in aus], codec, kinds, ranks, depth)
+
+
+def test_first_key_is_the_first_sync_sample_or_the_last_one_before_a_position():
+    lay = object.__new__(m4.Mp4Layout)
+    lay.sync, lay.offs, lay.sizes = [0, 2], [100, 110, 200], [4, 4, 4]
+    lay._read = lambda pos, n: b"%d" % pos
+    assert lay.first_key() == b"100" and lay.first_key(150) == b"100" and lay.first_key(250) == b"200"
+    assert lay.first_key(50) == b""

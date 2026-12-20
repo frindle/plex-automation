@@ -2014,13 +2014,13 @@ def test_a_donor_the_gpu_cannot_decode_is_refused_with_cpu_off(monkeypatch, rv, 
 
 # ---------------------------------------------------------------- Dolby Vision and HDR10+ in a rebuilt stretch
 
-def _dv_track(num, codec, profile, compat, box=b"dvvC"):
+def _dv_track(num, codec, profile, compat, box=b"dvvC", colour=b""):
     rec = bytes([1, 0, profile << 1, 0x10 | 1, compat << 4]) + bytes(19)  # DOVIDecoderConfigurationRecord, 24 bytes
     mapping = st.element(st.BLOCKADDMAP, st.element(st.BLOCKADDTYPE, st.uint(int.from_bytes(box, "big")))
                          + st.element(st.BLOCKADDEXTRA, rec))
     return st.element(st.TRACKENTRY, st.element(st.TRACKNUMBER, st.uint(num)) + st.element(st.TRACKTYPE, st.uint(1))
                       + st.element(st.CODECID, codec.encode()) + mapping
-                      + st.element(st.VIDEO, st.element(st.PIXW, st.uint(640)) + st.element(st.PIXH, st.uint(360))))
+                      + st.element(st.VIDEO, st.element(st.PIXW, st.uint(640)) + st.element(st.PIXH, st.uint(360)) + colour))
 
 
 def test_the_dolby_vision_record_of_an_mkv_video_track_is_read(tmp_path):
@@ -2047,6 +2047,24 @@ def test_rebuild_blockers_refuses_dolby_vision_a_rebuilt_stretch_cannot_carry(tm
     monkeypatch.setattr(st, "av1_blockers", lambda m, vt: None)
     got = st.rebuild_blockers(p)
     assert (got is None) if why is None else got.startswith(why)
+
+
+def test_profile_8_with_compatibility_id_0_goes_with_a_pq_bt2020_base(tmp_path, monkeypatch):
+    colour = st.element(0x55B0, st.element(0x55BA, st.uint(16)) + st.element(0x55BB, st.uint(9)))
+    monkeypatch.setattr(st, "_mkv_gpu_blocker", lambda vt: None)
+    for profile, extra, why in ((8, colour, None), (8, b"", "Dolby Vision profile 8 only"), (5, colour, "Dolby Vision profile 5 only")):
+        p = str(tmp_path / ("dv%d%d.mkv" % (profile, len(extra))))
+        make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", profile, 0, colour=extra) + _track(2, 2, "A_OPUS", ch=2))
+        got = st.rebuild_blockers(p)
+        assert (got is None) if why is None else got.startswith(why)
+
+
+def test_the_vui_colour_description_is_read():
+    # vui_present, aspect_ratio (Extended_SAR), overscan, video_signal_type (format, range, colour description 9 / 16 / 9)
+    bits = "1" "1" + format(255, "08b") + "0" * 32 + "1" "1" "1" "0000" "1" + format(9, "08b") + format(16, "08b") + format(9, "08b")
+    assert st._vui_colour(st.Bits(int(bits + "0" * (-len(bits) % 8), 2).to_bytes((len(bits) + 7) // 8, "big"))) == (9, 16)
+    assert st._vui_colour(st.Bits(b"\x00")) is None
+    assert st.base_colour({"colour": (1, 1)}) == (1, 1)
 
 
 def test_rebuild_blockers_refuses_a_profile_5_mp4(monkeypatch):
@@ -2129,3 +2147,50 @@ def test_a_qsv_encode_keeps_room_for_one_picture():
     assert c[c.index("-bufsize") + 1] == "16000000"
     c = st.video_cmd(dict(v, enc="hevc_nvenc"), "in.mkv", 0, 31.0, 17132, 20155, 20155, [], "out.mkv")
     assert c[c.index("-bufsize") + 1] == "20155"
+
+
+# ---------------------------------------------------------------- parameter sets carried in band
+
+_VPS, _SPS, _PPS = bytes([32 << 1, 1, 1]), bytes([33 << 1, 1, 2]), bytes([34 << 1, 1, 3])
+_IDR = bytes([19 << 1, 1]) + b"idr"
+_EMPTY_HVCC = bytes(21) + bytes([0xFC | 3, 0])  # the 23 bytes Netflix writes: no arrays
+
+
+def test_cp_with_sets_reads_back_through_parse_cp():
+    hv = st.cp_with_sets("V_MPEGH/ISO/HEVC", _EMPTY_HVCC, [_VPS, _SPS, _PPS])
+    assert st.parse_cp("V_MPEGH/ISO/HEVC", hv) == {"nal_len": 4, "nals": [_VPS, _SPS, _PPS]}
+    s, p = bytes([0x67, 100, 0, 40]), bytes([0x68, 0xEE])
+    av = st.cp_with_sets("V_MPEG4/ISO/AVC", bytes([1, 100, 0, 40, 0xFC | 3, 0xE0, 0]), [s, p])
+    assert st.parse_cp("V_MPEG4/ISO/AVC", av) == {"nal_len": 4, "nals": [s, p]}
+
+
+def test_an_mkv_with_parameter_sets_only_in_band_gets_them_from_its_first_keyframe(tmp_path):
+    au = st.length_prefixed([_VPS, _SPS, _PPS, _IDR], 4)
+    p = str(tmp_path / "nf.mkv")
+    make_mkv(p, tracks_body=_track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, dd=41708333, cp=_EMPTY_HVCC)
+             + _track(2, 2, "A_EAC3", ch=6), vdata=au)
+    m = st.MkvLayout(p)
+    try:
+        vt = m.tracks[1]
+        assert st.parse_cp(vt["codec"], vt["private"])["nals"] == [_VPS, _SPS, _PPS] and vt["ps_inband"]
+        assert m.first_key(m.vcues()[2][1]) == au  # the keyframe before the third cluster
+        # the keyframe before the stretch has other sets: the rebuild takes those; the one that ends it must agree
+        sps2 = bytes([33 << 1, 1, 9])
+        key2 = st.length_prefixed([_VPS, sps2, _PPS, _IDR], 4)
+        m.first_key = lambda before=None: key2
+        assert st.parse_cp(vt["codec"], st.stretch_ps(m, vt, 1, key2)["private"])["nals"] == [_VPS, sps2, _PPS]
+        with pytest.raises(st.OrigRefuse, match="parameter sets change"):
+            st.stretch_ps(m, vt, 1, au)
+    finally:
+        m.f.close()
+
+
+def test_an_mkv_whose_codec_private_has_its_sets_is_left_alone(tmp_path):
+    cp = st.cp_with_sets("V_MPEGH/ISO/HEVC", _EMPTY_HVCC, [_VPS, _SPS, _PPS])
+    p = str(tmp_path / "ok.mkv")
+    make_mkv(p, tracks_body=_track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, cp=cp), vdata=st.length_prefixed([_IDR], 4))
+    m = st.MkvLayout(p)
+    try:
+        assert m.tracks[1]["private"] == cp and "ps_inband" not in m.tracks[1]
+    finally:
+        m.f.close()
