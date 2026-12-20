@@ -480,18 +480,18 @@ def _cue_point(buf, base, ps, pe, lenient):
 
 def _cue_point_refs(buf, base, ps, pe):
     t, t_at, t_len, tps = 0, None, 0, []
-    for e, a, b in children(buf, ps, pe):
+    for e, a, b in _els(buf, ps, pe):
         if e == CUETIME:
-            t, t_at, t_len = _u(buf[a:b]), base + a, b - a
+            t, t_at, t_len = int.from_bytes(buf[a:b], "big"), base + a, b - a
         elif e == CUETRACKPOS:
             r = dict(track=0, pos=None, pos_at=None, pos_len=0, rel=None, rel_at=None, rel_len=0, block_num=False)
-            for e2, a2, b2 in children(buf, a, b):
+            for e2, a2, b2 in _els(buf, a, b):
                 if e2 == CUETRACK:
-                    r["track"] = _u(buf[a2:b2])
+                    r["track"] = int.from_bytes(buf[a2:b2], "big")
                 elif e2 == CUECLUSTERPOS:
-                    r.update(pos=_u(buf[a2:b2]), pos_at=base + a2, pos_len=b2 - a2)
+                    r.update(pos=int.from_bytes(buf[a2:b2], "big"), pos_at=base + a2, pos_len=b2 - a2)
                 elif e2 == CUERELPOS:
-                    r.update(rel=_u(buf[a2:b2]), rel_at=base + a2, rel_len=b2 - a2)
+                    r.update(rel=int.from_bytes(buf[a2:b2], "big"), rel_at=base + a2, rel_len=b2 - a2)
                 elif e2 == CUEBLOCKNUM:
                     r["block_num"] = True
             if r["pos"] is not None:
@@ -499,6 +499,59 @@ def _cue_point_refs(buf, base, ps, pe):
     for r in tps:
         r.update(t=t, t_at=t_at, t_len=t_len)
     return tps
+
+
+def _els(buf, lo, hi):
+    """children() with the one-byte id and size case inlined: Cues hold millions of tiny elements"""
+    while lo < hi:
+        b, s = buf[lo], buf[lo + 1]
+        if b & 0x80 and s & 0x80 and s != 0xFF:
+            eid, p = b, lo + 2
+            end = p + (s & 0x7F)
+        else:
+            eid, p = read_id(buf, lo)
+            size, p = read_size(buf, p)
+            end = hi if size is None else p + size
+        if end > hi:
+            raise ValueError("element overruns its parent")
+        yield eid, p, end
+        lo = end
+
+
+def cue_tuples(buf, lenient=False) -> list:
+    """[(t, track, pos)] of every CueTrackPositions with a ClusterPosition, in file order: the same as
+    cue_refs(buf, lenient=lenient) without building its dicts (the loader needs no more)"""
+    out = []
+    try:
+        for eid, ps, pe in children(buf):
+            if eid != CUEPOINT:
+                continue
+            try:
+                out += _cue_point_tuples(buf, ps, pe)
+            except (ValueError, IndexError):
+                if not lenient:
+                    raise
+    except (ValueError, IndexError):
+        if not lenient:
+            raise
+    return out
+
+
+def _cue_point_tuples(buf, ps, pe):
+    t, tps = 0, []
+    for e, a, b in _els(buf, ps, pe):
+        if e == CUETIME:
+            t = int.from_bytes(buf[a:b], "big")
+        elif e == CUETRACKPOS:
+            track, pos = 0, None
+            for e2, a2, b2 in _els(buf, a, b):
+                if e2 == CUETRACK:
+                    track = int.from_bytes(buf[a2:b2], "big")
+                elif e2 == CUECLUSTERPOS:
+                    pos = int.from_bytes(buf[a2:b2], "big")
+            if pos is not None:
+                tps.append((track, pos))
+    return [(t, tr, p) for tr, p in tps]
 
 
 def parse_cues(buf) -> list:
@@ -641,7 +694,7 @@ class MkvLayout:
         self.seg = p + sz + q
         self.end = self.size if ssz is None else min(self.size, self.seg + ssz)
         self.scale, self.duration, self.tracks, self.cues, self.first_cluster = 1_000_000, 0.0, {}, [], None
-        self.cue_refs, self.cues_crc = [], None
+        self._cue_refs, self._cue_src, self.cues_crc = [], None, None
         self._load()
         vt = sorted(t["number"] for t in self.tracks.values() if t["type"] == 1)
         self.vtrack = vt[0] if vt else None
@@ -726,10 +779,10 @@ class MkvLayout:
             ps, n = found[CUES]
             buf = self._read(ps, n)
             try:
-                self.cue_refs = cue_refs(buf, ps)
+                self.cues, lenient = sorted(cue_tuples(buf)), False
             except (ValueError, IndexError):  # damaged or cut off: the cue points before the damage
-                self.cue_refs, damaged = cue_refs(buf, ps, lenient=True), True
-            self.cues = sorted((r["t"], r["track"], r["pos"]) for r in self.cue_refs)
+                self.cues, lenient, damaged = sorted(cue_tuples(buf, lenient=True)), True, True
+            self._cue_src = (buf, ps, lenient)  # the dicts are built on first use: only a rewrite needs them
             first = next(children(buf), None) if not damaged else None
             if first and first[0] == CRC32:
                 self.cues_crc = (ps + first[1], ps + first[2], ps + n)  # crc payload, covered range end
@@ -792,6 +845,12 @@ class MkvLayout:
             ref = ref or e == REFBLOCK
             at += p + n
         return (blk[0], blk[1], not ref) if blk else (None, 0, False)
+
+    @property
+    def cue_refs(self):
+        if self._cue_src is not None:
+            self._cue_refs, self._cue_src = cue_refs(*self._cue_src[:2], lenient=self._cue_src[2]), None
+        return self._cue_refs
 
     def vcues(self):
         """[(time_ticks, absolute cluster position)] of the first video track, one per cluster"""
@@ -3912,7 +3971,7 @@ def plan(a, rep, work):
         src = os.path.join(work, "lost.mkv")
         lost_copy(a.orig, src, A, B)
         orig = open_layout(src)
-    truth = None if a.lost else open_layout(a.orig)  # when lost, the real gap is only used for the report
+    truth = None if a.lost else orig if not a.synth_lost else open_layout(a.orig)  # the same file: one parse; when lost, the real gap is only used for the report
     vtn = vt["number"]
     ivt = [iv["t"] for iv in ivs]
     end_t = ivs[-1]["end_t"]
