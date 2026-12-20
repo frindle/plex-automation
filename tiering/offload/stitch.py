@@ -1643,6 +1643,18 @@ def fake_il_order(sp: dict, field_order):
     return {"tt": True, "bt": True, "bb": False, "tb": False}.get(field_order)
 
 
+def field_frames(target, cues, sc):
+    """target (frame times in ticks) with each field pair of a field-coded (PAFF) original folded to its first field's
+    time: those packets are fields at 40+ a second, the decode gives one frame per pair, and we code frames.
+    Unchanged when the packets are frames (under 40 a second). shortcut: needs an even count that starts at a pair
+    and cues on pair starts, else ToolError; no gaps are looked for"""
+    if len(target) < 2 or mean_period(target, sc) >= NS / 40:
+        return target
+    if len(target) % 2 or any(t not in target[0::2] for t in cues):
+        raise ToolError("the gap's field pictures do not pair up into frames")
+    return target[0::2]
+
+
 def fake_il_sps(nal: bytes) -> bytes:
     """a progressive SPS (frame_mbs_only 1, no scaling matrix; an HRD is dropped) as a frame_mbs_only 0, not MBAFF one of the
     same pictures: the map unit rows halve (one per field pair), the bottom and top crop is in units of 4 rows, and
@@ -3855,6 +3867,12 @@ def plan(a, rep, work):
         enc = "libsvtav1" if av1 else "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
     if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc", "h264_qsv")) or av1 != (enc in AV1_ENCS):
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
+    if enc == "h264_qsv" and fake_il_order(h264_sps_info(next((n for n in pv["nals"] if n and n[0] & 0x1F == 7), b"\0\0\0\0")),
+                                           ovs.get("field_order")) is not None:
+        target = field_frames(target, ivt[1:], orig.scale)
+        slot_of = {t: i for i, t in enumerate(target)}
+        kidx, N = [0] + [slot_of[t] for t in ivt[1:]], len(target)
+        rep["video_target"]["frames"] = N
     fps = std_fps(mean_period(target, orig.scale)) or (
         Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else Fraction(ovs.get("r_frame_rate", "24/1")))
     v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),

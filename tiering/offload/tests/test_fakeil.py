@@ -162,3 +162,15 @@ def test_an_sps_inside_the_access_unit_is_made_interlaced_too():
     out = list(st.split_nals(st.fake_il_au(au, 4, SPS, st.fake_il_pps(_pps(0)), True), 4))
     assert [x[0] & 0x1F for x in out] == [7, 8, 6, 5]
     assert st.h264_sps_info(out[0])["frame_mbs_only"] == 0
+
+
+def test_field_pairs_fold_to_frames_and_frames_stay():
+    from tiering.offload import stitch as st
+    ms = [i * 20 for i in range(10)]  # 50 packets a second: fields
+    assert st.field_frames(ms, [0, 80], 1_000_000) == ms[0::2]
+    fr = [i * 40 for i in range(10)]  # 25 packets a second: frames
+    assert st.field_frames(fr, [0], 1_000_000) == fr
+    with pytest.raises(st.ToolError):
+        st.field_frames(ms[:9], [0], 1_000_000)
+    with pytest.raises(st.ToolError):
+        st.field_frames(ms, [20], 1_000_000)
