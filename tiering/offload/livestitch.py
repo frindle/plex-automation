@@ -870,7 +870,9 @@ class Rescue:
                 return False
             nxt = min(((p, t) for t, p in self._cues if p > job["B"]), default=None)
             tb0 = job.get("tb0", job["t"][1])  # WIDEN_S counts from the first end, not from the last widening
-            if nxt is None or nxt[0] > self.end or nxt[1] * self._scale / 1e9 - tb0 > WIDEN_S:
+            # B may move into the local tail: its bytes are on disk, and the patch at B already lands there
+            # when B is the tail seam (a whole-loss stretch of an open-GOP file ends at a non-IDR there)
+            if nxt is None or nxt[1] * self._scale / 1e9 - tb0 > WIDEN_S:
                 return False
             A, B, dead, group = job["A"], nxt[0], set(job["dead"]), []
             while True:
@@ -1203,7 +1205,8 @@ class Rescue:
             # tierfs reads the local tail straight from the stub, never held: hold the stretch's last
             # chunk instead, so a reader going forward (a download) passes B only once the tail's
             # patches (the cues of most files) are written
-            out |= self._middle_chunks(job["B"] - 1, job["B"])
+            b = min(job["B"], self.local_tail)  # a B widened into the tail: the last chunk before it
+            out |= self._middle_chunks(b - 1, b)
         return out
 
     def _edges(self, job, undo) -> list:

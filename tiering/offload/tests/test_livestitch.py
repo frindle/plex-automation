@@ -2102,3 +2102,36 @@ def test_a_stretch_whose_end_cannot_be_joined_within_the_cap_is_refused_as_befor
         r.close()
     assert isinstance(r.error(), sx.JoinRefuse)
     assert max(j["B"] for j in r._jobs) <= 7 * KIB + 3 * 2 * KIB  # 30 s on at most (cues 10 s apart)
+
+
+def test_a_whole_loss_stretch_whose_tail_seam_cannot_be_joined_ends_at_a_cue_in_the_local_tail(stub, monkeypatch):
+    tail_cue = 15 * KIB + 512  # in the local tail [15, 16) KiB, 10 s after the tail seam
+    cues = [(10 * k, KIB + 2 * KIB * k) for k in range(7)] + [(70, tail_cue)]
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    monkeypatch.setattr(sx, "end_patches", lambda S, index: ([(tail_cue + 7, 0x77)], [], {"ok": 1}))  # the picture at B
+    stub.row = dict(stub.row, punch_lo=3 * KIB, punch_hi=13 * KIB)
+    r = _rescue(stub, [])
+    r._plan = _open_gop_plan({13 * KIB})  # the tail seam is an open-GOP picture
+    try:
+        assert r.take(6, rest=True)
+        _wait(r)
+    finally:
+        r.close()
+    assert ls.applied(stub.path, ID) == [(3 * KIB, tail_cue)]
+    got = open(stub.path, "rb").read()
+    assert got[3 * KIB:tail_cue] == b"\xaa" * (tail_cue - 3 * KIB) and got[tail_cue + 7] == 0x77
+    assert got[tail_cue:tail_cue + 7] == stub.data[tail_cue:tail_cue + 7] and got[tail_cue + 8:] == stub.data[tail_cue + 8:]
+    assert _net(stub.fpath)[1] == set()
+
+
+def test_a_patch_in_the_tail_of_a_stretch_widened_into_it_holds_the_last_middle_chunk(stub):
+    stub.row = dict(stub.row, punch_lo=3 * KIB, punch_hi=13 * KIB)
+    r = _rescue(stub, [])
+    try:
+        job = {"A": 3 * KIB, "B": 15 * KIB + 512}
+        orig = SimpleNamespace(cue_refs=[], cues_crc=None, seg=0, _read=lambda pos, n: b"x" * n)
+        S = SimpleNamespace(copy_video=False, bpatch=[(0, 1)], nxt=(15 * KIB + 512, 15 * KIB + 600),
+                            after_v=[(0, b"x")], orig=orig)
+        assert r._late(S, job) == {11}  # chunk [12, 13) KiB, the last one before the tail seam
+    finally:
+        r.close()
