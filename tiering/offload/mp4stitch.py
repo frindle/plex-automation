@@ -754,7 +754,7 @@ def _order_why(aus, codec, kinds, ranks, reorder):
 
 def _dec_cmd(S, ss, n, fps=None, pad=None):
     v = dict(S.v, fps=fps) if fps else S.v  # a copy: S.v is shared by the GOPs encoding side by side
-    if S.gpu:  # decode, scale and tone map on the GPU: only the finished pictures cross to memory
+    if getattr(S, "gpu", False):  # decode, scale and tone map on the GPU: only the finished pictures cross to memory
         fmt = sx.qsv_pix_fmt(S.v["pix_fmt"])
         return ["ffmpeg", "-nostdin", "-v", "error"] + sx.qsv_device_args(True) + [
             "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi", "-ss", "%.6f" % max(0.0, ss),
