@@ -3169,12 +3169,60 @@ def kept_subs(otr, subs, ivs, B):
     return keep, by
 
 
-def place(tr, t, lay, ivt, end_t, tol):
-    """interval index for a non-video packet at tick t, or None when the original keeps it outside the gap"""
+def place(tr, t, lay, ivt, end_t, tol, data=None, edge=None):
+    """interval index for a non-video packet at tick t, or None when the original keeps it outside the gap.
+    edge (seam_edges): tracks whose frames are too short for the tick tolerance to tell them apart."""
     lo, hi, starts = lay.get(tr) or (ivt[0], end_t, ivt)
-    if not lo - tol <= t < hi - tol:
+    e = edge.get(tr, False) if edge else False
+    if e is False:
+        if not lo - tol <= t < hi - tol:
+            return None
+    elif e is None:  # strictly inside the gap
+        if not lo <= t < hi:
+            return None
+    elif not lo - 3 * tol <= t < hi + 3 * tol or (t in e and hashlib.sha1(data).digest() in e[t]):
         return None
     return max(0, bisect.bisect_right(starts, t + tol) - 1)
+
+
+def seam_edges(orig, vcues, A, nxt, lay, audio, strat, tol, rm, rmap, toffs, tk, secs):
+    """{track: None or {tick: {sha1}}} for the audio tracks with frames of 2 tolerances or less, which
+    place() cannot cut by tick: TrueHD's 1/1200 s frames on 1 ms ticks share and skip ticks. 12-20 (2415):
+    the 2 ms tolerance put 2 TrueHD frames back in at A (dts 80 samples back) and left 2 out at B.
+    A copied track is cut by bytes: the replacement's copy of the last frame stored before A and of the
+    first stored at B, and every frame of its on the far side of them, are left out ({tick: {sha1}});
+    without both copies (or encoded) the track is cut strictly at the layout's ticks (None)."""
+    p0 = max((p for _t, p in vcues if p < A), default=None)
+    last, first, ts = {}, {}, {}
+    for _p, _e, _ts, bl in (orig.clusters(p0, A) if p0 is not None else ()):
+        for tr, t, _k, d, _du in bl:
+            if tr in audio:
+                last[tr] = (t, d)
+                ts.setdefault(tr, []).append(t)
+    for tr, t, _k, d, _du in (nxt[3] if nxt else ()):
+        if tr in audio and tr not in first:
+            first[tr] = (t, d)
+    out = {}
+    for tr in audio:
+        if tr not in lay or packet_ticks(orig.tracks[tr]["dd"], orig.scale, ts.get(tr, [])) > 2 * tol:
+            continue
+        out[tr] = None
+        if (strat.get(tr) or {}).get("strategy") != "copy" or tr not in rmap or tr not in last or tr not in first:
+            continue
+        ex = {}
+        for (t0, d0), after in ((last[tr], False), (first[tr], True)):
+            h0 = hashlib.sha1(d0).digest()
+            pk = window_packets(rm, secs(t0) + toffs[tr] - 0.25, secs(t0) + toffs[tr] + 0.25, want={rmap[tr]}).get(rmap[tr], [])
+            pk = [(tk(t - toffs[tr]), hashlib.sha1(d).digest()) for t, _k, d, _du in pk]
+            hit = [i for i, (t, h) in enumerate(pk) if h == h0 and abs(t - t0) <= 3 * tol]
+            if not hit:
+                ex = None
+                break
+            j = min(hit, key=lambda i: abs(pk[i][0] - t0))
+            for t, h in (pk[j:] if after else pk[:j + 1]):
+                ex.setdefault(t, set()).add(h)
+        out[tr] = ex
+    return out
 
 
 def loses_text(kind, t, prof, v=None, hdr=None):
@@ -3363,7 +3411,7 @@ def aux_block(S, i0, i1):
                 for tr, ts_, _k, data, du in pk if tr == tn]
     by = [[] for _ in range(i0, i1)]
     for x in aux:
-        i = place(x[0], x[1], lay, ivt, end_t, tol)
+        i = place(x[0], x[1], lay, ivt, end_t, tol, x[2], S.edge)
         if i is not None and i0 <= i < i1:
             by[i - i0].append(x)
     for i in range(i0, i1):
@@ -3843,9 +3891,12 @@ def plan(a, rep, work):
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
     rep["unmatched"] = unmatched
+    edge = seam_edges(orig, vcues, A, nxt, lay, {t["number"] for t in otr if t["type"] == 2}, strat, tol, rm, rmap,
+                      toffs, tk, secs)
+    rep["seam_edges"] = {tr: None if e is None else len(e) for tr, e in edge.items()}
     aux_by = [[] for _ in ivs]
     for x in aux:
-        i = place(x[0], x[1], lay, ivt, end_t, tol)
+        i = place(x[0], x[1], lay, ivt, end_t, tol, x[2], edge)
         if i is not None:
             aux_by[i].append(x)
     if not long_gap:  # a long gap's blocks bring them
@@ -3967,7 +4018,7 @@ def plan(a, rep, work):
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
         aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
-        aux_cmd=aux_cmd, lay=lay, tol=tol, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
+        aux_cmd=aux_cmd, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
 
 
 HDR10P = b"\xb5\x00\x3c\x00\x01"  # ITU-T T.35 country 0xB5, provider 0x003C, oriented code 1: HDR10+ (SMPTE ST 2094-40)

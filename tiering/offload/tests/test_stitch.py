@@ -798,6 +798,44 @@ def test_lost_layout_starts_audio_after_the_last_frame_of_a_laced_block():
     assert lay[2] == (256, 990, [256, 490])
 
 
+def test_place_cuts_short_audio_frames_strictly_or_by_bytes():
+    lay = {2: (100, 200, [100, 150])}
+    # no edge: the 2-tick tolerance takes 98-99 (stored before A) and leaves out 198-199 (the gap's own)
+    assert st.place(2, 98, lay, [100, 150], 300, 2) == 0
+    assert st.place(2, 199, lay, [100, 150], 300, 2) is None
+    assert st.place(2, 98, lay, [100, 150], 300, 2, b"x", {2: None}) is None
+    assert st.place(2, 199, lay, [100, 150], 300, 2, b"x", {2: None}) == 1
+    ex = {99: {st.hashlib.sha1(b"a").digest()}, 200: {st.hashlib.sha1(b"b").digest()}}
+    assert st.place(2, 99, lay, [100, 150], 300, 2, b"a", {2: ex}) is None
+    assert st.place(2, 200, lay, [100, 150], 300, 2, b"b", {2: ex}) is None
+    assert st.place(2, 200, lay, [100, 150], 300, 2, b"c", {2: ex}) == 1  # a gap frame on B's first tick
+
+
+def test_seam_edges_cut_truehd_by_the_frames_stored_next_to_the_gap(monkeypatch):
+    # TrueHD on 1 ms ticks: 1200 frames a second, so ticks repeat (5, 5) and skip
+    ticks = [0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 8, 9, 10, 11, 12, 13, 13, 14]
+    data = [bytes([i]) * 4 for i in range(len(ticks))]
+    # stored before A: frames 0-4 (the last on tick 3, which the next frame shares); at B: frames 12-
+    orig = SimpleNamespace(scale=1000000, tracks={2: {"dd": 833333}},
+                           clusters=lambda a, b: iter([(0, 0, 0, [(2, ticks[i], 0, data[i], None) for i in range(5)])]))
+    nxt = (0, 0, 0, [(1, 10, 1, b"v", None)] + [(2, ticks[i], 0, data[i], None) for i in range(12, 18)])
+    donor = [(t / 1000 + 5, 0, d, None) for t, d in zip(ticks, data)]  # 5 s later in the replacement
+    monkeypatch.setattr(st, "window_packets", lambda m, lo, hi, want=None: {7: [x for x in donor if lo <= x[0] < hi]})
+    lay = {2: (4, 10, [4])}
+    edge = st.seam_edges(orig, [(0, 0)], 1, nxt, lay, {2}, {2: {"strategy": "copy"}}, 2, "rm", {2: 7}, {2: 5.0},
+                         lambda x: round(x * 1000), lambda t: t / 1000)
+    kept = [i for i, (t, d) in enumerate(zip(ticks, data)) if st.place(2, t, lay, [4], 10, 2, d, edge) is not None]
+    assert kept == list(range(5, 12))  # every frame of the gap once, the one on B's first tick included
+    # without the replacement's copy of B's first frame: strict ticks
+    nxt2 = (0, 0, 0, [(2, 10, 0, b"zz", None)])
+    assert st.seam_edges(orig, [(0, 0)], 1, nxt2, lay, {2}, {2: {"strategy": "copy"}}, 2, "rm", {2: 7}, {2: 5.0},
+                         lambda x: round(x * 1000), lambda t: t / 1000) == {2: None}
+    # 32 ms frames: the tolerance is fine
+    orig.tracks[2]["dd"] = 32000000
+    assert st.seam_edges(orig, [(0, 0)], 1, nxt, lay, {2}, {2: {"strategy": "copy"}}, 2, "rm", {2: 7}, {2: 5.0},
+                         lambda x: round(x * 1000), lambda t: t / 1000) == {}
+
+
 def test_lost_copy_zeroes_only_the_gap(tmp_path):
     src, dst = tmp_path / "a", tmp_path / "b"
     data = bytes(random.Random(1).randrange(1, 256) for _ in range(5000))
@@ -1566,7 +1604,7 @@ def _long_gap(tmp_path, monkeypatch, codec="A_AC3", rate=48000, frame=1536, bloc
         lay={2: (ivt[0] - lead, end_t - lead, [t - lead for t in ivt])}, rm="repl", rmap={3: 7}, toffs={3: off},
         aux_enc=[(t2, 0)], strat={2: {"strategy": "encode", "notes": []}}, aux_made=set(), rep={},
         aux_cmd=lambda t, idx, ss, dur: ["aux", ss, dur], tmp=lambda name: str(tmp_path / name), timed=timed,
-        kept_by=[[(5, 131000, b"sub", 2000)] if i == 3 else [] for i in range(6)],
+        kept_by=[[(5, 131000, b"sub", 2000)] if i == 3 else [] for i in range(6)], edge={},
         chunks=[dict(i0=i, i1=i + 1, k0=10 * i, k1=10 * i + 10) for i in range(6)], vtn=1, copy_video=False,
         ivs=[{"t": t, "pos": 5000 + i * room, "end_pos": 5000 + (i + 1) * room, "end_t": t + 10000}
              for i, t in enumerate(ivt)],
