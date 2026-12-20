@@ -81,6 +81,11 @@ def test_quick_sync_chains_keep_the_gpu_decode_and_get_autoscale_0():
                 assert run(d, [*VA, "-i", inp, *VACHAIN, "out.ts"], li) == [*VA, "-i", inp, *VACHAIN, "-autoscale", "0", "out.ts"]
         args = [*VA, "-i", stitched, "-vf", "scale_vaapi=w=1280:h=720", "out.ts"]  # no hwupload in the chain: unchanged
         assert run(d, args, lst) == args
+        # an OpenCL tone map stops at the new SPS anyway (lab 2290): a "path" input decodes on the CPU, others are as above
+        tm = ["-filter_complex", "[0:0]hwupload[0];[0]scale_vaapi=format=p010[1];[1]hwmap=derive_device=opencl[2];"
+              "[2]tonemap_opencl=format=nv12[3];[3]hwmap=derive_device=vaapi:reverse=1[4];[4]hwupload[5]", "-filter_hw_device", "vaapi"]
+        assert run(d, [*VA, "-i", stitched, *tm, "out.ts"], lst) == [VA[0], VA[1], "-i", stitched, *tm, "out.ts"]
+        assert run(d, [*VA, "-i", offloaded, *tm, "out.ts"], lst) == [*VA, "-i", offloaded, *tm, "-autoscale", "0", "out.ts"]
 
 
 def test_opencl_chains_preload_the_exit_guard():

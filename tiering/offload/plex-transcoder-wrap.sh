@@ -40,6 +40,7 @@ q=$(printf %s "${TIERING_SPS_LIST:-}" | sed "s/'/'\\\\''/g")
 # Only inputs in the list L are changed (see the init script): "prefix <dir>/" or "path <file>" lines, matched against
 # the input as given and as it resolves. A VAAPI chain (Quick Sync) keeps the GPU decode and gets -autoscale 0 before
 # its output (the last argument), whatever its input: ffmpeg then rebuilds the chain at a new SPS without a software scale.
+# An OpenCL (HDR tone map) chain of a "path" input still decodes on the CPU: OpenCL stops at the new SPS regardless.
 real="$(dirname "$0")/Plex Transcoder.real"
 listed() {  # 0: a path line, 2: under a prefix line only, 1: not listed
   r=$(readlink -f "$1" 2>/dev/null) || r=$1; got=1
@@ -51,19 +52,23 @@ listed() {  # 0: a path line, 2: under a prefix line only, 1: not listed
   done < "$L"
   return $got
 }
-up=0; hit=0; hw=; prev=; ocl=0
+up=0; hit=0; path=0; fhd=0; hw=; prev=; ocl=0
 for a; do
   case $a in *"]hwupload"*) up=1 ;; esac
   case $a in *derive_device=opencl*) ocl=1 ;; esac
   case $prev in
-    -i) if [ -z "$L" ] || [ ! -r "$L" ]; then hit=1; else listed "$a"; case $? in 0 | 2) hit=1 ;; esac; fi ;;
+    -i) if [ -z "$L" ] || [ ! -r "$L" ]; then hit=1; else listed "$a"; case $? in 0) hit=1; path=1 ;; 2) hit=1 ;; esac; fi ;;
     -hwaccel | -hwaccel:*) hw=$a ;;
+    -filter_hw_device) fhd=1 ;;
   esac
   prev=$a
 done
 mode=
 if [ "$up" = 1 ]; then
-  if [ "$hw" = vaapi ]; then mode=vaapi; elif [ "$hit" = 1 ]; then mode=cuda; fi
+  # shortcut: an OpenCL tone map still stops at a rebuilt stretch's own SPS with or without -autoscale 0 (lab 2290), so a
+  # file listed as holding one decodes on the CPU there, as before; drop this once plex-pool-keep.so passes its lab
+  if [ "$hw" = vaapi ]; then if [ "$ocl" = 1 ] && [ "$path" = 1 ] && [ "$fhd" = 1 ]; then mode=vaapisw; else mode=vaapi; fi
+  elif [ "$hit" = 1 ]; then mode=cuda; fi
 fi
 if [ "$mode" = vaapi ]; then
   n=$#; i=0
@@ -72,7 +77,7 @@ if [ "$mode" = vaapi ]; then
     [ "$i" = "$n" ] && set -- "$@" -autoscale 0
     set -- "$@" "$a"
   done
-elif [ "$mode" = cuda ]; then
+elif [ -n "$mode" ]; then
   n=$#; i=0
   while [ "$i" -lt "$n" ]; do
     a=$1; shift; i=$((i + 1))
@@ -81,6 +86,8 @@ elif [ "$mode" = cuda ]; then
       case $mode:$a in
         cuda:-hwaccel_output_format | cuda:-hwaccel_output_format:*)
           if [ "$1" = cuda ]; then shift; i=$((i + 1)); continue; fi ;;
+        vaapisw:-hwaccel | vaapisw:-hwaccel:* | vaapisw:-hwaccel_device | vaapisw:-hwaccel_device:* | vaapisw:-hwaccel_output_format | vaapisw:-hwaccel_output_format:*)
+          shift; i=$((i + 1)); continue ;;
       esac
     fi
     set -- "$@" "$a"
