@@ -793,7 +793,9 @@ def _mkv_donor(n=12, hp=False):
 
 
 def _dv_stretch(dv, **v):
-    orig = SimpleNamespace(cts=[i * 1000 for i in range(10)], timescale=25000)
+    last = (1, 0, True, st.length_prefixed([bytes([1 << 1, 1, 0]), _RPU(99)], 4), 0)  # the original's last picture before the stretch
+    orig = SimpleNamespace(cts=[i * 1000 for i in range(10)], timescale=25000, vtrack=1, vcues=lambda: [(0, 0)],
+                           clusters=lambda a, b, strict=False: [(0, 0, 0, [last])])
     vt = dict(codec=m4.HEVC, dv=dv, w=3840, h=2160)
     rv = {"side_data_list": [{"dv_profile": 8, "dv_bl_signal_compatibility_id": 1}], "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le"}
     return orig, vt, dict(pix_fmt="yuv420p10le", hdr=dict(hdr10plus=False), **v), rv
@@ -807,7 +809,7 @@ def test_mp4_dolby_vision_profile_5_is_no_longer_refused_but_av1_style_ones_are(
 def test_each_sample_of_the_stretch_takes_the_donors_rpu_of_its_display_time(monkeypatch, dv):
     monkeypatch.setattr(st, "MkvLayout", lambda p: _mkv_donor())
     orig, vt, v, rv = _dv_stretch(dv)
-    got = m4._donor_meta(orig, vt, v, rv, "r.mkv", 2, 8, 0.0, 0.0)
+    got = m4._donor_meta(orig, vt, v, rv, "r.mkv", 2, 8, 0.0, 0.0, 100)[1]
     assert sorted(got) == list(range(2, 8))
     assert [x[-1] for x in (got[i] for i in range(2, 8))] == [_RPU(i) for i in range(2, 8)]  # 0.04 s a picture, 25 fps
 
@@ -816,19 +818,19 @@ def test_a_profile_5_stretch_refuses_when_the_donor_has_no_rpu_or_cannot_be_read
     orig, vt, v, rv = _dv_stretch((5, 0))
     monkeypatch.setattr(st, "MkvLayout", lambda p: _mkv_donor(n=4))  # pictures only to 0.12 s: none for the rest
     with pytest.raises(st.Refuse):
-        m4._donor_meta(orig, vt, v, rv, "r.mkv", 2, 8, 0.0, 0.0)
+        m4._donor_meta(orig, vt, v, rv, "r.mkv", 2, 8, 0.0, 0.0, 100)
     monkeypatch.setattr(st, "MkvLayout", lambda p: (_ for _ in ()).throw(st.Unsupported("mp4")))
     with pytest.raises(st.Refuse):
-        m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.0, 0.0)
+        m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.0, 0.0, 100)
     with pytest.raises(st.Refuse, match="no filter"):
         monkeypatch.setattr(st, "MkvLayout", lambda p: _mkv_donor())
-        m4._donor_meta(orig, vt, dict(v, fit="x"), rv, "r.mkv", 2, 8, 0.0, 0.0)
+        m4._donor_meta(orig, vt, dict(v, fit="x"), rv, "r.mkv", 2, 8, 0.0, 0.0, 100)
 
 
-def test_a_profile_8_stretch_without_donor_rpus_is_rebuilt_as_before(monkeypatch):
+def test_a_profile_8_stretch_without_donor_rpus_repeats_the_originals_last_rpu_on_every_picture(monkeypatch):
     monkeypatch.setattr(st, "MkvLayout", lambda p: (_ for _ in ()).throw(st.Unsupported("mp4")))
     orig, vt, v, rv = _dv_stretch((8, 1))
-    assert m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.0, 0.0) is None
+    assert m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.0, 0.0, 100) == ([_RPU(99)], None)
 
 
 def test_rebuilt_hevc_pictures_carry_their_samples_rpu_last_and_still_fit_their_slots(tmp_path, monkeypatch):
@@ -881,5 +883,5 @@ def test_an_mp4_donors_samples_give_their_rpus_by_display_time_at_its_clock(monk
     monkeypatch.setattr(m4, "Mp4Layout", lambda p: lay)
     monkeypatch.setattr(m4, "_clock", lambda path, lay_, i: 0.5)
     orig, vt, v, rv = _dv_stretch(dv)
-    got = m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.5, 0.0)  # the original's pictures shown from 0.5 s as well
+    got = m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.5, 0.0, 100)[1]  # the original's pictures shown from 0.5 s as well
     assert [got[i][-1] for i in range(2, 8)] == [_RPU(i) for i in range(2, 8)]

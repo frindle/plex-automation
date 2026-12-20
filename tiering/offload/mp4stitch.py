@@ -1067,6 +1067,8 @@ def _encode_gop(S, g):
                 body = sx.length_prefixed(nals, 4) if same else sx.set_ids(codec, sx.length_prefixed(nals, 4), 4, ids_j)
                 if j == 0 and not same:  # our sets under ids the original's never use (shared: only our PPS, at its SPS)
                     body = (b"" if ids else S.keep_ps) + sx.set_ids(codec, sx.length_prefixed(ps, 4), 4, ids_j) + body
+                if getattr(S, "meta", None):  # what the donor cannot give: the original's last HDR10+ SEI / RPU, repeated
+                    body = sx.add_meta(body, 4, S.meta)
                 if getattr(S, "rpus", None):  # the donor's own HDR10+ SEI and Dolby Vision RPU of the picture shown at this sample's time
                     body = sx.add_meta(body, 4, S.rpus[D[j]])
                 pay.append(body)
@@ -1196,15 +1198,16 @@ def plan(a, rep, work):
         raise
 
 
-_HDR10P_MARK = bytes([39 << 1, 1, 4, 11]) + sx.HDR10P  # stands for the original's HDR10+ SEI in donor_meta
-
-
-def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff):
-    """{sample index: [donor's HDR10+ SEI, RPU]} of the stretch's pictures by display time, or None. A profile 5
-    original refuses without every RPU (its colours come from them); profile 8 / HDR10+ keep what the donor can give"""
+def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, A):
+    """(meta, {sample index: [donor's HDR10+ SEI, RPU]} of the stretch's pictures by display time or None). A profile 5
+    original refuses without every RPU (its colours come from them); profile 8 / HDR10+ keep what the donor can give,
+    and a kind it cannot give stays in meta: the original's last before byte A, repeated on every rebuilt picture"""
     p5 = vt.get("dv") == (5, 0) and vt["codec"] == HEVC
     if vt["codec"] != HEVC or not (vt.get("dv") or v["hdr"]["hdr10plus"]):
-        return None
+        return [], None
+    meta = sx.own_meta(orig, orig.vcues(), orig.vtrack, A, 4)
+    if not (p5 or meta):
+        return [], None
     D = range(ia, ib)
     want = {i: orig.cts[i] / orig.timescale + clk + voff for i in D}
     if p5 and (v.get("pre_vf") or v.get("post_vf") or v.get("fit")):
@@ -1225,8 +1228,8 @@ def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff):
                 rm = None
     try:
         if p5:
-            return {k: [x] for k, x in sx.donor_rpus(rm, want).items()}
-        return sx.donor_meta(vt, v, rv, rm, want, [_HDR10P_MARK] if v["hdr"]["hdr10plus"] else [])[1]
+            return [x for x in meta if not sx._is_rpu(x)], {k: [x] for k, x in sx.donor_rpus(rm, want).items()}
+        return sx.donor_meta(vt, v, rv, rm, want, meta)
     finally:
         if rm is not None:
             rm.f.close()
@@ -1326,7 +1329,7 @@ def _plan(orig, a, rep, work):
            for s, e in zip(syncs, syncs[1:])]
     chunks = [dict(i0=i0, i1=i1) for i0, i1 in sx.chunk_ranges([(x["end_t"] - x["t"]) / ts for x in ivs], CHUNK_S)]
     vtn = vt["number"]
-    rpus = _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff)
+    meta, rpus = _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, a.at)
     qsv = None
     if gpu and shutil.which("qsvenc"):  # one SPS for the stretch: its longest B run and its deepest reorder
         fts = [(frame_types(orig, list(range(x["s"], x["e"]))), x) for x in ivs]
@@ -1336,7 +1339,7 @@ def _plan(orig, a, rep, work):
         mp4=True, gpu=gpu, qsv=qsv, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
         chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
-        preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, rpus=rpus,
+        preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, meta=meta, rpus=rpus,
         pad=_share_pad(of, vt["w"], vt["h"]) if share_x else None,
         share_ref=next((int(p[4:]) for p in share_x if p.startswith("ref=")), None),
         pid=sx.pick_ps_ids(codec, ps), qp_seed={}, lock=threading.Lock(), placed_v=[],
