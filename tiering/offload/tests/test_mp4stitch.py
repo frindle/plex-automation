@@ -775,3 +775,81 @@ def test_first_key_is_the_first_sync_sample_or_the_last_one_before_a_position():
     lay._read = lambda pos, n: b"%d" % pos
     assert lay.first_key() == b"100" and lay.first_key(150) == b"100" and lay.first_key(250) == b"200"
     assert lay.first_key(50) == b""
+
+
+# ---- Dolby Vision RPU and HDR10+ SEI carried from the donor, by display time
+
+_RPU = lambda i: bytes([62 << 1, 1, 0x19, i])  # noqa: E731
+
+
+def _mkv_donor(n=12, hp=False):
+    blocks = []
+    for i in range(n):
+        nals = [bytes([1 << 1, 1, i])] + ([bytes([39 << 1, 1, 4, 0x20, 0xB5, 0, 0x3C, 0, 1, i])] if hp else []) + [_RPU(i)]
+        blocks.append((1, i * 0.04, True, st.length_prefixed(nals, 4), 0))
+    cp = bytes(21) + b"\x03\x00" + b"\x00"
+    return SimpleNamespace(tracks={1: {"codec": "V_MPEGH/ISO/HEVC", "private": cp}}, vtrack=1, scale=st.NS, end=999, f=SimpleNamespace(close=lambda: None),
+                           vcues=lambda: [(0, 0)], clusters=lambda a, b, strict=False: [(0, 0, 0, blocks)])
+
+
+def _dv_stretch(dv, **v):
+    orig = SimpleNamespace(cts=[i * 1000 for i in range(10)], timescale=25000)
+    vt = dict(codec=m4.HEVC, dv=dv, w=3840, h=2160)
+    rv = {"side_data_list": [{"dv_profile": 8, "dv_bl_signal_compatibility_id": 1}], "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le"}
+    return orig, vt, dict(pix_fmt="yuv420p10le", hdr=dict(hdr10plus=False), **v), rv
+
+
+def test_mp4_dolby_vision_profile_5_is_no_longer_refused_but_av1_style_ones_are():
+    assert st.dv_blocker(m4.HEVC, (5, 0), carry=True) is None and st.dv_blocker(m4.AVC, (5, 0)) is not None
+
+
+@pytest.mark.parametrize("dv", [(5, 0), (8, 1)])
+def test_each_sample_of_the_stretch_takes_the_donors_rpu_of_its_display_time(monkeypatch, dv):
+    monkeypatch.setattr(st, "MkvLayout", lambda p: _mkv_donor())
+    orig, vt, v, rv = _dv_stretch(dv)
+    got = m4._donor_meta(orig, vt, v, rv, "r.mkv", 2, 8, 0.0, 0.0)
+    assert sorted(got) == list(range(2, 8))
+    assert [x[-1] for x in (got[i] for i in range(2, 8))] == [_RPU(i) for i in range(2, 8)]  # 0.04 s a picture, 25 fps
+
+
+def test_a_profile_5_stretch_refuses_when_the_donor_has_no_rpu_or_cannot_be_read(monkeypatch):
+    orig, vt, v, rv = _dv_stretch((5, 0))
+    monkeypatch.setattr(st, "MkvLayout", lambda p: _mkv_donor(n=4))  # pictures only to 0.12 s: none for the rest
+    with pytest.raises(st.Refuse):
+        m4._donor_meta(orig, vt, v, rv, "r.mkv", 2, 8, 0.0, 0.0)
+    monkeypatch.setattr(st, "MkvLayout", lambda p: (_ for _ in ()).throw(st.Unsupported("mp4")))
+    with pytest.raises(st.Refuse):
+        m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.0, 0.0)
+    with pytest.raises(st.Refuse, match="no filter"):
+        monkeypatch.setattr(st, "MkvLayout", lambda p: _mkv_donor())
+        m4._donor_meta(orig, vt, dict(v, fit="x"), rv, "r.mkv", 2, 8, 0.0, 0.0)
+
+
+def test_a_profile_8_stretch_without_donor_rpus_is_rebuilt_as_before(monkeypatch):
+    monkeypatch.setattr(st, "MkvLayout", lambda p: (_ for _ in ()).throw(st.Unsupported("mp4")))
+    orig, vt, v, rv = _dv_stretch((8, 1))
+    assert m4._donor_meta(orig, vt, v, rv, "r.mp4", 2, 8, 0.0, 0.0) is None
+
+
+def test_rebuilt_hevc_pictures_carry_their_samples_rpu_last_and_still_fit_their_slots(tmp_path, monkeypatch):
+    import threading
+    n = 4
+    slots = [200, 120, 120, 120]
+    lay = SimpleNamespace(cts=[i * 1000 for i in range(n)], syncset={0}, sizes=slots, timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": n}], orig=lay, vt={"codec": m4.HEVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p10le"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"", gpu=False, sps_shared=None,
+                        rpus={i: [_RPU(i)] for i in range(n)})
+    monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
+    monkeypatch.setattr(m4, "_enc_cmd", lambda S, qpf, es, bf, lead=0, keyint=-1, tight=False: [qpf, es])
+    monkeypatch.setattr(m4, "_display_seq", lambda es, aus: list(range(n)))
+
+    def run_pair(dec, enc, n_, frozen, grey, bps, err, pick=None, pre=0):
+        with open(enc[1], "wb") as f:
+            for r in range(n):
+                f.write(b"\0\0\0\1" + bytes([19 << 1 if r == 0 else 1 << 1, 1, 0x80]) + b"\x11" * 60)
+    monkeypatch.setattr(m4, "_run_pair", run_pair)
+    out, _rep = m4._encode_gop(S, 0)
+    assert [len(b) for b in out] == slots
+    for i, b in enumerate(out):
+        nals = [x for x in st.split_nals(b, 4)]
+        assert _RPU(i) in nals and nals.index(_RPU(i)) == max(j for j, x in enumerate(nals) if (x[0] >> 1) & 0x3F != 38)  # RPU before filler only

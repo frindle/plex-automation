@@ -2217,17 +2217,6 @@ def test_a_profile_5_donor_for_an_hdr10_original_is_still_refused():
         st.donor_fit("o.mkv", "r.mkv", 100.0, 0.0, (3840, 2160), {"color_transfer": "smpte2084", "pix_fmt": "yuv420p10le"}, rv, {})
 
 
-def test_rebuild_blockers_refuses_a_profile_5_mp4(monkeypatch):
-    from tiering.offload import mp4stitch as m4
-    t = dict(codec=m4.HEVC, entries=1, private=b"x", dv=(5, 0))
-
-    class Lay:
-        tracks, vtrack, f = {1: t}, 1, SimpleNamespace(close=lambda: None)
-        def __init__(self, path): pass  # noqa: E704
-    monkeypatch.setattr(m4, "Mp4Layout", Lay)
-    assert m4.blockers("a.mp4").startswith("Dolby Vision profile 5 only")
-
-
 RPU = bytes([62 << 1, 1]) + b"\x19rpu-bytes\x00\x01"       # NAL 62, as dovi_tool writes it
 HDRP = bytes([39 << 1, 1, 4, 11]) + st.HDR10P + b"dyn"     # prefix SEI, T.35 payload of HDR10+
 SLICE = bytes([1 << 1, 1]) + b"slice"
