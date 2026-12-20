@@ -306,7 +306,7 @@ CASES = {  # the original's encode, its donor, stitch's own arguments, the encod
                "-svtav1-params", HDR10], "hdr", [], "libsvtav1 preset 6"),
     # the library's AV1 (diagnosis 1726): SVT preset 3 to 6 tools with separate_uv_delta_q (_uv_delta makes it)
     "svt p4 split chroma": (["-pix_fmt", "yuv420p10le", "-c:v", "libsvtav1", "-preset", "4", "-crf", "30", "-g", "24"],
-                            "sdr", [], "libsvtav1 preset 6, diff_uv_delta added"),
+                            "sdr", [], "libsvtav1 preset 6, frame headers rewritten: separate_uv_delta_q"),
     "8-bit libaom": (["-pix_fmt", "yuv420p", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-lag-in-frames", "0",
                       "-crf", "30", "-b:v", "0", "-g", "24", "-keyint_min", "24"], "sdr", [], "libaom-av1"),
 }
