@@ -165,6 +165,27 @@ def test_rebuild_blockers_of_av1(tmp_path, monkeypatch):
     assert why(_obu(1, _seq(reduced=1)) + KEY) == "AV1 with a still picture header"
 
 
+def test_gate_with_cpu_encodes_off_tries_the_gpus_av1_encoders_at_the_files_depth(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setenv("TIERING_QSV", "1")
+    opened, tried = {("av1_qsv", "yuv420p10le"), ("av1_nvenc", "yuv420p")}, []
+    monkeypatch.setattr(st, "gpu_opens", lambda e, pf: (e, pf) in opened)
+    monkeypatch.setattr(st, "av1_fit", lambda v, seq_, tries, tmp: tried.append(tries))
+
+    def why(depth):
+        p = str(tmp_path / "f.mkv")
+        seq = _obu(1, _seq(w=640, h=360, depth=depth))
+        make_mkv(p, tracks_body=_track(1, 1, "V_AV1", w=640, h=360, cp=_av1c(seq)) + _track(2, 2, "A_OPUS", ch=2), vdata=seq + KEY)
+        return st.rebuild_blockers(p)
+    assert why(10) is None and tried == [[("av1_qsv", None)]]  # only the encoder that opens 10-bit
+    assert why(8) is None and tried[1] == [("av1_nvenc", None)]
+    opened.clear()
+    assert why(10) == "no GPU encoder opens av1 yuv420p10le (%s)" % st.CPU_OFF and len(tried) == 2
+    opened.add(("av1_qsv", "yuv420p10le"))
+    monkeypatch.setattr(st, "av1_fit", lambda *a: "av1_qsv: enable_cdef, film_grain_params_present")
+    assert why(10) == "no AV1 encoder here writes its sequence header (av1_qsv: enable_cdef, film_grain_params_present)"
+
+
 def test_av1_fit_takes_the_first_encoder_that_writes_the_header(tmp_path, monkeypatch):
     """the GPU cannot be opened, libsvtav1 writes a restoration filter the original lacks, libaom is told not to"""
     monkeypatch.setattr(st, "_AV1_FIT", {})
@@ -371,3 +392,23 @@ def test_an_av1_original_no_encoder_here_matches_is_refused_for_every_release(av
     code = st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", out])
     rep = json.load(open(out + "/report.json"))
     assert code == 4 and rep["result"].startswith("refused: no AV1 encoder here writes the original's sequence header ("), rep
+
+
+def test_the_header_trace_of_a_newer_ffmpeg_counts_bits_from_after_the_sizes_bytes(monkeypatch):
+    """ffmpeg 5.1 and later trace obu_size's leb128 byte(s) as a field of their own, ahead of the payload's"""
+    tr = "\n".join("[trace_headers @ 0x1] " + x for x in (
+        "Packet: 24 bytes, pts 1", "OBU header",
+        "0           obu_forbidden_bit                                           0 = 0",
+        "1           obu_type                                                 0110 = 6",
+        "5           obu_extension_flag                                          0 = 0",
+        "6           obu_has_size_field                                          1 = 1",
+        "7           obu_reserved_1bit                                           0 = 0",
+        "8           leb128_byte[0]                                       00010100 = 20",
+        "8           obu_size                                                      = 20",
+        "Frame Header",
+        "16          show_existing_frame                                         0 = 0",
+        "17          frame_type                                                 01 = 1",
+        "Tile Group", "19          tile_start_and_end_present_flag                             0 = 0"))
+    monkeypatch.setattr(st, "run", lambda cmd: SimpleNamespace(stderr=tr.encode()))
+    (n, [(t, f, end)]), = st.av1_uv_plans("x.mkv")
+    assert (n, t, f["show_existing_frame"], f["frame_type"], end) == (24, 6, (0, 0), (1, 1), 3)

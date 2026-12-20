@@ -1901,7 +1901,7 @@ def av1_uv_plans(path) -> list:
                 out[-1][1].append(obu := {"type": None, "f": {}, "base": 0, "last": 0, "end": None})
         elif obu is not None and (m := _AV1_TRACE.match(t)):
             pos, name, nb, val = int(m[1]), m[2], len(m[3]), int(m[4])
-            if name in _OBU_HEAD:
+            if name in _OBU_HEAD or name.startswith("leb128_byte"):  # newer ffmpeg traces the size's bytes too
                 obu["base"], obu["type"] = pos + nb, val if name == "obu_type" else obu["type"]
                 continue
             pos -= obu["base"]
@@ -1933,6 +1933,17 @@ def av1_uv_edit(o: bytes, p: bytes, plan) -> bytes:
     return o[:1 + (o[0] >> 2 & 1)] + leb128(len(q)) + q
 
 
+def av1_pix_fmt(f: dict) -> str:
+    """ffmpeg's pix_fmt of the picture a sequence header's fields (av1_seq_fields) describe"""
+    pf = "gray" if f["mono_chrome"] else {(1, 1): "yuv420p", (1, 0): "yuv422p", (0, 0): "yuv444p"}[f["subsampling"]]
+    return pf + ("%dle" % f["bit_depth"] if f["bit_depth"] > 8 else "")
+
+
+def av1_gpu_encs(pf: str) -> list:
+    """the GPU AV1 encoders that open pix_fmt pf now (NVENC first, as livestitch.pick_encoder orders them)"""
+    return [e for e in ("av1_nvenc",) + ("av1_qsv",) * qsv_on() if gpu_opens(e, pf)]
+
+
 def av1_blockers(m, vt):
     """why no stretch of this file's AV1 picture could be rebuilt, or None: read off the key frames at its first
     two cue points (a stub keeps them) and what the CPU encoders here write (a GPU may be taken on the day)"""
@@ -1946,10 +1957,13 @@ def av1_blockers(m, vt):
         return str(e)
     except (StopIteration, ValueError, IndexError, OSError):
         return "AV1 key frame cannot be read"
-    pf = "gray" if f["mono_chrome"] else {(1, 1): "yuv420p", (1, 0): "yuv422p", (0, 0): "yuv444p"}[f["subsampling"]]
-    v = dict(w=vt["w"], h=vt["h"], fps=24, hdr={}, av1=f, pix_fmt=pf + ("%dle" % f["bit_depth"] if f["bit_depth"] > 8 else ""))
+    pf = av1_pix_fmt(f)
+    v = dict(w=vt["w"], h=vt["h"], fps=24, hdr={}, av1=f, pix_fmt=pf)
+    # with CPU encodes off the GPU's AV1 encoders are the only tries: one that opens this picture format and
+    # whose header the probe finds equal (film grain, a tool its hardware lacks) is the one the rebuild takes
+    tries = AV1_CPU if cpu_encode() else [(g, None) for g in av1_gpu_encs(pf)]
     with tempfile.TemporaryDirectory() as d:
-        why = av1_fit(v, seq, AV1_CPU, lambda n: os.path.join(d, n))
+        why = av1_fit(v, seq, tries, lambda n: os.path.join(d, n))
     return why and "no AV1 encoder here writes its sequence header (%s)" % why
 
 
@@ -2250,10 +2264,20 @@ def gpu_opens(enc, pix_fmt, run=None, now=time.monotonic) -> bool:
 
 def _mkv_gpu_blocker(vt):
     """With CPU encodes off: why no GPU encoder opens with this MKV video track's bit depth and chroma
-    (Hi10P has none: h264_nvenc and h264_qsv are 8-bit), or None. AV1 is not checked."""
-    # shortcut: AV1's depth and chroma are not read from its sequence header, so a GPU that cannot open
-    # them shows only at runtime; upgrade when an AV1 sequence header parser is at hand
+    (Hi10P has none: h264_nvenc and h264_qsv are 8-bit), or None. AV1 reads them from the av1C's sequence
+    header; one that is not there is read off the key frame by av1_blockers."""
     if vt["codec"] == "V_AV1":
+        try:
+            cp = vt["private"] or b""
+            seq = next((p for t, _o, p in split_obus(cp[4:] if cp[:1] == b"\x81" else b"") if t == 1), None)
+        except ValueError:
+            return None
+        f = av1_seq_fields(seq) if seq else {"stop": "no sequence header"}
+        if f.get("stop"):
+            return None
+        pf = av1_pix_fmt(f)
+        if not av1_gpu_encs(pf):
+            return "no GPU encoder opens av1 %s (%s)" % (pf, CPU_OFF)
         return None
     avc = vt["codec"] == "V_MPEG4/ISO/AVC"
     nals = parse_cp(vt["codec"], vt["private"] or b"")["nals"]
