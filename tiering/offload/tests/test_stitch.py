@@ -2473,6 +2473,22 @@ def test_add_meta_puts_h264_captions_before_the_first_slice_and_replaces_ours():
     assert list(st.split_nals(st.add_meta(hv, 4, [st.a53_nal(CCD, True)], True, True), 4))[1:] == [st.a53_nal(CCD, True), SLICE]
 
 
+
+def test_add_meta_drops_our_captions_from_an_sei_nal_that_also_holds_other_messages():
+    # h264_qsv writes the decoder's captions into the same SEI NAL as its timing messages: they must go there too,
+    # or a rebuilt picture carries every caption twice (doubled characters)
+    timing, rp = (1, b"\x00\x00\x01\x02"), (6, b"\x84")
+    for hevc, head in ((False, b"\x06"), (True, b"\x4e\x01")):
+        mixed = st.sei_nal([timing, (4, b"\xb5\x00\x31GA94\x03\x59\x00ours"), rp], head)
+        slc = bytes([1 << 1, 1, 7]) if hevc else bytes([0x65, 9])  # TRAIL_R / IDR slice
+        new = st.a53_nal(CCD, hevc)
+        out = list(st.split_nals(st.add_meta(st.length_prefixed([mixed, slc], 4), 4, [new], hevc, True), 4))
+        assert out == [st.sei_nal([timing, rp], head), new, slc]
+        assert st.sei_msgs(out[0], hevc) == [timing, rp]
+        assert sum(st.is_a53(m) for x in out for m in st.sei_msgs(x, hevc)) == 1
+    assert st.drop_a53(st.a53_nal(CCD, False), False) is None
+    assert st.drop_a53(bytes([0x65, 9]), False) == bytes([0x65, 9])
+
 def test_donor_cc_takes_the_captions_of_the_picture_at_each_time_and_none_where_it_has_none(tmp_path):
     au = lambda *n: st.length_prefixed(list(n), 4)  # noqa: E731
     p = str(tmp_path / "c.mkv")

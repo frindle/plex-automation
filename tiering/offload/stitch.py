@@ -4384,16 +4384,31 @@ def is_a53(m) -> bool:
     return m[0] == 4 and m[1][:8] == b"\xb5\x00\x31GA94\x03"
 
 
-def a53_nal(payload: bytes, hevc: bool) -> bytes:
-    """an SEI NAL (H.264 or HEVC prefix) holding one A/53 message"""
-    raw, out, z = b"\x04" + bytes([255] * (len(payload) // 255)) + bytes([len(payload) % 255]) + payload + b"\x80", bytearray(), 0
+def sei_nal(msgs, head: bytes) -> bytes:
+    """an SEI NAL with NAL header head holding msgs [(payload type, payload bytes)]"""
+    raw = b"".join(bytes([255] * (t // 255) + [t % 255] + [255] * (len(p) // 255) + [len(p) % 255]) + p for t, p in msgs) + b"\x80"
+    out, z = bytearray(), 0
     for c in raw:
         if z >= 2 and c <= 3:  # emulation prevention
             out.append(3)
             z = 0
         out.append(c)
         z = z + 1 if c == 0 else 0
-    return (b"\x4e\x01" if hevc else b"\x06") + bytes(out)
+    return head + bytes(out)
+
+
+def a53_nal(payload: bytes, hevc: bool) -> bytes:
+    """an SEI NAL (H.264 or HEVC prefix) holding one A/53 message"""
+    return sei_nal([(4, payload)], b"\x4e\x01" if hevc else b"\x06")
+
+
+def drop_a53(nal: bytes, hevc: bool):
+    """nal without its A/53 messages (the encoder's own captions, from the decoder's side data); None if nothing is left"""
+    ms = sei_msgs(nal, hevc)
+    if not any(map(is_a53, ms)):
+        return nal
+    keep = [m for m in ms if not is_a53(m)]
+    return sei_nal(keep, nal[:2 if hevc else 1]) if keep else None
 
 
 def own_has_cc(orig, vcues, vtn, A, nal_len, hevc, back=4):
@@ -4439,7 +4454,7 @@ def add_meta(data: bytes, n: int, meta, hevc: bool = True, strip: bool = False) 
     strip: our own A/53 captions go, the donor's in meta replace them"""
     typ = (lambda x: (x[0] >> 1) & 0x3F) if hevc else (lambda x: x[0] & 0x1F)  # noqa: E731
     sei, rpu = [m for m in meta if typ(m) != 62], [m for m in meta if typ(m) == 62]
-    nals = [x for x in split_nals(data, n) if not (strip and (ms := sei_msgs(x, hevc)) and all(map(is_a53, ms)))]
+    nals = [y for x in split_nals(data, n) if (y := drop_a53(x, hevc) if strip else x) is not None]
     k = next((i for i, x in enumerate(nals) if x and (typ(x) < 32 if hevc else 1 <= typ(x) <= 5)), len(nals))
     return length_prefixed(nals[:k] + sei + nals[k:] + rpu, n)
 
