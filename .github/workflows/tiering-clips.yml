@@ -9,27 +9,29 @@ on:
     branches: [test-clips-record]
   workflow_dispatch:
 
-# Both jobs run in the tiering image's own base (python:3.15-slim, Debian), so ffmpeg is the one the tests were
-# written against: a newer static build writes mkv timestamps some av1stitch tests refuse.
+# Both jobs run on ubuntu-latest with its apt ffmpeg and python 3.11, like tiering.yml's GitHub fallback: a static
+# master ffmpeg and a Debian 7.1 one each fail some av1stitch tests that depend on the encoder's exact output.
 
 jobs:
   record:
     runs-on: ubuntu-latest
-    container: python:3.15-slim
     outputs:
       todo: ${{ steps.have.outputs.todo }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
       - id: have
         run: |
           if ls tiering/offload/tests/clips/meta/*.json >/dev/null 2>&1; then echo "todo=no" >> "$GITHUB_OUTPUT"; else echo "todo=yes" >> "$GITHUB_OUTPUT"; fi
       - if: steps.have.outputs.todo == 'yes'
-        name: Real encoders (Debian ffmpeg, x265, x264, vopenc) and the test dependencies
+        name: Real encoders (apt ffmpeg, x265, x264, vopenc) and the test dependencies
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ffmpeg x264 x265 libavcodec-dev libavutil-dev pkg-config gcc libc6-dev
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg x264 x265 libavcodec-dev libavutil-dev pkg-config gcc libc6-dev
           pip install pytest pytest-xdist blake3 numpy
-          cc -O1 -o /usr/local/bin/vopenc "$GITHUB_WORKSPACE/tiering/offload/vopenc.c" $(pkg-config --cflags --libs libavcodec libavutil)
+          sudo cc -O1 -o /usr/local/bin/vopenc "$GITHUB_WORKSPACE/tiering/offload/vopenc.c" $(pkg-config --cflags --libs libavcodec libavutil)
           ffmpeg -hide_banner -encoders > "$RUNNER_TEMP/encoders.txt"; ffmpeg -version | head -1
           for e in libx264 libx265 libsvtav1 libaom-av1 mpeg4 libxvid ffv1; do grep -qw "$e" "$RUNNER_TEMP/encoders.txt" || { echo "missing encoder $e"; exit 1; }; done
           grep -qw librav1e "$RUNNER_TEMP/encoders.txt" || echo "::warning::no librav1e: its tests skip"
@@ -57,9 +59,11 @@ jobs:
     needs: record
     if: always() && needs.record.result == 'success'
     runs-on: ubuntu-latest
-    container: python:3.15-slim
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
       - if: needs.record.outputs.todo == 'yes'
         uses: actions/download-artifact@v4
         with:
@@ -67,11 +71,11 @@ jobs:
           path: tiering/offload/tests/clips
       - name: ffmpeg behind a guard that refuses every CPU video encode; no x265, x264 or vopenc at all
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
           pip install pytest pytest-xdist blake3 numpy
-          mkdir -p /opt/ff/bin
-          cat > /opt/ff/bin/ffmpeg <<'GUARD'
+          sudo mkdir -p /opt/ff/bin
+          sudo tee /opt/ff/bin/ffmpeg >/dev/null <<'GUARD'
           #!/bin/bash
           # decode, copy, null, framemd5, y4m and image outputs only; the options after the last -i are the output's
           rest=" $* "; rest="${rest##* -i }"
@@ -84,7 +88,7 @@ jobs:
           fi
           exec /usr/bin/ffmpeg "$@"
           GUARD
-          chmod +x /opt/ff/bin/ffmpeg
+          sudo chmod +x /opt/ff/bin/ffmpeg
           echo /opt/ff/bin >> "$GITHUB_PATH"
           which x265 x264 vopenc || true
           ls tiering/offload/tests/clips/meta | wc -l; du -sh tiering/offload/tests/clips
