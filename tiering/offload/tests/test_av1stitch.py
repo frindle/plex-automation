@@ -197,6 +197,11 @@ def test_rebuild_blockers_of_av1(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "av1_fit", lambda v, seq_, tries, tmp: tried.append((v["w"], v["h"], v["pix_fmt"], seq_, tries)))
     assert why(seq + KEY) is None and why(KEY, cp=seq) is None
     assert tried == [(640, 360, "yuv420p10le", seq, st.AV1_CPU)] * 2
+    # the probe's picture is tagged with the header's colour description: a header of our own must say the same
+    tags = []
+    monkeypatch.setattr(st, "av1_fit", lambda v, *a: tags.append([v.get(k) for k in ("primaries", "trc", "space", "range")]))
+    assert why(seq + KEY) is None and why(_obu(1, _seq(w=640, h=360, color=(9, 16, 9))) + KEY) is None
+    assert tags == [[None, None, None, "tv"], ["9", "16", "9", "tv"]]
     monkeypatch.setattr(st, "av1_fit", lambda *a: "libsvtav1 preset 10: enable_cdef")
     assert why(seq + KEY) == "no AV1 encoder here writes its sequence header (libsvtav1 preset 10: enable_cdef)"
     assert why(seq + _obu(6, bytes(9))) == "AV1 cue point is a forward key frame"
@@ -529,6 +534,7 @@ def test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release(av1_ffmpe
 def test_an_av1_file_no_encoder_here_matches_stays_local(av1_ffmpeg, tmp_path, monkeypatch):
     monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})  # rav1e's header needs only rewrites, which libaom's frames now take
     monkeypatch.setattr(st, "av1_own_why", lambda *a: ["color"])  # and no encoder's own header is in its picture format
+    monkeypatch.setattr(st, "_AV1_FIT", {})  # the patched answers stay out of the other tests' cache
     if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
         pytest.skip("no librav1e")
     orig = str(tmp_path / "rav1e.mkv")
@@ -542,6 +548,7 @@ def test_an_av1_file_no_encoder_here_matches_stays_local(av1_ffmpeg, tmp_path, m
 def test_an_av1_original_no_encoder_here_matches_is_refused_for_every_release(av1_ffmpeg, tmp_path, monkeypatch):
     monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})  # rav1e's header needs only rewrites, which libaom's frames now take
     monkeypatch.setattr(st, "av1_own_why", lambda *a: ["color"])  # and no encoder's own header is in its picture format
+    monkeypatch.setattr(st, "_AV1_FIT", {})  # the patched answers stay out of the other tests' cache
     # OrigRefuse: the live stitch does not retry it nor try the next release (no release changes the original's header)
     if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
         pytest.skip("no librav1e")
@@ -557,10 +564,13 @@ def test_an_av1_original_no_encoder_here_matches_gets_a_stretch_under_a_header_o
     """rav1e's tools with the frame header rewrites off: libaom's frames stand between the original's as a coded video
     sequence of their own, and the original's header is in force again from the key frame at B"""
     monkeypatch.setattr(st, "av1_seq_edits", lambda *a: {})
+    monkeypatch.setattr(st, "_AV1_FIT", {})  # the patched answer stays out of the other tests' cache, theirs out of this one
     if "librav1e" not in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout:
         pytest.skip("no librav1e")
     orig, donor, out = str(tmp_path / "rav1e.mkv"), str(tmp_path / "donor.mkv"), str(tmp_path / "out")
-    _ff(*SRC, "-pix_fmt", "yuv420p10le", "-c:v", "librav1e", "-speed", "10", "-qp", "100", "-g", str(FPS), "-c:a", "ac3", orig)
+    # the original's header has a colour description: the gate's probe and the rebuild's encode must write the same
+    _ff(*SRC, "-pix_fmt", "yuv420p10le", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        "-c:v", "librav1e", "-speed", "10", "-qp", "100", "-g", str(FPS), "-c:a", "ac3", orig)
     _ff(*SRC, *DONORS["sdr"], "-c:a", "ac3", donor)
     assert st.rebuild_blockers(orig) is None
     code = st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", out, "--video-encoder", "libaom-av1"])
@@ -588,7 +598,7 @@ def test_an_av1_original_no_encoder_here_matches_gets_a_stretch_under_a_header_o
     heads = [[(ob, pl) for t, ob, pl in st.split_obus(d) if t == 1] for d in keys]
     assert len(keys) == LEN and all(len(h) == 1 and d.startswith(h[0][0]) and h[0][0] != seq for h, d in zip(heads, keys))
     assert all(st.av1_seq_why(of, st.av1_seq_fields(h[0][1])) and not st.av1_own_why(of, st.av1_seq_fields(h[0][1])) for h in heads)
-    assert st.av1_own_end_why(at_b) is None and at_b.startswith(seq)
+    assert st.av1_own_end_why(at_b) is None and at_b.startswith(seq) and of["color"] == [1, 1, 1]
 
     # the original's frames on both sides decode to the same picture as before, ours to one close to it
     log = str(tmp_path / "psnr.log")

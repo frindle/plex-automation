@@ -2668,7 +2668,10 @@ def av1_blockers(m, vt):
     except (StopIteration, ValueError, IndexError, OSError):
         return "AV1 key frame cannot be read"
     pf = av1_pix_fmt(f)
-    v = dict(w=vt["w"], h=vt["h"], fps=24, hdr={}, av1=f, pix_fmt=pf)
+    # the probe is tagged with the header's colour description, as the rebuild's encode is with ffprobe's reading of
+    # it: a sequence of our own keeps its header, which must say the same (av1_own_why)
+    tags = {k: str(c) for k, c in zip(("primaries", "trc", "space"), f["color"]) if c != 2}
+    v = dict(w=vt["w"], h=vt["h"], fps=24, hdr={}, av1=f, pix_fmt=pf, range="pc" if f.get("color_range") else "tv", **tags)
     # with CPU encodes off the GPU's AV1 encoders are the only tries: one that opens this picture format and
     # whose header the probe finds equal (film grain, a tool its hardware lacks) is the one the rebuild takes
     tries = AV1_CPU if cpu_encode() else [(g, None) for g in av1_gpu_encs(pf)]
