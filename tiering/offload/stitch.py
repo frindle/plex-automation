@@ -1315,6 +1315,9 @@ def _rbsp(nal: bytes) -> bytes:
     return nal[1:].replace(b"\x00\x00\x03", b"\x00\x00")
 
 
+H264_HIGH = (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135)  # profiles whose SPS carries chroma and depth
+
+
 def h264_sps_info(sps: bytes) -> dict:
     """profile, level, sps_id and (when no scaling matrix) the reference frame count, the frame number and order
     count widths, frame_mbs_only and the VUI's max_num_reorder_frames ("reorder": None without that restriction)"""
@@ -1323,7 +1326,7 @@ def h264_sps_info(sps: bytes) -> dict:
     try:
         r = Bits(b[3:])
         info["sps_id"] = r.ue()
-        if b[0] in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+        if b[0] in H264_HIGH:
             info["chroma"] = r.ue()
             if info["chroma"] == 3:
                 r.u(1)
@@ -1373,6 +1376,7 @@ def _h264_vui_reorder(r: Bits):
     if r.u(1):  # timing
         r.u(65)
     hrd = 0
+    r.hrd_at = r.i
     for _ in range(2):  # NAL then VCL HRD parameters
         if r.u(1):
             hrd = 1
@@ -1385,6 +1389,7 @@ def _h264_vui_reorder(r: Bits):
             r.u(20)
     if hrd:
         r.u(1)
+    r.hrd, r.ps_at = hrd, r.i  # fake_il_sps sets the flag at ps_at
     r.u(1)  # pic_struct_present
     if not r.u(1):
         return None
@@ -1619,6 +1624,185 @@ def set_ids(codec: str, data: bytes, n: int, ids) -> bytes:
     for x in split_nals(data, n):
         y = set_nal_ids(codec, x, ids)
         out += [] if y is None else y if isinstance(y, list) else [y]
+    return length_prefixed(out, n)
+
+
+# ---------------------------------------------------------------- fake-interlaced H.264
+# Arrow Lake Quick Sync encodes no field or MBAFF pictures (lab 2416: h264_qsv and mpeg2_qsv refuse +ildct+ilme,
+# h264_vaapi ignores it, hevc_qsv is progressive only). x264's --fake-interlaced is the way round: each woven
+# frame, as decoded, is coded as a progressive frame picture and the stream says it is interlaced. Ours gets an
+# SPS with frame_mbs_only_flag 0 and mb_adaptive_frame_field_flag 0 (the original's is usually MBAFF, so a frame
+# coded without MBAFF cannot decode under it: our own SPS id, see pick_ps_ids), a field_pic_flag of 0 in every
+# slice header, VUI pic_struct_present_flag 1 and a picture timing SEI with pic_struct 3 or 4 per picture.
+
+def fake_il_order(sp: dict, field_order):
+    """True (top field displayed first) or False (bottom first) when a stretch of an original with SPS info sp
+    and ffprobe field_order is to be marked interlaced; None for a frame_mbs_only original or progressive content"""
+    if sp.get("frame_mbs_only", 1):
+        return None
+    return {"tt": True, "bt": True, "bb": False, "tb": False}.get(field_order)
+
+
+def fake_il_sps(nal: bytes) -> bytes:
+    """a progressive SPS (frame_mbs_only 1, no scaling matrix; an HRD is dropped) as a frame_mbs_only 0, not MBAFF one of the
+    same pictures: the map unit rows halve (one per field pair), the bottom and top crop is in units of 4 rows, and
+    the VUI says pic_struct_present_flag 1"""
+    rb = _unesc(nal[1:])
+    try:
+        r = Bits(rb)
+        prof = r.u(8)
+        r.u(16)
+        r.ue()
+        if prof in H264_HIGH:
+            if r.ue() == 3:
+                r.u(1)
+            r.ue()
+            r.ue()
+            r.u(1)
+            if r.u(1):
+                raise ToolError("our SPS has a scaling matrix")
+        r.ue()
+        poc = r.ue()
+        if poc == 0:
+            r.ue()
+        elif poc == 1:
+            raise ToolError("our SPS has picture order count type 1")
+        r.ue()
+        r.u(1)
+        r.ue()
+        h_lo = r.i
+        h = r.ue()
+        h_hi = fm_lo = r.i
+        if r.u(1) != 1 or h % 2 == 0:
+            raise ToolError("our SPS is not frame_mbs_only with an even number of macroblock rows")
+        if not r.u(1):
+            raise ToolError("our SPS has direct_8x8_inference_flag 0")
+        edits = []
+        if r.u(1):
+            c_lo = [r.i]
+            c = [r.ue() for _ in range(4)]
+            c_lo += [r.i]
+            if c[2] % 2 or c[3] % 2:
+                raise ToolError("our SPS crops an odd number of 2-row units")
+            edits.append((c_lo[0], c_lo[1], [_ue(c[0]), _ue(c[1]), _ue(c[2] // 2), _ue(c[3] // 2)]))
+        vui_at = r.i
+        if r.u(1):
+            _h264_vui_reorder(r)
+            # an HRD goes (decoding needs none, and the timing SEI would carry its delays): both flags 0
+            vui = (r.hrd_at, r.ps_at + 1, [(0, 1), (0, 1), (1, 1)])
+        else:
+            vui = (vui_at, vui_at + 1, [(1, 1), (0, 7), (1, 1), (0, 1)])  # no optional field but pic_struct_present
+    except (IndexError, ValueError):
+        raise ToolError("our SPS cannot be read") from None
+    edits += [vui, (fm_lo, fm_lo + 1, [(0, 1), (0, 1)]), (h_lo, h_hi, [_ue((h + 1) // 2 - 1)])]  
+    for lo, hi, new in sorted(edits, key=lambda e: -e[0]):
+        rb = _splice_bits(rb, lo, hi, new)
+    return nal[:1] + _esc(rb)
+
+
+def fake_il_pps(nal: bytes) -> dict:
+    """the PPS fields a slice header is read with"""
+    try:
+        r = Bits(_unesc(nal[1:]))
+        r.ue()
+        r.ue()
+        f = {"cabac": r.u(1), "bottom_poc": r.u(1)}
+        if r.ue():
+            raise ToolError("our PPS has slice groups")
+        r.ue()
+        r.ue()
+        f["weighted"], f["bipred"] = r.u(1), r.u(2)
+        r.se()
+        r.se()
+        r.se()
+        f["dbk"] = r.u(1)
+        r.u(1)
+        f["redundant"] = r.u(1)
+        return f
+    except (IndexError, ValueError):
+        raise ToolError("our PPS cannot be read") from None
+
+
+def fake_il_slice(nal: bytes, sps: dict, pps: dict) -> bytes:
+    """a slice NAL with field_pic_flag 0 added behind its frame_num (7.3.3). The bits behind move by one; a CABAC
+    slice's data starts on a byte boundary, so its alignment bits are laid anew"""
+    rb = _unesc(nal[1:])
+    idr, ref = nal[0] & 0x1F == 5, nal[0] >> 5 & 3
+    try:
+        r = Bits(rb)
+        r.ue()
+        k = r.ue() % 5  # 0 P, 1 B, 2 I, 3 SP, 4 SI
+        r.ue()
+        r.u(sps["fn_bits"])
+        ins = r.i
+        if idr:
+            r.ue()
+        if sps["poc_type"] == 0:
+            r.u(sps["poc_bits"])
+            if pps["bottom_poc"]:
+                r.se()
+        elif sps["poc_type"] != 2:
+            raise ToolError("our slice's picture order count type is not read")
+        if pps["redundant"]:
+            r.ue()
+        if k == 1:
+            r.u(1)
+        if k in (0, 1, 3) and r.u(1):  # num_ref_idx_active_override
+            r.ue()
+            if k == 1:
+                r.ue()
+        for _ in range(2 if k == 1 else 1 if k in (0, 3) else 0):  # ref_pic_list_modification
+            if r.u(1):
+                while r.ue() != 3:
+                    r.ue()
+        if (pps["weighted"] and k in (0, 3)) or (pps["bipred"] == 1 and k == 1):
+            raise ToolError("our slice has a prediction weight table")
+        if ref:  # dec_ref_pic_marking
+            if idr:
+                r.u(2)
+            elif r.u(1):
+                while (op := r.ue()) != 0:
+                    if op in (1, 3):
+                        r.ue()
+                    if op in (2, 3, 6):
+                        r.ue()
+                    if op == 4:
+                        r.ue()
+        if pps["cabac"] and k in (0, 1, 3):
+            r.ue()
+        r.se()
+        if pps["dbk"] and r.ue() != 1:
+            r.se()
+            r.se()
+        end = r.i
+        if end > len(rb) * 8:
+            raise IndexError
+    except (IndexError, ValueError):
+        raise ToolError("our slice header cannot be read") from None
+    if not pps["cabac"]:
+        return nal[:1] + _esc(_splice_bits(rb, ins, ins, [(0, 1)]))
+    d = (end + 7) // 8
+    head = int.from_bytes(rb[:d], "big") >> (d * 8 - end)
+    low = end - ins
+    head = head >> low << (low + 1) | head & ((1 << low) - 1)
+    pad = -(end + 1) % 8
+    head = head << pad | (1 << pad) - 1
+    return nal[:1] + _esc(head.to_bytes((end + 1 + pad) // 8, "big") + rb[d:])
+
+
+def fake_il_au(data: bytes, n: int, sps: dict, pps: dict, tff: bool) -> bytes:
+    """a length-prefixed access unit with fake_il_slice on its slices and the picture timing SEI (pic_struct 3 top
+    field first, 4 bottom first; two clock timestamp flags, 0) in front of the first"""
+    sei = bytes([0x06, 0x01, 0x01, 0x32 if tff else 0x42, 0x80])
+    out, first = [], True
+    for x in split_nals(data, n):
+        if x and x[0] & 0x1F == 6:  # the encoder's own SEI (buffering period, timing) belongs to its HRD
+            continue
+        if x and x[0] & 0x1F in (1, 5):
+            out += [sei] * first
+            first = False
+            x = fake_il_slice(x, sps, pps)
+        out.append(x)
     return length_prefixed(out, n)
 
 
@@ -2802,7 +2986,7 @@ def video_filter(v):
     """fps and our picture size; a donor of another size or HDR adds donor_fit's filters around them"""
     w, h = v.get("fit") or (v["w"], v["h"])
     core = "fps=%s,scale=%d:%d:flags=lanczos" % (v["fps"], w, h)
-    return ",".join(x for x in (v.get("pre_vf"), core, v.get("post_vf")) if x)
+    return ",".join(x for x in ("setfield=mode=prog" * (v.get("fake_il") is not None), v.get("pre_vf"), core, v.get("post_vf")) if x)
 
 
 GPU_FLOOR_SMALL = "scale_vaapi=w=32:h=18"  # the driver refuses below 32 wide in the 12-20 lab; a lab picks the smallest it takes
@@ -2844,7 +3028,7 @@ def gpu_video_filter(v, pf):
     tags = "setparams=color_primaries=%s:color_trc=%s:colorspace=%s:range=%s" % tuple(
         v.get(k) if v.get(k) not in (None, "unknown") else d for k, d in
         (("primaries", "bt709"), ("trc", "bt709"), ("space", "bt709"), ("range", "tv")))
-    return ",".join(["hwupload"] + pre + ["fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
+    return ",".join(["hwupload"] + ["setfield=mode=prog"] * (v.get("fake_il") is not None) + pre + ["fps=%s" % v["fps"], "scale_vaapi=w=%d:h=%d:format=%s" % (w, h, "p010" if tone else fmt)]
                     + post + ["hwmap=derive_device=qsv", "format=qsv"] + (["vpp_qsv=format=%s:tonemap=1" % fmt, tags] if tone else []))
 
 
@@ -3795,6 +3979,11 @@ def plan(a, rep, work):
             rep.get("donor") or {}).get("tonemap"):
         rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
             rv.get("color_transfer"), ovs.get("color_transfer")))
+    if enc == "h264_qsv":  # Quick Sync has no field coding: an interlaced original's stretch is faked (fake_il_sps)
+        v["fake_il"] = fake_il_order(h264_sps_info(next((n for n in pv["nals"] if n and n[0] & 0x1F == 7), b"\0\0\0\0")),
+                                     ovs.get("field_order"))
+        if v["fake_il"] is not None:
+            strat[vtn]["notes"].append("marked interlaced (%s field first), each frame coded as a frame picture" % ("top" if v["fake_il"] else "bottom"))
     ps_identical = None
     sps_id = None
     sps_shared = None  # HEVC: whether the stretch decodes with the original's SPS (see SPS_SAME)
@@ -4072,8 +4261,15 @@ def vpackets(S, path, slots):
         new_t = retime([round(x[0] * 1e6) for x in vs], slots)
         return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
     ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
+    il = getattr(S, "v", {}).get("fake_il")
+    conv = lambda data: convert_nal_length(data, ours["nal_len"], S.nal_len)  # noqa: E731
+    if il is not None:  # fake-interlaced: our SPS and every picture say interlaced
+        sps = next(x for x in ours["nals"] if x[0] & 0x1F == 7)
+        sp, pp = h264_sps_info(sps), fake_il_pps(next(x for x in ours["nals"] if x[0] & 0x1F == 8))
+        ours["nals"] = [fake_il_sps(x) if x is sps else x for x in ours["nals"]]
+        conv = lambda data: fake_il_au(convert_nal_length(data, ours["nal_len"], S.nal_len), S.nal_len, sp, pp, il)  # noqa: E731
     pre = S.keep_ps + set_ids(S.vt["codec"], length_prefixed(ours["nals"], S.nal_len), S.nal_len, S.pid)
-    vs = [(ts_, key, set_ids(S.vt["codec"], convert_nal_length(data, ours["nal_len"], S.nal_len), S.nal_len, S.pid))
+    vs = [(ts_, key, set_ids(S.vt["codec"], conv(data), S.nal_len, S.pid))
           for tr, ts_, key, data, _d in pk if tr == m2.vtrack]
     if getattr(S, "meta", None):
         vs = [(t_, key, add_meta(data, S.nal_len, S.meta)) for t_, key, data in vs]
