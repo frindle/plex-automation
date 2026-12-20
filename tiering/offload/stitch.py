@@ -605,6 +605,7 @@ class MkvLayout:
     """Matroska container layer: header, tracks, cues, cluster reading, cluster packing."""
 
     def __init__(self, path):
+        self.path = path
         self.f, self.size = _open_ro(path)
         head = self.f.read(64)
         if head[4:8] in (b"ftyp", b"moov", b"mdat"):
@@ -4297,6 +4298,16 @@ def _is_av1_dolby_or_plus(p):
     return p[:4] in (AV1_DV, AV1_HDR10P)
 
 
+def _mkv_start(m):
+    """format start_time (s) of a Matroska donor; 0 for any other layout or when ffprobe cannot read it (the old behaviour)"""
+    if not isinstance(m, MkvLayout):
+        return 0.0
+    try:
+        return float(ffprobe_json(m.path, "-show_entries", "format=start_time").get("format", {}).get("start_time") or 0)
+    except Exception:  # shortcut: any probe failure means 0, the old behaviour; upgrade if donors with unprobeable starts show up
+        return 0.0
+
+
 def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU", av1=False):
     """{key: the donor's NAL (pick) of the picture shown at that time} for a stretch whose pictures each take the
     donor's own. m: the donor's MkvLayout (the original itself when it is readable); want: {key: the picture's time
@@ -4308,7 +4319,9 @@ def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU", av1=False):
     if vt["codec"] != ("V_AV1" if av1 else "V_MPEGH/ISO/HEVC"):
         raise Refuse("a stretch with per-picture %s needs a %s donor" % (what, "AV1" if av1 else "HEVC"))
     n, sc = (0 if av1 else parse_cp(vt["codec"], vt["private"])["nal_len"]), m.scale / NS
-    cues = [(t * sc, p) for t, p in m.vcues()]
+    # ffmpeg's -ss (our decode) counts from the donor's start_time; Matroska block times do not. An Mp4Layout already shifts.
+    st = _mkv_start(m)
+    cues = [(t * sc - st, p) for t, p in m.vcues()]
     lo, hi = min(want.values()), max(want.values())
     i0 = max([i for i, (t, _p) in enumerate(cues) if t <= lo - 1.0] or [0])
     i1 = next((i for i, (t, _p) in enumerate(cues) if t > hi + 1.0), None)
@@ -4321,11 +4334,11 @@ def donor_rpus(m, want, pick=_is_rpu, what="Dolby Vision RPU", av1=False):
                 except ValueError:
                     r = []
                 if r:
-                    found[t * sc] = b"".join(r)
+                    found[t * sc - st] = b"".join(r)
             elif tr == m.vtrack:
                 r = [x for x in split_nals(d, n) if pick(x)]
                 if r:
-                    found[t * sc] = bytes(r[-1])
+                    found[t * sc - st] = bytes(r[-1])
     ts = sorted(found)
     tol = 0.45 * statistics.median(b - a for a, b in zip(ts, ts[1:])) if len(ts) > 1 else 0.0
     out, bad = {}, 0

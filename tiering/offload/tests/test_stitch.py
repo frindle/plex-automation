@@ -2287,6 +2287,19 @@ def test_donor_rpus_are_matched_by_display_time_with_the_donors_offset(tmp_path)
         st.donor_rpus(None, {1: 2.0})
 
 
+def test_donor_rpus_of_a_matroska_donor_are_in_ffmpegs_seek_space(tmp_path, monkeypatch):
+    p = str(tmp_path / "d.mkv")
+    make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 5, 0) + _track(2, 2, "A_EAC3", ch=6),
+             vdata=st.length_prefixed([SLICE, RPU], 4))
+    monkeypatch.setattr(st, "ffprobe_json", lambda path, *a: {"format": {"start_time": "100.0"}})  # a -copyts window
+    m = st.MkvLayout(p)
+    try:
+        # ffmpeg -ss counts from start_time: the donor's pictures at 2 s and 4 s are at -98 s and -96 s there
+        assert st.donor_rpus(m, {1500: -98.0, 3500: -96.0}) == {1500: RPU, 3500: RPU}
+    finally:
+        m.f.close()
+
+
 def test_vpackets_puts_each_pictures_own_rpu_last_in_its_access_unit(monkeypatch):
     from types import SimpleNamespace
     hvcc = bytes(21) + bytes([3, 0])
