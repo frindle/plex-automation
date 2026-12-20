@@ -55,6 +55,7 @@ import blake3
 
 from . import ops
 from . import probe as probe_mod
+from . import sha256resume
 from .newznab import nzb_named_resolution
 from . import qualify
 from . import state as st
@@ -964,6 +965,10 @@ HASH_RECHECK_CHUNKS = 256  # the row's state is read again this often (1 GiB) wh
 # Waits before each new read of a chunk whose read raised (AltMount closed the stream early: an
 # IncompleteRead). Seen live: one such fault 10 GB in stopped the build, which starts again at 0.
 HASH_READ_PAUSES = (2.0, 10.0, 30.0)
+# A hash build's progress (offset, chunk digests, SHA-256 midstate) is kept per release, not per
+# swap: a rollback leaves it, so the next try reads on from there instead of from byte 0.
+HASHCK = "substitute_hashck:"
+HASHCK_TTL_S = 7 * 24 * 3600.0
 
 
 class _ReadFault(Exception):
@@ -1799,16 +1804,43 @@ def _hash_build(db, nid, d, stop, out):
     head, tail, cs = int(row["head_len"]), int(row["tail_len"]), ops.CHUNK_SIZE
     mid_end = size - tail
     sums, off = [], head
-    sha = hashlib.sha256()
+    sha = sha256resume.new()
+    ck_key = HASHCK + hashlib.sha256(
+        f"{remote}\0{size}\0{row['head_b3']}\0{row['tail_b3']}".encode()).hexdigest()[:40]
+    ck = st.kv_get(db, ck_key)
     try:
-        _stub_part(row["stub_path"], 0, head, row["head_b3"], sha, "head")
-        checked = 0
+        blob = bytes.fromhex(ck["sums"]) if isinstance(ck, dict) else b""
+        sha2 = sha256resume.new(bytes.fromhex(ck["sha"])) if blob else None
+        if (sha2 is not None and (ck["remote"], ck["size"], ck["head_b3"], ck["tail_b3"])
+                == (remote, size, row["head_b3"], row["tail_b3"]) and ck["off"] == head + len(blob) // 32 * cs
+                and len(blob) % 32 == 0 and head < ck["off"] <= mid_end):
+            sums, off, sha = [blob[i:i + 32] for i in range(0, len(blob), 32)], ck["off"], sha2
+            log.info("%s: substitute hash build resumes at %d", nid, off)
+    except (KeyError, TypeError, ValueError):
+        pass  # an unreadable checkpoint is no checkpoint
+
+    def save():
+        if sha.state() is None or not sums:
+            return
+        now = time.time()
+        for k, v in st.kv_list(db, HASHCK).items():
+            if now - float((v or {}).get("ts") or 0) > HASHCK_TTL_S:
+                st.kv_del(db, HASHCK + k)
+        st.kv_set(db, ck_key, {"remote": remote, "size": size, "head_b3": row["head_b3"],
+                               "tail_b3": row["tail_b3"], "off": off, "ts": now,
+                               "sums": b"".join(sums).hex(), "sha": sha.state().hex()})
+    try:
+        if off == head:  # a resumed build already has the head in its SHA state
+            _stub_part(row["stub_path"], 0, head, row["head_b3"], sha, "head")
+        checked = len(sums)
         while off < mid_end:
             if STOP.is_set() or (stop is not None and stop.is_set()):
+                save()
                 out["kind"] = "stop"
                 return False
             if len(sums) - checked >= HASH_RECHECK_CHUNKS:
                 checked = len(sums)
+                save()
                 if d.plex_idle is not None and not d.plex_idle():
                     out["kind"] = "busy"
                     return None  # a viewer came: the swap waits, no try is used
@@ -1829,6 +1861,10 @@ def _hash_build(db, nid, d, stop, out):
     except Exception as e:  # noqa: BLE001
         log.error("%s: substitute hash build stopped: %s", nid, e)
         out["kind"] = "fault" if isinstance(e, _ReadFault) else "proof"
+        if out["kind"] == "proof":
+            st.kv_del(db, ck_key)  # the release itself is bad: its progress is worth nothing
+        else:
+            save()
         st.log_event(db, nid, "substitute_hash_failed", {"reason": str(e)[:200], "offset": off})
         return False
     blob = b"".join(sums)
@@ -1856,6 +1892,7 @@ def _hash_build(db, nid, d, stop, out):
     if u:
         with db:
             db.execute("UPDATE files SET updated_ts=? WHERE id=?", (time.time(), u["old"]))
+    st.kv_del(db, ck_key)
     log.info("%s: substitute hash build done (%d chunks)", nid, len(sums))
     return True
 
