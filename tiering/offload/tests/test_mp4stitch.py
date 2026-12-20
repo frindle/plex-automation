@@ -603,3 +603,94 @@ def test_a_gpu_gop_is_fitted_with_one_qp_per_type_and_its_pictures_are_the_slots
     assert [len(b) for b in out] == lay.sizes and rep["frozen"] == 0
     assert seen[0][1:] == (3, True) and rep["passes"] > 1 and seen[-1][0]["P"] > seen[0][0]["P"]
     assert all(set(t) == {"I", "P", "B"} for t, _b, _p in seen)
+
+
+# ---- qsvenc (oneVPL in encoded order): every picture's type, place and QP forced, so irregular GOPs too
+
+def test_qsvenc_frame_list_is_the_decode_order_with_each_frames_own_qp():
+    ranks = [0, 4, 2, 1, 3, 6, 5]  # a mini-GOP of 2 after one of 4
+    D = list(range(7))
+    rank, ty = m4.frame_types(_lay(ranks), D)
+    assert m4._qsv_list(D, rank, ty, {r: 20 + r for r in range(7)}) == [
+        "0 I 20\n", "4 P 24\n", "2 B 22\n", "1 b 21\n", "3 b 23\n", "6 P 26\n", "5 B 25\n"]
+    assert (m4._reorder(ranks), m4._reorder([0, 3, 1, 2]), m4._reorder([0, 1, 2]), m4._reorder([])) == (2, 1, 0, 0)
+
+
+def test_with_qsvenc_the_gpu_gate_takes_irregular_gops_but_no_leading_pictures(monkeypatch):
+    def lay(cts):
+        return SimpleNamespace(cts=cts, offs=cts, sync=[0], syncset={0})
+    monkeypatch.setattr(m4.shutil, "which", lambda name: None)  # the image without it: the regular-GOP rule stays
+    assert "Quick Sync cannot make" in m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 6, 5]), 0)
+    assert m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 8, 6, 5, 7]), 0) is None
+    monkeypatch.setattr(m4.shutil, "which", lambda name: "/usr/local/bin/" + name)
+    assert m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 6, 5]), 0) is None
+    assert m4._gpu_gop_why(lay([0, 4, 2, 1, 3, 8, 6, 5, 7]), 0) is None
+    assert "before their sync sample" in m4._gpu_gop_why(lay([2, 0, 1, 5, 3, 4]), 0)
+
+
+def test_qsvenc_command_names_the_codec_the_node_the_structure_and_colour_code_points(monkeypatch):
+    monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD129")
+    S = SimpleNamespace(v={"pix_fmt": "yuv420p10le", "primaries": "bt2020", "trc": "smpte2084", "space": "unknown", "range": "tv"},
+                        vt={"codec": m4.HEVC})
+    assert m4._qsvenc_cmd(S, "g0.qp", "g0.hevc", 3, 2) == [
+        "qsvenc", "g0.qp", "g0.hevc", "codec=hevc", "dev=/dev/dri/renderD129", "bf=3", "reorder=2", "prim=9", "trc=16", "range=0"]
+    S = SimpleNamespace(v={"pix_fmt": "yuv420p"}, vt={"codec": m4.AVC})
+    assert m4._qsvenc_cmd(S, "l", "o", 0, 0)[3:] == ["codec=avc", "dev=/dev/dri/renderD129", "bf=0", "reorder=0"]
+
+
+def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp(tmp_path, monkeypatch):
+    import threading
+    ranks = [0, 4, 2, 1, 3, 6, 5]  # ffmpeg's Quick Sync encoder cannot order this
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[300, 220, 160, 100, 80, 220, 160], timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"", gpu=True,
+                        qsv=(3, 2))
+    seen, checked = [], []
+    monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder: [lst, es, bf, reorder])
+    monkeypatch.setattr(m4, "_enc_cmd_gpu", lambda *a: pytest.fail("ffmpeg's encoder is not run when qsvenc is there"))
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda aus, codec, kinds, *a: checked.append((kinds, a)))
+    monkeypatch.setattr(m4, "_display_seq", lambda *a: pytest.fail("a GPU encode is never decoded on the CPU"))
+
+    def run_pair(dec, enc, n, frozen, grey, bps, err, pick=None, pre=0):
+        rows = [x.split() for x in open(enc[0])]
+        seen.append((rows, enc[2:]))
+        with open(enc[1], "wb") as f:
+            for _r, t, q in rows:
+                f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * round(400 * 2 ** (-(int(q) - 26) / 6)))
+    monkeypatch.setattr(m4, "_run_pair", run_pair)
+    out, _rep = m4._encode_gop(S, 0)
+    assert [len(b) for b in out] == lay.sizes
+    assert [(int(r), t) for r, t, _q in seen[0][0]] == list(zip(ranks, "IPBbbPB")) and seen[0][1] == [3, 2]
+    q = {int(r): int(x) for r, _t, x in seen[-1][0]}
+    assert q[3] > q[1]  # two b frames of one mini-GOP, each at its own QP: no QP shared by a type
+    assert checked == [(list("IPBbbPB"), (ranks, 2))]
+    S.qsv = None
+    with pytest.raises(st.ToolError, match="Quick Sync cannot make"):
+        m4._encode_gop(S, 0)
+
+
+@pytest.mark.parametrize("codec,enc", [
+    (m4.AVC, ["-c:v", "libx264", "-bf", "3", "-b-pyramid", "normal", "-sc_threshold", "0", "-g", "1000", "-f", "h264"]),
+    (m4.HEVC, ["-c:v", "libx265", "-x265-params", "bframes=3:b-pyramid=1:scenecut=0:keyint=1000:log-level=none", "-f", "hevc"])])
+def test_the_display_order_is_read_back_from_a_real_streams_order_counts(tmp_path, codec, enc):
+    es = str(tmp_path / "a.es")
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=24:d=13", "-pix_fmt", "yuv420p"]
+                       + enc + [es], capture_output=True)
+    if r.returncode:
+        pytest.skip("encoder missing: %s" % r.stderr[-100:])
+    aus = m4._split_aus(open(es, "rb").read(), codec)
+    seq = m4._display_seq(es, aus)  # ffmpeg's decode: the access unit shown at each place
+    n = len(aus)
+    assert sorted(seq) == list(range(n)) and n > 300  # long enough for the order counts' low bits to wrap
+    ranks = [seq.index(j) for j in range(n)]
+    D = list(range(n))
+    rank, ty = m4.frame_types(_lay(ranks), D)
+    kinds = [ty[rank[i]] for i in D]
+    depth = m4._reorder(ranks)
+    assert depth == 2 and m4._order_why(aus, codec, kinds, ranks, depth) is None
+    assert "holds back" in m4._order_why(aus, codec, kinds, ranks, 9)
+    swapped = ranks[:8] + [ranks[9], ranks[8]] + ranks[10:]
+    assert "display order" in m4._order_why(aus, codec, kinds, swapped, depth)
+    assert "access unit 0 is a reference picture" in m4._order_why(aus, codec, ["b"] * n, ranks, depth)
+    assert "cannot be read" in m4._order_why([([], a[1], a[2]) for a in aus], codec, kinds, ranks, depth)

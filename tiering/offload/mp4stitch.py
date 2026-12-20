@@ -3,7 +3,8 @@
 A viewer's player holds the original's moov: every video sample keeps its offset, its size, its decode
 and display time. So the rebuild re-encodes the stretch's pictures from another release into exactly
 the original's slots: the same frame order (each GOP from a sync sample to the next one is one IDR
-encode whose frame types follow the original's, forced with the x264/x265 command line's qpfile), each
+encode whose frame types follow the original's, forced with the x264/x265 command line's qpfile, or with CPU
+encodes off with qsvenc's frame list on Quick Sync), each
 frame no bigger than its slot (the QP raised frame by frame until it fits) and padded to it with a
 filler NAL. Everything else in the punched range (sound, subtitles, boxes) the offload kept byte for
 byte beside the stub (subkeep.KeepTap); the rebuild puts it back unchanged.
@@ -15,6 +16,7 @@ import concurrent.futures as cf
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import threading
@@ -438,15 +440,25 @@ def _qsv_mode(n, bf, got):
     return None
 
 
+def _reorder(got):
+    """the reorder depth of a decode order (display ranks): the most frames decoded before one that shows after them"""
+    return max((sum(1 for x in got[:j] if x > r) for j, r in enumerate(got)), default=0)
+
+
 def _gpu_gop_why(m, k):
-    """why Quick Sync could not code GOP k in the original's frame order, or None. It takes no per-frame types:
-    only IDR first, a fixed number of B frames and an optional pyramid, so only a GOP that is regular passes."""
-    # shortcut: adaptive-B GOPs (x264 b-adapt, most HandBrake files) and leading pictures stay local; a C driver
-    # on the oneVPL API (per-frame FrameType) would take them
+    """why Quick Sync could not code GOP k in the original's frame order, or None. qsvenc (oneVPL in encoded order)
+    takes every picture's type and place, so with it only leading pictures stop a GOP. Without it ffmpeg's encoder
+    takes no per-frame types: only IDR first, a fixed number of B frames and an optional pyramid, so only a GOP
+    that is regular passes."""
+    # shortcut: leading pictures stay local with qsvenc too (the runtime counts picture order up from the IDR), and
+    # so do the orders _gop_why refuses for x264 (a B after its b frames, deeper pyramids): pictures nothing refers
+    # to would wait in a DPB the encoder's SPS sizes for its own pyramid. Upgrade with a lab on those orders
     n = len(m.offs)
     s = m.sync[k]
     D = list(range(s, m.sync[k + 1] if k + 1 < len(m.sync) else n))
     rank, ty = frame_types(m, D)
+    if shutil.which("qsvenc"):
+        return "pictures shown before their sync sample, which Quick Sync cannot code" if rank[s] else None
     got = [rank[i] for i in D]
     if _qsv_mode(len(D), _longest_run(ty), got) is None:
         return "a frame order Quick Sync cannot make (%d frames, up to %d B in a row)" % (len(D), _longest_run(ty))
@@ -541,6 +553,12 @@ PRIM = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film", "bt2020"
 TRC = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear", "bt2020-10", "bt2020-12", "smpte2084",
        "arib-std-b67"}
 MATRIX = {"bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "bt2020nc", "bt2020c"}
+# the H.273 code points of ffprobe's colour names: qsvenc takes numbers (ffmpeg, the names)
+CP = {"prim": {"bt709": 1, "bt470m": 4, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7, "film": 8, "bt2020": 9},
+      "trc": {"bt709": 1, "gamma22": 4, "bt470m": 4, "gamma28": 5, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7, "linear": 8,
+              "bt2020-10": 14, "bt2020-12": 15, "smpte2084": 16, "arib-std-b67": 18},
+      "matrix": {"bt709": 1, "fcc": 4, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7, "bt2020nc": 9, "bt2020c": 10},
+      "range": {"tv": 0, "pc": 1}}
 
 
 def _clock(path, lay, i):
@@ -626,6 +644,22 @@ def _enc_cmd_gpu(S, tq, out, bf, pyr):
     return cmd + ["-f", "hevc" if S.vt["codec"] == HEVC else "h264", out]
 
 
+def _qsv_list(D, rank, ty, qp):
+    """qsvenc's frame list: a line a picture in decode order, its display rank, type and own QP"""
+    return ["%d %s %d\n" % (rank[i], ty[rank[i]], qp[rank[i]]) for i in D]
+
+
+def _qsvenc_cmd(S, lst, out, bf, reorder):
+    """qsvenc on a y4m stdin: the list's decode order, types and per-frame QPs; bf and reorder (the stretch's longest
+    B run and reorder depth) size the SPS it writes"""
+    cmd = ["qsvenc", lst, out, "codec=%s" % ("hevc" if S.vt["codec"] == HEVC else "avc"), "dev=%s" % sx.intel_node(),
+           "bf=%d" % bf, "reorder=%d" % reorder]
+    for key, k in (("prim", "primaries"), ("trc", "trc"), ("matrix", "space"), ("range", "range")):
+        if S.v.get(k) in CP[key]:
+            cmd.append("%s=%d" % (key, CP[key][S.v[k]]))
+    return cmd
+
+
 def _sync_type_qp(qp, ty, frozen):
     """{I, P, B: QP} for a GPU pass: the highest QP any live frame of the type has, and every such frame at it
     (b joins B): the encoder cannot code one frame at another QP than its type's"""
@@ -640,20 +674,81 @@ def _sync_type_qp(qp, ty, frozen):
     return tq
 
 
-def _gpu_aus_why(aus, codec, kinds):
-    """why Quick Sync's access units are not the original's coded pictures (kinds: I, P or B of each, decode order), or None.
-    H.264 only reads each first slice's type; HEVC's GPB slices say nothing, so there only the count and the IDR are checked"""
-    # shortcut: the display order is not read back (no POC parse, no decode); a lab PSNR is the proof, upgrade with a POC check
+def _gpu_aus_why(aus, codec, kinds, ranks=None, reorder=0):
+    """why Quick Sync's access units are not the original's coded pictures (kinds: I, P, B or b of each, decode order), or None.
+    H.264 reads each first slice's type; HEVC's GPB slices say nothing of theirs. With ranks (qsvenc: each picture's
+    display rank) the display order is read back too (_order_why)"""
+    # shortcut: ffmpeg's encodes (no ranks) are not read back for their display order; a lab PSNR is their proof
     if not aus[0][1] or _ps_type(codec, aus[0][1][0]) not in (5, 19, 20):
         return "the encode does not open with an IDR picture"
-    if codec == HEVC:
-        return None
-    for j, (_ps, nals, _p) in enumerate(aus):
+    for j, (_ps, nals, _p) in enumerate(aus if codec == AVC else ()):
         r = sx.Bits(sx._unesc(nals[0][1:12]))
         r.ue()
         got = "PBI??"[r.ue() % 5] if j else "I"
         if got != ("B" if kinds[j] == "b" else kinds[j]) and not (j and kinds[j] == "P" and got == "B"):
             return "access unit %d is a %s picture, the original's is %s" % (j, got, kinds[j])
+    return _order_why(aus, codec, kinds, ranks, reorder) if ranks else None
+
+
+def _order_why(aus, codec, kinds, ranks, reorder):
+    """why a decoder would not show the encode's pictures in the display order ranks (of each, decode order), or
+    None: the SPS must hold back at least reorder frames, the pictures' order counts (first slice headers) must rise
+    with the ranks, and a b must be a picture nothing refers to (a dropped one then leaves no hole)"""
+    try:
+        sps = next(x for x in aus[0][0] if _ps_type(codec, x) == SPS[codec])
+        if codec == AVC:
+            f = sx.h264_sps_info(sps)
+            if f.get("poc_type") != 0 or not f.get("frame_mbs_only"):
+                return "the encode's SPS has no frame order counts to read"
+            depth, bits = f.get("reorder"), f["poc_bits"]
+        else:
+            f = sx.hevc_sps_fields(sps)
+            depth, bits = f["reorder"], f["log2_max_poc_lsb"]
+            p = sx.Bits(sx._unesc(next(x for x in aus[0][0] if _ps_type(codec, x) == 34)[2:]))
+            p.ue()
+            p.ue()
+            p.u(1)
+            out_flag, extra = p.u(1), p.u(3)
+        if depth is None or depth < reorder:
+            return "the encode's SPS holds back %s frames, the order needs %d" % (depth, reorder)
+        poc, pm, pl, top = [], 0, 0, 1 << bits
+        for j, (_ps, nals, _p) in enumerate(aus):
+            h = nals[0]
+            t = _ps_type(codec, h)
+            if codec == AVC:
+                r = sx.Bits(sx._unesc(h[1:40]))
+                r.ue()
+                r.ue()
+                r.ue()
+                r.u(f["fn_bits"])
+                if t == 5:
+                    r.ue()
+                idr, ref, lsb = t == 5, bool(h[0] & 0x60), r.u(bits)
+                anchor = ref
+            else:
+                r = sx.Bits(sx._unesc(h[2:40]))
+                r.u(1)
+                if 16 <= t <= 23:
+                    r.u(1)
+                r.ue()
+                r.u(extra)
+                r.ue()
+                r.u(out_flag)
+                idr, ref = t in (19, 20), t >= 16 or bool(t & 1)
+                lsb = 0 if idr else r.u(bits)
+                anchor = ref and h[1] & 7 == 1 and t not in (6, 7, 8, 9)  # the standard's prevTid0Pic
+            if kinds[j] == "b" and ref:
+                return "access unit %d is a reference picture, the original's is not" % j
+            if idr:
+                pm = pl = 0
+            msb = pm + top if lsb < pl and pl - lsb >= top // 2 else pm - top if lsb > pl and lsb - pl > top // 2 else pm
+            poc.append(msb + lsb)
+            if anchor:
+                pm, pl = msb, lsb
+    except (IndexError, ValueError, KeyError, StopIteration):
+        return "the encode's headers cannot be read for its display order"
+    if len(set(poc)) != len(poc) or [ranks[j] for j in sorted(range(len(poc)), key=poc.__getitem__)] != sorted(ranks):
+        return "the encode's display order is not the original's (order counts %s for ranks %s)" % (poc[:8], ranks[:8])
     return None
 
 
@@ -827,16 +922,20 @@ def _encode_gop(S, g):
     base = os.path.join(S.work, "g%d" % g)
     qpf, es = base + ".qp", base + (".hevc" if codec == HEVC else ".264")
     bf, bps = _longest_run(ty), 2 if S.v["pix_fmt"] == "yuv420p10le" else 1
-    gpu = S.gpu
-    pyr = _qsv_mode(n, bf, [rank[i] for i in D]) if gpu else None
-    if gpu and pyr is None:
+    gpu, qsv = S.gpu, getattr(S, "qsv", None)  # qsv: qsvenc's (bf, reorder) for the stretch
+    pyr = _qsv_mode(n, bf, [rank[i] for i in D]) if gpu and not qsv else None
+    if gpu and (lead if qsv else pyr is None):
         raise sx.ToolError("a frame order Quick Sync cannot make")  # the gate refuses these files: not reached
     t0 = time.monotonic()
     pad, tight, pas = S.pad if S.share_x else None, False, -1
     try:
         while pas + 1 < HARD_PASSES:
             pas += 1
-            if gpu:
+            if qsv:
+                with open(qpf, "w") as f:
+                    f.writelines(_qsv_list(D, rank, ty, qp))
+                enc = _qsvenc_cmd(S, qpf, es, *qsv)
+            elif gpu:
                 enc = _enc_cmd_gpu(S, _sync_type_qp(qp, ty, frozen), es, bf, pyr)
             else:
                 with open(qpf, "w") as f:
@@ -850,7 +949,7 @@ def _encode_gop(S, g):
             if len(aus) != pre + n:
                 raise sx.ToolError("%d access units from %d frames" % (len(aus), pre + n))
             if pas == 0 and gpu:  # no CPU decode to read the order back: the pictures' kinds
-                why = _gpu_aus_why(aus, codec, [ty[rank[D[j]]] for j in range(n)])
+                why = _gpu_aus_why(aus, codec, [ty[rank[i]] for i in D], *(([rank[i] for i in D], qsv[1]) if qsv else ()))
                 if why:
                     raise sx.ToolError(why)
             elif pas == 0:
@@ -1095,8 +1194,13 @@ def _plan(orig, a, rep, work):
            for s, e in zip(syncs, syncs[1:])]
     chunks = [dict(i0=i0, i1=i1) for i0, i1 in sx.chunk_ranges([(x["end_t"] - x["t"]) / ts for x in ivs], CHUNK_S)]
     vtn = vt["number"]
+    qsv = None
+    if gpu and shutil.which("qsvenc"):  # one SPS for the stretch: its longest B run and its deepest reorder
+        fts = [(frame_types(orig, list(range(x["s"], x["e"]))), x) for x in ivs]
+        qsv = (max(_longest_run(ty) for (_r, ty), _x in fts),
+               max(_reorder([rank[i] for i in range(x["s"], x["e"])]) for (rank, _t), x in fts))
     return SimpleNamespace(
-        mp4=True, gpu=gpu, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
+        mp4=True, gpu=gpu, qsv=qsv, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
         chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
         preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None,

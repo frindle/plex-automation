@@ -1156,7 +1156,8 @@ def _rbsp(nal: bytes) -> bytes:
 
 
 def h264_sps_info(sps: bytes) -> dict:
-    """profile, level, sps_id and (when no scaling matrix) the reference frame count"""
+    """profile, level, sps_id and (when no scaling matrix) the reference frame count, the frame number and order
+    count widths, frame_mbs_only and the VUI's max_num_reorder_frames ("reorder": None without that restriction)"""
     b = _rbsp(sps)
     info = {"profile": b[0], "level": b[2]}
     try:
@@ -1171,10 +1172,10 @@ def h264_sps_info(sps: bytes) -> dict:
             r.u(1)
             if r.u(1):
                 return info
-        r.ue()
-        poc = r.ue()
+        info["fn_bits"] = r.ue() + 4
+        poc = info["poc_type"] = r.ue()
         if poc == 0:
-            r.ue()
+            info["poc_bits"] = r.ue() + 4
         elif poc == 1:
             r.u(1)
             r.se()
@@ -1182,9 +1183,55 @@ def h264_sps_info(sps: bytes) -> dict:
             for _ in range(r.ue()):
                 r.se()
         info["ref"] = r.ue()
+        r.u(1)
+        r.ue()
+        r.ue()
+        info["frame_mbs_only"] = r.u(1)
+        r.u(2 - info["frame_mbs_only"])
+        if r.u(1):
+            for _ in range(4):
+                r.ue()
+        info["reorder"] = _h264_vui_reorder(r) if r.u(1) else None
     except (IndexError, ValueError):
         pass
     return info
+
+
+def _h264_vui_reorder(r: Bits):
+    """max_num_reorder_frames of the VUI at r, or None when it carries no bitstream restriction"""
+    if r.u(1) and r.u(8) == 255:  # aspect ratio
+        r.u(32)
+    if r.u(1):  # overscan
+        r.u(1)
+    if r.u(1):  # video signal type
+        r.u(4)
+        if r.u(1):
+            r.u(24)
+    if r.u(1):  # chroma location
+        r.ue()
+        r.ue()
+    if r.u(1):  # timing
+        r.u(65)
+    hrd = 0
+    for _ in range(2):  # NAL then VCL HRD parameters
+        if r.u(1):
+            hrd = 1
+            n = r.ue() + 1
+            r.u(8)
+            for _ in range(n):
+                r.ue()
+                r.ue()
+                r.u(1)
+            r.u(20)
+    if hrd:
+        r.u(1)
+    r.u(1)  # pic_struct_present
+    if not r.u(1):
+        return None
+    r.u(1)
+    for _ in range(4):
+        r.ue()
+    return r.ue()
 
 
 def h264_pps_info(pps: bytes) -> dict:

@@ -33,10 +33,23 @@ RUN apt-get update \
 COPY tiering/offload/vopenc.c /src/vopenc.c
 RUN mkdir -p /out && gcc -O2 -o /out/vopenc /src/vopenc.c $(pkg-config --cflags --libs libavcodec libavutil)
 
+# qsvenc: the MP4 rebuild's Quick Sync encoder with forced frame types and order (oneVPL); built apart like vopenc.
+# amd64 only, like the Quick Sync runtime in base: elsewhere /out stays empty and mp4stitch keeps its regular-GOP rule.
+# It runs on base's libvpl2 and the libva2 and libva-drm2 ffmpeg brings: the final image gains no package.
+FROM python:3.15-slim AS qsvenc
+RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+      apt-get update \
+   && apt-get install -y --no-install-recommends gcc libc6-dev pkg-config libvpl-dev libva-dev \
+   && rm -rf /var/lib/apt/lists/*; fi
+COPY tiering/offload/qsvenc.c /src/qsvenc.c
+RUN mkdir -p /out && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+      gcc -O2 -o /out/qsvenc /src/qsvenc.c $(pkg-config --cflags --libs vpl libva libva-drm); fi
+
 FROM ${BASE}
 WORKDIR /app
 COPY --from=tierfs /out/tierfs /usr/local/bin/tierfs
 COPY --from=vopenc /out/vopenc /usr/local/bin/vopenc
+COPY --from=qsvenc /out/ /usr/local/bin/
 COPY tiering/offload ./offload
 # --switch-live maps a play position onto another release with watch_hold.map_offset; ffmpeg runs
 # as watch-align, a name tierfs reads as a background reader (TIERFS_BACKGROUND_COMMS).
