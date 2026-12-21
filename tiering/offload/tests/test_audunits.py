@@ -135,7 +135,7 @@ def test_frame_copy_stamps_donor_frames_on_the_originals_grid_and_starts_on_a_sy
     per = 0.032
     pre = [(i * per, 1, b"", per) for i in range(10)]
     # the donor sits 5 ms late; its frames 0-1 are dependent-first (no sync), the gap starts at 1.0 s
-    donor = [(i * per + 0.005 + 1.0, 1, eac3(i, strm=1 if i < 2 else 0), per) for i in range(40)]
+    donor = [(i * per + 0.005 + 1.0, 1, eac3(i, strm=1 if i < 2 else 0), per) for i in range(60)]
     donor = [(t - 0.0, k, d, du) for t, k, d, du in donor]
     g0 = pre[-1][0]
     lo = g0 + 30 * per
@@ -145,6 +145,22 @@ def test_frame_copy_stamps_donor_frames_on_the_originals_grid_and_starts_on_a_sy
     assert all(abs((g - g0) / per - round((g - g0) / per)) < 0.05 for g, _d, _du in out)
     with pytest.raises(sx.ToolError):
         sx.frame_copy(pre[:3], donor, 1.0, lo, lo + 0.5, "A_EAC3", _tk, _sec)
+
+
+def test_frame_copy_dts_on_whole_ms_stamps_takes_one_frame_per_grid_step():
+    """lab 2891: 10.67 ms DTS frames on whole-ms stamps, a donor nearly half a frame off; each frame to its nearest step put two on one"""
+    per = 512 / 48000
+    ms = lambda x: round(x * 1000) / 1000  # noqa: E731
+    pre = [(ms(i * per), 1, dts(i % 250), None) for i in range(300)]
+    lo, hi = ms(300 * per), ms(5900 * per)
+    # 4.6 ms off: under half a frame (5.33) once stamps round, so the nearest frame is still the right one
+    donor = [(ms(i * per + 0.0046 + 2.0), 1, dts(i % 250), None) for i in range(250, 5950)]
+    out, err, d = sx.frame_copy(pre, donor, 2.0, lo, hi, "A_DTS", _tk, _sec, rate=48000)
+    assert d == per and len(out) == 5600 and err <= per / 2 + 0.001
+    assert [round((g - 299 * per) / per) for g, _d, _du in out] == list(range(1, 5601))
+    assert out[0][1] == donor[50][2]  # the frame for 300 * per, not one 5.2 ms early or late
+    with pytest.raises(sx.ToolError, match="end before"):
+        sx.frame_copy(pre, donor[:3000], 2.0, lo, hi, "A_DTS", _tk, _sec, rate=48000)
 
 
 def test_frame_sync_per_codec_and_donor_must_match_the_original_stream():
