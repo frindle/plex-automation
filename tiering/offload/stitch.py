@@ -5647,9 +5647,8 @@ def plan(a, rep, work):
         idx = rsel[n][0]
         prof = (oprof.get(n) or {}).get("profile")
         s["loses"] = loses_text(t["type"], t, prof)
-        if t["type"] == 2 and idx is not None and fdk_profile(t) and (why := fdk_info(t)[1]):
-            s["notes"].append(why)
-            idx = None
+        if t["type"] == 2 and idx is not None and fdk_profile(t) and (why := fdk_info(t)[1]):  # left out, the gap would play silent
+            raise Refuse("audio track %d (%s) cannot be encoded: %s" % (n, t["codec"], why[:200]))
         if t["type"] == 2 and t["codec"] == "A_TRUEHD" and idx is not None:  # lab 2842: its encode's frames do not decode (135 errors)
             raise Refuse("a TrueHD track is rebuilt by copy only (identical units, or a donor of the same format); the encoder's frames do not decode")
         if idx is None or (t["type"] == 2 and audio_enc(t) is None) or (t["type"] == 17 and t["codec"] not in TEXT_SUBS):
@@ -5665,16 +5664,13 @@ def plan(a, rep, work):
                 he_head(t, idx, lo_n)
                 lo_n = lay[n][0]
                 he_splice(t, idx, hi_n)
-            except ToolError as e:
-                s["strategy"] = "none"
-                unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:900]]})
-                continue
+            except ToolError as e:  # left out, the gap would play silent (lab 2891)
+                raise Refuse("audio track %d (%s): %s" % (n, t["codec"], str(e)[:900]))
             hi_n = lay[n][1]
         if long_gap:
             if t["type"] == 2:  # its blocks are made as the viewer reaches them: an encode that fails, fails here, not as silence then
                 try:
-                    timed(aux_cmd(t, idx, secs(lo_n) + off, 1.0) + ["-f", "matroska", out])
-                    read_stream(out)
+                    aux_make(t, idx, secs(lo_n) + off, 1.0, out)  # the encoder its blocks use (fdkaac for HE-AAC)
                 except ToolError as e:
                     raise Refuse("audio track %d (%s) cannot be encoded: %s" % (n, t["codec"], str(e)[:200]))
                 finally:
