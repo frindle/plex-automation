@@ -241,6 +241,23 @@ def test_damaged_cues_are_indexed_from_block_headers_incl_block_groups_and_unkno
     assert st.MkvLayout(q).vcues() == [(0, len(d)), (2007, len(d) + len(c[0]) + len(c[1]))]
 
 
+def test_cluster_size_short_of_its_bytes_refuses_and_padding_after_the_segment_reads(tmp_path):
+    # the Ozark files: a cluster holds 16 KiB its size does not cover, so the next element starts mid-block. Players
+    # resync past it, but the cue offsets after it are off by that much: the gate keeps refusing such a file.
+    p = str(tmp_path / "s.mkv")
+    make_mkv(p, vdata=bytes(8))
+    data = open(p, "rb").read()
+    c0 = st.cluster_bytes(0, [st.block_bytes(1, 0, True, bytes(8)), st.block_bytes(2, 10, False, b"a")])
+    i = data.index(st.enc_id(st.CLUSTER) + st.enc_size(len(c0) - 8, 4))
+    data = data[:i + 4] + st.enc_size(len(c0) - 8 - 12, 4) + data[i + 8:]
+    open(p, "wb").write(data.replace(st.enc_id(st.CUES), b"\x12\x54\xc3\x67", 1))  # no Cues in the SeekHead: the walk reads every cluster
+    assert "not Matroska stitch can read" in st.rebuild_blockers(p)
+    q = str(tmp_path / "t.mkv")
+    make_mkv(q)
+    open(q, "ab").write(bytes(16))  # padding after the Segment
+    assert st.MkvLayout(q).vcues()
+
+
 def test_audio_encoders_cover_mp2_mp3_and_pcm_by_bit_depth():
     a = lambda codec, bits=0: st.audio_enc({"codec": codec, "bits": bits})  # noqa: E731
     assert (a("A_MPEG/L2"), a("A_MPEG/L3"), a("A_EAC3")) == ("mp2", "libmp3lame", "eac3")
