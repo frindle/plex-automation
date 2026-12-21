@@ -454,7 +454,7 @@ def _mp3_rates(ver, sr):
     return out
 
 
-def encode_mp3(repl, di, t0, sizes, first, ch, tail=0):
+def encode_mp3(repl, di, t0, sizes, first, ch, tail=0, af=None):
     """frames of exactly `sizes` bytes from the donor audio di, whose first frame's content is at donor time t0; the last
     one carries data in all but its last `tail` bytes (they are left zero)"""
     x = first
@@ -478,7 +478,7 @@ def encode_mp3(repl, di, t0, sizes, first, ch, tail=0):
         for bri in sorted(set(cur[k] for k in range(len(sizes)) if out[k] is None)):
             if bri not in encs:
                 b = _ff(["-ss", "%.6f" % ts, "-t", "%.6f" % ((R + len(sizes) + 3) * spf / sr), "-i", repl, "-vn",
-                         "-map", "0:a:%d" % di, "-ac", str(ch), "-ar", str(sr), "-c:a", "libmp3lame", "-b:a",
+                         "-map", "0:a:%d" % di, *(["-af", af] if af else []), "-ac", str(ch), "-ar", str(sr), "-c:a", "libmp3lame", "-b:a",
                          "%dk" % brs[bri], "-reservoir", "0", "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "-"])
                 encs[bri] = _frames("mp3", b)
                 if len(encs[bri]) < R + len(sizes):
@@ -571,7 +571,7 @@ def _fixed_ok(kind, wfx):
     return ch in (1, 2) and al & (al - 1) == 0 and al >= 64 and (cb < 2 or len(wfx) < 20 or struct.unpack_from("<H", wfx, 18)[0] == spb)
 
 
-def encode_framed(kind, repl, di, t0, sizes, first, ch):
+def encode_framed(kind, repl, di, t0, sizes, first, ch, af=None):
     """AC-3 or MP2 frames of exactly `sizes` bytes from the donor audio di, at the original's bit rate"""
     if kind == "ac3":
         fs, code = first[4] >> 6, first[4] & 63
@@ -600,7 +600,8 @@ def encode_framed(kind, repl, di, t0, sizes, first, ch):
     fmt = "aresample=%d,aformat=sample_fmts=fltp:channel_layouts=%s" % (sr, layout)
     # frame j0 is the original's first: j0-R frames of silence (the phase), then R frames of the donor's audio as warm-up
     pre = ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s,atrim=end_sample=%d" % (sr, layout, (j0 - R) * spf)] if j0 > R else []
-    fg = ("[0:a]%s[s];[1:a:%d]%s[d];[s][d]concat=n=2:v=0:a=1[o]" % (fmt, di, fmt)) if pre else "[0:a:%d]%s[o]" % (di, fmt)
+    dfmt = (af + "," if af else "") + fmt  # the donor's branch only, not the silence
+    fg = ("[0:a]%s[s];[1:a:%d]%s[d];[s][d]concat=n=2:v=0:a=1[o]" % (fmt, di, dfmt)) if pre else "[0:a:%d]%s[o]" % (di, dfmt)
     b = _ff([*pre, "-ss", "%.6f" % ts, "-t", "%.6f" % ((R + len(sizes) + 3) * spf / sr), "-i", repl, "-vn",
              "-filter_complex", fg, "-map", "[o]",
              "-c:a", kind, "-b:a", "%dk" % br, *extra, "-f", kind, "-"])
@@ -658,7 +659,7 @@ def fixed_edge(o, src, kind, wfx, pa):
         return None
 
 
-def encode_fixed(kind, repl, di, t0, nbytes, wfx, edge=None):
+def encode_fixed(kind, repl, di, t0, nbytes, wfx, edge=None, af=None):
     """nbytes of PCM, A-law, mu-law or ADPCM from the donor audio di starting at donor time t0. edge: the original's mono
     samples just before the stretch (fixed_edge); the donor's start then moves to the sample that matches them"""
     _tag, ch, sr, abps, align, _bits = _ints(wfx)
@@ -668,7 +669,7 @@ def encode_fixed(kind, repl, di, t0, nbytes, wfx, edge=None):
         codec, code, wtag = _mid(kind)
         fb = ch * array.array(code).itemsize
         w = _wav_data(_ff(["-ss", "%.6f" % (t0 - pre / sr), "-t", "%.6f" % ((pre + m) / sr + nbytes / abps + 0.5), "-i", repl, "-vn",
-                           "-map", "0:a:%d" % di, "-ac", str(ch), "-ar", str(sr), "-c:a", codec, "-f", "wav", "-"]))
+                           "-map", "0:a:%d" % di, *(["-af", af] if af else []), "-ac", str(ch), "-ar", str(sr), "-c:a", codec, "-f", "wav", "-"]))
         lag, conf = sx.best_lag(edge, _mono(w[:(pre + m) * fb], ch, code), m)
         skip = pre + (lag if conf >= FIX_CONF else 0)
         fmt = struct.pack("<HHIIHH", wtag, ch, sr, sr * fb, fb, 8 * fb // ch)
@@ -678,7 +679,7 @@ def encode_fixed(kind, repl, di, t0, nbytes, wfx, edge=None):
             raise sx.Refuse("the donor's audio ends inside the stretch")
         return b[:nbytes]
     args = ["-ss", "%.6f" % t0, "-t", "%.6f" % (nbytes / abps + 0.5), "-i", repl, "-vn", "-map", "0:a:%d" % di,
-            "-ac", str(ch), "-ar", str(sr), "-c:a", _FIXED[kind]]
+            *(["-af", af] if af else []), "-ac", str(ch), "-ar", str(sr), "-c:a", _FIXED[kind]]
     if kind in ("ima", "msadpcm"):
         args += ["-block_size", str(align)]
     b = _wav_data(_ff(args + ["-f", "wav", "-"]))
@@ -760,10 +761,26 @@ def _pick(streams, ch):
     raise sx.Refuse("the replacement has no audio")
 
 
-def rebuild(lay, kept, at, to, repl, off, base, rep, src=None):
+def _level(win, src, repl, off, o, di, ch, streams, r):
+    """the donor filter for donor stream di under original stream o (upmix and level match), None without a window; the
+    report r says what it does"""
+    if not win or not src:
+        return None
+    oi = [k for k, t in sorted(o.lay.tracks.items()) if t["type"] == 2].index(o.n)
+    notes = []
+    af, info = sx.donor_level(src, oi, repl, di, ch, streams[di][2], win[0], win[1], off, win[2], notes)
+    if info:
+        r["level"] = info
+    if notes:
+        r["level_note"] = notes[0]
+    return af
+
+
+def rebuild(lay, kept, at, to, repl, off, base, rep, src=None, win=None):
     """[(file offset, bytes)] that put back the audio of the original's [at, to) for every stream the offload punched.
     off: donor time minus original time; base: the original's start time; src: the original file, read outside the
-    stretch to line a fixed-block stream's donor up to the sample. Refuse when a stream cannot be made."""
+    stretch to line a fixed-block stream's donor up to the sample; win: (cA, cB, the original's length in s) to match the
+    donor's level to the original's around the stretch. Refuse when a stream cannot be made."""
     pieces = []
     streams = None
     for n, raw in sorted(kept.aud.items()):
@@ -782,7 +799,8 @@ def rebuild(lay, kept, at, to, repl, off, base, rep, src=None):
         if kind in _FIXED:
             if pb > pa:
                 di = _pick(streams, ch)
-                blob = encode_fixed(kind, repl, di, o.time(pa) + base + off, pb - pa, wfx, fixed_edge(o, src, kind, wfx, pa))
+                blob = encode_fixed(kind, repl, di, o.time(pa) + base + off, pb - pa, wfx, fixed_edge(o, src, kind, wfx, pa),
+                                    _level(win, src, repl, off, o, di, ch, streams, r))
                 pieces += o.pieces(pa, blob)
                 r.update(rung=2, bytes=pb - pa)
             continue
@@ -818,10 +836,11 @@ def rebuild(lay, kept, at, to, repl, off, base, rep, src=None):
             di = _pick(streams, ch)
             if kind == "dts":
                 raise sx.Unsupported("the replacement's DTS frames are not the original's and no open encoder makes DTS")
+            af = _level(win, src, repl, off, o, di, ch, streams, r)
             if kind == "mp3":
-                got = encode_mp3(repl, di, t0, sizes, first, ch, tail)
+                got = encode_mp3(repl, di, t0, sizes, first, ch, tail, af)
             else:
-                got = encode_framed(kind, repl, di, t0, sizes, first, ch)
+                got = encode_framed(kind, repl, di, t0, sizes, first, ch, af)
             r.update(rung=2, units=len(want))
         if [len(f) for f in got] != [u[1] for u in want]:
             raise sx.ToolError("rebuilt %s units differ in size from the original's" % kind)

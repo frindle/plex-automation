@@ -1,0 +1,124 @@
+"""donor_filter / donor_gain_db: a stereo donor under a 5.1 original gets its centre filled, and every donor stretch is
+brought to the original's level (lab 2965: -7.66 dB in a mono downmix). Audio only, short synthetic files."""
+import os
+import struct
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
+
+import pytest  # noqa: E402
+from test_avaudio import ac3f  # noqa: E402
+from tiering.offload import avaudio as aa  # noqa: E402
+from tiering.offload import mp4audio as ma  # noqa: E402
+from tiering.offload import stitch as sx  # noqa: E402
+
+PAN6 = "pan=5.1|FL=c0|FR=c1|FC=0.5*c0+0.5*c1"
+
+
+def ff(*args):
+    subprocess.run(["nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "1", *args], check=True)
+
+
+@pytest.fixture(scope="module")
+def clips(tmp_path_factory):
+    d = tmp_path_factory.mktemp("lvl")
+    noise = ["-f", "lavfi", "-i", "anoisesrc=d=30:r=48000:a=0.2:seed=1"]
+    p = lambda n: str(d / n)  # noqa: E731
+    ff(*noise, "-af", "pan=5.1|FL=c0|FR=c0|FC=c0|LFE=0*c0|BL=0*c0|BR=0*c0", "-c:a", "pcm_s16le", p("o.mka"))
+    ff(*noise, "-af", "pan=stereo|FL=c0|FR=c0", "-c:a", "pcm_s16le", p("st.mka"))  # a stereo donor of the same sound
+    ff("-i", p("o.mka"), "-af", "volume=-6dB", "-c:a", "pcm_s16le", p("quiet.mka"))
+    ff("-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1", "-t", "30", "-c:a", "pcm_s16le", p("sil.mka"))
+    return {k: p(k + ".mka") for k in ("o", "st", "quiet", "sil")}
+
+
+def test_filter_branches():
+    assert sx.donor_filter(6, 6, 0.0) is None
+    assert sx.donor_filter(2, 2, 0.0) is None
+    assert sx.donor_filter(2, 2, 0.0) is None and sx.donor_filter(3, 2, 0) is None  # no pan outside 2 -> 6/8
+    assert sx.donor_filter(6, 2, 0.0) == PAN6
+    assert sx.donor_filter(8, 2, 0.0) == "pan=7.1|FL=c0|FR=c1|FC=0.5*c0+0.5*c1"
+    assert sx.donor_filter(6, 6, -3.0) == "volume=-3.00dB"  # a cut needs no limiter
+    assert sx.donor_filter(6, 6, 7.6) == "volume=7.60dB,alimiter=limit=0.97:level=0:latency=1"
+    assert sx.donor_filter(6, 2, 2.0) == PAN6 + ",volume=2.00dB,alimiter=limit=0.97:level=0:latency=1"
+
+
+def test_gain_center_fill_matches_the_originals_downmix(clips):
+    g = sx.donor_gain_db(clips["o"], 0, clips["st"], 0, 12.0, 20.0, 0.0, PAN6, 30.0)
+    assert g == 0.0  # the filled centre makes its 5.1 the original's: nothing left to correct
+
+
+def test_gain_same_file_is_zero(clips):
+    assert sx.donor_gain_db(clips["o"], 0, clips["o"], 0, 12.0, 20.0, 0.0, None, 30.0) == 0.0
+
+
+def test_gain_quiet_donor_is_boosted(clips):
+    g = sx.donor_gain_db(clips["o"], 0, clips["quiet"], 0, 12.0, 20.0, 0.0, None, 30.0)
+    assert 5.5 < g < 6.5
+    assert -6.5 < sx.donor_gain_db(clips["quiet"], 0, clips["o"], 0, 12.0, 20.0, 0.0, None, 30.0) < -5.5
+
+
+def test_gain_silence_and_failures_are_zero(clips):
+    assert sx.donor_gain_db(clips["sil"], 0, clips["quiet"], 0, 12.0, 20.0, 0.0, None, 30.0) == 0.0
+    assert sx.donor_gain_db(clips["o"], 0, clips["quiet"], 0, 2.0, 29.0, 0.0, None, 30.0) == 0.0  # no window of 2 s
+    notes = []
+    assert sx.donor_gain_db(clips["o"], 0, clips["quiet"], 5, 12.0, 20.0, 0.0, None, 30.0, notes) == 0.0  # no such stream
+    assert notes and notes[0].startswith("level not matched")
+
+
+def test_limiter_options_keep_level_and_timing(clips, tmp_path):
+    """the alimiter in the filter does not lift the stretch (level=0) and does not delay it (latency=1)"""
+    out = str(tmp_path / "x.mka")
+    ff("-i", clips["quiet"], "-af", sx.donor_filter(6, 6, 6.0), "-c:a", "pcm_s16le", out)
+    assert 5.5 < sx.donor_gain_db(out, 0, clips["quiet"], 0, 12.0, 20.0, 0.0, None, 30.0) < 6.5
+    assert abs(float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", out],
+                                    capture_output=True, text=True).stdout) - 30.0) < 0.05
+
+
+def test_donor_level_reports(clips):
+    af, info = sx.donor_level(clips["o"], 0, clips["quiet"], 0, 6, 6, 12.0, 20.0, 0.0, 30.0)
+    assert af.startswith("volume=") and "alimiter" in af and 5.5 < info["gain_db"] < 6.5 and info["upmix"] is None
+    af, info = sx.donor_level(clips["o"], 0, clips["o"], 0, 6, 6, 12.0, 20.0, 0.0, 30.0)
+    assert af is None and info["gain_db"] == 0.0 and info["upmix"] is None and info["took_s"] >= 0
+
+
+# ---- the filter reaches each container's ffmpeg
+
+def test_mkv_fdk_wav_cmd_puts_the_filter_first():
+    t = {"ch": 6, "codec": "A_AAC", "rate": 48000, "private": b"\x13\x90"}
+    base = sx.fdk_wav_cmd("d.mkv", 0, 1.0, 2.0, t, "w.wav")
+    cmd = sx.fdk_wav_cmd("d.mkv", 0, 1.0, 2.0, t, "w.wav", PAN6)
+    assert cmd[cmd.index("-af") + 1] == PAN6 + "," + base[base.index("-af") + 1]
+    assert [x for x in cmd if x != PAN6 + "," + base[base.index("-af") + 1]] == [x for x in base if x != base[base.index("-af") + 1]]
+
+
+def test_mp4_encode_runs_the_filter_before_the_resample(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ma, "_ff", lambda args, tool="ffmpeg": seen.append(args))
+    monkeypatch.setattr(ma, "read_packets", lambda p, i: [(0, b"a"), (0, b"b")])
+    info = {"rate": 48000, "spf": 1024, "ch": 6}
+    for af in (None, PAN6):
+        assert ma.encode("aac", info, ["-i", "d"], 1, 64000, *([af] if af else [])) == [b"b"]
+    assert seen[0][seen[0].index("-af") + 1] == "aresample=48000"
+    assert seen[1][seen[1].index("-af") + 1] == PAN6 + ",aresample=48000"
+    assert [x for x in seen[1] if not x.endswith("aresample=48000") and "a.mka" not in x] == [x for x in seen[0] if x != "aresample=48000" and "a.mka" not in x]
+
+
+def test_avi_encodes_run_the_filter_on_the_donor_only(monkeypatch):
+    seen = []
+    first = ac3f(0, 28)[:16]
+    fr = b"".join(ac3f(0, 28) for _ in range(40))
+    monkeypatch.setattr(aa, "_ff", lambda args, secs=300: seen.append(args) or fr)
+    for af in (None, PAN6):
+        aa.encode_framed("ac3", "donor", 0, 10.0, [1536] * 30, first, 6, af)
+    fg = [a[a.index("-filter_complex") + 1] for a in seen]
+    assert fg[0].startswith("[0:a:0]aresample=48000,aformat=")
+    assert fg[1] == "[0:a:0]" + PAN6 + "," + fg[0][7:]
+    seen.clear()
+    wfx = struct.pack("<HHIIHH", 1, 2, 8000, 32000, 4, 16)
+    monkeypatch.setattr(aa, "_ff", lambda args, secs=300, inp=None: seen.append(args) or aa._wav(wfx, bytes(40000)))
+    for af in (None, "volume=3.00dB"):
+        aa.encode_fixed("pcm_s16", "donor", 0, 1.0, 400, wfx, af=af)
+    assert "-af" not in seen[0] and seen[1][seen[1].index("-af") + 1] == "volume=3.00dB"
+    assert [x for x in seen[1] if x not in ("-af", "volume=3.00dB")] == seen[0]
