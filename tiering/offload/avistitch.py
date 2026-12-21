@@ -967,7 +967,7 @@ def _plan(orig, a, rep, work):
             if first[k]:
                 args.append("%s_matrix=%s" % (k, ",".join(map(str, first[k]))))
     vtn = vt["number"]
-    apieces = avaudio.rebuild(orig, kept, a.at, a.to, repl, off, clk + orig.cts[0] / ts, rep)
+    apieces = avaudio.rebuild(orig, kept, a.at, a.to, repl, off, clk + orig.cts[0] / ts, rep, src)
     return SimpleNamespace(apieces=apieces, 
         avi=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk, bdelay=bdelay,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=[], bpatch=None, ivs=ivs,

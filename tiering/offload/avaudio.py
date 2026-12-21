@@ -17,16 +17,22 @@ beside each video keyframe (a candidate cut of a rebuild).
 
 from __future__ import annotations
 
+import array
 import bisect
 import hashlib
+import os
 import struct
 import subprocess
+import sys
+from types import SimpleNamespace
 
 from . import stitch as sx
 
 # kinds whose rebuild the lab has passed (job 2832: MP3 CBR/VBR/CRC/no-tile and AC-3, both rungs, zero new decode errors,
-# Plex seams clean); the offload punches the audio of these (the rest stays on disk with the rest of the range's bytes)
-PROVEN: frozenset = frozenset({"mp3", "ac3"})
+# Plex seams clean); the offload punches the audio of these (the rest stays on disk with the rest of the range's bytes).
+# The lab turns on more with TIERING_AVI_AUDIO="mp3,ac3,mp2,pcm_s16,..." (DTS has no rung 2 and cannot be turned on).
+_ENABLE = {"mp3", "mp2", "ac3", "pcm_u8", "pcm_s16", "pcm_s24", "pcm_s32", "pcm_f32", "pcm_f64", "alaw", "ulaw", "ima", "msadpcm"}
+PROVEN: frozenset = frozenset(os.environ.get("TIERING_AVI_AUDIO", "mp3,ac3").split(",")) & _ENABLE
 
 MAXBACK = 1000  # frames searched back from a cut for one with main_data_begin 0 (26 s of MP3)
 NEED = -1  # a header that needs more bytes to be read
@@ -37,7 +43,7 @@ _FIXED = {  # kind -> (ffmpeg encoder, extra args)
     "pcm_u8": "pcm_u8", "pcm_s16": "pcm_s16le", "pcm_s24": "pcm_s24le", "pcm_s32": "pcm_s32le",
     "pcm_f32": "pcm_f32le", "pcm_f64": "pcm_f64le", "alaw": "pcm_alaw", "ulaw": "pcm_mulaw",
     "ima": "adpcm_ima_wav", "msadpcm": "adpcm_ms"}
-_DELAY = {"mp3": 1105, "mp2": 481, "ac3": 256}  # samples the encoder-decoder chain delays a signal
+_DELAY = {"mp3": 1105, "mp2": 0, "ac3": 256}  # mp2: measured on ffmpeg's encoder and decoder (test_mp2_rung_2): no delay  # samples the encoder-decoder chain delays a signal
 _SPF = {"mp3": 1152, "mp2": 1152, "ac3": 1536}
 _AC3_BR = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
 _BR = {(1, 1): [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
@@ -283,7 +289,7 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
                 cum.append(cum[-1] + z)
             if kind in _FIXED:
                 al = _ints(t["wfx"])[4]
-                if not offs or any(z % al for z in sizes):
+                if not offs or any(z % al for z in sizes) or not _fixed_ok(kind, t["wfx"]):
                     continue
                 tables[n] = _TH.pack(_MAGIC, kind.encode(), b"", 0, cum[-1], 0, 0)
                 holes += list(zip(offs, sizes))
@@ -298,6 +304,9 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
             continue  # not a clean stream: its bytes stay on disk
         if not sp.units:
             continue
+        first = _stream_read(lay, offs, cum, sp.head, 16)
+        if len(first) < 16 or (kind == "mp2" and not _mp2_fits(first, [u[1] for u in sp.units])):
+            continue  # a stream whose frames no encoder here can remake stays on disk
         S, E, F = ([u[0] for u in sp.units], [u[0] + u[1] for u in sp.units], [u[2] for u in sp.units])
         keep = [(0, sp.head), (E[-1], cum[-1])]
         for c in cuts:
@@ -315,9 +324,6 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
         if keep is None:
             continue
         keep.sort()
-        first = _stream_read(lay, offs, cum, sp.head, 16)
-        if len(first) < 16:
-            continue
         tables[n] = _TH.pack(_MAGIC, kind.encode(), first, sp.head, cum[-1], len(sp.units), len(pre.units) + bool(pre.buf)) + b"".join(
             _TU.pack(u[1], u[2], u[3]) for u in sp.units)
         # holes: the stream bytes outside `keep`, cut at the chunk payloads
@@ -353,12 +359,12 @@ def read_table(raw):
     return kind.rstrip(b"\0").decode(), first, head, total, units, n0
 
 
-def _ff(args, secs=300):
-    """one bounded audio ffmpeg: nice, one thread, 2 GiB of memory, a time limit, no video, its stdout"""
+def _ff(args, secs=300, inp=None):
+    """one bounded audio ffmpeg: nice, one thread, 2 GiB of memory, a time limit, no video, its stdout (inp: its stdin)"""
     cmd = ["sh", "-c", 'ulimit -v 2097152; exec nice -n 19 timeout -k 5 %d ffmpeg -nostdin -hide_banner -v error '
            '-threads 1 -filter_threads 1 "$@"' % secs, "sh", *args]
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=secs + 30)
+        r = subprocess.run(cmd, input=inp, capture_output=True, timeout=secs + 30)
     except subprocess.TimeoutExpired:
         raise sx.ToolError("audio ffmpeg still running after %d s" % secs) from None
     if r.returncode:
@@ -493,10 +499,76 @@ def encode_mp3(repl, di, t0, sizes, first, ch, tail=0):
 
 
 def _pattern(kind, sr, br, layout):
-    """frame sizes an encoder gives for silence: the pattern of padding bytes a stream at sr and br follows"""
-    b = _ff(["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (sr, layout), "-t", "20", "-c:a", kind, "-b:a", "%dk" % br,
+    """frame sizes an encoder gives for 2 s of silence: the smallest is the size without padding"""
+    b = _ff(["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (sr, layout), "-t", "2", "-c:a", kind, "-b:a", "%dk" % br,
              "-f", kind, "-"])
     return [len(f) for f in _frames(kind, b)]
+
+
+_PERIOD = 65536  # frames of the padding sequence searched for a phase: mp2's 16-bit accumulator repeats within this
+
+
+def _pads(kind, sr, br, n, base):
+    """(size without padding, padding units of the next n encoder frames from frame 0, bytes per unit), as ffmpeg's encoders pad:
+    mp2 (mpegaudioenc.c l.132-137, 530-534): a = (float)(br*1152) / (sr*8.0), frame_frac_incr = (int)((a - floor(a)) * 65536.0), and
+    a frame gets one more byte when frame_frac += incr passes 65536; ac3 (ac3enc.c ac3_adjust_frame_size): two more bytes
+    while bits_written * sr < samples_written * bit_rate, both counters cut by a second's worth as they pass it"""
+    if kind == "mp2":
+        a = struct.unpack("f", struct.pack("f", br * 1000 * 1152 / (sr * 8.0)))[0]
+        inc = int((a - int(a)) * 65536.0)
+        return int(a), bytes((k + 1) * inc // 65536 - k * inc // 65536 for k in range(n)), 1
+    out, bw, sw, bit = bytearray(), 0, 0, br * 1000
+    for _ in range(n):
+        while bw >= bit and sw >= sr:
+            bw -= bit
+            sw -= sr
+        up = bw * sr < sw * bit
+        out.append(up)
+        bw += (base + 2 * up) * 8
+        sw += 1536
+    return base, bytes(out), 2
+
+
+def _phase(kind, sr, br, sizes, R, base=None):
+    """the encoder frame number j >= R (within one period) from which ffmpeg's padding gives exactly `sizes`; None when no phase does.
+    shortcut: an original padded by exact rational arithmetic (another encoder) matches no phase and stays local; upgrade
+    when such streams turn up and a model of that encoder is worth writing"""
+    base, pads, step = _pads(kind, sr, br, _PERIOD + R + len(sizes), base)
+    d = [z - base for z in sizes]
+    if any(z % step or not 0 <= z // step < 2 for z in d):
+        return None
+    want = bytes(z // step for z in d)
+    j = pads.find(want[:64], R)  # the first 64 sizes give the candidates, the whole stretch then settles each
+    while 0 <= j < R + _PERIOD:
+        if pads[j:j + len(want)] == want:
+            return j
+        j = pads.find(want[:64], j + 1)
+    return None
+
+
+def _mp2_params(x):
+    return (_SR[(x[1] >> 3) & 3][(x[2] >> 2) & 3], _BR[(1 if (x[1] >> 3) & 3 == 3 else 0, 2)][x[2] >> 4],
+            "mono" if x[3] >> 6 == 3 else "stereo")
+
+
+def _mp2_fits(first, sizes):
+    """True when the encoder here makes an MP2 stream whose frame sizes are `sizes` (rung 2 cannot fail on sizes then)"""
+    try:
+        sr, br, layout = _mp2_params(first)
+        return _phase("mp2", sr, br, sizes, 4) is not None
+    except (sx.ToolError, sx.Unsupported):
+        return False
+
+
+def _fixed_ok(kind, wfx):
+    """True when ffmpeg can make this fixed-block stream's blocks at the original's block size: ADPCM needs mono or
+    stereo, a power of 2 block size and the samples per block its block size gives"""
+    if kind not in ("ima", "msadpcm"):
+        return True
+    _t, ch, _sr, _a, al, _b = _ints(wfx)
+    spb = (al - 4 * ch) * 2 // ch + 1 if kind == "ima" else (al - 7 * ch) * 2 // ch + 2
+    cb = struct.unpack_from("<H", wfx, 16)[0] if len(wfx) >= 18 else 0
+    return ch in (1, 2) and al & (al - 1) == 0 and al >= 64 and (cb < 2 or len(wfx) < 20 or struct.unpack_from("<H", wfx, 18)[0] == spb)
 
 
 def encode_framed(kind, repl, di, t0, sizes, first, ch):
@@ -513,26 +585,25 @@ def encode_framed(kind, repl, di, t0, sizes, first, ch):
             raise sx.Unsupported("AC-3 channel layout acmod %d lfe %d" % (acmod, lfe))
         extra = ["-dialnorm", str(-(dn or 31))]
     else:
-        x = first
-        sr, br = _SR[(x[1] >> 3) & 3][(x[2] >> 2) & 3], _BR[(1 if (x[1] >> 3) & 3 == 3 else 0, 2)][x[2] >> 4]
-        layout, extra = ("mono" if x[3] >> 6 == 3 else "stereo"), []
+        sr, br, layout = _mp2_params(first)
+        extra = []
     spf = _SPF[kind]
     R = 4
-    pat = _pattern(kind, sr, br, layout) if len(set(sizes)) > 1 else None
     j0 = R
-    if pat:  # the pad-byte pattern depends on a frame's number: start the encode so that the first frame has the original's phase
-        per = next(p for p in range(1, len(pat) // 2) if pat[p:] == pat[:-p])
-        for j0 in range(R, R + per):
-            if all(pat[(j0 + k) % per] == sizes[k] for k in range(min(len(sizes), 2 * per))):
-                break
-        else:
+    if kind == "mp2" or sr == 44100:  # the pad-byte pattern depends on a frame's number
+        j0 = _phase(kind, sr, br, sizes, R, min(_pattern(kind, sr, br, layout)) if kind == "ac3" else None)
+        if j0 is None:
             raise sx.Unsupported("the original's frame sizes follow no encoder's padding pattern")
-    ts = t0 - j0 * spf / sr + _DELAY[kind] / sr
+    ts = t0 - R * spf / sr + _DELAY[kind] / sr
     if ts < 0:
         raise sx.Refuse("the donor has no audio at the stretch's start")
-    b = _ff(["-ss", "%.6f" % ts, "-t", "%.6f" % ((j0 + len(sizes) + 3) * spf / sr), "-i", repl, "-vn", "-map", "0:a:%d" % di,
-             "-af", "aformat=channel_layouts=%s" % layout, "-ar", str(sr), "-c:a", kind, "-b:a", "%dk" % br, *extra,
-             "-f", kind, "-"])
+    fmt = "aresample=%d,aformat=sample_fmts=fltp:channel_layouts=%s" % (sr, layout)
+    # frame j0 is the original's first: j0-R frames of silence (the phase), then R frames of the donor's audio as warm-up
+    pre = ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s,atrim=end_sample=%d" % (sr, layout, (j0 - R) * spf)] if j0 > R else []
+    fg = ("[0:a]%s[s];[1:a:%d]%s[d];[s][d]concat=n=2:v=0:a=1[o]" % (fmt, di, fmt)) if pre else "[0:a:%d]%s[o]" % (di, fmt)
+    b = _ff([*pre, "-ss", "%.6f" % ts, "-t", "%.6f" % ((R + len(sizes) + 3) * spf / sr), "-i", repl, "-vn",
+             "-filter_complex", fg, "-map", "[o]",
+             "-c:a", kind, "-b:a", "%dk" % br, *extra, "-f", kind, "-"])
     fr = _frames(kind, b)
     if len(fr) < j0 + len(sizes):
         raise sx.ToolError("the %s encoder made too few frames" % kind)
@@ -542,9 +613,70 @@ def encode_framed(kind, repl, di, t0, sizes, first, ch):
     return out
 
 
-def encode_fixed(kind, repl, di, t0, nbytes, wfx):
-    """nbytes of PCM, A-law, mu-law or ADPCM from the donor audio di starting at donor time t0"""
+FIX_EDGE = 2048  # samples of the original just before a fixed-block stretch, matched against the donor's
+FIX_SEARCH_S = 0.002  # the offset is found to 1 ms and Matroska times are whole ms: the donor's start is refined within +-2 ms
+FIX_CONF = 0.9  # a weaker match (another master) keeps the offset as found
+
+
+def _wav(fmt, data):
+    """a WAV of a WAVEFORMATEX and sample bytes, for ffmpeg to read from a pipe"""
+    return (b"RIFF" + struct.pack("<I", 20 + len(fmt) + (len(fmt) & 1) + len(data)) + b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
+            + bytes(len(fmt) & 1) + b"data" + struct.pack("<I", len(data)) + data)
+
+
+def _mid(kind):
+    """(ffmpeg codec, array code, WAVE tag) of the lossless samples a fixed kind is matched and trimmed in"""
+    return ("pcm_f64le", "d", 3) if kind in ("pcm_f32", "pcm_f64") else ("pcm_s32le", "i", 1)
+
+
+def _mono(raw, ch, code):
+    a = array.array(code)
+    a.frombytes(raw[:len(raw) // a.itemsize * a.itemsize])
+    if sys.byteorder == "big":
+        a.byteswap()
+    return [sum(a[i:i + ch]) / ch for i in range(0, len(a) - ch + 1, ch)]
+
+
+def fixed_edge(o, src, kind, wfx, pa):
+    """mono samples of the original's stream just before its byte pa, read from the original file itself (outside the
+    stretch, so there); None when it cannot be read"""
     _tag, ch, sr, abps, align, _bits = _ints(wfx)
+    nb = min(-(-FIX_EDGE * abps // (sr * align)), pa // align) * align  # whole blocks: an ADPCM decode starts at a block
+    if not src or nb <= 0:
+        return None
+    try:
+        fd = os.open(src, os.O_RDONLY)
+        try:
+            raw = o.kread(SimpleNamespace(read=lambda a, b: os.pread(fd, b - a, a)), pa - nb, nb)
+        finally:
+            os.close(fd)
+        if len(raw) != nb:
+            return None
+        codec, code, _w = _mid(kind)
+        return _mono(_ff(["-f", "wav", "-i", "pipe:0", "-c:a", codec, "-f", codec[4:], "-"], inp=_wav(wfx, raw)), ch, code) or None
+    except (OSError, sx.ToolError, sx.OrigRefuse):
+        return None
+
+
+def encode_fixed(kind, repl, di, t0, nbytes, wfx, edge=None):
+    """nbytes of PCM, A-law, mu-law or ADPCM from the donor audio di starting at donor time t0. edge: the original's mono
+    samples just before the stretch (fixed_edge); the donor's start then moves to the sample that matches them"""
+    _tag, ch, sr, abps, align, _bits = _ints(wfx)
+    m = round(FIX_SEARCH_S * sr)
+    pre = len(edge) + m if edge else 0
+    if edge and t0 - pre / sr >= 0:
+        codec, code, wtag = _mid(kind)
+        fb = ch * array.array(code).itemsize
+        w = _wav_data(_ff(["-ss", "%.6f" % (t0 - pre / sr), "-t", "%.6f" % ((pre + m) / sr + nbytes / abps + 0.5), "-i", repl, "-vn",
+                           "-map", "0:a:%d" % di, "-ac", str(ch), "-ar", str(sr), "-c:a", codec, "-f", "wav", "-"]))
+        lag, conf = sx.best_lag(edge, _mono(w[:(pre + m) * fb], ch, code), m)
+        skip = pre + (lag if conf >= FIX_CONF else 0)
+        fmt = struct.pack("<HHIIHH", wtag, ch, sr, sr * fb, fb, 8 * fb // ch)
+        enc = ["-block_size", str(align)] if kind in ("ima", "msadpcm") else []
+        b = _wav_data(_ff(["-f", "wav", "-i", "pipe:0", "-c:a", _FIXED[kind], *enc, "-f", "wav", "-"], inp=_wav(fmt, w[skip * fb:])))
+        if len(b) < nbytes:
+            raise sx.Refuse("the donor's audio ends inside the stretch")
+        return b[:nbytes]
     args = ["-ss", "%.6f" % t0, "-t", "%.6f" % (nbytes / abps + 0.5), "-i", repl, "-vn", "-map", "0:a:%d" % di,
             "-ac", str(ch), "-ar", str(sr), "-c:a", _FIXED[kind]]
     if kind in ("ima", "msadpcm"):
@@ -628,9 +760,10 @@ def _pick(streams, ch):
     raise sx.Refuse("the replacement has no audio")
 
 
-def rebuild(lay, kept, at, to, repl, off, base, rep):
+def rebuild(lay, kept, at, to, repl, off, base, rep, src=None):
     """[(file offset, bytes)] that put back the audio of the original's [at, to) for every stream the offload punched.
-    off: donor time minus original time; base: the original's start time. Refuse when a stream cannot be made."""
+    off: donor time minus original time; base: the original's start time; src: the original file, read outside the
+    stretch to line a fixed-block stream's donor up to the sample. Refuse when a stream cannot be made."""
     pieces = []
     streams = None
     for n, raw in sorted(kept.aud.items()):
@@ -649,7 +782,7 @@ def rebuild(lay, kept, at, to, repl, off, base, rep):
         if kind in _FIXED:
             if pb > pa:
                 di = _pick(streams, ch)
-                blob = encode_fixed(kind, repl, di, o.time(pa) + base + off, pb - pa, wfx)
+                blob = encode_fixed(kind, repl, di, o.time(pa) + base + off, pb - pa, wfx, fixed_edge(o, src, kind, wfx, pa))
                 pieces += o.pieces(pa, blob)
                 r.update(rung=2, bytes=pb - pa)
             continue
