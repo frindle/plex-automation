@@ -315,7 +315,7 @@ def selfcheck(orig, reb, say=print, geo=None, fps=None):
     res["b"] = good
     say("CHECK b rebuilt vs itself at 1180 s, 60 s x2: rc %s, frames %s of %d packets, lost %d (filter graph rebuilds inside runs %d), unequal %d, runs identical %s, cpu %.1fs (one pass per segment, %d segments)  %s" % (
         [x[5] for x in runs], [len(x[0]) for x in runs], len(r[3]), len(r[1]), rb, sum(1 for x in r[0] if not (x[1] > 0.99999 and x[2] == 0)), same, r[4], r[7]["segments"], "PASS" if good else "FAIL"))
-    say("   lost times:", " ".join("%.3f" % x for x in r[1][:40]))
+    say("   lost times:", " ".join("%.3f" % x for x in r[1][:40]), "| segments rerun with another graph variant (seek, variant, rc):", r[7]["retries"])
     # c: a 1-frame and a 1 s offset score clearly lower
     base = summ(run(orig, orig, 1100, 4)[0])[0]
     one = run(orig, orig, 1100, 4, ss_b=1100 + 1 / fps)
