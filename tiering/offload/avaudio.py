@@ -24,9 +24,9 @@ import subprocess
 
 from . import stitch as sx
 
-# kinds whose rebuild the lab has passed; the offload punches the audio of these (the rest stays on disk with the rest of
-# the range's bytes, as before)
-PROVEN: frozenset = frozenset()
+# kinds whose rebuild the lab has passed (job 2832: MP3 CBR/VBR/CRC/no-tile and AC-3, both rungs, zero new decode errors,
+# Plex seams clean); the offload punches the audio of these (the rest stays on disk with the rest of the range's bytes)
+PROVEN: frozenset = frozenset({"mp3", "ac3"})
 
 MAXBACK = 1000  # frames searched back from a cut for one with main_data_begin 0 (26 s of MP3)
 NEED = -1  # a header that needs more bytes to be read

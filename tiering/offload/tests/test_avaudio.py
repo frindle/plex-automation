@@ -149,7 +149,8 @@ def test_gate_keeps_unproven_kinds_on_disk(tmp_path):
     vch, keys = video()
     data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_mp3(), 0, 1152, 44100, mp3_stream(200))])
     lay = av.AviLayout(str(tmp_path / "a.avi"))
-    assert aa.PROVEN == frozenset() and aa.keep_plan(lay, 0, len(data), []) == ({}, [])
+    assert aa.keep_plan(lay, 0, len(data), [], frozenset({"ac3"})) == ({}, [])
+    assert aa.keep_plan(lay, 0, len(data), [])[1]  # MP3 is proven
 
 
 # ---------------------------------------------------------------- the offload and rung 1
