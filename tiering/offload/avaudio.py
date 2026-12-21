@@ -213,7 +213,7 @@ def edge(S, E, F, pc, res):
     n = len(S)
     u, g = bisect.bisect_left(S, pc), bisect.bisect_right(E, pc)
     m = g
-    while res and g < n and not F[g]:
+    while res and g < n and not F[g] and S[g] != pc:  # a unit that starts at the cut is remade, with no back reference
         g -= 1
         if g < 0 or g <= m - MAXBACK:
             return u, None
@@ -223,6 +223,37 @@ def edge(S, E, F, pc, res):
 def _span(S, E, pc, g):
     """stream byte where a rebuild that ends at the cut pc stops: the start of the guard unit"""
     return S[g] if g < len(S) else (E[-1] if E else pc)
+
+
+def _mdb(h):
+    """(main_data_begin, bytes of the header, CRC and side information) of the MP3 frame that starts h"""
+    mpeg1, mono = (h[1] >> 3) & 3 == 3, h[3] >> 6 == 3
+    sl = (17 if mono else 32) if mpeg1 else (9 if mono else 17)
+    o = 4 if h[1] & 1 else 6
+    if len(h) < o + 2:
+        raise ValueError("short MP3 header")
+    return ((h[o] << 1 | h[o + 1] >> 7) if mpeg1 else h[o]), o + sl
+
+
+def _tail(rd, S, g):
+    """(j, start) for a cut before unit g when no unit before it is free of back references: the kept bytes begin at
+    the stream byte start, the rebuild stops with unit j - 1 (which keeps its last S[j] - start bytes) and the units
+    from j on read back only kept bytes. None when the bytes they read back reach beyond the unit before."""
+    j = start = g
+    start = S[g]
+    for _ in range(4):
+        try:
+            mdb, hl = _mdb(rd(S[j], 40))
+        except ValueError:
+            return None
+        start = min(start, S[j] - mdb)
+        if j and start >= S[j - 1] + hl:
+            return j, start
+        if not j:
+            return None
+        j -= 1
+        start = min(start, S[j])
+    return None
 
 
 def _stream_read(lay, offs, cum, pos, n):
@@ -269,11 +300,14 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
         for c in cuts:
             pc = cum[bisect.bisect_left(offs, c)]
             u, g = edge(S, E, F, pc, kind == "mp3")
-            if g is None:
-                keep = None  # a cut no rebuild could end at: punching would leave bytes nothing can remake
-                break
             keep.append((pc, S[u] if u < len(S) else cum[-1]))
-            if (s := _span(S, E, pc, g)) < pc:
+            if g is None and pc:  # every frame reads back: keep the bytes the frames after the cut read (no rebuild ends at the first byte)
+                t = _tail(lambda q, z: _stream_read(lay, offs, cum, q, z), S, bisect.bisect_right(E, pc))
+                if t is None:
+                    keep = None  # a cut no rebuild could end at: punching would leave bytes nothing can remake
+                    break
+                keep.append((t[1], pc))
+            elif g is not None and (s := _span(S, E, pc, g)) < pc:
                 keep.append((s, pc))
         if keep is None:
             continue
@@ -369,9 +403,10 @@ def _p23(side, mpeg1, mono):
     return tot
 
 
-def mp3_frame(enc, size, bri, pad, prot):
+def mp3_frame(enc, size, bri, pad, prot, res=0, silent=False):
     """an encoded frame (no bit reservoir) remade as one of exactly `size` bytes with the original's bit rate index,
-    padding and CRC bit; None when its data does not fit the original's frame"""
+    padding and CRC bit, its last `res` bytes left for the original's; None when its data does not fit. silent: a frame
+    of no data instead (the frame that can carry none, or whose bit rate leaves no room)"""
     mpeg1 = (enc[1] >> 3) & 3 == 3
     mono = enc[3] >> 6 == 3
     sl = (17 if mono else 32) if mpeg1 else (9 if mono else 17)
@@ -380,15 +415,18 @@ def mp3_frame(enc, size, bri, pad, prot):
     mdb = (side[0] << 1 | side[1] >> 7) if mpeg1 else side[0]
     if mdb:
         raise sx.ToolError("the MP3 encoder used the bit reservoir")
-    cap = size - 4 - (0 if prot else 2) - sl
-    used = (_p23(side, mpeg1, mono) + 7) // 8
-    if used > cap or used > len(main):
-        return None
+    cap = size - 4 - (0 if prot else 2) - sl - res
+    if silent:
+        side, main, used = bytes(sl), b"", 0
+    else:
+        used = (_p23(side, mpeg1, mono) + 7) // 8
+        if used > cap or used > len(main):
+            return None
     h = bytearray(enc[:4])
     h[1] = (h[1] & 0xFE) | prot
     h[2] = bri << 4 | (h[2] & 0x0D) | pad << 1
     crc = b"" if prot else struct.pack(">H", _crc16(bytes(h[2:4]) + side))
-    return bytes(h) + crc + side + main[:used] + bytes(cap - used)
+    return bytes(h) + crc + side + main[:used] + bytes(cap - used + res)
 
 
 def _frames(kind, data):
@@ -407,8 +445,9 @@ def _mp3_rates(ver, sr):
     return out
 
 
-def encode_mp3(repl, di, t0, sizes, first, ch):
-    """frames of exactly `sizes` bytes from the donor audio di, whose first frame's content is at donor time t0"""
+def encode_mp3(repl, di, t0, sizes, first, ch, tail=0):
+    """frames of exactly `sizes` bytes from the donor audio di, whose first frame's content is at donor time t0; the last
+    one carries data in all but its last `tail` bytes (they are left zero)"""
     x = first
     ver, sr = (x[1] >> 3) & 3, _SR[(x[1] >> 3) & 3][(x[2] >> 2) & 3]
     prot = x[1] & 1
@@ -438,16 +477,15 @@ def encode_mp3(repl, di, t0, sizes, first, ch):
         left = 0
         for k in range(len(sizes)):
             if out[k] is None:
-                f = mp3_frame(encs[cur[k]][R + k], sizes[k], want[k][0], want[k][1], prot)  # the header keeps the original's rate
+                r = tail * (k == len(sizes) - 1)
+                f = mp3_frame(encs[cur[k]][R + k], sizes[k], want[k][0], want[k][1], prot, r)  # the header keeps the original's rate
                 if f is None and cur[k] > 1:
                     cur[k] -= 1  # a smaller frame's data fits where this one's does not
                     left += 1
                 else:
-                    out[k] = f
+                    out[k] = f or mp3_frame(encs[cur[k]][R + k], sizes[k], want[k][0], want[k][1], prot, r, True)
         if not left:
             break
-    if any(f is None for f in out):
-        raise sx.ToolError("MP3 frames that fit nowhere")
     return out
 
 
@@ -560,6 +598,19 @@ class Orig:
             return (self.glob[g] + inside) / _ints(t["wfx"])[3]
         return g * t["tick"] / t["rate"] + (bisect.bisect_left(S, q) - bisect.bisect_left(S, self.cum[k])) * spf / sr
 
+    def kread(self, kept, q, n):
+        """n bytes of the stream from byte q on, from what the offload kept"""
+        out, k = b"", bisect.bisect_right(self.cum, q) - 1
+        try:
+            while len(out) < n and k < len(self.offs):
+                a = q + len(out) - self.cum[k]
+                z = min(n - len(out), self.sizes[k] - a)
+                out += kept.read(self.offs[k] + a, self.offs[k] + a + z)
+                k += 1
+        except ValueError as e:
+            raise sx.OrigRefuse("the offload did not keep the bytes after the stretch: %s" % e) from e
+        return out
+
     def pieces(self, q0, blob):
         """[(file offset, bytes)] that lay blob over the stream from byte q0 on"""
         out, k, p = [], bisect.bisect_right(self.cum, q0) - 1, 0
@@ -616,8 +667,12 @@ def rebuild(lay, kept, at, to, repl, off, base, rep):
         S, E, F = [u[0] for u in units], [u[0] + u[1] for u in units], [u[2] for u in units]
         u0, _ = edge(S, E, F, pa, kind == "mp3")
         _, g = edge(S, E, F, pb, kind == "mp3")
+        tail = 0
         if g is None:
-            raise sx.OrigRefuse("no %s frame without back references before the stretch's end" % kind)
+            t = _tail(lambda q, z: o.kread(kept, q, z), S, bisect.bisect_right(E, o.at(to)))
+            if t is None:
+                raise sx.OrigRefuse("no %s frame without back references before the stretch's end" % kind)
+            g, tail = t[0], S[t[0]] - t[1]
         if g <= u0:
             continue
         want = units[u0:g]
@@ -644,11 +699,13 @@ def rebuild(lay, kept, at, to, repl, off, base, rep):
             if kind == "dts":
                 raise sx.Unsupported("the replacement's DTS frames are not the original's and no open encoder makes DTS")
             if kind == "mp3":
-                got = encode_mp3(repl, di, t0, sizes, first, ch)
+                got = encode_mp3(repl, di, t0, sizes, first, ch, tail)
             else:
                 got = encode_framed(kind, repl, di, t0, sizes, first, ch)
             r.update(rung=2, units=len(want))
         if [len(f) for f in got] != [u[1] for u in want]:
             raise sx.ToolError("rebuilt %s units differ in size from the original's" % kind)
+        if tail:
+            got[-1] = got[-1][:-tail]  # the original's bytes there were kept
         pieces += o.pieces(S[u0], b"".join(got))
     return sorted(pieces)

@@ -176,12 +176,35 @@ def test_keep_then_donor_copy_is_byte_identical(tmp_path, monkeypatch, split):
     assert assemble(data, kept, vsp, at, to, pcs) == data[at:to]
 
 
-def test_mp3_without_a_frame_free_of_back_references_stays_on_disk(tmp_path):
+@pytest.mark.parametrize("split", [300, 1000])
+def test_mp3_with_every_frame_reading_back_keeps_only_the_bytes_the_next_frames_read(tmp_path, monkeypatch, split):
     vch, keys = video()
-    fr = [mp3f(k, 100 + k % 50) for k in range(200)]  # every frame reads the one before
-    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_mp3(), 0, 1152, 44100, fr)])
-    lay, _kept, _vsp, _at, _to, holes, tabs = run_keep(tmp_path, data, {"mp3"})
-    assert not holes and not tabs  # no rebuild could end at a cut, so nothing is punched
+    fr = [mp3f(k, 100 + k % 50, pad=int(k % 3 == 0)) for k in range(200)]
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_mp3(), 0, 1152, 44100, fr)], split)
+    lay, kept, vsp, at, to, holes, _t = run_keep(tmp_path, data, {"mp3"})
+    assert holes and os.path.getsize(tmp_path / "k") < 0.25 * len(data)
+    raw = b"".join(fr)
+    donor = {u[3]: raw[u[0]:u[0] + u[1]] for u in aa.split("mp3", raw)[1]}
+    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "eng")])
+    monkeypatch.setattr(aa, "_copy_units", lambda *a: donor)
+    pcs = aa.rebuild(lay, kept, at, to, "donor", 0.0, 0.0, {})
+    assert assemble(data, kept, vsp, at, to, pcs) == data[at:to]
+
+
+def test_mp3_frame_leaves_the_tail_and_falls_back_to_a_silent_frame():
+    enc = mp3f(0, 0, p23=(500, 0, 500, 0))
+    f = aa.mp3_frame(enc, 417, 9, 0, 1, 100)
+    assert len(f) == 417 and f[-100:] == bytes(100) and aa.mp3_frame(enc, 417, 9, 0, 1, 350) is None
+    s = aa.mp3_frame(enc, 417, 9, 0, 1, 350, True)
+    assert len(s) == 417 and aa._mpa(s, 0) == (417, 1) and not any(s[4:])
+
+
+def test_mp3_whose_next_frame_reads_back_past_the_one_before_stays_on_disk(tmp_path):
+    vch, keys = video()
+    fr = [mp3f(k, 400) for k in range(200)]  # 400 bytes back, where a frame holds 381
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_mp3(), 0, 1152, 44100, fr)], 300)
+    _lay, _kept, _vsp, _at, _to, holes, tabs = run_keep(tmp_path, data, {"mp3"})
+    assert not holes and not tabs
 
 
 # ---------------------------------------------------------------- rung 2
