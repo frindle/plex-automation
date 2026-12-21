@@ -53,6 +53,15 @@ def monkeypatch(_offload_package_as_before):
 
 
 @pytest.fixture(autouse=True)
+def _one_gop_at_a_time(monkeypatch):
+    """GOPs encoded side by side seed each other's QPs in whichever order they finish, so a replay could ask for a clip
+    the recording never made: one at a time, every run asks for the same encodes."""
+    for name in ("tiering.offload.mp4stitch", "offload.mp4stitch"):
+        if name in sys.modules:
+            monkeypatch.setattr(sys.modules[name], "JOBS", 1)
+
+
+@pytest.fixture(autouse=True)
 def _apply_env(monkeypatch):
     """Apply guards: the env switches are set, and the temp dirs count as a real disk
     file system (tests of the guard patch ops._fs_type again)."""
