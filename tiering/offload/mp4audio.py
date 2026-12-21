@@ -543,29 +543,56 @@ def make_he(S, t, ds, run, punched, out):
 
     def r(i):
         return t["clk"] + t["dts"][i] / t["timescale"] + S.voff_a
-    need = math.ceil(sx.SEAM_CAP_S / f) + sx.SEAM_WIN + 2
-    nxt, j = [], run[-1] + 1
-    while j < len(t["offs"]) and len(nxt) < need:
+    def frame(j):
         o = t["offs"][j]
         if o in out:
-            d = out[o]
-        elif o in S.kept.hashes:
-            break  # rebuild merged runs that near one another, so this is not reached
-        elif S.kept.klo <= o < S.kept.khi:
-            d = S.kept.read(o, o + t["sizes"][j])  # a sample punch() left local: the stub has a hole there
-        else:
-            d = S.orig._read(o, t["sizes"][j])
-        nxt.append((j, r(j), d))
+            return out[o]
+        if o in S.kept.hashes:
+            return None  # rebuild merged runs that near one another, so this is not reached
+        if S.kept.klo <= o < S.kept.khi:
+            return S.kept.read(o, o + t["sizes"][j])  # a sample punch() left local: the stub has a hole there
+        return S.orig._read(o, t["sizes"][j])
+    need = math.ceil(sx.SEAM_CAP_S / f) + sx.SEAM_WIN + 2
+    nxt, j = [], run[-1] + 1
+    while j < len(t["offs"]) and len(nxt) < need and (fr_ := frame(j)) is not None:
+        nxt.append((j, r(j), fr_))
         j += 1
+    pre = [(r(i), frame(i)) for i in range(max(0, run[0] - math.ceil(1.3 / f)), run[0])]
+    pre = pre[next((q + 1 for q in range(len(pre) - 1, -1, -1) if pre[q][1] is None), 0):]
+
+    def head_errs(E, h):
+        """seam A: the decoder's error lines for the original's frames before the run then the encode's from E[h] on. The
+        decoder keeps the original's SBR header until one of ours carries a header (env_facs_q 255, lab 2948)"""
+        w = [(r(run[0]) + q * f, E[h + q][1]) for q in range(min(sx.SEAM_WIN, len(E) - h))]
+        return sx.aac_pcm(x, pre + w, d)[1] if len(pre) >= 4 and len(w) >= 4 else []
     mean = sum(t["sizes"][i] for i in run) * 8 * core / 1024 / n
     # the encode starts on the original's frame grid, early enough that the seam test has its history
     m = min(math.ceil(max(0.0, r(run[0]) - (r(run[-1]) + f - sx.SEAM_PRE_S - sx.SEAM_SHIFT * f - 0.1)) / f), int(r(run[0]) / f))
-    ss, why = r(run[0]) - m * f, "no rung"
+    why = "no rung"
     low = HE_LOW * t["ch"]  # the last rung is punch()'s floor rate, so a sample at or above the floor fits there
+    m0 = m
     for bps in [mean * rel for rel in LADDER] + ([low] if mean * LADDER[-1] > low else []):
         with FF_LOCK, tempfile.TemporaryDirectory() as d:
+            m = m0
+            ss = r(run[0]) - m * f
             pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, bps, d)
             E = [(ss + p[0], p[1]) for p in pk if p[0] >= -0.0005]
+            e0 = head_errs(E, m) if len(E) >= m + 4 else ["the encode is shorter than its lead"]
+            if e0:
+                # header frames come at fixed counts from the encode's start: lengthen the lead so one lands on the run's first sample
+                h = next((h for h in range(m + 1, min(m + sx.HEAD_MAX_FRAMES, len(E) - 4, int(r(run[0]) / f)) + 1)
+                          if not head_errs(E, h)), None)
+                if h is None:
+                    why = "HE-AAC seam A: no encode frame within %d of the run's start decodes clean after the original's (first: %s)" % (
+                        sx.HEAD_MAX_FRAMES, str(e0[0])[:100])
+                    continue
+                m, ss = h, r(run[0]) - h * f
+                pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, bps, d)
+                E = [(ss + p[0], p[1]) for p in pk if p[0] >= -0.0005]
+                e1 = head_errs(E, m) if len(E) >= m + 4 else ["the encode is shorter than its lead"]
+                if e1:
+                    why = "HE-AAC seam A: the encode frame that parsed clean at lead %d does not with the lead moved there (%s)" % (h, str(e1[0])[:100])
+                    continue
             if len(E) < m + n or any(len(E[m + q][1]) > t["sizes"][run[q]] for q in range(n)):
                 over = [(len(E[m + q][1]) - t["sizes"][run[q]], q) for q in range(min(n, len(E) - m))]
                 w_ = max(over) if over else (0, 0)

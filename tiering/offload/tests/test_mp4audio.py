@@ -328,6 +328,7 @@ def _he_fake(monkeypatch, over=1.0, seam=0):
         return [((q - 2) * f, _he_frame(max(8, int(bps * f / 8 * over)))) for q in range(int(dur / f) + 1)]
     monkeypatch.setattr(ma.sx, "fdk_encode", enc)
     monkeypatch.setattr(ma.sx, "fdk_seam", lambda t, e, o, d: (seam, None))
+    monkeypatch.setattr(ma.sx, "aac_pcm", lambda t, fr, d: ([], []))  # seam A decodes clean
     return calls
 
 
@@ -380,6 +381,30 @@ def test_he_aac_seam_replaces_the_following_frames_only_inside_the_stretch(monke
     out = {t["offs"][i]: pk[t["offs"][i]] for i in range(150, 160)}
     got = ma.make_he(S, t, 0, run, set(range(100, 160)), out)
     assert sorted(got) == list(range(100, 153)) and all(len(got[i]) == t["sizes"][i] for i in got)
+
+
+def test_he_aac_seam_a_lengthens_the_lead_until_a_header_frame_starts_the_run(monkeypatch):
+    t = _he_track()
+    calls = _he_fake(monkeypatch)
+    enc, sss = ma.sx.fdk_encode, []
+    monkeypatch.setattr(ma.sx, "fdk_encode", lambda x, src, ds, ss, dur, bps, d: sss.append(ss) or enc(x, src, ds, ss, dur, bps, d))
+    errs = [["env_facs_q 255 is invalid"], ["env_facs_q 255 is invalid"], [], []]  # lead m, m+1: errors; m+2 parses clean
+    heads = []
+    monkeypatch.setattr(ma.sx, "aac_pcm", lambda x, fr, d: heads.append(fr[0][0]) or ([], errs.pop(0)))
+    S, _pk = _he_state(t, 100, 160)
+    got = ma.make_he(S, t, 0, list(range(100, 160)), set(range(100, 160)), {})
+    assert sorted(got) == list(range(100, 160)) and all(len(got[i]) == t["sizes"][i] for i in got)
+    assert len(calls) == 2 and sss[1] == pytest.approx(sss[0] - 2 * 1024 / 22050)  # one rung, encoded again 2 frames earlier
+    assert heads[0] < 100 * 1024 / 22050 and not errs  # the check decodes the original's frames before the run first
+
+
+def test_he_aac_seam_a_with_no_clean_start_is_an_error(monkeypatch):
+    t = _he_track()
+    _he_fake(monkeypatch)
+    monkeypatch.setattr(ma.sx, "aac_pcm", lambda x, fr, d: ([], ["env_facs_q 255 is invalid"]))
+    S, _pk = _he_state(t, 100, 160)
+    with pytest.raises(ma.sx.ToolError, match="seam A"):
+        ma.make_he(S, t, 0, list(range(100, 160)), set(range(100, 160)), {})
 
 
 def test_he_aac_seam_reads_the_samples_punch_left_local_from_the_kept_file(monkeypatch):
