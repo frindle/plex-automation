@@ -1,4 +1,6 @@
+import shutil
 import subprocess
+import tempfile
 import types
 
 import pytest
@@ -235,3 +237,140 @@ def test_copy_frames_wants_the_size_the_layout_and_the_time():
     assert ma.copy_frames(pk, [0.1, 0.2], [100, 100], 0.032, fp) is None  # the second over half a frame off its time
     assert ma.copy_frames(pk, [0.1], [100], 0.032, ma._fp(fr(102))) is None  # another layout
     assert ma.copy_frames(pk, [0.3, 0.332, 0.364], [100] * 3, 0.032, fp) is None  # the donor ends first
+
+
+# ---------------------------------------------------------------- HE-AAC
+
+def _asc(aot, core_i, ch, ext_i=None):
+    """AudioSpecificConfig bytes: explicit SBR/PS (aot 5/29: the core's own type 2 follows the extension rate) or plain LC"""
+    bits = format(aot, "05b") + format(core_i, "04b") + format(ch, "04b")
+    if ext_i is not None:
+        bits += format(ext_i, "04b") + format(2, "05b")
+    bits += "0" * (-len(bits) % 8)
+    return int(bits, 2).to_bytes(len(bits) // 8, "big")
+
+
+def _esds(asc):
+    return bytes(4) + bytes([3, 25, 0, 1, 0, 4, 17, 0x40, 0x15] + [0] * 11 + [5, len(asc)]) + asc
+
+
+def test_entry_info_detects_he_aac_v1_v2_and_implicit_sbr():
+    # indices: 7 = 22050 Hz, 4 = 44100 Hz
+    v1 = ma.entry_info(b"mp4a", {b"esds": _esds(_asc(5, 7, 2, 4))}, 2, 44100)
+    assert (v1["key"], v1["rate"], v1["core"], v1["ch"]) == ("heaac", 44100, 22050, 2)
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(5, 7, 2, 4))}, 2, 22050)["rate"] == 44100  # the entry may say the core rate
+    v2 = ma.entry_info(b"mp4a", {b"esds": _esds(_asc(29, 7, 1, 4))}, 2, 44100)  # PS: a mono core, stereo out
+    assert (v2["key"], v2["ch"], v2["core"]) == ("heaac", 2, 22050)
+    imp = ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 7, 2))}, 2, 44100)  # LC config at half the entry's rate
+    assert (imp["key"], imp["rate"], imp["core"]) == ("heaac", 44100, 22050)
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 2))}, 2, 48000)["key"] == "aac"
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 7, 2))}, 2, 22050) is None  # a half-rate LC may still hide SBR
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(5, 7, 2, 4))[:-2]}, 2, 44100) is None  # a cut config
+    assert ma.SPF["heaac"] == 2048 and "heaac" not in ma.PROVEN  # offload stays off until the labs pass
+
+
+def _he_track(n=400, ch=2, size=200):
+    core = 22050
+    return dict(key="heaac", ch=ch, rate=44100, core=core, asc=_asc(5, 7, 2, 4), spf=2048, sizes=[size] * n,
+                offs=[1000 + 300 * i for i in range(n)], dts=[1024 * i for i in range(n)], timescale=core, spf_ticks=1024, clk=0.0, lang="eng")
+
+
+def _he_frame(size):
+    return _aac(8 * size - 3)  # a toy raw_data_block of exactly `size` bytes
+
+
+def _he_fake(monkeypatch, over=1.0, seam=0):
+    """fdkaac's encode as frames of the bitrate's size (times `over`), two lead frames before time 0; the seam's k"""
+    calls = []
+
+    def enc(x, src, ds, ss, dur, bps, d):
+        calls.append(bps)
+        f = 1024 / 22050
+        return [((q - 2) * f, _he_frame(max(8, int(bps * f / 8 * over)))) for q in range(int(dur / f) + 1)]
+    monkeypatch.setattr(ma.sx, "fdk_encode", enc)
+    monkeypatch.setattr(ma.sx, "fdk_seam", lambda t, e, o, d: (seam, None))
+    return calls
+
+
+def _he_state(t, lo, hi):
+    pk = {t["offs"][i]: _he_frame(t["sizes"][i]) for i in range(len(t["offs"]))}
+    S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=lambda o, n: pk[o]),
+                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(lo, hi)}),
+                              rep={}, donor_audio={1: (0, "flac")}, voff_a=0.0, repl="donor")
+    return S, pk
+
+
+def test_he_aac_rebuild_makes_every_frame_the_exact_size_and_never_silence(monkeypatch):
+    t = _he_track()
+    t["sizes"][120] = 150  # a smaller one among them
+    calls = _he_fake(monkeypatch, over=1.1)  # the encoder runs 10 % over: the first rung (0.95) misses, a lower one fits
+    S, _pk = _he_state(t, 100, 160)
+    out = ma.rebuild(S, 0, 10 ** 9)
+    assert sorted(out) == t["offs"][100:160] and all(len(out[t["offs"][i]]) == t["sizes"][i] for i in range(100, 160))
+    assert calls == sorted(calls, reverse=True) and len(calls) == 3  # the 150-byte sample needs the third rung, for the whole run
+    r = S.rep["audio"]["1"]
+    assert (r["key"], r["silent"], r["copied"]) == ("heaac", 0, 0)
+
+
+def test_he_aac_fdkaac_missing_a_size_is_an_error(monkeypatch):
+    t = _he_track()
+    _he_fake(monkeypatch, over=10)
+    S, _pk = _he_state(t, 100, 160)
+    with pytest.raises(ma.sx.ToolError):
+        ma.rebuild(S, 0, 10 ** 9)
+
+
+def test_he_aac_seam_replaces_the_following_frames_only_inside_the_stretch(monkeypatch):
+    t = _he_track()
+    _he_fake(monkeypatch, seam=3)
+    S, pk = _he_state(t, 100, 160)  # frames 160 on are the original's, outside the stretch
+    with pytest.raises(ma.sx.ToolError):
+        ma.rebuild(S, 0, 10 ** 9)
+    # a copied stretch after the run: its first 3 frames are replaced
+    run = list(range(100, 150))
+    out = {t["offs"][i]: pk[t["offs"][i]] for i in range(150, 160)}
+    got = ma.make_he(S, t, 0, run, set(range(100, 160)), out)
+    assert sorted(got) == list(range(100, 153)) and all(len(got[i]) == t["sizes"][i] for i in got)
+
+
+def test_he_aac_soundless_donor_refuses(monkeypatch):
+    t = _he_track()
+    _he_fake(monkeypatch)
+    S, _pk = _he_state(t, 100, 110)
+    S.donor_audio = {}
+    with pytest.raises(ma.sx.Refuse):
+        ma.rebuild(S, 0, 10 ** 9)
+
+
+def test_he_aac_provable_wants_fdkaac_and_no_sample_under_its_smallest_frame(monkeypatch):
+    t = _he_track()
+    ma._he_floor.cache_clear()
+    monkeypatch.setattr(ma.sx, "fdk_info", lambda t_: (None, "no fdkaac"))
+    assert not ma.provable(t, t["sizes"])
+    ma._he_floor.cache_clear()
+    monkeypatch.setattr(ma, "_he_floor", lambda *a: 120)
+    assert ma.provable(t, [200, 150]) and not ma.provable(t, [200, 100])
+    ma._he_floor.cache_clear() if hasattr(ma._he_floor, "cache_clear") else None
+
+
+@pytest.mark.skipif(not shutil.which("fdkaac"), reason="needs fdkaac")
+def test_he_aac_real_encode_fits_the_sizes_and_decodes_clean_across_the_seam(tmp_path):
+    a, b = str(tmp_path / "a.mka"), str(tmp_path / "b.mka")
+    for p, f in ((a, 440), (b, 660)):  # audio only: no video is encoded here
+        _ffm("-f", "lavfi", "-i", "sine=f=%d:r=44100" % f, "-t", "8", "-ac", "2", "-c:a", "pcm_s16le", p)
+    t = _he_track(n=300, size=0)
+    x = ma._sxt(t)
+    with tempfile.TemporaryDirectory() as d:
+        orig = [fr for _s, fr, _l in ma.sx.fdk_encode(x, a, 0, 0.0, 6.5, 48000, d) if _s >= 0][:300]
+    t["sizes"] = [len(fr) for fr in orig]
+    pk = {t["offs"][i]: orig[i] for i in range(len(orig))}
+    S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=lambda o, n: pk[o]),
+                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(100, 200)}),
+                              rep={}, donor_audio={1: (0, "pcm")}, voff_a=0.0, repl=b)
+    out = ma.rebuild(S, 0, 10 ** 9)
+    assert sorted(out) == t["offs"][100:200] and all(len(out[t["offs"][i]]) == t["sizes"][i] for i in range(100, 200))
+    fr = [pk[o] if o not in out else out[o] for o in t["offs"]]
+    f = 1024 / 22050
+    with tempfile.TemporaryDirectory() as d:
+        pcm, errs = ma.sx.aac_pcm(x, [(i * f, fr[i]) for i in range(60, 260)], d)
+    assert not errs
