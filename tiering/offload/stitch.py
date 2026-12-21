@@ -3420,12 +3420,18 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None)
     return 0.0 if abs(g) < LEVEL_DEAD_DB else max(-LEVEL_CLAMP_DB, min(LEVEL_CLAMP_DB, g))
 
 
+_AC_LAYOUT = {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}  # the layouts ffmpeg's -ac 1/2/6/8 write
+
+
 def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None):
     """(the -af for donor stream ri's encodes or None, what was measured for the report): the upmix, then the gain measured on
     it; took_s: the measuring reads sit before the first rebuilt piece of a live rebuild"""
     t0 = time.monotonic()
     pan = donor_filter(och, dch, 0)
-    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan, dur, notes)
+    # an encode with fewer channels than the donor (7.1 -> a DTS/E-AC-3 core's 5.1, 5.1 -> stereo) downmixes it quieter (lab
+    # 2979 dtsx: -2.3 dB): measure it through the layout the encode's -ac gives
+    down = "aformat=channel_layouts=%s" % _AC_LAYOUT[och] if dch > och and och in _AC_LAYOUT else None
+    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes)
     return donor_filter(och, dch, g), {"gain_db": round(g, 2), "upmix": "%d->%d centre fill" % (dch, och) if pan else None,
                                        "took_s": round(time.monotonic() - t0, 2)}
 
