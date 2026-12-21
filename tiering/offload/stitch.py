@@ -5639,7 +5639,7 @@ def build_chunk(S, c):
     rate, filled = {}, set()  # interval -> the rate it was encoded at, where not the chunk's; intervals that took the fill pass
     if S.copy_video:
         vpk = {i: S.vpk[i] for i in range(i0, i1)}
-    elif S.v.get("enc") == "libx265" and X265_JOBS > 1 and i1 - i0 > 1:
+    elif (S.v.get("enc") == "libx265" and X265_JOBS > 1 or S.v.get("enc") in VP9_ENCS) and i1 - i0 > 1:  # vp9_qsv ignores forced key frames (lab 2785): one encode per interval
         vpk, rate = enc_intervals(S, i0, i1)
     else:
         vpk, xk = {}, getattr(S, "xkey", None)
@@ -5751,7 +5751,7 @@ def enc_intervals(S, i0, i1):
             raise ToolError("interval %d: encoder keyframes at %s, the cue at %s" % (
                 i, [pk[j][0] for j in keys][:5], S.target[k0]))
         return pk, br
-    with ThreadPoolExecutor(min(X265_JOBS, i1 - i0), thread_name_prefix="x265-iv") as ex:
+    with ThreadPoolExecutor(1 if S.v.get("enc") in VP9_ENCS else min(X265_JOBS, i1 - i0), thread_name_prefix="x265-iv") as ex:  # one GPU encoder
         got = list(ex.map(one, range(i0, i1)))
     return ({i: g[0] for i, g in zip(range(i0, i1), got)}, {i: g[1] for i, g in zip(range(i0, i1), got)})
 

@@ -97,3 +97,22 @@ def test_blocker_why_refuses_what_the_encoder_cannot_write():
 
 def test_vp9_stays_refused_until_the_gpu_lab_proves_it(tmp_path):
     assert st.VP9_PROVEN is False and "not proved" in st.vp9_blockers(None, {"number": 1})
+
+
+def test_vp9_qsv_encodes_each_interval_on_its_own_because_it_ignores_forced_key_frames(tmp_path, monkeypatch):
+    # lab 2785: vp9_qsv wrote one key frame for a 180 s encode with -force_key_frames at every cue; -g did work.
+    # An interval's encode starts with a key frame, so each cue interval is its own encode (no key list)
+    from fractions import Fraction
+    from types import SimpleNamespace
+    asked = []
+    monkeypatch.setattr(st, "video_cmd", lambda v, src, ss, dur, bps, mx, bs, keys, out, frames=None: asked.append((round(ss * 25), keys, frames)) or ("enc",))
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, i == 0, bytes(800)) for i, t in enumerate(slots)])
+    ivs = [{"t": i * 1000, "pos": 5000 + i * 60_000, "end_pos": 65_000 + i * 60_000, "end_t": (i + 1) * 1000} for i in range(3)]
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=3, k0=0, k1=75, bps=400_000, maxr=450_000)], vtn=1, copy_video=False, ivs=ivs, kidx=[0, 25, 50], N=75,
+        fps=Fraction(25), target=[k * 40 for k in range(75)], aux_by=[[], [], []], placed_v=[], v={"enc": "vp9_qsv"}, repl="r",
+        tmp=lambda name: str(tmp_path / name), timed=lambda cmd: None, v_start=lambda k: k / 25, ps_est=0, fb=0, pid=None,
+        secs=lambda t: t / 1000)
+    p0, blob, per = st.build_chunk(S, 0)
+    assert p0 == 5000 and len(blob) == 180_000
+    assert asked[:3] == [(0, [], 25), (25, [], 25), (50, [], 25)]
