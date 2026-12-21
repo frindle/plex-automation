@@ -44,7 +44,7 @@ def test_block_reference():
 
 
 def test_summary_and_per_second():
-    fr = [(i / 24, i / 24, 1.0 if i < 24 else 0.5, 0.0 if i < 24 else 1e-4) for i in range(48)]
+    fr = [(i / 24, 1.0 if i < 24 else 0.5, 0.0 if i < 24 else 1e-4) for i in range(48)]
     ps = gs.per_second(fr, 0)
     assert ps[0][0] == 1.0 and ps[1][0] == 0.5 and ps[0][1] == 99.0
     assert abs(gs.summ(fr)[0] - 0.75) < 1e-9

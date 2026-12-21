@@ -92,12 +92,12 @@ def psnr(mse):
 
 
 def summ(fr):
-    """(mean SSIM, PSNR of the mean MSE) over frames [(pts_a, pts_b, ssim, mse), ...]"""
-    return sum(f[2] for f in fr) / len(fr), psnr(sum(f[3] for f in fr) / len(fr))
+    """(mean SSIM, PSNR of the mean MSE) over frames [(pts, ssim, mse), ...]"""
+    return sum(f[1] for f in fr) / len(fr), psnr(sum(f[2] for f in fr) / len(fr))
 
 
 def per_second(fr, t0):
-    """frames grouped by whole seconds from t0 by the time of side a: {second: (mean SSIM, PSNR)}"""
+    """frames grouped by whole seconds from t0: {second: (mean SSIM, PSNR)}"""
     out = {}
     for f in fr:
         out.setdefault(int(f[0] - t0 + 1e-6), []).append(f)
@@ -135,13 +135,14 @@ def decoded_times(f, ss, t, extra=(), tmp="/tmp/dec.err"):
     out = []
     for ln in open(tmp):
         if "Parsed_showinfo" in ln and " pts_time:" in ln:
-            out.append(round(float(ln.split(" pts_time:")[1].split()[0]), 3))
+            out.append(round(float(ln.split(" pts_time:")[1].split()[0]) + ss, 3))
     return out, cpu() - c0
 
 
 def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False, derive=True, extra=(), tmp="/tmp/score.err"):
-    """score file a against file b over [ss, ss+t) (b starts at ss_b, default ss). Returns (frames, cpu_s, rc, err_tail)
-    where frames is [(pts_a, pts_b, ssim, mse)]. mode "map" maps VA-API frames to OpenCL on the GPU (zero copy), "copy"
+    """score file a against file b over [ss, ss+t) (b starts at ss_b, default ss). Returns (frames, cpu_s, rc, err_tail, info)
+    where frames is [(pts, ssim, mse)] with pts the output time of the pair (= side a's frame time) and info holds the
+    frame times each side delivered and how many times ffmpeg rebuilt its filter graph. mode "map" maps VA-API frames to OpenCL on the GPU (zero copy), "copy"
     moves them through RAM (slow on the CPU, only for comparison). Both sides pass scale_vaapi, which gives the kernel
     frames from one fixed surface pool even when the stream's parameter sets change (pool=False drops it). derive=False maps to the filter device instead of deriving one. rebase=True
     restarts each side's pts at 0 (setpts=PTS-STARTPTS, what lab 2727 did); the default keeps container times."""
@@ -151,7 +152,7 @@ def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False,
     mp = ("hwmap=derive_device=opencl:mode=read" if derive else "hwmap=mode=read") if mode == "map" else "hwdownload,format=%s,hwupload" % ("p010le" if pix == "p010" else pix)
     mp = ("scale_vaapi=format=%s," % pix if pool else "") + mp
     rb = "setpts=PTS-STARTPTS," if rebase else ""
-    graph = ("[0:v:0]showinfo@a,%s%s[a];[1:v:0]showinfo@b,%s%s[b];[a][b]program_opencl=source=/tmp/m.cl:kernel=m:inputs=2:size=%dx%d:shortest=1,hwdownload,format=p010le[o]" % (rb, mp, rb, mp, g.fw, g.fh))
+    graph = ("[0:v:0]showinfo@a,%s%s[a];[1:v:0]showinfo@b,%s%s[b];[a][b]program_opencl=source=/tmp/m.cl:kernel=m:inputs=2:size=%dx%d:shortest=1,hwdownload,format=p010le,showinfo@o[o]" % (rb, mp, rb, mp, g.fw, g.fh))
     open("/tmp/m.cl", "w").write(KERNEL)
     cmd = ["ffmpeg", "-nostdin", "-nostats", "-v", "info", "-init_hw_device", "vaapi=va:" + render_node(), "-init_hw_device", "opencl=ocl@va", "-filter_hw_device", "ocl",
            *HW, "-reinit_filter", "0", *extra, "-ss", str(ss), "-i", a, *HW, "-reinit_filter", "0", *extra, "-ss", str(ss_b), "-i", b,
@@ -168,8 +169,9 @@ def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False,
     rc = p.wait()
     err.seek(0)
     lines = err.read().splitlines()
-    pa, pb = ([float(ln.split(" pts_time:")[1].split()[0]) for ln in lines if "[showinfo@%s @" % i in ln and " pts_time:" in ln] for i in "ab")
-    n = min(len(fr), len(pa), len(pb))
-    out = [(pa[i], pb[i], fr[i][0], fr[i][1]) for i in range(n)]
+    pts = {i: [round(float(ln.split(" pts_time:")[1].split()[0]) + (ss_b if i == "b" else ss), 3) for ln in lines if "[showinfo@%s @" % i in ln and " pts_time:" in ln] for i in "abo"}
+    # the table frames and the output showinfo lines are the same frames in the same order, so the output pts label each one
+    out = [(pts["o"][i], fr[i][0], fr[i][1]) for i in range(min(len(fr), len(pts["o"])))]
+    info = {"a": set(pts["a"]), "b": set(pts["b"]), "reconfigs": sum("Reconfiguring filter graph" in ln for ln in lines)}
     tail = [ln for ln in lines if "showinfo@" not in ln][-3:]
-    return out, cpu() - c0, rc, tail
+    return out, cpu() - c0, rc, tail, info
