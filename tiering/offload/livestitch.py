@@ -165,6 +165,7 @@ def drop(stub, id) -> None:
 
 _ENC_CACHE: dict = {}  # codec -> (monotonic time, (encoder, preset))
 ENC_RECHECK_S = 60.0  # the GPU is shared (Plex transcodes on it too): look again this often
+_ENC_LOCK = threading.Lock()
 GPU_TRIES = 3  # a GPU encode of a piece that fails is tried this many times in all,
 GPU_WAIT_S = 5.0  # this far apart (a busy GPU frees its encode sessions as transcodes end)
 HEVC = "V_MPEGH/ISO/HEVC"
@@ -188,6 +189,15 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
     (only with TIERING_CPU_ENCODE=1; else RescueError)."""
     hevc = codec == "V_MPEGH/ISO/HEVC"
     fam = "av1" if codec == "V_AV1" else "mpeg2" if codec == "V_MPEG2" else "vp9" if codec == "V_VP9" else "hevc" if hevc else "h264"
+    with _ENC_LOCK:  # a prewarm() under way: wait for its answer, not a second probe
+        hit = _pick_locked(codec, fam, hevc, run, now)
+    enc = hit[1][0]
+    if not enc or (sx.is_cpu_enc(enc) and not sx.cpu_encode()):
+        raise RescueError("no GPU encoder opens and " + sx.CPU_OFF)
+    return hit[1]
+
+
+def _pick_locked(codec, fam, hevc, run, now):
     hit = _ENC_CACHE.get(codec)
     if hit is None or now() - hit[0] >= ENC_RECHECK_S:
         if os.environ.get("TIERING_GPU_LIBS") and gpu_setup.missing():
@@ -212,10 +222,7 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
                                    (("libx265", X265_LIVE_PRESET) if hevc else ("libx264", "veryfast")))
         if not found and (not sx.cpu_encode() or fam == "mpeg2"):  # MPEG-2 has no software path
             hit = _ENC_CACHE[codec] = (now(), (None, None))  # nothing the rule allows: the caller refuses
-    enc = hit[1][0]
-    if not enc or (sx.is_cpu_enc(enc) and not sx.cpu_encode()):
-        raise RescueError("no GPU encoder opens and " + sx.CPU_OFF)
-    return hit[1]
+    return hit
 
 
 def live_encoder(codec: str, w: int, h: int, pick=None) -> tuple:
@@ -631,6 +638,25 @@ class Rescue:
             self._on_take()
         except Exception as e:  # noqa: BLE001  # a lost alert never stops the rebuild
             log.warning("live stitch alert not sent: %s", type(e).__name__)
+
+    def prewarm(self) -> None:
+        """Someone watches: pick_encoder's GPU check (driver links, a probe encode per GPU: 5 s of the 30 s a
+        player's read waited in the 12-21 f3 smoke, 2960) runs now, beside the fill's search for the gone
+        stretch, and not after take(). Nothing else starts; a file that never loses a chunk only cost the probe."""
+        if self._enc:
+            return
+
+        def go():
+            try:
+                m = sx.open_layout(self.stub)
+                try:
+                    codec = m.tracks[m.vtrack]["codec"]
+                finally:
+                    m.f.close()
+                pick_encoder(codec)
+            except Exception as e:  # noqa: BLE001  # the rebuild asks again itself and reports what it finds
+                log.debug("encoder prewarm of %s: %s", self.id[:8], e)
+        threading.Thread(target=go, name=f"encwarm-{self.id[:8]}", daemon=True).start()
 
     def warm(self) -> None:
         """A chunk came back wrong again while someone watches: the release to rebuild from is

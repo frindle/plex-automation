@@ -2541,6 +2541,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         cursor, last_want, first = 0, None, True
         if rescue is not None:
             resc = rescue(row, stub, fpath, chunk_size, n_chunks, want)
+            if urgent is not None and urgent() and getattr(resc, "prewarm", None) is not None:
+                resc.prewarm()  # the GPU check runs while the fill looks for gone chunks, not after take()
             if gone_known and urgent is not None and urgent() and getattr(resc, "warm", None) is not None:
                 resc.warm()  # the pick (a minute or more) runs while the fill reaches the gone stretch
 

@@ -743,6 +743,42 @@ def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
     assert pick() == ("hevc_nvenc", None) and len(calls) == 2
 
 
+def test_prewarm_probes_once_and_a_pick_during_it_waits_for_its_answer(stub, monkeypatch):
+    monkeypatch.setattr(ls, "_ENC_CACHE", {})
+    monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(
+        vtrack=1, tracks={1: {"codec": "V_MPEGH/ISO/HEVC"}}, f=SimpleNamespace(close=lambda: None)))
+    gate, calls = threading.Event(), []
+    real = ls._pick_locked
+
+    def slow(codec, fam, hevc, run, now):
+        def probe(cmd, **kw):
+            calls.append(cmd[cmd.index("-c:v") + 1])
+            gate.wait(5)
+            return SimpleNamespace(returncode=0 if calls[-1] == "hevc_qsv" else 1)
+        return real(codec, fam, hevc, probe, now)
+    monkeypatch.setattr(ls, "_pick_locked", slow)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, lambda *a: None)
+    r.prewarm()
+    for _ in range(200):
+        if calls:
+            break
+        time.sleep(0.01)
+    assert calls == ["hevc_nvenc"]  # the prewarm's probe is out
+    got = []
+    t = threading.Thread(target=lambda: got.append(ls.pick_encoder("V_MPEGH/ISO/HEVC")))
+    t.start()
+    time.sleep(0.05)
+    assert not got  # it waits for the prewarm, it does not probe beside it
+    gate.set()
+    t.join(5)
+    assert got == [("hevc_qsv", None)] and calls == ["hevc_nvenc", "hevc_qsv"]
+    calls.clear()
+    ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, lambda *a: None, encoder=("libx264", "veryfast")).prewarm()
+    time.sleep(0.05)
+    assert not calls  # an encoder given: nothing to look at
+
+
 def test_hevc_qsv_is_probed_only_when_switched_on_and_after_nvenc(monkeypatch):
     def pick(qsv, ok):
         monkeypatch.setattr(ls, "_ENC_CACHE", {})
