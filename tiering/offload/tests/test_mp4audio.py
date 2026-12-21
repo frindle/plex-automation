@@ -419,7 +419,11 @@ def test_he_aac_independent_frame_wants_two_fdkaac_histories_to_agree(monkeypatc
     monkeypatch.setattr(ma.sx, "pcm_agrees", lambda a, b, fl, last: True)
     hist = [[b"p"] * 3, [b"q"] * 3]
     assert ma._he_independent(t, lambda i: bytes([i % 256]), 300, hist, "")
-    assert len(seen) == 2 and [x[1] for x in seen[0][:3]] == hist[0] and [x[1] for x in seen[1][:3]] == hist[1]
+    assert len(seen) == 3 and [x[1] for x in seen[0][:3]] == hist[0] and [x[1] for x in seen[1][:3]] == hist[1]
+    assert seen[2][0][1] == bytes([(300 - len(seen[2]) + ma.sx.SEAM_WIN) % 256])  # the third: after the original's own frames
+    calls = []
+    monkeypatch.setattr(ma.sx, "pcm_agrees", lambda a, b, fl, last: calls.append(1) or len(calls) == 1)
+    assert not ma._he_independent(t, lambda i: bytes([i % 256]), 300, hist, "")  # the histories agree, not with the original
     assert not ma._he_independent(t, lambda i: b"a", 300, [[b"p"], []], "")  # fdkaac failed: nothing is proved
     monkeypatch.setattr(ma.sx, "pcm_agrees", lambda *a: False)
     assert not ma._he_independent(t, lambda i: b"a", 300, hist, "")

@@ -443,7 +443,7 @@ def _he_hist(t, bps, d):
     try:
         wav, aac = os.path.join(d, "h%d.wav" % bps), os.path.join(d, "h%d.aac" % bps)
         sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=%d:c=pink:a=0.2:d=3" % t["rate"],
-                      "-af", "aformat=channel_layouts=%s" % sx.FDK_LAYOUT[ch], "-c:a", "pcm_s16le", "-f", "wav", wav], timeout=60)
+                      "-map", "0:a", "-vn", "-af", "aformat=channel_layouts=%s" % sx.FDK_LAYOUT[ch], "-c:a", "pcm_s16le", "-f", "wav", wav], timeout=60)
         sx._bounded(sx.fdk_cmd(info["profile"], bps, wav, aac), "fdkaac", 60, True)
         return [f for f, _k in sx.adts_frames(open(aac, "rb").read())][:math.ceil(sx.SEAM_PRE_S * t["core"] / 1024)]
     except (sx.ToolError, OSError, ValueError, KeyError):
@@ -464,7 +464,15 @@ def _he_independent(t, rd, j, hist, d):
     if e1:
         return False
     b, e2 = sx.aac_pcm(x, [(q * f, b) for q, b in enumerate(hist[1] + win)], d)
-    return not e2 and sx.pcm_agrees(a, b, t["ch"] * 1024 * t["rate"] // t["core"], len(win))
+    fl = t["ch"] * 1024 * t["rate"] // t["core"]
+    if e2 or not sx.pcm_agrees(a, b, fl, len(win)):
+        return False
+    # the truth: the window after the original's own previous frames (its start may err for want of a header: only its tail counts)
+    pre = math.ceil(sx.SEAM_PRE_S / f)
+    if j < pre:
+        return True
+    own, _e = sx.aac_pcm(x, [(q * f, rd(i)) for q, i in enumerate(range(j - pre, j))] + [(( pre + q) * f, b_) for q, b_ in enumerate(win)], d)
+    return sx.pcm_agrees(a, own, fl, len(win)) and sx.pcm_agrees(b, own, fl, len(win))
 
 
 def punch(t, rd, lo, hi):
