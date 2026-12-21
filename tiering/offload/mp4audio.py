@@ -7,6 +7,10 @@ the offload keeps a hash per punched sample (subkeep.KeepTap) and the rebuild, p
      (fit: AAC pads with FIL elements, Opus with code-3 padding, AC-3 at the original's bitrate is
      already that size), a few bitrates tried per sample, else
   3. puts a silent sample of that size there.
+HE-AAC (AAC with SBR, SBR+PS; key "heaac") is encoded with fdkaac (stitch.fdk_*; the native encoder has no SBR): CBR at or
+under the sample's size, then FIL padding, one bitrate for a whole run. It has no silent rung: a size fdkaac misses is a ToolError.
+The SBR state carries over between frames, so after a run the original's own frames must decode clean (stitch.fdk_seam); the
+frames that do not are encoded too (only samples of the punched stretch can be), else the rebuild fails.
 E-AC-3 (key "eac3") has no silent last resort: its frame size is fixed by the bitrate, so an encode at the original's rate
 is the size (provable() shows that with a few frames of silence at offload, else the track stays local); a JOC (Atmos) or
 dependent-substream track also takes the donor's own frames when its layout is the same, and the encode then makes the 5.1
@@ -33,9 +37,9 @@ from . import stitch as sx
 # codecs whose rebuild the lab has proven end to end (runner job 2801: donor of another codec and an identical one, moov and
 # every other byte outside the stretch unchanged, zero decode errors, Plex's transcoder across both seams); the rest keep
 # their sound local. TIERING_MP4_AUDIO="" turns it off.
-PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,ac3,opus").split(",")) & {"aac", "ac3", "eac3", "opus"}
-SPF = {"aac": 1024, "ac3": 1536, "eac3": 1536, "opus": 960}  # samples a frame holds
-DONOR_CODEC = {"aac": "aac", "ac3": "ac3", "eac3": "eac3", "opus": "opus"}  # ffprobe's name: same codec, so bytes may match
+PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,ac3,opus").split(",")) & {"aac", "heaac", "ac3", "eac3", "opus"}
+SPF = {"aac": 1024, "heaac": 2048, "ac3": 1536, "eac3": 1536, "opus": 960}  # samples a frame holds
+DONOR_CODEC = {"aac": "aac", "heaac": "aac", "ac3": "ac3", "eac3": "eac3", "opus": "opus"}  # ffprobe's name: same codec, so bytes may match
 FF_LOCK = threading.Lock()
 CAP_KB, FF_TIMEOUT_S = 2097152, 900
 AAC_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
@@ -143,9 +147,14 @@ def entry_info(fourcc: bytes, cfgs: dict, ch: int, rate: int):
     try:
         if fourcc == b"mp4a" and b"esds" in cfgs:
             oti, asc = _esds(cfgs[b"esds"])
-            # explicit SBR/PS (types 5, 29) and xHE (42) are not LC; a half-rate LC may hide implicit SBR
-            if oti == 0x40 and asc and asc[0] >> 3 == 2 and rate >= 32000:
-                return dict(key="aac", ch=ch, rate=rate, asc=asc)
+            a = sx.asc_info(asc) if asc else None  # (core type, core rate, channel configuration, SBR rate)
+            if oti == 0x40 and a and a[0] == 2:
+                # HE-AAC: explicit SBR/PS (types 5, 29) over an LC core, or an LC config at half the entry's rate (implicit
+                # SBR). rate: the SBR output rate, so a sample is 2048 of it. xHE (42) and other types are neither
+                if asc[0] >> 3 in (5, 29) and a[3] or asc[0] >> 3 == 2 and a[1] * 2 == rate:
+                    return dict(key="heaac", ch=ch, rate=a[3] or rate, asc=asc, core=a[1])
+                if asc[0] >> 3 == 2 and rate >= 32000:  # a half-rate LC that is not at twice the core may hide implicit SBR
+                    return dict(key="aac", ch=ch, rate=rate, asc=asc)
         elif fourcc == b"ac-3" and b"dac3" in cfgs and cfgs[b"dac3"][0] >> 1 & 0x1F <= 8:
             return dict(key="ac3", ch=ch, rate=rate)
         elif fourcc == b"ec-3" and b"dec3" in cfgs and (core := _dec3(cfgs[b"dec3"])):
@@ -225,7 +234,7 @@ def pad_opus(pkt: bytes, size: int):
 
 
 def fit(key: str, frame: bytes, size: int):
-    if key == "aac":
+    if key in ("aac", "heaac"):
         return pad_aac(frame, size)
     if key == "opus":
         return pad_opus(frame, size)
@@ -320,9 +329,37 @@ def _probe(ch, rate, size):
     return all(len(f) == size for f in fr)
 
 
+def _sxt(t):
+    """track t as the stitch.fdk_* helpers take an AAC track (Matroska's field names)"""
+    return {"codec": "A_AAC", "private": t["asc"], "rate": t["core"], "orate": t["rate"], "ch": t["ch"]}
+
+
+@functools.lru_cache(maxsize=16)
+def _he_floor(asc, core, orate, ch):
+    """bytes of the biggest frame fdkaac writes for silence at its lowest rate (a sample below it cannot be fitted), or None
+    when it cannot encode at all"""
+    t = _sxt(dict(asc=asc, core=core, rate=orate, ch=ch))
+    info, why = sx.fdk_info(t)
+    if why:
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            wav, aac = os.path.join(d, "s.wav"), os.path.join(d, "s.aac")
+            with FF_LOCK:
+                sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (orate, sx.FDK_LAYOUT[ch]),
+                              "-t", "3", "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "wav", wav], timeout=60)
+                sx._bounded(sx.fdk_cmd(info["profile"], 16000 * ch, wav, aac), "fdkaac", 60, True)
+            return max(len(f) for f, _k in sx.adts_frames(open(aac, "rb").read()))
+    except (sx.ToolError, OSError, ValueError):
+        return None
+
+
 def provable(info, sizes) -> bool:
     """whether the rebuild can make every sample of a track at its exact size (decided at offload, so it never falls to silence):
-    E-AC-3 needs the encoder to write a frame of each size (a few frames of silence at that bitrate show it)"""
+    HE-AAC needs fdkaac and no sample under its smallest frame (a track with one stays local); E-AC-3 needs the encoder to write a frame of each size (a few frames of silence at that bitrate show it)"""
+    if info["key"] == "heaac":  # fdkaac must work for the layout, and every sample must be big enough for its frames
+        fl = _he_floor(info["asc"], info["core"], info["rate"], info["ch"])
+        return fl is not None and min(sizes, default=fl) >= fl
     if info["key"] != "eac3":
         return True
     ss = set(sizes)
@@ -344,6 +381,59 @@ def copy_frames(pk, ts, sizes, per, fp):
     if len(got) < len(sizes) or any(len(d) != z or abs(p - t) > per / 2 + 0.002 or _fp(d) != fp for (p, d), t, z in zip(got, ts, sizes)):
         return None
     return [d for _p, d in got]
+
+
+def make_he(S, t, ds, run, punched, out):
+    """{sample index: frame} for the consecutive samples `run` of HE-AAC track t, each its size exactly, and for the k samples
+    after them the original's own frames would not decode clean after (fdk_seam; only a punched one can be replaced).
+    One bitrate for the whole run (frames of two encodes do not share an SBR state): the first rung of LADDER at which
+    every frame fits. out: the frames known so far, by offset (the copies); the original's own are read for the seam"""
+    x, core, n = _sxt(t), t["core"], len(run)
+    f = 1024 / core
+
+    def r(i):
+        return t["clk"] + t["dts"][i] / t["timescale"] + S.voff_a
+    need = math.ceil(sx.SEAM_CAP_S / f) + sx.SEAM_WIN + 2
+    nxt, j = [], run[-1] + 1
+    while j < len(t["offs"]) and len(nxt) < need:
+        o = t["offs"][j]
+        if o in out:
+            d = out[o]
+        elif o in S.kept.hashes:
+            break  # rebuild merged runs that near one another, so this is not reached
+        else:
+            d = S.orig._read(o, t["sizes"][j])
+        nxt.append((j, r(j), d))
+        j += 1
+    mean = sum(t["sizes"][i] for i in run) * 8 * core / 1024 / n
+    # the encode starts on the original's frame grid, early enough that the seam test has its history
+    m = min(math.ceil(max(0.0, r(run[0]) - (r(run[-1]) + f - sx.SEAM_PRE_S - sx.SEAM_SHIFT * f - 0.1)) / f), int(r(run[0]) / f))
+    ss, why = r(run[0]) - m * f, "no rung"
+    for rel in LADDER:
+        with FF_LOCK, tempfile.TemporaryDirectory() as d:
+            pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, mean * rel, d)
+            E = [(ss + p[0], p[1]) for p in pk if p[0] >= -0.0005]
+            if len(E) < m + n or any(len(E[m + q][1]) > t["sizes"][run[q]] for q in range(n)):
+                why = "fdkaac cannot fit a %d-sample run into the original's sample sizes" % n
+                continue
+            k = 0
+            if nxt:
+                k, w = sx.fdk_seam(x, E, [(s_, d_) for _j, s_, d_ in nxt], d)
+                if k is None:
+                    why = w
+                    continue
+            ext = [j_ for j_, _s, _d in nxt[:k]]
+        if any(j_ not in punched for j_ in ext):
+            raise sx.ToolError("the original's audio after the rebuilt run decodes clean only %d frames later, past the punched stretch" % k)
+        idx = [*run, *ext]
+        if len(E) < m + len(idx):
+            why = "the encode ends before the frames the seam replaces"
+            continue
+        got = {i: pad_aac(E[m + q][1], t["sizes"][i]) for q, i in enumerate(idx)}
+        if None not in got.values():
+            return got
+        why = "fdkaac cannot fit the %d frames after the run into their sizes" % k
+    raise sx.ToolError("HE-AAC rebuild: " + why)
 
 
 def make(key, info, src, aidx, t, sizes, rep):
@@ -406,12 +496,22 @@ def rebuild(S, lo, hi):
                 miss.append(i)
         rep["samples"] += len(idx)
         rep["copied"] += len(idx) - len(miss)
-        runs = []
+        runs, idxset = [], set(idx)
         for i in miss:
             if runs and runs[-1][-1] == i - 1:
                 runs[-1].append(i)
             else:
                 runs.append([i])
+        if t["key"] == "heaac":  # runs that near one another are one: the seam needs the original's frames after each
+            gap, merged = math.ceil(sx.SEAM_CAP_S * t["core"] / 1024) + sx.SEAM_WIN + 2, []
+            for r_ in runs:
+                lo_ = merged[-1][-1] + 1 if merged else 0
+                if merged and r_[0] - lo_ < gap and all(i in idxset for i in range(lo_, r_[0])):
+                    rep["copied"] -= r_[0] - lo_
+                    merged[-1] += list(range(lo_, r_[-1] + 1))
+                else:
+                    merged.append(r_)
+            runs = merged
         fp = _same_layout(S, t, ds, pk) if t["key"] == "eac3" and (t["joc"] or t["dep"]) and pk else None
         for run in runs:
             sz = [t["sizes"][i] for i in run]
@@ -426,6 +526,10 @@ def rebuild(S, lo, hi):
             if ds is None:  # only a donor with no sound at all, as avaudio refuses
                 raise sx.Refuse("the replacement has no audio")
             r2 = {}
+            if t["key"] == "heaac":
+                for i, f in make_he(S, t, ds, run, idxset, out).items():
+                    out[t["offs"][i]] = f
+                continue
             fr = make(t["key"], t, S.repl, ds, ts0, sz, r2)
             rep["silent"] += r2.get("silent", 0)
             if t["key"] == "eac3" and (t["joc"] or t["dep"]):
