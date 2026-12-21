@@ -354,6 +354,7 @@ def test_p6_demote_exception_stops_night_and_alerts(w):
     def demote(db, row, apply):
         if row["id"] == "a":
             w.calls.append(("demote", "a"))
+            w.state.set_state(db, "a", "offloading", step=6)  # past the link: the night stops
             raise RuntimeError("head/tail hash mismatch after punching holes")
         return real(db, row, apply)
 

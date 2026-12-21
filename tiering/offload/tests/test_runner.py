@@ -1531,3 +1531,47 @@ def test_head_is_the_smaller_of_a_fifth_and_twenty_minutes(tmp_path, monkeypatch
     w.row("film", 1, _timed_movie(w, 1, minutes), "whole")
     w.runner.durations = {"film": minutes * 60_000}
     assert w.runner._head_frac(w.state.rows["film"])[0] == pytest.approx(want)
+
+
+# ---------------------------------------------------------------- demote failures before the link
+
+
+def _raising_demote(w, bad, step=None):
+    """A demote that raises for the ids in bad; step: the row it leaves 'offloading' there (None: untouched)."""
+    def demote(db, row, apply, **kw):
+        if row["id"] not in bad:
+            return w._demote(db, row, apply)
+        w.calls.append(("demote", row["id"]))
+        if step is not None:
+            w.state.set_state(db, row["id"], "offloading", step=step)
+        raise RuntimeError("odd file")
+    w.runner.deps.demote = demote
+
+
+def _whole_rows(w, n):
+    for i in range(1, n + 1):
+        w.row(f"r{i}", i, w.movie(i), "whole")
+
+
+def test_a_pre_link_demote_failure_skips_only_that_row(w):
+    _whole_rows(w, 3)
+    _raising_demote(w, {"r1"})
+    w.run()
+    assert sorted(w.ops("demote")) == ["r1", "r2", "r3"]
+    assert w.state.rows["r1"]["state"] == "whole" and w.state.rows["r2"]["state"] == "offloaded"
+    assert not w.runner.night["failed"] and "r1" in w.runner.night["prelink"]
+    assert "r1" in w.runner.night["tried"]  # not retried tonight
+
+
+def test_a_post_link_demote_failure_still_stops_the_night(w):
+    _whole_rows(w, 3)
+    _raising_demote(w, {"r1"}, step=5)
+    w.run()
+    assert w.ops("demote") == ["r1"] and w.runner.night["failed"]
+
+
+def test_three_pre_link_demote_failures_stop_the_night(w):
+    _whole_rows(w, 5)
+    _raising_demote(w, {"r1", "r2", "r3", "r4", "r5"})
+    w.run()
+    assert len(w.ops("demote")) == 3 and w.runner.night["failed"]
