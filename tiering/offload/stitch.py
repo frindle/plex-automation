@@ -47,6 +47,8 @@ from fractions import Fraction
 from operator import mul
 from types import SimpleNamespace
 
+from . import audunits
+
 NS = 1_000_000_000
 MIN_CONF = 0.35          # alignment refused below this normalised correlation
 MAX_DRIFT_S = 0.040      # audio offset after the gap may differ this much from the one before it
@@ -462,6 +464,8 @@ def parse_tracks(buf) -> dict:
                 for e2, a2, b2 in children(buf, a, b):
                     if e2 == SAMPFREQ:
                         t["rate"] = _f(buf[a2:b2])
+                    elif e2 == 0x78B5:  # OutputSamplingFrequency: an SBR track's rate after the upsampling
+                        t["orate"] = _f(buf[a2:b2])
                     elif e2 == CHANNELS:
                         t["ch"] = _u(buf[a2:b2])
                     elif e2 == BITDEPTH:
@@ -3463,13 +3467,16 @@ def match_offsets(o_pk, r_pk, guess):
 # ---------------------------------------------------------------- encoding
 
 AUDIO_ENC = {"A_AC3": "ac3", "A_EAC3": "eac3", "A_AAC": "aac", "A_DTS": "dca", "A_TRUEHD": "truehd",
-             "A_OPUS": "libopus", "A_FLAC": "flac", "A_MPEG/L2": "mp2", "A_MPEG/L3": "libmp3lame"}
+             "A_OPUS": "libopus", "A_FLAC": "flac", "A_MPEG/L2": "mp2", "A_MPEG/L3": "libmp3lame",
+             "A_VORBIS": "libvorbis", "A_ALAC": "alac"}
+# A_MS/ACM carries a WAVEFORMATEX: its format tag names the codec
+ACM_ENC = {0x160: "wmav1", 0x161: "wmav2", 0x2: "adpcm_ms", 0x11: "adpcm_ima_wav", 0x6: "pcm_alaw", 0x7: "pcm_mulaw"}
 # raw PCM by (codec, bit depth): packets are plain samples, so any encode of them splices
 PCM_ENC = {("A_PCM/INT/LIT", 8): "pcm_u8", ("A_PCM/INT/LIT", 16): "pcm_s16le", ("A_PCM/INT/LIT", 24): "pcm_s24le",
            ("A_PCM/INT/LIT", 32): "pcm_s32le", ("A_PCM/INT/BIG", 16): "pcm_s16be", ("A_PCM/INT/BIG", 24): "pcm_s24be",
            ("A_PCM/INT/BIG", 32): "pcm_s32be", ("A_PCM/FLOAT/IEEE", 32): "pcm_f32le",
            ("A_PCM/FLOAT/IEEE", 64): "pcm_f64le"}
-LOSSLESS = {"A_TRUEHD", "A_FLAC"} | {c for c, _ in PCM_ENC}
+LOSSLESS = {"A_TRUEHD", "A_FLAC", "A_ALAC"} | {c for c, _ in PCM_ENC}
 AC3_KBPS = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
 # the bitrates these encoders take, by codec: a measured rate goes to the nearest one
 FIXED_KBPS = {"A_AC3": AC3_KBPS, "A_EAC3": AC3_KBPS,
@@ -3482,11 +3489,67 @@ TEXT_NAMES = {"subrip", "ass", "ssa", "webvtt", "mov_text", "text"}
 PROFILE = {66: "baseline", 77: "main", 100: "high", 110: "high10", 122: "high422", 244: "high444"}
 
 
+def canon(codec):
+    """the CodecID's family: A_AAC/MPEG4/LC, A_AAC/MPEG2/SBR and the other legacy ids are A_AAC"""
+    return "A_AAC" if codec.startswith("A_AAC/") else codec
+
+
+def acm_fmt(t):
+    """the WAVEFORMATEX fields (tag, channels, rate, bytes/s, block align, bits) of an A_MS/ACM track, or None"""
+    p = t.get("private") or b""
+    return struct.unpack("<HHIIHH", p[:16]) if len(p) >= 16 else None
+
+
 def audio_enc(t):
     """the ffmpeg encoder that makes packets for this audio track, or None"""
-    if t["codec"].startswith("A_PCM/"):
-        return PCM_ENC.get((t["codec"], t.get("bits")))
-    return AUDIO_ENC.get(t["codec"])
+    c = canon(t["codec"])
+    if c.startswith("A_PCM/"):
+        return PCM_ENC.get((c, t.get("bits")))
+    if c == "A_MS/ACM":
+        return ACM_ENC.get((acm_fmt(t) or (0,))[0])
+    return AUDIO_ENC.get(c)
+
+
+AAC_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+
+AAC_AOTS = (1, 2, 3, 4, 17, 19, 20, 22, 23, 39, 42)  # what a real config names; anything else is not one
+
+
+def asc_info(p):
+    """(object type, core rate, channel configuration, SBR output rate or None) of an AudioSpecificConfig, or None"""
+    n, pos = int.from_bytes(p[:12], "big"), 0
+    left = 8 * len(p[:12])
+
+    def bits(k):
+        nonlocal pos
+        pos += k
+        if pos > left:
+            raise ValueError("short")
+        return (n >> (left - pos)) & ((1 << k) - 1)
+
+    def rate():
+        i = bits(4)
+        return bits(24) if i == 15 else AAC_RATES[i]
+    try:
+        aot = bits(5)
+        if aot == 31:
+            aot = 32 + bits(6)
+        r, ch, ext = rate(), bits(4), None
+        if aot in (5, 29):  # explicit SBR (29: with PS): the core's own type follows
+            ext = rate()
+            aot = bits(5)
+        return (aot, r, ch, ext) if aot in AAC_AOTS else None
+    except (ValueError, IndexError):
+        return None
+
+
+def aac_core(t):
+    """(core rate, SBR output rate or None) of an AAC track: its AudioSpecificConfig, else the Matroska rates"""
+    a = asc_info(t.get("private") or b"")
+    rate = int(t.get("rate") or 0)
+    sbr = (a[3] if a else None) or (int(t["orate"]) if t.get("orate") and t["orate"] > rate else None)
+    return (a[1] if a else rate), sbr
 
 
 def fixed_kbps(t):
@@ -3503,15 +3566,112 @@ ENC_FRAME = {"ac3": 1536, "eac3": 1536, "aac": 1024, "dca": 512, "mp2": 1152, "l
 FRAME_LCM = 737280
 
 
+def enc_rate(t) -> int:
+    """the sample rate an encode of audio track t runs at: an AAC track's core (its SBR doubles it on the way out),
+    a DTS track's 48 kHz core at most (the extensions above it are not made)"""
+    rate = int(t.get("rate") or 0)
+    if canon(t["codec"]) == "A_AAC":
+        return aac_core(t)[0] or rate
+    return min(rate, 48000) if t["codec"] == "A_DTS" else rate
+
+
+def enc_ch(t) -> int:
+    """the channels an encode makes: AC-3, E-AC-3 and DTS cores take 5.1 at most (a 7.1 original gets its 5.1 in the
+    independent substream; the encoders write no dependent substream or extension)"""
+    return min(t["ch"], 6) if t["codec"] in ("A_AC3", "A_EAC3", "A_DTS") else t["ch"]
+
+
 def aux_step_ms(t) -> int:
     """The milliseconds between the times an encode of audio track t may start so that its packets get the
     times of an encode that started at the first of them: whole encoder frames, and whole milliseconds (the
     times ffmpeg writes, each rounded on its own)."""
-    rate = int(t.get("rate") or 0)
+    rate = enc_rate(t)
     if rate <= 0:
         return 1
     n = math.lcm(ENC_FRAME.get(audio_enc(t), FRAME_LCM), rate // math.gcd(rate, 1000))
     return n * 1000 // rate
+
+
+def private_key(t, p):
+    """what a decoder takes from CodecPrivate p of audio track t, comparable across encoders; None when the codec
+    needs none. The rebuilt packets sit under the ORIGINAL's CodecPrivate, so an encode only splices when its own
+    gives the same key."""
+    c = canon(t["codec"])
+    try:
+        if c == "A_AAC":
+            a = asc_info(p)
+            return a and (a[0], a[1], a[2])
+        if c == "A_VORBIS":  # three Xiph-laced headers: only the setup (codebooks, floors, modes) matters
+            n1 = n2 = 0
+            q = 1
+            while p[q] == 255:
+                n1, q = n1 + 255, q + 1
+            n1, q = n1 + p[q], q + 1
+            while p[q] == 255:
+                n2, q = n2 + 255, q + 1
+            n2, q = n2 + p[q], q + 1
+            return p[q + n1 + n2:] if p[0] == 2 else None
+        if c == "A_OPUS":  # channels and the stream mapping; family 0 is one stream (coupled when stereo)
+            ch, fam = p[9], p[18] if len(p) > 18 else 0
+            return (ch,) + (tuple(p[19:19 + 2 + ch]) if fam else (1, ch - 1) + tuple(range(ch)))
+        if c == "A_ALAC":  # frame length, bit depth, rice parameters, channels, max run: not the rate, size and bit rate fields
+            q = p[12:] if p[4:8] == b"alac" else p
+            return q[:4] + q[5:12]
+        if c == "A_MS/ACM":
+            return p[:8] + p[12:]  # all but the average bytes per second
+    except IndexError:
+        return None
+    return None
+
+
+_PROBED: dict = {}
+
+
+def enc_opts(t, run_=None):
+    """(ffmpeg options after -c:a/-ar/-ac that make audio track t decode under t's own CodecPrivate, why not): a
+    one second tone is encoded with each candidate setting and the CodecPrivate it writes compared with ours. ([], None)
+    for a codec that has none to match."""
+    enc = audio_enc(t)
+    want = private_key(t, t.get("private") or b"")
+    if enc is None:
+        return None, "no encoder for audio %s" % ("%s/%s" % (t["codec"], t.get("bits")) if t["codec"].startswith("A_PCM/") else t["codec"])
+    c = canon(t["codec"])
+    base = {"A_AAC": ["-profile:a", "aac_low"], "A_ALAC": ["-sample_fmt", "s32p" if (t.get("bits") or 16) > 16 else "s16p"]}.get(c, [])
+    if c == "A_MS/ACM" and acm_fmt(t):
+        f = acm_fmt(t)
+        base = ["-b:a", str(f[3] * 8)] if enc.startswith("wma") else ["-block_size", str(f[4])] if enc.startswith("adpcm") else []
+    if want is None:
+        return base, None
+    cands = [base + ["-q:a", str(q)] for q in (3, 4, 5, 2, 6, 1, 7, 0, 8, -1, 9, 10)] if c == "A_VORBIS" else [base]
+    key = (c, enc_rate(t), enc_ch(t), t.get("bits"), t.get("private"))
+    if key in _PROBED:
+        return _PROBED[key]
+    why = "no %s setting writes the CodecPrivate this track has" % enc
+    for opts in cands:
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "p.mkv")
+            try:
+                (run_ or run)(["nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "1", "-f", "lavfi", "-i",
+                               "sine=frequency=440:sample_rate=%d:duration=1" % enc_rate(t), "-vn", "-strict", "-2", "-c:a", enc,
+                               "-ar", str(enc_rate(t)), "-ac", str(enc_ch(t)), *opts, "-f", "matroska", out], timeout=60)
+                m = MkvLayout(out)
+                try:
+                    got = private_key(t, next(iter(m.tracks.values())).get("private") or b"")
+                finally:
+                    m.f.close()
+            except (ToolError, OSError, ValueError, StopIteration) as e:
+                why = "ffmpeg cannot make %s here (%s)" % (enc, str(e)[-120:].replace("\n", " "))
+                continue
+        if got == want:
+            _PROBED[key] = (opts, None)
+            return _PROBED[key]
+    _PROBED[key] = (None, why)
+    return _PROBED[key]
+
+
+def audio_blocker(t):
+    """why a lost stretch of audio track t cannot be made again, or None"""
+    return enc_opts(t)[1]
 
 
 _GPU_OPEN: dict = {}  # (encoder, pix_fmt) -> (monotonic time, opened)
@@ -3633,10 +3793,9 @@ def rebuild_blockers(path):
         other = sorted({t["type"] for t in tr if t["type"] not in (1, 2, 17)})
         if other:
             return "track type %s" % ",".join(map(str, other))
-        audio = sorted({"%s/%d" % (t["codec"], t["bits"]) if t["codec"].startswith("A_PCM/") else t["codec"]
-                        for t in tr if t["type"] == 2 and audio_enc(t) is None})
+        audio = sorted({why for t in tr if t["type"] == 2 and (why := audio_blocker(t))})
         if audio:
-            return "no encoder for audio %s" % ",".join(audio)
+            return "; ".join(audio)
         if not m.vcues():
             return "no video cues"
         for x in vt:
@@ -4102,6 +4261,37 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
     return stats, ovid, lay
 
 
+UNIT_EDGE = 3  # units at either end of a gap not checked: the original's audio sits in its cluster a little off the donor's
+
+
+def kept_units(ahash, n, pos0, B):
+    """the hashes, in order, of audio track n's codec units the offload recorded for clusters [pos0, B)
+    (subkeep.HashTap, loaded: (tracks, records)), or None when it recorded none"""
+    if not ahash:
+        return None
+    rec = sorted((r for r in ahash[1] if r[1] == n and pos0 <= r[0] < B), key=lambda r: r[0])
+    return [r[4][i:i + audunits.HASH_LEN] for r in rec for i in range(0, len(r[4]), audunits.HASH_LEN)] or None
+
+
+def units_blocker(want, codec, pk):
+    """why the donor's packets pk [(t, key, data, dur)] are not the original's audio, or None when every unit of
+    `want` (kept_units) but UNIT_EDGE at each end is found, in order and in one run, in them; None too when
+    nothing was recorded (the packets before the gap were the only proof)"""
+    if want is None:
+        return None
+    got = []
+    for _t, _k, d, _du in pk:
+        h = audunits.unit_hashes(codec, d, getattr(d, "lace", 0))
+        got += [h[i:i + audunits.HASH_LEN] for i in range(0, len(h), audunits.HASH_LEN)]
+    core = want[UNIT_EDGE:len(want) - UNIT_EDGE]
+    if not core:
+        return "the recorded gap holds only %d units" % len(want)
+    for j in (i for i, h in enumerate(got) if h == core[0]):
+        if got[j:j + len(core)] == core:
+            return None
+    return "the donor's units are not the original's (%d recorded, %d read)" % (len(want), len(got))
+
+
 def kept_subs(otr, subs, ivs, B):
     """The subtitle packets the offload kept (subkeep: subkeep.load's result, or None) go back as
     they were: a picture subtitle cannot be made from another release, and another release's text
@@ -4197,6 +4387,10 @@ def loses_text(kind, t, prof, v=None, hdr=None):
             out.append("encode: DTS-HD / DTS:X extension -> DTS core only")
         if t["codec"] in LOSSLESS:
             out.append("encode: lossless stream re-encoded (not the master's samples)")
+        if canon(t["codec"]) == "A_AAC" and aac_core(t)[1]:
+            out.append("encode: SBR/PS extension -> AAC-LC core (nothing above the core's band)")
+        if t["codec"] in ("A_EAC3", "A_DTS") and t["ch"] > 6:
+            out.append("encode: %d channels -> 5.1 (no dependent substream or extension)" % t["ch"])
         if audio_enc(t) is None:
             out.append("none: no encoder for %s" % t["codec"])
     else:
@@ -4369,7 +4563,7 @@ def aux_block(S, i0, i1):
         S.aux_made.add(n)
         tn = sorted(x["number"] for x in m2.tracks.values())[0]
         note = "AudioSpecificConfig differs from the original's"
-        if t["codec"] == "A_AAC" and note not in s["notes"] and any(
+        if canon(t["codec"]) == "A_AAC" and note not in s["notes"] and any(
                 x["private"] != t["private"] for x in m2.tracks.values()):
             s["notes"].append(note)
         # ffmpeg's times are whole milliseconds from the encode's start: the same packet gets the same tick
@@ -4816,6 +5010,10 @@ def plan(a, rep, work):
                 copy_pk[n] = [[(tk(pk[i][0] - toff), pk[i][1], pk[i][2]) for i in range(cut[j], cut[j + 1])]
                               for j in range(len(ivs))]
             else:
+                if (why := units_blocker(kept_units(getattr(a, "ahash", None), n, ivs[0]["pos"], B), orig.tracks[n]["codec"], pk)):
+                    strat[n]["strategy"] = "encode"
+                    strat[n]["notes"].append("copy not used: " + why)
+                    continue
                 copy_pk[n] = [(n, tk(t - toff), d, None if du is None else tk(du)) for t, _k, d, du in pk]
     for n, s in strat.items():
         if s["strategy"] == "copy" and n not in copy_pk and not long_gap:
@@ -4939,16 +5137,17 @@ def plan(a, rep, work):
         ss += adj.get(t["number"], 0.0)
         cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", repl,
                "-strict", "-2"]
-        if t["type"] == 2:
+        if t["type"] == 2:  # one thread each, as everywhere audio is made on the CPU
+            cmd[1:1] = ["-threads", "1", "-filter_threads", "1"]
             bps = stats.get(t["number"], [0, 0])[0] * 8 / gap_s
-            cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(int(t["rate"])),
-                    "-ac", str(t["ch"])]
-            if t["codec"] not in LOSSLESS:
+            opts = enc_opts(t)[0] or []
+            cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(enc_rate(t)),
+                    "-ac", str(enc_ch(t))]
+            if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts:
                 if fixed_kbps(t):
                     bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
                 cmd += ["-b:a", str(int(bps))]
-            if t["codec"] == "A_AAC":
-                cmd += ["-profile:a", "aac_low"]
+            cmd += opts
         else:
             cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]]]
         return cmd
@@ -4977,7 +5176,7 @@ def plan(a, rep, work):
             m2, pk = read_stream(out)
             tn = sorted(x["number"] for x in m2.tracks.values())[0]
             for x in m2.tracks.values():
-                if t["codec"] == "A_AAC" and x["private"] != t["private"]:
+                if canon(t["codec"]) == "A_AAC" and x["private"] != t["private"]:
                     s["notes"].append("AudioSpecificConfig differs from the original's")
             for tr, ts_, _k, data, du in pk:
                 if tr == tn:

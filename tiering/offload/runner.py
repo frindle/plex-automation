@@ -3057,7 +3057,7 @@ class Runner:
             self._orphan_note(id, "keep", "kept: %s", why)
             return None
         mfiles = [os.path.join(self.cfg.manifests, f"{id}{x}") for x in (".json", ".chunks", ".fill")]
-        mfiles += [subkeep.path_for(stub, id), subkeep.path_for(stub, id) + ".tmp"]
+        mfiles += [subkeep.path_for(stub, id), subkeep.path_for(stub, id) + ".tmp", subkeep.ahash_path(stub, id), subkeep.ahash_path(stub, id) + ".tmp"]
         try:
             with open(mfiles[0]) as fh:
                 man = json.load(fh)
