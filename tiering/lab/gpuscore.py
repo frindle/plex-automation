@@ -175,3 +175,100 @@ def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False,
     info = {"a": set(pts["a"]), "b": set(pts["b"]), "reconfigs": sum("Reconfiguring filter graph" in ln for ln in lines)}
     tail = [ln for ln in lines if "showinfo@" not in ln][-3:]
     return out, cpu() - c0, rc, tail, info
+
+
+def account(fr, pk, ss, t, info=None):
+    """Reconcile scored frames against the video packet times of [ss, ss+t): scored + lost == packets. Frames are
+    aligned by pts, never by index: ffmpeg's framesync pairs frames of equal time. A frame is lost when ffmpeg rebuilds
+    its filter graph (the decoder's frame pool changes at a parameter-set change, and the frame waiting in the sync is
+    dropped). Returns (frames inside the window, lost pts, extra pts)."""
+    inside = [f for f in fr if ss - 1e-6 <= f[0] < ss + t - 1e-6]
+    got = {f[0] for f in inside}
+    return inside, [x for x in pk if x not in got], sorted(got - set(pk))
+
+
+def encode_gpu(src, ss, t, kbps, out, tmp="/tmp/enc.err"):
+    """GPU encode of t seconds of src at kbps (hevc_qsv, else hevc_vaapi); returns the encoder used or None"""
+    node = render_node()
+    for enc, dev, vf in (("hevc_qsv", ["-init_hw_device", "vaapi=va:" + node, "-init_hw_device", "qsv=qs@va", "-filter_hw_device", "qs"], "hwmap=derive_device=qsv,format=qsv"),
+                         ("hevc_vaapi", ["-init_hw_device", "vaapi=va:" + node], "null")):
+        cmd = ["ffmpeg", "-nostdin", "-nostats", "-v", "error", "-y", *dev, *HW, "-ss", str(ss), "-i", src, "-t", str(t), "-an", "-sn", "-map", "0:v:0",
+               "-vf", vf, "-c:v", enc, "-b:v", "%dk" % kbps, "-maxrate", "%dk" % kbps, "-bufsize", "%dk" % (2 * kbps), out]
+        with open(tmp, "w") as err:
+            if subprocess.run(cmd, stderr=err).returncode == 0 and os.path.getsize(out) > 1000:
+                return enc
+    return None
+
+
+def selfcheck(orig, reb, say=print, geo=None, fps=None):
+    """The checks every scorer run must pass before a number counts. orig and reb are files with the same timeline.
+    Returns (all passed, {name: bool})."""
+    w, h, f, _ = probe(orig)
+    g, fps = geo or Geo(w, h), fps or f
+    res = {}
+    eq = lambda fr: all(x[1] > 0.99999 and x[2] == 0 for x in fr)
+    def run(a, b, ss, t, ss_b=None):
+        fr, c, rc, e, info = score(a, b, ss, t, ss_b=ss_b, geo=g)
+        pk = packet_times(a, ss, t)
+        fr, lost, extra = account(fr, pk, ss, t)
+        return fr, lost, extra, pk, c, rc, e, info
+    # a: the original against itself at two offsets, 60 s each, twice: every frame equal, no frame lost, runs identical
+    ok = True
+    for ss in (300, 1500):
+        runs = [run(orig, orig, ss, 60) for _ in range(2)]
+        r = runs[0]
+        same = runs[0][0] == runs[1][0]
+        good = all(x[5] == 0 and x[0] and eq(x[0]) and not x[1] and not x[2] for x in runs) and same
+        ok &= good
+        say("CHECK a original vs itself at %d s, 60 s x2: rc %s, frames %s of %d packets, lost %d, unequal %d, runs identical %s, cpu %.1fs  %s" % (
+            ss, [x[5] for x in runs], [len(x[0]) for x in runs], len(r[3]), len(r[1]), sum(1 for x in r[0] if not (x[1] > 0.99999 and x[2] == 0)), same, r[4], "PASS" if good else "FAIL"))
+    res["a"] = ok
+    # b: the rebuilt file against itself across its rate-run boundaries (parameter-set changes), twice
+    runs = [run(reb, reb, 1180, 60) for _ in range(2)]
+    r = runs[0]
+    same = runs[0][0] == runs[1][0]
+    rb = r[7]["reconfigs"]
+    good = all(x[5] == 0 and x[0] and eq(x[0]) and not x[2] for x in runs) and same and len(r[1]) <= 0.03 * len(r[3]) and len(r[1]) <= 2 * max(rb, 1)
+    res["b"] = good
+    say("CHECK b rebuilt vs itself at 1180 s, 60 s x2: rc %s, frames %s of %d packets, lost %d (filter graph rebuilds %d), unequal %d, runs identical %s, cpu %.1fs  %s" % (
+        [x[5] for x in runs], [len(x[0]) for x in runs], len(r[3]), len(r[1]), rb, sum(1 for x in r[0] if not (x[1] > 0.99999 and x[2] == 0)), same, r[4], "PASS" if good else "FAIL"))
+    say("   lost times:", " ".join("%.3f" % x for x in r[1][:40]))
+    # c: a 1-frame and a 1 s offset score clearly lower
+    base = summ(run(orig, orig, 1100, 4)[0])[0]
+    one = run(orig, orig, 1100, 4, ss_b=1100 + 1 / fps)
+    sec = run(orig, orig, 1100, 4, ss_b=1101)
+    s1, s2 = (summ(x[0])[0] if x[0] else 1.0 for x in (one, sec))
+    res["c"] = one[5] == 0 and sec[5] == 0 and s1 < base - 0.01 and s2 < base - 0.01
+    say("CHECK c offsets: same %.5f, 1 frame later %.4f, 1 s later %.4f (must be below same by 0.01)  %s" % (base, s1, s2, "PASS" if res["c"] else "FAIL"))
+    # d: packet counts and alignment, original and rebuilt, same window
+    po, pr = packet_times(orig, 1180, 60), packet_times(reb, 1180, 60)
+    fo = run(orig, orig, 1180, 60)
+    res["d"] = po == pr and len(fo[0]) == len(po) and not fo[1] and r[7]["a"] >= {x[0] for x in r[0]} and r[7]["b"] >= {x[0] for x in r[0]}
+    say("CHECK d packets original %d, rebuilt %d (times equal %s); original scored %d frames; every scored pair's time is a frame time of both sides: %s; "
+        "aligned by pts (frames paired when their times are equal), not by index  %s" % (len(po), len(pr), po == pr, len(fo[0]), r[7]["a"] >= {x[0] for x in r[0]} and r[7]["b"] >= {x[0] for x in r[0]}, "PASS" if res["d"] else "FAIL"))
+    # e: a very low bitrate 10 s GPU encode scores below a high one
+    out = []
+    for kb in (150, 15000):
+        enc = encode_gpu(orig, 1100, 10, kb, "/tmp/e%d.mkv" % kb)
+        fr = run(orig, "/tmp/e%d.mkv" % kb, 1100, 10, ss_b=0) if enc else None
+        out.append((kb, enc, fr))
+    ok = all(o[2] and o[2][5] == 0 and o[2][0] for o in out)
+    lo, hi = (summ(o[2][0])[0] if ok else 0 for o in out)
+    res["e"] = ok and lo < hi - 0.02
+    say("CHECK e 10 s GPU encodes (%s): 150 kb/s SSIM %.4f, 15000 kb/s SSIM %.4f (low must be below high by 0.02)  %s" % (
+        "/".join(sorted({o[1] or "none" for o in out})), lo, hi, "PASS" if res["e"] else "FAIL"))
+    return all(res.values()), res
+
+
+def window_report(a, b, ss, t, geo=None, **kw):
+    """score a against b over [ss, ss+t): dict with mean SSIM, PSNR, per-second SSIM, worst second, frames, lost, cpu"""
+    g = geo or Geo(*probe(a)[:2])
+    fr, c, rc, e, info = score(a, b, ss, t, geo=g, **kw)
+    fr, lost, extra = account(fr, packet_times(a, ss, t), ss, t)
+    if rc or not fr:
+        return {"rc": rc, "err": e, "frames": len(fr), "cpu": c}
+    ps = per_second(fr, ss)
+    w = min(ps, key=lambda k: ps[k][0])
+    m = summ(fr)
+    return {"rc": rc, "frames": len(fr), "lost": lost, "extra": extra, "ssim": m[0], "psnr": m[1], "sec": {k: v[0] for k, v in ps.items()},
+            "worst": (ss + w, ps[w][0]), "cpu": c, "reconfigs": info["reconfigs"]}
