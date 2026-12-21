@@ -3452,6 +3452,55 @@ def window_packets(m, t_lo, t_hi, want=None, hashed=False):
     return out
 
 
+FRAME_CODECS = ("A_EAC3", "A_TRUEHD", "A_DTS")  # rung 1b: object / lossless tracks no encoder here can write
+TRUEHD_MAJOR = b"\xf8\x72\x6f\xba"
+
+
+def frame_sync(codec, data):
+    """whether a packet decodes on its own: a TrueHD major sync, a DTS frame, an E-AC-3 independent substream first"""
+    if codec == "A_TRUEHD":
+        return data[4:8] == TRUEHD_MAJOR
+    if codec == "A_DTS":
+        return data[:4] == audunits.DTS_SYNC
+    return len(data) > 5 and data[:2] == b"\x0b\x77" and (data[2] >> 6) != 1
+
+
+def frame_donor_ok(t, rt, op, rp):
+    """whether the donor's track is the original's own kind of stream: codec, profile, layout, rate, CodecPrivate"""
+    return bool(op and rp and canon(t["codec"]) in FRAME_CODECS and rt["codec"] == t["codec"] and rt["private"] == t["private"]
+                and all(op.get(k) == rp.get(k) for k in ("codec_name", "profile", "channels", "channel_layout", "sample_rate")))
+
+
+def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs):
+    """The donor's frames for the gap [lo, hi) (seconds on the original's clock), each stamped on the original's own frame grid
+    (the last frame before the gap plus whole frame periods): ([(t, data, dur)], max stamp error s, frame period s, notes).
+    It starts on the first frame that decodes alone. pre: the original's packets before the gap, donor: the donor's, toff:
+    donor time minus original time."""
+    if len(pre) < 8:
+        raise ToolError("too few frames before the gap to place the donor's on the original's grid")
+    d = statistics.median(b[0] - a[0] for a, b in zip(pre, pre[1:]))
+    if d <= 0:
+        raise ToolError("the original's frames have no period")
+    g0, out, err, last = pre[-1][0], [], 0.0, None
+    for t, _k, data, du in sorted(donor, key=lambda x: x[0]):
+        x = t - toff
+        g = g0 + round((x - g0) / d) * d
+        if g < lo - 1e-6 or not (out or frame_sync(codec, data)):
+            continue
+        if g >= hi - 1e-6:
+            break
+        if last is not None and secs(tk(g)) <= last:
+            raise ToolError("two donor frames land on one frame time of the original's grid")
+        last = secs(tk(g))
+        err = max(err, abs(secs(tk(g)) - x))
+        out.append((g, data, du if du is not None else d))
+    if not out:
+        raise ToolError("the donor has no frame that decodes alone in the gap")
+    if err > max(d / 2, 0.001):
+        raise ToolError("the donor's frames sit %.1f ms from the grid, over half a frame (%.1f ms)" % (err * 1000, d * 500))
+    return out, err, d
+
+
 def match_offsets(o_pk, r_pk, guess):
     """offsets (repl - orig) of the original's packets found again, byte for byte, in the replacement"""
     idx = {}
@@ -4958,7 +5007,8 @@ def plan(a, rep, work):
     copy_pk = {}
     ohash = window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True) if rm else {}
     rhash = window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True) if rm else {}
-    rmap, toffs = {}, {}
+    rmap, toffs, rframes = {}, {}, {}
+    raud = [x for x in rstreams if x.get("codec_type") == "audio"]
     for t in otr:
         n, s = t["number"], strat[t["number"]]
         if n in kept:
@@ -4977,7 +5027,7 @@ def plan(a, rep, work):
         elif t["type"] == 1 and long_gap:
             s["notes"].append("copy not tried: a gap this long is built piece by piece, and a copy needs all of "
                               "its keyframes read first")
-        elif rm and idx < len(rt) and rt[idx]["codec"] == t["codec"] and n in ohash:
+        elif rm and idx < len(rt) and rt[idx]["codec"] == t["codec"] and n in ohash and not getattr(a, "no_hash_copy", False):
             rn = rt[idx]["number"]
             d = match_offsets(ohash[n], rhash.get(rn, []), off)
             if len(ohash[n]) >= COPY_MIN_PKTS[t["type"]] and d:
@@ -4988,6 +5038,11 @@ def plan(a, rep, work):
                     rmap[n], toffs[n] = rn, m
                     s["strategy"] = "copy"
                     continue
+        if (t["type"] == 2 and rm and not long_gap and idx < len(rt) and idx < len(raud)
+                and frame_donor_ok(t, rt[idx], oprof.get(n), raud[idx])):
+            rframes[n] = rt[idx]["number"]  # rung 1b, once the alignment is known
+            s["strategy"] = "frames"
+            continue
         s["strategy"] = "encode"
     # copy: read the replacement's packets for the gap, check the video keyframes line up
     # (a long gap: the other tracks' packets are read block by block, see aux_block)
@@ -5132,6 +5187,29 @@ def plan(a, rep, work):
             adj[n] = d_
             rep.setdefault("warnings", []).append("track %d: its donor stream sits %+d ms from the first one's" % (n, round(d_ * 1000)))
 
+    for n, rn in rframes.items():  # rung 1b: the donor's own frames, on the original's frame grid
+        s, t = strat[n], orig.tracks[n]
+        lo_n, hi_n, _s = lay.get(n) or (ivt[0], end_t, None)
+        toff = off + adj.get(n, 0.0)
+        try:
+            pre = window_packets(orig, cA - 3, cA, want={n}).get(n, [])
+            fr, err, per = frame_copy(pre, window_packets(rm, secs(lo_n) + toff - 1, secs(hi_n) + toff + 1, want={rn}).get(rn, []),
+                                      toff, secs(lo_n), secs(hi_n), t["codec"], tk, secs)
+        except ToolError as e:
+            s["strategy"] = "encode"
+            s["notes"].append("frame copy not used: %s" % e)
+            continue
+        copy_pk[n] = [(n, tk(g), d_, tk(du)) for g, d_, du in fr]
+        s["notes"].append("frame copy: %d frames of the donor's own, the largest stamp error %.2f ms (half a frame is %.2f ms); "
+                          "the first starts %.0f ms after the gap's start" % (len(fr), err * 1000, per * 500, (fr[0][0] - secs(lo_n)) * 1000))
+        s["frame_err_ms"] = round(err * 1000, 3)
+        s["loses"] = ["frame copy: the donor release's own mix, not the original's (frames of the same format, other bytes)"]
+        if t["codec"] == "A_TRUEHD":
+            nx = next((x[0] for x in sorted(window_packets(orig, secs(hi_n), secs(hi_n) + 30, want={n}).get(n, []), key=lambda x: x[0])
+                       if frame_sync(t["codec"], x[2])), None)
+            s["loses"].append("frame copy: the original's frames after the gap decode on the donor's state until its next major sync"
+                              + ("" if nx is None else " (%.0f ms later)" % ((nx - secs(hi_n)) * 1000)))
+
     def aux_cmd(t, idx, ss, dur):
         """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
         as original track t"""
@@ -5155,7 +5233,7 @@ def plan(a, rep, work):
 
     for t in otr:
         n, s = t["number"], strat[t["number"]]
-        if t["type"] == 1 or s["strategy"] in ("copy", "keep"):
+        if t["type"] == 1 or s["strategy"] in ("copy", "keep", "frames"):
             continue
         idx = rsel[n][0]
         prof = (oprof.get(n) or {}).get("profile")

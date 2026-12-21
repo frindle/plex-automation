@@ -121,3 +121,39 @@ def test_the_offload_records_unit_hashes_of_audio_clusters_in_the_range(tmp_path
     assert want == h(b"a" * 700) * 5
     assert sx.kept_units((tr, rec), 3, starts[3], starts[8]) is None
     assert not os.path.exists(p + ".tmp")
+
+
+def _tk(s):
+    return round(s * 1000)
+
+
+def _sec(t):
+    return t / 1000
+
+
+def test_frame_copy_stamps_donor_frames_on_the_originals_grid_and_starts_on_a_sync_point():
+    per = 0.032
+    pre = [(i * per, 1, b"", per) for i in range(10)]
+    # the donor sits 5 ms late; its frames 0-1 are dependent-first (no sync), the gap starts at 1.0 s
+    donor = [(i * per + 0.005 + 1.0, 1, eac3(i, strm=1 if i < 2 else 0), per) for i in range(40)]
+    donor = [(t - 0.0, k, d, du) for t, k, d, du in donor]
+    g0 = pre[-1][0]
+    lo = g0 + 30 * per
+    out, err, d = sx.frame_copy(pre, donor, 1.0, lo, lo + 0.5, "A_EAC3", _tk, _sec)
+    assert abs(d - per) < 1e-9 and err <= per / 2
+    assert out[0][1][0:2] == b"\x0b\x77" and (out[0][1][2] >> 6) != 1
+    assert all(abs((g - g0) / per - round((g - g0) / per)) < 0.05 for g, _d, _du in out)
+    with pytest.raises(sx.ToolError):
+        sx.frame_copy(pre[:3], donor, 1.0, lo, lo + 0.5, "A_EAC3", _tk, _sec)
+
+
+def test_frame_sync_per_codec_and_donor_must_match_the_original_stream():
+    assert sx.frame_sync("A_TRUEHD", b"\0\0\0\0" + sx.TRUEHD_MAJOR + b"x")
+    assert not sx.frame_sync("A_TRUEHD", b"\0" * 12)
+    assert sx.frame_sync("A_DTS", audunits.DTS_SYNC + b"x")
+    assert not sx.frame_sync("A_EAC3", eac3(0, strm=1))
+    t = {"codec": "A_TRUEHD", "private": b""}
+    p = {"codec_name": "truehd", "profile": "Dolby TrueHD + Dolby Atmos", "channels": 8, "channel_layout": "7.1", "sample_rate": "48000"}
+    assert sx.frame_donor_ok(t, dict(t), p, dict(p))
+    assert not sx.frame_donor_ok(t, dict(t), p, dict(p, profile="Dolby TrueHD"))
+    assert not sx.frame_donor_ok(t, dict(t, private=b"x"), p, dict(p))
