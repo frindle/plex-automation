@@ -1,4 +1,5 @@
 import shutil
+import struct
 import subprocess
 import tempfile
 import types
@@ -511,3 +512,200 @@ def test_he_aac_few_frames_after_the_run_skip_the_seam_test_punch_settled_it(mon
     S, _pk = _he_state(t, 100, 125)
     out = ma.rebuild(S, 0, 10 ** 9)
     assert sorted(out) == t["offs"][100:125] and not called
+
+
+# ---------------------------------------------------------------- MP3 and MP2 (audio-only encodes)
+
+def _decode_errors(raw, fmt=None):
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *(["-f", fmt] if fmt else []), "-i", raw, "-f", "null", "-"], capture_output=True, timeout=60)
+    return r.returncode, r.stderr
+
+
+@pytest.fixture(scope="module")
+def mpa_files(tmp_path_factory):
+    """an 'original' of each codec (a sine with some noise: the data the frames carry), and a donor of another sound"""
+    d = tmp_path_factory.mktemp("mpa")
+    out = {"donor": str(d / "donor.mka"), "wav": str(d / "donor.wav")}
+    _ffm("-f", "lavfi", "-i", "sine=f=660:r=44100", "-t", "12", "-ac", "2", "-c:a", "pcm_s16le", out["wav"])  # a WAV seeks to the sample
+    _ffm("-f", "lavfi", "-i", "sine=f=660:r=44100", "-t", "12", "-ac", "2", "-c:a", "flac", out["donor"])
+    for name, enc, br in (("mp3", "libmp3lame", "128k"), ("mp2", "mp2", "192k")):
+        out[name] = str(d / ("o." + name))
+        _ffm("-f", "lavfi", "-i", "sine=f=440:r=44100", "-t", "12", "-ac", "2", "-c:a", enc, "-b:a", br, "-write_xing", "0", "-id3v2_version", "0", out[name]) if name == "mp3" \
+            else _ffm("-f", "lavfi", "-i", "sine=f=440:r=44100", "-t", "12", "-ac", "2", "-c:a", enc, "-b:a", br, out[name])
+    return out
+
+
+def _mpa_frames(path, kind):
+    return ma.av._frames(kind, open(path, "rb").read())
+
+
+def _heads(frames, n=5):
+    return [(len(f), f[:6]) for f in frames[:n]]
+
+
+def test_entry_info_mp3_and_mp2_read_the_layer_from_a_frame_header(mpa_files):
+    f3, f2 = _mpa_frames(mpa_files["mp3"], "mp3"), _mpa_frames(mpa_files["mp2"], "mp2")
+    esds = bytes(4) + bytes([3, 19, 0, 1, 0, 4, 17, 0x6B] + [0] * 12 + [6, 1, 2])  # objectTypeIndication 0x6B, no decoder specific info
+    for fcc, cfg in ((b"mp4a", {b"esds": esds}), (b".mp3", {})):
+        i3 = ma.entry_info(fcc, cfg, 2, 44100, heads=_heads(f3))
+        assert (i3["key"], i3["ch"], i3["rate"], i3["first"]) == ("mp3", 2, 44100, f3[0][:4])
+        assert ma.entry_info(fcc, cfg, 2, 44100, heads=_heads(f2))["key"] == "mp2"
+        assert ma.entry_info(fcc, cfg, 2, 44100, heads=[(len(f3[0]), bytes(6))] + _heads(f3))["key"] == "mp3"  # a punched sample reads as zeros
+        assert ma.entry_info(fcc, cfg, 2, 44100, heads=[(len(f3[0]) + 1, f3[0][:6])]) is None  # the size is not the frame's
+        assert ma.entry_info(fcc, cfg, 2, 48000, heads=_heads(f3)) is None and ma.entry_info(fcc, cfg, 1, 44100, heads=_heads(f3)) is None
+        assert ma.entry_info(fcc, cfg, 2, 44100) is None
+    assert ma.entry_info(b"mp4a", {b"esds": esds[:11] + b"\x40" + esds[12:]}, 2, 44100, heads=_heads(f3)) is None  # AAC oti, not MPEG audio
+
+
+def test_mp3_and_mp2_stay_off_until_enabled_and_the_env_can_turn_them_on():
+    assert not {"mp3", "mp2", "pcm"} & ma.PROVEN
+    r = subprocess.run([__import__("sys").executable, "-c", "from tiering.offload import mp4audio as m; print(sorted(m.PROVEN))"], capture_output=True, text=True,
+                       env=dict(__import__("os").environ, TIERING_MP4_AUDIO="mp3,mp2,pcm,aac"))
+    assert r.stdout.strip() == "['aac', 'mp2', 'mp3', 'pcm']", r.stderr
+
+
+def test_mp3_provable_wants_sizes_a_bit_rate_makes_and_mp2_the_encoders_padding(mpa_files):
+    f3, f2 = _mpa_frames(mpa_files["mp3"], "mp3"), _mpa_frames(mpa_files["mp2"], "mp2")
+    i3 = ma.entry_info(b".mp3", {}, 2, 44100, heads=_heads(f3))
+    assert ma.provable(i3, [len(f) for f in f3]) and ma.provable(i3, [417, 418, 626, 627])
+    assert not ma.provable(i3, [417, 500]) and not ma.provable(i3, [])
+    i2 = ma.entry_info(b".mp3", {}, 2, 44100, heads=_heads(f2))
+    sz = [len(f) for f in f2]
+    assert ma.provable(i2, sz) and ma.provable(i2, sz[100:200])  # any stretch of the encoder's own padding sequence
+    assert not ma.provable(i2, [sz[0]] * 50 + [sz[0] + 1] * 50)  # another encoder's padding: refused at offload, never silence later
+
+
+def _mpa_state(key, frames, lo, hi, repl):
+    t = dict(key=key, ch=2, rate=44100, spf=1152, first=frames[0][:4], sizes=[len(f) for f in frames], offs=[1000 + 2000 * i for i in range(len(frames))],
+             dts=[1152 * i for i in range(len(frames))], timescale=44100, spf_ticks=1152, clk=0.0, lang="eng")
+    pk = {t["offs"][i]: frames[i] for i in range(len(frames))}
+    S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=lambda o, n: pk[o]),
+                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(lo, hi)}),
+                              rep={}, donor_audio={1: (0, "flac")}, voff_a=0.0, repl=repl)
+    return S, t
+
+
+def _pcm_of(raw, fmt=None):
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *(["-f", fmt] if fmt else []), "-i", raw, "-f", "s16le", "-ac", "1", "-"], capture_output=True, timeout=60)
+    assert not r.stderr, r.stderr
+    return [int.from_bytes(r.stdout[i:i + 2], "little", signed=True) for i in range(0, len(r.stdout) - 1, 2)]
+
+
+@pytest.mark.parametrize("key,delay", [("mp3", 1105), ("mp2", 0)])
+def test_mp3_and_mp2_rebuild_makes_every_frame_the_exact_size_decodes_clean_and_carries_the_donors_sound(mpa_files, tmp_path, key, delay):
+    frames = _mpa_frames(mpa_files[key], key)
+    S, t = _mpa_state(key, frames, 100, 180, mpa_files["donor"])
+    out = ma.rebuild(S, 0, 10 ** 9)
+    assert sorted(out) == t["offs"][100:180] and all(len(out[t["offs"][i]]) == t["sizes"][i] for i in range(100, 180))
+    r = S.rep["audio"]["1"]
+    assert (r["copied"], r["silent"]) == (0, 0)
+    # the original's frames around the stretch with the rebuilt ones in it: no decoder error line, whole file
+    new = [out.get(t["offs"][i], frames[i]) for i in range(len(frames))]
+    p = str(tmp_path / ("n." + key))
+    open(p, "wb").write(b"".join(new))
+    assert _decode_errors(p) == (0, b"")
+    # the stretch is the 660 Hz donor, not the 440 Hz original: the zero crossings tell
+    q = str(tmp_path / ("s." + key))
+    open(q, "wb").write(b"".join(out[t["offs"][i]] for i in range(100, 180)))
+    v = _pcm_of(q)[2000:-2000]
+    cross = sum(1 for a, b in zip(v, v[1:]) if a < 0 <= b)
+    assert abs(cross / (len(v) / 44100) - 660) < 15, cross
+
+
+def test_mp3_rebuild_leaves_the_reservoir_bytes_the_next_frame_takes_back_and_reads_them_from_the_original(mpa_files):
+    frames = _mpa_frames(mpa_files["mp3"], "mp3")
+    S, t = _mpa_state("mp3", frames, 100, 180, mpa_files["donor"])
+    mdb = ma._reservoir(S, t, {}, 180)
+    assert 0 <= mdb <= 511 and mdb == (frames[180][4 + 2 * (not frames[180][1] & 1)] << 1 | frames[180][5 + 2 * (not frames[180][1] & 1)] >> 7)
+    assert ma._reservoir(S, t, {t["offs"][180]: b"\xff\xfb" + bytes(10)}, 180) == 0 and ma._reservoir(S, t, {}, len(frames)) == 0
+    fr = ma.make("mp3", t, mpa_files["donor"], 0, 3.0, [417, 418, 417], {}, tail=200)
+    assert [len(f) for f in fr] == [417, 418, 417] and fr[-1][-200:] == bytes(200)
+
+
+# ---------------------------------------------------------------- PCM
+
+def _box(typ, payload=b""):
+    return struct.pack(">I4s", 8 + len(payload), typ) + payload
+
+
+def _entry(fourcc, ch, bits, rate, ver=0, kids=b"", v2=None):
+    """a sound sample entry (header and children) as one box; v2: (rate, ch, bits, flags) of a QuickTime description 2"""
+    if v2:
+        head = bytes(6) + struct.pack(">H", 1) + struct.pack(">HHI", 2, 0, 0) + struct.pack(">HHhHII", 3, 16, -2, 0, 65536, 72) + struct.pack(">d", v2[0]) \
+            + struct.pack(">IIIIII", v2[1], 0x7F000000, v2[2], v2[3], 0, 0)
+    else:
+        head = bytes(6) + struct.pack(">HHHIHHHHI", 1, ver, 0, 0, ch, bits, 0, 0, rate << 16) + bytes(16 * (ver == 1))
+    return _box(fourcc, head + kids)
+
+
+def _layout(entry, sizes, tick, ts):
+    """what Mp4Layout._audio makes of a sound track with this entry and these samples (stts, stsc, stco, stsz boxes beside it)"""
+    from tiering.offload import mp4stitch as ms
+    n = len(sizes)
+    stbl = (_box(b"stsz", struct.pack(">III", 0, 0, n) + struct.pack(">%dI" % n, *sizes)) + _box(b"stsc", struct.pack(">IIIII", 0, 1, 1, n, 1))
+            + _box(b"stco", struct.pack(">III", 0, 1, 4096)) + _box(b"stts", struct.pack(">IIII", 0, 1, n, tick)))
+    b = entry + stbl + bytes(40)
+    fake = types.SimpleNamespace(atracks={}, _read=lambda o, k: bytes(k))
+    ms.Mp4Layout._audio(fake, b, 0, len(b), (len(entry), len(entry) + len(stbl)), (b"", 8, len(entry)), 1, ts, 0, (len(entry) + len(stbl), len(b)))
+    return fake.atracks.get(1)
+
+
+def test_audio_entries_of_pcm_are_read_for_every_fourcc_and_layout():
+    kw = dict(sizes=[4096] * 20, tick=1024, ts=44100)
+    t = _layout(_entry(b"sowt", 2, 16, 44100), **kw)
+    assert (t["key"], t["kind"], t["be"], t["fb"], t["spf"], t["rate"]) == ("pcm", "pcm_s16", False, 4, 1024, 44100)
+    assert _layout(_entry(b"twos", 2, 16, 44100), **kw)["be"] is True
+    t = _layout(_entry(b"in24", 2, 24, 44100), sizes=[6144] * 20, tick=1024, ts=44100)
+    assert (t["kind"], t["be"], t["fb"]) == ("pcm_s24", True, 6)
+    t = _layout(_entry(b"in24", 2, 24, 44100, kids=_box(b"enda", b"\x00\x01")), sizes=[6144] * 20, tick=1024, ts=44100)
+    assert t["be"] is False  # enda 1: little endian
+    t = _layout(_entry(b"fl32", 2, 32, 44100, ver=1, kids=_box(b"wave", _box(b"frma", b"fl32") + _box(b"enda", b"\x00\x01") + bytes(8))), sizes=[8192] * 20, tick=1024, ts=44100)
+    assert (t["kind"], t["be"]) == ("pcm_f32", False)  # QuickTime version 1, enda inside wave
+    t = _layout(_entry(b"lpcm", 0, 0, 0, v2=(48000.0, 2, 24, 0x0C | 2)), sizes=[6144] * 20, tick=1024, ts=48000)
+    assert (t["kind"], t["be"], t["rate"], t["ch"]) == ("pcm_s24", True, 48000, 2)
+    assert _layout(_entry(b"lpcm", 0, 0, 0, v2=(48000.0, 2, 32, 0x09)), sizes=[8192] * 20, tick=1024, ts=48000)["kind"] == "pcm_f32"
+    assert _layout(_entry(b"lpcm", 0, 0, 0, v2=(48000.0, 2, 24, 0x04)), sizes=[6144] * 20, tick=1024, ts=48000) is None  # not packed
+    t = _layout(_entry(b"ipcm", 2, 16, 48000, kids=_box(b"pcmC", bytes(4) + bytes([1, 16]))), sizes=[4096] * 20, tick=1024, ts=48000)
+    assert (t["kind"], t["be"]) == ("pcm_s16", False)  # little endian flag
+    t = _layout(_entry(b"fpcm", 2, 64, 48000, kids=_box(b"pcmC", bytes(4) + bytes([0, 64]))), sizes=[16384] * 20, tick=1024, ts=48000)
+    assert (t["kind"], t["be"]) == ("pcm_f64", True)
+    t = _layout(_entry(b"raw ", 1, 8, 44100), sizes=[1024] * 20, tick=1024, ts=44100)
+    assert (t["kind"], t["fb"]) == ("pcm_u8", 1)
+    assert _layout(_entry(b"twos", 2, 8, 44100), **kw) is None  # signed 8-bit: no encoder here
+    assert _layout(_entry(b"sowt", 6, 16, 44100), sizes=[12288] * 20, tick=1024, ts=44100) is None  # more than stereo
+
+
+def test_pcm_provable_wants_whole_frames_in_samples_big_enough_for_a_hash():
+    info = dict(key="pcm", fb=4)
+    assert ma.provable(info, [4096] * 10) and not ma.provable(info, [4098]) and not ma.provable(info, [4] * 10) and not ma.provable(info, [])
+
+
+@pytest.mark.parametrize("kind,bits,be,ffm", [("pcm_s16", 16, False, "s16le"), ("pcm_s16", 16, True, "s16be"), ("pcm_s24", 24, True, "s24be"),
+                                              ("pcm_s24", 24, False, "s24le"), ("pcm_s32", 32, True, "s32be"), ("pcm_f32", 32, True, "f32be"),
+                                              ("pcm_f64", 64, False, "f64le"), ("pcm_u8", 8, False, "u8")])
+def test_pcm_make_is_the_donors_sound_in_the_originals_format_byte_for_byte(mpa_files, kind, bits, be, ffm):
+    ch = 2
+    fb = ch * bits // 8
+    info = dict(key="pcm", kind=kind, ch=ch, rate=44100, bits=bits, be=be, fb=fb)
+    sizes = [1024 * fb, 1024 * fb, 512 * fb, 1024 * fb]
+    fr = ma.make("pcm", info, mpa_files["wav"], 0, 2.5, sizes, {})
+    assert [len(f) for f in fr] == sizes
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", mpa_files["wav"], "-map", "0:a:0", "-c:a", "pcm_" + ffm, "-f", "data", "-"], capture_output=True, timeout=60)
+    assert not r.stderr, r.stderr
+    start = 110250 * fb  # 2.5 s of the donor, cut from its whole decode
+    want = r.stdout[start:]
+    assert b"".join(fr) == want[:sum(sizes)]  # an identical sound would be identical bytes: nothing lost on the way
+
+
+def test_pcm_rebuild_covers_the_punched_samples_and_never_goes_silent(mpa_files):
+    fb, n = 4, 200
+    t = dict(key="pcm", kind="pcm_s16", ch=2, rate=44100, bits=16, be=True, fb=fb, spf=1024, sizes=[4096] * n, offs=[1000 + 5000 * i for i in range(n)],
+             dts=[1024 * i for i in range(n)], timescale=44100, spf_ticks=1024, clk=0.0, lang="eng")
+    S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=None), kept=types.SimpleNamespace(hashes={t["offs"][i]: (4096, b"") for i in range(50, 90)}),
+                              rep={}, donor_audio={1: (0, "flac")}, voff_a=0.0, repl=mpa_files["wav"])
+    out = ma.rebuild(S, 0, 10 ** 9)
+    assert sorted(out) == t["offs"][50:90] and all(len(v) == 4096 for v in out.values())
+    assert (S.rep["audio"]["1"]["copied"], S.rep["audio"]["1"]["silent"]) == (0, 0)
+    full = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", mpa_files["wav"], "-map", "0:a:0", "-c:a", "pcm_s16be", "-f", "data", "-"],
+                          capture_output=True, timeout=60).stdout
+    assert b"".join(out[o] for o in t["offs"][50:90]) == full[50 * 4096:90 * 4096]
