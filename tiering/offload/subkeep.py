@@ -24,10 +24,12 @@ import struct
 
 import blake3
 
+from . import audunits
 from . import stitch as sx
 
 MAGIC = b"tierfs-subs\x01"
 KEEP_MAGIC = b"tierfs-keep\x01"  # same length as MAGIC
+AHASH_MAGIC = b"tierfs-ahsh\x01"  # same length as MAGIC
 _KREC = struct.Struct(">QI")  # position, length
 _REC = struct.Struct(">QHqqI")  # cluster position, track, ticks, duration ticks or -1, data length
 MAX_PENDING = 256 << 20  # bytes of one unfinished element held while reading
@@ -35,6 +37,22 @@ MAX_PENDING = 256 << 20  # bytes of one unfinished element held while reading
 
 def path_for(stub, id) -> str:
     return os.path.join(os.path.dirname(stub) or ".", f".subs-{id}")
+
+
+def ahash_path(stub, id) -> str:
+    return os.path.join(os.path.dirname(stub) or ".", f".ahash-{id}")
+
+
+def audio_tracks(path) -> dict:
+    """{track number: codec} of the file's audio tracks; {} for a file stitch cannot read"""
+    try:
+        m = sx.MkvLayout(path)
+    except Exception:  # noqa: BLE001  # not Matroska, or damaged: nothing to record
+        return {}
+    try:
+        return {t["number"]: t["codec"] for t in m.tracks.values() if t["type"] == 2}
+    finally:
+        m.f.close()
 
 
 def sub_tracks(path) -> dict:
@@ -178,6 +196,61 @@ class Tap:
         self.bytes += len(data)
 
 
+class HashTap(Tap):
+    """Records, for each audio track, the hashes of the codec units (audunits) of every cluster in [lo, hi): one
+    record per cluster and track (cluster position, track, ticks of its first block, -1, the units' hashes in
+    order). The punched stretch's audio is lost from disk; a rebuild checks a donor release's units against these
+    before it copies them, so identical audio is told from similar audio by every unit and not by a sample."""
+
+    magic = AHASH_MAGIC
+
+    def _cluster(self, buf, lo, hi, pos):
+        ts, first, got = None, {}, {}
+        for eid, ps, pe in sx.children(buf, lo, hi):
+            if eid == sx.TIMESTAMP:
+                ts = int.from_bytes(buf[ps:pe], "big")
+            elif eid in (sx.SIMPLEBLOCK, sx.BLOCKGROUP):
+                a, z = ps, pe
+                if eid == sx.BLOCKGROUP:
+                    a = z = None
+                    for e, x, y in sx.children(buf, ps, pe):
+                        if e == sx.BLOCK:
+                            a, z = x, y
+                    if a is None:
+                        continue
+                tr, p = sx.read_size(buf, a)
+                if tr not in self.tracks:
+                    continue
+                if ts is None:
+                    raise ValueError("block before its cluster's timestamp")
+                first.setdefault(tr, ts + int.from_bytes(buf[p:p + 2], "big", signed=True))
+                got.setdefault(tr, []).append(audunits.unit_hashes(self.tracks[tr], bytes(buf[p + 3:z]), buf[p + 2] & 0x06))
+        for tr, hs in got.items():
+            data = b"".join(hs)
+            self._w(_REC.pack(pos, tr, first[tr], -1, len(data)) + data)
+            self.packets += len(data) // audunits.HASH_LEN
+            self.bytes += len(data)
+
+
+class TapPair:
+    """Two taps fed by one read: the subtitle tap and the audio hash tap. Either may be None."""
+
+    def __init__(self, *taps):
+        self.taps = [t for t in taps if t is not None]
+
+    def feed(self, off, blk):
+        for t in self.taps:
+            t.feed(off, blk)
+
+    def commit(self, sha256):
+        res = [t.commit(sha256) for t in self.taps]
+        return next((r for r in res if "error" in r), res[0] if res else {})
+
+    def close(self):
+        for t in self.taps:
+            t.close()
+
+
 class KeepTap(Tap):
     """Tap for an MP4: keeps every byte of [lo, hi) outside `spans`, the video samples there
     [(offset, size)] sorted by offset."""
@@ -257,7 +330,7 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
             h.update(b)
             return b
         mg = r(len(MAGIC))
-        if mg not in (MAGIC, KEEP_MAGIC):
+        if mg not in (MAGIC, KEEP_MAGIC, AHASH_MAGIC):
             raise ValueError("not a kept-subtitle file")
         (n,) = struct.unpack(">I", r(4))
         hd = json.loads(r(n))
@@ -271,7 +344,7 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
                 r(min(1 << 20, ln - (f.tell() - fo)))
             if pos < hi and pos + ln > lo:
                 out.append((pos, ln, fo))
-        while mg == MAGIC and f.tell() < end:
+        while mg in (MAGIC, AHASH_MAGIC) and f.tell() < end:
             pos, tr, t, dur, ln = _REC.unpack(r(_REC.size))
             data = r(ln)
             if lo <= pos < hi:
@@ -306,7 +379,7 @@ def covers_subs(stub, id, sha256, n: int) -> bool:
         return False
 
 def remove(stub, id) -> None:
-    for p in (path_for(stub, id), path_for(stub, id) + ".tmp"):
+    for p in (path_for(stub, id), path_for(stub, id) + ".tmp", ahash_path(stub, id), ahash_path(stub, id) + ".tmp"):
         try:
             os.unlink(p)
         except FileNotFoundError:

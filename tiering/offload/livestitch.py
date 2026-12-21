@@ -1028,10 +1028,15 @@ class Rescue:
         except (OSError, ValueError) as e:
             log.warning("kept subtitles of %s unusable: %s", self.id[:8], e)
             subs = None
+        try:  # the hashes of the stretch's audio units, kept at offload: they prove a donor's audio identical
+            ahash = subkeep.load(subkeep.ahash_path(self.stub, self.id), job["A"], job["B"], self.sha)
+        except (OSError, ValueError) as e:
+            log.warning("kept audio hashes of %s unusable: %s", self.id[:8], e)
+            ahash = None
         a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
                             video_preset=preset, video_unshared=unshared,
-                            video_gpus=gpus, out=self.work, subs=subs,
+                            video_gpus=gpus, out=self.work, subs=subs, ahash=ahash,
                             # pieces an earlier try encoded stay: the rest is encoded as well (a copied
                             # rest leaves the picture at B unpatched beside an encoded piece)
                             video_copy=not (job.get("built") and job.get("built_copy") is False))
