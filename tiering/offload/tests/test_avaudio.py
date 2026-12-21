@@ -440,7 +440,7 @@ def test_the_lab_turns_kinds_on_by_environment():
     env = {k: v for k, v in os.environ.items() if k != "TIERING_AVI_AUDIO"}
     root = os.path.join(HERE, "..", "..", "..")
     run = lambda e: subprocess.run([sys.executable, "-c", code], env=e, cwd=root, capture_output=True, text=True).stdout.strip()  # noqa: E731
-    assert run(env) == "['ac3', 'mp3']"
+    assert run(env) == "['ac3', 'alaw', 'ima', 'mp2', 'mp3', 'msadpcm', 'pcm_s16', 'pcm_s24', 'pcm_u8', 'ulaw']"  # 32-bit and float PCM: no lab yet
     assert run({**env, "TIERING_AVI_AUDIO": "mp3,ac3,mp2,ima,dts,junk"}) == "['ac3', 'ima', 'mp2', 'mp3']"
 
 

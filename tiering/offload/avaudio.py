@@ -28,11 +28,11 @@ from types import SimpleNamespace
 
 from . import stitch as sx
 
-# kinds whose rebuild the lab has passed (job 2832: MP3 CBR/VBR/CRC/no-tile and AC-3, both rungs, zero new decode errors,
-# Plex seams clean); the offload punches the audio of these (the rest stays on disk with the rest of the range's bytes).
+# kinds whose rebuild the lab has passed (job 2832: MP3 CBR/VBR/CRC/no-tile and AC-3; job 2928: MP2 44.1/48 kHz, PCM u8/s16/s24,
+# A-law, mu-law, IMA and MS ADPCM, 18 of 18; both rungs, zero new decode errors, Plex seams clean); the offload punches the audio of these (the rest stays on disk with the rest of the range's bytes).
 # The lab turns on more with TIERING_AVI_AUDIO="mp3,ac3,mp2,pcm_s16,..." (DTS has no rung 2 and cannot be turned on).
 _ENABLE = {"mp3", "mp2", "ac3", "pcm_u8", "pcm_s16", "pcm_s24", "pcm_s32", "pcm_f32", "pcm_f64", "alaw", "ulaw", "ima", "msadpcm"}
-PROVEN: frozenset = frozenset(os.environ.get("TIERING_AVI_AUDIO", "mp3,ac3").split(",")) & _ENABLE
+PROVEN: frozenset = frozenset(os.environ.get("TIERING_AVI_AUDIO", "mp3,ac3,mp2,pcm_u8,pcm_s16,pcm_s24,alaw,ulaw,ima,msadpcm").split(",")) & _ENABLE
 
 MAXBACK = 1000  # frames searched back from a cut for one with main_data_begin 0 (26 s of MP3)
 NEED = -1  # a header that needs more bytes to be read
