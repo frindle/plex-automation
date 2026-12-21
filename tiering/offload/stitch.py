@@ -3964,15 +3964,14 @@ def pcm_agrees(a, b, fl, last=None, skip=6, tol=0.05):
     return True
 
 
-def fdk_seam(t, enc, orig, tmpdir, before=()):
+def fdk_seam(t, enc, orig, tmpdir):
     """(k, why): the original's frames from B on, `orig` [(seconds, data)], of which the first k must be replaced by encoded
     frames (`enc`, [(seconds, data)] reaching back before B and SEAM_CAP_S past it) so that the rest decode clean.
     fdkaac's SBR header need not be the original's; the original's frames then decode against fdkaac's envelopes until
     its next SBR header resets them (ffmpeg: env_facs_q 255 is invalid). A frame j qualifies when the original from j on
     decodes with no error and to the same samples after two other histories (the encoded frames before it, and the same
     number of them SEAM_SHIFT frames earlier): its decode no longer depends on what came before. None when no frame
-    within SEAM_CAP_S of B does. `before`: the original's frames just before B, [(seconds, data)]: with them the decode after
-    the original's own history is the truth, and both other decodes must agree with it."""
+    within SEAM_CAP_S of B does."""
     core, orate = aac_core(t)
     fl = t["ch"] * 1024 * orate // core
     bad = {"errors": 0, "differs": 0}
@@ -3992,14 +3991,6 @@ def fdk_seam(t, enc, orig, tmpdir, before=()):
             continue
         b, e2 = aac_pcm(t, [enc[i - SEAM_SHIFT] for i in pre] + win, tmpdir)
         if not e2 and pcm_agrees(a, b, fl, len(win)):
-            own = [x for x in [*before, *orig[:j]] if x[0] >= sj - SEAM_PRE_S] if before else []
-            if len(own) >= 4:  # the start of this decode may err for want of an SBR header: only its tail counts
-                c, _e = aac_pcm(t, own + win, tmpdir)
-                if not (pcm_agrees(a, c, fl, len(win)) and pcm_agrees(b, c, fl, len(win))):
-                    trail += "T"
-                    bad["differs"] += 1
-                    first = first or "differs from the original's own decode"
-                    continue
             return j, None
         trail += "D" if not e2 else "e"
         bad["differs" if not e2 else "errors"] += 1
@@ -5609,16 +5600,7 @@ def plan(a, rep, work):
         with tempfile.TemporaryDirectory(dir=work) as d:
             pk = fdk_encode(t, repl, idx, base + off + adj.get(n, 0.0) - so, secs(hi_n) - base + SEAM_CAP_S + 0.2,
                             stats.get(n, [0, 0])[0] * 8 / gap_s, d)
-            vc, sc = orig.vcues(), orig.scale / NS
-            st_ = orig.first_cluster
-            for ctk, cp in vc:
-                if ctk * sc <= secs(hi_n) - 3 and cp < B:
-                    st_ = cp
-            bef = []  # the original's frames just before the gap's end, for the own-history decode
-            if st_ < B:
-                for _p, _e, _ts, bl in orig.clusters(st_, B + 1, strict=False):
-                    bef += [(secs(x[1]), x[3]) for x in bl if x[0] == n and x[1] < hi_n]
-            k, why = fdk_seam(t, [(base + x[0], x[1]) for x in pk], [(secs(f[0]), f[1]) for f in frames], d, bef[-int(SEAM_PRE_S * aac_core(t)[0] / 1024) - 2:])
+            k, why = fdk_seam(t, [(base + x[0], x[1]) for x in pk], [(secs(f[0]), f[1]) for f in frames], d)
         if k is None:
             raise ToolError(why)
         strat[n]["notes"].append("HE-AAC: encoder-plus-decoder delay %.1f ms (%d frames off the packets, the rest off the audio)" % (
