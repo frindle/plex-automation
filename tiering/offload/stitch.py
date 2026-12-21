@@ -3482,7 +3482,7 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs):
     d = 1 / 1200 if truehd else statistics.median(b[0] - a[0] for a, b in zip(pre, pre[1:]))  # an access unit is 40 samples at 48 kHz
     if d <= 0:
         raise ToolError("the original's frames have no period")
-    g0, out, err, last = pre[-1][0], [], 0.0, None
+    g0, out, err, last, last_g = pre[-1][0], [], 0.0, None, 0.0
     for t, _k, data, du in sorted(donor, key=lambda x: x[0]):
         x = t - toff
         # TrueHD: units are 0.83 ms apart and stamped in whole ms, so two share a stamp in the original too: the grid goes by unit
