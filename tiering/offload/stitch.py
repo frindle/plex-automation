@@ -1094,6 +1094,9 @@ def junction_at_b(codec, nal_len, after_video, h264=None):
     if not after_video:
         return [], [], [], None
     t0, d0 = after_video[0]
+    if codec == "V_MPEG2":
+        from . import mpeg2
+        return mpeg2.junction(after_video)
     if codec == "V_AV1":  # a block is one shown frame, in display order: none after B shows before it
         why = av1_key_why(d0)
         return [], [], [], why and "the picture at the end of the gap is " + why
@@ -3334,6 +3337,8 @@ def _mkv_gpu_blocker(vt, only_qsv=False):
         if not av1_gpu_encs(pf):
             return "no GPU encoder opens av1 %s (%s)" % (pf, CPU_OFF)
         return None
+    if vt["codec"] == "V_MPEG2":  # Quick Sync's mpeg2_qsv only (4:2:0, which mpeg2.blockers has checked)
+        return None if qsv_on() and gpu_opens("mpeg2_qsv", "yuv420p") else "no GPU encoder opens mpeg2 yuv420p (%s)" % CPU_OFF
     avc = vt["codec"] == "V_MPEG4/ISO/AVC"
     nals = parse_cp(vt["codec"], vt["private"] or b"")["nals"]
     sps = next((n for n in nals if n and ((n[0] & 0x1F) == 7 if avc else (n[0] >> 1) & 0x3F == 33)), None)
@@ -3394,8 +3399,12 @@ def rebuild_blockers(path):
             return "0 video tracks"
         if vt[0]["codec"] == "V_MS/VFW/FOURCC" and vt[0]["private"][16:20].upper() in _VC1_TAGS:
             return VC1_WHY
-        if vt[0]["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1"):
+        if vt[0]["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1", "V_MPEG2"):
             return "video codec %s" % vt[0]["codec"]
+        if vt[0]["codec"] == "V_MPEG2":  # no software path: the GPU's encoder or nothing, whatever TIERING_CPU_ENCODE says
+            from . import mpeg2
+            if why := mpeg2.blockers(vt[0]) or _mkv_gpu_blocker(vt[0]):
+                return why
         for x in vt[1:]:  # each further video track is encoded like the first, on the GPU
             if x["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"):
                 return "video codec %s on video track %d" % (x["codec"], x["number"])
@@ -3619,6 +3628,8 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     elif v["enc"] == "libaom-av1":
         a += ["-usage", "realtime", "-lag-in-frames", "0", "-cpu-used", "6", "-row-mt", "1",
               "-aom-params", ":".join(av1_params(v))]
+    elif v["enc"] == "mpeg2_qsv":  # P pictures only: the display order is the decode order (mpeg2.fix); no adaptive_i/b options
+        a += ["-preset", "veryfast", "-bf", "0"]
     elif qsv:  # v["nvenc"] holds the QSV_SHARE entry of the GPU's encoder, whichever it is
         a += (qsv_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "veryfast"] + (
             ["-bf", str(v["bf"])] if v.get("bf") is not None else [])) + ["-adaptive_i", "0", "-adaptive_b", "0"]
@@ -4394,7 +4405,7 @@ def plan(a, rep, work):
     secs = lambda t: t * sc / NS  # noqa: E731
     otr = sorted(orig.tracks.values(), key=lambda t: t["number"])
     vt = next((t for t in otr if t["type"] == 1), None)
-    if vt is None or vt["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1"):
+    if vt is None or vt["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1", "V_MPEG2"):
         raise Unsupported("video codec %s" % (vt or {}).get("codec"))
     vcues = orig.vcues()
     if getattr(a, "at", None) is not None:
@@ -4604,15 +4615,17 @@ def plan(a, rep, work):
     N = len(target)
     rep["video_target"] = {"frames": N, "lead_at_A": sum(1 for t in ovid if t < ivt[0]), "rasl_dropped_at_B": len(dropped),
                            "radl_kept_at_B": len(kept_lead)}
-    enc, av1 = a.video_encoder, vt["codec"] == "V_AV1"
-    if enc == "auto" and not cpu_encode():  # the GPU encoder of the codec's family that opened, if any
-        fam = "av1" if av1 else "h264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "hevc"
+    enc, av1, mp2 = a.video_encoder, vt["codec"] == "V_AV1", vt["codec"] == "V_MPEG2"
+    if enc == "auto" and (not cpu_encode() or mp2):  # the GPU encoder of the codec's family that opened, if any
+        fam = "av1" if av1 else "mpeg2" if mp2 else "h264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "hevc"
         enc = next((g for g in getattr(a, "video_gpus", None) or () if g.startswith(fam + "_")), "")
     if is_cpu_enc(enc) and not cpu_encode() and enc != "auto":
         raise OrigRefuse(CPU_OFF + (": no GPU encoder is open" if not enc else ""))
     if enc == "auto":
         enc = "libsvtav1" if av1 else "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
-    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc", "h264_qsv")) or av1 != (enc in AV1_ENCS):
+    if mp2 != (enc == "mpeg2_qsv"):  # shortcut: no software MPEG-2 encode (CPU video rule), no mpeg2_vaapi path
+        raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
+    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc", "h264_qsv")) and not mp2 or av1 != (enc in AV1_ENCS):
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
     if enc == "h264_qsv" and fake_il_order(h264_sps_info(next((n for n in pv["nals"] if n and n[0] & 0x1F == 7), b"\0\0\0\0")),
                                            ovs.get("field_order")) is not None:
@@ -4628,6 +4641,10 @@ def plan(a, rep, work):
     rvs = [s for s in rstreams if s.get("codec_type") == "video"]
     rv = rvs[0] if rvs else {}
     v.update(donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
+    if mp2:
+        from . import mpeg2
+        v["m2"] = dict(mpeg2.stretch(orig, vcues, vtn, A, after_v, target), o=mpeg2.seq_header(vt["private"]))
+        strat[vtn]["notes"].append("MPEG-2 field flags carried on from before the gap (top_field_first, repeat_first_field, progressive_frame)")
     if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer") and not (
             rep.get("donor") or {}).get("tonemap"):
         rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
@@ -4812,6 +4829,8 @@ def plan(a, rep, work):
                 fb = sum(len(x) + nal_len for x in meta) + max(sum(len(x) + nal_len for x in p) for p in rpus.values())
             got = meta + [x for p in (rpus or {}).values() for x in p]
             got_dv, got_plus = any((x[0] >> 1) & 0x3F == 62 for x in got), any(_is_hdr10plus_sei(x) for x in got)
+        if mp2:
+            own_cc = v["m2"]["cc"]  # DVD closed captions ride in user data of the GOP header: the donor's are not carried over
         strat[vt["number"]]["loses"] = loses_text(1, vt, None, v, dict(
             hdr, dv=bool(hdr["dv"] or vt["codec"] == "V_AV1" and vt.get("dv")) and not got_dv,
             hdr10plus=hdr["hdr10plus"] and not got_plus, cc=own_cc and not cc,
@@ -4848,7 +4867,7 @@ def plan(a, rep, work):
             else:
                 strat[vtn]["notes"].append("the original's sequence header (%s%s)" % (
                     by, ", frame headers rewritten: %s" % ", ".join(AV1_FIXED[k] for k in v["av1_ed"]) if v["av1_ed"] else ""))
-        elif enc != "libx264":
+        elif enc != "libx264" and not mp2:  # MPEG-2 has no parameter sets: every key frame brings its own sequence header
             pid = pick_ps_ids(vt["codec"], pv["nals"])
         if enc in ("libx265", "hevc_nvenc", "hevc_qsv"):
             unshared = getattr(a, "video_unshared", None)
@@ -4917,7 +4936,7 @@ def plan(a, rep, work):
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, tight=tight, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
-        drop_lead=dropped if vt["codec"] == "V_MPEG4/ISO/AVC" else [],  # HEVC RASL stay: the BLA at B skips them
+        drop_lead=dropped if vt["codec"] in ("V_MPEG4/ISO/AVC", "V_MPEG2") else [],  # HEVC RASL stay: the BLA at B skips them
         sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
@@ -5336,6 +5355,9 @@ def vpackets(S, path, slots):
         if getattr(S, "rpus", None):  # the donor's own Dolby Vision / HDR10+ OBUs of the picture at each target time
             vs = [(t_, key, add_av1_meta(data, S.rpus[nt][0])) for nt, (t_, key, data) in zip(new_t, vs)]
         return [(nt, key, pre + data if key else data) for nt, (_t, key, data) in zip(new_t, vs)]
+    if S.vt["codec"] == "V_MPEG2":
+        from . import mpeg2
+        return mpeg2.fix([(ts_, key, data) for tr, ts_, key, data, _d in pk if tr == m2.vtrack], slots, S.v["m2"]["o"], S.v["m2"])
     ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
     il = getattr(S, "v", {}).get("fake_il")
     conv = lambda data: convert_nal_length(data, ours["nal_len"], S.nal_len)  # noqa: E731
@@ -5777,7 +5799,7 @@ def main(argv=None):
     ap.add_argument("--lost", action="store_true", help="the original's bytes inside the gap cannot be read")
     ap.add_argument("--synth-lost", action="store_true",
                     help="proof of --lost: build from a copy with the gap zeroed, check against the real original")
-    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc", "hevc_qsv", "h264_qsv", *AV1_ENCS])
+    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc", "hevc_qsv", "h264_qsv", "mpeg2_qsv", *AV1_ENCS])
     a = ap.parse_args(argv)
     if a.synth_copy and a.synth_shift is None:
         ap.error("--synth-copy needs --synth-shift")

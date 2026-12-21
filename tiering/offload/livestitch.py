@@ -187,12 +187,12 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
     """(encoder, preset): the GPU's when ffmpeg can open it now, else the CPU's at a fast preset
     (only with TIERING_CPU_ENCODE=1; else RescueError)."""
     hevc = codec == "V_MPEGH/ISO/HEVC"
-    fam = "av1" if codec == "V_AV1" else "hevc" if hevc else "h264"
+    fam = "av1" if codec == "V_AV1" else "mpeg2" if codec == "V_MPEG2" else "hevc" if hevc else "h264"
     hit = _ENC_CACHE.get(codec)
     if hit is None or now() - hit[0] >= ENC_RECHECK_S:
         if os.environ.get("TIERING_GPU_LIBS") and gpu_setup.missing():
             gpu_setup.prepare(os.environ, log.warning)  # nvidia-uvm loaded after tiering started: make its nodes now
-        gpus = [(fam + "_nvenc", [], [])] + (
+        gpus = [(fam + "_nvenc", [], [])] * (fam != "mpeg2") + (  # NVENC has no MPEG-2 encoder
             [(fam + "_qsv", sx.qsv_device_args(), ["-pix_fmt", "nv12"])] if sx.qsv_on() else [])
         found, opened = None, []
         # the fastest first; the one that keeps the original's SPS is found in share_sps (AV1: stitch.av1_fit,
@@ -210,7 +210,7 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
         _GPUS[codec] = tuple(opened)
         hit = _ENC_CACHE[codec] = (now(), (found, None) if found else ("libsvtav1", None) if fam == "av1" else
                                    (("libx265", X265_LIVE_PRESET) if hevc else ("libx264", "veryfast")))
-        if not found and not sx.cpu_encode():
+        if not found and (not sx.cpu_encode() or fam == "mpeg2"):  # MPEG-2 has no software path
             hit = _ENC_CACHE[codec] = (now(), (None, None))  # nothing the rule allows: the caller refuses
     enc = hit[1][0]
     if not enc or (sx.is_cpu_enc(enc) and not sx.cpu_encode()):
