@@ -1575,11 +1575,23 @@ class _Viewer:
         return self.buffered - self.played
 
 
+def _qsv_dev():
+    import glob
+    for vp in sorted(glob.glob("/sys/class/drm/renderD*/device/vendor")):
+        try:
+            if open(vp).read().strip() == "0x8086": return "/dev/dri/" + vp.split("/")[-3]
+        except OSError: pass
+    return "/dev/dri/renderD128"
+
+
 def _decode_lines(path, start_s, length_s):
-    r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-threads", "4",
+    r = subprocess.run(["sh", "-c", "ulimit -t 240 && exec nice -n 19 \"$@\"", "sh", "ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-init_hw_device", "qsv=qs:hw,child_device=" + _qsv_dev(), "-hwaccel", "qsv", "-hwaccel_output_format", "qsv", "-threads", "1",
                         "-ss", f"{max(0.0, start_s):.3f}", "-t", f"{length_s:.3f}", "-i", path,
                         "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"],
                        capture_output=True, text=True, timeout=1800)
+    if r.returncode:
+        # rc != 0: no GPU, killed by the CPU cap, or unreadable. Never a pass, so the check shows "not run".
+        raise OSError(f"GPU decode rc={r.returncode}: " + (r.stderr.strip().splitlines() or [""])[-1][:120])
     return [re.sub(r" @ 0x[0-9a-f]+\]", "]", ln) for ln in r.stderr.splitlines() if ln.strip()]
 
 
