@@ -223,7 +223,9 @@ def test_a_file_whose_audio_could_not_be_kept_stays_local_only_when_no_encoder_m
 
 
 @needs_punch
-def test_a_row_whose_net_freed_is_under_the_minimum_stays_local_and_a_normal_row_reports_net_freed(tmp_path):
+def test_a_row_whose_net_freed_is_under_the_minimum_stays_local_and_a_normal_row_reports_net_freed(tmp_path, monkeypatch):
+    from tiering.offload import ops
+    monkeypatch.setattr(ops, "MIN_FREED_FRAC", 0.5)  # the gate itself; a tiny fixture cannot reach the real 90% cheaply
     big = lambda i: [sx.block_bytes(AUD, 10, True, b"a" * 3_000_000)]  # noqa: E731  # audio 3x the picture
     e = _env(tmp_path / "a", audio=big)
     try:
