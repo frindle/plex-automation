@@ -3353,27 +3353,47 @@ def _mkv_gpu_blocker(vt, only_qsv=False):
     return "no GPU encoder opens %s %s (%s)" % (fam, pf, CPU_OFF)
 
 
+VC1_WHY = "VC-1 has no encoder (no GPU one, none in ffmpeg): a lost stretch cannot be rebuilt, it needs a replacement release"
+_VC1_TAGS = (b"WVC1", b"WMV3", b"WMVA", b"VC-1")
+_ASF_GUID = bytes.fromhex("3026b2758e66cf11")
+
+
+def _vc1(why):
+    """The gate's own words for VC-1 (Matroska VFW, AVI or MP4 tag) in place of a bare codec name."""
+    if why and re.search(r"video codec (avi:(WVC1|WMV3|WMVA)|mp4:vc-1)", why, re.I):
+        return VC1_WHY
+    return why
+
+
 def rebuild_blockers(path):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
     offload keeps such a file local."""
     from . import avistitch, mp4stitch
     try:
         if mp4stitch.is_mp4(path):
-            return mp4stitch.blockers(path) if cpu_encode() else mp4stitch.blockers(path, gpu=True)
+            return _vc1(mp4stitch.blockers(path) if cpu_encode() else mp4stitch.blockers(path, gpu=True))
         if avistitch.is_avi(path):
-            return avistitch.blockers(path) or (
+            return _vc1(avistitch.blockers(path)) or (
                 None if cpu_encode() else "MPEG-4 ASP has no GPU encoder (%s)" % CPU_OFF)
     except OSError as e:
         return "unreadable (%s)" % type(e).__name__
     try:
         m = MkvLayout(path)
     except Exception as e:  # noqa: BLE001  # mp4, avi, damaged: none of them can be rebuilt
+        try:
+            with open(path, "rb") as f:
+                if f.read(8) == _ASF_GUID:
+                    return "ASF/WMV (VC-1 or older WMV): " + VC1_WHY
+        except OSError as oe:
+            return "unreadable (%s)" % type(oe).__name__
         return "not Matroska stitch can read (%s)" % (str(e)[:80] or type(e).__name__)
     try:
         tr = list(m.tracks.values())
         vt = [t for t in tr if t["type"] == 1]
         if not vt:
             return "0 video tracks"
+        if vt[0]["codec"] == "V_MS/VFW/FOURCC" and vt[0]["private"][16:20].upper() in _VC1_TAGS:
+            return VC1_WHY
         if vt[0]["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1"):
             return "video codec %s" % vt[0]["codec"]
         for x in vt[1:]:  # each further video track is encoded like the first, on the GPU

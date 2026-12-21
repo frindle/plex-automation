@@ -361,3 +361,8 @@ def test_every_error_kind_has_a_short_distinct_phrase():
     assert len(set(pd.PHRASES.values())) == len(pd.PHRASES)
     for k, ph in pd.PHRASES.items():
         assert ph.strip() and len(PH(k, pd.MAX_COUNT)) < 200, k
+
+
+def test_new_format_line():
+    assert pd.lines_for_day([entry('new_format', summary='new_format id=mkv|mpeg2|ac3|none (video codec V_MPEG2)')] * 2,
+                            '2026-11-20') == ['new file format the offload cannot handle (ask Claude to build it): 2']
