@@ -110,7 +110,9 @@ def test_fix_patches_headers_and_flags():
     assert m2.fix([(0.0, True, seq(intra=intra) + pic(1))], [100], o, {"flag_of": {100: (0, 0, 1)}, "bseq": True})
 
 
-def test_blockers():
+def test_blockers(monkeypatch):
+    assert "not proved" in m2.blockers({"private": seq()})
+    monkeypatch.setattr(m2, "PROVEN", True)
     def vt(**kw):
         return {"private": seq(**kw)}
     assert m2.blockers(vt()) is None and m2.blockers(vt(prog=0, h=576)) is None
@@ -121,6 +123,7 @@ def test_blockers():
 
 def test_gate_needs_a_gpu_encoder_whatever_cpu_encodes_say(tmp_path, monkeypatch):
     monkeypatch.setenv("TIERING_QSV", "1")
+    monkeypatch.setattr(m2, "PROVEN", True)
     p = str(tmp_path / "f.mkv")
     make_mkv(p, tracks_body=_track(1, 1, "V_MPEG2", w=720, h=480, cp=seq()) + _track(2, 2, "A_AC3", ch=2), vdata=seq() + gop() + pic(1))
     for cpu in ("0", "1"):

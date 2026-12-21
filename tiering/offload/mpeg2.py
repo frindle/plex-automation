@@ -12,6 +12,7 @@ from . import stitch as sx
 SEQ, EXT, GOP, PIC, USER = 0xB3, 0xB5, 0xB8, 0x00, 0xB2
 I_PIC, B_PIC = 1, 3
 INTERLACED = False  # shortcut: truly interlaced originals refuse until a lab proves patched frame pictures play (lab 2790+)
+PROVEN = False  # shortcut: no MPEG-2 encoder opens on Arrow Lake (mpeg2_qsv: "unsupported (-3)", mpeg2_vaapi: not implemented; lab 2748), so the rebuild is untested end to end; set True on a GPU that encodes it and has passed the lab
 MAX_PERIOD = 8  # a cadence repeats within this many pictures (3:2 pulldown: 4)
 HIST_N = 32  # pictures before the gap the cadence is read from
 
@@ -187,6 +188,8 @@ def fix(pk, slots, o, st):
 
 def blockers(vt):
     """why a lost stretch of this V_MPEG2 track cannot be rebuilt, from its CodecPrivate, or None"""
+    if not PROVEN:
+        return "MPEG-2 rebuild is not proved: this GPU has no MPEG-2 encoder (Quick Sync and VA-API refuse to open one) and CPU encodes are off"
     f = seq_header(vt.get("private") or b"")
     if "ext" not in f:
         return "MPEG-2 CodecPrivate has no sequence header and extension"
