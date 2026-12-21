@@ -5535,7 +5535,7 @@ def plan(a, rep, work):
         if t["type"] == 2 and fdk_profile(t):  # HE-AAC: fdkaac, its packets split from the ADTS (they fit the original's config)
             t0 = time.time()
             with tempfile.TemporaryDirectory(dir=os.path.dirname(out)) as d:
-                pk = fdk_encode(t, repl, idx, ss + adj.get(t["number"], 0.0), dur,
+                pk = fdk_encode(t, repl, idx, ss + adj.get(t["number"], 0.0) - so, dur,
                                 stats.get(t["number"], [0, 0])[0] * 8 / gap_s, d)
             with clock_lock:
                 clock["enc_wall"] += time.time() - t0
@@ -5560,10 +5560,10 @@ def plan(a, rep, work):
         if not frames:
             return
         base = secs(hi_n) - SEAM_PRE_S - SEAM_SHIFT * 1024 / aac_core(t)[0] - 0.1
-        if base + off < 0:
+        if base + off - so < 0:
             raise ToolError("the encoded audio would start before the replacement does")
         with tempfile.TemporaryDirectory(dir=work) as d:
-            pk = fdk_encode(t, repl, idx, base + off + adj.get(n, 0.0), secs(hi_n) - base + SEAM_CAP_S + 0.2,
+            pk = fdk_encode(t, repl, idx, base + off + adj.get(n, 0.0) - so, secs(hi_n) - base + SEAM_CAP_S + 0.2,
                             stats.get(n, [0, 0])[0] * 8 / gap_s, d)
             k, why = fdk_seam(t, [(base + x[0], x[1]) for x in pk], [(secs(f[0]), f[1]) for f in frames], d)
         if k is None:
@@ -5576,6 +5576,22 @@ def plan(a, rep, work):
             aud_drop[n] = ({f[0] for f in frames[:k]}, frames[k - 1][2])
             strat[n]["notes"].append("HE-AAC: the encode runs %d ms past B (%d frames of the original), where the original's SBR decodes clean"
                                      % (round(secs(frames[k][0] - hi_n) * 1000), k))
+
+    def he_head(t, idx, lo_n):
+        """seam A: the original's last second of frames before the gap followed by the first second of the encode must decode
+        with no error (the encode's first frames do not carry the original's SBR state: lab 2896 env_facs_q 255); otherwise
+        raise ToolError and the track is not rebuilt by encoding"""
+        n = t["number"]
+        pre = [(x[0], x[2]) for x in window_packets(orig, secs(lo_n) - 1.3, secs(lo_n), want={n}).get(n, []) if x[0] < secs(lo_n) - 0.001]
+        if len(pre) < 4:
+            return
+        with tempfile.TemporaryDirectory(dir=work) as d:
+            pk = fdk_encode(t, repl, idx, secs(lo_n) + off - so + adj.get(n, 0.0), 1.5, stats.get(n, [0, 0])[0] * 8 / gap_s, d)
+            enc = [(secs(lo_n) + x[0], x[1]) for x in pk if x[0] >= 0][:int(1.0 * aac_core(t)[0] / 1024) + 1]
+            _pcm, errs = aac_pcm(t, pre + enc, d)
+        if errs:
+            raise ToolError("HE-AAC seam A: the original's frames followed by the encode's do not decode clean (%d lines, first: %s)" % (
+                len(errs), str(errs[0])[:100]))
 
     for t in otr:
         n, s = t["number"], strat[t["number"]]
@@ -5599,6 +5615,7 @@ def plan(a, rep, work):
             raise Refuse("replacement starts after the gap start")
         if t["type"] == 2 and fdk_profile(t) and n in lay:
             try:
+                he_head(t, idx, lo_n)
                 he_splice(t, idx, hi_n)
             except ToolError as e:
                 s["strategy"] = "none"
