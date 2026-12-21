@@ -1433,7 +1433,7 @@ def _plan(orig, a, rep, work):
         if i is not None:
             t["clk"] = mp4audio.audio_clock(src, t, i)
     return SimpleNamespace(
-        donor_audio=daud, voff_a=off,
+        donor_audio=daud, voff_a=off, src=src, odur=orig.duration / ts + clk,
         mp4=True, gpu=gpu, qsv=qsv, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
         chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,

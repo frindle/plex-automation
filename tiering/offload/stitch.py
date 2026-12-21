@@ -3361,6 +3361,73 @@ def track_shift(po, oi, pr, ri, cA, off, wlen=20.0, search=0.5):
     return lag / 1000, conf
 
 
+LEVEL_WIN_S, LEVEL_MIN_WIN_S, LEVEL_FLOOR_DB, LEVEL_DEAD_DB, LEVEL_CLAMP_DB = 8.0, 2.0, -60.0, 1.0, 12.0
+
+
+def donor_filter(och, dch, gain_db):
+    """the -af a donor encode runs first, or None. A stereo donor under a 5.1/7.1 original is upmixed with its centre filled
+    (-ac alone puts L/R in FL/FR only: a mono or stereo downmix then plays 7.66 dB under the original's); gain_db is the level
+    match, a boost held under a limiter (level=0: the limiter's own auto level would lift the whole stretch; latency=1: no
+    delay, the rebuild is sample aligned)"""
+    f = []
+    if dch == 2 and och in (6, 8):
+        f.append("pan=%s|FL=c0|FR=c1|FC=0.5*c0+0.5*c1" % ("5.1" if och == 6 else "7.1"))
+    if gain_db:
+        f.append("volume=%.2fdB" % gain_db)
+        if gain_db > 0:
+            f.append("alimiter=limit=0.97:level=0:latency=1")
+    return ",".join(f) or None
+
+
+def _power(cmd):
+    """(mean square at full scale 1, samples) of the s16 mono audio an audio_run command writes"""
+    a = array("h")
+    b = audio_run(cmd, timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * LEVEL_WIN_S).stdout
+    a.frombytes(b[:len(b) // 2 * 2])
+    if sys.byteorder == "big":
+        a.byteswap()
+    return sum(x * x for x in a) / 32768.0 ** 2, len(a)
+
+
+def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None):
+    """dB to add to donor audio stream ri (after the filter `af`) so that it plays as loud as original stream oi: the powers of
+    both, mono at 8 kHz, in the windows just before cA and after cB (donor time = original time + off). 0.0 when a track is
+    silent, nothing could be measured, the difference is under 1 dB, or a decode failed (said in `notes`); within +-12 dB"""
+    po = pd = n_o = n_d = 0.0
+    try:
+        for lo, hi in ((cA - 0.5 - LEVEL_WIN_S, cA - 0.5), (cB + 0.5, cB + 0.5 + LEVEL_WIN_S)):
+            lo = max(0.0, lo)
+            hi = min(hi, dur) if dur else hi
+            if hi - lo < LEVEL_MIN_WIN_S or lo + off < 0:
+                continue
+
+            def cmd(path, i, t0, f=None):
+                return ["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % t0, "-t", "%.3f" % (hi - lo), "-i", path,
+                        "-map", "0:a:%d" % i, "-vn", "-sn"] + (["-af", f] if f else []) + [
+                        "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+            (p1, k1), (p2, k2) = _power(cmd(src, oi, lo)), _power(cmd(repl, ri, lo + off, af))
+            po, n_o, pd, n_d = po + p1 * k1, n_o + k1, pd + p2 * k2, n_d + k2
+    except ToolError as e:
+        if notes is not None:
+            notes.append("level not matched: %s" % str(e)[:200])
+        return 0.0
+    if not n_o or not n_d:
+        return 0.0
+    po, pd = po / n_o, pd / n_d
+    if min(po, pd) <= 0 or 10 * math.log10(min(po, pd)) < LEVEL_FLOOR_DB:
+        return 0.0
+    g = 10 * math.log10(po / pd)
+    return 0.0 if abs(g) < LEVEL_DEAD_DB else max(-LEVEL_CLAMP_DB, min(LEVEL_CLAMP_DB, g))
+
+
+def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None):
+    """(the -af for donor stream ri's encodes or None, what it does for the report): the upmix, then the gain measured on it"""
+    pan = donor_filter(och, dch, 0)
+    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan, dur, notes)
+    af = donor_filter(och, dch, g)
+    return af, ({"gain_db": round(g, 2), "upmix": "%d->%d centre fill" % (dch, och) if pan else None} if af else None)
+
+
 def video_align(po, pr, t_end, off, wlen=3.0, search=0.3):
     """video offset just before original time t_end, refined from the audio offset `off`"""
     o = grey_frames(po, t_end - wlen, wlen)
@@ -3819,12 +3886,12 @@ def adts_frames(b):
     return out
 
 
-def fdk_wav_cmd(src, idx, ss, dur, t, wav):
+def fdk_wav_cmd(src, idx, ss, dur, t, wav, af=None):
     """ffmpeg's command that decodes `dur` s of stream idx from `ss` to the WAV fdkaac takes: the SBR output rate, 16 bit,
-    the standard layout of that many channels"""
+    the standard layout of that many channels; `af` (donor_filter) runs before the layout is set"""
     return ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", src, "-strict", "-2",
             "-map", "0:a:%d" % idx, "-vn", "-sn", "-ar", str(aac_core(t)[1]), "-ac", str(t["ch"]),
-            "-af", "aformat=channel_layouts=%s" % FDK_LAYOUT[t["ch"]], "-c:a", "pcm_s16le", "-f", "wav", wav]
+            "-af", (af + "," if af else "") + "aformat=channel_layouts=%s" % FDK_LAYOUT[t["ch"]], "-c:a", "pcm_s16le", "-f", "wav", wav]
 
 
 def fdk_ms(k, core):
@@ -3899,7 +3966,7 @@ def fdk_info(t, run_=None):
     return _PROBED[key]
 
 
-def fdk_encode(t, src, idx, ss, dur, bps, tmpdir):
+def fdk_encode(t, src, idx, ss, dur, bps, tmpdir, af=None):
     """[(seconds, frame, seconds long)] of `dur` s of stream idx from `ss` encoded as HE-AAC track t, each packet at the time
     its content plays at (the encoder's and the decoder's delay taken off); whole milliseconds, as ffmpeg writes them, so
     the block encodes of a long gap agree on a packet's time"""
@@ -3913,7 +3980,7 @@ def fdk_encode(t, src, idx, ss, dur, bps, tmpdir):
     d = info.get("delay_s", info["delay_ms"] / 1000)
     n = round(d * core / 1024)
     ss = max(0.0, ss + d - n * 1024 / core)
-    audio_run(fdk_wav_cmd(src, idx, ss, dur, t, wav), timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
+    audio_run(fdk_wav_cmd(src, idx, ss, dur, t, wav, af), timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
     # an HE-AAC rate the encoder takes: about the original's, within what a layout can carry
     bps = int(min(max(bps, 16000 * ch), 80000 * ch)) if bps else 24000 * ch
     for vbr in (False, True):  # a bitrate the layout does not take: the encoder's own VBR level
@@ -5539,6 +5606,23 @@ def plan(a, rep, work):
         s["frame_err_ms"] = round(err * 1000, 3)
         s["loses"] = ["frame copy: the donor release's own mix, not the original's (frames of the same format, other bytes)"]
 
+    level = {}  # audio track -> the donor filter its encodes run first (measured once)
+
+    def donor_af(t, idx):
+        """donor_filter for track t's donor stream idx: the centre-filled upmix and the level match against the original"""
+        n = t["number"]
+        if n not in level:
+            notes = strat[n]["notes"]
+            try:
+                dch = int(raud[idx].get("channels") or 0)
+            except (IndexError, ValueError):
+                dch = 0
+            level[n], info = donor_level(src, oaud.index(n), repl, idx, enc_ch(t), dch, cA, cB, off + adj.get(n, 0.0),
+                                         secs(orig.duration) if orig.duration else None, notes)
+            if info:
+                strat[n]["level"] = info
+        return level[n]
+
     def aux_cmd(t, idx, ss, dur):
         """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
         as original track t"""
@@ -5551,6 +5635,8 @@ def plan(a, rep, work):
             opts = enc_opts(t)[0] or []
             cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(enc_rate(t)),
                     "-ac", str(enc_ch(t))]
+            if af := donor_af(t, idx):
+                cmd += ["-af", af]
             if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts:
                 if fixed_kbps(t):
                     bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
@@ -5569,7 +5655,7 @@ def plan(a, rep, work):
                 he = head_enc.get(t["number"])
                 lead = secs(lay[t["number"]][0]) - he[1] if he and abs(ss - he[0]) < 1e-4 else 0.0  # seam A moved early: the encode runs from its pre-roll
                 pk = fdk_encode(t, repl, idx, ss - lead + adj.get(t["number"], 0.0) - so, dur + lead,
-                                stats.get(t["number"], [0, 0])[0] * 8 / gap_s, d)
+                                stats.get(t["number"], [0, 0])[0] * 8 / gap_s, d, donor_af(t, idx))
                 if lead:
                     pk = [(x[0] - lead, x[1], x[2]) for x in pk if x[0] >= lead - 0.002]
             with clock_lock:
@@ -5599,7 +5685,7 @@ def plan(a, rep, work):
             raise ToolError("the encoded audio would start before the replacement does")
         with tempfile.TemporaryDirectory(dir=work) as d:
             pk = fdk_encode(t, repl, idx, base + off + adj.get(n, 0.0) - so, secs(hi_n) - base + SEAM_CAP_S + 0.2,
-                            stats.get(n, [0, 0])[0] * 8 / gap_s, d)
+                            stats.get(n, [0, 0])[0] * 8 / gap_s, d, donor_af(t, idx))
             k, why = fdk_seam(t, [(base + x[0], x[1]) for x in pk], [(secs(f[0]), f[1]) for f in frames], d)
         if k is None:
             raise ToolError(why)
@@ -5634,7 +5720,7 @@ def plan(a, rep, work):
             return
         ss0 = secs(lo_n) - M * f
         with tempfile.TemporaryDirectory(dir=work) as d:
-            pk = fdk_encode(t, repl, idx, ss0 + off - so + adj.get(n, 0.0), M * f + 1.5, stats.get(n, [0, 0])[0] * 8 / gap_s, d)
+            pk = fdk_encode(t, repl, idx, ss0 + off - so + adj.get(n, 0.0), M * f + 1.5, stats.get(n, [0, 0])[0] * 8 / gap_s, d, donor_af(t, idx))
             enc = [(ss0 + x[0], x[1]) for x in pk if x[0] >= 0]
 
             def trial(k):

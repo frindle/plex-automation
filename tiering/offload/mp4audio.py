@@ -401,13 +401,14 @@ ENC = {"aac": (lambda br: ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(b
        "opus": (lambda br: ["-c:a", "libopus", "-b:a", str(br), "-vbr", "on", "-frame_duration", "20", "-application", "audio"], 0, 312 / 48000)}
 
 
-def encode(key, info, inp, n, br):
-    """n frames of the original's codec and layout from input args `inp` (an -ss/-i pair, or lavfi silence)"""
+def encode(key, info, inp, n, br, af=None):
+    """n frames of the original's codec and layout from input args `inp` (an -ss/-i pair, or lavfi silence); af: the donor
+    filter (stitch.donor_filter), run first"""
     args, lag, late = ENC[key]
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "a.mka")
         dur = (n + lag + 1) * info["spf"] / info["rate"]
-        _ff([*inp, "-t", "%.4f" % dur, "-vn", "-sn", "-dn", "-af", "aresample=%d" % info["rate"], "-ac", str(info["ch"]),
+        _ff([*inp, "-t", "%.4f" % dur, "-vn", "-sn", "-dn", "-af", (af + "," if af else "") + "aresample=%d" % info["rate"], "-ac", str(info["ch"]),
              *args(br), "-f", "matroska", out])
         fr = [p for _t, p in read_packets(out, 0)]
     if len(fr) < lag + n:
@@ -595,12 +596,13 @@ def copy_frames(pk, ts, sizes, per, fp):
     return [d for _p, d in got]
 
 
-def make_he(S, t, ds, run, punched, out):
+def make_he(S, t, ds, run, punched, out, af=None):
     """{sample index: frame} for the consecutive samples `run` of HE-AAC track t, each its size exactly, and for the k samples
     after them the original's own frames would not decode clean after (fdk_seam; only a punched one can be replaced).
     One bitrate for the whole run (frames of two encodes do not share an SBR state): the first rung of LADDER at which
     every frame fits. out: the frames known so far, by offset (the copies); the original's own are read for the seam"""
     x, core, n = _sxt(t), t["core"], len(run)
+    kw = {"af": af} if af else {}  # no filter: the call is the one made before
     f = 1024 / core
 
     def r(i):
@@ -637,7 +639,7 @@ def make_he(S, t, ds, run, punched, out):
         with FF_LOCK, tempfile.TemporaryDirectory() as d:
             m = m0
             ss = r(run[0]) - m * f
-            pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, bps, d)
+            pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, bps, d, **kw)
             E = [(ss + p[0], p[1]) for p in pk if p[0] >= -0.0005]
             e0 = head_errs(E, m) if len(E) >= m + 4 else ["the encode is shorter than its lead"]
             if e0:
@@ -649,7 +651,7 @@ def make_he(S, t, ds, run, punched, out):
                         sx.HEAD_MAX_FRAMES, str(e0[0])[:100])
                     continue
                 m, ss = h, r(run[0]) - h * f
-                pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, bps, d)
+                pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, bps, d, **kw)
                 E = [(ss + p[0], p[1]) for p in pk if p[0] >= -0.0005]
                 e1 = head_errs(E, m) if len(E) >= m + 4 else ["the encode is shorter than its lead"]
                 if e1:
@@ -685,11 +687,11 @@ def make_he(S, t, ds, run, punched, out):
     raise sx.ToolError("HE-AAC rebuild: " + why)
 
 
-def make_pcm(info, src, aidx, t, sizes):
+def make_pcm(info, src, aidx, t, sizes, af=None):
     """PCM samples of the original's format from the donor's sound (avaudio.encode_fixed makes little-endian WAV samples)"""
     kind, fb = info["kind"], info["fb"]
     wfx = struct.pack("<HHIIHH", 3 if kind.startswith("pcm_f") else 1, info["ch"], info["rate"], info["rate"] * fb, fb, info["bits"])
-    b = av.encode_fixed(kind, src, aidx, t, sum(sizes), wfx)
+    b = av.encode_fixed(kind, src, aidx, t, sum(sizes), wfx, af=af)
     if info["be"]:
         w = info["bits"] // 8
         a = bytearray(b)
@@ -703,20 +705,20 @@ def make_pcm(info, src, aidx, t, sizes):
     return out
 
 
-def make(key, info, src, aidx, t, sizes, rep, tail=0):
+def make(key, info, src, aidx, t, sizes, rep, tail=0, af=None):
     """len(sizes) frames, the i-th exactly sizes[i] bytes, from stream aidx of `src` starting at t (s). tail: bytes at the
     last MP3 frame's end the original's next frame takes from the bit reservoir (left zero)"""
     n = len(sizes)
     got = [None] * n
     if key == "pcm":
-        return make_pcm(info, src, aidx, t, sizes)
+        return make_pcm(info, src, aidx, t, sizes, af)
     if key == "mp3":  # avaudio's rung 2: encoder frames re-headed to the original's bit rate index and padding
-        return av.encode_mp3(src, aidx, t, sizes, info["first"], info["ch"], min(tail, max(0, sizes[-1] - 38)))
+        return av.encode_mp3(src, aidx, t, sizes, info["first"], info["ch"], min(tail, max(0, sizes[-1] - 38)), af=af)
     if key == "mp2":
-        return av.encode_framed("mp2", src, aidx, t, sizes, info["first"], info["ch"])
+        return av.encode_framed("mp2", src, aidx, t, sizes, info["first"], info["ch"], af=af)
     if key == "eac3":  # one encode per frame size, at the bitrate that is that size; a frame that misses is an error, never silence
         for sz in set(sizes):
-            fr = encode(key, info, _inp(src, aidx, t, ENC[key][2]), n, _br(info, sz))
+            fr = encode(key, info, _inp(src, aidx, t, ENC[key][2]), n, _br(info, sz), af)
             for i in range(n):
                 if sizes[i] == sz:
                     got[i] = fit(key, fr[i], sz)
@@ -728,7 +730,7 @@ def make(key, info, src, aidx, t, sizes, rep, tail=0):
         todo = [i for i in range(n) if got[i] is None]
         if not todo:
             break
-        fr = encode(key, info, _inp(src, aidx, t, ENC[key][2]), n, int(mean * rel))
+        fr = encode(key, info, _inp(src, aidx, t, ENC[key][2]), n, int(mean * rel), af)
         for i in todo:
             got[i] = fit(key, fr[i], sizes[i])
     bad = [i for i in range(n) if got[i] is None]
@@ -740,9 +742,28 @@ def make(key, info, src, aidx, t, sizes, rep, tail=0):
 
 # ---------------------------------------------------------------- the rebuild of one stretch
 
+def _level(S, t, ds, rep):
+    """the donor filter for track t's donor stream ds (upmix and level match against the original), None when S names no
+    original file; what it does goes in the track's report"""
+    if not getattr(S, "src", None):
+        return None
+    d = sx.ffprobe_json(S.repl, "-select_streams", "a:%d" % ds, "-show_entries", "stream=channels").get("streams") or [{}]
+    notes = []
+    af, info = sx.donor_level(S.src, t["ordinal"], S.repl, ds, t["ch"], int(d[0].get("channels") or 0), S.cA, S.cB, S.voff_a,
+                              getattr(S, "odur", None), notes)
+    if info:
+        rep["level"] = info
+    if notes:
+        rep["level_note"] = notes[0]
+    return af
+
+
 def rebuild(S, lo, hi):
     """{position: bytes} for every punched audio sample of [lo, hi)"""
     out = {}
+    if not hasattr(S, "level_af"):
+        S.level_af = {}
+    levels = S.level_af
     for tid, t in S.orig.atracks.items():
         i0, i1 = bisect.bisect_left(t["offs"], lo), bisect.bisect_left(t["offs"], hi)
         idx = [i for i in range(i0, i1) if t["offs"][i] in S.kept.hashes]
@@ -805,11 +826,13 @@ def rebuild(S, lo, hi):
             if ds is None:  # only a donor with no sound at all, as avaudio refuses
                 raise sx.Refuse("the replacement has no audio")
             r2 = {}
+            if tid not in levels:  # once a track (a copy of the donor's own frames is never filtered)
+                levels[tid] = _level(S, t, ds, rep)
             if t["key"] == "heaac":
-                for i, f in make_he(S, t, ds, run, idxset, out).items():
+                for i, f in make_he(S, t, ds, run, idxset, out, levels[tid]).items():
                     out[t["offs"][i]] = f
                 continue
-            fr = make(t["key"], t, S.repl, ds, ts0, sz, r2, _reservoir(S, t, out, run[-1] + 1) if t["key"] == "mp3" else 0)
+            fr = make(t["key"], t, S.repl, ds, ts0, sz, r2, _reservoir(S, t, out, run[-1] + 1) if t["key"] == "mp3" else 0, levels[tid])
             rep["silent"] += r2.get("silent", 0)
             if t["key"] == "eac3" and (t["joc"] or t["dep"]):
                 rep["cored"] = rep.get("cored", 0) + len(run)
