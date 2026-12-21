@@ -18,23 +18,42 @@ rebuild must put each of those bytes back where it was; only the video samples a
 from __future__ import annotations
 
 import bisect
+import hashlib
 import json
 import os
 import struct
 
 import blake3
 
+from . import audunit
 from . import stitch as sx
 
 MAGIC = b"tierfs-subs\x01"
 KEEP_MAGIC = b"tierfs-keep\x01"  # same length as MAGIC
 _KREC = struct.Struct(">QI")  # position, length
 _REC = struct.Struct(">QHqqI")  # cluster position, track, ticks, duration ticks or -1, data length
+# An audio track of a codec audunit knows is not kept, only hashed: one record per GROUP packets (count in
+# the duration slot, an 8-byte hash as the data), a few hundred KB an hour. A rebuild that copies the audio
+# from another release checks the whole gap against them.
+GROUP = {"A_TRUEHD": 512}  # packets per hash; 32 is about a second of AC-3, E-AC-3 or DTS
+GROUP_DEFAULT = 32
 MAX_PENDING = 256 << 20  # bytes of one unfinished element held while reading
 
 
 def path_for(stub, id) -> str:
     return os.path.join(os.path.dirname(stub) or ".", f".subs-{id}")
+
+
+def hash_tracks(path) -> dict:
+    """{track number: codec} of the audio tracks a rebuild can copy from another release and check"""
+    try:
+        m = sx.MkvLayout(path)
+    except Exception:  # noqa: BLE001  # not Matroska, or damaged: nothing to hash
+        return {}
+    try:
+        return {t["number"]: t["codec"] for t in m.tracks.values() if t["type"] == 2 and t["codec"] in audunit.CODECS}
+    finally:
+        m.f.close()
 
 
 def sub_tracks(path) -> dict:
@@ -61,6 +80,7 @@ class Tap:
         self.buf, self.base, self.err = bytearray(), lo, None
         self.packets = self.bytes = 0
         self.committed = False
+        self.grp = {}  # hashed audio track: [position, ticks of the first packet, packets so far, hash]
         self.h = blake3.blake3()
         self.f = open(path + ".tmp", "wb")
         hdr = json.dumps({"v": 1, "lo": lo, "hi": hi, "tracks": {str(k): v for k, v in self.tracks.items()}}).encode()
@@ -89,6 +109,8 @@ class Tap:
         """Make the kept file final. Returns what was kept, or {"error": why} and keeps nothing."""
         if self.err is None and (self.buf or self.base != self.hi):
             self._fail("the read ended inside the range")
+        for tr in list(self.grp):
+            self._flush(tr)
         if self.err is None:
             try:
                 self._w(bytes.fromhex(sha256))
@@ -119,6 +141,12 @@ class Tap:
                     os.unlink(p)
                 except FileNotFoundError:
                     pass
+
+    def _flush(self, tr):
+        pos, t, n, h = self.grp.pop(tr)
+        self._w(_REC.pack(pos, tr, t, n, 8) + h.digest())
+        self.packets += 1
+        self.bytes += 8
 
     def _fail(self, why):
         self.err, self.buf = why, bytearray()
@@ -169,10 +197,22 @@ class Tap:
             return
         if ts is None:
             raise ValueError("block before its cluster's timestamp")
+        hashed = self.tracks[tr].startswith("A_")
         if buf[p + 2] & 0x06:
+            if hashed:  # its groups stop short, so a rebuild finds them incomplete and does not trust the donor
+                self.tracks[tr] = "A_LACED"
+                return
             raise ValueError("laced subtitle block")
         rel = int.from_bytes(buf[p:p + 2], "big", signed=True)
         data = buf[p + 3:b]
+        if hashed:
+            if self.tracks[tr] != "A_LACED":
+                g = self.grp.setdefault(tr, [pos, ts + rel, 0, hashlib.blake2b(digest_size=8)])
+                g[2] += 1
+                g[3].update(len(data).to_bytes(4, "big") + data)
+                if g[2] == GROUP.get(self.tracks[tr], GROUP_DEFAULT):
+                    self._flush(tr)
+            return
         self._w(_REC.pack(pos, tr, ts + rel, -1 if dur is None else dur, len(data)) + data)
         self.packets += 1
         self.bytes += len(data)
@@ -301,7 +341,8 @@ def covers_subs(stub, id, sha256, n: int) -> bool:
             sha = f.read(32).hex()
         if sha256 and sha != sha256:
             return False
-        return mg == KEEP_MAGIC or (mg == MAGIC and len(hd.get("tracks") or {}) >= n)
+        return mg == KEEP_MAGIC or (mg == MAGIC and sum(
+            1 for c in (hd.get("tracks") or {}).values() if c.startswith("S_")) >= n)
     except (OSError, TypeError, ValueError, AttributeError, struct.error):
         return False
 

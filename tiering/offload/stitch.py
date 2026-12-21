@@ -3864,6 +3864,31 @@ def kept_subs(otr, subs, ivs, B):
     return keep, by
 
 
+def group_hash(datas) -> bytes:
+    """the 8-byte hash of a group of packets (subkeep.Tap writes it); each is length-prefixed so another split never matches"""
+    h = hashlib.blake2b(digest_size=8)
+    for d in datas:
+        h.update(len(d).to_bytes(4, "big") + d)
+    return h.digest()
+
+
+def hashed_gap(subs, n, pk, toff, tk, tol):
+    """Do the replacement's packets pk of audio track n equal, group by group, the original's? The offload
+    hashed them (subkeep.Tap). None when it hashed none of track n's."""
+    recs = sorted((t, c, h) for _p, tr, t, c, h in (subs or ((), ()))[1] if tr == n)
+    if not recs:
+        return None
+    at = [tk(t - toff) for t, _k, _d, _du in pk]
+    i = next((i for i, x in enumerate(at) if abs(x - recs[0][0]) <= 2 * tol), None)
+    if i is None:
+        return False
+    for _t, c, h in recs:
+        if i + c > len(pk) or group_hash([pk[j][2] for j in range(i, i + c)]) != h:
+            return False
+        i += c
+    return True
+
+
 def place(tr, t, lay, ivt, end_t, tol, data=None, edge=None):
     """interval index for a non-video packet at tick t, or None when the original keeps it outside the gap.
     edge (seam_edges): tracks whose frames are too short for the tick tolerance to tell them apart."""
@@ -4559,6 +4584,11 @@ def plan(a, rep, work):
                 copy_pk[n] = [[(tk(pk[i][0] - toff), pk[i][1], pk[i][2]) for i in range(cut[j], cut[j + 1])]
                               for j in range(len(ivs))]
             else:
+                if hashed_gap(getattr(a, "subs", None), n, pk, toff, tk, tol) is False:
+                    strat[n]["strategy"] = "encode"
+                    strat[n]["notes"].append("copy impossible: the replacement's audio differs from the original's "
+                                             "in the gap (hashes kept at offload)")
+                    continue
                 copy_pk[n] = [(n, tk(t - toff), d, None if du is None else tk(du)) for t, _k, d, du in pk]
     for n, s in strat.items():
         if s["strategy"] == "copy" and n not in copy_pk and not long_gap:

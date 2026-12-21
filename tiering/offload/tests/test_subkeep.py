@@ -189,8 +189,8 @@ def test_an_offload_keeps_the_punched_ranges_subtitles_and_a_promote_drops_them(
         assert lo in starts and hi in starts
         side = subkeep.path_for(e.stub, e.row["id"])
         tracks, recs = subkeep.load(side, lo, hi, e.sha)
-        assert tracks == {SUB: "S_HDMV/PGS"}
-        assert recs == expected(starts, starts.index(lo), starts.index(hi))
+        assert tracks == {SUB: "S_HDMV/PGS", 2: "A_AC3"}  # the audio only hashed
+        assert [x for x in recs if x[1] == SUB] == expected(starts, starts.index(lo), starts.index(hi))
         ev = [x for x in st.events(e.db, e.row["id"]) if x["kind"] == "offload_start"]
         assert ev[-1]["detail"]["subs_kept"]["packets"] == len(recs)
         r = e.promote(FakeReader(data))
@@ -300,3 +300,37 @@ def test_covers_subs_reads_only_the_header_and_the_sha(tmp_path):
     k.feed(0, b"abcd")
     assert "error" not in k.commit(SHA)
     assert subkeep.covers_subs(stub, "m", SHA, 9)  # an MP4 keeps every byte but the video samples
+
+
+def test_audio_is_hashed_in_groups_and_a_replacement_is_checked_against_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(subkeep, "GROUP", {"A_AC3": 3})
+    data, starts = make_mkv([30_000] * 12)
+    p = str(tmp_path / ".subs-x")
+    tap = subkeep.Tap(starts[2], starts[9], {SUB: "S_HDMV/PGS", 2: "A_AC3"}, p)
+    try:
+        tap.feed(0, data)
+        assert tap.commit(SHA)["packets"] == len(expected(starts, 2, 9)) + 3  # 7 audio packets: groups of 3, 3, 1
+    finally:
+        tap.close()
+    subs = subkeep.load(p, starts[2], starts[9], SHA)
+    assert [(c, h) for _p, tr, _t, c, h in subs[1] if tr == 2] == [
+        (3, sx.group_hash([b"a" * 700] * 3)), (3, sx.group_hash([b"a" * 700] * 3)), (1, sx.group_hash([b"a" * 700]))]
+    tk = lambda s: round(s * 1000)  # noqa: E731  # clusters are 2000 ticks apart
+    pk = [((i * 2000 + 10) / 1000 + 0.5, True, b"a" * 700, None) for i in range(1, 12)]
+    assert sx.hashed_gap(subs, 2, pk, 0.5, tk, 2) is True
+    pk[5] = (pk[5][0], True, b"b" * 700, None)
+    assert sx.hashed_gap(subs, 2, pk, 0.5, tk, 2) is False
+    assert sx.hashed_gap(subs, 2, pk[:5], 0.5, tk, 2) is False  # the replacement ends before the gap does
+    assert sx.hashed_gap(subs, 9, pk, 0.5, tk, 2) is None  # nothing was hashed for that track
+
+
+def test_covers_subs_counts_subtitle_tracks_only(tmp_path):
+    data, starts = make_mkv([30_000] * 4)
+    p = str(tmp_path / ".subs-x")
+    tap = subkeep.Tap(starts[1], starts[3], {2: "A_AC3"}, p)
+    try:
+        tap.feed(0, data)
+        tap.commit(SHA)
+    finally:
+        tap.close()
+    assert subkeep.covers_subs(str(tmp_path / "stub"), "x", SHA, 1) is False
