@@ -90,7 +90,9 @@ def _stub(monkeypatch, adts, delay=2000, swap=False):
 
 
 def test_probe_passes_and_measures_the_delay(monkeypatch):
-    info, why = st.fdk_info(_t(), _stub(monkeypatch, _adts([b"x"] * 3)))
+    stub, cmds = _stub(monkeypatch, _adts([b"x"] * 3)), []
+    info, why = st.fdk_info(_t(), lambda c, timeout=None: (cmds.append(c), stub(c, timeout)))
+    assert any("exprs='" in x for c in cmds for x in c)  # the click expressions hold commas: unquoted they split the filter chain
     assert why is None and info == {"profile": 5, "delay_ms": round(2000 * 1000 / 48000)}
 
 

@@ -3747,7 +3747,7 @@ def fdk_info(t, run_=None):
         wav, aac, pcm = (os.path.join(d, x) for x in ("p.wav", "p.aac", "p.pcm"))
         try:
             r_(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
-                "aevalsrc=exprs=%s:s=%d:d=1:c=%s" % (expr, orate, FDK_LAYOUT[ch]), "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le",
+                "aevalsrc=exprs='%s':s=%d:d=1:c=%s" % (expr, orate, FDK_LAYOUT[ch]), "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le",
                 "-f", "wav", wav], timeout=60)
             _bounded(fdk_cmd(prof, min(max(24000 * ch, 32000), 192000), wav, aac), "fdkaac", 60, True)
             fr = adts_frames(open(aac, "rb").read())
