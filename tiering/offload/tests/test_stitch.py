@@ -2898,8 +2898,10 @@ def test_audio_child_is_niced_and_memory_capped(monkeypatch):
     calls = []
     monkeypatch.setattr(st.os, "nice", lambda n: calls.append(("nice", n)))
     monkeypatch.setattr(st.resource, "setrlimit", lambda r, v: calls.append((r, v)))
+    monkeypatch.setattr(st.os, "sched_getaffinity", lambda p: {0, 3, 5}, raising=False)
+    monkeypatch.setattr(st.os, "sched_setaffinity", lambda p, c: calls.append(("cpu", c)), raising=False)
     st._audio_limits()
-    assert calls == [("nice", 19), (st.resource.RLIMIT_AS, (st.AUDIO_MEM_B, st.AUDIO_MEM_B))]
+    assert calls == [("nice", 19), ("cpu", {5}), (st.resource.RLIMIT_AS, (st.AUDIO_MEM_B, st.AUDIO_MEM_B))]
 
 
 def test_audio_run_refuses_a_command_that_could_decode_video(monkeypatch):

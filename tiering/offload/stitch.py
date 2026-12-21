@@ -3042,6 +3042,8 @@ _audio_lock = threading.Lock()  # one CPU audio ffmpeg per process, so several t
 
 def _audio_limits():
     os.nice(19)
+    if hasattr(os, "sched_setaffinity"):  # -threads 1 still leaves ffmpeg's demux, filter and encode threads (lab: 1.5 to 2 cores): one core
+        os.sched_setaffinity(0, {max(os.sched_getaffinity(0))})
     resource.setrlimit(resource.RLIMIT_AS, (AUDIO_MEM_B, AUDIO_MEM_B))
 
 
