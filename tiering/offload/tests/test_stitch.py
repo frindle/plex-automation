@@ -2887,3 +2887,16 @@ def test_add_meta_replaces_the_encoders_mastering_display_with_the_originals():
     au = st.length_prefixed([enc_md, enc_cll, sl], 4)
     got = list(st.split_nals(st.add_meta(au, 4, [ours]), 4))
     assert got == [st.sei_nal([(5, b"x" * 16)], b"\x4e\x01"), ours, sl]
+
+
+@pytest.mark.parametrize("lat_plus1, want", [(5, 2), (1, 0)])
+def test_qsv_own_fit_takes_b_pictures_when_their_wait_fits_the_originals_latency(monkeypatch, lat_plus1, want):
+    # hevc_qsv's SPS says latency unbounded (0); -bf 2 waits 2 pictures: fits an x265 limit of 6, not one of 1
+    of = {"reorder": 2 if lat_plus1 > 1 else 0, "dpb": 5, "latency_plus1": lat_plus1}
+    wrote = {None: {"reorder": 3, "dpb": 5, "latency_plus1": 0}, 2: {"reorder": 1, "dpb": 3, "latency_plus1": 0},
+             0: {"reorder": 0, "dpb": 2, "latency_plus1": 0}}
+    monkeypatch.setattr(st, "probe_sps", lambda v, *a: (dict(wrote[v["bf"]]), None))
+    monkeypatch.setattr(st, "_QSV_OWN_FIT", {})
+    v = {"w": 1920, "h": 1080, "pix_fmt": "yuv420p"}
+    st.qsv_own_fit(v, of, {}, "r", 0, "t", None)
+    assert v["bf"] == want

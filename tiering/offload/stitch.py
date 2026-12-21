@@ -2380,14 +2380,16 @@ def sps_share_why(of: dict, nf: dict, refs: int | None = None) -> list:
     return why + reorder_why(of, nf, refs)
 
 
-def reorder_why(of: dict, nf: dict, refs: int | None = None) -> list:
-    """why our pictures reorder deeper or hold more than the original's SPS allows ([] when they do not)"""
+def reorder_why(of: dict, nf: dict, refs: int | None = None, lat: int | None = None) -> list:
+    """why our pictures reorder deeper or hold more than the original's SPS allows ([] when they do not). lat: the
+    most pictures ours can wait, when known from how they were encoded and their SPS leaves it unbounded"""
     why = []
     need = {"dpb": refs + 1 if refs and nf["reorder"] == 0 else nf["dpb"], "reorder": nf["reorder"]}
     for k in ("dpb", "reorder"):
         if need[k] > of[k]:
             why.append("our %s %d is over the original's %d" % (k, need[k], of[k]))
     lo, ln = _latency(of), _latency(nf)
+    ln = lat if ln is None else ln
     if lo is not None and (ln is None or ln > lo):
         why.append("our latency %s is over the original's %d" % (ln, lo))
     return why
@@ -4559,7 +4561,8 @@ def qsv_own_fit(v, of, vt, repl, r_start, tmp, run) -> str:
             v["bf"] = b
             nf, _ = probe_sps(v, vt, repl, r_start, tmp, run)
             probed = probed or not nf.get("failed")
-            if not nf.get("stop") and not reorder_why(of, nf):
+            # hevc_qsv writes no latency bound; with -bf b (adaptive B off) a picture waits for at most the b before it
+            if not nf.get("stop") and not reorder_why(of, nf, lat=b):
                 bf = b
                 break
         if probed:  # a busy GPU's failed probes are not kept
