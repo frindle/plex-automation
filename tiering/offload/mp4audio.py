@@ -398,7 +398,8 @@ def _sxt(t):
 
 @functools.lru_cache(maxsize=16)
 def _he_floor(asc, core, orate, ch):
-    """bytes of the biggest frame fdkaac writes for silence at its lowest rate (a sample below it cannot be fitted), or None
+    """bytes of the biggest frame fdkaac writes for steady noise at HE_LOW (a sample below it may not fit even at the
+    rebuild's last rung: lab 2946's v2 track at 32 kbit/s overshot 180-byte slots that silence's floor let through), or None
     when it cannot encode at all"""
     t = _sxt(dict(asc=asc, core=core, rate=orate, ch=ch))
     info, why = sx.fdk_info(t)
@@ -408,24 +409,111 @@ def _he_floor(asc, core, orate, ch):
         with tempfile.TemporaryDirectory() as d:
             wav, aac = os.path.join(d, "s.wav"), os.path.join(d, "s.aac")
             with FF_LOCK:
-                sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (orate, sx.FDK_LAYOUT[ch]),
-                              "-t", "3", "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "wav", wav], timeout=60)
-                sx._bounded(sx.fdk_cmd(info["profile"], 16000 * ch, wav, aac), "fdkaac", 60, True)
-            return max(len(f) for f, _k in sx.adts_frames(open(aac, "rb").read()))
+                sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=%d:c=pink:a=0.2:d=3" % orate,
+                              "-map", "0:a:0", "-vn", "-af", "aformat=channel_layouts=%s" % sx.FDK_LAYOUT[ch], "-c:a", "pcm_s16le",
+                              "-f", "wav", wav], timeout=60)
+                sx._bounded(sx.fdk_cmd(info["profile"], HE_LOW * ch, wav, aac), "fdkaac", 60, True)
+            # the first frames carry the SBR header and fill the bit reservoir: the floor is what the steady state needs
+            return max(len(f) for f, _k in sx.adts_frames(open(aac, "rb").read())[4:])
     except (sx.ToolError, OSError, ValueError):
         return None
 
 
 def provable(info, sizes) -> bool:
-    """whether the rebuild can make every sample of a track at its exact size (decided at offload, so it never falls to silence):
-    HE-AAC needs fdkaac and no sample under its smallest frame (a track with one stays local); E-AC-3 needs the encoder to write a frame of each size (a few frames of silence at that bitrate show it)"""
-    if info["key"] == "heaac":  # fdkaac must work for the layout, and every sample must be big enough for its frames
-        fl = _he_floor(info["asc"], info["core"], info["rate"], info["ch"])
-        return fl is not None and min(sizes, default=fl) >= fl
+    """whether the rebuild can make the samples of a track at their exact size (decided at offload, so it never falls to silence):
+    HE-AAC needs fdkaac to work for the layout (punch() keeps the samples under its smallest frame local); E-AC-3 needs the
+    encoder to write a frame of each size (a few frames of silence at that bitrate show it)"""
+    if info["key"] == "heaac":
+        return _he_floor(info["asc"], info["core"], info["rate"], info["ch"]) is not None
     if info["key"] != "eac3":
         return True
     ss = set(sizes)
     return 0 < len(ss) <= 4 and all(_probe(info["ch"], info["rate"], s) for s in ss)
+
+
+HE_TRIES = 40  # frames a run's end moves back at most to reach one that decodes clean
+HE_LOW = 16000  # bit/s per channel: the lowest rate the HE-AAC rebuild encodes at, where punch()'s floor is measured
+
+
+def _he_hist(t, bps, d):
+    """the first frames (with fdkaac's SBR header) of an encode of noise at bps bit/s: a history that is not the original's own,
+    the header of the rebuilt run's encode at that rate; [] when fdkaac fails"""
+    info, why = sx.fdk_info(_sxt(t))
+    if why:
+        return []
+    ch = t["ch"]
+    bps = int(min(max(bps, HE_LOW * ch), 80000 * ch))
+    try:
+        wav, aac = os.path.join(d, "h%d.wav" % bps), os.path.join(d, "h%d.aac" % bps)
+        sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=%d:c=pink:a=0.2:d=3" % t["rate"],
+                      "-map", "0:a", "-vn", "-af", "aformat=channel_layouts=%s" % sx.FDK_LAYOUT[ch], "-c:a", "pcm_s16le", "-f", "wav", wav], timeout=60)
+        sx._bounded(sx.fdk_cmd(info["profile"], bps, wav, aac), "fdkaac", 60, True)
+        return [f for f, _k in sx.adts_frames(open(aac, "rb").read())][:math.ceil(sx.SEAM_PRE_S * t["core"] / 1024)]
+    except (sx.ToolError, OSError, ValueError, KeyError):
+        return []
+
+
+def _he_independent(t, rd, j, hist, d):
+    """whether the original's frame j decodes clean, to the same samples, after each of two histories (hist: frames of fdkaac
+    encodes at two bitrates, headers unlike the original's): the decoder reads a frame that carries no SBR header under the
+    history's settings, so only a frame that resets it (one with a header) passes: what the rebuilt run before it was cannot
+    spoil it. fdk_seam's test, made at offload on the original alone"""
+    x, n = _sxt(t), len(t["offs"])
+    f = 1024 / t["core"]
+    win = [rd(i) for i in range(j, min(n, j + sx.SEAM_WIN))]
+    if len(win) < sx.SEAM_WIN // 2 or len(hist) != 2 or not all(hist):
+        return False
+    a, e1 = sx.aac_pcm(x, [(q * f, b) for q, b in enumerate(hist[0] + win)], d)
+    if e1:
+        return False
+    b, e2 = sx.aac_pcm(x, [(q * f, b) for q, b in enumerate(hist[1] + win)], d)
+    fl = t["ch"] * 1024 * t["rate"] // t["core"]
+    if e2 or not sx.pcm_agrees(a, b, fl, len(win)):
+        return False
+    # the truth: the window after the original's own previous frames (its start may err for want of a header: only its tail counts)
+    pre = math.ceil(sx.SEAM_PRE_S / f)
+    if j < pre:
+        return True
+    own, _e = sx.aac_pcm(x, [(q * f, rd(i)) for q, i in enumerate(range(j - pre, j))] + [(( pre + q) * f, b_) for q, b_ in enumerate(win)], d)
+    return sx.pcm_agrees(a, own, fl, len(win)) and sx.pcm_agrees(b, own, fl, len(win))
+
+
+def punch(t, rd, lo, hi):
+    """the sample indices of track t inside [lo, hi) the rebuild may make again. HE-AAC: not the samples under fdkaac's smallest
+    frame (they stay beside the stub), and each run of the rest ends before an original frame that decodes clean whatever the
+    rebuilt frames before it were (the original's bytes after the run cannot change, so the seam is settled here, on the
+    original alone); a run with no such end within HE_TRIES frames stays local. rd(i): the bytes of sample i"""
+    ix = [i for i, o in enumerate(t["offs"]) if lo <= o < hi]
+    if t["key"] != "heaac":
+        return ix if provable(t, t["sizes"]) else []
+    fl = _he_floor(t["asc"], t["core"], t["rate"], t["ch"])
+    if fl is None:
+        return []
+    runs, got = [], []
+    for i in ix:
+        if t["sizes"][i] >= fl and (not got or got[-1] == i - 1):
+            got.append(i)
+            continue
+        if got:
+            runs.append(got)
+        got = [i] if t["sizes"][i] >= fl else []
+    if got:
+        runs.append(got)
+    keep = []
+    if not runs:
+        return keep
+    mean = sum(t["sizes"][i] for r_ in runs for i in r_) * 8 * t["core"] / 1024 / sum(len(r_) for r_ in runs)
+    with FF_LOCK, tempfile.TemporaryDirectory() as d:
+        hist = [_he_hist(t, mean * LADDER[0], d), _he_hist(t, mean * LADDER[-1], d)]
+        for r_ in runs:
+            for c in range(HE_TRIES):
+                if c >= len(r_):
+                    break
+                j = r_[-1] + 1 - c  # the original frame the rebuilt run is followed by
+                if j >= len(t["offs"]) or _he_independent(t, rd, j, hist, d):
+                    keep += r_[:len(r_) - c]
+                    break
+    return keep
 
 
 def _fp(data):
@@ -455,38 +543,75 @@ def make_he(S, t, ds, run, punched, out):
 
     def r(i):
         return t["clk"] + t["dts"][i] / t["timescale"] + S.voff_a
-    need = math.ceil(sx.SEAM_CAP_S / f) + sx.SEAM_WIN + 2
-    nxt, j = [], run[-1] + 1
-    while j < len(t["offs"]) and len(nxt) < need:
+    def frame(j):
         o = t["offs"][j]
         if o in out:
-            d = out[o]
-        elif o in S.kept.hashes:
-            break  # rebuild merged runs that near one another, so this is not reached
-        else:
-            d = S.orig._read(o, t["sizes"][j])
-        nxt.append((j, r(j), d))
+            return out[o]
+        if o in S.kept.hashes:
+            return None  # rebuild merged runs that near one another, so this is not reached
+        if S.kept.klo <= o < S.kept.khi:
+            return S.kept.read(o, o + t["sizes"][j])  # a sample punch() left local: the stub has a hole there
+        return S.orig._read(o, t["sizes"][j])
+    need = math.ceil(sx.SEAM_CAP_S / f) + sx.SEAM_WIN + 2
+    nxt, j = [], run[-1] + 1
+    while j < len(t["offs"]) and len(nxt) < need and (fr_ := frame(j)) is not None:
+        nxt.append((j, r(j), fr_))
         j += 1
+    pre = [(r(i), frame(i)) for i in range(max(0, run[0] - math.ceil(1.3 / f)), run[0])]
+    pre = pre[next((q + 1 for q in range(len(pre) - 1, -1, -1) if pre[q][1] is None), 0):]
+
+    def head_errs(E, h):
+        """seam A: the decoder's error lines for the original's frames before the run then the encode's from E[h] on. The
+        decoder keeps the original's SBR header until one of ours carries a header (env_facs_q 255, lab 2948)"""
+        w = [(r(run[0]) + q * f, E[h + q][1]) for q in range(min(sx.SEAM_WIN, len(E) - h))]
+        return sx.aac_pcm(x, pre + w, d)[1] if len(pre) >= 4 and len(w) >= 4 else []
     mean = sum(t["sizes"][i] for i in run) * 8 * core / 1024 / n
     # the encode starts on the original's frame grid, early enough that the seam test has its history
     m = min(math.ceil(max(0.0, r(run[0]) - (r(run[-1]) + f - sx.SEAM_PRE_S - sx.SEAM_SHIFT * f - 0.1)) / f), int(r(run[0]) / f))
-    ss, why = r(run[0]) - m * f, "no rung"
-    for rel in LADDER:
+    why = "no rung"
+    low = HE_LOW * t["ch"]  # the last rung is punch()'s floor rate, so a sample at or above the floor fits there
+    m0 = m
+    for bps in [mean * rel for rel in LADDER] + ([low] if mean * LADDER[-1] > low else []):
         with FF_LOCK, tempfile.TemporaryDirectory() as d:
-            pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, mean * rel, d)
+            m = m0
+            ss = r(run[0]) - m * f
+            pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, bps, d)
             E = [(ss + p[0], p[1]) for p in pk if p[0] >= -0.0005]
+            e0 = head_errs(E, m) if len(E) >= m + 4 else ["the encode is shorter than its lead"]
+            if e0:
+                # header frames come at fixed counts from the encode's start: lengthen the lead so one lands on the run's first sample
+                h = next((h for h in range(m + 1, min(m + sx.HEAD_MAX_FRAMES, len(E) - 4, int(r(run[0]) / f)) + 1)
+                          if not head_errs(E, h)), None)
+                if h is None:
+                    why = "HE-AAC seam A: no encode frame within %d of the run's start decodes clean after the original's (first: %s)" % (
+                        sx.HEAD_MAX_FRAMES, str(e0[0])[:100])
+                    continue
+                m, ss = h, r(run[0]) - h * f
+                pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, bps, d)
+                E = [(ss + p[0], p[1]) for p in pk if p[0] >= -0.0005]
+                e1 = head_errs(E, m) if len(E) >= m + 4 else ["the encode is shorter than its lead"]
+                if e1:
+                    why = "HE-AAC seam A: the encode frame that parsed clean at lead %d does not with the lead moved there (%s)" % (h, str(e1[0])[:100])
+                    continue
             if len(E) < m + n or any(len(E[m + q][1]) > t["sizes"][run[q]] for q in range(n)):
-                why = "fdkaac cannot fit a %d-sample run into the original's sample sizes" % n
+                over = [(len(E[m + q][1]) - t["sizes"][run[q]], q) for q in range(min(n, len(E) - m))]
+                w_ = max(over) if over else (0, 0)
+                why = ("fdkaac cannot fit a %d-sample run into the original's sample sizes (%d frames of %d at %d %%: worst %d bytes "
+                       "over a %d-byte slot; slots %d-%d)" % (n, sum(o > 0 for o, _q in over), n, bps * 100 / mean, w_[0], t["sizes"][run[w_[1]]],
+                                                              min(t["sizes"][i] for i in run), max(t["sizes"][i] for i in run)))
                 continue
             k = 0
-            if nxt:
+            # fewer frames follow than the seam test needs when the next sample is a punched one of another run (or the file ends):
+            # punch() ended this run before a frame that decodes clean, which is the seam's answer there
+            if len(nxt) >= sx.SEAM_WIN // 2:
                 k, w = sx.fdk_seam(x, E, [(s_, d_) for _j, s_, d_ in nxt], d)
                 if k is None:
                     why = w
                     continue
             ext = [j_ for j_, _s, _d in nxt[:k]]
-        if any(j_ not in punched for j_ in ext):
-            raise sx.ToolError("the original's audio after the rebuilt run decodes clean only %d frames later, past the punched stretch" % k)
+        if any(j_ not in punched for j_ in ext):  # punch() ends a run before a clean frame, so this is rare: another rung's frames may do
+            why = "the original's audio after the rebuilt run decodes clean only %d frames later, past the punched stretch" % k
+            continue
         idx = [*run, *ext]
         if len(E) < m + len(idx):
             why = "the encode ends before the frames the seam replaces"

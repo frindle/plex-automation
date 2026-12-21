@@ -608,8 +608,8 @@ def audio_spans(path, lo, hi, proven=None):
     proven = mp4audio.PROVEN if proven is None else proven
     m = Mp4Layout(path)
     try:
-        return sorted((o, n) for t in m.atracks.values() if t["key"] in proven and mp4audio.provable(t, t["sizes"])
-                      for o, n in zip(t["offs"], t["sizes"]) if lo <= o < hi)
+        return sorted((t["offs"][i], t["sizes"][i]) for t in m.atracks.values() if t["key"] in proven
+                      for i in mp4audio.punch(t, lambda i, t=t: m._read(t["offs"][i], t["sizes"][i]), lo, hi))
     finally:
         m.f.close()
 
@@ -1417,8 +1417,9 @@ def _plan(orig, a, rep, work):
                max(_reorder([rank[i] for i in range(x["s"], x["e"])]) for (rank, _t), x in fts))
     daud = mp4audio.donor_streams(orig.atracks, rstreams) if kept.hashes else {}
     for t in orig.atracks.values():  # sound of codecs mp4audio makes was punched with a hash each
-        i = bisect.bisect_left(t["offs"], a.at)
-        if i < len(t["offs"]) and t["offs"][i] in kept.hashes:
+        i0, i1 = bisect.bisect_left(t["offs"], a.at), bisect.bisect_left(t["offs"], a.to)
+        i = next((i for i in range(i0, i1) if t["offs"][i] in kept.hashes), None)  # HE-AAC leaves samples under fdkaac's floor local
+        if i is not None:
             t["clk"] = mp4audio.audio_clock(src, t, i)
     return SimpleNamespace(
         donor_audio=daud, voff_a=off,

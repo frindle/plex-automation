@@ -328,13 +328,14 @@ def _he_fake(monkeypatch, over=1.0, seam=0):
         return [((q - 2) * f, _he_frame(max(8, int(bps * f / 8 * over)))) for q in range(int(dur / f) + 1)]
     monkeypatch.setattr(ma.sx, "fdk_encode", enc)
     monkeypatch.setattr(ma.sx, "fdk_seam", lambda t, e, o, d: (seam, None))
+    monkeypatch.setattr(ma.sx, "aac_pcm", lambda t, fr, d: ([], []))  # seam A decodes clean
     return calls
 
 
 def _he_state(t, lo, hi):
     pk = {t["offs"][i]: _he_frame(t["sizes"][i]) for i in range(len(t["offs"]))}
     S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=lambda o, n: pk[o]),
-                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(lo, hi)}),
+                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(lo, hi)}, klo=0, khi=0),
                               rep={}, donor_audio={1: (0, "flac")}, voff_a=0.0, repl="donor")
     return S, pk
 
@@ -349,6 +350,16 @@ def test_he_aac_rebuild_makes_every_frame_the_exact_size_and_never_silence(monke
     assert calls == sorted(calls, reverse=True) and len(calls) == 3  # the 150-byte sample needs the third rung, for the whole run
     r = S.rep["audio"]["1"]
     assert (r["key"], r["silent"], r["copied"]) == ("heaac", 0, 0)
+
+
+def test_he_aac_last_rung_is_the_floor_rate(monkeypatch):
+    t = _he_track(size=500)  # a high-rate original: the ladder's lowest rung is still above the floor's rate
+    t["sizes"][120] = 190  # at the floor, above what any ladder rung writes
+    calls = _he_fake(monkeypatch)
+    S, _pk = _he_state(t, 100, 160)
+    out = ma.rebuild(S, 0, 10 ** 9)
+    assert calls[-1] == ma.HE_LOW * 2 and len(calls) == len(ma.LADDER) + 1
+    assert all(len(out[t["offs"][i]]) == t["sizes"][i] for i in range(100, 160))
 
 
 def test_he_aac_fdkaac_missing_a_size_is_an_error(monkeypatch):
@@ -372,6 +383,43 @@ def test_he_aac_seam_replaces_the_following_frames_only_inside_the_stretch(monke
     assert sorted(got) == list(range(100, 153)) and all(len(got[i]) == t["sizes"][i] for i in got)
 
 
+def test_he_aac_seam_a_lengthens_the_lead_until_a_header_frame_starts_the_run(monkeypatch):
+    t = _he_track()
+    calls = _he_fake(monkeypatch)
+    enc, sss = ma.sx.fdk_encode, []
+    monkeypatch.setattr(ma.sx, "fdk_encode", lambda x, src, ds, ss, dur, bps, d: sss.append(ss) or enc(x, src, ds, ss, dur, bps, d))
+    errs = [["env_facs_q 255 is invalid"], ["env_facs_q 255 is invalid"], [], []]  # lead m, m+1: errors; m+2 parses clean
+    heads = []
+    monkeypatch.setattr(ma.sx, "aac_pcm", lambda x, fr, d: heads.append(fr[0][0]) or ([], errs.pop(0)))
+    S, _pk = _he_state(t, 100, 160)
+    got = ma.make_he(S, t, 0, list(range(100, 160)), set(range(100, 160)), {})
+    assert sorted(got) == list(range(100, 160)) and all(len(got[i]) == t["sizes"][i] for i in got)
+    assert len(calls) == 2 and sss[1] == pytest.approx(sss[0] - 2 * 1024 / 22050)  # one rung, encoded again 2 frames earlier
+    assert heads[0] < 100 * 1024 / 22050 and not errs  # the check decodes the original's frames before the run first
+
+
+def test_he_aac_seam_a_with_no_clean_start_is_an_error(monkeypatch):
+    t = _he_track()
+    _he_fake(monkeypatch)
+    monkeypatch.setattr(ma.sx, "aac_pcm", lambda x, fr, d: ([], ["env_facs_q 255 is invalid"]))
+    S, _pk = _he_state(t, 100, 160)
+    with pytest.raises(ma.sx.ToolError, match="seam A"):
+        ma.make_he(S, t, 0, list(range(100, 160)), set(range(100, 160)), {})
+
+
+def test_he_aac_seam_reads_the_samples_punch_left_local_from_the_kept_file(monkeypatch):
+    t = _he_track()
+    _he_fake(monkeypatch)
+    seen = []
+    monkeypatch.setattr(ma.sx, "fdk_seam", lambda x, e, o, d: seen.append(o) or (0, None))
+    S, pk = _he_state(t, 100, 150)  # 150..159 stayed local beside the stub: its own bytes there are the hole
+    S.kept.klo, S.kept.khi = t["offs"][100], t["offs"][160]
+    S.kept.read = lambda p, q: pk[p]
+    S.orig._read = lambda o, n: pk[o] if o >= t["offs"][160] else bytes(n)
+    ma.make_he(S, t, 0, list(range(100, 150)), set(range(100, 160)), {})
+    assert [d for _s, d in seen[0]] == [pk[t["offs"][i]] for i in range(150, 150 + len(seen[0]))]
+
+
 def test_he_aac_soundless_donor_refuses(monkeypatch):
     t = _he_track()
     _he_fake(monkeypatch)
@@ -381,15 +429,54 @@ def test_he_aac_soundless_donor_refuses(monkeypatch):
         ma.rebuild(S, 0, 10 ** 9)
 
 
-def test_he_aac_provable_wants_fdkaac_and_no_sample_under_its_smallest_frame(monkeypatch):
+def test_he_aac_provable_wants_fdkaac(monkeypatch):
     t = _he_track()
     ma._he_floor.cache_clear()
     monkeypatch.setattr(ma.sx, "fdk_info", lambda t_: (None, "no fdkaac"))
     assert not ma.provable(t, t["sizes"])
     ma._he_floor.cache_clear()
     monkeypatch.setattr(ma, "_he_floor", lambda *a: 120)
-    assert ma.provable(t, [200, 150]) and not ma.provable(t, [200, 100])
-    ma._he_floor.cache_clear() if hasattr(ma._he_floor, "cache_clear") else None
+    assert ma.provable(t, [200, 100])  # a small sample no longer refuses the track: punch() keeps it local
+
+
+def test_he_aac_punch_keeps_small_samples_local_and_ends_runs_before_a_clean_frame(monkeypatch):
+    t = _he_track()
+    t["sizes"][130] = 100  # under the floor
+    monkeypatch.setattr(ma, "_he_floor", lambda *a: 120)
+    clean = {150, 200}  # the frames that decode clean after any history
+    monkeypatch.setattr(ma, "_he_independent", lambda t_, rd, j, h, d: j in clean)
+    monkeypatch.setattr(ma, "_he_hist", lambda *a: [b"h"])
+    lo, hi = t["offs"][100], t["offs"][155]
+    got = ma.punch(t, lambda i: b"", lo, hi)
+    # 100..129 ends before the kept sample 130, which is not clean: it steps back to 100..? none clean in it -> dropped;
+    # 131..154 ends before 155, not clean either, so it steps back to 131..149 (frame 150 is clean)
+    assert got == list(range(131, 150))
+    assert ma.punch(dict(t, key="aac"), lambda i: b"", lo, hi) == list(range(100, 155))
+    monkeypatch.setattr(ma, "_he_independent", lambda *a: False)
+    assert ma.punch(t, lambda i: b"", lo, hi) == []  # no clean frame to end on: it stays local, never silence
+
+
+def test_he_aac_independent_frame_wants_two_fdkaac_histories_to_agree(monkeypatch):
+    t = _he_track(n=600)
+    seen = []
+
+    def pcm(x, fr, d):
+        seen.append(fr)
+        return b"x", []
+    monkeypatch.setattr(ma.sx, "aac_pcm", pcm)
+    monkeypatch.setattr(ma.sx, "pcm_agrees", lambda a, b, fl, last: True)
+    hist = [[b"p"] * 3, [b"q"] * 3]
+    assert ma._he_independent(t, lambda i: bytes([i % 256]), 300, hist, "")
+    assert len(seen) == 3 and [x[1] for x in seen[0][:3]] == hist[0] and [x[1] for x in seen[1][:3]] == hist[1]
+    assert seen[2][0][1] == bytes([(300 - len(seen[2]) + ma.sx.SEAM_WIN) % 256])  # the third: after the original's own frames
+    calls = []
+    monkeypatch.setattr(ma.sx, "pcm_agrees", lambda a, b, fl, last: calls.append(1) or len(calls) == 1)
+    assert not ma._he_independent(t, lambda i: bytes([i % 256]), 300, hist, "")  # the histories agree, not with the original
+    assert not ma._he_independent(t, lambda i: b"a", 300, [[b"p"], []], "")  # fdkaac failed: nothing is proved
+    monkeypatch.setattr(ma.sx, "pcm_agrees", lambda *a: False)
+    assert not ma._he_independent(t, lambda i: b"a", 300, hist, "")
+    monkeypatch.setattr(ma.sx, "aac_pcm", lambda x, fr, d: (b"", ["err"]))
+    assert not ma._he_independent(t, lambda i: b"a", 300, hist, "")
 
 
 @pytest.mark.skipif(not shutil.which("fdkaac"), reason="needs fdkaac")
@@ -405,7 +492,7 @@ def test_he_aac_real_encode_fits_the_sizes_and_decodes_clean_across_the_seam(tmp
     t["sizes"] = [len(fr) for fr in orig]
     pk = {t["offs"][i]: orig[i] for i in range(len(orig))}
     S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=lambda o, n: pk[o]),
-                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(100, 200)}),
+                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(100, 200)}, klo=0, khi=0),
                               rep={}, donor_audio={1: (0, "pcm")}, voff_a=0.0, repl=b)
     out = ma.rebuild(S, 0, 10 ** 9)
     assert sorted(out) == t["offs"][100:200] and all(len(out[t["offs"][i]]) == t["sizes"][i] for i in range(100, 200))
@@ -414,3 +501,13 @@ def test_he_aac_real_encode_fits_the_sizes_and_decodes_clean_across_the_seam(tmp
     with tempfile.TemporaryDirectory() as d:
         pcm, errs = ma.sx.aac_pcm(x, [(i * f, fr[i]) for i in range(60, 260)], d)
     assert not errs
+
+
+def test_he_aac_few_frames_after_the_run_skip_the_seam_test_punch_settled_it(monkeypatch):
+    t = _he_track(n=130)  # the run ends 5 samples before the file does
+    called = []
+    _he_fake(monkeypatch)
+    monkeypatch.setattr(ma.sx, "fdk_seam", lambda *a: called.append(1) or (None, "x"))
+    S, _pk = _he_state(t, 100, 125)
+    out = ma.rebuild(S, 0, 10 ** 9)
+    assert sorted(out) == t["offs"][100:125] and not called
