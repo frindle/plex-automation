@@ -440,9 +440,12 @@ def alerts_since(ts):
     return out
 
 
-def alert_kinds_since(ts):
+def alert_kinds_since(ts, id=None):
+    """{kind: count} of the alerts since ts; with id, only that row's (two scenarios share one run: f5 LD + LT)"""
     out = {}
     for j in alerts_since(ts):
+        if id and str(j.get("id") or "")[:8] != id[:8]:
+            continue
         k = str(j.get("kind") or j.get("type") or "?")[:30]
         out[k] = out.get(k, 0) + 1
     return out
@@ -1760,7 +1763,7 @@ def sc_l():
         else:  # the transcoder ran ahead of the viewer and waited on the rebuild there: no one saw it
             say("INFO", scn, f"{what}, all ahead of the viewer: playback passed the stretch with no stall "
                 f"over {max_stall:.0f}s")
-    al = alert_kinds_since(t0)
+    al = alert_kinds_since(t0, id)
     tor = os.environ.get("E2E_L_SOURCE") == "torrent"
     if tor:
         check(scn, "torrent_started" in event_kinds(id, t0), "the row's torrent copy started")
@@ -1881,7 +1884,7 @@ def sc_ld():
           f"{'; last error ' + err if err else ''})")
     stall = float(os.environ.get("E2E_LD_STALL_S") or budget)
     check(scn, gap <= stall, f"the longest wait for data was {gap:.0f}s (bound {stall:.0f}s)")
-    al = alert_kinds_since(t0)
+    al = alert_kinds_since(t0, id)
     check(scn, al.get("live_rebuild_started", 0) >= 1, f"the live_rebuild_started alert was raised (alerts: {al or 'none'})")
     check(scn, not al.get("live_rebuild_failed"), "no live_rebuild_failed alert")
     whole_by = time.time() + _whole_wait(al.get("live_rebuild_failed") or n != size)
