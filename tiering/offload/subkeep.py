@@ -29,6 +29,7 @@ from . import stitch as sx
 MAGIC = b"tierfs-subs\x01"
 KEEP_MAGIC = b"tierfs-keep\x01"  # same length as MAGIC
 _KREC = struct.Struct(">QI")  # position, length
+AUDIO_POS = 1 << 63  # a record at this position or above is an audio stream's table (avaudio), not bytes of the file
 _REC = struct.Struct(">QHqqI")  # cluster position, track, ticks, duration ticks or -1, data length
 MAX_PENDING = 256 << 20  # bytes of one unfinished element held while reading
 
@@ -184,9 +185,11 @@ class KeepTap(Tap):
 
     magic = KEEP_MAGIC
 
-    def __init__(self, lo: int, hi: int, spans, path: str):
+    def __init__(self, lo: int, hi: int, spans, path: str, audio=None):
         self.spans, self.k = spans, 0
         super().__init__(lo, hi, {}, path)
+        for n, tab in sorted((audio or {}).items()):  # an AVI's audio tables: the units' hashes, not their bytes
+            self._w(_KREC.pack(AUDIO_POS | n, len(tab)) + tab)
 
     def _drain(self):
         buf, at, end = self.buf, self.base, self.base + len(self.buf)
@@ -210,8 +213,10 @@ class Kept:
     """The bytes a KeepTap kept for [lo, hi): read(p, q) gives the original's bytes of [p, q),
     ValueError where any of them was not kept (a video sample's)."""
 
-    def __init__(self, path, lo, hi, runs):
+    def __init__(self, path, lo, hi, runs, aud=None, span=None):
         self.path, self.lo, self.hi, self.runs = path, lo, hi, runs  # runs: [(position, length, file offset)]
+        self.aud = aud or {}  # {audio stream: table}
+        self.klo, self.khi = span or (lo, hi)  # the range the offload kept
         self._pos = [r[0] for r in runs]
 
     def read(self, p: int, q: int) -> bytes:
@@ -263,10 +268,13 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
         hd = json.loads(r(n))
         if not hd["lo"] <= lo <= hi <= hd["hi"]:
             raise ValueError("kept range does not cover the rebuild")
-        out = []
+        out, aud = [], {}
         while mg == KEEP_MAGIC and f.tell() < end:
             pos, ln = _KREC.unpack(r(_KREC.size))
             fo = f.tell()
+            if pos >= AUDIO_POS:
+                aud[pos - AUDIO_POS] = r(ln)
+                continue
             while ln - (f.tell() - fo) > 0:
                 r(min(1 << 20, ln - (f.tell() - fo)))
             if pos < hi and pos + ln > lo:
@@ -284,7 +292,7 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
         if sha256 and sha != sha256:
             raise ValueError("kept for another file")
     if mg == KEEP_MAGIC:
-        return Kept(path, lo, hi, out)
+        return Kept(path, lo, hi, out, aud, (hd["lo"], hd["hi"]))
     return {int(k): v for k, v in hd["tracks"].items()}, out
 
 

@@ -22,6 +22,7 @@ import time
 from fractions import Fraction
 from types import SimpleNamespace
 
+from . import avaudio
 from . import mp4stitch as m4
 from . import stitch as sx
 from . import subkeep
@@ -260,7 +261,7 @@ class AviLayout:
             raise ValueError("header list or idx1 unreadable")
         self.end = self.size
         b = self._read(hdrl[0], hdrl[1] - hdrl[0])
-        self.tracks, self.vtrack = {}, None
+        self.tracks, self.vtrack, self.ach = {}, None, {}  # ach: audio stream -> ([payload offsets], [sizes])
         for cid, a, z in _kids(b, 0, len(b)):
             if cid == b"LIST" and b[a:a + 4] == b"strl":
                 self._stream(b, a + 4, z, len(self.tracks))
@@ -274,7 +275,7 @@ class AviLayout:
         if self.odml:
             raise sx.Unsupported("OpenDML without a video super index")
         self.moov = (idx[0] - 8, idx[1])  # the index: a punch must leave it on disk (ops.seam_cut)
-        ent = struct.iter_unpack("<4sIII", self._read(idx[0], idx[1] - idx[0]))
+        ent = list(struct.iter_unpack("<4sIII", self._read(idx[0], idx[1] - idx[0])))
         want = {b"%02ddc" % self.vtrack, b"%02ddb" % self.vtrack}
         ents = [e for e in ent if e[0] in want]
         if not ents:
@@ -287,34 +288,52 @@ class AviLayout:
             base = 0
         else:
             raise sx.Unsupported("idx1 offsets match no chunk")
+        for n, t in self.tracks.items():
+            if t["type"] == 2:
+                ae = [e for e in ent if e[0] == b"%02dwb" % n]
+                if ae:
+                    self.ach[n] = ([base + e[2] + 8 for e in ae], [e[3] for e in ae])
         self._set([base + e[2] + 8 for e in ents], [e[3] for e in ents], [i for i, e in enumerate(ents) if e[1] & 0x10])
 
-    def _load_odml(self, vt, idx, hdrl0):
-        """chunks from the video's standard indexes: the super index (indx) lists the ix## chunks, each holds
-        entries (offset from its base to the chunk's payload, size; bit 31 of the size set: not a keyframe)"""
-        a, z = (x + hdrl0 for x in vt["indx"])  # offsets in the header list's bytes -> the file's
-        wl, _sub, typ, n, cid = struct.unpack_from("<HBBI4s", self._read(a, 12))
-        want = {b"%02ddc" % self.vtrack, b"%02ddb" % self.vtrack}
-        if wl != 4 or typ != 0 or cid not in want or 24 + 16 * n > z - a:
-            raise sx.Unsupported("a video super index it cannot read")
+    def _ix_entries(self, t, n, hdrl0, want):
+        """(offsets, sizes, keyframe indexes, ix## spans) of stream n from its super index (indx); entries are
+        the offset from the index's base to the chunk's payload and the size (bit 31 set: not a keyframe)"""
+        a, z = (x + hdrl0 for x in t["indx"])  # offsets in the header list's bytes -> the file's
+        wl, _sub, typ, k, cid = struct.unpack_from("<HBBI4s", self._read(a, 12))
+        if wl != 4 or typ != 0 or cid not in want or 24 + 16 * k > z - a:
+            raise sx.Unsupported("a super index it cannot read")
         offs, sizes, sync, spans = [], [], [], []
-        for pos, _sz, _dur in struct.iter_unpack("<QII", self._read(a + 24, 16 * n)):
+        for pos, _sz, _dur in struct.iter_unpack("<QII", self._read(a + 24, 16 * k)):
             name, csz = struct.unpack("<4sI", self._read(pos, 8))
-            if name != b"ix%02d" % self.vtrack or not 24 <= csz <= 1 << 26 or pos + 8 + csz > self.size:
-                raise ValueError("a super index entry that is not the video's index")
+            if name != b"ix%02d" % n or not 24 <= csz <= 1 << 26 or pos + 8 + csz > self.size:
+                raise ValueError("a super index entry that is not the stream's index")
             body = self._read(pos + 8, csz)
-            wl, _sub, typ, k, cid, base = struct.unpack_from("<HBBI4sQ", body)
-            if wl != 2 or typ != 1 or cid not in want or 24 + 8 * k > csz:
-                raise sx.Unsupported("a video index of a kind it cannot read")
-            for off, size in struct.iter_unpack("<II", body[24:24 + 8 * k]):
+            wl, _sub, typ, m, cid, base = struct.unpack_from("<HBBI4sQ", body)
+            if wl != 2 or typ != 1 or cid not in want or 24 + 8 * m > csz:
+                raise sx.Unsupported("an index of a kind it cannot read")
+            for off, size in struct.iter_unpack("<II", body[24:24 + 8 * m]):
                 if not size >> 31:
                     sync.append(len(offs))
                 offs.append(base + off)
                 sizes.append(size & 0x7fffffff)
             spans.append((pos, pos + 8 + csz + (csz & 1)))
         if not offs or self._read(offs[0] - 8, 4) not in want:
-            raise sx.Unsupported("the video index offsets match no chunk")
+            raise sx.Unsupported("the index offsets match no chunk")
+        return offs, sizes, sync, spans
+
+    def _load_odml(self, vt, idx, hdrl0):
+        """chunks from the standard indexes: the super index (indx) of a stream lists its ix## chunks"""
+        offs, sizes, sync, spans = self._ix_entries(
+            vt, self.vtrack, hdrl0, {b"%02ddc" % self.vtrack, b"%02ddb" % self.vtrack})
         self.ixstart = min(s0 for s0, _e in spans)
+        for n, t in self.tracks.items():
+            if t["type"] == 2 and t.get("indx"):
+                try:
+                    o, z, _s, sp = self._ix_entries(t, n, hdrl0, {b"%02dwb" % n})
+                except (sx.Unsupported, ValueError, struct.error):
+                    continue  # that stream's audio stays on disk
+                self.ach[n] = (o, z)
+                spans += sp
         # the indexes sit after the chunks of their RIFF: a punch must leave them, and everything past the first, on disk
         self.moov = (min(self.ixstart, idx[0] - 8) if idx else self.ixstart, max(max(e for _s, e in spans), idx[1] if idx else 0))
         self._set(offs, sizes, sync)
@@ -338,9 +357,11 @@ class AviLayout:
                 kind = b[a:a + 4]
                 sc, rate, start = struct.unpack_from("<III", b, a + 20)
                 t.update(type=1 if kind == b"vids" else 2 if kind == b"auds" else 0, tick=sc, rate=rate, start=start,
-                         timescale=rate)
+                         timescale=rate, ssize=struct.unpack_from("<I", b, a + 44)[0])
                 if not sc or not rate:
                     raise ValueError("a stream without a rate")
+            elif cid == b"strf" and t["type"] == 2:
+                t["wfx"] = bytes(b[a:z])
             elif cid == b"strf" and t["type"] == 1:
                 w, h = struct.unpack_from("<ii", b, a + 4)
                 comp = b[a + 16:a + 20]
@@ -620,6 +641,16 @@ def keep_spans(path, lo, hi):
             if size:
                 out += _body_spans(m._read(off, size), off, tbits)
         return out
+    finally:
+        m.f.close()
+
+
+def keep_audio(path, lo, hi, kinds=None):
+    """({audio stream: table}, [(offset, size)] holes) for the audio chunks inside [lo, hi): KeepTap leaves the holes out
+    of what it keeps and writes the tables; avaudio.rebuild makes the bytes again. A file avaudio cannot read has none."""
+    m = AviLayout(path)
+    try:
+        return avaudio.keep_plan(m, lo, hi, [m.offs[s] for s in m.sync if lo <= m.offs[s] <= hi] + [lo, hi], kinds)
     finally:
         m.f.close()
 
@@ -936,7 +967,8 @@ def _plan(orig, a, rep, work):
             if first[k]:
                 args.append("%s_matrix=%s" % (k, ",".join(map(str, first[k]))))
     vtn = vt["number"]
-    return SimpleNamespace(
+    apieces = avaudio.rebuild(orig, kept, a.at, a.to, repl, off, clk + orig.cts[0] / ts, rep)
+    return SimpleNamespace(apieces=apieces, 
         avi=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk, bdelay=bdelay,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=[], bpatch=None, ivs=ivs,
         chunks=chunks, copy_video=False, enc="mpeg4", v=v, voff=voff, fr_r=fr_r, kept=kept, repl=repl,
@@ -953,13 +985,13 @@ def build_chunk(S, c):
         got = list(ex.map(lambda g: _encode_gop(S, g), gs))
     lo, hi = S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
     out, p = [], lo
-    for g, (pay, _r) in zip(gs, got):
-        for k, data in zip(range(S.ivs[g]["s"], S.ivs[g]["e"]), pay):
-            o = S.orig.offs[k]
-            if o > p:
-                out.append(S.kept.read(p, o))
-            out.append(data)
-            p = o + len(data)
+    parts = [(S.orig.offs[k], data) for g, (pay, _r) in zip(gs, got) for k, data in zip(range(S.ivs[g]["s"], S.ivs[g]["e"]), pay)]
+    parts += [x for x in S.apieces if lo <= x[0] < hi]
+    for o, data in sorted(parts, key=lambda x: x[0]):
+        if o > p:
+            out.append(S.kept.read(p, o))
+        out.append(data)
+        p = o + len(data)
     if hi > p:
         out.append(S.kept.read(p, hi))
     blob = b"".join(out)

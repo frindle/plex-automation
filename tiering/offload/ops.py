@@ -1042,7 +1042,11 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         subs = subkeep.sub_tracks(lib) if cut and not mp4 else {}
         subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
         try:
-            tap = (subkeep.KeepTap(cut[0], cut[1], kmod.keep_spans(lib, *cut), subkeep.path_for(stub, id)) if mp4
+            spans, atabs = (kmod.keep_spans(lib, *cut) if mp4 else []), {}
+            if avi:  # the audio of the kinds a lab has proven is rebuilt from another release: its bytes are not kept
+                atabs, holes = avistitch.keep_audio(lib, *cut)
+                spans = sorted(spans + holes)
+            tap = (subkeep.KeepTap(cut[0], cut[1], spans, subkeep.path_for(stub, id), atabs) if mp4
                    else subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None)
         except (OSError, ValueError) as e:
             if mp4:  # without them a lost stretch could not be rebuilt: it stays local
