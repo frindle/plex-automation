@@ -176,14 +176,12 @@ def test_keep_then_donor_copy_is_byte_identical(tmp_path, monkeypatch, split):
     assert assemble(data, kept, vsp, at, to, pcs) == data[at:to]
 
 
-def test_mp3_without_a_frame_free_of_back_references_is_refused_at_the_cut(tmp_path, monkeypatch):
+def test_mp3_without_a_frame_free_of_back_references_stays_on_disk(tmp_path):
     vch, keys = video()
     fr = [mp3f(k, 100 + k % 50) for k in range(200)]  # every frame reads the one before
     data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_mp3(), 0, 1152, 44100, fr)])
-    lay, kept, _vsp, at, to, _h, _t = run_keep(tmp_path, data, {"mp3"})
-    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "")])
-    with pytest.raises(sx.OrigRefuse):
-        aa.rebuild(lay, kept, at, to, "donor", 0.0, 0.0, {})
+    lay, _kept, _vsp, _at, _to, holes, tabs = run_keep(tmp_path, data, {"mp3"})
+    assert not holes and not tabs  # no rebuild could end at a cut, so nothing is punched
 
 
 # ---------------------------------------------------------------- rung 2
@@ -271,7 +269,6 @@ def test_pcm_is_rebuilt_to_the_byte(tmp_path, monkeypatch):
         return b"RIFF\xff\xff\xff\xffWAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 8000, 32000, 4, 16) + b"data\xff\xff\xff\xff" + raw + bytes(len(n))
     monkeypatch.setattr(aa, "_ff", ff)
     pcs = aa.rebuild(lay, kept, at, to, "donor", 0.0, 0.0, {})
-    print(("DBG", at, to, [(o, len(d)) for o, d in pcs][:6], holes[:6], lay.ach[1][0][:6], lay.ach[1][1][:3], sorted(vsp)[8:14]))
     assert assemble(data, kept, vsp, at, to, pcs) == data[at:to]
     assert mid and "-c:a" in mid[0] and "pcm_s16le" in mid[0] and "-vn" in mid[0]
 

@@ -269,9 +269,14 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
         for c in cuts:
             pc = cum[bisect.bisect_left(offs, c)]
             u, g = edge(S, E, F, pc, kind == "mp3")
+            if g is None:
+                keep = None  # a cut no rebuild could end at: punching would leave bytes nothing can remake
+                break
             keep.append((pc, S[u] if u < len(S) else cum[-1]))
-            if g is not None and (s := _span(S, E, pc, g)) < pc:
+            if (s := _span(S, E, pc, g)) < pc:
                 keep.append((s, pc))
+        if keep is None:
+            continue
         keep.sort()
         first = _stream_read(lay, offs, cum, sp.head, 16)
         if len(first) < 16:
@@ -433,7 +438,7 @@ def encode_mp3(repl, di, t0, sizes, first, ch):
         left = 0
         for k in range(len(sizes)):
             if out[k] is None:
-                f = mp3_frame(encs[cur[k]][R + k], sizes[k], cur[k], want[k][1], prot)
+                f = mp3_frame(encs[cur[k]][R + k], sizes[k], want[k][0], want[k][1], prot)  # the header keeps the original's rate
                 if f is None and cur[k] > 1:
                     cur[k] -= 1  # a smaller frame's data fits where this one's does not
                     left += 1
@@ -540,9 +545,13 @@ class Orig:
         """the stream byte of a cut at file offset pc: the bytes of the chunks whose payload starts before it"""
         return self.cum[bisect.bisect_left(self.offs, pc)]
 
-    def time(self, q, S=(), spf=0, sr=1):
+    def time(self, q, S=(), spf=0, sr=1, avg=0):
         """seconds of stream byte q in the file's own timing (the chunks' times, from 0). S: the starts of its units
-        (frame streams without a sample size count the frames of the chunk before q)"""
+        (frame streams without a sample size count the frames of the chunk before q). avg: bytes of a unit of a
+        constant rate stream, whose frames are counted from its bytes (chunks that split frames put the chunk's
+        time up to a frame off)"""
+        if avg:
+            return round((self.glob[self.i] + q) / avg) * spf / sr
         t, k = self.t, bisect.bisect_right(self.cum, q) - 1
         g, inside = self.i + k, q - self.cum[k]
         if t["ssize"]:
@@ -561,6 +570,13 @@ class Orig:
                 out.append((self.offs[k] + a, blob[p:p + z]))
             p, k = p + z, k + 1
         return out
+
+
+def _avg(kind, x, sr, spf):
+    """bytes per unit of a constant rate stream whose first unit starts with x, 0 when it has no one rate"""
+    if kind == "ac3":
+        return _AC3_BR[(x[4] & 63) >> 1] * 125 * spf / sr
+    return _BR[(int((x[1] >> 3) & 3 == 3), 3 if kind == "mp3" else 2)][x[2] >> 4] * 125 * spf / sr
 
 
 def _pick(streams, ch):
@@ -609,8 +625,10 @@ def rebuild(lay, kept, at, to, repl, off, base, rep):
         spf = _SPF.get(kind, 512) // (1 if kind != "mp3" or mpeg1 else 2)
         sr_f = (_SR[(first[1] >> 3) & 3][(first[2] >> 2) & 3] if kind in ("mp3", "mp2")
                 else (48000, 44100, 32000)[first[4] >> 6] if kind == "ac3" else sr)
-        t0 = o.time(S[u0], S, spf, sr_f) + base + off
-        t1 = o.time(S[g - 1], S, spf, sr_f) + base + off + 2 * spf / sr_f
+        cbr = kind == "ac3" or kind == "mp2" or (kind == "mp3" and max(u[1] for u in units) - min(u[1] for u in units) <= 1)
+        avg = _avg(kind, first, sr_f, spf) if cbr else 0
+        t0 = o.time(S[u0], S, spf, sr_f, avg) + base + off
+        t1 = o.time(S[g - 1], S, spf, sr_f, avg) + base + off + 2 * spf / sr_f
         got = None
         for di, codec, _c, _l in streams:
             if codec != _CODEC.get(kind):
