@@ -178,3 +178,34 @@ jobs:
         with:
           name: clips-${{ matrix.name }}
           path: /tmp/new/tiering/offload/tests/clips
+
+  record-image:
+    # Records in the built tiering image, as the deploy's test step runs it: that image has qsvenc and vopenc on PATH and runs with --cpus 2.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f tiering/Dockerfile -t tiering-test .
+      - name: Record the misses (deploy test command, clips and log mounted)
+        run: |
+          mkdir -p "$RUNNER_TEMP/log" && chmod 777 "$RUNNER_TEMP/log"
+          docker run --rm --network bridge --memory 6g --memory-swap 6g --cpus 2 --entrypoint sh \
+            -e TIERING_CLIP_RECORD=1 -e TIERING_CLIP_LOG=/log/clips-record.jsonl \
+            -v "$PWD/tiering/offload/tests/clips:/app/offload/tests/clips" -v "$RUNNER_TEMP/log:/log" tiering-test -c '
+            pip install -q --no-cache-dir pytest >/dev/null 2>&1 || { echo "pytest install failed"; exit 3; }
+            mkdir -p /tmp/r/tiering && ln -s /app/offload /tmp/r/tiering/offload && export PYTHONPATH=/tmp/r:/app
+            cd /app && python3 -m pytest -q -p no:cacheprovider --deselect "offload/tests/test_av1stitch.py::test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release[svt p4 split chroma]" offload/tests/test_substitute.py offload/tests/test_stitched_followup.py offload/tests/test_weekly.py offload/tests/test_clipshim.py offload/tests/test_audunits.py offload/tests/test_avaudio.py offload/tests/test_fmtwatch.py offload/tests/test_mkvvideocopy.py offload/tests/test_mp4audio.py offload/tests/test_mpeg2.py offload/tests/test_vp9stitch.py offload/tests/test_uc_transient_mismatch.py offload/tests/test_usenet_read.py offload/tests/test_runner_test_dead.py offload/tests/test_stitch.py offload/tests/test_livestitch.py offload/tests/test_bgreads.py offload/tests/test_mp4stitch.py offload/tests/test_subkeep.py offload/tests/test_substitute_swap.py offload/tests/test_avistitch.py offload/tests/test_av1stitch.py offload/tests/test_torrent.py offload/tests/test_torrent_fill.py offload/tests/test_altmount.py offload/tests/test_qualify.py offload/tests/test_substitute_runner.py 2>&1 | tail -40' || echo "::warning::suite failed while recording"
+          mkdir -p /tmp/new
+          git ls-files -o --exclude-standard tiering/offload/tests/clips > /tmp/new.txt
+          tar -cf - -T /tmp/new.txt | tar -xf - -C /tmp/new
+          echo "new files: $(wc -l < /tmp/new.txt); new keys: $(grep -c '/meta/.*\.json$' /tmp/new.txt || true)"
+          grep -c '"ev": *"record"' "$RUNNER_TEMP/log/clips-record.jsonl" || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clips-image
+          path: /tmp/new/tiering/offload/tests/clips
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clips-image-log
+          path: ${{ runner.temp }}/log/clips-record.jsonl
