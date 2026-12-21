@@ -42,8 +42,8 @@ def test_filter_branches():
     assert sx.donor_filter(6, 2, 0.0) == PAN6
     assert sx.donor_filter(8, 2, 0.0) == "pan=7.1|FL=c0|FR=c1|FC=0.5*c0+0.5*c1"
     assert sx.donor_filter(6, 6, -3.0) == "volume=-3.00dB"  # a cut needs no limiter
-    assert sx.donor_filter(6, 6, 7.6) == "volume=7.60dB,alimiter=limit=0.97:level=0:latency=1"
-    assert sx.donor_filter(6, 2, 2.0) == PAN6 + ",volume=2.00dB,alimiter=limit=0.97:level=0:latency=1"
+    assert sx.donor_filter(6, 6, 7.6) == "volume=7.60dB,alimiter=limit=0.97:level=0:latency=1,asetpts=N/SR/TB"
+    assert sx.donor_filter(6, 2, 2.0) == PAN6 + ",volume=2.00dB,alimiter=limit=0.97:level=0:latency=1,asetpts=N/SR/TB"
 
 
 def test_gain_center_fill_matches_the_originals_downmix(clips):
@@ -76,6 +76,18 @@ def test_limiter_options_keep_level_and_timing(clips, tmp_path):
     assert 5.5 < sx.donor_gain_db(out, 0, clips["quiet"], 0, 12.0, 20.0, 0.0, None, 30.0) < 6.5
     assert abs(float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", out],
                                     capture_output=True, text=True).stdout) - 30.0) < 0.05
+
+
+def test_limiter_keeps_packet_times(clips, tmp_path):
+    """alimiter's latency compensation bunches the times of its output (lab 2982 dtsx other: one packet too many in the gap);
+    the filter's asetpts gives every packet the time of its samples, as an encode without the filter has"""
+    def times(af):
+        out = str(tmp_path / "t.mka")
+        ff("-ss", "3.217", "-t", "5.3", "-i", clips["quiet"], *(["-af", af] if af else []), "-c:a", "ac3", out)
+        return subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time", "-of",
+                               "csv=p=0", out], capture_output=True, text=True).stdout.split()
+    plain = times(None)
+    assert len(plain) > 100 and times(sx.donor_filter(6, 6, 6.0)) == plain
 
 
 def test_donor_level_reports(clips):

@@ -3375,7 +3375,8 @@ def donor_filter(och, dch, gain_db):
     if gain_db:
         f.append("volume=%.2fdB" % gain_db)
         if gain_db > 0:
-            f.append("alimiter=limit=0.97:level=0:latency=1")
+            # asetpts: the latency compensation keeps the samples but bunches their times (lab 2982: a packet too many)
+            f.append("alimiter=limit=0.97:level=0:latency=1,asetpts=N/SR/TB")
     return ",".join(f) or None
 
 
