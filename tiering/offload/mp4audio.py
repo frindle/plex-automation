@@ -563,7 +563,11 @@ def make_he(S, t, ds, run, punched, out):
             pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, mean * rel, d)
             E = [(ss + p[0], p[1]) for p in pk if p[0] >= -0.0005]
             if len(E) < m + n or any(len(E[m + q][1]) > t["sizes"][run[q]] for q in range(n)):
-                why = "fdkaac cannot fit a %d-sample run into the original's sample sizes" % n
+                over = [(len(E[m + q][1]) - t["sizes"][run[q]], q) for q in range(min(n, len(E) - m))]
+                w_ = max(over) if over else (0, 0)
+                why = ("fdkaac cannot fit a %d-sample run into the original's sample sizes (%d frames of %d at %d %%: worst %d bytes "
+                       "over a %d-byte slot; slots %d-%d)" % (n, sum(o > 0 for o, _q in over), n, rel * 100, w_[0], t["sizes"][run[w_[1]]],
+                                                              min(t["sizes"][i] for i in run), max(t["sizes"][i] for i in run)))
                 continue
             k = 0
             # fewer frames follow than the seam test needs when the next sample is a punched one of another run (or the file ends):
