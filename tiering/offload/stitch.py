@@ -3035,7 +3035,8 @@ def av1_blockers(m, vt):
 # ---------------------------------------------------------------- VP9: superframes and the key frame header
 
 VP9_ENCS = ("vp9_qsv",)
-VP9_PROVEN = False  # shortcut: the GPU lab (rebuild, packet times, Plex frames, HDR tags, SSIM) has not run; set True when it passes
+VP9_PROVEN = True  # labs 2788/2809/2812/2814: GPU rebuild, packet times and keys, HDR tags, pts-aligned GPU SSIM pass (sdr, hdr);
+# Plex's transcoder here has no VP9 decoder (it fails on the original too), so decoded frame times are checked by ffmpeg's
 # a key frame's fields that make the picture a decoder sets up: the stretch's key frames say the same as the original's
 VP9_SAME = ("profile", "bit_depth", "ss", "w", "h", "render")
 _VP9_FIT: dict = {}  # (w, h, pix_fmt, encoder) -> why its key frame is not the original's picture format, or None

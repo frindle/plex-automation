@@ -95,8 +95,9 @@ def test_blocker_why_refuses_what_the_encoder_cannot_write():
     assert "not the track's" in st.vp9_blocker_why(OF, {"w": 1280, "h": 720})
 
 
-def test_vp9_stays_refused_until_the_gpu_lab_proves_it(tmp_path):
-    assert st.VP9_PROVEN is False and "not proved" in st.vp9_blockers(None, {"number": 1})
+def test_vp9_refuses_while_the_gpu_lab_has_not_proved_it(monkeypatch):
+    monkeypatch.setattr(st, "VP9_PROVEN", False)
+    assert "not proved" in st.vp9_blockers(None, {"number": 1})
 
 
 def test_vp9_qsv_encodes_each_interval_on_its_own_because_it_ignores_forced_key_frames(tmp_path, monkeypatch):
