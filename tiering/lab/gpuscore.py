@@ -214,7 +214,7 @@ def sps_changes(f, ss, t):
     out, last = [], None
     for i, (tm, x) in enumerate(zip(times, sps)):
         if x is not None:
-            c = min(times[i:i + 9])
+            c = tm
             if last is not None and x != last and ss < c < ss + t:
                 out.append((c, tm))
             last = x
@@ -226,24 +226,30 @@ def score_split(a, b, ss, t, ss_b=None, geo=None, **kw):
     drops the frames waiting in the sync). Splits are keyframes where either file's SPS changes; with a shifted b (ss_b)
     no split is made. Returns (frames, cpu_s, rc, err_tail, info, conf); conf counts pts scored twice with different values."""
     cuts = [] if ss_b not in (None, ss) else sorted(set(sps_changes(a, ss, t)) | set(sps_changes(b, ss, t)))
-    # segment i keeps frames in [lo, hi); every one after the first seeks to its IDR with no frame trimming (-noaccurate_seek),
-    # so the leading pictures shown before the IDR are decoded by the segment that owns their SPS
-    segs = [(ss, ss, ss + t if not cuts else cuts[0][0], False)] + [(c, p, cuts[i + 1][0] if i + 1 < len(cuts) else ss + t, True) for i, (c, p) in enumerate(cuts)]
-    seen, cpu_s, conf, rc, tail = {}, 0.0, 0, 0, []
-    info = {"a": set(), "b": set(), "reconfigs": 0, "segments": len(segs)}
-    for lo, sk, hi, na in segs:
-        fr, c, r, e, i = score(a, b, sk, round(hi - sk + (0.1 if na else 0), 3), ss_b=None if ss_b is None else ss_b + (sk - ss), geo=geo,
-                               extra=("-noaccurate_seek",) if na else (), **kw)
+    # Segment i seeks to the IDR of its parameter-set change (-noaccurate_seek: no frame trimmed, so the leading pictures shown
+    # just before the IDR are decoded by the segment that owns their SPS). A segment keeps the frames from the first one it
+    # produced up to the first one the next segment produced.
+    seeks = [ss] + [p for _, p in cuts]
+    ends = [p for _, p in cuts] + [ss + t]
+    raw, cpu_s, rc, tail = [], 0.0, 0, []
+    info = {"a": set(), "b": set(), "reconfigs": 0, "segments": len(seeks), "seg": []}
+    for k, (sk, end) in enumerate(zip(seeks, ends)):
+        fr, c, r, e, i = score(a, b, sk, round(end - sk + (0.1 if cuts else 0), 3), ss_b=None if ss_b is None else ss_b + (sk - ss), geo=geo,
+                               extra=("-noaccurate_seek",) if k else (), **kw)
+        raw.append(fr)
         cpu_s += c
         rc, tail = rc or r, tail or e
-        info.setdefault("seg", []).append((lo, sk, hi, len(fr), fr[0][0] if fr else None, fr[-1][0] if fr else None, i["reconfigs"]))
-        for f in fr:
-            if not lo - 1e-6 <= f[0] < hi - 1e-6:
-                continue
+        info["a"] |= i["a"]; info["b"] |= i["b"]; info["reconfigs"] += i["reconfigs"]
+    los = [ss] + [min((f[0] for f in fr), default=ends[k]) for k, fr in enumerate(raw[1:])]
+    his = los[1:] + [ss + t]
+    seen, conf = {}, 0
+    for k, fr in enumerate(raw):
+        kept = [f for f in fr if los[k] - 1e-6 <= f[0] < his[k] - 1e-6]
+        info["seg"].append((los[k], seeks[k], his[k], len(fr), len(kept)))
+        for f in kept:
             if f[0] in seen and seen[f[0]] != f:
                 conf += 1
             seen.setdefault(f[0], f)
-        info["a"] |= i["a"]; info["b"] |= i["b"]; info["reconfigs"] += i["reconfigs"]
     return [seen[k] for k in sorted(seen)], cpu_s, rc, tail, info, conf
 
 
