@@ -52,9 +52,11 @@ def rig(tmp_path, monkeypatch):
         rows.append({"id": id, "lib_path": id})
         fmt[id], refuse[id] = key, why
 
+    calls = []
+
     def go():
-        fmtwatch.run(db, stt, rows, lambda r: r["id"], lambda p: refuse[p], lambda *a, **k: alerts.append((a, k)))
-    go.refuse = refuse
+        fmtwatch.run(db, stt, rows, lambda r: r["id"], lambda p: calls.append(p) or refuse[p], lambda *a, **k: alerts.append((a, k)))
+    go.refuse, go.calls = refuse, calls
     return add, go, alerts
 
 
@@ -72,6 +74,18 @@ def test_seeding_is_silent_then_a_new_key_alerts_once(rig):
     assert alerts == [(("new_format", "mkv|mpeg2|ac3|none"), {"reason": "video codec V_MPEG2"})]
     go()
     assert len(alerts) == 1
+
+
+def test_the_gate_is_asked_only_for_a_new_key_after_seeding(rig):
+    add, go, alerts = rig
+    add("a", "mkv|h264|aac|none")
+    add("b", "mkv|h264|aac|none")
+    go()
+    assert go.calls == []  # seeding reads headers only
+    add("c", "mkv|h264|aac|none")
+    add("d", "mp4|vp9|opus|none", "video codec mp4:vp09")
+    go()
+    assert go.calls == ["d"] and len(alerts) == 1
 
 
 def test_a_transient_refusal_does_not_alert(rig):
