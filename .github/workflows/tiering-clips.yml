@@ -138,3 +138,43 @@ jobs:
           path: |
             ${{ runner.temp }}/replay1.jsonl
             ${{ runner.temp }}/replay2.jsonl
+
+  record-env:
+    # Records the keys that miss on the sandbox (Debian bookworm, ffmpeg 5.1) and in the deploy's test container
+    # (python:3.15-slim on trixie, ffmpeg 7.1): the y4m header and the probes differ by ffmpeg version. Runs on top of the
+    # committed clips: a hit replays, a miss records. Uploads only the new files.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: bookworm, image: "debian:bookworm"}
+          - {name: trixie, image: "python:3.15-slim"}
+    container: ${{ matrix.image }}
+    steps:
+      - name: Tools (apt ffmpeg, x264, x265, fdkaac, vopenc, python deps)
+        run: |
+          sed -i 's/^Components: main$/Components: main contrib non-free/' /etc/apt/sources.list.d/debian.sources
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git ffmpeg x264 x265 fdkaac libavcodec-dev libavutil-dev pkg-config gcc libc6-dev python3 python3-venv
+          python3 -m venv /opt/v
+          /opt/v/bin/pip install pytest pytest-xdist blake3 numpy
+          ffmpeg -version | head -1
+      - uses: actions/checkout@v7
+      - name: Record the misses
+        env:
+          TIERING_CLIP_RECORD: "1"
+        run: |
+          cc -O1 -o /usr/local/bin/vopenc tiering/offload/vopenc.c $(pkg-config --cflags --libs libavcodec libavutil)
+          C=tiering/offload/tests/clips
+          find $C -type f | sort > /tmp/before.txt
+          /opt/v/bin/python -m pytest -q -n 4 -o tmp_path_retention_policy=failed --basetemp=/tmp/pt tiering/offload || echo "::warning::suite failed while recording"
+          find $C -type f | sort | comm -13 /tmp/before.txt - > /tmp/new.txt
+          mkdir /tmp/new && tar -cf - -T /tmp/new.txt | tar -xf - -C /tmp/new
+          echo "new files: $(wc -l < /tmp/new.txt); new keys: $(grep -c '/meta/.*\.json$' /tmp/new.txt || true)"
+          du -sh /tmp/new
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clips-${{ matrix.name }}
+          path: /tmp/new/tiering/offload/tests/clips
