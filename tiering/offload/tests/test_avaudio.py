@@ -530,3 +530,27 @@ def test_mp2_with_frame_sizes_no_encoder_makes_stays_local(tmp_path):
     data = make_av(tmp_path / "a.avi", vch, keys, [(wfx, 0, 1152, 44100, [f for f in fr])])
     lay = av.AviLayout(str(tmp_path / "a.avi"))
     assert aa.keep_plan(lay, 0, len(data), [], {"mp2"}) == ({}, [])
+
+
+@pytest.mark.parametrize("kind,sr,br,fb", [("mp2", 44100, 128, 1500), ("mp2", 22050, 64, 1500), ("mp2", 48000, 192, 1500), ("ac3", 44100, 192, 1500)])
+def test_framed_padding_phase_far_into_a_stream_is_found_and_rebuilt(tmp_path, kind, sr, br, fb):
+    # a 44.1 kHz mp2 stream's padding pattern repeats only every 16384 frames: a stretch past frame ~1445 has a phase a short encode never shows
+    wav = tmp_path / "d.wav"
+    ff("-f", "lavfi", "-i", "sine=f=440:r=%d:d=90" % sr, "-ac", "2", str(wav))
+    data, _e = ff("-i", str(wav), "-c:a", kind, "-b:a", "%dk" % br, "-f", kind, "-")
+    fr = aa._frames(kind, data)
+    sizes = [len(f) for f in fr[fb:fb + 60]]
+    assert len(fr) > fb + 60
+    if kind == "mp2":
+        assert aa._mp2_fits(fr[fb][:16], sizes)
+    out = aa.encode_framed(kind, str(wav), 0, fb * aa._SPF[kind] / sr, sizes, fr[fb][:16], 2)
+    assert [len(f) for f in out] == sizes
+
+
+def test_phase_finds_the_far_phase_and_none_for_foreign_padding():
+    a = aa._pads("mp2", 44100, 128, 24000, None)
+    base, pads = a[0], a[1]
+    sizes = [base + p for p in pads[17000:19000]]
+    j = aa._phase("mp2", 44100, 128, sizes, 4)  # any phase giving the same 2000 sizes will do, not only 17000 % 16384
+    assert j is not None and bytes(z - base for z in sizes) == pads[j:j + 2000]
+    assert aa._phase("mp2", 44100, 128, [base + (i % 5 == 0) for i in range(100)], 4) is None

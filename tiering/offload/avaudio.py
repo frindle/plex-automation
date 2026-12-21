@@ -496,19 +496,51 @@ def encode_mp3(repl, di, t0, sizes, first, ch, tail=0):
 
 
 def _pattern(kind, sr, br, layout):
-    """frame sizes an encoder gives for silence: the pattern of padding bytes a stream at sr and br follows"""
-    b = _ff(["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (sr, layout), "-t", "20", "-c:a", kind, "-b:a", "%dk" % br,
+    """frame sizes an encoder gives for 2 s of silence: the smallest is the size without padding"""
+    b = _ff(["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (sr, layout), "-t", "2", "-c:a", kind, "-b:a", "%dk" % br,
              "-f", kind, "-"])
     return [len(f) for f in _frames(kind, b)]
 
 
-def _phase(pat, sizes, R, n=None):
-    """the encoder frame number (from R) whose padding phase gives `sizes` (the first n of them, all by default); None when no phase does"""
-    n = len(sizes) if n is None else min(n, len(sizes))
-    per = next((p for p in range(1, len(pat) // 2) if pat[p:] == pat[:-p]), None)
-    if per is None:
+_PERIOD = 65536  # frames of the padding sequence searched for a phase: mp2's 16-bit accumulator repeats within this
+
+
+def _pads(kind, sr, br, n, base):
+    """(size without padding, padding units of the next n encoder frames from frame 0, bytes per unit), as ffmpeg's encoders pad:
+    mp2 (mpegaudioenc.c l.132-137, 530-534): a = (float)(br*1152) / (sr*8.0), frame_frac_incr = (int)((a - floor(a)) * 65536.0), and
+    a frame gets one more byte when frame_frac += incr passes 65536; ac3 (ac3enc.c ac3_adjust_frame_size): two more bytes
+    while bits_written * sr < samples_written * bit_rate, both counters cut by a second's worth as they pass it"""
+    if kind == "mp2":
+        a = struct.unpack("f", struct.pack("f", br * 1000 * 1152 / (sr * 8.0)))[0]
+        inc = int((a - int(a)) * 65536.0)
+        return int(a), bytes((k + 1) * inc // 65536 - k * inc // 65536 for k in range(n)), 1
+    out, bw, sw, bit = bytearray(), 0, 0, br * 1000
+    for _ in range(n):
+        while bw >= bit and sw >= sr:
+            bw -= bit
+            sw -= sr
+        up = bw * sr < sw * bit
+        out.append(up)
+        bw += (base + 2 * up) * 8
+        sw += 1536
+    return base, bytes(out), 2
+
+
+def _phase(kind, sr, br, sizes, R, base=None):
+    """the encoder frame number j >= R (within one period) from which ffmpeg's padding gives exactly `sizes`; None when no phase does.
+    shortcut: an original padded by exact rational arithmetic (another encoder) matches no phase and stays local; upgrade
+    when such streams turn up and a model of that encoder is worth writing"""
+    base, pads, step = _pads(kind, sr, br, _PERIOD + R + len(sizes), base)
+    d = [z - base for z in sizes]
+    if any(z % step or not 0 <= z // step < 2 for z in d):
         return None
-    return next((j for j in range(R, R + per) if all(pat[(j + k) % per] == sizes[k] for k in range(n))), None)
+    want = bytes(z // step for z in d)
+    j = pads.find(want[:64], R)  # the first 64 sizes give the candidates, the whole stretch then settles each
+    while 0 <= j < R + _PERIOD:
+        if pads[j:j + len(want)] == want:
+            return j
+        j = pads.find(want[:64], j + 1)
+    return None
 
 
 def _mp2_params(x):
@@ -520,7 +552,7 @@ def _mp2_fits(first, sizes):
     """True when the encoder here makes an MP2 stream whose frame sizes are `sizes` (rung 2 cannot fail on sizes then)"""
     try:
         sr, br, layout = _mp2_params(first)
-        return _phase(_pattern("mp2", sr, br, layout), sizes, 4) is not None
+        return _phase("mp2", sr, br, sizes, 4) is not None
     except (sx.ToolError, sx.Unsupported):
         return False
 
@@ -554,18 +586,21 @@ def encode_framed(kind, repl, di, t0, sizes, first, ch):
         extra = []
     spf = _SPF[kind]
     R = 4
-    pat = _pattern(kind, sr, br, layout) if len(set(sizes)) > 1 else None
     j0 = R
-    if pat:  # the pad-byte pattern depends on a frame's number: start the encode so that the first frame has the original's phase
-        j0 = _phase(pat, sizes, R, 2 * len(pat))
+    if kind == "mp2" or sr == 44100:  # the pad-byte pattern depends on a frame's number
+        j0 = _phase(kind, sr, br, sizes, R, min(_pattern(kind, sr, br, layout)) if kind == "ac3" else None)
         if j0 is None:
             raise sx.Unsupported("the original's frame sizes follow no encoder's padding pattern")
-    ts = t0 - j0 * spf / sr + _DELAY[kind] / sr
+    ts = t0 - R * spf / sr + _DELAY[kind] / sr
     if ts < 0:
         raise sx.Refuse("the donor has no audio at the stretch's start")
-    b = _ff(["-ss", "%.6f" % ts, "-t", "%.6f" % ((j0 + len(sizes) + 3) * spf / sr), "-i", repl, "-vn", "-map", "0:a:%d" % di,
-             "-af", "aformat=channel_layouts=%s" % layout, "-ar", str(sr), "-c:a", kind, "-b:a", "%dk" % br, *extra,
-             "-f", kind, "-"])
+    fmt = "aresample=%d,aformat=sample_fmts=fltp:channel_layouts=%s" % (sr, layout)
+    # frame j0 is the original's first: j0-R frames of silence (the phase), then R frames of the donor's audio as warm-up
+    pre = ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s,atrim=end_sample=%d" % (sr, layout, (j0 - R) * spf)] if j0 > R else []
+    fg = ("[0:a]%s[s];[1:a:%d]%s[d];[s][d]concat=n=2:v=0:a=1[o]" % (fmt, di, fmt)) if pre else "[0:a:%d]%s[o]" % (di, fmt)
+    b = _ff([*pre, "-ss", "%.6f" % ts, "-t", "%.6f" % ((R + len(sizes) + 3) * spf / sr), "-i", repl, "-vn",
+             "-filter_complex", fg, "-map", "[o]",
+             "-c:a", kind, "-b:a", "%dk" % br, *extra, "-f", kind, "-"])
     fr = _frames(kind, b)
     if len(fr) < j0 + len(sizes):
         raise sx.ToolError("the %s encoder made too few frames" % kind)
