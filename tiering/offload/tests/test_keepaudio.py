@@ -223,6 +223,28 @@ def test_a_file_whose_audio_could_not_be_kept_stays_local_only_when_no_encoder_m
 
 
 @needs_punch
+def test_a_row_whose_net_freed_is_under_the_minimum_stays_local_and_a_normal_row_reports_net_freed(tmp_path):
+    big = lambda i: [sx.block_bytes(AUD, 10, True, b"a" * 3_000_000)]  # noqa: E731  # audio 3x the picture
+    e = _env(tmp_path / "a", audio=big)
+    try:
+        r = e.offload()
+        assert not r.ok and "side file" in r.reason and "frees only" in r.reason
+        assert not os.path.exists(subkeep.path_for(e.stub, e.row["id"]))
+        assert st.get(e.db, e.row["id"])["state"] == "whole"
+    finally:
+        e.db.close()
+    e = _env(tmp_path / "b")
+    try:
+        assert e.offload().ok
+        ev = [x for x in st.events(e.db, e.row["id"]) if x["kind"] == "offload_start"][-1]["detail"]
+        row = st.get(e.db, e.row["id"])
+        side = os.path.getsize(subkeep.path_for(e.stub, e.row["id"]))
+        assert ev["freed"] == row["punch_hi"] - row["punch_lo"] - side
+    finally:
+        e.db.close()
+
+
+@needs_punch
 def test_a_file_with_no_keyframe_cut_and_audio_no_encoder_makes_stays_local(tmp_path, monkeypatch):
     from tiering.offload import ops
     monkeypatch.setattr(ops, "seam_cut", lambda *a: None)  # nothing would be kept

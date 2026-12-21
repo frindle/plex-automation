@@ -43,6 +43,7 @@ MIB = 1024 * 1024
 TAIL_BASE = 32 * MIB
 CHUNK = 8 * MIB
 CHUNK_SIZE = 4 * MIB  # granularity of the chunk list
+MIN_FREED_FRAC = 0.5  # a row stays local when its side file takes more than half of what the punch frees
 PUNCH_SLACK = 64 * MIB  # most a punched stub may use past its kept head and tail
 TMP_SUFFIX = ".tierfs-tmp"
 OFFLOAD_PUNCH_STEP = 6  # the offload step that punches the stub; before it the stub is whole
@@ -1092,6 +1093,14 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
                 subkeep.remove(stub, id)
                 return Result(False, state, step, why)
             log.warning("%s: subtitles of the punched range not kept: %s", id, kept["error"])
+        # the side file stays on local disk: what the punch frees is the range less that file
+        side = os.path.getsize(subkeep.path_for(stub, id)) if kept and "error" not in kept else 0
+        punched = cut[1] - cut[0] if cut else lst.st_size - lay.head_len - lay.tail_len
+        freed = punched - side
+        if freed < punched * MIN_FREED_FRAC:
+            subkeep.remove(stub, id)
+            return Result(False, state, step, f"frees only {freed} of {punched} punched bytes after the "
+                          f"{side}-byte side file kept beside the stub (under {MIN_FREED_FRAC:.0%})")
         # head_b3/tail_b3 in the row may be left over from an earlier cycle; with the
         # same sha256 the fresh values are the truth and replace them below.
         for k in ("head_b3", "tail_b3"):
@@ -1118,7 +1127,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             subkeep.remove(stub, id)  # the row stays whole: nothing else would remove it
             raise
         st.log_event(db, id, "offload_start", {"demote": _demote, "dev": sc["dev"], "ino": sc["ino"],
-                                               **({"subs_kept": kept} if kept else {})})
+                                               "freed": freed, **({"subs_kept": kept} if kept else {})})
         cur = st.get(db, id)
         step = 1
         if after_step:
