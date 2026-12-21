@@ -177,6 +177,23 @@ def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False,
     return out, cpu() - c0, rc, tail, info
 
 
+def score_merged(a, b, ss, t, n=3, **kw):
+    """score() n times and take the union of scored frames by pts. Which frames a filter graph rebuild drops varies from
+    run to run (decoder threading), but every scored frame is exact, so the union loses only frames dropped every time.
+    Returns the score() tuple plus conflicts: pts whose values differ between runs (must be 0)."""
+    seen, cpu, conf, info, rc, tail = {}, 0.0, 0, {"a": set(), "b": set(), "reconfigs": 0}, 0, ""
+    for _ in range(n):
+        fr, c, r, e, i = score(a, b, ss, t, **kw)
+        cpu += c
+        rc, tail = rc or r, tail or e
+        for f in fr:
+            if f[0] in seen and seen[f[0]] != f:
+                conf += 1
+            seen.setdefault(f[0], f)
+        info["a"] |= i["a"]; info["b"] |= i["b"]; info["reconfigs"] = max(info["reconfigs"], i["reconfigs"])
+    return [seen[k] for k in sorted(seen)], cpu, rc, tail, info, conf
+
+
 def account(fr, pk, ss, t, info=None):
     """Reconcile scored frames against the video packet times of [ss, ss+t): scored + lost == packets. Frames are
     aligned by pts, never by index: ffmpeg's framesync pairs frames of equal time. A frame is lost when ffmpeg rebuilds
@@ -208,7 +225,8 @@ def selfcheck(orig, reb, say=print, geo=None, fps=None):
     res = {}
     eq = lambda fr: all(x[1] > 0.99999 and x[2] == 0 for x in fr)
     def run(a, b, ss, t, ss_b=None):
-        fr, c, rc, e, info = score(a, b, ss, t, ss_b=ss_b, geo=g)
+        fr, c, rc, e, info, conf = score_merged(a, b, ss, t, ss_b=ss_b, geo=g)
+        info["conf"] = conf
         pk = packet_times(a, ss, t)
         fr, lost, extra = account(fr, pk, ss, t)
         return fr, lost, extra, pk, c, rc, e, info
@@ -226,11 +244,12 @@ def selfcheck(orig, reb, say=print, geo=None, fps=None):
     # b: the rebuilt file against itself across its rate-run boundaries (parameter-set changes), twice
     runs = [run(reb, reb, 1180, 60) for _ in range(2)]
     r = runs[0]
-    same = runs[0][0] == runs[1][0]
+    cm = {x[0]: x for x in runs[1][0]}
+    same = all(cm[x[0]] == x for x in runs[0][0] if x[0] in cm) and not any(x[7]["conf"] for x in runs)
     rb = r[7]["reconfigs"]
-    good = all(x[5] == 0 and x[0] and eq(x[0]) and not x[2] for x in runs) and same and len(r[1]) <= 0.03 * len(r[3]) and len(r[1]) <= 2 * max(rb, 1)
+    good = all(x[5] == 0 and x[0] and eq(x[0]) and not x[2] for x in runs) and same and len(r[1]) <= 0.01 * len(r[3])
     res["b"] = good
-    say("CHECK b rebuilt vs itself at 1180 s, 60 s x2: rc %s, frames %s of %d packets, lost %d (filter graph rebuilds %d), unequal %d, runs identical %s, cpu %.1fs  %s" % (
+    say("CHECK b rebuilt vs itself at 1180 s, 60 s x2: rc %s, frames %s of %d packets, lost %d (filter graph rebuilds %d), unequal %d, runs agree on common frames %s, cpu %.1fs (3 merged passes per run)  %s" % (
         [x[5] for x in runs], [len(x[0]) for x in runs], len(r[3]), len(r[1]), rb, sum(1 for x in r[0] if not (x[1] > 0.99999 and x[2] == 0)), same, r[4], "PASS" if good else "FAIL"))
     say("   lost times:", " ".join("%.3f" % x for x in r[1][:40]))
     # c: a 1-frame and a 1 s offset score clearly lower
@@ -263,7 +282,7 @@ def selfcheck(orig, reb, say=print, geo=None, fps=None):
 def window_report(a, b, ss, t, geo=None, **kw):
     """score a against b over [ss, ss+t): dict with mean SSIM, PSNR, per-second SSIM, worst second, frames, lost, cpu"""
     g = geo or Geo(*probe(a)[:2])
-    fr, c, rc, e, info = score(a, b, ss, t, geo=g, **kw)
+    fr, c, rc, e, info, conf = score_merged(a, b, ss, t, geo=g, **kw)
     fr, lost, extra = account(fr, packet_times(a, ss, t), ss, t)
     if rc or not fr:
         return {"rc": rc, "err": e, "frames": len(fr), "cpu": c}
