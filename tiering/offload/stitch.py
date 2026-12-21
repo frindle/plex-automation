@@ -3229,9 +3229,21 @@ def err_text(b, n=400):
     return t if len(t) <= 2 * n + 5 else t[:n] + " ... " + t[-n:]
 
 
+QSV_BUF_RETRY = (4, 16)  # lab 3003: a 1920x800 10-bit piece at 0.7 Mbps failed at w*h bits, passed at 4x and 16x
+
+
 def run(cmd, check=True, timeout=None):
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        # hevc_qsv hands back an empty frame ("Invalid FrameType:0") when a picture outgrows its output buffer, which
+        # ffmpeg sizes from -bufsize: again with bigger ones (the room checks after the encode still hold the bytes)
+        for k in QSV_BUF_RETRY if r.returncode and b"Invalid FrameType" in r.stderr and "-bufsize" in cmd else ():
+            c = list(cmd)
+            i = c.index("-bufsize") + 1
+            c[i] = str(int(float(cmd[i]) * k))
+            r = subprocess.run(c, capture_output=True, timeout=timeout)
+            if not r.returncode:
+                break
     except subprocess.TimeoutExpired:
         raise ToolError("%s still running after %d s" % (cmd[0], timeout)) from None
     if check and r.returncode:

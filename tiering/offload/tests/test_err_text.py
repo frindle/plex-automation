@@ -20,3 +20,20 @@ def test_run_error_has_the_first_line():
         assert "FIRST" in str(e) and "LAST" in str(e)
     else:
         raise AssertionError("no ToolError")
+
+
+FAKE_QSV = 'test "$2" -ge 400 || { echo "[hevc_qsv] Invalid FrameType:0." >&2; exit 1; }'
+
+
+def test_qsv_empty_frame_retries_with_a_bigger_buffer():
+    r = sx.run(["sh", "-c", FAKE_QSV, "sh", "-bufsize", "100"])  # passes at 4x (400)
+    assert r.returncode == 0
+
+
+def test_qsv_empty_frame_that_never_fits_still_fails():
+    try:
+        sx.run(["sh", "-c", FAKE_QSV, "sh", "-bufsize", "10"])  # 40 and 160 still too small
+    except sx.ToolError as e:
+        assert "Invalid FrameType" in str(e)
+    else:
+        raise AssertionError("expected a ToolError")
