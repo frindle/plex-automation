@@ -3859,6 +3859,8 @@ def fdk_seam(t, enc, orig, tmpdir):
     within SEAM_CAP_S of B does."""
     core, orate = aac_core(t)
     fl = t["ch"] * 1024 * orate // core
+    bad = {"errors": 0, "differs": 0}
+    first = ""
     for j, (sj, _d) in enumerate(orig):
         if sj - orig[0][0] > SEAM_CAP_S or len(orig) - j < SEAM_WIN // 2:
             break
@@ -3868,11 +3870,16 @@ def fdk_seam(t, enc, orig, tmpdir):
         win = orig[j:j + SEAM_WIN]
         a, e1 = aac_pcm(t, [enc[i] for i in pre] + win, tmpdir)
         if e1:
+            bad["errors"] += 1
+            first = first or str(e1[0])[:80]
             continue
         b, e2 = aac_pcm(t, [enc[i - SEAM_SHIFT] for i in pre] + win, tmpdir)
         if not e2 and pcm_agrees(a, b, fl):
             return j, None
-    return None, "the original's audio does not decode clean after the encoded stretch within %.0f s of B" % SEAM_CAP_S
+        bad["differs" if not e2 else "errors"] += 1
+        first = first or str((e2 or ["other samples"])[0])[:80]
+    return None, "the original's audio does not decode clean after the encoded stretch within %.0f s of B (%d frames with errors, %d with other samples; first: %s)" % (
+        SEAM_CAP_S, bad["errors"], bad["differs"], first)
 
 
 def audio_blocker(t):
