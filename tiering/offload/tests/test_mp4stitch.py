@@ -760,6 +760,49 @@ def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp
         m4._encode_gop(S, 0)
 
 
+def _two_gop_state(tmp_path, gap=0):
+    """a no-B stream of 6 frames a GOP at 24 fps, two GOPs (the second starts `gap` frames late), as qsvenc rebuilds them"""
+    import threading
+    lay = SimpleNamespace(cts=[i * 1000 + (gap * 1000 if i >= 6 else 0) for i in range(12)], syncset={0, 6}, sizes=[300] + [100] * 5 + [300] + [100] * 5,
+                          timescale=24000)
+    return SimpleNamespace(ivs=[{"s": 0, "e": 6}, {"s": 6, "e": 12}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0,
+                           fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 2, "h": 2, "fps": Fraction(24)}, orig_ps=[], pid=None,
+                           share_x=[], keep_ps=b"", gpu=True, qsv=(0, 0))
+
+
+def test_gops_that_follow_one_another_share_one_decode_and_read_it_at_their_own_offset(tmp_path, monkeypatch):
+    S = _two_gop_state(tmp_path)
+    assert m4._runs(S, [0, 1]) == [[0, 1]]
+    assert m4._runs(_two_gop_state(tmp_path, gap=1), [0, 1]) == [[0], [1]]  # a missing frame between them: each its own decode
+    S.vfr = True
+    assert m4._runs(S, [0, 1]) == [[0], [1]]
+    S.vfr, S.qsv = False, None
+    assert m4._runs(S, [0, 1]) == [[0], [1]]
+    S.qsv = (0, 0)
+    monkeypatch.setattr(m4, "RUN_BYTES", 6 * 6)  # room for one GOP's pictures only
+    assert m4._runs(S, [0, 1]) == [[0], [1]]
+    monkeypatch.setattr(m4, "RUN_BYTES", 12 * 6)
+    assert m4._runs(S, [0, 1]) == [[0, 1]]
+    decodes, seen = [], []
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: decodes.append(("dec", ss, n)) or raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: (decodes.append(("spool", nf)), open(raw, "wb").write(b"x")))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es, raw])
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+
+    def run_one(enc, err):
+        rows = [x.split() for x in open(enc[0])]
+        seen.append(([int(r[3]) for r in rows], enc[2]))
+        with open(enc[1], "wb") as f:
+            for _r, t, _q, _s in rows:
+                f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * (294 if t == "I" else 94))
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    got = m4._encode_run(S, [0, 1])
+    assert [len(b) for pay, _r in got for b in pay] == S.orig.sizes
+    assert decodes == [("dec", -0.3 / 24, 12), ("spool", 12)]  # once, for both
+    assert [s for s, _raw in seen] == [list(range(6)), list(range(6, 12))] and len({raw for _s, raw in seen}) == 1
+    assert not [f for f in os.listdir(tmp_path) if f.startswith(("spool-", "r0"))]
+
+
 @pytest.mark.parametrize("codec,enc", [
     (m4.AVC, ["-c:v", "libx264", "-bf", "3", "-b-pyramid", "normal", "-sc_threshold", "0", "-g", "1000", "-f", "h264"]),
     (m4.HEVC, ["-c:v", "libx265", "-x265-params", "bframes=3:b-pyramid=1:scenecut=0:keyint=1000:log-level=none", "-f", "hevc"])])
