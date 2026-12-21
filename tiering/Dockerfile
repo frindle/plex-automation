@@ -17,9 +17,9 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/tierfs ./cmd/tierf
 FROM python:3.15-slim AS base
 # fuse3 brings fusermount3, which tierfs mounts and unmounts with.
 # amd64 also gets Intel's Quick Sync runtime (non-free), for TIERING_QSV (docker-compose.tiering-qsv.yml).
-# fdkaac (non-free, any arch) is the standalone Fraunhofer AAC CLI: the HE-AAC rebuild encodes with it. It stays a
+# fdkaac (contrib; its libfdk-aac2t64 is non-free; any arch) is the standalone Fraunhofer AAC CLI: the HE-AAC rebuild encodes with it. It stays a
 # separate program, never linked into ffmpeg, so ffmpeg's licence stays clean.
-RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources; \
+RUN sed -i 's/^Components: main$/Components: main contrib non-free/' /etc/apt/sources.list.d/debian.sources; \
     if [ "$(dpkg --print-architecture)" = amd64 ]; then \
       qsv="intel-media-va-driver-non-free libvpl2 libmfx-gen1.2"; fi \
  && apt-get update \
