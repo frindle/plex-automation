@@ -75,10 +75,13 @@ def format_key(path) -> str:
 
 
 def refused(path, blockers):
-    """(key, why): why is the gate's format reason, or None when the file is handled or the refusal is transient."""
+    """(key, why): why is the gate's format reason, or None when the file is handled. A transient refusal raises
+    OSError so the file is looked at again next pass instead of marking its key seen without an answer."""
     key = format_key(path)
     why = blockers(path)
-    return key, (None if not why or why.startswith(TRANSIENT) else why)
+    if why and why.startswith(TRANSIENT):
+        raise OSError(why)
+    return key, why or None
 
 
 def run(db, state, rows, path_of, blockers, alert, apply=True):

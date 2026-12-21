@@ -54,6 +54,7 @@ def rig(tmp_path, monkeypatch):
 
     def go():
         fmtwatch.run(db, stt, rows, lambda r: r["id"], lambda p: refuse[p], lambda *a, **k: alerts.append((a, k)))
+    go.refuse = refuse
     return add, go, alerts
 
 
@@ -81,6 +82,9 @@ def test_a_transient_refusal_does_not_alert(rig):
     add("c", "mp4|av1|opus|none", "no GPU decode (TIERING_QSV, TIERING_HWDEC)")
     go()
     assert alerts == []
+    go.refuse["b"] = "video codec mp4:vp09"  # readable now: the retry finds the format reason and alerts
+    go()
+    assert alerts == [(("new_format", "mp4|vp9|opus|none"), {"reason": "video codec mp4:vp09"})]
 
 
 def test_seeding_waits_for_a_big_library(rig, monkeypatch):
