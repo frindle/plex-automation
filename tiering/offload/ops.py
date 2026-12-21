@@ -1104,7 +1104,8 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             subkeep.remove(stub, id)  # the row stays whole: nothing else would remove it
             raise
         if kept and "error" not in kept and cut:  # the range minus what stays beside the stub: sound of rebuilt codecs counts
-            kept["freed"] = cut[1] - cut[0] - os.path.getsize(subkeep.path_for(stub, id))
+            kept["freed"] = cut[1] - cut[0] - sum(  # a file with audio and no subtitles keeps only the hashes
+                os.path.getsize(p) for p in (subkeep.path_for(stub, id), subkeep.ahash_path(stub, id)) if os.path.exists(p))
         st.log_event(db, id, "offload_start", {"demote": _demote, "dev": sc["dev"], "ino": sc["ino"],
                                                **({"subs_kept": kept} if kept else {})})
         cur = st.get(db, id)

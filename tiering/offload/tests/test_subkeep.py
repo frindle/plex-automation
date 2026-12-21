@@ -29,7 +29,7 @@ def sub_blocks(i):
     return []
 
 
-def make_mkv(payloads, extra_cluster=None):
+def make_mkv(payloads, extra_cluster=None, subs=True):
     """Matroska bytes: video (1), audio (2), PGS subtitles (3); one cluster per payload with a
     cue each. Returns (bytes, absolute cluster starts)."""
     ebml = sx.element(sx.EBML_HDR, sx.element(0x4282, b"matroska"))
@@ -40,11 +40,11 @@ def make_mkv(payloads, extra_cluster=None):
         return sx.element(sx.TRACKENTRY, sx.element(sx.TRACKNUMBER, sx.uint(n))
                           + sx.element(sx.TRACKTYPE, sx.uint(ty)) + sx.element(sx.CODECID, codec))
     tracks = sx.element(sx.TRACKS, entry(1, 1, b"V_MPEGH/ISO/HEVC") + entry(2, 2, b"A_AC3")
-                        + entry(SUB, 17, b"S_HDMV/PGS"))
+                        + (entry(SUB, 17, b"S_HDMV/PGS") if subs else b""))
     clusters = []
     for i, n in enumerate(payloads):
         blocks = [sx.block_bytes(1, 0, True, bytes([i % 251 + 1]) * n), sx.block_bytes(2, 10, True, b"a" * 700)]
-        blocks += [sx.block_bytes(SUB, rel, True, d, du) for rel, d, du in sub_blocks(i)]
+        blocks += [sx.block_bytes(SUB, rel, True, d, du) for rel, d, du in sub_blocks(i)] if subs else []
         clusters.append(sx.cluster_bytes(i * 2000, blocks))
         if extra_cluster is not None and i == extra_cluster[0]:
             clusters.append(extra_cluster[1])
@@ -196,6 +196,29 @@ def test_an_offload_keeps_the_punched_ranges_subtitles_and_a_promote_drops_them(
         r = e.promote(FakeReader(data))
         assert r.ok, r
         assert not os.path.exists(side)
+    finally:
+        e.db.close()
+
+
+@needs_punch
+def test_a_file_with_audio_and_no_subtitles_offloads_and_keeps_only_the_audio_hashes(tmp_path):
+    e = Env(tmp_path, size=MIB)
+    data, starts = make_mkv([1_000_000] * 70, subs=False)
+    with open(e.lib, "wb") as f:
+        f.write(data)
+    os.utime(e.lib, ns=(MTIME_NS, MTIME_NS))
+    e.data, e.sha = data, hashlib.sha256(data).hexdigest()
+    e.row["sha256"] = e.sha
+    st.upsert(e.db, e.row)
+    try:
+        r = e.offload()
+        assert r.ok, r
+        row = st.get(e.db, e.row["id"])
+        assert not os.path.exists(subkeep.path_for(e.stub, e.row["id"]))
+        ah = subkeep.ahash_path(e.stub, e.row["id"])
+        assert os.path.exists(ah)
+        ev = [x for x in st.events(e.db, e.row["id"]) if x["kind"] == "offload_start"]
+        assert ev[-1]["detail"]["subs_kept"]["freed"] == row["punch_hi"] - row["punch_lo"] - os.path.getsize(ah)
     finally:
         e.db.close()
 
