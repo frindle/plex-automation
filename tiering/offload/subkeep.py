@@ -1,4 +1,4 @@
-"""The original's subtitle packets for an offload's punched range, kept beside the stub.
+"""The original's subtitle and audio packets for an offload's punched range, kept beside the stub.
 
 A live rebuild (livestitch) fills a lost stretch of the middle from another release. Video and
 audio come back re-encoded from that release, but a picture subtitle (PGS, VobSub, DVB) cannot be
@@ -6,8 +6,13 @@ made from another release's, and another release's text subtitles may be timed o
 differently. Subtitle packets are small, so the offload keeps the original's packets for the
 punched range [lo, hi) and a rebuild puts them back exactly where they were.
 
+Audio is kept the same way for a Matroska, because no open encoder makes Atmos, DTS:X or TrueHD's
+samples from another release's. Its blocks are kept as stored (flags, lacing, the BlockGroup's other
+children), so they are large; a rebuild reads them back one cluster at a time (Span), never all at once.
+
 File layout: MAGIC, a 4-byte length and a JSON header, one record per packet (cluster position,
-track, ticks, duration or -1, length, data), the original's sha256 (32 bytes), then the blake3 of
+track, ticks, duration or -1, length, data; an audio track's: cluster position, track, ticks, flags,
+whether a BlockGroup, length of its other children, length, those children, data), the original's sha256 (32 bytes), then the blake3 of
 everything before it. The offload writes it as it reads the file, so no packet is held in memory.
 
 An MP4 keeps more (KeepTap): every byte of [lo, hi) that is no video sample (sound, subtitles, box
@@ -29,7 +34,9 @@ from . import stitch as sx
 MAGIC = b"tierfs-subs\x01"
 KEEP_MAGIC = b"tierfs-keep\x01"  # same length as MAGIC
 _KREC = struct.Struct(">QI")  # position, length
-_REC = struct.Struct(">QHqqI")  # cluster position, track, ticks, duration ticks or -1, data length
+_HEAD = struct.Struct(">QH")  # cluster position, track: how every record starts
+_SREC = struct.Struct(">qqI")  # a subtitle's: ticks, duration ticks or -1, data length
+_AREC = struct.Struct(">qBBII")  # an audio block's: ticks, flags, 1 in a BlockGroup, length of its other children, data length
 MAX_PENDING = 256 << 20  # bytes of one unfinished element held while reading
 
 
@@ -37,14 +44,14 @@ def path_for(stub, id) -> str:
     return os.path.join(os.path.dirname(stub) or ".", f".subs-{id}")
 
 
-def sub_tracks(path) -> dict:
-    """{track number: codec} of the file's subtitle tracks; {} for a file stitch cannot read"""
+def sub_tracks(path, ty=17) -> dict:
+    """{track number: codec} of the file's subtitle tracks (ty 2: audio); {} for a file stitch cannot read"""
     try:
         m = sx.MkvLayout(path)
     except Exception:  # noqa: BLE001  # not Matroska, or damaged: nothing to keep
         return {}
     try:
-        return {t["number"]: t["codec"] for t in m.tracks.values() if t["type"] == 17}
+        return {t["number"]: t["codec"] for t in m.tracks.values() if t["type"] == ty}
     finally:
         m.f.close()
 
@@ -56,14 +63,18 @@ class Tap:
 
     magic = MAGIC
 
-    def __init__(self, lo: int, hi: int, tracks: dict, path: str):
+    def __init__(self, lo: int, hi: int, tracks: dict, path: str, audio: dict | None = None):
         self.lo, self.hi, self.tracks, self.path = lo, hi, dict(tracks), path
+        self.audio = dict(audio or {})
         self.buf, self.base, self.err = bytearray(), lo, None
         self.packets = self.bytes = 0
         self.committed = False
         self.h = blake3.blake3()
         self.f = open(path + ".tmp", "wb")
-        hdr = json.dumps({"v": 1, "lo": lo, "hi": hi, "tracks": {str(k): v for k, v in self.tracks.items()}}).encode()
+        hd = {"v": 2 if self.audio else 1, "lo": lo, "hi": hi, "tracks": {str(k): v for k, v in self.tracks.items()}}
+        if self.audio:  # a file with none stays what version 1 wrote
+            hd["audio"] = {str(k): v for k, v in self.audio.items()}
+        hdr = json.dumps(hd).encode()
         self._w(self.magic + struct.pack(">I", len(hdr)) + hdr)
 
     def _w(self, b):
@@ -108,7 +119,7 @@ class Tap:
         if self.err is not None:
             self.close()
             return {"error": self.err[:200]}
-        return {"tracks": len(self.tracks), "packets": self.packets, "bytes": self.bytes}
+        return {"tracks": len(self.tracks) + len(self.audio), "packets": self.packets, "bytes": self.bytes}
 
     def close(self) -> None:
         """Drop the unfinished file (a committed one stays)."""
@@ -155,25 +166,38 @@ class Tap:
                 self._block(buf, ps, pe, None, ts, pos)
             elif eid == sx.BLOCKGROUP:
                 blk = dur = None
+                led = True  # the block comes first, as every muxer writes it: what follows is kept as it stands
                 for e, a, z in sx.children(buf, ps, pe):
                     if e == sx.BLOCK:
                         blk = (a, z)
                     elif e == sx.BLOCKDUR:
                         dur = int.from_bytes(buf[a:z], "big")
+                    if blk is None:
+                        led = False
                 if blk:
-                    self._block(buf, blk[0], blk[1], dur, ts, pos)
+                    self._block(buf, blk[0], blk[1], dur, ts, pos, bytes(buf[blk[1]:pe]) if led else False)
 
-    def _block(self, buf, a, b, dur, ts, pos):
+    def _block(self, buf, a, b, dur, ts, pos, grp=None):
         tr, p = sx.read_size(buf, a)
-        if tr not in self.tracks:
+        if tr not in self.tracks and tr not in self.audio:
             return
         if ts is None:
             raise ValueError("block before its cluster's timestamp")
+        if tr in self.audio:
+            rel = int.from_bytes(buf[p:p + 2], "big", signed=True)
+            data = buf[p + 3:b]
+            if grp is False:
+                raise ValueError("audio block group not led by its block")
+            g = grp or b""
+            self._w(_HEAD.pack(pos, tr) + _AREC.pack(ts + rel, buf[p + 2], grp is not None, len(g), len(data)) + g + data)
+            self.packets += 1
+            self.bytes += len(data) + len(g)
+            return
         if buf[p + 2] & 0x06:
             raise ValueError("laced subtitle block")
         rel = int.from_bytes(buf[p:p + 2], "big", signed=True)
         data = buf[p + 3:b]
-        self._w(_REC.pack(pos, tr, ts + rel, -1 if dur is None else dur, len(data)) + data)
+        self._w(_HEAD.pack(pos, tr) + _SREC.pack(ts + rel, -1 if dur is None else dur, len(data)) + data)
         self.packets += 1
         self.bytes += len(data)
 
@@ -238,9 +262,38 @@ class Kept:
         return b"".join(out)
 
 
+class Span:
+    """The kept audio of one original cluster, left in the side file: its records lie in [off, end).
+    read() makes them [(track, ticks, Stored, None)] of the tracks in `keep`."""
+
+    def __init__(self, path, pos, off, audio):
+        self.path, self.pos, self.off, self.end, self.audio, self.keep = path, pos, off, off, audio, set()
+
+    def read(self):
+        out = []
+        with open(self.path, "rb") as f:
+            f.seek(self.off)
+            while f.tell() < self.end:
+                _pos, tr = _HEAD.unpack(f.read(_HEAD.size))
+                if tr not in self.audio:  # a subtitle between two audio blocks
+                    _t, _d, ln = _SREC.unpack(f.read(_SREC.size))
+                    f.seek(ln, os.SEEK_CUR)
+                    continue
+                t, fl, grp, gl, dl = _AREC.unpack(f.read(_AREC.size))
+                g, data = f.read(gl), f.read(dl)
+                if len(data) != dl:
+                    raise ValueError("kept file cut short")
+                if tr in self.keep:
+                    blk = sx.Stored(data)
+                    blk.flags, blk.group = fl, g if grp else None
+                    out.append((tr, t, blk, None))
+        return out
+
+
 def load(path: str, lo: int, hi: int, sha256: str | None = None):
     """({track: codec}, [(cluster position, track, ticks, duration or None, data)]) for the
-    clusters in [lo, hi); for a KeepTap's file a Kept; None when nothing was kept. ValueError when
+    clusters in [lo, hi), an audio track's as one Span per cluster (track 0); for a KeepTap's file a
+    Kept; None when nothing was kept. ValueError when
     the file is damaged, was kept for another file, or does not cover [lo, hi)."""
     try:
         f = open(path, "rb")
@@ -263,7 +316,12 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
         hd = json.loads(r(n))
         if not hd["lo"] <= lo <= hi <= hd["hi"]:
             raise ValueError("kept range does not cover the rebuild")
-        out = []
+        audio = {int(k): v for k, v in (hd.get("audio") or {}).items()}
+        out, span = [], None
+
+        def skip(n):  # hashed, not held: audio is the bulk of the file
+            while n > 0:
+                n -= len(r(min(1 << 20, n)))
         while mg == KEEP_MAGIC and f.tell() < end:
             pos, ln = _KREC.unpack(r(_KREC.size))
             fo = f.tell()
@@ -272,7 +330,18 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
             if pos < hi and pos + ln > lo:
                 out.append((pos, ln, fo))
         while mg == MAGIC and f.tell() < end:
-            pos, tr, t, dur, ln = _REC.unpack(r(_REC.size))
+            at = f.tell()
+            pos, tr = _HEAD.unpack(r(_HEAD.size))
+            if tr in audio:
+                _t, _fl, _g, gl, dl = _AREC.unpack(r(_AREC.size))
+                skip(gl + dl)
+                if lo <= pos < hi:
+                    if span is None or span.pos != pos:
+                        span = Span(path, pos, at, audio)
+                        out.append((pos, 0, 0, None, span))
+                    span.end = f.tell()
+                continue
+            t, dur, ln = _SREC.unpack(r(_SREC.size))
             data = r(ln)
             if lo <= pos < hi:
                 out.append((pos, tr, t, None if dur < 0 else dur, data))
@@ -285,7 +354,7 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
             raise ValueError("kept for another file")
     if mg == KEEP_MAGIC:
         return Kept(path, lo, hi, out)
-    return {int(k): v for k, v in hd["tracks"].items()}, out
+    return {**{int(k): v for k, v in hd["tracks"].items()}, **audio}, out
 
 
 def covers_subs(stub, id, sha256, n: int) -> bool:

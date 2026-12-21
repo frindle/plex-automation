@@ -1105,7 +1105,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 settle_arr=settle_arr, original_held=original_held, fill_marker=fill_marker, grab=grab,
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
-                rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None)
+                rebuild_blockers=(lambda p: stitch.rebuild_blockers(p, kept_audio=True)) if cfg.rebuild_gate else None)
 
 
 # --------------------------------------------------------------------------

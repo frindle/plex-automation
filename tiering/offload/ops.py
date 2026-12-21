@@ -1040,13 +1040,29 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         if avi and (why := avistitch.blockers(lib, *cut)):
             return Result(False, state, step, f"avi: {why}")
         subs = subkeep.sub_tracks(lib) if cut and not mp4 else {}
+        sound = subkeep.sub_tracks(lib, 2) if cut and not mp4 else {}  # a Matroska's audio is kept too: no encoder makes Atmos or DTS:X
         subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
+
+        def sound_lost(e):
+            """why the file stays local when its audio could not be kept and a rebuild could not encode it
+            (the gate let it pass for that audio), else None"""
+            if not sound or mp4:
+                return None
+            from . import stitch
+            m = stitch.MkvLayout(lib)
+            try:
+                why = stitch.audio_blocker(m.tracks.values())
+            finally:
+                m.f.close()
+            return why and f"{why}, and its audio was not kept ({e})"
         try:
             tap = (subkeep.KeepTap(cut[0], cut[1], kmod.keep_spans(lib, *cut), subkeep.path_for(stub, id)) if mp4
-                   else subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None)
+                   else subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id), sound) if subs or sound else None)
         except (OSError, ValueError) as e:
             if mp4:  # without them a lost stretch could not be rebuilt: it stays local
                 return Result(False, state, step, f"{kind}: bytes beside the video not kept: {e}")
+            if why := sound_lost(e):
+                return Result(False, state, step, why)
             log.warning("%s: subtitles of the punched range not kept: %s", id, e)
             tap = None
         try:
@@ -1067,6 +1083,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             if mp4:
                 subkeep.remove(stub, id)
                 return Result(False, state, step, f"{kind}: bytes beside the video not kept: " + kept["error"])
+            if why := sound_lost(kept["error"]):
+                subkeep.remove(stub, id)
+                return Result(False, state, step, why)
             log.warning("%s: subtitles of the punched range not kept: %s", id, kept["error"])
         # head_b3/tail_b3 in the row may be left over from an earlier cycle; with the
         # same sha256 the fresh values are the truth and replace them below.

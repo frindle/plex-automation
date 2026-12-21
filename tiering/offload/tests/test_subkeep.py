@@ -29,9 +29,9 @@ def sub_blocks(i):
     return []
 
 
-def make_mkv(payloads, extra_cluster=None):
+def make_mkv(payloads, extra_cluster=None, acodec=b"A_AC3", audio=None):
     """Matroska bytes: video (1), audio (2), PGS subtitles (3); one cluster per payload with a
-    cue each. Returns (bytes, absolute cluster starts)."""
+    cue each. Returns (bytes, absolute cluster starts). audio(i): cluster i's audio blocks as bytes."""
     ebml = sx.element(sx.EBML_HDR, sx.element(0x4282, b"matroska"))
     info = sx.element(sx.INFO, sx.element(sx.TSCALE, sx.uint(1000000))
                       + sx.element(sx.DURATION, struct.pack(">d", 2000.0 * len(payloads))))
@@ -39,11 +39,12 @@ def make_mkv(payloads, extra_cluster=None):
     def entry(n, ty, codec):
         return sx.element(sx.TRACKENTRY, sx.element(sx.TRACKNUMBER, sx.uint(n))
                           + sx.element(sx.TRACKTYPE, sx.uint(ty)) + sx.element(sx.CODECID, codec))
-    tracks = sx.element(sx.TRACKS, entry(1, 1, b"V_MPEGH/ISO/HEVC") + entry(2, 2, b"A_AC3")
+    tracks = sx.element(sx.TRACKS, entry(1, 1, b"V_MPEGH/ISO/HEVC") + entry(2, 2, acodec)
                         + entry(SUB, 17, b"S_HDMV/PGS"))
     clusters = []
     for i, n in enumerate(payloads):
-        blocks = [sx.block_bytes(1, 0, True, bytes([i % 251 + 1]) * n), sx.block_bytes(2, 10, True, b"a" * 700)]
+        blocks = [sx.block_bytes(1, 0, True, bytes([i % 251 + 1]) * n)]
+        blocks += audio(i) if audio else [sx.block_bytes(2, 10, True, b"a" * 700)]
         blocks += [sx.block_bytes(SUB, rel, True, d, du) for rel, d, du in sub_blocks(i)]
         clusters.append(sx.cluster_bytes(i * 2000, blocks))
         if extra_cluster is not None and i == extra_cluster[0]:
@@ -189,10 +190,12 @@ def test_an_offload_keeps_the_punched_ranges_subtitles_and_a_promote_drops_them(
         assert lo in starts and hi in starts
         side = subkeep.path_for(e.stub, e.row["id"])
         tracks, recs = subkeep.load(side, lo, hi, e.sha)
-        assert tracks == {SUB: "S_HDMV/PGS"}
-        assert recs == expected(starts, starts.index(lo), starts.index(hi))
+        assert tracks == {SUB: "S_HDMV/PGS", 2: "A_AC3"}  # the audio too, as a Span per cluster
+        subs = [r for r in recs if r[1]]
+        assert subs == expected(starts, starts.index(lo), starts.index(hi))
+        assert len(recs) - len(subs) == starts.index(hi) - starts.index(lo)
         ev = [x for x in st.events(e.db, e.row["id"]) if x["kind"] == "offload_start"]
-        assert ev[-1]["detail"]["subs_kept"]["packets"] == len(recs)
+        assert ev[-1]["detail"]["subs_kept"]["packets"] == len(recs)  # one audio block a cluster
         r = e.promote(FakeReader(data))
         assert r.ok, r
         assert not os.path.exists(side)

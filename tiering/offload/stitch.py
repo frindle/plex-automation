@@ -183,10 +183,30 @@ class Laced(bytes):
     lace = 0
 
 
+class Stored(Laced):
+    """An audio block the offload kept (subkeep), written back as it was: `flags` is its whole flags
+    byte, `group` the bytes after its Block when it sat in a BlockGroup (BlockDuration, ReferenceBlock,
+    DiscardPadding), else None."""
+    flags = 0
+    group = None
+
+
+def expand(items):
+    """kept packets (track, ticks, data, dur) of an interval, each audio Span (subkeep) read out into its packets"""
+    out = []
+    for x in items:
+        out += x[2].read() if hasattr(x[2], "read") else [x]
+    return out
+
+
 def block_bytes(track: int, rel: int, key: bool, data: bytes, dur: int | None = None) -> bytes:
     if not -32768 <= rel <= 32767:
         # the plan's times are wrong, whichever encoder runs: no retry, no other encoder
         raise OrigRefuse("block time does not fit the cluster (%d ticks)" % rel)
+    if isinstance(data, Stored):
+        hdr = enc_size(track) + struct.pack(">hB", rel, data.flags)
+        return (element(SIMPLEBLOCK, hdr + data) if data.group is None
+                else element(BLOCKGROUP, element(BLOCK, hdr + data) + data.group))
     fl = (0x80 if (key and dur is None) else 0) | getattr(data, "lace", 0)
     hdr = enc_size(track) + struct.pack(">hB", rel, fl)
     if dur is None:
@@ -3353,9 +3373,17 @@ def _mkv_gpu_blocker(vt, only_qsv=False):
     return "no GPU encoder opens %s %s (%s)" % (fam, pf, CPU_OFF)
 
 
-def rebuild_blockers(path):
+def audio_blocker(tracks):
+    """why an encode cannot make these tracks' audio (a kept track needs no encoder), or None"""
+    audio = sorted({"%s/%d" % (t["codec"], t["bits"]) if t["codec"].startswith("A_PCM/") else t["codec"]
+                    for t in tracks if t["type"] == 2 and audio_enc(t) is None})
+    return "no encoder for audio %s" % ",".join(audio) if audio else None
+
+
+def rebuild_blockers(path, kept_audio=False):
     """Why a live rebuild could not fill a lost stretch of this file, or None when it can: the
-    offload keeps such a file local."""
+    offload keeps such a file local. kept_audio: the offload keeps the file's audio packets
+    (subkeep), so no encoder is needed for them."""
     from . import avistitch, mp4stitch
     try:
         if mp4stitch.is_mp4(path):
@@ -3382,10 +3410,8 @@ def rebuild_blockers(path):
         other = sorted({t["type"] for t in tr if t["type"] not in (1, 2, 17)})
         if other:
             return "track type %s" % ",".join(map(str, other))
-        audio = sorted({"%s/%d" % (t["codec"], t["bits"]) if t["codec"].startswith("A_PCM/") else t["codec"]
-                        for t in tr if t["type"] == 2 and audio_enc(t) is None})
-        if audio:
-            return "no encoder for audio %s" % ",".join(audio)
+        if not kept_audio and (why := audio_blocker(tr)):
+            return why
         if not m.vcues():
             return "no video cues"
         for x in vt:
@@ -3848,18 +3874,22 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
 
 
 def kept_subs(otr, subs, ivs, B):
-    """The subtitle packets the offload kept (subkeep: subkeep.load's result, or None) go back as
-    they were: a picture subtitle cannot be made from another release, and another release's text
-    may be timed or worded otherwise. Returns (tracks kept, per interval [(track, ticks, data,
-    duration)]), each packet in the interval that held its cluster; only a track whose codec matches."""
+    """The subtitle and audio packets the offload kept (subkeep: subkeep.load's result, or None) go back
+    as they were: a picture subtitle cannot be made from another release, another release's text may
+    be timed or worded otherwise, and no encoder makes Atmos, DTS:X or a lossless track's samples.
+    Returns (tracks kept, per interval [(track, ticks, data, duration)]), each packet in the interval
+    that held its cluster; only a track whose codec matches. A kept audio track's packets stay in the
+    side file: its interval holds a Span, which expand() reads out when the interval is built."""
     by = [[] for _ in ivs]
     if not subs:
         return set(), by
     ktr, krec = subs
-    keep = {t["number"] for t in otr if t["type"] == 17 and ktr.get(t["number"]) == t["codec"]}
+    keep = {t["number"] for t in otr if t["type"] in (2, 17) and ktr.get(t["number"]) == t["codec"]}
     ivpos = [iv["pos"] for iv in ivs]
     for pos, tr, t, dur, data in krec:
-        if tr in keep and ivpos[0] <= pos < B:
+        if hasattr(data, "read"):
+            data.keep = {n for n in keep if n in data.audio}
+        if (tr in keep or hasattr(data, "read")) and ivpos[0] <= pos < B:
             by[bisect.bisect_right(ivpos, pos) - 1].append((tr, t, data, dur))
     return keep, by
 
@@ -4127,7 +4157,7 @@ def aux_block(S, i0, i1):
         if i is not None and i0 <= i < i1:
             by[i - i0].append(x)
     for i in range(i0, i1):
-        by[i - i0] += S.kept_by[i]
+        by[i - i0] += expand(S.kept_by[i])
     return by
 
 
@@ -4733,7 +4763,7 @@ def plan(a, rep, work):
             aux_by[i].append(x)
     if not long_gap:  # a long gap's blocks bring them
         for i, x in enumerate(kept_by):
-            aux_by[i] += x
+            aux_by[i] += expand(x)
 
     # ---- video: copy or encode
     keep_ps, pid = b"", None
