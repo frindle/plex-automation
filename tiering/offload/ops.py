@@ -1042,7 +1042,8 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         subs = subkeep.sub_tracks(lib) if cut and not mp4 else {}
         subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
         try:
-            tap = (subkeep.KeepTap(cut[0], cut[1], kmod.keep_spans(lib, *cut), subkeep.path_for(stub, id)) if mp4
+            tap = (subkeep.KeepTap(cut[0], cut[1], kmod.keep_spans(lib, *cut), subkeep.path_for(stub, id),
+                                   () if avi else mp4stitch.audio_spans(lib, *cut)) if mp4
                    else subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None)
         except (OSError, ValueError) as e:
             if mp4:  # without them a lost stretch could not be rebuilt: it stays local
@@ -1093,6 +1094,8 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         except BaseException:
             subkeep.remove(stub, id)  # the row stays whole: nothing else would remove it
             raise
+        if kept and "error" not in kept and cut:  # the range minus what stays beside the stub: sound of rebuilt codecs counts
+            kept["freed"] = cut[1] - cut[0] - os.path.getsize(subkeep.path_for(stub, id))
         st.log_event(db, id, "offload_start", {"demote": _demote, "dev": sc["dev"], "ino": sc["ino"],
                                                **({"subs_kept": kept} if kept else {})})
         cur = st.get(db, id)

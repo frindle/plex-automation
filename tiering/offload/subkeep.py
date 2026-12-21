@@ -10,9 +10,11 @@ File layout: MAGIC, a 4-byte length and a JSON header, one record per packet (cl
 track, ticks, duration or -1, length, data), the original's sha256 (32 bytes), then the blake3 of
 everything before it. The offload writes it as it reads the file, so no packet is held in memory.
 
-An MP4 keeps more (KeepTap): every byte of [lo, hi) that is no video sample (sound, subtitles, box
-headers), as (position, length, data) records under KEEP_MAGIC. The player holds the moov, so a
-rebuild must put each of those bytes back where it was; only the video samples are re-encoded.
+An MP4 keeps more (KeepTap): every byte of [lo, hi) that is no video sample (subtitles, box headers,
+and the sound of codecs mp4audio cannot rebuild), as (position, length, data) records under KEEP_MAGIC.
+The player holds the moov, so a rebuild must put each of those bytes back where it was; the video
+samples are re-encoded. The sound of a codec mp4audio rebuilds is punched too and leaves a hash record
+(position, length with HASHED set, 8 bytes): the rebuild copies a donor's identical sample or makes one.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from . import stitch as sx
 MAGIC = b"tierfs-subs\x01"
 KEEP_MAGIC = b"tierfs-keep\x01"  # same length as MAGIC
 _KREC = struct.Struct(">QI")  # position, length
+HASHED = 1 << 31  # in a record's length: no data, the 8-byte hash of a punched audio sample of that length
 _REC = struct.Struct(">QHqqI")  # cluster position, track, ticks, duration ticks or -1, data length
 MAX_PENDING = 256 << 20  # bytes of one unfinished element held while reading
 
@@ -180,13 +183,20 @@ class Tap:
 
 class KeepTap(Tap):
     """Tap for an MP4: keeps every byte of [lo, hi) outside `spans`, the video samples there
-    [(offset, size)] sorted by offset."""
+    [(offset, size)], and `aud`, the punched audio samples [(offset, size)]: those leave a hash record."""
 
     magic = KEEP_MAGIC
 
-    def __init__(self, lo: int, hi: int, spans, path: str):
-        self.spans, self.k = spans, 0
+    def __init__(self, lo: int, hi: int, spans, path: str, aud=()):
+        self.spans = sorted([(o, n, False) for o, n in spans if n] + [(o, n, True) for o, n in aud if n])
+        self.k, self.hs, self.hashed = 0, blake3.blake3(), 0
         super().__init__(lo, hi, {}, path)
+
+    def commit(self, sha256: str) -> dict:
+        r = super().commit(sha256)
+        if "error" not in r:
+            r["hashed"] = self.hashed
+        return r
 
     def _drain(self):
         buf, at, end = self.buf, self.base, self.base + len(self.buf)
@@ -194,8 +204,15 @@ class KeepTap(Tap):
         while at < end:
             while self.k < len(sp) and sp[self.k][0] + sp[self.k][1] <= at:
                 self.k += 1
-            if self.k < len(sp) and sp[self.k][0] <= at:  # inside a video sample
-                at = min(end, sp[self.k][0] + sp[self.k][1])
+            if self.k < len(sp) and sp[self.k][0] <= at:  # inside a punched sample
+                o, n, aud = sp[self.k]
+                stop = min(end, o + n)
+                if aud:
+                    self.hs.update(bytes(buf[at - self.base:stop - self.base]))
+                    if stop == o + n:  # the sample may span two reads
+                        self._w(_KREC.pack(o, n | HASHED) + self.hs.digest(8))
+                        self.hs, self.hashed = blake3.blake3(), self.hashed + 1
+                at = stop
                 continue
             nxt = min(end, sp[self.k][0]) if self.k < len(sp) else end
             data = bytes(buf[at - self.base:nxt - self.base])
@@ -208,33 +225,33 @@ class KeepTap(Tap):
 
 class Kept:
     """The bytes a KeepTap kept for [lo, hi): read(p, q) gives the original's bytes of [p, q),
-    ValueError where any of them was not kept (a video sample's)."""
+    ValueError where any of them was not kept (a video sample's). A punched audio sample (hashes:
+    {position: (length, 8-byte hash)}) is read from `aud`, {position: bytes} the rebuild made."""
 
-    def __init__(self, path, lo, hi, runs):
+    def __init__(self, path, lo, hi, runs, hashes=None):
         self.path, self.lo, self.hi, self.runs = path, lo, hi, runs  # runs: [(position, length, file offset)]
+        self.hashes = hashes or {}
         self._pos = [r[0] for r in runs]
 
-    def read(self, p: int, q: int) -> bytes:
+    def read(self, p: int, q: int, aud=None) -> bytes:
         out, at = [], p
-        i = max(0, bisect.bisect_right(self._pos, p) - 1)
         with open(self.path, "rb") as f:
-            while at < q and i < len(self.runs):
-                pos, ln, fo = self.runs[i]
-                if pos + ln <= at:
-                    i += 1
-                    continue
-                if pos > at:
-                    break
-                n = min(q, pos + ln) - at
-                f.seek(fo + at - pos)
-                b = f.read(n)
-                if len(b) != n:
-                    raise ValueError("kept file cut short")
-                out.append(b)
-                at += n
-                i += 1
-        if at < q:
-            raise ValueError("byte %d was not kept" % at)
+            while at < q:
+                i = bisect.bisect_right(self._pos, at) - 1
+                if i >= 0 and self.runs[i][0] + self.runs[i][1] > at:
+                    pos, ln, fo = self.runs[i]
+                    n = min(q, pos + ln) - at
+                    f.seek(fo + at - pos)
+                    b = f.read(n)
+                    if len(b) != n:
+                        raise ValueError("kept file cut short")
+                    out.append(b)
+                    at += n
+                elif at in self.hashes and aud and at in aud and len(aud[at]) == self.hashes[at][0] and at + len(aud[at]) <= q:
+                    out.append(aud[at])
+                    at += len(aud[at])
+                else:
+                    raise ValueError("byte %d was not kept" % at)
         return b"".join(out)
 
 
@@ -263,9 +280,14 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
         hd = json.loads(r(n))
         if not hd["lo"] <= lo <= hi <= hd["hi"]:
             raise ValueError("kept range does not cover the rebuild")
-        out = []
+        out, hashes = [], {}
         while mg == KEEP_MAGIC and f.tell() < end:
             pos, ln = _KREC.unpack(r(_KREC.size))
+            if ln & HASHED:
+                hh = r(8)
+                if lo <= pos < hi:
+                    hashes[pos] = (ln & ~HASHED, hh)
+                continue
             fo = f.tell()
             while ln - (f.tell() - fo) > 0:
                 r(min(1 << 20, ln - (f.tell() - fo)))
@@ -284,7 +306,7 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
         if sha256 and sha != sha256:
             raise ValueError("kept for another file")
     if mg == KEEP_MAGIC:
-        return Kept(path, lo, hi, out)
+        return Kept(path, lo, hi, out, hashes)
     return {int(k): v for k, v in hd["tracks"].items()}, out
 
 

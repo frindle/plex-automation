@@ -26,6 +26,7 @@ import time
 from fractions import Fraction
 from types import SimpleNamespace
 
+from . import mp4audio
 from . import stitch as sx
 from . import subkeep
 
@@ -203,7 +204,7 @@ class Mp4Layout:
         if len(b) != mv[0][3] - mv[0][2]:
             raise ValueError("moov cut short")
         self.end = self.size
-        self.tracks, self.vtrack, vs = {}, None, None
+        self.tracks, self.vtrack, vs, self.atracks, nsound = {}, None, None, {}, 0
         for typ, a, z in _kids(b, 0, len(b)):
             if typ != b"trak":
                 continue
@@ -229,6 +230,10 @@ class Mp4Layout:
                     elif k in sx.DV_BOXES:
                         t["dv"] = sx.dovi_conf(bytes(b[ca:cz]))
             self.tracks[tid] = t
+            if kind == 2:
+                nsound += 1
+                if len(ents) == 1:
+                    self._audio(b, a, z, (sa, sz_), ents[0], tid, ts, nsound - 1, md)
             if kind == 1:
                 if self.vtrack is not None:
                     raise sx.Unsupported("more than one video track")
@@ -247,6 +252,27 @@ class Mp4Layout:
         if vt["codec"] == AVC:
             self.sync = _closed_syncs(self.cts, self.sync)
         self.unitset = set(self.sync)
+
+    def _audio(self, b, a, z, stbl, e, tid, ts, ordinal, md):
+        """atracks[tid]: a sound track mp4audio can make again (its sample table, rate, layout), else nothing"""
+        try:
+            ch, rate = struct.unpack_from(">H", b, e[1] + 16)[0], struct.unpack_from(">I", b, e[1] + 24)[0] >> 16
+            if struct.unpack_from(">H", b, e[1] + 8)[0]:
+                return  # a version 1 or 2 sound entry has a longer header
+            cfgs = {k: bytes(b[ca:cz]) for k, ca, cz in _kids(b, e[1] + 28, e[2])}
+            info = mp4audio.entry_info(bytes(b[e[1] - 4:e[1]]), cfgs, ch, rate)
+            if info is None:
+                return
+            sizes, offs, dts, _cts, _sync = _samples(b, *stbl)
+            deltas = [y - x for x, y in zip(dts, dts[1:])]
+            tick = max(set(deltas), key=deltas.count) if deltas else 0
+            spf = mp4audio.SPF[info["key"]]
+            if not tick or round(tick * info["rate"] / ts) != spf or sum(1 for x in deltas if x != tick) > len(deltas) // 100:
+                return  # a muxer that did not cut whole frames: its samples are no frames to make again
+            self.atracks[tid] = dict(info, spf=spf, sizes=sizes, offs=offs, dts=dts, timescale=ts, spf_ticks=tick, ordinal=ordinal,
+                                     lang=mp4audio.lang(b, md))
+        except (struct.error, IndexError, ValueError, TypeError, KeyError, sx.Unsupported):
+            return  # no sample table we can read: its sound stays beside the stub
 
     def first_key(self, before=None, track=None):
         """the first sync sample, or the last one before file position `before`"""
@@ -568,6 +594,18 @@ def blockers(path, lo=None, hi=None, gpu=False):
         return _held_why(m, worst) if worst else None  # once: it sorts every decode-time step
     except (ValueError, struct.error, IndexError, sx.Unsupported) as e:
         return "mp4 stitch cannot read (%s)" % (str(e)[:80] or type(e).__name__)
+    finally:
+        m.f.close()
+
+
+def audio_spans(path, lo, hi, proven=None):
+    """[(offset, size)] of the sound samples inside [lo, hi) whose codec the rebuild makes again: they are punched
+    with no bytes kept (a hash each)"""
+    proven = mp4audio.PROVEN if proven is None else proven
+    m = Mp4Layout(path)
+    try:
+        return sorted((o, n) for t in m.atracks.values() if t["key"] in proven
+                      for o, n in zip(t["offs"], t["sizes"]) if lo <= o < hi)
     finally:
         m.f.close()
 
@@ -1363,7 +1401,13 @@ def _plan(orig, a, rep, work):
         fts = [(frame_types(orig, list(range(x["s"], x["e"]))), x) for x in ivs]
         qsv = (max(_longest_run(ty) for (_r, ty), _x in fts),
                max(_reorder([rank[i] for i in range(x["s"], x["e"])]) for (rank, _t), x in fts))
+    daud = mp4audio.donor_streams(orig.atracks, rstreams) if kept.hashes else {}
+    for t in orig.atracks.values():  # sound of codecs mp4audio makes was punched with a hash each
+        i = bisect.bisect_left(t["offs"], a.at)
+        if i < len(t["offs"]) and t["offs"][i] in kept.hashes:
+            t["clk"] = mp4audio.audio_clock(src, t, i)
     return SimpleNamespace(
+        donor_audio=daud, voff_a=off,
         mp4=True, gpu=gpu, qsv=qsv, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
         chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
@@ -1382,16 +1426,17 @@ def build_chunk(S, c):
     with cf.ThreadPoolExecutor(JOBS) as ex:
         got = list(ex.map(lambda g: _encode_gop(S, g), gs))
     lo, hi = S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
+    aud = mp4audio.rebuild(S, lo, hi) if S.kept.hashes else {}
     out, p = [], lo
     for g, (pay, _r) in zip(gs, got):
         for k, data in zip(range(S.ivs[g]["s"], S.ivs[g]["e"]), pay):
             o = S.orig.offs[k]
             if o > p:
-                out.append(S.kept.read(p, o))
+                out.append(S.kept.read(p, o, aud))
             out.append(data)
             p = o + len(data)
     if hi > p:
-        out.append(S.kept.read(p, hi))
+        out.append(S.kept.read(p, hi, aud))
     blob = b"".join(out)
     if len(blob) != hi - lo:
         raise sx.ToolError("rebuilt chunk is %d bytes, expected %d" % (len(blob), hi - lo))
