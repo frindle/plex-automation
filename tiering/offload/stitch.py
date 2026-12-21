@@ -1097,8 +1097,8 @@ def junction_at_b(codec, nal_len, after_video, h264=None):
     if codec == "V_MPEG2":
         from . import mpeg2
         return mpeg2.junction(after_video)
-    if codec == "V_AV1":  # a block is one shown frame, in display order: none after B shows before it
-        why = av1_key_why(d0)
+    if codec in ("V_AV1", "V_VP9"):  # a block is one shown frame, in display order: none after B shows before it
+        why = av1_key_why(d0) if codec == "V_AV1" else vp9_key_why(d0)
         return [], [], [], why and "the picture at the end of the gap is " + why
     cls = nal_class(codec, first_picture_nal(codec, d0, nal_len))
     lead = []
@@ -3024,6 +3024,185 @@ def av1_blockers(m, vt):
     return why and "no AV1 encoder here writes its sequence header (%s)" % why
 
 
+# ---------------------------------------------------------------- VP9: superframes and the key frame header
+
+VP9_ENCS = ("vp9_qsv",)
+VP9_PROVEN = False  # shortcut: the GPU lab (rebuild, packet times, Plex frames, HDR tags, SSIM) has not run; set True when it passes
+# a key frame's fields that make the picture a decoder sets up: the stretch's key frames say the same as the original's
+VP9_SAME = ("profile", "bit_depth", "ss", "w", "h", "render")
+_VP9_FIT: dict = {}  # (w, h, pix_fmt, encoder) -> why its key frame is not the original's picture format, or None
+
+
+def vp9_frames(data: bytes) -> list:
+    """[(offset, frame)] of a Matroska VP9 block: the frames of its superframe (VP9 annex B) or the block as one.
+    ValueError when the index does not add up. Hidden frames (alt-ref) share a block with the frame shown after them"""
+    n, mag = (data[-1] & 7) + 1, (data[-1] >> 3 & 3) + 1  # IndexError when empty
+    cut = len(data) - 2 - mag * n
+    if data[-1] & 0xE0 != 0xC0 or cut < 0 or data[cut] != data[-1]:
+        return [(0, data)]  # no index: the last byte is picture data that looks like its marker, or not one
+    sizes = [int.from_bytes(data[cut + 1 + mag * i:cut + 1 + mag * (i + 1)], "little") for i in range(n)]
+    if sum(sizes) != cut:
+        raise ValueError("VP9 superframe index does not match its block")
+    offs = [sum(sizes[:i]) for i in range(n)]
+    return [(o, data[o:o + k]) for o, k in zip(offs, sizes) if k]
+
+
+def vp9_header(f: bytes) -> dict:
+    """the uncompressed header of one VP9 frame (spec 6.2) as far as it says what picture a decoder sets up: profile,
+    key, show, intra_only; a key frame also bit_depth, color_space, color_range, ss (x, y), w, h,
+    render and cs_bit (the bit where color_space starts). ValueError when it does not read"""
+    r = Bits(f)
+    try:
+        if r.u(2) != 2:
+            raise ValueError("not a VP9 frame")
+        lo = r.u(1)
+        h = {"profile": r.u(1) << 1 | lo, "key": False, "show": True, "intra_only": False}
+        if h["profile"] == 3:
+            r.u(1)
+        if r.u(1):  # show_existing_frame
+            return h
+        h["key"], h["show"] = not r.u(1), bool(r.u(1))
+        r.u(1)  # error_resilient_mode
+        if not h["key"]:
+            h["intra_only"] = not h["show"] and bool(r.u(1))
+            return h
+        if r.u(24) != 0x498342:
+            raise ValueError("VP9 key frame without its sync code")
+        h["bit_depth"] = (12 if r.u(1) else 10) if h["profile"] >= 2 else 8
+        h["cs_bit"], h["color_space"] = r.i, r.u(3)
+        h["color_range"], h["ss"] = (1, (0, 0)) if h["color_space"] == 7 else (r.u(1), (1, 1))
+        if h["profile"] & 1:
+            if h["color_space"] != 7:
+                h["ss"] = (r.u(1), r.u(1))
+            r.u(1)
+        h["w"], h["h"] = r.u(16) + 1, r.u(16) + 1
+        h["render"] = (r.u(16) + 1, r.u(16) + 1) if r.u(1) else (h["w"], h["h"])
+    except IndexError:
+        raise ValueError("VP9 frame is cut short") from None
+    return h
+
+
+def vp9_key_why(data: bytes):
+    """None when the block starts with a key frame that shows itself (it refreshes every reference slot and resets
+    the probability contexts: a decoder may start there, whatever came before), else what it starts with"""
+    try:
+        h = vp9_header(vp9_frames(data)[0][1])
+    except (ValueError, IndexError):
+        return "unreadable"
+    return None if h["key"] and h["show"] else "a hidden key frame" if h["key"] else "not a key frame"
+
+
+def vp9_pix_fmt(f: dict) -> str:
+    return "yuv420p" if f["bit_depth"] == 8 else "yuv420p%dle" % f["bit_depth"]
+
+
+def _put_bits(b: bytearray, at: int, n: int, v: int):
+    for i in range(n):
+        s = 7 - ((at + i) & 7)
+        b[(at + i) >> 3] = b[(at + i) >> 3] & ~(1 << s) | (v >> (n - 1 - i) & 1) << s
+
+
+def vp9_check(of: dict, data: bytes, key=None):
+    """(block, why) of a block of our encode: why lists what keeps it from playing as the original's picture (a key
+    frame in another format, a block that does not show one picture, an intra-only frame); block is data with each
+    key frame's colour space and range set to of's. The two fields cost no bit more or less, and nothing in the
+    decoding reads them but RGB, so a stretch says the same as the original at its key frames"""
+    out, shown, why = bytearray(data), 0, []
+    try:
+        fr = vp9_frames(data)
+        for i, (o, f) in enumerate(fr):
+            h = vp9_header(f)
+            shown += h["show"]
+            if h["intra_only"]:
+                why.append("an intra-only frame")
+            if i == 0 and key is not None and h["key"] != key:
+                why.append("a key frame flag that does not match the frame")
+            if h["key"]:
+                why += [k for k in VP9_SAME if h[k] != of[k]] + ["RGB"] * (7 in (h["color_space"], of["color_space"]))
+                if not why:
+                    _put_bits(out, 8 * o + h["cs_bit"], 3, of["color_space"])
+                    _put_bits(out, 8 * o + h["cs_bit"] + 3, 1, of["color_range"])
+    except (ValueError, IndexError) as e:
+        why.append(str(e) or "unreadable")
+    if shown != 1:
+        why.append("%d pictures shown by one block" % shown)
+    return bytes(out), why
+
+
+def vp9_gpu_encs(pf: str) -> list:
+    return [e for e in VP9_ENCS if qsv_on() and gpu_opens(e, pf)]
+
+
+def vp9_fit(v, tmp, run=None):
+    """None once v["enc"] writes a key frame in the picture format of v["vp9"] (vp9_header fields of the original's), as a
+    3-frame encode of a blank picture of v's size shows; else why not (an odd size the encoder rejects, a format it
+    does not write)"""
+    run = run or globals()["run"]
+    key = (v["w"], v["h"], v["pix_fmt"], v["enc"], tuple(v["vp9"][k] for k in VP9_SAME) + (7 == v["vp9"]["color_space"],))
+    if key not in _VP9_FIT:
+        out = tmp("vp9_probe.mkv")
+        tags = ":".join("%s=%s" % (n, v[k]) for n, k in (("color_primaries", "primaries"), ("color_trc", "trc"),
+                                                          ("colorspace", "space"), ("range", "range"))
+                        if v.get(k) not in (None, "unknown"))
+        try:
+            run(video_cmd(dict(v, pre_vf=None, post_vf=None, fit=None),
+                          ["-f", "lavfi", "-i", "color=s=%dx%d:r=%s" % (v["w"], v["h"], v["fps"])
+                           + (",setparams=" + tags if tags else "")], 0, 1.0, 2e6, 4e6, 4e6, [], out, frames=3))
+            m, pk = read_stream(out)
+            m.f.close()
+            _bl, w = vp9_check(v["vp9"], pk[0][3], True)
+            _VP9_FIT[key] = ", ".join(w) or None
+        except (ToolError, OSError) as e:  # the encoder refused the picture, or the GPU is busy
+            return "the encode failed: %s" % str(e)[-120:]
+        except IndexError:
+            return "nothing encoded"
+        finally:
+            _rm_quiet(out)
+    return _VP9_FIT[key]
+
+
+def vp9_blockers(m, vt):
+    """why no stretch of this file's VP9 picture could be rebuilt, or None: read off the key frames at its first
+    two cue points (a stub keeps them), then what the GPU's VP9 encoder writes for a blank picture of its size"""
+    if not VP9_PROVEN:
+        return "VP9 rebuild is not proved on this GPU yet (lab pending)"
+    fs = []
+    try:
+        for _t, pos in m.vcues()[:2]:
+            d = next(d for _p, _e, _ts, bl in m.clusters(pos, pos + 1) for tr, _t2, _k, d, _du in bl if tr == vt["number"])
+            if why := vp9_key_why(d):
+                return "VP9 cue point is " + why
+            fs.append(vp9_header(vp9_frames(d)[0][1]))
+    except (StopIteration, ValueError, IndexError, OSError):
+        return "VP9 key frame cannot be read"
+    f = fs[0]
+    if any(vp9_same_why(f, g) for g in fs[1:]):
+        return "VP9 changes its picture format between key frames"
+    if why := vp9_blocker_why(f, vt):
+        return why
+    pf = vp9_pix_fmt(f)
+    if not (encs := vp9_gpu_encs(pf)):
+        return "no GPU encoder opens vp9 %s (%s)" % (pf, CPU_OFF if not cpu_encode() else "a VP9 rebuild has no CPU encoder")
+    v = dict(w=vt["w"], h=vt["h"], fps=24, hdr={}, vp9=f, pix_fmt=pf, enc=encs[0], range="pc" if f["color_range"] else "tv")
+    with tempfile.TemporaryDirectory() as d:
+        why = vp9_fit(v, lambda n: os.path.join(d, n))
+    return why and "no VP9 encoder here writes this picture (%s)" % why
+
+
+def vp9_blocker_why(f: dict, vt):
+    """why a key frame's picture (vp9_header fields) cannot be rebuilt, or None"""
+    if f["profile"] not in (0, 2) or f["bit_depth"] == 12 or f["ss"] != (1, 1) or f["color_space"] == 7:
+        return "VP9 profile %d, %d-bit, chroma %d%d%s: Quick Sync writes profile 0 and 2 4:2:0 only" % (
+            f["profile"], f["bit_depth"], *f["ss"], ", RGB" * (f["color_space"] == 7))
+    if (f["w"], f["h"]) != (vt["w"], vt["h"]):
+        return "VP9 key frame size %dx%d is not the track's %dx%d" % (f["w"], f["h"], vt["w"], vt["h"])
+    return None
+
+
+def vp9_same_why(a: dict, b: dict) -> list:
+    return [k for k in VP9_SAME + ("color_space", "color_range") if a[k] != b[k]]
+
+
 # ---------------------------------------------------------------- ffmpeg helpers
 
 def run(cmd, check=True, timeout=None):
@@ -3339,6 +3518,8 @@ def _mkv_gpu_blocker(vt, only_qsv=False):
         return None
     if vt["codec"] == "V_MPEG2":  # Quick Sync's mpeg2_qsv only (4:2:0, which mpeg2.blockers has checked)
         return None if qsv_on() and gpu_opens("mpeg2_qsv", "yuv420p") else "no GPU encoder opens mpeg2 yuv420p (%s)" % CPU_OFF
+    if vt["codec"] == "V_VP9":
+        return None  # vp9_blockers reads the key frame's depth and chroma
     avc = vt["codec"] == "V_MPEG4/ISO/AVC"
     nals = parse_cp(vt["codec"], vt["private"] or b"")["nals"]
     sps = next((n for n in nals if n and ((n[0] & 0x1F) == 7 if avc else (n[0] >> 1) & 0x3F == 33)), None)
@@ -3399,7 +3580,7 @@ def rebuild_blockers(path):
             return "0 video tracks"
         if vt[0]["codec"] == "V_MS/VFW/FOURCC" and vt[0]["private"][16:20].upper() in _VC1_TAGS:
             return VC1_WHY
-        if vt[0]["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1", "V_MPEG2"):
+        if vt[0]["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1", "V_MPEG2", "V_VP9"):
             return "video codec %s" % vt[0]["codec"]
         if vt[0]["codec"] == "V_MPEG2":  # no software path: the GPU's encoder or nothing, whatever TIERING_CPU_ENCODE says
             from . import mpeg2
@@ -3428,7 +3609,7 @@ def rebuild_blockers(path):
             return "Dolby Vision profile 7 with a full enhancement layer (FEL): its residual cannot be rebuilt on the GPU"
         if vt[0]["codec"] == "V_MPEGH/ISO/HEVC" and (why := hevc_il_blocker(m, vt[0])):  # ilprobe reads the first video track
             return why
-        return av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else None
+        return av1_blockers(m, vt[0]) if vt[0]["codec"] == "V_AV1" else vp9_blockers(m, vt[0]) if vt[0]["codec"] == "V_VP9" else None
     finally:
         m.f.close()
 
@@ -3630,6 +3811,8 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
               "-aom-params", ":".join(av1_params(v))]
     elif v["enc"] == "mpeg2_qsv":  # P pictures only: the display order is the decode order (mpeg2.fix); no adaptive_i/b options
         a += ["-preset", "veryfast", "-bf", "0"]
+    elif v["enc"] == "vp9_qsv":  # no B pictures: a hidden frame, if it writes one, is merged with the shown one after it
+        a += ["-preset", "veryfast", "-bf", "0", "-bsf:v", "vp9_superframe"]
     elif qsv:  # v["nvenc"] holds the QSV_SHARE entry of the GPU's encoder, whichever it is
         a += (qsv_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "veryfast"] + (
             ["-bf", str(v["bf"])] if v.get("bf") is not None else [])) + ["-adaptive_i", "0", "-adaptive_b", "0"]
@@ -3962,8 +4145,8 @@ def loses_text(kind, t, prof, v=None, hdr=None):
             out.append("encode: HDR10+ dynamic metadata missing in gap")
         if hdr and hdr.get("cc"):
             out.append("encode: closed captions (A/53 SEI) missing in gap")
-        # AV1 keeps them: every rebuilt key frame carries the original's metadata OBUs
-        if v and v["enc"] not in ("libx264", "libx265") + AV1_ENCS and hdr and (hdr["master"] or hdr["cll"]):
+        # AV1 keeps them: every rebuilt key frame carries the original's metadata OBUs; VP9's are the container's
+        if v and v["enc"] not in ("libx264", "libx265") + AV1_ENCS + VP9_ENCS and hdr and (hdr["master"] or hdr["cll"]):
             out.append("encode: HDR10 static metadata not passed to this encoder")
     elif kind == 2:
         p = (prof or "")
@@ -4405,7 +4588,7 @@ def plan(a, rep, work):
     secs = lambda t: t * sc / NS  # noqa: E731
     otr = sorted(orig.tracks.values(), key=lambda t: t["number"])
     vt = next((t for t in otr if t["type"] == 1), None)
-    if vt is None or vt["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1", "V_MPEG2"):
+    if vt is None or vt["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1", "V_MPEG2", "V_VP9"):
         raise Unsupported("video codec %s" % (vt or {}).get("codec"))
     vcues = orig.vcues()
     if getattr(a, "at", None) is not None:
@@ -4615,17 +4798,19 @@ def plan(a, rep, work):
     N = len(target)
     rep["video_target"] = {"frames": N, "lead_at_A": sum(1 for t in ovid if t < ivt[0]), "rasl_dropped_at_B": len(dropped),
                            "radl_kept_at_B": len(kept_lead)}
-    enc, av1, mp2 = a.video_encoder, vt["codec"] == "V_AV1", vt["codec"] == "V_MPEG2"
-    if enc == "auto" and (not cpu_encode() or mp2):  # the GPU encoder of the codec's family that opened, if any
-        fam = "av1" if av1 else "mpeg2" if mp2 else "h264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "hevc"
+    enc, av1, mp2, vp9 = a.video_encoder, vt["codec"] == "V_AV1", vt["codec"] == "V_MPEG2", vt["codec"] == "V_VP9"
+    if enc == "auto" and (not cpu_encode() or mp2 or vp9):  # the GPU encoder of the codec's family that opened, if any
+        fam = "av1" if av1 else "mpeg2" if mp2 else "vp9" if vp9 else "h264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "hevc"
         enc = next((g for g in getattr(a, "video_gpus", None) or () if g.startswith(fam + "_")), "")
     if is_cpu_enc(enc) and not cpu_encode() and enc != "auto":
         raise OrigRefuse(CPU_OFF + (": no GPU encoder is open" if not enc else ""))
+    if vp9 and enc not in VP9_ENCS:
+        raise OrigRefuse("no GPU encoder for VP9 is open (a VP9 rebuild has no CPU encoder)")
     if enc == "auto":
         enc = "libsvtav1" if av1 else "libx264" if vt["codec"] == "V_MPEG4/ISO/AVC" else "libx265"
     if mp2 != (enc == "mpeg2_qsv"):  # shortcut: no software MPEG-2 encode (CPU video rule), no mpeg2_vaapi path
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
-    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc", "h264_qsv")) and not mp2 or av1 != (enc in AV1_ENCS):
+    if (vt["codec"] == "V_MPEG4/ISO/AVC") != (enc in ("libx264", "h264_nvenc", "h264_qsv")) and not mp2 or av1 != (enc in AV1_ENCS) or vp9 != (enc in VP9_ENCS):
         raise Refuse("encoder %s does not match %s" % (enc, vt["codec"]))
     if enc == "h264_qsv" and fake_il_order(h264_sps_info(next((n for n in pv["nals"] if n and n[0] & 0x1F == 7), b"\0\0\0\0")),
                                            ovs.get("field_order")) is not None:
@@ -4867,6 +5052,21 @@ def plan(a, rep, work):
             else:
                 strat[vtn]["notes"].append("the original's sequence header (%s%s)" % (
                     by, ", frame headers rewritten: %s" % ", ".join(AV1_FIXED[k] for k in v["av1_ed"]) if v["av1_ed"] else ""))
+        elif vp9:
+            # no parameter sets: the stretch's key frames carry the picture format, set to the original's (vp9_check); what
+            # the original's key frame at B says is read here, the lost one at A cannot be
+            if not after_v:
+                raise OrigRefuse("no key frame after the stretch to read the VP9 picture format from")
+            try:
+                v["vp9"] = vp9_header(vp9_frames(after_v[0][1])[0][1])
+            except (ValueError, IndexError) as e:
+                raise OrigRefuse("VP9 key frame cannot be read: %s" % e) from None
+            v["pix_fmt"] = vp9_pix_fmt(v["vp9"])
+            if why := vp9_blocker_why(v["vp9"], vt):
+                raise OrigRefuse(why)
+            if why := vp9_fit(v, tmp):  # a failed encode (a busy GPU) may pass; a picture the encoder does not write does not
+                raise (Unsupported if "the encode failed" in why else OrigRefuse)("no VP9 encoder here writes the original's picture (%s)" % why)
+            keep_ps, ps_est = b"", 0
         elif enc != "libx264" and not mp2:  # MPEG-2 has no parameter sets: every key frame brings its own sequence header
             pid = pick_ps_ids(vt["codec"], pv["nals"])
         if enc in ("libx265", "hevc_nvenc", "hevc_qsv"):
@@ -5358,6 +5558,15 @@ def vpackets(S, path, slots):
     if S.vt["codec"] == "V_MPEG2":
         from . import mpeg2
         return mpeg2.fix([(ts_, key, data) for tr, ts_, key, data, _d in pk if tr == m2.vtrack], slots, S.v["m2"]["o"], S.v["m2"])
+    if S.vt["codec"] == "V_VP9":
+        vs = []
+        for tr, ts_, key, data, _d in pk:
+            if tr == m2.vtrack:
+                data, why = vp9_check(S.v["vp9"], data, key)
+                if why:
+                    raise ToolError("our VP9 block at %.3f s: %s" % (ts_, ", ".join(why)))
+                vs.append((ts_, key, data))
+        return [(nt, key, data) for nt, (_t, key, data) in zip(retime([round(x[0] * 1e6) for x in vs], slots), vs)]
     ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
     il = getattr(S, "v", {}).get("fake_il")
     conv = lambda data: convert_nal_length(data, ours["nal_len"], S.nal_len)  # noqa: E731
@@ -5649,7 +5858,7 @@ def prove(a, rep):
     for _p, _e, _ts, blocks in orig.clusters(B, B + 1):
         for tr, _t, _k, data, _d in blocks:
             if tr == vtn:
-                t_b = None if vt["codec"] == "V_AV1" else first_picture_nal(vt["codec"], data, nal_len)
+                t_b = None if vt["codec"] in ("V_AV1", "V_VP9") else first_picture_nal(vt["codec"], data, nal_len)
                 break
     for n, s in strat.items():
         s.setdefault("loses", [])
@@ -5799,7 +6008,7 @@ def main(argv=None):
     ap.add_argument("--lost", action="store_true", help="the original's bytes inside the gap cannot be read")
     ap.add_argument("--synth-lost", action="store_true",
                     help="proof of --lost: build from a copy with the gap zeroed, check against the real original")
-    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc", "hevc_qsv", "h264_qsv", "mpeg2_qsv", *AV1_ENCS])
+    ap.add_argument("--video-encoder", default="auto", choices=["auto", "libx264", "libx265", "hevc_nvenc", "h264_nvenc", "hevc_qsv", "h264_qsv", "mpeg2_qsv", *AV1_ENCS, *VP9_ENCS])
     a = ap.parse_args(argv)
     if a.synth_copy and a.synth_shift is None:
         ap.error("--synth-copy needs --synth-shift")
