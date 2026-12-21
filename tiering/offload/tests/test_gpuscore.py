@@ -30,8 +30,8 @@ def test_reduce_identical_and_known_mse():
 
 
 def test_partial_regions_weighted_by_block_count():
-    g = gs.Geo(1920, 1080)  # 1080 = 16.875 x 64: the bottom row of regions has 1 block row of 8, not 8
-    assert g.nb[0][0] == 64 and g.nb[-1][0] == 8 and g.nt == 240 * 135
+    g = gs.Geo(1920, 1080)  # 1080 = 16.875 x 64: the bottom region row has 7 of 8 block rows
+    assert g.nb[0][0] == 64 and g.nb[-1][0] == 56 and g.nt == 240 * 135
 
 
 def test_block_reference():

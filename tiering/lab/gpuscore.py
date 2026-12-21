@@ -127,11 +127,11 @@ def packet_times(f, ss, t):
     return sorted(round(float(x.split(",")[0]), 3) for x in r.stdout.split() if x.split(",")[0] not in ("", "N/A") and ss - 1e-6 <= float(x.split(",")[0]) < ss + t - 1e-6)
 
 
-def decoded_times(f, ss, t, tmp="/tmp/dec.err"):
+def decoded_times(f, ss, t, extra=(), tmp="/tmp/dec.err"):
     """pts of every frame the GPU decoder delivers for [ss, ss+t) (showinfo, nothing downloaded) and the CPU seconds"""
     c0 = cpu()
     with open(tmp, "w") as err:
-        subprocess.run(["ffmpeg", "-nostdin", "-nostats", "-v", "info", "-init_hw_device", "vaapi=va:" + render_node(), *HW, "-ss", str(ss), "-t", str(t), "-i", f, "-map", "0:v:0", "-vf", "showinfo", "-fps_mode", "passthrough", "-f", "null", "-"], stderr=err)
+        subprocess.run(["ffmpeg", "-nostdin", "-nostats", "-v", "info", "-init_hw_device", "vaapi=va:" + render_node(), *HW, *extra, "-ss", str(ss), "-t", str(t), "-i", f, "-map", "0:v:0", "-vf", "showinfo", "-fps_mode", "passthrough", "-f", "null", "-"], stderr=err)
     out = []
     for ln in open(tmp):
         if "Parsed_showinfo" in ln and " pts_time:" in ln:
@@ -139,22 +139,22 @@ def decoded_times(f, ss, t, tmp="/tmp/dec.err"):
     return out, cpu() - c0
 
 
-def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False, tmp="/tmp/score.err"):
+def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False, derive=True, extra=(), tmp="/tmp/score.err"):
     """score file a against file b over [ss, ss+t) (b starts at ss_b, default ss). Returns (frames, cpu_s, rc, err_tail)
     where frames is [(pts_a, pts_b, ssim, mse)]. mode "map" maps VA-API frames to OpenCL on the GPU (zero copy), "copy"
     moves them through RAM (slow on the CPU, only for comparison). Both sides pass scale_vaapi, which gives the kernel
-    frames from one fixed surface pool even when the stream's parameter sets change (pool=False drops it). rebase=True
+    frames from one fixed surface pool even when the stream's parameter sets change (pool=False drops it). derive=False maps to the filter device instead of deriving one. rebase=True
     restarts each side's pts at 0 (setpts=PTS-STARTPTS, what lab 2727 did); the default keeps container times."""
     ss_b = ss if ss_b is None else ss_b
     g = geo or Geo(*probe(a)[:2])
     pix = "p010" if "10" in probe(a)[3] else "nv12"
-    mp = "hwmap=derive_device=opencl:mode=read" if mode == "map" else "hwdownload,format=%s,hwupload" % ("p010le" if pix == "p010" else pix)
+    mp = ("hwmap=derive_device=opencl:mode=read" if derive else "hwmap=mode=read") if mode == "map" else "hwdownload,format=%s,hwupload" % ("p010le" if pix == "p010" else pix)
     mp = ("scale_vaapi=format=%s," % pix if pool else "") + mp
     rb = "setpts=PTS-STARTPTS," if rebase else ""
     graph = ("[0:v:0]showinfo@a,%s%s[a];[1:v:0]showinfo@b,%s%s[b];[a][b]program_opencl=source=/tmp/m.cl:kernel=m:inputs=2:size=%dx%d:shortest=1,hwdownload,format=p010le[o]" % (rb, mp, rb, mp, g.fw, g.fh))
     open("/tmp/m.cl", "w").write(KERNEL)
     cmd = ["ffmpeg", "-nostdin", "-nostats", "-v", "info", "-init_hw_device", "vaapi=va:" + render_node(), "-init_hw_device", "opencl=ocl@va", "-filter_hw_device", "ocl",
-           *HW, "-reinit_filter", "0", "-ss", str(ss), "-t", str(t), "-i", a, *HW, "-reinit_filter", "0", "-ss", str(ss_b), "-t", str(t), "-i", b,
+           *HW, "-reinit_filter", "0", *extra, "-ss", str(ss), "-t", str(t), "-i", a, *HW, "-reinit_filter", "0", *extra, "-ss", str(ss_b), "-t", str(t), "-i", b,
            "-filter_complex", graph, "-map", "[o]", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"]
     c0 = cpu()
     err = open(tmp, "w+")
