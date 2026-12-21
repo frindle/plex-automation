@@ -183,3 +183,13 @@ def test_no_clean_frame_within_the_cap_refuses(monkeypatch):
     # and no encoded audio before the seam to decode against
     k, why = st.fdk_seam(_t(), [], orig, "d")
     assert k is None and "no encoded audio" in why
+
+
+def test_pcm_agrees_looks_only_at_the_frames_both_decodes_share():
+    from array import array
+    fl = 4
+    same = array("h", [5, 6, 7, 8] * 10)
+    a = array("h", [1] * 20) + same  # other frames before the shared stretch
+    b = array("h", [900] * 20) + same
+    assert not st.pcm_agrees(a, b, fl)
+    assert st.pcm_agrees(a, b, fl, last=8)

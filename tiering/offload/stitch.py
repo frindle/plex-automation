@@ -3834,11 +3834,12 @@ def aac_pcm(t, frames, tmpdir):
     return a, errs + (["exit %d" % r.returncode] if r.returncode else [])
 
 
-def pcm_agrees(a, b, fl, skip=3, tol=0.005):
+def pcm_agrees(a, b, fl, last=None, skip=3, tol=0.005):
     """whether two decodes ending in the same frames (fl samples each) agree from their skip-th frame on, to tol of the
     frame's rms (and a few steps of rounding): two decoders that started from other histories agree only where
-    their state no longer matters"""
+    their state no longer matters; only the last `last` frames are compared (the rest were not the same frames)"""
     n = min(len(a), len(b)) // fl
+    n = min(n, last or n)
     if n - skip < 4:
         return False
     a, b = a[len(a) - n * fl:], b[len(b) - n * fl:]
@@ -3875,7 +3876,7 @@ def fdk_seam(t, enc, orig, tmpdir):
             trail += "E"
             continue
         b, e2 = aac_pcm(t, [enc[i - SEAM_SHIFT] for i in pre] + win, tmpdir)
-        if not e2 and pcm_agrees(a, b, fl):
+        if not e2 and pcm_agrees(a, b, fl, len(win)):
             return j, None
         trail += "D" if not e2 else "e"
         bad["differs" if not e2 else "errors"] += 1
