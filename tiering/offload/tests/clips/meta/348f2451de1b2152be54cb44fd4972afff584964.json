@@ -1,0 +1,45 @@
+{
+ "argv": [
+  "ffmpeg",
+  "-nostdin",
+  "-y",
+  "-v",
+  "error",
+  "-f",
+  "lavfi",
+  "-i",
+  "testsrc2=s=320x180:r=24:d=18",
+  "-f",
+  "lavfi",
+  "-i",
+  "anoisesrc=d=18:c=white:r=48000:seed=7,volume='0.05+0.95*lt(mod(t*t,3),1)':eval=frame",
+  "-vf",
+  "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+  "-pix_fmt",
+  "yuv420p10le",
+  "-c:v",
+  "libsvtav1",
+  "-preset",
+  "6",
+  "-crf",
+  "30",
+  "-g",
+  "24",
+  "-svtav1-params",
+  "mastering-display=G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)L(1000,0.005):content-light=1000,400",
+  "-c:a",
+  "ac3",
+  "-b:a",
+  "96k",
+  "{OUT0}.mkv"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": "fe8eef47bd98b2d94f802783e9232448d4ccd1a3604aaf28bcf78b6d8a913d61",
+ "outs": [
+  [
+   "{OUT0}.mkv",
+   "6b7b3053623739d9b0e2395215587bbfc1bbefe64e30d9b96902fca864cf3aeb"
+  ]
+ ]
+}

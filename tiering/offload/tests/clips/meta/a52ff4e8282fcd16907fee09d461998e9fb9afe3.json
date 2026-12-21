@@ -1,0 +1,49 @@
+{
+ "argv": [
+  "x265",
+  "--input",
+  "-",
+  "--y4m",
+  "--qpfile",
+  "{IN:cf3ea30844c8ba71713ad78d7c4dd6965193db7b28f1c2707cad6206ae74e2f5}.qp",
+  "--qp",
+  "26",
+  "--aud",
+  "--bframes",
+  "4",
+  "--b-adapt",
+  "0",
+  "--preset",
+  "superfast",
+  "-o",
+  "{OUT0}.hevc",
+  "--range",
+  "limited",
+  "--sar",
+  "1:1",
+  "--output-depth",
+  "10",
+  "--keyint",
+  "-1",
+  "--no-scenecut",
+  "--no-open-gop",
+  "--b-pyramid",
+  "--rc-lookahead",
+  "20",
+  "--log-level",
+  "error",
+  "--pools",
+  "N",
+  "--frame-threads",
+  "4"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": "fdcc6ef99e7e6c95eaac1fdd0e5d2b1cca1328f7bb20721970dd1f3f32c116e1",
+ "outs": [
+  [
+   "{OUT0}.hevc",
+   "f7bec89395f12fa1624eacc609af81c52eef9a5cbd45635ac492a9841460738c"
+  ]
+ ]
+}

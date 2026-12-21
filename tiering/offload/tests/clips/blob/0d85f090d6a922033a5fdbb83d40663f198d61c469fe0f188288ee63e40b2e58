@@ -1,0 +1,26 @@
+pkt 0 pts 0 type I q 5 size 3691
+pkt 1 pts 3 type P q 7 size 963
+pkt 2 pts 1 type B q 21 size 148
+pkt 3 pts 2 type B q 12 size 267
+pkt 4 pts 6 type P q 7 size 1274
+pkt 5 pts 4 type B q 13 size 236
+pkt 6 pts 5 type B q 14 size 232
+pkt 7 pts 9 type P q 8 size 982
+pkt 8 pts 7 type B q 9 size 393
+pkt 9 pts 8 type B q 9 size 483
+pkt 10 pts 12 type P q 8 size 946
+pkt 11 pts 10 type B q 9 size 342
+pkt 12 pts 11 type B q 9 size 350
+pkt 13 pts 15 type P q 8 size 1047
+pkt 14 pts 13 type B q 13 size 221
+pkt 15 pts 14 type B q 12 size 244
+pkt 16 pts 18 type P q 8 size 905
+pkt 17 pts 16 type B q 15 size 250
+pkt 18 pts 17 type B q 18 size 191
+pkt 19 pts 21 type P q 8 size 1100
+pkt 20 pts 19 type B q 9 size 390
+pkt 21 pts 20 type B q 12 size 297
+pkt 22 pts 24 type P q 9 size 1145
+pkt 23 pts 22 type B q 11 size 386
+pkt 24 pts 23 type B q 13 size 313
+summary: frames_in 25 ctl 25 packets 25 bytes 16796 max_b_frames 2

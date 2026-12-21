@@ -1,0 +1,22 @@
+{
+ "argv": [
+  "vopenc",
+  "{IN:ee203945e307d5e7e392c7bc1321f72f199fe0c8b60a7d77524b80a0dc73ee2e}.ctl",
+  "{OUT0}.vop",
+  "bf=0",
+  "tb=25/1",
+  "flags=+bitexact",
+  "vtag=XVID",
+  "mbd=2",
+  "mpv_flags=+mv0+skip_rd"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": "89357da93c228b5c6115ec7fbd7f8be99c8edfb9fa71ce2c578026b33390b7ca",
+ "outs": [
+  [
+   "{OUT0}.vop",
+   "05085a6c77f7fc7b9b0e85aff2a43e843b41ddcf79b0144e503ca9893ee5c44c"
+  ]
+ ]
+}
