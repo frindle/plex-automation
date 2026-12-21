@@ -611,7 +611,9 @@ def test_an_av1_original_no_encoder_here_matches_gets_a_stretch_under_a_header_o
     heads = [[(ob, pl) for t, ob, pl in st.split_obus(d) if t == 1] for d in keys]
     assert len(keys) == sum(k for _t, k, _d in vo[ia:ib]) and all(len(h) == 1 and d.startswith(h[0][0]) and h[0][0] != seq for h, d in zip(heads, keys))
     assert all(st.av1_seq_why(of, st.av1_seq_fields(h[0][1])) and not st.av1_own_why(of, st.av1_seq_fields(h[0][1])) for h in heads)
-    assert st.av1_own_end_why(at_b) is None and at_b.startswith(seq) and of["color"] == [1, 1, 1]
+    # the original's header has a colour description (librav1e in the tiering image writes our matrix and leaves
+    # primaries and transfer unspecified, 2: [2, 2, 1]; an apt build writes [1, 1, 1])
+    assert st.av1_own_end_why(at_b) is None and at_b.startswith(seq) and of["color"][2] == 1
 
     # the original's frames on both sides decode to the same picture as before, ours to one close to it
     log = str(tmp_path / "psnr.log")
