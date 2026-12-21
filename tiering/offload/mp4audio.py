@@ -398,7 +398,8 @@ def _sxt(t):
 
 @functools.lru_cache(maxsize=16)
 def _he_floor(asc, core, orate, ch):
-    """bytes of the biggest frame fdkaac writes for silence at its lowest rate (a sample below it cannot be fitted), or None
+    """bytes of the biggest frame fdkaac writes for steady noise at HE_LOW (a sample below it may not fit even at the
+    rebuild's last rung: lab 2946's v2 track at 32 kbit/s overshot 180-byte slots that silence's floor let through), or None
     when it cannot encode at all"""
     t = _sxt(dict(asc=asc, core=core, rate=orate, ch=ch))
     info, why = sx.fdk_info(t)
@@ -408,9 +409,10 @@ def _he_floor(asc, core, orate, ch):
         with tempfile.TemporaryDirectory() as d:
             wav, aac = os.path.join(d, "s.wav"), os.path.join(d, "s.aac")
             with FF_LOCK:
-                sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (orate, sx.FDK_LAYOUT[ch]),
-                              "-t", "3", "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "wav", wav], timeout=60)
-                sx._bounded(sx.fdk_cmd(info["profile"], 16000 * ch, wav, aac), "fdkaac", 60, True)
+                sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=%d:c=pink:a=0.2:d=3" % orate,
+                              "-map", "0:a:0", "-vn", "-af", "aformat=channel_layouts=%s" % sx.FDK_LAYOUT[ch], "-c:a", "pcm_s16le",
+                              "-f", "wav", wav], timeout=60)
+                sx._bounded(sx.fdk_cmd(info["profile"], HE_LOW * ch, wav, aac), "fdkaac", 60, True)
             # the first frames carry the SBR header and fill the bit reservoir: the floor is what the steady state needs
             return max(len(f) for f, _k in sx.adts_frames(open(aac, "rb").read())[4:])
     except (sx.ToolError, OSError, ValueError):
@@ -430,6 +432,7 @@ def provable(info, sizes) -> bool:
 
 
 HE_TRIES = 40  # frames a run's end moves back at most to reach one that decodes clean
+HE_LOW = 16000  # bit/s per channel: the lowest rate the HE-AAC rebuild encodes at, where punch()'s floor is measured
 
 
 def _he_hist(t, bps, d):
@@ -439,7 +442,7 @@ def _he_hist(t, bps, d):
     if why:
         return []
     ch = t["ch"]
-    bps = int(min(max(bps, 16000 * ch), 80000 * ch))
+    bps = int(min(max(bps, HE_LOW * ch), 80000 * ch))
     try:
         wav, aac = os.path.join(d, "h%d.wav" % bps), os.path.join(d, "h%d.aac" % bps)
         sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=%d:c=pink:a=0.2:d=3" % t["rate"],
@@ -558,15 +561,16 @@ def make_he(S, t, ds, run, punched, out):
     # the encode starts on the original's frame grid, early enough that the seam test has its history
     m = min(math.ceil(max(0.0, r(run[0]) - (r(run[-1]) + f - sx.SEAM_PRE_S - sx.SEAM_SHIFT * f - 0.1)) / f), int(r(run[0]) / f))
     ss, why = r(run[0]) - m * f, "no rung"
-    for rel in LADDER:
+    low = HE_LOW * t["ch"]  # the last rung is punch()'s floor rate, so a sample at or above the floor fits there
+    for bps in [mean * rel for rel in LADDER] + ([low] if mean * LADDER[-1] > low else []):
         with FF_LOCK, tempfile.TemporaryDirectory() as d:
-            pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, mean * rel, d)
+            pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, bps, d)
             E = [(ss + p[0], p[1]) for p in pk if p[0] >= -0.0005]
             if len(E) < m + n or any(len(E[m + q][1]) > t["sizes"][run[q]] for q in range(n)):
                 over = [(len(E[m + q][1]) - t["sizes"][run[q]], q) for q in range(min(n, len(E) - m))]
                 w_ = max(over) if over else (0, 0)
                 why = ("fdkaac cannot fit a %d-sample run into the original's sample sizes (%d frames of %d at %d %%: worst %d bytes "
-                       "over a %d-byte slot; slots %d-%d)" % (n, sum(o > 0 for o, _q in over), n, rel * 100, w_[0], t["sizes"][run[w_[1]]],
+                       "over a %d-byte slot; slots %d-%d)" % (n, sum(o > 0 for o, _q in over), n, bps * 100 / mean, w_[0], t["sizes"][run[w_[1]]],
                                                               min(t["sizes"][i] for i in run), max(t["sizes"][i] for i in run)))
                 continue
             k = 0

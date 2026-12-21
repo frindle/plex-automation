@@ -351,6 +351,16 @@ def test_he_aac_rebuild_makes_every_frame_the_exact_size_and_never_silence(monke
     assert (r["key"], r["silent"], r["copied"]) == ("heaac", 0, 0)
 
 
+def test_he_aac_last_rung_is_the_floor_rate(monkeypatch):
+    t = _he_track(size=500)  # a high-rate original: the ladder's lowest rung is still above the floor's rate
+    t["sizes"][120] = 190  # at the floor, above what any ladder rung writes
+    calls = _he_fake(monkeypatch)
+    S, _pk = _he_state(t, 100, 160)
+    out = ma.rebuild(S, 0, 10 ** 9)
+    assert calls[-1] == ma.HE_LOW * 2 and len(calls) == len(ma.LADDER) + 1
+    assert all(len(out[t["offs"][i]]) == t["sizes"][i] for i in range(100, 160))
+
+
 def test_he_aac_fdkaac_missing_a_size_is_an_error(monkeypatch):
     t = _he_track()
     _he_fake(monkeypatch, over=10)
