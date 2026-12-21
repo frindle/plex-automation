@@ -288,6 +288,15 @@ def lead_voids(buf, base, track, times):
     return [(ep, VOID) for ep, _t in hit]
 
 
+def seam_voids(buf, base, track, first=0, last=0):
+    """byte patches that void (as lead_voids) the first `first` and the last `last` blocks of track in the clusters of buf
+    (at file offset base). By place in the file, not by tick or bytes: TrueHD units share ms ticks and repeat bytes."""
+    hit = [ep for _cp, _dp, ep, tr, _t in block_index(buf, base) if tr == track]
+    if first + last > len(hit):
+        raise ToolError("a unit at a seam of the track was not found in its cluster")
+    return [(ep, VOID) for ep in hit[:first] + hit[len(hit) - last:]]
+
+
 def _fixed(at, ln, old, new):
     """byte patches that store new in the ln-byte unsigned integer at offset at"""
     if new >= 1 << (8 * ln):
@@ -3463,6 +3472,105 @@ def window_packets(m, t_lo, t_hi, want=None, hashed=False):
     return out
 
 
+FRAME_CODECS = ("A_EAC3", "A_TRUEHD", "A_DTS")  # rung 1b: object / lossless tracks no encoder here can write
+# a frame is a whole number of these samples: the period is snapped to one (stamps round to whole ms, so their mean drifts)
+FRAME_UNIT = {"A_DTS": 32, "A_EAC3": 256}
+TRUEHD_MAJOR = b"\xf8\x72\x6f\xba"
+
+
+def frame_sync(codec, data):
+    """whether a packet decodes on its own: a TrueHD major sync, a DTS frame, an E-AC-3 independent substream first"""
+    if codec == "A_TRUEHD":
+        return data[4:8] == TRUEHD_MAJOR
+    if codec == "A_DTS":
+        return data[:4] == audunits.DTS_SYNC
+    return len(data) > 5 and data[:2] == b"\x0b\x77" and (data[2] >> 6) != 1
+
+
+def frame_donor_ok(t, rt, op, rp):
+    """whether the donor's track is the original's own kind of stream: codec, profile, layout, rate, CodecPrivate"""
+    return bool(op and rp and canon(t["codec"]) in FRAME_CODECS and rt["codec"] == t["codec"] and rt["private"] == t["private"]
+                and all(op.get(k) == rp.get(k) for k in ("codec_name", "profile", "channels", "channel_layout", "sample_rate")))
+
+
+def truehd_timing(data):
+    """the access unit header's 16-bit input timing (bytes 2-3), in samples, wrapping"""
+    return int.from_bytes(data[2:4], "big")
+
+
+def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
+    """The donor's frames for the gap [lo, hi) (seconds on the original's clock), each stamped on the original's own frame grid
+    (the last frame before the gap plus whole frame periods): ([(t, data, dur)], max stamp error s, frame period s).
+    It starts on the first frame that decodes alone. pre: the original's packets before the gap, donor: the donor's, toff:
+    donor time minus original time.
+    TrueHD decodes on state between major syncs, so both seams run on whole units: the run starts on the donor's last major
+    sync at or before the gap's first unit (units before the gap, the original's last ones, are to be voided) and ends on the
+    unit before the original's next major sync (hi is not used). post: the original's packets from the gap's end up to and
+    including that sync. rate: the track's sampling rate, to snap the period to whole FRAME_UNIT samples.
+    The other codecs: the donor's frame nearest the gap's first frame time, then one frame per grid step (each frame to its
+    nearest step lets two whole-ms stamps land on one, lab 2891)."""
+    if len(pre) < 8:
+        raise ToolError("too few frames before the gap to place the donor's on the original's grid")
+    truehd = codec == "A_TRUEHD"
+    w = pre[-400:]
+    # an access unit is 40 samples at 48 kHz; the others: the mean over the window, as ms stamps round (a 10.67 ms DTS frame is 10 or 11)
+    d = 1 / 1200 if truehd else (w[-1][0] - w[0][0]) / (len(w) - 1)
+    if d <= 0:
+        raise ToolError("the original's frames have no period")
+    g0, out, err = pre[-1][0], [], 0.0
+    if truehd:
+        if not post or not frame_sync(codec, post[-1][2]):
+            raise ToolError("no major sync of the original after the gap to end the donor's units on")
+        # units after the last stored one, by index: the stamps (whole ms) can be a unit off, the input timing (samples, wrapping) is not
+        n_b = round((post[0][0] - g0) / d)
+        tm = [truehd_timing(x[2]) for x in pre[-9:]]
+        u = (tm[-1] - tm[-2]) % 65536
+        if u in (40, 80, 160) and all((b - a) % 65536 == u for a, b in zip(tm, tm[1:])):
+            n_b = next((n for n in (n_b, n_b - 1, n_b + 1, n_b - 2, n_b + 2)
+                        if n >= 1 and n * u % 65536 == (truehd_timing(post[0][2]) - tm[-1]) % 65536), n_b)
+        dn = sorted(donor, key=lambda x: x[0])
+        if not dn:
+            raise ToolError("the donor has no frame that decodes alone in the gap")
+        m_a = min(range(len(dn)), key=lambda i: abs(dn[i][0] - toff - g0 - d))  # the donor's unit for the gap's first
+        m_s = next((i for i in range(m_a, -1, -1) if frame_sync(codec, dn[i][2])), None)
+        if m_s is None:
+            raise ToolError("the donor has no major sync at or before the gap")
+        k = m_a - m_s
+        run = dn[m_s:m_s + n_b + len(post) - 2 + k]
+        if len(run) < n_b + len(post) - 2 + k:
+            raise ToolError("the donor ends before the original's next major sync")
+        for i, (t, _k, data, du) in enumerate(run):
+            g = g0 + (1 - k + i) * d
+            err = max(err, abs(g - (t - toff)))
+            out.append((g, data, du if du is not None else d))
+    else:
+        if rate and codec in FRAME_UNIT:
+            u = FRAME_UNIT[codec] / rate
+            d = max(1, round(d / u)) * u
+            # the grid's phase from the whole window, not one stamp rounded to a whole ms: the copy's stamps round as the original's did
+            g0 = statistics.fmean(t - i * d for i, (t, *_r) in enumerate(w)) + (len(w) - 1) * d
+        dn = sorted(donor, key=lambda x: x[0])
+        # lo and hi are frame stamps (whole ticks): the nearest step, not the next, or a frame goes
+        i1 = max(1, round((lo - g0) / d))  # the gap's first frame, in steps after the last stored one
+        n_end = max(i1, round((hi - g0) / d))  # the first frame after the gap
+        j0 = min(range(len(dn)), key=lambda j: abs(dn[j][0] - toff - g0 - i1 * d)) if dn else 0
+        j = next((j for j in range(j0, len(dn)) if frame_sync(codec, dn[j][2])), None)
+        if j is not None:
+            for i, (t, _k, data, du) in enumerate(dn[j:], i1 + j - j0):
+                if i >= n_end:
+                    break
+                g = g0 + i * d
+                err = max(err, abs(g - (t - toff)))
+                out.append((g, data, du if du is not None else d))
+            if out and i1 + j - j0 + len(out) < n_end:
+                raise ToolError("the donor's frames end before the gap does")
+    if not out:
+        raise ToolError("the donor has no frame that decodes alone in the gap")
+    if err > max(d / 2, 0.001) + secs(1) + 1e-6:  # a stamp rounds by up to a tick
+        raise ToolError("the donor's frames sit %.1f ms from the grid, over half a frame (%.1f ms)" % (err * 1000, d * 500))
+    return out, err, d
+
+
 def match_offsets(o_pk, r_pk, guess):
     """offsets (repl - orig) of the original's packets found again, byte for byte, in the replacement"""
     idx = {}
@@ -5148,6 +5256,9 @@ def plan(a, rep, work):
     if voff is None or abs(voff - off) > 0.25:
         rep.setdefault("warnings", []).append("video alignment unusable; using the audio offset for video")
         voff = off
+    # off and voff pair the files' times as ffmpeg's -ss counts them, from each file's start; the original's own (block)
+    # times run its start later, so a seek into the donor for one of them takes it off (lab 2891, 2896: 84 ms)
+    so = _mkv_start(orig)
 
     # ---- per track: choose the replacement track and the strategy
     kept, kept_by = kept_subs(otr, getattr(a, "subs", None), ivs, B)
@@ -5175,7 +5286,8 @@ def plan(a, rep, work):
     copy_pk = {}
     ohash = window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True) if rm else {}
     rhash = window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True) if rm else {}
-    rmap, toffs = {}, {}
+    rmap, toffs, rframes = {}, {}, {}
+    raud = [x for x in rstreams if x.get("codec_type") == "audio"]
     for t in otr:
         n, s = t["number"], strat[t["number"]]
         if n in kept:
@@ -5194,7 +5306,7 @@ def plan(a, rep, work):
         elif t["type"] == 1 and long_gap:
             s["notes"].append("copy not tried: a gap this long is built piece by piece, and a copy needs all of "
                               "its keyframes read first")
-        elif rm and idx < len(rt) and rt[idx]["codec"] == t["codec"] and n in ohash:
+        elif rm and idx < len(rt) and rt[idx]["codec"] == t["codec"] and n in ohash and not getattr(a, "no_hash_copy", False):
             rn = rt[idx]["number"]
             d = match_offsets(ohash[n], rhash.get(rn, []), off)
             if len(ohash[n]) >= COPY_MIN_PKTS[t["type"]] and d:
@@ -5205,6 +5317,11 @@ def plan(a, rep, work):
                     rmap[n], toffs[n] = rn, m
                     s["strategy"] = "copy"
                     continue
+        if (t["type"] == 2 and rm and not long_gap and idx < len(rt) and idx < len(raud)
+                and frame_donor_ok(t, rt[idx], oprof.get(n), raud[idx])):
+            rframes[n] = rt[idx]["number"]  # rung 1b, once the alignment is known
+            s["strategy"] = "frames"
+            continue
         s["strategy"] = "encode"
     # copy: read the replacement's packets for the gap, check the video keyframes line up
     # (a long gap: the other tracks' packets are read block by block, see aux_block)
@@ -5312,11 +5429,11 @@ def plan(a, rep, work):
         if sp.get("level"):
             v["level"] = "%d.%d" % (sp["level"] // 10, sp["level"] % 10)
     tmp = lambda name: os.path.join(work, name)  # noqa: E731
-    r_start = cA + off
+    r_start = cA + off - so
     if r_start < 0:
         raise Refuse("replacement starts after the gap start")
     fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
-    v_start = lambda k: secs(target[k]) + voff - 0.3 / fr_r  # noqa: E731
+    v_start = lambda k: secs(target[k]) + voff - so - 0.3 / fr_r  # noqa: E731
 
     clock, clock_lock = {"enc_wall": 0.0}, threading.Lock()
 
@@ -5349,10 +5466,52 @@ def plan(a, rep, work):
             adj[n] = d_
             rep.setdefault("warnings", []).append("track %d: its donor stream sits %+d ms from the first one's" % (n, round(d_ * 1000)))
 
+    tvoids = []  # byte patches (file offset, new byte) outside [A, B): the original's TrueHD units a frame copy replaces
+    # `off` counts from each file's start time, as ffmpeg's -ss does; the frames carry block times (lab 2891: 84 ms late)
+    st_shift = _mkv_start(rm) - so if rframes else 0.0
+    for n, rn in rframes.items():  # rung 1b: the donor's own frames, on the original's frame grid
+        s, t = strat[n], orig.tracks[n]
+        lo_n, hi_n, _s = lay.get(n) or (ivt[0], end_t, None)
+        toff = off + adj.get(n, 0.0) + st_shift
+        try:
+            pre = window_packets(orig, cA - 3, cA, want={n}).get(n, [])
+            post, tv = None, []
+            if t["codec"] == "A_TRUEHD":  # the original's units at B up to its first major sync (read in file order)
+                post = []
+                for x in nxt[3]:
+                    if x[0] == n:
+                        post.append((secs(x[1]), x[2], x[3], None))
+                        if frame_sync(t["codec"], x[3]):
+                            break
+            fr, err, per = frame_copy(pre, window_packets(rm, secs(lo_n) + toff - 1, secs(hi_n) + toff + 1, want={rn}).get(rn, []),
+                                      toff, secs(lo_n), secs(hi_n), t["codec"], tk, secs, post, rate=t.get("rate"))
+            if post is not None:  # the original's units the donor's run replaces: the first of B's cluster and the last before A
+                k = sum(1 for g, _d, _du in fr if g <= pre[-1][0] + per / 2)
+                p0 = max((p for _t, p in vcues if p < A), default=None)
+                if p0 is None:
+                    raise ToolError("no video cue before the gap to read the units before it from")
+                tv = seam_voids(orig._read(nxt[0], nxt[1] - nxt[0]), nxt[0], n, first=len(post) - 1) + \
+                    seam_voids(orig._read(p0, A - p0), p0, n, last=k)
+        except ToolError as e:
+            s["strategy"] = "encode"
+            s["notes"].append("frame copy not used: %s" % e)
+            continue
+        copy_pk[n] = [(n, tk(g), d_, tk(du)) for g, d_, du in fr]
+        aux += copy_pk[n]
+        if post is not None:  # place() takes the units on both sides of the gap too
+            lay[n] = (min(lo_n, copy_pk[n][0][1]), max(hi_n, copy_pk[n][-1][1] + 1), (lay.get(n) or (0, 0, ivt))[2])
+            tvoids += tv
+            s["notes"].append("frame copy seams: the run starts on the donor's major sync %d units before the gap and ends on the "
+                              "original's, %d units after it; %d of the original's units voided" % (k, len(post) - 1, len(tv)))
+        s["notes"].append("frame copy: %d frames of the donor's own, the largest stamp error %.2f ms (half a frame is %.2f ms); "
+                          "the first starts %.0f ms after the gap's start" % (len(fr), err * 1000, per * 500, (fr[0][0] - secs(lo_n)) * 1000))
+        s["frame_err_ms"] = round(err * 1000, 3)
+        s["loses"] = ["frame copy: the donor release's own mix, not the original's (frames of the same format, other bytes)"]
+
     def aux_cmd(t, idx, ss, dur):
         """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
         as original track t"""
-        ss += adj.get(t["number"], 0.0)
+        ss += adj.get(t["number"], 0.0) - so
         cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", repl,
                "-strict", "-2"]
         if t["type"] == 2:  # one thread each, as everywhere audio is made on the CPU
@@ -5420,7 +5579,7 @@ def plan(a, rep, work):
 
     for t in otr:
         n, s = t["number"], strat[t["number"]]
-        if t["type"] == 1 or s["strategy"] in ("copy", "keep"):
+        if t["type"] == 1 or s["strategy"] in ("copy", "keep", "frames"):
             continue
         idx = rsel[n][0]
         prof = (oprof.get(n) or {}).get("profile")
@@ -5428,6 +5587,8 @@ def plan(a, rep, work):
         if t["type"] == 2 and idx is not None and fdk_profile(t) and (why := fdk_info(t)[1]):
             s["notes"].append(why)
             idx = None
+        if t["type"] == 2 and t["codec"] == "A_TRUEHD" and idx is not None:  # lab 2842: its encode's frames do not decode (135 errors)
+            raise Refuse("a TrueHD track is rebuilt by copy only (identical units, or a donor of the same format); the encoder's frames do not decode")
         if idx is None or (t["type"] == 2 and audio_enc(t) is None) or (t["type"] == 17 and t["codec"] not in TEXT_SUBS):
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": s["notes"] or ["no encoder"]})
@@ -5445,6 +5606,14 @@ def plan(a, rep, work):
                 continue
             hi_n = lay[n][1]
         if long_gap:
+            if t["type"] == 2:  # its blocks are made as the viewer reaches them: an encode that fails, fails here, not as silence then
+                try:
+                    timed(aux_cmd(t, idx, secs(lo_n) + off, 1.0) + ["-f", "matroska", out])
+                    read_stream(out)
+                except ToolError as e:
+                    raise Refuse("audio track %d (%s) cannot be encoded: %s" % (n, t["codec"], str(e)[:200]))
+                finally:
+                    _rm_quiet(out)
             aux_enc.append((t, idx))
             continue
         try:
@@ -5454,6 +5623,8 @@ def plan(a, rep, work):
             for ts_, data, du in pk:
                 aux.append((n, tk(ts_) + lo_n, data, None if du is None else tk(du)))
         except ToolError as e:
+            if t["type"] == 2:  # lab 2891: the gap played silent and the rebuild said ok
+                raise Refuse("audio track %d (%s) cannot be encoded: %s" % (n, t["codec"], str(e)[:200]))
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
     rep["unmatched"] = unmatched
@@ -5503,7 +5674,7 @@ def plan(a, rep, work):
             meta = meta + [static_sei(hdr)]
             fb = sum(len(m) + nal_len for m in meta)
         p5 = vt.get("dv") == (5, 0) and vt["codec"] == "V_MPEGH/ISO/HEVC"
-        want = {t: secs(t) + voff for t in target}
+        want = {t: secs(t) + voff - so for t in target}
         if p5:
             # profile 5: every picture carries the donor's RPU for the picture shown at its time, not the last one
             # before the gap (its colours come from the RPU); a picture the donor has none for refuses the stretch
@@ -5655,7 +5826,7 @@ def plan(a, rep, work):
         chunks=chunks, rate_info=rate_info, tight=tight, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
         aud_drop=aud_drop, drop_lead=dropped if vt["codec"] in ("V_MPEG4/ISO/AVC", "V_MPEG2") else [],  # HEVC RASL stay: the BLA at B skips them
-        sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
+        sps_shared=sps_shared, tvoids=tvoids, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
         aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
@@ -5667,9 +5838,9 @@ def extra_video(t2, k, c):
     as the first track is (own parameter sets, the donor's RPU / HDR10+ SEI of each picture, the donor's k-th video
     track when it is of t2's size), at the original's rate for the track, a keyframe at every cue time; the first
     track's room takes what these leave. c: plan's locals. Its pictures sit at the first track's display times."""
-    a, orig, otr, ivs, vtn, strat, oprof, rstreams, rvs, rm, truth, ogap, ovid, nxt, A, cA, voff, off = (
+    a, orig, otr, ivs, vtn, strat, oprof, rstreams, rvs, rm, truth, ogap, ovid, nxt, A, cA, voff, off, so = (
         c[x] for x in ("a", "orig", "otr", "ivs", "vtn", "strat", "oprof", "rstreams", "rvs", "rm", "truth", "ogap", "ovid",
-                       "nxt", "A", "cA", "voff", "off"))
+                       "nxt", "A", "cA", "voff", "off", "so"))
     secs, tmp, timed, target, kidx, N, fps, repl, src, enc, stats, gap_s, vcues, rep, xpatch = (
         c[x] for x in ("secs", "tmp", "timed", "target", "kidx", "N", "fps", "repl", "src", "enc", "stats", "gap_s", "vcues",
                        "rep", "xpatch"))
@@ -5709,7 +5880,7 @@ def extra_video(t2, k, c):
     meta = own_meta(orig, vcues, n2, A, nl2) if vt2["codec"] == "V_MPEGH/ISO/HEVC" else []
     hdr2["hdr10plus"] = any(_is_hdr10plus_sei(x) for x in meta)
     hdr2["dv"] = hdr2["dv"] or any(_is_rpu(x) for x in meta)
-    want = {t: secs(t) + voff for t in T2}
+    want = {t: secs(t) + voff - so for t in T2}
     dn = sorted(x["number"] for x in rm.tracks.values() if x["type"] == 1) if rm else []
     dtr = dn[vi] if vi < len(dn) else None  # the donor's track the pictures come from
     rpus = None
@@ -5725,7 +5896,7 @@ def extra_video(t2, k, c):
                                                      hdr10plus=hdr2["hdr10plus"] and not any(_is_hdr10plus_sei(x) for x in got)))
     pid = pick_ps_ids(vt2["codec"], pv2["nals"])
     if fam == "hevc":
-        pid, _sh, _est = share_sps(v2, vt2, pv2, pid, repl, cA + off, tmp, s2["notes"],
+        pid, _sh, _est = share_sps(v2, vt2, pv2, pid, repl, cA + off - so, tmp, s2["notes"],
                                    gpu=tuple(dict.fromkeys([e2] + list(getattr(a, "video_gpus", None) or ()))))
     X = SimpleNamespace(vt=vt2, v=v2, keep_ps=length_prefixed(pv2["nals"], nl2), pid=pid, nal_len=nl2, meta=meta, rpus=rpus)
     bps = max(0.85 * stats.get(n2, [0, 0])[0] * 8 / gap_s, 2e5)
@@ -5733,7 +5904,7 @@ def extra_video(t2, k, c):
     for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S):
         k0, k1 = kidx2[i0], kidx2[i1] if i1 < len(kidx2) else N2
         f = tmp("xv_%d_%d.mkv" % (n2, i0))
-        timed(video_cmd(v2, repl, secs(T2[k0]) + voff - 0.3 / float(fps), (k1 - k0) / float(fps) + 1.0, bps, bps * 1.5, bps * 1.5,
+        timed(video_cmd(v2, repl, secs(T2[k0]) + voff - so - 0.3 / float(fps), (k1 - k0) / float(fps) + 1.0, bps, bps * 1.5, bps * 1.5,
                         [kidx2[i] - k0 for i in range(i0, i1)], f, frames=k1 - k0))
         pk = vpackets(X, f, T2[k0:k1])
         _rm_quiet(f)
@@ -6307,6 +6478,7 @@ def end_patches(S, index):
         patches += [(S.nxt[0] + k + o_, nb) for o_, nb in bp]
     for n, (ticks, end) in getattr(S, "aud_drop", {}).items():  # HE-AAC frames after B that the encoded audio replaces
         patches += lead_voids(S.orig._read(S.nxt[0], end - S.nxt[0]), S.nxt[0], n, sorted(ticks))
+    patches += getattr(S, "tvoids", [])
     cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index, S.vtn)
     return patches, cpatch, cue_rep
 
@@ -6475,7 +6647,8 @@ def run_checks(a, orig, stitched, ivs, cA, cB, gap_s, A, B, outside_ok, secs):
     if ref:
         wl = min(30.0, gap_s * 0.8)
         off, conf = align(ref, stitched, mid - wl / 2, wl, search=2.0)
-        ck["audio_sync"] = {"offset_ms": round(off * 1000, 2), "confidence": round(conf, 3), "ok": abs(off) <= 0.020}
+        # a silent gap aligns nowhere (confidence -1) and must not read as in sync (lab 2891)
+        ck["audio_sync"] = {"offset_ms": round(off * 1000, 2), "confidence": round(conf, 3), "ok": abs(off) <= 0.020 and conf >= MIN_CONF}
     n = len(ivs)
     seeks = []
     for iv in [ivs[0], ivs[n // 2], ivs[-1]]:
