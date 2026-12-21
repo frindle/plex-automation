@@ -157,3 +157,13 @@ def test_frame_sync_per_codec_and_donor_must_match_the_original_stream():
     assert sx.frame_donor_ok(t, dict(t), p, dict(p))
     assert not sx.frame_donor_ok(t, dict(t), p, dict(p, profile="Dolby TrueHD"))
     assert not sx.frame_donor_ok(t, dict(t, private=b"x"), p, dict(p))
+
+
+def test_frame_copy_truehd_units_that_share_a_millisecond_stamp_keep_their_count():
+    unit = b"\0" * 4 + sx.TRUEHD_MAJOR + b"x" * 8
+    plain = b"\0" * 12
+    pre = [(round(i / 1.2) / 1000, 1, b"", None) for i in range(200)]
+    donor = [(round(i / 1.2) / 1000 + 1.0, 1, unit if i % 128 == 0 else plain, None) for i in range(1200)]
+    lo = pre[-1][0] + 0.2
+    out, err, d = sx.frame_copy(pre, donor, 1.0, lo, lo + 0.5, "A_TRUEHD", _tk, _sec)
+    assert len(out) in range(int(0.5 * 1200) - 130, int(0.5 * 1200) + 2) and out[0][1] == unit and err <= 0.001 + 1e-6

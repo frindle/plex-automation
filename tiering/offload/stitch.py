@@ -3478,25 +3478,28 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs):
     donor time minus original time."""
     if len(pre) < 8:
         raise ToolError("too few frames before the gap to place the donor's on the original's grid")
-    d = statistics.median(b[0] - a[0] for a, b in zip(pre, pre[1:]))
+    truehd = codec == "A_TRUEHD"
+    d = 1 / 1200 if truehd else statistics.median(b[0] - a[0] for a, b in zip(pre, pre[1:]))  # an access unit is 40 samples at 48 kHz
     if d <= 0:
         raise ToolError("the original's frames have no period")
     g0, out, err, last = pre[-1][0], [], 0.0, None
     for t, _k, data, du in sorted(donor, key=lambda x: x[0]):
         x = t - toff
-        g = g0 + round((x - g0) / d) * d
+        # TrueHD: units are 0.83 ms apart and stamped in whole ms, so two share a stamp in the original too: the grid goes by unit
+        # index from the first sync, not by stamp
+        g = (last_g + d if out else g0 + round((x - g0) / d) * d) if truehd else g0 + round((x - g0) / d) * d
         if g < lo - 1e-6 or not (out or frame_sync(codec, data)):
             continue
         if g >= hi - 1e-6:
             break
-        if last is not None and secs(tk(g)) <= last:
+        if not truehd and last is not None and secs(tk(g)) <= last:
             raise ToolError("two donor frames land on one frame time of the original's grid")
-        last = secs(tk(g))
+        last, last_g = secs(tk(g)), g
         err = max(err, abs(secs(tk(g)) - x))
         out.append((g, data, du if du is not None else d))
     if not out:
         raise ToolError("the donor has no frame that decodes alone in the gap")
-    if err > max(d / 2, 0.001):
+    if err > max(d / 2, 0.001) + 1e-6:
         raise ToolError("the donor's frames sit %.1f ms from the grid, over half a frame (%.1f ms)" % (err * 1000, d * 500))
     return out, err, d
 
@@ -5200,6 +5203,7 @@ def plan(a, rep, work):
             s["notes"].append("frame copy not used: %s" % e)
             continue
         copy_pk[n] = [(n, tk(g), d_, tk(du)) for g, d_, du in fr]
+        aux += copy_pk[n]
         s["notes"].append("frame copy: %d frames of the donor's own, the largest stamp error %.2f ms (half a frame is %.2f ms); "
                           "the first starts %.0f ms after the gap's start" % (len(fr), err * 1000, per * 500, (fr[0][0] - secs(lo_n)) * 1000))
         s["frame_err_ms"] = round(err * 1000, 3)
@@ -5238,6 +5242,8 @@ def plan(a, rep, work):
         idx = rsel[n][0]
         prof = (oprof.get(n) or {}).get("profile")
         s["loses"] = loses_text(t["type"], t, prof)
+        if t["type"] == 2 and t["codec"] == "A_TRUEHD" and idx is not None:  # lab 2842: its encode's frames do not decode (135 errors)
+            raise Refuse("a TrueHD track is rebuilt by copy only (identical units, or a donor of the same format); the encoder's frames do not decode")
         if idx is None or (t["type"] == 2 and audio_enc(t) is None) or (t["type"] == 17 and t["codec"] not in TEXT_SUBS):
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": s["notes"] or ["no encoder"]})
