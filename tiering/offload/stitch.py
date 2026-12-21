@@ -3999,6 +3999,22 @@ def fdk_seam(t, enc, orig, tmpdir):
         SEAM_CAP_S, bad["errors"], bad["differs"], first, trail)
 
 
+HEAD_MAX_FRAMES = 64  # seam A moves at most this many frames before the gap
+
+
+def head_search(trial, kmax=HEAD_MAX_FRAMES):
+    """(k, why): the first k in 0..kmax for which trial(k) (the decoder's error lines when the encode takes over the last k
+    original frames before the gap) is empty. The decoder keeps the original's SBR header and parses our header-less frames
+    with its tables (env_facs_q 255) until one of ours carries a header: a run that starts on such a frame decodes clean."""
+    first = ""
+    for k in range(kmax + 1):
+        errs = trial(k)
+        if not errs:
+            return k, None
+        first = first or str(errs[0])[:100]
+    return None, "HE-AAC seam A: no start within %d frames before the gap decodes clean (first: %s)" % (kmax, first)
+
+
 def audio_blocker(t):
     """why a lost stretch of audio track t cannot be made again, or None"""
     return enc_opts(t)[1]
@@ -5535,8 +5551,12 @@ def plan(a, rep, work):
         if t["type"] == 2 and fdk_profile(t):  # HE-AAC: fdkaac, its packets split from the ADTS (they fit the original's config)
             t0 = time.time()
             with tempfile.TemporaryDirectory(dir=os.path.dirname(out)) as d:
-                pk = fdk_encode(t, repl, idx, ss + adj.get(t["number"], 0.0) - so, dur,
+                he = head_enc.get(t["number"])
+                lead = secs(lay[t["number"]][0]) - he[1] if he and abs(ss - he[0]) < 1e-4 else 0.0  # seam A moved early: the encode runs from its pre-roll
+                pk = fdk_encode(t, repl, idx, ss - lead + adj.get(t["number"], 0.0) - so, dur + lead,
                                 stats.get(t["number"], [0, 0])[0] * 8 / gap_s, d)
+                if lead:
+                    pk = [(x[0] - lead, x[1], x[2]) for x in pk if x[0] >= lead - 0.002]
             with clock_lock:
                 clock["enc_wall"] += time.time() - t0
             return pk, False
@@ -5577,21 +5597,48 @@ def plan(a, rep, work):
             strat[n]["notes"].append("HE-AAC: the encode runs %d ms past B (%d frames of the original), where the original's SBR decodes clean"
                                      % (round(secs(frames[k][0] - hi_n) * 1000), k))
 
+    head_enc = {}   # HE-AAC track -> (ss of the first block, seconds the encode runs before the gap start, ticks voided)
+    head_drop = {}  # HE-AAC track -> (ticks of the original's frames before A that the encode takes over, file range of their clusters)
+
     def he_head(t, idx, lo_n):
-        """seam A: the original's last second of frames before the gap followed by the first second of the encode must decode
-        with no error (the encode's first frames do not carry the original's SBR state: lab 2896 env_facs_q 255); otherwise
-        raise ToolError and the track is not rebuilt by encoding"""
+        """seam A: the encode takes over the original's last k frames before the gap, k from head_search, so that the first
+        frame of the encode that is played decodes clean after the original's frames (see head_search)"""
         n = t["number"]
-        pre = [(x[0], x[2]) for x in window_packets(orig, secs(lo_n) - 1.3, secs(lo_n), want={n}).get(n, []) if x[0] < secs(lo_n) - 0.001]
-        if len(pre) < 4:
+        f = 1024 / aac_core(t)[0]
+        M = HEAD_MAX_FRAMES + 8
+        vc, sc = orig.vcues(), orig.scale / NS
+        start = orig.first_cluster
+        for ctk, cp in vc:
+            if ctk * sc <= secs(lo_n) - (M + 4) * f - 2:
+                start = cp
+        fr = []  # (tick, seconds, data, cluster start, cluster end) of the original's frames before the gap
+        for p_, e_, _ts, bl in orig.clusters(start, A, strict=False):
+            fr += [(x[1], secs(x[1]), x[3], p_, e_) for x in bl if x[0] == n and x[1] < lo_n]
+        fr = fr[-(HEAD_MAX_FRAMES + 40):]
+        if len(fr) < 40:
             return
+        ss0 = secs(lo_n) - M * f
         with tempfile.TemporaryDirectory(dir=work) as d:
-            pk = fdk_encode(t, repl, idx, secs(lo_n) + off - so + adj.get(n, 0.0), 1.5, stats.get(n, [0, 0])[0] * 8 / gap_s, d)
-            enc = [(secs(lo_n) + x[0], x[1]) for x in pk if x[0] >= 0][:int(1.0 * aac_core(t)[0] / 1024) + 1]
-            _pcm, errs = aac_pcm(t, pre + enc, d)
-        if errs:
-            raise ToolError("HE-AAC seam A: the original's frames followed by the encode's do not decode clean (%d lines, first: %s)" % (
-                len(errs), str(errs[0])[:100]))
+            pk = fdk_encode(t, repl, idx, ss0 + off - so + adj.get(n, 0.0), M * f + 1.5, stats.get(n, [0, 0])[0] * 8 / gap_s, d)
+            enc = [(ss0 + x[0], x[1]) for x in pk if x[0] >= 0]
+
+            def trial(k):
+                cut = secs(lo_n) if k == 0 else fr[-k][1]
+                pre = [(x[1], x[2]) for x in fr if x[1] < cut - 0.002][-int(1.3 / f):]
+                run = [e for e in enc if e[0] >= cut - 0.002][:int(1.0 / f) + 1]
+                if len(pre) < 4 or len(run) < 4:
+                    return ["too few frames to decode"]
+                return aac_pcm(t, pre + run, d)[1]
+            k, why = head_search(trial, min(HEAD_MAX_FRAMES, len(fr) - 4))
+        if k is None:
+            raise ToolError(why)
+        strat[n]["notes"].append("HE-AAC seam A moved %d frames early: first encode frame the decoder parses clean" % k)
+        if k:
+            lo_, hi_, st_ = lay[n]
+            drop = fr[-k:]
+            lay[n] = (drop[0][0], hi_, st_)
+            head_drop[n] = ({x[0] for x in drop}, min(x[3] for x in drop), max(x[4] for x in drop))
+            head_enc[n] = (secs(drop[0][0]) + off, ss0, k)
 
     for t in otr:
         n, s = t["number"], strat[t["number"]]
@@ -5616,6 +5663,7 @@ def plan(a, rep, work):
         if t["type"] == 2 and fdk_profile(t) and n in lay:
             try:
                 he_head(t, idx, lo_n)
+                lo_n = lay[n][0]
                 he_splice(t, idx, hi_n)
             except ToolError as e:
                 s["strategy"] = "none"
@@ -5842,7 +5890,7 @@ def plan(a, rep, work):
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, tight=tight, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
-        aud_drop=aud_drop, drop_lead=dropped if vt["codec"] in ("V_MPEG4/ISO/AVC", "V_MPEG2") else [],  # HEVC RASL stay: the BLA at B skips them
+        aud_drop=aud_drop, head_drop=head_drop, drop_lead=dropped if vt["codec"] in ("V_MPEG4/ISO/AVC", "V_MPEG2") else [],  # HEVC RASL stay: the BLA at B skips them
         sps_shared=sps_shared, tvoids=tvoids, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
@@ -6493,6 +6541,8 @@ def end_patches(S, index):
         if k < 0:
             raise ToolError("the picture at B was not found in its cluster")
         patches += [(S.nxt[0] + k + o_, nb) for o_, nb in bp]
+    for n, (ticks, p0, e0) in getattr(S, "head_drop", {}).items():  # HE-AAC frames before A that the encoded audio replaces
+        patches += lead_voids(S.orig._read(p0, e0 - p0), p0, n, sorted(ticks))
     for n, (ticks, end) in getattr(S, "aud_drop", {}).items():  # HE-AAC frames after B that the encoded audio replaces
         patches += lead_voids(S.orig._read(S.nxt[0], end - S.nxt[0]), S.nxt[0], n, sorted(ticks))
     patches += getattr(S, "tvoids", [])

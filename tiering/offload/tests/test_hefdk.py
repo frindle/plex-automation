@@ -195,3 +195,20 @@ def test_pcm_agrees_looks_only_at_the_frames_both_decodes_share():
     b = array("h", [900] * 40) + same
     assert not st.pcm_agrees(a, b, fl)
     assert st.pcm_agrees(a, b, fl, last=15)
+
+
+def test_seam_a_moves_early_to_the_first_clean_start():
+    tried = []
+
+    def trial(k):
+        tried.append(k)
+        return [] if k >= 5 else ["env_facs_q 255 is invalid"]
+    assert st.head_search(trial) == (5, None) and tried == [0, 1, 2, 3, 4, 5]
+    assert st.head_search(lambda k: [], 64) == (0, None)
+
+
+def test_seam_a_refuses_when_no_start_is_clean_within_the_cap():
+    n = []
+    k, why = st.head_search(lambda k: n.append(k) or ["env_facs_q 255 is invalid"], 64)
+    assert k is None and len(n) == 65 and "64 frames" in why and "env_facs_q" in why
+    assert st.head_search(lambda k: [] if k == 65 else ["e"], 64)[0] is None
