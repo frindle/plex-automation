@@ -7,12 +7,18 @@ the offload keeps a hash per punched sample (subkeep.KeepTap) and the rebuild, p
      (fit: AAC pads with FIL elements, Opus with code-3 padding, AC-3 at the original's bitrate is
      already that size), a few bitrates tried per sample, else
   3. puts a silent sample of that size there.
+E-AC-3 (key "eac3") has no silent last resort: its frame size is fixed by the bitrate, so an encode at the original's rate
+is the size (provable() shows that with a few frames of silence at offload, else the track stays local); a JOC (Atmos) or
+dependent-substream track also takes the donor's own frames when its layout is the same, and the encode then makes the 5.1
+core only (the report says so). A track with no donor sound refuses the rebuild instead of going silent.
 Only the codecs in PROVEN are punched; any other sound stays beside the stub as before.
 CPU audio work is bounded: nice, one thread, a memory cap, a timeout, one ffmpeg at a time.
 """
 from __future__ import annotations
 
 import bisect
+import functools
+import math
 import os
 import struct
 import subprocess
@@ -21,12 +27,13 @@ import threading
 
 import blake3
 
+from . import audunits
 from . import stitch as sx
 
 # codecs whose rebuild the lab has proven end to end (runner job 2801: donor of another codec and an identical one, moov and
 # every other byte outside the stretch unchanged, zero decode errors, Plex's transcoder across both seams); the rest keep
 # their sound local. TIERING_MP4_AUDIO="" turns it off.
-PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,ac3,opus").split(",")) & {"aac", "ac3", "opus"}
+PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,ac3,opus").split(",")) & {"aac", "ac3", "eac3", "opus"}
 SPF = {"aac": 1024, "ac3": 1536, "eac3": 1536, "opus": 960}  # samples a frame holds
 DONOR_CODEC = {"aac": "aac", "ac3": "ac3", "eac3": "eac3", "opus": "opus"}  # ffprobe's name: same codec, so bytes may match
 FF_LOCK = threading.Lock()
@@ -117,6 +124,18 @@ def _esds(d):
     return oti, bytes(d[p:p + n])
 
 
+def _dec3(d):
+    """(channels of the independent substream, JOC extension, dependent substreams) of a dec3 with one independent
+    substream, else None"""
+    if len(d) < 5 or d[1] & 7:
+        return None
+    ndep = d[4] >> 1 & 0xF
+    ext = d[6 if ndep else 5:]
+    if len(d) < (6 if ndep else 5) or len(ext) not in (0, 2):
+        return None
+    return (2, 1, 2, 3, 3, 4, 4, 5)[d[3] >> 1 & 7] + (d[3] & 1), bool(ext and ext[0] & 1), bool(ndep)
+
+
 def entry_info(fourcc: bytes, cfgs: dict, ch: int, rate: int):
     """{key, ch, rate} for a track the rebuild can make, else None. cfgs: {box type: payload}"""
     try:
@@ -127,8 +146,8 @@ def entry_info(fourcc: bytes, cfgs: dict, ch: int, rate: int):
                 return dict(key="aac", ch=ch, rate=rate, asc=asc)
         elif fourcc == b"ac-3" and b"dac3" in cfgs and cfgs[b"dac3"][0] >> 1 & 0x1F <= 8:
             return dict(key="ac3", ch=ch, rate=rate)
-        elif fourcc == b"ec-3" and b"dec3" in cfgs and len(cfgs[b"dec3"]) == 5 and cfgs[b"dec3"][1] & 7 == 0 and cfgs[b"dec3"][4] >> 1 & 0xF == 0:
-            return dict(key="eac3", ch=ch, rate=rate)  # one independent substream, none dependent, no JOC extension
+        elif fourcc == b"ec-3" and b"dec3" in cfgs and (core := _dec3(cfgs[b"dec3"])):
+            return dict(key="eac3", ch=core[0], rate=rate, joc=core[1], dep=core[2])  # ch: the independent substream's own
         elif fourcc == b"Opus" and b"dOps" in cfgs and cfgs[b"dOps"][1] == ch and cfgs[b"dOps"][10] == 0:
             return dict(key="opus", ch=ch, rate=48000)
     except (IndexError, ValueError):
@@ -208,7 +227,7 @@ def fit(key: str, frame: bytes, size: int):
         return pad_aac(frame, size)
     if key == "opus":
         return pad_opus(frame, size)
-    return bytes(frame) if len(frame) == size else None  # ac3 at the original's bitrate
+    return bytes(frame) if len(frame) == size else None  # ac3 and E-AC-3 at the original's bitrate
 
 
 # ---------------------------------------------------------------- reading and encoding, bounded
@@ -253,6 +272,7 @@ def read_packets(path, aidx, t=None, n=None):
 # per codec: encoder args for a bitrate, packets the encoder emits before the first one of the input, seconds to start the input late
 ENC = {"aac": (lambda br: ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(br)], 1, 0.0),
        "ac3": (lambda br: ["-c:a", "ac3", "-b:a", str(br)], 0, 256 / 48000),
+       "eac3": (lambda br: ["-c:a", "eac3", "-b:a", str(br)], 0, 256 / 48000),
        "opus": (lambda br: ["-c:a", "libopus", "-b:a", str(br), "-vbr", "on", "-frame_duration", "20", "-application", "audio"], 0, 312 / 48000)}
 
 
@@ -283,10 +303,60 @@ def silence(key, info, size):
     raise sx.ToolError("no silent %s frame of %d bytes" % (key, size))
 
 
+def _br(info, size):
+    """the bitrate whose E-AC-3 frame is `size` bytes (rounded up: the encoder floors)"""
+    return math.ceil(size * 8 * info["rate"] / info["spf"])
+
+
+@functools.lru_cache(maxsize=256)
+def _probe(ch, rate, size):
+    info = {"ch": ch, "rate": rate, "spf": SPF["eac3"]}
+    try:
+        fr = encode("eac3", info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (rate, {1: "mono", 2: "stereo", 6: "5.1"}.get(ch, "stereo"))], 3, _br(info, size))
+    except (sx.ToolError, OSError):
+        return False
+    return all(len(f) == size for f in fr)
+
+
+def provable(info, sizes) -> bool:
+    """whether the rebuild can make every sample of a track at its exact size (decided at offload, so it never falls to silence):
+    E-AC-3 needs the encoder to write a frame of each size (a few frames of silence at that bitrate show it)"""
+    if info["key"] != "eac3":
+        return True
+    ss = set(sizes)
+    return 0 < len(ss) <= 4 and all(_probe(info["ch"], info["rate"], s) for s in ss)
+
+
+def _fp(data):
+    """the frames' headers of one MP4 sample: (stream type, substream id, size, fscod/blocks/acmod/lfe byte) each"""
+    return tuple((f[2] >> 6, f[2] >> 3 & 7, len(f), f[4]) for f in audunits.split("A_EAC3", data) if len(f) > 5)
+
+
+def copy_frames(pk, ts, sizes, per, fp):
+    """a run's samples as the donor's own frames: those nearest the first sample's time and the ones after it, each the
+    sample's size, on the same frame layout (fp), within half a frame of its time; else None. pk: [(pts, data)]"""
+    if not pk:
+        return None
+    j = min(range(len(pk)), key=lambda k: abs(pk[k][0] - ts[0]))
+    got = pk[j:j + len(sizes)]
+    if len(got) < len(sizes) or any(len(d) != z or abs(p - t) > per / 2 + 0.002 or _fp(d) != fp for (p, d), t, z in zip(got, ts, sizes)):
+        return None
+    return [d for _p, d in got]
+
+
 def make(key, info, src, aidx, t, sizes, rep):
     """len(sizes) frames, the i-th exactly sizes[i] bytes, from stream aidx of `src` starting at t (s)"""
     n = len(sizes)
     got = [None] * n
+    if key == "eac3":  # one encode per frame size, at the bitrate that is that size; a frame that misses is an error, never silence
+        for sz in set(sizes):
+            fr = encode(key, info, _inp(src, aidx, t, ENC[key][2]), n, _br(info, sz))
+            for i in range(n):
+                if sizes[i] == sz:
+                    got[i] = fit(key, fr[i], sz)
+        if None in got:
+            raise sx.ToolError("the E-AC-3 encoder missed a frame size")
+        return got
     mean = sum(sizes) * 8 * info["rate"] / info["spf"] / n
     for rel in LADDER if key != "ac3" else (1.0,):
         todo = [i for i in range(n) if got[i] is None]
@@ -316,10 +386,13 @@ def rebuild(S, lo, hi):
         ds, dcodec = S.donor_audio.get(tid, (None, None))
         t0 = t["clk"] + t["dts"][idx[0]] / t["timescale"] + S.voff_a
         want = {t["offs"][i]: S.kept.hashes[t["offs"][i]][1] for i in idx}
-        have = {}
+        have, pk = {}, []
+        if t["key"] == "eac3" and ds is None:
+            raise sx.Refuse("the replacement has no sound track for the E-AC-3 track %s" % tid)
         if ds is not None and dcodec == DONOR_CODEC[t["key"]]:
             n = int((t["dts"][idx[-1]] - t["dts"][idx[0]]) / t["spf_ticks"]) + int(3 * t["rate"] / t["spf"]) + 8
-            for _p, data in read_packets(S.repl, ds, max(0.0, t0 - 1.5), n):  # the hash index needs no alignment, so a wide window is free
+            pk = read_packets(S.repl, ds, max(0.0, t0 - 1.5), n)
+            for _p, data in pk:  # the hash index needs no alignment, so a wide window is free
                 have[(len(data), hash8(data))] = data
         miss = []
         for i in idx:
@@ -337,9 +410,17 @@ def rebuild(S, lo, hi):
                 runs[-1].append(i)
             else:
                 runs.append([i])
+        fp = _same_layout(S, t, ds, pk) if t["key"] == "eac3" and (t["joc"] or t["dep"]) and pk else None
         for run in runs:
             sz = [t["sizes"][i] for i in run]
             ts0 = t["clk"] + t["dts"][run[0]] / t["timescale"] + S.voff_a
+            if fp:  # rung: the donor's own frames of the same Atmos / dependent layout, aligned by time
+                got = copy_frames(pk, [t["clk"] + t["dts"][i] / t["timescale"] + S.voff_a for i in run], sz, t["spf"] / t["rate"], fp)
+                if got:
+                    rep["framed"] = rep.get("framed", 0) + len(run)
+                    for i, f in zip(run, got):
+                        out[t["offs"][i]] = f
+                    continue
             if ds is None:
                 fr = [silence(t["key"], t, s) for s in sz]
                 rep["silent"] += len(sz)
@@ -347,6 +428,21 @@ def rebuild(S, lo, hi):
                 r2 = {}
                 fr = make(t["key"], t, S.repl, ds, ts0, sz, r2)
                 rep["silent"] += r2.get("silent", 0)
+            if t["key"] == "eac3" and (t["joc"] or t["dep"]):
+                rep["cored"] = rep.get("cored", 0) + len(run)
             for i, f in zip(run, fr):
                 out[t["offs"][i]] = f
+        if rep.get("cored"):
+            rep["loses"] = "%s: %d samples hold the 5.1 core only" % ("Dolby Atmos objects" if t["joc"] else "the dependent substream (7.1)", rep["cored"])
     return out
+
+
+def _same_layout(S, t, ds, pk):
+    """the frame layout of the original's own E-AC-3 sample (one outside the punched stretch) when the donor stream has it
+    too (same headers, and Atmos exactly when the original has it), else None"""
+    k = next((i for i, o in enumerate(t["offs"]) if o not in S.kept.hashes), None)
+    if k is None:
+        return None
+    fp = _fp(S.orig._read(t["offs"][k], t["sizes"][k]))
+    pr = sx.ffprobe_json(S.repl, "-select_streams", "a:%d" % ds, "-show_entries", "stream=profile").get("streams") or [{}]
+    return fp if fp and any(_fp(d) == fp for _p, d in pk[:50]) and ("Atmos" in (pr[0].get("profile") or "")) == t["joc"] else None
