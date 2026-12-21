@@ -1217,6 +1217,41 @@ def test_chunk_rate_leaves_out_an_interval_only_floor_v_s_picture_fits():
     assert maxr == 0.95e6 and bps == min(0.9 * 3e6 / 3, 0.85 * maxr)
     assert st.chunk_rate(ivs, 0, 3, [None] * 3, lambda t: t / 1000)[0] > 0
 
+def test_rate_runs_gives_a_quiet_interval_its_own_run_so_the_busy_ones_keep_their_rate():
+    # 12-21 phone test: one near-black second held 30 s of busy picture to 2-7% of the original's bytes
+    ivs = [dict(t=k * 1000, end_t=(k + 1) * 1000) for k in range(5)]
+    def secs(t):
+        return t / 1000
+    runs = st.rate_runs(ivs, 0, 5, [1e6, None, 0.9e6, 0.05e6, 1e6], secs)
+    assert [(a, b) for a, b, *_ in runs] == [(0, 3), (3, 4), (4, 5)]  # None is left out, not a cut
+    assert runs[0][2:] == st.chunk_rate(ivs, 0, 3, [1e6, None, 0.9e6], secs)
+    assert runs[2][3] == 0.95e6 and runs[1][3] == 0.95 * 0.05e6
+    assert st.rate_runs(ivs, 0, 5, [1e6, 0.8e6, 0.9e6, 0.7e6, 1e6], secs) == [
+        (0, 5) + st.chunk_rate(ivs, 0, 5, [1e6, 0.8e6, 0.9e6, 0.7e6, 1e6], secs)]
+
+
+def test_a_single_encode_chunk_encodes_each_run_at_its_own_rate(tmp_path, monkeypatch):
+    from fractions import Fraction
+    from types import SimpleNamespace
+    asked = []
+    monkeypatch.setattr(st, "video_cmd", lambda v, src, ss, dur, bps, maxr, buf, keys, out, **k: ("enc", bps, ss, keys))
+    ivs = [{"t": i * 1000, "pos": 5000 + i * 100_000, "end_pos": 105_000 + i * 100_000, "end_t": (i + 1) * 1000}
+           for i in range(3)]
+    target = [k * 40 for k in range(75)]
+    keys = {target[k] for k in (0, 25, 50)}
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, t in keys, bytes(800)) for t in slots])
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=3, k0=0, k1=75, bps=30_000, maxr=38_000)], vtn=1, copy_video=False, ivs=ivs,
+        kidx=[0, 25, 50], N=75, fps=Fraction(25), target=target, aux_by=[[], [], []], placed_v=[],
+        v={"enc": "hevc_qsv"}, repl="r", tmp=lambda name: str(tmp_path / name), timed=lambda c: asked.append(c[1:]),
+        v_start=lambda k: k / 25, ps_est=0, fb=0, pid=None, secs=lambda t: t / 1000, tight=[800_000, 700_000, 40_000])
+    p0, blob, per = st.build_chunk(S, 0)
+    assert p0 == 5000 and [x["retries"] for x in per] == [0, 0, 0]
+    assert [(ss, ks) for _b, ss, ks in asked] == [(0.0, [0, 25]), (2.0, [0])]  # the busy two at once, the quiet one alone
+    assert asked[0][0] == 0.85 * 0.95 * 700_000 and asked[1][0] == 0.85 * 0.95 * 40_000
+    assert [x["rate"] for x in per] == [asked[0][0], asked[0][0], asked[1][0]]
+
+
 def test_a_copied_picture_that_does_not_fit_is_refused_without_an_encode(tmp_path, monkeypatch):
     with pytest.raises(st.Refuse, match="picture 100008"):
         _one_interval(tmp_path, monkeypatch, 100_008, copy=True)

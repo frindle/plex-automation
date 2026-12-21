@@ -50,6 +50,7 @@ MIN_CONF = 0.35          # alignment refused below this normalised correlation
 MAX_DRIFT_S = 0.040      # audio offset after the gap may differ this much from the one before it
 MAX_RETRY = 5            # per-interval lower-bitrate re-encodes
 CHUNK_S = 30.0           # video is encoded in chunks of whole cue intervals, each at its own rate
+RUN_RATIO = 0.6          # a chunk's encode is split where an interval's room falls under this share of another's in its run
 COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
 COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
 HASH_WINDOW_S = 60.0
@@ -4042,6 +4043,22 @@ def chunk_rate(ivs, i0, i1, tight, secs):
     return min(0.9 * room / dur_c, 0.85 * maxr), maxr
 
 
+def rate_runs(ivs, i0, i1, tight, secs):
+    """[(a, b, bitrate, maxrate)]: chunk [i0, i1) cut into runs of consecutive intervals whose rooms stay within
+    RUN_RATIO of each other, each with chunk_rate's rate of its own. One rate for the whole chunk is capped by its
+    smallest room (12-21 phone test: a quiet second held 30 s of busy picture to 20-30% of the original's bytes);
+    every interval starts with its own IDR, so a run is encoded on its own at no cost but an encoder start"""
+    runs, a, lo, hi = [], i0, None, None
+    for i, r in zip(range(i0, i1), tight):
+        if r is not None and lo is not None and min(lo, r) < RUN_RATIO * max(hi, r):
+            runs.append((a, i))
+            a, lo, hi = i, None, None
+        if r is not None:
+            lo, hi = min(lo or r, r), max(hi or r, r)
+    runs.append((a, i1))
+    return [(a, b) + chunk_rate(ivs, a, b, tight[a - i0:b - i0], secs) for a, b in runs]
+
+
 def chunk_report(ivs, ch, secs):
     return {"s": round(secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]), 1), "bps": int(ch["bps"]),
             "maxrate": int(ch["maxr"])}
@@ -4876,7 +4893,7 @@ def plan(a, rep, work):
         a=a, rep=rep, work=work, orig=orig, src=src, truth=truth, sc=sc, tk=tk, secs=secs, otr=otr, vt=vt, vtn=vtn,
         nal_len=nal_len, ivs=ivs, ivt=ivt, end_t=end_t, A=A, B=B, ca=ca, cb=cb, cA=cA, cB=cB, gap_s=gap_s, lost=lost,
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
-        chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
+        chunks=chunks, rate_info=rate_info, tight=tight, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
         drop_lead=dropped if vt["codec"] == "V_MPEG4/ISO/AVC" else [],  # HEVC RASL stay: the BLA at B skips them
         sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
@@ -5355,9 +5372,11 @@ def build_chunk(S, c):
         # interval has no room for a picture (12-14, 1464: 1678 bytes for 1 s of 1080p left by its audio)
         # shortcut: within this chunk only, so an interval at a chunk's edge borrows from one side
         balance_aux(ivs[i0:i1], S.aux_by[i0:i1], S.kidx[i0:i1], ch["k1"], S.ps_est, S.pid, fb=S.fb)
-    if blk is not None and "bps" not in ch:
-        # a long gap: the chunk's rate from the room its intervals leave around this block's packets
+    # each interval's rate from its room: a long gap's around this block's packets, a short gap's from the plan
+    tight = getattr(S, "tight", None) and S.tight[i0:i1] or None
+    if blk is not None:
         tight = [video_room(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.secs, S.fb)[1] for i in range(i0, i1)]
+    if blk is not None and "bps" not in ch:
         ch["bps"], ch["maxr"] = chunk_rate(ivs, i0, i1, tight, S.secs)
         S.rate_info["per_chunk"].append(chunk_report(ivs, ch, S.secs))
     rate = {}  # interval -> the rate it was encoded at, where not the chunk's
@@ -5366,19 +5385,21 @@ def build_chunk(S, c):
     elif S.v.get("enc") == "libx265" and X265_JOBS > 1 and i1 - i0 > 1:
         vpk, rate = enc_intervals(S, i0, i1)
     else:
-        out = S.tmp("video_%d.mkv" % c)
-        xk = getattr(S, "xkey", None)
-        xs = [xk - ch["k0"]] if xk is not None and ch["k0"] <= xk < ch["k1"] else []  # the IDR the I's frame_num needs
-        S.timed(video_cmd(S.v, S.repl, S.v_start(ch["k0"]), (ch["k1"] - ch["k0"]) / float(S.fps) + 1.0, ch["bps"],
-                          ch["maxr"], ch["maxr"], sorted([S.kidx[i] - ch["k0"] for i in range(i0, i1)] + xs), out,
-                          frames=ch["k1"] - ch["k0"]))
-        allv = vpackets(S, out, S.target[ch["k0"]:ch["k1"]])
-        _rm_quiet(out)
-        starts = [j for j, p in enumerate(allv) if p[1] and not (xs and p[0] == S.target[xk])]
-        want = [S.target[S.kidx[i]] for i in range(i0, i1)]
-        if [allv[j][0] for j in starts] != want:
-            raise ToolError("encoder keyframes at %s, cues at %s" % ([allv[j][0] for j in starts][:5], want[:5]))
-        vpk = {i0 + j: allv[starts[j]:starts[j + 1] if j + 1 < len(starts) else None] for j in range(i1 - i0)}
+        vpk, xk = {}, getattr(S, "xkey", None)
+        for a, b, bps, maxr in rate_runs(ivs, i0, i1, tight, S.secs) if tight else [(i0, i1, ch["bps"], ch["maxr"])]:
+            k0, k1 = S.kidx[a], (S.kidx[b] if b < len(S.kidx) else S.N)
+            out = S.tmp("video_%d_%d.mkv" % (c, a))
+            xs = [xk - k0] if xk is not None and k0 <= xk < k1 else []  # the IDR the I's frame_num needs
+            S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, bps, maxr, maxr,
+                              sorted([S.kidx[i] - k0 for i in range(a, b)] + xs), out, frames=k1 - k0))
+            allv = vpackets(S, out, S.target[k0:k1])
+            _rm_quiet(out)
+            starts = [j for j, p in enumerate(allv) if p[1] and not (xs and p[0] == S.target[xk])]
+            want = [S.target[S.kidx[i]] for i in range(a, b)]
+            if [allv[j][0] for j in starts] != want:
+                raise ToolError("encoder keyframes at %s, cues at %s" % ([allv[j][0] for j in starts][:5], want[:5]))
+            vpk.update({a + j: allv[starts[j]:starts[j + 1] if j + 1 < len(starts) else None] for j in range(b - a)})
+            rate.update({i: bps for i in range(a, b)})
     parts, per = [], []
     for i in range(i0, i1):
         iv = ivs[i]
@@ -5427,7 +5448,7 @@ def build_chunk(S, c):
         used_b = len(cluster_bytes(iv["t"], blocks))
         used_b += 1 if avail - used_b == 1 else 0
         per.append({"pos": iv["pos"], "budget": avail, "used": used_b, "void": avail - used_b, "retries": tries,
-                    "floor": floor})
+                    "floor": floor, "rate": int(rate.get(i, ch.get("bps", 0)))})
         if S.copy_video:
             S.placed_v += [(t_, hashlib.sha1(d_).digest()) for t_, _k, d_ in vpk[i]]
     blob = b"".join(parts)
