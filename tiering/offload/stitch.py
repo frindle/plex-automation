@@ -269,6 +269,18 @@ def block_index(buf, base):
     return out
 
 
+def lead_voids(buf, base, track, times):
+    """byte patches that turn the blocks of track at times (abs ticks) in the clusters of buf (at file offset base) into
+    Voids of their own size: the element id (SimpleBlock 0xA3, BlockGroup 0xA0) becomes 0xEC, so every demuxer skips
+    them and no byte moves. H.264 has no BLA: the leading pictures of an open-GOP I at B would still be decoded and
+    shown next to the rebuilt pictures in their slots (one frame too many). They are non-reference (junction_at_b)."""
+    want = set(times)
+    hit = [(ep, t) for _cp, _dp, ep, tr, t in block_index(buf, base) if tr == track and t in want]
+    if sorted(t for _e, t in hit) != sorted(want):
+        raise ToolError("a leading picture after B was not found in its cluster")
+    return [(ep, VOID) for ep, _t in hit]
+
+
 def _fixed(at, ln, old, new):
     """byte patches that store new in the ln-byte unsigned integer at offset at"""
     if new >= 1 << (8 * ln):
@@ -4707,6 +4719,7 @@ def plan(a, rep, work):
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
+        drop_lead=dropped if vt["codec"] == "V_MPEG4/ISO/AVC" else [],  # HEVC RASL stay: the BLA at B skips them
         sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
@@ -5299,6 +5312,8 @@ def end_patches(S, index):
         if k < 0:
             raise ToolError("the picture at B was not found in its cluster")
         patches = [(S.nxt[0] + k + o_, nb) for o_, nb in S.bpatch]
+    if not S.copy_video and getattr(S, "drop_lead", None):
+        patches += lead_voids(S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0]), S.nxt[0], S.vtn, S.drop_lead)
     for d0, bp in S.xpatch:  # a further video track's CRA at B, marked BLA as the first track's is
         buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
         k = buf.find(d0)
@@ -5386,6 +5401,7 @@ def prove(a, rep):
         "x_realtime": round(gap_s / S.clock["enc_wall"], 2) if S.clock["enc_wall"] else None, "total_s": round(time.time() - t_wall, 1),
         "encode_phase_s": round(enc_total, 1), "orig_nal_type_at_B": t_b, "orig_nal_class_at_B": nal_class(vt["codec"], t_b),
         "bla_patched_bytes": len(S.bpatch) if strat[vtn]["strategy"] == "encode" else 0, "copy_exact": exact,
+        "lead_voided": len(S.drop_lead) if strat[vtn]["strategy"] == "encode" else 0,
         "cues": dict(cue_rep, patched_bytes=len(cpatch)),
         "params": {"sps_pps_identical": S.ps_identical, "sps_id": S.sps_id, "keyframe_orig_sets_bytes": len(S.keep_ps),
                    "ps_ids": S.pid, "sps_shared": getattr(S, "sps_shared", None)},

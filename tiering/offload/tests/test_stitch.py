@@ -646,6 +646,32 @@ def test_h264_recovery_point_reads_the_frame_count():
     assert st.h264_recovery_point(st.length_prefixed([_i_slice(5, 20)], 4), 4) is None
 
 
+def test_lead_voids_turns_the_dropped_h264_leading_pictures_into_voids_of_their_own_size():
+    # an open-GOP I at B (t=100) with two leading B-frames (60, 80) and audio: the rebuilt gap shows 60 and 80,
+    # so the original's copies must go or a decoder shows both (one frame too many)
+    blocks = [st.block_bytes(1, 0, True, b"I" * 9), st.block_bytes(1, -40, False, b"b1"), st.block_bytes(2, -40, True, b"au"),
+              st.block_bytes(1, -20, False, b"b2"), st.block_bytes(1, 40, False, b"P")]
+    buf = bytearray(st.cluster_bytes(100, blocks))
+    patches = st.lead_voids(bytes(buf), 5000, 1, [60, 80])
+    assert len(patches) == 2 and all(v == st.VOID for _p, v in patches)
+    for p_, v in patches:
+        buf[p_ - 5000] = v
+    assert [(tr, t) for *_, tr, t in st.block_index(bytes(buf), 5000)] == [(1, 100), (2, 60), (1, 140)]
+    with pytest.raises(st.ToolError):
+        st.lead_voids(bytes(st.cluster_bytes(100, blocks)), 0, 1, [60, 70])
+
+
+def test_end_patches_voids_the_h264_leading_pictures_only_when_the_video_is_encoded():
+    buf = st.cluster_bytes(100, [st.block_bytes(1, 0, True, b"I" * 9), st.block_bytes(1, -20, False, b"b")])
+    orig = SimpleNamespace(_read=lambda pos, n: buf[pos - 7000:pos - 7000 + n], cue_refs=[], seg=0)
+    S = SimpleNamespace(copy_video=False, bpatch=[], drop_lead=[80], orig=orig, nxt=(7000, 7000 + len(buf)), vtn=1,
+                        xpatch=[], A=1000, B=7000, after_v=[(100, b"I" * 9)])
+    patches, _c, _r = st.end_patches(S, [])
+    assert [v for _p, v in patches] == [st.VOID]
+    S.copy_video = True
+    assert st.end_patches(S, [])[0] == []
+
+
 def test_h264_open_i_reads_frame_num_and_poc():
     d = st.length_prefixed([_i_slice(9, 33)], 4)
     assert st.h264_open_i(d, 4, {"sps": H264_SPS, "pps": H264_PPS}) == {"frame_num": 9, "poc_lsb": 33}
