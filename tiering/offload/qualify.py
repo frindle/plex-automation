@@ -15,7 +15,9 @@
    ``lib_path``. A stored ``sha256`` is never trusted. A chunk that differs is read
    again (``compare_remote``): a read that comes right is a fluke, not a bad copy; the
    same wrong bytes every time is ``hash_mismatch``; different wrong bytes every time
-   is ``hash_unsure`` (not tonight);
+   is ``hash_unsure`` (not tonight). With the release's PAR2 index in the NZB, the one
+   read of ``lib_path`` also proves the upload's bytes against it (``par2_plan``), and
+   only a few sample chunks are read back through WebDAV (the playback path);
 4. STAT every segment on the secondary and the primary provider: none missing
    (the primary alone when TIERING_SINGLE_PROVIDER left the secondary out);
 5. restore path: another release of the same title, at least the resolution
@@ -69,6 +71,7 @@ from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title
                       pack_matches)
 from .nntp_stat import NntpUnavailable, ProviderCfg, iter_nzb_ids
 from .usenet_read import CannotTell, UsenetFile
+from . import par2 as par2_mod
 from . import probe as probe_mod
 from . import rar_peek
 
@@ -84,6 +87,7 @@ TWIN_SAMPLES = 5  # places (1 MiB each) a twin's bytes are compared with the loc
 HASH_CHUNK = 16 << 20  # bytes per range read when the remote copy is compared with L
 HASH_REREADS = 2  # fresh reads of a chunk that differs, before the difference counts
 HASH_REREAD_PAUSE = 2.0  # seconds before a reread (times its number)
+PAR2_SAMPLES = 8  # chunks besides the first and the last that are read back when the PAR2 proves the bytes
 HASH_WORKERS = 4  # range reads in flight during the compare
 # Waits before each late read of a chunk AltMount serves wrong while the upload is L (17.5
 # min in all). Seen live: a segment AltMount had restarted mid-read was served with its own
@@ -1222,7 +1226,7 @@ def hole_in_l(want: bytes, theirs: bytes) -> bool:
 
 def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None = None,
                    rereads: int | None = None, workers: int | None = None,
-                   sleep=time.sleep, usenet=None, fault_pauses=None) -> dict:
+                   sleep=time.sleep, usenet=None, fault_pauses=None, only=None) -> dict:
     """Compare the remote copy with ``lib_path`` byte for byte, by range reads.
 
     Range reads are how tierfs plays the file, so they are what has to be right. AltMount
@@ -1257,6 +1261,7 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
     offset; ``zero_filled`` says whether the remote bytes hold a zero run that L lacks;
     ``usenet`` is what the upload said for it: "same", "differ" or None, and ``usenet_why``
     why it said nothing: the CannotTell reason, or "error").
+    ``only``: the chunk offsets to compare (multiples of ``chunk``) instead of every chunk.
     Read errors that outlast the rereads raise AltMountError.
     """
     chunk = chunk or HASH_CHUNK
@@ -1357,7 +1362,7 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
     fd = os.open(lib_path, os.O_RDONLY)
     try:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-            futs = [ex.submit(one, fd, off) for off in range(0, local_size, chunk)]
+            futs = [ex.submit(one, fd, off) for off in (range(0, local_size, chunk) if only is None else only)]
             try:
                 for f in futs:  # in offset order, so first_bad is the lowest bad chunk
                     r = f.result()
@@ -1379,16 +1384,111 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
     return out
 
 
+def sample_offsets(row_id: str, size: int, chunk: int | None = None) -> list[int]:
+    """The chunks a PAR2-proven qualify reads back: the first, the last and PAR2_SAMPLES
+    spread over the file. Fixed per row id, so a retry reads the same ones."""
+    chunk = chunk or HASH_CHUNK
+    n = max(1, -(-size // chunk))
+    picks = {0, n - 1, *random.Random(str(row_id)).sample(range(n), min(PAR2_SAMPLES, n))}
+    return [i * chunk for i in sorted(picks)]
+
+
+class Par2Skip(Exception):
+    """The PAR2 cannot prove these bytes; the whole upload is read instead. The reason."""
+
+
+def par2_plan(usenet, lib_path: str, size: int):
+    """Fetch the release's PAR2 index and choose what it says about L. Returns
+    {"kind", "slice", "vols": [(start, length, head, tail)], "descs"} (a plain upload is one
+    volume, the whole file), or raises Par2Skip. A plain upload: one description with L's length and first-16 KiB MD5.
+    A stored RAR set: no description has L's length, so L is rebuilt into its volumes
+    (``UsenetFile.rar_volumes``) and each volume must be described. Never a guess: no
+    description, two, or any doubt is a Par2Skip."""
+    try:
+        slice_size, descs = par2_mod.parse(usenet.par2_index())
+        with open(lib_path, "rb") as f:
+            md16k = hashlib.md5(f.read(16 << 10)).digest()
+    except par2_mod.Par2Error as e:
+        raise Par2Skip(f"par2 unreadable: {e}") from None
+    except CannotTell as e:
+        raise Par2Skip(f"par2 not fetched: {e}"[:80]) from None
+    same = [d for d in descs if d.length == size]
+    if len(same) > 1:
+        raise Par2Skip("ambiguous: several descriptions of this length")
+    if same:
+        if same[0].md16k != md16k:
+            raise Par2Skip("no match: first 16 KiB differ")
+        return {"kind": "par2", "slice": slice_size, "vols": [(0, size, b"", b"")], "descs": same}
+    try:
+        vols = usenet.rar_volumes()
+    except CannotTell as e:
+        raise Par2Skip(f"no match, not a stored rar set: {e}"[:80]) from None
+    return {"kind": "par2-rar", "slice": None, "vols": vols, "descs": descs}
+
+
+def hash_local_par2(path: str, size: int, plan: dict):
+    """One read of L: its sha256, and the proof against the PAR2 plan. Returns (sha256,
+    verdict) with verdict "ok", "mismatch" (a plain upload's full MD5 or a slice MD5 differs)
+    or a Par2Skip reason (a RAR volume with no description: the whole upload is read)."""
+    vols, ss = plan["vols"], plan["slice"]
+    sha = hashlib.sha256()
+    vm = [hashlib.md5(v[2]) for v in vols]  # each volume's MD5 starts with its head
+    got, cur, left = [], hashlib.md5(), ss
+    pos = vi = 0
+    with open(path, "rb") as f:
+        while pos < size:
+            b = f.read(min(_READ, size - pos))
+            if not b:
+                raise OSError("file shorter than its size")
+            sha.update(b)
+            if ss:
+                mv, i = memoryview(b), 0
+                while i < len(b):
+                    k = min(left, len(b) - i)
+                    cur.update(mv[i:i + k])
+                    left, i = left - k, i + k
+                    if not left:
+                        got.append(cur.digest())
+                        cur, left = hashlib.md5(), ss
+            for j in range(vi, len(vols)):
+                start, ln = vols[j][:2]
+                if start >= pos + len(b):
+                    break
+                a, e = max(pos, start), min(pos + len(b), start + ln)
+                vm[j].update(b[a - pos:e - pos])
+                if start + ln <= pos + len(b):
+                    vi = j + 1
+            pos += len(b)
+    if ss and left != ss:
+        cur.update(b"\0" * left)  # the last slice is summed padded to the slice size
+        got.append(cur.digest())
+    if ss:
+        d = plan["descs"][0]
+        return sha.hexdigest(), "ok" if vm[0].digest() == d.md5 and got == d.slices else "mismatch"
+    for v, m in zip(vols, vm):
+        m.update(v[3])
+    want = {(d.length, d.md5) for d in plan["descs"]}
+    for (_s, ln, head, tail), m in zip(vols, vm):
+        if (len(head) + ln + len(tail), m.digest()) not in want:
+            return sha.hexdigest(), "no match: a rar volume is not described"
+    if len({m.digest() for m in vm}) != len(vm):
+        return sha.hexdigest(), "no match: rar volumes are not distinct"
+    return sha.hexdigest(), "ok"
+
+
 def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_secondary,
-            archive_dir: str, clock=time.time, reads=None, uses_path=None) -> QualifyResult:
+            archive_dir: str, clock=time.time, reads=None, uses_path=None,
+            par2: bool = True) -> QualifyResult:
     """Run the five steps. Every call records an attempt for the row (so ``oldest_first``
     rotates it), whichever way it ends. ``reads`` (a ``bgreads.ReadCounter``): step 3's
-    whole-file read takes one from it first and is not started when it is empty."""
+    whole-file read takes one from it first and is not started when it is empty. ``par2``
+    (TIERING_QUALIFY_PAR2): prove the bytes by the release's PAR2 where it can."""
     noted: list = []
     try:
         res = _qualify(row, noted, reader=reader, importer=importer, indexers=indexers,
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
-                       archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path)
+                       archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
+                       par2=par2)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
         return res
@@ -1414,7 +1514,7 @@ def _drop_import(importer, remote, uses_path) -> None:
 
 def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary,
              stat_secondary, archive_dir: str, clock=time.time, reads=None,
-             uses_path=None) -> QualifyResult:
+             uses_path=None, par2: bool = True) -> QualifyResult:
     fields: dict = {}
     steps: dict = {}
     name = release_name_of(row)
@@ -1845,18 +1945,50 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         return fail("hash", "no_lib_path")
     if reads is not None and not reads.take():  # the rolling cap on background whole-file reads
         return fail("hash", "hash_unsure", kind="read_budget")
-    try:
-        local = sha256_file(str(lib_path))
-    except OSError as e:
-        return fail("hash", "local_unreadable", error=type(e).__name__)
-    fields["sha256"] = local
     # a chunk that stays wrong is checked against the articles themselves
     cfg = next((getattr(c, "cfg", None) for c in (stat_primary, stat_secondary)
                 if isinstance(getattr(c, "cfg", None), ProviderCfg)), None)
     usenet = UsenetFile(nzb_bytes, cfg, local_size_of(lib_path)) if cfg and nzb_bytes else None
-    read[0] = max(0, local_size or 0)
+    path, why, plan, local, only = "full", None, None, None, None
     try:
-        cmp = compare_remote(reader, remote_path, str(lib_path),
+        if not par2:
+            why = "switched off"
+        elif usenet is None:
+            why = "no nzb or provider"
+        else:
+            try:
+                plan = par2_plan(usenet, str(lib_path), local_size_of(lib_path))
+            except Par2Skip as e:
+                why = str(e)
+            except OSError as e:
+                return fail("hash", "local_unreadable", error=type(e).__name__)
+        if plan:
+            try:
+                local, verdict = hash_local_par2(str(lib_path), local_size_of(lib_path), plan)
+            except OSError as e:
+                return fail("hash", "local_unreadable", error=type(e).__name__)
+            fields["sha256"] = local
+            read[0] = max(0, local_size or 0)  # counted as ever: L is read in full whichever path runs
+            if verdict == "mismatch":
+                # the PAR2 describes this file (length, first 16 KiB) and L's bytes differ from it
+                if grabbed is not None:
+                    _strike(indexers, scoped(grabbed), refuted_ttl, "hash_mismatch")
+                return refuted("hash", "hash_mismatch", kind="par2", path=plan["kind"],
+                               **({"struck": True} if grabbed is not None else {}),
+                               **({"via": via} if via else {}))
+            if verdict == "ok":
+                path = plan["kind"]
+                only = sample_offsets(row.get("id") or name, local_size_of(lib_path))
+            else:
+                why = verdict
+        if local is None:
+            try:
+                local = sha256_file(str(lib_path))
+            except OSError as e:
+                return fail("hash", "local_unreadable", error=type(e).__name__)
+            fields["sha256"] = local
+            read[0] = max(0, local_size or 0)
+        cmp = compare_remote(reader, remote_path, str(lib_path), only=only,
                              usenet=usenet.read if usenet else None)
     except _ERRORS as e:
         return fail("hash", "read_failed", error=type(e).__name__)
@@ -1864,6 +1996,9 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         if usenet:
             usenet.close()
     info = {k: cmp[k] for k in ("chunks", "rereads", "fixed", "first_bad", "zero_filled")}
+    info["path"] = path
+    if why:
+        info["why"] = why
     if via:
         info["via"] = via
     if cmp.get("read_faults"):

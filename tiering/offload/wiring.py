@@ -17,6 +17,8 @@ Environment (all read by the client constructors, none logged):
   TIERING_WEEKLY_REPORT                 weekly report (default: "weekly_report.md" next to TIERING_DB)
   TIERING_MAX_BG_READS                  whole-file remote reads per rolling 20 h (default: no cap), counted in
                                         TIERING_DB; background reads wait when it is spent (see bgreads.py)
+  TIERING_QUALIFY_PAR2                  default 1: prove the upload's bytes by its PAR2 and read back only a few
+                                        sample chunks; 0: read the whole upload back for every file (qualify.py)
   ESCALATION_QUEUE_URL, ESCALATION_QUEUE_TOKEN, ESCALATION_REPO
                                         optional, all three or none: an indexer answer the client
                                         cannot read is reported to the queue as a count and the
@@ -125,7 +127,8 @@ def qualify_from_env(env=None):
         c = clients(e)
         return qualify.qualify(row, reader=c.reader, importer=c.importer, indexers=c.indexers,
                                stat_primary=c.stat_primary, stat_secondary=c.stat_secondary,
-                               archive_dir=c.archive, reads=read_counter(e), uses_path=uses_path)
+                               archive_dir=c.archive, reads=read_counter(e), uses_path=uses_path,
+                               par2=e.get("TIERING_QUALIFY_PAR2", "1").strip() != "0")
     return run
 
 

@@ -5057,6 +5057,9 @@ class Runner:
             if not st.update_if(db, id, "whole", **fields):
                 log.info("demote %s dropped: row changed during qualify", id)
                 return
+            hs = (getattr(q, "steps", None) or {}).get("hash") or {}
+            if hs.get("path"):  # which proof ran (par2, par2-rar, full) and why a fallback: the morning report counts them
+                st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
             row = st.get(db, id)
             block = self._demote_block(self.clock())  # qualify takes a while
             if block or row.get("rating_key") in self.desired_rks:

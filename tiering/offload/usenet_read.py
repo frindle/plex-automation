@@ -27,6 +27,7 @@ from .nntp_stat import NntpUnavailable, ProviderCfg, _Conn
 RAR5_SIG = b"Rar!\x1a\x07\x01\x00"
 MAX_VOLUMES = 127  # shortcut: a bigger set has a 2-byte volume-number vint, parse it when one shows up
 
+PAR2_MAX_PARTS = 64  # articles of a par2 index (~45 MB): a bigger one is not an index
 MAX_FILES_PROBED = 3  # NZB files (largest first) whose first part is fetched to find L
 _T = bytes((i - 42) & 0xFF for i in range(256))
 
@@ -355,6 +356,53 @@ class UsenetFile:
                     self.failed = str(e)  # no file to read: the same for every chunk
                     raise CannotTell(self.failed) from None  # a probed part, not one of the range
                 raise
+
+    def par2_index(self) -> bytes:
+        """The NZB's smallest .par2 file (its index: the recovery volumes are not needed),
+        fetched and CRC-checked. CannotTell when the NZB names none, or it is too big."""
+        with self.mu:
+            try:
+                cands = []
+                for subj, ids in nzb_entries(self.nzb_bytes):  # largest first
+                    q = re.search(r'"([^"]+)"', subj)
+                    if q and q.group(1).lower().endswith(".par2"):
+                        cands.append(ids)
+                if not cands:
+                    raise CannotTell("no par2")
+                if len(cands[-1]) > PAR2_MAX_PARTS:
+                    raise CannotTell("par2 too big")
+                return b"".join(ydecode(self._body(m))[1] for m in cands[-1])
+            except NntpUnavailable as e:
+                raise CannotTell(f"provider {e.kind}") from None
+
+    def rar_volumes(self) -> list[tuple[int, int, bytes, bytes]]:
+        """(start, length, head, tail) per volume of the stored RAR5 set that holds L: L's
+        slice [start, start + length) sits between ``head`` (the volume's bytes before it)
+        and ``tail`` (after it), both fetched and CRC-checked. The volume is exactly
+        head + L's slice + tail when the upload is L. CannotTell as ``read`` does."""
+        with self.mu:
+            try:
+                if self.vols is None:
+                    self._find_rar(nzb_entries(self.nzb_bytes))
+                out = []
+                for v in range(len(self.vols)):
+                    start, off, ln = self._span(v)
+                    ids, p, vsize, *_ = self._volume(v)
+                    head = self._first(ids[0])[1][:off]
+                    self.first.pop(ids[0], None)  # not kept: a long set would hold every first part
+                    k0, tail = (off + ln) // p, bytearray()
+                    for k in range(k0, len(ids)):
+                        info, data = ydecode(self._body(ids[k]))
+                        if info["begin"] != k * p + 1 or info["size"] != vsize:
+                            raise CannotTell("part out of place")
+                        tail += data
+                    tail = bytes(tail[off + ln - k0 * p:])
+                    if len(head) != off or len(tail) != vsize - off - ln:
+                        raise CannotTell("rar volume bytes")
+                    out.append((start, ln, head, tail))
+                return out
+            except NntpUnavailable as e:
+                raise CannotTell(f"provider {e.kind}") from None
 
     def close(self):
         with self.mu:
