@@ -32,14 +32,16 @@ import threading
 import blake3
 
 from . import audunits
+from . import avaudio as av
 from . import stitch as sx
 
 # codecs whose rebuild the lab has proven end to end (runner job 2801: donor of another codec and an identical one, moov and
 # every other byte outside the stretch unchanged, zero decode errors, Plex's transcoder across both seams); the rest keep
 # their sound local. TIERING_MP4_AUDIO="" turns it off.
-PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,ac3,opus").split(",")) & {"aac", "heaac", "ac3", "eac3", "opus"}
-SPF = {"aac": 1024, "heaac": 2048, "ac3": 1536, "eac3": 1536, "opus": 960}  # samples a frame holds
-DONOR_CODEC = {"aac": "aac", "heaac": "aac", "ac3": "ac3", "eac3": "eac3", "opus": "opus"}  # ffprobe's name: same codec, so bytes may match
+# mp3, mp2 and pcm are built but stay off until the labs pass: TIERING_MP4_AUDIO="aac,ac3,opus,mp3,mp2,pcm" turns them on
+PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,ac3,opus").split(",")) & {"aac", "heaac", "ac3", "eac3", "opus", "mp3", "mp2", "pcm"}
+SPF = {"aac": 1024, "heaac": 2048, "ac3": 1536, "eac3": 1536, "opus": 960, "mp3": 1152, "mp2": 1152}  # samples a frame holds (pcm: the sample table says)
+DONOR_CODEC = {"aac": "aac", "heaac": "aac", "ac3": "ac3", "eac3": "eac3", "opus": "opus", "mp3": "mp3", "mp2": "mp2", "pcm": None}  # ffprobe's name: same codec, so bytes may match
 FF_LOCK = threading.Lock()
 CAP_KB, FF_TIMEOUT_S = 2097152, 900
 AAC_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
@@ -203,9 +205,55 @@ def eac3_joc(frame: bytes) -> bool:
         return False
 
 
-def entry_info(fourcc: bytes, cfgs: dict, ch: int, rate: int):
-    """{key, ch, rate} for a track the rebuild can make, else None. cfgs: {box type: payload}"""
+def _mpa_info(heads, ch, rate):
+    """mp3 / mp2 info from the first valid MPEG audio frame header among heads [(sample size, first 6 bytes)] (a punched sample
+    reads as zeros and is skipped), else None. MP3 is MPEG-1 only (1152 samples a frame; the 576 of MPEG-2 is not in SPF)"""
+    for size, h in heads:
+        for kind in ("mp3", "mp2"):
+            m = av._mpa(h, 0, kind)
+            if m is None or m == av.NEED or m[0] != size:
+                continue
+            ver = h[1] >> 3 & 3
+            sr = av._SR[ver][h[2] >> 2 & 3]
+            if (kind == "mp3" and ver != 3) or sr != rate or ch != (1 if h[3] >> 6 == 3 else 2):
+                return None
+            return dict(key=kind, ch=ch, rate=rate, first=bytes(h[:4]))
+    return None
+
+
+# QuickTime / ISO PCM sample entries -> (ffmpeg kind, bits, big endian) when the layout is one the rebuild writes
+def _pcm_info(fourcc, cfgs, ch, rate, bits, flags):
+    be = cfgs.get(b"enda", b"")[-1:] != b"\x01"  # QuickTime: big endian unless enda says 1
+    if fourcc == b"sowt":
+        kind, bits, be = "pcm_s16", 16, False
+    elif fourcc == b"twos" and bits == 16:
+        kind = "pcm_s16"
+    elif fourcc in (b"in24", b"in32") and bits == (24 if fourcc == b"in24" else 32):
+        kind = "pcm_s%d" % bits
+    elif fourcc in (b"fl32", b"fl64") and bits == int(fourcc[2:]):
+        kind = "pcm_f%d" % bits
+    elif fourcc == b"raw " and bits == 8:
+        kind, be = "pcm_u8", False
+    elif fourcc == b"lpcm" and flags is not None and flags & 8:  # packed: kFloat 1, BigEndian 2, SignedInteger 4
+        be = bool(flags & 2)
+        kind = ("pcm_f%d" % bits if bits in (32, 64) else None) if flags & 1 else ("pcm_s%d" % bits if flags & 4 and bits in (16, 24, 32) else "pcm_u8" if bits == 8 and not flags & 4 else None)
+    elif fourcc in (b"ipcm", b"fpcm") and b"pcmC" in cfgs and len(cfgs[b"pcmC"]) >= 6:
+        be, bits = not cfgs[b"pcmC"][4] & 1, cfgs[b"pcmC"][5]  # format_flags bit 0: little endian
+        kind = ("pcm_f%d" % bits if bits in (32, 64) else None) if fourcc == b"fpcm" else ("pcm_s%d" % bits if bits in (16, 24, 32) else None)
+    else:
+        return None
+    return dict(key="pcm", kind=kind, ch=ch, rate=rate, bits=bits, be=be and bits > 8, fb=ch * bits // 8) if kind and ch in (1, 2) else None
+
+
+def entry_info(fourcc: bytes, cfgs: dict, ch: int, rate: int, bits: int = 16, heads=(), flags=None):
+    """{key, ch, rate} for a track the rebuild can make, else None. cfgs: {box type: payload}; bits: the entry's sample size;
+    heads: [(sample size, first 6 bytes)] of some samples (mp3 / mp2: the layer is in the frame header); flags: lpcm's format flags"""
     try:
+        if fourcc == b"mp4a" and b"esds" in cfgs and _esds(cfgs[b"esds"])[0] in (0x69, 0x6B) or fourcc == b".mp3":
+            return _mpa_info(heads, ch, rate)
+        pcm = _pcm_info(fourcc, cfgs, ch, rate, bits, flags)
+        if pcm:
+            return pcm
         if fourcc == b"mp4a" and b"esds" in cfgs:
             oti, asc = _esds(cfgs[b"esds"])
             a = sx.asc_info(asc) if asc else None  # (core type, core rate, channel configuration, SBR rate)
@@ -416,12 +464,21 @@ def _he_floor(asc, core, orate, ch):
         return None
 
 
+PCM_MIN = 256  # shortcut: a PCM track cut into samples of one frame (4 bytes) stays local; group them when such files turn up
+
+
 def provable(info, sizes) -> bool:
     """whether the rebuild can make every sample of a track at its exact size (decided at offload, so it never falls to silence):
     HE-AAC needs fdkaac and no sample under its smallest frame (a track with one stays local); E-AC-3 needs the encoder to write a frame of each size (a few frames of silence at that bitrate show it)"""
     if info["key"] == "heaac":  # fdkaac must work for the layout, and every sample must be big enough for its frames
         fl = _he_floor(info["asc"], info["core"], info["rate"], info["ch"])
         return fl is not None and min(sizes, default=fl) >= fl
+    if info["key"] == "mp3":  # every frame size one of the bit rates' sizes (with or without the padding byte)
+        return bool(sizes) and set(sizes) <= set(av._mp3_rates(3, info["rate"]))
+    if info["key"] == "mp2":  # the encoder's padding pattern has to give the original's sizes from some frame on
+        return bool(sizes) and av._mp2_fits(info["first"], list(sizes))
+    if info["key"] == "pcm":  # whole PCM frames, and samples big enough to be worth a hash record each
+        return bool(sizes) and all(z % info["fb"] == 0 and z >= PCM_MIN for z in sizes)
     if info["key"] != "eac3":
         return True
     ss = set(sizes)
@@ -498,10 +555,35 @@ def make_he(S, t, ds, run, punched, out):
     raise sx.ToolError("HE-AAC rebuild: " + why)
 
 
-def make(key, info, src, aidx, t, sizes, rep):
-    """len(sizes) frames, the i-th exactly sizes[i] bytes, from stream aidx of `src` starting at t (s)"""
+def make_pcm(info, src, aidx, t, sizes):
+    """PCM samples of the original's format from the donor's sound (avaudio.encode_fixed makes little-endian WAV samples)"""
+    kind, fb = info["kind"], info["fb"]
+    wfx = struct.pack("<HHIIHH", 3 if kind.startswith("pcm_f") else 1, info["ch"], info["rate"], info["rate"] * fb, fb, info["bits"])
+    b = av.encode_fixed(kind, src, aidx, t, sum(sizes), wfx)
+    if info["be"]:
+        w = info["bits"] // 8
+        a = bytearray(b)
+        for k in range(w):
+            a[k::w] = b[w - 1 - k::w]
+        b = bytes(a)
+    out, p = [], 0
+    for z in sizes:
+        out.append(b[p:p + z])
+        p += z
+    return out
+
+
+def make(key, info, src, aidx, t, sizes, rep, tail=0):
+    """len(sizes) frames, the i-th exactly sizes[i] bytes, from stream aidx of `src` starting at t (s). tail: bytes at the
+    last MP3 frame's end the original's next frame takes from the bit reservoir (left zero)"""
     n = len(sizes)
     got = [None] * n
+    if key == "pcm":
+        return make_pcm(info, src, aidx, t, sizes)
+    if key == "mp3":  # avaudio's rung 2: encoder frames re-headed to the original's bit rate index and padding
+        return av.encode_mp3(src, aidx, t, sizes, info["first"], info["ch"], min(tail, max(0, sizes[-1] - 38)))
+    if key == "mp2":
+        return av.encode_framed("mp2", src, aidx, t, sizes, info["first"], info["ch"])
     if key == "eac3":  # one encode per frame size, at the bitrate that is that size; a frame that misses is an error, never silence
         for sz in set(sizes):
             fr = encode(key, info, _inp(src, aidx, t, ENC[key][2]), n, _br(info, sz))
@@ -543,7 +625,7 @@ def rebuild(S, lo, hi):
         have, pk = {}, []
         if t["key"] == "eac3" and ds is None:
             raise sx.Refuse("the replacement has no sound track for the E-AC-3 track %s" % tid)
-        if ds is not None and dcodec == DONOR_CODEC[t["key"]]:
+        if ds is not None and DONOR_CODEC[t["key"]] and dcodec == DONOR_CODEC[t["key"]]:
             n = int((t["dts"][idx[-1]] - t["dts"][idx[0]]) / t["spf_ticks"]) + int(3 * t["rate"] / t["spf"]) + 8
             end = t["clk"] + t["dts"][idx[-1]] / t["timescale"] + S.voff_a + 0.5
             for _ in range(5):  # the read starts at the cue before t0 - 1.5, so n packets can stop short of the stretch's end
@@ -597,7 +679,7 @@ def rebuild(S, lo, hi):
                 for i, f in make_he(S, t, ds, run, idxset, out).items():
                     out[t["offs"][i]] = f
                 continue
-            fr = make(t["key"], t, S.repl, ds, ts0, sz, r2)
+            fr = make(t["key"], t, S.repl, ds, ts0, sz, r2, _reservoir(S, t, out, run[-1] + 1) if t["key"] == "mp3" else 0)
             rep["silent"] += r2.get("silent", 0)
             if t["key"] == "eac3" and (t["joc"] or t["dep"]):
                 rep["cored"] = rep.get("cored", 0) + len(run)
@@ -606,6 +688,20 @@ def rebuild(S, lo, hi):
         if rep.get("cored"):
             rep["loses"] = "%s: %d samples hold the 5.1 core only" % ("Dolby Atmos objects" if t["joc"] else "the dependent substream (7.1)", rep["cored"])
     return out
+
+
+def _reservoir(S, t, out, j):
+    """main_data_begin (bytes taken from the frames before it) of MP3 sample j, the one after a rebuilt run: its data starts
+    that far back in the run's last frame, which is left zero there. 0 when there is no such sample or it cannot be read"""
+    if j >= len(t["offs"]):
+        return 0
+    o = t["offs"][j]
+    d = out[o] if o in out else S.orig._read(o, 8)
+    k = 4 if d[1] & 1 else 6
+    try:
+        return (d[k] << 1 | d[k + 1] >> 7) if d[1] >> 3 & 3 == 3 else d[k]
+    except IndexError:
+        return 0
 
 
 def _same_layout(S, t, ds, pk):

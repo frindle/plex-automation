@@ -258,16 +258,27 @@ class Mp4Layout:
         """atracks[tid]: a sound track mp4audio can make again (its sample table, rate, layout), else nothing"""
         try:
             ch, rate = struct.unpack_from(">H", b, e[1] + 16)[0], struct.unpack_from(">I", b, e[1] + 24)[0] >> 16
-            if struct.unpack_from(">H", b, e[1] + 8)[0]:
-                return  # a version 1 or 2 sound entry has a longer header
-            cfgs = {k: bytes(b[ca:cz]) for k, ca, cz in _kids(b, e[1] + 28, e[2])}
-            info = mp4audio.entry_info(bytes(b[e[1] - 4:e[1]]), cfgs, ch, rate)
+            bits, ver, flags, kids = struct.unpack_from(">H", b, e[1] + 18)[0], struct.unpack_from(">H", b, e[1] + 8)[0], None, 28
+            fcc = bytes(b[e[1] - 4:e[1]])
+            if ver == 2 and fcc == b"lpcm":  # QuickTime sound description 2: rate (float64), channels, bits, PCM flags
+                rate, (ch, _x, bits, flags), kids = int(struct.unpack_from(">d", b, e[1] + 32)[0]), struct.unpack_from(">IIII", b, e[1] + 40), 64
+            elif ver == 1 and fcc in (b"twos", b"sowt", b"in24", b"in32", b"fl32", b"fl64", b".mp3"):
+                kids = 44  # version 1 adds four 32-bit fields
+            elif ver:
+                return  # another longer header
+            cfgs = {}
+            for k, ca, cz in _kids(b, e[1] + kids, e[2]):
+                cfgs[k] = bytes(b[ca:cz])
+                if k == b"wave":  # QuickTime keeps esds and enda inside a wave box
+                    cfgs.update({k2: bytes(b[c2:z2]) for k2, c2, z2 in _kids(b, ca, cz)})
+            sizes, offs, dts, _cts, _sync = _samples(b, *stbl)
+            heads = [(sizes[k], self._read(offs[k], 6)) for k in sorted({i * (len(offs) - 1) // 31 for i in range(32)})] if offs else []
+            info = mp4audio.entry_info(fcc, cfgs, ch, rate, bits, heads, flags)
             if info is None:
                 return
-            sizes, offs, dts, _cts, _sync = _samples(b, *stbl)
             deltas = [y - x for x, y in zip(dts, dts[1:])]
             tick = max(set(deltas), key=deltas.count) if deltas else 0
-            spf = mp4audio.SPF[info["key"]]
+            spf = mp4audio.SPF.get(info["key"]) or round(tick * info["rate"] / ts)  # pcm: whatever the sample table holds
             if not tick or round(tick * info["rate"] / ts) != spf or sum(1 for x in deltas if x != tick) > len(deltas) // 100:
                 return  # a muxer that did not cut whole frames: its samples are no frames to make again
             if info["key"] == "eac3" and not info["joc"]:  # the frames say Atmos when the dec3 does not
