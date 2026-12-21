@@ -704,8 +704,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     near = _nearest_first(source_resolution(row))
     cands.sort(key=lambda r: (near(r.resolution),
                               (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
-                              -audio_alike(r.title, own_name),
-                              _clean(r.title) == own_name, _clean(r.title), r.link))
+                              _clean(r.title) == own_name, -audio_alike(r.title, own_name), _clean(r.title), r.link))
     counted: list[frozenset] = []
     best = 0
     fails = 0
