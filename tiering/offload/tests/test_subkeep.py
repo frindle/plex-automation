@@ -300,3 +300,27 @@ def test_covers_subs_reads_only_the_header_and_the_sha(tmp_path):
     k.feed(0, b"abcd")
     assert "error" not in k.commit(SHA)
     assert subkeep.covers_subs(stub, "m", SHA, 9)  # an MP4 keeps every byte but the video samples
+
+
+@pytest.mark.parametrize("step", [1, 7, 1000])
+def test_an_mp4_punches_audio_samples_whole_and_keeps_only_a_hash_of_each(tmp_path, step):
+    from tiering.offload import mp4audio
+    data = bytes(range(256)) * 4
+    lo, hi = 100, 900
+    p = str(tmp_path / "keep")
+    t = subkeep.KeepTap(lo, hi, [(300, 50)], p, aud=[(120, 60), (360, 100), (500, 1)])
+    for off in range(0, len(data), step):
+        t.feed(off, data[off:off + step])
+    r = t.commit("ab" * 32)
+    assert r["hashed"] == 3
+    k = subkeep.load(p, lo, hi, "ab" * 32)
+    assert k.hashes == {120: (60, mp4audio.hash8(data[120:180])), 360: (100, mp4audio.hash8(data[360:460])),
+                        500: (1, mp4audio.hash8(data[500:501]))}
+    assert k.read(180, 300) == data[180:300] and k.read(350, 360) == data[350:360]
+    with pytest.raises(ValueError):
+        k.read(100, 180)  # an audio sample the rebuild did not give
+    got = k.read(100, 180, {120: b"x" * 60})
+    assert got == data[100:120] + b"x" * 60
+    with pytest.raises(ValueError):
+        k.read(100, 180, {120: b"x" * 59})  # not the size the original's sample had
+    assert r["bytes"] == 800 - 50 - 161  # only the kept bytes were stored, not the sound
