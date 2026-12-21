@@ -1193,7 +1193,7 @@ class Rescue:
             try:
                 return self._build(S, c)
             except sx.ToolError as e:
-                why = _why(e, tail=True)
+                why = _why(e, n=900, tail=True)  # all of err_text: the encoder's first line says why
                 if i == GPU_TRIES - 1:
                     if enc.endswith(("_nvenc", "_qsv")):
                         raise _GpuGaveUp(enc, why) from None

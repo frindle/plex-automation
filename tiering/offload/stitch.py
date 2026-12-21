@@ -3223,13 +3223,19 @@ def vp9_same_why(a: dict, b: dict) -> list:
 
 # ---------------------------------------------------------------- ffmpeg helpers
 
+def err_text(b, n=400):
+    """a tool's stderr for an error: its first words (often the cause: ffmpeg's encoder says why first) and its last"""
+    t = b.decode("utf-8", "replace").strip()
+    return t if len(t) <= 2 * n + 5 else t[:n] + " ... " + t[-n:]
+
+
 def run(cmd, check=True, timeout=None):
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise ToolError("%s still running after %d s" % (cmd[0], timeout)) from None
     if check and r.returncode:
-        raise ToolError("%s failed: %s" % (cmd[0], r.stderr[-400:].decode("utf-8", "replace")))
+        raise ToolError("%s failed: %s" % (cmd[0], err_text(r.stderr)))
     return r
 
 
@@ -3262,7 +3268,7 @@ def _bounded(cmd, name, timeout, check):
         except subprocess.TimeoutExpired:
             raise ToolError("%s still running after %d s" % (name, timeout)) from None
     if check and r.returncode:
-        raise ToolError("%s failed: %s" % (name, r.stderr[-400:].decode("utf-8", "replace")))
+        raise ToolError("%s failed: %s" % (name, err_text(r.stderr)))
     return r
 
 
