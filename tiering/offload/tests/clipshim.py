@@ -151,6 +151,9 @@ def call_shape(argv):
     return outs, "-" in argv[1:]
 
 
+POOLS = re.compile(r"(?<![\w-])pools=\d+")
+
+
 def normalize(argv, outs):
     """(argv with files named by content hash or output position, {placeholder: path})"""
     names, by_ph = {}, {}
@@ -166,12 +169,15 @@ def normalize(argv, outs):
         return None
 
     res = argv[:1]
-    for t in argv[1:]:
+    for i, t in enumerate(argv[1:], 1):
+        if argv[i - 1] == "--pools":  # x265's pool follows the CPU count (stitch.x265_threads): not part of the key
+            res.append("N")
+            continue
         r = one(t)
         if r is None and "=" in t:
             k, v = t.split("=", 1)
             r = one(v) and k + "=" + one(v)
-        res.append(r or t)
+        res.append(POOLS.sub("pools=N", r or t))
     return res, by_ph
 
 

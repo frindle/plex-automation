@@ -131,3 +131,12 @@ def test_a_preset_shim_dir_is_honoured_with_control(tmp_path, monkeypatch):
     monkeypatch.delenv("TIERING_CLIP_INSTALLED", raising=False)
     c.install()
     assert os.environ["TIERING_CLIP_SHIM_DIR"] == str(preset)
+
+
+def test_the_x265_pool_size_is_not_part_of_the_key():
+    a, _ = c.normalize(["x265", "--pools", "11", "--frame-threads", "4", "-o", "o.hevc"], ["o.hevc"])
+    b, _ = c.normalize(["x265", "--pools", "4", "--frame-threads", "4", "-o", "o.hevc"], ["o.hevc"])
+    assert a == b and "11" not in a
+    f, _ = c.normalize(["ffmpeg", "-x265-params", "open-gop=0:pools=11:frame-threads=4", "o.mkv"], [])
+    g, _ = c.normalize(["ffmpeg", "-x265-params", "open-gop=0:pools=2:frame-threads=4", "o.mkv"], [])
+    assert f == g and f[2] == "open-gop=0:pools=N:frame-threads=4"
