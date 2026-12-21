@@ -66,13 +66,15 @@ def audio_clock(path, t, i):
 
 def donor_streams(orig_tracks, rstreams):
     """{track id: (a:j index in the donor, its codec name)}: the donor's sound track of the same language, else
-    the one at the same place; a track with none is missing (its samples come back silent)"""
+    the one at the same place, else its first unused one, else its first (like stitch.pick_stream: sound beats silence)"""
     ds = [x for x in rstreams if x.get("codec_type") == "audio"]
     used, out = set(), {}
     for tid, t in sorted(orig_tracks.items(), key=lambda kv: kv[1]["ordinal"]):
         j = next((j for j, x in enumerate(ds) if j not in used and (x.get("tags") or {}).get("language") == t["lang"] != "und"), None)
         if j is None and t["ordinal"] < len(ds) and t["ordinal"] not in used:
             j = t["ordinal"]
+        if j is None and ds:
+            j = next((k for k in range(len(ds)) if k not in used), 0)
         if j is not None:
             used.add(j)
             out[tid] = (j, ds[j].get("codec_name"))
@@ -340,13 +342,11 @@ def rebuild(S, lo, hi):
         for run in runs:
             sz = [t["sizes"][i] for i in run]
             ts0 = t["clk"] + t["dts"][run[0]] / t["timescale"] + S.voff_a
-            if ds is None:
-                fr = [silence(t["key"], t, s) for s in sz]
-                rep["silent"] += len(sz)
-            else:
-                r2 = {}
-                fr = make(t["key"], t, S.repl, ds, ts0, sz, r2)
-                rep["silent"] += r2.get("silent", 0)
+            if ds is None:  # only a donor with no sound at all, as avaudio refuses
+                raise sx.Refuse("the replacement has no audio")
+            r2 = {}
+            fr = make(t["key"], t, S.repl, ds, ts0, sz, r2)
+            rep["silent"] += r2.get("silent", 0)
             for i, f in zip(run, fr):
                 out[t["offs"][i]] = f
     return out

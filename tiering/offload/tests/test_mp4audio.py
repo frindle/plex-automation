@@ -99,3 +99,10 @@ def test_entry_info_takes_only_what_can_be_made_again():
     joc = bytes([0x03, 0xC0, 0x20, 0x00, 0x00, 0x01, 0x00])
     assert ma.entry_info(b"ec-3", {b"dec3": joc}, 6, 48000) is None
     assert ma.entry_info(b"fLaC", {}, 2, 48000) is None
+
+
+def test_a_track_the_donor_lacks_takes_its_first_sound_track_not_silence():
+    orig = {1: {"ordinal": 0, "lang": "eng"}, 2: {"ordinal": 1, "lang": "eng"}}  # main + commentary
+    donor = [{"codec_type": "video"}, {"codec_type": "audio", "codec_name": "ac3", "tags": {"language": "eng"}}]
+    assert ma.donor_streams(orig, donor) == {1: (0, "ac3"), 2: (0, "ac3")}
+    assert ma.donor_streams(orig, [{"codec_type": "video"}]) == {}
