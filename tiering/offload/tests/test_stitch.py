@@ -1239,7 +1239,7 @@ def test_a_single_encode_chunk_encodes_each_run_at_its_own_rate(tmp_path, monkey
            for i in range(3)]
     target = [k * 40 for k in range(75)]
     keys = {target[k] for k in (0, 25, 50)}
-    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, t in keys, bytes(800)) for t in slots])
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, t in keys, bytes(3500)) for t in slots])  # ~88% of a room: no fill pass
     S = SimpleNamespace(
         chunks=[dict(i0=0, i1=3, k0=0, k1=75, bps=30_000, maxr=38_000)], vtn=1, copy_video=False, ivs=ivs,
         kidx=[0, 25, 50], N=75, fps=Fraction(25), target=target, aux_by=[[], [], []], placed_v=[],
@@ -1250,6 +1250,54 @@ def test_a_single_encode_chunk_encodes_each_run_at_its_own_rate(tmp_path, monkey
     assert [(ss, ks) for _b, ss, ks in asked] == [(0.0, [0, 25]), (2.0, [0])]  # the busy two at once, the quiet one alone
     assert asked[0][0] == 0.85 * 0.95 * 700_000 and asked[1][0] == 0.85 * 0.95 * 40_000
     assert [x["rate"] for x in per] == [asked[0][0], asked[0][0], asked[1][0]]
+
+
+def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3):
+    """build_chunk of n 100 kB intervals with equal rooms (one run); size_at(encode number, interval) is a
+    frame's size there. Returns (bps of each encode asked, per-interval report)"""
+    from fractions import Fraction
+    from types import SimpleNamespace
+    asked = []
+    monkeypatch.setattr(st, "video_cmd", lambda v, src, ss, dur, bps, maxr, buf, keys, out, **k: ("enc", bps))
+    ivs = [{"t": i * 1000, "pos": 5000 + i * 100_000, "end_pos": 105_000 + i * 100_000, "end_t": (i + 1) * 1000}
+           for i in range(n)]
+    target = [k * 40 for k in range(25 * n)]
+    keys = {target[25 * k] for k in range(n)}
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [
+        (t, t in keys, bytes(size_at(len(asked), t // 1000))) for t in slots])
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=n, k0=0, k1=25 * n, bps=30_000, maxr=38_000)], vtn=1, copy_video=False, ivs=ivs,
+        kidx=[25 * k for k in range(n)], N=25 * n, fps=Fraction(25), target=target, aux_by=[[] for _ in ivs],
+        placed_v=[], v={"enc": enc}, repl="r", tmp=lambda name: str(tmp_path / name),
+        timed=lambda c: asked.append(c[1]), v_start=lambda k: k / 25, ps_est=0, fb=0, pid=None,
+        secs=lambda t: t / 1000, tight=[100_000] * n)
+    return asked, st.build_chunk(S, 0)[2]
+
+
+def test_fill_scale_raises_a_thin_run_by_at_most_the_step():
+    assert st.fill_scale(90, 100) is None and st.fill_scale(80, 100) is None
+    assert st.fill_scale(60, 100) == pytest.approx(0.92 / 0.6)
+    assert st.fill_scale(10, 100) == st.FILL_STEP
+
+
+def test_a_thin_quick_sync_run_is_encoded_again_richer_and_the_intervals_that_fit_take_it(tmp_path, monkeypatch):
+    # first encode fills 10% of the room; the second (x1.8) is too big for interval 1 only
+    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 400 if ne == 1 else (5000 if k == 1 else 2000))
+    assert len(asked) == 2 and asked[1] == pytest.approx(1.8 * asked[0])
+    assert [x["fill"] for x in per] == [1, 0, 1] and [x["retries"] for x in per] == [0, 0, 0]
+    assert [x["rate"] for x in per] == [int(asked[0] * 1.8), int(asked[0]), int(asked[0] * 1.8)]
+
+
+def test_a_run_already_over_the_minimum_gets_no_second_encode(tmp_path, monkeypatch):
+    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3500)  # 88% of the room
+    assert len(asked) == 1 and [x["fill"] for x in per] == [0, 0, 0]
+
+
+@pytest.mark.parametrize("enc", ["libx264", "libx265"])
+def test_a_cpu_encoder_run_never_gets_a_second_encode(tmp_path, monkeypatch, enc):
+    monkeypatch.setattr(st, "X265_JOBS", 1)
+    asked, per = _fill_chunk(tmp_path, monkeypatch, enc, lambda ne, k: 400)
+    assert len(asked) == 1 and [x["fill"] for x in per] == [0, 0, 0]
 
 
 def test_a_copied_picture_that_does_not_fit_is_refused_without_an_encode(tmp_path, monkeypatch):
