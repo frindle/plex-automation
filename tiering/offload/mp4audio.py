@@ -142,6 +142,67 @@ def _dec3(d):
     return (2, 1, 2, 3, 3, 4, 4, 5)[d[3] >> 1 & 7] + (d[3] & 1), bool(ext and ext[0] & 1), bool(ndep)
 
 
+def eac3_joc(frame: bytes) -> bool:
+    """whether an independent E-AC-3 frame flags Atmos (flag_ec3_extension_type_a, the first addbsi byte's last bit), as
+    ffmpeg's ff_eac3_parse_header reads it. A dec3 box may leave the flag out (12-21 lab 2917: an Atmos MP4 whose dec3 had
+    no extension), so the frames have the last word. False for anything that is not such a frame"""
+    try:
+        g = sx.Bits(frame)
+        if g.u(16) != 0x0B77:
+            return False
+        ftype, _sid, _fsz, fscod = g.u(2), g.u(3), g.u(11), g.u(2)
+        nblk = 6 if fscod == 3 else (1, 2, 3, 6)[g.u(2)]
+        if fscod == 3:
+            g.u(2)
+        acmod, lfe = g.u(3), g.u(1)
+        if ftype != 0 or g.u(5) <= 10:  # bsid: E-AC-3 is 11 to 16
+            return False
+        for _ in range(1 if acmod else 2):  # dialnorm, compre/compr
+            g.u(5)
+            if g.u(1):
+                g.u(8)
+        if g.u(1):  # mixmdate
+            if acmod > 2:
+                g.u(2)
+                if acmod & 1:
+                    g.u(6)
+                if acmod & 4:
+                    g.u(6)
+            if lfe and g.u(1):
+                g.u(5)
+            for _ in range(1 if acmod else 2):  # pgmscle
+                if g.u(1):
+                    g.u(6)
+            if g.u(1):  # extpgmscle
+                g.u(6)
+            mixdef = g.u(2)
+            g.u((0, 5, 12)[mixdef] if mixdef < 3 else (g.u(5) + 2) * 8)
+            if acmod < 2:
+                for _ in range(1 if acmod else 2):  # paninfoe
+                    if g.u(1):
+                        g.u(14)
+            if g.u(1):  # frmmixcfginfoe
+                for _ in range(nblk):
+                    if nblk == 1 or g.u(1):
+                        g.u(5)
+        if g.u(1):  # infomdate
+            g.u(5)
+            if acmod == 2:
+                g.u(4)
+            if acmod >= 6:
+                g.u(2)
+            for _ in range(1 if acmod else 2):
+                if g.u(1):
+                    g.u(8)
+            if fscod < 3:
+                g.u(1)
+        if nblk != 6:  # convsync
+            g.u(1)
+        return bool(g.u(1) and g.u(6) >= 0 and g.u(8) & 1)  # addbsie, addbsil, then the flag
+    except IndexError:
+        return False
+
+
 def entry_info(fourcc: bytes, cfgs: dict, ch: int, rate: int):
     """{key, ch, rate} for a track the rebuild can make, else None. cfgs: {box type: payload}"""
     try:

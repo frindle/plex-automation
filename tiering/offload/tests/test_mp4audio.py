@@ -111,6 +111,45 @@ def test_entry_info_takes_only_what_can_be_made_again():
     assert ma.entry_info(b"fLaC", {}, 2, 48000) is None
 
 
+
+def _eac3_bsi(acmod=7, lfe=1, ftype=0, nblkcod=3, mix=None, info=False, addbsi=None, bsid=16):
+    """an E-AC-3 frame's start, field by field as ETSI TS 102 366 E.1.2.2 lays it out; mix: the mixdef (0 to 3) of a mixmdate block"""
+    f = [(0x0B77, 16), (ftype, 2), (0, 3), (300, 11), (0, 2), (nblkcod, 2), (acmod, 3), (lfe, 1), (bsid, 5)]
+    for _ in range(1 if acmod else 2):
+        f += [(27, 5), (1, 1), (0x55, 8)]  # dialnorm, compre + compr
+    f += [(mix is not None, 1)]
+    if mix is not None:
+        if acmod > 2:
+            f += [(1, 2)] + ([(4, 6)] if acmod & 1 else []) + ([(5, 6)] if acmod & 4 else [])
+        f += [(1, 1), (9, 5)] if lfe else []
+        f += [(1, 1), (33, 6)] * (1 if acmod else 2) + [(0, 1), (mix, 2)]
+        f += [[], [(3, 5)], [(0xABC, 12)], [(1, 5), (0x5A5A5A, 24)]][mix]
+        f += [(1, 1), (0x1234, 14)] * (1 if acmod else 2) if acmod < 2 else []
+        f += [(1, 1)] + ([(1, 1), (7, 5)] * (1, 2, 3, 6)[nblkcod] if nblkcod else [(7, 5)])
+    f += [(info, 1)]
+    if info:
+        f += [(5, 5)] + ([(3, 4)] if acmod == 2 else []) + ([(1, 2)] if acmod >= 6 else []) + [(1, 1), (0x81, 8)] * (1 if acmod else 2) + [(1, 1)]
+    f += [(1, 1)] if nblkcod != 3 else []
+    f += [(addbsi is not None, 1)] + ([(0, 6), (addbsi, 8)] if addbsi is not None else [])
+    bits = "".join(format(int(v), "0%db" % n) for v, n in f)
+    bits += "0" * (64 + -len(bits) % 8)
+    return int(bits, 2).to_bytes(len(bits) // 8, "big")
+
+
+@pytest.mark.parametrize("kw", [dict(), dict(mix=0), dict(mix=1, info=True), dict(mix=2, nblkcod=1), dict(mix=3, info=True),
+                                dict(acmod=0, lfe=0, mix=3, info=True, nblkcod=0), dict(acmod=2, lfe=0, mix=1, info=True),
+                                dict(acmod=1, lfe=0, mix=2, nblkcod=2)])
+def test_the_atmos_flag_is_read_from_an_e_ac_3_frame_past_every_optional_block(kw):
+    assert ma.eac3_joc(_eac3_bsi(addbsi=0x01, **kw))
+    assert not ma.eac3_joc(_eac3_bsi(addbsi=0xFE, **kw))  # the other addbsi bits are no flag
+    assert not ma.eac3_joc(_eac3_bsi(**kw))
+
+
+def test_a_dependent_frame_an_ac_3_frame_or_noise_is_no_atmos_frame():
+    assert not ma.eac3_joc(_eac3_bsi(ftype=1, addbsi=0x01))
+    assert not ma.eac3_joc(_eac3_bsi(addbsi=0x01, bsid=8))
+    assert not ma.eac3_joc(b"\xaa" * 64) and not ma.eac3_joc(b"\x0b\x77") and not ma.eac3_joc(b"")
+
 def test_a_track_the_donor_lacks_takes_its_first_sound_track_not_silence():
     orig = {1: {"ordinal": 0, "lang": "eng"}, 2: {"ordinal": 1, "lang": "eng"}}  # main + commentary
     donor = [{"codec_type": "video"}, {"codec_type": "audio", "codec_name": "ac3", "tags": {"language": "eng"}}]

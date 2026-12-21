@@ -270,6 +270,9 @@ class Mp4Layout:
             spf = mp4audio.SPF[info["key"]]
             if not tick or round(tick * info["rate"] / ts) != spf or sum(1 for x in deltas if x != tick) > len(deltas) // 100:
                 return  # a muxer that did not cut whole frames: its samples are no frames to make again
+            if info["key"] == "eac3" and not info["joc"]:  # the frames say Atmos when the dec3 does not
+                info["joc"] = any(mp4audio.eac3_joc(self._read(offs[k], min(sizes[k], 256)))
+                                  for k in range(0, len(offs), max(1, len(offs) // 8)))
             self.atracks[tid] = dict(info, spf=spf, sizes=sizes, offs=offs, dts=dts, timescale=ts, spf_ticks=tick, ordinal=ordinal,
                                      lang=mp4audio.lang(b, md))
         except (struct.error, IndexError, ValueError, TypeError, KeyError, sx.Unsupported):
