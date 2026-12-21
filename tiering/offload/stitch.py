@@ -5213,7 +5213,14 @@ def plan(a, rep, work):
     rep.update({"result": "running", "A": A, "B": B, "gap_seconds": round(gap_s, 3), "cue_count": len(ivs),
                 "tracks": [{k: (v if k != "private" else len(v)) for k, v in t.items()} for t in otr],
                 "original_clusters_in_gap": sum(1 for _ in truth.clusters(A, B)) if truth else None})
+    laps, t_lap = rep.setdefault("plan_laps", {}), [time.monotonic()]
+
+    def lap(name):  # seconds per plan step, for the live rebuild's log (f3: 17 s planned with no breakdown)
+        t_lap.append(time.monotonic())
+        laps[name] = round(t_lap[-1] - t_lap[-2], 1)
+    lap("layout")
     ostreams = ffprobe_json(src, "-show_streams").get("streams", [])
+    lap("probe_orig")
     okind = {1: "video", 2: "audio", 17: "subtitle"}
     oprof = {}
     for ty in (1, 2, 17):
@@ -5256,17 +5263,22 @@ def plan(a, rep, work):
         rep["synth"] = {"shift": a.synth_shift, "copy": bool(a.synth_copy)}
     if not repl:
         raise Refuse("--repl is required without --synth-shift")
+    lap("orig_rest")
     rstreams = ffprobe_json(repl, "-show_streams").get("streams", [])
+    lap("probe_donor")
     rm = None
     try:
         rm = MkvLayout(repl)
     except Unsupported:
         pass
+    lap("donor_layout")
 
     # ---- align
     tail = min(20.0, secs(orig.duration) - cB - 1.0) if orig.duration else 0.0
     off = find_offset(src, repl, cA, cB, tail, rep)
+    lap("audio_offset")
     voff, vmargin = video_align(src, repl, cA - 0.5, off)
+    lap("video_align")
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
     if voff is None or abs(voff - off) > 0.25:
@@ -5302,6 +5314,7 @@ def plan(a, rep, work):
     copy_pk = {}
     ohash = window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True) if rm else {}
     rhash = window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True) if rm else {}
+    lap("hashes")
     rmap, toffs, rframes = {}, {}, {}
     raud = [x for x in rstreams if x.get("codec_type") == "audio"]
     for t in otr:
@@ -5371,7 +5384,9 @@ def plan(a, rep, work):
             s["strategy"] = "encode"
 
     # ---- video spec and encode-side facts
+    lap("tracks")
     hdr = hdr_meta(src)
+    lap("hdr")
     vt = stretch_ps(orig, vt, A, after_v[0][1] if after_v else b"")
     pv = parse_cp(vt["codec"], vt["private"])
     nal_len = pv["nal_len"]
@@ -5879,6 +5894,7 @@ def plan(a, rep, work):
         cd = [secs(ivs[ch["i1"] - 1]["end_t"] - ivs[ch["i0"]]["t"]) for ch in chunks]
         aux_blocks = [(chunks[c0]["i0"], chunks[c1 - 1]["i1"], c0, c1) for c0, c1 in chunk_ranges(cd, AUX_PIECE_S)]
         aux_of = [b for b, x in enumerate(aux_blocks) for _c in range(x[2], x[3])]
+    lap("rest")
     rep["video_target"]["chunks"] = len(chunks)
     return SimpleNamespace(
         a=a, rep=rep, work=work, orig=orig, src=src, truth=truth, sc=sc, tk=tk, secs=secs, otr=otr, vt=vt, vtn=vtn,

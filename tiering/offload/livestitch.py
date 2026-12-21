@@ -921,7 +921,7 @@ class Rescue:
         need = (self._middle_chunks(nb[0], A) | self._middle_chunks(B, nb[1])) - interior
         return {"dead": set(), "A": A, "B": B, "nb": nb, "interior": interior, "need": need,
                 "chunks": set(self._chunks(A, B)), "late": set(), "state": "wait", "t": (ta, tb), "undo": [],
-                "seq": 0, "edges": []}
+                "seq": 0, "edges": [], "born": time.monotonic()}
 
     @staticmethod
     def _tied(new, x) -> bool:
@@ -1047,11 +1047,13 @@ class Rescue:
                             # rest leaves the picture at B unpatched beside an encoded piece)
                             video_copy=not (job.get("built") and job.get("built_copy") is False))
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
-        t0 = time.monotonic()
-        S = self._plan(a, {}, os.path.join(self.work, "work"))  # may refuse: nothing written yet
+        t0, prep = time.monotonic(), {}
+        S = self._plan(a, prep, os.path.join(self.work, "work"))  # may refuse: nothing written yet
         S.placed_v = []
         enc = getattr(S, "enc", None) or enc  # the plan hands a stretch that cannot keep the SPS to the GPU
-        log.info("live stitch of %s: planned in %.0f s, %s", self.id[:8], time.monotonic() - t0,
+        log.info("live stitch of %s: planned in %.0f s (%.0f s after the stretch was taken; %s), %s", self.id[:8],
+                 time.monotonic() - t0, t0 - job.get("born", t0),
+                 " ".join("%s %s" % kv for kv in (prep.get("plan_laps") or {}).items()) or "no steps timed",
                  "; ".join("%s %s %s%s" % (t.get("type"), t.get("codec"), t.get("strategy"),
                                            " (%s)" % ", ".join(t["notes"]) if t.get("notes") else "")
                            for t in getattr(S, "strat", {}).values()) or "no tracks")
