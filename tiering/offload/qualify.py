@@ -569,6 +569,17 @@ def _nearest_first(src: int):
     return key
 
 
+_AUDIO_TAGS = re.compile(r"\b(remux|blu ?ray|bdrip|web ?dl|amzn|nf|dsnp|atvp|hmax|max|pcok|hulu|imax|atmos|truehd|"
+                         r"dts hd(?: ma)?|dts x|dd?p?|eac3|ac3|dts|aac|flac|\d \d)\b")
+
+
+def audio_alike(title, own) -> int:
+    """How many source and sound tags two release names share: releases of one disc or one service
+    usually carry the same untouched audio track, which the rebuild then copies and proves by hash."""
+    tags = lambda n: set(_AUDIO_TAGS.findall(_clean(n or "")))  # noqa: E731
+    return len(tags(title) & tags(own))
+
+
 def score_restore(row: dict, indexers, own_ids: frozenset | None,
                   stop_at: int | None = None, found=None, verify=None,
                   fit: Fit | None = None, packs=None) -> dict:
@@ -693,6 +704,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     near = _nearest_first(source_resolution(row))
     cands.sort(key=lambda r: (near(r.resolution),
                               (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
+                              -audio_alike(r.title, own_name),
                               _clean(r.title) == own_name, _clean(r.title), r.link))
     counted: list[frozenset] = []
     best = 0

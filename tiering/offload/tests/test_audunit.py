@@ -63,3 +63,10 @@ def test_group_hashes_phase():
     us = [bytes([i]) * 4 for i in range(10)]
     g = au.group_hashes(us, 4, 1)
     assert len(g) == 2 and g[0] == au.group_hashes(us[1:], 4)[0]
+
+
+def test_audio_alike_ranks_same_source_first():
+    from tiering.offload.qualify import audio_alike
+    own = "Movie.2019.2160p.BluRay.REMUX.HEVC.TrueHD.Atmos.7.1-A"
+    assert audio_alike("Movie 2019 1080p BluRay Remux AVC TrueHD Atmos 7.1-B", own) > audio_alike(
+        "Movie.2019.1080p.WEB-DL.DDP5.1.H264-C", own)
