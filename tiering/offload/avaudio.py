@@ -17,11 +17,14 @@ beside each video keyframe (a candidate cut of a rebuild).
 
 from __future__ import annotations
 
+import array
 import bisect
 import hashlib
 import os
 import struct
 import subprocess
+import sys
+from types import SimpleNamespace
 
 from . import stitch as sx
 
@@ -356,12 +359,12 @@ def read_table(raw):
     return kind.rstrip(b"\0").decode(), first, head, total, units, n0
 
 
-def _ff(args, secs=300):
-    """one bounded audio ffmpeg: nice, one thread, 2 GiB of memory, a time limit, no video, its stdout"""
+def _ff(args, secs=300, inp=None):
+    """one bounded audio ffmpeg: nice, one thread, 2 GiB of memory, a time limit, no video, its stdout (inp: its stdin)"""
     cmd = ["sh", "-c", 'ulimit -v 2097152; exec nice -n 19 timeout -k 5 %d ffmpeg -nostdin -hide_banner -v error '
            '-threads 1 -filter_threads 1 "$@"' % secs, "sh", *args]
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=secs + 30)
+        r = subprocess.run(cmd, input=inp, capture_output=True, timeout=secs + 30)
     except subprocess.TimeoutExpired:
         raise sx.ToolError("audio ffmpeg still running after %d s" % secs) from None
     if r.returncode:
@@ -610,9 +613,70 @@ def encode_framed(kind, repl, di, t0, sizes, first, ch):
     return out
 
 
-def encode_fixed(kind, repl, di, t0, nbytes, wfx):
-    """nbytes of PCM, A-law, mu-law or ADPCM from the donor audio di starting at donor time t0"""
+FIX_EDGE = 2048  # samples of the original just before a fixed-block stretch, matched against the donor's
+FIX_SEARCH_S = 0.002  # the offset is found to 1 ms and Matroska times are whole ms: the donor's start is refined within +-2 ms
+FIX_CONF = 0.9  # a weaker match (another master) keeps the offset as found
+
+
+def _wav(fmt, data):
+    """a WAV of a WAVEFORMATEX and sample bytes, for ffmpeg to read from a pipe"""
+    return (b"RIFF" + struct.pack("<I", 20 + len(fmt) + (len(fmt) & 1) + len(data)) + b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
+            + bytes(len(fmt) & 1) + b"data" + struct.pack("<I", len(data)) + data)
+
+
+def _mid(kind):
+    """(ffmpeg codec, array code, WAVE tag) of the lossless samples a fixed kind is matched and trimmed in"""
+    return ("pcm_f64le", "d", 3) if kind in ("pcm_f32", "pcm_f64") else ("pcm_s32le", "i", 1)
+
+
+def _mono(raw, ch, code):
+    a = array.array(code)
+    a.frombytes(raw[:len(raw) // a.itemsize * a.itemsize])
+    if sys.byteorder == "big":
+        a.byteswap()
+    return [sum(a[i:i + ch]) / ch for i in range(0, len(a) - ch + 1, ch)]
+
+
+def fixed_edge(o, src, kind, wfx, pa):
+    """mono samples of the original's stream just before its byte pa, read from the original file itself (outside the
+    stretch, so there); None when it cannot be read"""
     _tag, ch, sr, abps, align, _bits = _ints(wfx)
+    nb = min(-(-FIX_EDGE * abps // (sr * align)), pa // align) * align  # whole blocks: an ADPCM decode starts at a block
+    if not src or nb <= 0:
+        return None
+    try:
+        fd = os.open(src, os.O_RDONLY)
+        try:
+            raw = o.kread(SimpleNamespace(read=lambda a, b: os.pread(fd, b - a, a)), pa - nb, nb)
+        finally:
+            os.close(fd)
+        if len(raw) != nb:
+            return None
+        codec, code, _w = _mid(kind)
+        return _mono(_ff(["-f", "wav", "-i", "pipe:0", "-c:a", codec, "-f", codec[4:], "-"], inp=_wav(wfx, raw)), ch, code) or None
+    except (OSError, sx.ToolError, sx.OrigRefuse):
+        return None
+
+
+def encode_fixed(kind, repl, di, t0, nbytes, wfx, edge=None):
+    """nbytes of PCM, A-law, mu-law or ADPCM from the donor audio di starting at donor time t0. edge: the original's mono
+    samples just before the stretch (fixed_edge); the donor's start then moves to the sample that matches them"""
+    _tag, ch, sr, abps, align, _bits = _ints(wfx)
+    m = round(FIX_SEARCH_S * sr)
+    pre = len(edge) + m if edge else 0
+    if edge and t0 - pre / sr >= 0:
+        codec, code, wtag = _mid(kind)
+        fb = ch * array.array(code).itemsize
+        w = _wav_data(_ff(["-ss", "%.6f" % (t0 - pre / sr), "-t", "%.6f" % ((pre + m) / sr + nbytes / abps + 0.5), "-i", repl, "-vn",
+                           "-map", "0:a:%d" % di, "-ac", str(ch), "-ar", str(sr), "-c:a", codec, "-f", "wav", "-"]))
+        lag, conf = sx.best_lag(edge, _mono(w[:(pre + m) * fb], ch, code), m)
+        skip = pre + (lag if conf >= FIX_CONF else 0)
+        fmt = struct.pack("<HHIIHH", wtag, ch, sr, sr * fb, fb, 8 * fb // ch)
+        enc = ["-block_size", str(align)] if kind in ("ima", "msadpcm") else []
+        b = _wav_data(_ff(["-f", "wav", "-i", "pipe:0", "-c:a", _FIXED[kind], *enc, "-f", "wav", "-"], inp=_wav(fmt, w[skip * fb:])))
+        if len(b) < nbytes:
+            raise sx.Refuse("the donor's audio ends inside the stretch")
+        return b[:nbytes]
     args = ["-ss", "%.6f" % t0, "-t", "%.6f" % (nbytes / abps + 0.5), "-i", repl, "-vn", "-map", "0:a:%d" % di,
             "-ac", str(ch), "-ar", str(sr), "-c:a", _FIXED[kind]]
     if kind in ("ima", "msadpcm"):
@@ -696,9 +760,10 @@ def _pick(streams, ch):
     raise sx.Refuse("the replacement has no audio")
 
 
-def rebuild(lay, kept, at, to, repl, off, base, rep):
+def rebuild(lay, kept, at, to, repl, off, base, rep, src=None):
     """[(file offset, bytes)] that put back the audio of the original's [at, to) for every stream the offload punched.
-    off: donor time minus original time; base: the original's start time. Refuse when a stream cannot be made."""
+    off: donor time minus original time; base: the original's start time; src: the original file, read outside the
+    stretch to line a fixed-block stream's donor up to the sample. Refuse when a stream cannot be made."""
     pieces = []
     streams = None
     for n, raw in sorted(kept.aud.items()):
@@ -717,7 +782,7 @@ def rebuild(lay, kept, at, to, repl, off, base, rep):
         if kind in _FIXED:
             if pb > pa:
                 di = _pick(streams, ch)
-                blob = encode_fixed(kind, repl, di, o.time(pa) + base + off, pb - pa, wfx)
+                blob = encode_fixed(kind, repl, di, o.time(pa) + base + off, pb - pa, wfx, fixed_edge(o, src, kind, wfx, pa))
                 pieces += o.pieces(pa, blob)
                 r.update(rung=2, bytes=pb - pa)
             continue

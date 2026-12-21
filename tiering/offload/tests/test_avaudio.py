@@ -401,8 +401,9 @@ def test_fixed_kind_is_rebuilt_from_another_release_to_the_chunk_sizes(tmp_path,
     lay, kept, vsp, at, to, holes, tabs = run_keep(tmp_path, data, {kind})
     assert holes and kept.aud[1][:4] == b"AUD1"
     donor = tone(tmp_path / "donor.wav", 440, sr)  # the same pitch, from another release
+    (tmp_path / "orig.avi").write_bytes(data)
     rep = {}
-    pcs = aa.rebuild(lay, kept, at, to, donor, 0.0, 0.0, rep)
+    pcs = aa.rebuild(lay, kept, at, to, donor, 0.0, 0.0, rep, str(tmp_path / "orig.avi"))
     assert rep["audio"]["1"] == {"kind": kind, "rung": 2, "bytes": sum(len(b) for _o, b in pcs)}
     out = assemble(data, kept, vsp, at, to, pcs)
     assert len(out) == to - at and all(len(b) % al == 0 for _o, b in pcs)
@@ -554,3 +555,28 @@ def test_phase_finds_the_far_phase_and_none_for_foreign_padding():
     j = aa._phase("mp2", 44100, 128, sizes, 4)  # any phase giving the same 2000 sizes will do, not only 17000 % 16384
     assert j is not None and bytes(z - base for z in sizes) == pads[j:j + 2000]
     assert aa._phase("mp2", 44100, 128, [base + (i % 5 == 0) for i in range(100)], 4) is None
+
+
+@pytest.mark.parametrize("shift", [37, -23])
+def test_a_donor_of_the_same_sound_off_by_part_of_a_millisecond_is_lined_up_to_the_byte(tmp_path, shift):
+    """the offset is found to 1 ms and a Matroska donor's times are whole ms; the original's samples before the stretch
+    put the donor's start on the very sample, so a donor of the same sound gives the stretch back byte for byte"""
+    sr, ch = 44100, 2
+    raw, _h = wav_pcm("pcm_s16le", ch, sr, 4)
+    noise, _e = ff("-f", "lavfi", "-i", "anoisesrc=r=%d:d=4:seed=7:a=0.3" % sr, "-ac", "2", "-c:a", "pcm_s16le", "-f", "s16le", "-")
+    raw = bytes(a ^ (b & 0x0F) for a, b in zip(raw, noise))  # a sound with no period the search could slip by
+    raw = raw[:len(raw) // 400 * 400]
+    vch, keys = video()
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_of("pcm_s16", ch, sr, 16, 4), 4, 1, sr, [raw[i:i + 400] for i in range(0, len(raw), 400)])])
+    lay, kept, vsp, at, to, holes, _t = run_keep(tmp_path, data, {"pcm_s16"})
+    assert holes
+    (tmp_path / "orig.avi").write_bytes(data)
+    body = noise[:shift * 4] + raw if shift > 0 else raw[-shift * 4:]  # the donor's sound starts `shift` samples late (early)
+    donor = tmp_path / "donor.wav"
+    donor.write_bytes(b"RIFF" + struct.pack("<I", 36 + len(body)) + b"WAVE" + FMT["pcm_s16le"](ch, sr) + b"data" + struct.pack("<I", len(body)) + body)
+    rep = {}
+    pcs = aa.rebuild(lay, kept, at, to, str(donor), 0.0, 0.0, rep, str(tmp_path / "orig.avi"))
+    assert rep["audio"]["1"]["rung"] == 2
+    assert assemble(data, kept, vsp, at, to, pcs) == data[at:to]
+    pcs = aa.rebuild(lay, kept, at, to, str(donor), 0.0, 0.0, {})  # without the original's edge the shift stays
+    assert assemble(data, kept, vsp, at, to, pcs) != data[at:to]
