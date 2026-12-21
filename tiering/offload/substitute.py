@@ -242,6 +242,20 @@ def audio_covered(own: list, new: list) -> str | None:
     return None
 
 
+def truehd_fed(own: list, new: list) -> str | None:
+    """None when every TrueHD track of ours has a TrueHD track with as many channels in its language in `new`, else why not.
+    A donor only: stitch.plan rebuilds TrueHD from a TrueHD donor of the same layout alone (the encoder's frames do not decode,
+    lab 2842); any other lossless track would pass audio_covered and then be refused by the rebuild (lab 2979)."""
+    for t in own:
+        if t.get("codec") != "truehd":
+            continue
+        if not any(n.get("codec") == "truehd" and n.get("channels") == t.get("channels") and bool(n.get("commentary"))
+                   == bool(t.get("commentary")) and (t.get("lang") is None or n.get("lang") == t.get("lang")) for n in new):
+            return (f"no TrueHD {t.get('channels') or '?'}-channel track in {t.get('lang') or 'an unlabelled language'} "
+                    "to rebuild our TrueHD from")
+    return None
+
+
 def picture_size_kept(own: dict, new: dict) -> str | None:
     """None unless the file's real size says a noticeably smaller picture than ours, in H.264
     terms (`qualify.PICTURE_MIN_FRAC`; HEVC and AV1 count double). It holds for a season pack's
@@ -367,6 +381,9 @@ def same_cut(own: dict, new: dict, d: Deps, donor: bool = False, subs_kept: bool
     if _first(own.get("audio")) != _first(new.get("audio")):
         return "its first sound track is in another language, or one of the two is not labelled"
     bad = audio_covered(_tracks(own), _tracks(new))  # every language and commentary of ours
+    if bad:
+        return bad
+    bad = truehd_fed(_tracks(own), _tracks(new)) if donor else None
     if bad:
         return bad
     if donor and subs_kept:
