@@ -2908,3 +2908,42 @@ def test_reorder_why_takes_a_known_wait_for_an_unbounded_latency():
     assert st.reorder_why(of, nf) == ["our latency None is over the original's 6"]
     assert st.reorder_why(of, nf, lat=3) == []
     assert st.reorder_why(of, nf, lat=7) == ["our latency 7 is over the original's 6"]
+
+
+def _spy_audio(monkeypatch):
+    seen = []
+
+    def fake(cmd, **kw):
+        seen.append((cmd, kw, st._audio_lock.locked()))
+        return subprocess.CompletedProcess(cmd, 0, b"\x00\x00" * 4, b"")
+    monkeypatch.setattr(st.subprocess, "run", fake)
+    monkeypatch.setattr(st.shutil, "which", lambda n: "/usr/bin/ionice")
+    return seen
+
+
+def test_audio_ffmpeg_is_one_thread_audio_only_idle_io_and_alone(monkeypatch):
+    seen = _spy_audio(monkeypatch)
+    st.envelope("a.mkv", 5, 20, 1)
+    cmd, kw, held = seen[0]
+    assert cmd[:3] == ["ionice", "-c", "3"] and held  # nothing else of ours runs an audio ffmpeg meanwhile
+    i, m = cmd.index("-i"), cmd.index("-map")
+    assert cmd[i - 4:i] == ["-threads", "1", "-filter_threads", "1"] and cmd[m - 2:m] == ["-threads", "1"]
+    assert "-vn" in cmd and cmd[m + 1] == "0:a:1"
+    assert kw["timeout"] == st.AUDIO_TIMEOUT_S[0] + st.AUDIO_TIMEOUT_S[1] * 20 and callable(kw["preexec_fn"])
+
+
+def test_audio_child_is_niced_and_memory_capped(monkeypatch):
+    calls = []
+    monkeypatch.setattr(st.os, "nice", lambda n: calls.append(("nice", n)))
+    monkeypatch.setattr(st.resource, "setrlimit", lambda r, v: calls.append((r, v)))
+    monkeypatch.setattr(st.os, "sched_getaffinity", lambda p: {0, 3, 5}, raising=False)
+    monkeypatch.setattr(st.os, "sched_setaffinity", lambda p, c: calls.append(("cpu", c)), raising=False)
+    st._audio_limits()
+    assert calls == [("nice", 19), ("cpu", {5}), (st.resource.RLIMIT_AS, (st.AUDIO_MEM_B, st.AUDIO_MEM_B))]
+
+
+def test_audio_run_refuses_a_command_that_could_decode_video(monkeypatch):
+    seen = _spy_audio(monkeypatch)
+    with pytest.raises(AssertionError):
+        st.audio_run(["ffmpeg", "-i", "a.mkv", "-c:v", "libx265", "-map", "0:v:0"])
+    assert not seen
