@@ -1,7 +1,11 @@
 """avaudio: an AVI's audio kept as hashes and rebuilt from another release. Pure Python: ffmpeg is answered by a stub."""
+import array
 import hashlib
+import math
+import operator
 import os
 import struct
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -304,3 +308,275 @@ def test_tables_are_small():
     assert len(raw) == aa._TH.size + 11 * len(units)  # 11 bytes a frame: 1.4 MB for an hour of MP3
     k, first, h, t, back, n0 = aa.read_table(raw)
     assert (k, h, t) == ("mp3", 0, total) and back == units
+
+
+# ---------------------------------------------------------------- every kind with real audio (ffmpeg encodes AUDIO only, never video)
+
+def ff(*args, inp=None):
+    r = subprocess.run(["nice", "-n", "19", "ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-threads", "1", *args],
+                       input=inp, capture_output=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-300:]
+    return r.stdout, r.stderr
+
+
+def tone(path, freq, sr, secs=6):
+    """a donor: a sine as a 16-bit WAV file"""
+    ff("-f", "lavfi", "-i", "sine=f=%d:r=%d:d=%d" % (freq, sr, secs), "-c:a", "pcm_s16le", "-y", str(path))
+    return str(path)
+
+
+def wav_pcm(codec, ch, sr, secs=6, extra=(), freq=440):
+    """(the sample bytes, the WAV header) of a sine encoded by ffmpeg"""
+    out, _e = ff("-f", "lavfi", "-i", "sine=f=%d:r=%d:d=%d" % (freq, sr, secs), "-ac", str(ch), "-c:a", codec, *extra, "-f", "wav", "-")
+    b = aa._wav_data(out)
+    return b, out[:len(out) - len(b)]
+
+
+def decode(raw, codec, ch, sr, extra=()):
+    """the s16le samples ffmpeg decodes from raw bytes of a fixed-block codec (stderr is the decode errors)"""
+    inp = b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVE" + FMT[codec](ch, sr, *extra) + b"data" + struct.pack("<I", len(raw)) + raw
+    out, err = ff("-i", "-", "-f", "s16le", "-", inp=inp)
+    assert not err, err
+    return out
+
+
+def fmt_chunk(tag, ch, sr, bits, align, extra=b""):
+    body = struct.pack("<HHIIHHH", tag, ch, sr, sr * ch * bits // 8, align, bits, len(extra)) + extra
+    return b"fmt " + struct.pack("<I", len(body)) + body
+
+
+FMT = {
+    "pcm_s16le": lambda ch, sr, *_: fmt_chunk(1, ch, sr, 16, ch * 2),
+    "pcm_u8": lambda ch, sr, *_: fmt_chunk(1, ch, sr, 8, ch),
+    "pcm_s24le": lambda ch, sr, *_: fmt_chunk(1, ch, sr, 24, ch * 3),
+    "pcm_alaw": lambda ch, sr, *_: fmt_chunk(6, ch, sr, 8, ch),
+    "pcm_mulaw": lambda ch, sr, *_: fmt_chunk(7, ch, sr, 8, ch),
+    "adpcm_ima_wav": lambda ch, sr, al: fmt_chunk(0x11, ch, sr, 4, al, struct.pack("<H", (al - 4 * ch) * 2 // ch + 1)),
+    "adpcm_ms": lambda ch, sr, al: fmt_chunk(2, ch, sr, 4, al, struct.pack("<H", (al - 7 * ch) * 2 // ch + 2) + struct.pack("<H", 7) + bytes(28)),
+}
+
+
+def snr_db(a, b):
+    x, y = array.array("h"), array.array("h")
+    x.frombytes(a[:len(a) // 2 * 2])
+    y.frombytes(b[:len(b) // 2 * 2])
+    n = min(len(x), len(y))
+    sig = sum(v * v for v in x[:n]) or 1
+    err = sum((p - q) ** 2 for p, q in zip(x[:n], y[:n])) or 1e-9
+    return 10 * math.log10(sig / err)
+
+
+# (kind, ffmpeg encoder, channels, rate, bits, block align, extra encoder args)
+FIXED = [
+    ("pcm_u8", "pcm_u8", 2, 8000, 8, 2, ()),
+    ("pcm_s16", "pcm_s16le", 2, 8000, 16, 4, ()),
+    ("pcm_s24", "pcm_s24le", 1, 8000, 24, 3, ()),
+    ("alaw", "pcm_alaw", 1, 8000, 8, 1, ()),
+    ("ulaw", "pcm_mulaw", 2, 8000, 8, 2, ()),
+    ("ima", "adpcm_ima_wav", 1, 8000, 4, 256, ("-block_size", "256")),
+    ("ima", "adpcm_ima_wav", 2, 8000, 4, 1024, ("-block_size", "1024")),
+    ("msadpcm", "adpcm_ms", 1, 8000, 4, 512, ("-block_size", "512")),
+    ("msadpcm", "adpcm_ms", 2, 8000, 4, 1024, ("-block_size", "1024")),
+]
+
+
+def wfx_of(kind, ch, sr, bits, al):
+    if kind in ("ima", "msadpcm"):
+        return FMT[{"ima": "adpcm_ima_wav", "msadpcm": "adpcm_ms"}[kind]](ch, sr, al)[8:]
+    tag = {"alaw": 6, "ulaw": 7}.get(kind, 1)
+    return struct.pack("<HHIIHH", tag, ch, sr, sr * ch * bits // 8 if bits >= 8 else sr * ch // 2, al, bits)
+
+
+@pytest.mark.parametrize("kind,enc,ch,sr,bits,al,extra", FIXED)
+def test_fixed_kind_is_rebuilt_from_another_release_to_the_chunk_sizes(tmp_path, kind, enc, ch, sr, bits, al, extra):
+    """rung 2 (a fixed-block codec has no unit hashes): the original is one tone, the donor another release's audio; the
+    stretch comes back in the original's chunks, every block decodes, and what lies outside the stretch is untouched"""
+    vch, keys = video()
+    raw, _h = wav_pcm(enc, ch, sr, 6, extra)
+    cz = al * max(1, 400 // al)  # a chunk of whole blocks
+    raw = raw[:len(raw) // cz * cz]
+    pl = [raw[i:i + cz] for i in range(0, len(raw), cz)]
+    spb = {"ima": (al - 4 * ch) * 2 // ch + 1, "msadpcm": (al - 7 * ch) * 2 // ch + 2}.get(kind, 1)
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_of(kind, ch, sr, bits, al), al, spb, sr, pl)])
+    lay, kept, vsp, at, to, holes, tabs = run_keep(tmp_path, data, {kind})
+    assert holes and kept.aud[1][:4] == b"AUD1"
+    donor = tone(tmp_path / "donor.wav", 440, sr)  # the same pitch, from another release
+    (tmp_path / "orig.avi").write_bytes(data)
+    rep = {}
+    pcs = aa.rebuild(lay, kept, at, to, donor, 0.0, 0.0, rep, str(tmp_path / "orig.avi"))
+    assert rep["audio"]["1"] == {"kind": kind, "rung": 2, "bytes": sum(len(b) for _o, b in pcs)}
+    out = assemble(data, kept, vsp, at, to, pcs)
+    assert len(out) == to - at and all(len(b) % al == 0 for _o, b in pcs)
+    # the rebuilt stream: whole blocks that decode without an error, the original's bytes (and samples) after the stretch
+    stream = lambda d: b"".join(d[o:o + z] for o, z in zip(*lay.ach[1]))  # noqa: E731
+    new, old = stream(data[:at] + out + data[to:]), stream(data)
+    assert len(new) == len(old)
+    d_new, d_old = decode(new, enc, ch, sr, (al,)), decode(old, enc, ch, sr, (al,))
+    cut = sum(z for o, z in zip(*lay.ach[1]) if o < to)  # the first original block after the stretch starts here
+    assert new[cut:] == old[cut:] and len(d_new) == len(d_old)
+    k = len(d_old) * cut // len(old)
+    assert d_new[k:] == d_old[k:]  # it decodes as before: an ADPCM block starts from its own header
+    assert snr_db(d_old, d_new) > (15 if kind in ("ima", "msadpcm") else 30)
+
+
+def test_adpcm_and_pcm_the_encoder_cannot_make_stay_local(tmp_path):
+    vch, keys = video()
+    for kind, ch, al in (("ima", 6, 2048), ("ima", 2, 1000), ("msadpcm", 2, 1000), ("msadpcm", 3, 2048)):
+        pl = [bytes(al) * 2] * 60
+        wfx = wfx_of(kind, ch, 8000, 4, al)
+        data = make_av(tmp_path / "a.avi", vch, keys, [(wfx, al, 1, 8000, pl)])
+        lay = av.AviLayout(str(tmp_path / "a.avi"))
+        assert aa.keep_plan(lay, 0, len(data), [], {kind}) == ({}, []), (kind, ch, al)
+    wfx = wfx_of("ima", 2, 8000, 4, 1024)[:16] + struct.pack("<HH", 2, 999)  # samples per block the block size does not give
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx, 1024, 1, 8000, [bytes(2048)] * 60)])
+    assert aa.keep_plan(av.AviLayout(str(tmp_path / "a.avi")), 0, len(data), [], {"ima"}) == ({}, [])
+    wfx = wfx_pcm()  # PCM chunks that split a sample
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx, 4, 1, 8000, [bytes(802)] * 60)])
+    assert aa.keep_plan(av.AviLayout(str(tmp_path / "a.avi")), 0, len(data), [], {"pcm_s16"}) == ({}, [])
+
+
+def test_the_lab_turns_kinds_on_by_environment():
+    code = "from tiering.offload import avaudio as a; print(sorted(a.PROVEN))"
+    env = {k: v for k, v in os.environ.items() if k != "TIERING_AVI_AUDIO"}
+    root = os.path.join(HERE, "..", "..", "..")
+    run = lambda e: subprocess.run([sys.executable, "-c", code], env=e, cwd=root, capture_output=True, text=True).stdout.strip()  # noqa: E731
+    assert run(env) == "['ac3', 'mp3']"
+    assert run({**env, "TIERING_AVI_AUDIO": "mp3,ac3,mp2,ima,dts,junk"}) == "['ac3', 'ima', 'mp2', 'mp3']"
+
+
+CHIRP = "aevalsrc=0.5*sin(2*PI*(300*t+100*t*t)):s=%d:d=%d"  # a sweep never repeats, so a timing offset shows as a lag
+
+
+def chirp_wav(path, sr, secs):
+    ff("-f", "lavfi", "-i", CHIRP % (sr, secs), "-c:a", "pcm_s16le", "-y", str(path))
+    return str(path)
+
+
+def best_lag(a, b, ch, reach=1500, win=3000):
+    """(lag in samples, SNR in dB there) of the first channel of s16le b against a, over a window in the middle of a"""
+    x, y = array.array("h"), array.array("h")
+    x.frombytes(a[:len(a) // 2 * 2])
+    y.frombytes(b[:len(b) // 2 * 2])
+    x, y = x[::ch], y[::ch]
+    m = len(x) // 2 - win // 2
+    seg = x[m:m + win]
+    best = max(range(-reach, reach + 1), key=lambda g: sum(map(operator.mul, seg, y[m + g:m + g + win])))
+    return best, snr_db(x[m:m + win].tobytes(), y[m + best:m + best + win].tobytes())
+
+
+def mp2_frames(sr, ch, br, secs=6, freq=440):
+    out, _e = ff("-f", "lavfi", "-i", CHIRP % (sr, secs), "-ac", str(ch), "-c:a", "mp2", "-b:a", "%dk" % br, "-f", "mp2", "-")
+    _h, units, _t = aa.split("mp2", out)
+    return [out[u[0]:u[0] + u[1]] for u in units]
+
+
+def wfx_mp2(ch, sr, br):
+    return struct.pack("<HHIIHHH", 0x50, ch, sr, br * 125, 1, 0, 22) + bytes(22)
+
+
+MP2 = [(44100, 2, 128), (48000, 2, 192), (44100, 1, 64), (24000, 1, 32)]
+
+
+@pytest.mark.parametrize("sr,ch,br", MP2)
+@pytest.mark.parametrize("split", [0, 300])
+def test_mp2_rung_1_copies_the_donors_identical_frames(tmp_path, sr, ch, br, split):
+    vch, keys = video()
+    fr = mp2_frames(sr, ch, br)
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_mp2(ch, sr, br), 0, 1152, sr, fr)], split)
+    lay, kept, vsp, at, to, holes, _t = run_keep(tmp_path, data, {"mp2"}, split)
+    assert holes
+    donor = tmp_path / "same.mp2"
+    donor.write_bytes(b"".join(fr))
+    rep = {}
+    pcs = aa.rebuild(lay, kept, at, to, str(donor), 0.0, 0.0, rep)
+    assert rep["audio"]["1"]["rung"] == 1
+    assert assemble(data, kept, vsp, at, to, pcs) == data[at:to]
+
+
+@pytest.mark.parametrize("sr,ch,br", MP2)
+@pytest.mark.parametrize("split", [0, 300])
+def test_mp2_rung_2_makes_frames_of_the_originals_sizes_that_decode_in_place(tmp_path, sr, ch, br, split):
+    vch, keys = video()
+    fr = mp2_frames(sr, ch, br, 8, 440)
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_mp2(ch, sr, br), 0, 1152, sr, fr)], split)
+    lay, kept, vsp, at, to, holes, _t = run_keep(tmp_path, data, {"mp2"}, split)
+    assert holes and kept.aud[1][:4] == b"AUD1"
+    donor = chirp_wav(tmp_path / "donor.wav", sr, 9)  # another release: PCM, so no frame is the original's
+    rep = {}
+    pcs = aa.rebuild(lay, kept, at, to, donor, 0.0, 0.0, rep)
+    assert rep["audio"]["1"]["rung"] == 2
+    out = assemble(data, kept, vsp, at, to, pcs)
+    assert len(out) == to - at
+    full = data[:at] + out + data[to:]
+    stream = lambda d: b"".join(d[o:o + z] for o, z in zip(*lay.ach[1]))  # noqa: E731
+    new, old = stream(full), stream(data)
+    _h, u_new, _t1 = aa.split("mp2", new)
+    _h, u_old, _t2 = aa.split("mp2", old)
+    bad = [k for k, (x, y) in enumerate(zip(u_new, u_old)) if x[1] != y[1] or x[0] != y[0]][:3]
+    assert not bad and len(u_new) == len(u_old), (bad, len(u_new), len(u_old), [(u_new[k], u_old[k]) for k in bad])
+    # no decode error anywhere, and the audio is the same tone with the same timing across the stretch
+    pcm_new, err = ff("-f", "mp3", "-i", "-", "-f", "s16le", "-", inp=new)
+    pcm_old, _e = ff("-f", "mp3", "-i", "-", "-f", "s16le", "-", inp=old)
+    assert not err and len(pcm_new) == len(pcm_old)
+    # decoded in the middle of the stretch (both are channels interleaved: mono is one) the same sweep, to the sample
+    lag, snr = best_lag(pcm_old, pcm_new, ch)
+    assert abs(lag) <= 2 and snr > 10, (sr, ch, br, lag, snr)
+
+
+def test_mp2_with_frame_sizes_no_encoder_makes_stays_local(tmp_path):
+    vch, keys = video()
+    fr = mp2_frames(44100, 2, 128, 8)
+    fr = [f + b"\0" if i % 5 == 0 else f for i, f in enumerate(fr)]  # padding that follows no encoder's pattern
+    wfx = wfx_mp2(2, 44100, 128)
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx, 0, 1152, 44100, [f for f in fr])])
+    lay = av.AviLayout(str(tmp_path / "a.avi"))
+    assert aa.keep_plan(lay, 0, len(data), [], {"mp2"}) == ({}, [])
+
+
+@pytest.mark.parametrize("kind,sr,br,fb", [("mp2", 44100, 128, 1500), ("mp2", 22050, 64, 1500), ("mp2", 48000, 192, 1500), ("ac3", 44100, 192, 1500)])
+def test_framed_padding_phase_far_into_a_stream_is_found_and_rebuilt(tmp_path, kind, sr, br, fb):
+    # a 44.1 kHz mp2 stream's padding pattern repeats only every 16384 frames: a stretch past frame ~1445 has a phase a short encode never shows
+    wav = tmp_path / "d.wav"
+    ff("-f", "lavfi", "-i", "sine=f=440:r=%d:d=90" % sr, "-ac", "2", str(wav))
+    data, _e = ff("-i", str(wav), "-c:a", kind, "-b:a", "%dk" % br, "-f", kind, "-")
+    fr = aa._frames(kind, data)
+    sizes = [len(f) for f in fr[fb:fb + 60]]
+    assert len(fr) > fb + 60
+    if kind == "mp2":
+        assert aa._mp2_fits(fr[fb][:16], sizes)
+    out = aa.encode_framed(kind, str(wav), 0, fb * aa._SPF[kind] / sr, sizes, fr[fb][:16], 2)
+    assert [len(f) for f in out] == sizes
+
+
+def test_phase_finds_the_far_phase_and_none_for_foreign_padding():
+    a = aa._pads("mp2", 44100, 128, 24000, None)
+    base, pads = a[0], a[1]
+    sizes = [base + p for p in pads[17000:19000]]
+    j = aa._phase("mp2", 44100, 128, sizes, 4)  # any phase giving the same 2000 sizes will do, not only 17000 % 16384
+    assert j is not None and bytes(z - base for z in sizes) == pads[j:j + 2000]
+    assert aa._phase("mp2", 44100, 128, [base + (i % 5 == 0) for i in range(100)], 4) is None
+
+
+@pytest.mark.parametrize("shift", [37, -23])
+def test_a_donor_of_the_same_sound_off_by_part_of_a_millisecond_is_lined_up_to_the_byte(tmp_path, shift):
+    """the offset is found to 1 ms and a Matroska donor's times are whole ms; the original's samples before the stretch
+    put the donor's start on the very sample, so a donor of the same sound gives the stretch back byte for byte"""
+    sr, ch = 44100, 2
+    raw, _h = wav_pcm("pcm_s16le", ch, sr, 4)
+    noise, _e = ff("-f", "lavfi", "-i", "anoisesrc=r=%d:d=4:seed=7:a=0.3" % sr, "-ac", "2", "-c:a", "pcm_s16le", "-f", "s16le", "-")
+    raw = bytes(a ^ (b & 0x0F) for a, b in zip(raw, noise))  # a sound with no period the search could slip by
+    raw = raw[:len(raw) // 400 * 400]
+    vch, keys = video()
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_of("pcm_s16", ch, sr, 16, 4), 4, 1, sr, [raw[i:i + 400] for i in range(0, len(raw), 400)])])
+    lay, kept, vsp, at, to, holes, _t = run_keep(tmp_path, data, {"pcm_s16"})
+    assert holes
+    (tmp_path / "orig.avi").write_bytes(data)
+    body = noise[:shift * 4] + raw if shift > 0 else raw[-shift * 4:]  # the donor's sound starts `shift` samples late (early)
+    donor = tmp_path / "donor.wav"
+    donor.write_bytes(b"RIFF" + struct.pack("<I", 36 + len(body)) + b"WAVE" + FMT["pcm_s16le"](ch, sr) + b"data" + struct.pack("<I", len(body)) + body)
+    rep = {}
+    pcs = aa.rebuild(lay, kept, at, to, str(donor), 0.0, 0.0, rep, str(tmp_path / "orig.avi"))
+    assert rep["audio"]["1"]["rung"] == 2
+    assert assemble(data, kept, vsp, at, to, pcs) == data[at:to]
+    pcs = aa.rebuild(lay, kept, at, to, str(donor), 0.0, 0.0, {})  # without the original's edge the shift stays
+    assert assemble(data, kept, vsp, at, to, pcs) != data[at:to]

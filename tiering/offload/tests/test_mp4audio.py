@@ -396,11 +396,12 @@ def test_he_aac_provable_wants_fdkaac_and_no_sample_under_its_smallest_frame(mon
 def test_he_aac_real_encode_fits_the_sizes_and_decodes_clean_across_the_seam(tmp_path):
     a, b = str(tmp_path / "a.mka"), str(tmp_path / "b.mka")
     for p, f in ((a, 440), (b, 660)):  # audio only: no video is encoded here
-        _ffm("-f", "lavfi", "-i", "sine=f=%d:r=44100" % f, "-t", "8", "-ac", "2", "-c:a", "pcm_s16le", p)
-    t = _he_track(n=300, size=0)
+        _ffm("-f", "lavfi", "-i", "sine=f=%d:r=44100" % f, "-t", "16", "-ac", "2", "-c:a", "pcm_s16le", p)
+    t = _he_track(n=300, size=0)  # 300 frames of 1024 at the 22050 core: 14 s
     x = ma._sxt(t)
     with tempfile.TemporaryDirectory() as d:
-        orig = [fr for _s, fr, _l in ma.sx.fdk_encode(x, a, 0, 0.0, 6.5, 48000, d) if _s >= 0][:300]
+        orig = [fr for _s, fr, _l in ma.sx.fdk_encode(x, a, 0, 0.0, 14.0, 48000, d) if _s >= 0][:300]
+    assert len(orig) == 300
     t["sizes"] = [len(fr) for fr in orig]
     pk = {t["offs"][i]: orig[i] for i in range(len(orig))}
     S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=lambda o, n: pk[o]),
