@@ -3719,6 +3719,25 @@ def fdk_wav_cmd(src, idx, ss, dur, t, wav):
             "-af", "aformat=channel_layouts=%s" % FDK_LAYOUT[t["ch"]], "-c:a", "pcm_s16le", "-f", "wav", wav]
 
 
+def fdk_ms(k, core):
+    """whole milliseconds at which frame k of 1024 samples at `core` Hz starts (round half up: block encodes shifted by whole
+    frames agree)"""
+    return (2 * k * 1024 * 1000 + core) // (2 * core)
+
+
+def aac_mkv(path, t, frames):
+    """a one-track Matroska file of AAC `frames` [(ms, data)] under track t's own CodecPrivate: what a player decodes them with"""
+    if not t.get("private"):
+        raise ToolError("no CodecPrivate to decode the frames under")
+    trk = (element(TRACKNUMBER, uint(1)) + element(0x73C5, uint(1)) + element(TRACKTYPE, uint(2)) + element(CODECID, b"A_AAC")
+           + element(CODECPRIVATE, t["private"])
+           + element(AUDIO, element(SAMPFREQ, struct.pack(">d", float(t["rate"]))) + element(CHANNELS, uint(t["ch"]))))
+    seg = (element(INFO, element(TSCALE, uint(1000000))) + element(TRACKS, element(TRACKENTRY, trk))
+           + cluster_bytes(0, [block_bytes(1, ms, True, d) for ms, d in frames]))
+    with open(path, "wb") as f:
+        f.write(element(EBML_HDR, element(0x4282, b"matroska")) + enc_id(SEGMENT) + enc_size(len(seg), 8) + seg)
+
+
 def fdk_info(t, run_=None):
     """(fdkaac settings for AAC track t with an SBR/PS extension, why not): {"profile", "delay_ms"}. A one second WAV with a click
     on each channel at its own time goes through fdkaac and ffmpeg's decoder: the ADTS must name the original's
@@ -3747,11 +3766,13 @@ def fdk_info(t, run_=None):
         wav, aac, pcm = (os.path.join(d, x) for x in ("p.wav", "p.aac", "p.pcm"))
         try:
             r_(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
-                "aevalsrc=exprs='%s':s=%d:d=1:c=%s" % (expr, orate, FDK_LAYOUT[ch]), "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le",
+                "aevalsrc=exprs='%s':s=%d:d=1.5:c=%s" % (expr, orate, FDK_LAYOUT[ch]), "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le",
                 "-f", "wav", wav], timeout=60)
             _bounded(fdk_cmd(prof, min(max(24000 * ch, 32000), 192000), wav, aac), "fdkaac", 60, True)
             fr = adts_frames(open(aac, "rb").read())
-            r_(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "aac", "-i", aac, "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le",
+            mk = os.path.join(d, "p.mkv")  # decoded as a player does: from Matroska, under the original's own CodecPrivate
+            aac_mkv(mk, t, [(fdk_ms(k, aac_core(t)[0]), f) for k, (f, _k) in enumerate(fr)])
+            r_(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", mk, "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le",
                 "-ar", str(orate), "-f", "s16le", pcm], timeout=60)
             a = array("h")
             a.frombytes(open(pcm, "rb").read())
@@ -3789,9 +3810,69 @@ def fdk_encode(t, src, idx, ss, dur, bps, tmpdir):
         raise ToolError("fdkaac failed: %s" % r.stderr[-300:].decode("utf-8", "replace"))
     out = []
     for k, (data, _key) in enumerate(adts_frames(open(aac, "rb").read())):
-        ms = (2 * k * 1024 * 1000 + core) // (2 * core) - info["delay_ms"]  # round half up: block encodes shifted by whole frames agree
-        out.append((ms / 1000, data, 1024 / core))
+        out.append(((fdk_ms(k, core) - info["delay_ms"]) / 1000, data, 1024 / core))
     return out
+
+
+SEAM_CAP_S = 3.0   # the encoded stretch runs at most this far past B to reach a frame the original decodes cleanly from
+SEAM_PRE_S = 1.0   # the encoded audio before such a frame that a decode is given
+SEAM_WIN = 24      # original frames after it that a decode is given (about a second)
+SEAM_SHIFT = 8     # frames the second history of a candidate lies before the first
+
+
+def aac_pcm(t, frames, tmpdir):
+    """(s16 PCM at the SBR output rate, ffmpeg's error lines) of `frames` [(seconds, data)] decoded as a player does: one fresh
+    decoder, from Matroska, under track t's own CodecPrivate; bounded like every audio run"""
+    mk, pcm = os.path.join(tmpdir, "s.mkv"), os.path.join(tmpdir, "s.pcm")
+    aac_mkv(mk, t, [(round((s - frames[0][0]) * 1000), d) for s, d in frames])
+    r = audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", mk, "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "s16le", pcm],
+                  timeout=AUDIO_TIMEOUT_S[0] + 30, check=False)
+    a = array("h")
+    if os.path.exists(pcm):
+        a.frombytes(open(pcm, "rb").read())
+    errs = [x for x in r.stderr.decode("utf-8", "replace").splitlines() if x.strip()]
+    return a, errs + (["exit %d" % r.returncode] if r.returncode else [])
+
+
+def pcm_agrees(a, b, fl, skip=3, tol=0.005):
+    """whether two decodes ending in the same frames (fl samples each) agree from their skip-th frame on, to tol of the
+    frame's rms (and a few steps of rounding): two decoders that started from other histories agree only where
+    their state no longer matters"""
+    n = min(len(a), len(b)) // fl
+    if n - skip < 4:
+        return False
+    a, b = a[len(a) - n * fl:], b[len(b) - n * fl:]
+    for f in range(skip, n):
+        x, y = a[f * fl:(f + 1) * fl], b[f * fl:(f + 1) * fl]
+        if sum((u - v) ** 2 for u, v in zip(x, y)) > tol * tol * sum(v * v for v in y) + 16 * fl:
+            return False
+    return True
+
+
+def fdk_seam(t, enc, orig, tmpdir):
+    """(k, why): the original's frames from B on, `orig` [(seconds, data)], of which the first k must be replaced by encoded
+    frames (`enc`, [(seconds, data)] reaching back before B and SEAM_CAP_S past it) so that the rest decode clean.
+    fdkaac's SBR header need not be the original's; the original's frames then decode against fdkaac's envelopes until
+    its next SBR header resets them (ffmpeg: env_facs_q 255 is invalid). A frame j qualifies when the original from j on
+    decodes with no error and to the same samples after two other histories (the encoded frames before it, and the same
+    number of them SEAM_SHIFT frames earlier): its decode no longer depends on what came before. None when no frame
+    within SEAM_CAP_S of B does."""
+    core, orate = aac_core(t)
+    fl = t["ch"] * 1024 * orate // core
+    for j, (sj, _d) in enumerate(orig):
+        if sj - orig[0][0] > SEAM_CAP_S or len(orig) - j < SEAM_WIN // 2:
+            break
+        pre = [i for i, f in enumerate(enc) if sj - SEAM_PRE_S <= f[0] < sj - 0.002]
+        if len(pre) < 4 or pre[0] < SEAM_SHIFT:
+            return None, "no encoded audio before %.2f s to decode the seam against" % sj
+        win = orig[j:j + SEAM_WIN]
+        a, e1 = aac_pcm(t, [enc[i] for i in pre] + win, tmpdir)
+        if e1:
+            continue
+        b, e2 = aac_pcm(t, [enc[i - SEAM_SHIFT] for i in pre] + win, tmpdir)
+        if not e2 and pcm_agrees(a, b, fl):
+            return j, None
+    return None, "the original's audio does not decode clean after the encoded stretch within %.0f s of B" % SEAM_CAP_S
 
 
 def audio_blocker(t):
@@ -5290,6 +5371,35 @@ def plan(a, rep, work):
         return ([(ts_, data, du) for tr, ts_, _k, data, du in pk if tr == tn],
                 canon(t["codec"]) == "A_AAC" and any(x["private"] != t["private"] for x in m2.tracks.values()))
 
+    aud_drop = {}  # HE-AAC track -> (ticks of the original's frames after B that the encode takes over, file position where the last ends)
+
+    def he_splice(t, idx, hi_n):
+        """fdk_seam for track t, whose gap ends at tick hi_n: the encoded stretch is made to reach the first frame of the
+        original that decodes clean after it, the original's frames before it become Voids (end_patches), the layout's end
+        moves to it"""
+        n, frames = t["number"], []
+        for _p, e, _ts, bl in orig.clusters(B, orig.end, strict=False):
+            frames += [(x[1], x[3], e) for x in bl if x[0] == n and x[1] >= hi_n]
+            if frames and frames[-1][0] > hi_n + tk(SEAM_CAP_S + 2.0):
+                break
+        if not frames:
+            return
+        base = secs(hi_n) - SEAM_PRE_S - SEAM_SHIFT * 1024 / aac_core(t)[0] - 0.1
+        if base + off < 0:
+            raise ToolError("the encoded audio would start before the replacement does")
+        with tempfile.TemporaryDirectory(dir=work) as d:
+            pk = fdk_encode(t, repl, idx, base + off + adj.get(n, 0.0), secs(hi_n) - base + SEAM_CAP_S + 0.2,
+                            stats.get(n, [0, 0])[0] * 8 / gap_s, d)
+            k, why = fdk_seam(t, [(base + x[0], x[1]) for x in pk], [(secs(f[0]), f[1]) for f in frames], d)
+        if k is None:
+            raise ToolError(why)
+        if k:
+            lo_, _h, st_ = lay[n]
+            lay[n] = (lo_, frames[k][0], st_)
+            aud_drop[n] = ({f[0] for f in frames[:k]}, frames[k - 1][2])
+            strat[n]["notes"].append("HE-AAC: the encode runs %d ms past B (%d frames of the original), where the original's SBR decodes clean"
+                                     % (round(secs(frames[k][0] - hi_n) * 1000), k))
+
     for t in otr:
         n, s = t["number"], strat[t["number"]]
         if t["type"] == 1 or s["strategy"] in ("copy", "keep"):
@@ -5308,6 +5418,14 @@ def plan(a, rep, work):
         lo_n, hi_n, _s = lay.get(n) or (ivt[0], end_t, None)
         if secs(lo_n) + off < 0:
             raise Refuse("replacement starts after the gap start")
+        if t["type"] == 2 and fdk_profile(t) and n in lay:
+            try:
+                he_splice(t, idx, hi_n)
+            except ToolError as e:
+                s["strategy"] = "none"
+                unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
+                continue
+            hi_n = lay[n][1]
         if long_gap:
             aux_enc.append((t, idx))
             continue
@@ -5518,7 +5636,7 @@ def plan(a, rep, work):
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, tight=tight, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
-        drop_lead=dropped if vt["codec"] in ("V_MPEG4/ISO/AVC", "V_MPEG2") else [],  # HEVC RASL stay: the BLA at B skips them
+        aud_drop=aud_drop, drop_lead=dropped if vt["codec"] in ("V_MPEG4/ISO/AVC", "V_MPEG2") else [],  # HEVC RASL stay: the BLA at B skips them
         sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
@@ -6169,6 +6287,8 @@ def end_patches(S, index):
         if k < 0:
             raise ToolError("the picture at B was not found in its cluster")
         patches += [(S.nxt[0] + k + o_, nb) for o_, nb in bp]
+    for n, (ticks, end) in getattr(S, "aud_drop", {}).items():  # HE-AAC frames after B that the encoded audio replaces
+        patches += lead_voids(S.orig._read(S.nxt[0], end - S.nxt[0]), S.nxt[0], n, sorted(ticks))
     cpatch, cue_rep = cue_patches(S.orig.cue_refs, S.orig.seg, S.A, S.B, index, S.vtn)
     return patches, cpatch, cue_rep
 

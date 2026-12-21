@@ -116,3 +116,70 @@ def test_packet_times_are_whole_ms_less_the_delay(monkeypatch):
         pk = st.fdk_encode(_t(), "r.mkv", 0, 1.0, 10.0, 64000, d)
     assert [round(x[0], 3) for x in pk] == [-0.05, round(1024 / 24000 - 0.05, 3), round(2 * 1024 / 24000 - 0.05, 3)]
     assert pk[0][1] == b"a" and pk[0][2] == 1024 / 24000
+
+
+def test_player_mkv_holds_the_frames_under_the_originals_codec_private(tmp_path):
+    t, p = _t(), str(tmp_path / "p.mkv")
+    st.aac_mkv(p, t, [(0, b"aa"), (43, b"bb"), (85, b"cc")])
+    m = st.MkvLayout(p)
+    assert m.tracks[1]["private"] == t["private"] and m.tracks[1]["ch"] == 2 and m.tracks[1]["codec"] == "A_AAC"
+    got = [(x[1], x[3]) for _p, _e, _ts, bl in m.clusters(m.first_cluster, m.end, strict=False) for x in bl]
+    assert got == [(0, b"aa"), (43, b"bb"), (85, b"cc")]
+    with pytest.raises(st.ToolError):
+        st.aac_mkv(p, dict(t, private=b""), [])
+
+
+def test_pcm_agrees_only_where_two_histories_no_longer_matter():
+    fl = 8
+    a = array("h", [5] * (fl * 10))
+    assert st.pcm_agrees(a, array("h", a), fl)
+    b = array("h", a)
+    b[fl * 6 + 2] += 300  # one frame, well past the first three, differs
+    assert not st.pcm_agrees(a, b, fl)
+    c = array("h", a)
+    c[fl + 1] += 300  # the first frames differ (overlap, filter memory): allowed
+    assert st.pcm_agrees(a, c, fl)
+    assert not st.pcm_agrees(a[:fl * 5], a[:fl * 5], fl)  # too short to judge
+    assert st.pcm_agrees(array("h", [9, 9, 9]) + a, a + array("h", []), fl, skip=3) in (True, False)  # tails align, no crash
+
+
+def _seam_world(monkeypatch, header, silent=False):
+    """frames are (seconds, bytes): b"e.." encoded, b"H" an original frame with an SBR header, b"o" one without. A decoder given
+    encoded frames and then an original frame without a header errors (or, silent, decodes to other samples by history)"""
+    fl, calls = 2 * 1024 * 48000 // 24000, []
+
+    def pcm(t, frames, d):
+        calls.append(len(frames))
+        hist = sum(f[1][1] if len(f[1]) > 1 else 0 for f in frames if f[1][:1] == b"e")
+        first = next((f[1] for f in frames if f[1][:1] in (b"H", b"o")), b"")
+        bad = any(f[1][:1] == b"e" for f in frames) and first[:1] != b"H"
+        out = array("h")
+        for f in frames:
+            out += array("h", [(len(f[1]) + (hist * 37 if bad and silent else 0)) % 9000] * fl)
+        return out, (["[aac] env_facs_q 255 is invalid"] if bad and not silent else [])
+    monkeypatch.setattr(st, "aac_pcm", pcm)
+    enc = [(8.0 + i * 1024 / 24000, b"e" + bytes([i % 7 + 1])) for i in range(160)]
+    orig = [(10.0 + i * 1024 / 24000, (b"H" if i == header else b"o") + bytes(i % 3)) for i in range(120)]
+    return enc, orig, calls
+
+
+def test_the_encode_runs_to_the_first_original_frame_that_decodes_clean(monkeypatch):
+    enc, orig, calls = _seam_world(monkeypatch, 5)
+    assert st.fdk_seam(_t(), enc, orig, "d") == (5, None)
+    # a frame with a header from the start needs no extension, and costs two decodes
+    enc, orig, calls = _seam_world(monkeypatch, 0)
+    assert st.fdk_seam(_t(), enc, orig, "d") == (0, None) and len(calls) == 2
+
+
+def test_a_decode_with_no_error_but_other_samples_after_another_history_is_not_clean(monkeypatch):
+    enc, orig, _c = _seam_world(monkeypatch, 4, silent=True)
+    assert st.fdk_seam(_t(), enc, orig, "d") == (4, None)
+
+
+def test_no_clean_frame_within_the_cap_refuses(monkeypatch):
+    enc, orig, _c = _seam_world(monkeypatch, 110)  # 110 frames is 4.7 s past B: beyond SEAM_CAP_S
+    k, why = st.fdk_seam(_t(), enc, orig, "d")
+    assert k is None and "within 3 s of B" in why
+    # and no encoded audio before the seam to decode against
+    k, why = st.fdk_seam(_t(), [], orig, "d")
+    assert k is None and "no encoded audio" in why
