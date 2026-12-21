@@ -45,6 +45,8 @@ GB = 10**9
 PASS_INTERVAL = 60.0
 RETRY_DELAY = 300.0
 ACTIVE_STATES = ("offloaded", "promoting", "offloading")  # rows a promote can act on
+LINK_STEP = 2  # the offload step that hardlinks L to the stub
+PRELINK_FAILS_MAX = 3  # pre-link demote failures that stop a night
 PUNCH_STEP = 6  # ops.OFFLOAD_PUNCH_STEP: an offload before this step still has a whole stub
 STUCK_AFTER = 3 * 3600.0  # a promote running this long is reported as stuck
 REGISTER_LEAD = 3600.0  # register this long before the demote window opens
@@ -4905,6 +4907,21 @@ class Runner:
             return True
         return bool(loc and loc.get("queued"))
 
+    def _before_link(self, db, id) -> bool:
+        """After a demote raised: True only when the row proves nothing was linked or punched
+        (whole, or offloading below the link step with no stub at its stub_path)."""
+        try:
+            row = self.state.get(db, id)
+        except Exception:  # noqa: BLE001  # cannot tell: the night stops
+            return False
+        if row is None:
+            return False
+        if row["state"] == "whole":
+            return True
+        stub = row.get("stub_path")
+        return (row["state"] == "offloading" and int(row.get("step") or 0) < LINK_STEP
+                and bool(stub) and not os.path.lexists(stub))
+
     def _demote_inner(self, db, id, now):
         cfg, st = self.cfg, self.state
         n = self._tonight(now)
@@ -5072,7 +5089,18 @@ class Runner:
                 res = self.deps.demote(db, row, True)
         except Exception as e:
             log.error("demote %s raised %s: %s", id, type(e).__name__, e)
-            self._note_failure(self.clock(), f"demote {id[:8]} raised {type(e).__name__}: {e}")  # no more demotes tonight
+            why = f"demote {id[:8]} raised {type(e).__name__}: {e}"
+            if self._before_link(db, id):
+                # L untouched, nothing linked or punched: only this row is off for tonight (it is
+                # in n["tried"]); the night goes on unless pre-link failures keep coming
+                with self.mu:
+                    n.setdefault("prelink", {})[id] = why[:160]
+                    count = len(n["prelink"])
+                    self._save_night()
+                if count >= PRELINK_FAILS_MAX:
+                    self._note_failure(self.clock(), f"{count} demotes failed before the link; last: {why}")
+            else:
+                self._note_failure(self.clock(), why)  # no more demotes tonight
             self._alert("demote_failed", id, reason=f"{type(e).__name__}: {e}")
             return
         finally:
