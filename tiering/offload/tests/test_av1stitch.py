@@ -598,10 +598,12 @@ def test_an_av1_original_no_encoder_here_matches_gets_a_stretch_under_a_header_o
     assert len(o) == len(s) and ck["bytes_identical_outside_gap"] and o[A:B] != s[A:B]
 
     # the stretch is the frames we rebuilt, key frame to key frame: rav1e's scene cut puts its key frames off the
-    # second (ffmpeg 8's 7.583 s), so the gap is not [T0, T0 + LEN) to the frame
+    # second (ffmpeg 8's 7.583 s), so the gap is not [T0, T0 + LEN) to the frame: it starts at the first key frame
+    # at or after T0, as A does, and ends at a key frame at or after T0 + LEN
     new = [i for i, (x, y) in enumerate(zip(vo, vn)) if x[2] != y[2]]
     ia, ib = new[0], new[-1] + 1
-    assert vn[ia][1] and vn[ib][1] and vn[ia][0] <= T0 + 0.5 / FPS and vn[ib][0] >= T0 + LEN - 0.5 / FPS
+    first = next(t for t, k, _d in vo if k and t >= T0 - 0.5 / FPS)
+    assert vn[ia][1] and vn[ib][1] and abs(vn[ia][0] - first) < 0.5 / FPS and vn[ib][0] >= T0 + LEN - 0.5 / FPS
     # every rebuilt key frame starts with one header, ours; the key frame at B has the original's in its block
     at_b = vn[ib][2]
     seq, _meta, of = st.av1_orig(b"", at_b)
