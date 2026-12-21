@@ -1387,7 +1387,7 @@ def _plan(orig, a, rep, work):
 
 def _runs(S, gs):
     """gs in groups that share one decode: qsvenc names its pictures by index, so GOPs whose pictures follow one another at the
-    stream's rate (as far as the encode's own start-up allows: one ffmpeg a GOP was most of the CPU) are read from one spool"""
+    stream's rate read one spool (an ffmpeg start-up and seek a GOP was most of the rebuild's CPU)"""
     if not getattr(S, "qsv", None) or S.vfr:
         return [[g] for g in gs]
     fsz, fps, runs = S.v["w"] * S.v["h"] * 3 // 2 * (2 if S.v["pix_fmt"] == "yuv420p10le" else 1), float(S.v["fps"]), []
