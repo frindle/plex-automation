@@ -1,0 +1,45 @@
+{
+ "argv": [
+  "ffmpeg",
+  "-nostdin",
+  "-y",
+  "-v",
+  "error",
+  "-f",
+  "lavfi",
+  "-i",
+  "testsrc2=s=320x180:r=24:d=18",
+  "-f",
+  "lavfi",
+  "-i",
+  "anoisesrc=d=18:c=white:r=48000:seed=7,volume='0.05+0.95*lt(mod(t*t,3),1)':eval=frame",
+  "-pix_fmt",
+  "yuv420p10le",
+  "-color_primaries",
+  "bt709",
+  "-color_trc",
+  "bt709",
+  "-colorspace",
+  "bt709",
+  "-c:v",
+  "librav1e",
+  "-speed",
+  "10",
+  "-qp",
+  "100",
+  "-g",
+  "24",
+  "-c:a",
+  "ac3",
+  "{OUT0}.mkv"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": null,
+ "outs": [
+  [
+   "{OUT0}.mkv",
+   "4e7c69aabdb143f251d1e4eeb057932b664e4fc230fb29d15f307f00856c1298"
+  ]
+ ]
+}

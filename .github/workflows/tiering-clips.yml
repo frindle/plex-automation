@@ -1,0 +1,140 @@
+name: Tiering clips
+
+# Records the CPU video encodes of the offload tests (tiering/offload/tests/clips) on a GitHub runner, then replays
+# the suite twice from them with no way to encode on the CPU. Runs only on a push to test-clips-record: our own
+# machines never encode video. When the branch already has recorded clips, the record job is skipped and the replay
+# jobs prove the committed ones.
+on:
+  push:
+    branches: [test-clips-record]
+  workflow_dispatch:
+
+# Both jobs run on ubuntu-latest with its apt ffmpeg and python 3.11, like tiering.yml's GitHub fallback: a static
+# master ffmpeg and a Debian 7.1 one each fail some av1stitch tests that depend on the encoder's exact output.
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    outputs:
+      todo: ${{ steps.have.outputs.todo }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - id: have
+        run: |
+          if ls tiering/offload/tests/clips/meta/*.json >/dev/null 2>&1; then echo "todo=no" >> "$GITHUB_OUTPUT"; else echo "todo=yes" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.have.outputs.todo == 'yes'
+        name: Real encoders (apt ffmpeg, x265, x264, vopenc) and the test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg x264 x265 libavcodec-dev libavutil-dev pkg-config gcc libc6-dev
+          pip install pytest pytest-xdist blake3 numpy
+          sudo cc -O1 -o /usr/local/bin/vopenc "$GITHUB_WORKSPACE/tiering/offload/vopenc.c" $(pkg-config --cflags --libs libavcodec libavutil)
+          ffmpeg -hide_banner -encoders > "$RUNNER_TEMP/encoders.txt"; ffmpeg -version | head -1
+          for e in libx264 libx265 libsvtav1 libaom-av1 mpeg4 libxvid ffv1; do grep -qw "$e" "$RUNNER_TEMP/encoders.txt" || { echo "missing encoder $e"; exit 1; }; done
+          grep -qw librav1e "$RUNNER_TEMP/encoders.txt" || echo "::warning::no librav1e: its tests skip"
+      - if: steps.have.outputs.todo == 'yes'
+        name: Record
+        env:
+          TIERING_CLIP_RECORD: "1"
+          TIERING_CLIP_LOG: ${{ runner.temp }}/clips-record.jsonl
+        run: |
+          python -m pytest -q -n 4 --durations=10 -o tmp_path_retention_policy=failed --basetemp="$RUNNER_TEMP/pt-rec" tiering/offload || echo "::warning::suite failed while recording"
+          ls tiering/offload/tests/clips/meta | wc -l
+          du -sh tiering/offload/tests/clips
+      - if: always() && steps.have.outputs.todo == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: clips
+          path: tiering/offload/tests/clips
+      - if: always() && steps.have.outputs.todo == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: record-log
+          path: ${{ runner.temp }}/clips-record.jsonl
+
+  control:
+    # the same av1stitch tests with no shim at all (TIERING_CLIP_CONTROL=1 makes conftest honor the preset TIERING_CLIP_SHIM_DIR and not install the shim)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg x264 x265
+          pip install pytest pytest-xdist blake3 numpy
+          ffmpeg -version | head -1
+          TIERING_CLIP_CONTROL=1 TIERING_CLIP_SHIM_DIR=/tmp python -m pytest -q -n 4 tiering/offload/tests/test_av1stitch.py -k "dead_stretch or gets_a_stretch_under" 2>&1 | tail -15
+
+  replay:
+    needs: record
+    if: always() && needs.record.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - if: needs.record.outputs.todo == 'yes'
+        uses: actions/download-artifact@v4
+        with:
+          name: clips
+          path: tiering/offload/tests/clips
+      - name: ffmpeg behind a guard that refuses every CPU video encode; no x265, x264 or vopenc at all
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          pip install pytest pytest-xdist blake3 numpy
+          sudo mkdir -p /opt/ff/bin
+          sudo tee /opt/ff/bin/ffmpeg >/dev/null <<'GUARD'
+          #!/bin/bash
+          # decode, copy, null, framemd5, y4m and image outputs only; the options after the last -i are the output's
+          rest=" $* "; rest="${rest##* -i }"
+          if [[ $rest =~ \ -(c|codec|vcodec)(:v[:0-9]*)?\ (lib[a-z0-9_-]+|mpeg4|ffv1|mpeg2video)\  ]]; then
+            echo "replay guard: the real ffmpeg was asked for a CPU video encoder: $*" >&2; exit 98
+          fi
+          last="${@: -1}"
+          if [[ $last =~ \.(mkv|mp4|avi|mov|ts|webm|hevc|h264|ivf|m4v)$ ]] && [[ ! $rest =~ \ (-c|-c:v|-codec|-codec:v|-vcodec)\ (copy|[a-z0-9_]*(nvenc|qsv|vaapi)) ]] && [[ ! $rest =~ \ -vn\  ]]; then
+            echo "replay guard: the real ffmpeg was asked for a video output with no codec: $*" >&2; exit 98
+          fi
+          exec /usr/bin/ffmpeg "$@"
+          GUARD
+          sudo chmod +x /opt/ff/bin/ffmpeg
+          echo /opt/ff/bin >> "$GITHUB_PATH"
+          which x265 x264 vopenc || true
+          ls tiering/offload/tests/clips/meta | wc -l; du -sh tiering/offload/tests/clips
+      - name: Replay 1
+        env:
+          TIERING_CLIP_LOG: ${{ runner.temp }}/replay1.jsonl
+        run: |
+          python -m pytest -q -n 4 --durations=10 -o tmp_path_retention_policy=failed --basetemp="$RUNNER_TEMP/pt-a" tiering/offload 2>&1 | tee "$RUNNER_TEMP/out1.txt" || true
+          bash .github/known-env-failures.sh "$RUNNER_TEMP/out1.txt"
+      - name: Replay 2, other temp dirs
+        env:
+          TIERING_CLIP_LOG: ${{ runner.temp }}/replay2.jsonl
+        run: |
+          python -m pytest -q -n 4 --durations=10 -o tmp_path_retention_policy=failed --basetemp="$RUNNER_TEMP/pt-b-other" tiering/offload 2>&1 | tee "$RUNNER_TEMP/out2.txt" || true
+          bash .github/known-env-failures.sh "$RUNNER_TEMP/out2.txt"
+      - name: Zero misses, nothing encoded for real
+        if: always()
+        run: |
+          for f in replay1 replay2; do
+            python - "$RUNNER_TEMP/$f.jsonl" <<'PY'
+          import json, sys
+          rows = [json.loads(x) for x in open(sys.argv[1])]
+          n = lambda e: sum(r["ev"] == e for r in rows)
+          print(sys.argv[1], "hits", n("hit"), "misses", n("miss"), "real ffmpeg runs", n("exec"), "recorded", n("record"))
+          assert n("miss") == 0 and n("record") == 0 and n("hit") > 0
+          PY
+          done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replay-logs
+          path: |
+            ${{ runner.temp }}/replay1.jsonl
+            ${{ runner.temp }}/replay2.jsonl

@@ -1,0 +1,31 @@
+{
+ "argv": [
+  "ffmpeg",
+  "-nostdin",
+  "-v",
+  "error",
+  "-f",
+  "lavfi",
+  "-i",
+  "testsrc2=size=192x108:rate=24:duration=12",
+  "-y",
+  "-vf",
+  "pad=192:128",
+  "-c:v",
+  "libx265",
+  "-x265-params",
+  "ctu=32:min-cu-size=16:bframes=3:b-pyramid=0:open-gop=0:keyint=48:min-keyint=24:scenecut=0:crf=14:log-level=none",
+  "-bsf:v",
+  "hevc_metadata=crop_bottom=20",
+  "{OUT0}.hevc"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": null,
+ "outs": [
+  [
+   "{OUT0}.hevc",
+   "440a20abcf55a7a6e222d248cc630646c9969b49abb38c5ebe9625422b6eb907"
+  ]
+ ]
+}

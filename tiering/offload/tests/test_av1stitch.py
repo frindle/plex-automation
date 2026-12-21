@@ -597,12 +597,19 @@ def test_an_av1_original_no_encoder_here_matches_gets_a_stretch_under_a_header_o
     o, s = open(orig, "rb").read(), open(stitched, "rb").read()
     assert len(o) == len(s) and ck["bytes_identical_outside_gap"] and o[A:B] != s[A:B]
 
+    # the stretch is the frames we rebuilt, key frame to key frame: rav1e's scene cut puts its key frames off the
+    # second (ffmpeg 8's 7.583 s), so the gap is not [T0, T0 + LEN) to the frame: it starts at the first key frame
+    # at or after T0, as A does, and ends at a key frame at or after T0 + LEN
+    new = [i for i, (x, y) in enumerate(zip(vo, vn)) if x[2] != y[2]]
+    ia, ib = new[0], new[-1] + 1
+    first = next(t for t, k, _d in vo if k and t >= T0 - 0.5 / FPS)
+    assert vn[ia][1] and vn[ib][1] and abs(vn[ia][0] - first) < 0.5 / FPS and vn[ib][0] >= T0 + LEN - 0.5 / FPS
     # every rebuilt key frame starts with one header, ours; the key frame at B has the original's in its block
-    at_b = next(d for t, _k, d in vn if abs(t - (T0 + LEN)) < 0.5 / FPS)
+    at_b = vn[ib][2]
     seq, _meta, of = st.av1_orig(b"", at_b)
-    keys = [d for t, k, d in vn if k and T0 <= t < T0 + LEN]
+    keys = [d for _t, k, d in vn[ia:ib] if k]
     heads = [[(ob, pl) for t, ob, pl in st.split_obus(d) if t == 1] for d in keys]
-    assert len(keys) == LEN and all(len(h) == 1 and d.startswith(h[0][0]) and h[0][0] != seq for h, d in zip(heads, keys))
+    assert len(keys) == sum(k for _t, k, _d in vo[ia:ib]) and all(len(h) == 1 and d.startswith(h[0][0]) and h[0][0] != seq for h, d in zip(heads, keys))
     assert all(st.av1_seq_why(of, st.av1_seq_fields(h[0][1])) and not st.av1_own_why(of, st.av1_seq_fields(h[0][1])) for h in heads)
     assert st.av1_own_end_why(at_b) is None and at_b.startswith(seq) and of["color"] == [1, 1, 1]
 
@@ -610,8 +617,8 @@ def test_an_av1_original_no_encoder_here_matches_gets_a_stretch_under_a_header_o
     log = str(tmp_path / "psnr.log")
     _ff("-i", stitched, "-i", orig, "-lavfi", "[0:v][1:v]psnr=stats_file=" + log, "-f", "null", "-")
     psnr = [float(x) for x in re.findall(r"psnr_avg:(\S+)", open(log).read())]
-    gap = psnr[T0 * FPS:(T0 + LEN) * FPS]
-    assert len(psnr) == DUR * FPS and all(p == float("inf") for p in psnr[:T0 * FPS] + psnr[(T0 + LEN) * FPS:])
+    gap = psnr[ia:ib]
+    assert len(psnr) == DUR * FPS and all(p == float("inf") for p in psnr[:ia] + psnr[ib:])
     assert sum(gap) / len(gap) >= 29 and min(gap) >= 25, (sum(gap) / len(gap), min(gap))
 
 

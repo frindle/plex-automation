@@ -1,0 +1,33 @@
+{
+ "argv": [
+  "ffmpeg",
+  "-nostdin",
+  "-y",
+  "-v",
+  "error",
+  "-f",
+  "lavfi",
+  "-i",
+  "testsrc2=s=320x180:r=24:d=1",
+  "-pix_fmt",
+  "yuv420p10le",
+  "-c:v",
+  "librav1e",
+  "-speed",
+  "10",
+  "-qp",
+  "100",
+  "-g",
+  "12",
+  "{OUT0}.mkv"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": null,
+ "outs": [
+  [
+   "{OUT0}.mkv",
+   "703143466bf5db95dbaa2f1705675ec3a3968f5cd2d618a332ad2ab799cc04cb"
+  ]
+ ]
+}

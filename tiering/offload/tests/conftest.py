@@ -1,8 +1,16 @@
+"""The suite encodes no video on the CPU. clipshim.install() puts launchers for ffmpeg, x265, x264 and vopenc first
+on PATH for the whole session: a call that would encode on the CPU is answered from tests/clips (recorded once), a
+call that is not an encode runs the real ffmpeg. A new encoded clip (a new test, or a changed command line) fails
+with exit 97 and the key; record it by running the suite with TIERING_CLIP_RECORD=1 where the real encoders are (the
+tiering-clips workflow, push to branch test-clips-record) and commit tests/clips. See tests/clips/README.md."""
 import sys
 
 import pytest
 
+import clipshim
 from tiering.offload import nntp_stat, ops, qualify
+
+clipshim.install()
 
 _PKGS = ("offload", "tiering.offload")
 _MISSING = object()
@@ -42,6 +50,15 @@ def _offload_package_as_before():
 def monkeypatch(_offload_package_as_before):
     with pytest.MonkeyPatch.context() as mp:
         yield mp
+
+
+@pytest.fixture(autouse=True)
+def _one_gop_at_a_time(monkeypatch):
+    """GOPs encoded side by side seed each other's QPs in whichever order they finish, so a replay could ask for a clip
+    the recording never made: one at a time, every run asks for the same encodes."""
+    for name in ("tiering.offload.mp4stitch", "offload.mp4stitch"):
+        if name in sys.modules:
+            monkeypatch.setattr(sys.modules[name], "JOBS", 1)
 
 
 @pytest.fixture(autouse=True)

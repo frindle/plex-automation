@@ -1,0 +1,41 @@
+{
+ "argv": [
+  "ffmpeg",
+  "-nostdin",
+  "-y",
+  "-v",
+  "error",
+  "-f",
+  "lavfi",
+  "-i",
+  "testsrc2=s=320x180:r=24:d=18",
+  "-f",
+  "lavfi",
+  "-i",
+  "anoisesrc=d=18:c=white:r=48000:seed=7,volume='0.05+0.95*lt(mod(t*t,3),1)':eval=frame",
+  "-vf",
+  "scale=480:270",
+  "-pix_fmt",
+  "yuv420p",
+  "-c:v",
+  "libx264",
+  "-crf",
+  "16",
+  "-g",
+  "50",
+  "-c:a",
+  "ac3",
+  "-b:a",
+  "128k",
+  "{OUT0}.mkv"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": null,
+ "outs": [
+  [
+   "{OUT0}.mkv",
+   "effb055d8d12e8801235ab4df3710c064c6685573fdc311992d21cb129f80946"
+  ]
+ ]
+}
