@@ -19,14 +19,17 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import os
 import struct
 import subprocess
 
 from . import stitch as sx
 
 # kinds whose rebuild the lab has passed (job 2832: MP3 CBR/VBR/CRC/no-tile and AC-3, both rungs, zero new decode errors,
-# Plex seams clean); the offload punches the audio of these (the rest stays on disk with the rest of the range's bytes)
-PROVEN: frozenset = frozenset({"mp3", "ac3"})
+# Plex seams clean); the offload punches the audio of these (the rest stays on disk with the rest of the range's bytes).
+# The lab turns on more with TIERING_AVI_AUDIO="mp3,ac3,mp2,pcm_s16,..." (DTS has no rung 2 and cannot be turned on).
+_ENABLE = {"mp3", "mp2", "ac3", "pcm_u8", "pcm_s16", "pcm_s24", "pcm_s32", "pcm_f32", "pcm_f64", "alaw", "ulaw", "ima", "msadpcm"}
+PROVEN: frozenset = frozenset(os.environ.get("TIERING_AVI_AUDIO", "mp3,ac3").split(",")) & _ENABLE
 
 MAXBACK = 1000  # frames searched back from a cut for one with main_data_begin 0 (26 s of MP3)
 NEED = -1  # a header that needs more bytes to be read
@@ -37,7 +40,7 @@ _FIXED = {  # kind -> (ffmpeg encoder, extra args)
     "pcm_u8": "pcm_u8", "pcm_s16": "pcm_s16le", "pcm_s24": "pcm_s24le", "pcm_s32": "pcm_s32le",
     "pcm_f32": "pcm_f32le", "pcm_f64": "pcm_f64le", "alaw": "pcm_alaw", "ulaw": "pcm_mulaw",
     "ima": "adpcm_ima_wav", "msadpcm": "adpcm_ms"}
-_DELAY = {"mp3": 1105, "mp2": 481, "ac3": 256}  # samples the encoder-decoder chain delays a signal
+_DELAY = {"mp3": 1105, "mp2": 0, "ac3": 256}  # mp2: measured on ffmpeg's encoder and decoder (test_mp2_rung_2): no delay  # samples the encoder-decoder chain delays a signal
 _SPF = {"mp3": 1152, "mp2": 1152, "ac3": 1536}
 _AC3_BR = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
 _BR = {(1, 1): [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
@@ -283,7 +286,7 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
                 cum.append(cum[-1] + z)
             if kind in _FIXED:
                 al = _ints(t["wfx"])[4]
-                if not offs or any(z % al for z in sizes):
+                if not offs or any(z % al for z in sizes) or not _fixed_ok(kind, t["wfx"]):
                     continue
                 tables[n] = _TH.pack(_MAGIC, kind.encode(), b"", 0, cum[-1], 0, 0)
                 holes += list(zip(offs, sizes))
@@ -298,6 +301,9 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
             continue  # not a clean stream: its bytes stay on disk
         if not sp.units:
             continue
+        first = _stream_read(lay, offs, cum, sp.head, 16)
+        if len(first) < 16 or (kind == "mp2" and not _mp2_fits(first, [u[1] for u in sp.units])):
+            continue  # a stream whose frames no encoder here can remake stays on disk
         S, E, F = ([u[0] for u in sp.units], [u[0] + u[1] for u in sp.units], [u[2] for u in sp.units])
         keep = [(0, sp.head), (E[-1], cum[-1])]
         for c in cuts:
@@ -315,9 +321,6 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
         if keep is None:
             continue
         keep.sort()
-        first = _stream_read(lay, offs, cum, sp.head, 16)
-        if len(first) < 16:
-            continue
         tables[n] = _TH.pack(_MAGIC, kind.encode(), first, sp.head, cum[-1], len(sp.units), len(pre.units) + bool(pre.buf)) + b"".join(
             _TU.pack(u[1], u[2], u[3]) for u in sp.units)
         # holes: the stream bytes outside `keep`, cut at the chunk payloads
@@ -499,6 +502,40 @@ def _pattern(kind, sr, br, layout):
     return [len(f) for f in _frames(kind, b)]
 
 
+def _phase(pat, sizes, R, n=None):
+    """the encoder frame number (from R) whose padding phase gives `sizes` (the first n of them, all by default); None when no phase does"""
+    n = len(sizes) if n is None else min(n, len(sizes))
+    per = next((p for p in range(1, len(pat) // 2) if pat[p:] == pat[:-p]), None)
+    if per is None:
+        return None
+    return next((j for j in range(R, R + per) if all(pat[(j + k) % per] == sizes[k] for k in range(n))), None)
+
+
+def _mp2_params(x):
+    return (_SR[(x[1] >> 3) & 3][(x[2] >> 2) & 3], _BR[(1 if (x[1] >> 3) & 3 == 3 else 0, 2)][x[2] >> 4],
+            "mono" if x[3] >> 6 == 3 else "stereo")
+
+
+def _mp2_fits(first, sizes):
+    """True when the encoder here makes an MP2 stream whose frame sizes are `sizes` (rung 2 cannot fail on sizes then)"""
+    try:
+        sr, br, layout = _mp2_params(first)
+        return _phase(_pattern("mp2", sr, br, layout), sizes, 4) is not None
+    except (sx.ToolError, sx.Unsupported):
+        return False
+
+
+def _fixed_ok(kind, wfx):
+    """True when ffmpeg can make this fixed-block stream's blocks at the original's block size: ADPCM needs mono or
+    stereo, a power of 2 block size and the samples per block its block size gives"""
+    if kind not in ("ima", "msadpcm"):
+        return True
+    _t, ch, _sr, _a, al, _b = _ints(wfx)
+    spb = (al - 4 * ch) * 2 // ch + 1 if kind == "ima" else (al - 7 * ch) * 2 // ch + 2
+    cb = struct.unpack_from("<H", wfx, 16)[0] if len(wfx) >= 18 else 0
+    return ch in (1, 2) and al & (al - 1) == 0 and al >= 64 and (cb < 2 or len(wfx) < 20 or struct.unpack_from("<H", wfx, 18)[0] == spb)
+
+
 def encode_framed(kind, repl, di, t0, sizes, first, ch):
     """AC-3 or MP2 frames of exactly `sizes` bytes from the donor audio di, at the original's bit rate"""
     if kind == "ac3":
@@ -513,19 +550,15 @@ def encode_framed(kind, repl, di, t0, sizes, first, ch):
             raise sx.Unsupported("AC-3 channel layout acmod %d lfe %d" % (acmod, lfe))
         extra = ["-dialnorm", str(-(dn or 31))]
     else:
-        x = first
-        sr, br = _SR[(x[1] >> 3) & 3][(x[2] >> 2) & 3], _BR[(1 if (x[1] >> 3) & 3 == 3 else 0, 2)][x[2] >> 4]
-        layout, extra = ("mono" if x[3] >> 6 == 3 else "stereo"), []
+        sr, br, layout = _mp2_params(first)
+        extra = []
     spf = _SPF[kind]
     R = 4
     pat = _pattern(kind, sr, br, layout) if len(set(sizes)) > 1 else None
     j0 = R
     if pat:  # the pad-byte pattern depends on a frame's number: start the encode so that the first frame has the original's phase
-        per = next(p for p in range(1, len(pat) // 2) if pat[p:] == pat[:-p])
-        for j0 in range(R, R + per):
-            if all(pat[(j0 + k) % per] == sizes[k] for k in range(min(len(sizes), 2 * per))):
-                break
-        else:
+        j0 = _phase(pat, sizes, R, 2 * len(pat))
+        if j0 is None:
             raise sx.Unsupported("the original's frame sizes follow no encoder's padding pattern")
     ts = t0 - j0 * spf / sr + _DELAY[kind] / sr
     if ts < 0:
