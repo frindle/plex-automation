@@ -2480,6 +2480,24 @@ def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
     return recheck_chunk_verdict(row, reader, offset, manifest_dir, pauses) == "right"
 
 
+def _list_seam_chunks(stub, ffd, row, start, end, chunk_size, digests, done) -> None:
+    """Chunks wholly inside a local seam (outside punch_range) were never punched: the stub's bytes
+    are the chunk. Listed from the stub, not fetched, so a copy that lost them cannot fail the file
+    (no rebuild can take a chunk with no punched bytes). Bytes that differ (a stretch's patch) are
+    fetched as before."""
+    lo, hi = punch_range(row)
+    with open(stub, "rb") as f:
+        for k in range(len(digests)):
+            off = start + k * chunk_size
+            n = min(chunk_size, end - off)
+            if k in done or lo < off + n and off < hi:
+                continue
+            f.seek(off)
+            if blake3.blake3(f.read(n)).digest() == digests[k]:
+                os.write(ffd, f"{off}\n".encode())
+                done.add(k)
+
+
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
                  urgent=None, pause=None, rescue=None, gone_known=False, torrent=None):
     """`rescue(row, stub, fpath, chunk_size, n_chunks, want)`, when given, makes the live stitch
@@ -2512,6 +2530,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             ls = None
         if ls is not None and _same_inode(fs, ls):
             raise OpsError("stub is the same inode as L; refusing to write into the library file")
+        _list_seam_chunks(stub, ffd, row, start, end, chunk_size, digests, done)
         src = _Sources([row["remote_path"], row.get("twin_remote_path")])
         hedge_s = _env_s("TIERING_PROMOTE_HEDGE_S", DEFAULT_HEDGE_S) if len(src) > 1 else 0.0
         wide = _stream_fetches()

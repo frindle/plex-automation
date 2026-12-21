@@ -404,3 +404,23 @@ def test_viewer_pos_takes_the_furthest_behind_session_and_reads_plex_every_10_s(
     pos()
     assert Plex.n == 2
     assert R._viewer_pos({"lib_path": "/m/z.mkv"}, plex=Plex())() is None
+
+
+def test_chunks_in_a_local_seam_come_from_the_stub_even_when_every_copy_lost_them(tmp_path):
+    # f3 (deploy 55): the first middle chunk lay wholly before punch_lo; the copy had lost it and no
+    # rebuild can take a chunk with no punched bytes, so the promote failed with nothing swapped
+    env = Env(tmp_path, size=60 * MIB)
+    assert env.offload().ok
+    head = st.get(env.db, ID)["head_len"]
+    cut = head + 2 * CS + 123
+    with open(env.stub, "r+b") as f:  # what a cue-aligned offload keeps: the seam was never punched
+        f.seek(head)
+        f.write(env.data[head:cut])
+    assert st.update_if(env.db, ID, "offloaded", punch_lo=cut, punch_hi=len(env.data) - st.get(env.db, ID)["tail_len"])
+    rd = World(env.data, head, head + 2 * CS, Hook())
+    r = env.promote(rd, urgent=lambda: False)
+    assert r.ok and r.state == "whole"
+    assert env.read_lib() == env.data
+    asked = set(rd.asked(PRIMARY))
+    assert head not in asked and head + CS not in asked  # the seam chunks were not fetched
+    assert head + 2 * CS in asked  # the chunk the cut lies in still is
