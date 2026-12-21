@@ -299,7 +299,7 @@ def test_pcm_is_rebuilt_to_the_byte(tmp_path, monkeypatch):
 def test_tables_are_small():
     fr = mp3_stream(100)
     head, units, total = aa.split("mp3", b"".join(fr))
-    raw = aa._TH.pack(b"AUD1", b"mp3", fr[0][:16], head, total, len(units)) + b"".join(aa._TU.pack(u[1], u[2], u[3]) for u in units)
+    raw = aa._TH.pack(b"AUD1", b"mp3", fr[0][:16], head, total, len(units), 0) + b"".join(aa._TU.pack(u[1], u[2], u[3]) for u in units)
     assert len(raw) == aa._TH.size + 11 * len(units)  # 11 bytes a frame: 1.4 MB for an hour of MP3
-    k, first, h, t, back = aa.read_table(raw)
+    k, first, h, t, back, n0 = aa.read_table(raw)
     assert (k, h, t) == ("mp3", 0, total) and back == units

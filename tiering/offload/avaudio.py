@@ -31,7 +31,7 @@ PROVEN: frozenset = frozenset()
 MAXBACK = 1000  # frames searched back from a cut for one with main_data_begin 0 (26 s of MP3)
 NEED = -1  # a header that needs more bytes to be read
 _MAGIC = b"AUD1"
-_TH = struct.Struct("<4s12s16sQQI")  # magic, kind, first unit's first bytes, bytes before the first unit, total, units
+_TH = struct.Struct("<4s12s16sQQIQ")  # magic, kind, first unit's first bytes, bytes before the first unit, total, units, units of the stream before the first
 _TU = struct.Struct("<HB8s")  # size, 1 when no earlier frame is needed, hash
 _FIXED = {  # kind -> (ffmpeg encoder, extra args)
     "pcm_u8": "pcm_u8", "pcm_s16": "pcm_s16le", "pcm_s24": "pcm_s24le", "pcm_s32": "pcm_s32le",
@@ -285,12 +285,15 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
                 al = _ints(t["wfx"])[4]
                 if not offs or any(z % al for z in sizes):
                     continue
-                tables[n] = _TH.pack(_MAGIC, kind.encode(), b"", 0, cum[-1], 0)
+                tables[n] = _TH.pack(_MAGIC, kind.encode(), b"", 0, cum[-1], 0, 0)
                 holes += list(zip(offs, sizes))
                 continue
             sp = Splitter(kind)
             for o, z in zip(offs, sizes):
                 sp.add(lay._read(o, z))
+            pre = Splitter(kind)  # the units before the range give the first one its place in time
+            for o, z in zip(*(x[:i] for x in lay.ach[n])):
+                pre.add(lay._read(o, z))
         except ValueError:
             continue  # not a clean stream: its bytes stay on disk
         if not sp.units:
@@ -315,7 +318,7 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
         first = _stream_read(lay, offs, cum, sp.head, 16)
         if len(first) < 16:
             continue
-        tables[n] = _TH.pack(_MAGIC, kind.encode(), first, sp.head, cum[-1], len(sp.units)) + b"".join(
+        tables[n] = _TH.pack(_MAGIC, kind.encode(), first, sp.head, cum[-1], len(sp.units), len(pre.units) + bool(pre.buf)) + b"".join(
             _TU.pack(u[1], u[2], u[3]) for u in sp.units)
         # holes: the stream bytes outside `keep`, cut at the chunk payloads
         p = 0
@@ -338,8 +341,8 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
 # ---------------------------------------------------------------- the rebuild's side
 
 def read_table(raw):
-    """(kind, first bytes, head, total, [(start, size, flag, hash)]) of a table record"""
-    mg, kind, first, head, total, n = _TH.unpack_from(raw)
+    """(kind, first bytes, head, total, [(start, size, flag, hash)], units before the first) of a table record"""
+    mg, kind, first, head, total, n, n0 = _TH.unpack_from(raw)
     if mg != _MAGIC:
         raise ValueError("not an audio table")
     units, at = [], head
@@ -347,7 +350,7 @@ def read_table(raw):
         z, f, h = _TU.unpack_from(raw, _TH.size + k * _TU.size)
         units.append((at, z, f, h))
         at += z
-    return kind.rstrip(b"\0").decode(), first, head, total, units
+    return kind.rstrip(b"\0").decode(), first, head, total, units, n0
 
 
 def _ff(args, secs=300):
@@ -583,20 +586,13 @@ class Orig:
         """the stream byte of a cut at file offset pc: the bytes of the chunks whose payload starts before it"""
         return self.cum[bisect.bisect_left(self.offs, pc)]
 
-    def time(self, q, S=(), spf=0, sr=1, avg=0):
-        """seconds of stream byte q in the file's own timing (the chunks' times, from 0). S: the starts of its units
-        (frame streams without a sample size count the frames of the chunk before q). avg: bytes of a unit of a
-        constant rate stream, whose frames are counted from its bytes (chunks that split frames put the chunk's
-        time up to a frame off)"""
-        if avg:
-            return round((self.glob[self.i] + q) / avg) * spf / sr
+    def time(self, q):
+        """seconds of stream byte q of a stream with a sample size, in the file's own timing (from 0)"""
         t, k = self.t, bisect.bisect_right(self.cum, q) - 1
         g, inside = self.i + k, q - self.cum[k]
         if t["ssize"]:
             return (self.glob[g] + inside) / t["ssize"] * t["tick"] / t["rate"]
-        if not S:
-            return (self.glob[g] + inside) / _ints(t["wfx"])[3]
-        return g * t["tick"] / t["rate"] + (bisect.bisect_left(S, q) - bisect.bisect_left(S, self.cum[k])) * spf / sr
+        return (self.glob[g] + inside) / _ints(t["wfx"])[3]
 
     def kread(self, kept, q, n):
         """n bytes of the stream from byte q on, from what the offload kept"""
@@ -623,13 +619,6 @@ class Orig:
         return out
 
 
-def _avg(kind, x, sr, spf):
-    """bytes per unit of a constant rate stream whose first unit starts with x, 0 when it has no one rate"""
-    if kind == "ac3":
-        return _AC3_BR[(x[4] & 63) >> 1] * 125 * spf / sr
-    return _BR[(int((x[1] >> 3) & 3 == 3), 3 if kind == "mp3" else 2)][x[2] >> 4] * 125 * spf / sr
-
-
 def _pick(streams, ch):
     """the donor audio stream a rebuild encodes from: English if it has one, else the same channel count, else the first"""
     for want in (lambda s: s[3] == "eng" and s[2] == ch, lambda s: s[3] == "eng", lambda s: s[2] == ch, lambda s: True):
@@ -645,7 +634,7 @@ def rebuild(lay, kept, at, to, repl, off, base, rep):
     pieces = []
     streams = None
     for n, raw in sorted(kept.aud.items()):
-        kind, first, head, total, units = read_table(raw)
+        kind, first, head, total, units, n0 = read_table(raw)
         o = Orig(lay, n, kept.klo, kept.khi)
         if o.cum[-1] != total:
             raise sx.OrigRefuse("the audio chunks are not the ones the offload saw")
@@ -680,10 +669,8 @@ def rebuild(lay, kept, at, to, repl, off, base, rep):
         spf = _SPF.get(kind, 512) // (1 if kind != "mp3" or mpeg1 else 2)
         sr_f = (_SR[(first[1] >> 3) & 3][(first[2] >> 2) & 3] if kind in ("mp3", "mp2")
                 else (48000, 44100, 32000)[first[4] >> 6] if kind == "ac3" else sr)
-        cbr = kind == "ac3" or kind == "mp2" or (kind == "mp3" and max(u[1] for u in units) - min(u[1] for u in units) <= 1)
-        avg = _avg(kind, first, sr_f, spf) if cbr else 0
-        t0 = o.time(S[u0], S, spf, sr_f, avg) + base + off
-        t1 = o.time(S[g - 1], S, spf, sr_f, avg) + base + off + 2 * spf / sr_f
+        t0 = (n0 + u0) * spf / sr_f + base + off  # a unit's content is where the stream's units before it put it
+        t1 = (n0 + g - 1) * spf / sr_f + base + off + 2 * spf / sr_f
         got = None
         for di, codec, _c, _l in streams:
             if codec != _CODEC.get(kind):
