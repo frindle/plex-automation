@@ -245,6 +245,10 @@ def _pcm_info(fourcc, cfgs, ch, rate, bits, flags):
     return dict(key="pcm", kind=kind, ch=ch, rate=rate, bits=bits, be=be and bits > 8, fb=ch * bits // 8) if kind and ch in (1, 2) else None
 
 
+# ALAC ('alac') and FLAC ('fLaC') stay refused (entry_info falls through to None). A lossless frame can grow (ALAC: bytes after the
+# END tag are never read; FLAC: no, the CRC-16 closes the frame) but cannot be cut to an exact smaller size without an encoder that
+# targets a bit count, and the donor's audio can need more bytes than a quiet original frame holds (ffmpeg's ALAC decoder rejects FIL
+# elements; its alac/flac encoders have fixed layouts). provable() could not decide that at offload time, so no entry is offered.
 def entry_info(fourcc: bytes, cfgs: dict, ch: int, rate: int, bits: int = 16, heads=(), flags=None):
     """{key, ch, rate} for a track the rebuild can make, else None. cfgs: {box type: payload}; bits: the entry's sample size;
     heads: [(sample size, first 6 bytes)] of some samples (mp3 / mp2: the layer is in the frame header); flags: lpcm's format flags"""
