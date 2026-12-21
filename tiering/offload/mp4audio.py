@@ -34,10 +34,10 @@ import blake3
 from . import audunits
 from . import stitch as sx
 
-# codecs whose rebuild the lab has proven end to end (runner job 2801: donor of another codec and an identical one, moov and
-# every other byte outside the stretch unchanged, zero decode errors, Plex's transcoder across both seams); the rest keep
-# their sound local. TIERING_MP4_AUDIO="" turns it off.
-PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,ac3,opus").split(",")) & {"aac", "heaac", "ac3", "eac3", "opus"}
+# codecs whose rebuild the lab has proven end to end (runner job 2801, HE-AAC 2951: donor of another codec and an identical
+# one, moov and every other byte outside the stretch unchanged, zero decode errors, Plex's transcoder across both seams); the
+# rest keep their sound local. TIERING_MP4_AUDIO="" turns it off.
+PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,heaac,ac3,opus").split(",")) & {"aac", "heaac", "ac3", "eac3", "opus"}
 SPF = {"aac": 1024, "heaac": 2048, "ac3": 1536, "eac3": 1536, "opus": 960}  # samples a frame holds
 DONOR_CODEC = {"aac": "aac", "heaac": "aac", "ac3": "ac3", "eac3": "eac3", "opus": "opus"}  # ffprobe's name: same codec, so bytes may match
 FF_LOCK = threading.Lock()
