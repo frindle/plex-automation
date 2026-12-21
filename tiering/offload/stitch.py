@@ -4976,6 +4976,9 @@ def aux_block(S, i0, i1):
         gp = window_packets(S.rm, min(secs(x[0]) + S.toffs[n] for n, x in sp.items()) - 1,
                             max(secs(x[1]) + S.toffs[n] for n, x in sp.items()) + 1, want=set(S.rmap.values()))
         for n, rn in S.rmap.items():
+            if S.otracks[n]["type"] != 1 and (why := units_blocker(
+                    kept_units(S.ahash, n, S.ivs[i0]["pos"], S.ivs[i1 - 1]["end_pos"]), S.otracks[n]["codec"], gp.get(rn, []))):
+                raise ToolError("the donor's audio is refused for track %d: %s" % (n, why))  # as the short gap's copy is
             aux += [(n, tk(t - S.toffs[n]), d, None if du is None else tk(du)) for t, _k, d, du in gp.get(rn, [])]
     for t, idx in S.aux_enc:
         n, s = t["number"], S.strat[t["number"]]
@@ -6020,7 +6023,7 @@ def plan(a, rep, work):
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
         aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
-        aux_cmd=aux_cmd, aux_make=aux_make, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
+        ahash=getattr(a, "ahash", None), otracks=orig.tracks, aux_cmd=aux_cmd, aux_make=aux_make, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
 
 
 def extra_video(t2, k, c):

@@ -104,7 +104,7 @@ class Tap:
         self.buf += blk[a - off:b - off]
         try:
             self._drain()
-        except (ValueError, IndexError, OSError) as e:
+        except (ValueError, IndexError, OSError, struct.error) as e:  # struct.error: a track number over 65535
             self._fail(f"unreadable near {self.base}: {e}")
 
     def commit(self, sha256: str) -> dict:
@@ -356,6 +356,8 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
             raise ValueError("not a kept-subtitle file")
         (n,) = struct.unpack(">I", r(4))
         hd = json.loads(r(n))
+        if not isinstance(hd, dict) or not {"lo", "hi"} <= hd.keys():
+            raise ValueError("damaged header")  # the callers treat a ValueError as no file, and log it
         if not hd["lo"] <= lo <= hi <= hd["hi"]:
             raise ValueError("kept range does not cover the rebuild")
         out, hashes, aud = [], {}, {}

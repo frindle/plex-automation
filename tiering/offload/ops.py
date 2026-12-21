@@ -1049,11 +1049,18 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             if avi:  # the audio of the kinds a lab has proven is rebuilt from another release: its bytes are not kept
                 atabs, holes = avistitch.keep_audio(lib, *cut)
                 spans = sorted(spans + holes)
-            tap = (subkeep.KeepTap(cut[0], cut[1], spans, subkeep.path_for(stub, id),
-                                   () if avi else mp4stitch.audio_spans(lib, *cut), audio=atabs) if mp4
-                   else subkeep.TapPair(subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None,
-                                        subkeep.HashTap(cut[0], cut[1], aud, subkeep.ahash_path(stub, id)) if aud else None)
-                   if subs or aud else None)
+            if mp4:
+                tap = subkeep.KeepTap(cut[0], cut[1], spans, subkeep.path_for(stub, id),
+                                      () if avi else mp4stitch.audio_spans(lib, *cut), audio=atabs)
+            else:
+                t1 = subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None
+                try:
+                    t2 = subkeep.HashTap(cut[0], cut[1], aud, subkeep.ahash_path(stub, id)) if aud else None
+                except BaseException:  # the first tap's open .tmp must not outlive the failed second
+                    if t1 is not None:
+                        t1.close()
+                    raise
+                tap = subkeep.TapPair(t1, t2) if subs or aud else None
         except (OSError, ValueError) as e:
             if mp4:  # without them a lost stretch could not be rebuilt: it stays local
                 return Result(False, state, step, f"{kind}: bytes beside the video not kept: {e}")

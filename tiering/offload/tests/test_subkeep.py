@@ -201,6 +201,31 @@ def test_an_offload_keeps_the_punched_ranges_subtitles_and_a_promote_drops_them(
 
 
 @needs_punch
+def test_a_second_tap_that_cannot_open_closes_the_first_and_the_offload_goes_on_without_sidecars(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("no room for the audio hashes")
+    monkeypatch.setattr(subkeep, "HashTap", boom)
+    e = Env(tmp_path, size=MIB)
+    data, _starts = make_mkv([1_000_000] * 70)
+    with open(e.lib, "wb") as f:
+        f.write(data)
+    os.utime(e.lib, ns=(MTIME_NS, MTIME_NS))
+    e.data, e.sha = data, hashlib.sha256(data).hexdigest()
+    e.row["sha256"] = e.sha
+    st.upsert(e.db, e.row)
+    opened = []
+    real = subkeep.Tap.__init__
+    monkeypatch.setattr(subkeep.Tap, "__init__", lambda self, *a, **k: (real(self, *a, **k), opened.append(self))[0])
+    try:
+        r = e.offload()
+        assert r.ok, r
+        assert opened and opened[0].f.closed
+        assert not [n for n in os.listdir(os.path.dirname(e.stub)) if n.endswith(".tmp")]
+    finally:
+        e.db.close()
+
+
+@needs_punch
 def test_a_file_with_audio_and_no_subtitles_offloads_and_keeps_only_the_audio_hashes(tmp_path):
     e = Env(tmp_path, size=MIB)
     data, starts = make_mkv([1_000_000] * 70, subs=False)
@@ -347,3 +372,19 @@ def test_an_mp4_punches_audio_samples_whole_and_keeps_only_a_hash_of_each(tmp_pa
     with pytest.raises(ValueError):
         k.read(100, 180, {120: b"x" * 59})  # not the size the original's sample had
     assert r["bytes"] == 800 - 50 - 161  # only the kept bytes were stored, not the sound
+
+
+def test_a_header_without_its_range_is_a_damaged_file_and_a_track_over_65535_keeps_nothing(tmp_path):
+    p = str(tmp_path / ".subs-h")
+    hdr = b'{"v": 1}'
+    body = subkeep.MAGIC + struct.pack(">I", len(hdr)) + hdr
+    open(p, "wb").write(body)
+    with pytest.raises(ValueError, match="damaged header"):  # livestitch catches ValueError: no sidecar, logged
+        subkeep.load(p, 0, 1)
+    blk = sx.element(sx.SIMPLEBLOCK, sx.enc_size(70000) + struct.pack(">hB", 0, 0) + b"x")
+    c = sx.cluster_bytes(0, [blk])
+    w = str(tmp_path / ".subs-w")
+    tap = subkeep.Tap(0, len(c), {70000: "S_TEXT/UTF8"}, w)
+    tap.feed(0, c)
+    assert tap.err and tap.commit(SHA) == {"error": tap.err[:200]}
+    assert not os.path.exists(w + ".tmp")

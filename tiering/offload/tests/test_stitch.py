@@ -1931,7 +1931,8 @@ def _long_gap(tmp_path, monkeypatch, codec="A_AC3", rate=48000, frame=1536, bloc
              for i, t in enumerate(ivt)],
         kidx=[10 * i for i in range(6)], N=60, fps=Fraction(1), target=[100000 + 1000 * k for k in range(60)],
         aux_by=[[] for _ in ivt], placed_v=[], v={}, repl="r", v_start=float, ps_est=0, fb=0, pid=None,
-        rate_info={"per_chunk": []}, aux_blocks=[(i0, i1, i0, i1) for i0, i1 in blocks],
+        rate_info={"per_chunk": []}, aux_blocks=[(i0, i1, i0, i1) for i0, i1 in blocks], ahash=None,
+        otracks={3: {"type": 2, "codec": "A_AC3"}},
         aux_of=[b for b, (i0, i1) in enumerate(blocks) for _ in range(i0, i1)], aux_have=[], aux_done=set())
     return S, encs, reads
 
@@ -1966,6 +1967,13 @@ def test_the_blocks_of_a_long_gap_join_with_no_packet_lost_and_none_twice(tmp_pa
     assert (ms0, ms1) == (0, 0) and d0 == pytest.approx(60.1) and d1 == pytest.approx(30.998)
     assert ms2 % step == 0 and 2000 <= 29998 - ms2 < 2000 + step
     assert d2 == pytest.approx(60.1 - ms2 / 1000)
+
+
+def test_a_long_gap_refuses_a_donor_whose_audio_units_are_not_the_originals(tmp_path, monkeypatch):
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
+    S.ahash = ({3: "A_AC3"}, [(5000, 3, 100000, -1, bytes(range(5)) * 20)])  # 20 units the donor's packets do not hold
+    with pytest.raises(st.ToolError, match="track 3.*not the original's"):
+        st.aux_block(S, 0, 3)
 
 
 def test_a_track_that_cannot_be_encoded_is_left_out_from_the_start_or_fails_the_piece(tmp_path, monkeypatch):
