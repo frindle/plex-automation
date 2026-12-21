@@ -231,22 +231,28 @@ def score_split(a, b, ss, t, ss_b=None, geo=None, **kw):
     # produced up to the first one the next segment produced.
     seeks = [ss] + [p for _, p in cuts]
     ends = [p for _, p in cuts] + [ss + t]
-    raw, cpu_s, rc, tail = [], 0.0, 0, []
-    info = {"a": set(), "b": set(), "reconfigs": 0, "segments": len(seeks), "seg": []}
+    cpu_s, rc, tail = 0.0, 0, []
+    info = {"a": set(), "b": set(), "reconfigs": 0, "segments": len(seeks), "seg": [], "retries": []}
+    seen, conf = {}, 0
+    # a segment that crashes (rc -11 in the VA-API/OpenCL path, always at the same frame) is rerun with another graph variant;
+    # every scored pair is exact (frames pair by equal pts), so the union of all runs is safe and conf counts any disagreement
+    variants = ({}, {"pool": False}, {"derive": False}, {"extra": ("-extra_hw_frames", "24")})
     for k, (sk, end) in enumerate(zip(seeks, ends)):
-        fr, c, r, e, i = score(a, b, sk, round(end - sk + (0.1 if cuts else 0), 3), ss_b=None if ss_b is None else ss_b + (sk - ss), geo=geo,
-                               extra=("-noaccurate_seek",) if k else (), **kw)
-        raw.append(fr)
-        cpu_s += c
+        for vi, v in enumerate(variants):
+            ex = (("-noaccurate_seek",) if k else ()) + tuple(v.get("extra", ()))
+            kw2 = {x: y for x, y in {**kw, **v}.items() if x != "extra"}
+            fr, c, r, e, i = score(a, b, sk, round(end - sk + (0.1 if cuts else 0), 3), ss_b=None if ss_b is None else ss_b + (sk - ss), geo=geo, extra=ex, **kw2)
+            cpu_s += c
+            if r == 0:
+                break
+        if vi:
+            info["retries"].append((sk, vi, r))
         rc, tail = rc or r, tail or e
         info["a"] |= i["a"]; info["b"] |= i["b"]; info["reconfigs"] += i["reconfigs"]
-    los = [ss] + [min((f[0] for f in fr), default=ends[k]) for k, fr in enumerate(raw[1:])]
-    his = los[1:] + [ss + t]
-    seen, conf = {}, 0
-    for k, fr in enumerate(raw):
-        kept = [f for f in fr if los[k] - 1e-6 <= f[0] < his[k] - 1e-6]
-        info["seg"].append((los[k], seeks[k], his[k], len(fr), len(kept)))
-        for f in kept:
+        info["seg"].append((sk, end, len(fr), r))
+        for f in fr:
+            if not ss - 1e-6 <= f[0] < ss + t - 1e-6:
+                continue
             if f[0] in seen and seen[f[0]] != f:
                 conf += 1
             seen.setdefault(f[0], f)
