@@ -212,3 +212,19 @@ def test_seam_a_refuses_when_no_start_is_clean_within_the_cap():
     k, why = st.head_search(lambda k: n.append(k) or ["env_facs_q 255 is invalid"], 64)
     assert k is None and len(n) == 65 and "64 frames" in why and "env_facs_q" in why
     assert st.head_search(lambda k: [] if k == 65 else ["e"], 64)[0] is None
+
+
+def test_a_frame_that_both_histories_decode_alike_but_not_like_the_originals_own_is_not_clean(monkeypatch):
+    enc, orig, _c = _seam_world(monkeypatch, 0)
+    base = st.aac_pcm
+    before = [(10.0 - (4 - i) * 1024 / 24000, b"B") for i in range(4)]
+
+    def pcm(t, frames, d):  # after the original's own frames the window decodes to other samples (delta coding against them)
+        out, errs = base(t, frames, d)
+        return (array("h", [x + 3000 for x in out]) if frames[0][1] == b"B" else out), errs
+    monkeypatch.setattr(st, "aac_pcm", pcm)
+    assert st.fdk_seam(_t(), enc, orig, "d")[0] == 0  # no own history given: the two foreign decodes agree
+    k, why = st.fdk_seam(_t(), enc, orig, "d", before)
+    assert k is None and "T" in why
+    monkeypatch.setattr(st, "aac_pcm", base)
+    assert st.fdk_seam(_t(), enc, orig, "d", before) == (0, None)  # the own decode agrees

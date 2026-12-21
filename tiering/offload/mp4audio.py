@@ -567,6 +567,7 @@ def make_he(S, t, ds, run, punched, out):
             # fewer frames follow than the seam test needs when the next sample is a punched one of another run (or the file ends):
             # punch() ended this run before a frame that decodes clean, which is the seam's answer there
             if len(nxt) >= sx.SEAM_WIN // 2:
+                # no `before` here: the original's frames before the run are the punched ones, gone; _he_independent compared against them at offload
                 k, w = sx.fdk_seam(x, E, [(s_, d_) for _j, s_, d_ in nxt], d)
                 if k is None:
                     why = w
