@@ -269,6 +269,18 @@ def block_index(buf, base):
     return out
 
 
+def lead_voids(buf, base, track, times):
+    """byte patches that turn the blocks of track at times (abs ticks) in the clusters of buf (at file offset base) into
+    Voids of their own size: the element id (SimpleBlock 0xA3, BlockGroup 0xA0) becomes 0xEC, so every demuxer skips
+    them and no byte moves. H.264 has no BLA: the leading pictures of an open-GOP I at B would still be decoded and
+    shown next to the rebuilt pictures in their slots (one frame too many). They are non-reference (junction_at_b)."""
+    want = set(times)
+    hit = [(ep, t) for _cp, _dp, ep, tr, t in block_index(buf, base) if tr == track and t in want]
+    if sorted(t for _e, t in hit) != sorted(want):
+        raise ToolError("a leading picture after B was not found in its cluster")
+    return [(ep, VOID) for ep, _t in hit]
+
+
 def _fixed(at, ln, old, new):
     """byte patches that store new in the ln-byte unsigned integer at offset at"""
     if new >= 1 << (8 * ln):
@@ -1066,13 +1078,16 @@ def bla_patches(data: bytes, nal_len: int):
     return out
 
 
-def junction_at_b(codec, nal_len, after_video):
+def junction_at_b(codec, nal_len, after_video, h264=None):
     """How the original continues at B. after_video: [(ticks, data)] of the video blocks of the cluster at B, in
     decode order. Returns (dropped, kept, patch, why): leading pictures a decoder will skip once the CRA at B is
     marked BLA (their display slots must come from the rebuilt gap), leading pictures it still decodes, the
     byte patches for the IRAP, and a reason when this end cannot be joined.
     A CRA at B is always marked BLA, leading pictures or not: decoded after rebuilt pictures it takes its picture
-    order count from them and can display before the last of them. A BLA starts a fresh sequence."""
+    order count from them and can display before the last of them. A BLA starts a fresh sequence.
+    H.264: a non-IDR I at B (an open GOP) is joined only when h264 = {"sps": h264_sps_info, "pps": fake_il_pps}
+    of the original says our stretch can run under that SPS (h264_open_i_why); its leading pictures (decoded after
+    it, shown before it, non-reference) are dropped like RASL pictures and come from the rebuilt gap."""
     if not after_video:
         return [], [], [], None
     t0, d0 = after_video[0]
@@ -1087,7 +1102,15 @@ def junction_at_b(codec, nal_len, after_video):
         lead.append((t, first_picture_nal(codec, d, nal_len)))
     if codec != "V_MPEGH/ISO/HEVC":
         if cls != "IDR":
-            return [], [], [], "the picture at the end of the gap is not an IDR"
+            if h264 is None:
+                return [], [], [], "the picture at the end of the gap is not an IDR"
+            why = h264_open_i_why(d0, nal_len, h264)
+            if why:
+                return [], [], [], "the picture at the end of the gap " + why
+            if any(t < t0 and any(x and nal_type(codec, x) == 1 and x[0] >> 5 & 3 for x in split_nals(d, nal_len))
+                   for t, d in after_video[1:]):
+                return [], [], [], "a leading picture at the end of the gap is a reference picture"
+            return [t for t, _ in lead], [], [], None
         return [], [t for t, _ in lead], [], None
     if cls not in ("IDR", "CRA", "BLA"):
         return [], [], [], "the picture at the end of the gap is not a random access point"
@@ -1096,6 +1119,213 @@ def junction_at_b(codec, nal_len, after_video):
     if rasl and cls != "CRA":
         return [], [], [], "RASL pictures after a %s at the end of the gap" % cls
     return rasl, radl, (bla_patches(d0, nal_len) if cls == "CRA" else []), None
+
+
+def h264_open_i_why(d0: bytes, nal_len: int, h264: dict):
+    """why the non-IDR picture starting access unit d0 cannot be the end of a rebuilt H.264 stretch, or None. It must
+    be a reference I picture; a non-IDR picture cannot start a new SPS, so our pictures run under the original's
+    (frame pictures only: Quick Sync writes no field or MBAFF pictures), with frame_num and POC continuing
+    ours (h264_open_plan)"""
+    sp = h264["sps"]
+    if not sp.get("frame_mbs_only", 0):
+        return "is not an IDR and the original is coded interlaced (Quick Sync cannot write the pictures that join it)"
+    if "fn_bits" not in sp or sp.get("poc_type") not in (0, 2):
+        return "is not an IDR and the original's picture order count type is not joined"
+    if h264_recovery_point(d0, nal_len) != 0:
+        # without it nothing says the pictures after the I decode without the ones before it (they may refer back,
+        # which the rebuilt stretch would answer with other pictures)
+        return "is not an IDR and carries no recovery point SEI with recovery_frame_cnt 0"
+    i = h264_open_i(d0, nal_len, h264)
+    if i is None:
+        return "is not an IDR or a reference I picture"
+    return None
+
+
+def h264_open_i(d0: bytes, nal_len: int, h264: dict):
+    """{"frame_num", "poc_lsb"} of the reference I slice that starts access unit d0, or None when the first
+    picture is not a reference I picture or its header cannot be read"""
+    for x in split_nals(d0, nal_len):
+        if not x or x[0] & 0x1F in (6, 7, 8, 9):
+            continue
+        if x[0] & 0x1F != 1 or not x[0] >> 5 & 3:
+            return None
+        try:
+            rb = _unesc(x[1:])
+            h = slice_head(rb, False, 1, h264["sps"], h264["pps"])
+            if h["kind"] not in (2, 4):
+                return None
+            r = Bits(rb)
+            r.i = h["fn"][0]
+            fn = r.u(h264["sps"]["fn_bits"])
+            lsb = None
+            if h["poc"]:
+                r.i = h["poc"][0]
+                lsb = r.u(h264["sps"]["poc_bits"])
+            return {"frame_num": fn, "poc_lsb": lsb}
+        except (IndexError, ValueError, ToolError):
+            return None
+    return None
+
+
+def h264_open_plan(n: int, fn_bits: int, poc_type: int, poc_bits: int, i: dict):
+    """[(frame_num, poc_lsb or None)] for our n pictures (an IDR, then reference P pictures, decoded in display
+    order) in front of the original's I picture i = {"frame_num", "poc_lsb"} so that the I continues them: its frame_num
+    follows our last reference picture's (no gap), and its picture order count (derived against our last
+    picture's, 8.2.1) is above all of ours. None when n pictures cannot do that: n must be congruent to the I's
+    frame_num modulo MaxFrameNum (h264_open_n), and with POC type 0 the steps of at most MaxPicOrderCntLsb/2 - 1
+    must reach a count just below the I's."""
+    mfn = 1 << fn_bits
+    if n < 1 or n % mfn != i["frame_num"] % mfn:
+        return None
+    out = [(j % mfn, 0 if poc_type == 0 else None) for j in range(n)]
+    if poc_type == 2:
+        return out
+    mpoc = 1 << poc_bits
+    if n == 1:
+        return out if 0 < i["poc_lsb"] < mpoc // 2 else None
+    # our last picture's count T = (I's lsb - 2) mod MaxPicOrderCntLsb, reached in n - 1 steps of 1 .. MaxPicOrderCntLsb/2 - 1
+    t = (i["poc_lsb"] - 2) % mpoc
+    while t < n - 1:
+        t += mpoc
+    if t > (n - 1) * (mpoc // 2 - 1):
+        return None
+    base, extra = divmod(t, n - 1)
+    poc = 0
+    for j in range(1, n):
+        poc += base + (1 if j <= extra else 0)
+        out[j] = (j % mfn, poc % mpoc)
+    return out
+
+
+def h264_open_n(i: dict, fn_bits: int, lo: int) -> int:
+    """the smallest picture count of at least lo that h264_open_plan takes for the I picture i: frame_num itself,
+    plus MaxFrameNum as many times as the lead needs"""
+    mfn = 1 << fn_bits
+    f = i["frame_num"] % mfn
+    n = f
+    while n < lo:
+        n += mfn
+    return n
+
+
+def h264_restamp(nal: bytes, sps: dict, pps: dict, new_sps: dict, pps_id: int, fn: int, lsb) -> bytes:
+    """one of our slice NALs (frame_mbs_only, under our SPS sps / pps) as a slice under the original's SPS new_sps: its
+    PPS id (a set of ours that points at that SPS), frame_num and POC lsb written with the original's widths. Refused
+    (ToolError) when it is not a reference P or I picture of plain marking: a picture that is no reference picture,
+    a B slice, a memory management operation or a bottom field count would break the frame_num run planned"""
+    rb = _unesc(nal[1:])
+    idr, ref = nal[0] & 0x1F == 5, nal[0] >> 5 & 3
+    try:
+        h = slice_head(rb, idr, ref, sps, pps)
+    except (IndexError, ValueError):
+        raise ToolError("our slice header cannot be read") from None
+    if not ref or h["kind"] not in (0, 2) or h["mmco"] or pps["bottom_poc"]:
+        raise ToolError("our encoder wrote a picture the open-GOP join cannot number (not a reference P or I picture, or it "
+                        "changes the reference marking)")
+    edits = [(*h["pps"], [_ue(pps_id)]), (*h["fn"], [(fn, new_sps["fn_bits"])])]
+    want_poc = new_sps["poc_type"] == 0
+    if h["poc"]:
+        edits.append((*h["poc"], [(lsb, new_sps["poc_bits"])] if want_poc else []))
+    elif want_poc:
+        edits.append((h["pocat"], h["pocat"], [(lsb, new_sps["poc_bits"])]))
+    return nal[:1] + _esc(_rehead(rb, h, edits, pps["cabac"]))
+
+
+def h264_recovery_point(d0: bytes, nal_len: int):
+    """recovery_frame_cnt of the first recovery point SEI in access unit d0, or None"""
+    for x in split_nals(d0, nal_len):
+        if not x or x[0] & 0x1F != 6:
+            continue
+        rb, i = _unesc(x[1:]), 0
+        try:
+            while i + 2 < len(rb):
+                t = 0
+                while rb[i] == 255:
+                    t, i = t + 255, i + 1
+                t, i = t + rb[i], i + 1
+                n = 0
+                while rb[i] == 255:
+                    n, i = n + 255, i + 1
+                n, i = n + rb[i], i + 1
+                if t == 6:
+                    return Bits(rb[i:i + n]).ue()
+                i += n
+        except (IndexError, ValueError):
+            return None
+    return None
+
+
+def h264_sets_for(nals, pps_id: int):
+    """(SPS NAL, PPS NAL) the PPS id names, from parameter set NALs (a later set of the same id wins)"""
+    pps, sps = {}, {}
+    for x in nals:
+        if not x:
+            continue
+        try:
+            if x[0] & 0x1F == 8:
+                r = Bits(_unesc(x[1:]))
+                pps[r.ue()] = (x, r.ue())
+            elif x[0] & 0x1F == 7:
+                r = Bits(_unesc(x[1:]))
+                r.u(24)
+                sps[r.ue()] = x
+        except (IndexError, ValueError):
+            continue
+    p = pps.get(pps_id)
+    return (sps.get(p[1]), p[0]) if p and p[1] in sps else (None, None)
+
+
+def h264_ctx(nals, d0: bytes, nal_len: int):
+    """what junction_at_b needs of the original at a non-IDR I picture: {"sps", "pps", "sps_nal", "pps_nal"} read with the
+    parameter sets in force (nals, then those of the access unit d0), or None when they cannot be read"""
+    for x in split_nals(d0, nal_len):
+        if not x or x[0] & 0x1F in (6, 7, 8, 9):
+            continue
+        try:
+            r = Bits(_unesc(x[1:]))
+            r.ue()
+            r.ue()
+            pid = r.ue()
+        except (IndexError, ValueError):
+            return None
+        sps_nal, pps_nal = h264_sets_for(list(nals) + inband_sets("V_MPEG4/ISO/AVC", nal_len, d0), pid)
+        if sps_nal is None:
+            return None
+        sp = h264_sps_info(sps_nal)
+        if "fn_bits" not in sp or "poc_type" not in sp:
+            return None
+        pp = fake_il_pps_try(pps_nal)
+        return None if pp is None else {"sps": sp, "pps": pp, "sps_nal": sps_nal, "pps_nal": pps_nal}
+    return None
+
+
+def fake_il_pps_try(nal: bytes):
+    try:
+        return fake_il_pps(nal)
+    except ToolError:
+        return None
+
+
+def og_share_why(o: dict, ours: dict, our_pps: dict, our_t8x8: int):
+    """why our frame pictures (SPS info ours, PPS our_pps) cannot decode under the original's SPS o, or None. The
+    SPS is the original's; only the slices and our PPS are ours, so every tool of the PPS and slices must be one
+    the original's profile has, and the picture buffer and size must be ours too."""
+    if ours.get("frame_mbs_only") != 1 or "fn_bits" not in ours or ours.get("poc_type") not in (0, 2):
+        return "our encode is not a frame_mbs_only stream with picture order count type 0 or 2"
+    if o.get("poc_type") not in (0, 2):
+        return "the original's picture order count type is %s" % o.get("poc_type")
+    if o.get("bit_depth", 8) != 8 or o.get("chroma", 1) != 1 or ours.get("bit_depth", 8) != 8 or ours.get("chroma", 1) != 1:
+        return "not 8-bit 4:2:0"
+    for k in ("wmb", "hmu", "crop"):
+        if o.get(k) != ours.get(k):
+            return "the original's SPS codes a different picture size (%s)" % k
+    if our_pps["cabac"] and o["profile"] == 66:
+        return "the original's profile has no CABAC"
+    if our_t8x8 and o["profile"] not in H264_HIGH:
+        return "our PPS uses the 8x8 transform, the original's profile has none"
+    if o.get("ref", 0) < ours.get("ref", 99):
+        return "our encode holds %s reference frames, the original's SPS %s" % (ours.get("ref"), o.get("ref"))
+    return None
 
 
 JOIN_CAP_S = 30.0  # a stretch's end moves on to a cue whose picture can be joined at most this far
@@ -1457,15 +1687,13 @@ def h264_sps_info(sps: bytes) -> dict:
             for _ in range(r.ue()):
                 r.se()
         info["ref"] = r.ue()
-        r.u(1)
-        r.ue()
-        r.ue()
+        info["gaps"] = r.u(1)
+        info["wmb"] = r.ue()
+        info["hmu"] = r.ue()
         info["frame_mbs_only"] = r.u(1)
         info["mbaff"] = 0 if info["frame_mbs_only"] else r.u(1)
-        r.u(1)
-        if r.u(1):
-            for _ in range(4):
-                r.ue()
+        info["d8"] = r.u(1)
+        info["crop"] = tuple(r.ue() for _ in range(4)) if r.u(1) else None
         info["reorder"] = _h264_vui_reorder(r) if r.u(1) else None
     except (IndexError, ValueError):
         pass
@@ -1847,62 +2075,102 @@ def fake_il_pps(nal: bytes) -> dict:
         raise ToolError("our PPS cannot be read") from None
 
 
+def slice_head(rb: bytes, idr: bool, ref: int, sps: dict, pps: dict) -> dict:
+    """bit positions in a slice's RBSP header (frame_mbs_only 1 or field_pic_flag 0 slices of a progressive-coded
+    frame): {"pps": (lo, hi), "fn": (lo, hi), "ins" (where field_pic_flag goes), "poc": (lo, hi) or None, "end"},
+    "kind" 0 P, 1 B, 2 I, 3 SP, 4 SI. IndexError / ValueError on a header that cannot be read."""
+    r = Bits(rb)
+    r.ue()
+    k = r.ue() % 5
+    p_lo = r.i
+    r.ue()
+    out = {"kind": k, "pps": (p_lo, r.i), "fn": (r.i, r.i + sps["fn_bits"])}
+    r.u(sps["fn_bits"])
+    out["ins"] = r.i
+    if idr:
+        r.ue()
+    out["poc"], out["pocat"], out["mmco"] = None, r.i, False
+    if sps["poc_type"] == 0:
+        out["poc"] = (r.i, r.i + sps["poc_bits"])
+        r.u(sps["poc_bits"])
+        if pps["bottom_poc"]:
+            r.se()
+    elif sps["poc_type"] != 2:
+        raise ToolError("our slice's picture order count type is not read")
+    if pps["redundant"]:
+        r.ue()
+    if k == 1:
+        r.u(1)
+    if k in (0, 1, 3) and r.u(1):  # num_ref_idx_active_override
+        r.ue()
+        if k == 1:
+            r.ue()
+    for _ in range(2 if k == 1 else 1 if k in (0, 3) else 0):  # ref_pic_list_modification
+        if r.u(1):
+            while r.ue() != 3:
+                r.ue()
+    if (pps["weighted"] and k in (0, 3)) or (pps["bipred"] == 1 and k == 1):
+        raise ToolError("our slice has a prediction weight table")
+    if ref:  # dec_ref_pic_marking
+        if idr:
+            r.u(2)
+        elif r.u(1):
+            out["mmco"] = True
+            while (op := r.ue()) != 0:
+                if op in (1, 3):
+                    r.ue()
+                if op in (2, 3, 6):
+                    r.ue()
+                if op == 4:
+                    r.ue()
+    if pps["cabac"] and k in (0, 1, 3):
+        r.ue()
+    r.se()
+    if pps["dbk"] and r.ue() != 1:
+        r.se()
+        r.se()
+    out["end"] = r.i
+    if r.i > len(rb) * 8:
+        raise IndexError
+    return out
+
+
+def _rehead(rb: bytes, h: dict, edits, cabac: int) -> bytes:
+    """rb with the header bits of edits [(lo, hi, [(value, nbits)])] (apart) replaced. CAVLC slice data follows the
+    header bit by bit; a CABAC slice's data starts on a byte boundary, so its alignment bits (ones) are laid anew"""
+    edits = sorted(edits, key=lambda e: -e[0])
+    if not cabac:
+        for lo, hi, new in edits:
+            rb = _splice_bits(rb, lo, hi, new)
+        return rb
+    end = h["end"]
+    d = (end + 7) // 8
+    head = int.from_bytes(rb[:d], "big") >> (d * 8 - end)
+    for lo, hi, new in edits:
+        low = end - hi
+        nb = sum(n for _v, n in new)
+        mid = 0
+        for v, n in new:
+            mid = mid << n | v
+        end_new = end - (hi - lo) + nb
+        tail = head & ((1 << low) - 1)
+        top = head >> (low + hi - lo)
+        head = ((top << nb | mid) << low) | tail
+        end = end_new
+    pad = -end % 8
+    head = head << pad | (1 << pad) - 1
+    return head.to_bytes((end + pad) // 8, "big") + rb[d:]
+
+
 def fake_il_slice(nal: bytes, sps: dict, pps: dict) -> bytes:
     """a slice NAL with field_pic_flag 0 added behind its frame_num (7.3.3). The bits behind move by one; a CABAC
     slice's data starts on a byte boundary, so its alignment bits are laid anew"""
     rb = _unesc(nal[1:])
-    idr, ref = nal[0] & 0x1F == 5, nal[0] >> 5 & 3
     try:
-        r = Bits(rb)
-        r.ue()
-        k = r.ue() % 5  # 0 P, 1 B, 2 I, 3 SP, 4 SI
-        r.ue()
-        r.u(sps["fn_bits"])
-        ins = r.i
-        if idr:
-            r.ue()
-        if sps["poc_type"] == 0:
-            r.u(sps["poc_bits"])
-            if pps["bottom_poc"]:
-                r.se()
-        elif sps["poc_type"] != 2:
-            raise ToolError("our slice's picture order count type is not read")
-        if pps["redundant"]:
-            r.ue()
-        if k == 1:
-            r.u(1)
-        if k in (0, 1, 3) and r.u(1):  # num_ref_idx_active_override
-            r.ue()
-            if k == 1:
-                r.ue()
-        for _ in range(2 if k == 1 else 1 if k in (0, 3) else 0):  # ref_pic_list_modification
-            if r.u(1):
-                while r.ue() != 3:
-                    r.ue()
-        if (pps["weighted"] and k in (0, 3)) or (pps["bipred"] == 1 and k == 1):
-            raise ToolError("our slice has a prediction weight table")
-        if ref:  # dec_ref_pic_marking
-            if idr:
-                r.u(2)
-            elif r.u(1):
-                while (op := r.ue()) != 0:
-                    if op in (1, 3):
-                        r.ue()
-                    if op in (2, 3, 6):
-                        r.ue()
-                    if op == 4:
-                        r.ue()
-        if pps["cabac"] and k in (0, 1, 3):
-            r.ue()
-        r.se()
-        if pps["dbk"] and r.ue() != 1:
-            r.se()
-            r.se()
-        end = r.i
-        if end > len(rb) * 8:
-            raise IndexError
+        h = slice_head(rb, nal[0] & 0x1F == 5, nal[0] >> 5 & 3, sps, pps)
     except (IndexError, ValueError):
         raise ToolError("our slice header cannot be read") from None
+    ins, end = h["ins"], h["end"]
     if not pps["cabac"]:
         return nal[:1] + _esc(_splice_bits(rb, ins, ins, [(0, 1)]))
     d = (end + 7) // 8
@@ -3894,6 +4162,66 @@ def share_ids(of, nf, refs, codec, nals, pid):
     return ids, w
 
 
+def og_setup(v, pv, h264c, ifr, repl, r_start, tmp, N, k_last, notes, run=None):
+    """(ids, og dict, xkey) of an H.264 stretch that ends at a non-IDR I picture (h264c: h264_ctx of it, ifr: h264_open_i):
+    our frame pictures run under the original's SPS (our SPS is dropped, our PPS points at it: see og_au), every one a
+    reference picture (-bf 0), with a forced IDR xkey (a slot, None when the last cue's own IDR is the one) so
+    that the frame_num run ends one short of the I's. OrigRefuse (JoinRefuse) when it cannot."""
+    run = run or globals()["run"]
+    o = h264c["sps"]
+    v.update(bf=0, nvenc=None)
+    probe_out = tmp("og_probe.mkv")
+    try:
+        run(video_cmd(v, repl, r_start, 1.0, 2e6, 4e6, 4e6, [], probe_out, frames=3))
+        ours = parse_cp("V_MPEG4/ISO/AVC", next(iter(MkvLayout(probe_out).tracks.values()))["private"])
+    except (ToolError, IndexError, ValueError, StopIteration) as e:
+        raise ToolError("the open-GOP probe encode failed: %s" % str(e)[-120:]) from None
+    finally:
+        _rm_quiet(probe_out)
+    sp = next((x for x in ours["nals"] if x and x[0] & 0x1F == 7), None)
+    pp = next((x for x in ours["nals"] if x and x[0] & 0x1F == 8), None)
+    if sp is None or pp is None:
+        raise ToolError("the open-GOP probe encode wrote no SPS and PPS")
+    our_sp, our_pp = h264_sps_info(sp), fake_il_pps_try(pp)
+    if our_pp is None:
+        raise ToolError("our PPS cannot be read")
+    why = og_share_why(o, our_sp, our_pp, h264_pps_info(pp).get("t8x8", 0))
+    if why:
+        raise JoinRefuse("the picture at the end of the gap is not an IDR and our stretch cannot run under the original's SPS: " + why)
+    n = h264_open_n(ifr, o["fn_bits"], 1)
+    last = N - k_last
+    if n > last:
+        raise JoinRefuse("the I at the end of the gap has frame_num %d: our last IDR must lie %d pictures before it, the last cue "
+                         "interval holds %d (a gap with no frame_num break needs a longer last interval)" % (ifr["frame_num"], n, last))
+    plan_ok = h264_open_plan(n, o["fn_bits"], o["poc_type"], o.get("poc_bits", 0), ifr)
+    if plan_ok is None:
+        raise JoinRefuse("the I at the end of the gap (frame_num %d, POC lsb %s) cannot follow %d of our pictures in picture order count" % (
+            ifr["frame_num"], ifr.get("poc_lsb"), n))
+    sps_id = h264_sps_info(h264c["sps_nal"]).get("sps_id")
+    pps_ids = ps_ids("V_MPEG4/ISO/AVC", pv["nals"])[2]
+    ids = {"sps": sps_id, "pps": free_id(pps_ids, PPS_REWRITE_IDS), "share": True}
+    notes.append("the original's SPS (non-IDR I at the end, frame_num %d: IDR %d pictures before it)" % (ifr["frame_num"], n))
+    og = {"o": o, "ours": our_sp, "pps": our_pp, "n": n, "i": ifr}
+    return ids, og, (N - n if n < last else None)
+
+
+def og_au(S, data: bytes, fn: int, lsb):
+    """a length-prefixed access unit of our encode under the original's SPS: our SPS is dropped, our PPS gets the free id
+    and the original's SPS id, each slice its PPS id, frame_num and POC lsb (h264_restamp)"""
+    og, n, out = S.v["og"], S.nal_len, []
+    for x in split_nals(data, n):
+        if not x:
+            continue
+        t = x[0] & 0x1F
+        if t == 7:
+            continue
+        if t in (1, 5):
+            out.append(h264_restamp(x, og["ours"], og["pps"], og["o"], S.pid["pps"], fn, lsb))
+        elif t not in (6, 8):  # our SEI belongs to our own stream, our PPS goes in front of every keyframe (og_pre)
+            out.append(x)
+    return length_prefixed(out, n)
+
+
 def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
     """(ids, shared, bytes our sets take at a keyframe) of an HEVC stretch: when a 3-frame probe writes slices
     the original's SPS decodes, the stretch keeps that encode and sends no VPS or SPS (ids["share"]); else it
@@ -4222,7 +4550,11 @@ def plan(a, rep, work):
     vt = stretch_ps(orig, vt, A, after_v[0][1] if after_v else b"")
     pv = parse_cp(vt["codec"], vt["private"])
     nal_len = pv["nal_len"]
-    dropped, kept_lead, bpatch, why_b = junction_at_b(vt["codec"], nal_len, after_v)
+    h264c = h264_ctx(pv["nals"], after_v[0][1], nal_len) if vt["codec"] == "V_MPEG4/ISO/AVC" and after_v else None
+    dropped, kept_lead, bpatch, why_b = junction_at_b(vt["codec"], nal_len, after_v, h264c)
+    og_i = None  # a non-IDR I at the end of an H.264 stretch (an open GOP): its frame_num and POC
+    if vt["codec"] == "V_MPEG4/ISO/AVC" and not why_b and after_v and first_picture_nal(vt["codec"], after_v[0][1], nal_len) != 5:
+        og_i = h264_open_i(after_v[0][1], nal_len, h264c)
     target = sorted(set(ovid) | set(dropped))
     slot_of = {t: i for i, t in enumerate(target)}
     if any(t not in slot_of for t in ivt[1:]):
@@ -4269,6 +4601,10 @@ def plan(a, rep, work):
     ps_identical = None
     sps_id = None
     sps_shared = None  # HEVC: whether the stretch decodes with the original's SPS (see SPS_SAME)
+    xkey = None
+    if og_i and enc != "h264_qsv":
+        raise JoinRefuse("the picture at the end of the gap is not an IDR and only Quick Sync (h264_qsv, -bf 0) writes the stretch "
+                         "that joins it (encoder %s)" % enc)
     if enc == "libx264":
         v["x264"], sp = x264_params(pv, None)
         if sp.get("profile") in PROFILE:
@@ -4488,6 +4824,9 @@ def plan(a, rep, work):
                 v["preset"] = None
                 strat[vtn]["notes"].append("encoded by %s" % unshared)
             enc = v["enc"]
+        if og_i:
+            pid, og, xkey = og_setup(v, pv, h264c, og_i, repl, r_start, tmp, N, kidx[-1], strat[vtn]["notes"])
+            v["og"], sps_shared, ps_est = og, True, 40
         tight, base = [], []
         if enc == "libx264":
             probe_out = tmp("ps_probe.mkv")
@@ -4539,7 +4878,8 @@ def plan(a, rep, work):
         nxt=nxt, after_v=after_v, ogap=ogap, stats=stats, strat=strat, aux_by=aux_by, vpk=vpk, keep_ps=keep_ps, pid=pid,
         chunks=chunks, rate_info=rate_info, v=v, repl=repl, v_start=v_start, target=target, kidx=kidx, N=N, fps=fps,
         enc=enc, bpatch=bpatch, tmp=tmp, timed=timed, clock=clock, ps_identical=ps_identical, sps_id=sps_id,
-        sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch,
+        drop_lead=dropped if vt["codec"] == "V_MPEG4/ISO/AVC" else [],  # HEVC RASL stay: the BLA at B skips them
+        sps_shared=sps_shared, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
         aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
@@ -4965,9 +5305,29 @@ def vpackets(S, path, slots):
         sp, pp = h264_sps_info(sps), fake_il_pps(next(x for x in ours["nals"] if x[0] & 0x1F == 8))
         ours["nals"] = [fake_il_sps(x) if x is sps else x for x in ours["nals"]]
         conv = lambda data: fake_il_au(convert_nal_length(data, ours["nal_len"], S.nal_len), S.nal_len, sp, pp, il)  # noqa: E731
-    pre = S.keep_ps + set_ids(S.vt["codec"], length_prefixed(ours["nals"], S.nal_len), S.nal_len, S.pid)
-    vs = [(ts_, key, set_ids(S.vt["codec"], conv(data), S.nal_len, S.pid))
-          for tr, ts_, key, data, _d in pk if tr == m2.vtrack]
+    og = getattr(S, "v", {}).get("og")
+    if og:  # under the original's SPS: frame_num and POC counted per IDR, the last group ending at the I (h264_open_plan)
+        pre = S.keep_ps + length_prefixed([set_nal_ids(S.vt["codec"], x, S.pid) for x in ours["nals"] if x[0] & 0x1F == 8], S.nal_len)
+        raw = [(ts_, key, conv(data)) for tr, ts_, key, data, _d in pk if tr == m2.vtrack]
+        groups = [j for j, x in enumerate(raw) if x[1]]
+        if not raw or groups[:1] != [0]:
+            raise ToolError("the open-GOP encode does not start with an IDR")
+        o, vs = og["o"], [None] * len(raw)
+        for g, j0 in enumerate(groups):
+            j1 = groups[g + 1] if g + 1 < len(groups) else len(raw)
+            last = j1 == len(raw) and slots[-1] == S.target[-1]
+            nums = h264_open_plan(og["n"], o["fn_bits"], o["poc_type"], o.get("poc_bits", 0), og["i"]) if last else [
+                (j % (1 << o["fn_bits"]), 2 * j % (1 << o.get("poc_bits", 1)) if o["poc_type"] == 0 else None)
+                for j in range(j1 - j0)]
+            if len(nums) != j1 - j0:
+                raise ToolError("the last IDR group has %d pictures, the I's frame_num needs %d" % (j1 - j0, len(nums or ())))
+            for j in range(j0, j1):
+                ts_, key, data = raw[j]
+                vs[j] = (ts_, key, og_au(S, data, *nums[j - j0]))
+    else:
+        pre = S.keep_ps + set_ids(S.vt["codec"], length_prefixed(ours["nals"], S.nal_len), S.nal_len, S.pid)
+        vs = [(ts_, key, set_ids(S.vt["codec"], conv(data), S.nal_len, S.pid))
+              for tr, ts_, key, data, _d in pk if tr == m2.vtrack]
     if getattr(S, "meta", None):
         vs = [(t_, key, add_meta(data, S.nal_len, S.meta)) for t_, key, data in vs]
     new_t = retime([round(x[0] * 1e6) for x in vs], slots)
@@ -5007,12 +5367,14 @@ def build_chunk(S, c):
         vpk, rate = enc_intervals(S, i0, i1)
     else:
         out = S.tmp("video_%d.mkv" % c)
+        xk = getattr(S, "xkey", None)
+        xs = [xk - ch["k0"]] if xk is not None and ch["k0"] <= xk < ch["k1"] else []  # the IDR the I's frame_num needs
         S.timed(video_cmd(S.v, S.repl, S.v_start(ch["k0"]), (ch["k1"] - ch["k0"]) / float(S.fps) + 1.0, ch["bps"],
-                          ch["maxr"], ch["maxr"], [S.kidx[i] - ch["k0"] for i in range(i0, i1)], out,
+                          ch["maxr"], ch["maxr"], sorted([S.kidx[i] - ch["k0"] for i in range(i0, i1)] + xs), out,
                           frames=ch["k1"] - ch["k0"]))
         allv = vpackets(S, out, S.target[ch["k0"]:ch["k1"]])
         _rm_quiet(out)
-        starts = [j for j, p in enumerate(allv) if p[1]]
+        starts = [j for j, p in enumerate(allv) if p[1] and not (xs and p[0] == S.target[xk])]
         want = [S.target[S.kidx[i]] for i in range(i0, i1)]
         if [allv[j][0] for j in starts] != want:
             raise ToolError("encoder keyframes at %s, cues at %s" % ([allv[j][0] for j in starts][:5], want[:5]))
@@ -5035,6 +5397,9 @@ def build_chunk(S, c):
                 raise Refuse("interval %d needs %d bytes, has %d (picture %d, other tracks %d; %s)" % (
                     i, used, avail, vbytes, sum(len(x[2]) for x in S.aux_by[i]),
                     "copy" if S.copy_video else "%d retries, the last %d floor_v's pictures" % (tries - 1, floor)))
+            if floor >= len(FLOORS) and S.v.get("og") and i == len(S.ivs) - 1:
+                # the I's frame_num follows every picture of the last group: none may be dropped
+                raise Refuse("the interval before the open-GOP I has no room for its pictures")
             if floor >= len(FLOORS):
                 # past the black still (census 1482: 347 bytes for 1 s of 1080p): its keyframe alone, held for the
                 # interval, then no picture at all, the last one shown held to the next keyframe. Each interval
@@ -5053,8 +5418,9 @@ def build_chunk(S, c):
                 # and always at least 15% lower, so the retries converge
                 v, br = S.v, br * min(0.85, 0.9 * room_v / vbytes)
             one = S.tmp("iv_%d.mkv" % i)
-            S.timed(video_cmd(v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5, [],
-                              one, frames=k1 - k0))
+            xk = getattr(S, "xkey", None)
+            S.timed(video_cmd(v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5,
+                              [xk - k0] if xk is not None and k0 < xk < k1 else [], one, frames=k1 - k0))
             vpk[i] = vpackets(S, one, S.target[k0:k1])
             _rm_quiet(one)
         parts.append(blob)
@@ -5122,6 +5488,8 @@ def end_patches(S, index):
         if k < 0:
             raise ToolError("the picture at B was not found in its cluster")
         patches = [(S.nxt[0] + k + o_, nb) for o_, nb in S.bpatch]
+    if not S.copy_video and getattr(S, "drop_lead", None):
+        patches += lead_voids(S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0]), S.nxt[0], S.vtn, S.drop_lead)
     for d0, bp in S.xpatch:  # a further video track's CRA at B, marked BLA as the first track's is
         buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
         k = buf.find(d0)
@@ -5209,6 +5577,7 @@ def prove(a, rep):
         "x_realtime": round(gap_s / S.clock["enc_wall"], 2) if S.clock["enc_wall"] else None, "total_s": round(time.time() - t_wall, 1),
         "encode_phase_s": round(enc_total, 1), "orig_nal_type_at_B": t_b, "orig_nal_class_at_B": nal_class(vt["codec"], t_b),
         "bla_patched_bytes": len(S.bpatch) if strat[vtn]["strategy"] == "encode" else 0, "copy_exact": exact,
+        "lead_voided": len(S.drop_lead) if strat[vtn]["strategy"] == "encode" else 0,
         "cues": dict(cue_rep, patched_bytes=len(cpatch)),
         "params": {"sps_pps_identical": S.ps_identical, "sps_id": S.sps_id, "keyframe_orig_sets_bytes": len(S.keep_ps),
                    "ps_ids": S.pid, "sps_shared": getattr(S, "sps_shared", None)},

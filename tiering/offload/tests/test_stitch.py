@@ -587,6 +587,182 @@ def test_junction_at_b_refuses_h264_non_idr_even_without_leading_pictures():
     assert st.junction_at_b("V_MPEG4/ISO/AVC", 4, [(1000, nal(5)), (1042, nal(1))]) == ([], [], [], None)
 
 
+def _bw(parts):
+    """bytes of [(value, nbits)] with the trailing stop bit and zero padding"""
+    v, n = 0, 0
+    for x, k in parts:
+        v, n = v << k | x, n + k
+    v, n = v << 1 | 1, n + 1
+    pad = -n % 8
+    return (v << pad).to_bytes((n + pad) // 8, "big")
+
+
+H264_SPS = {"frame_mbs_only": 1, "fn_bits": 4, "poc_type": 0, "poc_bits": 6, "ref": 1}
+H264_PPS = {"cabac": 0, "bottom_poc": 0, "weighted": 0, "bipred": 0, "dbk": 1, "redundant": 0}
+AVC = "V_MPEG4/ISO/AVC"
+
+
+def _i_slice(fn, lsb, ref=3):
+    """a CAVLC I slice (type 7) of frame_num fn, POC lsb lsb, one macroblock of data"""
+    body = [(1, 1), st._ue(7), (1, 1), (fn, 4), (lsb, 6), (0, 1), (1, 1), st._ue(1)]  # mb 0, I, pps 0, fn, lsb, no marking, qp, dbk off
+    return bytes([ref << 5 | 1]) + _bw(body + [(0x5A, 8)])
+
+
+def _p_slice(fn, lsb):
+    body = [(1, 1), st._ue(5), (1, 1), (fn, 4), (lsb, 6), (0, 1), (0, 1), (0, 1), (1, 1), st._ue(1)]  # .. no override, no list modification, no marking
+    return bytes([3 << 5 | 1]) + _bw(body + [(0xA5, 8)])
+
+
+RECOVERY_SEI = bytes([6, 6, 1, 0xC4, 0x80])  # recovery point, recovery_frame_cnt 0
+
+
+def _h264_after(i_nal, lead_ref=0, sei=True):
+    lead = bytes([lead_ref << 5 | 1]) + b"\x88x"
+    pic = lambda n: st.length_prefixed([n], 4)  # noqa: E731
+    return [(1000, st.length_prefixed(([RECOVERY_SEI] if sei else []) + [i_nal], 4)), (917, pic(lead)), (958, pic(lead)), (1083, pic(lead)), (1042, pic(lead))]
+
+
+def test_junction_at_b_joins_an_h264_open_gop_under_a_shared_sps_and_drops_the_leading_pictures():
+    h = {"sps": H264_SPS, "pps": H264_PPS}
+    after = _h264_after(_i_slice(5, 20))
+    assert st.junction_at_b(AVC, 4, after, h) == ([917, 958], [], [], None)
+    assert st.junction_at_b(AVC, 4, after)[3]  # without the original's SPS the old refusal stands
+
+
+def test_junction_at_b_refuses_h264_open_gop_when_it_cannot_be_joined():
+    h = {"sps": H264_SPS, "pps": H264_PPS}
+    assert "reference picture" in st.junction_at_b(AVC, 4, _h264_after(_i_slice(5, 20), lead_ref=2), h)[3]
+    assert "interlaced" in st.junction_at_b(AVC, 4, _h264_after(_i_slice(5, 20)), {"sps": dict(H264_SPS, frame_mbs_only=0), "pps": H264_PPS})[3]
+    assert st.junction_at_b(AVC, 4, _h264_after(_p_slice(5, 20)), h)[3]  # a P picture is not a join point
+
+
+def test_junction_at_b_refuses_an_h264_i_without_a_recovery_point():
+    h = {"sps": H264_SPS, "pps": H264_PPS}
+    assert "recovery point" in st.junction_at_b(AVC, 4, _h264_after(_i_slice(5, 20), sei=False), h)[3]
+
+
+def test_h264_recovery_point_reads_the_frame_count():
+    assert st.h264_recovery_point(st.length_prefixed([RECOVERY_SEI, _i_slice(5, 20)], 4), 4) == 0
+    assert st.h264_recovery_point(st.length_prefixed([_i_slice(5, 20)], 4), 4) is None
+
+
+def test_lead_voids_turns_the_dropped_h264_leading_pictures_into_voids_of_their_own_size():
+    # an open-GOP I at B (t=100) with two leading B-frames (60, 80) and audio: the rebuilt gap shows 60 and 80,
+    # so the original's copies must go or a decoder shows both (one frame too many)
+    blocks = [st.block_bytes(1, 0, True, b"I" * 9), st.block_bytes(1, -40, False, b"b1"), st.block_bytes(2, -40, True, b"au"),
+              st.block_bytes(1, -20, False, b"b2"), st.block_bytes(1, 40, False, b"P")]
+    buf = bytearray(st.cluster_bytes(100, blocks))
+    patches = st.lead_voids(bytes(buf), 5000, 1, [60, 80])
+    assert len(patches) == 2 and all(v == st.VOID for _p, v in patches)
+    for p_, v in patches:
+        buf[p_ - 5000] = v
+    assert [(tr, t) for *_, tr, t in st.block_index(bytes(buf), 5000)] == [(1, 100), (2, 60), (1, 140)]
+    with pytest.raises(st.ToolError):
+        st.lead_voids(bytes(st.cluster_bytes(100, blocks)), 0, 1, [60, 70])
+
+
+def test_end_patches_voids_the_h264_leading_pictures_only_when_the_video_is_encoded():
+    buf = st.cluster_bytes(100, [st.block_bytes(1, 0, True, b"I" * 9), st.block_bytes(1, -20, False, b"b")])
+    orig = SimpleNamespace(_read=lambda pos, n: buf[pos - 7000:pos - 7000 + n], cue_refs=[], seg=0)
+    S = SimpleNamespace(copy_video=False, bpatch=[], drop_lead=[80], orig=orig, nxt=(7000, 7000 + len(buf)), vtn=1,
+                        xpatch=[], A=1000, B=7000, after_v=[(100, b"I" * 9)])
+    patches, _c, _r = st.end_patches(S, [])
+    assert [v for _p, v in patches] == [st.VOID]
+    S.copy_video = True
+    assert st.end_patches(S, [])[0] == []
+
+
+def test_h264_open_i_reads_frame_num_and_poc():
+    d = st.length_prefixed([_i_slice(9, 33)], 4)
+    assert st.h264_open_i(d, 4, {"sps": H264_SPS, "pps": H264_PPS}) == {"frame_num": 9, "poc_lsb": 33}
+
+
+@pytest.mark.parametrize("n,f,lsb", [(5, 5, 20), (21, 5, 3), (16, 0, 41), (7, 7, 58)])
+def test_h264_open_plan_has_no_frame_num_gap_and_orders_pictures_before_the_i(n, f, lsb):
+    plan = st.h264_open_plan(n, 4, 0, 6, {"frame_num": f, "poc_lsb": lsb})
+    assert len(plan) == n and [p[0] for p in plan] == [j % 16 for j in range(n)]
+    assert (plan[-1][0] + 1) % 16 == f
+    poc = 0
+    for _fn, lo in plan[1:]:
+        step = (lo - poc) % 64
+        assert 0 < step < 32
+        poc = poc + step
+    last = poc
+    assert 0 < (lsb - last % 64) % 64 < 32  # the I's derived count is above our last one
+
+
+def test_h264_open_plan_refuses_a_count_that_does_not_end_at_the_frame_num():
+    assert st.h264_open_plan(6, 4, 0, 6, {"frame_num": 5, "poc_lsb": 20}) is None
+    assert st.h264_open_plan(1, 4, 0, 6, {"frame_num": 1, "poc_lsb": 40}) is None
+    assert st.h264_open_n({"frame_num": 5}, 4, 12) == 21
+
+
+@pytest.mark.parametrize("cabac", [0, 1])
+def test_h264_restamp_rewrites_pps_id_frame_num_and_poc_and_keeps_the_data(cabac):
+    new = {"fn_bits": 8, "poc_bits": 10, "poc_type": 0}
+    pps = dict(H264_PPS, cabac=cabac)
+    nal = _p_slice(3, 6)
+    if cabac:  # cabac_init_idc after the flags; the data follows on a byte boundary behind ones
+        bits = [(1, 1), st._ue(5), (1, 1), (3, 4), (6, 6), (0, 3), st._ue(0), (1, 1), st._ue(1)]
+        n = sum(k for _v, k in bits)
+        pad = -n % 8
+        v = 0
+        for x, k in bits:
+            v = v << k | x
+        nal = bytes([3 << 5 | 1]) + ((v << pad | (1 << pad) - 1).to_bytes((n + pad) // 8, "big")) + b"\xa5\x5a"
+    out = st.h264_restamp(nal, H264_SPS, pps, new, 20, 7, 300)
+    rb = st._unesc(out[1:])
+    r = st.Bits(rb)
+    assert (r.ue(), r.ue(), r.ue(), r.u(8), r.u(10)) == (0, 5, 20, 7, 300)
+    assert out[0] == nal[0]
+    if cabac:
+        assert (r.u(3), r.ue(), r.se(), r.ue()) == (0, 0, 0, 1)
+        assert r.i <= len(rb) * 8 - 16
+        assert rb[-2:] == b"\xa5\x5a" and set(bin(rb[-3])[2:]) <= {"0", "1"}
+        pad = -r.i % 8
+        assert r.u(pad) == (1 << pad) - 1  # alignment ones, then the data untouched
+    else:
+        assert (r.u(3), r.se(), r.ue(), r.u(8)) == (0, 0, 1, 0xA5)  # flags 3 bits, qp delta, dbk idc, data
+
+
+@pytest.mark.parametrize("nal,why", [
+    (bytes([0x01]) + _p_slice(3, 6)[1:], "not a reference"),                      # nal_ref_idc 0
+    (bytes([3 << 5 | 1]) + _bw([(1, 1), st._ue(6), (1, 1), (3, 4), (6, 6), (1, 1), (0, 4), (1, 1), st._ue(1)]), "not a reference"),  # B slice
+])
+def test_h264_restamp_refuses_pictures_the_frame_num_run_cannot_count(nal, why):
+    with pytest.raises(st.ToolError, match=why):
+        st.h264_restamp(nal, H264_SPS, H264_PPS, {"fn_bits": 8, "poc_bits": 10, "poc_type": 0}, 20, 1, 2)
+
+
+def test_h264_restamp_refuses_memory_management_marking():
+    bits = [(1, 1), st._ue(5), (1, 1), (3, 4), (6, 6), (0, 1), (0, 1), (1, 1), st._ue(1), st._ue(0), (1, 1), st._ue(1)]
+    # adaptive marking: mmco 1 (difference ue 0), then end (0)
+    bits = [(1, 1), st._ue(5), (1, 1), (3, 4), (6, 6), (0, 2), (1, 1), st._ue(1), st._ue(0), st._ue(0), (1, 1), st._ue(1)]
+    nal = bytes([3 << 5 | 1]) + _bw(bits + [(0xA5, 8)])
+    with pytest.raises(st.ToolError, match="not a reference"):
+        st.h264_restamp(nal, H264_SPS, H264_PPS, {"fn_bits": 8, "poc_bits": 10, "poc_type": 0}, 20, 1, 2)
+
+
+def test_og_share_why_names_what_the_original_sps_cannot_carry():
+    o = {"profile": 100, "frame_mbs_only": 1, "fn_bits": 4, "poc_type": 0, "poc_bits": 6, "ref": 4, "wmb": 79, "hmu": 44, "crop": None}
+    ours = dict(o, ref=3)
+    assert st.og_share_why(o, ours, {"cabac": 1}, 1) is None
+    assert "profile has no CABAC" in st.og_share_why(dict(o, profile=66), ours, {"cabac": 1}, 0)
+    assert "8x8" in st.og_share_why(dict(o, profile=77), ours, {"cabac": 0}, 1)
+    assert "reference frames" in st.og_share_why(dict(o, ref=2), ours, {"cabac": 0}, 0)
+    assert "size" in st.og_share_why(o, dict(ours, hmu=67), {"cabac": 0}, 0)
+    assert "order count type" in st.og_share_why(dict(o, poc_type=1), ours, {"cabac": 0}, 0)
+
+
+def test_h264_ctx_finds_the_sps_and_pps_the_i_picture_names():
+    sps = bytes([0x67, 66, 0, 30]) + _bw([st._ue(0), st._ue(0), st._ue(0), st._ue(2), st._ue(1), (0, 1), st._ue(79), st._ue(44), (1, 1), (0, 1), (0, 1), (0, 1)])
+    pps = bytes([0x68]) + _bw([st._ue(0), st._ue(0), (0, 1), (0, 1), st._ue(0), st._ue(0), st._ue(0), (0, 1), (0, 2), st._ue(0), st._ue(0), st._ue(0), (0, 1), (0, 1), (0, 1)])
+    d = st.length_prefixed([RECOVERY_SEI, _i_slice(5, 20)], 4)
+    c = st.h264_ctx([sps, pps], d, 4)
+    assert c["sps"]["fn_bits"] == 4 and c["sps"]["poc_type"] == 0 and c["pps"]["cabac"] == 0
+    assert st.h264_ctx([], d, 4) is None
+
+
 def test_nvenc_gets_p010_for_10_bit():
     assert st.nvenc_pix_fmt("yuv420p10le") == "p010le"
     assert st.nvenc_pix_fmt("yuv420p") == "yuv420p"
