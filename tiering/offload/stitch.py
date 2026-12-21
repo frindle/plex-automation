@@ -3772,8 +3772,9 @@ def fdk_info(t, run_=None):
             fr = adts_frames(open(aac, "rb").read())
             mk = os.path.join(d, "p.mkv")  # decoded as a player does: from Matroska, under the original's own CodecPrivate
             aac_mkv(mk, t, [(fdk_ms(k, aac_core(t)[0]), f) for k, (f, _k) in enumerate(fr)])
-            r_(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", mk, "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le",
-                "-ar", str(orate), "-f", "s16le", pcm], timeout=60)
+            # async=1:first_pts=0 puts back whatever the decoder leaves out at the start (the first frames), so an index is a time
+            r_(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", mk, "-map", "0:a:0", "-vn", "-af", "aresample=async=1:first_pts=0",
+                "-c:a", "pcm_s16le", "-ar", str(orate), "-f", "s16le", pcm], timeout=60)
             a = array("h")
             a.frombytes(open(pcm, "rb").read())
         except (ToolError, OSError, ValueError) as e:
@@ -3786,7 +3787,7 @@ def fdk_info(t, run_=None):
     lfe = 3 if ch == 6 else -1  # a 120 Hz channel smears its click
     if any(abs(x - dl[0]) > orate // 200 for c, x in enumerate(dl) if c != lfe) or not 0 <= dl[0] < orate // 4:
         return fail("fdkaac's channels do not come back where they went in (delays %s samples)" % dl)
-    _PROBED[key] = ({"profile": prof, "delay_ms": round(dl[0] * 1000 / orate)}, None)
+    _PROBED[key] = ({"profile": prof, "delay_ms": round(dl[0] * 1000 / orate), "delay_s": dl[0] / orate}, None)
     return _PROBED[key]
 
 
@@ -3798,8 +3799,13 @@ def fdk_encode(t, src, idx, ss, dur, bps, tmpdir):
     if why or info is None:
         raise ToolError(why or "no fdkaac settings")
     wav, aac = os.path.join(tmpdir, "f.wav"), os.path.join(tmpdir, "f.aac")
-    audio_run(fdk_wav_cmd(src, idx, ss, dur, t, wav), timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
     core, ch = aac_core(t)[0], t["ch"]
+    # packets stay on the original's frame grid: the delay is taken off in whole frames, and the part of a frame left is
+    # taken off the audio instead (what fdkaac is given starts that much later), so the content still plays at its own time
+    d = info.get("delay_s", info["delay_ms"] / 1000)
+    n = round(d * core / 1024)
+    ss = max(0.0, ss + d - n * 1024 / core)
+    audio_run(fdk_wav_cmd(src, idx, ss, dur, t, wav), timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
     # an HE-AAC rate the encoder takes: about the original's, within what a layout can carry
     bps = int(min(max(bps, 16000 * ch), 80000 * ch)) if bps else 24000 * ch
     for vbr in (False, True):  # a bitrate the layout does not take: the encoder's own VBR level
@@ -3810,7 +3816,7 @@ def fdk_encode(t, src, idx, ss, dur, bps, tmpdir):
         raise ToolError("fdkaac failed: %s" % r.stderr[-300:].decode("utf-8", "replace"))
     out = []
     for k, (data, _key) in enumerate(adts_frames(open(aac, "rb").read())):
-        out.append(((fdk_ms(k, core) - info["delay_ms"]) / 1000, data, 1024 / core))
+        out.append(((fdk_ms(k - n, core)) / 1000, data, 1024 / core))
     return out
 
 
@@ -5403,6 +5409,8 @@ def plan(a, rep, work):
             k, why = fdk_seam(t, [(base + x[0], x[1]) for x in pk], [(secs(f[0]), f[1]) for f in frames], d)
         if k is None:
             raise ToolError(why)
+        strat[n]["notes"].append("HE-AAC: encoder-plus-decoder delay %.1f ms (%d frames off the packets, the rest off the audio)" % (
+            fdk_info(t)[0]["delay_s"] * 1000, round(fdk_info(t)[0]["delay_s"] * aac_core(t)[0] / 1024)))
         if k:
             lo_, _h, st_ = lay[n]
             lay[n] = (lo_, frames[k][0], st_)

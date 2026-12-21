@@ -93,7 +93,7 @@ def test_probe_passes_and_measures_the_delay(monkeypatch):
     stub, cmds = _stub(monkeypatch, _adts([b"x"] * 3)), []
     info, why = st.fdk_info(_t(), lambda c, timeout=None: (cmds.append(c), stub(c, timeout)))
     assert any("exprs='" in x for c in cmds for x in c)  # the click expressions hold commas: unquoted they split the filter chain
-    assert why is None and info == {"profile": 5, "delay_ms": round(2000 * 1000 / 48000)}
+    assert why is None and info == {"profile": 5, "delay_ms": round(2000 * 1000 / 48000), "delay_s": 2000 / 48000}
 
 
 def test_probe_refuses_an_adts_that_is_not_the_originals_config(monkeypatch):
@@ -106,15 +106,17 @@ def test_probe_refuses_channels_that_come_back_swapped(monkeypatch):
     assert info is None and "channels" in why
 
 
-def test_packet_times_are_whole_ms_less_the_delay(monkeypatch):
+def test_packet_times_stay_on_the_frame_grid_and_the_rest_of_the_delay_moves_the_audio(monkeypatch):
     monkeypatch.setattr(st, "fdk_info", lambda t, r=None: ({"profile": 5, "delay_ms": 50}, None))
-    monkeypatch.setattr(st, "audio_run", lambda *a, **k: None)
+    fed = []
+    monkeypatch.setattr(st, "audio_run", lambda *a, **k: fed.append(a[0]))
     monkeypatch.setattr(st, "_bounded", lambda cmd, *a: (open(cmd[-2], "wb").write(_adts([b"a", b"b", b"c"])),
                                                          type("R", (), {"returncode": 0, "stderr": b""})())[1])
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         pk = st.fdk_encode(_t(), "r.mkv", 0, 1.0, 10.0, 64000, d)
-    assert [round(x[0], 3) for x in pk] == [-0.05, round(1024 / 24000 - 0.05, 3), round(2 * 1024 / 24000 - 0.05, 3)]
+    assert [round(x[0], 3) for x in pk] == [-0.043, 0.0, 0.043]  # 50 ms: one frame (42.7 ms) off the packets
+    assert "1.007" in " ".join(map(str, fed[0]))  # and the other 7.3 ms is audio the encoder is given later
     assert pk[0][1] == b"a" and pk[0][2] == 1024 / 24000
 
 
