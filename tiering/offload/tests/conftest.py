@@ -62,6 +62,15 @@ def _one_gop_at_a_time(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _x265_pool_as_recorded(monkeypatch):
+    """x265's pool size is part of its command, so of the clip key: the recording runner has 4 CPUs, and a replay
+    on a bigger box would ask for pools=11 and miss."""
+    for name in ("tiering.offload.stitch", "offload.stitch"):
+        if name in sys.modules:
+            monkeypatch.setattr(sys.modules[name], "X265_POOL", 4)
+
+
+@pytest.fixture(autouse=True)
 def _apply_env(monkeypatch):
     """Apply guards: the env switches are set, and the temp dirs count as a real disk
     file system (tests of the guard patch ops._fs_type again)."""

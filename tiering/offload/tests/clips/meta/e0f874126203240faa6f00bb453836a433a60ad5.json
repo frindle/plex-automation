@@ -1,0 +1,30 @@
+{
+ "argv": [
+  "ffmpeg",
+  "-nostdin",
+  "-v",
+  "error",
+  "-threads",
+  "1",
+  "-f",
+  "lavfi",
+  "-i",
+  "sine=f=440:d=4:r=48000",
+  "-c:a",
+  "truehd",
+  "-strict",
+  "-2",
+  "-f",
+  "truehd",
+  "{OUT0}.thd"
+ ],
+ "rc": 0,
+ "stdout": null,
+ "stderr": null,
+ "outs": [
+  [
+   "{OUT0}.thd",
+   "a71ff523997995a1c0c73670eb52ad472b01a0f85b6ee7918b1e0277561ceba0"
+  ]
+ ]
+}
