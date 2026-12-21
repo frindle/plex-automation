@@ -34,6 +34,7 @@ KEEP_MAGIC = b"tierfs-keep\x01"  # same length as MAGIC
 AHASH_MAGIC = b"tierfs-ahsh\x01"  # same length as MAGIC
 _KREC = struct.Struct(">QI")  # position, length
 HASHED = 1 << 31  # in a record's length: no data, the 8-byte hash of a punched audio sample of that length
+AUDIO_POS = 1 << 63  # a record at this position or above is an audio stream's table (avaudio), not bytes of the file
 _REC = struct.Struct(">QHqqI")  # cluster position, track, ticks, duration ticks or -1, data length
 MAX_PENDING = 256 << 20  # bytes of one unfinished element held while reading
 
@@ -260,10 +261,12 @@ class KeepTap(Tap):
 
     magic = KEEP_MAGIC
 
-    def __init__(self, lo: int, hi: int, spans, path: str, aud=()):
+    def __init__(self, lo: int, hi: int, spans, path: str, aud=(), audio=None):
         self.spans = sorted([(o, n, False) for o, n in spans if n] + [(o, n, True) for o, n in aud if n])
         self.k, self.hs, self.hashed = 0, blake3.blake3(), 0
         super().__init__(lo, hi, {}, path)
+        for n, tab in sorted((audio or {}).items()):  # an AVI's audio tables: the units' hashes, not their bytes
+            self._w(_KREC.pack(AUDIO_POS | n, len(tab)) + tab)
 
     def commit(self, sha256: str) -> dict:
         r = super().commit(sha256)
@@ -301,9 +304,11 @@ class Kept:
     ValueError where any of them was not kept (a video sample's). A punched audio sample (hashes:
     {position: (length, 8-byte hash)}) is read from `aud`, {position: bytes} the rebuild made."""
 
-    def __init__(self, path, lo, hi, runs, hashes=None):
+    def __init__(self, path, lo, hi, runs, hashes=None, aud=None, span=None):
         self.path, self.lo, self.hi, self.runs = path, lo, hi, runs  # runs: [(position, length, file offset)]
-        self.hashes = hashes or {}
+        self.hashes = hashes or {}  # an MP4's punched audio samples: {position: (length, 8-byte hash)}
+        self.aud = aud or {}  # an AVI's {audio stream: table}
+        self.klo, self.khi = span or (lo, hi)  # the range the offload kept
         self._pos = [r[0] for r in runs]
 
     def read(self, p: int, q: int, aud=None) -> bytes:
@@ -353,7 +358,7 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
         hd = json.loads(r(n))
         if not hd["lo"] <= lo <= hi <= hd["hi"]:
             raise ValueError("kept range does not cover the rebuild")
-        out, hashes = [], {}
+        out, hashes, aud = [], {}, {}
         while mg == KEEP_MAGIC and f.tell() < end:
             pos, ln = _KREC.unpack(r(_KREC.size))
             if ln & HASHED:
@@ -362,6 +367,9 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
                     hashes[pos] = (ln & ~HASHED, hh)
                 continue
             fo = f.tell()
+            if pos >= AUDIO_POS:
+                aud[pos - AUDIO_POS] = r(ln)
+                continue
             while ln - (f.tell() - fo) > 0:
                 r(min(1 << 20, ln - (f.tell() - fo)))
             if pos < hi and pos + ln > lo:
@@ -379,7 +387,7 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
         if sha256 and sha != sha256:
             raise ValueError("kept for another file")
     if mg == KEEP_MAGIC:
-        return Kept(path, lo, hi, out, hashes)
+        return Kept(path, lo, hi, out, hashes, aud, (hd["lo"], hd["hi"]))
     return {int(k): v for k, v in hd["tracks"].items()}, out
 
 
