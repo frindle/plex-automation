@@ -256,6 +256,19 @@ def score_split(a, b, ss, t, ss_b=None, geo=None, **kw):
             if f[0] in seen and seen[f[0]] != f:
                 conf += 1
             seen.setdefault(f[0], f)
+    # rescue: a frame the segment runs did not deliver (the one held when ffmpeg rebuilt the graph) is scored alone: a short
+    # run that seeks to its own GOP and stops just after it, so no parameter-set change is read after it
+    if ss_b in (None, ss):
+        info["rescued"] = []
+        for x in [x for x in packet_times(a, ss, t) if x not in seen]:
+            for _ in range(2):
+                fr, c, r, e, i = score(a, b, round(x - 0.001, 3), 0.045, geo=geo, **{k: v for k, v in kw.items() if k != "extra"})
+                cpu_s += c
+                got = [f for f in fr if abs(f[0] - x) < 1e-6]
+                if got:
+                    seen.setdefault(x, got[0])
+                    info["rescued"].append(x)
+                    break
     return [seen[k] for k in sorted(seen)], cpu_s, rc, tail, info, conf
 
 
@@ -315,7 +328,7 @@ def selfcheck(orig, reb, say=print, geo=None, fps=None):
     res["b"] = good
     say("CHECK b rebuilt vs itself at 1180 s, 60 s x2: rc %s, frames %s of %d packets, lost %d (filter graph rebuilds inside runs %d), unequal %d, runs identical %s, cpu %.1fs (one pass per segment, %d segments)  %s" % (
         [x[5] for x in runs], [len(x[0]) for x in runs], len(r[3]), len(r[1]), rb, sum(1 for x in r[0] if not (x[1] > 0.99999 and x[2] == 0)), same, r[4], r[7]["segments"], "PASS" if good else "FAIL"))
-    say("   lost times:", " ".join("%.3f" % x for x in r[1][:40]), "| segments rerun with another graph variant (seek, variant, rc):", r[7]["retries"])
+    say("   lost times:", " ".join("%.3f" % x for x in r[1][:40]), "| segments rerun with another graph variant (seek, variant, rc):", r[7]["retries"], "| frames rescued alone:", r[7].get("rescued"))
     # c: a 1-frame and a 1 s offset score clearly lower
     base = summ(run(orig, orig, 1100, 4)[0])[0]
     one = run(orig, orig, 1100, 4, ss_b=1100 + 1 / fps)
