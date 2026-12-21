@@ -5432,7 +5432,7 @@ def plan(a, rep, work):
                 he_splice(t, idx, hi_n)
             except ToolError as e:
                 s["strategy"] = "none"
-                unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
+                unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:900]]})
                 continue
             hi_n = lay[n][1]
         if long_gap:
