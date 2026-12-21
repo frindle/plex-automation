@@ -159,11 +159,76 @@ def test_frame_sync_per_codec_and_donor_must_match_the_original_stream():
     assert not sx.frame_donor_ok(t, dict(t, private=b"x"), p, dict(p))
 
 
-def test_frame_copy_truehd_units_that_share_a_millisecond_stamp_keep_their_count():
-    unit = b"\0" * 4 + sx.TRUEHD_MAJOR + b"x" * 8
-    plain = b"\0" * 12
-    pre = [(round(i / 1.2) / 1000, 1, b"", None) for i in range(200)]
-    donor = [(round(i / 1.2) / 1000 + 1.0, 1, unit if i % 128 == 0 else plain, None) for i in range(1200)]
-    lo = pre[-1][0] + 0.2
-    out, err, d = sx.frame_copy(pre, donor, 1.0, lo, lo + 0.5, "A_TRUEHD", _tk, _sec)
-    assert len(out) in range(int(0.5 * 1200) - 130, int(0.5 * 1200) + 2) and out[0][1] == unit and err <= 0.001 + 1e-6
+def _thd(i, sync, tag=b"x"):
+    """a synthetic TrueHD unit: header (length, timing = 40 samples a unit), major sync or not, a tag"""
+    return b"\x00\x06" + ((i * 40) % 65536).to_bytes(2, "big") + (sx.TRUEHD_MAJOR if sync else b"\0\0\0\0") + tag * 4
+
+
+def _thd_case(n_lost=300, lead=50, trail=70, donor_shift=0):
+    """the original has units 0..199 before the gap, n_lost lost, then units from its sync `trail` units after B on;
+    the donor has the same stream (other bytes) with major syncs every 128 units, off by `donor_shift` units"""
+    ms = lambda i: round(i / 1.2) / 1000  # noqa: E731
+    first_b = 200 + n_lost
+    pre = [(ms(i), 1, _thd(i, i % 128 == 0), None) for i in range(200)]
+    post = [(ms(i), 1, _thd(i, i == first_b + trail), None) for i in range(first_b, first_b + trail + 1)]
+    donor = [(ms(i + donor_shift) + 1.0, 1, _thd(i, i % 128 == lead % 128, b"d"), None) for i in range(0, 900)]
+    return pre, post, donor, first_b + trail
+
+
+def test_frame_copy_truehd_run_starts_on_the_donors_sync_before_the_gap_and_ends_on_the_originals_sync():
+    pre, post, donor, sync_at = _thd_case()
+    out, err, d = sx.frame_copy(pre, donor, 1.0, 0, 0, "A_TRUEHD", _tk, _sec, post)
+    k = sum(1 for g, _d, _du in out if g <= pre[-1][0] + 1e-9)
+    assert sx.frame_sync("A_TRUEHD", out[0][1]) and err <= 0.001 + 1e-6
+    assert k == 200 - 178  # the donor's sync before the gap is its unit 178
+    # whole units from the donor's sync to the one before the original's: no hole, no overlap
+    assert [int.from_bytes(x[1][2:4], "big") for x in out] == [(i * 40) % 65536 for i in range(200 - k, sync_at)]
+    assert abs(out[-1][0] + d - (post[-1][0])) < 0.0011
+
+
+def test_frame_copy_truehd_unit_count_follows_the_input_timing_when_stamps_are_a_unit_off():
+    pre, post, donor, sync_at = _thd_case()
+    # the original's first unit at B is stamped a unit late: the stamps say 301 units lost, the timing says 300
+    post = [(t + (1 / 1200 if i == 0 else 0), k, dd, du) for i, (t, k, dd, du) in enumerate(post)]
+    out, _e, _d = sx.frame_copy(pre, donor, 1.0, 0, 0, "A_TRUEHD", _tk, _sec, post)
+    assert int.from_bytes(out[-1][1][2:4], "big") == ((sync_at - 1) * 40) % 65536
+
+
+def test_frame_copy_truehd_refuses_without_a_sync_after_the_gap_or_a_donor_sync_before_it():
+    pre, post, donor, _s = _thd_case()
+    with pytest.raises(sx.ToolError):
+        sx.frame_copy(pre, donor, 1.0, 0, 0, "A_TRUEHD", _tk, _sec, post[:-1])
+    with pytest.raises(sx.ToolError):
+        sx.frame_copy(pre, [x for x in donor if x[2][4:8] != sx.TRUEHD_MAJOR], 1.0, 0, 0, "A_TRUEHD", _tk, _sec, post)
+    with pytest.raises(sx.ToolError):
+        sx.frame_copy(pre, donor[:300], 1.0, 0, 0, "A_TRUEHD", _tk, _sec, post)
+
+
+def test_frame_copy_truehd_on_real_units_reads_the_input_timing_and_the_syncs(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    raw = tmp_path / "a.thd"
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-f", "lavfi", "-i", "sine=f=440:d=4:r=48000",
+                        "-c:a", "truehd", "-strict", "-2", "-f", "truehd", str(raw)], capture_output=True)
+    if r.returncode:
+        pytest.skip("no truehd encoder: %s" % r.stderr[-200:])
+    b, units, p = raw.read_bytes(), [], 0
+    while p + 4 <= len(b):
+        n = (int.from_bytes(b[p:p + 2], "big") & 0xFFF) * 2
+        if n < 4:
+            break
+        units.append(b[p:p + n])
+        p += n
+    sync = [i for i, u in enumerate(units) if sx.frame_sync("A_TRUEHD", u)]
+    assert len(units) > 3000 and sync[0] == 0 and len(sync) > 3
+    ms = lambda i: round(i / 1.2) / 1000  # noqa: E731
+    pre = [(ms(i), 1, units[i], None) for i in range(1000)]
+    first_b = 1000 + 500
+    end = next(i for i in sync if i > first_b)
+    post = [(ms(i), 1, units[i], None) for i in range(first_b, end + 1)]
+    donor = [(ms(i) + 1.0, 1, units[i], None) for i in range(len(units))]
+    out, _e, _d = sx.frame_copy(pre, donor, 1.0, 0, 0, "A_TRUEHD", _tk, _sec, post)
+    k = sum(1 for g, _x, _y in out if g <= pre[-1][0] + 1e-9)
+    assert [x[1] for x in out] == units[1000 - k:end] and sx.frame_sync("A_TRUEHD", out[0][1])

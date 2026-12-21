@@ -678,6 +678,28 @@ def test_lead_voids_turns_the_dropped_h264_leading_pictures_into_voids_of_their_
         st.lead_voids(bytes(st.cluster_bytes(100, blocks)), 0, 1, [60, 70])
 
 
+def test_seam_voids_picks_the_first_and_last_blocks_of_a_track_by_place_even_when_ticks_and_bytes_repeat():
+    same = [st.block_bytes(2, 0, True, b"u") for _ in range(6)]  # six units, one tick, one content
+    blocks = [st.block_bytes(1, 0, True, b"V"), *same, st.block_bytes(1, 5, False, b"P")]
+    buf = bytearray(st.cluster_bytes(100, blocks))
+    patches = st.seam_voids(bytes(buf), 5000, 2, first=2, last=1)
+    assert len(patches) == 3 and all(v == st.VOID for _p, v in patches)
+    for p_, v in patches:
+        buf[p_ - 5000] = v
+    assert [tr for *_, tr, _t in st.block_index(bytes(buf), 5000)] == [1, 2, 2, 2, 1]
+    assert st.seam_voids(bytes(buf), 5000, 2) == []
+    with pytest.raises(st.ToolError):
+        st.seam_voids(bytes(st.cluster_bytes(100, blocks)), 0, 2, first=4, last=3)
+
+
+def test_end_patches_adds_a_frame_copys_voided_units_whatever_the_video_does():
+    buf = st.cluster_bytes(100, [st.block_bytes(1, 0, True, b"I" * 9)])
+    orig = SimpleNamespace(_read=lambda pos, n: buf[pos - 7000:pos - 7000 + n], cue_refs=[], seg=0)
+    S = SimpleNamespace(copy_video=True, bpatch=[], drop_lead=[], orig=orig, nxt=(7000, 7000 + len(buf)), vtn=1, xpatch=[],
+                        A=1000, B=7000, after_v=[], tvoids=[(900, st.VOID), (7030, st.VOID)])
+    assert st.end_patches(S, [])[0] == [(900, st.VOID), (7030, st.VOID)]
+
+
 def test_end_patches_voids_the_h264_leading_pictures_only_when_the_video_is_encoded():
     buf = st.cluster_bytes(100, [st.block_bytes(1, 0, True, b"I" * 9), st.block_bytes(1, -20, False, b"b")])
     orig = SimpleNamespace(_read=lambda pos, n: buf[pos - 7000:pos - 7000 + n], cue_refs=[], seg=0)

@@ -1195,6 +1195,7 @@ class Rescue:
                 k = buf.find(S.after_v[0][1])
                 if k >= 0:
                     pos += [S.nxt[0] + k + o for o, _nb in S.bpatch]
+            pos += [p for p, _nb in getattr(S, "tvoids", [])]  # a frame copy's voided units, either side of the stretch
             refs = [r for r in S.orig.cue_refs if job["A"] <= S.orig.seg + r["pos"] < job["B"]]
             for r in refs:
                 for at, ln in ((r["pos_at"], r["pos_len"]), (r["rel_at"], r["rel_len"])):
