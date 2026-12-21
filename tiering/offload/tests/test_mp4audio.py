@@ -381,15 +381,51 @@ def test_he_aac_soundless_donor_refuses(monkeypatch):
         ma.rebuild(S, 0, 10 ** 9)
 
 
-def test_he_aac_provable_wants_fdkaac_and_no_sample_under_its_smallest_frame(monkeypatch):
+def test_he_aac_provable_wants_fdkaac(monkeypatch):
     t = _he_track()
     ma._he_floor.cache_clear()
     monkeypatch.setattr(ma.sx, "fdk_info", lambda t_: (None, "no fdkaac"))
     assert not ma.provable(t, t["sizes"])
     ma._he_floor.cache_clear()
     monkeypatch.setattr(ma, "_he_floor", lambda *a: 120)
-    assert ma.provable(t, [200, 150]) and not ma.provable(t, [200, 100])
-    ma._he_floor.cache_clear() if hasattr(ma._he_floor, "cache_clear") else None
+    assert ma.provable(t, [200, 100])  # a small sample no longer refuses the track: punch() keeps it local
+
+
+def test_he_aac_punch_keeps_small_samples_local_and_ends_runs_before_a_clean_frame(monkeypatch):
+    t = _he_track()
+    t["sizes"][130] = 100  # under the floor
+    monkeypatch.setattr(ma, "_he_floor", lambda *a: 120)
+    clean = {150, 200}  # the frames that decode clean after any history
+    monkeypatch.setattr(ma, "_he_independent", lambda t_, rd, j, d: j in clean)
+    lo, hi = t["offs"][100], t["offs"][155]
+    got = ma.punch(t, lambda i: b"", lo, hi)
+    # 100..129 ends before the kept sample 130, which is not clean: it steps back to 100..? none clean in it -> dropped;
+    # 131..154 ends before 155, not clean either, so it steps back to 131..149 (frame 150 is clean)
+    assert got == list(range(131, 150))
+    assert ma.punch(dict(t, key="aac"), lambda i: b"", lo, hi) == list(range(100, 155))
+    monkeypatch.setattr(ma, "_he_independent", lambda *a: False)
+    assert ma.punch(t, lambda i: b"", lo, hi) == []  # no clean frame to end on: it stays local, never silence
+
+
+def test_he_aac_independent_frame_wants_two_foreign_histories_to_agree(monkeypatch):
+    t = _he_track(n=600)
+    seen = []
+
+    def pcm(x, fr, d):
+        seen.append(fr)
+        return b"x", []
+    monkeypatch.setattr(ma.sx, "aac_pcm", pcm)
+    monkeypatch.setattr(ma.sx, "pcm_agrees", lambda a, b, fl, last: True)
+    assert ma._he_independent(t, lambda i: bytes([i % 256]), 300, "")
+    assert len(seen) == 2 and seen[0][-sx_win(): ] == seen[1][-sx_win():] and seen[0][:5] != seen[1][:5]
+    monkeypatch.setattr(ma.sx, "pcm_agrees", lambda *a: False)
+    assert not ma._he_independent(t, lambda i: b"a", 300, "")
+    monkeypatch.setattr(ma.sx, "aac_pcm", lambda x, fr, d: (b"", ["err"]))
+    assert not ma._he_independent(t, lambda i: b"a", 300, "")
+
+
+def sx_win():
+    return ma.sx.SEAM_WIN
 
 
 @pytest.mark.skipif(not shutil.which("fdkaac"), reason="needs fdkaac")

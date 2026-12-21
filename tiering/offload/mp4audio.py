@@ -411,21 +411,84 @@ def _he_floor(asc, core, orate, ch):
                 sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (orate, sx.FDK_LAYOUT[ch]),
                               "-t", "3", "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "wav", wav], timeout=60)
                 sx._bounded(sx.fdk_cmd(info["profile"], 16000 * ch, wav, aac), "fdkaac", 60, True)
-            return max(len(f) for f, _k in sx.adts_frames(open(aac, "rb").read()))
+            # the first frames carry the SBR header and fill the bit reservoir: the floor is what the steady state needs
+            return max(len(f) for f, _k in sx.adts_frames(open(aac, "rb").read())[4:])
     except (sx.ToolError, OSError, ValueError):
         return None
 
 
 def provable(info, sizes) -> bool:
-    """whether the rebuild can make every sample of a track at its exact size (decided at offload, so it never falls to silence):
-    HE-AAC needs fdkaac and no sample under its smallest frame (a track with one stays local); E-AC-3 needs the encoder to write a frame of each size (a few frames of silence at that bitrate show it)"""
-    if info["key"] == "heaac":  # fdkaac must work for the layout, and every sample must be big enough for its frames
-        fl = _he_floor(info["asc"], info["core"], info["rate"], info["ch"])
-        return fl is not None and min(sizes, default=fl) >= fl
+    """whether the rebuild can make the samples of a track at their exact size (decided at offload, so it never falls to silence):
+    HE-AAC needs fdkaac to work for the layout (punch() keeps the samples under its smallest frame local); E-AC-3 needs the
+    encoder to write a frame of each size (a few frames of silence at that bitrate show it)"""
+    if info["key"] == "heaac":
+        return _he_floor(info["asc"], info["core"], info["rate"], info["ch"]) is not None
     if info["key"] != "eac3":
         return True
     ss = set(sizes)
     return 0 < len(ss) <= 4 and all(_probe(info["ch"], info["rate"], s) for s in ss)
+
+
+HE_TRIES = 40  # frames a run's end moves back at most to reach one that decodes clean
+
+
+def _he_independent(t, rd, j, d):
+    """whether the original's frame j decodes clean, to the same samples, after two histories that are not its own (frames of
+    other places of the track): its decode does not depend on the SBR state before it, so whatever the rebuild wrote before it
+    cannot spoil it (fdk_seam's test, made at offload on the original alone)"""
+    x, n = _sxt(t), len(t["offs"])
+    f = 1024 / t["core"]
+    pre = math.ceil(sx.SEAM_PRE_S / f)
+    win = [rd(i) for i in range(j, min(n, j + sx.SEAM_WIN))]
+    if len(win) < sx.SEAM_WIN // 2:
+        return False
+    away = [s_ for s_ in range(pre, n - pre, 97) if not j - pre <= s_ <= j + sx.SEAM_WIN + pre]
+    if len(away) < 2:
+        return False
+    s1, s2 = away[len(away) // 3], away[2 * len(away) // 3]
+
+    def pcm(s_):
+        fr = [rd(i) for i in range(s_ - pre, s_)] + win
+        return sx.aac_pcm(x, [(q * f, b) for q, b in enumerate(fr)], d)
+    a, e1 = pcm(s1)
+    if e1:
+        return False
+    b, e2 = pcm(s2)
+    return not e2 and sx.pcm_agrees(a, b, t["ch"] * 1024 * t["rate"] // t["core"], len(win))
+
+
+def punch(t, rd, lo, hi):
+    """the sample indices of track t inside [lo, hi) the rebuild may make again. HE-AAC: not the samples under fdkaac's smallest
+    frame (they stay beside the stub), and each run of the rest ends before an original frame that decodes clean whatever the
+    rebuilt frames before it were (the original's bytes after the run cannot change, so the seam is settled here, on the
+    original alone); a run with no such end within HE_TRIES frames stays local. rd(i): the bytes of sample i"""
+    ix = [i for i, o in enumerate(t["offs"]) if lo <= o < hi]
+    if t["key"] != "heaac":
+        return ix if provable(t, t["sizes"]) else []
+    fl = _he_floor(t["asc"], t["core"], t["rate"], t["ch"])
+    if fl is None:
+        return []
+    runs, got = [], []
+    for i in ix:
+        if t["sizes"][i] >= fl and (not got or got[-1] == i - 1):
+            got.append(i)
+            continue
+        if got:
+            runs.append(got)
+        got = [i] if t["sizes"][i] >= fl else []
+    if got:
+        runs.append(got)
+    keep = []
+    with FF_LOCK, tempfile.TemporaryDirectory() as d:
+        for r_ in runs:
+            for c in range(HE_TRIES):
+                if c >= len(r_):
+                    break
+                j = r_[-1] + 1 - c  # the original frame the rebuilt run is followed by
+                if j >= len(t["offs"]) or _he_independent(t, rd, j, d):
+                    keep += r_[:len(r_) - c]
+                    break
+    return keep
 
 
 def _fp(data):
@@ -485,8 +548,9 @@ def make_he(S, t, ds, run, punched, out):
                     why = w
                     continue
             ext = [j_ for j_, _s, _d in nxt[:k]]
-        if any(j_ not in punched for j_ in ext):
-            raise sx.ToolError("the original's audio after the rebuilt run decodes clean only %d frames later, past the punched stretch" % k)
+        if any(j_ not in punched for j_ in ext):  # punch() ends a run before a clean frame, so this is rare: another rung's frames may do
+            why = "the original's audio after the rebuilt run decodes clean only %d frames later, past the punched stretch" % k
+            continue
         idx = [*run, *ext]
         if len(E) < m + len(idx):
             why = "the encode ends before the frames the seam replaces"
