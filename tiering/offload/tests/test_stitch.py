@@ -2900,3 +2900,11 @@ def test_qsv_own_fit_takes_b_pictures_when_their_wait_fits_the_originals_latency
     v = {"w": 1920, "h": 1080, "pix_fmt": "yuv420p"}
     st.qsv_own_fit(v, of, {}, "r", 0, "t", None)
     assert v["bf"] == want
+
+
+def test_reorder_why_takes_a_known_wait_for_an_unbounded_latency():
+    of = {"reorder": 2, "dpb": 5, "latency_plus1": 5}  # x265: may wait 6 pictures
+    nf = {"reorder": 2, "dpb": 5, "latency_plus1": 0}  # hevc_qsv: no bound written
+    assert st.reorder_why(of, nf) == ["our latency None is over the original's 6"]
+    assert st.reorder_why(of, nf, lat=3) == []
+    assert st.reorder_why(of, nf, lat=7) == ["our latency 7 is over the original's 6"]

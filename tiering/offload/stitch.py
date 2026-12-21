@@ -2364,7 +2364,7 @@ def _latency(f):
     return None if not f["latency_plus1"] else f["reorder"] + f["latency_plus1"] - 1
 
 
-def sps_share_why(of: dict, nf: dict, refs: int | None = None) -> list:
+def sps_share_why(of: dict, nf: dict, refs: int | None = None, lat: int | None = None) -> list:
     """why our SPS fields nf cannot be decoded with the original's of ([] when they can). refs: the references
     libx265 was given; with no reordered picture its slices hold those and the one decoded, whatever
     picture buffer it writes (max(reorder + 2, ref) + 1: 3 for an original of 2, 12-13)"""
@@ -2377,7 +2377,7 @@ def sps_share_why(of: dict, nf: dict, refs: int | None = None) -> list:
     own = ("num_st_rps", "st_rps") if nf.get("num_st_rps") == 0 else ()  # our slices code every set
     why += ["%s differ" % k if k in ("st_rps", "lt_sps") else "%s %s, ours %s" % (k, of.get(k), nf.get(k))
             for k in SPS_SAME + ("separate_colour_plane",) if k not in own and of.get(k) != nf.get(k)]
-    return why + reorder_why(of, nf, refs)
+    return why + reorder_why(of, nf, refs, lat)
 
 
 def reorder_why(of: dict, nf: dict, refs: int | None = None, lat: int | None = None) -> list:
@@ -4386,9 +4386,9 @@ def cue_index(refs, video, index):
     return out
 
 
-def share_ids(of, nf, refs, codec, nals, pid):
+def share_ids(of, nf, refs, codec, nals, pid, lat=None):
     """(ids for set_ids, why not as a list) of an encode whose SPS fields nf the original's SPS fields of decodes"""
-    w = sps_share_why(of, nf, refs)
+    w = sps_share_why(of, nf, refs, lat)
     ids = dict(pid, sps=of.get("sps_id"), share=True)
     if not w and nf["num_st_rps"] < of["num_st_rps"]:
         ids.update(rps=of["log2_max_poc_lsb"], pps2=next((k for k in PPS_RPS_IDS if k not in ps_ids(codec, nals)[2]), None))
@@ -4505,7 +4505,8 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
             continue  # the GPU did not encode (its sessions taken, a driver fault): the others fail so too
         v.update(enc=enc, preset=preset, x265=x, nvenc=s)
         nf, ours = probe_sps(v, vt, repl, r_start, tmp, run)
-        ids, w = share_ids(of, nf, next((int(p[4:]) for p in x if p.startswith("ref=")), None), vt["codec"], pv["nals"], pid)
+        ids, w = share_ids(of, nf, next((int(p[4:]) for p in x if p.startswith("ref=")), None), vt["codec"], pv["nals"], pid,
+                           lat=s[1] if enc == "hevc_qsv" and s is not None else None)  # hevc_qsv: a picture waits for at most its -bf
         if not w:
             try:
                 est = len(set_ids(vt["codec"], length_prefixed(ours["nals"], pv["nal_len"]), pv["nal_len"], ids))
