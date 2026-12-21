@@ -134,6 +134,14 @@ def eac3_mka(tmp_path_factory):
     return out
 
 
+def test_packets_read_from_a_seek_keep_the_files_own_times(eac3_mka):
+    full = ma.read_packets(eac3_mka["a"], 0)
+    part = ma.read_packets(eac3_mka["a"], 0, 2.0, 10)
+    assert len(part) == 10 and part[0][0] <= 2.0 + 0.032
+    by_time = {round(p, 3): d for p, d in full}
+    assert all(by_time.get(round(p, 3)) == d for p, d in part)  # the same packets at the same times as a read from 0
+
+
 def test_eac3_probe_shows_which_sizes_the_encoder_can_write():
     info = dict(key="eac3", ch=6, rate=48000)
     assert ma.provable(info, [1536] * 100) and ma.provable(dict(info, key="ac3"), [3])

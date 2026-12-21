@@ -248,8 +248,9 @@ def _ff(args, tool="ffmpeg"):
 
 def read_packets(path, aidx, t=None, n=None):
     """[(pts s, payload)] of audio stream aidx: n packets from t, or all; no decoding. One ffmpeg run writes
-    the payloads and (framecrc) their sizes, so the two always cover the same packets"""
-    src = (["-ss", "%.3f" % t] if t is not None else []) + ["-i", path]
+    the payloads and (framecrc) their sizes, so the two always cover the same packets. pts are on the file's own
+    timeline (where -ss t points), not relative to t; a copy keeps the packets from the cue before t on"""
+    src = ["-copyts", "-start_at_zero", *(["-ss", "%.3f" % t] if t is not None else []), "-i", path]
     cp = ["-map", "0:a:%d" % aidx, "-vn", "-sn", "-dn", "-c", "copy", *(["-frames:a", str(n)] if n else [])]
     with tempfile.TemporaryDirectory() as d:
         fc = os.path.join(d, "fc.txt")
@@ -393,7 +394,12 @@ def rebuild(S, lo, hi):
             raise sx.Refuse("the replacement has no sound track for the E-AC-3 track %s" % tid)
         if ds is not None and dcodec == DONOR_CODEC[t["key"]]:
             n = int((t["dts"][idx[-1]] - t["dts"][idx[0]]) / t["spf_ticks"]) + int(3 * t["rate"] / t["spf"]) + 8
-            pk = read_packets(S.repl, ds, max(0.0, t0 - 1.5), n)
+            end = t["clk"] + t["dts"][idx[-1]] / t["timescale"] + S.voff_a + 0.5
+            for _ in range(5):  # the read starts at the cue before t0 - 1.5, so n packets can stop short of the stretch's end
+                pk = read_packets(S.repl, ds, max(0.0, t0 - 1.5), n)
+                if not pk or pk[-1][0] >= end or len(pk) < n:
+                    break
+                n *= 2
             for _p, data in pk:  # the hash index needs no alignment, so a wide window is free
                 have[(len(data), hash8(data))] = data
         miss = []
