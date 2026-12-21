@@ -6,6 +6,7 @@ Frames are paired by presentation time (ffmpeg's framesync, no setpts rewriting)
 both sides, so a frame the decoder adds or drops on one side shows as a pts mismatch instead of a silent drift.
 """
 import glob
+import re
 import math
 import os
 import resource
@@ -177,21 +178,50 @@ def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False,
     return out, cpu() - c0, rc, tail, info
 
 
-def score_merged(a, b, ss, t, n=3, **kw):
-    """score() n times and take the union of scored frames by pts. Which frames a filter graph rebuild drops varies from
-    run to run (decoder threading), but every scored frame is exact, so the union loses only frames dropped every time.
-    Returns the score() tuple plus conflicts: pts whose values differ between runs (must be 0)."""
-    seen, cpu, conf, info, rc, tail = {}, 0.0, 0, {"a": set(), "b": set(), "reconfigs": 0}, 0, ""
-    for _ in range(n):
-        fr, c, r, e, i = score(a, b, ss, t, **kw)
-        cpu += c
+def sps_changes(f, ss, t):
+    """times in (ss, ss+t) of keyframes whose SPS differs from the previous keyframe's. Container parsing only (ffprobe
+    packets and ffmpeg -c copy with trace_headers): no decode. The nth SPS in the bitstream is matched to the nth keyframe
+    packet of the same window; counts that differ raise, so a wrong match cannot pass quietly."""
+    lo, span = max(0, ss - 5), t + 10
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%s%%+%s" % (lo, span), "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", f], capture_output=True, text=True)
+    keys = [round(float(x.split(",")[0]), 3) for x in r.stdout.split() if "K" in x.split(",")[-1]]
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "debug", "-ss", str(lo), "-t", str(span), "-i", f, "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"], capture_output=True, text=True)
+    blocks, cur = [], None
+    for ln in r.stderr.splitlines():
+        if "trace_headers" not in ln:
+            continue
+        body = re.sub(r"^\[[^\]]*\]\s*", "", ln)
+        if body == "Sequence Parameter Set":
+            cur = []
+            blocks.append(cur)
+        elif cur is not None and re.match(r"\d+\s", body):
+            cur.append(re.sub(r"^\d+\s+", "", body))
+        else:
+            cur = None
+    if len(blocks) != len(keys):
+        raise RuntimeError("SPS blocks %d != keyframes %d" % (len(blocks), len(keys)))
+    out = [k for i, k in enumerate(keys) if i and blocks[i] != blocks[i - 1] and ss < k < ss + t]
+    return sorted(set(out))
+
+
+def score_split(a, b, ss, t, ss_b=None, geo=None, **kw):
+    """score() once per stretch between parameter-set changes, so no filter graph rebuild happens inside a run (a rebuild
+    drops the frames waiting in the sync). Splits are keyframes where either file's SPS changes; with a shifted b (ss_b)
+    no split is made. Returns (frames, cpu_s, rc, err_tail, info, conf); conf counts pts scored twice with different values."""
+    cuts = [] if ss_b not in (None, ss) else sorted(set(sps_changes(a, ss, t)) | set(sps_changes(b, ss, t)))
+    edges = [ss] + cuts + [ss + t]
+    seen, cpu_s, conf, rc, tail = {}, 0.0, 0, 0, []
+    info = {"a": set(), "b": set(), "reconfigs": 0, "segments": len(edges) - 1}
+    for s0, s1 in zip(edges, edges[1:]):
+        fr, c, r, e, i = score(a, b, s0, round(s1 - s0, 3), ss_b=None if ss_b is None else ss_b + (s0 - ss), geo=geo, **kw)
+        cpu_s += c
         rc, tail = rc or r, tail or e
         for f in fr:
             if f[0] in seen and seen[f[0]] != f:
                 conf += 1
             seen.setdefault(f[0], f)
-        info["a"] |= i["a"]; info["b"] |= i["b"]; info["reconfigs"] = max(info["reconfigs"], i["reconfigs"])
-    return [seen[k] for k in sorted(seen)], cpu, rc, tail, info, conf
+        info["a"] |= i["a"]; info["b"] |= i["b"]; info["reconfigs"] += i["reconfigs"]
+    return [seen[k] for k in sorted(seen)], cpu_s, rc, tail, info, conf
 
 
 def account(fr, pk, ss, t, info=None):
@@ -225,7 +255,7 @@ def selfcheck(orig, reb, say=print, geo=None, fps=None):
     res = {}
     eq = lambda fr: all(x[1] > 0.99999 and x[2] == 0 for x in fr)
     def run(a, b, ss, t, ss_b=None):
-        fr, c, rc, e, info, conf = score_merged(a, b, ss, t, ss_b=ss_b, geo=g)
+        fr, c, rc, e, info, conf = score_split(a, b, ss, t, ss_b=ss_b, geo=g)
         info["conf"] = conf
         pk = packet_times(a, ss, t)
         fr, lost, extra = account(fr, pk, ss, t)
@@ -244,13 +274,12 @@ def selfcheck(orig, reb, say=print, geo=None, fps=None):
     # b: the rebuilt file against itself across its rate-run boundaries (parameter-set changes), twice
     runs = [run(reb, reb, 1180, 60) for _ in range(2)]
     r = runs[0]
-    cm = {x[0]: x for x in runs[1][0]}
-    same = all(cm[x[0]] == x for x in runs[0][0] if x[0] in cm) and not any(x[7]["conf"] for x in runs)
+    same = runs[0][0] == runs[1][0] and not any(x[7]["conf"] for x in runs)
     rb = r[7]["reconfigs"]
-    good = all(x[5] == 0 and x[0] and eq(x[0]) and not x[2] for x in runs) and same and len(r[1]) <= 0.01 * len(r[3])
+    good = all(x[5] == 0 and x[0] and eq(x[0]) and not x[2] and not x[1] for x in runs) and same
     res["b"] = good
-    say("CHECK b rebuilt vs itself at 1180 s, 60 s x2: rc %s, frames %s of %d packets, lost %d (filter graph rebuilds %d), unequal %d, runs agree on common frames %s, cpu %.1fs (3 merged passes per run)  %s" % (
-        [x[5] for x in runs], [len(x[0]) for x in runs], len(r[3]), len(r[1]), rb, sum(1 for x in r[0] if not (x[1] > 0.99999 and x[2] == 0)), same, r[4], "PASS" if good else "FAIL"))
+    say("CHECK b rebuilt vs itself at 1180 s, 60 s x2: rc %s, frames %s of %d packets, lost %d (filter graph rebuilds inside runs %d), unequal %d, runs identical %s, cpu %.1fs (one pass per segment, %d segments)  %s" % (
+        [x[5] for x in runs], [len(x[0]) for x in runs], len(r[3]), len(r[1]), rb, sum(1 for x in r[0] if not (x[1] > 0.99999 and x[2] == 0)), same, r[4], r[7]["segments"], "PASS" if good else "FAIL"))
     say("   lost times:", " ".join("%.3f" % x for x in r[1][:40]))
     # c: a 1-frame and a 1 s offset score clearly lower
     base = summ(run(orig, orig, 1100, 4)[0])[0]
@@ -282,12 +311,14 @@ def selfcheck(orig, reb, say=print, geo=None, fps=None):
 def window_report(a, b, ss, t, geo=None, **kw):
     """score a against b over [ss, ss+t): dict with mean SSIM, PSNR, per-second SSIM, worst second, frames, lost, cpu"""
     g = geo or Geo(*probe(a)[:2])
-    fr, c, rc, e, info, conf = score_merged(a, b, ss, t, geo=g, **kw)
+    fr, c, rc, e, info, conf = score_split(a, b, ss, t, geo=g, **kw)
     fr, lost, extra = account(fr, packet_times(a, ss, t), ss, t)
     if rc or not fr:
-        return {"rc": rc, "err": e, "frames": len(fr), "cpu": c}
+        return {"rc": rc, "err": e, "frames": len(fr), "cpu": c, "conf": conf}
     ps = per_second(fr, ss)
     w = min(ps, key=lambda k: ps[k][0])
     m = summ(fr)
     return {"rc": rc, "frames": len(fr), "lost": lost, "extra": extra, "ssim": m[0], "psnr": m[1], "sec": {k: v[0] for k, v in ps.items()},
-            "worst": (ss + w, ps[w][0]), "cpu": c, "reconfigs": info["reconfigs"]}
+            "worst": (ss + w, ps[w][0]), "cpu": c, "reconfigs": info["reconfigs"],
+            # pts whose value differs between merged passes: one pass paired the wrong frames there, so the number is suspect
+            "conf": conf}
