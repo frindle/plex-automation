@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, bgreads, escalate, hotset, ops, paths, plex_watch, stitch, subkeep, torrent
+from . import alerting, bgreads, escalate, fmtwatch, hotset, ops, paths, plex_watch, stitch, subkeep, torrent
 
 log = logging.getLogger("tiering.runner")
 
@@ -3406,6 +3406,17 @@ class Runner:
         self._once("background_replace_failed", id, why=why, reason=str(res.reason)[:200])
         return False
 
+    def _format_pass(self, db):
+        """A file new to the library in a format the rebuild gate refuses alerts once per format (fmtwatch)."""
+        if not self.deps.rebuild_blockers or not hasattr(self.state, "list_files"):
+            return
+        try:
+            fmtwatch.run(db, self.state, self.state.list_files(db),
+                         lambda r: f[0] if len(f := self._find_disk(r)) == 1 else None,
+                         self.deps.rebuild_blockers, self._alert, self.cfg.apply)
+        except Exception as e:  # noqa: BLE001  # a watcher must never stop the pass
+            log.warning("format watch failed: %s", type(e).__name__)
+
     def _stitched_pass(self, db, now):
         """Follow-up of a live-stitched promote (kv `stitched_pending`: id -> {was, since}). The
         file plays correctly but is a hybrid no release has the hash of, so a background replace
@@ -4285,6 +4296,7 @@ class Runner:
         self._register(db, now)
         self._weekly(db, now)
         self._lost_pass(db, now)
+        self._format_pass(db)
         self._stitched_pass(db, now)
         data, complete = self._read_plex(now)
         items = data["items"]
