@@ -30,7 +30,9 @@ def clips(tmp_path_factory):
     ff(*noise, "-af", "pan=stereo|FL=c0|FR=c0", "-c:a", "pcm_s16le", p("st.mka"))  # a stereo donor of the same sound
     ff("-i", p("o.mka"), "-af", "volume=-6dB", "-c:a", "pcm_s16le", p("quiet.mka"))
     ff("-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1", "-t", "30", "-c:a", "pcm_s16le", p("sil.mka"))
-    return {k: p(k + ".mka") for k in ("o", "st", "quiet", "sil")}
+    ff("-f", "lavfi", "-i", "anoisesrc=d=30:r=48000:a=0.2:seed=2", "-af", "pan=7.1|" + "|".join(
+        "%s=c0" % c for c in ("FL", "FR", "FC", "BL", "BR", "SL", "SR")) + "|LFE=0*c0", "-c:a", "pcm_s16le", p("o8.mka"))
+    return {k: p(k + ".mka") for k in ("o", "st", "quiet", "sil", "o8")}
 
 
 def test_filter_branches():
@@ -81,6 +83,17 @@ def test_donor_level_reports(clips):
     assert af.startswith("volume=") and "alimiter" in af and 5.5 < info["gain_db"] < 6.5 and info["upmix"] is None
     af, info = sx.donor_level(clips["o"], 0, clips["o"], 0, 6, 6, 12.0, 20.0, 0.0, 30.0)
     assert af is None and info["gain_db"] == 0.0 and info["upmix"] is None and info["took_s"] >= 0
+
+
+def test_downmixing_encode_is_measured_through_its_downmix(clips, tmp_path):
+    """a 7.1 donor under a 7.1 track whose encode makes 5.1 (DTS core): the -ac 6 downmix is quieter; the gain brings the
+    rebuilt 5.1 back to the original's level (lab 2979 dtsx other: -2.3 dB)"""
+    af, info = sx.donor_level(clips["o8"], 0, clips["o8"], 0, 6, 8, 12.0, 20.0, 0.0, 30.0)
+    assert af and info["gain_db"] > 1.0 and info["upmix"] is None
+    out = str(tmp_path / "r6.mka")
+    ff("-i", clips["o8"], "-af", af, "-ac", "6", "-c:a", "pcm_s16le", out)
+    assert sx.donor_gain_db(clips["o8"], 0, out, 0, 12.0, 20.0, 0.0, None, 30.0) == 0.0  # within the 1 dB dead band
+    assert sx.donor_level(clips["o8"], 0, clips["o8"], 0, 8, 8, 12.0, 20.0, 0.0, 30.0)[0] is None  # same layout: nothing
 
 
 # ---- the filter reaches each container's ffmpeg
