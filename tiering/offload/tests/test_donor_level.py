@@ -79,7 +79,8 @@ def test_limiter_options_keep_level_and_timing(clips, tmp_path):
 def test_donor_level_reports(clips):
     af, info = sx.donor_level(clips["o"], 0, clips["quiet"], 0, 6, 6, 12.0, 20.0, 0.0, 30.0)
     assert af.startswith("volume=") and "alimiter" in af and 5.5 < info["gain_db"] < 6.5 and info["upmix"] is None
-    assert sx.donor_level(clips["o"], 0, clips["o"], 0, 6, 6, 12.0, 20.0, 0.0, 30.0) == (None, None)
+    af, info = sx.donor_level(clips["o"], 0, clips["o"], 0, 6, 6, 12.0, 20.0, 0.0, 30.0)
+    assert af is None and info["gain_db"] == 0.0 and info["upmix"] is None and info["took_s"] >= 0
 
 
 # ---- the filter reaches each container's ffmpeg

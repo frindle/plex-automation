@@ -3421,11 +3421,13 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None)
 
 
 def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None):
-    """(the -af for donor stream ri's encodes or None, what it does for the report): the upmix, then the gain measured on it"""
+    """(the -af for donor stream ri's encodes or None, what was measured for the report): the upmix, then the gain measured on
+    it; took_s: the measuring reads sit before the first rebuilt piece of a live rebuild"""
+    t0 = time.monotonic()
     pan = donor_filter(och, dch, 0)
     g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan, dur, notes)
-    af = donor_filter(och, dch, g)
-    return af, ({"gain_db": round(g, 2), "upmix": "%d->%d centre fill" % (dch, och) if pan else None} if af else None)
+    return donor_filter(och, dch, g), {"gain_db": round(g, 2), "upmix": "%d->%d centre fill" % (dch, och) if pan else None,
+                                       "took_s": round(time.monotonic() - t0, 2)}
 
 
 def video_align(po, pr, t_end, off, wlen=3.0, search=0.3):
