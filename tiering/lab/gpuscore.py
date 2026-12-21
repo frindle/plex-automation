@@ -131,7 +131,7 @@ def decoded_times(f, ss, t, extra=(), tmp="/tmp/dec.err"):
     """pts of every frame the GPU decoder delivers for [ss, ss+t) (showinfo, nothing downloaded) and the CPU seconds"""
     c0 = cpu()
     with open(tmp, "w") as err:
-        subprocess.run(["ffmpeg", "-nostdin", "-nostats", "-v", "info", "-init_hw_device", "vaapi=va:" + render_node(), *HW, *extra, "-ss", str(ss), "-t", str(t), "-i", f, "-map", "0:v:0", "-vf", "showinfo", "-fps_mode", "passthrough", "-f", "null", "-"], stderr=err)
+        subprocess.run(["ffmpeg", "-nostdin", "-nostats", "-v", "info", "-init_hw_device", "vaapi=va:" + render_node(), *HW, *extra, "-ss", str(ss), "-i", f, "-map", "0:v:0", "-vf", "showinfo", "-t", str(t), "-fps_mode", "passthrough", "-f", "null", "-"], stderr=err)
     out = []
     for ln in open(tmp):
         if "Parsed_showinfo" in ln and " pts_time:" in ln:
@@ -154,8 +154,8 @@ def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False,
     graph = ("[0:v:0]showinfo@a,%s%s[a];[1:v:0]showinfo@b,%s%s[b];[a][b]program_opencl=source=/tmp/m.cl:kernel=m:inputs=2:size=%dx%d:shortest=1,hwdownload,format=p010le[o]" % (rb, mp, rb, mp, g.fw, g.fh))
     open("/tmp/m.cl", "w").write(KERNEL)
     cmd = ["ffmpeg", "-nostdin", "-nostats", "-v", "info", "-init_hw_device", "vaapi=va:" + render_node(), "-init_hw_device", "opencl=ocl@va", "-filter_hw_device", "ocl",
-           *HW, "-reinit_filter", "0", *extra, "-ss", str(ss), "-t", str(t), "-i", a, *HW, "-reinit_filter", "0", *extra, "-ss", str(ss_b), "-t", str(t), "-i", b,
-           "-filter_complex", graph, "-map", "[o]", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"]
+           *HW, "-reinit_filter", "0", *extra, "-ss", str(ss), "-i", a, *HW, "-reinit_filter", "0", *extra, "-ss", str(ss_b), "-i", b,
+           "-filter_complex", graph, "-map", "[o]", "-t", str(t), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"]
     c0 = cpu()
     err = open(tmp, "w+")
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err)
