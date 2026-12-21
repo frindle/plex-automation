@@ -179,28 +179,42 @@ def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False,
 
 
 def sps_changes(f, ss, t):
-    """times in (ss, ss+t) of keyframes whose SPS differs from the previous keyframe's. Container parsing only (ffprobe
-    packets and ffmpeg -c copy with trace_headers): no decode. The nth SPS in the bitstream is matched to the nth keyframe
-    packet of the same window; counts that differ raise, so a wrong match cannot pass quietly."""
+    """times in (ss, ss+t) of packets whose SPS differs from the last one seen. Container parsing only (ffmpeg -c copy with
+    trace_headers, packet times from framecrc on the same pass): no decode. Trace "Packet:" lines and framecrc lines are the
+    same packets in the same order; counts that differ raise, so a wrong match cannot pass quietly."""
     lo, span = max(0, ss - 5), t + 10
-    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%s%%+%s" % (lo, span), "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", f], capture_output=True, text=True)
-    keys = [round(float(x.split(",")[0]), 3) for x in r.stdout.split() if "K" in x.split(",")[-1]]
-    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "debug", "-ss", str(lo), "-t", str(span), "-i", f, "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"], capture_output=True, text=True)
-    blocks, cur = [], None
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "debug", "-copyts", "-ss", str(lo), "-t", str(span), "-i", f, "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers", "-f", "framecrc", "-"], capture_output=True, text=True)
+    tb = 1.0
+    times = []
+    for ln in r.stdout.splitlines():
+        if ln.startswith("#tb"):
+            n, d = ln.split(":")[1].split("/")
+            tb = float(n) / float(d)
+        elif ln[:1].isdigit():
+            times.append(round(int(ln.split(",")[2]) * tb, 3))
+    sps, cur = [], None
     for ln in r.stderr.splitlines():
         if "trace_headers" not in ln:
             continue
         body = re.sub(r"^\[[^\]]*\]\s*", "", ln)
-        if body == "Sequence Parameter Set":
+        if body.startswith("Packet:"):
+            sps.append(None)
+            cur = None
+        elif body == "Sequence Parameter Set" and sps:
             cur = []
-            blocks.append(cur)
+            sps[-1] = cur
         elif cur is not None and re.match(r"\d+\s", body):
             cur.append(re.sub(r"^\d+\s+", "", body))
         else:
             cur = None
-    if len(blocks) != len(keys):
-        raise RuntimeError("SPS blocks %d != keyframes %d" % (len(blocks), len(keys)))
-    out = [k for i, k in enumerate(keys) if i and blocks[i] != blocks[i - 1] and ss < k < ss + t]
+    if len(sps) != len(times):
+        raise RuntimeError("trace packets %d != framecrc packets %d" % (len(sps), len(times)))
+    out, last = [], None
+    for tm, x in zip(times, sps):
+        if x is not None:
+            if last is not None and x != last and ss < tm < ss + t:
+                out.append(tm)
+            last = x
     return sorted(set(out))
 
 
