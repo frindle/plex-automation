@@ -224,17 +224,25 @@ def _ff(args, tool="ffmpeg"):
 
 
 def read_packets(path, aidx, t=None, n=None):
-    """[(pts s on the file's clock, payload)] of audio stream aidx: n packets from t, or all; no decoding"""
-    rng = ["-read_intervals", "%.3f%%+#%d" % (t, n)] if t is not None else []
-    d = sx.ffprobe_json(path, "-select_streams", "a:%d" % aidx, "-show_entries", "packet=pts_time,size", *rng)
-    pk = d.get("packets", [])[:n]
-    cp = (["-ss", "%.3f" % t] if t is not None else []) + ["-i", path, "-map", "0:a:%d" % aidx, "-vn", "-sn", "-dn", "-c", "copy"]
-    raw = _ff([*cp, *(["-frames:a", str(n)] if n else []), "-f", "data", "-"])
+    """[(pts s, payload)] of audio stream aidx: n packets from t, or all; no decoding. One ffmpeg run writes
+    the payloads and (framecrc) their sizes, so the two always cover the same packets"""
+    src = (["-ss", "%.3f" % t] if t is not None else []) + ["-i", path]
+    cp = ["-map", "0:a:%d" % aidx, "-vn", "-sn", "-dn", "-c", "copy", *(["-frames:a", str(n)] if n else [])]
+    with tempfile.TemporaryDirectory() as d:
+        fc = os.path.join(d, "fc.txt")
+        raw = _ff([*src, *cp, "-f", "data", "-", *cp, "-f", "framecrc", fc])
+        tb, rows = 1.0, []
+        for ln in open(fc):
+            if ln.startswith("#tb"):
+                a, _, b = ln.split()[-1].partition("/")
+                tb = int(a) / int(b)
+            elif not ln.startswith("#"):
+                f = [x.strip() for x in ln.split(",")]
+                rows.append((int(f[2]) * tb, int(f[4])))
     out, p = [], 0
-    for x in pk:
-        s = int(x["size"])
-        out.append((float(x.get("pts_time") or 0), raw[p:p + s]))
-        p += s
+    for ts, sz in rows:
+        out.append((ts, raw[p:p + sz]))
+        p += sz
     if p != len(raw):
         raise sx.ToolError("packet sizes do not add up to the stream")
     return out
@@ -308,8 +316,8 @@ def rebuild(S, lo, hi):
         want = {t["offs"][i]: S.kept.hashes[t["offs"][i]][1] for i in idx}
         have = {}
         if ds is not None and dcodec == DONOR_CODEC[t["key"]]:
-            n = int((t["dts"][idx[-1]] - t["dts"][idx[0]]) / t["spf_ticks"]) + int(0.5 * t["rate"] / t["spf"]) + 8
-            for _p, data in read_packets(S.repl, ds, max(0.0, t0 - 0.5), n):
+            n = int((t["dts"][idx[-1]] - t["dts"][idx[0]]) / t["spf_ticks"]) + int(3 * t["rate"] / t["spf"]) + 8
+            for _p, data in read_packets(S.repl, ds, max(0.0, t0 - 1.5), n):  # the hash index needs no alignment, so a wide window is free
                 have[(len(data), hash8(data))] = data
         miss = []
         for i in idx:
