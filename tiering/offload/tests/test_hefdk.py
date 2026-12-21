@@ -157,7 +157,7 @@ def _seam_world(monkeypatch, header, silent=False):
         bad = any(f[1][:1] == b"e" for f in frames) and first[:1] != b"H"
         out = array("h")
         for f in frames:
-            out += array("h", [(len(f[1]) + (hist * 37 if bad and silent else 0)) % 9000] * fl)
+            out += array("h", [(len(f[1]) + (hist * 3701 if bad and silent else 0)) % 9000] * fl)
         return out, (["[aac] env_facs_q 255 is invalid"] if bad and not silent else [])
     monkeypatch.setattr(st, "aac_pcm", pcm)
     enc = [(8.0 + i * 1024 / 24000, b"e" + bytes([i % 7 + 1])) for i in range(160)]
@@ -190,8 +190,8 @@ def test_no_clean_frame_within_the_cap_refuses(monkeypatch):
 def test_pcm_agrees_looks_only_at_the_frames_both_decodes_share():
     from array import array
     fl = 4
-    same = array("h", [5, 6, 7, 8] * 10)
-    a = array("h", [1] * 20) + same  # other frames before the shared stretch
-    b = array("h", [900] * 20) + same
+    same = array("h", [5, 6, 7, 8] * 15)
+    a = array("h", [1] * 40) + same  # other frames before the shared stretch
+    b = array("h", [900] * 40) + same
     assert not st.pcm_agrees(a, b, fl)
-    assert st.pcm_agrees(a, b, fl, last=8)
+    assert st.pcm_agrees(a, b, fl, last=15)
