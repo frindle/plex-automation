@@ -1046,15 +1046,20 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         def sound_lost(e):
             """why the file stays local when its audio could not be kept and a rebuild could not encode it
             (the gate let it pass for that audio), else None"""
-            if not sound or mp4:
+            if mp4:
                 return None
             from . import stitch
-            m = stitch.MkvLayout(lib)
+            try:
+                m = stitch.MkvLayout(lib)
+            except Exception:  # noqa: BLE001  # not Matroska: the gate has the say, as before
+                return None
             try:
                 why = stitch.audio_blocker(m.tracks.values())
             finally:
                 m.f.close()
             return why and f"{why}, and its audio was not kept ({e})"
+        if not cut and not mp4 and (why := sound_lost("no keyframe cut")):  # nothing would be kept
+            return Result(False, state, step, why)
         try:
             tap = (subkeep.KeepTap(cut[0], cut[1], kmod.keep_spans(lib, *cut), subkeep.path_for(stub, id)) if mp4
                    else subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id), sound) if subs or sound else None)

@@ -60,6 +60,7 @@ QUICK_ALIGN_S = 20.0     # the audio match tries this much before the gap first 
 QUICK_CONF = 0.6         # ... and keeps it only this clear and confirmed after the gap
 AUX_BLOCK_S = 900.0      # a longer gap gets the other tracks' packets and each chunk's rate as its pieces are built
 AUX_PIECE_S = 300.0      # ... in blocks of whole video chunks, each about this long
+AUX_KEPT_MAX = 64 << 20  # a shorter gap whose kept audio is more than this is built like a long one
 AUX_KEEP = 2             # blocks kept in memory at once
 PRE_ROLL_S = 2.0         # the encode of a block starts this long before it: the encoder has settled by its first packet
 # libx265 sizes its thread pool from libnuma, which a container without CAP_SYS_NICE may not ask (Docker's
@@ -3894,6 +3895,18 @@ def kept_subs(otr, subs, ivs, B):
     return keep, by
 
 
+def unkept_audio(a, otr, kept):
+    """why a live rebuild stops: its gate passed the file for its kept audio, and a track no encoder makes
+    has none (side file missing, damaged or another codec): the stretch would come back mute"""
+    if getattr(a, "at", None) is not None and (why := audio_blocker(t for t in otr if t["number"] not in kept)):
+        return "%s, and the offload's kept audio is missing or unusable" % why
+
+
+def kept_audio_bytes(by):
+    """the side-file bytes of the kept audio (and subtitle) records in kept_subs' intervals"""
+    return sum(x[2].end - x[2].off for iv in by for x in iv if hasattr(x[2], "read"))
+
+
 def place(tr, t, lay, ivt, end_t, tol, data=None, edge=None):
     """interval index for a non-video packet at tick t, or None when the original keeps it outside the gap.
     edge (seam_edges): tracks whose frames are too short for the tick tolerance to tell them apart."""
@@ -4512,6 +4525,10 @@ def plan(a, rep, work):
 
     # ---- per track: choose the replacement track and the strategy
     kept, kept_by = kept_subs(otr, getattr(a, "subs", None), ivs, B)
+    if why := unkept_audio(a, otr, kept):
+        raise Refuse(why)
+    if not long_gap and kept_audio_bytes(kept_by) > AUX_KEPT_MAX:
+        long_gap = True  # its blocks are read from the side file piece by piece, not all held at once
     rsel, used = {}, {2: set(), 17: set()}
     for t in otr:
         ty = t["type"]

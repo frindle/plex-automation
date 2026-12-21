@@ -220,3 +220,31 @@ def test_a_file_whose_audio_could_not_be_kept_stays_local_only_when_no_encoder_m
         assert e.offload().ok  # a rebuild can encode it
     finally:
         e.db.close()
+
+
+@needs_punch
+def test_a_file_with_no_keyframe_cut_and_audio_no_encoder_makes_stays_local(tmp_path, monkeypatch):
+    from tiering.offload import ops
+    monkeypatch.setattr(ops, "seam_cut", lambda *a: None)  # nothing would be kept
+    e = _env(tmp_path / "a", acodec=b"A_VORBIS")
+    try:
+        r = e.offload()
+        assert not r.ok and "A_VORBIS" in r.reason
+    finally:
+        e.db.close()
+    e = _env(tmp_path / "b", acodec=b"A_AC3")
+    try:
+        assert e.offload().ok  # a rebuild can encode it
+    finally:
+        e.db.close()
+
+
+def test_a_live_rebuild_without_its_kept_audio_refuses_and_a_short_gap_of_much_audio_is_built_as_a_long_one():
+    otr = [dict(number=1, type=1, codec="V_MPEGH/ISO/HEVC"), dict(number=2, type=2, codec="A_VORBIS"),
+           dict(number=3, type=2, codec="A_AC3")]
+    live, cli = SimpleNamespace(at=5), SimpleNamespace()
+    assert "A_VORBIS" in sx.unkept_audio(live, otr, set())
+    assert sx.unkept_audio(live, otr, {2}) is None and sx.unkept_audio(cli, otr, set()) is None
+    sp = subkeep.Span("p", 0, 10, {2: "A_VORBIS"})
+    sp.end = 10 + sx.AUX_KEPT_MAX + 1
+    assert sx.kept_audio_bytes([[], [(0, 0, sp, None), (5, 1, b"sub", 9)]]) == sx.AUX_KEPT_MAX + 1
