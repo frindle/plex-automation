@@ -63,7 +63,7 @@ class FakeRescue:
         hi = min(lo + self.cs, self.row["size"] - self.row["tail_len"])
         return lo, hi + self.cs // 2 if self.straddle else hi
 
-    def take(self, idx, rest=False):
+    def take(self, idx, rest=False, more=()):
         self.taken = idx
         return True
 
@@ -1249,7 +1249,7 @@ class WideRescue(FakeRescue):
         lo, hi = super().span()
         return lo, min(hi + self.cs, self.row["size"] - self.row["tail_len"])
 
-    def take(self, idx, rest=False):
+    def take(self, idx, rest=False, more=()):
         self.taken_ev.set()
         return super().take(idx)
 
@@ -1561,6 +1561,88 @@ def test_a_chunk_the_twin_still_has_does_not_count_against_the_release():
     assert ProbeReader(lambda path, k: "wrong").gone(paths=("/r/a", "/r/b"))  # gone from both copies
 
 
+class RunReader:
+    """n chunks of 1 KiB: those in `dead` read as zeros from every copy, those in `down` fail; those in
+    `hang` wait for `go` (set when the test ends)"""
+
+    def __init__(self, n, dead, down=(), hang=()):
+        self.n, self.dead, self.down, self.hang = n, set(dead), set(down), set(hang)
+        self.data = os.urandom(n * KIB)
+        self.digests = [blake3.blake3(self.data[k * KIB:(k + 1) * KIB]).digest() for k in range(n)]
+        self.calls, self.lock, self.go = [], threading.Lock(), threading.Event()
+
+    def read_range(self, path, off, n):
+        k = off // KIB
+        with self.lock:
+            self.calls.append(k)
+        if k in self.hang:
+            self.go.wait(5)
+        if k in self.down:
+            raise ConnectionError("articles missing")
+        return bytes(n) if k in self.dead else self.data[off:off + n]
+
+    def run(self, idx, skip=(), seen=None):
+        return ops._dead_run(self, ["/r/a"], idx, self.n, set(skip), 0, self.n * KIB, KIB, self.digests,
+                             {} if seen is None else seen)
+
+
+def test_run_steps_double_until_an_end_is_found_then_spread_between():
+    assert ops._run_steps(0, None) == [1, 2, 4, 8]
+    assert ops._run_steps(8, None) == [16, 32, 64, 128]
+    assert ops._run_steps(256, None) == [ops.RUN_MAX]
+    assert ops._run_steps(8, 16) == [9, 11, 12, 14]
+    assert ops._run_steps(2, 4) == [3]
+
+
+def test_the_lost_run_around_a_gone_chunk_is_found_each_way_in_a_few_reads():
+    rd = RunReader(600, range(170, 197))  # 12-21 f3: 27 chunks lost, one in the middle found first
+    assert rd.run(183) == set(range(170, 197)) - {183}
+    assert len(rd.calls) <= 30 and len(set(rd.calls)) == len(rd.calls)  # each chunk read once
+
+
+def test_a_run_ends_at_a_local_chunk_the_file_edge_a_failed_read_or_a_probed_right_one():
+    rd = RunReader(40, range(40), down={14})
+    assert rd.run(10, skip={5}) == {6, 7, 8, 9, 11, 12, 13}
+    assert 5 not in rd.calls
+    assert rd.run(1, skip={5}) == {0, 2, 3, 4}
+    rd.calls.clear()
+    assert rd.run(20, skip={18}, seen={22: "right"}) == {19, 21}
+    assert sorted(rd.calls) == [19, 21]
+
+
+def test_a_lone_gone_chunk_has_no_run_and_costs_one_round_of_reads():
+    rd = RunReader(40, {10})
+    assert rd.run(10) == set() and len(rd.calls) <= 2 * ops.PROBE_FETCHES  # both sides read at once
+    rd.calls.clear()
+    assert rd.run(10, seen={9: "right", 11: "right"}) == set() and rd.calls == []  # the probe's reads count
+
+
+def test_the_run_search_keeps_what_it_knows_at_its_time_cap(monkeypatch):
+    monkeypatch.setattr(ops, "RUN_S", 0.3)
+    rd = RunReader(40, range(40), hang=set(range(40)) - {9, 11, 12})
+    try:
+        assert rd.run(10) == {9, 11, 12}
+    finally:
+        rd.go.set()
+
+
+def test_a_copy_the_hedge_read_wrong_is_not_read_again():
+    reads = []
+
+    class R:
+        def read_range(self, path, off, n):
+            reads.append(path)
+            return bytes(n)
+
+        def read_articles(self, path, off, n):
+            return bytes(n)
+    src = ops._Sources(["/r/a", "/r/b"])
+    src.wrong.add(("/r/b", 0))  # the hedge, started on the twin, found it wrong
+    with pytest.raises(ops.ChunkMismatch):
+        ops._fetch_chunk(R(), src, 0, KIB, b"x" * 32, 5.0)
+    assert reads == ["/r/a"] and src.all_wrong(0) and not src.all_wrong(KIB)
+
+
 @pytest.mark.parametrize("wrong,rest,gone", [({1, 2, 4}, "down", True), ({1, 2}, "down", False),
                                              ({1, 2, 4}, "short", True), ({1, 2, 4, 5}, "right", True),
                                              ({1, 2, 4}, "right", False)])
@@ -1643,7 +1725,7 @@ class RestRescue(FakeRescue):
             return {self.taken}
         return set(range(self.taken, self.n - 1 if self._waits() else self.n))
 
-    def take(self, idx, rest=False):
+    def take(self, idx, rest=False, more=()):
         self.takes.append((idx, rest))
         return True if len(self.takes) > 1 else super().take(idx)
 
@@ -1692,6 +1774,48 @@ def test_one_gone_chunk_of_a_release_that_is_still_there_is_rebuilt_alone(big):
     end = fake.row["size"] - fake.row["tail_len"]
     assert sorted(o for o, _n in reader.calls if lo < o < end) == sorted(
         _probes(fake) + [lo + k * fake.cs for k in range(1, 8)])
+
+
+class SpanReader(FakeReader):
+    """the chunks over [lo, hi) read wrong from every copy, articles too"""
+
+    def __init__(self, data, lo, hi):
+        super().__init__(data)
+        self.lo, self.hi = lo, hi
+
+    def read_range(self, remote_path, offset, length):
+        b = super().read_range(remote_path, offset, length)
+        return bytes(length) if offset < self.hi and self.lo < offset + length else b
+
+
+class RunRescue(RestRescue):
+    """a RestRescue that also takes the run the fill found with the chunk (the chunks after it)"""
+
+    more: set = set()
+
+    def take(self, idx, rest=False, more=()):
+        if not self.takes:
+            self.more = set(more)
+        return super().take(idx, rest)
+
+    def _mine(self):
+        return super()._mine() | (self.more if self.taken is not None else set())
+
+    def span(self):
+        lo, hi = super().span()
+        return lo, hi + len(self.more) * self.cs
+
+
+def test_a_lost_run_of_a_release_that_is_still_there_is_taken_as_one_stretch(big):
+    row, cs = st.get(big.db, ID), 4 * MIB
+    lo = row["head_len"] + 2 * cs
+    reader = SpanReader(big.data, lo, lo + 3 * cs)  # chunks 2, 3 and 4 of 8
+    fake = RunRescue()
+    r = big.promote(reader, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    assert fake.takes == [(2, False)] and fake.more == {3, 4}  # one take, no chunk-by-chunk growth
+    assert fake.span() == (lo, lo + 3 * cs)
+    assert big.read_lib() == big.data[:lo] + b"\x5a" * (3 * cs) + big.data[lo + 3 * cs:]
 
 
 def test_a_release_found_gone_is_not_probed_again(big, monkeypatch):
@@ -1752,6 +1876,18 @@ def test_the_rest_stretch_takes_in_a_stretch_that_still_waits(stub):
         r.close()
     assert ls.applied(stub.path, ID) == [(KIB, 13 * KIB)]
     assert _net(stub.fpath)[1] == set()
+
+
+def test_a_run_found_around_a_gone_chunk_is_one_stretch(stub):
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4, more={5, 6, 13})  # 13 lies past the last cue: no stretch can hold it
+        assert len(r._jobs) == 1 and r.owned() == {4, 5, 6, 7}
+        r.seen(set(range(14)) - {4, 5, 6, 7})
+        _wait(r)
+    finally:
+        r.close()
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 9 * KIB)]
 
 
 def _held_build():

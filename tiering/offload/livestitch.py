@@ -571,7 +571,7 @@ class Rescue:
             self._start()
 
     # ---- what the fill asks
-    def take(self, idx, rest=False) -> bool:
+    def take(self, idx, rest=False, more=()) -> bool:
         try:
             self._vcues()  # read once, outside the lock
         except Exception as e:  # noqa: BLE001  # no cues to cut at: the file fails as before
@@ -593,6 +593,12 @@ class Rescue:
                     new, group = self._group(self._rest(idx))
                 except RescueError as e:
                     log.info("live stitch of %s: no stretch for the rest at chunk %d (%s); the chunk alone",
+                             self.id[:8], idx, e)
+            if new is None and more:  # the lost run around it (ops._dead_run): one stretch for all of it
+                try:
+                    new, group = self._group({idx} | (set(more) & self._rest(idx)))
+                except RescueError as e:
+                    log.info("live stitch of %s: no stretch for the run at chunk %d (%s); the chunk alone",
                              self.id[:8], idx, e)
             if new is None:
                 try:

@@ -126,6 +126,8 @@ PROBE_S = 15.0  # a probe read still out after this long counts as unknown
 PROBE_BLIND_X = 3  # a probe that has told nothing yet is waited for this many times PROBE_S
 PROBE_AGAIN_S = 120.0  # after a probe found the release there, the next waits this long: a short lost stretch
 # comes back wrong chunk by chunk, and a probe for each would hold the fill (and the rebuild's chunks) up
+RUN_MAX = 512  # chunks (2 GiB at 4 MiB) a lost run is looked for each way (_dead_run); past it the fill finds the rest
+RUN_S = 15.0  # the run search's time; what it knows by then is taken
 _sleep = time.sleep  # tests patch these two
 _mono = time.monotonic
 
@@ -2076,6 +2078,13 @@ class _Sources:
         self._extra = []  # the torrent: after the Usenet copies (before them once lead_extra), never demoted or hedged to
         self._lead = False
         self._lock = threading.Lock()
+        self.wrong = set()  # (path, off): this promote read the chunk wrong from that copy, re-reads and all
+
+    def all_wrong(self, off) -> bool:
+        """every Usenet copy read the chunk at off wrong already"""
+        with self._lock:
+            paths = list(self._paths)
+        return bool(paths) and all((p, off) in self.wrong for p in paths)
 
     def __len__(self):
         return len(self._paths)
@@ -2134,6 +2143,11 @@ def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_firs
     err = None  # the Usenet copies' error: what is raised when the torrent has not got it yet either
     for i, path in enumerate(order):
         last = i == len(order) - 1
+        if (path, off) in src.wrong:  # the other read of this chunk (a hedge) found this copy wrong: not read again
+            err = ChunkMismatch(off)
+            if last:
+                raise err
+            continue
         if not _is_torrent(path):
             budget = retry_s if i >= n_real - 1 else switch  # the last Usenet copy keeps all its time
         elif n_real:
@@ -2145,6 +2159,8 @@ def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_firs
         except _Aborted:
             raise
         except Exception as e:
+            if isinstance(e, ChunkMismatch) and not _is_torrent(path):
+                src.wrong.add((path, off))
             if not _is_torrent(path) and not isinstance(err, ChunkMismatch):
                 err = e  # a mismatch (the chunk is gone) outranks a fetch error
             if last:
@@ -2311,12 +2327,12 @@ def _probe_chunk(reader, paths, off, n, digest) -> str:
     return "wrong" if wrong else "unknown"
 
 
-def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None) -> bool:
+def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None, seen=None) -> bool:
     """Is the whole release gone? Asked when a chunk no copy has is about to go to the live stitch:
     a gone release is rebuilt as one stretch from here on, where finding its chunks one by one
     (each after its re-reads) would never let the rebuild start. `picks` (_probe_picks) are read
     once each, PROBE_FETCHES at a time; `tick()` is called while reads are out (the fill's wait
-    lines). Fewer than 3 chunks to probe say nothing."""
+    lines). Fewer than 3 chunks to probe say nothing. `seen` (a dict) gets each pick's verdict."""
     if len(picks) < 3:
         return False
     pool = ThreadPoolExecutor(max_workers=PROBE_FETCHES, thread_name_prefix="promote-probe")
@@ -2339,6 +2355,8 @@ def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None
         got = [f.result() if f.done() else "unknown" for f in futs]
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    if seen is not None:
+        seen.update(zip(picks, got))
     right, wrong = got.count("right"), got.count("wrong")
     gone = _gone(right, wrong)
     if not right and not wrong:
@@ -2347,6 +2365,72 @@ def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None
                 wrong, len(got) - right - wrong, "the release is gone" if gone else "nothing could be told" if gone is None
                 else "the release is still there")
     return gone
+
+
+def _run_steps(lo, hi) -> list:
+    """the next distances from the gone chunk to read on one side, lo the farthest known wrong and hi
+    the nearest known not (None: no end found yet): doubling past lo (1, 2, 4, 8, then 16 ...) up to
+    RUN_MAX, or up to PROBE_FETCHES spread between lo and hi"""
+    if hi is None:
+        return sorted({min(RUN_MAX, (lo or 1) * 2 ** (i + bool(lo))) for i in range(PROBE_FETCHES)})
+    m = min(PROBE_FETCHES, hi - lo - 1)
+    return sorted({lo + (hi - lo) * j // (m + 1) for j in range(1, m + 1)})
+
+
+def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, tick=None) -> set:
+    """The chunks next to gone chunk idx, each way, that read wrong from every copy too, so a lost
+    stretch of a release that is still there is taken in one go. Taken chunk by chunk, each wanted
+    the chunk after it (the rebuild's look-ahead), lost as well (12-21 f3: 27 chunks found over 70 s
+    while a player's read waited 142 s). Doubling distances find each end, then spread reads close
+    in on it, PROBE_FETCHES a side at a time. A chunk in `skip` (local, a rebuild's), out of range,
+    right or unknown ends a run; unread chunks between two wrong reads count as wrong. `seen`: verdicts
+    read already (the probe's), and the new ones go in. RUN_S caps it: what is known by then is taken."""
+    def verdict(c):
+        return "end" if not 0 <= c < n_chunks or c in skip else seen.get(c)
+
+    ends, lim = {}, {}
+    for d in (1, -1):
+        k = 1
+        while k <= RUN_MAX and verdict(idx + d * k) in (None, "wrong"):
+            k += 1
+        ends[d], lim[d] = [0, None], k  # [farthest wrong, nearest not], in chunks from idx; lim: a known end
+    pool = ThreadPoolExecutor(max_workers=2 * PROBE_FETCHES, thread_name_prefix="promote-run")
+    until = _mono() + RUN_S
+    try:
+        while _mono() < until:
+            steps = {d: sorted({min(k, lim[d]) for k in _run_steps(*e)}) for d, e in ends.items()
+                     if e[0] < RUN_MAX and (e[1] is None or e[1] - e[0] > 1)}
+            if not steps:
+                break
+            ask = {idx + d * k for d, ks in steps.items() for k in ks if verdict(idx + d * k) is None}
+            futs = {pool.submit(_probe_chunk, reader, paths, start + c * chunk_size,
+                                min(chunk_size, end - (start + c * chunk_size)), digests[c]): c for c in ask}
+            out = set(futs)
+            while out and _mono() < until:
+                _done, out = _wait_futures(out, timeout=min(1.0, max(0.0, until - _mono())))
+                if out and tick is not None:
+                    tick()
+            for f, c in futs.items():
+                if f.done():
+                    seen[c] = f.result() if f.exception() is None else "unknown"
+            for d, ks in steps.items():
+                e = ends[d]
+                for k in ks:
+                    v = verdict(idx + d * k)
+                    if v is None:
+                        break  # still out at RUN_S: nothing past it is known
+                    if v == "wrong":
+                        e[0] = max(e[0], k)
+                    else:
+                        e[1] = k
+                        break
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    run = {idx + d * j for d, (lo, _hi) in ends.items() for j in range(1, lo + 1)}
+    if run:
+        log.warning("chunks %d to %d around a gone one read wrong from every copy: rebuilt with it",
+                    idx - ends[-1][0], idx + ends[1][0])
+    return run
 
 
 def recheck_chunk_verdict(row, reader, offset, manifest_dir, pauses=(0.0,)) -> str:
@@ -2476,6 +2560,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         last_wait = 0.0
         gone = False  # the release is gone (_probe_gone said so once): a stretch for all the rest
         probe_after = 0.0  # no probe before this (_mono()): the last one found the release there
+        seen = {}  # chunk index: what a probe or run search read of it ("right", "wrong", "unknown")
         # chunk -> when a read of it last came back with wrong bytes: its re-reads are under way. Players
         # are kept waiting meanwhile (wait lines): after TIERFS_FILL_STALL_S of no listing they read
         # the remote instead, and a stretch gone from Usenet then reaches them as zeros, or a test's
@@ -2664,7 +2749,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 try:
                     data = fut.result()
                 except Exception as e:
-                    if idx in busy.values():  # its hedge is still out: that one decides
+                    if idx in busy.values() and not (isinstance(e, ChunkMismatch) and src.all_wrong(off)):
+                        # its hedge is still out, with a copy not read wrong yet: that one decides
                         log.warning("chunk at %d: %s from one copy; waiting for the other",
                                     off, type(e).__name__)
                         continue
@@ -2688,14 +2774,18 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                 # stretch PROBE_AGAIN_S after the release was found there, until it is "gone")
                                 gone = _probe_gone(reader, [p for p in src.order() if not _is_torrent(p)], _probe_picks(
                                     idx, n_chunks, done | resc.owned() | set(busy.values())),
-                                    start, end, chunk_size, digests, wait_line)
+                                    start, end, chunk_size, digests, wait_line, seen)
                                 if gone is None:  # every read came back unknown: the next gone chunk asks again
                                     probe_after = 0.0
                                 elif not gone:
                                     probe_after = _mono() + PROBE_AGAIN_S
+                            run = set()
+                            if not gone and idx not in resc.owned():  # the lost run around it, in one stretch
+                                run = _dead_run(reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks,
+                                                done | resc.owned(), start, end, chunk_size, digests, seen, wait_line)
                             if gone:
                                 resc.seen(done)  # the rest is every chunk that is not local now
-                            if resc.take(idx, rest=gone):
+                            if resc.take(idx, rest=gone, more=run):
                                 # no copy has it: the live stitch rebuilds the stretch around it
                                 log.warning("chunk at %d is gone from every copy; rebuilding its stretch", off)
                                 owned = resc.owned()
