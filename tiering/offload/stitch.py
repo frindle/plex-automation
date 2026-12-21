@@ -31,6 +31,8 @@ import json
 import math
 import os
 import re
+import resource
+import shutil
 import statistics
 import struct
 import subprocess
@@ -3033,6 +3035,40 @@ def run(cmd, check=True, timeout=None):
     return r
 
 
+AUDIO_MEM_B = 2 << 30  # address-space cap of one CPU audio ffmpeg; sized from the lab's peak with headroom
+AUDIO_TIMEOUT_S = (300, 30)  # seconds + per media second: niced at 19 on a busy box an encode is slow, not hung
+_audio_lock = threading.Lock()  # one CPU audio ffmpeg per process, so several tracks load one core at most
+
+
+def _audio_limits():
+    os.nice(19)
+    resource.setrlimit(resource.RLIMIT_AS, (AUDIO_MEM_B, AUDIO_MEM_B))
+
+
+def audio_cmd(cmd):
+    """cmd (ffmpeg ... -i X ... out) limited to one thread for decode, filters and encode, at idle IO priority"""
+    c = list(cmd)
+    i = c.index("-i")
+    c[i:i] = ["-threads", "1", "-filter_threads", "1"]  # before -i: the decoder's threads
+    m = c.index("-map")
+    c[m:m] = ["-threads", "1"]  # among the output's options: the encoder's
+    return (["ionice", "-c", "3"] if shutil.which("ionice") else []) + c
+
+
+def audio_run(cmd, timeout=None, check=True):
+    """run an audio-only ffmpeg (-vn, an explicit -map) on the CPU: lowest priority, one thread, memory capped,
+    never beside another. Video never goes through here (it encodes on the GPU)"""
+    assert "-map" in cmd and "-vn" in cmd, "audio_run is for audio-only commands"
+    with _audio_lock:
+        try:
+            r = subprocess.run(audio_cmd(cmd), capture_output=True, timeout=timeout, preexec_fn=_audio_limits)
+        except subprocess.TimeoutExpired:
+            raise ToolError("%s still running after %d s" % (cmd[0], timeout)) from None
+    if check and r.returncode:
+        raise ToolError("%s failed: %s" % (cmd[0], r.stderr[-400:].decode("utf-8", "replace")))
+    return r
+
+
 def ffprobe_json(path, *args):
     return json.loads(run(["ffprobe", "-v", "error", *args, "-of", "json", path]).stdout or b"{}")
 
@@ -3072,8 +3108,9 @@ def envelope(path, start, dur, track=0, rate=1000):
     pad = 0
     if start < 0:
         pad, dur, start = int(-start * rate), dur + start, 0.0
-    r = run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % start, "-t", "%.3f" % dur, "-i", path,
-             "-map", "0:a:%d" % track, "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"])
+    r = audio_run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % start, "-t", "%.3f" % dur, "-i", path,
+                   "-map", "0:a:%d" % track, "-vn", "-sn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"],
+                   timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
     a = array("h")
     a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
     if sys.byteorder == "big":
@@ -4641,7 +4678,11 @@ def plan(a, rep, work):
 
     def timed(cmd):  # encodes of one chunk's intervals run side by side (enc_intervals): their seconds add up
         t = time.time()
-        run(cmd, timeout=ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * float(cmd[cmd.index("-t") + 1]) if "-t" in cmd else None)
+        dur = float(cmd[cmd.index("-t") + 1]) if "-t" in cmd else None
+        if "-vn" in cmd:  # audio and text: the CPU, one at a time and niced
+            audio_run(cmd, timeout=None if dur is None else AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
+        else:
+            run(cmd, timeout=None if dur is None else ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * dur)
         with clock_lock:
             clock["enc_wall"] += time.time() - t
 
