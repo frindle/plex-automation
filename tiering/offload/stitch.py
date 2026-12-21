@@ -5211,7 +5211,7 @@ def plan(a, rep, work):
     ps_est = 250
     vpk = None
     rate_info = {}
-    chunks = []
+    chunks, tight = [], []  # tight: the encode branch fills it; a copied video has none
     if strat[vtn]["strategy"] == "copy":
         over = copy_overflow(ivs, vtn, copy_pk[vtn], aux_by)
         if over:
