@@ -305,7 +305,7 @@ def test_entry_info_detects_he_aac_v1_v2_and_implicit_sbr():
     assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 2))}, 2, 48000)["key"] == "aac"
     assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 7, 2))}, 2, 22050) is None  # a half-rate LC may still hide SBR
     assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(5, 7, 2, 4))[:-2]}, 2, 44100) is None  # a cut config
-    assert ma.SPF["heaac"] == 2048 and "heaac" not in ma.PROVEN and "eac3" not in ma.PROVEN  # off: lab 2951 he1-other gap audio uncorrelated (SNR -3 dB)
+    assert ma.SPF["heaac"] == 2048 and "heaac" not in ma.PROVEN and "eac3" in ma.PROVEN  # heaac off: lab 2951 he1-other gap audio uncorrelated (SNR -3 dB)
 
 
 def _he_track(n=400, ch=2, size=200):
