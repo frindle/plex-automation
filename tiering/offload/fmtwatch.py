@@ -74,10 +74,10 @@ def format_key(path) -> str:
         getattr(getattr(m, "f", None), "close", lambda: None)()
 
 
-def refused(path, blockers):
+def refused(path, blockers, key=None):
     """(key, why): why is the gate's format reason, or None when the file is handled. A transient refusal raises
     OSError so the file is looked at again next pass instead of marking its key seen without an answer."""
-    key = format_key(path)
+    key = key or format_key(path)
     why = blockers(path)
     if why and why.startswith(TRANSIENT):
         raise OSError(why)
@@ -102,7 +102,9 @@ def run(db, state, rows, path_of, blockers, alert, apply=True):
             break
         reads += 1
         try:
-            key, why = refused(p, blockers)
+            key = format_key(p)
+            # the gate reads deep into a file (an MP4's NAL scan): asked only for a key not seen yet, after the silent seeding
+            why = refused(p, blockers, key)[1] if seeded and key not in seen else None
         except OSError:
             continue  # retried next pass
         except Exception as e:  # noqa: BLE001  # one odd file must not stop the pass
