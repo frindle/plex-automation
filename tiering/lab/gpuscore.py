@@ -236,6 +236,7 @@ def score_split(a, b, ss, t, ss_b=None, geo=None, **kw):
                                extra=("-noaccurate_seek",) if na else (), **kw)
         cpu_s += c
         rc, tail = rc or r, tail or e
+        info.setdefault("seg", []).append((lo, sk, hi, len(fr), fr[0][0] if fr else None, fr[-1][0] if fr else None, i["reconfigs"]))
         for f in fr:
             if not lo - 1e-6 <= f[0] < hi - 1e-6:
                 continue
