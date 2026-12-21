@@ -3246,18 +3246,29 @@ def audio_cmd(cmd):
     return (["ionice", "-c", "3"] if shutil.which("ionice") else []) + c
 
 
+def _bounded(cmd, name, timeout, check):
+    with _audio_lock:
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=timeout, preexec_fn=_audio_limits)
+        except subprocess.TimeoutExpired:
+            raise ToolError("%s still running after %d s" % (name, timeout)) from None
+    if check and r.returncode:
+        raise ToolError("%s failed: %s" % (name, r.stderr[-400:].decode("utf-8", "replace")))
+    return r
+
+
 def audio_run(cmd, timeout=None, check=True):
     """run an audio-only ffmpeg (-vn, an explicit -map) on the CPU: lowest priority, one thread, memory capped,
     never beside another. Video never goes through here (it encodes on the GPU)"""
     assert "-map" in cmd and "-vn" in cmd, "audio_run is for audio-only commands"
-    with _audio_lock:
-        try:
-            r = subprocess.run(audio_cmd(cmd), capture_output=True, timeout=timeout, preexec_fn=_audio_limits)
-        except subprocess.TimeoutExpired:
-            raise ToolError("%s still running after %d s" % (cmd[0], timeout)) from None
-    if check and r.returncode:
-        raise ToolError("%s failed: %s" % (cmd[0], r.stderr[-400:].decode("utf-8", "replace")))
-    return r
+    return _bounded(audio_cmd(cmd), cmd[0], timeout, check)
+
+
+def fdk_cmd(profile, bps, wav, out, vbr=False):
+    """fdkaac's command: ADTS out, the profile's own dual-rate SBR, one bitrate (or VBR level 3). fdkaac has one thread;
+    the limits (nice 19, one core, memory cap) come from _bounded"""
+    return (["ionice", "-c", "3"] if shutil.which("ionice") else []) + [
+        "fdkaac", "-S", "-p", str(profile), "-s", "2"] + (["-m", "3"] if vbr else ["-b", str(bps)]) + ["-f", "2", "-o", out, wav]
 
 
 def ffprobe_json(path, *args):
@@ -3636,6 +3647,9 @@ def enc_opts(t, run_=None):
     want = private_key(t, t.get("private") or b"")
     if enc is None:
         return None, "no encoder for audio %s" % ("%s/%s" % (t["codec"], t.get("bits")) if t["codec"].startswith("A_PCM/") else t["codec"])
+    if fdk_profile(t):  # SBR/PS: fdkaac makes real HE-AAC, or nothing (an LC core in its place errors at the switch back)
+        info, why = fdk_info(t, run_)
+        return ([], None) if info else (None, why)
     c = canon(t["codec"])
     base = {"A_AAC": ["-profile:a", "aac_low"], "A_ALAC": ["-sample_fmt", "s32p" if (t.get("bits") or 16) > 16 else "s16p"]}.get(c, [])
     if c == "A_MS/ACM" and acm_fmt(t):
@@ -3668,6 +3682,116 @@ def enc_opts(t, run_=None):
             return _PROBED[key]
     _PROBED[key] = (None, why)
     return _PROBED[key]
+
+
+FDK_LAYOUT = {1: "mono", 2: "stereo", 3: "3.0", 4: "4.0", 5: "5.0", 6: "5.1"}  # the layouts fdkaac maps from a WAV's mask
+
+
+def fdk_profile(t):
+    """fdkaac's -p (5 SBR, 29 SBR+PS) for an AAC track whose original has an SBR/PS extension, else None"""
+    p = t.get("private") or b""
+    if canon(t["codec"]) != "A_AAC" or not aac_core(t)[1]:
+        return None
+    a = asc_info(p)
+    return 29 if (p and p[0] >> 3 == 29) or (a and a[2] == 1 and t["ch"] == 2) else 5
+
+
+def adts_frames(b):
+    """[(raw frame, (object type, rate, channel configuration))] of an ADTS stream; ValueError when it is not one"""
+    out, i = [], 0
+    while i + 7 <= len(b):
+        if b[i] != 0xFF or b[i + 1] & 0xF0 != 0xF0:
+            raise ValueError("lost ADTS sync at %d" % i)
+        sfi, n = (b[i + 2] >> 2) & 15, ((b[i + 3] & 3) << 11) | (b[i + 4] << 3) | (b[i + 5] >> 5)
+        hdr = 7 if b[i + 1] & 1 else 9
+        if sfi >= len(AAC_RATES) or n < hdr or i + n > len(b):
+            break  # a cut last frame is dropped
+        out.append((bytes(b[i + hdr:i + n]), ((b[i + 2] >> 6) + 1, AAC_RATES[sfi], ((b[i + 2] & 1) << 2) | (b[i + 3] >> 6))))
+        i += n
+    return out
+
+
+def fdk_wav_cmd(src, idx, ss, dur, t, wav):
+    """ffmpeg's command that decodes `dur` s of stream idx from `ss` to the WAV fdkaac takes: the SBR output rate, 16 bit,
+    the standard layout of that many channels"""
+    return ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", src, "-strict", "-2",
+            "-map", "0:a:%d" % idx, "-vn", "-sn", "-ar", str(aac_core(t)[1]), "-ac", str(t["ch"]),
+            "-af", "aformat=channel_layouts=%s" % FDK_LAYOUT[t["ch"]], "-c:a", "pcm_s16le", "-f", "wav", wav]
+
+
+def fdk_info(t, run_=None):
+    """(fdkaac settings for AAC track t with an SBR/PS extension, why not): {"profile", "delay_ms"}. A one second WAV with a click
+    on each channel at its own time goes through fdkaac and ffmpeg's decoder: the ADTS must name the original's
+    object type, core rate and channels (what the rebuilt packets sit under), every click must come back on its own
+    channel, and the encoder-plus-decoder delay it shows is what the packets' times are moved by. ADTS carries no
+    AudioSpecificConfig, so there is no signalling mode to pick: fdkaac's -S is its progress output."""
+    prof = fdk_profile(t)
+    if prof is None:
+        return None, None
+    key = ("fdk", prof, aac_core(t), t["ch"], t.get("private"))
+    if key in _PROBED:
+        return _PROBED[key]
+    r_ = run_ or audio_run
+    ch, orate = t["ch"], aac_core(t)[1]
+    want = private_key(t, t.get("private") or b"")
+
+    def fail(why):
+        _PROBED[key] = (None, why)
+        return _PROBED[key]
+    if not shutil.which("fdkaac"):
+        return fail("HE-AAC needs fdkaac, which is not installed")
+    if ch not in FDK_LAYOUT or not orate:
+        return fail("HE-AAC with %d channels: no fdkaac layout" % ch)
+    expr = "|".join("eq(n,%d)*20000" % (orate * (c + 1) // 10) for c in range(ch))
+    with tempfile.TemporaryDirectory() as d:
+        wav, aac, pcm = (os.path.join(d, x) for x in ("p.wav", "p.aac", "p.pcm"))
+        try:
+            r_(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                "aevalsrc=exprs=%s:s=%d:d=1:c=%s" % (expr, orate, FDK_LAYOUT[ch]), "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le",
+                "-f", "wav", wav], timeout=60)
+            _bounded(fdk_cmd(prof, min(max(24000 * ch, 32000), 192000), wav, aac), "fdkaac", 60, True)
+            fr = adts_frames(open(aac, "rb").read())
+            r_(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "aac", "-i", aac, "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le",
+                "-ar", str(orate), "-f", "s16le", pcm], timeout=60)
+            a = array("h")
+            a.frombytes(open(pcm, "rb").read())
+        except (ToolError, OSError, ValueError) as e:
+            return fail("fdkaac cannot encode here (%s)" % str(e)[-120:].replace("\n", " "))
+    if not fr or want is None or fr[0][1] != want:
+        return fail("fdkaac writes %s, the track has %s" % (fr[0][1] if fr else None, want))
+    ent = len(a) // ch
+    pos = [max(range(c, ch * ent, ch), key=lambda i: abs(a[i])) // ch for c in range(ch)]
+    dl = [p - orate * (c + 1) // 10 for c, p in enumerate(pos)]
+    lfe = 3 if ch == 6 else -1  # a 120 Hz channel smears its click
+    if any(abs(x - dl[0]) > orate // 200 for c, x in enumerate(dl) if c != lfe) or not 0 <= dl[0] < orate // 4:
+        return fail("fdkaac's channels do not come back where they went in (delays %s samples)" % dl)
+    _PROBED[key] = ({"profile": prof, "delay_ms": round(dl[0] * 1000 / orate)}, None)
+    return _PROBED[key]
+
+
+def fdk_encode(t, src, idx, ss, dur, bps, tmpdir):
+    """[(seconds, frame, seconds long)] of `dur` s of stream idx from `ss` encoded as HE-AAC track t, each packet at the time
+    its content plays at (the encoder's and the decoder's delay taken off); whole milliseconds, as ffmpeg writes them, so
+    the block encodes of a long gap agree on a packet's time"""
+    info, why = fdk_info(t)
+    if why or info is None:
+        raise ToolError(why or "no fdkaac settings")
+    wav, aac = os.path.join(tmpdir, "f.wav"), os.path.join(tmpdir, "f.aac")
+    audio_run(fdk_wav_cmd(src, idx, ss, dur, t, wav), timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
+    core, ch = aac_core(t)[0], t["ch"]
+    # an HE-AAC rate the encoder takes: about the original's, within what a layout can carry
+    bps = int(min(max(bps, 16000 * ch), 80000 * ch)) if bps else 24000 * ch
+    for vbr in (False, True):  # a bitrate the layout does not take: the encoder's own VBR level
+        r = _bounded(fdk_cmd(info["profile"], bps, wav, aac, vbr), "fdkaac", AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur, False)
+        if not r.returncode:
+            break
+    else:
+        raise ToolError("fdkaac failed: %s" % r.stderr[-300:].decode("utf-8", "replace"))
+    out = []
+    for k, (data, _key) in enumerate(adts_frames(open(aac, "rb").read())):
+        ms = (2 * k * 1024 * 1000 + core) // (2 * core) - info["delay_ms"]  # round half up: block encodes shifted by whole frames agree
+        out.append((ms / 1000, data, 1024 / core))
+    return out
 
 
 def audio_blocker(t):
@@ -4388,8 +4512,8 @@ def loses_text(kind, t, prof, v=None, hdr=None):
             out.append("encode: DTS-HD / DTS:X extension -> DTS core only")
         if t["codec"] in LOSSLESS:
             out.append("encode: lossless stream re-encoded (not the master's samples)")
-        if canon(t["codec"]) == "A_AAC" and aac_core(t)[1]:
-            out.append("encode: SBR/PS extension -> AAC-LC core (nothing above the core's band)")
+        if fdk_profile(t):
+            out.append("encode: HE-AAC re-encoded with fdkaac (same profile; not the original's bits)")
         if t["codec"] in ("A_EAC3", "A_DTS") and t["ch"] > 6:
             out.append("encode: %d channels -> 5.1 (no dependent substream or extension)" % t["ch"])
         if audio_enc(t) is None:
@@ -4549,9 +4673,7 @@ def aux_block(S, i0, i1):
         over = 0.1 if i1 == len(ivt) else 1.0
         out = S.tmp("aux_%d_%d.mkv" % (n, i0))
         try:
-            S.timed(S.aux_cmd(t, idx, secs(lo_n) + S.off + ms / 1000, secs(hi_b - lo_n) - ms / 1000 + over)
-                    + ["-f", "matroska", out])
-            m2, pk = read_stream(out)
+            pk, differs = S.aux_make(t, idx, secs(lo_n) + S.off + ms / 1000, secs(hi_b - lo_n) - ms / 1000 + over, out)
         except ToolError as e:
             if n in S.aux_made:
                 raise
@@ -4562,15 +4684,13 @@ def aux_block(S, i0, i1):
         finally:
             _rm_quiet(out)
         S.aux_made.add(n)
-        tn = sorted(x["number"] for x in m2.tracks.values())[0]
         note = "AudioSpecificConfig differs from the original's"
-        if canon(t["codec"]) == "A_AAC" and note not in s["notes"] and any(
-                x["private"] != t["private"] for x in m2.tracks.values()):
+        if differs and note not in s["notes"]:
             s["notes"].append(note)
         # ffmpeg's times are whole milliseconds from the encode's start: the same packet gets the same tick
         # whichever block's encode made it
         aux += [(n, lo_n + tk((ms + round(ts_ * 1000)) / 1000), data, None if du is None else tk(du))
-                for tr, ts_, _k, data, du in pk if tr == tn]
+                for ts_, data, du in pk]
     by = [[] for _ in range(i0, i1)]
     for x in aux:
         i = place(x[0], x[1], lay, ivt, end_t, tol, x[2], S.edge)
@@ -5153,6 +5273,23 @@ def plan(a, rep, work):
             cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]]]
         return cmd
 
+    def aux_make(t, idx, ss, dur, out):
+        """encode `dur` seconds of replacement stream idx from `ss` as original track t into `out`:
+        ([(seconds, data, seconds long or None)] of its packets, whether its CodecPrivate differs from the original's)"""
+        if t["type"] == 2 and fdk_profile(t):  # HE-AAC: fdkaac, its packets split from the ADTS (they fit the original's config)
+            t0 = time.time()
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(out)) as d:
+                pk = fdk_encode(t, repl, idx, ss + adj.get(t["number"], 0.0), dur,
+                                stats.get(t["number"], [0, 0])[0] * 8 / gap_s, d)
+            with clock_lock:
+                clock["enc_wall"] += time.time() - t0
+            return pk, False
+        timed(aux_cmd(t, idx, ss, dur) + ["-f", "matroska", out])
+        m2, pk = read_stream(out)
+        tn = sorted(x["number"] for x in m2.tracks.values())[0]
+        return ([(ts_, data, du) for tr, ts_, _k, data, du in pk if tr == tn],
+                canon(t["codec"]) == "A_AAC" and any(x["private"] != t["private"] for x in m2.tracks.values()))
+
     for t in otr:
         n, s = t["number"], strat[t["number"]]
         if t["type"] == 1 or s["strategy"] in ("copy", "keep"):
@@ -5160,6 +5297,9 @@ def plan(a, rep, work):
         idx = rsel[n][0]
         prof = (oprof.get(n) or {}).get("profile")
         s["loses"] = loses_text(t["type"], t, prof)
+        if t["type"] == 2 and idx is not None and fdk_profile(t) and (why := fdk_info(t)[1]):
+            s["notes"].append(why)
+            idx = None
         if idx is None or (t["type"] == 2 and audio_enc(t) is None) or (t["type"] == 17 and t["codec"] not in TEXT_SUBS):
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": s["notes"] or ["no encoder"]})
@@ -5171,17 +5311,12 @@ def plan(a, rep, work):
         if long_gap:
             aux_enc.append((t, idx))
             continue
-        cmd = aux_cmd(t, idx, secs(lo_n) + off, secs(hi_n - lo_n) + 0.1)
         try:
-            timed(cmd + ["-f", "matroska", out])
-            m2, pk = read_stream(out)
-            tn = sorted(x["number"] for x in m2.tracks.values())[0]
-            for x in m2.tracks.values():
-                if canon(t["codec"]) == "A_AAC" and x["private"] != t["private"]:
-                    s["notes"].append("AudioSpecificConfig differs from the original's")
-            for tr, ts_, _k, data, du in pk:
-                if tr == tn:
-                    aux.append((n, tk(ts_) + lo_n, data, None if du is None else tk(du)))
+            pk, differs = aux_make(t, idx, secs(lo_n) + off, secs(hi_n - lo_n) + 0.1, out)
+            if differs:
+                s["notes"].append("AudioSpecificConfig differs from the original's")
+            for ts_, data, du in pk:
+                aux.append((n, tk(ts_) + lo_n, data, None if du is None else tk(du)))
         except ToolError as e:
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
@@ -5388,7 +5523,7 @@ def plan(a, rep, work):
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
         aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
-        aux_cmd=aux_cmd, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
+        aux_cmd=aux_cmd, aux_make=aux_make, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
 
 
 def extra_video(t2, k, c):
