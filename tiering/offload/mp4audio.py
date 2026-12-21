@@ -548,6 +548,8 @@ def make_he(S, t, ds, run, punched, out):
             d = out[o]
         elif o in S.kept.hashes:
             break  # rebuild merged runs that near one another, so this is not reached
+        elif S.kept.klo <= o < S.kept.khi:
+            d = S.kept.read(o, o + t["sizes"][j])  # a sample punch() left local: the stub has a hole there
         else:
             d = S.orig._read(o, t["sizes"][j])
         nxt.append((j, r(j), d))

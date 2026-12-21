@@ -334,7 +334,7 @@ def _he_fake(monkeypatch, over=1.0, seam=0):
 def _he_state(t, lo, hi):
     pk = {t["offs"][i]: _he_frame(t["sizes"][i]) for i in range(len(t["offs"]))}
     S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=lambda o, n: pk[o]),
-                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(lo, hi)}),
+                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(lo, hi)}, klo=0, khi=0),
                               rep={}, donor_audio={1: (0, "flac")}, voff_a=0.0, repl="donor")
     return S, pk
 
@@ -370,6 +370,19 @@ def test_he_aac_seam_replaces_the_following_frames_only_inside_the_stretch(monke
     out = {t["offs"][i]: pk[t["offs"][i]] for i in range(150, 160)}
     got = ma.make_he(S, t, 0, run, set(range(100, 160)), out)
     assert sorted(got) == list(range(100, 153)) and all(len(got[i]) == t["sizes"][i] for i in got)
+
+
+def test_he_aac_seam_reads_the_samples_punch_left_local_from_the_kept_file(monkeypatch):
+    t = _he_track()
+    _he_fake(monkeypatch)
+    seen = []
+    monkeypatch.setattr(ma.sx, "fdk_seam", lambda x, e, o, d: seen.append(o) or (0, None))
+    S, pk = _he_state(t, 100, 150)  # 150..159 stayed local beside the stub: its own bytes there are the hole
+    S.kept.klo, S.kept.khi = t["offs"][100], t["offs"][160]
+    S.kept.read = lambda p, q: pk[p]
+    S.orig._read = lambda o, n: pk[o] if o >= t["offs"][160] else bytes(n)
+    ma.make_he(S, t, 0, list(range(100, 150)), set(range(100, 160)), {})
+    assert [d for _s, d in seen[0]] == [pk[t["offs"][i]] for i in range(150, 150 + len(seen[0]))]
 
 
 def test_he_aac_soundless_donor_refuses(monkeypatch):
@@ -443,7 +456,7 @@ def test_he_aac_real_encode_fits_the_sizes_and_decodes_clean_across_the_seam(tmp
     t["sizes"] = [len(fr) for fr in orig]
     pk = {t["offs"][i]: orig[i] for i in range(len(orig))}
     S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=lambda o, n: pk[o]),
-                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(100, 200)}),
+                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(100, 200)}, klo=0, khi=0),
                               rep={}, donor_audio={1: (0, "pcm")}, voff_a=0.0, repl=b)
     out = ma.rebuild(S, 0, 10 ** 9)
     assert sorted(out) == t["offs"][100:200] and all(len(out[t["offs"][i]]) == t["sizes"][i] for i in range(100, 200))
