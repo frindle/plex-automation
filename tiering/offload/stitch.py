@@ -3479,7 +3479,9 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs):
     if len(pre) < 8:
         raise ToolError("too few frames before the gap to place the donor's on the original's grid")
     truehd = codec == "A_TRUEHD"
-    d = 1 / 1200 if truehd else statistics.median(b[0] - a[0] for a, b in zip(pre, pre[1:]))  # an access unit is 40 samples at 48 kHz
+    w = pre[-400:]
+    # an access unit is 40 samples at 48 kHz; the others: the mean over the window, as ms stamps round (a 10.67 ms DTS frame is 10 or 11)
+    d = 1 / 1200 if truehd else (w[-1][0] - w[0][0]) / (len(w) - 1)
     if d <= 0:
         raise ToolError("the original's frames have no period")
     g0, out, err, last, last_g = pre[-1][0], [], 0.0, None, 0.0
