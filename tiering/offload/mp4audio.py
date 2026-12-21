@@ -38,8 +38,9 @@ from . import stitch as sx
 # codecs whose rebuild the lab has proven end to end (runner job 2801; E-AC-3 2927: another donor 18.5 dB, identical donor and
 # Atmos frames byte-exact; donor of another codec and an identical one, moov and every other byte outside the stretch unchanged,
 # zero decode errors, Plex's transcoder across both seams); the rest keep their sound local. TIERING_MP4_AUDIO="" turns it off.
-# heaac, mp3, mp2 and pcm are built but stay off until their labs pass
-PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,ac3,eac3,opus").split(",")) & {"aac", "heaac", "ac3", "eac3", "opus", "mp3", "mp2", "pcm"}
+# heaac (lab 2965: 6/6 pass, 16-17 dB another donor, identical donor byte-exact), mp3 and mp2 (lab 2966: 18.5-19.4 dB another
+# donor, identical donor byte-exact) on; pcm is built but stays off until its lab passes
+PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,heaac,ac3,eac3,opus,mp3,mp2").split(",")) & {"aac", "heaac", "ac3", "eac3", "opus", "mp3", "mp2", "pcm"}
 SPF = {"aac": 1024, "heaac": 2048, "ac3": 1536, "eac3": 1536, "opus": 960, "mp3": 1152, "mp2": 1152}  # samples a frame holds (pcm: the sample table says)
 DONOR_CODEC = {"aac": "aac", "heaac": "aac", "ac3": "ac3", "eac3": "eac3", "opus": "opus", "mp3": "mp3", "mp2": "mp2", "pcm": None}  # ffprobe's name: same codec, so bytes may match
 FF_LOCK = threading.Lock()

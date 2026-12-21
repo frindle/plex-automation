@@ -306,7 +306,7 @@ def test_entry_info_detects_he_aac_v1_v2_and_implicit_sbr():
     assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 2))}, 2, 48000)["key"] == "aac"
     assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 7, 2))}, 2, 22050) is None  # a half-rate LC may still hide SBR
     assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(5, 7, 2, 4))[:-2]}, 2, 44100) is None  # a cut config
-    assert ma.SPF["heaac"] == 2048 and "heaac" not in ma.PROVEN and "eac3" in ma.PROVEN  # heaac off: lab 2951 he1-other gap audio uncorrelated (SNR -3 dB)
+    assert ma.SPF["heaac"] == 2048 and "heaac" in ma.PROVEN and "eac3" in ma.PROVEN  # heaac on: lab 2965
 
 
 def _he_track(n=400, ch=2, size=200):
@@ -557,8 +557,8 @@ def test_entry_info_mp3_and_mp2_read_the_layer_from_a_frame_header(mpa_files):
     assert ma.entry_info(b"mp4a", {b"esds": esds[:11] + b"\x40" + esds[12:]}, 2, 44100, heads=_heads(f3)) is None  # AAC oti, not MPEG audio
 
 
-def test_mp3_and_mp2_stay_off_until_enabled_and_the_env_can_turn_them_on():
-    assert not {"mp3", "mp2", "pcm"} & ma.PROVEN
+def test_mp3_and_mp2_on_pcm_off_until_enabled_and_the_env_can_turn_them_on():
+    assert {"mp3", "mp2"} <= ma.PROVEN and "pcm" not in ma.PROVEN
     r = subprocess.run([__import__("sys").executable, "-c", "from tiering.offload import mp4audio as m; print(sorted(m.PROVEN))"], capture_output=True, text=True,
                        env=dict(__import__("os").environ, TIERING_MP4_AUDIO="mp3,mp2,pcm,aac"))
     assert r.stdout.strip() == "['aac', 'mp2', 'mp3', 'pcm']", r.stderr
