@@ -179,7 +179,9 @@ def score(a, b, ss, t, ss_b=None, geo=None, mode="map", pool=True, rebase=False,
 
 
 def sps_changes(f, ss, t):
-    """times in (ss, ss+t) of packets whose SPS differs from the last one seen. Container parsing only (ffmpeg -c copy with
+    """[(cut, seek)] for each packet in (ss, ss+t) whose SPS differs from the last one seen: seek is that packet's pts (the
+    new IDR, where a seek lands on its own SPS) and cut is the earliest pts of it and the 8 packets after it (leading
+    pictures are decoded after the IDR but shown before it, with the new SPS). Frames from cut on belong to the new SPS. Container parsing only (ffmpeg -c copy with
     trace_headers, packet times from framecrc on the same pass): no decode. Trace "Packet:" lines and framecrc lines are the
     same packets in the same order; counts that differ raise, so a wrong match cannot pass quietly."""
     lo, span = max(0, ss - 5), t + 10
@@ -210,10 +212,11 @@ def sps_changes(f, ss, t):
     if len(sps) != len(times):
         raise RuntimeError("trace packets %d != framecrc packets %d" % (len(sps), len(times)))
     out, last = [], None
-    for tm, x in zip(times, sps):
+    for i, (tm, x) in enumerate(zip(times, sps)):
         if x is not None:
-            if last is not None and x != last and ss < tm < ss + t:
-                out.append(tm)
+            c = min(times[i:i + 9])
+            if last is not None and x != last and ss < c < ss + t:
+                out.append((c, tm))
             last = x
     return sorted(set(out))
 
@@ -223,14 +226,19 @@ def score_split(a, b, ss, t, ss_b=None, geo=None, **kw):
     drops the frames waiting in the sync). Splits are keyframes where either file's SPS changes; with a shifted b (ss_b)
     no split is made. Returns (frames, cpu_s, rc, err_tail, info, conf); conf counts pts scored twice with different values."""
     cuts = [] if ss_b not in (None, ss) else sorted(set(sps_changes(a, ss, t)) | set(sps_changes(b, ss, t)))
-    edges = [ss] + cuts + [ss + t]
+    # segment i keeps frames in [lo, hi); every one after the first seeks to its IDR with no frame trimming (-noaccurate_seek),
+    # so the leading pictures shown before the IDR are decoded by the segment that owns their SPS
+    segs = [(ss, ss, ss + t if not cuts else cuts[0][0], False)] + [(c, p, cuts[i + 1][0] if i + 1 < len(cuts) else ss + t, True) for i, (c, p) in enumerate(cuts)]
     seen, cpu_s, conf, rc, tail = {}, 0.0, 0, 0, []
-    info = {"a": set(), "b": set(), "reconfigs": 0, "segments": len(edges) - 1}
-    for s0, s1 in zip(edges, edges[1:]):
-        fr, c, r, e, i = score(a, b, s0, round(s1 - s0, 3), ss_b=None if ss_b is None else ss_b + (s0 - ss), geo=geo, **kw)
+    info = {"a": set(), "b": set(), "reconfigs": 0, "segments": len(segs)}
+    for lo, sk, hi, na in segs:
+        fr, c, r, e, i = score(a, b, sk, round(hi - sk + (0.1 if na else 0), 3), ss_b=None if ss_b is None else ss_b + (sk - ss), geo=geo,
+                               extra=("-noaccurate_seek",) if na else (), **kw)
         cpu_s += c
         rc, tail = rc or r, tail or e
         for f in fr:
+            if not lo - 1e-6 <= f[0] < hi - 1e-6:
+                continue
             if f[0] in seen and seen[f[0]] != f:
                 conf += 1
             seen.setdefault(f[0], f)
