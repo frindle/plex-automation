@@ -605,7 +605,7 @@ def audio_spans(path, lo, hi, proven=None):
     proven = mp4audio.PROVEN if proven is None else proven
     m = Mp4Layout(path)
     try:
-        return sorted((o, n) for t in m.atracks.values() if t["key"] in proven
+        return sorted((o, n) for t in m.atracks.values() if t["key"] in proven and mp4audio.provable(t, t["sizes"])
                       for o, n in zip(t["offs"], t["sizes"]) if lo <= o < hi)
     finally:
         m.f.close()
