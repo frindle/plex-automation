@@ -569,6 +569,18 @@ def _nearest_first(src: int):
     return key
 
 
+# source, service and sound tokens of a release name (words of _clean): releases of one disc or one service usually
+# carry the same untouched audio, which the rebuild copies and proves by unit hashes (rung 1)
+_AUDIO_TAGS = re.compile(r"\b(?:atmos|truehd|dts hd(?: ma| hra)?|dts x|dtshd|dtsx|ddp?\d|remux|bluray|web ?dl|webrip|"
+                         r"amzn|nf|dsnp|atvp|hmax|max|pcok|hulu|imax)\b")
+
+
+def audio_alike(title: str, own: str) -> int:
+    """How many source, service and sound tokens two release names share."""
+    tags = lambda n: set(_AUDIO_TAGS.findall(_clean(n or "")))  # noqa: E731
+    return len(tags(title) & tags(own))
+
+
 def score_restore(row: dict, indexers, own_ids: frozenset | None,
                   stop_at: int | None = None, found=None, verify=None,
                   fit: Fit | None = None, packs=None) -> dict:
@@ -693,7 +705,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     near = _nearest_first(source_resolution(row))
     cands.sort(key=lambda r: (near(r.resolution),
                               (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
-                              _clean(r.title) == own_name, _clean(r.title), r.link))
+                              _clean(r.title) == own_name, -audio_alike(r.title, own_name), _clean(r.title), r.link))
     counted: list[frozenset] = []
     best = 0
     fails = 0

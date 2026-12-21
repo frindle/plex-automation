@@ -360,3 +360,13 @@ def test_failed_qualify_keeps_an_import_a_row_uses(world):
     seen = []
     r = world.run(uses_path=lambda p: seen.append(p) or True)
     assert not r.ok and seen == [f"/movies/{REL}/{REL}.mkv"] and world.am.deleted == []
+
+
+def test_audio_alike_counts_source_and_sound_tokens_only():
+    from tiering.offload.qualify import audio_alike
+    own = "Movie.2019.2160p.BluRay.REMUX.HEVC.TrueHD.Atmos.7.1-A"
+    assert audio_alike("Movie 2019 1080p BluRay Remux AVC TrueHD Atmos 7.1-B", own) == 4
+    assert audio_alike("Movie.2019.1080p.WEB-DL.DDP5.1.H264-C", own) == 0
+    # a bare d, dd or dp inside a name (a group, a word) is no sound tag
+    assert audio_alike("Movie d dd dp 2019 AMZN", "Movie 2019 d dd dp NF") == 0
+    assert audio_alike("Show S01E01 AMZN WEB-DL DDP5.1", "Show S01E01 AMZN WEB-DL DDP5.1 Atmos") == 3

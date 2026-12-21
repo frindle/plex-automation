@@ -20,6 +20,7 @@ _AC3_WORDS = (
      768, 768, 960, 960, 1152, 1152, 1344, 1344, 1536, 1536, 1728, 1728, 1920, 1920),
 )
 DTS_SYNC = b"\x7f\xfe\x80\x01"
+DTS_EXT_SYNC = b"\x64\x58\x20\x25"  # a DTS-HD extension substream
 
 
 def unlace(data: bytes, lace: int) -> list:
@@ -77,6 +78,43 @@ def _eac3_size(d, p):
     return 2 * (((d[p + 2] & 7) << 8 | d[p + 3]) + 1)
 
 
+def _truehd_aus(data: bytes) -> list:
+    """data cut into TrueHD access units (the low 12 bits of the first two bytes: length in 16-bit words); the whole of it when they do not tile it"""
+    out, p = [], 0
+    while p < len(data):
+        n = 2 * ((data[p] & 0xF) << 8 | data[p + 1]) if len(data) - p >= 4 else 0
+        if n < 4 or p + n > len(data):
+            return [data]
+        out.append(data[p:p + n])
+        p += n
+    return out
+
+
+def _dts_frames(fr: bytes) -> list:
+    """a DTS block's frames: a core frame (its own size) with the DTS-HD extension substreams (sync 64582025, their
+    sizes in the header) that follow it; where the sizes do not tile the block, cut at each core sync instead"""
+    out, p = [], 0
+    while p < len(fr):
+        if fr[p:p + 4] != DTS_SYNC or len(fr) - p < 10:
+            break
+        q = p + ((fr[p + 5] & 3) << 12 | fr[p + 6] << 4 | fr[p + 7] >> 4) + 1
+        while fr[q:q + 4] == DTS_EXT_SYNC and len(fr) - q >= 10:
+            v = int.from_bytes(fr[q + 4:q + 10], "big")  # 8 user bits, 2 index, 1 size type, then the sizes
+            hb, sb = (12, 20) if v >> 37 & 1 else (8, 16)
+            q += ((v >> (37 - hb - sb)) & ((1 << sb) - 1)) + 1
+        if q > len(fr):
+            break
+        out.append(fr[p:q])
+        p = q
+    if p == len(fr) and out:
+        return out
+    cuts, p = [], 0
+    while (p := fr.find(DTS_SYNC, p)) >= 0:
+        cuts.append(p)
+        p += 4
+    return [fr[a:b] for a, b in zip(cuts, cuts[1:] + [len(fr)])]
+
+
 def split(codec: str, data: bytes, lace: int = 0) -> list:
     """the codec units of one block; the block (each frame of a laced one) when the codec has no framing here"""
     out = []
@@ -85,13 +123,10 @@ def split(codec: str, data: bytes, lace: int = 0) -> list:
             out += _frames(fr, _ac3_size)
         elif codec == "A_EAC3":
             out += _frames(fr, _eac3_size)
+        elif codec == "A_TRUEHD":
+            out += _truehd_aus(fr)
         elif codec == "A_DTS" and fr[:4] == DTS_SYNC:
-            # a core frame runs to the next core sync; its DTS-HD extension (if any) rides with it
-            cuts, p = [], 0
-            while (p := fr.find(DTS_SYNC, p)) >= 0:
-                cuts.append(p)
-                p += 4
-            out += [fr[a:b] for a, b in zip(cuts, cuts[1:] + [len(fr)])]
+            out += _dts_frames(fr)
         else:
             out.append(fr)
     return out

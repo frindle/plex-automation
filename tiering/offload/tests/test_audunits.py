@@ -45,6 +45,30 @@ def test_dts_core_frames_keep_their_extension_with_them():
     assert audunits.split("A_DTS", a + b) == [a, b]
 
 
+def truehd(words, fill=3):
+    return bytes([words >> 8 & 0xF, words & 0xFF, 0, 0]) + bytes([fill]) * (words * 2 - 4)
+
+
+def dts_hd(n, ext, fill=4):
+    """core frame of n bytes and one DTS-HD extension substream of ext bytes: 8 user bits, 2 index, size type 0, an 8-bit header size, a 16-bit frame size"""
+    v = 8 << 29 | (ext - 1) << 13
+    return dts(fill, n) + audunits.DTS_EXT_SYNC + v.to_bytes(6, "big") + bytes(ext - 10)
+
+
+def test_truehd_access_units_are_cut_by_their_length_and_regroup_across_blocks():
+    us = [truehd(40 + i, i) for i in range(5)]
+    assert audunits.split("A_TRUEHD", b"".join(us)) == us
+    assert audunits.split("A_TRUEHD", b"".join(us[2:])) == us[2:]
+    assert audunits.split("A_TRUEHD", truehd(40)[:-2]) == [truehd(40)[:-2]]  # cut short: the block is the unit
+
+
+def test_dts_hd_unit_is_core_plus_extension_by_sizes_even_when_the_extension_holds_a_core_sync():
+    a = dts_hd(512, 300)
+    a = a[:600] + audunits.DTS_SYNC + a[604:]  # a stray core sync inside the extension
+    b = dts_hd(512, 200, 5)
+    assert [len(u) for u in audunits.split("A_DTS", a + b)] == [812, 712]
+
+
 @pytest.mark.parametrize("lace", [0x02, 0x04, 0x06])
 def test_a_laced_block_gives_the_hashes_of_its_frames(lace):
     f = [ac3(1), ac3(1), ac3(1)]  # three frames of one size: every lacing holds them
