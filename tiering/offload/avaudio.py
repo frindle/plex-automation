@@ -465,7 +465,7 @@ def encode_mp3(repl, di, t0, sizes, first, ch, tail=0):
     brs = _BR[(int(ver == 3), 3)]
     encs, cur = {}, [w[0] for w in want]
     out = [None] * len(sizes)
-    for _round in range(5):
+    for _round in range(6):
         for bri in sorted(set(cur[k] for k in range(len(sizes)) if out[k] is None)):
             if bri not in encs:
                 b = _ff(["-ss", "%.6f" % ts, "-t", "%.6f" % ((R + len(sizes) + 3) * spf / sr), "-i", repl, "-vn",
@@ -479,7 +479,7 @@ def encode_mp3(repl, di, t0, sizes, first, ch, tail=0):
             if out[k] is None:
                 r = tail * (k == len(sizes) - 1)
                 f = mp3_frame(encs[cur[k]][R + k], sizes[k], want[k][0], want[k][1], prot, r)  # the header keeps the original's rate
-                if f is None and cur[k] > 1:
+                if f is None and cur[k] > 1 and _round < 5:
                     cur[k] -= 1  # a smaller frame's data fits where this one's does not
                     left += 1
                 else:
