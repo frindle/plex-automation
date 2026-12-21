@@ -74,7 +74,7 @@ def test_check_sets_colour_to_the_originals_without_changing_length():
 def test_check_names_what_differs():
     assert st.vp9_check(OF, _key(w=1280, h=720), True)[1] == ["w", "h", "render"]
     assert st.vp9_check(OF, _key(profile=2), True)[1] == ["profile", "bit_depth"]
-    assert st.vp9_check(OF, _key(cs=7), True)[1] == ["RGB"]
+    assert st.vp9_check(OF, _key(cs=7), True)[1] == ["ss", "RGB"]
     assert st.vp9_check(OF, INTER, True)[1] == ["a key frame flag that does not match the frame"]
     assert st.vp9_check(OF, _super(HIDDEN, INTER), False)[1] == []
     assert st.vp9_check(OF, HIDDEN, False)[1] == ["0 pictures shown by one block"]

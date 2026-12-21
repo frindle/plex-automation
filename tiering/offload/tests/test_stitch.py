@@ -273,7 +273,7 @@ def test_parse_tracks_reads_the_bit_depth(tmp_path):
     (DEFAULT_TRACKS, True, None),
     (_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=16), True, None),
     (_track(1, 1, "V_AV1", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "AV1 key frame cannot be read"),
-    (_track(1, 1, "V_VP9", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "video codec V_VP9"),
+    (_track(1, 1, "V_VP8", w=640, h=360) + _track(2, 2, "A_OPUS", ch=2), True, "video codec V_VP8"),
     (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_VORBIS", ch=2), True,
      "no encoder for audio A_VORBIS"),
     (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=20), True,
