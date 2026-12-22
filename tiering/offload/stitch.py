@@ -56,7 +56,7 @@ MAX_DRIFT_S = 0.040      # audio offset after the gap may differ this much from 
 MAX_RETRY = 5            # per-interval lower-bitrate re-encodes
 CHUNK_S = 30.0           # video is encoded in chunks of whole cue intervals, each at its own rate
 RUN_RATIO = 0.6          # a chunk's encode is split where an interval's room falls under this share of another's in its run
-FILL_MIN = 0.8           # a run whose pictures fill less of its room than this gets a second, richer encode
+FILL_MIN = 0.8           # an interval whose picture fills less of its room than this gets a second, richer encode
 FILL_STEP = 1.8          # most the second encode raises the rate (Quick Sync lands ~60% under its target: lab 2717 left 30% void)
 COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
 COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
@@ -6665,10 +6665,11 @@ def build_chunk(S, c):
     else:
         vpk, xk = {}, getattr(S, "xkey", None)
         for a, b, bps, maxr in rate_runs(ivs, i0, i1, tight, S.secs) if tight else [(i0, i1, ch["bps"], ch["maxr"])]:
-            k0, k1 = S.kidx[a], (S.kidx[b] if b < len(S.kidx) else S.N)
-            xs = [xk - k0] if xk is not None and k0 <= xk < k1 else []  # the IDR the I's frame_num needs
+            has_x = xk is not None and S.kidx[a] <= xk < (S.kidx[b] if b < len(S.kidx) else S.N)  # the IDR the I's frame_num needs
 
-            def run_encode(bps_, maxr_, name):
+            def run_encode(a, b, bps_, maxr_, name):
+                k0, k1 = S.kidx[a], (S.kidx[b] if b < len(S.kidx) else S.N)
+                xs = [xk - k0] if xk is not None and k0 <= xk < k1 else []  # the IDR the I's frame_num needs
                 out = S.tmp(name)
                 S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, bps_, maxr_, maxr_,
                                   sorted([S.kidx[i] - k0 for i in range(a, b)] + xs), out, frames=k1 - k0))
@@ -6679,13 +6680,15 @@ def build_chunk(S, c):
                 if [allv[j][0] for j in starts] != want:
                     raise ToolError("encoder keyframes at %s, cues at %s" % ([allv[j][0] for j in starts][:5], want[:5]))
                 return {a + j: allv[starts[j]:starts[j + 1] if j + 1 < len(starts) else None] for j in range(b - a)}
-            vpk.update(run_encode(bps, maxr, "video_%d_%d.mkv" % (c, a)))
+            vpk.update(run_encode(a, b, bps, maxr, "video_%d_%d.mkv" % (c, a)))
             rate.update({i: bps for i in range(a, b)})
-            if str(S.v.get("enc")).endswith("_qsv") and not xs:
+            if str(S.v.get("enc")).endswith("_qsv") and not has_x:
                 rooms = [room_bytes(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.fb)[1] for i in range(a, b)]
-                s_ = fill_scale(sum(len(d_) for i in range(a, b) for _t, _k, d_ in vpk[i]), sum(rooms))
-                if s_:
-                    for i, v2 in run_encode(bps * s_, maxr * s_, "videof_%d_%d.mkv" % (c, a)).items():
+                used = [sum(len(d_) for _t, _k, d_ in vpk[i]) for i in range(a, b)]
+                # each thin interval gets the rate its own fill asks for: one scale for the run left a busy
+                # second at its room and a quiet one at half of it
+                for ga, gb, s_ in fill_groups(used, rooms):
+                    for i, v2 in run_encode(a + ga, a + gb, bps * s_, maxr * s_, "videof_%d_%d.mkv" % (c, a + ga)).items():
                         if interval_blob(ivs[i]["t"], vtn, v2, S.aux_by[i], ivs[i]["end_pos"] - ivs[i]["pos"])[0]:
                             vpk[i], rate[i] = v2, int(bps * s_)
                             filled.add(i)
@@ -6781,6 +6784,20 @@ def fill_scale(used, room):
     """rate factor for a second encode of a run whose pictures take `used` of `room` bytes, or None if it is full enough"""
     fill = used / float(room) if room > 0 else 1.0
     return None if fill >= FILL_MIN else min(FILL_STEP, 0.92 / max(fill, 1e-9))
+
+
+def fill_groups(used, rooms):
+    """[(a, b, scale)] over positions of a run whose intervals' pictures take used[i] of rooms[i] bytes: each
+    stretch of consecutive thin intervals (fill_scale of its own) whose scales are within 20% of each other, at
+    the lowest of them, so none of the stretch is asked for more than its own fill allows"""
+    out = []
+    for i, (u, r) in enumerate(zip(used, rooms)):
+        sc = fill_scale(u, r)
+        if sc and out and out[-1][1] == i and max(sc, out[-1][3]) <= 1.2 * min(sc, out[-1][3]):
+            out[-1][1], out[-1][2], out[-1][3] = i + 1, min(sc, out[-1][2]), sc
+        elif sc:
+            out.append([i, i + 1, sc, sc])
+    return [(a, b, s_) for a, b, s_, _last in out]
 
 
 def iv_pos(S, i):
