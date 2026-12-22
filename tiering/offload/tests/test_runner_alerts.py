@@ -161,3 +161,25 @@ def test_restub_alert_delivers_to_the_channel(monkeypatch, tmp_path):
     _join_alert_threads()
     assert sent and sent[0][1]["kind"] == "restub_unreadable" and sent[0][0].endswith("/tiering/alert")
     assert json.loads(open(tmp_path / "alerts.jsonl").read())["kind"] == "restub_unreadable"
+
+
+def test_a_swap_the_journal_cannot_finish_alerts_once_per_spell_and_one_in_flight_does_not(w):
+    out = {"back": 0, "forward": 0, "stuck": 1}
+    w.runner.deps.swap_recover = lambda db: dict(out)
+    w.run()
+    w.clock.t += 600  # a swap in flight holds its lock for minutes: stuck for now, no alert
+    w.run()
+    assert kinds(w) == []
+    for _ in range(4):  # still there pass after pass, half an hour apart
+        w.clock.t += 1800
+        w.run()
+    assert kinds(w).count("swap_stuck") == 1
+    out["stuck"] = 0  # finished or undone: the next spell is told again
+    w.run()
+    assert w.runner.swap_stuck is None
+    out["stuck"] = 2
+    w.run()
+    w.clock.t += runner_mod.SWAP_STUCK_ALERT_S
+    w.run()
+    rec = [json.loads(x) for x in open(w.cfg.alerts)]
+    assert [r["kind"] for r in rec] == ["swap_stuck", "swap_stuck"] and rec[-1]["swaps"] == 2

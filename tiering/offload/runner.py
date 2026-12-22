@@ -64,6 +64,8 @@ RESTORED_NOTE = "restored from the restore path"  # ops.RESTORED_NOTE
 # ops.UNOBTAINABLE_REASONS: a promote that ends failed with one of these cannot get the exact remote copy
 BUSY_PREFIX = "busy:"  # ops._BUSY: another operation holds the id's lock
 BUSY_ALERT_S = 6 * 3600  # a lock held this long (a hung restore elsewhere) is worth one alert
+SWAP_STUCK_ALERT_S = 3600  # a swap its journal can neither finish nor undo for this long is worth one alert (one in flight
+# holds its lock and counts as stuck for its minutes)
 BUSY_GAP_S = 3600  # a busy result this long after the last one starts a new spell (passes run every few minutes)
 UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
                 "remote permanently short": "remote permanently short on every copy",
@@ -1197,6 +1199,7 @@ class Runner:
         self.cue_gap_unknown: set = set()  # ids whose cue_gap could not be told: not retried this process
         self.guard_alerted: set = set()  # arr_guard names alerted as unmatched, once per process
         self.busy_since: dict = {}  # id -> (first, last) time a promote or demote found its lock held (until it does not)
+        self.swap_stuck = None  # (first seen, alerted) while the swap journal holds a swap it cannot finish or undo
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
         self.hash_fails: dict = {}  # id -> stopped hash builds this process
@@ -3714,7 +3717,9 @@ class Runner:
         try:
             for name, fn in fns:
                 try:
-                    fn(db)
+                    res = fn(db)
+                    if name == "swap_recover":
+                        self._swap_stuck(res)
                 except Exception as e:  # noqa: BLE001  # asked again at the next pass
                     log.error("%s raised %s", name, type(e).__name__)
                     with contextlib.suppress(Exception):
@@ -3722,6 +3727,21 @@ class Runner:
         finally:
             with contextlib.suppress(Exception):
                 db.close()
+
+    def _swap_stuck(self, res):
+        """A swap its journal can neither finish nor undo may leave L pointing at nothing a player
+        can read, and every job that waits for an empty journal waits with it. Nobody was told:
+        one alert per spell, once it has lasted SWAP_STUCK_ALERT_S."""
+        n = res.get("stuck") if isinstance(res, dict) else 0
+        if not n:
+            self.swap_stuck = None
+            return
+        now = self.clock()
+        first, told = self.swap_stuck or (now, False)
+        if not told and now - first >= SWAP_STUCK_ALERT_S:
+            told = True
+            self._alert("swap_stuck", None, swaps=n, hours=round((now - first) / 3600, 1))
+        self.swap_stuck = (first, told)
 
     def _resume_hashes(self):
         """A substitute whose hash build a restart cut short, or that a by-hand switch left to
