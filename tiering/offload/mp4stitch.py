@@ -1254,10 +1254,14 @@ def _encode_gop(S, g, shared=None):
                     body = sx.add_meta(body, 4, S.rpus[D[j]])
                 return body
 
-            def skipped(j):  # a plain b given up: AVC codes it all-skip, a picture of its own however small the slot; HEVC: nothing
+            def skipped(j):  # a plain b given up: AVC codes it all-skip, a picture of its own; nothing (filler only) for HEVC, or where even that is too big
                 if codec != AVC:
                     return b""
-                return sample(j, aus[j][0], [_skip_nal(aus[0][0], aus[j][1], S.v["w"], S.v["h"])])
+                try:
+                    body = sample(j, aus[j][0], [_skip_nal(aus[0][0], aus[j][1], S.v["w"], S.v["h"])])
+                except sx.ToolError:  # more than one slice, no sets: as before the all-skip picture existed
+                    return b""
+                return body if len(body) == slot[j] or len(body) <= slot[j] - FILL_MIN[codec] else b""
 
             pay = [sample(j, ps, nals) for j, (ps, nals, _p) in enumerate(aus)]
             for j in range(n):

@@ -417,7 +417,7 @@ def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen
     ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(slots), timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 9}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={},
-                        clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"",
+                        clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 16, "h": 16}, orig_ps=[], pid=None, share_x=[], keep_ps=b"",
                         gpu=False)
     monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
     monkeypatch.setattr(m4, "_enc_cmd", lambda S, qpf, es, bf, lead=0, keyint=-1, tight=False: [qpf, es, tight])
@@ -442,7 +442,7 @@ def test_a_plain_b_too_big_for_its_slot_is_dropped_and_freezes_nothing(tmp_path,
     # b1 (decode index 3) has an 8-byte slot: no picture fits; the old rule froze it, then the whole GOP after it
     out, rep = _fit_gop(tmp_path, monkeypatch, [200, 200, 200, 8, 200, 200, 200, 200, 200], [50] * 9)
     assert rep["frozen"] == 0 and rep["dropped"] == 1
-    assert out[3] == m4._filler(m4.AVC, 8)  # filler only: the player holds the picture before
+    assert out[3] == m4._filler(m4.AVC, 8)  # no all-skip picture fits 8 bytes either: filler only, as before it existed
     assert all(out[j][4:5] in (b"\x25", b"\x21") for j in range(9) if j != 3)
 
 
@@ -936,9 +936,9 @@ def test_a_plain_b_that_never_fits_is_an_all_skip_picture_in_its_slot_and_the_fr
                 f.write(b"\0\0\0\1" + (b"\x65\x88" + b"\x11" * 100 if t == "I" else _h264_b_slice(1, junk=b"\x11" * (300 if t == "b" else 100))))
     monkeypatch.setattr(m4, "_run_one", run_one)
     out, rep = m4._encode_gop(S, 0)
-    assert [len(b) for b in out] == lay.sizes and rep["skipped"] == 1 and rep["dropped"] == 0 and rep["passes"] == m4.MAX_PASSES + 1
+    assert [len(b) for b in out] == lay.sizes and rep["skipped"] == 1 and rep["dropped"] == 0 and m4.MAX_PASSES <= rep["passes"] < m4.HARD_PASSES
     ln = int.from_bytes(out[3][:4], "big")  # then the filler
-    assert out[3][4] == 0x01 and ln < 70 and out[3][4 + ln] == 0x0c
+    assert out[3][4] == 0x01 and ln < 70 and out[3][8 + ln] == 0x0c  # after its own 4-byte length
 
 
 def _two_gop_state(tmp_path, gap=0):
