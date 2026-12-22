@@ -268,6 +268,25 @@ class Pure(unittest.TestCase):
             out["ours"] = ["libva info: VA-API version 1.22.0", "libva info: Found init function __vaDriverInit_1_22", "[aac @ 0x3] bad frame"]
             self.assertEqual(e._decode_errors(ours, 0, 10), (1, "[aac] bad frame"))
 
+    def test_the_seam_decode_runs_on_vaapi_and_a_failure_keeps_its_reason(self):
+        # "-hwaccel qsv" decodes in software with ffmpeg's own decoders: live 3227 ran on the CPU until ulimit -t killed it
+        from unittest import mock
+        import plex_e2e as e
+        seen = []
+
+        def run(a, **k):
+            seen.append(a)
+            return mock.Mock(returncode=1, stderr="libva info: VA-API version 1.22.0\nImpossible to convert between the formats")
+
+        with mock.patch.object(e.subprocess, "run", run):
+            n, why = e._decode_errors("/x/a.avi", 0, 10)
+        a = seen[0]
+        self.assertEqual(a[a.index("-hwaccel") + 1], "vaapi")
+        self.assertIn("scale_vaapi=w=128:h=128", a)
+        self.assertNotIn("qsv", " ".join(a))
+        self.assertIsNone(n)
+        self.assertTrue(why.startswith("OSError: GPU decode rc=1: Impossible to convert"), why)
+
 
 class LtSourceBytes(unittest.TestCase):
     def test_a_stretch_served_differently_from_the_rebuilt_file_is_named(self):

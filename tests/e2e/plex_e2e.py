@@ -1585,12 +1585,13 @@ def _qsv_dev():
 
 
 def _decode_lines(path, start_s, length_s):
-    r = subprocess.run(["sh", "-c", "ulimit -t 240 && exec nice -n 19 \"$@\"", "sh", "ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-init_hw_device", "qsv=qs:hw,child_device=" + _qsv_dev(), "-hwaccel", "qsv", "-hwaccel_output_format", "qsv", "-threads", "1",
+    r = subprocess.run(["sh", "-c", "ulimit -t 240 && exec nice -n 19 \"$@\"", "sh", "ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-init_hw_device", "vaapi=va:" + _qsv_dev(), "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi", "-threads", "1",
                         "-ss", f"{max(0.0, start_s):.3f}", "-t", f"{length_s:.3f}", "-i", path,
-                        "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"],
+                        "-map", "0:v:0", "-map", "0:a?", "-vf", "scale_vaapi=w=128:h=128", "-f", "null", "-"],
                        capture_output=True, text=True, timeout=1800)
     if r.returncode:
-        # rc != 0: no GPU, killed by the CPU cap, or unreadable. Never a pass, so the check shows "not run".
+        # rc != 0: no GPU decode for this codec (scale_vaapi takes GPU frames only: "-hwaccel qsv" would have decoded on
+        # the CPU), killed by the CPU cap, or unreadable. Never a pass, so the check shows "not run" with the reason.
         raise OSError(f"GPU decode rc={r.returncode}: " + (r.stderr.strip().splitlines() or [""])[-1][:120])
     # libva writes its "libva info:" banner to stderr whatever -v says; it is no decode error.
     return [re.sub(r" @ 0x[0-9a-f]+\]", "]", ln) for ln in r.stderr.splitlines() if ln.strip() and not ln.startswith("libva info:")]
@@ -1605,7 +1606,7 @@ def _decode_errors(path, start_s, length_s, original=None):
         if original and os.path.isfile(original):
             lines = list((collections.Counter(lines) - collections.Counter(_decode_lines(original, start_s, length_s))).elements())
     except (OSError, subprocess.TimeoutExpired) as e:
-        return None, type(e).__name__
+        return None, mask_paths(f"{type(e).__name__}: {e}")[:160]
     return len(lines), (mask_paths(lines[0])[:160] if lines else "")
 
 
