@@ -1524,6 +1524,22 @@ def test_a_night_failure_says_what_failed_and_keeps_it_across_a_restart(tmp_path
     assert "hole punching" in w.runner._demote_block(w.clock())
 
 
+def test_a_test_rows_failure_does_not_stop_the_nights_demotes(tmp_path, monkeypatch):
+    # a test-dead stretch fails its promote on purpose (12-22: f3's failed promote of a test row stopped the
+    # whole night's bulk offload). Test-held, test-dead and test-unreadable rows report through their test.
+    w = World(tmp_path, monkeypatch)
+    w.runner.complete = True
+    for name, val in (("hold", {"t1": True}), ("dead", {"t2": [[0, 4]]}), ("unreadable", {"t3": True})):
+        p = tmp_path / f"test-{name}.json"
+        p.write_text(json.dumps(val))
+        monkeypatch.setenv(f"TIERING_TEST_{name.upper()}_FILE", str(p))
+    for i in ("t1", "t2", "t3"):
+        w.runner._note_failure(w.clock(), f"promote {i} failed: chunk mismatch", id=i)
+    assert not w.runner.night["failed"] and "failed tonight" not in w.runner._demote_block(w.clock())
+    w.runner._note_failure(w.clock(), "promote r9 failed: chunk mismatch", id="r9")
+    assert w.runner.night["failed"] and "r9" in w.runner._demote_block(w.clock())
+
+
 def _restart(w):
     w.runner = Runner(w.cfg, w.runner.deps, clock=w.clock, sleep=lambda s: None)
 

@@ -632,6 +632,12 @@ class TestUnreadable(OSError):
     __test__ = False  # pytest: not a test class
 
 
+def _test_row(id) -> bool:
+    """A row a test owns (held, test-dead or test-unreadable). Its failures are the test's to
+    report: a test-dead stretch fails on purpose, and no test row may stop the night's demotes."""
+    return bool(_test_hold(id) or _test_unreadable(id) or _test_dead(id))
+
+
 def _test_unreadable(id, path=None) -> bool:
     path = path or os.environ.get("TIERING_TEST_UNREADABLE_FILE") or TEST_UNREADABLE_FILE
     try:
@@ -1469,9 +1475,13 @@ class Runner:
     def _alert(self, kind, id, **detail):
         raise_alert(self.cfg, self.clock(), kind, id, **detail)
 
-    def _note_failure(self, now, why: str = ""):
+    def _note_failure(self, now, why: str = "", id=None):
         """Any demote or promote failure stops the night's demotes. why: what failed, kept
-        (the first one of the night) so the skip line says what it was."""
+        (the first one of the night) so the skip line says what it was. id: the row; a test
+        row's failure (`_test_row`) does not stop them."""
+        if id is not None and _test_row(id):
+            log.warning("the night's demotes go on: %s is a test row (%s)", id, why[:160])
+            return
         n = self._tonight(now)
         if n is not None:
             with self.mu:
@@ -4004,7 +4014,7 @@ class Runner:
         (mismatch on every copy) makes the file lost (see `_after`)."""
         if self.cfg.auto_restore:
             note = f"bad_chunk at offset {ev['offset']}"
-            self._note_failure(now, f"bad chunk on {id[:8]}")
+            self._note_failure(now, f"bad chunk on {id[:8]}", id=id)
             if not self.cfg.apply:
                 log.error("dry run: would fail %s: %s", id, note)
                 self._spawn_switch_or(id, "bad_chunk", None)  # logs what it would do
@@ -4018,7 +4028,7 @@ class Runner:
             self._spawn_switch_or(id, "bad_chunk", lambda: self._auto_restore(id, "bad_chunk"))
             return
         note = f"bad_chunk at offset {ev['offset']}; promote requested"
-        self._note_failure(now, f"bad chunk on {id[:8]}")
+        self._note_failure(now, f"bad chunk on {id[:8]}", id=id)
         if not self.cfg.apply:
             log.error("dry run: would flag %s for promote: %s", id, note)
             if not row.get("twin_nzb_path"):  # the switch only: the promote tries failover first
@@ -4729,7 +4739,7 @@ class Runner:
             self._after(db, id, "promote", res)
         except Exception as e:
             log.error("promote %s raised %s: %s", id, type(e).__name__, e)
-            self._note_failure(self.clock(), f"promote {id[:8]} raised {type(e).__name__}: {e}")
+            self._note_failure(self.clock(), f"promote {id[:8]} raised {type(e).__name__}: {e}", id=id)
             self._alert("promote_failed", id, reason=f"{type(e).__name__}: {e}")
             self._backoff(id, "promote", f"{type(e).__name__}")
         finally:
@@ -4772,7 +4782,7 @@ class Runner:
             # the promote waits as long as another row's link holds L: someone must look
             self._once("l_shuffle", id)
         if res.state == "failed":
-            self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}")
+            self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}", id=id)
             self._alert(f"{what}_failed", id, reason=res.reason)
             if what == "promote" and res.reason in UNOBTAINABLE and (_test_dead(id) or _test_unreadable(id)):
                 # a test-dead stretch or a test-unreadable row only reads as gone: no release swap or lost flow
@@ -5149,9 +5159,9 @@ class Runner:
                     count = len(n["prelink"])
                     self._save_night()
                 if count >= PRELINK_FAILS_MAX:
-                    self._note_failure(self.clock(), f"{count} demotes failed before the link; last: {why}")
+                    self._note_failure(self.clock(), f"{count} demotes failed before the link; last: {why}", id=id)
             else:
-                self._note_failure(self.clock(), why)  # no more demotes tonight
+                self._note_failure(self.clock(), why, id=id)  # no more demotes tonight
             self._alert("demote_failed", id, reason=f"{type(e).__name__}: {e}")
             return
         finally:
