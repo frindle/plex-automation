@@ -4570,7 +4570,7 @@ def grid_fit(times, dd, sc):
 
 def frame_grid(times, periods, sc):
     """grid_fit with the first of these periods (ns) that fits, else with a period fitted on the times
-    themselves when it is within a millionth of the first. 12-19 (2186): a muxer whose times drift a
+    themselves when it is a standard frame rate's. 12-19 (2186): a muxer whose times drift a
     nanosecond a frame off 24000/1001 (0.04 ms every 20 min) fits each side of a 42-min gap alone but no
     exact grid over both; every cue inside the gap still has to land on the grid found."""
     for dd in periods:
@@ -4578,15 +4578,25 @@ def frame_grid(times, periods, sc):
         if fit:
             return fit
     ts = sorted(set(times))
-    if not periods or len(ts) < 3:
+    if len(ts) < 3:
         return None
-    ks = [round((t - ts[0]) * sc / periods[0]) for t in ts]
-    if len(set(ks)) != len(ks):
-        return None  # two frames a period apart at most: not one rate
-    mk, mt = sum(ks) / len(ks), sum(t - ts[0] for t in ts) * sc / len(ts)
-    den = sum((k - mk) ** 2 for k in ks)
-    dd = sum((k - mk) * ((t - ts[0]) * sc - mt) for k, t in zip(ks, ts)) / den if den else 0
-    return grid_fit(ts, dd, sc) if dd and abs(dd / periods[0] - 1) < 1e-6 else None
+    # the gap is the widest step between the frames seen; the side before it fixes the period on its own
+    i = max(range(1, len(ts)), key=lambda j: ts[j] - ts[j - 1])
+    if (ts[i] - ts[i - 1]) * sc < 2 * NS or i < 3:
+        return None
+
+    def slope(xs, p):
+        ks = [round((t - ts[0]) * sc / p) for t in xs]
+        if len(set(ks)) != len(ks):
+            return 0  # two frames a period apart at most: not one rate
+        mk, mt = sum(ks) / len(ks), sum(t - ts[0] for t in xs) * sc / len(xs)
+        den = sum((k - mk) ** 2 for k in ks)
+        return sum((k - mk) * ((t - ts[0]) * sc - mt) for k, t in zip(ks, xs)) / den if den else 0
+    # 12-21 (3221): a TV capture's period sits some 1e-5 off the header's (90 kHz stamps: 3754 for 3753.75), a
+    # frame or more across a 40-min gap, so the far side's frame numbers come from the near side's own period
+    pb = slope(ts[:i], mean_period(ts[:i], sc))
+    dd = slope(ts, pb) if pb else 0
+    return grid_fit(ts, dd, sc) if dd and std_fps(dd) else None
 
 
 def grid_ticks(fit, sc, lo, hi):
