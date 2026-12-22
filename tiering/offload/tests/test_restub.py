@@ -367,3 +367,19 @@ def test_a_rebuilt_stub_does_not_keep_a_stale_fill_file(env):  # noqa: F811
     os.unlink(env.stub)
     assert run(env)["rebuilt"] == [ID]
     assert not os.path.lexists(fill)
+
+
+def test_a_short_write_leaves_no_gap_in_the_rebuilt_stub(env, monkeypatch):  # noqa: F811
+    """A disk that fills answers a write with fewer bytes than asked. The hash is taken of the
+    bytes read, so it cannot tell: the rest must still be written."""
+    row = offloaded(env)
+    os.unlink(env.stub)
+    real = os.pwrite
+    monkeypatch.setattr(os, "pwrite", lambda fd, b, off: real(fd, bytes(b[:max(1, len(b) // 2)]), off))
+    assert run(env)["rebuilt"] == [ID]
+    monkeypatch.undo()
+    hl, tl = row["head_len"], row["tail_len"]
+    with open(env.stub, "rb") as f:
+        assert f.read(hl) == env.data[:hl]
+        f.seek(len(env.data) - tl)
+        assert f.read() == env.data[-tl:]

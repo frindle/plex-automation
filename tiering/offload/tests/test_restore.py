@@ -468,3 +468,14 @@ def test_offloaded_row_whose_l_is_gone_is_still_refused(e):
     os.unlink(e.lib)
     res = restore(e)
     assert not res.ok and "L is not the tierfs symlink" in res.reason
+
+
+def test_a_short_write_is_finished_and_the_release_is_not_blamed(e, monkeypatch):
+    """A disk that fills answers a write with fewer bytes than asked: the copy writes the rest
+    instead of leaving a hole that the verify reports as a bad release."""
+    real = os.pwrite
+    monkeypatch.setattr(os, "pwrite", lambda fd, b, off: real(fd, bytes(b[:max(1, len(b) // 2)]), off))
+    res = restore(e)
+    monkeypatch.undo()
+    assert res.ok, res.reason
+    assert (e.root / "lib" / "Other.Release.2020.1080p.mkv").read_bytes() == e.new

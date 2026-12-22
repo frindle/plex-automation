@@ -3200,7 +3200,7 @@ def _restore_copy(reader, marker, tmp, stub, note, chunk):
             if len(data) != n:
                 raise _RestoreStop(f"restore copy stopped at offset {off}: remote read failed",
                                    hard=False, offset=off)
-            os.pwrite(fd, data, off)
+            livestitch._pwrite_all(fd, data, off)  # a short write would leave a hole the verify blames on the release
             off += n
             since += n
             if since >= RESTORE_SYNC_EVERY:

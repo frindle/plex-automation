@@ -260,7 +260,7 @@ def _fetch_range(reader, remote, start, length, expect_b3, fd) -> None:
         while off < end:
             n = min(ops.CHUNK, end - off)
             b = _piece(reader, remote, off, n)
-            os.pwrite(fd, b, off)
+            livestitch._pwrite_all(fd, b, off)  # a filling disk writes less than asked; the hash is of the bytes read
             h.update(b)
             off += n
         if h.hexdigest() == expect_b3:
