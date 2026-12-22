@@ -4,6 +4,7 @@ import os
 import random
 import struct
 import subprocess
+import time
 from fractions import Fraction
 from types import SimpleNamespace
 import sys
@@ -531,6 +532,15 @@ HEVC = "V_MPEGH/ISO/HEVC"
 def _au(*types, n=4):
     """an HEVC access unit, length-prefixed, one NAL per type"""
     return b"".join(st.length_prefixed([bytes([t << 1, 1]) + b"\x80payload"], n) for t in types)
+
+
+def test_a_tool_run_with_no_limit_of_its_own_still_ends(monkeypatch):
+    # a probe that hangs (a GPU tool stuck in its driver) fails its step: it does not hold the rebuild for good
+    monkeypatch.setattr(st, "RUN_S", 1, raising=False)
+    t = time.monotonic()
+    with pytest.raises(st.ToolError, match="still running after 1 s"):
+        st.run(["sleep", "30"])
+    assert time.monotonic() - t < 15
 
 
 def test_retime_maps_by_display_rank():

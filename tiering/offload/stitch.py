@@ -3232,7 +3232,12 @@ def err_text(b, n=400):
 QSV_BUF_RETRY = (4, 16)  # lab 3003: a 1920x800 10-bit piece at 0.7 Mbps failed at w*h bits, passed at 4x and 16x
 
 
+RUN_S = 900  # a probe or short decode with no limit of its own still running after this is hung, not slow (they take
+# seconds; a GPU tool that hangs would hold the rebuild, and its viewer, for good): a failed step like any other
+
+
 def run(cmd, check=True, timeout=None):
+    timeout = RUN_S if timeout is None else timeout
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=timeout)
         # hevc_qsv hands back an empty frame ("Invalid FrameType:0") when a picture outgrows its output buffer, which
@@ -5356,7 +5361,7 @@ def plan(a, rep, work):
             cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(a.synth_shift), "-i", a.orig, "-t", "%.3f" % dur,
                    "-map", "0:v:0", "-map", "0:a:0", "-vf", "scale=-2:720", "-c:v", "libx264", "-crf", "23",
                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-b:a", "128k", repl]
-        run(cmd)
+        run(cmd, timeout=ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * dur)
         rep["synth"] = {"shift": a.synth_shift, "copy": bool(a.synth_copy)}
     if not repl:
         raise Refuse("--repl is required without --synth-shift")
@@ -6797,7 +6802,7 @@ def ffmpeg_errors(path, ss, dur):
     # ffmpeg still parses every header in software and reports what it rejects; damage inside slice data that the GPU
     # conceals is the SSIM, frame-time and Plex-decode checks' job
     r = run(["ffmpeg", "-nostdin", "-v", "error"] + hw_dec() + ["-ss", "%.3f" % ss, "-t", "%.3f" % dur, "-i", path,
-             "-map", "0:v", "-map", "0:a", "-f", "null", "-"], check=False)
+             "-map", "0:v", "-map", "0:a", "-f", "null", "-"], check=False, timeout=ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * dur)
     lines = [x for x in r.stderr.decode("utf-8", "replace").splitlines() if x.strip()]
     return {"count": len(lines), "first": lines[:20]}
 
