@@ -4266,8 +4266,8 @@ def rebuild_blockers(path):
         audio = sorted({why for t in tr if t["type"] == 2 and (why := audio_blocker(t))})
         if audio:
             return "; ".join(audio)
-        if not m.vcues():
-            return "no video cues"
+        if len(m.vcues()) < 2:  # a stretch needs a cue on each side; seam_cut punches the whole middle below two
+            return "fewer than 2 video cues"
         for x in vt:
             if why := dv_blocker(x["codec"], x["dv"], base_colour(x), carry=True):
                 return why

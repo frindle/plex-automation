@@ -300,12 +300,18 @@ def test_parse_tracks_reads_the_bit_depth(tmp_path):
     (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 1, "V_AV1", w=640, h=360), True,
      "video codec V_AV1 on video track 2"),
     (_track(1, 1, "V_MPEGH/ISO/HEVC", w=640, h=360) + _track(2, 18, "B_VOBBTN"), True, "track type 18"),
-    (DEFAULT_TRACKS, False, "no video cues"),
+    (DEFAULT_TRACKS, False, "fewer than 2 video cues"),
 ])
 def test_rebuild_blockers(tmp_path, body, cues, why):
     p = str(tmp_path / "f.mkv")
     make_mkv(p, tracks_body=body, cues=cues)
     assert st.rebuild_blockers(p) == why
+
+
+def test_rebuild_blockers_refuses_a_single_video_cue(tmp_path):
+    p = str(tmp_path / "f.mkv")
+    make_mkv(p, n_clusters=1)
+    assert st.rebuild_blockers(p) == "fewer than 2 video cues"
 
 
 def test_rebuild_blockers_refuses_avi_and_garbage(tmp_path):
