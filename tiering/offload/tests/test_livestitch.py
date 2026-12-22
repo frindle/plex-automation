@@ -2012,6 +2012,21 @@ def test_a_long_stretch_is_built_from_the_viewer_on_and_the_pieces_behind_them_l
     assert ls.applied(stub.path, ID) == [(3 * KIB, 13 * KIB)]
 
 
+def test_a_slow_rebuild_says_how_many_pieces_are_built(stub, caplog):
+    # 12-22 F3 (an mp4 of UHD HDR10): 40 minutes of pieces with no line looked like a hang
+    caplog.set_level("INFO", logger="tiering.livestitch")
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(ls, "PROGRESS_S", 0.0)
+        r = _rescue(stub, [])
+        try:
+            assert r.take(4)
+            r.seen(set(range(14)) - {4})
+            _wait(r)
+        finally:
+            r.close()
+    assert any("pieces built" in x.getMessage() for x in caplog.records)
+
+
 # ---- the early pick (warm): at the second wrong read of a watched chunk, before any stretch
 
 def _until(cond, s=5.0):
