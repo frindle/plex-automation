@@ -376,6 +376,27 @@ class UsenetFile:
             except NntpUnavailable as e:
                 raise CannotTell(f"provider {e.kind}") from None
 
+    def plain_parts(self) -> int:
+        """How many parts the file posted as itself has, once the NZB is seen to list every
+        one of them (``_find``: its yEnc size is L's, the first part starts it and the count
+        fits one part size). STAT only asks about the articles an NZB lists, so a PAR2 proof
+        of a plain post needs this. CannotTell for a RAR set or anything else."""
+        with self.mu:
+            if self.failed:
+                raise CannotTell(self.failed)
+            try:
+                if self.ids is None and self.vols is None:
+                    self._find()
+            except NntpUnavailable as e:
+                self.vols = None  # a half-probed RAR set is not kept
+                raise CannotTell(f"provider {e.kind}") from None
+            except CannotTell as e:
+                self.vols, self.failed = None, str(e)  # as read(): no file to read
+                raise
+            if self.ids is None:
+                raise CannotTell("posted in rar volumes")
+            return len(self.ids)
+
     def rar_volumes(self) -> list[tuple[int, int, bytes, bytes]]:
         """(start, length, head, tail) per volume of the stored RAR5 set that holds L: L's
         slice [start, start + length) sits between ``head`` (the volume's bytes before it)

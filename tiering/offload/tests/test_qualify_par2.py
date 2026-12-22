@@ -9,7 +9,7 @@ import zlib
 import pytest
 
 from test_qualify import REL, World
-from test_usenet_read import nzb_of, post, rar_volume
+from test_usenet_read import nzb_of, post, rar_volume, yenc
 from tiering.offload import altmount as am
 from tiering.offload import par2
 from tiering.offload import usenet_read as ur
@@ -19,7 +19,7 @@ CH = 4096
 SLICE = 10_000
 SIZE = 120_007  # not a multiple of the slice: the last slice is summed padded
 PAR_IDS = ["p0@t"]
-VOL_IDS = ["pv0@t", "pv1@t"]  # recovery volume: named in the NZB, never fetched
+VOL_IDS = ["pv0@t", "pv1@t"]  # recovery volume: named in the NZB, never read as the index
 PATH = f"/movies/{REL}/{REL}.mkv"
 
 
@@ -65,12 +65,15 @@ IDX = "&quot;x.par2&quot;"
 
 
 def plain_nzb(content, srv, index=None, extra_files=()):
-    """The media file, the par2 index and a recovery volume (whose articles do not exist)."""
+    """The media file, the par2 index and a recovery volume."""
     media = [f"s{i}@t" for i in range(40)]
+    # the first part's body only: it places the file (plain_parts); a chunk read still cannot tell
+    srv.bodies[media[0]] = yenc(content[:-(-len(content) // 40)], 1, 40, 1, len(content))
     files = [("&quot;x.mkv&quot;", media, len(content) * 21 // 20 // 40 + 1), *extra_files]
     if index is None:
         return nzb_of(*files), media
     post(srv, index, PAR_IDS)
+    post(srv, b"v" * 1000, VOL_IDS)  # the biggest file here: its first part is probed for L's size
     files += [(IDX, PAR_IDS, 500), ("&quot;x.vol00+01.par2&quot;", VOL_IDS, 90_000)]
     return nzb_of(*files), media + PAR_IDS + VOL_IDS
 
@@ -152,7 +155,6 @@ def test_a_one_byte_difference_in_l_is_hash_mismatch(tmp_path, monkeypatch, remo
 def test_a_hole_in_l_is_local_damaged_and_strikes_nothing(tmp_path, monkeypatch):
     w = make(tmp_path, monkeypatch)
     post(w.prim, w.content, [f"s{i}@t" for i in range(40)])  # the articles say what L should hold
-    post(w.prim, b"v" * 1000, VOL_IDS)  # the recovery volume is probed for the media file's size
     monkeypatch.setattr(q, "HOLE_MIN", 1000)  # random bytes are zero here and there: not a whole 4096
     try:
         bad = bytearray(w.content)
@@ -290,6 +292,47 @@ def test_a_sample_that_stays_wrong_is_hash_mismatch(tmp_path, monkeypatch):
         w.dav.files[PATH] = bytes(bad)
         r = w.run()
         assert not r.ok and r.reasons == ["hash_mismatch"] and r.steps["hash"]["first_bad"] == 0
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("lost", [17, 39])
+def test_an_nzb_that_lacks_a_part_of_the_file_is_never_proven_by_par2(tmp_path, monkeypatch, lost):
+    """The PAR2 describes the poster's file; the STAT asks only about the articles this NZB
+    lists. A part the NZB lacks (a middle one, the last one) must not pass on samples."""
+    def nzb(w, content):
+        media = [f"s{i}@t" for i in range(40)]
+        p = post(w.prim, content, media)
+        post(w.prim, build_par2([("x.mkv", content)]), PAR_IDS)
+        segs = "".join(f'<segment bytes="{p + 100}" number="{i + 1}">{m}</segment>'
+                       for i, m in enumerate(media) if i != lost)
+        raw = ('<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">'
+               f'<file subject="&quot;x.mkv&quot;"><segments>{segs}</segments></file>'
+               f'<file subject="{IDX}"><segments><segment bytes="500" number="1">{PAR_IDS[0]}'
+               "</segment></segments></file></nzb>").encode()
+        return raw, [m for i, m in enumerate(media) if i != lost] + PAR_IDS
+    w = make(tmp_path, monkeypatch, index_of=None, nzb=nzb)
+    try:
+        u = ur.UsenetFile(w.nzb, w.prim.cfg(), SIZE)
+        try:
+            with pytest.raises(q.Par2Skip, match="the post cannot be placed"):
+                q.par2_plan(u, str(w.lib), SIZE)
+        finally:
+            u.close()
+        r = w.run(full_read=False)
+        assert not r.ok and r.reasons == ["par2_unproven"]
+        assert "the post cannot be placed" in r.steps["hash"]["why"]
+    finally:
+        w.close()
+
+
+def test_a_plain_par2_proof_needs_the_file_posted_as_itself(tmp_path, monkeypatch):
+    w = make(tmp_path, monkeypatch)
+    try:
+        del w.prim.bodies["s0@t"]  # the first part cannot be fetched: the file is not placed
+        r = w.run()
+        assert r.ok and r.steps["hash"]["path"] == "full"
+        assert "the post cannot be placed" in r.steps["hash"]["why"]
     finally:
         w.close()
 

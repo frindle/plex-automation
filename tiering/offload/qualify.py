@@ -1418,6 +1418,12 @@ def par2_plan(usenet, lib_path: str, size: int):
     if same:
         if same[0].md16k != md16k:
             raise Par2Skip("no match: first 16 KiB differ")
+        try:
+            # the PAR2 describes the poster's file, not this NZB's list of it: a part the NZB
+            # lacks is never STATed and almost never sampled
+            usenet.plain_parts()
+        except CannotTell as e:
+            raise Par2Skip(f"no match, the post cannot be placed: {e}"[:80]) from None
         return {"kind": "par2", "slice": slice_size, "vols": [(0, size, b"", b"")], "descs": same}
     try:
         vols = usenet.rar_volumes()
