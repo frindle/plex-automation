@@ -19,6 +19,8 @@ Environment (all read by the client constructors, none logged):
                                         TIERING_DB; background reads wait when it is spent (see bgreads.py)
   TIERING_QUALIFY_PAR2                  default 1: prove the upload's bytes by its PAR2 and read back only a few
                                         sample chunks; 0: read the whole upload back for every file (qualify.py)
+  TIERING_QUALIFY_FULL_READ             default 0: a file the PAR2 cannot prove is refused (par2_unproven, nothing
+                                        struck or downloaded); 1: read its whole upload back instead (qualify.py)
   ESCALATION_QUEUE_URL, ESCALATION_QUEUE_TOKEN, ESCALATION_REPO
                                         optional, all three or none: an indexer answer the client
                                         cannot read is reported to the queue as a count and the
@@ -128,7 +130,8 @@ def qualify_from_env(env=None):
         return qualify.qualify(row, reader=c.reader, importer=c.importer, indexers=c.indexers,
                                stat_primary=c.stat_primary, stat_secondary=c.stat_secondary,
                                archive_dir=c.archive, reads=read_counter(e), uses_path=uses_path,
-                               par2=e.get("TIERING_QUALIFY_PAR2", "1").strip().lower() not in ("0", "false", "no", "off"))
+                               par2=e.get("TIERING_QUALIFY_PAR2", "1").strip().lower() not in ("0", "false", "no", "off"),
+                               full_read=e.get("TIERING_QUALIFY_FULL_READ", "0").strip().lower() in ("1", "true", "yes", "on"))
     return run
 
 

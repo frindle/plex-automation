@@ -411,3 +411,52 @@ def test_a_failed_rar_probe_leaves_the_full_read_able_to_say_why(tmp_path, monke
         assert h.get("usenet_why") != "error", h
     finally:
         w.close()
+
+
+@pytest.mark.parametrize("v,on", [(None, False), ("0", False), ("1", True), (" Yes ", True), ("off", False)])
+def test_the_full_read_switch_defaults_off(monkeypatch, v, on):
+    from tiering.offload import wiring
+    seen = {}
+    monkeypatch.setattr(wiring, "clients", lambda e: type("C", (), {
+        "reader": 0, "importer": 0, "indexers": 0, "stat_primary": 0, "stat_secondary": 0,
+        "archive": 0})())
+    monkeypatch.setattr(wiring, "read_counter", lambda e: None)
+    monkeypatch.setattr(q, "qualify", lambda row, **kw: seen.setdefault("full", kw["full_read"]))
+    wiring.qualify_from_env({} if v is None else {"TIERING_QUALIFY_FULL_READ": v})({})
+    assert seen["full"] is on
+
+
+def test_no_full_read_refuses_a_release_without_par2_and_reads_nothing(tmp_path, monkeypatch, remote_bytes):
+    w = make(tmp_path, monkeypatch, index_of=None)
+    try:
+        r = w.run(full_read=False)
+        assert not r.ok and r.reasons == ["par2_unproven"]
+        h = r.steps["hash"]
+        assert h["path"] == "full" and "no par2" in h["why"] and not h.get("struck")
+        assert sum(remote_bytes) == 0 and r.read_bytes == 0  # neither the upload nor L was read
+    finally:
+        w.close()
+
+
+def test_no_full_read_refuses_a_mismatch_and_strikes_nothing(tmp_path, monkeypatch, remote_bytes):
+    w = make(tmp_path, monkeypatch)
+    try:
+        bad = bytearray(w.content)
+        bad[70_000] ^= 1
+        w.lib.write_bytes(bytes(bad))
+        r = w.run(full_read=False)
+        assert not r.ok and r.reasons == ["par2_unproven"]
+        h = r.steps["hash"]
+        assert h["path"] == "par2" and h["kind"] == "mismatch" and not h.get("struck")
+        assert sum(remote_bytes) == 0 and r.read_bytes == SIZE  # L was read for the proof
+    finally:
+        w.close()
+
+
+def test_no_full_read_still_passes_a_matching_release_by_samples(tmp_path, monkeypatch, remote_bytes):
+    w = make(tmp_path, monkeypatch)
+    try:
+        r = w.run(full_read=False)
+        assert r.ok and r.steps["hash"]["path"] == "par2" and 0 < sum(remote_bytes) < SIZE
+    finally:
+        w.close()

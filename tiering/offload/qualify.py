@@ -1478,17 +1478,19 @@ def hash_local_par2(path: str, size: int, plan: dict):
 
 def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_secondary,
             archive_dir: str, clock=time.time, reads=None, uses_path=None,
-            par2: bool = True) -> QualifyResult:
+            par2: bool = True, full_read: bool = True) -> QualifyResult:
     """Run the five steps. Every call records an attempt for the row (so ``oldest_first``
     rotates it), whichever way it ends. ``reads`` (a ``bgreads.ReadCounter``): step 3's
     whole-file read takes one from it first and is not started when it is empty. ``par2``
-    (TIERING_QUALIFY_PAR2): prove the bytes by the release's PAR2 where it can."""
+    (TIERING_QUALIFY_PAR2): prove the bytes by the release's PAR2 where it can. ``full_read``
+    (TIERING_QUALIFY_FULL_READ): where the PAR2 cannot prove them, read the whole upload back;
+    False refuses the row instead (``par2_unproven``, nothing struck, nothing downloaded)."""
     noted: list = []
     try:
         res = _qualify(row, noted, reader=reader, importer=importer, indexers=indexers,
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
-                       par2=par2)
+                       par2=par2, full_read=full_read)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
         return res
@@ -1514,7 +1516,7 @@ def _drop_import(importer, remote, uses_path) -> None:
 
 def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary,
              stat_secondary, archive_dir: str, clock=time.time, reads=None,
-             uses_path=None, par2: bool = True) -> QualifyResult:
+             uses_path=None, par2: bool = True, full_read: bool = True) -> QualifyResult:
     fields: dict = {}
     steps: dict = {}
     name = release_name_of(row)
@@ -1962,6 +1964,8 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 why = str(e)
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
+        if not plan and not full_read:  # before L is read: no proof, no download
+            return fail("hash", "par2_unproven", path="full", why=why)
         if plan:
             try:
                 local, verdict = hash_local_par2(str(lib_path), local_size_of(lib_path), plan)
@@ -1978,6 +1982,9 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 only = sample_offsets(row.get("id") or name, local_size_of(lib_path))
             else:
                 why = verdict
+            if verdict != "ok" and not full_read:  # a mismatch is not struck: L may be the damaged one
+                return fail("hash", "par2_unproven", path=plan["kind"], why=why,
+                            kind="mismatch" if verdict == "mismatch" else "unproven")
         if local is None:
             try:
                 local = sha256_file(str(lib_path))
