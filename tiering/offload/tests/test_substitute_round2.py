@@ -209,7 +209,11 @@ def test_recovery_keeps_the_journal_when_the_new_stub_is_gone_but_l_is_new(tmp_p
     assert out["stuck"] == 1 and out["back"] == 0
     assert w.sub.journal_all(w.db)  # kept for a person, not dropped
     assert os.path.basename(os.readlink(w.lib)) == os.path.basename(new["stub_path"])
-    assert [e for e in w.st.events(w.db, OLD) if e["kind"] == "substitute_failed"]
+    failed = [e for e in w.st.events(w.db, OLD) if e["kind"] == "substitute_failed"]
+    assert failed
+    # the runner asks again every pass: the journal stays, the row's log does not grow with it
+    assert w.sub.recover_swaps(w.db, w.deps)["stuck"] == 1 and w.sub.journal_all(w.db)
+    assert [e for e in w.st.events(w.db, OLD) if e["kind"] == "substitute_failed"] == failed
 
 
 # ---- one kv key per record

@@ -1385,9 +1385,11 @@ def recover_swaps(db, d: Deps) -> dict:
                     else:
                         # L is the new entry (it would dangle), or it cannot be read (a disk not
                         # mounted yet), or it is something else: decide nothing, keep the journal
-                        st.log_event(db, owner, "substitute_failed",
-                                     {"reason": f"L is {state} and the new row or stub is missing;"
-                                                " journal kept"})
+                        if rec.get("noted") != state:  # once per state, not once per runner pass
+                            st.log_event(db, owner, "substitute_failed",
+                                         {"reason": f"L is {state} and the new row or stub is missing;"
+                                                    " journal kept"})
+                            journal_put(db, {**rec, "noted": state})
                         out["stuck"] += 1
                 else:
                     err = _complete(db, rec, d)
