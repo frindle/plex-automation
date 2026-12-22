@@ -658,7 +658,17 @@ def _test_unreadable(id, path=None) -> bool:
     path = path or os.environ.get("TIERING_TEST_UNREADABLE_FILE") or TEST_UNREADABLE_FILE
     try:
         with open(path) as f:
-            return json.load(f).get(id) is True
+            return json.load(f).get(id) in (True, "route")
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _test_route(id, path=None) -> bool:
+    """A test-unreadable row marked "route": its reads fail the same, but the real switch or release replace runs."""
+    path = path or os.environ.get("TIERING_TEST_UNREADABLE_FILE") or TEST_UNREADABLE_FILE
+    try:
+        with open(path) as f:
+            return json.load(f).get(id) == "route"
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -3386,7 +3396,7 @@ class Runner:
         changed and the caller falls back to what it did before this existed. Never raises."""
         if not self._replace_on():
             return False
-        if _test_row(id):  # also a row whose setup kept a hold copy, after its test removed its marks
+        if _test_row(id) and not _test_route(id):  # also a row whose setup kept a hold copy, after its test removed its marks
             log.info("background replace %s skipped: a test row never takes a real release swap", id)
             return False
         for _ in range(240):  # a demote that is just ending (it found no exact NZB) holds the row
@@ -4789,8 +4799,10 @@ class Runner:
             self._alert(f"{what}_failed", id, reason=res.reason)
             if what == "promote" and res.reason in UNOBTAINABLE and (_test_dead(id) or _test_unreadable(id)):
                 # a test-dead stretch or a test-unreadable row only reads as gone: no release swap or lost flow
-                log.warning("promote %s: TEST row (test file); no switch, replace or lost flow", id)
-                return
+                if not _test_route(id):
+                    log.warning("promote %s: TEST row (test file); no switch, replace or lost flow", id)
+                    return
+                log.warning("promote %s: TEST route row (test file): the real switch or replace runs; no lost flow", id)
             if what == "promote" and res.reason in UNOBTAINABLE:
                 # the exact remote copy cannot be had (a bad chunk on every copy, a remote that
                 # stays short, a remote that cannot be read): if someone is watching, move them
@@ -4806,8 +4818,14 @@ class Runner:
                     # swapped in, in its own thread; when none qualifies the lost flow runs
                     def replace_or_lost():
                         if not self._replace_one(id, why):
+                            if _test_route(id):
+                                log.warning("promote %s: TEST route row: no replacement taken; no lost flow", id)
+                                return
                             self._lost(self._open(), id, res, why)
                     self._spawn(replace_or_lost)
+                    return
+                if _test_route(id):
+                    log.warning("promote %s: TEST route row: no replacement taken; no lost flow", id)
                     return
                 self._lost(db, id, res, why)
 

@@ -92,3 +92,44 @@ def test_a_test_unreadable_row_reads_nothing(tmp_path, monkeypatch):
     assert e.value.errno == 5 and e.value.span_s == 0
     with pytest.raises(OSError):
         R._Unreadable().read_articles("r", 0, 10)
+
+
+def test_a_route_row_is_unreadable_and_route(tmp_path, monkeypatch):
+    p = tmp_path / "unr.json"
+    p.write_text(json.dumps({"a" * 16: True, "b" * 16: "route", "c" * 16: "yes"}))
+    monkeypatch.setenv("TIERING_TEST_UNREADABLE_FILE", str(p))
+    assert R._test_unreadable("a" * 16) and not R._test_route("a" * 16)
+    assert R._test_unreadable("b" * 16) and R._test_route("b" * 16) and R._test_row("b" * 16)
+    assert not R._test_unreadable("c" * 16) and not R._test_route("c" * 16)
+    monkeypatch.setenv("TIERING_TEST_UNREADABLE_FILE", str(tmp_path / "missing.json"))
+    assert not R._test_unreadable("b" * 16) and not R._test_route("b" * 16)
+
+
+def _route_rig(tmp_path, monkeypatch, mark, **kw):
+    from offload import ops
+    from test_substitute import world
+    from test_substitute_runner import OLD, runner_for
+    f = tmp_path / "unreadable.json"
+    f.write_text(json.dumps({OLD: mark}))
+    monkeypatch.setenv("TIERING_TEST_UNREADABLE_FILE", str(f))
+    w = world(tmp_path, monkeypatch, **kw)
+    h = runner_for(tmp_path, monkeypatch, w)
+    h.run._auto_switch = lambda *a, **k: "no_session"
+    h.run._after(w.db, OLD, "promote", ops.Result(False, "failed", 0, "remote unreadable"))
+    h.run.join()
+    return h, OLD
+
+
+def test_a_route_row_unreadable_promote_takes_a_release_replace(tmp_path, monkeypatch):
+    h, old = _route_rig(tmp_path, monkeypatch, "route")
+    assert h.calls == [old] and h.lost == []
+
+
+def test_a_plain_true_row_unreadable_promote_never_substitutes_or_goes_lost(tmp_path, monkeypatch):
+    h, _ = _route_rig(tmp_path, monkeypatch, True)
+    assert h.calls == [] and h.lost == []
+
+
+def test_a_route_row_with_no_replacement_never_goes_lost(tmp_path, monkeypatch):
+    h, old = _route_rig(tmp_path, monkeypatch, "route", planned=None, found=None)
+    assert h.calls == [old] and h.lost == []
