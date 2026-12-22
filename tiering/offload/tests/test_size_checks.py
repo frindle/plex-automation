@@ -129,6 +129,36 @@ def test_nzb_problem_ignores_par2_and_takes_the_largest_file():
     assert q.nzb_problem(rar, 3000) == "size_out_of_ratio"  # the sum is too small as well
 
 
+def _nzb(*files):
+    body = "".join(
+        f'<file subject="{s.replace(chr(34), "&quot;")}"><segments>'
+        + "".join(f'<segment bytes="{b}" number="{i + 1}">m{n}x{i}@t</segment>' for i, b in enumerate(bs))
+        + "</segments></file>" for n, (s, bs) in enumerate(files))
+    return f'<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">{body}</nzb>'.encode()
+
+
+def test_nzb_problem_takes_a_file_that_is_not_the_largest():
+    # two media files in one upload: the local one is the smaller
+    two = _nzb(('"a.s01e01.mkv" yEnc', [1_050]), ('"a.s01e02.mkv" yEnc', [4_000]))
+    assert q.nzb_problem(two, 1000) is None
+    assert q.nzb_problem(two, 2000) == "size_out_of_ratio"  # neither is near 2000, nor their sum
+
+
+def test_nzb_problem_counts_a_rar_set_apart_from_other_sets_and_extras():
+    # old-named volumes (.rar, .r00...) of the file, beside a big extras set and a sample
+    nzb = _nzb(*[(f'"a.{n}" yEnc', [250]) for n in ("rar", "r00", "r01", "r02")],
+               *[(f'"extras.part{i}.rar" yEnc', [900]) for i in range(1, 6)],
+               ('"sample.mkv" yEnc', [20]))
+    assert q.nzb_problem(nzb, 1000) is None
+    assert q.nzb_problem(nzb, 3000) == "size_out_of_ratio"
+
+
+def test_nzb_problem_does_not_count_par2_volumes_without_the_extension():
+    nzb = _nzb(('"a.mkv" yEnc', [500]), ('"a.vol000+01" yEnc', [100]), ('"a.vol001+02" yEnc', [900_000]))
+    assert q.nzb_problem(nzb, 450) is None
+    assert q.nzb_problem(nzb, 2000) == "size_out_of_ratio"  # the par2 never makes a file the size
+
+
 # ---- fix 3: the @file allowlist is read again each pass
 
 def _only_runner(tmp_path, monkeypatch, body):

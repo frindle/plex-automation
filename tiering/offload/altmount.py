@@ -316,15 +316,18 @@ class WebDavReader:
             out.append({"name": name, "path": d + name, "size": size, "is_dir": is_dir})
         return out
 
-    def find_media(self, remote_path: str) -> str:
-        """If ``remote_path`` is a directory, return its largest media file."""
+    def find_media(self, remote_path: str, want_size: int | None = None) -> str:
+        """If ``remote_path`` is a directory, return its largest media file, or the one media
+        file of ``want_size`` bytes when there is exactly one (an upload of several media
+        files: the caller wants the one it holds)."""
         if remote_path.lower().endswith(MEDIA_EXTS):
             return remote_path
         files = [e for e in self.listdir(remote_path)
                  if not e["is_dir"] and e["name"].lower().endswith(MEDIA_EXTS)]
         if not files:
             raise ImportFailed("no media file in imported folder", "no_media")
-        return max(files, key=lambda e: e["size"])["path"]
+        same = [e for e in files if want_size and e["size"] == want_size]
+        return (same[0] if len(same) == 1 else max(files, key=lambda e: e["size"]))["path"]
 
 
 # ---------------------------------------------------------------- import
@@ -450,8 +453,9 @@ class ImportClient:
                 return s
         return None
 
-    def import_nzb(self, nzb_bytes: bytes, release_name: str) -> str:
-        """Import and wait. Returns the WebDAV path of the media file.
+    def import_nzb(self, nzb_bytes: bytes, release_name: str, want_size: int | None = None) -> str:
+        """Import and wait. Returns the WebDAV path of the media file (the one of
+        ``want_size`` bytes among several, else the largest).
 
         Raises ImportFailed if AltMount marks the job failed, ImportTimeout if
         it is not done in time. The caller keeps its own archive copy of the NZB.
@@ -495,7 +499,7 @@ class ImportClient:
             if slot:
                 st = (slot.get("status") or "").lower()
                 if st == "completed":
-                    path = self._remote_path(slot)
+                    path = self._remote_path(slot, want_size)
                     with self._jobs_mu:
                         self._jobs[path] = job_id
                     return path
@@ -518,7 +522,7 @@ class ImportClient:
             logging.getLogger(__name__).warning(
                 "altmount: a failed import could not be removed (%s)", type(e).__name__)
 
-    def _remote_path(self, slot: dict) -> str:
+    def _remote_path(self, slot: dict, want_size: int | None = None) -> str:
         p = (slot.get("storage") or slot.get("path") or "").replace("\\", "/")
         if not p:
             raise ImportFailed("altmount reported no path")
@@ -529,5 +533,5 @@ class ImportClient:
         if not p.startswith("/"):
             p = "/" + p
         if self._reader is not None:
-            p = self._reader.find_media(p)
+            p = self._reader.find_media(p, want_size)
         return p
