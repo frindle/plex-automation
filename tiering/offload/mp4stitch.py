@@ -35,7 +35,7 @@ CODEC = {b"avc1": AVC, b"avc3": AVC, b"hvc1": HEVC, b"hev1": HEVC, b"dvh1": HEVC
 KIND = {b"vide": 1, b"soun": 2, b"subt": 17, b"text": 17, b"sbtl": 17}
 MAX_IDR_GAP_S = 30  # the live stitch moves the end of a stretch on to an IDR at most this far (livestitch.WIDEN_S)
 MAX_GOP = 600  # frames; a longer GOP is one encode too long to hold
-MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen (a plain b: dropped)
+MAX_PASSES = 5  # encodes of one GOP before a frame still bigger than its slot is frozen (a plain b: all-skip)
 LATE_QP = 40  # but a P or B under this QP takes bigger QP jumps first: soft frames look better than a frozen picture
 SPREAD_PASS = 6  # from this encode a frame still too big freezes the rest of its GOP: a freeze can push the frames after it over
 LATE_BUMP = 2  # from the fifth encode, while any frame is too big, every other frame's QP also rises this much: one frame's raise
@@ -43,14 +43,22 @@ LATE_BUMP = 2  # from the fifth encode, while any frame is too big, every other 
 # pass, then 179 and 118 frames frozen); a GOP-wide raise shrinks them all together, so nothing a raise touches grows
 LATE_NEAR = 0.8  # ...but only frames within 20% of their slot, never the I or an anchor frozen frames copy: lab 1836 raised the I
 # five times to 16% of its slot, and frames frozen on a picture that soft no longer fit at QP 51 (B35 244 bytes, slot 129)
-HARD_PASSES = 9  # then a plain b still too big is dropped (filler only); anything else fails the GOP
+REFINE_PASSES = 2  # extra encodes of a GOP that fit, to spend QP on frames far under their slot (an AVC stretch at 0.074 bits/pixel scored
+# SSIM 0.9843 with the seeds' cautious QPs); each is kept only if every frame still fits, so it can never fail a GOP
+REFINE_LOW = 0.6  # a frame under this share of its slot is lowered
+REFINE_X = 2.0  # ...while the GOP, at JOBS runs side by side, would still be built at this many times real time: the floor is 1.5
+HARD_PASSES = 9  # then a plain b still too big is all-skip; anything else fails the GOP
 ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is hung, not slow: a failed encode, tried again
 RUN_S = 900  # a decode or encode of one GOP (or one run's spool) still running after this is hung, not slow: the GPU takes
 # seconds, a niced CPU decode of MAX_GOP pictures minutes. A failed step like any other, so the rebuild goes on instead of waiting
 FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
 SPOOL_KEEP = 2 << 30  # bytes of one GOP's decoded pictures kept between encode passes (RAM, or the work folder's page cache)
-JOBS = 2  # runs of GOPs encoded side by side
-RUN_BYTES = 512 << 20  # decoded pictures of one run (GOPs sharing one decode): two runs at once stay about 1 GB of RAM
+JOBS = max(1, min(4, int(os.environ.get("TIERING_MP4_JOBS", "3"))))  # runs of GOPs encoded side by side: one Quick Sync session each
+# (Plex holds up to 5 more) and one spool of up to SPOOL_KEEP each. One GOP's passes leave the engine idle while the next decodes
+SEED_Q = 0.9  # the share of the last GOP's frames a first-pass QP is meant to fit (every pass costs a whole GOP's encode)
+SEED_MIN = 6  # frames of one type a GOP needs for its slot sizes to say anything about the QPs they took
+HEADROOM = 0.85  # a GOP that fit in one pass with no frame over this share of its slot starts the next one QP higher in size
+RUN_BYTES = 512 << 20  # decoded pictures of one run (GOPs sharing one decode): JOBS runs at once hold up to JOBS x this
 CHUNK_S = 30
 MAX_HELD = 8  # pictures a decoder drops after the stretch (RASL after the CRA marked BLA): the last rebuilt frame is held for them
 MAX_HELD_S = 0.34  # and for no longer than this
@@ -838,7 +846,7 @@ def _gpu_aus_why(aus, codec, kinds, ranks=None, reorder=0):
 def _order_why(aus, codec, kinds, ranks, reorder):
     """why a decoder would not show the encode's pictures in the display order ranks (of each, decode order), or
     None: the SPS must hold back at least reorder frames, the pictures' order counts (first slice headers) must rise
-    with the ranks, and a b must be a picture nothing refers to (a dropped one then leaves no hole)"""
+    with the ranks, and a b must be a picture nothing refers to (an all-skip one then leaves no hole)"""
     try:
         sps = next(x for x in aus[0][0] if _ps_type(codec, x) == SPS[codec])
         if codec == AVC:
@@ -1064,6 +1072,31 @@ def _free(path):
         return 0
 
 
+_SPOOL = {"lock": threading.Lock(), "held": 0}  # bytes of /dev/shm promised to spools that are filling or filled
+
+
+def _spool_open(S, nbytes, shm_ok=True):
+    """(path, bytes of /dev/shm held) of an empty spool for nbytes of pictures. /dev/shm only if this one and the spools of
+    every GOP encoding beside it fit with room to spare: a spool is empty when its space is asked, so what the others are about
+    to write is counted here (counted twice once written, which only errs towards the work folder)"""
+    with _SPOOL["lock"]:
+        shm = shm_ok and nbytes * 2 + _SPOOL["held"] < _free("/dev/shm")
+        _SPOOL["held"] += nbytes * shm
+        try:
+            fd, path = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if shm else S.work)
+        except BaseException:  # nothing was made: nothing to hold
+            _SPOOL["held"] -= nbytes * shm
+            raise
+    os.close(fd)
+    return path, nbytes * shm
+
+
+def _spool_close(path, held):
+    sx._rm_quiet(path)
+    with _SPOOL["lock"]:
+        _SPOOL["held"] -= held
+
+
 def _filler(codec, f):
     """a filler NAL of exactly f bytes with its 4-byte length"""
     nal = (b"\x0c" if codec == AVC else b"\x4c\x01") + b"\xff" * (f - FILL_MIN[codec]) + b"\x80"
@@ -1072,6 +1105,40 @@ def _filler(codec, f):
 
 def _qp_step(size, slot):
     return 6 * math.log2(max(size, 1) / (0.9 * slot))
+
+
+def _fit_qp(pts, passes=2, worst=1.0):
+    """(a, s) for one picture type from the (slot, final QP) of the GOP's frames that were really coded: a frame of slot z
+    starts the next GOP at a - s*log2(z). Size falls 2x per 6 QP, so a small slot means a higher QP unless the picture is
+    just easy: s (0..6) is the share of that the data shows, a puts the line over SEED_Q of the frames. A GOP that fit at
+    once with room to spare (worst: its biggest frame/slot) goes a QP lower: the line would otherwise never come back down"""
+    if not pts:
+        return None
+    lz = [math.log2(max(z, 1)) for z, _q in pts]
+    qs = [q for _z, q in pts]
+    mz, mq = sum(lz) / len(lz), sum(qs) / len(qs)
+    var = sum((x - mz) ** 2 for x in lz)
+    s = 0.0
+    if len(pts) >= SEED_MIN and var > 1e-9:
+        s = min(6.0, max(0.0, -sum((x - mz) * (q - mq) for x, q in zip(lz, qs)) / var))
+    res = sorted(q - (mq + s * mz - s * x) for x, q in zip(lz, qs))
+    a = mq + s * mz + res[min(len(res) - 1, math.ceil(SEED_Q * len(res)) - 1)]
+    return a - (passes == 1 and worst <= HEADROOM), s
+
+
+def _seed_qp(model, slot, default):
+    """a frame's first QP from its type's _fit_qp line (default: no GOP before it)"""
+    return default if model is None else min(51, max(10, round(model[0] - model[1] * math.log2(max(slot, 1)))))
+
+
+def _skip_nal(ps, nals, w, h):
+    """the slice of a picture of an AVC GOP made all-skip (stitch.h264_skip_slice); ps: the encode's sets"""
+    if len(nals) != 1:
+        raise sx.ToolError("a picture of %d slices cannot be made all-skip" % len(nals))
+    sps, pps = (next((x for x in ps if x[0] & 0x1F == t), None) for t in (7, 8))
+    if not sps or not pps:
+        raise sx.ToolError("the encode has no parameter sets to skip a picture under")
+    return sx.h264_skip_slice(nals[0], sx.h264_sps_info(sps), sx.fake_il_pps(pps), (w + 15) // 16 * ((h + 15) // 16))
 
 
 def _gop_ss(S, g):
@@ -1085,8 +1152,8 @@ def _encode_gop(S, g, shared=None):
     too big; a frame whose size will not fall gets a bigger QP jump; one still too big after MAX_PASSES (or at QP 51) is frozen: it and the
     frames since the anchor before it show that anchor's picture (cheap to code: nothing changes); from
     SPREAD_PASS the rest of the GOP with it. A P or B under LATE_QP takes bigger jumps first, until the encode
-    before the last. From the fifth encode the QP of every P or B near its slot (LATE_NEAR) rises LATE_BUMP a pass as well. A plain b still too big after MAX_PASSES is dropped instead: nothing refers to it, so the
-    player holds the picture before for that one frame (jobs 1788/1791: a frozen b 10 bytes over its 180-byte
+    before the last. From the fifth encode the QP of every P or B near its slot (LATE_NEAR) rises LATE_BUMP a pass as well. A plain b still too big after MAX_PASSES is made all-skip instead (AVC; HEVC: dropped, filler only): nothing refers to it, so
+    it shows its references' mean (a dropped one the player replaces with the picture before) for that one frame (jobs 1788/1791: a frozen b 10 bytes over its 180-byte
     slot froze the 234 frames after it)."""
     iv, o, codec = S.ivs[g], S.orig, S.vt["codec"]
     D = list(range(iv["s"], iv["e"]))
@@ -1095,8 +1162,11 @@ def _encode_gop(S, g, shared=None):
     slot = [o.sizes[i] for i in D]
     anchors = sorted(r for r in ty if ty[r] in "IP")
     with S.lock:
-        seed = dict(S.qp_seed)
+        seed, model = dict(S.qp_seed), dict(getattr(S, "qp_model", None) or {})
+    sl = {rank[i]: o.sizes[i] for i in D}
     qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
+    if getattr(S, "qsv", None):  # qsvenc takes a QP a frame: its slot's size says where to start
+        qp = {r: _seed_qp(model.get(ty[r]), sl[r], qp[r]) for r in range(n)}
     frozen, grey, last, was_over, dropped = {}, set(), {}, set(), set()
     ss, nf, fps, pick = _gop_ss(S, g), n, None, None
     lead = rank[iv["s"]]  # leading pictures: shown before the sync sample (an open GOP's)
@@ -1117,41 +1187,52 @@ def _encode_gop(S, g, shared=None):
     if gpu and not qsv and pyr is None:
         raise sx.ToolError("a frame order Quick Sync cannot make")  # the gate refuses these files: not reached
     t0 = time.monotonic()
+    t_dec = t_enc = 0.0  # seconds in the GOP's own decode and in qsvenc, for the report
     pad, tight, pas = S.pad if S.share_x else None, False, -1
-    raw, fsz, off = None, 0, 0  # qsvenc: the decoded GOP in a file, once; one too big to keep is decoded again each pass
+    snap, tries, nref = None, 0, 0  # a refinement pass: what the pass before it made, to go back to if a frame went over
+    raw, fsz, off, held = None, 0, 0, 0  # qsvenc: the decoded GOP in a file, once; one too big to keep is decoded again each pass
     if qsv and shared:  # a run's spool, decoded already (_encode_run); this GOP's pictures start at off
         raw, off = shared
         fsz, keep = S.v["w"] * S.v["h"] * 3 // 2 * bps, True
     elif qsv:
         fsz = S.v["w"] * S.v["h"] * 3 // 2 * bps
         keep = nf * fsz <= SPOOL_KEEP
-        fd, raw = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if keep and nf * fsz * 2 < _free("/dev/shm") else S.work)
-        os.close(fd)
+        raw, held = _spool_open(S, nf * fsz, keep)
     try:
         while pas + 1 < HARD_PASSES:
             pas += 1
-            if qsv:
-                if not os.path.getsize(raw):
-                    _spool(_dec_cmd(S, ss, nf, fps, pad, raw), raw, nf, fsz, base + ".err")
-                with open(qpf, "w") as f:
-                    f.writelines(_qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey, off), pre))
-                _run_one(_qsvenc_cmd(S, qpf, es, *qsv, raw, fps), base + ".err")
-                if not keep:
-                    open(raw, "w").close()
-            else:
-                if gpu:
-                    enc = _enc_cmd_gpu(S, _sync_type_qp(qp, ty, frozen), es, bf, pyr)
-                else:
+            try:  # a refinement pass already has a fitting result in snap: a tool failing now must not lose it
+                if qsv:
+                    if not os.path.getsize(raw):
+                        t1 = time.monotonic()
+                        _spool(_dec_cmd(S, ss, nf, fps, pad, raw), raw, nf, fsz, base + ".err")
+                        t_dec += time.monotonic() - t1
                     with open(qpf, "w") as f:
-                        if pre:
-                            f.write("0 I 26\n" + "".join("%d P 26\n" % j for j in range(1, pre)))  # all P: no mini-GOP reaches into the GOP
-                        f.writelines("%d %s %d\n" % (pre + r, "i" if ty[r] == "I" and r != lead else ty[r], qp[r]) for r in range(n))
-                    enc = _enc_cmd(S, qpf, es, bf, lead, keyint, tight)
-                _run_pair(_dec_cmd(S, ss, nf, fps, pad), enc, n, frozen, grey, bps, base + ".err", pick, pre=pre)
-            with open(es, "rb") as f:
-                aus = _split_aus(f.read(), codec)
-            if len(aus) != pre + n:
-                raise sx.ToolError("%d access units from %d frames" % (len(aus), pre + n))
+                        f.writelines(_qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey, off), pre))
+                    t1 = time.monotonic()
+                    _run_one(_qsvenc_cmd(S, qpf, es, *qsv, raw, fps), base + ".err")
+                    t_enc += time.monotonic() - t1
+                    if not keep:
+                        open(raw, "w").close()
+                else:
+                    if gpu:
+                        enc = _enc_cmd_gpu(S, _sync_type_qp(qp, ty, frozen), es, bf, pyr)
+                    else:
+                        with open(qpf, "w") as f:
+                            if pre:
+                                f.write("0 I 26\n" + "".join("%d P 26\n" % j for j in range(1, pre)))  # all P: no mini-GOP reaches into the GOP
+                            f.writelines("%d %s %d\n" % (pre + r, "i" if ty[r] == "I" and r != lead else ty[r], qp[r]) for r in range(n))
+                        enc = _enc_cmd(S, qpf, es, bf, lead, keyint, tight)
+                    _run_pair(_dec_cmd(S, ss, nf, fps, pad), enc, n, frozen, grey, bps, base + ".err", pick, pre=pre)
+                with open(es, "rb") as f:
+                    aus = _split_aus(f.read(), codec)
+                if len(aus) != pre + n:
+                    raise sx.ToolError("%d access units from %d frames" % (len(aus), pre + n))
+            except sx.ToolError:  # _run_one turns a hang past RUN_S into one
+                if not snap:
+                    raise
+                pay, sizes, qp, dropped = snap
+                break
             if pre and qsv:  # the grey IDR's access unit is dropped, its sets kept for the GOP's IDR
                 aus = _radl_fix([(aus[0][0], aus[1][1], aus[1][2])] + aus[2:], [rank[i] for i in D], lead)
             if pas == 0 and gpu:  # no CPU decode to read the order back: the pictures' kinds
@@ -1177,8 +1258,8 @@ def _encode_gop(S, g, shared=None):
                 pas -= 1
                 continue
             ids_j = ids or S.pid
-            pay = []
-            for j, (ps, nals, _p) in enumerate(aus):
+
+            def sample(j, ps, nals):
                 body = sx.length_prefixed(nals, 4) if same else sx.set_ids(codec, sx.length_prefixed(nals, 4), 4, ids_j)
                 if j == 0 and not same:  # our sets under ids the original's never use (shared: only our PPS, at its SPS)
                     body = (b"" if ids else S.keep_ps) + sx.set_ids(codec, sx.length_prefixed(ps, 4), 4, ids_j) + body
@@ -1186,19 +1267,45 @@ def _encode_gop(S, g, shared=None):
                     body = sx.add_meta(body, 4, S.meta)
                 if getattr(S, "rpus", None):  # the donor's own HDR10+ SEI and Dolby Vision RPU of the picture shown at this sample's time
                     body = sx.add_meta(body, 4, S.rpus[D[j]])
-                pay.append(body)
+                return body
+
+            def skipped(j):  # a plain b given up: AVC codes it all-skip, a picture of its own; nothing (filler only) for HEVC, or where even that is too big
+                if codec != AVC:
+                    return b""
+                try:
+                    body = sample(j, aus[j][0], [_skip_nal(aus[0][0], aus[j][1], S.v["w"], S.v["h"])])
+                except sx.ToolError:  # more than one slice, no sets: as before the all-skip picture existed
+                    return b""
+                return body if len(body) == slot[j] or len(body) <= slot[j] - FILL_MIN[codec] else b""
+
+            pay = [sample(j, ps, nals) for j, (ps, nals, _p) in enumerate(aus)]
             for j in range(n):
-                if rank[D[j]] in dropped:  # nothing refers to a plain b: without it the player holds the picture before
-                    pay[j] = b""
+                if rank[D[j]] in dropped:  # nothing refers to a plain b: its slot holds a skipped picture instead
+                    pay[j] = skipped(j)
             sizes = [len(b) for b in pay]
             over = [j for j in range(n) if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
+            if over and snap:
+                pay, sizes, qp, dropped = snap
+                break
             if pas == HARD_PASSES - 1:
                 for j in over:
                     if ty[rank[D[j]]] == "b":
-                        pay[j] = b""
+                        pay[j] = skipped(j)
+                        dropped.add(rank[D[j]])
                 sizes = [len(b) for b in pay]
-                over = [j for j in over if pay[j]]
+                over = [j for j in over if sizes[j] > slot[j] - FILL_MIN[codec]]
             if not over:
+                nref += snap is not None
+                snap = None
+                skip = set(frozen) | grey | dropped | was_over  # a frozen or skipped picture has no QP to lower; a frame that was over swings back
+                low = [j for j in range(n) if qsv and 0 < sizes[j] < REFINE_LOW * slot[j] and qp[rank[D[j]]] > 10 and rank[D[j]] not in skip]
+                dur = n / float(S.fr_r)
+                if low and tries < REFINE_PASSES and pas + 2 < HARD_PASSES and JOBS * dur / REFINE_X >= (time.monotonic() - t0) * (pas + 2) / (pas + 1):
+                    tries += 1
+                    snap = (list(pay), list(sizes), dict(qp), set(dropped))
+                    for j in low:
+                        qp[rank[D[j]]] = max(10, qp[rank[D[j]]] + min(-1, round(_qp_step(sizes[j], slot[j]) / 2)))
+                    continue
                 break
             if pas == HARD_PASSES - 1:
                 raise sx.ToolError("%d frames still bigger than their slots after %d encodes: %s" % (
@@ -1255,8 +1362,10 @@ def _encode_gop(S, g, shared=None):
                     qp[r] = max(10, qp[r] + round(_qp_step(sizes[j], slot[j]) / 2))
             last = {j: sizes[j] for j in over}  # stuck: over again and no 3% smaller for the higher QP
     finally:
-        for x in filter(None, (qpf, es, base + ".err", None if shared else raw)):
+        for x in (qpf, es, base + ".err"):
             sx._rm_quiet(x)
+        if raw and not shared:
+            _spool_close(raw, held)
     out = [b + (_filler(codec, slot[j] - len(b)) if len(b) != slot[j] else b"") for j, b in enumerate(pay)]
     if [len(b) for b in out] != slot:
         raise sx.ToolError("a rebuilt sample missed its slot")
@@ -1267,9 +1376,17 @@ def _encode_gop(S, g, shared=None):
             q = sorted(qp[r] for r in range(n) if ty[r] == t and r not in frozen)
             if q:
                 S.qp_seed[t] = q[len(q) // 2]
-    return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "dropped": sizes.count(0), "grey": bool(grey),
+        if qsv and hasattr(S, "qp_model"):
+            jr = {rank[D[j]]: j for j in range(n)}
+            for t in "IPBb":
+                rs = [r for r in range(n) if ty[r] == t and r not in frozen and r not in dropped and r not in grey]
+                m = _fit_qp([(sl[r], qp[r]) for r in rs], pas + 1 - tries, max((sizes[jr[r]] / sl[r] for r in rs), default=1.0))
+                if m:
+                    S.qp_model[t] = m
+    return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "refined": nref, "dropped": sizes.count(0), "skipped": len(dropped) - sizes.count(0), "grey": bool(grey),
                  "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3), "tight": tight,
-                 "wall_s": round(time.monotonic() - t0, 1)}
+                 "wall_s": round(time.monotonic() - t0, 1),
+                 "dec_s": round(t_dec, 1), "enc_s": round(t_enc, 1)}
 
 
 def _share_ids(S, ps, pad=None):
@@ -1466,7 +1583,7 @@ def _plan(orig, a, rep, work):
         preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, meta=meta, rpus=rpus,
         pad=_share_pad(of, vt["w"], vt["h"]) if share_x else None,
         share_ref=next((int(p[4:]) for p in share_x if p.startswith("ref=")), None),
-        pid=sx.pick_ps_ids(codec, ps), qp_seed={}, lock=threading.Lock(), placed_v=[],
+        pid=sx.pick_ps_ids(codec, ps), qp_seed={}, qp_model={}, pilot=False, lock=threading.Lock(), placed_v=[],
         strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": loses}})
 
 
@@ -1493,14 +1610,18 @@ def _encode_run(S, gs):
         return [_encode_gop(S, gs[0])]
     ns = [S.ivs[g]["e"] - S.ivs[g]["s"] for g in gs]
     nf, fsz = sum(ns), S.v["w"] * S.v["h"] * 3 // 2 * (2 if S.v["pix_fmt"] == "yuv420p10le" else 1)
-    fd, raw = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if nf * fsz * 2 < _free("/dev/shm") else S.work)
-    os.close(fd)
+    raw, held = _spool_open(S, nf * fsz)
     err = os.path.join(S.work, "r%d.err" % gs[0])
     try:
+        t1 = time.monotonic()
         _spool(_dec_cmd(S, _gop_ss(S, gs[0]), nf, None, None, raw), raw, nf, fsz, err)
-        return [_encode_gop(S, g, (raw, sum(ns[:k]))) for k, g in enumerate(gs)]
+        t_dec = (time.monotonic() - t1) / len(gs)
+        out = [_encode_gop(S, g, (raw, sum(ns[:k]))) for k, g in enumerate(gs)]
+        for _pay, r in out:
+            r["dec_s"] = round(r["dec_s"] + t_dec, 1)
+        return out
     finally:
-        sx._rm_quiet(raw)
+        _spool_close(raw, held)
         sx._rm_quiet(err)
 
 
@@ -1509,8 +1630,14 @@ def build_chunk(S, c):
     every other byte between them put back from what the offload kept"""
     ch = S.chunks[c]
     gs = range(ch["i0"], ch["i1"])
+    runs = _runs(S, gs)
+    got = []
+    if getattr(S, "qsv", None) and not S.pilot:  # nothing learnt yet: one GOP first, so the others start near their QPs
+        S.pilot = True  # once per rebuild, even when that GOP leaves no model (too few frames of a type)
+        if len(runs) > 1:
+            got = _encode_run(S, runs.pop(0))
     with cf.ThreadPoolExecutor(JOBS) as ex:
-        got = [x for r in ex.map(lambda r: _encode_run(S, r), _runs(S, gs)) for x in r]
+        got += [x for r in ex.map(lambda r: _encode_run(S, r), runs) for x in r]
     lo, hi = S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
     aud = mp4audio.rebuild(S, lo, hi) if S.kept.hashes else {}
     out, p = [], lo

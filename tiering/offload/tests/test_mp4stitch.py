@@ -417,7 +417,7 @@ def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen
     ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(slots), timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 9}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={},
-                        clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p"}, orig_ps=[], pid=None, share_x=[], keep_ps=b"",
+                        clk=0, voff=0, fr_r=24, vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 16, "h": 16}, orig_ps=[], pid=None, share_x=[], keep_ps=b"",
                         gpu=False)
     monkeypatch.setattr(m4, "_dec_cmd", lambda *a, **k: [])
     monkeypatch.setattr(m4, "_enc_cmd", lambda S, qpf, es, bf, lead=0, keyint=-1, tight=False: [qpf, es, tight])
@@ -442,7 +442,7 @@ def test_a_plain_b_too_big_for_its_slot_is_dropped_and_freezes_nothing(tmp_path,
     # b1 (decode index 3) has an 8-byte slot: no picture fits; the old rule froze it, then the whole GOP after it
     out, rep = _fit_gop(tmp_path, monkeypatch, [200, 200, 200, 8, 200, 200, 200, 200, 200], [50] * 9)
     assert rep["frozen"] == 0 and rep["dropped"] == 1
-    assert out[3] == m4._filler(m4.AVC, 8)  # filler only: the player holds the picture before
+    assert out[3] == m4._filler(m4.AVC, 8)  # no all-skip picture fits 8 bytes either: filler only, as before it existed
     assert all(out[j][4:5] in (b"\x25", b"\x21") for j in range(9) if j != 3)
 
 
@@ -847,6 +847,159 @@ def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp
         m4._encode_gop(S, 0)
 
 
+def test_a_qsvenc_gop_starts_each_frame_at_the_qp_its_slot_gets_from_the_learnt_model(tmp_path, monkeypatch):
+    import threading
+    ranks = [0, 4, 2, 1, 3, 6, 5]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[300, 220, 160, 100, 80, 220, 160], timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 2, "h": 2}, orig_ps=[], pid=None, share_x=[], keep_ps=b"", gpu=True,
+                        qsv=(3, 2), qp_model={"P": (50.0, 2.0), "b": (60.0, 4.0)})
+    seen = []
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x"))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es])
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+
+    def run_one(enc, err):
+        rows = [x.split() for x in open(enc[0])]
+        seen.append({t + r: int(q) for r, t, q, _s in rows})
+        with open(enc[1], "wb") as f:
+            for _r, t, _q, _s in rows:
+                f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * 20)  # everything fits at once
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    m4._encode_gop(S, 0)
+    q = seen[0]
+    assert q["P4"] == q["P6"] == 34  # 50 - 2 log2(220), a type with a model
+    assert (q["b1"], q["b3"]) == (33, 35)  # the smaller slot starts higher
+    assert q["I0"] == q["B2"] == 24  # no model for these: the AVC default
+
+
+def _refine_gop(tmp_path, monkeypatch, size_at, x=1e-6):
+    """a GOP of seven frames whose encoded size at a QP is size_at(qp); returns (out, report, the QPs each pass was given)"""
+    import threading
+    ranks = [0, 4, 2, 1, 3, 6, 5]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[300, 220, 160, 100, 80, 220, 160], timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 2, "h": 2}, orig_ps=[], pid=None, share_x=[],
+                        keep_ps=b"", gpu=True, qsv=(3, 2))
+    seen = []
+    monkeypatch.setattr(m4, "REFINE_X", x)  # a loaded runner must not decide how many passes a test sees
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x"))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es])
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+
+    def run_one(enc, err):
+        rows = [x.split() for x in open(enc[0])]
+        seen.append({int(r): int(q) for r, _t, q, _s in rows})
+        with open(enc[1], "wb") as f:
+            for _r, t, q, _s in rows:
+                f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * size_at(int(q)))
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    out, rep = m4._encode_gop(S, 0)
+    assert [len(b) for b in out] == lay.sizes
+    return out, rep, seen
+
+
+def test_a_gop_that_fits_far_under_its_slots_is_encoded_again_at_lower_qps(tmp_path, monkeypatch):
+    # 20 bytes at the default QP 24 (slots 80 to 300), 6 QP lower doubles it: two refinements stay inside the slots
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: round(20 * 2 ** ((24 - q) / 6)))
+    assert rep["passes"] == 3 and rep["refined"] == 2
+    assert all(seen[2][r] < seen[1][r] < seen[0][r] for r in seen[0])  # every frame was far under its slot
+    assert max(seen[2].values()) >= 10
+
+
+def test_a_refinement_that_puts_a_frame_over_its_slot_is_dropped_for_the_pass_before_it(tmp_path, monkeypatch):
+    # below QP 24 every frame is 500 bytes: bigger than any slot, so the first pass's pictures are the ones kept
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: 20 if q >= 24 else 500)
+    assert rep["passes"] == 2 and rep["refined"] == 0
+    assert rep["qp"] == [24, 24] and rep["fill"] < 0.3
+    assert all(b[4:6] in (b"\x65\x88", b"\x41\xc0") for b in out)
+
+
+def test_a_refinement_pass_whose_encode_fails_keeps_the_pass_before_it(tmp_path, monkeypatch):
+    def size_at(q):
+        if q < 24:
+            raise st.ToolError("qsvenc exited 1")
+        return 20
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, size_at)
+    assert rep["passes"] == 2 and rep["refined"] == 0 and rep["qp"] == [24, 24]
+    assert all(b[4:6] in (b"\x65\x88", b"\x41\xc0") for b in out)
+
+
+def test_refinement_is_off_when_the_gop_is_too_slow_for_the_real_time_floor(tmp_path, monkeypatch):
+    _out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: 20, x=1e9)
+    assert rep["passes"] == 1 and rep["refined"] == 0
+
+
+GOLDEN_CABAC, GOLDEN_CAVLC = "019e41420c2fab80", "019e414516"
+
+
+def _ue(k):
+    return format(k + 1, "b").rjust(2 * (k + 1).bit_length() - 1, "0")
+
+
+def _nal(head, bits):
+    b = bits + "1"
+    return bytes([head]) + int(b + "0" * (-len(b) % 8), 2).to_bytes((len(b) + 7) // 8, "big")
+
+
+def _h264_sets(cabac, wm=1, hm=1):
+    """an SPS (Main, 4-bit frame_num, 6-bit order counts) and a PPS (QP 26) as Quick Sync writes them, wm+1 x hm+1 macroblocks"""
+    sps = _nal(0x67, "010011010000000000011110" + _ue(0) * 3 + _ue(2) * 2 + "0" + _ue(wm) + _ue(hm) + "1100")
+    pps = _nal(0x68, _ue(0) * 2 + str(cabac) + "0" + _ue(0) * 3 + "000" + _ue(0) * 3 + "100")
+    return sps, pps
+
+
+def _h264_b_slice(cabac, idc=0, qpd=0, junk=b"\x11" * 300):
+    """a non-reference B slice (frame_num 2, order count 2) whose data is junk"""
+    bits = _ue(0) + _ue(6) + _ue(0) + "0010" + "000010" + "1" + "0" + "0" + "0" + (_ue(idc) if cabac else "") + (_ue(2 * qpd - 1) if qpd > 0 else _ue(-2 * qpd)) + _ue(1)
+    bits += "1" * (-len(bits) % 8) if cabac else ""
+    return bytes([0x01]) + int(bits.ljust(-(-len(bits) // 8) * 8, "0"), 2).to_bytes(-(-len(bits) // 8), "big") + junk
+
+
+def test_an_all_skip_b_slice_is_a_few_bytes_whatever_the_picture_was():
+    for cabac, n in ((0, 4), (1, 4), (1, 8160)):
+        sps, pps = _h264_sets(cabac)
+        out = st.h264_skip_slice(_h264_b_slice(cabac), st.h264_sps_info(sps), st.fake_il_pps(pps), n)
+        assert out[0] == 0x01 and len(out) < (12 if not cabac else 20 if n < 9 else 80)
+    # decoded by ffmpeg on the sandbox (4 and 8160 macroblocks, both entropy coders, cabac_init_idc 0-2, QP deltas -20..12): every picture is the
+    # reference's, no error; the bytes of one are pinned here
+    sps, pps = _h264_sets(1)
+    assert st.h264_skip_slice(_h264_b_slice(1, 1, 12), st.h264_sps_info(sps), st.fake_il_pps(pps), 4).hex() == GOLDEN_CABAC
+    sps, pps = _h264_sets(0)
+    assert st.h264_skip_slice(_h264_b_slice(0), st.h264_sps_info(sps), st.fake_il_pps(pps), 4).hex() == GOLDEN_CAVLC
+    with pytest.raises(st.ToolError):
+        st.h264_skip_slice(b"\x65" + b"\x88" * 20, st.h264_sps_info(sps), st.fake_il_pps(pps), 4)  # an IDR is no P or B
+
+
+def test_a_plain_b_that_never_fits_is_an_all_skip_picture_in_its_slot_and_the_frame_count_holds(tmp_path, monkeypatch):
+    import threading
+    ranks = [0, 3, 1, 2]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[400, 300, 200, 150], timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 4}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 32, "h": 32}, orig_ps=[], pid=None, share_x=[], keep_ps=b"", gpu=True,
+                        qsv=(2, 1))
+    sps, pps = _h264_sets(1)
+    monkeypatch.setattr(m4, "REFINE_PASSES", 0)
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x"))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es])
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+
+    def run_one(enc, err):
+        rows = [x.split() for x in open(enc[0])]
+        with open(enc[1], "wb") as f:
+            f.write(b"\0\0\0\1" + sps + b"\0\0\0\1" + pps)
+            for _r, t, _q, _s in rows:  # the b is always 300 bytes, the others fit at once
+                f.write(b"\0\0\0\1" + (b"\x65\x88" + b"\x11" * 100 if t == "I" else _h264_b_slice(1, junk=b"\x11" * (300 if t == "b" else 100))))
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    out, rep = m4._encode_gop(S, 0)
+    assert [len(b) for b in out] == lay.sizes and rep["skipped"] == 1 and rep["dropped"] == 0 and m4.MAX_PASSES <= rep["passes"] < m4.HARD_PASSES
+    ln = int.from_bytes(out[3][:4], "big")  # then the filler
+    assert out[3][4] == 0x01 and ln < 70 and out[3][8 + ln] == 0x0c  # after its own 4-byte length
+
+
 def _two_gop_state(tmp_path, gap=0):
     """a no-B stream of 6 frames a GOP at 24 fps, two GOPs (the second starts `gap` frames late), as qsvenc rebuilds them"""
     import threading
@@ -1067,3 +1220,112 @@ def test_own_meta_reads_nothing_past_a_once_one_kind_is_found_before_it():
     orig = SimpleNamespace(end=10**9, clusters=lambda a, b, strict=False: reads.append((a, b)) or [(0, 0, 0, [pic])])
     assert st.own_meta(orig, [(0, 0), (1, 50), (2, 200), (3, 250)], 1, 100, 4, back=2, B=200) == [_RPU(9)]
     assert reads == [(0, 100)]
+
+
+# ---- the speed of an MP4 live rebuild (12-22 F3: 0.15x real time, passes of whole UHD GOPs)
+
+def test_a_gop_starts_at_the_qp_its_slot_size_asks_for():
+    # the last GOP's P frames: the smaller the slot the higher the QP they ended at, 3 QP a halving of the slot
+    pts = [(z, round(40 - 0.5 * 6 * (z.bit_length() - 12))) for z in (4096, 8192, 16384, 32768, 65536, 131072, 4096, 16384)]
+    a, s = m4._fit_qp(pts, passes=3)
+    assert 2.5 < s < 3.5
+    got = [m4._seed_qp((a, s), z, 26) for z, _q in pts]
+    assert all(g >= q - 1 for g, (_z, q) in zip(got, pts))  # the line covers the frames it was fitted on
+    assert m4._seed_qp((a, s), 4096, 26) > m4._seed_qp((a, s), 131072, 26)
+    assert m4._seed_qp(None, 5, 26) == 26 and m4._seed_qp((70, 0), 5, 26) == 51 and m4._seed_qp((-9, 0), 5, 26) == 10
+
+
+def test_a_type_with_few_frames_starts_at_a_flat_qp_over_nine_in_ten():
+    a, s = m4._fit_qp([(100, 30), (900, 31), (50, 36)], passes=2)
+    assert s == 0 and 30 <= a <= 36
+    assert m4._fit_qp([], 2) is None
+
+
+def test_a_gop_that_fit_at_once_with_room_to_spare_starts_the_next_one_lower():
+    pts = [(1000 * (i + 1), 30) for i in range(10)]
+    assert m4._fit_qp(pts, 1, 0.7)[0] == m4._fit_qp(pts, 2, 0.7)[0] - 1
+    assert m4._fit_qp(pts, 1, 0.99)[0] == m4._fit_qp(pts, 2, 0.99)[0]  # a frame near its slot: no room to give back
+
+
+def _pool_S(ngop, qp_model):
+    offs = [i * 100 for i in range(ngop + 1)]
+    return SimpleNamespace(
+        chunks=[dict(i0=0, i1=ngop)], qsv=(2, 2), qp_model=qp_model, pilot=False, vfr=True, kept=SimpleNamespace(hashes={}, read=lambda a, b, aud=None: b"k" * (b - a)),
+        ivs=[dict(s=i, e=i + 1, pos=offs[i], end_pos=offs[i + 1]) for i in range(ngop)], orig=SimpleNamespace(offs=offs))
+
+
+def _fake_run(S, live, seen, hold=0.05, done=None):
+    def run(S_, gs):
+        live.append(1)
+        seen.append(len(live))
+        if done is not None:
+            seen[-1] = (len(live), len(done))  # how many runs had returned when this one started
+        time.sleep(hold)
+        live.pop()
+        if done is not None:
+            done.append(1)
+        S_.qp_model["P"] = (30, 0)
+        return [([b"x" * 100], {"gop": g, "passes": 1, "wall_s": hold}) for g in gs]
+    return run
+
+
+def test_gops_encode_side_by_side_but_never_more_than_jobs(monkeypatch):
+    live, seen = [], []
+    S = _pool_S(9, {"P": (30, 0)})
+    monkeypatch.setattr(m4, "JOBS", 3)
+    monkeypatch.setattr(m4, "_encode_run", _fake_run(S, live, seen))
+    lo, blob, rep = m4.build_chunk(S, 0)
+    assert (lo, len(blob), len(rep)) == (0, 900, 9) and max(seen) == 3
+
+
+def test_the_first_gop_of_a_rebuild_goes_alone_so_the_rest_start_near_their_qps(monkeypatch):
+    live, seen, done = [], [], []
+    S = _pool_S(6, {})
+    monkeypatch.setattr(m4, "JOBS", 3)
+    monkeypatch.setattr(m4, "_encode_run", _fake_run(S, live, seen, done=done))
+    _lo, _blob, rep = m4.build_chunk(S, 0)
+    assert seen[0] == (1, 0) and all(d >= 1 for _l, d in seen[1:])  # no run started before the first returned
+    assert max(lv for lv, _d in seen) > 1 and [r["gop"] for r in rep] == list(range(6))  # in order, however they ran
+
+
+def test_a_first_gop_that_leaves_no_model_does_not_make_every_chunk_go_alone(monkeypatch):
+    live, seen, done = [], [], []
+    S = _pool_S(6, {})
+    monkeypatch.setattr(m4, "JOBS", 3)
+    run = _fake_run(S, live, seen, done=done)
+    monkeypatch.setattr(m4, "_encode_run", lambda S_, gs: (lambda r: (S_.qp_model.clear(), r)[1])(run(S_, gs)))  # a model never comes
+    m4.build_chunk(S, 0)
+    seen.clear()
+    done.clear()
+    m4.build_chunk(S, 0)
+    assert max(lv for lv, _d in seen) > 1 and seen[1][1] == 0  # the second chunk's runs overlap from the start
+
+
+def test_spools_in_memory_are_counted_before_they_are_written(tmp_path, monkeypatch):
+    S = SimpleNamespace(work=str(tmp_path))
+    monkeypatch.setattr(m4, "_free", lambda p: 5000)
+    held0 = m4._SPOOL["held"]
+    a, ha = m4._spool_open(S, 2000)  # 4000 + 0 < 5000: in memory
+    b, hb = m4._spool_open(S, 2000)  # 4000 + 2000 held: all three together would not fit
+    assert (ha, hb) == (2000, 0) and os.path.dirname(b) == str(tmp_path) and os.path.dirname(a) == "/dev/shm"
+    c, hc = m4._spool_open(S, 10, shm_ok=False)
+    assert hc == 0 and os.path.dirname(c) == str(tmp_path)
+    for p, h in ((a, ha), (b, hb), (c, hc)):
+        m4._spool_close(p, h)
+    assert m4._SPOOL["held"] == held0 and not os.path.exists(a)
+
+
+def test_a_spool_that_cannot_be_made_holds_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "_free", lambda p: 10 ** 9)
+    monkeypatch.setattr(m4.tempfile, "mkstemp", lambda **kw: (_ for _ in ()).throw(OSError("no inodes")))
+    held0 = m4._SPOOL["held"]
+    with pytest.raises(OSError):
+        m4._spool_open(SimpleNamespace(work=str(tmp_path)), 2000)
+    assert m4._SPOOL["held"] == held0
+
+
+def test_the_progress_line_gives_seconds_and_passes_a_gop():
+    from tiering.offload import livestitch as ls
+    assert ls._gop_text({"gops": 0}, 24) == ""
+    t = ls._gop_text({"gops": 4, "passes": 6, "gop_s": 40.0, "dec_s": 12.0, "enc_s": 24.0, "frames": 320}, Fraction(24))
+    assert "10.0 s each" in t and "1.5 passes" in t and "0.3x" in t
