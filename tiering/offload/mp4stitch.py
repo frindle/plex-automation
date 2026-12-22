@@ -46,7 +46,7 @@ LATE_NEAR = 0.8  # ...but only frames within 20% of their slot, never the I or a
 REFINE_PASSES = 2  # extra encodes of a GOP that fit, to spend QP on frames far under their slot (an AVC stretch at 0.074 bits/pixel scored
 # SSIM 0.9843 with the seeds' cautious QPs); each is kept only if every frame still fits, so it can never fail a GOP
 REFINE_LOW = 0.6  # a frame under this share of its slot is lowered
-REFINE_X = 2.0  # ...while the GOP, at JOBS runs side by side, would still be built at this many times real time: the floor is 1.5
+REFINE_X = 2.0  # ...while the GOP, at the runs actually side by side (JOBS at most), would still be built at this many times real time: the floor is 1.5
 HARD_PASSES = 9  # then a plain b still too big is all-skip; anything else fails the GOP
 ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is hung, not slow: a failed encode, tried again
 RUN_S = 900  # a decode or encode of one GOP (or one run's spool) still running after this is hung, not slow: the GPU takes
@@ -1147,7 +1147,7 @@ def _gop_ss(S, g):
     return min(S.orig.cts[i] for i in range(iv["s"], iv["e"])) / S.orig.timescale + S.clk + S.voff - 0.3 / S.fr_r
 
 
-def _encode_gop(S, g, shared=None):
+def _encode_gop(S, g, shared=None, side=JOBS):
     """(the GOP's samples in decode order, each exactly its slot's size; report). Raised QP where a frame is
     too big; a frame whose size will not fall gets a bigger QP jump; one still too big after MAX_PASSES (or at QP 51) is frozen: it and the
     frames since the anchor before it show that anchor's picture (cheap to code: nothing changes); from
@@ -1300,7 +1300,7 @@ def _encode_gop(S, g, shared=None):
                 skip = set(frozen) | grey | dropped | was_over  # a frozen or skipped picture has no QP to lower; a frame that was over swings back
                 low = [j for j in range(n) if qsv and 0 < sizes[j] < REFINE_LOW * slot[j] and qp[rank[D[j]]] > 10 and rank[D[j]] not in skip]
                 dur = n / float(S.fr_r)
-                if low and tries < REFINE_PASSES and pas + 2 < HARD_PASSES and JOBS * dur / REFINE_X >= (time.monotonic() - t0) * (pas + 2) / (pas + 1):
+                if low and tries < REFINE_PASSES and pas + 2 < HARD_PASSES and side * dur / REFINE_X >= (time.monotonic() - t0) * (pas + 2) / (pas + 1):
                     tries += 1
                     snap = (list(pay), list(sizes), dict(qp), set(dropped))
                     for j in low:
@@ -1604,10 +1604,10 @@ def _runs(S, gs):
     return runs
 
 
-def _encode_run(S, gs):
+def _encode_run(S, gs, side=JOBS):
     """[_encode_gop's result of each g]: one decode of all their pictures into one spool, every GOP's passes read from it"""
     if len(gs) == 1:
-        return [_encode_gop(S, gs[0])]
+        return [_encode_gop(S, gs[0], side=side)]
     ns = [S.ivs[g]["e"] - S.ivs[g]["s"] for g in gs]
     nf, fsz = sum(ns), S.v["w"] * S.v["h"] * 3 // 2 * (2 if S.v["pix_fmt"] == "yuv420p10le" else 1)
     raw, held = _spool_open(S, nf * fsz)
@@ -1616,7 +1616,7 @@ def _encode_run(S, gs):
         t1 = time.monotonic()
         _spool(_dec_cmd(S, _gop_ss(S, gs[0]), nf, None, None, raw), raw, nf, fsz, err)
         t_dec = (time.monotonic() - t1) / len(gs)
-        out = [_encode_gop(S, g, (raw, sum(ns[:k]))) for k, g in enumerate(gs)]
+        out = [_encode_gop(S, g, (raw, sum(ns[:k])), side) for k, g in enumerate(gs)]
         for _pay, r in out:
             r["dec_s"] = round(r["dec_s"] + t_dec, 1)
         return out
@@ -1635,9 +1635,10 @@ def build_chunk(S, c):
     if getattr(S, "qsv", None) and not S.pilot:  # nothing learnt yet: one GOP first, so the others start near their QPs
         S.pilot = True  # once per rebuild, even when that GOP leaves no model (too few frames of a type)
         if len(runs) > 1:
-            got = _encode_run(S, runs.pop(0))
+            got = _encode_run(S, runs.pop(0), 1)  # alone: its budget is one GOP's
+    side = min(JOBS, len(runs))
     with cf.ThreadPoolExecutor(JOBS) as ex:
-        got += [x for r in ex.map(lambda r: _encode_run(S, r), runs) for x in r]
+        got += [x for r in ex.map(lambda r: _encode_run(S, r, side), runs) for x in r]
     lo, hi = S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
     aud = mp4audio.rebuild(S, lo, hi) if S.kept.hashes else {}
     out, p = [], lo
