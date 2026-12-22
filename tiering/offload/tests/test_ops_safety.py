@@ -321,16 +321,18 @@ def test_a_fresh_offload_reads_the_file_in_full_once(env, monkeypatch):
 
 
 def test_a_write_to_L_after_step_1_fails_the_offload_with_nothing_lost(env):
+    z = bytes([env.data[0] ^ 0xFF])  # the data is random: a fixed byte matches 1 run in 256
+
     def h(step):
         env.fake_tierfs()
         if step == 1:
             with open(env.lib, "r+b") as f:
-                f.write(b"Z")
+                f.write(z)
     r = env.offload(after_step=h)
     assert not r.ok and "sha256" in r.reason
     assert not os.path.islink(env.lib) and not os.path.lexists(env.stub)
     assert not os.path.lexists(env.manifest) and not os.path.lexists(env.chunks)
-    assert env.read_lib() == b"Z" + env.data[1:]
+    assert env.read_lib() == z + env.data[1:]
     row = st.get(env.db, ID)
     assert row["state"] == "whole" and row["head_b3"] is None
 
