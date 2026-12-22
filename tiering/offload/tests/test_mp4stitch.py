@@ -408,11 +408,11 @@ def test_a_hung_tool_run_with_a_timeout_fails_instead_of_stalling():
         st.run([sys.executable, "-c", "import time; time.sleep(600)"], timeout=1)
 
 
-def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen=None, wpp=0):
+def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen=None, wpp=0, last=None):
     """_encode_gop on a fake encoder: 9 frames I0 b1 B2 b3 P4 b5 B6 b7 P8 (decode order I0 P4 B2 b1 b3 P8 B6 b5 b7),
     each frame's sample `base[rank] * 2 ** (-(qp - 26) / div)` bytes, a frozen one 6; slots in decode order. refs
     {rank: [ranks]}: a frame also grows `2 ** ((qp - 26) / rdiv)` with each reference's QP (a softer reference costs bytes);
-    seen, a list, gets each encode's {rank: qp}; wpp: bytes every frame costs while wavefronts are on (not tight)"""
+    seen, a list, gets each encode's {rank: qp}; wpp: bytes every frame costs while wavefronts are on (not tight); last {rank: size}: those frames' sample size at the last allowed encode"""
     import threading
     ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(slots), timescale=24000)
@@ -423,14 +423,19 @@ def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen
     monkeypatch.setattr(m4, "_enc_cmd", lambda S, qpf, es, bf, lead=0, keyint=-1, tight=False: [qpf, es, tight])
     monkeypatch.setattr(m4, "_display_seq", lambda es, aus: [ranks.index(r) for r in range(9)])
 
+    calls = []
+
     def run_pair(dec, enc, n, frozen, grey, bps, err, pick=None, pre=0):
         qp = {int(x.split()[0]): int(x.split()[2]) for x in open(enc[0])}
         if seen is not None:
             seen.append(qp)
+        calls.append(1)
         with open(enc[1], "wb") as f:
             for r in ranks:
                 grow = 2 ** sum((qp[x] - 26) / rdiv for x in (refs or {}).get(r, ()))
                 size = (6 if r in frozen else round(base[r] * 2 ** (-(qp[r] - 26) / div) * grow)) + (0 if enc[2] else wpp)
+                if last and len(calls) == m4.HARD_PASSES and r in last:
+                    size = last[r]
                 f.write(b"\0\0\0\1\x09\xf0\0\0\0\1" + (b"\x25" if r == 0 else b"\x21") + b"\x11" * max(1, size - 5))
     monkeypatch.setattr(m4, "_run_pair", run_pair)
     out, rep = m4._encode_gop(S, 0)
@@ -444,6 +449,16 @@ def test_a_plain_b_too_big_for_its_slot_is_dropped_and_freezes_nothing(tmp_path,
     assert rep["frozen"] == 0 and rep["dropped"] == 1
     assert out[3] == m4._filler(m4.AVC, 8)  # no all-skip picture fits 8 bytes either: filler only, as before it existed
     assert all(out[j][4:5] in (b"\x25", b"\x21") for j in range(9) if j != 3)
+
+
+def test_a_dropped_plain_b_whose_skip_body_fits_its_slot_exactly_is_not_still_over(tmp_path, monkeypatch):
+    # b1 grows past its 200-byte slot only at the last encode, where its all-skip body is exactly 200 bytes: that fits
+    monkeypatch.setattr(m4, "HARD_PASSES", 2)
+    monkeypatch.setattr(m4, "_skip_nal", lambda ps, nals, w, h: b"\x21" + b"\x11" * 195)  # 4 + 196 bytes
+    base = [50] * 9
+    base[4] = 230  # P4 is over at the first encode, so there is a last one
+    out, rep = _fit_gop(tmp_path, monkeypatch, [200] * 9, base, last={1: 400})
+    assert len(out[3]) == 200 and out[3][4:5] == b"\x21" and rep["skipped"] == 1
 
 
 def test_a_frozen_frame_still_too_big_is_coded_without_wavefronts(tmp_path, monkeypatch):

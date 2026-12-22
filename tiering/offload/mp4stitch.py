@@ -1293,7 +1293,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                         pay[j] = skipped(j)
                         dropped.add(rank[D[j]])
                 sizes = [len(b) for b in pay]
-                over = [j for j in over if sizes[j] > slot[j] - FILL_MIN[codec]]
+                over = [j for j in over if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]  # an exact fit fits
             if not over:
                 nref += snap is not None
                 snap = None
