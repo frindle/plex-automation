@@ -286,8 +286,8 @@ def test_step3_rehashes_stub_and_refuses_on_mismatch(env):
     st.upsert(env.db, {"id": ID, "sha256": "0" * 64})  # stale or wrong stored hash
     r = env.offload()
     assert not r.ok and "sha256" in r.reason
-    assert st.get(env.db, ID)["state"] == "failed"
-    assert not os.path.islink(env.lib) and os.path.isfile(env.lib)
+    assert st.get(env.db, ID)["state"] == "whole"
+    assert not os.path.islink(env.lib) and os.path.isfile(env.lib) and not os.path.lexists(env.stub)
     assert not os.path.lexists(env.manifest) and not os.path.lexists(env.chunks)
     assert env.read_lib() == env.data
 
@@ -297,4 +297,51 @@ def test_an_applied_offload_logs_the_seconds_each_step_took(env, caplog):
     with caplog.at_level(logging.INFO, logger="tiering.offload"):
         assert env.offload().ok
     line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("offload "))
-    assert all(f"{w} " in line for w in ("scan", "link", "rescan", "swap", "holders", "punch"))
+    assert all(f"{w} " in line for w in ("check", "link", "scan", "swap", "holders", "punch"))
+
+
+# ---- one full read per offload
+
+def _count_scans(monkeypatch):
+    calls = []
+    real = ops._scan
+
+    def counting(path, *a, **kw):
+        calls.append(path)
+        return real(path, *a, **kw)
+    monkeypatch.setattr(ops, "_scan", counting)
+    return calls
+
+
+def test_a_fresh_offload_reads_the_file_in_full_once(env, monkeypatch):
+    calls = _count_scans(monkeypatch)
+    assert env.offload().ok
+    assert calls == [env.stub]
+    assert_offloaded(env)
+
+
+def test_a_write_to_L_after_step_1_fails_the_offload_with_nothing_lost(env):
+    def h(step):
+        env.fake_tierfs()
+        if step == 1:
+            with open(env.lib, "r+b") as f:
+                f.write(b"Z")
+    r = env.offload(after_step=h)
+    assert not r.ok and "sha256" in r.reason
+    assert not os.path.islink(env.lib) and not os.path.lexists(env.stub)
+    assert not os.path.lexists(env.manifest) and not os.path.lexists(env.chunks)
+    assert env.read_lib() == b"Z" + env.data[1:]
+    row = st.get(env.db, ID)
+    assert row["state"] == "whole" and row["head_b3"] is None
+
+
+@pytest.mark.parametrize("crash_at", [1, 2])
+def test_a_resume_after_step_1_or_2_still_reads_once(env, monkeypatch, crash_at):
+    with pytest.raises(Crash):
+        env.offload(after_step=env.hook(crash_at))
+    row = st.get(env.db, ID)
+    assert row["step"] == crash_at and row["head_b3"] is None and row["punch_lo"] is None
+    calls = _count_scans(monkeypatch)
+    assert env.offload().ok
+    assert calls == [env.stub]
+    assert_offloaded(env)

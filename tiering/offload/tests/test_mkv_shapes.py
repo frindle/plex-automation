@@ -211,7 +211,9 @@ def test_a_crash_at_any_step_resumes_and_keeps_the_sidecars(tmp_path, shape, cra
         before = {p: open(p, "rb").read() for p in (side, ah) if os.path.exists(p)}
         r = e.offload()
         assert r.ok and r.state == "offloaded", r
-        assert {p: open(p, "rb").read() for p in (side, ah) if os.path.exists(p)} == before
+        after = {p: open(p, "rb").read() for p in (side, ah) if os.path.exists(p)}
+        # step 3's single read writes them: a crash before it leaves none, the resumed read makes them
+        assert after == before if crash_at >= 3 else after and not before
         assert e.promote(FakeReader(e.data)).ok
         assert not os.path.exists(side) and not os.path.exists(ah)
     finally:

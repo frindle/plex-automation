@@ -383,7 +383,11 @@ def test_refuse_missing_remote_path(env):
 
 def test_refuse_recorded_hash_mismatch(env):
     st.upsert(env.db, {"id": ID, "sha256": "00" * 32})  # a stale head_b3 alone no longer blocks
-    _refused(env, "changed")
+    r = ops.offload(env.db, env.row, **env.kw())  # found by the one read, of the linked stub
+    assert not r.ok and "changed" in r.reason
+    assert st.get(env.db, ID)["state"] == "whole"
+    assert not os.path.lexists(env.stub) and not os.path.lexists(env.manifest) and not os.path.lexists(env.chunks)
+    assert env.read_lib() == env.data and os.lstat(env.lib).st_nlink == 1
 
 
 # ---------------------------------------------------------------- dry run

@@ -984,6 +984,63 @@ def _abort_offload(db, id, reason, lib, stub, manifest_dir, step, to_whole=False
     return Result(False, "failed", step, reason)
 
 
+def _offload_plan(path, size, head_len, tail_len):
+    """(plan, why): the punch's cut and what the single read must keep, from the file's structure
+    (no full read). `why` is a refusal that keeps the file local."""
+    from . import avistitch, mp4stitch, stitch
+    cut = seam_cut(path, size, head_len, tail_len)
+    avi = avistitch.is_avi(path)
+    mp4 = avi or mp4stitch.is_mp4(path)
+    kind = "avi" if avi else "mp4"
+    kmod = avistitch if avi else mp4stitch
+    if mp4 and not cut:  # punched whole, its index or the bytes beside a lost stretch could be gone
+        return None, f"{kind}: no keyframe cut that keeps the index on disk"
+    # every GOP of the punch, not only the first keyframe's (rebuild_blockers): a stretch the rebuild would refuse keeps the file local now, not mid-stream
+    if avi and (why := avistitch.blockers(path, *cut)):
+        return None, f"avi: {why}"
+    # the frame times the live rebuild would refuse; TIERING_REBUILD_GATE=0 (the runner's rebuild gate off) skips it
+    if cut and not mp4 and os.environ.get("TIERING_REBUILD_GATE", "1").strip() != "0" and (
+            why := stitch.lost_blocker(path, *cut)):
+        return None, f"mkv: {why}"
+    plan = {"cut": cut, "mp4": mp4, "avi": avi, "kind": kind, "spans": [], "atabs": {}, "aspans": (),
+            "subs": subkeep.sub_tracks(path) if cut and not mp4 else {},
+            "aud": subkeep.audio_tracks(path) if cut and not mp4 else {}}  # unit hashes of the audio the punch loses
+    if mp4:
+        try:
+            plan["spans"] = kmod.keep_spans(path, *cut)
+            if avi:  # the audio of the kinds a lab has proven is rebuilt from another release: its bytes are not kept
+                plan["atabs"], holes = avistitch.keep_audio(path, *cut)
+                plan["spans"] = sorted(plan["spans"] + holes)
+            else:
+                plan["aspans"] = mp4stitch.audio_spans(path, *cut)
+        except (OSError, ValueError) as e:  # without them a lost stretch could not be rebuilt: it stays local
+            return None, f"{kind}: bytes beside the video not kept: {e}"
+    return plan, ""
+
+
+def _offload_tap(plan, stub, id):
+    """(tap, why) for the single read: KeepTap for MP4 and AVI, the subtitle and audio-hash taps for MKV."""
+    cut = plan["cut"]
+    try:
+        if plan["mp4"]:
+            return subkeep.KeepTap(cut[0], cut[1], plan["spans"], subkeep.path_for(stub, id),
+                                   plan["aspans"], audio=plan["atabs"]), ""
+        subs, aud = plan["subs"], plan["aud"]
+        t1 = subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None
+        try:
+            t2 = subkeep.HashTap(cut[0], cut[1], aud, subkeep.ahash_path(stub, id)) if aud else None
+        except BaseException:  # the first tap's open .tmp must not outlive the failed second
+            if t1 is not None:
+                t1.close()
+            raise
+        return (subkeep.TapPair(t1, t2) if subs or aud else None), ""
+    except (OSError, ValueError) as e:
+        if plan["mp4"]:
+            return None, f"{plan['kind']}: bytes beside the video not kept: {e}"
+        log.warning("%s: subtitles or audio hashes of the punched range not kept: %s", id, e)
+        return None, ""
+
+
 def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
              open_timeout, open_poll, mount_wait, head_frac, after_step, _demote,
              path_map=None, laps=None) -> Result:
@@ -1028,8 +1085,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         if reason:
             return Result(False, state, step, reason)
 
+    plan = None  # what step 3 needs of the file; a resumed run makes it again from the stub
     if not resume:
-        # ---- step 1: preconditions, then one full read for every hash
+        # ---- step 1: preconditions; the full read is step 3's
         reason = _check_fresh(cur, lib, stub_root, manifest_dir)
         if reason:
             return Result(False, state, step, reason)
@@ -1046,101 +1104,24 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
                      "exchange symlink -> %s, punch [%d, %d)", id, lib, stub, target,
                      lay.head_len, lst.st_size - lay.tail_len)
             return Result(True, state, step, "dry run", dry_run=True)
-        # the punch is cue-aligned when it can be; the same read keeps the subtitle packets
-        # of the punched range (subkeep), which a live rebuild cannot make from another release
-        # an MP4's rebuild needs every byte of the range but the video's (its audio is copied back): KeepTap
-        cut = seam_cut(lib, lst.st_size, lay.head_len, lay.tail_len)
-        from . import avistitch, mp4stitch, stitch
-        avi = avistitch.is_avi(lib)
-        mp4 = avi or mp4stitch.is_mp4(lib)
-        kind = "avi" if avi else "mp4"
-        kmod = avistitch if avi else mp4stitch
-        if mp4 and not cut:  # punched whole, its index or the bytes beside a lost stretch could be gone
-            return Result(False, state, step, f"{kind}: no keyframe cut that keeps the index on disk")
-        # every GOP of the punch, not only the first keyframe's (rebuild_blockers): a stretch the rebuild would refuse keeps the file local now, not mid-stream
-        if avi and (why := avistitch.blockers(lib, *cut)):
-            return Result(False, state, step, f"avi: {why}")
-        # the frame times the live rebuild would refuse; TIERING_REBUILD_GATE=0 (the runner's rebuild gate off) skips it
-        if cut and not mp4 and os.environ.get("TIERING_REBUILD_GATE", "1").strip() != "0" and (
-                why := stitch.lost_blocker(lib, *cut)):
-            return Result(False, state, step, f"mkv: {why}")
-        subs = subkeep.sub_tracks(lib) if cut and not mp4 else {}
-        aud = subkeep.audio_tracks(lib) if cut and not mp4 else {}  # unit hashes of the audio the punch loses
-        subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
-        try:
-            spans, atabs = (kmod.keep_spans(lib, *cut) if mp4 else []), {}
-            if avi:  # the audio of the kinds a lab has proven is rebuilt from another release: its bytes are not kept
-                atabs, holes = avistitch.keep_audio(lib, *cut)
-                spans = sorted(spans + holes)
-            if mp4:
-                tap = subkeep.KeepTap(cut[0], cut[1], spans, subkeep.path_for(stub, id),
-                                      () if avi else mp4stitch.audio_spans(lib, *cut), audio=atabs)
-            else:
-                t1 = subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None
-                try:
-                    t2 = subkeep.HashTap(cut[0], cut[1], aud, subkeep.ahash_path(stub, id)) if aud else None
-                except BaseException:  # the first tap's open .tmp must not outlive the failed second
-                    if t1 is not None:
-                        t1.close()
-                    raise
-                tap = subkeep.TapPair(t1, t2) if subs or aud else None
-        except (OSError, ValueError) as e:
-            if mp4:  # without them a lost stretch could not be rebuilt: it stays local
-                return Result(False, state, step, f"{kind}: bytes beside the video not kept: {e}")
-            log.warning("%s: subtitles or audio hashes of the punched range not kept: %s", id, e)
-            tap = None
-        try:
-            sc = _scan(lib, lst.st_size, lay.head_len, lay.tail_len, tap=tap, label=id[:8])
-            bad = ("L changed while hashing" if (sc["dev"], sc["ino"]) != (lst.st_dev, lst.st_ino)
-                   else "sha256 differs from the recorded value; file changed" if cur["sha256"] != sc["sha256"]
-                   else None)
-            # a rebuild leaves picture subtitles out, as before, when they could not be kept
-            kept = tap.commit(sc["sha256"]) if tap is not None and bad is None else None
-        except OpsError as e:
-            bad = str(e)
-        finally:
-            if tap is not None:
-                tap.close()
-        if bad:
-            return Result(False, state, step, bad)
-        if kept and "error" in kept:
-            if mp4:
-                subkeep.remove(stub, id)
-                return Result(False, state, step, f"{kind}: bytes beside the video not kept: " + kept["error"])
-            log.warning("%s: subtitles or audio hashes of the punched range not kept: %s", id, kept["error"])
-        # head_b3/tail_b3 in the row may be left over from an earlier cycle; with the
-        # same sha256 the fresh values are the truth and replace them below.
-        for k in ("head_b3", "tail_b3"):
-            if cur.get(k) and cur[k] != sc[k]:
-                log.warning("%s: stale %s in the row replaced by the fresh value", id, k)
-        try:
-            sb3 = seams_b3(lib, sc["size"], lay.head_len, lay.tail_len, *cut) if cut else None
-        except OpsError as e:
-            subkeep.remove(stub, id)
-            return Result(False, state, step, str(e))
+        # Step 1 reads nothing in full: it checks every precondition (cut, kind, blockers) and
+        # records the inode it will link. The one full read is step 3's, of the linked stub.
+        plan, why = _offload_plan(lib, lst.st_size, lay.head_len, lay.tail_len)
+        if why:
+            return Result(False, state, step, why)
         facts = {
             **{k: v for k, v in cur.items() if k in st.COLUMNS},
             "id": id, "lib_path": share, "stub_path": stub, "remote_path": cur["remote_path"],
-            "size": sc["size"], "mtime_ns": sc["mtime_ns"], "sha256": sc["sha256"],
+            "size": lst.st_size, "mtime_ns": lst.st_mtime_ns, "sha256": cur["sha256"],
             "head_len": lay.head_len, "tail_len": lay.tail_len,
-            "head_b3": sc["head_b3"], "tail_b3": sc["tail_b3"],
-            "punch_lo": cut[0] if cut else None, "punch_hi": cut[1] if cut else None,
-            "seams_b3": sb3,
-            "dev": sc["dev"], "ino": sc["ino"], "state": "offloading", "step": 1,
+            # an earlier cycle's facts are stale; step 3 writes the fresh ones from its read
+            "head_b3": None, "tail_b3": None, "punch_lo": None, "punch_hi": None, "seams_b3": None,
+            "dev": lst.st_dev, "ino": lst.st_ino, "state": "offloading", "step": 1,
         }
-        try:
-            st.upsert(db, facts)
-        except BaseException:
-            subkeep.remove(stub, id)  # the row stays whole: nothing else would remove it
-            raise
-        if kept and "error" not in kept and cut:  # the range minus what stays beside the stub: sound of rebuilt codecs counts
-            kept["freed"] = cut[1] - cut[0] - sum(  # a file with audio and no subtitles keeps only the hashes
-                os.path.getsize(p) for p in (subkeep.path_for(stub, id), subkeep.ahash_path(stub, id)) if os.path.exists(p))
-        st.log_event(db, id, "offload_start", {"demote": _demote, "dev": sc["dev"], "ino": sc["ino"],
-                                               **({"subs_kept": kept} if kept else {})})
+        st.upsert(db, facts)
         cur = st.get(db, id)
         step = 1
-        lap("scan")
+        lap("check")
         if after_step:
             after_step(1)
     else:
@@ -1156,14 +1137,14 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
     head_len, tail_len = cur["head_len"], cur["tail_len"]
     orig = (cur["dev"], cur["ino"])
 
-    # ---- step 2: hardlink L to the stub path (same inode that step 1 hashed)
+    # ---- step 2: hardlink L to the stub path (the inode step 1 recorded)
     if step < 2:
         livestitch.drop(stub, id)  # a fresh stub has no live stitch; an old record must not apply to it
         lst = os.lstat(lib)
         if not stat_mod.S_ISREG(lst.st_mode):
             return Result(False, state, step, "L is not a regular file at link step")
         if (lst.st_dev, lst.st_ino) != orig:
-            return _abort_offload(db, id, "L is not the inode that was hashed", lib, stub,
+            return _abort_offload(db, id, "L is not the inode that was recorded", lib, stub,
                                   manifest_dir, step)
         if os.path.lexists(stub):
             if not _same_inode(os.lstat(stub), lst):
@@ -1183,18 +1164,55 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         step = 2
         lap("link")
 
-    # ---- step 3: chunk list, then manifest (the stub is still whole)
+    # ---- step 3: the one full read, then the facts, chunk list and manifest (the stub is still whole)
     if step < 3:
-        # Always re-read the still-whole stub: SHA-256 and the chunk list come from
-        # the same read, and a stored hash is never trusted in its place.
+        # One read, of the linked stub, checked against the sha256 qualify wrote (the tie to the
+        # Usenet release); the chunk list, head/tail hashes and kept subtitles come from that same read.
+        if plan is None:  # resumed at step 1 or 2: nothing stands in for the read, or the cut
+            plan, why = _offload_plan(stub, size, head_len, tail_len)
+            if why:
+                return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
+        cut = plan["cut"]
+        subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none
+        tap, why = _offload_tap(plan, stub, id)
+        if why:
+            return _abort_offload(db, id, why, lib, stub, manifest_dir, step, to_whole=True)
+        kept = None
         try:
-            sc = _scan(stub, size, head_len, tail_len, label=id[:8])
+            try:
+                sc = _scan(stub, size, head_len, tail_len, tap=tap, label=id[:8])
+            except OpsError as e:
+                return Result(False, state, step, str(e))
+            bad = ("L changed while hashing" if (sc["dev"], sc["ino"]) != orig
+                   else "sha256 differs from the recorded value; file changed" if cur["sha256"] != sc["sha256"]
+                   else None)
+            # a rebuild leaves picture subtitles out, as before, when they could not be kept
+            kept = tap.commit(sc["sha256"]) if tap is not None and bad is None else None
+        finally:
+            if tap is not None:
+                tap.close()
+        if bad:
+            return _abort_offload(db, id, bad, lib, stub, manifest_dir, step, to_whole=True)
+        if kept and "error" in kept:
+            if plan["mp4"]:
+                return _abort_offload(db, id, f"{plan['kind']}: bytes beside the video not kept: "
+                                      + kept["error"], lib, stub, manifest_dir, step, to_whole=True)
+            log.warning("%s: subtitles or audio hashes of the punched range not kept: %s", id, kept["error"])
+        try:
+            sb3 = seams_b3(stub, size, head_len, tail_len, *cut) if cut else None
         except OpsError as e:
-            return Result(False, state, step, str(e))
-        if (sc["sha256"], sc["head_b3"], sc["tail_b3"]) != (
-                cur["sha256"], cur["head_b3"], cur["tail_b3"]):
-            return _abort_offload(db, id, "sha256 of the stub differs from the row; nothing swapped",
-                                  lib, stub, manifest_dir, step)
+            return _abort_offload(db, id, str(e), lib, stub, manifest_dir, step, to_whole=True)
+        # the row's facts first: a manifest must never outlive the head, tail and cut it was made with
+        if not st.update_if(db, id, "offloading", head_b3=sc["head_b3"], tail_b3=sc["tail_b3"],
+                            punch_lo=cut[0] if cut else None, punch_hi=cut[1] if cut else None, seams_b3=sb3):
+            subkeep.remove(stub, id)
+            raise _StateMoved("row left state offloading before the facts were written")
+        if kept and "error" not in kept and cut:  # the range minus what stays beside the stub: sound of rebuilt codecs counts
+            kept["freed"] = cut[1] - cut[0] - sum(  # a file with audio and no subtitles keeps only the hashes
+                os.path.getsize(p) for p in (subkeep.path_for(stub, id), subkeep.ahash_path(stub, id)) if os.path.exists(p))
+        st.log_event(db, id, "offload_start", {"demote": _demote, "dev": sc["dev"], "ino": sc["ino"],
+                                               **({"subs_kept": kept} if kept else {})})
+        cur = st.get(db, id)
         chunks_blob = sc["chunks"]
         _rm(fill_path(manifest_dir, id))  # a fill file left by an earlier cycle is stale
         write_chunks(manifest_dir, id, chunks_blob)
@@ -1214,7 +1232,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         _point("offload.manifest_written")
         _record_off(db, id, 3, after_step)
         step = 3
-        lap("rescan")
+        lap("scan")
 
     # ---- step 4: symlink at L.tierfs-tmp, exchange it with L, check what came out
     if step < 4:
