@@ -45,7 +45,11 @@ LATE_NEAR = 0.8  # ...but only frames within 20% of their slot, never the I or a
 # five times to 16% of its slot, and frames frozen on a picture that soft no longer fit at QP 51 (B35 244 bytes, slot 129)
 REFINE_PASSES = 2  # extra encodes of a GOP that fit, to spend QP on frames far under their slot (an AVC stretch at 0.074 bits/pixel scored
 # SSIM 0.9843 with the seeds' cautious QPs); each is kept only if every frame still fits, so it can never fail a GOP
-REFINE_LOW = 0.6  # a frame under this share of its slot is lowered
+REFINE_TO = 0.88  # a refinement lowers a frame's QP by the whole step (6 QP halve a size) that takes it to this share of its slot: the
+# GOP's first QPs are cautious (a line over 90% of the frames), and lowering only frames under 60% of their slot, by half their step,
+# left most of them 15 to 30% under it (mp4 AVC at 0.074 bits/pixel: SSIM 0.9837; the same bits in an MKV's own VBR: 0.992). A frame
+# within one QP step of its slot is left alone: nothing is left to spend
+REFINE_STEP = 3  # ...and at most this many QP in one pass: a bigger step makes the frames that refer to it wander
 REFINE_X = 2.0  # ...while the GOP, at the runs actually side by side (JOBS at most), would still be built at this many times real time: the floor is 1.5
 HARD_PASSES = 9  # then a plain b still too big is all-skip; anything else fails the GOP
 ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is hung, not slow: a failed encode, tried again
@@ -1107,6 +1111,11 @@ def _qp_step(size, slot):
     return 6 * math.log2(max(size, 1) / (0.9 * slot))
 
 
+def _refine_step(size, slot):
+    """the QP a frame of this size can be lowered by to fill REFINE_TO of its slot, 0 to REFINE_STEP"""
+    return min(REFINE_STEP, max(0, int(6 * math.log2(REFINE_TO * slot / size))))
+
+
 def _fit_qp(pts, passes=2, worst=1.0):
     """(a, s) for one picture type from the (slot, final QP) of the GOP's frames that were really coded: a frame of slot z
     starts the next GOP at a - s*log2(z). Size falls 2x per 6 QP, so a small slot means a higher QP unless the picture is
@@ -1298,13 +1307,13 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 nref += snap is not None
                 snap = None
                 skip = set(frozen) | grey | dropped | was_over  # a frozen or skipped picture has no QP to lower; a frame that was over swings back
-                low = [j for j in range(n) if qsv and 0 < sizes[j] < REFINE_LOW * slot[j] and qp[rank[D[j]]] > 10 and rank[D[j]] not in skip]
+                low = [j for j in range(n) if qsv and 0 < sizes[j] and _refine_step(sizes[j], slot[j]) and qp[rank[D[j]]] > 10 and rank[D[j]] not in skip]
                 dur = n / float(S.fr_r)
                 if low and tries < REFINE_PASSES and pas + 2 < HARD_PASSES and side * dur / REFINE_X >= (time.monotonic() - t0) * (pas + 2) / (pas + 1):
                     tries += 1
                     snap = (list(pay), list(sizes), dict(qp), set(dropped))
                     for j in low:
-                        qp[rank[D[j]]] = max(10, qp[rank[D[j]]] + min(-1, round(_qp_step(sizes[j], slot[j]) / 2)))
+                        qp[rank[D[j]]] = max(10, qp[rank[D[j]]] - _refine_step(sizes[j], slot[j]))
                     continue
                 break
             if pas == HARD_PASSES - 1:

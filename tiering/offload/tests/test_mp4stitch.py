@@ -924,6 +924,15 @@ def test_a_gop_that_fits_far_under_its_slots_is_encoded_again_at_lower_qps(tmp_p
     assert max(seen[2].values()) >= 10
 
 
+def test_a_refinement_lowers_each_frame_by_the_whole_step_that_fills_its_slot(tmp_path, monkeypatch):
+    # 66-byte samples at QP 24 against slots (by display rank) 300 100 160 80 220 160 220: 0.88 of the slot over the size is 3.9x (capped
+    # at REFINE_STEP 3), 1.33x (2 QP), 3.4x (3), 1.07x (0: the frame stays), 2.9x (3), 2.1x (3), 3.9x (3)
+    monkeypatch.setattr(m4, "REFINE_PASSES", 1)
+    _out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: round(60 * 2 ** ((24 - q) / 6)))
+    assert rep["passes"] == 2 and rep["refined"] == 1
+    assert [seen[0][r] - seen[1][r] for r in range(7)] == [3, 2, 3, 0, 3, 3, 3]
+
+
 def test_a_refinement_that_puts_a_frame_over_its_slot_is_dropped_for_the_pass_before_it(tmp_path, monkeypatch):
     # below QP 24 every frame is 500 bytes: bigger than any slot, so the first pass's pictures are the ones kept
     out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: 20 if q >= 24 else 500)
