@@ -3137,3 +3137,11 @@ def test_audio_run_refuses_a_command_that_could_decode_video(monkeypatch):
     with pytest.raises(AssertionError):
         st.audio_run(["ffmpeg", "-i", "a.mkv", "-c:v", "libx265", "-map", "0:v:0"])
     assert not seen
+
+
+def test_fill_groups_give_each_thin_interval_the_rate_of_its_own_fill():
+    # a run at 90 / 55 / 60 / 75 / 95 % of its rooms: the busy ones keep their encode, the thin ones are asked
+    # for what they lack (the run-wide 75% fill raised all of them by the same step)
+    g = st.fill_groups([90, 55, 60, 75, 95], [100] * 5)
+    assert g == [(1, 3, pytest.approx(0.92 / 0.6)), (3, 4, pytest.approx(0.92 / 0.75))]
+    assert st.fill_groups([90, 85], [100, 100]) == []
