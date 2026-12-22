@@ -179,7 +179,10 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 			return false, errHandleClosed
 		}
 		f := h.stubFile()
-		if !h.allDone.Load() || h.holeIn(f, off, n) {
+		// The manifest is looked for on every read, not only by a read that waits: the promote
+		// removes it and then the fill file, and with no fill file every chunk looks unlisted,
+		// so the rest of the film would be read from the remote although the file is whole.
+		if !h.manifestGone() || h.holeIn(f, off, n) {
 			if through, ok := h.cueThrough(first, off+n); ok && h.remoteNow(first, last) &&
 				h.readMid(context.WithValue(ctx, remoteFirstKey{}, through), p, off, false) == nil {
 				return true, nil

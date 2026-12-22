@@ -3,6 +3,8 @@ package tierfs
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -38,6 +40,43 @@ func TestRemoteFirstUnlistedChunkDoesNotWait(t *testing.T) {
 	}
 	if w.s.m.RemoteFirst.Load() != 1 {
 		t.Errorf("a listed chunk went to the remote")
+	}
+}
+
+// The promote finished under an open handle, as it does a few minutes into every film played from
+// an offloaded file: the stub is whole and is L now, and the manifest, the chunk list and the fill
+// file are gone. The file the handle holds serves the rest: the remote is not asked for a byte and
+// no want goes out.
+func TestRemoteFirstFinishedPromoteReadsTheFileNotTheRemote(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	h := w.open(t)
+	w.promoteChunk(t, w.m.HeadLen) // the handle has seen a listing
+	if _, errno := w.readAs(ctxPid(playerPid), h, w.m.HeadLen, 4096); errno != 0 {
+		t.Fatal(errno)
+	}
+	f, err := os.OpenFile(w.m.StubPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteAt(w.data[w.m.HeadLen:w.m.MidEnd()], w.m.HeadLen)
+	f.Close()
+	if err := os.Rename(w.m.StubPath, filepath.Join(filepath.Dir(w.m.StubPath), "L.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{".json", ".chunks", ".fill"} {
+		os.Remove(filepath.Join(w.mdir, w.m.ID+n))
+	}
+	reqs, wants := w.rs.reqCount(), len(w.wants(t))
+	for _, off := range []int64{w.m.HeadLen + 50<<20, w.m.HeadLen, w.m.MidEnd() - 4096} {
+		b, errno := w.readAs(ctxPid(playerPid), h, off, 4096)
+		if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+			t.Fatalf("read at %d after the promote: %v", off, errno)
+		}
+	}
+	if got := w.rs.reqCount() - reqs; got != 0 || w.s.m.RemoteFirst.Load() != 0 || len(w.wants(t)) != wants {
+		t.Errorf("a finished file made %d remote requests, %d remote-first reads, %d wants",
+			got, w.s.m.RemoteFirst.Load(), len(w.wants(t))-wants)
 	}
 }
 
