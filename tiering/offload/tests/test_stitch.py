@@ -1057,6 +1057,73 @@ def test_gap_frames_put_a_cue_a_tick_off_the_grid_on_its_frame():
         st.gap_frames(fit, 1e6, before, after, [ts[100], ts[148] + 2], ts[300])
 
 
+def _joined(n, steps):
+    """ms frame times of a 23.976 fps stream whose clock steps by steps[k] ms at frame k (a WEB-DL's segment joins)"""
+    off, out = 0.0, []
+    for k in range(n):
+        off += steps.get(k, 0.0)
+        out.append(round(k * DD24 / 1e6 + off))
+    return out
+
+
+def test_anchor_frames_land_every_cue_across_sub_millisecond_joins():
+    # 12-22 (3316): the clock of 25 of 678 H.264 and 2 of 400 HEVC files steps 0.3-0.9 ms at irregular frames, so no
+    # one grid fits a long gap; each cue keeps its own time and the frames between are spaced evenly
+    ts = _joined(400, {148: 0.6, 196: 0.85, 230: 0.3, 300: 0.45})
+    before, after, ivt = ts[:98], ts[300:], [ts[100], ts[148], ts[196], ts[244]]
+    assert st.frame_grid(before + after, [DD24], 1e6) is None
+    got = st.anchor_frames(DD24, 1e6, before, after, ivt, ts[300])
+    assert len(got) == 202 and set(ivt) <= set(got) and got == sorted(set(got))
+    assert max(abs(g - t) for g, t in zip(got, ts[98:300])) <= 2
+    # the leading pictures of B's keyframe are stored after the gap: not made again
+    lead = st.anchor_frames(DD24, 1e6, before, [ts[298], ts[299]] + after, ivt, ts[300])
+    assert len(lead) == 200 and not {ts[298], ts[299]} & set(lead)
+    assert max(abs(g - t) for g, t in zip(lead, ts[98:298])) <= 2
+
+
+def test_anchor_frames_refuse_a_step_off_the_frame_period():
+    ivt = lambda ts: [ts[100], ts[148], ts[196], ts[244]]  # noqa: E731
+    ts = _joined(400, {196: 20.85})  # half a frame: the frames between two cues are not on one period
+    with pytest.raises(st.OrigRefuse, match="off the frame period"):
+        st.anchor_frames(DD24, 1e6, ts[:98], ts[300:], ivt(ts), ts[300])
+    ts = _joined(400, {196: 4.0})  # an eighth of a period or less is a join
+    assert len(st.anchor_frames(DD24, 1e6, ts[:98], ts[300:], ivt(ts), ts[300])) == 202
+
+
+def test_anchor_frames_refuse_frames_after_the_gap_off_the_period_before_it():
+    ts = _joined(300, {})
+    after = [ts[-1] + 40 * k for k in range(1, 60)]  # 25 fps after the gap
+    with pytest.raises(st.OrigRefuse, match="after the gap"):
+        st.anchor_frames(DD24, 1e6, ts[:98], after, [ts[100], ts[148]], after[0])
+
+
+def test_rate_of_reads_no_rate_as_zero():
+    assert st.rate_of("24000/1001") == Fraction(24000, 1001)
+    assert st.rate_of("0/0") == st.rate_of(None) == st.rate_of("") == st.rate_of("n/a") == 0
+
+
+@pytest.mark.real_lost_gate
+def test_lost_blocker_runs_the_plans_dead_range_model_on_the_punch(tmp_path, monkeypatch):
+    p = str(tmp_path / "a.mkv")
+    make_mkv(p, n_clusters=6, dur=12000.0)
+    vcues = st.MkvLayout(p).vcues()
+    A, B = vcues[1][1], vcues[4][1]
+    seen = []
+    monkeypatch.setattr(st, "ffprobe_json", lambda path, *a: {"streams": [{"r_frame_rate": "0/0"}]})
+
+    def model(orig, otr, vt, ovs, vc, ca, a, ivt, end_t, after, after_v, gap_s, rep):
+        seen.append((a, ivt, end_t, gap_s, ovs, [t for t, _d in after_v]))
+    monkeypatch.setattr(st, "lost_model", model)
+    assert st.lost_blocker(p, A, B) is None
+    assert seen == [(A, [2000, 4000, 6000], 8000, 6.0, {"r_frame_rate": "0/0"}, [8000])]
+    monkeypatch.setattr(st, "lost_model", lambda *a: (_ for _ in ()).throw(st.OrigRefuse("steps off")))
+    assert st.lost_blocker(p, A, B) == "steps off"
+    monkeypatch.setattr(st, "lost_model", lambda *a: 1 / 0)
+    assert st.lost_blocker(p, A, B).startswith("dead-range model: ZeroDivisionError")
+    assert st.lost_blocker(p, A, A + 1) == "no video cue pair around the gap"
+    assert st.lost_blocker(str(tmp_path / "none.mkv"), A, B).startswith("layout: ")
+
+
 def test_frame_grid_still_refuses_a_rate_change():
     ts = [round(k * DD24 / 1e6) for k in range(1440)]
     ts += [ts[-1] + round(k * 1e9 / 25 / 1e6) for k in range(1, 240)]

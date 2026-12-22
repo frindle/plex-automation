@@ -8,7 +8,7 @@ import sys
 import pytest
 
 import clipshim
-from tiering.offload import nntp_stat, ops, qualify
+from tiering.offload import nntp_stat, ops, qualify, stitch
 
 clipshim.install()
 
@@ -105,3 +105,15 @@ def _short_mismatch_pause(monkeypatch):
     # one immediate re-read of a wrong chunk, as before the pauses; tests of the pauses set their own
     monkeypatch.setattr(ops, "MISMATCH_PAUSES", (0.0,))
     monkeypatch.setattr(ops, "QUICK_PAUSES", (0.0,))
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_lost_gate: run ops.offload's real dead-range check (stitch.lost_blocker)")
+
+
+@pytest.fixture(autouse=True)
+def _lost_gate_off(monkeypatch, request):
+    """ops.offload's dead-range check (stitch.lost_blocker) needs a minute of real frames before the punch, which the
+    small Matroska files of the offload tests do not have; its own tests ask for it with real_lost_gate"""
+    if "real_lost_gate" not in request.keywords:
+        monkeypatch.setattr(stitch, "lost_blocker", lambda path, A, B: None)

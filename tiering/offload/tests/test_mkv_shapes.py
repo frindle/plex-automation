@@ -138,6 +138,21 @@ def test_every_audio_and_subtitle_shape_offloads_and_promotes(tmp_path, shape):
         e.db.close()
 
 
+def test_a_punch_the_live_rebuild_would_refuse_keeps_the_file_whole(tmp_path, monkeypatch):
+    e = env_for(tmp_path, build([A1], blk([AUD])))
+    asked = []
+    monkeypatch.setattr(sx, "lost_blocker", lambda p, A, B: asked.append((A, B)) or "the frame times step 9 ms")
+    try:
+        r = e.offload()
+        assert not r.ok and r.reason == "mkv: the frame times step 9 ms", r
+        assert len(asked) == 1 and asked[0][0] < asked[0][1]
+        with open(e.lib, "rb") as f:
+            assert f.read() == e.data
+        assert not os.path.exists(subkeep.ahash_path(e.stub, e.row["id"]))
+    finally:
+        e.db.close()
+
+
 def test_a_subtitle_tap_failing_leaves_the_audio_hashes_and_the_offload_going(tmp_path):
     laced_sub = Laced(b"\x01xx", 0x04)
     tracks, blocks = [A1, S1], blk([AUD])

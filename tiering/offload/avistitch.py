@@ -959,7 +959,7 @@ def _plan(orig, a, rep, work):
              trc=ovs.get("color_transfer"), space=ovs.get("color_space"), range=ovs.get("color_range"),
              hdr=sx.hdr_meta(src), x264=[], x265=[], preset=None)
     v.update(sx.donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
-    fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
+    fr_r = float(sx.rate_of(rv.get("avg_frame_rate")) or sx.rate_of(rv.get("r_frame_rate")) or 24)
     # our VOL replaces the original's; the decoder must rebuild what the encoder reconstructs
     # no idct=xvid: on x86 it is the SSE2 IDCT, whose coefficient permutation the mpeg4 encoder asserts against
     args = ["flags=+bitexact", "vtag=" + vt["fourcc"].decode("latin1")] + ENC_RD

@@ -4567,6 +4567,14 @@ def std_fps(period_ns):
     return f if abs(float(NS / f) - period_ns) <= period_ns * 3e-4 else None
 
 
+def rate_of(s):
+    """an ffprobe rate ("24000/1001") as a Fraction; 0 for none, "0/0" (ffprobe's no rate) or junk"""
+    try:
+        return Fraction(s) if s else Fraction(0)
+    except (ValueError, ZeroDivisionError):
+        return Fraction(0)
+
+
 def mean_period(ticks, sc):
     """mean frame period in ns of these frame times (ticks), or 0"""
     ts = sorted(set(ticks))
@@ -4710,10 +4718,41 @@ def gap_frames(fit, sc, vbefore, vafter, ivt, end_t):
     return [x for x in (snap.get(t, t) for t in gap_ticks(fit, sc, vbefore, vafter, ivt[0], end_t)) if x < end_t]
 
 
+ANCHOR_STEP_MAX = 0.125  # of a frame period, past a tick: a step this small is a stream's segment join, a frame is not
+
+
+def anchor_frames(dd, sc, vbefore, vafter, ivt, end_t):
+    """gap_frames when no one grid fits (frame_grid, or a cue off it): every frame stored next to the gap and every
+    cue in it is an anchor, and between two anchors the frames are spaced evenly, as many as the period dd (ns)
+    gives, so each cue keeps its own time and no error builds up from one cue to the next. 12-22 (3316): WEB-DL frame
+    times step 0.25-0.85 ms at irregular joins (25 of 678 H.264 files, 2 of 400 HEVC), so no grid fits a 40-min gap.
+    A step of over ANCHOR_STEP_MAX of a period between two anchors (a frame dropped or doubled), or frames after
+    the gap off the period, is refused."""
+    vb, va = sorted(set(vbefore)), sorted(set(vafter) | {end_t})
+    if not vb:
+        raise OrigRefuse("no frame stored before the gap")
+    if len(va) > 1 and not grid_fit(va, dd, sc):
+        raise OrigRefuse("the frames after the gap do not follow the period before it")
+    lo = min(ivt[0], vb[-1] + 1)
+    stored = set(vb) | {t for t in va if t < end_t}
+    tol = ANCHOR_STEP_MAX * dd + sc  # two whole-tick times are up to a tick off their frames' real distance
+    keys = sorted(set(vb) | set(ivt) | set(va))
+    out = set(ivt)
+    for a, b in zip(keys, keys[1:]):
+        if b < lo or a >= end_t:
+            continue  # stored on one side: the near side may hold a frame the original dropped, the far side is fitted above
+        m = round((b - a) * sc / dd)
+        if m < 1 or abs((b - a) * sc - m * dd) > tol:
+            raise OrigRefuse("the frame times step %.2f ms off the frame period between %.3f s and %.3f s"
+                             % (((b - a) * sc - max(m, 1) * dd) / 1e6, a * sc / NS, b * sc / NS))
+        out.update(a + round(j * (b - a) / m) for j in range(1, m))
+    return sorted(t for t in out if lo <= t < end_t and t not in stored)
+
+
 def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap_s, rep):
     """(stats, video frame times, aux layout) for a gap whose bytes cannot be read: rates from the intact
-    minute before it, frame times from a constant-rate grid fitted on both sides, packet ranges from the
-    packets stored next to it"""
+    minute before it, frame times from a constant-rate grid fitted on both sides (else anchored on every cue:
+    anchor_frames), packet ranges from the packets stored next to it"""
     sc, vtn = orig.scale, vt["number"]
     w = [(t, p) for t, p in vcues if p < A and t >= ca[0] - round(60 * NS / sc)]
     if not w:
@@ -4731,23 +4770,66 @@ def lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap
         raise OrigRefuse("less than 5 s of intact file before the gap")
     stats = {tr: [x[0] * gap_s / win_s, x[1] * gap_s / win_s] for tr, x in wst.items()}
     vbefore = [t for tr, t, _n in before if tr == vtn]
-    rf = Fraction(ovs.get("r_frame_rate") or "0/1")
-    fit = None
+    rf = rate_of(ovs.get("r_frame_rate"))
     # 12-13: a 24 fps file with a 24000/1001 header and a 42 ms DefaultDuration (its ms times step 42, 42, 41)
     sf = std_fps(mean_period(vbefore, sc))
-    fit = frame_grid(vbefore + [t for t, _d in after_v],
+    vafter = [t for t, _d in after_v]
+    fit = frame_grid(vbefore + vafter,
                      ([float(NS / rf)] if rf else []) + ([vt["dd"]] if vt["dd"] else []) + ([float(NS / sf)] if sf else []), sc)
-    if not fit:
-        raise OrigRefuse("the frames around the gap do not follow one constant rate")
-    ovid = gap_frames(fit, sc, vbefore, [t for t, _d in after_v], ivt, end_t)
+    ovid, model = None, "grid"
+    if fit:
+        try:
+            ovid = gap_frames(fit, sc, vbefore, vafter, ivt, end_t)
+        except OrigRefuse:
+            pass
+    if ovid is None:
+        if not sf:
+            raise OrigRefuse("the frames around the gap do not follow one constant rate")
+        fit, model = (None, float(NS / sf)), "anchors"
+        ovid = anchor_frames(fit[1], sc, vbefore, vafter, ivt, end_t)
     audio = {t["number"] for t in otr if t["type"] == 2}
     dur = {}
     for n in audio:
         mine = [(t, k) for tr, t, k in before if tr == n]
         dur[n] = packet_ticks(orig.tracks[n]["dd"], sc, [t for t, _k in mine], [k for _t, k in mine])
     lay = lost_layout(before, after, vtn, ivt, end_t, dur, audio)
-    rep["lost"] = {"window_s": round(win_s, 1), "frame_ns": round(fit[1], 3), "frames": len(ovid)}
+    rep["lost"] = {"window_s": round(win_s, 1), "frame_ns": round(fit[1], 3), "frames": len(ovid), "model": model}
     return stats, ovid, lay
+
+
+def lost_blocker(path, A, B):
+    """why the live rebuild of this Matroska file's [A, B) (seam_cut's punch) would refuse its frame times once those
+    bytes are gone, or None: the plan's own dead-range model (lost_model), run at demote on the whole file, so a file
+    it refuses stays local and is never refused mid-stream (12-22, 3316: 2 of 400 allowlisted HEVC files)"""
+    try:
+        m = open_layout(path)
+    except Exception as e:  # noqa: BLE001 - what the plan cannot open stays local
+        return "layout: %s" % type(e).__name__
+    try:
+        sc = m.scale
+        otr = sorted(m.tracks.values(), key=lambda t: t["number"])
+        vt = next((t for t in otr if t["type"] == 1), None)
+        if vt is None:
+            return "no video track"
+        vcues = m.vcues()
+        ca = next((c for c in vcues if c[1] == A), None)
+        cb = next((c for c in vcues if c[1] == B), None)
+        if not ca or not cb or cb[1] <= ca[1]:
+            return "no video cue pair around the gap"
+        pos = [c for c in vcues if A <= c[1] <= B]  # plan(): the cue intervals of the gap
+        ivt, end_t = [t for t, _p in pos[:-1]], pos[-1][0]
+        nxt = next(m.clusters(B, m.end, strict=False), None)
+        after = [(tr, t) for tr, t, *_ in nxt[3]] if nxt else []
+        after_v = [(t, d) for tr, t, _k, d, _du in nxt[3] if tr == vt["number"]] if nxt else []
+        ovs = (ffprobe_json(path, "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate").get("streams") or [{}])[0]
+        lost_model(m, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, (cb[0] - ca[0]) * sc / NS, {})
+    except OrigRefuse as e:
+        return str(e)
+    except Exception as e:  # noqa: BLE001 - what the plan would trip on stays local too
+        return "dead-range model: %s: %s" % (type(e).__name__, str(e)[:120])
+    finally:
+        m.f.close()
+    return None
 
 
 UNIT_EDGE = 3  # units at either end of a gap not checked: the original's audio sits in its cluster a little off the donor's
@@ -5572,7 +5654,7 @@ def plan(a, rep, work):
         kidx, N = [0] + [slot_of[t] for t in ivt[1:]], len(target)
         rep["video_target"]["frames"] = N
     fps = std_fps(mean_period(target, orig.scale)) or (
-        Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else Fraction(ovs.get("r_frame_rate", "24/1")))
+        Fraction(NS, vt["dd"]).limit_denominator(1001) if vt["dd"] else rate_of(ovs.get("r_frame_rate")) or Fraction(24))
     v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
              range=ovs.get("color_range"), hdr=hdr, x264=[], x265=[], preset=getattr(a, "video_preset", None))
@@ -5609,7 +5691,7 @@ def plan(a, rep, work):
     r_start = cA + off - so
     if r_start < 0:
         raise Refuse("replacement starts after the gap start")
-    fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
+    fr_r = float(rate_of(rv.get("avg_frame_rate")) or rate_of(rv.get("r_frame_rate")) or 24)
     v_start = lambda k: secs(target[k]) + voff - so - 0.3 / fr_r  # noqa: E731
 
     clock, clock_lock = {"enc_wall": 0.0}, threading.Lock()

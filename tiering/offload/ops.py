@@ -1031,7 +1031,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         # of the punched range (subkeep), which a live rebuild cannot make from another release
         # an MP4's rebuild needs every byte of the range but the video's (its audio is copied back): KeepTap
         cut = seam_cut(lib, lst.st_size, lay.head_len, lay.tail_len)
-        from . import avistitch, mp4stitch
+        from . import avistitch, mp4stitch, stitch
         avi = avistitch.is_avi(lib)
         mp4 = avi or mp4stitch.is_mp4(lib)
         kind = "avi" if avi else "mp4"
@@ -1041,6 +1041,8 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         # every GOP of the punch, not only the first keyframe's (rebuild_blockers): a stretch the rebuild would refuse keeps the file local now, not mid-stream
         if avi and (why := avistitch.blockers(lib, *cut)):
             return Result(False, state, step, f"avi: {why}")
+        if cut and not mp4 and (why := stitch.lost_blocker(lib, *cut)):  # the frame times the live rebuild would refuse
+            return Result(False, state, step, f"mkv: {why}")
         subs = subkeep.sub_tracks(lib) if cut and not mp4 else {}
         aud = subkeep.audio_tracks(lib) if cut and not mp4 else {}  # unit hashes of the audio the punch loses
         subkeep.remove(stub, id)  # one an earlier cycle left; this read writes a fresh one or none

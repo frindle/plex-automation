@@ -1392,7 +1392,7 @@ def _plan(orig, a, rep, work):
     pf = ovs.get("pix_fmt", "yuv420p")
     if pf not in ("yuv420p", "yuv420p10le"):
         raise sx.Unsupported("pixel format %s" % pf)  # shortcut: yuvj420p (full-range H.264) too; map it if one turns up
-    fps = sx.std_fps(sx.mean_period(orig.cts[ia:ib], orig.scale)) or Fraction(ovs.get("r_frame_rate") or "24/1")
+    fps = sx.std_fps(sx.mean_period(orig.cts[ia:ib], orig.scale)) or sx.rate_of(ovs.get("r_frame_rate")) or Fraction(24)
     v = dict(enc="x265" if codec == HEVC else "x264", w=vt["w"], h=vt["h"], fps=fps, pix_fmt=pf,
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
              range=ovs.get("color_range"), sar=ovs.get("sample_aspect_ratio"), hdr=sx.hdr_meta(src), x264=[], x265=[], preset=None)
@@ -1407,10 +1407,10 @@ def _plan(orig, a, rep, work):
             rep.get("donor") or {}).get("tonemap"):
         rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
             rv.get("color_transfer"), ovs.get("color_transfer")))
-    fr_r = float(Fraction(rv.get("avg_frame_rate") or "0/1") or Fraction(rv.get("r_frame_rate") or "24/1") or 24)
+    fr_r = float(sx.rate_of(rv.get("avg_frame_rate")) or sx.rate_of(rv.get("r_frame_rate")) or 24)
     vfr = _is_vfr(orig)
     try:
-        fr_dec = Fraction(rv.get("r_frame_rate") or "0/1")
+        fr_dec = sx.rate_of(rv.get("r_frame_rate"))
     except (ValueError, ZeroDivisionError):
         fr_dec = Fraction(0)
     if not 0 < fr_dec <= 120:
