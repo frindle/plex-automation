@@ -133,7 +133,7 @@ BAD_MAX = 8
 # refusals of the planned alternative that no later try can undo (a junk or broken upload, another cut): it goes on
 # the BAD_KEY list, so it is not imported again and the weekly check finds the row another (12-19: 8 rows, 30 tries)
 DURABLE_REFUSALS = tuple(f"it cannot be imported or read (ImportFailed: {w})"
-                         for w in ("passworded", "rar_unreadable", "no_media")) + ("another cut:",)
+                         for w in ("passworded", "rar_unreadable", "no_media")) + ("another cut:", "another format class")
 
 
 def _local_open(lib, d: Deps) -> bool:
@@ -287,6 +287,27 @@ def hdr_kept(own, new) -> str | None:
     if "dv" in new and "dv" not in own and not ({"pq", "hlg"} & set(new)):
         return ("its Dolby Vision has no HDR10 layer under it (profile 5): wrong colours off "
                 "a Dolby Vision screen")
+    return None
+
+
+def class_kept(own: dict, new: dict, own_ext: str, new_ext: str) -> str | None:
+    """None when `new` is the same format class as our file (container, video codec, bit depth,
+    HDR layers), else why not: only classes that passed the offload tests may be offloaded. A
+    fact of ours that is unknown (None) holds nothing to account."""
+    if (own_ext or "").lower() != (new_ext or "").lower():
+        return f"another format class (container {new_ext or '?'}, ours {own_ext or '?'}): not passed the offload tests"
+    for k, what in (("vcodec", "video codec"), ("bit_depth", "bit depth")):
+        if own.get(k) is not None and new.get(k) != own[k]:
+            return (f"another format class ({what} {new.get(k) or '?'}, ours {own[k]}): "
+                    "not passed the offload tests")
+    for k, what in (("cc", "closed captions"), ("interlaced", "interlacing"), ("vstreams", "picture track count")):
+        if own.get(k) is not None and new.get(k) != own[k]:
+            return f"another format class ({what} differ from ours): not passed the offload tests"
+    if own.get("height") is not None and new.get("height") is not None and \
+            (own["height"] <= 1088) != (new["height"] <= 1088):
+        return "another format class (HD against UHD): not passed the offload tests"
+    if own.get("hdr") is not None and set(new.get("hdr") or ()) != set(own["hdr"]):
+        return "another format class (HDR layers differ from ours): not passed the offload tests"
     return None
 
 
@@ -541,6 +562,9 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
             return f"it cannot be imported or read ({type(e).__name__}" + \
                 (f": {e.reason})" if isinstance(e, qualify.ImportFailed) else ")")
         no = same_cut(mine, new, d, donor=d.donor, subs_kept=subs_kept)
+        if no is None and not d.donor:
+            own_path = row.get("lib_path") or row.get("stub_path") or row.get("remote_path")
+            no = class_kept(mine, new, os.path.splitext(own_path or "")[1], os.path.splitext(remote)[1])
         if no is not None:
             _refuse_import(db, d, job)
         if no is None:
