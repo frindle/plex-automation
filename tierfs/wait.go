@@ -189,7 +189,9 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 			}
 			// A bad or unreachable chunk: wait on the promote, whose rebuild fills a lost stretch.
 			if err := h.waitChunks(ctx, f, first, last, off, n); err != nil && !errors.Is(err, errStubMoved) {
-				if errors.Is(err, errFillStalled) || (errors.Is(err, errNoData) && h.stubAt(f) == stubOrphaned) {
+				// errNoData: the manifest is gone, the range has a hole, nothing fills it and the file
+				// held is not L. The remote is checked chunk by chunk, so it serves the bytes or fails.
+				if errors.Is(err, errFillStalled) || errors.Is(err, errNoData) {
 					return true, h.readMid(ctx, p, off, false)
 				}
 				return false, err
@@ -255,6 +257,20 @@ func (h *handle) stubAt(f *os.File) int {
 		return stubSame
 	}
 	return stubReplaced
+}
+
+// isL reports whether f is L now: the promote's last step unlinks the stub path once L is the
+// same inode, so the path is gone while f is still linked.
+func (h *handle) isL(f *os.File) bool {
+	if _, err := os.Lstat(h.m.StubPath); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	cur, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	st, ok := cur.Sys().(*syscall.Stat_t)
+	return ok && st.Nlink > 0
 }
 
 func (h *handle) stubFile() *os.File {
@@ -407,8 +423,10 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 			return errFillFailed
 		case h.manifestGone():
 			// The manifest is gone. That normally means the promote finished
-			// and the stub is whole; if the range still has holes it is not.
-			if !h.holeIn(f, off, n) {
+			// and the stub is whole; if the range still has holes it is not,
+			// unless the file held is L: then a hole is a run of zeros the
+			// filesystem keeps as a hole (ZFS with compression does).
+			if !h.holeIn(f, off, n) || h.isL(f) {
 				return nil
 			}
 			if !h.fillFileExists() {

@@ -80,6 +80,57 @@ func TestRemoteFirstFinishedPromoteReadsTheFileNotTheRemote(t *testing.T) {
 	}
 }
 
+// finishedUnder writes the stub's middle except [hole, hole+chunk), which stays a hole, and removes
+// the manifest, the chunk list and the fill file. With toL the stub path goes too, as the promote's
+// last step does once L is the same inode. It returns the path that names the file.
+func (w *wEnv) finishedUnder(t *testing.T, hole int64, toL bool) string {
+	t.Helper()
+	f, err := os.OpenFile(w.m.StubPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteAt(w.data[w.m.HeadLen:hole], w.m.HeadLen)
+	f.WriteAt(w.data[hole+w.m.ChunkSize:w.m.MidEnd()], hole+w.m.ChunkSize)
+	f.Close()
+	p := w.m.StubPath
+	if toL {
+		p = filepath.Join(filepath.Dir(w.m.StubPath), "L.mkv")
+		if err := os.Rename(w.m.StubPath, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{".json", ".chunks", ".fill"} {
+		os.Remove(filepath.Join(w.mdir, w.m.ID+n))
+	}
+	return p
+}
+
+// A finished file can keep a hole: ZFS with compression stores a record of zeros as one, and
+// SEEK_DATA reports it. The handle serves L's bytes there, not an I/O error, and asks no remote.
+func TestRemoteFirstFinishedPromoteServesAHoleInL(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	h := w.open(t)
+	w.promoteChunk(t, w.m.HeadLen)
+	if _, errno := w.readAs(ctxPid(playerPid), h, w.m.HeadLen, 4096); errno != 0 {
+		t.Fatal(errno)
+	}
+	hole := w.m.HeadLen + 8*w.m.ChunkSize
+	L := w.finishedUnder(t, hole, true)
+	want, err := os.ReadFile(L)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqs := w.rs.reqCount()
+	b, errno := w.readAs(ctxPid(playerPid), h, hole, 4096)
+	if errno != 0 || !bytes.Equal(b, want[hole:hole+4096]) {
+		t.Fatalf("read of the hole in L: %v", errno)
+	}
+	if got := w.rs.reqCount() - reqs; got != 0 {
+		t.Errorf("a hole in L made %d remote requests", got)
+	}
+}
+
 func TestRemoteFirstHeldChunkStillWaitsForTheRebuild(t *testing.T) {
 	w := wSetup(t)
 	w.s.cfg.PlayerWaits = false

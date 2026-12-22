@@ -16,19 +16,24 @@ import (
 )
 
 // With the manifest gone for some other reason (dir remounted empty, manual
-// cleanup) the stub may still have holes: with no fill file the read is EIO.
-func TestWaitManifestMissingWithHolesIsEIO(t *testing.T) {
+// cleanup) the stub may still have holes: with no fill file the read goes to
+// the remote, which checks every chunk, and never returns a hole as data.
+func TestWaitManifestMissingWithHolesReadsTheRemote(t *testing.T) {
 	w := wSetup(t)
 	h := w.open(t)
 	os.Remove(filepath.Join(w.mdir, w.m.ID+".json"))
 	start := time.Now()
 	off := w.m.HeadLen + 7*w.m.ChunkSize
+	reqs := w.rs.reqCount()
 	b, errno := w.readAs(ctxPid(playerPid), h, off, 4096)
-	if errno != syscall.EIO {
-		t.Fatalf("errno = %v (%d bytes), want EIO", errno, len(b))
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("read of a hole with the manifest gone: %v", errno)
+	}
+	if w.rs.reqCount() == reqs {
+		t.Error("the hole was not read from the remote")
 	}
 	if time.Since(start) > 3*time.Second {
-		t.Error("EIO was not quick")
+		t.Error("the read was not quick")
 	}
 	// Head and tail data are real and still served.
 	if b, errno := w.readAs(ctxPid(playerPid), h, 0, 4096); errno != 0 || !bytes.Equal(b, w.data[:4096]) {
