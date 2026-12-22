@@ -3238,9 +3238,19 @@ def vp9_same_why(a: dict, b: dict) -> list:
 
 # ---------------------------------------------------------------- ffmpeg helpers
 
+# libva prints its driver-load banner to stderr whatever -v says; ffmpeg's own header lines come with a lower -v
+BANNER = re.compile(r"\s*(libva info:|ffmpeg version |built with |configuration:|lib(?:av\w+|sw\w+|postproc) +\d)")
+
+
+def err_lines(b) -> list:
+    """a tool's stderr as non-blank lines without the banner that hides the error behind it; all of them when nothing else is left"""
+    lines = [x for x in (b.decode("utf-8", "replace") if isinstance(b, bytes) else b).splitlines() if x.strip()]
+    return [x for x in lines if not BANNER.match(x)] or lines
+
+
 def err_text(b, n=400):
     """a tool's stderr for an error: its first words (often the cause: ffmpeg's encoder says why first) and its last"""
-    t = b.decode("utf-8", "replace").strip()
+    t = "\n".join(err_lines(b)).strip()
     return t if len(t) <= 2 * n + 5 else t[:n] + " ... " + t[-n:]
 
 
@@ -4035,7 +4045,7 @@ def fdk_encode(t, src, idx, ss, dur, bps, tmpdir, af=None):
         if not r.returncode:
             break
     else:
-        raise ToolError("fdkaac failed: %s" % r.stderr[-300:].decode("utf-8", "replace"))
+        raise ToolError("fdkaac failed: %s" % err_text(r.stderr, 150))
     out = []
     for k, (data, _key) in enumerate(adts_frames(open(aac, "rb").read())):
         out.append(((fdk_ms(k - n, core)) / 1000, data, 1024 / core))
@@ -4058,7 +4068,7 @@ def aac_pcm(t, frames, tmpdir):
     a = array("h")
     if os.path.exists(pcm):
         a.frombytes(open(pcm, "rb").read())
-    errs = [x for x in r.stderr.decode("utf-8", "replace").splitlines() if x.strip()]
+    errs = err_lines(r.stderr)
     return a, errs + (["exit %d" % r.returncode] if r.returncode else [])
 
 
@@ -6818,7 +6828,7 @@ def ffmpeg_errors(path, ss, dur):
     # conceals is the SSIM, frame-time and Plex-decode checks' job
     r = run(["ffmpeg", "-nostdin", "-v", "error"] + hw_dec() + ["-ss", "%.3f" % ss, "-t", "%.3f" % dur, "-i", path,
              "-map", "0:v", "-map", "0:a", "-f", "null", "-"], check=False, timeout=ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * dur)
-    lines = [x for x in r.stderr.decode("utf-8", "replace").splitlines() if x.strip()]
+    lines = err_lines(r.stderr)
     return {"count": len(lines), "first": lines[:20]}
 
 

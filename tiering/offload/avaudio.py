@@ -368,7 +368,7 @@ def _ff(args, secs=300, inp=None):
     except subprocess.TimeoutExpired:
         raise sx.ToolError("audio ffmpeg still running after %d s" % secs) from None
     if r.returncode:
-        raise sx.ToolError("audio ffmpeg failed: %s" % r.stderr[-300:].decode("utf-8", "replace"))
+        raise sx.ToolError("audio ffmpeg failed: %s" % sx.err_text(r.stderr, 150))
     return r.stdout
 
 

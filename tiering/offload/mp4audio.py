@@ -365,7 +365,7 @@ def _ff(args, tool="ffmpeg"):
         except subprocess.TimeoutExpired:
             raise sx.ToolError("%s still running after %d s" % (tool, FF_TIMEOUT_S)) from None
     if r.returncode:
-        raise sx.ToolError("%s failed: %s" % (tool, r.stderr[-300:].decode("utf-8", "replace")))
+        raise sx.ToolError("%s failed: %s" % (tool, sx.err_text(r.stderr, 150)))
     return r.stdout
 
 

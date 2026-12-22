@@ -1001,7 +1001,7 @@ def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None, pr
                 pass
     if why:
         with open(err_path, "rb") as f:
-            raise sx.ToolError("%s: %s" % (why, f.read()[-400:].decode("utf-8", "replace")))
+            raise sx.ToolError("%s: %s" % (why, sx.err_text(f.read(), 200)))
 
 
 def _run_one(cmd, err_path):
@@ -1013,7 +1013,7 @@ def _run_one(cmd, err_path):
             raise sx.ToolError("%s still running after %d s" % (cmd[0], RUN_S)) from None
     if rc:
         with open(err_path, "rb") as f:
-            raise sx.ToolError("%s exited %d: %s" % (cmd[0], rc, f.read()[-400:].decode("utf-8", "replace")))
+            raise sx.ToolError("%s exited %d: %s" % (cmd[0], rc, sx.err_text(f.read(), 200)))
 
 
 def _spool(dec, raw, nf, fsz, err_path):
