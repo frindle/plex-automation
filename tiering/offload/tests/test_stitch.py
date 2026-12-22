@@ -997,6 +997,32 @@ def test_frame_grid_fits_a_period_a_nanosecond_off_across_a_long_gap():
     assert len(got) == 60260 and max(abs(a - b) for a, b in zip(got, ts[1440:61700])) <= 1
 
 
+def test_frame_grid_fits_a_capture_whose_period_is_off_the_header_by_a_frame_across_the_gap():
+    # 12-21 (3221): 90 kHz stamps of 3754 ticks (41.7111 ms) under a 24000/1001 header (41.7083 ms) put the
+    # after side 4 frames off the header's grid after a 40-min gap; no exact header grid fits, the period of
+    # the side before the gap does
+    real = 1e9 * 3754 / 90000
+    ts = [round(k * real / 1e6) for k in range(60000)]
+    seen = ts[:1440] + ts[57600:57840]
+    assert st.grid_fit(seen, DD24, 1e6) is None
+    fit = st.frame_grid(seen, [DD24], 1e6)
+    got = st.grid_ticks(fit, 1e6, ts[1440], ts[57600])
+    assert got == ts[1440:57600]
+
+
+def test_frame_grid_refuses_a_half_period_shift_across_the_gap():
+    # a frame the original dropped or doubled inside the gap shifts the far side's phase: no grid fits both
+    ts = [round(k * DD24 / 1e6) for k in range(1440)]
+    ts += [round((k + 0.5) * DD24 / 1e6) for k in range(57600, 57840)]
+    assert st.frame_grid(ts, [DD24], 1e6) is None
+
+
+def test_frame_grid_refuses_a_rate_change_across_the_gap():
+    ts = [round(k * DD24 / 1e6) for k in range(1440)]
+    ts += [round(1e3 * 1440 * 41.7083 / 1e3 + k * 40) for k in range(240)]  # 25 fps after the gap
+    assert st.frame_grid(ts, [DD24], 1e6) is None
+
+
 def test_gap_frames_put_a_cue_a_tick_off_the_grid_on_its_frame():
     # 12-19 (2229): cues of a Blu-ray remux 1 ms off the grid fitted on both sides of the gap
     ts = [int(k * DD24 / 1e6 + 0.5) for k in range(400)]
