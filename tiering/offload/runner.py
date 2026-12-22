@@ -5157,6 +5157,8 @@ class Runner:
             if read:  # a whole-upload read (a download) counts against the night's cap, whatever the verdict
                 with self.mu:
                     n["bytes"] += read
+                    if id in self.demote_reserved:  # counted now: not twice
+                        self.demote_reserved[id] = max(0, self.demote_reserved[id] - read)
                     self._save_night()
             if not q.ok and any(str(r).endswith("_unsure") for r in q.reasons):
                 # a partial search or a spent budget: not tonight, and nothing is recorded
@@ -5271,6 +5273,7 @@ class Runner:
         if res.ok:
             with self.mu:
                 n["bytes"] += max(0, size - read)  # offloaded: the part a whole-upload read did not count yet
+                self.demote_reserved.pop(id, None)  # counted now: not twice
                 self._save_night()
 
     # ---- liveness
