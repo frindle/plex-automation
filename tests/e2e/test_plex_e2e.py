@@ -282,7 +282,7 @@ class Pure(unittest.TestCase):
             n, why = e._decode_errors("/x/a.avi", 0, 10)
         a = seen[0]
         self.assertEqual(a[a.index("-hwaccel") + 1], "vaapi")
-        self.assertIn("scale_vaapi=w=128:h=128", a)
+        self.assertTrue(any(x.startswith("scale_vaapi=w=128:h=128") for x in a))  # the scale may carry a download chain
         self.assertNotIn("qsv", " ".join(a))
         self.assertIsNone(n)
         self.assertTrue(why.startswith("OSError: GPU decode rc=1: Impossible to convert"), why)

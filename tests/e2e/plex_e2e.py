@@ -1428,7 +1428,7 @@ def _transcode_once(scn, plex, row, md, label, direct_stream, expect):
     """One server transcode of the try row, pulled as an HLS client pulls it (the requests Plex Web
     makes). The transcoder and its reads of the file are the real ones. Always stops the session."""
     sid = "e2e-" + uuid.uuid4().hex[:20]
-    hdr = {"X-Plex-Client-Identifier": "e2e-harness-transcode", "X-Plex-Session-Identifier": sid,
+    hdr = {"X-Plex-Client-Identifier": "e2e-harness-transcode-" + sid[-8:], "X-Plex-Session-Identifier": sid,
            "X-Plex-Product": "Plex Web", "X-Plex-Platform": "Chrome", "X-Plex-Device": "Linux"}
     head, size = _int(row.get("head_len")), _int(row["size"])
     off_s = _ms_at(md, row, min(head + 96 * MIB, size // 2)) // 1000 if row["state"] != "whole" else 300
@@ -1658,7 +1658,7 @@ def sc_l():
         f"{from_s:.0f}s to {to_s:.0f}s ({(hi - lo) >> 20} MiB); {'stream copy' if direct else 're-encode'}")
     t0, ev0 = time.time(), events_size()
     sid = "e2e-l-" + uuid.uuid4().hex[:18]
-    hdr = {"X-Plex-Client-Identifier": "e2e-harness-live", "X-Plex-Session-Identifier": sid,
+    hdr = {"X-Plex-Client-Identifier": "e2e-harness-live-" + sid[-8:], "X-Plex-Session-Identifier": sid,
            "X-Plex-Product": "Plex Web", "X-Plex-Platform": "Chrome", "X-Plex-Device": "Linux"}
     base = "/video/:/transcode/universal/"
     params = {"path": f"/library/metadata/{row['rating_key']}", "mediaIndex": 0, "partIndex": 0, "protocol": "hls",
