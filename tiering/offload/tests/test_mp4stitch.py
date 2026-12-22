@@ -874,6 +874,73 @@ def test_a_qsvenc_gop_starts_each_frame_at_the_qp_its_slot_gets_from_the_learnt_
     assert q["I0"] == q["B2"] == 24  # no model for these: the AVC default
 
 
+GOLDEN_CABAC, GOLDEN_CAVLC = "019e41420c2fab80", "019e414516"
+
+
+def _ue(k):
+    return format(k + 1, "b").rjust(2 * (k + 1).bit_length() - 1, "0")
+
+
+def _nal(head, bits):
+    b = bits + "1"
+    return bytes([head]) + int(b + "0" * (-len(b) % 8), 2).to_bytes((len(b) + 7) // 8, "big")
+
+
+def _h264_sets(cabac, wm=1, hm=1):
+    """an SPS (Main, 4-bit frame_num, 6-bit order counts) and a PPS (QP 26) as Quick Sync writes them, wm+1 x hm+1 macroblocks"""
+    sps = _nal(0x67, "010011010000000000011110" + _ue(0) * 3 + _ue(2) * 2 + "0" + _ue(wm) + _ue(hm) + "1100")
+    pps = _nal(0x68, _ue(0) * 2 + str(cabac) + "0" + _ue(0) * 3 + "000" + _ue(0) * 3 + "100")
+    return sps, pps
+
+
+def _h264_b_slice(cabac, idc=0, qpd=0, junk=b"\x11" * 300):
+    """a non-reference B slice (frame_num 2, order count 2) whose data is junk"""
+    bits = _ue(0) + _ue(6) + _ue(0) + "0010" + "000010" + "1" + "0" + "0" + "0" + (_ue(idc) if cabac else "") + (_ue(2 * qpd - 1) if qpd > 0 else _ue(-2 * qpd)) + _ue(1)
+    bits += "1" * (-len(bits) % 8) if cabac else ""
+    return bytes([0x01]) + int(bits.ljust(-(-len(bits) // 8) * 8, "0"), 2).to_bytes(-(-len(bits) // 8), "big") + junk
+
+
+def test_an_all_skip_b_slice_is_a_few_bytes_whatever_the_picture_was():
+    for cabac, n in ((0, 4), (1, 4), (1, 8160)):
+        sps, pps = _h264_sets(cabac)
+        out = st.h264_skip_slice(_h264_b_slice(cabac), st.h264_sps_info(sps), st.fake_il_pps(pps), n)
+        assert out[0] == 0x01 and len(out) < (12 if not cabac else 20 if n < 9 else 80)
+    # decoded by ffmpeg on the sandbox (4 and 8160 macroblocks, both entropy coders, cabac_init_idc 0-2, QP deltas -20..12): every picture is the
+    # reference's, no error; the bytes of one are pinned here
+    sps, pps = _h264_sets(1)
+    assert st.h264_skip_slice(_h264_b_slice(1, 1, 12), st.h264_sps_info(sps), st.fake_il_pps(pps), 4).hex() == GOLDEN_CABAC
+    sps, pps = _h264_sets(0)
+    assert st.h264_skip_slice(_h264_b_slice(0), st.h264_sps_info(sps), st.fake_il_pps(pps), 4).hex() == GOLDEN_CAVLC
+    with pytest.raises(st.ToolError):
+        st.h264_skip_slice(b"\x65" + b"\x88" * 20, st.h264_sps_info(sps), st.fake_il_pps(pps), 4)  # an IDR is no P or B
+
+
+def test_a_plain_b_that_never_fits_is_an_all_skip_picture_in_its_slot_and_the_frame_count_holds(tmp_path, monkeypatch):
+    import threading
+    ranks = [0, 3, 1, 2]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[400, 300, 200, 150], timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 4}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 32, "h": 32}, orig_ps=[], pid=None, share_x=[], keep_ps=b"", gpu=True,
+                        qsv=(2, 1))
+    sps, pps = _h264_sets(1)
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x"))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es])
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+
+    def run_one(enc, err):
+        rows = [x.split() for x in open(enc[0])]
+        with open(enc[1], "wb") as f:
+            f.write(b"\0\0\0\1" + sps + b"\0\0\0\1" + pps)
+            for _r, t, _q, _s in rows:  # the b is always 300 bytes, the others fit at once
+                f.write(b"\0\0\0\1" + (b"\x65\x88" + b"\x11" * 100 if t == "I" else _h264_b_slice(1, junk=b"\x11" * (300 if t == "b" else 100))))
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    out, rep = m4._encode_gop(S, 0)
+    assert [len(b) for b in out] == lay.sizes and rep["skipped"] == 1 and rep["dropped"] == 0 and rep["passes"] == m4.MAX_PASSES + 1
+    ln = int.from_bytes(out[3][:4], "big")  # then the filler
+    assert out[3][4] == 0x01 and ln < 70 and out[3][4 + ln] == 0x0c
+
+
 def _two_gop_state(tmp_path, gap=0):
     """a no-B stream of 6 frames a GOP at 24 fps, two GOPs (the second starts `gap` frames late), as qsvenc rebuilds them"""
     import threading

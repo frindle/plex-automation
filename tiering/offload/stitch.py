@@ -2100,7 +2100,7 @@ def fake_il_pps(nal: bytes) -> dict:
         r.ue()
         r.ue()
         f["weighted"], f["bipred"] = r.u(1), r.u(2)
-        r.se()
+        f["qp"] = 26 + r.se()
         r.se()
         r.se()
         f["dbk"] = r.u(1)
@@ -2114,7 +2114,7 @@ def fake_il_pps(nal: bytes) -> dict:
 def slice_head(rb: bytes, idr: bool, ref: int, sps: dict, pps: dict) -> dict:
     """bit positions in a slice's RBSP header (frame_mbs_only 1 or field_pic_flag 0 slices of a progressive-coded
     frame): {"pps": (lo, hi), "fn": (lo, hi), "ins" (where field_pic_flag goes), "poc": (lo, hi) or None, "end"},
-    "kind" 0 P, 1 B, 2 I, 3 SP, 4 SI. IndexError / ValueError on a header that cannot be read."""
+    "kind" 0 P, 1 B, 2 I, 3 SP, 4 SI, "idc" cabac_init_idc, "qpd" slice_qp_delta. IndexError / ValueError on a header that cannot be read."""
     r = Bits(rb)
     r.ue()
     k = r.ue() % 5
@@ -2159,9 +2159,8 @@ def slice_head(rb: bytes, idr: bool, ref: int, sps: dict, pps: dict) -> dict:
                     r.ue()
                 if op == 4:
                     r.ue()
-    if pps["cabac"] and k in (0, 1, 3):
-        r.ue()
-    r.se()
+    out["idc"] = r.ue() if pps["cabac"] and k in (0, 1, 3) else 0
+    out["qpd"] = r.se()
     if pps["dbk"] and r.ue() != 1:
         r.se()
         r.se()
@@ -2169,6 +2168,103 @@ def slice_head(rb: bytes, idr: bool, ref: int, sps: dict, pps: dict) -> dict:
     if r.i > len(rb) * 8:
         raise IndexError
     return out
+
+
+# CABAC (9.3.4.2): rangeTabLPS by pStateIdx and (range >> 6) & 3, and transIdxLPS by pStateIdx
+_LPS = (
+    (128, 176, 208, 240), (128, 167, 197, 227), (128, 158, 187, 216), (123, 150, 178, 205), (116, 142, 169, 195),
+    (111, 135, 160, 185), (105, 128, 152, 175), (100, 122, 144, 166), (95, 116, 137, 158), (90, 110, 130, 150),
+    (85, 104, 123, 142), (81, 99, 117, 135), (77, 94, 111, 128), (73, 89, 105, 122), (69, 85, 100, 116),
+    (66, 80, 95, 110), (62, 76, 90, 104), (59, 72, 86, 99), (56, 69, 81, 94), (53, 65, 77, 89), (51, 62, 73, 85),
+    (48, 59, 69, 80), (46, 56, 66, 76), (43, 53, 63, 72), (41, 50, 59, 69), (39, 48, 56, 65), (37, 45, 54, 62),
+    (35, 43, 51, 59), (33, 41, 48, 56), (32, 39, 46, 53), (30, 37, 43, 50), (29, 35, 41, 48), (27, 33, 39, 45),
+    (26, 31, 37, 43), (24, 30, 35, 41), (23, 28, 33, 39), (22, 27, 32, 37), (21, 26, 30, 35), (20, 24, 29, 33),
+    (19, 23, 27, 31), (18, 22, 26, 30), (17, 21, 25, 28), (16, 20, 23, 27), (15, 19, 22, 25), (14, 18, 21, 24),
+    (14, 17, 20, 23), (13, 16, 19, 22), (12, 15, 18, 21), (12, 14, 17, 20), (11, 14, 16, 19), (11, 13, 15, 18),
+    (10, 12, 15, 17), (10, 12, 14, 16), (9, 11, 13, 15), (9, 11, 12, 14), (8, 10, 12, 14), (8, 9, 11, 13),
+    (7, 9, 11, 12), (7, 9, 10, 12), (7, 8, 10, 11), (6, 8, 9, 11), (6, 7, 9, 10), (6, 7, 8, 9), (2, 2, 2, 2))
+_LPS_NEXT = (0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23, 24,
+             24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33, 33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63)
+# (m, n) of mb_skip_flag's first context (ctxIdx 11 in a P slice, 24 in a B slice) by cabac_init_idc (Table 9-13/9-14): in a
+# picture of skipped macroblocks every neighbour is skipped, so the flag never leaves that one context
+_SKIP_CTX = {0: ((23, 33), (22, 25), (29, 16)), 1: ((18, 64), (26, 34), (20, 40))}
+
+
+def _cabac_skips(n: int, m_n, qp: int) -> bytes:
+    """the CABAC slice data (9.3.4.2's encoder) of n macroblocks that are all mb_skip_flag 1, end_of_slice_flag 1 on the last,
+    flushed with its rbsp_stop_one_bit and padded with zero bits to the byte"""
+    pre = min(126, max(1, ((m_n[0] * min(51, max(0, qp))) >> 4) + m_n[1]))
+    state, mps = (63 - pre, 0) if pre <= 63 else (pre - 64, 1)
+    low, rng, first, out, outst = 0, 510, True, [], 0
+
+    def put(b):
+        nonlocal first, outst
+        if first:
+            first = False
+        else:
+            out.append(b)
+        out.extend([1 - b] * outst)
+        outst = 0
+
+    def renorm():
+        nonlocal low, rng, outst
+        while rng < 256:
+            if low < 256:
+                put(0)
+            elif low >= 512:
+                low -= 512
+                put(1)
+            else:
+                low -= 256
+                outst += 1
+            rng, low = rng << 1, low << 1
+
+    for i in range(n):
+        lps = _LPS[state][rng >> 6 & 3]
+        rng -= lps
+        if not mps:  # the bin is 1
+            low, rng = low + rng, lps
+            if state == 0:
+                mps = 1
+            state = _LPS_NEXT[state]
+        else:
+            state = min(state + 1, 62)
+        renorm()
+        rng -= 2  # end_of_slice_flag
+        if i == n - 1:
+            low += rng
+            rng = 2
+            renorm()
+            put(low >> 9 & 1)
+            out.extend([low >> 8 & 1, 1])  # ((low >> 7) & 3) | 1
+        else:
+            renorm()
+    out.extend([0] * (-len(out) % 8))
+    return int("".join(map(str, out)), 2).to_bytes(len(out) // 8, "big")
+
+
+def h264_skip_slice(nal: bytes, sps: dict, pps: dict, mbs: int) -> bytes:
+    """a P or B slice NAL with the header of nal and every one of the picture's mbs macroblocks skipped: a picture that
+    decodes as its references' (a B: their mean) in a few bytes, whatever the picture it replaces would have cost. One slice
+    a picture, frame macroblocks only, as Quick Sync writes them; ToolError for a slice it cannot be made from"""
+    rb = _unesc(nal[1:])
+    try:
+        h = slice_head(rb, nal[0] & 0x1F == 5, nal[0] >> 5 & 3, sps, pps)
+        first = Bits(rb).ue()
+    except (IndexError, KeyError, ValueError):
+        raise ToolError("the slice header cannot be read") from None
+    if first or h["kind"] not in (0, 1) or nal[0] & 0x1F != 1 or not sps.get("frame_mbs_only", 1):
+        raise ToolError("not a whole-picture P or B slice of frame macroblocks")
+    end = h["end"]
+    head = int.from_bytes(rb[:(end + 7) // 8], "big") >> (-end % 8)
+    if pps["cabac"]:
+        pad = -end % 8
+        body = _cabac_skips(mbs, _SKIP_CTX[h["kind"]][h["idc"]], pps["qp"] + h["qpd"])
+        return nal[:1] + _esc((head << pad | (1 << pad) - 1).to_bytes((end + pad) // 8, "big") + body)
+    v, k = _ue(mbs)  # mb_skip_run, then the stop bit
+    bits = end + k + 1
+    pad = -bits % 8
+    return nal[:1] + _esc((((head << k | v) << 1 | 1) << pad).to_bytes((bits + pad) // 8, "big"))
 
 
 def _rehead(rb: bytes, h: dict, edits, cabac: int) -> bytes:
