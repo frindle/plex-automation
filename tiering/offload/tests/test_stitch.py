@@ -456,6 +456,32 @@ def test_find_offset_refuses_like_before(monkeypatch):
         st.find_offset("o", "r", 5.0, 700.0, 20.0, {})  # under 10 s of audio before the gap
 
 
+def test_an_original_window_that_decoded_to_nothing_is_a_read_error_not_a_division(monkeypatch):
+    # live rebuild abc275af (12-22): ZeroDivisionError in the plan; best_lag took the mean of an empty envelope
+    with pytest.raises(st.ToolError, match="decoded to nothing"):
+        st.best_lag([], [1.0, 2.0], 5)
+    monkeypatch.setattr(st, "envelope", lambda path, start, dur, track=0, rate=1000: [] if path == "o" else [1] * 5000)
+    with pytest.raises(st.ToolError):
+        st.align("o", "r", 600.0, 20.0)  # fewer than 10 samples pool to nothing as well
+    monkeypatch.setattr(st, "envelope", lambda path, start, dur, track=0, rate=1000: [5] * 7 if path == "o" else [1] * 5000)
+    with pytest.raises(st.ToolError):
+        st.align("o", "r", 600.0, 20.0)
+
+
+def test_hdr_meta_reads_an_unset_rational_as_no_mastering_display(monkeypatch):
+    def probe(vals):
+        sd = [{"side_data_type": "Mastering display metadata", **{k: v for k, v in zip(st.MASTER_KEYS, vals)}},
+              {"side_data_type": "Content light level metadata", "max_content": 1000, "max_average": 400}]
+        return lambda path, *a: {"frames": [{"side_data_list": sd}]}
+    good = ["13250/50000", "34500/50000", "7500/50000", "3000/50000", "34000/50000", "16000/50000", "15635/50000", "16450/50000",
+            "10000000/10000", "1/10000"]
+    monkeypatch.setattr(st, "ffprobe_json", probe(good))
+    assert st.hdr_meta("x")["master"] == "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"
+    monkeypatch.setattr(st, "ffprobe_json", probe(good[:9] + ["0/0"]))
+    got = st.hdr_meta("x")
+    assert got["master"] is None and got["cll"] == "1000,400"
+
+
 def test_match_offsets_and_pool():
     o = [(1.0, True, b"a", None), (2.0, False, b"b", None), (3.0, False, b"c", None)]
     r = [(5.01, True, b"a", None), (6.01, False, b"b", None), (9.0, False, b"x", None)]
