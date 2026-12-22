@@ -257,7 +257,7 @@ class Pure(unittest.TestCase):
                "orig": ["[null @ 0x9] dts 2 >= 2", "[null @ 0x8] dts 2 >= 2"]}
 
         def run(a, **k):
-            return mock.Mock(stderr="\n".join(out[os.path.basename(a[a.index("-i") + 1])]))
+            return mock.Mock(returncode=0, stderr="\n".join(out[os.path.basename(a[a.index("-i") + 1])]))
 
         with tempfile.TemporaryDirectory() as d, mock.patch.object(e.subprocess, "run", run):
             ours, orig = os.path.join(d, "ours"), os.path.join(d, "orig")
@@ -265,6 +265,8 @@ class Pure(unittest.TestCase):
             self.assertEqual(e._decode_errors(ours, 0, 10)[0], 3)
             self.assertEqual(e._decode_errors(ours, 0, 10, orig), (1, "[aac] bad frame"))
             self.assertEqual(e._decode_errors(ours, 0, 10, os.path.join(d, "gone"))[0], 3)
+            out["ours"] = ["libva info: VA-API version 1.22.0", "libva info: Found init function __vaDriverInit_1_22", "[aac @ 0x3] bad frame"]
+            self.assertEqual(e._decode_errors(ours, 0, 10), (1, "[aac] bad frame"))
 
 
 class LtSourceBytes(unittest.TestCase):

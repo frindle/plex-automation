@@ -1592,7 +1592,8 @@ def _decode_lines(path, start_s, length_s):
     if r.returncode:
         # rc != 0: no GPU, killed by the CPU cap, or unreadable. Never a pass, so the check shows "not run".
         raise OSError(f"GPU decode rc={r.returncode}: " + (r.stderr.strip().splitlines() or [""])[-1][:120])
-    return [re.sub(r" @ 0x[0-9a-f]+\]", "]", ln) for ln in r.stderr.splitlines() if ln.strip()]
+    # libva writes its "libva info:" banner to stderr whatever -v says; it is no decode error.
+    return [re.sub(r" @ 0x[0-9a-f]+\]", "]", ln) for ln in r.stderr.splitlines() if ln.strip() and not ln.startswith("libva info:")]
 
 
 def _decode_errors(path, start_s, length_s, original=None):
