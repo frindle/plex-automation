@@ -1431,13 +1431,27 @@ def undo_substitute(db, nid, d: Deps, apply=True) -> ops.Result:
         elif old is None or not old.get("stub_path") or not os.path.exists(old["stub_path"]) \
                 or not os.path.exists(ops.manifest_path(d.manifest_dir, old_id)):
             return ops.Result(False, new["state"], 0, "the original's stub or manifest is gone")
-        if new["state"] != "offloaded" or new.get("lib_path") != u["new_share"]:
+        promoted = new["state"] == "whole"  # a play promoted it: L is a plain local file now
+        if new["state"] not in ("offloaded", "whole") or new.get("lib_path") != u["new_share"]:
             return ops.Result(False, new["state"], 0, "the substitute no longer owns the library path")
+        if promoted and not local:  # the promoted file would need a hold of its own
+            return ops.Result(False, new["state"], 0,
+                              "the substitute was promoted and the original is offloaded: no hold for its file")
+        old_ino = None
+        if promoted:  # the plain file at L is the loser: its inode is what `_link_state` looks for
+            try:
+                s = os.lstat(u["new_lib"])
+            except OSError:
+                return ops.Result(False, new["state"], 0, "L cannot be read; not touching it")
+            if not stat.S_ISREG(s.st_mode):
+                return ops.Result(False, new["state"], 0, "L is not the promoted file; not touching it")
+            old_ino = s.st_ino
         otarget = None if local else (os.path.join(d.tierfs_mount, os.path.basename(old["stub_path"]))
                                       if d.tierfs_mount else old["stub_path"])
         rec = {"op": "undo", "phase": "linking", "old": old_id, "nid": nid, "lib": u["new_lib"],
                "new_lib": u["lib"], "share": u["new_share"], "new_share": u["share"],
-               "old_name": os.path.basename(new["stub_path"]), "target": otarget,
+               "old_name": None if promoted or not new.get("stub_path") else os.path.basename(new["stub_path"]),
+               "old_ino": old_ino, "promoted": promoted, "target": otarget,
                "local": local, "held": u.get("held"), "new_ino": u.get("old_ino") if local else None,
                "winner": old_id, "winner_lib": u["share"], "loser": nid,
                "winner_state": u.get("old_state") or "offloaded", "winner_note": u.get("old_note"),
@@ -1477,6 +1491,15 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
             rec["lib"], rec["old_name"], None):
         _unlink_quiet(rec["lib"])  # the old name of a rename, a symlink here
     _sweep_tmp(rec)
+    if rec.get("promoted") and _link_state(rec) == "new":
+        # the promoted file now sits in the hold: keep it for the grace days (`prune_holds`), and
+        # a second undo with the original's id swaps it back
+        _put(db, UNDO_KEY, old_id, {
+            "old": nid, "lib": rec["new_lib"], "new_lib": rec["lib"], "share": rec["new_share"],
+            "new_share": rec["share"], "old_name": None, "ext": None, "target": None, "dead": None,
+            "old_state": "whole", "old_note": None, "local": True, "held": rec["held"],
+            "old_ino": rec["old_ino"], "release": None, "osize": (st.get(db, nid) or {}).get("size"),
+            "nohash": True, "swapped": time.time()})
     if rec["new_share"] != rec["share"]:
         try:
             st.note_only_follow(db, rec["share"], rec["new_share"])

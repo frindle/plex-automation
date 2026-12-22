@@ -4,6 +4,7 @@ what the row was, and the hash build that takes no read token for a release that
 import os
 import sys
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -434,6 +435,63 @@ def test_undo_of_a_local_swap_puts_the_original_file_back(tmp_path, monkeypatch)
     assert not os.path.lexists(w.held)
     assert w.st.get(w.db, OLD)["state"] == "whole"
     assert w.st.by_path(w.db, w.lib)["id"] == OLD
+
+
+def _promote(w, nid):
+    """What a play does to the substitute: L becomes a plain local file, the row 'whole'."""
+    os.unlink(w.lib)
+    with open(w.lib, "wb") as f:
+        f.write(b"the promoted substitute")
+    with w.db:
+        w.db.execute("UPDATE files SET state='whole' WHERE id=?", (nid,))
+    return os.stat(w.lib).st_ino
+
+
+def test_undo_of_a_promoted_local_swap_keeps_the_substitute_file(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = TS.new_row(w)["id"]
+    sino = _promote(w, nid)
+    r = w.sub.undo_substitute(w.db, nid, w.deps)
+    assert r.ok, r.reason
+    assert os.stat(w.lib).st_ino == w.ino and open(w.lib, "rb").read() == b"the local original"
+    assert os.stat(w.held).st_ino == sino  # the substitute's file is kept in the hold
+    o, n = w.st.get(w.db, OLD), w.st.get(w.db, nid)
+    assert o["state"] == "whole" and o["lib_path"] == w.lib
+    assert n["state"] == "failed" and os.path.basename(n["lib_path"]).startswith(w.sub.DEAD_PREFIX)
+    rec = w.sub.undo_all(w.db)[OLD]
+    assert rec["old"] == nid and rec["held"] == w.held and rec["old_ino"] == sino and rec["nohash"]
+    assert nid not in w.sub.undo_all(w.db)
+    # the hold goes after the grace days
+    assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + 8 * 86400)
+    assert w.sub.prune_holds(w.db, w.deps) == 1
+    assert not os.path.lexists(w.held) and OLD not in w.sub.undo_all(w.db)
+
+
+def test_a_second_undo_swaps_the_promoted_file_back(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = TS.new_row(w)["id"]
+    sino = _promote(w, nid)
+    assert w.sub.undo_substitute(w.db, nid, w.deps).ok
+    r = w.sub.undo_substitute(w.db, OLD, w.deps)
+    assert r.ok, r.reason
+    assert os.stat(w.lib).st_ino == sino and w.st.by_path(w.db, w.lib)["id"] == nid
+    assert os.stat(w.held).st_ino == w.ino
+
+
+def test_undo_refuses_while_the_substitute_is_promoting(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = TS.new_row(w)["id"]
+    sino = _promote(w, nid)
+    with w.db:
+        w.db.execute("UPDATE files SET state='promoting' WHERE id=?", (nid,))
+    r = w.sub.undo_substitute(w.db, nid, w.deps)
+    assert not r.ok and "no longer owns" in r.reason
+    assert os.stat(w.lib).st_ino == sino
 
 
 @pytest.mark.parametrize("fn", ["_swap_link", "forget_import"])
