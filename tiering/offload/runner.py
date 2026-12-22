@@ -262,6 +262,7 @@ class Config:
     only_unset: bool = False  # TIERING_ONLY_PATHS blank or missing: demotes refused (`all` lifts the limit)
     only_spec: str = ""  # "@file" form of TIERING_ONLY_PATHS: re-read at the start of each pass
     max_bg_reads: int = bgreads.DEFAULT_MAX  # TIERING_MAX_BG_READS: whole-file remote reads per rolling 20 h
+    qualify_full_read: bool = False  # TIERING_QUALIFY_FULL_READ: a qualify may read the whole upload back
     orphan_grace_days: float = 7.0  # 0 turns the orphan stub cleanup off
     nzb_dir: str = ""  # TIERING_NZB_DIR: the NZB archive; "nzb" beside the database when empty
     auto_restore: bool = False  # TIERING_AUTO_RESTORE: restore from the restore path when the exact copy is bad
@@ -353,6 +354,7 @@ class Config:
             only_unset=not spec or (only is None and not only_spec),
             only_spec=only_spec,
             max_bg_reads=bgreads.max_from_env(e),
+            qualify_full_read=_flag(e.get("TIERING_QUALIFY_FULL_READ")),
             nzb_dir=e.get("TIERING_NZB_DIR") or os.path.join(
                 os.path.dirname(os.path.abspath(db)), "nzb"),
             orphan_grace_days=max(0.0, float(
@@ -4968,7 +4970,7 @@ class Runner:
             log.info("demote %s skipped: would pass the night's cap", id)
             return
         head_frac = None
-        read = 0  # bytes qualify already read and counted against the night's cap
+        read = 0  # bytes qualify's whole-upload read already counted against the night's cap
         if not resume:
             head_frac, why = self._head_frac(row)
             if head_frac is None:
@@ -5010,7 +5012,10 @@ class Runner:
                 log.info("demote %s skipped: no exact NZB found %.1f days ago, searched again after %d days",
                          id, (now - miss) / DAY, NZB_MISS_DAYS)
                 return
-            used = self.reads.used()  # a peek: qualify takes its own count at its whole-file read
+            # a peek: qualify takes its own count at its whole-file read. With that read switched
+            # off no qualify makes one (a row is proven by its PAR2 or refused), so a counter the
+            # day's promotes spent stops no demote.
+            used = self.reads.used() if cfg.qualify_full_read else None
             if used is not None and used >= cfg.max_bg_reads:
                 log.info("demote %s not tonight: whole-file read cap reached (%d in 20 h)", id, used)
                 return
@@ -5019,7 +5024,7 @@ class Runner:
                 self.own_read.add(id)
             q = self.deps.qualify({**row, "lib_path": disk})
             read = int(getattr(q, "read_bytes", 0) or 0)
-            if read:  # a whole-file read counts against the night's cap, whatever the verdict
+            if read:  # a whole-upload read (a download) counts against the night's cap, whatever the verdict
                 with self.mu:
                     n["bytes"] += read
                     self._save_night()
@@ -5135,7 +5140,7 @@ class Runner:
         self._after(db, id, "demote", res)
         if res.ok:
             with self.mu:
-                n["bytes"] += max(0, size - read)  # the part qualify's read did not count yet
+                n["bytes"] += max(0, size - read)  # offloaded: the part a whole-upload read did not count yet
                 self._save_night()
 
     # ---- liveness

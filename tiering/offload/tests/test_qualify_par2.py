@@ -124,7 +124,7 @@ def test_a_matching_release_passes_by_par2_reading_only_samples(tmp_path, monkey
         assert r.fields["sha256"] == hashlib.sha256(w.content).hexdigest()
         assert 2 <= h["chunks"] <= 2 + q.PAR2_SAMPLES and sum(remote_bytes) <= (2 + q.PAR2_SAMPLES) * CH
         assert sum(remote_bytes) < SIZE // 2
-        assert r.read_bytes == SIZE  # the night's cap counts what it always counted
+        assert r.read_bytes == 0  # no whole upload was read: the night's cap counts the file once, offloaded
     finally:
         w.close()
 
@@ -386,7 +386,7 @@ def test_a_stored_rar_release_passes_by_par2_rar(tmp_path, monkeypatch, remote_b
         r = w.run()
         assert r.ok, r.steps
         assert r.steps["hash"]["path"] == "par2-rar" and "why" not in r.steps["hash"]
-        assert sum(remote_bytes) < SIZE // 2 and r.read_bytes == SIZE
+        assert sum(remote_bytes) < SIZE // 2 and r.read_bytes == 0
     finally:
         w.close()
 
@@ -492,7 +492,7 @@ def test_no_full_read_refuses_a_mismatch_and_strikes_nothing(tmp_path, monkeypat
         assert not r.ok and r.reasons == ["par2_unproven"]
         h = r.steps["hash"]
         assert h["path"] == "par2" and h["kind"] == "mismatch" and not h.get("struck")
-        assert sum(remote_bytes) == 0 and r.read_bytes == SIZE  # L was read for the proof
+        assert sum(remote_bytes) == 0 and r.read_bytes == 0  # L was read for the proof, no upload
     finally:
         w.close()
 
@@ -502,5 +502,45 @@ def test_no_full_read_still_passes_a_matching_release_by_samples(tmp_path, monke
     try:
         r = w.run(full_read=False)
         assert r.ok and r.steps["hash"]["path"] == "par2" and 0 < sum(remote_bytes) < SIZE
+    finally:
+        w.close()
+
+
+class Reads:
+    """A bgreads.ReadCounter with ``left`` whole-file reads to give."""
+
+    def __init__(self, left):
+        self.left, self.asked = left, 0
+
+    def take(self):
+        self.asked += 1
+        self.left -= 1
+        return self.left >= 0
+
+
+def test_a_par2_proof_takes_no_whole_file_read_and_a_spent_counter_does_not_refuse_it(tmp_path, monkeypatch):
+    w = make(tmp_path, monkeypatch)
+    try:
+        reads = Reads(0)  # the day's promotes spent the counter
+        r = w.run(reads=reads)
+        assert r.ok and r.steps["hash"]["path"] == "par2", r.steps
+        assert reads.asked == 0 and r.read_bytes == 0
+    finally:
+        w.close()
+
+
+def test_the_full_read_takes_its_count_right_before_it_and_waits_on_a_spent_counter(tmp_path, monkeypatch,
+                                                                                    remote_bytes):
+    w = make(tmp_path, monkeypatch, index_of=None)  # no PAR2: only the whole upload can prove it
+    try:
+        reads = Reads(1)
+        r = w.run(reads=reads)
+        assert r.ok and (reads.asked, r.read_bytes) == (1, SIZE) and sum(remote_bytes) == SIZE
+        del remote_bytes[:]
+        r = w.run(reads=reads)  # spent now
+        assert not r.ok and r.reasons == ["hash_unsure"] and r.steps["hash"]["kind"] == "read_budget"
+        assert sum(remote_bytes) == 0 and r.read_bytes == 0
+        r = w.run(reads=reads, full_read=False)  # refused before the counter is asked
+        assert r.reasons == ["par2_unproven"] and reads.asked == 2
     finally:
         w.close()

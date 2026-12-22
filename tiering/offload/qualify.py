@@ -1527,7 +1527,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     steps: dict = {}
     name = release_name_of(row)
     memo: list = []
-    read = [0]  # bytes of the whole-file read step 3 started
+    read = [0]  # bytes of the whole-file remote read step 3 started
 
     def searched():
         """The one search of this qualify, shared by the exact-NZB and restore steps."""
@@ -1913,9 +1913,10 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             return refuted("hash", "hash_mismatch", kind="size", remote_size=remote_size,
                            local_size=lsize, **info)
 
-    # 2b. the whole-file read below costs a night's byte budget: first make sure the
-    # indexers can answer step 5. With a stored NZB step 1 searched nothing, so the first
-    # search of this qualify would come after the read. It is memoized: step 5 reuses it.
+    # 2b. step 3 reads L in full, and the whole upload when its PAR2 cannot prove it (that
+    # read costs the night's byte budget): first make sure the indexers can answer step 5.
+    # With a stored NZB step 1 searched nothing, so the first search of this qualify would
+    # come after the read. It is memoized: step 5 reuses it.
     try:
         found = searched()
     except IndexersUnavailable:
@@ -1948,11 +1949,9 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         if not has_pack:
             return fail("restore", "no_restore_path", count=0, why="found by a title search only")
 
-    # 3. the local file and the remote copy, both read in full now
+    # 3. the local file read in full, the remote copy proven by its PAR2 or read in full
     if not lib_path:
         return fail("hash", "no_lib_path")
-    if reads is not None and not reads.take():  # the rolling cap on background whole-file reads
-        return fail("hash", "hash_unsure", kind="read_budget")
     # a chunk that stays wrong is checked against the articles themselves
     cfg = next((getattr(c, "cfg", None) for c in (stat_primary, stat_secondary)
                 if isinstance(getattr(c, "cfg", None), ProviderCfg)), None)
@@ -1978,7 +1977,6 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
             fields["sha256"] = local
-            read[0] = max(0, local_size or 0)  # counted as ever: L is read in full whichever path runs
             if verdict == "mismatch":
                 # L differs from what the PAR2 describes: L may be the damaged one (a zero-filled
                 # hole), which only the full read tells apart from a bad upload
@@ -1991,13 +1989,18 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             if verdict != "ok" and not full_read:  # a mismatch is not struck: L may be the damaged one
                 return fail("hash", "par2_unproven", path=plan["kind"], why=why,
                             kind="mismatch" if verdict == "mismatch" else "unproven")
+        if only is None:
+            # only here is the whole upload read back: a row its PAR2 proves takes nothing from
+            # the rolling cap on background whole-file reads, and no download counts for it
+            if reads is not None and not reads.take():
+                return fail("hash", "hash_unsure", kind="read_budget")
+            read[0] = max(0, local_size or 0)
         if local is None:
             try:
                 local = sha256_file(str(lib_path))
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
             fields["sha256"] = local
-            read[0] = max(0, local_size or 0)
         cmp = compare_remote(reader, remote_path, str(lib_path), only=only,
                              usenet=usenet.read if usenet else None)
     except _ERRORS as e:

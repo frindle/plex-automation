@@ -325,6 +325,51 @@ def test_demote_gb_cap_per_night(tmp_path, monkeypatch):
     assert len(w.ops("demote")) == 3
 
 
+class _SpentReads:
+    """The rolling counter of whole-file reads after a day of promotes: all of it used."""
+
+    def used(self):
+        return 3
+
+
+def test_a_spent_read_counter_holds_no_demote_back_while_no_qualify_reads_an_upload_whole(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, max_bg_reads=3)  # TIERING_QUALIFY_FULL_READ off, as deployed
+    w.runner.reads = _SpentReads()
+    w.row("a", 1, w.movie(1), "whole")
+    w.run()
+    assert w.ops("qualify") == ["a"] and w.ops("demote") == ["a"]
+
+
+def test_a_spent_read_counter_holds_demotes_back_when_a_qualify_may_read_the_upload(tmp_path, monkeypatch, caplog):
+    w = World(tmp_path, monkeypatch, max_bg_reads=3, qualify_full_read=True)
+    w.runner.reads = _SpentReads()
+    w.row("a", 1, w.movie(1), "whole")
+    with caplog.at_level(logging.INFO, logger="tiering.runner"):
+        w.run()
+    assert w.ops("qualify") == [] and w.ops("demote") == []
+    assert "whole-file read cap reached" in caplog.text
+
+
+def test_the_full_read_switch_is_read_from_the_env_and_off_by_default():
+    assert Config.from_env({"TIERING_DB": "/x/t.db"}).qualify_full_read is False
+    assert Config.from_env({"TIERING_DB": "/x/t.db", "TIERING_QUALIFY_FULL_READ": "1"}).qualify_full_read is True
+
+
+def test_a_whole_upload_read_and_the_offload_count_a_file_once_against_the_night(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, demote_bytes_per_night=int(2.5 * GB))
+    for i in range(3):
+        w.row(f"m{i}", i, w.movie(i), "whole")
+    real = w._qualify
+
+    def qualify(row):  # the full read ran for the first file only
+        q = real(row)
+        q.read_bytes = GB if row["id"] == "m0" else 0
+        return q
+    w.runner.deps.qualify = qualify
+    w.run()
+    assert len(w.ops("demote")) == 2 and w.runner.night["bytes"] == 2 * GB
+
+
 def test_no_demote_while_a_promote_is_pending(w):
     w.row("p", 1, w.movie(1), "offloaded")
     w.deck = [{"ratingKey": "1"}]
