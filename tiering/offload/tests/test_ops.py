@@ -274,6 +274,16 @@ def test_offload_redo_of_unrecorded_step_is_idempotent(env, crash_at):
     assert_offloaded(env)
 
 
+def test_offload_scan_error_after_link_aborts_to_whole(env, monkeypatch):
+    """A failed step-3 read (file edited in place after the link) must undo the link, not strand the row."""
+    def boom(*a, **k):
+        raise ops.OpsError("modified while it was being hashed")
+    monkeypatch.setattr(ops, "_scan", boom)
+    r = env.offload()
+    assert not r.ok and r.state == "whole" and "modified" in r.reason
+    assert_whole(env)
+
+
 def test_offload_open_handles_blocks_punching(env):
     r = env.offload(open_check=lambda p: [1234], open_timeout=0.05)
     assert not r.ok and "open" in r.reason
