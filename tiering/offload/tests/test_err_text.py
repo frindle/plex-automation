@@ -37,3 +37,28 @@ def test_qsv_empty_frame_that_never_fits_still_fails():
         assert "Invalid FrameType" in str(e)
     else:
         raise AssertionError("expected a ToolError")
+
+
+BANNER = (b"libva info: VA-API version 1.22.0\nlibva info: Trying to open /x/iHD_drv_video.so\n"
+          b"libva info: Found init function __vaDriverInit_1_22\nlibva info: va_openDriver() returns 0\n"
+          b"ffmpeg version 7.1 Copyright (c) the FFmpeg developers\n  built with gcc 14\n  configuration: --enable-vaapi\n"
+          b"  libavutil      59. 39.100 / 59. 39.100\n")
+
+
+def test_the_driver_banner_does_not_hide_the_error():
+    t = sx.err_text(BANNER + b"[h264_qsv @ 0x1] Error initializing the encoder: unsupported (-3)\n")
+    assert t == "[h264_qsv @ 0x1] Error initializing the encoder: unsupported (-3)"
+    assert sx.err_lines(BANNER + b"libva error: vaCreateContext failed\n") == ["libva error: vaCreateContext failed"]
+
+
+def test_a_stderr_of_only_banner_stays_whole():
+    assert sx.err_lines(b"libva info: only this\n") == ["libva info: only this"]
+
+
+def test_run_error_drops_the_banner():
+    try:
+        sx.run(["sh", "-c", "echo 'libva info: VA-API version 1.22.0' >&2; echo REAL >&2; exit 1"])
+    except sx.ToolError as e:
+        assert str(e) == "sh failed: REAL"
+    else:
+        raise AssertionError("no ToolError")
