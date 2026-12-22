@@ -93,7 +93,6 @@ MAX_RELEASES = 4  # releases one file's rebuild tries before its error stands (s
 PICK_TRIES = 6  # picks of a release that fail in a row (no release tried) before the error stands
 RETRY_PAUSES = (10.0, 30.0)  # a stretch whose build failed is tried again with the same release after each
 PROGRESS_S = 60.0  # a rebuild that builds pieces for minutes says how far it is at least this often
-PROGRESS_S = 60.0  # a rebuild that builds pieces for minutes says how far it is at least this often
 SERVE_PIECE = 4 << 20
 SERVE_AHEAD = 8  # pieces read at once ahead of the reader
 SERVE_KEEP = 16 << 30  # most bytes of the replacement kept on disk during one rebuild
