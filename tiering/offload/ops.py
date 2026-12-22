@@ -2209,12 +2209,18 @@ def _fetch_chunk(reader, remote, off, n, digest, retry_s, abort=None, other_firs
 MISMATCH_PAUSES = (2.0, 10.0, 30.0)  # waits before the re-reads of a chunk that hashed wrong
 # A chunk next to a stretch the live stitch is already rebuilding gets one re-read: the gone run
 # goes on, and each neighbour that sat out the whole ladder (about 45 s) kept the stretch growing
-# and its plan waiting while the viewer came closer. The first gone chunk still gets the ladder.
+# and its plan waiting while the viewer came closer. With nobody watching the first gone chunk still
+# gets the ladder: AltMount's zero-fill of a slow fetch heals with time.
 QUICK_PAUSES = (2.0,)
+# While a player waits on the file every wrong chunk gets QUICK_PAUSES too, the first gone one as well
+# (12-22 smoke: the ladder, the probe and the run search took the stretch after 47 s, a stall of 16 s),
+# and the probe and the run search get this long each: the stretch is taken at once with what they know
+HOT_PROBE_S = 2.0
+HOT_RUN_S = 2.0
 # the wrong read of a chunk at which a rescue picks its release while someone watches (warm): the
-# re-reads (MISMATCH_PAUSES, about 45 s) and the probe of the release take a minute, and the pick
-# another minute or more (12-13 L smoke: 74 s, while tierfs held a player's read 62 s)
-WARM_AT = 2
+# pick takes a minute or more (12-13 L smoke: 74 s, while tierfs held a player's read 62 s), so the
+# first wrong read starts it, beside the re-read and the probe
+WARM_AT = 1
 
 
 def _articles_gone(db, id, row) -> bool:
@@ -2358,26 +2364,27 @@ def _probe_chunk(reader, paths, off, n, digest) -> str:
     return "wrong" if wrong else "unknown"
 
 
-def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None, seen=None) -> bool:
+def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None, seen=None, cap=None) -> bool:
     """Is the whole release gone? Asked when a chunk no copy has is about to go to the live stitch:
     a gone release is rebuilt as one stretch from here on, where finding its chunks one by one
     (each after its re-reads) would never let the rebuild start. `picks` (_probe_picks) are read
     once each, PROBE_FETCHES at a time; `tick()` is called while reads are out (the fill's wait
-    lines). Fewer than 3 chunks to probe say nothing. `seen` (a dict) gets each pick's verdict."""
+    lines). Fewer than 3 chunks to probe say nothing. `seen` (a dict) gets each pick's verdict. `cap`
+    (seconds): the time of the probe, whatever it has told by then (a player waits)."""
     if len(picks) < 3:
         return False
     pool = ThreadPoolExecutor(max_workers=PROBE_FETCHES, thread_name_prefix="promote-probe")
     try:
         futs = [pool.submit(_probe_chunk, reader, paths, start + k * chunk_size,
                             min(chunk_size, end - (start + k * chunk_size)), digests[k]) for k in picks]
-        out, until = set(futs), _mono() + PROBE_S
+        out, until = set(futs), _mono() + (PROBE_S if cap is None else cap)
         stretched = False  # PROBE_S out and nothing told: reads queued behind the fill's own get PROBE_BLIND_X x as long
 
         def told():
             return any(f.done() and f.exception() is None and f.result() != "unknown" for f in futs)
         while out:
             if _mono() >= until:
-                if stretched or told():
+                if stretched or told() or cap is not None:
                     break
                 stretched, until = True, until + PROBE_S * (PROBE_BLIND_X - 1)
             _done, out = _wait_futures(out, timeout=min(1.0, max(0.0, until - _mono())))
@@ -2408,14 +2415,14 @@ def _run_steps(lo, hi) -> list:
     return sorted({lo + (hi - lo) * j // (m + 1) for j in range(1, m + 1)})
 
 
-def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, tick=None) -> set:
+def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, tick=None, cap=None) -> set:
     """The chunks next to gone chunk idx, each way, that read wrong from every copy too, so a lost
     stretch of a release that is still there is taken in one go. Taken chunk by chunk, each wanted
     the chunk after it (the rebuild's look-ahead), lost as well (12-21 f3: 27 chunks found over 70 s
     while a player's read waited 142 s). Doubling distances find each end, then spread reads close
     in on it, PROBE_FETCHES a side at a time. A chunk in `skip` (local, a rebuild's), out of range,
     right or unknown ends a run; unread chunks between two wrong reads count as wrong. `seen`: verdicts
-    read already (the probe's), and the new ones go in. RUN_S caps it: what is known by then is taken."""
+    read already (the probe's), and the new ones go in. RUN_S (or `cap`) caps it: what is known by then is taken."""
     def verdict(c):
         return "end" if not 0 <= c < n_chunks or c in skip else seen.get(c)
 
@@ -2426,7 +2433,7 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
             k += 1
         ends[d], lim[d] = [0, None], k  # [farthest wrong, nearest not], in chunks from idx; lim: a known end
     pool = ThreadPoolExecutor(max_workers=2 * PROBE_FETCHES, thread_name_prefix="promote-run")
-    until = _mono() + RUN_S
+    until = _mono() + (RUN_S if cap is None else cap)
     try:
         while _mono() < until:
             steps = {d: sorted({min(k, lim[d]) for k in _run_steps(*e)}) for d, e in ends.items()
@@ -2682,13 +2689,14 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             def ask():
                 suspect[idx] = _mono()
                 wrong_n[idx] = wrong_n.get(idx, 0) + 1
+                hot_now = urgent is not None and urgent()
                 if (wrong_n[idx] == WARM_AT and not gone_known and resc is not None and urgent is not None
-                        and urgent()):
+                        and hot_now):
                     warm = getattr(resc, "warm", None)
                     if warm is not None:
                         warm()  # returns at once: the pick runs in the rescue's thread
-                # beside a stretch being rebuilt, or a run of wrong reads that is: one re-read, not the ladder
-                return gone_known or (resc is not None and resc.active() and (
+                # a player waits, or beside a stretch being rebuilt, or a run of wrong reads that is: one re-read, not the ladder
+                return gone_known or hot_now or (resc is not None and resc.active() and (
                     idx in resc.needed()  # a chunk the stretch waits for: it joins the stretch after one re-read
                     or _beside(idx, resc.owned(), suspect)))
             return ask
@@ -2826,7 +2834,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                 # stretch PROBE_AGAIN_S after the release was found there, until it is "gone")
                                 gone = _probe_gone(reader, [p for p in src.order() if not _is_torrent(p)], _probe_picks(
                                     idx, n_chunks, done | resc.owned() | set(busy.values())),
-                                    start, end, chunk_size, digests, wait_line, seen)
+                                    start, end, chunk_size, digests, wait_line, seen, HOT_PROBE_S if hot else None)
                                 if gone is None:  # every read came back unknown: the next gone chunk asks again
                                     probe_after = 0.0
                                 elif not gone:
@@ -2834,7 +2842,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             run = set()
                             if not gone and idx not in resc.owned():  # the lost run around it, in one stretch
                                 run = _dead_run(reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks,
-                                                done | resc.owned(), start, end, chunk_size, digests, seen, wait_line)
+                                                done | resc.owned(), start, end, chunk_size, digests, seen, wait_line,
+                                                HOT_RUN_S if hot else None)
                             if gone:
                                 resc.seen(done)  # the rest is every chunk that is not local now
                             if resc.take(idx, rest=gone, more=run):
