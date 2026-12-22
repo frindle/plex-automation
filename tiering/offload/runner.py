@@ -1569,7 +1569,8 @@ class Runner:
             return "the indexers could not answer a qualify"
         if not self.history_ok:
             return "the Plex play history looks wiped or truncated"
-        if promotes_planned or self.promote_todo or self.promote_running:
+        # a test row's promote (its test plays and watches it) never holds the night's demotes
+        if promotes_planned or any(not _test_row(i) for i in (*self.promote_todo, *self.promote_running)):
             return "a promote is pending"
         if n["bytes"] >= self.cfg.demote_bytes_per_night:
             return "the night's byte cap is reached"
@@ -4538,7 +4539,7 @@ class Runner:
         # a promote sitting in its retry delay (or held as lost) cannot start: it must not block demotes
         block = self._demote_block(now, promotes_planned=any(
             self.retry_after.get(r["id"], 0) <= now and r["id"] not in self.lost_hold
-            for _, r in pjobs))
+            and not _test_row(r["id"]) for _, r in pjobs))
         n = self._tonight(now)
         tried = n.setdefault("tried", []) if n is not None else []
         with self.mu:  # nzb_/import_unsure rows wait out their retry delay
