@@ -5350,6 +5350,7 @@ class Runner:
                 log.info("demote %s dropped after qualify: the arr queued a grab for it", id)
                 return
         log.info("demote start %s", id)
+        t_demote = time.monotonic()
         with self.mu:
             self.demote_running.add(id)
         try:
@@ -5359,6 +5360,7 @@ class Runner:
                 res = self.deps.demote(db, row, True)
         except Exception as e:
             log.error("demote %s raised %s: %s", id, type(e).__name__, e)
+            log.info("demote end %s: raised in %.0fs", id[:16], time.monotonic() - t_demote)
             why = f"demote {id[:8]} raised {type(e).__name__}: {e}"
             if self._before_link(db, id):
                 # L untouched, nothing linked or punched: only this row is off for tonight (it is
@@ -5376,6 +5378,7 @@ class Runner:
         finally:
             with self.mu:
                 self.demote_running.discard(id)
+        log.info("demote end %s: %s in %.0fs", id[:16], "ok" if res.ok else "failed", time.monotonic() - t_demote)
         self._after(db, id, "demote", res)
         if res.ok:
             with self.mu:

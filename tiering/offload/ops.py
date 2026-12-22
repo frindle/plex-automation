@@ -371,13 +371,14 @@ def _rm_our_symlink(tmp: str, id: str, lib: str) -> None:
             os.unlink(tmp)
 
 
-def _scan(path, size, head_len, tail_len, tap=None) -> dict:
+def _scan(path, size, head_len, tail_len, tap=None, label="") -> dict:
     """One sequential read: sha256 of the file, blake3 of head and tail, and
     the chunk list (blake3 per CHUNK_SIZE piece of the middle). Refuses if the
     file changed while it was read. tap.feed(off, block) sees every block."""
     mid_end = size - tail_len
     sha, hb, tb = hashlib.sha256(), blake3.blake3(), blake3.blake3()
     chunks, cur, cur_len = [], None, 0
+    t0 = last = time.monotonic()
     with open(path, "rb") as f:
         s0 = os.fstat(f.fileno())
         if s0.st_size != size:
@@ -403,9 +404,16 @@ def _scan(path, size, head_len, tail_len, tap=None) -> dict:
             else:
                 tb.update(blk)
             off += len(blk)
+            now = time.monotonic()
+            if now - last >= 60:
+                last = now
+                log.info("scan %s: %.1f of %.1f GB, %.0f MB/s", label, off / 1e9, size / 1e9,
+                         off / 1e6 / max(now - t0, 1e-9))
         s1 = os.fstat(f.fileno())
     if (s1.st_size, s1.st_mtime_ns) != (s0.st_size, s0.st_mtime_ns):
         raise OpsError(f"{path}: modified while it was being hashed")
+    secs = time.monotonic() - t0
+    log.info("scan %s: %.1f GB in %.0fs (%.0f MB/s)", label, size / 1e9, secs, size / 1e6 / max(secs, 1e-9))
     return {"sha256": sha.hexdigest(), "head_b3": hb.hexdigest(), "tail_b3": tb.hexdigest(),
             "chunks": b"".join(chunks), "dev": s0.st_dev, "ino": s0.st_ino,
             "size": s0.st_size, "mtime_ns": s0.st_mtime_ns}
@@ -1082,7 +1090,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             log.warning("%s: subtitles or audio hashes of the punched range not kept: %s", id, e)
             tap = None
         try:
-            sc = _scan(lib, lst.st_size, lay.head_len, lay.tail_len, tap=tap)
+            sc = _scan(lib, lst.st_size, lay.head_len, lay.tail_len, tap=tap, label=id[:8])
             bad = ("L changed while hashing" if (sc["dev"], sc["ino"]) != (lst.st_dev, lst.st_ino)
                    else "sha256 differs from the recorded value; file changed" if cur["sha256"] != sc["sha256"]
                    else None)
@@ -1180,7 +1188,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         # Always re-read the still-whole stub: SHA-256 and the chunk list come from
         # the same read, and a stored hash is never trusted in its place.
         try:
-            sc = _scan(stub, size, head_len, tail_len)
+            sc = _scan(stub, size, head_len, tail_len, label=id[:8])
         except OpsError as e:
             return Result(False, state, step, str(e))
         if (sc["sha256"], sc["head_b3"], sc["tail_b3"]) != (

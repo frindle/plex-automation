@@ -1536,14 +1536,15 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
     False refuses the row instead (``par2_unproven``, nothing struck, nothing downloaded)."""
     noted: list = []
     laps: list = [("start", time.monotonic())]
+    subs: dict = {}
     try:
-        res = _qualify(row, noted, laps=laps, reader=reader, importer=importer, indexers=indexers,
+        res = _qualify(row, noted, laps=laps, subs=subs, reader=reader, importer=importer, indexers=indexers,
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
                        par2=par2, full_read=full_read)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
-        _log_timings(row, res, laps)
+        _log_timings(row, res, laps, subs)
         return res
     finally:
         if not noted:
@@ -1552,7 +1553,7 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
                 fn(release_name_of(row), "keep")
 
 
-def _log_timings(row, res, laps) -> None:
+def _log_timings(row, res, laps, subs=None) -> None:
     """One INFO line per qualify: the seconds each step took (the one that refused the row
     last, as ``!step``), so a slow night shows where the time went."""
     laps = laps + [("end", time.monotonic())]
@@ -1560,6 +1561,13 @@ def _log_timings(row, res, laps) -> None:
     if not res.ok:
         bad = next((k for k, v in res.steps.items() if isinstance(v, dict) and v.get("ok") is False), "?")
         parts.append(f"!{bad} {laps[-1][1] - laps[-2][1]:.0f}s")
+    # where the nzb step's time went: indexer searches, NZB fetches, our own STATs
+    sub = ", ".join(f"{k} {n}x {t:.0f}s" for k in ("search", "fetch", "stat")
+                    if (n := (subs or {}).get(k, (0, 0.0))[0]) and (t := subs[k][1]) is not None)
+    if sub:
+        i = next((j for j, x in enumerate(parts) if x.split()[0] in ("nzb", "!nzb")), None)
+        if i is not None:
+            parts[i] += f" [{sub}]"
     gb = max(0, local_size_of(row.get("lib_path") or "")) / 1e9
     logging.getLogger(__name__).info(
         "qualify %s %.1f GB: %s (%s, %.0fs)", str(row.get("id") or "?")[:8], gb, ", ".join(parts),
@@ -1581,20 +1589,31 @@ def _drop_import(importer, remote, uses_path) -> None:
 
 def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, stat_primary,
              stat_secondary, archive_dir: str, clock=time.time, reads=None,
-             uses_path=None, par2: bool = True, full_read: bool = True) -> QualifyResult:
+             uses_path=None, par2: bool = True, full_read: bool = True,
+             subs: dict | None = None) -> QualifyResult:
     fields: dict = {}
     steps: dict = {}
     name = release_name_of(row)
 
     def lap(step: str) -> None:
         laps.append((step, time.monotonic()))
+    subs = {} if subs is None else subs
+
+    def timed(key, fn, *a):
+        """fn(*a), its seconds and call count added to subs[key] (for the qualify line)."""
+        t0 = time.monotonic()
+        try:
+            return fn(*a)
+        finally:
+            n, t = subs.get(key, (0, 0.0))
+            subs[key] = (n + 1, t + time.monotonic() - t0)
     memo: list = []
     read = [0]  # bytes of the whole-file remote read step 3 started
 
     def searched():
         """The one search of this qualify, shared by the exact-NZB and restore steps."""
         if not memo:
-            memo.append(_search(indexers, identity(row), _enough_for(row, identity(row))))
+            memo.append(timed("search", _search, indexers, identity(row), _enough_for(row, identity(row))))
         return memo[0]
 
     pack_memo: list = []
@@ -1603,7 +1622,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         """The season pack search of this qualify (one search, made only when no listing
         of the episode itself is the file)."""
         if not pack_memo:
-            pack_memo.append(_search_packs(indexers, identity(row)))
+            pack_memo.append(timed("search", _search_packs, indexers, identity(row)))
         return pack_memo[0]
 
     def note_attempt(streak: str) -> int:
@@ -1703,7 +1722,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(raw)
-            return stat_primary(tmp)
+            return timed("stat", stat_primary, tmp)
         finally:
             try:
                 os.unlink(tmp)
@@ -1789,7 +1808,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                 # the id search (tvdb, imdb) lists what the indexer filed under the id; a listing
                 # of the release itself may be filed under none. Ask by the release's own name
                 # (searches only: the listings are the exact candidates when named like it)
-                exact = _named_listings(indexers, name, local_size)
+                exact = timed("search", _named_listings, indexers, name, local_size)
             loose = [] if exact or only_fallback else _find_loose(
                 found, name, identity(row), local_size, is_bad=getattr(indexers, "is_bad", None))
             if loose:
@@ -1829,9 +1848,9 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     if via == "pack" and getattr(indexers, "fetch_nzb_ids", None):
                         # the pack is the same for every episode of the season: the client
                         # keeps it, so the next row grabs nothing
-                        nzb_bytes = indexers.fetch_nzb_ids(rel)[1]
+                        nzb_bytes = timed("fetch", indexers.fetch_nzb_ids, rel)[1]
                     else:
-                        nzb_bytes = indexers.fetch_nzb(rel)
+                        nzb_bytes = timed("fetch", indexers.fetch_nzb, rel)
                     grabs[0] += 1  # only a fetched NZB counts: a struck listing costs no grab
                     if via == "pack":
                         try:
