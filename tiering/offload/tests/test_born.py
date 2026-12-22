@@ -297,6 +297,22 @@ def test_born_hash_setting_turns_the_upgrade_back_into_a_hashed_swap(tmp_path, m
     assert not w.sub.undo_all(w.db)[nid].get("nohash")
 
 
+@pytest.mark.parametrize("born_hash", [None, "1"])
+def test_an_upgrade_is_not_refused_by_the_written_head_check(tmp_path, monkeypatch, born_hash):
+    # 12-22 review: the stub head probe (same_cut, class_kept) refused every upgrade of another quality and
+    # marked its release bad; an upgrade is meant to differ from the old file
+    if born_hash:
+        monkeypatch.setenv("TIERING_BORN_HASH", born_hash)
+    else:
+        monkeypatch.delenv("TIERING_BORN_HASH", raising=False)
+    w = upgraded(tmp_path, monkeypatch)
+    w.deps.probe = lambda head: {"duration_s": 7200.0, "height": 2160}
+    monkeypatch.setattr(w.sub, "same_cut", lambda *a, **k: "another cut: test")
+    r = run(w)
+    assert r.ok and r.reason == f"upgraded {OLD}", r.reason
+    assert w.sub.bad_releases(w.db, OLD) == []
+
+
 def test_a_movie_whose_file_is_not_a_row_is_refused(tmp_path, monkeypatch):
     w = upgraded(tmp_path, monkeypatch)
     has_file(w, "/movies/Other.mkv")

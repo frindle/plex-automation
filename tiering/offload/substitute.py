@@ -808,6 +808,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     `id` is then the new row's own id, and the file is linked into the folder, not swapped in.
     `nohash`: an ordinary swap that never reads the middle (an upgrade): the original is kept
     for the grace days instead of a sha256 (TIERING_BORN_HASH=1 turns it off)."""
+    upgrade = nohash and not born  # meant to differ from the old file in quality or cut, whatever TIERING_BORN_HASH says
     nohash = nohash and not born and not born_hash()
     row = born["row"] if born else st.get(db, id)
     if not born and (row is None or row["state"] not in ("offloaded", "failed", "whole")):
@@ -926,7 +927,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         if (_hash_region(stub, 0, lay.head_len) != head_b3
                 or _hash_region(stub, size - lay.tail_len, lay.tail_len) != tail_b3):
             raise ops.OpsError("the stub on disk does not match what was written")
-        if d.probe and not born:  # the written head is what viewers get: probe it as _accept did
+        if d.probe and not born and not upgrade:  # the written head is what viewers get: probe it as _accept did
             with open(stub, "rb") as f:
                 head = f.read(min(d.probe_len, lay.head_len))
             mine = own_facts(row, d)
