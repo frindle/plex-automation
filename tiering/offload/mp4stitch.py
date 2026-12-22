@@ -45,6 +45,8 @@ LATE_NEAR = 0.8  # ...but only frames within 20% of their slot, never the I or a
 # five times to 16% of its slot, and frames frozen on a picture that soft no longer fit at QP 51 (B35 244 bytes, slot 129)
 HARD_PASSES = 9  # then a plain b still too big is dropped (filler only); anything else fails the GOP
 ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is hung, not slow: a failed encode, tried again
+RUN_S = 900  # a decode or encode of one GOP (or one run's spool) still running after this is hung, not slow: the GPU takes
+# seconds, a niced CPU decode of MAX_GOP pictures minutes. A failed step like any other, so the rebuild goes on instead of waiting
 FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
 SPOOL_KEEP = 2 << 30  # bytes of one GOP's decoded pictures kept between encode passes (RAM, or the work folder's page cache)
 JOBS = 2  # runs of GOPs encoded side by side
@@ -955,6 +957,11 @@ def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None, pr
     with open(err_path, "wb") as err:
         d = subprocess.Popen(dec, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
         e = subprocess.Popen(enc, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+        hung = threading.Event()
+        # a decoder that stops writing or an encoder that stops reading blocks the relay for good: killed, the relay ends
+        watch = threading.Timer(RUN_S, lambda: (hung.set(), d.kill(), e.kill()))
+        watch.daemon = True
+        watch.start()
         try:
             _relay(d.stdout, e.stdin, n, frozen, grey, bps, pick, soft, pre)
             e.stdin.close()
@@ -967,6 +974,9 @@ def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None, pr
         except (OSError, sx.ToolError) as x:
             why = str(x) or type(x).__name__
         finally:
+            watch.cancel()
+            if hung.is_set():
+                why = "%s | %s still running after %d s" % (dec[0], enc[0], RUN_S)
             for p in (d, e):
                 if p.poll() is None:
                     p.kill()
@@ -982,9 +992,12 @@ def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None, pr
 
 
 def _run_one(cmd, err_path):
-    """one tool to its end; ToolError with its last words when it fails"""
+    """one tool to its end; ToolError with its last words when it fails, or when it is still running after RUN_S"""
     with open(err_path, "wb") as err:
-        rc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err).returncode
+        try:
+            rc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, timeout=RUN_S).returncode
+        except subprocess.TimeoutExpired:  # run() has killed and reaped it
+            raise sx.ToolError("%s still running after %d s" % (cmd[0], RUN_S)) from None
     if rc:
         with open(err_path, "rb") as f:
             raise sx.ToolError("%s exited %d: %s" % (cmd[0], rc, f.read()[-400:].decode("utf-8", "replace")))

@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from fractions import Fraction
 from types import SimpleNamespace
 
@@ -314,6 +315,20 @@ def test_an_encoder_hung_after_its_last_frame_fails_the_encode_and_does_not_stal
     enc = [sys.executable, "-c", "import sys, time; sys.stdin.buffer.read(); time.sleep(600)"]
     with pytest.raises(st.ToolError, match="still running 1 s after its last frame"):
         m4._run_pair(dec, enc, 1, {}, set(), 1, str(tmp_path / "err"))
+
+
+def test_a_hung_decode_or_gpu_encode_tool_fails_the_step_and_does_not_stall(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "RUN_S", 1)
+    hang = [sys.executable, "-c", "import time; time.sleep(20)"]
+    t0 = time.monotonic()
+    with pytest.raises(st.ToolError, match="still running after 1 s"):  # qsvenc, or a spool's decode
+        m4._run_one(hang, str(tmp_path / "e"))
+    with pytest.raises(st.ToolError, match="still running after 1 s"):  # a decoder that never writes a picture
+        m4._run_pair(hang, [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], 1, {}, set(), 1, str(tmp_path / "err"))
+    dec = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'YUV4MPEG2 W2 H2 F25:1 C420\\n' + (b'FRAME\\n' + bytes(6)) * 40000)"]
+    with pytest.raises(st.ToolError, match="still running after 1 s"):  # an encoder that never reads one
+        m4._run_pair(dec, hang, 40000, {}, set(), 1, str(tmp_path / "err"))
+    assert time.monotonic() - t0 < 15
 
 
 def test_a_hung_tool_run_with_a_timeout_fails_instead_of_stalling():
