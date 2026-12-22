@@ -2201,6 +2201,69 @@ def test_with_cpu_encodes_off_only_a_gpu_encoder_is_picked(monkeypatch):
             ls.live_encoder(codec, 1920, 1080, pick=pick(()))
 
 
+def _hevc_layout(monkeypatch):
+    cues = [(10 * k, KIB + 2 * KIB * k) for k in range(7)]
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(
+        vcues=lambda: cues, scale=1e9, vtrack=1, tracks={1: {"codec": "V_MPEGH/ISO/HEVC", "w": 1920, "h": 1080}},
+        f=SimpleNamespace(close=lambda: None)))
+
+
+def test_with_cpu_encodes_off_one_failed_gpu_probe_does_not_end_the_rebuild(stub, monkeypatch):
+    # The GPU is shared with Plex. One probe encode that failed was final for the file (and kept 60 s
+    # for every other rebuild): the viewer's read failed although the GPU opened again a moment later.
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setattr(ls, "_ENC_CACHE", {})
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
+    _hevc_layout(monkeypatch)
+    real, looks, errs = ls.pick_encoder, [], []
+
+    def pick(codec):
+        looks.append(codec)
+        return real(codec, run=_gpu_probe(() if len(looks) == 1 else ("hevc_nvenc",)))
+    monkeypatch.setattr(ls, "pick_encoder", pick)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), plan=_plan, build=_build,
+                  on_error=errs.append)
+    _run(r)
+    assert r.error() is None and errs == [] and len(looks) == 2
+    assert r.report[0]["encoder"] == "hevc_nvenc"
+
+
+def test_with_cpu_encodes_off_a_gpu_that_never_opens_ends_the_rebuild_after_its_looks(stub, monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setattr(ls, "_ENC_CACHE", {})
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
+    _hevc_layout(monkeypatch)
+    real, looks, errs = ls.pick_encoder, [], []
+    monkeypatch.setattr(ls, "pick_encoder", lambda c: looks.append(c) or real(c, run=_gpu_probe(())))
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), plan=_plan, build=_build,
+                  on_error=errs.append)
+    _run(r)
+    assert len(looks) == ls.GPU_OPEN_TRIES and len(errs) == 1
+    assert isinstance(r.error(), ls.RescueError) and "TIERING_CPU_ENCODE" in str(r.error())
+    assert open(stub.path, "rb").read() == stub.data  # nothing was patched
+
+
+def test_a_failed_gpu_look_is_asked_again_sooner_than_a_good_one(monkeypatch):
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setattr(ls, "_ENC_CACHE", {})
+    hevc, probes = "V_MPEGH/ISO/HEVC", []
+
+    def look(t, ok):
+        def run(cmd, **kw):
+            probes.append(t)
+            return SimpleNamespace(returncode=0 if ok else 1)
+        return ls.pick_encoder(hevc, run=run, now=lambda: t)
+    with pytest.raises(ls.RescueError):
+        look(0.0, False)
+    with pytest.raises(ls.RescueError):
+        look(ls.GPU_WAIT_S - 1, True)  # the answer of the last look
+    assert look(ls.GPU_WAIT_S, True) == ("hevc_nvenc", None)
+    n = len(probes)
+    assert look(ls.GPU_WAIT_S + ls.ENC_RECHECK_S - 1, False) == ("hevc_nvenc", None) and len(probes) == n
+
+
 def test_with_cpu_encodes_off_a_gpu_failure_does_not_fall_back_to_the_cpu(monkeypatch):
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
     r = object.__new__(ls.Rescue)

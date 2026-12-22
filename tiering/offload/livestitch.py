@@ -106,6 +106,11 @@ class RescueError(Exception):
     pass
 
 
+class _NoGpu(RescueError):
+    """no GPU encoder opened at this look and the CPU may not encode video: the rebuild looks again
+    (GPU_OPEN_TRIES) before the error stands"""
+
+
 def work_dir(stub, id) -> str:
     return os.path.join(os.path.dirname(stub) or ".", f".stitch-{id}")
 
@@ -168,6 +173,7 @@ ENC_RECHECK_S = 60.0  # the GPU is shared (Plex transcodes on it too): look agai
 _ENC_LOCK = threading.Lock()
 GPU_TRIES = 3  # a GPU encode of a piece that fails is tried this many times in all,
 GPU_WAIT_S = 5.0  # this far apart (a busy GPU frees its encode sessions as transcodes end)
+GPU_OPEN_TRIES = 6  # looks for a GPU encoder that find none before a stretch's rebuild gives up (RETRY_PAUSES apart)
 HEVC = "V_MPEGH/ISO/HEVC"
 # An HEVC picture up to this size is rebuilt by libx265 with the original's SPS (stitch.share_sps): Plex's
 # GPU transcode stops at an SPS that changes mid-stream (exit 218 in a live test, 12-12), and the GPU's
@@ -193,13 +199,14 @@ def pick_encoder(codec: str, run=subprocess.run, now=time.monotonic) -> tuple:
         hit = _pick_locked(codec, fam, hevc, run, now)
     enc = hit[1][0]
     if not enc or (sx.is_cpu_enc(enc) and not sx.cpu_encode()):
-        raise RescueError("no GPU encoder opens and " + sx.CPU_OFF)
+        raise _NoGpu("no GPU encoder opens and " + sx.CPU_OFF)
     return hit[1]
 
 
 def _pick_locked(codec, fam, hevc, run, now):
     hit = _ENC_CACHE.get(codec)
-    if hit is None or now() - hit[0] >= ENC_RECHECK_S:
+    # "none opens" is not kept as long: one probe that failed on the busy GPU would refuse every rebuild for a minute
+    if hit is None or now() - hit[0] >= (ENC_RECHECK_S if hit[1][0] else GPU_WAIT_S):
         if os.environ.get("TIERING_GPU_LIBS") and gpu_setup.missing():
             gpu_setup.prepare(os.environ, log.warning)  # nvidia-uvm loaded after tiering started: make its nodes now
         gpus = [(fam + "_nvenc", [], [])] * (fam not in ("mpeg2", "vp9")) + (  # NVENC has no MPEG-2 or VP9 encoder
@@ -1010,6 +1017,18 @@ class Rescue:
                                 self.id[:8], e.why, cpu)
                     self._enc = (cpu, {"libx265": X265_LIVE_PRESET, "libx264": "veryfast"}.get(cpu))
                     self._again_state(job)
+                except _NoGpu as e:
+                    # the GPU is shared with Plex and a probe encode can fail under load: no other release
+                    # changes that, so the same one waits and looks again; the viewer sees no error meanwhile
+                    looks = job["gpu_looks"] = job.get("gpu_looks", 0) + 1
+                    if looks >= GPU_OPEN_TRIES:
+                        raise
+                    pause = RETRY_PAUSES[min(looks, len(RETRY_PAUSES)) - 1]
+                    self.failures.append(f"{type(e).__name__}: {e}")
+                    log.warning("live stitch of %s: no GPU encoder opens; looking again in %.0f s", self.id[:8], pause)
+                    self._again_state(job)
+                    if self._stop.wait(pause):
+                        raise _Stopped() from None
                 except (_Stopped, RescueError):
                     raise  # closed, or a fault of the stretch's layout no release changes
                 except sx.JoinRefuse as e:
