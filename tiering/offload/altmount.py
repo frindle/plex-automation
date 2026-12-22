@@ -464,7 +464,7 @@ class ImportClient:
         that changes the NZB; the same articles, so the proof of the bytes is unchanged.
         """
         try:
-            return self._import_once(nzb_bytes, release_name)
+            return self._import_once(nzb_bytes, release_name, want_size)
         except ImportFailed as e:
             if e.reason != "rar_unreadable" or self._fix is None:
                 raise
@@ -476,9 +476,9 @@ class ImportClient:
                 raise
             logging.getLogger(__name__).info("altmount: RAR volumes put in header order (%s), "
                                              "importing again", info.get("volumes"))
-            return self._import_once(fixed, release_name)
+            return self._import_once(fixed, release_name, want_size)
 
-    def _import_once(self, nzb_bytes: bytes, release_name: str) -> str:
+    def _import_once(self, nzb_bytes: bytes, release_name: str, want_size: int | None = None) -> str:
         job_id = uuid.uuid4().hex
         self._add(nzb_bytes, release_name, job_id)
         deadline = self._clock() + self._timeout

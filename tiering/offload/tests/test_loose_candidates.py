@@ -431,12 +431,13 @@ def test_a_title_search_alone_is_no_reason_to_grab(tmp_path):
     show of 2019. Step 5 cannot pass on such a find, so nothing is grabbed or read."""
     w = ep_world(tmp_path)
     try:
-        w.nz.match = lambda qq: "tvdbid" not in qq and qq["t"] != "search"  # nor does a name search find it
+        w.nz.match = lambda qq: "tvdbid" not in qq  # a name search would find it: it must not be asked
         reads = Reads()
         r = run_keeping_strikes(w, tmp_path, row={**w.row, **EP_ROW}, reads=reads)
         assert not r.ok and r.reasons == ["no_exact_nzb"]
         assert r.steps["nzb"]["why"] == "found by a title search only"
         assert w.nz.gets == [] and w.am.uploads == [] and reads.n == 0
+        assert not [qq for qq in w.nz.queries if qq.get("t") == "search"]
     finally:
         w.close()
 

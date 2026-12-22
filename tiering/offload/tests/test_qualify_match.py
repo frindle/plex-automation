@@ -83,16 +83,3 @@ def test_the_media_file_of_the_local_size_is_the_one_imported(tmp_path):
         assert r.fields["remote_path"] == f"/movies/{REL}/{REL}.mkv"
     finally:
         w.close()
-
-
-def test_a_row_whose_id_search_found_only_a_title_fallback_gets_no_name_search(tmp_path):
-    w = World(tmp_path)
-    try:
-        # only the title fallback lists anything: none of it can be a restore path, so step 5
-        # cannot pass and a name-search hit would be a grab, an import and a read for nothing
-        w.nz.match = lambda p: "imdbid" not in p and "tvdbid" not in p
-        r = w.run()
-        assert not r.ok and r.reasons == ["no_exact_nzb"] and w.am.uploads == []
-        assert not [q for q in w.nz.queries if q.get("t") == "search"]
-    finally:
-        w.close()
