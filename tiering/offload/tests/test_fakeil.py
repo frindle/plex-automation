@@ -20,7 +20,7 @@ def _rbsp(bits):
     return int(bits + "0" * (-len(bits) % 8), 2).to_bytes((len(bits) + 7) // 8, "big")
 
 
-def _sps(rows=4, crop=(0, 0, 0, 2), vui="plain", d8=1):
+def _sps(rows=4, crop=(0, 0, 0, 2), vui="plain", d8=1, rate=5):
     b = _ue(0) + _ue(1) + _ue(0) + _ue(0) + "00"  # id, 4:2:0, 8 bit, no qpprime, no scaling matrix
     b += _ue(0) + _ue(0) + _ue(0) + _ue(1) + "0"  # frame_num 4 bits, poc type 0 of 4 bits, 1 reference, no gaps
     b += _ue(1) + _ue(rows - 1) + "1" + str(d8)  # 2 macroblocks wide, frame_mbs_only, direct_8x8_inference
@@ -30,7 +30,7 @@ def _sps(rows=4, crop=(0, 0, 0, 2), vui="plain", d8=1):
     elif vui == "plain":  # no aspect, overscan, signal, chroma, timing, HRD, pic_struct; a restriction with reorder 2
         b += "1" + "0" * 8 + "1" + "1" + _ue(0) * 4 + _ue(2) + _ue(3)
     else:  # an HRD
-        b += "1" + "0" * 5 + "1" + _ue(0) + "0" * 8 + _ue(5) + _ue(5) + "0" + "0" * 20 + "0" + "0" + "0" + "0"
+        b += "1" + "0" * 5 + "1" + _ue(0) + "0" * 8 + _ue(rate) + _ue(rate) + "0" + "0" * 20 + "0" + "0" + "0" + "0"
     return bytes([0x67, 100, 0, 40]) + _rbsp(b)
 
 
@@ -174,3 +174,20 @@ def test_field_pairs_fold_to_frames_and_frames_stay():
         st.field_frames(ms[:9], [0], 1_000_000)
     with pytest.raises(st.ToolError):
         st.field_frames(ms, [20], 1_000_000)
+
+
+def test_every_key_frame_of_a_fake_interlaced_stretch_carries_the_same_sets_whatever_encode_wrote_it(monkeypatch):
+    from types import SimpleNamespace
+    avc, base = "V_MPEG4/ISO/AVC", bytes([1, 100, 0, 40, 0xFF])
+    bp, pt = bytes([0x06, 0x00, 0x01, 0xA0, 0x80]), bytes([0x06, 0x01, 0x01, 0x10, 0x80])  # buffering period, timing
+    sl, _ = _slice(True, 0, "1010")
+    S = SimpleNamespace(vt={"codec": avc}, nal_len=4, keep_ps=b"", pid={"sps": 1, "pps": 15}, meta=[], v={"fake_il": True})
+    keys = []
+    for rate in (5, 9000):  # two encodes at other rates: only the HRD of their SPS differs
+        sets = [_sps(vui="hrd", rate=rate), _pps(0)]
+        pk = [(1, 0.0, True, st.length_prefixed(sets + [bp, pt, sl], 4), None)]
+        m2 = SimpleNamespace(tracks={1: {"private": st.cp_with_sets(avc, base, sets)}}, vtrack=1)
+        monkeypatch.setattr(st, "read_stream", lambda path, m2=m2, pk=pk: (m2, pk))
+        (_t, _k, data), = st.vpackets(S, "x", [0])
+        keys.append(list(st.split_nals(data, 4)))
+    assert keys[0][:2] == keys[1][:2] and [x[0] & 0x1F for x in keys[0]] == [7, 8, 6, 5]  # sets, then only our own timing SEI

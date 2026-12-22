@@ -2403,6 +2403,7 @@ def _sps_tail(r, f):
         lt = [(r.u(f["log2_max_poc_lsb"]), r.u(1)) for _ in range(k)]
     f["lt_sps"] = tuple(lt)
     f["tmvp"], f["strong_intra"] = r.u(1), r.u(1)
+    f["vui_at"] = r.i  # drop_hrd edits the VUI from here
     r.scan, r.full = None, 0
     try:
         f["vui_colour"] = _vui_colour(r)
@@ -6660,6 +6661,167 @@ def add_meta(data: bytes, n: int, meta, hevc: bool = True, strip: bool = False) 
     return length_prefixed(nals[:k] + sei + nals[k:] + rpu, n)
 
 
+def _hevc_hrd_skip(r: Bits, msl: int):
+    """r past the hrd_parameters(1, msl) it is at (E.2.2)"""
+    nal, vcl = r.u(1), r.u(1)
+    sub = 0
+    if nal or vcl:
+        sub = r.u(1)
+        if sub:
+            r.u(19)
+        r.u(8)
+        if sub:
+            r.u(4)
+        r.u(15)
+    for _ in range(msl + 1):
+        general = r.u(1)
+        within = 1 if general else r.u(1)
+        low = 0
+        if within:
+            r.ue()
+        else:
+            low = r.u(1)
+        cnt = 0 if low else r.ue()
+        for _ in range((nal + vcl) * (cnt + 1)):  # sub_layer_hrd_parameters: one list for each of the two flags
+            r.ue()
+            r.ue()
+            if sub:
+                r.ue()
+                r.ue()
+            r.u(1)
+
+
+def drop_hrd(codec: str, nal: bytes) -> bytes:
+    """our SPS without the HRD of its VUI (decoding uses none; its bit and buffer rates differ from one encode of a
+    stretch to the next, and a same-id SPS with other bytes makes a decoder set itself up again). Any other NAL, an
+    SPS with no HRD and one this cannot read (scaling matrix, POC type 1, PCM: those cannot be shared either) as it is"""
+    try:
+        if codec == "V_MPEG4/ISO/AVC":
+            if nal[0] & 0x1F != 7:
+                return nal
+            rb = _unesc(nal[1:])
+            r = Bits(rb)
+            prof = r.u(8)
+            r.u(16)
+            r.ue()
+            if prof in H264_HIGH:
+                if r.ue() == 3:
+                    r.u(1)
+                r.ue()
+                r.ue()
+                r.u(1)
+                if r.u(1):
+                    return nal
+            r.ue()
+            poc = r.ue()
+            if poc == 1:
+                return nal
+            if poc == 0:
+                r.ue()
+            r.ue()
+            r.u(1)
+            r.ue()
+            r.ue()
+            if not r.u(1):
+                r.u(1)
+            r.u(1)
+            if r.u(1):
+                for _ in range(4):
+                    r.ue()
+            if not r.u(1):
+                return nal
+            _h264_vui_reorder(r)
+            if not r.hrd:
+                return nal
+            r.i = r.ps_at
+            return nal[:1] + _esc(_splice_bits(rb, r.hrd_at, r.ps_at + 1, [(0, 1), (0, 1), (r.u(1), 1)]))
+        if nal_type(codec, nal) != 33:
+            return nal
+        f = hevc_sps_fields(nal)
+        if "vui_at" not in f:
+            return nal
+        rb = _unesc(nal[2:])
+        r = Bits(rb)
+        r.i = f["vui_at"]
+        if not r.u(1):
+            return nal
+        if r.u(1) and r.u(8) == 255:
+            r.u(32)
+        if r.u(1):
+            r.u(1)
+        if r.u(1):
+            r.u(4)
+            if r.u(1):
+                r.u(24)
+        if r.u(1):
+            r.ue()
+            r.ue()
+        r.u(3)  # neutral chroma, field_seq, frame_field_info
+        if r.u(1):  # default display window
+            for _ in range(4):
+                r.ue()
+        if not r.u(1):  # no timing info, no HRD
+            return nal
+        r.u(64)
+        if r.u(1):
+            r.ue()
+        lo = r.i
+        if not r.u(1):
+            return nal
+        _hevc_hrd_skip(r, f["max_sub_layers_minus1"])
+        return nal[:2] + _esc(_splice_bits(rb, lo, r.i, [(0, 1)]))
+    except (IndexError, ValueError):
+        return nal
+
+
+def own_nals(codec: str, data: bytes, n: int) -> bytes:
+    """a length-prefixed access unit of ours without the encoder's own parameter sets (every key frame brings the
+    stretch's, see own_sets) and without its buffering period and picture timing SEI messages (they describe the
+    HRD drop_hrd took out); other SEI stays"""
+    hevc = codec == "V_MPEGH/ISO/HEVC"
+    out = []
+    for x in split_nals(data, n):
+        if x and nal_type(codec, x) in ((32, 33, 34) if hevc else (7, 8)):
+            continue
+        ms = sei_msgs(x, hevc) if x else []
+        if any(t in (0, 1) for t, _p in ms):
+            if not (keep := [m for m in ms if m[0] not in (0, 1)]):
+                continue
+            x = sei_nal(keep, x[:2 if hevc else 1])
+        out.append(x)
+    return length_prefixed(out, n)
+
+
+_OWN_PS_LOCK = threading.Lock()
+
+
+def own_sets(S, nals):
+    """(ids, our sets as every key frame of the encode that wrote nals carries them): HRD dropped, the ids of ours.
+    The first encode of the stretch fixes the sets (S.pid). A later one whose sets are the same bytes shares them;
+    one that still differs in what decoding uses (a floor_v encode, whose sizes and rates differ, is the expected
+    case) never puts other bytes under an id in use: it gets ids of its own, ToolError when none is free. Every
+    set is as long as the encode's own or shorter (its ids may take a bit more), so S.ps_est holds"""
+    codec = S.vt["codec"]
+    norm = [drop_hrd(codec, x) for x in nals]
+    with _OWN_PS_LOCK:
+        book = S.__dict__.setdefault("own_ps", [])
+        for sets, ids, _out in book:
+            if sets == norm:
+                return ids, norm
+        if book:
+            used = list(split_nals(S.keep_ps, S.nal_len)) + [x for _s, _i, out in book for x in out]
+            try:
+                ids = pick_ps_ids(codec, used)
+            except Refuse:
+                raise ToolError("a later encode of the stretch has parameter sets that differ from the first's in what decoding "
+                                "uses and no parameter set id is left to give them") from None
+        else:
+            ids = S.pid
+        out = list(split_nals(set_ids(codec, length_prefixed(norm, S.nal_len), S.nal_len, ids), S.nal_len))
+        book.append((norm, ids, out))
+        return ids, norm
+
+
 def vpackets(S, path, slots):
     """our packets in decode order, each moved to the original's time slot of the same display rank. Every
     keyframe starts with the original's parameter sets and then ours (other ids, see pick_ps_ids); an AV1 one
@@ -6690,13 +6852,16 @@ def vpackets(S, path, slots):
         return [(nt, key, data) for nt, (_t, key, data) in zip(retime([round(x[0] * 1e6) for x in vs], slots), vs)]
     ours = parse_cp(S.vt["codec"], m2.tracks[m2.vtrack]["private"])
     il = getattr(S, "v", {}).get("fake_il")
-    conv = lambda data: convert_nal_length(data, ours["nal_len"], S.nal_len)  # noqa: E731
+    og = getattr(S, "v", {}).get("og")
+    # our own sets (not the original's, not a shared SPS): the same bytes at every key frame of the stretch, whichever encode
+    own = bool(S.pid) and not S.pid.get("share") and not og
+    conv = lambda data: (own_nals if own else lambda _c, d, _n: d)(S.vt["codec"], convert_nal_length(data, ours["nal_len"], S.nal_len), S.nal_len)  # noqa: E731
     if il is not None:  # fake-interlaced: our SPS and every picture say interlaced
         sps = next(x for x in ours["nals"] if x[0] & 0x1F == 7)
         sp, pp = h264_sps_info(sps), fake_il_pps(next(x for x in ours["nals"] if x[0] & 0x1F == 8))
         ours["nals"] = [fake_il_sps(x) if x is sps else x for x in ours["nals"]]
-        conv = lambda data: fake_il_au(convert_nal_length(data, ours["nal_len"], S.nal_len), S.nal_len, sp, pp, il)  # noqa: E731
-    og = getattr(S, "v", {}).get("og")
+        conv0 = conv
+        conv = lambda data: fake_il_au(conv0(data), S.nal_len, sp, pp, il)  # noqa: E731
     if og:  # under the original's SPS: frame_num and POC counted per IDR, the last group ending at the I (h264_open_plan)
         pre = S.keep_ps + length_prefixed([set_nal_ids(S.vt["codec"], x, S.pid) for x in ours["nals"] if x[0] & 0x1F == 8], S.nal_len)
         raw = [(ts_, key, conv(data)) for tr, ts_, key, data, _d in pk if tr == m2.vtrack]
@@ -6716,8 +6881,9 @@ def vpackets(S, path, slots):
                 ts_, key, data = raw[j]
                 vs[j] = (ts_, key, og_au(S, data, *nums[j - j0]))
     else:
-        pre = S.keep_ps + set_ids(S.vt["codec"], length_prefixed(ours["nals"], S.nal_len), S.nal_len, S.pid)
-        vs = [(ts_, key, set_ids(S.vt["codec"], conv(data), S.nal_len, S.pid))
+        ids, sets = own_sets(S, ours["nals"]) if own else (S.pid, ours["nals"])
+        pre = S.keep_ps + set_ids(S.vt["codec"], length_prefixed(sets, S.nal_len), S.nal_len, ids)
+        vs = [(ts_, key, set_ids(S.vt["codec"], conv(data), S.nal_len, ids))
               for tr, ts_, key, data, _d in pk if tr == m2.vtrack]
     if getattr(S, "meta", None):
         vs = [(t_, key, add_meta(data, S.nal_len, S.meta)) for t_, key, data in vs]
