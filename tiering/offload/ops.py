@@ -848,12 +848,19 @@ def offload(
     with _id_lock(db, id) as held:
         if not held:
             return Result(False, None, 0, _BUSY)
+        laps = [("start", time.monotonic())]
         try:
             return _offload(db, row, stub_root, manifest_dir, _norm_mount(tierfs_mount), apply,
                             open_check, open_timeout, open_poll, mount_wait, head_frac,
-                            after_step, _demote, path_map)
+                            after_step, _demote, path_map, laps)
         except _StateMoved as e:
             return _moved(db, id, str(e))
+        finally:
+            if apply and len(laps) > 1:  # one line: the seconds each step took
+                laps.append(("end", time.monotonic()))
+                log.info("offload %s %s: %s (%.0fs)", str(id)[:8], "demote" if _demote else "offload",
+                         ", ".join(f"{n} {t - p:.0f}s" for (_, p), (n, t) in zip(laps, laps[1:])
+                                   if n != "end"), laps[-1][1] - laps[0][1])
 
 
 def _moved(db, id, reason) -> Result:
@@ -971,8 +978,12 @@ def _abort_offload(db, id, reason, lib, stub, manifest_dir, step, to_whole=False
 
 def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
              open_timeout, open_poll, mount_wait, head_frac, after_step, _demote,
-             path_map=None) -> Result:
+             path_map=None, laps=None) -> Result:
     id = row["id"]
+
+    def lap(step):
+        if laps is not None:
+            laps.append((step, time.monotonic()))
     dbrow = st.get(db, id) or {}
     cur = {**row, **{k: v for k, v in dbrow.items() if v is not None}}
     state = cur.get("state") or "whole"
@@ -1121,6 +1132,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
                                                **({"subs_kept": kept} if kept else {})})
         cur = st.get(db, id)
         step = 1
+        lap("scan")
         if after_step:
             after_step(1)
     else:
@@ -1161,6 +1173,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             _fsync_dir(str(stub_root))
         _record_off(db, id, 2, after_step)
         step = 2
+        lap("link")
 
     # ---- step 3: chunk list, then manifest (the stub is still whole)
     if step < 3:
@@ -1193,6 +1206,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         _point("offload.manifest_written")
         _record_off(db, id, 3, after_step)
         step = 3
+        lap("rescan")
 
     # ---- step 4: symlink at L.tierfs-tmp, exchange it with L, check what came out
     if step < 4:
@@ -1202,6 +1216,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         _fsync_dir(os.path.dirname(lib) or ".")
         _record_off(db, id, 4, after_step)
         step = 4
+        lap("swap")
 
     # ---- step 5: no process may hold the old inode open
     if step < 5:
@@ -1219,6 +1234,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             time.sleep(open_poll)
         _record_off(db, id, 5, after_step)
         step = 5
+        lap("holders")
 
     # ---- step 6: re-check, punch holes, restore mtime, verify head and tail
     if step < 6:
@@ -1233,6 +1249,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             return Result(False, "offloading", step, err)
         _record_off(db, id, 6, after_step)
         step = 6
+        lap("punch")
 
     # ---- step 7
     if not st.update_if(db, id, "offloading", state="offloaded", step=7,

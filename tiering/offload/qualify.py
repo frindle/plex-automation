@@ -1494,19 +1494,35 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
     (TIERING_QUALIFY_FULL_READ): where the PAR2 cannot prove them, read the whole upload back;
     False refuses the row instead (``par2_unproven``, nothing struck, nothing downloaded)."""
     noted: list = []
+    laps: list = [("start", time.monotonic())]
     try:
-        res = _qualify(row, noted, reader=reader, importer=importer, indexers=indexers,
+        res = _qualify(row, noted, laps=laps, reader=reader, importer=importer, indexers=indexers,
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
                        par2=par2, full_read=full_read)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
+        _log_timings(row, res, laps)
         return res
     finally:
         if not noted:
             fn = getattr(indexers, "note_attempt", None)
             if fn:
                 fn(release_name_of(row), "keep")
+
+
+def _log_timings(row, res, laps) -> None:
+    """One INFO line per qualify: the seconds each step took (the one that refused the row
+    last, as ``!step``), so a slow night shows where the time went."""
+    laps = laps + [("end", time.monotonic())]
+    parts = [f"{n} {t - p:.0f}s" for (_, p), (n, t) in zip(laps, laps[1:]) if n != "end"]
+    if not res.ok:
+        bad = next((k for k, v in res.steps.items() if isinstance(v, dict) and v.get("ok") is False), "?")
+        parts.append(f"!{bad} {laps[-1][1] - laps[-2][1]:.0f}s")
+    gb = max(0, local_size_of(row.get("lib_path") or "")) / 1e9
+    logging.getLogger(__name__).info(
+        "qualify %s %.1f GB: %s (%s, %.0fs)", str(row.get("id") or "?")[:8], gb, ", ".join(parts),
+        "ok" if res.ok else ",".join(res.reasons), laps[-1][1] - laps[0][1])
 
 
 def _drop_import(importer, remote, uses_path) -> None:
@@ -1522,12 +1538,15 @@ def _drop_import(importer, remote, uses_path) -> None:
                                             type(e).__name__)
 
 
-def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary,
+def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, stat_primary,
              stat_secondary, archive_dir: str, clock=time.time, reads=None,
              uses_path=None, par2: bool = True, full_read: bool = True) -> QualifyResult:
     fields: dict = {}
     steps: dict = {}
     name = release_name_of(row)
+
+    def lap(step: str) -> None:
+        laps.append((step, time.monotonic()))
     memo: list = []
     read = [0]  # bytes of the whole-file remote read step 3 started
 
@@ -1859,6 +1878,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     except _ERRORS as e:
         return fail("nzb", "nzb_error", error=type(e).__name__)
     fields["nzb_path"] = nzb_path
+    lap("nzb")
 
     # 2. import: one NZB, one import. A failed import is not followed by another tonight.
     try:
@@ -1892,6 +1912,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     except _ERRORS as e:
         return fail("import", "import_failed", error=type(e).__name__)
     steps["import"] = {"ok": True}
+    lap("import")
     fields["remote_path"] = remote_path
     # a listing shown not to be L is struck: the next qualify tries the next candidate. A
     # loose guess stays struck longer, its NZB would fail the same way
@@ -2047,6 +2068,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                        remote_size=cmp["remote_size"], local_size=cmp["local_size"],
                        **({"usenet": cmp["usenet"]} if cmp.get("usenet") else {}), **info)
     steps["hash"] = {"ok": True, **info}
+    lap("hash")
 
     # 4. every segment on both providers
     for label, fn in present((("secondary", stat_secondary), ("primary", stat_primary))):
@@ -2065,6 +2087,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
     now = clock()
     fields["last_check_ts"] = now
     fields["last_stat_ok_ts"] = now
+    lap("stat")
 
     fields["twin_nzb_path"] = fields["twin_remote_path"] = None  # set again in step 6
 
@@ -2117,6 +2140,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         fields["nzb_path2"] = path2
     steps["restore"] = {"ok": True, "count": sc["count"], "best": sc["best"],
                         "downgrade": sc["downgrade"]}
+    lap("restore")
 
     # 6. a twin: the same bytes on a second upload, for a promote to switch to when the
     # first fails mid-stream. Best effort, and last, so it only spends the grabs the
@@ -2136,6 +2160,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
         if tpath and tpath != nzb_path:
             fields["twin_nzb_path"], fields["twin_remote_path"] = tpath, twin["remote_path"]
     steps["twin"] = {"ok": True, "found": bool(fields["twin_remote_path"])}
+    lap("twin")
     return QualifyResult(True, [], fields, steps, read[0])
 
 

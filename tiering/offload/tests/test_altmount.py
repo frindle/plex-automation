@@ -188,3 +188,51 @@ def test_timed_out_import_is_not_removed():
         assert s.deleted == []
     finally:
         s.close()
+
+
+BAD_VOLUME = 'failed to iterate RAR archive "x.part01.rar": rardecode: bad volume number'
+
+
+def _retry_rig(fix):
+    bad, good = make_nzb(["a@x"]), make_nzb(["b@x"])
+    s = FakeAltMount("/mnt/am/x.mkv", pending_polls=0)
+    s.fail_by_nzb[bad] = BAD_VOLUME
+    return s, bad, good, importer(s, fix_nzb=fix)
+
+
+def test_rar_unreadable_import_is_retried_once_with_the_volumes_in_header_order():
+    s, bad, good, c = _retry_rig(None)
+    calls = []
+
+    def fix(raw):
+        calls.append(raw)
+        return good, {"changed": True, "volumes": 2}
+    try:
+        c._fix = fix
+        assert c.import_nzb(bad, "n") == "/x.mkv"
+        assert calls == [bad] and len(s.uploads) == 2
+    finally:
+        s.close()
+
+
+def test_rar_unreadable_import_is_not_retried_when_the_fix_changes_nothing_or_fails():
+    for fix in (lambda raw: (raw, {"changed": False}), lambda raw: 1 / 0, None):
+        s, bad, good, c = _retry_rig(fix)
+        try:
+            with pytest.raises(am.ImportFailed) as e:
+                c.import_nzb(bad, "n")
+            assert e.value.reason == "rar_unreadable" and len(s.uploads) == 1
+        finally:
+            s.close()
+
+
+def test_other_failures_are_never_retried():
+    s = FakeAltMount("", pending_polls=0, fail=True)
+    s.fail_message = "no media files found"
+    try:
+        c = importer(s, fix_nzb=lambda raw: (b"x", {"changed": True}))
+        with pytest.raises(am.ImportFailed):
+            c.import_nzb(make_nzb(["a@x"]), "n")
+        assert len(s.uploads) == 1
+    finally:
+        s.close()

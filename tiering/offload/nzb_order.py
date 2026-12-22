@@ -178,3 +178,24 @@ def fix_rar_order(nzb_bytes: bytes, fetch) -> tuple[bytes, dict]:
         ET.register_namespace("", ns)
     out = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     return out, {"changed": True, "relabelled": relabelled, "volumes": n}
+
+
+def provider_fix(cfg):
+    """``fix(raw) -> (raw, info)``: ``fix_rar_order`` reading the volume headers from the provider
+    ``cfg`` (a ProviderCfg, or None: the bytes come back unchanged)."""
+    def fix(raw):
+        if cfg is None:
+            return raw, {"changed": False, "why": "no provider"}
+        from . import nntp_stat, usenet_read
+        conn = nntp_stat._Conn(cfg)
+        try:
+            conn.open()
+
+            def fetch(mid):
+                lines = conn.body(mid)
+                return None if lines is None else usenet_read.ydecode(lines)[1]
+
+            return fix_rar_order(raw, fetch)
+        finally:
+            conn.close()
+    return fix
