@@ -54,7 +54,7 @@ JOBS = max(1, min(4, int(os.environ.get("TIERING_MP4_JOBS", "3"))))  # runs of G
 SEED_Q = 0.9  # the share of the last GOP's frames a first-pass QP is meant to fit (every pass costs a whole GOP's encode)
 SEED_MIN = 6  # frames of one type a GOP needs for its slot sizes to say anything about the QPs they took
 HEADROOM = 0.85  # a GOP that fit in one pass with no frame over this share of its slot starts the next one QP higher in size
-RUN_BYTES = 512 << 20  # decoded pictures of one run (GOPs sharing one decode): two runs at once stay about 1 GB of RAM
+RUN_BYTES = 512 << 20  # decoded pictures of one run (GOPs sharing one decode): JOBS runs at once hold up to JOBS x this
 CHUNK_S = 30
 MAX_HELD = 8  # pictures a decoder drops after the stretch (RASL after the CRA marked BLA): the last rebuilt frame is held for them
 MAX_HELD_S = 0.34  # and for no longer than this
@@ -1068,6 +1068,27 @@ def _free(path):
         return 0
 
 
+_SPOOL = {"lock": threading.Lock(), "held": 0}  # bytes of /dev/shm promised to spools that are filling or filled
+
+
+def _spool_open(S, nbytes, shm_ok=True):
+    """(path, bytes of /dev/shm held) of an empty spool for nbytes of pictures. /dev/shm only if this one and the spools of
+    every GOP encoding beside it fit with room to spare: a spool is empty when its space is asked, so what the others are about
+    to write is counted here (counted twice once written, which only errs towards the work folder)"""
+    with _SPOOL["lock"]:
+        shm = shm_ok and nbytes * 2 + _SPOOL["held"] < _free("/dev/shm")
+        _SPOOL["held"] += nbytes * shm
+        fd, path = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if shm else S.work)
+    os.close(fd)
+    return path, nbytes * shm
+
+
+def _spool_close(path, held):
+    sx._rm_quiet(path)
+    with _SPOOL["lock"]:
+        _SPOOL["held"] -= held
+
+
 def _filler(codec, f):
     """a filler NAL of exactly f bytes with its 4-byte length"""
     nal = (b"\x0c" if codec == AVC else b"\x4c\x01") + b"\xff" * (f - FILL_MIN[codec]) + b"\x80"
@@ -1150,15 +1171,14 @@ def _encode_gop(S, g, shared=None):
     t0 = time.monotonic()
     t_dec = t_enc = 0.0  # seconds in the GOP's own decode and in qsvenc, for the report
     pad, tight, pas = S.pad if S.share_x else None, False, -1
-    raw, fsz, off = None, 0, 0  # qsvenc: the decoded GOP in a file, once; one too big to keep is decoded again each pass
+    raw, fsz, off, held = None, 0, 0, 0  # qsvenc: the decoded GOP in a file, once; one too big to keep is decoded again each pass
     if qsv and shared:  # a run's spool, decoded already (_encode_run); this GOP's pictures start at off
         raw, off = shared
         fsz, keep = S.v["w"] * S.v["h"] * 3 // 2 * bps, True
     elif qsv:
         fsz = S.v["w"] * S.v["h"] * 3 // 2 * bps
         keep = nf * fsz <= SPOOL_KEEP
-        fd, raw = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if keep and nf * fsz * 2 < _free("/dev/shm") else S.work)
-        os.close(fd)
+        raw, held = _spool_open(S, nf * fsz, keep)
     try:
         while pas + 1 < HARD_PASSES:
             pas += 1
@@ -1291,8 +1311,10 @@ def _encode_gop(S, g, shared=None):
                     qp[r] = max(10, qp[r] + round(_qp_step(sizes[j], slot[j]) / 2))
             last = {j: sizes[j] for j in over}  # stuck: over again and no 3% smaller for the higher QP
     finally:
-        for x in filter(None, (qpf, es, base + ".err", None if shared else raw)):
+        for x in (qpf, es, base + ".err"):
             sx._rm_quiet(x)
+        if raw and not shared:
+            _spool_close(raw, held)
     out = [b + (_filler(codec, slot[j] - len(b)) if len(b) != slot[j] else b"") for j, b in enumerate(pay)]
     if [len(b) for b in out] != slot:
         raise sx.ToolError("a rebuilt sample missed its slot")
@@ -1510,7 +1532,7 @@ def _plan(orig, a, rep, work):
         preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, meta=meta, rpus=rpus,
         pad=_share_pad(of, vt["w"], vt["h"]) if share_x else None,
         share_ref=next((int(p[4:]) for p in share_x if p.startswith("ref=")), None),
-        pid=sx.pick_ps_ids(codec, ps), qp_seed={}, qp_model={}, lock=threading.Lock(), placed_v=[],
+        pid=sx.pick_ps_ids(codec, ps), qp_seed={}, qp_model={}, pilot=False, lock=threading.Lock(), placed_v=[],
         strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": loses}})
 
 
@@ -1537,8 +1559,7 @@ def _encode_run(S, gs):
         return [_encode_gop(S, gs[0])]
     ns = [S.ivs[g]["e"] - S.ivs[g]["s"] for g in gs]
     nf, fsz = sum(ns), S.v["w"] * S.v["h"] * 3 // 2 * (2 if S.v["pix_fmt"] == "yuv420p10le" else 1)
-    fd, raw = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if nf * fsz * 2 < _free("/dev/shm") else S.work)
-    os.close(fd)
+    raw, held = _spool_open(S, nf * fsz)
     err = os.path.join(S.work, "r%d.err" % gs[0])
     try:
         t1 = time.monotonic()
@@ -1549,7 +1570,7 @@ def _encode_run(S, gs):
             r["dec_s"] = round(r["dec_s"] + t_dec, 1)
         return out
     finally:
-        sx._rm_quiet(raw)
+        _spool_close(raw, held)
         sx._rm_quiet(err)
 
 
@@ -1560,8 +1581,10 @@ def build_chunk(S, c):
     gs = range(ch["i0"], ch["i1"])
     runs = _runs(S, gs)
     got = []
-    if getattr(S, "qsv", None) and not S.qp_model and len(runs) > 1:  # nothing learnt yet: one GOP first, so the others start near their QPs
-        got = _encode_run(S, runs.pop(0))
+    if getattr(S, "qsv", None) and not S.pilot:  # nothing learnt yet: one GOP first, so the others start near their QPs
+        S.pilot = True  # once per rebuild, even when that GOP leaves no model (too few frames of a type)
+        if len(runs) > 1:
+            got = _encode_run(S, runs.pop(0))
     with cf.ThreadPoolExecutor(JOBS) as ex:
         got += [x for r in ex.map(lambda r: _encode_run(S, r), runs) for x in r]
     lo, hi = S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]

@@ -847,6 +847,33 @@ def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp
         m4._encode_gop(S, 0)
 
 
+def test_a_qsvenc_gop_starts_each_frame_at_the_qp_its_slot_gets_from_the_learnt_model(tmp_path, monkeypatch):
+    import threading
+    ranks = [0, 4, 2, 1, 3, 6, 5]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[300, 220, 160, 100, 80, 220, 160], timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 2, "h": 2}, orig_ps=[], pid=None, share_x=[], keep_ps=b"", gpu=True,
+                        qsv=(3, 2), qp_model={"P": (50.0, 2.0), "b": (60.0, 4.0)})
+    seen = []
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x"))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es])
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+
+    def run_one(enc, err):
+        rows = [x.split() for x in open(enc[0])]
+        seen.append({t + r: int(q) for r, t, q, _s in rows})
+        with open(enc[1], "wb") as f:
+            for _r, t, _q, _s in rows:
+                f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * 20)  # everything fits at once
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    m4._encode_gop(S, 0)
+    q = seen[0]
+    assert q["P4"] == q["P6"] == 34  # 50 - 2 log2(220), a type with a model
+    assert (q["b1"], q["b3"]) == (33, 35)  # the smaller slot starts higher
+    assert q["I0"] == q["B2"] == 24  # no model for these: the AVC default
+
+
 def _two_gop_state(tmp_path, gap=0):
     """a no-B stream of 6 frames a GOP at 24 fps, two GOPs (the second starts `gap` frames late), as qsvenc rebuilds them"""
     import threading
@@ -1097,16 +1124,20 @@ def test_a_gop_that_fit_at_once_with_room_to_spare_starts_the_next_one_lower():
 def _pool_S(ngop, qp_model):
     offs = [i * 100 for i in range(ngop + 1)]
     return SimpleNamespace(
-        chunks=[dict(i0=0, i1=ngop)], qsv=(2, 2), qp_model=qp_model, vfr=True, kept=SimpleNamespace(hashes={}, read=lambda a, b, aud=None: b"k" * (b - a)),
+        chunks=[dict(i0=0, i1=ngop)], qsv=(2, 2), qp_model=qp_model, pilot=False, vfr=True, kept=SimpleNamespace(hashes={}, read=lambda a, b, aud=None: b"k" * (b - a)),
         ivs=[dict(s=i, e=i + 1, pos=offs[i], end_pos=offs[i + 1]) for i in range(ngop)], orig=SimpleNamespace(offs=offs))
 
 
-def _fake_run(S, live, seen, hold=0.05):
+def _fake_run(S, live, seen, hold=0.05, done=None):
     def run(S_, gs):
         live.append(1)
         seen.append(len(live))
+        if done is not None:
+            seen[-1] = (len(live), len(done))  # how many runs had returned when this one started
         time.sleep(hold)
         live.pop()
+        if done is not None:
+            done.append(1)
         S_.qp_model["P"] = (30, 0)
         return [([b"x" * 100], {"gop": g, "passes": 1, "wall_s": hold}) for g in gs]
     return run
@@ -1122,12 +1153,40 @@ def test_gops_encode_side_by_side_but_never_more_than_jobs(monkeypatch):
 
 
 def test_the_first_gop_of_a_rebuild_goes_alone_so_the_rest_start_near_their_qps(monkeypatch):
-    live, seen = [], []
+    live, seen, done = [], [], []
     S = _pool_S(6, {})
     monkeypatch.setattr(m4, "JOBS", 3)
-    monkeypatch.setattr(m4, "_encode_run", _fake_run(S, live, seen))
+    monkeypatch.setattr(m4, "_encode_run", _fake_run(S, live, seen, done=done))
     _lo, _blob, rep = m4.build_chunk(S, 0)
-    assert seen[0] == 1 and max(seen) > 1 and [r["gop"] for r in rep] == list(range(6))  # in order, however they ran
+    assert seen[0] == (1, 0) and all(d >= 1 for _l, d in seen[1:])  # no run started before the first returned
+    assert max(lv for lv, _d in seen) > 1 and [r["gop"] for r in rep] == list(range(6))  # in order, however they ran
+
+
+def test_a_first_gop_that_leaves_no_model_does_not_make_every_chunk_go_alone(monkeypatch):
+    live, seen, done = [], [], []
+    S = _pool_S(6, {})
+    monkeypatch.setattr(m4, "JOBS", 3)
+    run = _fake_run(S, live, seen, done=done)
+    monkeypatch.setattr(m4, "_encode_run", lambda S_, gs: (lambda r: (S_.qp_model.clear(), r)[1])(run(S_, gs)))  # a model never comes
+    m4.build_chunk(S, 0)
+    seen.clear()
+    done.clear()
+    m4.build_chunk(S, 0)
+    assert max(lv for lv, _d in seen) > 1 and seen[1][1] == 0  # the second chunk's runs overlap from the start
+
+
+def test_spools_in_memory_are_counted_before_they_are_written(tmp_path, monkeypatch):
+    S = SimpleNamespace(work=str(tmp_path))
+    monkeypatch.setattr(m4, "_free", lambda p: 5000)
+    held0 = m4._SPOOL["held"]
+    a, ha = m4._spool_open(S, 2000)  # 4000 + 0 < 5000: in memory
+    b, hb = m4._spool_open(S, 2000)  # 4000 + 2000 held: all three together would not fit
+    assert (ha, hb) == (2000, 0) and os.path.dirname(b) == str(tmp_path) and os.path.dirname(a) == "/dev/shm"
+    c, hc = m4._spool_open(S, 10, shm_ok=False)
+    assert hc == 0 and os.path.dirname(c) == str(tmp_path)
+    for p, h in ((a, ha), (b, hb), (c, hc)):
+        m4._spool_close(p, h)
+    assert m4._SPOOL["held"] == held0 and not os.path.exists(a)
 
 
 def test_the_progress_line_gives_seconds_and_passes_a_gop():
