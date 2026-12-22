@@ -50,6 +50,7 @@ from types import SimpleNamespace
 from . import audunits
 
 NS = 1_000_000_000
+CUE_HOLE_MAX_S = 60      # widest stretch the video cues may skip before a file is held local
 MIN_CONF = 0.35          # alignment refused below this normalised correlation
 MAX_DRIFT_S = 0.040      # audio offset after the gap may differ this much from the one before it
 MAX_RETRY = 5            # per-interval lower-bitrate re-encodes
@@ -4268,6 +4269,14 @@ def rebuild_blockers(path):
             return "; ".join(audio)
         if len(m.vcues()) < 2:  # a stretch needs a cue on each side; seam_cut punches the whole middle below two
             return "fewer than 2 video cues"
+        # a rebuild needs a video cue on each side of the lost stretch; an index that stops early leaves the rest unrebuildable
+        ct = [t * m.scale / NS for t, _ in m.vcues()]
+        dur = m.duration * m.scale / NS
+        holes = [(ct[0], 0.0)] + [(y - x, x) for x, y in zip(ct, ct[1:])] + ([(dur - ct[-1], ct[-1])] if dur > 0 else [])
+        gap, at = max(holes)
+        if gap > CUE_HOLE_MAX_S:
+            return f"video cues stop at {ct[-1]:.0f} s of {dur:.0f} s" if at == ct[-1] and dur > 0 and gap == dur - ct[-1] \
+                else f"video cue gap of {gap:.0f} s at {at:.0f} s"
         for x in vt:
             if why := dv_blocker(x["codec"], x["dv"], base_colour(x), carry=True):
                 return why

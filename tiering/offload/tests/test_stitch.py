@@ -116,9 +116,9 @@ DEFAULT_TRACKS = (_track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, dd=41708333)
                   + _track(2, 2, "A_EAC3", lang="fre", ch=6) + _track(3, 17, "S_TEXT/UTF8", lang="eng"))
 
 
-def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=None):
+def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=None, cue_idx=None, dur=8000.0):
     ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
-    info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", 8000.0)))
+    info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", dur)))
     tracks = st.element(st.TRACKS, tracks_body)
     clusters = [st.cluster_bytes(i * 2000, [st.block_bytes(1, 0, True, vdata or b"k%d" % i), st.block_bytes(2, 10, False, b"a")])
                 for i in range(n_clusters)]
@@ -140,7 +140,7 @@ def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=No
     cues = st.element(st.CUES, b"".join(
         st.element(st.CUEPOINT, st.element(st.CUETIME, st.uint(i * 2000)) + st.element(
             st.CUETRACKPOS, st.element(st.CUETRACK, st.uint(1)) + st.element(st.CUECLUSTERPOS, st.uint(r))))
-        for i, r in enumerate(rel))) if cues else st.element(st.CUES, b"")
+        for i, r in enumerate(rel) if cue_idx is None or i in cue_idx)) if cues else st.element(st.CUES, b"")
     seg = seekhead(pos_info, pos_tracks, pos_cues) + info + tracks + b"".join(clusters) + cues
     data = ebml + st.enc_id(st.SEGMENT) + st.enc_size(len(seg), 8) + seg
     with open(path, "wb") as f:
@@ -312,6 +312,18 @@ def test_rebuild_blockers_refuses_a_single_video_cue(tmp_path):
     p = str(tmp_path / "f.mkv")
     make_mkv(p, n_clusters=1)
     assert st.rebuild_blockers(p) == "fewer than 2 video cues"
+
+
+def test_rebuild_blockers_refuses_cues_that_stop_early(tmp_path):
+    p = str(tmp_path / "f.mkv")
+    make_mkv(p, n_clusters=40, cue_idx=range(5), dur=80000.0)  # cues cover 0-8 s of an 80 s file
+    assert st.rebuild_blockers(p) == "video cues stop at 8 s of 80 s"
+
+
+def test_rebuild_blockers_refuses_a_cue_gap(tmp_path):
+    p = str(tmp_path / "f.mkv")
+    make_mkv(p, n_clusters=40, cue_idx={0, 1, 2, 35, 36, 37, 38, 39}, dur=80000.0)
+    assert st.rebuild_blockers(p) == "video cue gap of 66 s at 4 s"
 
 
 def test_rebuild_blockers_refuses_avi_and_garbage(tmp_path):
