@@ -49,7 +49,11 @@ RUN_S = 900  # a decode or encode of one GOP (or one run's spool) still running 
 # seconds, a niced CPU decode of MAX_GOP pictures minutes. A failed step like any other, so the rebuild goes on instead of waiting
 FILL_MIN = {AVC: 6, HEVC: 7}  # the smallest filler NAL with a 4-byte length: length, header, 0x80
 SPOOL_KEEP = 2 << 30  # bytes of one GOP's decoded pictures kept between encode passes (RAM, or the work folder's page cache)
-JOBS = 2  # runs of GOPs encoded side by side
+JOBS = max(1, min(4, int(os.environ.get("TIERING_MP4_JOBS", "3"))))  # runs of GOPs encoded side by side: one Quick Sync session each
+# (Plex holds up to 5 more) and one spool of up to SPOOL_KEEP each. One GOP's passes leave the engine idle while the next decodes
+SEED_Q = 0.9  # the share of the last GOP's frames a first-pass QP is meant to fit (every pass costs a whole GOP's encode)
+SEED_MIN = 6  # frames of one type a GOP needs for its slot sizes to say anything about the QPs they took
+HEADROOM = 0.85  # a GOP that fit in one pass with no frame over this share of its slot starts the next one QP higher in size
 RUN_BYTES = 512 << 20  # decoded pictures of one run (GOPs sharing one decode): two runs at once stay about 1 GB of RAM
 CHUNK_S = 30
 MAX_HELD = 8  # pictures a decoder drops after the stretch (RASL after the CRA marked BLA): the last rebuilt frame is held for them
@@ -1074,6 +1078,30 @@ def _qp_step(size, slot):
     return 6 * math.log2(max(size, 1) / (0.9 * slot))
 
 
+def _fit_qp(pts, passes=2, worst=1.0):
+    """(a, s) for one picture type from the (slot, final QP) of the GOP's frames that were really coded: a frame of slot z
+    starts the next GOP at a - s*log2(z). Size falls 2x per 6 QP, so a small slot means a higher QP unless the picture is
+    just easy: s (0..6) is the share of that the data shows, a puts the line over SEED_Q of the frames. A GOP that fit at
+    once with room to spare (worst: its biggest frame/slot) goes a QP lower: the line would otherwise never come back down"""
+    if not pts:
+        return None
+    lz = [math.log2(max(z, 1)) for z, _q in pts]
+    qs = [q for _z, q in pts]
+    mz, mq = sum(lz) / len(lz), sum(qs) / len(qs)
+    var = sum((x - mz) ** 2 for x in lz)
+    s = 0.0
+    if len(pts) >= SEED_MIN and var > 1e-9:
+        s = min(6.0, max(0.0, -sum((x - mz) * (q - mq) for x, q in zip(lz, qs)) / var))
+    res = sorted(q - (mq + s * mz - s * x) for x, q in zip(lz, qs))
+    a = mq + s * mz + res[min(len(res) - 1, math.ceil(SEED_Q * len(res)) - 1)]
+    return a - (passes == 1 and worst <= HEADROOM), s
+
+
+def _seed_qp(model, slot, default):
+    """a frame's first QP from its type's _fit_qp line (default: no GOP before it)"""
+    return default if model is None else min(51, max(10, round(model[0] - model[1] * math.log2(max(slot, 1)))))
+
+
 def _gop_ss(S, g):
     """where the decode of GOP g starts: its first displayed picture's time in the replacement, a third of a frame early"""
     iv = S.ivs[g]
@@ -1095,8 +1123,11 @@ def _encode_gop(S, g, shared=None):
     slot = [o.sizes[i] for i in D]
     anchors = sorted(r for r in ty if ty[r] in "IP")
     with S.lock:
-        seed = dict(S.qp_seed)
+        seed, model = dict(S.qp_seed), dict(getattr(S, "qp_model", None) or {})
+    sl = {rank[i]: o.sizes[i] for i in D}
     qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
+    if getattr(S, "qsv", None):  # qsvenc takes a QP a frame: its slot's size says where to start
+        qp = {r: _seed_qp(model.get(ty[r]), sl[r], qp[r]) for r in range(n)}
     frozen, grey, last, was_over, dropped = {}, set(), {}, set(), set()
     ss, nf, fps, pick = _gop_ss(S, g), n, None, None
     lead = rank[iv["s"]]  # leading pictures: shown before the sync sample (an open GOP's)
@@ -1117,6 +1148,7 @@ def _encode_gop(S, g, shared=None):
     if gpu and not qsv and pyr is None:
         raise sx.ToolError("a frame order Quick Sync cannot make")  # the gate refuses these files: not reached
     t0 = time.monotonic()
+    t_dec = t_enc = 0.0  # seconds in the GOP's own decode and in qsvenc, for the report
     pad, tight, pas = S.pad if S.share_x else None, False, -1
     raw, fsz, off = None, 0, 0  # qsvenc: the decoded GOP in a file, once; one too big to keep is decoded again each pass
     if qsv and shared:  # a run's spool, decoded already (_encode_run); this GOP's pictures start at off
@@ -1132,10 +1164,14 @@ def _encode_gop(S, g, shared=None):
             pas += 1
             if qsv:
                 if not os.path.getsize(raw):
+                    t1 = time.monotonic()
                     _spool(_dec_cmd(S, ss, nf, fps, pad, raw), raw, nf, fsz, base + ".err")
+                    t_dec += time.monotonic() - t1
                 with open(qpf, "w") as f:
                     f.writelines(_qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey, off), pre))
+                t1 = time.monotonic()
                 _run_one(_qsvenc_cmd(S, qpf, es, *qsv, raw, fps), base + ".err")
+                t_enc += time.monotonic() - t1
                 if not keep:
                     open(raw, "w").close()
             else:
@@ -1267,9 +1303,17 @@ def _encode_gop(S, g, shared=None):
             q = sorted(qp[r] for r in range(n) if ty[r] == t and r not in frozen)
             if q:
                 S.qp_seed[t] = q[len(q) // 2]
+        if qsv and hasattr(S, "qp_model"):
+            jr = {rank[D[j]]: j for j in range(n)}
+            for t in "IPBb":
+                rs = [r for r in range(n) if ty[r] == t and r not in frozen and r not in dropped and r not in grey]
+                m = _fit_qp([(sl[r], qp[r]) for r in rs], pas + 1, max((sizes[jr[r]] / sl[r] for r in rs), default=1.0))
+                if m:
+                    S.qp_model[t] = m
     return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "dropped": sizes.count(0), "grey": bool(grey),
                  "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3), "tight": tight,
-                 "wall_s": round(time.monotonic() - t0, 1)}
+                 "wall_s": round(time.monotonic() - t0, 1),
+                 "dec_s": round(t_dec, 1), "enc_s": round(t_enc, 1)}
 
 
 def _share_ids(S, ps, pad=None):
@@ -1466,7 +1510,7 @@ def _plan(orig, a, rep, work):
         preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, meta=meta, rpus=rpus,
         pad=_share_pad(of, vt["w"], vt["h"]) if share_x else None,
         share_ref=next((int(p[4:]) for p in share_x if p.startswith("ref=")), None),
-        pid=sx.pick_ps_ids(codec, ps), qp_seed={}, lock=threading.Lock(), placed_v=[],
+        pid=sx.pick_ps_ids(codec, ps), qp_seed={}, qp_model={}, lock=threading.Lock(), placed_v=[],
         strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": loses}})
 
 
@@ -1497,8 +1541,13 @@ def _encode_run(S, gs):
     os.close(fd)
     err = os.path.join(S.work, "r%d.err" % gs[0])
     try:
+        t1 = time.monotonic()
         _spool(_dec_cmd(S, _gop_ss(S, gs[0]), nf, None, None, raw), raw, nf, fsz, err)
-        return [_encode_gop(S, g, (raw, sum(ns[:k]))) for k, g in enumerate(gs)]
+        t_dec = (time.monotonic() - t1) / len(gs)
+        out = [_encode_gop(S, g, (raw, sum(ns[:k]))) for k, g in enumerate(gs)]
+        for _pay, r in out:
+            r["dec_s"] = round(r["dec_s"] + t_dec, 1)
+        return out
     finally:
         sx._rm_quiet(raw)
         sx._rm_quiet(err)
@@ -1509,8 +1558,12 @@ def build_chunk(S, c):
     every other byte between them put back from what the offload kept"""
     ch = S.chunks[c]
     gs = range(ch["i0"], ch["i1"])
+    runs = _runs(S, gs)
+    got = []
+    if getattr(S, "qsv", None) and not S.qp_model and len(runs) > 1:  # nothing learnt yet: one GOP first, so the others start near their QPs
+        got = _encode_run(S, runs.pop(0))
     with cf.ThreadPoolExecutor(JOBS) as ex:
-        got = [x for r in ex.map(lambda r: _encode_run(S, r), _runs(S, gs)) for x in r]
+        got += [x for r in ex.map(lambda r: _encode_run(S, r), runs) for x in r]
     lo, hi = S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
     aud = mp4audio.rebuild(S, lo, hi) if S.kept.hashes else {}
     out, p = [], lo

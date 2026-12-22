@@ -249,6 +249,15 @@ def live_encoder(codec: str, w: int, h: int, pick=None) -> tuple:
     return enc, preset, None
 
 
+def _gop_text(g, fps):
+    """the progress line's tail: an mp4's seconds a GOP (its own wall time, decode, encode), passes a GOP and the GOPs' speed"""
+    if not g["gops"]:
+        return ""
+    return ", %d GOPs: %.1f s each (decode %.1f, encode %.1f), %.1f passes each, %.1fx real time a session" % (
+        g["gops"], g["gop_s"] / g["gops"], g["dec_s"] / g["gops"], g["enc_s"] / g["gops"], g["passes"] / g["gops"],
+        g["frames"] / max(g["gop_s"], 1e-9) / float(fps))
+
+
 class _Pieces:
     """The replacement's bytes in SERVE_PIECE pieces, kept in a sparse file once fetched and
     fetched SERVE_AHEAD at a time ahead of the reader. The plan decodes the same minutes of the
@@ -1144,6 +1153,7 @@ class Rescue:
         todo = [c for c in range(len(S.chunks)) if c not in built]
         fd = os.open(self.stub, os.O_WRONLY)
         t_log = time.monotonic()
+        gop = {"gops": 0, "passes": 0, "gop_s": 0.0, "dec_s": 0.0, "enc_s": 0.0, "frames": 0}  # an mp4's per-GOP timings
         try:
             while todo:
                 c = self._next(S, job, todo)
@@ -1151,9 +1161,14 @@ class Rescue:
                 if time.monotonic() - t_log >= PROGRESS_S:  # an mp4 (every GOP in its slots, several passes) is slow: not silent
                     t_log = time.monotonic()
                     done = len(S.chunks) - len(todo) - 1
-                    log.info("live stitch of %s: %d of %d pieces built, %.0f s of %.0f s in %.0f s of work", self.id[:8],
-                             done, len(S.chunks), S.gap_s * done / len(S.chunks), S.gap_s, t_log - t0)
-                pos, blob, _per = self._build_piece(S, c, enc)
+                    log.info("live stitch of %s: %d of %d pieces built, %.0f s of %.0f s in %.0f s of work%s", self.id[:8],
+                             done, len(S.chunks), S.gap_s * done / len(S.chunks), S.gap_s, t_log - t0, _gop_text(gop, getattr(S, "fr_r", 24)))
+                pos, blob, per = self._build_piece(S, c, enc)
+                for r in per if isinstance(per, list) else ():
+                    if isinstance(r, dict) and "passes" in r and "wall_s" in r:
+                        for k, v in (("gops", 1), ("passes", r["passes"]), ("gop_s", r["wall_s"]), ("dec_s", r.get("dec_s", 0)),
+                                     ("enc_s", r.get("enc_s", 0)), ("frames", r.get("frames", 0))):
+                            gop[k] += v
                 if pos < job["A"] or pos + len(blob) > job["B"]:
                     raise RescueError("a rebuilt piece falls outside its stretch")
                 with self._writing():
@@ -1205,6 +1220,7 @@ class Rescue:
                                     "wall_s": round(wall, 1), "encoder": enc, "sps_shared": getattr(S, "sps_shared", None),
                                     "share_why": getattr(S, "share_why", None),
                                     "x_realtime": round(S.gap_s / wall, 2) if wall else None,
+                                    "gop": {k: round(v, 1) for k, v in gop.items()} if gop["gops"] else None,
                                     "cues": cue_rep, "loses": sorted({x for t in S.strat.values()
                                                                       for x in t.get("loses", [])})})
                 self._cv.notify_all()

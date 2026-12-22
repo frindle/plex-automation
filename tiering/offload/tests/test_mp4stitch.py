@@ -1067,3 +1067,71 @@ def test_own_meta_reads_nothing_past_a_once_one_kind_is_found_before_it():
     orig = SimpleNamespace(end=10**9, clusters=lambda a, b, strict=False: reads.append((a, b)) or [(0, 0, 0, [pic])])
     assert st.own_meta(orig, [(0, 0), (1, 50), (2, 200), (3, 250)], 1, 100, 4, back=2, B=200) == [_RPU(9)]
     assert reads == [(0, 100)]
+
+
+# ---- the speed of an MP4 live rebuild (12-22 F3: 0.15x real time, passes of whole UHD GOPs)
+
+def test_a_gop_starts_at_the_qp_its_slot_size_asks_for():
+    # the last GOP's P frames: the smaller the slot the higher the QP they ended at, 3 QP a halving of the slot
+    pts = [(z, round(40 - 0.5 * 6 * (z.bit_length() - 12))) for z in (4096, 8192, 16384, 32768, 65536, 131072, 4096, 16384)]
+    a, s = m4._fit_qp(pts, passes=3)
+    assert 2.5 < s < 3.5
+    got = [m4._seed_qp((a, s), z, 26) for z, _q in pts]
+    assert all(g >= q - 1 for g, (_z, q) in zip(got, pts))  # the line covers the frames it was fitted on
+    assert m4._seed_qp((a, s), 4096, 26) > m4._seed_qp((a, s), 131072, 26)
+    assert m4._seed_qp(None, 5, 26) == 26 and m4._seed_qp((70, 0), 5, 26) == 51 and m4._seed_qp((-9, 0), 5, 26) == 10
+
+
+def test_a_type_with_few_frames_starts_at_a_flat_qp_over_nine_in_ten():
+    a, s = m4._fit_qp([(100, 30), (900, 31), (50, 36)], passes=2)
+    assert s == 0 and 30 <= a <= 36
+    assert m4._fit_qp([], 2) is None
+
+
+def test_a_gop_that_fit_at_once_with_room_to_spare_starts_the_next_one_lower():
+    pts = [(1000 * (i + 1), 30) for i in range(10)]
+    assert m4._fit_qp(pts, 1, 0.7)[0] == m4._fit_qp(pts, 2, 0.7)[0] - 1
+    assert m4._fit_qp(pts, 1, 0.99)[0] == m4._fit_qp(pts, 2, 0.99)[0]  # a frame near its slot: no room to give back
+
+
+def _pool_S(ngop, qp_model):
+    offs = [i * 100 for i in range(ngop + 1)]
+    return SimpleNamespace(
+        chunks=[dict(i0=0, i1=ngop)], qsv=(2, 2), qp_model=qp_model, vfr=True, kept=SimpleNamespace(hashes={}, read=lambda a, b, aud=None: b"k" * (b - a)),
+        ivs=[dict(s=i, e=i + 1, pos=offs[i], end_pos=offs[i + 1]) for i in range(ngop)], orig=SimpleNamespace(offs=offs))
+
+
+def _fake_run(S, live, seen, hold=0.05):
+    def run(S_, gs):
+        live.append(1)
+        seen.append(len(live))
+        time.sleep(hold)
+        live.pop()
+        S_.qp_model["P"] = (30, 0)
+        return [([b"x" * 100], {"gop": g, "passes": 1, "wall_s": hold}) for g in gs]
+    return run
+
+
+def test_gops_encode_side_by_side_but_never_more_than_jobs(monkeypatch):
+    live, seen = [], []
+    S = _pool_S(9, {"P": (30, 0)})
+    monkeypatch.setattr(m4, "JOBS", 3)
+    monkeypatch.setattr(m4, "_encode_run", _fake_run(S, live, seen))
+    lo, blob, rep = m4.build_chunk(S, 0)
+    assert (lo, len(blob), len(rep)) == (0, 900, 9) and max(seen) == 3
+
+
+def test_the_first_gop_of_a_rebuild_goes_alone_so_the_rest_start_near_their_qps(monkeypatch):
+    live, seen = [], []
+    S = _pool_S(6, {})
+    monkeypatch.setattr(m4, "JOBS", 3)
+    monkeypatch.setattr(m4, "_encode_run", _fake_run(S, live, seen))
+    _lo, _blob, rep = m4.build_chunk(S, 0)
+    assert seen[0] == 1 and max(seen) > 1 and [r["gop"] for r in rep] == list(range(6))  # in order, however they ran
+
+
+def test_the_progress_line_gives_seconds_and_passes_a_gop():
+    from tiering.offload import livestitch as ls
+    assert ls._gop_text({"gops": 0}, 24) == ""
+    t = ls._gop_text({"gops": 4, "passes": 6, "gop_s": 40.0, "dec_s": 12.0, "enc_s": 24.0, "frames": 320}, Fraction(24))
+    assert "10.0 s each" in t and "1.5 passes" in t and "0.3x" in t
