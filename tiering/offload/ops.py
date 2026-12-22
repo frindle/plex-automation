@@ -2060,13 +2060,15 @@ def _reset_failed(path, offset) -> None:
 
 def _drop_failed_lines(path) -> None:
     """A promote that starts again after a failure must not leave the old
-    `failed` line in front of tierfs's waiting readers."""
+    `failed` line in front of tierfs's waiting readers. A torn last line (a power loss
+    mid-append) goes too: the next append would be glued to it, and the digits of two
+    offsets run together can name a chunk that was never written."""
     try:
         with open(path, "rb") as f:
             raw = f.read()
     except FileNotFoundError:
         return
-    if b"failed" not in raw:
+    if b"failed" not in raw and raw[-1:] in (b"", b"\n"):
         return
     keep = b"".join(ln + b"\n" for ln in raw.split(b"\n")[:-1] if not ln.startswith(b"failed"))
     _write_atomic(path, keep)

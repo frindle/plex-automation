@@ -162,6 +162,26 @@ def test_resume_ignores_a_torn_last_line_and_a_failed_line(big):
     assert HEAD not in offs and HEAD + CS in offs and HEAD + 2 * CS in offs
 
 
+def test_resume_drops_a_torn_last_line_so_no_append_is_glued_to_it(big):
+    env = big
+    fp = os.path.join(os.path.dirname(env.manifest), f"{ID}.fill")
+    with open(fp, "w") as f:
+        f.write(f"{HEAD}\n1")  # a power loss tore the last append: the next line would read "1<offset>"
+    with open(env.stub, "r+b") as f:
+        f.seek(HEAD)
+        f.write(env.data[HEAD:HEAD + CS])
+    seen = []
+
+    class Look(FakeReader):
+        def read_range(self, remote_path, offset, length):
+            seen.append(open(fp).read())
+            return super().read_range(remote_path, offset, length)
+
+    assert env.promote(Look(env.data)).ok
+    assert seen and all(raw.endswith("\n") for raw in seen)
+    assert all((int(ln) - HEAD) % CS == 0 for raw in seen for ln in raw.split())
+
+
 def test_fetch_error_retried_with_backoff_per_chunk(big, monkeypatch):
     env = big
     clock = [1000.0]
