@@ -46,6 +46,7 @@ import json
 import logging
 import os
 import stat
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -132,8 +133,9 @@ BAD_KEY = "substitute_bad"  # per row: the archived NZBs of releases that failed
 BAD_MAX = 8
 # refusals of the planned alternative that no later try can undo (a junk or broken upload, another cut): it goes on
 # the BAD_KEY list, so it is not imported again and the weekly check finds the row another (12-19: 8 rows, 30 tries)
+UNPROBEABLE = "its first bytes cannot be probed"
 DURABLE_REFUSALS = tuple(f"it cannot be imported or read (ImportFailed: {w})"
-                         for w in ("passworded", "rar_unreadable", "no_media")) + ("another cut:", "another format class")
+                         for w in ("passworded", "rar_unreadable", "no_media")) + ("another cut:", "another format class", UNPROBEABLE)
 
 
 def _local_open(lib, d: Deps) -> bool:
@@ -515,6 +517,21 @@ class _WrongBytes(Exception):
     """The bytes written to the stub are not the ones that were probed."""
 
 
+class _Unprobeable(Exception):
+    """The probe failed on the bytes themselves (not on running it): the same bytes fail every time."""
+
+
+def _probe(d, head):
+    """`d.probe(head)`. A fault of running it (OSError, timeout) passes as it is: a later try may work.
+    Any other fault is the bytes' (`probe.parse` could not read what ffmpeg said): _Unprobeable."""
+    try:
+        return d.probe(head)
+    except (OSError, subprocess.TimeoutExpired):
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise _Unprobeable(type(e).__name__) from e
+
+
 def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
@@ -564,9 +581,11 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
                 return no
             size = int(d.reader.size(remote))
             head = _read_region(d.reader, remote, 0, min(d.probe_len, size), "start")
-            new = {**d.probe(head), "size": size}
+            new = {**_probe(d, head), "size": size}
         except Exception as e:  # noqa: BLE001  # import, read or probe fault, missing segments
             _refuse_import(db, d, job)
+            if isinstance(e, _Unprobeable):
+                return f"{UNPROBEABLE} ({e})"
             return f"it cannot be imported or read ({type(e).__name__}" + \
                 (f": {e.reason})" if isinstance(e, qualify.ImportFailed) else ")")
         no = same_cut(mine, new, d, donor=d.donor, subs_kept=subs_kept)
@@ -931,7 +950,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
             with open(stub, "rb") as f:
                 head = f.read(min(d.probe_len, lay.head_len))
             mine = own_facts(row, d)
-            new = {**d.probe(head), "size": size}
+            new = {**_probe(d, head), "size": size}
             no = same_cut(mine, new, d, donor=d.donor, subs_kept=_subs_kept(row, d, mine))
             if no is None and not d.donor:
                 own_path = row.get("lib_path") or row.get("stub_path") or row.get("remote_path")
@@ -948,6 +967,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         _rollback_prepared(db, rec, d)
         if isinstance(e, _Stopping):
             return fail(STOPPED)  # not a try and not a bad release
+        if isinstance(e, _Unprobeable):
+            return bad_release(f"the first bytes written to the stub cannot be probed ({e})")
         if isinstance(e, _WrongBytes):
             return bad_release(str(e))  # the upload or its assembly serves wrong bytes
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")

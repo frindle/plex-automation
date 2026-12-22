@@ -3,6 +3,7 @@ with no local copy. Fakes for the indexers, AltMount, the providers and Plex; re
 stub, the manifest and the library link."""
 import json
 import os
+import subprocess
 import sys
 import threading
 
@@ -599,3 +600,38 @@ def test_a_swap_with_a_matching_written_head_or_no_probe_goes_through(tmp_path, 
     r = w.sub.substitute_release(w.db, w.row, d)
     assert r.ok, r.reason
     assert os.path.basename(os.readlink(w.lib)) != "aaaaaaaaaaaaaaaa.mkv"
+
+
+def _probe_raising_on_written_head(exc):
+    calls = []
+
+    def probe(head):
+        calls.append(1)
+        if len(calls) > 1:  # the first call is _accept's, on the remote head
+            raise exc
+        return {"duration_s": 100.0}
+    return probe
+
+
+@pytest.mark.parametrize("exc,bad", [(ValueError("junk"), True), (subprocess.TimeoutExpired("ffmpeg", 1), False),
+                                     (OSError(12, "no memory"), False)])
+def test_a_probe_that_raises_on_the_written_head_marks_only_a_bytes_fault_bad(tmp_path, monkeypatch, exc, bad):
+    import dataclasses
+    w, d = _probed_swap(tmp_path, monkeypatch)
+    d = dataclasses.replace(d, probe=_probe_raising_on_written_head(exc))
+    r = w.sub.substitute_release(w.db, w.row, d)
+    assert not r.ok and type(exc).__name__ in r.reason
+    assert w.sub.bad_releases(w.db, w.row["id"]) == (["plan.nzb"] if bad else [])
+    assert os.path.basename(os.readlink(w.lib)) == "aaaaaaaaaaaaaaaa.mkv"
+
+
+@pytest.mark.parametrize("exc,bad", [(ValueError("junk"), True), (OSError(12, "no memory"), False)])
+def test_a_probe_that_raises_on_the_remote_head_marks_only_a_bytes_fault_bad(tmp_path, monkeypatch, exc, bad):
+    import dataclasses
+    w, d = _probed_swap(tmp_path, monkeypatch)
+
+    def probe(head):
+        raise exc
+    r = w.sub.substitute_release(w.db, w.row, dataclasses.replace(d, probe=probe))
+    assert not r.ok
+    assert w.sub.bad_releases(w.db, w.row["id"]) == (["plan.nzb"] if bad else [])
