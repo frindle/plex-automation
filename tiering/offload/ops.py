@@ -1181,8 +1181,8 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         try:
             try:
                 sc = _scan(stub, size, head_len, tail_len, tap=tap, label=id[:8])
-            except OpsError as e:  # the stub is linked: back out, as for a sha mismatch
-                sc, scan_err = None, str(e)
+            except (OpsError, OSError) as e:  # the stub is linked: back out, as for a sha mismatch
+                sc, scan_err = None, (str(e) if isinstance(e, OpsError) else f"read failed: {type(e).__name__}: {e}")
             bad = (scan_err if sc is None
                    else "L changed while hashing" if (sc["dev"], sc["ino"]) != orig
                    else "sha256 differs from the recorded value; file changed" if cur["sha256"] != sc["sha256"]

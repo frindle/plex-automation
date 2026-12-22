@@ -284,6 +284,17 @@ def test_offload_scan_error_after_link_aborts_to_whole(env, monkeypatch):
     assert_whole(env)
 
 
+@pytest.mark.parametrize("err", [OSError(5, "Input/output error"), FileNotFoundError(2, "No such file")])
+def test_offload_scan_oserror_after_link_aborts_to_whole(env, monkeypatch, err):
+    """A disk error in the step-3 read must undo the link too, not raise out and strand the row."""
+    def boom(*a, **k):
+        raise err
+    monkeypatch.setattr(ops, "_scan", boom)
+    r = env.offload()
+    assert not r.ok and r.state == "whole" and "read failed" in r.reason
+    assert_whole(env)
+
+
 def test_offload_open_handles_blocks_punching(env):
     r = env.offload(open_check=lambda p: [1234], open_timeout=0.05)
     assert not r.ok and "open" in r.reason
