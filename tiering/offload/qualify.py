@@ -866,7 +866,7 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
             if not v:
                 continue
             path = None
-            path = importer.import_nzb(raw, name)
+            path = importer.import_nzb(raw, name, want_size=size)
             if reader.size(path) != size or not _same_samples(reader, path, lib_path, size):
                 _drop_import(importer, path, uses_path)
                 continue  # the same name, other bytes (a repack, say)
@@ -992,12 +992,39 @@ def size_in_ratio(size: int, local_size: int | None) -> bool:
     return SIZE_RATIO_MIN <= size / local_size <= SIZE_RATIO_MAX
 
 
+# What a re-poster or a torrent site hangs on the end of a release name, which is no part of
+# it: "[eztv]", "{{password}}", "-xpost", ".mkv". The release is the same; the byte compare
+# after the import proves it.
+_NAME_TAIL = re.compile(
+    r"(?:\s*\[[^\]]*\]|\s*\{\{[^}]*\}\}|[ ._-](?:xpost|obfuscated|scrambled|postbot|rp|repost)"
+    r"|\.(?:mkv|mp4|avi|m4v|nzb))+\s*$", re.I)
+
+
+def bare_name(name: str) -> str:
+    return _NAME_TAIL.sub("", name or "")
+
+
 def _same_name(title: str, name: str) -> bool:
     """Is a listing called ``title`` named like the release ``name``? Cleaned two ways, and
     either agreeing is a match: punctuation and "&" dropped ("Foo.&.Bar" is "Foo.Bar"), or
     the indexer search's way, apostrophes dropped and "&" read as "and" ("Rock.&.Roll" is
-    "Rock.and.Roll")."""
+    "Rock.and.Roll"). A re-poster's tag after the name is not part of it (``bare_name``)."""
+    title, name = bare_name(title), bare_name(name)
     return _clean(title) == _clean(name) or _nz_clean(title) == _nz_clean(name)
+
+
+def _named_listings(indexers, name: str, local_size: int | None) -> list:
+    """Listings named like ``name`` found by searching the indexers for the name itself, or []
+    (also when they cannot be asked: the id search already gave the verdict). Best effort."""
+    ask = getattr(indexers, "search_name", None)
+    if ask is None:
+        return []
+    try:
+        found = ask(re.sub(r"[ ._]+", " ", bare_name(name)).strip(),
+                    enough=lambda rels: any(_same_name(r.title, name) for r in rels))
+        return list(_find_exact(found, name, local_size))
+    except _ERRORS:
+        return []
 
 
 def _find_exact(found, name: str, local_size: int | None = None):
@@ -1150,12 +1177,21 @@ def _find_pack(found, name: str, ident: dict, local_size: int | None, limit: int
     return [t[-1] for t in ranked[:limit]]
 
 
+# par2 files by subject: ".par2", or a recovery volume whose name lost the extension
+_PAR2_SUBJECT = re.compile(r"\.par2|\.vol\d+[+-]\d+", re.I)
+# a RAR set's file name down to the set: ".part03.rar", ".rar", ".r07" and ".007" are volumes
+_VOLUME_TAIL = re.compile(r"\.(?:part\d+\.rar|rar|r\d{2,3}|\d{3})(?![a-z0-9]).*$", re.I)
+
+
 def nzb_problem(raw: bytes, local_size: int | None) -> str | None:
     """Why this NZB must not be imported, or None. It needs segment byte counts (an NZB
-    without them makes the importer fail with "total size is zero"), and its largest
-    non-par2 file, or for a release split into RAR volumes the sum of its non-par2 files,
-    must be within the sane size ratio of the local file."""
-    total, best, data = 0, 0, 0
+    without them makes the importer fail with "total size is zero"), and some part of its
+    non-par2 files must be within the sane size ratio of the local file: one file, the files
+    of one RAR set together (volumes are counted per set, so an NZB holding the file's set
+    and a sample or extras passes), or all of them together. A file of another size, or
+    files that add up to none, is refused."""
+    total = 0
+    files: list[tuple[str, int]] = []  # (set, bytes) of each non-par2 file
     for _, el in ET.iterparse(io.BytesIO(raw), events=("end",)):
         if el.tag.rsplit("}", 1)[-1] != "file":
             continue
@@ -1167,13 +1203,18 @@ def nzb_problem(raw: bytes, local_size: int | None) -> str | None:
                 except ValueError:
                     pass
         total += n
-        if ".par2" not in (el.get("subject") or "").lower():
-            best = max(best, n)
-            data += n
+        subject = el.get("subject") or ""
+        if not _PAR2_SUBJECT.search(subject) and n > 0:
+            q = re.search(r'"([^"]+)"', subject)
+            files.append((_VOLUME_TAIL.sub("", (q.group(1) if q else subject).strip().lower()), n))
         el.clear()
     if total <= 0:
         return "zero_size"
-    if best <= 0 or not (size_in_ratio(best, local_size) or size_in_ratio(data, local_size)):
+    sets: dict[str, int] = {}
+    for key, n in files:
+        sets[key] = sets.get(key, 0) + n
+    if not files or not any(size_in_ratio(s, local_size)
+                            for s in (*(n for _, n in files), *sets.values(), sum(sets.values()))):
         return "size_out_of_ratio"
     return None
 
@@ -1725,6 +1766,11 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             # path (Release.fallback), so step 5 cannot pass on it: not worth a grab, an import
             # and a whole-file read
             exact = [] if only_fallback else list(_find_exact(found, name, local_size))
+            if not exact:
+                # the id search (tvdb, imdb) lists what the indexer filed under the id; a listing
+                # of the release itself may be filed under none. Ask by the release's own name
+                # (searches only: the listings are the exact candidates when named like it)
+                exact = _named_listings(indexers, name, local_size)
             loose = [] if exact or only_fallback else _find_loose(
                 found, name, identity(row), local_size, is_bad=getattr(indexers, "is_bad", None))
             if loose:
@@ -1746,7 +1792,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                     unsure = others = True  # an indexer could not be asked
                 if packs:
                     via = "pack"
-            if only_fallback and not packs:
+            if only_fallback and not packs and not exact:
                 # the row is where it was without the fallback
                 note_attempt("keep" if unsure else "reset")
                 if unsure:
@@ -1862,7 +1908,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
 
     # 2. import: one NZB, one import. A failed import is not followed by another tonight.
     try:
-        remote_path = importer.import_nzb(nzb_bytes, name)
+        remote_path = importer.import_nzb(nzb_bytes, name, want_size=local_size)
     except (ImportFailed, ImportTimeout, AltMountAuthError) as e:
         word = e.reason if isinstance(e, ImportFailed) else None
         tell = {"peek": peeked[0], **({"import_fail": word} if word else {})}

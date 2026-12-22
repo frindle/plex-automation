@@ -54,6 +54,14 @@ def test_find_media_picks_largest_file_in_folder(dav):
     assert r.find_media(MOVIE) == MOVIE
 
 
+def test_find_media_prefers_the_file_of_the_wanted_size(dav):
+    dav.files["/movies/Movie.2020/Other.mkv"] = os.urandom(len(DATA) * 2)  # the largest
+    r = reader(dav)
+    assert r.find_media("/movies/Movie.2020") == "/movies/Movie.2020/Other.mkv"
+    assert r.find_media("/movies/Movie.2020", len(DATA)) == MOVIE
+    assert r.find_media("/movies/Movie.2020", 12345) == "/movies/Movie.2020/Other.mkv"  # none of that size
+
+
 def test_env_config(monkeypatch, dav):
     monkeypatch.setenv("TIERFS_REMOTE_BASE", dav.url)
     monkeypatch.setenv("TIERFS_REMOTE_USER", "u")

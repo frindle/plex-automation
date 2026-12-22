@@ -115,7 +115,8 @@ def test_loose_ranks_same_title_before_obfuscated_then_by_size():
     found = rels((OBF, 1_030_000), ("Movie.2020.1080p.BluRay.x264-GRP", 1_100_000),
                  ("Movie.2020.1080p.BluRay-GRP-Obfuscated", 1_035_000), (OBF + "1", 1_029_000))
     got = [r.guid for r in q._find_loose(found, REL, IDENT, LOCAL, limit=10)]
-    assert got == ["g2", "g1", "g0", "g3"]
+    # g2 is the release's own name plus a re-poster's tag: the exact path takes it, not the loose
+    assert got == ["g1", "g0", "g3"]
 
 
 def test_loose_is_capped():
@@ -351,7 +352,7 @@ def test_size_refuted_loose_spends_no_read(tmp_path):
         assert r.steps["hash"]["refuted"] == "hash_mismatch"
         assert r.steps["hash"]["struck"] is True and r.steps["hash"]["via"] == "loose"
         assert (reads.n, r.read_bytes) == (0, 0)
-        assert "sha256" not in r.fields and w.nz.queries and len(w.nz.queries) == 1
+        assert "sha256" not in r.fields and w.nz.queries and len([x for x in w.nz.queries if x["t"] != "search"]) == 1
     finally:
         w.close()
 
@@ -430,7 +431,7 @@ def test_a_title_search_alone_is_no_reason_to_grab(tmp_path):
     show of 2019. Step 5 cannot pass on such a find, so nothing is grabbed or read."""
     w = ep_world(tmp_path)
     try:
-        w.nz.match = lambda qq: "tvdbid" not in qq
+        w.nz.match = lambda qq: "tvdbid" not in qq and qq["t"] != "search"  # nor does a name search find it
         reads = Reads()
         r = run_keeping_strikes(w, tmp_path, row={**w.row, **EP_ROW}, reads=reads)
         assert not r.ok and r.reasons == ["no_exact_nzb"]

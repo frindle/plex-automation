@@ -1131,7 +1131,9 @@ class NewznabClient:
                        imdb_id: str | None = None, tvdb_id: str | int | None = None,
                        season: int | None = None, episode: int | None = None,
                        air_date: str | None = None, absolute: int | None = None,
-                       limit: int = 100) -> list[Release]:
+                       limit: int = 100, query: str | None = None) -> list[Release]:
+        if query:  # a free-text search, no ids: what is filed under the name
+            return self._read_pages(ix, {"t": "search", "limit": limit, "extended": 1, "q": query}, limit)
         tv = season is not None or tvdb_id is not None or bool(air_date)
         dm = re.fullmatch(r"((?:19|20)\d{2})-(\d{2})-(\d{2})", (air_date or "").strip())
         if dm:
@@ -1252,6 +1254,11 @@ class NewznabClient:
                 raise IndexersUnavailable("every indexer is dropped, out of budget or rate limited")
             raise NewznabError("all indexers failed")
         return out
+
+    def search_name(self, name: str, enough=None) -> SearchResult:
+        """Search the indexers for the text ``name`` (a release name); ``enough`` as in ``search``.
+        Same failure rules as ``search``."""
+        return self.search(query=name, enough=enough)
 
     def _skipped(self, n: int, e: NewznabError) -> None:
         """Log an indexer a search skipped, once until its reason changes or it answers again.
