@@ -18,7 +18,8 @@ Environment (all read by the client constructors, none logged):
   TIERING_MAX_BG_READS                  whole-file remote reads per rolling 20 h (default: no cap), counted in
                                         TIERING_DB; background reads wait when it is spent (see bgreads.py)
   TIERING_QUALIFY_PAR2                  default 1: prove the upload's bytes by its PAR2 and read back only a few
-                                        sample chunks; 0: read the whole upload back for every file (qualify.py)
+                                        sample chunks; 0: no PAR2 proof, so every file goes the way
+                                        TIERING_QUALIFY_FULL_READ says (refused, or read back whole) (qualify.py)
   TIERING_QUALIFY_FULL_READ             default 0: a file the PAR2 cannot prove is refused (par2_unproven, nothing
                                         struck or downloaded); 1: read its whole upload back instead (qualify.py)
   ESCALATION_QUEUE_URL, ESCALATION_QUEUE_TOKEN, ESCALATION_REPO
