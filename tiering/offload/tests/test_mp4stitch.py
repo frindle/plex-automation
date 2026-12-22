@@ -917,6 +917,16 @@ def test_a_refinement_that_puts_a_frame_over_its_slot_is_dropped_for_the_pass_be
     assert all(b[4:6] in (b"\x65\x88", b"\x41\xc0") for b in out)
 
 
+def test_a_refinement_pass_whose_encode_fails_keeps_the_pass_before_it(tmp_path, monkeypatch):
+    def size_at(q):
+        if q < 24:
+            raise st.ToolError("qsvenc exited 1")
+        return 20
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, size_at)
+    assert rep["passes"] == 2 and rep["refined"] == 0 and rep["qp"] == [24, 24]
+    assert all(b[4:6] in (b"\x65\x88", b"\x41\xc0") for b in out)
+
+
 def test_refinement_is_off_when_the_gop_is_too_slow_for_the_real_time_floor(tmp_path, monkeypatch):
     _out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: 20, x=1e9)
     assert rep["passes"] == 1 and rep["refined"] == 0
@@ -1303,6 +1313,15 @@ def test_spools_in_memory_are_counted_before_they_are_written(tmp_path, monkeypa
     for p, h in ((a, ha), (b, hb), (c, hc)):
         m4._spool_close(p, h)
     assert m4._SPOOL["held"] == held0 and not os.path.exists(a)
+
+
+def test_a_spool_that_cannot_be_made_holds_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "_free", lambda p: 10 ** 9)
+    monkeypatch.setattr(m4.tempfile, "mkstemp", lambda **kw: (_ for _ in ()).throw(OSError("no inodes")))
+    held0 = m4._SPOOL["held"]
+    with pytest.raises(OSError):
+        m4._spool_open(SimpleNamespace(work=str(tmp_path)), 2000)
+    assert m4._SPOOL["held"] == held0
 
 
 def test_the_progress_line_gives_seconds_and_passes_a_gop():

@@ -1082,7 +1082,11 @@ def _spool_open(S, nbytes, shm_ok=True):
     with _SPOOL["lock"]:
         shm = shm_ok and nbytes * 2 + _SPOOL["held"] < _free("/dev/shm")
         _SPOOL["held"] += nbytes * shm
-        fd, path = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if shm else S.work)
+        try:
+            fd, path = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if shm else S.work)
+        except BaseException:  # nothing was made: nothing to hold
+            _SPOOL["held"] -= nbytes * shm
+            raise
     os.close(fd)
     return path, nbytes * shm
 
@@ -1197,32 +1201,38 @@ def _encode_gop(S, g, shared=None):
     try:
         while pas + 1 < HARD_PASSES:
             pas += 1
-            if qsv:
-                if not os.path.getsize(raw):
-                    t1 = time.monotonic()
-                    _spool(_dec_cmd(S, ss, nf, fps, pad, raw), raw, nf, fsz, base + ".err")
-                    t_dec += time.monotonic() - t1
-                with open(qpf, "w") as f:
-                    f.writelines(_qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey, off), pre))
-                t1 = time.monotonic()
-                _run_one(_qsvenc_cmd(S, qpf, es, *qsv, raw, fps), base + ".err")
-                t_enc += time.monotonic() - t1
-                if not keep:
-                    open(raw, "w").close()
-            else:
-                if gpu:
-                    enc = _enc_cmd_gpu(S, _sync_type_qp(qp, ty, frozen), es, bf, pyr)
-                else:
+            try:  # a refinement pass already has a fitting result in snap: a tool failing now must not lose it
+                if qsv:
+                    if not os.path.getsize(raw):
+                        t1 = time.monotonic()
+                        _spool(_dec_cmd(S, ss, nf, fps, pad, raw), raw, nf, fsz, base + ".err")
+                        t_dec += time.monotonic() - t1
                     with open(qpf, "w") as f:
-                        if pre:
-                            f.write("0 I 26\n" + "".join("%d P 26\n" % j for j in range(1, pre)))  # all P: no mini-GOP reaches into the GOP
-                        f.writelines("%d %s %d\n" % (pre + r, "i" if ty[r] == "I" and r != lead else ty[r], qp[r]) for r in range(n))
-                    enc = _enc_cmd(S, qpf, es, bf, lead, keyint, tight)
-                _run_pair(_dec_cmd(S, ss, nf, fps, pad), enc, n, frozen, grey, bps, base + ".err", pick, pre=pre)
-            with open(es, "rb") as f:
-                aus = _split_aus(f.read(), codec)
-            if len(aus) != pre + n:
-                raise sx.ToolError("%d access units from %d frames" % (len(aus), pre + n))
+                        f.writelines(_qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey, off), pre))
+                    t1 = time.monotonic()
+                    _run_one(_qsvenc_cmd(S, qpf, es, *qsv, raw, fps), base + ".err")
+                    t_enc += time.monotonic() - t1
+                    if not keep:
+                        open(raw, "w").close()
+                else:
+                    if gpu:
+                        enc = _enc_cmd_gpu(S, _sync_type_qp(qp, ty, frozen), es, bf, pyr)
+                    else:
+                        with open(qpf, "w") as f:
+                            if pre:
+                                f.write("0 I 26\n" + "".join("%d P 26\n" % j for j in range(1, pre)))  # all P: no mini-GOP reaches into the GOP
+                            f.writelines("%d %s %d\n" % (pre + r, "i" if ty[r] == "I" and r != lead else ty[r], qp[r]) for r in range(n))
+                        enc = _enc_cmd(S, qpf, es, bf, lead, keyint, tight)
+                    _run_pair(_dec_cmd(S, ss, nf, fps, pad), enc, n, frozen, grey, bps, base + ".err", pick, pre=pre)
+                with open(es, "rb") as f:
+                    aus = _split_aus(f.read(), codec)
+                if len(aus) != pre + n:
+                    raise sx.ToolError("%d access units from %d frames" % (len(aus), pre + n))
+            except sx.ToolError:  # _run_one turns a hang past RUN_S into one
+                if not snap:
+                    raise
+                pay, sizes, qp, dropped = snap
+                break
             if pre and qsv:  # the grey IDR's access unit is dropped, its sets kept for the GOP's IDR
                 aus = _radl_fix([(aus[0][0], aus[1][1], aus[1][2])] + aus[2:], [rank[i] for i in D], lead)
             if pas == 0 and gpu:  # no CPU decode to read the order back: the pictures' kinds
