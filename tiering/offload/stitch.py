@@ -3333,6 +3333,10 @@ def ffprobe_json(path, *args):
     return json.loads(run(["ffprobe", "-v", "error", *args, "-of", "json", path]).stdout or b"{}")
 
 
+MASTER_KEYS = ("green_x", "green_y", "blue_x", "blue_y", "red_x", "red_y", "white_point_x", "white_point_y",
+               "max_luminance", "min_luminance")
+
+
 def hdr_meta(path) -> dict:
     """mastering display / content light level of the first picture and whether Dolby Vision or HDR10+
     side data is present"""
@@ -3345,8 +3349,10 @@ def hdr_meta(path) -> dict:
 
             def fr_(k):
                 a, _, b = str(sd[k]).partition("/")
-                return float(a) / float(b or 1)
+                return float(a) / float(b or 1) if float(b or 1) else None  # "0/0": ffprobe's unset value
             if ty.startswith("Mastering display"):
+                if None in map(fr_, MASTER_KEYS):
+                    continue  # a value unset: no mastering display to carry, not a division by its zero
                 p = lambda k: round(fr_(k) * 50000)  # noqa: E731
                 lum = lambda k: round(fr_(k) * 10000)  # noqa: E731
                 out["master"] = "G(%d,%d)B(%d,%d)R(%d,%d)WP(%d,%d)L(%d,%d)" % (
@@ -3500,6 +3506,8 @@ def pool(x, k):
 def best_lag(a, b, maxlag):
     """a is compared with b[k:k+n] for k in 0..2*maxlag; returns (k - maxlag, normalised correlation)"""
     n = len(a)
+    if not n:  # the original's window decoded to nothing (a stretch the stub cannot serve): a read that may pass, not a bug
+        raise ToolError("no audio to match: the original's window decoded to nothing")
     ma = sum(a) / n
     a0 = [x - ma for x in a]
     na = math.sqrt(sum(x * x for x in a0))
@@ -5661,6 +5669,7 @@ def plan(a, rep, work):
     rvs = [s for s in rstreams if s.get("codec_type") == "video"]
     rv = rvs[0] if rvs else {}
     v.update(donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
+    lap("donor_fit")
     if mp2:
         from . import mpeg2
         v["m2"] = dict(mpeg2.stretch(orig, vcues, vtn, A, after_v, target), o=mpeg2.seq_header(vt["private"]))
@@ -5951,6 +5960,7 @@ def plan(a, rep, work):
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
     rep["unmatched"] = unmatched
+    lap("audio")
     xpatch = []  # (a further video track's picture at B, its BLA byte patches)
     vts = [x for x in otr if x["type"] == 1]
     if len(vts) > 1 and long_gap:
@@ -6094,6 +6104,7 @@ def plan(a, rep, work):
                 v["preset"] = None
                 strat[vtn]["notes"].append("encoded by %s" % unshared)
             enc = v["enc"]
+            lap("sps")
         if og_i:
             pid, og, xkey = og_setup(v, pv, h264c, og_i, repl, r_start, tmp, N, kidx[-1], strat[vtn]["notes"])
             v["og"], sps_shared, ps_est = og, True, 40
