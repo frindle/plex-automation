@@ -2023,7 +2023,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
         return fail("hash", "no_lib_path")
     # a chunk that stays wrong is checked against the articles themselves
     cfgs = [c.cfg for c in (stat_primary, stat_secondary) if isinstance(getattr(c, "cfg", None), ProviderCfg)]
-    usenet = UsenetFile(nzb_bytes, cfgs[0], local_size_of(lib_path), alts=cfgs[1:]) if cfgs and nzb_bytes else None
+    usenet = UsenetFile(nzb_bytes, cfgs[0], local_size_of(lib_path), alts=cfgs[1:],
+                         gated=True) if cfgs and nzb_bytes else None
     path, why, plan, local, only = "full", None, None, None, None
     try:
         if not par2:
@@ -2037,6 +2038,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                 why = str(e)
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
+            usenet.release()  # the local read below is long and needs no link
         if not plan and not full_read:  # before L is read: no proof, no download
             return fail("hash", "par2_unproven", path="full", why=why)
         if plan:

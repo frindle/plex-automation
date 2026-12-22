@@ -227,14 +227,29 @@ def rar_head(data: bytes) -> dict:
 DOWN_HOLD = 300.0
 
 
+_GATES: dict = {}
+_GATES_MU = threading.Lock()
+
+
+def _gate(cfg: ProviderCfg) -> threading.Semaphore:
+    """The process-wide one-connection limit of a provider, for gated files (the demote side)."""
+    with _GATES_MU:
+        return _GATES.setdefault((cfg.host, cfg.port, cfg.user), threading.Semaphore(1))
+
+
 class UsenetFile:
     """``read(off, n)`` -> the posted file's bytes at [off, off + n), from one provider
     connection (opened on first use, shared by threads under a lock). Raises CannotTell
     when it cannot answer."""
 
-    def __init__(self, nzb_bytes: bytes, cfg: ProviderCfg, size: int, conn_factory=_Conn, alts=()):
+    def __init__(self, nzb_bytes: bytes, cfg: ProviderCfg, size: int, conn_factory=_Conn, alts=(),
+                 gated=False):
         """``alts``: other providers, asked for an article the first lacks or holds damaged: the
-        range is whatever the providers hold between them, as AltMount reads it."""
+        range is whatever the providers hold between them, as AltMount reads it.
+        ``gated``: the file's open connection counts against a process-wide limit of one per
+        provider, so several qualifies at once open no more than one does (promotes are not gated)."""
+        self.gated = gated
+        self.held: list = [False] * (1 + len(alts))  # per provider: this file holds its gate
         self.nzb_bytes, self.size = nzb_bytes, size
         self.cfgs = (cfg, *alts)
         self.conn_factory = conn_factory
@@ -263,8 +278,16 @@ class UsenetFile:
     def _body_once(self, i: int, mid: str) -> list[bytes]:
         for attempt in range(2):  # a dropped link gets one fresh connection
             if self.conns[i] is None:
-                c = self.conn_factory(self.cfgs[i])
-                c.open()
+                if self.gated:
+                    self._drop()  # holds one gate at a time: two files cannot wait on each other's
+                    _gate(self.cfgs[i]).acquire()
+                    self.held[i] = True
+                try:
+                    c = self.conn_factory(self.cfgs[i])
+                    c.open()
+                except BaseException:
+                    self._release(i)
+                    raise
                 self.conns[i] = c
             try:
                 lines = self.conns[i].body(mid)
@@ -300,11 +323,19 @@ class UsenetFile:
             raise down
         raise ArticleMissing("article not on any provider")
 
+    def _release(self, i: int):
+        if self.held[i]:
+            self.held[i] = False
+            _gate(self.cfgs[i]).release()
+
     def _drop(self, i: int | None = None):
         for k in range(len(self.conns)) if i is None else (i,):
-            if self.conns[k] is not None:
-                self.conns[k].close()
-                self.conns[k] = None
+            try:
+                if self.conns[k] is not None:
+                    self.conns[k].close()
+                    self.conns[k] = None
+            finally:
+                self._release(k)
 
     def _find(self):
         entries = nzb_entries(self.nzb_bytes)
@@ -515,6 +546,11 @@ class UsenetFile:
                 return out
             except NntpUnavailable as e:
                 raise CannotTell(f"provider {e.kind}") from None
+
+    def release(self):
+        """Close the connections (reopened on the next read): a long local read holds no gate."""
+        with self.mu:
+            self._drop()
 
     def close(self):
         with self.mu:

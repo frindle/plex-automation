@@ -249,6 +249,7 @@ class Config:
     stub_roots: str = ""
     apply: bool = False
     promote_concurrency: int = 2
+    demote_concurrency: int = 1  # demotes at once, at most one per array disk
     window: tuple = (120, 360)
     demote_bytes_per_night: int = 200 * GB
     path_map: list = field(default_factory=list)
@@ -340,6 +341,7 @@ class Config:
             stub_roots=stub_roots,
             apply=apply,
             promote_concurrency=max(1, int(e.get("TIERING_PROMOTE_CONCURRENCY") or 2)),
+            demote_concurrency=max(1, int(e.get("TIERING_DEMOTE_CONCURRENCY") or 1)),
             window=parse_window(e.get("TIERING_DEMOTE_WINDOW") or "02:00-06:00"),
             demote_bytes_per_night=int(float(e.get("TIERING_DEMOTE_GB_PER_NIGHT") or 200) * GB),
             path_map=path_map,
@@ -1205,7 +1207,11 @@ class Runner:
         self.demote_todo: deque = deque()
         self.promote_running: set = set()
         self.promote_workers = 0
-        self.demote_worker = False
+        self.demote_workers = 0
+        self.demote_cv = threading.Condition(self.mu)  # a demote ended or the queue changed
+        self.demote_busy: set = set()  # disk keys with a demote running
+        self.demote_reserved: dict = {}  # id -> size of a started demote, counted against the night's cap
+        self._start_mu = threading.Lock()  # one worker at a time checks the cap and reserves
         self.threads: list = []
         self._threads_mu = threading.Lock()  # _spawn runs on several threads (the lost pass starts a restore)
         self._rows: dict = {}
@@ -1553,10 +1559,11 @@ class Runner:
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
 
-    def _demote_block(self, now, promotes_planned: bool = False) -> str:
+    def _demote_block(self, now, promotes_planned: bool = False, own=None) -> str:
         """Why demotes may not run right now, or "" when they may. promotes_planned:
         this pass planned a promote, which blocks its demotes even when the promote
-        has already finished by the time this is asked."""
+        has already finished by the time this is asked. own: a running demote's id, whose
+        reservation is not counted against itself."""
         if night_start(now, self.cfg.window) is None:
             return "outside the demote window"
         if not self.complete:
@@ -1571,7 +1578,7 @@ class Runner:
         # a test row's promote (its test plays and watches it) never holds the night's demotes
         if promotes_planned or any(not _test_row(i) for i in (*self.promote_todo, *self.promote_running)):
             return "a promote is pending"
-        if n["bytes"] >= self.cfg.demote_bytes_per_night:
+        if n["bytes"] + self._reserved(own) >= self.cfg.demote_bytes_per_night:
             return "the night's byte cap is reached"
         if self._weekly_due(now):
             return "the weekly check has not finished"
@@ -4873,32 +4880,85 @@ class Runner:
             self._kv_set(db, "flagged", sorted(self.flagged))
 
     def _spawn_demote_worker(self):
+        with self.demote_cv:
+            n = min(self.cfg.demote_concurrency, len(self.demote_todo)) - self.demote_workers
+            self.demote_workers += max(0, n)
+            self.demote_cv.notify_all()
+        for _ in range(max(0, n)):
+            self._spawn(self._demote_worker)
+
+    def _reserved(self, skip=None) -> int:
+        """Bytes of the demotes started and not yet ended (their own count in n["bytes"] only at the end)."""
         with self.mu:
-            if self.demote_worker or not self.demote_todo:
-                return
-            self.demote_worker = True
-        self._spawn(self._demote_worker)
+            return sum(v for k, v in self.demote_reserved.items() if k != skip)
+
+    def _demote_key(self, id):
+        """What a demote of the row reads from: its file's st_dev, "?" when the disk is unknown."""
+        if self.cfg.demote_concurrency <= 1:
+            return 0  # one worker: no two can meet
+        try:
+            return os.stat(self.disk[id]).st_dev
+        except (KeyError, OSError, TypeError):
+            return "?"
+
+    def _demote_take(self):
+        """The first queued id whose disk has no demote running, as (id, disk key) with the disk
+        marked busy; waits while every queued disk is busy; None when the queue is empty or stopped."""
+        while not self.stop.is_set():
+            with self.mu:
+                ids = list(self.demote_todo)
+            if not ids:
+                return None
+            keys = {i: self._demote_key(i) for i in ids}  # stats outside the lock
+            with self.demote_cv:
+                seen_all = True
+                for id in self.demote_todo:
+                    if id not in keys:
+                        seen_all = False  # queued meanwhile: look again with its key
+                        break
+                    if keys[id] not in self.demote_busy:
+                        self.demote_todo.remove(id)
+                        self.demote_busy.add(keys[id])
+                        return id, keys[id]
+                if seen_all and self.demote_todo:
+                    self.demote_cv.wait(1.0)
+        return None
 
     def _demote_worker(self):
         try:
             db = self._open()
-            while not self.stop.is_set():
-                with self.mu:
-                    if not self.demote_todo:
-                        return
-                    id = self.demote_todo.popleft()
-                self._yield_to_watched()
-                now = self.clock()
-                block = self._demote_block(now)
-                if block:
-                    log.info("demotes stopped: %s", block)
+            while True:
+                took = self._demote_take()
+                if took is None:
                     return
-                self._demote_one(db, id, now)
+                id, key = took
+                try:
+                    self._yield_to_watched()
+                    now = self.clock()
+                    with self._start_mu:  # the cap check and the reservation are one step
+                        block = self._demote_block(now)
+                        if not block:
+                            size = int((self.state.get(db, id) or {}).get("size") or 0)
+                            with self.mu:
+                                self.demote_reserved[id] = size
+                    if block:
+                        log.info("demotes stopped: %s", block)
+                        return
+                    try:
+                        self._demote_one(db, id, now)
+                    finally:
+                        with self.mu:
+                            self.demote_reserved.pop(id, None)
+                finally:
+                    with self.demote_cv:
+                        self.demote_busy.discard(key)
+                        self.demote_cv.notify_all()
         except Exception as e:
             log.error("demote worker raised %s: %s", type(e).__name__, e)
         finally:
-            with self.mu:
-                self.demote_worker = False
+            with self.demote_cv:
+                self.demote_workers -= 1
+                self.demote_cv.notify_all()
 
     def _demote_one(self, db, id, now):
         with self.mu:
@@ -5036,7 +5096,7 @@ class Runner:
         if disk is None:
             log.info("demote %s skipped: no single disk path", id)
             return
-        if n["bytes"] + size > cfg.demote_bytes_per_night:
+        if n["bytes"] + size + self._reserved(id) > cfg.demote_bytes_per_night:
             log.info("demote %s skipped: would pass the night's cap", id)
             return
         head_frac = None
@@ -5159,7 +5219,7 @@ class Runner:
             if hs.get("path"):  # which proof ran (par2, par2-rar, full) and why a fallback: the morning report counts them
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
             row = st.get(db, id)
-            block = self._demote_block(self.clock())  # qualify takes a while
+            block = self._demote_block(self.clock(), own=id)  # qualify takes a while
             if block or row.get("rating_key") in self.desired_rks:
                 log.info("demote %s dropped after qualify: %s", id, block or "wanted again")
                 return
