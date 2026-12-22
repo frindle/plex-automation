@@ -1785,7 +1785,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             # path (Release.fallback), so step 5 cannot pass on it: not worth a grab, an import
             # and a whole-file read
             exact = [] if only_fallback else list(_find_exact(found, name, local_size))
-            if not exact:
+            if not exact and not only_fallback:
                 # the id search (tvdb, imdb) lists what the indexer filed under the id; a listing
                 # of the release itself may be filed under none. Ask by the release's own name
                 # (searches only: the listings are the exact candidates when named like it)
@@ -1811,7 +1811,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     unsure = others = True  # an indexer could not be asked
                 if packs:
                     via = "pack"
-            if only_fallback and not packs and not exact:
+            if only_fallback and not packs:
                 # the row is where it was without the fallback
                 note_attempt("keep" if unsure else "reset")
                 if unsure:
