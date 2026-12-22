@@ -128,7 +128,7 @@ def qualify_from_env(env=None):
         return qualify.qualify(row, reader=c.reader, importer=c.importer, indexers=c.indexers,
                                stat_primary=c.stat_primary, stat_secondary=c.stat_secondary,
                                archive_dir=c.archive, reads=read_counter(e), uses_path=uses_path,
-                               par2=e.get("TIERING_QUALIFY_PAR2", "1").strip() != "0")
+                               par2=e.get("TIERING_QUALIFY_PAR2", "1").strip().lower() not in ("0", "false", "no", "off"))
     return run
 
 

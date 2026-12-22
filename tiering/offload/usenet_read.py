@@ -27,6 +27,7 @@ from .nntp_stat import NntpUnavailable, ProviderCfg, _Conn
 RAR5_SIG = b"Rar!\x1a\x07\x01\x00"
 MAX_VOLUMES = 127  # shortcut: a bigger set has a 2-byte volume-number vint, parse it when one shows up
 
+RAR_TAIL_MAX = 1 << 20  # bytes after L in a volume we fetch to rebuild it: an end header, not other files
 PAR2_MAX_PARTS = 64  # articles of a par2 index (~45 MB): a bigger one is not an index
 MAX_FILES_PROBED = 3  # NZB files (largest first) whose first part is fetched to find L
 _T = bytes((i - 42) & 0xFF for i in range(256))
@@ -383,11 +384,17 @@ class UsenetFile:
         with self.mu:
             try:
                 if self.vols is None:
-                    self._find_rar(nzb_entries(self.nzb_bytes))
+                    try:
+                        self._find_rar(nzb_entries(self.nzb_bytes))
+                    except CannotTell as e:
+                        self.vols, self.failed = None, str(e)  # as read(): no file to read
+                        raise
                 out = []
                 for v in range(len(self.vols)):
                     start, off, ln = self._span(v)
                     ids, p, vsize, *_ = self._volume(v)
+                    if vsize - off - ln > RAR_TAIL_MAX:
+                        raise CannotTell("rar volume holds more after the file")
                     head = self._first(ids[0])[1][:off]
                     self.first.pop(ids[0], None)  # not kept: a long set would hold every first part
                     k0, tail = (off + ln) // p, bytearray()

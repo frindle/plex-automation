@@ -1970,13 +1970,10 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
             fields["sha256"] = local
             read[0] = max(0, local_size or 0)  # counted as ever: L is read in full whichever path runs
             if verdict == "mismatch":
-                # the PAR2 describes this file (length, first 16 KiB) and L's bytes differ from it
-                if grabbed is not None:
-                    _strike(indexers, scoped(grabbed), refuted_ttl, "hash_mismatch")
-                return refuted("hash", "hash_mismatch", kind="par2", path=plan["kind"],
-                               **({"struck": True} if grabbed is not None else {}),
-                               **({"via": via} if via else {}))
-            if verdict == "ok":
+                # L differs from what the PAR2 describes: L may be the damaged one (a zero-filled
+                # hole), which only the full read tells apart from a bad upload
+                path, why = plan["kind"], "par2 mismatch"
+            elif verdict == "ok":
                 path = plan["kind"]
                 only = sample_offsets(row.get("id") or name, local_size_of(lib_path))
             else:

@@ -12,6 +12,7 @@ from test_qualify import REL, World
 from test_usenet_read import nzb_of, post, rar_volume
 from tiering.offload import altmount as am
 from tiering.offload import par2
+from tiering.offload import usenet_read as ur
 from tiering.offload import qualify as q
 
 CH = 4096
@@ -22,9 +23,14 @@ VOL_IDS = ["pv0@t", "pv1@t"]  # recovery volume: named in the NZB, never fetched
 PATH = f"/movies/{REL}/{REL}.mkv"
 
 
+# the public format's literals, not the parser's constants: a wrong constant must fail here
+MAGIC, MAIN, DESC, IFSC = b"PAR2\0PKT", b"PAR 2.0\0Main\0\0\0\0", b"PAR 2.0\0FileDesc", b"PAR 2.0\0IFSC\0\0\0\0"
+CREATOR = b"PAR 2.0\0Creator\0"
+
+
 def packet(typ: bytes, body: bytes, set_id: bytes) -> bytes:
     rest = set_id + typ + body
-    return par2.MAGIC + struct.pack("<Q", 64 + len(body)) + hashlib.md5(rest).digest() + rest
+    return MAGIC + struct.pack("<Q", 64 + len(body)) + hashlib.md5(rest).digest() + rest
 
 
 def build_par2(files, slice_size=SLICE, bad_md5=False) -> bytes:
@@ -43,11 +49,11 @@ def build_par2(files, slice_size=SLICE, bad_md5=False) -> bytes:
         sums.append((fid, ifsc))
     main = struct.pack("<QI", slice_size, len(ids)) + b"".join(ids)
     sid = hashlib.md5(main).digest()
-    out = packet(par2.T_MAIN, main, sid)
+    out = packet(MAIN, main, sid)
     for fid, d in descs:
-        out += packet(par2.T_DESC, fid + d, sid)
+        out += packet(DESC, fid + d, sid)
     for fid, i in sums:
-        out += packet(par2.T_IFSC, fid + i, sid)
+        out += packet(IFSC, fid + i, sid)
     if bad_md5:
         b = bytearray(out)
         b[20] ^= 1  # the first packet's own MD5
@@ -136,10 +142,72 @@ def test_a_one_byte_difference_in_l_is_hash_mismatch(tmp_path, monkeypatch, remo
         r = w.run()
         assert not r.ok and r.reasons == ["hash_mismatch"]
         h = r.steps["hash"]
-        assert h["kind"] == "par2" and h["path"] == "par2" and remote_bytes == []
+        assert h["path"] == "par2" and h["why"] == "par2 mismatch" and h["struck"]
+        assert sum(remote_bytes) >= SIZE  # the full read confirms before a listing is struck
         assert r.read_bytes == SIZE
     finally:
         w.close()
+
+
+def test_a_hole_in_l_is_local_damaged_and_strikes_nothing(tmp_path, monkeypatch):
+    w = make(tmp_path, monkeypatch)
+    post(w.prim, w.content, [f"s{i}@t" for i in range(40)])  # the articles say what L should hold
+    post(w.prim, b"v" * 1000, VOL_IDS)  # the recovery volume is probed for the media file's size
+    monkeypatch.setattr(q, "HOLE_MIN", 1000)  # random bytes are zero here and there: not a whole 4096
+    try:
+        bad = bytearray(w.content)
+        bad[69_632:81_920] = b"\0" * 12_288  # whole chunks  # a lost article zero-filled in L, upload holds data
+        w.lib.write_bytes(bytes(bad))
+        r = w.run()
+        assert not r.ok and r.reasons == ["local_damaged"]
+        h = r.steps["hash"]
+        assert h["path"] == "par2" and h["why"] == "par2 mismatch" and "struck" not in h
+    finally:
+        w.close()
+
+
+def test_creator_and_unknown_packets_are_skipped_and_names_may_be_padded():
+    data = os.urandom(30_000)
+    raw = build_par2([("a.bin", data)])
+    sid = raw[32:48]
+    extra = packet(CREATOR, b"par2cmdline\0\0\0\0\0", sid) + packet(b"PAR 2.0\0Unknown\0", b"abcd", sid)
+    ss, descs = par2.parse(extra + raw)
+    assert ss == SLICE and descs[0].name == b"a.bin"
+
+
+def test_conflicting_duplicate_packets_are_rejected():
+    data = os.urandom(30_000)
+    raw = build_par2([("a.bin", data)])
+    sid = raw[32:48]
+    off, packets = 0, []
+    while off < len(raw):
+        n = struct.unpack_from("<Q", raw, off + 8)[0]
+        packets.append(raw[off:off + n])
+        off += n
+    desc, ifsc = packets[1], packets[2]
+    par2.parse(raw + desc + ifsc)  # identical repeats are fine
+    body = bytearray(desc[64:])
+    body[16] ^= 1  # another full MD5 under the same file id
+    with pytest.raises(par2.Par2Error, match="conflicting"):
+        par2.parse(raw + packet(DESC, bytes(body), sid))
+    body = bytearray(ifsc[64:])
+    body[20] ^= 1
+    with pytest.raises(par2.Par2Error, match="conflicting"):
+        par2.parse(raw + packet(IFSC, bytes(body), sid))
+
+
+@pytest.mark.parametrize("v,on", [("0", False), ("false", False), (" No ", False), ("OFF", False),
+                                  ("1", True), ("", True), ("yes", True)])
+def test_the_kill_switch_forms(monkeypatch, v, on):
+    from tiering.offload import wiring
+    seen = {}
+    monkeypatch.setattr(wiring, "clients", lambda e: type("C", (), {
+        "reader": 0, "importer": 0, "indexers": 0, "stat_primary": 0, "stat_secondary": 0,
+        "archive": 0})())
+    monkeypatch.setattr(wiring, "read_counter", lambda e: None)
+    monkeypatch.setattr(q, "qualify", lambda row, **kw: seen.setdefault("par2", kw["par2"]))
+    wiring.qualify_from_env({"TIERING_QUALIFY_PAR2": v})({})
+    assert seen["par2"] is on
 
 
 def test_a_corrupt_packet_md5_falls_back_to_the_full_read(tmp_path, monkeypatch, remote_bytes):
@@ -242,15 +310,15 @@ def test_the_kill_switch_reads_everything(tmp_path, monkeypatch, remote_bytes):
 PIECES = [30_000, 30_000, 30_000, 30_007]
 
 
-def rar_world(tmp_path, monkeypatch, bump=None, par=True, **kw):
+def rar_world(tmp_path, monkeypatch, bump=None, par=True, pieces=PIECES, junk=b"", **kw):
     """A stored RAR5 set whose volumes the par2 describes; L is the file inside."""
     cap = {}
 
     def nzb(w, content):
         vols, at = [], 0
-        for j, n in enumerate(PIECES, 1):
-            vols.append((f"x.part{j:02d}.rar", rar_volume(j, len(PIECES), len(content),
-                                                          content[at:at + n], **kw)))
+        for j, n in enumerate(pieces, 1):
+            vols.append((f"x.part{j:02d}.rar", rar_volume(j, len(pieces), len(content),
+                                                          content[at:at + n], **kw) + junk))
             at += n
         files, ids = [], []
         for name, vol in vols:
@@ -310,5 +378,36 @@ def test_a_compressed_rar_set_falls_back(tmp_path, monkeypatch, remote_bytes):
         r = w.run()
         # the nzb is rejected or read in full: never proven by par2
         assert r.steps.get("hash", {}).get("path", "full") == "full"
+    finally:
+        w.close()
+
+
+def test_a_rar_volume_with_much_after_the_file_is_not_fetched_for_a_proof(tmp_path, monkeypatch,
+                                                                        remote_bytes):
+    monkeypatch.setattr(ur, "RAR_TAIL_MAX", 1_000)  # a real set's bound is 1 MiB; the test NZB must stay near L's size
+    w = rar_world(tmp_path, monkeypatch, pieces=[SIZE], junk=os.urandom(8_000))
+    try:
+        r = w.run()
+        assert r.ok, r.steps
+        h = r.steps["hash"]
+        assert h["path"] == "full" and "after the file" in h["why"] and sum(remote_bytes) == SIZE
+    finally:
+        w.close()
+
+
+def test_a_failed_rar_probe_leaves_the_full_read_able_to_say_why(tmp_path, monkeypatch):
+    w = rar_world(tmp_path, monkeypatch, method=3)
+    real = am.WebDavReader.read_range
+    seen = []
+
+    def read_range(self, path, off, n):
+        b = real(self, path, off, n)
+        seen.append(off)
+        return b"\0" * len(b) if len(seen) == 1 else b
+    monkeypatch.setattr(am.WebDavReader, "read_range", read_range)
+    try:
+        r = w.run()
+        h = r.steps.get("hash", {})
+        assert h.get("usenet_why") != "error", h
     finally:
         w.close()

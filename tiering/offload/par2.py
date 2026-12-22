@@ -58,11 +58,15 @@ def parse(data: bytes) -> tuple[int, list[FileDesc]]:
             length, name = struct.unpack_from("<Q", body, 48)[0], body[56:].rstrip(b"\0")
             if hashlib.md5(md16k + body[48:56] + name).digest() != fid:
                 raise Par2Error("file id")
-            descs[fid] = FileDesc(md5, md16k, length, name)
+            d = FileDesc(md5, md16k, length, name)
+            if descs.setdefault(fid, d) != d:  # the id does not cover the full MD5
+                raise Par2Error("conflicting packets")
         elif typ == T_IFSC:
             if len(body) < 16 or (len(body) - 16) % 20:
                 raise Par2Error("short ifsc")
-            ifsc[body[:16]] = [body[i:i + 16] for i in range(16, len(body), 20)]
+            sums = [body[i:i + 16] for i in range(16, len(body), 20)]
+            if ifsc.setdefault(body[:16], sums) != sums:
+                raise Par2Error("conflicting packets")
         pos += n
     if len(mains) != 1 or len(set_ids) != 1:
         raise Par2Error("no single main packet")
