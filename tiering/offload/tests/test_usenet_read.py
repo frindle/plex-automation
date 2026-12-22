@@ -102,6 +102,19 @@ def test_ranges_across_parts_come_back_from_the_provider(srv):
     assert srv.connections == 1  # one connection, kept open
 
 
+def test_a_read_after_close_opens_no_new_link(srv):
+    data = os.urandom(50_000)
+    ids = [f"m{i}@t" for i in range(7)]
+    post(srv, data, ids)
+    srv.bodies["par@t"] = yenc(b"p" * 300, 1, 1, 1, 300)
+    u = ur.UsenetFile(nzb_of(("x.par2", ["par@t"], 400), ("x.mkv", ids, 9000)), srv.cfg(), len(data))
+    assert u.read(0, 10) == data[:10]
+    u.close()  # a straight read still out when the promote ends gets no answer, and leaves no link open
+    with pytest.raises(ur.CannotTell):
+        u.read(0, 10)
+    assert srv.connections == 1
+
+
 def test_the_right_file_is_found_by_its_yenc_size(srv):
     data, other = os.urandom(20_000), os.urandom(30_000)
     a, b = [f"a{i}@t" for i in range(4)], [f"b{i}@t" for i in range(4)]

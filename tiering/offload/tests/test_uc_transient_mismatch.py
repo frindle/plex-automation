@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import time
+import types
 
 import pytest
 
@@ -95,10 +96,11 @@ class SlowArticles(Reader):
 
     def __init__(self, arts):
         super().__init__(99)
-        self.arts, self.asked, self.go = arts, 0, threading.Event()
+        self.arts, self.asked, self.go, self.asked_ev = arts, 0, threading.Event(), threading.Event()
 
     def read_articles(self, path, off, n):
         self.asked += 1
+        self.asked_ev.set()
         self.go.wait(10)
         return self.arts
 
@@ -112,7 +114,8 @@ def test_a_watched_wrong_read_does_not_wait_on_its_articles_and_asks_one_at_a_ti
     try:
         with pytest.raises(ops.ChunkMismatch):
             ops._fetch_chunk(r, "/x", 0, 64, d, 30.0, quick=lambda: True)
-        assert time.monotonic() - t0 < 2 and r.reads == 2 and r.asked == 1
+        assert time.monotonic() - t0 < 2 and r.reads == 2
+        assert r.asked_ev.wait(5) and r.asked == 1
         with pytest.raises(ops.ChunkMismatch):  # the first one's read is still out: not asked again
             ops._fetch_chunk(r, "/x", 64, 64, d, 30.0, quick=lambda: True)
         assert r.asked == 1
@@ -135,6 +138,52 @@ def test_articles_back_after_the_pause_still_settle_the_last_wrong_read(monkeypa
     from tiering.offload import ops
     monkeypatch.setattr(ops, "QUICK_PAUSES", (0.1,))
     r = SlowArticles(GOOD)
-    monkeypatch.setattr(ops, "_sleep", lambda s: (r.go.set(), time.sleep(0.3)))
+
+    def answered(_s):  # in the pause the articles answer, after the wait for them ended
+        r.go.set()
+        for _ in range(500):
+            if (id(r), "/x") not in ops._ARTS_OUT:  # dropped after the answer is set
+                break
+            time.sleep(0.01)
+    monkeypatch.setattr(ops, "_sleep", answered)
     assert ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 30.0, quick=lambda: True) == GOOD
     assert r.reads == 2 and r.asked == 1
+
+
+def test_a_cancelled_promote_is_not_held_by_the_wait_for_its_articles(monkeypatch):
+    from tiering.offload import ops
+    monkeypatch.setattr(ops, "QUICK_PAUSES", (5.0,))
+    r, abort = SlowArticles(GOOD), threading.Event()
+    threading.Timer(0.2, abort.set).start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(ops._Aborted):
+            ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 30.0, abort=abort, quick=lambda: True)
+        assert time.monotonic() - t0 < 2
+    finally:
+        r.go.set()
+
+
+def test_no_thread_for_the_articles_leaves_the_copy_unblocked(monkeypatch):
+    from tiering.offload import ops
+
+    class NoThread:
+        def __init__(self, **kw):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(ops, "threading", types.SimpleNamespace(Thread=NoThread))
+    r = SlowArticles(GOOD)
+    assert ops._articles_soon(r, "/x", 0, 64) is None
+    assert (id(r), "/x") not in ops._ARTS_OUT
+
+
+def test_a_watched_wrong_read_with_its_time_up_asks_its_articles_at_once(monkeypatch):
+    from tiering.offload import ops
+    monkeypatch.setattr(ops, "QUICK_PAUSES", (5.0,))
+    monkeypatch.setattr(ops, "_sleep", lambda s: None)
+    r = SlowArticles(GOOD)
+    r.go.set()
+    assert ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 1e-6, quick=lambda: True) == GOOD
+    assert r.reads == 1 and r.asked == 1

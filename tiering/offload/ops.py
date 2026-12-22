@@ -2276,20 +2276,23 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
         if _is_torrent(remote_path):
             raise ChunkMismatch(off)  # its pieces were checked: other bytes mean another file, no re-read helps
         q = quick is not None and quick()
-        if bad == 1 and q:
+        pauses = QUICK_PAUSES if q else mismatch_pauses
+        if bad == 1 and q and pauses and not (_mono() - started >= retry_s > 0):
             # a player waits: its articles are asked beside the re-read, not before it (12-22 f3e s3: the
             # answer took 36 s, the six chunks out each waiting behind the one before on its provider link)
             arts = _articles_soon(reader, remote_path, off, n)
         elif bad == 1 and (got := _from_articles(reader, remote_path, off, n)) is not None:
-            return _from_its_articles(got, digest, off)
-        pauses = QUICK_PAUSES if q else mismatch_pauses
+            return _from_its_articles(got, digest, off)  # no re-read left to ask them beside: asked now
         used_up = bad > len(pauses) or _mono() - started >= retry_s > 0  # the re-reads, or this copy's time
         pause = 0.0 if used_up else pauses[bad - 1]
         if retry_s > 0:
             pause = max(0.0, min(pause, retry_s - (_mono() - started)))  # never past this copy's time
         if arts is not None:  # its answer, if back within the pause (at the last wrong read: if back already)
             t0 = _mono()
-            _wait_futures([arts], timeout=pause)
+            for _ in range(int(pause * 10) + 1):  # in 0.1 s slices: a cancelled promote or a twin switch is not held
+                if arts.done() or (abort is not None and abort.is_set()):
+                    break
+                _wait_futures([arts], timeout=min(0.1, pause))
             if arts.done():
                 got, arts = arts.result(), None
                 if got is not None:
@@ -2338,7 +2341,12 @@ def _articles_soon(reader, remote_path, off, n):
         finally:
             with _ARTS_MU:
                 _ARTS_OUT.discard(key)
-    threading.Thread(target=run, name="promote-articles", daemon=True).start()
+    try:
+        threading.Thread(target=run, name="promote-articles", daemon=True).start()
+    except (RuntimeError, MemoryError):  # no thread to be had: no straight read now, and this copy is not left blocked
+        with _ARTS_MU:
+            _ARTS_OUT.discard(key)
+        return None
     return fut
 
 

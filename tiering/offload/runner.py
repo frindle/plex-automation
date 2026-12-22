@@ -969,8 +969,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         try:
             res = ops.promote(db, row["id"], rd,
                               apply=apply, manifest_dir=cfg.manifests, path_map=cfg.path_map, **kw)
-        finally:
-            arts.close()
+        finally:  # in a thread: a straight read still out (ops._articles_soon) ends first, and the promote does not wait for it
+            threading.Thread(target=arts.close, name="promote-articles-close", daemon=True).start()
         if rescue is not None and res.ok:
             rescue.release(db)
         return res

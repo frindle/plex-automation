@@ -519,3 +519,4 @@ class UsenetFile:
     def close(self):
         with self.mu:
             self._drop()
+            self.failed = self.failed or "closed"  # a read still out (a straight read beside a re-read) opens no new link
