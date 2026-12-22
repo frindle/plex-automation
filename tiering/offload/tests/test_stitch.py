@@ -1445,9 +1445,9 @@ def test_a_single_encode_chunk_encodes_each_run_at_its_own_rate(tmp_path, monkey
     assert [x["rate"] for x in per] == [asked[0][0], asked[0][0], asked[1][0]]
 
 
-def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3):
-    """build_chunk of n 100 kB intervals with equal rooms (one run); size_at(encode number, interval) is a
-    frame's size there. Returns (bps of each encode asked, per-interval report)"""
+def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3, tight=None):
+    """build_chunk of n 100 kB intervals with equal rooms (one run, unless tight splits them); size_at(encode
+    number, interval) is a frame's size there. Returns (bps of each encode asked, per-interval report)"""
     from fractions import Fraction
     from types import SimpleNamespace
     asked = []
@@ -1463,7 +1463,7 @@ def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3):
         kidx=[25 * k for k in range(n)], N=25 * n, fps=Fraction(25), target=target, aux_by=[[] for _ in ivs],
         placed_v=[], v={"enc": enc}, repl="r", tmp=lambda name: str(tmp_path / name),
         timed=lambda c: asked.append(c[1]), v_start=lambda k: k / 25, ps_est=0, fb=0, pid=None,
-        secs=lambda t: t / 1000, tight=[100_000] * n)
+        secs=lambda t: t / 1000, tight=tight or [100_000] * n)
     return asked, st.build_chunk(S, 0)[2]
 
 
@@ -1479,6 +1479,18 @@ def test_a_thin_quick_sync_run_is_encoded_again_richer_and_the_intervals_that_fi
     assert len(asked) == 2 and asked[1] == pytest.approx(1.8 * asked[0])
     assert [x["fill"] for x in per] == [1, 0, 1] and [x["retries"] for x in per] == [0, 0, 0]
     assert [x["rate"] for x in per] == [int(asked[0] * 1.8), int(asked[0]), int(asked[0] * 1.8)]
+
+
+def test_a_busy_interval_between_two_thin_ones_keeps_its_picture_and_each_thin_one_is_filled_alone(tmp_path,
+                                                                                                    monkeypatch):
+    # interval 0 is a run of its own (its room is under RUN_RATIO of the others'); in the run 1..3 the thin
+    # intervals 1 and 3 (40% of their rooms) get one fill encode each, the busy 2 (90%) between them none
+    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv",
+                             lambda ne, k: 2800 if ne >= 3 else (1600 if k in (1, 3) else 3600), n=4,
+                             tight=[40_000, 100_000, 100_000, 100_000])
+    assert len(asked) == 4 and asked[2] == asked[3] == pytest.approx(1.8 * asked[1])
+    assert [x["fill"] for x in per] == [0, 1, 0, 1] and [x["retries"] for x in per] == [0] * 4
+    assert [x["rate"] for x in per] == [int(asked[0]), int(asked[1] * 1.8), int(asked[1]), int(asked[1] * 1.8)]
 
 
 def test_a_run_already_over_the_minimum_gets_no_second_encode(tmp_path, monkeypatch):
