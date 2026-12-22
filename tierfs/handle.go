@@ -324,6 +324,9 @@ func (h *handle) readMid(ctx context.Context, p []byte, off int64, budgeted bool
 		err := h.st.readAt(ctx, p, off)
 		if err == nil {
 			h.lastErr = nil
+			if b := h.badRemote.Load(); b >= h.ck.alignDown(off) && b <= h.ck.alignDown(off+int64(len(p))-1) {
+				h.badRemote.CompareAndSwap(b, -1) // verified now: the remote serves it again
+			}
 			return nil
 		}
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {

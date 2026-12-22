@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -324,5 +325,93 @@ func TestManifestRejectsANegativeCueGap(t *testing.T) {
 	m.CueGap = cueGap(0)
 	if err := m.Validate(); err != nil {
 		t.Fatalf("cue_gap 0: %v", err)
+	}
+}
+
+// A chunk the remote cannot verify (a lost, wrong or corrupt article) while a promote is running
+// (it has listed another chunk): the read waits for the promote under the wait timeout, as for a
+// gone chunk, and is never cut short to the remote, which has nothing to serve. This read, and the next ones of the
+// same chunk, must not get EIO at the no-fill or stall limit.
+func TestRemoteFirstBadRemoteWaitsPastNoFillAndStall(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	w.s.cfg.NoFill = 200 * time.Millisecond
+	w.s.cfg.FillStall = 300 * time.Millisecond
+	h := w.open(t)
+	off := w.m.HeadLen + 4*w.m.ChunkSize
+	w.rs.zeroLo.Store(off)
+	w.rs.zeroHi.Store(off + w.m.ChunkSize)
+	w.rs.zeroTimes.Store(1000) // the chunk never verifies from the remote
+	w.promoteChunk(t, w.m.HeadLen)
+	var done [2]chan readRes
+	for i := range done {
+		done[i] = make(chan readRes, 1)
+		go func(i int) {
+			time.Sleep(time.Duration(i) * 700 * time.Millisecond) // the second read comes after the first limit passed
+			b, e := w.readAs(ctxPid(playerPid), h, off+100, 4096)
+			done[i] <- readRes{b, e}
+		}(i)
+	}
+	select {
+	case r := <-done[0]:
+		t.Fatalf("the read ended (errno %v) before the promote listed the chunk", r.err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	w.promoteChunk(t, off)
+	for i := range done {
+		if r := <-done[i]; r.err != 0 || !bytes.Equal(r.b, w.data[off+100:off+100+4096]) {
+			t.Fatalf("read %d: errno %v", i, r.err)
+		}
+	}
+}
+
+// With no promote (no fill file) a chunk the remote cannot verify does not hold the read for the
+// wait timeout: the no-fill limit hands it back to the remote, and once the remote verifies it the
+// mark is cleared, so later reads are remote-first again. A stall remembered earlier does not
+// stop the retry while a promote is running: that read keeps waiting.
+func TestBadRemoteIsRetriedWithoutAPromoteAndClearedOnAVerify(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	w.s.cfg.NoFill = 200 * time.Millisecond
+	w.s.cfg.FillStall = 300 * time.Millisecond
+	h := w.open(t)
+	off := w.m.HeadLen + 4*w.m.ChunkSize
+	w.rs.zero(off, off+w.m.ChunkSize, 1000)
+	start := time.Now()
+	if _, errno := w.readAs(ctxPid(playerPid), h, off+100, 4096); errno == 0 {
+		t.Fatal("a chunk that never verifies was served")
+	}
+	if el := time.Since(start); el > 3*time.Second {
+		t.Fatalf("waited %v with no promote", el)
+	}
+	if h.badRemote.Load() != off {
+		t.Fatalf("badRemote = %d, want %d", h.badRemote.Load(), off)
+	}
+	// A promote runs and the stall is remembered: the bad chunk still waits.
+	w.promoteChunk(t, w.m.HeadLen)
+	// Take in the promote's listing first, so the read's own refresh finds no progress newer
+	// than the stall: only patience, not fresh progress, keeps the read out of the stall branch.
+	h.fill.refresh(time.Now())
+	h.stalledAt.Store(time.Now().UnixNano())
+	res := make(chan syscall.Errno, 1)
+	go func() { _, e := w.readAs(ctxPid(playerPid), h, off+100, 4096); res <- e }()
+	select {
+	case e := <-res:
+		t.Fatalf("the read ended (errno %v) while a promote runs", e)
+	case <-time.After(time.Second):
+	}
+	w.promoteChunk(t, off)
+	if e := <-res; e != 0 {
+		t.Fatalf("errno %v", e)
+	}
+	// The remote heals: a clean verify clears the mark.
+	w.rs.zero(0, 0, 0)
+	h.badRemote.Store(off + w.m.ChunkSize)
+	n := off + w.m.ChunkSize + 100
+	if b, e := w.readAs(ctxPid(playerPid), h, n, 4096); e != 0 || !bytes.Equal(b, w.data[n:n+4096]) {
+		t.Fatalf("errno %v", e)
+	}
+	if h.badRemote.Load() != -1 {
+		t.Errorf("badRemote = %d after a clean verify", h.badRemote.Load())
 	}
 }
