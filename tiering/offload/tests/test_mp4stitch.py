@@ -874,7 +874,7 @@ def test_a_qsvenc_gop_starts_each_frame_at_the_qp_its_slot_gets_from_the_learnt_
     assert q["I0"] == q["B2"] == 24  # no model for these: the AVC default
 
 
-def _refine_gop(tmp_path, monkeypatch, size_at, x=1e-6):
+def _refine_gop(tmp_path, monkeypatch, size_at, x=1e-6, side=None):
     """a GOP of seven frames whose encoded size at a QP is size_at(qp); returns (out, report, the QPs each pass was given)"""
     import threading
     ranks = [0, 4, 2, 1, 3, 6, 5]
@@ -896,7 +896,7 @@ def _refine_gop(tmp_path, monkeypatch, size_at, x=1e-6):
             for _r, t, q, _s in rows:
                 f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * size_at(int(q)))
     monkeypatch.setattr(m4, "_run_one", run_one)
-    out, rep = m4._encode_gop(S, 0)
+    out, rep = m4._encode_gop(S, 0, **({} if side is None else {"side": side}))
     assert [len(b) for b in out] == lay.sizes
     return out, rep, seen
 
@@ -929,6 +929,18 @@ def test_a_refinement_pass_whose_encode_fails_keeps_the_pass_before_it(tmp_path,
 
 def test_refinement_is_off_when_the_gop_is_too_slow_for_the_real_time_floor(tmp_path, monkeypatch):
     _out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: 20, x=1e9)
+    assert rep["passes"] == 1 and rep["refined"] == 0
+
+
+def test_refinement_budget_counts_only_the_runs_actually_side_by_side(tmp_path, monkeypatch):
+    # clock: t0 = 0, then 1 s: one pass took 1 s of a 7/24 s GOP; at x=0.2 three GOPs side by side may spend that, a lone one may not
+    ticks = iter([0.0])
+    monkeypatch.setattr(m4, "time", SimpleNamespace(monotonic=lambda: next(ticks, 1.0)))
+    monkeypatch.setattr(m4, "JOBS", 3)
+    _o, rep, _s = _refine_gop(tmp_path, monkeypatch, lambda q: 20, x=0.2, side=3)
+    assert rep["passes"] > 1
+    ticks = iter([0.0])
+    _o, rep, _s = _refine_gop(tmp_path, monkeypatch, lambda q: 20, x=0.2, side=1)
     assert rep["passes"] == 1 and rep["refined"] == 0
 
 
@@ -1255,7 +1267,7 @@ def _pool_S(ngop, qp_model):
 
 
 def _fake_run(S, live, seen, hold=0.05, done=None):
-    def run(S_, gs):
+    def run(S_, gs, side=1):
         live.append(1)
         seen.append(len(live))
         if done is not None:
@@ -1293,7 +1305,7 @@ def test_a_first_gop_that_leaves_no_model_does_not_make_every_chunk_go_alone(mon
     S = _pool_S(6, {})
     monkeypatch.setattr(m4, "JOBS", 3)
     run = _fake_run(S, live, seen, done=done)
-    monkeypatch.setattr(m4, "_encode_run", lambda S_, gs: (lambda r: (S_.qp_model.clear(), r)[1])(run(S_, gs)))  # a model never comes
+    monkeypatch.setattr(m4, "_encode_run", lambda S_, gs, side=1: (lambda r: (S_.qp_model.clear(), r)[1])(run(S_, gs)))  # a model never comes
     m4.build_chunk(S, 0)
     seen.clear()
     done.clear()
