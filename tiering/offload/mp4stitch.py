@@ -43,6 +43,10 @@ LATE_BUMP = 2  # from the fifth encode, while any frame is too big, every other 
 # pass, then 179 and 118 frames frozen); a GOP-wide raise shrinks them all together, so nothing a raise touches grows
 LATE_NEAR = 0.8  # ...but only frames within 20% of their slot, never the I or an anchor frozen frames copy: lab 1836 raised the I
 # five times to 16% of its slot, and frames frozen on a picture that soft no longer fit at QP 51 (B35 244 bytes, slot 129)
+REFINE_PASSES = 2  # extra encodes of a GOP that fit, to spend QP on frames far under their slot (an AVC stretch at 0.074 bits/pixel scored
+# SSIM 0.9843 with the seeds' cautious QPs); each is kept only if every frame still fits, so it can never fail a GOP
+REFINE_LOW = 0.6  # a frame under this share of its slot is lowered
+REFINE_X = 2.0  # ...while the GOP, at JOBS runs side by side, would still be built at this many times real time: the floor is 1.5
 HARD_PASSES = 9  # then a plain b still too big is all-skip; anything else fails the GOP
 ENC_DRAIN_S = 120  # an encoder still running this long after its last frame is hung, not slow: a failed encode, tried again
 RUN_S = 900  # a decode or encode of one GOP (or one run's spool) still running after this is hung, not slow: the GPU takes
@@ -1181,6 +1185,7 @@ def _encode_gop(S, g, shared=None):
     t0 = time.monotonic()
     t_dec = t_enc = 0.0  # seconds in the GOP's own decode and in qsvenc, for the report
     pad, tight, pas = S.pad if S.share_x else None, False, -1
+    snap, tries, nref = None, 0, 0  # a refinement pass: what the pass before it made, to go back to if a frame went over
     raw, fsz, off, held = None, 0, 0, 0  # qsvenc: the decoded GOP in a file, once; one too big to keep is decoded again each pass
     if qsv and shared:  # a run's spool, decoded already (_encode_run); this GOP's pictures start at off
         raw, off = shared
@@ -1269,6 +1274,9 @@ def _encode_gop(S, g, shared=None):
                     pay[j] = skipped(j)
             sizes = [len(b) for b in pay]
             over = [j for j in range(n) if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
+            if over and snap:
+                pay, sizes, qp, dropped = snap
+                break
             if pas == HARD_PASSES - 1:
                 for j in over:
                     if ty[rank[D[j]]] == "b":
@@ -1277,6 +1285,17 @@ def _encode_gop(S, g, shared=None):
                 sizes = [len(b) for b in pay]
                 over = [j for j in over if sizes[j] > slot[j] - FILL_MIN[codec]]
             if not over:
+                nref += snap is not None
+                snap = None
+                skip = set(frozen) | grey | dropped | was_over  # a frozen or skipped picture has no QP to lower; a frame that was over swings back
+                low = [j for j in range(n) if qsv and 0 < sizes[j] < REFINE_LOW * slot[j] and qp[rank[D[j]]] > 10 and rank[D[j]] not in skip]
+                dur = n / float(S.fr_r)
+                if low and tries < REFINE_PASSES and pas + 2 < HARD_PASSES and JOBS * dur / REFINE_X >= (time.monotonic() - t0) * (pas + 2) / (pas + 1):
+                    tries += 1
+                    snap = (list(pay), list(sizes), dict(qp), set(dropped))
+                    for j in low:
+                        qp[rank[D[j]]] = max(10, qp[rank[D[j]]] + min(-1, round(_qp_step(sizes[j], slot[j]) / 2)))
+                    continue
                 break
             if pas == HARD_PASSES - 1:
                 raise sx.ToolError("%d frames still bigger than their slots after %d encodes: %s" % (
@@ -1351,10 +1370,10 @@ def _encode_gop(S, g, shared=None):
             jr = {rank[D[j]]: j for j in range(n)}
             for t in "IPBb":
                 rs = [r for r in range(n) if ty[r] == t and r not in frozen and r not in dropped and r not in grey]
-                m = _fit_qp([(sl[r], qp[r]) for r in rs], pas + 1, max((sizes[jr[r]] / sl[r] for r in rs), default=1.0))
+                m = _fit_qp([(sl[r], qp[r]) for r in rs], pas + 1 - tries, max((sizes[jr[r]] / sl[r] for r in rs), default=1.0))
                 if m:
                     S.qp_model[t] = m
-    return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "dropped": sizes.count(0), "skipped": len(dropped) - sizes.count(0), "grey": bool(grey),
+    return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "refined": nref, "dropped": sizes.count(0), "skipped": len(dropped) - sizes.count(0), "grey": bool(grey),
                  "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3), "tight": tight,
                  "wall_s": round(time.monotonic() - t0, 1),
                  "dec_s": round(t_dec, 1), "enc_s": round(t_enc, 1)}

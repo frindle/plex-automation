@@ -874,6 +874,54 @@ def test_a_qsvenc_gop_starts_each_frame_at_the_qp_its_slot_gets_from_the_learnt_
     assert q["I0"] == q["B2"] == 24  # no model for these: the AVC default
 
 
+def _refine_gop(tmp_path, monkeypatch, size_at, x=1e-6):
+    """a GOP of seven frames whose encoded size at a QP is size_at(qp); returns (out, report, the QPs each pass was given)"""
+    import threading
+    ranks = [0, 4, 2, 1, 3, 6, 5]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[300, 220, 160, 100, 80, 220, 160], timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 2, "h": 2}, orig_ps=[], pid=None, share_x=[],
+                        keep_ps=b"", gpu=True, qsv=(3, 2))
+    seen = []
+    monkeypatch.setattr(m4, "REFINE_X", x)  # a loaded runner must not decide how many passes a test sees
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x"))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es])
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+
+    def run_one(enc, err):
+        rows = [x.split() for x in open(enc[0])]
+        seen.append({int(r): int(q) for r, _t, q, _s in rows})
+        with open(enc[1], "wb") as f:
+            for _r, t, q, _s in rows:
+                f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * size_at(int(q)))
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    out, rep = m4._encode_gop(S, 0)
+    assert [len(b) for b in out] == lay.sizes
+    return out, rep, seen
+
+
+def test_a_gop_that_fits_far_under_its_slots_is_encoded_again_at_lower_qps(tmp_path, monkeypatch):
+    # 20 bytes at the default QP 24 (slots 80 to 300), 6 QP lower doubles it: two refinements stay inside the slots
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: round(20 * 2 ** ((24 - q) / 6)))
+    assert rep["passes"] == 3 and rep["refined"] == 2
+    assert all(seen[2][r] < seen[1][r] < seen[0][r] for r in seen[0])  # every frame was far under its slot
+    assert max(seen[2].values()) >= 10
+
+
+def test_a_refinement_that_puts_a_frame_over_its_slot_is_dropped_for_the_pass_before_it(tmp_path, monkeypatch):
+    # below QP 24 every frame is 500 bytes: bigger than any slot, so the first pass's pictures are the ones kept
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: 20 if q >= 24 else 500)
+    assert rep["passes"] == 2 and rep["refined"] == 0
+    assert rep["qp"] == [24, 24] and rep["fill"] < 0.3
+    assert all(b[4:6] in (b"\x65\x88", b"\x41\xc0") for b in out)
+
+
+def test_refinement_is_off_when_the_gop_is_too_slow_for_the_real_time_floor(tmp_path, monkeypatch):
+    _out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: 20, x=1e9)
+    assert rep["passes"] == 1 and rep["refined"] == 0
+
+
 GOLDEN_CABAC, GOLDEN_CAVLC = "019e41420c2fab80", "019e414516"
 
 
@@ -923,6 +971,7 @@ def test_a_plain_b_that_never_fits_is_an_all_skip_picture_in_its_slot_and_the_fr
                         vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 32, "h": 32}, orig_ps=[], pid=None, share_x=[], keep_ps=b"", gpu=True,
                         qsv=(2, 1))
     sps, pps = _h264_sets(1)
+    monkeypatch.setattr(m4, "REFINE_PASSES", 0)
     monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
     monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x"))
     monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es])
