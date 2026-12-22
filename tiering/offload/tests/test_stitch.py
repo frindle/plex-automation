@@ -1622,13 +1622,13 @@ def test_hevc_sets_and_slices_move_to_ids_the_original_does_not_use(sub):
 
 
 def _hevc_sps_x265(h=1080, ctu_diff=3, min_cb=0, depth=0, amp=0, dpb=(4, 2, 9), tier="1", profile="00010",
-                   sid=0, conf=None, sets=(), lt=(), vui="0"):
+                   sid=0, conf=None, sets=(), lt=(), vui="0", poc=4):
     """an SPS laid out as libx265 writes one: 1920 x h 10-bit 4:2:0, every field up to the VUI flag; sets are
     short-term sets as coded, lt (POC lsb, used) long-term pictures"""
     win = ["1", _ue(conf[0]), _ue(conf[1]), _ue(conf[2]), _ue(conf[3])] if conf else ["0"]
     ltp = ["1", _ue(len(lt))] + [b for v, u in lt for b in ((v, 8), str(u))] if lt else ["0"]
     f = [(0, 4), (0, 3), "1", "00", tier, profile, "0" * 32, "1000", "0" * 43, "0", (120, 8),
-         _ue(sid), _ue(1), _ue(1920), _ue(h), *win, _ue(2), _ue(2), _ue(4),
+         _ue(sid), _ue(1), _ue(1920), _ue(h), *win, _ue(2), _ue(2), _ue(poc),
          "1", _ue(dpb[0]), _ue(dpb[1]), _ue(dpb[2]),
          _ue(min_cb), _ue(ctu_diff), _ue(0), _ue(3), _ue(depth), _ue(depth),
          "0", str(amp), "1", "0", _ue(len(sets)), *sets, *ltp, "1", "1", vui, "0"]
@@ -3157,3 +3157,127 @@ def test_fill_groups_give_each_thin_interval_the_rate_of_its_own_fill():
     g = st.fill_groups([90, 55, 60, 75, 95], [100] * 5)
     assert g == [(1, 3, pytest.approx(0.92 / 0.6)), (3, 4, pytest.approx(0.92 / 0.75))]
     assert st.fill_groups([90, 85], [100, 100]) == []
+
+
+# ---- one set of parameter sets for a whole stretch, whichever encode wrote a key frame (own_sets, drop_hrd, own_nals)
+
+def _hevc_vui(rate, hrd=True):
+    """a VUI with timing and (hrd) an NAL HRD of one CPB at bit rate `rate`"""
+    h = "100" + "00010001" + "10101" * 3 + "1" + _ue(0) + _ue(0) + _ue(rate) + _ue(2 * rate) + "1"
+    return "1" + "0000" + "000" + "0" + "1" + "10" * 32 + "0" + ("1" + h if hrd else "0") + "0"
+
+
+def _avc_hrd_sps(rate, prof=66, hrd=True):
+    h = "1" + _ue(0) + "00010001" + _ue(rate) + _ue(rate) + "1" + "10" * 10 + "00" if hrd else "00"
+    b = _ue(0) + _ue(0) + _ue(0) + _ue(0) + _ue(1) + "0" + _ue(1) + _ue(1) + "11" + "0" + "1" + "0" * 5 + h + "0" + "0"
+    return bytes([0x67, prof, 0, 30]) + _bits(b)
+
+
+_VPS = bytes([32 << 1, 1]) + _bits((0, 4), "11" * 10)
+_PPS = bytes([34 << 1, 1]) + _bits(_ue(0), _ue(0), "0101")
+_IDR = bytes([19 << 1, 1]) + _bits("1", "0", _ue(0), "110011" * 9)
+_TRAIL = bytes([1 << 1, 1]) + _bits("1", _ue(0), "0110" * 8)
+_USER = st.sei_nal([(5, b"x264 - core 164")], bytes([39 << 1, 1]))
+_BP, _PT = st.sei_nal([(0, b"bp")], bytes([39 << 1, 1])), st.sei_nal([(1, b"pt")], bytes([39 << 1, 1]))
+
+
+def _run_encodes(monkeypatch, codec, encodes, S):
+    """vpackets of each encode (sets, [access units]) in turn: the lists of NALs of its packets"""
+    from types import SimpleNamespace
+    base = bytes(21) + bytes([3, 0]) if codec == HEVC else bytes([1, 100, 0, 40, 0xFF])
+    out = []
+    for sets, aus in encodes:
+        pk = [(1, 0.04 * i, i == 0, st.length_prefixed(au, 4), None) for i, au in enumerate(aus)]
+        m2 = SimpleNamespace(tracks={1: {"private": st.cp_with_sets(codec, base, sets)}}, vtrack=1)
+        monkeypatch.setattr(st, "read_stream", lambda path, m2=m2, pk=pk: (m2, pk))
+        out.append([list(st.split_nals(d, 4)) for _t, _k, d in st.vpackets(S, "x", [40 * i for i in range(len(aus))])])
+    return out
+
+
+def _hevc_enc(rate, **kw):
+    sps = _hevc_sps_x265(vui=_hevc_vui(rate), **kw)
+    return [_VPS, sps, _PPS], [[_VPS, sps, _PPS, _BP, _PT, _USER, _IDR], [_PT, _TRAIL]]
+
+
+def _hevc_S(**kw):
+    from types import SimpleNamespace
+    return SimpleNamespace(vt={"codec": HEVC}, nal_len=4, keep_ps=b"", pid={"vps": 1, "sps": 1, "pps": 15}, meta=[], **kw)
+
+
+@pytest.mark.parametrize("hevc", [True, False])
+def test_two_encodes_that_differ_only_in_their_hrd_give_the_same_sets_and_no_hrd_sei(monkeypatch, hevc):
+    from types import SimpleNamespace
+    if hevc:
+        codec, S, enc = HEVC, _hevc_S(), [_hevc_enc(7_000_000), _hevc_enc(4_000_000)]
+        n_sets, types = 3, lambda x: (x[0] >> 1) & 0x3F
+    else:
+        codec, n_sets, types = AVC, 2, lambda x: x[0] & 0x1F
+        S = SimpleNamespace(vt={"codec": AVC}, nal_len=4, keep_ps=b"", pid={"sps": 1, "pps": 15}, meta=[])
+        enc = []
+        for rate in (7_000_000, 4_000_000):
+            sets = [_avc_hrd_sps(rate), _avc_pps(0, 0)]
+            bp, pt, user = (bytes([0x06, p, 2, 0, 0x80]) for p in (0, 1, 5))
+            enc.append((sets, [sets + [bp, pt, user, _avc_slice(0, "1" * 9)], [pt, _avc_slice(0, "1" * 9, 0x41)]]))
+    key, other = _run_encodes(monkeypatch, codec, enc, S)
+    k0, k1 = key
+    assert [x for x in k0[:n_sets]] == [x for x in other[0][:n_sets]]  # the same bytes at both encodes' key frames
+    assert [types(x) for x in k0[:n_sets]] == ([32, 33, 34] if hevc else [7, 8])
+    for au in k0[n_sets:] + other[0][n_sets:] + k1 + other[1]:  # nothing else is a set, or a buffering period / timing SEI
+        assert types(au) not in ((32, 33, 34) if hevc else (7, 8))
+        assert not [t for t, _p in st.sei_msgs(au, hevc) if t in (0, 1)]
+    assert sum(1 for au in k0[n_sets:] if st.sei_msgs(au, hevc)) == 1  # the other SEI (payload 5) stays
+    assert S.own_ps[0][1] is S.pid and len(S.own_ps) == 1  # the second encode took the first's sets
+    assert all(st.drop_hrd(codec, x) == x for x in k0[:n_sets])  # normalised: dropping again changes nothing
+
+
+def test_hevc_hrd_comes_out_of_the_vui_and_the_rest_of_it_stays():
+    for kw in ({}, {"conf": (0, 0, 0, 8)}):
+        got = st.drop_hrd(HEVC, _hevc_sps_x265(vui=_hevc_vui(123456), **kw))  # (the test's SPS has no emulation prevention bytes)
+        assert st._unesc(got) == st._unesc(_hevc_sps_x265(vui=_hevc_vui(1, hrd=False), **kw))
+    assert st.drop_hrd(AVC, _avc_hrd_sps(999)) == _avc_hrd_sps(1, hrd=False)
+    for plain in (_hevc_sps_x265(), _hevc_sps_x265(vui=_hevc_vui(1, hrd=False)), _VPS, _PPS):  # nothing to drop: as it is
+        assert st.drop_hrd(HEVC, plain) is plain
+    for plain in (_avc_hrd_sps(1, hrd=False), _avc_pps(0, 0)):
+        assert st.drop_hrd(AVC, plain) is plain
+
+
+@pytest.mark.parametrize("hevc", [True, False])
+def test_sets_that_differ_in_what_decoding_uses_never_share_an_id(monkeypatch, hevc):
+    from types import SimpleNamespace
+    if hevc:
+        codec, S = HEVC, _hevc_S()
+        enc = [([_VPS, _hevc_sps_x265(vui=_hevc_vui(r), poc=p), _PPS], None) for r, p in ((7, 4), (3, 4), (3, 6))]
+        enc = [(sets, [sets + [_IDR]]) for sets, _ in enc]
+    else:
+        codec = AVC
+        S = SimpleNamespace(vt={"codec": AVC}, nal_len=4, keep_ps=b"", pid={"sps": 1, "pps": 15}, meta=[])
+        enc = [([_avc_hrd_sps(r, prof), _avc_pps(0, 0)], None) for r, prof in ((7, 66), (3, 66), (3, 77))]
+        enc = [(sets, [sets + [_avc_slice(0, "1" * 9)]]) for sets, _ in enc]
+    keys = [k[0] for k in _run_encodes(monkeypatch, codec, enc, S)]
+    n = 3 if hevc else 2
+    seen = {}
+    for k in keys:  # every (kind, id) names one byte string in the whole stretch
+        for x in k[:n]:
+            seen.setdefault((st.nal_type(codec, x), tuple(sorted(set().union(*st.ps_ids(codec, [x]))))), set()).add(x)
+    assert all(len(v) == 1 for v in seen.values())
+    assert keys[0][:n] == keys[1][:n] and keys[2][:n] != keys[0][:n]  # a rate alone is no new set; a POC width or profile is
+    assert len(S.own_ps) == 2 and S.own_ps[1][1] != S.pid
+
+
+def test_a_stretch_with_no_parameter_set_id_left_refuses(monkeypatch):
+    S = _hevc_S()
+    S.keep_ps = st.length_prefixed([bytes([34 << 1, 1]) + _bits(_ue(i), _ue(0), "0101") for i in st.PPS_REWRITE_IDS], 4)
+    sets = [_VPS, _hevc_sps_x265(vui=_hevc_vui(3), poc=6), _PPS]
+    with pytest.raises(st.ToolError, match="no parameter set id is left"):
+        _run_encodes(monkeypatch, HEVC, [_hevc_enc(7), (sets, [sets + [_IDR]])], S)
+
+
+def test_sets_with_no_hrd_pass_through_byte_for_byte(monkeypatch):
+    S = _hevc_S()
+    sps = _hevc_sps_x265(vui=_hevc_vui(1, hrd=False))
+    sets = [_VPS, sps, _PPS]
+    k0 = _run_encodes(monkeypatch, HEVC, [(sets, [sets + [_USER, _IDR]])], S)[0][0]
+    want = list(st.split_nals(st.set_ids(HEVC, st.length_prefixed(sets, 4), 4, S.pid), 4))
+    assert k0[:3] == want and k0[3] == _USER
+    assert list(st.split_nals(st.set_ids(HEVC, st.length_prefixed([_IDR], 4), 4, S.pid), 4)) == k0[4:]
+    assert S.own_ps[0][0] == sets  # nothing to normalise: the sets as the encoder wrote them
