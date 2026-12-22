@@ -7,7 +7,7 @@
 # update skips the slow apt-get step. Any other build (CI, docker build) builds the stage.
 ARG BASE=base
 
-FROM golang:1.24-alpine AS tierfs
+FROM golang:1.27-alpine AS tierfs
 WORKDIR /src
 COPY tierfs/go.mod tierfs/go.sum ./
 RUN go mod download
