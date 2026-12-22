@@ -1392,7 +1392,8 @@ class Rescue:
         self._again_state(job)
         if not isinstance(e, sx.Refuse) and tries <= len(RETRY_PAUSES):
             log.warning("live stitch of %s: the stretch at %d failed (%s); again in %.0f s",
-                        self.id[:8], job["A"], why, RETRY_PAUSES[tries - 1])
+                        self.id[:8], job["A"], why, RETRY_PAUSES[tries - 1],
+                        exc_info=e if tries == 1 else None)  # the first try's traceback: a bug shows its line
             if self._stop.wait(RETRY_PAUSES[tries - 1]):
                 raise _Stopped() from None
             return
