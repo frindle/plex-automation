@@ -754,6 +754,13 @@ def test_end_patches_adds_a_frame_copys_voided_units_whatever_the_video_does():
     assert st.end_patches(S, [])[0] == [(900, st.VOID), (7030, st.VOID)]
 
 
+def test_end_patches_takes_a_plan_with_no_further_video_track():
+    # an MP4's plan has no xpatch (only Matroska's two-video rebuild sets it): its live rebuild must still reach the end patches
+    orig = SimpleNamespace(_read=lambda pos, n: b"", cue_refs=[], seg=0)
+    S = SimpleNamespace(copy_video=False, bpatch=[], drop_lead=[], orig=orig, nxt=(7000, 7000), vtn=1, A=1000, B=7000, after_v=[])
+    assert st.end_patches(S, [])[0] == []
+
+
 def test_end_patches_voids_the_h264_leading_pictures_only_when_the_video_is_encoded():
     buf = st.cluster_bytes(100, [st.block_bytes(1, 0, True, b"I" * 9), st.block_bytes(1, -20, False, b"b")])
     orig = SimpleNamespace(_read=lambda pos, n: buf[pos - 7000:pos - 7000 + n], cue_refs=[], seg=0)
@@ -2321,7 +2328,9 @@ def test_qsv_args_and_the_qsv_encode_command(monkeypatch):
     assert a[a.index("-b_strategy") + 1] == "1" and "-forced_idr" in a and "-forced-idr" not in a
     assert "-x265-params" not in a and "-no-scenecut" not in a
     v["nvenc"] = None
-    assert st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv").count("-preset") == 1
+    a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
+    assert a.count("-preset") == 1 and a[a.index("-preset") + 1] == st.QSV_OWN_PRESET == "medium"  # lab 3252: veryfast scored SSIM 0.970
+    assert "-preset" not in st.video_cmd(dict(v, nvenc=st.QSV_SHARE[1]), "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
 
 
 def test_the_qsv_switch_is_off_unless_set(monkeypatch):
@@ -3029,7 +3038,7 @@ def test_an_own_sps_qsv_stretch_reorders_no_deeper_than_the_original(monkeypatch
                      notes, run=run, gpu=None)
         assert v.get("bf") == want and notes[-1].startswith("own SPS: ")
         a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
-        assert a[a.index("-preset") + 1] == "veryfast"
+        assert a[a.index("-preset") + 1] == st.QSV_OWN_PRESET
         assert (a[a.index("-bf") + 1] if "-bf" in a else None) == (None if want is None else str(want))
     n = len(cmds)
     st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0, lambda n: "/w/" + n,

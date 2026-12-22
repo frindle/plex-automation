@@ -2489,6 +2489,7 @@ def nvenc_may_share(of: dict) -> bool:
 # default; B-frame reference strategy or 0 for the default)
 QSV_SHARE = ((0, 0, 0, 0), (0, 3, 0, 1), (1, 0, 0, 0), (0, 0, 3, 0), (1, 2, 0, 1))
 _QSV_SHARED: dict = {}  # (original SPS, w, h, pix_fmt) -> the QSV_SHARE entry that keeps it, or None: none does
+QSV_OWN_PRESET = "medium"  # an own-SPS stretch's -preset: the entries of QSV_SHARE run on the encoder's default (medium); veryfast (target usage 7) scored SSIM 0.970 at the original's byte room (lab 3252)
 QSV_OWN_BF = (None, 2, 0)  # an own-SPS stretch's -bf: the encoder's (mini-GOP of 8, reorder 3), 2 (reorder 1), 0
 _QSV_OWN_FIT: dict = {}  # (original's reorder, dpb, latency, w, h, pix_fmt) -> the QSV_OWN_BF entry that fits
 
@@ -4501,7 +4502,7 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     elif v["enc"] == "vp9_qsv":  # no B pictures: a hidden frame, if it writes one, is merged with the shown one after it
         a += ["-preset", "veryfast", "-bf", "0", "-bsf:v", "vp9_superframe"]
     elif qsv:  # v["nvenc"] holds the QSV_SHARE entry of the GPU's encoder, whichever it is
-        a += (qsv_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "veryfast"] + (
+        a += (qsv_args(v["nvenc"]) if v.get("nvenc") else ["-preset", QSV_OWN_PRESET] + (
             ["-bf", str(v["bf"])] if v.get("bf") is not None else [])) + ["-adaptive_i", "0", "-adaptive_b", "0"]
     else:
         a += (nvenc_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "p5"]) + ["-no-scenecut", "1"]
@@ -6805,7 +6806,7 @@ def end_patches(S, index):
         patches = [(S.nxt[0] + k + o_, nb) for o_, nb in S.bpatch]
     if not S.copy_video and getattr(S, "drop_lead", None):
         patches += lead_voids(S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0]), S.nxt[0], S.vtn, S.drop_lead)
-    for d0, bp in S.xpatch:  # a further video track's CRA at B, marked BLA as the first track's is
+    for d0, bp in getattr(S, "xpatch", ()):  # a further video track's CRA at B, marked BLA as the first track's is
         buf = S.orig._read(S.nxt[0], S.nxt[1] - S.nxt[0])
         k = buf.find(d0)
         if k < 0:
