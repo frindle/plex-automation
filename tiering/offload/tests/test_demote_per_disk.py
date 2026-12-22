@@ -161,7 +161,7 @@ def test_unknown_disk_key_is_question_mark_and_never_overlaps(tmp_path, monkeypa
     w = World(tmp_path, monkeypatch, demote_concurrency=2, path_map=_two_disk_map(tmp_path))
     assert w.runner._demote_key("/elsewhere/x.mkv") == "?"  # under no disk prefix
     assert World(tmp_path, monkeypatch, demote_concurrency=2).runner._demote_key(
-        str(tmp_path / "missing.mkv")) == "?"
+        str(tmp_path / "nodir" / "missing.mkv")) == "?"
     rn = w.runner
     rn.demote_todo = deque(["a", "b"])  # no key known for either
     assert rn._demote_take() == ("a", "?")
@@ -170,9 +170,16 @@ def test_unknown_disk_key_is_question_mark_and_never_overlaps(tmp_path, monkeypa
     def second():
         out.append(rn._demote_take())
         done.set()
+    waiting = threading.Event()
+    real_wait = rn.demote_cv.wait
+
+    def spy_wait(*a, **k):
+        waiting.set()
+        return real_wait(*a, **k)
+    rn.demote_cv.wait = spy_wait
     t = threading.Thread(target=second)
     t.start()
-    assert not done.wait(0.3)  # "?" is one disk: b waits for a
+    assert waiting.wait(5) and not done.is_set()  # "?" is one disk: b waits for a
     with rn.demote_cv:
         rn.demote_busy.discard("?")
         rn.demote_cv.notify_all()
@@ -318,3 +325,65 @@ def test_nntp_limit_holds_and_is_released_after_an_exception():
     good = _file(cfg, lambda c: _C(log))
     good._body_once(0, "m")
     good.close()
+
+
+def test_a_row_that_fits_alone_is_not_tried_when_only_others_reservations_hold_it(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, demote_concurrency=2, demote_bytes_per_night=10 * GB)
+    w.row("m0", 0, w.movie(0), "whole", size=5 * GB)
+    w.row("m1", 1, w.movie(1), "whole", size=11 * GB)
+    rn = w.runner
+    db, now = rn._open(), rn.clock()
+    rn.demote_reserved["other"] = 6 * GB
+    assert rn._over_cap(db, "m0", now, 5 * GB) == "wait"
+    assert "m0" not in (rn._tonight(now).get("tried") or [])
+    assert rn._over_cap(db, "m1", now, 11 * GB) == "skip"  # too big even alone
+    assert "m1" in rn._tonight(now)["tried"]
+    rn.demote_reserved.clear()
+    assert rn._over_cap(db, "m0", now, 5 * GB) == ""
+
+
+def test_wait_reserved_end_returns_when_one_ends_and_at_once_when_none(tmp_path, monkeypatch):
+    rn = World(tmp_path, monkeypatch, demote_concurrency=2).runner
+    assert rn._wait_reserved_end() is False
+    rn.demote_reserved.update(a=1, b=1)
+    out = []
+    t = threading.Thread(target=lambda: out.append(rn._wait_reserved_end()))
+    t.start()
+    with rn.demote_cv:
+        rn.demote_reserved.pop("a")
+        rn.demote_cv.notify_all()
+    t.join(5)
+    assert out == [True] and not t.is_alive()
+
+
+def test_requeue_never_duplicates_an_id(tmp_path, monkeypatch):
+    rn = World(tmp_path, monkeypatch, demote_concurrency=2).runner
+    rn.demote_todo = deque(["a"])
+    rn._requeue("a")
+    rn._requeue("b")
+    assert list(rn.demote_todo) == ["b", "a"]
+
+
+def test_a_raise_before_the_reservation_puts_the_row_back(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a"], demote_concurrency=2)
+
+    def boom(self):
+        raise RuntimeError("x")
+    monkeypatch.setattr(Runner, "_yield_to_watched", boom)
+    r.w.run()
+    assert r.order == [] and list(r.w.runner.demote_todo) == ["m0"]
+
+
+def test_path_map_key_is_the_disk_root_and_st_dev_is_cached(tmp_path, monkeypatch):
+    pm = [("/share/Movies", "/mnt/disk1/Movies"), ("/share/TV", "/mnt/disk1/TV")]
+    w = World(tmp_path, monkeypatch, demote_concurrency=2, path_map=pm)
+    k = w.runner._demote_key
+    assert k("/mnt/disk1/Movies/a.mkv") == k("/mnt/disk1/TV/b.mkv") == "/mnt/disk1"
+    w = World(tmp_path, monkeypatch, demote_concurrency=2)
+    (tmp_path / "x").mkdir()
+    calls = []
+    real = os.stat
+    monkeypatch.setattr(os, "stat", lambda p, *a, **kw: calls.append(p) or real(p, *a, **kw))
+    w.runner._demote_key(str(tmp_path / "x" / "a.mkv"))
+    w.runner._demote_key(str(tmp_path / "x" / "b.mkv"))
+    assert calls == [str(tmp_path / "x")]
