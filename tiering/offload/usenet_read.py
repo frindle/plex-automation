@@ -9,15 +9,17 @@ part's CRC32 and returns the bytes the upload really holds.
 
 It only answers for an upload that holds the file's bytes at a place it can prove: a
 file posted itself (yEnc size is the local size), or one STORED (method 0, unencrypted)
-in a RAR5 ``.partN.rar`` volume set, whose headers must say exactly where each volume's
-slice sits. Parts must be of one size (all but the last). Compressed or encrypted sets,
-RAR4, obfuscated names and anything else unexpected is "cannot tell", and so is a
-provider that cannot be asked. Bytes are never returned from a guessed position.
+in a RAR volume set (RAR5 or RAR 1.5-4.x; named ``.partN.rar``, or ``.rar``, ``.r00``,
+``.r01``...), whose headers must say exactly where each volume's slice sits. Parts must be
+of one size (all but the last). Compressed or encrypted sets, obfuscated names and
+anything else unexpected is "cannot tell", and so is a provider that cannot be asked.
+Bytes are never returned from a guessed position.
 """
 from __future__ import annotations
 
 import io
 import re
+import struct
 import threading
 import zlib
 from xml.etree.ElementTree import ParseError, iterparse
@@ -25,6 +27,7 @@ from xml.etree.ElementTree import ParseError, iterparse
 from .nntp_stat import NntpUnavailable, ProviderCfg, _Conn
 
 RAR5_SIG = b"Rar!\x1a\x07\x01\x00"
+RAR4_SIG = b"Rar!\x1a\x07\x00"
 MAX_VOLUMES = 127  # shortcut: a bigger set has a 2-byte volume-number vint, parse it when one shows up
 
 RAR_TAIL_MAX = 1 << 20  # bytes after L in a volume we fetch to rebuild it: an end header, not other files
@@ -160,8 +163,6 @@ def rar5_head(data: bytes) -> dict:
             if want == 1:
                 af, k = _vint(data, k)
                 out["vol"] = _vint(data, k)[0] if af & 2 else 0
-                if not af & 1:
-                    raise CannotTell("rar not a volume")
                 i = end + dsize
                 continue
             ff, k = _vint(data, k)
@@ -184,6 +185,41 @@ def rar5_head(data: bytes) -> dict:
         out.update(name=data[k:k + nlen], usize=usize, before=bool(flags & 8),
                    after=bool(flags & 16), doff=end, dsize=dsize)
     return out
+
+
+def rar4_head(data: bytes) -> dict:
+    """``rar5_head`` for a RAR 1.5-4.x volume: the marker, the main header and the file header
+    that must follow it, CRC-checked. The format numbers no volumes (``vol`` is None: the file
+    names order them). CannotTell for anything but a stored, unencrypted, non-directory file."""
+    if not data.startswith(RAR4_SIG):
+        raise CannotTell("not a RAR volume")
+    try:
+        i, blocks = len(RAR4_SIG), []
+        for want in (0x73, 0x74):
+            crc, typ, flags, size = struct.unpack_from("<HBHH", data, i)
+            if typ != want or size < 13 or i + size > len(data) or zlib.crc32(data[i + 2:i + size]) & 0xFFFF != crc:
+                raise CannotTell("rar header")
+            blocks.append((i, flags, size))
+            i += size
+        if blocks[0][1] & 0x0080:
+            raise CannotTell("rar headers encrypted")
+        i, flags, size = blocks[1]
+        pack, unp, _os, _crc, _time, _ver, method, nlen, _attr = struct.unpack_from("<IIBIIBBHI", data, i + 7)
+        k = i + 32
+        if flags & 0x100:
+            hp, hu = struct.unpack_from("<II", data, k)
+            pack, unp, k = pack + (hp << 32), unp + (hu << 32), k + 8
+    except struct.error:
+        raise CannotTell("rar header") from None
+    if flags & 0x0004 or flags & 0xE0 == 0xE0 or method != 0x30 or nlen == 0 or k + nlen > i + size:
+        raise CannotTell("rar not stored")
+    return {"vol": None, "name": data[k:k + nlen], "usize": unp, "before": bool(flags & 1),
+            "after": bool(flags & 2), "doff": i + size, "dsize": pack}
+
+
+def rar_head(data: bytes) -> dict:
+    """The first file header of a RAR5 or RAR4 volume's first part (``rar5_head``, ``rar4_head``)."""
+    return rar4_head(data) if data.startswith(RAR4_SIG) else rar5_head(data)
 
 
 class UsenetFile:
@@ -249,20 +285,23 @@ class UsenetFile:
 
     def _find_rar(self, entries):
         """The NZB's ``.partN.rar`` files as volumes 1..V; the local file stored in them."""
-        from .rar_peek import _PART  # lazy: rar_peek imports ydecode from here
+        from .rar_peek import _BARE, _PART  # lazy: rar_peek imports ydecode from here
         vols = []
         for subj, ids in entries:
             q = re.search(r'"([^"]+)"', subj)
-            m = _PART.search(q.group(1) if q else subj.strip())
-            if m:
-                vols.append((int(m.group(1)), ids))
+            name = q.group(1) if q else subj.strip()
+            # ".partN.rar" is volume N; the old naming runs ".rar", ".r00", ".r01"...
+            m, r = _PART.search(name), re.search(r"\.r(\d{2})$", name, re.I)
+            n = int(m.group(1)) if m else 1 if _BARE.search(name) else 2 + int(r.group(1)) if r else None
+            if n is not None:
+                vols.append((n, ids))
         vols.sort(key=lambda v: v[0])
         if not vols:
             raise CannotTell("no posted file of this size")
         if [n for n, _ in vols] != list(range(1, len(vols) + 1)) or len(vols) > MAX_VOLUMES:
             raise CannotTell("rar volumes are not 1..V")
         self.vols = [ids for _, ids in vols]
-        h1 = rar5_head(self._first(self.vols[0][0])[1])
+        h1 = rar_head(self._first(self.vols[0][0])[1])
         v = len(self.vols)
         if h1["vol"] or h1["usize"] != self.size or h1["before"] or h1["after"] != (v > 1):
             raise CannotTell("rar first volume")
@@ -271,7 +310,7 @@ class UsenetFile:
             if self.d1 != self.size:
                 raise CannotTell("rar data size")
         else:
-            h2 = rar5_head(self._first(self.vols[1][0])[1])
+            h2 = rar_head(self._first(self.vols[1][0])[1])
             self.h2, self.d2 = h2["doff"], h2["dsize"]
             if self.d2 <= 0 or self.d1 + (v - 2) * self.d2 >= self.size:
                 raise CannotTell("rar data size")
@@ -299,9 +338,9 @@ class UsenetFile:
         if (len(ids) - 1) * p >= vsize or len(ids) * p < vsize:
             raise CannotTell("parts are not one size")
         if v:
-            h = rar5_head(data)
+            h = rar_head(data)
             h1 = self.head1
-            if (h["vol"] != v or h["name"] != h1["name"] or h["usize"] != self.size or
+            if (h["vol"] not in (None, v) or h["name"] != h1["name"] or h["usize"] != self.size or
                     not h["before"] or h["after"] != (v < n - 1) or h["doff"] != off or
                     h["dsize"] != ln):
                 raise CannotTell("rar volume differs from the prediction")

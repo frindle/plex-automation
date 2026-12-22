@@ -9,7 +9,7 @@ import zlib
 import pytest
 
 from test_qualify import REL, World
-from test_usenet_read import nzb_of, post, rar_volume, yenc
+from test_usenet_read import nzb_of, old_names, post, rar4_volume, rar_volume, yenc
 from tiering.offload import altmount as am
 from tiering.offload import par2
 from tiering.offload import usenet_read as ur
@@ -368,14 +368,15 @@ def test_the_kill_switch_reads_everything(tmp_path, monkeypatch, remote_bytes):
 PIECES = [30_000, 30_000, 30_000, 30_007]
 
 
-def rar_world(tmp_path, monkeypatch, bump=None, par=True, pieces=PIECES, junk=b"", **kw):
+def rar_world(tmp_path, monkeypatch, bump=None, par=True, pieces=PIECES, junk=b"", volume=rar_volume,
+              name_of=lambda j, v: f"x.part{j:02d}.rar", **kw):
     """A stored RAR5 set whose volumes the par2 describes; L is the file inside."""
     cap = {}
 
     def nzb(w, content):
         vols, at = [], 0
         for j, n in enumerate(pieces, 1):
-            vols.append((f"x.part{j:02d}.rar", rar_volume(j, len(pieces), len(content),
+            vols.append((name_of(j, len(pieces)), volume(j, len(pieces), len(content),
                                                           content[at:at + n], **kw) + junk))
             at += n
         files, ids = [], []
@@ -401,6 +402,29 @@ def test_a_stored_rar_release_passes_by_par2_rar(tmp_path, monkeypatch, remote_b
         assert r.ok, r.steps
         assert r.steps["hash"]["path"] == "par2-rar" and "why" not in r.steps["hash"]
         assert sum(remote_bytes) < SIZE // 2 and r.read_bytes == 0
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("volume,name_of", [
+    (rar4_volume, lambda j, v: f"x.part{j:02d}.rar"), (rar4_volume, old_names), (rar_volume, old_names)])
+def test_rar4_and_old_named_stored_sets_pass_by_par2_rar(tmp_path, monkeypatch, remote_bytes, volume, name_of):
+    w = rar_world(tmp_path, monkeypatch, volume=volume, name_of=name_of)
+    try:
+        r = w.run()
+        assert r.ok, r.steps
+        assert r.steps["hash"]["path"] == "par2-rar" and "why" not in r.steps["hash"]
+        assert r.read_bytes == 0
+    finally:
+        w.close()
+
+
+def test_a_rar4_set_whose_par2_differs_never_passes_by_par2(tmp_path, monkeypatch):
+    w = rar_world(tmp_path, monkeypatch, volume=rar4_volume,
+                  bump=lambda vol: vol[:-1] + bytes([vol[-1] ^ 1]))
+    try:
+        r = w.run()
+        assert r.steps["hash"]["path"] != "par2-rar"
     finally:
         w.close()
 

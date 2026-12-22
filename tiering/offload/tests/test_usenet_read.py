@@ -186,13 +186,32 @@ def rar_volume(j, v, usize, piece, method=0, extra=b"", name=b"movie.mkv", dsize
             _block(5, 0, _vint(1 if j < v else 0)))
 
 
-def rar_set(srv, data, pieces, parts=4, subjects=None, **kw) -> bytes:
-    """Post ``data`` as RAR5 volumes holding ``pieces`` sizes; returns the NZB."""
+def _r4block(typ, flags, body=b"") -> bytes:
+    head = bytes([typ]) + flags.to_bytes(2, "little") + (7 + len(body)).to_bytes(2, "little") + body
+    return (zlib.crc32(head) & 0xFFFF).to_bytes(2, "little") + head
+
+
+def rar4_volume(j, v, usize, piece, method=0x30, name=b"movie.mkv", flags=0) -> bytes:
+    """Volume j of v as RAR 3/4 writes a stored file split over volumes."""
+    main = _r4block(0x73, 0x0001 | (0x0100 if j == 1 else 0), b"\0" * 6)
+    ff = (len(piece).to_bytes(4, "little") + usize.to_bytes(4, "little") + b"\x02" + b"\0" * 8 +
+          b"\x1d" + bytes([method]) + len(name).to_bytes(2, "little") + b"\0" * 4 + name)
+    fh = _r4block(0x74, 0x8000 | (1 if j > 1 else 0) | (2 if j < v else 0) | flags, ff)
+    return ur.RAR4_SIG + main + fh + piece + _r4block(0x7B, 0x4000)
+
+
+def old_names(j, v) -> str:
+    """The old volume naming: x.rar, x.r00, x.r01..."""
+    return "x.rar" if j == 1 else f"x.r{j - 2:02d}"
+
+
+def rar_set(srv, data, pieces, parts=4, subjects=None, volume=rar_volume, **kw) -> bytes:
+    """Post ``data`` as RAR volumes holding ``pieces`` sizes; returns the NZB."""
     assert sum(pieces) == len(data)
     files, at = [], 0
     for j, n in enumerate(pieces, 1):
         ids = [f"v{j}p{i}@t" for i in range(parts)]
-        vol = rar_volume(j, len(pieces), len(data), data[at:at + n], **kw)
+        vol = volume(j, len(pieces), len(data), data[at:at + n], **kw)
         post(srv, vol, ids)
         subj = (subjects[j - 1] if subjects else
                 f"[{j}/9] - &quot;x.part{j:02d}.rar&quot; yEnc (1/{parts})")
@@ -217,6 +236,52 @@ def test_a_stored_rar5_set_reads_across_volumes(srv):
             assert u.read(off, n) == RAR_DATA[off:off + n], (off, n)
     finally:
         u.close()
+
+
+def test_a_stored_rar4_set_reads_across_volumes_in_either_naming(srv):
+    for names in (None, [f"&quot;{old_names(j, 5)}&quot;" for j in range(1, 6)]):
+        srv.bodies.clear()
+        u = _rar_reader(srv, RAR_DATA, RAR_PIECES, volume=rar4_volume, subjects=names)
+        try:
+            for off, n in ((0, 10), (990, 20), (1500, 100), (3999, 100), (4400, 100), (0, 4500)):
+                assert u.read(off, n) == RAR_DATA[off:off + n], (names, off, n)
+        finally:
+            u.close()
+
+
+def test_a_single_volume_set_named_x_rar_reads(srv):
+    for volume in (rar_volume, rar4_volume):
+        srv.bodies.clear()
+        u = _rar_reader(srv, RAR_DATA, [4500], volume=volume, subjects=["&quot;x.rar&quot;"])
+        try:
+            assert u.read(1900, 400) == RAR_DATA[1900:2300]
+        finally:
+            u.close()
+
+
+@pytest.mark.parametrize("kw", [dict(method=0x33), dict(flags=0x0004), dict(flags=0x00E0), dict(name=b"")])
+def test_a_compressed_or_encrypted_rar4_set_cannot_tell(srv, kw):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, volume=rar4_volume, **kw)
+    try:
+        with pytest.raises(ur.CannotTell):
+            u.read(0, 10)
+    finally:
+        u.close()
+
+
+def test_a_rar4_header_with_a_wrong_crc_cannot_tell(srv):
+    bad = bytearray(rar4_volume(1, 1, 100, b"x" * 100))
+    bad[len(ur.RAR4_SIG) + 13 + 2] ^= 1  # inside the file header
+    with pytest.raises(ur.CannotTell):
+        ur.rar_head(bytes(bad))
+
+
+def test_old_volume_names_that_skip_one_cannot_tell(srv):
+    names = [f"&quot;{old_names(j, 5)}&quot;" for j in (1, 2, 3, 5, 6)]
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, volume=rar4_volume, subjects=names)
+    with pytest.raises(ur.CannotTell):
+        u.read(0, 10)
+    u.close()
 
 
 def test_a_single_volume_and_a_two_volume_set(srv):
