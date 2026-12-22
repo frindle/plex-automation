@@ -1571,8 +1571,8 @@ class ProbeReader:
             return bytes(n)
         return self.data[off:off + n - (how == "short")]
 
-    def gone(self, picks=PICKS, paths=("/r/a",), tick=None, cap=None):
-        return ops._probe_gone(self, list(paths), picks, 0, 8 * KIB, KIB, self.digests, tick, cap=cap)
+    def gone(self, picks=PICKS, paths=("/r/a",), tick=None):
+        return ops._probe_gone(self, list(paths), picks, 0, 8 * KIB, KIB, self.digests, tick)
 
 
 @pytest.mark.parametrize("a,b,verdict,reads", [("right", "wrong", "right", 1), ("wrong", "right", "right", 2),
@@ -1617,9 +1617,9 @@ class RunReader:
             raise ConnectionError("articles missing")
         return bytes(n) if k in self.dead else self.data[off:off + n]
 
-    def run(self, idx, skip=(), seen=None, cap=None):
+    def run(self, idx, skip=(), seen=None):
         return ops._dead_run(self, ["/r/a"], idx, self.n, set(skip), 0, self.n * KIB, KIB, self.digests,
-                             {} if seen is None else seen, cap=cap)
+                             {} if seen is None else seen)
 
 
 def test_run_steps_double_until_an_end_is_found_then_spread_between():
@@ -2148,7 +2148,7 @@ def test_the_release_is_picked_at_the_first_wrong_read_of_a_watched_chunk(env):
     fake = WarmRescue(reader)
     r = env.promote(reader, urgent=lambda: True, rescue=fake)
     assert r.ok and r.state == "whole", r
-    assert fake.warmed == [ops.WARM_AT == 1]  # once, at the first wrong read, long before the take
+    assert fake.warmed == [1]  # once, at the first wrong read, long before the take
 
 
 def test_no_early_pick_when_nobody_watches(env):
@@ -2391,16 +2391,16 @@ def _dead_reads(reader):
     return sum(1 for o, n in reader.calls if o <= reader.corrupt_at < o + n)
 
 
-def test_a_watched_first_gone_chunk_gets_one_re_read_and_the_probe_and_run_are_capped(env, monkeypatch):
+def test_a_watched_first_gone_chunk_gets_one_re_read_then_the_full_probe_and_run(env, monkeypatch):
     monkeypatch.setattr(ops, "MISMATCH_PAUSES", (0.0, 0.0, 0.0))
-    caps = []
+    called = []
     for name in ("_probe_gone", "_dead_run"):
-        monkeypatch.setattr(ops, name, lambda *a, _real=getattr(ops, name), **kw: caps.append(a[-1]) or _real(*a, **kw))
+        monkeypatch.setattr(ops, name, lambda *a, _n=name, _real=getattr(ops, name), **kw: called.append(_n) or _real(*a, **kw))
     reader, row = _dead_reader(env)
     r = env.promote(reader, urgent=lambda: True, rescue=FakeRescue())
     assert r.ok and r.state == "whole", r
     assert _dead_reads(reader) == 2  # the read and one re-read, not the ladder
-    assert caps == [ops.HOT_PROBE_S, ops.HOT_RUN_S]
+    assert called == ["_probe_gone", "_dead_run"]  # neither cut short: a cut probe calls a short stretch a gone release
 
 
 def test_with_nobody_watching_the_first_gone_chunk_still_gets_the_ladder(env, monkeypatch):
@@ -2409,22 +2409,3 @@ def test_with_nobody_watching_the_first_gone_chunk_still_gets_the_ladder(env, mo
     r = env.promote(reader, urgent=lambda: False, rescue=FakeRescue())
     assert not r.ok  # no one waits: no rebuild, the chunk fails after the whole ladder
     assert _dead_reads(reader) == 4  # the read and three re-reads
-
-
-def test_a_probe_and_a_run_search_with_a_cap_return_at_it(monkeypatch):
-    monkeypatch.setattr(ops, "PROBE_S", 5.0)
-    monkeypatch.setattr(ops, "RUN_S", 5.0)
-    hang = threading.Event()
-
-    def how(path, k):
-        hang.wait(10)
-        return "wrong"
-    rd = RunReader(40, range(40), hang=set(range(40)))
-    try:
-        t = time.monotonic()
-        assert ProbeReader(how).gone(PICKS[:4], cap=0.3) is None  # told nothing: not stretched to PROBE_BLIND_X
-        assert rd.run(10, cap=0.3) == set()
-        assert time.monotonic() - t < 2.0
-    finally:
-        hang.set()
-        rd.go.set()
