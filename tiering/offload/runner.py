@@ -747,25 +747,22 @@ class _Articles:
                     raw = self.read_nzb(self.nzbs[remote]) if self.nzbs.get(remote) else None
                 except (OSError, EOFError):
                     raw = None
-                for name in ("primary", "secondary") if raw else ():
-                    pc = nntp.ProviderCfg.from_env(name)
-                    if pc is not None:
-                        fs.append(ur.UsenetFile(raw, pc, self.size))
+                pcs = [pc for pc in (nntp.ProviderCfg.from_env(n) for n in ("primary", "secondary")) if pc]
+                if raw and pcs:  # one reader over both: an article one provider lacks comes from the other
+                    fs.append(ur.UsenetFile(raw, pcs[0], self.size, alts=pcs[1:]))
                 self.files[remote] = fs
             return self.files[remote]
 
     def read_articles(self, remote, off, n):
         ur = importlib.import_module(f"{__package__}.usenet_read")
-        fs, missing = self._files(remote), 0
-        for f in fs:  # AltMount reads an article from whichever provider has it
+        for f in self._files(remote):  # AltMount reads an article from whichever provider has it
             try:
                 return f.read(off, n)
             except ur.ArticleMissing:
-                missing += 1
+                return bytes(n)  # on no provider
             except ur.CannotTell:
                 pass
-        # shortcut: two providers each lacking a different article of one chunk reads as gone here
-        return bytes(n) if fs and missing == len(fs) else None
+        return None
 
     def close(self):
         with self.mu:

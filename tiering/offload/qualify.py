@@ -2022,9 +2022,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     if not lib_path:
         return fail("hash", "no_lib_path")
     # a chunk that stays wrong is checked against the articles themselves
-    cfg = next((getattr(c, "cfg", None) for c in (stat_primary, stat_secondary)
-                if isinstance(getattr(c, "cfg", None), ProviderCfg)), None)
-    usenet = UsenetFile(nzb_bytes, cfg, local_size_of(lib_path)) if cfg and nzb_bytes else None
+    cfgs = [c.cfg for c in (stat_primary, stat_secondary) if isinstance(getattr(c, "cfg", None), ProviderCfg)]
+    usenet = UsenetFile(nzb_bytes, cfgs[0], local_size_of(lib_path), alts=cfgs[1:]) if cfgs and nzb_bytes else None
     path, why, plan, local, only = "full", None, None, None, None
     try:
         if not par2:

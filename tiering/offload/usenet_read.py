@@ -227,11 +227,14 @@ class UsenetFile:
     connection (opened on first use, shared by threads under a lock). Raises CannotTell
     when it cannot answer."""
 
-    def __init__(self, nzb_bytes: bytes, cfg: ProviderCfg, size: int, conn_factory=_Conn):
-        self.nzb_bytes, self.cfg, self.size = nzb_bytes, cfg, size
+    def __init__(self, nzb_bytes: bytes, cfg: ProviderCfg, size: int, conn_factory=_Conn, alts=()):
+        """``alts``: other providers, asked for an article the first lacks or holds damaged: the
+        range is whatever the providers hold between them, as AltMount reads it."""
+        self.nzb_bytes, self.size = nzb_bytes, size
+        self.cfgs = (cfg, *alts)
         self.conn_factory = conn_factory
         self.mu = threading.Lock()
-        self.conn = None
+        self.conns: list = [None] * len(self.cfgs)
         self.ids: list[str] | None = None  # the file's parts, once found
         self.part = 0  # bytes per part (all but the last)
         self.vols: list[list[str]] | None = None  # a RAR5 set's volumes, once found
@@ -240,16 +243,16 @@ class UsenetFile:
         self.lay: dict = {}  # volume index -> (ids, part size, volume size, start, off, len)
         self.failed = None  # why it cannot answer, once known
 
-    def _body(self, mid: str) -> list[bytes]:
+    def _body(self, i: int, mid: str) -> list[bytes]:
         for attempt in range(2):  # a dropped link gets one fresh connection
-            if self.conn is None:
-                c = self.conn_factory(self.cfg)
+            if self.conns[i] is None:
+                c = self.conn_factory(self.cfgs[i])
                 c.open()
-                self.conn = c
+                self.conns[i] = c
             try:
-                lines = self.conn.body(mid)
+                lines = self.conns[i].body(mid)
             except NntpUnavailable as e:
-                self._drop()
+                self._drop(i)
                 if e.kind != "network" or attempt:
                     raise
                 continue
@@ -258,10 +261,30 @@ class UsenetFile:
             return lines
         raise CannotTell("unreachable")
 
-    def _drop(self):
-        if self.conn is not None:
-            self.conn.close()
-            self.conn = None
+    def _part(self, mid: str):
+        """One article, decoded and CRC-checked, from the first provider that holds it whole: one
+        that lacks it, holds it damaged or cannot be reached hands it to the next."""
+        damaged = down = None
+        for i in range(len(self.cfgs)):
+            try:
+                return ydecode(self._body(i, mid))
+            except ArticleMissing:
+                pass
+            except CannotTell as e:
+                damaged = damaged or e
+            except NntpUnavailable as e:
+                down = down or e
+        if damaged:
+            raise damaged
+        if down:
+            raise down
+        raise ArticleMissing("article not on any provider")
+
+    def _drop(self, i: int | None = None):
+        for k in range(len(self.conns)) if i is None else (i,):
+            if self.conns[k] is not None:
+                self.conns[k].close()
+                self.conns[k] = None
 
     def _find(self):
         entries = nzb_entries(self.nzb_bytes)
@@ -280,7 +303,7 @@ class UsenetFile:
 
     def _first(self, mid: str):
         if mid not in self.first:
-            self.first[mid] = ydecode(self._body(mid))
+            self.first[mid] = self._part(mid)
         return self.first[mid]
 
     def _find_rar(self, entries):
@@ -360,7 +383,7 @@ class UsenetFile:
             q, e = doff + a - start, doff + b - start
             for k in range(q // p, (e - 1) // p + 1):
                 mid = ids[k]
-                info, data = self.first[mid] if mid in self.first else ydecode(self._body(mid))
+                info, data = self.first[mid] if mid in self.first else self._part(mid)
                 if info["begin"] != k * p + 1 or info["size"] != vsize:
                     raise CannotTell("part out of place")
                 out += data[max(q - k * p, 0):e - k * p]
@@ -382,7 +405,7 @@ class UsenetFile:
                 p = self.part
                 out = bytearray()
                 for k in range(off // p, (off + n - 1) // p + 1):
-                    info, data = ydecode(self._body(self.ids[k]))
+                    info, data = self._part(self.ids[k])
                     if info["begin"] != k * p + 1 or info["size"] != self.size:
                         raise CannotTell("part out of place")
                     out += data
@@ -411,7 +434,7 @@ class UsenetFile:
                     raise CannotTell("no par2")
                 if len(cands[-1]) > PAR2_MAX_PARTS:
                     raise CannotTell("par2 too big")
-                return b"".join(ydecode(self._body(m))[1] for m in cands[-1])
+                return b"".join(self._part(m)[1] for m in cands[-1])
             except NntpUnavailable as e:
                 raise CannotTell(f"provider {e.kind}") from None
 
@@ -459,7 +482,7 @@ class UsenetFile:
                     self.first.pop(ids[0], None)  # not kept: a long set would hold every first part
                     k0, tail = (off + ln) // p, bytearray()
                     for k in range(k0, len(ids)):
-                        info, data = ydecode(self._body(ids[k]))
+                        info, data = self._part(ids[k])
                         if info["begin"] != k * p + 1 or info["size"] != vsize:
                             raise CannotTell("part out of place")
                         tail += data
