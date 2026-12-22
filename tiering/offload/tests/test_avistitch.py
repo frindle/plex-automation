@@ -20,6 +20,14 @@ from tiering.offload import subkeep  # noqa: E402
 TB = 5  # vop_time_increment bits of the synthetic VOL (resolution 25)
 
 
+def test_with_cpu_encodes_off_an_avi_rebuild_refuses_before_any_encode(monkeypatch):
+    # the offload gate keeps AVIs local with the switch off, but one offloaded before would still reach vopenc
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    orig = SimpleNamespace(tracks={1: {"codec": av.MPEG4}}, vtrack=1, timescale=1000)
+    with pytest.raises(av.sx.OrigRefuse, match="TIERING_CPU_ENCODE"):
+        av._plan(orig, SimpleNamespace(at=0), {}, "/nonexistent")
+
+
 def _bits(s):
     s += "0" * (-len(s) % 8)
     return int(s, 2).to_bytes(len(s) // 8, "big")

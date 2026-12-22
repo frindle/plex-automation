@@ -896,6 +896,8 @@ def plan(a, rep, work):
 
 
 def _plan(orig, a, rep, work):
+    if not sx.cpu_encode():  # the last stop, as stitch.video_cmd's: vopenc is libavcodec's mpeg4 encoder, on the CPU
+        raise sx.OrigRefuse(sx.CPU_OFF)
     vt = orig.tracks[orig.vtrack]
     ts = orig.timescale
     if vt["codec"] != MPEG4:
