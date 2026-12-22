@@ -506,6 +506,15 @@ def _other_res(named: int, ours: int) -> bool:
     return named in _RES_CLASSES and ours in _RES_CLASSES and named != ours
 
 
+def _subs_kept(row, d: Deps, mine) -> bool:
+    return bool(d.donor and mine is not None and subkeep.covers_subs(
+        row.get("stub_path"), row["id"], row.get("sha256"), len(mine.get("subs") or [])))
+
+
+class _WrongBytes(Exception):
+    """The bytes written to the stub are not the ones that were probed."""
+
+
 def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
@@ -529,8 +538,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
     own = frozenset(own)
     mine = own_facts(row, d) if d.probe else None
     # shortcut: a kept file damaged past its header still passes here; its rebuild then takes the donor's subtitles
-    subs_kept = bool(d.donor and mine is not None and subkeep.covers_subs(
-        row.get("stub_path"), id, row.get("sha256"), len(mine.get("subs") or [])))
+    subs_kept = _subs_kept(row, d, mine)
     taken: dict = {}
 
     def accept(rel, raw):
@@ -918,6 +926,18 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         if (_hash_region(stub, 0, lay.head_len) != head_b3
                 or _hash_region(stub, size - lay.tail_len, lay.tail_len) != tail_b3):
             raise ops.OpsError("the stub on disk does not match what was written")
+        if d.probe and not born:  # the written head is what viewers get: probe it as _accept did
+            with open(stub, "rb") as f:
+                head = f.read(min(d.probe_len, lay.head_len))
+            mine = own_facts(row, d)
+            new = {**d.probe(head), "size": size}
+            no = same_cut(mine, new, d, donor=d.donor, subs_kept=_subs_kept(row, d, mine))
+            if no is None and not d.donor:
+                own_path = row.get("lib_path") or row.get("stub_path") or row.get("remote_path")
+                no = class_kept(mine, new, os.path.splitext(own_path or "")[1], os.path.splitext(remote)[1])
+            if no is not None:
+                raise _WrongBytes("the first bytes written to the stub are not what was probed "
+                                  f"from the remote: {no}")
         if born or nohash:  # the stub's head and tail are what a rebuild reads: it must be one it can fill
             from . import stitch
             why = stitch.rebuild_blockers(stub)
@@ -927,6 +947,8 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         _rollback_prepared(db, rec, d)
         if isinstance(e, _Stopping):
             return fail(STOPPED)  # not a try and not a bad release
+        if isinstance(e, _WrongBytes):
+            return bad_release(str(e))  # the upload or its assembly serves wrong bytes
         return fail(f"the new release cannot be imported or read ({type(e).__name__}: {e})")
     manifest = {"v": 1, "id": nid, "ext": ext, "size": size, "mtime_ns": sst.st_mtime_ns,
                 "head_len": lay.head_len, "tail_len": lay.tail_len, "stub_path": stub,
