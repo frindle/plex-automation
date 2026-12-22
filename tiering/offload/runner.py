@@ -632,10 +632,26 @@ class TestUnreadable(OSError):
     __test__ = False  # pytest: not a test class
 
 
+# Test only: the rows a test setup keeps a hold copy of, {"<row id>": {...}}, until the row is whole again. A test's
+# own marks go when it ends; this entry stays, so a test row's later promote (the planner's, after the test played
+# it) is still known as a test row's.
+TEST_HOLDCOPY_FILE = "/state/sync-test/hdr-hold.json"
+
+
+def _test_holdcopy(id, path=None) -> bool:
+    path = path or os.environ.get("TIERING_TEST_HOLDCOPY_FILE") or TEST_HOLDCOPY_FILE
+    try:
+        with open(path) as f:
+            return bool(json.load(f).get(id))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _test_row(id) -> bool:
-    """A row a test owns (held, test-dead or test-unreadable). Its failures are the test's to
-    report: a test-dead stretch fails on purpose, and no test row may stop the night's demotes."""
-    return bool(_test_hold(id) or _test_unreadable(id) or _test_dead(id))
+    """A row a test owns (held, test-dead, test-unreadable, or kept a hold copy of). Its failures are
+    the test's to report: a test-dead stretch fails on purpose, and no test row may stop the night's
+    demotes, also after its test ended."""
+    return bool(_test_hold(id) or _test_unreadable(id) or _test_dead(id) or _test_holdcopy(id))
 
 
 def _test_unreadable(id, path=None) -> bool:

@@ -1540,6 +1540,20 @@ def test_a_test_rows_failure_does_not_stop_the_nights_demotes(tmp_path, monkeypa
     assert w.runner.night["failed"] and "r9" in w.runner._demote_block(w.clock())
 
 
+def test_a_test_rows_failure_after_its_test_ended_does_not_stop_the_night(tmp_path, monkeypatch):
+    # 12-22: f3 ended and removed its marks; the planner then promoted the played test row (on deck) and its
+    # failure stopped the night. The setup's hold-copy entry stays until the row is whole again.
+    w = World(tmp_path, monkeypatch)
+    w.runner.complete = True
+    p = tmp_path / "hdr-hold.json"
+    p.write_text(json.dumps({"t4": {"copy": "x"}, "t5": {}}))
+    monkeypatch.setenv("TIERING_TEST_HOLDCOPY_FILE", str(p))
+    w.runner._note_failure(w.clock(), "promote t4 failed: chunk mismatch", id="t4")
+    assert not w.runner.night["failed"]
+    w.runner._note_failure(w.clock(), "promote t5 failed: chunk mismatch", id="t5")  # an empty entry holds nothing
+    assert w.runner.night["failed"] and "t5" in w.runner._demote_block(w.clock())
+
+
 def _restart(w):
     w.runner = Runner(w.cfg, w.runner.deps, clock=w.clock, sleep=lambda s: None)
 
