@@ -202,6 +202,34 @@ def test_verify_failure_when_the_second_read_differs(e):
     assert st.kv_get(e.db, f"restore:{ID}") is None
 
 
+def test_a_second_read_that_cannot_run_keeps_the_copy_for_the_next_call(e):
+    # AltMount going away during the check says nothing about the copy: nothing is thrown away or downloaded twice
+    imp, down = Importer(), Remote(e.new)
+    down.sha256_full = lambda remote: (_ for _ in ()).throw(ConnectionError("down"))
+    res = restore(e, remote=down, importer=imp)
+    assert not res.ok and "second read of the remote failed" in res.reason
+    assert os.path.islink(e.lib) and st.get(e.db, ID)["state"] == "offloaded"
+    assert os.path.getsize(e.lib + ops.RESTORE_TMP_SUFFIX) == len(e.new) and st.kv_get(e.db, f"restore:{ID}")
+    good = Remote(e.new)
+    res = restore(e, remote=good, importer=imp)
+    assert res.ok and len(imp.calls) == 1 and good.reads == []  # no second import, no byte copied again
+    assert (e.root / "lib" / "Other.Release.2020.1080p.mkv").read_bytes() == e.new
+
+
+def test_a_remote_whose_size_moved_during_the_check_is_not_used(e):
+    before = snap(e)
+    grew = Remote(e.new)
+    sizes = iter([len(e.new)] * 8)
+    grew.size = lambda remote: next(sizes, len(e.new) + 1)
+    seen = []
+    real = grew.sha256_full
+    grew.sha256_full = lambda remote: (seen.append(1), [None for _ in sizes], real(remote))[2]  # the size moves by the second read
+    res = restore(e, remote=grew)
+    assert seen and not res.ok and "remote size changed" in res.reason
+    assert snap(e) == before and st.get(e.db, ID)["state"] == "offloaded"
+    assert st.kv_get(e.db, f"restore:{ID}") is None
+
+
 def test_verify_failure_on_a_zero_filled_hole(e):
     holey = bytearray(e.new)
     holey[5 * MIB:6 * MIB] = bytes(MIB)
