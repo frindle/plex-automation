@@ -1554,6 +1554,20 @@ def test_a_test_rows_failure_after_its_test_ended_does_not_stop_the_night(tmp_pa
     assert w.runner.night["failed"] and "t5" in w.runner._demote_block(w.clock())
 
 
+def test_a_test_rows_promote_does_not_hold_the_nights_demotes(tmp_path, monkeypatch):
+    # 12-22: an mp4 test row sat in "promoting" for 17 minutes and the night's demotes waited for it
+    w = World(tmp_path, monkeypatch)
+    w.runner.complete = True
+    p = tmp_path / "test-dead.json"
+    p.write_text(json.dumps({"t2": [[0, 4]]}))
+    monkeypatch.setenv("TIERING_TEST_DEAD_FILE", str(p))
+    w.runner.promote_running.add("t2")
+    w.runner.promote_todo.append("t2")
+    assert w.runner._demote_block(w.clock()) == ""
+    w.runner.promote_running.add("r1")
+    assert w.runner._demote_block(w.clock()) == "a promote is pending"
+
+
 def _restart(w):
     w.runner = Runner(w.cfg, w.runner.deps, clock=w.clock, sleep=lambda s: None)
 
