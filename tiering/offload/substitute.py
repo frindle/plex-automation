@@ -1235,7 +1235,18 @@ def _sweep_tmp(rec) -> bool:
             return False
         os.rename(tmp, rec["held"])
         return True
-    return rec.get("new_ino") is not None and s.st_ino == rec["new_ino"]  # an undo's own file
+    if rec.get("new_ino") is not None and s.st_ino == rec["new_ino"] and stat.S_ISREG(s.st_mode):
+        try:  # an undo's own file: a second link of the original already at L is only a name
+            n = os.lstat(rec["new_lib"])
+            if n.st_ino == s.st_ino and n.st_dev == s.st_dev:
+                os.unlink(tmp)
+                return True
+        except OSError:
+            pass
+        if rec.get("held") and not os.path.lexists(rec["held"]):  # the original out of its hold: back
+            os.rename(tmp, rec["held"])
+        return True
+    return False
 
 
 def _arr_track(db, d: Deps, row_id, share, size, kind) -> None:
@@ -1368,7 +1379,8 @@ def recover_swaps(db, d: Deps) -> dict:
                     out["stuck"] += 1
                     continue
                 if rec.get("op") == "undo":
-                    err = _undo_complete(db, rec, d)
+                    with ops._id_lock(db, nid) as mine2:  # the substitute is a row of its own too
+                        err = _undo_complete(db, rec, d) if mine2 else ops._BUSY
                     out["forward" if err is None else "stuck"] += 1
                 elif rec.get("phase") != "linking":
                     _rollback_prepared(db, rec, d)
@@ -1420,8 +1432,8 @@ def undo_substitute(db, nid, d: Deps, apply=True) -> ops.Result:
     if not u or new is None:
         return ops.Result(False, new and new["state"], 0, "no swap is recorded for this id")
     old_id = u["old"]
-    with ops._id_lock(db, old_id) as mine:
-        if not mine:
+    with ops._id_lock(db, old_id) as mine, ops._id_lock(db, nid) as mine2:  # both rows: the substitute may be a whole row
+        if not (mine and mine2):
             return ops.Result(False, new["state"], 0, ops._BUSY)
         old = st.get(db, old_id)
         local = bool(u.get("local"))
@@ -1437,6 +1449,9 @@ def undo_substitute(db, nid, d: Deps, apply=True) -> ops.Result:
         if promoted and not local:  # the promoted file would need a hold of its own
             return ops.Result(False, new["state"], 0,
                               "the substitute was promoted and the original is offloaded: no hold for its file")
+        if promoted and _one(db, UNDO_KEY, old_id) is not None:  # its record would be written over
+            return ops.Result(False, new["state"], 0,
+                              "the original is itself a swap's substitute still kept for its undo; not now")
         old_ino = None
         if promoted:  # the plain file at L is the loser: its inode is what `_link_state` looks for
             try:
@@ -1476,6 +1491,11 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
     if state == "unknown":
         return "L cannot be read; journal kept, asked again"
     if state == "other":
+        try:
+            if not _sweep_tmp(rec):  # the original came out of its hold: it goes back first
+                return "the original is out of its hold and the hold is taken; journal kept"
+        except OSError as e:
+            return f"the original could not be put in its hold ({type(e).__name__}); journal kept"
         journal_drop(db, nid)
         return "L is not the substitute's link; not touching it"
     _owner_move(db, rec)
@@ -1487,16 +1507,24 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
             return f"cannot point L back at the original ({type(e).__name__})"  # journal stays: retried
         log.warning("%s: undo: the link is made, a later step failed (%s); finishing", old_id,
                     type(e).__name__)
-    if _link_state(rec) == "new" and rec["new_lib"] != rec["lib"] and _is(
-            rec["lib"], rec["old_name"], None):
-        _unlink_quiet(rec["lib"])  # the old name of a rename, a symlink here
+    if _link_state(rec) == "new" and rec["new_lib"] != rec["lib"]:
+        if rec.get("old_ino") is not None:  # a crash between the two steps of a rename: the promoted file
+            if _is(rec["lib"], None, rec["old_ino"]) and not os.path.lexists(rec["held"]):
+                try:
+                    os.rename(rec["lib"], rec["held"])  # to its hold, never deleted
+                except OSError as e:
+                    return f"the promoted file could not be put in its hold ({type(e).__name__}); journal kept"
+        elif _is(rec["lib"], rec["old_name"], None):
+            _unlink_quiet(rec["lib"])  # the old name of a rename, a symlink here
     _sweep_tmp(rec)
-    if rec.get("promoted") and _link_state(rec) == "new":
+    # the release is not picked again for the original (offloaded or promoted substitute alike)
+    _mark_bad(db, old_id, (st.get(db, nid) or {}).get("nzb_path"))
+    if rec.get("promoted") and _is(rec["held"], None, rec["old_ino"]):
         # the promoted file now sits in the hold: keep it for the grace days (`prune_holds`), and
         # a second undo with the original's id swaps it back
         _put(db, UNDO_KEY, old_id, {
-            "old": nid, "lib": rec["new_lib"], "new_lib": rec["lib"], "share": rec["new_share"],
-            "new_share": rec["share"], "old_name": None, "ext": None, "target": None, "dead": None,
+            "old": nid, "lib": rec["lib"], "new_lib": rec["new_lib"], "share": rec["share"],
+            "new_share": rec["new_share"], "old_name": None, "ext": None, "target": None, "dead": None,
             "old_state": "whole", "old_note": None, "local": True, "held": rec["held"],
             "old_ino": rec["old_ino"], "release": None, "osize": (st.get(db, nid) or {}).get("size"),
             "nohash": True, "swapped": time.time()})

@@ -3092,6 +3092,19 @@ class Runner:
         would be) removed, else None."""
         id = str(row["id"])
         ext = os.path.splitext(row.get("lib_path") or "")[1]
+        if not row.get("stub_path") and row.get("restore_note") == RESTORED_NOTE \
+                and os.path.basename(row.get("lib_path") or "").startswith(".dead-"):
+            # an undone substitute that had been promoted: no stub or manifest, only its dead
+            # name and archived NZBs (the original's row and hold are not touched)
+            if not self.cfg.apply:
+                self._orphan_note(id, "dry", "dry run: would clear the undone promoted row")
+                return 0
+            self._orphan_nzbs(db, row)
+            cols = set(getattr(self.state, "COLUMNS", None) or FALLBACK_COLUMNS)
+            drop = {k: None for k in ("nzb_path", "nzb_path2", "twin_nzb_path") if k in cols}
+            self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None, **drop)
+            self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": 0})
+            return 0
         stub, ls, why = self._orphan_stub(row, ext)
         if stub is None:
             self._orphan_note(id, "keep", "kept: %s", why)
