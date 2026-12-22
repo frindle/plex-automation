@@ -388,8 +388,8 @@ def test_articles_come_from_whichever_provider_has_them(srv, monkeypatch, tmp_pa
 
 
 def test_each_article_of_a_chunk_comes_from_a_provider_that_holds_it_whole(srv, monkeypatch, tmp_path):
-    """One provider lacks one article of the chunk, the other holds a different one damaged: neither
-    can read the chunk alone, and the bytes are still the file's."""
+    """The first provider lacks one article of the chunk and holds another damaged (asked first, so its bad CRC
+    is met), the second lacks a third: neither can read the chunk alone, and the bytes are still the file's."""
     data = os.urandom(10_000)
     ids = [f"m{i}@t" for i in range(4)]
     post(srv, data, ids)
@@ -397,7 +397,10 @@ def test_each_article_of_a_chunk_comes_from_a_provider_that_holds_it_whole(srv, 
     try:
         post(two, data, ids)
         del srv.bodies[ids[1]]
-        two.bodies[ids[2]] = yenc(b"x" * 2500, 3, 4, 5001, len(data))  # wrong bytes, so a wrong CRC there
+        bad = yenc(b"x" * 2500, 3, 4, 5001, len(data))  # right place, wrong bytes, the good bytes' CRC: only the CRC tells
+        bad[-1] = yenc(data[5000:7500], 3, 4, 5001, len(data))[-1]
+        srv.bodies[ids[2]] = bad
+        del two.bodies[ids[0]]
         a = _articles(monkeypatch, tmp_path, [srv, two], nzb_of(("x.mkv", ids, 3000)), len(data))
         assert a.read_articles("/r", 2400, 4000) == data[2400:6400]
         a.close()
