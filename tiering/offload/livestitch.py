@@ -92,6 +92,8 @@ WIDEN_S = 30.0  # a stretch whose end picture cannot be joined (open GOP) ends a
 MAX_RELEASES = 4  # releases one file's rebuild tries before its error stands (see _again)
 PICK_TRIES = 6  # picks of a release that fail in a row (no release tried) before the error stands
 RETRY_PAUSES = (10.0, 30.0)  # a stretch whose build failed is tried again with the same release after each
+PROGRESS_S = 60.0  # a rebuild that builds pieces for minutes says how far it is at least this often
+PROGRESS_S = 60.0  # a rebuild that builds pieces for minutes says how far it is at least this often
 SERVE_PIECE = 4 << 20
 SERVE_AHEAD = 8  # pieces read at once ahead of the reader
 SERVE_KEEP = 16 << 30  # most bytes of the replacement kept on disk during one rebuild
@@ -1142,10 +1144,16 @@ class Rescue:
                 self._list(job, written)  # the step above held them again: readers have them back
         todo = [c for c in range(len(S.chunks)) if c not in built]
         fd = os.open(self.stub, os.O_WRONLY)
+        t_log = time.monotonic()
         try:
             while todo:
                 c = self._next(S, job, todo)
                 todo.remove(c)
+                if time.monotonic() - t_log >= PROGRESS_S:  # an mp4 (every GOP in its slots, several passes) is slow: not silent
+                    t_log = time.monotonic()
+                    done = len(S.chunks) - len(todo) - 1
+                    log.info("live stitch of %s: %d of %d pieces built, %.0f s of %.0f s in %.0f s of work", self.id[:8],
+                             done, len(S.chunks), S.gap_s * done / len(S.chunks), S.gap_s, t_log - t0)
                 pos, blob, _per = self._build_piece(S, c, enc)
                 if pos < job["A"] or pos + len(blob) > job["B"]:
                     raise RescueError("a rebuilt piece falls outside its stretch")
