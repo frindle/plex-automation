@@ -566,6 +566,8 @@ def blockers(path, lo=None, hi=None, gpu=False):
             f = sx.h264_sps_info(sps, lists=True)
             if f.get("profile") not in (66, 77, 88, 100, 110):
                 return "H.264 profile other than 4:2:0 8/10-bit"
+            if "reorder" not in f:  # set last: a parse that stopped early leaves the flags below at their defaults
+                return "an H.264 SPS this cannot read to its end (its interlace and range flags are unknown)"
             # the Matroska rebuild marks such a stretch interlaced (stitch.fake_il_order); nothing here does, and
             # field-coded samples are not paired into frames either
             if not f.get("frame_mbs_only", 1):
@@ -574,6 +576,8 @@ def blockers(path, lo=None, hi=None, gpu=False):
             f = sx.hevc_sps_fields(sps)
             if f.get("chroma_format_idc") != 1 or f.get("bit_depth_luma") not in (8, 10):
                 return "HEVC other than 4:2:0 8/10-bit"
+            if f.get("stop"):  # shortcut: refused, not read past (no library file seen with either); read past them if one turns up
+                return "HEVC %s: the VUI after it (field coding, range) is not read" % f["stop"]
             if f.get("field_seq"):
                 return "HEVC field pictures (VUI field_seq_flag 1): the GPU encoders write frame pictures"
         if f.get("full_range") and (f.get("bit_depth", 8) if vt["codec"] == AVC else f.get("bit_depth_luma")) == 8:

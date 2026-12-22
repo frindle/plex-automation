@@ -182,6 +182,28 @@ def test_a_full_range_h264_mp4_stays_local(monkeypatch):
     assert st.h264_sps_info(_sps(full=1))["full_range"] == 1 and st.h264_sps_info(_sps())["full_range"] == 0
 
 
+def test_an_h264_sps_not_read_to_its_end_stays_local(monkeypatch):
+    # its VUI cut before the full range flag: that flag would read as its default 0, and ffmpeg's yuvj420p would
+    # refuse the rebuild mid-play
+    cut = _sps(full=1)[:8]
+    assert "reorder" not in st.h264_sps_info(cut, lists=True)
+    assert _gate(monkeypatch, cut).startswith("an H.264 SPS this cannot read to its end")
+    assert _gate(monkeypatch, _sps()[:5]).startswith("an H.264 SPS this cannot read to its end")  # before frame_mbs_only
+
+
+def test_an_hevc_sps_read_only_up_to_scaling_lists_or_pcm_stays_local(monkeypatch):
+    # hevc_sps_fields stops there: field_seq and full_range are missing, not 0
+    sps = bytes([33 << 1, 1, 1])
+    hvcc = bytes(21) + b"\x0f\x01\xa1\x00\x01" + len(sps).to_bytes(2, "big") + sps
+    lay = SimpleNamespace(tracks={1: dict(codec=m4.HEVC, entries=1, private=hvcc, dv=None)}, vtrack=1, offs=[], sync=[],
+                          f=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(m4, "Mp4Layout", lambda path: lay)
+    for stop, want in ((None, "too few samples"), ("PCM", "HEVC PCM:"), ("scaling list data in the SPS", "HEVC scaling list")):
+        f = dict(chroma_format_idc=1, bit_depth_luma=8, **({"stop": stop} if stop else {}))
+        monkeypatch.setattr(st, "hevc_sps_fields", lambda sps, f=f: f)
+        assert m4.blockers("x.mp4").startswith(want)
+
+
 def test_a_scaling_matrix_is_read_past_only_when_asked():
     assert "frame_mbs_only" not in st.h264_sps_info(_sps(frame=0, matrix=True))  # a rewrite under this SPS stays refused
     f = st.h264_sps_info(_sps(frame=0, matrix=True), lists=True)
