@@ -3281,3 +3281,11 @@ def test_sets_with_no_hrd_pass_through_byte_for_byte(monkeypatch):
     assert k0[:3] == want and k0[3] == _USER
     assert list(st.split_nals(st.set_ids(HEVC, st.length_prefixed([_IDR], 4), 4, S.pid), 4)) == k0[4:]
     assert S.own_ps[0][0] == sets  # nothing to normalise: the sets as the encoder wrote them
+
+
+def test_an_in_band_set_that_differs_from_codec_private_beyond_the_hrd_refuses(monkeypatch):
+    cp = [_VPS, _hevc_sps_x265(vui=_hevc_vui(7), poc=4), _PPS]
+    inband = [_VPS, _hevc_sps_x265(vui=_hevc_vui(3), poc=6), _PPS]  # decoding would have used this one
+    with pytest.raises(st.ToolError, match="in-band SPS differs"):
+        _run_encodes(monkeypatch, HEVC, [(cp, [inband + [_IDR]])], _hevc_S())
+    _run_encodes(monkeypatch, HEVC, [(cp, [[_VPS, _hevc_sps_x265(vui=_hevc_vui(3), poc=4), _PPS, _IDR]])], _hevc_S())  # HRD only: fine
