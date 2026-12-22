@@ -389,6 +389,9 @@ func TestBadRemoteIsRetriedWithoutAPromoteAndClearedOnAVerify(t *testing.T) {
 	}
 	// A promote runs and the stall is remembered: the bad chunk still waits.
 	w.promoteChunk(t, w.m.HeadLen)
+	// Take in the promote's listing first, so the read's own refresh finds no progress newer
+	// than the stall: only patience, not fresh progress, keeps the read out of the stall branch.
+	h.fill.refresh(time.Now())
 	h.stalledAt.Store(time.Now().UnixNano())
 	res := make(chan syscall.Errno, 1)
 	go func() { _, e := w.readAs(ctxPid(playerPid), h, off+100, 4096); res <- e }()
