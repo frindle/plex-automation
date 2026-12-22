@@ -968,7 +968,7 @@ def test_load_deps_confirm_exact_judges_articles_across_both_providers(tmp_path,
         def size(self, path):
             return 100
     monkeypatch.setattr(alt, "WebDavReader", Reader)
-    monkeypatch.setattr(alt, "ImportClient", lambda reader=None: None)
+    monkeypatch.setattr(alt, "ImportClient", lambda reader=None, fix_nzb=None: None)
     from offload import wiring
 
     class Checker:
@@ -1191,7 +1191,7 @@ def _fake_intake(monkeypatch, calls):
     mk("newznab", load_indexers=lambda raw: [("idx", raw)],
        NewznabClient=lambda ix, state_path=None: ("indexers", ix, state_path))
     mk("altmount", WebDavReader=lambda: "reader",
-       ImportClient=lambda reader=None: ("importer", reader))
+       ImportClient=lambda reader=None, fix_nzb=None: ("importer", reader))
     mk("qualify", qualify=lambda row, **kw: (calls.append((row, kw)), "result")[1])
 
 
