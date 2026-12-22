@@ -1479,6 +1479,47 @@ def test_a_night_failure_says_what_failed_and_keeps_it_across_a_restart(tmp_path
     assert "hole punching" in w.runner._demote_block(w.clock())
 
 
+def _restart(w):
+    w.runner = Runner(w.cfg, w.runner.deps, clock=w.clock, sleep=lambda s: None)
+
+
+def test_a_restart_in_the_window_does_not_qualify_tonights_rows_again(w):
+    # the night file held tried, prelink and indexers_hold, but a start read back only the counters:
+    # every deploy or crash inside the window sent the night's refused rows through the indexers again
+    _two_whole(w)
+    w.qualify_ok = False
+    w.run()
+    assert sorted(w.ops("qualify")) == ["a", "b"]
+    with w.runner.mu:
+        w.runner.night["prelink"] = {"a": "odd file"}
+        w.runner.night["indexers_hold"] = w.clock() + 900
+        w.runner._save_night()
+    _restart(w)
+    assert sorted(w.runner.night["tried"]) == ["a", "b"] and w.runner.night["prelink"] == {"a": "odd file"}
+    w.runner.complete = True
+    assert "indexers" in w.runner._demote_block(w.clock() + 60)
+    w.clock.t += 1000  # past the hold
+    w.run()
+    assert sorted(w.ops("qualify")) == ["a", "b"]
+
+
+def test_a_restart_still_resumes_the_offload_it_cut_short_once(w):
+    _two_whole(w)
+    _raising_demote(w, {"a"}, step=5)  # stands for the kill: the row is left offloading
+    w.run()
+    assert w.ops("demote") == ["a"] and w.state.rows["a"]["state"] == "offloading"
+    with w.runner.mu:  # a kill notes no failure
+        w.runner.night.update(failed=False, why="")
+        w.runner._save_night()
+    _restart(w)
+    w.run()
+    assert w.ops("demote") == ["a", "a"] and w.runner.night["tried"].count("a") == 1
+    with w.runner.mu:
+        w.runner.night.update(failed=False, why="")
+    w.run()
+    assert w.ops("demote").count("a") == 2  # tried in this process: the next night
+
+
 def test_the_demote_skip_reason_is_logged_when_it_changes_not_every_pass(tmp_path, monkeypatch, caplog):
     w = World(tmp_path, monkeypatch)
     _two_whole(w)

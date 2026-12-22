@@ -1255,6 +1255,8 @@ class Runner:
         self.scanner = BadChunkScanner(cfg.events)
         self._db = None
         self.night = self._load_night()
+        # tried by an earlier process: an offload its kill left half done is still resumed, once
+        self.resume_ok = set(self.night.get("tried", ()))
         self.last_pass = None
         self.last_ok = None
         self.passes = 0
@@ -1400,6 +1402,13 @@ class Runner:
                 night["suspect"] = [str(x) for x in d["suspect"]]
             if isinstance(d.get("doubts"), dict):
                 night["doubts"] = {str(k): str(v) for k, v in d["doubts"].items() if v}
+            # a restart inside the window must not qualify tonight's rows again, nor forget a hold
+            if isinstance(d.get("tried"), list):
+                night["tried"] = [str(x) for x in d["tried"]]
+            if isinstance(d.get("prelink"), dict):
+                night["prelink"] = {str(k): str(v) for k, v in d["prelink"].items()}
+            if isinstance(d.get("indexers_hold"), (int, float)):
+                night["indexers_hold"] = float(d["indexers_hold"])
             return night
         except (OSError, ValueError, KeyError, TypeError):
             return {"start": None, "bytes": 0, "failed": False}
@@ -4487,7 +4496,8 @@ class Runner:
         with self.mu:  # nzb_/import_unsure rows wait out their retry delay
             waiting = {i for i, (s, _, t) in self.unsure_retry.items()
                        if n is not None and s == n["start"] and t > now}
-        todo = [] if block else [r for r in dcands if r["id"] not in tried and r["id"] not in waiting]
+        todo = [] if block else [r for r in dcands if r["id"] not in waiting and (
+            r["id"] not in tried or (r["state"] == "offloading" and r["id"] in self.resume_ok))]
         # Said once when the reason changes, not on every pass (a failure early in the night
         # otherwise repeats its line every minute until morning).
         if block != self.last_block:
@@ -4942,7 +4952,9 @@ class Runner:
         if not self._may_demote(row):
             return  # not on the TIERING_ONLY_PATHS allowlist; nothing remote runs
         with self.mu:
-            n.setdefault("tried", []).append(id)
+            self.resume_ok.discard(id)
+            if id not in n.setdefault("tried", []):
+                n["tried"].append(id)
             self._save_night()
         if row.get("rating_key") in self.desired_rks:
             return
