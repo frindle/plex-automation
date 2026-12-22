@@ -563,12 +563,19 @@ def blockers(path, lo=None, hi=None, gpu=False):
         if sps is None:
             return "no SPS in the sample entry"
         if vt["codec"] == AVC:
-            if sx.h264_sps_info(sps).get("profile") not in (66, 77, 88, 100, 110):
+            f = sx.h264_sps_info(sps, lists=True)
+            if f.get("profile") not in (66, 77, 88, 100, 110):
                 return "H.264 profile other than 4:2:0 8/10-bit"
+            # the Matroska rebuild marks such a stretch interlaced (stitch.fake_il_order); nothing here does, and
+            # field-coded samples are not paired into frames either
+            if not f.get("frame_mbs_only", 1):
+                return "interlaced H.264 (field or MBAFF pictures): the MP4 rebuild writes progressive frames only"
         else:
             f = sx.hevc_sps_fields(sps)
             if f.get("chroma_format_idc") != 1 or f.get("bit_depth_luma") not in (8, 10):
                 return "HEVC other than 4:2:0 8/10-bit"
+            if f.get("field_seq"):
+                return "HEVC field pictures (VUI field_seq_flag 1): the GPU encoders write frame pictures"
         if gpu:
             if not sx.hw_dec():
                 return "no GPU decode (TIERING_QSV, TIERING_HWDEC)"

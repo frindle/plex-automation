@@ -139,6 +139,48 @@ def test_dolby_vision_sample_entry_is_rebuilt_like_hvc1(tmp_path):
     assert st.rebuild_blockers(str(dv)) is None
 
 
+def _sps(frame=1, matrix=False, full=None):
+    """a High profile H.264 SPS NAL. frame 0: frame_mbs_only_flag 0 with MBAFF. matrix: a scaling matrix before
+    it. full: a VUI whose video signal type carries this full range flag"""
+    ue0, ue1 = (1, 1), (2, 3)
+    f = [ue0, ue1, ue0, ue0, (0, 1)]  # id 0, 4:2:0, 8-bit luma and chroma, no bypass
+    f += [(1, 1), (1, 1), (17, 9)] + [(0, 1)] * 7 if matrix else [(0, 1)]  # list 0 alone; its first delta (-8) ends it
+    f += [ue0, (3, 3), ue1, (0, 1), ue1, ue1]  # frame numbers, order count type 2, 1 reference, no gaps, 2x2 macroblocks
+    f += [(1, 1)] if frame else [(0, 1), (1, 1)]
+    f += [(1, 1), (0, 1)]  # direct 8x8, no crop
+    f += [(0, 1)] if full is None else [(1, 1), (0, 1), (0, 1), (1, 1), (5, 3), (full, 1)] + [(0, 1)] * 7
+    s = "".join(format(v, "0%db" % n) for v, n in f) + "1"
+    s += "0" * (-len(s) % 8)
+    body = bytes(int(s[i:i + 8], 2) for i in range(0, len(s), 8))
+    assert b"\0\0" not in body  # nothing an encoder would have had to escape
+    return bytes([0x67, 100, 0, 40]) + body
+
+
+def _gate(monkeypatch, sps):
+    """blockers' answer for an avc1 MP4 whose sample entry holds this SPS. The stand-in has no samples: a stream
+    that passes every header check ends at "too few samples"."""
+    avcc = bytes([1, 100, 0, 40, 0xFF, 0xE1]) + len(sps).to_bytes(2, "big") + sps + b"\x01\x00\x04\x68\xce\x38\x80"
+    lay = SimpleNamespace(tracks={1: dict(codec=m4.AVC, entries=1, private=avcc, dv=None)}, vtrack=1, offs=[], sync=[],
+                          f=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(m4, "Mp4Layout", lambda path: lay)
+    return m4.blockers("x.mp4")
+
+
+def test_an_interlaced_h264_mp4_stays_local(monkeypatch):
+    # the rebuild writes progressive frames under its own SPS and marks nothing interlaced: a player that
+    # deinterlaces by the stream's flags would show the rebuilt stretch combed
+    assert _gate(monkeypatch, _sps()) == _gate(monkeypatch, _sps(matrix=True)) == "too few samples or sync samples"
+    for matrix in (False, True):  # the flag is read behind a scaling matrix too
+        assert _gate(monkeypatch, _sps(frame=0, matrix=matrix)).startswith("interlaced H.264")
+
+
+def test_a_scaling_matrix_is_read_past_only_when_asked():
+    assert "frame_mbs_only" not in st.h264_sps_info(_sps(frame=0, matrix=True))  # a rewrite under this SPS stays refused
+    f = st.h264_sps_info(_sps(frame=0, matrix=True), lists=True)
+    assert (f["frame_mbs_only"], f["mbaff"], f["poc_type"], f["ref"]) == (0, 1, 2, 1)
+    assert st.h264_sps_info(_sps(frame=0))["frame_mbs_only"] == 0
+
+
 # ---------------------------------------------------------------- a real rebuild of an open-GOP MP4
 
 NEED_ENC = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("x265")), reason="needs ffmpeg and the x265 command line")

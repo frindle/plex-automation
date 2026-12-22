@@ -1680,9 +1680,11 @@ def _rbsp(nal: bytes) -> bytes:
 H264_HIGH = (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135)  # profiles whose SPS carries chroma and depth
 
 
-def h264_sps_info(sps: bytes) -> dict:
+def h264_sps_info(sps: bytes, lists=False) -> dict:
     """profile, level, sps_id and (when no scaling matrix) the reference frame count, the frame number and order
-    count widths, frame_mbs_only and the VUI's max_num_reorder_frames ("reorder": None without that restriction)"""
+    count widths, frame_mbs_only and the VUI's max_num_reorder_frames ("reorder": None without that restriction).
+    lists: read on past a scaling matrix. Only for a gate that asks what the stream is: a rewrite under such an
+    SPS would decode with lists our encoder did not use, which the missing fields stop."""
     b = _rbsp(sps)
     info = {"profile": b[0], "level": b[2]}
     try:
@@ -1696,7 +1698,15 @@ def h264_sps_info(sps: bytes) -> dict:
             r.ue()
             r.u(1)
             if r.u(1):
-                return info
+                if not lists:
+                    return info
+                for i in range(12 if info["chroma"] == 3 else 8):
+                    if r.u(1):
+                        last = nxt = 8
+                        for _ in range(16 if i < 6 else 64):
+                            if nxt:
+                                nxt = (last + r.se()) % 256
+                            last = nxt or last
         info["fn_bits"] = r.ue() + 4
         poc = info["poc_type"] = r.ue()
         if poc == 0:
