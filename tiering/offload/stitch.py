@@ -6803,7 +6803,8 @@ def own_sets(S, nals):
     """(ids, our sets as every key frame of the encode that wrote nals carries them): HRD dropped, the ids of ours.
     The first encode of the stretch fixes the sets (S.pid). A later one whose sets are the same bytes shares them;
     one that still differs in what decoding uses (a floor_v encode, whose sizes and rates differ, is the expected
-    case) never puts other bytes under an id in use: it gets ids of its own, ToolError when none is free. Every
+    case) never puts other bytes under an id in use: it gets ids of its own, or the stretch's first when none is free
+    (a warning; the chunk plays, its decoder re-inits at a key frame). Every
     set is as long as the encode's own or shorter (its ids may take a bit more), so S.ps_est holds"""
     codec = S.vt["codec"]
     norm = [drop_hrd(codec, x) for x in nals]
@@ -6816,9 +6817,9 @@ def own_sets(S, nals):
             used = list(split_nals(S.keep_ps, S.nal_len)) + [x for _s, _i, out in book for x in out]
             try:
                 ids = pick_ps_ids(codec, used)
-            except Refuse:
-                raise ToolError("a later encode of the stretch has parameter sets that differ from the first's in what decoding "
-                                "uses and no parameter set id is left to give them") from None
+            except Refuse:  # a rebuild must not fail: the first's ids, other bytes under them (a decoder re-init at a key frame)
+                print("stitch: no parameter set id is left for a later encode's sets; they take the stretch's first ids", file=sys.stderr)
+                ids = S.pid
         else:
             ids = S.pid
         out = list(split_nals(set_ids(codec, length_prefixed(norm, S.nal_len), S.nal_len, ids), S.nal_len))

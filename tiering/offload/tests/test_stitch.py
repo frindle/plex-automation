@@ -3264,12 +3264,13 @@ def test_sets_that_differ_in_what_decoding_uses_never_share_an_id(monkeypatch, h
     assert len(S.own_ps) == 2 and S.own_ps[1][1] != S.pid
 
 
-def test_a_stretch_with_no_parameter_set_id_left_refuses(monkeypatch):
+def test_a_stretch_with_no_parameter_set_id_left_takes_the_first_ids(monkeypatch, capsys):
     S = _hevc_S()
     S.keep_ps = st.length_prefixed([bytes([34 << 1, 1]) + _bits(_ue(i), _ue(0), "0101") for i in st.PPS_REWRITE_IDS], 4)
     sets = [_VPS, _hevc_sps_x265(vui=_hevc_vui(3), poc=6), _PPS]
-    with pytest.raises(st.ToolError, match="no parameter set id is left"):
-        _run_encodes(monkeypatch, HEVC, [_hevc_enc(7), (sets, [sets + [_IDR]])], S)
+    _run_encodes(monkeypatch, HEVC, [_hevc_enc(7), (sets, [sets + [_IDR]])], S)  # no ToolError: a rebuild must not fail
+    assert len(S.own_ps) == 2 and S.own_ps[1][1] is S.pid  # the first's ids, not ids of its own
+    assert "no parameter set id is left" in capsys.readouterr().err
 
 
 def test_sets_with_no_hrd_pass_through_byte_for_byte(monkeypatch):
