@@ -326,3 +326,39 @@ func TestManifestRejectsANegativeCueGap(t *testing.T) {
 		t.Fatalf("cue_gap 0: %v", err)
 	}
 }
+
+// A chunk the remote cannot verify (a lost, wrong or corrupt article) while the promote has not
+// started yet: the read waits for the promote under the wait timeout, as for a gone chunk, and is
+// never cut short to the remote, which has nothing to serve. This read, and the next ones of the
+// same chunk, must not get EIO at the no-fill or stall limit.
+func TestRemoteFirstBadRemoteWaitsPastNoFillAndStall(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.PlayerWaits = false
+	w.s.cfg.NoFill = 200 * time.Millisecond
+	w.s.cfg.FillStall = 300 * time.Millisecond
+	h := w.open(t)
+	off := w.m.HeadLen + 4*w.m.ChunkSize
+	w.rs.zeroLo.Store(off)
+	w.rs.zeroHi.Store(off + w.m.ChunkSize)
+	w.rs.zeroTimes.Store(1000) // the chunk never verifies from the remote
+	var done [2]chan readRes
+	for i := range done {
+		done[i] = make(chan readRes, 1)
+		go func(i int) {
+			time.Sleep(time.Duration(i) * 700 * time.Millisecond) // the second read comes after the first limit passed
+			b, e := w.readAs(ctxPid(playerPid), h, off+100, 4096)
+			done[i] <- readRes{b, e}
+		}(i)
+	}
+	select {
+	case r := <-done[0]:
+		t.Fatalf("the read ended (errno %v) before the promote listed the chunk", r.err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	w.promoteChunk(t, off)
+	for i := range done {
+		if r := <-done[i]; r.err != 0 || !bytes.Equal(r.b, w.data[off+100:off+100+4096]) {
+			t.Fatalf("read %d: errno %v", i, r.err)
+		}
+	}
+}
