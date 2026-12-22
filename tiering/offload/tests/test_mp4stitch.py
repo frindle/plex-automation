@@ -174,6 +174,14 @@ def test_an_interlaced_h264_mp4_stays_local(monkeypatch):
         assert _gate(monkeypatch, _sps(frame=0, matrix=matrix)).startswith("interlaced H.264")
 
 
+def test_a_full_range_h264_mp4_stays_local(monkeypatch):
+    # ffmpeg decodes it as yuvj420p, which the rebuild's plan refuses: the gate has to say so before the offload
+    assert _gate(monkeypatch, _sps(full=0)) == "too few samples or sync samples"
+    for matrix in (False, True):
+        assert _gate(monkeypatch, _sps(full=1, matrix=matrix)).startswith("full-range 8-bit video")
+    assert st.h264_sps_info(_sps(full=1))["full_range"] == 1 and st.h264_sps_info(_sps())["full_range"] == 0
+
+
 def test_a_scaling_matrix_is_read_past_only_when_asked():
     assert "frame_mbs_only" not in st.h264_sps_info(_sps(frame=0, matrix=True))  # a rewrite under this SPS stays refused
     f = st.h264_sps_info(_sps(frame=0, matrix=True), lists=True)

@@ -576,6 +576,8 @@ def blockers(path, lo=None, hi=None, gpu=False):
                 return "HEVC other than 4:2:0 8/10-bit"
             if f.get("field_seq"):
                 return "HEVC field pictures (VUI field_seq_flag 1): the GPU encoders write frame pictures"
+        if f.get("full_range") and (f.get("bit_depth", 8) if vt["codec"] == AVC else f.get("bit_depth_luma")) == 8:
+            return "full-range 8-bit video (yuvj420p), which the MP4 rebuild does not map yet"  # _plan's check, asked before the offload
         if gpu:
             if not sx.hw_dec():
                 return "no GPU decode (TIERING_QSV, TIERING_HWDEC)"

@@ -1725,20 +1725,24 @@ def h264_sps_info(sps: bytes, lists=False) -> dict:
         info["mbaff"] = 0 if info["frame_mbs_only"] else r.u(1)
         info["d8"] = r.u(1)
         info["crop"] = tuple(r.ue() for _ in range(4)) if r.u(1) else None
-        info["reorder"] = _h264_vui_reorder(r) if r.u(1) else None
+        info["full_range"] = 0  # until the VUI says otherwise
+        info["reorder"] = _h264_vui_reorder(r, info) if r.u(1) else None
     except (IndexError, ValueError):
         pass
     return info
 
 
-def _h264_vui_reorder(r: Bits):
-    """max_num_reorder_frames of the VUI at r, or None when it carries no bitstream restriction"""
+def _h264_vui_reorder(r: Bits, info=None):
+    """max_num_reorder_frames of the VUI at r, or None when it carries no bitstream restriction. info, when given,
+    takes the video signal type's full range flag"""
     if r.u(1) and r.u(8) == 255:  # aspect ratio
         r.u(32)
     if r.u(1):  # overscan
         r.u(1)
     if r.u(1):  # video signal type
-        r.u(4)
+        full = r.u(4) & 1
+        if info is not None:
+            info["full_range"] = full
         if r.u(1):
             r.u(24)
     if r.u(1):  # chroma location
@@ -2302,12 +2306,13 @@ def _sps_tail(r, f):
         lt = [(r.u(f["log2_max_poc_lsb"]), r.u(1)) for _ in range(k)]
     f["lt_sps"] = tuple(lt)
     f["tmvp"], f["strong_intra"] = r.u(1), r.u(1)
-    r.scan = None
+    r.scan, r.full = None, 0
     try:
         f["vui_colour"] = _vui_colour(r)
     except IndexError:
         f["vui_colour"] = None
     f["field_seq"], f["frame_field_info"] = r.scan or (None, None)  # None: the VUI is absent or unreadable
+    f["full_range"] = r.full
     return f
 
 
@@ -2321,7 +2326,7 @@ def _vui_colour(r):
         r.u(1)
     colour = None
     if r.u(1):  # video signal type: format, full range, then the colour description
-        r.u(4)
+        r.full = r.u(4) & 1
         if r.u(1):
             colour = (r.u(8), r.u(8))
     try:  # then the matrix, chroma location, neutral chroma, and the two flags that say how fields are coded
