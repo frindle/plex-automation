@@ -57,6 +57,7 @@ MAX_RETRY = 5            # per-interval lower-bitrate re-encodes
 CHUNK_S = 30.0           # video is encoded in chunks of whole cue intervals, each at its own rate
 RUN_RATIO = 0.6          # a chunk's encode is split where an interval's room falls under this share of another's in its run
 FILL_MIN = 0.8           # an interval whose picture fills less of its room than this gets a second, richer encode
+FILL_PASSES = 3          # most fill passes of an interval run (refill)
 FILL_STEP = 1.8          # most the second encode raises the rate (Quick Sync lands ~60% under its target: lab 2717 left 30% void)
 COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
 COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
@@ -6952,14 +6953,10 @@ def build_chunk(S, c):
             rate.update({i: bps for i in range(a, b)})
             if str(S.v.get("enc")).endswith("_qsv") and not has_x:
                 rooms = [room_bytes(ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid, S.fb)[1] for i in range(a, b)]
-                used = [sum(len(d_) for _t, _k, d_ in vpk[i]) for i in range(a, b)]
-                # each thin interval gets the rate its own fill asks for: one scale for the run left a busy
-                # second at its room and a quiet one at half of it
-                for ga, gb, s_ in fill_groups(used, rooms):
-                    for i, v2 in run_encode(a + ga, a + gb, bps * s_, maxr * s_, "videof_%d_%d.mkv" % (c, a + ga)).items():
-                        if interval_blob(ivs[i]["t"], vtn, v2, S.aux_by[i], ivs[i]["end_pos"] - ivs[i]["pos"])[0]:
-                            vpk[i], rate[i] = v2, int(bps * s_)
-                            filled.add(i)
+                filled |= refill(
+                    a, b, bps, maxr, rooms, vpk, rate,
+                    lambda x, y, r_, m_: run_encode(x, y, r_, m_, "videof_%d_%d.mkv" % (c, x)),
+                    lambda i, v2: bool(interval_blob(ivs[i]["t"], vtn, v2, S.aux_by[i], ivs[i]["end_pos"] - ivs[i]["pos"])[0]))
     parts, per = [], []
     for i in range(i0, i1):
         iv = ivs[i]
@@ -7066,6 +7063,33 @@ def fill_groups(used, rooms):
         elif sc:
             out.append([i, i + 1, sc, sc])
     return [(a, b, s_) for a, b, s_, _last in out]
+
+
+def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES):
+    """the fill pass of cue intervals [a, b) (encoded at bps / maxr), repeated: Quick Sync lands far under its target
+    at a high rate (one pass left a grainy 1080p row at 0.97 SSIM), so each round asks the intervals still under
+    FILL_MIN of their room for the rate their fill now needs, on top of the last. run(x, y, bps, maxr) -> {i: packets};
+    fits(i, packets) says whether interval i holds them. vpk and rate take the richer encodes that fit and fill more;
+    an interval whose richer encode did not is not asked again. Returns the intervals that took one"""
+    got, stuck, scale = set(), set(), {}
+
+    def used(i):
+        return sum(len(d_) for _t, _k, d_ in vpk[i])
+    for _ in range(passes):
+        # each thin interval gets the rate its own fill asks for: one scale for the run left a busy
+        # second at its room and a quiet one at half of it
+        groups = fill_groups([rooms[i - a] if i in stuck else used(i) for i in range(a, b)], rooms)
+        if not groups:
+            break
+        for ga, gb, s_ in groups:
+            f = min(scale.get(i, 1.0) for i in range(a + ga, a + gb)) * s_
+            for i, v2 in run(a + ga, a + gb, bps * f, maxr * f).items():
+                if fits(i, v2) and sum(len(d_) for _t, _k, d_ in v2) > used(i):
+                    vpk[i], rate[i], scale[i] = v2, int(bps * f), f
+                    got.add(i)
+                else:
+                    stuck.add(i)
+    return got
 
 
 def iv_pos(S, i):
