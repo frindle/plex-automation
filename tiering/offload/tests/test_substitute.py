@@ -513,3 +513,89 @@ def test_a_runner_stop_during_the_fetch_rolls_back_and_defers(tmp_path, monkeypa
     assert os.path.basename(os.readlink(w.lib)) == "aaaaaaaaaaaaaaaa.mkv"
     assert w.sub.journal_all(w.db) == {} and w.sub.bad_releases(w.db, w.row["id"]) == []
     assert w.sub._deferred(w.db, w.row["id"], w.deps) == w.sub.STOPPED
+
+
+@pytest.mark.parametrize("new,ext,why", [
+    ({"vcodec": "h264", "bit_depth": 10, "hdr": []}, ".mkv", "video codec h264"),
+    ({"vcodec": "hevc", "bit_depth": 8, "hdr": []}, ".mkv", "bit depth 8"),
+    ({"vcodec": "hevc", "bit_depth": 10, "hdr": ["pq"]}, ".mkv", "HDR"),
+    ({"vcodec": "hevc", "bit_depth": 10, "hdr": []}, ".mp4", "container"),
+    ({"vcodec": "hevc", "bit_depth": 10, "hdr": []}, ".MKV", None),
+])
+def test_class_kept(new, ext, why):
+    from offload import substitute as sub
+    own = {"vcodec": "hevc", "bit_depth": 10, "hdr": []}
+    no = sub.class_kept(own, new, ".mkv", ext)
+    assert (no is None) if why is None else (why in no and no.startswith(sub.DURABLE_REFUSALS))
+
+
+def test_class_kept_holds_nothing_unknown_to_account():
+    from offload import substitute as sub
+    own = {"vcodec": None, "bit_depth": None, "hdr": None}
+    assert sub.class_kept(own, {"vcodec": "h264", "bit_depth": 8, "hdr": ["pq"]}, ".mkv", ".mkv") is None
+
+
+@pytest.mark.parametrize("donor,vcodec,bits,taken", [(False, "h264", 8, False), (False, "hevc", 10, True),
+                                                      (True, "h264", 8, True)])
+def test_a_release_must_be_our_format_class_unless_it_is_a_donor(tmp_path, monkeypatch, donor, vcodec, bits, taken):
+    import dataclasses
+    w = world(tmp_path, monkeypatch, found=None)
+    monkeypatch.setattr(w.sub, "own_facts", lambda row, d: {"vcodec": "hevc", "bit_depth": 10, "hdr": []})
+    monkeypatch.setattr(w.sub, "same_cut", lambda *a, **k: None)
+    d = dataclasses.replace(w.deps, donor=donor,
+                            probe=lambda head: {"vcodec": vcodec, "bit_depth": bits, "hdr": []})
+    res = w.sub.choose(w.db, w.row, d, True)
+    assert res["ok"] is taken
+    if not taken:
+        assert w.sub.bad_releases(w.db, w.row["id"]) == ["plan.nzb"]
+
+
+@pytest.mark.parametrize("fact,ours,theirs", [("cc", False, True), ("interlaced", False, True),
+                                              ("vstreams", 1, 2), ("height", 1080, 2160)])
+def test_class_kept_each_new_fact(fact, ours, theirs):
+    from offload import substitute as sub
+    own = {"vcodec": "hevc", "bit_depth": 10, "hdr": [], fact: ours}
+    assert sub.class_kept(own, {**own, fact: ours}, ".mkv", ".mkv") is None
+    no = sub.class_kept(own, {**own, fact: theirs}, ".mkv", ".mkv")
+    assert no and no.startswith(sub.DURABLE_REFUSALS)
+    assert sub.class_kept({**own, "height": 1080}, {**own, "height": 800}, ".mkv", ".mkv") is None  # same class
+
+
+def _probed_swap(tmp_path, monkeypatch, probe_set=True, bad_head=False):
+    # 12-22 Grey's S14E08: the probed head was fine, the bytes written to the stub were not
+    import dataclasses
+    w = world(tmp_path, monkeypatch, found=None)
+    w.st.upsert(w.db, {"id": w.row["id"], "play_ms": 100000})
+    w.row = w.st.get(w.db, w.row["id"])
+    monkeypatch.setattr(w.sub, "own_facts", lambda row, d: {"duration_s": 100.0})
+    monkeypatch.setattr(w.sub, "same_cut", lambda own, new, d, **k: None if new["duration_s"] == 100.0
+                        else f"another cut: its run time differs by {int(abs(100 - new['duration_s']))} s")
+    first = []
+
+    def read_range(remote, off, n):
+        data = DATA[off:off + n]
+        if off == 0 and bad_head:
+            if first:
+                return b"X" * len(data)
+            first.append(1)
+        return data
+    w.reader.read_range = read_range
+    probe = (lambda head: {"duration_s": 100.0 if head[:1] == DATA[:1] else 5.0}) if probe_set else None
+    return w, dataclasses.replace(w.deps, probe=probe)
+
+
+def test_a_swap_whose_written_head_is_not_the_probed_one_is_refused(tmp_path, monkeypatch):
+    w, d = _probed_swap(tmp_path, monkeypatch, bad_head=True)
+    r = w.sub.substitute_release(w.db, w.row, d)
+    assert not r.ok and "not what was probed" in r.reason and "run time" in r.reason
+    assert os.path.basename(os.readlink(w.lib)) == "aaaaaaaaaaaaaaaa.mkv"
+    assert w.sub.journal_all(w.db) == {} and os.listdir(w.tmp / "stubs") == ["aaaaaaaaaaaaaaaa.mkv"]
+    assert w.sub.bad_releases(w.db, w.row["id"]) == ["plan.nzb"]
+
+
+@pytest.mark.parametrize("probe_set", [True, False])
+def test_a_swap_with_a_matching_written_head_or_no_probe_goes_through(tmp_path, monkeypatch, probe_set):
+    w, d = _probed_swap(tmp_path, monkeypatch, probe_set=probe_set)
+    r = w.sub.substitute_release(w.db, w.row, d)
+    assert r.ok, r.reason
+    assert os.path.basename(os.readlink(w.lib)) != "aaaaaaaaaaaaaaaa.mkv"

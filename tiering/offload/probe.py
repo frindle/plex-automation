@@ -10,7 +10,7 @@ way: the result then has no play time, and the caller treats that as "cannot be 
 `parse` is the text reader on its own: {"duration_s": float | None, "audio": [language, ...],
 "audio_tracks": [{"lang", "codec", "channels", "lossless", "commentary"}, ...], "subs": [language, ...],
 "subs_forced": [language, ...] (the subtitle tracks flagged forced: ffmpeg's "(forced)" flag or a title with
-"forced"; ours translate the foreign-language parts), "width": int | None, "height": int | None, "res": int | None}. `res` is the resolution class
+"forced"; ours translate the foreign-language parts), "width": int | None, "height": int | None, "res": int | None, "bit_depth": int | None (8, 10, 12 from the first picture stream's pixel format), "cc": bool | None (A53 closed captions in the picture stream), "interlaced": bool | None (field order in the pixel format), "vstreams": int | None (picture streams that are not cover art)}. `res` is the resolution class
 (2160, 1080, 720, 480, 360) from the width and the height together, so a cropped scope picture
 (1920x800, 3840x1600) is of the class of its width. Languages are ISO 639-2 codes as ffmpeg prints them, mapped to one spelling
 (`ger` and `deu` are the same); an untagged track is None.
@@ -105,7 +105,8 @@ def hdr_layers(video: str) -> list:
 
 def parse(text: str) -> dict:
     out = {"duration_s": None, "audio": [], "audio_tracks": [], "subs": [], "subs_forced": [], "width": None,
-           "height": None, "res": None, "hdr": None, "vcodec": None}
+           "height": None, "res": None, "hdr": None, "vcodec": None, "bit_depth": None,
+           "cc": None, "interlaced": None, "vstreams": None}
     in_video = False  # reading the side data lines of the first picture stream
     m = _DUR.search(text)
     if m:
@@ -139,13 +140,19 @@ def parse(text: str) -> dict:
             out["subs"].append(cur["lang"])
             if cur["forced"]:
                 out["subs_forced"].append(cur["lang"])
-        elif out["height"] is None and "attached pic" not in rest:
+        elif kind == "Video" and "attached pic" not in rest:
+            out["vstreams"] = (out["vstreams"] or 0) + 1
+        if kind == "Video" and out["height"] is None and "attached pic" not in rest:
             d = _DIM.search(rest)
             if d:
                 out["width"], out["height"] = int(d.group(1)), int(d.group(2))
                 out["res"] = res_class(out["width"], out["height"])
                 out["hdr"] = hdr_layers(rest)
                 out["vcodec"] = rest.split(None, 1)[0].strip(",").lower()
+                pf = re.search(r"\byuvj?\d{3}p(\d\d)?", rest)
+                out["cc"] = "closed captions" in line.lower()
+                out["interlaced"] = bool(re.search(r"\b(top|bottom)( coded)? first\b", rest))
+                out["bit_depth"] = (int(pf.group(1)) if pf.group(1) else 8) if pf else None
                 in_video = True
     return out
 

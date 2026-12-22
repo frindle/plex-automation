@@ -181,3 +181,19 @@ def test_a_chapter_or_attachment_title_never_marks_the_last_sound_track_as_comme
 """
     f = probe.parse(text)
     assert [t["commentary"] for t in f["audio_tracks"]] == [False]
+
+
+@pytest.mark.parametrize("pix,expect", [("yuv420p10le(tv, bt709)", 10), ("yuv420p(tv, bt709)", 8),
+                                        ("yuv420p12le", 12), ("", None)])
+def test_bit_depth_from_the_pixel_format(pix, expect):
+    text = f"  Stream #0:0: Video: hevc (Main 10), {pix}, 1920x1080, 23.98 fps\n"
+    assert probe.parse(text)["bit_depth"] == expect
+
+
+def test_cc_interlace_and_picture_track_count():
+    v = "  Stream #0:0: Video: h264 (High), yuv420p(tv, bt709, top first), 720x480, Closed Captions, 29.97 fps\n"
+    r = probe.parse(v + "  Stream #0:1: Video: mjpeg, yuvj420p, 600x600 (attached pic)\n"
+                    "  Stream #0:2: Video: h264, yuv420p, 720x480\n")
+    assert (r["cc"], r["interlaced"], r["vstreams"]) == (True, True, 2)
+    r = probe.parse("  Stream #0:0: Video: h264 (High), yuv420p(tv, progressive), 1920x1080, 24 fps\n")
+    assert (r["cc"], r["interlaced"], r["vstreams"]) == (False, False, 1)
