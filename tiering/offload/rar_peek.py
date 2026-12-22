@@ -17,6 +17,7 @@ import io
 import re
 from xml.etree.ElementTree import ParseError, iterparse
 
+from . import nntp_stat
 from .nntp_stat import ProviderCfg, _Conn
 from .usenet_read import ydecode
 
@@ -155,16 +156,19 @@ def peek(nzb_bytes: bytes, cfg: ProviderCfg | None, conn_factory=_Conn) -> str:
     """"encrypted", "clear" or "unknown" for an NZB. Never raises."""
     if cfg is None:
         return "unknown"
-    conn = None
+    conn = pcfg = None
+    ok = False
     try:
         mid = first_volume(nzb_bytes)
         if mid is None:
             return "unknown"
-        conn = conn_factory(dataclasses.replace(cfg, timeout=min(cfg.timeout, PEEK_TIMEOUT)))
-        conn.open()
+        pcfg = dataclasses.replace(cfg, timeout=min(cfg.timeout, PEEK_TIMEOUT))
+        # a link from the shared budget, so parallel peeks never add to a full one (no link: unknown)
+        conn = nntp_stat.take(pcfg, factory=conn_factory)
         lines = conn.body(mid)
         if not lines or sum(len(x) + 1 for x in lines) > MAX_BYTES:
             return "unknown"
+        ok = True  # the link answered; a bad article is not its fault
         _info, data = ydecode(lines)
         return classify(data)
     except Exception:  # fail open, whatever went wrong
@@ -172,6 +176,6 @@ def peek(nzb_bytes: bytes, cfg: ProviderCfg | None, conn_factory=_Conn) -> str:
     finally:
         if conn is not None:
             try:
-                conn.close()
+                nntp_stat.give(pcfg, conn, ok=ok, factory=conn_factory)
             except Exception:
                 pass

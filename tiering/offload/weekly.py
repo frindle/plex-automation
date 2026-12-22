@@ -523,6 +523,9 @@ def _write_report(path, *, now, rows, checked, ok, flagged, failed, unchecked, r
           f"Restore paths lost: {lost}.",
           f"Files with a twin (a second upload of the same bytes): {twins}; "
           f"twins lost this run: {twins_lost}.", ""]
+    busy = sum(1 for r in unchecked if any(x.endswith("_busy") for x in r["unchecked"]))
+    if busy:
+        L += [f"Files not checked because no provider link was free: {busy}.", ""]
     if unreached:
         L += [f"Time budget spent: {unreached} files not reached tonight; they go first tomorrow.", ""]
     if ran_full:

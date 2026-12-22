@@ -384,3 +384,16 @@ def test_one_info_line_gives_the_seconds_each_step_took(world, caplog):
     assert all(f"{w} " in lines[0] for w in ("nzb", "import", "hash", "stat", "restore", "twin")) \
         and lines[0].endswith("s)") and "(ok," in lines[0]
     assert "!hash" in lines[1] and "hash_mismatch" in lines[1]
+
+
+def test_stat_busy_is_not_tonight_and_not_an_outage(world, monkeypatch):
+    monkeypatch.setattr(ns, "STAT_WAIT_S", 0.1)
+    cfg = world.sec.cfg()
+    held = [ns.take(cfg, priority=True) for _ in range(cfg.conns)]  # the whole budget is out
+    try:
+        r = world.run()
+    finally:
+        for c in held:
+            ns.give(cfg, c, ok=False, priority=True)
+    assert not r.ok and r.reasons == ["stat_unsure"]  # "_unsure": the runner retries it, no event or strike
+    assert r.steps["stat_secondary"]["kind"] == "busy"

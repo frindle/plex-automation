@@ -337,6 +337,8 @@ class UsenetFile:
                 self._give(i, c, False)
                 raise
             self._give(i, c, True)
+            if getattr(self.tl, "dl", None) is not None:  # progress: the next wait for a link gets a fresh budget
+                self.tl.dl = time.monotonic() + max(x.timeout for x in self.cfgs)
             if lines is None:
                 raise ArticleMissing("article not on the provider")
             return lines

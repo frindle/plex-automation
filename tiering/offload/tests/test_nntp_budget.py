@@ -437,3 +437,36 @@ def test_provider_fix_busy_lets_the_restore_go_on(e, srv):  # noqa: F811
     assert [r for r, _ in imp.calls] == [b"<nzb/>"]  # the original goes in
     ns.give(cfg, held[0], ok=False, priority=True)
     assert nzb_order.provider_fix(cfg)(b"<nzb/>")[1]["why"] == "no rar set"  # and the slot was not lost
+
+
+def test_a_victim_keeps_its_slot_counted_until_it_is_closed():
+    cfg = cfg_of(conns=1, port=3)
+    other = type("Other", (FakeConn,), {})
+    a = ns.take(cfg, factory=FakeConn)
+    ns.give(cfg, a, ok=True, factory=FakeConn)
+    seen = []
+    a.close = lambda: seen.append(budget(cfg).used)  # the count at the moment the old link closes
+    c = ns.take(cfg, factory=other)  # a taker the idle link cannot serve evicts it
+    assert seen == [1] and budget(cfg).used == 1 and c is not a
+
+
+def test_peek_takes_its_link_from_the_budget(srv):
+    from tiering.offload import rar_peek
+    cfg = srv.cfg(conns=1, timeout=0.2)
+    held = hold(cfg, 1)
+    assert rar_peek.peek(make_nzb(["p@t"]), cfg) == "unknown"  # no link free: unknown, no extra link
+    assert budget(cfg).used == 1
+    ns.give(cfg, held[0], ok=False, priority=True)
+
+
+def test_a_read_that_made_progress_gets_a_fresh_wait_for_its_next_link(srv):
+    data = os.urandom(P * 2)
+    mids = ["g0@t", "g1@t"]
+    post(srv, data, mids)
+    cfg = srv.cfg(conns=2, timeout=0.5)
+    u = ur.UsenetFile(nzb_of(("x.mkv", mids, P)), cfg, len(data), priority=True)
+    with u._deadline():
+        u.tl.dl = time.monotonic() - 1  # the read's deadline is long past
+        u._body(0, mids[0])  # a free slot is taken past it
+        assert u.tl.dl > time.monotonic()  # and the progress extends it
+    u.close()

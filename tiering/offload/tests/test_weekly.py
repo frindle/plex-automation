@@ -297,3 +297,17 @@ def test_a_stored_alternative_a_swap_found_junk_is_replaced(tmp_path, bad):
             assert row["nzb_path2"] is None and row["restore_score"] == 0
     finally:
         e.close()
+
+
+def test_busy_rows_are_counted_in_the_report(tmp_path, monkeypatch):
+    from tiering.offload import nntp_stat as ns
+    monkeypatch.setattr(ns, "STAT_WAIT_S", 0.05)
+    env = Env(tmp_path, ["Alpha", "Bravo"], alts=["Alpha", "Bravo"])
+    try:
+        held = [ns.take(env.prim.cfg(), priority=True) for _ in range(env.prim.cfg().conns)]
+        env.run()
+        assert "Files not checked because no provider link was free: 2." in env.text()
+        for c in held:
+            ns.give(env.prim.cfg(), c, ok=False, priority=True)
+    finally:
+        env.close()

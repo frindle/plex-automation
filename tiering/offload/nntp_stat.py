@@ -257,7 +257,9 @@ def take(cfg: ProviderCfg, *, priority: bool = False, deadline: float | None = N
     time.monotonic() value (default: cfg.timeout from now); a slot that is free is taken even
     past it. Background takers (``priority`` False) keep two links for the player and wait behind
     waiting players. ``fresh``: not an idle link (the last one failed). Raises NoConnection at the
-    deadline, or whatever opening the link raises (the slot is given back). Pair with ``give``."""
+    deadline, or whatever opening the link raises (the slot is given back). Idle links are reused
+    only by a taker with the same ``factory`` object (a different callable never reuses them: it
+    evicts and reopens). Pair with ``give``."""
     factory = factory or _Conn
     if deadline is None:
         deadline = time.monotonic() + cfg.timeout
@@ -282,10 +284,11 @@ def take(cfg: ProviderCfg, *, priority: bool = False, deadline: float | None = N
                     victim = None
                     if b.used >= limit:  # room only by closing an idle link that could not serve us
                         victim = next((e for e in b.idle if fresh or e[1] is not factory), None)
-                        if victim:
+                        if victim:  # its slot passes to us, still counted: closed before ours opens
                             b.idle.remove(victim)
-                            b.used -= 1
                             close_now.append(victim[0])
+                            b.nonprio += not priority
+                            break
                     if b.used < limit:
                         b.used += 1
                         b.nonprio += not priority

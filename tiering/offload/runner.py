@@ -4610,6 +4610,8 @@ class Runner:
         else:
             with self.mu:
                 self.demote_todo = deque(r["id"] for r in todo)
+            with self.demote_cv:
+                self.demote_cv.notify_all()  # a waiting worker sees the new queue now
             self._spawn_demote_worker()
 
         self.counts = {"promotes_planned": len(pjobs), "promotes_running": len(self.promote_running),
@@ -4916,6 +4918,8 @@ class Runner:
             for _share, d in self.cfg.path_map:
                 if paths._under(os.path.normpath(str(disk)), d):
                     # the disk root, so /mnt/disk1/Movies and /mnt/disk1/TV share a key
+                    # only /mnt/<disk> prefixes are grouped by disk; any other prefix is its own key
+                    # (two prefixes of one disk outside /mnt would overlap: map the disk root there)
                     return "/".join(d.split("/")[:3]) if d.startswith("/mnt/") else d
             if self.cfg.path_map:
                 return "?"
@@ -5004,6 +5008,9 @@ class Runner:
                 reserved = False
                 try:
                     while True:
+                        if self.stop.is_set():
+                            self._requeue(id)  # a wait ended by stop must not start a demote
+                            return
                         self._yield_to_watched()
                         now = self.clock()
                         skip = ""
@@ -5017,8 +5024,11 @@ class Runner:
                                         self.demote_reserved[id] = size
                                     reserved = True
                         # others' reservations alone hold it: wait for one to end, then ask again
-                        if (skip == "wait" or block.startswith("the night's byte cap")) \
-                                and not self.stop.is_set() and self._wait_reserved_end():
+                        # a "wait" is asked again even if none is left (it ended meanwhile): the row fits alone
+                        if skip == "wait":
+                            self._wait_reserved_end()
+                            continue
+                        if block.startswith("the night's byte cap") and self._wait_reserved_end():
                             continue
                         break
                     if block:

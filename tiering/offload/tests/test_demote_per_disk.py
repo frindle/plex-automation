@@ -334,3 +334,29 @@ def test_path_map_key_is_the_disk_root_and_st_dev_is_cached(tmp_path, monkeypatc
     w.runner._demote_key(str(tmp_path / "x" / "a.mkv"))
     w.runner._demote_key(str(tmp_path / "x" / "b.mkv"))
     assert calls == [str(tmp_path / "x")]
+
+
+def test_a_wait_whose_reservation_ended_asks_again_instead_of_dropping_the_row(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a"], hold=0.01, demote_concurrency=2)
+    asked = []
+    real = Runner._over_cap
+
+    def over(self, db, id, now, size):
+        asked.append(1)
+        return "wait" if len(asked) == 1 else real(self, db, id, now, size)
+    monkeypatch.setattr(Runner, "_over_cap", over)
+    monkeypatch.setattr(Runner, "_wait_reserved_end", lambda self: False)  # it ended before the snapshot
+    r.w.run()
+    assert r.order == ["m0"] and len(asked) >= 2
+
+
+def test_a_wait_ended_by_stop_starts_nothing_and_keeps_the_row(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a"], demote_concurrency=2)
+    monkeypatch.setattr(Runner, "_over_cap", lambda self, db, id, now, size: "wait")
+
+    def end(self):
+        self.stop.set()
+        return True
+    monkeypatch.setattr(Runner, "_wait_reserved_end", end)
+    r.w.run()
+    assert r.order == [] and list(r.w.runner.demote_todo) == ["m0"]

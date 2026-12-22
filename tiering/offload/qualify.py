@@ -2122,6 +2122,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             res = (stat_ok.get(content_key(nzb_bytes)) if label == "primary" and nzb_bytes else None) \
                 or fn(nzb_path)
         except NntpUnavailable as e:
+            if e.kind == "busy":  # no link came free (the shared budget is full): not the provider's fault
+                return fail(f"stat_{label}", "stat_unsure", kind="busy")  # "_unsure": not tonight, nothing recorded
             return fail(f"stat_{label}", f"stat_unavailable_{label}", kind=e.kind)
         except _ERRORS as e:
             return fail(f"stat_{label}", f"stat_unavailable_{label}", kind=type(e).__name__)
