@@ -382,6 +382,11 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		return nil
 	}
 	srv := h.srv
+	// A chunk the remote failed to verify (lost, wrong or corrupt articles) is as gone as a held
+	// one: the remote has nothing to serve, so only the promote's rebuild can. It is waited for
+	// under WaitTimeout, never cut short to the remote by the no-fill or stall limits.
+	b := h.badRemote.Load()
+	bad := b >= first && b <= last
 	if srv.runnerPaused() && !h.anyHeld(first, last) {
 		// No promote will start: skip the wait. The want still goes out for a runner that resumes.
 		if miss, ok := h.firstMissing(first, last); ok {
@@ -390,7 +395,7 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		srv.m.PausedRemote.Add(1)
 		return errFillStalled
 	}
-	if sa := h.stalledAt.Load(); sa != 0 && time.Since(time.Unix(0, sa)) < stallMemory && !h.fill.lastProgress().After(time.Unix(0, sa)) && !h.anyHeld(first, last) {
+	if sa := h.stalledAt.Load(); sa != 0 && !bad && time.Since(time.Unix(0, sa)) < stallMemory && !h.fill.lastProgress().After(time.Unix(0, sa)) && !h.anyHeld(first, last) {
 		// The promote was found stalled a moment ago and has listed nothing since: do not wait it
 		// out again. The want still goes out, so a runner that comes back picks it up.
 		if miss, ok := h.firstMissing(first, last); ok {
@@ -443,7 +448,7 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		if lp := h.fill.lastProgress(); lp.After(since) {
 			since = lp
 		}
-		held := h.anyHeld(first, last)
+		held := h.anyHeld(first, last) || bad
 		if nf := srv.cfg.NoFill; !held && nf > 0 && nf < srv.cfg.WaitTimeout && time.Since(start) >= nf && !h.fillFileExists() {
 			// No promote has started (the runner is down). Like a stall, and remembered the same
 			// way until the fill file lists chunks.
