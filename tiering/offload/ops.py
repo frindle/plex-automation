@@ -1041,7 +1041,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         # every GOP of the punch, not only the first keyframe's (rebuild_blockers): a stretch the rebuild would refuse keeps the file local now, not mid-stream
         if avi and (why := avistitch.blockers(lib, *cut)):
             return Result(False, state, step, f"avi: {why}")
-        if cut and not mp4 and (why := stitch.lost_blocker(lib, *cut)):  # the frame times the live rebuild would refuse
+        # the frame times the live rebuild would refuse; TIERING_REBUILD_GATE=0 (the runner's rebuild gate off) skips it
+        if cut and not mp4 and os.environ.get("TIERING_REBUILD_GATE", "1").strip() != "0" and (
+                why := stitch.lost_blocker(lib, *cut)):
             return Result(False, state, step, f"mkv: {why}")
         subs = subkeep.sub_tracks(lib) if cut and not mp4 else {}
         aud = subkeep.audio_tracks(lib) if cut and not mp4 else {}  # unit hashes of the audio the punch loses

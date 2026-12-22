@@ -153,6 +153,17 @@ def test_a_punch_the_live_rebuild_would_refuse_keeps_the_file_whole(tmp_path, mo
         e.db.close()
 
 
+def test_the_rebuild_gate_off_skips_that_check(tmp_path, monkeypatch):
+    e = env_for(tmp_path, build([A1], blk([AUD])))
+    monkeypatch.setenv("TIERING_REBUILD_GATE", "0")  # the e2e stack's fake media
+    monkeypatch.setattr(sx, "lost_blocker", lambda p, A, B: "asked")
+    try:
+        r = e.offload()
+        assert r.ok, r
+    finally:
+        e.db.close()
+
+
 def test_a_subtitle_tap_failing_leaves_the_audio_hashes_and_the_offload_going(tmp_path):
     laced_sub = Laced(b"\x01xx", 0x04)
     tracks, blocks = [A1, S1], blk([AUD])

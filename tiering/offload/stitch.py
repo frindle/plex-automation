@@ -4726,8 +4726,8 @@ def anchor_frames(dd, sc, vbefore, vafter, ivt, end_t):
     cue in it is an anchor, and between two anchors the frames are spaced evenly, as many as the period dd (ns)
     gives, so each cue keeps its own time and no error builds up from one cue to the next. 12-22 (3316): WEB-DL frame
     times step 0.25-0.85 ms at irregular joins (25 of 678 H.264 files, 2 of 400 HEVC), so no grid fits a 40-min gap.
-    A step of over ANCHOR_STEP_MAX of a period between two anchors (a frame dropped or doubled), or frames after
-    the gap off the period, is refused."""
+    A step of over ANCHOR_STEP_MAX of a period between two anchors (more than a segment join's clock step), or
+    frames after the gap off the period, is refused."""
     vb, va = sorted(set(vbefore)), sorted(set(vafter) | {end_t})
     if not vb:
         raise OrigRefuse("no frame stored before the gap")
