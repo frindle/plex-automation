@@ -290,3 +290,11 @@ def test_step3_rehashes_stub_and_refuses_on_mismatch(env):
     assert not os.path.islink(env.lib) and os.path.isfile(env.lib)
     assert not os.path.lexists(env.manifest) and not os.path.lexists(env.chunks)
     assert env.read_lib() == env.data
+
+
+def test_an_applied_offload_logs_the_seconds_each_step_took(env, caplog):
+    import logging
+    with caplog.at_level(logging.INFO, logger="tiering.offload"):
+        assert env.offload().ok
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("offload "))
+    assert all(f"{w} " in line for w in ("scan", "link", "rescan", "swap", "holders", "punch"))

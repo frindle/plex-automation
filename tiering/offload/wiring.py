@@ -78,7 +78,9 @@ class Clients:
         self.indexers = newznab.NewznabClient(
             newznab.load_indexers(e.get("NEWZNAB_INDEXERS", "")), state_path=state_path, **report)
         self.reader = altmount.WebDavReader()
-        self.importer = altmount.ImportClient(reader=self.reader)
+        # a RAR set AltMount fails on ("bad volume number") is retried once in its headers' order
+        self.importer = altmount.ImportClient(
+            reader=self.reader, fix_nzb=_mod("nzb_order").provider_fix(cfgs["primary"]))
         self.stat_primary = nntp.Checker(cfgs["primary"])
         self.stat_secondary = None if cfgs["secondary"] is None else nntp.Checker(cfgs["secondary"])
         if self.stat_secondary is None:

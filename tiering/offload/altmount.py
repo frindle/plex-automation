@@ -351,7 +351,7 @@ class ImportClient:
                  reader: WebDavReader | None = None, mount_path: str | None = None,
                  category: str | None = None, poll_interval: float = 2.0,
                  timeout: float = 1800.0, sleep=time.sleep, clock=time.monotonic,
-                 http_timeout: float = 60.0):
+                 http_timeout: float = 60.0, fix_nzb=None):
         url = url if url is not None else os.environ.get("ALTMOUNT_URL", "")
         apikey = apikey if apikey is not None else os.environ.get("ALTMOUNT_API_KEY", "")
         if not url or not apikey:
@@ -366,6 +366,7 @@ class ImportClient:
         self._timeout = timeout
         self._sleep = sleep
         self._clock = clock
+        self._fix = fix_nzb  # raw -> (raw, info): the retry of a RAR set AltMount cannot read
         self._jobs: dict = {}  # path an import returned -> the job id this client made for it
         self._jobs_mu = threading.Lock()
 
@@ -454,7 +455,26 @@ class ImportClient:
 
         Raises ImportFailed if AltMount marks the job failed, ImportTimeout if
         it is not done in time. The caller keeps its own archive copy of the NZB.
+        A RAR set AltMount cannot read ("bad volume number": volume labels that disagree
+        with the headers) is imported once more with ``fix_nzb``'s relabelled copy, when
+        that changes the NZB; the same articles, so the proof of the bytes is unchanged.
         """
+        try:
+            return self._import_once(nzb_bytes, release_name)
+        except ImportFailed as e:
+            if e.reason != "rar_unreadable" or self._fix is None:
+                raise
+            try:
+                fixed, info = self._fix(nzb_bytes)
+            except Exception:  # noqa: BLE001  # best effort: the first failure stands
+                raise e from None
+            if not info.get("changed"):
+                raise
+            logging.getLogger(__name__).info("altmount: RAR volumes put in header order (%s), "
+                                             "importing again", info.get("volumes"))
+            return self._import_once(fixed, release_name)
+
+    def _import_once(self, nzb_bytes: bytes, release_name: str) -> str:
         job_id = uuid.uuid4().hex
         self._add(nzb_bytes, release_name, job_id)
         deadline = self._clock() + self._timeout

@@ -371,3 +371,16 @@ def test_audio_alike_counts_source_and_sound_tokens_only():
     # a bare d, dd or dp inside a name (a group, a word) is no sound tag
     assert audio_alike("Movie d dd dp 2019 AMZN", "Movie 2019 d dd dp NF") == 0
     assert audio_alike("Show S01E01 AMZN WEB-DL DDP5.1", "Show S01E01 AMZN WEB-DL DDP5.1 Atmos") == 3
+
+
+def test_one_info_line_gives_the_seconds_each_step_took(world, caplog):
+    import logging
+    with caplog.at_level(logging.INFO, logger="tiering.offload.qualify"):
+        assert world.run().ok
+        _bad_hash(world)
+        assert not world.run().ok
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("qualify ")]
+    assert len(lines) == 2
+    assert all(f"{w} " in lines[0] for w in ("nzb", "import", "hash", "stat", "restore", "twin")) \
+        and lines[0].endswith("s)") and "(ok," in lines[0]
+    assert "!hash" in lines[1] and "hash_mismatch" in lines[1]
