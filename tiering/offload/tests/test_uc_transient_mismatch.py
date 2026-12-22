@@ -2,6 +2,8 @@
 in time) is read again after a pause; only wrong reads after every pause are a mismatch."""
 import os
 import sys
+import threading
+import time
 
 import pytest
 
@@ -86,3 +88,53 @@ def test_articles_that_cannot_tell_leave_the_re_reads(monkeypatch, arts):
     with pytest.raises(ops.ChunkMismatch):
         ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 30.0)
     assert r.asked == 1 and r.reads == len(ops.MISMATCH_PAUSES) + 1 and len(sleeps) == 3
+
+
+class SlowArticles(Reader):
+    """The copy reads wrong every time; its articles answer `arts` once `go` is set."""
+
+    def __init__(self, arts):
+        super().__init__(99)
+        self.arts, self.asked, self.go = arts, 0, threading.Event()
+
+    def read_articles(self, path, off, n):
+        self.asked += 1
+        self.go.wait(10)
+        return self.arts
+
+
+def test_a_watched_wrong_read_does_not_wait_on_its_articles_and_asks_one_at_a_time(monkeypatch):
+    from tiering.offload import ops
+    monkeypatch.setattr(ops, "QUICK_PAUSES", (0.2,))
+    monkeypatch.setattr(ops, "_sleep", lambda s: None)
+    r, d = SlowArticles(GOOD), blake3.blake3(GOOD).digest()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(ops.ChunkMismatch):
+            ops._fetch_chunk(r, "/x", 0, 64, d, 30.0, quick=lambda: True)
+        assert time.monotonic() - t0 < 2 and r.reads == 2 and r.asked == 1
+        with pytest.raises(ops.ChunkMismatch):  # the first one's read is still out: not asked again
+            ops._fetch_chunk(r, "/x", 64, 64, d, 30.0, quick=lambda: True)
+        assert r.asked == 1
+    finally:
+        r.go.set()
+
+
+def test_a_watched_wrong_read_takes_right_articles_back_within_the_pause(monkeypatch):
+    from tiering.offload import ops
+    monkeypatch.setattr(ops, "QUICK_PAUSES", (5.0,))
+    sleeps = []
+    monkeypatch.setattr(ops, "_sleep", sleeps.append)
+    r = SlowArticles(GOOD)
+    r.go.set()
+    assert ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 30.0, quick=lambda: True) == GOOD
+    assert r.reads == 1 and r.asked == 1 and sleeps == []
+
+
+def test_articles_back_after_the_pause_still_settle_the_last_wrong_read(monkeypatch):
+    from tiering.offload import ops
+    monkeypatch.setattr(ops, "QUICK_PAUSES", (0.1,))
+    r = SlowArticles(GOOD)
+    monkeypatch.setattr(ops, "_sleep", lambda s: (r.go.set(), time.sleep(0.3)))
+    assert ops._fetch_chunk(r, "/x", 0, 64, blake3.blake3(GOOD).digest(), 30.0, quick=lambda: True) == GOOD
+    assert r.reads == 2 and r.asked == 1

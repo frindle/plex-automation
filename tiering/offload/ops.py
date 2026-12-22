@@ -27,7 +27,7 @@ import stat as stat_mod
 import tempfile
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import wait as _wait_futures
 from dataclasses import dataclass
 from typing import Callable, NamedTuple, Protocol
@@ -2246,10 +2246,11 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
     with backoff for up to retry_s. A hash mismatch is re-read after each of
     `mismatch_pauses` (AltMount zero-fills a segment it did not fetch in time and still
     answers 206, so a wrong read can pass); the one after the last pause raises
-    ChunkMismatch. `quick()`, asked at each mismatch: True uses QUICK_PAUSES instead."""
+    ChunkMismatch. `quick()`, asked at each mismatch: True uses QUICK_PAUSES instead, and the first
+    wrong read's articles (_from_articles) are asked beside the pause, not before it."""
     if mismatch_pauses is None:
         mismatch_pauses = MISMATCH_PAUSES
-    deadline, delay, bad = None, 1.0, 0
+    deadline, delay, bad, arts = None, 1.0, 0, None
     started = _mono()
     while True:
         if abort is not None and abort.is_set():
@@ -2275,24 +2276,70 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
         if _is_torrent(remote_path):
             raise ChunkMismatch(off)  # its pieces were checked: other bytes mean another file, no re-read helps
         q = quick is not None and quick()
-        if bad == 1 and (got := _from_articles(reader, remote_path, off, n)) is not None:
-            if blake3.blake3(got).digest() == digest:
-                log.warning("chunk at %d: wrong bytes from the copy, right ones from its articles", off)
-                return got
-            log.warning("chunk at %d: its articles hold other bytes (or none) too; no re-reads", off)
-            raise ChunkMismatch(off)  # no re-read changes that
+        if bad == 1 and q:
+            # a player waits: its articles are asked beside the re-read, not before it (12-22 f3e s3: the
+            # answer took 36 s, the six chunks out each waiting behind the one before on its provider link)
+            arts = _articles_soon(reader, remote_path, off, n)
+        elif bad == 1 and (got := _from_articles(reader, remote_path, off, n)) is not None:
+            return _from_its_articles(got, digest, off)
         pauses = QUICK_PAUSES if q else mismatch_pauses
-        if bad > len(pauses) or _mono() - started >= retry_s > 0:
-            raise ChunkMismatch(off)  # the re-reads are used up, or this copy's time is
-        pause = pauses[bad - 1]
+        used_up = bad > len(pauses) or _mono() - started >= retry_s > 0  # the re-reads, or this copy's time
+        pause = 0.0 if used_up else pauses[bad - 1]
         if retry_s > 0:
             pause = max(0.0, min(pause, retry_s - (_mono() - started)))  # never past this copy's time
+        if arts is not None:  # its answer, if back within the pause (at the last wrong read: if back already)
+            t0 = _mono()
+            _wait_futures([arts], timeout=pause)
+            if arts.done():
+                got, arts = arts.result(), None
+                if got is not None:
+                    return _from_its_articles(got, digest, off)
+            if abort is not None and abort.is_set():
+                raise _Aborted()
+            pause = max(0.0, pause - (_mono() - t0))
+        if used_up:
+            raise ChunkMismatch(off)
         log.warning("chunk at %d: wrong bytes; reading it again in %.0fs", off, pause)
         if abort is not None:
             if abort.wait(pause):  # a cancelled promote or a twin switch does not sit out the pause
                 raise _Aborted()
         else:
             _sleep(pause)
+
+
+def _from_its_articles(got, digest, off):
+    """The chunk read straight from its articles: right bytes, or ChunkMismatch (no re-read changes that)."""
+    if blake3.blake3(got).digest() == digest:
+        log.warning("chunk at %d: wrong bytes from the copy, right ones from its articles", off)
+        return got
+    log.warning("chunk at %d: its articles hold other bytes (or none) too; no re-reads", off)
+    raise ChunkMismatch(off)
+
+
+_ARTS_OUT: set = set()  # (reader, copy) with a straight read out: another would only queue behind it
+_ARTS_MU = threading.Lock()
+
+
+def _articles_soon(reader, remote_path, off, n):
+    """_from_articles in a thread of its own: a Future of its answer, or None when the reader has no
+    read_articles or one is already out for this copy."""
+    if getattr(reader, "read_articles", None) is None:
+        return None
+    key = (id(reader), remote_path)  # the thread holds the reader: its id is not reused while out
+    with _ARTS_MU:
+        if key in _ARTS_OUT:
+            return None
+        _ARTS_OUT.add(key)
+    fut = Future()
+
+    def run():
+        try:
+            fut.set_result(_from_articles(reader, remote_path, off, n))
+        finally:
+            with _ARTS_MU:
+                _ARTS_OUT.discard(key)
+    threading.Thread(target=run, name="promote-articles", daemon=True).start()
+    return fut
 
 
 def _from_articles(reader, remote_path, off, n):
