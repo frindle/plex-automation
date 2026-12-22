@@ -6774,14 +6774,18 @@ def drop_hrd(codec: str, nal: bytes) -> bytes:
         return nal
 
 
-def own_nals(codec: str, data: bytes, n: int) -> bytes:
+def own_nals(codec: str, data: bytes, n: int, ref=()) -> bytes:
     """a length-prefixed access unit of ours without the encoder's own parameter sets (every key frame brings the
     stretch's, see own_sets) and without its buffering period and picture timing SEI messages (they describe the
-    HRD drop_hrd took out); other SEI stays"""
+    HRD drop_hrd took out); other SEI stays. An in-band set that is not (HRD aside) one of ref, the encode's
+    CodecPrivate sets, would have decoded the slices against a set we then drop: ToolError"""
     hevc = codec == "V_MPEGH/ISO/HEVC"
     out = []
     for x in split_nals(data, n):
         if x and nal_type(codec, x) in ((32, 33, 34) if hevc else (7, 8)):
+            if ref and drop_hrd(codec, x) not in ref:
+                raise ToolError("our encode's in-band %s differs from its CodecPrivate one in more than the HRD"
+                                % ({32: "VPS", 33: "SPS", 34: "PPS", 7: "SPS", 8: "PPS"}[nal_type(codec, x)]))
             continue
         ms = sei_msgs(x, hevc) if x else []
         if any(t in (0, 1) for t, _p in ms):
@@ -6855,7 +6859,8 @@ def vpackets(S, path, slots):
     og = getattr(S, "v", {}).get("og")
     # our own sets (not the original's, not a shared SPS): the same bytes at every key frame of the stretch, whichever encode
     own = bool(S.pid) and not S.pid.get("share") and not og
-    conv = lambda data: (own_nals if own else lambda _c, d, _n: d)(S.vt["codec"], convert_nal_length(data, ours["nal_len"], S.nal_len), S.nal_len)  # noqa: E731
+    ref = [drop_hrd(S.vt["codec"], x) for x in ours["nals"]]
+    conv = lambda data: (own_nals if own else lambda _c, d, _n, _r: d)(S.vt["codec"], convert_nal_length(data, ours["nal_len"], S.nal_len), S.nal_len, ref)  # noqa: E731
     if il is not None:  # fake-interlaced: our SPS and every picture say interlaced
         sps = next(x for x in ours["nals"] if x[0] & 0x1F == 7)
         sp, pp = h264_sps_info(sps), fake_il_pps(next(x for x in ours["nals"] if x[0] & 0x1F == 8))
