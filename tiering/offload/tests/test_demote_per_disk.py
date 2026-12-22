@@ -1,6 +1,10 @@
 """Several demotes at once, at most one per disk; the night's cap and the NNTP limit hold."""
+import json
+import logging
+import os
 import threading
 import time
+from collections import deque
 
 from test_runner import GB, World, Res
 from offload import usenet_read as ur
@@ -11,7 +15,7 @@ from offload.runner import Runner
 class Rig:
     """A World whose demote waits `hold` seconds and records how many ran at once."""
 
-    def __init__(self, tmp_path, monkeypatch, disks, hold=0.15, **cfg):
+    def __init__(self, tmp_path, monkeypatch, disks, hold=0.15, sizes=None, real_key=False, **cfg):
         self.cur = self.peak = 0
         self.mu = threading.Lock()
         self.hold, self.order, self.queue = hold, [], []
@@ -35,9 +39,13 @@ class Rig:
         monkeypatch.setattr(World, "_demote", demote)
         self.w = World(tmp_path, monkeypatch, **cfg)
         for i, d in enumerate(disks):
-            self.w.row(f"m{i}", i, self.w.movie(i), "whole")
-        monkeypatch.setattr(Runner, "_demote_key", lambda s, id: disks[int(id[1:])]
-                            if s.cfg.demote_concurrency > 1 else 0)
+            path = self.w.movie(i, path=str(tmp_path / (d if real_key else "lib") / f"m{i}.mkv"))
+            if real_key:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+            self.w.row(f"m{i}", i, path, "whole", **({"size": sizes[i]} if sizes else {}))
+        if not real_key:  # a stand-in key by file name; the real-key tests below do not patch
+            monkeypatch.setattr(Runner, "_demote_key", lambda s, disk: disks[int(os.path.basename(disk)[1:-4])]
+                                if s.cfg.demote_concurrency > 1 else 0)
         spawn = Runner._spawn_demote_worker
 
         def snap(s):
@@ -98,6 +106,167 @@ def test_a_failure_stops_new_starts(tmp_path, monkeypatch):
     r.during = during
     r.w.run()
     assert sorted(r.order) == sorted(r.queue[:2])
+
+
+def _two_disk_map(tmp_path):
+    return [("/share", str(tmp_path / "d1")), ("/share", str(tmp_path / "d2"))]
+
+
+def test_path_map_keys_one_demote_per_disk_prefix(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["d1", "d1", "d2"], real_key=True, demote_concurrency=3,
+            path_map=_two_disk_map(tmp_path))
+    ev = {"m0": threading.Event(), "m2": threading.Event()}
+    per_disk = {}
+    mu = threading.Lock()
+    bad = []
+
+    def during(world, db, row):
+        disk = os.path.dirname(row["lib_path"])
+        with mu:
+            per_disk[disk] = per_disk.get(disk, 0) + 1
+            if per_disk[disk] > 1:
+                bad.append(row["id"])
+        try:
+            if row["id"] in ev:  # m0 (disk 1) and m2 (disk 2) must be inside at the same time
+                ev[row["id"]].set()
+                other = ev["m2" if row["id"] == "m0" else "m0"]
+                assert other.wait(5)
+            world.state.set_state(db, row["id"], "offloaded")
+            return Res(True, "offloaded")
+        finally:
+            with mu:
+                per_disk[disk] -= 1
+    r.during = during
+    r.w.run()
+    assert sorted(r.order) == ["m0", "m1", "m2"] and not bad
+    assert r.w.runner.disk_key == {"m0": str(tmp_path / "d1"), "m1": str(tmp_path / "d1"),
+                                   "m2": str(tmp_path / "d2")}
+
+
+def test_path_map_key_does_not_stat(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, demote_concurrency=2, path_map=_two_disk_map(tmp_path))
+    monkeypatch.setattr(os, "stat", lambda *a, **k: (_ for _ in ()).throw(AssertionError("stat")))
+    assert w.runner._demote_key(str(tmp_path / "d2" / "x" / "y.mkv")) == str(tmp_path / "d2")
+
+
+def test_no_path_map_key_is_st_dev_taken_once(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, demote_concurrency=2)
+    f = tmp_path / "f.mkv"
+    f.write_text("x")
+    assert w.runner._demote_key(str(f)) == os.stat(f).st_dev
+    assert World(tmp_path, monkeypatch).runner._demote_key(str(f)) == 0  # concurrency 1: no key
+
+
+def test_unknown_disk_key_is_question_mark_and_never_overlaps(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, demote_concurrency=2, path_map=_two_disk_map(tmp_path))
+    assert w.runner._demote_key("/elsewhere/x.mkv") == "?"  # under no disk prefix
+    assert World(tmp_path, monkeypatch, demote_concurrency=2).runner._demote_key(
+        str(tmp_path / "missing.mkv")) == "?"
+    rn = w.runner
+    rn.demote_todo = deque(["a", "b"])  # no key known for either
+    assert rn._demote_take() == ("a", "?")
+    out, done = [], threading.Event()
+
+    def second():
+        out.append(rn._demote_take())
+        done.set()
+    t = threading.Thread(target=second)
+    t.start()
+    assert not done.wait(0.3)  # "?" is one disk: b waits for a
+    with rn.demote_cv:
+        rn.demote_busy.discard("?")
+        rn.demote_cv.notify_all()
+    assert done.wait(5)
+    t.join(5)
+    assert out == [("b", "?")]
+
+
+def test_a_plan_pass_keeps_the_disk_map_whole_while_it_builds_the_new_one(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["d1", "d2"], real_key=True, demote_concurrency=2,
+            path_map=_two_disk_map(tmp_path))
+    r.during = lambda world, db, row: Res(True, "whole")  # stays a candidate
+    r.w.run()
+    rn = r.w.runner
+    old, old_key = dict(rn.disk), dict(rn.disk_key)
+    assert len(old) == 2 and len(old_key) == 2
+    seen = []
+    orig = Runner._resolve_disk
+
+    def spy(self, row):
+        seen.append((dict(self.disk), dict(self.disk_key)))
+        return orig(self, row)
+    monkeypatch.setattr(Runner, "_resolve_disk", spy)
+    r.w.run()
+    assert seen and all(d == old and k == old_key for d, k in seen)
+
+
+def test_the_night_cap_admits_a_row_that_fits_and_skips_the_one_that_does_not(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    r = Rig(tmp_path, monkeypatch, list("abc"), sizes=[6 * GB, 6 * GB, 3 * GB], demote_concurrency=3,
+            demote_bytes_per_night=10 * GB)
+    r.w.run()
+    # one of the two 6 GB rows and the 3 GB row: 9 GB; the other 6 GB row is skipped, not run
+    assert len(r.order) == 2 and "m2" in r.order
+    skipped = ({"m0", "m1"} - set(r.order)).pop()
+    assert f"demote {skipped} skipped: would pass the night's cap" in caplog.text
+    assert skipped in r.w.runner.night["tried"]
+    assert not r.w.runner.demote_reserved
+
+
+def test_a_blocked_worker_puts_its_id_back_at_the_head(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch, ["a", "b"], demote_concurrency=2)
+    calls = []
+
+    def block(self, now, promotes_planned=False, own=None, others=True):
+        calls.append(1)
+        return "" if len(calls) == 1 else "the night's byte cap is reached"  # the plan pass, then workers
+    monkeypatch.setattr(Runner, "_demote_block", block)
+    r.w.run()
+    assert r.order == [] and set(r.w.runner.demote_todo) == {"m0", "m1"}
+
+
+def test_kv_copies_are_taken_while_others_change_the_dicts(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    rn = w.runner
+    rn.damaged = {str(i): [i, i] for i in range(50)}
+    sent = []
+    w.state.kv_set = lambda db, k, v: sent.append(v) or json.dumps(v)
+    rn._kv_set_copy(None, "local_damaged", rn.damaged)
+    assert sent[0] == rn.damaged and sent[0] is not rn.damaged
+    stop, errs = threading.Event(), []
+
+    def churn():
+        i = 1000
+        while not stop.is_set():
+            with rn.mu:
+                rn.damaged[str(i)] = [i, i]
+                rn.damaged.pop(str(i - 40), None)
+            i += 1
+    t = threading.Thread(target=churn)
+    t.start()
+    try:
+        for _ in range(300):
+            try:
+                rn._kv_set_copy(None, "local_damaged", rn.damaged)
+            except RuntimeError as e:
+                errs.append(e)
+    finally:
+        stop.set()
+        t.join(5)
+    assert not errs
+
+
+def test_other_workers_reservations_do_not_drop_a_row_after_its_qualify(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, demote_concurrency=2, demote_bytes_per_night=5 * GB)
+    w.row("m0", 0, w.movie(0), "whole")
+    orig = World._qualify
+
+    def qualify(self, row):
+        self.runner.demote_reserved["other"] = 5 * GB  # another worker started meanwhile
+        return orig(self, row)
+    monkeypatch.setattr(World, "_qualify", qualify)
+    w.run()
+    assert w.ops("demote") == ["m0"]
 
 
 def _file(cfg, factory, gated=True):
