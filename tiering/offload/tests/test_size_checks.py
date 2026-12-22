@@ -174,3 +174,45 @@ def test_an_unusable_file_stops_demotes_that_pass(tmp_path, monkeypatch, after):
     lst.write_text(a + "\n")  # fixed: the next pass works again
     w.run()
     assert w.ops("demote") == ["a"]
+
+
+# ---- an allowlist with no paths at the start: the runner starts (promotes go on), demotes refused
+
+@pytest.mark.parametrize("body", [None, "# nothing\n"])
+def test_an_unusable_file_at_the_start_starts_the_runner_and_blocks_demotes(tmp_path, monkeypatch, body):
+    from test_runner import World as RW
+    w = RW(tmp_path, monkeypatch)
+    a = w.movie(1)
+    w.row("a", 1, a, "whole")
+    w.row("p", 2, w.movie(2), "offloaded")
+    w.deck = [{"ratingKey": "2"}]
+    lst = tmp_path / "only.txt"
+    if body is not None:
+        lst.write_text(body)
+    cfg = runner.Config.from_env({"TIERING_DB": "/x/t.db", "TIERING_ONLY_PATHS": "@" + str(lst)})
+    assert cfg.only_paths == frozenset() and cfg.only_spec == "@" + str(lst) and not cfg.only_unset
+    w.cfg.only_spec, w.cfg.only_paths = cfg.only_spec, cfg.only_paths
+    r = runner.Runner(w.cfg, w.runner.deps)
+    assert not r._may_demote({"lib_path": a})  # before the first pass too
+    w.runner.only_blocked = False  # even unblocked, no paths from an @file is never "every file"
+    assert not w.runner._may_demote({"lib_path": a})
+    w.runner._demote_inner(w.runner.db(), "a", w.clock.t)
+    w.run()
+    assert w.ops("demote") == [] and w.ops("qualify") == []
+    assert w.ops("promote") == ["p"]  # a viewer's file still comes back
+    lst.write_text(a + "\n")  # the file gets its path: the next pass lifts the block
+    w.clock.t += 60
+    w.run()
+    assert w.ops("demote") == ["a"]
+
+
+def test_an_inline_value_with_no_paths_starts_the_runner_and_blocks_demotes(tmp_path, monkeypatch):
+    from test_runner import World as RW
+    cfg = runner.Config.from_env({"TIERING_DB": "/x/t.db", "TIERING_ONLY_PATHS": "# /m/a.mkv"})
+    assert cfg.only_paths == frozenset() and cfg.only_unset  # read as unset: refused, never "all"
+    w = RW(tmp_path, monkeypatch)
+    w.row("a", 1, w.movie(1), "whole")
+    w.cfg.only_unset = True
+    assert not runner.Runner(w.cfg, w.runner.deps)._may_demote({"lib_path": "/m/a.mkv"})
+    w.run()
+    assert w.ops("demote") == []

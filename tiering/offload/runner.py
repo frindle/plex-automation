@@ -295,6 +295,15 @@ class Config:
                                  (e.get("TIERING_NEVER_SECTIONS", "Adult")).split(",") if s.strip()),
         )
         gate_map = parse_gate_map(e.get("TIERING_GATE_PATH_MAP", ""))
+        spec = (e.get("TIERING_ONLY_PATHS") or "").strip()
+        only_spec = spec if spec.startswith("@") else ""
+        try:
+            only = parse_only_paths(spec)
+        except ValueError:
+            # no paths is never "every file", and never a refused start either: a runner that
+            # does not start promotes nothing, and a viewer of an offloaded file gets a read
+            # error. Demotes are refused until an @file holds paths (an inline value: as unset)
+            only = None
         apply = e.get("TIERING_APPLY") == "1"
         if apply and not gate_map:
             raise ValueError(
@@ -340,10 +349,9 @@ class Config:
             hot=hot,
             head_min_s=max(0.0, float(e.get("TIERING_HEAD_MIN_S") or HEAD_MIN_S)),
             min_play_s=max(0.0, float(e.get("TIERING_MIN_PLAY_S") or MIN_PLAY_S)),
-            only_paths=parse_only_paths(e.get("TIERING_ONLY_PATHS")),
-            only_unset=not (e.get("TIERING_ONLY_PATHS") or "").strip(),
-            only_spec=(e.get("TIERING_ONLY_PATHS") or "").strip()
-            if (e.get("TIERING_ONLY_PATHS") or "").strip().startswith("@") else "",
+            only_paths=only or frozenset(),
+            only_unset=not spec or (only is None and not only_spec),
+            only_spec=only_spec,
             max_bg_reads=bgreads.max_from_env(e),
             nzb_dir=e.get("TIERING_NZB_DIR") or os.path.join(
                 os.path.dirname(os.path.abspath(db)), "nzb"),
@@ -1254,7 +1262,8 @@ class Runner:
         self.mount_dead = False  # the tierfs mount answered an I/O error; one alert per outage
         self.bg_alert_day = None  # the day the background budget alert was last raised
         self.counts: dict = {}
-        self.only_blocked = False
+        # refused from the start, not only from the first pass: no allowlist was read
+        self.only_blocked = cfg.only_unset or bool(cfg.only_spec and not cfg.only_paths)
         self._gone_verdict: dict = {}  # id -> the arrs' last answer for a row whose L is missing
         self._gone_due: list = []
         self._gone_overdue = 0  # rows this pass whose L has been missing past the grace, asked or not
@@ -1274,7 +1283,7 @@ class Runner:
             return False
         only = self.cfg.only_paths
         if not only:
-            return True
+            return not self.cfg.only_spec  # an @file that never gave a path is not "every file"
         p = _norm_only(str(row.get("lib_path") or ""))
         # a row that moved (a substitute with another extension, an arr rename) keeps the
         # entry of the path it came from; the entry must still be on the list
@@ -1284,7 +1293,6 @@ class Runner:
         """Start of each pass: an `@file` allowlist is read again. A file that cannot be read,
         or that holds no paths, blocks every demote this pass (never opens them up). The log
         holds the count only, never a path."""
-        self.only_blocked = False
         if self.cfg.only_unset:  # fail closed: a lost .env line must not mean "all files"
             self.only_blocked = True
             if not getattr(self, "_only_unset_logged", False):  # once per process, not every pass
@@ -1292,6 +1300,8 @@ class Runner:
                 log.error("TIERING_ONLY_PATHS is empty or unset; demotes are refused "
                           "(set paths, @file, or `all`)")
             return
+        if not self.cfg.only_spec:
+            self.only_blocked = False
         if not self.cfg.only_spec and not self.cfg.only_paths:
             return
         try:
@@ -1312,6 +1322,7 @@ class Runner:
             log.info("TIERING_ONLY_PATHS: now %d path(s) (was %d)", len(new),
                      len(self.cfg.only_paths))
         self.cfg.only_paths = new
+        self.only_blocked = False  # set last: a blocked list never reads as open in between
 
     def announce_only_paths(self):
         """Once at start: the allowlist's size, and how many of its paths match no row."""
@@ -4449,7 +4460,7 @@ class Runner:
         for r in rows:  # an offload a crash left half done is resumed, not restarted
             if r["state"] == "offloading":
                 dcands.insert(0, r)
-        if cfg.only_paths or self.only_blocked:  # before disk, qualify or anything remote: others never offload
+        if cfg.only_paths or cfg.only_spec or self.only_blocked:  # before disk, qualify or anything remote: others never offload
             kept = [r for r in dcands if self._may_demote(r)]
             if not cfg.apply:
                 for r in dcands:
