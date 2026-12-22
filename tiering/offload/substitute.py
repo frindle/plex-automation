@@ -1619,6 +1619,16 @@ def original_held(db, id) -> bool:
         return True
 
 
+def swap_original(db, id) -> bool:
+    """True while the row `id` is, or may be, a swap's original: an undo record or the journal names it. Unlike
+    `original_held` this outlives the proof: the hold and the undo stay, so a proven swap is still undoable."""
+    try:
+        return any(u.get("old") == id for u in undo_all(db).values()) \
+            or any(r.get("old") == id for r in journal_all(db).values())
+    except Exception:  # noqa: BLE001  # cannot tell: keep it
+        return True
+
+
 def prune_undo(db) -> int:
     """Drop the undo records that can never be used again: the substitute is no longer the
     row's file (retired, promoted, gone), or the original's stub or hold is gone. A local

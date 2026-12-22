@@ -460,6 +460,8 @@ class Deps:
     settle_plex: Callable | None = None
     settle_arr: Callable | None = None
     original_held: Callable | None = None
+    # swap_original(db, id) -> bool: the row is (or may be) a swap's original, whose undo can still bring it back
+    swap_original: Callable | None = None
     switch_plex: Callable | None = None
     switch_mapper: Callable | None = None
     # recheck(db, row, offset) -> bool: the chunk at `offset` of the exact copy reads right now
@@ -1089,7 +1091,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
             from . import substitute as sub
             return sub.hash_build(db, id, wiring.substitute_deps(cfg))
 
-    swap_recover = settle_plex = settle_arr = original_held = None
+    swap_recover = settle_plex = settle_arr = original_held = swap_original = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
         def swap_recover(db):
             from . import substitute as sub
@@ -1113,6 +1115,10 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
             from . import substitute as sub
             return sub.original_held(db, id)
 
+        def swap_original(db, id):
+            from . import substitute as sub
+            return sub.swap_original(db, id)
+
     arrs = altmount_ok = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
         arrs = _arrs_from_env(cfg)
@@ -1131,7 +1137,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 open_holders=open_holders, arrs=arrs, altmount_ok=altmount_ok,
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
                 hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
-                settle_arr=settle_arr, original_held=original_held, fill_marker=fill_marker, grab=grab,
+                settle_arr=settle_arr, original_held=original_held, swap_original=swap_original, fill_marker=fill_marker, grab=grab,
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None)
@@ -3103,6 +3109,9 @@ class Runner:
                 and os.path.basename(row.get("lib_path") or "").startswith(".dead-"):
             # an undone substitute that had been promoted: no stub or manifest, only its dead
             # name and archived NZBs (the original's row and hold are not touched)
+            if self.deps.swap_original is None or self.deps.swap_original(db, id):
+                self._orphan_note(id, "keep", "kept: a swap's original, its undo can still bring it back")
+                return None  # a local original's row looks the same (failed, restored, .dead-) while its hold waits
             if not self.cfg.apply:
                 self._orphan_note(id, "dry", "dry run: would clear the undone promoted row")
                 return 0

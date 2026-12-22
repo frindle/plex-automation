@@ -265,6 +265,17 @@ def test_upgrade_of_an_offloaded_row_is_held_for_the_grace_days(tmp_path, monkey
     assert w.sub.original_held(w.db, OLD) is False
 
 
+def test_swap_original_names_the_original_of_an_undo_record_even_when_proven(tmp_path, monkeypatch):
+    w = upgraded(tmp_path, monkeypatch)
+    assert run(w).ok
+    assert w.sub.swap_original(w.db, OLD) is True
+    assert w.sub.swap_original(w.db, "bbbbbbbbbbbbbbbb") is False
+    nid = w.st.by_path(w.db, str(tmp_path / "lib" / "Movie.mkv"))["id"]
+    swapped_ago(w, nid, 30)
+    w.sub._del(w.db, w.sub.ARR_KEY, nid)
+    assert w.sub.original_held(w.db, OLD) is False and w.sub.swap_original(w.db, OLD) is True
+
+
 def test_the_arr_not_taking_an_upgrade_keeps_the_original_past_the_grace_days(tmp_path, monkeypatch):
     w = upgraded(tmp_path, monkeypatch)
     assert run(w).ok

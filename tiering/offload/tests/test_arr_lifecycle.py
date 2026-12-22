@@ -183,16 +183,33 @@ def test_deleted_title_stub_nzb_manifest_are_removed_after_the_grace(w):
     assert w.state.rows["b2"]["state"] == "offloaded"
 
 
-def test_an_undone_promoted_substitute_row_is_cleaned_without_a_stub(w):
+def _dead_row(w):
     nzb = str(w.tmp / "nzb" / "n1.nzb")
     open(nzb, "w").write("x")
     w.row("n1", 1, str(w.tmp / "lib" / ".dead-n1-Film.mkv"), "failed", stub_path=None, nzb_path=nzb,
           restore_note=R.RESTORED_NOTE)
     w.state.rows["n1"]["updated_ts"] = NIGHT - 8 * DAY
+    return nzb
+
+
+def test_an_undone_promoted_substitute_row_is_cleaned_without_a_stub(w):
+    nzb = _dead_row(w)
+    w.runner.deps.swap_original = lambda db, id: False
     w.run()
     row = w.state.rows["n1"]
     assert row["restore_note"] == "orphan cleaned" and row["lib_path"] is None and row["nzb_path"] is None
     assert not os.path.exists(nzb)
+
+
+@pytest.mark.parametrize("dep", [lambda db, id: True, None])
+def test_a_swapped_out_original_looking_the_same_is_kept_while_its_undo_may_run(w, dep):
+    # a local original's row is failed / restored / .dead- too, while its hold waits for an undo
+    nzb = _dead_row(w)
+    w.runner.deps.swap_original = dep
+    w.run()
+    row = w.state.rows["n1"]
+    assert row["restore_note"] == R.RESTORED_NOTE and row["lib_path"].endswith(".dead-n1-Film.mkv")
+    assert row["nzb_path"] == nzb and os.path.exists(nzb)
 
 
 def test_deleted_title_is_kept_inside_the_grace(w):
