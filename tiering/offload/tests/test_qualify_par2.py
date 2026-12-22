@@ -81,6 +81,7 @@ def plain_nzb(content, srv, index=None, extra_files=()):
 def make(tmp_path, monkeypatch, index_of=lambda c: build_par2([("x.mkv", c)]), content=None,
          extra_files=(), nzb=None):
     monkeypatch.setattr(q, "HASH_CHUNK", CH)
+    monkeypatch.setattr(q, "PAR2_SAMPLE_CHUNK", CH)
     monkeypatch.setattr(q, "HASH_REREAD_PAUSE", 0.0)
     content = content or os.urandom(SIZE)
     # the NZB is made once the servers exist, for its par2's bodies: a World first, its nzb after
@@ -125,6 +126,19 @@ def test_a_matching_release_passes_by_par2_reading_only_samples(tmp_path, monkey
         assert 2 <= h["chunks"] <= 2 + q.PAR2_SAMPLES and sum(remote_bytes) <= (2 + q.PAR2_SAMPLES) * CH
         assert sum(remote_bytes) < SIZE // 2
         assert r.read_bytes == 0  # no whole upload was read: the night's cap counts the file once, offloaded
+    finally:
+        w.close()
+
+
+def test_par2_samples_are_read_in_their_own_smaller_chunks(tmp_path, monkeypatch, remote_bytes):
+    w = make(tmp_path, monkeypatch)
+    monkeypatch.setattr(q, "PAR2_SAMPLE_CHUNK", 1024)  # smaller than HASH_CHUNK (CH): a sample is one 1 KiB read
+    try:
+        r = w.run()
+        assert r.ok, r.steps
+        assert r.steps["hash"]["path"] == "par2"
+        assert remote_bytes and max(remote_bytes) <= 1024
+        assert sum(remote_bytes) <= (2 + q.PAR2_SAMPLES) * 1024
     finally:
         w.close()
 

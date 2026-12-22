@@ -88,6 +88,8 @@ HASH_CHUNK = 16 << 20  # bytes per range read when the remote copy is compared w
 HASH_REREADS = 2  # fresh reads of a chunk that differs, before the difference counts
 HASH_REREAD_PAUSE = 2.0  # seconds before a reread (times its number)
 PAR2_SAMPLES = 8  # chunks besides the first and the last that are read back when the PAR2 proves the bytes
+PAR2_SAMPLE_CHUNK = 1 << 20  # bytes per read-back sample: the PAR2 already proves the bytes, so each sample
+# only checks AltMount serves them; 1 MiB spans an article or two instead of 16 MiB of download
 HASH_WORKERS = 4  # range reads in flight during the compare
 # Waits before each late read of a chunk AltMount serves wrong while the upload is L (17.5
 # min in all). Seen live: a segment AltMount had restarted mid-read was served with its own
@@ -1983,7 +1985,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 path, why = plan["kind"], "par2 mismatch"
             elif verdict == "ok":
                 path = plan["kind"]
-                only = sample_offsets(row.get("id") or name, local_size_of(lib_path))
+                only = sample_offsets(row.get("id") or name, local_size_of(lib_path), PAR2_SAMPLE_CHUNK)
             else:
                 why = verdict
             if verdict != "ok" and not full_read:  # a mismatch is not struck: L may be the damaged one
@@ -2002,6 +2004,7 @@ def _qualify(row: dict, noted: list, *, reader, importer, indexers, stat_primary
                 return fail("hash", "local_unreadable", error=type(e).__name__)
             fields["sha256"] = local
         cmp = compare_remote(reader, remote_path, str(lib_path), only=only,
+                             chunk=PAR2_SAMPLE_CHUNK if only is not None else None,
                              usenet=usenet.read if usenet else None)
     except _ERRORS as e:
         return fail("hash", "read_failed", error=type(e).__name__)
