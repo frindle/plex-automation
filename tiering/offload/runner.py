@@ -761,7 +761,7 @@ class _Articles:
                     raw = None
                 pcs = [pc for pc in (nntp.ProviderCfg.from_env(n) for n in ("primary", "secondary")) if pc]
                 if raw and pcs:  # one reader over both: an article one provider lacks comes from the other
-                    fs.append(ur.UsenetFile(raw, pcs[0], self.size, alts=pcs[1:]))
+                    fs.append(ur.UsenetFile(raw, pcs[0], self.size, alts=pcs[1:], priority=True))
                 self.files[remote] = fs
             return self.files[remote]
 

@@ -10,6 +10,7 @@ import socketserver
 import ssl
 import subprocess
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape
@@ -309,6 +310,18 @@ class FakeNewznab(_Server):
 # ------------------------------------------------------------------ NNTP
 
 class _NntpHandler(socketserver.StreamRequestHandler):
+    def setup(self):
+        super().setup()
+        o = self.server.owner
+        with o.lock:  # connections open right now, and the most there ever were
+            o.live += 1
+            o.peak = max(o.peak, o.live)
+
+    def finish(self):
+        with self.server.owner.lock:
+            self.server.owner.live -= 1
+        super().finish()
+
     def handle(self):
         o = self.server.owner
         o.connections += 1
@@ -346,6 +359,7 @@ class _NntpHandler(socketserver.StreamRequestHandler):
                     w.write(b"480 auth\r\n")
                 elif mid in o.bodies:
                     o.bodies_served += 1
+                    time.sleep(o.delay)
                     w.write(f"222 0 <{mid}>\r\n".encode())
                     for ln in o.bodies[mid]:  # dot-stuffed, as on the wire
                         w.write((b"." + ln if ln.startswith(b".") else ln) + b"\r\n")
@@ -370,6 +384,9 @@ class FakeNntp:
         self.connections = self.stats = 0
         self.bodies: dict = {}  # message-id -> article body lines (BODY)
         self.bodies_served = 0
+        self.delay = 0.0  # seconds each BODY takes to answer
+        self.live = self.peak = 0  # connections open now / at most at once
+        self.lock = threading.Lock()
 
         class S(socketserver.ThreadingTCPServer):
             daemon_threads = True

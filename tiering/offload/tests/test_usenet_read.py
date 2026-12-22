@@ -99,7 +99,7 @@ def test_ranges_across_parts_come_back_from_the_provider(srv):
             assert u.read(off, n) == data[off:off + n], (off, n)
     finally:
         u.close()
-    assert srv.connections == 1  # one connection, kept open
+    assert 1 <= srv.connections <= ur.FILE_CONNS  # kept open and reused, never more than the file's share
 
 
 def test_a_read_after_close_opens_no_new_link(srv):

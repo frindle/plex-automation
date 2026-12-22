@@ -18,11 +18,13 @@ Bytes are never returned from a guessed position.
 from __future__ import annotations
 
 import io
+import os
 import re
 import struct
 import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from xml.etree.ElementTree import ParseError, iterparse
 
 from .nntp_stat import NntpUnavailable, ProviderCfg, _Conn
@@ -39,6 +41,10 @@ _T = bytes((i - 42) & 0xFF for i in range(256))
 
 class CannotTell(Exception):
     """The range cannot be read from the provider. Never a verdict on the copy."""
+
+
+class NoConnection(CannotTell):
+    """No provider connection came free in time: busy, not a verdict, and not remembered."""
 
 
 class ArticleMissing(CannotTell):
@@ -225,21 +231,36 @@ def rar_head(data: bytes) -> dict:
 # A provider that could not be reached is not dialed again for this long: every article would
 # otherwise pay its connect timeout, and one outage would end the reader for the others.
 DOWN_HOLD = 300.0
+FILE_CONNS = max(1, int(os.environ.get("TIERING_USENET_FILE_CONNS", "4")))  # connections one file holds per provider
+
+# Every UsenetFile in the process shares a provider's cfg.conns connections. One lock for all of it:
+# the pools are small and a wait is rare. Keys are (host, port, user) and are never logged.
+_CV = threading.Condition()
+_USE: dict = {}  # provider key -> [connections held, of them by readers without priority]
+_IDLE: set = set()  # (file, provider index) pairs that hold an idle connection
+
+
+def _key(cfg: ProviderCfg):
+    return (cfg.host, cfg.port, cfg.user)
 
 
 class UsenetFile:
-    """``read(off, n)`` -> the posted file's bytes at [off, off + n), from one provider
-    connection (opened on first use, shared by threads under a lock). Raises CannotTell
-    when it cannot answer."""
+    """``read(off, n)`` -> the posted file's bytes at [off, off + n), from up to FILE_CONNS
+    connections per provider (opened on use, shared by threads, and by the process under the
+    provider's cfg.conns). Raises CannotTell when it cannot answer. ``priority``: a player is
+    waiting on this reader; the others may not take the provider's last two connections."""
 
-    def __init__(self, nzb_bytes: bytes, cfg: ProviderCfg, size: int, conn_factory=_Conn, alts=()):
+    def __init__(self, nzb_bytes: bytes, cfg: ProviderCfg, size: int, conn_factory=_Conn, alts=(),
+                 priority: bool = False):
         """``alts``: other providers, asked for an article the first lacks or holds damaged: the
         range is whatever the providers hold between them, as AltMount reads it."""
         self.nzb_bytes, self.size = nzb_bytes, size
         self.cfgs = (cfg, *alts)
-        self.conn_factory = conn_factory
-        self.mu = threading.Lock()
-        self.conns: list = [None] * len(self.cfgs)
+        self.conn_factory, self.priority = conn_factory, priority
+        self.mu = threading.Lock()  # the file's shared state below; never held across a pooled fetch
+        self.idle: list[list] = [[] for _ in self.cfgs]  # the pool, all under _CV
+        self.nopen = [0] * len(self.cfgs)  # connections open or being opened, idle or out
+        self.closed = False
         self.ids: list[str] | None = None  # the file's parts, once found
         self.part = 0  # bytes per part (all but the last)
         self.vols: list[list[str]] | None = None  # a RAR5 set's volumes, once found
@@ -247,7 +268,74 @@ class UsenetFile:
         self.first: dict = {}  # message-id -> decoded first part of a probed file or volume
         self.lay: dict = {}  # volume index -> (ids, part size, volume size, start, off, len)
         self.failed = None  # why it cannot answer, once known
-        self.down: list = [(0.0, None)] * len(self.cfgs)  # per provider: (held until, its error)
+        self.down: list = [(0.0, None)] * len(self.cfgs)  # per provider: (held until, its error); a slot is replaced whole
+
+    def _uncount(self, i: int):  # under _CV
+        u = _USE[_key(self.cfgs[i])]
+        u[0] -= 1
+        u[1] -= not self.priority
+        self.nopen[i] -= 1
+
+    def _take(self, i: int):
+        """An idle connection to provider i, or a new one while the file and the process have room;
+        else wait for one to come back, no longer than the provider's own timeout."""
+        cfg = self.cfgs[i]
+        end = time.monotonic() + cfg.timeout
+        with _CV:
+            while True:
+                if self.closed:
+                    raise CannotTell("closed")
+                if self.idle[i]:
+                    c = self.idle[i].pop()
+                    if not self.idle[i]:
+                        _IDLE.discard((self, i))
+                    return c
+                u = _USE.setdefault(_key(cfg), [0, 0])
+                if self.nopen[i] < FILE_CONNS:
+                    if u[0] < cfg.conns and (self.priority or u[1] < max(1, cfg.conns - 2)):
+                        u[0] += 1
+                        u[1] += not self.priority
+                        self.nopen[i] += 1
+                        break
+                    # another file's idle link to this provider is worth less than a read that waits
+                    victim = next(((f, j) for f, j in _IDLE if f is not self and _key(f.cfgs[j]) == _key(cfg)), None)
+                    if victim:
+                        f, j = victim
+                        c = f.idle[j].pop()
+                        if not f.idle[j]:
+                            _IDLE.discard(victim)
+                        f._uncount(j)
+                        _CV.release()
+                        try:
+                            c.close()
+                        finally:
+                            _CV.acquire()
+                        continue
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise NoConnection("no provider connection free")
+                _CV.wait(left)
+        try:
+            c = self.conn_factory(cfg)
+            c.open()
+            return c
+        except BaseException:
+            with _CV:
+                self._uncount(i)
+                _CV.notify_all()
+            raise
+
+    def _give(self, i: int, c, ok: bool):
+        """A connection comes back. One that failed, or that comes back after close(), is closed."""
+        with _CV:
+            if ok and not self.closed:
+                self.idle[i].append(c)
+                _IDLE.add((self, i))
+                _CV.notify_all()
+                return
+            self._uncount(i)
+            _CV.notify_all()
+        c.close()
 
     def _body(self, i: int, mid: str) -> list[bytes]:
         try:
@@ -262,17 +350,18 @@ class UsenetFile:
 
     def _body_once(self, i: int, mid: str) -> list[bytes]:
         for attempt in range(2):  # a dropped link gets one fresh connection
-            if self.conns[i] is None:
-                c = self.conn_factory(self.cfgs[i])
-                c.open()
-                self.conns[i] = c
+            c = self._take(i)
             try:
-                lines = self.conns[i].body(mid)
+                lines = c.body(mid)
             except NntpUnavailable as e:
-                self._drop(i)
+                self._give(i, c, False)
                 if e.kind != "network" or attempt:
                     raise
                 continue
+            except BaseException:
+                self._give(i, c, False)
+                raise
+            self._give(i, c, True)
             if lines is None:
                 raise ArticleMissing("article not on the provider")
             return lines
@@ -300,11 +389,16 @@ class UsenetFile:
             raise down
         raise ArticleMissing("article not on any provider")
 
-    def _drop(self, i: int | None = None):
-        for k in range(len(self.conns)) if i is None else (i,):
-            if self.conns[k] is not None:
-                self.conns[k].close()
-                self.conns[k] = None
+    def _parts(self, mids: list[str]) -> list:
+        """``_part`` of each id, fetched side by side (up to FILE_CONNS), in order. The first
+        failure in order is the one raised, as a one-by-one read would."""
+        if len(mids) < 2 or FILE_CONNS < 2:
+            return [self._part(m) for m in mids]
+        try:
+            with ThreadPoolExecutor(min(FILE_CONNS, len(mids))) as ex:
+                return list(ex.map(self._part, mids))
+        except RuntimeError:  # a thread could not start: one by one still answers
+            return [self._part(m) for m in mids]
 
     def _find(self):
         entries = nzb_entries(self.nzb_bytes)
@@ -392,8 +486,10 @@ class UsenetFile:
         self.lay[v] = (ids, p, vsize, start, off, ln)
         return self.lay[v]
 
-    def _read_rar(self, off: int, n: int) -> bytes:
-        out = bytearray()
+    def _plan_rar(self, off: int, n: int) -> list:
+        """The parts of a RAR set's range: (id, begin, size, lo, hi, cached) with the slice of each
+        part's bytes to keep."""
+        plan = []
         for v in range(len(self.vols)):
             start, doff, ln = self._span(v)
             a, b = max(off, start), min(off + n, start + ln)
@@ -403,44 +499,46 @@ class UsenetFile:
             q, e = doff + a - start, doff + b - start
             for k in range(q // p, (e - 1) // p + 1):
                 mid = ids[k]
-                info, data = self.first[mid] if mid in self.first else self._part(mid)
-                if info["begin"] != k * p + 1 or info["size"] != vsize:
-                    raise CannotTell("part out of place")
-                out += data[max(q - k * p, 0):e - k * p]
-        if len(out) != n:
-            raise CannotTell("rar range")
-        return bytes(out)
+                plan.append((mid, k * p + 1, vsize, max(q - k * p, 0), e - k * p, self.first.get(mid)))
+        return plan
 
     def read(self, off: int, n: int) -> bytes:
-        with self.mu:
-            if self.failed:
-                raise CannotTell(self.failed)
-            try:
+        try:
+            with self.mu:  # the file's shared state; the articles are fetched after it is let go
+                if self.failed:
+                    raise CannotTell(self.failed)
                 if self.ids is None and self.vols is None:
                     self._find()
                 if off < 0 or n <= 0 or off + n > self.size:
                     raise CannotTell("range outside the file")
                 if self.vols is not None:
-                    return self._read_rar(off, n)
-                p = self.part
-                out = bytearray()
-                for k in range(off // p, (off + n - 1) // p + 1):
-                    info, data = self._part(self.ids[k])
-                    if info["begin"] != k * p + 1 or info["size"] != self.size:
-                        raise CannotTell("part out of place")
-                    out += data
-                lo = off - (off // p) * p
-                return bytes(out[lo:lo + n])
-            except NntpUnavailable as e:
-                if self._all_down():
-                    self.failed = f"provider {e.kind}"  # do not keep knocking tonight
-                    raise CannotTell(self.failed) from None
-                raise CannotTell(f"provider {e.kind}") from None  # this article only: another provider serves the rest
-            except CannotTell as e:
-                if self.ids is None and (self.vols is None or len(self.lay) < min(len(self.vols), 2)):
-                    self.failed = str(e)  # no file to read: the same for every chunk
-                    raise CannotTell(self.failed) from None  # a probed part, not one of the range
-                raise
+                    plan = self._plan_rar(off, n)
+                else:
+                    p = self.part
+                    plan = [(self.ids[k], k * p + 1, self.size, max(off - k * p, 0), off + n - k * p,
+                             self.first.get(self.ids[k]))
+                            for k in range(off // p, (off + n - 1) // p + 1)]
+            got = iter(self._parts([m for m, *_, c in plan if c is None]))
+            out = bytearray()
+            for mid, begin, size, lo, hi, cached in plan:
+                info, data = cached or next(got)
+                if info["begin"] != begin or info["size"] != size:
+                    raise CannotTell("part out of place")
+                out += data[lo:hi]
+            if len(out) != n:
+                raise CannotTell("range")
+            return bytes(out)
+        except NntpUnavailable as e:
+            if self._all_down():
+                self.failed = f"provider {e.kind}"  # do not keep knocking tonight
+                raise CannotTell(self.failed) from None
+            raise CannotTell(f"provider {e.kind}") from None  # this article only: another provider serves the rest
+        except CannotTell as e:
+            if self.ids is None and (self.vols is None or len(self.lay) < min(len(self.vols), 2)) \
+                    and not isinstance(e, NoConnection):
+                self.failed = str(e)  # no file to read: the same for every chunk
+                raise CannotTell(self.failed) from None  # a probed part, not one of the range
+            raise
 
     def par2_index(self) -> bytes:
         """The NZB's smallest .par2 file (its index: the recovery volumes are not needed),
@@ -475,7 +573,9 @@ class UsenetFile:
                 self.vols = None  # a half-probed RAR set is not kept
                 raise CannotTell(f"provider {e.kind}") from None
             except CannotTell as e:
-                self.vols, self.failed = None, str(e)  # as read(): no file to read
+                self.vols = None
+                if not isinstance(e, NoConnection):
+                    self.failed = str(e)  # as read(): no file to read
                 raise
             if self.ids is None:
                 raise CannotTell("posted in rar volumes")
@@ -492,7 +592,9 @@ class UsenetFile:
                     try:
                         self._find_rar(nzb_entries(self.nzb_bytes))
                     except CannotTell as e:
-                        self.vols, self.failed = None, str(e)  # as read(): no file to read
+                        self.vols = None
+                        if not isinstance(e, NoConnection):
+                            self.failed = str(e)  # as read(): no file to read
                         raise
                 out = []
                 for v in range(len(self.vols)):
@@ -517,6 +619,15 @@ class UsenetFile:
                 raise CannotTell(f"provider {e.kind}") from None
 
     def close(self):
-        with self.mu:
-            self._drop()
+        with _CV:
+            self.closed = True  # a fetch still out gives its link up when it returns (_give)
             self.failed = self.failed or "closed"  # a read still out (a straight read beside a re-read) opens no new link
+            idle = [c for pool in self.idle for c in pool]
+            for i, pool in enumerate(self.idle):
+                for _ in pool:
+                    self._uncount(i)
+                pool.clear()
+                _IDLE.discard((self, i))
+            _CV.notify_all()
+        for c in idle:
+            c.close()
