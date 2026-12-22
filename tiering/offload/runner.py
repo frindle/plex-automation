@@ -249,6 +249,7 @@ class Config:
     stub_roots: str = ""
     apply: bool = False
     promote_concurrency: int = 2
+    demote_concurrency: int = 1  # demotes at once, at most one per array disk
     window: tuple = (120, 360)
     demote_bytes_per_night: int = 200 * GB
     path_map: list = field(default_factory=list)
@@ -340,6 +341,7 @@ class Config:
             stub_roots=stub_roots,
             apply=apply,
             promote_concurrency=max(1, int(e.get("TIERING_PROMOTE_CONCURRENCY") or 2)),
+            demote_concurrency=max(1, int(e.get("TIERING_DEMOTE_CONCURRENCY") or 1)),
             window=parse_window(e.get("TIERING_DEMOTE_WINDOW") or "02:00-06:00"),
             demote_bytes_per_night=int(float(e.get("TIERING_DEMOTE_GB_PER_NIGHT") or 200) * GB),
             path_map=path_map,
@@ -1203,9 +1205,14 @@ class Runner:
         self.mu = threading.Lock()
         self.promote_todo: deque = deque()
         self.demote_todo: deque = deque()
+        self._dev_cache: dict = {}  # directory -> st_dev, for the per-disk demote key
         self.promote_running: set = set()
         self.promote_workers = 0
-        self.demote_worker = False
+        self.demote_workers = 0
+        self.demote_cv = threading.Condition(self.mu)  # a demote ended or the queue changed
+        self.demote_busy: set = set()  # disk keys with a demote running
+        self.demote_reserved: dict = {}  # id -> size of a started demote, counted against the night's cap
+        self._start_mu = threading.Lock()  # one worker at a time checks the cap and reserves
         self.threads: list = []
         self._threads_mu = threading.Lock()  # _spawn runs on several threads (the lost pass starts a restore)
         self._rows: dict = {}
@@ -1278,6 +1285,7 @@ class Runner:
         self.register_state = {"start": None, "ok": False, "tries": 0, "retry_at": 0.0}
         self.skipped_paths: set = set()
         self.disk: dict = {}
+        self.disk_key: dict = {}  # id -> what its demote reads from (set with self.disk, once per pass)
         self.scanner = BadChunkScanner(cfg.events)
         self._db = None
         self.night = self._load_night()
@@ -1553,10 +1561,12 @@ class Runner:
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
 
-    def _demote_block(self, now, promotes_planned: bool = False) -> str:
+    def _demote_block(self, now, promotes_planned: bool = False, own=None, others: bool = True) -> str:
         """Why demotes may not run right now, or "" when they may. promotes_planned:
         this pass planned a promote, which blocks its demotes even when the promote
-        has already finished by the time this is asked."""
+        has already finished by the time this is asked. own: a running demote's id, whose
+        reservation is not counted against itself. others False: no reservation is counted
+        (a row past its qualify was counted at admission)."""
         if night_start(now, self.cfg.window) is None:
             return "outside the demote window"
         if not self.complete:
@@ -1571,7 +1581,7 @@ class Runner:
         # a test row's promote (its test plays and watches it) never holds the night's demotes
         if promotes_planned or any(not _test_row(i) for i in (*self.promote_todo, *self.promote_running)):
             return "a promote is pending"
-        if n["bytes"] >= self.cfg.demote_bytes_per_night:
+        if n["bytes"] + (self._reserved(own) if others else 0) >= self.cfg.demote_bytes_per_night:
             return "the night's byte cap is reached"
         if self._weekly_due(now):
             return "the weekly check has not finished"
@@ -4389,7 +4399,8 @@ class Runner:
         if items is None:
             self.complete = False
             self.promote_todo.clear()
-            self.demote_todo.clear()
+            with self.demote_cv:  # workers iterate it under this lock
+                self.demote_todo.clear()
             raise RuntimeError("library read failed; pass skipped")
 
         rows = st.list_files(db)
@@ -4543,13 +4554,16 @@ class Runner:
                 if len(kept) != len(dcands):
                     log.info("demotes skipped by TIERING_ONLY_PATHS: %d", len(dcands) - len(kept))
             dcands = kept
-        self.disk = {}
+        disk, disk_key = {}, {}  # built aside and swapped in once: demote workers read them meanwhile
         usable = []
         for r in dcands:
             d = self._resolve_disk(r)
             if d is not None:
-                self.disk[r["id"]] = d
+                disk[r["id"]] = d
+                disk_key[r["id"]] = self._demote_key(d)
                 usable.append(r)
+        with self.mu:
+            self.disk, self.disk_key = disk, disk_key
         dcands = usable
         # a promote sitting in its retry delay (or held as lost) cannot start: it must not block demotes
         block = self._demote_block(now, promotes_planned=any(
@@ -4873,32 +4887,166 @@ class Runner:
             self._kv_set(db, "flagged", sorted(self.flagged))
 
     def _spawn_demote_worker(self):
+        with self.demote_cv:
+            n = min(self.cfg.demote_concurrency, len(self.demote_todo)) - self.demote_workers
+            self.demote_workers += max(0, n)
+            self.demote_cv.notify_all()
+        for _ in range(max(0, n)):
+            self._spawn(self._demote_worker)
+
+    def _reserved(self, skip=None, before=None) -> int:
+        """Bytes of the demotes started and not yet ended (their own count in n["bytes"] only at the end).
+        before: only those admitted before this id."""
         with self.mu:
-            if self.demote_worker or not self.demote_todo:
-                return
-            self.demote_worker = True
-        self._spawn(self._demote_worker)
+            tot = 0
+            for k, v in self.demote_reserved.items():
+                if k == before:
+                    break
+                if k != skip:
+                    tot += v
+            return tot
+
+    def _demote_key(self, disk):
+        """What a demote of the disk path reads from, taken once at plan time: the array disk's
+        prefix from TIERING_PATH_MAP (no stat: a stat can spin a disk up), else the file's
+        st_dev; "?" when unknown."""
+        if self.cfg.demote_concurrency <= 1:
+            return 0  # one worker: no two can meet
+        try:
+            for _share, d in self.cfg.path_map:
+                if paths._under(os.path.normpath(str(disk)), d):
+                    # the disk root, so /mnt/disk1/Movies and /mnt/disk1/TV share a key
+                    return "/".join(d.split("/")[:3]) if d.startswith("/mnt/") else d
+            if self.cfg.path_map:
+                return "?"
+            dn = os.path.dirname(str(disk))
+            if dn not in self._dev_cache:  # one stat per directory, kept across passes
+                self._dev_cache[dn] = os.stat(dn).st_dev
+            return self._dev_cache[dn]
+        except (OSError, TypeError, ValueError):
+            return "?"
+
+    def _kv_set_copy(self, db, key, d):
+        with self.mu:
+            snap = dict(d)  # other workers change it
+        self._kv_set(db, key, snap)
+
+    def _demote_take(self):
+        """The first queued id whose disk has no demote running, as (id, disk key) with the disk
+        marked busy; waits while every queued disk is busy; None when the queue is empty or stopped."""
+        while not self.stop.is_set():
+            with self.mu:
+                ids = list(self.demote_todo)
+            if not ids:
+                return None
+            with self.mu:
+                keys = {i: self.disk_key.get(i, "?") for i in ids}
+            with self.demote_cv:
+                seen_all = True
+                for id in self.demote_todo:
+                    if id not in keys:
+                        seen_all = False  # queued meanwhile: look again with its key
+                        break
+                    if keys[id] not in self.demote_busy:
+                        self.demote_todo.remove(id)
+                        self.demote_busy.add(keys[id])
+                        return id, keys[id]
+                if seen_all and self.demote_todo:
+                    self.demote_cv.wait(1.0)
+        return None
+
+    def _over_cap(self, db, id, now, size) -> str:
+        """With several workers: "skip" when the row does not fit under the night's cap even alone
+        (counts as tried, as _demote_inner does), "wait" when it fits only without the demotes
+        already started (not tried: it may fit once one ends), else ""."""
+        if self.cfg.demote_concurrency <= 1:
+            return ""  # _demote_inner asks, as ever
+        n = self._tonight(now)
+        row = self.state.get(db, id)
+        if n is None or row is None or row["state"] not in ("whole", "offloading") \
+                or not self._may_demote(row) or row.get("rating_key") in self.desired_rks:
+            return ""
+        if n["bytes"] + self._reserved() + size <= self.cfg.demote_bytes_per_night:
+            return ""
+        if n["bytes"] + size <= self.cfg.demote_bytes_per_night:
+            return "wait"
+        with self.mu:
+            self.resume_ok.discard(id)
+            if id not in n.setdefault("tried", []):
+                n["tried"].append(id)
+            self._save_night()
+        log.info("demote %s skipped: would pass the night's cap", id)
+        return "skip"
+
+    def _wait_reserved_end(self) -> bool:
+        """Wait until one of the demotes now started has ended; False at once when none is."""
+        with self.demote_cv:
+            snap = set(self.demote_reserved)
+            if not snap:
+                return False
+            while snap <= set(self.demote_reserved) and not self.stop.is_set():
+                self.demote_cv.wait(1.0)
+            return True
+
+    def _requeue(self, id):
+        with self.demote_cv:
+            if id not in self.demote_todo:
+                self.demote_todo.appendleft(id)
 
     def _demote_worker(self):
         try:
             db = self._open()
-            while not self.stop.is_set():
-                with self.mu:
-                    if not self.demote_todo:
-                        return
-                    id = self.demote_todo.popleft()
-                self._yield_to_watched()
-                now = self.clock()
-                block = self._demote_block(now)
-                if block:
-                    log.info("demotes stopped: %s", block)
+            while True:
+                took = self._demote_take()
+                if took is None:
                     return
-                self._demote_one(db, id, now)
+                id, key = took
+                reserved = False
+                try:
+                    while True:
+                        self._yield_to_watched()
+                        now = self.clock()
+                        skip = ""
+                        with self._start_mu:  # the cap check and the reservation are one step
+                            block = self._demote_block(now)
+                            if not block:
+                                size = int((self.state.get(db, id) or {}).get("size") or 0)
+                                skip = self._over_cap(db, id, now, size)
+                                if not skip:
+                                    with self.mu:
+                                        self.demote_reserved[id] = size
+                                    reserved = True
+                        # others' reservations alone hold it: wait for one to end, then ask again
+                        if (skip == "wait" or block.startswith("the night's byte cap")) \
+                                and not self.stop.is_set() and self._wait_reserved_end():
+                            continue
+                        break
+                    if block:
+                        log.info("demotes stopped: %s", block)
+                        self._requeue(id)  # the id it took is still to do
+                        return
+                    if skip:
+                        continue
+                    try:
+                        self._demote_one(db, id, now)
+                    finally:
+                        with self.demote_cv:
+                            self.demote_reserved.pop(id, None)
+                            self.demote_cv.notify_all()
+                except Exception:
+                    if not reserved:
+                        self._requeue(id)
+                    raise
+                finally:
+                    with self.demote_cv:
+                        self.demote_busy.discard(key)
+                        self.demote_cv.notify_all()
         except Exception as e:
             log.error("demote worker raised %s: %s", type(e).__name__, e)
         finally:
-            with self.mu:
-                self.demote_worker = False
+            with self.demote_cv:
+                self.demote_workers -= 1
+                self.demote_cv.notify_all()
 
     def _demote_one(self, db, id, now):
         with self.mu:
@@ -5036,8 +5184,13 @@ class Runner:
         if disk is None:
             log.info("demote %s skipped: no single disk path", id)
             return
-        if n["bytes"] + size > cfg.demote_bytes_per_night:
+        if n["bytes"] + size + self._reserved(before=id) > cfg.demote_bytes_per_night:
             log.info("demote %s skipped: would pass the night's cap", id)
+            if n["bytes"] + size <= cfg.demote_bytes_per_night:  # fits alone: not tried, a later pass may run it
+                with self.mu:
+                    if id in n["tried"]:
+                        n["tried"].remove(id)
+                    self._save_night()
             return
         head_frac = None
         read = 0  # bytes qualify's whole-upload read already counted against the night's cap
@@ -5067,7 +5220,7 @@ class Runner:
                     return
                 with self.mu:  # L was replaced: qualify it afresh
                     self.damaged.pop(str(id), None)
-                self._kv_set(db, "local_damaged", self.damaged)
+                self._kv_set_copy(db, "local_damaged", self.damaged)
             g = self.deps.gate(disk)
             if g != "free":
                 log.info("demote %s skipped: glacier gate says %s", id, g)
@@ -5097,6 +5250,8 @@ class Runner:
             if read:  # a whole-upload read (a download) counts against the night's cap, whatever the verdict
                 with self.mu:
                     n["bytes"] += read
+                    if id in self.demote_reserved:  # counted now: not twice
+                        self.demote_reserved[id] = max(0, self.demote_reserved[id] - read)
                     self._save_night()
             if not q.ok and any(str(r).endswith("_unsure") for r in q.reasons):
                 # a partial search or a spent budget: not tonight, and nothing is recorded
@@ -5134,7 +5289,7 @@ class Runner:
                 if list(q.reasons) == ["no_exact_nzb"]:
                     with self.mu:
                         self.nzb_miss[str(id)] = now
-                    self._kv_set(db, "nzb_miss", self.nzb_miss)
+                    self._kv_set_copy(db, "nzb_miss", self.nzb_miss)
                     if self._replace_on():
                         # no exact NZB: a release of the same cut and quality may be had, and
                         # the local file stays in a hold until it is proven
@@ -5145,7 +5300,7 @@ class Runner:
                     hs = bad.get("hash") or {}
                     with self.mu:
                         self.damaged[str(id)] = [ls.st_size, ls.st_mtime_ns]
-                    self._kv_set(db, "local_damaged", self.damaged)
+                    self._kv_set_copy(db, "local_damaged", self.damaged)
                     self._once("local_file_damaged", id, first_bad=hs.get("first_bad"),
                                usenet=hs.get("usenet"))
                 return
@@ -5159,7 +5314,7 @@ class Runner:
             if hs.get("path"):  # which proof ran (par2, par2-rar, full) and why a fallback: the morning report counts them
                 st.log_event(db, id, "qualify", {k: hs[k] for k in ("path", "why") if k in hs})
             row = st.get(db, id)
-            block = self._demote_block(self.clock())  # qualify takes a while
+            block = self._demote_block(self.clock(), own=id, others=False)  # qualify takes a while
             if block or row.get("rating_key") in self.desired_rks:
                 log.info("demote %s dropped after qualify: %s", id, block or "wanted again")
                 return
@@ -5211,6 +5366,7 @@ class Runner:
         if res.ok:
             with self.mu:
                 n["bytes"] += max(0, size - read)  # offloaded: the part a whole-upload read did not count yet
+                self.demote_reserved.pop(id, None)  # counted now: not twice
                 self._save_night()
 
     # ---- liveness
