@@ -586,3 +586,65 @@ def test_runner_alerts_on_a_read_fault(tmp_path, monkeypatch):
         assert not [e for e in st.events(rig.db, row["id"]) if e["kind"] == "qualify_failed"]
     finally:
         rig.close()
+
+
+# ------------------------------------------------------------------ one provider down
+def _two(srv, down_a, down_b=False, n=4):
+    """A reader over two providers; ``dials`` counts connection attempts per provider."""
+    data = os.urandom(3000 * n)
+    ids = [f"m{i}@t" for i in range(n)]
+    post(srv, data, ids)
+    two = FakeNntp([])
+    post(two, data, ids)
+    dials = {"a": 0, "b": 0}
+    cfg_a, cfg_b = srv.cfg(), two.cfg()
+
+    def factory(cfg):
+        c = ur._Conn(cfg)
+        name, dead = ("a", down_a) if cfg is cfg_a else ("b", down_b)
+        real = c.open
+
+        def op():
+            dials[name] += 1
+            if dead:
+                raise ur.NntpUnavailable("network", "down")
+            real()
+        c.open = op
+        return c
+    u = ur.UsenetFile(nzb_of(("x.mkv", ids, 3000)), cfg_a, len(data), conn_factory=factory, alts=(cfg_b,))
+    return u, two, data, ids, dials
+
+
+def test_a_down_provider_is_dialed_once_not_per_article(srv):
+    u, two, data, _ids, dials = _two(srv, True)
+    try:
+        for k in range(4):
+            assert u.read(k * 3000, 100) == data[k * 3000:k * 3000 + 100]
+        assert dials["a"] == 1
+    finally:
+        u.close()
+        two.close()
+
+
+def test_one_provider_down_and_an_article_missing_on_the_other_does_not_fail_the_reader(srv):
+    u, two, data, ids, _dials = _two(srv, True)
+    try:
+        del two.bodies[ids[2]]
+        with pytest.raises(ur.CannotTell):
+            u.read(6000, 100)
+        assert not u.failed
+        assert u.read(0, 100) == data[:100]
+    finally:
+        u.close()
+        two.close()
+
+
+def test_every_provider_down_fails_the_reader(srv):
+    u, two, _data, _ids, _dials = _two(srv, True, True)
+    try:
+        with pytest.raises(ur.CannotTell):
+            u.read(0, 100)
+        assert u.failed == "provider network"
+    finally:
+        u.close()
+        two.close()

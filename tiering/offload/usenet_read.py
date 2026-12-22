@@ -21,6 +21,7 @@ import io
 import re
 import struct
 import threading
+import time
 import zlib
 from xml.etree.ElementTree import ParseError, iterparse
 
@@ -221,6 +222,10 @@ def rar_head(data: bytes) -> dict:
     """The first file header of a RAR5 or RAR4 volume's first part (``rar5_head``, ``rar4_head``)."""
     return rar4_head(data) if data.startswith(RAR4_SIG) else rar5_head(data)
 
+# A provider that could not be reached is not dialed again for this long: every article would
+# otherwise pay its connect timeout, and one outage would end the reader for the others.
+DOWN_HOLD = 300.0
+
 
 class UsenetFile:
     """``read(off, n)`` -> the posted file's bytes at [off, off + n), from one provider
@@ -242,8 +247,20 @@ class UsenetFile:
         self.first: dict = {}  # message-id -> decoded first part of a probed file or volume
         self.lay: dict = {}  # volume index -> (ids, part size, volume size, start, off, len)
         self.failed = None  # why it cannot answer, once known
+        self.down: list = [(0.0, None)] * len(self.cfgs)  # per provider: (held until, its error)
 
     def _body(self, i: int, mid: str) -> list[bytes]:
+        try:
+            return self._body_once(i, mid)
+        except NntpUnavailable as e:
+            self.down[i] = (time.monotonic() + DOWN_HOLD, e)
+            raise
+
+    def _all_down(self) -> bool:
+        now = time.monotonic()
+        return all(t > now for t, _ in self.down)
+
+    def _body_once(self, i: int, mid: str) -> list[bytes]:
         for attempt in range(2):  # a dropped link gets one fresh connection
             if self.conns[i] is None:
                 c = self.conn_factory(self.cfgs[i])
@@ -266,6 +283,9 @@ class UsenetFile:
         that lacks it, holds it damaged or cannot be reached hands it to the next."""
         damaged = down = None
         for i in range(len(self.cfgs)):
+            if self.down[i][0] > time.monotonic():
+                down = down or self.down[i][1]
+                continue
             try:
                 return ydecode(self._body(i, mid))
             except ArticleMissing:
@@ -412,8 +432,10 @@ class UsenetFile:
                 lo = off - (off // p) * p
                 return bytes(out[lo:lo + n])
             except NntpUnavailable as e:
-                self.failed = f"provider {e.kind}"  # do not keep knocking tonight
-                raise CannotTell(self.failed) from None
+                if self._all_down():
+                    self.failed = f"provider {e.kind}"  # do not keep knocking tonight
+                    raise CannotTell(self.failed) from None
+                raise CannotTell(f"provider {e.kind}") from None  # this article only: another provider serves the rest
             except CannotTell as e:
                 if self.ids is None and (self.vols is None or len(self.lay) < min(len(self.vols), 2)):
                     self.failed = str(e)  # no file to read: the same for every chunk
