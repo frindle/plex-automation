@@ -98,6 +98,34 @@ def test_import_failed():
         s.close()
 
 
+def test_a_history_poll_that_fails_is_asked_again_and_only_a_run_of_them_ends_the_wait():
+    s = FakeAltMount("/mnt/am/movies/Movie.2020/Movie.2020.mkv", pending_polls=1)
+    try:
+        c = importer(s)
+        real, plan = c._history, []
+
+        def flaky(job_id):
+            e = plan.pop(0) if plan else None
+            if e is not None:
+                raise e
+            return real(job_id)
+        c._history = flaky
+        # AltMount drops two polls (a restart, a reset connection): the import it accepted is still waited for
+        plan[:] = [am.AltMountError("request failed"), am.AltMountError("bad response")]
+        assert c.import_nzb(make_nzb(["a@x"]), "n") == MOVIE
+        assert len(s.uploads) == 1 and plan == []
+        plan[:] = [am.AltMountError("request failed")] * am.POLL_FAILS + [None]
+        with pytest.raises(am.AltMountError):
+            c.import_nzb(make_nzb(["a@x"]), "n")
+        assert plan == [None]  # gave up at the last of the run, not later
+        plan[:] = [am.AltMountAuthError("altmount auth refused (401)"), None]
+        with pytest.raises(am.AltMountAuthError):  # a refused key is never waited out
+            c.import_nzb(make_nzb(["a@x"]), "n")
+        assert plan == [None]
+    finally:
+        s.close()
+
+
 def test_import_timeout():
     s = FakeAltMount("/mnt/am/x.mkv", pending_polls=10**9)
     tick = itertools.count()

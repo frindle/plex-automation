@@ -341,6 +341,9 @@ def _refused_key(data: dict) -> None:
         raise AltMountAuthError("altmount auth refused (api key)")
 
 
+POLL_FAILS = 5  # history polls in a row that may fail while an import is waited for
+
+
 class ImportClient:
     """Import an NZB through AltMount and wait for the WebDAV path."""
 
@@ -455,8 +458,20 @@ class ImportClient:
         job_id = uuid.uuid4().hex
         self._add(nzb_bytes, release_name, job_id)
         deadline = self._clock() + self._timeout
+        bad = 0
         while True:
-            slot = self._history(job_id)
+            try:
+                slot = self._history(job_id)
+                bad = 0
+            except AltMountAuthError:
+                raise
+            except AltMountError:
+                # the import goes on inside AltMount whatever this poll did: a dropped connection is
+                # asked again, and only POLL_FAILS in a row end the wait (AltMount is down)
+                bad += 1
+                if bad >= POLL_FAILS:
+                    raise
+                slot = None
             if slot:
                 st = (slot.get("status") or "").lower()
                 if st == "completed":
