@@ -5037,9 +5037,13 @@ class Runner:
                         return
                     if skip:
                         continue
+                    if self.cfg.demote_concurrency > 1:  # wave tests read these to prove one demote per disk
+                        log.info("demote worker took %s (disk key %s)", id, key)
                     try:
                         self._demote_one(db, id, now)
                     finally:
+                        if self.cfg.demote_concurrency > 1:
+                            log.info("demote worker done %s", id)
                         with self.demote_cv:
                             self.demote_reserved.pop(id, None)
                             self.demote_cv.notify_all()

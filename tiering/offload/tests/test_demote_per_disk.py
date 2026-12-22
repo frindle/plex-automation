@@ -360,3 +360,19 @@ def test_a_wait_ended_by_stop_starts_nothing_and_keeps_the_row(tmp_path, monkeyp
     monkeypatch.setattr(Runner, "_wait_reserved_end", end)
     r.w.run()
     assert r.order == [] and list(r.w.runner.demote_todo) == ["m0"]
+
+
+def test_workers_log_took_and_done_only_above_concurrency_one(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="tiering.runner")
+    r = Rig(tmp_path, monkeypatch, ["a", "b"], hold=0.02, demote_concurrency=2)
+    r.w.run()
+    took = [m.getMessage() for m in caplog.records if m.getMessage().startswith("demote worker took ")]
+    done = [m.getMessage() for m in caplog.records if m.getMessage().startswith("demote worker done ")]
+    assert sorted(took) == ["demote worker took m0 (disk key a)", "demote worker took m1 (disk key b)"]
+    assert sorted(done) == ["demote worker done m0", "demote worker done m1"]
+
+
+def test_concurrency_one_logs_no_worker_lines(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="tiering.runner")
+    Rig(tmp_path, monkeypatch, ["a", "b"], hold=0.02).w.run()
+    assert not [m for m in caplog.records if m.getMessage().startswith("demote worker ")]
