@@ -183,6 +183,18 @@ def test_deleted_title_stub_nzb_manifest_are_removed_after_the_grace(w):
     assert w.state.rows["b2"]["state"] == "offloaded"
 
 
+def test_an_undone_promoted_substitute_row_is_cleaned_without_a_stub(w):
+    nzb = str(w.tmp / "nzb" / "n1.nzb")
+    open(nzb, "w").write("x")
+    w.row("n1", 1, str(w.tmp / "lib" / ".dead-n1-Film.mkv"), "failed", stub_path=None, nzb_path=nzb,
+          restore_note=R.RESTORED_NOTE)
+    w.state.rows["n1"]["updated_ts"] = NIGHT - 8 * DAY
+    w.run()
+    row = w.state.rows["n1"]
+    assert row["restore_note"] == "orphan cleaned" and row["lib_path"] is None and row["nzb_path"] is None
+    assert not os.path.exists(nzb)
+
+
 def test_deleted_title_is_kept_inside_the_grace(w):
     make_gone(w, "a1", "Film.mkv", age_days=3)
     w.arrs.loc = loc(has_file=False)

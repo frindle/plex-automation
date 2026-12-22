@@ -4,6 +4,7 @@ what the row was, and the hash build that takes no read token for a release that
 import os
 import sys
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -434,6 +435,177 @@ def test_undo_of_a_local_swap_puts_the_original_file_back(tmp_path, monkeypatch)
     assert not os.path.lexists(w.held)
     assert w.st.get(w.db, OLD)["state"] == "whole"
     assert w.st.by_path(w.db, w.lib)["id"] == OLD
+
+
+def _promote(w, nid):
+    """What a play does to the substitute: L becomes a plain local file, the row 'whole'."""
+    os.unlink(w.lib)
+    with open(w.lib, "wb") as f:
+        f.write(b"the promoted substitute")
+    with w.db:
+        w.db.execute("UPDATE files SET state='whole' WHERE id=?", (nid,))
+    return os.stat(w.lib).st_ino
+
+
+def test_undo_of_a_promoted_local_swap_keeps_the_substitute_file(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = TS.new_row(w)["id"]
+    sino = _promote(w, nid)
+    r = w.sub.undo_substitute(w.db, nid, w.deps)
+    assert r.ok, r.reason
+    assert os.stat(w.lib).st_ino == w.ino and open(w.lib, "rb").read() == b"the local original"
+    assert os.stat(w.held).st_ino == sino  # the substitute's file is kept in the hold
+    o, n = w.st.get(w.db, OLD), w.st.get(w.db, nid)
+    assert o["state"] == "whole" and o["lib_path"] == w.lib
+    assert n["state"] == "failed" and os.path.basename(n["lib_path"]).startswith(w.sub.DEAD_PREFIX)
+    rec = w.sub.undo_all(w.db)[OLD]
+    assert rec["old"] == nid and rec["held"] == w.held and rec["old_ino"] == sino and rec["nohash"]
+    assert nid not in w.sub.undo_all(w.db)
+    # the hold goes after the grace days
+    assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + 8 * 86400)
+    assert w.sub.prune_holds(w.db, w.deps) == 1
+    assert not os.path.lexists(w.held) and OLD not in w.sub.undo_all(w.db)
+
+
+def test_a_second_undo_swaps_the_promoted_file_back(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = TS.new_row(w)["id"]
+    sino = _promote(w, nid)
+    assert w.sub.undo_substitute(w.db, nid, w.deps).ok
+    r = w.sub.undo_substitute(w.db, OLD, w.deps)
+    assert r.ok, r.reason
+    assert os.stat(w.lib).st_ino == sino and w.st.by_path(w.db, w.lib)["id"] == nid
+    assert os.stat(w.held).st_ino == w.ino
+
+
+def test_undo_refuses_while_the_substitute_is_promoting(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = TS.new_row(w)["id"]
+    sino = _promote(w, nid)
+    with w.db:
+        w.db.execute("UPDATE files SET state='promoting' WHERE id=?", (nid,))
+    r = w.sub.undo_substitute(w.db, nid, w.deps)
+    assert not r.ok and "no longer owns" in r.reason
+    assert os.stat(w.lib).st_ino == sino
+
+
+def _renamed_promoted(tmp_path, monkeypatch):
+    """A local original at Movie.mkv, its substitute swapped in at Movie.mp4 and then promoted
+    (a plain file): the two library names differ."""
+    w = local_world(tmp_path, monkeypatch)
+    monkeypatch.setattr(w.sub.ops, "_restore_name", lambda remote, lib, keep: "Movie.mp4")
+    w.reader.files["/new/Movie.mp4"] = TS.DATA
+    w.importer.remote = "/new/Movie.mp4"
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = next(iter(w.sub.undo_all(w.db)))
+    w.mkv, w.mp4 = w.lib, str(tmp_path / "lib" / "Movie.mp4")
+    os.unlink(w.mp4)
+    with open(w.mp4, "wb") as f:
+        f.write(b"the promoted substitute")
+    with w.db:
+        w.db.execute("UPDATE files SET state='whole' WHERE id=?", (nid,))
+    return w, nid, os.stat(w.mp4).st_ino
+
+
+def _crash_on(monkeypatch, name, match):
+    real = getattr(os, name)
+    hit = []
+
+    def boom(*a, **k):
+        if not hit and match(*a):
+            hit.append(1)
+            raise Crash(name)
+        return real(*a, **k)
+    monkeypatch.setattr(os, name, boom)
+
+
+def _folder(w):
+    return sorted(os.listdir(os.path.dirname(w.lib)))
+
+
+@pytest.mark.parametrize("step", ["rename", "unlink"])
+def test_a_crashed_promoted_undo_with_another_name_puts_the_file_in_the_hold(tmp_path, monkeypatch, step):
+    w, nid, sino = _renamed_promoted(tmp_path, monkeypatch)
+    if step == "rename":  # the new name is linked and the tmp gone; the promoted file not yet in its hold
+        _crash_on(monkeypatch, "rename", lambda a, b=None, *r: a == w.mp4 and b == w.held)
+    else:  # linked, the tmp still there as a second link of the original
+        _crash_on(monkeypatch, "unlink", lambda p: ".sub-tmp-" in str(p))
+    with pytest.raises(Crash):
+        w.sub.undo_substitute(w.db, nid, w.deps)
+    monkeypatch.undo()
+    assert w.sub.recover_swaps(w.db, w.deps)["stuck"] == 0
+    assert _folder(w) == ["Movie.mkv"] and os.stat(w.mkv).st_ino == w.ino
+    assert os.stat(w.held).st_ino == sino
+    rec = w.sub.undo_all(w.db)[OLD]
+    assert rec["held"] == w.held and rec["old_ino"] == sino
+    assert w.sub.journal_all(w.db) == {}
+
+
+def test_a_crashed_undo_whose_library_file_changed_puts_the_original_back_in_its_hold(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = TS.new_row(w)["id"]
+    _promote(w, nid)
+    once(monkeypatch, w.sub.ops, "_exchange")  # the original is out of its hold beside L
+    with pytest.raises(Crash):
+        w.sub.undo_substitute(w.db, nid, w.deps)
+    monkeypatch.undo()
+    os.unlink(w.lib)  # an import replaces L before the recovery
+    with open(w.lib, "wb") as f:
+        f.write(b"something else")
+    w.sub.recover_swaps(w.db, w.deps)
+    assert os.stat(w.held).st_ino == w.ino
+    assert _folder(w) == ["Movie.mkv"] and w.sub.journal_all(w.db) == {}
+
+
+def test_a_second_undo_swaps_back_when_the_names_differ(tmp_path, monkeypatch):
+    w, nid, sino = _renamed_promoted(tmp_path, monkeypatch)
+    assert w.sub.undo_substitute(w.db, nid, w.deps).ok
+    r = w.sub.undo_substitute(w.db, OLD, w.deps)
+    assert r.ok, r.reason
+    assert _folder(w) == ["Movie.mp4"] and os.stat(w.mp4).st_ino == sino
+    assert os.stat(w.held).st_ino == w.ino and w.st.by_path(w.db, w.mp4)["id"] == nid
+
+
+def test_a_promoted_undo_does_not_write_over_an_undo_record_of_the_original(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = TS.new_row(w)["id"]
+    sino = _promote(w, nid)
+    earlier = {"old": "zzzzzzzzzzzzzzzz", "local": True, "held": "/nowhere/z.held", "old_ino": 1}
+    w.sub._put(w.db, w.sub.UNDO_KEY, OLD, earlier)
+    r = w.sub.undo_substitute(w.db, nid, w.deps)
+    assert not r.ok and "kept for its undo" in r.reason
+    assert w.sub.undo_all(w.db)[OLD] == earlier and os.stat(w.lib).st_ino == sino
+    assert os.stat(w.held).st_ino == w.ino
+
+
+@pytest.mark.parametrize("promoted", [False, True])
+def test_an_undone_release_is_marked_bad_for_the_original(tmp_path, monkeypatch, promoted):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    new = TS.new_row(w)
+    if promoted:
+        _promote(w, new["id"])
+    assert w.sub.undo_substitute(w.db, new["id"], w.deps).ok
+    assert new["nzb_path"] and w.sub.bad_releases(w.db, OLD) == [new["nzb_path"]]
+
+
+def test_the_undo_needs_the_substitutes_lock_too(tmp_path, monkeypatch):
+    w = local_world(tmp_path, monkeypatch)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    nid = TS.new_row(w)["id"]
+    sino = _promote(w, nid)
+    with w.sub.ops._id_lock(w.db, nid) as mine:
+        assert mine
+        r = w.sub.undo_substitute(w.db, nid, w.deps)
+    assert not r.ok and r.reason == w.sub.ops._BUSY
+    assert os.stat(w.lib).st_ino == sino and w.st.get(w.db, nid)["state"] == "whole"
 
 
 @pytest.mark.parametrize("fn", ["_swap_link", "forget_import"])
