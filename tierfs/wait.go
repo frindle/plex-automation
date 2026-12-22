@@ -28,6 +28,9 @@ var (
 	// TIERFS_NOFILL_S, or the runner is paused (no runner, or a crash loop). The read goes to the remote instead of waiting out TIERFS_WAIT_S.
 	errFillStalled = errors.New("the promote is not making progress")
 	errStubMoved   = errors.New("the stub was replaced")
+	// errRetryRemote: a chunk the remote failed to verify has waited a stall window for a running
+	// promote; the remote is asked once more, and the wait goes on if it fails again.
+	errRetryRemote = errors.New("the remote is tried again")
 )
 
 // stallMemory is how long a stalled promote is remembered: reads in that time go to the
@@ -174,6 +177,7 @@ func (h *handle) manifestGone() bool {
 func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, error) {
 	n := int64(len(p))
 	first, last := h.ck.alignDown(off), h.ck.alignDown(off+n-1)
+	began := time.Now()
 	for {
 		if h.closed.Load() {
 			return false, errHandleClosed
@@ -193,6 +197,19 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 				// held is not L. The remote is checked chunk by chunk, so it serves the bytes or fails.
 				if errors.Is(err, errFillStalled) || errors.Is(err, errNoData) {
 					return true, h.readMid(ctx, p, off, false)
+				}
+				if errors.Is(err, errRetryRemote) {
+					if h.readMid(ctx, p, off, false) == nil {
+						return true, nil
+					}
+					if lp := h.fill.lastProgress(); lp.After(began) {
+						began = lp
+					}
+					if time.Since(began) >= h.srv.cfg.WaitTimeout {
+						h.srv.m.WaitTimeouts.Add(1)
+						return false, errWaitTimeout
+					}
+					continue
 				}
 				return false, err
 			}
@@ -383,10 +400,12 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 	}
 	srv := h.srv
 	// A chunk the remote failed to verify (lost, wrong or corrupt articles) is as gone as a held
-	// one: the remote has nothing to serve, so only the promote's rebuild can. It is waited for
-	// under WaitTimeout, never cut short to the remote by the no-fill or stall limits.
+	// one while a promote is running: only its rebuild can serve it, so the wait is not cut short
+	// to the remote by the stall limit. With no promote (no fill file, nothing held) the no-fill
+	// limit applies as usual: the read goes to the remote again, once per wait, and a clean
+	// verify clears the mark.
 	b := h.badRemote.Load()
-	bad := b >= first && b <= last
+	patient := b >= first && b <= last && (h.fillFileExists() || h.anyHeld(first, last))
 	if srv.runnerPaused() && !h.anyHeld(first, last) {
 		// No promote will start: skip the wait. The want still goes out for a runner that resumes.
 		if miss, ok := h.firstMissing(first, last); ok {
@@ -395,7 +414,7 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		srv.m.PausedRemote.Add(1)
 		return errFillStalled
 	}
-	if sa := h.stalledAt.Load(); sa != 0 && !bad && time.Since(time.Unix(0, sa)) < stallMemory && !h.fill.lastProgress().After(time.Unix(0, sa)) && !h.anyHeld(first, last) {
+	if sa := h.stalledAt.Load(); sa != 0 && !patient && time.Since(time.Unix(0, sa)) < stallMemory && !h.fill.lastProgress().After(time.Unix(0, sa)) && !h.anyHeld(first, last) {
 		// The promote was found stalled a moment ago and has listed nothing since: do not wait it
 		// out again. The want still goes out, so a runner that comes back picks it up.
 		if miss, ok := h.firstMissing(first, last); ok {
@@ -448,13 +467,16 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		if lp := h.fill.lastProgress(); lp.After(since) {
 			since = lp
 		}
-		held := h.anyHeld(first, last) || bad
+		held := h.anyHeld(first, last) || patient
 		if nf := srv.cfg.NoFill; !held && nf > 0 && nf < srv.cfg.WaitTimeout && time.Since(start) >= nf && !h.fillFileExists() {
 			// No promote has started (the runner is down). Like a stall, and remembered the same
 			// way until the fill file lists chunks.
 			srv.m.FillStalls.Add(1)
 			h.stalledAt.Store(time.Now().UnixNano())
 			return errFillStalled
+		}
+		if st := srv.cfg.FillStall; patient && !h.anyHeld(first, last) && st > 0 && st < srv.cfg.WaitTimeout && time.Since(since) >= st {
+			return errRetryRemote
 		}
 		if st := srv.cfg.FillStall; !held && st > 0 && st < srv.cfg.WaitTimeout && time.Since(since) >= st {
 			srv.m.FillStalls.Add(1)
