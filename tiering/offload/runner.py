@@ -3400,7 +3400,7 @@ class Runner:
         changed and the caller falls back to what it did before this existed. Never raises."""
         if not self._replace_on():
             return False
-        if _test_hold(id) or _test_unreadable(id) or _test_dead(id):
+        if _test_row(id):  # also a row whose setup kept a hold copy, after its test removed its marks
             log.info("background replace %s skipped: a test row never takes a real release swap", id)
             return False
         for _ in range(240):  # a demote that is just ending (it found no exact NZB) holds the row

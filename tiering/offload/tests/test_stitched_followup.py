@@ -57,6 +57,19 @@ def test_a_test_row_is_never_swapped(tmp_path, monkeypatch):
     assert owner_id(w) != OLD and pending(h) == {}
 
 
+def test_a_row_whose_setup_kept_a_hold_copy_is_never_swapped(tmp_path, monkeypatch):
+    # 12-22: f3e ended and removed its marks; the stitched follow-up then swapped a real release into its
+    # test row, whose one mark left was the setup's hold-copy entry
+    w = local_world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    keep = tmp_path / "hdr-hold.json"
+    keep.write_text('{"%s": {"copy": "x"}}' % OLD)
+    monkeypatch.setenv("TIERING_TEST_HOLDCOPY_FILE", str(keep))
+    queue(h)
+    settle(h)
+    assert h.calls == [] and owner_id(w) == OLD and OLD in pending(h)
+
+
 def test_a_successful_replace_drops_the_entry(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
     h = runner_for(tmp_path, monkeypatch, w)
