@@ -117,3 +117,11 @@ def _lost_gate_off(monkeypatch, request):
     small Matroska files of the offload tests do not have; its own tests ask for it with real_lost_gate"""
     if "real_lost_gate" not in request.keywords:
         monkeypatch.setattr(stitch, "lost_blocker", lambda path, A, B: None)
+
+
+@pytest.fixture(autouse=True)
+def _nntp_budget_reset():
+    """The provider budget is process-wide: each test starts and ends with no links counted or kept."""
+    nntp_stat.reset()
+    yield
+    nntp_stat.reset()

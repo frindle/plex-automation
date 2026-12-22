@@ -22,7 +22,6 @@ from __future__ import annotations
 import collections
 import gzip
 import os
-import queue
 import re
 import socket
 import ssl
@@ -204,60 +203,189 @@ class _Conn:
         self.sock = self.f = None
 
 
+# One budget per provider for every opener in the process (STAT pools, BODY readers, the restore's
+# header fix). The provider counts open TCP links, idle ones too, so ``used`` counts both.
+# shortcut: per process. A one-shot pass or a lab in a second process has its own budget; production
+# runs in one process. Keys (host, port, user, tls) are never logged.
+IDLE_MAX_S = 45.0  # providers drop idle links: an older one is closed, never reused
+STAT_WAIT_S = 300.0  # a background STAT waits this long for a slot, then gives "busy"
+_CV = threading.Condition()
+
+
+class NoConnection(NntpUnavailable):
+    """No slot under the provider's connection limit came free before the deadline. Not a verdict
+    on the provider or the articles: callers read it as "cannot tell, try later"."""
+
+    def __init__(self, detail: str = "no provider connection free"):
+        super().__init__("busy", detail)
+
+
+class _Budget:
+    def __init__(self):
+        self.used = 0  # open links, idle ones included
+        self.nonprio = 0  # background links in use
+        self.waitp = 0  # priority takers waiting
+        self.idle: list = []  # (conn, factory, time returned), oldest first
+
+
+_B: dict = {}
+
+
+def _bkey(cfg: ProviderCfg):
+    return (cfg.host, cfg.port, cfg.user, cfg.tls)
+
+
+def _close_all(conns):
+    for c in conns:
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001  # a link that will not close is gone anyway
+            pass
+
+
+def _expire(b: _Budget, now: float) -> list:  # under _CV: idle links too old to trust
+    old = [e[0] for e in b.idle if now - e[2] > IDLE_MAX_S]
+    if old:
+        b.idle = [e for e in b.idle if now - e[2] <= IDLE_MAX_S]
+        b.used -= len(old)
+    return old
+
+
+def take(cfg: ProviderCfg, *, priority: bool = False, deadline: float | None = None, factory=None,
+         fresh: bool = False):
+    """An open link to the provider, within ``cfg.conns`` links in the process. ``deadline`` is a
+    time.monotonic() value (default: cfg.timeout from now); a slot that is free is taken even
+    past it. Background takers (``priority`` False) keep two links for the player and wait behind
+    waiting players. ``fresh``: not an idle link (the last one failed). Raises NoConnection at the
+    deadline, or whatever opening the link raises (the slot is given back). Pair with ``give``."""
+    factory = factory or _Conn
+    if deadline is None:
+        deadline = time.monotonic() + cfg.timeout
+    limit = max(1, cfg.conns)
+    share = max(1, limit - 2)
+    close_now: list = []
+    waiting = False
+    try:
+        with _CV:
+            b = _B.setdefault(_bkey(cfg), _Budget())
+            while True:
+                now = time.monotonic()
+                close_now += _expire(b, now)
+                if priority or (b.waitp == 0 and b.nonprio < share):
+                    pick = None
+                    if not fresh:
+                        pick = next((e for e in reversed(b.idle) if e[1] is factory), None)
+                    if pick:
+                        b.idle.remove(pick)
+                        b.nonprio += not priority
+                        return pick[0]
+                    victim = None
+                    if b.used >= limit:  # room only by closing an idle link that could not serve us
+                        victim = next((e for e in b.idle if fresh or e[1] is not factory), None)
+                        if victim:
+                            b.idle.remove(victim)
+                            b.used -= 1
+                            close_now.append(victim[0])
+                    if b.used < limit:
+                        b.used += 1
+                        b.nonprio += not priority
+                        break
+                left = deadline - now
+                if left <= 0:
+                    raise NoConnection()
+                if priority and not waiting:
+                    b.waitp += 1
+                    waiting = True
+                _CV.wait(min(left, IDLE_MAX_S))
+    finally:
+        if waiting:
+            with _CV:
+                b.waitp -= 1
+                _CV.notify_all()
+        _close_all(close_now)
+    try:
+        c = factory(cfg)
+        c.open()
+        return c
+    except BaseException:
+        with _CV:
+            b.used -= 1
+            b.nonprio -= not priority
+            _CV.notify_all()
+        raise
+
+
+def give(cfg: ProviderCfg, conn, *, ok: bool, priority: bool = False, network: bool = False,
+         factory=None):
+    """A link from ``take`` comes back, once, on every path. ``ok``: it goes idle, stamped now;
+    otherwise it is closed. ``network``: it failed on the network, so the other idle links are
+    probably dead too and are closed."""
+    factory = factory or _Conn
+    with _CV:
+        b = _B.setdefault(_bkey(cfg), _Budget())
+        b.nonprio = max(0, b.nonprio - (not priority))
+        drop = []
+        if network:
+            drop = [e[0] for e in b.idle]
+            b.idle = []
+        if ok:
+            b.idle.append((conn, factory, time.monotonic()))
+        else:
+            drop.append(conn)
+        if not drop:
+            _CV.notify_all()
+    if drop:  # the slots stay counted until the links are closed: a new one never opens beside them
+        _close_all(drop)
+        with _CV:
+            b.used = max(0, b.used - len(drop))
+            _CV.notify_all()
+
+
+def reset():
+    """Tests: close every link and forget the counts."""
+    with _CV:
+        conns = [e[0] for b in _B.values() for e in b.idle]
+        _B.clear()
+        _CV.notify_all()
+    _close_all(conns)
+
+
 class NntpPool:
-    """Lazy pool of authenticated connections to one provider."""
+    """STAT batches over the provider's shared budget (``take``, as a background user)."""
 
     def __init__(self, cfg: ProviderCfg):
         self.cfg = cfg
-        self._idle: queue.LifoQueue = queue.LifoQueue()
-        self._sem = threading.Semaphore(max(1, cfg.conns))
-        self._all: list[_Conn] = []
-        self._lock = threading.Lock()
 
     def stat_batch(self, ids: list[str], retries: int = 2) -> list[bool]:
         last: NntpUnavailable | None = None
+        fresh = False
         for attempt in range(retries + 1):
-            if attempt:  # back off before a retry, outside the connection limit
+            if attempt:  # back off before a retry, holding no link
                 _sleep(BACKOFF_S * 2 ** (attempt - 1))
-            with self._sem:
-                try:
-                    conn = self._idle.get_nowait()
-                except queue.Empty:
-                    conn = _Conn(self.cfg)
-                    try:
-                        conn.open()
-                    except NntpUnavailable as e:
-                        if e.kind != "network":
-                            raise
-                        last = e
-                        continue
-                    with self._lock:
-                        self._all.append(conn)
-                try:
-                    res = conn.stat_batch(ids)
-                except NntpUnavailable as e:
-                    conn.close()
-                    with self._lock:
-                        if conn in self._all:
-                            self._all.remove(conn)
-                    if e.kind != "network":
-                        raise
-                    last = e
-                    continue
-                self._idle.put(conn)
-                return res
+            try:
+                conn = take(self.cfg, deadline=time.monotonic() + STAT_WAIT_S, fresh=fresh)
+            except NntpUnavailable as e:
+                if e.kind != "network":  # busy included: cannot tell, the caller decides
+                    raise
+                last, fresh = e, True
+                continue
+            try:
+                res = conn.stat_batch(ids)
+            except NntpUnavailable as e:
+                give(self.cfg, conn, ok=False, network=e.kind == "network")
+                if e.kind != "network":
+                    raise
+                last, fresh = e, True  # the retry opens a link of its own: an idle one may be as stale
+                continue
+            except BaseException:
+                give(self.cfg, conn, ok=False)
+                raise
+            give(self.cfg, conn, ok=True)
+            return res
         raise last or NntpUnavailable("network")
 
     def close(self):
-        with self._lock:
-            conns, self._all = self._all, []
-        for c in conns:
-            c.close()
-        while True:
-            try:
-                self._idle.get_nowait()
-            except queue.Empty:
-                break
+        """Nothing of its own to close: idle links belong to the shared budget, which ages them out."""
 
     def __enter__(self):
         return self

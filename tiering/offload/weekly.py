@@ -223,7 +223,8 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             try:
                 out = chk(sorted(still))
             except NntpUnavailable as e:
-                trouble = True
+                if e.kind != "busy":  # busy: no slot free, cannot tell
+                    trouble = True
                 if e.kind in _SOFT:
                     dead[label] = e.kind
                 return set()
@@ -258,6 +259,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 try:
                     out = fn(nzb)
                 except NntpUnavailable as e:
+                    if e.kind == "busy":  # no slot free: cannot tell, not a failed check and no streak
+                        r["unchecked"].append(f"{label}_busy")
+                        continue
                     trouble = True
                     if e.kind in _SOFT:
                         dead[label] = e.kind

@@ -55,6 +55,7 @@ def test_tls_with_self_signed_cert(tmp_path, nzb):
     try:
         r = ns.check_nzb(nzb, s.cfg(tls=True, cafile=cert[0], host="localhost"))
         assert r["missing"] == 0
+        ns.reset()  # the budget keeps idle links per provider, not per cafile
         with pytest.raises(ns.NntpUnavailable) as e:  # cert not trusted without cafile
             ns.check_nzb(nzb, s.cfg(tls=True, host="localhost"))
         assert e.value.kind == "network"

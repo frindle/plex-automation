@@ -664,3 +664,41 @@ class FakeArr(_Server):
                 if e["id"] == iid:
                     return e
         return None
+
+
+class LinkCount:
+    """Client-side count of NNTP links: opened and not yet closed, and the most at once. A
+    server counts a close late, so a high-water assertion reads this instead."""
+
+    def __init__(self):
+        self.live = self.peak = self.made = 0
+        self.lock = threading.Lock()
+
+    def factory(self, body_fails=False):
+        from tiering.offload.nntp_stat import NntpUnavailable, _Conn
+        me = self
+
+        class Counted(_Conn):
+            counted = False
+
+            def open(self):
+                with me.lock:
+                    me.live += 1
+                    me.made += 1
+                    me.peak = max(me.peak, me.live)
+                self.counted = True
+                super().open()  # a failed open closes itself
+
+            def close(self):
+                super().close()
+                with me.lock:
+                    if self.counted:
+                        self.counted = False
+                        me.live -= 1
+
+            def body(self, mid):
+                if body_fails:
+                    raise NntpUnavailable("network", "reset")
+                return super().body(mid)
+
+        return Counted

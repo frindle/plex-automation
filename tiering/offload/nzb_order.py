@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import re
+import time
 import xml.etree.ElementTree as ET
 
 RAR5_SIG = b"Rar!\x1a\x07\x01\x00"
@@ -187,15 +188,21 @@ def provider_fix(cfg):
         if cfg is None:
             return raw, {"changed": False, "why": "no provider"}
         from . import nntp_stat, usenet_read
-        conn = nntp_stat._Conn(cfg)
+        # a background link from the shared budget; busy past the provider's timeout is
+        # NntpUnavailable, which the restore tolerates
+        conn = nntp_stat.take(cfg, deadline=time.monotonic() + cfg.timeout)
+        ok = net = False
         try:
-            conn.open()
-
             def fetch(mid):
                 lines = conn.body(mid)
                 return None if lines is None else usenet_read.ydecode(lines)[1]
 
-            return fix_rar_order(raw, fetch)
+            out = fix_rar_order(raw, fetch)
+            ok = True
+            return out
+        except nntp_stat.NntpUnavailable as e:
+            net = e.kind == "network"
+            raise
         finally:
-            conn.close()
+            nntp_stat.give(cfg, conn, ok=ok, priority=False, network=net)
     return fix

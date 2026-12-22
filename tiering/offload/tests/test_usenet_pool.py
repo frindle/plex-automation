@@ -8,9 +8,11 @@ import time
 
 import pytest
 
-from fakes_intake import FakeNntp
+from fakes_intake import FakeNntp, LinkCount
+from tiering.offload import nntp_stat as ns
 from tiering.offload import usenet_read as ur
 from test_usenet_read import nzb_of, post
+from test_nntp_budget import until
 
 P = 3000  # bytes per part
 
@@ -42,7 +44,7 @@ def together(fn, args):
     for t in ts:
         t.start()
     for t in ts:
-        t.join()
+        t.join(60)
     return res, errs
 
 
@@ -66,70 +68,78 @@ def test_six_chunks_asked_at_once_are_not_served_one_after_another(srv, monkeypa
 
 def test_the_parts_of_one_read_are_fetched_together_and_come_back_in_order(srv):
     srv.delay = 0.3
-    u, data, _ = make(srv, 8)
+    lc = LinkCount()
+    u, data, _ = make(srv, 8, conn_factory=lc.factory())
     u.read(0, 1)
     t0 = time.monotonic()
     assert u.read(100, 7 * P) == data[100:100 + 7 * P]
     assert time.monotonic() - t0 < 1.2  # 8 parts one by one would take 2.4 s
-    assert 1 < srv.peak <= ur.FILE_CONNS
+    assert 1 < lc.peak <= ur.FILE_CONNS
     u.close()
 
 
 def test_a_file_never_holds_more_than_its_share(srv, monkeypatch):
     monkeypatch.setattr(ur, "FILE_CONNS", 3)
     srv.delay = 0.02
-    u, data, _ = make(srv, 12, srv.cfg(conns=8))
+    lc = LinkCount()
+    u, data, _ = make(srv, 12, srv.cfg(conns=8), conn_factory=lc.factory())
     res, errs = together(u.read, [(k * P, 2 * P) for k in range(10)])
     assert errs == [None] * 10 and res == [data[k * P:(k + 2) * P] for k in range(10)]
-    assert srv.peak == 3
+    assert 2 <= lc.peak <= 3
     u.close()
 
 
 def test_files_together_never_hold_more_than_the_providers_connections(srv):
     srv.delay = 0.02
     cfg = srv.cfg(conns=3)
-    files = [make(srv, 8, cfg)[0] for _ in range(3)]
+    lc = LinkCount()
+    fac = lc.factory()
+    files = [make(srv, 8, cfg, conn_factory=fac)[0] for _ in range(3)]
     together(lambda f, k: f.read(k * P, 3 * P), [(f, k) for f in files for k in range(4)])
-    assert srv.peak <= 3
+    assert lc.peak <= 3
     for f in files:
         f.close()
-    assert ur._USE[ur._key(cfg)] == [0, 0]
+    b = ns._B[ns._bkey(cfg)]
+    assert b.nonprio == 0 and b.used == len(b.idle) <= 3  # idle links stay counted: the provider counts them
 
 
 def test_readers_without_priority_leave_two_connections_to_a_player(srv):
     srv.delay = 0.05
     cfg = srv.cfg(conns=4)
-    a, _, _ = make(srv, 12, cfg)
+    lc = LinkCount()
+    fac = lc.factory()
+    a, _, _ = make(srv, 12, cfg, conn_factory=fac)
     together(a.read, [(k * P, 2 * P) for k in range(6)])
-    assert srv.peak == 2  # 4 - 2, though the file's own share is 4
+    assert lc.peak == 2  # 4 - 2, though the file's own share is 4
     a.close()
-    srv.peak = srv.live
     srv.delay = 0.3
-    a, _, _ = make(srv, 12, cfg)
-    b, bdata, _ = make(srv, 12, cfg, priority=True)
+    a, _, _ = make(srv, 12, cfg, conn_factory=fac)
+    b, bdata, _ = make(srv, 12, cfg, priority=True, conn_factory=fac)
     ta = [threading.Thread(target=a.read, args=(k * P, 2 * P)) for k in range(6)]
     for t in ta:
         t.start()
-    time.sleep(0.4)  # a holds all it may
+    until(lambda: ns._B[ns._bkey(cfg)].nonprio == 2, "a to hold all it may")
     t0 = time.monotonic()
     assert b.read(0, 4 * P) == bdata[:4 * P]
     assert time.monotonic() - t0 < 1.5  # b is not queued behind a's six reads
     for t in ta:
-        t.join()
-    assert srv.peak <= 4
+        t.join(30)
+    assert lc.peak <= 4
     a.close()
     b.close()
 
 
 def test_a_waiting_player_takes_the_idle_connection_of_another_file(srv):
     cfg = srv.cfg(conns=2, timeout=5)
-    a, _, _ = make(srv, 4, cfg, priority=True)
+    lc = LinkCount()
+    fac = lc.factory()
+    a, _, _ = make(srv, 4, cfg, priority=True, conn_factory=fac)
     together(a.read, [(0, 2 * P), (2 * P, 2 * P)])  # a ends with both connections idle
-    b, bdata, _ = make(srv, 4, cfg, priority=True)
+    b, bdata, _ = make(srv, 4, cfg, priority=True, conn_factory=fac)
     t0 = time.monotonic()
     assert b.read(0, 100) == bdata[:100]
     assert time.monotonic() - t0 < 2
-    assert srv.peak <= 2
+    assert lc.peak <= 2
     a.close()
     b.close()
 
@@ -140,13 +150,13 @@ def test_a_wait_for_a_connection_ends_at_the_providers_timeout_and_is_not_rememb
     b, bdata, _ = make(srv, 2, srv.cfg(conns=1, timeout=0.3), priority=True)  # same provider, shorter patience
     ta = threading.Thread(target=a.read, args=(0, 10))  # holds the only connection for 0.6 s
     ta.start()
-    time.sleep(0.15)
+    until(lambda: srv.bodies_served, "a's fetch to start")
     t0 = time.monotonic()
     with pytest.raises(ur.NoConnection):
         b.read(0, 10)
     assert 0.2 < time.monotonic() - t0 < 0.5
     assert not b.failed  # busy is not "no file to read"
-    ta.join()
+    ta.join(30)
     srv.delay = 0
     assert b.read(0, 10) == bdata[:10]
     a.close()
@@ -160,14 +170,14 @@ def test_close_during_a_fetch_gives_the_connection_up_when_it_returns(srv):
     out = []
     t = threading.Thread(target=lambda: out.append(u.read(P, 10)))
     t.start()
-    while u.idle[0] or not u.nopen[0]:  # the fetch holds the connection
-        time.sleep(0.01)
+    until(lambda: ns._B[ns._bkey(u.cfgs[0])].nonprio == 1, "the fetch to hold its link")
     u.close()
     with pytest.raises(ur.CannotTell):
         u.read(0, 10)
-    t.join()
+    t.join(30)
     assert out == [data[P:P + 10]]
-    assert u.nopen == [0] and srv.connections == 1
+    b = ns._B[ns._bkey(u.cfgs[0])]
+    assert b.used == 0 and not b.idle and srv.connections == 1
     deadline = time.monotonic() + 3
     while srv.live and time.monotonic() < deadline:
         time.sleep(0.01)
