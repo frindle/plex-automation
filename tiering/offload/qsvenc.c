@@ -2,7 +2,7 @@
  *
  *   qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=/dev/dri/renderD128 bf=N reorder=N
  *          [fps=N:D sar=N:D prim=N trc=N matrix=N range=0|1 trellis=0|1 tu=1..7]
- *          [extbrc=1 fill=F recodes=N nal=<Annex-B file>]   (src= is then not needed when nal= is given)
+ *          [extbrc=1 fill=F recodes=N nal=<Annex-B file> npic=N]   (src= is then not needed when nal= is given)
  *
  * src:   decoded pictures, NV12 (8-bit) or P010 (HEVC Main 10) back to back, w x h each, as ffmpeg's rawvideo writes
  *        them: no conversion on the way in, and any picture can be read by any number of passes.
@@ -29,6 +29,10 @@
  *        the bitstream holds.
  * nal=:  the source is an Annex-B AVC stream the encoder's own session decodes into video memory (no spool, no copy);
  *        list src n is the n-th decoded picture in display order (what ffmpeg's rawvideo spool numbers), -1 flat grey.
+ * exit codes: 0 done; 1 any failure (one line on stderr); 3 "nal= too many surfaces": the decoded pictures would pass 1 GiB
+ *        (W*H*3/2 per picture, counted from npic= or the list, then from the decoder) - nothing is encoded, the
+ *        caller falls back to the src= spool path.
+ * npic=N (with nal=): exit 1 unless the stream decodes to exactly N pictures.
  *
  * The encoder runs in EncodedOrder: it reorders nothing and takes each picture's type from us, so any decode
  * order the list gives comes out.
@@ -75,6 +79,11 @@ static void die(const char *what, mfxStatus s) {
     exit(1);
 }
 static void need(const char *what, mfxStatus s) { if (s < 0) die(what, s); }
+/* one more 1 ms wait on MFX_WRN_DEVICE_BUSY; n counts the waits of one call, a device busy for 2 s is stuck */
+static void busy_wait(int *n, const char *what) {
+    if (++*n > 2000) die(what, MFX_WRN_DEVICE_BUSY);
+    usleep(1000);
+}
 
 static int W, H, depth = 8;
 
@@ -172,9 +181,14 @@ static void fill(mfxFrameSurface1 *s, const unsigned char *f) {
 }
 
 #ifndef QSVENC_NO_MAIN  /* the unit test includes this file for the fitting logic above */
+#define NAL_CAP ((size_t)1 << 30)  /* decoded pictures are held until exit: refuse past 1 GiB (exit 3), the caller uses src= */
+static void too_many(size_t frames) {
+    fprintf(stderr, "qsvenc: nal= too many surfaces: %zu pictures of %zu bytes exceed %zu MiB\n", frames, (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1), NAL_CAP >> 20);
+    exit(3);
+}
 /* the Annex-B stream at path decoded into video memory, every picture held (never released: the encoder reads them
  * in place, any number of times); display order, as the decoder emits it. Returns the count */
-static int decode_nal(mfxSession ses, const char *path, mfxFrameSurface1 ***out) {
+static int decode_nal(mfxSession ses, const char *path, int npic, mfxFrameSurface1 ***out) {
     FILE *f = fopen(path, "rb");
     if (!f) die("cannot open nal=", 0);
     fseek(f, 0, SEEK_END);
@@ -192,26 +206,32 @@ static int decode_nal(mfxSession ses, const char *path, mfxFrameSurface1 ***out)
     dp.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY;
     dp.AsyncDepth = 1;
     need("nal= DecodeInit", MFXVideoDECODE_Init(ses, &dp));
-    int nd = 0, cap = 128, drain = 0;
+    int nd = 0, cap = 128, drain = 0, nbusy = 0;
     mfxFrameSurface1 **d = malloc(cap * sizeof *d);
     if (!d) die("alloc", 0);
     for (;;) {
         mfxFrameSurface1 *o = NULL;
         mfxSyncPoint sp = NULL;
         mfxStatus st = MFXVideoDECODE_DecodeFrameAsync(ses, drain ? NULL : &ib, NULL, &o, &sp);
-        if (st == MFX_WRN_DEVICE_BUSY) { usleep(1000); continue; }
+        if (st == MFX_WRN_DEVICE_BUSY) { busy_wait(&nbusy, "nal= decode kept reporting the device busy"); continue; }
+        nbusy = 0;
         if (st == MFX_ERR_MORE_DATA) { if (drain) break; drain = 1; continue; }
         if (st == MFX_ERR_MORE_SURFACE || st == MFX_WRN_VIDEO_PARAM_CHANGED) continue;
         need("nal= decode", st);
         if (sp && o) {
             do st = MFXVideoCORE_SyncOperation(ses, sp, 60000); while (st == MFX_WRN_IN_EXECUTION);
             need("nal= decode sync", st);
+            if ((size_t)(nd + 1) * W * H * 3 / 2 * (depth > 8 ? 2 : 1) > NAL_CAP) too_many(nd + 1);
             if (nd == cap && !(d = realloc(d, (cap *= 2) * sizeof *d))) die("alloc", 0);
             d[nd++] = o;
         }
     }
     free(data);
     if (!nd) die("nal= decoded no picture", 0);
+    if (npic >= 0 && nd != npic) {
+        fprintf(stderr, "qsvenc: nal= decoded %d pictures, npic= says %d\n", nd, npic);
+        exit(1);
+    }
     *out = d;
     return nd;
 }
@@ -220,23 +240,24 @@ int main(int argc, char **argv) {
     static int rank[MAXF], qp[MAXF], pic[MAXF], bud[MAXF], dlen[MAXF];
     static char type[MAXF], seen[MAXF];
     static mfxEncodeCtrl ctl[MAXF];
-    int n = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0, extbrc = 0, trellis = 0, tu = 0;
+    int n = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0, extbrc = 0, trellis = 0, tu = 0, tu_set = 0, npic = -1;
     const char *dev = "/dev/dri/renderD128";
     const char *srcf = NULL, *nalf = NULL;
     mfxFrameSurface1 **dec = NULL;
     int ndec = 0;
-    if (argc < 3) die("usage: qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=<render node> bf=N reorder=N [fps=N:D sar=N:D prim= trc= matrix= range= trellis= tu= extbrc= fill= recodes= nal=]", 0);
+    if (argc < 3) die("usage: qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=<render node> bf=N reorder=N [fps=N:D sar=N:D prim= trc= matrix= range= trellis= tu= extbrc= fill= recodes= nal= npic=]", 0);
     for (int i = 3; i < argc; i++) {
         char *v = strchr(argv[i], '=');
         if (!v) die("arguments are key=value", 0);
         *v++ = 0;
         if (!strcmp(argv[i], "src")) srcf = v;
         else if (!strcmp(argv[i], "nal")) nalf = v;
+        else if (!strcmp(argv[i], "npic")) npic = atoi(v);
         else if (!strcmp(argv[i], "extbrc")) extbrc = atoi(v) != 0;
         else if (!strcmp(argv[i], "fill")) fr_fill = atof(v);
         else if (!strcmp(argv[i], "recodes")) fr_cap = atoi(v) < 0 ? 0 : atoi(v) > 12 ? 12 : atoi(v);
         else if (!strcmp(argv[i], "trellis")) trellis = atoi(v) != 0;
-        else if (!strcmp(argv[i], "tu")) tu = atoi(v);
+        else if (!strcmp(argv[i], "tu")) tu = atoi(v), tu_set = 1;
         else if (!strcmp(argv[i], "w")) W = atoi(v);
         else if (!strcmp(argv[i], "h")) H = atoi(v);
         else if (!strcmp(argv[i], "depth")) depth = atoi(v);
@@ -252,16 +273,26 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "range")) col[3] = atoi(v);
         else die("unknown argument", 0);
     }
+    if (trellis && hevc) die("trellis=1 is AVC only (HEVC does not take it yet)", 0);
+    if (tu_set && (tu < 1 || tu > 7)) die("tu= must be 1 to 7", 0);
     FILE *fl = fopen(argv[1], "r");
     if (!fl) die("cannot open the frame list", 0);
-    while (n < MAXF && fscanf(fl, "%d %c %d %d", &rank[n], &type[n], &qp[n], &pic[n]) == 4) {
-        if (rank[n] < 0 || rank[n] >= MAXF || pic[n] < -1 || !strchr("IiPBb", type[n])) die("bad frame list line", 0);
-        if (extbrc) {  /* the 5th column, on the same line */
-            int c;
-            while ((c = getc(fl)) == ' ' || c == '\t') ;
-            ungetc(c, fl);
-            if (fscanf(fl, "%d", &bud[n]) != 1 || bud[n] < 1) die("extbrc=1 needs a byte budget in the 5th column of every list line", 0);
+    char line[256], m[128];
+    for (int ln = 1; fgets(line, sizeof line, fl); ln++) {  /* one line a frame: 4 fields, extbrc=1: 5; blank lines skipped */
+        int r, q, p, bd = 0, k, want = extbrc ? 5 : 4;
+        char t, x[2];
+        if (strlen(line) == sizeof line - 1 && line[sizeof line - 2] != '\n') { snprintf(m, sizeof m, "frame list line %d is too long", ln); die(m, 0); }
+        k = extbrc ? sscanf(line, "%d %c %d %d %d %1s", &r, &t, &q, &p, &bd, x) : sscanf(line, "%d %c %d %d %1s", &r, &t, &q, &p, x);
+        if (k == EOF) continue;
+        if (k != want) {
+            snprintf(m, sizeof m, "frame list line %d has %s%d fields, expected %d%s", ln, k > want ? "more than " : "", k > want ? want : k, want,
+                     extbrc ? " (extbrc=1: the 5th column is the byte budget)" : "");
+            die(m, 0);
         }
+        if (n >= MAXF) { snprintf(m, sizeof m, "frame list line %d: more than %d frames", ln, MAXF); die(m, 0); }
+        if (r < 0 || r >= MAXF || p < -1 || !strchr("IiPBb", t)) { snprintf(m, sizeof m, "bad frame list line %d", ln); die(m, 0); }
+        if (extbrc && bd < 1) { snprintf(m, sizeof m, "frame list line %d: byte budget below 1", ln); die(m, 0); }
+        rank[n] = r; type[n] = t; qp[n] = q; pic[n] = p; bud[n] = bd;
         n++;
     }
     fclose(fl);
@@ -273,6 +304,7 @@ int main(int argc, char **argv) {
     if (extbrc && (hevc || depth != 8)) die("extbrc=1 is AVC 8-bit only", 0);
     if ((!srcf == !nalf) || W < 16 || H < 16 || W % 2 || H % 2 || (depth != 8 && depth != 10) || (depth == 10 && !hevc)) die("unsupported picture", 0);
     size_t fsz = (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1);
+    if (nalf && (size_t)(npic >= 0 ? npic : n) * fsz > NAL_CAP) too_many(npic >= 0 ? npic : n);  /* before the device is touched */
     struct stat sb;
     const unsigned char *raw = NULL;
     if (srcf) {
@@ -296,7 +328,7 @@ int main(int argc, char **argv) {
     if (!dpy || vaInitialize(dpy, &maj, &min) != VA_STATUS_SUCCESS) die("cannot open the render node with VA-API", 0);
     need("SetHandle", MFXVideoCORE_SetHandle(ses, MFX_HANDLE_VA_DISPLAY, dpy));
     if (nalf) {
-        ndec = decode_nal(ses, nalf, &dec);
+        ndec = decode_nal(ses, nalf, npic, &dec);
         for (int j = 0; j < n; j++)
             if (pic[j] >= ndec) die("the frame list names a picture past the nal= stream's end", 0);
     }
@@ -399,9 +431,10 @@ int main(int argc, char **argv) {
         }
         for (;;) {
             mfxSyncPoint sp = NULL;
+            int nbusy = 0;
             do {
                 st = MFXVideoENCODE_EncodeFrameAsync(ses, s ? &ctl[j] : NULL, s, &bs, &sp);
-                if (st == MFX_WRN_DEVICE_BUSY) usleep(1000);
+                if (st == MFX_WRN_DEVICE_BUSY) busy_wait(&nbusy, "EncodeFrameAsync kept reporting the device busy");
             } while (st == MFX_WRN_DEVICE_BUSY);
             if (st != MFX_ERR_MORE_DATA) need("EncodeFrameAsync", st);
             if (sp) {
