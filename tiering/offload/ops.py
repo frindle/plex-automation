@@ -1742,6 +1742,8 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         # or make tierfs skip asking for the file
         if fill_has_failed(fpath):
             _drop_failed_lines(fpath)
+        if not swapped:  # a player read of a seam chunk must not wait for the head/tail check
+            _list_seams_early(stub, fpath, row, head_len, size - tail_len, chunk_size, chunk_digests)
         # the stub's own head and tail must match the manifest before a whole-file fill is spent
         t_ends = time.monotonic()
         bad = _stub_ends_problem(stub, man, size, livestitch.undo(stub, id))
@@ -2659,6 +2661,26 @@ def _list_seam_chunks(stub, ffd, row, start, end, chunk_size, digests, done) -> 
                 done.add(k)
 
 
+def _list_seams_early(stub, fpath, row, start, end, chunk_size, digests):
+    """List seam chunks before the head/tail check so a player read of one is served from the stub
+    at once. Best effort: _fill_middle lists again and reports real errors."""
+    ffd = None
+    t0 = time.monotonic()
+    try:
+        done = _read_fill(fpath, start, chunk_size, len(digests))
+        n0 = len(done)
+        ffd = os.open(fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        _list_seam_chunks(stub, ffd, row, start, end, chunk_size, digests, done)
+        if len(done) > n0:
+            log.info("promote of %s: %d seam chunks listed early in %.1f s", row["id"][:8], len(done) - n0,
+                     time.monotonic() - t0)
+    except OSError as e:
+        log.warning("promote of %s: early seam listing skipped: %s", row["id"][:8], type(e).__name__)
+    finally:
+        if ffd is not None:
+            os.close(ffd)
+
+
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
                  urgent=None, pause=None, rescue=None, gone_known=False, torrent=None):
     """`rescue(row, stub, fpath, chunk_size, n_chunks, want)`, when given, makes the live stitch
@@ -2678,6 +2700,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
     _drop_failed_lines(fpath)
     fd = ffd = pool = resc = sx = None
     t0 = _mono()
+    t_prog, n_prog = t0, len(done)
     marks: dict = {}  # "submit", "wrong": when the first fetch went out and the first read came back wrong
     abort = threading.Event()
     busy: dict = {}  # future -> chunk index, fetched by the pool, written here
@@ -2926,6 +2949,12 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             taken = set(busy.values())
             if hot and any(k not in done and k not in taken and k not in owned for k in needed):
                 width = need_w  # the plan waits for these chunks: fetched wider than the rest (job 'need')
+            now = _mono()
+            if now - t_prog >= 60:
+                log.info("promote of %s: %d of %d chunks done, %.1f MB/s over the last %.0f s, width %d%s",
+                         row["id"][:8], len(done), n_chunks, (len(done) - n_prog) * chunk_size / 1e6 / (now - t_prog),
+                         now - t_prog, width, "" if hot else " (unwatched)")
+                t_prog, n_prog = now, len(done)
             todo = n_chunks - len(done | taken | owned | tor_wait)
             tor_slots = max(1, width // 2) - len(taken & tor_wait)  # the rest of the width goes on
             while len(taken) < width:

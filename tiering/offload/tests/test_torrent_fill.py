@@ -424,3 +424,100 @@ def test_chunks_in_a_local_seam_come_from_the_stub_even_when_every_copy_lost_the
     asked = set(rd.asked(PRIMARY))
     assert head not in asked and head + CS not in asked  # the seam chunks were not fetched
     assert head + 2 * CS in asked  # the chunk the cut lies in still is
+
+
+# ---- seam chunks are listed before the head/tail check (12-23: a read of one met EIO during it)
+
+def _seam_env(tmp_path):
+    env = Env(tmp_path, size=60 * MIB)
+    assert env.offload().ok
+    head = st.get(env.db, ID)["head_len"]
+    cut = head + 2 * CS + 123
+    with open(env.stub, "r+b") as f:  # a cue-aligned offload keeps the seam
+        f.seek(head)
+        f.write(env.data[head:cut])
+    assert st.update_if(env.db, ID, "offloaded", punch_lo=cut, punch_hi=len(env.data) - st.get(env.db, ID)["tail_len"])
+    return env, head, World(env.data, head, head + 2 * CS, Hook())
+
+
+def _lines(path):
+    with open(path) as f:
+        return [int(x) for x in f.read().split() if x.isdigit()]
+
+
+def test_seams_are_listed_before_the_head_tail_check(tmp_path, monkeypatch):
+    env, head, rd = _seam_env(tmp_path)
+    seen = []
+    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: seen.append(_lines(ops.fill_path(env.root / "manifests", ID))) or "")
+    final = []
+    real = ops._fill_middle
+
+    def fm(*a, **k):
+        real(*a, **k)
+        final.append(_lines(ops.fill_path(env.root / "manifests", ID)))  # the file is removed once the promote succeeds
+    monkeypatch.setattr(ops, "_fill_middle", fm)
+    assert env.promote(rd, urgent=lambda: False).ok
+    assert seen and head in seen[0] and head + CS in seen[0]
+    assert len(final[0]) == len(set(final[0]))  # nothing listed twice
+
+
+def test_early_listing_skips_a_chunk_whose_bytes_differ(tmp_path, monkeypatch):
+    env, head, rd = _seam_env(tmp_path)
+    with open(env.stub, "r+b") as f:  # what a stretch's patch does to a seam chunk
+        f.seek(head + CS + 5)
+        f.write(b"\xff\xfe")
+    seen = []
+    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: seen.append(_lines(ops.fill_path(env.root / "manifests", ID))) or "")
+    rd = World(env.data, 0, 0, Hook())  # the remote has every chunk
+    r = env.promote(rd, urgent=lambda: False)
+    assert r.ok and env.read_lib() == env.data
+    assert head in seen[0] and head + CS not in seen[0]
+    assert head + CS in rd.asked(PRIMARY)  # fetched as before
+
+
+def test_early_listing_survives_an_oserror(tmp_path, monkeypatch, caplog):
+    env, head, rd = _seam_env(tmp_path)
+    real = ops._list_seam_chunks
+    calls = []
+
+    def boom(*a):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError(errno.EIO, "x")
+        return real(*a)
+    monkeypatch.setattr(ops, "_list_seam_chunks", boom)
+    r = env.promote(rd, urgent=lambda: False)
+    assert r.ok and len(calls) == 2
+    assert "early seam listing skipped" in caplog.text
+
+
+def test_a_repair_of_the_ends_leaves_no_early_lines(tmp_path, monkeypatch):
+    env, head, rd = _seam_env(tmp_path)
+    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: "head")
+
+    def repair(db, reader, row, man, stub, fpath, bad, step):
+        assert head in _lines(fpath)
+        ops._rm(fpath)  # what restub.rebuild_ends does before it swaps the stub in
+        return None
+    monkeypatch.setattr(ops, "_repair_stub_ends", repair)
+    at = []
+    real = ops._fill_middle
+    monkeypatch.setattr(ops, "_fill_middle", lambda *a, **k: (at.append(__import__("os").path.exists(ops.fill_path(env.root / "manifests", ID))), real(*a, **k))[1])
+    assert env.promote(rd, urgent=lambda: False).ok
+    assert at == [False]
+
+
+def test_fill_loop_logs_progress_at_most_once_a_minute(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="tiering.offload")
+    env = Env(tmp_path, size=60 * MIB)
+    assert env.offload().ok
+    t = [0.0]
+
+    def clock():
+        t[0] += 25.0  # each loop turn is 25 fake seconds
+        return t[0]
+    monkeypatch.setattr(ops, "_mono", clock)
+    assert env.promote(urgent=lambda: True).ok
+    msgs = [r.getMessage() for r in caplog.records if "chunks done" in r.getMessage()]
+    assert msgs and all("MB/s" in m and " of " in m for m in msgs)
+    assert len(msgs) < 12  # 12 middle chunks: never one per chunk

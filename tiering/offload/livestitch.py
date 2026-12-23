@@ -1244,6 +1244,8 @@ class Rescue:
                                                                       for x in t.get("loses", [])})})
                 self._cv.notify_all()
             self._save(remote)
+        log.info("live stitch of %s: stretch %d-%d (%.0f s of picture) applied in %.0f s",
+                 self.id[:8], job["A"], job["B"], S.gap_s, wall)
         shutil.rmtree(os.path.join(self.work, "work"), ignore_errors=True)
 
     def _build_piece(self, S, c, enc):
@@ -1333,6 +1335,7 @@ class Rescue:
         with self._cv:
             chunks = set(chunks) - job["interior"]
             job["need"] |= chunks
+            t_w, t_log = time.monotonic(), None
             while True:
                 if any(k in x["interior"] for x in self._jobs if x is not job and x["state"] != "applied"
                        for k in chunks):
@@ -1341,6 +1344,12 @@ class Rescue:
                     return
                 if self._stop.is_set():
                     raise _Stopped()
+                now = time.monotonic()
+                if now - t_w >= 30 and (t_log is None or now - t_log >= 60):
+                    t_log = now
+                    miss = sorted(chunks - self._local)
+                    log.info("live stitch of %s: waiting %.0f s for %d chunks to be local before the patches: %s%s",
+                             self.id[:8], now - t_w, len(miss), miss[:20], " ..." if len(miss) > 20 else "")
                 self._cv.wait(1.0)
 
     def _list(self, job, written, final=False):

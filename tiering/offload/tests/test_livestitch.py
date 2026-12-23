@@ -2723,3 +2723,36 @@ def test_a_retry_of_a_piece_keeps_its_deadline(stub, monkeypatch):
     seen = _lead_run(stub, monkeypatch, [None, {}], fail_piece=1)
     tries = [d for c, _t, d in seen if c == 1]
     assert len(tries) == 2 and tries[0] == tries[1] == 1000 + 12 - 30
+
+
+def test_a_stretch_reaching_applied_logs_it(stub, caplog):
+    caplog.set_level("INFO", logger="tiering.livestitch")
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert any("applied in" in x.getMessage() and ID[:8] in x.getMessage() for x in caplog.records)
+
+
+def test_wait_local_logs_the_missing_chunks_after_30_s(stub, caplog, monkeypatch):
+    caplog.set_level("INFO", logger="tiering.livestitch")
+    r = _rescue(stub, [])
+    job = {"interior": set(), "need": set()}
+    r._jobs = [job]
+    t = [0.0]
+    monkeypatch.setattr(ls.time, "monotonic", lambda: t[0])
+    waits = []
+
+    def cv_wait(s):
+        waits.append(t[0])
+        t[0] += 20.0
+        if len(waits) == 6:
+            r._stop.set()
+    monkeypatch.setattr(r._cv, "wait", cv_wait, raising=False)
+    with pytest.raises(Exception):
+        r._wait_local(job, {3, 4})
+    lines = [x.getMessage() for x in caplog.records if "to be local before the patches" in x.getMessage()]
+    assert len(lines) == 2 and "[3, 4]" in lines[0] and "waiting 40 s" in lines[0] and "waiting 100 s" in lines[1]
