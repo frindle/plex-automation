@@ -464,6 +464,17 @@ def test_seams_are_listed_before_the_head_tail_check(tmp_path, monkeypatch):
     assert len(final[0]) == len(set(final[0]))  # nothing listed twice
 
 
+@pytest.mark.parametrize("hot", [True, False])
+def test_a_waiting_player_gets_the_fill_file_before_the_head_tail_check(tmp_path, monkeypatch, hot):
+    # 12-23: tierfs ended a player's wait at its no-fill limit because the file came only after the check
+    env, head, rd = _seam_env(tmp_path)
+    fp = ops.fill_path(env.root / "manifests", ID)
+    seen = []
+    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: seen.append(os.path.exists(fp) and open(fp).read()) or "")
+    assert env.promote(rd, urgent=lambda: hot).ok
+    assert "wait\n" in seen[0] if hot else "wait" not in (seen[0] or "")
+
+
 def test_early_listing_skips_a_chunk_whose_bytes_differ(tmp_path, monkeypatch):
     env, head, rd = _seam_env(tmp_path)
     with open(env.stub, "r+b") as f:  # what a stretch's patch does to a seam chunk

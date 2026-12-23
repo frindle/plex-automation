@@ -365,6 +365,54 @@ func TestRemoteFirstBadRemoteWaitsPastNoFillAndStall(t *testing.T) {
 	}
 }
 
+// A read that begins waiting before the promote's fill file exists (the promote creates it after
+// its head/tail check) becomes patient once the file appears: no EIO at the no-fill or stall limit.
+// A failed line still ends the wait at once.
+func TestRemoteFirstBadRemoteWaitsForAPromoteThatStartsAfterTheRead(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		w := wSetup(t)
+		w.s.cfg.PlayerWaits = false
+		w.s.cfg.NoFill = 500 * time.Millisecond
+		w.s.cfg.FillStall = 300 * time.Millisecond
+		h := w.open(t)
+		off := w.m.HeadLen + 4*w.m.ChunkSize
+		w.rs.zero(off, off+w.m.ChunkSize, 1000)
+		done := make(chan readRes, 1)
+		go func() {
+			b, e := w.readAs(ctxPid(playerPid), h, off+100, 4096)
+			done <- readRes{b, e}
+		}()
+		for i := 0; w.s.m.WaitingReads.Load() != 1; i++ {
+			if i > 500 {
+				t.Fatal("the read never began waiting")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if failed {
+			w.fillLine(t, fmt.Sprintf("failed %d", off))
+			select {
+			case r := <-done:
+				if r.err == 0 {
+					t.Fatal("a failed line served the read")
+				}
+			case <-time.After(300 * time.Millisecond):
+				t.Fatal("a failed line did not end the wait at once")
+			}
+			continue
+		}
+		w.fillLine(t, "wait") // the promote's file appears after the wait began
+		select {
+		case r := <-done:
+			t.Fatalf("the read ended (errno %v) before the promote listed the chunk", r.err)
+		case <-time.After(1500 * time.Millisecond):
+		}
+		w.promoteChunk(t, off)
+		if r := <-done; r.err != 0 || !bytes.Equal(r.b, w.data[off+100:off+100+4096]) {
+			t.Fatalf("errno %v", r.err)
+		}
+	}
+}
+
 // With no promote (no fill file) a chunk the remote cannot verify does not hold the read for the
 // wait timeout: the no-fill limit hands it back to the remote, and once the remote verifies it the
 // mark is cleared, so later reads are remote-first again. A stall remembered earlier does not

@@ -1749,6 +1749,9 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         if fill_has_failed(fpath):
             _drop_failed_lines(fpath)
             made = made or (not swapped and os.path.getsize(fpath) == 0)  # it left the file empty: also this promote's to remove
+        if not swapped and urgent is not None and urgent():  # a player waits: tierfs must see the promote before the head/tail check
+            with open(fpath, "a") as f:
+                f.write("wait\n")
         if not swapped:  # a player read of a seam chunk must not wait for the head/tail check
             _list_seams_early(stub, fpath, row, head_len, size - tail_len, chunk_size, chunk_digests)
         # the stub's own head and tail must match the manifest before a whole-file fill is spent

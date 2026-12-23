@@ -467,6 +467,8 @@ func (h *handle) waitChunks(ctx context.Context, f *os.File, first, last, off, n
 		if lp := h.fill.lastProgress(); lp.After(since) {
 			since = lp
 		}
+		// a promote whose fill file appears after this wait began (after its head/tail check) makes the wait patient too
+		patient = b >= first && b <= last && (h.fillFileExists() || h.anyHeld(first, last))
 		held := h.anyHeld(first, last) || patient
 		if nf := srv.cfg.NoFill; !held && nf > 0 && nf < srv.cfg.WaitTimeout && time.Since(start) >= nf && !h.fillFileExists() {
 			// No promote has started (the runner is down). Like a stall, and remembered the same
