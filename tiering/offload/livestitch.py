@@ -69,6 +69,7 @@ import os
 import re
 import secrets
 import shutil
+import statistics
 import subprocess
 import threading
 import time
@@ -97,6 +98,8 @@ LIVE_LEAD_S = 30.0  # one CHUNK_S of built picture kept ahead of the viewer, tak
 SERVE_PIECE = 4 << 20
 SERVE_AHEAD = 8  # pieces read at once ahead of the reader
 SERVE_KEEP = 16 << 30  # most bytes of the replacement kept on disk during one rebuild
+SLOW_READ_S = 5.0  # a read of one piece of the release slower than this is counted
+SLOW_PIECE_S = 20.0  # a piece slower than this and than twice the usual says why in the log
 SERVE_BAD_S = 60.0  # a piece that came back cut is not read ahead again for this long
 ZERO_RUN = bytes(64 * 1024)  # AltMount zero-fills a segment it could not fetch
 FETCH_PAUSES = (1.0, 3.0)  # a piece that came back cut or zero-filled is read again after each of these
@@ -276,6 +279,7 @@ class _Pieces:
         self.bad: dict[int, float] = {}  # piece -> when it last came back cut: not read ahead for SERVE_BAD_S
         self.lock = threading.Lock()
         self.busy: dict[int, list] = {}  # piece -> [Event, its bytes or None] while one thread fetches it
+        self.stat = {"wait_s": 0.0, "slow": 0, "longest": 0.0}  # source-read timing, under self.lock
         self.users, self.closed = 0, False  # the fd closes after its last use, never under one
         self.pool = ThreadPoolExecutor(SERVE_AHEAD, thread_name_prefix="stitch-ahead")
 
@@ -317,13 +321,23 @@ class _Pieces:
                 break
         return self._keep(k, data)
 
+    def stats(self):
+        """(seconds piece() callers waited on pieces not yet on disk, reads slower than SLOW_READ_S, longest read)"""
+        with self.lock:
+            return self.stat["wait_s"], self.stat["slow"], self.stat["longest"]
+
     def _read_once(self, k):
         n = self._len(k)
+        t0 = time.monotonic()
         try:
             data = self.reader.read_range(self.remote, k * SERVE_PIECE, n)
         except Exception as e:  # noqa: BLE001  # the caller fails this answer only
             log.warning("replacement read of piece %d failed: %s", k, type(e).__name__)
             data = None
+        dt = time.monotonic() - t0
+        with self.lock:
+            self.stat["slow"] += dt > SLOW_READ_S
+            self.stat["longest"] = max(self.stat["longest"], dt)
         if data is not None and (len(data) != n or ZERO_RUN in data):
             log.warning("replacement read of piece %d is short or holds missing segments", k)
             data = None
@@ -392,7 +406,15 @@ class _Pieces:
             if not skip:
                 with contextlib.suppress(RuntimeError):  # closed
                     self.pool.submit(self._get, j, False)
-        return self._get(k)
+        with self.lock:
+            cold = k not in self.have
+        t0 = time.monotonic()
+        try:
+            return self._get(k)
+        finally:
+            if cold:
+                with self.lock:
+                    self.stat["wait_s"] += time.monotonic() - t0
 
     def close(self):
         self._gone.set()
@@ -1182,6 +1204,7 @@ class Rescue:
         fd = os.open(self.stub, os.O_WRONLY)
         t_log = time.monotonic()
         gop = {"gops": 0, "passes": 0, "gop_s": 0.0, "dec_s": 0.0, "enc_s": 0.0, "frames": 0}  # an mp4's per-GOP timings
+        times, src0 = [], self._src_stats()  # this stretch's piece build seconds; the source's counters at the piece's start
         lead = None  # (t0, play built, the job's "at" it started for): the viewer's lead on the picture built
         try:
             while todo:
@@ -1197,8 +1220,11 @@ class Rescue:
                     log.info("live stitch of %s: %d of %d pieces built, %.0f s of %.0f s in %.0f s of work%s", self.id[:8],
                              done, len(S.chunks), S.gap_s * done / len(S.chunks), S.gap_s, t_log - t0, _gop_text(gop, getattr(S, "fr_r", 24)))
                 t_p, enc0 = time.monotonic(), (getattr(S, "clock", None) or {}).get("enc_wall", 0.0)
+                src0 = self._src_stats()
                 pos, blob, per = self._build_piece(S, c, enc)
                 t_b = time.monotonic()
+                self._slow_piece(S, c, t_b - t_p, times, src0)
+                times.append(t_b - t_p)
                 lead = (lead[0], lead[1] + play, lead[2])
                 log.info("live stitch of %s: piece %d lead %.1f s", self.id[:8], c, lead[0] + lead[1] - t_b)
                 for r in per if isinstance(per, list) else ():
@@ -1269,6 +1295,35 @@ class Rescue:
         log.info("live stitch of %s: stretch %d-%d (%.0f s of picture) applied in %.0f s",
                  self.id[:8], job["A"], job["B"], S.gap_s, wall)
         shutil.rmtree(os.path.join(self.work, "work"), ignore_errors=True)
+
+    def _src_stats(self):
+        try:
+            return self._serve.pieces.stats()
+        except Exception:  # noqa: BLE001  # no source open
+            return None
+
+    def _slow_piece(self, S, c, took, times, src0):
+        """one INFO line when a piece took over SLOW_PIECE_S and twice the usual of this stretch: where its time went"""
+        try:
+            usual = statistics.median(times) if times else 0.0
+            if took <= max(SLOW_PIECE_S, 2 * usual):
+                return
+            msg = "live stitch of %s: piece %d slow: build %.1f s, usual %.1f s" % (self.id[:8], c, took, usual)
+            t = getattr(S, "piece_times", None)
+            if t:
+                msg += ", pilot %.1f s runs %.1f s audio %.1f s join %.1f s, spools shm %d disk %d" % (
+                    t["pilot"], t["runs"], t["audio"], t["join"], t["shm"], t["disk"])
+                g = t.get("slowest")
+                if g:
+                    msg += ", slowest GOP %s: %s frames %s passes frozen %s dropped %s dec %s s enc %s s wall %s s" % (
+                        g.get("gop"), g.get("frames"), g.get("passes"), g.get("frozen"), g.get("dropped"),
+                        g.get("dec_s"), g.get("enc_s"), g.get("wall_s"))
+            s1 = self._src_stats()
+            if src0 and s1:
+                msg += ", source: waited %.1f s, %d slow reads, longest so far %.1f s" % (s1[0] - src0[0], s1[1] - src0[1], s1[2])
+            log.info("%s", msg)
+        except Exception:  # noqa: BLE001  # timing never fails a rebuild
+            pass
 
     def _build_piece(self, S, c, enc):
         """piece c; an encode that fails is tried again a little later (Plex may hold all of the
