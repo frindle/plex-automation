@@ -1639,3 +1639,12 @@ def test_a_gop_nal_cannot_cut_takes_the_spool_with_no_nal_argument(tmp_path, mon
     monkeypatch.setattr(m4, "_cut_nal", lambda S, g, path: None)
     out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60), nal=SimpleNamespace(lock=threading.Lock()))
     assert calls[0][1][0].startswith("src=") and not any(a.startswith("nal=") for a in calls[0][1]) and rep["nal"] == 0
+
+
+def test_a_nal_gop_needing_a_second_pass_without_extbrc_continuation_goes_on_from_the_spool(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "XB_CONT", 0)
+    monkeypatch.setattr(m4, "_cut_nal", lambda S, g, path: (open(path, "wb").write(b"x"), (path, 1, 9))[1])
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: 70 if q >= 51 or j != 1 else 400, nal=SimpleNamespace(lock=threading.Lock()),
+                                 cap=lambda k: 30 if k == 1 else 51)
+    assert len(calls) >= 2 and "npic=9" in calls[0][1] and calls[1][1][0].startswith("src=") and not any(a.startswith("nal=") for a in calls[1][1])
+    assert rep["frozen"] == 0 and getattr(S, "xb_fail", 0) == 0
