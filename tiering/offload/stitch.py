@@ -6341,7 +6341,8 @@ def extra_video(t2, k, c):
     X = SimpleNamespace(vt=vt2, v=v2, keep_ps=length_prefixed(pv2["nals"], nl2), pid=pid, nal_len=nl2, meta=meta, rpus=rpus)
     bps = max(0.85 * stats.get(n2, [0, 0])[0] * 8 / gap_s, 2e5)
     out = []
-    for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S, c["ramp"]):
+    # no ramp: all of it is encoded inside plan() before the first piece, so extra pieces only add encodes
+    for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S):
         k0, k1 = kidx2[i0], kidx2[i1] if i1 < len(kidx2) else N2
         f = tmp("xv_%d_%d.mkv" % (n2, i0))
         timed(video_cmd(v2, repl, secs(T2[k0]) + voff - so - 0.3 / float(fps), (k1 - k0) / float(fps) + 1.0, bps, bps * 1.5, bps * 1.5,
