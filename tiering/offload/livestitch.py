@@ -1087,7 +1087,14 @@ class Rescue:
 
     def _one_run(self, job):
         # 1. the release to rebuild from (one for every stretch of this file)
+        pre, t_pre = {}, time.monotonic()  # seconds of the setup before the plan, in the planned line
+
+        def lap(k):
+            nonlocal t_pre
+            now = time.monotonic()
+            pre[k], t_pre = pre.get(k, 0.0) + now - t_pre, now
         _reader, remote = self._source()
+        lap("source")
         if self._enc:
             (enc, preset), unshared, gpus = self._enc, None, ()
         else:
@@ -1098,6 +1105,7 @@ class Rescue:
                 gpus = open_gpus(vt["codec"])
             finally:
                 m.f.close()
+            lap("enc")
         try:  # the original's subtitle packets of the stretch, kept at offload (picture ones cannot be remade)
             subs = subkeep.load(subkeep.path_for(self.stub, self.id), job["A"], job["B"], self.sha)
         except (OSError, ValueError) as e:
@@ -1108,6 +1116,7 @@ class Rescue:
         except (OSError, ValueError) as e:
             log.warning("kept audio hashes of %s unusable: %s", self.id[:8], e)
             ahash = None
+        lap("subs")
         a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
                             video_preset=preset, video_unshared=unshared,
@@ -1121,9 +1130,13 @@ class Rescue:
         self._S = S
         S.placed_v = []
         enc = getattr(S, "enc", None) or enc  # the plan hands a stretch that cannot keep the SPS to the GPU
-        log.info("live stitch of %s: planned in %.0f s (%.0f s after the stretch was taken; %s), %s", self.id[:8],
+        al = prep.get("align") or {}
+        log.info("live stitch of %s: planned in %.0f s (%.0f s after the stretch was taken; %s; pre: %s; %s), %s", self.id[:8],
                  time.monotonic() - t0, t0 - job.get("born", t0),
                  " ".join("%s %s" % kv for kv in (prep.get("plan_laps") or {}).items()) or "no steps timed",
+                 " ".join("%s %.1f" % kv for kv in pre.items()),
+                 "align %s conf %.2f reads %s" % (al["path"], al["confidence"], "/".join("%.1f" % r[3] for r in al["reads"]))
+                 if al.get("reads") else "no align",
                  "; ".join("%s %s %s%s" % (t.get("type"), t.get("codec"), t.get("strategy"),
                                            " (%s)" % ", ".join(t["notes"]) if t.get("notes") else "")
                            for t in getattr(S, "strat", {}).values()) or "no tracks")
