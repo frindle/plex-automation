@@ -1255,6 +1255,7 @@ class Runner:
         self.want_last: dict = {}  # id -> start of the last wanted attempt (kept in kv)
         self.want_off: dict = {}  # id -> newest offset a player waits at
         self.reader_stub: dict = {}  # id -> stub path of a running promote (for the open-reader check)
+        self.test_marked: dict = {}  # id -> the test marks a running promote started with
         self.reader_seen: dict = {}  # id -> (time, a reader holds the stub open)
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
         self.durations: dict = {}  # id -> play time in ms, from Plex (sets the head)
@@ -1502,7 +1503,7 @@ class Runner:
         """Any demote or promote failure stops the night's demotes. why: what failed, kept
         (the first one of the night) so the skip line says what it was. id: the row; a test
         row's failure (`_test_row`) does not stop them."""
-        if id is not None and _test_row(id):
+        if id is not None and (_test_row(id) or self.test_marked.get(id, {}).get("row")):
             log.warning("the night's demotes go on: %s is a test row (%s)", id, why[:160])
             return
         n = self._tonight(now)
@@ -4780,6 +4781,9 @@ class Runner:
                 return
             log.info("promote start %s%s", id, " (wanted)" if wanted else "")
             self.reader_stub[id] = cur.get("stub_path")
+            # a test that ends mid-promote drops its marks: the promote's failure is still the test's
+            self.test_marked[id] = {"row": _test_row(id), "unread": bool(_test_dead(id) or _test_unreadable(id)),
+                                    "route": _test_route(id)}
             kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._is_watched(id),
                   "pause": lambda: self._yield_to_watched(id)}
             res = self.deps.promote(db, cur, True, **{k: v for k, v in kw.items()
@@ -4798,6 +4802,7 @@ class Runner:
                 self.watched.pop(id, None)
                 self.reader_stub.pop(id, None)
                 self.reader_seen.pop(id, None)
+                self.test_marked.pop(id, None)
 
     def _after(self, db, id, what, res):
         if not str(res.reason or "").startswith(BUSY_PREFIX):
@@ -4832,9 +4837,11 @@ class Runner:
         if res.state == "failed":
             self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}", id=id)
             self._alert(f"{what}_failed", id, reason=res.reason)
-            if what == "promote" and res.reason in UNOBTAINABLE and (_test_dead(id) or _test_unreadable(id)):
+            t = self.test_marked.get(id, {})
+            if what == "promote" and res.reason in UNOBTAINABLE and (t.get("unread") or _test_dead(id)
+                                                                    or _test_unreadable(id)):
                 # a test-dead stretch or a test-unreadable row only reads as gone: no release swap or lost flow
-                if not _test_route(id):
+                if not (t.get("route") or _test_route(id)):
                     log.warning("promote %s: TEST row (test file); no switch, replace or lost flow", id)
                     return
                 log.warning("promote %s: TEST route row (test file): the real switch or replace runs; no lost flow", id)

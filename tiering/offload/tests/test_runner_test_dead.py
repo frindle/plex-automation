@@ -133,3 +133,29 @@ def test_a_plain_true_row_unreadable_promote_never_substitutes_or_goes_lost(tmp_
 def test_a_route_row_with_no_replacement_never_goes_lost(tmp_path, monkeypatch):
     h, old = _route_rig(tmp_path, monkeypatch, "route", planned=None, found=None)
     assert h.calls == [old] and h.lost == []
+
+
+def test_a_route_mark_dropped_mid_promote_is_still_the_tests_failure(tmp_path, monkeypatch):
+    # live 12-22: the test ended (and dropped its mark) 4 min before the promote it started failed
+    from offload import ops
+    from test_substitute import world
+    from test_substitute_runner import OLD, runner_for
+    f = tmp_path / "unreadable.json"
+    f.write_text(json.dumps({OLD: "route"}))
+    monkeypatch.setenv("TIERING_TEST_UNREADABLE_FILE", str(f))
+    w = world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    h.run._auto_switch = lambda *a, **k: "no_session"
+    night = {}
+    h.run._tonight = lambda now: night
+    h.run._save_night = lambda: None
+
+    def promote(db, row, apply, **kw):
+        f.write_text("{}")  # the test's trap runs while the promote reads
+        return ops.Result(False, "failed", 0, "remote unreadable")
+    h.deps.promote = promote
+    h.run._promote_one(w.db, OLD, w.st.get(w.db, OLD))
+    h.run.join()
+    assert "failed" not in night  # the night's demotes go on
+    assert h.calls == [OLD] and h.lost == []  # still the route: the real replace, never the lost flow
+    assert h.run.test_marked == {}
