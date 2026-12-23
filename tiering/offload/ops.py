@@ -1004,7 +1004,7 @@ def _offload_plan(path, size, head_len, tail_len):
     if cut and not mp4 and os.environ.get("TIERING_REBUILD_GATE", "1").strip() != "0" and (
             why := stitch.lost_blocker(path, *cut)):
         return None, f"mkv: {why}"
-    plan = {"cut": cut, "mp4": mp4, "avi": avi, "kind": kind, "spans": [], "atabs": {}, "aspans": (),
+    plan = {"cut": cut, "mp4": mp4, "avi": avi, "kind": kind, "spans": [], "atabs": {}, "aspans": (), "hdr": None,
             "subs": subkeep.sub_tracks(path) if cut and not mp4 else {},
             "aud": subkeep.audio_tracks(path) if cut and not mp4 else {}}  # unit hashes of the audio the punch loses
     if mp4:
@@ -1017,7 +1017,44 @@ def _offload_plan(path, size, head_len, tail_len):
                 plan["aspans"] = mp4stitch.audio_spans(path, *cut)
         except (OSError, ValueError) as e:  # without them a lost stretch could not be rebuilt: it stays local
             return None, f"{kind}: bytes beside the video not kept: {e}"
+    if cut and not avi:
+        plan["hdr"] = _hdr_plan(path, cut, mp4, mkv_tracks=None if mp4 else subkeep.hevc_tracks(path))
     return plan, ""
+
+
+def _hdr_plan(path, cut, mp4, mkv_tracks):
+    """What the HDR tap needs: {track: NAL length} (Matroska) or (track, NAL length, samples) (MP4) of a file whose
+    video is HEVC and may carry HDR10+ / Dolby Vision (PQ transfer or a DV box; an unreadable probe taps it anyway);
+    None otherwise. Advisory: nothing here may stop the offload."""
+    from . import mp4stitch, stitch
+    try:
+        got = mp4stitch.hdr_samples(path, *cut) if mp4 else (mkv_tracks or None)
+        if not got:
+            return None
+        try:
+            vs = [s for s in stitch.ffprobe_json(path, "-show_streams").get("streams", []) if s.get("codec_type") == "video"]
+            if not any(s.get("color_transfer") == "smpte2084" or "dv_profile" in str(s.get("side_data_list")) for s in vs):
+                return None
+        except Exception:  # noqa: BLE001  # cannot tell: tap it
+            pass
+        return got
+    except Exception as e:  # noqa: BLE001
+        log.warning("HDR metadata of the punched range not kept: %s: %s", type(e).__name__, e)
+        return None
+
+
+def _hdr_tap(plan, stub, id):
+    """The advisory HDR tap of the plan, or None (also when it cannot open: a warning, the offload goes on)"""
+    if not plan.get("hdr"):
+        return None
+    cut, p = plan["cut"], subkeep.hdrm_path(stub, id)
+    try:
+        if plan["mp4"]:
+            return subkeep.Mp4HdrTap(cut[0], cut[1], *plan["hdr"], p)
+        return subkeep.HdrTap(cut[0], cut[1], plan["hdr"], p)
+    except Exception as e:  # noqa: BLE001  # advisory
+        log.warning("%s: HDR metadata of the punched range not kept: %s", id, e)
+        return None
 
 
 def _offload_tap(plan, stub, id):
@@ -1025,8 +1062,9 @@ def _offload_tap(plan, stub, id):
     cut = plan["cut"]
     try:
         if plan["mp4"]:
-            return subkeep.KeepTap(cut[0], cut[1], plan["spans"], subkeep.path_for(stub, id),
-                                   plan["aspans"], audio=plan["atabs"]), ""
+            kt = subkeep.KeepTap(cut[0], cut[1], plan["spans"], subkeep.path_for(stub, id),
+                                 plan["aspans"], audio=plan["atabs"])
+            return subkeep.TapPair(kt, advisory=_hdr_tap(plan, stub, id)), ""
         subs, aud = plan["subs"], plan["aud"]
         t1 = subkeep.Tap(cut[0], cut[1], subs, subkeep.path_for(stub, id)) if subs else None
         try:
@@ -1035,7 +1073,8 @@ def _offload_tap(plan, stub, id):
             if t1 is not None:
                 t1.close()
             raise
-        return (subkeep.TapPair(t1, t2) if subs or aud else None), ""
+        t3 = _hdr_tap(plan, stub, id)  # last: nothing after it can fail and leave its .tmp open
+        return (subkeep.TapPair(t1, t2, advisory=t3) if t1 or t2 or t3 else None), ""
     except (OSError, ValueError) as e:
         if plan["mp4"]:
             return None, f"{plan['kind']}: bytes beside the video not kept: {e}"
@@ -1196,6 +1235,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
                 tap.close()
         if bad:
             return _abort_offload(db, id, bad, lib, stub, manifest_dir, step, to_whole=True)
+        hdr = getattr(tap, "advisory_result", None)  # advisory: its failure never stops the offload
+        if hdr and "error" in hdr:
+            log.warning("%s: HDR metadata of the punched range not kept: %s", id, hdr["error"])
         if kept and "error" in kept:
             if plan["mp4"]:
                 return _abort_offload(db, id, f"{plan['kind']}: bytes beside the video not kept: "
@@ -1214,9 +1256,11 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             raise _StateMoved("row left state offloading before the facts were written")
         if kept and "error" not in kept and cut:  # the range minus what stays beside the stub: sound of rebuilt codecs counts
             kept["freed"] = cut[1] - cut[0] - sum(  # a file with audio and no subtitles keeps only the hashes
-                os.path.getsize(p) for p in (subkeep.path_for(stub, id), subkeep.ahash_path(stub, id)) if os.path.exists(p))
+                os.path.getsize(p) for p in (subkeep.path_for(stub, id), subkeep.ahash_path(stub, id), subkeep.hdrm_path(stub, id))
+                if os.path.exists(p))
         st.log_event(db, id, "offload_start", {"demote": _demote, "dev": sc["dev"], "ino": sc["ino"],
-                                               **({"subs_kept": kept} if kept else {})})
+                                               **({"subs_kept": kept} if kept else {}),
+                                               **({"hdr_kept": hdr} if hdr else {})})
         cur = st.get(db, id)
         chunks_blob = sc["chunks"]
         _rm(fill_path(manifest_dir, id))  # a fill file left by an earlier cycle is stale

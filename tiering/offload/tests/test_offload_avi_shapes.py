@@ -136,12 +136,12 @@ def trak(tid, kind, ts, entry, sizes, offs, tick, sync=None):
                box(b"minf", stbl)))
 
 
-def make_mp4(path, naud, kept_codec=False, moov_first=False):
+def make_mp4(path, naud, kept_codec=False, moov_first=False, rpu=None):
     """H.264 video (an IDR every 10 samples), naud AC-3 tracks; one sample a chunk, in time order, moov at the end"""
     vs = []
     for i in range(N):
         nal = (b"\x65" if i % 10 == 0 else b"\x41") + b"\xaa" * (FRAME - 5)
-        vs.append(len(nal).to_bytes(4, "big") + nal)
+        vs.append(len(nal).to_bytes(4, "big") + nal + (len(rpu(i)).to_bytes(4, "big") + rpu(i) if rpu else b""))
     nfr = N * 48000 // 25 // 1536
     mdat, vo, ao, pos = b"", [], [[] for _ in range(naud)], 0
     head = box(b"ftyp", b"isom", u32(0), b"isom")

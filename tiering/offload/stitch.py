@@ -6247,7 +6247,9 @@ def plan(a, rep, work):
             rpus = {k: [x] for k, x in donor_rpus(rm, want).items()}
             meta = [x for x in meta if (x[0] >> 1) & 0x3F != 62]
         elif meta or vt["codec"] == "V_MPEGH/ISO/HEVC" and (hdr["dv"] or hdr["hdr10plus"]):
-            meta, rpus = donor_meta(vt, v, rv, rm, want, meta, hdr["hdr10plus"], drop_el=bool(el))
+            # shortcut: after field_frames a key is a pair's first field's time: that field's NALs stand for the pair (H.264 only, which has no HDR keep)
+            meta, rpus = donor_meta(vt, v, rv, rm, want, meta, hdr["hdr10plus"], drop_el=bool(el),
+                                    kept=kept_meta(getattr(a, "hdrm", None), vtn, {t: t for t in want}))
         elif vt["codec"] == "V_AV1" and (vt.get("dv") or hdr["dv"] or hdr["hdr10plus"]):
             rpus = donor_av1_meta(vt, v, rv, rm, want)
         if el:
@@ -6444,9 +6446,11 @@ def extra_video(t2, k, c):
     if r2:
         rep.setdefault("extra_video", {})[str(n2)] = r2
     meta = own_meta(orig, vcues, n2, A, nl2) if vt2["codec"] == "V_MPEGH/ISO/HEVC" else []
-    hdr2["hdr10plus"] = any(_is_hdr10plus_sei(x) for x in meta)
-    hdr2["dv"] = hdr2["dv"] or any(_is_rpu(x) for x in meta)
     want = {t: secs(t) + voff - so for t in T2}
+    kept2 = kept_meta(getattr(a, "hdrm", None), n2, {t: t for t in want})
+    allm = meta + [x for p in kept2.values() for x in p]
+    hdr2["hdr10plus"] = any(_is_hdr10plus_sei(x) for x in allm)
+    hdr2["dv"] = hdr2["dv"] or any(_is_rpu(x) for x in allm)
     dn = sorted(x["number"] for x in rm.tracks.values() if x["type"] == 1) if rm else []
     dtr = dn[vi] if vi < len(dn) else None  # the donor's track the pictures come from
     rpus = None
@@ -6455,8 +6459,8 @@ def extra_video(t2, k, c):
             raise Refuse("a profile 5 picture takes no filter: it would change the IPT samples")
         rpus = {j: [x] for j, x in donor_rpus(rm, want, track=dtr).items()}
         meta = [x for x in meta if not _is_rpu(x)]
-    elif meta:
-        meta, rpus = donor_meta(vt2, v2, rv2, rm, want, meta, track=dtr)
+    elif meta or kept2:
+        meta, rpus = donor_meta(vt2, v2, rv2, rm, want, meta, track=dtr, kept=kept2)
     got = meta + [x for p in (rpus or {}).values() for x in p]
     s2["loses"] = loses_text(1, vt2, None, v2, dict(hdr2, dv=hdr2["dv"] and not any(_is_rpu(x) for x in got),
                                                      hdr10plus=hdr2["hdr10plus"] and not any(_is_hdr10plus_sei(x) for x in got)))
@@ -6650,23 +6654,52 @@ def add_av1_meta(data: bytes, meta: bytes) -> bytes:
     return b"".join(o for _t, o, _p in ob[:k]) + meta + b"".join(o for _t, o, _p in ob[k:])
 
 
-def donor_meta(vt, v, rv, rm, want, meta, plus=None, track=None, drop_el=False):
+def kept_meta(hdrm, track, ticks):
+    """{key: [NAL, ...]} of the original's own HDR10+ SEI / RPU NALs of each picture, from a loaded subkeep.HdrTap file
+    (hdrm: what subkeep.load gave). ticks: {key: the picture's block time in the track's ticks}. A picture with no kept
+    NAL is left out. Exact ticks match; a picture whose time the model of a lost stretch put off by less than 0.45 of the
+    frame period takes the nearest record."""
+    recs = sorted((t, d) for _p, tr, t, _du, d in (hdrm[1] if hdrm else ()) if tr == track)
+    if not recs:
+        return {}
+    ts, ks = [t for t, _d in recs], sorted(ticks.values())
+    tol = 0.45 * statistics.median(b - a for a, b in zip(ks, ks[1:])) if len(ks) > 1 else 0.0
+    out = {}
+    for k, x in ticks.items():
+        j = bisect.bisect_left(ts, x)
+        near = min((i for i in (j - 1, j) if 0 <= i < len(ts)), key=lambda i: abs(ts[i] - x))
+        if abs(ts[near] - x) <= tol:
+            d, nals, i = recs[near][1], [], 0
+            while i < len(d):
+                ln = int.from_bytes(d[i:i + 4], "big")
+                nals.append(bytes(d[i + 4:i + 4 + ln]))
+                i += 4 + ln
+            out[k] = nals
+    return out
+
+
+def donor_meta(vt, v, rv, rm, want, meta, plus=None, track=None, drop_el=False, kept=None):
     """(meta, {key: [NAL, ...]}) of a profile 8 / HDR10+ stretch: each picture takes the donor's own RPU (donor also
     profile 8) and HDR10+ SEI for its display time when the donor's picture is our size and format, unfiltered, and
     has them on every picture of the stretch; a kind it cannot give stays in meta, the original's last, repeated.
     A profile 7 original (its RPU, with or without an EL in the track) takes a profile 7 or 8 donor's. drop_el: the original's
-    track carries an EL that the rebuilt pictures cannot: every RPU they take loses its EL mapping"""
+    track carries an EL that the rebuilt pictures cannot: every RPU they take loses its EL mapping.
+    kept: {key: [NAL, ...]} the original's own (kept_meta): a kind it has is taken from there for every picture (a picture
+    with none of that kind gets none), before the donor's and the repeat in meta"""
     odv = vt.get("dv")
+    kept = kept or {}
+    have = [p for p in (_is_rpu, _is_hdr10plus_sei) if any(p(x) for n in kept.values() for x in n)]
     dv = [sd for sd in rv.get("side_data_list") or [] if "dv_bl_signal_compatibility_id" in sd]
     same = ((int(rv.get("width") or 0), int(rv.get("height") or 0)) == (vt["w"], vt["h"])
             and rv.get("pix_fmt") == v.get("pix_fmt") and not (v.get("pre_vf") or v.get("post_vf") or v.get("fit")))
     kinds = []
-    if same and odv and dv and (odv[0] == 8 and dv[0].get("dv_profile") == 8
+    if _is_rpu not in have and same and odv and dv and (odv[0] == 8 and dv[0].get("dv_profile") == 8
                                 or odv[0] == 7 and dv[0].get("dv_profile") in (7, 8)):
         kinds.append((_is_rpu, "Dolby Vision RPU"))
-    if same and (any(_is_hdr10plus_sei(x) for x in meta) if plus is None else plus):
+    if _is_hdr10plus_sei not in have and same and (any(_is_hdr10plus_sei(x) for x in meta) if plus is None else plus):
         kinds.append((_is_hdr10plus_sei, "HDR10+ SEI"))
-    per = {k: [] for k in want}
+    per = {k: [no_el(x) if drop_el and _is_rpu(x) else x for x in kept.get(k, [])] for k in want}
+    meta = [x for x in meta if not any(p(x) for p in have)]
     for pick, what in kinds:
         try:
             got = donor_rpus(rm, want, pick, what, track=track)

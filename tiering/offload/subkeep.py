@@ -32,6 +32,7 @@ from . import stitch as sx
 MAGIC = b"tierfs-subs\x01"
 KEEP_MAGIC = b"tierfs-keep\x01"  # same length as MAGIC
 AHASH_MAGIC = b"tierfs-ahsh\x01"  # same length as MAGIC
+HDRM_MAGIC = b"tierfs-hdrm\x01"  # same length as MAGIC
 _KREC = struct.Struct(">QI")  # position, length
 HASHED = 1 << 31  # in a record's length: no data, the 8-byte hash of a punched audio sample of that length
 AUDIO_POS = 1 << 63  # a record at this position or above is an audio stream's table (avaudio), not bytes of the file
@@ -45,6 +46,25 @@ def path_for(stub, id) -> str:
 
 def ahash_path(stub, id) -> str:
     return os.path.join(os.path.dirname(stub) or ".", f".ahash-{id}")
+
+
+def hdrm_path(stub, id) -> str:
+    return os.path.join(os.path.dirname(stub) or ".", f".hdrm-{id}")
+
+
+def hevc_tracks(path) -> dict:
+    """{track number: NAL length size} of a Matroska file's HEVC video tracks; {} for a file stitch cannot read"""
+    try:
+        m = sx.MkvLayout(path)
+    except Exception:  # noqa: BLE001  # not Matroska, or damaged: nothing to keep
+        return {}
+    try:
+        return {t["number"]: sx.parse_cp(t["codec"], t["private"])["nal_len"]
+                for t in m.tracks.values() if t["type"] == 1 and t["codec"] == "V_MPEGH/ISO/HEVC"}
+    except Exception:  # noqa: BLE001  # a codec private we cannot read
+        return {}
+    finally:
+        m.f.close()
 
 
 def audio_tracks(path) -> dict:
@@ -109,7 +129,7 @@ class Tap:
 
     def commit(self, sha256: str) -> dict:
         """Make the kept file final. Returns what was kept, or {"error": why} and keeps nothing."""
-        if self.err is None and (self.buf or self.base != self.hi):
+        if self.err is None and not self._complete():
             self._fail("the read ended inside the range")
         if self.err is None:
             try:
@@ -141,6 +161,9 @@ class Tap:
                     os.unlink(p)
                 except FileNotFoundError:
                     pass
+
+    def _complete(self) -> bool:
+        return not (self.buf or self.base != self.hi)
 
     def _fail(self, why):
         self.err, self.buf = why, bytearray()
@@ -236,22 +259,120 @@ class HashTap(Tap):
             self.bytes += len(data)
 
 
-class TapPair:
-    """Two taps fed by one read: the subtitle tap and the audio hash tap. Either may be None."""
+class HdrTap(Tap):
+    """Advisory tap for the HEVC video tracks `tracks` {number: NAL length size}: per picture, the original's own
+    HDR10+ SEI NALs and Dolby Vision RPU NALs (type 62), as 4-byte-length-prefixed NALs in order. A picture with none
+    writes no record; one whose NALs equal the track's previous record's writes an empty record (same as that one:
+    load() resolves it). A rebuild gives each rebuilt picture the original's values for its display time (kept_meta).
+    shortcut: AV1 keeps the donor/repeat metadata, add an OBU tap when an AV1 HDR10+/DV row exists"""
 
-    def __init__(self, *taps):
+    magic = HDRM_MAGIC
+
+    def __init__(self, lo, hi, tracks, path):
+        super().__init__(lo, hi, tracks, path)
+        self.prev = {}
+
+    def commit(self, sha256: str) -> dict:
+        if self.err is None and not self.packets and self._complete():
+            self.close()  # no HDR10+ or RPU anywhere in the range: keep nothing
+            return {"records": 0, "bytes": 0}
+        r = super().commit(sha256)
+        return r if "error" in r else {"records": self.packets, "bytes": os.path.getsize(self.path)}
+
+    def _block(self, buf, a, b, dur, ts, pos):
+        tr, p = sx.read_size(buf, a)
+        if tr not in self.tracks:
+            return
+        if ts is None:
+            raise ValueError("block before its cluster's timestamp")
+        if buf[p + 2] & 0x06:
+            raise ValueError("laced video block")
+        self._picture(buf, p + 3, b, pos, tr, ts + int.from_bytes(buf[p:p + 2], "big", signed=True))
+
+    def _picture(self, buf, i, end, pos, tr, ticks):
+        nl, keep = self.tracks[tr], []
+        while i < end:
+            ln = int.from_bytes(buf[i:i + nl], "big")
+            j = i + nl
+            if ln == 0 or j + ln > end:
+                raise ValueError("NAL runs past its block")
+            ty = (buf[j] >> 1) & 0x3F
+            if ty == 62 or ty == 39 and sx._is_hdr10plus_sei(bytes(buf[j:j + ln])):
+                keep.append(struct.pack(">I", ln) + bytes(buf[j:j + ln]))
+            i = j + ln
+        if not keep:
+            return
+        data = b"".join(keep)
+        same = self.prev.get(tr) == data
+        self.prev[tr] = data
+        self._w(_REC.pack(pos, tr, ticks, -1, 0 if same else len(data)) + (b"" if same else data))
+        self.packets += 1
+        self.bytes += 0 if same else len(data)
+
+
+class Mp4HdrTap(HdrTap):
+    """HdrTap for an MP4's one video track: `samples` [(offset, size, display ticks)] inside [lo, hi), taken out of
+    the stream as their bytes pass (samples interleave with audio and are not cluster-aligned). A record's position
+    is its sample's offset."""
+
+    def __init__(self, lo, hi, track, nal_len, samples, path):
+        super().__init__(lo, hi, {track: nal_len}, path)
+        self.track, self.sp, self.k, self.cur = track, sorted(s for s in samples if s[1]), 0, bytearray()
+
+    def _complete(self):
+        return self.k == len(self.sp)
+
+    def feed(self, off, blk):
+        if self.err is not None:
+            return
+        end = off + len(blk)
+        try:
+            while self.k < len(self.sp):
+                o, n, t = self.sp[self.k]
+                at = o + len(self.cur)
+                if at < off:
+                    self._fail("the read skipped bytes")
+                    return
+                if at >= end:
+                    break
+                self.cur += blk[at - off:min(o + n, end) - off]
+                if len(self.cur) < n:
+                    break
+                self._picture(self.cur, 0, n, o, self.track, t)
+                self.cur, self.k = bytearray(), self.k + 1
+        except (ValueError, IndexError, OSError, struct.error) as e:
+            self._fail(f"unreadable near {self.base}: {e}")
+
+
+class TapPair:
+    """Taps fed by one read: the subtitle tap and the audio hash tap (either may be None), and an advisory tap
+    (HdrTap): its failure is its own result (advisory_result) and never the returned one."""
+
+    def __init__(self, *taps, advisory=None):
         self.taps = [t for t in taps if t is not None]
+        self.advisory, self.advisory_result = advisory, None
 
     def feed(self, off, blk):
         for t in self.taps:
             t.feed(off, blk)
+        if self.advisory is not None:
+            try:
+                self.advisory.feed(off, blk)
+            except Exception as e:  # noqa: BLE001  # advisory: whatever it chokes on keeps nothing, the offload goes on
+                self.advisory._fail(f"{type(e).__name__}: {e}")
 
     def commit(self, sha256):
         res = [t.commit(sha256) for t in self.taps]
+        if self.advisory is not None:
+            try:
+                self.advisory_result = self.advisory.commit(sha256)
+            except Exception as e:  # noqa: BLE001
+                self.advisory_result = {"error": f"{type(e).__name__}: {e}"[:200]}
+                self.advisory.close()
         return next((r for r in res if "error" in r), res[0] if res else {})
 
     def close(self):
-        for t in self.taps:
+        for t in self.taps + ([self.advisory] if self.advisory is not None else []):
             t.close()
 
 
@@ -352,7 +473,7 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
             h.update(b)
             return b
         mg = r(len(MAGIC))
-        if mg not in (MAGIC, KEEP_MAGIC, AHASH_MAGIC):
+        if mg not in (MAGIC, KEEP_MAGIC, AHASH_MAGIC, HDRM_MAGIC):
             raise ValueError("not a kept-subtitle file")
         (n,) = struct.unpack(">I", r(4))
         hd = json.loads(r(n))
@@ -376,9 +497,15 @@ def load(path: str, lo: int, hi: int, sha256: str | None = None):
                 r(min(1 << 20, ln - (f.tell() - fo)))
             if pos < hi and pos + ln > lo:
                 out.append((pos, ln, fo))
-        while mg in (MAGIC, AHASH_MAGIC) and f.tell() < end:
+        last = {}
+        while mg in (MAGIC, AHASH_MAGIC, HDRM_MAGIC) and f.tell() < end:
             pos, tr, t, dur, ln = _REC.unpack(r(_REC.size))
             data = r(ln)
+            if mg == HDRM_MAGIC:  # an empty record repeats the track's previous one (also before lo: resolved first)
+                data = data or last.get(tr)
+                if not data:
+                    raise ValueError("a repeat with nothing before it")
+                last[tr] = data
             if lo <= pos < hi:
                 out.append((pos, tr, t, None if dur < 0 else dur, data))
         if f.tell() != end:
@@ -411,7 +538,8 @@ def covers_subs(stub, id, sha256, n: int) -> bool:
         return False
 
 def remove(stub, id) -> None:
-    for p in (path_for(stub, id), path_for(stub, id) + ".tmp", ahash_path(stub, id), ahash_path(stub, id) + ".tmp"):
+    for p in (path_for(stub, id), path_for(stub, id) + ".tmp", ahash_path(stub, id), ahash_path(stub, id) + ".tmp",
+              hdrm_path(stub, id), hdrm_path(stub, id) + ".tmp"):
         try:
             os.unlink(p)
         except FileNotFoundError:

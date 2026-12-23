@@ -1138,11 +1138,16 @@ class Rescue:
         except (OSError, ValueError) as e:
             log.warning("kept audio hashes of %s unusable: %s", self.id[:8], e)
             ahash = None
+        try:  # the original's own HDR10+ / Dolby Vision NALs of the stretch's pictures, kept at offload
+            hdrm = subkeep.load(subkeep.hdrm_path(self.stub, self.id), job["A"], job["B"], self.sha)
+        except (OSError, ValueError) as e:
+            log.warning("kept HDR metadata of %s unusable: %s", self.id[:8], e)
+            hdrm = None
         lap("subs")
         a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
                             video_preset=preset, video_unshared=unshared,
-                            video_gpus=gpus, out=self.work, subs=subs, ahash=ahash,
+                            video_gpus=gpus, out=self.work, subs=subs, ahash=ahash, hdrm=hdrm,
                             # pieces an earlier try encoded stay: the rest is encoded as well (a copied
                             # rest leaves the picture at B unpatched beside an encoded piece)
                             video_copy=not (job.get("built") and job.get("built_copy") is False))

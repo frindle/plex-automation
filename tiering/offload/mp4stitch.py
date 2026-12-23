@@ -1664,7 +1664,21 @@ def plan(a, rep, work):
         raise
 
 
-def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, A, B=None):
+def hdr_samples(path, lo, hi):
+    """(track, NAL length size, [(offset, size, display ticks)]) of an HEVC MP4's video samples inside [lo, hi) for
+    subkeep.Mp4HdrTap; None for any other video codec"""
+    m = Mp4Layout(path)
+    try:
+        vt = m.tracks[m.vtrack]
+        if vt["codec"] != HEVC:
+            return None
+        i, j = bisect.bisect_left(m.offs, lo), bisect.bisect_left(m.offs, hi)
+        return m.vtrack, sx.parse_cp(HEVC, vt["private"])["nal_len"], [(m.offs[k], m.sizes[k], m.cts[k]) for k in range(i, j)]
+    finally:
+        m.f.close()
+
+
+def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, A, B=None, hdrm=None):
     """(meta, {sample index: [donor's HDR10+ SEI, RPU]} of the stretch's pictures by display time or None). A profile 5
     original refuses without every RPU (its colours come from them); profile 8 / HDR10+ keep what the donor can give,
     and a kind it cannot give stays in meta: the original's last before byte A, repeated on every rebuilt picture"""
@@ -1693,7 +1707,9 @@ def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, A, B=None):
     try:
         if p5:
             return [x for x in meta if not sx._is_rpu(x)], {k: [x] for k, x in sx.donor_rpus(rm, want).items()}
-        return sx.donor_meta(vt, v, rv, rm, want, meta, v["hdr"]["hdr10plus"])
+        # the original's own NALs by sample (display ticks); the donor's and the repeat only for a kind it lacks
+        return sx.donor_meta(vt, v, rv, rm, want, meta, v["hdr"]["hdr10plus"],
+                             kept=sx.kept_meta(hdrm, orig.vtrack, {i: orig.cts[i] for i in D}))
     finally:
         if rm is not None:
             rm.f.close()
@@ -1836,7 +1852,7 @@ def _plan(orig, a, rep, work):
            for s, e in zip(syncs, syncs[1:])]
     chunks = [dict(i0=i0, i1=i1) for i0, i1 in sx.chunk_ranges([(x["end_t"] - x["t"]) / ts for x in ivs], CHUNK_S)]
     vtn = vt["number"]
-    meta, rpus = _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, a.at, a.to)
+    meta, rpus = _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, a.at, a.to, getattr(a, "hdrm", None))
     got = meta + [x for p in (rpus or {}).values() for x in p]
     hd = v["hdr"]
     loses = sx.loses_text(1, vt, None, v, dict(hd, dv=bool(hd["dv"]) and not any(sx._is_rpu(x) for x in got),
