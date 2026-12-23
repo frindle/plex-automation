@@ -163,6 +163,16 @@ def doubt_from_env(env=None):
     return run
 
 
+def strike_from_env(env=None):
+    """``strike(keys) -> int``: ``qualify.strike_uploads`` on the shared indexer client, for uploads
+    that had to be repaired from their PAR2. Nothing is built until the first call."""
+    e = dict(os.environ if env is None else env)
+
+    def run(keys):
+        return _mod("qualify").strike_uploads(clients(e).indexers, keys)
+    return run
+
+
 def altmount_ok_from_env(env=None):
     """``ok() -> bool``: AltMount's WebDAV answers a listing of its root."""
     e = dict(os.environ if env is None else env)

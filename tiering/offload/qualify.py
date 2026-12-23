@@ -928,6 +928,14 @@ def _bad_why(indexers, rel) -> str | None:
         return None
 
 
+def strike_uploads(indexers, keys, why: str = "par2_repaired") -> int:
+    """Each upload (content key) struck at once, whichever indexer lists it. Returns how many."""
+    keys = list(dict.fromkeys(str(k) for k in keys if k))
+    for key in keys:
+        _strike(indexers, _content_rel(key), why=why)
+    return len(keys)
+
+
 def doubt_uploads(indexers, keys) -> int:
     """The uploads (content keys) AltMount failed to import on a night that was not an
     AltMount incident: one doubtful mark each. AltMount-only evidence is not proof the release

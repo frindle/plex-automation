@@ -94,7 +94,8 @@ GONE_MASS = 25  # this many rows past the grace at once look like an unmounted d
 # ops events, alerted once per id
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
                 "substitute_arr_unsettled", "substitute_plex_unsettled",
-                "promote_disk_full", "promote_write_error", "promote_stub_unrepairable", "nzb_corrupt")
+                "promote_disk_full", "promote_write_error", "promote_stub_unrepairable", "nzb_corrupt",
+                "par2_repaired", "par2_repair_failed")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
                              "substitute_hash_gave_up", "orphan_l_incomplete", "lost_l_missing",
                              "l_shuffle")  # alerted once per id, ever
@@ -487,6 +488,9 @@ class Deps:
     # a night that was not an AltMount incident (qualify.doubt_uploads; a second night's mark
     # strikes the upload). None: AltMount failures never strike anything.
     doubt: Callable | None = None
+    # strike(keys) -> int: strike each upload content key at once (qualify.strike_uploads): an upload
+    # whose lost articles were rebuilt from its PAR2 is damaged and must not be offloaded again.
+    strike: Callable | None = None
     # rebuild_blockers(path) -> None, or why a live rebuild could not fill a lost stretch of this
     # file (stitch.rebuild_blockers): such a file stays local. None: no check.
     rebuild_blockers: Callable | None = None
@@ -767,6 +771,10 @@ class _Articles:
                 self.files[remote] = fs
             return self.files[remote]
 
+    def usenet(self, remote):
+        """The row's UsenetFile (both providers), or None: no NZB or no provider."""
+        return (self._files(remote) or [None])[0]
+
     def read_articles(self, remote, off, n):
         ur = importlib.import_module(f"{__package__}.usenet_read")
         for f in self._files(remote):  # AltMount reads an article from whichever provider has it
@@ -955,6 +963,10 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                                   row.get("twin_remote_path"): row.get("twin_nzb_path")},
                          int(row.get("size") or 0), ops._read_restore_nzb)
         rd = _ZeroRanges(arts, dead) if dead else arts
+        if apply and os.environ.get("TIERING_PAR2_REPAIR") != "0" and row.get("nzb_path") and _takes(ops.promote, "repair"):
+            from . import repair as par2_repair
+            kw["repair"] = par2_repair.Hook(db, row["id"], row["nzb_path"], ops._read_restore_nzb,
+                                            lambda: arts.usenet(row.get("remote_path")))
         try:
             hook = torrent.hook_for(db, cfg.db, row) if apply and _takes(ops.promote, "torrent") else None
         except Exception as e:  # noqa: BLE001  # the promote goes on without it
@@ -988,11 +1000,12 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         f"{__package__}.wiring:qualify_from_env"
     mod, _, fn = factory.partition(":")
     qualify = getattr(importlib.import_module(mod), fn)()
-    weekly = doubt = None
+    weekly = doubt = strike = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):  # a custom factory has its own clients
         wiring = importlib.import_module(f"{__package__}.wiring")
         weekly = wiring.weekly_from_env()
         doubt = wiring.doubt_from_env()
+        strike = wiring.strike_from_env()
         if cfg.apply:
             # The clients are built on first use, so a dry run starts without Usenet set up.
             # APPLY builds them now: a missing setting stops the start, not the first demote.
@@ -1140,7 +1153,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
                 hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
                 settle_arr=settle_arr, original_held=original_held, swap_original=swap_original, fill_marker=fill_marker, grab=grab,
-                id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt,
+                id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt, strike=strike,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None)
 
@@ -4804,6 +4817,22 @@ class Runner:
                 self.reader_seen.pop(id, None)
                 self.test_marked.pop(id, None)
 
+    def _strike_repaired(self, db, id):
+        """A promote that rebuilt lost articles from the upload's PAR2 leaves it damaged: it is struck
+        (by content, whichever indexer lists it) and the row forgets its NZB, so a later offload needs
+        another release. Retried by the next promote's end while the strike is not recorded."""
+        try:
+            from . import repair as par2_repair
+            key = par2_repair.pending_strike(db, id)
+            if key is None or self.deps.strike is None:
+                return
+            self.deps.strike([key])
+            self.state.update_if(db, id, "whole", nzb_path=None)
+            par2_repair.mark_struck(db, id)
+            log.warning("%s: its upload was repaired from PAR2: struck, NZB forgotten", id)
+        except Exception as e:  # noqa: BLE001  # the file is whole; only the strike waits
+            log.warning("%s: strike of the repaired upload failed: %s", id, type(e).__name__)
+
     def _after(self, db, id, what, res):
         if not str(res.reason or "").startswith(BUSY_PREFIX):
             self.busy_since.pop(id, None)
@@ -4812,6 +4841,7 @@ class Runner:
             self.fails.pop(id, None)
             if what == "promote":
                 self._rebase_atime(db, id)  # promote read the whole file itself
+                self._strike_repaired(db, id)
             if what == "promote" and id in self.flagged:  # its flag ends with its promote
                 self.flagged.discard(id)
                 self._kv_set(db, "flagged", sorted(self.flagged))
