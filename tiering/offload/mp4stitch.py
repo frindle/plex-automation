@@ -777,8 +777,8 @@ def _qsv_list(D, rank, ty, qp, src, pre=0):
     pre: one flat grey IDR ahead of the GOP (rank 0) shifts every rank up by it: the GOP's IDR then has pictures
     ahead of it to show before it (an open GOP's leading pictures), as the runtime counts order from an IDR"""
     # a sync sample inside the GOP (not the first) is a non-IDR I: a lower-case i
-    return ["0 I 26 -1\n"] * pre + ["%d %s %d %d\n" % (pre + rank[i], "i" if ty[rank[i]] == "I" and i != D[0] else ty[rank[i]],
-                                                      qp[rank[i]], src[rank[i]]) for i in D]
+    return ["0 I 26 -1\n"] * pre + ["%d %s %s %d\n" % (pre + rank[i], "i" if ty[rank[i]] == "I" and i != D[0] else ty[rank[i]],
+                                                      "%.2f" % qp[rank[i]] if isinstance(qp[rank[i]], float) else qp[rank[i]], src[rank[i]]) for i in D]
 
 
 def _radl_fix(aus, ranks, lead):
@@ -819,6 +819,10 @@ def _qsvenc_cmd(S, lst, out, bf, reorder, raw, fps):
             cmd.append("trellis=1")
         if float(os.environ.get("TIERING_QSV_AQ", "0") or 0) > 0:
             cmd += ["aq=" + os.environ["TIERING_QSV_AQ"].strip(), "aqclamp=%d" % int(os.environ.get("TIERING_QSV_AQCLAMP", "6"))]
+        if os.environ.get("TIERING_QSV_TU", "").strip() in tuple("1234567"):  # the encoder's TargetUsage; unset: balanced (4)
+            cmd.append("tu=" + os.environ["TIERING_QSV_TU"].strip())
+        if _fine():
+            cmd.append("fine=1")
     return cmd
 
 
@@ -1116,9 +1120,15 @@ def _qp_step(size, slot):
     return 6 * math.log2(max(size, 1) / (0.9 * slot))
 
 
-def _refine_step(size, slot):
-    """the QP a frame of this size can be lowered by to fill REFINE_TO of its slot, 0 to REFINE_STEP"""
-    return min(REFINE_STEP, max(0, int(6 * math.log2(REFINE_TO * slot / size))))
+def _fine():
+    """TIERING_QSV_FINE=1: a frame's QP is a quarter-step value (qsvenc codes the fraction as a share of macroblocks at the next QP)"""
+    return os.environ.get("TIERING_QSV_FINE", "0").strip() == "1"
+
+
+def _refine_step(size, slot, fine=False):
+    """the QP a frame of this size can be lowered by to fill REFINE_TO of its slot, 0 to REFINE_STEP (fine: in quarters)"""
+    raw = 6 * math.log2(REFINE_TO * slot / size)
+    return min(REFINE_STEP, max(0.0, math.floor(raw * 4) / 4)) if fine else min(REFINE_STEP, max(0, int(raw)))
 
 
 def _fit_qp(pts, passes=2, worst=1.0):
@@ -1207,6 +1217,8 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     t0 = time.monotonic()
     t_dec = t_enc = 0.0  # seconds in the GOP's own decode and in qsvenc, for the report
     pad, tight, pas = S.pad if S.share_x else None, False, -1
+    fine = _fine() and qsv and codec != HEVC
+    split = os.environ.get("TIERING_QSV_SPLIT", "0").strip() == "1"  # repairs and refinements each have REFINE_PASSES, not one budget
     snap, tries, nref, nrep = None, 0, 0, 0  # a refinement pass: what the pass before it made, to go back to if a frame went over
     raw, fsz, off, held = None, 0, 0, 0  # qsvenc: the decoded GOP in a file, once; one too big to keep is decoded again each pass
     if qsv and shared:  # a run's spool, decoded already (_encode_run); this GOP's pictures start at off
@@ -1304,7 +1316,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
             over = [j for j in range(n) if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
             if over and snap:
                 dur = n / float(S.fr_r)
-                if tries < REFINE_PASSES and len(over) <= n // 4 and pas + 2 < HARD_PASSES and side * dur / REFINE_X >= (time.monotonic() - t0) * (pas + 2) / (pas + 1):
+                if (nrep if split else tries) < REFINE_PASSES and len(over) <= n // 4 and pas + 2 < HARD_PASSES and side * dur / REFINE_X >= (time.monotonic() - t0) * (pas + 2) / (pas + 1):
                     offenders = {rank[D[j]] for j in over}  # put back, never lowered again: the pass's other lower QPs stay (a revert lost the whole pass)
                     new = _repair_qp(qp, snap[2], offenders)
                     if new != qp:  # the offenders were not lowered (a b whose reference was): nothing to put back, the encode would repeat
@@ -1326,13 +1338,13 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 nref += snap is not None
                 snap = None
                 skip = set(frozen) | grey | dropped | was_over  # a frozen or skipped picture has no QP to lower; a frame that was over swings back
-                low = [j for j in range(n) if qsv and 0 < sizes[j] and _refine_step(sizes[j], slot[j]) and qp[rank[D[j]]] > 10 and rank[D[j]] not in skip]
+                low = [j for j in range(n) if qsv and 0 < sizes[j] and _refine_step(sizes[j], slot[j], fine) and qp[rank[D[j]]] > 10 and rank[D[j]] not in skip]
                 dur = n / float(S.fr_r)
-                if low and tries < REFINE_PASSES and pas + 2 < HARD_PASSES and side * dur / REFINE_X >= (time.monotonic() - t0) * (pas + 2) / (pas + 1):
+                if low and tries - nrep * split < REFINE_PASSES and pas + 2 < HARD_PASSES and side * dur / REFINE_X >= (time.monotonic() - t0) * (pas + 2) / (pas + 1):
                     tries += 1
                     snap = (list(pay), list(sizes), dict(qp), set(dropped))
                     for j in low:
-                        qp[rank[D[j]]] = max(10, qp[rank[D[j]]] - _refine_step(sizes[j], slot[j]))
+                        qp[rank[D[j]]] = max(10, qp[rank[D[j]]] - _refine_step(sizes[j], slot[j], fine))
                     continue
                 break
             if pas == HARD_PASSES - 1:
@@ -1413,6 +1425,8 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     S.qp_model[t] = m
     return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "refined": nref, "repaired": nrep, "dropped": sizes.count(0), "skipped": len(dropped) - sizes.count(0), "grey": bool(grey),
                  "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3), "tight": tight,
+                 "fillt": {t: round(sum(sizes[j] for j in range(n) if ty[rank[D[j]]] == t) / (sum(slot[j] for j in range(n) if ty[rank[D[j]]] == t) or 1), 3) for t in "IPBb"},
+                 "qpt": {t: round(sum(q) / len(q), 1) for t in "IPBb" if (q := [qp[r] for r in range(n) if ty[r] == t and r not in frozen])},
                  "wall_s": round(time.monotonic() - t0, 1),
                  "dec_s": round(t_dec, 1), "enc_s": round(t_enc, 1)}
 

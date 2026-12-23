@@ -847,6 +847,35 @@ def test_qsvenc_command_trellis_is_avc_only_and_absent_when_off(monkeypatch):
     assert not any(a.startswith("aq") for a in m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None))
 
 
+def test_qsvenc_command_tu_and_fine_are_avc_only_and_absent_when_unset(monkeypatch):
+    monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD129")
+    avc = SimpleNamespace(v={"pix_fmt": "yuv420p", "w": 640, "h": 360, "fps": Fraction(25), "sar": "N/A"}, vt={"codec": m4.AVC})
+    hevc = SimpleNamespace(v=avc.v, vt={"codec": m4.HEVC})
+    for k in ("TIERING_QSV_TU", "TIERING_QSV_FINE"):
+        monkeypatch.delenv(k, raising=False)
+    off = m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None)
+    monkeypatch.setenv("TIERING_QSV_TU", "9")
+    monkeypatch.setenv("TIERING_QSV_FINE", "0")
+    assert m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None) == off
+    monkeypatch.setenv("TIERING_QSV_TU", "1")
+    monkeypatch.setenv("TIERING_QSV_FINE", "1")
+    assert m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None) == off + ["tu=1", "fine=1"]
+    assert not any(a.startswith(("tu", "fine")) for a in m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None))
+
+
+def test_fine_refine_step_is_in_quarters_capped_and_zero_over_the_target(monkeypatch):
+    monkeypatch.setattr(m4, "REFINE_TO", 0.96)
+    assert m4._refine_step(860, 1000) == 0 and m4._refine_step(860, 1000, True) == 0.75  # 6*log2(0.96/0.86) = 0.95
+    assert m4._refine_step(100, 1000) == 3 and m4._refine_step(100, 1000, True) == 3
+    assert m4._refine_step(1000, 1000, True) == 0.0 and m4._refine_step(1000, 1000) == 0
+    assert m4._refine_step(920, 1000, True) == 0.25
+
+
+def test_qsv_list_prints_a_fractional_qp_and_keeps_whole_ones_as_before():
+    D, rank, ty = [0, 1], {0: 0, 1: 1}, {0: "I", 1: "P"}
+    assert m4._qsv_list(D, rank, ty, {0: 28, 1: 27.75}, [0, 1]) == ["0 I 28 0\n", "1 P 27.75 1\n"]
+
+
 def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp(tmp_path, monkeypatch):
     import threading
     ranks = [0, 4, 2, 1, 3, 6, 5]  # ffmpeg's Quick Sync encoder cannot order this
