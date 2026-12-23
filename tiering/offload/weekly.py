@@ -63,6 +63,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+from .altmount import ReadStopped
 from .newznab import NewznabError, archive_nzb, nzb_segment_ids, read_archived
 from .nntp_stat import NntpUnavailable
 from .qualify import _SOFT, present, score_with_packs, stat_nzb_bytes, stat_status
@@ -141,7 +142,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                sample_frac: float = 0.05, now: float | None = None,
                alert=None, on_promote=None, attempts_path: str | None = None,
                budget_s: float | None = None, clock=time.time, summary: dict | None = None,
-               lost_hook=None, reads=None, only=None, on_trouble=None) -> list[dict]:
+               lost_hook=None, reads=None, only=None, on_trouble=None, stop=None) -> list[dict]:
     """The nightly check. ``budget_s``: stop starting rows once this many seconds have
     passed (rows are taken oldest check first, so the rows not reached go first the next
     night). ``summary`` (a dict) is filled with ``finished``, ``unreached`` (ids),
@@ -151,7 +152,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     row it cannot be taken for is left for the next rotation. ``only`` (a set of ids): check
     just these rows, as a play-screen open asks; no full read, no attempts file, no report.
     ``on_trouble(why)``: called as soon as the check finds something wrong (a row flagged, a
-    provider that could not be asked, a full-read hash mismatch), while it is still running."""
+    provider that could not be asked, a full-read hash mismatch), while it is still running.
+    ``stop()`` true: the check ends like a spent budget, at the next row (or inside a full read): the
+    rows not reached go first next time, and nothing is recorded as failed."""
     if state is None:
         from . import state as _state
         state = _state
@@ -246,7 +249,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         return still
 
     for row in rows:
-        if budget_s is not None and clock() - t0 >= budget_s:
+        if (budget_s is not None and clock() - t0 >= budget_s) or (stop is not None and stop()):
             stopped = True
             break
         reached.append(row)
@@ -413,10 +416,19 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         if rid in picked and reads is not None and not reads.take():
             r["unchecked"].append("bg_read_budget")  # the rolling cap on whole-file reads
         elif rid in picked:
+            before = att.get("read_ts")
             att["read_ts"] = now  # recorded before the read: a failure still moves the rotation on
             _save_attempts(attempts_path, attempts)
             try:
-                got = reader.sha256_full(row["remote_path"])
+                got = reader.sha256_full(row["remote_path"], **({"stop": stop} if stop is not None else {}))
+            except ReadStopped:  # not a failed read: the row is read again on the next rotation
+                att.pop("read_ts", None)
+                if before is not None:
+                    att["read_ts"] = before
+                _save_attempts(attempts_path, attempts)
+                r["unchecked"].append("stopped")
+                stopped = True
+                break
             except Exception as e:
                 r["failed"].append(f"full_read_{type(e).__name__}")
                 att["read_net"] = int(att.get("read_net") or 0) + 1
@@ -458,7 +470,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
 
     # rows the budget did not reach keep their old last_stat_ok_ts; a stale one still alerts
     unreached = [r for r in rows if r not in reached]
-    for row in unreached:
+    for row in ([] if stop is not None and stop() else unreached):  # a stop is not the rows' fault
         last_ok = row.get("last_stat_ok_ts")
         if last_ok is not None and now - float(last_ok) > STALE_DAYS * 86400:
             raise_alert(row, f"no complete STAT check in over {STALE_DAYS} days")

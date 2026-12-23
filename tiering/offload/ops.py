@@ -140,6 +140,14 @@ class ChunkMismatch(OpsError):
         self.data = data  # what the chunk's own articles hold (CRC-checked, zeros where gone), when read
 
 
+
+class Stopping(Exception):
+    """The runner is stopping: a long read or fill ends at its next safe point."""
+
+
+STOPPED = "the runner is stopping; deferred"  # == runner.STOPPED: a deferral, not a try
+
+
 class LocalWriteError(Exception):
     """A write to the local stub or the fill file failed (disk full, I/O error). The
     remote is not at fault, so it is never counted as a read error."""
@@ -373,7 +381,7 @@ def _rm_our_symlink(tmp: str, id: str, lib: str) -> None:
             os.unlink(tmp)
 
 
-def _scan(path, size, head_len, tail_len, tap=None, label="") -> dict:
+def _scan(path, size, head_len, tail_len, tap=None, label="", stop=None) -> dict:
     """One sequential read: sha256 of the file, blake3 of head and tail, and
     the chunk list (blake3 per CHUNK_SIZE piece of the middle). Refuses if the
     file changed while it was read. tap.feed(off, block) sees every block."""
@@ -387,6 +395,8 @@ def _scan(path, size, head_len, tail_len, tap=None, label="") -> dict:
             raise OpsError(f"{path}: size {s0.st_size} != expected {size}")
         off = 0
         while off < size:
+            if stop is not None and stop():  # nothing is changed yet: the stub is still a whole link of L
+                raise Stopping()
             blk = f.read(min(MIB, size - off))  # regions start on 1 MiB boundaries
             if not blk:
                 raise OpsError(f"{path}: short read at {off}")
@@ -421,10 +431,12 @@ def _scan(path, size, head_len, tail_len, tap=None, label="") -> dict:
             "size": s0.st_size, "mtime_ns": s0.st_mtime_ns}
 
 
-def _sha256_file(path) -> str:
+def _sha256_file(path, stop=None) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
+            if stop is not None and stop():
+                raise Stopping()
             b = f.read(CHUNK)
             if not b:
                 break
@@ -847,6 +859,7 @@ def offload(
     after_step: Callable[[int], None] | None = None,
     path_map=None,
     _demote: bool = False,
+    stop: Callable[[], bool] | None = None,
 ) -> Result:
     """Offload one file. Dry run unless apply=True. Re-run to resume.
     row["lib_path"] is the share path; it is resolved to the disk path here (path_map or
@@ -862,9 +875,12 @@ def offload(
         try:
             return _offload(db, row, stub_root, manifest_dir, _norm_mount(tierfs_mount), apply,
                             open_check, open_timeout, open_poll, mount_wait, head_frac,
-                            after_step, _demote, path_map, laps)
+                            after_step, _demote, path_map, laps, stop)
         except _StateMoved as e:
             return _moved(db, id, str(e))
+        except Stopping:  # only the scan raises it, before any local change: the next run resumes
+            cur = st.get(db, id) or {}
+            return Result(False, cur.get("state"), int(cur.get("step") or 0), STOPPED)
         finally:
             if apply and len(laps) > 1:  # one line: the seconds each step took
                 laps.append(("end", time.monotonic()))
@@ -1084,7 +1100,7 @@ def _offload_tap(plan, stub, id):
 
 def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
              open_timeout, open_poll, mount_wait, head_frac, after_step, _demote,
-             path_map=None, laps=None) -> Result:
+             path_map=None, laps=None, stop=None) -> Result:
     id = row["id"]
 
     def lap(step):
@@ -1221,7 +1237,7 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         kept = None
         try:
             try:
-                sc = _scan(stub, size, head_len, tail_len, tap=tap, label=id[:8])
+                sc = _scan(stub, size, head_len, tail_len, tap=tap, label=id[:8], stop=stop)
             except (OpsError, OSError) as e:  # the stub is linked: back out, as for a sha mismatch
                 sc, scan_err = None, (str(e) if isinstance(e, OpsError) else f"read failed: {type(e).__name__}: {e}")
             bad = (scan_err if sc is None
@@ -1508,6 +1524,7 @@ def promote(
     rescue=None,
     torrent=None,
     repair=None,
+    stop: Callable[[], bool] | None = None,
 ) -> Result:
     """Fill the stub's middle from the remote (every chunk checked against the
     chunk list), verify sha256, swap it over L. On a mismatch nothing is
@@ -1537,10 +1554,13 @@ def promote(
             return Result(False, None, 0, _BUSY)
         try:
             return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
-                            urgent, pause, rescue, torrent, repair)
+                            urgent, pause, rescue, torrent, repair, stop=stop)
         except _StateMoved as e:  # someone else failed the row mid-promote: leave their mark
             cur = st.get(db, id) or {}
             return Result(False, cur.get("state"), int(cur.get("step") or 0), str(e))
+        except Stopping:  # between chunks or in the step-2 read: the fill file keeps what is done
+            cur = st.get(db, id) or {}
+            return Result(False, cur.get("state"), int(cur.get("step") or 0), STOPPED)
 
 
 def _short_remote(db, id, offset, step):
@@ -1654,7 +1674,8 @@ def _env_s(name: str, default: float) -> float:
 
 
 def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=None, want=None,
-             urgent=None, pause=None, rescue=None, torrent=None, repair=None, ends_checked=False) -> Result:
+             urgent=None, pause=None, rescue=None, torrent=None, repair=None, ends_checked=False,
+             stop=None) -> Result:
     t_promote = time.monotonic()
     row = st.get(db, id)
     if row is None:
@@ -1850,11 +1871,13 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
                          urgent, pause, rescue, gone_known=_articles_gone(db, id, row), torrent=torrent,
-                         repair=rp)
+                         repair=rp, stop=stop)
             if rp is not None and rp.bad:
                 res = _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, chunk_digests, step)
                 if res is not None:
                     return res
+        except Stopping:
+            raise
         except ChunkMismatch as e:
             _fail(db, id, f"chunk mismatch from the remote at offset {e.offset}; nothing swapped",
                   offset=e.offset)
@@ -1890,7 +1913,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
 
     # ---- step 2: whole-file sha256
     if step < 2:
-        got = _sha256_file(stub)
+        got = _sha256_file(stub, stop)
         spans = livestitch.applied(stub, id) if got != row["sha256"] else []
         why = (_stitch_problem(stub, row, mpath, cpath, spans, livestitch.undo(stub, id),
                                livestitch.edges(stub, id)) if spans else "")
@@ -1914,7 +1937,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                 if repair is not None:
                     repair.bad.clear()  # park() counts stale keys against its cap; the refill re-parks what it still lacks
                 return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
-                                urgent, pause, rescue, torrent, repair, ends_checked=True)
+                                urgent, pause, rescue, torrent, repair, ends_checked=True, stop=stop)
         if got != row["sha256"] and (not spans or why):
             # The listed chunks cannot be trusted: a retry must refetch them, and
             # players waiting on this file must be told at once.
@@ -2842,8 +2865,11 @@ def _list_seams_early(stub, fpath, row, start, end, chunk_size, digests):
 
 
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
-                 urgent=None, pause=None, rescue=None, gone_known=False, torrent=None, repair=None):
-    """`repair` (repair.Hook): a chunk no copy has, with no rebuild owning it, is parked in `repair.bad`
+                 urgent=None, pause=None, rescue=None, gone_known=False, torrent=None, repair=None,
+                 stop=None):
+    """`stop()` true: the fill ends at the top of its loop (Stopping); what is written is listed.
+
+    `repair` (repair.Hook): a chunk no copy has, with no rebuild owning it, is parked in `repair.bad`
     and counts as done: the fill goes on, and the promote repairs the parked chunks after it.
 
     `rescue(row, stub, fpath, chunk_size, n_chunks, want)`, when given, makes the live stitch
@@ -3084,6 +3110,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         raise LocalWriteError(e) from e
                     unlisted.discard(k)
         while len(done) < n_chunks or (resc is not None and (resc.pending() or resc.error() is not None)):
+            if stop is not None and stop():  # between chunks: each written one is already fsynced and listed
+                raise Stopping()
             needed: list = []
             if resc is not None and (err := resc.error()) is not None:
                 gave_up(err)  # raises, unless the torrent copy takes the stretch over (resc is None then)
@@ -3347,7 +3375,7 @@ def _read_restore_nzb(path: str) -> bytes:
 def restore_from_path(db, id, importer, reader, *, apply: bool = False, path_map=None,
                       keep_name: bool = True, notify=None, after_step=None,
                       chunk: int = CHUNK, stat_nzb=None, fix_nzb=None,
-                      tierfs_mount=None) -> Result:
+                      tierfs_mount=None, stop=None) -> Result:
     """Replace an offloaded file by its restore path: the different release in `nzb_path2`.
 
     0. `fix_nzb(raw)` -> (raw, info), when given, puts a mislabelled RAR set in header order
@@ -3380,8 +3408,12 @@ def restore_from_path(db, id, importer, reader, *, apply: bool = False, path_map
     with _id_lock(db, id) as mine:
         if not mine:
             return Result(False, None, 0, _BUSY)
-        return _restore(db, id, importer, reader, apply, path_map, keep_name, notify,
-                        after_step, chunk, stat_nzb, fix_nzb, tierfs_mount)
+        try:
+            return _restore(db, id, importer, reader, apply, path_map, keep_name, notify,
+                            after_step, chunk, stat_nzb, fix_nzb, tierfs_mount, stop)
+        except Stopping:  # in the copy or the verify: the temp file and the marker stay, the next run resumes
+            cur = st.get(db, id) or {}
+            return Result(False, cur.get("state"), int(cur.get("step") or 0), STOPPED)
 
 
 def _drop_made_link(lib, id, ext) -> None:
@@ -3398,7 +3430,7 @@ def _restore_fail(db, id, row, reason, hard=True, **detail):
 
 
 def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after_step, chunk,
-             stat_nzb=None, fix_nzb=None, tierfs_mount=None):
+             stat_nzb=None, fix_nzb=None, tierfs_mount=None, stop=None):
     row = st.get(db, id)
     if row is None:
         return Result(False, None, 0, "unknown id")
@@ -3516,13 +3548,13 @@ def _restore(db, id, importer, reader, apply, path_map, keep_name, notify, after
                 _point("restore.imported")
             # ---- copy
             if step < RESTORE_COPIED:
-                _restore_copy(reader, marker, tmp, stub, note, chunk)
+                _restore_copy(reader, marker, tmp, stub, note, chunk, stop)
                 mark(RESTORE_COPIED)
                 step = RESTORE_COPIED
                 _point("restore.copied")
             # ---- verify
             if step < RESTORE_VERIFIED:
-                ino = _restore_verify(reader, marker, tmp)
+                ino = _restore_verify(reader, marker, tmp, stop)
                 note(ino=ino)
                 mark(RESTORE_VERIFIED)
                 step = RESTORE_VERIFIED
@@ -3586,7 +3618,7 @@ def _restore_final(db, id, row, share, marker, notify, after_step) -> Result:
     return Result(True, "failed", RESTORE_SWAPPED, RESTORED_NOTE)
 
 
-def _restore_copy(reader, marker, tmp, stub, note, chunk):
+def _restore_copy(reader, marker, tmp, stub, note, chunk, stop=None):
     remote, size = marker["remote"], int(marker["size"])
     off = int(marker.get("copied") or 0)
     d = os.path.dirname(tmp) or "."
@@ -3607,6 +3639,10 @@ def _restore_copy(reader, marker, tmp, stub, note, chunk):
             os.fchmod(fd, stat_mod.S_IMODE(sst.st_mode) | 0o444)
         since = 0
         while off < size:
+            if stop is not None and stop():  # between chunks: keep what is written, resume from here
+                os.fsync(fd)
+                note(copied=off)
+                raise Stopping()
             n = min(chunk, size - off)
             data = b""
             for attempt in range(RESTORE_READ_TRIES):
@@ -3634,7 +3670,7 @@ def _restore_copy(reader, marker, tmp, stub, note, chunk):
     _fsync_dir(d)
 
 
-def _restore_verify(reader, marker, tmp) -> int:
+def _restore_verify(reader, marker, tmp, stop=None) -> int:
     """Size, no zero-filled hole, and the SHA-256 of a second full read of the remote."""
     remote, size = marker["remote"], int(marker["size"])
     try:
@@ -3646,6 +3682,8 @@ def _restore_verify(reader, marker, tmp) -> int:
     h, carry, worst, got = hashlib.sha256(), 0, 0, 0
     with open(tmp, "rb") as f:
         while True:
+            if stop is not None and stop():
+                raise Stopping()
             b = f.read(CHUNK)
             if not b:
                 break
@@ -3657,9 +3695,12 @@ def _restore_verify(reader, marker, tmp) -> int:
         raise _RestoreStop("restore file changed while it was read back")
     if worst >= RESTORE_ZERO_RUN:
         raise _RestoreStop(f"restore file holds a run of {worst} zero bytes (a hole); not used")
+    from .altmount import ReadStopped  # here, not at the top: ops loads without altmount
     try:
-        again = reader.sha256_full(remote)
+        again = reader.sha256_full(remote, **({"stop": stop} if stop is not None else {}))
         size2 = reader.size(remote)
+    except ReadStopped:
+        raise Stopping() from None
     except Exception as e:
         raise _RestoreStop(f"second read of the remote failed: {type(e).__name__}",
                            hard=False) from None

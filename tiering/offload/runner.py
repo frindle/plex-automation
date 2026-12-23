@@ -978,10 +978,10 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     reader = altmount.WebDavReader()
     reads = bgreads.ReadCounter(cfg.db, cfg.max_bg_reads)
 
-    def promote(db, row, apply, want=None, urgent=None, pause=None):
+    def promote(db, row, apply, want=None, urgent=None, pause=None, stop=None):
         if apply:
             reads.note()  # a whole-file read for a viewer: counted, never refused
-        kw = {k: v for k, v in (("want", want), ("urgent", urgent), ("pause", pause))
+        kw = {k: v for k, v in (("want", want), ("urgent", urgent), ("pause", pause), ("stop", stop))
               if v is not None and _takes(ops.promote, k)}
         rescue = _live_stitch(cfg) if apply else None
         if rescue is not None:
@@ -1018,10 +1018,10 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
             rescue.release(db)
         return res
 
-    def demote(db, row, apply, head_frac=None):
+    def demote(db, row, apply, head_frac=None, stop=None):
         # lib_path stays the share path; ops resolves the disk path and picks the stub
         # root from TIERFS_STUB_ROOTS by st_dev.
-        kw = {"head_frac": head_frac} if head_frac is not None else {}
+        kw = {k: v for k, v in (("head_frac", head_frac), ("stop", stop)) if v is not None}
         return ops.demote(db, row, manifest_dir=cfg.manifests, tierfs_mount=cfg.tierfs_mount,
                           apply=apply, path_map=cfg.path_map, **kw)
 
@@ -1051,7 +1051,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         return ops.relink_to_mount(db, row, cfg.tierfs_mount, path_map=cfg.path_map,
                                    mount_wait=mount_wait)
 
-    def restore(db, row, apply, keep_name=True):
+    def restore(db, row, apply, keep_name=True, stop=None):
         # the clients are built on use: a dry run and a runner that never restores need
         # neither AltMount's API key nor the arr and Plex settings
         from . import notify as notify_mod
@@ -1065,7 +1065,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                                      stat_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
                                      else stat_nzb,
                                      fix_nzb=None if os.environ.get("TIERING_QUALIFY_FACTORY")
-                                     else fix_nzb)
+                                     else fix_nzb, stop=stop)
 
     def stat_nzb(path):
         # qualify's own check of a restore candidate: every article on every provider. A custom
@@ -1686,11 +1686,18 @@ class Runner:
                 kw["lost_hook"] = lambda lost, info: self._on_lost(db, lost, info)
             if _accepts(fn, "on_trouble"):
                 kw["on_trouble"] = self._check_trouble
+            if _accepts(fn, "stop"):
+                kw["stop"] = self.stop.is_set
             if _accepts(fn, "monthly"):  # the full read sample: once in the first week of a month
                 first_week = datetime.fromtimestamp(started, timezone.utc).day <= 7
                 kw["monthly"] = first_week and self._kv_get(db, "full_read_month") != month
             with self.check_mu:
                 fn(db, **kw)
+            if self.stop.is_set() and summary.get("finished") is False:
+                # a stop is not a night's check: it re-runs at the next start (rows checked go last)
+                log.info("nightly check ended by the runner stop; %d rows unchecked, it re-runs at start",
+                         len(summary.get("unreached") or []))
+                return
             # the start time, not the end: a long run must not push every night later
             self.weekly_last = started
             self._kv_set(db, "weekly_last_ts", started)
@@ -1891,7 +1898,7 @@ class Runner:
                     self.restore_running.discard(id)
                 try:
                     rd = self._redl
-                    if rd is not None:
+                    if rd is not None and why != STOPPED:  # a stop is no result: the lost flow asks again
                         rd.restore_result(self._open(), id, ok, why, now=self.clock())
                 except Exception as e:  # noqa: BLE001
                     log.error("restore result of %s not noted: %s", id, type(e).__name__)
@@ -3770,7 +3777,8 @@ class Runner:
             # the restore moves the row's players onto the new file: until it ends they keep
             # waiting on the stub, and no `failed` marker is written (a switch does the same)
             with self._grab(db, id):
-                res = self.deps.restore(db, row, True, keep_name)
+                res = self.deps.restore(db, row, True, keep_name,
+                                        **({"stop": self.stop.is_set} if _takes(self.deps.restore, "stop") else {}))
         except Exception as e:
             log.error("restore %s raised %s: %s", id, type(e).__name__, e)
             self._alert("restore_failed", id, why=why, reason=f"{type(e).__name__}: {e}")
@@ -3778,6 +3786,9 @@ class Runner:
             return None
         if res.ok:
             self._alert("restore_done", id, why=why)
+        elif res.reason == STOPPED:  # the temp file stays; the lost flow (no alert) restores it again
+            log.info("restore %s deferred: the runner is stopping", id)
+            self._lost_after_failed_restore(id, why)
         else:
             self._alert("restore_failed", id, why=why, reason=res.reason)
             self._lost_after_failed_restore(id, why)
@@ -4845,7 +4856,7 @@ class Runner:
             self.test_marked[id] = {"row": _test_row(id), "unread": bool(_test_dead(id) or _test_unreadable(id)),
                                     "route": _test_route(id)}
             kw = {"want": lambda: self.want_off.get(id), "urgent": lambda: self._is_watched(id),
-                  "pause": lambda: self._yield_to_watched(id)}
+                  "pause": lambda: self._yield_to_watched(id), "stop": self.stop.is_set}
             res = self.deps.promote(db, cur, True, **{k: v for k, v in kw.items()
                                                       if _takes(self.deps.promote, k)})
             self._after(db, id, "promote", res)
@@ -4919,6 +4930,9 @@ class Runner:
             if now - first >= BUSY_ALERT_S and (what + "_lock_held", str(id)) not in self.ops_alerted:
                 self.ops_alerted.add((what + "_lock_held", str(id)))
                 self._alert(what + "_lock_held", id, held_hours=round((now - first) / 3600, 1))
+            return
+        if res.reason == STOPPED:  # a deferral: no try, no backoff, no alert; the next start resumes it
+            log.info("%s %s deferred: the runner is stopping (state=%s)", what, id, res.state)
             return
         log.warning("%s %s not done: %s (state=%s)", what, id, res.reason, res.state)
         self._backoff(id, what, res.reason)
@@ -5276,6 +5290,13 @@ class Runner:
         return (row["state"] == "offloading" and int(row.get("step") or 0) < LINK_STEP
                 and bool(stub) and not os.path.lexists(stub))
 
+    def _untry(self, n, id):
+        """A demote the stop cut short is not tonight's try: the next start takes it again."""
+        with self.mu:
+            if id in n.get("tried", []):
+                n["tried"].remove(id)
+            self._save_night()
+
     def _demote_inner(self, db, id, now):
         cfg, st = self.cfg, self.state
         n = self._tonight(now)
@@ -5371,6 +5392,10 @@ class Runner:
                     if id in self.demote_reserved:  # counted now: not twice
                         self.demote_reserved[id] = max(0, self.demote_reserved[id] - read)
                     self._save_night()
+            if not q.ok and list(q.reasons) == ["stopped"]:
+                self._untry(n, id)  # the runner is stopping: not a try tonight, nothing recorded
+                log.info("demote %s deferred: the runner is stopping", id)
+                return
             if not q.ok and any(str(r).endswith("_unsure") for r in q.reasons):
                 # a partial search or a spent budget: not tonight, and nothing is recorded
                 log.info("demote %s not tonight: %s%s", id, ",".join(q.reasons), _struck_words(q))
@@ -5457,15 +5482,18 @@ class Runner:
             if self._grab_pending(row, fresh=True):  # qualify took minutes: a grab may have been queued since
                 log.info("demote %s dropped after qualify: the arr queued a grab for it", id)
                 return
+        if self.stop.is_set():  # before anything local changes: the next start qualifies and demotes it
+            self._untry(n, id)
+            return
         log.info("demote start %s", id)
         t_demote = time.monotonic()
         with self.mu:
             self.demote_running.add(id)
         try:
-            if head_frac is not None and _takes(self.deps.demote, "head_frac"):
-                res = self.deps.demote(db, row, True, head_frac=head_frac)
-            else:
-                res = self.deps.demote(db, row, True)
+            kw = {"head_frac": head_frac} if head_frac is not None and _takes(self.deps.demote, "head_frac") else {}
+            if _takes(self.deps.demote, "stop"):
+                kw["stop"] = self.stop.is_set
+            res = self.deps.demote(db, row, True, **kw)
         except Exception as e:
             log.error("demote %s raised %s: %s", id, type(e).__name__, e)
             log.info("demote end %s: raised in %.0fs", id[:16], time.monotonic() - t_demote)
@@ -5488,6 +5516,8 @@ class Runner:
                 self.demote_running.discard(id)
         log.info("demote end %s: %s in %.0fs", id[:16], "ok" if res.ok else "failed", time.monotonic() - t_demote)
         self._after(db, id, "demote", res)
+        if res.reason == STOPPED:
+            self._untry(n, id)
         if res.ok:
             with self.mu:
                 n["bytes"] += max(0, size - read)  # offloaded: the part a whole-upload read did not count yet
