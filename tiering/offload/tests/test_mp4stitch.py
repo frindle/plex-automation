@@ -1701,3 +1701,23 @@ def test_a_plan_that_refuses_after_the_nal_plan_closes_the_replacements_file(tmp
     with pytest.raises(st.Refuse, match="a later step refuses"):
         m4.plan(a, {}, str(tmp_path / "w"))
     assert f.closed
+
+
+def test_a_built_piece_leaves_its_timings_and_raises_the_encode_clock(monkeypatch):
+    S = _pool_S(4, {"P": (30, 0)})
+    monkeypatch.setattr(m4, "JOBS", 2)
+    monkeypatch.setattr(m4, "_encode_run", _fake_run(S, [], [], hold=0.02))
+    m4.build_chunk(S, 0)
+    t = S.piece_times
+    assert t["runs"] > 0 and t["slowest"]["wall_s"] == 0.02 and {"pilot", "audio", "join", "shm", "disk"} <= set(t)
+    first = S.clock["enc_wall"]
+    assert first >= t["runs"]
+    m4.build_chunk(S, 0)
+    assert S.clock["enc_wall"] > first
+
+
+def test_spools_are_counted_by_where_they_went(tmp_path):
+    S = SimpleNamespace(work=str(tmp_path))
+    for _ in range(3):
+        m4._spool_close(*m4._spool_open(S, 10, shm_ok=False))
+    assert S.spools == {"shm": 0, "disk": 3}

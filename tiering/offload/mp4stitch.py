@@ -1110,6 +1110,11 @@ def _spool_open(S, nbytes, shm_ok=True):
         shm = shm_ok and nbytes * 2 + _SPOOL["held"] < _free("/dev/shm")
         _SPOOL["held"] += nbytes * shm
         try:
+            sp = S.__dict__.setdefault("spools", {"shm": 0, "disk": 0}) if hasattr(S, "__dict__") else {"shm": 0, "disk": 0}
+            sp["shm" if shm else "disk"] += 1  # per rebuild, for the piece timing line
+        except Exception:  # noqa: BLE001  # a count never fails a spool
+            pass
+        try:
             fd, path = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if shm else S.work)
         except BaseException:  # nothing was made: nothing to hold
             _SPOOL["held"] -= nbytes * shm
@@ -1851,6 +1856,22 @@ def _encode_run(S, gs, side=JOBS):
         sx._rm_quiet(err)
 
 
+def _piece_times(S, got, sp0, pilot, runs, audio, join, enc_wall):
+    """S.piece_times of the piece just built, and its encode wall on S.clock (what the log's "encodes" shows); never raises"""
+    try:
+        clk = getattr(S, "clock", None)
+        if clk is None:
+            S.clock = clk = {"enc_wall": 0.0}
+        clk["enc_wall"] = clk.get("enc_wall", 0.0) + enc_wall  # build_chunk runs one piece at a time per S
+        sp = getattr(S, "spools", None) or {}
+        worst = max((r for _p, r in got), key=lambda r: r.get("wall_s", 0), default=None)
+        S.piece_times = {"pilot": pilot, "runs": runs, "audio": audio, "join": join,
+                         "shm": sp.get("shm", 0) - sp0.get("shm", 0), "disk": sp.get("disk", 0) - sp0.get("disk", 0),
+                         "slowest": worst}
+    except Exception:  # noqa: BLE001  # timing never fails a rebuild
+        pass
+
+
 def build_chunk(S, c):
     """(file offset, bytes, per-GOP report) of chunk c: its GOPs encoded into the original's video slots and
     every other byte between them put back from what the offload kept"""
@@ -1858,15 +1879,22 @@ def build_chunk(S, c):
     gs = range(ch["i0"], ch["i1"])
     runs = _runs(S, gs)
     got = []
+    t0 = time.monotonic()
+    sp0 = dict(getattr(S, "spools", None) or {})
+    t_pilot = 0.0
     if getattr(S, "qsv", None) and not S.pilot and not getattr(S, "extbrc", False):  # nothing learnt yet (ExtBRC: an unseeded GOP costs recodes, not passes): one GOP first, so the others start near their QPs
         S.pilot = True  # once per rebuild, even when that GOP leaves no model (too few frames of a type)
         if len(runs) > 1:
             got = _encode_run(S, runs.pop(0), 1)  # alone: its budget is one GOP's
+            t_pilot = time.monotonic() - t0
     side = min(JOBS, len(runs))
+    t1 = time.monotonic()
     with cf.ThreadPoolExecutor(JOBS) as ex:
         got += [x for r in ex.map(lambda r: _encode_run(S, r, side), runs) for x in r]
+    t2 = time.monotonic()
     lo, hi = S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
     aud = mp4audio.rebuild(S, lo, hi) if S.kept.hashes else {}
+    t3 = time.monotonic()
     out, p = [], lo
     for g, (pay, _r) in zip(gs, got):
         for k, data in zip(range(S.ivs[g]["s"], S.ivs[g]["e"]), pay):
@@ -1880,4 +1908,5 @@ def build_chunk(S, c):
     blob = b"".join(out)
     if len(blob) != hi - lo:
         raise sx.ToolError("rebuilt chunk is %d bytes, expected %d" % (len(blob), hi - lo))
+    _piece_times(S, got, sp0, t_pilot, t2 - t1, t3 - t2, time.monotonic() - t3, t2 - t0)
     return lo, blob, [r for _pay, r in got]

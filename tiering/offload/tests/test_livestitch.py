@@ -2932,3 +2932,60 @@ def test_a_real_rebuild_closes_the_replacement_its_plan_opened_for_nal(stub):
     r._plan = plan
     _run(r)
     assert f.closed and r._S is None
+
+
+def test_a_piece_much_slower_than_usual_logs_where_its_time_went(stub, caplog, monkeypatch):
+    caplog.set_level("INFO", logger="tiering.livestitch")
+    monkeypatch.setattr(ls, "SLOW_PIECE_S", 0.05)
+    n = []
+
+    def build(S, c):
+        n.append(c)
+        S.piece_times = dict(pilot=0.0, runs=0.2, audio=0.1, join=0.0, shm=1, disk=2,
+                             slowest=dict(gop=3, frames=48, passes=2, frozen=0, dropped=0, dec_s=1.0, enc_s=2.0, wall_s=3.0))
+        time.sleep(0.3 if len(n) == 2 else 0)
+        return _build(S, c)
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    slow = [x.getMessage() for x in caplog.records if " slow:" in x.getMessage()]
+    assert len(slow) == 1 and "piece %d slow:" % n[1] in slow[0] and "spools shm 1 disk 2" in slow[0] and "slowest GOP 3: 48 frames" in slow[0]
+
+
+def test_a_normal_piece_logs_no_slow_line(stub, caplog):
+    caplog.set_level("INFO", logger="tiering.livestitch")
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    assert not any(" slow:" in x.getMessage() for x in caplog.records)
+
+
+def test_pieces_count_slow_reads_and_waits_across_threads(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "SERVE_PIECE", 64 * 1024)
+    monkeypatch.setattr(ls, "SLOW_READ_S", 0.05)
+    data = os.urandom(8 * 64 * 1024)
+
+    class Slow(CountingReader):
+        def read_range(self, remote, off, n):
+            time.sleep(0.1 if off == 0 else 0)
+            return super().read_range(remote, off, n)
+    p = ls._Pieces(Slow(data), "r", len(data), str(tmp_path / "part"))
+    try:
+        ts = [threading.Thread(target=p.piece, args=(k,)) for k in range(8)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        p.pool.shutdown(wait=True)
+        wait, slow, longest = p.stats()
+        assert slow == 1 and longest >= 0.1 and wait >= 0.1
+        p.piece(0)  # on disk now: no wait added
+        assert p.stats()[0] == wait
+    finally:
+        p.close()
