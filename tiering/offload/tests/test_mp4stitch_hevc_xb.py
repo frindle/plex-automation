@@ -113,7 +113,7 @@ def _fake_layout(monkeypatch, codec=m4.HEVC, n=6):
     samples = []
     for i in range(n):  # sample 0 and 3 are IDR (19) and CRA (21); the rest TRAIL_R (1); every one has an RPU (62)
         typ = {0: 19, 3: 21}.get(i, 1)
-        nals = [bytes([typ << 1, 1]) + bytes([0x80, i]), bytes([62 << 1, 1]) + b"rpu"]
+        nals = [bytes([typ << 1, 1]) + bytes([0x80, i]), bytes([62 << 1, 1]) + b"rpu", bytes([36 << 1, 1]), bytes([1 << 1, 9]) + b"l1"]  # an RPU, an end of sequence, a slice of layer 1
         samples.append(b"".join(len(x).to_bytes(4, "big") + x for x in nals))
     offs = [sum(len(x) for x in samples[:i]) for i in range(n)]
     blob = b"".join(samples)
@@ -155,4 +155,4 @@ def test_cut_nal_starts_an_hevc_gop_at_an_idr_not_a_cra_and_leaves_the_rpu_out(t
     data = open(path, "rb").read()
     nals = [x for x in data.split(b"\0\0\0\1") if x]
     types = [x[0] >> 1 & 63 for x in nals]
-    assert types[:3] == [32, 33, 34] and 62 not in types and types[3] == 19 and types.count(19) == 1 and len(nals) == 3 + 6
+    assert types[:3] == [32, 33, 34] and 62 not in types and types[3] == 19 and types.count(19) == 1 and len(nals) == 3 + 6 and 36 not in types

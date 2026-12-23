@@ -1258,7 +1258,7 @@ def _cut_nal(S, g, path):
                 f.write(b"\0\0\0\1" + x)
             for i in range(start, hi):
                 for x in sx.split_nals(lay._read(lay.offs[i], lay.sizes[i]), R.nl):
-                    if R.codec != HEVC or ((x[0] >> 1) & 63 < 41:  # HEVC: the donor's RPU and other unspecified NAL units are not for the decoder
+                    if R.codec != HEVC or ((x[0] >> 1) & 63 < 41 and (x[0] >> 1) & 63 not in (36, 37) and ((x[0] & 1) << 5 | x[1] >> 3) == 0):  # HEVC: not the donor's RPU and other unspecified NAL units, an end of sequence, nor a layer above 0
                         f.write(b"\0\0\0\1" + x)
     return path, pre, hi - start
 
