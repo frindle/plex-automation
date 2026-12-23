@@ -71,3 +71,8 @@ def test_list_parse_is_per_line(qsvenc, tmp_path):
     # a valid list, blanks included, gets past the parse to the next check (no src= or nal= file here)
     rc, err = _run(qsvenc, tmp_path, "\n0 I 26 0 500\n\n1 P 26 1 500\n", "extbrc=1", "w=64", "h=64")
     assert rc == 1 and err == "qsvenc: unsupported picture"
+
+
+def test_npic_is_an_argument(qsvenc, tmp_path):
+    rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "npic=3", "w=64", "h=64")  # past the parse, to the picture check
+    assert rc == 1 and err == "qsvenc: unsupported picture"
