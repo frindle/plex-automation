@@ -61,9 +61,10 @@ LIVE_RAMP_S = (4.0, 8.0, 16.0, 24.0)  # a live 4K hot take starts on short piece
 LIVE_RAMP_MIN_W = 2560
 CHUNK_S = 30.0           # video is encoded in chunks of whole cue intervals, each at its own rate
 RUN_RATIO = 0.6          # a chunk's encode is split where an interval's room falls under this share of another's in its run
-FILL_MIN = 0.8           # an interval whose picture fills less of its room than this gets a second, richer encode
-FILL_PASSES = 3          # most fill passes of an interval run (refill)
-FILL_STEP = 1.8          # most the second encode raises the rate (Quick Sync lands ~60% under its target: lab 2717 left 30% void)
+FILL_MIN = 0.95          # an interval whose picture fills less of its room than this gets a richer encode (4K 10-bit lab: SSIM 0.9784 mean / 0.9404 worst second -> 0.9869 / 0.9826)
+FILL_TARGET = 0.97       # share of its room a richer encode aims at (same lab)
+FILL_PASSES = 5          # most asking rounds of an interval run (refill; same lab)
+FILL_STEP = 2.5          # most one round raises the rate (same lab)
 COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
 COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
 HASH_WINDOW_S = 60.0
@@ -7057,50 +7058,50 @@ def enc_intervals(S, i0, i1):
     return ({i: g[0] for i, g in zip(range(i0, i1), got)}, {i: g[1] for i, g in zip(range(i0, i1), got)})
 
 
-def fill_scale(used, room):
-    """rate factor for a second encode of a run whose pictures take `used` of `room` bytes, or None if it is full enough"""
-    fill = used / float(room) if room > 0 else 1.0
-    return None if fill >= FILL_MIN else min(FILL_STEP, 0.92 / max(fill, 1e-9))
-
-
-def fill_groups(used, rooms):
-    """[(a, b, scale)] over positions of a run whose intervals' pictures take used[i] of rooms[i] bytes: each
-    stretch of consecutive thin intervals (fill_scale of its own) whose scales are within 20% of each other, at
-    the lowest of them, so none of the stretch is asked for more than its own fill allows"""
-    out = []
-    for i, (u, r) in enumerate(zip(used, rooms)):
-        sc = fill_scale(u, r)
-        if sc and out and out[-1][1] == i and max(sc, out[-1][3]) <= 1.2 * min(sc, out[-1][3]):
-            out[-1][1], out[-1][2], out[-1][3] = i + 1, min(sc, out[-1][2]), sc
-        elif sc:
-            out.append([i, i + 1, sc, sc])
-    return [(a, b, s_) for a, b, s_, _last in out]
-
-
 def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES):
-    """the fill pass of cue intervals [a, b) (encoded at bps / maxr), repeated: Quick Sync lands far under its target
-    at a high rate (one pass left a grainy 1080p row at 0.97 SSIM), so each round asks the intervals still under
-    FILL_MIN of their room for the rate their fill now needs, on top of the last. run(x, y, bps, maxr) -> {i: packets};
-    fits(i, packets) says whether interval i holds them. vpk and rate take the richer encodes that fit and fill more;
-    an interval whose richer encode did not is not asked again. Returns the intervals that took one"""
-    got, stuck, scale = set(), set(), {}
+    """the fill rounds of cue intervals [a, b) (encoded at bps / maxr): Quick Sync lands far under its target at a high
+    rate, so each round asks every interval under FILL_MIN of its room for a richer encode (FILL_TARGET over its fill, at
+    most FILL_STEP times its last scale; run(x, y, bps, maxr) -> {i: packets}, fits(i, packets) says it fits). One that
+    overflowed is next asked halfway between its scale and the lowest that overflowed; one whose richer encode fit but
+    did not grow is done. Consecutive asks within 20% share one encode at the lowest. Returns the intervals that took one"""
+    got, done, scale, hi = set(), set(), {}, {}
 
     def used(i):
         return sum(len(d_) for _t, _k, d_ in vpk[i])
-    for _ in range(passes):
-        # each thin interval gets the rate its own fill asks for: one scale for the run left a busy
-        # second at its room and a quiet one at half of it
-        groups = fill_groups([rooms[i - a] if i in stuck else used(i) for i in range(a, b)], rooms)
+    for p_ in range(passes + 1):
+        fl = [used(i) / float(max(rooms[i - a], 1)) for i in range(a, b)]
+        want = []
+        for i in range(a, b):
+            s0, f = scale.get(i, 1.0), fl[i - a]
+            w = None
+            if p_ < passes and i not in done and rooms[i - a] > 0 and f < FILL_MIN:
+                w = s0 * min(FILL_STEP, FILL_TARGET / max(f, 1e-9))
+                if i in hi:
+                    w = min(w, (s0 + hi[i]) / 2.0)
+                if w < 1.02 * s0:
+                    w = None
+            want.append(w)
+        groups = []
+        for k, w in enumerate(want):
+            if w is None:
+                continue
+            if groups and groups[-1][1] == k and max(w, groups[-1][3]) <= 1.2 * min(w, groups[-1][3]):
+                groups[-1][1], groups[-1][2], groups[-1][3] = k + 1, min(w, groups[-1][2]), w
+            else:
+                groups.append([k, k + 1, w, w])
+        log.debug("fills [%d,%d) round %d: %s | asks %s", a, b, p_, " ".join("%.2f" % x for x in fl),
+                  " ".join("[%d,%d)@%.2f" % (a + g[0], a + g[1], g[2]) for g in groups) or "none")
         if not groups:
             break
-        for ga, gb, s_ in groups:
-            f = min(scale.get(i, 1.0) for i in range(a + ga, a + gb)) * s_
+        for ga, gb, f, _l in groups:
             for i, v2 in run(a + ga, a + gb, bps * f, maxr * f).items():
-                if fits(i, v2) and sum(len(d_) for _t, _k, d_ in v2) > used(i):
+                if not fits(i, v2):
+                    hi[i] = min(hi.get(i, f), f)
+                elif sum(len(d_) for _t, _k, d_ in v2) > used(i):
                     vpk[i], rate[i], scale[i] = v2, int(bps * f), f
                     got.add(i)
-                else:
-                    stuck.add(i)
+                elif f > scale.get(i, 1.0):
+                    done.add(i)
     return got
 
 

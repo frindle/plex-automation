@@ -1442,7 +1442,7 @@ def test_a_single_encode_chunk_encodes_each_run_at_its_own_rate(tmp_path, monkey
            for i in range(3)]
     target = [k * 40 for k in range(75)]
     keys = {target[k] for k in (0, 25, 50)}
-    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, t in keys, bytes(3500)) for t in slots])  # ~88% of a room: no fill pass
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, t in keys, bytes(3900)) for t in slots])  # ~98% of a room: no fill pass
     S = SimpleNamespace(
         chunks=[dict(i0=0, i1=3, k0=0, k1=75, bps=30_000, maxr=38_000)], vtn=1, copy_video=False, ivs=ivs,
         kidx=[0, 25, 50], N=75, fps=Fraction(25), target=target, aux_by=[[], [], []], placed_v=[],
@@ -1477,34 +1477,29 @@ def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3, tight=None):
     return asked, st.build_chunk(S, 0)[2]
 
 
-def test_fill_scale_raises_a_thin_run_by_at_most_the_step():
-    assert st.fill_scale(90, 100) is None and st.fill_scale(80, 100) is None
-    assert st.fill_scale(60, 100) == pytest.approx(0.92 / 0.6)
-    assert st.fill_scale(10, 100) == st.FILL_STEP
-
-
 def test_a_thin_quick_sync_run_is_encoded_again_richer_and_the_intervals_that_fit_take_it(tmp_path, monkeypatch):
-    # first encode fills 10% of the room; the second (x1.8) is too big for interval 1 only
-    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 400 if ne == 1 else (5000 if k == 1 else 3600))
-    assert len(asked) == 2 and asked[1] == pytest.approx(1.8 * asked[0])
-    assert [x["fill"] for x in per] == [1, 0, 1] and [x["retries"] for x in per] == [0, 0, 0]
-    assert [x["rate"] for x in per] == [int(asked[0] * 1.8), int(asked[0]), int(asked[0] * 1.8)]
+    # first encode fills 10% of the room; the second (x2.5) is too big for interval 1 only, which is asked again halfway back
+    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv",
+                             lambda ne, k: 400 if ne == 1 else (5000 if ne == 2 and k == 1 else 3900))
+    assert len(asked) == 3 and asked[1] == pytest.approx(2.5 * asked[0]) and asked[2] == pytest.approx(1.75 * asked[0])
+    assert [x["fill"] for x in per] == [1, 1, 1] and [x["retries"] for x in per] == [0, 0, 0]
+    assert [x["rate"] for x in per] == [int(asked[1]), int(asked[2]), int(asked[1])]
 
 
 def test_a_busy_interval_between_two_thin_ones_keeps_its_picture_and_each_thin_one_is_filled_alone(tmp_path,
                                                                                                     monkeypatch):
     # interval 0 is a run of its own (its room is under RUN_RATIO of the others'); in the run 1..3 the thin
-    # intervals 1 and 3 (40% of their rooms) get one fill encode each, the busy 2 (90%) between them none
+    # intervals 1 and 3 (40% of their rooms) get one fill encode each, the busy 2 (98%) between them none
     asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv",
-                             lambda ne, k: 3600 if ne >= 3 else (1600 if k in (1, 3) else 3600), n=4,
+                             lambda ne, k: 3900 if ne >= 3 else (1600 if k in (1, 3) and ne == 2 else 3900), n=4,
                              tight=[40_000, 100_000, 100_000, 100_000])
-    assert len(asked) == 4 and asked[2] == asked[3] == pytest.approx(1.8 * asked[1])
+    assert len(asked) == 4 and asked[2] == asked[3] and 2.3 * asked[1] < asked[2] <= 2.5 * asked[1]
     assert [x["fill"] for x in per] == [0, 1, 0, 1] and [x["retries"] for x in per] == [0] * 4
-    assert [x["rate"] for x in per] == [int(asked[0]), int(asked[1] * 1.8), int(asked[1]), int(asked[1] * 1.8)]
+    assert [x["rate"] for x in per] == [int(asked[0]), int(asked[2]), int(asked[1]), int(asked[3])]
 
 
 def test_a_run_already_over_the_minimum_gets_no_second_encode(tmp_path, monkeypatch):
-    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3500)  # 88% of the room
+    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3900)  # 98% of the room
     assert len(asked) == 1 and [x["fill"] for x in per] == [0, 0, 0]
 
 
@@ -3161,14 +3156,6 @@ def test_audio_run_refuses_a_command_that_could_decode_video(monkeypatch):
     assert not seen
 
 
-def test_fill_groups_give_each_thin_interval_the_rate_of_its_own_fill():
-    # a run at 90 / 55 / 60 / 75 / 95 % of its rooms: the busy ones keep their encode, the thin ones are asked
-    # for what they lack (the run-wide 75% fill raised all of them by the same step)
-    g = st.fill_groups([90, 55, 60, 75, 95], [100] * 5)
-    assert g == [(1, 3, pytest.approx(0.92 / 0.6)), (3, 4, pytest.approx(0.92 / 0.75))]
-    assert st.fill_groups([90, 85], [100, 100]) == []
-
-
 def _refill(rooms, lands, passes=3, fits=lambda i, pk: True):
     """refill over len(rooms) intervals whose first encode took `lands` bytes; an encode at rate r lands at r / 100 bytes
     (the packets are one blob of that size); returns (intervals filled, rates asked, vpk, rate)"""
@@ -3182,26 +3169,63 @@ def _refill(rooms, lands, passes=3, fits=lambda i, pk: True):
     return got, asked, vpk, rate
 
 
+def _size(vpk, i):
+    return sum(len(d) for _t, _k, d in vpk[i])
+
+
 def test_refill_goes_on_until_the_interval_is_full_enough():
-    # lands at 20% of its room: x1.8 gives 36%, x1.8 again 65%, then the rate its fill asks for 92%
-    got, asked, vpk, _rate = _refill([1000], [200], passes=3)
-    assert got == {0} and len(asked) == 3
-    assert [x[2] for x in asked[:2]] == [pytest.approx(180), pytest.approx(324)]
-    assert sum(len(d) for _t, _k, d in vpk[0]) == int(324 * 0.92 / 0.648 * 2)
-    # one pass is the old behaviour
-    got1, asked1, vpk1, _ = _refill([1000], [200], passes=1)
-    assert len(asked1) == 1 and sum(len(d) for _t, _k, d in vpk1[0]) == 360
+    # lands at 20% of its room: x2.5 gives 50%, then x1.94 (0.97 / 0.5) reaches 97%
+    got, asked, vpk, _rate = _refill([1000], [200], passes=st.FILL_PASSES)
+    assert got == {0} and len(asked) == 2
+    assert [x[2] for x in asked] == [pytest.approx(250), pytest.approx(485)]
+    assert _size(vpk, 0) >= st.FILL_MIN * 1000
+    # one round is not enough for it
+    _got1, asked1, vpk1, _ = _refill([1000], [200], passes=1)
+    assert len(asked1) == 1 and _size(vpk1, 0) == 500
 
 
-def test_refill_stops_asking_an_interval_whose_richer_encode_did_not_fit():
-    got, asked, vpk, rate = _refill([1000, 1000], [200, 200], fits=lambda i, pk: i == 1)
-    assert got == {1} and rate[0] == 100 and sum(len(d) for _t, _k, d in vpk[0]) == 200
-    assert [x[:2] for x in asked].count((0, 2)) == 1 and (1, 2) in [x[:2] for x in asked]
+def test_refill_asks_an_overflowed_interval_halfway_back():
+    # lands at 40%, room fits up to 900 bytes: 0.97 / 0.4 = x2.425 overflows, so the next ask is halfway between scale 1
+    # and 2.425 (x1.7125, fits), the one after halfway between 1.7125 and the overflowed 2.425
+    got, asked, vpk, _rate = _refill([1000], [400], fits=lambda i, pk: sum(len(d) for _t, _k, d in pk) <= 900)
+    assert asked[0][2] == pytest.approx(242.5)
+    assert asked[1][2] == pytest.approx(171.25)
+    assert asked[2][2] == pytest.approx((171.25 + 242.5) / 2)
+    assert got == {0} and _size(vpk, 0) <= 900
+
+
+def test_refill_does_not_ask_again_an_interval_whose_richer_encode_did_not_grow():
+    asked_for = []
+
+    vpk = {0: [(0, 1, b"x" * 200)]}
+    rate = {0: 100}
+
+    def run(a, b, bps, maxr):
+        asked_for.append(bps)
+        return {i: [(0, 1, b"x" * 200)] for i in range(a, b)}  # the same bytes however rich the ask
+    got = st.refill(0, 1, 100.0, 110.0, [1000], vpk, rate, run, lambda i, pk: True)
+    assert got == set() and len(asked_for) == 1
 
 
 def test_refill_leaves_a_full_enough_interval_alone():
-    got, asked, _vpk, _rate = _refill([1000], [850])
+    got, asked, _vpk, _rate = _refill([1000], [950])
     assert got == set() and asked == []
+
+
+def test_refill_shares_one_encode_between_asks_within_20_percent():
+    # fills 0.50 / 0.55 / 0.20: asks of x1.94 and x1.76 share one encode at the lower scale, the x2.5 one asks alone
+    got, asked, _vpk, _rate = _refill([1000] * 3, [500, 550, 200])
+    first = [x for x in asked if x[0] == 0][0]
+    assert first[:2] == (0, 2) and first[2] == pytest.approx(100 * 0.97 / 0.55)  # the lower of x1.94 and x1.76
+    assert any(x[:2] == (2, 3) and x[2] == pytest.approx(250) for x in asked)
+    assert got == {0, 1, 2}
+
+
+def test_refill_makes_no_more_asking_rounds_than_passes():
+    # an interval that never grows enough (an overflow every time) is asked once per round, passes rounds at most
+    for n in (1, 2, 5):
+        _got, asked, _vpk, _rate = _refill([1000], [100], passes=n, fits=lambda i, pk: False)
+        assert len(asked) <= n
 
 
 # ---- one set of parameter sets for a whole stretch, whichever encode wrote a key frame (own_sets, drop_hrd, own_nals)
