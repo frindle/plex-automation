@@ -203,10 +203,12 @@ int main(int argc, char **argv) {
     mfxExtCodingOption2 gco2 = {.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof gco2}};
     mfxExtCodingOption3 gco3 = {.Header = {MFX_EXTBUFF_CODING_OPTION3, sizeof gco3}};
     mfxExtBuffer *gext[2] = {&gco2.Header, &gco3.Header};
-    mfxVideoParam got = {.ExtParam = gext, .NumExtParam = 2};
+    mfxVideoParam got = {.ExtParam = gext, .NumExtParam = trellis || aq > 0 ? 2 : 0};
     need("GetVideoParam", MFXVideoENCODE_GetVideoParam(ses, &got));
-    fprintf(stderr, "qsvenc: low power %s, GopRefDist %d, NumRefFrame %d, pyramid %d, trellis %d\n",
-            got.mfx.LowPower == MFX_CODINGOPTION_ON ? "on" : "off", got.mfx.GopRefDist, got.mfx.NumRefFrame, pyr, (int)gco2.Trellis);
+    fprintf(stderr, "qsvenc: low power %s, GopRefDist %d, NumRefFrame %d, pyramid %d",
+            got.mfx.LowPower == MFX_CODINGOPTION_ON ? "on" : "off", got.mfx.GopRefDist, got.mfx.NumRefFrame, pyr);
+    if (trellis) fprintf(stderr, ", trellis %d", (int)gco2.Trellis);
+    fputc('\n', stderr);
     if (aq > 0 && !hevc) {
         if (gco3.EnableMBQP == MFX_CODINGOPTION_ON) nmb = ((W + 15) / 16) * ((H + 15) / 16);
         else fprintf(stderr, "qsvenc: mbqp off\n");  /* kept off: encode as without aq */
@@ -225,7 +227,7 @@ int main(int argc, char **argv) {
             need("Map", s->FrameInterface->Map(s, MFX_MAP_WRITE));
             fill(s, pic[j] < 0 ? NULL : raw + (size_t)pic[j] * fsz);
             need("Unmap", s->FrameInterface->Unmap(s));
-            if (nmb && pic[j] >= 0) {  /* a flat grey picture needs no map */
+            if (nmb && pic[j] >= 0 && qp[j] <= 51 - aqclamp) {  /* no map on a flat grey picture, nor above 51 - clamp: QP 51 skip frames have no room to raise */
                 mfxU8 *m = malloc(nmb);
                 if (!m) die("alloc", 0);
                 qsvaq_map(raw + (size_t)pic[j] * fsz, W, H, aq, qp[j] < 1 ? 1 : qp[j] > 51 ? 51 : qp[j], aqclamp, m);
