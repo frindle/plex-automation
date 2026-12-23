@@ -2480,3 +2480,68 @@ def test_a_wrong_read_that_reads_right_again_takes_nothing_and_leaves_no_search_
                                        for x in threading.enumerate()):
         time.sleep(0.05)
     assert not [x for x in threading.enumerate() if x.name.startswith(("promote-search", "promote-probe", "promote-run"))]
+
+
+class NeedRescue(FakeRescue):
+    """a rescue that waits for every chunk the fill has not got yet"""
+
+    def __call__(self, row, stub, fpath, cs, n, want):
+        self.n = n
+        return super().__call__(row, stub, fpath, cs, n, want)
+
+    def needed(self):
+        return [k for k in range(self.n) if k not in self.done]
+
+
+class WidthReader(FakeReader):
+    """counts the reads out at once"""
+
+    def __init__(self, data):
+        super().__init__(data)
+        self.now = self.peak = 0
+        self.lock = threading.Lock()
+
+    def read_range(self, remote_path, offset, length):
+        with self.lock:
+            self.now += 1
+            self.peak = max(self.peak, self.now)
+        time.sleep(0.15)
+        try:
+            return super().read_range(remote_path, offset, length)
+        finally:
+            with self.lock:
+                self.now -= 1
+
+
+@pytest.fixture
+def wide_env(tmp_path, monkeypatch):
+    if not _punch_supported():
+        pytest.skip("no PUNCH_HOLE")
+    monkeypatch.setattr(ops, "_sleep", lambda s: None)
+    monkeypatch.delenv("TIERING_PROMOTE_STREAM_FETCHES", raising=False)
+    monkeypatch.delenv("TIERING_PROMOTE_NEED_FETCHES", raising=False)
+    e = Env(tmp_path, size=120 * MIB)
+    assert e.offload().ok
+    yield e
+    e.db.close()
+
+
+@pytest.mark.parametrize("hot,rescue,peak", [(True, NeedRescue, "need"), (True, FakeRescue, "wide"),
+                                             (False, NeedRescue, "one")])
+def test_chunks_the_rebuild_waits_for_are_fetched_wider_only_while_watched(wide_env, hot, rescue, peak):
+    reader = WidthReader(wide_env.data)
+    r = wide_env.promote(reader, urgent=lambda: hot, rescue=rescue(), pause=lambda: None)
+    assert r.ok and r.state == "whole", r
+    if peak == "need":
+        assert ops.DEFAULT_STREAM_FETCHES < reader.peak <= ops.NEED_FETCHES
+    elif peak == "wide":
+        assert reader.peak == ops.DEFAULT_STREAM_FETCHES
+    else:
+        assert reader.peak == 1
+
+
+def test_the_need_width_is_clamped_and_read_from_the_environment(monkeypatch):
+    monkeypatch.setenv("TIERING_PROMOTE_NEED_FETCHES", "999")
+    assert ops._need_fetches() == ops.MAX_STREAM_FETCHES
+    monkeypatch.setenv("TIERING_PROMOTE_NEED_FETCHES", "x")
+    assert ops._need_fetches() == ops.NEED_FETCHES

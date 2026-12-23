@@ -105,6 +105,7 @@ STITCH_WAIT_LINE_S = 2.0  # a `wait` fill line this often while a live stitch re
 DEFAULT_RETRY_S = 600.0
 DEFAULT_STREAM_FETCHES = 6  # chunks fetched at once while someone is watching the file
 MAX_STREAM_FETCHES = 32
+NEED_FETCHES = 16  # chunks fetched at once while a watched rebuild waits for the chunks it needs (TIERING_PROMOTE_NEED_FETCHES)
 RETRY_MAX_DELAY = 30.0
 DEFAULT_SWITCH_S = 20.0  # a copy that fails a chunk this long gives way to the twin
 DEFAULT_HEDGE_S = 10.0  # while watched, a chunk still out after this long is asked of the twin too
@@ -1586,6 +1587,14 @@ def _stream_fetches() -> int:
     return min(max(n, 1), MAX_STREAM_FETCHES)
 
 
+def _need_fetches() -> int:
+    try:
+        n = int(os.environ.get("TIERING_PROMOTE_NEED_FETCHES", NEED_FETCHES))
+    except ValueError:
+        return NEED_FETCHES
+    return min(max(n, 1), MAX_STREAM_FETCHES)
+
+
 def _env_s(name: str, default: float) -> float:
     try:
         return max(0.0, float(os.environ.get(name, default)))
@@ -2674,7 +2683,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         src = _Sources([row["remote_path"], row.get("twin_remote_path")])
         hedge_s = _env_s("TIERING_PROMOTE_HEDGE_S", DEFAULT_HEDGE_S) if len(src) > 1 else 0.0
         wide = _stream_fetches()
-        pool = ThreadPoolExecutor(max_workers=wide * 2 if hedge_s else wide,
+        need_w = max(wide, _need_fetches()) if rescue is not None else wide  # a pool cannot grow later
+        pool = ThreadPoolExecutor(max_workers=need_w * 2 if hedge_s else need_w,
                                   thread_name_prefix="promote-fetch")
         started: dict = {}  # future -> when it was sent
         hedged: set = set()  # chunks also asked of the twin
@@ -2892,6 +2902,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 hot = bool(urgent and urgent())
             width = wide if hot else 1
             taken = set(busy.values())
+            if hot and any(k not in done and k not in taken and k not in owned for k in needed):
+                width = need_w  # the plan waits for these chunks: fetched wider than the rest (job 'need')
             todo = n_chunks - len(done | taken | owned | tor_wait)
             tor_slots = max(1, width // 2) - len(taken & tor_wait)  # the rest of the width goes on
             while len(taken) < width:
