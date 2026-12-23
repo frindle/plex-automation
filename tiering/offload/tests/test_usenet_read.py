@@ -302,6 +302,55 @@ def test_volumes_named_out_of_order_read_and_prove_in_header_order(srv, order):
         u.close()
 
 
+def _fail_once(u, mid):
+    """u's fetch of ``mid`` raises NoConnection the first time only."""
+    real, hit = u._part, []
+
+    def part(m):
+        if m == mid and not hit:
+            hit.append(m)
+            raise ur.NoConnection("busy")
+        return real(m)
+    u._part = part
+
+
+def test_a_busy_fetch_during_a_mid_stream_reorder_is_tried_again(srv):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, subjects=_swapped([1, 2, 4, 3, 5]))
+    try:
+        assert u.read(0, 10) == RAR_DATA[:10]
+        _fail_once(u, "v5p0@t")
+        with pytest.raises(ur.NoConnection):
+            u.read(1999, 100)
+        assert u.read(1999, 100) == RAR_DATA[1999:2099]
+    finally:
+        u.close()
+
+
+def test_a_missing_article_after_a_mid_stream_reorder_is_still_missing(srv):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, subjects=_swapped([1, 2, 4, 3, 5]))
+    del srv.bodies["v3p2@t"]
+    try:
+        assert u.read(0, 10) == RAR_DATA[:10]
+        with pytest.raises(ur.ArticleMissing):
+            u.read(1999, 1000)
+        assert u.read(1999, 1000, lenient=True)[:10] == RAR_DATA[1999:2009]
+        assert u.read(0, 10) == RAR_DATA[:10]
+    finally:
+        u.close()
+
+
+def test_a_busy_fetch_while_finding_a_swapped_set_is_found_again(srv):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, subjects=_swapped([2, 1, 3, 4, 5]))
+    _fail_once(u, "v4p0@t")
+    try:
+        with pytest.raises(ur.NoConnection):
+            u.read(0, 10)
+        assert u.read(0, 10) == RAR_DATA[:10]
+        assert len(u.rar_volumes()) == 5
+    finally:
+        u.close()
+
+
 def test_a_correctly_named_rar5_set_fetches_no_extra_first_parts(srv):
     u = _rar_reader(srv, RAR_DATA, RAR_PIECES)
     try:

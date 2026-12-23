@@ -435,9 +435,13 @@ class UsenetFile:
         if [n for n, _ in vols] != list(range(1, len(vols) + 1)) or len(vols) > MAX_VOLUMES:
             raise CannotTell("rar volumes are not 1..V")
         self.vols, self.ordered = [ids for _, ids in vols], False
-        self._heads()
-        for k in range(min(len(self.vols), 2)):
-            self._volume(k)
+        try:
+            self._heads()
+            for k in range(min(len(self.vols), 2)):
+                self._volume(k)
+        except BaseException:
+            self.vols = None  # no half-found set: the next read finds again
+            raise
 
     def _head(self, v: int) -> dict:
         mid = self.vols[v][0]
@@ -467,19 +471,18 @@ class UsenetFile:
     def _reorder(self):
         """The posted names gave some volumes each other's; order them by their own RAR5 header
         numbers (first parts fetched side by side, only those not yet seen), once."""
-        self.ordered = True
         todo = [ids[0] for ids in self.vols if ids[0] not in self.num]
         for i in range(0, len(todo), FILE_CONNS):  # each batch gets a fresh deadline: 127 volumes are many rounds
             with self._deadline(time.monotonic() + max(c.timeout for c in self.cfgs)):
                 for mid, part in zip(todo[i:i + FILE_CONNS], self._parts(todo[i:i + FILE_CONNS])):
                     self.first[mid] = part
                     self.num[mid] = rar_head(part[1])["vol"]
+        self.ordered = True  # only now: a failed fetch leaves the reorder to be tried again
         by = {self.num.get(ids[0]): ids for ids in self.vols}
         if sorted(by, key=lambda n: -1 if n is None else n) != list(range(len(self.vols))):
             raise CannotTell("rar volume numbers are not 0..V-1")
         self.vols = [by[n] for n in range(len(self.vols))]
-        self.lay.clear()
-        self._heads()
+        self._heads()  # lay keeps its entries: each was checked by its own number at its own position
 
     def _span(self, v: int):
         """Predicted (start in the file, data offset in the volume, data length) of volume v."""
