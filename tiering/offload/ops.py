@@ -1740,9 +1740,10 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         # a `failed` line left by a promote that was cut short (a restart during its hold, or
         # the pass before): this one is about to fetch, so the line must not end players' waits
         # or make tierfs skip asking for the file
+        made = not swapped and not os.path.exists(fpath)  # this promote makes the file: it removes it on an early exit
         if fill_has_failed(fpath):
             _drop_failed_lines(fpath)
-        made = not swapped and not os.path.exists(fpath)  # this promote makes the file: it removes it on an early exit
+            made = made or (not swapped and os.path.getsize(fpath) == 0)  # it left the file empty: also this promote's to remove
         if not swapped:  # a player read of a seam chunk must not wait for the head/tail check
             _list_seams_early(stub, fpath, row, head_len, size - tail_len, chunk_size, chunk_digests)
         # the stub's own head and tail must match the manifest before a whole-file fill is spent

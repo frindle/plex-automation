@@ -131,6 +131,20 @@ def test_disk_full_precheck_writes_a_failed_line_then_drops_it(env, monkeypatch)
     assert not any(ln.startswith("failed ") for ln in fill_lines(env))  # dropped again
 
 
+@pytest.mark.parametrize("content, gone", [(b"failed 0\n", True), (b"open 0\nfailed 0\n", False)])
+def test_disk_full_removes_the_fill_file_this_promote_emptied_but_not_one_with_content(env, monkeypatch, content, gone):
+    with pytest.raises(Crash):
+        env.promote(after_step=env.hook(1))
+    st.set_state(env.db, ID, "promoting", step=0)
+    fp = ops.fill_path(os.path.dirname(env.manifest), ID)
+    with open(fp, "wb") as f:  # what a cut-short hold leaves
+        f.write(content)
+    monkeypatch.setattr(ops, "_sleep", lambda s: None)
+    monkeypatch.setattr(ops.shutil, "disk_usage", lambda p: type("U", (), {"total": 10**12, "free": 1000, "used": 0})())
+    assert not env.promote(FakeReader(env.data)).ok
+    assert os.path.exists(fp) is not gone
+
+
 # ---- L replaced or renamed while a promote runs
 
 def test_l_replaced_while_promoting_fails_the_row_with_an_orphan_note(env):
