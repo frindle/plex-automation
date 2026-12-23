@@ -1587,7 +1587,10 @@ def _qsv_dev():
 def _decode_lines(path, start_s, length_s):
     r = subprocess.run(["sh", "-c", "ulimit -t 240 && exec nice -n 19 \"$@\"", "sh", "ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-init_hw_device", "vaapi=va:" + _qsv_dev(), "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi", "-threads", "1",
                         "-ss", f"{max(0.0, start_s):.3f}", "-t", f"{length_s:.3f}", "-i", path,
-                        "-map", "0:v:0", "-map", "0:a?", "-vf", "scale_vaapi=w=128:h=128:format=nv12,hwdownload,format=nv12", "-f", "null", "-"],
+                        "-map", "0:v:0", "-map", "0:a?", "-vf", "scale_vaapi=w=128:h=128:format=nv12,hwdownload,format=nv12",
+                        # 1 ms output clock, as MKV's: at 1/fps two sound pictures round into one slot (job 3798o: 400 false lines in 60 s of an original);
+                        # the output -t: the input's one starts again where the picture's format changes at a seam
+                        "-enc_time_base:v", "1:1000", "-t", f"{length_s:.3f}", "-f", "null", "-"],
                        capture_output=True, text=True, timeout=1800)
     # 12-22: a rebuilt stretch's own SPS gives the decoder a new GPU frame pool at each seam, so ffmpeg rebuilds the filter
     # graph, and a graph that hands GPU frames to the null output cannot be rebuilt (-38): the thumbnails go to memory
