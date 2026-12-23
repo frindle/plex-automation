@@ -233,12 +233,18 @@ def test_kept_rpus_lose_their_el_mapping_when_the_track_has_an_el():
     assert all("nlq" not in dvrpu.parse_rpu(x[0]) for x in per.values())
 
 
-def test_a_kept_rpu_that_cannot_lose_its_el_leaves_the_kept_rpus_out_and_the_repeat_decides(monkeypatch, caplog):
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_kept_rpu_that_cannot_lose_its_el_leaves_the_kept_rpus_out_and_the_repeat_decides(monkeypatch, caplog, cut):
     vt, v, want = _stretch(vt_dv=(7, 6))
     bad = _RPUk(3)
     kept = {k: [_HPk(k), bad if k == 3 else MEL] for k in want}
     real = dvrpu.drop_el
-    monkeypatch.setattr(dvrpu, "drop_el", lambda n: None if n == bad else real(n))
+
+    def drop(n):
+        if n == bad and cut:
+            raise ValueError("RPU ends early")
+        return None if n == bad else real(n)
+    monkeypatch.setattr(dvrpu, "drop_el", drop)
     with caplog.at_level(logging.WARNING):
         meta, per = sx.donor_meta(vt, v, _dv(8), None, want, [MEL], False, kept=kept, drop_el=True)
     assert meta == [MEL] and per == {k: [_HPk(k)] for k in want}  # the SEI still apply, the RPU is the original's repeat

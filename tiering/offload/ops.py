@@ -2750,6 +2750,8 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
     until = _mono() + RUN_S
     try:
         while _mono() < until:
+            if tick is not None:
+                tick()  # rounds under 1 s never reach the one below
             for d, e in ends.items():
                 # once per pass is enough: a side's farthest wrong read is at most its old cap. No upper
                 # bound: reads past n_chunks come back "end" without being read

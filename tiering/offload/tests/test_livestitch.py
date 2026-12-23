@@ -1723,6 +1723,12 @@ def test_a_local_chunk_past_run_max_still_ends_the_run():
     assert RunReader(1500, range(0, 1400)).run(0, skip=(601,)) == set(range(1, 601))
 
 
+def test_the_run_search_ticks_in_rounds_that_finish_at_once():
+    rd, ticks = RunReader(1500, range(0, 1400)), []
+    ops._dead_run(rd, ["/r/a"], 0, rd.n, set(), 0, rd.n * KIB, KIB, rd.digests, {}, tick=lambda: ticks.append(1))
+    assert len(ticks) >= 4
+
+
 def test_a_run_past_run_max_keeps_what_it_knows_at_its_time_cap(monkeypatch):
     monkeypatch.setattr(ops, "RUN_S", 0.3)
     monkeypatch.setattr(ops, "RUN_MAX", 16)

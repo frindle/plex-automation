@@ -6693,7 +6693,7 @@ def donor_meta(vt, v, rv, rm, want, meta, plus=None, track=None, drop_el=False, 
             for n in kept.values():
                 for x in n:
                     _is_rpu(x) and no_el(x)
-        except Refuse:  # the keep must not break a rebuild that worked without it: its RPUs stay off, the SEI stay
+        except (Refuse, ValueError):  # the keep must not break a rebuild that worked without it: its RPUs stay off, the SEI stay
             log.warning("kept Dolby Vision RPUs left out of the stretch: one cannot be rewritten without its EL mapping")
             kept = {k: [x for x in n if not _is_rpu(x)] for k, n in kept.items()}
     have = [p for p in (_is_rpu, _is_hdr10plus_sei) if any(p(x) for n in kept.values() for x in n)]

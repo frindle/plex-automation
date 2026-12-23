@@ -1743,13 +1743,13 @@ def test_seam_audio_reach_audio_stored_ahead_of_its_video():
     assert pre == 2.0 and post == pytest.approx(rb + 0.25) and rep["seam_audio"]["post_s"] == round(post, 3)
 
 
-def test_seam_margins_default_grow_and_refuse():
+def test_seam_margins_default_grow_and_clamp():
     assert m4.seam_margins(0.0, 0.0, {}) == (2.0, 0.5)
     assert m4.seam_margins(3.0, 0.0, {}) == (3.25, 0.5)
-    with pytest.raises(st.OrigRefuse, match="stored"):
-        m4.seam_margins(0.0, 5.0, {})
-    with pytest.raises(st.Refuse):
-        m4.seam_margins(5.0, 0.0, {})
+    rep = {}
+    assert m4.seam_margins(0.0, 9.0, rep) == (2.0, m4.SEAM_AUDIO_MAX_S)  # no refusal: the audio match decides
+    assert "9.0 s" in rep["warnings"][0]
+    assert m4.seam_margins(5.0, 0.0, {}) == (m4.SEAM_AUDIO_MAX_S, 0.5)
 
 
 def test_seam_audio_reach_audio_stored_behind_its_video():

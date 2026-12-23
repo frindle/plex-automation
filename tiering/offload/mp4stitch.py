@@ -1745,9 +1745,10 @@ def seam_margins(reach_a, reach_b, rep):
     """(pre, post): seconds before the head seam and after the tail seam that the original's sound is not read in"""
     pre, post = max(2.0, reach_a + SEAM_AUDIO_PAD_S), max(0.5, reach_b + SEAM_AUDIO_PAD_S)
     rep["seam_audio"] = {"pre_s": round(pre, 3), "post_s": round(post, 3), "reach_a_s": round(reach_a, 3), "reach_b_s": round(reach_b, 3)}
-    if max(pre, post) > SEAM_AUDIO_MAX_S:
-        raise sx.OrigRefuse("audio is stored %.1f s from its video (before %.1f s, after %.1f s): the live path makes only 95 s before "
-                        "and 30 s after the gap local" % (max(reach_a, reach_b), reach_a, reach_b))
+    if max(pre, post) > SEAM_AUDIO_MAX_S:  # the live path makes only 95 s before and 30 s after the gap local
+        rep.setdefault("warnings", []).append("audio is stored up to %.1f s from its video: part of the sound the match reads is "
+                                              "missing" % max(reach_a, reach_b))
+        pre, post = min(pre, SEAM_AUDIO_MAX_S), min(post, SEAM_AUDIO_MAX_S)  # find_offset refuses a match it cannot trust
     return pre, post
 
 
