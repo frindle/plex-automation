@@ -3158,7 +3158,7 @@ def _spy_audio(monkeypatch):
     seen = []
 
     def fake(cmd, **kw):
-        seen.append((cmd, kw, bool(st._audio_tl.depth)))
+        seen.append((cmd, kw, bool(getattr(st._audio_tl, "depth", 0))))
         return subprocess.CompletedProcess(cmd, 0, b"\x00\x00" * 4, b"")
     monkeypatch.setattr(st.subprocess, "run", fake)
     monkeypatch.setattr(st.shutil, "which", lambda n: "/usr/bin/ionice")
