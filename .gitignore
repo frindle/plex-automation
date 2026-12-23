@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 data/
+!tiering/offload/tests/data/
 .memsearch/
 TODO.md
 .DS_Store
