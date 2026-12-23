@@ -17,7 +17,7 @@ static void qsvaq_map(const unsigned char *y, int w, int h, double s, int q, int
         double a = 0, a2 = 0, c = (double)(x1 - x0) * (y1 - y0);
         for (int r = y0; r < y1; r++)
             for (int x = x0; x < x1; x++) { double v = y[(size_t)r * w + x]; a += v; a2 += v * v; }
-        l[b] = log2(a2 / c - a * a / c + 1);
+        l[b] = log2(a2 / c - a * a / (c * c) + 1);
         sum += l[b];
     }
     for (int b = 0; b < nb; b++) {

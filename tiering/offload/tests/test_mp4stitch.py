@@ -844,7 +844,6 @@ def test_qsvenc_command_trellis_is_avc_only_and_absent_when_off(monkeypatch):
     monkeypatch.setenv("TIERING_QSV_AQ", "1.5")
     monkeypatch.setenv("TIERING_QSV_AQCLAMP", "4")
     assert m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None) == off + ["aq=1.5", "aqclamp=4"]
-    assert m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None) == m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None)[:-0 or None]
     assert not any(a.startswith("aq") for a in m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None))
 
 
