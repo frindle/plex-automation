@@ -2027,6 +2027,26 @@ def test_a_slow_rebuild_says_how_many_pieces_are_built(stub, caplog):
     assert any("pieces built" in x.getMessage() for x in caplog.records)
 
 
+def test_the_rebuild_logs_plan_laps_the_need_wait_and_each_piece(stub, caplog):
+    caplog.set_level("INFO", logger="tiering.livestitch")
+
+    def plan(a, rep, work):
+        rep["plan_laps"] = {"layout": 0.1, "audio": 2.5}
+        return _plan(a, rep, work)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, lambda remote=None, skip=(): (BytesReader(os.urandom(SIZE)), "/r/o.mkv"),
+                  encoder=("libx264", "veryfast"), plan=plan, build=_build)
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    msgs = [x.getMessage() for x in caplog.records]
+    assert any("planned in" in m and "layout 0.1 audio 2.5" in m for m in msgs)
+    assert any("stretch ready: need" in m and "missing when taken" in m for m in msgs)
+    assert any("piece 0: build" in m and "bytes" in m for m in msgs)
+
+
 # ---- the early pick (warm): at the second wrong read of a watched chunk, before any stretch
 
 def _until(cond, s=5.0):
