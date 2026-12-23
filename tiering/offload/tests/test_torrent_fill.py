@@ -3,7 +3,10 @@ twin while it will bring a chunk before the viewer reaches it (ops._fill_middle 
 
 import collections
 import errno
+import os
+import re
 import threading
+import types
 
 import pytest
 
@@ -521,3 +524,78 @@ def test_fill_loop_logs_progress_at_most_once_a_minute(tmp_path, monkeypatch, ca
     msgs = [r.getMessage() for r in caplog.records if "chunks done" in r.getMessage()]
     assert msgs and all("MB/s" in m and " of " in m for m in msgs)
     assert len(msgs) < 12  # 12 middle chunks: never one per chunk
+
+
+# ---- the fill file exists only while a fill may run (tierfs reads it as "a promote is running")
+
+def _fp(env):
+    return ops.fill_path(env.root / "manifests", ID)
+
+
+def test_no_seam_chunk_means_no_fill_file_at_the_head_tail_check(tmp_path, monkeypatch):
+    env = Env(tmp_path, size=60 * MIB)
+    assert env.offload().ok
+    seen = []
+    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: seen.append(os.path.exists(_fp(env))) or "")
+    assert env.promote(urgent=lambda: False).ok
+    assert seen == [False]
+
+
+def _disk_full(monkeypatch):
+    monkeypatch.setattr(ops, "_sleep", lambda d: None)
+    monkeypatch.setattr(ops.shutil, "disk_usage", lambda p: types.SimpleNamespace(total=10**12, free=0))
+
+
+def test_a_disk_full_stall_removes_the_fill_file_this_promote_made(tmp_path, monkeypatch):
+    env, head, rd = _seam_env(tmp_path)
+    _disk_full(monkeypatch)
+    r = env.promote(rd, urgent=lambda: False)
+    assert not r.ok and r.state == "promoting"
+    assert not os.path.exists(_fp(env))
+
+
+def test_a_disk_full_stall_leaves_a_fill_file_that_was_there(tmp_path, monkeypatch):
+    env, head, rd = _seam_env(tmp_path)
+    with open(_fp(env), "w") as f:
+        f.write(f"{head}\n")
+    _disk_full(monkeypatch)
+    assert not env.promote(rd, urgent=lambda: False).ok
+    assert os.path.exists(_fp(env)) and head in _lines(_fp(env))
+
+
+def test_a_stall_in_the_real_repair_removes_the_fill_file(tmp_path, monkeypatch):
+    from tiering.offload import restub
+    env, head, rd = _seam_env(tmp_path)
+    monkeypatch.setattr(ops, "_sleep", lambda d: None)
+    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: "head")
+    monkeypatch.setattr(restub, "rebuild_ends", lambda *a, **k: ("down", "remote down"))
+    r = env.promote(rd, urgent=lambda: False)
+    assert not r.ok and r.state == "promoting"
+    assert not os.path.exists(_fp(env))
+
+
+def test_a_damaged_head_is_rebuilt_by_the_real_restub_path(tmp_path):
+    env, head, rd = _seam_env(tmp_path)
+    with open(env.stub, "r+b") as f:
+        f.write(b"\x00" * 64)  # the stub's head no longer matches the manifest
+    rd = World(env.data, 0, 0, Hook())
+    r = env.promote(rd, urgent=lambda: False)
+    assert r.ok and env.read_lib() == env.data
+
+
+def test_progress_baseline_is_taken_after_the_seam_listing(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="tiering.offload")
+    env, head, rd = _seam_env(tmp_path)
+    monkeypatch.setattr(ops, "_list_seams_early", lambda *a: None)  # the listing is left to _fill_middle
+    t = [0.0]
+
+    def clock():
+        t[0] += 61.0
+        return t[0]
+    monkeypatch.setattr(ops, "_mono", clock)
+    assert env.promote(rd, urgent=lambda: True).ok
+    first = [r.getMessage() for r in caplog.records if "chunks done" in r.getMessage()][0]
+    m = re.search(r"(\d+) of \d+ chunks done, ([\d.]+) MB/s over the last (\d+) s", first)
+    n, rate, dt = int(m[1]), float(m[2]), int(m[3])
+    # the 2 seam chunks were listed before the baseline: only the fetched ones count as throughput
+    assert abs(rate * dt - (n - 2) * CS / 1e6) < 0.1 * dt

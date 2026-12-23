@@ -1742,6 +1742,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         # or make tierfs skip asking for the file
         if fill_has_failed(fpath):
             _drop_failed_lines(fpath)
+        made = not swapped and not os.path.exists(fpath)  # this promote makes the file: it removes it on an early exit
         if not swapped:  # a player read of a seam chunk must not wait for the head/tail check
             _list_seams_early(stub, fpath, row, head_len, size - tail_len, chunk_size, chunk_digests)
         # the stub's own head and tail must match the manifest before a whole-file fill is spent
@@ -1751,6 +1752,8 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         if bad:
             res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step)
             if res is not None:
+                if made:
+                    _rm(fpath)
                 return res
         # the chunks still to write must fit, with a margin (a full disk stops here): the
         # restore's 1 GiB, or 1% of the volume when that is smaller, so a small disk can still
@@ -1760,8 +1763,11 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         # no room is kept for a live rebuild here: most promotes never rebuild, and its replacement cache
         # keeps a piece only while the fill's remaining chunks and livestitch.WORK_MARGIN stay free
         if todo and du.free < todo * chunk_size + min(RESTORE_SPACE_MARGIN, du.total // 100):
-            return _stall_players(db, id, fpath, head_len, "promote_disk_full",
-                                  "not enough free space beside the stub to fill the middle", step)
+            res = _stall_players(db, id, fpath, head_len, "promote_disk_full",
+                                 "not enough free space beside the stub to fill the middle", step)
+            if made:  # no fill runs: a left file would slow tierfs's failing reads
+                _rm(fpath)
+            return res
         log.info("promote of %s: %.1f s from start to the fill", id[:8], time.monotonic() - t_promote)
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
@@ -2643,7 +2649,7 @@ def recheck_chunk(row, reader, offset, manifest_dir, pauses=(0.0,)) -> bool:
     return recheck_chunk_verdict(row, reader, offset, manifest_dir, pauses) == "right"
 
 
-def _list_seam_chunks(stub, ffd, row, start, end, chunk_size, digests, done) -> None:
+def _list_seam_chunks(stub, write, row, start, end, chunk_size, digests, done) -> None:
     """Chunks wholly inside a local seam (outside punch_range) were never punched: the stub's bytes
     are the chunk. Listed from the stub, not fetched, so a copy that lost them cannot fail the file
     (no rebuild can take a chunk with no punched bytes). Bytes that differ (a stretch's patch) are
@@ -2657,7 +2663,7 @@ def _list_seam_chunks(stub, ffd, row, start, end, chunk_size, digests, done) -> 
                 continue
             f.seek(off)
             if blake3.blake3(f.read(n)).digest() == digests[k]:
-                os.write(ffd, f"{off}\n".encode())
+                write(f"{off}\n".encode())
                 done.add(k)
 
 
@@ -2666,11 +2672,16 @@ def _list_seams_early(stub, fpath, row, start, end, chunk_size, digests):
     at once. Best effort: _fill_middle lists again and reports real errors."""
     ffd = None
     t0 = time.monotonic()
+
+    def write(b):  # the file appears with the first listed chunk: an empty one would slow failing reads
+        nonlocal ffd
+        if ffd is None:
+            ffd = os.open(fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        os.write(ffd, b)
     try:
         done = _read_fill(fpath, start, chunk_size, len(digests))
         n0 = len(done)
-        ffd = os.open(fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-        _list_seam_chunks(stub, ffd, row, start, end, chunk_size, digests, done)
+        _list_seam_chunks(stub, write, row, start, end, chunk_size, digests, done)
         if len(done) > n0:
             log.info("promote of %s: %d seam chunks listed early in %.1f s", row["id"][:8], len(done) - n0,
                      time.monotonic() - t0)
@@ -2700,7 +2711,6 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
     _drop_failed_lines(fpath)
     fd = ffd = pool = resc = sx = None
     t0 = _mono()
-    t_prog, n_prog = t0, len(done)
     marks: dict = {}  # "submit", "wrong": when the first fetch went out and the first read came back wrong
     abort = threading.Event()
     busy: dict = {}  # future -> chunk index, fetched by the pool, written here
@@ -2716,7 +2726,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             ls = None
         if ls is not None and _same_inode(fs, ls):
             raise OpsError("stub is the same inode as L; refusing to write into the library file")
-        _list_seam_chunks(stub, ffd, row, start, end, chunk_size, digests, done)
+        _list_seam_chunks(stub, lambda b: os.write(ffd, b), row, start, end, chunk_size, digests, done)
+        t_prog, n_prog = _mono(), len(done)  # after the listing: seam chunks are not throughput
         src = _Sources([row["remote_path"], row.get("twin_remote_path")])
         hedge_s = _env_s("TIERING_PROMOTE_HEDGE_S", DEFAULT_HEDGE_S) if len(src) > 1 else 0.0
         wide = _stream_fetches()
