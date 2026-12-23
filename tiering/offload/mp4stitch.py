@@ -86,6 +86,7 @@ XB_SEED_Q = _env("TIERING_QSV_SEED_Q", 0.6)  # as SEED_Q, for ExtBRC: its recode
 XB_START = _env("TIERING_QSV_START", 2, int)  # the first try starts this many QP under the model: only a BIG frame is recoded to its fill
 XB_REFINE = _env("TIERING_QSV_REFINE", 0, int)  # 1: the old refinement passes after a fit as well (ExtBRC already steers to XB_FILL)
 XB_CONT = _env("TIERING_QSV_EXTBRC_CONT", 1, int)  # the passes after the first, for frames over at 51 and their followers, run ExtBRC as well
+NAL_CAP = 1 << 30  # decoded pictures qsvenc holds for nal=: past this it exits 3 (nal= too many surfaces) and the GOP takes the spool
 XB_FAILS = 3  # ExtBRC calls that failed in a rebuild before the rest of it takes the old way
 
 
@@ -1189,6 +1190,69 @@ def _budget(S, j, slot):
     return max(1, slot - FILL_MIN[AVC] - 3 - (len(S.keep_ps) + 2 if j == 0 else 0))
 
 
+def _nal_plan(repl, rv, v, vfr, vt, cA, voff, rep):
+    """qsvenc can decode the replacement's own bitstream (nal=) only for an MP4 of H.264 that needs no filter, one size and rate with
+    ours: then a picture it decodes is the picture ffmpeg would hand it. (namespace, None) or (None, why)"""
+    if rv.get("codec_name") != "h264" or rv.get("pix_fmt") != "yuv420p":
+        return None, "replacement is %s %s" % (rv.get("codec_name"), rv.get("pix_fmt"))
+    if any(v.get(k) for k in ("pre_vf", "post_vf", "fit")) or v.get("fake_il") is not None:
+        return None, "replacement needs a filter"
+    if (int(rv.get("width") or 0), int(rv.get("height") or 0)) != (vt["w"], vt["h"]):
+        return None, "another size"
+    lay = None
+    try:
+        lay = Mp4Layout(repl)
+        rt = lay.tracks[lay.vtrack]
+        if rt["codec"] != AVC or rt["entries"] != 1 or not rt.get("private"):
+            raise ValueError("not one plain AVC track")
+        ts, n = lay.timescale, len(lay.cts)
+        order = sorted(range(n), key=lay.cts.__getitem__)
+        k0 = order[min(n - 1, bisect.bisect_left([lay.cts[k] for k in order], int((cA + voff) * ts)))]
+        rclk = _clock(repl, lay, k0)
+        d = (lay.dts[-1] - lay.dts[0]) / max(1, n - 1) / ts
+        if abs(1 / d - float(v["fps"])) > 1e-3 * float(v["fps"]):
+            raise ValueError("another frame rate")
+        cp = sx.parse_cp(AVC, rt["private"])
+        pos = [0] * n
+        for p, k in enumerate(order):
+            pos[k] = p
+    except Exception as e:  # noqa: BLE001  anything that is not a plain MP4: the spool path takes it
+        if lay:
+            lay.f.close()
+        return None, "%s: %s" % (type(e).__name__, str(e)[:100])
+    return SimpleNamespace(lay=lay, order=order, pos=pos, T=[lay.cts[k] / ts + rclk for k in order], ps=[x for x in cp["nals"] if x], nl=cp["nal_len"],
+                           lock=threading.Lock()), None
+
+
+def _cut_nal(S, g, path):
+    """(path, pictures decoded before the GOP's first, pictures it decodes in all) of an Annex B file made from the replacement's own
+    samples: from the IDR at or before the GOP's first picture to the one shown last, sets first. None: this GOP takes the spool path"""
+    R, n = S.nal, S.ivs[g]["e"] - S.ivs[g]["s"]
+    ss, fps = _gop_ss(S, g), float(S.v["fps"])
+    first = bisect.bisect_left(R.T, ss)
+    ot = sorted(S.orig.cts[i] for i in range(S.ivs[g]["s"], S.ivs[g]["e"]))
+    # picture k of the GOP is the replacement's picture first+k when the two shows it at the same time, to within half a frame
+    if first + n > len(R.T) or any(abs(R.T[first + k] - (c / S.orig.timescale + S.clk + S.voff)) > 0.5 / fps for k, c in enumerate(ot)):
+        return None
+    ks = R.order[first:first + n]
+    lo, hi = min(ks), max(ks) + 1
+    lay = R.lay
+    with R.lock:
+        start = next((i for i in reversed(lay.sync[:bisect.bisect_right(lay.sync, lo)]) if 5 in _nal_types(lay, i)), None)
+        if start is None:
+            return None
+        pre = sum(1 for k in range(start, hi) if R.pos[k] < first)
+        if (hi - start) * (S.v["w"] * S.v["h"] * 3 // 2) > NAL_CAP:
+            return None
+        with open(path, "wb") as f:
+            for x in R.ps:
+                f.write(b"\0\0\0\1" + x)
+            for i in range(start, hi):
+                for x in sx.split_nals(lay._read(lay.offs[i], lay.sizes[i]), R.nl):
+                    f.write(b"\0\0\0\1" + x)
+    return path, pre, hi - start
+
+
 def _skip_nal(ps, nals, w, h):
     """the slice of a picture of an AVC GOP made all-skip (stitch.h264_skip_slice); ps: the encode's sets"""
     if len(nals) != 1:
@@ -1249,6 +1313,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     qpf, es = base + ".qp", base + (".hevc" if codec == HEVC else ".264")
     bf, bps = _longest_run(ty), 2 if S.v["pix_fmt"] == "yuv420p10le" else 1
     gpu, qsv = S.gpu, getattr(S, "qsv", None)  # qsv: qsvenc's (bf, reorder) for the stretch
+    fsz0 = S.v["w"] * S.v["h"] * 3 // 2 * bps
     pyr = _qsv_mode(n, bf, [rank[i] for i in D]) if gpu and not qsv else None
     if gpu and not qsv and pyr is None:
         raise sx.ToolError("a frame order Quick Sync cannot make")  # the gate refuses these files: not reached
@@ -1257,7 +1322,18 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     pad, tight, pas = S.pad if S.share_x else None, False, -1
     snap, tries, nref = None, REFINE_PASSES if xb and not XB_REFINE else 0, 0  # a refinement pass: what the pass before it made, to go back to if a frame went over
     raw, fsz, off, held = None, 0, 0, 0  # qsvenc: the decoded GOP in a file, once; one too big to keep is decoded again each pass
-    if qsv and shared:  # a run's spool, decoded already (_encode_run); this GOP's pictures start at off
+    nalf, npic = None, 0
+    if xb and getattr(S, "nal", None) and not shared:  # qsvenc decodes the replacement's own samples: no spool, no ffmpeg
+        try:
+            got = _cut_nal(S, g, base + ".nal")
+        except (OSError, ValueError, IndexError, sx.ToolError):
+            got = None
+        if got:
+            nalf, off, npic = got
+            nf, pick = n, None
+    if nalf:
+        fsz, keep = 0, True
+    elif qsv and shared:  # a run's spool, decoded already (_encode_run); this GOP's pictures start at off
         raw, off = shared
         fsz, keep = S.v["w"] * S.v["h"] * 3 // 2 * bps, True
     elif qsv:
@@ -1270,7 +1346,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
             xp = False
             try:  # a refinement pass already has a fitting result in snap: a tool failing now must not lose it
                 if qsv:
-                    if not os.path.getsize(raw):
+                    if not nalf and not os.path.getsize(raw):
                         t1 = time.monotonic()
                         _spool(_dec_cmd(S, ss, nf, fps, pad, raw), raw, nf, fsz, base + ".err")
                         t_dec += time.monotonic() - t1
@@ -1281,8 +1357,8 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     with open(qpf, "w") as f:
                         f.writelines(rows)
                     t1 = time.monotonic()
-                    cmd = _qsvenc_cmd(S, qpf, es, *qsv, raw, fps)
-                    _run_one(_qsvenc_x(S, cmd) if xp else cmd, base + ".err")
+                    cmd = _qsvenc_cmd(S, qpf, es, *qsv, raw or "-", fps)
+                    _run_one(_qsvenc_x(S, cmd, nalf, npic) if xp else cmd, base + ".err")
                     t_enc += time.monotonic() - t1
                     if xp:  # the QPs the encoder ended on are the table from here on
                         fr = _read_fr(es + ".fr", n)
@@ -1290,7 +1366,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                             qp[rank[D[j]]] = fr[j][1]
                         recodes += sum(x[2] for x in fr)
                         xp_any = True
-                    if not keep:
+                    if not keep and raw:
                         open(raw, "w").close()
                 else:
                     if gpu:
@@ -1312,6 +1388,11 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     break
                 if not xp:
                     raise
+                if nalf:  # the decode in qsvenc failed or would hold too many pictures (exit 3): this GOP takes the spool path, ExtBRC still on
+                    nalf, off, keep = None, 0, nf * fsz0 <= SPOOL_KEEP
+                    raw, held = _spool_open(S, nf * fsz0, keep)
+                    pas -= 1
+                    continue
                 with S.lock:  # ExtBRC failed (the runtime, the decode, the sidecar): this GOP goes on at plain CQP, the rebuild too after XB_FAILS
                     S.xb_fail = getattr(S, "xb_fail", 0) + 1
                     S.extbrc_why = str(e)[:200]
@@ -1471,7 +1552,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     qp[r] = max(10, qp[r] + round(_qp_step(sizes[j], slot[j]) / 2))
             last = {j: sizes[j] for j in over}  # stuck: over again and no 3% smaller for the higher QP
     finally:
-        for x in (qpf, es, es + ".fr", base + ".err"):
+        for x in (qpf, es, es + ".fr", base + ".nal", base + ".err"):
             sx._rm_quiet(x)
         if raw and not shared:
             _spool_close(raw, held)
@@ -1500,7 +1581,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "refined": nref, "dropped": sizes.count(0), "skipped": len(dropped) - sizes.count(0), "grey": bool(grey),
                  "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3), "tight": tight,
                  "wall_s": round(time.monotonic() - t0, 1),
-                 "dec_s": round(t_dec, 1), "enc_s": round(t_enc, 1), "extbrc": int(xp_any), "recodes": recodes}
+                 "dec_s": round(t_dec, 1), "enc_s": round(t_enc, 1), "extbrc": int(xp_any), "recodes": recodes, "nal": int(bool(nalf))}
 
 
 def _share_ids(S, ps, pad=None):
@@ -1683,6 +1764,11 @@ def _plan(orig, a, rep, work):
         fts = [(frame_types(orig, list(range(x["s"], x["e"]))), x) for x in ivs]
         qsv = (max(_longest_run(ty) for (_r, ty), _x in fts),
                max(_reorder([rank[i] for i in range(x["s"], x["e"])]) for (rank, _t), x in fts))
+    nal = None
+    if qsv and EXTBRC != "off" and codec == AVC and pf == "yuv420p":
+        nal, why = _nal_plan(repl, rv, v, vfr, vt, cA, voff, rep)
+        if not nal:
+            rep["extbrc_why"] = "spool: " + why
     daud = mp4audio.donor_streams(orig.atracks, rstreams) if kept.hashes else {}
     for t in orig.atracks.values():  # sound of codecs mp4audio makes was punched with a hash each
         i0, i1 = bisect.bisect_left(t["offs"], a.at), bisect.bisect_left(t["offs"], a.to)
@@ -1691,7 +1777,7 @@ def _plan(orig, a, rep, work):
             t["clk"] = mp4audio.audio_clock(src, t, i)
     return SimpleNamespace(
         donor_audio=daud, voff_a=off, src=src, odur=orig.duration / ts + clk,
-        mp4=True, gpu=gpu, qsv=qsv, extbrc=bool(qsv) and EXTBRC != "off" and (EXTBRC == "on" or (codec == AVC and pf == "yuv420p")), floor51={}, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
+        mp4=True, gpu=gpu, qsv=qsv, extbrc=bool(qsv) and EXTBRC != "off" and (EXTBRC == "on" or (codec == AVC and pf == "yuv420p")), floor51={}, nal=nal, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
         chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
         preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, meta=meta, rpus=rpus,
@@ -1704,7 +1790,7 @@ def _plan(orig, a, rep, work):
 def _runs(S, gs):
     """gs in groups that share one decode: qsvenc names its pictures by index, so GOPs whose pictures follow one another at the
     stream's rate read one spool (an ffmpeg start-up and seek a GOP was most of the rebuild's CPU)"""
-    if not getattr(S, "qsv", None) or S.vfr:
+    if not getattr(S, "qsv", None) or S.vfr or getattr(S, "nal", None):  # nal=: each GOP decodes its own part of the replacement
         return [[g] for g in gs]
     fsz, fps, runs = S.v["w"] * S.v["h"] * 3 // 2 * (2 if S.v["pix_fmt"] == "yuv420p10le" else 1), float(S.v["fps"]), []
     for g in gs:
