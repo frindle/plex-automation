@@ -186,6 +186,7 @@ static void fill(mfxFrameSurface1 *s, const unsigned char *f) {
 }
 
 #ifndef QSVENC_NO_MAIN  /* the unit test includes this file for the fitting logic above */
+#define DEC_POOL 16  /* the decoder's own DPB and reorder surfaces (HEVC up to 16), on top of the pictures the list holds */
 #define NAL_CAP ((size_t)1 << 30)  /* decoded pictures held at once (from their first to their last use in the list): past 1 GiB exit 3, the caller uses src= */
 static void too_many(size_t frames) {
     fprintf(stderr, "qsvenc: nal= too many surfaces: %zu pictures held at once of %zu bytes exceed %zu MiB\n", frames, (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1), NAL_CAP >> 20);
@@ -314,7 +315,7 @@ int main(int argc, char **argv) {
             if (c > peak) peak = c;
             if (pic[j] >= 0 && last[pic[j]] == j) c--;
         }
-        if ((size_t)peak * fsz > NAL_CAP) too_many(peak);
+        if ((size_t)(peak + DEC_POOL) * fsz > NAL_CAP) too_many(peak + DEC_POOL);
     }
     struct stat sb;
     const unsigned char *raw = NULL;

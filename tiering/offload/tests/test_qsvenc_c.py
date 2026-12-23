@@ -117,3 +117,10 @@ def test_nal_streams_pictures_so_the_cap_is_on_what_is_held_at_once(qsvenc, tmp_
 
 def test_nal_header_check_reads_an_unreported_bit_depth_as_8():
     assert "(dp.mfx.FrameInfo.BitDepthLuma ? dp.mfx.FrameInfo.BitDepthLuma : 8) != depth" in SRC.read_text()
+
+
+def test_nal_cap_counts_the_decoders_own_pool(qsvenc, tmp_path):
+    # 340 held 1080p NV12 pictures are 1010 MiB: under 1 GiB alone, over it with the decoder's 16 surfaces
+    lst = "0 I 26 339\n" + "".join(f"{i} P 26 {339 - i}\n" for i in range(1, 340))
+    rc, err = _run(qsvenc, tmp_path, lst, "w=1920", "h=1080", "nal=" + str(tmp_path / "none.h264"))
+    assert rc == 3
