@@ -3618,3 +3618,13 @@ def test_find_offset_reports_its_reads_and_the_path_that_decided(monkeypatch):
     a = rep["align"]
     assert abs(off - 1.25) < 0.002 and a["path"] == "quick" and a["window_s"] == st.QUICK_ALIGN_S
     assert len(a["reads"]) == 4 and {r[0] for r in a["reads"]} == {"orig", "donor"}
+
+
+def test_a_cue_pair_with_no_time_between_is_refused(tmp_path, monkeypatch):
+    p = tmp_path / "o.mkv"
+    p.write_bytes(b"\x1a\x45\xdf\xa3" + bytes(28))
+    vt = {"number": 1, "type": 1, "codec": "V_MPEG4/ISO/AVC", "w": 1920}
+    cues = [(1000, 100), (1000, 900)]  # two video cues at one time, in different clusters
+    monkeypatch.setattr(st, "open_layout", lambda path: SimpleNamespace(scale=1_000_000, tracks={1: vt}, vcues=lambda: cues))
+    with pytest.raises(st.OrigRefuse):
+        st.plan(SimpleNamespace(orig=str(p), at=100, to=900), {}, str(tmp_path))

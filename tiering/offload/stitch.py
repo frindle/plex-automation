@@ -811,7 +811,7 @@ class MkvLayout:
             buf = self._read(ps, n)
             for e, a, b in children(buf):
                 if e == TSCALE:
-                    self.scale = _u(buf[a:b])
+                    self.scale = _u(buf[a:b]) or 1_000_000  # 0 is invalid: the default, as ffmpeg reads it
                 elif e == DURATION:
                     self.duration = _f(buf[a:b])
         if TRACKS in found:
@@ -5606,7 +5606,7 @@ def plan(a, rep, work):
         ca, cb = find_cue(vcues, tk(a.t0)), find_cue(vcues, tk(a.t0 + a.len))
         if cb:  # an end whose picture cannot be joined (open GOP) moves on to a cue whose picture can
             cb = next((c for c in vcues if cb[0] <= c[0] <= cb[0] + tk(JOIN_CAP_S) and not join_why(orig, c[1])), cb)
-    if not ca or not cb or cb[1] <= ca[1]:
+    if not ca or not cb or cb[1] <= ca[1] or cb[0] <= ca[0]:  # cues at one time: a gap of no length, divided by below
         raise OrigRefuse("no video cue pair around the requested gap")
     A, B = ca[1], cb[1]
     gap_s = secs(cb[0] - ca[0])
