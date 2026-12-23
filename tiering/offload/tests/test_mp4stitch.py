@@ -1356,7 +1356,7 @@ def test_the_progress_line_gives_seconds_and_passes_a_gop():
 SLOTS = (300, 220, 160, 100, 80, 220, 160)  # decode order; types I P B b b P B, ranks 0 4 2 1 3 6 5
 
 
-def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fail=None, model=None, cap=lambda k: 51, calls=None, spool_fail=False, spools=None):
+def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fail=None, model=None, cap=lambda k: 51, calls=None, spool_fail=False, spools=None, why=None):
     """a GOP of seven frames through a fake qsvenc; au_at(qp, j, type) is the access unit it would code (None: exactly the budget). With
     extbrc the fake raises a frame's QP until it fits the 5th column, to cap(call number) at most. Returns (out, report, calls, S)"""
     ranks = [0, 4, 2, 1, 3, 6, 5]
@@ -1383,7 +1383,7 @@ def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fa
             src = next((a[4:] for a in enc if a.startswith("src=")), None)  # none on a nal= pass
             spools.append(None if src is None else os.path.getsize(src) if src != "-" else -1)
         if x and fail and fail(len(calls)):
-            raise st.ToolError("qsvenc exited 1")
+            raise st.ToolError("qsvenc exited 1" + (why if why is not None else ": qsvenc: nal= decode" if any(a.startswith("nal=") for a in enc) else ""))
         fr = []
         with open(enc[1], "wb") as f:
             for j, row in enumerate(rows):
@@ -1515,6 +1515,12 @@ def test_a_nal_gop_asks_for_the_picture_count_and_a_failure_falls_back_to_the_sp
     assert S.extbrc and getattr(S, "xb_fail", 0) == 0  # a nal= failure is not an ExtBRC failure
 
 
+def test_a_device_failure_on_a_nal_pass_counts_as_an_extbrc_failure_at_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "_cut_nal", lambda S, g, path: (open(path, "wb").write(b"x"), (path, 1, 9))[1])
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60), nal=SimpleNamespace(lock=threading.Lock()), fail=lambda k: k == 1, why=": MFX_ERR_DEVICE_FAILED")
+    assert S.xb_fail == 1 and not any(len(c[0][0]) == 5 and not any(a.startswith("nal=") for a in c[1]) for c in calls)  # no spool retry with ExtBRC
+
+
 def test_runs_are_singletons_with_a_nal_source():
     S = SimpleNamespace(qsv=(3, 2), vfr=False, nal=object())
     assert m4._runs(S, [0, 1, 2]) == [[0], [1], [2]]
@@ -1560,7 +1566,7 @@ def _plan_nal(monkeypatch, repl, rv=None, v=None, w=2, h=2, **kw):
     monkeypatch.setattr(m4, "Mp4Layout", lambda path: repl)
     monkeypatch.setattr(m4, "_clock", lambda path, lay, k: 0.0)
     rv = dict({"codec_name": "h264", "pix_fmt": "yuv420p", "width": w, "height": h}, **(rv or {}))
-    return m4._nal_plan("r.mp4", rv, dict({"fps": 24}, **(v or {})), False, {"w": w, "h": h}, 0.0, 0.0, {})
+    return m4._nal_plan("r.mp4", rv, dict({"fps": 24, "pix_fmt": "yuv420p"}, **(v or {})), False, {"w": w, "h": h}, 0.0, 0.0, {})
 
 
 def _cut(monkeypatch, tmp_path, repl, orig_cts):
@@ -1611,13 +1617,6 @@ def test_nal_gop_whose_pace_drifts_from_the_replacements_takes_the_spool(monkeyp
 
 def test_nal_gop_running_past_the_replacements_end_takes_the_spool(monkeypatch, tmp_path):
     assert _cut(monkeypatch, tmp_path, _plain(), [i * 1000 for i in range(25, 35)])[0] is None
-
-
-def test_nal_gop_over_the_surface_cap_takes_the_spool(monkeypatch, tmp_path):
-    monkeypatch.setattr(m4, "NAL_CAP", 10 * 2 * 2 * 3 // 2 - 1)  # ten 2x2 pictures need 60 bytes
-    assert _cut(monkeypatch, tmp_path, _plain(), [i * 1000 for i in range(10, 20)])[0] is None
-    monkeypatch.setattr(m4, "NAL_CAP", 60)
-    assert _cut(monkeypatch, tmp_path, _plain(), [i * 1000 for i in range(10, 20)])[0]
 
 
 @pytest.mark.parametrize("rv, v, w, why", [

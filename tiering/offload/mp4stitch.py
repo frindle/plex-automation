@@ -1258,7 +1258,7 @@ def _cut_nal(S, g, path):
                 f.write(b"\0\0\0\1" + x)
             for i in range(start, hi):
                 for x in sx.split_nals(lay._read(lay.offs[i], lay.sizes[i]), R.nl):
-                    if R.codec != HEVC or (x[0] >> 1) & 63 < 41:  # HEVC: the donor's RPU and other unspecified NAL units are not for the decoder
+                    if R.codec != HEVC or ((x[0] >> 1) & 63 < 41:  # HEVC: the donor's RPU and other unspecified NAL units are not for the decoder
                         f.write(b"\0\0\0\1" + x)
     return path, pre, hi - start
 
@@ -1405,7 +1405,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     break
                 if not xp:
                     raise
-                if nalf:  # the decode in qsvenc failed or would hold too many pictures (exit 3): this GOP takes the spool path, ExtBRC still on
+                if nalf and ("nal=" in str(e) or "exited 3" in str(e)):  # the decode in qsvenc failed or would hold too many pictures (exit 3): this GOP takes the spool path, ExtBRC still on; any other failure counts at once
                     nalf, off, fsz, keep = None, 0, fsz0, nf * fsz0 <= SPOOL_KEEP  # fsz was 0: the spool's size check needs the real picture size
                     raw, held = _spool_open(S, nf * fsz0, keep)
                     pas -= 1
