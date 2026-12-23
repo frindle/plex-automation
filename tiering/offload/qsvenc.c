@@ -1,7 +1,8 @@
 /* qsvenc: one IDR GOP on Intel Quick Sync (oneVPL, VA-API) with every picture's type and QP forced.
  *
  *   qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=/dev/dri/renderD128 bf=N reorder=N
- *          [fps=N:D sar=N:D prim=N trc=N matrix=N range=0|1]
+ *          [fps=N:D sar=N:D prim=N trc=N matrix=N range=0|1 trellis=0|1 tu=1..7]
+ *          [extbrc=1 fill=F recodes=N nal=<Annex-B file>]   (src= is then not needed when nal= is given)
  *
  * src:   decoded pictures, NV12 (8-bit) or P010 (HEVC Main 10) back to back, w x h each, as ffmpeg's rawvideo writes
  *        them: no conversion on the way in, and any picture can be read by any number of passes.
@@ -11,6 +12,23 @@
  *        qpfile scale): for 10-bit the API counts from -12, so 12 is added here. The src picture is the one that
  *        rank shows: frozen and repeated pictures name the same one, so no caller touches a pixel.
  * out:   the Annex-B stream, one access unit per picture, in the list's order.
+ * trellis: AVC only: trellis quantisation on every frame type; the runtime's answer is printed (it may keep it off).
+ * tu:    TargetUsage 1 (best quality) to 7; unset: 4 (balanced), as always.
+ *
+ * extbrc=1: one pass fits every frame to its byte budget. The list gets a 5th column, the frame's budget in the encoder's
+ *        CodedFrameSize terms, and the 3rd column becomes the START QP. The encoder runs VBR with the external BRC
+ *        callbacks (the runtime then drives the hardware at plain CQP with the QpY we return, so nothing else moves the
+ *        QP) and recodes a frame inside the pass: over budget -> BIG_FRAME with a higher QP, taken from the frame's own
+ *        QP -> size attempts (deterministic: the same QP gives the same size); after a BIG, a size under fill= of the
+ *        budget (default 0.85) -> one SMALL_FRAME with a lower QP, while the runtime still honours it. recodes= caps
+ *        them per frame (default 6). The runtime ships the LAST attempt, so a probe never ends on an unknown QP: a
+ *        lower QP is only tried between the highest QP known over and this one, and an over attempt after a fit is
+ *        known goes back to that fit. At QP 51 a frame is accepted over (a BIG there becomes a panic skip). A frame
+ *        left over budget does not fail the run: the sidecar says so and the caller falls back for it. AVC, 8-bit.
+ * <out>.fr (extbrc=1): a line per frame in list order: <index> <CodedFrameSize> <QP> <recodes> <over 0|1>, the attempt
+ *        the bitstream holds.
+ * nal=:  the source is an Annex-B AVC stream the encoder's own session decodes into video memory (no spool, no copy);
+ *        list src n is the n-th decoded picture in display order (what ffmpeg's rawvideo spool numbers), -1 flat grey.
  *
  * The encoder runs in EncodedOrder: it reorders nothing and takes each picture's type from us, so any decode
  * order the list gives comes out.
@@ -24,6 +42,7 @@
  * counts come from Data.FrameOrder (the display rank), so the decoder shows the list's ranks in order. mp4stitch
  * reads the SPS and the order counts back (_order_why) and refuses a stream that says otherwise. */
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -59,6 +78,77 @@ static void need(const char *what, mfxStatus s) { if (s < 0) die(what, s); }
 
 static int W, H, depth = 8;
 
+/* ---- extbrc: per-frame fitting inside one encode pass ---- */
+enum { BR_OK, BR_BIG, BR_SMALL };
+#define NATT 16
+typedef struct { int budget, qp, na, aq[NATT], as[NATT], nrec, big, small, over, size, fqp; } Fr;
+static Fr *fr;
+static int fr_n, fr_cap = 6, fr_glitch;
+static double fr_fill = 0.85;
+
+/* the step in ln(size) per QP from the two attempts nearest to qp (different QPs), else AVC's 2^(1/6) */
+static double slope(const Fr *f) {
+    int a = -1, b = -1;
+    for (int i = 0; i < f->na; i++) {
+        if (f->aq[i] == f->qp) a = i;
+    }
+    for (int i = 0; a >= 0 && i < f->na; i++)
+        if (f->aq[i] != f->qp && (b < 0 || abs(f->aq[i] - f->qp) < abs(f->aq[b] - f->qp))) b = i;
+    double d = 0.1155;
+    if (a >= 0 && b >= 0 && f->as[a] > 0 && f->as[b] > 0) d = (log(f->as[b]) - log(f->as[a])) / (f->aq[a] - f->aq[b]);
+    return d < 0.04 ? 0.04 : d > 0.3 ? 0.3 : d;
+}
+
+/* one finished attempt of frame f at f->qp: BR_OK, or BR_BIG / BR_SMALL with the next QP in *nq. f->size, fqp and over
+ * always describe this attempt: if the runtime does not recode after a BIG or SMALL, it is the one it ships */
+static int brc_decide(Fr *f, int size, int nrec, int *nq) {
+    int fit = 99, maxover = 0;
+    if (f->na < NATT) { f->aq[f->na] = f->qp; f->as[f->na++] = size; }
+    f->size = size; f->fqp = f->qp; f->nrec = nrec;
+    for (int i = 0; i < f->na; i++) {
+        if (f->as[i] > f->budget) { if (f->aq[i] > maxover) maxover = f->aq[i]; }
+        else if (f->aq[i] < fit) fit = f->aq[i];
+    }
+    f->over = size > f->budget;
+    if (f->over) {
+        if (f->qp >= 51 || f->na >= NATT || (nrec >= fr_cap && fit == 99)) return BR_OK;  /* never a BIG at 51: the runtime skips the frame */
+        int left = fr_cap - nrec, d = (int)ceil(log((double)size / (f->budget * 0.97)) / slope(f));
+        if (left <= 1 && fit == 99) d += 2;  /* the last try: lean to fitting */
+        *nq = f->qp + (d < 1 ? 1 : d);
+        if (fit != 99 && (fit <= f->qp || *nq > fit || left <= 1)) *nq = fit;  /* a known fit, never an unknown QP at the end */
+        if (*nq > 51) *nq = 51;
+        f->big = 1;
+        return BR_BIG;
+    }
+    if (f->big && !f->small && nrec <= 2 && nrec < fr_cap && size < fr_fill * f->budget && f->qp > 1) {  /* SMALL: the runtime recodes it while m_repack <= 2 */
+        int d = (int)floor(log(f->budget * 0.97 / size) / slope(f));
+        *nq = f->qp - (d < 1 ? 1 : d);
+        if (*nq <= maxover) *nq = maxover + 1;  /* at or below a QP known over is a wasted, risky probe */
+        if (*nq < f->qp) { f->small = 1; return BR_SMALL; }
+    }
+    return BR_OK;
+}
+static mfxStatus nop_init(mfxHDL p, mfxVideoParam *par) { (void)p; (void)par; return MFX_ERR_NONE; }
+static mfxStatus nop_close(mfxHDL p) { (void)p; return MFX_ERR_NONE; }
+static mfxStatus brc_ctrl(mfxHDL p, mfxBRCFrameParam *par, mfxBRCFrameCtrl *ctrl) {
+    (void)p;
+    memset(ctrl, 0, sizeof *ctrl);
+    if (par->EncodedOrder >= (mfxU32)fr_n) { fr_glitch = 1; return MFX_ERR_NONE; }  /* EncodedOrder is the list index: one GOP a process */
+    ctrl->QpY = fr[par->EncodedOrder].qp;
+    return MFX_ERR_NONE;
+}
+static mfxStatus brc_update(mfxHDL p, mfxBRCFrameParam *par, mfxBRCFrameCtrl *ctrl, mfxBRCFrameStatus *st) {
+    int nq = 0;
+    (void)p; (void)ctrl;
+    memset(st, 0, sizeof *st);
+    if (par->EncodedOrder >= (mfxU32)fr_n) { fr_glitch = 1; return MFX_ERR_NONE; }
+    Fr *f = &fr[par->EncodedOrder];
+    int r = brc_decide(f, (int)par->CodedFrameSize, par->NumRecode, &nq);
+    st->BRCStatus = r == BR_BIG ? MFX_BRC_BIG_FRAME : r == BR_SMALL ? MFX_BRC_SMALL_FRAME : MFX_BRC_OK;
+    if (r != BR_OK) f->qp = nq;
+    return MFX_ERR_NONE;
+}
+
 /* one NV12 or P010 picture (f; NULL: flat grey) into a mapped surface, edges repeated out to the coded size. The
  * source already has the surface's layout, so rows are copied whole. */
 static void fill(mfxFrameSurface1 *s, const unsigned char *f) {
@@ -81,19 +171,72 @@ static void fill(mfxFrameSurface1 *s, const unsigned char *f) {
     }
 }
 
+#ifndef QSVENC_NO_MAIN  /* the unit test includes this file for the fitting logic above */
+/* the Annex-B stream at path decoded into video memory, every picture held (never released: the encoder reads them
+ * in place, any number of times); display order, as the decoder emits it. Returns the count */
+static int decode_nal(mfxSession ses, const char *path, mfxFrameSurface1 ***out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) die("cannot open nal=", 0);
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char *data = len > 0 ? malloc(len) : NULL;
+    if (!data || fread(data, 1, len, f) != (size_t)len) die("cannot read nal=", 0);
+    fclose(f);
+    mfxBitstream ib = {.Data = data, .DataLength = len, .MaxLength = len};
+    mfxVideoParam dp = {.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY};
+    dp.mfx.CodecId = MFX_CODEC_AVC;
+    need("nal= DecodeHeader", MFXVideoDECODE_DecodeHeader(ses, &ib, &dp));
+    if (dp.mfx.FrameInfo.CropW != W || dp.mfx.FrameInfo.CropH != H || dp.mfx.FrameInfo.FourCC != MFX_FOURCC_NV12 ||
+        dp.mfx.FrameInfo.BitDepthLuma > 8) die("nal= is not 8-bit NV12 at w= x h=", 0);
+    dp.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY;
+    dp.AsyncDepth = 1;
+    need("nal= DecodeInit", MFXVideoDECODE_Init(ses, &dp));
+    int nd = 0, cap = 128, drain = 0;
+    mfxFrameSurface1 **d = malloc(cap * sizeof *d);
+    if (!d) die("alloc", 0);
+    for (;;) {
+        mfxFrameSurface1 *o = NULL;
+        mfxSyncPoint sp = NULL;
+        mfxStatus st = MFXVideoDECODE_DecodeFrameAsync(ses, drain ? NULL : &ib, NULL, &o, &sp);
+        if (st == MFX_WRN_DEVICE_BUSY) { usleep(1000); continue; }
+        if (st == MFX_ERR_MORE_DATA) { if (drain) break; drain = 1; continue; }
+        if (st == MFX_ERR_MORE_SURFACE || st == MFX_WRN_VIDEO_PARAM_CHANGED) continue;
+        need("nal= decode", st);
+        if (sp && o) {
+            do st = MFXVideoCORE_SyncOperation(ses, sp, 60000); while (st == MFX_WRN_IN_EXECUTION);
+            need("nal= decode sync", st);
+            if (nd == cap && !(d = realloc(d, (cap *= 2) * sizeof *d))) die("alloc", 0);
+            d[nd++] = o;
+        }
+    }
+    free(data);
+    if (!nd) die("nal= decoded no picture", 0);
+    *out = d;
+    return nd;
+}
+
 int main(int argc, char **argv) {
-    static int rank[MAXF], qp[MAXF], pic[MAXF];
+    static int rank[MAXF], qp[MAXF], pic[MAXF], bud[MAXF], dlen[MAXF];
     static char type[MAXF], seen[MAXF];
     static mfxEncodeCtrl ctl[MAXF];
-    int n = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0;
+    int n = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0, extbrc = 0, trellis = 0, tu = 0;
     const char *dev = "/dev/dri/renderD128";
-    const char *srcf = NULL;
-    if (argc < 3) die("usage: qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=<render node> bf=N reorder=N [fps=N:D sar=N:D prim= trc= matrix= range=]", 0);
+    const char *srcf = NULL, *nalf = NULL;
+    mfxFrameSurface1 **dec = NULL;
+    int ndec = 0;
+    if (argc < 3) die("usage: qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=<render node> bf=N reorder=N [fps=N:D sar=N:D prim= trc= matrix= range= trellis= tu= extbrc= fill= recodes= nal=]", 0);
     for (int i = 3; i < argc; i++) {
         char *v = strchr(argv[i], '=');
         if (!v) die("arguments are key=value", 0);
         *v++ = 0;
         if (!strcmp(argv[i], "src")) srcf = v;
+        else if (!strcmp(argv[i], "nal")) nalf = v;
+        else if (!strcmp(argv[i], "extbrc")) extbrc = atoi(v) != 0;
+        else if (!strcmp(argv[i], "fill")) fr_fill = atof(v);
+        else if (!strcmp(argv[i], "recodes")) fr_cap = atoi(v) < 0 ? 0 : atoi(v) > 12 ? 12 : atoi(v);
+        else if (!strcmp(argv[i], "trellis")) trellis = atoi(v) != 0;
+        else if (!strcmp(argv[i], "tu")) tu = atoi(v);
         else if (!strcmp(argv[i], "w")) W = atoi(v);
         else if (!strcmp(argv[i], "h")) H = atoi(v);
         else if (!strcmp(argv[i], "depth")) depth = atoi(v);
@@ -113,6 +256,12 @@ int main(int argc, char **argv) {
     if (!fl) die("cannot open the frame list", 0);
     while (n < MAXF && fscanf(fl, "%d %c %d %d", &rank[n], &type[n], &qp[n], &pic[n]) == 4) {
         if (rank[n] < 0 || rank[n] >= MAXF || pic[n] < -1 || !strchr("IiPBb", type[n])) die("bad frame list line", 0);
+        if (extbrc) {  /* the 5th column, on the same line */
+            int c;
+            while ((c = getc(fl)) == ' ' || c == '\t') ;
+            ungetc(c, fl);
+            if (fscanf(fl, "%d", &bud[n]) != 1 || bud[n] < 1) die("extbrc=1 needs a byte budget in the 5th column of every list line", 0);
+        }
         n++;
     }
     fclose(fl);
@@ -121,15 +270,19 @@ int main(int argc, char **argv) {
         if (rank[j] >= n || seen[rank[j]]++) die("the frame list's ranks are not 0..n-1 once each", 0);
     }
 
-    if (!srcf || W < 16 || H < 16 || W % 2 || H % 2 || (depth != 8 && depth != 10) || (depth == 10 && !hevc)) die("unsupported picture", 0);
+    if (extbrc && (hevc || depth != 8)) die("extbrc=1 is AVC 8-bit only", 0);
+    if ((!srcf == !nalf) || W < 16 || H < 16 || W % 2 || H % 2 || (depth != 8 && depth != 10) || (depth == 10 && !hevc)) die("unsupported picture", 0);
     size_t fsz = (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1);
     struct stat sb;
-    int fdr = open(srcf, O_RDONLY);
-    if (fdr < 0 || fstat(fdr, &sb) || sb.st_size < (off_t)fsz) die("cannot read the source pictures", 0);
-    const unsigned char *raw = mmap(NULL, sb.st_size, PROT_READ, MAP_PRIVATE, fdr, 0);
-    if (raw == MAP_FAILED) die("cannot map the source pictures", 0);
-    for (int j = 0; j < n; j++)
-        if ((size_t)(pic[j] + 1) * fsz > (size_t)sb.st_size) die("the frame list names a picture past the source's end", 0);
+    const unsigned char *raw = NULL;
+    if (srcf) {
+        int fdr = open(srcf, O_RDONLY);
+        if (fdr < 0 || fstat(fdr, &sb) || sb.st_size < (off_t)fsz) die("cannot read the source pictures", 0);
+        raw = mmap(NULL, sb.st_size, PROT_READ, MAP_PRIVATE, fdr, 0);
+        if (raw == MAP_FAILED) die("cannot map the source pictures", 0);
+        for (int j = 0; j < n; j++)
+            if ((size_t)(pic[j] + 1) * fsz > (size_t)sb.st_size) die("the frame list names a picture past the source's end", 0);
+    }
 
     mfxLoader ld = MFXLoad();
     mfxConfig cfg = ld ? MFXCreateConfig(ld) : NULL;
@@ -142,6 +295,11 @@ int main(int argc, char **argv) {
     VADisplay dpy = fdv < 0 ? NULL : vaGetDisplayDRM(fdv);
     if (!dpy || vaInitialize(dpy, &maj, &min) != VA_STATUS_SUCCESS) die("cannot open the render node with VA-API", 0);
     need("SetHandle", MFXVideoCORE_SetHandle(ses, MFX_HANDLE_VA_DISPLAY, dpy));
+    if (nalf) {
+        ndec = decode_nal(ses, nalf, &dec);
+        for (int j = 0; j < n; j++)
+            if (pic[j] >= ndec) die("the frame list names a picture past the nal= stream's end", 0);
+    }
 
     /* the runtime's SPS reorder depth must reach ours (see the top): without a pyramid it writes 1, with one the
      * bit length of GopRefDist - 1 (HEVC) or its ceil(log2) (AVC); GopRefDist 2^(reorder-1) + 2 gives reorder in both */
@@ -150,18 +308,28 @@ int main(int argc, char **argv) {
     if (reorder && dist < 2) dist = 2;
     mfxExtCodingOption co = {.Header = {MFX_EXTBUFF_CODING_OPTION, sizeof co}, .PicTimingSEI = MFX_CODINGOPTION_OFF,
                              .AUDelimiter = MFX_CODINGOPTION_OFF, .VuiNalHrdParameters = MFX_CODINGOPTION_OFF};
-    mfxExtCodingOption2 co2 = {.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof co2}, .BRefType = pyr ? MFX_B_REF_PYRAMID : MFX_B_REF_OFF};
+    mfxExtCodingOption2 co2 = {.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof co2}, .BRefType = pyr ? MFX_B_REF_PYRAMID : MFX_B_REF_OFF,
+                             .ExtBRC = extbrc ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_UNKNOWN};
+    if (trellis && !hevc) co2.Trellis = MFX_TRELLIS_I | MFX_TRELLIS_P | MFX_TRELLIS_B;
     mfxExtCodingOption3 co3 = {.Header = {MFX_EXTBUFF_CODING_OPTION3, sizeof co3}, .EnableQPOffset = MFX_CODINGOPTION_OFF};  /* our QP, not the pyramid's */
     mfxExtVideoSignalInfo vsi = {.Header = {MFX_EXTBUFF_VIDEO_SIGNAL_INFO, sizeof vsi}, .VideoFormat = 5, .VideoFullRange = col[3] > 0,
                                  .ColourDescriptionPresent = 1, .ColourPrimaries = col[0], .TransferCharacteristics = col[1], .MatrixCoefficients = col[2]};
-    mfxExtBuffer *ext[4] = {&co.Header, &co2.Header, &co3.Header, &vsi.Header};
-    mfxVideoParam par = {.AsyncDepth = 1, .IOPattern = MFX_IOPATTERN_IN_SYSTEM_MEMORY, .ExtParam = ext,
-                         .NumExtParam = col[0] != 2 || col[1] != 2 || col[2] != 2 || col[3] >= 0 ? 4 : 3};
+    mfxExtBRC xbrc = {.Header = {MFX_EXTBUFF_BRC, sizeof xbrc}, .pthis = &fr_n, .Init = nop_init, .Reset = nop_init, .Close = nop_close,
+                      .GetFrameCtrl = brc_ctrl, .Update = brc_update};
+    mfxExtBuffer *ext[5] = {&co.Header, &co2.Header, &co3.Header, &vsi.Header, &xbrc.Header};
+    int vsin = col[0] != 2 || col[1] != 2 || col[2] != 2 || col[3] >= 0;
+    if (extbrc && !vsin) ext[3] = &xbrc.Header;
+    mfxVideoParam par = {.AsyncDepth = 1, .IOPattern = nalf ? MFX_IOPATTERN_IN_VIDEO_MEMORY : MFX_IOPATTERN_IN_SYSTEM_MEMORY, .ExtParam = ext,
+                         .NumExtParam = 3 + vsin + extbrc};
     par.mfx.CodecId = hevc ? MFX_CODEC_HEVC : MFX_CODEC_AVC;
     par.mfx.CodecProfile = hevc ? (depth == 10 ? MFX_PROFILE_HEVC_MAIN10 : MFX_PROFILE_HEVC_MAIN) : MFX_PROFILE_AVC_HIGH;
-    par.mfx.TargetUsage = MFX_TARGETUSAGE_BALANCED;
-    par.mfx.RateControlMethod = MFX_RATECONTROL_CQP;
-    par.mfx.QPI = par.mfx.QPP = par.mfx.QPB = 26 + (depth - 8) * 6;
+    par.mfx.TargetUsage = tu >= 1 && tu <= 7 ? tu : MFX_TARGETUSAGE_BALANCED;
+    par.mfx.RateControlMethod = extbrc ? MFX_RATECONTROL_VBR : MFX_RATECONTROL_CQP;
+    if (extbrc) {  /* the numbers are the runtime's HRD and never steer: ExtBRC sets every QP; room for any frame */
+        par.mfx.TargetKbps = par.mfx.MaxKbps = 60000;
+        par.mfx.BufferSizeInKB = 8000;
+        par.mfx.InitialDelayInKB = 4000;
+    } else par.mfx.QPI = par.mfx.QPP = par.mfx.QPB = 26 + (depth - 8) * 6;
     par.mfx.GopPicSize = 0xffff;  /* never an I of its own: the types are ours */
     par.mfx.GopRefDist = dist;
     par.mfx.IdrInterval = hevc;   /* HEVC: every I an IDR */
@@ -184,10 +352,18 @@ int main(int argc, char **argv) {
         if (st >= 0) { MFXVideoENCODE_Close(ses); st = MFX_ERR_UNSUPPORTED; }
     }
     need("Init", st);
-    mfxVideoParam got = {0};
+    /* GetVideoParam fills only the ext buffers attached to it: the readback shows what the runtime kept */
+    mfxExtCodingOption2 gco2 = {.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof gco2}};
+    mfxExtBuffer *gext[1] = {&gco2.Header};
+    mfxVideoParam got = {.ExtParam = gext, .NumExtParam = 1};
     need("GetVideoParam", MFXVideoENCODE_GetVideoParam(ses, &got));
-    fprintf(stderr, "qsvenc: low power %s, GopRefDist %d, NumRefFrame %d, pyramid %d\n",
+    fprintf(stderr, "qsvenc: low power %s, GopRefDist %d, NumRefFrame %d, pyramid %d",
             got.mfx.LowPower == MFX_CODINGOPTION_ON ? "on" : "off", got.mfx.GopRefDist, got.mfx.NumRefFrame, pyr);
+    if (trellis) fprintf(stderr, ", trellis %d", (int)gco2.Trellis);
+    if (tu) fprintf(stderr, ", tu %d", (int)got.mfx.TargetUsage);
+    if (extbrc) fprintf(stderr, ", extbrc %s", gco2.ExtBRC == MFX_CODINGOPTION_ON ? "on" : "off");
+    fputc('\n', stderr);
+    if (extbrc && gco2.ExtBRC != MFX_CODINGOPTION_ON) die("the runtime did not keep ExtBRC", 0);
     mfxBitstream bs = {0};
     bs.MaxLength = (mfxU32)got.mfx.BufferSizeInKB * 1000 * (got.mfx.BRCParamMultiplier ? got.mfx.BRCParamMultiplier : 1);
     if (bs.MaxLength < fsz) bs.MaxLength = fsz;  /* no picture codes to more than its raw size plus headers */
@@ -195,13 +371,25 @@ int main(int argc, char **argv) {
     FILE *fo = fopen(argv[2], "wb");
     if (!fo) die("cannot open the output", 0);
 
+    mfxFrameSurface1 *grey = NULL;
+    if (extbrc) {
+        if (!(fr = calloc(n, sizeof *fr))) die("alloc", 0);
+        fr_n = n;
+        for (int j = 0; j < n; j++) fr[j].budget = bud[j], fr[j].qp = qp[j] < 1 ? 1 : qp[j] > 51 ? 51 : qp[j];
+    }
     for (int j = 0; j <= n; j++) {  /* j == n: drain */
         mfxFrameSurface1 *s = NULL;
+        int own = 1;  /* a surface of ours to release: not a held decoded picture or the grey one */
         if (j < n) {
-            need("GetSurfaceForEncode", MFXMemory_GetSurfaceForEncode(ses, &s));
-            need("Map", s->FrameInterface->Map(s, MFX_MAP_WRITE));
-            fill(s, pic[j] < 0 ? NULL : raw + (size_t)pic[j] * fsz);
-            need("Unmap", s->FrameInterface->Unmap(s));
+            if (nalf && pic[j] >= 0) { s = dec[pic[j]]; own = 0; }
+            else if (nalf && grey) { s = grey; own = 0; }
+            else {
+                need("GetSurfaceForEncode", MFXMemory_GetSurfaceForEncode(ses, &s));
+                need("Map", s->FrameInterface->Map(s, MFX_MAP_WRITE));
+                fill(s, pic[j] < 0 ? NULL : raw + (size_t)pic[j] * fsz);
+                need("Unmap", s->FrameInterface->Unmap(s));
+                if (nalf) { grey = s; own = 0; }  /* the one flat grey picture, held for every grey rank */
+            }
             s->Data.FrameOrder = rank[j];
             ctl[j].FrameType = type[j] == 'I' ? MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF
                              : type[j] == 'i' ? MFX_FRAMETYPE_I | MFX_FRAMETYPE_REF
@@ -220,20 +408,43 @@ int main(int argc, char **argv) {
                 do st = MFXVideoCORE_SyncOperation(ses, sp, 60000); while (st == MFX_WRN_IN_EXECUTION);
                 need("SyncOperation", st);
                 if (fwrite(bs.Data + bs.DataOffset, 1, bs.DataLength, fo) != bs.DataLength) die("write", 0);
+                dlen[naus] = bs.DataLength;
                 bs.DataOffset = bs.DataLength = 0;
                 naus++;
             }
             if (s || !sp) break;  /* draining: until the encoder has no more */
         }
-        if (s) s->FrameInterface->Release(s);  /* the encoder holds its own reference */
+        if (s && own) s->FrameInterface->Release(s);  /* the encoder holds its own reference */
     }
     if (fclose(fo)) die("write", 0);
+    if (extbrc) {
+        char *fp = malloc(strlen(argv[2]) + 4);
+        if (!fp) die("alloc", 0);
+        sprintf(fp, "%s.fr", argv[2]);
+        FILE *ff = fopen(fp, "w");
+        int nover = 0, nrec = 0, odd = 0;
+        if (!ff) die("cannot open the sidecar", 0);
+        for (int j = 0; j < n; j++) {
+            fprintf(ff, "%d %d %d %d %d\n", j, fr[j].size, fr[j].fqp, fr[j].nrec, fr[j].over);
+            nover += fr[j].over; nrec += fr[j].nrec; odd += j < naus && dlen[j] != fr[j].size;
+            if (j < 4 && getenv("QSVENC_DEBUG")) fprintf(stderr, "frame %d: AU %d CodedFrameSize %d\n", j, dlen[j], fr[j].size);
+        }
+        if (fclose(ff)) die("write", 0);
+        fprintf(stderr, "qsvenc: extbrc: %d recodes, %d frames over budget%s\n", nrec, nover, fr_glitch ? ", callback order glitch" : "");
+        if (odd || fr_glitch) die("the sidecar does not describe the bitstream (an access unit's size differs from CodedFrameSize, or EncodedOrder is off)", 0);
+    }
+    if (nalf) {
+        for (int i = 0; i < ndec; i++) dec[i]->FrameInterface->Release(dec[i]);
+        if (grey) grey->FrameInterface->Release(grey);
+        MFXVideoDECODE_Close(ses);
+    }
     MFXVideoENCODE_Close(ses);
     MFXClose(ses);
     MFXUnload(ld);
-    munmap((void *)raw, sb.st_size);
+    if (raw) munmap((void *)raw, sb.st_size);
     vaTerminate(dpy);
     close(fdv);
     fprintf(stderr, "qsvenc: %d pictures in, %d access units out\n", n, naus);
     return naus == n ? 0 : 1;
 }
+#endif
