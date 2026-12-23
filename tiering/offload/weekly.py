@@ -470,7 +470,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
 
     # rows the budget did not reach keep their old last_stat_ok_ts; a stale one still alerts
     unreached = [r for r in rows if r not in reached]
-    for row in unreached:
+    for row in ([] if stop is not None and stop() else unreached):  # a stop is not the rows' fault
         last_ok = row.get("last_stat_ok_ts")
         if last_ok is not None and now - float(last_ok) > STALE_DAYS * 86400:
             raise_alert(row, f"no complete STAT check in over {STALE_DAYS} days")

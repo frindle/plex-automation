@@ -1693,6 +1693,11 @@ class Runner:
                 kw["monthly"] = first_week and self._kv_get(db, "full_read_month") != month
             with self.check_mu:
                 fn(db, **kw)
+            if self.stop.is_set() and summary.get("finished") is False:
+                # a stop is not a night's check: it re-runs at the next start (rows checked go last)
+                log.info("nightly check ended by the runner stop; %d rows unchecked, it re-runs at start",
+                         len(summary.get("unreached") or []))
+                return
             # the start time, not the end: a long run must not push every night later
             self.weekly_last = started
             self._kv_set(db, "weekly_last_ts", started)
@@ -3780,8 +3785,9 @@ class Runner:
             return None
         if res.ok:
             self._alert("restore_done", id, why=why)
-        elif res.reason == STOPPED:  # a deferral: the marker and the temp file stay for the next start
+        elif res.reason == STOPPED:  # the temp file stays; the lost flow (no alert) restores it again
             log.info("restore %s deferred: the runner is stopping", id)
+            self._lost_after_failed_restore(id, why)
         else:
             self._alert("restore_failed", id, why=why, reason=res.reason)
             self._lost_after_failed_restore(id, why)

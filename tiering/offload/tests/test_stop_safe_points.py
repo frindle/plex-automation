@@ -68,6 +68,7 @@ def test_a_stop_during_the_promote_hash_defers_with_the_stub_in_place(tmp_path):
     r = env.promote(FakeReader(env.data), stop=stop)
     assert not r.ok and r.reason == ops.STOPPED
     assert os.path.islink(env.lib) and st.get(env.db, ID)["state"] == "promoting"
+    assert len(fill_lines(env)) == N  # the fill finished: the stop was in the hash
     assert env.promote().ok and env.read_lib() == env.data
 
 
@@ -113,17 +114,35 @@ def test_a_stop_during_the_restore_copy_keeps_l_and_the_marker_and_resumes(e, mo
 
 
 def test_a_stop_during_the_restore_verify_keeps_the_copy_for_the_next_call(e):  # noqa: F811
+    flag = []
+
+    class Halting(Remote):
+        def read_range(self, remote, offset, length):
+            out = super().read_range(remote, offset, length)
+            if offset + length >= len(self.data):
+                flag.append(1)  # the stop arrives with the copy's last range
+            return out
+    imp = Importer()
+    res = restore(e, remote=Halting(e.new), importer=imp, stop=lambda: bool(flag))
+    assert not res.ok and res.reason == ops.STOPPED
+    mk = st.kv_get(e.db, f"restore:{ID}")
+    assert st.get(e.db, ID)["step"] == ops.RESTORE_COPIED and mk["copied"] == len(e.new)  # copied whole, verify not run
+    assert os.path.islink(e.lib) and st.get(e.db, ID)["state"] == "offloaded"
+    assert "restore_failed" not in kinds(e)
+    rem = Remote(e.new)
+    res = restore(e, remote=rem, importer=imp)
+    assert res.ok and len(imp.calls) == 1 and rem.reads == []  # no second copy
+
+
+def test_a_stop_inside_the_restore_remote_hash_keeps_the_copy(e):  # noqa: F811
     class Halting(Remote):
         def sha256_full(self, remote, stop=None):
-            if stop is not None and stop():
-                raise am.ReadStopped()
-            return super().sha256_full(remote)
+            raise am.ReadStopped()
     imp = Importer()
-    res = restore(e, remote=Halting(e.new), importer=imp, stop=lambda: True)
+    res = restore(e, remote=Halting(e.new), importer=imp, stop=lambda: False)
     assert not res.ok and res.reason == ops.STOPPED
-    assert os.path.islink(e.lib) and st.get(e.db, ID)["state"] == "offloaded"
-    res = restore(e, remote=Halting(e.new), importer=imp)
-    assert res.ok and len(imp.calls) == 1
+    assert os.path.exists(e.lib + ops.RESTORE_TMP_SUFFIX) and "restore_failed" not in kinds(e)
+    assert restore(e, remote=Remote(e.new), importer=imp).ok
 
 
 def test_a_stop_in_the_qualify_hash_is_not_a_strike_and_a_rerun_passes(tmp_path):
@@ -134,6 +153,48 @@ def test_a_stop_in_the_qualify_hash_is_not_a_strike_and_a_rerun_passes(tmp_path)
         assert w.run().ok
     finally:
         w.close()
+
+
+def test_a_stop_leaves_no_stale_alert_for_rows_it_did_not_reach(tmp_path):
+    we = tw.Env(tmp_path, ["A", "B", "C"])
+    for r in we.state.rows.values():
+        r["last_stat_ok_ts"] = tw.DAY15 - 10 * 86400  # stale: an unreached row would alert
+    n, alerts = [], []
+
+    def stop():
+        n.append(1)
+        return len(n) > 1
+    try:
+        we.run(stop=stop, alert=alerts.append)
+        assert not any("no complete STAT check" in a for a in alerts)
+    finally:
+        we.close()
+
+
+def test_a_stopped_nightly_check_is_not_recorded_and_runs_again_at_start(rw):  # noqa: F811
+    rw.row("a", 1, rw.movie(1), "offloaded")
+
+    def weekly(db, summary=None, **kw):
+        summary.update(finished=False, unreached=["a"])
+    rw.runner.deps.weekly = weekly
+    rw.runner.stop.set()
+    rw.runner._weekly_worker()
+    assert rw.runner.weekly_last == 0.0
+    assert rw.runner._kv_get(rw.runner._open(), "weekly_last_ts") is None
+
+
+def test_a_stopped_auto_restore_goes_to_the_lost_flow_without_an_alert(rw):  # noqa: F811
+    rw.row("a", 1, rw.movie(1), "offloaded")
+    marked = []
+
+    class Rd:
+        def mark_lost(self, db, id, kind, why):
+            marked.append(id)
+    rw.runner._redl = Rd()
+    rw.runner.redownloader = lambda: Rd()
+    rw.runner.deps.restore = lambda db, row, apply, keep_name, **kw: Res(False, "offloaded", 1, runner.STOPPED)
+    rw.runner._restore_one("a", "bad_chunk")
+    assert marked == ["a"] and not os.path.exists(rw.cfg.alerts)
 
 
 def test_a_stop_ends_the_weekly_check_like_a_spent_budget(tmp_path):
