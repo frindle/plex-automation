@@ -289,7 +289,7 @@ def keep_plan(lay, lo, hi, cuts, kinds=None):
                 cum.append(cum[-1] + z)
             if kind in _FIXED:
                 al = _ints(t["wfx"])[4]
-                if not offs or any(z % al for z in sizes) or not _fixed_ok(kind, t["wfx"]):
+                if not offs or not _fixed_ok(kind, t["wfx"]) or any(z % al for z in sizes):
                     continue
                 tables[n] = _TH.pack(_MAGIC, kind.encode(), b"", 0, cum[-1], 0, 0)
                 holes += list(zip(offs, sizes))
@@ -563,9 +563,11 @@ def _mp2_fits(first, sizes):
 def _fixed_ok(kind, wfx):
     """True when ffmpeg can make this fixed-block stream's blocks at the original's block size: ADPCM needs mono or
     stereo, a power of 2 block size and the samples per block its block size gives"""
+    _t, ch, sr, abps, al, _b = _ints(wfx)
+    if not (sr and abps and al):  # no rate, byte rate or block size in the header: no times and no whole blocks to divide by
+        return False
     if kind not in ("ima", "msadpcm"):
         return True
-    _t, ch, _sr, _a, al, _b = _ints(wfx)
     spb = (al - 4 * ch) * 2 // ch + 1 if kind == "ima" else (al - 7 * ch) * 2 // ch + 2
     cb = struct.unpack_from("<H", wfx, 16)[0] if len(wfx) >= 18 else 0
     return ch in (1, 2) and al & (al - 1) == 0 and al >= 64 and (cb < 2 or len(wfx) < 20 or struct.unpack_from("<H", wfx, 18)[0] == spb)
@@ -797,6 +799,8 @@ def rebuild(lay, kept, at, to, repl, off, base, rep, src=None, win=None):
         if not streams:
             raise sx.Refuse("the replacement has no audio")
         if kind in _FIXED:
+            if not _fixed_ok(kind, wfx):
+                raise sx.OrigRefuse("the %s stream's header has no rate, byte rate or block size" % kind)
             if pb > pa:
                 di = _pick(streams, ch)
                 blob = encode_fixed(kind, repl, di, o.time(pa) + base + off, pb - pa, wfx, fixed_edge(o, src, kind, wfx, pa),

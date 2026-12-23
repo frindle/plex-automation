@@ -435,6 +435,14 @@ def test_adpcm_and_pcm_the_encoder_cannot_make_stay_local(tmp_path):
     assert aa.keep_plan(av.AviLayout(str(tmp_path / "a.avi")), 0, len(data), [], {"pcm_s16"}) == ({}, [])
 
 
+def test_fixed_audio_with_no_rate_byte_rate_or_block_size_stays_local(tmp_path):
+    vch, keys = video()
+    for wfx in (struct.pack("<HHIIHH", 1, 2, 8000, 0, 4, 16), struct.pack("<HHIIHH", 1, 2, 8000, 32000, 0, 16),
+                struct.pack("<HHIIHH", 1, 2, 0, 32000, 4, 16)):  # each is a divisor later
+        data = make_av(tmp_path / "a.avi", vch, keys, [(wfx, 4, 1, 8000, [bytes(800)] * 60)])
+        assert aa.keep_plan(av.AviLayout(str(tmp_path / "a.avi")), 0, len(data), [], {"pcm_s16"}) == ({}, [])
+
+
 def test_the_lab_turns_kinds_on_by_environment():
     code = "from tiering.offload import avaudio as a; print(sorted(a.PROVEN))"
     env = {k: v for k, v in os.environ.items() if k != "TIERING_AVI_AUDIO"}
