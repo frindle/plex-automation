@@ -254,14 +254,22 @@ int main(int argc, char **argv) {
     }
     FILE *fl = fopen(argv[1], "r");
     if (!fl) die("cannot open the frame list", 0);
-    while (n < MAXF && fscanf(fl, "%d %c %d %d", &rank[n], &type[n], &qp[n], &pic[n]) == 4) {
-        if (rank[n] < 0 || rank[n] >= MAXF || pic[n] < -1 || !strchr("IiPBb", type[n])) die("bad frame list line", 0);
-        if (extbrc) {  /* the 5th column, on the same line */
-            int c;
-            while ((c = getc(fl)) == ' ' || c == '\t') ;
-            ungetc(c, fl);
-            if (fscanf(fl, "%d", &bud[n]) != 1 || bud[n] < 1) die("extbrc=1 needs a byte budget in the 5th column of every list line", 0);
+    char line[256], m[128];
+    for (int ln = 1; fgets(line, sizeof line, fl); ln++) {  /* one line a frame: 4 fields, extbrc=1: 5; blank lines skipped */
+        int r, q, p, bd = 0, k, want = extbrc ? 5 : 4;
+        char t, x[2];
+        if (strlen(line) == sizeof line - 1 && line[sizeof line - 2] != '\n') { snprintf(m, sizeof m, "frame list line %d is too long", ln); die(m, 0); }
+        k = extbrc ? sscanf(line, "%d %c %d %d %d %1s", &r, &t, &q, &p, &bd, x) : sscanf(line, "%d %c %d %d %1s", &r, &t, &q, &p, x);
+        if (k == EOF) continue;
+        if (k != want) {
+            snprintf(m, sizeof m, "frame list line %d has %s%d fields, expected %d%s", ln, k > want ? "more than " : "", k > want ? want : k, want,
+                     extbrc ? " (extbrc=1: the 5th column is the byte budget)" : "");
+            die(m, 0);
         }
+        if (n >= MAXF) { snprintf(m, sizeof m, "frame list line %d: more than %d frames", ln, MAXF); die(m, 0); }
+        if (r < 0 || r >= MAXF || p < -1 || !strchr("IiPBb", t)) { snprintf(m, sizeof m, "bad frame list line %d", ln); die(m, 0); }
+        if (extbrc && bd < 1) { snprintf(m, sizeof m, "frame list line %d: byte budget below 1", ln); die(m, 0); }
+        rank[n] = r; type[n] = t; qp[n] = q; pic[n] = p; bud[n] = bd;
         n++;
     }
     fclose(fl);
