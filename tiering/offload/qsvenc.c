@@ -209,7 +209,7 @@ static void decode_open(mfxSession ses, const char *path, int hevc) {
     dp.mfx.CodecId = hevc ? MFX_CODEC_HEVC : MFX_CODEC_AVC;
     need("nal= DecodeHeader", MFXVideoDECODE_DecodeHeader(ses, &dc.ib, &dp));
     if (dp.mfx.FrameInfo.CropW != W || dp.mfx.FrameInfo.CropH != H || dp.mfx.FrameInfo.FourCC != (depth > 8 ? MFX_FOURCC_P010 : MFX_FOURCC_NV12) ||
-        dp.mfx.FrameInfo.BitDepthLuma != depth) die(depth > 8 ? "nal= is not 10-bit P010 at w= x h=" : "nal= is not 8-bit NV12 at w= x h=", 0);
+        (dp.mfx.FrameInfo.BitDepthLuma ? dp.mfx.FrameInfo.BitDepthLuma : 8) != depth) die(depth > 8 ? "nal= is not 10-bit P010 at w= x h=" : "nal= is not 8-bit NV12 at w= x h=", 0);
     dp.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY;
     dp.AsyncDepth = 1;
     need("nal= DecodeInit", MFXVideoDECODE_Init(ses, &dp));

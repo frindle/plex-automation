@@ -113,3 +113,7 @@ def test_nal_streams_pictures_so_the_cap_is_on_what_is_held_at_once(qsvenc, tmp_
     # a picture the stream does not have
     rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n1 P 26 5\n", "w=64", "h=64", "npic=3", nal)
     assert rc == 1 and err == "qsvenc: the frame list names a picture past the nal= stream's end"
+
+
+def test_nal_header_check_reads_an_unreported_bit_depth_as_8():
+    assert "(dp.mfx.FrameInfo.BitDepthLuma ? dp.mfx.FrameInfo.BitDepthLuma : 8) != depth" in SRC.read_text()
