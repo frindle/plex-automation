@@ -368,3 +368,18 @@ def test_an_mp4_offload_keeps_the_hdr_nals_and_a_failure_of_the_tap_does_not_abo
         assert os.path.exists(subkeep.path_for(e.stub, e.row["id"]))
     finally:
         e.db.close()
+
+
+def test_rasl_pictures_dropped_at_b_keep_their_own_rpu_and_sei_beside_a_keep():
+    # the keep never covers B's cluster: the RASL pictures rebuilt there take their NALs from B's cluster, not none
+    vt, v, want = _stretch()
+    ks = sorted(want)
+    rasl = [ks[-2], ks[-1]]
+    after = [(9000, sx.length_prefixed([SLICE], 4)),
+             *[(t, sx.length_prefixed([SLICE, HP(t), RPU(t)], 4)) for t in rasl]]
+    kept = {k: [HP(k), RPU(k)] for k in ks if k not in rasl}  # kept_meta could not place the RASL times
+    kept.update(sx.rasl_meta(rasl, after, 4))
+    meta, per = sx.donor_meta(vt, v, _dv(8), _donor(), want, [HP(99), RPU(99)], True, kept=kept)
+    assert meta == []
+    assert all(any(sx._is_rpu(x) for x in per[k]) and any(sx._is_hdr10plus_sei(x) for x in per[k]) for k in ks)
+    assert per[rasl[0]] == [HP(rasl[0]), RPU(rasl[0])]

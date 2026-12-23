@@ -6248,8 +6248,10 @@ def plan(a, rep, work):
             meta = [x for x in meta if (x[0] >> 1) & 0x3F != 62]
         elif meta or vt["codec"] == "V_MPEGH/ISO/HEVC" and (hdr["dv"] or hdr["hdr10plus"]):
             # shortcut: after field_frames a key is a pair's first field's time: that field's NALs stand for the pair (H.264 only, which has no HDR keep)
-            meta, rpus = donor_meta(vt, v, rv, rm, want, meta, hdr["hdr10plus"], drop_el=bool(el),
-                                    kept=kept_meta(getattr(a, "hdrm", None), vtn, {t: t for t in want}))
+            hkept = kept_meta(getattr(a, "hdrm", None), vtn, {t: t for t in want})
+            if hkept:
+                hkept.update(rasl_meta(dropped, after_v, nal_len))
+            meta, rpus = donor_meta(vt, v, rv, rm, want, meta, hdr["hdr10plus"], drop_el=bool(el), kept=hkept)
         elif vt["codec"] == "V_AV1" and (vt.get("dv") or hdr["dv"] or hdr["hdr10plus"]):
             rpus = donor_av1_meta(vt, v, rv, rm, want)
         if el:
@@ -6676,6 +6678,13 @@ def kept_meta(hdrm, track, ticks):
                 i += 4 + ln
             out[k] = nals
     return out
+
+
+def rasl_meta(dropped, after_v, nal_len):
+    """{time: [RPU / HDR10+ SEI NAL, ...]} of the RASL pictures dropped at B, from their own NALs in B's cluster: the keep
+    never covers B's cluster, so kept_meta cannot place them and they would otherwise get no RPU / SEI at all"""
+    ds = set(dropped)
+    return {t: [bytes(x) for x in split_nals(d, nal_len) if _is_rpu(x) or _is_hdr10plus_sei(x)] for t, d in after_v if t in ds}
 
 
 def donor_meta(vt, v, rv, rm, want, meta, plus=None, track=None, drop_el=False, kept=None):
