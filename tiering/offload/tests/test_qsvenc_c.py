@@ -90,11 +90,26 @@ def test_trellis_and_tu_are_checked(qsvenc, tmp_path):
 
 
 def test_nal_over_the_surface_cap_exits_3(qsvenc, tmp_path):
-    lst = "0 I 26 0\n" + "".join(f"{i} P 26 {i}\n" for i in range(1, 400))  # 400 pictures of 1080p NV12: 1.2 GB
-    rc, err = _run(qsvenc, tmp_path, lst, "w=1920", "h=1080", "nal=" + str(tmp_path / "none.h264"))
+    # the first frame reads the last picture: all 400 are held at once, 1.2 GB of 1080p NV12
+    lst = "0 I 26 399\n" + "".join(f"{i} P 26 {399 - i}\n" for i in range(1, 400))
+    nal = "nal=" + str(tmp_path / "none.h264")
+    rc, err = _run(qsvenc, tmp_path, lst, "w=1920", "h=1080", nal)
     assert rc == 3 and err.startswith("qsvenc: nal= too many surfaces")
-    rc, err = _run(qsvenc, tmp_path, lst, "w=1920", "h=1080", "npic=400", "nal=" + str(tmp_path / "none.h264"))
+    rc, err = _run(qsvenc, tmp_path, lst, "w=1920", "h=1080", "npic=400", nal)
     assert rc == 3
-    # npic= stands in for the list's length: a short list with a long stream is refused too
-    rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "w=1920", "h=1080", "npic=400", "nal=" + str(tmp_path / "none.h264"))
+    # 10-bit P010 doubles the picture: 200 of them held at once pass 1 GiB at 1080p
+    rc, err = _run(qsvenc, tmp_path, "0 I 26 199\n" + "".join(f"{i} P 26 {199 - i}\n" for i in range(1, 200)), "codec=hevc", "depth=10", "w=1920", "h=1080", nal)
     assert rc == 3
+
+
+def test_nal_streams_pictures_so_the_cap_is_on_what_is_held_at_once(qsvenc, tmp_path):
+    nal = "nal=" + str(tmp_path / "none.h264")
+    seq = "".join(f"{i} {'I' if not i else 'P'} 26 {i}\n" for i in range(400))  # each picture used once, in order: one held at a time
+    rc, err = _run(qsvenc, tmp_path, seq, "w=1920", "h=1080", "npic=400", nal)
+    assert rc == 1 and "too many" not in err
+    # a long stream and a short list: the pictures nothing reads are let go, not held
+    rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "w=1920", "h=1080", "npic=400", nal)
+    assert rc == 1 and "too many" not in err
+    # a picture the stream does not have
+    rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n1 P 26 5\n", "w=64", "h=64", "npic=3", nal)
+    assert rc == 1 and err == "qsvenc: the frame list names a picture past the nal= stream's end"

@@ -186,59 +186,51 @@ static void fill(mfxFrameSurface1 *s, const unsigned char *f) {
 }
 
 #ifndef QSVENC_NO_MAIN  /* the unit test includes this file for the fitting logic above */
-#define NAL_CAP ((size_t)1 << 30)  /* decoded pictures are held until exit: refuse past 1 GiB (exit 3), the caller uses src= */
+#define NAL_CAP ((size_t)1 << 30)  /* decoded pictures held at once (from their first to their last use in the list): past 1 GiB exit 3, the caller uses src= */
 static void too_many(size_t frames) {
-    fprintf(stderr, "qsvenc: nal= too many surfaces: %zu pictures of %zu bytes exceed %zu MiB\n", frames, (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1), NAL_CAP >> 20);
+    fprintf(stderr, "qsvenc: nal= too many surfaces: %zu pictures held at once of %zu bytes exceed %zu MiB\n", frames, (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1), NAL_CAP >> 20);
     exit(3);
 }
-/* the Annex-B stream at path decoded into video memory, every picture held (never released: the encoder reads them
- * in place, any number of times); display order, as the decoder emits it. Returns the count */
-static int decode_nal(mfxSession ses, const char *path, int npic, mfxFrameSurface1 ***out) {
+/* the Annex-B stream at path, decoded into video memory a picture at a time (decode_next), display order as the decoder emits
+ * it. The encoder reads a held picture in place, any number of times; main releases it after its last use in the list. */
+static struct { unsigned char *data; mfxBitstream ib; int drain, nbusy; mfxSession ses; } dc;
+static void decode_open(mfxSession ses, const char *path, int hevc) {
     FILE *f = fopen(path, "rb");
     if (!f) die("cannot open nal=", 0);
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
-    unsigned char *data = len > 0 ? malloc(len) : NULL;
-    if (!data || fread(data, 1, len, f) != (size_t)len) die("cannot read nal=", 0);
+    dc.data = len > 0 ? malloc(len) : NULL;
+    if (!dc.data || fread(dc.data, 1, len, f) != (size_t)len) die("cannot read nal=", 0);
     fclose(f);
-    mfxBitstream ib = {.Data = data, .DataLength = len, .MaxLength = len};
+    dc.ses = ses;
+    dc.ib = (mfxBitstream){.Data = dc.data, .DataLength = len, .MaxLength = len};
     mfxVideoParam dp = {.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY};
-    dp.mfx.CodecId = MFX_CODEC_AVC;
-    need("nal= DecodeHeader", MFXVideoDECODE_DecodeHeader(ses, &ib, &dp));
-    if (dp.mfx.FrameInfo.CropW != W || dp.mfx.FrameInfo.CropH != H || dp.mfx.FrameInfo.FourCC != MFX_FOURCC_NV12 ||
-        dp.mfx.FrameInfo.BitDepthLuma > 8) die("nal= is not 8-bit NV12 at w= x h=", 0);
+    dp.mfx.CodecId = hevc ? MFX_CODEC_HEVC : MFX_CODEC_AVC;
+    need("nal= DecodeHeader", MFXVideoDECODE_DecodeHeader(ses, &dc.ib, &dp));
+    if (dp.mfx.FrameInfo.CropW != W || dp.mfx.FrameInfo.CropH != H || dp.mfx.FrameInfo.FourCC != (depth > 8 ? MFX_FOURCC_P010 : MFX_FOURCC_NV12) ||
+        dp.mfx.FrameInfo.BitDepthLuma != depth) die(depth > 8 ? "nal= is not 10-bit P010 at w= x h=" : "nal= is not 8-bit NV12 at w= x h=", 0);
     dp.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY;
     dp.AsyncDepth = 1;
     need("nal= DecodeInit", MFXVideoDECODE_Init(ses, &dp));
-    int nd = 0, cap = 128, drain = 0, nbusy = 0;
-    mfxFrameSurface1 **d = malloc(cap * sizeof *d);
-    if (!d) die("alloc", 0);
+}
+/* the next decoded picture, synced; NULL at the end of the stream */
+static mfxFrameSurface1 *decode_next(void) {
     for (;;) {
         mfxFrameSurface1 *o = NULL;
         mfxSyncPoint sp = NULL;
-        mfxStatus st = MFXVideoDECODE_DecodeFrameAsync(ses, drain ? NULL : &ib, NULL, &o, &sp);
-        if (st == MFX_WRN_DEVICE_BUSY) { busy_wait(&nbusy, "nal= decode kept reporting the device busy"); continue; }
-        nbusy = 0;
-        if (st == MFX_ERR_MORE_DATA) { if (drain) break; drain = 1; continue; }
+        mfxStatus st = MFXVideoDECODE_DecodeFrameAsync(dc.ses, dc.drain ? NULL : &dc.ib, NULL, &o, &sp);
+        if (st == MFX_WRN_DEVICE_BUSY) { busy_wait(&dc.nbusy, "nal= decode kept reporting the device busy"); continue; }
+        dc.nbusy = 0;
+        if (st == MFX_ERR_MORE_DATA) { if (dc.drain) return NULL; dc.drain = 1; continue; }
         if (st == MFX_ERR_MORE_SURFACE || st == MFX_WRN_VIDEO_PARAM_CHANGED) continue;
         need("nal= decode", st);
         if (sp && o) {
-            do st = MFXVideoCORE_SyncOperation(ses, sp, 60000); while (st == MFX_WRN_IN_EXECUTION);
+            do st = MFXVideoCORE_SyncOperation(dc.ses, sp, 60000); while (st == MFX_WRN_IN_EXECUTION);
             need("nal= decode sync", st);
-            if ((size_t)(nd + 1) * W * H * 3 / 2 * (depth > 8 ? 2 : 1) > NAL_CAP) too_many(nd + 1);
-            if (nd == cap && !(d = realloc(d, (cap *= 2) * sizeof *d))) die("alloc", 0);
-            d[nd++] = o;
+            return o;
         }
     }
-    free(data);
-    if (!nd) die("nal= decoded no picture", 0);
-    if (npic >= 0 && nd != npic) {
-        fprintf(stderr, "qsvenc: nal= decoded %d pictures, npic= says %d\n", nd, npic);
-        exit(1);
-    }
-    *out = d;
-    return nd;
 }
 
 int main(int argc, char **argv) {
@@ -248,7 +240,8 @@ int main(int argc, char **argv) {
     int n = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0, extbrc = 0, trellis = 0, tu = 0, tu_set = 0, npic = -1;
     const char *dev = "/dev/dri/renderD128";
     const char *srcf = NULL, *nalf = NULL;
-    mfxFrameSurface1 **dec = NULL;
+    static mfxFrameSurface1 *dec[MAXF];  /* the decoded pictures held, by display index (NULL: not decoded yet, or released) */
+    static int last[MAXF], head[MAXF], nxt[MAXF];  /* last use of each picture in the list; the pictures whose last use is frame j, chained from head[j] */
     int ndec = 0;
     if (argc < 3) die("usage: qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=<render node> bf=N reorder=N [fps=N:D sar=N:D prim= trc= matrix= range= trellis= tu= extbrc= fill= recodes= nal= npic=]", 0);
     for (int i = 3; i < argc; i++) {
@@ -308,7 +301,21 @@ int main(int argc, char **argv) {
 
     if ((!srcf == !nalf) || W < 16 || H < 16 || W % 2 || H % 2 || (depth != 8 && depth != 10) || (depth == 10 && !hevc)) die("unsupported picture", 0);
     size_t fsz = (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1);
-    if (nalf && (size_t)(npic >= 0 ? npic : n) * fsz > NAL_CAP) too_many(npic >= 0 ? npic : n);  /* before the device is touched */
+    if (nalf) {  /* before the device is touched: the most pictures held at once, each from the frame that makes it decoded to its last use */
+        int mx = 0, c = 0, peak = 0, md = 0;
+        for (int i = 0; i < MAXF; i++) last[i] = head[i] = -1;
+        for (int j = 0; j < n; j++) {
+            if (pic[j] >= MAXF || (npic >= 0 && pic[j] >= npic)) die("the frame list names a picture past the nal= stream's end", 0);
+            if (pic[j] >= 0) last[pic[j]] = j;
+        }
+        for (int j = 0; j < n; j++) {
+            if (pic[j] >= mx) mx = pic[j] + 1;
+            for (; md < mx; md++) c += last[md] >= j;
+            if (c > peak) peak = c;
+            if (pic[j] >= 0 && last[pic[j]] == j) c--;
+        }
+        if ((size_t)peak * fsz > NAL_CAP) too_many(peak);
+    }
     struct stat sb;
     const unsigned char *raw = NULL;
     if (srcf) {
@@ -332,9 +339,9 @@ int main(int argc, char **argv) {
     if (!dpy || vaInitialize(dpy, &maj, &min) != VA_STATUS_SUCCESS) die("cannot open the render node with VA-API", 0);
     need("SetHandle", MFXVideoCORE_SetHandle(ses, MFX_HANDLE_VA_DISPLAY, dpy));
     if (nalf) {
-        ndec = decode_nal(ses, nalf, npic, &dec);
-        for (int j = 0; j < n; j++)
-            if (pic[j] >= ndec) die("the frame list names a picture past the nal= stream's end", 0);
+        decode_open(ses, nalf, hevc);
+        for (int p = 0; p < MAXF; p++)
+            if (last[p] >= 0) { nxt[p] = head[last[p]]; head[last[p]] = p; }
     }
 
     /* the runtime's SPS reorder depth must reach ours (see the top): without a pyramid it writes 1, with one the
@@ -417,7 +424,16 @@ int main(int argc, char **argv) {
         mfxFrameSurface1 *s = NULL;
         int own = 1;  /* a surface of ours to release: not a held decoded picture or the grey one */
         if (j < n) {
-            if (nalf && pic[j] >= 0) { s = dec[pic[j]]; own = 0; }
+            if (nalf && pic[j] >= 0) {
+                while (ndec <= pic[j]) {  /* decode up to the picture this frame reads; one no frame reads from here on is let go at once */
+                    mfxFrameSurface1 *o = decode_next();
+                    if (!o) die("the frame list names a picture past the nal= stream's end", 0);
+                    if (last[ndec] >= j) dec[ndec] = o;
+                    else o->FrameInterface->Release(o);
+                    ndec++;
+                }
+                s = dec[pic[j]]; own = 0;
+            }
             else if (nalf && grey) { s = grey; own = 0; }
             else {
                 need("GetSurfaceForEncode", MFXMemory_GetSurfaceForEncode(ses, &s));
@@ -452,6 +468,8 @@ int main(int argc, char **argv) {
             if (s || !sp) break;  /* draining: until the encoder has no more */
         }
         if (s && own) s->FrameInterface->Release(s);  /* the encoder holds its own reference */
+        if (nalf && j < n)
+            for (int p = head[j]; p >= 0; p = nxt[p]) { dec[p]->FrameInterface->Release(dec[p]); dec[p] = NULL; }
     }
     if (fclose(fo)) die("write", 0);
     if (extbrc) {
@@ -471,7 +489,15 @@ int main(int argc, char **argv) {
         if (odd || fr_glitch) die("the sidecar does not describe the bitstream (an access unit's size differs from CodedFrameSize, or EncodedOrder is off)", 0);
     }
     if (nalf) {
-        for (int i = 0; i < ndec; i++) dec[i]->FrameInterface->Release(dec[i]);
+        mfxFrameSurface1 *o;
+        for (int i = 0; i < ndec; i++)
+            if (dec[i]) dec[i]->FrameInterface->Release(dec[i]);
+        for (; (o = decode_next()); ndec++) o->FrameInterface->Release(o);  /* the rest of the stream: counted, then let go */
+        if (!ndec || (npic >= 0 && ndec != npic)) {
+            fprintf(stderr, "qsvenc: nal= decoded %d pictures, npic= says %d\n", ndec, npic);
+            exit(1);
+        }
+        free(dc.data);
         if (grey) grey->FrameInterface->Release(grey);
         MFXVideoDECODE_Close(ses);
     }
