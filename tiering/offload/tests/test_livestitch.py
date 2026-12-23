@@ -1719,6 +1719,10 @@ def test_a_run_past_run_max_is_followed_to_its_end(n, dead, idx):
     assert rd.run(idx) == set(dead) - {idx}
 
 
+def test_a_local_chunk_past_run_max_still_ends_the_run():
+    assert RunReader(1500, range(0, 1400)).run(0, skip=(601,)) == set(range(1, 601))
+
+
 def test_a_run_past_run_max_keeps_what_it_knows_at_its_time_cap(monkeypatch):
     monkeypatch.setattr(ops, "RUN_S", 0.3)
     monkeypatch.setattr(ops, "RUN_MAX", 16)

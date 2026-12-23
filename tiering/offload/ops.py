@@ -2742,10 +2742,9 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
     ends, lim = {}, {}
     for d in (1, -1):
         k = 1
-        while k <= RUN_MAX and verdict(idx + d * k) in (None, "wrong"):
+        while verdict(idx + d * k) in (None, "wrong"):  # the file's edge is an "end": it always stops
             k += 1
-        # [farthest wrong, nearest not], in chunks from idx; lim: a known end (none past RUN_MAX)
-        ends[d], lim[d] = [0, 1 if k == 1 else None], k if k <= RUN_MAX else float("inf")
+        ends[d], lim[d] = [0, 1 if k == 1 else None], k  # [farthest wrong, nearest not], in chunks from idx; lim: a known end
     cap = {1: RUN_MAX, -1: RUN_MAX}  # how far each side is looked for now: doubled while its last read is wrong
     pool = ThreadPoolExecutor(max_workers=2 * PROBE_FETCHES, thread_name_prefix="promote-run")
     until = _mono() + RUN_S
