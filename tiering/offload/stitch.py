@@ -6684,9 +6684,18 @@ def donor_meta(vt, v, rv, rm, want, meta, plus=None, track=None, drop_el=False, 
     A profile 7 original (its RPU, with or without an EL in the track) takes a profile 7 or 8 donor's. drop_el: the original's
     track carries an EL that the rebuilt pictures cannot: every RPU they take loses its EL mapping.
     kept: {key: [NAL, ...]} the original's own (kept_meta): a kind it has is taken from there for every picture (kept_meta
-    gives every picture a record), so the donor and the repeat in meta stay off for that kind"""
+    gives every picture a record), so the donor and the repeat in meta stay off for that kind. With drop_el, if any kept
+    RPU cannot lose its EL mapping, none of the stretch's kept RPUs is used (the donor's or the repeat decide)"""
     odv = vt.get("dv")
     kept = kept or {}
+    if drop_el:
+        try:
+            for n in kept.values():
+                for x in n:
+                    _is_rpu(x) and no_el(x)
+        except Refuse:  # the keep must not break a rebuild that worked without it: its RPUs stay off, the SEI stay
+            log.warning("kept Dolby Vision RPUs left out of the stretch: one cannot be rewritten without its EL mapping")
+            kept = {k: [x for x in n if not _is_rpu(x)] for k, n in kept.items()}
     have = [p for p in (_is_rpu, _is_hdr10plus_sei) if any(p(x) for n in kept.values() for x in n)]
     dv = [sd for sd in rv.get("side_data_list") or [] if "dv_bl_signal_compatibility_id" in sd]
     same = ((int(rv.get("width") or 0), int(rv.get("height") or 0)) == (vt["w"], vt["h"])
