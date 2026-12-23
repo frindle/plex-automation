@@ -64,6 +64,29 @@ MAX_HELD = 8  # pictures a decoder drops after the stretch (RASL after the CRA m
 MAX_HELD_S = 0.34  # and for no longer than this
 # HEVC open-GOP rebuilds: on since the fit loop stopped freezing them (labs 1815/1836/1853); TIERING_MP4_OPEN_GOP=0 turns them off
 OPEN_GOP = os.environ.get("TIERING_MP4_OPEN_GOP", "1").strip() == "1"
+FLOOR_BYTES = 70  # an all-skip picture at QP 51 at 1080p (a P 82-91, a b 74-76 in a slot): learnt per type from the GOPs coded, scaled by area
+FLOOR_SLOTS = 3  # a frame whose room is under this many floors starts at QP 51, and goes there at once when it is over: no lower QP fits it,
+# and a freeze that was never tried at 51 is a picture thrown away for nothing (lab GOP 13: 29 frozen, ranks 33-59 never tried at 51)
+
+
+def _env(name, default, cast=float):
+    try:
+        return cast(os.environ.get(name, default))
+    except ValueError:
+        return cast(default)
+
+
+# qsvenc's external bitrate control (one encode pass fits every frame to its slot): TIERING_QSV_EXTBRC auto (AVC 8-bit) | on | off
+EXTBRC = os.environ.get("TIERING_QSV_EXTBRC", "auto").strip().lower()
+XB_FILL = _env("TIERING_QSV_FILL", 0.93)  # a frame after a BIG recode that comes in under this share of its budget is recoded lower
+XB_TRELLIS = _env("TIERING_QSV_TRELLIS", 0, int)
+XB_TU = _env("TIERING_QSV_TU", 4, int)  # TargetUsage, 1 best quality .. 7
+QPMIN = _env("TIERING_QSV_QPMIN", 10, int)  # the lowest QP a model seeds
+XB_SEED_Q = _env("TIERING_QSV_SEED_Q", 0.6)  # as SEED_Q, for ExtBRC: its recodes make a too-big first try free, a too-small one never grows
+XB_START = _env("TIERING_QSV_START", 2, int)  # the first try starts this many QP under the model: only a BIG frame is recoded to its fill
+XB_REFINE = _env("TIERING_QSV_REFINE", 0, int)  # 1: the old refinement passes after a fit as well (ExtBRC already steers to XB_FILL)
+XB_CONT = _env("TIERING_QSV_EXTBRC_CONT", 1, int)  # the passes after the first, for frames over at 51 and their followers, run ExtBRC as well
+XB_FAILS = 3  # ExtBRC calls that failed in a rebuild before the rest of it takes the old way
 
 
 # ---------------------------------------------------------------- boxes
@@ -1107,7 +1130,7 @@ def _qp_step(size, slot):
     return 6 * math.log2(max(size, 1) / (0.9 * slot))
 
 
-def _fit_qp(pts, passes=2, worst=1.0):
+def _fit_qp(pts, passes=2, worst=1.0, seed_q=None):
     """(a, s) for one picture type from the (slot, final QP) of the GOP's frames that were really coded: a frame of slot z
     starts the next GOP at a - s*log2(z). Size falls 2x per 6 QP, so a small slot means a higher QP unless the picture is
     just easy: s (0..6) is the share of that the data shows, a puts the line over SEED_Q of the frames. A GOP that fit at
@@ -1122,13 +1145,48 @@ def _fit_qp(pts, passes=2, worst=1.0):
     if len(pts) >= SEED_MIN and var > 1e-9:
         s = min(6.0, max(0.0, -sum((x - mz) * (q - mq) for x, q in zip(lz, qs)) / var))
     res = sorted(q - (mq + s * mz - s * x) for x, q in zip(lz, qs))
-    a = mq + s * mz + res[min(len(res) - 1, math.ceil(SEED_Q * len(res)) - 1)]
+    a = mq + s * mz + res[min(len(res) - 1, math.ceil((seed_q or SEED_Q) * len(res)) - 1)]
     return a - (passes == 1 and worst <= HEADROOM), s
 
 
-def _seed_qp(model, slot, default):
+def _seed_qp(model, slot, default, lo=None):
     """a frame's first QP from its type's _fit_qp line (default: no GOP before it)"""
-    return default if model is None else min(51, max(10, round(model[0] - model[1] * math.log2(max(slot, 1)))))
+    return default if model is None else min(51, max(QPMIN if lo is None else lo, round(model[0] - model[1] * math.log2(max(slot, 1)))))
+
+
+def _floor(S, fl, t):
+    """bytes of the smallest picture of type t Quick Sync codes: what this rebuild's GOPs learnt at QP 51, else FLOOR_BYTES at 1080p by area"""
+    return fl.get(t) or max(8, FLOOR_BYTES * S.v["w"] * S.v["h"] / (1920 * 1080))
+
+
+def _tiny(S, fl, t, slot):
+    """a slot with room for only a few of the smallest pictures: no QP under 51 fits a frame in it"""
+    return t != "I" and slot - FILL_MIN[AVC] <= FLOOR_SLOTS * _floor(S, fl, t)
+
+
+def _read_fr(path, n):
+    """[(CodedFrameSize, QP, recodes, over)] of qsvenc's extbrc sidecar (<index> <size> <qp> <recodes> <over> a frame, # lines aside), n of them"""
+    try:
+        with open(path) as f:
+            rows = [[int(x) for x in ln.split()] for ln in f if ln.strip() and not ln.startswith("#")]
+    except (OSError, ValueError) as e:
+        raise sx.ToolError("qsvenc's sidecar cannot be read: %s" % e) from None
+    if len(rows) != n or any(len(r) < 5 or r[0] != j for j, r in enumerate(rows)):
+        raise sx.ToolError("qsvenc's sidecar has %d lines for %d frames" % (len(rows), n))
+    return [(r[1], r[2], r[3], r[4]) for r in rows]
+
+
+def _qsvenc_x(S, cmd, nal=None, npic=0):
+    """cmd with ExtBRC: the list's 5th column is each frame's budget; nal (an Annex-B file the encoder decodes itself) replaces src="""
+    cmd = [c for c in cmd if not (nal and c.startswith("src="))] + ["extbrc=1", "fill=%g" % XB_FILL, "trellis=%d" % XB_TRELLIS, "tu=%d" % XB_TU]
+    return cmd + ["nal=" + nal, "npic=%d" % npic] if nal else cmd
+
+
+def _budget(S, j, slot):
+    """qsvenc's byte budget for the picture at decode index j: what its access unit may come to for the sample to fit the slot. The sample
+    is the access unit plus 1 byte a slice for the PPS id rewrite (set_ids); the first also takes the original's sets (keep_ps) and
+    its own grow by 1 more. 2 bytes' slack for emulation prevention. The caller checks the real sample either way"""
+    return max(1, slot - FILL_MIN[AVC] - 3 - (len(S.keep_ps) + 2 if j == 0 else 0))
 
 
 def _skip_nal(ps, nals, w, h):
@@ -1163,10 +1221,18 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     anchors = sorted(r for r in ty if ty[r] in "IP")
     with S.lock:
         seed, model = dict(S.qp_seed), dict(getattr(S, "qp_model", None) or {})
+        fl = dict(getattr(S, "floor51", None) or {})
     sl = {rank[i]: o.sizes[i] for i in D}
     qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
+    xb = bool(getattr(S, "extbrc", False) and getattr(S, "qsv", None) and not rank[iv["s"]])  # ExtBRC: AVC without leading pictures
     if getattr(S, "qsv", None):  # qsvenc takes a QP a frame: its slot's size says where to start
         qp = {r: _seed_qp(model.get(ty[r]), sl[r], qp[r]) for r in range(n)}
+        if xb:  # a first try under the model's QP: only a frame ExtBRC finds too big is recoded to its fill
+            qp = {r: max(QPMIN, qp[r] - XB_START) if model.get(ty[r]) else qp[r] for r in range(n)}
+        qp = {r: 51 if _tiny(S, fl, ty[r], sl[r]) else q for r, q in qp.items()}  # no room for anything but an all-skip picture
+    tried51 = set()  # ranks coded at QP 51 so far: only these may be frozen
+    xp = xp_any = False  # ExtBRC ran this pass / in this GOP
+    recodes = 0
     frozen, grey, last, was_over, dropped = {}, set(), {}, set(), set()
     ss, nf, fps, pick = _gop_ss(S, g), n, None, None
     lead = rank[iv["s"]]  # leading pictures: shown before the sync sample (an open GOP's)
@@ -1189,7 +1255,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     t0 = time.monotonic()
     t_dec = t_enc = 0.0  # seconds in the GOP's own decode and in qsvenc, for the report
     pad, tight, pas = S.pad if S.share_x else None, False, -1
-    snap, tries, nref = None, 0, 0  # a refinement pass: what the pass before it made, to go back to if a frame went over
+    snap, tries, nref = None, REFINE_PASSES if xb and not XB_REFINE else 0, 0  # a refinement pass: what the pass before it made, to go back to if a frame went over
     raw, fsz, off, held = None, 0, 0, 0  # qsvenc: the decoded GOP in a file, once; one too big to keep is decoded again each pass
     if qsv and shared:  # a run's spool, decoded already (_encode_run); this GOP's pictures start at off
         raw, off = shared
@@ -1201,17 +1267,29 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     try:
         while pas + 1 < HARD_PASSES:
             pas += 1
+            xp = False
             try:  # a refinement pass already has a fitting result in snap: a tool failing now must not lose it
                 if qsv:
                     if not os.path.getsize(raw):
                         t1 = time.monotonic()
                         _spool(_dec_cmd(S, ss, nf, fps, pad, raw), raw, nf, fsz, base + ".err")
                         t_dec += time.monotonic() - t1
+                    xp = xb and (pas == 0 or bool(XB_CONT))
+                    rows = _qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey, off), pre)
+                    if xp:  # the 5th column: what each picture's access unit may come to
+                        rows = ["%s %d\n" % (x.rstrip("\n"), _budget(S, j, slot[j])) for j, x in enumerate(rows)]
                     with open(qpf, "w") as f:
-                        f.writelines(_qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey, off), pre))
+                        f.writelines(rows)
                     t1 = time.monotonic()
-                    _run_one(_qsvenc_cmd(S, qpf, es, *qsv, raw, fps), base + ".err")
+                    cmd = _qsvenc_cmd(S, qpf, es, *qsv, raw, fps)
+                    _run_one(_qsvenc_x(S, cmd) if xp else cmd, base + ".err")
                     t_enc += time.monotonic() - t1
+                    if xp:  # the QPs the encoder ended on are the table from here on
+                        fr = _read_fr(es + ".fr", n)
+                        for j in range(n):
+                            qp[rank[D[j]]] = fr[j][1]
+                        recodes += sum(x[2] for x in fr)
+                        xp_any = True
                     if not keep:
                         open(raw, "w").close()
                 else:
@@ -1228,11 +1306,19 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     aus = _split_aus(f.read(), codec)
                 if len(aus) != pre + n:
                     raise sx.ToolError("%d access units from %d frames" % (len(aus), pre + n))
-            except sx.ToolError:  # _run_one turns a hang past RUN_S into one
-                if not snap:
+            except sx.ToolError as e:  # _run_one turns a hang past RUN_S into one
+                if snap:
+                    pay, sizes, qp, dropped = snap
+                    break
+                if not xp:
                     raise
-                pay, sizes, qp, dropped = snap
-                break
+                with S.lock:  # ExtBRC failed (the runtime, the decode, the sidecar): this GOP goes on at plain CQP, the rebuild too after XB_FAILS
+                    S.xb_fail = getattr(S, "xb_fail", 0) + 1
+                    S.extbrc_why = str(e)[:200]
+                    if S.xb_fail >= XB_FAILS:
+                        S.extbrc = False
+                xb, xp_any, tries, pas = False, False, 0, pas - 1
+                continue
             if pre and qsv:  # the grey IDR's access unit is dropped, its sets kept for the GOP's IDR
                 aus = _radl_fix([(aus[0][0], aus[1][1], aus[1][2])] + aus[2:], [rank[i] for i in D], lead)
             if pas == 0 and gpu:  # no CPU decode to read the order back: the pictures' kinds
@@ -1283,6 +1369,13 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 if rank[D[j]] in dropped:  # nothing refers to a plain b: its slot holds a skipped picture instead
                     pay[j] = skipped(j)
             sizes = [len(b) for b in pay]
+            if qsv:  # what this pass coded at QP 51 (the table holds this pass's QPs): tried there, and the floor of its type
+                for j in range(n):
+                    r = rank[D[j]]
+                    if qp[r] >= 51:
+                        tried51.add(r)
+                        if sizes[j] and r not in dropped and (ty[r] not in fl or sizes[j] < fl[ty[r]]):
+                            fl[ty[r]] = sizes[j]
             over = [j for j in range(n) if sizes[j] and sizes[j] != slot[j] and sizes[j] > slot[j] - FILL_MIN[codec]]
             if over and snap:
                 pay, sizes, qp, dropped = snap
@@ -1313,9 +1406,17 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                                                                          qp[rank[D[j]]], "f" if rank[D[j]] in frozen else "")
                                                      for j in over[:6])))
             tight = tight or pas + 2 >= HARD_PASSES or any(qp[rank[D[j]]] >= 51 or rank[D[j]] in frozen for j in over)
+            if xp:  # ExtBRC has done what a QP raise can: a frame over at 51 is stuck at once
+                last = {j: sizes[j] for j in over if qp[rank[D[j]]] >= 51}
             for j in over:
                 r = rank[D[j]]
                 stuck = j in last and sizes[j] > 0.97 * last[j]
+                if qsv and qp[r] < 51 and _tiny(S, fl, ty[r], slot[j]):
+                    qp[r] = 51  # no QP under 51 fits it, and what refers to it needs the same
+                    for x in range(r + 1, n):
+                        if _tiny(S, fl, ty[x], sl[x]):
+                            qp[x] = 51
+                    continue
                 if ty[r] == "I":
                     if qp[r] >= 51:
                         grey.add(r)
@@ -1326,9 +1427,15 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 elif ty[r] == "b" and (pas + 1 >= MAX_PASSES or r in frozen or (stuck and qp[r] >= 51)):
                     dropped.add(r)
                     qp[r] = 51  # its bytes are thrown away: the cheapest encode
+                elif qp[r] < 51 and r not in tried51 and pas + 2 < HARD_PASSES and (
+                        (pas + 1 >= MAX_PASSES and qp[r] >= LATE_QP) or (stuck and qp[r] >= 51)):
+                    qp[r] = 51  # never frozen before 51 has been tried: a frame at 51 is often small enough
                 elif (pas + 1 >= MAX_PASSES and qp[r] >= LATE_QP) or pas + 2 >= HARD_PASSES or (stuck and qp[r] >= 51):
                     a0 = max(x for x in anchors if x < r)
                     for x in range(a0 + 1, n if pas + 1 >= SPREAD_PASS else r + 1):
+                        if x > r and x not in tried51 and x not in frozen and pas + 2 < HARD_PASSES:
+                            qp[x] = 51  # the spread takes frames not yet over: they get QP 51 first, the freeze only if that is not enough
+                            continue
                         frozen.setdefault(x, a0)
                         qp[x] = 51  # a low QP spends bytes refining the anchor's picture; at 51 the copy is all skip
                 else:
@@ -1340,7 +1447,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
             over_p = [rank[D[j]] for j in over if ty[rank[D[j]]] == "P"]
             copied = set(frozen.values())
             chained = set()
-            if over_p:
+            if over_p and not xp:
                 # later anchors refer back through this P: each grows next pass, one per pass, until passes run out
                 # (job 1574: P38, P42, P45, P48, P52, P56 each over at their first QP 24, then 37 frames frozen); late too,
                 # where the near-slot raise below missed them (lab 1853: anchors under 80% of their slot rippled over, 184 frozen)
@@ -1354,6 +1461,8 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 r = rank[D[j]]
                 if r in frozen:
                     continue
+                if xp:  # ExtBRC fitted it in this pass, and fits it again whatever its references became
+                    continue
                 if late:  # never lowered: a lowered frame swings back over, and its raise ripples like any other
                     if r not in chained and ty[r] != "I" and r not in copied and sizes[j] >= LATE_NEAR * slot[j]:
                         qp[r] = min(51, qp[r] + LATE_BUMP)
@@ -1362,7 +1471,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     qp[r] = max(10, qp[r] + round(_qp_step(sizes[j], slot[j]) / 2))
             last = {j: sizes[j] for j in over}  # stuck: over again and no 3% smaller for the higher QP
     finally:
-        for x in (qpf, es, base + ".err"):
+        for x in (qpf, es, es + ".fr", base + ".err"):
             sx._rm_quiet(x)
         if raw and not shared:
             _spool_close(raw, held)
@@ -1372,6 +1481,10 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     with S.lock:
         if codec == HEVC:
             S.sps_shared = (same or bool(ids)) and S.sps_shared is not False
+        if qsv:
+            fs = S.__dict__.setdefault("floor51", {})
+            for t, v in fl.items():
+                fs[t] = min(v, fs.get(t, v))
         for t in "IPBb":
             q = sorted(qp[r] for r in range(n) if ty[r] == t and r not in frozen)
             if q:
@@ -1380,13 +1493,14 @@ def _encode_gop(S, g, shared=None, side=JOBS):
             jr = {rank[D[j]]: j for j in range(n)}
             for t in "IPBb":
                 rs = [r for r in range(n) if ty[r] == t and r not in frozen and r not in dropped and r not in grey]
-                m = _fit_qp([(sl[r], qp[r]) for r in rs], pas + 1 - tries, max((sizes[jr[r]] / sl[r] for r in rs), default=1.0))
+                m = _fit_qp([(sl[r], qp[r]) for r in rs], 2 if xp_any else pas + 1 - tries, max((sizes[jr[r]] / sl[r] for r in rs), default=1.0),
+                            XB_SEED_Q if xp_any else None)
                 if m:
                     S.qp_model[t] = m
     return out, {"gop": g, "frames": n, "passes": pas + 1, "frozen": len(frozen), "refined": nref, "dropped": sizes.count(0), "skipped": len(dropped) - sizes.count(0), "grey": bool(grey),
                  "qp": [min(qp.values()), max(qp.values())], "fill": round(sum(sizes) / sum(slot), 3), "tight": tight,
                  "wall_s": round(time.monotonic() - t0, 1),
-                 "dec_s": round(t_dec, 1), "enc_s": round(t_enc, 1)}
+                 "dec_s": round(t_dec, 1), "enc_s": round(t_enc, 1), "extbrc": int(xp_any), "recodes": recodes}
 
 
 def _share_ids(S, ps, pad=None):
@@ -1577,7 +1691,7 @@ def _plan(orig, a, rep, work):
             t["clk"] = mp4audio.audio_clock(src, t, i)
     return SimpleNamespace(
         donor_audio=daud, voff_a=off, src=src, odur=orig.duration / ts + clk,
-        mp4=True, gpu=gpu, qsv=qsv, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
+        mp4=True, gpu=gpu, qsv=qsv, extbrc=bool(qsv) and EXTBRC != "off" and (EXTBRC == "on" or (codec == AVC and pf == "yuv420p")), floor51={}, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
         chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
         preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, meta=meta, rpus=rpus,
@@ -1632,7 +1746,7 @@ def build_chunk(S, c):
     gs = range(ch["i0"], ch["i1"])
     runs = _runs(S, gs)
     got = []
-    if getattr(S, "qsv", None) and not S.pilot:  # nothing learnt yet: one GOP first, so the others start near their QPs
+    if getattr(S, "qsv", None) and not S.pilot and not getattr(S, "extbrc", False):  # nothing learnt yet (ExtBRC: an unseeded GOP costs recodes, not passes): one GOP first, so the others start near their QPs
         S.pilot = True  # once per rebuild, even when that GOP leaves no model (too few frames of a type)
         if len(runs) > 1:
             got = _encode_run(S, runs.pop(0), 1)  # alone: its budget is one GOP's
