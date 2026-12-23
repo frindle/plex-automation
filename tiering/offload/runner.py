@@ -73,6 +73,7 @@ UNOBTAINABLE = {"chunk mismatch": "chunk mismatch on every copy",
 LOCAL_OPEN = "the local file is open; deferred"  # == substitute.LOCAL_OPEN (a test holds them equal)
 READS_SPENT = "the cap on whole-file background reads is spent; deferred"  # == substitute.READS_SPENT
 STOPPED = "the runner is stopping; deferred"  # == substitute.STOPPED
+RESTORE_MISS_DAYS = 7.0  # a row qualify refused with no_restore_path (no second upload, no pack) is qualified again after this long: each try costs minutes of searches
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
@@ -1290,6 +1291,7 @@ class Runner:
         self.replacing: set = set()  # ids a background replace is working on
         self.stitching: set = set()  # ids a stitched-file follow-up is working on
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
+        self.restore_miss: dict = {}  # id -> when qualify found no restore path for it (kept in kv)
         self.damaged: dict = {}  # id -> [size, mtime_ns] of an L qualify found damaged (kept in kv)
         self.ops_seq = 0  # last events row read for alerts
         self.flag_seq = 0  # last events row read for weekly flags
@@ -1602,6 +1604,7 @@ class Runner:
         with self.mu:
             self.want_last = {**{str(k): float(v) for k, v in saved.items()}, **self.want_last}
         self.flagged = set(self._kv_get(db, "flagged", []))
+        self.restore_miss = {str(k): float(v) for k, v in (self._kv_get(db, "restore_miss", {}) or {}).items()}
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
 
@@ -5344,6 +5347,11 @@ class Runner:
                 log.info("demote %s skipped: no exact NZB found %.1f days ago, searched again after %d days",
                          id, (now - miss) / DAY, NZB_MISS_DAYS)
                 return
+            miss = self.restore_miss.get(str(id))
+            if miss is not None and now < miss + RESTORE_MISS_DAYS * DAY:
+                log.info("demote %s skipped: no restore path found %.1f days ago, searched again after %d days",
+                         id, (now - miss) / DAY, RESTORE_MISS_DAYS)
+                return
             # a peek: qualify takes its own count at its whole-file read. With that read switched
             # off no qualify makes one (a row is proven by its PAR2 or refused), so a counter the
             # day's promotes spent stops no demote.
@@ -5395,6 +5403,10 @@ class Runner:
                         self._save_night()
                     if count >= SUSPECT_ALERT_ROWS:
                         self._once("altmount_suspect", f"night {n['start']}", rows=count)
+                if list(q.reasons) == ["no_restore_path"]:
+                    with self.mu:
+                        self.restore_miss[str(id)] = now
+                    self._kv_set_copy(db, "restore_miss", self.restore_miss)
                 if list(q.reasons) == ["no_exact_nzb"]:
                     with self.mu:
                         self.nzb_miss[str(id)] = now

@@ -152,3 +152,47 @@ def test_runner_does_not_search_again_every_night_for_a_row_with_no_exact_nzb(tm
         assert len(calls) == 2
     finally:
         rig.close()
+
+
+def _miss_rig(tmp_path, monkeypatch, reasons):
+    rig = Rig(tmp_path, monkeypatch)
+    row = {"id": "e" * 16, "state": "whole", "lib_path": str(tmp_path / "h.mkv"),
+           "release_name": "X", "size": 5, "sha256": "x"}
+    with open(row["lib_path"], "wb") as fh:
+        fh.write(b"12345")
+    st.upsert(rig.db, row)
+    calls = []
+
+    class Q:
+        ok, fields = False, {}
+        steps = {"restore": {"ok": False}}
+    Q.reasons = reasons
+    rig.deps.qualify = lambda r: (calls.append(r["id"]), Q)[1]
+    rig.runner.disk[row["id"]] = row["lib_path"]
+    rig.runner.durations[row["id"]] = 2 * 3600 * 1000
+    return rig, row["id"], calls
+
+
+def test_runner_does_not_qualify_again_every_night_for_a_row_with_no_restore_path(tmp_path, monkeypatch):
+    rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["no_restore_path"])
+    try:
+        day = 86400.0
+        rig.runner._demote_one(rig.db, id, rig.clock())
+        rig.runner._demote_one(rig.db, id, rig.clock() + day)  # the next night
+        assert len(calls) == 1
+        assert rig.runner._kv_get(rig.db, "restore_miss", {})[id]
+        rig.runner._demote_one(rig.db, id, rig.clock() + 8 * day)  # a week on: asked again
+        assert len(calls) == 2
+    finally:
+        rig.close()
+
+
+def test_other_refusals_record_no_restore_miss(tmp_path, monkeypatch):
+    for reasons in (["restore_check_unsure"], ["no_exact_nzb"], ["no_restore_path", "x"]):
+        rig, id, calls = _miss_rig(tmp_path, monkeypatch, reasons)
+        try:
+            rig.runner._demote_one(rig.db, id, rig.clock())
+            assert calls == [id] and not rig.runner.restore_miss
+            assert not rig.runner._kv_get(rig.db, "restore_miss", {})
+        finally:
+            rig.close()
