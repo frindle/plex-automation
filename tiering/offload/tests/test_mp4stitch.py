@@ -918,6 +918,7 @@ def _refine_gop(tmp_path, monkeypatch, size_at, x=1e-6, side=None):
 
 def test_a_gop_that_fits_far_under_its_slots_is_encoded_again_at_lower_qps(tmp_path, monkeypatch):
     # 20 bytes at the default QP 24 (slots 80 to 300), 6 QP lower doubles it: two refinements stay inside the slots
+    monkeypatch.setattr(m4, "REFINE_PASSES", 2)
     out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: round(20 * 2 ** ((24 - q) / 6)))
     assert rep["passes"] == 3 and rep["refined"] == 2
     assert all(seen[2][r] < seen[1][r] < seen[0][r] for r in seen[0])  # every frame was far under its slot
@@ -1365,3 +1366,35 @@ def test_the_progress_line_gives_seconds_and_passes_a_gop():
     assert ls._gop_text({"gops": 0}, 24) == ""
     t = ls._gop_text({"gops": 4, "passes": 6, "gop_s": 40.0, "dec_s": 12.0, "enc_s": 24.0, "frames": 320}, Fraction(24))
     assert "10.0 s each" in t and "1.5 passes" in t and "0.3x" in t
+
+
+def test_repair_qp_puts_offenders_back_and_keeps_the_other_lowered_qps():
+    out = m4._repair_qp({0: 21, 1: 22, 2: 10, 3: 51}, {0: 24, 1: 24, 2: 13, 3: 51}, {1, 2})
+    assert out == {0: 21, 1: 24, 2: 13, 3: 51} and all(10 <= q <= 51 for q in out.values())
+
+
+def _one_offender(q):  # the 60-byte frames of the step test; only QP 22 (rank 1, slot 100) goes over
+    return 500 if q == 22 else round(60 * 2 ** ((24 - q) / 6))
+
+
+def test_a_refinement_pass_with_one_frame_over_is_repaired_and_the_next_pass_shipped(tmp_path, monkeypatch):
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, _one_offender)
+    assert rep["repaired"] == 1 and rep["refined"] >= 1 and rep["passes"] <= m4.HARD_PASSES
+    assert seen[2][1] == 24 and seen[2][0] == 21  # the offender is back, the other lowered QPs stay
+    assert all(s[1] == 24 for s in seen[2:])  # and it is never lowered again
+
+
+def test_a_repair_that_cannot_be_afforded_goes_back_to_the_pass_before(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "REFINE_PASSES", 1)  # the one refinement is spent: no repair left
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, _one_offender)
+    assert rep["repaired"] == 0 and rep["refined"] == 0 and rep["passes"] == 2 and rep["qp"] == [24, 24]
+    monkeypatch.setattr(m4, "REFINE_PASSES", 4)
+    _o, rep, _s = _refine_gop(tmp_path, monkeypatch, _one_offender, x=1e9)  # the time gate refuses all of it
+    assert rep["repaired"] == 0 and rep["passes"] == 1
+
+
+def test_a_repair_never_needs_more_than_the_hard_passes(tmp_path, monkeypatch):
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: 20 if q >= 24 else 500)  # 7 over, more than n // 4: no repair
+    assert rep["repaired"] == 0 and len(seen) == 2
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q: 500 if q in (21, 22) else round(60 * 2 ** ((24 - q) / 6)))
+    assert len(seen) <= m4.HARD_PASSES
