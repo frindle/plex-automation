@@ -24,7 +24,11 @@
  *        them per frame (default 6). The runtime ships the LAST attempt, so a probe never ends on an unknown QP: a
  *        lower QP is only tried between the highest QP known over and this one, and an over attempt after a fit is
  *        known goes back to that fit. At QP 51 a frame is accepted over (a BIG there becomes a panic skip). A frame
- *        left over budget does not fail the run: the sidecar says so and the caller falls back for it. AVC, 8-bit.
+ *        left over budget does not fail the run: the sidecar says so and the caller falls back for it. AVC and HEVC (8-bit and Main 10).
+ *        QPs are the slice QP in both depths (1..51): 10-bit CQP offsets its QP by +12 for the API, but the ExtBRC callback's
+ *        QpY is the slice QP itself (measured from the slice headers: QpY 30 codes slice QP 30). Start QP: a start far below the
+ *        fit (4K HEVC, first attempt 5x over its budget or more) has made the runtime fail a SMALL recode with
+ *        MFX_ERR_DEVICE_FAILED (exit 1, nothing usable): start near the fit, or fall back on a non-zero exit.
  * <out>.fr (extbrc=1): a line per frame in list order: <index> <CodedFrameSize> <QP> <recodes> <over 0|1>, the attempt
  *        the bitstream holds.
  * nal=:  the source is an Annex-B AVC stream the encoder's own session decodes into video memory (no spool, no copy);
@@ -143,7 +147,7 @@ static mfxStatus brc_ctrl(mfxHDL p, mfxBRCFrameParam *par, mfxBRCFrameCtrl *ctrl
     (void)p;
     memset(ctrl, 0, sizeof *ctrl);
     if (par->EncodedOrder >= (mfxU32)fr_n) { fr_glitch = 1; return MFX_ERR_NONE; }  /* EncodedOrder is the list index: one GOP a process */
-    ctrl->QpY = fr[par->EncodedOrder].qp;
+    ctrl->QpY = fr[par->EncodedOrder].qp;  /* the slice QP itself, 10-bit too (ctl.QP of the CQP path is offset by +12; measured: QpY 30 gives slice QP 30) */
     return MFX_ERR_NONE;
 }
 static mfxStatus brc_update(mfxHDL p, mfxBRCFrameParam *par, mfxBRCFrameCtrl *ctrl, mfxBRCFrameStatus *st) {
@@ -154,6 +158,7 @@ static mfxStatus brc_update(mfxHDL p, mfxBRCFrameParam *par, mfxBRCFrameCtrl *ct
     Fr *f = &fr[par->EncodedOrder];
     int r = brc_decide(f, (int)par->CodedFrameSize, par->NumRecode, &nq);
     st->BRCStatus = r == BR_BIG ? MFX_BRC_BIG_FRAME : r == BR_SMALL ? MFX_BRC_SMALL_FRAME : MFX_BRC_OK;
+    if (getenv("QSVENC_DEBUG")) fprintf(stderr, "frame %d rec %d: qp %d size %d budget %d -> %s%s%d\n", (int)par->EncodedOrder, par->NumRecode, f->qp, (int)par->CodedFrameSize, f->budget, r == BR_BIG ? "BIG" : r == BR_SMALL ? "SMALL" : "OK", r ? " qp " : "", r ? nq : 0);
     if (r != BR_OK) f->qp = nq;
     return MFX_ERR_NONE;
 }
@@ -301,7 +306,6 @@ int main(int argc, char **argv) {
         if (rank[j] >= n || seen[rank[j]]++) die("the frame list's ranks are not 0..n-1 once each", 0);
     }
 
-    if (extbrc && (hevc || depth != 8)) die("extbrc=1 is AVC 8-bit only", 0);
     if ((!srcf == !nalf) || W < 16 || H < 16 || W % 2 || H % 2 || (depth != 8 && depth != 10) || (depth == 10 && !hevc)) die("unsupported picture", 0);
     size_t fsz = (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1);
     if (nalf && (size_t)(npic >= 0 ? npic : n) * fsz > NAL_CAP) too_many(npic >= 0 ? npic : n);  /* before the device is touched */
@@ -359,8 +363,8 @@ int main(int argc, char **argv) {
     par.mfx.RateControlMethod = extbrc ? MFX_RATECONTROL_VBR : MFX_RATECONTROL_CQP;
     if (extbrc) {  /* the numbers are the runtime's HRD and never steer: ExtBRC sets every QP; room for any frame */
         par.mfx.TargetKbps = par.mfx.MaxKbps = 60000;
-        par.mfx.BufferSizeInKB = 8000;
-        par.mfx.InitialDelayInKB = 4000;
+        par.mfx.BufferSizeInKB = hevc ? 16000 : 8000;
+        par.mfx.InitialDelayInKB = hevc ? 8000 : 4000;
     } else par.mfx.QPI = par.mfx.QPP = par.mfx.QPB = 26 + (depth - 8) * 6;
     par.mfx.GopPicSize = 0xffff;  /* never an I of its own: the types are ours */
     par.mfx.GopRefDist = dist;

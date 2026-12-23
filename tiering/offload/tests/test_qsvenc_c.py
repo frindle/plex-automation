@@ -43,8 +43,8 @@ def test_flag_and_list_errors_are_one_clear_line(qsvenc, tmp_path):
     base = ["w=64", "h=64", "nal=" + str(tmp_path / "none.h264")]
     rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "extbrc=1", *base)  # no budget column
     assert rc == 1 and err.startswith("qsvenc: frame list line 1 has 4 fields, expected 5")
-    rc, err = _run(qsvenc, tmp_path, "0 I 26 0 500\n", "extbrc=1", "codec=hevc", *base)
-    assert rc == 1 and "AVC 8-bit only" in err
+    rc, err = _run(qsvenc, tmp_path, "0 I 26 0 500\n", "extbrc=1", "codec=hevc", "depth=10", "w=64", "h=64")  # HEVC Main 10 is allowed: on to the picture check
+    assert rc == 1 and err == "qsvenc: unsupported picture"
     rc, err = _run(qsvenc, tmp_path, "0 I 26 0 500\n", "extbrc=1", "w=64", "h=64")  # neither src= nor nal=
     assert rc == 1 and err == "qsvenc: unsupported picture"
     rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "bogus=1", *base)
