@@ -2605,22 +2605,31 @@ def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None
     return gone
 
 
-def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, busy=(), abort=None) -> tuple:
+def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, busy=(), abort=None, tick=None) -> tuple:
     """(gone, run) of a gone chunk idx: _probe_gone and _dead_run read at the same time, not one after
     the other. The probe's verdict comes from its own picks only (a run read never feeds its counts);
     each keeps its own verdicts, merged into `seen` after. `busy`: chunks being fetched, left out of the
-    probe's picks but not a run's end. A gone release has no run (as in the sequential path)."""
+    probe's picks but not a run's end. A gone release has no run (as in the sequential path). `tick`
+    (the fill's wait lines) is called in the calling thread only: the run read's thread keeps the abort check."""
     run_seen, probe_seen = {}, {}
 
-    def tick():
+    def check():
         if abort is not None and abort.is_set():
             raise InterruptedError("the promote ended")  # stops both reads between rounds
+
+    def tick_here():
+        check()
+        if tick is not None:
+            tick()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="promote-search")
     try:
         fut = pool.submit(_dead_run, reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, run_seen,
-                          tick)
+                          check)
         gone = _probe_gone(reader, paths, _probe_picks(idx, n_chunks, skip | set(busy)), start, end, chunk_size,
-                           digests, tick, probe_seen)
+                           digests, tick_here, probe_seen)
+        while not fut.done():
+            _wait_futures([fut], timeout=0.2)
+            tick_here()
         run = fut.result()
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -2982,17 +2991,21 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 if search:
                     return
                 skip = set(done) | resc.owned()
-                search.update(idx=idx, fut=sx.submit(
+                search.update(idx=idx, t=_mono(), fut=sx.submit(
                     _search, reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks, skip, start,
                     end, chunk_size, digests, seen, set(busy.values()), abort))
 
         def take_search(idx):
             """(gone, run) of the search for chunk idx (or a gone release's, or whose run holds it), waited for; else None"""
+            nonlocal probe_after
             if not search:
                 return None
             fut, until = search["fut"], _mono() + PROBE_S * PROBE_BLIND_X + RUN_S
             if not fut.done() and search["idx"] != idx:
-                return None  # another chunk's search: not waited for, this one probes itself
+                if abs(search["idx"] - idx) > RUN_MAX:
+                    return None  # too far for its run to hold this chunk: this one searches itself
+                log.info("chunk at %d waits for the search of the chunk at %d", start + idx * chunk_size,
+                         start + search["idx"] * chunk_size)
             while not fut.done() and _mono() < until:
                 _wait_futures([fut], timeout=min(1.0, max(0.1, until - _mono())))
                 wait_line()
@@ -3005,6 +3018,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 return None
             gone_, run_ = fut.result()
             if not gone_ and search["idx"] != idx and idx not in run_:
+                if gone_ is False:  # the search probed as it started: this chunk only reads its own run
+                    probe_after = max(probe_after, search["t"] + PROBE_AGAIN_S)
                 return None
             other = search["idx"]
             with slock:
@@ -3152,10 +3167,11 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             if not gone and idx not in resc.owned() and _mono() >= probe_after:
                                 # this chunk, or the whole release? (asked again for a chunk that is not in a
                                 # stretch PROBE_AGAIN_S after the release was found there, until it is "gone")
-                                gone = found[0] if found else _probe_gone(
-                                    reader, [p for p in src.order() if not _is_torrent(p)], _probe_picks(
-                                        idx, n_chunks, done | resc.owned() | set(busy.values())),
-                                    start, end, chunk_size, digests, wait_line, seen)
+                                found = found or _search(
+                                    reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks,
+                                    done | resc.owned(), start, end, chunk_size, digests, seen,
+                                    set(busy.values()), abort, wait_line)
+                                gone = found[0]
                                 if gone is None:  # every read came back unknown: the next gone chunk asks again
                                     probe_after = 0.0
                                 elif not gone:
