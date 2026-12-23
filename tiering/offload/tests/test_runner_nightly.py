@@ -171,6 +171,14 @@ def test_l_check_is_strict(tmp_path, monkeypatch):
         r.close()
 
 
+def _check_first(r):
+    """Run the nightly check to its end before the pass plans anything. Started inside the pass, its
+    thread flags the row at an arbitrary moment: if that is before the pass plans its promotes (a
+    loaded box), the rig's promote makes the row whole and the test sees another outcome."""
+    r.runner._weekly(r.runner.db(), r.clock())
+    r.runner.join()
+
+
 def _lose(r):
     mid = ids_for("Alpha")[3]
     r.e.prim.ids.discard(mid)
@@ -212,6 +220,7 @@ def test_a_transient_miss_that_reads_right_again_never_leads_to_lost(tmp_path, m
         monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
             "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
         mid = _lose(r)
+        _check_first(r)
         r.run()
         r.e.prim.ids.add(mid)  # the provider answers again
         r.e.sec.ids.add(mid)
@@ -272,6 +281,7 @@ def test_all_rejected_releases_mean_the_arr_file_stays(tmp_path, monkeypatch):
             "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
         arr.releases = [{"guid": "g1", "title": "release", "rejected": True}]
         _lose(r)
+        _check_first(r)
         r.run()
         r.clock.t += 7200
         r.run()

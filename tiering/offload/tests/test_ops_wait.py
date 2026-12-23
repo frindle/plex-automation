@@ -416,16 +416,22 @@ def test_fdatasync_runs_between_the_write_and_the_fill_line(tmp_path, monkeypatc
 class Wide(FakeReader):
     """Counts the reads in flight at once; each read takes a moment, like the remote."""
 
-    def __init__(self, data, **kw):
+    def __init__(self, data, rendezvous=0, **kw):
         super().__init__(data, **kw)
         self.mu = threading.Lock()
         self.now = self.most = 0
+        self.rendezvous = rendezvous  # the first reads wait until this many are in flight at once
+        self.met = threading.Event()
 
     def read_range(self, remote_path, offset, length):
         with self.mu:
             self.now += 1
             self.most = max(self.most, self.now)
+            if self.now >= self.rendezvous:
+                self.met.set()
         try:
+            if self.rendezvous:  # a loaded box can run the reads one after another within 10 ms
+                self.met.wait(30)
             time.sleep(0.01)
             return super().read_range(remote_path, offset, length)
         finally:
@@ -436,7 +442,7 @@ class Wide(FakeReader):
 def test_watched_promote_fetches_several_chunks_at_once(big, monkeypatch):
     env = big
     monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "4")
-    reader, pauses = Wide(env.data), []
+    reader, pauses = Wide(env.data, rendezvous=4), []
     r = env.promote(reader, urgent=lambda: True, pause=lambda: pauses.append(1))
     assert r.ok and r.state == "whole"
     assert reader.most == 4, "a watched file is fetched 4 chunks at a time"
