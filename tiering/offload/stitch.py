@@ -54,6 +54,8 @@ CUE_HOLE_MAX_S = 60      # widest stretch the video cues may skip before a file 
 MIN_CONF = 0.35          # alignment refused below this normalised correlation
 MAX_DRIFT_S = 0.040      # audio offset after the gap may differ this much from the one before it
 MAX_RETRY = 5            # per-interval lower-bitrate re-encodes
+LIVE_RAMP_S = (4.0, 8.0, 16.0, 24.0)  # a live 4K hot take starts on short pieces so the first bytes are ready sooner
+LIVE_RAMP_MIN_W = 2560
 CHUNK_S = 30.0           # video is encoded in chunks of whole cue intervals, each at its own rate
 RUN_RATIO = 0.6          # a chunk's encode is split where an interval's room falls under this share of another's in its run
 FILL_MIN = 0.8           # an interval whose picture fills less of its room than this gets a second, richer encode
@@ -4462,21 +4464,25 @@ def qsv_pix_fmt(pf):
     return {"yuv420p": "nv12", "yuv420p10le": "p010le"}.get(pf, pf)
 
 
-def chunk_ranges(durs, chunk_s):
-    """consecutive interval index ranges [i0, i1), each closed once it holds chunk_s seconds; a short tail
-    joins the chunk before it"""
+def chunk_ranges(durs, chunk_s, ramp=()):
+    """consecutive interval index ranges [i0, i1), each closed once it holds its target seconds (piece n: ramp[n], then
+    chunk_s); a short tail joins the chunk before it when that one is a full chunk"""
     out, i0, acc = [], 0, 0.0
     for i, d in enumerate(durs):
         acc += d
-        if acc >= chunk_s:
+        if acc >= (ramp[len(out)] if len(out) < len(ramp) else chunk_s):
             out.append((i0, i + 1))
             i0, acc = i + 1, 0.0
     if i0 < len(durs):
-        if out and acc < chunk_s / 2:
+        if len(out) > len(ramp) and acc < chunk_s / 2:
             out[-1] = (out[-1][0], len(durs))
         else:
             out.append((i0, len(durs)))
     return out
+
+
+def live_ramp(a, vt):
+    return LIVE_RAMP_S if getattr(a, "at", None) is not None and vt["w"] >= LIVE_RAMP_MIN_W else ()
 
 
 def x265_threads() -> list:
@@ -5503,6 +5509,7 @@ def plan(a, rep, work):
     vt = next((t for t in otr if t["type"] == 1), None)
     if vt is None or vt["codec"] not in ("V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1", "V_MPEG2", "V_VP9"):
         raise Unsupported("video codec %s" % (vt or {}).get("codec"))
+    ramp = live_ramp(a, vt)
     vcues = orig.vcues()
     if getattr(a, "at", None) is not None:
         # a live rebuild names the byte range: both ends must be video cue clusters
@@ -6235,7 +6242,7 @@ def plan(a, rep, work):
         orig_vbps = ((B - A - other) if lost else stats.get(vt["number"], [0, 0])[0]) * 8 / gap_s
         if why_b:
             raise JoinRefuse(why_b)
-        for c, (i0, i1) in enumerate(chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S)):
+        for c, (i0, i1) in enumerate(chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S, ramp)):
             chunks.append(dict(i0=i0, i1=i1, k0=kidx[i0], k1=kidx[i1] if i1 < len(kidx) else N))
             if not long_gap:  # a long gap: build_chunk sets them, with the chunk's block of the other tracks
                 chunks[c]["bps"], chunks[c]["maxr"] = chunk_rate(ivs, i0, i1, tight[i0:i1], secs)
@@ -6334,7 +6341,7 @@ def extra_video(t2, k, c):
     X = SimpleNamespace(vt=vt2, v=v2, keep_ps=length_prefixed(pv2["nals"], nl2), pid=pid, nal_len=nl2, meta=meta, rpus=rpus)
     bps = max(0.85 * stats.get(n2, [0, 0])[0] * 8 / gap_s, 2e5)
     out = []
-    for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S):
+    for i0, i1 in chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S, c["ramp"]):
         k0, k1 = kidx2[i0], kidx2[i1] if i1 < len(kidx2) else N2
         f = tmp("xv_%d_%d.mkv" % (n2, i0))
         timed(video_cmd(v2, repl, secs(T2[k0]) + voff - so - 0.3 / float(fps), (k1 - k0) / float(fps) + 1.0, bps, bps * 1.5, bps * 1.5,
