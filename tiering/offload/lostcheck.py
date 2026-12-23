@@ -191,9 +191,9 @@ def confirm(db, row, *, state, reader, importer, manifest_dir, stat_nzb, recheck
     try:
         got = ensure_remote(db, row, state=state, reader=reader, importer=importer,
                             manifest_dir=manifest_dir, read_nzb=read_nzb)
-        if got == "reimported":
-            return "readable"
-        if got not in ("present", "absent"):
+        # "reimported" falls through: a remote that came back must still pass the STAT, or an upload
+        # with a dead article flips the row back to offloaded unexamined
+        if got not in ("present", "absent", "reimported"):
             return "unsure"
         per = _stat_each(stat_nzb, row["nzb_path"]) if row.get("nzb_path") else {}
         if any(v["nzb_bad"] for v in per.values()):
