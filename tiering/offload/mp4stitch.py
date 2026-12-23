@@ -1415,8 +1415,9 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     S.extbrc_why = str(e)[:200]
                     if S.xb_fail >= XB_FAILS:
                         S.extbrc = False
+                if not xp_any:  # no ExtBRC pass of this GOP finished: qp holds ExtBRC's start QPs (HEVC: the floor), so plain CQP starts from the model's
+                    qp = dict(qp0)
                 xb, xp_any, tries, pas = False, False, 0, pas - 1
-                qp = dict(qp0)  # not ExtBRC's start QPs (HEVC: the floor for every picture): the model's
                 continue
             if pre and qsv:  # the grey IDR's access unit is dropped, its sets kept for the GOP's IDR
                 aus = _radl_fix([(aus[0][0], aus[1][1], aus[1][2])] + aus[2:], [rank[i] for i in D], lead)
