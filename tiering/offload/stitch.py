@@ -7068,10 +7068,10 @@ def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES, dea
     overflowed is next asked halfway between its scale and the lowest that overflowed; one whose richer encode fit but
     did not grow is done. Consecutive asks within 20% share one encode at the lowest. Returns the intervals that took one.
     With a deadline (live: a viewer is waiting) round 0 runs on LIVE0_* whatever the time, and a later group runs only if
-    the last encode's wall (`last`: the run's first encode) still ends before it"""
+    the last encode's wall per interval (`last`: the run's first encode, over [a, b)) times the group's intervals still ends before it"""
     got, done, scale, hi = set(), set(), {}, {}
     now = now or time.monotonic
-    est, stop = last, False
+    per_iv, stop = last / max(b - a, 1), False  # wall seconds of an encode per interval
 
     def used(i):
         return sum(len(d_) for _t, _k, d_ in vpk[i])
@@ -7093,26 +7093,28 @@ def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES, dea
         for k, w in enumerate(want):
             if w is None:
                 continue
-            if groups and groups[-1][1] == k and max(w, groups[-1][3]) <= 1.2 * min(w, groups[-1][3]):
-                groups[-1][1], groups[-1][2], groups[-1][3] = k + 1, min(w, groups[-1][2]), w
+            s_ = scale.get(a + k, 1.0)  # the shared (lowest) ask must stay above every member's own scale
+            if groups and groups[-1][1] == k and max(w, groups[-1][3]) <= 1.2 * min(w, groups[-1][3]) \
+                    and min(w, groups[-1][2]) >= 1.02 * max(s_, groups[-1][4]):
+                groups[-1][1], groups[-1][2], groups[-1][3], groups[-1][4] = k + 1, min(w, groups[-1][2]), w, max(s_, groups[-1][4])
             else:
-                groups.append([k, k + 1, w, w])
+                groups.append([k, k + 1, w, w, s_])
         log.debug("fills [%d,%d) round %d: %s | asks %s", a, b, p_, " ".join("%.2f" % x for x in fl),
                   " ".join("[%d,%d)@%.2f" % (a + g[0], a + g[1], g[2]) for g in groups) or "none")
         if not groups:
             break
-        for ga, gb, f, _l in groups:
-            if deadline is not None and p_ > 0 and now() + est > deadline:
-                log.info("fills [%d,%d) stop at round %d: %.1f s left, an encode took %.1f s", a, b, p_, deadline - now(), est)
+        for ga, gb, f, _l, _s in groups:
+            if deadline is not None and p_ > 0 and now() + per_iv * (gb - ga) > deadline:
+                log.info("fills [%d,%d) stop at round %d: %.1f s left, an interval took %.2f s", a, b, p_, deadline - now(), per_iv)
                 stop = True
                 break
             t_g = now()
             got_g = run(a + ga, a + gb, bps * f, maxr * f)
-            est = now() - t_g
+            per_iv = (now() - t_g) / max(gb - ga, 1)
             for i, v2 in got_g.items():
                 if not fits(i, v2):
                     hi[i] = min(hi.get(i, f), f)
-                elif sum(len(d_) for _t, _k, d_ in v2) > used(i):
+                elif f > scale.get(i, 1.0) and sum(len(d_) for _t, _k, d_ in v2) > used(i):
                     vpk[i], rate[i], scale[i] = v2, int(bps * f), f
                     got.add(i)
                 elif f > scale.get(i, 1.0):

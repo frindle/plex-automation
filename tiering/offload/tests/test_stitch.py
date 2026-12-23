@@ -3390,10 +3390,29 @@ def test_live_refill_past_deadline_runs_deploy_71s_one_pass_and_no_more():
     assert asked == [(1, 2, round(100 * min(1.8, 0.92 / 0.6), 2))]  # 0.9 is over LIVE0_MIN: not asked
 
 
-def test_live_refill_stops_before_the_group_that_would_end_past_the_deadline():
-    # round 0 asks intervals 0 and 2 (two groups); both land at 0.92, round 1 would ask each again
-    asked = _live_refill([700, 900, 700], [3.0], deadline=10.0)
-    assert len(asked) == 3 and asked[2][:2] == (0, 1)  # round 1: the first group runs (6 + 3 <= 10), the second does not, no round 2
+def test_live_refill_stops_at_the_first_group_past_the_deadline_and_runs_nothing_later():
+    # round 0: groups 0, 2, 4 (3 s each); round 1 asks five groups: the first runs (9 + 3 <= 13), the second does not
+    asked = _live_refill([700, 900, 700, 900, 700], [3.0], deadline=13.0)
+    assert len(asked) == 4 and asked[3][:2] == (0, 1)  # not the third group, not a round 2
+
+
+def test_live_refill_scales_the_estimate_by_the_next_groups_intervals():
+    # round 0: interval 0 alone takes 1 s; round 1: it takes 2 s again, then [1, 3) would take 2 * 2 s: 3 + 4 > 6
+    asked = _live_refill([700, 900, 900], [1.0, 2.0], deadline=6.0)
+    assert [x[:2] for x in asked] == [(0, 1), (0, 1)]
+
+
+def test_refill_never_shares_an_encode_below_a_members_scale():
+    # A: asked 2.16 (fill .45), lands .9; B: asked 1.62, lands .75; round 1 asks A 2.32 and B 2.09, within 20%
+    # but B's 2.09 is below A's 2.16: they must not share an encode at 2.09
+    land, asked = {0: 900, 1: 750}, []
+    vpk = {0: [(0, 1, b"x" * 450)], 1: [(0, 1, b"x" * 600)]}
+
+    def run(a, b, bps, maxr):
+        asked.append((a, b))
+        return {i: [(0, 1, b"x" * land[i])] for i in range(a, b)}
+    st.refill(0, 2, 100.0, 110.0, [1000, 1000], vpk, {}, run, lambda i, pk: True, passes=2)
+    assert asked[:2] == [(0, 1), (1, 2)] and (0, 2) not in asked
 
 
 def test_live_refill_estimates_with_the_previous_groups_wall_not_the_base_encode():
