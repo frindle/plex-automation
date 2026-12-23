@@ -470,9 +470,41 @@ def test_a_waiting_player_gets_the_fill_file_before_the_head_tail_check(tmp_path
     env, head, rd = _seam_env(tmp_path)
     fp = ops.fill_path(env.root / "manifests", ID)
     seen = []
-    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: seen.append(os.path.exists(fp) and open(fp).read()) or "")
+    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: seen.append(_read(fp)) or "")
     assert env.promote(rd, urgent=lambda: hot).ok
-    assert "wait\n" in seen[0] if hot else "wait" not in (seen[0] or "")
+    assert ("wait\n" in (seen[0] or "")) if hot else "wait" not in (seen[0] or "")
+
+
+def _read(fp):
+    if not os.path.exists(fp):
+        return ""
+    with open(fp) as f:
+        return f.read()
+
+
+def test_an_error_after_the_wait_line_leaves_a_failed_line_and_no_file(tmp_path, monkeypatch):
+    env, head, rd = _seam_env(tmp_path)
+    fp = ops.fill_path(env.root / "manifests", ID)
+    held = []
+    monkeypatch.setattr(ops, "_sleep", lambda s: held.append(_read(fp)))
+    def boom(*a):
+        raise ValueError("malformed record")
+    monkeypatch.setattr(ops, "_stub_ends_problem", boom)
+    with pytest.raises(ValueError):
+        env.promote(rd, urgent=lambda: True)
+    assert held and "failed " in held[0] and "wait\n" in held[0]  # players get EIO, not an endless wait
+    assert not os.path.exists(fp)  # this promote made it
+
+
+def test_a_background_promote_whose_player_arrives_mid_fetch_rebuilds_the_dead_chunk(tmp_path):
+    from tiering.offload.tests.test_livestitch import FakeRescue
+    env, head, lo, hi, hook, rd = world(tmp_path, eta=10_000.0)
+    rd.hi = lo + CS
+    fake = FakeRescue()
+    # not watched when the loop turns, watched once the dead chunk has been asked for
+    r = env.promote(rd, urgent=lambda: any(o >= lo for o in rd.asked(PRIMARY)),
+                    want=lambda: lo, rescue=fake)
+    assert r.ok and fake.taken == (lo - head) // CS
 
 
 def test_early_listing_skips_a_chunk_whose_bytes_differ(tmp_path, monkeypatch):

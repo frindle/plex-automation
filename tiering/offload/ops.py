@@ -1749,34 +1749,48 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         if fill_has_failed(fpath):
             _drop_failed_lines(fpath)
             made = made or (not swapped and os.path.getsize(fpath) == 0)  # it left the file empty: also this promote's to remove
-        if not swapped and urgent is not None and urgent():  # a player waits: tierfs must see the promote before the head/tail check
-            with open(fpath, "a") as f:
-                f.write("wait\n")
-        if not swapped:  # a player read of a seam chunk must not wait for the head/tail check
-            _list_seams_early(stub, fpath, row, head_len, size - tail_len, chunk_size, chunk_digests)
-        # the stub's own head and tail must match the manifest before a whole-file fill is spent
-        t_ends = time.monotonic()
-        bad = _stub_ends_problem(stub, man, size, livestitch.undo(stub, id))
-        log.info("promote of %s: head/tail check %.1f s", id[:8], time.monotonic() - t_ends)
-        if bad:
-            res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step)
-            if res is not None:
-                if made and res.state != "failed":  # a permanent failure keeps its line for waiting players
+        try:
+            if not swapped and urgent is not None and urgent():  # a player waits: tierfs must see the promote before the head/tail check
+                try:
+                    fd = os.open(fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+                    try:
+                        os.write(fd, b"wait\n")
+                    finally:
+                        os.close(fd)
+                except OSError:  # a lost write only costs tierfs the early sight of the promote
+                    log.warning("promote of %s: the wait line was not written", id[:8])
+            if not swapped:  # a player read of a seam chunk must not wait for the head/tail check
+                _list_seams_early(stub, fpath, row, head_len, size - tail_len, chunk_size, chunk_digests)
+            # the stub's own head and tail must match the manifest before a whole-file fill is spent
+            t_ends = time.monotonic()
+            bad = _stub_ends_problem(stub, man, size, livestitch.undo(stub, id))
+            log.info("promote of %s: head/tail check %.1f s", id[:8], time.monotonic() - t_ends)
+            if bad:
+                res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step)
+                if res is not None:
+                    if made and res.state != "failed":  # a permanent failure keeps its line for waiting players
+                        _rm(fpath)
+                    return res
+            # the chunks still to write must fit, with a margin (a full disk stops here): the
+            # restore's 1 GiB, or 1% of the volume when that is smaller, so a small disk can still
+            # take a promote that fits it
+            todo = len(chunk_digests) - len(_read_fill(fpath, head_len, chunk_size, len(chunk_digests)))
+            du = shutil.disk_usage(os.path.dirname(stub) or ".")
+            # no room is kept for a live rebuild here: most promotes never rebuild, and its replacement cache
+            # keeps a piece only while the fill's remaining chunks and livestitch.WORK_MARGIN stay free
+            if todo and du.free < todo * chunk_size + min(RESTORE_SPACE_MARGIN, du.total // 100):
+                res = _stall_players(db, id, fpath, head_len, "promote_disk_full",
+                                     "not enough free space beside the stub to fill the middle", step)
+                if made:  # no fill runs: a left file would slow tierfs's failing reads
                     _rm(fpath)
                 return res
-        # the chunks still to write must fit, with a margin (a full disk stops here): the
-        # restore's 1 GiB, or 1% of the volume when that is smaller, so a small disk can still
-        # take a promote that fits it
-        todo = len(chunk_digests) - len(_read_fill(fpath, head_len, chunk_size, len(chunk_digests)))
-        du = shutil.disk_usage(os.path.dirname(stub) or ".")
-        # no room is kept for a live rebuild here: most promotes never rebuild, and its replacement cache
-        # keeps a piece only while the fill's remaining chunks and livestitch.WORK_MARGIN stay free
-        if todo and du.free < todo * chunk_size + min(RESTORE_SPACE_MARGIN, du.total // 100):
-            res = _stall_players(db, id, fpath, head_len, "promote_disk_full",
-                                 "not enough free space beside the stub to fill the middle", step)
-            if made:  # no fill runs: a left file would slow tierfs's failing reads
+        except Exception:  # a "wait" line with no failed line would make players wait for good (each retry counts as progress)
+            _mark_failed(fpath, head_len)
+            _sleep(FAILED_HOLD_S)
+            _drop_failed_lines(fpath)
+            if made:
                 _rm(fpath)
-            return res
+            raise
         log.info("promote of %s: %.1f s from start to the fill", id[:8], time.monotonic() - t_promote)
         # a row with a twin: the chunk's bytes may come from either upload, so no PAR2 repair
         rp = repair if repair is not None and not row.get("twin_remote_path") else None
@@ -3103,7 +3117,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             tor_wait.add(idx)  # read again from the torrent; players are kept waiting
                             continue
                         tor_wait.discard(idx)
-                        if resc is not None and (hot or resc.active()):
+                        if resc is not None and (hot or (urgent is not None and urgent()) or resc.active()):
                             found = take_search(idx) if not gone and idx not in resc.owned() else None
                             if not gone and idx not in resc.owned() and _mono() >= probe_after:
                                 # this chunk, or the whole release? (asked again for a chunk that is not in a
