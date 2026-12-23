@@ -86,3 +86,67 @@ def test_a_failing_hevc_extbrc_call_falls_back_to_plain_qp_and_three_fails_turn_
 @pytest.mark.parametrize("codec,pf,want", [(m4.AVC, "yuv420p", True), (m4.HEVC, "yuv420p10le", True), (m4.HEVC, "yuv420p", False), (m4.AVC, "yuv420p10le", False)])
 def test_auto_chooses_extbrc_for_avc_8_bit_and_hevc_main10(codec, pf, want):
     assert m4._xb_auto(codec, pf) is want
+
+
+# ---- nal= for HEVC: the replacement's own samples to qsvenc as Annex B
+
+V10 = {"pix_fmt": "yuv420p10le", "fps": "24", "w": 64, "h": 32}
+VT = {"w": 64, "h": 32}
+RV = {"codec_name": "hevc", "pix_fmt": "yuv420p10le", "width": 64, "height": 32}
+
+
+def _hvcc(sets):
+    cp = bytearray(b"\x01" + b"\0" * 20 + b"\x03") + bytes([len(sets)])  # 22 bytes (length size 4 at 21), the array count at 22
+    for t, x in sets:
+        cp += bytes([t]) + (1).to_bytes(2, "big") + len(x).to_bytes(2, "big") + x
+    return bytes(cp)
+
+
+def _fake_layout(monkeypatch, codec=m4.HEVC, n=6):
+    sets = [(32, b"\x40\x01v"), (33, b"\x42\x01s"), (34, b"\x44\x01p")]
+    samples = []
+    for i in range(n):  # sample 0 and 3 are IDR (19) and CRA (21); the rest TRAIL_R (1); every one has an RPU (62)
+        typ = {0: 19, 3: 21}.get(i, 1)
+        nals = [bytes([typ << 1, 1]) + bytes([0x80, i]), bytes([62 << 1, 1]) + b"rpu"]
+        samples.append(b"".join(len(x).to_bytes(4, "big") + x for x in nals))
+    offs = [sum(len(x) for x in samples[:i]) for i in range(n)]
+    blob = b"".join(samples)
+    lay = SimpleNamespace(tracks={1: {"codec": codec, "entries": 1, "private": _hvcc(sets)}}, vtrack=1, timescale=1000, cts=None, dts=None, offs=offs, sizes=[len(x) for x in samples], sync=[0, 3],
+                          _read=lambda o, k: blob[o:o + k], f=SimpleNamespace(close=lambda: None))
+    lay.dts = [i * 1000 / 24 for i in range(n)]
+    lay.cts = list(lay.dts)
+    monkeypatch.setattr(m4, "Mp4Layout", lambda path: lay)
+    monkeypatch.setattr(m4, "_clock", lambda path, lay, i: 0.0)
+    return lay
+
+
+def test_nal_plan_takes_an_hevc_10_bit_replacement_and_refuses_the_rest(monkeypatch):
+    _fake_layout(monkeypatch)
+    R, why = m4._nal_plan("r.mp4", RV, V10, False, VT, 0.0, 0.0, {})
+    assert why is None and R.codec == m4.HEVC and [x[0] >> 1 & 63 for x in R.ps] == [32, 33, 34] and R.nl == 4
+    for rv, v, vt, want in [
+        (dict(RV, pix_fmt="yuv420p"), V10, VT, "replacement is hevc yuv420p"),  # 8-bit into a Main 10 rebuild
+        (dict(RV, codec_name="av1"), V10, VT, "replacement is av1"),
+        (RV, dict(V10, post_vf="tonemap"), VT, "needs a filter"),
+        (RV, V10, {"w": 64, "h": 30}, "another size"),
+    ]:
+        assert want in m4._nal_plan("r.mp4", rv, v, False, vt, 0.0, 0.0, {})[1]
+    assert "another frame rate" in m4._nal_plan("r.mp4", RV, dict(V10, fps="30"), False, VT, 0.0, 0.0, {})[1]
+
+
+def test_nal_plan_refuses_an_avc_track_under_an_hevc_replacement_stream(monkeypatch):
+    _fake_layout(monkeypatch, codec=m4.AVC)
+    assert "not one plain HEVC track" in m4._nal_plan("r.mp4", RV, V10, False, VT, 0.0, 0.0, {})[1]
+
+
+def test_cut_nal_starts_an_hevc_gop_at_an_idr_not_a_cra_and_leaves_the_rpu_out(tmp_path, monkeypatch):
+    lay = _fake_layout(monkeypatch)
+    R, _ = m4._nal_plan("r.mp4", RV, V10, False, VT, 0.0, 0.0, {})
+    S = SimpleNamespace(nal=R, ivs=[{"s": 4, "e": 6}], orig=SimpleNamespace(cts=lay.cts, timescale=1000), clk=0.0, voff=0.0, fr_r=24,
+                        v={"fps": "24", "w": 64, "h": 32})  # the GOP shows samples 4 and 5: the CRA at 3 is no start, the IDR at 0 is
+    path, pre, npic = m4._cut_nal(S, 0, str(tmp_path / "g.nal"))
+    assert (pre, npic) == (4, 6)
+    data = open(path, "rb").read()
+    nals = [x for x in data.split(b"\0\0\0\1") if x]
+    types = [x[0] >> 1 & 63 for x in nals]
+    assert types[:3] == [32, 33, 34] and 62 not in types and types[3] == 19 and types.count(19) == 1 and len(nals) == 3 + 6
