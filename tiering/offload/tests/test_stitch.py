@@ -1240,6 +1240,16 @@ def test_chunk_ranges_close_at_the_chunk_length_and_fold_a_short_tail():
     assert st.chunk_ranges([5], 30) == [(0, 1)]
 
 
+def test_chunk_ranges_ramp_and_live_ramp_gate():
+    assert st.chunk_ranges([2] * 40, 30, ramp=(4, 8, 16)) == [(0, 2), (2, 6), (6, 14), (14, 29), (29, 40)]
+    assert st.chunk_ranges([2] * 40, 30, ramp=()) == st.chunk_ranges([2] * 40, 30)
+    assert st.chunk_ranges([2] * 6, 30, ramp=(4, 8)) == [(0, 2), (2, 6)]  # no full chunk yet: the tail stands alone
+    wide, hd = {"w": 3840}, {"w": 1920}
+    live, offline = SimpleNamespace(at=5), SimpleNamespace()
+    assert st.live_ramp(live, wide) == st.LIVE_RAMP_S
+    assert st.live_ramp(live, hd) == () and st.live_ramp(offline, wide) == ()
+
+
 def test_packet_ticks_are_whole_ticks():
     # E-AC3 stored at alternating 31/32 ms steps: the median of an even count is 31.5, a packet time
     # built from it would not be a tick
