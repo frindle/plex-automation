@@ -84,7 +84,8 @@ def test_every_picture_gets_back_exactly_its_own_nals_by_display_time_from_a_sub
         for tr in (1, 4):
             want = truth(starts, a, b, tr)
             ticks = {t: t for i in range(a, b) for t in (i * 2000 + o * 40 for o in range(PER))}
-            assert sx.kept_meta(hdrm, tr, ticks) == want
+            got = sx.kept_meta(hdrm, tr, ticks)
+            assert got.keys() == ticks.keys() and {k: got[k] for k in want} == want  # the rest take the nearest
 
 
 def test_a_repeat_costs_a_header_only_and_a_scene_change_writes_its_data_again(tmp_path):
@@ -160,8 +161,9 @@ def test_an_mp4_tap_takes_the_nals_out_of_the_samples_as_their_bytes_stream_by(t
     got = sx.kept_meta(hdrm, 1, {k: s[2] for k, s in sel})
     for k, s in sel:
         want = [x for x in sx.split_nals(data[s[0]:s[0] + s[1]], 4) if sx._is_rpu(x) or sx._is_hdr10plus_sei(x)]
-        assert got.get(k, []) == [bytes(x) for x in want]
-    assert any(k not in got for k, _s in sel)  # a sample with none gets none
+        if want:
+            assert got[k] == [bytes(x) for x in want]
+    assert all(k in got for k, _s in sel)  # a sample with none of its own takes the nearest record
     assert any(x for x in got.values())
     with pytest.raises(ValueError):
         subkeep.load(p, samples[1][0], samples[25][0], SHA)  # the kept range starts later
@@ -183,10 +185,29 @@ def test_an_mp4_read_that_skips_bytes_keeps_nothing(tmp_path):
 
 def test_each_rebuilt_picture_takes_the_originals_nals_ahead_of_the_donors_and_meta_drops_the_kind():
     vt, v, want = _stretch()
-    kept = {k: [_HPk(k), _RPUk(k)] for k in want if k % 3}  # pictures 3, 6, 9 carry none: they get none
+    kept = {k: [_HPk(k), _RPUk(k)] for k in want if k % 3}  # pictures 3, 6, 9 are not in the dict: donor_meta itself adds none
     meta, per = sx.donor_meta(vt, v, _dv(8), _donor(), want, [_HPk(99), _RPUk(99)], True, kept=kept)
     assert meta == []
     assert per == {k: kept.get(k, []) for k in want}
+
+
+def _fake_hdrm(times):
+    return (None, [(0, 1, t, 0, sx.length_prefixed([_RPUk(t)], 4)) for t in times])
+
+
+def test_kept_meta_gives_every_key_the_nearest_record_even_past_the_last_or_off_by_more_than_half_a_frame():
+    hdrm = _fake_hdrm([0, 40, 80, 120])
+    got = sx.kept_meta(hdrm, 1, {"a": 80, "rasl": 160, "late": 65, "far": 1000})
+    assert got == {"a": [_RPUk(80)], "rasl": [_RPUk(120)], "late": [_RPUk(80)], "far": [_RPUk(120)]}  # 65 is 0.6 frame off 40
+    assert sx.kept_meta(hdrm, 1, {"x": 500}) == {"x": [_RPUk(120)]}  # one key: no tolerance either
+    assert sx.kept_meta(hdrm, 4, {"a": 0}) == {} and sx.kept_meta(None, 1, {"a": 0}) == {}
+
+
+def test_donor_meta_gives_an_unmatched_picture_the_kept_rpu_not_none():
+    vt, v, want = _stretch()
+    kept = sx.kept_meta(_fake_hdrm([0]), 1, {k: 100 + k for k in want})  # every picture is far from the one record
+    meta, per = sx.donor_meta(vt, v, _dv(8), _donor(), want, [_RPUk(99)], False, kept=kept)
+    assert meta == [] and per == {k: [_RPUk(0)] for k in want}
 
 
 def test_a_kind_the_keep_lacks_still_comes_from_the_donor_and_then_the_repeat():
@@ -235,7 +256,7 @@ def test_the_mp4_rebuild_takes_the_kept_nals_by_sample_ahead_of_the_donor(monkey
     recs = [(0, 1, i * 1000, None, len(_RPUk(i)).to_bytes(4, "big") + _RPUk(i)) for i in range(2, 8) if i != 4]
     hdrm = ({1: 4}, recs)
     meta, per = mp4stitch._donor_meta(orig, vt, v, rv, "r.mkv", 2, 8, 0.0, 0.0, 100, hdrm=hdrm)
-    assert per[2] == [_RPUk(2)] and per[4] == [] and per[7] == [_RPUk(7)]  # not the donor's _RPU(i); 4 carried none
+    assert per[2] == [_RPUk(2)] and per[4] == [_RPUk(3)] and per[7] == [_RPUk(7)]  # not the donor's _RPU(i); 4 carried none: nearest
     assert meta == []
 
 
@@ -273,7 +294,8 @@ def test_an_mkv_offload_keeps_the_hdr_nals_of_the_punched_range_and_remove_delet
         hdrm = subkeep.load(side, row["punch_lo"], row["punch_hi"], e.sha)
         i0, i1 = starts.index(row["punch_lo"]), starts.index(row["punch_hi"])
         ticks = {t: t for i in range(i0, i1) for t in (i * 2000 + o * 40 for o in range(PER))}
-        assert sx.kept_meta(hdrm, 1, ticks) == truth(starts, i0, i1, 1)
+        got, want = sx.kept_meta(hdrm, 1, ticks), truth(starts, i0, i1, 1)
+        assert got.keys() == ticks.keys() and {k: got[k] for k in want} == want
         ev = [x for x in st.events(e.db, e.row["id"]) if x["kind"] == "offload_start"][-1]["detail"]
         assert ev["hdr_kept"]["records"] == len(hdrm[1]) and ev["hdr_kept"]["bytes"] == os.path.getsize(side)
         assert ev["subs_kept"]["freed"] == row["punch_hi"] - row["punch_lo"] - os.path.getsize(subkeep.ahash_path(e.stub, e.row["id"])) - os.path.getsize(side)

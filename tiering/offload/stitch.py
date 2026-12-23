@@ -6656,25 +6656,24 @@ def add_av1_meta(data: bytes, meta: bytes) -> bytes:
 
 def kept_meta(hdrm, track, ticks):
     """{key: [NAL, ...]} of the original's own HDR10+ SEI / RPU NALs of each picture, from a loaded subkeep.HdrTap file
-    (hdrm: what subkeep.load gave). ticks: {key: the picture's block time in the track's ticks}. A picture with no kept
-    NAL is left out. Exact ticks match; a picture whose time the model of a lost stretch put off by less than 0.45 of the
-    frame period takes the nearest record."""
+    (hdrm: what subkeep.load gave). ticks: {key: the picture's block time in the track's ticks}. Every key takes the record
+    nearest its time, with no cut-off: its own when the model of a lost stretch is right, a neighbour's otherwise (the RASL
+    pictures of an open-GOP CRA, whose records lie past the tapped range, take the last pictures before it). No record for
+    the track gives {}."""
     recs = sorted((t, d) for _p, tr, t, _du, d in (hdrm[1] if hdrm else ()) if tr == track)
     if not recs:
         return {}
-    ts, ks = [t for t, _d in recs], sorted(ticks.values())
-    tol = 0.45 * statistics.median(b - a for a, b in zip(ks, ks[1:])) if len(ks) > 1 else 0.0
+    ts = [t for t, _d in recs]
     out = {}
     for k, x in ticks.items():
         j = bisect.bisect_left(ts, x)
         near = min((i for i in (j - 1, j) if 0 <= i < len(ts)), key=lambda i: abs(ts[i] - x))
-        if abs(ts[near] - x) <= tol:
-            d, nals, i = recs[near][1], [], 0
-            while i < len(d):
-                ln = int.from_bytes(d[i:i + 4], "big")
-                nals.append(bytes(d[i + 4:i + 4 + ln]))
-                i += 4 + ln
-            out[k] = nals
+        d, nals, i = recs[near][1], [], 0
+        while i < len(d):
+            ln = int.from_bytes(d[i:i + 4], "big")
+            nals.append(bytes(d[i + 4:i + 4 + ln]))
+            i += 4 + ln
+        out[k] = nals
     return out
 
 
@@ -6684,8 +6683,8 @@ def donor_meta(vt, v, rv, rm, want, meta, plus=None, track=None, drop_el=False, 
     has them on every picture of the stretch; a kind it cannot give stays in meta, the original's last, repeated.
     A profile 7 original (its RPU, with or without an EL in the track) takes a profile 7 or 8 donor's. drop_el: the original's
     track carries an EL that the rebuilt pictures cannot: every RPU they take loses its EL mapping.
-    kept: {key: [NAL, ...]} the original's own (kept_meta): a kind it has is taken from there for every picture (a picture
-    with none of that kind gets none), before the donor's and the repeat in meta"""
+    kept: {key: [NAL, ...]} the original's own (kept_meta): a kind it has is taken from there for every picture (kept_meta
+    gives every picture a record), so the donor and the repeat in meta stay off for that kind"""
     odv = vt.get("dv")
     kept = kept or {}
     have = [p for p in (_is_rpu, _is_hdr10plus_sei) if any(p(x) for n in kept.values() for x in n)]
