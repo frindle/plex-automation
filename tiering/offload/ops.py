@@ -127,7 +127,9 @@ PROBE_S = 15.0  # a probe read still out after this long counts as unknown
 PROBE_BLIND_X = 3  # a probe that has told nothing yet is waited for this many times PROBE_S
 PROBE_AGAIN_S = 120.0  # after a probe found the release there, the next waits this long: a short lost stretch
 # comes back wrong chunk by chunk, and a probe for each would hold the fill (and the rebuild's chunks) up
-RUN_MAX = 512  # chunks (2 GiB at 4 MiB) a lost run is looked for each way (_dead_run); past it the fill finds the rest
+RUN_MAX = 512  # chunks (2 GiB at 4 MiB) a lost run is looked for each way at first (_dead_run); a side still wrong
+# there doubles it, RUN_S being the cap (smoke 3798f: a 702 chunk run cut at 512 left the job's B inside it, and
+# the chunks its end seam waits for read gone: it was replaced twice, 29 s after it was born, as the fill found them)
 RUN_S = 15.0  # the run search's time; what it knows by then is taken
 _sleep = time.sleep  # tests patch these two
 _mono = time.monotonic
@@ -2682,15 +2684,15 @@ def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests,
     return gone, set() if gone else run
 
 
-def _run_steps(lo, hi, n=PROBE_FETCHES) -> list:
+def _run_steps(lo, hi, n=PROBE_FETCHES, cap=RUN_MAX) -> list:
     """the next distances from the gone chunk to read on one side, lo the farthest known wrong and hi
     the nearest known not (None: no end found yet): the ladder 1, 2, 4 ... (n of them) at first, then
-    up to n spread between lo and hi (RUN_MAX + 1 while no end is found, RUN_MAX always read)"""
+    up to n spread between lo and hi (cap + 1 while no end is found, cap always read)"""
     if hi is None and not lo:
-        return sorted({min(RUN_MAX, 2 ** i) for i in range(n)})
-    top = RUN_MAX + 1 if hi is None else hi
+        return sorted({min(cap, 2 ** i) for i in range(n)})
+    top = cap + 1 if hi is None else hi
     m = min(n - (hi is None), top - lo - 1)
-    return sorted({lo + (top - lo) * j // (m + 1) for j in range(1, m + 1)} | ({RUN_MAX} if hi is None else set()))
+    return sorted({lo + (top - lo) * j // (m + 1) for j in range(1, m + 1)} | ({cap} if hi is None else set()))
 
 
 def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, tick=None) -> set:
@@ -2709,16 +2711,21 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
         k = 1
         while k <= RUN_MAX and verdict(idx + d * k) in (None, "wrong"):
             k += 1
-        ends[d], lim[d] = [0, 1 if k == 1 else None], k  # [farthest wrong, nearest not], in chunks from idx; lim: a known end
+        # [farthest wrong, nearest not], in chunks from idx; lim: a known end (none past RUN_MAX)
+        ends[d], lim[d] = [0, 1 if k == 1 else None], k if k <= RUN_MAX else float("inf")
+    cap = {1: RUN_MAX, -1: RUN_MAX}  # how far each side is looked for now: doubled while its last read is wrong
     pool = ThreadPoolExecutor(max_workers=2 * PROBE_FETCHES, thread_name_prefix="promote-run")
     until = _mono() + RUN_S
     try:
         while _mono() < until:
-            open_ = [d for d, e in ends.items() if e[0] < RUN_MAX and (e[1] is None or e[1] - e[0] > 1)]
+            for d, e in ends.items():
+                if e[1] is None and e[0] >= cap[d]:
+                    cap[d] *= 2
+            open_ = [d for d, e in ends.items() if e[0] < cap[d] and (e[1] is None or e[1] - e[0] > 1)]
             if not open_:
                 break
             # a closed side hands its slots to the open one: fewer rounds, same pool
-            steps = {d: sorted({min(k, lim[d]) for k in _run_steps(*ends[d], 2 * PROBE_FETCHES // len(open_))})
+            steps = {d: sorted({min(k, lim[d]) for k in _run_steps(*ends[d], 2 * PROBE_FETCHES // len(open_), cap[d])})
                      for d in open_}
             ask = {idx + d * k for d, ks in steps.items() for k in ks if verdict(idx + d * k) is None}
             futs = {pool.submit(_probe_chunk, reader, paths, start + c * chunk_size,

@@ -1160,7 +1160,7 @@ class Rescue:
         al = prep.get("align") or {}
         log.info("live stitch of %s: planned in %.0f s (%.0f s after the stretch was taken; %s; pre: %s; %s), %s", self.id[:8],
                  time.monotonic() - t0, t0 - job.get("born", t0),
-                 " ".join("%s %s" % kv for kv in (prep.get("plan_laps") or {}).items()) or "no steps timed",
+                 " ".join("%s %s" % kv for kv in sorted((prep.get("plan_laps") or {}).items(), key=lambda kv: -kv[1])) or "no steps timed",  # slowest first: a cut line keeps them
                  " ".join("%s %.1f" % kv for kv in pre.items()),
                  "align %s conf %.2f reads %s" % (al["path"], al["confidence"], "/".join("%s%.1f" % (r[0][0], r[3]) for r in al["reads"]))
                  if al.get("reads") else "no align",
