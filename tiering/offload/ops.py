@@ -1752,7 +1752,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         if bad:
             res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step)
             if res is not None:
-                if made:
+                if made and res.state != "failed":  # a permanent failure keeps its line for waiting players
                     _rm(fpath)
                 return res
         # the chunks still to write must fit, with a margin (a full disk stops here): the
