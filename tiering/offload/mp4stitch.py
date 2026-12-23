@@ -1306,11 +1306,13 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 dur = n / float(S.fr_r)
                 if tries < REFINE_PASSES and len(over) <= n // 4 and pas + 2 < HARD_PASSES and side * dur / REFINE_X >= (time.monotonic() - t0) * (pas + 2) / (pas + 1):
                     offenders = {rank[D[j]] for j in over}  # put back, never lowered again: the pass's other lower QPs stay (a revert lost the whole pass)
-                    qp = _repair_qp(qp, snap[2], offenders)
-                    was_over |= offenders
-                    tries += 1
-                    nrep += 1
-                    continue
+                    new = _repair_qp(qp, snap[2], offenders)
+                    if new != qp:  # the offenders were not lowered (a b whose reference was): nothing to put back, the encode would repeat
+                        qp = new
+                        was_over |= offenders
+                        tries += 1
+                        nrep += 1
+                        continue
                 pay, sizes, qp, dropped = snap
                 break
             if pas == HARD_PASSES - 1:
