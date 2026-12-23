@@ -1462,10 +1462,15 @@ def active_area(path, start, dur, w, h, keys=True, vi=0):
     # -max_error_rate 1: the decoder reads on past the window, and when that runs into a lost stretch the stub reads
     # as zeros (an MP4's index hands each zeroed sample to it, an error each) ffmpeg failed the call on its error
     # rate, keyframes alone being few (smoke 1900). The frames in the window are what count
+    # a non-zero exit is accepted when crop lines were read: VA-API fails the packet straddling the zeroed stretch (EIO), fatal in ffmpeg 7
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1"] + (["-skip_frame", "nokey"] if keys else []) +
             hw_dec() + ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn",
-             "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0", "-f", "null", "-"])
+             "-vf", "cropdetect=limit=0.094:round=2:skip=0:reset=0", "-f", "null", "-"], check=False)
     m = re.findall(rb"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr)
+    if r.returncode:
+        if not m:
+            raise ToolError("ffmpeg failed: " + err_text(r.stderr))
+        log.info("cropdetect: ffmpeg exited %d after %d crop lines: %s", r.returncode, len(m), err_text(r.stderr))
     if not m:
         return (w, h, 0, 0)
     cw, ch, cx, cy = (int(x) for x in m[-1])
@@ -3497,10 +3502,11 @@ def grey_frames(path, start, dur, vf="", vi=0):
     """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
     (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do"""
     # -max_error_rate 1: a window that ends at a stretch the stub reads as zeros is still read (see active_area)
+    # a non-zero exit is accepted when whole frames in the window were read (the decoder fails past it, see active_area)
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] + hw_dec() +
             ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
              "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H),
-             "-f", "rawvideo", "-"])
+             "-f", "rawvideo", "-"], check=False)
     pts = [float(m) for m in re.findall(rb"pts_time:\s*(-?[0-9.]+)", r.stderr)]
     n = GREY_W * GREY_H
     out = []
@@ -3508,6 +3514,10 @@ def grey_frames(path, start, dur, vf="", vi=0):
         b = r.stdout[i * n:(i + 1) * n]
         if len(b) == n and start <= t < start + dur:
             out.append((t, b))
+    if r.returncode:
+        if not out:
+            raise ToolError("ffmpeg failed: " + err_text(r.stderr))
+        log.info("grey_frames: ffmpeg exited %d after %d frames: %s", r.returncode, len(out), err_text(r.stderr))
     return out
 
 

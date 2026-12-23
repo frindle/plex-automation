@@ -3439,3 +3439,43 @@ def test_chunk_play_s_is_the_chunks_picture_seconds_and_zero_without_frame_count
     assert st.chunk_play_s(S, 0) == 30.0
     assert st.chunk_play_s(SimpleNamespace(chunks=[(0, 10)], fps=24), 0) == 0.0
     assert st.chunk_play_s(SimpleNamespace(chunks=[dict(i0=0, i1=2)]), 0) == 0.0
+
+
+EIO = (b"[vist#0:0/hevc @ 0x1] [dec:hevc @ 0x2] Decoder thread finished with error code: -5 (Input/output error)\n"
+       b"[vist#0:0/hevc @ 0x1] [dec:hevc @ 0x2] Terminating thread with return code -5 (Input/output error)\n"
+       b"Conversion failed!\n")
+CROP = (b"[Parsed_cropdetect_0 @ 0x1] x1:0 x2:1915 y1:0 y2:1079 w:1916 h:1080 x:0 y:0 pts:0 t:0.000000 limit:0.094000 "
+        b"crop=1904:1072:6:4\n")
+
+
+def _fake_ffmpeg(monkeypatch, rc, out, err):
+    monkeypatch.setattr(st.subprocess, "run", lambda c, **k: subprocess.CompletedProcess(c, rc, out, err))
+
+
+def test_active_area_uses_the_crop_lines_read_before_the_decoder_failed_past_the_window(monkeypatch):
+    _fake_ffmpeg(monkeypatch, 183, b"", CROP * 10 + EIO)
+    assert st.active_area("in.mkv", 0, 20, 1916, 1080) == (1904, 1072, 6, 4)
+    _fake_ffmpeg(monkeypatch, 183, b"", EIO)
+    with pytest.raises(st.ToolError, match="ffmpeg failed"):
+        st.active_area("in.mkv", 0, 20, 1916, 1080)
+    _fake_ffmpeg(monkeypatch, 0, b"", CROP)
+    assert st.active_area("in.mkv", 0, 20, 1916, 1080) == (1904, 1072, 6, 4)
+    _fake_ffmpeg(monkeypatch, 0, b"", b"")
+    assert st.active_area("in.mkv", 0, 20, 1916, 1080) == (1916, 1080, 0, 0)
+
+
+def test_grey_frames_keeps_the_whole_frames_in_the_window_when_the_decoder_fails_past_it(monkeypatch):
+    n = st.GREY_W * st.GREY_H
+    info = b"".join(b"[Parsed_showinfo_0 @ 0x1] n:%d pts:%d pts_time:%d.5\n" % (i, i, i) for i in range(3))
+    _fake_ffmpeg(monkeypatch, 183, b"a" * n + b"b" * n + b"c" * (n - 1), info + EIO)  # the last frame is cut short
+    assert st.grey_frames("in.mkv", 0, 5) == [(0.5, b"a" * n), (1.5, b"b" * n)]
+    _fake_ffmpeg(monkeypatch, 183, b"", EIO)
+    with pytest.raises(st.ToolError, match="ffmpeg failed"):
+        st.grey_frames("in.mkv", 0, 5)
+    _fake_ffmpeg(monkeypatch, 183, b"a" * n, info + EIO)  # a frame, but outside the window
+    with pytest.raises(st.ToolError):
+        st.grey_frames("in.mkv", 3, 5)
+    _fake_ffmpeg(monkeypatch, 0, b"a" * n, info[:info.index(b"\n") + 1])
+    assert st.grey_frames("in.mkv", 0, 5) == [(0.5, b"a" * n)]
+    _fake_ffmpeg(monkeypatch, 0, b"", b"")
+    assert st.grey_frames("in.mkv", 0, 5) == []
