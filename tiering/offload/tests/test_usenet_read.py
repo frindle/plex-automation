@@ -272,6 +272,57 @@ def test_a_single_volume_set_named_x_rar_reads(srv):
             u.close()
 
 
+def _swapped(order):
+    """Subjects naming volume j (1-based) as part ``order[j-1]``."""
+    return [f"[{j}/9] - &quot;x.part{n:02d}.rar&quot; yEnc (1/4)" for j, n in enumerate(order, 1)]
+
+
+SWAPS = {
+    "middle pair": [1, 3, 2, 4, 5],
+    "first two": [2, 1, 3, 4, 5],
+    "last two": [1, 2, 3, 5, 4],
+    "rotated run": [1, 3, 4, 5, 2],
+}
+
+
+@pytest.mark.parametrize("order", SWAPS.values(), ids=SWAPS.keys())
+def test_volumes_named_out_of_order_read_and_prove_in_header_order(srv, order):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, subjects=_swapped(order))
+    try:
+        for off, n in ((0, 10), (990, 20), (1500, 100), (3999, 100), (4400, 100), (900, 1300), (0, 4500)):
+            assert u.read(off, n) == RAR_DATA[off:off + n], (off, n)
+    finally:
+        u.close()
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, subjects=_swapped(order))  # the proof path, fresh
+    try:
+        spans = u.rar_volumes()
+        assert [(s, ln) for s, ln, *_ in spans] == [(0, 999), (999, 1000), (1999, 1000), (2999, 1000), (3999, 501)]
+        assert all(h and t is not None for _, _, h, t in spans)
+    finally:
+        u.close()
+
+
+def test_a_correctly_named_rar5_set_fetches_no_extra_first_parts(srv):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES)
+    try:
+        assert u.read(0, 4500) == RAR_DATA
+        assert srv.bodies_served == 20  # the 5 volumes' 4 parts each, as before the reorder existed
+    finally:
+        u.close()
+
+
+def test_two_volumes_holding_one_header_number_cannot_tell(srv):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES, subjects=_swapped([1, 3, 2, 4, 5]))
+    # volume 4's data is posted again as volume 3: two files carry the number 3
+    dup = rar_volume(4, 5, len(RAR_DATA), RAR_DATA[2999:3999])
+    post(srv, dup, ["v3p0@t", "v3p1@t", "v3p2@t", "v3p3@t"])
+    try:
+        with pytest.raises(ur.CannotTell, match="0..V-1"):
+            u.read(0, 10)
+    finally:
+        u.close()
+
+
 @pytest.mark.parametrize("kw", [dict(method=0x33), dict(flags=0x0004), dict(flags=0x00E0), dict(name=b"")])
 def test_a_compressed_or_encrypted_rar4_set_cannot_tell(srv, kw):
     u = _rar_reader(srv, RAR_DATA, RAR_PIECES, volume=rar4_volume, **kw)

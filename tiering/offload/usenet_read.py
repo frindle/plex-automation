@@ -255,7 +255,9 @@ class UsenetFile:
         self.nzb_bytes, self.size = nzb_bytes, size
         self.cfgs = (cfg, *alts)
         self.conn_factory, self.priority = conn_factory, priority
-        self.mu = threading.Lock()  # the file's shared state below; never held across a pooled fetch
+        # the file's shared state below; not held across a pooled fetch, except by _reorder (a RAR set's
+        # order must be known before any read is planned) and fetch_parts; nothing _parts calls takes it
+        self.mu = threading.Lock()
         self.sem = [threading.Semaphore(FILE_CONNS) for _ in self.cfgs]  # links this file holds at once
         self.fmu = threading.Lock()  # guards `failed`
         self.tl = threading.local()  # the deadline of the read this thread serves
@@ -265,6 +267,8 @@ class UsenetFile:
         self.vols: list[list[str]] | None = None  # a RAR5 set's volumes, once found
         # shortcut: keeps whole first parts (one per volume touched, <= ~100 MB for 127), keep only headers if a long reader shows up
         self.first: dict = {}  # message-id -> decoded first part of a probed file or volume
+        self.num: dict = {}  # message-id of a volume's first part -> its RAR5 header number (0-based)
+        self.ordered = False  # the set was put in header-number order
         self.lay: dict = {}  # volume index -> (ids, part size, volume size, start, off, len)
         self.failed = None  # why it cannot answer, once known (written under fmu)
         self.down: list = [(0.0, None)] * len(self.cfgs)  # per provider: (held until, its error); a slot is replaced whole
@@ -430,9 +434,25 @@ class UsenetFile:
             raise CannotTell("no posted file of this size")
         if [n for n, _ in vols] != list(range(1, len(vols) + 1)) or len(vols) > MAX_VOLUMES:
             raise CannotTell("rar volumes are not 1..V")
-        self.vols = [ids for _, ids in vols]
-        h1 = rar_head(self._first(self.vols[0][0])[1])
-        v = len(self.vols)
+        self.vols, self.ordered = [ids for _, ids in vols], False
+        self._heads()
+        for k in range(min(len(self.vols), 2)):
+            self._volume(k)
+
+    def _head(self, v: int) -> dict:
+        mid = self.vols[v][0]
+        h = rar_head(self._first(mid)[1])
+        if h["vol"] is not None:
+            self.num[mid] = h["vol"]
+        return h
+
+    def _heads(self):
+        """head1/d1/h2/d2 from positions 0 and 1; a RAR5 number that disagrees with the position
+        puts the set in header order first."""
+        h1, v = self._head(0), len(self.vols)
+        h2 = self._head(1) if v > 1 else None
+        if not self.ordered and (h1["vol"] or (h2 and h2["vol"] not in (None, 1))):
+            return self._reorder()
         if h1["vol"] or h1["usize"] != self.size or h1["before"] or h1["after"] != (v > 1):
             raise CannotTell("rar first volume")
         self.head1, self.d1 = h1, h1["dsize"]
@@ -440,12 +460,26 @@ class UsenetFile:
             if self.d1 != self.size:
                 raise CannotTell("rar data size")
         else:
-            h2 = rar_head(self._first(self.vols[1][0])[1])
             self.h2, self.d2 = h2["doff"], h2["dsize"]
             if self.d2 <= 0 or self.d1 + (v - 2) * self.d2 >= self.size:
                 raise CannotTell("rar data size")
-        for k in range(min(v, 2)):
-            self._volume(k)
+
+    def _reorder(self):
+        """The posted names gave some volumes each other's; order them by their own RAR5 header
+        numbers (first parts fetched side by side, only those not yet seen), once."""
+        self.ordered = True
+        todo = [ids[0] for ids in self.vols if ids[0] not in self.num]
+        for i in range(0, len(todo), FILE_CONNS):  # each batch gets a fresh deadline: 127 volumes are many rounds
+            with self._deadline(time.monotonic() + max(c.timeout for c in self.cfgs)):
+                for mid, part in zip(todo[i:i + FILE_CONNS], self._parts(todo[i:i + FILE_CONNS])):
+                    self.first[mid] = part
+                    self.num[mid] = rar_head(part[1])["vol"]
+        by = {self.num.get(ids[0]): ids for ids in self.vols}
+        if sorted(by, key=lambda n: -1 if n is None else n) != list(range(len(self.vols))):
+            raise CannotTell("rar volume numbers are not 0..V-1")
+        self.vols = [by[n] for n in range(len(self.vols))]
+        self.lay.clear()
+        self._heads()
 
     def _span(self, v: int):
         """Predicted (start in the file, data offset in the volume, data length) of volume v."""
@@ -460,8 +494,11 @@ class UsenetFile:
         if v in self.lay:
             return self.lay[v]
         ids, n = self.vols[v], len(self.vols)
-        start, off, ln = self._span(v)
         info, data = self._first(ids[0])
+        if v and not self.ordered and self._head(v)["vol"] not in (None, v):
+            self._reorder()  # positions below v are already numbered right and do not move
+            return self._volume(v)
+        start, off, ln = self._span(v)
         if info["begin"] != 1 or not data:
             raise CannotTell("first part does not start the file")
         p, vsize = len(data), info["size"]

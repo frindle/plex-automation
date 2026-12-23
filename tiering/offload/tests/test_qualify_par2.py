@@ -582,3 +582,14 @@ def test_the_full_read_takes_its_count_right_before_it_and_waits_on_a_spent_coun
         assert r.reasons == ["par2_unproven"] and reads.asked == 2
     finally:
         w.close()
+
+
+def test_rar_volumes_named_in_swapped_order_still_pass_by_par2_rar(tmp_path, monkeypatch, remote_bytes):
+    swap = {2: 3, 3: 2}
+    w = rar_world(tmp_path, monkeypatch, name_of=lambda j, v: f"x.part{swap.get(j, j):02d}.rar")
+    try:
+        r = w.run()
+        assert r.ok, r.steps
+        assert r.steps["hash"]["path"] == "par2-rar" and "why" not in r.steps["hash"]
+    finally:
+        w.close()
