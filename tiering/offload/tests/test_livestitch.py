@@ -1794,7 +1794,7 @@ def test_a_gone_release_is_told_by_one_read_of_a_few_chunks_and_rebuilt_as_one_s
     assert hi == fake.row["size"] - fake.row["tail_len"]
     assert big.read_lib() == big.data[:lo] + b"\x5a" * (hi - lo) + big.data[hi:]
     # chunk 0 went through its re-reads; the chunks after it were read once each, by the probe alone
-    assert sorted(o for o, _n in reader.calls if lo < o < hi) == _probes(fake)
+    assert set(o for o, _n in reader.calls if lo < o < hi) == set(_probes(fake))  # the run reads some of them too
 
 
 def test_one_gone_chunk_of_a_release_that_is_still_there_is_rebuilt_alone(big):
@@ -1808,8 +1808,7 @@ def test_one_gone_chunk_of_a_release_that_is_still_there_is_rebuilt_alone(big):
     assert big.read_lib() == big.data[:lo] + b"\x5a" * (hi - lo) + big.data[hi:]
     # the probe's reads, then the fill's own of every chunk after the dead one
     end = fake.row["size"] - fake.row["tail_len"]
-    assert sorted(o for o, _n in reader.calls if lo < o < end) == sorted(
-        _probes(fake) + [lo + k * fake.cs for k in range(1, 8)])
+    assert set(o for o, _n in reader.calls if lo < o < end) == set(_probes(fake)) | {lo + k * fake.cs for k in range(1, 8)}
 
 
 class SpanReader(FakeReader):
@@ -2400,7 +2399,7 @@ def test_a_watched_first_gone_chunk_gets_one_re_read_then_the_full_probe_and_run
     r = env.promote(reader, urgent=lambda: True, rescue=FakeRescue())
     assert r.ok and r.state == "whole", r
     assert _dead_reads(reader) == 2  # the read and one re-read, not the ladder
-    assert called == ["_probe_gone", "_dead_run"]  # neither cut short: a cut probe calls a short stretch a gone release
+    assert sorted(called) == ["_dead_run", "_probe_gone"]  # neither cut short: a cut probe calls a short stretch a gone release
 
 
 def test_with_nobody_watching_the_first_gone_chunk_still_gets_the_ladder(env, monkeypatch):
@@ -2409,3 +2408,75 @@ def test_with_nobody_watching_the_first_gone_chunk_still_gets_the_ladder(env, mo
     r = env.promote(reader, urgent=lambda: False, rescue=FakeRescue())
     assert not r.ok  # no one waits: no rebuild, the chunk fails after the whole ladder
     assert _dead_reads(reader) == 4  # the read and three re-reads
+
+
+class SlowRunReader(RunReader):
+    """a RunReader whose reads take a moment and are logged with the thread kind that made them"""
+
+    spans: list = []
+
+    def read_range(self, path, off, n):
+        t0 = time.monotonic()
+        time.sleep(0.05)
+        try:
+            return super().read_range(path, off, n)
+        finally:
+            with self.lock:
+                self.spans.append((threading.current_thread().name, t0, time.monotonic()))
+
+
+def _search_of(rd, idx, skip=()):
+    rd.spans, seen = [], {}
+    out = ops._search(rd, ["/r/a"], idx, rd.n, set(skip), 0, rd.n * KIB, KIB, rd.digests, seen)
+    return out, seen
+
+
+_search_of_plain = _search_of
+
+
+def test_the_extent_search_reads_the_probe_and_the_run_at_the_same_time():
+    rd = SlowRunReader(40, range(10, 15))
+    (gone, run), seen = _search_of(rd, 10)
+    assert run == {11, 12, 13, 14} and not gone
+    kinds = {}
+    for name, a, b in rd.spans:
+        kinds.setdefault(name.rsplit("_", 1)[0], []).append((a, b))
+    probe, runs = kinds.get("promote-probe"), kinds.get("promote-run")
+    assert probe and runs, kinds
+    assert any(a < b2 and a2 < b for a, b in probe for a2, b2 in runs)  # not one after the other
+    assert seen  # both searches' verdicts are kept
+
+
+def test_the_extent_search_probe_counts_only_its_own_picks():
+    rd = RunReader(40, range(10, 15))  # the run reads 11-14 wrong; the probe picks 11, 12, 14 and five right ones
+    (gone, run), _seen = _search_of_plain(rd, 10)
+    assert gone is False and run == {11, 12, 13, 14}  # 3 wrong of 8: not gone, though the run read 4 wrong
+
+
+def test_a_gone_release_found_by_the_search_has_no_run():
+    (gone, run), _seen = _search_of_plain(RunReader(40, range(40)), 10)
+    assert gone is True and run == set()
+
+
+def test_a_wrong_read_that_reads_right_again_takes_nothing_and_leaves_no_search_thread(env, monkeypatch):
+    monkeypatch.setattr(ops, "MISMATCH_PAUSES", (0.0, 0.0, 0.0))
+    searched = []
+    monkeypatch.setattr(ops, "_search", lambda *a, _real=ops._search, **kw: searched.append(1) or _real(*a, **kw))
+    row = st.get(env.db, ID)
+
+    class Flaky(FakeReader):
+        def read_range(self, remote_path, offset, length):
+            b = super().read_range(remote_path, offset, length)
+            if offset <= row["head_len"] + 10 < offset + length and not getattr(self, "hit", False):
+                self.hit = True
+                return bytes(length)
+            return b
+    fake = FakeRescue()
+    r = env.promote(Flaky(env.data), urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole", r
+    assert searched == [1] and fake.taken is None  # the search ran at the first wrong read; nothing consumed it
+    t = time.monotonic() + 5
+    while time.monotonic() < t and any(x.name.startswith(("promote-search", "promote-probe", "promote-run"))
+                                       for x in threading.enumerate()):
+        time.sleep(0.05)
+    assert not [x for x in threading.enumerate() if x.name.startswith(("promote-search", "promote-probe", "promote-run"))]
