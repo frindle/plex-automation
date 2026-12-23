@@ -1078,6 +1078,14 @@ class Rescue:
                     log.warning("live stitch alert not sent: %s", type(e2).__name__)
 
     def _one(self, job):
+        self._S = None
+        try:
+            self._one_run(job)
+        finally:
+            sx.release(self._S)  # the plan's open files, whichever way the rebuild ended
+            self._S = None
+
+    def _one_run(self, job):
         # 1. the release to rebuild from (one for every stretch of this file)
         _reader, remote = self._source()
         if self._enc:
@@ -1110,6 +1118,7 @@ class Rescue:
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
         t0, prep = time.monotonic(), {}
         S = self._plan(a, prep, os.path.join(self.work, "work"))  # may refuse: nothing written yet
+        self._S = S
         S.placed_v = []
         enc = getattr(S, "enc", None) or enc  # the plan hands a stretch that cannot keep the SPS to the GPU
         log.info("live stitch of %s: planned in %.0f s (%.0f s after the stretch was taken; %s), %s", self.id[:8],

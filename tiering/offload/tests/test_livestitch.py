@@ -4,6 +4,7 @@ original's, and the rebuild itself (with stitch.py's planning and building faked
 stretch, writes it, patches outside it with the original bytes kept, and resumes after a stop."""
 import hashlib
 import http.client
+import io
 import json
 import os
 import threading
@@ -2723,3 +2724,23 @@ def test_a_retry_of_a_piece_keeps_its_deadline(stub, monkeypatch):
     seen = _lead_run(stub, monkeypatch, [None, {}], fail_piece=1)
     tries = [d for c, _t, d in seen if c == 1]
     assert len(tries) == 2 and tries[0] == tries[1] == 1000 + 12 - 30
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_rebuild_closes_the_replacement_its_plan_opened_for_nal_however_it_ends(fail):
+    f = io.BytesIO()
+    r = object.__new__(ls.Rescue)
+
+    def run(job):
+        r._S = SimpleNamespace(nal=SimpleNamespace(lay=SimpleNamespace(f=f)))  # what _one_run sets once the plan is made
+        if fail:
+            raise ls.RescueError("a piece failed")
+    r._one_run = run
+    if fail:
+        with pytest.raises(ls.RescueError):
+            r._one({})
+    else:
+        r._one({})
+    assert f.closed and r._S is None
+    sx.release(SimpleNamespace(nal=None))  # a plan with no nal= source, and none at all, hold nothing
+    sx.release(None)

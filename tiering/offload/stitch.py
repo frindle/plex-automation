@@ -5494,6 +5494,13 @@ def qsv_own_fit(v, of, vt, repl, r_start, tmp, run) -> str:
         "as the encoder sets them" if bf is None else bf, of["reorder"], of["dpb"])
 
 
+def release(S):
+    """close what a plan left open after its rebuild (the replacement an MP4 plan reads its samples from); None or a plan without any: nothing"""
+    lay = getattr(getattr(S, "nal", None), "lay", None)
+    if lay is not None:
+        lay.f.close()
+
+
 def plan(a, rep, work):
     """decide everything the chunks of one rebuild share (alignment, per-track strategy, the other tracks'
     packets, the video's byte room and rate per chunk); no video is encoded here.
