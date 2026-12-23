@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import contextlib
+import functools
 import glob
 import hashlib
 import json
@@ -3399,27 +3401,30 @@ AUDIO_TIMEOUT_S = (300, 30)  # seconds + per media second: niced at 19 on a busy
 _audio_lock = threading.Lock()  # one CPU audio ffmpeg per process, so several tracks load one core at most
 
 
-def _audio_limits():
+def _audio_limits(pin=True):
     os.nice(19)
-    if hasattr(os, "sched_setaffinity"):  # -threads 1 still leaves ffmpeg's demux, filter and encode threads (lab: 1.5 to 2 cores): one core
+    if pin and hasattr(os, "sched_setaffinity"):  # -threads 1 still leaves ffmpeg's demux, filter and encode threads (lab: 1.5 to 2 cores): one core
         os.sched_setaffinity(0, {max(os.sched_getaffinity(0))})
     resource.setrlimit(resource.RLIMIT_AS, (AUDIO_MEM_B, AUDIO_MEM_B))
 
 
-def audio_cmd(cmd):
+def audio_cmd(cmd, ioclass=("-c", "3")):
     """cmd (ffmpeg ... -i X ... out) limited to one thread for decode, filters and encode, at idle IO priority"""
     c = list(cmd)
     i = c.index("-i")
     c[i:i] = ["-threads", "1", "-filter_threads", "1"]  # before -i: the decoder's threads
     m = c.index("-map")
     c[m:m] = ["-threads", "1"]  # among the output's options: the encoder's
-    return (["ionice", "-c", "3"] if shutil.which("ionice") else []) + c
+    return (["ionice", *ioclass] if shutil.which("ionice") else []) + c
 
 
-def _bounded(cmd, name, timeout, check):
-    with _audio_lock:
+def _bounded(cmd, name, timeout, check, read=False):
+    # a read (a short decode measured while planning) takes no lock and no core pin: nice 19 with one thread only takes
+    # otherwise idle CPU, so planning does not wait behind other stitches' encodes and nothing else is paused or starved
+    with contextlib.nullcontext() if read else _audio_lock:
         try:
-            r = subprocess.run(cmd, capture_output=True, timeout=timeout, preexec_fn=_audio_limits)
+            r = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                               preexec_fn=functools.partial(_audio_limits, not read))
         except subprocess.TimeoutExpired:
             raise ToolError("%s still running after %d s" % (name, timeout)) from None
     if check and r.returncode:
@@ -3432,6 +3437,12 @@ def audio_run(cmd, timeout=None, check=True):
     never beside another. Video never goes through here (it encodes on the GPU)"""
     assert "-map" in cmd and "-vn" in cmd, "audio_run is for audio-only commands"
     return _bounded(audio_cmd(cmd), cmd[0], timeout, check)
+
+
+def audio_read(cmd, timeout=None, check=True):
+    """audio_run for a short audio-only decode whose PCM is only measured: no lock, no core pin, best-effort lowest IO"""
+    assert "-map" in cmd and "-vn" in cmd, "audio_read is for audio-only commands"
+    return _bounded(audio_cmd(cmd, ("-c", "2", "-n", "7")), cmd[0], timeout, check, read=True)
 
 
 def fdk_cmd(profile, bps, wav, out, vbr=False):
@@ -3486,7 +3497,7 @@ def envelope(path, start, dur, track=0, rate=1000):
     pad = 0
     if start < 0:
         pad, dur, start = int(-start * rate), dur + start, 0.0
-    r = audio_run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % start, "-t", "%.3f" % dur, "-i", path,
+    r = audio_read(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % start, "-t", "%.3f" % dur, "-i", path,
                    "-map", "0:a:%d" % track, "-vn", "-sn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"],
                    timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
     a = array("h")
@@ -3553,9 +3564,9 @@ def donor_filter(och, dch, gain_db):
 
 
 def _power(cmd):
-    """(mean square at full scale 1, samples) of the s16 mono audio an audio_run command writes"""
+    """(mean square at full scale 1, samples) of the s16 mono audio an audio_read command writes"""
     a = array("h")
-    b = audio_run(cmd, timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * LEVEL_WIN_S).stdout
+    b = audio_read(cmd, timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * LEVEL_WIN_S).stdout
     a.frombytes(b[:len(b) // 2 * 2])
     if sys.byteorder == "big":
         a.byteswap()
@@ -3647,11 +3658,22 @@ def best_lag(a, b, maxlag):
     return best[1], best[0]
 
 
-def align(po, pr, ws, wlen, search=15.0, off0=0.0):
+def align(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
     """offset (replacement time - original time, seconds) and confidence from the first audio tracks
-    around original time ws..ws+wlen: coarse at 100 Hz over +-search, refined at 1 kHz over +-100 ms"""
-    o1 = envelope(po, ws, wlen)
-    r1 = envelope(pr, ws + off0 - search, wlen + 2 * search)
+    around original time ws..ws+wlen: coarse at 100 Hz over +-search, refined at 1 kHz over +-100 ms.
+    The two reads run side by side (separate ffmpegs); `reads` collects each one's (file, start, length, seconds)"""
+    def read(who, path, start, dur):
+        t = time.monotonic()
+        e = envelope(path, start, dur)
+        if reads is not None:
+            reads.append((who, round(start, 1), round(dur, 1), round(time.monotonic() - t, 1)))
+        return e
+    with ThreadPoolExecutor(1) as ex:
+        f = ex.submit(read, "orig", po, ws, wlen)
+        try:
+            r1 = read("donor", pr, ws + off0 - search, wlen + 2 * search)
+        finally:
+            o1 = f.result()  # waits for it, then raises its error if it had one
     lag, _ = best_lag(pool(o1, 10), pool(r1, 10), int(search * 100))
     off1 = off0 + lag / 100
     i0 = int((off1 - 0.1 - off0 + search) * 1000)
@@ -3672,22 +3694,26 @@ def find_offset(src, repl, cA, cB, tail, rep):
     if wlen < 10:
         raise OrigRefuse("less than 10 s of original audio before the gap")
 
+    reads = []  # each alignment read's (file, start, length, wall seconds): where a slow plan's time went
+
     def after(off):
-        return align(src, repl, cB + 0.5, tail, search=2.0, off0=off) if tail >= 5 else None
+        return align(src, repl, cB + 0.5, tail, search=2.0, off0=off, reads=reads) if tail >= 5 else None
 
     def agrees(ab, off):
         return ab is None or (ab[1] >= MIN_CONF and abs(ab[0] - off) <= MAX_DRIFT_S)
 
     if wlen > QUICK_ALIGN_S and tail >= 5:
-        qoff, qconf = align(src, repl, cA - 2 - QUICK_ALIGN_S, QUICK_ALIGN_S)
+        qoff, qconf = align(src, repl, cA - 2 - QUICK_ALIGN_S, QUICK_ALIGN_S, reads=reads)
         if qconf >= QUICK_CONF:
             ab = after(qoff)
             if agrees(ab, qoff):
-                rep["align"] = {"offset_s": round(qoff, 4), "confidence": round(qconf, 4), "window_s": QUICK_ALIGN_S}
+                rep["align"] = {"offset_s": round(qoff, 4), "confidence": round(qconf, 4), "window_s": QUICK_ALIGN_S,
+                                    "path": "quick", "reads": reads}
                 rep["align_after_gap"] = {"offset_s": round(ab[0], 4), "confidence": round(ab[1], 4)}
                 return qoff
-    off, conf = align(src, repl, ws, wlen)
-    rep["align"] = {"offset_s": round(off, 4), "confidence": round(conf, 4), "window_s": round(wlen, 1)}
+    off, conf = align(src, repl, ws, wlen, reads=reads)
+    rep["align"] = {"offset_s": round(off, 4), "confidence": round(conf, 4), "window_s": round(wlen, 1),
+                    "path": "full", "reads": reads}
     if conf < MIN_CONF:
         raise Refuse("alignment confidence %.2f below %.2f" % (conf, MIN_CONF))
     ab = after(off)
@@ -4189,8 +4215,9 @@ def aac_pcm(t, frames, tmpdir):
     decoder, from Matroska, under track t's own CodecPrivate; bounded like every audio run"""
     mk, pcm = os.path.join(tmpdir, "s.mkv"), os.path.join(tmpdir, "s.pcm")
     aac_mkv(mk, t, [(round((s - frames[0][0]) * 1000), d) for s, d in frames])
-    r = audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", mk, "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "s16le", pcm],
-                  timeout=AUDIO_TIMEOUT_S[0] + 30, check=False)
+    # measured only (never muxed), up to ~200 decodes per track at plan time: unlocked like envelope
+    r = audio_read(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", mk, "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "s16le", pcm],
+                   timeout=AUDIO_TIMEOUT_S[0] + 30, check=False)
     a = array("h")
     if os.path.exists(pcm):
         a.frombytes(open(pcm, "rb").read())

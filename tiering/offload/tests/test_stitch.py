@@ -4,6 +4,7 @@ import os
 import random
 import struct
 import subprocess
+import threading
 import time
 from fractions import Fraction
 from types import SimpleNamespace
@@ -421,7 +422,7 @@ class FakeAlign:
     def __init__(self, short, full, after):
         self.short, self.full, self.after, self.calls = short, full, after, []
 
-    def __call__(self, po, pr, ws, wlen, search=15.0, off0=0.0):
+    def __call__(self, po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
         kind = "after" if search == 2.0 else "short" if wlen == st.QUICK_ALIGN_S else "full"
         self.calls.append(kind)
         return getattr(self, kind)
@@ -442,7 +443,7 @@ def test_find_offset_uses_the_full_window_when_the_short_one_is_unclear_or_uncon
         monkeypatch.setattr(st, "align", fa)
         rep = {}
         assert st.find_offset("o", "r", 600.0, 700.0, 20.0, rep) == 1.0
-        assert "full" in fa.calls and rep["align"]["window_s"] == 90.0
+        assert "full" in fa.calls and rep["align"]["window_s"] == 90.0 and rep["align"]["path"] == "full"
 
 
 def test_find_offset_refuses_like_before(monkeypatch):
@@ -3141,13 +3142,36 @@ def _spy_audio(monkeypatch):
 
 def test_audio_ffmpeg_is_one_thread_audio_only_idle_io_and_alone(monkeypatch):
     seen = _spy_audio(monkeypatch)
-    st.envelope("a.mkv", 5, 20, 1)
+    st.audio_run(["ffmpeg", "-i", "a.mkv", "-t", "20", "-map", "0:a:1", "-vn", "-f", "s16le", "-"], timeout=900)
     cmd, kw, held = seen[0]
     assert cmd[:3] == ["ionice", "-c", "3"] and held  # nothing else of ours runs an audio ffmpeg meanwhile
     i, m = cmd.index("-i"), cmd.index("-map")
     assert cmd[i - 4:i] == ["-threads", "1", "-filter_threads", "1"] and cmd[m - 2:m] == ["-threads", "1"]
     assert "-vn" in cmd and cmd[m + 1] == "0:a:1"
-    assert kw["timeout"] == st.AUDIO_TIMEOUT_S[0] + st.AUDIO_TIMEOUT_S[1] * 20 and callable(kw["preexec_fn"])
+    assert kw["timeout"] == 900 and callable(kw["preexec_fn"])
+
+
+def test_a_measuring_read_is_one_thread_niced_best_effort_io_and_unlocked_but_capped(monkeypatch):
+    seen = _spy_audio(monkeypatch)
+    st.envelope("a.mkv", 5, 20, 1)
+    cmd, kw, held = seen[0]
+    assert cmd[:5] == ["ionice", "-c", "2", "-n", "7"] and not held
+    assert "-threads" in cmd and "-filter_threads" in cmd and "-vn" in cmd
+    assert kw["timeout"] == st.AUDIO_TIMEOUT_S[0] + st.AUDIO_TIMEOUT_S[1] * 20
+    calls = []
+    monkeypatch.setattr(st.os, "nice", lambda n: calls.append(("nice", n)))
+    monkeypatch.setattr(st.resource, "setrlimit", lambda r, v: calls.append(r))
+    monkeypatch.setattr(st.os, "sched_setaffinity", lambda p, c: calls.append("cpu"), raising=False)
+    kw["preexec_fn"]()
+    assert calls == [("nice", 19), st.resource.RLIMIT_AS]  # no core pin
+
+
+def test_the_aac_measuring_decode_is_unlocked_with_best_effort_io(monkeypatch, tmp_path):
+    seen = _spy_audio(monkeypatch)
+    monkeypatch.setattr(st, "aac_mkv", lambda *a: None)
+    st.aac_pcm(None, [(0.0, b"x")], str(tmp_path))
+    cmd, kw, held = seen[0]
+    assert cmd[:5] == ["ionice", "-c", "2", "-n", "7"] and not held and kw["timeout"] == st.AUDIO_TIMEOUT_S[0] + 30
 
 
 def test_audio_child_is_niced_and_memory_capped(monkeypatch):
@@ -3490,3 +3514,82 @@ def test_grey_frames_keeps_the_whole_frames_in_the_window_when_the_decoder_fails
     assert st.grey_frames("in.mkv", 0, 5) == [(0.5, b"a" * n)]
     _fake_ffmpeg(monkeypatch, 0, b"", b"")
     assert st.grey_frames("in.mkv", 0, 5) == []
+
+
+def _pcm_ffmpeg(monkeypatch, seen=None):
+    def run(c, **k):
+        if seen is not None:
+            seen.append(c)
+        return subprocess.CompletedProcess(c, 0, struct.pack("<4h", 1, -2, 3, -4), b"")
+    monkeypatch.setattr(st.subprocess, "run", run)
+
+
+def _in_thread(fn, wait=5.0):
+    out = []
+    t = threading.Thread(target=lambda: out.append(fn()), daemon=True)
+    t.start()
+    t.join(wait)
+    return t, out
+
+
+def test_envelope_reads_do_not_wait_for_the_audio_lock(monkeypatch):
+    seen = []
+    _pcm_ffmpeg(monkeypatch, seen)
+    with st._audio_lock:  # another stitch's long encode holds it
+        t, out = _in_thread(lambda: st.envelope("f.mkv", 0.0, 1.0))
+        assert not t.is_alive() and out == [[1, 2, 3, 4]]
+
+
+def test_audio_run_still_takes_the_audio_lock(monkeypatch):
+    _pcm_ffmpeg(monkeypatch)
+    cmd = ["ffmpeg", "-i", "f.mkv", "-map", "0:a:0", "-vn", "-f", "s16le", "-"]
+    with st._audio_lock:
+        t, _ = _in_thread(lambda: st.audio_run(cmd), wait=0.3)
+        assert t.is_alive()
+    t.join(5)
+    assert not t.is_alive()
+
+
+def _sig_envelope(lag):
+    rng = random.Random(3)
+    sig = [abs(rng.gauss(0, 1)) * (1 + (i // 70) % 4) for i in range(400000)]
+
+    def env(path, start, dur, track=0, rate=1000):
+        k = int(round((start - (lag if path == "r" else 0)) * rate))
+        return sig[k:k + int(dur * rate)]
+    return env
+
+
+def test_align_reads_both_files_side_by_side_with_the_same_answer(monkeypatch):
+    base, bar = _sig_envelope(1.25), threading.Barrier(2, timeout=5)
+
+    def env(*a, **k):
+        bar.wait()  # returns only while the other file's read is in flight too: one after the other raises BrokenBarrierError
+        return base(*a, **k)
+    monkeypatch.setattr(st, "envelope", env)
+    reads = []
+    off, conf = st.align("o", "r", 100.0, 20.0, reads=reads)
+    assert abs(off - 1.25) < 0.002 and conf > 0.9
+    assert sorted(r[0] for r in reads) == ["donor", "orig"] and all(len(r) == 4 for r in reads)
+    bar.reset()
+    assert st.align("o", "r", 100.0, 20.0) == (off, conf)  # without a collector
+
+
+def test_align_passes_on_a_failed_read_of_either_file(monkeypatch):
+    for bad in ("o", "r"):
+        def env(path, start, dur, bad=bad, **k):
+            if path == bad:
+                raise st.ToolError("read failed")
+            return [1.0] * int(dur * 1000)
+        monkeypatch.setattr(st, "envelope", env)
+        with pytest.raises(st.ToolError, match="read failed"):
+            st.align("o", "r", 100.0, 20.0)
+
+
+def test_find_offset_reports_its_reads_and_the_path_that_decided(monkeypatch):
+    monkeypatch.setattr(st, "envelope", _sig_envelope(1.25))
+    rep = {}
+    off = st.find_offset("o", "r", 130.0, 250.0, 20.0, rep)
+    a = rep["align"]
+    assert abs(off - 1.25) < 0.002 and a["path"] == "quick" and a["window_s"] == st.QUICK_ALIGN_S
+    assert len(a["reads"]) == 4 and {r[0] for r in a["reads"]} == {"orig", "donor"}

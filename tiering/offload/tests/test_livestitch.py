@@ -2155,6 +2155,7 @@ def test_the_rebuild_logs_plan_laps_the_need_wait_and_each_piece(stub, caplog):
 
     def plan(a, rep, work):
         rep["plan_laps"] = {"layout": 0.1, "audio": 2.5}
+        rep["align"] = {"path": "quick", "confidence": 0.934, "reads": [("orig", 1.0, 20.0, 0.8), ("donor", 1.0, 50.0, 1.1)]}
         return _plan(a, rep, work)
     r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, lambda remote=None, skip=(): (BytesReader(os.urandom(SIZE)), "/r/o.mkv"),
                   encoder=("libx264", "veryfast"), plan=plan, build=_build)
@@ -2165,7 +2166,8 @@ def test_the_rebuild_logs_plan_laps_the_need_wait_and_each_piece(stub, caplog):
     finally:
         r.close()
     msgs = [x.getMessage() for x in caplog.records]
-    assert any("planned in" in m and "layout 0.1 audio 2.5" in m for m in msgs)
+    assert any("planned in" in m and "layout 0.1 audio 2.5" in m
+               and "pre: source " in m and " subs " in m and "align quick conf 0.93 reads o0.8/d1.1" in m for m in msgs)
     assert any("stretch ready: need" in m and "missing when taken" in m for m in msgs)
     assert any("piece 0: build" in m and "bytes" in m for m in msgs)
 
