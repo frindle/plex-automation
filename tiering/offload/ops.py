@@ -2486,14 +2486,15 @@ def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None
     return gone
 
 
-def _run_steps(lo, hi) -> list:
+def _run_steps(lo, hi, n=PROBE_FETCHES) -> list:
     """the next distances from the gone chunk to read on one side, lo the farthest known wrong and hi
-    the nearest known not (None: no end found yet): doubling past lo (1, 2, 4, 8, then 16 ...) up to
-    RUN_MAX, or up to PROBE_FETCHES spread between lo and hi"""
-    if hi is None:
-        return sorted({min(RUN_MAX, (lo or 1) * 2 ** (i + bool(lo))) for i in range(PROBE_FETCHES)})
-    m = min(PROBE_FETCHES, hi - lo - 1)
-    return sorted({lo + (hi - lo) * j // (m + 1) for j in range(1, m + 1)})
+    the nearest known not (None: no end found yet): the ladder 1, 2, 4 ... (n of them) at first, then
+    up to n spread between lo and hi (RUN_MAX + 1 while no end is found, RUN_MAX always read)"""
+    if hi is None and not lo:
+        return sorted({min(RUN_MAX, 2 ** i) for i in range(n)})
+    top = RUN_MAX + 1 if hi is None else hi
+    m = min(n - (hi is None), top - lo - 1)
+    return sorted({lo + (top - lo) * j // (m + 1) for j in range(1, m + 1)} | ({RUN_MAX} if hi is None else set()))
 
 
 def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, tick=None) -> set:
@@ -2501,7 +2502,7 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
     stretch of a release that is still there is taken in one go. Taken chunk by chunk, each wanted
     the chunk after it (the rebuild's look-ahead), lost as well (12-21 f3: 27 chunks found over 70 s
     while a player's read waited 142 s). Doubling distances find each end, then spread reads close
-    in on it, PROBE_FETCHES a side at a time. A chunk in `skip` (local, a rebuild's), out of range,
+    in on it, the pool's slots shared by the sides still open. A chunk in `skip` (local, a rebuild's), out of range,
     right or unknown ends a run; unread chunks between two wrong reads count as wrong. `seen`: verdicts
     read already (the probe's), and the new ones go in. RUN_S caps it: what is known by then is taken."""
     def verdict(c):
@@ -2512,15 +2513,17 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
         k = 1
         while k <= RUN_MAX and verdict(idx + d * k) in (None, "wrong"):
             k += 1
-        ends[d], lim[d] = [0, None], k  # [farthest wrong, nearest not], in chunks from idx; lim: a known end
+        ends[d], lim[d] = [0, 1 if k == 1 else None], k  # [farthest wrong, nearest not], in chunks from idx; lim: a known end
     pool = ThreadPoolExecutor(max_workers=2 * PROBE_FETCHES, thread_name_prefix="promote-run")
     until = _mono() + RUN_S
     try:
         while _mono() < until:
-            steps = {d: sorted({min(k, lim[d]) for k in _run_steps(*e)}) for d, e in ends.items()
-                     if e[0] < RUN_MAX and (e[1] is None or e[1] - e[0] > 1)}
-            if not steps:
+            open_ = [d for d, e in ends.items() if e[0] < RUN_MAX and (e[1] is None or e[1] - e[0] > 1)]
+            if not open_:
                 break
+            # a closed side hands its slots to the open one: fewer rounds, same pool
+            steps = {d: sorted({min(k, lim[d]) for k in _run_steps(*ends[d], 2 * PROBE_FETCHES // len(open_))})
+                     for d in open_}
             ask = {idx + d * k for d, ks in steps.items() for k in ks if verdict(idx + d * k) is None}
             futs = {pool.submit(_probe_chunk, reader, paths, start + c * chunk_size,
                                 min(chunk_size, end - (start + c * chunk_size)), digests[c]): c for c in ask}

@@ -1624,16 +1624,90 @@ class RunReader:
 
 def test_run_steps_double_until_an_end_is_found_then_spread_between():
     assert ops._run_steps(0, None) == [1, 2, 4, 8]
-    assert ops._run_steps(8, None) == [16, 32, 64, 128]
-    assert ops._run_steps(256, None) == [ops.RUN_MAX]
+    assert ops._run_steps(8, None) == [134, 260, 386, 512]  # no end yet: spread to RUN_MAX, which is always read
+    assert ops._run_steps(256, None) == [320, 384, 448, 512]
     assert ops._run_steps(8, 16) == [9, 11, 12, 14]
     assert ops._run_steps(2, 4) == [3]
+    assert ops._run_steps(0, None, 8) == [1, 2, 4, 8, 16, 32, 64, 128]
+    assert ops._run_steps(0, 200, 8) == [22, 44, 66, 88, 111, 133, 155, 177]
+
+
+def _old_dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen):
+    """the run search before the wide rounds (4 reads a side, always), kept as the reference"""
+    def steps_of(lo, hi):
+        if hi is None:
+            return sorted({min(ops.RUN_MAX, (lo or 1) * 2 ** (i + bool(lo))) for i in range(4)})
+        m = min(4, hi - lo - 1)
+        return sorted({lo + (hi - lo) * j // (m + 1) for j in range(1, m + 1)})
+
+    def verdict(c):
+        return "end" if not 0 <= c < n_chunks or c in skip else seen.get(c)
+
+    ends, lim = {}, {}
+    for d in (1, -1):
+        k = 1
+        while k <= ops.RUN_MAX and verdict(idx + d * k) in (None, "wrong"):
+            k += 1
+        ends[d], lim[d] = [0, None], k
+    while True:
+        steps = {d: sorted({min(k, lim[d]) for k in steps_of(*e)}) for d, e in ends.items()
+                 if e[0] < ops.RUN_MAX and (e[1] is None or e[1] - e[0] > 1)}
+        if not steps:
+            break
+        for d, ks in steps.items():
+            for k in ks:
+                c = idx + d * k
+                if verdict(c) is None:
+                    seen[c] = ops._probe_chunk(reader, paths, start + c * chunk_size,
+                                               min(chunk_size, end - (start + c * chunk_size)), digests[c])
+        for d, ks in steps.items():
+            e = ends[d]
+            for k in ks:
+                v = verdict(idx + d * k)
+                if v == "wrong":
+                    e[0] = max(e[0], k)
+                else:
+                    e[1] = k
+                    break
+    return {idx + d * j for d, (lo, _hi) in ends.items() for j in range(1, lo + 1)}
+
+
+@pytest.mark.parametrize("n,dead,idx,skip,down", [
+    (600, range(0, 246), 0, (), ()),  # 245 dead, the file edge closes one side
+    (600, range(300, 546), 545, (), ()),  # the same from the other end
+    (600, range(0, 246), 100, (99,), ()),  # a local chunk closes one side
+    (400, range(100, 141), 120, (), ()),  # both sides open
+    (400, range(50, 52), 50, (), ()),  # one chunk
+    (700, range(0, 513), 0, (), ()),  # to exactly RUN_MAX
+    (700, range(0, 700), 0, (), ()),  # past RUN_MAX
+    (600, range(0, 300), 0, (), (16,)),  # unknown on a ladder step
+    (600, range(0, 300), 0, (), range(41, 600)),  # unknown past the span
+    (600, range(1, 300), 150, (), (3,)),  # unknown inside a bracket
+])
+def test_the_wide_run_search_returns_what_the_four_wide_one_did(n, dead, idx, skip, down):
+    rd = RunReader(n, dead, down=down)
+    assert rd.run(idx, skip=skip) == _old_dead_run(rd, ["/r/a"], idx, n, set(skip), 0, n * KIB, KIB, rd.digests, {})
+
+
+def test_a_245_chunk_run_with_one_side_closed_takes_at_most_four_rounds():
+    rd = RunReader(600, range(0, 246))
+    stamps = []
+    read = rd.read_range
+
+    def slow(path, off, n):
+        stamps.append(time.monotonic())
+        time.sleep(0.1)  # a round's reads all start inside this gap
+        return read(path, off, n)
+    rd.read_range = slow
+    assert rd.run(0) == set(range(1, 246))
+    rounds = 1 + sum(b - a > 0.08 for a, b in zip(sorted(stamps), sorted(stamps)[1:]))
+    assert rounds <= 4
 
 
 def test_the_lost_run_around_a_gone_chunk_is_found_each_way_in_a_few_reads():
     rd = RunReader(600, range(170, 197))  # 12-21 f3: 27 chunks lost, one in the middle found first
     assert rd.run(183) == set(range(170, 197)) - {183}
-    assert len(rd.calls) <= 30 and len(set(rd.calls)) == len(rd.calls)  # each chunk read once
+    assert len(rd.calls) <= 40 and len(set(rd.calls)) == len(rd.calls)  # each chunk read once
 
 
 def test_a_run_ends_at_a_local_chunk_the_file_edge_a_failed_read_or_a_probed_right_one():
