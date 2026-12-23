@@ -2951,6 +2951,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 done |= resc.finished()
                 resc.seen(done - parked)
                 needed = resc.needed()
+                if parked & set(needed):  # a rescue waits for a chunk only the repair writes, after this fill
+                    raise ChunkMismatch(start + min(parked & set(needed)) * chunk_size)
                 flush()
                 if owned - done and not resc.pending():  # never expected: chunks nobody will write
                     raise ChunkMismatch(start + min(owned - done) * chunk_size)

@@ -606,3 +606,23 @@ def test_a_test_dead_stretch_without_the_opt_in_fails_as_before_with_no_par2_rea
     assert hook is None
     assert not r.ok and r.reason == ops.REASON_CHUNK_MISMATCH
     assert p.usenet.fetched == [] and repair.load_state(p.env.db, ID) is None
+
+
+class _WaitingRescue:
+    """A rescue whose job needs chunk 0 and never finishes: it can only end through the fill."""
+
+    def __call__(self, *a):
+        return self
+
+    ANSWERS = {"owned": set(), "finished": set(), "needed": [0], "pending": True, "dead_offsets": [],
+               "error": None, "active": False, "idle": False, "abandon": False}
+
+    def __getattr__(self, name):  # the rest (seen, close, prewarm, warm ...) does nothing
+        return lambda *a, **k: self.ANSWERS.get(name)
+
+
+def test_a_rescue_needing_a_parked_chunk_ends_the_fill_instead_of_waiting_for_ever(tmp_path):
+    p = Promoted(tmp_path)
+    lo = 12 * MIB + 1000  # chunk 0 of the middle
+    r = p.env.promote(LossyReader(p.env.data, [(lo, lo + 300_000)]), repair=p.hook, rescue=_WaitingRescue())
+    assert not r.ok and r.reason == ops.REASON_CHUNK_MISMATCH
