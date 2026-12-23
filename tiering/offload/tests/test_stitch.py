@@ -3694,3 +3694,37 @@ def test_a_cue_pair_with_no_time_between_is_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "open_layout", lambda path: SimpleNamespace(scale=1_000_000, tracks={1: vt}, vcues=lambda: cues))
     with pytest.raises(st.OrigRefuse):
         st.plan(SimpleNamespace(orig=str(p), at=100, to=900), {}, str(tmp_path))
+
+
+def test_find_offset_places_the_originals_windows_by_pre_and_post(monkeypatch):
+    seen = []
+
+    def fake(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
+        seen.append((po, round(ws, 3), round(wlen, 3), search))
+        return 1.0, 0.9
+    monkeypatch.setattr(st, "align", fake)
+    st.find_offset("o", "r", 600.0, 700.0, 20.0, {})
+    assert seen == [("o", 600.0 - 2 - st.QUICK_ALIGN_S, st.QUICK_ALIGN_S, 15.0), ("o", 700.5, 20.0, 2.0)]  # today's margins
+    seen.clear()
+    st.find_offset("o", "r", 600.0, 700.0, 20.0, {}, pre=3.5, post=1.2)
+    assert seen == [("o", 600.0 - 3.5 - st.QUICK_ALIGN_S, st.QUICK_ALIGN_S, 15.0), ("o", 701.2, 20.0, 2.0)]
+    seen.clear()
+    monkeypatch.setattr(st, "align", lambda *a, **k: seen.append(a[2:4]) or (1.0, 0.1))
+    with pytest.raises(st.Refuse):  # unclear short match: the full window ends pre before A
+        st.find_offset("o", "r", 600.0, 700.0, 20.0, {}, pre=3.5, post=1.2)
+    assert seen[-1] == (600.0 - 3.5 - 90, 90.0)
+
+
+def test_track_shift_and_level_reads_keep_their_margins(monkeypatch):
+    env = []
+    monkeypatch.setattr(st, "envelope", lambda p, ws, d, *a: env.append((round(ws, 3), round(d, 3))) or [1.0] * 10)
+    monkeypatch.setattr(st, "best_lag", lambda *a: (0, 1.0))
+    st.track_shift("o", 0, "r", 0, 100.0, 0.0)
+    st.track_shift("o", 0, "r", 0, 100.0, 0.0, pre=4.0)
+    assert env[0][0] + env[0][1] == 98.0 and env[2][0] + env[2][1] == 96.0
+    cmds = []
+    monkeypatch.setattr(st, "_power", lambda cmd: cmds.append((float(cmd[cmd.index("-ss") + 1]), float(cmd[cmd.index("-t") + 1]))) or (1.0, 1))
+    st.donor_gain_db("o", 0, "r", 0, 100.0, 200.0, 0.0)
+    st.donor_gain_db("o", 0, "r", 0, 100.0, 200.0, 0.0, pre=2.0, post=3.0)
+    assert cmds[0] == (100 - 0.5 - st.LEVEL_WIN_S, st.LEVEL_WIN_S) and cmds[2] == (200.5, st.LEVEL_WIN_S)
+    assert cmds[4] == (100 - 2.0 - st.LEVEL_WIN_S, st.LEVEL_WIN_S) and cmds[6] == (203.0, st.LEVEL_WIN_S)

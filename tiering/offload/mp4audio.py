@@ -750,7 +750,7 @@ def _level(S, t, ds, rep):
     d = sx.ffprobe_json(S.repl, "-select_streams", "a:%d" % ds, "-show_entries", "stream=channels").get("streams") or [{}]
     notes = []
     af, info = sx.donor_level(S.src, t["ordinal"], S.repl, ds, t["ch"], int(d[0].get("channels") or 0), S.cA, S.cB, S.voff_a,
-                              getattr(S, "odur", None), notes)
+                              getattr(S, "odur", None), notes, getattr(S, "lpre", 0.5), getattr(S, "post", 0.5))
     if info:
         rep["level"] = info
     if notes:

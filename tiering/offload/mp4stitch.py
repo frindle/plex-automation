@@ -1686,6 +1686,38 @@ def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, A, B=None):
             rm.f.close()
 
 
+SEAM_AUDIO_PAD_S, SEAM_AUDIO_MAX_S, SEAM_NEAR_S = 0.25, 5.0, 30.0
+
+
+def seam_audio_reach(orig, at, to, tA, tB):
+    """(reach_a, reach_b) seconds: how far audio stored inside the lost stretch [at, to) lies before the head seam's video
+    time tA and after the tail seam's tB (media times, all sound tracks). The stub reads that audio as zeros, so the plan's
+    reads of the original's sound must keep that far from the seams."""
+    ra = rb = 0.0
+    for t in orig.atracks.values():
+        sc, dts, offs = t["timescale"], t["dts"], t["offs"]
+        for seam in (tA, tB):
+            i0 = bisect.bisect_left(dts, (seam - SEAM_NEAR_S) * sc)
+            i1 = bisect.bisect_right(dts, (seam + SEAM_NEAR_S) * sc)
+            for i in range(i0, i1):
+                if at <= offs[i] < to:
+                    if seam == tB:
+                        rb = max(rb, (dts[i] + t["spf_ticks"]) / sc - tB)
+                    elif dts[i] / sc < tA:
+                        ra = max(ra, tA - dts[i] / sc)
+    return ra, rb
+
+
+def seam_margins(reach_a, reach_b, rep):
+    """(pre, post): seconds before the head seam and after the tail seam that the original's sound is not read in"""
+    pre, post = max(2.0, reach_a + SEAM_AUDIO_PAD_S), max(0.5, reach_b + SEAM_AUDIO_PAD_S)
+    rep["seam_audio"] = {"pre_s": round(pre, 3), "post_s": round(post, 3), "reach_a_s": round(reach_a, 3), "reach_b_s": round(reach_b, 3)}
+    if max(pre, post) > SEAM_AUDIO_MAX_S:
+        raise sx.Refuse("audio is stored %.1f s from its video (before %.1f s, after %.1f s): the live path makes only 95 s before "
+                        "and 30 s after the gap local" % (max(reach_a, reach_b), reach_a, reach_b))
+    return pre, post
+
+
 def _plan(orig, a, rep, work):
     vt = orig.tracks[orig.vtrack]
     codec, ts = vt["codec"], orig.timescale
@@ -1715,8 +1747,9 @@ def _plan(orig, a, rep, work):
     rep.update({"result": "running", "A": a.at, "B": a.to, "gap_seconds": round(gap_s, 3), "container": "mp4",
                 "gops": k1 - k0})
     rstreams = sx.ffprobe_json(repl, "-show_streams").get("streams", [])
-    tail = min(20.0, orig.duration / ts + clk - cB - 1.0)
-    off = sx.find_offset(src, repl, cA, cB, tail, rep)
+    pre, post = seam_margins(*seam_audio_reach(orig, a.at, a.to, orig.cts[ia] / ts, orig.cts[ib] / ts), rep)
+    tail = min(20.0, orig.duration / ts + clk - cB - post - 0.5)
+    off = sx.find_offset(src, repl, cA, cB, tail, rep, pre, post)
     voff, vmargin = sx.video_align(src, repl, cA - 0.5, off)
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
                           "audio_minus_video_ms": None if voff is None else round((off - voff) * 1000, 1)}
@@ -1804,7 +1837,7 @@ def _plan(orig, a, rep, work):
                 t["clk"] = mp4audio.audio_clock(src, t, i)
         return SimpleNamespace(
             donor_audio=daud, voff_a=off, src=src, odur=orig.duration / ts + clk,
-            mp4=True, gpu=gpu, qsv=qsv, extbrc=bool(qsv) and EXTBRC != "off" and (EXTBRC == "on" or _xb_auto(codec, pf)), floor51={}, nal=nal, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
+            mp4=True, gpu=gpu, qsv=qsv, extbrc=bool(qsv) and EXTBRC != "off" and (EXTBRC == "on" or _xb_auto(codec, pf)), floor51={}, nal=nal, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk, lpre=pre - 1.5, post=post,
             gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
             chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
             preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, meta=meta, rpus=rpus,

@@ -3571,13 +3571,13 @@ def grey_frames(path, start, dur, vf="", vi=0):
     return out
 
 
-def track_shift(po, oi, pr, ri, cA, off, wlen=20.0, search=0.5):
+def track_shift(po, oi, pr, ri, cA, off, wlen=20.0, search=0.5, pre=2.0):
     """(seconds to add to `off`, normalised correlation) for replacement audio stream ri against original audio
     stream oi just before the gap. `off` is measured on the first audio streams; another pair can sit apart in
     either file (12-13: two live rebuilds' sound came out 200 and 220 ms late from a donor stream other than its first)."""
-    ws = max(0.0, cA - 2 - wlen)
-    o = envelope(po, ws, cA - 2 - ws, oi)
-    r = envelope(pr, ws + off - search, cA - 2 - ws + 2 * search, ri)
+    ws = max(0.0, cA - pre - wlen)
+    o = envelope(po, ws, cA - pre - ws, oi)
+    r = envelope(pr, ws + off - search, cA - pre - ws + 2 * search, ri)
     lag, conf = best_lag(o, r, int(search * 1000))
     return lag / 1000, conf
 
@@ -3611,13 +3611,13 @@ def _power(cmd):
     return sum(x * x for x in a) / 32768.0 ** 2, len(a)
 
 
-def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None):
+def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None, pre=0.5, post=0.5):
     """dB to add to donor audio stream ri (after the filter `af`) so that it plays as loud as original stream oi: the powers of
     both, mono at 8 kHz, in the windows just before cA and after cB (donor time = original time + off). 0.0 when a track is
     silent, nothing could be measured, the difference is under 1 dB, or a decode failed (said in `notes`); within +-12 dB"""
     po = pd = n_o = n_d = 0.0
     try:
-        for lo, hi in ((cA - 0.5 - LEVEL_WIN_S, cA - 0.5), (cB + 0.5, cB + 0.5 + LEVEL_WIN_S)):
+        for lo, hi in ((cA - pre - LEVEL_WIN_S, cA - pre), (cB + post, cB + post + LEVEL_WIN_S)):
             lo = max(0.0, lo)
             hi = min(hi, dur) if dur else hi
             if hi - lo < LEVEL_MIN_WIN_S or lo + off < 0:
@@ -3645,7 +3645,7 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None)
 _AC_LAYOUT = {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}  # the layouts ffmpeg's -ac 1/2/6/8 write
 
 
-def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None):
+def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, pre=0.5, post=0.5):
     """(the -af for donor stream ri's encodes or None, what was measured for the report): the upmix, then the gain measured on
     it; took_s: the measuring reads sit before the first rebuilt piece of a live rebuild"""
     t0 = time.monotonic()
@@ -3653,7 +3653,7 @@ def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None):
     # an encode with fewer channels than the donor (7.1 -> a DTS/E-AC-3 core's 5.1, 5.1 -> stereo) downmixes it quieter (lab
     # 2979 dtsx: -2.3 dB): measure it through the layout the encode's -ac gives
     down = "aformat=channel_layouts=%s" % _AC_LAYOUT[och] if dch > och and och in _AC_LAYOUT else None
-    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes)
+    g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes, pre, post)
     return donor_filter(och, dch, g), {"gain_db": round(g, 2), "upmix": "%d->%d centre fill" % (dch, och) if pan else None,
                                        "took_s": round(time.monotonic() - t0, 2)}
 
@@ -3720,28 +3720,31 @@ def align(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
     return off1 + lag2 / 1000, conf
 
 
-def find_offset(src, repl, cA, cB, tail, rep):
+def find_offset(src, repl, cA, cB, tail, rep, pre=2.0, post=0.5):
     """replacement time - original time from the audio before the gap, confirmed after it.
 
     A short window is tried first: the replacement is read over the network, and the full 90 s
     window (120 s of a 2160p remux with the search) took 4 minutes in a live test. The short
     window's answer is kept only when it is clear and the audio after the gap agrees with it;
-    otherwise the full window decides, as before (its read covers the short one's)."""
-    ws = max(0.0, cA - 2 - 90)
-    wlen = min(90.0, cA - 2 - ws)
+    otherwise the full window decides, as before (its read covers the short one's).
+
+    pre / post: how far before cA and after cB the original's audio is read (audio stored beside the lost stretch
+    reads as zeros inside them: mp4stitch widens them)."""
+    ws = max(0.0, cA - pre - 90)
+    wlen = min(90.0, cA - pre - ws)
     if wlen < 10:
         raise OrigRefuse("less than 10 s of original audio before the gap")
 
     reads = []  # each alignment read's (file, start, length, wall seconds): where a slow plan's time went
 
     def after(off):
-        return align(src, repl, cB + 0.5, tail, search=2.0, off0=off, reads=reads) if tail >= 5 else None
+        return align(src, repl, cB + post, tail, search=2.0, off0=off, reads=reads) if tail >= 5 else None
 
     def agrees(ab, off):
         return ab is None or (ab[1] >= MIN_CONF and abs(ab[0] - off) <= MAX_DRIFT_S)
 
     if wlen > QUICK_ALIGN_S and tail >= 5:
-        qoff, qconf = align(src, repl, cA - 2 - QUICK_ALIGN_S, QUICK_ALIGN_S, reads=reads)
+        qoff, qconf = align(src, repl, cA - pre - QUICK_ALIGN_S, QUICK_ALIGN_S, reads=reads)
         if qconf >= QUICK_CONF:
             ab = after(qoff)
             if agrees(ab, qoff):

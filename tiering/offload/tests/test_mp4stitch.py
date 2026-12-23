@@ -1721,3 +1721,49 @@ def test_spools_are_counted_by_where_they_went(tmp_path):
     for _ in range(3):
         m4._spool_close(*m4._spool_open(S, 10, shm_ok=False))
     assert S.spools == {"shm": 0, "disk": 3}
+
+
+def _atrack(first_s, n, ticks=1024, rate=48000, off0=0, step=100):
+    return dict(timescale=rate, spf_ticks=ticks, dts=[round(first_s * rate) + i * ticks for i in range(n)],
+                offs=[off0 + i * step for i in range(n)])
+
+
+def test_seam_audio_reach_audio_stored_ahead_of_its_video():
+    # 28 frames from the tail seam (100 s) on are stored inside the stretch [1000, 5000)
+    t = _atrack(99.0, 300)
+    t["offs"] = [9000] * 300
+    first = round(1.0 * 48000 / 1024)
+    for i in range(first, first + 28):
+        t["offs"][i] = 2000
+    ra, rb = m4.seam_audio_reach(SimpleNamespace(atracks={1: t}), 1000, 5000, 60.0, 100.0)
+    assert ra == 0 and rb == pytest.approx((t["dts"][first + 27] + 1024) / 48000 - 100.0)
+    assert 0.5 < rb < 0.7
+    rep = {}
+    pre, post = m4.seam_margins(ra, rb, rep)
+    assert pre == 2.0 and post == pytest.approx(rb + 0.25) and rep["seam_audio"]["post_s"] == round(post, 3)
+
+
+def test_seam_margins_default_grow_and_refuse():
+    assert m4.seam_margins(0.0, 0.0, {}) == (2.0, 0.5)
+    assert m4.seam_margins(3.0, 0.0, {}) == (3.25, 0.5)
+    with pytest.raises(st.Refuse, match="stored"):
+        m4.seam_margins(0.0, 5.0, {})
+    with pytest.raises(st.Refuse):
+        m4.seam_margins(5.0, 0.0, {})
+
+
+def test_seam_audio_reach_audio_stored_behind_its_video():
+    t = _atrack(50.0, 600)
+    t["offs"] = [10 + i * 10 for i in range(600)]  # all inside the stretch
+    ta = 60.0
+    ra, rb = m4.seam_audio_reach(SimpleNamespace(atracks={1: t}), 0, 10 ** 6, ta, 100.0)
+    assert ra > 9.0  # frames from 10 s before the seam are stored in it
+    t["offs"] = [10 + i * 10 if (t["dts"][i] / 48000) > 59.3 else 10 ** 7 for i in range(600)]
+    ra, rb = m4.seam_audio_reach(SimpleNamespace(atracks={1: t}), 0, 10 ** 6, ta, 100.0)
+    assert ra == pytest.approx(60.0 - t["dts"][next(i for i in range(600) if t["dts"][i] / 48000 > 59.3)] / 48000)
+
+
+def test_seam_audio_reach_no_crossing_is_zero():
+    t = _atrack(0.0, 5000)
+    t["offs"] = [i for i in range(5000)]  # the stretch [10**6, 2*10**6) holds no sample
+    assert m4.seam_audio_reach(SimpleNamespace(atracks={1: t}), 10 ** 6, 2 * 10 ** 6, 60.0, 100.0) == (0.0, 0.0)
