@@ -141,7 +141,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                sample_frac: float = 0.05, now: float | None = None,
                alert=None, on_promote=None, attempts_path: str | None = None,
                budget_s: float | None = None, clock=time.time, summary: dict | None = None,
-               lost_hook=None, reads=None, only=None) -> list[dict]:
+               lost_hook=None, reads=None, only=None, on_trouble=None) -> list[dict]:
     """The nightly check. ``budget_s``: stop starting rows once this many seconds have
     passed (rows are taken oldest check first, so the rows not reached go first the next
     night). ``summary`` (a dict) is filled with ``finished``, ``unreached`` (ids),
@@ -149,7 +149,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     ``lost_hook(lost, info)`` is called once, before the report is written. ``reads`` (a
     ``bgreads.ReadCounter``): each whole-file read of the monthly sample takes one first; a
     row it cannot be taken for is left for the next rotation. ``only`` (a set of ids): check
-    just these rows, as a play-screen open asks; no full read, no attempts file, no report."""
+    just these rows, as a play-screen open asks; no full read, no attempts file, no report.
+    ``on_trouble(why)``: called as soon as the check finds something wrong (a row flagged, a
+    provider that could not be asked, a full-read hash mismatch), while it is still running."""
     if state is None:
         from . import state as _state
         state = _state
@@ -178,6 +180,10 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     picked = ({r["id"] for r in _pick_for_full_read(rows, sample_frac, attempts)}
               if ran_full else set())
 
+    def found(why: str) -> None:
+        if on_trouble is not None:
+            on_trouble(why)
+
     def raise_alert(row: dict, msg: str) -> None:
         text = f"{_title(row)}: {msg}"
         alerts.append(text)
@@ -201,6 +207,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             return False
         row = r["row"]
         state.log_event(db, row["id"], "weekly_flag", {"reasons": list(r["flags"])})
+        found(reason)
         if r["entry"] is None:
             r["entry"] = {**row, "promote_reasons": r["flags"]}
             promote.append(r["entry"])
@@ -225,6 +232,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             except NntpUnavailable as e:
                 if e.kind != "busy":  # busy: no slot free, cannot tell
                     trouble = True
+                    found("a provider could not be asked")
                 if e.kind in _SOFT:
                     dead[label] = e.kind
                 return set()
@@ -263,6 +271,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                         r["unchecked"].append(f"{label}_busy")
                         continue
                     trouble = True
+                    found("a provider could not be asked")
                     if e.kind in _SOFT:
                         dead[label] = e.kind
                         r["unchecked"].append(f"{label}_{e.kind}")
@@ -305,6 +314,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             twin_status = stat_restore(tw) if os.path.exists(tw) else "missing"
             if twin_status == "unchecked":
                 trouble = True
+                found("a provider could not be asked")
         if tw and twin_status == "missing":
             if not write(r, twin_nzb_path=None, twin_remote_path=None):
                 continue
@@ -441,6 +451,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                              restore_note="full read hash mismatch; remote copy is bad. "
                                           + (row.get("restore_note") or "")):
                         state.log_event(db, rid, "full_read_mismatch", {})
+                        found("full read hash mismatch")
                         raise_alert(row, "full read hash mismatch, marked failed")
             if r["moved"]:
                 continue

@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(HERE, "..", ".."))
 
 from fakes_intake import FakeArr  # noqa: E402
 from offload.runner import Config  # noqa: E402
-from test_runner_contract import Rig, Res  # noqa: E402
+from test_runner_contract import WEEK, Rig, Res  # noqa: E402
 from test_weekly import ids_for  # noqa: E402
 from tiering.offload import state as st  # noqa: E402
 from tiering.offload import weekly  # noqa: E402
@@ -497,4 +497,50 @@ def test_a_lost_row_whose_l_the_arr_replaced_leaves_the_flow_without_a_confirm(t
         assert lib.read_text() == "the arr's new file" and arr.deleted == []
     finally:
         arr.close()
+        r.close()
+
+
+def test_demotes_run_alongside_a_check_that_found_nothing(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch)
+    try:
+        r.runner.complete = True
+        r.run()  # a finished check: nothing else blocks
+        assert r.runner._demote_block(r.clock()) == ""
+        r.clock.t += WEEK
+        r.runner.weekly_running, r.runner.weekly_trouble = True, ""
+        assert r.runner._demote_block(r.clock()) == "", "running, nothing found: demotes go"
+        r.runner._check_trouble("x")
+        r.runner._check_trouble("y")
+        assert r.runner._demote_block(r.clock()) == "the running check found trouble (x)"
+        r.runner.weekly_running = False
+        r.runner.weekly_last = r.clock()
+        assert r.runner._demote_block(r.clock()) == ""
+    finally:
+        r.close()
+
+
+def test_a_check_that_cannot_report_trouble_keeps_demotes_waiting(tmp_path, monkeypatch):
+    import threading
+    r = Rig(tmp_path, monkeypatch)
+    try:
+        r.runner.complete = True
+        go = threading.Event()
+        r.deps.weekly = lambda db: go.wait(10)
+        r.runner._weekly(r.db, r.clock())
+        assert r.runner.weekly_running and r.runner.weekly_trouble is None
+        assert r.runner._demote_block(r.clock()) == "the weekly check has not finished"
+        go.set()
+    finally:
+        r.close()
+
+
+def test_a_failed_check_waiting_for_its_retry_blocks_demotes(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch)
+    try:
+        r.runner.complete = True
+        r.runner.weekly_trouble = ""
+        r.runner.weekly_retry_at = r.clock() + 3600
+        assert not r.runner.weekly_running
+        assert r.runner._demote_block(r.clock()) == "the weekly check has not finished"
+    finally:
         r.close()

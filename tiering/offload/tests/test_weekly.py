@@ -311,3 +311,39 @@ def test_busy_rows_are_counted_in_the_report(tmp_path, monkeypatch):
             ns.give(env.prim.cfg(), c, ok=False, priority=True)
     finally:
         env.close()
+
+
+def test_on_trouble_hears_a_flag_and_a_provider_that_cannot_be_asked(tmp_path):
+    e = Env(tmp_path, ["Alpha", "Bravo"])
+    try:
+        e.prim.ids.discard(ids_for("Alpha")[0])
+        heard = []
+        e.run(on_trouble=heard.append)
+        assert "missing_segments_primary" in heard
+    finally:
+        e.close()
+    (tmp_path / "b").mkdir()
+    e = Env(tmp_path / "b", ["Alpha"])
+    try:
+        e.prim.refuse_auth = True
+        heard = []
+        e.run(on_trouble=heard.append)
+        assert heard and set(heard) == {"a provider could not be asked"}
+    finally:
+        e.close()
+
+
+def test_on_trouble_is_quiet_on_a_clean_run_and_when_busy(tmp_path, monkeypatch):
+    e = Env(tmp_path, ["Alpha", "Bravo"], alts=["Alpha", "Bravo"])
+    try:
+        heard = []
+        e.run(on_trouble=heard.append)
+        assert heard == []
+        monkeypatch.setattr(ns, "STAT_WAIT_S", 0.05)
+        held = [ns.take(e.prim.cfg(), priority=True) for _ in range(e.prim.cfg().conns)]
+        e.run(on_trouble=heard.append)
+        assert heard == []
+        for c in held:
+            ns.give(e.prim.cfg(), c, ok=False, priority=True)
+    finally:
+        e.close()

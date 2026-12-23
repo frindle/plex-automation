@@ -1304,6 +1304,7 @@ class Runner:
         self.follow_mu = threading.Lock()
         self.weekly_last = 0.0
         self.weekly_running = False
+        self.weekly_trouble = None  # "" = the running check found nothing yet; a reason = it did; None = it cannot say
         self.weekly_tried = False
         self.weekly_retry_at = 0.0
         self.check_mu = threading.Lock()  # one integrity check at a time: the scheduled one or a page open's
@@ -1627,7 +1628,10 @@ class Runner:
         if n["bytes"] + (self._reserved(own) if others else 0) >= self.cfg.demote_bytes_per_night:
             return "the night's byte cap is reached"
         if self._weekly_due(now):
-            return "the weekly check has not finished"
+            if not self.weekly_running or self.weekly_trouble is None:
+                return "the weekly check has not finished"
+            if self.weekly_trouble:
+                return f"the running check found trouble ({self.weekly_trouble})"
         if self.deps.register is not None and \
                 not (self.register_state["start"] == night_start(now, self.cfg.window)
                      and self.register_state["ok"]):
@@ -1653,7 +1657,14 @@ class Runner:
             return  # a daily check waits for the night; a more frequent one starts when due
         self.weekly_tried = True
         self.weekly_running = True
+        # "" = nothing found yet, demotes may run alongside; None = this check cannot report trouble
+        self.weekly_trouble = "" if _accepts(self.deps.weekly, "on_trouble") else None
         self._spawn(self._weekly_worker)
+
+    def _check_trouble(self, why):
+        if not self.weekly_trouble:
+            self.weekly_trouble = why
+            log.warning("the running check found trouble (%s): demotes wait until it is done", why)
 
     def _weekly_worker(self):
         try:
@@ -1670,6 +1681,8 @@ class Runner:
                 kw["summary"] = summary
             if _accepts(fn, "lost_hook"):
                 kw["lost_hook"] = lambda lost, info: self._on_lost(db, lost, info)
+            if _accepts(fn, "on_trouble"):
+                kw["on_trouble"] = self._check_trouble
             if _accepts(fn, "monthly"):  # the full read sample: once in the first week of a month
                 first_week = datetime.fromtimestamp(started, timezone.utc).day <= 7
                 kw["monthly"] = first_week and self._kv_get(db, "full_read_month") != month
