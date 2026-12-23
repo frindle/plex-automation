@@ -2659,8 +2659,10 @@ def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests,
     (the fill's wait lines) is called in the calling thread only: the run read's thread keeps the abort check."""
     run_seen, probe_seen = {}, {}
 
+    stop = threading.Event()  # set once the probe says gone: the run's result is thrown away then
+
     def check():
-        if abort is not None and abort.is_set():
+        if stop.is_set() or (abort is not None and abort.is_set()):
             raise InterruptedError("the promote ended")  # stops both reads between rounds
 
     def tick_here():
@@ -2673,21 +2675,27 @@ def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests,
                           check)
         gone = _probe_gone(reader, paths, _probe_picks(idx, n_chunks, skip | set(busy)), start, end, chunk_size,
                            digests, tick_here, probe_seen)
+        if gone:
+            stop.set()  # a gone release does not wait for its run search
+            seen.update(probe_seen)
+            return gone, set()
         while not fut.done():
             _wait_futures([fut], timeout=0.2)
             tick_here()
         run = fut.result()
     finally:
+        stop.set()
         pool.shutdown(wait=False, cancel_futures=True)
     seen.update(run_seen)
     seen.update(probe_seen)
-    return gone, set() if gone else run
+    return gone, run
 
 
-def _run_steps(lo, hi, n=PROBE_FETCHES, cap=RUN_MAX) -> list:
+def _run_steps(lo, hi, n=PROBE_FETCHES, cap=None) -> list:
     """the next distances from the gone chunk to read on one side, lo the farthest known wrong and hi
     the nearest known not (None: no end found yet): the ladder 1, 2, 4 ... (n of them) at first, then
     up to n spread between lo and hi (cap + 1 while no end is found, cap always read)"""
+    cap = RUN_MAX if cap is None else cap
     if hi is None and not lo:
         return sorted({min(cap, 2 ** i) for i in range(n)})
     top = cap + 1 if hi is None else hi
@@ -2701,7 +2709,9 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
     the chunk after it (the rebuild's look-ahead), lost as well (12-21 f3: 27 chunks found over 70 s
     while a player's read waited 142 s). Doubling distances find each end, then spread reads close
     in on it, the pool's slots shared by the sides still open. A chunk in `skip` (local, a rebuild's), out of range,
-    right or unknown ends a run; unread chunks between two wrong reads count as wrong. `seen`: verdicts
+    right or unknown ends a run; unread chunks between two wrong reads count as wrong (so at thousands of chunks
+    the reads are sparse and a right island in an unread gap is rebuilt too; no test compares this with the
+    old fill-driven widening's final A and B). `seen`: verdicts
     read already (the probe's), and the new ones go in. RUN_S caps it: what is known by then is taken."""
     def verdict(c):
         return "end" if not 0 <= c < n_chunks or c in skip else seen.get(c)
@@ -2719,6 +2729,8 @@ def _dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digest
     try:
         while _mono() < until:
             for d, e in ends.items():
+                # once per pass is enough: a side's farthest wrong read is at most its old cap. No upper
+                # bound: reads past n_chunks come back "end" without being read
                 if e[1] is None and e[0] >= cap[d]:
                     cap[d] *= 2
             open_ = [d for d, e in ends.items() if e[0] < cap[d] and (e[1] is None or e[1] - e[0] > 1)]
@@ -3053,8 +3065,6 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 return None
             fut, until = search["fut"], _mono() + PROBE_S * PROBE_BLIND_X + RUN_S
             if not fut.done() and search["idx"] != idx:
-                if abs(search["idx"] - idx) > RUN_MAX:
-                    return None  # too far for its run to hold this chunk: this one searches itself
                 log.info("chunk at %d waits for the search of the chunk at %d", start + idx * chunk_size,
                          start + search["idx"] * chunk_size)
             while not fut.done() and _mono() < until:

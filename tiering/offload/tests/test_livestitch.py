@@ -1730,6 +1730,22 @@ def test_a_run_past_run_max_keeps_what_it_knows_at_its_time_cap(monkeypatch):
         rd.go.set()
 
 
+def test_a_gone_release_does_not_wait_for_its_run_search(monkeypatch):
+    monkeypatch.setattr(ops, "_probe_gone", lambda *a, **kw: True)
+    rd = RunReader(40, range(40), hang=set(range(14, 40)))  # the run's reads past 4 never come back
+    try:
+        t0 = time.monotonic()
+        out = ops._search(rd, ["/r/a"], 10, rd.n, set(), 0, rd.n * KIB, KIB, rd.digests, {})
+        assert out == (True, set()) and time.monotonic() - t0 < 2
+    finally:
+        rd.go.set()
+
+
+def test_run_steps_read_run_max_when_called_without_a_cap(monkeypatch):
+    monkeypatch.setattr(ops, "RUN_MAX", 16)
+    assert ops._run_steps(8, None)[-1] == 16
+
+
 def test_a_245_chunk_run_with_one_side_closed_takes_at_most_four_rounds():
     rd = RunReader(600, range(0, 246))
     stamps = []
@@ -2022,9 +2038,10 @@ def test_a_neighbours_wrong_read_waits_for_the_search_that_is_out_and_takes_its_
     assert searched.count(0) == 0 and not probed and 0 not in runs  # no search, probe or run read of its own
 
 
-def test_a_chunk_beyond_a_runs_reach_does_not_wait_for_the_search_that_is_out(big, monkeypatch):
-    searched, _probed, _runs, _takes = _neighbour_run(big, monkeypatch, lambda: time.sleep(1.0), run_max=0)
-    assert 0 in searched  # too far for its run to hold it: it searches itself
+def test_a_chunk_past_run_max_from_the_search_still_waits_for_it(big, monkeypatch):
+    # a run can reach past RUN_MAX, so no distance check: it waits and takes the run, not a second search
+    searched, _probed, _runs, takes = _neighbour_run(big, monkeypatch, lambda: time.sleep(1.0), run_max=0)
+    assert 0 not in searched and takes[0] == (0, False)
 
 
 def test_a_search_that_found_the_release_there_without_the_chunk_leaves_a_run_read_and_no_probe(big, monkeypatch):
