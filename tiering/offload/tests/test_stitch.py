@@ -3158,7 +3158,7 @@ def _spy_audio(monkeypatch):
     seen = []
 
     def fake(cmd, **kw):
-        seen.append((cmd, kw, st._audio_lock.locked()))
+        seen.append((cmd, kw, bool(st._audio_tl.depth)))
         return subprocess.CompletedProcess(cmd, 0, b"\x00\x00" * 4, b"")
     monkeypatch.setattr(st.subprocess, "run", fake)
     monkeypatch.setattr(st.shutil, "which", lambda n: "/usr/bin/ionice")
@@ -3557,22 +3557,88 @@ def _in_thread(fn, wait=5.0):
     return t, out
 
 
-def test_envelope_reads_do_not_wait_for_the_audio_lock(monkeypatch):
+def _hold_all_slots(monkeypatch, n):
+    monkeypatch.setattr(st, "_audio_sem", threading.BoundedSemaphore(n))
+    for _ in range(n):
+        st._audio_sem.acquire()
+
+
+def test_envelope_reads_do_not_wait_for_an_audio_slot(monkeypatch):
     seen = []
     _pcm_ffmpeg(monkeypatch, seen)
-    with st._audio_lock:  # another stitch's long encode holds it
-        t, out = _in_thread(lambda: st.envelope("f.mkv", 0.0, 1.0))
-        assert not t.is_alive() and out == [[1, 2, 3, 4]]
+    _hold_all_slots(monkeypatch, 1)  # other stitches' long encodes hold every slot
+    t, out = _in_thread(lambda: st.envelope("f.mkv", 0.0, 1.0))
+    assert not t.is_alive() and out == [[1, 2, 3, 4]]
 
 
-def test_audio_run_still_takes_the_audio_lock(monkeypatch):
+def test_read_bounded_call_runs_while_every_slot_is_held(monkeypatch):
+    _hold_all_slots(monkeypatch, 2)
+    t, out = _in_thread(lambda: st._bounded(["true"], "true", 10, True, read=True).returncode)
+    assert not t.is_alive() and out == [0]
+
+
+def test_audio_run_still_waits_for_an_audio_slot(monkeypatch):
     _pcm_ffmpeg(monkeypatch)
     cmd = ["ffmpeg", "-i", "f.mkv", "-map", "0:a:0", "-vn", "-f", "s16le", "-"]
-    with st._audio_lock:
-        t, _ = _in_thread(lambda: st.audio_run(cmd), wait=0.3)
-        assert t.is_alive()
+    _hold_all_slots(monkeypatch, 1)
+    t, _ = _in_thread(lambda: st.audio_run(cmd), wait=0.3)
+    assert t.is_alive()
+    st._audio_sem.release()
     t.join(5)
     assert not t.is_alive()
+
+
+def test_two_slots_let_two_threads_in_at_once(monkeypatch):
+    monkeypatch.setattr(st, "_audio_sem", threading.BoundedSemaphore(2))
+    both = threading.Barrier(2, timeout=10)
+    ok = []
+
+    def work():
+        with st.audio_slot():
+            both.wait()  # only passes when both hold a slot together
+            ok.append(1)
+    ts = [threading.Thread(target=work, daemon=True) for _ in range(2)]
+    [t.start() for t in ts]
+    [t.join(15) for t in ts]
+    assert ok == [1, 1]
+
+
+def test_one_slot_second_thread_waits_and_counts_its_wait(monkeypatch):
+    monkeypatch.setattr(st, "_audio_sem", threading.BoundedSemaphore(1))
+    inside, leave, res = threading.Event(), threading.Event(), []
+
+    def first():
+        with st.audio_slot():
+            inside.set()
+            leave.wait(10)
+
+    def second():
+        w0 = st.audio_wait_s()
+        with st.audio_slot():
+            res.append(st.audio_wait_s() - w0)
+    a = threading.Thread(target=first, daemon=True)
+    a.start()
+    assert inside.wait(10)
+    b = threading.Thread(target=second, daemon=True)
+    b.start()
+    b.join(0.4)
+    assert b.is_alive() and not res
+    leave.set()
+    a.join(10)
+    b.join(10)
+    assert len(res) == 1 and res[0] >= 0.2
+
+
+def test_nested_audio_slot_on_one_thread_does_not_deadlock(monkeypatch):
+    monkeypatch.setattr(st, "_audio_sem", threading.BoundedSemaphore(1))
+
+    def nest():
+        with st.audio_slot():
+            with st.audio_slot():
+                pass
+        return st._audio_sem.acquire(blocking=False)  # released exactly once
+    t, out = _in_thread(nest, wait=10)
+    assert not t.is_alive() and out == [True]
 
 
 def _sig_envelope(lag):

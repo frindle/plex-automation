@@ -3401,7 +3401,42 @@ def run(cmd, check=True, timeout=None):
 
 AUDIO_MEM_B = 2 << 30  # address-space cap of one CPU audio ffmpeg; sized from the lab's peak with headroom
 AUDIO_TIMEOUT_S = (300, 30)  # seconds + per media second: niced at 19 on a busy box an encode is slow, not hung
-_audio_lock = threading.Lock()  # one CPU audio ffmpeg per process, so several tracks load one core at most
+try:
+    AUDIO_SLOTS = max(1, int(os.environ.get("TIERING_AUDIO_SLOTS", "4")))
+except ValueError:
+    AUDIO_SLOTS = 4
+# at most AUDIO_SLOTS CPU audio ffmpegs per process, each at nice 19 on one core: two rebuilds' pieces share the slots
+_audio_sem = threading.BoundedSemaphore(AUDIO_SLOTS)
+_audio_tl = threading.local()  # depth: slots this thread holds (re-entry takes no second); wait: seconds it spent waiting for one
+
+
+@contextlib.contextmanager
+def audio_slot():
+    """one audio slot, held for the whole block; nested on one thread it is the same slot (so a caller that holds a slot
+    around several audio ffmpegs cannot starve itself at a low AUDIO_SLOTS)"""
+    d = getattr(_audio_tl, "depth", 0)
+    if d:
+        _audio_tl.depth = d + 1
+        try:
+            yield
+        finally:
+            _audio_tl.depth -= 1
+        return
+    t = time.monotonic()
+    sem = _audio_sem
+    sem.acquire()
+    _audio_tl.wait = getattr(_audio_tl, "wait", 0.0) + time.monotonic() - t
+    _audio_tl.depth = 1
+    try:
+        yield
+    finally:
+        _audio_tl.depth = 0
+        sem.release()
+
+
+def audio_wait_s():
+    """seconds this thread has spent waiting for an audio slot so far"""
+    return getattr(_audio_tl, "wait", 0.0)
 
 
 def _audio_limits(pin=True):
@@ -3422,9 +3457,9 @@ def audio_cmd(cmd, ioclass=("-c", "3")):
 
 
 def _bounded(cmd, name, timeout, check, read=False):
-    # a read (a short decode measured while planning) takes no lock and no core pin: nice 19 with one thread only takes
+    # a read (a short decode measured while planning) takes no slot and no core pin: nice 19 with one thread only takes
     # otherwise idle CPU, so planning does not wait behind other stitches' encodes and nothing else is paused or starved
-    with contextlib.nullcontext() if read else _audio_lock:
+    with contextlib.nullcontext() if read else audio_slot():
         try:
             r = subprocess.run(cmd, capture_output=True, timeout=timeout,
                                preexec_fn=functools.partial(_audio_limits, not read))
@@ -3437,13 +3472,13 @@ def _bounded(cmd, name, timeout, check, read=False):
 
 def audio_run(cmd, timeout=None, check=True):
     """run an audio-only ffmpeg (-vn, an explicit -map) on the CPU: lowest priority, one thread, memory capped,
-    never beside another. Video never goes through here (it encodes on the GPU)"""
+    at most AUDIO_SLOTS at once. Video never goes through here (it encodes on the GPU)"""
     assert "-map" in cmd and "-vn" in cmd, "audio_run is for audio-only commands"
     return _bounded(audio_cmd(cmd), cmd[0], timeout, check)
 
 
 def audio_read(cmd, timeout=None, check=True):
-    """audio_run for a short audio-only decode whose PCM is only measured: no lock, no core pin, best-effort lowest IO"""
+    """audio_run for a short audio-only decode whose PCM is only measured: no slot, no core pin, best-effort lowest IO"""
     assert "-map" in cmd and "-vn" in cmd, "audio_read is for audio-only commands"
     return _bounded(audio_cmd(cmd, ("-c", "2", "-n", "7")), cmd[0], timeout, check, read=True)
 

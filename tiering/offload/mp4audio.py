@@ -21,13 +21,13 @@ CPU audio work is bounded: nice, one thread, a memory cap, a timeout, one ffmpeg
 from __future__ import annotations
 
 import bisect
+import contextlib
 import functools
 import math
 import os
 import struct
 import subprocess
 import tempfile
-import threading
 
 import blake3
 
@@ -43,7 +43,6 @@ from . import stitch as sx
 PROVEN = frozenset(os.environ.get("TIERING_MP4_AUDIO", "aac,heaac,ac3,eac3,opus,mp3,mp2").split(",")) & {"aac", "heaac", "ac3", "eac3", "opus", "mp3", "mp2", "pcm"}
 SPF = {"aac": 1024, "heaac": 2048, "ac3": 1536, "eac3": 1536, "opus": 960, "mp3": 1152, "mp2": 1152}  # samples a frame holds (pcm: the sample table says)
 DONOR_CODEC = {"aac": "aac", "heaac": "aac", "ac3": "ac3", "eac3": "eac3", "opus": "opus", "mp3": "mp3", "mp2": "mp2", "pcm": None}  # ffprobe's name: same codec, so bytes may match
-FF_LOCK = threading.Lock()
 CAP_KB, FF_TIMEOUT_S = 2097152, 900
 AAC_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
 LADDER = (0.95, 0.8, 0.62, 0.45)  # of the original's mean bitrate: each sample takes the first that fits
@@ -357,9 +356,9 @@ def fit(key: str, frame: bytes, size: int):
 
 # ---------------------------------------------------------------- reading and encoding, bounded
 
-def _ff(args, tool="ffmpeg"):
+def _ff(args, tool="ffmpeg", read=False):  # read: only demuxes or copies, so it takes no audio slot
     cmd = ["sh", "-c", 'ulimit -v %d; exec "$@"' % CAP_KB, "sh", "nice", "-n", "19", tool, "-nostdin", "-v", "error", *args]
-    with FF_LOCK:
+    with contextlib.nullcontext() if read else sx.audio_slot():
         try:
             r = subprocess.run(cmd, capture_output=True, timeout=FF_TIMEOUT_S)
         except subprocess.TimeoutExpired:
@@ -377,7 +376,7 @@ def read_packets(path, aidx, t=None, n=None):
     cp = ["-map", "0:a:%d" % aidx, "-vn", "-sn", "-dn", "-c", "copy", *(["-frames:a", str(n)] if n else [])]
     with tempfile.TemporaryDirectory() as d:
         fc = os.path.join(d, "fc.txt")
-        raw = _ff([*src, *cp, "-f", "data", "-", *cp, "-f", "framecrc", fc])
+        raw = _ff([*src, *cp, "-f", "data", "-", *cp, "-f", "framecrc", fc], read=True)
         tb, rows = 1.0, []
         for ln in open(fc):
             if ln.startswith("#tb"):
@@ -462,7 +461,7 @@ def _he_floor(asc, core, orate, ch):
     try:
         with tempfile.TemporaryDirectory() as d:
             wav, aac = os.path.join(d, "s.wav"), os.path.join(d, "s.aac")
-            with FF_LOCK:
+            with sx.audio_slot():
                 sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=%d:c=pink:a=0.2:d=3" % orate,
                               "-map", "0:a:0", "-vn", "-af", "aformat=channel_layouts=%s" % sx.FDK_LAYOUT[ch], "-c:a", "pcm_s16le",
                               "-f", "wav", wav], timeout=60)
@@ -567,7 +566,7 @@ def punch(t, rd, lo, hi):
     if not runs:
         return keep
     mean = sum(t["sizes"][i] for r_ in runs for i in r_) * 8 * t["core"] / 1024 / sum(len(r_) for r_ in runs)
-    with FF_LOCK, tempfile.TemporaryDirectory() as d:
+    with sx.audio_slot(), tempfile.TemporaryDirectory() as d:
         hist = [_he_hist(t, mean * LADDER[0], d), _he_hist(t, mean * LADDER[-1], d)]
         for r_ in runs:
             for c in range(HE_TRIES):
@@ -637,7 +636,7 @@ def make_he(S, t, ds, run, punched, out, af=None):
     low = HE_LOW * t["ch"]  # the last rung is punch()'s floor rate, so a sample at or above the floor fits there
     m0 = m
     for bps in [mean * rel for rel in LADDER] + ([low] if mean * LADDER[-1] > low else []):
-        with FF_LOCK, tempfile.TemporaryDirectory() as d:
+        with sx.audio_slot(), tempfile.TemporaryDirectory() as d:
             m = m0
             ss = r(run[0]) - m * f
             pk = sx.fdk_encode(x, S.repl, ds, ss, (m + n) * f + sx.SEAM_CAP_S + 0.2, bps, d, **kw)

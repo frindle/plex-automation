@@ -54,7 +54,7 @@ def test_fdkaac_runs_niced_on_one_core_and_alone(monkeypatch):
     seen = []
 
     def fake_run(cmd, **kw):
-        seen.append((cmd, kw, st._audio_lock.locked()))
+        seen.append((cmd, kw, bool(st._audio_tl.depth)))
         return type("R", (), {"returncode": 0, "stderr": b""})()
     monkeypatch.setattr(st.subprocess, "run", fake_run)
     monkeypatch.setattr(st.shutil, "which", lambda n: "/usr/bin/" + n)

@@ -1856,7 +1856,7 @@ def _encode_run(S, gs, side=JOBS):
         sx._rm_quiet(err)
 
 
-def _piece_times(S, got, sp0, pilot, runs, audio, join, enc_wall):
+def _piece_times(S, got, sp0, pilot, runs, audio, join, enc_wall, audio_wait=0.0):
     """S.piece_times of the piece just built, and its encode wall on S.clock (what the log's "encodes" shows); never raises"""
     try:
         clk = getattr(S, "clock", None)
@@ -1865,7 +1865,7 @@ def _piece_times(S, got, sp0, pilot, runs, audio, join, enc_wall):
         clk["enc_wall"] = clk.get("enc_wall", 0.0) + enc_wall  # build_chunk runs one piece at a time per S
         sp = getattr(S, "spools", None) or {}
         worst = max((r for _p, r in got), key=lambda r: r.get("wall_s", 0), default=None)
-        S.piece_times = {"pilot": pilot, "runs": runs, "audio": audio, "join": join,
+        S.piece_times = {"pilot": pilot, "runs": runs, "audio": audio, "audio_wait": audio_wait, "join": join,
                          "shm": sp.get("shm", 0) - sp0.get("shm", 0), "disk": sp.get("disk", 0) - sp0.get("disk", 0),
                          "slowest": worst}
     except Exception:  # noqa: BLE001  # timing never fails a rebuild
@@ -1893,6 +1893,7 @@ def build_chunk(S, c):
         got += [x for r in ex.map(lambda r: _encode_run(S, r, side), runs) for x in r]
     t2 = time.monotonic()
     lo, hi = S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
+    w0 = sx.audio_wait_s()
     aud = mp4audio.rebuild(S, lo, hi) if S.kept.hashes else {}
     t3 = time.monotonic()
     out, p = [], lo
@@ -1908,5 +1909,5 @@ def build_chunk(S, c):
     blob = b"".join(out)
     if len(blob) != hi - lo:
         raise sx.ToolError("rebuilt chunk is %d bytes, expected %d" % (len(blob), hi - lo))
-    _piece_times(S, got, sp0, t_pilot, t2 - t1, t3 - t2, time.monotonic() - t3, t2 - t0)
+    _piece_times(S, got, sp0, t_pilot, t2 - t1, t3 - t2, time.monotonic() - t3, t2 - t0, sx.audio_wait_s() - w0)
     return lo, blob, [r for _pay, r in got]

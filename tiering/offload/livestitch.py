@@ -1311,8 +1311,9 @@ class Rescue:
             msg = "live stitch of %s: piece %d slow: build %.1f s, usual %.1f s" % (self.id[:8], c, took, usual)
             t = getattr(S, "piece_times", None)
             if t:
-                msg += ", pilot %.1f s runs %.1f s audio %.1f s join %.1f s, spools shm %d disk %d" % (
-                    t["pilot"], t["runs"], t["audio"], t["join"], t["shm"], t["disk"])
+                msg += ", pilot %.1f s runs %.1f s audio %.1f s%s join %.1f s, spools shm %d disk %d" % (
+                    t["pilot"], t["runs"], t["audio"], " (slot wait %.1f s)" % t["audio_wait"] if t.get("audio_wait") is not None else "",
+                    t["join"], t["shm"], t["disk"])
                 g = t.get("slowest")
                 if g:
                     msg += ", slowest GOP %s: %s frames %s passes frozen %s dropped %s dec %s s enc %s s wall %s s" % (
