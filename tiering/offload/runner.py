@@ -662,6 +662,33 @@ def _test_row(id) -> bool:
     return bool(_test_hold(id) or _test_unreadable(id) or _test_dead(id) or _test_holdcopy(id))
 
 
+# Test only: a row with test-dead stretches that is repaired from PAR2 all the same (the stretches' loss is
+# fake: its upload is not struck, no repair state is kept). Without an entry such a row keeps the old
+# failure path. {"<row id>": true}
+TEST_PAR2_FILE = "/state/test-par2.json"
+
+
+def _test_par2(id, path=None) -> bool:
+    path = path or os.environ.get("TIERING_TEST_PAR2_FILE") or TEST_PAR2_FILE
+    try:
+        with open(path) as f:
+            return json.load(f).get(id) is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _repair_hook(db, row, arts, dead, apply):
+    """The PAR2 repair Hook of one promote, or None. A row with test-dead stretches gets one only when
+    TEST_PAR2_FILE lists it, and then a test one."""
+    from . import ops
+    if not (apply and os.environ.get("TIERING_PAR2_REPAIR") != "0" and row.get("nzb_path")
+            and _takes(ops.promote, "repair")) or (dead and not _test_par2(row["id"])):
+        return None
+    from . import repair as par2_repair
+    return par2_repair.Hook(db, row["id"], row["nzb_path"], ops._read_restore_nzb,
+                            lambda: arts.usenet(row.get("remote_path")), test=bool(dead))
+
+
 def _test_unreadable(id, path=None) -> bool:
     path = path or os.environ.get("TIERING_TEST_UNREADABLE_FILE") or TEST_UNREADABLE_FILE
     try:
@@ -780,8 +807,11 @@ class _Articles:
         for f in self._files(remote):  # AltMount reads an article from whichever provider has it
             try:
                 return f.read(off, n)
-            except ur.ArticleMissing:
-                return bytes(n)  # on no provider
+            except ur.ArticleMissing:  # on no provider: zeros for the articles really gone, not the range
+                try:
+                    return f.read(off, n, lenient=True)
+                except ur.CannotTell:
+                    pass
             except ur.CannotTell:
                 pass
         return None
@@ -963,10 +993,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                                   row.get("twin_remote_path"): row.get("twin_nzb_path")},
                          int(row.get("size") or 0), ops._read_restore_nzb)
         rd = _ZeroRanges(arts, dead) if dead else arts
-        if apply and os.environ.get("TIERING_PAR2_REPAIR") != "0" and row.get("nzb_path") and _takes(ops.promote, "repair"):
-            from . import repair as par2_repair
-            kw["repair"] = par2_repair.Hook(db, row["id"], row["nzb_path"], ops._read_restore_nzb,
-                                            lambda: arts.usenet(row.get("remote_path")))
+        if (rh := _repair_hook(db, row, arts, dead, apply)) is not None:
+            kw["repair"] = rh
         try:
             hook = torrent.hook_for(db, cfg.db, row) if apply and _takes(ops.promote, "torrent") else None
         except Exception as e:  # noqa: BLE001  # the promote goes on without it
@@ -4406,6 +4434,7 @@ class Runner:
         self._register(db, now)
         self._weekly(db, now)
         self._lost_pass(db, now)
+        self._strike_pending(db)
         self._format_pass(db)
         self._stitched_pass(db, now)
         data, complete = self._read_plex(now)
@@ -4820,18 +4849,32 @@ class Runner:
     def _strike_repaired(self, db, id):
         """A promote that rebuilt lost articles from the upload's PAR2 leaves it damaged: it is struck
         (by content, whichever indexer lists it) and the row forgets its NZB, so a later offload needs
-        another release. Retried by the next promote's end while the strike is not recorded."""
+        another release. The NZB is forgotten at once (a later demote cannot reuse the damaged upload);
+        the strike is retried by every pass while it is not recorded."""
         try:
             from . import repair as par2_repair
             key = par2_repair.pending_strike(db, id)
-            if key is None or self.deps.strike is None:
+            if key is None:
+                return
+            self.state.update_if(db, id, "whole", nzb_path=None)
+            if self.deps.strike is None:
                 return
             self.deps.strike([key])
-            self.state.update_if(db, id, "whole", nzb_path=None)
             par2_repair.mark_struck(db, id)
             log.warning("%s: its upload was repaired from PAR2: struck, NZB forgotten", id)
         except Exception as e:  # noqa: BLE001  # the file is whole; only the strike waits
             log.warning("%s: strike of the repaired upload failed: %s", id, type(e).__name__)
+
+    def _strike_pending(self, db):
+        """The strikes of repaired uploads that did not go through at the promote's end."""
+        try:
+            from . import repair as par2_repair
+            ids = par2_repair.pending_ids(db)
+        except Exception as e:  # noqa: BLE001
+            log.warning("pending strikes: %s", type(e).__name__)
+            return
+        for id in ids:
+            self._strike_repaired(db, id)
 
     def _after(self, db, id, what, res):
         if not str(res.reason or "").startswith(BUSY_PREFIX):

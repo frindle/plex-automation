@@ -486,3 +486,123 @@ def test_without_a_hook_the_promote_fails_as_before(tmp_path):
     lo = 12 * MIB
     r = p.env.promote(LossyReader(p.env.data, [(lo, lo + 1000)]))
     assert not r.ok and r.reason == ops.REASON_CHUNK_MISMATCH and p.usenet.fetched == []
+
+
+# ---- fix round ----
+
+def test_a_damaged_index_is_a_final_set_mismatch(tmp_path):
+    p = Plain(tmp_path)
+    p.usenet.index = p.index[:20] + b"\xff" * 40 + p.index[60:]
+    with pytest.raises(RepairFailed) as e:
+        p.go([(0, 100)], usenet=p.usenet)
+    assert e.value.reason == "set_mismatch" and e.value.final
+
+
+def test_a_structural_problem_is_final_but_a_down_provider_is_not(tmp_path):
+    p = Plain(tmp_path)
+
+    def structural():
+        raise ur.Permanent("posted in rar volumes")
+    p.usenet.plain_parts = structural
+    with pytest.raises(RepairFailed) as e:
+        p.go([(0, 100)])
+    assert e.value.reason == "set_mismatch" and e.value.final
+    p2 = Plain(tmp_path)  # CannotTell without Permanent: a transient error, as before
+    p2.usenet.plain = False
+    with pytest.raises(RepairFailed) as e:
+        p2.go([(0, 100)])
+    assert not e.value.final
+
+
+def test_a_damaged_vol_article_gives_way_to_the_next_volume(tmp_path):
+    p = Plain(tmp_path)
+    real = p.usenet.fetch_parts
+
+    def fetch(ids):
+        if ids == ["v0@t"]:
+            raise ur.Permanent("part crc")
+        return real(ids)
+    p.usenet.fetch_parts = fetch
+    (out, _), _ = p.go([(3 * S + 100, 3 * S + 600)])
+    assert out == {0: chunk(p, 0)}
+
+
+def test_too_many_bad_chunks_are_refused_before_the_layout_is_read(tmp_path):
+    p = Plain(tmp_path)  # 5 recovery blocks, 4096-byte slices, 32 KiB chunks: 12 bad chunks lose 6 slices at least
+    calls = []
+    p.usenet.plain_parts = lambda: calls.append(1) or 1
+    with pytest.raises(RepairFailed) as e:
+        p.go([(o + 10, o + 20) for o in range(0, 12 * C, C)])
+    assert e.value.reason == "too_many_lost" and calls == []
+
+
+def test_a_singular_block_set_is_retried_with_another_subset(tmp_path, monkeypatch):
+    p = Plain(tmp_path)
+    real, seen = par2rec.Repair, []
+
+    def once_singular(*a):
+        seen.append(a[3][0][0])
+        if len(seen) == 1:
+            raise par2rec.RepairError("the chosen recovery blocks cannot rebuild these slices (singular)")
+        return real(*a)
+    monkeypatch.setattr(par2rec, "Repair", once_singular)
+    (out, _), _ = p.go([(3 * S, 4 * S)])
+    assert out == {0: chunk(p, 0)} and seen == [0, 1]
+
+
+def test_the_strike_forgets_the_nzb_even_when_it_cannot_go_and_a_pass_retries_it(tmp_path, db):
+    from tiering.offload import runner
+    st.upsert(db, {"id": "id1", "lib_path": "/l/x.mkv", "remote_path": "/r/x", "nzb_path": "/n/m.nzb",
+                   "kind": "movie", "state": "whole"})
+    st.kv_set(db, repair.KEY + "id1", {"key": "K1", "outcome": "repaired", "final": True, "struck": False})
+    struck, up = [], [False]
+
+    def strike(keys):
+        if not up[0]:
+            raise OSError("down")
+        struck.append(list(keys))
+    me = SimpleNamespace(deps=SimpleNamespace(strike=strike), state=st)
+    me._strike_repaired = lambda db, id: runner.Runner._strike_repaired(me, db, id)
+    runner.Runner._strike_pending(me, db)
+    assert st.get(db, "id1")["nzb_path"] is None and struck == [] and repair.pending_ids(db) == ["id1"]
+    up[0] = True
+    runner.Runner._strike_pending(me, db)
+    assert struck == [["K1"]] and repair.pending_ids(db) == []
+
+
+# ---- a test row (test-dead stretches) ----
+
+def _rows(p):
+    return {"id": ID, "nzb_path": "/n/Movie.nzb", "remote_path": "/r/x"}
+
+
+def _dead_promote(p, tmp_path, monkeypatch, opt_in, lo):
+    from tiering.offload import runner
+    monkeypatch.setattr(ops, "_read_restore_nzb", lambda path: p.raw)
+    f = tmp_path / "test-par2.json"
+    f.write_text('{"%s": true}' % ID if opt_in else "{}")
+    monkeypatch.setenv("TIERING_TEST_PAR2_FILE", str(f))
+    dead = [(lo, lo + MIB)]
+    hook = runner._repair_hook(p.env.db, _rows(p), SimpleNamespace(usenet=lambda r: p.usenet), dead, True)
+    rd = runner._ZeroRanges(LossyReader(p.env.data, []), dead)
+    return hook, p.env.promote(rd, repair=hook)
+
+
+def test_a_test_dead_stretch_is_repaired_when_the_row_opts_in_and_nothing_is_kept(tmp_path, monkeypatch):
+    p = Promoted(tmp_path)
+    hook, r = _dead_promote(p, tmp_path, monkeypatch, True, 12 * MIB)
+    assert hook is not None and hook.test
+    assert r.ok, r.reason
+    assert_whole(p.env)
+    ev = {e["kind"]: e for e in st.events(p.env.db, ID)}
+    assert "parity_repair_started" in ev and ev["parity_repaired"]["detail"]["test"] is True
+    assert "skipped" in ev["parity_repaired"]["detail"]["strike"]
+    assert repair.load_state(p.env.db, ID) is None and repair.pending_ids(p.env.db) == []
+
+
+def test_a_test_dead_stretch_without_the_opt_in_fails_as_before_with_no_par2_reads(tmp_path, monkeypatch):
+    p = Promoted(tmp_path)
+    hook, r = _dead_promote(p, tmp_path, monkeypatch, False, 12 * MIB)
+    assert hook is None
+    assert not r.ok and r.reason == ops.REASON_CHUNK_MISMATCH
+    assert p.usenet.fetched == [] and repair.load_state(p.env.db, ID) is None
