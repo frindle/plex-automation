@@ -55,6 +55,7 @@ ERROR_KINDS = frozenset({
     'register_failed', 'remote_read_fault', 'restore_failed', 'restub_unreadable', 'runner_crash_loop',
     'slot_timeout',
     'substitute_arr_unsettled', 'substitute_hash_failed', 'substitute_hash_gave_up', 'substitute_plex_unsettled',
+    'swap_stuck',
     'tierfs_mount_dead',
     'weekly_failed',
 })
@@ -112,6 +113,7 @@ PHRASES = {
     'substitute_hash_failed': "building the hash for a substitute copy failed",
     'substitute_hash_gave_up': "hashing a substitute copy failed repeatedly (the runner asks again, seldom)",
     'substitute_plex_unsettled': "a substitute copy never showed up in Plex (runner gave up)",
+    'swap_stuck': "a swap its journal can neither finish nor undo has lasted for hours (a library file may point at nothing; needs a look)",
     'tierfs_mount_dead': "the tierfs mount stopped answering",
     'weekly_failed': "the weekly tiering job failed (offloads stay blocked until it succeeds)",
 }
