@@ -4,6 +4,7 @@ original's, and the rebuild itself (with stitch.py's planning and building faked
 stretch, writes it, patches outside it with the original bytes kept, and resumes after a stop."""
 import hashlib
 import http.client
+import io
 import json
 import os
 import threading
@@ -2756,3 +2757,37 @@ def test_wait_local_logs_the_missing_chunks_after_30_s(stub, caplog, monkeypatch
         r._wait_local(job, {3, 4})
     lines = [x.getMessage() for x in caplog.records if "to be local before the patches" in x.getMessage()]
     assert len(lines) == 2 and "[3, 4]" in lines[0] and "waiting 40 s" in lines[0] and "waiting 100 s" in lines[1]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_rebuild_closes_the_replacement_its_plan_opened_for_nal_however_it_ends(fail):
+    f = io.BytesIO()
+    r = object.__new__(ls.Rescue)
+
+    def run(job):
+        r._S = SimpleNamespace(nal=SimpleNamespace(lay=SimpleNamespace(f=f)))  # what _one_run sets once the plan is made
+        if fail:
+            raise ls.RescueError("a piece failed")
+    r._one_run = run
+    if fail:
+        with pytest.raises(ls.RescueError):
+            r._one({})
+    else:
+        r._one({})
+    assert f.closed and r._S is None
+    sx.release(SimpleNamespace(nal=None))  # a plan with no nal= source, and none at all, hold nothing
+    sx.release(None)
+
+
+def test_a_real_rebuild_closes_the_replacement_its_plan_opened_for_nal(stub):
+    # through the real _one_run: it is what assigns self._S after the plan, so the release has the nal= layout to close
+    f = io.BytesIO()
+
+    def plan(a, rep, work):
+        S = _plan(a, rep, work)
+        S.nal = SimpleNamespace(lay=SimpleNamespace(f=f))
+        return S
+    r = _rescue(stub, [])
+    r._plan = plan
+    _run(r)
+    assert f.closed and r._S is None

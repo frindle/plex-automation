@@ -1,6 +1,7 @@
 """mp4stitch: frame types and coded order, access-unit split, filler, the y4m relay. Pure Python, no ffmpeg."""
 import io
 import os
+import threading
 import shutil
 import subprocess
 import sys
@@ -413,7 +414,6 @@ def _fit_gop(tmp_path, monkeypatch, slots, base, div=36, refs=None, rdiv=6, seen
     each frame's sample `base[rank] * 2 ** (-(qp - 26) / div)` bytes, a frozen one 6; slots in decode order. refs
     {rank: [ranks]}: a frame also grows `2 ** ((qp - 26) / rdiv)` with each reference's QP (a softer reference costs bytes);
     seen, a list, gets each encode's {rank: qp}; wpp: bytes every frame costs while wavefronts are on (not tight); last {rank: size}: those frames' sample size at the last allowed encode"""
-    import threading
     ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(slots), timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 9}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={},
@@ -740,7 +740,6 @@ def test_quick_sync_pictures_are_checked_by_their_slice_types():
 
 
 def test_a_gpu_gop_is_fitted_with_one_qp_per_type_and_its_pictures_are_the_slots_sizes(tmp_path, monkeypatch):
-    import threading
     ranks = [0, 4, 2, 1, 3, 8, 6, 5, 7]
     kind = {0: "I", 4: "P", 8: "P", 2: "B", 6: "B"}
     hdr = {"I": b"\x65\x88", "P": b"\x41\xc0", "B": b"\x01\xa0"}
@@ -826,7 +825,6 @@ def test_qsvenc_command_names_the_codec_the_node_the_structure_and_colour_code_p
 
 
 def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp(tmp_path, monkeypatch):
-    import threading
     ranks = [0, 4, 2, 1, 3, 6, 5]  # ffmpeg's Quick Sync encoder cannot order this
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[300, 220, 160, 100, 80, 220, 160], timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
@@ -863,7 +861,6 @@ def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp
 
 
 def test_a_qsvenc_gop_starts_each_frame_at_the_qp_its_slot_gets_from_the_learnt_model(tmp_path, monkeypatch):
-    import threading
     ranks = [0, 4, 2, 1, 3, 6, 5]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[300, 220, 160, 100, 80, 220, 160], timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
@@ -891,7 +888,6 @@ def test_a_qsvenc_gop_starts_each_frame_at_the_qp_its_slot_gets_from_the_learnt_
 
 def _refine_gop(tmp_path, monkeypatch, size_at, x=1e-6, side=None):
     """a GOP of seven frames whose encoded size at a QP is size_at(qp); returns (out, report, the QPs each pass was given)"""
-    import threading
     ranks = [0, 4, 2, 1, 3, 6, 5]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[300, 220, 160, 100, 80, 220, 160], timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
@@ -1001,7 +997,6 @@ def test_an_all_skip_b_slice_is_a_few_bytes_whatever_the_picture_was():
 
 
 def test_a_plain_b_that_never_fits_is_an_all_skip_picture_in_its_slot_and_the_frame_count_holds(tmp_path, monkeypatch):
-    import threading
     ranks = [0, 3, 1, 2]
     lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[400, 300, 200, 150], timescale=24000)
     S = SimpleNamespace(ivs=[{"s": 0, "e": 4}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
@@ -1029,7 +1024,6 @@ def test_a_plain_b_that_never_fits_is_an_all_skip_picture_in_its_slot_and_the_fr
 
 def _two_gop_state(tmp_path, gap=0):
     """a no-B stream of 6 frames a GOP at 24 fps, two GOPs (the second starts `gap` frames late), as qsvenc rebuilds them"""
-    import threading
     lay = SimpleNamespace(cts=[i * 1000 + (gap * 1000 if i >= 6 else 0) for i in range(12)], syncset={0, 6}, sizes=[300] + [100] * 5 + [300] + [100] * 5,
                           timescale=24000)
     return SimpleNamespace(ivs=[{"s": 0, "e": 6}, {"s": 6, "e": 12}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0,
@@ -1161,7 +1155,6 @@ def test_a_profile_8_stretch_without_donor_rpus_repeats_the_originals_last_rpu_o
 
 
 def test_rebuilt_hevc_pictures_carry_their_samples_rpu_last_and_still_fit_their_slots(tmp_path, monkeypatch):
-    import threading
     n = 4
     slots = [200, 120, 120, 120]
     lay = SimpleNamespace(cts=[i * 1000 for i in range(n)], syncset={0}, sizes=slots, timescale=24000)
@@ -1356,3 +1349,355 @@ def test_the_progress_line_gives_seconds_and_passes_a_gop():
     assert ls._gop_text({"gops": 0}, 24) == ""
     t = ls._gop_text({"gops": 4, "passes": 6, "gop_s": 40.0, "dec_s": 12.0, "enc_s": 24.0, "frames": 320}, Fraction(24))
     assert "10.0 s each" in t and "1.5 passes" in t and "0.3x" in t
+
+
+# ---- ExtBRC (qsvenc extbrc=1: one pass fits each frame to the budget in the list's 5th column) and the frozen-frame rules
+
+SLOTS = (300, 220, 160, 100, 80, 220, 160)  # decode order; types I P B b b P B, ranks 0 4 2 1 3 6 5
+
+
+def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fail=None, model=None, cap=lambda k: 51, calls=None, spool_fail=False, spools=None, why=None):
+    """a GOP of seven frames through a fake qsvenc; au_at(qp, j, type) is the access unit it would code (None: exactly the budget). With
+    extbrc the fake raises a frame's QP until it fits the 5th column, to cap(call number) at most. Returns (out, report, calls, S)"""
+    ranks = [0, 4, 2, 1, 3, 6, 5]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(sizes), timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 2, "h": 2}, orig_ps=[], pid=None, share_x=[],
+                        keep_ps=b"", gpu=True, qsv=(3, 2), extbrc=extbrc, nal=nal, qp_model=model or {})
+    calls = [] if calls is None else calls
+    monkeypatch.setattr(m4, "REFINE_X", 1e-6)
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x") if fsz else pytest.fail("a spool of pictures of size 0"))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es, "src=" + raw])
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+    if spool_fail:
+        def bad_spool(*a):
+            raise st.ToolError("ffmpeg exited 1")
+        monkeypatch.setattr(m4, "_spool", bad_spool)
+
+    def run_one(enc, err):
+        rows = [x.split() for x in open(enc[0])]
+        x = len(rows[0]) == 5
+        calls.append((rows, enc[2:]))
+        if spools is not None:  # the spool's size at the moment qsvenc runs
+            src = next((a[4:] for a in enc if a.startswith("src=")), None)  # none on a nal= pass
+            spools.append(None if src is None else os.path.getsize(src) if src != "-" else -1)
+        if x and fail and fail(len(calls)):
+            raise st.ToolError("qsvenc exited 1" + (why if why is not None else ": qsvenc: nal= decode" if any(a.startswith("nal=") for a in enc) else ""))
+        fr = []
+        with open(enc[1], "wb") as f:
+            for j, row in enumerate(rows):
+                t, q = row[1], int(row[2])
+                size = au_at(q, j, t)
+                if size is None:
+                    size = int(row[4])
+                while x and size > int(row[4]) and q < cap(len(calls)):
+                    q += 1
+                    size = au_at(q, j, t)
+                f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * (size - 6))
+                fr.append("%d %d %d 0 %d\n" % (j, size, q, int(x and size > int(row[4]))))
+        if x:
+            open(enc[1] + ".fr", "w").writelines(fr)
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    try:
+        out, rep = m4._encode_gop(S, 0)
+    except st.ToolError as e:
+        e.S = S
+        raise
+    assert [len(b) for b in out] == list(sizes)
+    return out, rep, calls, S
+
+
+def _au(base):
+    return lambda q, j, t: max(70, round(base * 2 ** ((26 - q) / 6)))
+
+
+def test_qsvenc_x_adds_extbrc_and_nal_in_place_of_src(monkeypatch):
+    monkeypatch.setattr(m4, "XB_FILL", 0.9)
+    S = SimpleNamespace(v={"w": 2, "h": 2})
+    cmd = m4._qsvenc_x(S, ["l", "o", "src=raw", "w=2"])
+    assert cmd[:4] == ["l", "o", "src=raw", "w=2"] and "extbrc=1" in cmd and "fill=0.9" in cmd and "trellis=0" in cmd and "tu=4" in cmd
+    cmd = m4._qsvenc_x(S, ["l", "o", "src=raw", "w=2"], "x.nal", 61)
+    assert "src=raw" not in cmd and cmd[-2:] == ["nal=x.nal", "npic=61"] and "extbrc=1" in cmd
+
+
+def test_extbrc_gop_codes_the_budget_in_one_call_and_the_budget_leaves_room_for_the_sample(tmp_path, monkeypatch):
+    # the fake codes exactly the budget it is given: the sample (length prefix, PPS id byte, the first one's sets) must still fit its slot
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: None)
+    assert len(calls) == 1 and rep["passes"] == 1 and rep["extbrc"] == 1
+    assert all(len(r) == 5 for r in calls[0][0]) and "extbrc=1" in calls[0][1]
+    for j, r in enumerate(calls[0][0]):
+        assert int(r[4]) == SLOTS[j] - m4.FILL_MIN[m4.AVC] - 3 - (2 if j == 0 else 0)
+
+
+def test_extbrc_gop_in_one_call_when_every_frame_fits(tmp_path, monkeypatch):
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60))
+    assert len(calls) == 1 and rep["frozen"] == 0 and S.extbrc
+
+
+def test_a_frame_over_at_qp_51_goes_to_the_freeze_rules(tmp_path, monkeypatch):
+    # the P frame in slot 220 cannot be coded under 400 bytes at any QP; the rest fit
+    calls = []  # the frame's picture is the anchor's once frozen: small again after the passes the freeze rules take
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: 400 if j == 1 and len(calls) < 4 else 70, calls=calls)
+    assert rep["passes"] > 1 and rep["frozen"] >= 1
+
+
+def test_a_failing_extbrc_call_takes_the_gop_on_at_plain_qp_and_three_fails_turn_it_off(tmp_path, monkeypatch):
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60), fail=lambda k: True)
+    assert rep["extbrc"] == 0 and S.extbrc and S.xb_fail == 1 and "exited 1" in S.extbrc_why
+    assert len(calls[-1][0][0]) == 4  # the pass that fitted it had no budget column
+    S.xb_fail = m4.XB_FAILS - 1
+    m4._encode_gop(S, 0)
+    assert S.xb_fail == m4.XB_FAILS and not S.extbrc
+
+
+def test_extbrc_off_runs_plain_cqp(tmp_path, monkeypatch):
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60), extbrc=False)
+    assert rep["extbrc"] == 0 and all(len(c[0][0]) == 4 for c in calls)
+
+
+def test_continuation_passes_seed_with_the_qps_extbrc_ended_on_and_keep_fitting_frames(tmp_path, monkeypatch):
+    # call 1 stops raising at QP 30 and leaves the P frame over; call 2 goes on from the QPs call 1 ended on
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: 70 if q >= 51 or j != 1 else 400, cap=lambda k: 30 if k == 1 else 51)
+    assert len(calls) == 2 and rep["extbrc"] == 1 and rep["frozen"] == 0
+    assert int(calls[1][0][1][2]) >= 30 and int(calls[1][0][0][2]) <= 30 + 1 and len(calls[1][0][0]) == 5
+
+
+def test_read_fr_refuses_a_short_or_misnumbered_sidecar(tmp_path):
+    p = str(tmp_path / "a.fr")
+    open(p, "w").write("# header\n0 100 30 0 0\n1 90 31 2 0\n")
+    assert m4._read_fr(p, 2) == [(100, 30, 0, 0), (90, 31, 2, 0)]
+    for body in ("0 100 30 0 0\n", "1 100 30 0 0\n0 1 1 1 1\n", "0 100 30 0\n1 1 1 1\n", "x\n"):
+        open(p, "w").write(body)
+        with pytest.raises(st.ToolError):
+            m4._read_fr(p, 2)
+    with pytest.raises(st.ToolError):
+        m4._read_fr(str(tmp_path / "none.fr"), 2)
+
+
+def _floor_au(q, j, t):
+    return round(10 * 2 ** ((51 - q) / 6))  # 10 bytes at QP 51, doubling every 6 QP lower
+
+
+def test_a_tiny_slot_is_seeded_at_qp_51_and_no_other_slot_is(tmp_path, monkeypatch):
+    # the 28 and 29 byte slots (ranks 3 and 5 here: j 3 and 4) leave 22 and 23 bytes: under three floors of 8
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _floor_au, sizes=(300, 220, 160, 28, 29, 220, 160), extbrc=False)
+    q = {int(r[0]): int(r[2]) for r in calls[0][0]}
+    assert q[1] == q[3] == 51 and q[0] < 51 and q[4] < 51 and q[2] < 51
+
+
+def test_an_over_tiny_frame_jumps_to_qp_51_in_one_step(tmp_path, monkeypatch):
+    # rank 3's slot (33) is no tiny one next to the default floor, but the 51 pass of rank 1 (slot 28) shows the floor is 15 bytes: the next
+    # pass has rank 3 at 51, not a step up
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _floor_au, sizes=(300, 220, 160, 28, 33, 220, 160), extbrc=False)
+    assert {int(r[0]): int(r[2]) for r in calls[0][0]}[3] < 51
+    assert {int(r[0]): int(r[2]) for r in calls[1][0]}[3] == 51 and rep["frozen"] == 0
+
+
+def test_a_frame_is_never_frozen_before_it_was_tried_at_qp_51(tmp_path, monkeypatch):
+    # the P frame fits at 51 only; the old passes ran out below it and froze the frame
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: 70 if q >= 51 or j != 1 else 1000, extbrc=False)
+    assert rep["frozen"] == 0 and {int(r[0]): int(r[2]) for r in calls[-1][0]}[4] == 51
+
+
+def test_the_spool_path_runs_extbrc_with_src_and_no_nal(tmp_path, monkeypatch):
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60))
+    args = calls[0][1]
+    assert args[0].startswith("src=") and not any(a.startswith("nal=") for a in args) and rep["nal"] == 0 and rep["extbrc"] == 1
+
+
+def test_a_nal_gop_asks_for_the_picture_count_and_a_failure_falls_back_to_the_spool(tmp_path, monkeypatch):
+    cut = []
+    monkeypatch.setattr(m4, "_cut_nal", lambda S, g, path: (cut.append(path), open(path, "wb").write(b"x"), (path, 1, 9))[2])
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60), nal=SimpleNamespace(lock=threading.Lock()), fail=lambda k: k == 1)
+    assert any(a == "nal=" + cut[0] for a in calls[0][1]) and "npic=9" in calls[0][1] and not any(a.startswith("src=") for a in calls[0][1])
+    assert not any(a.startswith("nal=") for a in calls[-1][1]) and rep["nal"] == 0 and rep["extbrc"] == 1
+    assert S.extbrc and getattr(S, "xb_fail", 0) == 0  # a nal= failure is not an ExtBRC failure
+
+
+def test_a_device_failure_on_a_nal_pass_counts_as_an_extbrc_failure_at_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "_cut_nal", lambda S, g, path: (open(path, "wb").write(b"x"), (path, 1, 9))[1])
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60), nal=SimpleNamespace(lock=threading.Lock()), fail=lambda k: k == 1, why=": MFX_ERR_DEVICE_FAILED")
+    assert S.xb_fail == 1 and not any(len(c[0][0]) == 5 and not any(a.startswith("nal=") for a in c[1]) for c in calls)  # no spool retry with ExtBRC
+
+
+def test_runs_are_singletons_with_a_nal_source():
+    S = SimpleNamespace(qsv=(3, 2), vfr=False, nal=object())
+    assert m4._runs(S, [0, 1, 2]) == [[0], [1], [2]]
+
+
+# ---- the nal= source: what _nal_plan accepts and which bytes and picture counts _cut_nal hands qsvenc
+
+SPS, PPS = b"\x67\x42\x00\x1e\xaa", b"\x68\xce\x3c\x80"
+
+
+class _FakeRepl:
+    """an in-memory replacement MP4 of one AVC track: decode-order samples (cts in ticks, IDR or not), 4-byte lengths"""
+    def __init__(self, cts, idr, sync, step=1000, ts=24000):
+        self.f = io.BytesIO()
+        self.timescale, self.cts, self.sync, self.vtrack = ts, list(cts), list(sync), 0
+        self.dts = [i * step for i in range(len(cts))]
+        self.sizes, self.offs, self.data = [], [], b""
+        for i in range(len(cts)):
+            s = (2).to_bytes(4, "big") + bytes([0x65 if i in idr else 0x41, i])
+            self.offs.append(len(self.data))
+            self.sizes.append(len(s))
+            self.data += s
+        cp = bytes([1, 66, 0, 30, 0xFF, 0xE1]) + len(SPS).to_bytes(2, "big") + SPS + b"\x01" + len(PPS).to_bytes(2, "big") + PPS
+        self.tracks = {0: {"codec": m4.AVC, "entries": 1, "private": cp}}
+
+    def _read(self, pos, n):
+        return self.data[pos:pos + n]
+
+    def annexb(self, picks):
+        return b"".join(b"\0\0\0\1" + x for x in [SPS, PPS] + [self.data[self.offs[i] + 4:self.offs[i] + self.sizes[i]] for i in picks])
+
+
+def _plain(n=30, idr=(0, 10, 20)):
+    return _FakeRepl([i * 1000 for i in range(n)], set(idr), idr)
+
+
+def _nal_S(plan, orig_cts, tmp_path, w=2, h=2):
+    return SimpleNamespace(nal=plan, ivs=[{"s": 0, "e": len(orig_cts)}], orig=SimpleNamespace(cts=list(orig_cts), timescale=24000), clk=0, voff=0, fr_r=24,
+                           v={"fps": 24, "w": w, "h": h}, work=str(tmp_path), lock=threading.Lock())
+
+
+def _plan_nal(monkeypatch, repl, rv=None, v=None, w=2, h=2, **kw):
+    monkeypatch.setattr(m4, "Mp4Layout", lambda path: repl)
+    monkeypatch.setattr(m4, "_clock", lambda path, lay, k: 0.0)
+    rv = dict({"codec_name": "h264", "pix_fmt": "yuv420p", "width": w, "height": h}, **(rv or {}))
+    return m4._nal_plan("r.mp4", rv, dict({"fps": 24, "pix_fmt": "yuv420p"}, **(v or {})), False, {"w": w, "h": h}, 0.0, 0.0, {})
+
+
+def _cut(monkeypatch, tmp_path, repl, orig_cts):
+    plan, why = _plan_nal(monkeypatch, repl)
+    assert plan, why
+    S = _nal_S(plan, orig_cts, tmp_path)
+    got = m4._cut_nal(S, 0, str(tmp_path / "g.nal"))
+    return got, open(got[0], "rb").read() if got else None
+
+
+def test_nal_gop_aligned_with_the_replacements_idr_hands_qsvenc_exactly_its_samples(monkeypatch, tmp_path):
+    r = _plain()
+    got, blob = _cut(monkeypatch, tmp_path, r, [i * 1000 for i in range(10, 20)])
+    assert got[1:] == (0, 10) and blob == r.annexb(range(10, 20))
+
+
+def test_nal_gop_starting_after_the_replacements_idr_decodes_from_it_and_names_the_pictures_before(monkeypatch, tmp_path):
+    r = _plain()
+    got, blob = _cut(monkeypatch, tmp_path, r, [i * 1000 for i in range(14, 24)])
+    assert got[1:] == (4, 14) and blob == r.annexb(range(10, 24))  # pre 4: qsvenc's pictures 0-3 are not ours
+
+
+def test_nal_gop_after_a_non_idr_sync_with_leading_pictures_decodes_from_the_idr_before(monkeypatch, tmp_path):
+    # decode order: IDR(0) P(3) B(1) B(2) I(6, not IDR) B(4) B(5) P(9) B(7) B(8): display 6-9 is picture 4, 8, 9, 7 in decode order
+    r = _FakeRepl([0, 3000, 1000, 2000, 6000, 4000, 5000, 9000, 7000, 8000], {0}, [0, 4])
+    got, blob = _cut(monkeypatch, tmp_path, r, [6000, 7000, 8000, 9000])
+    assert got[1:] == (6, 10) and blob == r.annexb(range(10))  # all ten decoded, six shown before ours
+    got, blob = _cut(monkeypatch, tmp_path, r, [4000, 5000, 6000, 7000])  # starting in the leading pictures
+    assert got[1:] == (4, 9) and blob == r.annexb(range(9))  # the last picture shown (7) is the 9th decoded
+
+
+def test_nal_gop_with_no_idr_to_decode_from_takes_the_spool(monkeypatch, tmp_path):
+    r = _FakeRepl([0, 3000, 1000, 2000, 6000, 4000, 5000, 9000, 7000, 8000], set(), [0, 4])
+    assert _cut(monkeypatch, tmp_path, r, [6000, 7000, 8000, 9000])[0] is None
+
+
+@pytest.mark.parametrize("shift, want", [(-400, (0, 10)), (250, (0, 10)), (700, (1, 11)), (400, None)])
+def test_nal_gop_pairs_each_picture_with_the_replacements_nearest_in_time_or_takes_the_spool(monkeypatch, tmp_path, shift, want):
+    # 0.7 frame later: the nearest picture is the next one, so one is decoded ahead of ours; 0.4 later: the decode starts 0.3 frame early,
+    # at the next picture, which is 0.6 frame off: refused, never fed the wrong picture
+    got, _ = _cut(monkeypatch, tmp_path, _plain(), [i * 1000 + shift for i in range(10, 20)])
+    assert (got[1:] if got else None) == want
+
+
+def test_nal_gop_whose_pace_drifts_from_the_replacements_takes_the_spool(monkeypatch, tmp_path):
+    assert _cut(monkeypatch, tmp_path, _plain(), [10000 + i * 1100 for i in range(10)])[0] is None  # 0.9 frame off by the last picture
+
+
+def test_nal_gop_running_past_the_replacements_end_takes_the_spool(monkeypatch, tmp_path):
+    assert _cut(monkeypatch, tmp_path, _plain(), [i * 1000 for i in range(25, 35)])[0] is None
+
+
+@pytest.mark.parametrize("rv, v, w, why", [
+    ({"codec_name": "hevc"}, None, 2, "hevc"),
+    ({"pix_fmt": "yuv420p10le"}, None, 2, "yuv420p10le"),
+    (None, {"pre_vf": "scale=4:4"}, 2, "filter"),
+    (None, {"fit": True}, 2, "filter"),
+    (None, {"fake_il": 1}, 2, "filter"),
+    ({"width": 4}, None, 2, "size"),
+])
+def test_nal_plan_refuses_what_qsvenc_would_not_see_as_ffmpeg_does(monkeypatch, rv, v, w, why):
+    r = _plain()
+    plan, got = _plan_nal(monkeypatch, r, rv=rv, v=v)
+    assert plan is None and why in got
+
+
+def test_nal_plan_refuses_a_replacement_with_another_frame_rate_of_its_own(monkeypatch):
+    r = _FakeRepl([i * 1000 for i in range(30)], {0}, [0], step=800)  # 30 fps against our 24
+    plan, got = _plan_nal(monkeypatch, r)
+    assert plan is None and "frame rate" in got and r.f.closed
+
+
+def test_nal_plan_accepts_a_plain_replacement_and_keeps_its_layout_open(monkeypatch):
+    r = _plain()
+    plan, why = _plan_nal(monkeypatch, r)
+    assert why is None and plan.lay is r and not r.f.closed and plan.ps == [SPS, PPS] and plan.nl == 4
+
+
+def test_a_gop_nal_cannot_cut_takes_the_spool_with_no_nal_argument(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "_cut_nal", lambda S, g, path: None)
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60), nal=SimpleNamespace(lock=threading.Lock()))
+    assert calls[0][1][0].startswith("src=") and not any(a.startswith("nal=") for a in calls[0][1]) and rep["nal"] == 0
+
+
+def test_a_nal_gop_needing_a_second_pass_without_extbrc_continuation_goes_on_from_the_spool(tmp_path, monkeypatch):
+    monkeypatch.setattr(m4, "XB_CONT", 0)
+    monkeypatch.setattr(m4, "_cut_nal", lambda S, g, path: (open(path, "wb").write(b"x"), (path, 1, 9))[1])
+    spools = []
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: 70 if q >= 51 or j != 1 else 400, nal=SimpleNamespace(lock=threading.Lock()),
+                                 cap=lambda k: 30 if k == 1 else 51, spools=spools)
+    assert len(calls) >= 2 and "npic=9" in calls[0][1] and calls[1][1][0].startswith("src=") and not any(a.startswith("nal=") for a in calls[1][1])
+    assert rep["frozen"] == 0 and getattr(S, "xb_fail", 0) == 0
+    assert spools[1] > 0  # a spool was decoded for the pass, not src=-
+
+
+def test_a_failed_spool_decode_of_a_plain_gop_raises_and_is_no_extbrc_failure(tmp_path, monkeypatch):
+    with pytest.raises(st.ToolError) as e:
+        _xb_gop(tmp_path, monkeypatch, _au(60), spool_fail=True)
+    assert getattr(e.value.S, "xb_fail", 0) == 0 and e.value.S.extbrc
+
+
+@NEED_FF
+def test_a_plan_that_refuses_after_the_nal_plan_closes_the_replacements_file(tmp_path, monkeypatch):
+    orig, repl = _fixture(tmp_path, AVC_OG)
+    monkeypatch.setattr(st, "find_offset", lambda *a: 0.0)
+    monkeypatch.setattr(st, "video_align", lambda *a, **k: (0.0, 1.0))
+    data = orig.read_bytes()
+    m = m4.Mp4Layout(str(orig))
+    try:
+        lo, hi = m.offs[m.sync[0]], m.offs[m.sync[-1]]
+        a = SimpleNamespace(orig=str(orig), repl=str(repl), at=lo, to=hi, subs=_kept(tmp_path, data, m, lo, hi))
+    finally:
+        m.f.close()
+    f = io.BytesIO()
+    monkeypatch.setattr(st, "cpu_encode", lambda: False)  # the GPU path, with its gates and the encoder faked
+    monkeypatch.setattr(st, "hw_dec", lambda: ["-hwaccel", "qsv"])
+    monkeypatch.setattr(st, "_mkv_gpu_blocker", lambda vt, only_qsv=False: None)
+    monkeypatch.setattr(st, "gpu_video_filter", lambda v, pf: None)
+    monkeypatch.setattr(m4, "_gpu_gop_why", lambda *a, **k: None)
+    monkeypatch.setattr(m4, "_gop_why", lambda *a, **k: None)  # the recorded clip is open-GOP; only the order of steps matters here
+    monkeypatch.setattr(st, "junction_at_b", lambda *a: ([], [], [], None))
+    monkeypatch.setattr(m4, "_held_why", lambda *a: None)
+    monkeypatch.setattr(st, "donor_gpu_blocker", lambda rv: None)
+    monkeypatch.setattr(m4, "_donor_gpu_why", lambda rv: None)
+    monkeypatch.setattr(m4.shutil, "which", lambda n: "/usr/local/bin/qsvenc" if n == "qsvenc" else None)
+    monkeypatch.setattr(m4, "EXTBRC", "auto")
+    monkeypatch.setattr(m4, "_nal_plan", lambda *x: (SimpleNamespace(lay=SimpleNamespace(f=f)), None))
+
+    def refuse(*x):
+        raise st.Refuse("a later step refuses")
+    monkeypatch.setattr(st, "pick_ps_ids", refuse)
+    with pytest.raises(st.Refuse, match="a later step refuses"):
+        m4.plan(a, {}, str(tmp_path / "w"))
+    assert f.closed
