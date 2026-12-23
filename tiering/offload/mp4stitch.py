@@ -1346,14 +1346,15 @@ def _encode_gop(S, g, shared=None, side=JOBS):
             xp = False
             try:  # a refinement pass already has a fitting result in snap: a tool failing now must not lose it
                 if qsv:
-                    xp = xb and (pas == 0 or bool(XB_CONT))
-                    if nalf and not xp:  # plain CQP passes (XB_CONT=0) have no nal= source: this GOP goes on from the spool
+                    want = xb and (pas == 0 or bool(XB_CONT))
+                    if nalf and not want:  # plain CQP passes (XB_CONT=0) have no nal= source: this GOP goes on from the spool
                         nalf, off, fsz, keep = None, 0, fsz0, nf * fsz0 <= SPOOL_KEEP
                         raw, held = _spool_open(S, nf * fsz0, keep)
                     if not nalf and not os.path.getsize(raw):
                         t1 = time.monotonic()
                         _spool(_dec_cmd(S, ss, nf, fps, pad, raw), raw, nf, fsz, base + ".err")
                         t_dec += time.monotonic() - t1
+                    xp = want  # after the decode: a failed spool decode is no ExtBRC failure
                     rows = _qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey, off), pre)
                     if xp:  # the 5th column: what each picture's access unit may come to
                         rows = ["%s %d\n" % (x.rstrip("\n"), _budget(S, j, slot[j])) for j, x in enumerate(rows)]

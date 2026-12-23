@@ -1356,7 +1356,7 @@ def test_the_progress_line_gives_seconds_and_passes_a_gop():
 SLOTS = (300, 220, 160, 100, 80, 220, 160)  # decode order; types I P B b b P B, ranks 0 4 2 1 3 6 5
 
 
-def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fail=None, model=None, cap=lambda k: 51, calls=None):
+def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fail=None, model=None, cap=lambda k: 51, calls=None, spool_fail=False):
     """a GOP of seven frames through a fake qsvenc; au_at(qp, j, type) is the access unit it would code (None: exactly the budget). With
     extbrc the fake raises a frame's QP until it fits the 5th column, to cap(call number) at most. Returns (out, report, calls, S)"""
     ranks = [0, 4, 2, 1, 3, 6, 5]
@@ -1370,13 +1370,15 @@ def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fa
     monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x") if fsz else pytest.fail("a spool of pictures of size 0"))
     monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es, "src=" + raw])
     monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+    if spool_fail:
+        def bad_spool(*a):
+            raise st.ToolError("ffmpeg exited 1")
+        monkeypatch.setattr(m4, "_spool", bad_spool)
 
     def run_one(enc, err):
         rows = [x.split() for x in open(enc[0])]
         x = len(rows[0]) == 5
         calls.append((rows, enc[2:]))
-        if x and fail and fail(len(calls)):
-            raise st.ToolError("qsvenc exited 1")
         fr = []
         with open(enc[1], "wb") as f:
             for j, row in enumerate(rows):
@@ -1392,7 +1394,11 @@ def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fa
         if x:
             open(enc[1] + ".fr", "w").writelines(fr)
     monkeypatch.setattr(m4, "_run_one", run_one)
-    out, rep = m4._encode_gop(S, 0)
+    try:
+        out, rep = m4._encode_gop(S, 0)
+    except st.ToolError as e:
+        e.S = S
+        raise
     assert [len(b) for b in out] == list(sizes)
     return out, rep, calls, S
 
@@ -1648,3 +1654,10 @@ def test_a_nal_gop_needing_a_second_pass_without_extbrc_continuation_goes_on_fro
                                  cap=lambda k: 30 if k == 1 else 51)
     assert len(calls) >= 2 and "npic=9" in calls[0][1] and calls[1][1][0].startswith("src=") and not any(a.startswith("nal=") for a in calls[1][1])
     assert rep["frozen"] == 0 and getattr(S, "xb_fail", 0) == 0
+
+
+def test_a_failed_spool_decode_of_a_plain_gop_raises_and_is_no_extbrc_failure(tmp_path, monkeypatch):
+    with pytest.raises(st.ToolError) as e:
+        _xb_gop(tmp_path, monkeypatch, _au(60), spool_fail=True)
+    assert getattr(e.value.S, "xb_fail", 0) == 0 and e.value.S.extbrc
+
