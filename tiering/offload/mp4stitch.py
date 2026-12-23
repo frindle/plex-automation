@@ -240,7 +240,7 @@ class Mp4Layout:
         if len(b) != mv[0][3] - mv[0][2]:
             raise ValueError("moov cut short")
         self.end = self.size
-        self.tracks, self.vtrack, vs, self.atracks, nsound = {}, None, None, {}, 0
+        self.tracks, self.vtrack, vs, self.atracks, nsound, self.araw = {}, None, None, {}, 0, None
         for typ, a, z in _kids(b, 0, len(b)):
             if typ != b"trak":
                 continue
@@ -270,6 +270,8 @@ class Mp4Layout:
                 nsound += 1
                 if len(ents) == 1:
                     self._audio(b, a, z, (sa, sz_), ents[0], tid, ts, nsound - 1, md)
+                    if nsound == 1 and tid not in self.atracks:
+                        self._araw(b, (sa, sz_), ts)
             if kind == 1:
                 if self.vtrack is not None:
                     raise sx.Unsupported("more than one video track")
@@ -325,6 +327,17 @@ class Mp4Layout:
                                      lang=mp4audio.lang(b, md))
         except (struct.error, IndexError, ValueError, TypeError, KeyError, sx.Unsupported):
             return  # no sample table we can read: its sound stays beside the stub
+
+    def _araw(self, b, stbl, ts):
+        """araw: the first sound track's times and places when mp4audio cannot make it again; ffmpeg still plays it, and
+        what the stretch holds of it is zeros in the stub, so the plan must read the original's sound clear of that"""
+        try:
+            _s, offs, dts, _c, _y = _samples(b, *stbl)
+            deltas = [y - x for x, y in zip(dts, dts[1:])]
+            if ts and offs and deltas:
+                self.araw = dict(timescale=ts, dts=dts, offs=offs, spf_ticks=max(set(deltas), key=deltas.count), ordinal=0)
+        except (struct.error, IndexError, ValueError, TypeError, KeyError):
+            return
 
     def first_key(self, before=None, track=None):
         """the first sync sample, or the last one before file position `before`"""
@@ -1689,22 +1702,26 @@ def _donor_meta(orig, vt, v, rv, repl, ia, ib, clk, voff, A, B=None):
 SEAM_AUDIO_PAD_S, SEAM_AUDIO_MAX_S, SEAM_NEAR_S = 0.25, 5.0, 30.0
 
 
-def seam_audio_reach(orig, at, to, tA, tB):
+def seam_audio_reach(orig, at, to, tA, tB, clock=None):
     """(reach_a, reach_b) seconds: how far audio stored inside the lost stretch [at, to) lies before the head seam's video
-    time tA and after the tail seam's tB (media times, all sound tracks). The stub reads that audio as zeros, so the plan's
-    reads of the original's sound must keep that far from the seams."""
+    time tA and after the tail seam's tB (media times, every sound track the first one included, rebuildable or not). The
+    stub reads that audio as zeros, so the plan's reads of the original's sound must keep that far from the seams.
+    clock(track, sample) = the track's ffmpeg clock minus the video's, so both sides are compared on ffmpeg's clock."""
     ra = rb = 0.0
-    for t in orig.atracks.values():
+    for t in list(orig.atracks.values()) + ([orig.araw] if getattr(orig, "araw", None) else []):
         sc, dts, offs = t["timescale"], t["dts"], t["offs"]
+        dc = None
         for seam in (tA, tB):
             i0 = bisect.bisect_left(dts, (seam - SEAM_NEAR_S) * sc)
             i1 = bisect.bisect_right(dts, (seam + SEAM_NEAR_S) * sc)
             for i in range(i0, i1):
                 if at <= offs[i] < to:
+                    if dc is None:
+                        dc = clock(t, i) if clock else 0.0
                     if seam == tB:
-                        rb = max(rb, (dts[i] + t["spf_ticks"]) / sc - tB)
-                    elif dts[i] / sc < tA:
-                        ra = max(ra, tA - dts[i] / sc)
+                        rb = max(rb, dc + (dts[i] + t["spf_ticks"]) / sc - tB)
+                    elif dts[i] / sc + dc < tA:
+                        ra = max(ra, tA - dts[i] / sc - dc)
     return ra, rb
 
 
@@ -1713,7 +1730,7 @@ def seam_margins(reach_a, reach_b, rep):
     pre, post = max(2.0, reach_a + SEAM_AUDIO_PAD_S), max(0.5, reach_b + SEAM_AUDIO_PAD_S)
     rep["seam_audio"] = {"pre_s": round(pre, 3), "post_s": round(post, 3), "reach_a_s": round(reach_a, 3), "reach_b_s": round(reach_b, 3)}
     if max(pre, post) > SEAM_AUDIO_MAX_S:
-        raise sx.Refuse("audio is stored %.1f s from its video (before %.1f s, after %.1f s): the live path makes only 95 s before "
+        raise sx.OrigRefuse("audio is stored %.1f s from its video (before %.1f s, after %.1f s): the live path makes only 95 s before "
                         "and 30 s after the gap local" % (max(reach_a, reach_b), reach_a, reach_b))
     return pre, post
 
@@ -1747,7 +1764,13 @@ def _plan(orig, a, rep, work):
     rep.update({"result": "running", "A": a.at, "B": a.to, "gap_seconds": round(gap_s, 3), "container": "mp4",
                 "gops": k1 - k0})
     rstreams = sx.ffprobe_json(repl, "-show_streams").get("streams", [])
-    pre, post = seam_margins(*seam_audio_reach(orig, a.at, a.to, orig.cts[ia] / ts, orig.cts[ib] / ts), rep)
+    def aclk(t, i):  # the sound track's clock against the video's; the video's own when ffprobe cannot name the sample
+        try:
+            t["clk"] = mp4audio.audio_clock(src, t, i)
+        except sx.Refuse:
+            return 0.0
+        return t["clk"] - clk
+    pre, post = seam_margins(*seam_audio_reach(orig, a.at, a.to, orig.cts[ia] / ts, orig.cts[ib] / ts, aclk), rep)
     tail = min(20.0, orig.duration / ts + clk - cB - post - 0.5)
     off = sx.find_offset(src, repl, cA, cB, tail, rep, pre, post)
     voff, vmargin = sx.video_align(src, repl, cA - 0.5, off)

@@ -937,8 +937,10 @@ def _plan(orig, a, rep, work):
     gap_s = cB - cA
     rep.update({"result": "running", "A": a.at, "B": a.to, "gap_seconds": round(gap_s, 3), "container": "avi", "gops": k1 - k0})
     rstreams = sx.ffprobe_json(repl, "-show_streams").get("streams", [])
-    tail = min(20.0, orig.duration / ts + clk - cB - 1.0)
-    off = sx.find_offset(src, repl, cA, cB, tail, rep)
+    base = clk + orig.cts[0] / ts
+    pre, post = m4.seam_margins(*avaudio.seam_reach(orig, kept, a.at, a.to, base, cA, cB), rep)
+    tail = min(20.0, orig.duration / ts + clk - cB - post - 0.5)
+    off = sx.find_offset(src, repl, cA, cB, tail, rep, pre, post)
     bdelay = _bdelay(src, orig, clk, cA - 3.5)
     voff, vmargin = sx.video_align(src, repl, cA - 0.5, off)
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),
@@ -969,7 +971,7 @@ def _plan(orig, a, rep, work):
             if first[k]:
                 args.append("%s_matrix=%s" % (k, ",".join(map(str, first[k]))))
     vtn = vt["number"]
-    apieces = avaudio.rebuild(orig, kept, a.at, a.to, repl, off, clk + orig.cts[0] / ts, rep, src, (cA, cB, orig.duration / ts + clk))
+    apieces = avaudio.rebuild(orig, kept, a.at, a.to, repl, off, base, rep, src, (cA, cB, orig.duration / ts + clk, pre - 1.5, post))
     return SimpleNamespace(apieces=apieces, 
         avi=True, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk, bdelay=bdelay,
         gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=[], bpatch=None, ivs=ivs,

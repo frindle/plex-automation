@@ -770,7 +770,7 @@ def _level(win, src, repl, off, o, di, ch, streams, r):
         return None
     oi = [k for k, t in sorted(o.lay.tracks.items()) if t["type"] == 2].index(o.n)
     notes = []
-    af, info = sx.donor_level(src, oi, repl, di, ch, streams[di][2], win[0], win[1], off, win[2], notes)
+    af, info = sx.donor_level(src, oi, repl, di, ch, streams[di][2], win[0], win[1], off, win[2], notes, *win[3:])
     if info:
         r["level"] = info
     if notes:
@@ -778,10 +778,42 @@ def _level(win, src, repl, off, o, di, ch, streams, r):
     return af
 
 
+def _unit_rate(kind, first, sr):
+    """(samples per unit, sample rate) of a framed stream from its first unit's header"""
+    mpeg1 = (first[1] >> 3) & 3 == 3
+    spf = _SPF.get(kind, 512) // (1 if kind != "mp3" or mpeg1 else 2)
+    return spf, (_SR[(first[1] >> 3) & 3][(first[2] >> 2) & 3] if kind in ("mp3", "mp2")
+                 else (48000, 44100, 32000)[first[4] >> 6] if kind == "ac3" else sr)
+
+
+def seam_reach(lay, kept, at, to, base, cA, cB):
+    """(reach_a, reach_b) s: how far the audio stored inside the lost stretch [at, to) lies before cA and after cB, on
+    ffmpeg's clock (base: the original's start time, as rebuild's). The stub reads it as zeros, so the plan's reads of the
+    original's sound must keep that far from the seams. Audio preloaded ahead of its video is the common case"""
+    ra = rb = 0.0
+    for n, raw in sorted(kept.aud.items()):
+        kind, first, _h, _t, units, n0 = read_table(raw)
+        o = Orig(lay, n, kept.klo, kept.khi)
+        pa, pb = o.at(at), o.at(to)
+        if kind in _FIXED:
+            if pb <= pa:
+                continue
+            t0, t1 = o.time(pa) + base, o.time(pb) + base
+        else:
+            S = [u[0] for u in units]
+            k0, k1 = bisect.bisect_left(S, pa), bisect.bisect_left(S, pb)
+            if k1 <= k0:
+                continue
+            spf, sr_f = _unit_rate(kind, first, _ints(lay.tracks[n]["wfx"])[2])
+            t0, t1 = (n0 + k0) * spf / sr_f + base, (n0 + k1) * spf / sr_f + base
+        ra, rb = max(ra, cA - t0), max(rb, t1 - cB)
+    return ra, rb
+
+
 def rebuild(lay, kept, at, to, repl, off, base, rep, src=None, win=None):
     """[(file offset, bytes)] that put back the audio of the original's [at, to) for every stream the offload punched.
     off: donor time minus original time; base: the original's start time; src: the original file, read outside the
-    stretch to line a fixed-block stream's donor up to the sample; win: (cA, cB, the original's length in s) to match the
+    stretch to line a fixed-block stream's donor up to the sample; win: (cA, cB, the original's length in s[, level pre, post]) to match the
     donor's level to the original's around the stretch. Refuse when a stream cannot be made."""
     pieces = []
     streams = None
@@ -820,10 +852,7 @@ def rebuild(lay, kept, at, to, repl, off, base, rep, src=None, win=None):
         if g <= u0:
             continue
         want = units[u0:g]
-        mpeg1 = (first[1] >> 3) & 3 == 3
-        spf = _SPF.get(kind, 512) // (1 if kind != "mp3" or mpeg1 else 2)
-        sr_f = (_SR[(first[1] >> 3) & 3][(first[2] >> 2) & 3] if kind in ("mp3", "mp2")
-                else (48000, 44100, 32000)[first[4] >> 6] if kind == "ac3" else sr)
+        spf, sr_f = _unit_rate(kind, first, sr)
         t0 = (n0 + u0) * spf / sr_f + base + off  # a unit's content is where the stream's units before it put it
         t1 = (n0 + g - 1) * spf / sr_f + base + off + 2 * spf / sr_f
         got = None

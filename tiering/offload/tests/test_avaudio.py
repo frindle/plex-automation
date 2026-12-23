@@ -419,6 +419,18 @@ def test_fixed_kind_is_rebuilt_from_another_release_to_the_chunk_sizes(tmp_path,
     assert snr_db(d_old, d_new) > (15 if kind in ("ima", "msadpcm") else 30)
 
 
+def test_seam_reach_is_the_audio_stored_inside_the_stretch_past_each_seam(tmp_path):
+    vch, keys = video()
+    raw, _h = wav_pcm("pcm_s16le", 2, 8000, 6, ())
+    pl = [raw[i:i + 400] for i in range(0, len(raw) // 400 * 400, 400)]
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_of("pcm_s16", 2, 8000, 16, 4), 4, 1, 8000, pl)])
+    lay, kept, _v, at, to, _h2, _t = run_keep(tmp_path, data, {"pcm_s16"})
+    o = aa.Orig(lay, 1, kept.klo, kept.khi)
+    t0, t1 = o.time(o.at(at)) + 1.5, o.time(o.at(to)) + 1.5
+    ra, rb = aa.seam_reach(lay, kept, at, to, 1.5, t0 + 0.3, t1 - 0.2)
+    assert ra == pytest.approx(0.3) and rb == pytest.approx(0.2)
+
+
 def test_adpcm_and_pcm_the_encoder_cannot_make_stay_local(tmp_path):
     vch, keys = video()
     for kind, ch, al in (("ima", 6, 2048), ("ima", 2, 1000), ("msadpcm", 2, 1000), ("msadpcm", 3, 2048)):

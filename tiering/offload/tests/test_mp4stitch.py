@@ -1746,7 +1746,7 @@ def test_seam_audio_reach_audio_stored_ahead_of_its_video():
 def test_seam_margins_default_grow_and_refuse():
     assert m4.seam_margins(0.0, 0.0, {}) == (2.0, 0.5)
     assert m4.seam_margins(3.0, 0.0, {}) == (3.25, 0.5)
-    with pytest.raises(st.Refuse, match="stored"):
+    with pytest.raises(st.OrigRefuse, match="stored"):
         m4.seam_margins(0.0, 5.0, {})
     with pytest.raises(st.Refuse):
         m4.seam_margins(5.0, 0.0, {})
@@ -1761,6 +1761,25 @@ def test_seam_audio_reach_audio_stored_behind_its_video():
     t["offs"] = [10 + i * 10 if (t["dts"][i] / 48000) > 59.3 else 10 ** 7 for i in range(600)]
     ra, rb = m4.seam_audio_reach(SimpleNamespace(atracks={1: t}), 0, 10 ** 6, ta, 100.0)
     assert ra == pytest.approx(60.0 - t["dts"][next(i for i in range(600) if t["dts"][i] / 48000 > 59.3)] / 48000)
+
+
+def test_seam_audio_reach_compares_on_ffmpegs_clock():
+    t = _atrack(99.0, 300)
+    t["offs"] = [9000] * 300
+    first = round(1.0 * 48000 / 1024)
+    for i in range(first, first + 28):
+        t["offs"][i] = 2000
+    ra0, rb0 = m4.seam_audio_reach(SimpleNamespace(atracks={1: t}), 1000, 5000, 60.0, 100.0)
+    ra, rb = m4.seam_audio_reach(SimpleNamespace(atracks={1: t}), 1000, 5000, 60.0, 100.0, lambda _t, _i: 0.3)
+    assert rb == pytest.approx(rb0 + 0.3) and ra == 0  # an audio clock 0.3 s later moves the zeroed frames 0.3 s further out
+    t["offs"] = [10 + i * 10 for i in range(300)]
+    assert m4.seam_audio_reach(SimpleNamespace(atracks={1: t}), 0, 10 ** 6, 100.0, 200.0, lambda _t, _i: -4.0)[0] > 0
+
+
+def test_seam_audio_reach_counts_a_sound_track_mp4audio_cannot_make():
+    t = _atrack(99.0, 300)
+    t["offs"] = [2000] * 300
+    assert m4.seam_audio_reach(SimpleNamespace(atracks={}, araw=t), 1000, 5000, 60.0, 100.0)[1] > 0.5
 
 
 def test_seam_audio_reach_no_crossing_is_zero():
