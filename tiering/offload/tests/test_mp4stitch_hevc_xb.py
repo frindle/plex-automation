@@ -83,6 +83,12 @@ def test_a_failing_hevc_extbrc_call_falls_back_to_plain_qp_and_three_fails_turn_
     assert not S.extbrc
 
 
+def test_the_plain_qp_fallback_after_an_extbrc_failure_does_not_start_at_the_extbrc_floor(tmp_path, monkeypatch):
+    rep, calls, S = _hevc_gop(tmp_path, monkeypatch, fail=True)
+    plain = [c for c in calls if len(c[0]) == 4]
+    assert plain and m4.XB_HEVC_QPMIN not in {int(r[2]) for r in plain[0]}
+
+
 @pytest.mark.parametrize("codec,pf,want", [(m4.AVC, "yuv420p", True), (m4.HEVC, "yuv420p10le", True), (m4.HEVC, "yuv420p", False), (m4.AVC, "yuv420p10le", False)])
 def test_auto_chooses_extbrc_for_avc_8_bit_and_hevc_main10(codec, pf, want):
     assert m4._xb_auto(codec, pf) is want

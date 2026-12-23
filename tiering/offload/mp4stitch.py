@@ -1299,8 +1299,10 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     sl = {rank[i]: o.sizes[i] for i in D}
     qp = {r: seed.get(ty[r], 24 if codec == AVC else 26) for r in range(n)}
     xb = bool(getattr(S, "extbrc", False) and getattr(S, "qsv", None) and not rank[iv["s"]])  # ExtBRC: AVC without leading pictures
+    qp0 = qp
     if getattr(S, "qsv", None):  # qsvenc takes a QP a frame: its slot's size says where to start
         qp = {r: _seed_qp(model.get(ty[r]), sl[r], qp[r]) for r in range(n)}
+        qp0 = {r: 51 if _tiny(S, fl, ty[r], sl[r]) else q for r, q in qp.items()}  # the plain CQP table, for a GOP that falls back from ExtBRC
         if xb:  # a first try under the model's QP: only a frame ExtBRC finds too big is recoded to its fill
             lo = XB_HEVC_QPMIN if codec == HEVC else QPMIN
             qp = {r: max(lo, qp[r] - XB_START) if model.get(ty[r]) else lo if codec == HEVC else qp[r] for r in range(n)}
@@ -1414,6 +1416,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     if S.xb_fail >= XB_FAILS:
                         S.extbrc = False
                 xb, xp_any, tries, pas = False, False, 0, pas - 1
+                qp = dict(qp0)  # not ExtBRC's start QPs (HEVC: the floor for every picture): the model's
                 continue
             if pre and qsv:  # the grey IDR's access unit is dropped, its sets kept for the GOP's IDR
                 aus = _radl_fix([(aus[0][0], aus[1][1], aus[1][2])] + aus[2:], [rank[i] for i in D], lead)
