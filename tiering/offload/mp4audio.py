@@ -16,7 +16,7 @@ is the size (provable() shows that with a few frames of silence at offload, else
 dependent-substream track also takes the donor's own frames when its layout is the same, and the encode then makes the 5.1
 core only (the report says so). A track with no donor sound refuses the rebuild instead of going silent.
 Only the codecs in PROVEN are punched; any other sound stays beside the stub as before.
-CPU audio work is bounded: nice, one thread, a memory cap, a timeout, one ffmpeg at a time.
+CPU audio work is bounded: nice, one thread, a memory cap, a timeout, at most stitch.AUDIO_SLOTS ffmpegs at once.
 """
 from __future__ import annotations
 

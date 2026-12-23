@@ -5936,7 +5936,7 @@ def plan(a, rep, work):
     def timed(cmd):  # encodes of one chunk's intervals run side by side (enc_intervals): their seconds add up
         t = time.time()
         dur = float(cmd[cmd.index("-t") + 1]) if "-t" in cmd else None
-        if "-vn" in cmd:  # audio and text: the CPU, one at a time and niced
+        if "-vn" in cmd:  # audio and text: the CPU, niced, within the audio slots
             audio_run(cmd, timeout=None if dur is None else AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
         else:
             run(cmd, timeout=None if dur is None else ENC_TIMEOUT_S[0] + ENC_TIMEOUT_S[1] * dur)
