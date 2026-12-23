@@ -159,3 +159,19 @@ def test_a_route_mark_dropped_mid_promote_is_still_the_tests_failure(tmp_path, m
     assert "failed" not in night  # the night's demotes go on
     assert h.calls == [OLD] and h.lost == []  # still the route: the real replace, never the lost flow
     assert h.run.test_marked == {}
+
+
+def test_a_running_promote_whose_test_ended_mid_promote_does_not_block_demotes(tmp_path, monkeypatch):
+    from offload import runner as R
+    from test_substitute import world
+    from test_substitute_runner import OLD, runner_for
+    h = runner_for(tmp_path, monkeypatch, world(tmp_path, monkeypatch))
+    monkeypatch.setattr(R, "_test_row", lambda i: False)  # the test's mark is gone
+    monkeypatch.setattr(R, "night_start", lambda *a: 0.0)
+    h.run.complete = h.run.history_ok = True
+    h.run._tonight = lambda now: {"failed": 0, "bytes": 0, "indexers_hold": 0.0}
+    h.run.promote_running = {OLD}
+    h.run.test_marked[OLD] = {"row": True}
+    assert h.run._demote_block(1000.0) != "a promote is pending"
+    h.run.test_marked.clear()
+    assert h.run._demote_block(1000.0) == "a promote is pending"
