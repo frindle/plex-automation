@@ -31,7 +31,7 @@
  *        MFX_ERR_DEVICE_FAILED (exit 1, nothing usable): start near the fit, or fall back on a non-zero exit.
  * <out>.fr (extbrc=1): a line per frame in list order: <index> <CodedFrameSize> <QP> <recodes> <over 0|1>, the attempt
  *        the bitstream holds.
- * nal=:  the source is an Annex-B AVC stream the encoder's own session decodes into video memory (no spool, no copy);
+ * nal=:  the source is an Annex-B AVC or HEVC stream the encoder's own session decodes into video memory (no spool, no copy);
  *        list src n is the n-th decoded picture in display order (what ffmpeg's rawvideo spool numbers), -1 flat grey.
  * exit codes: 0 done; 1 any failure (one line on stderr); 3 "nal= too many surfaces": the decoded pictures would pass 1 GiB
  *        (W*H*3/2 per picture, counted from npic= or the list, then from the decoder) - nothing is encoded, the
