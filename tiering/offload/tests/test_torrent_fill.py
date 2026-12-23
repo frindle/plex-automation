@@ -645,6 +645,18 @@ def test_an_urgent_promote_with_a_damaged_head_repairs_after_the_sha_mismatch(tm
     assert len(fills) == 2  # filled, mismatch, repaired, filled again
 
 
+def test_an_urgent_promote_with_a_complete_fill_checks_the_ends_up_front(tmp_path, monkeypatch):
+    env, head, rd = _seam_env(tmp_path)
+    row = st.get(env.db, ID)
+    n = -(-(row["size"] - row["tail_len"] - head) // CS)
+    with open(ops.fill_path(env.root / "manifests", ID), "w") as f:  # every chunk already listed
+        f.write("".join(f"{head + i * CS}\n" for i in range(n)))
+    seen = []
+    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: seen.append(1) or "")
+    env.promote(rd, urgent=lambda: True)
+    assert seen  # nothing to wait for: the old up-front check stands
+
+
 def test_the_deferred_repair_runs_once_then_the_row_fails(tmp_path, monkeypatch):
     env, head, rd = _seam_env(tmp_path)
     with open(env.stub, "r+b") as f:

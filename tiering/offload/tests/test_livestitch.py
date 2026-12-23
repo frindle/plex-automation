@@ -178,11 +178,29 @@ def test_the_follow_up_is_queued_before_the_stitched_sha256_is_kept(env, monkeyp
 def test_a_byte_changed_outside_the_stretch_fails_the_promote(env):
     reader, row = _dead_reader(env)
     tail_byte = row["size"] - 100  # the local tail: no fetch overwrites it
-    fake = FakeRescue(extra=[(tail_byte, env.data[tail_byte] ^ 0xFF)])
-    r = env.promote(reader, urgent=lambda: True, rescue=fake)
+    # a new rescue per call, as LiveStitch.make gives: the deferred ends repair refills and stitches again
+    def make(*a):
+        return FakeRescue(extra=[(tail_byte, env.data[tail_byte] ^ 0xFF)])(*a)
+    r = env.promote(reader, urgent=lambda: True, rescue=make)
     assert not r.ok and r.state == "failed"
     assert json.loads(_events(env, "failed")[-1][1]).get("stitch") == "tail differs from the original"
+    assert len(_events(env, "promote_stub_rebuilt")) == 1
     assert not os.path.exists(ls.work_dir(env.stub, ID))
+
+
+def test_a_live_stitch_with_a_damaged_head_still_ends_whole(env):
+    reader, row = _dead_reader(env)
+    with open(env.stub, "r+b") as f:
+        f.write(b"\x00" * 64)
+    fakes = []
+    def make(*a):
+        fakes.append(FakeRescue()(*a))
+        return fakes[-1]
+    r = env.promote(reader, urgent=lambda: True, rescue=make)
+    assert r.ok and r.state == "whole", r
+    lo, hi = fakes[-1].span()
+    assert env.read_lib() == env.data[:lo] + b"\x5a" * (hi - lo) + env.data[hi:]
+    assert len(_events(env, "promote_stub_rebuilt")) == 1
 
 
 def test_a_patch_outside_the_stretch_with_its_original_byte_kept_is_accepted(env):

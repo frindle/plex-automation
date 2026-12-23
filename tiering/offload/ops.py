@@ -1764,7 +1764,9 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                 _list_seams_early(stub, fpath, row, head_len, size - tail_len, chunk_size, chunk_digests)
             # the stub's own head and tail must match the manifest before a whole-file fill is spent
             bad = ""
-            if waits and not ends_checked:
+            # a complete fill has nothing to wait for: a resumed promote checks the ends first, as before
+            lacks = waits and len(_read_fill(fpath, head_len, chunk_size, len(chunk_digests))) < len(chunk_digests)
+            if lacks and not ends_checked:
                 # hashing the whole ends would stall the player; step 2's sha256 catches bad ends first
                 log.info("promote of %s: head/tail check deferred, a player waits", id[:8])
             elif not ends_checked:
@@ -1848,7 +1850,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         spans = livestitch.applied(stub, id) if got != row["sha256"] else []
         why = (_stitch_problem(stub, row, mpath, cpath, spans, livestitch.undo(stub, id),
                                livestitch.edges(stub, id)) if spans else "")
-        if got != row["sha256"] and not spans and not ends_checked and not swapped:  # a stitch changes ends by design
+        if got != row["sha256"] and (not spans or why) and not ends_checked and not swapped:  # a stitch's own end edits are in undo
             # the up-front ends check was deferred (a player waited): damaged ends are repaired
             # and the middle filled again, once per call
             try:
@@ -1863,6 +1865,10 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                 res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, 0)
                 if res is not None:
                     return res
+                if (st.get(db, id) or {}).get("state") != "promoting":  # another writer failed the row during the rebuild: its mark stands
+                    raise _StateMoved("row left state promoting during the ends repair")
+                if repair is not None:
+                    repair.bad.clear()  # park() counts stale keys against its cap; the refill re-parks what it still lacks
                 return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
                                 urgent, pause, rescue, torrent, repair, ends_checked=True)
         if got != row["sha256"] and (not spans or why):
