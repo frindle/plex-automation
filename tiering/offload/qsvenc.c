@@ -231,7 +231,7 @@ int main(int argc, char **argv) {
     static int rank[MAXF], qp[MAXF], pic[MAXF], bud[MAXF], dlen[MAXF];
     static char type[MAXF], seen[MAXF];
     static mfxEncodeCtrl ctl[MAXF];
-    int n = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0, extbrc = 0, trellis = 0, tu = 0, npic = -1;
+    int n = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0, extbrc = 0, trellis = 0, tu = 0, tu_set = 0, npic = -1;
     const char *dev = "/dev/dri/renderD128";
     const char *srcf = NULL, *nalf = NULL;
     mfxFrameSurface1 **dec = NULL;
@@ -248,7 +248,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "fill")) fr_fill = atof(v);
         else if (!strcmp(argv[i], "recodes")) fr_cap = atoi(v) < 0 ? 0 : atoi(v) > 12 ? 12 : atoi(v);
         else if (!strcmp(argv[i], "trellis")) trellis = atoi(v) != 0;
-        else if (!strcmp(argv[i], "tu")) tu = atoi(v);
+        else if (!strcmp(argv[i], "tu")) tu = atoi(v), tu_set = 1;
         else if (!strcmp(argv[i], "w")) W = atoi(v);
         else if (!strcmp(argv[i], "h")) H = atoi(v);
         else if (!strcmp(argv[i], "depth")) depth = atoi(v);
@@ -264,6 +264,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "range")) col[3] = atoi(v);
         else die("unknown argument", 0);
     }
+    if (trellis && hevc) die("trellis=1 is AVC only (HEVC does not take it yet)", 0);
+    if (tu_set && (tu < 1 || tu > 7)) die("tu= must be 1 to 7", 0);
     FILE *fl = fopen(argv[1], "r");
     if (!fl) die("cannot open the frame list", 0);
     char line[256], m[128];

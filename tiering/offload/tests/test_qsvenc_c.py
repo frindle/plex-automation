@@ -76,3 +76,14 @@ def test_list_parse_is_per_line(qsvenc, tmp_path):
 def test_npic_is_an_argument(qsvenc, tmp_path):
     rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "npic=3", "w=64", "h=64")  # past the parse, to the picture check
     assert rc == 1 and err == "qsvenc: unsupported picture"
+
+
+def test_trellis_and_tu_are_checked(qsvenc, tmp_path):
+    base = ["w=64", "h=64", "src=" + str(tmp_path / "none.raw")]
+    rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "trellis=1", "codec=hevc", *base)
+    assert rc == 1 and err.startswith("qsvenc: trellis=1 is AVC only")
+    for bad in ("0", "8", "-1", "x"):
+        rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "tu=" + bad, *base)
+        assert rc == 1 and err == "qsvenc: tu= must be 1 to 7"
+    rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "tu=7", "trellis=1", *base)  # valid: on to the source file
+    assert rc == 1 and err == "qsvenc: cannot read the source pictures"
