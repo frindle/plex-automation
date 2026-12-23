@@ -92,7 +92,10 @@ def test_the_plain_qp_fallback_after_an_extbrc_failure_does_not_start_at_the_ext
 def test_the_plain_qp_fallback_after_a_later_extbrc_pass_fails_keeps_the_qps_the_earlier_pass_fitted(tmp_path, monkeypatch):
     rep, calls, S = _hevc_gop(tmp_path, monkeypatch, fail=1, size=lambda q, j, t: 400 if q == m4.XB_HEVC_QPMIN else 70)  # pass 0 runs over at the floor and fits, pass 1 fails
     plain = [c for c in calls if len(c[0]) == 4]
-    q = lambda c: [r[2] for r in c]
+
+    def q(c):
+        return [r[2] for r in c]
+
     assert plain and q(plain[0]) == q(calls[1]) != q(calls[0])  # the failed pass 1 ran on the table pass 0 fitted: plain CQP goes on from it
 
 
