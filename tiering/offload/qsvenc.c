@@ -1,7 +1,7 @@
 /* qsvenc: one IDR GOP on Intel Quick Sync (oneVPL, VA-API) with every picture's type and QP forced.
  *
  *   qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=/dev/dri/renderD128 bf=N reorder=N
- *          [fps=N:D sar=N:D prim=N trc=N matrix=N range=0|1 trellis=0|1 aq=S aqclamp=N]
+ *          [fps=N:D sar=N:D prim=N trc=N matrix=N range=0|1 trellis=0|1 aq=S aqclamp=N tu=1..7 fine]
  *
  * src:   decoded pictures, NV12 (8-bit) or P010 (HEVC Main 10) back to back, w x h each, as ffmpeg's rawvideo writes
  *        them: no conversion on the way in, and any picture can be read by any number of passes.
@@ -12,6 +12,9 @@
  *        rank shows: frozen and repeated pictures name the same one, so no caller touches a pixel.
  * aq:    AVC only: a per-macroblock QP map around each list QP (qsvaq.h), S the strength (0: none, as without it),
  *        aqclamp the most it moves a block. If the runtime does not keep EnableMBQP the encode runs without it.
+ * tu:    TargetUsage 1 (best quality) to 7; unset: 4 (balanced), as always.
+ * fine:  AVC only: a list QP may be fractional (27.75): the frame is coded at the nearest whole QP, and the fraction's share of
+ *        its macroblocks, spread evenly (qsvfine_map), at the next whole one. Needs EnableMBQP; without it the plain QP.
  * out:   the Annex-B stream, one access unit per picture, in the list's order.
  *
  * The encoder runs in EncodedOrder: it reorders nothing and takes each picture's type from us, so any decode
@@ -90,11 +93,12 @@ static void fill(mfxFrameSurface1 *s, const unsigned char *f) {
 
 int main(int argc, char **argv) {
     static int rank[MAXF], qp[MAXF], pic[MAXF];
+    static double qf[MAXF];
     static char type[MAXF], seen[MAXF];
     static mfxEncodeCtrl ctl[MAXF];
     static mfxExtMBQP mbq[MAXF];
     static mfxExtBuffer *mbx[MAXF];
-    int n = 0, trellis = 0, aqclamp = 6, nmb = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0;
+    int n = 0, trellis = 0, aqclamp = 6, tu = 0, fine = 0, nmb = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0;
     double aq = 0;
     const char *dev = "/dev/dri/renderD128";
     const char *srcf = NULL;
@@ -116,6 +120,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "trellis")) trellis = atoi(v) != 0;
         else if (!strcmp(argv[i], "aq")) aq = atof(v);
         else if (!strcmp(argv[i], "aqclamp")) aqclamp = atoi(v);
+        else if (!strcmp(argv[i], "tu")) tu = atoi(v);
+        else if (!strcmp(argv[i], "fine")) fine = atoi(v) != 0;
         else if (!strcmp(argv[i], "prim")) col[0] = atoi(v);
         else if (!strcmp(argv[i], "trc")) col[1] = atoi(v);
         else if (!strcmp(argv[i], "matrix")) col[2] = atoi(v);
@@ -124,7 +130,8 @@ int main(int argc, char **argv) {
     }
     FILE *fl = fopen(argv[1], "r");
     if (!fl) die("cannot open the frame list", 0);
-    while (n < MAXF && fscanf(fl, "%d %c %d %d", &rank[n], &type[n], &qp[n], &pic[n]) == 4) {
+    while (n < MAXF && fscanf(fl, "%d %c %lf %d", &rank[n], &type[n], &qf[n], &pic[n]) == 4) {
+        qp[n] = (int)lround(qf[n]);
         if (rank[n] < 0 || rank[n] >= MAXF || pic[n] < -1 || !strchr("IiPBb", type[n])) die("bad frame list line", 0);
         n++;
     }
@@ -166,7 +173,7 @@ int main(int argc, char **argv) {
     mfxExtCodingOption2 co2 = {.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof co2}, .BRefType = pyr ? MFX_B_REF_PYRAMID : MFX_B_REF_OFF};
     if (trellis && !hevc) co2.Trellis = MFX_TRELLIS_I | MFX_TRELLIS_P | MFX_TRELLIS_B;
     mfxExtCodingOption3 co3 = {.Header = {MFX_EXTBUFF_CODING_OPTION3, sizeof co3}, .EnableQPOffset = MFX_CODINGOPTION_OFF};  /* our QP, not the pyramid's */
-    if (aq > 0 && !hevc) co3.EnableMBQP = MFX_CODINGOPTION_ON;
+    if ((aq > 0 || fine) && !hevc) co3.EnableMBQP = MFX_CODINGOPTION_ON;
     mfxExtVideoSignalInfo vsi = {.Header = {MFX_EXTBUFF_VIDEO_SIGNAL_INFO, sizeof vsi}, .VideoFormat = 5, .VideoFullRange = col[3] > 0,
                                  .ColourDescriptionPresent = 1, .ColourPrimaries = col[0], .TransferCharacteristics = col[1], .MatrixCoefficients = col[2]};
     mfxExtBuffer *ext[4] = {&co.Header, &co2.Header, &co3.Header, &vsi.Header};
@@ -174,7 +181,7 @@ int main(int argc, char **argv) {
                          .NumExtParam = col[0] != 2 || col[1] != 2 || col[2] != 2 || col[3] >= 0 ? 4 : 3};
     par.mfx.CodecId = hevc ? MFX_CODEC_HEVC : MFX_CODEC_AVC;
     par.mfx.CodecProfile = hevc ? (depth == 10 ? MFX_PROFILE_HEVC_MAIN10 : MFX_PROFILE_HEVC_MAIN) : MFX_PROFILE_AVC_HIGH;
-    par.mfx.TargetUsage = MFX_TARGETUSAGE_BALANCED;
+    par.mfx.TargetUsage = tu >= 1 && tu <= 7 ? tu : MFX_TARGETUSAGE_BALANCED;
     par.mfx.RateControlMethod = MFX_RATECONTROL_CQP;
     par.mfx.QPI = par.mfx.QPP = par.mfx.QPB = 26 + (depth - 8) * 6;
     par.mfx.GopPicSize = 0xffff;  /* never an I of its own: the types are ours */
@@ -203,15 +210,16 @@ int main(int argc, char **argv) {
     mfxExtCodingOption2 gco2 = {.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof gco2}};
     mfxExtCodingOption3 gco3 = {.Header = {MFX_EXTBUFF_CODING_OPTION3, sizeof gco3}};
     mfxExtBuffer *gext[2] = {&gco2.Header, &gco3.Header};
-    mfxVideoParam got = {.ExtParam = gext, .NumExtParam = trellis || aq > 0 ? 2 : 0};
+    mfxVideoParam got = {.ExtParam = gext, .NumExtParam = trellis || aq > 0 || fine ? 2 : 0};
     need("GetVideoParam", MFXVideoENCODE_GetVideoParam(ses, &got));
     fprintf(stderr, "qsvenc: low power %s, GopRefDist %d, NumRefFrame %d, pyramid %d",
             got.mfx.LowPower == MFX_CODINGOPTION_ON ? "on" : "off", got.mfx.GopRefDist, got.mfx.NumRefFrame, pyr);
     if (trellis) fprintf(stderr, ", trellis %d", (int)gco2.Trellis);
+    if (tu) fprintf(stderr, ", tu %d", (int)got.mfx.TargetUsage);
     fputc('\n', stderr);
-    if (aq > 0 && !hevc) {
+    if ((aq > 0 || fine) && !hevc) {
         if (gco3.EnableMBQP == MFX_CODINGOPTION_ON) nmb = ((W + 15) / 16) * ((H + 15) / 16);
-        else fprintf(stderr, "qsvenc: mbqp off\n");  /* kept off: encode as without aq */
+        else fprintf(stderr, "qsvenc: mbqp off\n");  /* kept off: encode as without aq or fine */
     }
     mfxBitstream bs = {0};
     bs.MaxLength = (mfxU32)got.mfx.BufferSizeInKB * 1000 * (got.mfx.BRCParamMultiplier ? got.mfx.BRCParamMultiplier : 1);
@@ -227,10 +235,12 @@ int main(int argc, char **argv) {
             need("Map", s->FrameInterface->Map(s, MFX_MAP_WRITE));
             fill(s, pic[j] < 0 ? NULL : raw + (size_t)pic[j] * fsz);
             need("Unmap", s->FrameInterface->Unmap(s));
-            if (nmb && pic[j] >= 0 && qp[j] <= 51 - aqclamp) {  /* no map on a flat grey picture, nor above 51 - clamp: QP 51 skip frames have no room to raise */
+            int fm = fine && qf[j] - floor(qf[j]) > 0.01 && qf[j] >= 10 && qf[j] < 51;  /* fine wins over aq on a fractional frame */
+            if (nmb && pic[j] >= 0 && (fm || (aq > 0 && qp[j] <= 51 - aqclamp))) {  /* no map on a flat grey picture, nor above 51 - clamp: QP 51 skip frames have no room to raise */
                 mfxU8 *m = malloc(nmb);
                 if (!m) die("alloc", 0);
-                qsvaq_map(raw + (size_t)pic[j] * fsz, W, H, aq, qp[j] < 1 ? 1 : qp[j] > 51 ? 51 : qp[j], aqclamp, m);
+                if (fm) qsvfine_map(nmb, qf[j], m);
+                else qsvaq_map(raw + (size_t)pic[j] * fsz, W, H, aq, qp[j] < 1 ? 1 : qp[j] > 51 ? 51 : qp[j], aqclamp, m);
                 mbq[j] = (mfxExtMBQP){.Header = {MFX_EXTBUFF_MBQP, sizeof mbq[j]}, .Mode = MFX_MBQP_MODE_QP_VALUE, .BlockSize = 16,
                                       .NumQPAlloc = nmb, .QP = m};
                 mbx[j] = &mbq[j].Header;

@@ -32,4 +32,15 @@ static void qsvaq_map(const unsigned char *y, int w, int h, double s, int q, int
         out[b] = v < lo ? lo : v > hi ? hi : v;
     }
 }
+
+/* qsvenc's fine=1 map: nb blocks for a frame at the fractional QP qf. Blocks take floor(qf) + 1 where a golden-ratio hash of
+ * the block number is under the fraction, else floor(qf): the share is the fraction, spread evenly, whatever the picture. */
+static void qsvfine_map(int nb, double qf, unsigned char *out) {
+    int lo = (int)floor(qf);
+    double p = qf - lo;
+    for (int b = 0; b < nb; b++) {
+        int v = lo + (fmod(b * 0.6180339887498949, 1.0) < p);
+        out[b] = v < 10 ? 10 : v > 51 ? 51 : v;
+    }
+}
 #endif

@@ -29,6 +29,13 @@ int main(void) {
     unsigned char o[6];  /* a 40x24 picture has 3x2 blocks, the edge ones partial */
     qsvaq_map(y, 40, 24, 2.0, 30, 6, o);
     for (int b = 0; b < 6; b++) CHECK(o[b] >= 24 && o[b] <= 36);
+    unsigned char f[1000];  /* fine: the fraction's share of blocks at the next QP, all inside [lo, lo + 1] */
+    qsvfine_map(1000, 27.25, f);
+    int hi = 0;
+    for (int b = 0; b < 1000; b++) { CHECK(f[b] == 27 || f[b] == 28); hi += f[b] == 28; }
+    CHECK(hi > 230 && hi < 270);
+    qsvfine_map(1000, 27.0, f);
+    for (int b = 0; b < 1000; b++) CHECK(f[b] == 27);
     puts("OK");
     return 0;
 }
