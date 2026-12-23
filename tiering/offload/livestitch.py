@@ -93,6 +93,7 @@ MAX_RELEASES = 4  # releases one file's rebuild tries before its error stands (s
 PICK_TRIES = 6  # picks of a release that fail in a row (no release tried) before the error stands
 RETRY_PAUSES = (10.0, 30.0)  # a stretch whose build failed is tried again with the same release after each
 PROGRESS_S = 60.0  # a rebuild that builds pieces for minutes says how far it is at least this often
+LIVE_LEAD_S = 30.0  # one CHUNK_S of built picture kept ahead of the viewer, taken as playing at 1x from when they waited: pessimistic, real playback starts later and players read ahead
 SERVE_PIECE = 4 << 20
 SERVE_AHEAD = 8  # pieces read at once ahead of the reader
 SERVE_KEEP = 16 << 30  # most bytes of the replacement kept on disk during one rebuild
@@ -1159,10 +1160,15 @@ class Rescue:
         fd = os.open(self.stub, os.O_WRONLY)
         t_log = time.monotonic()
         gop = {"gops": 0, "passes": 0, "gop_s": 0.0, "dec_s": 0.0, "enc_s": 0.0, "frames": 0}  # an mp4's per-GOP timings
+        lead = None  # (t0, play built, the job's "at" it started for): the viewer's lead on the picture built
         try:
             while todo:
                 c = self._next(S, job, todo)
                 todo.remove(c)
+                if lead is None or lead[2] != job.get("at"):
+                    lead = (time.monotonic(), 0.0, job.get("at"))
+                play = sx.chunk_play_s(S, c)
+                S.refill_deadline = lead[0] + lead[1] + play - LIVE_LEAD_S  # once per piece: a retry gets less time, never more
                 if time.monotonic() - t_log >= PROGRESS_S:  # an mp4 (every GOP in its slots, several passes) is slow: not silent
                     t_log = time.monotonic()
                     done = len(S.chunks) - len(todo) - 1
@@ -1171,6 +1177,8 @@ class Rescue:
                 t_p, enc0 = time.monotonic(), (getattr(S, "clock", None) or {}).get("enc_wall", 0.0)
                 pos, blob, per = self._build_piece(S, c, enc)
                 t_b = time.monotonic()
+                lead = (lead[0], lead[1] + play, lead[2])
+                log.info("live stitch of %s: piece %d lead %.1f s", self.id[:8], c, lead[0] + lead[1] - t_b)
                 for r in per if isinstance(per, list) else ():
                     if isinstance(r, dict) and "passes" in r and "wall_s" in r:
                         for k, v in (("gops", 1), ("passes", r["passes"]), ("gop_s", r["wall_s"]), ("dec_s", r.get("dec_s", 0)),

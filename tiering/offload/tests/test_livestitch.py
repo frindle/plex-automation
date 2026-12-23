@@ -2670,3 +2670,56 @@ def test_the_need_width_is_clamped_and_read_from_the_environment(monkeypatch):
     assert ops._need_fetches() == ops.MAX_STREAM_FETCHES
     monkeypatch.setenv("TIERING_PROMOTE_NEED_FETCHES", "x")
     assert ops._need_fetches() == ops.NEED_FETCHES
+
+
+def _lead_run(stub, monkeypatch, wish, fail_piece=None):
+    """rebuild a 4-piece stretch (pieces play 4, 8, 16, 24 s) on a fake clock, each build taking 2 s;
+    returns [(piece, clock at its start, S.refill_deadline)]"""
+    clock, seen = [1000.0], []
+    plays = [4.0, 8.0, 16.0, 24.0]
+    monkeypatch.setattr(ls, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time, sleep=time.sleep))
+    monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
+    monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
+    monkeypatch.setattr(sx, "chunk_play_s", lambda S, c: plays[c])
+
+    def plan(a, rep, work):
+        q = (a.to - a.at) // 4
+        return SimpleNamespace(chunks=[(a.at + k * q, a.to if k == 3 else a.at + (k + 1) * q) for k in range(4)],
+                               gap_s=10.0, strat={}, orig=SimpleNamespace(cues_crc=None))
+    failed = []
+
+    def build(S, c):
+        seen.append((c, clock[0], S.refill_deadline))
+        clock[0] += 2.0
+        wish[0] = wish[1].get(c, wish[0])
+        if c == fail_piece and not failed:
+            failed.append(1)
+            raise sx.ToolError("busy")
+        return _build(S, c)
+
+    def pick(remote=None):
+        return BytesReader(os.urandom(SIZE)), "/r/other.mkv"
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=plan, build=build, want=lambda: wish[0])
+    _run(r)
+    return seen
+
+
+def test_a_live_rebuild_spends_only_the_lead_it_has_built_over_the_viewer(stub, monkeypatch):
+    seen = _lead_run(stub, monkeypatch, [None, {}])
+    # t0 = 1000; before piece c: t0 + (play of the pieces built) + play of c - LIVE_LEAD_S
+    assert [(c, d) for c, _t, d in seen] == [(0, 1000 + 4 - 30), (1, 1000 + 12 - 30), (2, 1000 + 28 - 30), (3, 1000 + 52 - 30)]
+
+
+def test_a_new_wait_or_seek_starts_the_lead_again(stub, monkeypatch):
+    # after piece 1 the viewer waits in piece 3's span: piece 3 is next, its lead counts from the clock then (1004)
+    wish = [None, {1: 5 * KIB + 3 * (KIB // 2) + 10}]
+    seen = _lead_run(stub, monkeypatch, wish)
+    assert [c for c, _t, _d in seen][:3] == [0, 1, 3]
+    assert seen[2][2] == 1004 + 24 - 30
+
+
+def test_a_retry_of_a_piece_keeps_its_deadline(stub, monkeypatch):
+    seen = _lead_run(stub, monkeypatch, [None, {}], fail_piece=1)
+    tries = [d for c, _t, d in seen if c == 1]
+    assert len(tries) == 2 and tries[0] == tries[1] == 1000 + 12 - 30

@@ -65,6 +65,7 @@ FILL_MIN = 0.95          # an interval whose picture fills less of its room than
 FILL_TARGET = 0.97       # share of its room a richer encode aims at (same lab)
 FILL_PASSES = 5          # most asking rounds of an interval run (refill; same lab)
 FILL_STEP = 2.5          # most one round raises the rate (same lab)
+LIVE0_MIN, LIVE0_TARGET, LIVE0_STEP = 0.8, 0.92, 1.8  # a live rebuild's round 0: deploy 71's one pass, which ran at 1.88x realtime live on a 4K row
 COPY_MIN_MATCH = 0.95    # share of the original's packets found again in the replacement
 COPY_MIN_PKTS = {1: 20, 2: 20, 17: 3}
 HASH_WINDOW_S = 60.0
@@ -6962,6 +6963,7 @@ def build_chunk(S, c):
                 if [allv[j][0] for j in starts] != want:
                     raise ToolError("encoder keyframes at %s, cues at %s" % ([allv[j][0] for j in starts][:5], want[:5]))
                 return {a + j: allv[starts[j]:starts[j + 1] if j + 1 < len(starts) else None] for j in range(b - a)}
+            t_base = time.monotonic()
             vpk.update(run_encode(a, b, bps, maxr, "video_%d_%d.mkv" % (c, a)))
             rate.update({i: bps for i in range(a, b)})
             if str(S.v.get("enc")).endswith("_qsv") and not has_x:
@@ -6969,7 +6971,8 @@ def build_chunk(S, c):
                 filled |= refill(
                     a, b, bps, maxr, rooms, vpk, rate,
                     lambda x, y, r_, m_: run_encode(x, y, r_, m_, "videof_%d_%d.mkv" % (c, x)),
-                    lambda i, v2: bool(interval_blob(ivs[i]["t"], vtn, v2, S.aux_by[i], ivs[i]["end_pos"] - ivs[i]["pos"])[0]))
+                    lambda i, v2: bool(interval_blob(ivs[i]["t"], vtn, v2, S.aux_by[i], ivs[i]["end_pos"] - ivs[i]["pos"])[0]),
+                    deadline=getattr(S, "refill_deadline", None), last=time.monotonic() - t_base)
     parts, per = [], []
     for i in range(i0, i1):
         iv = ivs[i]
@@ -7058,13 +7061,17 @@ def enc_intervals(S, i0, i1):
     return ({i: g[0] for i, g in zip(range(i0, i1), got)}, {i: g[1] for i, g in zip(range(i0, i1), got)})
 
 
-def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES):
+def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES, deadline=None, last=0.0, now=None):
     """the fill rounds of cue intervals [a, b) (encoded at bps / maxr): Quick Sync lands far under its target at a high
     rate, so each round asks every interval under FILL_MIN of its room for a richer encode (FILL_TARGET over its fill, at
     most FILL_STEP times its last scale; run(x, y, bps, maxr) -> {i: packets}, fits(i, packets) says it fits). One that
     overflowed is next asked halfway between its scale and the lowest that overflowed; one whose richer encode fit but
-    did not grow is done. Consecutive asks within 20% share one encode at the lowest. Returns the intervals that took one"""
+    did not grow is done. Consecutive asks within 20% share one encode at the lowest. Returns the intervals that took one.
+    With a deadline (live: a viewer is waiting) round 0 runs on LIVE0_* whatever the time, and a later group runs only if
+    the last encode's wall (`last`: the run's first encode) still ends before it"""
     got, done, scale, hi = set(), set(), {}, {}
+    now = now or time.monotonic
+    est, stop = last, False
 
     def used(i):
         return sum(len(d_) for _t, _k, d_ in vpk[i])
@@ -7074,8 +7081,9 @@ def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES):
         for i in range(a, b):
             s0, f = scale.get(i, 1.0), fl[i - a]
             w = None
-            if p_ < passes and i not in done and rooms[i - a] > 0 and f < FILL_MIN:
-                w = s0 * min(FILL_STEP, FILL_TARGET / max(f, 1e-9))
+            lo, tg, st_ = (LIVE0_MIN, LIVE0_TARGET, LIVE0_STEP) if deadline is not None and p_ == 0 else (FILL_MIN, FILL_TARGET, FILL_STEP)
+            if p_ < passes and i not in done and rooms[i - a] > 0 and f < lo:
+                w = s0 * min(st_, tg / max(f, 1e-9))
                 if i in hi:
                     w = min(w, (s0 + hi[i]) / 2.0)
                 if w < 1.02 * s0:
@@ -7094,7 +7102,14 @@ def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES):
         if not groups:
             break
         for ga, gb, f, _l in groups:
-            for i, v2 in run(a + ga, a + gb, bps * f, maxr * f).items():
+            if deadline is not None and p_ > 0 and now() + est > deadline:
+                log.info("fills [%d,%d) stop at round %d: %.1f s left, an encode took %.1f s", a, b, p_, deadline - now(), est)
+                stop = True
+                break
+            t_g = now()
+            got_g = run(a + ga, a + gb, bps * f, maxr * f)
+            est = now() - t_g
+            for i, v2 in got_g.items():
                 if not fits(i, v2):
                     hi[i] = min(hi.get(i, f), f)
                 elif sum(len(d_) for _t, _k, d_ in v2) > used(i):
@@ -7102,6 +7117,8 @@ def refill(a, b, bps, maxr, rooms, vpk, rate, run, fits, passes=FILL_PASSES):
                     got.add(i)
                 elif f > scale.get(i, 1.0):
                     done.add(i)
+        if stop:
+            break
     return got
 
 
@@ -7113,6 +7130,15 @@ def chunk_span(S, c):
     """[lo, hi) file bytes of chunk c"""
     ch = S.chunks[c]
     return S.ivs[ch["i0"]]["pos"], S.ivs[ch["i1"] - 1]["end_pos"]
+
+
+def chunk_play_s(S, c):
+    """seconds of picture chunk c plays (0.0 for a plan without frame counts: mp4 / avi stand-ins never refill)"""
+    try:
+        ch = S.chunks[c]
+        return (ch["k1"] - ch["k0"]) / float(S.fps)
+    except (KeyError, AttributeError, IndexError, TypeError, ZeroDivisionError):
+        return 0.0
 
 
 def end_patches(S, index):

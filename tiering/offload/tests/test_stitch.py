@@ -1455,7 +1455,7 @@ def test_a_single_encode_chunk_encodes_each_run_at_its_own_rate(tmp_path, monkey
     assert [x["rate"] for x in per] == [asked[0][0], asked[0][0], asked[1][0]]
 
 
-def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3, tight=None):
+def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3, tight=None, extra=None):
     """build_chunk of n 100 kB intervals with equal rooms (one run, unless tight splits them); size_at(encode
     number, interval) is a frame's size there. Returns (bps of each encode asked, per-interval report)"""
     from fractions import Fraction
@@ -1473,7 +1473,7 @@ def _fill_chunk(tmp_path, monkeypatch, enc, size_at, n=3, tight=None):
         kidx=[25 * k for k in range(n)], N=25 * n, fps=Fraction(25), target=target, aux_by=[[] for _ in ivs],
         placed_v=[], v={"enc": enc}, repl="r", tmp=lambda name: str(tmp_path / name),
         timed=lambda c: asked.append(c[1]), v_start=lambda k: k / 25, ps_est=0, fb=0, pid=None,
-        secs=lambda t: t / 1000, tight=tight or [100_000] * n)
+        secs=lambda t: t / 1000, tight=tight or [100_000] * n, **(extra or {}))
     return asked, st.build_chunk(S, 0)[2]
 
 
@@ -3366,3 +3366,57 @@ def test_extra_video_takes_plain_chunks_not_the_live_ramp():
     import inspect
     src = inspect.getsource(st.extra_video)
     assert "ramp" not in src.replace("# no ramp:", "") and "CHUNK_S)" in src
+
+
+# ---- live refill: only the lead over the viewer is spent on rounds past deploy 71's one pass
+
+def _live_refill(lands, walls, deadline, last=1.0, rooms=None):
+    """refill with an injected clock; each encode advances it by the next of `walls`; returns the (a, b, bps) asked"""
+    clock, asked = [0.0], []
+    vpk = {i: [(0, 1, b"x" * n)] for i, n in enumerate(lands)}
+    rate = {i: 100 for i in range(len(lands))}
+
+    def run(a, b, bps, maxr):
+        asked.append((a, b, round(bps, 2)))
+        clock[0] += walls[len(asked) - 1] if len(asked) <= len(walls) else walls[-1]
+        return {i: [(0, 1, b"x" * int(bps * lands[i] / 100.0))] for i in range(a, b)}
+    st.refill(0, len(lands), 100.0, 110.0, rooms or [1000] * len(lands), vpk, rate, run, lambda i, pk: True,
+              deadline=deadline, last=last, now=lambda: clock[0])
+    return asked
+
+
+def test_live_refill_past_deadline_runs_deploy_71s_one_pass_and_no_more():
+    asked = _live_refill([900, 600], [3.0], deadline=-1.0)
+    assert asked == [(1, 2, round(100 * min(1.8, 0.92 / 0.6), 2))]  # 0.9 is over LIVE0_MIN: not asked
+
+
+def test_live_refill_stops_before_the_group_that_would_end_past_the_deadline():
+    # round 0 asks intervals 0 and 2 (two groups); both land at 0.92, round 1 would ask each again
+    asked = _live_refill([700, 900, 700], [3.0], deadline=10.0)
+    assert len(asked) == 3 and asked[2][:2] == (0, 1)  # round 1: the first group runs (6 + 3 <= 10), the second does not, no round 2
+
+
+def test_live_refill_estimates_with_the_previous_groups_wall_not_the_base_encode():
+    # base encode 1 s, round 0 encodes 1 s each, the first group of round 1 takes 6 s: the second would end at 8 + 1 <= 10
+    # by the base's wall, but not by the last group's 6 s
+    asked = _live_refill([700, 900, 700], [1.0, 1.0, 6.0], deadline=10.0)
+    assert len(asked) == 3
+
+
+def test_build_chunk_hands_refill_the_deadline_and_the_base_encode_wall(tmp_path, monkeypatch):
+    seen = []
+    ticks = iter(range(10, 1000, 4))
+    monkeypatch.setattr(st.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(st, "refill", lambda *a, **k: seen.append(k) or set())
+    _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3900, extra={"refill_deadline": 123.0})
+    assert seen == [{"deadline": 123.0, "last": 4}]
+    seen.clear()
+    _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 3900)
+    assert seen[0]["deadline"] is None
+
+
+def test_chunk_play_s_is_the_chunks_picture_seconds_and_zero_without_frame_counts():
+    S = SimpleNamespace(chunks=[dict(i0=0, i1=2, k0=100, k1=820)], fps=Fraction(24))
+    assert st.chunk_play_s(S, 0) == 30.0
+    assert st.chunk_play_s(SimpleNamespace(chunks=[(0, 10)], fps=24), 0) == 0.0
+    assert st.chunk_play_s(SimpleNamespace(chunks=[dict(i0=0, i1=2)]), 0) == 0.0
