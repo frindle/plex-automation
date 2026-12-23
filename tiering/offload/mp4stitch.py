@@ -280,6 +280,8 @@ class Mp4Layout:
         self.sizes, self.offs, self.dts, self.cts, self.sync = _samples(b, sa, sz_)
         vt = self.tracks[self.vtrack]
         self.timescale = vt["timescale"]
+        if not self.timescale:
+            raise ValueError("a video track without a timescale")
         self.scale = sx.NS / self.timescale  # ns per tick, as MkvLayout's
         n = len(self.sizes)
         self.duration = (self.dts[-1] + (self.dts[-1] - self.dts[-2] if n > 1 else 0)) if n else 0
@@ -309,8 +311,8 @@ class Mp4Layout:
             sizes, offs, dts, _cts, _sync = _samples(b, *stbl)
             heads = [(sizes[k], self._read(offs[k], 6)) for k in sorted({i * (len(offs) - 1) // 31 for i in range(32)})] if offs else []
             info = mp4audio.entry_info(fcc, cfgs, ch, rate, bits, heads, flags)
-            if info is None:
-                return
+            if info is None or not ts or not info["rate"]:
+                return  # no time base or sample rate: no frames to make again
             deltas = [y - x for x, y in zip(dts, dts[1:])]
             tick = max(set(deltas), key=deltas.count) if deltas else 0
             spf = mp4audio.SPF.get(info["key"]) or round(tick * info["rate"] / ts)  # pcm: whatever the sample table holds

@@ -195,3 +195,14 @@ def test_an_mp4_with_64_bit_chunk_offsets_offloads(tmp_path, monkeypatch):
     monkeypatch.setitem(globals(), "WIDE", True)
     e, r = offload(tmp_path, lambda p: make_mp4(p, 2))
     assert done(e, r)["freed"] > 0
+
+
+def test_an_mp4_video_track_with_a_zero_timescale_is_refused_as_unreadable(tmp_path):
+    from tiering.offload import mp4stitch
+    p = tmp_path / "z.mp4"
+    b = make_mp4(str(p), 0)
+    i = b.index(b"mdhd") + 16  # the timescale: after the type, version and flags, creation and modification times
+    p.write_bytes(b[:i] + bytes(4) + b[i + 4:])
+    with pytest.raises(ValueError, match="timescale"):
+        mp4stitch.Mp4Layout(str(p))
+    assert mp4stitch.blockers(str(p)).startswith("mp4 stitch cannot read")

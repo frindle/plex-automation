@@ -709,3 +709,9 @@ def test_pcm_rebuild_covers_the_punched_samples_and_never_goes_silent(mpa_files)
     full = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", mpa_files["wav"], "-map", "0:a:0", "-c:a", "pcm_s16be", "-f", "data", "-"],
                           capture_output=True, timeout=60).stdout
     assert b"".join(out[o] for o in t["offs"][50:90]) == full[50 * 4096:90 * 4096]
+
+
+def test_an_audio_entry_with_no_time_base_or_sample_rate_is_left_on_disk():
+    kw = dict(sizes=[4096] * 20, tick=1024)
+    assert _layout(_entry(b"sowt", 2, 16, 44100), ts=0, **kw) is None  # the mdhd timescale: a divisor of the frame length
+    assert _layout(_entry(b"sowt", 2, 16, 0), ts=44100, **kw) is None  # a sample rate of 0 makes a frame of 0 samples
