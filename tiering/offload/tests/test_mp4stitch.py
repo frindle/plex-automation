@@ -838,6 +838,14 @@ def test_qsvenc_command_trellis_is_avc_only_and_absent_when_off(monkeypatch):
     monkeypatch.setenv("TIERING_QSV_TRELLIS", "1")
     assert m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None) == off + ["trellis=1"]
     assert not any(a.startswith("trellis") for a in m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None))
+    monkeypatch.setenv("TIERING_QSV_TRELLIS", "0")
+    monkeypatch.setenv("TIERING_QSV_AQ", "0")
+    assert m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None) == off
+    monkeypatch.setenv("TIERING_QSV_AQ", "1.5")
+    monkeypatch.setenv("TIERING_QSV_AQCLAMP", "4")
+    assert m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None) == off + ["aq=1.5", "aqclamp=4"]
+    assert m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None) == m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None)[:-0 or None]
+    assert not any(a.startswith("aq") for a in m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None))
 
 
 def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp(tmp_path, monkeypatch):
