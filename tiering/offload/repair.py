@@ -294,7 +294,7 @@ class Hook:
         st.kv_set(self.db, KEY + self.id, {"key": self.key, "outcome": outcome, "final": final, "ts": now,
                                            "n": n + (outcome == "running"), "first": first, **detail})
         if outcome not in ("repaired", "running"):
-            st.log_event(self.db, self.id, "par2_repair_failed", {"reason": outcome, **detail})
+            st.log_event(self.db, self.id, "parity_repair_failed", {"reason": outcome, **detail})
             log.warning("%s: PAR2 repair not possible: %s %s", self.id, outcome, detail)
 
     def park(self, off, data) -> bool:
@@ -312,7 +312,7 @@ class Hook:
 
     def run(self, stub, size, chunk_size, start, end, digests) -> dict:
         """{offset: right bytes} of every parked chunk, or RepairFailed (state kept)."""
-        st.log_event(self.db, self.id, "par2_repair_started", {"chunks": len(self.bad), "capacity": self.cap})
+        st.log_event(self.db, self.id, "parity_repair_started", {"chunks": len(self.bad), "capacity": self.cap})
         self._done("running", False)  # counted at once: a crash mid-try is a try
         usenet = self.usenet()
         try:
@@ -327,7 +327,7 @@ class Hook:
             raise RepairFailed("local", final=False) from None
         old = load_state(self.db, self.id)
         st.kv_set(self.db, KEY + self.id, {**old, "outcome": "repaired", "final": True, "struck": False, **stats})
-        st.log_event(self.db, self.id, "par2_repaired", {"chunks": len(out), "slices": stats["lost"],
+        st.log_event(self.db, self.id, "parity_repaired", {"chunks": len(out), "slices": stats["lost"],
                                                           "bytes": stats["bytes"]})
         log.warning("%s: %d lost slice(s) rebuilt from PAR2 (%d recovery block(s), %d bytes)",
                     self.id, stats["lost"], stats["blocks"], stats["bytes"])

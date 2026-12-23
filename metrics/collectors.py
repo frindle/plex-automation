@@ -458,7 +458,7 @@ def build_folder_sizes(sizes, now):
 EV_24H = ("promote_start", "promoted", "stitched", "failed", "restore_failed", "promote_short_read",
           "promote_short_remote", "promote_read_error", "promote_unreadable_remote", "promote_stub_damaged",
           "promote_stub_unrepairable", "lost_exact_file", "lost_restore_failed",
-          "par2_repaired", "par2_repair_failed")
+          "parity_repaired", "parity_repair_failed")
 ENCODERS = ("libx265", "nvenc", "qsv", "copy", "other")
 
 

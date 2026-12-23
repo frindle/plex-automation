@@ -334,7 +334,7 @@ def test_an_unrepairable_upload_is_not_tried_again(tmp_path, db):
     h2 = hook(db, p, lambda: 2000.0)  # the next promote
     assert not h2.park(0, None) and h2.bad == {} and p.usenet.fetched == []
     kinds = [e["kind"] for e in st.events(db, "id1")]
-    assert kinds.count("par2_repair_failed") == 1  # said once, not every night
+    assert kinds.count("parity_repair_failed") == 1  # said once, not every night
 
 
 def load(db):
@@ -376,7 +376,7 @@ def test_a_repair_leaves_the_upload_to_be_struck_once(tmp_path, db):
     fixed = h.run(p.stub, len(p.data), C, 0, len(p.data), p.digests())
     assert fixed == out
     assert repair.pending_strike(db, "id1") == q.content_key(p.raw)
-    assert "par2_repaired" in [e["kind"] for e in st.events(db, "id1")]
+    assert "parity_repaired" in [e["kind"] for e in st.events(db, "id1")]
     repair.mark_struck(db, "id1")
     assert repair.pending_strike(db, "id1") is None
     assert not hook(db, p, lambda: 5000.0).park(0, None)  # repaired is final for this upload
@@ -460,7 +460,7 @@ def test_a_promote_rebuilds_a_lost_article_and_swaps_a_whole_file(tmp_path):
     assert r.ok, r.reason
     assert_whole(p.env)
     ev = [e["kind"] for e in st.events(p.env.db, ID)]
-    assert "par2_repaired" in ev and "par2_repair_failed" not in ev
+    assert "parity_repaired" in ev and "parity_repair_failed" not in ev
     assert repair.pending_strike(p.env.db, ID) == q.content_key(p.raw)
     assert p.usenet.fetched == [["v0@t"], ["v1@t"]] or p.usenet.fetched == [["v0@t"]]
 

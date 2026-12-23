@@ -95,7 +95,7 @@ GONE_MASS = 25  # this many rows past the grace at once look like an unmounted d
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
                 "substitute_arr_unsettled", "substitute_plex_unsettled",
                 "promote_disk_full", "promote_write_error", "promote_stub_unrepairable", "nzb_corrupt",
-                "par2_repaired", "par2_repair_failed")
+                "parity_repaired", "parity_repair_failed")
 ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file",
                              "substitute_hash_gave_up", "orphan_l_incomplete", "lost_l_missing",
                              "l_shuffle")  # alerted once per id, ever
