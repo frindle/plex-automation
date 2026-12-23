@@ -973,7 +973,7 @@ def _abort_offload(db, id, reason, lib, stub, manifest_dir, step, to_whole=False
         _rm(chunks_path(manifest_dir, id))
         _rm(fill_path(manifest_dir, id))
         subkeep.remove(stub, id)
-    if to_whole and not ours_link and not orphan:
+    if to_whole and not ours_link and not orphan and not os.path.lexists(stub):  # a stub left behind may be the only copy: the row keeps its stub_path
         st.set_state(db, id, "whole", step=0, stub_path=None)
         st.log_event(db, id, "offload_aborted", {"at_step": step, "reason": reason})
         return Result(False, "whole", 0, reason)
@@ -1202,11 +1202,13 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
             log.warning("%s: subtitles or audio hashes of the punched range not kept: %s", id, kept["error"])
         try:
             sb3 = seams_b3(stub, size, head_len, tail_len, *cut) if cut else None
-        except OpsError as e:
+        except (OpsError, OSError) as e:
             return _abort_offload(db, id, str(e), lib, stub, manifest_dir, step, to_whole=True)
+        mtime_ns = sc["mtime_ns"]  # the mtime the read started from (it was checked unchanged at its end)
         # the row's facts first: a manifest must never outlive the head, tail and cut it was made with
         if not st.update_if(db, id, "offloading", head_b3=sc["head_b3"], tail_b3=sc["tail_b3"],
-                            punch_lo=cut[0] if cut else None, punch_hi=cut[1] if cut else None, seams_b3=sb3):
+                            punch_lo=cut[0] if cut else None, punch_hi=cut[1] if cut else None, seams_b3=sb3,
+                            mtime_ns=mtime_ns):
             subkeep.remove(stub, id)
             raise _StateMoved("row left state offloading before the facts were written")
         if kept and "error" not in kept and cut:  # the range minus what stays beside the stub: sound of rebuilt codecs counts

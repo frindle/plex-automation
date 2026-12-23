@@ -295,6 +295,42 @@ def test_offload_scan_oserror_after_link_aborts_to_whole(env, monkeypatch, err):
     assert_whole(env)
 
 
+def test_offload_scan_fail_with_l_gone_keeps_the_stub_named(env, monkeypatch):
+    """L removed during the step-3 read: the stub may be the only copy, so the row keeps naming it."""
+    def boom(*a, **k):
+        os.unlink(env.lib)
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(ops, "_scan", boom)
+    r = env.offload()
+    assert not r.ok and r.state == "failed"
+    row = st.get(env.db, ID)
+    assert row["stub_path"] == env.stub and os.path.exists(env.stub)
+
+
+def test_offload_touch_before_the_read_does_not_fail_the_swap(env, monkeypatch):
+    """A metadata-only mtime change between step 1 and the read: the swap compares with the read's mtime."""
+    real = ops._scan
+
+    def touched(*a, **k):
+        os.utime(env.lib, ns=(MTIME_NS + 10**9, MTIME_NS + 10**9))
+        return real(*a, **k)
+    monkeypatch.setattr(ops, "_scan", touched)
+    r = env.offload()
+    assert r.ok and r.state == "offloaded"
+
+
+def test_offload_seams_oserror_after_scan_aborts_to_whole(env, monkeypatch):
+    def boom(*a, **k):
+        raise OSError(5, "Input/output error")
+    plan = {"cut": (1, 2), "mp4": False, "avi": False, "kind": "mkv", "spans": [], "atabs": {},
+            "aspans": (), "subs": {}, "aud": {}}
+    monkeypatch.setattr(ops, "_offload_plan", lambda *a: (plan, ""))
+    monkeypatch.setattr(ops, "seams_b3", boom)
+    r = env.offload()
+    assert not r.ok and r.state == "whole"
+    assert_whole(env)
+
+
 def test_offload_open_handles_blocks_punching(env):
     r = env.offload(open_check=lambda p: [1234], open_timeout=0.05)
     assert not r.ok and "open" in r.reason
