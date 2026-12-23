@@ -195,6 +195,7 @@ def test_incident_gone_article_is_confirmed_twice_before_the_arr_is_asked(tmp_pa
         monkeypatch.setattr(weekly, "score_with_packs", lambda *a, **k: {
             "count": 0, "unsure": False, "partial": False, "note": "no restore path"})
         _lose(r)
+        _check_first(r)
         r.run()
         assert arr.deleted == [] and arr.commands == [], "one verdict is never enough"
         assert os.path.islink(lib) and st.get(r.db, rid)["state"] == "offloaded"
@@ -257,6 +258,7 @@ def _restore_path_scenario(tmp_path, monkeypatch, **cfg):
     try:
         r.deps.restore = restore
         _lose(r)
+        _check_first(r)
         r.run()
         row = st.get(r.db, rid)
         assert row["nzb_path2"] and (row["restore_score"] or 0) > 0, "the weekly check found a restore path"
@@ -300,6 +302,7 @@ def test_provider_unknown_night_deletes_nothing(tmp_path, monkeypatch):
         r.e.prim.ids.discard(mid)
         r.e.sec.ids.discard(mid)
         r.e.sec.refuse_auth = True
+        _check_first(r)
         r.run()
         # the nightly thread can flag the row before this pass plans its promotes (the rig's promote
         # then makes it whole) or after; either way nothing is deleted
@@ -393,6 +396,7 @@ def test_the_real_id_lock_stops_the_delete_while_a_promote_holds_the_row(tmp_pat
         r.deps = dataclasses.replace(r.deps, id_lock=ops._id_lock)
         r.runner.deps = r.deps
         _lose(r)
+        _check_first(r)
         r.run()
         r.clock.t += 3600 + 600
         fd = os.open(os.path.join(ops._lock_dir(r.db), f"{rid}.lock"), os.O_RDWR | os.O_CREAT, 0o644)
