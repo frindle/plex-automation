@@ -102,11 +102,19 @@ def _md5(b: bytes, n: int) -> bytes:
     return hashlib.md5(_pad(b, n)).digest()
 
 
-def _layout(usenet, index: bytes, stub: str, size: int, read_l):
+def _layout(usenet, index: bytes, stub: str, size: int, read_l, n_holes=0, chunk_size=1, capacity=0):
     """(slice size, set id, [_File] in the Main packet's order, total slices). A file the NZB's
     upload does not hold has no pieces: all its slices count as lost."""
-    S, descs = par2_mod.parse(index)
-    sid = par2_mod.set_id(index)
+    try:
+        S, descs = par2_mod.parse(index)
+        sid = par2_mod.set_id(index)
+    except par2_mod.Par2Error as e:
+        raise RepairFailed("set_mismatch", why=str(e)) from None
+    # each lost slice spoils at most this many chunks: a lower bound of the lost slices, before the
+    # RAR volumes' ends are fetched for the real count
+    per = (S - 1) // chunk_size + 2
+    if -(-n_holes // per) > capacity:
+        raise RepairFailed("too_many_lost", lost=-(-n_holes // per), capacity=capacity)
     bases, n = [], 0
     for d in descs:
         bases.append(n)
@@ -143,7 +151,7 @@ def _layout(usenet, index: bytes, stub: str, size: int, read_l):
                 files[top[0]].pieces = pieces
     except par2_mod.Par2Error as e:
         raise RepairFailed("set_mismatch", why=str(e)) from None
-    except ur.ArticleMissing as e:
+    except (ur.ArticleMissing, ur.Permanent) as e:  # gone, damaged or laid out as no try will read
         raise RepairFailed("set_mismatch", why=str(e)[:60]) from None
     except ur.CannotTell as e:
         raise RepairFailed("usenet", final=False, why=str(e)[:60]) from None
@@ -177,9 +185,9 @@ def _rebuild(usenet, raw, stub, size, holes, digests, start, chunk_size, read_l)
     try:
         index = usenet.par2_index()
     except ur.CannotTell as e:
-        raise RepairFailed("set_mismatch" if isinstance(e, ur.ArticleMissing) else "usenet",
-                           final=isinstance(e, ur.ArticleMissing), why=str(e)[:60]) from None
-    S, sid, files, total = _layout(usenet, index, stub, size, read_l)
+        gone = isinstance(e, (ur.ArticleMissing, ur.Permanent))
+        raise RepairFailed("set_mismatch" if gone else "usenet", final=gone, why=str(e)[:60]) from None
+    S, sid, files, total = _layout(usenet, index, stub, size, read_l, len(holes), chunk_size, capacity)
     # which slices are lost: those of a bad chunk that fail their MD5, and every slice of a file
     # the upload does not hold (every other slice lies in a chunk the chunk list verified)
     lost = set()
@@ -198,22 +206,38 @@ def _rebuild(usenet, raw, stub, size, holes, digests, start, chunk_size, read_l)
     if len(lost) * S > size * BYTES_SHARE:
         raise RepairFailed("too_big", lost=len(lost), capacity=capacity)
     blocks: dict = {}
+    rep = None
+
+    def try_repair():
+        """A Repair over some ``len(lost)`` consecutive blocks fetched so far; None while every such set
+        is singular (a PAR2 2.0 matrix can be, for some exponents): the next volume adds more."""
+        items = list(blocks.items())
+        for r in range(len(items) - len(lost) + 1):
+            try:
+                return par2rec.Repair(S, total, sorted(lost), items[r:r + len(lost)])
+            except par2rec.RepairError as e:
+                if "singular" not in str(e):
+                    raise RepairFailed("repair_math", why=str(e)[:60]) from None
+        return None
     for n, ids in vols:  # fewest blocks first: the least data
-        if len(blocks) >= len(lost):
+        if len(blocks) >= len(lost) and (not lost or rep is not None):
             break
         try:
             blocks.update({e: d for e, d in par2_mod.recovery_blocks(usenet.fetch_parts(ids), sid)
                            if e not in blocks})
-        except (par2_mod.Par2Error, ur.ArticleMissing):
+        except (par2_mod.Par2Error, ur.ArticleMissing, ur.Permanent):
             continue  # this volume is gone or damaged: the next one
         except ur.CannotTell as e:
             raise RepairFailed("usenet", final=False, lost=len(lost), why=str(e)[:60]) from None
+        if lost and len(blocks) >= len(lost):
+            rep = try_repair()
     if len(blocks) < len(lost):
         raise RepairFailed("no_recovery", lost=len(lost), capacity=capacity)
     fixed: dict = {}
     if lost:
+        if rep is None:
+            raise RepairFailed("repair_math", why="every set of blocks is singular")
         try:
-            rep = par2rec.Repair(S, total, sorted(lost), list(blocks.items()))
             for f in files:
                 for k in range(len(f.desc.slices)):
                     if f.base + k not in lost:
@@ -260,11 +284,13 @@ def allowed(state, key, now) -> bool:
 
 class Hook:
     """One promote's repair (``ops.promote(repair=...)``). ``usenet()`` gives the row's UsenetFile
-    (None: no provider or no NZB); ``read_nzb(path)`` the NZB's bytes."""
+    (None: no provider or no NZB); ``read_nzb(path)`` the NZB's bytes. ``test``: the loss is a test's
+    fake (zeros from a test file): nothing is kept in kv, so no later real repair is held back, and the
+    upload is never struck."""
 
-    def __init__(self, db, id, nzb_path, read_nzb, usenet, clock=time.time):
+    def __init__(self, db, id, nzb_path, read_nzb, usenet, clock=time.time, test=False):
         self.db, self.id, self.nzb_path, self.read_nzb = db, str(id), nzb_path, read_nzb
-        self.usenet, self.clock = usenet, clock
+        self.usenet, self.clock, self.test = usenet, clock, test
         self.bad: dict = {}  # chunk offset -> the bytes read from its articles (or None)
         self.raw = self.key = self.cap = None
 
@@ -291,8 +317,9 @@ class Hook:
         n, first = old.get("n", 0), old.get("first", now)
         if old.get("key") != self.key or now - first >= TRY_SPAN_S:
             n, first = 0, now  # another upload, or the day's tries are over
-        st.kv_set(self.db, KEY + self.id, {"key": self.key, "outcome": outcome, "final": final, "ts": now,
-                                           "n": n + (outcome == "running"), "first": first, **detail})
+        if not self.test:
+            st.kv_set(self.db, KEY + self.id, {"key": self.key, "outcome": outcome, "final": final, "ts": now,
+                                               "n": n + (outcome == "running"), "first": first, **detail})
         if outcome not in ("repaired", "running"):
             st.log_event(self.db, self.id, "parity_repair_failed", {"reason": outcome, **detail})
             log.warning("%s: PAR2 repair not possible: %s %s", self.id, outcome, detail)
@@ -325,10 +352,15 @@ class Hook:
         except OSError as e:  # the stub
             self._done("local", False, why=type(e).__name__)
             raise RepairFailed("local", final=False) from None
-        old = load_state(self.db, self.id)
-        st.kv_set(self.db, KEY + self.id, {**old, "outcome": "repaired", "final": True, "struck": False, **stats})
+        note = {}
+        if self.test:
+            note = {"test": True, "strike": "skipped: test row"}
+            log.warning("%s: test row repaired from PAR2: its upload is not struck", self.id)
+        else:
+            old = load_state(self.db, self.id)
+            st.kv_set(self.db, KEY + self.id, {**old, "outcome": "repaired", "final": True, "struck": False, **stats})
         st.log_event(self.db, self.id, "parity_repaired", {"chunks": len(out), "slices": stats["lost"],
-                                                          "bytes": stats["bytes"]})
+                                                          "bytes": stats["bytes"], **note})
         log.warning("%s: %d lost slice(s) rebuilt from PAR2 (%d recovery block(s), %d bytes)",
                     self.id, stats["lost"], stats["blocks"], stats["bytes"])
         return out
@@ -338,6 +370,11 @@ def pending_strike(db, id):
     """The content key of an upload that was repaired and not struck yet, else None."""
     s = load_state(db, id)
     return s["key"] if s and s.get("outcome") == "repaired" and not s.get("struck") else None
+
+
+def pending_ids(db) -> list:
+    """The row ids whose repaired upload is not struck yet."""
+    return [i for i in st.kv_list(db, KEY) if pending_strike(db, i)]
 
 
 def mark_struck(db, id) -> None:

@@ -400,6 +400,32 @@ def test_articles_come_from_whichever_provider_has_them(srv, monkeypatch, tmp_pa
         two.close()
 
 
+def test_only_the_gone_article_of_a_range_reads_as_zeros(srv, monkeypatch, tmp_path):
+    data = os.urandom(10_000)
+    ids = [f"m{i}@t" for i in range(4)]
+    post(srv, data, ids)
+    del srv.bodies[ids[1]]  # bytes 2500..4999
+    a = _articles(monkeypatch, tmp_path, [srv], nzb_of(("x.mkv", ids, 3000)), len(data))
+    try:
+        assert a.read_articles("/r", 2000, 6000) == data[2000:2500] + bytes(2500) + data[5000:8000]
+    finally:
+        a.close()
+
+
+def test_a_damaged_article_is_permanent_not_a_transient_error(srv):
+    data = os.urandom(6_000)
+    ids = ["m0@t", "m1@t"]
+    post(srv, data, ids)
+    bad = yenc(b"x" * 3000, 1, 2, 1, len(data))
+    srv.bodies[ids[0]] = bad[:-1] + [yenc(data[:3000], 1, 2, 1, len(data))[-1]]
+    u = ur.UsenetFile(nzb_of(("x.mkv", ids, 3000)), srv.cfg(), len(data))
+    try:
+        with pytest.raises(ur.Permanent):
+            u.fetch_parts([ids[0]])
+    finally:
+        u.close()
+
+
 def test_each_article_of_a_chunk_comes_from_a_provider_that_holds_it_whole(srv, monkeypatch, tmp_path):
     """The first provider lacks one article of the chunk and holds another damaged (asked first, so its bad CRC
     is met), the second lacks a third: neither can read the chunk alone, and the bytes are still the file's."""

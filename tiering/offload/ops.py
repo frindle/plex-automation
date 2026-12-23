@@ -2793,6 +2793,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     os.write(ffd, f"failed {o}\n".encode())
             raise ChunkMismatch(dead[0] if dead else start) from err
         owned: set = set()
+        parked: set = set()  # in done, but unwritten: the repair writes them (not local for a torrent or a rescue)
         unlisted: set = set()  # verified and written, not in the fill file yet (a rescue is watching)
         last_wait = 0.0
         gone = False  # the release is gone (_probe_gone said so once): a stretch for all the rest
@@ -2819,7 +2820,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             if tor_on:
                 return
             tor_on, tor_t0 = True, _mono()
-            mine = done - (resc.finished() | resc.owned()) if resc is not None else done  # rebuilt bytes are not the original
+            mine = done - parked - (resc.finished() | resc.owned()) if resc is not None else done - parked  # rebuilt bytes are not the original
             have = [(0, start), (end, row["size"])] + [
                 (start + k * chunk_size, min(end, start + (k + 1) * chunk_size)) for k in sorted(mine)]
             try:
@@ -2948,7 +2949,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             if resc is not None:
                 owned = resc.owned()  # before finished(): a chunk listed in between is in both
                 done |= resc.finished()
-                resc.seen(done)
+                resc.seen(done - parked)
                 needed = resc.needed()
                 flush()
                 if owned - done and not resc.pending():  # never expected: chunks nobody will write
@@ -3075,7 +3076,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                     reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks,
                                     done | resc.owned(), start, end, chunk_size, digests, seen, wait_line)
                             if gone:
-                                resc.seen(done)  # the rest is every chunk that is not local now
+                                resc.seen(done - parked)  # the rest is every chunk that is not local now
                             if resc.take(idx, rest=gone, more=run):
                                 # no copy has it: the live stitch rebuilds the stretch around it
                                 log.warning("chunk at %d is gone from every copy; rebuilding its stretch", off)
@@ -3089,7 +3090,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             continue
                         if (repair is not None and isinstance(e, ChunkMismatch)
                                 and (resc is None or not resc.owned()) and repair.park(off, e.data)):
-                            done.add(idx)  # not listed: players wait for it as for any chunk not there yet
+                            done.add(idx)
+                            parked.add(idx)  # not listed: players wait for it as for any chunk not there yet
                             continue
                         os.write(ffd, f"failed {off}\n".encode())
                     elif resc is not None and idx in resc.owned():

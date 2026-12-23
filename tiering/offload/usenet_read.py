@@ -45,6 +45,10 @@ class CannotTell(Exception):
     """The range cannot be read from the provider. Never a verdict on the copy."""
 
 
+class Permanent(CannotTell):
+    """An article that is there but damaged, or an upload whose layout no later try will change."""
+
+
 class NoConnection(CannotTell):
     """No provider connection came free in time: busy, not a verdict, and not remembered."""
 
@@ -94,19 +98,19 @@ def ydecode(lines: list[bytes]) -> tuple[dict, bytes]:
                     out.append((ln[j + 1] - 106) & 0xFF)
                 i = j + 2
     if begin is None or end is None:
-        raise CannotTell("not a whole yEnc part")
+        raise Permanent("not a whole yEnc part")
     try:
         size = int(begin["size"])
         b, e = (int(part["begin"]), int(part["end"])) if part else (1, size)
         if e - b + 1 != len(out) or ("size" in end and int(end["size"]) != len(out)):
-            raise CannotTell("part length")
+            raise Permanent("part length")
         crc = end.get("pcrc32") or (end.get("crc32") if part is None else None)
         if crc is None:
-            raise CannotTell("no part crc")
+            raise Permanent("no part crc")
         if zlib.crc32(out) != int(crc, 16):
-            raise CannotTell("part crc")
+            raise Permanent("part crc")
     except (KeyError, ValueError, TypeError):
-        raise CannotTell("bad yEnc header") from None
+        raise Permanent("bad yEnc header") from None
     return {"size": size, "begin": b, "end": e}, bytes(out)
 
 
@@ -488,14 +492,22 @@ class UsenetFile:
             q, e = doff + a - start, doff + b - start
             for k in range(q // p, (e - 1) // p + 1):
                 mid = ids[k]
-                plan.append((mid, k * p + 1, vsize, max(q - k * p, 0), e - k * p, self.first.get(mid)))
+                plan.append((mid, k * p + 1, vsize, max(q - k * p, 0), min(e - k * p, p), self.first.get(mid)))
         return plan
 
-    def read(self, off: int, n: int) -> bytes:
+    def read(self, off: int, n: int, lenient: bool = False) -> bytes:
+        """``lenient``: an article no provider has reads as zeros (as AltMount serves it), so only
+        that article's bytes are wrong, not the whole range."""
         with self._deadline():  # one deadline for all this call's waits for a link
-            return self._read(off, n)
+            return self._read(off, n, lenient)
 
-    def _read(self, off: int, n: int) -> bytes:
+    def _gone_ok(self, mid: str):
+        try:
+            return self._part(mid)
+        except ArticleMissing:
+            return None, None
+
+    def _read(self, off: int, n: int, lenient: bool = False) -> bytes:
         try:
             with self.mu:  # the file's shared state; the articles are fetched after it is let go
                 if self.failed:
@@ -508,13 +520,17 @@ class UsenetFile:
                     plan = self._plan_rar(off, n)
                 else:
                     p = self.part
-                    plan = [(self.ids[k], k * p + 1, self.size, max(off - k * p, 0), off + n - k * p,
+                    plan = [(self.ids[k], k * p + 1, self.size, max(off - k * p, 0), min(off + n - k * p, p),
                              self.first.get(self.ids[k]))
                             for k in range(off // p, (off + n - 1) // p + 1)]
-            got = iter(self._parts([m for m, *_, c in plan if c is None]))
+            need = [m for m, *_, c in plan if c is None]
+            got = iter([self._gone_ok(m) for m in need] if lenient else self._parts(need))
             out = bytearray()
             for mid, begin, size, lo, hi, cached in plan:
                 info, data = cached or next(got)
+                if info is None:
+                    out += bytes(hi - lo)
+                    continue
                 if info["begin"] != begin or info["size"] != size:
                     raise CannotTell("part out of place")
                 out += data[lo:hi]
@@ -589,7 +605,7 @@ class UsenetFile:
                     self._fail(str(e))  # as read(): no file to read
                 raise
             if self.ids is None:
-                raise CannotTell("posted in rar volumes")
+                raise Permanent("posted in rar volumes")
             return len(self.ids)
 
     def rar_volumes(self) -> list[tuple[int, int, bytes, bytes]]:
@@ -616,18 +632,18 @@ class UsenetFile:
                     start, off, ln = self._span(v)
                     ids, p, vsize, *_ = self._volume(v)
                     if vsize - off - ln > RAR_TAIL_MAX:
-                        raise CannotTell("rar volume holds more after the file")
+                        raise Permanent("rar volume holds more after the file")
                     head = self._first(ids[0])[1][:off]
                     self.first.pop(ids[0], None)  # not kept: a long set would hold every first part
                     k0, tail = (off + ln) // p, bytearray()
                     for k in range(k0, len(ids)):
                         info, data = self._part(ids[k])
                         if info["begin"] != k * p + 1 or info["size"] != vsize:
-                            raise CannotTell("part out of place")
+                            raise Permanent("part out of place")
                         tail += data
                     tail = bytes(tail[off + ln - k0 * p:])
                     if len(head) != off or len(tail) != vsize - off - ln:
-                        raise CannotTell("rar volume bytes")
+                        raise Permanent("rar volume bytes")
                     out.append((start, ln, head, tail))
                 return out
             except NntpUnavailable as e:
