@@ -2149,7 +2149,7 @@ def test_the_rebuild_logs_plan_laps_the_need_wait_and_each_piece(stub, caplog):
         r.close()
     msgs = [x.getMessage() for x in caplog.records]
     assert any("planned in" in m and "layout 0.1 audio 2.5" in m
-               and "pre: source " in m and " subs " in m and "align quick conf 0.93 reads 0.8/1.1" in m for m in msgs)
+               and "pre: source " in m and " subs " in m and "align quick conf 0.93 reads o0.8/d1.1" in m for m in msgs)
     assert any("stretch ready: need" in m and "missing when taken" in m for m in msgs)
     assert any("piece 0: build" in m and "bytes" in m for m in msgs)
 

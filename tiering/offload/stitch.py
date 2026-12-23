@@ -4215,8 +4215,9 @@ def aac_pcm(t, frames, tmpdir):
     decoder, from Matroska, under track t's own CodecPrivate; bounded like every audio run"""
     mk, pcm = os.path.join(tmpdir, "s.mkv"), os.path.join(tmpdir, "s.pcm")
     aac_mkv(mk, t, [(round((s - frames[0][0]) * 1000), d) for s, d in frames])
-    r = audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", mk, "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "s16le", pcm],
-                  timeout=AUDIO_TIMEOUT_S[0] + 30, check=False)
+    # measured only (never muxed), up to ~200 decodes per track at plan time: unlocked like envelope
+    r = audio_read(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", mk, "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "s16le", pcm],
+                   timeout=AUDIO_TIMEOUT_S[0] + 30, check=False)
     a = array("h")
     if os.path.exists(pcm):
         a.frombytes(open(pcm, "rb").read())

@@ -1135,7 +1135,7 @@ class Rescue:
                  time.monotonic() - t0, t0 - job.get("born", t0),
                  " ".join("%s %s" % kv for kv in (prep.get("plan_laps") or {}).items()) or "no steps timed",
                  " ".join("%s %.1f" % kv for kv in pre.items()),
-                 "align %s conf %.2f reads %s" % (al["path"], al["confidence"], "/".join("%.1f" % r[3] for r in al["reads"]))
+                 "align %s conf %.2f reads %s" % (al["path"], al["confidence"], "/".join("%s%.1f" % (r[0][0], r[3]) for r in al["reads"]))
                  if al.get("reads") else "no align",
                  "; ".join("%s %s %s%s" % (t.get("type"), t.get("codec"), t.get("strategy"),
                                            " (%s)" % ", ".join(t["notes"]) if t.get("notes") else "")

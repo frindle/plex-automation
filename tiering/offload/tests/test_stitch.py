@@ -443,7 +443,7 @@ def test_find_offset_uses_the_full_window_when_the_short_one_is_unclear_or_uncon
         monkeypatch.setattr(st, "align", fa)
         rep = {}
         assert st.find_offset("o", "r", 600.0, 700.0, 20.0, rep) == 1.0
-        assert "full" in fa.calls and rep["align"]["window_s"] == 90.0
+        assert "full" in fa.calls and rep["align"]["window_s"] == 90.0 and rep["align"]["path"] == "full"
 
 
 def test_find_offset_refuses_like_before(monkeypatch):
@@ -3166,6 +3166,14 @@ def test_a_measuring_read_is_one_thread_niced_best_effort_io_and_unlocked_but_ca
     assert calls == [("nice", 19), st.resource.RLIMIT_AS]  # no core pin
 
 
+def test_the_aac_measuring_decode_is_unlocked_with_best_effort_io(monkeypatch, tmp_path):
+    seen = _spy_audio(monkeypatch)
+    monkeypatch.setattr(st, "aac_mkv", lambda *a: None)
+    st.aac_pcm(None, [(0.0, b"x")], str(tmp_path))
+    cmd, kw, held = seen[0]
+    assert cmd[:5] == ["ionice", "-c", "2", "-n", "7"] and not held and kw["timeout"] == st.AUDIO_TIMEOUT_S[0] + 30
+
+
 def test_audio_child_is_niced_and_memory_capped(monkeypatch):
     calls = []
     monkeypatch.setattr(st.os, "nice", lambda n: calls.append(("nice", n)))
@@ -3553,11 +3561,17 @@ def _sig_envelope(lag):
 
 
 def test_align_reads_both_files_side_by_side_with_the_same_answer(monkeypatch):
-    monkeypatch.setattr(st, "envelope", _sig_envelope(1.25))
+    base, bar = _sig_envelope(1.25), threading.Barrier(2, timeout=5)
+
+    def env(*a, **k):
+        bar.wait()  # returns only while the other file's read is in flight too: one after the other raises BrokenBarrierError
+        return base(*a, **k)
+    monkeypatch.setattr(st, "envelope", env)
     reads = []
     off, conf = st.align("o", "r", 100.0, 20.0, reads=reads)
     assert abs(off - 1.25) < 0.002 and conf > 0.9
     assert sorted(r[0] for r in reads) == ["donor", "orig"] and all(len(r) == 4 for r in reads)
+    bar.reset()
     assert st.align("o", "r", 100.0, 20.0) == (off, conf)  # without a collector
 
 
