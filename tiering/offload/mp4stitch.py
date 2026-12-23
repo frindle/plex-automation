@@ -1389,7 +1389,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 if not xp:
                     raise
                 if nalf:  # the decode in qsvenc failed or would hold too many pictures (exit 3): this GOP takes the spool path, ExtBRC still on
-                    nalf, off, keep = None, 0, nf * fsz0 <= SPOOL_KEEP
+                    nalf, off, fsz, keep = None, 0, fsz0, nf * fsz0 <= SPOOL_KEEP  # fsz was 0: the spool's size check needs the real picture size
                     raw, held = _spool_open(S, nf * fsz0, keep)
                     pas -= 1
                     continue

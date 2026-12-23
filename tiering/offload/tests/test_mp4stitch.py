@@ -1367,7 +1367,7 @@ def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fa
     calls = [] if calls is None else calls
     monkeypatch.setattr(m4, "REFINE_X", 1e-6)
     monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
-    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x"))
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x") if fsz else pytest.fail("a spool of pictures of size 0"))
     monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es, "src=" + raw])
     monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
 
