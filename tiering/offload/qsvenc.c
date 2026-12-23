@@ -1,7 +1,7 @@
 /* qsvenc: one IDR GOP on Intel Quick Sync (oneVPL, VA-API) with every picture's type and QP forced.
  *
  *   qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=/dev/dri/renderD128 bf=N reorder=N
- *          [fps=N:D sar=N:D prim=N trc=N matrix=N range=0|1]
+ *          [fps=N:D sar=N:D prim=N trc=N matrix=N range=0|1 trellis=0|1]
  *
  * src:   decoded pictures, NV12 (8-bit) or P010 (HEVC Main 10) back to back, w x h each, as ffmpeg's rawvideo writes
  *        them: no conversion on the way in, and any picture can be read by any number of passes.
@@ -85,7 +85,7 @@ int main(int argc, char **argv) {
     static int rank[MAXF], qp[MAXF], pic[MAXF];
     static char type[MAXF], seen[MAXF];
     static mfxEncodeCtrl ctl[MAXF];
-    int n = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0;
+    int n = 0, trellis = 0, hevc = 0, bf = 0, reorder = 0, col[4] = {2, 2, 2, -1}, fn = 25, fd = 1, an = 1, ad = 1, naus = 0;
     const char *dev = "/dev/dri/renderD128";
     const char *srcf = NULL;
     if (argc < 3) die("usage: qsvenc <list> <out> src=<raw> w=N h=N depth=8|10 codec=avc|hevc dev=<render node> bf=N reorder=N [fps=N:D sar=N:D prim= trc= matrix= range=]", 0);
@@ -103,6 +103,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "dev")) dev = v;
         else if (!strcmp(argv[i], "bf")) bf = atoi(v);
         else if (!strcmp(argv[i], "reorder")) reorder = atoi(v);
+        else if (!strcmp(argv[i], "trellis")) trellis = atoi(v) != 0;
         else if (!strcmp(argv[i], "prim")) col[0] = atoi(v);
         else if (!strcmp(argv[i], "trc")) col[1] = atoi(v);
         else if (!strcmp(argv[i], "matrix")) col[2] = atoi(v);
@@ -151,6 +152,7 @@ int main(int argc, char **argv) {
     mfxExtCodingOption co = {.Header = {MFX_EXTBUFF_CODING_OPTION, sizeof co}, .PicTimingSEI = MFX_CODINGOPTION_OFF,
                              .AUDelimiter = MFX_CODINGOPTION_OFF, .VuiNalHrdParameters = MFX_CODINGOPTION_OFF};
     mfxExtCodingOption2 co2 = {.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof co2}, .BRefType = pyr ? MFX_B_REF_PYRAMID : MFX_B_REF_OFF};
+    if (trellis && !hevc) co2.Trellis = MFX_TRELLIS_I | MFX_TRELLIS_P | MFX_TRELLIS_B;
     mfxExtCodingOption3 co3 = {.Header = {MFX_EXTBUFF_CODING_OPTION3, sizeof co3}, .EnableQPOffset = MFX_CODINGOPTION_OFF};  /* our QP, not the pyramid's */
     mfxExtVideoSignalInfo vsi = {.Header = {MFX_EXTBUFF_VIDEO_SIGNAL_INFO, sizeof vsi}, .VideoFormat = 5, .VideoFullRange = col[3] > 0,
                                  .ColourDescriptionPresent = 1, .ColourPrimaries = col[0], .TransferCharacteristics = col[1], .MatrixCoefficients = col[2]};
@@ -184,10 +186,13 @@ int main(int argc, char **argv) {
         if (st >= 0) { MFXVideoENCODE_Close(ses); st = MFX_ERR_UNSUPPORTED; }
     }
     need("Init", st);
-    mfxVideoParam got = {0};
+    /* GetVideoParam fills only the ext buffers attached to it: the readback shows whether the runtime kept the options */
+    mfxExtCodingOption2 gco2 = {.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof gco2}};
+    mfxExtBuffer *gext[1] = {&gco2.Header};
+    mfxVideoParam got = {.ExtParam = gext, .NumExtParam = 1};
     need("GetVideoParam", MFXVideoENCODE_GetVideoParam(ses, &got));
-    fprintf(stderr, "qsvenc: low power %s, GopRefDist %d, NumRefFrame %d, pyramid %d\n",
-            got.mfx.LowPower == MFX_CODINGOPTION_ON ? "on" : "off", got.mfx.GopRefDist, got.mfx.NumRefFrame, pyr);
+    fprintf(stderr, "qsvenc: low power %s, GopRefDist %d, NumRefFrame %d, pyramid %d, trellis %d\n",
+            got.mfx.LowPower == MFX_CODINGOPTION_ON ? "on" : "off", got.mfx.GopRefDist, got.mfx.NumRefFrame, pyr, (int)gco2.Trellis);
     mfxBitstream bs = {0};
     bs.MaxLength = (mfxU32)got.mfx.BufferSizeInKB * 1000 * (got.mfx.BRCParamMultiplier ? got.mfx.BRCParamMultiplier : 1);
     if (bs.MaxLength < fsz) bs.MaxLength = fsz;  /* no picture codes to more than its raw size plus headers */

@@ -814,6 +814,8 @@ def _qsvenc_cmd(S, lst, out, bf, reorder, raw, fps):
     for key, k in (("prim", "primaries"), ("trc", "trc"), ("matrix", "space"), ("range", "range")):
         if S.v.get(k) in CP[key]:
             cmd.append("%s=%d" % (key, CP[key][S.v[k]]))
+    if S.vt["codec"] != HEVC and os.environ.get("TIERING_QSV_TRELLIS", "0").strip() == "1":  # AVC only; off adds nothing
+        cmd.append("trellis=1")
     return cmd
 
 
