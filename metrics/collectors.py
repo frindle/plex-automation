@@ -457,7 +457,8 @@ def build_folder_sizes(sizes, now):
 # kinds counted for the last 24 h only: promotes, live rebuilds ("stitched") and the ways either goes wrong
 EV_24H = ("promote_start", "promoted", "stitched", "failed", "restore_failed", "promote_short_read",
           "promote_short_remote", "promote_read_error", "promote_unreadable_remote", "promote_stub_damaged",
-          "promote_stub_unrepairable", "lost_exact_file", "lost_restore_failed")
+          "promote_stub_unrepairable", "lost_exact_file", "lost_restore_failed",
+          "parity_repaired", "parity_repair_failed")
 ENCODERS = ("libx265", "nvenc", "qsv", "copy", "other")
 
 

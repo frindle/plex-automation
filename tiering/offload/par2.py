@@ -16,6 +16,7 @@ MAGIC = b"PAR2\0PKT"
 T_MAIN = b"PAR 2.0\0Main\0\0\0\0"
 T_DESC = b"PAR 2.0\0FileDesc"
 T_IFSC = b"PAR 2.0\0IFSC\0\0\0\0"
+T_RECV = b"PAR 2.0\0RecvSlic"
 
 
 class Par2Error(Exception):
@@ -31,13 +32,8 @@ class FileDesc:
     slices: list = field(default_factory=list)  # MD5 of each slice (the last padded with zeros)
 
 
-def parse(data: bytes) -> tuple[int, list[FileDesc]]:
-    """(slice size, the descriptions of the files the Main packet lists, each with its
-    slice MD5s)."""
-    descs: dict = {}
-    ifsc: dict = {}
-    mains = set()
-    set_ids = set()
+def _packets(data: bytes):
+    """Every packet of ``data`` as (recovery set id, type, body); each packet's own MD5 must hold."""
     pos = 0
     while pos < len(data):
         if len(data) - pos < 64 or data[pos:pos + 8] != MAGIC:
@@ -47,8 +43,19 @@ def parse(data: bytes) -> tuple[int, list[FileDesc]]:
             raise Par2Error("bad packet length")
         if hashlib.md5(data[pos + 32:pos + n]).digest() != data[pos + 16:pos + 32]:
             raise Par2Error("packet md5")
-        set_ids.add(data[pos + 32:pos + 48])
-        typ, body = data[pos + 48:pos + 64], data[pos + 64:pos + n]
+        yield data[pos + 32:pos + 48], data[pos + 48:pos + 64], data[pos + 64:pos + n]
+        pos += n
+
+
+def parse(data: bytes) -> tuple[int, list[FileDesc]]:
+    """(slice size, the descriptions of the files the Main packet lists, each with its
+    slice MD5s)."""
+    descs: dict = {}
+    ifsc: dict = {}
+    mains = set()
+    set_ids = set()
+    for set_id, typ, body in _packets(data):
+        set_ids.add(set_id)
         if typ == T_MAIN:
             mains.add(body)
         elif typ == T_DESC:
@@ -67,7 +74,6 @@ def parse(data: bytes) -> tuple[int, list[FileDesc]]:
             sums = [body[i:i + 16] for i in range(16, len(body), 20)]
             if ifsc.setdefault(body[:16], sums) != sums:
                 raise Par2Error("conflicting packets")
-        pos += n
     if len(mains) != 1 or len(set_ids) != 1:
         raise Par2Error("no single main packet")
     main = next(iter(mains))
@@ -89,3 +95,37 @@ def parse(data: bytes) -> tuple[int, list[FileDesc]]:
         d.slices = ifsc[fid]
         out.append(d)
     return slice_size, out
+
+
+def set_id(data: bytes) -> bytes:
+    """The recovery set id of a .par2 file (its first packet's)."""
+    for sid, _, _ in _packets(data):
+        return sid
+    raise Par2Error("empty")
+
+
+def recovery_blocks(data: bytes, want_set: bytes | None = None) -> list[tuple[int, bytes]]:
+    """[(exponent, recovery data)] of one .par2 vol file. Strict like ``parse``: every packet's MD5
+    must hold, all packets carry one recovery set id, that id is the MD5 of the file's Main packet
+    (so the file must hold one), and every block is exactly one slice long. ``want_set``: the id
+    the file must carry (the index's: a vol file of another set is refused)."""
+    mains, ids, blocks = set(), set(), []
+    for set_id, typ, body in _packets(data):
+        ids.add(set_id)
+        if typ == T_MAIN:
+            mains.add(body)
+        elif typ == T_RECV:
+            if len(body) < 8:
+                raise Par2Error("short recovery packet")
+            blocks.append((struct.unpack_from("<I", body)[0], body[4:]))
+    if len(mains) != 1 or len(ids) != 1:
+        raise Par2Error("no single main packet")
+    main = next(iter(mains))
+    if hashlib.md5(main).digest() != next(iter(ids)) or len(main) < 8:
+        raise Par2Error("recovery set id")
+    if want_set is not None and next(iter(ids)) != want_set:
+        raise Par2Error("other recovery set")
+    slice_size = struct.unpack_from("<Q", main)[0]
+    if any(len(b) != slice_size for _, b in blocks):
+        raise Par2Error("recovery block size")
+    return blocks

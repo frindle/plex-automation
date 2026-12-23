@@ -47,11 +47,20 @@ def test_altmount_404_is_reimported_from_the_stored_nzb_not_lost(tmp_path):
     st = FakeState([r])
     (tmp_path / "a.json").write_text(json.dumps({"id": "a", "remote_path": "/remote/old.mkv"}))
     imp = Importer()
-    verdict = run(tmp_path, st, r, Reader(missing={"/remote/old.mkv"}), imp, manifests=str(tmp_path))
+    verdict = run(tmp_path, st, r, Reader(missing={"/remote/old.mkv"}), imp, manifests=str(tmp_path),
+                  recheck=lambda *a: "right")
     assert verdict == "readable" and imp.calls == [b"<nzb/>"]
     assert st.rows["a"]["remote_path"] == "/remote/new.mkv"
     assert "remote_reimported" in [e[1] for e in st.events]
     assert json.load(open(tmp_path / "a.json"))["remote_path"] == "/remote/new.mkv"
+
+
+def test_a_reimported_remote_with_an_article_gone_everywhere_is_gone_not_readable(tmp_path):
+    r = row(tmp_path)
+    gone = {"primary": "missing", "secondary": "missing"}
+    v = run(tmp_path, FakeState([r]), r, Reader(missing={"/remote/old.mkv"}), Importer(),
+            stat_nzb=lambda p: gone, recheck=lambda *a: "right")
+    assert v == "gone"
 
 
 def test_reimport_with_another_size_is_unsure(tmp_path):

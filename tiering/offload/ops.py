@@ -134,9 +134,10 @@ _mono = time.monotonic
 
 
 class ChunkMismatch(OpsError):
-    def __init__(self, offset):
+    def __init__(self, offset, data=None):
         super().__init__(f"chunk at offset {offset} does not match the chunk list")
         self.offset = offset
+        self.data = data  # what the chunk's own articles hold (CRC-checked, zeros where gone), when read
 
 
 class LocalWriteError(Exception):
@@ -1462,6 +1463,7 @@ def promote(
     pause: Callable[[], None] | None = None,
     rescue=None,
     torrent=None,
+    repair=None,
 ) -> Result:
     """Fill the stub's middle from the remote (every chunk checked against the
     chunk list), verify sha256, swap it over L. On a mismatch nothing is
@@ -1482,13 +1484,16 @@ def promote(
     row takes the new sha256.
 
     `torrent` (torrent.Hook, or None) is a byte-identical copy in the local torrent client: started
-    at the first chunk no Usenet copy has, then read like a twin (see _fill_middle)."""
+    at the first chunk no Usenet copy has, then read like a twin (see _fill_middle).
+
+    `repair` (repair.Hook, or None): a chunk no copy has is parked while the fill goes on, and the lost
+    articles are rebuilt from the release's PAR2 recovery volumes before step 2 (see repair.py)."""
     with _id_lock(db, id) as held:
         if not held:
             return Result(False, None, 0, _BUSY)
         try:
             return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
-                            urgent, pause, rescue, torrent)
+                            urgent, pause, rescue, torrent, repair)
         except _StateMoved as e:  # someone else failed the row mid-promote: leave their mark
             cur = st.get(db, id) or {}
             return Result(False, cur.get("state"), int(cur.get("step") or 0), str(e))
@@ -1605,7 +1610,7 @@ def _env_s(name: str, default: float) -> float:
 
 
 def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=None, want=None,
-             urgent=None, pause=None, rescue=None, torrent=None) -> Result:
+             urgent=None, pause=None, rescue=None, torrent=None, repair=None) -> Result:
     t_promote = time.monotonic()
     row = st.get(db, id)
     if row is None:
@@ -1770,9 +1775,16 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                 _rm(fpath)
             return res
         log.info("promote of %s: %.1f s from start to the fill", id[:8], time.monotonic() - t_promote)
+        # a row with a twin: the chunk's bytes may come from either upload, so no PAR2 repair
+        rp = repair if repair is not None and not row.get("twin_remote_path") else None
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
-                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row), torrent=torrent)
+                         urgent, pause, rescue, gone_known=_articles_gone(db, id, row), torrent=torrent,
+                         repair=rp)
+            if rp is not None and rp.bad:
+                res = _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, chunk_digests, step)
+                if res is not None:
+                    return res
         except ChunkMismatch as e:
             _fail(db, id, f"chunk mismatch from the remote at offset {e.offset}; nothing swapped",
                   offset=e.offset)
@@ -1894,6 +1906,42 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     if after_step:
         after_step(5)
     return Result(True, "whole", 5)
+
+
+def _repair_chunks(db, id, rp, row, stub, fpath, chunk_size, digests, step):
+    """The chunks the fill parked (repair.Hook.park), rebuilt from the release's PAR2 volumes, written
+    and listed like fetched ones. None when done, else the Result that ends this call."""
+    from . import repair as repair_mod  # lazy: it reaches the Usenet reader
+    off0 = min(rp.bad)
+    try:
+        fixed = rp.run(stub, row["size"], chunk_size, row["head_len"], row["size"] - row["tail_len"], digests)
+    except repair_mod.RepairFailed as e:
+        _mark_failed(fpath, off0)
+        if not e.final:  # a Usenet error: resumable, the hook counts the tries
+            _sleep(FAILED_HOLD_S)
+            _drop_failed_lines(fpath)
+            return Result(False, "promoting", step, f"PAR2 repair waits: {e.reason}")
+        _fail(db, id, f"chunk mismatch from the remote at offset {off0}; PAR2 repair: {e.reason}; "
+                      "nothing swapped", offset=off0)
+        return Result(False, "failed", step, REASON_CHUNK_MISMATCH)
+    try:
+        fd = os.open(stub, os.O_WRONLY)
+        ffd = os.open(fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            for off, data in sorted(fixed.items()):
+                view, w = memoryview(data), 0
+                while w < len(data):
+                    w += os.pwrite(fd, view[w:], off + w)
+                os.fdatasync(fd)
+                os.write(ffd, f"{off}\n".encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+            os.close(ffd)
+    except OSError as e:
+        return _stall_players(db, id, fpath, row["head_len"], "promote_write_error",
+                              f"cannot write the repaired chunks, promote waits: {e}", step)
+    return None
 
 
 def _stub_ends_problem(stub, man, size, undo=()) -> str:
@@ -2367,7 +2415,7 @@ def _from_its_articles(got, digest, off):
         log.warning("chunk at %d: wrong bytes from the copy, right ones from its articles", off)
         return got
     log.warning("chunk at %d: its articles hold other bytes (or none) too; no re-reads", off)
-    raise ChunkMismatch(off)
+    raise ChunkMismatch(off, got)
 
 
 _ARTS_OUT: set = set()  # (reader, copy) with a straight read out: another would only queue behind it
@@ -2694,8 +2742,11 @@ def _list_seams_early(stub, fpath, row, start, end, chunk_size, digests):
 
 
 def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry_s,
-                 urgent=None, pause=None, rescue=None, gone_known=False, torrent=None):
-    """`rescue(row, stub, fpath, chunk_size, n_chunks, want)`, when given, makes the live stitch
+                 urgent=None, pause=None, rescue=None, gone_known=False, torrent=None, repair=None):
+    """`repair` (repair.Hook): a chunk no copy has, with no rebuild owning it, is parked in `repair.bad`
+    and counts as done: the fill goes on, and the promote repairs the parked chunks after it.
+
+    `rescue(row, stub, fpath, chunk_size, n_chunks, want)`, when given, makes the live stitch
     (livestitch.Rescue) that rebuilds a stretch whose chunks no copy can give, while someone
     watches. Its chunks are not fetched; the fill ends when it has written them. `gone_known`: a
     check confirmed articles of this copy gone (_articles_gone): a wrong chunk gets one re-read,
@@ -2777,6 +2828,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     os.write(ffd, f"failed {o}\n".encode())
             raise ChunkMismatch(dead[0] if dead else start) from err
         owned: set = set()
+        parked: set = set()  # in done, but unwritten: the repair writes them (not local for a torrent or a rescue)
         unlisted: set = set()  # verified and written, not in the fill file yet (a rescue is watching)
         last_wait = 0.0
         gone = False  # the release is gone (_probe_gone said so once): a stretch for all the rest
@@ -2803,7 +2855,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             if tor_on:
                 return
             tor_on, tor_t0 = True, _mono()
-            mine = done - (resc.finished() | resc.owned()) if resc is not None else done  # rebuilt bytes are not the original
+            mine = done - parked - (resc.finished() | resc.owned()) if resc is not None else done - parked  # rebuilt bytes are not the original
             have = [(0, start), (end, row["size"])] + [
                 (start + k * chunk_size, min(end, start + (k + 1) * chunk_size)) for k in sorted(mine)]
             try:
@@ -2932,7 +2984,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             if resc is not None:
                 owned = resc.owned()  # before finished(): a chunk listed in between is in both
                 done |= resc.finished()
-                resc.seen(done)
+                resc.seen(done - parked)
                 needed = resc.needed()
                 flush()
                 if owned - done and not resc.pending():  # never expected: chunks nobody will write
@@ -3065,7 +3117,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                     reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks,
                                     done | resc.owned(), start, end, chunk_size, digests, seen, wait_line)
                             if gone:
-                                resc.seen(done)  # the rest is every chunk that is not local now
+                                resc.seen(done - parked)  # the rest is every chunk that is not local now
                             if resc.take(idx, rest=gone, more=run):
                                 # no copy has it: the live stitch rebuilds the stretch around it
                                 log.warning("chunk at %d is gone from every copy; rebuilding its stretch", off)
@@ -3076,6 +3128,11 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             continue  # the rebuild writes it: this fetch's error is no one's
                         if tor_usable():
                             tor_wait.add(idx)  # no rebuild for it: the torrent copy is the one left
+                            continue
+                        if (repair is not None and isinstance(e, ChunkMismatch)
+                                and (resc is None or not resc.owned()) and repair.park(off, e.data)):
+                            done.add(idx)
+                            parked.add(idx)  # not listed: players wait for it as for any chunk not there yet
                             continue
                         os.write(ffd, f"failed {off}\n".encode())
                     elif resc is not None and idx in resc.owned():
