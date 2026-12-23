@@ -45,6 +45,10 @@ CHUNK = 1 << 20
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
+class ReadStopped(Exception):
+    """The runner is stopping: a long read ends at its next block (a deferral, never a verdict)."""
+
+
 class AltMountError(Exception):
     pass
 
@@ -258,8 +262,8 @@ class WebDavReader:
         finally:
             conn.close()
 
-    def sha256_full(self, remote_path: str) -> str:
-        """Stream the whole file and return its SHA-256 hex digest."""
+    def sha256_full(self, remote_path: str, stop=None) -> str:
+        """Stream the whole file and return its SHA-256 hex digest. `stop()` true: ReadStopped."""
         conn, resp = self._http.open("GET", _quote_path(remote_path), self._headers())
         h = hashlib.sha256()
         got = 0
@@ -267,6 +271,8 @@ class WebDavReader:
             self._check(resp, ok=(200,))
             want = resp.getheader("Content-Length")
             while True:
+                if stop is not None and stop():
+                    raise ReadStopped()
                 b = resp.read(CHUNK)
                 if not b:
                     break

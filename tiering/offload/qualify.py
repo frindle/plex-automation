@@ -123,6 +123,10 @@ HOLE_MIN = 4096  # zeroed bytes in L, where the upload holds data, that make L t
 _ZEROS = b"\0" * (64 << 10)  # a run this long in the remote chunk, not in L: zero-filled
 
 
+class Stopping(Exception):
+    """The runner is stopping: a long local or remote read ends at its next chunk; the qualify is deferred."""
+
+
 @dataclass
 class QualifyResult:
     ok: bool
@@ -1227,11 +1231,13 @@ def nzb_problem(raw: bytes, local_size: int | None) -> str | None:
     return None
 
 
-def sha256_file(path: str) -> str:
+def sha256_file(path: str, stop=None) -> str:
     """SHA-256 of a file, from a fresh read of every byte."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
+            if stop is not None and stop():
+                raise Stopping()
             b = f.read(_READ)
             if not b:
                 break
@@ -1277,7 +1283,7 @@ def hole_in_l(want: bytes, theirs: bytes) -> bool:
 
 def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None = None,
                    rereads: int | None = None, workers: int | None = None,
-                   sleep=time.sleep, usenet=None, fault_pauses=None, only=None) -> dict:
+                   sleep=time.sleep, usenet=None, fault_pauses=None, only=None, halt=None) -> dict:
     """Compare the remote copy with ``lib_path`` byte for byte, by range reads.
 
     Range reads are how tierfs plays the file, so they are what has to be right. AltMount
@@ -1313,7 +1319,7 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
     ``usenet`` is what the upload said for it: "same", "differ" or None, and ``usenet_why``
     why it said nothing: the CannotTell reason, or "error").
     ``only``: the chunk offsets to compare (multiples of ``chunk``) instead of every chunk.
-    Read errors that outlast the rereads raise AltMountError.
+    Read errors that outlast the rereads raise AltMountError. ``halt()`` true: Stopping, never a verdict.
     """
     chunk = chunk or HASH_CHUNK
     rereads = HASH_REREADS if rereads is None else rereads
@@ -1366,6 +1372,8 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
         return False
 
     def one(fd, off):
+        if halt is not None and halt():
+            raise Stopping()
         if stop.is_set():
             return None
         n = min(chunk, local_size - off)
@@ -1483,7 +1491,7 @@ def par2_plan(usenet, lib_path: str, size: int):
     return {"kind": "par2-rar", "slice": None, "vols": vols, "descs": descs}
 
 
-def hash_local_par2(path: str, size: int, plan: dict):
+def hash_local_par2(path: str, size: int, plan: dict, stop=None):
     """One read of L: its sha256, and the proof against the PAR2 plan. Returns (sha256,
     verdict) with verdict "ok", "mismatch" (a plain upload's full MD5 or a slice MD5 differs)
     or a Par2Skip reason (a RAR volume with no description: the whole upload is read)."""
@@ -1494,6 +1502,8 @@ def hash_local_par2(path: str, size: int, plan: dict):
     pos = vi = 0
     with open(path, "rb") as f:
         while pos < size:
+            if stop is not None and stop():
+                raise Stopping()
             b = f.read(min(_READ, size - pos))
             if not b:
                 raise OSError("file shorter than its size")
@@ -1535,7 +1545,7 @@ def hash_local_par2(path: str, size: int, plan: dict):
 
 def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_secondary,
             archive_dir: str, clock=time.time, reads=None, uses_path=None,
-            par2: bool = True, full_read: bool = True) -> QualifyResult:
+            par2: bool = True, full_read: bool = True, stop=None) -> QualifyResult:
     """Run the five steps. Every call records an attempt for the row (so ``oldest_first``
     rotates it), whichever way it ends. ``reads`` (a ``bgreads.ReadCounter``): step 3's
     whole-file read takes one from it first and is not started when it is empty. ``par2``
@@ -1549,7 +1559,7 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
         res = _qualify(row, noted, laps=laps, subs=subs, reader=reader, importer=importer, indexers=indexers,
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
-                       par2=par2, full_read=full_read)
+                       par2=par2, full_read=full_read, stop=stop)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
         _log_timings(row, res, laps, subs)
@@ -1598,7 +1608,7 @@ def _drop_import(importer, remote, uses_path) -> None:
 def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, stat_primary,
              stat_secondary, archive_dir: str, clock=time.time, reads=None,
              uses_path=None, par2: bool = True, full_read: bool = True,
-             subs: dict | None = None) -> QualifyResult:
+             subs: dict | None = None, stop=None) -> QualifyResult:
     fields: dict = {}
     steps: dict = {}
     name = release_name_of(row)
@@ -2068,7 +2078,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             return fail("hash", "par2_unproven", path="full", why=why)
         if plan:
             try:
-                local, verdict = hash_local_par2(str(lib_path), local_size_of(lib_path), plan)
+                local, verdict = hash_local_par2(str(lib_path), local_size_of(lib_path), plan, stop)
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
             fields["sha256"] = local
@@ -2092,13 +2102,15 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             read[0] = max(0, local_size or 0)
         if local is None:
             try:
-                local = sha256_file(str(lib_path))
+                local = sha256_file(str(lib_path), stop)
             except OSError as e:
                 return fail("hash", "local_unreadable", error=type(e).__name__)
             fields["sha256"] = local
         cmp = compare_remote(reader, remote_path, str(lib_path), only=only,
                              chunk=PAR2_SAMPLE_CHUNK if only is not None else None,
-                             usenet=usenet.read if usenet else None)
+                             usenet=usenet.read if usenet else None, halt=stop)
+    except Stopping:  # nothing is struck or recorded: the runner defers the row
+        return fail("hash", "stopped")
     except _ERRORS as e:
         return fail("hash", "read_failed", error=type(e).__name__)
     finally:
