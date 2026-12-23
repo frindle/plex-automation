@@ -1668,3 +1668,37 @@ def test_a_failed_spool_decode_of_a_plain_gop_raises_and_is_no_extbrc_failure(tm
         _xb_gop(tmp_path, monkeypatch, _au(60), spool_fail=True)
     assert getattr(e.value.S, "xb_fail", 0) == 0 and e.value.S.extbrc
 
+
+@NEED_FF
+def test_a_plan_that_refuses_after_the_nal_plan_closes_the_replacements_file(tmp_path, monkeypatch):
+    orig, repl = _fixture(tmp_path, AVC_OG)
+    monkeypatch.setattr(st, "find_offset", lambda *a: 0.0)
+    monkeypatch.setattr(st, "video_align", lambda *a, **k: (0.0, 1.0))
+    data = orig.read_bytes()
+    m = m4.Mp4Layout(str(orig))
+    try:
+        lo, hi = m.offs[m.sync[0]], m.offs[m.sync[-1]]
+        a = SimpleNamespace(orig=str(orig), repl=str(repl), at=lo, to=hi, subs=_kept(tmp_path, data, m, lo, hi))
+    finally:
+        m.f.close()
+    f = io.BytesIO()
+    monkeypatch.setattr(st, "cpu_encode", lambda: False)  # the GPU path, with its gates and the encoder faked
+    monkeypatch.setattr(st, "hw_dec", lambda: ["-hwaccel", "qsv"])
+    monkeypatch.setattr(st, "_mkv_gpu_blocker", lambda vt, only_qsv=False: None)
+    monkeypatch.setattr(st, "gpu_video_filter", lambda v, pf: None)
+    monkeypatch.setattr(m4, "_gpu_gop_why", lambda *a, **k: None)
+    monkeypatch.setattr(m4, "_gop_why", lambda *a, **k: None)  # the recorded clip is open-GOP; only the order of steps matters here
+    monkeypatch.setattr(st, "junction_at_b", lambda *a: ([], [], [], None))
+    monkeypatch.setattr(m4, "_held_why", lambda *a: None)
+    monkeypatch.setattr(st, "donor_gpu_blocker", lambda rv: None)
+    monkeypatch.setattr(m4, "_donor_gpu_why", lambda rv: None)
+    monkeypatch.setattr(m4.shutil, "which", lambda n: "/usr/local/bin/qsvenc" if n == "qsvenc" else None)
+    monkeypatch.setattr(m4, "EXTBRC", "auto")
+    monkeypatch.setattr(m4, "_nal_plan", lambda *x: (SimpleNamespace(lay=SimpleNamespace(f=f)), None))
+
+    def refuse(*x):
+        raise st.Refuse("a later step refuses")
+    monkeypatch.setattr(st, "pick_ps_ids", refuse)
+    with pytest.raises(st.Refuse, match="a later step refuses"):
+        m4.plan(a, {}, str(tmp_path / "w"))
+    assert f.closed

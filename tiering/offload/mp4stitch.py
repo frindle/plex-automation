@@ -1773,22 +1773,27 @@ def _plan(orig, a, rep, work):
         nal, why = _nal_plan(repl, rv, v, vfr, vt, cA, voff, rep)
         if not nal:
             rep["extbrc_why"] = "spool: " + why
-    daud = mp4audio.donor_streams(orig.atracks, rstreams) if kept.hashes else {}
-    for t in orig.atracks.values():  # sound of codecs mp4audio makes was punched with a hash each
-        i0, i1 = bisect.bisect_left(t["offs"], a.at), bisect.bisect_left(t["offs"], a.to)
-        i = next((i for i in range(i0, i1) if t["offs"][i] in kept.hashes), None)  # HE-AAC leaves samples under fdkaac's floor local
-        if i is not None:
-            t["clk"] = mp4audio.audio_clock(src, t, i)
-    return SimpleNamespace(
-        donor_audio=daud, voff_a=off, src=src, odur=orig.duration / ts + clk,
-        mp4=True, gpu=gpu, qsv=qsv, extbrc=bool(qsv) and EXTBRC != "off" and (EXTBRC == "on" or (codec == AVC and pf == "yuv420p")), floor51={}, nal=nal, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
-        gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
-        chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
-        preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, meta=meta, rpus=rpus,
-        pad=_share_pad(of, vt["w"], vt["h"]) if share_x else None,
-        share_ref=next((int(p[4:]) for p in share_x if p.startswith("ref=")), None),
-        pid=sx.pick_ps_ids(codec, ps), qp_seed={}, qp_model={}, pilot=False, lock=threading.Lock(), placed_v=[],
-        strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": loses}})
+    try:  # a refusal from here on must not leave the replacement's file open (release only closes what reached S)
+        daud = mp4audio.donor_streams(orig.atracks, rstreams) if kept.hashes else {}
+        for t in orig.atracks.values():  # sound of codecs mp4audio makes was punched with a hash each
+            i0, i1 = bisect.bisect_left(t["offs"], a.at), bisect.bisect_left(t["offs"], a.to)
+            i = next((i for i in range(i0, i1) if t["offs"][i] in kept.hashes), None)  # HE-AAC leaves samples under fdkaac's floor local
+            if i is not None:
+                t["clk"] = mp4audio.audio_clock(src, t, i)
+        return SimpleNamespace(
+            donor_audio=daud, voff_a=off, src=src, odur=orig.duration / ts + clk,
+            mp4=True, gpu=gpu, qsv=qsv, extbrc=bool(qsv) and EXTBRC != "off" and (EXTBRC == "on" or (codec == AVC and pf == "yuv420p")), floor51={}, nal=nal, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
+            gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
+            chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
+            preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, meta=meta, rpus=rpus,
+            pad=_share_pad(of, vt["w"], vt["h"]) if share_x else None,
+            share_ref=next((int(p[4:]) for p in share_x if p.startswith("ref=")), None),
+            pid=sx.pick_ps_ids(codec, ps), qp_seed={}, qp_model={}, pilot=False, lock=threading.Lock(), placed_v=[],
+            strat={vtn: {"track": vtn, "type": "video", "codec": codec, "strategy": "encode", "notes": [], "loses": loses}})
+    except BaseException:
+        if nal:
+            nal.lay.f.close()
+        raise
 
 
 def _runs(S, gs):
