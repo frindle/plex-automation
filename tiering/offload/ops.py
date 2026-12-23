@@ -1595,6 +1595,7 @@ def _env_s(name: str, default: float) -> float:
 
 def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=None, want=None,
              urgent=None, pause=None, rescue=None, torrent=None) -> Result:
+    t_promote = time.monotonic()
     row = st.get(db, id)
     if row is None:
         return Result(False, None, 0, "unknown id")
@@ -1731,7 +1732,9 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         if fill_has_failed(fpath):
             _drop_failed_lines(fpath)
         # the stub's own head and tail must match the manifest before a whole-file fill is spent
+        t_ends = time.monotonic()
         bad = _stub_ends_problem(stub, man, size, livestitch.undo(stub, id))
+        log.info("promote of %s: head/tail check %.1f s", id[:8], time.monotonic() - t_ends)
         if bad:
             res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step)
             if res is not None:
@@ -1746,6 +1749,7 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         if todo and du.free < todo * chunk_size + min(RESTORE_SPACE_MARGIN, du.total // 100):
             return _stall_players(db, id, fpath, head_len, "promote_disk_full",
                                   "not enough free space beside the stub to fill the middle", step)
+        log.info("promote of %s: %.1f s from start to the fill", id[:8], time.monotonic() - t_promote)
         try:
             _fill_middle(reader, row, stub, lib, chunk_size, chunk_digests, fpath, want, _retry_budget(),
                          urgent, pause, rescue, gone_known=_articles_gone(db, id, row), torrent=torrent)

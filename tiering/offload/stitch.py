@@ -28,6 +28,7 @@ import bisect
 import glob
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -48,6 +49,8 @@ from operator import mul
 from types import SimpleNamespace
 
 from . import audunits
+
+log = logging.getLogger("tiering.stitch")
 
 NS = 1_000_000_000
 CUE_HOLE_MAX_S = 60      # widest stretch the video cues may skip before a file is held local
@@ -5552,6 +5555,7 @@ def plan(a, rep, work):
     def lap(name):  # seconds per plan step, for the live rebuild's log (f3: 17 s planned with no breakdown)
         t_lap.append(time.monotonic())
         laps[name] = round(t_lap[-1] - t_lap[-2], 1)
+        log.info("plan lap %s %.1f s", name, laps[name])
     lap("layout")
     ostreams = ffprobe_json(src, "-show_streams").get("streams", [])
     lap("probe_orig")

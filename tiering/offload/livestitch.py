@@ -964,7 +964,8 @@ class Rescue:
         need = (self._middle_chunks(nb[0], A) | self._middle_chunks(B, nb[1])) - interior
         return {"dead": set(), "A": A, "B": B, "nb": nb, "interior": interior, "need": need,
                 "chunks": set(self._chunks(A, B)), "late": set(), "state": "wait", "t": (ta, tb), "undo": [],
-                "seq": 0, "edges": [], "born": time.monotonic()}
+                "seq": 0, "edges": [], "born": time.monotonic(), "need0": len(need),
+                "need_missing0": len(need - self._local)}
 
     @staticmethod
     def _tied(new, x) -> bool:
@@ -1013,6 +1014,10 @@ class Rescue:
                     if job is None:
                         self._cv.wait(1.0)
                         continue
+                    if not job.get("need_logged"):  # the wait for `need` is one of the live rebuild's unknowns
+                        job["need_logged"] = True
+                        log.info("live stitch of %s: stretch ready: need %d chunks, %d missing when taken, %.1f s after taken",
+                                 self.id[:8], job.get("need0", -1), job.get("need_missing0", -1), time.monotonic() - job.get("born", time.monotonic()))
                     if job["state"] == "wait":
                         job["state"] = "planning"  # take() widens it no more
                 try:
@@ -1163,7 +1168,9 @@ class Rescue:
                     done = len(S.chunks) - len(todo) - 1
                     log.info("live stitch of %s: %d of %d pieces built, %.0f s of %.0f s in %.0f s of work%s", self.id[:8],
                              done, len(S.chunks), S.gap_s * done / len(S.chunks), S.gap_s, t_log - t0, _gop_text(gop, getattr(S, "fr_r", 24)))
+                t_p, enc0 = time.monotonic(), (getattr(S, "clock", None) or {}).get("enc_wall", 0.0)
                 pos, blob, per = self._build_piece(S, c, enc)
+                t_b = time.monotonic()
                 for r in per if isinstance(per, list) else ():
                     if isinstance(r, dict) and "passes" in r and "wall_s" in r:
                         for k, v in (("gops", 1), ("passes", r["passes"]), ("gop_s", r["wall_s"]), ("dec_s", r.get("dec_s", 0)),
@@ -1176,7 +1183,11 @@ class Rescue:
                     os.fdatasync(fd)
                     written.append((pos, pos + len(blob)))
                     built[c] = (pos, len(blob))
+                    t_w = time.monotonic()
                     self._list(job, written)  # the bytes are on disk: now the chunks they complete
+                log.info("live stitch of %s: piece %d: build %.1f s (encodes %.1f s), write+list %.1f s (list %.1f s), %.1f s, %d bytes",
+                         self.id[:8], c, t_b - t_p, (getattr(S, "clock", None) or {}).get("enc_wall", 0.0) - enc0,
+                         time.monotonic() - t_b, time.monotonic() - t_w, time.monotonic() - t_p, len(blob))
                 index += _index(S, blob, pos)
             # 4. what changes outside the stretch: the picture at B, the cues
             index.sort()
