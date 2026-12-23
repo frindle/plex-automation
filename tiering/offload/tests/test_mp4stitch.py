@@ -1356,7 +1356,7 @@ def test_the_progress_line_gives_seconds_and_passes_a_gop():
 SLOTS = (300, 220, 160, 100, 80, 220, 160)  # decode order; types I P B b b P B, ranks 0 4 2 1 3 6 5
 
 
-def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fail=None, model=None, cap=lambda k: 51, calls=None, spool_fail=False):
+def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fail=None, model=None, cap=lambda k: 51, calls=None, spool_fail=False, spools=None):
     """a GOP of seven frames through a fake qsvenc; au_at(qp, j, type) is the access unit it would code (None: exactly the budget). With
     extbrc the fake raises a frame's QP until it fits the 5th column, to cap(call number) at most. Returns (out, report, calls, S)"""
     ranks = [0, 4, 2, 1, 3, 6, 5]
@@ -1379,6 +1379,11 @@ def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fa
         rows = [x.split() for x in open(enc[0])]
         x = len(rows[0]) == 5
         calls.append((rows, enc[2:]))
+        if spools is not None:  # the spool's size at the moment qsvenc runs
+            src = next((a[4:] for a in enc if a.startswith("src=")), None)  # none on a nal= pass
+            spools.append(None if src is None else os.path.getsize(src) if src != "-" else -1)
+        if x and fail and fail(len(calls)):
+            raise st.ToolError("qsvenc exited 1")
         fr = []
         with open(enc[1], "wb") as f:
             for j, row in enumerate(rows):
@@ -1650,10 +1655,12 @@ def test_a_gop_nal_cannot_cut_takes_the_spool_with_no_nal_argument(tmp_path, mon
 def test_a_nal_gop_needing_a_second_pass_without_extbrc_continuation_goes_on_from_the_spool(tmp_path, monkeypatch):
     monkeypatch.setattr(m4, "XB_CONT", 0)
     monkeypatch.setattr(m4, "_cut_nal", lambda S, g, path: (open(path, "wb").write(b"x"), (path, 1, 9))[1])
+    spools = []
     out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: 70 if q >= 51 or j != 1 else 400, nal=SimpleNamespace(lock=threading.Lock()),
-                                 cap=lambda k: 30 if k == 1 else 51)
+                                 cap=lambda k: 30 if k == 1 else 51, spools=spools)
     assert len(calls) >= 2 and "npic=9" in calls[0][1] and calls[1][1][0].startswith("src=") and not any(a.startswith("nal=") for a in calls[1][1])
     assert rep["frozen"] == 0 and getattr(S, "xb_fail", 0) == 0
+    assert spools[1] > 0  # a spool was decoded for the pass, not src=-
 
 
 def test_a_failed_spool_decode_of_a_plain_gop_raises_and_is_no_extbrc_failure(tmp_path, monkeypatch):
