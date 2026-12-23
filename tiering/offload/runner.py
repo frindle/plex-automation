@@ -1424,7 +1424,8 @@ class Runner:
         return self._db
 
     def _night_file(self):
-        return self.cfg.db + ".night.json"
+        # a test job's one-shot pass has its own window: it must not overwrite the main runner's record
+        return os.environ.get("TIERING_NIGHT_FILE") or self.cfg.db + ".night.json"
 
     def _load_night(self):
         try:
@@ -5716,6 +5717,8 @@ def main(argv=None, env=None, deps=None) -> int:
         return 1
     try:
         log.info("runner starting (%s)", "APPLY" if cfg.apply else "dry run")
+        if os.environ.get("TIERING_NIGHT_FILE"):
+            log.info("night record file from TIERING_NIGHT_FILE: %s", os.environ["TIERING_NIGHT_FILE"])
         alerting.log_reach(env if env is not None else os.environ)
         try:
             deps = deps or load_deps(cfg)

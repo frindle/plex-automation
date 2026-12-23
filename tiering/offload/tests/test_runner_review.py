@@ -671,3 +671,15 @@ def test_f26_resume_hashes_skips_a_row_not_linked_yet(w):
     w.runner._resume_hashes()
     w.runner.join()
     assert started == ["n"]
+
+
+def test_night_file_env_keeps_a_one_shot_pass_off_the_default_file(w, monkeypatch, tmp_path):
+    default = w.runner._night_file()
+    other = str(tmp_path / "test-night.json")
+    monkeypatch.setenv("TIERING_NIGHT_FILE", other)
+    assert w.runner._night_file() == other
+    w.row("m", 1, w.movie(1), "whole")
+    w.run()
+    assert os.path.exists(other) and not os.path.exists(default)
+    monkeypatch.delenv("TIERING_NIGHT_FILE")
+    assert w.runner._night_file() == default
