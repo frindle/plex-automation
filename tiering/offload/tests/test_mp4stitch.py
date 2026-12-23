@@ -1356,3 +1356,163 @@ def test_the_progress_line_gives_seconds_and_passes_a_gop():
     assert ls._gop_text({"gops": 0}, 24) == ""
     t = ls._gop_text({"gops": 4, "passes": 6, "gop_s": 40.0, "dec_s": 12.0, "enc_s": 24.0, "frames": 320}, Fraction(24))
     assert "10.0 s each" in t and "1.5 passes" in t and "0.3x" in t
+
+
+# ---- ExtBRC (qsvenc extbrc=1: one pass fits each frame to the budget in the list's 5th column) and the frozen-frame rules
+
+SLOTS = (300, 220, 160, 100, 80, 220, 160)  # decode order; types I P B b b P B, ranks 0 4 2 1 3 6 5
+
+
+def _xb_gop(tmp_path, monkeypatch, au_at, sizes=SLOTS, extbrc=True, nal=None, fail=None, model=None, cap=lambda k: 51, calls=None):
+    """a GOP of seven frames through a fake qsvenc; au_at(qp, j, type) is the access unit it would code (None: exactly the budget). With
+    extbrc the fake raises a frame's QP until it fits the 5th column, to cap(call number) at most. Returns (out, report, calls, S)"""
+    import threading
+    ranks = [0, 4, 2, 1, 3, 6, 5]
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=list(sizes), timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 2, "h": 2}, orig_ps=[], pid=None, share_x=[],
+                        keep_ps=b"", gpu=True, qsv=(3, 2), extbrc=extbrc, nal=nal, qp_model=model or {})
+    calls = [] if calls is None else calls
+    monkeypatch.setattr(m4, "REFINE_X", 1e-6)
+    monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
+    monkeypatch.setattr(m4, "_spool", lambda dec, raw, nf, fsz, err: open(raw, "wb").write(b"x"))
+    monkeypatch.setattr(m4, "_qsvenc_cmd", lambda S, lst, es, bf, reorder, raw, fps: [lst, es, "src=" + raw])
+    monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: None)
+
+    def run_one(enc, err):
+        rows = [x.split() for x in open(enc[0])]
+        x = len(rows[0]) == 5
+        calls.append((rows, enc[2:]))
+        if x and fail and fail(len(calls)):
+            raise st.ToolError("qsvenc exited 1")
+        fr = []
+        with open(enc[1], "wb") as f:
+            for j, row in enumerate(rows):
+                t, q = row[1], int(row[2])
+                size = au_at(q, j, t)
+                if size is None:
+                    size = int(row[4])
+                while x and size > int(row[4]) and q < cap(len(calls)):
+                    q += 1
+                    size = au_at(q, j, t)
+                f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * (size - 6))
+                fr.append("%d %d %d 0 %d\n" % (j, size, q, int(x and size > int(row[4]))))
+        if x:
+            open(enc[1] + ".fr", "w").writelines(fr)
+    monkeypatch.setattr(m4, "_run_one", run_one)
+    out, rep = m4._encode_gop(S, 0)
+    assert [len(b) for b in out] == list(sizes)
+    return out, rep, calls, S
+
+
+def _au(base):
+    return lambda q, j, t: max(70, round(base * 2 ** ((26 - q) / 6)))
+
+
+def test_qsvenc_x_adds_extbrc_and_nal_in_place_of_src(monkeypatch):
+    monkeypatch.setattr(m4, "XB_FILL", 0.9)
+    S = SimpleNamespace(v={"w": 2, "h": 2})
+    cmd = m4._qsvenc_x(S, ["l", "o", "src=raw", "w=2"])
+    assert cmd[:4] == ["l", "o", "src=raw", "w=2"] and "extbrc=1" in cmd and "fill=0.9" in cmd and "trellis=0" in cmd and "tu=4" in cmd
+    cmd = m4._qsvenc_x(S, ["l", "o", "src=raw", "w=2"], "x.nal", 61)
+    assert "src=raw" not in cmd and cmd[-2:] == ["nal=x.nal", "npic=61"] and "extbrc=1" in cmd
+
+
+def test_extbrc_gop_codes_the_budget_in_one_call_and_the_budget_leaves_room_for_the_sample(tmp_path, monkeypatch):
+    # the fake codes exactly the budget it is given: the sample (length prefix, PPS id byte, the first one's sets) must still fit its slot
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: None)
+    assert len(calls) == 1 and rep["passes"] == 1 and rep["extbrc"] == 1
+    assert all(len(r) == 5 for r in calls[0][0]) and "extbrc=1" in calls[0][1]
+    for j, r in enumerate(calls[0][0]):
+        assert int(r[4]) == SLOTS[j] - m4.FILL_MIN[m4.AVC] - 3 - (2 if j == 0 else 0)
+
+
+def test_extbrc_gop_in_one_call_when_every_frame_fits(tmp_path, monkeypatch):
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60))
+    assert len(calls) == 1 and rep["frozen"] == 0 and S.extbrc
+
+
+def test_a_frame_over_at_qp_51_goes_to_the_freeze_rules(tmp_path, monkeypatch):
+    # the P frame in slot 220 cannot be coded under 400 bytes at any QP; the rest fit
+    calls = []  # the frame's picture is the anchor's once frozen: small again after the passes the freeze rules take
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: 400 if j == 1 and len(calls) < 4 else 70, calls=calls)
+    assert rep["passes"] > 1 and rep["frozen"] >= 1
+
+
+def test_a_failing_extbrc_call_takes_the_gop_on_at_plain_qp_and_three_fails_turn_it_off(tmp_path, monkeypatch):
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60), fail=lambda k: True)
+    assert rep["extbrc"] == 0 and S.extbrc and S.xb_fail == 1 and "exited 1" in S.extbrc_why
+    assert len(calls[-1][0][0]) == 4  # the pass that fitted it had no budget column
+    S.xb_fail = m4.XB_FAILS - 1
+    m4._encode_gop(S, 0)
+    assert S.xb_fail == m4.XB_FAILS and not S.extbrc
+
+
+def test_extbrc_off_runs_plain_cqp(tmp_path, monkeypatch):
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60), extbrc=False)
+    assert rep["extbrc"] == 0 and all(len(c[0][0]) == 4 for c in calls)
+
+
+def test_continuation_passes_seed_with_the_qps_extbrc_ended_on_and_keep_fitting_frames(tmp_path, monkeypatch):
+    # call 1 stops raising at QP 30 and leaves the P frame over; call 2 goes on from the QPs call 1 ended on
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: 70 if q >= 51 or j != 1 else 400, cap=lambda k: 30 if k == 1 else 51)
+    assert len(calls) == 2 and rep["extbrc"] == 1 and rep["frozen"] == 0
+    assert int(calls[1][0][1][2]) >= 30 and int(calls[1][0][0][2]) <= 30 + 1 and len(calls[1][0][0]) == 5
+
+
+def test_read_fr_refuses_a_short_or_misnumbered_sidecar(tmp_path):
+    p = str(tmp_path / "a.fr")
+    open(p, "w").write("# header\n0 100 30 0 0\n1 90 31 2 0\n")
+    assert m4._read_fr(p, 2) == [(100, 30, 0, 0), (90, 31, 2, 0)]
+    for body in ("0 100 30 0 0\n", "1 100 30 0 0\n0 1 1 1 1\n", "0 100 30 0\n1 1 1 1\n", "x\n"):
+        open(p, "w").write(body)
+        with pytest.raises(st.ToolError):
+            m4._read_fr(p, 2)
+    with pytest.raises(st.ToolError):
+        m4._read_fr(str(tmp_path / "none.fr"), 2)
+
+
+def _floor_au(q, j, t):
+    return round(10 * 2 ** ((51 - q) / 6))  # 10 bytes at QP 51, doubling every 6 QP lower
+
+
+def test_a_tiny_slot_is_seeded_at_qp_51_and_no_other_slot_is(tmp_path, monkeypatch):
+    # the 28 and 29 byte slots (ranks 3 and 5 here: j 3 and 4) leave 22 and 23 bytes: under three floors of 8
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _floor_au, sizes=(300, 220, 160, 28, 29, 220, 160), extbrc=False)
+    q = {int(r[0]): int(r[2]) for r in calls[0][0]}
+    assert q[1] == q[3] == 51 and q[0] < 51 and q[4] < 51 and q[2] < 51
+
+
+def test_an_over_tiny_frame_jumps_to_qp_51_in_one_step(tmp_path, monkeypatch):
+    # rank 3's slot (33) is no tiny one next to the default floor, but the 51 pass of rank 1 (slot 28) shows the floor is 15 bytes: the next
+    # pass has rank 3 at 51, not a step up
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _floor_au, sizes=(300, 220, 160, 28, 33, 220, 160), extbrc=False)
+    assert {int(r[0]): int(r[2]) for r in calls[0][0]}[3] < 51
+    assert {int(r[0]): int(r[2]) for r in calls[1][0]}[3] == 51 and rep["frozen"] == 0
+
+
+def test_a_frame_is_never_frozen_before_it_was_tried_at_qp_51(tmp_path, monkeypatch):
+    # the P frame fits at 51 only; the old passes ran out below it and froze the frame
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, lambda q, j, t: 70 if q >= 51 or j != 1 else 1000, extbrc=False)
+    assert rep["frozen"] == 0 and {int(r[0]): int(r[2]) for r in calls[-1][0]}[4] == 51
+
+
+def test_the_spool_path_runs_extbrc_with_src_and_no_nal(tmp_path, monkeypatch):
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60))
+    args = calls[0][1]
+    assert args[0].startswith("src=") and not any(a.startswith("nal=") for a in args) and rep["nal"] == 0 and rep["extbrc"] == 1
+
+
+def test_a_nal_gop_asks_for_the_picture_count_and_a_failure_falls_back_to_the_spool(tmp_path, monkeypatch):
+    import threading
+    cut = []
+    monkeypatch.setattr(m4, "_cut_nal", lambda S, g, path: (cut.append(path), open(path, "wb").write(b"x"), (path, 1, 9))[2])
+    out, rep, calls, S = _xb_gop(tmp_path, monkeypatch, _au(60), nal=SimpleNamespace(lock=threading.Lock()), fail=lambda k: k == 1)
+    assert any(a == "nal=" + cut[0] for a in calls[0][1]) and "npic=9" in calls[0][1] and not any(a.startswith("src=") for a in calls[0][1])
+    assert not any(a.startswith("nal=") for a in calls[-1][1]) and rep["nal"] == 0 and rep["extbrc"] == 1
+    assert S.extbrc and getattr(S, "xb_fail", 0) == 0  # a nal= failure is not an ExtBRC failure
+
+
+def test_runs_are_singletons_with_a_nal_source():
+    S = SimpleNamespace(qsv=(3, 2), vfr=False, nal=object())
+    assert m4._runs(S, [0, 1, 2]) == [[0], [1], [2]]

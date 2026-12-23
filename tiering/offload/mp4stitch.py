@@ -1313,7 +1313,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     qpf, es = base + ".qp", base + (".hevc" if codec == HEVC else ".264")
     bf, bps = _longest_run(ty), 2 if S.v["pix_fmt"] == "yuv420p10le" else 1
     gpu, qsv = S.gpu, getattr(S, "qsv", None)  # qsv: qsvenc's (bf, reorder) for the stretch
-    fsz0 = S.v["w"] * S.v["h"] * 3 // 2 * bps
+    fsz0 = S.v.get("w", 0) * S.v.get("h", 0) * 3 // 2 * bps
     pyr = _qsv_mode(n, bf, [rank[i] for i in D]) if gpu and not qsv else None
     if gpu and not qsv and pyr is None:
         raise sx.ToolError("a frame order Quick Sync cannot make")  # the gate refuses these files: not reached
