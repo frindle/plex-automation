@@ -48,7 +48,7 @@ def _hevc_gop(tmp_path, monkeypatch, model=None, fail=None, size=lambda q, j, t:
     def run_one(enc, err):
         rows = [x.split() for x in open(enc[0])]
         calls.append(rows)
-        if len(rows[0]) == 5 and fail:
+        if len(rows[0]) == 5 and fail and (fail is True or sum(len(c[0]) == 5 for c in calls) > fail):  # fail: always, or after that many ExtBRC calls
             raise st.ToolError("qsvenc exited 1")
         with open(enc[1], "wb") as f:
             for j, row in enumerate(rows):
@@ -87,6 +87,13 @@ def test_the_plain_qp_fallback_after_an_extbrc_failure_does_not_start_at_the_ext
     rep, calls, S = _hevc_gop(tmp_path, monkeypatch, fail=True)
     plain = [c for c in calls if len(c[0]) == 4]
     assert plain and m4.XB_HEVC_QPMIN not in {int(r[2]) for r in plain[0]}
+
+
+def test_the_plain_qp_fallback_after_a_later_extbrc_pass_fails_keeps_the_qps_the_earlier_pass_fitted(tmp_path, monkeypatch):
+    rep, calls, S = _hevc_gop(tmp_path, monkeypatch, fail=1, size=lambda q, j, t: 400 if q == m4.XB_HEVC_QPMIN else 70)  # pass 0 runs over at the floor and fits, pass 1 fails
+    plain = [c for c in calls if len(c[0]) == 4]
+    q = lambda c: [r[2] for r in c]
+    assert plain and q(plain[0]) == q(calls[1]) != q(calls[0])  # the failed pass 1 ran on the table pass 0 fitted: plain CQP goes on from it
 
 
 @pytest.mark.parametrize("codec,pf,want", [(m4.AVC, "yuv420p", True), (m4.HEVC, "yuv420p10le", True), (m4.HEVC, "yuv420p", False), (m4.AVC, "yuv420p10le", False)])
