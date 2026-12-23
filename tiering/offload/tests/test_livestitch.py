@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import urllib.request
+from collections import Counter
 from types import SimpleNamespace
 
 import blake3
@@ -1869,6 +1870,7 @@ def test_a_gone_release_is_told_by_one_read_of_a_few_chunks_and_rebuilt_as_one_s
     assert big.read_lib() == big.data[:lo] + b"\x5a" * (hi - lo) + big.data[hi:]
     # chunk 0 went through its re-reads; the chunks after it were read once each, by the probe alone
     assert set(o for o, _n in reader.calls if lo < o < hi) == set(_probes(fake))  # the run reads some of them too
+    assert max(Counter(o for o, _n in reader.calls if lo < o < hi).values()) <= 2  # no chunk read more than twice
 
 
 def test_one_gone_chunk_of_a_release_that_is_still_there_is_rebuilt_alone(big):
@@ -1883,6 +1885,35 @@ def test_one_gone_chunk_of_a_release_that_is_still_there_is_rebuilt_alone(big):
     # the probe's reads, then the fill's own of every chunk after the dead one
     end = fake.row["size"] - fake.row["tail_len"]
     assert set(o for o, _n in reader.calls if lo < o < end) == set(_probes(fake)) | {lo + k * fake.cs for k in range(1, 8)}
+    assert max(Counter(o for o, _n in reader.calls if lo < o < end).values()) <= 3  # probe, run and fill read a chunk once each
+
+
+def test_a_gone_release_found_by_another_chunks_search_is_taken_without_a_probe_of_its_own(big, monkeypatch):
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "2")
+    monkeypatch.setattr(ops, "MISMATCH_PAUSES", (0.0, 0.0, 0.0))
+    probed = []
+    monkeypatch.setattr(ops, "_probe_gone", lambda *a, **kw: probed.append(1) or True)
+    monkeypatch.setattr(ops, "_search", lambda *a, **kw: (True, set()))
+    row = st.get(big.db, ID)
+    seen = []
+
+    class TwoChunks(FakeReader):
+        def read_range(self, remote_path, offset, length):
+            self.calls.append((offset, length))
+            k = (offset - row["head_len"]) // (4 * MIB)
+            if k == 1 and k not in seen:
+                seen.append(k)  # chunk 1 reads wrong first, so the search starts at it, then its re-reads are slow
+                return bytes(length)
+            if k in (0, 1):
+                time.sleep(0.2 if k == 0 else 0.6)
+                return bytes(length)
+            return super().read_range(remote_path, offset, length)
+
+    reader = TwoChunks(big.data)
+    fake = RestRescue()
+    r = big.promote(reader, urgent=lambda: True, rescue=fake)
+    assert r.ok, r
+    assert not probed  # chunk 0's handler took the search of chunk 1: no 15 to 45 s probe of its own
 
 
 class SpanReader(FakeReader):

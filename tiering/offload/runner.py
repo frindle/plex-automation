@@ -1580,7 +1580,7 @@ class Runner:
         if not self.history_ok:
             return "the Plex play history looks wiped or truncated"
         # a test row's promote (its test plays and watches it) never holds the night's demotes
-        if promotes_planned or any(not _test_row(i) for i in (*self.promote_todo, *self.promote_running)):
+        if promotes_planned or any(not (self.test_marked.get(i, {}).get("row") or _test_row(i)) for i in (*self.promote_todo, *self.promote_running)):
             return "a promote is pending"
         if n["bytes"] + (self._reserved(own) if others else 0) >= self.cfg.demote_bytes_per_night:
             return "the night's byte cap is reached"

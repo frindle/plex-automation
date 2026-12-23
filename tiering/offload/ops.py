@@ -2499,17 +2499,22 @@ def _probe_gone(reader, paths, picks, start, end, chunk_size, digests, tick=None
     return gone
 
 
-def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, busy=()) -> tuple:
+def _search(reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, seen, busy=(), abort=None) -> tuple:
     """(gone, run) of a gone chunk idx: _probe_gone and _dead_run read at the same time, not one after
     the other. The probe's verdict comes from its own picks only (a run read never feeds its counts);
     each keeps its own verdicts, merged into `seen` after. `busy`: chunks being fetched, left out of the
     probe's picks but not a run's end. A gone release has no run (as in the sequential path)."""
     run_seen, probe_seen = {}, {}
+
+    def tick():
+        if abort is not None and abort.is_set():
+            raise InterruptedError("the promote ended")  # stops both reads between rounds
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="promote-search")
     try:
-        fut = pool.submit(_dead_run, reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, run_seen)
+        fut = pool.submit(_dead_run, reader, paths, idx, n_chunks, skip, start, end, chunk_size, digests, run_seen,
+                          tick)
         gone = _probe_gone(reader, paths, _probe_picks(idx, n_chunks, skip | set(busy)), start, end, chunk_size,
-                           digests, None, probe_seen)
+                           digests, tick, probe_seen)
         run = fut.result()
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -2821,7 +2826,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                     if warm is not None:
                         warm()  # returns at once: the pick runs in the rescue's thread
                 if (wrong_n[idx] == WARM_AT and hot_now and resc is not None and sx is not None and not gone
-                        and _mono() >= probe_after):
+                        and _mono() >= probe_after and idx not in resc.owned()):
                     start_search(idx)  # probe and run read now, while this chunk's re-read is out
                 # a player waits, or beside a stretch being rebuilt, or a run of wrong reads that is: one re-read, not the ladder
                 return gone_known or hot_now or (resc is not None and resc.active() and (
@@ -2843,24 +2848,32 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 skip = set(done) | resc.owned()
                 search.update(idx=idx, fut=sx.submit(
                     _search, reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks, skip, start,
-                    end, chunk_size, digests, seen, set(busy.values())))
+                    end, chunk_size, digests, seen, set(busy.values()), abort))
 
         def take_search(idx):
-            """(gone, run) of the search for chunk idx (or whose run holds it), waited for; else None"""
+            """(gone, run) of the search for chunk idx (or a gone release's, or whose run holds it), waited for; else None"""
             if not search:
                 return None
             fut, until = search["fut"], _mono() + PROBE_S * PROBE_BLIND_X + RUN_S
+            if not fut.done() and search["idx"] != idx:
+                return None  # another chunk's search: not waited for, this one probes itself
             while not fut.done() and _mono() < until:
                 _wait_futures([fut], timeout=min(1.0, max(0.1, until - _mono())))
                 wait_line()
-            if not fut.done() or fut.exception() is not None:
+            if not fut.done():
+                return None
+            if fut.exception() is not None:
+                log.warning("promote search failed: %r", fut.exception())
+                with slock:
+                    search.clear()  # else no search starts again for this chunk
                 return None
             gone_, run_ = fut.result()
-            if search["idx"] != idx and idx not in run_:
+            if not gone_ and search["idx"] != idx and idx not in run_:
                 return None
+            other = search["idx"]
             with slock:
                 search.clear()
-            return gone_, run_
+            return gone_, run_ | {other} if other != idx else run_
 
         def flush():
             # A chunk goes into the fill file once the chunks through the next video cue are verified:

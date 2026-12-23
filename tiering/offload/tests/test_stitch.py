@@ -3300,3 +3300,10 @@ def test_an_in_band_set_that_differs_from_codec_private_beyond_the_hrd_refuses(m
     with pytest.raises(st.ToolError, match="in-band SPS differs"):
         _run_encodes(monkeypatch, HEVC, [(cp, [inband + [_IDR]])], _hevc_S())
     _run_encodes(monkeypatch, HEVC, [(cp, [[_VPS, _hevc_sps_x265(vui=_hevc_vui(3), poc=4), _PPS, _IDR]])], _hevc_S())  # HRD only: fine
+
+
+def test_extra_video_takes_plain_chunks_not_the_live_ramp():
+    # it encodes the whole stretch before the first piece exists: ramp pieces would only add encodes
+    import inspect
+    src = inspect.getsource(st.extra_video)
+    assert "ramp" not in src.replace("# no ramp:", "") and "CHUNK_S)" in src
