@@ -1917,6 +1917,127 @@ def test_a_gone_release_found_by_another_chunks_search_is_taken_without_a_probe_
     assert not probed  # chunk 0's handler took the search of chunk 1: no 15 to 45 s probe of its own
 
 
+class TwoChunksReader(FakeReader):
+    """chunk 1 reads wrong first (the search starts at it), then chunks 0 and 1 read wrong, 0 sooner"""
+
+    def __init__(self, data, row):
+        super().__init__(data)
+        self.row, self.first = row, True
+
+    def read_range(self, remote_path, offset, length):
+        self.calls.append((offset, length))
+        k = (offset - self.row["head_len"]) // (4 * MIB)
+        if k == 1 and self.first:
+            self.first = False
+            return bytes(length)
+        if k in (0, 1):
+            time.sleep(0.2 if k == 0 else 0.6)
+            return bytes(length)
+        return super().read_range(remote_path, offset, length)
+
+
+class GrowRescue(RestRescue):
+    """A RestRescue that owns every chunk it is given, each take's run too, in one stretch written again at
+    the next tick: the live stitch's take never answers yes for a chunk it then neither owns nor lists (a
+    RestRescue's second take does, and the fill fetches that chunk again and again)"""
+
+    def take(self, idx, rest=False, more=()):
+        self.takes.append((idx, rest))
+        self.chunks = getattr(self, "chunks", set()) | (set(range(idx, self.n)) if rest else {idx, *more})
+        self.taken, self.wrote = min(self.chunks), False
+        return True
+
+    def _mine(self):
+        return set(getattr(self, "chunks", ()))
+
+    def span(self):
+        lo = self.row["head_len"] + min(self.chunks) * self.cs
+        return lo, min(self.row["head_len"] + (max(self.chunks) + 1) * self.cs, self.row["size"] - self.row["tail_len"])
+
+
+def _neighbour_run(big, monkeypatch, searching, run_max=None):
+    """chunk 0's handler runs while the search of chunk 1 is out; returns (_search idxs, probes, run reads, takes)"""
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "2")
+    monkeypatch.setattr(ops, "MISMATCH_PAUSES", (0.0, 0.0, 0.0))
+    if run_max is not None:
+        monkeypatch.setattr(ops, "RUN_MAX", run_max)
+    searched, probed, runs = [], [], []
+    monkeypatch.setattr(ops, "_probe_gone", lambda *a, **kw: probed.append(1) or False)
+    monkeypatch.setattr(ops, "_dead_run", lambda *a, **kw: runs.append(a[2]) or set())
+
+    def search(reader, paths, idx, *a, **kw):
+        searched.append(idx)
+        if len(searched) == 1:
+            searching()
+        return False, ({0} if len(searched) == 1 and idx == 1 else set())
+    monkeypatch.setattr(ops, "_search", search)
+    fake = GrowRescue()
+    r = big.promote(TwoChunksReader(big.data, st.get(big.db, ID)), urgent=lambda: True, rescue=fake)
+    assert r.ok, r
+    return searched, probed, runs, fake.takes
+
+
+def test_a_neighbours_wrong_read_waits_for_the_search_that_is_out_and_takes_its_run(big, monkeypatch):
+    searched, probed, runs, takes = _neighbour_run(big, monkeypatch, lambda: time.sleep(1.0))
+    assert takes[0] == (0, False)  # chunk 1's search held chunk 0
+    assert searched.count(0) == 0 and not probed and 0 not in runs  # no search, probe or run read of its own
+
+
+def test_a_chunk_beyond_a_runs_reach_does_not_wait_for_the_search_that_is_out(big, monkeypatch):
+    searched, _probed, _runs, _takes = _neighbour_run(big, monkeypatch, lambda: time.sleep(1.0), run_max=0)
+    assert 0 in searched  # too far for its run to hold it: it searches itself
+
+
+def test_a_search_that_found_the_release_there_without_the_chunk_leaves_a_run_read_and_no_probe(big, monkeypatch):
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "2")
+    monkeypatch.setattr(ops, "MISMATCH_PAUSES", (0.0, 0.0, 0.0))
+    searched, probed, runs = [], [], []
+    monkeypatch.setattr(ops, "_probe_gone", lambda *a, **kw: probed.append(1) or False)
+    monkeypatch.setattr(ops, "_dead_run", lambda *a, **kw: runs.append(a[2]) or set())
+    monkeypatch.setattr(ops, "_search", lambda r, p, idx, *a, **kw: searched.append(idx) or (False, set()))
+    r = big.promote(TwoChunksReader(big.data, st.get(big.db, ID)), urgent=lambda: True, rescue=GrowRescue())
+    assert r.ok, r
+    assert searched == [1] and not probed and 0 in runs  # chunk 0: its own run read, the probe was just made
+
+
+def test_the_search_ticks_in_the_calling_thread_while_the_run_read_is_out_after_the_probe():
+    rd = RunReader(40, range(10, 15), hang={9})  # the run's first read on the left: the probe (chunks after 10) never asks it
+    ticks = []
+
+    def tick():
+        ticks.append(threading.current_thread())
+        if len(ticks) >= 2:
+            rd.go.set()
+    (gone, run) = ops._search(rd, ["/r/a"], 10, rd.n, set(), 0, rd.n * KIB, KIB, rd.digests, {}, tick=tick)
+    assert not gone and run == {11, 12, 13, 14}
+    assert len(ticks) >= 2 and set(ticks) == {threading.current_thread()}
+
+
+def test_the_fills_own_search_reads_the_probe_and_the_run_at_the_same_time(big):
+    spans = []
+
+    class Slow(FakeReader):
+        def read_range(self, remote_path, offset, length):
+            t0 = time.monotonic()
+            time.sleep(0.05)
+            try:
+                return super().read_range(remote_path, offset, length)
+            finally:
+                spans.append((threading.current_thread().name, t0, time.monotonic()))
+    row = st.get(big.db, ID)
+    calls = []
+
+    def urgent():  # not at the first wrong read (no search starts), yes when its ChunkMismatch is handled
+        calls.append(1)
+        return len(calls) > 1
+    r = big.promote(Slow(big.data, corrupt_at=row["head_len"] + 10), urgent=urgent, rescue=RestRescue())
+    assert r.ok, r
+    probe = [(a, b) for n, a, b in spans if n.startswith("promote-probe")]
+    runs = [(a, b) for n, a, b in spans if n.startswith("promote-run")]
+    assert probe and runs
+    assert any(a < b2 and a2 < b for a, b in probe for a2, b2 in runs)
+
+
 class SpanReader(FakeReader):
     """the chunks over [lo, hi) read wrong from every copy, articles too"""
 
