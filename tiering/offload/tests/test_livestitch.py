@@ -1699,7 +1699,6 @@ def _old_dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, di
     (400, range(100, 141), 120, (), ()),  # both sides open
     (400, range(50, 52), 50, (), ()),  # one chunk
     (700, range(0, 513), 0, (), ()),  # to exactly RUN_MAX
-    (700, range(0, 700), 0, (), ()),  # past RUN_MAX
     (600, range(0, 300), 0, (), (16,)),  # unknown on a ladder step
     (600, range(0, 300), 0, (), range(41, 600)),  # unknown past the span
     (600, range(1, 300), 150, (), (3,)),  # unknown inside a bracket
@@ -1707,6 +1706,44 @@ def _old_dead_run(reader, paths, idx, n_chunks, skip, start, end, chunk_size, di
 def test_the_wide_run_search_returns_what_the_four_wide_one_did(n, dead, idx, skip, down):
     rd = RunReader(n, dead, down=down)
     assert rd.run(idx, skip=skip) == _old_dead_run(rd, ["/r/a"], idx, n, set(skip), 0, n * KIB, KIB, rd.digests, {})
+
+
+@pytest.mark.parametrize("n,dead,idx", [
+    (1500, range(0, 702), 0),  # smoke 3798f: 702 lost chunks, the first one found; the RUN_MAX cap left B inside it
+    (1500, range(300, 1250), 300),  # 949 past it, nothing before
+    (3000, range(100, 2600), 1500),  # both sides far past RUN_MAX
+    (700, range(0, 700), 0),  # to the file's edge
+])
+def test_a_run_past_run_max_is_followed_to_its_end(n, dead, idx):
+    rd = RunReader(n, dead)
+    assert rd.run(idx) == set(dead) - {idx}
+
+
+def test_a_run_past_run_max_keeps_what_it_knows_at_its_time_cap(monkeypatch):
+    monkeypatch.setattr(ops, "RUN_S", 0.3)
+    monkeypatch.setattr(ops, "RUN_MAX", 16)
+    rd = RunReader(400, range(400), hang=set(range(33, 400)))  # reads past 32 never come back
+    try:
+        run = rd.run(0)
+        assert set(range(1, 17)) <= run and max(run) < 33
+    finally:
+        rd.go.set()
+
+
+def test_a_gone_release_does_not_wait_for_its_run_search(monkeypatch):
+    monkeypatch.setattr(ops, "_probe_gone", lambda *a, **kw: True)
+    rd = RunReader(40, range(40), hang=set(range(14, 40)))  # the run's reads past 4 never come back
+    try:
+        t0 = time.monotonic()
+        out = ops._search(rd, ["/r/a"], 10, rd.n, set(), 0, rd.n * KIB, KIB, rd.digests, {})
+        assert out == (True, set()) and time.monotonic() - t0 < 2
+    finally:
+        rd.go.set()
+
+
+def test_run_steps_read_run_max_when_called_without_a_cap(monkeypatch):
+    monkeypatch.setattr(ops, "RUN_MAX", 16)
+    assert ops._run_steps(8, None)[-1] == 16
 
 
 def test_a_245_chunk_run_with_one_side_closed_takes_at_most_four_rounds():
@@ -2001,9 +2038,10 @@ def test_a_neighbours_wrong_read_waits_for_the_search_that_is_out_and_takes_its_
     assert searched.count(0) == 0 and not probed and 0 not in runs  # no search, probe or run read of its own
 
 
-def test_a_chunk_beyond_a_runs_reach_does_not_wait_for_the_search_that_is_out(big, monkeypatch):
-    searched, _probed, _runs, _takes = _neighbour_run(big, monkeypatch, lambda: time.sleep(1.0), run_max=0)
-    assert 0 in searched  # too far for its run to hold it: it searches itself
+def test_a_chunk_past_run_max_from_the_search_still_waits_for_it(big, monkeypatch):
+    # a run can reach past RUN_MAX, so no distance check: it waits and takes the run, not a second search
+    searched, _probed, _runs, takes = _neighbour_run(big, monkeypatch, lambda: time.sleep(1.0), run_max=0)
+    assert 0 not in searched and takes[0] == (0, False)
 
 
 def test_a_search_that_found_the_release_there_without_the_chunk_leaves_a_run_read_and_no_probe(big, monkeypatch):
@@ -2170,6 +2208,16 @@ def test_a_run_found_around_a_gone_chunk_is_one_stretch(stub):
     assert ls.applied(stub.path, ID) == [(5 * KIB, 9 * KIB)]
 
 
+def test_a_stretch_born_from_the_whole_run_waits_for_no_chunk_of_it(stub):
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4, more={5, 6})  # the run found in full: the stretch ends past it, so what it waits for is readable
+        assert len(r._jobs) == 1 and r._jobs[0]["dead"] == {4, 5, 6}
+        assert not r._jobs[0]["need"] & r._jobs[0]["dead"] and not r._jobs[0]["need"] & r._jobs[0]["chunks"]
+    finally:
+        r.close()
+
+
 def _held_build():
     """(a build that waits in its first piece, entered, go)"""
     entered, go = threading.Event(), threading.Event()
@@ -2287,7 +2335,7 @@ def test_the_rebuild_logs_plan_laps_the_need_wait_and_each_piece(stub, caplog):
     finally:
         r.close()
     msgs = [x.getMessage() for x in caplog.records]
-    assert any("planned in" in m and "layout 0.1 audio 2.5" in m
+    assert any("planned in" in m and "audio 2.5 layout 0.1" in m
                and "pre: source " in m and " subs " in m and "align quick conf 0.93 reads o0.8/d1.1" in m for m in msgs)
     assert any("stretch ready: need" in m and "missing when taken" in m for m in msgs)
     assert any("piece 0: build" in m and "bytes" in m for m in msgs)
