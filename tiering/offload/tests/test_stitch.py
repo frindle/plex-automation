@@ -1485,7 +1485,7 @@ def test_fill_scale_raises_a_thin_run_by_at_most_the_step():
 
 def test_a_thin_quick_sync_run_is_encoded_again_richer_and_the_intervals_that_fit_take_it(tmp_path, monkeypatch):
     # first encode fills 10% of the room; the second (x1.8) is too big for interval 1 only
-    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 400 if ne == 1 else (5000 if k == 1 else 2000))
+    asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv", lambda ne, k: 400 if ne == 1 else (5000 if k == 1 else 3600))
     assert len(asked) == 2 and asked[1] == pytest.approx(1.8 * asked[0])
     assert [x["fill"] for x in per] == [1, 0, 1] and [x["retries"] for x in per] == [0, 0, 0]
     assert [x["rate"] for x in per] == [int(asked[0] * 1.8), int(asked[0]), int(asked[0] * 1.8)]
@@ -1496,7 +1496,7 @@ def test_a_busy_interval_between_two_thin_ones_keeps_its_picture_and_each_thin_o
     # interval 0 is a run of its own (its room is under RUN_RATIO of the others'); in the run 1..3 the thin
     # intervals 1 and 3 (40% of their rooms) get one fill encode each, the busy 2 (90%) between them none
     asked, per = _fill_chunk(tmp_path, monkeypatch, "hevc_qsv",
-                             lambda ne, k: 2800 if ne >= 3 else (1600 if k in (1, 3) else 3600), n=4,
+                             lambda ne, k: 3600 if ne >= 3 else (1600 if k in (1, 3) else 3600), n=4,
                              tight=[40_000, 100_000, 100_000, 100_000])
     assert len(asked) == 4 and asked[2] == asked[3] == pytest.approx(1.8 * asked[1])
     assert [x["fill"] for x in per] == [0, 1, 0, 1] and [x["retries"] for x in per] == [0] * 4
@@ -3167,6 +3167,41 @@ def test_fill_groups_give_each_thin_interval_the_rate_of_its_own_fill():
     g = st.fill_groups([90, 55, 60, 75, 95], [100] * 5)
     assert g == [(1, 3, pytest.approx(0.92 / 0.6)), (3, 4, pytest.approx(0.92 / 0.75))]
     assert st.fill_groups([90, 85], [100, 100]) == []
+
+
+def _refill(rooms, lands, passes=3, fits=lambda i, pk: True):
+    """refill over len(rooms) intervals whose first encode took `lands` bytes; an encode at rate r lands at r / 100 bytes
+    (the packets are one blob of that size); returns (intervals filled, rates asked, vpk, rate)"""
+    vpk = {i: [(0, 1, b"x" * n)] for i, n in enumerate(lands)}
+    rate, asked = {i: 100 for i in range(len(rooms))}, []
+
+    def run(a, b, bps, maxr):
+        asked.append((a, b, bps))
+        return {i: [(0, 1, b"x" * int(bps * lands[i] / 100.0))] for i in range(a, b)}
+    got = st.refill(0, len(rooms), 100.0, 110.0, rooms, vpk, rate, run, fits, passes)
+    return got, asked, vpk, rate
+
+
+def test_refill_goes_on_until_the_interval_is_full_enough():
+    # lands at 20% of its room: x1.8 gives 36%, x1.8 again 65%, then the rate its fill asks for 92%
+    got, asked, vpk, _rate = _refill([1000], [200], passes=3)
+    assert got == {0} and len(asked) == 3
+    assert [x[2] for x in asked[:2]] == [pytest.approx(180), pytest.approx(324)]
+    assert sum(len(d) for _t, _k, d in vpk[0]) == int(324 * 0.92 / 0.648 * 2)
+    # one pass is the old behaviour
+    got1, asked1, vpk1, _ = _refill([1000], [200], passes=1)
+    assert len(asked1) == 1 and sum(len(d) for _t, _k, d in vpk1[0]) == 360
+
+
+def test_refill_stops_asking_an_interval_whose_richer_encode_did_not_fit():
+    got, asked, vpk, rate = _refill([1000, 1000], [200, 200], fits=lambda i, pk: i == 1)
+    assert got == {1} and rate[0] == 100 and sum(len(d) for _t, _k, d in vpk[0]) == 200
+    assert [x[:2] for x in asked].count((0, 2)) == 1 and (1, 2) in [x[:2] for x in asked]
+
+
+def test_refill_leaves_a_full_enough_interval_alone():
+    got, asked, _vpk, _rate = _refill([1000], [850])
+    assert got == set() and asked == []
 
 
 # ---- one set of parameter sets for a whole stretch, whichever encode wrote a key frame (own_sets, drop_hrd, own_nals)
