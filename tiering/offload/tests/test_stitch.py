@@ -2843,6 +2843,17 @@ def test_a_qsv_encode_keeps_room_for_one_picture():
     assert c[c.index("-bufsize") + 1] == "20155"
 
 
+def test_a_qsv_encode_never_asks_for_a_rate_under_its_floor():
+    # q17 replay: h264_qsv failed with "device failed (-17)" at -maxrate 1430 (a 3 s floor picture at 4000/3 b/s)
+    v = dict(enc="h264_qsv", pix_fmt="yuv420p", fps=24, w=1920, h=1080, hdr={})
+    c = st.video_cmd(v, "in.mkv", 0, 3.0, 1300, 1430, 650, [], "out.mkv")
+    assert c[c.index("-b:v") + 1] == c[c.index("-maxrate") + 1] == str(st.QSV_MIN_BPS)
+    c = st.video_cmd(v, "in.mkv", 0, 3.0, 21414, 23556, 10707, [], "out.mkv")  # a rate above it is left alone
+    assert c[c.index("-b:v") + 1] == "21414" and c[c.index("-maxrate") + 1] == "23556"
+    c = st.video_cmd(dict(v, enc="hevc_nvenc"), "in.mkv", 0, 3.0, 1300, 1430, 650, [], "out.mkv")
+    assert c[c.index("-b:v") + 1] == "1300" and c[c.index("-maxrate") + 1] == "1430"
+
+
 # ---------------------------------------------------------------- parameter sets carried in band
 
 _VPS, _SPS, _PPS = bytes([32 << 1, 1, 1]), bytes([33 << 1, 1, 2]), bytes([34 << 1, 1, 3])

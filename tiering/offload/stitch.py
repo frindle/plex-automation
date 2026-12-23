@@ -3367,6 +3367,7 @@ def err_text(b, n=400):
 
 
 QSV_BUF_RETRY = (4, 16)  # lab 3003: a 1920x800 10-bit piece at 0.7 Mbps failed at w*h bits, passed at 4x and 16x
+QSV_MIN_BPS = 4000  # q17 replay: maxrate 1900 b/s failed (-17), 2000 built; twice that for margin
 
 
 RUN_S = 900  # a probe or short decode with no limit of its own still running after this is hung, not slow (they take
@@ -4569,6 +4570,10 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
         # picture at the coarsest quantizer; the room checks after the encode still hold every interval to its bytes
         w, h = v.get("fit") or (v["w"], v["h"])
         bufsize = max(bufsize, w * h)
+        # ffmpeg hands QSV its rates in whole kbps: a floor or retry rate under 2000 b/s (1 kbps) failed the encode
+        # with "device failed (-17)", one under 1000 b/s (0 kbps) with -15 (q17 replay of row 85f09e32). The coarsest
+        # quantizer already spends more than QSV_MIN_BPS, so the floor costs no bytes
+        bps, maxrate = max(bps, QSV_MIN_BPS), max(maxrate, QSV_MIN_BPS)
     svt = v["enc"] == "libsvtav1"
     pf = nvenc_pix_fmt(v["pix_fmt"]) if v["enc"].endswith("_nvenc") else qsv_pix_fmt(v["pix_fmt"]) if qsv else v["pix_fmt"]
     gf = gpu_frames(v)
