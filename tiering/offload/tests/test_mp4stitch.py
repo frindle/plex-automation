@@ -825,6 +825,28 @@ def test_qsvenc_command_names_the_codec_the_node_the_structure_and_colour_code_p
         "src=r", "w=640", "h=360", "depth=8", "fps=30:1", "codec=avc", "dev=/dev/dri/renderD129", "bf=0", "reorder=0"]
 
 
+def test_qsvenc_command_trellis_is_avc_only_and_absent_when_off(monkeypatch):
+    monkeypatch.setattr(st, "intel_node", lambda: "/dev/dri/renderD129")
+    avc = SimpleNamespace(v={"pix_fmt": "yuv420p", "w": 640, "h": 360, "fps": Fraction(25), "sar": "N/A"}, vt={"codec": m4.AVC})
+    hevc = SimpleNamespace(v=avc.v, vt={"codec": m4.HEVC})
+    off = m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None)
+    for val in (None, "0", ""):
+        monkeypatch.delenv("TIERING_QSV_TRELLIS", raising=False)
+        if val is not None:
+            monkeypatch.setenv("TIERING_QSV_TRELLIS", val)
+        assert m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None) == off
+    monkeypatch.setenv("TIERING_QSV_TRELLIS", "1")
+    assert m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None) == off + ["trellis=1"]
+    assert not any(a.startswith("trellis") for a in m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None))
+    monkeypatch.setenv("TIERING_QSV_TRELLIS", "0")
+    monkeypatch.setenv("TIERING_QSV_AQ", "0")
+    assert m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None) == off
+    monkeypatch.setenv("TIERING_QSV_AQ", "1.5")
+    monkeypatch.setenv("TIERING_QSV_AQCLAMP", "4")
+    assert m4._qsvenc_cmd(avc, "l", "o", 0, 0, "r", None) == off + ["aq=1.5", "aqclamp=4"]
+    assert not any(a.startswith("aq") for a in m4._qsvenc_cmd(hevc, "l", "o", 0, 0, "r", None))
+
+
 def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp(tmp_path, monkeypatch):
     import threading
     ranks = [0, 4, 2, 1, 3, 6, 5]  # ffmpeg's Quick Sync encoder cannot order this

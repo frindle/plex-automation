@@ -44,9 +44,9 @@ RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then \
       apt-get update \
    && apt-get install -y --no-install-recommends g++ libc6-dev pkg-config libvpl-dev libva-dev \
    && rm -rf /var/lib/apt/lists/*; fi
-COPY tiering/offload/qsvenc.c /src/qsvenc.c
+COPY tiering/offload/qsvenc.c tiering/offload/qsvaq.h /src/
 RUN mkdir -p /out && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
-      gcc -O2 -o /out/qsvenc /src/qsvenc.c $(pkg-config --cflags --libs vpl libva libva-drm); fi
+      gcc -O2 -DONEVPL_EXPERIMENTAL -o /out/qsvenc /src/qsvenc.c $(pkg-config --cflags --libs vpl libva libva-drm) -lm; fi
 
 FROM ${BASE}
 WORKDIR /app
