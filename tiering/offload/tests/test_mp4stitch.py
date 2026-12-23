@@ -889,7 +889,7 @@ def test_a_qsvenc_gop_starts_each_frame_at_the_qp_its_slot_gets_from_the_learnt_
     assert q["I0"] == q["B2"] == 24  # no model for these: the AVC default
 
 
-def _refine_gop(tmp_path, monkeypatch, size_at, x=1e-6, side=None):
+def _refine_gop(tmp_path, monkeypatch, size_at, x=1e-6, side=None, per_frame=False):
     """a GOP of seven frames whose encoded size at a QP is size_at(qp); returns (out, report, the QPs each pass was given)"""
     import threading
     ranks = [0, 4, 2, 1, 3, 6, 5]
@@ -908,8 +908,8 @@ def _refine_gop(tmp_path, monkeypatch, size_at, x=1e-6, side=None):
         rows = [x.split() for x in open(enc[0])]
         seen.append({int(r): int(q) for r, _t, q, _s in rows})
         with open(enc[1], "wb") as f:
-            for _r, t, q, _s in rows:
-                f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * size_at(int(q)))
+            for r, t, q, _s in rows:
+                f.write(b"\0\0\0\1" + (b"\x65\x88" if t == "I" else b"\x41\xc0") + b"\x11" * (size_at(int(q), int(r), len(seen)) if per_frame else size_at(int(q))))
     monkeypatch.setattr(m4, "_run_one", run_one)
     out, rep = m4._encode_gop(S, 0, **({} if side is None else {"side": side}))
     assert [len(b) for b in out] == lay.sizes
@@ -1382,6 +1382,13 @@ def test_a_refinement_pass_with_one_frame_over_is_repaired_and_the_next_pass_shi
     assert rep["repaired"] == 1 and rep["refined"] >= 1 and rep["passes"] <= m4.HARD_PASSES
     assert seen[2][1] == 24 and seen[2][0] == 21  # the offender is back, the other lowered QPs stay
     assert all(s[1] == 24 for s in seen[2:])  # and it is never lowered again
+
+
+def test_a_repair_that_changes_no_qp_ships_the_pass_before_instead_of_repeating_itself(tmp_path, monkeypatch):
+    # rank 3 is not lowered (its step is 0) but goes over once the others are: the repair would put back the QP it already has
+    out, rep, seen = _refine_gop(tmp_path, monkeypatch, lambda q, r, k: 500 if r == 3 and k > 1 else round(60 * 2 ** ((24 - q) / 6)), per_frame=True)
+    assert len({tuple(sorted(s.items())) for s in seen}) == len(seen)  # no encode is the one before it again
+    assert rep["repaired"] == 0 and rep["refined"] == 0 and rep["qp"] == [24, 24]
 
 
 def test_a_repair_that_cannot_be_afforded_goes_back_to_the_pass_before(tmp_path, monkeypatch):
