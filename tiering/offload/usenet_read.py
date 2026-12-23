@@ -555,6 +555,16 @@ class UsenetFile:
             except NntpUnavailable as e:
                 raise CannotTell(f"provider {e.kind}") from None
 
+    def fetch_parts(self, ids: list[str]) -> bytes:
+        """The decoded, CRC-checked bytes of a file of the NZB (a recovery volume), given its
+        message-ids in part order. CannotTell as ``read`` does (ArticleMissing: a part no provider has)."""
+        with self._deadline():
+            with self.mu:
+                try:
+                    return b"".join(p[1] for p in self._parts(ids))
+                except NntpUnavailable as e:
+                    raise CannotTell(f"provider {e.kind}") from None
+
     def plain_parts(self) -> int:
         with self._deadline():  # one deadline for all this call's waits for a link
             return self._plain_parts()
