@@ -1647,6 +1647,7 @@ def test_hevc_sps_fields_read_up_to_the_vui():
     assert (f["bit_depth_luma"], f["log2_max_poc_lsb"], f["dpb"], f["reorder"], f["latency_plus1"]) == (10, 8, 5, 2, 9)
     assert (f["log2_min_cb"], f["log2_diff_max_min_cb"], f["log2_min_tb"], f["log2_diff_max_min_tb"]) == (3, 3, 2, 3)
     assert (f["amp"], f["sao"], f["tmvp"], f["strong_intra"], f["num_st_rps"], f["long_term"]) == (0, 1, 1, 1, 0, 0)
+    assert (f["tier"], f["level_idc"]) == (1, 120)
     assert "stop" not in f
 
 
@@ -3052,6 +3053,7 @@ def test_an_own_sps_qsv_stretch_reorders_no_deeper_than_the_original(monkeypatch
     pv["nals"][1] = _hevc_sps_x265(h=1088, conf=(0, 0, 0, 4))  # an original nothing shares: own SPS
     v["enc"] = "hevc_qsv"
     monkeypatch.setattr(st, "_QSV_OWN_FIT", {})
+    monkeypatch.setattr(st, "_QSV_LEVEL_OK", {})
     by_bf = {None: _hevc_sps_x265(dpb=(5, 3, 0)), "2": _hevc_sps_x265(dpb=(3, 1, 0)), "0": _hevc_sps_x265(dpb=(2, 0, 0))}
     last = []
 
@@ -3069,6 +3071,7 @@ def test_an_own_sps_qsv_stretch_reorders_no_deeper_than_the_original(monkeypatch
         a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
         assert a[a.index("-preset") + 1] == st.QSV_OWN_PRESET
         assert (a[a.index("-bf") + 1] if "-bf" in a else None) == (None if want is None else str(want))
+        assert a[a.index("-level") + 1] == "40" and a[a.index("-tier") + 1] == "high"  # the original's 4.0
     n = len(cmds)
     st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0, lambda n: "/w/" + n,
                  notes, run=run, gpu=None)
@@ -3119,6 +3122,28 @@ def test_qsv_own_fit_takes_b_pictures_when_their_wait_fits_the_originals_latency
     v = {"w": 1920, "h": 1080, "pix_fmt": "yuv420p"}
     st.qsv_own_fit(v, of, {}, "r", 0, "t", None)
     assert v["bf"] == want
+
+
+def test_qsv_level_fit_pins_the_originals_level_only_when_the_encoder_writes_it(monkeypatch):
+    # lab F6 3690: hevc_qsv chose main or high tier by each piece's maxrate, two SPSs in one stretch
+    wrote, probes = {}, []
+    monkeypatch.setattr(st, "probe_sps", lambda v, *a: (probes.append(v.get("qsv_level")) or dict(wrote), None))
+    monkeypatch.setattr(st, "_QSV_LEVEL_OK", {})
+    v = {"w": 3840, "h": 2160, "pix_fmt": "p010le"}
+
+    def fit(li):
+        return st.qsv_level_fit(v, {"level_idc": li}, {}, "r", 0, "t", None)
+    wrote.update(failed=True, stop="busy")  # a failed probe: no pin, and not kept
+    assert fit(153).startswith("level as the encoder sets it") and "qsv_level" not in v and st._QSV_LEVEL_OK == {}
+    wrote.clear()
+    wrote.update(level_idc=153, tier=1)
+    assert fit(153) == "level 5.1, high tier" and v["qsv_level"] == 51 and probes == [51, 51]
+    assert fit(153) == "level 5.1, high tier" and len(probes) == 2  # kept per shape: no second probe
+    wrote.update(level_idc=150)  # the encoder wrote another level: left to the encoder
+    assert fit(156).startswith("level as the encoder sets it") and "qsv_level" not in v
+    assert fit(0).startswith("level as the encoder sets it") and len(probes) == 3  # no level to pin: no probe
+    wrote.update(level_idc=93, tier=0)  # below level 4 there is no tier to ask for
+    assert fit(93) == "level 3.1" and v["qsv_level"] == 31
 
 
 def test_reorder_why_takes_a_known_wait_for_an_unbounded_latency():

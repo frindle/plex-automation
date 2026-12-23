@@ -2476,6 +2476,7 @@ def hevc_sps_fields(nal: bytes) -> dict:
     msl = f["max_sub_layers_minus1"] = r.u(3)
     r.i = _hevc_sps_id_pos(rb)
     f["profile_idc"] = rb[1] & 0x1F
+    f["tier"], f["level_idc"] = rb[1] >> 5 & 1, rb[12]
     f["sps_id"] = r.ue()
     cf = f["chroma_format_idc"] = r.ue()
     if cf == 3:
@@ -2603,7 +2604,9 @@ QSV_SHARE = ((0, 0, 0, 0), (0, 3, 0, 1), (1, 0, 0, 0), (0, 0, 3, 0), (1, 2, 0, 1
 _QSV_SHARED: dict = {}  # (original SPS, w, h, pix_fmt) -> the QSV_SHARE entry that keeps it, or None: none does
 QSV_OWN_PRESET = "medium"  # an own-SPS stretch's -preset: the entries of QSV_SHARE run on the encoder's default (medium); veryfast (target usage 7) scored SSIM 0.970 at the original's byte room (lab 3252)
 QSV_OWN_BF = (None, 2, 0)  # an own-SPS stretch's -bf: the encoder's (mini-GOP of 8, reorder 3), 2 (reorder 1), 0
-_QSV_OWN_FIT: dict = {}  # (original's reorder, dpb, latency, w, h, pix_fmt) -> the QSV_OWN_BF entry that fits
+_QSV_OWN_FIT: dict = {}  # (original's reorder, dpb, latency, w, h, pix_fmt, pinned level) -> the QSV_OWN_BF entry that fits
+_QSV_LEVEL_OK: dict = {}  # (-level, w, h, pix_fmt) -> whether hevc_qsv writes that level (and the high tier from 4)
+HEVC_LEVELS = (10, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62)  # -level values: level_idc / 3
 
 
 def qsv_on() -> bool:
@@ -4653,8 +4656,10 @@ def video_cmd(v, src, ss, dur, bps, maxrate, bufsize, keys, out, frames=None):
     elif v["enc"] == "vp9_qsv":  # no B pictures: a hidden frame, if it writes one, is merged with the shown one after it
         a += ["-preset", "veryfast", "-bf", "0", "-bsf:v", "vp9_superframe"]
     elif qsv:  # v["nvenc"] holds the QSV_SHARE entry of the GPU's encoder, whichever it is
-        a += (qsv_args(v["nvenc"]) if v.get("nvenc") else ["-preset", QSV_OWN_PRESET] + (
-            ["-bf", str(v["bf"])] if v.get("bf") is not None else [])) + ["-adaptive_i", "0", "-adaptive_b", "0"]
+        lv = v.get("qsv_level")
+        own = ["-preset", QSV_OWN_PRESET] + (["-bf", str(v["bf"])] if v.get("bf") is not None else []) + (
+            ["-level", str(lv)] + (["-tier", "high"] if lv >= 40 else []) if lv else [])
+        a += (qsv_args(v["nvenc"]) if v.get("nvenc") else own) + ["-adaptive_i", "0", "-adaptive_b", "0"]
     else:
         a += (nvenc_args(v["nvenc"]) if v.get("nvenc") else ["-preset", "p5"]) + ["-no-scenecut", "1"]
     if frames:
@@ -5437,6 +5442,7 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
         of = {"stop": "the original's SPS cannot be read"}
     enc0, preset0 = v["enc"], v.get("preset")
     v.pop("bf", None)
+    v.pop("qsv_level", None)
     tries, whys, key = [], [], None
     gpus = (gpu,) if isinstance(gpu, str) else tuple(gpu or ())  # every GPU that opens, fastest first
     kit = {g: ((QSV_SHARE, _QSV_SHARED, qsv_may_share) if g == "hevc_qsv" else (NVENC_SHARE, _NV_SHARED, nvenc_may_share))
@@ -5489,8 +5495,10 @@ def share_sps(v, vt, pv, pid, repl, r_start, tmp, notes, run=None, gpu=None):
         if s is None or i == last_nv[enc] or nv_failed[enc]:  # the CPU's try or the last GPU one: its reason stands
             whys.append(("GPU: " if s is not None else "") + "; ".join(w[:6]))
     v.update(enc=enc0, preset=preset0, x265=[], nvenc=None)
-    if enc0 == "hevc_qsv" and not of.get("stop"):
-        whys.append(qsv_own_fit(v, of, vt, repl, r_start, tmp, run))
+    if enc0 == "hevc_qsv":
+        whys.append(qsv_level_fit(v, of, vt, repl, r_start, tmp, run))
+        if not of.get("stop"):
+            whys.append(qsv_own_fit(v, of, vt, repl, r_start, tmp, run))
     notes.append("own SPS: " + "; ".join(whys))
     return pid, False, est
 
@@ -5511,13 +5519,37 @@ def probe_sps(v, vt, repl, r_start, tmp, run):
         _rm_quiet(probe_out)
 
 
+def qsv_level_fit(v, of, vt, repl, r_start, tmp, run) -> str:
+    """set v["qsv_level"] to the original's level when hevc_qsv writes it (with the high tier from level 4), and
+    say which. Left to itself the encoder picks the tier by each piece's maxrate (main under the level's limit),
+    so one stretch carried two SPSs and a decoder reinitialised at every switch (lab F6 3690: 5 switches where 2
+    are needed, Plex stopped at 651 of 804 frames); -level 51 -tier high wrote high/153 at 26-50 Mbps alike"""
+    li = of.get("level_idc") or 0
+    lv = li // 3 if li % 3 == 0 and li // 3 in HEVC_LEVELS else None
+    if lv is None:
+        return "level as the encoder sets it (the original's level_idc %d)" % li
+    key = (lv, v["w"], v["h"], v["pix_fmt"])
+    ok = _QSV_LEVEL_OK.get(key)
+    if ok is None:
+        v["qsv_level"] = lv
+        nf, _ = probe_sps(v, vt, repl, r_start, tmp, run)
+        ok = nf.get("level_idc") == li and (lv < 40 or nf.get("tier") == 1)
+        if not nf.get("failed"):  # a busy GPU's failed probe is not kept
+            _QSV_LEVEL_OK[key] = ok
+    if not ok:
+        v.pop("qsv_level", None)
+        return "level as the encoder sets it (it would not write %d.%d)" % (lv // 10, lv % 10)
+    v["qsv_level"] = lv
+    return "level %d.%d%s" % (lv // 10, lv % 10, ", high tier" if lv >= 40 else "")
+
+
 def qsv_own_fit(v, of, vt, repl, r_start, tmp, run) -> str:
     """set v["bf"] to the deepest hevc_qsv B-picture setting whose reorder and picture buffer the original's SPS
     allows, and say which. A demuxer sizes its reorder delay from the stream's first SPS (the original's, in the
     codec private): a stretch reordering deeper makes ffmpeg guess a decode time past a presentation time and
     rewrite that frame's time, so a stream copy (Plex's direct stream) shows one frame twice and drops the next
     (gate 2576: reorder 3 under an original's 2; lab 2602: -bf 2 writes 1, -bf 0 writes 0)"""
-    key = (of["reorder"], of["dpb"], _latency(of), v["w"], v["h"], v["pix_fmt"])
+    key = (of["reorder"], of["dpb"], _latency(of), v["w"], v["h"], v["pix_fmt"], v.get("qsv_level"))
     bf = _QSV_OWN_FIT.get(key, False)
     if bf is False:
         bf, probed = 0, False  # no B-picture fits any original that has P-pictures
