@@ -4838,10 +4838,11 @@ class Runner:
             self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}", id=id)
             self._alert(f"{what}_failed", id, reason=res.reason)
             t = self.test_marked.get(id, {})
+            route = bool(t.get("route") or _test_route(id))  # taken now: the promote's marks are popped by the time a thread runs
             if what == "promote" and res.reason in UNOBTAINABLE and (t.get("unread") or _test_dead(id)
                                                                     or _test_unreadable(id)):
                 # a test-dead stretch or a test-unreadable row only reads as gone: no release swap or lost flow
-                if not (t.get("route") or _test_route(id)):
+                if not route:
                     log.warning("promote %s: TEST row (test file); no switch, replace or lost flow", id)
                     return
                 log.warning("promote %s: TEST route row (test file): the real switch or replace runs; no lost flow", id)
@@ -4860,13 +4861,13 @@ class Runner:
                     # swapped in, in its own thread; when none qualifies the lost flow runs
                     def replace_or_lost():
                         if not self._replace_one(id, why):
-                            if _test_route(id):
+                            if route:
                                 log.warning("promote %s: TEST route row: no replacement taken; no lost flow", id)
                                 return
                             self._lost(self._open(), id, res, why)
                     self._spawn(replace_or_lost)
                     return
-                if _test_route(id):
+                if route:
                     log.warning("promote %s: TEST route row: no replacement taken; no lost flow", id)
                     return
                 self._lost(db, id, res, why)

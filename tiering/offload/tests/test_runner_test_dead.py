@@ -161,6 +161,30 @@ def test_a_route_mark_dropped_mid_promote_is_still_the_tests_failure(tmp_path, m
     assert h.run.test_marked == {}
 
 
+@pytest.mark.parametrize("due", [True, False])
+def test_a_route_mark_dropped_mid_promote_with_no_replacement_never_goes_lost(tmp_path, monkeypatch, due):
+    from offload import ops
+    from test_substitute import world
+    from test_substitute_runner import OLD, runner_for
+    f = tmp_path / "unreadable.json"
+    f.write_text(json.dumps({OLD: "route"}))
+    monkeypatch.setenv("TIERING_TEST_UNREADABLE_FILE", str(f))
+    w = world(tmp_path, monkeypatch, planned=None, found=None)
+    h = runner_for(tmp_path, monkeypatch, w)
+    h.run._auto_switch = lambda *a, **k: "no_session"
+    h.run._replace_due = lambda db, id: due
+    h.run._tonight = lambda now: {}
+    h.run._save_night = lambda: None
+
+    def promote(db, row, apply, **kw):
+        f.write_text("{}")
+        return ops.Result(False, "failed", 0, "remote unreadable")
+    h.deps.promote = promote
+    h.run._promote_one(w.db, OLD, w.st.get(w.db, OLD))
+    h.run.join()
+    assert h.calls == ([OLD] if due else []) and h.lost == []
+
+
 def test_a_running_promote_whose_test_ended_mid_promote_does_not_block_demotes(tmp_path, monkeypatch):
     from offload import runner as R
     from test_substitute import world
