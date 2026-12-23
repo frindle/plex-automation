@@ -2677,7 +2677,7 @@ def _lead_run(stub, monkeypatch, wish, fail_piece=None):
     returns [(piece, clock at its start, S.refill_deadline)]"""
     clock, seen = [1000.0], []
     plays = [4.0, 8.0, 16.0, 24.0]
-    monkeypatch.setattr(ls, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time, sleep=time.sleep))
+    monkeypatch.setattr(ls.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
     monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
     monkeypatch.setattr(sx, "chunk_play_s", lambda S, c: plays[c])
@@ -2701,7 +2701,7 @@ def _lead_run(stub, monkeypatch, wish, fail_piece=None):
         return BytesReader(os.urandom(SIZE)), "/r/other.mkv"
     r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
                   plan=plan, build=build, want=lambda: wish[0])
-    _run(r)
+    _run(r, 1e6)  # the patched clock is global: a 10 s wait would end after five builds
     return seen
 
 
