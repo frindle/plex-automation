@@ -76,7 +76,7 @@ def _env(name, default, cast=float):
         return cast(default)
 
 
-# qsvenc's external bitrate control (one encode pass fits every frame to its slot): TIERING_QSV_EXTBRC auto (AVC 8-bit) | on | off
+# qsvenc's external bitrate control (one encode pass fits every frame to its slot): TIERING_QSV_EXTBRC auto (AVC 8-bit, HEVC Main 10) | on | off
 EXTBRC = os.environ.get("TIERING_QSV_EXTBRC", "auto").strip().lower()
 XB_FILL = _env("TIERING_QSV_FILL", 0.93)  # a frame after a BIG recode that comes in under this share of its budget is recoded lower
 XB_TRELLIS = _env("TIERING_QSV_TRELLIS", 0, int)
@@ -86,7 +86,8 @@ XB_SEED_Q = _env("TIERING_QSV_SEED_Q", 0.6)  # as SEED_Q, for ExtBRC: its recode
 XB_START = _env("TIERING_QSV_START", 2, int)  # the first try starts this many QP under the model: only a BIG frame is recoded to its fill
 XB_REFINE = _env("TIERING_QSV_REFINE", 0, int)  # 1: the old refinement passes after a fit as well (ExtBRC already steers to XB_FILL)
 XB_CONT = _env("TIERING_QSV_EXTBRC_CONT", 1, int)  # the passes after the first, for frames over at 51 and their followers, run ExtBRC as well
-NAL_CAP = 1 << 30  # decoded pictures qsvenc holds for nal=: past this it exits 3 (nal= too many surfaces) and the GOP takes the spool
+# (qsvenc holds the decoded pictures a GOP's list still reads, at most 1 GiB: past that it exits 3, nal= too many surfaces, and the GOP takes the spool)
+XB_HEVC_QPMIN = _env("TIERING_QSV_HEVC_QPMIN", 16, int)  # the lowest start QP of an HEVC ExtBRC try: a recode after a big jump at 10-14 faulted the device
 XB_FAILS = 3  # ExtBRC calls that failed in a rebuild before the rest of it takes the old way
 
 
@@ -1183,17 +1184,26 @@ def _qsvenc_x(S, cmd, nal=None, npic=0):
     return cmd + ["nal=" + nal, "npic=%d" % npic] if nal else cmd
 
 
-def _budget(S, j, slot):
+def _xb_auto(codec, pf):
+    """ExtBRC under auto: AVC 8-bit and HEVC Main 10"""
+    return (codec, pf) in ((AVC, "yuv420p"), (HEVC, "yuv420p10le"))
+
+
+def _budget(S, j, slot, i=None):
     """qsvenc's byte budget for the picture at decode index j: what its access unit may come to for the sample to fit the slot. The sample
     is the access unit plus 1 byte a slice for the PPS id rewrite (set_ids); the first also takes the original's sets (keep_ps) and
-    its own grow by 1 more. 2 bytes' slack for emulation prevention. The caller checks the real sample either way"""
-    return max(1, slot - FILL_MIN[AVC] - 3 - (len(S.keep_ps) + 2 if j == 0 else 0))
+    its own grow by 1 more. 2 bytes' slack for emulation prevention. HEVC: the donor's SEI/RPU NAL units (S.meta, S.rpus[i]) are added to
+    every sample after the encode, so they come off the budget. The caller checks the real sample either way"""
+    hv = S.vt["codec"] == HEVC
+    add = sum(4 + len(m) for m in (list(getattr(S, "meta", None) or []) + list((getattr(S, "rpus", None) or {}).get(i) or []))) if hv else 0
+    return max(1, slot - FILL_MIN[HEVC if hv else AVC] - 3 - add - (len(S.keep_ps) + 2 if j == 0 else 0))
 
 
 def _nal_plan(repl, rv, v, vfr, vt, cA, voff, rep):
-    """qsvenc can decode the replacement's own bitstream (nal=) only for an MP4 of H.264 that needs no filter, one size and rate with
-    ours: then a picture it decodes is the picture ffmpeg would hand it. (namespace, None) or (None, why)"""
-    if rv.get("codec_name") != "h264" or rv.get("pix_fmt") != "yuv420p":
+    """qsvenc can decode the replacement's own bitstream (nal=) only for an MP4 of H.264 8-bit or HEVC Main 10 (our own depth) that needs
+    no filter, one size and rate with ours: then a picture it decodes is the picture ffmpeg would hand it. (namespace, None) or (None, why)"""
+    rc = {"h264": AVC, "hevc": HEVC}.get(rv.get("codec_name"))
+    if not rc or rv.get("pix_fmt") != v["pix_fmt"] or (rc, v["pix_fmt"]) not in ((AVC, "yuv420p"), (HEVC, "yuv420p10le")):
         return None, "replacement is %s %s" % (rv.get("codec_name"), rv.get("pix_fmt"))
     if any(v.get(k) for k in ("pre_vf", "post_vf", "fit")) or v.get("fake_il") is not None:
         return None, "replacement needs a filter"
@@ -1203,8 +1213,8 @@ def _nal_plan(repl, rv, v, vfr, vt, cA, voff, rep):
     try:
         lay = Mp4Layout(repl)
         rt = lay.tracks[lay.vtrack]
-        if rt["codec"] != AVC or rt["entries"] != 1 or not rt.get("private"):
-            raise ValueError("not one plain AVC track")
+        if rt["codec"] != rc or rt["entries"] != 1 or not rt.get("private"):
+            raise ValueError("not one plain %s track" % ("HEVC" if rc == HEVC else "AVC"))
         ts, n = lay.timescale, len(lay.cts)
         order = sorted(range(n), key=lay.cts.__getitem__)
         k0 = order[min(n - 1, bisect.bisect_left([lay.cts[k] for k in order], int((cA + voff) * ts)))]
@@ -1212,7 +1222,7 @@ def _nal_plan(repl, rv, v, vfr, vt, cA, voff, rep):
         d = (lay.dts[-1] - lay.dts[0]) / max(1, n - 1) / ts
         if abs(1 / d - float(v["fps"])) > 1e-3 * float(v["fps"]):
             raise ValueError("another frame rate")
-        cp = sx.parse_cp(AVC, rt["private"])
+        cp = sx.parse_cp(rc, rt["private"])
         pos = [0] * n
         for p, k in enumerate(order):
             pos[k] = p
@@ -1220,7 +1230,7 @@ def _nal_plan(repl, rv, v, vfr, vt, cA, voff, rep):
         if lay:
             lay.f.close()
         return None, "%s: %s" % (type(e).__name__, str(e)[:100])
-    return SimpleNamespace(lay=lay, order=order, pos=pos, T=[lay.cts[k] / ts + rclk for k in order], ps=[x for x in cp["nals"] if x], nl=cp["nal_len"],
+    return SimpleNamespace(codec=rc, lay=lay, order=order, pos=pos, T=[lay.cts[k] / ts + rclk for k in order], ps=[x for x in cp["nals"] if x], nl=cp["nal_len"],
                            lock=threading.Lock()), None
 
 
@@ -1238,18 +1248,18 @@ def _cut_nal(S, g, path):
     lo, hi = min(ks), max(ks) + 1
     lay = R.lay
     with R.lock:
-        start = next((i for i in reversed(lay.sync[:bisect.bisect_right(lay.sync, lo)]) if 5 in _nal_types(lay, i)), None)
+        idr = (19, 20) if R.codec == HEVC else (5,)  # HEVC: an IDR, not a CRA (its leading pictures need the ones before it)
+        start = next((i for i in reversed(lay.sync[:bisect.bisect_right(lay.sync, lo)]) if any(t in idr for t in _nal_types(lay, i))), None)
         if start is None:
             return None
         pre = sum(1 for k in range(start, hi) if R.pos[k] < first)
-        if (hi - start) * (S.v["w"] * S.v["h"] * 3 // 2) > NAL_CAP:
-            return None
         with open(path, "wb") as f:
             for x in R.ps:
                 f.write(b"\0\0\0\1" + x)
             for i in range(start, hi):
                 for x in sx.split_nals(lay._read(lay.offs[i], lay.sizes[i]), R.nl):
-                    f.write(b"\0\0\0\1" + x)
+                    if R.codec != HEVC or (x[0] >> 1) & 63 < 41:  # HEVC: the donor's RPU and other unspecified NAL units are not for the decoder
+                        f.write(b"\0\0\0\1" + x)
     return path, pre, hi - start
 
 
@@ -1292,7 +1302,8 @@ def _encode_gop(S, g, shared=None, side=JOBS):
     if getattr(S, "qsv", None):  # qsvenc takes a QP a frame: its slot's size says where to start
         qp = {r: _seed_qp(model.get(ty[r]), sl[r], qp[r]) for r in range(n)}
         if xb:  # a first try under the model's QP: only a frame ExtBRC finds too big is recoded to its fill
-            qp = {r: max(QPMIN, qp[r] - XB_START) if model.get(ty[r]) else qp[r] for r in range(n)}
+            lo = XB_HEVC_QPMIN if codec == HEVC else QPMIN
+            qp = {r: max(lo, qp[r] - XB_START) if model.get(ty[r]) else lo if codec == HEVC else qp[r] for r in range(n)}
         qp = {r: 51 if _tiny(S, fl, ty[r], sl[r]) else q for r, q in qp.items()}  # no room for anything but an all-skip picture
     tried51 = set()  # ranks coded at QP 51 so far: only these may be frozen
     xp = xp_any = False  # ExtBRC ran this pass / in this GOP
@@ -1357,7 +1368,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                     xp = want  # after the decode: a failed spool decode is no ExtBRC failure
                     rows = _qsv_list(D, rank, ty, qp, _src_map(n, pick, frozen, grey, off), pre)
                     if xp:  # the 5th column: what each picture's access unit may come to
-                        rows = ["%s %d\n" % (x.rstrip("\n"), _budget(S, j, slot[j])) for j, x in enumerate(rows)]
+                        rows = ["%s %d\n" % (x.rstrip("\n"), _budget(S, j, slot[j], D[j])) for j, x in enumerate(rows)]
                     with open(qpf, "w") as f:
                         f.writelines(rows)
                     t1 = time.monotonic()
@@ -1769,7 +1780,7 @@ def _plan(orig, a, rep, work):
         qsv = (max(_longest_run(ty) for (_r, ty), _x in fts),
                max(_reorder([rank[i] for i in range(x["s"], x["e"])]) for (rank, _t), x in fts))
     nal = None
-    if qsv and EXTBRC != "off" and codec == AVC and pf == "yuv420p":
+    if qsv and EXTBRC != "off" and _xb_auto(codec, pf):
         nal, why = _nal_plan(repl, rv, v, vfr, vt, cA, voff, rep)
         if not nal:
             rep["extbrc_why"] = "spool: " + why
@@ -1782,7 +1793,7 @@ def _plan(orig, a, rep, work):
                 t["clk"] = mp4audio.audio_clock(src, t, i)
         return SimpleNamespace(
             donor_audio=daud, voff_a=off, src=src, odur=orig.duration / ts + clk,
-            mp4=True, gpu=gpu, qsv=qsv, extbrc=bool(qsv) and EXTBRC != "off" and (EXTBRC == "on" or (codec == AVC and pf == "yuv420p")), floor51={}, nal=nal, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
+            mp4=True, gpu=gpu, qsv=qsv, extbrc=bool(qsv) and EXTBRC != "off" and (EXTBRC == "on" or _xb_auto(codec, pf)), floor51={}, nal=nal, a=a, rep=rep, work=work, orig=orig, vt=vt, vtn=vtn, A=a.at, B=a.to, cA=cA, cB=cB, clk=clk,
             gap_s=gap_s, nxt=(orig.offs[ib], orig.offs[ib] + orig.sizes[ib]), after_v=after_v, bpatch=bpatch, ivs=ivs,
             chunks=chunks, nal_len=4, copy_video=False, enc=v["enc"], v=v, voff=voff, fr_r=fr_r, vfr=vfr, fr_dec=fr_dec, kept=kept, repl=repl,
             preset=PRESET[codec], flags=[] if gpu else _flags(codec, v, sps, ovs), keep_ps=sx.length_prefixed(ps, 4), orig_ps=ps, of=of, share_x=share_x, sps_shared=None, meta=meta, rpus=rpus,
