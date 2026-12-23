@@ -470,7 +470,7 @@ def test_a_waiting_player_gets_the_fill_file_before_the_head_tail_check(tmp_path
     env, head, rd = _seam_env(tmp_path)
     fp = ops.fill_path(env.root / "manifests", ID)
     seen = []
-    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: seen.append(_read(fp)) or "")
+    monkeypatch.setattr(ops, "_list_seams_early", lambda *a: seen.append(_read(fp)))  # right after the wait line
     assert env.promote(rd, urgent=lambda: hot).ok
     assert ("wait\n" in (seen[0] or "")) if hot else "wait" not in (seen[0] or "")
 
@@ -489,7 +489,7 @@ def test_an_error_after_the_wait_line_leaves_a_failed_line_and_no_file(tmp_path,
     monkeypatch.setattr(ops, "_sleep", lambda s: held.append(_read(fp)))
     def boom(*a):
         raise ValueError("malformed record")
-    monkeypatch.setattr(ops, "_stub_ends_problem", boom)
+    monkeypatch.setattr(ops, "_list_seams_early", boom)
     with pytest.raises(ValueError):
         env.promote(rd, urgent=lambda: True)
     assert held and "failed " in held[0] and "wait\n" in held[0]  # players get EIO, not an endless wait
@@ -624,6 +624,37 @@ def test_a_damaged_head_is_rebuilt_by_the_real_restub_path(tmp_path):
     rd = World(env.data, 0, 0, Hook())
     r = env.promote(rd, urgent=lambda: False)
     assert r.ok and env.read_lib() == env.data
+
+
+def test_an_urgent_promote_with_good_ends_skips_the_ends_check_before_the_fill(tmp_path, monkeypatch):
+    env, head, rd = _seam_env(tmp_path)
+    monkeypatch.setattr(ops, "_stub_ends_problem", lambda *a: pytest.fail("ends checked up front"))
+    rd = World(env.data, 0, 0, Hook())
+    assert env.promote(rd, urgent=lambda: True).ok and env.read_lib() == env.data
+
+
+def test_an_urgent_promote_with_a_damaged_head_repairs_after_the_sha_mismatch(tmp_path, monkeypatch):
+    env, head, rd = _seam_env(tmp_path)
+    with open(env.stub, "r+b") as f:
+        f.write(b"\x00" * 64)
+    fills = []
+    real = ops._fill_middle
+    monkeypatch.setattr(ops, "_fill_middle", lambda *a, **k: (fills.append(1), real(*a, **k))[1])
+    rd = World(env.data, 0, 0, Hook())
+    assert env.promote(rd, urgent=lambda: True).ok and env.read_lib() == env.data
+    assert len(fills) == 2  # filled, mismatch, repaired, filled again
+
+
+def test_the_deferred_repair_runs_once_then_the_row_fails(tmp_path, monkeypatch):
+    env, head, rd = _seam_env(tmp_path)
+    with open(env.stub, "r+b") as f:
+        f.write(b"\x00" * 64)
+    repairs = []
+    # a repair that claims success but leaves the head damaged: the second mismatch must fail the row
+    monkeypatch.setattr(ops, "_repair_stub_ends", lambda *a: repairs.append(1))
+    rd = World(env.data, 0, 0, Hook())
+    r = env.promote(rd, urgent=lambda: True)
+    assert not r.ok and r.state == "failed" and len(repairs) == 1
 
 
 def test_progress_baseline_is_taken_after_the_seam_listing(tmp_path, monkeypatch, caplog):

@@ -1610,7 +1610,7 @@ def _env_s(name: str, default: float) -> float:
 
 
 def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=None, want=None,
-             urgent=None, pause=None, rescue=None, torrent=None, repair=None) -> Result:
+             urgent=None, pause=None, rescue=None, torrent=None, repair=None, ends_checked=False) -> Result:
     t_promote = time.monotonic()
     row = st.get(db, id)
     if row is None:
@@ -1750,7 +1750,8 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             _drop_failed_lines(fpath)
             made = made or (not swapped and os.path.getsize(fpath) == 0)  # it left the file empty: also this promote's to remove
         try:
-            if not swapped and urgent is not None and urgent():  # a player waits: tierfs must see the promote before the head/tail check
+            waits = not swapped and urgent is not None and urgent()
+            if waits:  # a player waits: tierfs must see the promote before the head/tail check
                 try:
                     fd = os.open(fpath, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
                     try:
@@ -1762,9 +1763,15 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
             if not swapped:  # a player read of a seam chunk must not wait for the head/tail check
                 _list_seams_early(stub, fpath, row, head_len, size - tail_len, chunk_size, chunk_digests)
             # the stub's own head and tail must match the manifest before a whole-file fill is spent
-            t_ends = time.monotonic()
-            bad = _stub_ends_problem(stub, man, size, livestitch.undo(stub, id))
-            log.info("promote of %s: head/tail check %.1f s", id[:8], time.monotonic() - t_ends)
+            bad = ""
+            if waits and not ends_checked:
+                # hashing the whole ends would stall the player; step 2's sha256 catches bad ends first
+                log.info("promote of %s: head/tail check deferred, a player waits", id[:8])
+            elif not ends_checked:
+                t_ends = time.monotonic()
+                bad = _stub_ends_problem(stub, man, size, livestitch.undo(stub, id))
+                log.info("promote of %s: head/tail check %.1f s", id[:8], time.monotonic() - t_ends)
+                ends_checked = True
             if bad:
                 res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, step)
                 if res is not None:
@@ -1841,6 +1848,23 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
         spans = livestitch.applied(stub, id) if got != row["sha256"] else []
         why = (_stitch_problem(stub, row, mpath, cpath, spans, livestitch.undo(stub, id),
                                livestitch.edges(stub, id)) if spans else "")
+        if got != row["sha256"] and not spans and not ends_checked and not swapped:  # a stitch changes ends by design
+            # the up-front ends check was deferred (a player waited): damaged ends are repaired
+            # and the middle filled again, once per call
+            try:
+                with open(mpath) as f:
+                    man = man or json.load(f)
+                bad = _stub_ends_problem(stub, man, size, livestitch.undo(stub, id)) if man.get("remote_path") else ""
+            except (OSError, ValueError):
+                bad = ""
+            if bad:
+                if not st.update_if(db, id, "promoting", step=0):
+                    raise _StateMoved("row left state promoting before the ends repair")
+                res = _repair_stub_ends(db, reader, row, man, stub, fpath, bad, 0)
+                if res is not None:
+                    return res
+                return _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map, want,
+                                urgent, pause, rescue, torrent, repair, ends_checked=True)
         if got != row["sha256"] and (not spans or why):
             # The listed chunks cannot be trusted: a retry must refetch them, and
             # players waiting on this file must be told at once.
