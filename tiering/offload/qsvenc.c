@@ -29,6 +29,9 @@
  *        the bitstream holds.
  * nal=:  the source is an Annex-B AVC stream the encoder's own session decodes into video memory (no spool, no copy);
  *        list src n is the n-th decoded picture in display order (what ffmpeg's rawvideo spool numbers), -1 flat grey.
+ * exit codes: 0 done; 1 any failure (one line on stderr); 3 "nal= too many surfaces": the decoded pictures would pass 1 GiB
+ *        (W*H*3/2 per picture, counted from npic= or the list, then from the decoder) - nothing is encoded, the
+ *        caller falls back to the src= spool path.
  * npic=N (with nal=): exit 1 unless the stream decodes to exactly N pictures.
  *
  * The encoder runs in EncodedOrder: it reorders nothing and takes each picture's type from us, so any decode
@@ -178,6 +181,11 @@ static void fill(mfxFrameSurface1 *s, const unsigned char *f) {
 }
 
 #ifndef QSVENC_NO_MAIN  /* the unit test includes this file for the fitting logic above */
+#define NAL_CAP ((size_t)1 << 30)  /* decoded pictures are held until exit: refuse past 1 GiB (exit 3), the caller uses src= */
+static void too_many(size_t frames) {
+    fprintf(stderr, "qsvenc: nal= too many surfaces: %zu pictures of %zu bytes exceed %zu MiB\n", frames, (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1), NAL_CAP >> 20);
+    exit(3);
+}
 /* the Annex-B stream at path decoded into video memory, every picture held (never released: the encoder reads them
  * in place, any number of times); display order, as the decoder emits it. Returns the count */
 static int decode_nal(mfxSession ses, const char *path, int npic, mfxFrameSurface1 ***out) {
@@ -213,6 +221,7 @@ static int decode_nal(mfxSession ses, const char *path, int npic, mfxFrameSurfac
         if (sp && o) {
             do st = MFXVideoCORE_SyncOperation(ses, sp, 60000); while (st == MFX_WRN_IN_EXECUTION);
             need("nal= decode sync", st);
+            if ((size_t)(nd + 1) * W * H * 3 / 2 * (depth > 8 ? 2 : 1) > NAL_CAP) too_many(nd + 1);
             if (nd == cap && !(d = realloc(d, (cap *= 2) * sizeof *d))) die("alloc", 0);
             d[nd++] = o;
         }
@@ -295,6 +304,7 @@ int main(int argc, char **argv) {
     if (extbrc && (hevc || depth != 8)) die("extbrc=1 is AVC 8-bit only", 0);
     if ((!srcf == !nalf) || W < 16 || H < 16 || W % 2 || H % 2 || (depth != 8 && depth != 10) || (depth == 10 && !hevc)) die("unsupported picture", 0);
     size_t fsz = (size_t)W * H * 3 / 2 * (depth > 8 ? 2 : 1);
+    if (nalf && (size_t)(npic >= 0 ? npic : n) * fsz > NAL_CAP) too_many(npic >= 0 ? npic : n);  /* before the device is touched */
     struct stat sb;
     const unsigned char *raw = NULL;
     if (srcf) {

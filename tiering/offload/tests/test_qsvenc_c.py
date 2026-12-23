@@ -87,3 +87,14 @@ def test_trellis_and_tu_are_checked(qsvenc, tmp_path):
         assert rc == 1 and err == "qsvenc: tu= must be 1 to 7"
     rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "tu=7", "trellis=1", *base)  # valid: on to the source file
     assert rc == 1 and err == "qsvenc: cannot read the source pictures"
+
+
+def test_nal_over_the_surface_cap_exits_3(qsvenc, tmp_path):
+    lst = "0 I 26 0\n" + "".join(f"{i} P 26 {i}\n" for i in range(1, 400))  # 400 pictures of 1080p NV12: 1.2 GB
+    rc, err = _run(qsvenc, tmp_path, lst, "w=1920", "h=1080", "nal=" + str(tmp_path / "none.h264"))
+    assert rc == 3 and err.startswith("qsvenc: nal= too many surfaces")
+    rc, err = _run(qsvenc, tmp_path, lst, "w=1920", "h=1080", "npic=400", "nal=" + str(tmp_path / "none.h264"))
+    assert rc == 3
+    # npic= stands in for the list's length: a short list with a long stream is refused too
+    rc, err = _run(qsvenc, tmp_path, "0 I 26 0\n", "w=1920", "h=1080", "npic=400", "nal=" + str(tmp_path / "none.h264"))
+    assert rc == 3
