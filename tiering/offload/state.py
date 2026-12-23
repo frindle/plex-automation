@@ -104,8 +104,14 @@ def open_existing_db(path) -> sqlite3.Connection:
     return open_db(path, create=False)
 
 
+# Every commit is fsynced (synchronous=FULL) and writers queue on one lock, so with the disk busy
+# (the nightly mover, a big copy) a fsync takes seconds and a queued writer can wait out 30 s.
+BUSY_TIMEOUT_S = 120
+
+
 def open_db(path, create: bool = True) -> sqlite3.Connection:
-    db = sqlite3.connect(str(path), timeout=30) if create else connect_existing(path, timeout=30)
+    db = (sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_S) if create
+          else connect_existing(path, timeout=BUSY_TIMEOUT_S))
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=FULL")
