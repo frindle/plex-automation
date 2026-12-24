@@ -692,3 +692,37 @@ class UsenetFile:
     def close(self):
         self.closed = True  # a fetch still out gives its link up when it returns (_give)
         self._fail("closed", keep=True)  # a read still out (a straight read beside a re-read) opens no new link
+
+
+class DirectReader:
+    """ops.RemoteReader with no front end: ``read_range`` of a row's remote path is the posted file's
+    bytes straight from the providers, so only what UsenetFile can prove (a plain post or a stored RAR
+    set). ``nzbs``: {remote path: its NZB file}; ``read_nzb``: ops._read_restore_nzb; ``cfgs``: the
+    providers. Anything else raises CannotTell, which a promote counts as a read error."""
+
+    def __init__(self, nzbs: dict, size: int, read_nzb, cfgs, conn_factory=_Conn):
+        self.nzbs, self.size, self.read_nzb = nzbs, size, read_nzb
+        self.cfgs, self.conn_factory = list(cfgs), conn_factory
+        self.files: dict = {}
+        self.mu = threading.Lock()
+
+    def read_range(self, remote_path: str, offset: int, length: int) -> bytes:
+        if length <= 0:
+            return b""
+        with self.mu:
+            f = self.files.get(remote_path)
+            if f is None:
+                if not self.nzbs.get(remote_path) or not self.cfgs:
+                    raise CannotTell("no NZB or no provider for this copy")
+                try:
+                    raw = self.read_nzb(self.nzbs[remote_path])
+                except (OSError, EOFError):
+                    raise CannotTell("NZB unreadable") from None
+                f = self.files[remote_path] = UsenetFile(raw, self.cfgs[0], self.size, self.conn_factory,
+                                                         alts=self.cfgs[1:])
+        return f.read(offset, length)
+
+    def close(self):
+        with self.mu:
+            for f in self.files.values():
+                f.close()

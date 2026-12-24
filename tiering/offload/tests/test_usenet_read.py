@@ -790,3 +790,45 @@ def test_every_provider_down_fails_the_reader(srv):
     finally:
         u.close()
         two.close()
+
+
+# ------------------------------------------------------------------ the direct reader (no front end)
+
+def test_the_direct_reader_reads_a_plain_post_and_a_stored_rar_set_by_remote_path(srv, tmp_path):
+    import gzip
+    from tiering.offload import ops
+    ids = [f"d{i}@t" for i in range(5)]
+    post(srv, RAR_DATA, ids)
+    plain, packed = tmp_path / "a.nzb", tmp_path / "b.nzb.gz"
+    plain.write_bytes(nzb_of(("x.mkv", ids, 1000)))
+    packed.write_bytes(gzip.compress(rar_set(srv, RAR_DATA, RAR_PIECES)))  # the archive keeps NZBs gzipped
+    r = ur.DirectReader({"/r/a.mkv": str(plain), "/r/b.mkv": str(packed), None: None},
+                        len(RAR_DATA), ops._read_restore_nzb, [srv.cfg()])
+    try:
+        for remote in ("/r/a.mkv", "/r/b.mkv"):
+            for off, n in ((0, 10), (990, 20), (500, 3500), (0, 4500)):
+                assert r.read_range(remote, off, n) == RAR_DATA[off:off + n], (remote, off, n)
+        assert r.read_range("/r/a.mkv", 0, 0) == b""
+        with pytest.raises(ur.CannotTell):  # never fewer bytes than asked
+            r.read_range("/r/a.mkv", 4490, 20)
+        for remote in (None, "/r/other.mkv"):  # a copy with no NZB
+            with pytest.raises(ur.CannotTell):
+                r.read_range(remote, 0, 10)
+    finally:
+        r.close()
+    assert all(f.closed for f in r.files.values()) and len(r.files) == 2
+
+
+def test_the_direct_reader_cannot_tell_for_a_packed_upload_a_lost_nzb_or_no_provider(srv, tmp_path):
+    from tiering.offload import ops
+    ids = [f"r{i}@t" for i in range(3)]
+    post(srv, os.urandom(9000), ids)  # a volume, not the file itself
+    nzb = tmp_path / "p.nzb"
+    nzb.write_bytes(nzb_of(("x.r00", ids, 3000)))
+    for nzbs, cfgs in (({"/r/p.mkv": str(nzb)}, [srv.cfg()]),
+                       ({"/r/p.mkv": str(tmp_path / "gone.nzb")}, [srv.cfg()]),
+                       ({"/r/p.mkv": str(nzb)}, [])):
+        r = ur.DirectReader(nzbs, 50_000, ops._read_restore_nzb, cfgs)
+        with pytest.raises(ur.CannotTell):
+            r.read_range("/r/p.mkv", 0, 10)
+        r.close()

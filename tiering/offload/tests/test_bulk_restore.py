@@ -893,3 +893,91 @@ def test_a_plex_only_failure_says_which_side_failed(lib):
                **lib.kw(notify=lambda row, p: {"arr": "RescanMovie 1", "plex": "failed: X"}))
     ev = [e for e in st.events(lib.db, lib.rows[0]) if e["kind"] == "bulk_restore_rescan_incomplete"]
     assert ev and ev[0]["detail"] == {"arr": "ok", "plex": "failed"}
+
+
+# ------------------------------------------------------------------ the direct reader (front end dead)
+
+def _direct(tmp_path, monkeypatch, err=None, corrupt_at=None):
+    """An offloaded row and the real wiring with the direct reader selected. The provider is
+    faked where the reader meets it (usenet_read.UsenetFile): `err` is what a read raises,
+    `corrupt_at` a wrong byte it returns."""
+    from tiering.offload import runner
+    from tiering.offload import usenet_read as ur
+    monkeypatch.setattr(ops, "_sleep", lambda s: None)
+    monkeypatch.delenv("TIERFS_REMOTE_BASE", raising=False)  # no front end is set up: none may be asked
+    e = Env(tmp_path)
+    assert e.offload().state == "offloaded"
+    e.fake_tierfs()
+    nzb = tmp_path / "m.nzb"
+    nzb.write_bytes(b"<nzb/>")
+    assert st.update_if(e.db, ID, "offloaded", nzb_path=str(nzb))
+    made = []
+
+    class File(FakeReader):
+        def __init__(self, raw, cfg, size, conn_factory=None, alts=()):
+            super().__init__(e.data, corrupt_at=corrupt_at)
+            self.args, self.closed = (raw, cfg.host, size, len(alts)), False
+            made.append(self)
+
+        def read(self, off, n):
+            if err is not None:
+                raise err
+            return self.read_range(None, off, n)
+
+        def close(self):
+            self.closed = True
+    monkeypatch.setattr(ur, "UsenetFile", File)
+    cfg = runner.Config.from_env({"TIERING_DB": str(e.root / "state.db"),
+                                  "TIERFS_MANIFESTS": str(e.root / "manifests"), "TIERING_APPLY": "0"})
+    wire = br._wire_restore(cfg, {br.DIRECT_ENV: "1", "NNTP_PRIMARY_HOST": "news.invalid"})
+
+    def go():
+        return br.restore(e.db, st, br.Opts(apply=True), promote=wire["promote"], precheck=wire["precheck"],
+                          resolve=lambda r: r["lib_path"], hash_file=ops._sha256_file, notify=lambda *a: {})
+    return e, go, made
+
+
+@pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
+def test_the_direct_reader_brings_a_file_home_with_no_front_end(tmp_path, monkeypatch):
+    e, go, made = _direct(tmp_path, monkeypatch)
+    s = go()
+    assert s["restored"] == 1 and s["failed"] == 0 and s["hash_bad"] == 0, s
+    assert st.get(e.db, ID)["state"] == "whole" and not os.path.islink(e.lib) and e.read_lib() == e.data
+    # one reader for the precheck and the promote, over the row's own NZB, closed after
+    assert [f.args for f in made] == [(b"<nzb/>", "news.invalid", len(e.data), 0)] and made[0].closed
+
+
+@pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
+def test_a_wrong_byte_from_the_direct_reader_swaps_nothing(tmp_path, monkeypatch):
+    e, go, made = _direct(tmp_path, monkeypatch, corrupt_at=10 * MIB + 4096)  # in the middle
+    s = go()
+    assert s["restored"] == 0 and s["failed"] == 1, s
+    assert st.get(e.db, ID)["state"] == "failed" and os.path.islink(e.lib)
+
+
+@pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
+def test_an_upload_the_direct_reader_cannot_read_is_refused_before_its_promote(tmp_path, monkeypatch):
+    from tiering.offload import usenet_read as ur
+    e, go, made = _direct(tmp_path, monkeypatch, err=ur.Permanent("compressed"))
+    s = go()
+    assert s["restored"] == 0 and s["failed"] == 1, s
+    # no promote ran: the row is as it was, and no read error counts against it
+    assert st.get(e.db, ID)["state"] == "offloaded" and os.path.islink(e.lib)
+    assert "promote_read_error" not in {ev["kind"] for ev in st.events(e.db, ID)}
+    assert made[0].closed
+
+
+def test_the_front_end_stays_the_reader_unless_the_direct_one_is_selected(tmp_path, monkeypatch, caplog):
+    from tiering.offload import altmount, runner
+    monkeypatch.delenv("TIERFS_REMOTE_BASE", raising=False)
+    cfg = runner.Config.from_env({"TIERING_DB": str(tmp_path / "state.db"), "TIERING_APPLY": "0"})
+    for env in ({}, {br.DIRECT_ENV: "0"}):
+        with pytest.raises(altmount.AltMountError):  # the WebDAV reader, which needs its base
+            br._wire_restore(cfg, env)
+    with caplog.at_level("ERROR"):
+        assert br.main(["--apply"], env_for(tmp_path)) == 2
+    assert "TIERFS_REMOTE_BASE is not set" in caplog.text
+    caplog.clear()
+    with caplog.at_level("ERROR"):  # selected: the front end's address is not asked for
+        assert br.main(["--apply"], env_for(tmp_path, **{br.DIRECT_ENV: "1"})) == 2
+    assert "TIERFS_REMOTE_BASE" not in caplog.text and "no state database" in caplog.text

@@ -38,6 +38,11 @@ a title a player is waiting on: a player of a still-offloaded title waits up to 
 drill's sequential fill (the drill passes no `want`). Run it when nobody is watching, or in
 small --limit batches.
 
+With the front end dead: TIERING_RESTORE_DIRECT=1 makes restore mode read the articles itself
+(usenet_read.DirectReader, NNTP_PRIMARY_* and NNTP_SECONDARY_*). It answers only for a plain post
+or a stored RAR set; any other upload is refused before its promote starts. The checks are the
+promote's own, so the chunk list and the sha256 still stand before anything is swapped.
+
 Output is counts and opaque row ids only: no titles, no paths. A failure reason has every
 path-like token replaced.
 """
@@ -68,6 +73,7 @@ LOCAL_STALL = frozenset({"promote_disk_full", "promote_write_error"})
 # stalls that only happen after (some of) the middle was asked for
 READ_ATTEMPT = frozenset({"promote_short_read", "promote_read_error", "promote_write_error"})
 NO_SPACE_PREFIX = "not enough free space"  # promote's own check before the fill
+DIRECT_ENV = "TIERING_RESTORE_DIRECT"  # "1": restore reads the providers itself (usenet_read), not the front end
 
 _PATHISH = re.compile(r"\S*[/\\]")
 
@@ -610,7 +616,7 @@ def main(args, env=None, deps=None) -> int:
         if opts.apply and not cfg.manifests:
             log.error("bulk-restore: --apply needs TIERFS_MANIFESTS")
             return 2
-        if (opts.apply or opts.verify_only) and not e.get("TIERFS_REMOTE_BASE"):
+        if (opts.apply and e.get(DIRECT_ENV) != "1" or opts.verify_only) and not e.get("TIERFS_REMOTE_BASE"):
             log.error("bulk-restore: TIERFS_REMOTE_BASE is not set")
             return 2
         if not os.path.exists(cfg.db):  # nothing to look at; never create a database here
@@ -670,13 +676,34 @@ def _wire_plan(cfg) -> dict:
 
 def _wire_restore(cfg, e) -> dict:
     import shutil
-    from . import altmount, bgreads, ops
+    from . import altmount, bgreads, nntp_stat, ops, usenet_read
     from . import notify as notify_mod
-    reader = altmount.WebDavReader()
+    direct = e.get(DIRECT_ENV) == "1"
+    reader = None if direct else altmount.WebDavReader()
+    cfgs = [pc for pc in (nntp_stat.ProviderCfg.from_env(n, e) for n in ("primary", "secondary")) if pc]
+    made = {}  # row id -> its direct reader, from the precheck to the end of its promote
+
+    def reader_for(row):
+        if not direct:
+            return reader
+        if row["id"] not in made:
+            made[row["id"]] = usenet_read.DirectReader(
+                {row.get("remote_path"): row.get("nzb_path"),
+                 row.get("twin_remote_path"): row.get("twin_nzb_path")},
+                int(row.get("size") or 0), ops._read_restore_nzb, cfgs)
+        return made[row["id"]]
+
+    def drop(row):
+        r = made.pop(row["id"], None)
+        if r is not None:
+            r.close()
 
     def promote(db, row):
-        return ops.promote(db, row["id"], reader, apply=True, manifest_dir=cfg.manifests,
-                           path_map=cfg.path_map)
+        try:
+            return ops.promote(db, row["id"], reader_for(row), apply=True, manifest_dir=cfg.manifests,
+                               path_map=cfg.path_map)
+        finally:
+            drop(row)
 
     def resolve(row):
         lib, _ = ops._resolve_lib(row["lib_path"], cfg.path_map)
@@ -693,6 +720,12 @@ def _wire_restore(cfg, e) -> dict:
                   ops.chunks_path(cfg.manifests, row["id"])):
             if not os.access(f, os.R_OK):
                 return "manifest or chunk list is not readable"
+        if direct:  # a packed upload is refused here: a promote would count read errors against the row
+            try:
+                reader_for(row).read_range(row["remote_path"], row["head_len"], 1)
+            except usenet_read.CannotTell as ex:
+                drop(row)
+                return f"the direct reader cannot read this upload: {ex}"
         return ""
 
     return {"promote": promote, "resolve": resolve, "hash_file": ops._sha256_file,
