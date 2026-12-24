@@ -5917,7 +5917,11 @@ def aux_fill(S, c):
         S.aux_have.remove(b)
     else:
         i0, i1 = S.aux_blocks[b][:2]
-        S.aux_by[i0:i1] = aux_block(S, i0, i1)
+        S.aux_by[i0:i1] = by = aux_block(S, i0, i1)
+        # a long gap's packets are known only now (the plan balanced a short gap's): move some next door where an
+        # interval has no room for a picture (12-14, 1464: 1678 bytes for 1 s of 1080p left by its audio)
+        # shortcut: within this block only, so an interval at a block's edge borrows from one side
+        balance_aux(S.ivs[i0:i1], by, S.kidx[i0:i1], S.kidx[i1] if i1 < len(S.kidx) else S.N, S.ps_est, S.pid, fb=S.fb)
     S.aux_have.append(b)
     if not getattr(S, "aux_keep", False):
         for old in S.aux_have[:-AUX_KEEP]:
@@ -7789,11 +7793,6 @@ def build_chunk(S, c):
     ch, ivs, vtn = S.chunks[c], S.ivs, S.vtn
     i0, i1 = ch["i0"], ch["i1"]
     blk = aux_fill(S, c) if getattr(S, "aux_blocks", None) else None
-    if blk is not None:
-        # a long gap's packets are known only now (the plan balanced a short gap's): move some next door where an
-        # interval has no room for a picture (12-14, 1464: 1678 bytes for 1 s of 1080p left by its audio)
-        # shortcut: within this chunk only, so an interval at a chunk's edge borrows from one side
-        balance_aux(ivs[i0:i1], S.aux_by[i0:i1], S.kidx[i0:i1], ch["k1"], S.ps_est, S.pid, fb=S.fb)
     # each interval's rate from its room: a long gap's around this block's packets, a short gap's from the plan
     tight = getattr(S, "tight", None) and S.tight[i0:i1] or None
     if blk is not None:
