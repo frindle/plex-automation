@@ -903,13 +903,15 @@ def test_with_hevc_live_gpu_4k_only_pictures_above_1440p_go_to_the_gpu(monkeypat
 def test_a_failed_encode_is_tried_again_until_no_release_is_left(stub, monkeypatch, enc, fails, ok):
     monkeypatch.setattr(ls, "GPU_WAIT_S", 0.01)
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
-    monkeypatch.setattr(ls, "GIVE_UP_S", 0.5)
+    monkeypatch.setattr(ls, "GIVE_UP_S", 3600.0)
     monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
     n = [0]
 
     def build(S, c):
         n[0] += 1
         if n[0] <= fails:
+            if n[0] == 7:  # the time limit passes at the seventh failure, however slow the machine is
+                ls.GIVE_UP_S = 0.0
             raise sx.ToolError("ffmpeg failed: no free encode session")
         return _build(S, c)
     told = []
@@ -917,7 +919,7 @@ def test_a_failed_encode_is_tried_again_until_no_release_is_left(stub, monkeypat
     try:
         assert r.take(4)
         r.seen(set(range(14)) - {4})
-        t = time.monotonic() + 10
+        t = time.monotonic() + 60
         while r.pending() and r.error() is None and time.monotonic() < t:
             time.sleep(0.02)
     finally:
@@ -1746,6 +1748,8 @@ def test_a_run_past_run_max_keeps_what_it_knows_at_its_time_cap(monkeypatch):
     monkeypatch.setattr(ops, "RUN_S", 0.3)
     monkeypatch.setattr(ops, "RUN_MAX", 16)
     rd = RunReader(400, range(400), hang=set(range(33, 400)))  # reads past 32 never come back
+    # the time cap passes when a read hangs: a loaded machine may take longer than RUN_S over the ones that answer
+    monkeypatch.setattr(ops, "_mono", lambda: ops.RUN_S if max(rd.calls, default=0) > 32 else 0.0)
     try:
         run = rd.run(0)
         assert set(range(1, 17)) <= run and max(run) < 33
@@ -1770,18 +1774,15 @@ def test_run_steps_read_run_max_when_called_without_a_cap(monkeypatch):
 
 
 def test_a_245_chunk_run_with_one_side_closed_takes_at_most_four_rounds():
-    rd = RunReader(600, range(0, 246))
-    stamps = []
+    rd, seen, rounds = RunReader(600, range(0, 246)), {}, set()
     read = rd.read_range
 
-    def slow(path, off, n):
-        stamps.append(time.monotonic())
-        time.sleep(0.1)  # a round's reads all start inside this gap
+    def counted(path, off, n):
+        rounds.add(len(seen))  # verdicts go in between rounds: every read of a round sees the same count
         return read(path, off, n)
-    rd.read_range = slow
-    assert rd.run(0) == set(range(1, 246))
-    rounds = 1 + sum(b - a > 0.08 for a, b in zip(sorted(stamps), sorted(stamps)[1:]))
-    assert rounds <= 4
+    rd.read_range = counted
+    assert rd.run(0, seen=seen) == set(range(1, 246))
+    assert 1 < len(rounds) <= 4
 
 
 def test_the_lost_run_around_a_gone_chunk_is_found_each_way_in_a_few_reads():
@@ -1861,7 +1862,9 @@ def test_a_probe_read_that_hangs_counts_as_unknown_and_players_are_kept_waiting(
 
 def test_a_probe_whose_reads_all_queue_waits_past_probe_s_and_one_that_told_nothing_is_not_still_there(monkeypatch):
     monkeypatch.setattr(ops, "PROBE_S", 0.2)
-    slow = [0.0]
+    slow, t = [0.0], iter([0.0])
+    # after the start it is 0.3: past PROBE_S, inside PROBE_S * PROBE_BLIND_X, however long a loaded machine takes
+    monkeypatch.setattr(ops, "_mono", lambda: next(t, 0.3))
 
     def how(path, k):  # the reads sit behind the fill's own, then answer
         time.sleep(slow[0])
@@ -2585,15 +2588,21 @@ def test_with_cpu_encodes_off_one_failed_gpu_probe_does_not_end_the_rebuild(stub
 def test_with_cpu_encodes_off_a_gpu_that_never_opens_ends_the_rebuild_after_the_time_limit(stub, monkeypatch):
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
-    monkeypatch.setattr(ls, "GIVE_UP_S", 0.3)
+    monkeypatch.setattr(ls, "GIVE_UP_S", 3600.0)
     monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
     monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
     _hevc_layout(monkeypatch)
     real, looks, errs = ls.pick_encoder, [], []
-    monkeypatch.setattr(ls, "pick_encoder", lambda c: looks.append(c) or real(c, run=_gpu_probe(())))
+
+    def look(c):
+        looks.append(c)
+        if len(looks) == 5:  # the time limit passes at the fifth look, however slow the machine is
+            ls.GIVE_UP_S = 0.0
+        return real(c, run=_gpu_probe(()))
+    monkeypatch.setattr(ls, "pick_encoder", look)
     r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), plan=_plan, build=_build,
                   on_error=errs.append)
-    _run(r)
+    _run(r, 60.0)
     assert len(looks) > 3 and len(errs) == 1
     assert isinstance(r.error(), ls.RescueError) and "TIERING_CPU_ENCODE" in str(r.error())
     assert open(stub.path, "rb").read() == stub.data  # nothing was patched
@@ -2837,18 +2846,22 @@ class NeedRescue(FakeRescue):
 
 
 class WidthReader(FakeReader):
-    """counts the reads out at once"""
+    """counts the reads out at once; each stays 0.15 s, then until `meet` have been out at once"""
 
-    def __init__(self, data):
+    def __init__(self, data, meet=1):
         super().__init__(data)
         self.now = self.peak = 0
-        self.lock = threading.Lock()
+        self.lock, self.meet = threading.Condition(), meet
 
     def read_range(self, remote_path, offset, length):
         with self.lock:
             self.now += 1
             self.peak = max(self.peak, self.now)
+            self.lock.notify_all()
         time.sleep(0.15)
+        with self.lock:  # a loaded machine starts the next read later than any fixed hold
+            if not self.lock.wait_for(lambda: self.peak >= self.meet, 30):
+                self.meet = 0  # it never comes: the reads after this one do not wait for it again
         try:
             return super().read_range(remote_path, offset, length)
         finally:
@@ -2872,7 +2885,8 @@ def wide_env(tmp_path, monkeypatch):
 @pytest.mark.parametrize("hot,rescue,peak", [(True, NeedRescue, "need"), (True, FakeRescue, "wide"),
                                              (False, NeedRescue, "one")])
 def test_chunks_the_rebuild_waits_for_are_fetched_wider_only_while_watched(wide_env, hot, rescue, peak):
-    reader = WidthReader(wide_env.data)
+    wide = ops.DEFAULT_STREAM_FETCHES
+    reader = WidthReader(wide_env.data, {"need": wide + 1, "wide": wide, "one": 1}[peak])
     r = wide_env.promote(reader, urgent=lambda: hot, rescue=rescue(), pause=lambda: None)
     assert r.ok and r.state == "whole", r
     if peak == "need":
@@ -3134,7 +3148,7 @@ def test_a_file_with_a_piece_built_keeps_its_encoder_and_the_stretch_holds(stub,
 def test_a_held_stretch_is_told_once_after_the_alert_time_and_the_error_stands_only_after_the_limit(stub, monkeypatch):
     monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
     monkeypatch.setattr(ls, "MACHINE_ALERT_S", 0.0)
-    monkeypatch.setattr(ls, "GIVE_UP_S", 0.3)
+    monkeypatch.setattr(ls, "GIVE_UP_S", 3600.0)
     told = []
     r = _rescue(stub, [])
     r._on_hold = told.append
@@ -3144,6 +3158,8 @@ def test_a_held_stretch_is_told_once_after_the_alert_time_and_the_error_stands_o
     with pytest.raises(ls._NoGpu):
         while True:
             r._machine(job, e)
+            if job["holds"] == 2:  # the time limit passes after the second hold, however slow the machine is
+                ls.GIVE_UP_S = 0.0
     assert len(told) == 1 and job["holds"] >= 2
 
 
