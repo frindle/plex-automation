@@ -6,7 +6,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
-import test_substitute as TS  # noqa: E402
 from tiering.offload import backups as bk  # noqa: E402
 from tiering.offload import state as st  # noqa: E402
 

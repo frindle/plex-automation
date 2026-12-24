@@ -1,5 +1,6 @@
 """PAR2 repair of lost articles in a promote: capacity before any download, the needed recovery
 volumes only, every rebuilt slice and chunk verified, the retry cap, the strike. Synthetic data."""
+import hashlib
 import os
 import random
 import struct
@@ -626,3 +627,74 @@ def test_a_rescue_needing_a_parked_chunk_ends_the_fill_instead_of_waiting_for_ev
     lo = 12 * MIB + 1000  # chunk 0 of the middle
     r = p.env.promote(LossyReader(p.env.data, [(lo, lo + 300_000)]), repair=p.hook, rescue=_WaitingRescue())
     assert not r.ok and r.reason == ops.REASON_CHUNK_MISMATCH
+
+
+# ---- after a live stitch: the exact original back (Hook.restore)
+
+class Reader(FakeUsenet):
+    """The upload's articles: the original's bytes, zeros where ``gone`` ranges are."""
+
+    def __init__(self, p, gone):
+        super().__init__(p.index, p.parts)
+        self.data, self.gone = p.data, gone
+
+    def read(self, off, n, lenient=False):
+        b = bytearray(self.data[off:off + n])
+        for lo, hi in self.gone:
+            a, z = max(lo, off), min(hi, off + n)
+            if a < z:
+                b[a - off:z - off] = bytes(z - a)
+        return bytes(b)
+
+
+def stitched(p, tmp_path, spans=((9 * S, 11 * S),)):
+    """The library file as a live stitch leaves it: other bytes where the original's were lost."""
+    b = bytearray(p.data)
+    for lo, hi in spans:
+        b[lo:hi] = RNG.randbytes(hi - lo)
+    lib = tmp_path / "lib.mkv"
+    lib.write_bytes(bytes(b))
+    return str(lib)
+
+
+def hook_for(p, tmp_path, usenet):
+    db = st.open_db(str(tmp_path / "t.db"))
+    return repair.Hook(db, "r1", "n.nzb", lambda _p: p.raw, lambda: usenet), db
+
+
+def test_a_stitched_file_gets_its_original_bytes_back_from_articles_and_recovery_data(tmp_path):
+    p = Plain(tmp_path)
+    lib = stitched(p, tmp_path)  # slices 9 and 10 are another release's; no article has slice 9
+    u = Reader(p, [(9 * S, 10 * S)])
+    h, db = hook_for(p, tmp_path, u)
+    tmp = str(tmp_path / "lib.par2")
+    stats = h.restore(lib, len(p.data), C, tmp, hashlib.sha256(p.data).hexdigest())
+    assert open(tmp, "rb").read() == p.data and stats["lost"] == 1
+    assert u.fetched == [["v0@t"]]  # the smallest volume, 2 blocks
+    assert open(lib, "rb").read() != p.data  # the library file is not touched
+    h.repaired(stats["chunks"], stats)
+    ev = [e for e in st.events(db, "r1") if e["kind"] == "parity_repaired"]
+    assert ev and ev[0]["detail"]["bytes"] == stats["bytes"] == 2 * S
+    assert repair.pending_strike(db, "r1")
+
+
+def test_a_stitched_file_that_is_not_the_original_after_the_repair_is_refused_and_not_retried(tmp_path):
+    p = Plain(tmp_path)
+    lib = stitched(p, tmp_path)
+    h, db = hook_for(p, tmp_path, Reader(p, []))
+    tmp = str(tmp_path / "lib.par2")
+    with pytest.raises(RepairFailed) as e:
+        h.restore(lib, len(p.data), C, tmp, "0" * 64)  # the row was not the upload's file before the stitch
+    assert e.value.reason == "sha_mismatch" and e.value.final and not os.path.exists(tmp)
+    h2, _ = hook_for(p, tmp_path, Reader(p, []))
+    assert h2.restore(lib, len(p.data), C, tmp, "0" * 64) is None  # a final outcome: not tried again
+
+
+def test_more_lost_than_the_recovery_data_covers_is_refused_before_any_volume_is_fetched(tmp_path):
+    p = Plain(tmp_path)
+    lib = stitched(p, tmp_path, ((9 * S, 15 * S),))
+    u = Reader(p, [(9 * S, 15 * S)])  # 6 slices lost, 5 recovery blocks
+    h, _ = hook_for(p, tmp_path, u)
+    with pytest.raises(RepairFailed) as e:
+        h.restore(lib, len(p.data), C, str(tmp_path / "x"), "0" * 64)
+    assert e.value.reason == "too_many_lost" and u.fetched == []
