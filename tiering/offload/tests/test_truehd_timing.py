@@ -119,3 +119,24 @@ def test_a_cut_short_major_sync_unit_is_a_refusal_not_a_crash():
     for n in (5, 12, 20):
         with pytest.raises(stitch.ToolError):
             stitch.thd_restart(b"\0\0\0\0" + stitch.TRUEHD_MAJOR + b"\0" * (n - 8), 5)
+
+
+def test_a_decoder_that_never_compares_the_check_byte_is_a_refusal_not_a_zero(tmp_path, monkeypatch):
+    orig = original(tmp_path, "z", "5.1", 2)
+    monkeypatch.setattr(stitch, "audio_run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, b"", b""))
+    with pytest.raises(stitch.ToolError, match="did not compare"):
+        stitch.thd_running_check(str(tmp_path / "c.thd"), [], [orig[0]])
+
+
+def test_a_decoder_that_holds_zero_is_told_from_one_that_holds_nothing(tmp_path, monkeypatch):
+    orig = original(tmp_path, "z", "5.1", 2)
+    seen = []
+
+    def fake(cmd, **k):
+        seen.append(1)
+        # first decode: no warning (the stored 0 equals the held 0); second, with 0x5a stored: it names its own 00
+        err = b"" if len(seen) == 1 else b"[truehd @ 0x1] Lossless check failed - expected 5a, calculated 00\n"
+        return subprocess.CompletedProcess(cmd, 0, b"", err)
+    monkeypatch.setattr(stitch, "audio_run", fake)
+    assert stitch.thd_running_check(str(tmp_path / "c.thd"), [], [orig[0]]) == 0
+    assert len(seen) == 2
