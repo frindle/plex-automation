@@ -239,6 +239,31 @@ def test_a_row_searched_before_waits_behind_one_never_searched_and_the_oldest_se
         e.close()
 
 
+@pytest.mark.parametrize("how", ["unsure", "raises"])
+def test_a_row_whose_search_never_gets_an_answer_does_not_stop_the_rows_behind_it_every_night(tmp_path, how):
+    names = ["Alpha", "Bravo"]
+    e = Env(tmp_path, names)
+    try:
+        for k, n in enumerate(names):
+            p = nz.archive_nzb(make_nzb([f"alt-{n}@t"]), str(tmp_path / "arch"), f"{n}.2020.1080p.WEB-DL-B0")
+            e.state.rows[f"{k:016x}"]["nzb_path2"] = p
+            e.state.kv[f"backups:{k:016x}"] = {"list": [wbk.new_entry(p, make_nzb([f"alt-{n}@t"]))], "dead": []}
+        asked = []
+
+        def search(row, exclude, need, over):
+            asked.append(row["id"])
+            if row["id"] == f"{0:016x}":  # Alpha: the same listing fails every night, and ends the night's top-up
+                if how == "raises":
+                    raise nz.NewznabError("no answer")
+                return {"candidates": [], "unsure": True}
+            return {"candidates": []}
+        for night in range(3):
+            wbk.fill(None, list(e.state.rows.values()), search=search, archive=None, now=DAY15 + night * 86400, s=e.state)
+        assert asked == [f"{0:016x}", f"{1:016x}", f"{0:016x}", f"{0:016x}"]  # Bravo's turn came; Alpha still asked nightly
+    finally:
+        e.close()
+
+
 # ---- a loss found at night
 
 def _night(tmp_path, monkeypatch, proven=True, ruled_out=True, **kw):
