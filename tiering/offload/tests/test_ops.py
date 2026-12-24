@@ -343,6 +343,33 @@ def test_offload_open_handles_blocks_punching(env):
     assert_offloaded(env)
 
 
+def test_offload_never_punches_a_stub_written_after_it_was_hashed(env):
+    assert not env.offload(open_check=lambda p: [1234], open_timeout=0.05).ok
+    at = st.get(env.db, ID)["head_len"] + MIB
+    with open(env.stub, "r+b") as f:  # the holder writes through its descriptor, then closes
+        f.seek(at)
+        f.write(b"edited")
+    r = env.offload()
+    assert not r.ok and r.state == "offloading" and "not punching" in r.reason
+    with open(env.stub, "rb") as f:
+        f.seek(at)
+        assert f.read(6) == b"edited"  # the changed file is still whole
+    assert os.stat(env.stub).st_blocks * 512 >= len(env.data)
+
+
+def test_offload_resumes_a_punch_cut_short_before_the_mtime_was_put_back(env):
+    assert not env.offload(open_check=lambda p: [1234], open_timeout=0.05).ok
+    lo, hi = ops.punch_range(st.get(env.db, ID))
+    fd = os.open(env.stub, os.O_RDWR)
+    try:
+        ops.punch_hole(fd, lo, hi - lo)  # the crash came before os.utime
+    finally:
+        os.close(fd)
+    os.utime(env.stub, ns=(MTIME_NS + 10**9, MTIME_NS + 10**9))  # where the punch left the mtime, on any file system
+    assert env.offload().ok
+    assert_offloaded(env)
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /proc")
 def _unpriv_scan(path):
     # CI runs unprivileged; other users' /proc/*/fd cannot be read there.

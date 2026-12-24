@@ -1486,6 +1486,12 @@ def _punch_and_verify(db, id, cur, stub) -> str:
         if fs.st_nlink != 1:
             return f"stub has {fs.st_nlink} links (a live name still points at it); not punching"
         lo, hi = punch_range(cur)
+        # written since it was hashed (a process that held L open over the swap): the bytes the
+        # punch would drop are no longer the ones the remote holds. A punch that was cut short
+        # before the mtime was put back has the range released already, and goes on.
+        if fs.st_size != size or (fs.st_mtime_ns != cur["mtime_ns"] and not _punch_released(
+                fs.st_blocks * 512, size, head_len, tail_len, lo, hi)):
+            return "stub size or mtime differs from the hashed file; not punching"
         punch_hole(fd, lo, hi - lo)
         os.fsync(fd)
     finally:
