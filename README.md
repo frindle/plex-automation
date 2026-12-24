@@ -59,7 +59,7 @@ A request passes with any of: a valid Access JWT (signature, expiry, issuer and 
 
 `/share` pages need a validated JWT in every mode, so set `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUDS` before deploying this version or friends lose access.
 
-Action routes change things, so a request that would change something must be a `POST` with `Content-Type: application/json` (a body-less or form/text POST is refused 415, a GET 405): `/verify-labels`, `/purge-non-radarr`, `/delete-paths` (body `{"paths": [...]}`), `/torrent-move`, and `/plex-dupe-fix?apply=1`, `/orphan-scan?delete=1`, `/retire-seeds?apply=1`, `/upgrade-lane-cap?apply=1`, `/relabel-by-plex?apply=1`, `/unlabel-library-seeds?apply=1`, `/fix-stuck-upgrade-tags?apply=1`. Their dry-run reports stay on `GET`. Example: `curl -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -d '{}' '<base>/retire-seeds?apply=1'`.
+Action routes change things, so a request that would change something must be a `POST` with `Content-Type: application/json` (a body-less or form/text POST is refused 415, a GET 405): `/verify-labels`, `/purge-non-radarr`, `/delete-paths` (body `{"paths": [...]}`), `/torrent-move`, `/needs-you/decide` (body `{"key", "action"}`), and `/plex-dupe-fix?apply=1`, `/orphan-scan?delete=1`, `/retire-seeds?apply=1`, `/upgrade-lane-cap?apply=1`, `/relabel-by-plex?apply=1`, `/unlabel-library-seeds?apply=1`, `/fix-stuck-upgrade-tags?apply=1`. Their dry-run reports stay on `GET`. Example: `curl -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -d '{}' '<base>/retire-seeds?apply=1'`.
 
 The Plex token is sent as the `X-Plex-Token` header and scrubbed from any error text.
 

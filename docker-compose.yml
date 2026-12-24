@@ -32,6 +32,10 @@ services:
       # Plex tiering errors for the home queue's daily email digest (plex_digest.py): off unless both are set.
       DIGEST_QUEUE_URL: "${DIGEST_QUEUE_URL:-}"
       DIGEST_QUEUE_TOKEN: "${DIGEST_QUEUE_TOKEN:-}"
+      # Pushes to a phone, and the address of the /needs-you page a tap on one opens (needs_you.py).
+      PUSHOVER_TOKEN: "${PUSHOVER_TOKEN:-}"
+      PUSHOVER_USER: "${PUSHOVER_USER:-}"
+      NEEDS_YOU_URL: "${NEEDS_YOU_URL:-}"
       SEEDING_DIR: "/data/Downloads/Just4Seeding"
       # Top-level folder names under Complete that /complete-orphans must
       # never delete regardless of tracked/age status -- the long-term

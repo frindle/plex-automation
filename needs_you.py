@@ -13,7 +13,9 @@ import time
 from html import escape
 
 LOCK = threading.Lock()
+START = time.time()
 PUSH_GAP_S = 1800   # at most one push in this long; items that arrive meanwhile go out as one push
+SILENT_S = 3600     # the runner polls once a minute; quiet for this long it is dead or hangs
 KEEP_S = 14 * 86400  # a finished item stays on the page this long
 LIVE = ('open', 'decided', 'failed')
 
@@ -32,6 +34,17 @@ WHAT = {  # the push says only this: no title, path, host or id goes to a third 
     'history_shrunk': "Plex's play history shrank",
     'runner_crash_loop': 'the tiering runner keeps crashing',
     'mass_loss': 'many files are lost at once',
+    'l_gone_mass': 'many library files are missing at once',
+    'l_superseded_mass': 'many library files are missing at once',
+    'weekly_failed': 'the nightly file check has not worked for days',
+    'redownload_stalled': 'a lost file could not be downloaded again',
+    'lost_no_way_back': 'a lost file has no way back',
+    'lost_recover_blocked': 'a lost file cannot be put back in its place',
+    'lost_file': 'a file is lost',
+    'l_shuffle': 'a library file is not where it should be',
+    'arr_detached_stuck': 'a library file is not where it should be',
+    'local_file_damaged': 'a library file is damaged',
+    'runner_silent': 'the automation has stopped',
     'decision_failed': 'a fix did not work',
 }
 
@@ -44,7 +57,6 @@ def _load(path):
         d = {}
     d = d if isinstance(d, dict) else {}
     d.setdefault('items', {})
-    d.setdefault('push', {})
     return d
 
 
@@ -55,62 +67,63 @@ def _save(path, d):
     os.replace(tmp, path)
 
 
-def _flush(d, now, waiting=()):
-    """The push text now due (or None); updates the push state.  Held items wait for the next call."""
-    p = d['push']
-    w = p['waiting'] = p.get('waiting', []) + list(waiting)
-    if not w or now - p.get('last', 0) < PUSH_GAP_S:
-        return None
-    p['waiting'], p['last'] = [], now
-    what = list(dict.fromkeys(w))
-    return f'Needs you: {what[0]}.' if len(w) == 1 else f'{len(w)} things need you: {"; ".join(what)}.'
+def _close(d, key, text, now):
+    it = d['items'].get(key) or {}
+    it.pop('left', None)
+    if it.get('state') in LIVE:
+        it.update(state='done', outcome=text[:300], ended=now)
 
 
-def _send(push, msg, url):
-    if msg:
-        try:
-            push('Plex needs you', msg, url or None)
-        except Exception:  # noqa: BLE001  # the page still has it
-            pass
-
-
-def note(path, body, now, push, url=''):
-    """An alert body with a ``needs_you`` dict: open, count again, or close an item."""
+def note(path, body, now):
+    """An alert body with a ``needs_you`` dict: open, count again, or close an item.  `tick` pushes it."""
     ny = body['needs_you']
     key = str(ny.get('key') or '')[:80]
     if not key:
         return
     with LOCK:
         d = _load(path)
-        items, it = d['items'], d['items'].get(key)
+        items = d['items']
         for k in [k for k, v in items.items() if v['state'] == 'done' and now - v.get('ended', now) > KEEP_S]:
             del items[k]
+        it = items.get(key)
         if ny.get('close'):
+            _close(d, key, str(ny.get('outcome') or 'It cleared by itself.'), now)
+        elif not (it and it.get('left')):  # the person said "leave it": quiet until it is solved once
+            acts = [a for a in ny.get('actions') or [] if a in LABELS and a != 'leave'] + ['leave']
+            fresh = {'title': str(ny.get('title') or '')[:200], 'text': str(ny.get('text') or '')[:600], 'actions': acts}
             if it and it['state'] in LIVE:
-                it.update(state='done', outcome=str(ny.get('outcome') or 'It cleared by itself.')[:300], ended=now)
-                _save(path, d)
-            return
-        acts = [a for a in ny.get('actions') or [] if a in LABELS and a != 'leave'] + ['leave']
-        fresh = {'title': str(ny.get('title') or '')[:200], 'text': str(ny.get('text') or '')[:600], 'actions': acts}
-        kind = str(body.get('kind') or '')
-        if it and it['state'] in LIVE:
-            it.update(fresh, count=it['count'] + 1)
-            msg = _flush(d, now)
-        else:
-            items[key] = {**fresh, 'first': now, 'count': 1, 'state': 'open', 'outcome': ''}
-            msg = _flush(d, now, [WHAT.get(kind, 'something needs a look')])
+                it.update(fresh, count=it['count'] + 1)
+            else:
+                items[key] = {**fresh, 'first': now, 'count': 1, 'state': 'open', 'outcome': '',
+                              'tell': WHAT.get(str(body.get('kind') or ''), 'something needs a look')}
         _save(path, d)
-    _send(push, msg, url)
 
 
-def flush(path, now, push, url=''):
-    """Held pushes whose wait is over (the runner's minute poll calls this)."""
+def tick(path, now, push, url=''):
+    """Once a minute, in the app's own thread: one push for every open item nobody was told of, at most one in
+    PUSH_GAP_S (one the push service did not take is tried again), and an item when the runner went quiet: a dead
+    or hanging runner cannot raise one itself."""
+    d = _load(path)
+    if d.get('polled') and now - max(d['polled'], START) >= SILENT_S and 'runner_silent' not in _open(d):
+        note(path, {'kind': 'runner_silent', 'needs_you': {
+            'key': 'runner_silent', 'title': 'The tiering automation has stopped',
+            'text': 'Nothing has been heard from it for an hour. Files on the library disk play; files that are only in '
+                    'the cloud may not. Restart the plex tiering container.'}}, now)
     with LOCK:
         d = _load(path)
-        msg = _flush(d, now)
-        if msg:
+        due = {k: v['tell'] for k, v in d['items'].items() if v.get('tell') and v['state'] in ('open', 'failed')}
+        if not due or now - d.get('pushed', 0) < PUSH_GAP_S:
+            return
+        d['pushed'] = now
+        _save(path, d)
+    what = '; '.join(dict.fromkeys(due.values()))
+    if push('Plex needs you', f'{len(due)} things need you: {what}.' if len(due) > 1 else f'Needs you: {what}.', url or None):
+        with LOCK:
+            d = _load(path)
+            for k, told in due.items():
+                if (d['items'].get(k) or {}).get('tell') == told:
+                    del d['items'][k]['tell']
             _save(path, d)
-    _send(push, msg, url)
 
 
 def decide(path, key, action, now):
@@ -121,29 +134,40 @@ def decide(path, key, action, now):
         if not it or it['state'] not in ('open', 'failed') or not isinstance(action, str) or action not in it['actions']:
             return False
         if action == 'leave':
-            it.update(state='done', outcome='Left as it is.', ended=now)
+            it.update(state='done', outcome='Left as it is.', ended=now, left=True)
         else:
-            d['seq'] = d.get('seq', 0) + 1  # one counter for every item: a reopened item never repeats a number
+            # one rising number for every item, never repeated, also when this file was lost: the runner runs each once
+            d['seq'] = max(d.get('seq', 0) + 1, int(now))
             it.update(state='decided', action=action, seq=d['seq'], outcome='')
         _save(path, d)
         return True
 
 
-def decisions(path):
-    return [{'key': k, 'action': v['action'], 'seq': v['seq']} for k, v in _load(path)['items'].items()
-            if v['state'] == 'decided']
+def _open(d):
+    return [k for k, v in d['items'].items() if v['state'] in LIVE or v.get('left')]
 
 
-def result(path, key, seq, ok, text, now, push, url=''):
+def poll(path, now):
+    """The runner's minute poll: what was decided, and the keys it still has to close (it may have restarted)."""
     with LOCK:
         d = _load(path)
-        it = d['items'].get(key)
+        d['polled'] = now
+        _close(d, 'runner_silent', 'It runs again.', now)
+        _save(path, d)
+    return {'open': _open(d), 'decisions': [{'key': k, 'action': v['action'], 'seq': v['seq']}
+                                            for k, v in d['items'].items() if v['state'] == 'decided']}
+
+
+def result(path, key, seq, ok, text, now):
+    with LOCK:
+        d = _load(path)
+        it = d['items'].get(key) if isinstance(key, str) else None
         if not it or it['state'] != 'decided' or it.get('seq') != seq:
             return False
         it.update(state='done' if ok else 'failed', outcome=str(text)[:300], ended=now)
-        msg = None if ok else _flush(d, now, [WHAT['decision_failed']])  # the one second push an item gets
+        if not ok:
+            it['tell'] = WHAT['decision_failed']  # the one second push an item gets
         _save(path, d)
-    _send(push, msg, url)
     return True
 
 

@@ -2,6 +2,7 @@
 30 minutes), closes by itself, and a decision must match an open item and its own action."""
 import os
 import tempfile
+import time
 
 import pytest
 
@@ -24,14 +25,8 @@ def app(monkeypatch, tmp_path):
     monkeypatch.setattr(aw, 'send_pushover', lambda title, msg, url=None: pushes.append((title, msg, url)) or True)
     c = aw.app.test_client()
     c.pushes = pushes
+    c.tick = lambda later=0: ny.tick(aw.NEEDS_YOU_STATE, time.time() + later, aw.send_pushover, os.environ.get('NEEDS_YOU_URL', ''))
     return c
-
-
-def age(c, seconds):
-    """Move the last push back in time."""
-    d = ny._load(aw.NEEDS_YOU_STATE)
-    d['push']['last'] -= seconds
-    ny._save(aw.NEEDS_YOU_STATE, d)
 
 
 def open_item(c, key='promote:a1', kind='promote_gave_up', title='Some <b>Title</b>', actions=('retry', 'restore', 'leave')):
@@ -56,7 +51,9 @@ def test_the_operators_alert_test_still_pushes(app):
 
 def test_an_item_opens_with_one_push_that_carries_no_title_or_id(app):
     assert open_item(app).status_code == 200
+    app.tick()
     open_item(app)  # the same item again: counted, not pushed again
+    app.tick(3000)
     assert len(app.pushes) == 1
     title, msg, url = app.pushes[0]
     assert msg == 'Needs you: a file will not come back to the library disk.' and url == 'https://page.example.test/needs-you'
@@ -68,28 +65,83 @@ def test_an_item_opens_with_one_push_that_carries_no_title_or_id(app):
 def test_no_link_when_the_url_is_unset(app, monkeypatch):
     monkeypatch.delenv('NEEDS_YOU_URL')
     open_item(app)
+    app.tick()
     assert app.pushes[0][2] is None
 
 
 def test_items_inside_30_minutes_go_out_as_one_push_with_the_number(app):
     open_item(app, 'promote:a')
+    app.tick()
     open_item(app, 'swap:b', 'swap_stuck', actions=('undo_swap',))
     open_item(app, 'mount', 'tierfs_mount_dead', actions=())
+    open_item(app, 'history', 'history_shrunk', actions=())
+    app.post('/tiering/alert', json={'kind': 'needs_you_closed', 'id': '-', 'needs_you': {'key': 'history', 'close': True}})
+    app.tick(1790)
     assert len(app.pushes) == 1
-    age(app, 1799)
-    app.get('/tiering/needs-you/decisions')
-    assert len(app.pushes) == 1
-    age(app, 2)
-    app.get('/tiering/needs-you/decisions')
-    assert len(app.pushes) == 2 and app.pushes[1][1].startswith('2 things need you:')
-    app.get('/tiering/needs-you/decisions')
+    app.tick(1810)  # one that was solved meanwhile is not told
+    assert app.pushes[1][1] == '2 things need you: a file swap is stuck; the file mount is down.'
+    app.tick(9000)
     assert len(app.pushes) == 2
+
+
+def test_a_push_the_service_did_not_take_is_tried_again_after_the_gap(app, monkeypatch):
+    open_item(app)
+    monkeypatch.setattr(aw, 'send_pushover', lambda *a: False)
+    app.tick()
+    monkeypatch.setattr(aw, 'send_pushover', lambda title, msg, url=None: app.pushes.append(msg) or True)
+    app.tick(60)
+    assert app.pushes == []
+    app.tick(1810)
+    app.tick(9000)
+    assert len(app.pushes) == 1
+
+
+def test_a_runner_that_goes_quiet_opens_an_item_and_its_next_poll_closes_it(app, monkeypatch):
+    app.tick(9000)
+    assert state(app) == {}  # a runner that never polled (tiering not in use) is not missed
+    app.get('/tiering/needs-you/decisions')
+    app.tick(3500)
+    assert state(app) == {}
+    app.tick(3700)
+    app.tick(3800)
+    it = state(app)['runner_silent']
+    assert it['state'] == 'open' and it['count'] == 1 and it['actions'] == ['leave']
+    assert [m for _, m, _ in app.pushes] == ['Needs you: the automation has stopped.']
+    app.get('/tiering/needs-you/decisions')
+    assert state(app)['runner_silent']['state'] == 'done'
+    monkeypatch.setattr(ny, 'START', time.time() + 9000)  # this app was down itself: the hour starts anew
+    app.tick(9100)
+    assert state(app)['runner_silent']['state'] == 'done'
+
+
+def test_leave_it_stays_quiet_until_the_thing_was_solved_once(app):
+    open_item(app)
+    app.post('/needs-you/decide', json={'key': 'promote:a1', 'action': 'leave'})
+    open_item(app)
+    assert state(app)['promote:a1']['state'] == 'done'
+    assert app.get('/tiering/needs-you/decisions').get_json()['open'] == ['promote:a1']  # the runner still closes it
+    app.post('/tiering/alert', json={'kind': 'needs_you_closed', 'id': '-', 'needs_you': {'key': 'promote:a1', 'close': True}})
+    assert app.get('/tiering/needs-you/decisions').get_json()['open'] == []
+    open_item(app)
+    assert state(app)['promote:a1']['state'] == 'open'
+
+
+def test_a_lost_state_file_never_hands_out_a_number_again(app):
+    seqs = []
+    for _ in range(2):
+        open_item(app)
+        app.post('/needs-you/decide', json={'key': 'promote:a1', 'action': 'retry'})
+        seqs.append(app.get('/tiering/needs-you/decisions').get_json()['decisions'][0]['seq'])
+        os.unlink(aw.NEEDS_YOU_STATE)
+        time.sleep(1.1)
+    assert seqs[1] > seqs[0] > 1e9
 
 
 def test_a_close_message_ends_the_item_without_a_push_or_digest_line(app):
     open_item(app)
     app.post('/tiering/alert', json={'kind': 'needs_you_closed', 'id': '-', 'needs_you': {'key': 'promote:a1', 'close': True}})
-    assert state(app)['promote:a1']['state'] == 'done' and len(app.pushes) == 1
+    app.tick()
+    assert state(app)['promote:a1']['state'] == 'done' and app.pushes == []
     assert 'needs_you_closed' not in open(aw.ACTIVITY_LOG).read()
     open_item(app)  # it fails again later: a new item
     assert state(app)['promote:a1']['state'] == 'open' and state(app)['promote:a1']['count'] == 1
@@ -98,20 +150,23 @@ def test_a_close_message_ends_the_item_without_a_push_or_digest_line(app):
 def test_a_decision_is_handed_out_once_and_its_result_closes_it(app):
     open_item(app)
     assert app.post('/needs-you/decide', json={'key': 'promote:a1', 'action': 'retry'}).status_code == 200
-    d = app.get('/tiering/needs-you/decisions').get_json()['decisions']
-    assert d == [{'key': 'promote:a1', 'action': 'retry', 'seq': 1}]
+    got = app.get('/tiering/needs-you/decisions').get_json()
+    (d,), seq = got['decisions'], got['decisions'][0]['seq']
+    assert d == {'key': 'promote:a1', 'action': 'retry', 'seq': seq} and got['open'] == ['promote:a1']
     assert app.post('/needs-you/decide', json={'key': 'promote:a1', 'action': 'retry'}).status_code == 409  # already decided
     assert app.post('/tiering/needs-you/result', json={'key': 'promote:a1', 'seq': 99, 'ok': True, 'text': 'x'}).status_code == 409
-    assert app.post('/tiering/needs-you/result', json={'key': 'promote:a1', 'seq': 1, 'ok': True, 'text': 'Done it.'}).status_code == 200
+    assert app.post('/tiering/needs-you/result', json={'key': 'promote:a1', 'seq': seq, 'ok': True, 'text': 'Done it.'}).status_code == 200
     assert state(app)['promote:a1']['state'] == 'done' and app.get('/tiering/needs-you/decisions').get_json()['decisions'] == []
-    assert app.post('/tiering/needs-you/result', json={'key': 'promote:a1', 'seq': 1, 'ok': False, 'text': 'x'}).status_code == 409
+    assert app.post('/tiering/needs-you/result', json={'key': 'promote:a1', 'seq': seq, 'ok': False, 'text': 'x'}).status_code == 409
 
 
 def test_a_failed_decision_is_the_one_second_push_and_can_be_tried_again(app):
     open_item(app)
+    app.tick()
     app.post('/needs-you/decide', json={'key': 'promote:a1', 'action': 'restore'})
-    age(app, 1801)
-    app.post('/tiering/needs-you/result', json={'key': 'promote:a1', 'seq': 1, 'ok': False, 'text': 'busy'})
+    seq = app.get('/tiering/needs-you/decisions').get_json()['decisions'][0]['seq']
+    app.post('/tiering/needs-you/result', json={'key': 'promote:a1', 'seq': seq, 'ok': False, 'text': 'busy'})
+    app.tick(1810)
     assert len(app.pushes) == 2 and app.pushes[1][1] == 'Needs you: a fix did not work.'
     assert state(app)['promote:a1']['state'] == 'failed'
     assert app.post('/needs-you/decide', json={'key': 'promote:a1', 'action': 'retry'}).status_code == 200
@@ -130,7 +185,9 @@ def test_unknown_key_foreign_action_and_leave(app):
 
 def test_the_page_escapes_titles_and_asks_twice_for_restore_and_undo(app):
     open_item(app, title="<script>alert(1)</script>' onmouseover='x", actions=('retry', 'restore', 'undo_swap'))
-    html = app.get('/needs-you').get_data(as_text=True)
+    res = app.get('/needs-you')
+    html = res.get_data(as_text=True)
+    assert res.headers['X-Frame-Options'] == 'DENY'  # no other site can lay it under its own buttons
     assert '<script>alert(1)</script>' not in html and '&lt;script&gt;' in html and "' onmouseover" not in html
     assert html.count('data-c=1') == 2 and "data-a='retry'>" in html and 'Tap again to confirm' in html
 

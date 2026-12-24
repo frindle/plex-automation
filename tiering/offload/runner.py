@@ -94,6 +94,7 @@ GONE_LOOKUP_EVERY = 3600.0  # a row whose L is missing is looked up in the arrs 
 GONE_LOOKUPS_PER_PASS = 10  # arr lookups for missing L per pass: a few calls each, never a sweep
 WANT_LOCATE_SPACING = 120.0  # a want on a row whose L is missing asks the arrs about that row this often at most
 WANT_LOCATE_PER_HOUR = 20  # ... and in all this many times an hour, so a bad path cannot hammer the arrs
+MOUNT_NEEDS_S = 600.0  # a mount dead for this long needs a person
 GONE_MASS = 25  # this many rows past the grace at once look like an unmounted disk, not deletions: act on none
 # ops events, alerted once per id
 ALERT_EVENTS = ("promote_short_remote", "takeover_orphan", "substitute_hash_failed",
@@ -1328,7 +1329,7 @@ class Runner:
         self.cue_gap_unknown: set = set()  # ids whose cue_gap could not be told: not retried this process
         self.guard_alerted: set = set()  # arr_guard names alerted as unmatched, once per process
         self.busy_since: dict = {}  # id -> (first, last) time a promote or demote found its lock held (until it does not)
-        self.swap_stuck = None  # (first seen, alerted) while the swap journal holds a swap it cannot finish or undo
+        self.swap_stuck = None  # new id -> (first seen, alerted) of the swaps the journal cannot finish or undo
         self.dry_switched: set = set()  # ids whose dry-run auto switch was logged (once per process)
         self.hash_resumed: set = set()  # ids whose pending hash build was resumed (once per process)
         self.hash_fails: dict = {}  # id -> stopped hash builds this process
@@ -1344,7 +1345,8 @@ class Runner:
         self._seed_alerted()
         self.demote_running: set = set()
         self.fails: dict = {}  # id -> failures in a row
-        self.needs_open: set = set()  # keys of the items open on the needs-you page (a restart forgets them: "leave it" closes)
+        self.needs_open: set = set()  # keys of the items open on the needs-you page (the poll fills it after a restart)
+        self.needs_since = clock()
         self.needs_polled, self.needs_running = float("-inf"), set()
         self.worker_deaths = 0
         self.promote_started: dict = {}  # id -> start time of a running promote
@@ -1611,7 +1613,7 @@ class Runner:
                  len(keys), struck)
 
     def _alert(self, kind, id, **detail):
-        raise_alert(self.cfg, self.clock(), kind, id, **detail)
+        raise_alert(self.cfg, self.clock(), kind, id, **needs.with_item(self, kind, id, detail))
 
     def _note_failure(self, now, why: str = "", id=None, worn=False):
         """Any demote or promote failure stops the night's demotes. why: what failed, kept
@@ -2298,12 +2300,15 @@ class Runner:
         except FileNotFoundError:
             return
         except OSError as e:
+            why = f"the tierfs mount answers {type(e).__name__}"
             if not self.mount_dead:
-                self.mount_dead = True
+                self.mount_dead = self.clock()
+                self._alert("tierfs_mount_dead", "-", reason=why)
+            elif self.clock() - self.mount_dead >= MOUNT_NEEDS_S and "mount" not in self.needs_open:
+                # a tierfs that died is restarted by the supervisor within moments; this one was not
                 needs.need(self, "tierfs_mount_dead", "-", "mount", "The file mount is not answering",
                            "Offloaded files cannot be read: the mount that serves them answers an error. "
-                           "Only a restart of the mount or the host can fix it.", ("leave",),
-                           reason=f"the tierfs mount answers {type(e).__name__}")
+                           "Only a restart of the mount or the host can fix it.", ("leave",), reason=why)
             return
         self.mount_dead = False
         needs.solved(self, "mount")
@@ -3219,6 +3224,8 @@ class Runner:
         disks = {r["id"]: self._find_disk(r) for r in rows
                  if r["state"] == "offloaded" and r["id"] not in detached and not _unlinked(r)}
         self._missing_n = sum(1 for f in disks.values() if not f)
+        if self._missing_n < GONE_MASS:
+            needs.solved(self, "missing")
         self._superseded_n = 0
         self._gone_due: list = []
         self._gone_overdue = 0
@@ -4396,7 +4403,7 @@ class Runner:
                 try:
                     res = fn(db)
                     if name == "swap_recover":
-                        self._swap_stuck(res)
+                        self._swap_stuck(res, db)
                 except Exception as e:  # noqa: BLE001  # asked again at the next pass
                     log.error("%s raised %s", name, type(e).__name__)
                     with contextlib.suppress(Exception):
@@ -4405,29 +4412,34 @@ class Runner:
             with contextlib.suppress(Exception):
                 db.close()
 
-    def _swap_stuck(self, res):
+    def _swap_stuck(self, res, db=None):
         """A swap its journal can neither finish nor undo may leave L pointing at nothing a player
         can read, and every job that waits for an empty journal waits with it. Nobody was told:
-        one alert per spell, once it has lasted SWAP_STUCK_ALERT_S."""
+        one alert per swap and spell, once it has lasted SWAP_STUCK_ALERT_S."""
         n = res.get("stuck") if isinstance(res, dict) else 0
         ids = res.get("ids") or [] if isinstance(res, dict) else []
-        for key in [k for k in self.needs_open if k.startswith("swap:") and k[5:] not in ids]:
+        for key in [k for k in list(self.needs_open) if k.startswith("swap:") and k[5:] not in ids]:
             needs.solved(self, key)
         if not n:
             self.swap_stuck = None
             return
-        now = self.clock()
-        first, told = self.swap_stuck or (now, False)
-        if not told and now - first >= SWAP_STUCK_ALERT_S:
-            told = True
+        from .substitute import UNDO_KEY
+        now, before = self.clock(), self.swap_stuck or {}
+        self.swap_stuck = {i: before.get(i, (now, False)) for i in ids or [None]}
+        for i, (first, told) in list(self.swap_stuck.items()):
+            if told or now - first < SWAP_STUCK_ALERT_S:
+                continue
+            self.swap_stuck[i] = (first, True)
             hours = round((now - first) / 3600, 1)
-            if not ids:
+            if i is None:
                 self._alert("swap_stuck", None, swaps=n, hours=hours)
-            for i in ids:
-                needs.need(self, "swap_stuck", i, f"swap:{i}", needs.title_of(self, i),
-                           f"A file swap has been stuck for {hours} hours and the automation can neither finish nor undo "
-                           "it. Undoing puts the old file back, if it is still kept.", ("undo_swap", "leave"), swaps=n, hours=hours)
-        self.swap_stuck = (first, told)
+                continue
+            undo = self._kv_get(db, f"{UNDO_KEY}:{i}")  # without its record a swap cannot be undone: no button
+            needs.need(self, "swap_stuck", i, f"swap:{i}", needs.title_of(self, i),
+                       f"A file swap has been stuck for {hours} hours. The automation can neither finish nor undo it, and "
+                       "tries again every minute. The usual cause is a library disk that is not mounted or a file that "
+                       "was moved." + (" Undoing puts the old file back, if it is still kept." if undo else ""),
+                       ("undo_swap", "leave") if undo else ("leave",), swaps=n, hours=hours)
 
     def _resume_hashes(self):
         """A substitute whose hash build a restart cut short, or that a by-hand switch left to

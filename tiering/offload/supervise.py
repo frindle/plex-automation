@@ -367,9 +367,6 @@ class Supervisor:
                 if rc is not None:
                     ran = now - started
                     if ran >= s.reset_s:
-                        if alerted:
-                            self.alert("needs_you_closed", needs_you={"key": "crash_loop", "close": True,
-                                                                      "outcome": "The runner runs again."})
                         backoff = s.backoff_min
                         quick_deaths, alerted = 0, False
                     else:

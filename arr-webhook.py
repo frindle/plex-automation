@@ -13835,13 +13835,10 @@ def tiering_alert_route():
     why = str(detail.get('reason') or detail.get('why') or '')[:200]
     summary = f'{kind} id={ident}' + (f' ({why})' if why else '')
     ny = body.get('needs_you')
-    if isinstance(ny, dict) and ny.get('close'):  # a solved item: no digest line, no push
-        needs_you.note(NEEDS_YOU_STATE, body, time.time(), send_pushover, os.environ.get('NEEDS_YOU_URL', ''))
-        return jsonify({'ok': True, 'pushed': False}), 200
-    record_activity('tiering-alert', summary)
-    if isinstance(ny, dict):  # the only alerts that push: a person is needed (one push per new item, grouped)
-        needs_you.note(NEEDS_YOU_STATE, body, time.time(), send_pushover, os.environ.get('NEEDS_YOU_URL', ''))
-        return jsonify({'ok': True, 'pushed': False}), 200
+    if not (isinstance(ny, dict) and ny.get('close')):  # a solved item gets no digest line
+        record_activity('tiering-alert', summary)
+    if isinstance(ny, dict):  # the only alerts that push: a person is needed (needs_you_scheduler sends it)
+        needs_you.note(NEEDS_YOU_STATE, body, time.time())
     if kind != 'alert_test':  # every other alert stays on /digest
         return jsonify({'ok': True, 'pushed': False}), 200
     # the operator's test goes to a third party: the failure's type only, never its text (paths, titles)
@@ -13852,7 +13849,8 @@ def tiering_alert_route():
 
 @app.route('/needs-you', methods=['GET'])
 def needs_you_page():
-    return needs_you.page(NEEDS_YOU_STATE)
+    # never inside another site's frame: a hidden one could catch the taps
+    return needs_you.page(NEEDS_YOU_STATE), 200, {'X-Frame-Options': 'DENY'}
 
 
 @app.route('/needs-you/decide', methods=['POST'])  # in app_auth.ACTION_ROUTES: JSON only
@@ -13865,18 +13863,26 @@ def needs_you_decide():
 
 @app.route('/tiering/needs-you/decisions', methods=['GET'])
 def tiering_needs_you_decisions():
-    needs_you.flush(NEEDS_YOU_STATE, time.time(), send_pushover, os.environ.get('NEEDS_YOU_URL', ''))
-    return jsonify({'ok': True, 'decisions': needs_you.decisions(NEEDS_YOU_STATE)}), 200
+    return jsonify({'ok': True, **needs_you.poll(NEEDS_YOU_STATE, time.time())}), 200
 
 
 @app.route('/tiering/needs-you/result', methods=['POST'])
 def tiering_needs_you_result():
     b = request.get_json(silent=True) if request.is_json else None
     if not isinstance(b, dict) or not needs_you.result(NEEDS_YOU_STATE, b.get('key'), b.get('seq'), b.get('ok') is True,
-                                                       b.get('text') or '', time.time(), send_pushover,
-                                                       os.environ.get('NEEDS_YOU_URL', '')):
+                                                       b.get('text') or '', time.time()):
         return jsonify({'ok': False}), 409
     return jsonify({'ok': True}), 200
+
+
+def needs_you_scheduler():
+    """Every minute: the push for new items, and an item when the tiering runner has gone quiet."""
+    while True:
+        time.sleep(60)
+        try:
+            needs_you.tick(NEEDS_YOU_STATE, time.time(), send_pushover, os.environ.get('NEEDS_YOU_URL', ''))
+        except Exception as e:
+            log.warning(f'[needs-you] {type(e).__name__}')
 
 
 @app.route('/tiering/alert-channel', methods=['GET'])
@@ -15655,6 +15661,7 @@ if __name__ == '__main__':
     t.start()
     t2 = threading.Thread(target=monthly_search_scheduler, daemon=True)
     t2.start()
+    threading.Thread(target=needs_you_scheduler, daemon=True).start()
     t3 = threading.Thread(target=priority_scheduler, daemon=True)
     t3.start()
     t4 = threading.Thread(target=import_blocked_scheduler, daemon=True)
