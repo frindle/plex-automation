@@ -2406,6 +2406,24 @@ def test_an_early_pick_is_the_one_the_stretch_taken_after_uses(stub):
     assert len(picks) == 1 and ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
 
 
+def test_answers_says_whether_the_replacement_reads_now_and_starts_the_pick_when_there_is_none(stub):
+    reader = BytesReader(b"\x01" * SIZE)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, lambda **kw: (reader, "/r/ok.mkv"),
+                  encoder=("libx264", "veryfast"), plan=_plan, build=_build)
+    try:
+        assert not r.answers()  # none picked yet: this starts it
+        assert _until(lambda: r._src is not None) and r.answers()
+        reader.data = bytes(SIZE)  # AltMount's zeros for articles it did not get
+        assert not r.answers()
+        reader.data = b"\x01" * SIZE
+        reader.read_range = lambda remote, off, n: b"\x01" * (n - 1)
+        assert not r.answers()
+        reader.read_range = lambda remote, off, n: 1 / 0
+        assert not r.answers()
+    finally:
+        r.close()
+
+
 def test_an_early_pick_that_finds_nothing_leaves_the_stretch_to_pick_again(stub, monkeypatch):
     # the chunk may read right after all: an early pick that fails is no failure of the rebuild
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))

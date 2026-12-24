@@ -28,7 +28,7 @@ class Flaky:
 
 def _quick(answer, alive=True):
     q = lambda: False  # noqa: E731
-    q.erred, q.alive = answer, lambda: alive
+    q.erred, q.alive, q.srv = answer, lambda: alive, {}
     return q
 
 
@@ -170,16 +170,43 @@ def test_a_held_stretch_alert_is_wired_to_the_runner_alerts(monkeypatch, tmp_pat
     assert rec["kind"] == "live_rebuild_held" and "GPU" in rec["reason"]
 
 
-def test_5xx_on_the_last_copy_while_another_chunk_reads_right_is_handed_to_the_rebuild_after_the_cap(clock):
-    r = Flaky([OSError("webdav status 503")] * 500)
+# the second: a read that fails after the 206 went out (AltMount sends it before it reads the articles)
+@pytest.mark.parametrize("err", ["webdav status 503", "read failed: IncompleteRead"])
+def test_a_failing_server_is_waited_for_only_to_the_cap_while_the_replacement_answers(clock, err):
+    r, q, asked = Flaky([OSError(err)] * 500), _quick(lambda absent: absent), []
+    q.alive = lambda: asked.append(clock[0]) or True
     with pytest.raises(ops.ChunkMismatch) as e:
-        ops._fetch_from(r, "/r/a.mkv", 0, len(DATA), DIGEST, 60.0, quick=_quick(lambda absent: absent),
-                        patient=True)
-    assert not getattr(e.value, "absent", False)  # this chunk, not the whole file
+        ops._fetch_from(r, "/r/a.mkv", 0, len(DATA), DIGEST, 60.0, quick=q, patient=True)
+    assert e.value.absent
+    assert ops.FIVE_XX_CAP_S <= clock[0] < ops.FIVE_XX_CAP_S + 2 * ops.RETRY_MAX_DELAY
+    assert asked[0] <= clock[0] - 60  # the pick (a minute or more) starts well before
+
+
+def test_the_chunks_after_a_capped_one_do_not_wait_the_cap_again_until_the_copy_reads_right(clock):
+    q = _quick(lambda absent: absent)
+
+    def fetch(errs):
+        t = clock[0]
+        try:
+            ops._fetch_from(Flaky([OSError("webdav status 500")] * errs), "/r/a.mkv", 0, len(DATA), DIGEST, 60.0,
+                            quick=q, patient=True)
+        except ops.ChunkMismatch:
+            pass
+        return clock[0] - t
+    assert fetch(500) >= ops.FIVE_XX_CAP_S
+    assert fetch(500) == 0  # every chunk would stand still for 3 min: a viewer waits at each
+    assert fetch(0) == 0 and fetch(500) >= ops.FIVE_XX_CAP_S  # it read right in between
+
+
+def test_a_chunk_the_server_fails_on_comes_from_its_articles_before_any_rebuild(clock):
+    r = Flaky([OSError("webdav status 500")] * 500)
+    r.read_articles = lambda path, off, n: DATA
+    assert ops._fetch_from(r, "/r/a.mkv", 0, len(DATA), DIGEST, 60.0, quick=_quick(lambda absent: absent),
+                           patient=True) == DATA
     assert ops.FIVE_XX_CAP_S <= clock[0] < ops.FIVE_XX_CAP_S + 2 * ops.RETRY_MAX_DELAY
 
 
-def test_5xx_while_no_other_chunk_can_be_read_either_is_an_outage_and_is_waited_out(clock):
+def test_5xx_while_the_replacement_cannot_be_read_either_is_an_outage_and_is_waited_out(clock):
     r = Flaky([OSError("webdav status 503")] * 60)  # our link or a whole provider is down
     assert ops._fetch_from(r, "/r/a.mkv", 0, len(DATA), DIGEST, 60.0,
                            quick=_quick(lambda absent: absent, alive=False), patient=True) == DATA
@@ -249,17 +276,32 @@ class Holes(FakeReader):
 def test_a_chunk_the_last_copy_answers_5xx_for_while_the_others_come_right_goes_to_the_rebuild(env, short_budget, monkeypatch):  # noqa: F811
     monkeypatch.setattr(ops, "FIVE_XX_CAP_S", 0.3)
     fake = Rests()
+    fake.answers = lambda: True
     r = env.promote(Holes(env.data, st.get(env.db, ID), {1}, status=503, up=time.monotonic() + 4),
                     urgent=lambda: True, rescue=fake)
     assert r.ok and fake.rests == [False]  # taken long before the copy has it again, and alone
 
 
-def test_5xx_for_every_chunk_is_an_outage_the_fill_waits_out_however_long_the_cap(env, short_budget, monkeypatch):  # noqa: F811
+# the second: a chunk the fill has still reads right in an outage, from AltMount's cache of what was read last
+@pytest.mark.parametrize("dead", [{0, 1}, {1}])
+def test_5xx_while_the_replacement_does_not_answer_is_waited_out_however_long_the_cap(env, short_budget, monkeypatch, dead):  # noqa: F811
     monkeypatch.setattr(ops, "FIVE_XX_CAP_S", 0.3)
     fake = Rests()
-    r = env.promote(Down(env.data, time.monotonic() + 2.5, OSError("webdav status 503")), urgent=lambda: True,
-                    rescue=fake)
+    fake.answers = lambda: False
+    r = env.promote(Holes(env.data, st.get(env.db, ID), dead, status=503, up=time.monotonic() + 2.5),
+                    urgent=lambda: True, rescue=fake)
     assert r.ok and r.state == "whole" and fake.rests == []
+
+
+def test_5xx_for_every_chunk_of_the_copy_sends_the_whole_rest_while_the_replacement_answers(env, short_budget, monkeypatch):  # noqa: F811
+    # AltMount cannot open the file (its record of it is damaged): 500 for every range, for as long as anybody waits
+    monkeypatch.setattr(ops, "FIVE_XX_CAP_S", 0.3)
+    monkeypatch.setattr(ops, "ABSENT_GONE_S", 0.0)
+    fake = Takes()
+    fake.answers = lambda: True
+    env.promote(Holes(env.data, st.get(env.db, ID), {0, 1}, status=500, up=time.monotonic() + 6),
+                urgent=lambda: True, rescue=fake)
+    assert fake.rests[:2] == [False, True]
 
 
 def test_one_chunk_the_copy_does_not_have_goes_to_the_rebuild_alone_not_the_whole_rest_of_the_file(env, short_budget):  # noqa: F811
