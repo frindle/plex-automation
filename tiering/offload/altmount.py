@@ -505,7 +505,11 @@ class ImportClient:
             if slot:
                 st = (slot.get("status") or "").lower()
                 if st == "completed":
-                    path = self._remote_path(slot, want_size)
+                    try:
+                        path = self._remote_path(slot, want_size)
+                    except AltMountError:  # no caller gets this job id: else the import stays in AltMount
+                        self._drop_failed(job_id)
+                        raise
                     with self._jobs_mu:
                         self._jobs[path] = job_id
                     return path

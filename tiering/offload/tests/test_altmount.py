@@ -174,6 +174,16 @@ def test_failed_import_is_removed_from_history():
         s.close()
 
 
+def test_a_completed_import_with_no_usable_path_is_removed_from_history():
+    s = FakeAltMount("", pending_polls=0)  # completed, and nothing the caller could read or remove later
+    try:
+        with pytest.raises(am.ImportFailed):
+            importer(s).import_nzb(make_nzb(["a@x"]), "n")
+        assert s.deleted == [next(iter(s.jobs))]
+    finally:
+        s.close()
+
+
 def test_failed_removal_still_raises_import_failed():
     s = FakeAltMount("", pending_polls=0, fail=True)
     s.fail_message, s.refuse_delete = "no media files found", True
