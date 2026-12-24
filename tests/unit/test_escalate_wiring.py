@@ -87,7 +87,7 @@ def test_alert_route_writes_the_activity_log_and_never_pushes_an_ordinary_alert(
     log = tmp_path / 'a.jsonl'
     monkeypatch.setattr(aw, 'ACTIVITY_LOG', str(log))
     pushed = []
-    monkeypatch.setattr(aw, 'send_pushover', lambda title, msg, url=None: pushed.append((title, msg)))
+    monkeypatch.setattr(aw, 'push_person', lambda title, msg, url=None: pushed.append((title, msg)))
     c = aw.app.test_client()
     r = c.post('/tiering/alert', json={'kind': 'promote_failed', 'id': 'abc', 'detail': {'reason': 'chunk mismatch'}})
     assert r.status_code == 200
@@ -102,7 +102,7 @@ def test_alert_test_push_carries_the_error_type_not_the_text(monkeypatch, tmp_pa
     log = tmp_path / 'a.jsonl'
     monkeypatch.setattr(aw, 'ACTIVITY_LOG', str(log))
     pushed = []
-    monkeypatch.setattr(aw, 'send_pushover', lambda title, msg, url=None: pushed.append((title, msg)))
+    monkeypatch.setattr(aw, 'push_person', lambda title, msg, url=None: pushed.append((title, msg)))
     reason = "FileNotFoundError: [Errno 2] No such file: '/data/Media/Movies/Some Title (2001)/x.mkv'"
     aw.app.test_client().post('/tiering/alert', json={'kind': 'alert_test', 'id': 'abc', 'detail': {'reason': reason}})
     assert pushed[0][1] == 'alert_test id=abc (FileNotFoundError)'
@@ -112,7 +112,7 @@ def test_alert_test_push_carries_the_error_type_not_the_text(monkeypatch, tmp_pa
 def test_alert_route_entry_is_in_the_digest(monkeypatch, tmp_path):
     monkeypatch.setattr(aw, 'ACTIVITY_LOG', str(tmp_path / 'a.jsonl'))
     monkeypatch.setattr(aw, 'DIGEST_STATE', str(tmp_path / 'd.json'))
-    monkeypatch.setattr(aw, 'send_pushover', lambda *a, **k: None)
+    monkeypatch.setattr(aw, 'push_person', lambda *a, **k: None)
     c = aw.app.test_client()
     c.post('/tiering/alert', json={'kind': 'restub_unreadable', 'id': 'i1', 'detail': {}})
     entries = c.get('/digest?format=json').get_json()['entries']

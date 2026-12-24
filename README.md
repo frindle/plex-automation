@@ -4,6 +4,8 @@ Webhook-driven automation for Sonarr/Radarr + Deluge, deployed as a Docker conta
 
 ## What it does
 
+Pushes to a phone: only what needs a person (the `/needs-you` page) and the tiering `alert_test`. The other notices named Pushover below are written to the log only.
+
 `arr-webhook.py` runs a Flask app (port `9876`) that Sonarr and Radarr call via their notification webhooks:
 
 - **On Grab**: if the grab is a quality upgrade and the release is over 10GB, labels the new torrent in Deluge so it can be throttled/tracked separately instead of competing with normal downloads. Once it is in that lane the queue dupe pass runs immediately, scoped to just that movie/series, so a second in-flight release of the same thing is resolved in seconds rather than waiting for the daily sweep.
@@ -59,7 +61,7 @@ A request passes with any of: a valid Access JWT (signature, expiry, issuer and 
 
 `/share` pages need a validated JWT in every mode, so set `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUDS` before deploying this version or friends lose access.
 
-Action routes change things, so a request that would change something must be a `POST` with `Content-Type: application/json` (a body-less or form/text POST is refused 415, a GET 405): `/verify-labels`, `/purge-non-radarr`, `/delete-paths` (body `{"paths": [...]}`), `/torrent-move`, `/needs-you/decide` (body `{"key", "action"}`), and `/plex-dupe-fix?apply=1`, `/orphan-scan?delete=1`, `/retire-seeds?apply=1`, `/upgrade-lane-cap?apply=1`, `/relabel-by-plex?apply=1`, `/unlabel-library-seeds?apply=1`, `/fix-stuck-upgrade-tags?apply=1`. Their dry-run reports stay on `GET`. Example: `curl -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -d '{}' '<base>/retire-seeds?apply=1'`.
+Action routes change things, so a request that would change something must be a `POST` with `Content-Type: application/json` (a body-less or form/text POST is refused 415, a GET 405): `/verify-labels`, `/purge-non-radarr`, `/delete-paths` (body `{"paths": [...]}`), `/torrent-move`, `/needs-you/decide` (body `{"key", "action"}`; like the `/needs-you` page only for `ADMIN_EMAIL`'s Access login, in every `APP_AUTH_MODE`), and `/plex-dupe-fix?apply=1`, `/orphan-scan?delete=1`, `/retire-seeds?apply=1`, `/upgrade-lane-cap?apply=1`, `/relabel-by-plex?apply=1`, `/unlabel-library-seeds?apply=1`, `/fix-stuck-upgrade-tags?apply=1`. Their dry-run reports stay on `GET`. Example: `curl -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -d '{}' '<base>/retire-seeds?apply=1'`.
 
 The Plex token is sent as the `X-Plex-Token` header and scrubbed from any error text.
 
