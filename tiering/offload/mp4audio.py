@@ -555,7 +555,7 @@ def _mp3_run(t, rd, ix):
             continue
         try:
             m = av._mdb(rd(j)[:40])[0]
-        except ValueError:
+        except (ValueError, IndexError):  # bytes short of a header (the file ends before its index says): not a frame to end at
             continue
         if best is None or m < best[0]:
             best = (m, c)

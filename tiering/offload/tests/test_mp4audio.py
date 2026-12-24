@@ -741,3 +741,8 @@ def test_mp3_punch_ends_before_the_frame_that_reads_the_least_back_from_the_punc
     assert ma.punch(t, lambda i: fr[i], t["offs"][101], t["offs"][175]) == list(range(101, 175))
     fr = _mp3_samples([100 + (i * 3) % 7 for i in range(300)])  # none reads nothing: the least (100, at i = 0 mod 7) ends it
     assert ma.punch(t, lambda i: fr[i], t["offs"][101], t["offs"][179]) == list(range(101, 175))
+
+
+def test_mp3_punch_with_samples_the_file_does_not_hold_raises_nothing():
+    t = dict(key="mp3", ch=2, rate=44100, sizes=[417] * 300, offs=[1000 + 500 * i for i in range(300)])
+    assert ma.punch(t, lambda i: b"", t["offs"][101], t["offs"][179]) == list(range(101, 179))
