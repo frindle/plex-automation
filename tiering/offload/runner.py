@@ -3870,6 +3870,10 @@ class Runner:
                 if got is None:
                     return False
                 hook, stats = got
+                # made like the old file: owner, mode, times (a library file is Plex's to read)
+                if os.geteuid() == 0:
+                    os.chown(tmp, ls.st_uid, ls.st_gid)
+                os.chmod(tmp, stat_mod.S_IMODE(ls.st_mode))
                 os.utime(tmp, ns=(ls.st_atime_ns, ls.st_mtime_ns))
                 # the file may have been opened or played while it was built: asked again at the swap
                 if not self._plex_idle(row) or self._local_open(lib) \

@@ -165,7 +165,7 @@ def closeness(e, own) -> tuple:
         lang = len(language_tags(title, own["title"]) ^ own["lang"])
         hdr, codec = _kinds(title)
         ohdr, ocodec = _kinds(own["name"])
-        t, ot = (set(_AUDIO_TAGS.findall(_clean(n))) for n in (title, own["name"]))
+        t, ot = ({x.replace("webdl", "web dl") for x in _AUDIO_TAGS.findall(_clean(n))} for n in (title, own["name"]))
         src, shared, hdr_d, codec_d = len((t ^ ot) & _SOURCES), len(t & ot), len(hdr ^ ohdr), int(codec != ocodec)
     mh, nh = pair("hdr")
     if mh is not None and nh is not None:  # the proof read both pictures
@@ -254,7 +254,9 @@ def merge(db, row, seen, gone=(), s=st) -> str | None:
             k = seen.pop(e["nzb"], None)
             if k is not None:
                 e["seen"], e["hash"] = k.get("seen"), k.get("hash") or e.get("hash")
-        return out + list(seen.values()), [p for p in dd if p not in gone] + list(gone)
+        dd = [p for p in dd if p not in gone] + list(gone)
+        # an entry a proof failed for meanwhile (dead now) is not put back by the check that loaded it earlier
+        return out + [v for k, v in seen.items() if k not in dd], dd
     return _write(db, row, fn, s)
 
 

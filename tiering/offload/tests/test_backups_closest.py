@@ -70,3 +70,47 @@ def test_two_writers_do_not_lose_each_other(tmp_path):
     bk.add(db, OWN, [e("B.1080p")])
     bk.set_proof(db, OWN, "A.1080p.nzb", {"ok": False, "durable": True, "why": "x"})
     assert [x["nzb"] for x in bk.load(db, OWN)] == ["B.1080p.nzb"] and bk.dead(db, OWN) == ["A.1080p.nzb"]
+
+
+def test_a_proof_written_meanwhile_survives_a_slow_writer(tmp_path):
+    """Two threads write the row's record at once: the second must read what the first wrote (one transaction)."""
+    import threading
+    db1 = db_(tmp_path)
+    bk.add(db1, OWN, [e("A.1080p"), e("B.1080p")])
+    meet = threading.Barrier(2, timeout=1)
+    real = bk._ranked
+
+    def ranked(es, own):  # both writers are inside their change at once, unless the record is locked
+        try:
+            meet.wait()
+        except threading.BrokenBarrierError:
+            pass
+        return real(es, own)
+    bk._ranked = ranked
+    try:
+        ts = [threading.Thread(target=lambda p=p: bk.set_proof(db_(tmp_path), OWN, p, {"ok": True}))
+              for p in ("A.1080p.nzb", "B.1080p.nzb")]  # a connection belongs to one thread
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+    finally:
+        bk._ranked = real
+    assert [bool(x["proven"]) for x in bk.load(db1, OWN)] == [True, True]
+
+
+def test_the_nightly_merge_keeps_a_proof_and_does_not_revive_a_dead_path(tmp_path):
+    db = db_(tmp_path)
+    a, b, c = e("A.1080p"), e("B.1080p"), e("C.1080p")
+    bk.add(db, OWN, [a, b, c])
+    bk.set_proof(db, OWN, "A.1080p.nzb", {"ok": True})  # a proof lands while the night's check runs ...
+    bk.set_proof(db, OWN, "B.1080p.nzb", {"ok": False, "durable": True, "why": "x"})  # ... and another fails for good
+    first = bk.merge(db, OWN, [{**a, "proven": None, "seen": 5.0}, b, c], gone=["C.1080p.nzb"])
+    got = bk.load(db, OWN)
+    assert first == "A.1080p.nzb" and [x["nzb"] for x in got] == ["A.1080p.nzb"]
+    assert got[0]["proven"]["ok"] and got[0]["seen"] == 5.0
+    assert set(bk.dead(db, OWN)) == {"B.1080p.nzb", "C.1080p.nzb"}
+
+
+def test_webdl_and_web_dl_are_one_source(tmp_path):
+    own = bk._own({**OWN, "release_name": "Some.Movie.2019.1080p.WEB-DL.x264-GRP"})
+    k = lambda t: bk.closeness(e(t), own)  # noqa: E731
+    assert k("Some.Movie.2019.1080p.WEBDL.x264-AAA")[3] == k("Some.Movie.2019.1080p.WEB-DL.x264-BBB")[3] == 0

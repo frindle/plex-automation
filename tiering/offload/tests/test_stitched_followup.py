@@ -257,3 +257,31 @@ def test_a_file_in_use_by_the_time_it_is_built_is_not_swapped(tmp_path, monkeypa
     assert h.run._repair_one(OLD) is False
     assert open(w.lib, "rb").read() == b"the local original" and not os.path.lexists(w.held)
     assert not os.path.exists(w.lib + h.runner.ops.TMP_SUFFIX + "-par2")
+
+
+def test_the_repaired_file_has_the_old_files_mode(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    os.chmod(w.lib, 0o640)  # the builder's file is made with the process's umask (0o644)
+    settle(h)
+    assert open(w.lib, "rb").read() == b"the exact original!" and os.stat(w.lib).st_mode & 0o777 == 0o640
+
+
+def test_a_repair_that_fails_leaves_the_file_and_the_release_swap_goes_on(tmp_path, monkeypatch):
+    from tiering.offload.repair import RepairFailed
+    w, h = repairable(tmp_path, monkeypatch)
+
+    def refuse(db, row, lib, tmp, want):
+        raise RepairFailed("too_many_lost", lost=9, capacity=5)
+    h.deps.repair_exact = refuse
+    settle(h)
+    assert h.calls == [OLD] and not os.path.exists(w.lib + h.runner.ops.TMP_SUFFIX + "-par2")
+
+
+def test_a_file_with_another_mtime_or_a_second_link_is_left_alone(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    os.link(w.lib, str(tmp_path / "other-link"))
+    assert h.run._repair_one(OLD) is False and h.args == []
+    os.unlink(tmp_path / "other-link")
+    os.utime(w.lib, ns=(1, 1))  # the row has the mtime the file had
+    assert h.run._repair_one(OLD) is False and h.args == []
+    assert open(w.lib, "rb").read() == b"the local original"
