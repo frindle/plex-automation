@@ -202,3 +202,14 @@ def test_sound_times_reads_the_packet_index_where_a_track_ends_early(tmp_path):
     near = st.sound_times(f, 1.0, 1.5)
     assert near and min(near) >= 0.99 and max(near) < 2.5
     assert st.sound_times(f, 8.0, 1.5) == []
+
+
+def test_every_path_gives_livestitch_what_its_plan_log_reads(monkeypatch):
+    # livestitch logs al["path"], al["confidence"] and each read's (who, ..., seconds) of prep["align"] whenever it has reads
+    for kw, tail in ((dict(), 20.0), (dict(sound_end=0.0), 20.0)):
+        World(monkeypatch, **kw)
+        rep = {}
+        st.find_offset("o", "r", CA, CB, tail, rep)
+        al = rep["align"]
+        assert al["reads"] and isinstance(al["confidence"], float)
+        "%s %.2f %s" % (al["path"], al["confidence"], "/".join("%s%.1f" % (r[0][0], r[3]) for r in al["reads"]))

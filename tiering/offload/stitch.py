@@ -3856,6 +3856,7 @@ def lineup_by_picture(src, repl, cA, cB, tail, rep, post, reads):
                         raise Refuse("replacement does not line up by picture %s the gap (%.0f ms): other cut or speed" % (
                             m, (v2 - v) * 1000))
                     rep["align"] = {"offset_s": round(v, 4), "path": "picture", "margin": round(margin, 3),
+                                    "confidence": round(1 - c[1], 3),  # livestitch logs one: 1 = the same picture
                                     "coarse_score": round(c[1], 3), "confirmed_at": m, "confirm_offset_s": round(v2, 4),
                                     "decoded_s": round(grabbed[0], 1), "frames": frames[0], "took_s": round(time.monotonic() - t0, 1), "reads": reads}
                     return v
