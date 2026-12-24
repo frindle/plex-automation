@@ -89,6 +89,33 @@ def test_opus_pad_refuses_a_multi_frame_or_too_big_packet():
     assert ma.pad_opus(b"\xfc\x01", 2) == b"\xfc\x01"
 
 
+@pytest.mark.parametrize("toc,local,app,look", [(0xF8, False, "lowdelay", 120), (0xF8, True, "lowdelay", 120), (0x78, False, "audio", 312)])
+def test_opus_stretch_runs_the_encoder_in_and_keeps_the_originals_mode(monkeypatch, toc, local, app, look):
+    """the encode starts OPUS_PRE packets before the stretch, on the grid of its application's look-ahead, and drops them; an
+    original whose frame before the stretch is CELT only (0xF8: fullband, 20 ms) gets CELT-only frames, a hybrid one (0x78)
+    libopus's own choice. local: that frame is one punch() left local, a hole in the stub"""
+    n = 300
+    t = dict(key="opus", ch=2, rate=48000, spf=960, sizes=[240] * n, offs=[1000 + 300 * i for i in range(n)],
+             dts=[960 * i for i in range(n)], timescale=48000, spf_ticks=960, clk=0.0, lang="eng")
+    runs = []
+    monkeypatch.setattr(ma, "_ff", lambda args, tool="ffmpeg", read=False: runs.append(args))
+    monkeypatch.setattr(ma, "read_packets", lambda path, s, *a: [(k * 0.02, bytes([toc, k]) + bytes(100)) for k in range(60)])
+    monkeypatch.setattr(ma, "_level", lambda S, t, ds, rep: None)
+    kept = types.SimpleNamespace(hashes={t["offs"][i]: (240, b"") for i in range(100, 140)}, klo=0, khi=10 ** 9 if local else 0,
+                                 read=lambda a, b: bytes([toc]) * (b - a))
+    S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=lambda o, k: bytes(k) if local else bytes([toc]) * k),
+                              kept=kept, rep={}, donor_audio={1: (0, "flac")}, voff_a=0.0, repl="donor")
+    out = ma.rebuild(S, 0, 10 ** 9)
+    assert len(runs) == 1 and sorted(out) == t["offs"][100:140]
+    a = runs[0]
+    assert a[a.index("-application") + 1] == app
+    assert ma.OPUS_PRE >= 5  # lab open: 5 packets leave 0.3 dB of an 11 dB step
+    assert float(a[a.index("-ss") + 1]) == pytest.approx(2.0 + look / 48000 - 0.02 * ma.OPUS_PRE, abs=1e-4)
+    for i in range(40):  # the run-in's packets are dropped: the stretch's first frame is packet OPUS_PRE
+        g = out[t["offs"][100 + i]]
+        assert len(g) == 240 and _opus_parse(g)[:2] == (toc, bytes([ma.OPUS_PRE + i]) + bytes(100))
+
+
 def test_fit_for_ac3_wants_the_exact_size():
     assert ma.fit("ac3", b"x" * 10, 10) == b"x" * 10 and ma.fit("ac3", b"x" * 10, 11) is None
 
