@@ -55,6 +55,25 @@ def test_altmount_404_is_reimported_from_the_stored_nzb_not_lost(tmp_path):
     assert json.load(open(tmp_path / "a.json"))["remote_path"] == "/remote/new.mkv"
 
 
+def test_a_manifest_left_on_the_import_that_is_gone_follows_the_row(tmp_path):
+    """The row was pointed at the new import, then the manifest write failed or the runner was killed.
+    tierfs reads the manifest's path, so every remote read of the row would fail."""
+    r = row(tmp_path, remote_path="/remote/new.mkv")
+    (tmp_path / "a.json").write_text(json.dumps({"id": "a", "remote_path": "/remote/old.mkv"}))
+    imp = Importer()
+    run(tmp_path, FakeState([r]), r, Reader(missing={"/remote/old.mkv"}), imp, manifests=str(tmp_path))
+    assert imp.calls == [], "the row's import answers: nothing is imported again"
+    assert json.load(open(tmp_path / "a.json"))["remote_path"] == "/remote/new.mkv"
+
+
+def test_a_manifest_whose_own_import_still_answers_is_left_alone(tmp_path):
+    r = row(tmp_path, remote_path="/remote/new.mkv")
+    (tmp_path / "a.json").write_text(json.dumps({"id": "a", "remote_path": "/remote/old.mkv"}))
+    run(tmp_path, FakeState([r]), r, Reader(), manifests=str(tmp_path))
+    assert json.load(open(tmp_path / "a.json"))["remote_path"] == "/remote/old.mkv"
+    run(tmp_path, FakeState([r]), r, Reader(), manifests=str(tmp_path / "none"))  # no manifest: no error
+
+
 def test_a_reimported_remote_with_an_article_gone_everywhere_is_gone_not_readable(tmp_path):
     r = row(tmp_path)
     gone = {"primary": "missing", "secondary": "missing"}

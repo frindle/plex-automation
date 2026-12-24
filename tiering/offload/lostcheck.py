@@ -46,6 +46,33 @@ def failed_offset(state, db, row):
     return int(row.get("head_len") or 0)
 
 
+def _manifest_follows(manifest_dir, id, remote, reader=None):
+    """Point the row's manifest at `remote`: tierfs reads the manifest's remote path, the promote the
+    row's. With `reader` (the row's own path answered, nothing was imported now) only a manifest whose
+    own path answers 404 is moved; one that still answers, or cannot be asked, is left alone."""
+    if not manifest_dir:
+        return
+    try:
+        with open(os.path.join(manifest_dir, f"{id}.json")) as f:
+            man = json.load(f)
+        if man.get("remote_path") == remote:
+            return
+        if reader is not None:
+            try:
+                reader.size(man.get("remote_path"))
+                return
+            except Exception as e:  # noqa: BLE001
+                if "status 404" not in str(e):
+                    return
+            log.warning("%s: the manifest was left on an import that is gone; it follows the row now", id)
+        man["remote_path"] = remote
+        from . import ops
+        ops.write_manifest(manifest_dir, man)
+    except (OSError, ValueError) as e:
+        if reader is None or not isinstance(e, FileNotFoundError):  # a row with no manifest has nothing to move
+            log.error("%s: the manifest did not follow the new import: %s", id, type(e).__name__)
+
+
 def ensure_remote(db, row, *, state, reader, importer, manifest_dir, read_nzb):
     """"present", "reimported", "absent" or "unsure". "absent": the import is gone and importing it again
     failed (AltMount cannot make it from the NZB, as when the articles are taken down): no chunk can be
@@ -57,10 +84,13 @@ def ensure_remote(db, row, *, state, reader, importer, manifest_dir, read_nzb):
         return "unsure"
     try:
         reader.size(remote)
-        return "present"
     except Exception as e:  # noqa: BLE001
         if "status 404" not in str(e):
             return "unsure"
+    else:
+        # a manifest write that failed, or a kill after the row was pointed at a new import, left the manifest behind
+        _manifest_follows(manifest_dir, row["id"], remote, reader)
+        return "present"
     nzb = row.get("nzb_path")
     if not nzb or not os.path.isfile(nzb):
         return "unsure"
@@ -77,16 +107,7 @@ def ensure_remote(db, row, *, state, reader, importer, manifest_dir, read_nzb):
         return "unsure"
     if not state.update_if(db, row["id"], row["state"], remote_path=new):
         return "unsure"
-    if manifest_dir:
-        mpath = os.path.join(manifest_dir, f"{row['id']}.json")
-        try:
-            with open(mpath) as f:
-                man = json.load(f)
-            man["remote_path"] = new
-            from . import ops
-            ops.write_manifest(manifest_dir, man)
-        except (OSError, ValueError) as e:
-            log.error("%s: the manifest did not follow the new import: %s", row["id"], type(e).__name__)
+    _manifest_follows(manifest_dir, row["id"], new)
     state.log_event(db, row["id"], "remote_reimported", {"reason": "altmount 404"})
     return "reimported"
 
