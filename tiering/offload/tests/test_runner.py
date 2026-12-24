@@ -338,7 +338,9 @@ def test_the_nights_demotes_go_largest_first_and_one_too_big_for_the_cap_stops_n
 def test_a_resumed_offload_still_goes_before_the_largest_row(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch)
     w.row("big", 1, w.movie(1), "whole", size=9 * GB)
-    w.row("cut", 2, w.movie(2), "offloading")
+    cut = w.movie(2)
+    open(cut, "a").close()  # a kill before the link: the file is still there
+    w.row("cut", 2, cut, "offloading")
     w.run()
     assert w.ops("demote") == ["cut", "big"]
 

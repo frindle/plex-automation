@@ -3,7 +3,6 @@
 Seen live: a 20 GB try row failed the hash compare at 99.2%. Its CRC-checked upload parts held
 data where the file on disk had a 114 KB run of zeros. Striking the listing would have thrown
 away a good upload, and reading 20 GB every night would never change the answer."""
-import dataclasses
 import json
 import os
 
@@ -226,7 +225,7 @@ def test_a_par2_refusal_is_asked_again_as_soon_as_the_answer_may_differ(tmp_path
             with open(rig.runner.disk[id], "wb") as fh:
                 fh.write(b"1234567")
         else:  # the whole upload may now be read back, which proves what the PAR2 cannot
-            rig.runner.cfg = dataclasses.replace(rig.runner.cfg, qualify_full_read=True)
+            rig.runner.cfg.qualify_full_read = True
         rig.runner._demote_one(rig.db, id, rig.clock() + 86400.0)
         assert len(calls) == 2
     finally:
