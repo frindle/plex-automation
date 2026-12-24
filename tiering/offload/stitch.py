@@ -6494,7 +6494,7 @@ def plan(a, rep, work):
             post, tv = None, []
             if t["codec"] == "A_TRUEHD":  # the original's units at B up to its first major sync (read in file order)
                 post = []
-                for x in nxt[3]:
+                for x in nxt[3] if nxt else ():  # no cluster at B: frame_copy says so and the track is encoded
                     if x[0] == n:
                         post.append((secs(x[1]), x[2], x[3], None))
                         if frame_sync(t["codec"], x[3]):
