@@ -1147,6 +1147,7 @@ HASH_READ_PAUSES = (2.0, 10.0, 30.0)
 # swap: a rollback leaves it, so the next try reads on from there instead of from byte 0.
 HASHCK = "substitute_hashck:"
 HASHCK_TTL_S = 7 * 24 * 3600.0
+HASH_MOVING_S = 3600.0
 
 
 class _ReadFault(Exception):
@@ -1537,18 +1538,22 @@ def recover_swaps(db, d: Deps) -> dict:
     """After a crash (or at every runner start): finish or undo each swap the journal still
     holds. A swap that had not reached the link is rolled back (L, the old row and its stub were
     never touched); one that had is rolled forward. Returns {"back": n, "forward": n, "stuck": n}."""
-    out = {"back": 0, "forward": 0, "stuck": 0}
+    out = {"back": 0, "forward": 0, "stuck": 0, "ids": []}  # ids: the stuck swaps, for a person to undo
     for nid, rec in list(journal_all(db).items()):
         try:
             owner = rec["old"] or nid  # a born swap has no old row
             with ops._id_lock(db, owner) as mine:
-                if not mine:
-                    out["stuck"] += 1
+                if not mine:  # a hash build that saved its checkpoint lately holds the lock and is working
+                    if not _hash_moving(db, nid):
+                        out["stuck"] += 1
+                        out["ids"].append(nid)
                     continue
                 if rec.get("op") == "undo":
                     with ops._id_lock(db, nid) as mine2:  # the substitute is a row of its own too
                         err = _undo_complete(db, rec, d) if mine2 else ops._BUSY
                     out["forward" if err is None else "stuck"] += 1
+                    if err is not None:
+                        out["ids"].append(nid)
                 elif rec.get("phase") != "linking":
                     _rollback_prepared(db, rec, d)
                     st.log_event(db, owner, "substitute_failed",
@@ -1570,10 +1575,12 @@ def recover_swaps(db, d: Deps) -> dict:
                                                     " journal kept"})
                             journal_put(db, {**rec, "noted": state})
                         out["stuck"] += 1
+                        out["ids"].append(nid)
                 else:
                     err = _complete(db, rec, d)
                     if err and _link_state(rec) in ("new", "unknown"):
                         out["stuck"] += 1
+                        out["ids"].append(nid)
                     elif err:
                         st.log_event(db, owner, "substitute_failed", {"reason": err})
                         out["back"] += 1
@@ -1582,6 +1589,7 @@ def recover_swaps(db, d: Deps) -> dict:
         except Exception as e:  # noqa: BLE001  # looked at again at the next pass
             log.error("%s: swap recovery failed: %s", rec.get("old") or nid, type(e).__name__)
             out["stuck"] += 1
+            out["ids"].append(nid)
     return out
 
 
@@ -2044,6 +2052,20 @@ def _stub_part(stub, off, n, want_b3, sha, what):
         raise ops.OpsError(f"the stub's {what} is not what was written")
 
 
+def _hashck_key(row) -> str:
+    return HASHCK + hashlib.sha256(
+        f"{row['remote_path']}\0{int(row['size'])}\0{row['head_b3']}\0{row['tail_b3']}".encode()).hexdigest()[:40]
+
+
+def _hash_moving(db, nid) -> bool:
+    """The swap's hash build saved a checkpoint within the last hour: a long whole-file read, not a stuck swap."""
+    try:
+        ck = st.kv_get(db, _hashck_key(st.get(db, nid)))
+        return isinstance(ck, dict) and time.time() - float(ck.get("ts") or 0) < HASH_MOVING_S
+    except Exception:  # noqa: BLE001  # no row or no checkpoint: not known to be moving
+        return False
+
+
 def _hash_build(db, nid, d, stop, out):
     # out["kind"]: why it did not finish: cap (read budget spent), stop (the runner stops), proof
     # (the release itself is bad: a zero run, a short read, a wrong size), fault (everything else,
@@ -2073,8 +2095,7 @@ def _hash_build(db, nid, d, stop, out):
     mid_end = size - tail
     sums, off = [], head
     sha = sha256resume.new()
-    ck_key = HASHCK + hashlib.sha256(
-        f"{remote}\0{size}\0{row['head_b3']}\0{row['tail_b3']}".encode()).hexdigest()[:40]
+    ck_key = _hashck_key(row)
     ck = st.kv_get(db, ck_key)
     try:
         blob = bytes.fromhex(ck["sums"]) if isinstance(ck, dict) else b""

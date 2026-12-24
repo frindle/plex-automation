@@ -76,13 +76,17 @@ class Sender:
         self._retry = threading.BoundedSemaphore(MAX_RETRYING)
 
     def body(self, kind: str, id, detail: dict) -> dict:
+        ny = (detail or {}).get("needs_you")  # an item for the needs-you page: its own body field, whole
         d = {str(k): _clip(v) for k, v in (detail or {}).items()
-             if self.include_paths or str(k) not in PATH_KEYS}
+             if k != "needs_you" and (self.include_paths or str(k) not in PATH_KEYS)}
         if not self.include_paths and "reason" in d:  # an OSError's text carries the library path and title
             d["reason"] = _type_only(d["reason"])
         why = d.get("reason")
-        return {"title": "plex tiering: " + kind, "message": "%s id=%s%s" % (
+        out = {"title": "plex tiering: " + kind, "message": "%s id=%s%s" % (
             kind, id, " (%s)" % why if why else ""), "kind": kind, "id": str(id), "detail": d}
+        if isinstance(ny, dict) and self.include_paths:  # the page lives on the arr-webhook, not on a custom endpoint
+            out["needs_you"] = ny
+        return out
 
     def _post(self, body: dict) -> bool:
         return self._post_read(body)[0]

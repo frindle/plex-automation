@@ -29,6 +29,7 @@ import arr_health
 import deluge_trim
 import seed_activity
 import plex_digest
+import needs_you
 import stuck_plan
 import glacier_hold
 import sab_hold
@@ -44,6 +45,7 @@ log = logging.getLogger(__name__)
 # (instead of a push notification they have to deal with immediately).
 ACTIVITY_LOG = os.environ.get('ACTIVITY_LOG', '/data/activity-log.jsonl')
 DIGEST_STATE = os.environ.get('DIGEST_STATE', '/data/digest-state.json')
+NEEDS_YOU_STATE = os.path.join(os.path.dirname(DIGEST_STATE) or '.', 'needs-you.json')
 
 def record_activity(category, summary):
     try:
@@ -13832,11 +13834,55 @@ def tiering_alert_route():
     detail = body.get('detail') if isinstance(body.get('detail'), dict) else {}
     why = str(detail.get('reason') or detail.get('why') or '')[:200]
     summary = f'{kind} id={ident}' + (f' ({why})' if why else '')
-    record_activity('tiering-alert', summary)
-    # the push goes to a third party: the failure's type only, never its text (paths, titles); the full text stays in the log
+    ny = body.get('needs_you')
+    if not (isinstance(ny, dict) and ny.get('close')):  # a solved item gets no digest line
+        record_activity('tiering-alert', summary)
+    if isinstance(ny, dict):  # the only alerts that push: a person is needed (needs_you_scheduler sends it)
+        needs_you.note(NEEDS_YOU_STATE, body, time.time())
+    if kind != 'alert_test':  # every other alert stays on /digest
+        return jsonify({'ok': True, 'pushed': False}), 200
+    # the operator's test goes to a third party: the failure's type only, never its text (paths, titles)
     push_why = _tiering_alert_type_only(why)
     pushed = send_pushover(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
     return jsonify({'ok': True, 'pushed': bool(pushed)}), 200
+
+
+@app.route('/needs-you', methods=['GET'])
+def needs_you_page():
+    # never inside another site's frame: a hidden one could catch the taps
+    return needs_you.page(NEEDS_YOU_STATE), 200, {'X-Frame-Options': 'DENY'}
+
+
+@app.route('/needs-you/decide', methods=['POST'])  # in app_auth.ACTION_ROUTES: JSON only
+def needs_you_decide():
+    body = request.get_json(silent=True) if request.is_json else None
+    if not isinstance(body, dict) or not needs_you.decide(NEEDS_YOU_STATE, body.get('key'), body.get('action'), time.time()):
+        return jsonify({'ok': False, 'error': 'no such open item or action'}), 409
+    return jsonify({'ok': True}), 200
+
+
+@app.route('/tiering/needs-you/decisions', methods=['GET'])
+def tiering_needs_you_decisions():
+    return jsonify({'ok': True, **needs_you.poll(NEEDS_YOU_STATE, time.time())}), 200
+
+
+@app.route('/tiering/needs-you/result', methods=['POST'])
+def tiering_needs_you_result():
+    b = request.get_json(silent=True) if request.is_json else None
+    if not isinstance(b, dict) or not needs_you.result(NEEDS_YOU_STATE, b.get('key'), b.get('seq'), b.get('ok') is True,
+                                                       b.get('text') or '', time.time()):
+        return jsonify({'ok': False}), 409
+    return jsonify({'ok': True}), 200
+
+
+def needs_you_scheduler():
+    """Every minute: the push for new items, and an item when the tiering runner has gone quiet."""
+    while True:
+        time.sleep(60)
+        try:
+            needs_you.tick(NEEDS_YOU_STATE, time.time(), send_pushover, os.environ.get('NEEDS_YOU_URL', ''))
+        except Exception as e:
+            log.warning(f'[needs-you] {type(e).__name__}')
 
 
 @app.route('/tiering/alert-channel', methods=['GET'])
@@ -15615,6 +15661,7 @@ if __name__ == '__main__':
     t.start()
     t2 = threading.Thread(target=monthly_search_scheduler, daemon=True)
     t2.start()
+    threading.Thread(target=needs_you_scheduler, daemon=True).start()
     t3 = threading.Thread(target=priority_scheduler, daemon=True)
     t3.start()
     t4 = threading.Thread(target=import_blocked_scheduler, daemon=True)
