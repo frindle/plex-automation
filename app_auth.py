@@ -360,6 +360,7 @@ ACTION_ROUTES = {
     '/purge-non-radarr': lambda: True,
     '/delete-paths': lambda: True,
     '/torrent-move': lambda: True,
+    '/needs-you/decide': lambda: True,  # the page's buttons: a decision, JSON only
 }
 
 

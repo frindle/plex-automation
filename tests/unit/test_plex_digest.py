@@ -289,11 +289,12 @@ def test_load_state_survives_junk(tmp_path):
 DYNAMIC = {
     "f'{what}_retrying'": ['promote_retrying', 'demote_retrying'],
     "f'{what}_failed'": ['promote_failed', 'demote_failed'],
+    "f'{what}_gave_up'": ['promote_gave_up', 'demote_gave_up'],
     "what + '_lock_held'": ['promote_lock_held', 'demote_lock_held'],
     "f'auto_switch_{out}'": ['auto_switch_no_player_control', 'auto_switch_no_restore_path',
                              'auto_switch_mapping_failed', 'auto_switch_unconfirmed'],
 }
-SENDERS = {'_alert', '_once', 'alert', 'write_alert', 'note_alert', 'deliver'}
+SENDERS = {'need', '_alert', '_once', 'alert', 'write_alert', 'note_alert', 'deliver'}
 KIND_TUPLES = {'ALERT_EVENTS', 'ONCE_KINDS'}
 
 
@@ -319,7 +320,7 @@ def sent_kinds():
                 continue
             # the kind is the first argument, or the second after a db handle / alerts path (never an id like "supervise")
             lead = node.args[:1]
-            if lead and isinstance(lead[0], ast.Name) and lead[0].id in ('db', 'alerts', 'path'):
+            if lead and isinstance(lead[0], ast.Name) and lead[0].id in ('db', 'alerts', 'path', 'r', 'self'):
                 lead = node.args[:2]
             for arg in lead:
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str):

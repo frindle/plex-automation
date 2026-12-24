@@ -83,7 +83,7 @@ def test_purge_guard_report_reaches_a_real_reporter_as_needs_a_person(monkeypatc
     assert 'pointer' not in sent[0]
 
 
-def test_alert_route_writes_the_activity_log_and_pushes(monkeypatch, tmp_path):
+def test_alert_route_writes_the_activity_log_and_never_pushes_an_ordinary_alert(monkeypatch, tmp_path):
     log = tmp_path / 'a.jsonl'
     monkeypatch.setattr(aw, 'ACTIVITY_LOG', str(log))
     pushed = []
@@ -93,19 +93,19 @@ def test_alert_route_writes_the_activity_log_and_pushes(monkeypatch, tmp_path):
     assert r.status_code == 200
     row = json.loads(log.read_text().splitlines()[0])
     assert row['category'] == 'tiering-alert' and 'promote_failed' in row['summary'] and 'chunk mismatch' in row['summary']
-    assert pushed and pushed[0][0] == 'plex tiering: promote_failed'
+    assert pushed == []
     assert c.post('/tiering/alert', json={'id': 'x'}).status_code == 400
     assert c.post('/tiering/alert', data='junk').status_code == 400
 
 
-def test_alert_route_push_carries_the_error_type_not_the_text(monkeypatch, tmp_path):
+def test_alert_test_push_carries_the_error_type_not_the_text(monkeypatch, tmp_path):
     log = tmp_path / 'a.jsonl'
     monkeypatch.setattr(aw, 'ACTIVITY_LOG', str(log))
     pushed = []
     monkeypatch.setattr(aw, 'send_pushover', lambda title, msg, url=None: pushed.append((title, msg)))
     reason = "FileNotFoundError: [Errno 2] No such file: '/data/Media/Movies/Some Title (2001)/x.mkv'"
-    aw.app.test_client().post('/tiering/alert', json={'kind': 'promote_failed', 'id': 'abc', 'detail': {'reason': reason}})
-    assert pushed[0][1] == 'promote_failed id=abc (FileNotFoundError)'
+    aw.app.test_client().post('/tiering/alert', json={'kind': 'alert_test', 'id': 'abc', 'detail': {'reason': reason}})
+    assert pushed[0][1] == 'alert_test id=abc (FileNotFoundError)'
     assert 'Some Title' in log.read_text()  # the activity log keeps the full text
 
 

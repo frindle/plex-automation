@@ -195,7 +195,7 @@ def test_recovery_does_not_roll_back_a_link_that_is_made(tmp_path, monkeypatch):
         w.sub.substitute_release(w.db, w.row, w.deps)
     monkeypatch.setattr(w.sub, "_swap_link", real)
     out = w.sub.recover_swaps(w.db, w.deps)
-    assert out == {"back": 0, "forward": 1, "stuck": 0}
+    assert out == {"back": 0, "forward": 1, "stuck": 0, "ids": []}
     coherent(w, "new")
 
 

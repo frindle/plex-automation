@@ -103,11 +103,11 @@ def test_alert_route_reports_whether_pushover_took_it(monkeypatch):
     c = aw.app.test_client()
     monkeypatch.setattr(aw, 'PUSHOVER_TOKEN', '')
     monkeypatch.setattr(aw, 'PUSHOVER_USER', '')
-    r = c.post('/tiering/alert', json={'kind': 'test', 'detail': 'x'})
+    r = c.post('/tiering/alert', json={'kind': 'alert_test', 'detail': 'x'})
     assert r.get_json().get('pushed') is False
     assert c.get('/tiering/alert-channel').get_json() == {'ok': True, 'push': False}
     monkeypatch.setattr(aw, 'PUSHOVER_TOKEN', 't')
     monkeypatch.setattr(aw, 'PUSHOVER_USER', 'u')
     monkeypatch.setattr(aw, 'send_pushover', lambda *a, **k: True)
-    assert c.post('/tiering/alert', json={'kind': 'test', 'detail': 'x'}).get_json().get('pushed') is True
+    assert c.post('/tiering/alert', json={'kind': 'alert_test', 'detail': 'x'}).get_json().get('pushed') is True
     assert c.get('/tiering/alert-channel').get_json()['push'] is True

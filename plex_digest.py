@@ -39,7 +39,7 @@ ERROR_KINDS = frozenset({
     'auto_switch_mapping_failed', 'auto_switch_no_player_control', 'auto_switch_no_restore_path',
     'auto_switch_unconfirmed',
     'bad_chunk',
-    'demote_failed', 'demote_lock_held',
+    'demote_failed', 'demote_gave_up', 'demote_lock_held',
     'history_shrunk',
     'l_gone', 'l_gone_mass', 'l_missing', 'l_shuffle', 'l_superseded_mass',
     'live_rebuild_failed', 'live_rebuild_held', 'live_rebuild_started',
@@ -49,7 +49,7 @@ ERROR_KINDS = frozenset({
     'nzb_corrupt',
     'orphan_l_incomplete',
     'parity_repair_failed',
-    'promote_disk_full', 'promote_failed', 'promote_lock_held', 'promote_short_remote', 'promote_stub_unrepairable',
+    'promote_disk_full', 'promote_failed', 'promote_gave_up', 'promote_lock_held', 'promote_short_remote', 'promote_stub_unrepairable',
     'promote_stuck', 'promote_worker_died', 'promote_write_error',
     'redownload_failed', 'redownload_stalled',
     'register_failed', 'remote_read_fault', 'restore_failed', 'restub_unreadable', 'runner_crash_loop',
@@ -75,6 +75,8 @@ PHRASES = {
     'auto_switch_unconfirmed': "auto-switch of a player to the local copy was not confirmed",
     'bad_chunk': "a read of an offloaded file hit a bad chunk (the runner may restore the local copy)",
     'demote_failed': "offloading a title (demote) failed",
+    'demote_gave_up': "offloading a title (demote) has failed for hours (on the needs-you page)",
+    'promote_gave_up': "restoring a title (promote) has failed for hours (on the needs-you page)",
     'demote_lock_held': "an offload (demote) has waited for hours on a busy file lock",
     'history_shrunk': "the tiering history shrank unexpectedly (needs a look)",
     'l_gone': "offloaded title's library file went missing (the runner asks the arr whether it was upgraded or deleted)",
@@ -125,6 +127,7 @@ PHRASES = {
 # Done, recovered, by design, or retrying on its own.
 INFO_KINDS = frozenset({
     'alert_test',
+    'needs_you_closed',
     'auto_switch',
     'background_replace', 'background_replace_failed',  # a failed try changes nothing and is retried in 6 hours
     'bg_budget_spent',

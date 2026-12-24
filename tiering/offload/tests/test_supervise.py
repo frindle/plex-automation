@@ -698,7 +698,9 @@ def test_a_long_run_rearms_the_crash_loop_alert(tmp_path):
 
     w, rc = run(tmp_path, hook, env={"SUPERVISE_BACKOFF": "2,2", "SUPERVISE_ALERTS": str(alerts)})
     assert rc == 0
-    assert len(alerts.read_text().splitlines()) == 2
+    lines = alerts.read_text().splitlines()
+    assert len([x for x in lines if "needs_you_closed" not in x]) == 2
+    assert len([x for x in lines if "needs_you_closed" in x]) == 1  # the item closes when a run lasts
 
 
 # ------------------------------------------------------------------ tierfs death while the runner stops slowly

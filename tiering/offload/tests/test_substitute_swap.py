@@ -81,7 +81,7 @@ def test_a_crash_at_each_step_is_finished_or_undone_by_recovery(tmp_path, monkey
         w.bg[0]()
         assert w.st.get(w.db, owner["id"])["sha256"]
     # and recovery is idempotent
-    assert w.sub.recover_swaps(w.db, w.deps) == {"back": 0, "forward": 0, "stuck": 0}
+    assert w.sub.recover_swaps(w.db, w.deps) == {"back": 0, "forward": 0, "stuck": 0, "ids": []}
 
 
 def test_a_failed_link_puts_the_rows_back(tmp_path, monkeypatch):

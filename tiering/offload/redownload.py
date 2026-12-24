@@ -805,7 +805,10 @@ class Redownload:
             if destructive and night.get("mass") != day:
                 night["mass"] = day
                 self.kv_set(db, "redownload_night", night)
-                self.alert("mass_loss", "-", lost=len(deleters), limit=self.max_per_night)
+                self.alert("mass_loss", "-", lost=len(deleters), limit=self.max_per_night, needs_you={
+                    "key": "mass_loss", "title": "Many files are lost at once", "actions": ["leave"],
+                    "text": f"{len(deleters)} files are lost in one night, more than the {self.max_per_night} the "
+                            "automation re-downloads by itself. It does none of them until you have looked."})
                 for id in sorted(deleters):
                     self.state.log_event(db, id, "mass_loss", {"lost": len(deleters)})
             if destructive:

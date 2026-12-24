@@ -367,13 +367,19 @@ class Supervisor:
                 if rc is not None:
                     ran = now - started
                     if ran >= s.reset_s:
+                        if alerted:
+                            self.alert("needs_you_closed", needs_you={"key": "crash_loop", "close": True,
+                                                                      "outcome": "The runner runs again."})
                         backoff = s.backoff_min
                         quick_deaths, alerted = 0, False
                     else:
                         quick_deaths += 1
                     if quick_deaths >= s.crash_loop_n and not alerted:
                         alerted = True
-                        self.alert("runner_crash_loop", exits=quick_deaths, last_rc=rc,
+                        self.alert("runner_crash_loop", exits=quick_deaths, last_rc=rc, needs_you={
+                                       "key": "crash_loop", "title": "The tiering runner keeps crashing", "actions": ["leave"],
+                                       "text": "The runner stops within moments of every start. Files already on the library "
+                                               "disk play; offloaded ones cannot be read until it runs again."},
                                    note="tierfs stays up; files with a local head and tail play, but reads of an "
                                         "offloaded middle wait for a promote and fail after TIERFS_WAIT_S")
                     log(f"runner exited ({rc}) after {ran:.0f}s; starting it again in {backoff:.0f}s "

@@ -37,7 +37,7 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, backups, bgreads, escalate, fmtwatch, hotset, ops, paths, plex_watch, stitch, subkeep, torrent
+from . import alerting, backups, bgreads, escalate, fmtwatch, hotset, needs, ops, paths, plex_watch, stitch, subkeep, torrent
 
 log = logging.getLogger("tiering.runner")
 
@@ -106,6 +106,8 @@ ONCE_KINDS = ALERT_EVENTS + ("l_missing", "l_gone", "promote_stuck", "lost_file"
 REPLACE_COOLDOWN_S = 6 * 3600.0  # a row a background replace was tried for waits this long for the next try
 BACKOFF_MAX = 6 * 3600.0  # promote retry delay: RETRY_DELAY doubling, capped here
 FAIL_ALERT_AFTER = 3  # failures in a row per id before an alert
+# the failure at which the retry delay first reaches BACKOFF_MAX: the code has failed for a long spell (about 11 h)
+NEEDS_AFTER = next(n for n in range(1, 40) if RETRY_DELAY * 2 ** (n - 1) >= BACKOFF_MAX)
 REGISTER_KEYS = ("listed", "missing_local", "ambiguous", "errors")  # required in the result
 HISTORY_DROP = 0.20  # a Plex history this much shorter than last time is not trusted
 HISTORY_EDGE = 120.0  # plays this close to the window edge are not counted as expected
@@ -1342,6 +1344,8 @@ class Runner:
         self._seed_alerted()
         self.demote_running: set = set()
         self.fails: dict = {}  # id -> failures in a row
+        self.needs_open: set = set()  # keys of the items open on the needs-you page (a restart forgets them: "leave it" closes)
+        self.needs_polled, self.needs_running = float("-inf"), set()
         self.worker_deaths = 0
         self.promote_started: dict = {}  # id -> start time of a running promote
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
@@ -2296,9 +2300,13 @@ class Runner:
         except OSError as e:
             if not self.mount_dead:
                 self.mount_dead = True
-                self._alert("tierfs_mount_dead", "-", reason=f"the tierfs mount answers {type(e).__name__}")
+                needs.need(self, "tierfs_mount_dead", "-", "mount", "The file mount is not answering",
+                           "Offloaded files cannot be read: the mount that serves them answers an error. "
+                           "Only a restart of the mount or the host can fix it.", ("leave",),
+                           reason=f"the tierfs mount answers {type(e).__name__}")
             return
         self.mount_dead = False
+        needs.solved(self, "mount")
 
     def _bg_budget_alert(self, db):
         """tierfs writes the day's background read budget to a small file (day, spent_bytes, limit_bytes).
@@ -2402,10 +2410,14 @@ class Runner:
                            "recovers. After a deliberate purge, reset with: DELETE FROM kv "
                            "WHERE key IN ('history_count', 'history_times')")
                     if self.cfg.apply:
-                        self._alert("history_shrunk", "-", reason=msg)
+                        needs.need(self, "history_shrunk", "-", "history", "Plex's play history shrank",
+                                   "Plex now lists far fewer plays than before, so the automation moves no files off "
+                                   "the library disk until it recovers. Check that Plex's history was not wiped.",
+                                   ("leave",), reason=msg)
                     else:
                         log.error("dry run: %s", msg)
             else:
+                needs.solved(self, "history")
                 self._kv_set(db, "history_count", n)
                 self._kv_set(db, "history_times", times)
         merged = dict(stored)
@@ -4398,6 +4410,9 @@ class Runner:
         can read, and every job that waits for an empty journal waits with it. Nobody was told:
         one alert per spell, once it has lasted SWAP_STUCK_ALERT_S."""
         n = res.get("stuck") if isinstance(res, dict) else 0
+        ids = res.get("ids") or [] if isinstance(res, dict) else []
+        for key in [k for k in self.needs_open if k.startswith("swap:") and k[5:] not in ids]:
+            needs.solved(self, key)
         if not n:
             self.swap_stuck = None
             return
@@ -4405,7 +4420,13 @@ class Runner:
         first, told = self.swap_stuck or (now, False)
         if not told and now - first >= SWAP_STUCK_ALERT_S:
             told = True
-            self._alert("swap_stuck", None, swaps=n, hours=round((now - first) / 3600, 1))
+            hours = round((now - first) / 3600, 1)
+            if not ids:
+                self._alert("swap_stuck", None, swaps=n, hours=hours)
+            for i in ids:
+                needs.need(self, "swap_stuck", i, f"swap:{i}", needs.title_of(self, i),
+                           f"A file swap has been stuck for {hours} hours and the automation can neither finish nor undo "
+                           "it. Undoing puts the old file back, if it is still kept.", ("undo_swap", "leave"), swaps=n, hours=hours)
         self.swap_stuck = (first, told)
 
     def _resume_hashes(self):
@@ -5060,6 +5081,7 @@ class Runner:
         self.refresh_only_paths()
         self._load_persisted(db)
         self._swaps()
+        needs.poll(self)
         self._resume_hashes()
         self._watch_tierfs()
         self._bg_budget_alert(db)
@@ -5434,6 +5456,12 @@ class Runner:
             self.retry_after[id] = self.clock() + min(RETRY_DELAY * 2 ** (n - 1), BACKOFF_MAX)
         if n == FAIL_ALERT_AFTER:
             self._alert(f"{what}_retrying", id, failures=n, reason=reason)
+        if n == NEEDS_AFTER:  # the longest wait has been reached: only a person can look at why
+            then = "put it back on the library disk" if what == "promote" else "move it off the library disk"
+            needs.need(self, f"{what}_gave_up", id, f"{what}:{id}", needs.title_of(self, id),
+                       f"The automation tried to {then} {n} times over many hours and keeps failing. Last error: "
+                       f"{str(reason)[:120]}. It still waits {int(BACKOFF_MAX // 3600)} hours between tries.",
+                       ("retry", "restore", "leave") if what == "promote" else ("retry", "leave"))
 
     def _promote_worker(self):
         try:
@@ -5533,6 +5561,7 @@ class Runner:
         if res.ok:
             log.info("%s %s done: state=%s", what, id, res.state)
             self.fails.pop(id, None)
+            needs.solved(self, f"{what}:{id}")
             if what == "promote":
                 self._rebase_atime(db, id)  # promote read the whole file itself
                 self._strike_repaired(db, id)
