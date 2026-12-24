@@ -152,7 +152,10 @@ def fix_rar_order(nzb_bytes: bytes, fetch) -> tuple[bytes, dict]:
         idx.append(k)
     if sorted(idx) != list(range(1, n + 1)):
         return same("indexes are not 1..N")
-    width = max(2, len(str(n)))
+    # one label width through the whole set is kept: rewriting it would report a change, and buy a
+    # second import of the same articles, for a set whose labels were right
+    widths = {len(span[2]) for _, span in vols}
+    width = max(len(str(n)), widths.pop()) if len(widths) == 1 else max(2, len(str(n)))
     relabelled = 0
     new_subjects = []
     for (el, (a, b, digits)), k in zip(vols, idx):
@@ -192,12 +195,21 @@ def provider_fix(cfg):
         # NntpUnavailable, which the restore tolerates
         conn = nntp_stat.take(cfg, deadline=time.monotonic() + cfg.timeout)
         ok = net = False
+        fault = []
         try:
             def fetch(mid):
-                lines = conn.body(mid)
+                try:
+                    lines = conn.body(mid)
+                except nntp_stat.NntpUnavailable as e:
+                    fault.append(e)
+                    raise
                 return None if lines is None else usenet_read.ydecode(lines)[1]
 
             out = fix_rar_order(raw, fetch)
+            if fault:
+                # fix_rar_order takes any failed read as "index unknown"; the link that failed is
+                # not given back as good, with the rest of an article still on it
+                raise fault[0]
             ok = True
             return out
         except nntp_stat.NntpUnavailable as e:

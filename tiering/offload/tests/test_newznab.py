@@ -1,5 +1,6 @@
 import gzip
 import hashlib
+import threading
 
 import pytest
 
@@ -105,6 +106,75 @@ def test_search_reads_the_next_page_when_a_page_is_full():
         s.close()
     assert [r.title for r in got] == [f"Movie.{i}" for i in range(5)]
     assert spent == 3 and [q.get("offset") for q in s.queries] == [None, "2", "4"]
+
+
+def test_an_item_that_cannot_be_used_does_not_make_a_full_page_the_last():
+    rel = {f"g{i}": {"title": f"Movie.{i}", "nzb": make_nzb([f"{i}@x"])} for i in range(5)}
+    rel["g1"]["title"] = ""  # sent, counted by the indexer's paging, not usable
+    s = FakeNewznab(rel)
+    try:
+        c = client(s)
+        got = c.search(title="Movie", imdb_id="tt1", limit=2)
+        spent = c.searches
+    finally:
+        s.close()
+    assert [r.title for r in got] == ["Movie.0", "Movie.2", "Movie.3", "Movie.4"] and spent == 3
+
+
+def test_a_complete_season_is_a_pack_of_the_season_it_names_only():
+    assert nz.pack_matches("Zorblax.Chronicles.Complete.Series.720p", "Zorblax Chronicles", 5)
+    assert nz.pack_matches("Zorblax.Chronicles.Complete.1080p", "Zorblax Chronicles", 5)
+    assert nz.pack_matches("Zorblax.Chronicles.Complete.Season.5.1080p", "Zorblax Chronicles", 5)
+    assert nz.pack_matches("Zorblax.Chronicles.Complete.S01-S06.1080p", "Zorblax Chronicles", 5)
+    assert not nz.pack_matches("Zorblax.Chronicles.Complete.Season.2.1080p", "Zorblax Chronicles", 5)
+    assert not nz.pack_matches("Zorblax.Chronicles.Complete.S02.1080p", "Zorblax Chronicles", 5)
+
+
+def test_the_spacing_sleeps_do_not_hold_the_client_lock():
+    s = FakeNewznab({"a": {"title": "Movie.2020.1080p-A", "nzb": make_nzb(["a@t"])},
+                     "b": {"title": "Movie.2020.1080p-B", "nzb": make_nzb(["b@t"])}})
+    sleeps, free, t = [], [], [0.0]
+
+    def other():
+        if c._lock.acquire(timeout=0.5):
+            c._lock.release()
+            free.append(True)
+        else:
+            free.append(False)
+
+    def sleep(x):
+        th = threading.Thread(target=other)  # another thread can take the lock while this one waits
+        th.start()
+        th.join()
+        sleeps.append(x)
+        t[0] += x
+
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")], grab_interval=5.0, min_interval=2.0,
+                             sleep=sleep, clock=lambda: t[0])
+        rels = c.search(title="Movie")
+        c.search(title="Movie")
+        c.fetch_ids(rels[0])
+        c.fetch_ids(rels[1])
+    finally:
+        s.close()
+    assert sleeps == [2.0, 2.0, 5.0] and free == [True] * 3  # the same spacing, none under the lock
+
+
+def test_a_link_stored_twice_counts_its_bytes_once(monkeypatch):
+    raw = make_nzb(["a@t"])
+    c = nz.NewznabClient([])
+    rel = nz.Release("Movie.A", "g", 1, "one", 1080, "http://x.invalid/get/g")
+    calls = []
+
+    def fetch(r):  # a second thread grabs and stores the same link while this one is fetching
+        calls.append(r)
+        if len(calls) == 1:
+            c.fetch_nzb_ids(r)
+        return raw
+    monkeypatch.setattr(c, "fetch_nzb", fetch)
+    c.fetch_nzb_ids(rel)
+    assert len(calls) == 2 and len(c._cache) == 1 and c._cache_bytes == len(raw)
 
 
 def test_tv_search_params():

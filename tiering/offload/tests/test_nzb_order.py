@@ -1,6 +1,9 @@
 """nzb_order.fix_rar_order and its wiring in restore_from_path. Synthetic names only."""
 import re
+import types
 import xml.etree.ElementTree as ET
+
+import pytest
 
 from tiering.offload import ops
 from tiering.offload.nzb_order import fix_rar_order
@@ -123,6 +126,29 @@ def test_already_correct_is_byte_identical():
     assert out is nzb and info["changed"] is False
 
 
+def test_one_label_width_in_true_order_is_unchanged_whatever_the_width():
+    for w in (1, 3):
+        nzb = make_nzb([(str(i).zfill(w), f"m{i}") for i in range(1, 8)])
+        out, info = fix_rar_order(nzb, fetcher({f"m{i}": rar5(i) for i in range(1, 8)}))
+        assert out is nzb and info == {"changed": False, "why": "labels already match"}
+
+
+def test_a_link_that_failed_in_a_header_read_is_not_given_back_as_good(monkeypatch):
+    from tiering.offload import nntp_stat, nzb_order
+
+    class Conn:
+        def body(self, mid):
+            raise nntp_stat.NntpUnavailable("network", "timeout")
+
+    given = []
+    monkeypatch.setattr(nntp_stat, "take", lambda cfg, **kw: Conn())
+    monkeypatch.setattr(nntp_stat, "give", lambda cfg, conn, **kw: given.append(kw))
+    entries, _ = swapped_set()
+    with pytest.raises(nntp_stat.NntpUnavailable):
+        nzb_order.provider_fix(types.SimpleNamespace(timeout=1))(make_nzb(entries))
+    assert given == [{"ok": False, "priority": False, "network": True}]
+
+
 def test_missing_article_leaves_it_unchanged():
     entries = [(f"{i:02d}", f"m{i}") for i in range(1, 5)]
     entries[1], entries[2] = (entries[2][0], "m2"), (entries[1][0], "m3")
@@ -186,7 +212,7 @@ def test_rar4_multi_segment_reads_first_and_last():
     out, info = fix_rar_order(nzb, fetcher(table))
     # the file labelled part2 has volume 1's tail and vice versa
     assert info["changed"] is True
-    assert subjects(out) == ['"s.part01.rar" yEnc', '"s.part02.rar" yEnc']
+    assert subjects(out) == ['"s.part1.rar" yEnc', '"s.part2.rar" yEnc']  # the set's own width
     assert [el.findtext(".//segment") for el in ET.fromstring(out)] == ["b2", "a1"]
 
 

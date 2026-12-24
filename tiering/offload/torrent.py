@@ -302,12 +302,10 @@ def _candidates(cfg, row, search_fn):
 
 
 def find_twin(cfg, row, read_local, have, *, search=None, fetch=None):
+    """The row's verified twin, or None when the search shows none. A search that could not be
+    asked raises OSError: that is not "there is none"."""
     search_fn, fetch_fn = search or globals()["search"], fetch or fetch_torrent
-    try:
-        cands = _candidates(cfg, row, search_fn)[:cfg.max_candidates]
-    except OSError as e:
-        log.info("torrent twin %s: search failed (%s)", row["id"], e)
-        return None
+    cands = _candidates(cfg, row, search_fn)[:cfg.max_candidates]
     for r in cands:
         try:
             raw = fetch_fn(cfg, r.link)
@@ -735,9 +733,9 @@ def scan(db, cfg, ids=None, limit=10, now=None, **kw) -> dict:
     row is asked at most once a week; metadata only, nothing is downloaded."""
     now = time.time() if now is None else now
     rows = [st.get(db, i) for i in ids] if ids else st.list_files(db, "offloaded")
-    out = {}
+    out, unasked = {}, []
     for row in rows:
-        if len(out) >= limit:
+        if len(out) + len(unasked) >= limit:
             break
         if not row or row.get("state") != "offloaded" or not row.get("release_name") or not row.get("stub_path"):
             continue
@@ -746,7 +744,12 @@ def scan(db, cfg, ids=None, limit=10, now=None, **kw) -> dict:
         try:
             with open(row["stub_path"], "rb") as f:
                 fd = f.fileno()
-                twin = find_twin(cfg, row, lambda o, n: os.pread(fd, n, o), _held(row), **kw)
+                try:
+                    twin = find_twin(cfg, row, lambda o, n: os.pread(fd, n, o), _held(row), **kw)
+                except OSError as e:
+                    log.info("torrent twin %s: search failed (%s)", row["id"], e)
+                    unasked.append(row["id"])
+                    continue
         except OSError as e:
             log.info("torrent twin %s: stub not readable (%s)", row["id"], type(e).__name__)
             continue
@@ -756,6 +759,11 @@ def scan(db, cfg, ids=None, limit=10, now=None, **kw) -> dict:
         else:
             mark_no_twin(db, row["id"])
         out[row["id"]] = twin["title"] if twin else None
+    if out:
+        # the search answered for other rows, so these failed on their own: not asked again at every
+        # run. When it answered for none (it is down), nothing is stored and the next run asks again.
+        for i in unasked:
+            mark_no_twin(db, i)
     return out
 
 

@@ -110,7 +110,7 @@ class Arrs:
             for m in c.get("/api/v3/movie") or []:
                 f = m.get("movieFile") if isinstance(m, dict) else None
                 if f and f.get("path") and self._local(f["path"]) == lib:
-                    return {"kind": "radarr", "client": i, "file_id": f.get("id"),
+                    return {"kind": "radarr", "client": i, "ident": self._ident(c), "file_id": f.get("id"),
                             "ids": [m["id"]], "title": m.get("title"), "imdb": m.get("imdbId"),
                             "unmonitored": [] if m.get("monitored") else [m["id"]]}
         for i, c in enumerate(self.sonarrs):
@@ -124,7 +124,7 @@ class Arrs:
                        and e["episodeFile"].get("path")
                        and self._local(e["episodeFile"]["path"]) == lib]
                 if hit:
-                    return {"kind": "sonarr", "client": i,
+                    return {"kind": "sonarr", "client": i, "ident": self._ident(c),
                             "file_id": hit[0]["episodeFile"].get("id"),
                             "ids": [e["id"] for e in hit], "title": s.get("title"),
                             "tvdb": s.get("tvdbId"),
@@ -208,7 +208,8 @@ class Arrs:
                     if str(m.get("imdbId") or "").lower() != str(row["imdb_id"]).lower():
                         continue
                     f = m.get("movieFile") if isinstance(m.get("movieFile"), dict) else None
-                    return {"kind": "radarr", "client": i, "file_id": f.get("id") if f else None,
+                    return {"kind": "radarr", "client": i, "ident": self._ident(c),
+                            "file_id": f.get("id") if f else None,
                             "ids": [m["id"]], "title": m.get("title"), "imdb": m.get("imdbId"),
                             "unmonitored": [] if m.get("monitored") else [m["id"]]}
         if (kind == "episode" and row.get("tvdb_id") and row.get("season") is not None
@@ -220,7 +221,8 @@ class Arrs:
                         if e.get("episodeNumber") != int(row["episode"]):
                             continue
                         f = e.get("episodeFile") if isinstance(e.get("episodeFile"), dict) else None
-                        return {"kind": "sonarr", "client": i, "file_id": f.get("id") if f else None,
+                        return {"kind": "sonarr", "client": i, "ident": self._ident(c),
+                                "file_id": f.get("id") if f else None,
                                 "ids": [e["id"]], "title": sr.get("title"), "tvdb": sr.get("tvdbId"),
                                 "episodes": [(e.get("seasonNumber"), e.get("episodeNumber"))],
                                 "unmonitored": [] if e.get("monitored") else [e["id"]]}
@@ -380,6 +382,13 @@ class Arrs:
 
     def _client(self, item):
         pool = self.radarrs if item["kind"] == "radarr" else self.sonarrs
+        if item.get("ident"):
+            # a tracked item is used for days and across restarts: the instance by its stable name,
+            # never by an index that a reordered or changed URL list gives to another instance
+            c = next((x for x in pool if self._ident(x) == item["ident"]), None)
+            if c is None:
+                raise ArrError("arr instance gone")
+            return c
         try:
             return pool[item["client"]]
         except IndexError:
@@ -1241,7 +1250,13 @@ class Redownload:
                 continue  # written before a delete that has not been confirmed: _act finishes it
             try:
                 has = self.arrs.has_file(ent) if self.arrs is not None else False
-            except ArrError:
+            except ArrError as e:
+                if "status 404" in str(e) and not ent.get("stalled"):
+                    # the arr has the item itself no more: no search can bring a file. Said once,
+                    # and "stalled" lets the runner's lost pass take the row up again
+                    ent["stalled"] = True
+                    self.state.log_event(db, id, "redownload_stalled", {"reason": "arr item gone"})
+                    self.alert("redownload_stalled", id, title=ent.get("title"), reason="arr item gone")
                 continue
             if has:
                 self.state.log_event(db, id, "redownload_done", {})

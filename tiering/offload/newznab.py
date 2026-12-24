@@ -562,8 +562,11 @@ def _pack_rest(rest: str, qual, season: int, strict: bool = False) -> bool:
     rest = _strict_lead(rest, qual) if strict else _lead_ok(rest, qual, None)
     if rest is None:
         return False
-    if re.match(r"complete(?: |$)", rest):
-        return True
+    c = re.match(r"complete(?: |$)", rest)
+    if c:
+        rest = rest[c.end():]
+        if not re.match(r"s\d|season \d", rest):
+            return True  # the complete series; "complete season 2" holds the season it names
     m = re.match(r"(?:s0*(\d+)(?![0-9e])|season 0*(\d+)(?![0-9]))(?: (?:to )?s0*(\d+)(?![0-9e]))?", rest)
     if not m:
         return False
@@ -1051,8 +1054,10 @@ class NewznabClient:
             q.append(now)
             self._save_state()
 
-    def _gate(self, name: str) -> None:
-        """Refuse a dropped indexer; space requests to one indexer apart."""
+    def _gate(self, name: str) -> float:
+        """Refuse a dropped indexer; space requests to one indexer apart: the seconds the caller
+        sleeps before its request, once it has left ``_sync`` (a sleep under the lock would hold
+        up every other thread and process, whatever indexer they ask)."""
         with self._sync():
             now = self._clock()
             until = self._dropped_until.get(name)
@@ -1063,11 +1068,11 @@ class NewznabClient:
                 self._errors[name] = 0
                 self._save_state()
             last = self._last_req.get(name)
+            wait = 0.0
             if self.min_interval and last is not None:
-                wait = self.min_interval - (now - last)
-                if wait > 0:
-                    self._sleep(wait)
-            self._last_req[name] = self._clock()
+                wait = max(0.0, self.min_interval - (now - last))
+            self._last_req[name] = now + wait  # the slot is taken here, so the spacing is the same
+            return wait
 
     def _note(self, name: str, err: NewznabError | None) -> None:
         """Track consecutive errors; drop the indexer on the third, or at once on a 429.
@@ -1196,15 +1201,17 @@ class NewznabClient:
                 p.pop("offset", None)
             try:
                 with self._sync():
-                    self._gate(ix.name)
+                    wait = self._gate(ix.name)
                     self._take("search", ix.name, self._budget("search", ix.name), SearchBudgetSpent)
                     self.searches += 1
             except (SearchBudgetSpent, IndexerDropped, RateLimited):
                 if page:  # a later page refused keeps the releases already read
                     return out
                 raise
+            if wait:
+                self._sleep(wait)
             try:
-                got = self._parse(ix, self._get(ix, p))
+                got, sent = self._parse_page(ix, self._get(ix, p))
             except NewznabError as e:
                 self._note(ix.name, e)
                 if page:  # a later page failing keeps the releases already read
@@ -1212,7 +1219,7 @@ class NewznabClient:
                 raise
             self._note(ix.name, None)
             out.extend(got)
-            if len(got) < limit:  # a short page is the last one
+            if sent < limit:  # a short page is the last one; an item that cannot be used still fills it
                 break
         return out
 
@@ -1270,6 +1277,10 @@ class NewznabClient:
                         n, len(self.indexers), why, e)
 
     def _parse(self, ix: Indexer, raw: bytes) -> list[Release]:
+        return self._parse_page(ix, raw)[0]
+
+    def _parse_page(self, ix: Indexer, raw: bytes) -> tuple[list[Release], int]:
+        """The usable releases of one page, and how many items the indexer sent in it."""
         try:
             root = ET.fromstring(raw)
         except ET.ParseError:
@@ -1293,7 +1304,7 @@ class NewznabClient:
                 out.append(rel)
         if items and not out:  # a feed with items and not one of them usable: the format moved
             self._unreadable("feed-items-unreadable", raw)
-        return out
+        return out, items
 
     def _unreadable(self, signal: str, raw: bytes) -> None:
         if self._on_unreadable is None:
@@ -1341,14 +1352,15 @@ class NewznabClient:
         if self.is_bad(rel):
             raise BadRelease("this release had no NZB before")
         with self._sync():
-            self._gate(rel.indexer)
+            wait = self._gate(rel.indexer)
             self._take("grab", rel.indexer, self._budget("grab", rel.indexer), GrabBudgetSpent)
+            now = self._clock()
             if self.grab_interval and self._last_grab is not None:
-                wait = self.grab_interval - (self._clock() - self._last_grab)
-                if wait > 0:
-                    self._sleep(wait)
-            self._last_grab = self._clock()
+                wait = max(wait, self.grab_interval - (now - self._last_grab))
+            self._last_grab = now + wait
             self.grabs += 1
+        if wait:
+            self._sleep(wait)
         try:
             raw = self._fetch(rel.link, NZB_MAX, item=True)
             if raw[:2] == b"\x1f\x8b":
@@ -1384,6 +1396,9 @@ class NewznabClient:
         if ids is None:
             raise NewznabError("bad nzb xml")
         with self._lock:
+            old = self._cache.pop(rel.link, None)
+            if old is not None:  # another thread stored this link meanwhile: its bytes count once
+                self._cache_bytes -= len(old[1])
             self._cache[rel.link] = (ids, raw)
             self._cache_bytes += len(raw)
             while self._cache and (len(self._cache) > _CACHE_ENTRIES
