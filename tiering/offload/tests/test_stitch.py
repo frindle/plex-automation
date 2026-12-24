@@ -455,7 +455,7 @@ class FakeAlign:
     def __init__(self, short, full, after):
         self.short, self.full, self.after, self.calls = short, full, after, []
 
-    def __call__(self, po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
+    def __call__(self, po, pr, ws, wlen, search=15.0, off0=0.0, reads=None, fine=False):
         kind = "after" if search == 2.0 else "short" if wlen == st.QUICK_ALIGN_S else "full"
         self.calls.append(kind)
         return getattr(self, kind)
@@ -3732,7 +3732,7 @@ def test_a_cue_pair_with_no_time_between_is_refused(tmp_path, monkeypatch):
 def test_find_offset_places_the_originals_windows_by_pre_and_post(monkeypatch):
     seen = []
 
-    def fake(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
+    def fake(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None, fine=False):
         seen.append((po, round(ws, 3), round(wlen, 3), search))
         return 1.0, 0.9
     monkeypatch.setattr(st, "align", fake)
@@ -3808,3 +3808,10 @@ def test_fine_offset_keeps_the_answer_when_the_match_is_not_clear(monkeypatch):
     assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001
     monkeypatch.setattr(st, "pcm", lambda *a: (_ for _ in ()).throw(OSError("gone")))
     assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001
+
+
+def test_a_failed_fine_read_keeps_the_1khz_answer(monkeypatch):
+    def broken(*a, **k):
+        raise st.ToolError("ffmpeg failed: boom")
+    monkeypatch.setattr(st, "pcm", broken)
+    assert st.fine_offset("o", "r", [1.0] * 3000, 10.0, 1.25) == 1.25

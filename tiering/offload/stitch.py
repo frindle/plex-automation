@@ -3738,7 +3738,7 @@ def fine_offset(po, pr, o1, ws, off):
             r = pcm(pr, t0 + off - FINE_SPAN_S, FINE_WIN_S + 2 * FINE_SPAN_S, 0, FINE_RATE)
             o = f.result()
         lag, corr = best_lag(o, r, int(FINE_SPAN_S * FINE_RATE))
-    except (NoOrigAudio, subprocess.SubprocessError, OSError, RuntimeError):
+    except (ToolError, subprocess.SubprocessError, OSError, RuntimeError):
         return off
     # a lag at the edge of the span is a different peak, not a finer one
     if corr < FINE_MIN_CORR or abs(lag) >= int(FINE_SPAN_S * FINE_RATE) - 1:
