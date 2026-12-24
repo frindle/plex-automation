@@ -8,6 +8,7 @@ import threading
 import pytest
 
 from fakes_intake import make_nzb
+from tiering.offload import newznab as nz
 from tiering.offload import ops
 from tiering.offload import qualify as q
 from tiering.offload import state as st
@@ -226,6 +227,64 @@ def test_the_same_upload_listed_twice_is_no_twin(tw):
     r = w.run()
     assert r.ok and r.fields["twin_remote_path"] is None
     assert len(w.am.uploads) == 1
+
+
+def test_a_twin_whose_articles_cannot_be_checked_is_passed_over(tmp_path):
+    """verify raised (its temp file could not be made) before `path` was bound: an UnboundLocalError left the
+    qualify and ended the demote worker."""
+    class Ix:
+        def fetch_nzb_ids(self, rel):
+            return frozenset(["tw@t"]), make_nzb(["tw@t"], seg_bytes=1040)
+
+    def verify(raw):
+        raise OSError("no space left")
+    lib = tmp_path / "lib.mkv"
+    lib.write_bytes(b"x" * 1000)
+    listed = nz.Release(REL, "t", 1040, "i", 1080, "l")
+    assert q.find_twin([listed], REL, frozenset(), str(lib), indexers=Ix(), importer=None,
+                       reader=None, verify=verify) is None
+
+
+def test_a_twin_that_cannot_be_archived_leaves_no_import(tw, monkeypatch):
+    """Its NZB could not be written, so no row names it: the import stayed in AltMount for good."""
+    w = tw()
+    find, archive, found = q.find_twin, q.archive_nzb, []
+
+    def twin(*a, **k):
+        found.append(find(*a, **k))
+        return found[0]
+
+    def late(raw, d, name):
+        if found:
+            raise OSError("no space left")
+        return archive(raw, d, name)
+    monkeypatch.setattr(q, "find_twin", twin)
+    monkeypatch.setattr(q, "archive_nzb", late)
+    r = w.run()
+    assert r.ok and found[0] and r.fields["twin_remote_path"] is None
+    assert len(w.am.uploads) == 2 and len(w.am.deleted) == 1
+
+
+def test_a_restore_nzb_that_cannot_be_read_back_is_a_fail_not_a_crash(tw, monkeypatch):
+    w = tw()
+
+    def unreadable(path):
+        raise OSError("input/output error")
+    monkeypatch.setattr(q, "read_archived", unreadable)
+    r = w.run()
+    assert r.reasons == ["restore_check_failed"] and r.steps["restore"]["error"] == "OSError"
+    assert len(w.am.deleted) == 1  # refused: its own import is dropped
+
+
+def test_an_exception_out_of_qualify_leaves_no_import(tw, monkeypatch):
+    w = tw()
+
+    def broken(*a, **k):
+        raise RuntimeError("a bug")
+    monkeypatch.setattr(q, "find_twin", broken)
+    with pytest.raises(RuntimeError):
+        w.run()
+    assert len(w.am.uploads) == 1 and len(w.am.deleted) == 1
 
 
 def test_same_samples_covers_both_ends(tmp_path):

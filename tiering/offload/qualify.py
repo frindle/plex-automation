@@ -863,13 +863,13 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
         if nzb_problem(raw, size):
             _strike(indexers, rel)
             continue
+        path = None  # bound before verify, which can raise too: the handler below drops it
         try:
             v = verify(raw)
             if v is None:
                 break  # a provider could not be asked: more tries would not help
             if not v:
                 continue
-            path = None
             path = importer.import_nzb(raw, name, want_size=size)
             if reader.size(path) != size or not _same_samples(reader, path, lib_path, size):
                 _drop_import(importer, path, uses_path)
@@ -1555,15 +1555,19 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
     noted: list = []
     laps: list = [("start", time.monotonic())]
     subs: dict = {}
+    fields: dict = {}
     try:
         res = _qualify(row, noted, laps=laps, subs=subs, reader=reader, importer=importer, indexers=indexers,
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
-                       par2=par2, full_read=full_read, stop=stop)
+                       par2=par2, full_read=full_read, stop=stop, fields=fields)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
         _log_timings(row, res, laps, subs)
         return res
+    except Exception:  # the row is not offloaded: its import is not left in AltMount either
+        _drop_import(importer, fields.get("remote_path"), uses_path)
+        raise
     finally:
         if not noted:
             fn = getattr(indexers, "note_attempt", None)
@@ -1608,8 +1612,8 @@ def _drop_import(importer, remote, uses_path) -> None:
 def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, stat_primary,
              stat_secondary, archive_dir: str, clock=time.time, reads=None,
              uses_path=None, par2: bool = True, full_read: bool = True,
-             subs: dict | None = None, stop=None) -> QualifyResult:
-    fields: dict = {}
+             subs: dict | None = None, stop=None, fields: dict | None = None) -> QualifyResult:
+    fields = {} if fields is None else fields
     steps: dict = {}
     name = release_name_of(row)
 
@@ -2219,8 +2223,12 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             path2 = archive_nzb(cand["nzb"], archive_dir, cand["title"])
         except OSError as e:
             return fail("restore", "restore_archive_failed", error=type(e).__name__)
-        if path2 == nzb_path or not nzb_segment_ids(read_archived(path2)).isdisjoint(
-                nzb_segment_ids(nzb_bytes)):
+        try:
+            same = path2 == nzb_path or not nzb_segment_ids(read_archived(path2)).isdisjoint(
+                nzb_segment_ids(nzb_bytes))
+        except _ERRORS as e:  # the archived copy cannot be read back
+            return fail("restore", "restore_check_failed", error=type(e).__name__)
+        if same:
             fields["restore_note"] = "restore NZB is the same upload"
             fields["restore_score"] = 0
             return fail("restore", "no_restore_path", count=0)
@@ -2246,6 +2254,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             tpath = None
         if tpath and tpath != nzb_path:
             fields["twin_nzb_path"], fields["twin_remote_path"] = tpath, twin["remote_path"]
+        elif twin["remote_path"] != fields.get("remote_path"):  # no row will name it: not left in AltMount
+            _drop_import(importer, twin["remote_path"], uses_path)
     steps["twin"] = {"ok": True, "found": bool(fields["twin_remote_path"])}
     lap("twin")
     return QualifyResult(True, [], fields, steps, read[0])
