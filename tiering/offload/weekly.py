@@ -258,6 +258,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             for label, fn in providers:
                 if label in dead:
                     r["unchecked"].append(f"{label}_{dead[label]}")
+                    r["no_answer"] = True
                     continue
                 try:
                     out = fn(nzb)
