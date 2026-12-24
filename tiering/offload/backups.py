@@ -302,8 +302,10 @@ def par2_ruled_out(db, row, read_nzb, now=None, s=st) -> bool:
 
 def prove_some(db, rows, prove, stop=None, s=st, now=None) -> int:
     """Prove up to PROVE_FILES backups of these rows: the first entry that is unproven (or failed
-    long ago), rows with no proven backup first. `prove(row, path)` -> {"ok", "why", "durable",
-    "facts", "spots"} (substitute.prove_backup). Returns how many were proven."""
+    long ago), rows with no proven backup first, and among those a backup never tried before one
+    tried again (else the retries of the first few rows take every night and no later row is
+    proven). `prove(row, path)` -> {"ok", "why", "durable", "facts", "spots"}
+    (substitute.prove_backup). Returns how many were proven."""
     now = time.time() if now is None else now
     todo = []
     for r in rows:
@@ -314,10 +316,12 @@ def prove_some(db, rows, prove, stop=None, s=st, now=None) -> int:
         pend = [e for e in es if not e.get("proven")
                 or (not e["proven"].get("ok") and now - float(e["proven"].get("ts") or 0) >= PROVE_RETRY_S)]
         if pend:
-            todo.append((any((e.get("proven") or {}).get("ok") for e in es), str(row["id"]), row, pend[0]["nzb"]))
-    todo.sort(key=lambda t: t[:2])
+            new = [e for e in pend if not e.get("proven")]
+            todo.append((any((e.get("proven") or {}).get("ok") for e in es), not new, str(row["id"]), row,
+                         (new or pend)[0]["nzb"]))
+    todo.sort(key=lambda t: t[:3])
     n = 0
-    for _, _, row, path in todo[:PROVE_FILES]:
+    for *_, row, path in todo[:PROVE_FILES]:
         if stop is not None and stop():
             break
         try:
