@@ -750,6 +750,29 @@ def test_abandon_puts_the_original_bytes_back_under_the_patches(stub):
     assert not ls.revert(stub.path, ID)  # nothing left to put back
 
 
+def test_a_record_that_cannot_be_read_once_is_not_taken_for_no_record(stub, monkeypatch):
+    """the record is the only copy of the original bytes under the patches: a read that fails once
+    neither drops it (revert) nor lets a new rescue open its chunks and write over it"""
+    A, B = 5 * KIB, 7 * KIB
+    _write_record(stub, "/r/kept.mkv", [_record(stub, A, B, "building", undo=[(PATCH_AT, stub.data[PATCH_AT])])])
+    with open(stub.fpath, "w") as f:
+        f.write(f"hold {5 * KIB}\n")
+    path, fail = os.path.join(ls.work_dir(stub.path, ID), ls.STATE), [True]
+
+    def flaky(p, *a, **kw):
+        if p == path and fail[0]:
+            raise OSError(5, "Input/output error")
+        return open(p, *a, **kw)
+    monkeypatch.setattr(ls, "open", flaky, raising=False)
+    with pytest.raises(OSError):
+        ls.revert(stub.path, ID)
+    with pytest.raises(OSError):
+        _rescue(stub, [])
+    fail[0] = False
+    assert open(stub.fpath).read() == f"hold {5 * KIB}\n"  # the half-built chunk is still held
+    assert ls.undo(stub.path, ID) == [(PATCH_AT, stub.data[PATCH_AT])]
+
+
 def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
     calls, t = [], [0.0]

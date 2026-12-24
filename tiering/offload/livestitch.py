@@ -124,11 +124,13 @@ def work_dir(stub, id) -> str:
 
 
 def load_state(stub, id) -> dict | None:
-    """The rebuild record of this stub, or None."""
+    """The rebuild record of this stub, or None when it has none. One that is there and cannot be read
+    now (EIO, no descriptor free) raises: it is the only copy of the bytes under the patches, and "none"
+    would have the caller drop it (revert) or write a new one over it (Rescue); the promote tries again."""
     try:
         with open(os.path.join(work_dir(stub, id), STATE)) as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return None
 
 
