@@ -35,6 +35,17 @@ def make(component="plex-api", state=None, mode="on", script=None, today="2026-1
     return r, sent
 
 
+def test_a_save_that_fails_leaves_no_temporary_file(tmp_path, monkeypatch):
+    r, _ = make(component="newznab", state=str(tmp_path / "s.json"), mode="dry")
+
+    def full(src, dst):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(escalate.os, "replace", full)
+    for _ in range(3):
+        r.note("schema", "feed-not-xml", b"x")
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".esc")] == []
+
+
 def test_first_day_never_goes_back_more_than_59_days(tmp_path):
     st = tmp_path / "s.json"
     r0, _ = make(state=str(st), mode="dry")

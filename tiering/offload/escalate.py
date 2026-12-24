@@ -368,7 +368,7 @@ class Reporter:
         write it too).  Called with ``self._mu`` held."""
         if not self._path:
             return
-        lock = None
+        lock = tmp = None
         try:
             d = os.path.dirname(os.path.abspath(self._path))
             if fcntl is not None:
@@ -396,6 +396,11 @@ class Reporter:
             os.replace(tmp, self._path)
         except Exception as exc:  # noqa: BLE001
             log.info("escalation: state not saved (%s)", type(exc).__name__)
+            if tmp:  # on a full disk every note would leave one more file behind
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
         finally:
             if lock is not None:
                 lock.close()  # closing releases the flock
