@@ -347,7 +347,7 @@ def test_a_crash_after_the_exchange_is_finished_by_the_next_round(tmp_path, monk
 
 
 def test_a_crash_before_the_row_is_written_is_finished_too(tmp_path, monkeypatch):
-    from offload import slowpull, state as st, substitute as sub
+    from offload import slowpull, state as st
     w = world(tmp_path, monkeypatch)
     real = st.update_if
 
@@ -362,7 +362,7 @@ def test_a_crash_before_the_row_is_written_is_finished_too(tmp_path, monkeypatch
 
 
 def test_an_exchange_that_failed_leaves_the_old_file_and_drops_the_journal(tmp_path, monkeypatch):
-    from offload import ops, substitute as sub
+    from offload import ops
     w = world(tmp_path, monkeypatch)
 
     def boom(a, b):
@@ -584,7 +584,7 @@ def test_a_refusal_never_removes_the_old_file_a_crashed_swap_left_at_the_staging
 
 def test_an_open_swap_journal_is_finished_even_when_the_plan_is_gone(tmp_path, monkeypatch):
     import types
-    from offload import register, slowpull, state as st, substitute as sub, wiring
+    from offload import register, slowpull, state as st, wiring
     w = world(tmp_path, monkeypatch)
     real = os.rename
     monkeypatch.setattr(slowpull.os, "rename", lambda a, b: (_ for _ in ()).throw(OSError("crash")))

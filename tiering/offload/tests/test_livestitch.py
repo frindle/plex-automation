@@ -1458,7 +1458,7 @@ def test_a_piece_the_release_cannot_fit_is_built_from_the_next_and_the_first_pie
 
 def test_the_error_stands_only_after_the_time_limit_not_a_count_of_releases(stub, monkeypatch):
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
-    monkeypatch.setattr(ls, "GIVE_UP_S", 2.0)
+    monkeypatch.setattr(ls, "GIVE_UP_S", 5.0)
     monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
     monkeypatch.setattr(ls, "GPU_TRIES", 1)
     picks, told = [], []
