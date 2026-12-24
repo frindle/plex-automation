@@ -184,6 +184,21 @@ def test_a_completed_import_with_no_usable_path_is_removed_from_history():
         s.close()
 
 
+def test_a_completed_import_whose_folder_could_not_be_listed_is_kept():
+    s = FakeAltMount("/mnt/am/movies/Movie.2020", pending_polls=0)
+
+    class Down:
+        def find_media(self, path, want_size=None):
+            raise am.AltMountError("webdav down")  # says nothing about the import: a row may read that path
+    try:
+        c = am.ImportClient(s.url, APIKEY, reader=Down(), mount_path="/mnt/am", poll_interval=0, sleep=lambda x: None)
+        with pytest.raises(am.AltMountError):
+            c.import_nzb(make_nzb(["a@x"]), "n")
+        assert s.deleted == []
+    finally:
+        s.close()
+
+
 def test_failed_removal_still_raises_import_failed():
     s = FakeAltMount("", pending_polls=0, fail=True)
     s.fail_message, s.refuse_delete = "no media files found", True

@@ -507,7 +507,8 @@ class ImportClient:
                 if st == "completed":
                     try:
                         path = self._remote_path(slot, want_size)
-                    except AltMountError:  # no caller gets this job id: else the import stays in AltMount
+                    except ImportFailed:  # no path, no media: no caller gets this job id, no row reads it
+                        # (a listing that only failed keeps it: another row's file can be at that path)
                         self._drop_failed(job_id)
                         raise
                     with self._jobs_mu:
