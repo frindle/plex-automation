@@ -50,6 +50,13 @@ def test_the_picture_timing_sei_gives_pic_struct():
     assert ilprobe.hevc_pic_struct(bytes([1 << 1, 1, 1, 1, 0x30, 0x80])) is None  # not an SEI NAL
 
 
+def test_an_sei_nal_cut_short_says_nothing():
+    """It raised IndexError, which the interlace gate takes for "no blocker": one such NAL in the sample let a file
+    with interlaced pic_struct through unread."""
+    assert ilprobe.hevc_pic_struct(bytes([39 << 1, 1, 0xFF, 0xFF, 0xFF])) is None  # ends inside the payload type
+    assert ilprobe.hevc_pic_struct(bytes([39 << 1, 1, 1, 0xFF, 5])) is None  # picture timing, ends after its size
+
+
 def _blocker(monkeypatch, vui, form="progressive"):
     from tiering.offload.tests.test_stitch import _hevc_sps_x265
     sps = _hevc_sps_x265(vui=vui)
