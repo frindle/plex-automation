@@ -56,6 +56,7 @@ from . import audunits
 log = logging.getLogger("tiering.stitch")
 
 NS = 1_000_000_000
+SOUND_MIN_FRAC = 0.5  # a first sound track shorter than this share of the picture is damaged: credits and trailing silence end within a few percent
 CUE_HOLE_MAX_S = 60      # widest stretch the video cues may skip before a file is held local
 MIN_CONF = 0.35          # alignment refused below this normalised correlation
 MAX_DRIFT_S = 0.040      # audio offset after the gap may differ this much from the one before it
@@ -109,6 +110,8 @@ TRACKS, TRACKENTRY, TRACKNUMBER, TRACKTYPE, CODECID, CODECPRIVATE = 0x1654AE6B, 
 DEFDUR, LANGUAGE, LANGBCP47, VIDEO, PIXW, PIXH = 0x23E383, 0x22B59C, 0x22B59D, 0xE0, 0xB0, 0xBA
 AUDIO, SAMPFREQ, CHANNELS, BITDEPTH = 0xE1, 0xB5, 0x9F, 0x6264
 BLOCKADDMAP, BLOCKADDTYPE, BLOCKADDEXTRA = 0x41E4, 0x41E7, 0x41ED  # where Matroska keeps the dvcC/dvvC/dvwC record
+TAGS, TAG, TARGETS, TAGTRACKUID, SIMPLETAG, TAGNAME, TAGSTRING = 0x1254C367, 0x7373, 0x63C0, 0x63C5, 0x67C8, 0x45A3, 0x4487
+TRACKUID = 0x73C5
 CONTENTENCS, CONTENTENC = 0x6D80, 0x6240  # a track whose blocks are stored encoded: header stripping, zlib, encryption
 CUES, CUEPOINT, CUETIME, CUETRACKPOS, CUETRACK, CUECLUSTERPOS = 0x1C53BB6B, 0xBB, 0xB3, 0xB7, 0xF7, 0xF1
 CUERELPOS, CUEBLOCKNUM = 0xF0, 0x5378
@@ -459,6 +462,8 @@ def parse_tracks(buf) -> dict:
                 t["number"] = _u(buf[a:b])
             elif e == TRACKTYPE:
                 t["type"] = _u(buf[a:b])
+            elif e == TRACKUID:
+                t["uid"] = _u(buf[a:b])
             elif e == CODECID:
                 t["codec"] = bytes(buf[a:b]).decode("ascii", "replace")
             elif e == CODECPRIVATE:
@@ -834,19 +839,20 @@ class MkvLayout:
                                 spos = _u(buf[a2:b2])
                         if sid is not None and spos is not None:
                             seek[sid] = self._seek_target(sid, self.seg + spos)
-            elif eid in (INFO, TRACKS, CUES):
+            elif eid in (INFO, TRACKS, CUES, TAGS):
                 found.setdefault(eid, (ps, size))
             elif eid == CLUSTER:
                 if self.first_cluster is None:
                     self.first_cluster = hs
                 if INFO in found and TRACKS in found and (CUES in found or seek.get(CUES)):
                     break
-        for eid in (INFO, TRACKS, CUES):
+        for eid in (INFO, TRACKS, CUES, TAGS):
             if eid not in found and seek.get(eid):
                 h = self._read(seek[eid], 16)
                 _, p = read_id(h, 0)
                 size, p = read_size(h, p)
                 found[eid] = (seek[eid] + p, size)
+        self._tags = found.pop(TAGS, None)  # read on demand by sound_end_s, never sized by _fit: a big Tags must not make the file unreadable
         found = {eid: (ps, self._fit(ps, n)) for eid, (ps, n) in found.items()}
         if INFO in found:
             ps, n = found[INFO]
@@ -876,6 +882,30 @@ class MkvLayout:
             # a damaged or cut-off Cues may miss video keyframes: index them from the block headers
             have = {p for _t, tr, p in self.cues if tr in (vt, 0)}
             self.cues = sorted(self.cues + [c for c in self._key_cues(vt) if c[2] not in have])
+
+    def sound_end_s(self):
+        """seconds the first sound track runs by the muxer's DURATION tag, or None (no tag, no Tags, unreadable)"""
+        a = next((t for t in self.tracks.values() if t["type"] == 2), None)
+        if not a or not a.get("uid") or not self._tags or not 0 < (self._tags[1] or 0) <= INDEX_MAX:
+            return None
+        buf = self._read(*self._tags)
+        try:
+            for e, ps, pe in children(buf):
+                if e != TAG:
+                    continue
+                uids, kv = set(), {}
+                for e2, a2, b2 in children(buf, ps, pe):
+                    if e2 == TARGETS:
+                        uids |= {_u(buf[a3:b3]) for e3, a3, b3 in children(buf, a2, b2) if e3 == TAGTRACKUID}
+                    elif e2 == SIMPLETAG:
+                        k = {e3: bytes(buf[a3:b3]) for e3, a3, b3 in children(buf, a2, b2)}
+                        kv[k.get(TAGNAME, b"").decode("ascii", "replace").upper()] = k.get(TAGSTRING, b"").decode("ascii", "replace")
+                if a["uid"] in uids and "DURATION" in kv:
+                    h, m, s = kv["DURATION"].strip("\0").split(":")
+                    return int(h) * 3600 + int(m) * 60 + float(s)
+        except (ValueError, IndexError):
+            pass
+        return None
 
     def _key_cues(self, vt):
         """[(time, track, cluster position relative to the segment data)] of the first video keyframe of
@@ -5144,6 +5174,8 @@ def rebuild_blockers(path):
         audio = sorted({why for t in tr if t["type"] == 2 and (why := audio_blocker(t))})
         if audio:
             return "; ".join(audio)
+        if (end := m.sound_end_s()) is not None and m.duration > 0 and end < m.duration * m.scale / NS * SOUND_MIN_FRAC:
+            return f"first sound track ends at {end:.0f} s of {m.duration * m.scale / NS:.0f} s"
         if len(m.vcues()) < 2:  # a stretch needs a cue on each side; seam_cut punches the whole middle below two
             return "fewer than 2 video cues"
         # a rebuild needs a video cue on each side of the lost stretch; an index that stops early leaves the rest unrebuildable

@@ -100,6 +100,8 @@ def _track(num, ty, codec, **kw):
     p += st.element(st.CODECID, codec.encode())
     if "lang" in kw:
         p += st.element(st.LANGUAGE, kw["lang"].encode())
+    if "uid" in kw:
+        p += st.element(st.TRACKUID, st.uint(kw["uid"]))
     if "dd" in kw:
         p += st.element(st.DEFDUR, st.uint(kw["dd"]))
     if "w" in kw:
@@ -117,7 +119,7 @@ DEFAULT_TRACKS = (_track(1, 1, "V_MPEGH/ISO/HEVC", w=1920, h=800, dd=41708333)
                   + _track(2, 2, "A_EAC3", lang="fre", ch=6) + _track(3, 17, "S_TEXT/UTF8", lang="eng"))
 
 
-def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=None, cue_idx=None, dur=8000.0):
+def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=None, cue_idx=None, dur=8000.0, tags=b""):
     ebml = st.element(st.EBML_HDR, st.element(0x4282, b"matroska"))
     info = st.element(st.INFO, st.element(st.TSCALE, st.uint(1000000)) + st.element(st.DURATION, struct.pack(">d", dur)))
     tracks = st.element(st.TRACKS, tracks_body)
@@ -132,7 +134,7 @@ def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=No
     sh_len = len(seekhead(0, 0, 0))
     pos_info = sh_len
     pos_tracks = pos_info + len(info)
-    pos_cl = pos_tracks + len(tracks)
+    pos_cl = pos_tracks + len(tracks) + len(tags)
     rel, cur = [], pos_cl
     for c in clusters:
         rel.append(cur)
@@ -142,11 +144,33 @@ def make_mkv(path, n_clusters=4, tracks_body=DEFAULT_TRACKS, cues=True, vdata=No
         st.element(st.CUEPOINT, st.element(st.CUETIME, st.uint(i * 2000)) + st.element(
             st.CUETRACKPOS, st.element(st.CUETRACK, st.uint(1)) + st.element(st.CUECLUSTERPOS, st.uint(r))))
         for i, r in enumerate(rel) if cue_idx is None or i in cue_idx)) if cues else st.element(st.CUES, b"")
-    seg = seekhead(pos_info, pos_tracks, pos_cues) + info + tracks + b"".join(clusters) + cues
+    seg = seekhead(pos_info, pos_tracks, pos_cues) + info + tracks + tags + b"".join(clusters) + cues
     data = ebml + st.enc_id(st.SEGMENT) + st.enc_size(len(seg), 8) + seg
     with open(path, "wb") as f:
         f.write(data)
     return len(ebml) + 4 + 8, rel
+
+
+def _duration_tag(uid, text):
+    simple = st.element(st.SIMPLETAG, st.element(st.TAGNAME, b"DURATION") + st.element(st.TAGSTRING, text.encode()))
+    return st.element(st.TAGS, st.element(st.TAG, st.element(st.TARGETS, st.element(st.TAGTRACKUID, st.uint(uid))) + simple))
+
+
+def _sound_why(tmp_path, tags):
+    p = str(tmp_path / "s.mkv")
+    body = _track(1, 1, "V_MPEG4/ISO/AVC", w=1920, h=800, uid=11) + _track(2, 2, "A_AC3", ch=6, uid=22)
+    make_mkv(p, tracks_body=body, dur=2430000.0, tags=tags)  # a 40.5 min picture
+    return st.rebuild_blockers(p) or ""
+
+
+def test_first_sound_track_far_shorter_than_the_picture_is_refused(tmp_path):
+    assert _sound_why(tmp_path, _duration_tag(22, "00:00:28.600000000")) == "first sound track ends at 29 s of 2430 s"
+
+
+def test_sound_ending_a_little_early_or_unmeasured_is_not_refused(tmp_path):
+    assert "sound track" not in _sound_why(tmp_path, _duration_tag(22, "00:39:50.000000000"))  # credits roll: normal
+    assert "sound track" not in _sound_why(tmp_path, b"")  # no duration known
+    assert "sound track" not in _sound_why(tmp_path, _duration_tag(99, "00:00:28.600000000"))  # tag of another track
 
 
 def test_synthetic_segment_parses(tmp_path):
