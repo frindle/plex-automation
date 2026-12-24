@@ -33,6 +33,30 @@ func TestHandlePendingStreamOutlastsARemoteGap(t *testing.T) {
 	}
 }
 
+// Every remote slot taken for longer than the slot wait: waited out the same way, and the event
+// that tells of the full slots still goes out.
+func TestHandlePendingStreamOutlastsBusySlots(t *testing.T) {
+	w, h, off := pendingEnv(t)
+	w.rs.failFirst.Store(0)
+	r := w.s.remote
+	r.cfg.SlotWait = 300 * time.Millisecond
+	for i := 0; i < cap(r.sem); i++ {
+		r.sem <- struct{}{}
+	}
+	time.AfterFunc(time.Second, func() {
+		for i := 0; i < cap(r.sem); i++ {
+			<-r.sem
+		}
+	})
+	b, errno := w.readAs(ctxPid(streamPid), h, off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("errno %v", errno)
+	}
+	if n := countEv(readEvents(t, w.events), "slot_timeout"); n != 1 {
+		t.Fatalf("slot_timeout events = %d, want 1", n)
+	}
+}
+
 // The wait has an end: no new try starts after the player wait limit, so the error comes within
 // one pause and one remote window of it.
 func TestHandlePendingStreamErrorAfterTheWaitLimit(t *testing.T) {

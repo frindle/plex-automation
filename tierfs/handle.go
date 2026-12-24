@@ -144,6 +144,9 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 			// answered as an error after one remote window.
 			for err != nil && kind == readerStream && m.Pending && ctx.Err() == nil && !h.closed.Load() &&
 				time.Since(began) < h.srv.cfg.WaitTimeout {
+				if errors.Is(err, errSlotTimeout) {
+					h.srv.ev.EmitSlotTimeout(m.ID) // told as before, also when a later try gets through
+				}
 				select {
 				case <-ctx.Done():
 				case <-time.After(failCooldown): // until then readMid answers this region from memory
