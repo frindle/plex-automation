@@ -2027,28 +2027,37 @@ class Runner:
         why = ("a play-screen open found a piece on no copy, a backup takes over" if page
                else "the nightly check: a piece is on no copy, a proven backup takes over")
         for lr in lost:
-            id = lr["id"]
-            row = self.state.get(db, id)
-            with self.mu:
-                if id in self.night_swaps:
-                    continue  # a swap runs or waits for its viewer: it hands the row on itself if it fails
-                busy = id in self.replacing or id in self.promote_running \
-                    or id in self.demote_running or id in self.switching
-            ok = (row is not None and row["state"] == "offloaded" and not busy
-                  and not torrent.twin_of(db, id)
-                  and (self._page_backup(db, row) if page
-                       else backups.best_proven(db, row, self.state) is not None
-                       and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)))
-            watched = ok and self._someone_watching(row, now)
-            if not ok or (watched and not page):
+            id, mine = lr["id"], False
+            try:
+                row = self.state.get(db, id)
+                with self.mu:
+                    if id in self.night_swaps:
+                        continue  # a swap runs or waits for its viewer: it hands the row on itself if it fails
+                    busy = id in self.replacing or id in self.promote_running \
+                        or id in self.demote_running or id in self.switching
+                ok = (row is not None and row["state"] == "offloaded" and not busy
+                      and not torrent.twin_of(db, id)
+                      and (self._page_backup(db, row) if page
+                           else backups.best_proven(db, row, self.state) is not None
+                           and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)))
+                watched = ok and self._someone_watching(row, now)
+                if not ok or (watched and not page):
+                    rest.append(lr)
+                    continue
+                with self.mu:
+                    self.night_swaps.add(id)
+                mine = True
+                if watched:
+                    self._page_park(lr, info, why)
+                else:
+                    self._spawn(lambda lr=lr: self._swap_lost(lr, info, why, page))
+            except Exception as e:  # noqa: BLE001  # one row's trouble never ends the check: the old way takes it
+                log.error("%s: the swap for a lost file was not started (%s)", id, type(e).__name__)
+                if mine:
+                    with self.mu:
+                        self.night_swaps.discard(id)
+                        self.page_wait.pop(id, None)
                 rest.append(lr)
-                continue
-            with self.mu:
-                self.night_swaps.add(id)
-            if watched:
-                self._page_park(lr, info, why)
-            else:
-                self._spawn(lambda lr=lr: self._swap_lost(lr, info, why, page))
         return rest
 
     def _page_backup(self, db, row) -> bool:

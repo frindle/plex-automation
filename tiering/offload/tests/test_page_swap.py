@@ -121,3 +121,25 @@ def test_a_stop_starts_no_parked_swap(tmp_path, monkeypatch):
     h.run._page_swap_retry(w.db)
     h.run.join()
     assert h.calls == [] and TR.owner_id(w) == OLD and OLD in h.run.page_wait
+
+
+def test_one_rows_trouble_goes_the_old_way_and_never_ends_the_check(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+
+    def locked(db, id):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr("offload.runner.torrent.twin_of", locked)
+    assert h.run._night_swaps(w.db, lost, {}) == lost  # no exception into the nightly check
+    h.run.join()
+    assert h.calls == [] and OLD not in h.run.night_swaps
+
+
+def test_a_swap_thread_that_cannot_start_leaves_the_row_to_the_old_way(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+
+    def no_thread(target):
+        raise RuntimeError("can't start new thread")
+    h.run._spawn = no_thread
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == lost
+    assert OLD not in h.run.night_swaps and OLD not in h.run.page_wait
+
