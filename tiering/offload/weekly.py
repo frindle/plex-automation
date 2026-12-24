@@ -439,12 +439,14 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             offset, nbytes, _n = pick
             verdict = ops.recheck_chunk_verdict(row, reader, offset, manifest_dir)
             if verdict == "wrong":  # the remote can serve wrong bytes for a while: ask again after pauses
-                for pause in HASH_FAULT_PAUSES:
+                verdict = "unknown"  # wrong only when a later read is wrong too and none is right
+                for pause in (0.0, *HASH_FAULT_PAUSES):
                     if _stopped_in(pause, stop):
                         verdict = "unknown"  # a stop is no verdict: the row is read again another night
                         break
-                    if ops.recheck_chunk_verdict(row, reader, offset, manifest_dir) == "right":
-                        verdict = "right"
+                    again = ops.recheck_chunk_verdict(row, reader, offset, manifest_dir)
+                    verdict = verdict if again == "unknown" else again
+                    if verdict == "right":
                         break
                 rb["fluke"] += verdict == "right"
             rb["files"] += verdict != "unknown"

@@ -256,8 +256,27 @@ def test_a_stop_ends_the_pauses_of_a_read_back_within_a_second(tmp_path, monkeyp
     try:
         # the stop comes 3 s into the first pause
         assert run(e, reader=rd, manifest_dir=md, summary=s, stop=lambda: len(slept) >= 3) == []
-        assert slept == [1.0, 1.0, 1.0] and rd.calls == 1  # no pause waited out, no second read
+        assert slept == [1.0, 1.0, 1.0] and rd.calls == 2  # no pause waited out: only the read at once
         assert s["finished"] is False and "readback_wrong" not in [k for _, k, _ in e.state.events]
+    finally:
+        e.close()
+
+
+def test_one_wrong_read_and_then_no_answer_is_no_loss(tmp_path, no_sleep):
+    e = Env(tmp_path, ["A"])
+    _, md = with_chunks(tmp_path, e, f"{0:016x}")
+
+    class WrongThenDown(Remote):
+        def read_range(self, path, off, n):
+            if self.calls:
+                self.calls += 1
+                raise OSError("down")
+            return super().read_range(path, off, n)
+
+    rd = WrongThenDown(os.urandom(1000), always_wrong=True)
+    try:
+        assert run(e, reader=rd, manifest_dir=md) == []
+        assert rd.calls > 2 and "readback_wrong" not in [k for _, k, _ in e.state.events]
     finally:
         e.close()
 
