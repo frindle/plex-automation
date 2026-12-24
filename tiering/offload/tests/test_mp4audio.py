@@ -591,7 +591,7 @@ def _pcm_of(raw, fmt=None):
     return [int.from_bytes(r.stdout[i:i + 2], "little", signed=True) for i in range(0, len(r.stdout) - 1, 2)]
 
 
-@pytest.mark.parametrize("key,delay", [("mp3", 1105), ("mp2", 0)])
+@pytest.mark.parametrize("key,delay", [("mp3", 1105), ("mp2", 481)])
 def test_mp3_and_mp2_rebuild_makes_every_frame_the_exact_size_decodes_clean_and_carries_the_donors_sound(mpa_files, tmp_path, key, delay):
     frames = _mpa_frames(mpa_files[key], key)
     S, t = _mpa_state(key, frames, 100, 180, mpa_files["donor"])

@@ -525,7 +525,9 @@ def test_mp2_rung_2_makes_frames_of_the_originals_sizes_that_decode_in_place(tmp
     assert holes and kept.aud[1][:4] == b"AUD1"
     donor = chirp_wav(tmp_path / "donor.wav", sr, 9)  # another release: PCM, so no frame is the original's
     rep = {}
-    pcs = aa.rebuild(lay, kept, at, to, donor, 0.0, 0.0, rep)
+    # the offset is the one a line-up of the two decodes finds: the original's decode has the MP2 chain's 481 samples of
+    # delay, the PCM donor none (at 0.0 a delay of 0 passed here and every real stretch played 10 ms late)
+    pcs = aa.rebuild(lay, kept, at, to, donor, -481 / sr, 0.0, rep)
     assert rep["audio"]["1"]["rung"] == 2
     out = assemble(data, kept, vsp, at, to, pcs)
     assert len(out) == to - at
