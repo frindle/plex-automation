@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 
 log = logging.getLogger(__name__)
 
@@ -17,6 +18,12 @@ SEEN, IDS, SEEDED = "fmt_seen", "fmt_ids", "fmt_seeded"
 TRANSIENT = ("unreadable", "no GPU decode")
 _VIDEO = {"V_MPEG4/ISO/AVC": "h264", "V_MPEGH/ISO/HEVC": "hevc", "V_AV1": "av1", "V_MPEG2": "mpeg2", "V_VP9": "vp9"}
 _ASF = bytes.fromhex("3026b2758e66cf11")
+# a file whose check failed is looked at again on the next pass, then after these waits (the last one from then
+# on): read every pass it cost a header read and a log line a minute for good, and BATCH of them at the head
+# of the list kept every file behind them from being looked at
+RETRY_S = (0.0, 600.0, 3600.0)
+_later: dict = {}  # row id -> (failed checks, _clock() of the next one), for this process
+_clock = time.monotonic
 
 
 def _tok(s) -> str:
@@ -39,7 +46,7 @@ def _video(t) -> str:
     except Exception:  # noqa: BLE001  # a codec private we cannot read leaves the codec alone as the key
         pass
     if c == "V_MS/VFW/FOURCC":  # the fourcc says which codec (Xvid, VC-1, ...)
-        tok += "-" + _tok(t["private"][16:20].decode("latin1"))
+        tok += "-" + _tok((t.get("private") or b"")[16:20].decode("latin1"))
     if t.get("dv"):
         tok += "-dv%d" % t["dv"][0]
     return tok
@@ -86,14 +93,23 @@ def refused(path, blockers, key=None):
 
 def run(db, state, rows, path_of, blockers, alert, apply=True):
     """One pass over the rows not looked at yet. path_of(row) is its disk path or None."""
-    ids = set(state.kv_get(db, IDS, []) or [])
+    ids0 = state.kv_get(db, IDS, []) or []
+    ids = set(ids0)
     todo = [r for r in rows if str(r["id"]) not in ids and r.get("lib_path")]
     seeded = bool(state.kv_get(db, SEEDED, False))
     if not todo and seeded:
         return
-    seen = set(state.kv_get(db, SEEN, []) or [])
-    new, reads, more = [], 0, False
+    seen0 = state.kv_get(db, SEEN, []) or []
+    seen = set(seen0)
+    new, reads, more, now = [], 0, False, _clock()
+
+    def failed(r):
+        n = _later.get(str(r["id"]), (0, 0.0))[0]
+        _later[str(r["id"])] = (n + 1, now + RETRY_S[min(n, len(RETRY_S) - 1)])
+
     for r in todo:
+        if _later.get(str(r["id"]), (0, 0.0))[1] > now:
+            continue  # its check failed: not yet again
         p = path_of(r)
         if not p:
             continue
@@ -106,10 +122,13 @@ def run(db, state, rows, path_of, blockers, alert, apply=True):
             # the gate reads deep into a file (an MP4's NAL scan): asked only for a key not seen yet, after the silent seeding
             why = refused(p, blockers, key)[1] if seeded and key not in seen else None
         except OSError:
-            continue  # retried next pass
+            failed(r)
+            continue  # retried next pass, then ever later (RETRY_S)
         except Exception as e:  # noqa: BLE001  # one odd file must not stop the pass
             log.warning("format check of %s failed: %s", r["id"], type(e).__name__)
+            failed(r)
             continue
+        _later.pop(str(r["id"]), None)
         ids.add(str(r["id"]))
         if key not in seen:
             seen.add(key)
@@ -117,9 +136,13 @@ def run(db, state, rows, path_of, blockers, alert, apply=True):
                 new.append((key, why))
     if not apply:
         return
-    state.kv_set(db, SEEN, sorted(seen))
-    state.kv_set(db, IDS, sorted(ids & {str(r["id"]) for r in rows}))
-    if not seeded and not more:
-        state.kv_set(db, SEEDED, True)  # every file with a path was looked at: the first run is over
+    # before its key is stored as seen: an alert that fails (or a restart here) is raised again by the next pass
     for key, why in new:
         alert("new_format", key, reason=why)
+    # written only when changed: rows with no file on disk keep the list of rows to do from ever being empty
+    if sorted(seen) != seen0:
+        state.kv_set(db, SEEN, sorted(seen))
+    if (out := sorted(ids & {str(r["id"]) for r in rows})) != ids0:
+        state.kv_set(db, IDS, out)
+    if not seeded and not more:
+        state.kv_set(db, SEEDED, True)  # every file with a path was looked at: the first run is over
