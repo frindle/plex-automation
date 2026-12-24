@@ -375,6 +375,31 @@ def test_janitor_never_removes_a_torrent_that_was_in_deluge_before_or_is_being_r
     assert tor.janitor(env.db, tor.Cfg(), d) == [ID] and d.removed == ["h2"]
 
 
+def test_janitor_waits_for_every_row_that_reads_from_one_torrent(tmp_path):
+    env = Env(tmp_path)
+    # two rows are files of one torrent; an older version gave both a started key
+    st.kv_set(env.db, "torrent:started:a", {"info_hash": "h1"})
+    st.kv_set(env.db, "torrent:started:b", {"info_hash": "h1"})
+    st.kv_set(env.db, f"torrent:twin:{ID}", {"info_hash": "h1"})  # a third reads it without one
+    st.set_state(env.db, ID, "promoting")
+
+    class D:
+        removed = []
+
+        def status(self, ih, keys):
+            return {} if ih in self.removed else {"progress": 100, "ratio": 1.5, "seeding_time": 10}
+
+        def remove(self, ih, data):
+            self.removed.append(ih)
+            return True
+
+    d = D()
+    assert tor.janitor(env.db, tor.Cfg(), d) == [] and d.removed == []
+    st.set_state(env.db, ID, "whole")
+    assert tor.janitor(env.db, tor.Cfg(), d) == ["a"] and d.removed == ["h1"]
+    assert st.kv_list(env.db, "torrent:started:") == {}  # the second row's key went with it
+
+
 def test_janitor_keeps_tracking_a_torrent_deluge_did_not_remove(tmp_path):
     env = Env(tmp_path)
     st.kv_set(env.db, "torrent:started:a", {"info_hash": "h1"})
