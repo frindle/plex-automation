@@ -9,9 +9,10 @@ from types import SimpleNamespace
 import blake3
 import pytest
 
+from fakes_intake import FakeNntp
 from test_ops import ID, MIB, Env, FakeReader, assert_whole
 from test_qualify_par2 import build_par2, packet
-from test_usenet_read import nzb_of
+from test_usenet_read import nzb_of, rar_set, rar_volume
 from tiering.offload import ops, par2, par2rec, repair
 from tiering.offload import qualify as q
 from tiering.offload import state as st
@@ -292,6 +293,29 @@ def test_a_lost_article_in_a_stored_rar_set_is_rebuilt_with_head_and_tail(tmp_pa
     for o, b in out.items():
         assert b == r.data[o:o + C]
     assert stats["lost"] >= 2 and r.usenet.fetched == [["v0@t"]]
+
+
+def test_a_rar_volumes_lost_first_article_and_anothers_lost_last_one_are_rebuilt(tmp_path):
+    data, srv = RNG.randbytes(60 * S), FakeNntp([])
+    vols = [rar_volume(j + 1, 5, len(data), data[j * 12 * S:(j + 1) * 12 * S]) for j in range(5)]
+    files = [(f"x.part{j + 1:02d}.rar", v) for j, v in enumerate(vols)]
+    index, exps = build_par2(files, S), list(range(5))
+    u = ur.UsenetFile(rar_set(srv, data, [12 * S] * 5, parts=12), srv.cfg(), len(data))
+    # both hold bytes that are not in the media: volume 3's header, volume 4's end
+    del srv.bodies["v3p0@t"], srv.bodies["v4p11@t"]
+    stub = tmp_path / "stub"
+    stub.write_bytes(data)
+    try:
+        bad = {o: u.read(o, C, lenient=True) for o in (24 * S, 40 * S)}
+        assert all(b != data[o:o + C] for o, b in bad.items())
+        out, stats = repair.rebuild(
+            FakeUsenet(index, {"r@t": vol_of(index, slices_of(files), exps)}, rar=u.rar_volumes(), plain=False),
+            nzb_of(("m.vol000+05.par2 yEnc (1/1)", ["r@t"], 9)), str(stub), len(data), bad,
+            [blake3.blake3(data[o:o + C]).digest() for o in range(0, len(data), C)], 0, C, len(data))
+        assert out == {o: data[o:o + C] for o in bad} and 2 <= stats["lost"] <= 5
+    finally:
+        u.close()
+        srv.close()
 
 
 def test_two_rar_volumes_that_cannot_be_told_apart_are_a_set_mismatch(tmp_path):

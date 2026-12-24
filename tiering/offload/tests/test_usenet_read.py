@@ -499,6 +499,20 @@ def test_a_missing_article_of_a_rar_range_is_missing(srv):
         u.close()
 
 
+def test_a_lost_first_article_of_a_rar_volume_costs_a_lenient_read_only_that_article(srv):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES)
+    del srv.bodies["v3p0@t"]  # volume 3 holds 1999..2999; its header is in this article
+    try:
+        assert u.read(2600, 100, lenient=True) == RAR_DATA[2600:2700]
+        lost = u.first["v3p1@t"][0]["begin"] - 1 - u.h2  # the article less the volume's header
+        assert 0 < lost < 600
+        assert u.read(1900, 1200, lenient=True) == RAR_DATA[1900:1999] + bytes(lost) + RAR_DATA[1999 + lost:3100]
+        with pytest.raises(ur.ArticleMissing):
+            u.read(2600, 100)  # a strict read takes no volume whose own header it has not seen
+    finally:
+        u.close()
+
+
 def _articles(monkeypatch, tmp_path, srvs, nzb, size):
     from tiering.offload import nntp_stat
     from tiering.offload import runner as R
