@@ -142,8 +142,10 @@ def _stub_problem(stub, man) -> str:
         # a live-stitched stub carries patches (cues) in its ends: hash with the original bytes put back
         try:
             undo = sorted(livestitch.undo(stub, man["id"])) or None
-        except (KeyError, TypeError, ValueError):  # an unreadable record: judged without it
+        except (KeyError, TypeError, ValueError):  # a damaged record: judged without it
             undo = None
+        except OSError as e:  # it cannot be read now: says nothing of the stub, whose rebuild would drop it
+            return f"!the live rebuild's record cannot be read: {type(e).__name__}"
         if ops._b3_range(stub, 0, man["head_len"], undo=undo) != man["head_b3"]:
             return "head does not match"
         if ops._b3_range(stub, man["size"] - man["tail_len"], man["tail_len"],
