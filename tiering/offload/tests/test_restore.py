@@ -296,6 +296,23 @@ def test_crash_then_resume_other_name(e, monkeypatch, crash_at):
     assert (e.root / "lib" / "Other.Release.2020.1080p.mkv").read_bytes() == e.new
 
 
+def test_an_io_error_after_the_link_keeps_the_restore_resumable(e, monkeypatch):
+    real, new, failed = os.unlink, e.root / "lib" / "Other.Release.2020.1080p.mkv", []
+
+    def unlink(p, *a, **k):
+        if not failed and os.path.exists(new):  # the restored file is linked: the unlink after it fails once
+            failed.append(p)
+            raise OSError(5, "Input/output error")
+        return real(p, *a, **k)
+    monkeypatch.setattr(ops.os, "unlink", unlink)
+    assert not restore(e).ok
+    monkeypatch.setattr(ops.os, "unlink", real)
+    assert failed and os.path.exists(new)
+    assert restore(e).ok  # was refused for good: the marker was dropped and the name beside L was taken
+    assert sorted(os.listdir(e.root / "lib")) == ["Other.Release.2020.1080p.mkv"]
+    assert new.read_bytes() == e.new
+
+
 def test_refusals(e, monkeypatch):
     assert not ops.restore_from_path(e.db, "nope", Importer(), Remote(e.new), apply=True).ok
     res = restore(e, apply=False)
