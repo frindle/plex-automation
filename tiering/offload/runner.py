@@ -3726,8 +3726,9 @@ class Runner:
                     log.info("background replace %s deferred: a reader has the stub open", id)
                     return False
                 else:
+                    # the cap, not the entry's age: a want that comes now takes the entry away (_want)
                     log.info("background replace %s: the stub has been open %.0f min with nobody playing through it; "
-                             "the swap goes on", id, (now - self.open_since[id][0]) / 60)
+                             "the swap goes on", id, STUB_OPEN_CAP_S / 60)
             def mark(cur):  # expired entries go, this id's cooldown starts
                 nxt = {k: v for k, v in (cur or {}).items() if float(v) > now}
                 nxt[str(id)] = now + REPLACE_COOLDOWN_S
