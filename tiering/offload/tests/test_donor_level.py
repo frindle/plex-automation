@@ -166,3 +166,9 @@ def test_flac_encode_keeps_the_tracks_bit_depth():
     t = {"codec": "A_FLAC", "ch": 2, "rate": 48000, "private": b"fLaC" + si}
     assert sx.enc_opts(t)[0][-2:] == ["-bits_per_raw_sample", "24"]  # -strict -2 would write 32-bit frames
     assert sx.enc_opts(dict(t, private=None, bits=16))[0] == ["-sample_fmt", "s16"]
+
+
+def test_float_encoders_are_found_by_encoder_not_by_codec_id():
+    """a legacy A_AAC/MPEG4/LC id still has the float AAC encoder; DTS, FLAC and PCM take integers"""
+    assert not sx.int_enc({"codec": "A_AAC/MPEG4/LC"}) and not sx.int_enc({"codec": "A_VORBIS"})
+    assert sx.int_enc({"codec": "A_DTS"}) and sx.int_enc({"codec": "A_FLAC"}) and sx.int_enc({"codec": "A_PCM/INT/LIT", "bits": 16})

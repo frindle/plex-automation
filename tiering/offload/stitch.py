@@ -4027,7 +4027,12 @@ def enc_rate(t) -> int:
     return min(rate, 48000) if t["codec"] == "A_DTS" else rate
 
 
-FLOAT_ENC = ("A_AC3", "A_EAC3", "A_AAC", "A_OPUS", "A_MPEG/L3")  # encoders that take float samples (the others take integers)
+FLOAT_ENC = ("ac3", "eac3", "aac", "libopus", "libmp3lame", "libvorbis", "wmav1", "wmav2", "pcm_f32le", "pcm_f64le")  # take float samples
+
+
+def int_enc(t) -> bool:
+    """the encode of track t takes integer samples (by encoder, so A_AAC/MPEG4/LC counts as A_AAC)"""
+    return audio_enc(t) not in FLOAT_ENC
 
 
 def enc_ch(t) -> int:
@@ -6048,7 +6053,7 @@ def plan(a, rep, work):
             except (IndexError, ValueError):
                 dch = 0
             level[n], info = donor_level(src, oaud.index(n), repl, idx, enc_ch(t), dch, cA, cB, off + adj.get(n, 0.0),
-                                         secs(orig.duration) if orig.duration else None, notes, int_enc=t["codec"] not in FLOAT_ENC)
+                                         secs(orig.duration) if orig.duration else None, notes, int_enc=int_enc(t))
             if info:
                 strat[n]["level"] = info
         return level[n]
