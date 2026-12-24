@@ -438,7 +438,7 @@ COLUMNS = (
     "tail_len", "head_b3", "tail_b3", "nzb_path", "nzb_path2", "twin_nzb_path",
     "twin_remote_path", "play_ms", "title", "year", "imdb_id",
     "tvdb_id", "season", "episode", "release_name", "arr_file_id", "alt_titles", "series_type",
-    "air_date", "absolute", "rating_key", "kind", "is4k", "state",
+    "air_date", "absolute", "genres", "rating_key", "kind", "is4k", "state",
     "step", "restore_score", "restore_note", "last_check_ts", "last_stat_ok_ts", "last_ok_ts",
     "created_ts", "updated_ts", "imported_ts")
 
