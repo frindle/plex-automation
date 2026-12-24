@@ -57,6 +57,7 @@ UNSURE_RETRY = 2700.0  # a demote the indexers or AltMount could not answer for 
 # before the night counts as an AltMount incident: one alert, and no doubt is recorded for
 # any of those uploads (qualify.doubt_uploads), as a failure then says nothing of a release.
 SUSPECT_ALERT_ROWS = 3
+WORN_STOP_ROWS = 3  # this many offloaded files that lost a piece in one night stop its demotes: one or two is articles expiring, more is a provider or AltMount in trouble
 UNSURE_TRIES = 3  # qualify tries a night for that case, so one indexer blip does not cost the night
 PROTECTED_COLUMNS = ("id", "state", "created_ts", "updated_ts", "lib_path")
 REGISTER_BAD_FRAC = 0.05  # missing_local + ambiguous over this share of listed fails register (on_pool is not counted)
@@ -1501,6 +1502,8 @@ class Runner:
             # a restart inside the window must not qualify tonight's rows again, nor forget a hold
             if isinstance(d.get("tried"), list):
                 night["tried"] = [str(x) for x in d["tried"]]
+            if isinstance(d.get("worn"), list):
+                night["worn"] = [str(x) for x in d["worn"]]
             if isinstance(d.get("prelink"), dict):
                 night["prelink"] = {str(k): str(v) for k, v in d["prelink"].items()}
             if isinstance(d.get("indexers_hold"), (int, float)):
@@ -1560,16 +1563,23 @@ class Runner:
     def _alert(self, kind, id, **detail):
         raise_alert(self.cfg, self.clock(), kind, id, **detail)
 
-    def _note_failure(self, now, why: str = "", id=None):
+    def _note_failure(self, now, why: str = "", id=None, worn=False):
         """Any demote or promote failure stops the night's demotes. why: what failed, kept
         (the first one of the night) so the skip line says what it was. id: the row; a test
-        row's failure (`_test_row`) does not stop them."""
+        row's failure (`_test_row`) does not stop them. worn: a file offloaded earlier lost a
+        piece upstream; only the WORN_STOP_ROWS-th such file of a night stops them."""
         if id is not None and (_test_row(id) or self.test_marked.get(id, {}).get("row")):
             log.warning("the night's demotes go on: %s is a test row (%s)", id, why[:160])
             return
         n = self._tonight(now)
         if n is not None:
             with self.mu:
+                if worn:
+                    n["worn"] = sorted({*n.get("worn", ()), str(id)})
+                    if len(n["worn"]) < WORN_STOP_ROWS:
+                        self._save_night()
+                        log.warning("the night's demotes go on: %s (%d of %d files)", why[:160], len(n["worn"]), WORN_STOP_ROWS)
+                        return
                 n["failed"] = True
                 if why and not n.get("why"):
                     n["why"] = why[:160]
@@ -4291,7 +4301,7 @@ class Runner:
         (mismatch on every copy) makes the file lost (see `_after`)."""
         if self.cfg.auto_restore:
             note = f"bad_chunk at offset {ev['offset']}"
-            self._note_failure(now, f"bad chunk on {id[:8]}", id=id)
+            self._note_failure(now, f"bad chunk on {id[:8]}", id=id, worn=row["state"] != "offloading")
             if not self.cfg.apply:
                 log.error("dry run: would fail %s: %s", id, note)
                 self._spawn_switch_or(id, "bad_chunk", None)  # logs what it would do
@@ -4305,7 +4315,7 @@ class Runner:
             self._spawn_switch_or(id, "bad_chunk", lambda: self._auto_restore(id, "bad_chunk"))
             return
         note = f"bad_chunk at offset {ev['offset']}; promote requested"
-        self._note_failure(now, f"bad chunk on {id[:8]}", id=id)
+        self._note_failure(now, f"bad chunk on {id[:8]}", id=id, worn=row["state"] != "offloading")
         if not self.cfg.apply:
             log.error("dry run: would flag %s for promote: %s", id, note)
             if not row.get("twin_nzb_path"):  # the switch only: the promote tries failover first
@@ -5104,7 +5114,8 @@ class Runner:
             # the promote waits as long as another row's link holds L: someone must look
             self._once("l_shuffle", id)
         if res.state == "failed":
-            self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}", id=id)
+            self._note_failure(self.clock(), f"{what} {id[:8]} failed: {res.reason}", id=id,
+                               worn=what == "promote" and res.reason in UNOBTAINABLE and res.reason != "chunk mismatch")
             self._alert(f"{what}_failed", id, reason=res.reason)
             t = self.test_marked.get(id, {})
             route = bool(t.get("route") or _test_route(id))  # taken now: the promote's marks are popped by the time a thread runs

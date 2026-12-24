@@ -1524,6 +1524,37 @@ def test_a_night_failure_says_what_failed_and_keeps_it_across_a_restart(tmp_path
     assert "hole punching" in w.runner._demote_block(w.clock())
 
 
+def test_a_lost_piece_of_an_offloaded_file_stops_the_night_only_at_the_third_file(tmp_path, monkeypatch):
+    # 12-24: one expired article of one offloaded episode, found by the nightly check at 02:57, ended the night's demotes.
+    w = World(tmp_path, monkeypatch)
+    w.runner.complete = True
+    ev = {"offset": 4096, "ts": w.clock()}
+    for n, i in enumerate(("a1", "a2", "a3"), 1):
+        w.row(i, n, w.movie(n), "offloaded")
+    bad = lambda i: w.runner._fail_bad_chunk(w.runner.db(), i, w.state.rows[i], dict(ev), w.clock())  # noqa: E731
+    bad("a1"), bad("a2"), bad("a2")  # the same file again is not a third one
+    assert not w.runner.night["failed"] and "failed tonight" not in (w.runner._demote_block(w.clock()) or "")
+    w.runner.night = w.runner._load_night()  # the count outlives a restart
+    bad("a3")
+    assert w.runner.night["failed"] and "a3" in w.runner._demote_block(w.clock())
+
+
+def test_a_promote_that_finds_the_piece_gone_counts_the_same_file_once(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.runner.complete = True
+    for why, stops in (("remote unreadable", False), ("chunk mismatch", True)):  # wrong bytes are never wear
+        w.runner._note_failure(w.clock(), "promote a1 failed: " + why, id="a1", worn=why != "chunk mismatch")
+        assert w.runner.night["failed"] is stops
+
+
+def test_a_lost_piece_of_a_file_still_being_offloaded_stops_the_night_at_once(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.runner.complete = True
+    w.row("a1", 1, w.movie(1), "offloading", step=99)
+    w.runner._fail_bad_chunk(w.runner.db(), "a1", w.state.rows["a1"], {"offset": 0, "ts": w.clock()}, w.clock())
+    assert w.runner.night["failed"]
+
+
 def test_a_test_rows_failure_does_not_stop_the_nights_demotes(tmp_path, monkeypatch):
     # a test-dead stretch fails its promote on purpose (12-22: f3's failed promote of a test row stopped the
     # whole night's bulk offload). Test-held, test-dead and test-unreadable rows report through their test.
