@@ -116,7 +116,8 @@ WEEKLY_RETRY = 3600.0  # after a failed weekly check, wait this long before tryi
 PAGE_CHECK_FRESH = 1800.0  # a play-screen open re-checks an offloaded row last checked longer ago than this
 PAGE_OPEN_TTL = 120.0  # a play-screen open the checker has not reached in this long is dropped
 PAGE_HEAD_MIN_S = 120.0  # a swap a play-screen open starts keeps this much play time as its head: it must beat the play button
-PAGE_SWAP_RETRY = 120.0  # a page-open swap that waited for a viewer is tried again this often (the swap's own 1 h deferral is lifted)
+PAGE_SWAP_RETRY = 120.0  # a page-open swap that waited for a viewer is tried again after this long (the swap's own 1 h deferral is lifted)
+PAGE_SWAP_RETRY_MAX = 900.0  # ... each further wait twice as long, up to this
 PAGE_SWAP_WAIT = 6 * 3600.0  # ... and goes to the re-download flow after this long
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
@@ -1331,7 +1332,8 @@ class Runner:
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
         self.replacing: set = set()  # ids a background replace is working on
         self.night_swaps: set = set()  # ids a check swaps for a backup (running or waiting for a viewer): no promote meanwhile
-        self.page_wait: dict = {}  # id -> {lr, info, until, next, busy}: a page-open swap that waits for the viewer to leave
+        # id -> {lr, info, why, until, next, pause, busy}: a page-open swap that waits for the viewer to leave (kv page_wait)
+        self.page_wait: dict = {}
         self.stitching: set = set()  # ids a stitched-file follow-up is working on
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.restore_miss: dict = {}  # id -> when qualify found no restore path for it (kept in kv)
@@ -1656,6 +1658,10 @@ class Runner:
         with self.mu:
             self.want_last = {**{str(k): float(v) for k, v in saved.items()}, **self.want_last}
         self.flagged = set(self._kv_get(db, "flagged", []))
+        with self.mu:  # a parked page-open swap goes on after a restart, at its stored turn
+            for id, w in (self._kv_get(db, "page_wait", {}) or {}).items():
+                self.page_wait[str(id)] = {**w, "busy": False}
+                self.night_swaps.add(str(id))
         self.restore_miss = {str(k): float(v) for k, v in (self._kv_get(db, "restore_miss", {}) or {}).items()}
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
@@ -2055,7 +2061,7 @@ class Runner:
             with self.mu:
                 self.night_swaps.add(id)
             if watched:
-                self._page_park(lr, info, why)
+                self._page_park(db, lr, info, why)
             else:
                 self._spawn(lambda lr=lr: self._swap_lost(lr, info, why, page))
         return rest
@@ -2073,7 +2079,6 @@ class Runner:
             if self._replace_one(id, why, head_min_s=PAGE_HEAD_MIN_S if page else None):
                 with self.mu:
                     self.flagged.discard(id)
-                    self.page_wait.pop(id, None)
                 self._kv_set(self._open(), "flagged", sorted(self.flagged))
                 return True
             db = self._open()
@@ -2082,7 +2087,7 @@ class Runner:
             if page and row is not None and row["state"] == "offloaded" and self._replace_due(db, id) \
                     and not _test_row(id):
                 parked = True
-                self._page_park(lr, info, why)
+                self._page_park(db, lr, info, why)
                 return False
             self._hand_lost(db, [lr], info)
             return False
@@ -2090,18 +2095,32 @@ class Runner:
             with self.mu:
                 if not parked:
                     self.night_swaps.discard(id)
-                    self.page_wait.pop(id, None)
+                    was = self.page_wait.pop(id, None)
                 elif id in self.page_wait:
                     self.page_wait[id]["busy"] = False
+            if not parked and was is not None:
+                self._page_wait_save(self._open())
 
-    def _page_park(self, lr, info, why):
-        """A page-open swap waits for the viewer to leave: tried again every PAGE_SWAP_RETRY, until
-        PAGE_SWAP_WAIT is over, then the re-download flow takes the row. In memory: after a restart the
-        next page open or night finds the loss again."""
+    def _page_wait_save(self, db):
+        with self.mu:
+            snap = {id: {k: v for k, v in w.items() if k != "busy"} for id, w in self.page_wait.items()}
+        self._kv_set(db, "page_wait", snap)
+
+    def _page_park(self, db, lr, info, why):
+        """A page-open swap waits for the viewer to leave: tried again after PAGE_SWAP_RETRY, then after
+        twice as long each time up to PAGE_SWAP_RETRY_MAX, until PAGE_SWAP_WAIT is over; then the
+        re-download flow takes the row. Kept in kv, so a restart does not drop it."""
         now = self.clock()
         with self.mu:
-            w = self.page_wait.setdefault(lr["id"], {"lr": lr, "info": info, "why": why, "until": now + PAGE_SWAP_WAIT})
-            w["next"], w["busy"] = now + PAGE_SWAP_RETRY, False
+            w = self.page_wait.setdefault(lr["id"], {"lr": lr, "info": info, "why": why,
+                                                     "until": now + PAGE_SWAP_WAIT, "pause": PAGE_SWAP_RETRY})
+            self._page_later(w, now)
+        self._page_wait_save(db)
+
+    @staticmethod
+    def _page_later(w, now):
+        w["next"], w["busy"] = now + w["pause"], False
+        w["pause"] = min(2 * w["pause"], PAGE_SWAP_RETRY_MAX)
 
     def _page_swap_retry(self, db):
         """Start the swaps a viewer held up, once nobody has the file open. The swap's own 1 h
@@ -2119,11 +2138,14 @@ class Runner:
                 with self.mu:
                     self.page_wait.pop(id, None)
                     self.night_swaps.discard(id)
+                self._page_wait_save(db)
                 if row is not None and row["state"] == "offloaded":
                     self._hand_lost(db, [w["lr"]], w["info"])
                 continue
             if self._someone_watching(row, now):
-                w["next"] = now + PAGE_SWAP_RETRY
+                with self.mu:
+                    self._page_later(w, now)
+                self._page_wait_save(db)
                 continue
             with self.mu:
                 w["busy"] = True

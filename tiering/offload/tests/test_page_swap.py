@@ -121,3 +121,44 @@ def test_a_stop_starts_no_parked_swap(tmp_path, monkeypatch):
     h.run._page_swap_retry(w.db)
     h.run.join()
     assert h.calls == [] and TR.owner_id(w) == OLD and OLD in h.run.page_wait
+
+
+def test_a_parked_swap_is_kept_across_a_restart_and_runs_once_the_viewer_is_gone(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.fp.session = True
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == []
+    h.run.join()
+    kept = h.run.state.kv_get(w.db, "page_wait")
+    assert list(kept) == [OLD] and kept[OLD]["lr"] == lost[0] and "busy" not in kept[OLD]
+    # the restart: what the runner held in memory is gone, the kv record is read again
+    h.run.page_wait.clear()
+    h.run.night_swaps.clear()
+    h.run._loaded = False
+    h.run._load_persisted(w.db)
+    assert OLD in h.run.page_wait and OLD in h.run.night_swaps  # no promote and no second swap meanwhile
+    h.fp.session = False
+    w.t[0] += R.PAGE_SWAP_RETRY + 1
+    h.run.clock = lambda: w.t[0]
+    h.run._page_swap_retry(w.db)
+    h.run.join()
+    assert TR.owner_id(w) != OLD and OLD not in h.run.page_wait and OLD not in h.run.night_swaps
+    assert h.run.state.kv_get(w.db, "page_wait") == {}
+
+
+def test_the_pause_of_a_parked_swap_grows_to_a_cap_while_the_viewer_stays(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.deps.open_holders = lambda p: [4242]  # a download holds the file for hours
+    h.run._night_swaps(w.db, lost, {}, page=True)
+    h.run.join()
+    h.run.clock = lambda: w.t[0]
+    waits = []
+    for _ in range(6):
+        nxt = h.run.page_wait[OLD]["next"]
+        waits.append(nxt - w.t[0])
+        w.t[0] = nxt - 1
+        h.run._page_swap_retry(w.db)  # not due yet: nothing changes
+        assert h.run.page_wait[OLD]["next"] == nxt
+        w.t[0] = nxt
+        h.run._page_swap_retry(w.db)
+    assert waits == [120.0, 240.0, 480.0, 900.0, 900.0, 900.0] and h.calls == []
+    assert h.run.state.kv_get(w.db, "page_wait")[OLD]["next"] == h.run.page_wait[OLD]["next"]
