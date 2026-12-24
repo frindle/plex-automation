@@ -714,5 +714,8 @@ def test_a_file_that_already_is_the_original_is_rebuilt_to_the_same_bytes(tmp_pa
     lib = stitched(p, tmp_path, ())
     h, _ = hook_for(p, tmp_path, Reader(p, []))
     tmp = str(tmp_path / "lib.par2")
-    assert h.restore(lib, len(p.data), C, tmp, hashlib.sha256(p.data).hexdigest())["lost"] == 0
+    stats = h.restore(lib, len(p.data), C, tmp, hashlib.sha256(p.data).hexdigest())
+    assert stats["lost"] == 0
     assert open(tmp, "rb").read() == p.data
+    h.repaired(0, stats)  # the upload lost nothing: it is not struck and the row keeps its NZB
+    assert repair.pending_strike(h.db, h.id) is None

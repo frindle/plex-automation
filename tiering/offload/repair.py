@@ -449,7 +449,9 @@ class Hook:
             log.warning("%s: test row repaired from PAR2: its upload is not struck", self.id)
         else:
             old = load_state(self.db, self.id)
-            st.kv_set(self.db, KEY + self.id, {**old, "outcome": "repaired", "final": True, "struck": False,
+            # nothing was lost (the articles read back after all): the upload is healthy and is never struck
+            st.kv_set(self.db, KEY + self.id, {**old, "outcome": "repaired" if stats["lost"] else "intact",
+                                               "final": True, "struck": False,
                                                **{k: v for k, v in stats.items() if k != "chunks"}})
         st.log_event(self.db, self.id, "parity_repaired", {"chunks": chunks, "slices": stats["lost"],
                                                           "bytes": stats["bytes"], **note})
