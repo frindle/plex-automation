@@ -2166,7 +2166,7 @@ def _long_gap(tmp_path, monkeypatch, codec="A_AC3", rate=48000, frame=1536, bloc
     S = SimpleNamespace(
         ivt=ivt, end_t=end_t, tol=2, tk=lambda s: round(s * 1000), secs=lambda t: t / 1000, off=off,
         lay={2: (ivt[0] - lead, end_t - lead, [t - lead for t in ivt])}, rm="repl", rmap={3: 7}, toffs={3: off},
-        aux_enc=[(t2, 0)], strat={2: {"strategy": "encode", "notes": []}}, aux_made=set(), rep={},
+        aux_enc=[(t2, 0)], strat={2: {"strategy": "encode", "notes": []}}, aux_made=set(), rep={}, thd_edges={},
         aux_make=aux_make, tmp=lambda name: str(tmp_path / name), timed=timed,
         kept_by=[[(5, 131000, b"sub", 2000)] if i == 3 else [] for i in range(6)], edge={},
         chunks=[dict(i0=i, i1=i + 1, k0=10 * i, k1=10 * i + 10) for i in range(6)], vtn=1, copy_video=False,
