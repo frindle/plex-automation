@@ -433,13 +433,17 @@ class UsenetFile:
             m, r = _PART.search(name), re.search(r"\.r(\d{2})$", name, re.I)
             n = int(m.group(1)) if m else 1 if _BARE.search(name) else 2 + int(r.group(1)) if r else None
             if n is not None:
-                vols.append((n, ids))
+                vols.append((n, ids, re.sub(r"(\.part\d+)?\.r(ar|\d{2})$", "", name, flags=re.I).lower()))
+        if sorted(v[0] for v in vols) != list(range(1, len(vols) + 1)):
+            # a second RAR beside the set (subtitles, a sample) is one more volume 1: the set of the
+            # largest file alone, and its headers still have to name a stored file of this size
+            vols = [v for v in vols if v[2] == vols[0][2]]
         vols.sort(key=lambda v: v[0])
         if not vols:
             raise CannotTell("no posted file of this size")
-        if [n for n, _ in vols] != list(range(1, len(vols) + 1)) or len(vols) > MAX_VOLUMES:
+        if [v[0] for v in vols] != list(range(1, len(vols) + 1)) or len(vols) > MAX_VOLUMES:
             raise CannotTell("rar volumes are not 1..V")
-        self.vols, self.ordered = [ids for _, ids in vols], False
+        self.vols, self.ordered = [v[1] for v in vols], False
         try:
             self._heads()
             for k in range(min(len(self.vols), 2)):

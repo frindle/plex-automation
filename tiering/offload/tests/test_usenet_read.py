@@ -459,6 +459,18 @@ def test_volumes_that_are_not_one_to_v_cannot_tell(srv):
     u.close()
 
 
+def test_a_second_rar_beside_the_set_is_left_out(srv):
+    """A subtitles RAR in the same NZB is a second volume 1: it stopped every read of the set."""
+    extra = (b'<file subject="&quot;x.subs.rar&quot; yEnc (1/1)"><segments>'
+             b'<segment bytes="10" number="1">s1@t</segment></segments></file></nzb>')
+    nzb = rar_set(srv, RAR_DATA, RAR_PIECES).replace(b"</nzb>", extra)
+    u = ur.UsenetFile(nzb, srv.cfg(), len(RAR_DATA))
+    try:
+        assert u.read(990, 20) == RAR_DATA[990:1010]
+    finally:
+        u.close()
+
+
 def test_a_missing_article_of_a_rar_range_is_missing(srv):
     u = _rar_reader(srv, RAR_DATA, RAR_PIECES)
     try:
