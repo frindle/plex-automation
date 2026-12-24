@@ -83,6 +83,17 @@ def test_a_success_between_read_errors_resets_the_run(env, monkeypatch):
     assert r.state == "promoting"
 
 
+@pytest.mark.parametrize("kind", ["register_unlisted", "weekly_flag"])
+def test_a_check_or_register_event_between_read_errors_keeps_the_run(env, monkeypatch, kind):
+    assert kind in ops.NO_VERDICT_EVENTS
+    monkeypatch.setenv("TIERING_READ_ERROR_SPAN_S", "0")
+    for _ in range(ops.READ_ERROR_LIMIT - 1):
+        assert not env.promote(FakeReader(env.data, fail_times=10**6)).ok
+        st.log_event(env.db, ID, kind, {})  # logged every night on such a row: it says nothing about the remote
+    r = env.promote(FakeReader(env.data, fail_times=10**6))
+    assert r.state == "failed" and r.reason == ops.REASON_UNREADABLE
+
+
 # ---- a damaged stub that cannot be rebuilt now is not a lost file
 
 class WrongSize(FakeReader):

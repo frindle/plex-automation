@@ -84,6 +84,12 @@ READ_ERROR_LIMIT = 3
 # whether the NZB can still be read. Only then does "failed, remote unreadable" (and with it the
 # lost-file flow that deletes the arr's file record) follow.
 READ_ERROR_SPAN_S = 24 * 3600.0
+# Events the nightly check, the backup list and the register log on a row between two promotes.
+# None says the remote was read, so none ends a run of strikes: a row that gets one every night
+# (register_unlisted) would otherwise never reach SHORT_LIMIT or READ_ERROR_LIMIT. Any other
+# kind still ends the run.
+NO_VERDICT_EVENTS = ("alert", "weekly_flag", "twin_lost", "articles_gone", "restore_nzb_lost",
+                     "backup_added", "backup_proof", "register_unlisted")
 # Fixed `Result.reason` strings for "this remote copy cannot be had": the runner compares
 # on these, never on prose (the long text goes to restore_note and the events).
 REASON_CHUNK_MISMATCH = "chunk mismatch"
@@ -1577,6 +1583,8 @@ def _short_remote(db, id, offset, step):
     st.log_event(db, id, "promote_short_read", {"offset": offset})
     run = 0
     for e in reversed(st.events(db, id)):
+        if e["kind"] in NO_VERDICT_EVENTS:
+            continue
         if e["kind"] == "promote_short_read" and e["detail"].get("offset") == offset:
             run += 1
         else:
@@ -1594,10 +1602,11 @@ def _short_remote(db, id, offset, step):
 
 def _strikes(db, id, kind, skip=()):
     """(run, first_ts): how many `kind` events end the row's event log in a row (events of
-    the `skip` kinds between them do not break the run), and when the first was logged."""
+    the `skip` kinds and NO_VERDICT_EVENTS between them do not break the run), and when the
+    first was logged."""
     run, first = 0, None
     for ev in reversed(st.events(db, id)):
-        if ev["kind"] in skip:
+        if ev["kind"] in skip or ev["kind"] in NO_VERDICT_EVENTS:
             continue
         if ev["kind"] != kind:
             break
