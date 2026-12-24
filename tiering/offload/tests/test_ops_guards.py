@@ -450,6 +450,25 @@ def test_a_failing_failed_line_write_does_not_raise(env, monkeypatch, tmp_path):
     monkeypatch.setattr(ops.os, "write", real)
 
 
+def test_write_atomic_finishes_a_short_write_and_leaves_no_cut_file(monkeypatch, tmp_path):
+    real, final, data = os.write, str(tmp_path / "x.chunks"), bytes(range(256)) * 4
+    with monkeypatch.context() as m:  # a nearly full disk: each write takes a part and raises nothing
+        m.setattr(ops.os, "write", lambda fd, b: real(fd, bytes(b[:100])))
+        ops._write_atomic(final, data)
+    with open(final, "rb") as f:
+        assert f.read() == data
+
+    def full(fd, b):
+        raise OSError(28, "No space left on device")
+    with monkeypatch.context() as m:
+        m.setattr(ops.os, "write", full)
+        with pytest.raises(OSError):
+            ops._write_atomic(final, b"new")
+    with open(final, "rb") as f:
+        assert f.read() == data  # the old file stands
+    assert os.listdir(tmp_path) == ["x.chunks"]  # and no temp file is left on the full disk
+
+
 # ---- the promote's state writes never override another writer
 
 def test_a_failed_mark_written_before_the_first_promote_write_is_kept(env, monkeypatch):
