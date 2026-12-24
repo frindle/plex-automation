@@ -120,6 +120,15 @@ def test_an_item_that_cannot_be_used_does_not_make_a_full_page_the_last():
     assert [r.title for r in got] == ["Movie.0", "Movie.2", "Movie.3", "Movie.4"] and spent == 3
 
 
+def test_a_complete_season_is_a_pack_of_the_season_it_names_only():
+    assert nz.pack_matches("Zorblax.Chronicles.Complete.Series.720p", "Zorblax Chronicles", 5)
+    assert nz.pack_matches("Zorblax.Chronicles.Complete.1080p", "Zorblax Chronicles", 5)
+    assert nz.pack_matches("Zorblax.Chronicles.Complete.Season.5.1080p", "Zorblax Chronicles", 5)
+    assert nz.pack_matches("Zorblax.Chronicles.Complete.S01-S06.1080p", "Zorblax Chronicles", 5)
+    assert not nz.pack_matches("Zorblax.Chronicles.Complete.Season.2.1080p", "Zorblax Chronicles", 5)
+    assert not nz.pack_matches("Zorblax.Chronicles.Complete.S02.1080p", "Zorblax Chronicles", 5)
+
+
 def test_tv_search_params():
     s = FakeNewznab({})
     try:

@@ -562,8 +562,11 @@ def _pack_rest(rest: str, qual, season: int, strict: bool = False) -> bool:
     rest = _strict_lead(rest, qual) if strict else _lead_ok(rest, qual, None)
     if rest is None:
         return False
-    if re.match(r"complete(?: |$)", rest):
-        return True
+    c = re.match(r"complete(?: |$)", rest)
+    if c:
+        rest = rest[c.end():]
+        if not re.match(r"s\d|season \d", rest):
+            return True  # the complete series; "complete season 2" holds the season it names
     m = re.match(r"(?:s0*(\d+)(?![0-9e])|season 0*(\d+)(?![0-9]))(?: (?:to )?s0*(\d+)(?![0-9e]))?", rest)
     if not m:
         return False
