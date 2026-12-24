@@ -327,10 +327,6 @@ class UsenetFile:
             self.down[i] = (time.monotonic() + DOWN_HOLD, e)
             raise
 
-    def _all_down(self) -> bool:
-        now = time.monotonic()
-        return all(t > now for t, _ in self.down)
-
     def _body_once(self, i: int, mid: str) -> list[bytes]:
         for attempt in range(2):  # a dropped link gets one fresh connection
             c = self._take(i, fresh=bool(attempt))  # the retry never takes another idle link: it may be as stale
@@ -583,10 +579,9 @@ class UsenetFile:
                 raise CannotTell("range")
             return bytes(out)
         except NntpUnavailable as e:
-            if self._all_down():
-                self._fail(f"provider {e.kind}")  # do not keep knocking tonight
-                raise CannotTell(f"provider {e.kind}") from None
-            raise CannotTell(f"provider {e.kind}") from None  # this article only: another provider serves the rest
+            # not remembered in `failed`: the hold in `down` keeps from knocking and ends by itself, so a
+            # reader that lives as long as a promote answers again after a short outage
+            raise CannotTell(f"provider {e.kind}") from None
         except CannotTell as e:
             if self.ids is None and (self.vols is None or len(self.lay) < min(len(self.vols), 2)) \
                     and not isinstance(e, NoConnection):

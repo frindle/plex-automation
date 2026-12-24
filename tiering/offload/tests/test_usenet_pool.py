@@ -230,5 +230,5 @@ def test_every_provider_down_fails_a_multi_part_read(srv):
     u = ur.UsenetFile(nzb_of(("x.mkv", [f"m{i}@t" for i in range(6)], P)), srv.cfg(), 6 * P, conn_factory=factory)
     with pytest.raises(ur.CannotTell):
         u.read(0, 6 * P)
-    assert u.failed == "provider network"
+    assert not u.failed and u.down[0][0] > time.monotonic()  # held for a while, not ended for good
     u.close()

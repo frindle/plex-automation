@@ -833,12 +833,19 @@ def test_one_provider_down_and_an_article_missing_on_the_other_does_not_fail_the
         two.close()
 
 
-def test_every_provider_down_fails_the_reader(srv):
-    u, two, _data, _ids, _dials = _two(srv, True, True)
+def test_every_provider_down_is_held_and_the_reader_answers_again_when_the_hold_ends(srv):
+    """One reader serves a whole promote: a short outage of every provider must not end it."""
+    u, two, data, _ids, dials = _two(srv, True, True)
     try:
         with pytest.raises(ur.CannotTell):
             u.read(0, 100)
-        assert u.failed == "provider network"
+        assert not u.failed and dials == {"a": 1, "b": 1}
+        with pytest.raises(ur.CannotTell):
+            u.read(0, 100)
+        assert dials == {"a": 1, "b": 1}  # held: nothing is dialed
+        u.conn_factory = ur._Conn  # the line is back
+        u.down = [(0.0, None)] * 2  # and the hold has run out
+        assert u.read(0, 100) == data[:100]
     finally:
         u.close()
         two.close()

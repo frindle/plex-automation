@@ -350,7 +350,7 @@ def test_idle_links_that_all_fail_still_do_not_kill_the_file_before_a_fresh_try(
     u = ur.UsenetFile(nzb_of(("x.mkv", mids, P)), srv.cfg(), len(data), conn_factory=lc.factory(body_fails=True))
     with pytest.raises(ur.CannotTell):  # fresh links fail too: the provider is down
         u.read(0, 10)
-    assert u.failed == "provider network"
+    assert not u.failed and u.down[0][0] > time.monotonic()  # held for a while, not ended for good
     u.close()
 
 
