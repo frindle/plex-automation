@@ -1357,6 +1357,23 @@ def test_spools_in_memory_are_counted_before_they_are_written(tmp_path, monkeypa
     assert m4._SPOOL["held"] == held0 and not os.path.exists(a)
 
 
+def test_spools_left_by_a_process_that_is_gone_are_removed_before_the_first_spool(tmp_path, monkeypatch):
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    gone, live = "/dev/shm/spool-%d-gone0000" % p.pid, "/dev/shm/spool-%d-live0000" % os.getppid()
+    for f in (gone, live):
+        open(f, "wb").close()
+    monkeypatch.setitem(m4._SPOOL, "swept", False)
+    try:
+        a, _h = m4._spool_open(SimpleNamespace(work=str(tmp_path)), 10, shm_ok=False)
+        m4._spool_close(a, 0)
+        # a hard stop runs no finally, so its spools held RAM for good; a living maker's spool is its own
+        assert not os.path.exists(gone) and os.path.exists(live) and os.path.basename(a).startswith("spool-%d-" % os.getpid())
+    finally:
+        for f in (gone, live):
+            st._rm_quiet(f)
+
+
 def test_a_spool_that_cannot_be_made_holds_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(m4, "_free", lambda p: 10 ** 9)
     monkeypatch.setattr(m4.tempfile, "mkstemp", lambda **kw: (_ for _ in ()).throw(OSError("no inodes")))
