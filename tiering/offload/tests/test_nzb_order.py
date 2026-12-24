@@ -212,7 +212,7 @@ def test_rar4_multi_segment_reads_first_and_last():
     out, info = fix_rar_order(nzb, fetcher(table))
     # the file labelled part2 has volume 1's tail and vice versa
     assert info["changed"] is True
-    assert subjects(out) == ['"s.part01.rar" yEnc', '"s.part02.rar" yEnc']
+    assert subjects(out) == ['"s.part1.rar" yEnc', '"s.part2.rar" yEnc']  # the set's own width
     assert [el.findtext(".//segment") for el in ET.fromstring(out)] == ["b2", "a1"]
 
 
