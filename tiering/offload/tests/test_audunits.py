@@ -81,6 +81,11 @@ def test_a_laced_block_gives_the_hashes_of_its_frames(lace):
     assert audunits.unit_hashes("A_AC3", data, lace) == b"".join(hashlib.sha1(x).digest()[:audunits.HASH_LEN] for x in f)
 
 
+def test_an_ebml_lace_size_that_starts_with_a_zero_byte_is_a_bad_block_not_an_endless_loop():
+    with pytest.raises(ValueError):
+        audunits.unlace(bytes([1, 0]) + ac3(1) * 2, 0x06)
+
+
 def h(*units):
     return [hashlib.sha1(u).digest()[:5] for u in units]
 

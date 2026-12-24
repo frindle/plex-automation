@@ -44,6 +44,8 @@ def unlace(data: bytes, lace: int) -> list:
             ln = 1
             while not data[p] & (0x80 >> (ln - 1)):
                 ln += 1
+                if ln > 8:  # a zero size byte has no length marker: the loop would never end
+                    raise ValueError("bad lace")
             v = int.from_bytes(data[p:p + ln], "big") & ((1 << (7 * ln)) - 1)
             sizes.append(v if i == 0 else sizes[-1] + v - ((1 << (7 * ln - 1)) - 1))
             p += ln
