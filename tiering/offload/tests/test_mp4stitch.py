@@ -400,6 +400,18 @@ def test_an_encoder_hung_after_its_last_frame_fails_the_encode_and_does_not_stal
         m4._run_pair(dec, enc, 1, {}, set(), 1, str(tmp_path / "err"))
 
 
+def test_a_decoder_is_ended_when_its_encoder_cannot_start(tmp_path, monkeypatch):
+    real, made = subprocess.Popen, []
+
+    def popen(cmd, **kw):
+        made.append(real(cmd, **kw))
+        return made[-1]
+    monkeypatch.setattr(m4.subprocess, "Popen", popen)
+    with pytest.raises(OSError):
+        m4._run_pair([sys.executable, "-c", "import time; time.sleep(60)"], [str(tmp_path / "no-encoder")], 1, {}, set(), 1, str(tmp_path / "err"))
+    assert len(made) == 1 and made[0].returncode is not None  # killed and waited for, not left running
+
+
 def test_a_hung_decode_or_gpu_encode_tool_fails_the_step_and_does_not_stall(tmp_path, monkeypatch):
     monkeypatch.setattr(m4, "RUN_S", 1)
     hang = [sys.executable, "-c", "import time; time.sleep(20)"]
@@ -1343,6 +1355,23 @@ def test_spools_in_memory_are_counted_before_they_are_written(tmp_path, monkeypa
     for p, h in ((a, ha), (b, hb), (c, hc)):
         m4._spool_close(p, h)
     assert m4._SPOOL["held"] == held0 and not os.path.exists(a)
+
+
+def test_spools_left_by_a_process_that_is_gone_are_removed_before_the_first_spool(tmp_path, monkeypatch):
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    gone, live = "/dev/shm/spool-%d-gone0000" % p.pid, "/dev/shm/spool-%d-live0000" % os.getppid()
+    for f in (gone, live):
+        open(f, "wb").close()
+    monkeypatch.setitem(m4._SPOOL, "swept", False)
+    try:
+        a, _h = m4._spool_open(SimpleNamespace(work=str(tmp_path)), 10, shm_ok=False)
+        m4._spool_close(a, 0)
+        # a hard stop runs no finally, so its spools held RAM for good; a living maker's spool is its own
+        assert not os.path.exists(gone) and os.path.exists(live) and os.path.basename(a).startswith("spool-%d-" % os.getpid())
+    finally:
+        for f in (gone, live):
+            st._rm_quiet(f)
 
 
 def test_a_spool_that_cannot_be_made_holds_nothing(tmp_path, monkeypatch):

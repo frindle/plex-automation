@@ -1,3 +1,4 @@
+import io
 import math
 import shutil
 import struct
@@ -36,6 +37,18 @@ def test_aac_pad_lands_on_every_size_and_keeps_end_last(nbits):
         assert e.endswith("111")
         # the original's own bits come first, unchanged
         assert _bits(g).startswith(_bits(f)[:nbits])
+
+
+def test_aac_pad_reaches_the_biggest_slot_of_a_multichannel_track():
+    f = _aac(101)  # a silent frame is this small; a 7.1 slot can be 6144 bytes
+    for size in [*range(len(f) + 1630, len(f) + 1660), *range(len(f) + 1660, 6200, 97), 6144, 6145]:
+        g = ma.pad_aac(f, size)
+        assert g is not None and len(g) == size and _walk(g).endswith("111") and _bits(g).startswith(_bits(f)[:101])
+        s, p = _bits(g), 101  # every element up to END is a FIL the decoder skips
+        while s[p:p + 3] == "110":
+            cnt = int(s[p + 3:p + 7], 2)
+            p += 7 + 8 * cnt if cnt < 15 else 15 + 8 * (14 + int(s[p + 7:p + 15], 2))
+        assert s[p:p + 3] == "111" and not int(s[p + 3:] or "0", 2)
 
 
 def test_aac_pad_is_a_fil_element_the_decoder_skips():
@@ -160,6 +173,12 @@ def test_fit_for_ac3_wants_the_exact_size():
     assert ma.fit("ac3", b"x" * 10, 10) == b"x" * 10 and ma.fit("ac3", b"x" * 10, 11) is None
 
 
+def test_a_silent_ac3_frame_is_made_at_the_slots_own_bit_rate():
+    # 384 kb/s at 48 kHz; both frame sizes of 192 kb/s at 44.1 kHz (the encoder takes the nearest AC-3 rate)
+    for ch, rate, size in ((6, 48000, 1536), (2, 44100, 834), (2, 44100, 836)):
+        assert len(ma.silence("ac3", dict(ch=ch, rate=rate, spf=1536), size)) == size
+
+
 def test_entry_info_takes_only_what_can_be_made_again():
     asc = bytes([0x11, 0x90])  # AAC-LC (2), 48 kHz, stereo
     esds = bytes(4) + bytes([3, 25, 0, 1, 0, 4, 17, 0x40, 0x15] + [0] * 11 + [5, 2]) + asc
@@ -169,6 +188,14 @@ def test_entry_info_takes_only_what_can_be_made_again():
     assert ma.entry_info(b"mp4a", {b"esds": esds}, 2, 24000) is None  # half rate: SBR may hide
     assert ma.entry_info(b"ac-3", {b"dac3": bytes([0x10, 0x3D, 0xC0])}, 6, 48000)["key"] == "ac3"
     assert ma.entry_info(b"ac-3", {b"dac3": bytes([0x20, 0, 0])}, 6, 48000) is None  # bsid 16: E-AC-3 numbering
+    # the stream's own channel count: a muxer may write 2 in the entry for any stream, and frames of another count do not decode
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 6))}, 2, 48000)["ch"] == 6
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 1))}, 2, 48000)["ch"] == 1
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 7))}, 2, 48000)["ch"] == 8
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 0))}, 6, 48000)["ch"] == 6  # a layout of its own: the entry's count
+    assert ma.entry_info(b"ac-3", {b"dac3": bytes([0x10, 0x3D, 0xC0])}, 2, 48000)["ch"] == 6  # acmod 7 and the LFE
+    assert ma.entry_info(b"ac-3", {b"dac3": bytes([0x10, 0x10, 0x00])}, 6, 48000)["ch"] == 2  # acmod 2
+    assert ma.entry_info(b"ac-3", {b"dac3": bytes([0x10])}, 6, 48000) is None  # a cut dac3
     joc = bytes([0x03, 0xC0, 0x20, 0x0F, 0x00, 0x01, 0x00])  # 5.1 (acmod 7, lfe), JOC extension
     assert ma.entry_info(b"ec-3", {b"dec3": joc}, 6, 48000) == dict(key="eac3", ch=6, rate=48000, joc=True, dep=False)
     plain = bytes([0x03, 0xC0, 0x20, 0x0F, 0x00])
@@ -255,6 +282,8 @@ def test_eac3_probe_shows_which_sizes_the_encoder_can_write():
     info = dict(key="eac3", ch=6, rate=48000)
     assert ma.provable(info, [1536] * 100) and ma.provable(dict(info, key="ac3"), [3])
     assert not ma.provable(info, [1537]) and not ma.provable(info, [1536, 1538, 1540, 1542, 1544])  # odd size; too many sizes
+    # AC-3 at 44.1 kHz has two frame sizes a bit rate: the encoder's own pattern misses some, so the track stays local
+    assert not ma.provable(dict(info, key="ac3"), [1670, 1672, 1672]) and not ma.provable(dict(info, key="ac3"), [])
 
 
 def test_eac3_make_lands_every_frame_on_the_size_and_decodes(eac3_mka):
@@ -505,6 +534,35 @@ def test_he_aac_provable_wants_fdkaac(monkeypatch):
     ma._he_floor.cache_clear()
     monkeypatch.setattr(ma, "_he_floor", lambda *a: 120)
     assert ma.provable(t, [200, 100])  # a small sample no longer refuses the track: punch() keeps it local
+
+
+def test_a_probe_that_failed_once_is_asked_again_not_remembered(monkeypatch):
+    fail = [True]
+
+    def enc(*a, **k):
+        if fail[0]:
+            raise ma.sx.ToolError("ffmpeg still running after 900 s")
+        return [bytes(1536)] * 3
+    monkeypatch.setattr(ma, "encode", enc)
+    ma._probe.cache_clear()
+    info = dict(key="eac3", ch=6, rate=48000)
+    assert not ma.provable(info, [1536])
+    fail[0] = False
+    assert ma.provable(info, [1536])
+    ma._probe.cache_clear()
+    t = _he_track()  # HE-AAC's floor too
+    ma._he_floor.cache_clear()
+    monkeypatch.setattr(ma.sx, "fdk_info", lambda t_: ({"profile": 5}, None))
+    monkeypatch.setattr(ma.sx, "fdk_cmd", lambda *a: [])
+    monkeypatch.setattr(ma.sx, "_bounded", lambda *a, **k: None)
+    monkeypatch.setattr(ma.sx, "adts_frames", lambda b: [(bytes(150), 0)] * 8)
+    monkeypatch.setattr(ma, "open", lambda *a, **k: io.BytesIO(), raising=False)
+    monkeypatch.setattr(ma.sx, "audio_run", lambda *a, **k: enc())
+    fail[0] = True
+    assert not ma.provable(t, t["sizes"]) and ma.punch(t, lambda i: b"", 0, 10 ** 9) == []
+    fail[0] = False
+    assert ma.provable(t, t["sizes"]) and ma._floor(t) == 150
+    ma._he_floor.cache_clear()
 
 
 def test_he_aac_punch_keeps_small_samples_local_and_ends_runs_before_a_clean_frame(monkeypatch):

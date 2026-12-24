@@ -584,6 +584,20 @@ def _xvid_b(tmp, name):
     return avi
 
 
+def test_bdelay_of_a_stream_without_b_vops_takes_two_decodes_not_one_per_keyframe(monkeypatch):
+    lay = SimpleNamespace(timescale=25, cts=list(range(2500)), sync=list(range(0, 2500, 25)), vtrack=0, tracks={0: dict(rate=25, tick=1)})
+    calls = []
+
+    def probe(_path, *args):
+        a, b = (float(x) for x in args[args.index("-read_intervals") + 1].split("%"))
+        calls.append(a)
+        return {"frames": [{"key_frame": int(n % 25 == 0), "pict_type": "P" if n % 25 else "I", "best_effort_timestamp_time": "%.3f" % (n / 25)}
+                           for n in range(round(a * 25), round(b * 25) + 1)]}
+    monkeypatch.setattr(av.sx, "ffprobe_json", probe)
+    assert av._bdelay("o.avi", lay, 0.0, 90.0) == 0.0
+    assert calls == [89.0, 30.0]  # a keyframe a second: one round each was 60 decodes, up to a minute long
+
+
 def test_bdelay_measures_after_a_b_vop_and_dx50_donors_are_refused(tmp_path):
     """DX50 streams are decoded with low_delay guessed on until the first B-VOP: a fresh decode stamps its first
     keyframe on time, a continuous one a frame late. Xvid has the one frame everywhere"""

@@ -1017,7 +1017,13 @@ def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None, pr
     why = None
     with open(err_path, "wb") as err:
         d = subprocess.Popen(dec, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
-        e = subprocess.Popen(enc, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+        try:
+            e = subprocess.Popen(enc, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+        except OSError:  # no encoder reads the decoder's pipe: it is ended here, nothing after this would
+            d.kill()
+            d.wait()
+            d.stdout.close()
+            raise
         hung = threading.Event()
         # a decoder that stops writing or an encoder that stops reading blocks the relay for good: killed, the relay ends
         watch = threading.Timer(RUN_S, lambda: (hung.set(), d.kill(), e.kill()))
@@ -1112,7 +1118,29 @@ def _free(path):
         return 0
 
 
-_SPOOL = {"lock": threading.Lock(), "held": 0}  # bytes of /dev/shm promised to spools that are filling or filled
+_SPOOL = {"lock": threading.Lock(), "held": 0, "swept": False}  # held: bytes of /dev/shm promised to spools that are filling or filled
+
+
+def _spool_sweep():
+    """unlink the /dev/shm spools of processes that are gone: a hard stop runs no finally, and what it left holds RAM until the
+    container is made again. A spool's name carries its maker's pid; one with this pid is a leftover too (no spool of ours yet)"""
+    try:
+        names = os.listdir("/dev/shm")
+    except OSError:
+        return
+    for f in names:
+        m = re.fullmatch(r"spool-(\d+)-\w+", f)
+        if not m:
+            continue
+        try:
+            if int(m[1]) != os.getpid():
+                os.kill(int(m[1]), 0)
+                continue  # its maker lives
+        except ProcessLookupError:
+            pass
+        except (OSError, OverflowError):  # another user's process, or no pid at all: not ours to judge
+            continue
+        sx._rm_quiet("/dev/shm/" + f)
 
 
 def _spool_open(S, nbytes, shm_ok=True):
@@ -1120,6 +1148,9 @@ def _spool_open(S, nbytes, shm_ok=True):
     every GOP encoding beside it fit with room to spare: a spool is empty when its space is asked, so what the others are about
     to write is counted here (counted twice once written, which only errs towards the work folder)"""
     with _SPOOL["lock"]:
+        if not _SPOOL["swept"]:
+            _SPOOL["swept"] = True
+            _spool_sweep()
         shm = shm_ok and nbytes * 2 + _SPOOL["held"] < _free("/dev/shm")
         _SPOOL["held"] += nbytes * shm
         try:
@@ -1128,7 +1159,7 @@ def _spool_open(S, nbytes, shm_ok=True):
         except Exception:  # noqa: BLE001  # a count never fails a spool
             pass
         try:
-            fd, path = tempfile.mkstemp(prefix="spool-", dir="/dev/shm" if shm else S.work)
+            fd, path = tempfile.mkstemp(prefix="spool-%d-" % os.getpid(), dir="/dev/shm" if shm else S.work)
         except BaseException:  # nothing was made: nothing to hold
             _SPOOL["held"] -= nbytes * shm
             raise

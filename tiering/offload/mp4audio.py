@@ -132,6 +132,9 @@ def _esds(d):
     return oti, bytes(d[p:p + n])
 
 
+_ACMOD_CH = (2, 1, 2, 3, 3, 4, 4, 5)  # full-range channels of an AC-3 / E-AC-3 audio coding mode
+
+
 def _dec3(d):
     """(channels of the independent substream, JOC extension, dependent substreams) of a dec3 with one independent
     substream, else None"""
@@ -141,7 +144,7 @@ def _dec3(d):
     ext = d[6 if ndep else 5:]
     if len(d) < (6 if ndep else 5) or len(ext) not in (0, 2):
         return None
-    return (2, 1, 2, 3, 3, 4, 4, 5)[d[3] >> 1 & 7] + (d[3] & 1), bool(ext and ext[0] & 1), bool(ndep)
+    return _ACMOD_CH[d[3] >> 1 & 7] + (d[3] & 1), bool(ext and ext[0] & 1), bool(ndep)
 
 
 def eac3_joc(frame: bytes) -> bool:
@@ -267,9 +270,12 @@ def entry_info(fourcc: bytes, cfgs: dict, ch: int, rate: int, bits: int = 16, he
                 if asc[0] >> 3 in (5, 29) and a[3] or asc[0] >> 3 == 2 and a[1] * 2 == rate:
                     return dict(key="heaac", ch=ch, rate=a[3] or rate, asc=asc, core=a[1])
                 if asc[0] >> 3 == 2 and rate >= 32000:  # a half-rate LC that is not at twice the core may hide implicit SBR
-                    return dict(key="aac", ch=ch, rate=rate, asc=asc)
+                    # ch: the config's own (0: a layout of its own, so the entry's). A muxer may write 2 in the entry for any
+                    # stream, and a frame encoded for another count does not decode in this track
+                    return dict(key="aac", ch=(ch, 1, 2, 3, 4, 5, 6, 8)[a[2]] if a[2] < 8 else ch, rate=rate, asc=asc)
         elif fourcc == b"ac-3" and b"dac3" in cfgs and cfgs[b"dac3"][0] >> 1 & 0x1F <= 8:
-            return dict(key="ac3", ch=ch, rate=rate)
+            d = cfgs[b"dac3"][1]  # acmod and lfeon: the stream's channels, which the entry's count need not be
+            return dict(key="ac3", ch=_ACMOD_CH[d >> 3 & 7] + (d >> 2 & 1), rate=rate)
         elif fourcc == b"ec-3" and b"dec3" in cfgs and (core := _dec3(cfgs[b"dec3"])):
             return dict(key="eac3", ch=core[0], rate=rate, joc=core[1], dep=core[2])  # ch: the independent substream's own
         elif fourcc == b"Opus" and b"dOps" in cfgs and cfgs[b"dOps"][1] == ch and cfgs[b"dOps"][10] == 0:
@@ -310,7 +316,8 @@ def pad_aac(frame: bytes, size: int):
         return None
     end = _last_set_bit(frame) - 2  # bit where END starts
     pre = int.from_bytes(frame, "big") >> (len(frame) * 8 - end)
-    for lead in range(0, 6):  # FIL_MAX-byte elements first, then one or two that land on the size
+    full = (size * 8 - end - 3) // (15 + 8 * FIL_MAX)  # as many as the gap holds (a 5.1 slot can be 4 kB over a silent frame)
+    for lead in range(full, max(0, full - 1) - 1, -1):  # FIL_MAX-byte elements, then one or two that land on the size; one fewer when under 7 bits stay
         acc, nb = pre, end
         for _ in range(lead):
             v, w = _fil(FIL_MAX)
@@ -438,8 +445,9 @@ def _inp(src, aidx, t, late):
 def silence(key, info, size):
     # Opus: CELT only. At a low rate libopus makes silence of SILK frames of 6 bytes: a slot of 3 (what digital silence takes)
     # cannot hold one, and in a CELT-only track each resets the decoder
+    br = size * 8 * info["rate"] // info["spf"]  # half of it: the frame is padded up to the size; AC-3 takes no padding, so the slot's own
     fr = encode("opus_celt" if key == "opus" else key, info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (info["rate"], {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}.get(info["ch"], "stereo"))],
-                3, max(8000, size * 8 * info["rate"] // info["spf"] // 2))
+                3, max(8000, br if key == "ac3" else br // 2))
     for f in fr:
         if (r := fit(key, f, size)) is not None:
             return r
@@ -452,12 +460,9 @@ def _br(info, size):
 
 
 @functools.lru_cache(maxsize=256)
-def _probe(ch, rate, size):
+def _probe(ch, rate, size):  # raises when the encode fails: a timeout under load is no answer to remember until the restart
     info = {"ch": ch, "rate": rate, "spf": SPF["eac3"]}
-    try:
-        fr = encode("eac3", info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (rate, {1: "mono", 2: "stereo", 6: "5.1"}.get(ch, "stereo"))], 3, _br(info, size))
-    except (sx.ToolError, OSError):
-        return False
+    fr = encode("eac3", info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (rate, {1: "mono", 2: "stereo", 6: "5.1"}.get(ch, "stereo"))], 3, _br(info, size))
     return all(len(f) == size for f in fr)
 
 
@@ -470,21 +475,25 @@ def _sxt(t):
 def _he_floor(asc, core, orate, ch):
     """bytes of the biggest frame fdkaac writes for steady noise at HE_LOW (a sample below it may not fit even at the
     rebuild's last rung: lab 2946's v2 track at 32 kbit/s overshot 180-byte slots that silence's floor let through), or None
-    when it cannot encode at all"""
+    when it cannot encode the layout at all; raises when the encode fails (not remembered: _floor asks again next time)"""
     t = _sxt(dict(asc=asc, core=core, rate=orate, ch=ch))
     info, why = sx.fdk_info(t)
     if why:
         return None
+    with tempfile.TemporaryDirectory() as d:
+        wav, aac = os.path.join(d, "s.wav"), os.path.join(d, "s.aac")
+        with sx.audio_slot():
+            sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=%d:c=pink:a=0.2:d=3" % orate,
+                          "-map", "0:a:0", "-vn", "-af", "aformat=channel_layouts=%s" % sx.FDK_LAYOUT[ch], "-c:a", "pcm_s16le",
+                          "-f", "wav", wav], timeout=60)
+            sx._bounded(sx.fdk_cmd(info["profile"], HE_LOW * ch, wav, aac), "fdkaac", 60, True)
+        # the first frames carry the SBR header and fill the bit reservoir: the floor is what the steady state needs
+        return max(len(f) for f, _k in sx.adts_frames(open(aac, "rb").read())[4:])
+
+
+def _floor(t):
     try:
-        with tempfile.TemporaryDirectory() as d:
-            wav, aac = os.path.join(d, "s.wav"), os.path.join(d, "s.aac")
-            with sx.audio_slot():
-                sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=%d:c=pink:a=0.2:d=3" % orate,
-                              "-map", "0:a:0", "-vn", "-af", "aformat=channel_layouts=%s" % sx.FDK_LAYOUT[ch], "-c:a", "pcm_s16le",
-                              "-f", "wav", wav], timeout=60)
-                sx._bounded(sx.fdk_cmd(info["profile"], HE_LOW * ch, wav, aac), "fdkaac", 60, True)
-            # the first frames carry the SBR header and fill the bit reservoir: the floor is what the steady state needs
-            return max(len(f) for f, _k in sx.adts_frames(open(aac, "rb").read())[4:])
+        return _he_floor(t["asc"], t["core"], t["rate"], t["ch"])
     except (sx.ToolError, OSError, ValueError):
         return None
 
@@ -495,20 +504,25 @@ PCM_MIN = 256  # shortcut: a PCM track cut into samples of one frame (4 bytes) s
 def provable(info, sizes) -> bool:
     """whether the rebuild can make the samples of a track at their exact size (decided at offload, so it never falls to silence):
     HE-AAC needs fdkaac to work for the layout (punch() keeps the samples under its smallest frame local); E-AC-3 needs the
-    encoder to write a frame of each size (a few frames of silence at that bitrate show it); MP3/MP2 frame sizes the encoder
-    can hit; PCM whole frames"""
+    encoder to write a frame of each size (a few frames of silence at that bitrate show it); AC-3 one frame size (its one
+    encode is at one bit rate); MP3/MP2 frame sizes the encoder can hit; PCM whole frames"""
     if info["key"] == "heaac":
-        return _he_floor(info["asc"], info["core"], info["rate"], info["ch"]) is not None
+        return _floor(info) is not None
     if info["key"] == "mp3":  # every frame size one of the bit rates' sizes (with or without the padding byte)
         return bool(sizes) and set(sizes) <= set(av._mp3_rates(3, info["rate"]))
     if info["key"] == "mp2":  # the encoder's padding pattern has to give the original's sizes from some frame on
         return bool(sizes) and av._mp2_fits(info["first"], list(sizes))
     if info["key"] == "pcm":  # whole PCM frames, and samples big enough to be worth a hash record each
         return bool(sizes) and all(z % info["fb"] == 0 and z >= PCM_MIN for z in sizes)
+    if info["key"] == "ac3":  # one frame size: a 44.1 kHz track's padding pattern or a second bit rate is missed by the one encode, and only a silent frame would fill it
+        return len(set(sizes)) == 1
     if info["key"] != "eac3":
         return True
     ss = set(sizes)
-    return 0 < len(ss) <= 4 and all(_probe(info["ch"], info["rate"], s) for s in ss)
+    try:
+        return 0 < len(ss) <= 4 and all(_probe(info["ch"], info["rate"], s) for s in ss)
+    except (sx.ToolError, OSError):
+        return False
 
 
 HE_TRIES = 40  # frames a run's end moves back at most to reach one that decodes clean
@@ -591,7 +605,7 @@ def punch(t, rd, lo, hi):
         ix = _mp3_run(t, rd, ix)
     if t["key"] != "heaac":
         return ix if provable(t, t["sizes"]) else []
-    fl = _he_floor(t["asc"], t["core"], t["rate"], t["ch"])
+    fl = _floor(t)
     if fl is None:
         return []
     runs, got = [], []
