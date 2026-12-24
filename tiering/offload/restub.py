@@ -50,6 +50,11 @@ class _Unreadable(Exception):
     """The remote answered but the bytes are not there (gone articles, short, wrong)."""
 
 
+class _Refused(_Unreadable):
+    """The remote answered with a server error (5xx), not with bytes: that says nothing of the
+    release, so the by-hand run leaves the row alone and never marks it failed for it."""
+
+
 def _is_down(e: BaseException) -> bool:
     if isinstance(e, _Down):
         return True
@@ -242,7 +247,8 @@ def _piece(reader, remote, off, n) -> bytes:
                 return b
             err: BaseException = _Unreadable(f"short read at {off} ({len(b)} of {n} bytes)")
         except Exception as e:  # noqa: BLE001 (classified below)
-            err = _Down(str(e)) if _is_down(e) else _Unreadable(f"{type(e).__name__} at {off}")
+            kind = _Refused if str(e).startswith("webdav status 5") else _Unreadable
+            err = _Down(str(e)) if _is_down(e) else kind(f"{type(e).__name__} at {off}")
         if time.monotonic() >= deadline:
             raise err
         ops._sleep(min(delay, max(0.0, deadline - time.monotonic())))
@@ -287,9 +293,11 @@ def _build_stub(reader, plan) -> None:
                 _fetch_range(reader, remote, 0, head, man["head_b3"], fd)
                 break
             except _Unreadable as e:
-                errs.append(str(e))
+                errs.append(e)
         else:
-            raise _Unreadable("; ".join(errs))
+            # a copy that only answered with a server error may still be whole: no verdict on the row
+            kind = _Refused if any(isinstance(e, _Refused) for e in errs) else _Unreadable
+            raise kind("; ".join(map(str, errs)))
         os.fsync(fd)
         os.utime(fd, ns=(man["mtime_ns"], man["mtime_ns"]))
         os.fsync(fd)
@@ -451,6 +459,10 @@ def restub(db, reader, *, apply=False, cap=None, manifest_dir=None, tierfs_mount
                     except _Down as e:
                         s["error"] = f"the remote went away ({e}); stopped, rerun to resume"
                         return s
+                    except _Refused as e:
+                        s["refused"][id] = f"the remote answered with an error, rerun later: {e}"
+                        log.warning("%s: restub: %s", id, s["refused"][id])
+                        continue
                     except _Unreadable as e:
                         reason = ("restub: head or tail cannot be read from the remote: "
                                   f"{e}")

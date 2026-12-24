@@ -233,6 +233,26 @@ def test_remote_dies_midway_is_resumable_not_failed(env):  # noqa: F811
     assert_offloaded(env)
 
 
+def test_a_server_error_on_the_reads_never_fails_the_row(env):  # noqa: F811
+    # a 5xx says nothing of the release: the row stays offloaded and a rerun rebuilds it
+    from tiering.offload import altmount
+    offloaded(env)
+    os.unlink(env.stub)
+
+    class Sick(FakeReader):
+        def read_range(self, remote_path, offset, length):
+            if length > 1:
+                raise altmount.AltMountError("webdav status 503")
+            return super().read_range(remote_path, offset, length)
+
+    s = run(env, Sick(env.data))
+    assert ID in s["refused"] and not s["failed"] and not s["error"] and not s["rebuilt"]
+    assert st.get(env.db, ID)["state"] == "offloaded" and alerts(env) == []
+    assert not os.path.lexists(env.stub) and not os.path.lexists(env.stub + restub.TMP_SUFFIX)
+    assert run(env)["rebuilt"] == [ID]
+    assert_offloaded(env)
+
+
 def test_dry_run_writes_nothing(env):  # noqa: F811
     offloaded(env)
     os.unlink(env.stub)
