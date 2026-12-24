@@ -3879,7 +3879,10 @@ def thd_restart(data, out_timing=None, lossless=None):
     """a major sync unit with every restart header's output timing (samples, wrapping) set where given, and the lossless check byte
     of the last substream with a restart header (the one a decoder compares), their checksums and each substream's trailing parity and checksum redone.
     Every length stays: a header is written over itself"""
-    subs = thd_substreams(data, data[4 + 16] >> 4)
+    try:
+        subs = thd_substreams(data, data[4 + 16] >> 4)
+    except IndexError:
+        raise ToolError("a major sync unit is cut short") from None
     out = bytearray(data)
     last = max((i for i, (a, e, _c) in enumerate(subs) if thd_has_restart(data[a:e])), default=None)
     if last is None:
@@ -4012,6 +4015,17 @@ def thd_running_check(path, run, tail):
     r = audio_run(["ffmpeg", "-nostdin", "-v", "warning", "-f", "truehd", "-i", path, "-map", "0:a:0", "-vn", "-f", "null", "-"], timeout=300)
     m = re.findall(rb"expected 00, calculated ([0-9a-f]{2})", r.stderr)
     return int(m[-1], 16) if m else 0
+
+
+def thd_seam_checks(path, before, run, after):
+    """(run, after) with the lossless check bytes a decoder holds at the two seams of a stretch of whole units that starts on a
+    major sync and ends where the original's major sync unit `after` follows: the run's first unit takes the byte that follows
+    `before` (the original's units from its last major sync to the stretch; empty: no byte to set), `after` the one that follows
+    the run. Same length, as thd_restart"""
+    if before:
+        run = [thd_restart(run[0], None, thd_running_check(path, before, [run[0]]))] + run[1:]
+    # the history matters when the run has fewer substreams than the original: the decoder compares the byte of a substream the run lacks
+    return run, thd_restart(after, None, thd_running_check(path, before, run + [after]))
 
 
 def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
@@ -6209,6 +6223,20 @@ def plan(a, rep, work):
                     raise ToolError("no video cue before the gap to read the units before it from")
                 tv = seam_voids(orig._read(nxt[0], nxt[1] - nxt[0]), nxt[0], n, first=len(post) - 1) + \
                     seam_voids(orig._read(p0, A - p0), p0, n, last=k)
+                # the donor's units carry the check bytes of their own track: set the run's first and the original's next major sync's
+                cut = len(pre) - k
+                mj = next((i for i in range(cut - 1, -1, -1) if frame_sync(t["codec"], pre[i][2])), None)
+                buf = orig._read(nxt[0], nxt[1] - nxt[0])
+                at = buf.find(post[-1][2])
+                if at >= 0 and len(post[-1][2]) > 32:
+                    try:
+                        with tempfile.TemporaryDirectory(dir=work) as td:
+                            fixed_run, fixed = thd_seam_checks(os.path.join(td, "chk.thd"), [x[2] for x in pre[mj:cut]] if mj is not None else [],
+                                                         [x[1] for x in fr], post[-1][2])
+                        fr = [(g, d_, du) for (g, _d, du), d_ in zip(fr, fixed_run)]
+                        tv += [(nxt[0] + at + i, fixed[i]) for i in range(len(fixed)) if fixed[i] != post[-1][2][i]]
+                    except ToolError as e:  # a decoder only warns of a wrong byte: the run still plays
+                        s["notes"].append("TrueHD frame copy: the check bytes at its seams stay the donor's (%s)" % e)
         except ToolError as e:
             s["strategy"] = "encode"
             s["notes"].append("frame copy not used: %s" % e)
@@ -6331,12 +6359,15 @@ def plan(a, rep, work):
         g["bits"] = bits
         out = tmp("aux_%d_%d.mkv" % (t["number"], j0))
         try:
-            timed(aux_cmd(t, idx, g["g1"] + j0 * g["d"] + off, (cnt + 2) * g["d"]) + ["-f", "matroska", out])
+            # a block after the first starts one major interval early: its first major then holds the check byte of the units before it
+            # (an encode's first major holds none, and the decoder warns at every block's start), the early units are dropped
+            lead = THD_MAJOR_UNITS if j0 else 0
+            timed(aux_cmd(t, idx, g["g1"] + (j0 - lead) * g["d"] + off, (cnt + lead + 2) * g["d"]) + ["-f", "matroska", out])
             m2, pk = read_stream(out)
             m2.f.close()
         finally:
             _rm_quiet(out)
-        us = thd_whole([x[3] for x in pk], cnt)
+        us = thd_whole([x[3] for x in pk], cnt + lead)[lead:]
         us = [truehd_retime(x, g["tm"](1 + j0 + i)) for i, x in enumerate(us)]
         for i, x in enumerate(us):
             if frame_sync(t["codec"], x):  # output timing runs on from the original's; the first major's check byte is the original's running one

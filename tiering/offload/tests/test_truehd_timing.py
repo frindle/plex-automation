@@ -1,7 +1,10 @@
 """TrueHD timing a real track has and the encoder's own does not: input timing that steps unevenly, output timing in each restart
 header. Made-up tracks only (ffmpeg's encoder writes steady ones; the unevenness is put in here)."""
 import os
+import subprocess
 import sys
+
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 from tiering.offload import stitch  # noqa: E402
@@ -68,3 +71,60 @@ def test_running_check_byte_is_the_one_the_original_stores_at_its_next_major_syn
     subs = stitch.thd_substreams(orig[b], orig[b][20] >> 4)
     stored = int.from_bytes(orig[b][subs[-1][0]:subs[-1][0] + 32], "big") >> 157 & 0xFF
     assert stitch.thd_running_check(str(tmp_path / "c.thd"), orig[a:b], [orig[b]]) == stored
+
+
+def copy_join(tmp, tag):
+    """a made-up uneven original with a lost stretch, a frame copy of another track's units into it: (orig, units before the run,
+    the run, the original's next major sync's index)"""
+    orig = uneven(original(tmp, "o" + tag, "5.1", 4))
+    don = uneven(original(tmp, "p" + tag, "5.1", 4, seed=2))
+    a = 3 * 16 + 4
+    b = next_major(orig, a + 6)
+    ms = lambda i: round(i / 1.2) / 1000  # noqa: E731
+    pre = [(ms(i), 1, orig[i], None) for i in range(a)]
+    fr, _e, per = stitch.frame_copy(pre, [(ms(i) + 1.0, 1, x, None) for i, x in enumerate(don)], 1.0, 0, 0, "A_TRUEHD",
+                                    lambda s: round(s * 1000), lambda t: t / 1000, [(ms(b), 1, orig[b], None)])
+    cut = a - sum(1 for g, _d, _du in fr if g <= pre[-1][0] + per / 2)
+    return orig, cut, [x[1] for x in fr], b
+
+
+def lossless_warnings(tmp, us):
+    """a decoder's warnings about its running check byte at a join (the tests elsewhere decode at -v error and miss them)"""
+    f = tmp / "w.thd"
+    f.write_bytes(b"".join(us))
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "warning", "-i", str(f), "-map", "0:a:0", "-f", "null", "-"], capture_output=True)
+    return [x for x in r.stderr.decode().splitlines() if "Lossless" in x]
+
+
+def test_a_frame_copy_continues_the_originals_output_timing_and_unit_count(tmp_path):
+    orig, cut, run, b = copy_join(tmp_path, "t")
+    joined = orig[:cut] + run + orig[b:]
+    assert len(joined) == len(orig)
+    outs = [(i, stitch.thd_out_timing(x)) for i, x in enumerate(joined) if major(x)]
+    assert all((o2 - o1) % 65536 == 40 * (i2 - i1) for (i1, o1), (i2, o2) in zip(outs, outs[1:]))
+    assert all(10 <= (stitch.truehd_timing(y) - stitch.truehd_timing(x)) % 65536 <= 3600 for x, y in zip(joined[cut - 2:], joined[cut - 1:b + 2]))
+
+
+def test_check_bytes_at_the_seams_of_a_frame_copy_leave_the_decoder_nothing_to_warn_of(tmp_path):
+    orig, cut, run, b = copy_join(tmp_path, "w")
+    assert orig[b][4:8] == stitch.TRUEHD_MAJOR and lossless_warnings(tmp_path, orig) == []
+    assert len(lossless_warnings(tmp_path, orig[:cut] + run + orig[b:])) == 2  # the donor's bytes: one warning at each seam
+    mj = max(i for i in range(cut) if major(orig[i]))
+    run2, after = stitch.thd_seam_checks(str(tmp_path / "c.thd"), orig[mj:cut], run, orig[b])
+    assert [len(x) for x in run2] == [len(x) for x in run] and len(after) == len(orig[b])
+    assert lossless_warnings(tmp_path, orig[:cut] + run2 + [after] + orig[b + 1:]) == []
+
+
+def test_a_block_that_starts_a_major_interval_early_holds_the_check_byte_of_the_units_before_it(tmp_path):
+    """thd_make's lead: a long gap's blocks are separate encodes; the first major of one holds no check byte unless it follows the early ones"""
+    from tiering.offload.tests.test_truehd_encode import donor, stretch
+    src, lead = donor(tmp_path, "eac3", 4), stitch.THD_MAJOR_UNITS
+    first = stretch(src, 0.0, 32, 6, 24, 6)
+    assert len(lossless_warnings(tmp_path, first + stretch(src, 32 * D, 32, 6, 24, 6))) == 1
+    assert lossless_warnings(tmp_path, first + stretch(src, (32 - lead) * D, 32 + lead, 6, 24, 6)[lead:]) == []
+
+
+def test_a_cut_short_major_sync_unit_is_a_refusal_not_a_crash():
+    for n in (5, 12, 20):
+        with pytest.raises(stitch.ToolError):
+            stitch.thd_restart(b"\0\0\0\0" + stitch.TRUEHD_MAJOR + b"\0" * (n - 8), 5)
