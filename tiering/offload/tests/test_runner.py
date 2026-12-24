@@ -1750,3 +1750,26 @@ def test_three_pre_link_demote_failures_stop_the_night(w):
     _raising_demote(w, {"r1", "r2", "r3", "r4", "r5"})
     w.run()
     assert len(w.ops("demote")) == 3 and w.runner.night["failed"]
+
+
+def test_a_rotation_reads_only_the_unread_end_of_the_old_event_file(tmp_path):
+    ev = tmp_path / "events.jsonl"
+
+    def line(id):
+        return json.dumps({"ts": 1.0, "id": id, "ev": "bad_chunk", "offset": 0}) + "\n"
+    ev.write_text(line("a"))
+    sc = runner.BadChunkScanner(str(ev))
+    assert [e["id"] for e in sc.scan()] == ["a"]
+    with open(ev, "a") as fh:
+        fh.write(line("b"))  # written after the last look, before the rotation
+    os.rename(ev, f"{ev}.1")
+    ev.write_text(line("c"))
+    assert [e["id"] for e in sc.scan()] == ["b", "c"]  # "a" was handled: not a second time
+    # a file put in its place that is not the one being read (or a first look): everything, as before
+    os.rename(f"{ev}.1", f"{ev}.2")
+    os.rename(ev, f"{ev}.1")
+    (tmp_path / "other").write_text(line("x"))
+    os.rename(f"{ev}.1", f"{ev}.3")
+    os.rename(tmp_path / "other", f"{ev}.1")
+    ev.write_text(line("d"))
+    assert [e["id"] for e in sc.scan()] == ["c", "a", "b", "x", "d"]

@@ -1259,8 +1259,15 @@ class BadChunkScanner:
             return []
         out = []
         if self.ino != s.st_ino or s.st_size < self.pos:
-            for i in (3, 2, 1):
-                out += self._read(f"{self.path}.{i}", 0)[0]
+            try:  # one rotation since the last look: `.1` is the file this was reading
+                same = self.ino is not None and os.stat(f"{self.path}.1").st_ino == self.ino
+            except OSError:
+                same = False
+            if same:  # only its unread end: the rest was handled, and 64 MiB files are not read again
+                out += self._read(f"{self.path}.1", self.pos)[0]
+            else:
+                for i in (3, 2, 1):
+                    out += self._read(f"{self.path}.{i}", 0)[0]
             self.ino, self.pos = s.st_ino, 0
         ev, self.pos = self._read(self.path, self.pos)
         return out + ev
