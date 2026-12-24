@@ -311,7 +311,7 @@ def pad_aac(frame: bytes, size: int):
     end = _last_set_bit(frame) - 2  # bit where END starts
     pre = int.from_bytes(frame, "big") >> (len(frame) * 8 - end)
     full = (size * 8 - end - 3) // (15 + 8 * FIL_MAX)  # as many as the gap holds (a 5.1 slot can be 4 kB over a silent frame)
-    for lead in range(max(0, full - 1), full + 1):  # FIL_MAX-byte elements first, then one or two that land on the size
+    for lead in range(full, max(0, full - 1) - 1, -1):  # FIL_MAX-byte elements, then one or two that land on the size; one fewer when under 7 bits stay
         acc, nb = pre, end
         for _ in range(lead):
             v, w = _fil(FIL_MAX)
