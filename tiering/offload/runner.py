@@ -3358,7 +3358,8 @@ class Runner:
 
     def _orphan_nzbs(self, db, row):
         """Remove the row's archived NZBs (nzb_path, nzb_path2, twin_nzb_path): only regular files
-        directly in the NZB archive, and never one another row still names."""
+        directly in the NZB archive, and never one another row still names, its backup list included
+        (archives are content-addressed: two rows of one title share the file of the same release)."""
         nzb_dir = self.cfg.nzb_dir or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "nzb")
         nzb_dir = os.path.normpath(nzb_dir)
         cols = ("nzb_path", "nzb_path2", "twin_nzb_path")
@@ -3369,6 +3370,7 @@ class Runner:
         for r in self.state.list_files(db):
             if r.get("id") != row.get("id"):
                 others.update(os.path.normpath(r[c]) for c in cols if r.get(c))
+                others.update(os.path.normpath(p) for p in backups.paths(db, r, self.state))
         from . import newznab
         for p in mine:
             p = os.path.normpath(p)
