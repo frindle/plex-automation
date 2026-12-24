@@ -105,6 +105,12 @@ def test_fit_for_ac3_wants_the_exact_size():
     assert ma.fit("ac3", b"x" * 10, 10) == b"x" * 10 and ma.fit("ac3", b"x" * 10, 11) is None
 
 
+def test_a_silent_ac3_frame_is_made_at_the_slots_own_bit_rate():
+    # 384 kb/s at 48 kHz; both frame sizes of 192 kb/s at 44.1 kHz (the encoder takes the nearest AC-3 rate)
+    for ch, rate, size in ((6, 48000, 1536), (2, 44100, 834), (2, 44100, 836)):
+        assert len(ma.silence("ac3", dict(ch=ch, rate=rate, spf=1536), size)) == size
+
+
 def test_entry_info_takes_only_what_can_be_made_again():
     asc = bytes([0x11, 0x90])  # AAC-LC (2), 48 kHz, stereo
     esds = bytes(4) + bytes([3, 25, 0, 1, 0, 4, 17, 0x40, 0x15] + [0] * 11 + [5, 2]) + asc

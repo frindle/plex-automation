@@ -422,8 +422,9 @@ def _inp(src, aidx, t, late):
 
 
 def silence(key, info, size):
+    br = size * 8 * info["rate"] // info["spf"]  # half of it: the frame is padded up to the size; AC-3 takes no padding, so the slot's own
     fr = encode(key, info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (info["rate"], {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}.get(info["ch"], "stereo"))],
-                3, max(8000, size * 8 * info["rate"] // info["spf"] // 2))
+                3, max(8000, br if key == "ac3" else br // 2))
     for f in fr:
         if (r := fit(key, f, size)) is not None:
             return r
