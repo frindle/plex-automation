@@ -3877,18 +3877,21 @@ def thd_restart_checksum(b, bits):
 
 def thd_restart(data, out_timing=None, lossless=None):
     """a major sync unit with every restart header's output timing (samples, wrapping) set where given, and the lossless check byte
-    of the last substream (the one a decoder compares), their checksums and each substream's trailing parity and checksum redone.
+    of the last substream with a restart header (the one a decoder compares), their checksums and each substream's trailing parity and checksum redone.
     Every length stays: a header is written over itself"""
     subs = thd_substreams(data, data[4 + 16] >> 4)
     out = bytearray(data)
+    last = max((i for i, (a, e, _c) in enumerate(subs) if thd_has_restart(data[a:e])), default=None)
+    if last is None:
+        raise ToolError("a major sync unit has no restart header")
     for i, (a, e, chk) in enumerate(subs):
         s = bytearray(data[a:e])
         if not thd_has_restart(s):
-            raise ToolError("a major sync unit's substream has no restart header")
+            continue  # an Atmos object substream opens with sync 0x31ec: its layout is no decoder's here, it stays as it is
         v = int.from_bytes(s[:32], "big")
         if out_timing is not None:
             v = v & ~(0xFFFF << 224) | (out_timing & 0xFFFF) << 224
-        if lossless is not None and i == len(subs) - 1:
+        if lossless is not None and i == last:
             v = v & ~(0xFF << 157) | lossless << 157
         k = 115 + 6 * ((v >> 212 & 15) + 1)  # the bit of the header's checksum: after the channel assignments
         v = v & ~(0xFF << 256 - k - 8) | thd_restart_checksum(v.to_bytes(32, "big"), k - 2) << 256 - k - 8
@@ -4006,7 +4009,7 @@ def thd_running_check(path, run, tail):
     us[-1] = thd_restart(us[-1], None, 0)
     with open(path, "wb") as f:
         f.write(b"".join(run) + b"".join(us))
-    r = audio_run(["ffmpeg", "-nostdin", "-v", "warning", "-i", path, "-map", "0:a:0", "-vn", "-f", "null", "-"], timeout=300)
+    r = audio_run(["ffmpeg", "-nostdin", "-v", "warning", "-f", "truehd", "-i", path, "-map", "0:a:0", "-vn", "-f", "null", "-"], timeout=300)
     m = re.findall(rb"expected 00, calculated ([0-9a-f]{2})", r.stderr)
     return int(m[-1], 16) if m else 0
 
@@ -6401,6 +6404,16 @@ def plan(a, rep, work):
             us, bits = thd_fit(lambda b: thd_make(t, idx, 0, N, b), per_unit * N if per_unit else None)
             for j, x in enumerate(us):
                 aux.append((n, tk(g["g1"] + j * d), x, tk(d)))
+            # the original's major sync after the stretch carries the check byte of the samples it had before: set it to ours, in place
+            buf = orig._read(nxt[0], nxt[1] - nxt[0])
+            at = buf.find(post[-1][2])
+            if at >= 0 and len(post[-1][2]) > 32:
+                try:
+                    with tempfile.TemporaryDirectory(dir=work) as td:
+                        fixed = thd_restart(post[-1][2], None, thd_running_check(os.path.join(td, "chk.thd"), [], us + [post[-1][2]]))
+                    tvoids.extend((nxt[0] + at + k, fixed[k]) for k in range(len(fixed)) if fixed[k] != post[-1][2][k])
+                except ToolError as e:  # a decoder only warns of the wrong byte: the stretch still plays
+                    s["notes"].append("TrueHD: the original's next major sync keeps its check byte (%s)" % e)
         lo_, hi_ = tk(g["g1"]), tk(g["g1"] + (N - 1) * d) + 1
         lay[n] = (min(lo_n, lo_), max(hi_n, hi_), (lay.get(n) or (0, 0, ivt))[2])
         tvoids.extend(tv)

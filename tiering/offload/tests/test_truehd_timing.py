@@ -59,3 +59,12 @@ def test_a_donor_copied_into_the_gap_takes_the_originals_timing(tmp_path):
     got = [stitch.thd_restart(x, om(1 + i)) if major(x) else x for i, x in enumerate(got)]
     assert [stitch.truehd_timing(x) for x in got] == [tm(1 + i) for i in range(b - a)]
     assert all(stitch.thd_out_timing(x) == om(1 + i) for i, x in enumerate(got) if major(x))
+
+
+def test_running_check_byte_is_the_one_the_original_stores_at_its_next_major_sync(tmp_path):
+    orig = original(tmp_path, "k", "5.1", 4)
+    ms = [i for i, x in enumerate(orig) if major(x)]
+    a, b = ms[1], ms[2]
+    subs = stitch.thd_substreams(orig[b], orig[b][20] >> 4)
+    stored = int.from_bytes(orig[b][subs[-1][0]:subs[-1][0] + 32], "big") >> 157 & 0xFF
+    assert stitch.thd_running_check(str(tmp_path / "c.thd"), orig[a:b], [orig[b]]) == stored
