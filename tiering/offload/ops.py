@@ -474,8 +474,36 @@ def _b3_range(path, offset: int, length: int, h=None, undo=None) -> str:
     return h.hexdigest()
 
 
-def _stitch_problem(stub, row, mpath, cpath, spans, undo, edges) -> str:
-    """"" when every byte of a stitched stub outside its rebuilt stretches is the original's,
+def _hash_ranges(path, ranges, undo, stop=None):
+    """One read of the whole file: its sha256, and {(lo, hi): the blake3 digest of [lo, hi) with the
+    undo bytes put back, None when the file ends before hi}. `ranges`: sorted, not overlapping."""
+    sha, out, pos = hashlib.sha256(), {}, 0
+    with open(path, "rb") as f:
+        def to(end, h=None):  # False when the file ends first; None: on to the end of the file
+            nonlocal pos
+            while end is None or pos < end:
+                if stop is not None and stop():
+                    raise Stopping()
+                b = f.read(CHUNK if end is None else min(CHUNK, end - pos))
+                if not b:
+                    return False
+                sha.update(b)
+                if h is not None:
+                    h.update(livestitch.put_back(b, pos, undo) if undo else b)
+                pos += len(b)
+            return True
+        for lo, hi in ranges:
+            h = blake3.blake3()
+            # an empty range is never short, as in _b3_range
+            out[lo, hi] = h.digest() if lo == hi or (pos <= lo < hi and to(lo) and to(hi, h)) else None
+        to(None)
+    return sha.hexdigest(), out
+
+
+def _sha256_stitched(stub, row, mpath, cpath, spans, undo, edges, stop=None) -> tuple:
+    """(the stub's sha256, why) from ONE read of the file: a second whole read for the check was
+    half of the silent wait after a stitched fill. why is "" when the hash is the row's, or when
+    every byte of a stitched stub outside its rebuilt stretches is the original's,
     with the original bytes put back under the patches: the ends hash to the manifest's, every
     chunk no stretch touches to the chunk list, and the bytes beside a stretch in a chunk it
     touches to the hash its rebuild kept (`edges`: {(lo, hi): blake3 hex}). Else what differs."""
@@ -485,33 +513,46 @@ def _stitch_problem(stub, row, mpath, cpath, spans, undo, edges) -> str:
         with open(cpath, "rb") as f:
             blob = f.read()
     except (OSError, ValueError) as e:
-        return f"manifest or chunk list unreadable: {e}"
+        return _sha256_file(stub, stop), f"manifest or chunk list unreadable: {e}"
     cs = int(man.get("chunk_size") or 0)
     if cs <= 0 or blake3.blake3(blob).hexdigest() != man.get("chunks_b3"):
-        return "chunk list does not match the manifest"
+        return _sha256_file(stub, stop), "chunk list does not match the manifest"
+    want = []  # the ranges the check asks for: a first walk that takes every one as matching
+    _stitch_problem(row, man, cs, blob, spans, edges, lambda lo, hi, *_: want.append((lo, hi)) or True)
+    got, b3 = _hash_ranges(stub, sorted(set(want)), sorted(undo), stop)
+    if got == row["sha256"]:  # the hash the row keeps: nothing to judge
+        return got, ""
+
+    def same(lo, hi, digest, short_ok=False):
+        d = b3[lo, hi]
+        if d is None and not short_ok:
+            raise OpsError(f"{stub}: short read hashing range")
+        return d is not None and d.hex() == digest
+    return got, _stitch_problem(row, man, cs, blob, spans, edges, same)
+
+
+def _stitch_problem(row, man, cs, blob, spans, edges, same) -> str:
+    """_sha256_stitched's check. `same(lo, hi, blake3 hex, short_ok=False)`: do the bytes [lo, hi),
+    the original ones put back under the patches, hash to that."""
     size, hl, tl = row["size"], row["head_len"], row["tail_len"]
-    undo = sorted(undo)
-    if _b3_range(stub, 0, hl, undo=undo) != man.get("head_b3"):
+    if not same(0, hl, man.get("head_b3")):
         return "head differs from the original"
-    if _b3_range(stub, size - tl, tl, undo=undo) != man.get("tail_b3"):
+    if not same(size - tl, size, man.get("tail_b3")):
         return "tail differs from the original"
-    with open(stub, "rb") as f:
-        for k in range(len(blob) // 32):
-            lo = hl + k * cs
-            hi = min(lo + cs, size - tl)
-            near = [(a, b) for a, b in spans if lo < b and a < hi]
-            if len(near) > 1:
-                return f"chunk at {lo} holds bytes of two stretches"
-            if near:  # the stretch has no original to compare with; the bytes beside it do
-                a, b = near[0]
-                for p, q in ((lo, min(hi, a)), (max(lo, b), hi)):
-                    if p < q and _b3_range(stub, p, q - p, undo=undo) != edges.get((p, q)):
-                        return f"bytes at {p} beside a stretch differ from the original"
-                continue
-            f.seek(lo)
-            data = f.read(hi - lo)
-            if len(data) != hi - lo or blake3.blake3(livestitch.put_back(data, lo, undo)).digest() != blob[32 * k:32 * k + 32]:
-                return f"chunk at {lo} differs from the original"
+    for k in range(len(blob) // 32):
+        lo = hl + k * cs
+        hi = min(lo + cs, size - tl)
+        near = [(a, b) for a, b in spans if lo < b and a < hi]
+        if len(near) > 1:
+            return f"chunk at {lo} holds bytes of two stretches"
+        if near:  # the stretch has no original to compare with; the bytes beside it do
+            a, b = near[0]
+            for p, q in ((lo, min(hi, a)), (max(lo, b), hi)):
+                if p < q and not same(p, q, edges.get((p, q))):
+                    return f"bytes at {p} beside a stretch differ from the original"
+            continue
+        if not same(lo, hi, blob[32 * k:32 * k + 32].hex(), True):  # a short chunk differs, as before
+            return f"chunk at {lo} differs from the original"
     return ""
 
 
@@ -1937,10 +1978,11 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
 
     # ---- step 2: whole-file sha256
     if step < 2:
-        got = _sha256_file(stub, stop)
-        spans = livestitch.applied(stub, id) if got != row["sha256"] else []
-        why = (_stitch_problem(stub, row, mpath, cpath, spans, livestitch.undo(stub, id),
-                               livestitch.edges(stub, id)) if spans else "")
+        spans = livestitch.applied(stub, id)  # final here: the fill closed its rebuild
+        got, why = (_sha256_stitched(stub, row, mpath, cpath, spans, livestitch.undo(stub, id),
+                                     livestitch.edges(stub, id), stop) if spans else (_sha256_file(stub, stop), ""))
+        if got == row["sha256"]:
+            spans, why = [], ""
         if got != row["sha256"] and (not spans or why) and not ends_checked and not swapped:  # a stitch's own end edits are in undo
             # the up-front ends check was deferred (a player waited): damaged ends are repaired
             # and the middle filled again, once per call
