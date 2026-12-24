@@ -5,6 +5,7 @@ state() None: no checkpoints, nothing resumes."""
 import ctypes
 import ctypes.util
 import hashlib
+import sys
 
 _L = None
 
@@ -60,7 +61,9 @@ def _ok():
 
 def new(state=None):
     """A SHA-256 (restored from `state` bytes when given); None if it cannot be restored."""
-    if _L is None or (state is not None and len(state) != 112):
+    if _L is None or (state is not None and (
+            len(state) != 112 or int.from_bytes(state[104:108], sys.byteorder) >= 64)):
+        # 104: `num`, the bytes held of a 64-byte block; past it libcrypto copies out of bounds
         return None if state is not None else _Plain()
     return _Sha(state)
 

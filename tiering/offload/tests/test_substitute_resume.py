@@ -1,6 +1,7 @@
 """A swap's whole-file proof read keeps a checkpoint, so a rollback does not restart it at byte 0."""
 import hashlib
 import os
+import sys
 import threading
 
 import pytest  # noqa: F401
@@ -115,3 +116,15 @@ def test_the_ctypes_sha_matches_hashlib_and_restores():
     assert b.hexdigest() == hashlib.sha256(b"x" * 1000 + b"y" * 77).hexdigest()
     assert a.hexdigest() == hashlib.sha256(b"x" * 1000).hexdigest()
     assert s.new(b"short") is None
+
+
+def test_a_saved_state_whose_block_count_is_out_of_range_is_not_restored():
+    from offload import sha256resume as s
+    if s._L is None:
+        pytest.skip("no usable libcrypto here")
+    a = s.new()
+    a.update(b"x" * 1000)
+    bad = bytearray(a.state())
+    bad[104:108] = (200).to_bytes(4, sys.byteorder)  # a damaged checkpoint: the next update would copy out of bounds
+    assert s.new(bytes(bad)) is None  # no checkpoint: the callers hash again from the start
+    assert s.new(a.state()).hexdigest() == hashlib.sha256(b"x" * 1000).hexdigest()
