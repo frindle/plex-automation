@@ -2971,6 +2971,12 @@ def test_an_mkv_with_parameter_sets_only_in_band_gets_them_from_its_first_keyfra
         assert st.parse_cp(vt["codec"], st.stretch_ps(m, vt, 1, key2)["private"])["nals"] == [_VPS, sps2, _PPS]
         with pytest.raises(st.OrigRefuse, match="parameter sets change"):
             st.stretch_ps(m, vt, 1, au)
+        # the same sets in another order, or only some of them again, change nothing: no refusal
+        for sets in ([_PPS, sps2, _VPS], [_PPS], []):
+            got = st.stretch_ps(m, vt, 1, st.length_prefixed(sets + [_IDR], 4))
+            assert st.parse_cp(vt["codec"], got["private"])["nals"] == [_VPS, sps2, _PPS]
+        with pytest.raises(st.OrigRefuse, match="parameter sets change"):  # one of them with other bytes still does
+            st.stretch_ps(m, vt, 1, st.length_prefixed([_SPS, _IDR], 4))
     finally:
         m.f.close()
 

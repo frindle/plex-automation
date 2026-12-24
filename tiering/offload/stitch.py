@@ -1076,7 +1076,7 @@ def stretch_ps(m, vt, before, after_data):
     now = inband_sets(codec, n, m.first_key(before, vt.get("number"))) or parse_cp(codec, vt["private"])["nals"]
     end = inband_sets(codec, n, after_data)
     # shortcut: a change between two keyframes inside the stretch is not seen (its data is lost)
-    if end and end != now:
+    if not set(end) <= set(now):  # the same sets in another order, or only some of them again, are no change
         raise OrigRefuse("its parameter sets change at the keyframe that ends the stretch")
     return dict(vt, private=cp_with_sets(codec, vt["private"], now))
 
