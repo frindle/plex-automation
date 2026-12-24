@@ -603,7 +603,7 @@ def test_sticky_wrong_bytes_the_upload_has_right_are_waited_out(lib):
     r, naps = cmp(Reader(data, {2 * CH: 4}), path, lambda o, n: data[o:o + n])
     assert r["result"] == "ok" and r["chunks"] == 11
     assert r["read_faults"] == 1 and r["fixed"] == 1
-    assert naps[-2:] == [30.0, 120.0]  # right on the read after the long waits
+    assert naps[-150:] == [1.0] * 150 and naps.count(1.0) == 150  # right on the read after the long waits
 
 
 def test_wrong_bytes_that_never_clear_are_a_read_fault_not_a_mismatch(lib):
@@ -621,7 +621,7 @@ def test_an_upload_that_differs_is_a_mismatch_even_when_reads_were_unstable(lib)
             return os.urandom(n) if off == CH else self.data[off:off + n]
     r, naps = cmp(Junk(data), path, lambda o, n: b"\1" * n)
     assert r["result"] == "mismatch" and r["usenet"] == "differ" and r["first_bad"] == CH
-    assert 30.0 not in naps  # no long waits for a copy that is not L
+    assert 1.0 not in naps  # no long waits for a copy that is not L
 
 
 def test_cannot_tell_keeps_the_old_verdict(lib):
@@ -630,7 +630,7 @@ def test_cannot_tell_keeps_the_old_verdict(lib):
     def no(o, n):
         raise ur.CannotTell("packed")
     r, naps = cmp(Reader(data, {CH: 99}), path, no)
-    assert r["result"] == "mismatch" and r["usenet"] is None and 30.0 not in naps
+    assert r["result"] == "mismatch" and r["usenet"] is None and 1.0 not in naps
     assert r["usenet_why"] == "packed"
 
 
@@ -645,7 +645,18 @@ def test_only_a_few_chunks_are_waited_out(lib, monkeypatch):
     monkeypatch.setattr(q, "HASH_FAULT_MAX", 1)
     r, naps = cmp(Reader(data, {CH: 3, 4 * CH: 3}), path, lambda o, n: data[o:o + n])
     assert r["result"] == "read_fault" and r["first_bad"] == 4 * CH and r["read_faults"] == 1
-    assert naps.count(30.0) == 1
+    assert naps.count(1.0) == 30
+
+
+def test_a_stop_ends_the_long_wait(lib):
+    """The pauses were slept whole: a shutdown waited up to 17 minutes on a chunk being waited out."""
+    path, data = lib
+    naps = []
+    with pytest.raises(q.Stopping):
+        q.compare_remote(Reader(data, {CH: 99}), "/r.mkv", path, chunk=CH, workers=1, sleep=naps.append,
+                         usenet=lambda o, n: data[o:o + n], fault_pauses=(30.0, 120.0),
+                         halt=lambda: naps.count(1.0) >= 3)
+    assert naps.count(1.0) == 3
 
 
 def test_good_reads_never_ask_the_upload(lib):

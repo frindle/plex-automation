@@ -51,6 +51,13 @@ def test_dropping_the_el_mapping_keeps_the_rest_and_redoes_the_crc(src):
     assert dvrpu.drop_el(b"\x7c\x01\x19" + bytes(30)) is None
 
 
+def test_an_rpu_that_ends_inside_its_dm_section_cannot_be_rewritten():
+    """drop_el raised ValueError there; None is what it promises and what its callers in stitch turn into a refusal."""
+    h = dvrpu.parse_rpu(MEL)
+    cut = h["rbsp"][:(h["dm_pos"] + 7) // 8 + 2]
+    assert dvrpu.drop_el(MEL[:2] + dvrpu.escape(b"\x19" + cut)) is None
+
+
 def test_escape_and_unescape_are_inverses():
     raw = b"\x01\x00\x00\x01\x00\x00\x00\x02\x00\x00\x04\x00\x00"
     assert dvrpu.unescape(dvrpu.escape(raw)) == raw and b"\0\0\1" not in dvrpu.escape(raw)

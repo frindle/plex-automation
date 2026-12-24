@@ -172,9 +172,12 @@ def drop_el(nal: bytes):
     # the DM section (scene refresh, matrices) is bits, then its extension blocks are byte aligned: find where
     g = Bits(r)
     g.p = h["dm_pos"]
-    g.ue(), g.ue(), g.ue()
-    g.p += 9 * 16 + 3 * 32 + 9 * 16 + 3 * 16 + 32 + 5 + 2 + 2 + 2 + 12 + 12 + 10
-    g.ue()
+    try:
+        g.ue(), g.ue(), g.ue()
+        g.p += 9 * 16 + 3 * 32 + 9 * 16 + 3 * 16 + 32 + 5 + 2 + 2 + 2 + 12 + 12 + 10
+        g.ue()
+    except ValueError:  # it ends inside the DM section
+        return None
     tail_from = (g.p + 7) // 8  # first byte after the alignment
     end = len(r) - 5 if r[-1] == 0x80 else None
     if end is None or end < tail_from:

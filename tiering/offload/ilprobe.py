@@ -28,18 +28,21 @@ def hevc_pic_struct(nal: bytes):
     if (nal[0] >> 1) & 0x3F != 39:
         return None
     b, i = st._unesc(nal[2:]), 0
-    while i + 2 < len(b):
-        t = 0
-        while b[i] == 0xFF:
-            t, i = t + 255, i + 1
-        t, i = t + b[i], i + 1
-        n = 0
-        while b[i] == 0xFF:
-            n, i = n + 255, i + 1
-        n, i = n + b[i], i + 1
-        if t == 1:
-            return b[i] >> 4
-        i += n
+    try:
+        while i + 2 < len(b):
+            t = 0
+            while b[i] == 0xFF:
+                t, i = t + 255, i + 1
+            t, i = t + b[i], i + 1
+            n = 0
+            while b[i] == 0xFF:
+                n, i = n + 255, i + 1
+            n, i = n + b[i], i + 1
+            if t == 1:
+                return b[i] >> 4
+            i += n
+    except IndexError:  # cut short: this NAL says nothing, the sample's other pictures still count
+        pass
     return None
 
 

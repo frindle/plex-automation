@@ -81,12 +81,17 @@ def prepare(env, log, devices="/proc/devices", dev="/dev", lib_dir=GPU_LIB_DIR, 
         log(f"gpu: nvidia-uvm's major is {want} but the container may use {have or 'none'}: set "
             f"TIERING_NVIDIA_UVM_MAJOR={want} in .env and recreate tiering; encodes run on the CPU")
         ok = False
-    os.makedirs(lib_dir, exist_ok=True)
-    for f in os.listdir(lib_dir):  # links to a driver version the host no longer has
-        if not os.path.exists(os.path.join(lib_dir, f)):
-            os.unlink(os.path.join(lib_dir, f))
+    try:
+        os.makedirs(lib_dir, exist_ok=True)
+        for f in os.listdir(lib_dir):  # links to a driver version the host no longer has
+            if not os.path.exists(os.path.join(lib_dir, f)):
+                os.unlink(os.path.join(lib_dir, f))
+        names = sorted(os.listdir(src))
+    except OSError as e:  # not fatal either: livestitch calls this, with no try, before a rebuild's encoder probe
+        log(f"gpu: cannot set up {lib_dir} ({e.strerror}); encodes run on the CPU")
+        return False
     n = 0
-    for f in sorted(os.listdir(src)):
+    for f in names:
         if not f.startswith(LIB_PREFIXES):
             continue
         link = os.path.join(lib_dir, f)

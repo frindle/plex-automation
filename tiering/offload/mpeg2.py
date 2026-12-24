@@ -54,7 +54,7 @@ def seq_at(d: bytes, p: int) -> dict:
             at += 1
     f["mats"] = tuple(mats)
     for q, c in _codes(d[p + 4:]):
-        if c == EXT and d[p + 4 + q + 4] >> 4 == 1 and len(d) >= p + 4 + q + 10:
+        if c == EXT and len(d) >= p + 4 + q + 10 and d[p + 4 + q + 4] >> 4 == 1:
             e = (p + 4 + q + 4) * 8
             f.update(ext=(e - 0) // 8, pl=_bits(d, e + 4, 8), prog=_bits(d, e + 12, 1), chroma=_bits(d, e + 13, 2),
                      frn=_bits(d, e + 41, 2), frd=_bits(d, e + 43, 5))
@@ -140,7 +140,7 @@ def stretch(orig, vcues, vtn, A, after, target, back=4):
                   for tr, t, _k, d, _du in bl if tr == vtn and t < target[0])
     nxt = sorted((t, d) for t, d in after if t > target[-1])
     fl = cadence([flags(d) for _t, d in hist], [flags(d) for _t, d in nxt[:12]], len(target))
-    if not INTERLACED and any(not x[2] for x in fl + [flags(d) for _t, d in hist]):
+    if not INTERLACED and any(x is not None and not x[2] for x in fl + [flags(d) for _t, d in hist]):  # None: older than cadence read
         raise sx.OrigRefuse("interlaced MPEG-2 (frames with progressive_frame 0): patched frame pictures are not proved to play")
     return {"flag_of": dict(zip(target, fl)), "bseq": bool(after) and bool(seq_header(after[0][1])),
             "cc": any(b"\x00\x00\x01\xb2GA94" in d for _t, d in hist)}

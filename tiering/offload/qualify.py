@@ -149,13 +149,15 @@ def resolution_floor(src_res: int) -> int:
 SRC_PROBE_LEN = 8 * 1024 * 1024  # = substitute.PROBE_LEN: the head probed for the picture class
 
 
+PROBE_RETRY_S = 600.0  # a probe that could not run (a busy share, a timeout) is tried again after this long
+_probe_failed: dict = {}  # (path, size, mtime_ns) -> time.monotonic() of such a probe
+
+
 @lru_cache(maxsize=4096)
 def _probe_res(path: str, size: int, mtime_ns: int) -> int:
-    try:
-        with open(path, "rb") as f:
-            return int(probe_mod.probe_bytes(f.read(SRC_PROBE_LEN)).get("res") or 0)
-    except Exception:
-        return 0
+    """Raises when the head could not be read or probed: that is no answer, and lru_cache keeps none."""
+    with open(path, "rb") as f:
+        return int(probe_mod.probe_bytes(f.read(SRC_PROBE_LEN)).get("res") or 0)
 
 
 def source_resolution(row: dict) -> int:
@@ -173,7 +175,13 @@ def source_resolution(row: dict) -> int:
             st = os.stat(lp)
         except OSError:
             return 0
-        return _probe_res(str(lp), st.st_size, st.st_mtime_ns)
+        key = (str(lp), st.st_size, st.st_mtime_ns)
+        if time.monotonic() - _probe_failed.get(key, -PROBE_RETRY_S) < PROBE_RETRY_S:
+            return 0
+        try:
+            return _probe_res(*key)
+        except Exception:  # unknown for now, not for the life of the process: an SD file would keep a 1080p floor
+            _probe_failed[key] = time.monotonic()
     return 0
 
 
@@ -486,11 +494,13 @@ def stat_sample(raw: bytes, providers, tmp_dir: str, dead: dict | None = None,
     """``stat_status`` on n of the NZB's articles taken at random, for a live pick: every article
     of a 70 GB file takes minutes per provider, and a viewer waits. A loss spread over the file
     shows in the sample; a short run of lost articles may not, and then the rebuild's read of it
-    fails as any other read would. ``providers`` are ``nntp_stat.Checker``s (``check_ids``)."""
-    dead = {} if dead is None else dead
-    os.makedirs(tmp_dir, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".stat-", suffix=".nzb")
-    try:
+    fails as any other read would. ``providers`` are ``nntp_stat.Checker``s (``check_ids``).
+    ``dead`` is not used: the caller keeps one for a whole promote, and a provider that refused one
+    login (a full connection table answers like a bad password) is asked again at the next pick."""
+    tmp = None
+    try:  # the temp file is made in here too: a full or read-only disk is "unchecked", not an error
+        os.makedirs(tmp_dir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".stat-", suffix=".nzb")
         with os.fdopen(fd, "wb") as f:
             f.write(raw)
         ids = list(iter_nzb_ids(tmp))
@@ -500,24 +510,20 @@ def stat_sample(raw: bytes, providers, tmp_dir: str, dead: dict | None = None,
         return "unchecked"
     finally:
         try:
-            os.unlink(tmp)
+            if tmp:
+                os.unlink(tmp)
         except OSError:
             pass
     if not ids:
         return "missing"
-    # every step-th id from a random start: any run of `step` or more lost articles is always hit
-    step = max(1, len(ids) // n)
-    pick = ids if len(ids) <= n else ids[random.randrange(step)::step][:n]
+    # n ids evenly spaced over the whole list from a random start, the last articles included: any
+    # run of len/n (rounded up) or more lost articles is always hit
+    off = random.randrange(len(ids))
+    pick = ids if len(ids) <= n else [ids[(i * len(ids) + off) // n] for i in range(n)]
     for label, fn in providers:
-        if label in dead:
-            return "unchecked"
         try:
             out = fn.check_ids(pick)
-        except NntpUnavailable as e:
-            if e.kind in _SOFT:
-                dead[label] = e.kind
-            return "unchecked"
-        except Exception:  # noqa: BLE001  # any other fault: not asked
+        except Exception:  # noqa: BLE001  # it cannot be asked now, or any other fault: not asked
             return "unchecked"
         if out["total"] == 0 or out["missing"]:
             return "missing"
@@ -865,13 +871,13 @@ def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, 
         if nzb_problem(raw, size):
             _strike(indexers, rel)
             continue
+        path = None  # bound before verify, which can raise too: the handler below drops it
         try:
             v = verify(raw)
             if v is None:
                 break  # a provider could not be asked: more tries would not help
             if not v:
                 continue
-            path = None
             path = importer.import_nzb(raw, name, want_size=size)
             if reader.size(path) != size or not _same_samples(reader, path, lib_path, size):
                 _drop_import(importer, path, uses_path)
@@ -1361,9 +1367,13 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
             if len(faults) > HASH_FAULT_MAX:
                 return False
         for pause in fault_pauses:
+            while pause > 0 and not stop.is_set():  # a second at a time: a stop does not wait out minutes
+                if halt is not None and halt():
+                    raise Stopping()
+                sleep(min(1.0, pause))
+                pause -= 1.0
             if stop.is_set():
                 return False
-            sleep(pause)
             done[0] += 1
             try:
                 got = reader.read_range(remote_path, off, n)
@@ -1557,15 +1567,19 @@ def qualify(row: dict, *, reader, importer, indexers, stat_primary, stat_seconda
     noted: list = []
     laps: list = [("start", time.monotonic())]
     subs: dict = {}
+    fields: dict = {}
     try:
         res = _qualify(row, noted, laps=laps, subs=subs, reader=reader, importer=importer, indexers=indexers,
                        stat_primary=stat_primary, stat_secondary=stat_secondary,
                        archive_dir=archive_dir, clock=clock, reads=reads, uses_path=uses_path,
-                       par2=par2, full_read=full_read, stop=stop)
+                       par2=par2, full_read=full_read, stop=stop, fields=fields)
         if not res.ok:  # fields["remote_path"] is only set once our own import succeeded
             _drop_import(importer, res.fields.get("remote_path"), uses_path)
         _log_timings(row, res, laps, subs)
         return res
+    except Exception:  # the row is not offloaded: its import is not left in AltMount either
+        _drop_import(importer, fields.get("remote_path"), uses_path)
+        raise
     finally:
         if not noted:
             fn = getattr(indexers, "note_attempt", None)
@@ -1610,8 +1624,8 @@ def _drop_import(importer, remote, uses_path) -> None:
 def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, stat_primary,
              stat_secondary, archive_dir: str, clock=time.time, reads=None,
              uses_path=None, par2: bool = True, full_read: bool = True,
-             subs: dict | None = None, stop=None) -> QualifyResult:
-    fields: dict = {}
+             subs: dict | None = None, stop=None, fields: dict | None = None) -> QualifyResult:
+    fields = {} if fields is None else fields
     steps: dict = {}
     name = release_name_of(row)
 
@@ -1794,19 +1808,22 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     try:
         if nzb_path and os.path.exists(nzb_path):
             nzb_bytes = read_archived(nzb_path)
-            note_attempt("reset")  # it has an NZB: nothing of the row's is failing here
             steps["nzb"] = {"ok": True, "reused": True}
             if (res := bad_nzb(nzb_bytes)) is not None:
                 return res
             # a stored NZB gets our own STAT before AltMount too: an upload gone from the
-            # primary is not sent (step 4 would refuse it anyway, after the import and the read)
-            if (gone := missing_twice(nzb_bytes)) is not None:
-                return fail("stat_primary", "missing_segments_primary", before_import=True,
-                            total=gone["total"], missing=gone["missing"])
-        else:
+            # primary is not sent (step 4 would refuse it anyway, after the import and the read).
+            # It is struck by content and another upload is searched below, as for a row with no
+            # NZB: the row answered missing_segments_primary every night for ever on its old one
+            if gone_nzb(nzb_bytes, None):
+                nzb_bytes = None
+            else:
+                note_attempt("reset")  # it has an NZB: nothing of the row's is failing here
+        if nzb_bytes is None:
             fails = 0
             items = 0  # candidates that failed as items: no NZB behind the listing
             capped = False  # MAX_GRABS NZBs fetched and struck, with listings still untried
+            bad = None  # why bad_nzb struck a listing: the answer when no listing after it is taken
             try:
                 found = searched()
             except IndexersUnavailable:
@@ -1889,8 +1906,10 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                             continue
                         nzb_bytes = sub
                     if (res := bad_nzb(nzb_bytes, rel)) is not None:  # the size check first
-                        note_attempt("reset")
-                        return res
+                        bad = res.steps["nzb"]["why"]  # struck: the next listing gets its turn tonight, as below
+                        reject("nzb_bad")
+                        nzb_bytes = None
+                        continue
                     # a pack's checks are of the episode's files: struck for this episode only
                     if unusable_nzb(nzb_bytes, scoped(rel)):
                         nzb_bytes = None
@@ -1935,6 +1954,9 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     # again). The next night the struck ones cost no grab and the rest get theirs
                     note_attempt("reset")
                     return fail("nzb", "nzb_unsure", why="grab_cap", grabs=grabs[0], **pw_info)
+                if bad is not None:
+                    note_attempt("reset")
+                    return fail("nzb", "nzb_bad", why=bad, **pw_info)
                 if via in ("loose", "pack") and not getattr(found, "partial", False) \
                         and not (via == "pack" and pack_partial):
                     # a complete search and no listing named like the release: without loose
@@ -2220,8 +2242,12 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             path2 = archive_nzb(cand["nzb"], archive_dir, cand["title"])
         except OSError as e:
             return fail("restore", "restore_archive_failed", error=type(e).__name__)
-        if path2 == nzb_path or not nzb_segment_ids(read_archived(path2)).isdisjoint(
-                nzb_segment_ids(nzb_bytes)):
+        try:
+            same = path2 == nzb_path or not nzb_segment_ids(read_archived(path2)).isdisjoint(
+                nzb_segment_ids(nzb_bytes))
+        except _ERRORS as e:  # the archived copy cannot be read back
+            return fail("restore", "restore_check_failed", error=type(e).__name__)
+        if same:
             fields["restore_note"] = "restore NZB is the same upload"
             fields["restore_score"] = 0
             return fail("restore", "no_restore_path", count=0)
@@ -2229,6 +2255,14 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     steps["restore"] = {"ok": True, "count": sc["count"], "best": sc["best"],
                         "downgrade": sc["downgrade"]}
     lap("restore")
+
+    if nzb_path != row.get("nzb_path"):
+        # no row names it yet and step 1's stamp may be over an hour old (a long read): stamped
+        # again, and written again when the orphan cleanup took it meanwhile
+        try:
+            archive_nzb(nzb_bytes, archive_dir, name)
+        except OSError as e:
+            return fail("nzb", "nzb_error", error=type(e).__name__)
 
     # 6. a twin: the same bytes on a second upload, for a promote to switch to when the
     # first fails mid-stream. Best effort, and last, so it only spends the grabs the
@@ -2247,6 +2281,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             tpath = None
         if tpath and tpath != nzb_path:
             fields["twin_nzb_path"], fields["twin_remote_path"] = tpath, twin["remote_path"]
+        elif twin["remote_path"] != fields.get("remote_path"):  # no row will name it: not left in AltMount
+            _drop_import(importer, twin["remote_path"], uses_path)
     steps["twin"] = {"ok": True, "found": bool(fields["twin_remote_path"])}
     lap("twin")
     return QualifyResult(True, [], fields, steps, read[0])

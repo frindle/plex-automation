@@ -57,12 +57,13 @@ def test_each_provider_is_asked_and_the_first_lacking_one_decides(tmp_path):
     assert a.asked and b.asked
 
 
-def test_a_provider_that_refuses_the_login_is_unchecked_and_remembered(tmp_path):
+def test_a_provider_that_refuses_the_login_is_unchecked_and_not_remembered(tmp_path):
+    # the caller keeps one ``dead`` for a whole promote: remembered, one refusal left every later pick unchecked
     dead = {}
     c = Chk(exc=ns.NntpUnavailable("auth"))
     assert q.stat_sample(make_nzb(IDS), [("p", c)], str(tmp_path), dead, n=20) == "unchecked"
-    assert dead == {"p": "auth"}
-    assert q.stat_sample(make_nzb(IDS), [("p", Chk())], str(tmp_path), dead, n=20) == "unchecked"
+    assert dead == {}
+    assert q.stat_sample(make_nzb(IDS), [("p", Chk())], str(tmp_path), dead, n=20) == "ok"
 
 
 def test_a_network_fault_is_unchecked_and_not_remembered(tmp_path):

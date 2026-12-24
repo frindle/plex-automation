@@ -46,6 +46,7 @@ def rig(tmp_path, monkeypatch):
     db = stt.open_db(str(tmp_path / "s.db"))
     fmt, refuse, alerts = {}, {}, []
     monkeypatch.setattr(fmtwatch, "format_key", lambda p: fmt[p])
+    monkeypatch.setattr(fmtwatch, "_later", {})
     rows = []
 
     def add(id, key, why=None):
@@ -112,3 +113,73 @@ def test_seeding_waits_for_a_big_library(rig, monkeypatch):
     add("d", "kd", "no")
     go()
     assert alerts == [(("new_format", "kd"), {"reason": "no"})]
+
+
+def test_an_alert_that_fails_is_raised_again(rig, tmp_path):
+    """The key was stored as seen before the alert: one that raised (the runner swallows it) was lost for good."""
+    add, go, alerts = rig
+    add("a", "mkv|h264|aac|none")
+    go()
+    add("b", "mp4|vp9|opus|none", "video codec mp4:vp09")
+    db = stt.open_db(str(tmp_path / "s.db"))
+    rows = [{"id": i, "lib_path": i} for i in "ab"]
+
+    def broken(*a, **k):
+        raise RuntimeError("database is locked")
+    with pytest.raises(RuntimeError):
+        fmtwatch.run(db, stt, rows, lambda r: r["id"], lambda p: go.refuse[p], broken)
+    go()
+    assert alerts == [(("new_format", "mp4|vp9|opus|none"), {"reason": "video codec mp4:vp09"})]
+
+
+def test_a_file_whose_check_fails_is_not_read_every_pass(rig, monkeypatch):
+    """It was read again every pass for good, and BATCH of them at the head kept the rest from being looked at."""
+    add, go, alerts = rig
+    now = [1000.0]
+    monkeypatch.setattr(fmtwatch, "_clock", lambda: now[0])
+    monkeypatch.setattr(fmtwatch, "BATCH", 1)
+    read = []
+    key = fmtwatch.format_key
+    monkeypatch.setattr(fmtwatch, "format_key", lambda p: (read.append(p), key(p))[1])
+    add("a", "ka")
+    go()  # seeded
+    add("odd", None)
+    add("b", "kb", "no")
+    monkeypatch.setattr(fmtwatch, "format_key", lambda p: (read.append(p), {}[p] if p == "odd" else key(p))[1])
+    go()
+    go()  # the next pass reads it once more
+    assert read == ["a", "odd", "odd"] and alerts == []
+    go()  # then it waits, and the file behind it gets its turn
+    go()
+    assert read == ["a", "odd", "odd", "b"] and len(alerts) == 1
+    now[0] += fmtwatch.RETRY_S[1] + 1
+    go()
+    assert read[-1] == "odd" and len(read) == 5
+
+
+def test_rows_with_no_file_write_nothing(tmp_path, monkeypatch):
+    db = stt.open_db(str(tmp_path / "s.db"))
+    monkeypatch.setattr(fmtwatch, "format_key", lambda p: "k")
+    rows = [{"id": "a", "lib_path": "a"}, {"id": "gone", "lib_path": "gone"}]
+    writes = []
+
+    class Counting:
+        kv_get = staticmethod(stt.kv_get)
+
+        @staticmethod
+        def kv_set(db, k, v):
+            writes.append(k)
+            stt.kv_set(db, k, v)
+
+    def go():
+        fmtwatch.run(db, Counting, rows, lambda r: None if r["id"] == "gone" else r["id"], lambda p: None,
+                     lambda *a, **k: None)
+    go()
+    assert sorted(writes) == sorted([fmtwatch.SEEN, fmtwatch.IDS, fmtwatch.SEEDED])
+    del writes[:]
+    go()  # "gone" is still to do, every pass: nothing changed, nothing written
+    assert writes == []
+
+
+def test_a_vfw_track_with_no_private_data_has_a_key():
+    assert fmtwatch._video({"codec": "V_MS/VFW/FOURCC", "private": None}) == "ms-vfw-fourcc-unknown"

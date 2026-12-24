@@ -397,3 +397,65 @@ def test_stat_busy_is_not_tonight_and_not_an_outage(world, monkeypatch):
             ns.give(cfg, c, ok=False, priority=True)
     assert not r.ok and r.reasons == ["stat_unsure"]  # "_unsure": the runner retries it, no event or strike
     assert r.steps["stat_secondary"]["kind"] == "busy"
+
+
+class _Has:
+    """A provider for `stat_sample`: has every id but `gone`, remembers what it was asked."""
+
+    def __init__(self, gone=()):
+        self.gone, self.asked = set(gone), []
+
+    def check_ids(self, ids):
+        self.asked.append(list(ids))
+        return {"total": len(ids), "missing": len(self.gone & set(ids))}
+
+
+@pytest.mark.parametrize("total", [30, 50, 55, 99])  # 1.5 to 5 ids per sampled one
+def test_stat_sample_reaches_the_end_of_the_file(tmp_path, total):
+    """The first n ids only (30), or every 2nd up to the n-th (50): a candidate with its end gone
+    read "ok" and was picked to rebuild from while a viewer waited."""
+    ids = [f"e{i}@t" for i in range(total)]
+    run = -(-total // 20)  # len/n rounded up: a run this long is always hit
+    for _ in range(40):  # the start is random
+        p = _Has(gone=ids[-run:])
+        assert q.stat_sample(make_nzb(ids), [("primary", p)], str(tmp_path), n=20) == "missing"
+        assert len(p.asked[0]) == 20 and len(set(p.asked[0])) == 20
+    assert q.stat_sample(make_nzb(ids), [("primary", _Has())], str(tmp_path), n=20) == "ok"
+    assert q.stat_sample(make_nzb(ids[:20]), [("primary", _Has(gone=ids[19:20]))], str(tmp_path), n=20) == "missing"
+    assert os.listdir(tmp_path) == []
+
+
+def test_stat_sample_disk_fault_is_unchecked(tmp_path):
+    (tmp_path / "f").write_bytes(b"")  # a temp directory that cannot be made
+    assert q.stat_sample(make_nzb(IDS), [("primary", _Has())], str(tmp_path / "f" / "x")) == "unchecked"
+
+
+def test_stat_sample_asks_a_refused_provider_again(tmp_path):
+    """One 502 at a login (the stream held the account's connections) silenced the provider for the
+    whole promote: every later pick was "unchecked" and no release was found to rebuild from."""
+    class Full(_Has):
+        def check_ids(self, ids):
+            if not self.asked:
+                self.asked.append(None)
+                raise ns.NntpUnavailable("auth", "greeting 502")
+            return super().check_ids(ids)
+
+    p, dead = Full(), {}
+    assert q.stat_sample(make_nzb(IDS), [("primary", p)], str(tmp_path), dead) == "unchecked"
+    assert q.stat_sample(make_nzb(IDS), [("primary", p)], str(tmp_path), dead) == "ok"
+
+
+def test_an_nzb_taken_during_the_qualify_is_written_again(world, monkeypatch):
+    """A qualify of over an hour outlives the stamp of its archived NZB, and the orphan cleanup of
+    another row of the same upload removed the file the row was about to name."""
+    score = q.score_with_packs
+
+    def cleanup(*a, **k):
+        for f in os.listdir(world.archive):
+            if sha(world.nzb) in f:
+                os.unlink(os.path.join(world.archive, f))
+        return score(*a, **k)
+    monkeypatch.setattr(q, "score_with_packs", cleanup)
+    r = world.run()
+    assert r.ok and os.path.exists(r.fields["nzb_path"])
+    assert nz.read_archived(r.fields["nzb_path"]) == world.nzb
