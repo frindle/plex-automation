@@ -350,6 +350,31 @@ def test_janitor_removes_only_what_has_seeded_enough(tmp_path):
     assert set(st.kv_list(env.db, "torrent:started:")) == {"b", "c"}
 
 
+def test_janitor_never_removes_a_torrent_that_was_in_deluge_before_or_is_being_read(tmp_path):
+    env = Env(tmp_path)
+    # "started" by an older version although Deluge had held it for a day: the owner's own torrent
+    st.kv_set(env.db, "torrent:started:a", {"info_hash": "h1", "ts": 200000.0})
+    st.kv_set(env.db, f"torrent:started:{ID}", {"info_hash": "h2", "ts": 200000.0})
+    st.set_state(env.db, ID, "promoting")  # its fill may be reading the download
+
+    class D:
+        removed = []
+
+        def status(self, ih, keys):
+            return {"progress": 100, "ratio": 1.5, "seeding_time": 10,
+                    "time_added": {"h1": 200000.0 - 86400, "h2": 199990.0}[ih]}
+
+        def remove(self, ih, data):
+            self.removed.append(ih)
+            return True
+
+    d = D()
+    assert tor.janitor(env.db, tor.Cfg(), d) == [] and d.removed == []
+    assert set(st.kv_list(env.db, "torrent:started:")) == {ID}  # the other one is tracked no more
+    st.set_state(env.db, ID, "whole")
+    assert tor.janitor(env.db, tor.Cfg(), d) == [ID] and d.removed == ["h2"]
+
+
 def test_janitor_keeps_tracking_a_torrent_deluge_did_not_remove(tmp_path):
     env = Env(tmp_path)
     st.kv_set(env.db, "torrent:started:a", {"info_hash": "h1"})

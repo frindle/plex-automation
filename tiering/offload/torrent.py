@@ -398,7 +398,9 @@ class Deluge:
         finally:
             self._lock.release()
 
-    def add(self, raw, opts=None) -> str:
+    def add(self, raw, opts=None):
+        """The torrent's id, or None when Deluge already had it: that one is somebody else's (the
+        owner's own download, another row's pack) and is left exactly as it is, label included."""
         cfg = self.cfg
         tid = parse_torrent(raw).info_hash
         options = {"download_location": cfg.save_dir_deluge, "move_completed": False,
@@ -412,7 +414,9 @@ class Deluge:
             if "already" not in str(e).lower():
                 raise
             got = None
-        tid = got or tid  # None: Deluge already has it
+        if not got:
+            return None
+        tid = got
         try:
             try:
                 self._call("label.add", cfg.label)
@@ -574,12 +578,15 @@ def search_due(db, row_id, now, again_s=7 * 86400) -> bool:
 def ensure_started(db, cfg, row_id, twin, deluge, read_local, have) -> bool:
     try:
         key = f"torrent:started:{row_id}"
-        if st.kv_get(db, key) and deluge.status(twin["info_hash"], ["state"]):
+        if deluge.status(twin["info_hash"], ["state"]):
+            # started for this row before, or never by this row (the owner's own torrent, another
+            # row's file of one pack): read from it; without a started key the janitor never removes it
             return True
         seed_file(cfg, twin, read_local, have)
         with open(twin["torrent_file"], "rb") as f:
             raw = f.read()
-        deluge.add(raw)
+        if not deluge.add(raw):
+            return True  # it came into Deluge meanwhile: not ours either
         d = {"info_hash": twin["info_hash"], "ts": time.time()}
         st.kv_set(db, key, d)
         st.log_event(db, row_id, "torrent_started", d)
@@ -764,9 +771,17 @@ def janitor(db, cfg, deluge=None) -> list:
         ih = (d or {}).get("info_hash")
         if not ih:
             continue
-        s = deluge.status(ih, ["progress", "ratio", "seeding_time", "state"])
+        s = deluge.status(ih, ["progress", "ratio", "seeding_time", "state", "time_added"])
+        if s and d.get("ts") and 0 < (s.get("time_added") or 0) < d["ts"] - 3600:
+            # in Deluge long before this module "started" it: a torrent that was already there, taken
+            # over by an older version. It and its download are not ours to remove.
+            st.kv_del(db, f"torrent:started:{row_id}")
+            st.log_event(db, row_id, "torrent_not_ours", {"info_hash": ih})
+            continue
         if not s or not seed_done(s, cfg):
             continue  # still owed (or gone from Deluge by hand: left for a person to look at)
+        if (st.get(db, row_id) or {}).get("state") == "promoting":
+            continue  # its fill may be reading the download right now
         if not deluge.remove(ih, True):
             continue  # asked again at the next pass
         st.kv_del(db, f"torrent:started:{row_id}")
