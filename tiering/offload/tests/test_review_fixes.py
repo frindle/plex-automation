@@ -273,6 +273,7 @@ def test_weekly_stops_grabbing_at_the_first_verified_alternative(tmp_path):
         for i in range(4):  # four more distinct alternatives
             e.nz.releases[f"x{i}"] = {"title": f"Alpha.2020.1080p.WEB-DL-X{i}",
                                       "nzb": make_nzb([f"x{i}@t"])}
+        e.no_topup()
         e.run()
         alt = [g for g in e.nz.gets if not g.startswith("own-")]
         assert len(alt) == 1

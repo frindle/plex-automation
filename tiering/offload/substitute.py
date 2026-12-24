@@ -54,6 +54,7 @@ from typing import Callable
 
 import blake3
 
+from . import backups as bk
 from . import ops
 from . import probe as probe_mod
 from . import sha256resume
@@ -532,13 +533,14 @@ def _probe(d, head):
         raise _Unprobeable(type(e).__name__) from e
 
 
-def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
+def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
     "facts": what the pick was measured as, "why", "rejected"} or {"ok": False, "reason": str,
     "why", "rejected"}. "why" counts the dropped candidates by reason and "rejected" names
     them ({title, why}), so the caller can say why each one was not taken. `avoid`: message-ids of
-    releases a live rebuild already tried and gave up on; none of them is picked again."""
+    releases a live rebuild already tried and gave up on; none of them is picked again. `only`: the path
+    of one backup to prove and nothing else (no search; `prove_backup`)."""
     id = row["id"]
     if apply:
         sweep_imports(db, d)
@@ -595,7 +597,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
         if no is not None:
             _refuse_import(db, d, job)
         if no is None:
-            taken.update(remote=remote, facts={
+            taken.update(remote=remote, job=job, facts={
                 "run_s": [mine.get("duration_s"), new.get("duration_s")],
                 "audio": [_first(mine.get("audio")), _first(new.get("audio"))],
                 "subs": [len(mine.get("subs") or []), len(new.get("subs") or [])],
@@ -618,46 +620,47 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset()) -> dict:
             bad_ids |= frozenset(d.ids_of(d.read_nzb(bp)))
         except Exception:  # noqa: BLE001  # an archive that cannot be read excludes nothing
             pass
-    p2 = row.get("nzb_path2")
-    if p2:
-        raw = None
+    # the row's backups in order (backups.py; nzb_path2 leads), each proved on the spot, before any search
+    listed = [only] if only else bk.paths(db, row)
+    for i, p2 in enumerate(listed):
+        what = "the planned alternative" if i == 0 else f"backup {i + 1}"
+
+        def refuse(no, mark=True):
+            why[no] = why.get(no, 0) + 1
+            rejected.append({"title": what, "why": no})
+            if mark and no.startswith(DURABLE_REFUSALS):
+                _mark_bad(db, id, p2)
+                bk.set_proof(db, row, p2, {"ok": False, "why": no, "durable": True})
         try:
             raw = d.read_nzb(p2)
-            planned_ids = d.ids_of(raw)
+            ids = d.ids_of(raw)
         except Exception:  # noqa: BLE001
-            dead_planned = True
-        if p2 in bad_paths and not dead_planned:
-            dead_planned = True  # it was taken before and failed its whole-file proof
-            why["failed its proof before"] = 1
-            rejected.append({"title": "the planned alternative", "why": "failed its proof before"})
-        if raw is not None and not dead_planned:
-            if not planned_ids or planned_ids & own:
-                dead_planned = True  # no ids, or the same upload: not an alternative
-            elif planned_ids & avoid:
-                dead_planned = True  # a live rebuild tried it and gave up on it
-                why["tried live already"] = 1
-                rejected.append({"title": "the planned alternative", "why": "tried live already"})
-            elif d.probe and not d.donor and _other_res(nzb_named_resolution(raw), qualify.source_resolution(row)):
-                # same_cut would refuse it after its import (12-13 L smoke: 11 s while a viewer waited)
-                dead_planned = True
-                why["another resolution by its name"] = 1
-                rejected.append({"title": "the planned alternative", "why": "another resolution by its name"})
-            else:
-                v = stat(raw, "the planned alternative")
-                no = accept(None, raw) if v == "ok" and d.probe else None
-                if v == "ok" and no is None:
-                    return {"ok": True, "source": "planned", "nzb": raw, "path": p2,
-                            "title": row.get("release_name") or "", "dead_planned": False,
-                            "why": why, "rejected": rejected, **taken}
-                if v == "unchecked":
-                    return _fail("the planned alternative could not be checked (a provider did "
-                                 "not answer); leaving the player alone")
-                dead_planned = True  # its articles are gone, or it is not the same cut
-                no = no or "articles gone"
-                if no.startswith(DURABLE_REFUSALS):
-                    _mark_bad(db, id, p2)
-                why[no] = 1
-                rejected.append({"title": "the planned alternative", "why": no})
+            continue
+        if p2 in bad_paths:
+            refuse("failed its proof before", mark=False)  # it was taken before and failed its whole-file proof
+            continue
+        if not ids or ids & own:
+            continue  # no ids, or the same upload: not an alternative
+        planned_ids |= ids
+        if ids & avoid:
+            refuse("tried live already", mark=False)  # a live rebuild tried it and gave up on it
+        elif d.probe and not d.donor and _other_res(nzb_named_resolution(raw), qualify.source_resolution(row)):
+            # same_cut would refuse it after its import (12-13 L smoke: 11 s while a viewer waited)
+            refuse("another resolution by its name", mark=False)
+        else:
+            v = stat(raw, what)
+            no = accept(None, raw) if v == "ok" and d.probe else None
+            if v == "ok" and no is None:
+                return {"ok": True, "source": "planned", "nzb": raw, "path": p2,
+                        "title": row.get("release_name") or "", "dead_planned": False,
+                        "why": why, "rejected": rejected, **taken}
+            if v == "unchecked":
+                return _fail(f"{what} could not be checked (a provider did "
+                             "not answer); leaving the player alone", unchecked=True)
+            refuse(no or "articles gone")  # its articles are gone, or it is not the same cut
+    dead_planned = bool(listed)
+    if only:
+        return _fail("the backup is not usable", why=why, rejected=rejected)
     # unplanned: ask the indexers
     # a search that skips releases a live rebuild gave up on has its own cooldown: its miss says
     # nothing of those releases, which a whole-file swap may still take (12-13 LT2: both refused
@@ -713,6 +716,34 @@ def _mark_bad(db, id, path) -> None:
     if path:
         have = [p for p in bad_releases(db, id) if p != path]
         st.kv_set(db, f"{BAD_KEY}:{id}", (have + [path])[-BAD_MAX:])
+
+
+def prove_backup(db, row, d: Deps, path) -> dict:
+    """The proof of one backup that needs no GPU: the same checks a swap makes (the NZB's articles
+    on every provider, an import, the first bytes probed beside our own, same_cut), then a small read
+    at the middle and at the end. Result {"ok", "why", "durable", "facts" (durations, tracks, picture
+    and size of both: what a rebuild starts from), "spots": [offsets read]}. It does not show that the
+    audio, the encode or the bytes a rebuild writes are right. The import is removed again; the row
+    and its files are not touched, and a failure only moves the entry down (backups.set_proof)."""
+    res = choose(db, row, d, apply=True, only=path)
+    if res.get("unchecked"):
+        raise OSError(res["reason"])  # a provider that did not answer is no verdict on the backup
+    if not res.get("ok"):
+        no = res.get("reason") or ""
+        for r in res.get("rejected") or ():
+            no = r.get("why") or no
+        return {"ok": False, "why": no, "durable": no.startswith(DURABLE_REFUSALS)}
+    try:
+        size = int(d.reader.size(res["remote"]))
+        spots = [0]
+        for at in (size // 2, max(0, size - bk.SPOT_LEN)):
+            _read_region(d.reader, res["remote"], at, min(bk.SPOT_LEN, size - at), "backup proof")
+            spots.append(at)
+        return {"ok": True, "facts": res.get("facts"), "spots": spots, "framing": os.path.splitext(res["remote"])[1]}
+    except Exception as e:  # noqa: BLE001  # an unreadable stretch is no durable verdict
+        return {"ok": False, "why": f"a stretch cannot be read ({type(e).__name__})", "durable": False}
+    finally:
+        _refuse_import(db, d, res.get("job"))
 
 
 def _defer_until(db, id, reason, d: Deps) -> None:

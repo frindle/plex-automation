@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import alerting, bgreads, escalate, fmtwatch, hotset, ops, paths, plex_watch, stitch, subkeep, torrent
+from . import alerting, backups, bgreads, escalate, fmtwatch, hotset, ops, paths, plex_watch, stitch, subkeep, torrent
 
 log = logging.getLogger("tiering.runner")
 
@@ -455,6 +455,8 @@ class Deps:
     # substitute(db, row, apply, keep_name) -> ops Result: the live switch target with no local copy
     # (substitute.make_restore). None: the live switch falls back to `restore`.
     substitute: Callable | None = None
+    # prove_backup(db, row, path) -> dict: the GPU-free proof of one backup (substitute.prove_backup).
+    prove_backup: Callable | None = None
     # hash_resume(db, id) -> bool: finish a substitute's hash build that a restart cut short.
     hash_resume: Callable | None = None
     # swap_recover(db): finish or undo a substitute swap a crash cut short (its journal);
@@ -899,7 +901,7 @@ class LiveStitch:
         try:
             row = st.get(db, self.id) or self.row
             log.info("live stitch of %s: picking a release to rebuild from%s%s", self.id[:8],
-                     " (the planned alternative first)" if row.get("nzb_path2") else "",
+                     " (the backup list first)" if row.get("nzb_path2") else "",
                      f" (not the {len(skip)} that failed)" if skip else "")
             avoid = frozenset().union(*(self.ids.get(r, ()) for r in skip))
             for _ in range(len(skip) + 1):
@@ -1130,6 +1132,12 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 d.plex_idle = plex_idle  # asked again by the build before the swap is committed
             return sub.make_restore(d)(db, row, apply, keep_name)
 
+    prove_backup = None
+    if not os.environ.get("TIERING_QUALIFY_FACTORY"):
+        def prove_backup(db, row, path):
+            from . import substitute as sub
+            return sub.prove_backup(db, row, wiring.substitute_deps(cfg), path)
+
     hash_resume = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
         def hash_resume(db, id):
@@ -1181,7 +1189,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     return Deps(st, promote, demote, qualify, _http_gate(cfg), register, weekly,
                 open_holders=open_holders, arrs=arrs, altmount_ok=altmount_ok,
                 relink=relink, restore=restore, recheck=recheck, substitute=substitute,
-                hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
+                prove_backup=prove_backup, hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
                 settle_arr=settle_arr, original_held=original_held, swap_original=swap_original, fill_marker=fill_marker, grab=grab,
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt, strike=strike,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
@@ -1290,6 +1298,7 @@ class Runner:
         self.promote_started: dict = {}  # id -> start time of a running promote
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
         self.replacing: set = set()  # ids a background replace is working on
+        self.night_swaps: set = set()  # ids the nightly check swaps for a proven backup: no promote meanwhile
         self.stitching: set = set()  # ids a stitched-file follow-up is working on
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.restore_miss: dict = {}  # id -> when qualify found no restore path for it (kept in kv)
@@ -1711,6 +1720,8 @@ class Runner:
                             len(summary.get("unreached") or []))
             log.info("nightly check done; whole-file remote reads in the last %d h: %s",
                      int(bgreads.WINDOW_S // 3600), self.reads.used())
+            # own thread: an import that hangs must not keep weekly_running up (demotes wait on it)
+            self._spawn(lambda: self._prove_backups(self._open()))
         except Exception as e:
             self._alert("weekly_failed", "-", reason=f"{type(e).__name__}: {e}")
             self.weekly_retry_at = self.clock() + WEEKLY_RETRY  # demotes stay blocked meanwhile
@@ -1941,6 +1952,9 @@ class Runner:
 
     def _on_lost(self, db, lost, info):
         """Called by the nightly check, once, with the rows it confirmed lost."""
+        self._hand_lost(db, self._night_swaps(db, lost, info), info)
+
+    def _hand_lost(self, db, lost, info):
         rd = self.redownloader()
         if rd is None:
             for lr in lost:
@@ -1950,6 +1964,62 @@ class Runner:
             rd.process(db, lost, info, now=self.clock())
         except Exception as e:  # noqa: BLE001
             log.error("re-download pass failed: %s: %s", type(e).__name__, e)
+
+    def _prove_backups(self, db):
+        """A few backups a night get the GPU-free proof (backups.prove_some); a failure only moves
+        the entry down. Rows somebody is watching are left alone."""
+        if self.deps.prove_backup is None or not self.cfg.apply or self.stop.is_set():
+            return
+        try:
+            now = self.clock()
+            rows = [r for r in self.state.list_files(db, "offloaded") if not self._someone_watching(r, now)]
+            backups.prove_some(db, rows, lambda row, path: self.deps.prove_backup(db, row, path),
+                               stop=self.stop.is_set, s=self.state, now=now)
+        except Exception as e:  # noqa: BLE001  # a proof never fails the night
+            log.warning("backup proofs failed: %s", type(e).__name__)
+
+    def _night_swaps(self, db, lost, info):
+        """The rows the nightly check confirmed lost (a piece on no provider and no live twin) that
+        can be swapped now: a proven backup exists, no local torrent twin and no PAR2 repair could
+        mend it, and nobody plays or downloads the file. Each is swapped in its own thread through
+        `_replace_one` (the old stub stays, as for every swap); when the swap does not happen the
+        row goes the way it did before, to the re-download flow. Returns the rows left for that
+        flow now. Without a proven backup, or while anyone reads the file, nothing changes."""
+        if not lost or info.get("provider_trouble") or not self._replace_on():
+            return lost
+        if len(lost) > self.cfg.redownload_max:
+            return lost  # a mass loss is the re-download flow's guard to judge (a bad night at a provider), not a night of swaps
+        rest, now = [], self.clock()
+        for lr in lost:
+            id = lr["id"]
+            row = self.state.get(db, id)
+            with self.mu:
+                busy = id in self.night_swaps or id in self.replacing or id in self.promote_running \
+                    or id in self.demote_running or id in self.switching
+            ok = (row is not None and row["state"] == "offloaded" and not busy
+                  and backups.best_proven(db, row, self.state) is not None
+                  and not torrent.twin_of(db, id)
+                  and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)
+                  and not self._someone_watching(row, now))
+            if not ok:
+                rest.append(lr)
+                continue
+            with self.mu:
+                self.night_swaps.add(id)
+
+            def swap(lr=lr, id=id):
+                try:
+                    if self._replace_one(id, "the nightly check: a piece is on no copy, a proven backup takes over"):
+                        with self.mu:
+                            self.flagged.discard(id)
+                        self._kv_set(self._open(), "flagged", sorted(self.flagged))
+                        return
+                    self._hand_lost(self._open(), [lr], info)
+                finally:
+                    with self.mu:
+                        self.night_swaps.discard(id)
+            self._spawn(swap)
+        return rest
 
     def _lost_pass(self, db, now):
         """Every pass: lost rows are confirmed, restored or acted on. The confirming reads Usenet
@@ -4817,7 +4887,7 @@ class Runner:
             while self.promote_todo:
                 id = self.promote_todo.popleft()
                 if id in self.promote_running or self.retry_after.get(id, 0) > now \
-                        or id in self.demote_running or id in self.lost_hold:
+                        or id in self.demote_running or id in self.lost_hold or id in self.night_swaps:
                     continue
                 self.promote_running.add(id)
                 self.promote_started[id] = now

@@ -460,6 +460,12 @@ class FakeState:
     def kv_get(self, db, key):
         return self.kv.get(key)
 
+    def kv_set(self, db, key, value):
+        self.kv[key] = value
+
+    def kv_del(self, db, key):
+        self.kv.pop(key, None)
+
     @staticmethod
     def _check(fields):
         bad = [k for k in fields if k not in COLUMNS]

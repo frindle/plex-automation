@@ -88,6 +88,7 @@ def test_stored_restore_nzb_with_healthy_stat_makes_zero_grabs(tmp_path):
     e = Env(tmp_path, [f"T{i}" for i in range(5)])
     for i in range(5):
         _with_stored_candidate(e, f"T{i}")
+    e.no_topup()
     try:
         assert e.run() == []
         assert e.indexers.grabs == 0 and e.nz.gets == []
@@ -126,6 +127,7 @@ def test_dead_stored_nzb_with_a_spent_budget_is_unchecked_not_flagged(tmp_path):
 def test_stored_nzb_stat_that_cannot_be_asked_is_unchecked(tmp_path):
     e = Env(tmp_path, ["Alpha"])
     _with_stored_candidate(e)
+    e.no_topup()
     try:
         e.sec.quota = True
         assert e.run() == []

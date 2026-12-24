@@ -722,6 +722,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     dead = 0
     refused = 0
     candidate = None
+    verified: list[dict] = []  # every counted candidate, best first (a backup list takes several)
     for rel in cands if own_ids is not None else ():
         if stop_at and len(counted) >= stop_at:
             break
@@ -799,8 +800,9 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
                 continue
         counted.append(ids)
         best = max(best, rel.resolution)
+        verified.append({"title": rel.title, "nzb": raw, "resolution": rel.resolution})
         if candidate is None:
-            candidate = {"title": rel.title, "nzb": raw, "resolution": rel.resolution}
+            candidate = verified[0]
     count = len(counted)
     downgrade = bool(count) and 0 < best < src_res
     if count:
@@ -823,7 +825,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     return {"count": count, "floor": floor, "best": best, "downgrade": downgrade,
             "below_floor": below, "dead": dead,
             "partial": partial, "unsure": unsure, "note": note, "candidate": candidate,
-            "rejected": rejected, "why": why}
+            "candidates": verified, "rejected": rejected, "why": why}
 
 
 def find_twin(found, name: str, own_ids: frozenset, lib_path: str, *, indexers, importer,

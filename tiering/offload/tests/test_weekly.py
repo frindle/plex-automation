@@ -42,6 +42,11 @@ class Env:
         self.state = FakeState(rows)
         self.report = str(tmp_path / "report.md")
 
+    def no_topup(self):
+        """The nightly's top-up of short backup lists (test_backups) searches tonight: these tests are of the check alone."""
+        for rid in self.state.rows:
+            self.state.kv[f"backups_next:{rid}"] = DAY15 + 10 ** 6
+
     def checkers(self):
         return ns.Checker(self.prim.cfg()), ns.Checker(self.sec.cfg())
 
