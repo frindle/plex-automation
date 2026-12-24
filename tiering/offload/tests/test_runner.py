@@ -647,6 +647,20 @@ def test_reconcile_replaced_l_marks_failed_and_deletes_nothing(w):
     assert open(p).read() == "new bytes" and stub.exists()
 
 
+def test_reconcile_never_fails_a_row_whose_l_went_after_it_was_listed(w, monkeypatch):
+    p = w.movie(1)
+    w.row("moved", 1, p, "offloaded")
+    real = os.readlink
+
+    def readlink(path, *a, **kw):  # an arr rename takes L between the pass's listing and its readlink
+        if path == p and os.path.lexists(p):
+            os.unlink(p)
+        return real(path, *a, **kw)
+    monkeypatch.setattr(os, "readlink", readlink)
+    w.runner._reconcile(w.state, w.state.list_files(w.state), w.clock())
+    assert w.state.rows["moved"]["state"] == "offloaded"  # not "L replaced": the next pass judges a missing L
+
+
 # ---------------------------------------------------------------- process
 
 

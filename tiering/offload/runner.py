@@ -3093,6 +3093,11 @@ class Runner:
                 got = os.readlink(disk)
             except (OSError, TypeError):
                 got = None
+            if got is None and (not os.path.lexists(disk) or os.path.islink(disk)):
+                # L went since it was listed above (an arr rename, the mover; the lookups for
+                # other rows take a while), or is a link that cannot be read now: not replaced.
+                # The next pass judges it (gone or moved); only a real file at L fails the row
+                continue
             # by name, as ops does: a mount spelled another way still counts
             if got is not None and os.path.basename(got) == f"{row['id']}{ext}":
                 continue
