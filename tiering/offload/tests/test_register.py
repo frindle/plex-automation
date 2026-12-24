@@ -182,6 +182,26 @@ def test_identity_only_change_keeps_sha(tmp_path, arrs):
     assert row["imdb_id"] == "tt2" and row["sha256"] == "a" * 64
 
 
+@pytest.mark.parametrize("kw,want", [
+    ({"ratings": {"imdb": {"votes": 500_000}}, "genres": ["Drama"]}, 1),
+    ({"ratings": {"imdb": {"votes": 199_999}}, "genres": ["Drama"]}, 0),
+    ({"ratings": {"imdb": {"votes": 500_000}}, "genres": ["Documentary", "Action"]}, 0),
+    ({"ratings": {"imdb": {"votes": 500_000}}, "genres": ["Comedy", "Drama"]}, 0),
+    ({"ratings": {"imdb": {"votes": 500_000}}, "genres": ["Comedy", "Fantasy"]}, 1),
+    ({"genres": ["Drama"]}, None),
+])
+def test_major_is_stored_and_refreshed_on_an_offloaded_row(tmp_path, arrs, kw, want):
+    mk(tmp_path, "m.mkv")
+    r = arrs(movies=[movie("/data/m.mkv", **kw)])
+    st = FakeState()
+    run(st, [r], tmp_path=tmp_path)
+    (row,) = st.rows.values()
+    assert row["major"] == want
+    row["state"], row["major"] = "offloaded", None  # a row offloaded before the flag was kept
+    run(st, [r], tmp_path=tmp_path)
+    assert row["major"] == want
+
+
 def test_rows_not_whole_are_left_alone(tmp_path, arrs):
     mk(tmp_path, "m.mkv")
     r = arrs(movies=[movie("/data/m.mkv")])

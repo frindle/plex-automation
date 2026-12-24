@@ -597,18 +597,29 @@ def audio_alike(title: str, own: str) -> int:
     return len(tags(title) & tags(own))
 
 
+def _major_4k(row: dict) -> bool:
+    return row.get("kind") == "movie" and bool(row.get("major")) and source_resolution(row) == 2160
+
+
 def size_limit(row: dict) -> int | None:
-    """The size a replacement should stay within (a soft target, only the order uses it): ours + 5 GB; None when ours is unknown."""
-    return int(row["size"]) + 5_000_000_000 if row.get("size") else None
+    """The size a replacement should stay within (a soft target, only the order uses it): ours + 5 GB, or 50 GB
+    for a major 4K movie when that is more; None when ours is unknown."""
+    own = int(row.get("size") or 0)
+    if _major_4k(row):
+        return max(50_000_000_000, own + 5_000_000_000)
+    return own + 5_000_000_000 if own else None
 
 
 def size_tier(rel, row: dict, limit: int | None, pack: bool = False) -> tuple:
-    """Sort key part: 0 at or under the limit with the picture kept (an unknown size counts as under), 1 a
-    noticeably smaller picture, 2 over the limit and smallest first. A season pack's size is not a file's."""
+    """Sort key part: 0 at or under the limit with the picture kept (an unknown size counts as under; a major
+    4K movie takes the biggest first, an unknown size last), 1 a noticeably smaller picture, 2 over the limit
+    and smallest first. A season pack's size is not a file's."""
     n = getattr(rel, "size", 0)
     if not pack and limit and n > limit:
         return (2, n)
-    return (1 if not pack and picture_kept(rel, row) is False else 0, 0)
+    if not pack and picture_kept(rel, row) is False:
+        return (1, 0)
+    return (0, -n if _major_4k(row) else 0)
 
 
 def score_restore(row: dict, indexers, own_ids: frozenset | None,

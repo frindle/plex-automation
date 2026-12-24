@@ -14,7 +14,7 @@ COLUMNS = (
     "size", "mtime_ns", "sha256", "head_len", "tail_len", "head_b3", "tail_b3",
     "nzb_path", "nzb_path2", "twin_nzb_path", "twin_remote_path", "play_ms",
     "title", "year", "imdb_id", "tvdb_id", "season", "episode", "release_name",
-    "dev", "ino", "arr_file_id", "alt_titles", "series_type", "air_date", "absolute",
+    "dev", "ino", "arr_file_id", "alt_titles", "series_type", "air_date", "absolute", "major",
     "rating_key", "kind", "is4k",
     "state", "step", "restore_score", "restore_note",
     "last_check_ts", "last_stat_ok_ts", "last_ok_ts", "created_ts", "updated_ts",
@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS files (
     series_type TEXT,
     air_date TEXT,
     absolute INTEGER,
+    major INTEGER,
     rating_key TEXT,
     kind TEXT CHECK (kind IS NULL OR kind IN ('movie', 'episode')),
     is4k INTEGER NOT NULL DEFAULT 0,
@@ -125,7 +126,7 @@ _ADDED = ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
           "release_name", "dev", "ino", "last_stat_ok_ts",
           "twin_nzb_path", "twin_remote_path", "play_ms", "arr_file_id", "alt_titles",
           "series_type", "air_date", "absolute", "imported_ts",
-          "punch_lo", "punch_hi", "seams_b3")
+          "punch_lo", "punch_hi", "seams_b3", "major")
 
 
 def _migrate(db) -> None:
@@ -147,7 +148,7 @@ def _migrate(db) -> None:
             info = {r[1]: (r[2] or "").upper() for r in db.execute("PRAGMA table_info(files)")}
             ctype = {"year": "INTEGER", "season": "INTEGER", "episode": "INTEGER",
                      "dev": "INTEGER", "ino": "INTEGER", "last_stat_ok_ts": "REAL",
-                     "play_ms": "INTEGER", "arr_file_id": "INTEGER", "absolute": "INTEGER",
+                     "play_ms": "INTEGER", "arr_file_id": "INTEGER", "absolute": "INTEGER", "major": "INTEGER",
                      "imported_ts": "REAL", "punch_lo": "INTEGER", "punch_hi": "INTEGER"}
             for c in _ADDED:
                 if c not in info:  # databases created before these columns existed

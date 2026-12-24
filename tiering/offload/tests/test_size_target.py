@@ -62,6 +62,29 @@ def test_an_unknown_size_counts_as_under_the_limit():
                 ("Movie.2020.2160p.REMUX-ZZZ", 60 * GB)) == "Movie.2020.2160p.REMUX-AAA"
 
 
+MAJOR = {**UHD, "major": 1}
+
+
+def test_major_size_limit():
+    assert q.size_limit(MAJOR) == 50 * GB
+    assert q.size_limit({**MAJOR, "size": 60 * GB}) == 65 * GB
+    assert q.size_limit({**FHD, "major": 1}) == 23 * GB  # a 1080p movie keeps the 5 GB rule
+    assert q.size_limit({**MAJOR, "kind": "episode"}) == 23 * GB
+
+
+def test_a_major_4k_movie_takes_the_biggest_within_its_limit():
+    assert pick(MAJOR, ("Movie.2020.2160p.WEB-DL.H264-AAA", 20 * GB), ("Movie.2020.2160p.REMUX-BBB", 45 * GB),
+                ("Movie.2020.2160p.REMUX-CCC", 70 * GB)) == "Movie.2020.2160p.REMUX-BBB"
+    assert pick(MAJOR, ("Movie.2020.2160p.WEB-DL.H264-AAA", 20 * GB),
+                ("Movie.2020.2160p.WEB-DL.H264-BBB", 0)) == "Movie.2020.2160p.WEB-DL.H264-AAA"  # unknown size last
+
+
+def test_a_major_1080p_movie_keeps_the_5_gb_rule():
+    row = {**FHD, "major": 1}
+    assert pick(row, ("Movie.2020.1080p.REMUX-AAA", 45 * GB),
+                ("Movie.2020.1080p.WEB-DL.H264-ZZZ", 20 * GB)) == "Movie.2020.1080p.WEB-DL.H264-ZZZ"
+
+
 def test_a_season_pack_keeps_its_place():
     assert q.size_tier(type("R", (), {"size": 80 * GB})(), UHD, q.size_limit(UHD), pack=True) == (0, 0)
 

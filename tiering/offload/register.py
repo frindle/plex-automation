@@ -84,10 +84,10 @@ IDENTITY = ("title", "year", "imdb_id", "tvdb_id", "season", "episode", "release
 # what the arr says now about which title and episode a file is: kept current on every row,
 # whatever its state (a TVDB renumber moves an offloaded file's season and episode too)
 ARR_IDENTITY = ("tvdb_id", "season", "episode", "arr_file_id", "alt_titles", "series_type",
-                "air_date", "absolute")  # numbering and names; the title itself is never rewritten
+                "air_date", "absolute", "major")  # numbering and names; the title itself is never rewritten
 _BATCH_KEY = re.compile(r"r\d+-m\d+\Z")  # born_batch's NZB file name, once stored as the release name
 REFRESHED = IDENTITY + ("play_ms", "arr_file_id", "alt_titles", "series_type", "air_date",
-                        "absolute")  # refreshed on a whole row when the arr has a value
+                        "absolute", "major")  # refreshed on a whole row when the arr has a value
 
 
 class ArrError(Exception):
@@ -252,6 +252,20 @@ def _alt_titles(item) -> str | None:
     return json.dumps(out) if out else None
 
 
+MAJOR_VOTES = 200_000  # provisional: IMDb votes from which a movie is worth a bigger file
+_BIG_GENRES = {"Action", "Adventure", "Science Fiction", "Fantasy", "War", "Thriller"}
+
+
+def _major(m) -> int | None:
+    """1 when the movie has MAJOR_VOTES IMDb votes and is no documentary and no comedy (unless also a big
+    genre), 0 when not, None when the arr gives no votes. The flag, not the votes: those change daily."""
+    votes = ((m.get("ratings") or {}).get("imdb") or {}).get("votes")
+    if not isinstance(votes, (int, float)):
+        return None
+    g = {x for x in m.get("genres") or () if isinstance(x, str)}
+    return int(votes >= MAJOR_VOTES and "Documentary" not in g and ("Comedy" not in g or bool(g & _BIG_GENRES)))
+
+
 def _import_ts(f) -> float | None:
     """When the arr imported this file (``dateAdded``, an ISO time), as epoch seconds. It is
     the arr's import history for the file: an upgrade or a re-import is a new file with a new
@@ -278,7 +292,7 @@ def _movie_files(client: ArrClient):
                "title": m.get("title"), "year": m.get("year") or None,
                "imdb_id": m.get("imdbId") or None, "tvdb_id": None,
                "season": None, "episode": None, "arr_file_id": f.get("id"),
-               "alt_titles": _alt_titles(m)}
+               "alt_titles": _alt_titles(m), "major": _major(m)}
 
 
 def _episode_files(client: ArrClient):
@@ -421,7 +435,7 @@ def _entry_row(ent: dict, local: str, size: int, mtime_ns: int) -> dict:
             "play_ms": ent.get("play_ms"), "kind": ent.get("kind"),
             "arr_file_id": ent.get("arr_file_id"), "alt_titles": ent.get("alt_titles"),
             "series_type": ent.get("series_type"), "air_date": ent.get("air_date"),
-            "absolute": ent.get("absolute"),
+            "absolute": ent.get("absolute"), "major": ent.get("major"),
             "size": size, "mtime_ns": mtime_ns}
 
 

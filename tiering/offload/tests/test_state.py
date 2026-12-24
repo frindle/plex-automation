@@ -165,6 +165,18 @@ def test_old_db_gets_migrated(tmp_path):
     assert "last_stat_ok_ts" in {r[1] for r in d.execute("PRAGMA table_info(files)")}
 
 
+def test_old_db_gets_major(tmp_path):
+    p = tmp_path / "old.db"
+    st.open_db(p).close()
+    import sqlite3
+    c = sqlite3.connect(p)
+    c.execute("ALTER TABLE files DROP COLUMN major")
+    c.commit()
+    c.close()
+    d = st.open_db(p)
+    assert {r[1]: r[2] for r in d.execute("PRAGMA table_info(files)")}["major"] == "INTEGER"
+
+
 def _threads(n, fn):
     import threading
     errs = []
