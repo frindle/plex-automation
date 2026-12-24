@@ -397,3 +397,34 @@ def test_stat_busy_is_not_tonight_and_not_an_outage(world, monkeypatch):
             ns.give(cfg, c, ok=False, priority=True)
     assert not r.ok and r.reasons == ["stat_unsure"]  # "_unsure": the runner retries it, no event or strike
     assert r.steps["stat_secondary"]["kind"] == "busy"
+
+
+class _Has:
+    """A provider for `stat_sample`: has every id but `gone`, remembers what it was asked."""
+
+    def __init__(self, gone=()):
+        self.gone, self.asked = set(gone), []
+
+    def check_ids(self, ids):
+        self.asked.append(list(ids))
+        return {"total": len(ids), "missing": len(self.gone & set(ids))}
+
+
+@pytest.mark.parametrize("total", [30, 50, 55, 99])  # 1.5 to 5 ids per sampled one
+def test_stat_sample_reaches_the_end_of_the_file(tmp_path, total):
+    """The first n ids only (30), or every 2nd up to the n-th (50): a candidate with its end gone
+    read "ok" and was picked to rebuild from while a viewer waited."""
+    ids = [f"e{i}@t" for i in range(total)]
+    run = -(-total // 20)  # len/n rounded up: a run this long is always hit
+    for _ in range(40):  # the start is random
+        p = _Has(gone=ids[-run:])
+        assert q.stat_sample(make_nzb(ids), [("primary", p)], str(tmp_path), n=20) == "missing"
+        assert len(p.asked[0]) == 20 and len(set(p.asked[0])) == 20
+    assert q.stat_sample(make_nzb(ids), [("primary", _Has())], str(tmp_path), n=20) == "ok"
+    assert q.stat_sample(make_nzb(ids[:20]), [("primary", _Has(gone=ids[19:20]))], str(tmp_path), n=20) == "missing"
+    assert os.listdir(tmp_path) == []
+
+
+def test_stat_sample_disk_fault_is_unchecked(tmp_path):
+    (tmp_path / "f").write_bytes(b"")  # a temp directory that cannot be made
+    assert q.stat_sample(make_nzb(IDS), [("primary", _Has())], str(tmp_path / "f" / "x")) == "unchecked"

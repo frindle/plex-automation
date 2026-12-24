@@ -488,9 +488,10 @@ def stat_sample(raw: bytes, providers, tmp_dir: str, dead: dict | None = None,
     shows in the sample; a short run of lost articles may not, and then the rebuild's read of it
     fails as any other read would. ``providers`` are ``nntp_stat.Checker``s (``check_ids``)."""
     dead = {} if dead is None else dead
-    os.makedirs(tmp_dir, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".stat-", suffix=".nzb")
-    try:
+    tmp = None
+    try:  # the temp file is made in here too: a full or read-only disk is "unchecked", not an error
+        os.makedirs(tmp_dir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".stat-", suffix=".nzb")
         with os.fdopen(fd, "wb") as f:
             f.write(raw)
         ids = list(iter_nzb_ids(tmp))
@@ -500,14 +501,16 @@ def stat_sample(raw: bytes, providers, tmp_dir: str, dead: dict | None = None,
         return "unchecked"
     finally:
         try:
-            os.unlink(tmp)
+            if tmp:
+                os.unlink(tmp)
         except OSError:
             pass
     if not ids:
         return "missing"
-    # every step-th id from a random start: any run of `step` or more lost articles is always hit
-    step = max(1, len(ids) // n)
-    pick = ids if len(ids) <= n else ids[random.randrange(step)::step][:n]
+    # n ids evenly spaced over the whole list from a random start, the last articles included: any
+    # run of len/n (rounded up) or more lost articles is always hit
+    off = random.randrange(len(ids))
+    pick = ids if len(ids) <= n else [ids[(i * len(ids) + off) // n] for i in range(n)]
     for label, fn in providers:
         if label in dead:
             return "unchecked"
