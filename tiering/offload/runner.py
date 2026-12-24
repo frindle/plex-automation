@@ -4905,11 +4905,12 @@ class Runner:
             self._spawn_promote_workers()
 
         # ---- demotes
-        dcands = []
+        dcands, seen = [], set()
         for a in acts:
             if a.kind == "demote":
                 for r in sorted(rows_by_rk[a.rating_key], key=lambda r: r["id"]):
-                    if all(r["id"] != c["id"] for c in dcands):
+                    if r["id"] not in seen:
+                        seen.add(r["id"])
                         dcands.append(r)
         for r in rows:  # an offload a crash left half done is resumed, not restarted
             if r["state"] == "offloading":

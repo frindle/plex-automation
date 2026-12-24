@@ -325,6 +325,20 @@ def test_demote_gb_cap_per_night(tmp_path, monkeypatch):
     assert len(w.ops("demote")) == 3
 
 
+def test_planning_does_not_scan_the_queue_once_for_every_row(tmp_path, monkeypatch):
+    class Id(str):  # counts the comparisons of a list scan; a set asks the hash
+        n = 0
+
+        def __ne__(self, other):
+            Id.n += 1
+            return str.__ne__(self, other)
+    w = World(tmp_path, monkeypatch, apply=False)
+    for i in range(60):
+        w.row(Id(f"m{i:02d}"), i, w.movie(i), "whole")
+    w.run()
+    assert w.runner.counts["demotes_planned"] == 60 and Id.n < 600  # the scan made 1770
+
+
 class _SpentReads:
     """The rolling counter of whole-file reads after a day of promotes: all of it used."""
 
