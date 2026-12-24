@@ -233,9 +233,11 @@ def test_a_par2_refusal_is_asked_again_as_soon_as_the_answer_may_differ(tmp_path
         rig.close()
 
 
-def test_a_par2_the_provider_did_not_serve_is_asked_for_again_the_next_night(tmp_path, monkeypatch):
+@pytest.mark.parametrize("why", ["par2 not fetched: provider timeout", "par2 not fetched: unreachable",
+                                 "no match, the post cannot be placed: no provider connection free", "switched off"])
+def test_a_par2_refusal_that_says_nothing_of_the_file_is_not_remembered(tmp_path, monkeypatch, why):
     rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], {"hash": {
-        "ok": False, "path": "full", "why": "par2 not fetched: provider timeout"}})
+        "ok": False, "path": "full", "why": why}})
     try:
         rig.runner._demote_one(rig.db, id, rig.clock())
         rig.runner._demote_one(rig.db, id, rig.clock() + 86400.0)

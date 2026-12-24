@@ -5743,10 +5743,11 @@ class Runner:
                     with self.mu:
                         self.restore_miss[str(id)] = now
                     self._kv_set_copy(db, "restore_miss", self.restore_miss)
-                # a provider that did not answer for the PAR2 is tonight's trouble, not the file's: not remembered
+                # not remembered: a provider that did not answer for the PAR2 (tonight's trouble, not
+                # the file's) and a PAR2 check that is switched off (a setting, changed without notice here)
                 if list(q.reasons) == ["par2_unproven"] and not any(
                         w in str((bad.get("hash") or {}).get("why") or "")
-                        for w in ("provider", "unreachable", "closed")):
+                        for w in ("provider", "unreachable", "closed", "switched off")):
                     with self.mu:
                         self.par2_miss[str(id)] = [now, ls.st_size, ls.st_mtime_ns]
                     self._kv_set_copy(db, "par2_miss", self.par2_miss)
