@@ -203,3 +203,12 @@ def test_encoder_packets_that_are_not_whole_units_raise_instead_of_playing_silen
     for bad in ([], [bytes(8)], [good, good[:6]]):
         with pytest.raises(stitch.ToolError):
             stitch.thd_whole(bad, 2)
+
+
+def test_thd_stamp_same_tick_from_any_block():
+    # the tick aux_block gives a unit (ms + round(stamp * 1000)) must not depend on which block made it
+    d, g1 = 1 / 1200, 0.00083
+    for j in range(0, 60000, 7):
+        ticks = {ms + round(stitch.thd_stamp(g1, j, d, ms) * 1000) for ms in (0, 1, 999, 4321, 123457, 899999)}
+        assert len(ticks) == 1, j
+        assert ticks == {round((g1 + j * d) * 1000)}

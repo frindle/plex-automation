@@ -3869,6 +3869,12 @@ def thd_fit(make, budget):
     raise ToolError("even %d significant bits take %d bytes where the original's units left %d" % (THD_BITS[-1], sum(map(len, us)), budget))
 
 
+def thd_stamp(g1, j, d, ms):
+    """seconds from a block's start (ms whole ms into the gap) of the unit j on the grid. aux_block adds ms back after rounding to
+    ms: the tick is rounded from j alone, not from the block's start, or a unit on a half-ms tie gets two ticks from two blocks"""
+    return (round((g1 + j * d) * 1000) - ms) / 1000
+
+
 def truehd_grid(pre, post, g0, d):
     """(units from the original's last stored unit to post[0], samples per unit or None, that unit's input timing): the unit
     count by index, as the stamps (whole ms) can be a unit off while the input timing (samples, wrapping) is not. u is None
@@ -6195,7 +6201,8 @@ def plan(a, rep, work):
         if cnt < 1:
             return []
         us = thd_make(t, idx, j0, cnt, g["bits"])
-        return [(g["g1"] + (j0 + i) * g["d"] - (ss - off), x, g["d"]) for i, x in enumerate(us)]
+        ms = round((ss - off - lo_s) * 1000)  # aux_block's block start, whole milliseconds
+        return [(thd_stamp(g["g1"] - lo_s, j0 + i, g["d"], ms), x, g["d"]) for i, x in enumerate(us)]
 
     def thd_track(t, idx, lo_n, hi_n):
         """a TrueHD track rebuilt from whatever donor there is: its audio encoded to TrueHD in the original's layout and rate (the
