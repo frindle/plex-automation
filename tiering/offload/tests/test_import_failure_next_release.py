@@ -493,6 +493,7 @@ def test_a_bad_nzb_with_no_listing_after_it_is_still_nzb_bad(world, tmp_path):
     world.nz.releases["exact"]["nzb"] = make_nzb(IDS, seg_bytes=0)
     r = run_keeping_strikes(world, tmp_path)
     assert r.reasons == ["nzb_bad"] and r.steps["nzb"]["why"] == "zero_size" and world.am.uploads == []
+    assert r.steps["nzb"]["struck_why"] == ["nzb_bad"]  # the runner's log line names the strike
 
 
 def test_under_one_percent_missing_imports_and_step_4_refuses_it(world, tmp_path):
