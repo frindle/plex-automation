@@ -107,6 +107,19 @@ def test_search_reads_the_next_page_when_a_page_is_full():
     assert spent == 3 and [q.get("offset") for q in s.queries] == [None, "2", "4"]
 
 
+def test_an_item_that_cannot_be_used_does_not_make_a_full_page_the_last():
+    rel = {f"g{i}": {"title": f"Movie.{i}", "nzb": make_nzb([f"{i}@x"])} for i in range(5)}
+    rel["g1"]["title"] = ""  # sent, counted by the indexer's paging, not usable
+    s = FakeNewznab(rel)
+    try:
+        c = client(s)
+        got = c.search(title="Movie", imdb_id="tt1", limit=2)
+        spent = c.searches
+    finally:
+        s.close()
+    assert [r.title for r in got] == ["Movie.0", "Movie.2", "Movie.3", "Movie.4"] and spent == 3
+
+
 def test_tv_search_params():
     s = FakeNewznab({})
     try:

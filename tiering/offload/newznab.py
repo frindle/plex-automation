@@ -1204,7 +1204,7 @@ class NewznabClient:
                     return out
                 raise
             try:
-                got = self._parse(ix, self._get(ix, p))
+                got, sent = self._parse_page(ix, self._get(ix, p))
             except NewznabError as e:
                 self._note(ix.name, e)
                 if page:  # a later page failing keeps the releases already read
@@ -1212,7 +1212,7 @@ class NewznabClient:
                 raise
             self._note(ix.name, None)
             out.extend(got)
-            if len(got) < limit:  # a short page is the last one
+            if sent < limit:  # a short page is the last one; an item that cannot be used still fills it
                 break
         return out
 
@@ -1270,6 +1270,10 @@ class NewznabClient:
                         n, len(self.indexers), why, e)
 
     def _parse(self, ix: Indexer, raw: bytes) -> list[Release]:
+        return self._parse_page(ix, raw)[0]
+
+    def _parse_page(self, ix: Indexer, raw: bytes) -> tuple[list[Release], int]:
+        """The usable releases of one page, and how many items the indexer sent in it."""
         try:
             root = ET.fromstring(raw)
         except ET.ParseError:
@@ -1293,7 +1297,7 @@ class NewznabClient:
                 out.append(rel)
         if items and not out:  # a feed with items and not one of them usable: the format moved
             self._unreadable("feed-items-unreadable", raw)
-        return out
+        return out, items
 
     def _unreadable(self, signal: str, raw: bytes) -> None:
         if self._on_unreadable is None:
