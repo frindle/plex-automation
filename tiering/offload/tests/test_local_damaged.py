@@ -233,7 +233,8 @@ def test_a_par2_refusal_is_asked_again_as_soon_as_the_answer_may_differ(tmp_path
 
 
 @pytest.mark.parametrize("why", ["par2 not fetched: provider timeout", "par2 not fetched: unreachable",
-                                 "no match, the post cannot be placed: no provider connection free", "switched off"])
+                                 "no match, the post cannot be placed: no provider connection free", "switched off",
+                                 "par2 unreadable: bad packet"])
 def test_a_par2_refusal_that_says_nothing_of_the_file_is_not_remembered(tmp_path, monkeypatch, why):
     rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], {"hash": {
         "ok": False, "path": "full", "why": why}})
