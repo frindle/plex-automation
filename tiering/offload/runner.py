@@ -5552,6 +5552,9 @@ class Runner:
         if self.cfg.apply and self.deps.page_opens is not None and self.deps.weekly is not None:
             threading.Thread(target=self._page_feed_forever, daemon=True).start()
             threading.Thread(target=self._page_check_forever, daemon=True).start()
+        if self.cfg.apply:  # idles without /state/slow-swap/plan.json
+            from . import slowpull
+            threading.Thread(target=slowpull.forever, args=(self.cfg, self.stop), daemon=True).start()
         while not self.stop.is_set():
             try:
                 self.run_pass()
