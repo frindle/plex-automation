@@ -350,7 +350,7 @@ def test_idle_links_that_all_fail_still_do_not_kill_the_file_before_a_fresh_try(
     u = ur.UsenetFile(nzb_of(("x.mkv", mids, P)), srv.cfg(), len(data), conn_factory=lc.factory(body_fails=True))
     with pytest.raises(ur.CannotTell):  # fresh links fail too: the provider is down
         u.read(0, 10)
-    assert u.failed == "provider network"
+    assert not u.failed and u.down[0][0] > time.monotonic()  # held for a while, not ended for good
     u.close()
 
 
@@ -458,6 +458,28 @@ def test_peek_gives_a_link_that_answered_back_whole(srv):
     idle = budget(cfg).idle
     assert len(idle) == 1 and budget(cfg).used == 1  # the link is kept, not closed
     assert idle[0][0].sock.gettimeout() == 30.0  # and no longer has the peek's own short timeout
+
+
+def test_an_expired_idle_link_is_closed_before_a_taker_waits_and_counted_until_then():
+    """A background taker that had to wait held the expired links open and uncounted for its
+    whole wait: other takers opened new ones beside them, past the provider's limit."""
+    cfg = cfg_of(conns=3, port=4)  # the background share is 1
+    busy = ns.take(cfg, factory=FakeConn)  # and it is out
+    p = ns.take(cfg, priority=True, factory=FakeConn)
+    ns.give(cfg, p, ok=True, priority=True, factory=FakeConn)
+    b = budget(cfg)
+    b.idle = [(c, f, t - ns.IDLE_MAX_S - 1) for c, f, t in b.idle]  # idle for too long
+    seen, got = [], []
+    p.close = lambda: seen.append(b.used)  # the count at the moment the old link closes
+    t = threading.Thread(target=lambda: got.append(ns.take(cfg, deadline=time.monotonic() + WAIT, factory=FakeConn)))
+    t.start()
+    try:
+        until(lambda: b.used == 1, "the expired link's slot to be given back")
+        assert seen == [2] and not got  # closed while the taker still waits, and counted when it closed
+    finally:
+        ns.give(cfg, busy, ok=True, factory=FakeConn)
+        t.join(WAIT)
+    assert got == [busy]
 
 
 def test_peek_takes_its_link_from_the_budget(srv):

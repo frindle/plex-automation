@@ -440,6 +440,19 @@ def test_quality_is_set_after_our_own_rescan_completes(tmp_path, monkeypatch):
     assert body["releaseGroup"] == "GRP" and body["edition"] == "x"  # empty values are not applied
 
 
+def test_the_row_takes_the_releases_own_name_not_the_nzb_files(tmp_path, monkeypatch):
+    # a batch saves the NZB under its own key; the name every quality check reads is in the release file
+    name = "Movie.2000.2160p.UHD.BluRay.Remux.HEVC-GRP"
+    rc, w, _ = qmain(tmp_path, monkeypatch, QRadarr(), sidecar={**REL, "sceneName": name})
+    assert rc == 0 and w.importer.calls[0][1] == name
+    assert [r[0] for r in w.db.execute("SELECT release_name FROM files WHERE id != ?", (OLD,))] == [name]
+
+
+def test_a_release_file_without_a_name_keeps_the_nzb_files_name(tmp_path, monkeypatch):
+    rc, w, _ = qmain(tmp_path, monkeypatch, QRadarr(), sidecar={**REL, "sceneName": " "})
+    assert rc == 0 and w.importer.calls[0][1] == "Movie"
+
+
 def test_no_sidecar_sets_nothing(tmp_path, monkeypatch, caplog):
     r = QRadarr()
     rc, w, _ = qmain(tmp_path, monkeypatch, r, sidecar=None)
@@ -456,6 +469,12 @@ def test_a_failed_quality_step_returns_3_and_keeps_the_import(tmp_path, monkeypa
     rc, w, _ = qmain(tmp_path, monkeypatch, QRadarr(**kw))
     assert rc == 3 and len(w.importer.calls) == 1
     assert w.db.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 2
+
+
+def test_quality_only_sets_the_quality_without_a_second_import(tmp_path, monkeypatch):
+    r = QRadarr()
+    rc, w, _ = qmain(tmp_path, monkeypatch, r, "--quality-only")
+    assert rc == 0 and not w.importer.calls and len(r.puts) == 1
 
 
 def test_dry_run_does_not_rescan_or_put(tmp_path, monkeypatch):

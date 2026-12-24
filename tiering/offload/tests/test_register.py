@@ -359,6 +359,24 @@ def test_a_second_link_to_the_same_entry_is_not_adopted(tmp_path, arrs):
     assert st.rows[ID]["lib_path"] == f"{tmp_path}/lib/old.mkv"
 
 
+def test_a_rename_onto_a_path_a_stale_row_still_lists_does_not_stop_the_pass(tmp_path, arrs):
+    """Renamed away while whole (the old row kept the path), offloaded, renamed back: the unique
+    lib_path refuses the move. That entry is skipped; the files listed after it still register."""
+    from tiering.offload import state as real
+    db = real.open_db(str(tmp_path / "state.db"))
+    back = link(tmp_path, "back.mkv")
+    mk(tmp_path, "next.mkv")
+    real.upsert(db, {"id": "f" * 16, "lib_path": back, "state": "whole", "size": 100, "mtime_ns": 5})
+    real.upsert(db, offloaded_row(tmp_path, "away.mkv"))
+    a = arrs(movies=[movie("/data/back.mkv"), movie("/data/next.mkv")])
+    out = rg.register(db, True, state=real, radarrs=[rg.ArrClient(a.url, a.key)], sonarrs=[],
+                      arr_map=f"/data={tmp_path}/lib")
+    assert out["renamed"] == 0 and out["renamed_skipped"] == 1 and out["new"] == 1 and out["errors"] == 0
+    assert real.get(db, ID)["lib_path"] == f"{tmp_path}/lib/away.mkv"
+    assert real.by_path(db, f"{tmp_path}/lib/next.mkv")["state"] == "whole"
+    db.close()
+
+
 def test_only_offloaded_or_failed_rows_are_adopted(tmp_path, arrs):
     link(tmp_path, "new.mkv")
     st = FakeState([offloaded_row(tmp_path, "old.mkv", state="promoting")])
@@ -385,6 +403,22 @@ def test_adopting_writes_nothing_on_a_dry_run(tmp_path, arrs):
     out = run(st, [arrs(movies=[movie("/data/new.mkv")])], apply=False, tmp_path=tmp_path)
     assert out["renamed"] == 1
     assert st.rows[ID]["lib_path"] == f"{tmp_path}/lib/old.mkv"
+
+
+def test_a_batch_key_stored_as_the_release_name_is_replaced_by_the_arrs_scene_name(tmp_path, arrs):
+    mk(tmp_path, "m.mkv")
+    st = FakeState([offloaded_row(tmp_path, "m.mkv", kind="movie", release_name="r0-m12")])
+    out = run(st, [arrs(movies=[movie("/data/m.mkv")])], tmp_path=tmp_path)
+    assert st.rows[ID]["release_name"] == "Movie.2020.1080p.BluRay-GRP" and out["identity_refreshed"] == 1
+    assert st.rows[ID]["state"] == "offloaded" and st.rows[ID]["sha256"] == "a" * 64
+    st.rows[ID]["release_name"] = "Other.2020.Remux-GRP"  # a real name is never rewritten
+    run(st, [arrs(movies=[movie("/data/m.mkv")])], tmp_path=tmp_path)
+    assert st.rows[ID]["release_name"] == "Other.2020.Remux-GRP"
+    m = movie("/data/m.mkv")
+    m["movieFile"].pop("sceneName")  # no scene name: the file's name would say no more than the key
+    st.rows[ID]["release_name"] = "r0-m12"
+    run(st, [arrs(movies=[m])], tmp_path=tmp_path)
+    assert st.rows[ID]["release_name"] == "r0-m12"
 
 
 def test_pool_paths_swaps_the_disk_for_each_pool():

@@ -243,11 +243,10 @@ def _close_all(conns):
             pass
 
 
-def _expire(b: _Budget, now: float) -> list:  # under _CV: idle links too old to trust
+def _expire(b: _Budget, now: float) -> list:  # under _CV: idle links too old to trust, still counted
     old = [e[0] for e in b.idle if now - e[2] > IDLE_MAX_S]
     if old:
         b.idle = [e for e in b.idle if now - e[2] <= IDLE_MAX_S]
-        b.used -= len(old)
     return old
 
 
@@ -272,7 +271,16 @@ def take(cfg: ProviderCfg, *, priority: bool = False, deadline: float | None = N
             b = _B.setdefault(_bkey(cfg), _Budget())
             while True:
                 now = time.monotonic()
-                close_now += _expire(b, now)
+                old = _expire(b, now)
+                if old:  # closed now, counted until then (as in give): a taker that waits held them open and uncounted
+                    _CV.release()
+                    try:
+                        _close_all(old)
+                    finally:
+                        _CV.acquire()
+                        b.used = max(0, b.used - len(old))
+                        _CV.notify_all()
+                    continue
                 if priority or (b.waitp == 0 and b.nonprio < share):
                     pick = None
                     if not fresh:

@@ -505,7 +505,12 @@ class ImportClient:
             if slot:
                 st = (slot.get("status") or "").lower()
                 if st == "completed":
-                    path = self._remote_path(slot, want_size)
+                    try:
+                        path = self._remote_path(slot, want_size)
+                    except ImportFailed:  # no path, no media: no caller gets this job id, no row reads it
+                        # (a listing that only failed keeps it: another row's file can be at that path)
+                        self._drop_failed(job_id)
+                        raise
                     with self._jobs_mu:
                         self._jobs[path] = job_id
                     return path

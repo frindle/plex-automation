@@ -81,7 +81,7 @@ def _skip(entry, apply, now):
             return now - datetime.fromisoformat(entry["at"]) < RETRY_AFTER
         except (KeyError, ValueError):
             return False
-    return s == "picked" and not apply  # a dry run has nothing more to say about a pick
+    return s in ("picked", "quality") and not apply  # a dry run has nothing more to say about a pick
 
 
 YEAR = re.compile(r"(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])")
@@ -181,7 +181,7 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
         return 2
     fetch = fetch or _fetch
     run_born = run_born or (lambda a: born.main(a, env=env))
-    n = dict(imported=0, picked=0, refused=0, no_remux=0, no_keep=0, failed=0, skipped=0)
+    n = dict(imported=0, picked=0, refused=0, no_remux=0, no_keep=0, failed=0, skipped=0, quality=0)
     start, fails, rc = clock(), 0, 0
 
     def record(key, status, why, nzb=None):
@@ -235,15 +235,16 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
             side = os.path.join(tmpdir, key + ".json")
             kept = False
             hard = False  # born rc 2 or 3, or an exception
+            prior = state.get(key) or {}
+            have = bool(args.apply) and os.path.exists(prior.get("nzb") or "") and os.path.exists(side)
+            owed = have and prior.get("status") == "quality"  # imported: only the arr's quality is still to set
             try:
                 f = c.get("/api/v3/moviefile/%d" % f["id"]) or f  # the movie list's copy can lack mediaInfo
                 res = qual(f).get("resolution")
                 need = hdr_need((f.get("mediaInfo") or {}).get("videoDynamicRangeType"))
                 tag += f" {res}p hdr={','.join(sorted(need)) or '-'}"
-                prior = state.get(key) or {}
                 status, why = "no_remux", "no matching usenet Remux"
-                if args.apply and prior.get("status") == "picked" and os.path.exists(prior.get("nzb") or "") \
-                        and os.path.exists(side):
+                if have and prior.get("status") in ("picked", "quality"):
                     rels = [None]  # reuse: no search
                     nzb = prior["nzb"]
                 elif args.keep:
@@ -265,9 +266,13 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                             json.dump({"quality": r["quality"], "releaseGroup": r.get("releaseGroup"),
                                        "sceneName": r["title"]}, fh)
                     b = run_born(["--nzb", nzb, "--movie-id", str(m["id"]), "--radarr", str(i),
-                                  "--release-json", side] + ([] if args.apply else ["--dry-run"]))
+                                  "--release-json", side] + ([] if args.apply else ["--dry-run"])
+                                 + (["--quality-only"] if owed else []))
                     if b == 0:
                         status, why = ("done", "imported") if args.apply else ("picked", "dry run pick")
+                        break
+                    if b == 3 or owed:  # imported: the next run sets the quality alone, a second import would swap the row again
+                        status, why, hard, kept = "quality", "imported, quality not set", True, True
                         break
                     if b == 1:
                         status, why, refused = "refused", "born refused the import", True
@@ -279,6 +284,8 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                         status = "refused"
             except Exception as ex:  # noqa: BLE001  # never the message: it can hold a URL
                 status, why, hard = "failed", type(ex).__name__, True
+                if owed:  # still imported: "failed" would drop the files and the next run would import again
+                    status, kept, nzb = "quality", True, prior["nzb"]
             if status == "picked":
                 kept = True
             record(key, status, why, nzb if kept else None)
@@ -295,8 +302,9 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                 log.error("born_batch: %d failures in a row, stopping", fails)
                 rc, stop = 1, True
                 break
-    log.info("born_batch: imported=%d picked=%d refused=%d no_remux=%d no_keep=%d failed=%d skipped=%d",
-             n["imported"], n["picked"], n["refused"], n["no_remux"], n["no_keep"], n["failed"], n["skipped"])
+    log.info("born_batch: imported=%d picked=%d refused=%d no_remux=%d no_keep=%d failed=%d skipped=%d quality=%d",
+             n["imported"], n["picked"], n["refused"], n["no_remux"], n["no_keep"], n["failed"], n["skipped"],
+             n["quality"])
     return rc
 
 

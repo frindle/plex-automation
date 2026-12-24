@@ -13,7 +13,8 @@ in a RAR volume set (RAR5 or RAR 1.5-4.x; named ``.partN.rar``, or ``.rar``, ``.
 ``.r01``...), whose headers must say exactly where each volume's slice sits. Parts must be
 of one size (all but the last). Compressed or encrypted sets, obfuscated names and
 anything else unexpected is "cannot tell", and so is a provider that cannot be asked.
-Bytes are never returned from a guessed position.
+Bytes are never returned from a guessed position (a lenient read, whose caller checks the bytes,
+takes a volume whose first part is lost at its predicted one).
 """
 from __future__ import annotations
 
@@ -331,10 +332,6 @@ class UsenetFile:
             self.down[i] = (time.monotonic() + DOWN_HOLD, e)
             raise
 
-    def _all_down(self) -> bool:
-        now = time.monotonic()
-        return all(t > now for t, _ in self.down)
-
     def _body_once(self, i: int, mid: str) -> list[bytes]:
         for attempt in range(2):  # a dropped link gets one fresh connection
             c = self._take(i, fresh=bool(attempt))  # the retry never takes another idle link: it may be as stale
@@ -359,7 +356,7 @@ class UsenetFile:
     def _part(self, mid: str):
         """One article, decoded and CRC-checked, from the first provider that holds it whole: one
         that lacks it, holds it damaged or cannot be reached hands it to the next."""
-        damaged = down = None
+        damaged = busy = down = None
         for i in range(len(self.cfgs)):
             if self.down[i][0] > time.monotonic():
                 down = down or self.down[i][1]
@@ -368,14 +365,18 @@ class UsenetFile:
                 return ydecode(self._body(i, mid))
             except ArticleMissing:
                 pass
-            except CannotTell as e:
+            except Permanent as e:
                 damaged = damaged or e
+            except CannotTell as e:
+                busy = busy or e
             except NntpUnavailable as e:
                 down = down or e
+        if busy:
+            raise busy
+        if down:  # a provider that was not asked may hold it whole: no verdict on the article yet
+            raise down
         if damaged:
             raise damaged
-        if down:
-            raise down
         raise ArticleMissing("article not on any provider")
 
     def _parts(self, mids: list[str]) -> list:
@@ -384,9 +385,14 @@ class UsenetFile:
         if len(mids) < 2 or FILE_CONNS < 2:
             return [self._part(m) for m in mids]
         with self._deadline() as dl:
+            box = [dl]  # this read's deadline, shared by the worker threads
+
             def one(m):
-                with self._deadline(dl):  # the worker threads fetch under this read's deadline
-                    return self._part(m)
+                with self._deadline(box[0]):
+                    try:
+                        return self._part(m)
+                    finally:  # a body that arrived moved it on: the parts started after this one wait by that
+                        box[0] = max(box[0], self.tl.dl)
             with ThreadPoolExecutor(min(FILE_CONNS, len(mids))) as ex:
                 try:
                     futs = [ex.submit(one, m) for m in mids]
@@ -403,8 +409,13 @@ class UsenetFile:
 
     def _find(self):
         entries = nzb_entries(self.nzb_bytes)
-        for _subj, ids in entries[:MAX_FILES_PROBED]:
-            info, data = self._first(ids[0])  # cached: a RAR set's probed volumes are reused
+        for subj, ids in entries[:MAX_FILES_PROBED]:
+            try:
+                info, data = self._first(ids[0])  # cached: a RAR set's probed volumes are reused
+            except (ArticleMissing, Permanent):
+                if not re.search(r"\.r(ar|\d\d)\b", subj, re.I):
+                    raise
+                continue  # a volume is not the file itself: _volume says what its loss costs
             if info["size"] != self.size:
                 continue
             if info["begin"] != 1 or not data:
@@ -432,13 +443,17 @@ class UsenetFile:
             m, r = _PART.search(name), re.search(r"\.r(\d{2})$", name, re.I)
             n = int(m.group(1)) if m else 1 if _BARE.search(name) else 2 + int(r.group(1)) if r else None
             if n is not None:
-                vols.append((n, ids))
+                vols.append((n, ids, re.sub(r"(\.part\d+)?\.r(ar|\d{2})$", "", name, flags=re.I).lower()))
+        if sorted(v[0] for v in vols) != list(range(1, len(vols) + 1)):
+            # a second RAR beside the set (subtitles, a sample) is one more volume 1: the set of the
+            # largest file alone, and its headers still have to name a stored file of this size
+            vols = [v for v in vols if v[2] == vols[0][2]]
         vols.sort(key=lambda v: v[0])
-        if not vols:
-            raise CannotTell("no posted file of this size")
-        if [n for n, _ in vols] != list(range(1, len(vols) + 1)) or len(vols) > MAX_VOLUMES:
-            raise CannotTell("rar volumes are not 1..V")
-        self.vols, self.ordered = [ids for _, ids in vols], False
+        if not vols:  # what the NZB lists, the same on every try: Permanent
+            raise Permanent("no posted file of this size")
+        if [v[0] for v in vols] != list(range(1, len(vols) + 1)) or len(vols) > MAX_VOLUMES:
+            raise Permanent("rar volumes are not 1..V")
+        self.vols, self.ordered = [v[1] for v in vols], False
         try:
             self._heads()
             for k in range(min(len(self.vols), 2)):
@@ -495,13 +510,24 @@ class UsenetFile:
         start = self.d1 + (v - 1) * self.d2
         return start, self.h2, (self.d2 if v < len(self.vols) - 1 else self.size - start)
 
-    def _volume(self, v: int):
+    def _volume(self, v: int, lenient: bool = False):
         """Volume v's (ids, part size, volume size, start, data offset, data length), checked
-        once against its own first part: what the headers predicted must be what it says."""
+        once against its own first part: what the headers predicted must be what it says.
+        ``lenient``: a volume whose first part is lost is taken as predicted, with the sizes its
+        second part names, so one lost article is not the whole volume."""
         if v in self.lay:
             return self.lay[v]
         ids, n = self.vols[v], len(self.vols)
-        info, data = self._first(ids[0])
+        try:
+            info, data = self._first(ids[0])
+        except (ArticleMissing, Permanent):
+            if not lenient or len(ids) < 2:
+                raise
+            info, _ = self._first(ids[1])
+            p, vsize, (start, off, ln) = info["begin"] - 1, info["size"], self._span(v)
+            if p < 1 or (len(ids) - 1) * p >= vsize or len(ids) * p < vsize or off + ln > vsize:
+                raise CannotTell("rar volume differs from the prediction") from None
+            return ids, p, vsize, start, off, ln  # not kept in `lay`: a strict read still says it is lost
         if v and not self.ordered and self._head(v)["vol"] not in (None, v):
             self._reorder()  # positions below v are already numbered right and do not move
             return self._volume(v)
@@ -523,7 +549,7 @@ class UsenetFile:
         self.lay[v] = (ids, p, vsize, start, off, ln)
         return self.lay[v]
 
-    def _plan_rar(self, off: int, n: int) -> list:
+    def _plan_rar(self, off: int, n: int, lenient: bool) -> list:
         """The parts of a RAR set's range: (id, begin, size, lo, hi, cached) with the slice of each
         part's bytes to keep."""
         plan = []
@@ -532,7 +558,7 @@ class UsenetFile:
             a, b = max(off, start), min(off + n, start + ln)
             if a >= b:
                 continue
-            ids, p, vsize, *_ = self._volume(v)
+            ids, p, vsize, *_ = self._volume(v, lenient)
             q, e = doff + a - start, doff + b - start
             for k in range(q // p, (e - 1) // p + 1):
                 mid = ids[k]
@@ -540,15 +566,16 @@ class UsenetFile:
         return plan
 
     def read(self, off: int, n: int, lenient: bool = False) -> bytes:
-        """``lenient``: an article no provider has reads as zeros (as AltMount serves it), so only
-        that article's bytes are wrong, not the whole range."""
+        """``lenient``: an article no provider has whole (lost, or damaged where it is held) reads
+        as zeros, so only that article's bytes are wrong, not the whole range. The caller checks
+        the bytes (slice MD5, chunk digest): zeros are never taken for the file's."""
         with self._deadline():  # one deadline for all this call's waits for a link
             return self._read(off, n, lenient)
 
     def _gone_ok(self, mid: str):
         try:
             return self._part(mid)
-        except ArticleMissing:
+        except (ArticleMissing, Permanent):  # damaged on every provider that has it is as gone as lost
             return None, None
 
     def _read(self, off: int, n: int, lenient: bool = False) -> bytes:
@@ -561,7 +588,7 @@ class UsenetFile:
                 if off < 0 or n <= 0 or off + n > self.size:
                     raise CannotTell("range outside the file")
                 if self.vols is not None:
-                    plan = self._plan_rar(off, n)
+                    plan = self._plan_rar(off, n, lenient)
                 else:
                     p = self.part
                     plan = [(self.ids[k], k * p + 1, self.size, max(off - k * p, 0), min(off + n - k * p, p),
@@ -582,9 +609,9 @@ class UsenetFile:
                 raise CannotTell("range")
             return bytes(out)
         except NntpUnavailable as e:
-            if self._all_down():
-                self._fail(f"provider {e.kind}")  # do not keep knocking tonight
-            raise ProviderDown(f"provider {e.kind}") from None  # not all down: this article only, another provider serves the rest
+            # not remembered in `failed`: the hold in `down` keeps from knocking and ends by itself, so a
+            # reader that lives as long as a promote answers again after a short outage
+            raise ProviderDown(f"provider {e.kind}") from None
         except CannotTell as e:
             if self.ids is None and (self.vols is None or len(self.lay) < min(len(self.vols), 2)) \
                     and not isinstance(e, NoConnection):
@@ -659,7 +686,8 @@ class UsenetFile:
         """(start, length, head, tail) per volume of the stored RAR5 set that holds L: L's
         slice [start, start + length) sits between ``head`` (the volume's bytes before it)
         and ``tail`` (after it), both fetched and CRC-checked. The volume is exactly
-        head + L's slice + tail when the upload is L. CannotTell as ``read`` does."""
+        head + L's slice + tail when the upload is L. A part no provider has whole is zeros in
+        them (the callers check every volume by its MD5s). CannotTell as ``read`` does."""
         with self.mu:
             try:
                 if self.vols is None:
@@ -667,21 +695,24 @@ class UsenetFile:
                         self._find_rar(nzb_entries(self.nzb_bytes))
                     except CannotTell as e:
                         self.vols = None
-                        if not isinstance(e, NoConnection):
-                            self._fail(str(e))  # as read(): no file to read
+                        if self.ids is None and not isinstance(e, NoConnection):
+                            self._fail(str(e))  # as read(): no file to read (a plain post found is still read)
                         raise
                 out = []
                 for v in range(len(self.vols)):
                     start, off, ln = self._span(v)
-                    ids, p, vsize, *_ = self._volume(v)
+                    ids, p, vsize, *_ = self._volume(v, lenient=True)
                     if vsize - off - ln > RAR_TAIL_MAX:
                         raise Permanent("rar volume holds more after the file")
-                    head = self._first(ids[0])[1][:off]
-                    self.first.pop(ids[0], None)  # not kept: a long set would hold every first part
+                    head = ((self.first.get(ids[0]) or self._gone_ok(ids[0]))[1] or bytes(off))[:off]
+                    for m in ids[:2]:
+                        self.first.pop(m, None)  # not kept: a long set would hold every first part
                     k0, tail = (off + ln) // p, bytearray()
                     for k in range(k0, len(ids)):
-                        info, data = self._part(ids[k])
-                        if info["begin"] != k * p + 1 or info["size"] != vsize:
+                        info, data = self._gone_ok(ids[k])
+                        if info is None:
+                            data = bytes(min(p, vsize - k * p))
+                        elif info["begin"] != k * p + 1 or info["size"] != vsize:
                             raise Permanent("part out of place")
                         tail += data
                     tail = bytes(tail[off + ln - k0 * p:])
@@ -729,8 +760,8 @@ class DirectReader:
         except ArticleMissing:
             return bytes(length)
         except ProviderDown:
-            with self.mu:  # a UsenetFile that found all down stays failed; the promote's next retry asks anew
-                if f.failed and self.files.get(remote_path) is f:
+            with self.mu:  # nobody watches a bulk restore: its next retry asks anew instead of waiting out DOWN_HOLD
+                if all(t for t, _ in f.down) and self.files.get(remote_path) is f:
                     del self.files[remote_path]
             raise
 

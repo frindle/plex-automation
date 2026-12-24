@@ -163,6 +163,24 @@ def test_a_wait_for_a_connection_ends_at_the_providers_timeout_and_is_not_rememb
     b.close()
 
 
+def test_a_part_that_arrived_gives_the_parts_started_after_it_a_fresh_wait(srv, monkeypatch):
+    """A fetch of many parts side by side outlives the deadline of its start (a recovery volume):
+    each part that arrived moves it on, as in a one-by-one read, or every later wait is 0 s."""
+    monkeypatch.setattr(ur, "FILE_CONNS", 2)
+    u, _data, _ids = make(srv, 2)
+    seen = {}
+
+    def part(m):
+        seen[m] = u.tl.dl  # the deadline this part's wait for a link has
+        u.tl.dl = time.monotonic() + 100  # what a body that arrived does
+        return m
+    monkeypatch.setattr(u, "_part", part)
+    with u._deadline(time.monotonic() - 1):  # the call's own deadline is long past
+        assert u._parts(["p0", "p1", "p2"]) == ["p0", "p1", "p2"]
+    assert seen["p2"] > time.monotonic()  # third of two workers: started after one had arrived
+    u.close()
+
+
 def test_close_during_a_fetch_gives_the_connection_up_when_it_returns(srv):
     u, data, _ = make(srv, 3)
     u.read(0, 10)
@@ -230,5 +248,5 @@ def test_every_provider_down_fails_a_multi_part_read(srv):
     u = ur.UsenetFile(nzb_of(("x.mkv", [f"m{i}@t" for i in range(6)], P)), srv.cfg(), 6 * P, conn_factory=factory)
     with pytest.raises(ur.CannotTell):
         u.read(0, 6 * P)
-    assert u.failed == "provider network"
+    assert not u.failed and u.down[0][0] > time.monotonic()  # held for a while, not ended for good
     u.close()

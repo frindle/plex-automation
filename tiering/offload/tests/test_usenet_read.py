@@ -5,6 +5,7 @@ on every quick reread, while the articles (CRC-checked) held L's bytes. That mus
 recorded as a bad copy, and a copy whose articles really differ must still be caught."""
 import json
 import os
+import time
 import zlib
 
 import pytest
@@ -458,6 +459,34 @@ def test_volumes_that_are_not_one_to_v_cannot_tell(srv):
     u.close()
 
 
+def test_a_plain_post_asked_for_rar_volumes_is_a_final_no_and_still_reads(srv):
+    """PAR2 repair asks for the volumes when no description has the file's length: that there are
+    none is a fact of the NZB (not tried again), and the promote's reads of the post go on."""
+    data = os.urandom(10_000)
+    ids = [f"m{i}@t" for i in range(4)]
+    post(srv, data, ids)
+    u = ur.UsenetFile(nzb_of(("x.mkv", ids, 3000)), srv.cfg(), len(data))
+    try:
+        assert u.read(0, 100) == data[:100]
+        with pytest.raises(ur.Permanent):
+            u.rar_volumes()
+        assert u.read(2000, 6000) == data[2000:8000]
+    finally:
+        u.close()
+
+
+def test_a_second_rar_beside_the_set_is_left_out(srv):
+    """A subtitles RAR in the same NZB is a second volume 1: it stopped every read of the set."""
+    extra = (b'<file subject="&quot;x.subs.rar&quot; yEnc (1/1)"><segments>'
+             b'<segment bytes="10" number="1">s1@t</segment></segments></file></nzb>')
+    nzb = rar_set(srv, RAR_DATA, RAR_PIECES).replace(b"</nzb>", extra)
+    u = ur.UsenetFile(nzb, srv.cfg(), len(RAR_DATA))
+    try:
+        assert u.read(990, 20) == RAR_DATA[990:1010]
+    finally:
+        u.close()
+
+
 def test_a_missing_article_of_a_rar_range_is_missing(srv):
     u = _rar_reader(srv, RAR_DATA, RAR_PIECES)
     try:
@@ -466,6 +495,20 @@ def test_a_missing_article_of_a_rar_range_is_missing(srv):
         with pytest.raises(ur.ArticleMissing):
             u.read(1999 + 400, 100)  # in volume 3, third part
         assert u.read(0, 10) == RAR_DATA[:10]  # a range failure is not remembered
+    finally:
+        u.close()
+
+
+def test_a_lost_first_article_of_a_rar_volume_costs_a_lenient_read_only_that_article(srv):
+    u = _rar_reader(srv, RAR_DATA, RAR_PIECES)
+    del srv.bodies["v3p0@t"]  # volume 3 holds 1999..2999; its header is in this article
+    try:
+        assert u.read(2600, 100, lenient=True) == RAR_DATA[2600:2700]
+        lost = u.first["v3p1@t"][0]["begin"] - 1 - u.h2  # the article less the volume's header
+        assert 0 < lost < 600
+        assert u.read(1900, 1200, lenient=True) == RAR_DATA[1900:1999] + bytes(lost) + RAR_DATA[1999 + lost:3100]
+        with pytest.raises(ur.ArticleMissing):
+            u.read(2600, 100)  # a strict read takes no volume whose own header it has not seen
     finally:
         u.close()
 
@@ -524,6 +567,57 @@ def test_a_damaged_article_is_permanent_not_a_transient_error(srv):
             u.fetch_parts([ids[0]])
     finally:
         u.close()
+
+
+def _damage(srv, mid, data, k, p=2500, n=4):
+    """Part k+1 on ``srv`` keeps its place and CRC line and loses its bytes: only the CRC tells."""
+    bad = yenc(b"x" * p, k + 1, n, k * p + 1, len(data))
+    bad[-1] = yenc(data[k * p:(k + 1) * p], k + 1, n, k * p + 1, len(data))[-1]
+    srv.bodies[mid] = bad
+
+
+def test_a_lenient_read_zeros_an_article_damaged_on_one_provider_and_gone_on_the_other(srv):
+    """PAR2 repair reads the range leniently and rebuilds what is wrong: a damaged article is one
+    lost article to it, not a reason to refuse the upload for good."""
+    data = os.urandom(10_000)
+    ids = [f"m{i}@t" for i in range(4)]
+    post(srv, data, ids)
+    two = FakeNntp([])
+    post(two, data, ids)
+    _damage(srv, ids[1], data, 1)
+    del two.bodies[ids[1]]
+    u = ur.UsenetFile(nzb_of(("x.mkv", ids, 3000)), srv.cfg(), len(data), alts=(two.cfg(),))
+    try:
+        with pytest.raises(ur.Permanent):
+            u.read(2000, 6000)  # the strict read still says so
+        assert u.read(2000, 6000, lenient=True) == data[2000:2500] + bytes(2500) + data[5000:8000]
+    finally:
+        u.close()
+        two.close()
+
+
+def test_a_damaged_article_is_no_verdict_while_the_other_provider_cannot_be_asked(srv):
+    """Damaged on the first provider, the second in its hold: it may hold the article whole, so
+    the answer is cannot tell (tried again later), never the final one."""
+    data = os.urandom(10_000)
+    ids = [f"m{i}@t" for i in range(4)]
+    post(srv, data, ids)
+    two = FakeNntp([])
+    post(two, data, ids)
+    _damage(srv, ids[1], data, 1)
+    u = ur.UsenetFile(nzb_of(("x.mkv", ids, 3000)), srv.cfg(), len(data), alts=(two.cfg(),))
+    try:
+        assert u.read(0, 100) == data[:100]
+        u.down[1] = (time.monotonic() + 60, ur.NntpUnavailable("network", "down"))
+        for lenient in (False, True):
+            with pytest.raises(ur.CannotTell) as e:
+                u.read(2000, 6000, lenient=lenient)
+            assert not isinstance(e.value, (ur.Permanent, ur.ArticleMissing)) and not u.failed
+        u.down[1] = (0.0, None)
+        assert u.read(2000, 6000) == data[2000:8000]  # the second provider had it whole all along
+    finally:
+        u.close()
+        two.close()
 
 
 def test_each_article_of_a_chunk_comes_from_a_provider_that_holds_it_whole(srv, monkeypatch, tmp_path):
@@ -792,12 +886,19 @@ def test_one_provider_down_and_an_article_missing_on_the_other_does_not_fail_the
         two.close()
 
 
-def test_every_provider_down_fails_the_reader(srv):
-    u, two, _data, _ids, _dials = _two(srv, True, True)
+def test_every_provider_down_is_held_and_the_reader_answers_again_when_the_hold_ends(srv):
+    """One reader serves a whole promote: a short outage of every provider must not end it."""
+    u, two, data, _ids, dials = _two(srv, True, True)
     try:
         with pytest.raises(ur.CannotTell):
             u.read(0, 100)
-        assert u.failed == "provider network"
+        assert not u.failed and dials == {"a": 1, "b": 1}
+        with pytest.raises(ur.CannotTell):
+            u.read(0, 100)
+        assert dials == {"a": 1, "b": 1}  # held: nothing is dialed
+        u.conn_factory = ur._Conn  # the line is back
+        u.down = [(0.0, None)] * 2  # and the hold has run out
+        assert u.read(0, 100) == data[:100]
     finally:
         u.close()
         two.close()
