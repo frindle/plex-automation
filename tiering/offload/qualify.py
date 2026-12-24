@@ -1359,9 +1359,13 @@ def compare_remote(reader, remote_path: str, lib_path: str, *, chunk: int | None
             if len(faults) > HASH_FAULT_MAX:
                 return False
         for pause in fault_pauses:
+            while pause > 0 and not stop.is_set():  # a second at a time: a stop does not wait out minutes
+                if halt is not None and halt():
+                    raise Stopping()
+                sleep(min(1.0, pause))
+                pause -= 1.0
             if stop.is_set():
                 return False
-            sleep(pause)
             done[0] += 1
             try:
                 got = reader.read_range(remote_path, off, n)
