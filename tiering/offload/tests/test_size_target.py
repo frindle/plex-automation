@@ -26,12 +26,12 @@ def test_size_limit():
     assert q.size_limit({**UHD, "size": None}) is None
 
 
-def pick(row, *releases):
+def pick(row, *releases, fit=None):
     s = FakeNewznab({f"g{i}": {"title": t, "nzb": make_nzb([f"m{i}@t"]), "size": n}
                      for i, (t, n) in enumerate(releases)})
     try:
         return q.score_restore(row, nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")]), IDS,
-                               stop_at=1)["candidate"]["title"]
+                               stop_at=1, fit=fit)["candidate"]["title"]
     finally:
         s.close()
 
@@ -41,6 +41,11 @@ def test_a_release_over_the_limit_comes_after_one_under_it(row):
     res = "2160p" if row is UHD else "1080p"
     assert pick(row, (f"Movie.2020.{res}.REMUX-AAA", 80 * GB),
                 (f"Movie.2020.{res}.WEB-DL.H264-ZZZ", 22 * GB)) == f"Movie.2020.{res}.WEB-DL.H264-ZZZ"
+
+
+def test_a_live_rebuilds_source_keeps_its_order():
+    assert pick(UHD, ("Movie.2020.2160p.WEB-DL.H264-AAA", 80 * GB), ("Movie.2020.2160p.WEB-DL.H264-ZZZ", 20 * GB),
+                fit=q.Fit(donor=True)) == "Movie.2020.2160p.WEB-DL.H264-AAA"
 
 
 def test_only_releases_over_the_limit_take_the_smallest():
@@ -116,6 +121,28 @@ def test_a_stored_pick_over_the_limit_is_used_when_the_search_finds_nothing(tmp_
     assert res["ok"] and res["source"] == "planned" and res["name"] == "Movie.2160p.Stored.Remux"
 
 
+def test_an_unchecked_stored_pick_under_the_limit_is_not_passed_over_for_a_bigger_one(tmp_path, monkeypatch):
+    w = over_world(tmp_path, monkeypatch)
+    w.nzbs["fit.nzb"], w.stat[b"f1,f2"] = b"f1,f2", "unchecked"
+    w.st.kv_set(w.db, "backups:aaaaaaaaaaaaaaaa", {"list": [
+        {"nzb": p, "hash": None, "seen": None, "proven": None, "diff": {"bytes": n}}
+        for p, n in (("plan.nzb", 80 * GB), ("fit.nzb", 19 * GB))]})
+    res = w.sub.choose(w.db, w.row, w.deps)
+    assert not res["ok"] and res["unchecked"] and w.scored == [] and w.importer.calls == []
+
+
+@pytest.mark.parametrize("stat", ["ok", "missing"])
+def test_the_result_names_what_the_search_and_the_late_stored_pick_dropped(tmp_path, monkeypatch, stat):
+    w = over_world(tmp_path, monkeypatch)
+    w.stat[b"p1,p2"] = stat
+    w.deps.score = lambda *a, **k: {"candidate": None, "note": "none left", "why": {"articles gone": 1},
+                                    "rejected": [{"title": "Movie.X", "why": "articles gone"}]}
+    res = w.sub.choose(w.db, w.row, w.deps)
+    assert res["ok"] is (stat == "ok") and res["rejected"][0]["title"] == "Movie.X"
+    assert res["why"] == {"articles gone": 1 if stat == "ok" else 2}
+    assert stat == "ok" or res["reason"] == "no usable release found: none left"
+
+
 def test_a_stored_pick_under_the_limit_wins_without_a_search(tmp_path, monkeypatch):
     w = over_world(tmp_path, monkeypatch, bytes_=19 * GB)
     assert w.sub.choose(w.db, w.row, w.deps)["source"] == "planned" and w.scored == []
@@ -130,6 +157,19 @@ def test_a_page_open_swap_keeps_the_stored_order(tmp_path, monkeypatch):
     w = over_world(tmp_path, monkeypatch)
     w.deps.page_open = True
     assert w.sub.choose(w.db, w.row, w.deps)["source"] == "planned" and w.scored == []
+
+
+def test_the_runner_marks_only_a_page_opens_swap(tmp_path, monkeypatch):
+    from tiering.offload import altmount, runner, substitute, wiring
+    monkeypatch.delenv("TIERING_QUALIFY_FACTORY", raising=False)
+    for f in ("qualify_from_env", "weekly_from_env", "check"):
+        monkeypatch.setattr(wiring, f, lambda env=None: None)
+    monkeypatch.setattr(altmount, "WebDavReader", lambda: None)
+    monkeypatch.setattr(wiring, "substitute_deps", lambda cfg, **kw: substitute.Deps(*[None] * 8))
+    monkeypatch.setattr(substitute, "make_restore", lambda d: lambda *a: d.page_open)
+    run = runner.load_deps(runner.Config(db=str(tmp_path / "t.db"), gate_path_map=[("/a", "/b")])).substitute
+    assert run(None, {}, True, plex_idle=lambda: True, head_min_s=120.0) is True
+    assert run(None, {}, True, plex_idle=lambda: True) is False
 
 
 def test_the_stored_picks_over_the_limit_go_smallest_first_and_each_is_read_once(tmp_path, monkeypatch):

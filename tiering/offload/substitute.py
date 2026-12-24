@@ -50,6 +50,7 @@ import stat
 import subprocess
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 from typing import Callable
 
@@ -551,12 +552,16 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
     a live rebuild and a swap for a viewer keep the backup order and speed) tries a stored backup over
     the size limit only after the live search found nothing, the smallest first."""
     late = [] if d.plex_idle is not None and not d.page_open and not only and qualify.size_limit(row) else None
-    first = res = _choose(db, row, d, apply, avoid, only, late)
+    res = _choose(db, row, d, apply, avoid, only, late)
     for _, p in sorted(late or ()):
-        if res["ok"]:
-            break
-        res = _choose(db, row, d, apply, avoid, only=p)
-    return res if res["ok"] else first
+        if res["ok"] or res.get("unchecked"):
+            break  # a provider that did not answer ends the try: a release under the limit may still be good
+        was, res = res, _choose(db, row, d, apply, avoid, only=p)
+        if not res["ok"] and not res.get("unchecked"):
+            res["reason"] = was["reason"]
+        res["why"] = dict(Counter(was["why"]) + Counter(res.get("why")))
+        res["rejected"] = was["rejected"] + (res.get("rejected") or [])
+    return res
 
 
 def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=None) -> dict:

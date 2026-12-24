@@ -745,7 +745,9 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     # decides, only the message-ids do. An unknown source resolution keeps highest first.
     near = _nearest_first(source_resolution(row))
     limit = size_limit(row)
-    cands.sort(key=lambda r: (near(r.resolution), size_tier(r, row, limit, (r.link or r.guid) in pack_ids),
+    cands.sort(key=lambda r: (near(r.resolution),
+                              () if fit and fit.donor  # a live rebuild's source replaces nothing: no size order
+                              else size_tier(r, row, limit, (r.link or r.guid) in pack_ids),
                               (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
                               _clean(r.title) == own_name, -audio_alike(r.title, own_name), _clean(r.title), r.link))
     counted: list[frozenset] = []
