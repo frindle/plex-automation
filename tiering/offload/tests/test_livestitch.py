@@ -1775,9 +1775,11 @@ def test_run_steps_read_run_max_when_called_without_a_cap(monkeypatch):
 
 def test_a_245_chunk_run_with_one_side_closed_takes_at_most_four_rounds():
     rd, seen, rounds = RunReader(600, range(0, 246)), {}, set()
-    read = rd.read_range
+    read, gate = rd.read_range, threading.Barrier(2 * ops.PROBE_FETCHES)
 
     def counted(path, off, n):
+        if not seen:
+            gate.wait(10)  # the first round's reads are all out at once: a narrower pool takes each round in turns
         rounds.add(len(seen))  # verdicts go in between rounds: every read of a round sees the same count
         return read(path, off, n)
     rd.read_range = counted
@@ -1862,15 +1864,15 @@ def test_a_probe_read_that_hangs_counts_as_unknown_and_players_are_kept_waiting(
 
 def test_a_probe_whose_reads_all_queue_waits_past_probe_s_and_one_that_told_nothing_is_not_still_there(monkeypatch):
     monkeypatch.setattr(ops, "PROBE_S", 0.2)
-    slow, t = [0.0], iter([0.0])
+    t, late = iter([0.0]), threading.Event()
     # after the start it is 0.3: past PROBE_S, inside PROBE_S * PROBE_BLIND_X, however long a loaded machine takes
     monkeypatch.setattr(ops, "_mono", lambda: next(t, 0.3))
 
     def how(path, k):  # the reads sit behind the fill's own, then answer
-        time.sleep(slow[0])
+        late.wait(10)
         return "wrong"
-    slow[0] = 0.4
-    assert ProbeReader(how).gone(PICKS[:4]) is True  # told after PROBE_S, inside PROBE_S * PROBE_BLIND_X
+    # the first tick comes after PROBE_S was seen to be out: told then, inside PROBE_S * PROBE_BLIND_X
+    assert ProbeReader(how).gone(PICKS[:4], tick=late.set) is True
     assert ProbeReader(lambda path, k: "down").gone() is None  # nothing told: asked again at the next gone chunk
 
 
