@@ -594,6 +594,29 @@ def test_an_nzb_a_qualify_just_got_is_not_removed_as_an_orphans(w):
     assert not os.path.exists(path)
 
 
+def test_an_orphans_backup_list_goes_with_it_but_never_an_archive_somebody_else_names(w):
+    from offload import newznab as nz
+    nzb_dir = str(w.tmp / "nzb")
+    w.state.kv_list = lambda db, prefix: {k[len(prefix):]: v for k, v in w.state.kv.items() if k.startswith(prefix)}
+    w.state.kv_del = lambda db, key: w.state.kv.pop(key, None)
+    offloaded(w, "a1", "Film.720p.mkv")
+    offloaded(w, "a2", "Other.mkv", rk=2)
+    own, alone, shared, journal, taken, dead = (nz.archive_nzb(b"<nzb>%d</nzb>" % n, nzb_dir, f"rel{n}") for n in range(6))
+    w.state.rows["a2"]["nzb_path"] = taken  # the row that took a1's backup as its own
+    w.state.kv.update({
+        "backups:a1": {"list": [{"nzb": shared}, {"nzb": alone}, {"nzb": taken}], "dead": [journal, dead]},
+        "backups_next:a1": 5.0, "backups_tried:a1": 5.0, "substitute_bad:a1": [dead],
+        "substitute_undo:a2": {"old": "a1", "old_nzb": own, "nzb_path": taken},  # its own swap: the stub is gone
+        "backups:a2": {"list": [{"nzb": "x.nzb"}, {"nzb": shared}], "dead": []},
+        "substitute_undo:n9": {"old": "zz", "old_nzb": journal}})
+    nz._ARCHIVE_USED.clear()
+    w.runner._orphan_nzbs(db(w), dict(w.state.rows["a1"], nzb_path=own, nzb_path2=shared))
+    assert [os.path.exists(p) for p in (own, alone, dead)] == [False] * 3
+    assert all(os.path.exists(p) for p in (shared, journal, taken))  # another list, another swap's undo, a row
+    assert not [k for k in w.state.kv if k.startswith("backups") and k.endswith(":a1")]
+    assert len(w.state.kv["backups:a2"]["list"]) == 2
+
+
 def test_demote_reads_the_arr_queue_once_for_all_candidates(w, arr, monkeypatch):
     for i in range(1, 4):
         w.row(f"m{i}", i, w.movie(i), "whole", kind="movie", imdb_id=f"tt00000{i}")

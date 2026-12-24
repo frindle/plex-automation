@@ -70,6 +70,12 @@ def _rec(db, row, s=st) -> dict:
     return v if isinstance(v, dict) else {}
 
 
+def forget(db, id, s=st) -> None:
+    """Drop a row's record and its marks: the row has no file any more (the orphan cleanup)."""
+    for k in (KEY, NEXT, TRIED):
+        s.kv_del(db, k + str(id))
+
+
 def media_bytes(raw) -> int | None:
     """The bytes of the NZB's files that are not PAR2 (about the upload's size): what the listing gives
     without a download."""
@@ -120,6 +126,11 @@ def paths(db, row, s=st) -> list[str]:
 
 def dead(db, row, s=st) -> list[str]:
     return [p for p in (_rec(db, row, s).get("dead") or []) if isinstance(p, str)]
+
+
+def all_paths(db, row, s=st) -> list[str]:
+    """Every archive the row's record names, on its list or dead (what the orphan cleanup may remove)."""
+    return [e["nzb"] for e in _entries(_rec(db, row, s), row)] + dead(db, row, s)
 
 
 def _tier(e) -> int:

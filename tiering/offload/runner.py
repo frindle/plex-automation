@@ -3380,22 +3380,36 @@ class Runner:
         return False
 
     def _orphan_nzbs(self, db, row):
-        """Remove the row's archived NZBs (nzb_path, nzb_path2, twin_nzb_path): only regular files
-        directly in the NZB archive, and never one another row still names."""
+        """Remove the row's archived NZBs (nzb_path, nzb_path2, twin_nzb_path and those its backup list
+        names, whose record goes with them): only regular files directly in the NZB archive, and never
+        one another row or another record still names."""
         nzb_dir = self.cfg.nzb_dir or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "nzb")
         nzb_dir = os.path.normpath(nzb_dir)
         cols = ("nzb_path", "nzb_path2", "twin_nzb_path")
-        mine = [row.get(c) for c in cols if row.get(c)]
-        if not mine:
-            return
+        from . import newznab, substitute as sub
+        id, kv = str(row.get("id")), getattr(self.state, "kv_list", None)
+        mine, named = [row.get(c) for c in cols if row.get(c)], ""
+        if kv:
+            try:
+                mine += backups.all_paths(db, row, self.state)
+                # a file any other record names stays: a backup list, a swap's journal, a slow upgrade. Not the
+                # row's own lists, nor the undo of its own swap, which went with the stub
+                named = json.dumps([v for k, v in kv(db, "").items()
+                                    if k not in (backups.KEY + id, f"{sub.BAD_KEY}:{id}")
+                                    and not (k.startswith(sub.UNDO_KEY + ":") and isinstance(v, dict) and v.get("old") == id)],
+                                   ensure_ascii=False)
+            except Exception as e:  # noqa: BLE001  # who names what cannot be read: nothing is removed
+                log.error("orphan %s: cannot read the records: %s", id, type(e).__name__)
+                return
         others = set()
-        for r in self.state.list_files(db):
+        for r in self.state.list_files(db) if mine else ():
             if r.get("id") != row.get("id"):
                 others.update(os.path.normpath(r[c]) for c in cols if r.get(c))
-        from . import newznab
         for p in mine:
             p = os.path.normpath(p)
-            if os.path.dirname(p) != nzb_dir or p in others:
+            # (by name: an archive's name carries the hash of its content)
+            if os.path.dirname(p) != nzb_dir or p in others \
+                    or json.dumps(os.path.basename(p), ensure_ascii=False)[1:-1] in named:
                 continue
             with newznab.ARCHIVE_LOCK:  # archive_nzb hands out existing (content-addressed) paths
                 if newznab.archived_recently(p):
@@ -3407,6 +3421,11 @@ class Runner:
                     pass
                 except OSError as e:
                     log.error("orphan %s: cannot remove an NZB: %s", row.get("id"), type(e).__name__)
+        if kv:
+            try:
+                backups.forget(db, id, self.state)
+            except Exception as e:  # noqa: BLE001
+                log.error("orphan %s: cannot drop the backup list: %s", id, type(e).__name__)
 
     def _orphan_one(self, db, row):
         """Clean one row; returns the stub's size in bytes if it was (or, in a dry run,
