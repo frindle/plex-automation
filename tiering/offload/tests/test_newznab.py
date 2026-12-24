@@ -161,6 +161,22 @@ def test_the_spacing_sleeps_do_not_hold_the_client_lock():
     assert sleeps == [2.0, 2.0, 5.0] and free == [True] * 3  # the same spacing, none under the lock
 
 
+def test_a_link_stored_twice_counts_its_bytes_once(monkeypatch):
+    raw = make_nzb(["a@t"])
+    c = nz.NewznabClient([])
+    rel = nz.Release("Movie.A", "g", 1, "one", 1080, "http://x.invalid/get/g")
+    calls = []
+
+    def fetch(r):  # a second thread grabs and stores the same link while this one is fetching
+        calls.append(r)
+        if len(calls) == 1:
+            c.fetch_nzb_ids(r)
+        return raw
+    monkeypatch.setattr(c, "fetch_nzb", fetch)
+    c.fetch_nzb_ids(rel)
+    assert len(calls) == 2 and len(c._cache) == 1 and c._cache_bytes == len(raw)
+
+
 def test_tv_search_params():
     s = FakeNewznab({})
     try:

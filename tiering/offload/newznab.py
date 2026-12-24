@@ -1396,6 +1396,9 @@ class NewznabClient:
         if ids is None:
             raise NewznabError("bad nzb xml")
         with self._lock:
+            old = self._cache.pop(rel.link, None)
+            if old is not None:  # another thread stored this link meanwhile: its bytes count once
+                self._cache_bytes -= len(old[1])
             self._cache[rel.link] = (ids, raw)
             self._cache_bytes += len(raw)
             while self._cache and (len(self._cache) > _CACHE_ENTRIES
