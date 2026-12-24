@@ -182,3 +182,15 @@ def test_the_page_thread_outlives_a_database_that_is_busy_at_its_start(tmp_path,
     h.run.page_wake.wait = lambda timeout=None: True  # no 60 s between the rounds
     h.run._page_check_forever()
     assert len(tries) == 2
+
+
+def test_a_swap_thread_that_fails_still_hands_the_row_to_the_redownload_flow(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.run.night_swaps.add(OLD)
+    h.run._replace_one = lambda id, why, head_min_s=None: False  # nothing swapped
+
+    def locked(db, id):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr(h.run.state, "get", locked)
+    assert h.run._swap_lost(lost[0], {}, "why", False) is False
+    assert h.rd == [lost] and OLD not in h.run.night_swaps

@@ -2074,9 +2074,10 @@ class Runner:
         """One lost row's swap (own thread, `id` in night_swaps). True swapped. Not swapped: a page-open
         swap that was only deferred (nobody tried: a viewer, or a busy row) waits and stays in
         night_swaps; any other failure goes to the re-download flow, as the nightly's always did."""
-        id, parked = lr["id"], False
+        id, parked, done = lr["id"], False, False
         try:
             if self._replace_one(id, why, head_min_s=PAGE_HEAD_MIN_S if page else None):
+                done = True
                 with self.mu:
                     self.flagged.discard(id)
                     self.page_wait.pop(id, None)
@@ -2090,7 +2091,13 @@ class Runner:
                 parked = True
                 self._page_park(lr, info, why)
                 return False
+            done = True
             self._hand_lost(db, [lr], info)
+            return False
+        except Exception as e:  # noqa: BLE001  # not swapped and not handed on yet: the old way still takes the row
+            log.error("swap of %s failed: %s", id, type(e).__name__)
+            if not done and not parked:
+                self._hand_lost(self._open(), [lr], info)
             return False
         finally:
             with self.mu:
