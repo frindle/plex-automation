@@ -311,3 +311,16 @@ def test_a_crash_after_the_exchange_is_finished_by_the_next_try(tmp_path, monkey
     settle(h)
     assert h.calls == [] and pending(h) == {}
     assert open(w.lib, "rb").read() == b"the exact original!" and w.st.get(w.db, OLD)["sha256"] == WAS
+
+
+def test_the_hold_is_on_record_before_the_stitched_file_is_moved_into_it(tmp_path, monkeypatch):
+    """A failure right after the move (the directory sync here; a crash is the same) leaves a hold that
+    repair.prune_held knows: a hold no record names would stop this row's repairs and swaps for good."""
+    w, h = repairable(tmp_path, monkeypatch)
+
+    def fail(path):
+        raise OSError(5, "sync failed")
+    monkeypatch.setattr(h.runner.ops, "_fsync_dir", fail)
+    assert h.run._repair_one(OLD) is False and os.path.lexists(w.held)
+    rec = h.run._kv_get(h.run._open(), "repair_held", {})
+    assert rec[OLD]["held"] == w.held and rec[OLD]["ino"] == os.lstat(w.held).st_ino

@@ -3900,11 +3900,13 @@ class Runner:
                 if os.lstat(tmp).st_ino != ls.st_ino:  # not the file this repair was built from: put back
                     ops._exchange(tmp, lib)
                     return False
+                # on record before the move: a hold no record names is never pruned, and it stops this row's
+                # repairs and swaps for good (prune_held drops a record whose file is not there)
+                self.state.kv_update(db, "repair_held", lambda cur: {**(cur or {}), str(id): {
+                    "held": held, "ino": ls.st_ino, "ts": self.clock()}}, {})
                 os.rename(tmp, held)
                 tmp = None
                 ops._fsync_dir(os.path.dirname(lib))
-                self.state.kv_update(db, "repair_held", lambda cur: {**(cur or {}), str(id): {
-                    "held": held, "ino": ls.st_ino, "ts": self.clock()}}, {})
                 self.state.update_if(db, id, "whole", sha256=was)
                 hook.repaired(stats.get("chunks", 0), stats)
                 self.state.log_event(db, id, "stitched_repaired", {"bytes": stats["bytes"], "was": was})
