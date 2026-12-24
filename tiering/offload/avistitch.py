@@ -852,7 +852,8 @@ def _bdelay(path, lay, clk, t):
     vt = lay.tracks[lay.vtrack]
     st, j = None, i
     while st is None:
-        j = max(0, j - 1)
+        # the GOP before, then the minute before at once: a round per keyframe decoded a stream without B-VOPs dozens of times
+        j = max(0, j - 1) if j == i else max((q for q in range(j) if keys[i] - keys[q] >= 60), default=0)
         d = sx.ffprobe_json(path, "-select_streams", "v:0", "-read_intervals", "%.3f%%%.3f" % (max(0.0, keys[j]), keys[i] + 0.5),
                             "-show_entries", "frame=key_frame,pict_type,best_effort_timestamp_time")
         seen_b, kf = False, []
