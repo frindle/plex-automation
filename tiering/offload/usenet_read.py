@@ -439,10 +439,10 @@ class UsenetFile:
             # largest file alone, and its headers still have to name a stored file of this size
             vols = [v for v in vols if v[2] == vols[0][2]]
         vols.sort(key=lambda v: v[0])
-        if not vols:
-            raise CannotTell("no posted file of this size")
+        if not vols:  # what the NZB lists, the same on every try: Permanent
+            raise Permanent("no posted file of this size")
         if [v[0] for v in vols] != list(range(1, len(vols) + 1)) or len(vols) > MAX_VOLUMES:
-            raise CannotTell("rar volumes are not 1..V")
+            raise Permanent("rar volumes are not 1..V")
         self.vols, self.ordered = [v[1] for v in vols], False
         try:
             self._heads()
@@ -673,8 +673,8 @@ class UsenetFile:
                         self._find_rar(nzb_entries(self.nzb_bytes))
                     except CannotTell as e:
                         self.vols = None
-                        if not isinstance(e, NoConnection):
-                            self._fail(str(e))  # as read(): no file to read
+                        if self.ids is None and not isinstance(e, NoConnection):
+                            self._fail(str(e))  # as read(): no file to read (a plain post found is still read)
                         raise
                 out = []
                 for v in range(len(self.vols)):

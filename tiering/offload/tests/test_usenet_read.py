@@ -459,6 +459,22 @@ def test_volumes_that_are_not_one_to_v_cannot_tell(srv):
     u.close()
 
 
+def test_a_plain_post_asked_for_rar_volumes_is_a_final_no_and_still_reads(srv):
+    """PAR2 repair asks for the volumes when no description has the file's length: that there are
+    none is a fact of the NZB (not tried again), and the promote's reads of the post go on."""
+    data = os.urandom(10_000)
+    ids = [f"m{i}@t" for i in range(4)]
+    post(srv, data, ids)
+    u = ur.UsenetFile(nzb_of(("x.mkv", ids, 3000)), srv.cfg(), len(data))
+    try:
+        assert u.read(0, 100) == data[:100]
+        with pytest.raises(ur.Permanent):
+            u.rar_volumes()
+        assert u.read(2000, 6000) == data[2000:8000]
+    finally:
+        u.close()
+
+
 def test_a_second_rar_beside_the_set_is_left_out(srv):
     """A subtitles RAR in the same NZB is a second volume 1: it stopped every read of the set."""
     extra = (b'<file subject="&quot;x.subs.rar&quot; yEnc (1/1)"><segments>'
