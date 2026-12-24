@@ -5,6 +5,7 @@ import dataclasses
 import os
 import random
 import sys
+import threading
 from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -329,6 +330,18 @@ def test_no_clear_winner_keeps_the_scaling():
     assert st.fit_11((96, 80, 0, 0), (100, 84, 0, 0), []) is None and st.fit_11((95, 80, 0, 0), (100, 84, 0, 0), []) is None
 
 
+def test_a_picture_with_detail_one_way_only_keeps_the_scaling():
+    c = bytes(x * 37 % 200 + 30 for _y in range(84) for x in range(100))  # every line the same: any line offset fits
+    assert st.fit_11((96, 80, 0, 0), (100, 84, 0, 0), _trios(c, 100, (2, 2), 96, 80)) is None
+
+
+def test_an_original_of_an_odd_size_keeps_the_scaling():
+    c = _tex(96, 82)  # 4:2:0 rounds an odd pad: the picture would come out a column narrower than ours
+    o = b"".join(c[j * 96:j * 96 + 96] + b"\0" for j in range(1, 81))
+    t = [(o, c, bytes((p + 60) % 256 for p in o))] * 4
+    assert st.fit_11((97, 80, 0, 0), (96, 82, 0, 0), t) is None
+
+
 def _near_size_tools(tools, monkeypatch, ours, donor, scaled, grey=None):
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0))
     t = lambda b, off: [(597.0 + off + i / 24, b) for i in range(5)]  # noqa: E731  the donor's times are ours plus voff
@@ -340,10 +353,28 @@ def test_donor_fit_lays_a_near_equal_donor_1_to_1_and_says_so(tools, monkeypatch
     c = _tex(100, 84)
     _near_size_tools(tools, monkeypatch, _crop(c, 100, 2, 2, 96, 80), c, bytes(96 * 80))
     tools["areas"].update(o=(96, 80, 0, 0), r=(100, 84, 0, 0))
+    grey, gate = st.grey_frames, threading.Barrier(3, timeout=5)  # the three full-size reads run side by side
+    monkeypatch.setattr(st, "grey_frames", lambda *a, size=None: (size and gate.wait(), grey(*a, size=size))[1])
     rep = {}
     f = st.donor_fit("o", "r", 600.0, 1.5, (96, 80), OURS, {"width": 100, "height": 84}, rep)
     assert f == {"pre_vf": "crop=96:80:2:2"} and rep["donor"]["fit11"] == [[96, 80, 0, 0], [96, 80, 2, 2]]
     assert rep["donor"]["filters"] == f
+
+
+@pytest.mark.parametrize("late", [-1, 1])
+def test_a_pan_with_the_offset_one_frame_off_keeps_the_scaling(tools, monkeypatch, late):
+    # the picture moves 2 px a frame: the donor's next frame, cut 2 px to the side, is our frame exactly
+    c = _tex(140, 84)
+    donor = [(598.5 + (i + late) / 24, _crop(c, 140, 20 + 2 * i, 0, 100, 84)) for i in range(-4, 10)]
+    ours = [(597.0 + i / 24, _crop(c, 140, 22 + 2 * i, 2, 96, 80)) for i in range(5)]
+    _near_size_tools(tools, monkeypatch, b"", b"", b"", lambda path, s, d, vf="", vi=0, size=None: (
+        tools["grey"][path] if size is None else ours if path == "o" else
+        [(t, bytes(96 * 80)) for t, _b in donor] if "scale=" in vf else donor))
+    tools["areas"].update(o=(96, 80, 0, 0), r=(100, 84, 0, 0))
+    rep = {}
+    today = st.donor_vf((96, 80), (96, 80, 0, 0), (100, 84), (100, 84, 0, 0))
+    assert st.donor_fit("o", "r", 600.0, 1.5, (96, 80), OURS, {"width": 100, "height": 84}, rep) == today
+    assert rep["donor"]["fit11"] is None
 
 
 def test_donor_fit_keeps_the_scaling_on_a_doubt_or_a_fault(tools, monkeypatch):

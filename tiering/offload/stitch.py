@@ -1686,14 +1686,21 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
             and abs(_sar(ovs) - 1) < 1e-3 and abs(_sar(rv) - 1) < 1e-3):
         try:  # near-equal sizes: ours and the donor at full size, 5 frames before the gap, from the window the proof read
             t0 = cA - 3.0
-            of_ = grey_frames(src, t0, 0.3, crop(oa, osz), vo, size=oa[:2])
             rvf, d0 = crop(ra, rsz), t0 + voff - 0.1
-            rf = grey_frames(repl, d0, 0.5, rvf, vr, size=ra[:2])
-            sf = grey_frames(repl, d0, 0.5, (rvf + "," if rvf else "") + "scale=%d:%d:flags=lanczos" % oa[:2], vr, size=oa[:2])
+            with ThreadPoolExecutor(3) as ex:  # side by side: a viewer waits
+                of_, rf, sf = ex.map(lambda a: grey_frames(*a[:5], size=a[5]), (
+                    (src, t0, 0.3, crop(oa, osz), vo, oa[:2]), (repl, d0, 0.5, rvf, vr, ra[:2]),
+                    (repl, d0, 0.5, (rvf + "," if rvf else "") + "scale=%d:%d:flags=lanczos" % oa[:2], vr, oa[:2])))
             near = lambda fr, t: min(fr, key=lambda f: abs(f[0] - t), default=(t + 9, b""))  # noqa: E731
-            trios = [(o[1], r[1], q[1]) for o in of_[:5] for r in [near(rf, o[0] + voff)] for q in [near(sf, o[0] + voff)]
-                     if abs(r[0] - o[0] - voff) <= 0.02 and abs(q[0] - o[0] - voff) <= 0.02]
-            pick = fit_11(oa, ra, trios) if len(trios) >= 3 else None
+
+            def fit_at(at):
+                trios = [(o[1], r[1], q[1]) for o in of_[:5] for r in [near(rf, o[0] + at)] for q in [near(sf, o[0] + at)]
+                         if abs(r[0] - o[0] - at) <= 0.02 and abs(q[0] - o[0] - at) <= 0.02]
+                return fit_11(oa, ra, trios) if len(trios) >= 3 else None
+            pick = fit_at(voff)
+            # in a pan a voff one frame off fits at another cut: the frames either side must not name another one
+            if pick and any(fit_at(voff + d) not in (None, pick) for d in (of_[0][0] - of_[1][0], of_[1][0] - of_[0][0])):
+                pick = None
             if pick:
                 out = donor_vf(osz, pick[0], rsz, pick[1], 1.0, 1.0)
             rep["donor"].update(fit11=pick and [list(pick[0]), list(pick[1])], filters=out)
@@ -1712,10 +1719,10 @@ def fit_11(oa, ra, trios):
     """(our area, donor area) as (w, h, x, y) that lay the donor's picture 1:1 into ours, or None. trios: [(ours, donor,
     donor scaled to ours)] grey pictures of our active size, its active size and ours. The smaller size is kept and only
     even offsets are tried (4:2:0 colour); each is measured on 3 strips of 16 lines, every 4th column, against the scaling,
-    and one is taken only when its mean difference is under DONOR_11_WIN times the scaling's"""
+    and one is taken only when its mean difference is under DONOR_11_WIN times the scaling's and any other offset's"""
     (aw, ah, ax, ay), (bw, bh, bx, by) = oa, ra
     w, h = min(aw, bw), min(ah, bh)
-    if w % 2 or h % 2 or aw < 64 or ah < 64 or not trios:
+    if any(x % 2 for x in (aw, ah, bw, bh)) or aw < 64 or ah < 64 or not trios:
         return None
     n = len(range(8, aw - 8, 4))
 
@@ -1727,9 +1734,9 @@ def fit_11(oa, ra, trios):
                     a, b = y * aw + 8, (y - oy + dy) * stride + 8 - ox + dx
                     tot += sum(abs(p - q) for p, q in zip(t[0][a:a + 4 * n - 3:4], t[i][b:b + 4 * n - 3:4]))
         return tot / (len(trios) * 48 * n)
-    best = min((diff(1, bw, ox, oy, dx, dy), (ox, oy, dx, dy)) for ox in range(0, aw - w + 1, 2) for oy in range(0, ah - h + 1, 2)
-               for dx in range(0, bw - w + 1, 2) for dy in range(0, bh - h + 1, 2))
-    if best[0] < DONOR_11_WIN * diff(2, aw, 0, 0, 0, 0):
+    best, second = sorted((diff(1, bw, ox, oy, dx, dy), (ox, oy, dx, dy)) for ox in range(0, aw - w + 1, 2)
+                          for oy in range(0, ah - h + 1, 2) for dx in range(0, bw - w + 1, 2) for dy in range(0, bh - h + 1, 2))[:2]
+    if best[0] < DONOR_11_WIN * min(second[0], diff(2, aw, 0, 0, 0, 0)):
         ox, oy, dx, dy = best[1]
         return (w, h, ax + ox, ay + oy), (w, h, bx + dx, by + dy)
     return None
