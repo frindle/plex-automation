@@ -3815,6 +3815,17 @@ def truehd_timing(data):
     return int.from_bytes(data[2:4], "big")
 
 
+def truehd_retime(data, timing):
+    """the access unit with its input timing set to `timing` (samples, wrapping at 65536). The first nibble is a parity
+    that makes the nibbles of the header and substream directory XOR to 0xF, so it follows the change (lab: a stretch whose
+    timing does not continue the original's makes the decoder reject the unit after the join)."""
+    t = timing & 0xFFFF
+    old = int.from_bytes(data[2:4], "big")
+    d = old ^ t
+    d = (d >> 12) ^ (d >> 8 & 15) ^ (d >> 4 & 15) ^ (d & 15)
+    return bytes([data[0] ^ d << 4, data[1]]) + t.to_bytes(2, "big") + bytes(data[4:])
+
+
 def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
     """The donor's frames for the gap [lo, hi) (seconds on the original's clock), each stamped on the original's own frame grid
     (the last frame before the gap plus whole frame periods): ([(t, data, dur)], max stamp error s, frame period s).
