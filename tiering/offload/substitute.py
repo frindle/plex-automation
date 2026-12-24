@@ -1064,9 +1064,12 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         # an open reader would break its next seek or reopen. L is untouched; try again later.
         _rollback_prepared(db, rec, d)
         return fail(LOCAL_OPEN)
-    if d.plex_idle is not None and not d.plex_idle():
+    if d.plex_idle is not None and (not d.plex_idle() or (state == "offloaded" and _local_open(old_stub, d))):
+        # a viewer came while it was fetched, or a reader Plex lists no session for (a download, a copy, a
+        # player that only just started) opened the old stub: deferred, no try used. Only the background
+        # swap asks; a failed row's reader is stuck already and only the swap helps it
         _rollback_prepared(db, rec, d)
-        return fail(LOCAL_OPEN)  # a viewer came while it was fetched: deferred, no try used
+        return fail(LOCAL_OPEN)
     rec["phase"] = "linking"
     journal_put(db, rec)
     err = _complete(db, rec, d)

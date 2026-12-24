@@ -179,6 +179,32 @@ def test_a_viewer_who_comes_before_the_swap_is_committed_defers_it_without_a_try
     assert imp.removed == ["job1"]
 
 
+def test_a_reader_who_opens_the_old_stub_before_the_swap_is_committed_defers_it(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    imp = jobs(w)
+    asked = []
+    w.deps.plex_idle = lambda: True  # no session is listed: a download, a copy, a player that only just started
+    w.deps.open_holders = lambda p: asked.append(p) or [4242]
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and r.reason == w.sub.LOCAL_OPEN and asked == [w.row["stub_path"]]
+    assert os.path.islink(w.lib) and w.st.by_path(w.db, w.lib)["id"] == OLD
+    assert imp.removed == ["job1"]
+
+
+def test_a_reader_on_the_old_stub_does_not_hold_back_a_live_switch(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    w.deps.open_holders = lambda p: [4242]  # the viewer the switch is for
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+
+
+def test_a_reader_stuck_on_a_failed_row_does_not_hold_back_its_swap(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    w.st.update_if(w.db, OLD, "offloaded", state="failed")
+    w.deps.plex_idle = lambda: True
+    w.deps.open_holders = lambda p: [4242]  # only the swap helps this reader
+    assert w.sub.substitute_release(w.db, w.st.get(w.db, OLD), w.deps).ok
+
+
 def test_a_viewer_during_the_hash_defers_a_local_swap(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
     jobs(w)
