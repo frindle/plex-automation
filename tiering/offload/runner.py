@@ -1705,7 +1705,11 @@ class Runner:
         self.weekly_running = True
         # "" = nothing found yet, demotes may run alongside; None = this check cannot report trouble
         self.weekly_trouble = "" if _accepts(self.deps.weekly, "on_trouble") else None
-        self._spawn(self._weekly_worker)
+        try:
+            self._spawn(self._weekly_worker)
+        except Exception:  # no thread: the flag would hold every later check, and with it the demotes
+            self.weekly_running = False
+            raise
 
     def _check_trouble(self, why):
         if not self.weekly_trouble:
@@ -2162,7 +2166,11 @@ class Runner:
                 log.error("re-download retry failed: %s", type(e).__name__)
             finally:
                 self._lost_running = False
-        self._spawn(run)
+        try:
+            self._spawn(run)
+        except Exception:  # no thread: the flag would end every later retry
+            self._lost_running = False
+            raise
 
     # ---- tierfs health the runner can see
 

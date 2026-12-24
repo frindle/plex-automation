@@ -558,3 +558,24 @@ def test_a_failed_check_waiting_for_its_retry_blocks_demotes(tmp_path, monkeypat
         assert r.runner._demote_block(r.clock()) == "the weekly check has not finished"
     finally:
         r.close()
+
+
+def test_a_check_or_retry_thread_that_cannot_start_leaves_no_running_flag(tmp_path, monkeypatch):
+    r = Rig(tmp_path, monkeypatch)
+    try:
+        def no_thread(target):
+            raise RuntimeError("can't start new thread")
+        r.runner._spawn = no_thread
+        try:
+            r.runner._weekly(r.db, r.clock())
+        except RuntimeError:
+            pass
+        assert not r.runner.weekly_running  # the next pass starts the check; demotes are not held for good
+        r.runner._redl = type("Rd", (), {"pending": lambda self, db: {"x": 1}})()
+        try:
+            r.runner._lost_pass(r.db, r.clock())
+        except RuntimeError:
+            pass
+        assert not r.runner._lost_running
+    finally:
+        r.close()
