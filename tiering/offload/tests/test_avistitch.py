@@ -123,7 +123,7 @@ def test_layout_reads_idx1_relative_or_absolute(tmp_path, absolute):
 def test_match_post_reads_the_sound_match_from_the_keyframe_after_the_gap(tmp_path):
     # 25 fps, keyframes at 0 s, 2 s (the gap's end, ib = 2) and 4 s: a seek into [2 s, 4 s) lands on the keyframe whose header is punched
     p = tmp_path / "a.avi"
-    pl = gop() * 30
+    pl = (gop() * 60)[:110]
     make_avi(p, pl, [1 if i % 50 == 0 else 0 for i in range(len(pl))])
     m = av.AviLayout(str(p))
     try:
