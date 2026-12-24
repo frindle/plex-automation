@@ -781,7 +781,12 @@ class Rescue:
 
     def finished(self) -> set:
         with self._cv:
-            return set(self._fin)
+            # with the chunks a begun stretch shares with original bytes: rebuilt bytes are in them too, and
+            # the fill takes this set and owned() for the chunks whose lines go when the rebuild gives up
+            # (one kept failed the whole file's hash after the refill). Local ones only: the fill counts
+            # what it gets here as done
+            shared = {k for j in self._jobs if j["state"] in ("building", "applied") for k in j["chunks"] - j["interior"]}
+            return self._fin | (shared & self._local)
 
     def pending(self) -> bool:
         with self._cv:

@@ -763,6 +763,29 @@ def test_abandon_puts_the_original_bytes_back_under_the_patches(stub):
     assert not ls.revert(stub.path, ID)  # nothing left to put back
 
 
+def test_a_rebuild_that_gave_up_counts_the_chunks_it_shares_with_the_original(stub, monkeypatch):
+    """a stretch that starts and ends inside a chunk wrote rebuilt bytes into both: the fill drops the lines of
+    finished() and owned() after a give-up, and one of the two kept fails the whole file's hash after the refill"""
+    half = KIB // 2
+    cues = [(10 * k, KIB + half + 2 * KIB * k) for k in range(7)]  # cues mid-chunk: 1.5, 3.5, ... 13.5 x 4 KiB
+
+    def no_patches(S, index):
+        raise ls.RescueError("the picture at B cannot be patched")
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    monkeypatch.setattr(sx, "end_patches", no_patches)
+    r = _rescue(stub, [])
+    try:
+        assert r.take(4)  # the stretch is [3.5, 7.5) x 4 KiB: half of chunk 2 and half of chunk 6 are in it
+        r.seen(set(range(14)) - {4})
+        assert _until(lambda: r.error() is not None)  # every piece is written, then the patches fail
+        bad = r.finished() | r.owned()
+    finally:
+        assert r.abandon()
+    got = open(stub.path, "rb").read()
+    assert {k for k in range(14) if got[(k + 1) * KIB:(k + 2) * KIB] != stub.data[(k + 1) * KIB:(k + 2) * KIB]} == bad
+    assert bad == {2, 3, 4, 5, 6}
+
+
 def test_a_record_that_cannot_be_read_once_is_not_taken_for_no_record(stub, monkeypatch):
     """the record is the only copy of the original bytes under the patches: a read that fails once
     neither drops it (revert) nor lets a new rescue open its chunks and write over it"""
