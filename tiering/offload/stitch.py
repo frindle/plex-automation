@@ -4192,13 +4192,15 @@ def thd_group(kept, key, us, at):
 AUX_SHORT_S = 1.0  # sound that ends this long before the end asked for: no encoder's last frame is that long (0.4 s at most)
 
 
-def aux_whole(t, pk, dur):
+def aux_whole(t, pk, dur, after):
     """pk, the packets (seconds, data, seconds long or None) an encode of `dur` seconds gave for track t; a ToolError when
     a sound track's end more than AUX_SHORT_S before the end. ffmpeg takes an input that ends early as over and
     returns 0 (the release's sound ends there, or a piece of it could not be read and the answer was cut): the rest of
-    the gap or block played silent under a rebuild that said ok. The picture has its frame count, TrueHD thd_whole."""
+    the gap or block played silent under a rebuild that said ok. The picture has its frame count, TrueHD thd_whole.
+    after: the original's (track, ticks) stored behind the gap. A track that is not there may end inside the gap, in every
+    release alike: not checked."""
     end = max((x[0] + (x[2] or 0.0) for x in pk), default=0.0)
-    if t["type"] == 2 and end < dur - AUX_SHORT_S:
+    if t["type"] == 2 and end < dur - AUX_SHORT_S and any(tr == t["number"] for tr, _t in after):
         raise ToolError("the encode of audio track %d ends %.1f s into the %.1f s asked for" % (t["number"], end, dur))
     return pk
 
@@ -6651,12 +6653,12 @@ def plan(a, rep, work):
                     pk = [(x[0] - lead, x[1], x[2]) for x in pk if x[0] >= lead - 0.002]
             with clock_lock:
                 clock["enc_wall"] += time.time() - t0
-            return aux_whole(t, pk, dur), False
+            return aux_whole(t, pk, dur, after), False
         timed(aux_cmd(t, idx, ss, dur) + ["-f", "matroska", out])
         m2, pk = read_stream(out)
         tn = sorted(x["number"] for x in m2.tracks.values())[0]
         pad = enc_pad(t) if t["type"] == 2 else 0.0
-        return (aux_whole(t, [(ts_ - pad, data, du) for tr, ts_, _k, data, du in pk if tr == tn and ts_ - pad >= -0.002], dur),
+        return (aux_whole(t, [(ts_ - pad, data, du) for tr, ts_, _k, data, du in pk if tr == tn and ts_ - pad >= -0.002], dur, after),
                 canon(t["codec"]) == "A_AAC" and any(x["private"] != t["private"] for x in m2.tracks.values()))
 
     aud_drop = {}  # HE-AAC track -> (ticks of the original's frames after B that the encode takes over, file position where the last ends)

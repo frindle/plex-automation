@@ -2246,14 +2246,16 @@ def test_a_sound_encode_that_ends_before_the_end_asked_for_is_an_error_not_a_sil
     # ffmpeg returns 0 when its input ends early: a cut read of the release left the rest of a 300 s block without sound
     t = {"number": 2, "type": 2, "codec": "A_AC3"}
     pk = [(i * 0.032, b"x", 0.032) for i in range(150)]  # 4.8 s of sound
-    assert st.aux_whole(t, pk, 5.0) is pk and st.aux_whole(t, pk, 4.8 + st.AUX_SHORT_S) is pk
-    assert st.aux_whole(t, [(x[0], x[1], None) for x in pk], 5.0)  # packets that state no length: by the last one's start
+    at_b = [(1, 9), (2, 9)]
+    assert st.aux_whole(t, pk, 5.0, at_b) is pk and st.aux_whole(t, pk, 4.8 + st.AUX_SHORT_S, at_b) is pk
+    assert st.aux_whole(t, [(x[0], x[1], None) for x in pk], 5.0, at_b)  # packets that state no length: by the last one's start
     with pytest.raises(st.ToolError, match="track 2 ends 4.8 s into the 300.0 s"):
-        st.aux_whole(t, pk, 300.0)
+        st.aux_whole(t, pk, 300.0, at_b)
     with pytest.raises(st.ToolError, match="ends 0.0 s"):
-        st.aux_whole(t, [], 5.0)
-    assert st.aux_whole(t, pk[:3], 1.0)  # plan()'s 1 s trial of a long gap's encoder
-    assert st.aux_whole(dict(t, type=17), pk[:3], 300.0)  # subtitles: nothing is stored where nothing is said
+        st.aux_whole(t, [], 5.0, at_b)
+    assert st.aux_whole(t, pk[:3], 1.0, at_b)  # plan()'s 1 s trial of a long gap's encoder
+    assert st.aux_whole(dict(t, type=17), pk[:3], 300.0, [(2, 0)])  # subtitles: nothing is stored where nothing is said
+    assert st.aux_whole(t, pk, 300.0, [(1, 9), (3, 9)]) is pk  # nothing of it behind the gap: the film's own sound may end inside
 
 
 def test_a_track_that_cannot_be_encoded_fails_the_piece_and_only_subtitles_are_left_out(tmp_path, monkeypatch):
