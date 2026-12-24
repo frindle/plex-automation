@@ -100,7 +100,7 @@ def test_donor_level_reports(clips):
 def test_downmixing_encode_is_measured_through_its_downmix(clips, tmp_path):
     """a 7.1 donor under a 7.1 track whose encode makes 5.1 (DTS core): the -ac 6 downmix is quieter; the gain brings the
     rebuilt 5.1 back to the original's level (lab 2979 dtsx other: -2.3 dB)"""
-    af, info = sx.donor_level(clips["o8"], 0, clips["o8"], 0, 6, 8, 12.0, 20.0, 0.0, 30.0)
+    af, info = sx.donor_level(clips["o8"], 0, clips["o8"], 0, 6, 8, 12.0, 20.0, 0.0, 30.0, int_enc=True)
     assert af and info["gain_db"] > 1.0 and info["upmix"] is None
     out = str(tmp_path / "r6.mka")
     ff("-i", clips["o8"], "-af", af, "-ac", "6", "-c:a", "pcm_s16le", out)
@@ -147,3 +147,22 @@ def test_avi_encodes_run_the_filter_on_the_donor_only(monkeypatch):
         aa.encode_fixed("pcm_s16", "donor", 0, 1.0, 400, wfx, af=af)
     assert "-af" not in seen[0] and seen[1][seen[1].index("-af") + 1] == "volume=3.00dB"
     assert [x for x in seen[1] if x not in ("-af", "volume=3.00dB")] == seen[0]
+
+
+def test_float_encode_is_measured_through_a_float_downmix(clips, tmp_path):
+    """an AC-3/E-AC-3 encode takes float samples: its -ac 6 downmix of a 7.1 donor is not scaled down as the integer one is, so
+    the gain measured on the integer read made the stretch 4.7 dB too loud (lab c3)"""
+    af, info = sx.donor_level(clips["o8"], 0, clips["o8"], 0, 6, 8, 12.0, 20.0, 0.0, 30.0)
+    out = str(tmp_path / "r6.mka")
+    ff("-i", clips["o8"], "-af", af or "anull", "-ac", "6", "-c:a", "pcm_f32le", out)
+    assert abs(sx.donor_gain_db(clips["o8"], 0, out, 0, 12.0, 20.0, 0.0, "aformat=channel_layouts=5.1", 30.0)) < 1.0
+
+
+def test_flac_encode_keeps_the_tracks_bit_depth():
+    """the stretch's FLAC frames must have the track's bit depth: 16-bit frames in a 24-bit track stop the decoder (lab flac)"""
+    si = bytes([0x80, 0, 0, 34]) + b"\x10\x00\x10\x00" + b"\0" * 6 + bytes([0x0B, 0xB8, 0x01 | 0x20 | 0x04, 0x70])
+    assert sx.flac_bits({"private": b"fLaC" + si}) == 24 and sx.flac_bits({"private": None}) == 16
+    assert sx.flac_bits({"bits": 16, "private": b"fLaC" + si}) == 16
+    t = {"codec": "A_FLAC", "ch": 2, "rate": 48000, "private": b"fLaC" + si}
+    assert sx.enc_opts(t)[0][-2:] == ["-bits_per_raw_sample", "24"]  # -strict -2 would write 32-bit frames
+    assert sx.enc_opts(dict(t, private=None, bits=16))[0] == ["-sample_fmt", "s16"]

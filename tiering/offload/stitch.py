@@ -3645,14 +3645,18 @@ def donor_gain_db(src, oi, repl, ri, cA, cB, off, af=None, dur=None, notes=None,
 _AC_LAYOUT = {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}  # the layouts ffmpeg's -ac 1/2/6/8 write
 
 
-def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, pre=0.5, post=0.5):
+def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, pre=0.5, post=0.5, int_enc=False):
     """(the -af for donor stream ri's encodes or None, what was measured for the report): the upmix, then the gain measured on
-    it; took_s: the measuring reads sit before the first rebuilt piece of a live rebuild"""
+    it; took_s: the measuring reads sit before the first rebuilt piece of a live rebuild. int_enc: the encoder takes integer
+    samples (DTS, FLAC, MP2, PCM)"""
     t0 = time.monotonic()
     pan = donor_filter(och, dch, 0)
     # an encode with fewer channels than the donor (7.1 -> a DTS/E-AC-3 core's 5.1, 5.1 -> stereo) downmixes it quieter (lab
     # 2979 dtsx: -2.3 dB): measure it through the layout the encode's -ac gives
-    down = "aformat=channel_layouts=%s" % _AC_LAYOUT[och] if dch > och and och in _AC_LAYOUT else None
+    # the sample format matters: swresample scales an integer downmix to stay under full scale and leaves a float one alone, so
+    # a float encoder (AC-3, E-AC-3, AAC, Opus) hears a 7.1 -> 5.1 donor 4.7 dB louder than an integer read of it (lab c3)
+    down = "aformat=%schannel_layouts=%s" % ("" if int_enc else "sample_fmts=fltp:", _AC_LAYOUT[och]) \
+        if dch > och and och in _AC_LAYOUT else None
     g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes, pre, post)
     return donor_filter(och, dch, g), {"gain_db": round(g, 2), "upmix": "%d->%d centre fill" % (dch, och) if pan else None,
                                        "took_s": round(time.monotonic() - t0, 2)}
@@ -4023,6 +4027,9 @@ def enc_rate(t) -> int:
     return min(rate, 48000) if t["codec"] == "A_DTS" else rate
 
 
+FLOAT_ENC = ("A_AC3", "A_EAC3", "A_AAC", "A_OPUS", "A_MPEG/L3")  # encoders that take float samples (the others take integers)
+
+
 def enc_ch(t) -> int:
     """the channels an encode makes: AC-3, E-AC-3 and DTS cores take 5.1 at most (a 7.1 original gets its 5.1 in the
     independent substream; the encoders write no dependent substream or extension)"""
@@ -4075,6 +4082,13 @@ def private_key(t, p):
 _PROBED: dict = {}
 
 
+def flac_bits(t) -> int:
+    """bits per sample of FLAC track t: its BitDepth, else the STREAMINFO in its CodecPrivate ("fLaC", a block header, then
+    the 5 bits that follow the 3 channel bits), else 16"""
+    p = t.get("private") or b""
+    return t.get("bits") or (((p[20] & 1) << 4 | p[21] >> 4) + 1 if len(p) > 21 and p[:4] == b"fLaC" else 16)
+
+
 def enc_opts(t, run_=None):
     """(ffmpeg options after -c:a/-ar/-ac that make audio track t decode under t's own CodecPrivate, why not): a
     one second tone is encoded with each candidate setting and the CodecPrivate it writes compared with ours. ([], None)
@@ -4087,7 +4101,11 @@ def enc_opts(t, run_=None):
         info, why = fdk_info(t, run_)
         return ([], None) if info else (None, why)
     c = canon(t["codec"])
-    base = {"A_AAC": ["-profile:a", "aac_low"], "A_ALAC": ["-sample_fmt", "s32p" if (t.get("bits") or 16) > 16 else "s16p"]}.get(c, [])
+    base = {"A_AAC": ["-profile:a", "aac_low"], "A_ALAC": ["-sample_fmt", "s32p" if (t.get("bits") or 16) > 16 else "s16p"],
+            # under -strict -2 flac writes 32-bit frames from float input: other than the track's depth they stop the decoder
+            # ("switching bps mid-stream")
+            "A_FLAC": ["-sample_fmt", "s32", "-bits_per_raw_sample", str(flac_bits(t))] if flac_bits(t) > 16 else
+            ["-sample_fmt", "s16"]}.get(c, [])
     if c == "A_MS/ACM" and acm_fmt(t):
         f = acm_fmt(t)
         base = ["-b:a", str(f[3] * 8)] if enc.startswith("wma") else ["-block_size", str(f[4])] if enc.startswith("adpcm") else []
@@ -6030,7 +6048,7 @@ def plan(a, rep, work):
             except (IndexError, ValueError):
                 dch = 0
             level[n], info = donor_level(src, oaud.index(n), repl, idx, enc_ch(t), dch, cA, cB, off + adj.get(n, 0.0),
-                                         secs(orig.duration) if orig.duration else None, notes)
+                                         secs(orig.duration) if orig.duration else None, notes, int_enc=t["codec"] not in FLOAT_ENC)
             if info:
                 strat[n]["level"] = info
         return level[n]
