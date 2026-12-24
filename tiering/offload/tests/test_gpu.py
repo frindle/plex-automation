@@ -47,6 +47,14 @@ def _run(src, proc, dev, lib, env=UVM, made=None, logs=None):
                        lib_dir=str(lib), mknod=mknod)
 
 
+def test_a_lib_dir_that_cannot_be_made_is_logged_not_raised(tmp_path):
+    """livestitch calls prepare() with no try before it probes the encoders: an OSError here ended the rebuild."""
+    src, proc, dev = _setup(tmp_path)
+    logs = []
+    assert _run(src, proc, dev, proc / "nvlib", logs=logs) is False  # under a file: makedirs raises
+    assert any("cannot set up" in x for x in logs)
+
+
 def test_majors_reads_char_devices_only():
     m = gpu.majors(PROC)
     assert m["nvidia-uvm"] == 509 and m["nvidiactl"] == 195 and "sd" not in m
