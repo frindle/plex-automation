@@ -1962,7 +1962,12 @@ class Runner:
                         rd.restore_result(self._open(), id, ok, why, now=self.clock())
                 except Exception as e:  # noqa: BLE001
                     log.error("restore result of %s not noted: %s", id, type(e).__name__)
-        self._spawn(run)
+        try:
+            self._spawn(run)
+        except Exception:  # no thread: the id would read as busy to the lost flow for good
+            with self.mu:
+                self.restore_running.discard(id)
+            raise
         return "started"
 
     def redownloader(self):
