@@ -9,7 +9,7 @@ import pytest
 from tiering.offload import ops
 from tiering.offload import state as st
 from tiering.offload.tests.test_livestitch import FakeRescue, env  # noqa: F401
-from tiering.offload.tests.test_ops import ID, MIB, FakeReader
+from tiering.offload.tests.test_ops import ID, MIB, Env, FakeReader, _punch_supported
 
 DATA = b"x" * 4096
 DIGEST = blake3.blake3(DATA).digest()
@@ -26,9 +26,9 @@ class Flaky:
         return DATA
 
 
-def _quick(answer):
+def _quick(answer, alive=True):
     q = lambda: False  # noqa: E731
-    q.erred = answer
+    q.erred, q.alive = answer, lambda: alive
     return q
 
 
@@ -168,3 +168,128 @@ def test_a_held_stretch_alert_is_wired_to_the_runner_alerts(monkeypatch, tmp_pat
     resc._on_hold("_NoGpu: no GPU encoder opens")
     rec = json.loads(alerts.read_text().splitlines()[-1])
     assert rec["kind"] == "live_rebuild_held" and "GPU" in rec["reason"]
+
+
+def test_5xx_on_the_last_copy_while_another_chunk_reads_right_is_handed_to_the_rebuild_after_the_cap(clock):
+    r = Flaky([OSError("webdav status 503")] * 500)
+    with pytest.raises(ops.ChunkMismatch) as e:
+        ops._fetch_from(r, "/r/a.mkv", 0, len(DATA), DIGEST, 60.0, quick=_quick(lambda absent: absent),
+                        patient=True)
+    assert not getattr(e.value, "absent", False)  # this chunk, not the whole file
+    assert ops.FIVE_XX_CAP_S <= clock[0] < ops.FIVE_XX_CAP_S + 2 * ops.RETRY_MAX_DELAY
+
+
+def test_5xx_while_no_other_chunk_can_be_read_either_is_an_outage_and_is_waited_out(clock):
+    r = Flaky([OSError("webdav status 503")] * 60)  # our link or a whole provider is down
+    assert ops._fetch_from(r, "/r/a.mkv", 0, len(DATA), DIGEST, 60.0,
+                           quick=_quick(lambda absent: absent, alive=False), patient=True) == DATA
+    assert clock[0] > 2 * ops.FIVE_XX_CAP_S
+
+
+def test_5xx_past_the_cap_with_no_rebuild_to_take_it_still_waits(clock):
+    r = Flaky([OSError("webdav status 503")] * 60)
+    assert ops._fetch_from(r, "/r/a.mkv", 0, len(DATA), DIGEST, 60.0,
+                           quick=_quick(lambda absent: None if absent else False), patient=True) == DATA
+
+
+def test_no_answer_at_all_is_not_5xx_and_is_waited_out(clock):
+    r = Flaky([OSError("timed out")] * 60)
+    assert ops._fetch_from(r, "/r/a.mkv", 0, len(DATA), DIGEST, 60.0, quick=_quick(lambda absent: absent),
+                           patient=True) == DATA
+
+
+def test_the_whole_rest_is_gone_only_when_no_such_file_held_for_the_time_on_two_chunks():
+    assert not ops._rest_gone({3: 0.0}, 10 * ops.ABSENT_GONE_S)  # one chunk, however long
+    assert not ops._rest_gone({3: 0.0, 4: 1.0}, ops.ABSENT_GONE_S - 1)
+    assert ops._rest_gone({3: 0.0, 4: 1.0}, ops.ABSENT_GONE_S)
+
+
+class Rests(FakeRescue):
+    """FakeRescue, noting each take's `rest`"""
+
+    def __init__(self):
+        super().__init__()
+        self.rests = []
+
+    def take(self, idx, rest=False, more=()):
+        self.rests.append(bool(rest))
+        return super().take(idx, rest, more)
+
+
+class Takes(Rests):
+    """writes none of the chunks it takes and gives up at the second: the test has seen what it came for by then"""
+
+    def take(self, idx, rest=False, more=()):
+        self.err = bool(self.rests)
+        return super().take(idx, rest, more)
+
+    def finished(self):
+        return set()
+
+
+class Holes(FakeReader):
+    """`status` (until `up`, when given) for the chunks of the middle in `dead`; `gate(i)`, when given, is waited
+    for before chunk i is answered"""
+
+    def __init__(self, data, row, dead, gate=None, status=404, up=None):
+        super().__init__(data)
+        self.lo, self.hi, self.dead, self.gate = row["head_len"], row["size"] - row["tail_len"], dead, gate
+        self.status, self.up = status, up
+
+    def read_range(self, path, off, n):
+        if self.lo <= off < self.hi:
+            i, t = (off - self.lo) // (4 * MIB), time.monotonic() + 20
+            while self.gate is not None and not self.gate(i) and time.monotonic() < t:
+                time.sleep(0.005)
+            if i in self.dead and (self.up is None or time.monotonic() < self.up):
+                raise OSError(f"webdav status {self.status}")
+        return super().read_range(path, off, n)
+
+
+def test_a_chunk_the_last_copy_answers_5xx_for_while_the_others_come_right_goes_to_the_rebuild(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "FIVE_XX_CAP_S", 0.3)
+    fake = Rests()
+    r = env.promote(Holes(env.data, st.get(env.db, ID), {1}, status=503, up=time.monotonic() + 4),
+                    urgent=lambda: True, rescue=fake)
+    assert r.ok and fake.rests == [False]  # taken long before the copy has it again, and alone
+
+
+def test_5xx_for_every_chunk_is_an_outage_the_fill_waits_out_however_long_the_cap(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "FIVE_XX_CAP_S", 0.3)
+    fake = Rests()
+    r = env.promote(Down(env.data, time.monotonic() + 2.5, OSError("webdav status 503")), urgent=lambda: True,
+                    rescue=fake)
+    assert r.ok and r.state == "whole" and fake.rests == []
+
+
+def test_one_chunk_the_copy_does_not_have_goes_to_the_rebuild_alone_not_the_whole_rest_of_the_file(env, short_budget):  # noqa: F811
+    fake = Rests()
+    r = env.promote(Holes(env.data, st.get(env.db, ID), {1}), urgent=lambda: True, rescue=fake)
+    assert r.ok and fake.rests == [False]
+
+
+def test_no_such_file_on_chunk_after_chunk_sends_the_whole_rest_once_it_has_held(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "ABSENT_GONE_S", 0.0)  # the time is _rest_gone's own test
+    fake = Takes()
+    env.promote(Holes(env.data, st.get(env.db, ID), {0, 1}), urgent=lambda: True, rescue=fake)
+    assert fake.rests[:2] == [False, True] and all(fake.rests[1:])  # the first chunk alone, the rest with the second
+
+
+def test_a_chunk_read_right_between_two_absent_ones_starts_the_count_over(tmp_path, short_budget, monkeypatch):
+    if not _punch_supported():
+        pytest.skip("no PUNCH_HOLE")
+    monkeypatch.setattr(ops, "ABSENT_GONE_S", 0.0)
+    e = Env(tmp_path, size=60 * MIB)  # four chunks in the middle
+    assert e.offload().ok
+    row, fake = st.get(e.db, ID), Takes()
+
+    def landed(k):  # the fill has written chunk k, so it has seen that read come right
+        off = row["head_len"] + k * 4 * MIB
+        with open(e.stub, "rb") as f:
+            f.seek(off)
+            return f.read(64) == e.data[off:off + 64]
+    # chunk 0 is taken first, then 1 and 2 come right, and only then is chunk 3 answered
+    gate = lambda i: i == 0 or bool(fake.rests) and (i < 3 or landed(1))  # noqa: E731
+    e.promote(Holes(e.data, row, {0, 3}, gate), urgent=lambda: True, rescue=fake)
+    e.db.close()
+    assert fake.rests == [False, False]
