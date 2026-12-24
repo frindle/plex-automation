@@ -126,6 +126,13 @@ def test_already_correct_is_byte_identical():
     assert out is nzb and info["changed"] is False
 
 
+def test_one_label_width_in_true_order_is_unchanged_whatever_the_width():
+    for w in (1, 3):
+        nzb = make_nzb([(str(i).zfill(w), f"m{i}") for i in range(1, 8)])
+        out, info = fix_rar_order(nzb, fetcher({f"m{i}": rar5(i) for i in range(1, 8)}))
+        assert out is nzb and info == {"changed": False, "why": "labels already match"}
+
+
 def test_a_link_that_failed_in_a_header_read_is_not_given_back_as_good(monkeypatch):
     from tiering.offload import nntp_stat, nzb_order
 

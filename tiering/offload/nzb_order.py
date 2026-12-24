@@ -152,7 +152,10 @@ def fix_rar_order(nzb_bytes: bytes, fetch) -> tuple[bytes, dict]:
         idx.append(k)
     if sorted(idx) != list(range(1, n + 1)):
         return same("indexes are not 1..N")
-    width = max(2, len(str(n)))
+    # one label width through the whole set is kept: rewriting it would report a change, and buy a
+    # second import of the same articles, for a set whose labels were right
+    widths = {len(span[2]) for _, span in vols}
+    width = widths.pop() if len(widths) == 1 else max(2, len(str(n)))
     relabelled = 0
     new_subjects = []
     for (el, (a, b, digits)), k in zip(vols, idx):
