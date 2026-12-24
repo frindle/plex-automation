@@ -67,9 +67,9 @@ def join(orig, a, b, run):
     tm = [stitch.truehd_timing(x) for x in orig[max(0, a - 9):a]]
     pre = [(0, 0, x, None) for x in orig[max(0, a - 9):a]]
     post = [(b * D, 0, orig[b], None)]
-    n_b, u, tm_last = stitch.truehd_grid(pre, post, (a - 1) * D, D)
-    assert u == 40 and n_b == b - a + 1 and tm_last == tm[-1]
-    return orig[:a] + [stitch.truehd_retime(x, tm_last + (1 + i) * u) for i, x in enumerate(run)] + orig[b:]
+    n_b, tmf, _om = stitch.truehd_grid(pre, post, (a - 1) * D, D)
+    assert n_b == b - a + 1 and tmf(0) == tm[-1]
+    return orig[:a] + [stitch.truehd_retime(x, tmf(1 + i)) for i, x in enumerate(run)] + orig[b:]
 
 
 def pcm(tmp, us, ch):
@@ -181,8 +181,9 @@ def test_retiming_a_donor_that_already_continues_the_timing_changes_no_byte(tmp_
     orig = original(tmp_path, "o", "5.1", 4)
     a = 3 * 16 + 4
     pre = [(0, 0, x, None) for x in orig[a - 9:a]]
-    n_b, u, tm = stitch.truehd_grid(pre, [((a + 1) * D, 0, orig[a + 1], None)], (a - 1) * D, D)
-    assert (n_b, u) == (2, 40)
+    n_b, tmf, _om = stitch.truehd_grid(pre, [((a + 1) * D, 0, orig[a + 1], None)], (a - 1) * D, D)
+    assert n_b == 2
+    tm, u = tmf(0), 40
     assert all(stitch.truehd_retime(x, stitch.truehd_timing(x)) == x for x in orig)
     run = orig[a:a + 20]
     assert [stitch.truehd_retime(x, tm + (1 + i) * u) for i, x in enumerate(run)] == run  # the timing is the original's own, shifted by one unit
