@@ -715,3 +715,34 @@ def test_an_audio_entry_with_no_time_base_or_sample_rate_is_left_on_disk():
     kw = dict(sizes=[4096] * 20, tick=1024)
     assert _layout(_entry(b"sowt", 2, 16, 44100), ts=0, **kw) is None  # the mdhd timescale: a divisor of the frame length
     assert _layout(_entry(b"sowt", 2, 16, 0), ts=44100, **kw) is None  # a sample rate of 0 makes a frame of 0 samples
+
+
+@pytest.mark.parametrize("t, want", [({"key": "mp2"}, True), ({"key": "pcm", "kind": "pcm_s16"}, True), ({"key": "pcm", "kind": "pcm_f32"}, False),
+                                     ({"key": "ac3"}, False), ({"key": "aac"}, False), ({"key": "mp3"}, False)])
+def test_level_tells_donor_level_whether_the_encoder_takes_integer_samples(monkeypatch, t, want):
+    seen = {}
+    monkeypatch.setattr(ma.sx, "ffprobe_json", lambda *a, **k: {"streams": [{"channels": 8}]})
+    monkeypatch.setattr(ma.sx, "donor_level", lambda *a, **k: seen.update(k) or (None, None))
+    S = types.SimpleNamespace(src="o", repl="d", cA=1.0, cB=2.0, voff_a=0.0)
+    ma._level(S, {"ordinal": 0, "ch": 2, **t}, 0, {})
+    assert seen["int_enc"] is want
+
+
+def _mp3_samples(mdbs):
+    return [bytes([0xFF, 0xFB, 0x90, 0x00, m >> 1, (m & 1) << 7]) + bytes(411) for m in mdbs]
+
+
+def test_mp3_punch_ends_before_the_frame_that_reads_the_least_back_from_the_punched_ones():
+    t = dict(key="mp3", ch=2, rate=44100, sizes=[417] * 300, offs=[1000 + 500 * i for i in range(300)])
+    fr = _mp3_samples([0 if i % 5 == 0 else 100 for i in range(300)])
+    # sample 179 reads 100 bytes back from the run's last frame, which the rebuild cannot make as the original had it (the
+    # sample after the run would decode to silence): the run ends before 175, the last sample after it that reads nothing back
+    assert ma.punch(t, lambda i: fr[i], t["offs"][101], t["offs"][179]) == list(range(101, 175))
+    assert ma.punch(t, lambda i: fr[i], t["offs"][101], t["offs"][175]) == list(range(101, 175))
+    fr = _mp3_samples([100 + (i * 3) % 7 for i in range(300)])  # none reads nothing: the least (100, at i = 0 mod 7) ends it
+    assert ma.punch(t, lambda i: fr[i], t["offs"][101], t["offs"][179]) == list(range(101, 175))
+
+
+def test_mp3_punch_with_samples_the_file_does_not_hold_raises_nothing():
+    t = dict(key="mp3", ch=2, rate=44100, sizes=[417] * 300, offs=[1000 + 500 * i for i in range(300)])
+    assert ma.punch(t, lambda i: b"", t["offs"][101], t["offs"][179]) == list(range(101, 179))

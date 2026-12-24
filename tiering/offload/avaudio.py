@@ -763,14 +763,19 @@ def _pick(streams, ch):
     raise sx.Refuse("the replacement has no audio")
 
 
-def _level(win, src, repl, off, o, di, ch, streams, r):
-    """the donor filter for donor stream di under original stream o (upmix and level match), None without a window; the
-    report r says what it does"""
+def int_kind(kind) -> bool:
+    """the encode of a stream of this kind takes integer samples (MP2, integer PCM, A-law, mu-law, ADPCM); MP3, AC-3 and float PCM take float"""
+    return kind not in ("mp3", "ac3", "pcm_f32", "pcm_f64")
+
+
+def _level(win, src, repl, off, o, di, ch, streams, r, kind):
+    """the donor filter for donor stream di under original stream o of this kind (upmix and level match), None without a
+    window; the report r says what it does"""
     if not win or not src:
         return None
     oi = [k for k, t in sorted(o.lay.tracks.items()) if t["type"] == 2].index(o.n)
     notes = []
-    af, info = sx.donor_level(src, oi, repl, di, ch, streams[di][2], win[0], win[1], off, win[2], notes, *win[3:])
+    af, info = sx.donor_level(src, oi, repl, di, ch, streams[di][2], win[0], win[1], off, win[2], notes, *win[3:], int_enc=int_kind(kind))
     if info:
         r["level"] = info
     if notes:
@@ -836,7 +841,7 @@ def rebuild(lay, kept, at, to, repl, off, base, rep, src=None, win=None):
             if pb > pa:
                 di = _pick(streams, ch)
                 blob = encode_fixed(kind, repl, di, o.time(pa) + base + off, pb - pa, wfx, fixed_edge(o, src, kind, wfx, pa),
-                                    _level(win, src, repl, off, o, di, ch, streams, r))
+                                    _level(win, src, repl, off, o, di, ch, streams, r, kind))
                 pieces += o.pieces(pa, blob)
                 r.update(rung=2, bytes=pb - pa)
             continue
@@ -869,7 +874,7 @@ def rebuild(lay, kept, at, to, repl, off, base, rep, src=None, win=None):
             di = _pick(streams, ch)
             if kind == "dts":
                 raise sx.Unsupported("the replacement's DTS frames are not the original's and no open encoder makes DTS")
-            af = _level(win, src, repl, off, o, di, ch, streams, r)
+            af = _level(win, src, repl, off, o, di, ch, streams, r, kind)
             if kind == "mp3":
                 got = encode_mp3(repl, di, t0, sizes, first, ch, tail, af)
             else:
