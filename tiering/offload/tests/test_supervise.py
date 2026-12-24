@@ -287,6 +287,12 @@ def test_bad_arguments():
     assert sv.main(["--nope"]) == 2
 
 
+def test_a_second_supervisor_beside_a_running_tierfs_does_not_start(monkeypatch):
+    monkeypatch.setattr(sv, "healthy", lambda url, timeout=3.0: True)
+    monkeypatch.setattr(sv.Supervisor, "run", lambda self: pytest.fail("started: it detaches the live mount first"))
+    assert sv.main([]) == 1
+
+
 # ------------------------------------------------------------------ a mount left behind
 
 @pytest.mark.parametrize("how", ["signal", "tierfs died"])

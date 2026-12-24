@@ -402,6 +402,11 @@ def main(argv=None) -> int:
     if argv:
         print("usage: python -m offload.supervise [--health]", file=sys.stderr)
         return 2
+    if healthy(s.tierfs_url):
+        # a second copy beside the running one (started by hand inside the container): its first step would detach
+        # the mount every stream reads through. At a container start nothing answers yet.
+        log("tierfs already answers its health check: a supervisor runs here, not starting a second one")
+        return 1
     try:
         from . import gpu
         gpu.prepare(os.environ, log)  # before the children start, so their ffmpeg finds the device nodes and driver
