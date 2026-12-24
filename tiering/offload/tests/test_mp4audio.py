@@ -37,6 +37,18 @@ def test_aac_pad_lands_on_every_size_and_keeps_end_last(nbits):
         assert _bits(g).startswith(_bits(f)[:nbits])
 
 
+def test_aac_pad_reaches_the_biggest_slot_of_a_multichannel_track():
+    f = _aac(101)  # a silent frame is this small; a 7.1 slot can be 6144 bytes
+    for size in [*range(len(f) + 1630, len(f) + 1660), *range(len(f) + 1660, 6200, 97), 6144, 6145]:
+        g = ma.pad_aac(f, size)
+        assert g is not None and len(g) == size and _walk(g).endswith("111") and _bits(g).startswith(_bits(f)[:101])
+        s, p = _bits(g), 101  # every element up to END is a FIL the decoder skips
+        while s[p:p + 3] == "110":
+            cnt = int(s[p + 3:p + 7], 2)
+            p += 7 + 8 * cnt if cnt < 15 else 15 + 8 * (14 + int(s[p + 7:p + 15], 2))
+        assert s[p:p + 3] == "111" and not int(s[p + 3:] or "0", 2)
+
+
 def test_aac_pad_is_a_fil_element_the_decoder_skips():
     f = _aac(40)
     g = ma.pad_aac(f, len(f) + 3)
