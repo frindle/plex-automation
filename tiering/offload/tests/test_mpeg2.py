@@ -84,6 +84,14 @@ def test_stretch_refuses_interlaced_frames():
         m2.stretch(_Orig(hist), [(0, 0)], 1, 100, [(20, seq() + gop(1) + pic(1, 0, 0, 0))], [10, 11])
 
 
+def test_a_header_cut_at_its_extension_and_an_old_picture_without_flags_do_not_raise():
+    assert "ext" not in m2.seq_header(seq()[:17])  # ends at the extension's start code
+    bare = SC + b"\x00" + _b([(0, 10), (2, 3), (0xffff, 16)]) + SC + b"\x01\xaa"  # no picture coding extension
+    hist = [(0, bare)] + [(i, pic(2, 0, 0, 1)) for i in range(1, 40)]
+    s = m2.stretch(_Orig(hist), [(0, 0)], 1, 100, [(50, seq() + gop(1) + pic(1, 0, 0, 1))], [40, 41])
+    assert s["flag_of"] == {40: (0, 0, 1), 41: (0, 0, 1)}
+
+
 def test_stretch_flags_and_cc():
     hist = [(i, pic(2, 0, 0, 1) + (b"\x00\x00\x01\xb2GA94" if i == 3 else b"")) for i in range(8)]
     s = m2.stretch(_Orig(hist), [(0, 0)], 1, 100, [(20, seq() + gop(1) + pic(1, 0, 0, 1))], [10, 11])
