@@ -3817,6 +3817,15 @@ def _restore_swap(db, id, lib, tmp, ext, marker) -> None:
             return False
         return stat_mod.S_ISREG(s.st_mode) and s.st_ino == ino
 
+    def unlink_linked(p):
+        try:
+            os.unlink(p)
+        except OSError as e:
+            # the restored file stands beside L: a stop here must keep the marker (as after a crash
+            # here), or every later restore is refused because the name is taken
+            raise _RestoreStop(f"removing a name after the link failed ({type(e).__name__}); "
+                               "the next run finishes the restore", hard=False) from None
+
     if True:  # the caller holds the id's lock (restore_from_path)
         cur = st.get(db, id) or {}
         if cur.get("state") not in _RESTORE_STATES:
@@ -3849,11 +3858,11 @@ def _restore_swap(db, id, lib, tmp, ext, marker) -> None:
                                            "the restored file beside it")
                     os.link(tmp, target)
                     _point("restore.linked")
-                os.unlink(tmp)
+                unlink_linked(tmp)
             if not is_new(target):
                 raise _RestoreStop("restore file is gone or changed")
             if ours(lib):
-                os.unlink(lib)
+                unlink_linked(lib)
             elif os.path.lexists(lib):
                 # L changed after the link: the file this restore made must not stay beside the
                 # arr's file (unless L itself is that file)
