@@ -232,8 +232,13 @@ def _write_atomic(final: str, data: bytes) -> None:
     tmp = f"{final}.tmp.{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
-        os.write(fd, data)
+        at = 0
+        while at < len(data):  # a short write (a nearly full disk) raises nothing: never rename a cut file into place
+            at += os.write(fd, data[at:])
         os.fsync(fd)
+    except BaseException:
+        _rm(tmp)
+        raise
     finally:
         os.close(fd)
     os.rename(tmp, final)
