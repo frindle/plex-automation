@@ -1756,6 +1756,8 @@ def prune_holds(db, d: Deps) -> int:
         # by an upgrade), has no proof to wait for: the hold goes after the same grace days
         orphan = new is None or (new["state"] not in ("offloaded", "promoting", "whole")
                                  and new.get("lib_path") != u.get("new_share"))
+        if orphan and original_held(db, nid):
+            continue  # another release took its place and is not proven yet: this hold may be the only whole copy
         if not orphan and (new is None or old is None
                            or new["state"] not in ("offloaded", "promoting", "whole")
                            or _unproven(db, nid, u, new)):

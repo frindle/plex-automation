@@ -162,6 +162,21 @@ def test_the_hold_stays_while_a_failed_substitute_still_owns_the_path(tmp_path, 
     assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
 
 
+def test_the_hold_stays_while_what_replaced_its_substitute_is_not_proven(tmp_path, monkeypatch):
+    # the substitute died inside the grace days and another release took its place before any
+    # proof: until that one is proven the held original may be the only whole copy
+    w, nid = swapped_local(tmp_path, monkeypatch)
+    s1 = w.st.get(w.db, nid)
+    with w.db:
+        w.db.execute("UPDATE files SET state='failed', lib_path='/gone/x' WHERE id=?", (nid,))
+    w.st.upsert(w.db, {**{k: v for k, v in s1.items() if k in w.st.COLUMNS}, "id": "s2", "sha256": None})
+    w.sub._put(w.db, w.sub.UNDO_KEY, "s2", {"old": nid})
+    assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
+    with w.db:
+        w.db.execute("UPDATE files SET sha256='ab' WHERE id='s2'")
+    assert w.sub.prune_holds(w.db, w.deps) == 1 and not os.path.lexists(w.held)
+
+
 def test_the_hold_of_a_deleted_substitute_waits_for_the_grace_days(tmp_path, monkeypatch):
     w, nid = swapped_local(tmp_path, monkeypatch)
     with w.db:
