@@ -139,6 +139,20 @@ def test_new_columns_present(db):
             "release_name"} <= cols
 
 
+def test_open_db_of_a_current_database_does_not_wait_for_a_writer(tmp_path, monkeypatch):
+    p = tmp_path / "t.db"
+    w = st.open_db(p)
+    monkeypatch.setattr(st, "BUSY_TIMEOUT_S", 0.2)
+    w.execute("BEGIN IMMEDIATE")  # another writer holds the lock (its commit waits for a busy disk)
+    try:
+        d = st.open_db(p)  # was: BEGIN IMMEDIATE on every open, so this waited out the busy timeout
+        assert st.list_files(d) == []
+        d.close()
+    finally:
+        w.execute("ROLLBACK")
+        w.close()
+
+
 def test_old_db_gets_migrated(tmp_path):
     p = tmp_path / "old.db"
     st.open_db(p).close()
