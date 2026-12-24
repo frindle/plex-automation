@@ -3535,13 +3535,21 @@ def hdr_meta(path) -> dict:
 
 # ---------------------------------------------------------------- alignment
 
+ENVELOPE_LEAD_S = 0.25
+
+
 def envelope(path, start, dur, track=0, rate=1000):
     """absolute sample values of audio track `track` mono at `rate` Hz; zero padded before time 0"""
     pad = 0
     if start < 0:
         pad, dur, start = int(-start * rate), dur + start, 0.0
-    r = audio_read(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % start, "-t", "%.3f" % dur, "-i", path,
-                   "-map", "0:a:%d" % track, "-vn", "-sn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"],
+    # An input -ss on AVI sound lands on the nearest chunk of the stream (up to 16 ms off, the chunk time base), so
+    # seek a little early and cut exactly on the real timestamps. At 0 there is nothing to cut.
+    lead = min(start, ENVELOPE_LEAD_S)
+    seek = (["-copyts", "-start_at_zero"] if lead else []) + ["-ss", "%.3f" % (start - lead), "-t", "%.3f" % (dur + lead)]
+    cut = ["-af", "atrim=start=%.6f,asetpts=PTS-STARTPTS" % start] if lead else []
+    r = audio_read(["ffmpeg", "-nostdin", "-v", "error"] + seek + ["-i", path,
+                   "-map", "0:a:%d" % track, "-vn", "-sn"] + cut + ["-ac", "1", "-ar", str(rate), "-f", "s16le", "-"],
                    timeout=AUDIO_TIMEOUT_S[0] + AUDIO_TIMEOUT_S[1] * dur)
     a = array("h")
     a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])

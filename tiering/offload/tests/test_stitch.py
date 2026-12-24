@@ -3761,3 +3761,20 @@ def test_track_shift_and_level_reads_keep_their_margins(monkeypatch):
     st.donor_gain_db("o", 0, "r", 0, 100.0, 200.0, 0.0, pre=2.0, post=3.0)
     assert cmds[0] == (100 - 0.5 - st.LEVEL_WIN_S, st.LEVEL_WIN_S) and cmds[2] == (200.5, st.LEVEL_WIN_S)
     assert cmds[4] == (100 - 2.0 - st.LEVEL_WIN_S, st.LEVEL_WIN_S) and cmds[6] == (203.0, st.LEVEL_WIN_S)
+
+
+def test_envelope_start_is_exact_on_avi_sound(tmp_path):
+    # An input -ss on AVI AC-3 sound lands on its 32 ms chunk grid (up to 16 ms off); a decode that starts at 0 does not. Skips without ffmpeg; fails on the plain -ss read.
+    import shutil, subprocess
+    from array import array
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    f = str(tmp_path / "a.avi")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    "aevalsrc='(random(0)*2-1)*0.5*gte(t,10.7)|(random(1)*2-1)*0.5*gte(t,10.7)':s=48000:d=14",
+                    "-vn", "-c:a", "ac3", "-b:a", "192k", f], check=True)
+    for start in (10.68, 10.66, 10.64):  # the plain input seek is 8, 4 and 16 ms off here
+        ref = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", f, "-ss", "%.3f" % start, "-t", "1", "-ac", "1",
+                              "-ar", "1000", "-f", "s16le", "-"], capture_output=True, check=True).stdout
+        first = lambda a: next(i for i, x in enumerate(a) if abs(x) > 2000)
+        assert abs(first(st.envelope(f, start, 1.0)) - first(array("h", ref[:len(ref) // 2 * 2]))) <= 1, start
