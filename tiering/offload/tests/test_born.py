@@ -471,6 +471,12 @@ def test_a_failed_quality_step_returns_3_and_keeps_the_import(tmp_path, monkeypa
     assert w.db.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 2
 
 
+def test_quality_only_sets_the_quality_without_a_second_import(tmp_path, monkeypatch):
+    r = QRadarr()
+    rc, w, _ = qmain(tmp_path, monkeypatch, r, "--quality-only")
+    assert rc == 0 and not w.importer.calls and len(r.puts) == 1
+
+
 def test_dry_run_does_not_rescan_or_put(tmp_path, monkeypatch):
     r = QRadarr()
     rc, w, _ = qmain(tmp_path, monkeypatch, r, dry=True)

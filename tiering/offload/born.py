@@ -19,7 +19,8 @@ tierfs through AltMount. `python -m offload.born --nzb PATH --movie-id N [--dry-
 4. The upgraded file keeps the old name, so Radarr's moviefile would still show the old quality.
    After a good import `_set_quality` sends its own RescanMovie (queued behind the one above),
    waits for it, then writes the release's quality (the `--release-json` file, or the NZB's
-   `.json` sidecar) onto the moviefile. A failure there ends the run with 3.
+   `.json` sidecar) onto the moviefile. A failure there ends the run with 3; `--quality-only`
+   then does this step alone.
 
 The middle is not hashed unless TIERING_BORN_HASH=1 (see `substitute.born_hash`). Movies only.
 """
@@ -167,6 +168,8 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
     ap.add_argument("--release-json", help="Radarr release fields (quality, releaseGroup) for the moviefile; "
                     "default: the NZB's .json sidecar")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--quality-only", action="store_true",
+                    help="the import is done (exit 3 last time): set only the moviefile's quality")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
     e = os.environ if env is None else env
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -213,10 +216,11 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
     scene = (rel or {}).get("sceneName")
     if isinstance(scene, str) and scene.strip():
         title = scene.strip()
-    res = born_import(db, raw, title, movie, pairs, d, apply=not args.dry_run)
-    log.info("%s%s", "dry run: " if args.dry_run else "", res.reason)
-    if not res.ok:
-        return 1
+    if not args.quality_only:  # else a second import would swap the row that already holds this release
+        res = born_import(db, raw, title, movie, pairs, d, apply=not args.dry_run)
+        log.info("%s%s", "dry run: " if args.dry_run else "", res.reason)
+        if not res.ok:
+            return 1
     if args.dry_run:
         return 0
     if rel is None:

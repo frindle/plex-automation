@@ -213,6 +213,20 @@ def test_max_fails_exit_1_and_success_resets(world):
     assert [c[3] for c in world.calls] == ["1", "3"]
 
 
+def test_an_import_whose_quality_was_not_set_is_not_imported_again(world):
+    r = Radarr([movie(1, 1)], {1: [rel("a")]})
+    world.row(1)
+    world.rc = {1: 3}
+    world.go(r, "--apply")
+    e = world.st()["r0-m1"]
+    assert e["status"] == "quality" and os.path.exists(e["nzb"])
+    r.searched.clear()
+    world.rc = {}
+    world.go(r, "--apply")  # the arr still shows the old quality, so the movie is a candidate again
+    assert not r.searched and "--quality-only" in world.calls[1] and world.calls[1][1] == e["nzb"]
+    assert world.st()["r0-m1"]["status"] == "done" and not os.path.exists(e["nzb"])
+
+
 def test_exception_is_a_failure(world):
     def boom(argv):
         raise RuntimeError(MARK)
