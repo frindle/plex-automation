@@ -750,6 +750,33 @@ def test_abandon_puts_the_original_bytes_back_under_the_patches(stub):
     assert not ls.revert(stub.path, ID)  # nothing left to put back
 
 
+def test_a_rebuild_that_gave_up_owns_the_chunks_it_shares_with_the_original(stub, monkeypatch):
+    # the fill keeps the lines of every chunk fetched but finished() | owned() (ops gave_up): a chunk at the
+    # edge of the stretch holds rebuilt bytes abandon() does not put back, and must not stay listed
+    half = KIB // 2
+    cues = [(10 * k, KIB + half + 2 * KIB * k) for k in range(7)]  # cues mid-chunk: 1.5, 3.5, ... 13.5 x 4 KiB
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    calls = []
+
+    def build(S, c):
+        calls.append(c)
+        if len(calls) > 1:
+            raise ls.RescueError("no way to make the second piece")
+        return _build(S, c)
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)  # the stretch is [3.5, 7.5) x 4 KiB: chunks 2 and 6 are shared with the original
+        assert r.owned() == {3, 4, 5}
+        r.seen(set(range(14)) - {4})
+        assert _until(lambda: r.error() is not None)
+        bad = r.finished() | r.owned()
+    finally:
+        assert r.abandon()
+    got = open(stub.path, "rb").read()
+    wrong = {k for k in range(14) if got[_off(k):_off(k + 1)] != stub.data[_off(k):_off(k + 1)]}
+    assert wrong and wrong <= bad
+
+
 def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
     calls, t = [], [0.0]

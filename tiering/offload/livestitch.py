@@ -756,6 +756,10 @@ class Rescue:
             out = set()
             for j in self._jobs:
                 out |= j["interior"] | j["dead"]
+                if self._err is not None and j["state"] in ("building", "applied"):
+                    # given up: the chunks it shares with the original hold rebuilt bytes that abandon() does
+                    # not put back, so the fill keeps no line of theirs (ops gave_up)
+                    out |= j["chunks"]
             return out - self._fin
 
     def needed(self) -> list:
