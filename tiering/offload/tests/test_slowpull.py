@@ -619,3 +619,27 @@ def test_a_stop_between_the_swap_and_the_note_of_it_is_not_a_refusal(tmp_path, m
     assert w.notified == [(RID, w.lib)]
     assert open(w.lib, "rb").read() == NEW and open(w.held, "rb").read() == OLD
 
+
+def test_bytes_whose_checkpoint_could_not_be_saved_are_read_again(tmp_path, monkeypatch):
+    from offload import slowpull, state as st
+    w = world(tmp_path, monkeypatch)
+    real, bad = os.fsync, []
+
+    def cut(n):
+        if n == 6:  # 320 KiB are written, the last checkpoint (and its hash state) is of 256 KiB
+            bad.append(n)
+            raise RuntimeError("read failed")
+
+    def fsync(fd):
+        if bad:
+            raise OSError(5, "Input/output error")
+        return real(fd)
+    w.on_read = cut
+    monkeypatch.setattr(slowpull.os, "fsync", fsync)
+    w.puller().round()
+    monkeypatch.setattr(slowpull.os, "fsync", real)
+    assert w.rec()["done"] == 256 * KIB
+    w.on_read = None
+    w.puller().round()
+    assert open(w.lib, "rb").read() == NEW
+    assert st.get(w.db, RID)["sha256"] == hashlib.sha256(NEW).hexdigest()

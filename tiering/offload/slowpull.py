@@ -400,7 +400,11 @@ class Puller:
                 rec["pct"] = pct
         finally:
             if rec["done"] > ck:
-                save()
+                try:
+                    save()
+                except BaseException:
+                    rec["done"] = ck  # not made safe, and the hash state is the checkpoint's: read again from there
+                    raise
         if rec["done"] >= rec["size"]:
             rec["sha256"] = h.hexdigest()
 
