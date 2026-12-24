@@ -3103,6 +3103,15 @@ class Runner:
                 # the stub that this row's own link, now at another path, still serves.
                 self._once("l_shuffle", row["id"], other=other)
                 continue
+            if got is None:
+                # only a thing at L that is not a link is "replaced". A link that could not be read, or
+                # an L that went away after `disks` was built (a disk dropping mid-pass, an arr at a
+                # rename), is not judged: a failed row errors its players, a gone L goes to `_l_gone`
+                try:
+                    if stat_mod.S_ISLNK(os.lstat(disk).st_mode):
+                        continue
+                except OSError:
+                    continue
             near = self._own_link_near(row, ext)
             if near:
                 # the row's own link sits under another name in L's folder (a rename moved it and put

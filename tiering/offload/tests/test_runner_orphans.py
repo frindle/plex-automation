@@ -355,3 +355,25 @@ def test_a_replaced_row_whose_link_has_another_name_in_the_folder_keeps_its_stub
     os.symlink("/tfs/o1.mkv", os.path.join(os.path.dirname(lib), "renamed.mkv"))
     w.run()
     kept(w, "o1", lib, stub, man)
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_an_l_that_cannot_be_read_or_went_away_mid_pass_is_not_failed_as_replaced(w, monkeypatch, gone):
+    # the link is intact but its read fails (a disk error), or L went away after the pass listed it
+    # (a disk dropping): neither is new media at L, and a failed row would error its players
+    lib = w.movie(1)
+    w.row("a", 1, lib, "offloaded")
+    real = os.readlink
+
+    def readlink(p, *a, **k):
+        if p != lib:
+            return real(p, *a, **k)
+        if gone:
+            os.unlink(lib)
+            raise FileNotFoundError(2, "No such file or directory")
+        raise OSError(5, "Input/output error")
+    w.run()
+    monkeypatch.setattr(os, "readlink", readlink)
+    w.runner._reconcile(w.runner.db(), w.state.list_files(None), w.clock())
+    assert w.state.rows["a"]["state"] == "offloaded" and w.state.rows["a"].get("restore_note") != "L replaced"
+    assert "l_replaced" not in [e[1] for e in w.state.evlog]
