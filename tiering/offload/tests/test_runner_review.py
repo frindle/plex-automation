@@ -673,6 +673,28 @@ def test_f26_resume_hashes_skips_a_row_not_linked_yet(w):
     assert started == ["n"]
 
 
+def test_resume_hashes_opens_a_settled_manifest_once(w, monkeypatch):
+    # every pass lists the manifests: one seen not pending is not opened again until it changes
+    started = []
+    w.runner.deps.hash_resume = lambda db, id: (started.append(id), True)[1]
+    path = os.path.join(w.cfg.manifests, "n.json")
+    with open(path, "w") as f:
+        json.dump({"id": "n"}, f)
+    w.row("n", 1, w.movie(1), "offloaded")
+    w.runner._resume_hashes()
+    opened = []
+    real = json.load
+    monkeypatch.setattr(json, "load", lambda f: (opened.append(f.name), real(f))[1])
+    w.runner._resume_hashes()
+    assert path not in opened
+    monkeypatch.setattr(json, "load", real)
+    with open(path, "w") as f:
+        json.dump({"id": "n", "pending": True}, f)  # rewritten (a swap whose hash build waits)
+    w.runner._resume_hashes()
+    w.runner.join()
+    assert started == ["n"]
+
+
 def test_night_file_env_keeps_a_one_shot_pass_off_the_default_file(w, monkeypatch, tmp_path):
     default = w.runner._night_file()
     other = str(tmp_path / "test-night.json")
@@ -683,3 +705,112 @@ def test_night_file_env_keeps_a_one_shot_pass_off_the_default_file(w, monkeypatc
     assert os.path.exists(other) and not os.path.exists(default)
     monkeypatch.delenv("TIERING_NIGHT_FILE")
     assert w.runner._night_file() == default
+
+
+def test_a_bad_chunk_before_the_punch_that_starts_no_worker_leaves_no_id_running(tmp_path, monkeypatch):
+    # the event log write fails (a busy database) after the id was marked as a running promote: with
+    # no worker to take it out again the id would block its promotes, its demote and its marker until
+    # a restart. The mark is undone and the event waits for the next pass.
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(json.dumps({"ts": NIGHT + 1, "id": "x", "ev": "bad_chunk", "offset": 8}) + "\n")
+    w = World(tmp_path, monkeypatch, events=str(ev))
+    w.row("x", 1, w.movie(1), "offloading", step=1)
+
+    def log_event(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+    w.state.log_event = log_event
+    with pytest.raises(sqlite3.OperationalError):
+        w.runner._bad_chunks(w.runner.db(), NIGHT + 2)
+    assert "x" not in w.runner.promote_running and "x" not in w.runner.promote_started
+    assert w.runner.pending_bad["x"]["held"] is True
+
+
+def test_a_want_whose_worker_cannot_start_leaves_no_id_running(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.row("x", 1, w.movie(1), "offloaded")
+
+    def spawn(fn):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(w.runner, "_spawn", spawn)
+    with pytest.raises(RuntimeError):
+        w.runner._want({"id": "x", "ev": "want", "ts": w.clock(), "offset": 8})
+    assert "x" not in w.runner.promote_running and "x" not in w.runner.promote_started
+    assert "x" not in w.runner.want_last, "the next want of the waiting player tries at once"
+
+
+def test_a_bad_chunk_in_an_offload_stopped_after_its_punch_is_kept_for_the_recheck(tmp_path, monkeypatch):
+    # after a restart in the middle of an offload the row waits (offloading, punched) for its resume.
+    # The recheck takes offloaded rows only: the event must wait with the row, not vanish
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(json.dumps({"ts": NIGHT + 1, "id": "x", "ev": "bad_chunk", "offset": 8}) + "\n")
+    w = World(tmp_path, monkeypatch, events=str(ev))
+    w.row("x", 1, w.movie(1), "offloading", step=runner.PUNCH_STEP)
+    asked = []
+    w.runner.deps.recheck = lambda db, row, off: asked.append(row["state"]) or True
+    monkeypatch.setattr(w.runner, "_spawn", lambda fn: fn())
+    w.runner._bad_chunks(w.runner.db(), NIGHT + 2)
+    assert asked == [] and w.runner.pending_bad["x"]["held"] is True
+    w.state.rows["x"].update(state="offloaded", updated_ts=NIGHT + 60)  # the offload went on and ended
+    w.runner._bad_chunks(w.runner.db(), NIGHT + 120)
+    assert asked == ["offloaded"] and "x" not in w.runner.pending_bad
+
+
+def _no_thread(fn):
+    raise RuntimeError("can't start new thread")
+
+
+def test_a_recheck_that_cannot_start_keeps_the_event_and_unmarks_the_id(tmp_path, monkeypatch):
+    # an id left in `rechecking` drops every later bad chunk of its file until a restart
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(json.dumps({"ts": NIGHT + 1, "id": "x", "ev": "bad_chunk", "offset": 8}) + "\n")
+    w = World(tmp_path, monkeypatch, events=str(ev))
+    w.row("x", 1, w.movie(1), "offloaded")
+    w.runner.deps.recheck = lambda db, row, off: True
+    monkeypatch.setattr(w.runner, "_spawn", _no_thread)
+    with pytest.raises(RuntimeError):
+        w.runner._bad_chunks(w.runner.db(), NIGHT + 2)
+    assert "x" not in w.runner.rechecking and w.runner.pending_bad["x"]["held"] is True
+
+
+def test_a_hash_build_that_cannot_start_is_tried_again(w, monkeypatch):
+    # "once per id per process" must not mean never when no thread started for it
+    w.runner.deps.hash_resume = lambda db, id: True
+    with open(os.path.join(w.cfg.manifests, "n.json"), "w") as f:
+        json.dump({"id": "n", "pending": True}, f)
+    w.row("n", 1, w.movie(1), "offloaded")
+    monkeypatch.setattr(w.runner, "_spawn", _no_thread)
+    with pytest.raises(RuntimeError):
+        w.runner._resume_hashes()
+    assert "n" not in w.runner.hash_resumed
+
+
+def test_workers_that_cannot_start_are_not_counted(w, monkeypatch):
+    # a worker counted and never started would leave the pool one short until a restart
+    r = w.runner
+    monkeypatch.setattr(r, "_spawn", _no_thread)
+    r.promote_todo.extend(["a", "b"])
+    with pytest.raises(RuntimeError):
+        r._spawn_promote_workers()
+    assert r.promote_workers == 0
+    with r.demote_cv:
+        r.demote_todo.append("a")
+    with pytest.raises(RuntimeError):
+        r._spawn_demote_worker()
+    assert r.demote_workers == 0
+
+
+def test_a_failed_library_read_still_serves_a_waiting_player(tmp_path, monkeypatch):
+    # Plex busy for many passes: a bad chunk is still read again, a failed row's reader still gets its end
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(json.dumps({"ts": NIGHT + 1, "id": "x", "ev": "bad_chunk", "offset": 8}) + "\n")
+    w = World(tmp_path, monkeypatch, events=str(ev))
+    w.row("x", 1, w.movie(1), "offloaded")
+    w.row("f", 2, w.movie(2), "failed")
+    asked, marked = [], []
+    w.runner.deps.recheck = lambda db, row, off: asked.append(row["id"]) or True
+    monkeypatch.setattr(w.runner, "_fill_marker", lambda db, row: marked.append(row["id"]))
+    monkeypatch.setattr(w.runner, "_spawn", lambda fn: fn())
+    w.fail.add("library_items")
+    with pytest.raises(RuntimeError, match="library read failed"):
+        w.run()
+    assert asked == ["x"] and "f" in marked

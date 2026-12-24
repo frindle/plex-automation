@@ -333,14 +333,48 @@ def test_a_crash_after_the_exchange_is_finished_by_the_next_try(tmp_path, monkey
     assert open(w.lib, "rb").read() == b"the exact original!" and w.st.get(w.db, OLD)["sha256"] == WAS
 
 
-def test_the_hold_is_on_record_before_the_stitched_file_is_moved_into_it(tmp_path, monkeypatch):
-    """A failure right after the move (the directory sync here; a crash is the same) leaves a hold that
-    repair.prune_held knows: a hold no record names would stop this row's repairs and swaps for good."""
+def test_a_stop_right_after_the_swap_leaves_a_hold_the_prune_knows_of(tmp_path, monkeypatch):
+    # the stitched file is out of the library and the row's sha256 was not written (here the directory
+    # sync fails; a kill does the same): the hold must be on record, or nothing ever removes that
+    # full-size file and its name refuses every later repair and release swap
     w, h = repairable(tmp_path, monkeypatch)
+    old = open(w.lib, "rb").read()
 
-    def fail(path):
-        raise OSError(5, "sync failed")
-    monkeypatch.setattr(h.runner.ops, "_fsync_dir", fail)
-    assert h.run._repair_one(OLD) is False and os.path.lexists(w.held)
-    rec = h.run._kv_get(h.run._open(), "repair_held", {})
-    assert rec[OLD]["held"] == w.held and rec[OLD]["ino"] == os.lstat(w.held).st_ino
+    def boom(path):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(h.runner.ops, "_fsync_dir", boom)
+    assert h.run._repair_one(OLD) is False
+    assert open(w.lib, "rb").read() == b"the exact original!" and open(w.held, "rb").read() == old
+    rec = h.run._kv_get(h.run._open(), "repair_held", {})[OLD]
+    assert rec["held"] == w.held and rec["ino"] == os.lstat(w.held).st_ino
+
+
+def test_a_repair_whose_swap_did_not_happen_keeps_no_hold_record(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    old = open(w.lib, "rb").read()
+
+    def boom(a, b):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(h.runner.ops, "_exchange", boom)
+    assert h.run._repair_one(OLD) is False
+    assert open(w.lib, "rb").read() == old and not os.path.lexists(w.held)
+    assert OLD not in h.run._kv_get(h.run._open(), "repair_held", {})
+
+
+def test_a_follow_up_that_cannot_start_is_tried_again(tmp_path, monkeypatch):
+    # an id left in `stitching` with no thread for it would never get its follow-up
+    w = local_world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    queue(h)
+
+    def spawn(fn):
+        raise RuntimeError("can't start new thread")
+    h.run._spawn = spawn
+    try:
+        h.run._stitched_pass(h.run._open(), h.run.clock())
+    except RuntimeError:
+        pass
+    assert OLD not in h.run.stitching
+    del h.run._spawn  # threads start again: the next pass takes the id
+    settle(h)
+    assert h.calls == [OLD]

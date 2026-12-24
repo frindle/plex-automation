@@ -1,6 +1,7 @@
 """cue_gap: the helper, the two manifests that carry it, and the runner's backfill of old manifests."""
 import json
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -70,7 +71,8 @@ class Backfill:
         monkeypatch.setattr(sx, "cue_gap", lambda stub, head_len: self.gaps.get(stub, 5))
         self.me = SimpleNamespace(cfg=SimpleNamespace(cue_gap_backfill=True, apply=True,
                                                       manifests=str(tmp_path), **cfg),
-                                  cue_gap_unknown=set())
+                                  cue_gap_unknown=set(), mu=threading.Lock(),
+                                  promote_running=set(), demote_running=set())
         self.rows = []
 
     def add(self, id, state="offloaded", **man):
@@ -137,3 +139,35 @@ def test_env_switch_defaults_on(tmp_path):
     base = {"TIERING_DB": str(tmp_path / "t.db")}
     assert rn.Config.from_env(base).cue_gap_backfill is True
     assert rn.Config.from_env({**base, "TIERING_CUE_GAP_BACKFILL": "0"}).cue_gap_backfill is False
+
+
+def test_backfill_opens_a_manifest_with_nothing_to_add_once(tmp_path, monkeypatch):
+    # the backfill runs at every pass over every offloaded row: one that has its gap, or is pending,
+    # is not opened and parsed again until the file changes
+    b = Backfill(tmp_path, monkeypatch)
+    b.add("k", cue_gap=9)
+    b.add("p", pending=True)
+    b.run()
+    opened = []
+    real = json.load
+    monkeypatch.setattr(json, "load", lambda f: (opened.append(f.name), real(f))[1])
+    b.run()
+    assert opened == []
+    ops.write_manifest(str(tmp_path), {"v": 1, "id": "p", "stub_path": "/s/p", "head_len": 1})  # settled since
+    b.run()
+    assert b.man("p")["cue_gap"] == 5 and b.man("k")["cue_gap"] == 9
+
+
+def test_backfill_leaves_a_row_being_promoted_and_lets_no_promote_start_in_its_write(tmp_path, monkeypatch):
+    # a promote that ends between the check and the write removed the manifest: the write put it back
+    b = Backfill(tmp_path, monkeypatch)
+    b.add("a")
+    b.me.promote_running.add("a")
+    b.run()
+    assert "cue_gap" not in b.man("a") and b.me.demote_running == set()
+    b.me.promote_running.clear()
+    marked = []
+    real = ops.write_manifest
+    monkeypatch.setattr(ops, "write_manifest", lambda d, m: (marked.append(set(b.me.demote_running)), real(d, m))[1])
+    b.run()
+    assert marked == [{"a"}] and b.me.demote_running == set() and b.man("a")["cue_gap"] == 5

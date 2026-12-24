@@ -3269,7 +3269,9 @@ class Runner:
         if str(row.get("restore_note") or "").startswith("restored from the restore path"):
             # a restored row: the restore path's release took L's place, maybe under another name
             # in the same folder; a complete media file with L's stem there counts
-            stem = os.path.splitext(os.path.basename(row.get("lib_path") or ""))[0]
+            from .altmount import MEDIA_EXTS  # what the restore path picks its file by
+            stem, lext = os.path.splitext(os.path.basename(row.get("lib_path") or ""))
+            media = MEDIA_EXTS + ((lext.lower(),) if lext else ())  # a sidecar or a leftover is not media
             for disk in self._find_disk(row) or [d for d in self._disk_candidates(row)]:
                 folder = os.path.dirname(disk)
                 try:
@@ -3277,7 +3279,7 @@ class Runner:
                 except OSError:
                     continue
                 for n in names:
-                    if not stem or not n.startswith(stem) or n.endswith((".nfo", ".srt", ".txt")):
+                    if not stem or not n.startswith(stem) or not n.lower().endswith(media):
                         continue
                     try:
                         ls = os.lstat(os.path.join(folder, n))
@@ -3289,7 +3291,8 @@ class Runner:
 
     def _orphan_stub(self, row, ext):
         """(stub, lstat, None) when the row's stub is exactly <root>/<id><ext>, a regular
-        file with one link, directly in a stub root; else (None, None, why)."""
+        file with one link, directly in a stub root; (stub, None, None) when it is gone (a cleanup
+        stopped after its unlink); else (None, None, why)."""
         id = str(row["id"])
         stub = row.get("stub_path") or ""
         if not stub or "/" in id or id in ("", ".", ".."):
@@ -3300,6 +3303,11 @@ class Runner:
                 continue
             try:
                 ls = os.lstat(stub)
+            except FileNotFoundError:
+                with contextlib.suppress(OSError), os.scandir(root) as d:
+                    if next(d, None) is not None:
+                        return stub, None, None
+                return None, None, "the stub root is empty or not there"  # a disk not mounted
             except OSError:
                 return None, None, "the stub cannot be read"
             if not stat_mod.S_ISREG(ls.st_mode):
@@ -3428,9 +3436,10 @@ class Runner:
                 man = json.load(fh)
             if not isinstance(man, dict) or man.get("stub_path") != stub:
                 raise ValueError
-        except (OSError, ValueError):
-            self._orphan_note(id, "keep", "kept: the manifest is missing or its stub_path differs")
-            return None
+        except (OSError, ValueError) as e:
+            if ls is not None or not isinstance(e, FileNotFoundError):  # it goes right after the stub
+                self._orphan_note(id, "keep", "kept: the manifest is missing or its stub_path differs")
+                return None
         if self._orphan_l_is_ours(row, ext):
             self._orphan_note(id, "keep", "kept: L is (or may be) a tierfs symlink for this id")
             return None
@@ -3449,12 +3458,13 @@ class Runner:
         if self.deps.open_holders is None:
             self._orphan_note(id, "keep", "kept: no open-file check available")
             return None
+        size = ls.st_size if ls is not None else 0
         if not self.cfg.apply:
             self._orphan_note(id, "dry", "dry run: would remove stub %s (%d bytes) and manifest",
-                              stub, ls.st_size)
-            return ls.st_size
+                              stub, size)
+            return size
         try:
-            holders = self.deps.open_holders(stub)
+            holders = self.deps.open_holders(stub) if ls is not None else []
         except Exception as e:
             holders = [-1]
             log.error("orphan %s: open check failed: %s", id, type(e).__name__)
@@ -3469,10 +3479,13 @@ class Runner:
             self._orphan_note(id, "keep", "kept: the row or L changed during the check")
             return None
         try:
-            now_ls = os.lstat(stub)
-            if (now_ls.st_ino, now_ls.st_dev) != (ls.st_ino, ls.st_dev) or now_ls.st_nlink != 1:
+            if ls is not None:
+                now_ls = os.lstat(stub)
+                if (now_ls.st_ino, now_ls.st_dev) != (ls.st_ino, ls.st_dev) or now_ls.st_nlink != 1:
+                    raise OSError
+                os.unlink(stub)
+            elif os.path.lexists(stub):
                 raise OSError
-            os.unlink(stub)
         except OSError:
             self._orphan_note(id, "keep", "kept: the stub changed or cannot be removed")
             return None
@@ -3489,9 +3502,9 @@ class Runner:
         cols = set(getattr(self.state, "COLUMNS", None) or FALLBACK_COLUMNS)
         drop = {k: None for k in ("nzb_path", "nzb_path2", "twin_nzb_path") if k in cols}
         self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None, **drop)
-        self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": ls.st_size})
-        log.warning("orphan %s: stub and manifest removed (%d bytes)", id, ls.st_size)
-        return ls.st_size
+        self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": size})
+        log.warning("orphan %s: stub and manifest removed (%d bytes)", id, size)
+        return size
 
     # ---- the marker that ends a player's wait
 
@@ -3840,7 +3853,12 @@ class Runner:
                 if not self._replace_due(db, id):
                     continue
                 self.stitching.add(id)
-            self._spawn(lambda id=id: self._stitched_one(id))
+            try:
+                self._spawn(lambda id=id: self._stitched_one(id))
+            except BaseException:  # no thread: the id would never be tried again
+                with self.mu:
+                    self.stitching.discard(id)
+                raise
 
     def _plex_list(self, db, pend):
         """`plex-sps.list` beside the tierfs mount, for the Plex Transcoder wrapper (tiering/offload/plex-transcoder-wrap.sh),
@@ -3906,9 +3924,10 @@ class Runner:
                     or id in self.promote_running:
                 return False
             self.replacing.add(id)
-        tmp = None
+        tmp = noted = None
         try:
             db = self._open()
+            self._repair_hold_forget(db, id)  # what a stop between the record and the swap left
             row = self.state.get(db, id)
             was = ((self._kv_get(db, "stitched_pending", {}) or {}).get(str(id)) or {}).get("was")
             lib = self._resolve_disk(row) if row else None
@@ -3946,6 +3965,11 @@ class Runner:
                         != (ls.st_ino, ls.st_size, ls.st_mtime_ns):
                     log.info("repair %s deferred: the file is in use or changed", id)
                     return False
+                # recorded before the swap: a stop right after it must leave a hold `prune_held` knows of.
+                # A full-size file nobody removes at that name would refuse every later repair and swap.
+                self.state.kv_update(db, "repair_held", lambda cur: {**(cur or {}), str(id): {
+                    "held": held, "ino": ls.st_ino, "ts": self.clock()}}, {})
+                noted = db
                 ops._exchange(tmp, lib)
                 if os.lstat(tmp).st_ino != ls.st_ino:  # not the file this repair was built from: put back
                     ops._exchange(tmp, lib)
@@ -3971,8 +3995,21 @@ class Runner:
                     os.unlink(tmp)
                 except OSError:
                     pass
+            if noted is not None:
+                self._repair_hold_forget(noted, id)
             with self.mu:
                 self.replacing.discard(id)
+
+    def _repair_hold_forget(self, db, id):
+        """Drop the kv `repair_held` record of a hold that was never made (the repair stopped before
+        its swap): `prune_held` must not take a later file at that name for it. Never raises."""
+        try:
+            h = (self._kv_get(db, "repair_held", {}) or {}).get(str(id))
+            if isinstance(h, dict) and not os.path.lexists(str(h.get("held") or "")):
+                self.state.kv_update(db, "repair_held",
+                                     lambda cur: {k: v for k, v in (cur or {}).items() if k != str(id)}, {})
+        except Exception as e:  # noqa: BLE001
+            log.warning("repair hold record of %s not dropped: %s", id, type(e).__name__)
 
     def _prune_held(self, db):
         """The stitched files a repair took out of the library go after the swap grace days."""
@@ -4037,7 +4074,11 @@ class Runner:
             finally:
                 self._release(id)
         self._hold(id)  # from now: a player waiting on the row waits for the switch, not a marker
-        self._spawn(run)
+        try:
+            self._spawn(run)
+        except BaseException:  # no thread: nothing would ever end the hold
+            self._release(id)
+            raise
 
     def _has_restore_path(self, db, id) -> bool:
         row = self.state.get(db, id)
@@ -4220,12 +4261,17 @@ class Runner:
             names = sorted(os.listdir(self.cfg.manifests))
         except OSError:
             return
+        # a manifest seen not pending is not opened again until it changes: this runs at every pass
+        settled = self.__dict__.setdefault("hash_settled", {})
         for n in names:
             id = n[:-5]
             if not n.endswith(".json") or id in self.hash_resumed:
                 continue
             if self.hash_retry_at.get(id, 0.0) > self.clock():
                 continue  # a build that stopped waits out its back-off
+            key = _stat_key(os.path.join(self.cfg.manifests, n))
+            if key is None or settled.get(id) == key:
+                continue
             try:
                 with open(os.path.join(self.cfg.manifests, n)) as f:
                     man = json.load(f)
@@ -4233,6 +4279,7 @@ class Runner:
             except (OSError, ValueError, AttributeError):
                 continue
             if not pending:
+                settled[id] = key
                 continue
             if man.get("born") is True:  # a whole read of its middle from usenet: only when asked for
                 from . import substitute as sub
@@ -4265,7 +4312,11 @@ class Runner:
                     log.error("hash resume %s raised %s", id, type(e).__name__)
                     self._hash_stopped(id)
             log.info("resuming the hash build of %s", id)
-            self._spawn(run)
+            try:
+                self._spawn(run)
+            except BaseException:  # no thread: "once per process" would mean never
+                self.hash_resumed.discard(id)
+                raise
 
     def _hash_stopped(self, id):
         """A hash build stopped (a read fault, a zero run): the manifest is still pending, so ask
@@ -4335,8 +4386,15 @@ class Runner:
                 self.promote_started[id] = now
         if check:
             self._spawn(lambda: self._mark_check(id))
-        else:
+            return
+        try:
             self._spawn(lambda: self._want_worker(id))
+        except BaseException:  # no thread: nothing would ever take the id out again
+            with self.mu:
+                self.promote_running.discard(id)
+                self.promote_started.pop(id, None)
+                self.want_last.pop(id, None)  # the player still waits: its next want tries at once
+            raise
 
     def _is_watched(self, id, now=None) -> bool:
         """Someone is watching this file (call with self.mu held or not: a dict read)."""
@@ -4448,6 +4506,15 @@ class Runner:
             if id in self.demote_running:  # the demote's own writes would race ours
                 ev["held"] = True  # and its later updated_ts must not drop this event
                 continue
+            if row["state"] == "offloading" and int(row.get("step") or 0) >= PUNCH_STEP \
+                    and self.deps.recheck is not None and self.cfg.apply:
+                # an offload stopped after its punch (a restart) and not yet resumed: the recheck
+                # takes offloaded rows only and would drop this without a word. Kept until it ended.
+                if not ev.get("held"):
+                    log.warning("%s: bad chunk at offset %s in a stopped offload; kept until it ended",
+                                id, ev.get("offset"))
+                ev["held"] = True
+                continue
             del self.pending_bad[id]
             if id in self.rechecking:  # its chunk is being read again: that read decides
                 continue
@@ -4459,7 +4526,16 @@ class Runner:
                 # chunk again, after pauses, off the pass thread
                 with self.mu:
                     self.rechecking.add(id)
-                self._spawn(lambda id=id, ev=ev: self._recheck_then_fail(id, ev))
+                try:
+                    self._spawn(lambda id=id, ev=ev: self._recheck_then_fail(id, ev))
+                except BaseException:
+                    # no thread: an id left "rechecking" drops every later bad chunk of its file.
+                    # The event is kept for the next pass.
+                    with self.mu:
+                        self.rechecking.discard(id)
+                    ev["held"] = True
+                    self.pending_bad[id] = ev
+                    raise
                 continue
             self._fail_bad_chunk(db, id, row, ev, now)
 
@@ -4554,8 +4630,18 @@ class Runner:
                 return
             self.promote_running.add(id)
             self.promote_started[id] = self.clock()
-        self.state.log_event(self.db(), id, "bad_chunk_before_punch", {"offset": ev.get("offset")})
-        self._spawn(lambda: self._stub_back_worker(id))
+        try:
+            self.state.log_event(self.db(), id, "bad_chunk_before_punch", {"offset": ev.get("offset")})
+            self._spawn(lambda: self._stub_back_worker(id))
+        except BaseException:
+            # no worker runs: an id left "running" stops its promotes, its demote and its marker until
+            # a restart. The event is kept for the next pass.
+            with self.mu:
+                self.promote_running.discard(id)
+                self.promote_started.pop(id, None)
+            ev["held"] = True
+            self.pending_bad[id] = ev
+            raise
 
     def _stub_back_worker(self, id):
         try:
@@ -4755,37 +4841,53 @@ class Runner:
 
     def _cue_gap_backfill(self, rows):
         """Manifests written before cue_gap existed get it: at most CUE_GAP_BATCH per pass, only
-        offloaded rows with a settled (not pending) manifest. The runner is the manifest's one
-        writer; a manifest that changed while the stub was read is left for the next pass. A row
-        whose gap cannot be told is not tried again until the process restarts."""
+        offloaded rows with a settled (not pending) manifest. A manifest that changed while the stub
+        was read, or whose row is being promoted, is left for the next pass. A row whose gap cannot
+        be told is not tried again until the process restarts."""
         cfg = self.cfg
         if not (cfg.cue_gap_backfill and cfg.apply and cfg.manifests):
             return
         done = skipped = 0
+        # a manifest with nothing to add is not opened again until it changes: this runs at every pass
+        seen = self.__dict__.setdefault("cue_gap_seen", {})
         for r in rows:
             if done >= CUE_GAP_BATCH:
                 break
             if r["state"] != "offloaded" or r["id"] in self.cue_gap_unknown:
                 continue
             mpath = ops.manifest_path(cfg.manifests, r["id"])
+            key = _stat_key(mpath)
+            if key is None or seen.get(r["id"]) == key:
+                continue
             try:
                 before = os.stat(mpath).st_mtime_ns
                 with open(mpath) as f:
                     man = json.load(f)
                 if "cue_gap" in man or man.get("pending") or not man.get("stub_path"):
+                    seen[r["id"]] = key
                     continue
                 gap = stitch.cue_gap(man["stub_path"], int(man.get("head_len") or 0))
                 if gap is None:
                     self.cue_gap_unknown.add(r["id"])
                     skipped += 1
                     continue
-                with open(mpath) as f:
-                    again = json.load(f)
-                if os.stat(mpath).st_mtime_ns != before or again != man:
-                    continue
-                man["cue_gap"] = gap
-                ops.write_manifest(cfg.manifests, man)
-                done += 1
+                with self.mu:
+                    if r["id"] in self.promote_running or r["id"] in self.demote_running:
+                        continue
+                    # no promote starts meanwhile: this write would undo its removal of the manifest. Not
+                    # the id lock: a want that finds that held is not tried again for WANT_SPACING
+                    self.demote_running.add(r["id"])
+                try:
+                    with open(mpath) as f:
+                        again = json.load(f)
+                    if os.stat(mpath).st_mtime_ns != before or again != man:
+                        continue
+                    man["cue_gap"] = gap
+                    ops.write_manifest(cfg.manifests, man)
+                    done += 1
+                finally:
+                    with self.mu:
+                        self.demote_running.discard(r["id"])
             except (OSError, ValueError):
                 continue
         if done or skipped:
@@ -4817,6 +4919,9 @@ class Runner:
             self.promote_todo.clear()
             with self.demote_cv:  # workers iterate it under this lock
                 self.demote_todo.clear()
+            # a waiting player's bad chunk and failed row need no Plex data: not held up by Plex
+            self._bad_chunks(db, now)
+            self._sync_markers(db, st.list_files(db))
             raise RuntimeError("library read failed; pass skipped")
 
         rows = st.list_files(db)
@@ -5143,8 +5248,13 @@ class Runner:
             n = max(min(self.cfg.promote_concurrency - self.promote_workers,
                         len(self.promote_todo)), 0)
             self.promote_workers += n
-        for _ in range(n):
-            self._spawn(self._promote_worker)
+        for i in range(n):
+            try:
+                self._spawn(self._promote_worker)
+            except BaseException:  # no thread: a worker counted and never started is one fewer for good
+                with self.mu:
+                    self.promote_workers -= n - i
+                raise
 
     def _next_promote(self):
         with self.mu:
@@ -5361,8 +5471,13 @@ class Runner:
             n = min(self.cfg.demote_concurrency, len(self.demote_todo)) - self.demote_workers
             self.demote_workers += max(0, n)
             self.demote_cv.notify_all()
-        for _ in range(max(0, n)):
-            self._spawn(self._demote_worker)
+        for i in range(max(0, n)):
+            try:
+                self._spawn(self._demote_worker)
+            except BaseException:  # no thread: a worker counted and never started is one fewer for good
+                with self.demote_cv:
+                    self.demote_workers -= n - i
+                raise
 
     def _reserved(self, skip=None, before=None) -> int:
         """Bytes of the demotes started and not yet ended (their own count in n["bytes"] only at the end).
