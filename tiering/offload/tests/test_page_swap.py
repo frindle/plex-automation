@@ -2,6 +2,8 @@
 import os
 import sys
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
@@ -58,6 +60,33 @@ def test_two_page_opens_in_a_row_start_one_swap(tmp_path, monkeypatch):
     assert h.run._night_swaps(w.db, lost, {}, page=True) == []
     h.run.join()
     assert h.calls == []
+
+
+def test_the_night_and_a_page_open_on_the_same_loss_start_one_swap(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    watching, swap, other, swaps = h.run._someone_watching, h.run._swap_lost, [], []
+
+    def meanwhile(row, now):  # the nightly check reaches the row while the page open still decides
+        if not other:
+            other.append(None)
+            other.append(h.run._night_swaps(w.db, lost, {}))
+        return watching(row, now)
+    monkeypatch.setattr(h.run, "_someone_watching", meanwhile)
+    monkeypatch.setattr(h.run, "_swap_lost", lambda lr, *a: swaps.append(lr["id"]) or swap(lr, *a))
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == []
+    h.run.join()
+    assert other == [None, []] and swaps == [OLD] and h.rd == []  # the second check leaves the row to the first
+    assert TR.owner_id(w) != OLD and OLD not in h.run.night_swaps
+
+
+def test_a_row_that_is_not_swapped_is_not_kept_as_one_being_swapped(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.deps.open_holders = lambda p: [4242]  # a reader: the night hands the row on
+    assert h.run._night_swaps(w.db, lost, {}) == lost and OLD not in h.run.night_swaps
+    monkeypatch.setattr(h.run, "_someone_watching", lambda row, now: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        h.run._night_swaps(w.db, lost, {}, page=True)
+    assert OLD not in h.run.night_swaps  # the next check takes the row up again
 
 
 def test_a_viewer_parks_the_swap_and_it_runs_once_the_viewer_is_gone(tmp_path, monkeypatch):

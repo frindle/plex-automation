@@ -2034,17 +2034,23 @@ class Runner:
                     continue  # a swap runs or waits for its viewer: it hands the row on itself if it fails
                 busy = id in self.replacing or id in self.promote_running \
                     or id in self.demote_running or id in self.switching
-            ok = (row is not None and row["state"] == "offloaded" and not busy
-                  and not torrent.twin_of(db, id)
-                  and (self._page_backup(db, row) if page
-                       else backups.best_proven(db, row, self.state) is not None
-                       and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)))
-            watched = ok and self._someone_watching(row, now)
-            if not ok or (watched and not page):
+                self.night_swaps.add(id)  # taken with the look: the night and a page open never both start one
+            mine = False
+            try:
+                ok = (row is not None and row["state"] == "offloaded" and not busy
+                      and not torrent.twin_of(db, id)
+                      and (self._page_backup(db, row) if page
+                           else backups.best_proven(db, row, self.state) is not None
+                           and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)))
+                watched = ok and self._someone_watching(row, now)
+                mine = ok and (page or not watched)
+            finally:
+                if not mine:
+                    with self.mu:
+                        self.night_swaps.discard(id)
+            if not mine:
                 rest.append(lr)
                 continue
-            with self.mu:
-                self.night_swaps.add(id)
             if watched:
                 self._page_park(lr, info, why)
             else:
