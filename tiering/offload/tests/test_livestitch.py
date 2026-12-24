@@ -651,6 +651,19 @@ def test_two_stretches_far_apart_are_rebuilt_apart_and_the_first_keeps_the_origi
     assert open(stub.path, "rb").read()[PATCH_AT] == 0x77
 
 
+def test_a_stretch_already_applied_takes_no_slot_of_the_cap(stub, monkeypatch):
+    cues = [(100 * k, KIB + 2 * KIB * k) for k in range(7)]
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    monkeypatch.setattr(ls, "MAX_JOBS", 1)
+    r = _rescue(stub, [])
+    try:
+        assert r.take(2) and not r.take(10)  # one is being rebuilt: the cap holds
+        r._jobs[0]["state"] = "applied"
+        assert r.take(10) and len(r._jobs) == 2
+    finally:
+        r.close()
+
+
 def test_stretches_that_only_touch_are_tied():
     # a stretch shorter than a chunk right after one being built: no chunk, interior or need in common,
     # but the picture patch at the first one's B would land inside the second

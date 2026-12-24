@@ -88,7 +88,7 @@ log = logging.getLogger("tiering.livestitch")
 
 LOOK_BACK_S = 95.0  # the plan lines audio up over 90 s before A
 LOOK_AHEAD_S = 30.0  # and over 20 s after B
-MAX_JOBS = 4  # separate stretches in one file
+MAX_JOBS = 4  # separate stretches in one file being rebuilt at once
 WIDEN_S = 30.0  # a stretch whose end picture cannot be joined (open GOP) ends at a later cue, this far at most
 PICK_TRIES = 6  # picks of a release that fail in a row (the first pick, _first_source) before the error stands
 GIVE_UP_S = 3600.0  # a stretch that has found no way for this long (no release left, or the host cannot encode) fails
@@ -677,7 +677,7 @@ class Rescue:
                 except RescueError as e:
                     log.warning("live stitch of %s: chunk %d not taken: %s", self.id[:8], idx, e)
                     return False
-            if not group and len(self._jobs) >= MAX_JOBS:
+            if not group and sum(j["state"] != "applied" for j in self._jobs) >= MAX_JOBS:  # done ones take no slot
                 return False
             self._jobs = [j for j in self._jobs if not _among(j, group)] + [new]
             tell, self._told = not self._told and self._on_take is not None, True
