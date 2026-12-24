@@ -3077,7 +3077,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         told: set = set()  # chunks whose failing reads an outage alert covered (erred)
 
         def quick(idx):  # asked at each wrong read of chunk idx
-            since = []  # when this read first failed with a viewer waiting (erred)
+            asked = _mono()  # not its first error: a read that hangs fails only at the client's own time limit
 
             def ask():
                 r = resc  # bound once: the fill sets it to None when the rebuild gives up, while this runs on a fetch thread
@@ -3104,15 +3104,13 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 if urgent is None or not urgent() or (absent and resc is None):
                     return None
                 now = suspect[idx] = _mono()  # the fill's wait lines go on while it is retried
-                if not since:
-                    since.append(now)
-                if now - since[0] >= OUTAGE_ALERT_S:
+                if not absent and now - asked >= OUTAGE_ALERT_S:  # absent: the rebuild takes it at once
                     with slock:  # one alert an outage: none while a read already told of is still out
                         new = not told & set(busy.values())
                         told.add(idx)
                     if new:
                         why = (f"no copy has answered the read at {start + idx * chunk_size} for "
-                               f"{now - since[0]:.0f} s and a viewer waits: it is asked again until one does")
+                               f"{now - asked:.0f} s and a viewer waits: it is asked again until one does")
                         log.warning("promote: %s", why)
                         tell = getattr(resc, "held", None)  # the rebuild's alert: the fill has no other way out
                         if tell is not None:  # in a thread: an alert never holds up the read

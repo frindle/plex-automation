@@ -144,35 +144,48 @@ def test_an_outage_shorter_than_the_alert_time_is_not_told(env, short_budget):  
     assert fake.told == []
 
 
-class Staggered(FakeReader):
-    """two outages, one after the other: the first chunk asked fails for `s` seconds; every other read
-    is held back until that one was answered, and then fails for `s` seconds too"""
+class Twice(FakeReader):
+    """two outages, one after the other: each of the first two chunks asked fails for `s` seconds"""
 
     def __init__(self, data, s):
         super().__init__(data)
-        self.s, self.first, self.up, self.up2 = s, None, time.monotonic() + s, None
+        self.s, self.up = s, {}
 
     def read_range(self, path, off, n):
-        if self.first is None:
-            self.first = off
-        if off == self.first:
-            if time.monotonic() < self.up:
+        if off in self.up or len(self.up) < 2:
+            if time.monotonic() < self.up.setdefault(off, time.monotonic() + self.s):
                 raise ConnectionError("remote down")
-            data = super().read_range(path, off, n)
-            self.up2 = self.up2 or time.monotonic() + self.s
-            return data
-        while self.up2 is None:
-            time.sleep(0.01)
-        if time.monotonic() < self.up2:
-            raise ConnectionError("remote down again")
         return super().read_range(path, off, n)
 
 
 def test_a_later_outage_is_told_again(env, short_budget, monkeypatch):  # noqa: F811
     monkeypatch.setattr(ops, "OUTAGE_ALERT_S", 0.5)
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "1")  # the second starts when the first is over
     fake = Told()
-    r = env.promote(Staggered(env.data, 2.0), urgent=lambda: True, rescue=fake)
+    r = env.promote(Twice(env.data, 2.0), urgent=lambda: True, rescue=fake)
     assert r.ok and r.state == "whole" and len(fake.told) == 2
+
+
+class Hangs(FakeReader):
+    """the first read hangs for `s` seconds and then fails, as one does at the client's own time limit"""
+
+    def __init__(self, data, s):
+        super().__init__(data)
+        self.s, self.first = s, True
+
+    def read_range(self, path, off, n):
+        if self.first:
+            self.first = False
+            time.sleep(self.s)
+            raise TimeoutError("timed out")
+        return super().read_range(path, off, n)
+
+
+def test_a_read_that_hung_past_the_alert_time_is_told_at_its_first_error(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "OUTAGE_ALERT_S", 0.5)
+    fake = Told()
+    r = env.promote(Hangs(env.data, 1.0), urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole" and len(fake.told) == 1
 
 
 class Missing(FakeReader):
