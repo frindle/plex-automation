@@ -377,3 +377,20 @@ def test_an_l_that_cannot_be_read_or_went_away_mid_pass_is_not_failed_as_replace
     w.runner._reconcile(w.runner.db(), w.state.list_files(None), w.clock())
     assert w.state.rows["a"]["state"] == "offloaded" and w.state.rows["a"].get("restore_note") != "L replaced"
     assert "l_replaced" not in [e[1] for e in w.state.evlog]
+
+
+def test_an_archive_on_another_rows_backup_list_stays_when_the_orphan_is_cleaned(w):
+    # archives are content-addressed: the retired row and a live row of the same title name the same
+    # release's file, the live one only as a later entry of its backup list (no row column holds it).
+    # Removing it would make the nightly check call a working backup dead.
+    nzb_dir = w.tmp / "nzb"
+    nzb_dir.mkdir()
+    shared, own = str(nzb_dir / "shared.nzb.gz"), str(nzb_dir / "own.nzb.gz")
+    for p in (shared, own):
+        with open(p, "w") as f:
+            f.write("x")
+    w.row("live", 2, w.movie(2), "offloaded")
+    w.state.kv["backups:live"] = {"list": [{"nzb": str(nzb_dir / "first.nzb.gz")}, {"nzb": shared}], "dead": []}
+    w.row("o1", 1, w.movie(1), "failed", restore_note="L replaced", nzb_path=own, nzb_path2=shared)
+    w.runner._orphan_nzbs(w.runner.db(), dict(w.state.rows["o1"]))
+    assert os.path.exists(shared) and not os.path.exists(own)
