@@ -449,6 +449,17 @@ def test_a_victim_keeps_its_slot_counted_until_it_is_closed():
     assert seen == [1] and budget(cfg).used == 1 and c is not a
 
 
+def test_peek_gives_a_link_that_answered_back_whole(srv):
+    from tiering.offload import rar_peek
+    cfg = srv.cfg(conns=2, timeout=30.0)
+    nzb = make_nzb(["p@t"], name="&quot;a.rar&quot;")
+    assert rar_peek.first_volume(nzb) == "p@t"
+    assert rar_peek.peek(nzb, cfg) == "unknown"  # the provider has not got the article: an answer
+    idle = budget(cfg).idle
+    assert len(idle) == 1 and budget(cfg).used == 1  # the link is kept, not closed
+    assert idle[0][0].sock.gettimeout() == 30.0  # and no longer has the peek's own short timeout
+
+
 def test_peek_takes_its_link_from_the_budget(srv):
     from tiering.offload import rar_peek
     cfg = srv.cfg(conns=1, timeout=0.2)

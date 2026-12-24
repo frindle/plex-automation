@@ -166,9 +166,9 @@ def peek(nzb_bytes: bytes, cfg: ProviderCfg | None, conn_factory=_Conn) -> str:
         # a link from the shared budget, so parallel peeks never add to a full one (no link: unknown)
         conn = nntp_stat.take(pcfg, factory=conn_factory)
         lines = conn.body(mid)
+        ok = True  # the link answered; a missing, long or bad article is not its fault
         if not lines or sum(len(x) + 1 for x in lines) > MAX_BYTES:
             return "unknown"
-        ok = True  # the link answered; a bad article is not its fault
         _info, data = ydecode(lines)
         return classify(data)
     except Exception:  # fail open, whatever went wrong
@@ -176,6 +176,8 @@ def peek(nzb_bytes: bytes, cfg: ProviderCfg | None, conn_factory=_Conn) -> str:
     finally:
         if conn is not None:
             try:
+                if ok and pcfg.timeout < cfg.timeout and getattr(conn, "sock", None):
+                    conn.sock.settimeout(cfg.timeout)  # the next taker expects the provider's own
                 nntp_stat.give(pcfg, conn, ok=ok, factory=conn_factory)
             except Exception:
                 pass
