@@ -88,12 +88,11 @@ log = logging.getLogger("tiering.livestitch")
 
 LOOK_BACK_S = 95.0  # the plan lines audio up over 90 s before A
 LOOK_AHEAD_S = 30.0  # and over 20 s after B
-MAX_JOBS = 4  # separate stretches in one file
+MAX_JOBS = 4  # separate stretches in one file being rebuilt at once
 WIDEN_S = 30.0  # a stretch whose end picture cannot be joined (open GOP) ends at a later cue, this far at most
 PICK_TRIES = 6  # picks of a release that fail in a row (the first pick, _first_source) before the error stands
 GIVE_UP_S = 3600.0  # a stretch that has found no way for this long (no release left, or the host cannot encode) fails
 HOLD_PAUSES = (30.0, 60.0, 120.0, 300.0)  # between rounds once every release was tried or the host cannot encode: at most 12 rounds an hour
-MACHINE_ALERT_S = 300.0  # a stretch held this long for the host, not the files, is told once
 FAILURES_KEPT = 24  # why-lines of the tries kept for the alert
 RETRY_PAUSES = (10.0, 30.0)  # a stretch whose build failed is tried again with the same release after each
 PROGRESS_S = 60.0  # a rebuild that builds pieces for minutes says how far it is at least this often
@@ -594,8 +593,7 @@ class Rescue:
         self._pick, self._want, self._enc = pick, want, encoder
         self._on_error = on_error  # told why when the rebuild gives up (an alert), never raises into it
         self._on_take = on_take  # told once, in a thread of its own, when the first stretch is taken (an alert)
-        self._on_hold = on_hold  # told once when a stretch is held for the host for MACHINE_ALERT_S (an alert)
-        self._held_told = False
+        self._on_hold = on_hold  # told at a stretch's first hold, once until it moves again (an alert)
         self._bad_enc: set = set()  # GPU encoders that failed this file: another of the family is tried
         self._told = False
         self._plan, self._build = plan or sx.plan, build or sx.build_chunk
@@ -681,7 +679,7 @@ class Rescue:
                 except RescueError as e:
                     log.warning("live stitch of %s: chunk %d not taken: %s", self.id[:8], idx, e)
                     return False
-            if not group and len(self._jobs) >= MAX_JOBS:
+            if not group and sum(j["state"] != "applied" for j in self._jobs) >= MAX_JOBS:  # done ones take no slot
                 return False
             self._jobs = [j for j in self._jobs if not _among(j, group)] + [new]
             tell, self._told = not self._told and self._on_take is not None, True
@@ -1619,19 +1617,23 @@ class Rescue:
         """wait, with a pause that grows (HOLD_PAUSES), for something to change; the error stands only
         after GIVE_UP_S of it. The viewer keeps waiting at the stretch meanwhile."""
         self._overdue(job, e)
-        now, since = time.monotonic(), job["held_since"]
         n = job["holds"] = job.get("holds", 0) + 1
         pause = HOLD_PAUSES[min(n, len(HOLD_PAUSES)) - 1]
         log.warning("live stitch of %s: nothing to rebuild the stretch at %d from now (%s); again in %.0f s",
                     self.id[:8], job["A"], why, pause)
-        if now - since >= MACHINE_ALERT_S and not self._held_told and self._on_hold is not None:
-            self._held_told = True
-            try:
-                self._on_hold(why)
-            except Exception as e2:  # noqa: BLE001  # a lost alert never hides the wait
-                log.warning("live stitch alert not sent: %s", type(e2).__name__)
+        if n == 1:  # the viewer is stuck from the first hold on, not minutes into it
+            self.held(why)
         if self._stop.wait(pause):
             raise _Stopped() from None
+
+    def held(self, why):
+        """the alert that a viewer is held (on_hold); never raises into who tells it"""
+        if self._on_hold is None:
+            return
+        try:
+            self._on_hold(why)
+        except Exception as e2:  # noqa: BLE001  # a lost alert never hides the wait
+            log.warning("live stitch alert not sent: %s", type(e2).__name__)
 
     def _machine(self, job, e):
         """The host, not the files, cannot encode now (no GPU encoder opens, or its device failed).

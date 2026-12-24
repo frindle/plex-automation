@@ -651,6 +651,19 @@ def test_two_stretches_far_apart_are_rebuilt_apart_and_the_first_keeps_the_origi
     assert open(stub.path, "rb").read()[PATCH_AT] == 0x77
 
 
+def test_a_stretch_already_applied_takes_no_slot_of_the_cap(stub, monkeypatch):
+    cues = [(100 * k, KIB + 2 * KIB * k) for k in range(7)]
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    monkeypatch.setattr(ls, "MAX_JOBS", 1)
+    r = _rescue(stub, [])
+    try:
+        assert r.take(2) and not r.take(10)  # one is being rebuilt: the cap holds
+        r._jobs[0]["state"] = "applied"
+        assert r.take(10) and len(r._jobs) == 2
+    finally:
+        r.close()
+
+
 def test_stretches_that_only_touch_are_tied():
     # a stretch shorter than a chunk right after one being built: no chunk, interior or need in common,
     # but the picture patch at the first one's B would land inside the second
@@ -2688,7 +2701,7 @@ def test_with_cpu_encodes_off_a_gpu_failure_does_not_fall_back_to_the_cpu(monkey
     r.__dict__.update(
         _stop=threading.Event(), _cv=threading.Condition(), _local=set(), _want=None, _enc=None, _err=None,
         _thread=None, id="abcdefgh", _on_error=errs.append, _first_source=lambda: None, failures=[], _bad_enc=set(),
-        _on_hold=None, _held_told=False, _src=None, _src_remote=None, stub="x",
+        _on_hold=None, _src=None, _src_remote=None, stub="x",
         _jobs=[{"state": "wait", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}])
 
     def one(job):
@@ -3219,9 +3232,8 @@ def test_a_file_with_a_piece_built_keeps_its_encoder_and_the_stretch_holds(stub,
     assert r._enc is None and job["holds"] == 1  # looked at again, never the CPU
 
 
-def test_a_held_stretch_is_told_once_after_the_alert_time_and_the_error_stands_only_after_the_limit(stub, monkeypatch):
+def test_a_held_stretch_is_told_at_its_first_hold_once_per_hold_and_the_error_stands_only_after_the_limit(stub, monkeypatch):
     monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
-    monkeypatch.setattr(ls, "MACHINE_ALERT_S", 0.0)
     monkeypatch.setattr(ls, "GIVE_UP_S", 3600.0)
     told = []
     r = _rescue(stub, [])
@@ -3229,12 +3241,19 @@ def test_a_held_stretch_is_told_once_after_the_alert_time_and_the_error_stands_o
     job = {"state": "planning", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
     r._jobs = [job]
     e = ls._NoGpu("no GPU encoder opens")
+    r._machine(job, e)
+    assert len(told) == 1  # at the first hold: the viewer is stuck at the stretch from then on
     with pytest.raises(ls._NoGpu):
         while True:
             r._machine(job, e)
             if job["holds"] == 2:  # the time limit passes after the second hold, however slow the machine is
                 ls.GIVE_UP_S = 0.0
     assert len(told) == 1 and job["holds"] >= 2
+    job.pop("held_since")
+    job["holds"] = 0  # as when a piece is written: the stretch moved, so the next hold is a new one
+    ls.GIVE_UP_S = 3600.0
+    r._machine(job, e)
+    assert len(told) == 2
 
 
 def test_when_no_release_is_left_the_releases_tried_are_asked_again_after_a_pause(stub, monkeypatch):

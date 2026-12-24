@@ -108,6 +108,7 @@ LOST_PREFIX = "lost:"  # redownload.LOST_PREFIX: a row whose arr file record was
 UNOBTAINABLE_REASONS = (REASON_CHUNK_MISMATCH, REASON_SHORT_REMOTE, REASON_UNREADABLE)
 WANT_SPAN = 64 * MIB  # a want inside the next 64 MiB does not move the fill cursor
 STITCH_WAIT_LINE_S = 2.0  # a `wait` fill line this often while a live stitch rebuilds
+OUTAGE_ALERT_S = 30.0  # a read a viewer waits for that has failed this long is told, once per outage (_fill_middle)
 DEFAULT_RETRY_S = 600.0
 DEFAULT_STREAM_FETCHES = 6  # chunks fetched at once while someone is watching the file
 MAX_STREAM_FETCHES = 32
@@ -3137,7 +3138,11 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             "picture" if pos is not None else "read position")
             return False
 
+        told: set = set()  # chunks whose failing reads an outage alert covered (erred)
+
         def quick(idx):  # asked at each wrong read of chunk idx
+            asked = _mono()  # not its first error: a read that hangs fails only at the client's own time limit
+
             def ask():
                 r = resc  # bound once: the fill sets it to None when the rebuild gives up, while this runs on a fetch thread
                 suspect[idx] = _mono()
@@ -3162,7 +3167,18 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             def erred(absent):  # a read of chunk idx failed without a wrong answer (_fetch_from)
                 if urgent is None or not urgent() or (absent and resc is None):
                     return None
-                suspect[idx] = _mono()  # the fill's wait lines go on while it is retried
+                now = suspect[idx] = _mono()  # the fill's wait lines go on while it is retried
+                if not absent and now - asked >= OUTAGE_ALERT_S:  # absent: the rebuild takes it at once
+                    with slock:  # one alert an outage: none while a read already told of is still out
+                        new = not told & set(busy.values())
+                        told.add(idx)
+                    if new:
+                        why = (f"no copy has answered the read at {start + idx * chunk_size} for "
+                               f"{now - asked:.0f} s and a viewer waits: it is asked again until one does")
+                        log.warning("promote: %s", why)
+                        tell = getattr(resc, "held", None)  # the rebuild's alert: the fill has no other way out
+                        if tell is not None:  # in a thread: an alert never holds up the read
+                            threading.Thread(target=tell, args=(why,), name="promote-outage-told", daemon=True).start()
                 return absent
             ask.erred = erred
             return ask

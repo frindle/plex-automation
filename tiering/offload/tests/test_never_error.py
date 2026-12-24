@@ -107,6 +107,87 @@ def test_the_same_outage_with_nobody_watching_fails_the_promote_as_before(env, s
     assert not r.ok and "remote down" in r.reason
 
 
+class Told(FakeRescue):
+    """keeps the alerts the fill sends through the rebuild (held)"""
+
+    def __init__(self):
+        super().__init__()
+        self.told = []
+
+    def held(self, why):
+        self.told.append(why)
+
+
+class Refusing(Down):
+    """Down that keeps the offsets of the reads it refused"""
+
+    def read_range(self, path, off, n):
+        try:
+            return super().read_range(path, off, n)
+        except ConnectionError:
+            self.refused = getattr(self, "refused", set()) | {off}
+            raise
+
+
+def test_a_watched_outage_is_told_once_however_many_reads_wait_in_it(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "OUTAGE_ALERT_S", 0.5)
+    fake, down = Told(), Refusing(env.data, time.monotonic() + 2.5)
+    r = env.promote(down, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole"
+    assert len(down.refused) > 1  # more than one read sat through it, each retried many times
+    assert len(fake.told) == 1 and "viewer" in fake.told[0]
+
+
+def test_an_outage_shorter_than_the_alert_time_is_not_told(env, short_budget):  # noqa: F811
+    fake = Told()  # OUTAGE_ALERT_S as shipped: 2.5 s is far under it
+    assert env.promote(Down(env.data, time.monotonic() + 2.5), urgent=lambda: True, rescue=fake).ok
+    assert fake.told == []
+
+
+class Twice(FakeReader):
+    """two outages, one after the other: each of the first two chunks asked fails for `s` seconds"""
+
+    def __init__(self, data, s):
+        super().__init__(data)
+        self.s, self.up = s, {}
+
+    def read_range(self, path, off, n):
+        if off in self.up or len(self.up) < 2:
+            if time.monotonic() < self.up.setdefault(off, time.monotonic() + self.s):
+                raise ConnectionError("remote down")
+        return super().read_range(path, off, n)
+
+
+def test_a_later_outage_is_told_again(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "OUTAGE_ALERT_S", 0.5)
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "1")  # the second starts when the first is over
+    fake = Told()
+    r = env.promote(Twice(env.data, 2.0), urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole" and len(fake.told) == 2
+
+
+class Hangs(FakeReader):
+    """the first read hangs for `s` seconds and then fails, as one does at the client's own time limit"""
+
+    def __init__(self, data, s):
+        super().__init__(data)
+        self.s, self.first = s, True
+
+    def read_range(self, path, off, n):
+        if self.first:
+            self.first = False
+            time.sleep(self.s)
+            raise TimeoutError("timed out")
+        return super().read_range(path, off, n)
+
+
+def test_a_read_that_hung_past_the_alert_time_is_told_at_its_first_error(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "OUTAGE_ALERT_S", 0.5)
+    fake = Told()
+    r = env.promote(Hangs(env.data, 1.0), urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole" and len(fake.told) == 1
+
+
 class Missing(FakeReader):
     """the copy answers 404 for the range holding `dead`"""
 
@@ -125,6 +206,21 @@ def test_a_stretch_the_copy_does_not_have_is_taken_by_the_rebuild_not_failed_as_
     fake = FakeRescue()
     r = env.promote(Missing(env.data, dead), urgent=lambda: True, rescue=fake)
     assert fake.taken is not None and r.ok and r.state == "whole", r
+
+
+def test_a_stretch_the_rebuild_takes_is_no_outage_however_slow_the_404s_come(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "OUTAGE_ALERT_S", 1.0)
+    dead = st.get(env.db, ID)["head_len"] + 10
+
+    class Slow(Missing):
+        def read_range(self, path, off, n):
+            if off <= self.dead < off + n:
+                time.sleep(0.6)
+            return super().read_range(path, off, n)
+
+    fake = Told()
+    r = env.promote(Slow(env.data, dead), urgent=lambda: True, rescue=fake)
+    assert fake.taken is not None and r.ok and fake.told == []
 
 
 def test_a_404_with_nobody_watching_ends_as_before(env, short_budget):  # noqa: F811
