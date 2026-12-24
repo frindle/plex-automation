@@ -2508,7 +2508,8 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                 raise ShortRead(off, n, len(data))
         except Exception as e:
             now = _mono()
-            five_since = None if not _five(e) else now if five_since is None else five_since
+            if five_since is None and _five(e):
+                five_since = now  # a timeout after it does not start it over: a failing server gives both
             if deadline is None:
                 deadline = now + retry_s
             erred = getattr(quick, "erred", None)

@@ -182,6 +182,13 @@ def test_a_failing_server_is_waited_for_only_to_the_cap_while_the_replacement_an
     assert asked[0] <= clock[0] - 60  # the pick (a minute or more) starts well before
 
 
+def test_a_timeout_between_the_5xx_does_not_start_the_cap_over(clock):
+    with pytest.raises(ops.ChunkMismatch):
+        ops._fetch_from(Flaky([OSError("webdav status 500"), OSError("timed out")] * 250), "/r/a.mkv", 0, len(DATA), DIGEST,
+                        60.0, quick=_quick(lambda absent: absent), patient=True)
+    assert ops.FIVE_XX_CAP_S <= clock[0] < ops.FIVE_XX_CAP_S + 2 * ops.RETRY_MAX_DELAY
+
+
 def test_the_chunks_after_a_capped_one_do_not_wait_the_cap_again_until_the_copy_reads_right(clock):
     q = _quick(lambda absent: absent)
 
