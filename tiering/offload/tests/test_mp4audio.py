@@ -1,3 +1,4 @@
+import io
 import shutil
 import struct
 import subprocess
@@ -458,6 +459,35 @@ def test_he_aac_provable_wants_fdkaac(monkeypatch):
     ma._he_floor.cache_clear()
     monkeypatch.setattr(ma, "_he_floor", lambda *a: 120)
     assert ma.provable(t, [200, 100])  # a small sample no longer refuses the track: punch() keeps it local
+
+
+def test_a_probe_that_failed_once_is_asked_again_not_remembered(monkeypatch):
+    fail = [True]
+
+    def enc(*a, **k):
+        if fail[0]:
+            raise ma.sx.ToolError("ffmpeg still running after 900 s")
+        return [bytes(1536)] * 3
+    monkeypatch.setattr(ma, "encode", enc)
+    ma._probe.cache_clear()
+    info = dict(key="eac3", ch=6, rate=48000)
+    assert not ma.provable(info, [1536])
+    fail[0] = False
+    assert ma.provable(info, [1536])
+    ma._probe.cache_clear()
+    t = _he_track()  # HE-AAC's floor too
+    ma._he_floor.cache_clear()
+    monkeypatch.setattr(ma.sx, "fdk_info", lambda t_: ({"profile": 5}, None))
+    monkeypatch.setattr(ma.sx, "fdk_cmd", lambda *a: [])
+    monkeypatch.setattr(ma.sx, "_bounded", lambda *a, **k: None)
+    monkeypatch.setattr(ma.sx, "adts_frames", lambda b: [(bytes(150), 0)] * 8)
+    monkeypatch.setattr(ma, "open", lambda *a, **k: io.BytesIO(), raising=False)
+    monkeypatch.setattr(ma.sx, "audio_run", lambda *a, **k: enc())
+    fail[0] = True
+    assert not ma.provable(t, t["sizes"]) and ma.punch(t, lambda i: b"", 0, 10 ** 9) == []
+    fail[0] = False
+    assert ma.provable(t, t["sizes"]) and ma._floor(t) == 150
+    ma._he_floor.cache_clear()
 
 
 def test_he_aac_punch_keeps_small_samples_local_and_ends_runs_before_a_clean_frame(monkeypatch):

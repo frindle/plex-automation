@@ -437,12 +437,9 @@ def _br(info, size):
 
 
 @functools.lru_cache(maxsize=256)
-def _probe(ch, rate, size):
+def _probe(ch, rate, size):  # raises when the encode fails: a timeout under load is no answer to remember until the restart
     info = {"ch": ch, "rate": rate, "spf": SPF["eac3"]}
-    try:
-        fr = encode("eac3", info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (rate, {1: "mono", 2: "stereo", 6: "5.1"}.get(ch, "stereo"))], 3, _br(info, size))
-    except (sx.ToolError, OSError):
-        return False
+    fr = encode("eac3", info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (rate, {1: "mono", 2: "stereo", 6: "5.1"}.get(ch, "stereo"))], 3, _br(info, size))
     return all(len(f) == size for f in fr)
 
 
@@ -455,21 +452,25 @@ def _sxt(t):
 def _he_floor(asc, core, orate, ch):
     """bytes of the biggest frame fdkaac writes for steady noise at HE_LOW (a sample below it may not fit even at the
     rebuild's last rung: lab 2946's v2 track at 32 kbit/s overshot 180-byte slots that silence's floor let through), or None
-    when it cannot encode at all"""
+    when it cannot encode the layout at all; raises when the encode fails (not remembered: _floor asks again next time)"""
     t = _sxt(dict(asc=asc, core=core, rate=orate, ch=ch))
     info, why = sx.fdk_info(t)
     if why:
         return None
+    with tempfile.TemporaryDirectory() as d:
+        wav, aac = os.path.join(d, "s.wav"), os.path.join(d, "s.aac")
+        with sx.audio_slot():
+            sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=%d:c=pink:a=0.2:d=3" % orate,
+                          "-map", "0:a:0", "-vn", "-af", "aformat=channel_layouts=%s" % sx.FDK_LAYOUT[ch], "-c:a", "pcm_s16le",
+                          "-f", "wav", wav], timeout=60)
+            sx._bounded(sx.fdk_cmd(info["profile"], HE_LOW * ch, wav, aac), "fdkaac", 60, True)
+        # the first frames carry the SBR header and fill the bit reservoir: the floor is what the steady state needs
+        return max(len(f) for f, _k in sx.adts_frames(open(aac, "rb").read())[4:])
+
+
+def _floor(t):
     try:
-        with tempfile.TemporaryDirectory() as d:
-            wav, aac = os.path.join(d, "s.wav"), os.path.join(d, "s.aac")
-            with sx.audio_slot():
-                sx.audio_run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=r=%d:c=pink:a=0.2:d=3" % orate,
-                              "-map", "0:a:0", "-vn", "-af", "aformat=channel_layouts=%s" % sx.FDK_LAYOUT[ch], "-c:a", "pcm_s16le",
-                              "-f", "wav", wav], timeout=60)
-                sx._bounded(sx.fdk_cmd(info["profile"], HE_LOW * ch, wav, aac), "fdkaac", 60, True)
-            # the first frames carry the SBR header and fill the bit reservoir: the floor is what the steady state needs
-            return max(len(f) for f, _k in sx.adts_frames(open(aac, "rb").read())[4:])
+        return _he_floor(t["asc"], t["core"], t["rate"], t["ch"])
     except (sx.ToolError, OSError, ValueError):
         return None
 
@@ -483,7 +484,7 @@ def provable(info, sizes) -> bool:
     encoder to write a frame of each size (a few frames of silence at that bitrate show it); AC-3 one frame size (its one
     encode is at one bit rate); MP3/MP2 frame sizes the encoder can hit; PCM whole frames"""
     if info["key"] == "heaac":
-        return _he_floor(info["asc"], info["core"], info["rate"], info["ch"]) is not None
+        return _floor(info) is not None
     if info["key"] == "mp3":  # every frame size one of the bit rates' sizes (with or without the padding byte)
         return bool(sizes) and set(sizes) <= set(av._mp3_rates(3, info["rate"]))
     if info["key"] == "mp2":  # the encoder's padding pattern has to give the original's sizes from some frame on
@@ -495,7 +496,10 @@ def provable(info, sizes) -> bool:
     if info["key"] != "eac3":
         return True
     ss = set(sizes)
-    return 0 < len(ss) <= 4 and all(_probe(info["ch"], info["rate"], s) for s in ss)
+    try:
+        return 0 < len(ss) <= 4 and all(_probe(info["ch"], info["rate"], s) for s in ss)
+    except (sx.ToolError, OSError):
+        return False
 
 
 HE_TRIES = 40  # frames a run's end moves back at most to reach one that decodes clean
@@ -578,7 +582,7 @@ def punch(t, rd, lo, hi):
         ix = _mp3_run(t, rd, ix)
     if t["key"] != "heaac":
         return ix if provable(t, t["sizes"]) else []
-    fl = _he_floor(t["asc"], t["core"], t["rate"], t["ch"])
+    fl = _floor(t)
     if fl is None:
         return []
     runs, got = [], []
