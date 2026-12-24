@@ -3,6 +3,8 @@ release in once nobody plays it, keeps the stitched file when none qualifies (on
 keeps the pending entry across restarts."""
 import os
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,6 +42,24 @@ def test_the_pass_replaces_only_when_plex_is_idle(tmp_path, monkeypatch):
     h.run._plex_idle = lambda row: True
     settle(h)
     assert h.calls == [OLD]
+
+
+def test_exact_repairs_run_one_at_a_time(tmp_path, monkeypatch):
+    h = runner_for(tmp_path, monkeypatch, local_world(tmp_path, monkeypatch))
+    running, most = [], []
+
+    def repair(id):
+        running.append(id)
+        most.append(len(running))
+        time.sleep(0.05)
+        running.remove(id)
+        return True
+
+    monkeypatch.setattr(h.run, "_repair_one", repair)
+    ts = [threading.Thread(target=h.run._stitched_one, args=("r%d" % i,)) for i in range(3)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert most == [1, 1, 1]
 
 
 def test_a_test_row_is_never_swapped(tmp_path, monkeypatch):

@@ -1324,6 +1324,7 @@ class Runner:
         self.night_swaps: set = set()  # ids a check swaps for a backup (running or waiting for a viewer): no promote meanwhile
         self.page_wait: dict = {}  # id -> {lr, info, until, next, busy}: a page-open swap that waits for the viewer to leave
         self.stitching: set = set()  # ids a stitched-file follow-up is working on
+        self._repair_mu = threading.Lock()  # exact repairs run one at a time: each reads and writes a whole file
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.restore_miss: dict = {}  # id -> when qualify found no restore path for it (kept in kv)
         self.damaged: dict = {}  # id -> [size, mtime_ns] of an L qualify found damaged (kept in kv)
@@ -3832,7 +3833,9 @@ class Runner:
         try:
             # nothing qualifying: _replace_one alerts once (background_replace_failed) and the
             # stitched file, which plays correctly, stays until the next try
-            if self._repair_one(id) or self._replace_one(id, "stitched"):
+            with self._repair_mu:
+                done = self._repair_one(id)
+            if done or self._replace_one(id, "stitched"):
                 self._stitched_drop(self._open(), [id])
         except Exception as e:  # noqa: BLE001
             log.error("stitched follow-up %s raised %s", id, type(e).__name__)
