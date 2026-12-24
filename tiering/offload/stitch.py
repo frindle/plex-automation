@@ -1477,6 +1477,8 @@ DONOR_AREA_S = 20.0      # cropdetect reads the keyframes of this much before th
 # ones about 1.41 (sqrt 2, for independent pictures of the same spread). Above this, it is another framing.
 DONOR_FRAME_MAX = 0.5
 DONOR_FLAT = 2.0         # a frame whose 32x18 grey deviates less than this (0-255) on average proves nothing
+DONOR_11_PX = 8          # active pictures this near in size (pixels, either side) are tried laid down 1:1 instead of scaled
+DONOR_11_WIN = 0.8       # a 1:1 fit is taken when its mean difference from ours is under this times the scaling's
 _FILTERS: set | None = None
 
 
@@ -1679,6 +1681,24 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     out = donor_vf(osz, oa, rsz, ra, _sar(ovs), _sar(rv), tone)
     rep["donor"] = {"size": list(rsz), "ours": list(osz), "area": [list(ra), list(oa)], "tonemap": r_trc if tone else None,
                     "framing": None if cost is None else round(cost, 3), "boxed": boxed, "filters": out}
+    dw, dh = abs(oa[0] - ra[0]), abs(oa[1] - ra[1])
+    if (cost is not None and cost <= DONOR_FRAME_MAX and not (tone or boxed) and 0 < dw + dh and max(dw, dh) <= DONOR_11_PX
+            and abs(_sar(ovs) - 1) < 1e-3 and abs(_sar(rv) - 1) < 1e-3):
+        try:  # near-equal sizes: ours and the donor at full size, 5 frames before the gap, from the window the proof read
+            t0 = cA - 3.0
+            of_ = grey_frames(src, t0, 0.3, crop(oa, osz), vo, size=oa[:2])
+            rvf, d0 = crop(ra, rsz), t0 + voff - 0.1
+            rf = grey_frames(repl, d0, 0.5, rvf, vr, size=ra[:2])
+            sf = grey_frames(repl, d0, 0.5, (rvf + "," if rvf else "") + "scale=%d:%d:flags=lanczos" % oa[:2], vr, size=oa[:2])
+            near = lambda fr, t: min(fr, key=lambda f: abs(f[0] - t), default=(t + 9, b""))  # noqa: E731
+            trios = [(o[1], r[1], q[1]) for o in of_[:5] for r in [near(rf, o[0] + voff)] for q in [near(sf, o[0] + voff)]
+                     if abs(r[0] - o[0] - voff) <= 0.02 and abs(q[0] - o[0] - voff) <= 0.02]
+            pick = fit_11(oa, ra, trios) if len(trios) >= 3 else None
+            if pick:
+                out = donor_vf(osz, pick[0], rsz, pick[1], 1.0, 1.0)
+            rep["donor"].update(fit11=pick and [list(pick[0]), list(pick[1])], filters=out)
+        except Exception as e:  # noqa: BLE001  # a doubt here must never fail a rebuild: today's scaling stands
+            log.info("donor 1:1 fit not tried: %s", e)
     if cost is None and ra == ra0:
         return out  # too dark (a fade) to prove, but both bars agree over every frame read: as dark to the eye
     if cost is None:
@@ -1686,6 +1706,33 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
     if cost > DONOR_FRAME_MAX:
         raise Refuse("it is framed otherwise: its picture differs from ours by %.2f (over %.2f)" % (cost, DONOR_FRAME_MAX))
     return out
+
+
+def fit_11(oa, ra, trios):
+    """(our area, donor area) as (w, h, x, y) that lay the donor's picture 1:1 into ours, or None. trios: [(ours, donor,
+    donor scaled to ours)] grey pictures of our active size, its active size and ours. The smaller size is kept and only
+    even offsets are tried (4:2:0 colour); each is measured on 3 strips of 16 lines, every 4th column, against the scaling,
+    and one is taken only when its mean difference is under DONOR_11_WIN times the scaling's"""
+    (aw, ah, ax, ay), (bw, bh, bx, by) = oa, ra
+    w, h = min(aw, bw), min(ah, bh)
+    if w % 2 or h % 2 or aw < 64 or ah < 64 or not trios:
+        return None
+    n = len(range(8, aw - 8, 4))
+
+    def diff(i, stride, ox, oy, dx, dy):
+        tot = 0
+        for t in trios:
+            for k in (1, 2, 3):
+                for y in range(k * ah // 4 - 8, k * ah // 4 + 8):
+                    a, b = y * aw + 8, (y - oy + dy) * stride + 8 - ox + dx
+                    tot += sum(abs(p - q) for p, q in zip(t[0][a:a + 4 * n - 3:4], t[i][b:b + 4 * n - 3:4]))
+        return tot / (len(trios) * 48 * n)
+    best = min((diff(1, bw, ox, oy, dx, dy), (ox, oy, dx, dy)) for ox in range(0, aw - w + 1, 2) for oy in range(0, ah - h + 1, 2)
+               for dx in range(0, bw - w + 1, 2) for dy in range(0, bh - h + 1, 2))
+    if best[0] < DONOR_11_WIN * diff(2, aw, 0, 0, 0, 0):
+        ox, oy, dx, dy = best[1]
+        return (w, h, ax + ox, ay + oy), (w, h, bx + dx, by + dy)
+    return None
 
 
 def hevc_il_blocker(m, vt):
@@ -2645,7 +2692,7 @@ def nvenc_may_share(of: dict) -> bool:
 QSV_SHARE = ((0, 0, 0, 0), (0, 3, 0, 1), (1, 0, 0, 0), (0, 0, 3, 0), (1, 2, 0, 1))
 _QSV_SHARED: dict = {}  # (original SPS, w, h, pix_fmt) -> the QSV_SHARE entry that keeps it, or None: none does
 QSV_OWN_PRESET = "medium"  # an own-SPS stretch's -preset: the entries of QSV_SHARE run on the encoder's default (medium); veryfast (target usage 7) scored SSIM 0.970 at the original's byte room (lab 3252)
-QSV_OWN_BF = (None, 2, 0)  # an own-SPS stretch's -bf: the encoder's (mini-GOP of 8, reorder 3), 2 (reorder 1), 0
+QSV_OWN_BF = (7, 3, 2, 0)  # an own-SPS stretch's -bf: 7 writes what no -bf does (reorder 3, wait 7), 3 (reorder 2), 2 (reorder 1), 0; a number, so reorder_why knows the wait
 _QSV_OWN_FIT: dict = {}  # (original's reorder, dpb, latency, w, h, pix_fmt, pinned level) -> the QSV_OWN_BF entry that fits
 _QSV_LEVEL_OK: dict = {}  # (-level, w, h, pix_fmt) -> whether hevc_qsv writes that level (and the high tier from 4)
 HEVC_LEVELS = (10, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62)  # -level values: level_idc / 3
@@ -3603,19 +3650,21 @@ def pcm(path, start, dur, track=0, rate=1000):
 GREY_W, GREY_H = 32, 18
 
 
-def grey_frames(path, start, dur, vf="", vi=0, keys=False):
+def grey_frames(path, start, dur, vf="", vi=0, keys=False, size=None):
     """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
     (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do.
-    keys: only the keyframes are decoded (a wide range for a few pictures: no hardware decode, nothing to speed up)"""
+    keys: only the keyframes are decoded (a wide range for a few pictures: no hardware decode, nothing to speed up)
+    size: (w, h) of the grey pictures instead of 32x18"""
+    gw, gh = size or (GREY_W, GREY_H)
     # -max_error_rate 1: a window that ends at a stretch the stub reads as zeros is still read (see active_area)
     # a non-zero exit is accepted when whole frames in the window were read (the decoder fails past it, see active_area)
     r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] +
             (["-skip_frame", "nokey"] if keys else hw_dec()) +
             ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
-             "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H),
+             "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (gw, gh),
              "-f", "rawvideo", "-"], check=False)
     pts = [float(m) for m in re.findall(rb"pts_time:\s*(-?[0-9.]+)", r.stderr)]
-    n = GREY_W * GREY_H
+    n = gw * gh
     out = []
     for i, t in enumerate(pts):
         b = r.stdout[i * n:(i + 1) * n]
@@ -4812,6 +4861,8 @@ def fdk_info(t, run_=None):
         return fail("HE-AAC needs fdkaac, which is not installed")
     if ch not in FDK_LAYOUT or not orate:
         return fail("HE-AAC with %d channels: no fdkaac layout" % ch)
+    if orate > 48000:
+        return fail("HE-AAC at %d Hz output: no clean join" % orate)  # an output rate above 48 kHz does not join cleanly
     expr = "|".join("eq(n,%d)*20000" % (orate * (c + 1) // 10) for c in range(ch))
     with tempfile.TemporaryDirectory() as d:
         wav, aac, pcm = (os.path.join(d, x) for x in ("p.wav", "p.aac", "p.pcm"))
@@ -6261,8 +6312,7 @@ def qsv_own_fit(v, of, vt, repl, r_start, tmp, run) -> str:
         if probed:  # a busy GPU's failed probes are not kept
             _QSV_OWN_FIT[key] = bf
     v["bf"] = bf
-    return "B-pictures %s (original's reorder %d, picture buffer %d)" % (
-        "as the encoder sets them" if bf is None else bf, of["reorder"], of["dpb"])
+    return "B-pictures %s (original's reorder %d, picture buffer %d)" % (bf, of["reorder"], of["dpb"])
 
 
 def release(S):
