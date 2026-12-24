@@ -28,9 +28,9 @@ def pic(t, period=None):
 
 class World:
     """an original and a replacement of the same film D s apart; knobs break one thing each"""
-    def __init__(self, monkeypatch, sound_end=SOUND_END, period=None, flat=False, donor_after=D, key_every=2.0, unrelated=False):
+    def __init__(self, monkeypatch, sound_end=SOUND_END, period=None, flat=False, donor_after=D, key_every=2.0, unrelated=False, bad_after=False):
         self.calls, self.period, self.flat, self.donor_after = [], period, flat, donor_after
-        self.key_every, self.unrelated, self.sound_end = key_every, unrelated, sound_end
+        self.key_every, self.unrelated, self.sound_end, self.bad_after = key_every, unrelated, sound_end, bad_after
         monkeypatch.setattr(st, "grey_frames", self.grey_frames)
         monkeypatch.setattr(st, "envelope", self.envelope)
         monkeypatch.setattr(st, "sound_times", self.sound_times)
@@ -40,7 +40,7 @@ class World:
             return bytes([30] * 576)
         if path == "r":
             t -= self.donor_after if t - D >= CB else D
-            if self.unrelated:
+            if self.unrelated or (self.bad_after and t + D >= CB):
                 t += 1234.5
         return pic(t, self.period)
 
@@ -213,3 +213,26 @@ def test_every_path_gives_livestitch_what_its_plan_log_reads(monkeypatch):
         al = rep["align"]
         assert al["reads"] and isinstance(al["confidence"], float)
         "%s %.2f %s" % (al["path"], al["confidence"], "/".join("%s%.1f" % (r[0][0], r[3]) for r in al["reads"]))
+
+
+def test_a_picture_after_the_gap_that_does_not_match_is_refused_for_that(monkeypatch):
+    World(monkeypatch, bad_after=True)
+    with pytest.raises(st.Refuse, match="does not match ours") as e:
+        st.find_offset("o", "r", CA, CB, 20.0, {})
+    assert not isinstance(e.value, st.OrigRefuse)
+
+
+def test_two_places_with_sound_that_disagree_are_refused(monkeypatch):
+    w = World(monkeypatch, sound_end=1e9)
+    monkeypatch.setattr(st, "sound_times", lambda p, lo, dur: [lo + 0.1] if 0 <= lo < 100 else [])
+    sig = w.sig
+
+    def env(p, s, d, *a, **k):
+        if p == "o":
+            return [] if 100 < s < 1300 or s > 1300 else [sig(s + i / 1000) for i in range(int(d * 1000))]
+        lag = D if s < 30 else D + 0.2  # the replacement is cut otherwise between the two places
+        return [sig(s + i / 1000 - lag) for i in range(int(d * 1000))]
+    monkeypatch.setattr(st, "envelope", env)
+    with pytest.raises(st.Refuse, match="two places") as e:
+        st.find_offset("o", "r", CA, CB, 20.0, {})
+    assert not isinstance(e.value, st.OrigRefuse)
