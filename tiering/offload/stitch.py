@@ -5785,8 +5785,9 @@ def aux_block(S, i0, i1):
     milliseconds (aux_step_ms) after the track's first packet of the gap. Every block's packets then get
     the times one encode of the whole gap gives them, and place() keeps each in the block of its
     interval only: the blocks join with no packet lost and none twice.
-    A track whose first block cannot be encoded is left out, as in a short gap. One that was encoded
-    before raises instead: the piece is tried again, and the track gets no hole in the middle."""
+    A text subtitle track whose first block cannot be encoded is left out, as in a short gap. A sound track,
+    or one that was encoded before, raises instead: the piece is tried again, the stretch never plays silent
+    and the track gets no hole in the middle."""
     ivt, end_t, lay, tol, tk, secs = S.ivt, S.end_t, S.lay, S.tol, S.tk, S.secs
 
     def span(n):
@@ -5816,7 +5817,7 @@ def aux_block(S, i0, i1):
         try:
             pk, differs = S.aux_make(t, idx, secs(lo_n) + S.off + ms / 1000, secs(hi_b - lo_n) - ms / 1000 + over, out)
         except ToolError as e:
-            if n in S.aux_made:
+            if n in S.aux_made or t["type"] == 2:  # plan()'s 1 s trial passed: this block's encode failed, not the track
                 raise
             s["strategy"] = "none"
             S.rep.setdefault("unmatched", []).append(

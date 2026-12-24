@@ -2196,12 +2196,16 @@ def test_a_long_gap_refuses_a_donor_whose_audio_units_are_not_the_originals(tmp_
         st.aux_block(S, 0, 3)
 
 
-def test_a_track_that_cannot_be_encoded_is_left_out_from_the_start_or_fails_the_piece(tmp_path, monkeypatch):
+def test_a_track_that_cannot_be_encoded_fails_the_piece_and_only_subtitles_are_left_out(tmp_path, monkeypatch):
     def down(cmd):
         raise st.ToolError("no such encoder")
     S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
     S.timed = down
-    a = st.aux_block(S, 0, 3)  # its first block: the track is left out, as in a short gap
+    with pytest.raises(st.ToolError):  # a sound track's first block too: left out, hours of the film played silent
+        st.aux_block(S, 0, 3)
+    assert S.strat[2]["strategy"] == "encode" and "unmatched" not in S.rep and not S.aux_made
+    S.aux_enc[0][0]["type"] = 17
+    a = st.aux_block(S, 0, 3)  # text subtitles, their first block: the track is left out, as in a short gap
     assert {x[0] for iv in a for x in iv} == {3}
     assert S.strat[2]["strategy"] == "none" and [u["track"] for u in S.rep["unmatched"]] == [2]
     assert {x[0] for iv in st.aux_block(S, 3, 6) for x in iv} == {3, 5}  # and it stays out
