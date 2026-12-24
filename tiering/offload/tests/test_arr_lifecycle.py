@@ -610,7 +610,12 @@ def test_an_orphans_backup_list_goes_with_it_but_never_an_archive_somebody_else_
         "backups:a2": {"list": [{"nzb": "x.nzb"}, {"nzb": shared}], "dead": []},
         "substitute_undo:n9": {"old": "zz", "old_nzb": journal}})
     nz._ARCHIVE_USED.clear()
-    w.runner._orphan_nzbs(db(w), dict(w.state.rows["a1"], nzb_path=own, nzb_path2=shared))
+    gone, read = dict(w.state.rows["a1"], nzb_path=own, nzb_path2=shared), w.state.kv_list
+    w.state.kv_list = lambda db, prefix: (_ for _ in ()).throw(OSError("database is locked"))
+    w.runner._orphan_nzbs(db(w), gone)
+    assert all(os.path.exists(p) for p in (own, alone, shared, journal, taken, dead))  # who names what is not known
+    w.state.kv_list = read
+    w.runner._orphan_nzbs(db(w), gone)
     assert [os.path.exists(p) for p in (own, alone, dead)] == [False] * 3
     assert all(os.path.exists(p) for p in (shared, journal, taken))  # another list, another swap's undo, a row
     assert not [k for k in w.state.kv if k.startswith("backups") and k.endswith(":a1")]

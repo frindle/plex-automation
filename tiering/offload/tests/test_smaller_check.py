@@ -151,6 +151,11 @@ def test_an_answer_starts_the_count_of_unanswered_nights_again(tmp_path, thirty)
         assert e.state.kv[key] == 1 and e.state.rows[rid]["last_check_ts"] == DAY15 - 40 * DAY
         run(e, now=DAY15 + DAY)
         assert key not in e.state.kv
+
+        def down(_path):
+            raise NntpUnavailable("network")
+        run(e, stat_primary=down, now=DAY15 + 2 * DAY)
+        assert not [k for k in e.state.kv if k.startswith(weekly.UNANSWERED_KEY)]  # an outage is no file's count
     finally:
         e.close()
 

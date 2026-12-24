@@ -100,7 +100,7 @@ def test_a_flag_before_the_loss_is_its_first_step_and_a_flag_alone_is_no_loss(db
 
 
 @pytest.mark.parametrize("kind, outcome", [
-    ("parity_repaired", "recovered"), ("promoted", "recovered"), ("bulk_restore_done", "recovered"),
+    ("articles_back", "recovered"), ("parity_repaired", "recovered"), ("promoted", "recovered"), ("bulk_restore_done", "recovered"),
     ("restore_done", "swapped"), ("l_superseded", "retired"), ("l_gone", "retired")])
 def test_every_event_that_ends_a_loss_ends_it(db, tmp_path, kind, outcome):
     rid = "a" * 16

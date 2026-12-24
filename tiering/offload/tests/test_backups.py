@@ -147,6 +147,9 @@ def test_a_row_whose_proof_cannot_be_answered_does_not_hold_the_front_every_nigh
     seen.clear()
     assert bk.prove_some(w.db, rows, prove, now=1000.0 + 2 * 86400 + bk.PROVE_RETRY_S) == 0
     assert seen == ids[:3]  # after the pause the rows with no proven backup go first again
+    seen.clear()
+    assert bk.prove_some(w.db, rows, prove, now=1000.0 + 3 * 86400 + bk.PROVE_RETRY_S) == 1
+    assert seen[0] == ids[3]  # a second backup before those tried in vain the night before
 
 
 def test_prove_some_takes_a_few_rows_unproven_first_and_stops_with_the_runner(tmp_path, monkeypatch):
