@@ -118,6 +118,7 @@ PAGE_OPEN_TTL = 120.0  # a play-screen open the checker has not reached in this 
 PAGE_HEAD_MIN_S = 120.0  # a swap a play-screen open starts keeps this much play time as its head: it must beat the play button
 PAGE_SWAP_RETRY = 120.0  # a page-open swap that waited for a viewer is tried again after this long (the swap's own 1 h deferral is lifted)
 PAGE_SWAP_RETRY_MAX = 900.0  # ... each further wait twice as long, up to this
+SWAP_LOOK_AGAIN_S = 60.0  # a loss decided longer ago than this is looked at once more right before its swap
 PAGE_SWAP_WAIT = 6 * 3600.0  # ... and goes to the re-download flow after this long
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
@@ -493,6 +494,9 @@ class Deps:
     # confirm_exact(db, row) -> "readable" | "gone" | "unsure": the independent check a lost row must
     # pass before anything is deleted (lostcheck.confirm). None: nothing is ever deleted.
     confirm_exact: Callable | None = None
+    # stat_ids(ids) -> {provider: {"status": "ok" | "missing" | "unchecked", "missing_ids"}}: one STAT of a
+    # few message-ids on every provider (qualify.stat_ids): the second look before a lost row's swap.
+    stat_ids: Callable | None = None
     # doubt(keys) -> int: one doubtful mark per upload content key AltMount failed to import on
     # a night that was not an AltMount incident (qualify.doubt_uploads; a second night's mark
     # strikes the upload). None: AltMount failures never strike anything.
@@ -1224,6 +1228,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 prove_backup=prove_backup, hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
                 settle_arr=settle_arr, original_held=original_held, swap_original=swap_original, fill_marker=fill_marker, grab=grab,
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt, strike=strike,
+                stat_ids=stat_ids if confirm_exact is not None else None,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None,
                 repair_exact=repair_exact)
@@ -2076,6 +2081,8 @@ class Runner:
         night_swaps; any other failure goes to the re-download flow, as the nightly's always did."""
         id, parked = lr["id"], False
         try:
+            if not self._still_lost(lr):
+                return False  # nothing is lost any more: no swap, and nothing for the re-download flow
             if self._replace_one(id, why, head_min_s=PAGE_HEAD_MIN_S if page else None):
                 with self.mu:
                     self.flagged.discard(id)
@@ -2100,6 +2107,29 @@ class Runner:
                     self.page_wait[id]["busy"] = False
             if not parked and was is not None:
                 self._page_wait_save(self._open())
+
+    def _still_lost(self, lr) -> bool:
+        """The second look right before a swap: the pieces the check found on no copy (`lr["ids"]`, at
+        most 100) are asked for once more on every provider. False only when every provider answered
+        and each piece is on one of them again; a provider that cannot be asked leaves the decision as
+        it was. A decision made seconds ago is not looked at again (a page open's swap must beat the play
+        button)."""
+        ids = lr.get("ids")
+        if not ids or self.deps.stat_ids is None or self.clock() - float(lr.get("ts") or 0) <= SWAP_LOOK_AGAIN_S:
+            return True
+        try:
+            per = list(self.deps.stat_ids(ids).values())
+            if not per or any(p["status"] == "unchecked" for p in per):
+                return True
+            gone = set(ids).intersection(*(p["missing_ids"] or () for p in per))
+        except Exception as e:  # noqa: BLE001  # cannot tell: the decision stands
+            log.warning("second look at %s failed: %s", str(lr["id"])[:8], type(e).__name__)
+            return True
+        if gone:
+            return True
+        log.warning("%s: the %d pieces the check found gone are back; no swap", lr["id"], len(ids))
+        self.state.log_event(self._open(), lr["id"], "articles_back", {"articles": len(ids)})
+        return False
 
     def _page_wait_save(self, db):
         with self.mu:

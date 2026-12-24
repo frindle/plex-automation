@@ -5,6 +5,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import pytest  # noqa: E402
+
 import test_backups as TB  # noqa: E402
 import test_substitute_runner as TR  # noqa: E402
 from test_substitute_swap import OLD  # noqa: E402
@@ -162,3 +164,54 @@ def test_the_pause_of_a_parked_swap_grows_to_a_cap_while_the_viewer_stays(tmp_pa
         h.run._page_swap_retry(w.db)
     assert waits == [120.0, 240.0, 480.0, 900.0, 900.0, 900.0] and h.calls == []
     assert h.run.state.kv_get(w.db, "page_wait")[OLD]["next"] == h.run.page_wait[OLD]["next"]
+
+
+def _stat(status, missing=()):
+    return lambda ids: {"primary": {"status": status, "missing_ids": list(missing)},
+                        "secondary": {"status": status, "missing_ids": list(missing)}}
+
+
+def test_a_piece_that_came_back_cancels_the_swap_at_the_second_look(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    lost[0].update(ids=["a@t", "b@t"], ts=w.t[0] - R.SWAP_LOOK_AGAIN_S - 1)  # decided earlier in the night
+    asked = []
+    h.deps.stat_ids = lambda ids: asked.append(list(ids)) or _stat("ok")(ids)
+    assert h.run._night_swaps(w.db, lost, {}) == []
+    h.run.join()
+    assert asked == [["a@t", "b@t"]] and h.calls == [] and TR.owner_id(w) == OLD
+    assert h.rd == [] and OLD not in h.run.night_swaps  # nothing is lost: no re-download either
+    assert "articles_back" in [e["kind"] for e in h.run.state.events(w.db, OLD)]
+
+
+@pytest.mark.parametrize("status, missing", [("missing", ["b@t"]), ("unchecked", [])])
+def test_a_piece_still_gone_or_a_provider_that_cannot_be_asked_leaves_the_swap(tmp_path, monkeypatch, status, missing):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    lost[0].update(ids=["a@t", "b@t"], ts=w.t[0] - R.SWAP_LOOK_AGAIN_S - 1)
+    h.deps.stat_ids = _stat(status, missing)
+    assert h.run._night_swaps(w.db, lost, {}) == []
+    h.run.join()
+    assert h.calls == [OLD] and TR.owner_id(w) != OLD
+
+
+def test_a_decision_made_seconds_ago_is_not_looked_at_again(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    lost[0].update(ids=["a@t"], ts=w.t[0] - 5)
+    asked = []
+    h.deps.stat_ids = lambda ids: asked.append(ids) or _stat("ok")(ids)
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == []
+    h.run.join()
+    assert asked == [] and TR.owner_id(w) != OLD
+
+
+def test_a_lost_row_carries_the_pieces_and_the_time_of_the_decision(tmp_path):
+    from test_weekly import Env, ids_for
+    e = Env(tmp_path, ["Alpha", "Bravo"])
+    try:
+        mid = ids_for("Bravo")[4]
+        e.prim.ids.discard(mid)
+        e.sec.ids.discard(mid)
+        hooked = []
+        e.run(only={f"{1:016x}"}, lost_hook=lambda lost, info: hooked.extend(lost), clock=lambda: 1234.0)
+        assert [(x["id"], x["ids"], x["ts"]) for x in hooked] == [(f"{1:016x}", [mid], 1234.0)]
+    finally:
+        e.close()

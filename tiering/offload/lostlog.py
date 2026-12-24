@@ -37,6 +37,7 @@ STEPS = {"weekly_flag": "flagged for promotion", "substitute_failed": "swap fail
 ENDS = {"release_dead": ("swapped", "swapped to another release"),
         "stitched": ("recovered", "the stretch rebuilt from another release"),
         "lost_recovered": ("recovered", "the file is back"),
+        "articles_back": ("recovered", "the pieces were back before the swap"),
         "bad_chunk_recovered": ("recovered", "the chunk read right again"),
         "lost_restore_done": ("recovered", "restored from another release"),
         "redownload_done": ("recovered", "re-downloaded"),

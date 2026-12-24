@@ -144,7 +144,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     rows of the share not reached go first the next night). ``summary`` (a dict) is filled with
     ``finished`` (the share is done, or the check ran out of time or was stopped: False), ``unreached``
     (ids of the share not reached), ``provider_trouble`` and ``lost`` (rows whose exact file cannot
-    be rebuilt). ``lost_hook(lost, info)`` is called once, before the report is written.
+    be rebuilt; a row with pieces gone names them in ``ids`` and says when it was decided in ``ts``). ``lost_hook(lost, info)`` is called once, before the report is written.
     ``reader`` and ``manifest_dir``: the read-back of one chunk per row; without either it is
     not done. ``only`` (a set of ids): check just these rows, as a play-screen open asks; no
     limit to a share, no read-back, no report. ``on_trouble(why)``: called as soon as the check finds
@@ -341,7 +341,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             cand = set.intersection(*r["miss"].values())
             sure = confirm_gone(cand) if cand else set()
             if sure:
-                lost_rows.append({"id": rid, "title": _title(row), "articles": len(sure)})
+                # the decision goes with the row (which pieces, when), so a swap can look at just these again
+                lost_rows.append({"id": rid, "title": _title(row), "articles": len(sure),
+                                  "ids": sorted(sure), "ts": clock()})
                 posted, where = lostlog.nzb_facts(nzb, sure)
                 state.log_event(db, rid, "articles_gone", {
                     "articles": len(sure), "found": "page open" if only is not None else "nightly check",
