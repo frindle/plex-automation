@@ -1155,6 +1155,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
             d = wiring.substitute_deps(cfg, short_lived=short_lived)
             if head_min_s is not None and hasattr(d, "head_min_s"):
                 d.head_min_s = head_min_s
+                d.page_open = True
             if plex_idle is not None and hasattr(d, "plex_idle"):
                 d.plex_idle = plex_idle  # asked again by the build before the swap is committed
             return sub.make_restore(d)(db, row, apply, keep_name)

@@ -1,4 +1,3 @@
-import json
 import os
 
 import pytest
@@ -181,18 +180,6 @@ def test_identity_only_change_keeps_sha(tmp_path, arrs):
     r.movies[0]["imdbId"] = "tt2"
     run(st, [r], tmp_path=tmp_path)
     assert row["imdb_id"] == "tt2" and row["sha256"] == "a" * 64
-
-
-def test_genres_are_stored_and_refreshed_on_an_offloaded_row(tmp_path, arrs):
-    mk(tmp_path, "m.mkv")
-    r = arrs(movies=[movie("/data/m.mkv", genres=["Comedy", "Drama"])])
-    st = FakeState()
-    run(st, [r], tmp_path=tmp_path)
-    (row,) = st.rows.values()
-    assert json.loads(row["genres"]) == ["Comedy", "Drama"]
-    row["state"], row["genres"] = "offloaded", None  # a row offloaded before genres were kept
-    run(st, [r], tmp_path=tmp_path)
-    assert json.loads(row["genres"]) == ["Comedy", "Drama"]
 
 
 def test_rows_not_whole_are_left_alone(tmp_path, arrs):

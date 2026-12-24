@@ -84,10 +84,10 @@ IDENTITY = ("title", "year", "imdb_id", "tvdb_id", "season", "episode", "release
 # what the arr says now about which title and episode a file is: kept current on every row,
 # whatever its state (a TVDB renumber moves an offloaded file's season and episode too)
 ARR_IDENTITY = ("tvdb_id", "season", "episode", "arr_file_id", "alt_titles", "series_type",
-                "air_date", "absolute", "genres")  # numbering and names; the title itself is never rewritten
+                "air_date", "absolute")  # numbering and names; the title itself is never rewritten
 _BATCH_KEY = re.compile(r"r\d+-m\d+\Z")  # born_batch's NZB file name, once stored as the release name
 REFRESHED = IDENTITY + ("play_ms", "arr_file_id", "alt_titles", "series_type", "air_date",
-                        "absolute", "genres")  # refreshed on a whole row when the arr has a value
+                        "absolute")  # refreshed on a whole row when the arr has a value
 
 
 class ArrError(Exception):
@@ -278,7 +278,7 @@ def _movie_files(client: ArrClient):
                "title": m.get("title"), "year": m.get("year") or None,
                "imdb_id": m.get("imdbId") or None, "tvdb_id": None,
                "season": None, "episode": None, "arr_file_id": f.get("id"),
-               "alt_titles": _alt_titles(m), "genres": json.dumps(m["genres"]) if m.get("genres") else None}
+               "alt_titles": _alt_titles(m)}
 
 
 def _episode_files(client: ArrClient):
@@ -422,7 +422,6 @@ def _entry_row(ent: dict, local: str, size: int, mtime_ns: int) -> dict:
             "arr_file_id": ent.get("arr_file_id"), "alt_titles": ent.get("alt_titles"),
             "series_type": ent.get("series_type"), "air_date": ent.get("air_date"),
             "absolute": ent.get("absolute"),
-            "genres": ent.get("genres"),
             "size": size, "mtime_ns": mtime_ns}
 
 

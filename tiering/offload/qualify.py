@@ -598,18 +598,17 @@ def audio_alike(title: str, own: str) -> int:
 
 
 def size_limit(row: dict) -> int | None:
-    """The size a 4K movie should stay around (a soft target: only the order uses it), else None."""
-    if row.get("kind") != "movie" or source_resolution(row) != 2160:
-        return None
-    g = row.get("genres")
-    try:
-        g = {x for x in (json.loads(g) if isinstance(g, str) else g or ()) if isinstance(x, str)}
-    except ValueError:
-        g = set()
-    if "Documentary" in g or ("Comedy" in g and not g & {"Action", "Adventure", "Science Fiction",
-                                                         "Fantasy", "War", "Thriller"}):
-        return 30_000_000_000
-    return 50_000_000_000
+    """The size a replacement should stay within (a soft target, only the order uses it): ours + 5 GB; None when ours is unknown."""
+    return int(row["size"]) + 5_000_000_000 if row.get("size") else None
+
+
+def size_tier(rel, row: dict, limit: int | None, pack: bool = False) -> tuple:
+    """Sort key part: 0 at or under the limit with the picture kept (an unknown size counts as under), 1 a
+    noticeably smaller picture, 2 over the limit and smallest first. A season pack's size is not a file's."""
+    n = getattr(rel, "size", 0)
+    if not pack and limit and n > limit:
+        return (2, n)
+    return (1 if not pack and picture_kept(rel, row) is False else 0, 0)
 
 
 def score_restore(row: dict, indexers, own_ids: frozenset | None,
@@ -735,10 +734,7 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     # decides, only the message-ids do. An unknown source resolution keeps highest first.
     near = _nearest_first(source_resolution(row))
     limit = size_limit(row)
-
-    def over(r):  # over the size target: after every one within it, then smallest first
-        return (1, r.size) if limit and (r.link or r.guid) not in pack_ids and r.size > limit else (0, 0)
-    cands.sort(key=lambda r: (near(r.resolution), over(r),
+    cands.sort(key=lambda r: (near(r.resolution), size_tier(r, row, limit, (r.link or r.guid) in pack_ids),
                               (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
                               _clean(r.title) == own_name, -audio_alike(r.title, own_name), _clean(r.title), r.link))
     counted: list[frozenset] = []
