@@ -11,21 +11,23 @@ os.environ['ACTIVITY_LOG'] = os.path.join(_TMP, 'activity.jsonl')
 os.environ['REMOVAL_LOG'] = os.path.join(_TMP, 'removal-audit.jsonl')
 aw = __import__('arr-webhook')
 import needs_you as ny  # noqa: E402
-from test_app_auth import client, env  # noqa: E402,F401
+from test_app_auth import ADMIN, client, env, make_jwt  # noqa: E402,F401
 
 BEARER = {'Authorization': 'Bearer token-aaaa'}
 
 
 @pytest.fixture
-def app(monkeypatch, tmp_path):
+def app(env, monkeypatch, tmp_path):  # noqa: F811
+    monkeypatch.setenv('APP_AUTH_MODE', 'log')  # as in production
     monkeypatch.setattr(aw, 'ACTIVITY_LOG', str(tmp_path / 'a.jsonl'))
     monkeypatch.setattr(aw, 'NEEDS_YOU_STATE', str(tmp_path / 'ny.json'))
     monkeypatch.setenv('NEEDS_YOU_URL', 'https://page.example.test/needs-you')
     pushes = []
-    monkeypatch.setattr(aw, 'send_pushover', lambda title, msg, url=None: pushes.append((title, msg, url)) or True)
+    monkeypatch.setattr(aw, 'push_person', lambda title, msg, url=None: pushes.append((title, msg, url)) or True)
     c = aw.app.test_client()
+    c.environ_base['HTTP_CF_ACCESS_JWT_ASSERTION'] = make_jwt(ADMIN)
     c.pushes = pushes
-    c.tick = lambda later=0: ny.tick(aw.NEEDS_YOU_STATE, time.time() + later, aw.send_pushover, os.environ.get('NEEDS_YOU_URL', ''))
+    c.tick = lambda later=0: ny.tick(aw.NEEDS_YOU_STATE, time.time() + later, aw.push_person, os.environ.get('NEEDS_YOU_URL', ''))
     return c
 
 
@@ -86,9 +88,9 @@ def test_items_inside_30_minutes_go_out_as_one_push_with_the_number(app):
 
 def test_a_push_the_service_did_not_take_is_tried_again_after_the_gap(app, monkeypatch):
     open_item(app)
-    monkeypatch.setattr(aw, 'send_pushover', lambda *a: False)
+    monkeypatch.setattr(aw, 'push_person', lambda *a: False)
     app.tick()
-    monkeypatch.setattr(aw, 'send_pushover', lambda title, msg, url=None: app.pushes.append(msg) or True)
+    monkeypatch.setattr(aw, 'push_person', lambda title, msg, url=None: app.pushes.append(msg) or True)
     app.tick(60)
     assert app.pushes == []
     app.tick(1810)
@@ -192,16 +194,26 @@ def test_the_page_escapes_titles_and_asks_twice_for_restore_and_undo(app):
     assert html.count('data-c=1') == 2 and "data-a='retry'>" in html and 'Tap again to confirm' in html
 
 
-def test_the_post_refuses_a_form_and_an_unauthenticated_call(env, app):  # noqa: F811
+def test_only_the_admins_login_opens_the_page_or_decides(app, monkeypatch):
     open_item(app)
-    c = client()  # a peer that is not loopback
-    assert c.get('/needs-you').status_code == 403
-    assert c.post('/needs-you/decide', json={'key': 'promote:a1', 'action': 'leave'}).status_code == 403
-    form = c.post('/needs-you/decide', data={'key': 'promote:a1', 'action': 'leave'}, headers=BEARER)
-    assert form.status_code == 415 and state(app)['promote:a1']['state'] == 'open'
-    # even from loopback (where a GET report needs no credential) a decision needs JSON and a credential
-    lo = aw.app.test_client()
-    assert lo.post('/needs-you/decide', json={'key': 'promote:a1', 'action': 'leave'}).status_code == 403
-    assert app.get('/needs-you', headers=BEARER).status_code == 200
-    r = app.post('/needs-you/decide', json={'key': 'promote:a1', 'action': 'leave'}, headers=BEARER)
-    assert r.status_code == 200, (r.get_data(as_text=True), state(app)['promote:a1']['state'])
+    tap = {'key': 'promote:a1', 'action': 'leave'}
+    for mode in ('log', 'enforce'):  # `log` lets every request through the app's own gate
+        monkeypatch.setenv('APP_AUTH_MODE', mode)
+        for c in (client(), aw.app.test_client()):  # from outside, and from loopback
+            for headers in ({}, BEARER, {'Cf-Access-Jwt-Assertion': make_jwt()},  # nobody, a machine, a friend
+                            {'Cf-Access-Authenticated-User-Email': ADMIN}):
+                assert c.get('/needs-you', headers=headers).status_code == 403
+                assert c.post('/needs-you/decide', json=tap, headers=headers).status_code == 403
+        form = app.post('/needs-you/decide', data=tap)
+        assert form.status_code == 415 and state(app)['promote:a1']['state'] == 'open'
+        assert app.get('/needs-you').status_code == 200
+    assert app.post('/needs-you/decide', json=tap).status_code == 200
+
+
+def test_a_notice_that_needs_nobody_never_reaches_a_phone(monkeypatch):
+    monkeypatch.setattr(aw, 'PUSHOVER_TOKEN', 't')
+    monkeypatch.setattr(aw, 'PUSHOVER_USER', 'u')
+    sent = []
+    monkeypatch.setattr(aw.requests, 'post', lambda *a, **k: sent.append(k['data']['title']) or type('R', (), {'ok': True})())
+    assert aw.send_pushover('Tracker failing', 'some title') is False and sent == []
+    assert aw.push_person('Plex needs you', 'a file swap is stuck') is True and sent == ['Plex needs you']

@@ -14,7 +14,7 @@ import requests
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify
 
-from media_share import share_bp, init_db as init_share_db
+from media_share import _require_admin, share_bp, init_db as init_share_db
 import app_auth
 import episode_retention
 import rar_extract
@@ -4562,6 +4562,12 @@ def log_alert_reach():
 
 
 def send_pushover(title, message, url=None):
+    """A notice that needs nobody: the log only. A phone gets only what needs a person (push_person)."""
+    log.info(f'[pushover] not pushed: {title} — {message[:80]}')
+    return False
+
+
+def push_person(title, message, url=None):
     """Fire a Pushover notification. No-op if credentials aren't set. True when Pushover took it."""
     if not push_configured():
         log.info(f'[pushover] skip (no creds): {title} — {message[:80]}')
@@ -13843,18 +13849,24 @@ def tiering_alert_route():
         return jsonify({'ok': True, 'pushed': False}), 200
     # the operator's test goes to a third party: the failure's type only, never its text (paths, titles)
     push_why = _tiering_alert_type_only(why)
-    pushed = send_pushover(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
+    pushed = push_person(f'plex tiering: {kind}', f'{kind} id={ident}' + (f' ({push_why})' if push_why else ''))
     return jsonify({'ok': True, 'pushed': bool(pushed)}), 200
 
 
 @app.route('/needs-you', methods=['GET'])
 def needs_you_page():
+    _, err = _require_admin()  # friends can sign in to this app too, and APP_AUTH_MODE may only log
+    if err:
+        return err
     # never inside another site's frame: a hidden one could catch the taps
     return needs_you.page(NEEDS_YOU_STATE), 200, {'X-Frame-Options': 'DENY'}
 
 
 @app.route('/needs-you/decide', methods=['POST'])  # in app_auth.ACTION_ROUTES: JSON only
 def needs_you_decide():
+    _, err = _require_admin()
+    if err:
+        return err
     body = request.get_json(silent=True) if request.is_json else None
     if not isinstance(body, dict) or not needs_you.decide(NEEDS_YOU_STATE, body.get('key'), body.get('action'), time.time()):
         return jsonify({'ok': False, 'error': 'no such open item or action'}), 409
@@ -13880,7 +13892,7 @@ def needs_you_scheduler():
     while True:
         time.sleep(60)
         try:
-            needs_you.tick(NEEDS_YOU_STATE, time.time(), send_pushover, os.environ.get('NEEDS_YOU_URL', ''))
+            needs_you.tick(NEEDS_YOU_STATE, time.time(), push_person, os.environ.get('NEEDS_YOU_URL', ''))
         except Exception as e:
             log.warning(f'[needs-you] {type(e).__name__}')
 
