@@ -3110,6 +3110,14 @@ class Runner:
                 # the stub that this row's own link, now at another path, still serves.
                 self._once("l_shuffle", row["id"], other=other)
                 continue
+            near = self._own_link_near(row, ext)
+            if near:
+                # the row's own link sits under another name in L's folder (a rename moved it and put
+                # another file at its old name): the stub still serves it, so this is not "L replaced"
+                # (the orphan cleanup would free that stub). lib_path follows the link, else someone looks.
+                if not self._l_moved(db, row, {"paths": [near]}):
+                    self._once("l_shuffle", row["id"])
+                continue
             if not self.cfg.apply:
                 log.warning("dry run: would mark %s failed, L replaced (%s)", row["id"], disk)
                 continue
@@ -3142,7 +3150,26 @@ class Runner:
                 continue  # not a symlink (a regular file, or gone)
             if os.path.basename(got) == f"{row['id']}{ext}":
                 return True
-        return False
+        return self._own_link_near(row, ext) is not None
+
+    def _own_link_near(self, row, ext):
+        """The share path of a symlink into tierfs for this id (by name, as reconcile does) under
+        another name in L's folder, on any disk; else None. A rename that moved the row's link and
+        put another file at its old name leaves this: the stub is still what that link plays."""
+        lib, want = row.get("lib_path") or "", f"{row['id']}{ext}"
+        for disk in self._disk_candidates(row):
+            folder = os.path.dirname(disk)
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                continue
+            for n in names:
+                try:
+                    if n != os.path.basename(disk) and os.path.basename(os.readlink(os.path.join(folder, n))) == want:
+                        return os.path.join(os.path.dirname(lib), n)
+                except OSError:
+                    continue  # not a symlink
+        return None
 
     def _dead_successor_ok(self, db, row):
         """None when the row's lib_path is not a retired one (substitute.py renames the old row's
