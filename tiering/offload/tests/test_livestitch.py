@@ -2627,7 +2627,7 @@ def test_with_cpu_encodes_off_a_gpu_failure_does_not_fall_back_to_the_cpu(monkey
     r.__dict__.update(
         _stop=threading.Event(), _cv=threading.Condition(), _local=set(), _want=None, _enc=None, _err=None,
         _thread=None, id="abcdefgh", _on_error=errs.append, _first_source=lambda: None, failures=[], _bad_enc=set(),
-        _on_hold=None, _held_told=False, _src=None, _src_remote=None, stub="x",
+        _on_hold=None, _src=None, _src_remote=None, stub="x",
         _jobs=[{"state": "wait", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}])
 
     def one(job):
@@ -3131,9 +3131,8 @@ def test_a_file_with_a_piece_built_keeps_its_encoder_and_the_stretch_holds(stub,
     assert r._enc is None and job["holds"] == 1  # looked at again, never the CPU
 
 
-def test_a_held_stretch_is_told_once_after_the_alert_time_and_the_error_stands_only_after_the_limit(stub, monkeypatch):
+def test_a_held_stretch_is_told_at_its_first_hold_once_per_hold_and_the_error_stands_only_after_the_limit(stub, monkeypatch):
     monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
-    monkeypatch.setattr(ls, "MACHINE_ALERT_S", 0.0)
     monkeypatch.setattr(ls, "GIVE_UP_S", 0.3)
     told = []
     r = _rescue(stub, [])
@@ -3141,10 +3140,16 @@ def test_a_held_stretch_is_told_once_after_the_alert_time_and_the_error_stands_o
     job = {"state": "planning", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
     r._jobs = [job]
     e = ls._NoGpu("no GPU encoder opens")
+    r._machine(job, e)
+    assert len(told) == 1  # at the first hold: the viewer is stuck at the stretch from then on
     with pytest.raises(ls._NoGpu):
         while True:
             r._machine(job, e)
     assert len(told) == 1 and job["holds"] >= 2
+    job.pop("held_since")
+    job["holds"] = 0  # as when a piece is written: the stretch moved, so the next hold is a new one
+    r._machine(job, e)
+    assert len(told) == 2
 
 
 def test_when_no_release_is_left_the_releases_tried_are_asked_again_after_a_pause(stub, monkeypatch):
