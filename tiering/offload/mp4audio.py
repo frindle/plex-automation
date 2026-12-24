@@ -491,7 +491,7 @@ def provable(info, sizes) -> bool:
         return bool(sizes) and av._mp2_fits(info["first"], list(sizes))
     if info["key"] == "pcm":  # whole PCM frames, and samples big enough to be worth a hash record each
         return bool(sizes) and all(z % info["fb"] == 0 and z >= PCM_MIN for z in sizes)
-    if info["key"] == "ac3":  # one frame size: a 44.1 kHz track's padding pattern or a second bit rate is missed by the one encode, and no silence fits
+    if info["key"] == "ac3":  # one frame size: a 44.1 kHz track's padding pattern or a second bit rate is missed by the one encode, and only a silent frame would fill it
         return len(set(sizes)) == 1
     if info["key"] != "eac3":
         return True
