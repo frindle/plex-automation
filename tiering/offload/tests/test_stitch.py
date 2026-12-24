@@ -294,6 +294,23 @@ def test_encoder_lead_cancels_the_delay_a_container_states():
     assert st.enc_lead(dict(t, rate=44100.0), 0.0) == 256 / 44100
 
 
+def test_opus_encode_starts_a_frame_early_and_moves_back():
+    t = {"codec": "A_OPUS", "rate": 48000.0, "ch": 2}
+    assert st.enc_pad(t) == 0.02 and st.enc_lead(t, -0.007) == st.enc_lead(t, 0.0) == -0.02  # the same whatever the track states
+    assert st.enc_pad({"codec": "A_AC3", "rate": 48000.0, "ch": 2}) == 0.0
+
+
+def test_implicit_sbr_takes_its_output_rate_from_the_probe():
+    t = {"codec": "A_AAC", "rate": 24000.0, "ch": 2, "private": bytes([0x13, 0x10])}  # LC, 24 kHz, stereo: no extension
+    assert st.aac_core(t)[1] is None and st.fdk_profile(t) is None  # plain LC: it would decode 19 ms late under the SBR track
+    assert st.sbr_rate(t, {"profile": "HE-AAC", "sample_rate": "48000"}) == 48000.0
+    t["orate"] = 48000.0
+    assert st.fdk_profile(t) == 5 and st.sbr_rate(t, {"profile": "HE-AAC", "sample_rate": "48000"}) is None
+    t2 = dict(t, orate=None)
+    assert st.sbr_rate(t2, {"profile": "LC", "sample_rate": "24000"}) is None and st.sbr_rate(t2, None) is None
+    assert st.sbr_rate(t2, {"profile": "HE-AAC", "sample_rate": "x"}) is None
+
+
 def test_parse_tracks_reads_the_bit_depth(tmp_path):
     p = str(tmp_path / "pcm.mkv")
     make_mkv(p, tracks_body=_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=24))

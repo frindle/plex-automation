@@ -4066,6 +4066,17 @@ def aac_core(t):
     return (a[1] if a else rate), sbr
 
 
+def sbr_rate(t, prof):
+    """the SBR output rate of AAC track t when its header states only the core rate (implicit SBR: the AudioSpecificConfig
+    has no extension, and only the probe, from `prof` its ffprobe stream, knows the decoded rate), else None"""
+    core, out = aac_core(t)
+    try:
+        rate = int((prof or {}).get("sample_rate") or 0)
+    except ValueError:
+        return None
+    return float(rate) if canon(t["codec"]) == "A_AAC" and not out and "HE-AAC" in str((prof or {}).get("profile")) and rate > core else None
+
+
 def fixed_kbps(t):
     """the bitrates (kbit/s) this audio track's encoder takes, or None when any rate goes"""
     if t["codec"] in ("A_MPEG/L2", "A_MPEG/L3") and 0 < t.get("rate", 0) < 32000:
@@ -4167,7 +4178,14 @@ def enc_lead(t, so):
     """seconds the donor seek of an encode for audio track t moves on, so its sound lands where the original's does: the
     encoder's own delay, less what `so` (the original's negative container start, which muxers write as the delay
     of the track's own encode) already moved it"""
-    return ENC_DELAY.get(audio_enc(t), 0) / enc_rate(t) + min(so, 0.0)
+    return -enc_pad(t) if enc_pad(t) else ENC_DELAY.get(audio_enc(t), 0) / enc_rate(t) + min(so, 0.0)
+
+
+def enc_pad(t):
+    """seconds an Opus encode is started early and its packets moved back by: ffmpeg's first packet of an encode starts a
+    little after its time 0 and the 20 ms packet before it is not written, which left a hole and lost a packet at seam A.
+    The encoder's own 6.5 ms then falls where the content has to move to, so nothing else is added"""
+    return ENC_FRAME["libopus"] / 48000 if audio_enc(t) == "libopus" else 0.0
 
 
 def flac_block(t):
@@ -5811,6 +5829,9 @@ def plan(a, rep, work):
         for s, t in zip([x for x in ostreams if x.get("codec_type") == okind[ty]], [x for x in otr if x["type"] == ty]):
             oprof[t["number"]] = s
     ovs = oprof.get(vtn, {})
+    for t in otr:  # implicit HE-AAC is encoded as HE-AAC too (a plain AAC stretch decodes at the core rate, 19 ms late, under it)
+        if t["type"] == 2 and (r := sbr_rate(t, oprof.get(t["number"]))):
+            t["orate"] = r
     if lost:
         stats, ovid, lay = lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap_s, rep)
         if truth:
@@ -6196,7 +6217,8 @@ def plan(a, rep, work):
         timed(aux_cmd(t, idx, ss, dur) + ["-f", "matroska", out])
         m2, pk = read_stream(out)
         tn = sorted(x["number"] for x in m2.tracks.values())[0]
-        return ([(ts_, data, du) for tr, ts_, _k, data, du in pk if tr == tn],
+        pad = enc_pad(t) if t["type"] == 2 else 0.0
+        return ([(ts_ - pad, data, du) for tr, ts_, _k, data, du in pk if tr == tn and ts_ - pad >= -0.002],
                 canon(t["codec"]) == "A_AAC" and any(x["private"] != t["private"] for x in m2.tracks.values()))
 
     aud_drop = {}  # HE-AAC track -> (ticks of the original's frames after B that the encode takes over, file position where the last ends)
