@@ -120,6 +120,7 @@ PAGE_SWAP_RETRY = 120.0  # a page-open swap that waited for a viewer is tried ag
 PAGE_SWAP_RETRY_MAX = 900.0  # ... each further wait twice as long, up to this
 SWAP_LOOK_AGAIN_S = 60.0  # a loss decided longer ago than this is looked at once more right before its swap
 PAGE_SWAP_WAIT = 6 * 3600.0  # ... and goes to the re-download flow after this long
+PAGE_WAIT_KEY = "page_wait:"  # kv prefix: one parked page-open swap per row
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
 MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker checked at most this often
@@ -1337,7 +1338,7 @@ class Runner:
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
         self.replacing: set = set()  # ids a background replace is working on
         self.night_swaps: set = set()  # ids a check swaps for a backup (running or waiting for a viewer): no promote meanwhile
-        # id -> {lr, info, why, until, next, pause, busy}: a page-open swap that waits for the viewer to leave (kv page_wait)
+        # id -> {lr, info, why, until, next, pause, busy}: a page-open swap that waits for the viewer to leave (kv page_wait:<id>)
         self.page_wait: dict = {}
         self.stitching: set = set()  # ids a stitched-file follow-up is working on
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
@@ -1663,10 +1664,17 @@ class Runner:
         with self.mu:
             self.want_last = {**{str(k): float(v) for k, v in saved.items()}, **self.want_last}
         self.flagged = set(self._kv_get(db, "flagged", []))
+        try:
+            ls = getattr(self.state, "kv_list", None)
+            parked = ls(db, PAGE_WAIT_KEY) if ls else {}
+        except Exception as e:  # noqa: BLE001  # still in kv: the next start reads them
+            log.error("kv read %s failed: %s", PAGE_WAIT_KEY, type(e).__name__)
+            parked = {}
         with self.mu:  # a parked page-open swap goes on after a restart, at its stored turn
-            for id, w in (self._kv_get(db, "page_wait", {}) or {}).items():
-                self.page_wait[str(id)] = {**w, "busy": False}
-                self.night_swaps.add(str(id))
+            for id, w in parked.items():
+                if id not in self.night_swaps:  # a page open came before this first pass: its swap is newer
+                    self.page_wait[id] = {**w, "busy": False}
+                    self.night_swaps.add(id)
         self.restore_miss = {str(k): float(v) for k, v in (self._kv_get(db, "restore_miss", {}) or {}).items()}
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
@@ -2102,11 +2110,11 @@ class Runner:
             with self.mu:
                 if not parked:
                     self.night_swaps.discard(id)
-                    was = self.page_wait.pop(id, None)
+                    self.page_wait.pop(id, None)
                 elif id in self.page_wait:
                     self.page_wait[id]["busy"] = False
-            if not parked and was is not None:
-                self._page_wait_save(self._open())
+            if not parked:
+                self._page_wait_save(self._open(), id)
 
     def _still_lost(self, lr) -> bool:
         """The second look right before a swap: the pieces the check found on no copy (`lr["ids"]`, at
@@ -2131,10 +2139,20 @@ class Runner:
         self.state.log_event(self._open(), lr["id"], "articles_back", {"articles": len(ids)})
         return False
 
-    def _page_wait_save(self, db):
+    def _page_wait_save(self, db, id):
+        """One kv key per row: a page open before the first pass, or another swap's thread, cannot write
+        over the other rows' records."""
         with self.mu:
-            snap = {id: {k: v for k, v in w.items() if k != "busy"} for id, w in self.page_wait.items()}
-        self._kv_set(db, "page_wait", snap)
+            w = {k: v for k, v in self.page_wait.get(id, {}).items() if k != "busy"}
+        if w:
+            self._kv_set(db, PAGE_WAIT_KEY + id, w)
+            return
+        f = getattr(self.state, "kv_del", None)
+        try:
+            if f is not None and self.cfg.apply:
+                f(db, PAGE_WAIT_KEY + id)
+        except Exception as e:  # noqa: BLE001  # read again after a restart, where the row's state ends it
+            log.error("kv delete %s failed: %s", PAGE_WAIT_KEY, type(e).__name__)
 
     def _page_park(self, db, lr, info, why):
         """A page-open swap waits for the viewer to leave: tried again after PAGE_SWAP_RETRY, then after
@@ -2145,7 +2163,7 @@ class Runner:
             w = self.page_wait.setdefault(lr["id"], {"lr": lr, "info": info, "why": why,
                                                      "until": now + PAGE_SWAP_WAIT, "pause": PAGE_SWAP_RETRY})
             self._page_later(w, now)
-        self._page_wait_save(db)
+        self._page_wait_save(db, lr["id"])
 
     @staticmethod
     def _page_later(w, now):
@@ -2168,18 +2186,18 @@ class Runner:
                 with self.mu:
                     self.page_wait.pop(id, None)
                     self.night_swaps.discard(id)
-                self._page_wait_save(db)
+                self._page_wait_save(db, id)
                 if row is not None and row["state"] == "offloaded":
                     self._hand_lost(db, [w["lr"]], w["info"])
                 continue
             if self._someone_watching(row, now):
                 with self.mu:
                     self._page_later(w, now)
-                self._page_wait_save(db)
+                self._page_wait_save(db, id)
                 continue
+            self.state.kv_del(db, f"substitute_defer:{id}")  # before busy: a fault here must not park it for good
             with self.mu:
                 w["busy"] = True
-            self.state.kv_del(db, f"substitute_defer:{id}")
             self._spawn(lambda w=w: self._swap_lost(w["lr"], w["info"], w["why"], True))
 
     def _lost_pass(self, db, now):
