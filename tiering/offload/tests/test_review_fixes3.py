@@ -54,7 +54,7 @@ def test_E_last_stat_ok_ts_alert_on_real_state(tmp_path):
     e, db = _real(tmp_path, ["Alpha", "Bravo", "Charlie"])
     ids = {r["title"]: r["id"] for r in st.list_files(db)}
     st.update_if(db, ids["Alpha"], "offloaded", last_stat_ok_ts=DAY15 - 86400)
-    st.update_if(db, ids["Bravo"], "offloaded", last_stat_ok_ts=DAY15 - 20 * 86400)
+    st.update_if(db, ids["Bravo"], "offloaded", last_stat_ok_ts=DAY15 - 50 * 86400)
     st.update_if(db, ids["Charlie"], "offloaded", last_stat_ok_ts=None)
     try:
         e.prim.refuse_auth = True
@@ -150,7 +150,7 @@ def test_E_weekly_live_nzb_path2_costs_no_search_and_no_grab(tmp_path):
         e.sec.ids.add(f"alt-{r['title']}@t")
         st.kv_set(db, f"backups_next:{r['id']}", DAY15 + 10 ** 6)  # no top-up tonight (test_backups)
     try:
-        assert _weekly(e, db, monthly=False) == []
+        assert _weekly(e, db) == []
         assert e.nz.queries == [] and e.nz.gets == [], (e.nz.queries, e.nz.gets)
     finally:
         e.close()
@@ -278,7 +278,7 @@ def test_N4_weekly_reaccepts_the_dead_nzb_path2_it_just_found_dead(tmp_path):
                         "Alpha.2020.1080p.WEB-DL-ALT")
     st.update_if(db, row["id"], "offloaded", nzb_path2=n2)
     try:
-        flagged = _weekly(e, db, monthly=False)
+        flagged = _weekly(e, db)
     finally:
         e.close()
     after = st.get(db, row["id"])
@@ -343,7 +343,7 @@ def test_N6b_weekly_trusts_an_nzb_path2_that_is_the_same_upload(tmp_path):
     row = st.list_files(db)[0]
     st.update_if(db, row["id"], "offloaded", nzb_path2=row["nzb_path"])  # e.g. the old release's alt
     try:
-        _weekly(e, db, monthly=False)
+        _weekly(e, db)
     finally:
         e.close()
     after = st.get(db, row["id"])
@@ -359,7 +359,7 @@ def test_N7_weekly_stops_asking_an_indexer_that_keeps_failing(tmp_path):
     e, db = _real(tmp_path, names)  # no nzb_path2 stored: every row searches
     e.nz.fail = True  # e.g. HTTP 500 / request limit reached
     try:
-        _weekly(e, db, monthly=False)
+        _weekly(e, db)
         print("searches sent to a failing indexer:", len(e.nz.queries), "for", len(names), "rows")
         assert len(e.nz.queries) <= 3, f"{len(e.nz.queries)} searches to an indexer that keeps failing"
     finally:
@@ -371,7 +371,7 @@ def test_N7b_search_budget_caps_searches_and_the_rest_is_unchecked(tmp_path):
     e, db = _real(tmp_path, names)
     e.indexers = nz.NewznabClient([nz.Indexer("one", e.nz.url, "nzkey")], search_budget=5)
     try:
-        flagged = _weekly(e, db, monthly=False)
+        flagged = _weekly(e, db)
         assert len(e.nz.queries) == 5, len(e.nz.queries)
         assert flagged == [], "a spent budget must never promote"
     finally:

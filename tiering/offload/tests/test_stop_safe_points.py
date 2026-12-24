@@ -158,7 +158,7 @@ def test_a_stop_in_the_qualify_hash_is_not_a_strike_and_a_rerun_passes(tmp_path)
 def test_a_stop_leaves_no_stale_alert_for_rows_it_did_not_reach(tmp_path):
     we = tw.Env(tmp_path, ["A", "B", "C"])
     for r in we.state.rows.values():
-        r["last_stat_ok_ts"] = tw.DAY15 - 10 * 86400  # stale: an unreached row would alert
+        r["last_stat_ok_ts"] = tw.DAY15 - 60 * 86400  # stale: an unreached row would alert
     n, alerts = [], []
 
     def stop():
@@ -210,34 +210,6 @@ def test_a_stop_ends_the_weekly_check_like_a_spent_budget(tmp_path):
     summary = {}
     we.run(summary=summary)
     assert summary["finished"] is True and summary["unreached"] == []
-
-
-def test_a_stop_inside_the_weekly_full_read_leaves_the_rotation_where_it_was(tmp_path):
-    we = tw.rotation_env(tmp_path, 4)
-    try:
-        good = {r["remote_path"]: r["sha256"] for r in we.state.rows.values()}
-
-        flag = []
-
-        class Rd(tw.SpyReader):
-            def __init__(self, good, halt):
-                super().__init__(good)
-                self.halt = halt
-
-            def sha256_full(self, path, stop=None):
-                if self.halt:
-                    flag.append(1)  # the stop arrives while the read is in progress
-                if self.halt and stop():
-                    raise am.ReadStopped()
-                return super().sha256_full(path)
-        att = str(tmp_path / "att.json")
-        out = we.run(reader=Rd(good, True), now=tw.DAY3, attempts_path=att, stop=lambda: bool(flag))
-        assert not any(r.get("failed") for r in out)
-        rd = Rd(good, False)
-        we.run(reader=rd, now=tw.DAY3 + 60, attempts_path=att)
-        assert rd.calls == ["/N03.mkv"]  # the stopped row is read next, not skipped for the rotation
-    finally:
-        we.close()
 
 
 def test_a_stopped_promote_costs_no_backoff_and_no_alert(rw):  # noqa: F811

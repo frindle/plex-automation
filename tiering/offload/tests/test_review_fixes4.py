@@ -54,7 +54,7 @@ def _weekly(e, db, wrap_p=None, **kw):
     try:
         return weekly.run_weekly(db, stat_primary=p, stat_secondary=s, indexers=e.indexers,
                                  report_path=e.report, state=st, now=kw.pop("now", DAY15),
-                                 monthly=False, **kw)
+                                 **kw)
     finally:
         p.close()
         s.close()

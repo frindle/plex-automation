@@ -157,7 +157,7 @@ def test_nightly_tops_up_a_short_list_from_the_old_nzb_path2_alone(tmp_path):
         rec = e.state.kv[f"backups:{rid}"]
         assert row["nzb_path2"] == n2 and rec["list"][0]["nzb"] == n2  # nzb_path2 stays the first entry
         assert len(rec["list"]) == 2 and all(x["hash"] for x in rec["list"])
-        assert e.indexers.grabs <= wbk.FILL_GRABS
+        assert e.indexers.grabs <= wbk.fill_caps(wbk.DEFAULT_DAY)[1]
         assert (rid, "backup_added", {"count": 1, "list": 2}) in e.state.events
     finally:
         e.close()

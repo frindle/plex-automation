@@ -32,7 +32,7 @@ import time
 import traceback
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
@@ -1687,7 +1687,6 @@ class Runner:
             fn = self.deps.weekly
             summary: dict = {}
             kw: dict = {}
-            month = datetime.fromtimestamp(started, timezone.utc).strftime("%Y-%m")
             if _accepts(fn, "budget_s"):
                 kw["budget_s"] = self.cfg.check_max_h * 3600.0
             if _accepts(fn, "summary"):
@@ -1698,9 +1697,6 @@ class Runner:
                 kw["on_trouble"] = self._check_trouble
             if _accepts(fn, "stop"):
                 kw["stop"] = self.stop.is_set
-            if _accepts(fn, "monthly"):  # the full read sample: once in the first week of a month
-                first_week = datetime.fromtimestamp(started, timezone.utc).day <= 7
-                kw["monthly"] = first_week and self._kv_get(db, "full_read_month") != month
             with self.check_mu:
                 fn(db, **kw)
             if self.stop.is_set() and summary.get("finished") is False:
@@ -1711,8 +1707,6 @@ class Runner:
             # the start time, not the end: a long run must not push every night later
             self.weekly_last = started
             self._kv_set(db, "weekly_last_ts", started)
-            if kw.get("monthly") and summary.get("finished", True):
-                self._kv_set(db, "full_read_month", month)
             self._kv_set(db, "weekly_cursor", {"ts": started, "finished": summary.get("finished", True),
                                                "unreached": len(summary.get("unreached") or [])})
             if summary.get("finished") is False:
@@ -1772,7 +1766,7 @@ class Runner:
             return False
         try:
             log.info("play-screen open: checking %d offloaded row(s) now", len(ids))
-            self.deps.weekly(db, only=ids, monthly=False,
+            self.deps.weekly(db, only=ids,
                              lost_hook=lambda lost, info: self._on_lost(db, lost, info))
         finally:
             self.check_mu.release()

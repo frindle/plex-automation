@@ -33,11 +33,12 @@ log = logging.getLogger("tiering.lostcheck")
 
 
 def failed_offset(state, db, row):
-    """The offset of the chunk the last failed promote stopped on (its ``failed`` event), or
-    the first byte of the middle when there is none (a read error names no chunk)."""
+    """The offset of the chunk the last failed promote stopped on (its ``failed`` event) or the
+    nightly read-back found wrong (``readback_wrong``), or the first byte of the middle when there
+    is none (a read error names no chunk)."""
     try:
         for ev in reversed(state.events(db, row["id"])):
-            if ev.get("kind") == "failed" and isinstance(ev.get("detail"), dict) \
+            if ev.get("kind") in ("failed", "readback_wrong") and isinstance(ev.get("detail"), dict) \
                     and ev["detail"].get("offset") is not None:
                 return int(ev["detail"]["offset"])
     except Exception:  # noqa: BLE001

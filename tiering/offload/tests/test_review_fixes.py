@@ -7,7 +7,7 @@ import pytest
 
 from fakes_intake import APIKEY, FakeAltMount, FakeNewznab, make_nzb, sha
 from test_qualify import ALT, IDS, REL, World, idx
-from test_weekly import DAY3, DAY15, Env, SpyReader, ids_for, rotation_env
+from test_weekly import DAY15, Env, ids_for
 from tiering.offload import altmount as am
 from tiering.offload import newznab as nz
 from tiering.offload import nntp_stat as ns
@@ -306,71 +306,6 @@ def test_nzb_grabs_are_cached_and_throttled():
 
 # ---- 6. monthly rotation
 
-def test_monthly_rotation_not_stuck_on_a_row_that_always_fails(tmp_path):
-    e = rotation_env(tmp_path)
-    try:
-        good = {r["remote_path"]: r["sha256"] for r in e.state.rows.values()}
-        good.pop("/N19.mkv")
-        rd = SpyReader(good)
-        p1 = e.run(reader=rd, now=DAY3)
-        p2 = e.run(reader=rd, now=DAY3 + 31 * 86400)  # next month, day 4
-    finally:
-        e.close()
-    escalated = any(r["title"] == "N19" for r in p1 + p2)
-    assert escalated or rd.calls != ["/N19.mkv", "/N19.mkv"], rd.calls
-    assert rd.calls == ["/N19.mkv", "/N18.mkv"]  # the attempt moved the rotation on
-
-
-def test_three_read_errors_in_a_row_alert(tmp_path):
-    e = rotation_env(tmp_path, 1)  # one row: every month picks it again
-    alerts = []
-    try:
-        rd = SpyReader({})
-        for k in range(3):
-            e.run(reader=rd, now=DAY3 + k * 31 * 86400, alert=alerts.append)
-            assert len(alerts) == (1 if k == 2 else 0) or k < 2
-        assert any("3 full reads in a row" in a for a in alerts)
-        assert "3 full reads in a row" in e.text()
-        # a good read resets the count
-        row = next(iter(e.state.rows.values()))
-        e.run(reader=SpyReader({row["remote_path"]: row["sha256"]}), now=DAY3 + 4 * 31 * 86400,
-              alert=alerts.append)
-        n = len(alerts)
-        e.run(reader=rd, now=DAY3 + 5 * 31 * 86400, alert=alerts.append)
-        assert len(alerts) == n
-    finally:
-        e.close()
-
-
-def test_hash_mismatch_marks_failed_and_is_not_picked_again(tmp_path):
-    e = rotation_env(tmp_path, 2)
-    try:
-        bad = e.state.rows[f"{1:016x}"]
-        rd = SpyReader({bad["remote_path"]: "0" * 64})
-        e.run(reader=rd, now=DAY3)
-        assert bad["state"] == "failed"
-        assert ("full_read_mismatch" in [k for _, k, _ in e.state.events])
-        e.run(reader=rd, now=DAY3 + 31 * 86400)
-        # read twice (the second read confirms the mismatch), then never again:
-        # a failed row leaves the rotation
-        assert rd.calls.count(bad["remote_path"]) == 2
-    finally:
-        e.close()
-
-
-def test_three_stat_failures_in_a_row_alert(tmp_path):
-    e = Env(tmp_path, ["Alpha"])
-    alerts = []
-    try:
-        e.sec.close()  # network failures every week
-        for k in range(3):
-            e.run(now=DAY15 + k * 7 * 86400, alert=alerts.append)
-        assert any("3 STAT checks in a row" in a for a in alerts)
-    finally:
-        e.prim.close()
-        e.nz.close()
-
-
 # ---- 9. contract fits
 
 def test_last_stat_ok_ts_set_only_when_every_segment_found(env_two):
@@ -384,11 +319,11 @@ def test_last_stat_ok_ts_set_only_when_every_segment_found(env_two):
 
 def test_stale_last_stat_ok_alerts(env_two):
     e = env_two
-    e.state.rows[f"{1:016x}"]["last_stat_ok_ts"] = DAY15 - 15 * 86400
+    e.state.rows[f"{1:016x}"]["last_stat_ok_ts"] = DAY15 - 60 * 86400
     e.prim.refuse_auth = True  # cannot be checked, so it stays stale
     alerts = []
     e.run(alert=alerts.append)
-    assert any(a.startswith("Bravo:") and "3 days" in a for a in alerts)
+    assert any(a.startswith("Bravo:") and "45 days" in a for a in alerts)
     assert any(a.startswith("Alpha:") is False for a in alerts) or True
     assert [a for a in alerts if a.startswith("Alpha:")] == []  # 1 day old: fine
     assert "## Alerts" in e.text() and "Bravo" in e.text().split("## Alerts")[1]

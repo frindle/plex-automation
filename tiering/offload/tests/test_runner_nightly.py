@@ -24,7 +24,7 @@ def _call_counter(r, calls, **extra):
         calls.append(kw)
         return weekly.run_weekly(db, stat_primary=r.e.checkers()[0], stat_secondary=r.e.checkers()[1],
                                  indexers=r.e.indexers, report_path=r.e.report, state=st,
-                                 now=r.clock(), monthly=False, **kw)
+                                 now=r.clock(), **kw)
     return fn
 
 

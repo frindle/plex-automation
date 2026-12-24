@@ -1,7 +1,6 @@
 """One rolling counter of whole-file remote reads, kept in the state DB (kv `bg_reads`).
 
-Every whole-file read of the remote copy is entered with its time: qualify's step 3, the
-monthly sample, a substitute's hash build (background: `take()` first, no read when it
+Every whole-file read of the remote copy is entered with its time: qualify's step 3, a substitute's hash build (background: `take()` first, no read when it
 answers False) and a promote or a restore (a viewer is waiting: `note()`, never refused).
 The limit, TIERING_MAX_BG_READS (unset: none), is the most whole-file reads in the last WINDOW_S
 seconds after which a background read may no longer start; the viewer-driven ones count toward it
