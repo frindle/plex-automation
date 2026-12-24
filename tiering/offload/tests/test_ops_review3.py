@@ -136,6 +136,17 @@ def test_L2_short_remote_fails_after_three_attempts_at_same_offset(tmp_path):
     assert os.path.islink(env.lib) and os.path.exists(env.lib)  # L still resolves
 
 
+def test_L2_streak_is_kept_over_an_event_that_says_nothing_about_the_remote(tmp_path):
+    env = Env(tmp_path)
+    assert env.offload().ok
+    trunc = FakeReader(env.data[:14 * MIB])
+    for _ in (1, 2):
+        assert env.promote(trunc).state == "promoting"
+        st.log_event(env.db, ID, "register_unlisted", {})  # once a night for a row the arrs no longer list
+    assert env.promote(trunc).state == "failed"
+    assert "promote_short_remote" in [e["kind"] for e in st.events(env.db, ID)]
+
+
 def test_L2_streak_is_broken_by_other_trouble_or_other_offset(tmp_path):
     env = Env(tmp_path)
     assert env.offload().ok
