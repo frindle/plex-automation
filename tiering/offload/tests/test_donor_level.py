@@ -164,7 +164,10 @@ def test_flac_encode_keeps_the_tracks_bit_depth():
     assert sx.flac_bits({"private": b"fLaC" + si}) == 24 and sx.flac_bits({"private": None}) == 16
     assert sx.flac_bits({"bits": 16, "private": b"fLaC" + si}) == 16
     t = {"codec": "A_FLAC", "ch": 2, "rate": 48000, "private": b"fLaC" + si}
-    assert sx.enc_opts(t)[0][-2:] == ["-bits_per_raw_sample", "24"]  # -strict -2 would write 32-bit frames
+    assert sx.enc_opts(t)[0][:4] == ["-sample_fmt", "s32", "-bits_per_raw_sample", "24"]  # -strict -2 would write 32-bit frames
+    # a frame longer than the STREAMINFO's largest block stops the decoder: the encoder's 4608 at 48 kHz against 4096
+    assert sx.flac_block(t) == 4096 and sx.enc_opts(t)[0][-2:] == ["-frame_size", "4096"]
+    assert sx.flac_block({"private": None}) == 0 and "-frame_size" not in sx.enc_opts(dict(t, private=None, bits=16))[0]
     assert sx.enc_opts(dict(t, private=None, bits=16))[0] == ["-sample_fmt", "s16"]
 
 

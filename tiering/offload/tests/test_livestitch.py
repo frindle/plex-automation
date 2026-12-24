@@ -235,13 +235,16 @@ def _fill(env):
     return open(os.path.join(str(env.root / "manifests"), f"{ID}.fill")).read()
 
 
-def test_a_rebuild_that_gives_up_after_writing_resets_the_fill_file_at_its_dead_chunk(env):
+def test_a_rebuild_that_gives_up_after_writing_keeps_the_chunks_fetched_and_fails_at_its_dead_chunk(env):
     row = st.get(env.db, ID)
     dead = row["head_len"] + 4 * MIB  # chunk 1: not where the remote part starts
     fake = FakeRescue(err=True)
     r = env.promote(FakeReader(env.data, corrupt_at=dead + 10), urgent=lambda: True, rescue=fake)
     assert not r.ok and r.state == "failed" and fake.abandoned and fake.taken == 1
-    assert _fill(env) == f"failed {dead}\n"  # no chunk listed before stands
+    lines = _fill(env).split("\n")[:-1]
+    # what was fetched stays listed (the next promote does not read it again); the dead chunk does not
+    assert lines[-1] == f"failed {dead}" and str(dead) not in lines[:-1]
+    assert set(lines[:-1]) <= {str(row["head_len"] + k * 4 * MIB) for k in range(12)}
 
 
 def test_a_rebuild_that_gives_up_with_nothing_written_only_fails_its_dead_chunk(env):
@@ -261,7 +264,8 @@ def test_a_rebuild_that_fails_after_its_last_chunk_was_listed_fails_the_file_as_
     r = env.promote(reader, urgent=lambda: True, rescue=fake)
     assert not r.ok and r.state == "failed" and fake.abandoned and fake.wrote
     assert r.reason == ops.REASON_CHUNK_MISMATCH
-    assert _fill(env) == f"failed {row['head_len']}\n"
+    lines = _fill(env).split("\n")[:-1]
+    assert lines[-1] == f"failed {row['head_len']}" and str(row["head_len"]) not in lines[:-1]  # the rebuilt chunk is not listed
 
 
 def test_nobody_watching_fails_as_before(env):
@@ -899,6 +903,8 @@ def test_with_hevc_live_gpu_4k_only_pictures_above_1440p_go_to_the_gpu(monkeypat
 def test_a_failed_encode_is_tried_again_until_no_release_is_left(stub, monkeypatch, enc, fails, ok):
     monkeypatch.setattr(ls, "GPU_WAIT_S", 0.01)
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "GIVE_UP_S", 0.5)
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
     n = [0]
 
     def build(S, c):
@@ -1450,8 +1456,10 @@ def test_a_piece_the_release_cannot_fit_is_built_from_the_next_and_the_first_pie
     assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
 
 
-def test_the_error_stands_only_once_every_release_was_tried(stub, monkeypatch):
+def test_the_error_stands_only_after_the_time_limit_not_a_count_of_releases(stub, monkeypatch):
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "GIVE_UP_S", 5.0)
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
     monkeypatch.setattr(ls, "GPU_TRIES", 1)
     picks, told = [], []
 
@@ -1461,9 +1469,8 @@ def test_the_error_stands_only_once_every_release_was_tried(stub, monkeypatch):
                   plan=_plan, build=build, on_error=told.append)
     _run(r)
     assert isinstance(r.error(), sx.ToolError) and told == [r.error()]
-    assert picks == [[], ["/r/other1.mkv"], ["/r/other1.mkv", "/r/other2.mkv"],
-                     ["/r/other1.mkv", "/r/other2.mkv", "/r/other3.mkv"]]
-    assert len(r.failures) == ls.MAX_RELEASES * (1 + len(ls.RETRY_PAUSES))
+    assert len(picks) > 4 and picks[:2] == [[], ["/r/other1.mkv"]]  # more than the old cap of releases
+    assert len(r.failures) <= ls.FAILURES_KEPT
     assert not ls.applied(stub.path, ID)
 
 
@@ -2553,6 +2560,7 @@ def test_with_cpu_encodes_off_one_failed_gpu_probe_does_not_end_the_rebuild(stub
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
     monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
     _hevc_layout(monkeypatch)
     real, looks, errs = ls.pick_encoder, [], []
@@ -2568,10 +2576,11 @@ def test_with_cpu_encodes_off_one_failed_gpu_probe_does_not_end_the_rebuild(stub
     assert r.report[0]["encoder"] == "hevc_nvenc"
 
 
-def test_with_cpu_encodes_off_a_gpu_that_never_opens_ends_the_rebuild_after_its_looks(stub, monkeypatch):
+def test_with_cpu_encodes_off_a_gpu_that_never_opens_ends_the_rebuild_after_the_time_limit(stub, monkeypatch):
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
-    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "GIVE_UP_S", 0.3)
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
     monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
     _hevc_layout(monkeypatch)
     real, looks, errs = ls.pick_encoder, [], []
@@ -2579,7 +2588,7 @@ def test_with_cpu_encodes_off_a_gpu_that_never_opens_ends_the_rebuild_after_its_
     r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker([]), plan=_plan, build=_build,
                   on_error=errs.append)
     _run(r)
-    assert len(looks) == ls.GPU_OPEN_TRIES and len(errs) == 1
+    assert len(looks) > 3 and len(errs) == 1
     assert isinstance(r.error(), ls.RescueError) and "TIERING_CPU_ENCODE" in str(r.error())
     assert open(stub.path, "rb").read() == stub.data  # nothing was patched
 
@@ -2605,15 +2614,18 @@ def test_a_failed_gpu_look_is_asked_again_sooner_than_a_good_one(monkeypatch):
 
 def test_with_cpu_encodes_off_a_gpu_failure_does_not_fall_back_to_the_cpu(monkeypatch):
     monkeypatch.setenv("TIERING_CPU_ENCODE", "0")
+    monkeypatch.setattr(ls, "GIVE_UP_S", 0.2)
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
     r = object.__new__(ls.Rescue)
     errs = []
     r.__dict__.update(
         _stop=threading.Event(), _cv=threading.Condition(), _local=set(), _want=None, _enc=None, _err=None,
-        _thread=None, id="abcdefgh", _on_error=errs.append, _first_source=lambda: None,
-        _jobs=[{"state": "wait", "need": set(), "A": 0, "B": 1}])
+        _thread=None, id="abcdefgh", _on_error=errs.append, _first_source=lambda: None, failures=[], _bad_enc=set(),
+        _on_hold=None, _held_told=False, _src=None, _src_remote=None, stub="x",
+        _jobs=[{"state": "wait", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}])
 
     def one(job):
-        raise ls._GpuGaveUp("hevc", "Impossible to convert between the formats")
+        raise ls._GpuGaveUp(r._enc[0] if r._enc else "hevc_nvenc", "Impossible to convert between the formats")
     r._one = one
     r._main()
     assert r._enc is None and len(errs) == 1 and isinstance(errs[0], ls.RescueError)
@@ -2663,7 +2675,7 @@ def test_a_widened_stretch_takes_in_the_waiting_one_it_now_touches(stub):
 
 
 def test_a_stretch_whose_end_cannot_be_joined_within_the_cap_is_refused_as_before(stub, monkeypatch):
-    monkeypatch.setattr(ls, "MAX_RELEASES", 1)
+    monkeypatch.setattr(ls, "GIVE_UP_S", 0.3)
     r = _rescue(stub, [])
     r._plan = _open_gop_plan({k * KIB for k in range(0, 20)})
     try:
@@ -3047,3 +3059,111 @@ def test_pieces_count_slow_reads_and_waits_across_threads(tmp_path, monkeypatch)
         assert p.stats()[0] == wait
     finally:
         p.close()
+
+
+# ---- who a failure is the fault of, and what the rebuild does about it
+
+@pytest.mark.parametrize("e,who", [
+    (sx.OrigRefuse("the frames around the gap do not follow one constant rate"), "orig"),
+    (sx.OrigRefuse(sx.CPU_OFF), "machine"),
+    (sx.Refuse("interval 3 needs 900 bytes, has 800"), "donor"),
+    (sx.JoinRefuse("not an IDR"), "donor"),
+    (sx.ToolError("Error initializing the MFX session: device failed (-17)"), "machine"),
+    (sx.ToolError("Invalid data found when processing input"), "donor"),
+    (sx.ToolError("ffmpeg failed"), ""),
+    (ls._NoGpu("no GPU encoder opens"), "machine"),
+    (ls._GpuGaveUp("hevc_qsv", "x"), "machine"),
+    (OSError("a read failed"), ""),
+])
+def test_blame_names_the_original_the_donor_or_the_machine(e, who):
+    assert ls._blame(e) == who
+
+
+def test_a_failed_gpu_device_is_not_tried_three_times_with_the_same_command(stub, monkeypatch):
+    calls = []
+
+    def build(S, c):
+        calls.append(c)
+        raise sx.ToolError("Error: device failed (-17)")
+    r = _rescue(stub, [], build=build)
+    with pytest.raises(ls._GpuGaveUp):
+        r._build_piece(None, 0, "hevc_qsv")
+    assert calls == [0]
+
+
+def test_a_donor_that_hands_bad_data_goes_to_the_next_release_without_a_retry_on_it(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (30.0, 30.0))  # a retry on the same release would wait this long
+    picks, n = [], [0]
+
+    def build(S, c):
+        n[0] += 1
+        if n[0] == 1:
+            raise sx.ToolError("Invalid data found when processing input")
+        return _build(S, c)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker(picks), encoder=("libx264", "veryfast"),
+                  plan=_plan, build=build)
+    _run(r, s=5.0)
+    assert r.error() is None and picks == [[], ["/r/other1.mkv"]]
+
+
+def test_a_gpu_that_gave_up_hands_the_file_to_another_gpu_encoder_while_none_of_it_is_built(stub, monkeypatch):
+    monkeypatch.setitem(ls._GPUS, "hevc", ("hevc_nvenc", "hevc_qsv"))
+    r = _rescue(stub, [], encoder=("hevc_nvenc", None))
+    job = {"state": "planning", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
+    r._jobs = [job]
+    r._machine(job, ls._GpuGaveUp("hevc_nvenc", "device failed"))
+    assert r._enc == ("hevc_qsv", None) and r._bad_enc == {"hevc_nvenc"}
+
+
+def test_a_file_with_a_piece_built_keeps_its_encoder_and_the_stretch_holds(stub, monkeypatch):
+    monkeypatch.setitem(ls._GPUS, "hevc", ("hevc_nvenc", "hevc_qsv"))
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
+    r = _rescue(stub, [], encoder=("hevc_nvenc", None))
+    job = {"state": "planning", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0, "built": {0: (1, 2)}}
+    r._jobs = [job]
+    r._machine(job, ls._GpuGaveUp("hevc_nvenc", "device failed"))  # holds 0.01 s, then returns: no error
+    assert r._enc is None and job["holds"] == 1  # looked at again, never the CPU
+
+
+def test_a_held_stretch_is_told_once_after_the_alert_time_and_the_error_stands_only_after_the_limit(stub, monkeypatch):
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
+    monkeypatch.setattr(ls, "MACHINE_ALERT_S", 0.0)
+    monkeypatch.setattr(ls, "GIVE_UP_S", 0.3)
+    told = []
+    r = _rescue(stub, [])
+    r._on_hold = told.append
+    job = {"state": "planning", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
+    r._jobs = [job]
+    e = ls._NoGpu("no GPU encoder opens")
+    with pytest.raises(ls._NoGpu):
+        while True:
+            r._machine(job, e)
+    assert len(told) == 1 and job["holds"] >= 2
+
+
+def test_when_no_release_is_left_the_releases_tried_are_asked_again_after_a_pause(stub, monkeypatch):
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
+    r = _rescue(stub, [])
+    r._tried = ["/r/a.mkv", "/r/b.mkv"]
+    r._src = r._src_remote = None
+    job = {"state": "wait", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0, "tries": 2}
+    r._jobs = [job]
+    r._again(job, OSError("no release left"))
+    assert r._tried == [] and job["holds"] == 1
+
+
+def test_the_time_limit_counts_from_a_failure_after_the_last_progress_not_from_the_first_failure_ever(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "GIVE_UP_S", 0.3)
+    calls = [0]
+
+    def build(S, c):
+        calls[0] += 1
+        if calls[0] in (1, 3):
+            raise OSError("a read failed")  # a fault that may pass
+        if calls[0] == 2:
+            time.sleep(0.4)  # a long piece: longer than the limit since the first failure
+        return _build(S, c)
+    r = _rescue(stub, [], build=build)
+    _run(r)
+    assert r.error() is None and calls[0] >= 4

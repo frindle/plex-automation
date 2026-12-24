@@ -16,7 +16,6 @@ from tiering.offload import nntp_stat as ns
 from tiering.offload import nzb_order
 from tiering.offload import qualify as q
 from tiering.offload import usenet_read as ur
-from tiering.offload import weekly
 from test_weekly import DAY15, Env
 
 P = 2000
@@ -378,7 +377,7 @@ def test_stat_busy_is_unchecked_in_weekly_not_failed_and_no_streak(tmp_path, mon
     alerts = []
     try:
         held = hold(env.prim.cfg(), 3) + hold(env.sec.cfg(), 3)
-        for _ in range(weekly.STREAK + 1):  # more nights than the streak that alerts
+        for _ in range(3):  # a few nights
             promote = env.run(alert=alerts.append)
         t = env.text()
         assert "Files that failed to check: 0." in t

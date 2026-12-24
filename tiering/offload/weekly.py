@@ -1,12 +1,20 @@
 """Nightly safety check for offloaded files, and its report.
 
-There are no backups, so this is the safety net. For every offloaded row it:
+There are no backups, so this is the safety net. A night checks its share of the offloaded rows
+(ROTATION_DAYS, below), and for each of them:
 
 - runs a 100% STAT of the row's NZB on both providers (the primary alone with
   TIERING_SINGLE_PROVIDER);
 - re-checks the restore path;
-- flags the row for promotion at once if a segment is missing or there is no
+- reads one random chunk of the middle back and compares it with the chunk list;
+- flags the row for promotion at once if a segment is missing, a chunk is wrong or there is no
   restore path.
+
+Spread. The rows are taken oldest ``last_check_ts`` first (never checked first), ceil(rows / 30) a
+night, so every file and its backups get one full STAT a month. A share that is done is a finished
+run; ``unreached`` is only what the time budget (or a stop) cut off from the share. Nights missed
+leave rows older than the rotation: the share grows to cover them, at most CATCH_UP times, so the
+backlog goes in a few nights and never all at once. A run with ``only`` is not limited.
 
 Writes. Each result is written to the row as soon as it is known, through
 ``state.update_if(db, id, "offloaded", ...)`` and nothing else. If the runner
@@ -21,7 +29,7 @@ account lock. An indexer that fails or answers only in part makes the restore
 check "unchecked", never "no restore path", and unchecked never promotes.
 ``last_check_ts`` is set on every checked row; ``last_stat_ok_ts`` only when both
 providers found every segment. An alert is raised for a row whose
-``last_stat_ok_ts`` is older than 3 days (STALE_DAYS).
+``last_stat_ok_ts`` is older than STALE_DAYS (the rotation and a month of slack).
 
 Restore-path cost. Searches and NZB grabs are the indexers' quota (the client keeps
 rolling 24-hour budgets, so the caller resets nothing). A row keeps the NZB of its
@@ -40,16 +48,11 @@ promote reads when the first copy fails) is STATed the same way and dropped, wit
 a failed grab or a provider that cannot be asked makes the row "unchecked", never "no
 restore path".
 
-Monthly (the first 7 days of a month, or ``monthly=True``) it reads a rotating 5% of the
-offloaded bytes in full through WebDAV and compares the SHA-256. Rows are picked
-by the oldest *attempt*, not the oldest success, so a row that always fails
-cannot hold the rotation: the attempt is recorded before the read, in a small
-JSON file next to the report (no column). A mismatch is read a second time:
-a second read that matches was a fluke (``full_read_fluke``, the row is fine), and
-a second read with a different hash proves nothing (``full_read_unstable``, left for
-the next rotation). The same wrong hash twice is like ``bad_chunk``: the row goes to
-``state=failed`` and an alert is raised (promoting cannot help, the remote copy is bad). Three read errors in a row, or three nightly STAT
-failures in a row, on one row raise an alert.
+Read-back. One random chunk (4 MiB, the chunk list's size) of the middle is read through WebDAV and
+checked against the chunk list with ``ops.recheck_chunk_verdict``. A chunk that reads wrong is read again
+after pauses (the remote can serve wrong bytes for a while); one that then reads right was a fluke. Wrong
+every time is a loss: the row is flagged and handed on like a piece that is gone (``readback_wrong``).
+Unknown (no answer) is no verdict; a row with no chunk list yet is skipped and counted.
 
 ``run_weekly`` returns the rows flagged for promotion. It promotes nothing; the
 optional ``on_promote(entry)`` is called per row the moment it is flagged.
@@ -58,27 +61,26 @@ from __future__ import annotations
 
 import collections
 import json
+import logging
+import math
 import os
+import random
 import time
 import uuid
 from datetime import datetime, timezone
 
-from .altmount import ReadStopped
 from .newznab import NewznabError, archive_nzb, nzb_segment_ids, read_archived
 from .nntp_stat import NntpUnavailable
-from .qualify import _SOFT, present, score_with_packs, stat_nzb_bytes, stat_status
+from . import backups, lostlog, ops
+from .qualify import (_SOFT, HASH_FAULT_PAUSES, content_key, present, score_with_packs,
+                      stat_nzb_bytes, stat_status)
 from .substitute import BAD_KEY
 
-STALE_DAYS = 3  # an offloaded row without a complete STAT check this long raises an alert
-STREAK = 3
+log = logging.getLogger(__name__)
 
-
-def _read_again(reader, remote_path):
-    """A second full read after a mismatch: its hash, or None when it fails."""
-    try:
-        return reader.sha256_full(remote_path)
-    except Exception:
-        return None
+ROTATION_DAYS = 30  # every offloaded row is checked once in this many nights
+CATCH_UP = 3  # after missed nights a night checks at most this many shares
+STALE_DAYS = 45  # no complete STAT check this long (the rotation plus slack) raises an alert
 
 
 def _title(row: dict) -> str:
@@ -95,93 +97,70 @@ def _human(n: int) -> str:
     return f"{n} B"
 
 
-def _load_attempts(path: str) -> dict:
+def _share(rows: list[dict], now: float) -> int:
+    """How many of the rows (oldest check first) tonight takes: ceil(rows / ROTATION_DAYS), more
+    when nights were missed (rows past the rotation, never checked ones too), at most CATCH_UP times."""
+    n = math.ceil(len(rows) / ROTATION_DAYS)
+    late = sum(1 for r in rows if (r.get("last_check_ts") or 0) < now - ROTATION_DAYS * 86400)
+    return min(len(rows), max(n, min(late, CATCH_UP * n)))
+
+
+def _pick_chunk(row: dict, manifest_dir, rng) -> tuple[int, int, int] | None:
+    """(offset, bytes, chunks) of a random chunk of the middle, None when the row has no chunk list."""
     try:
-        with open(path) as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _save_attempts(path: str, d: dict) -> None:
-    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
-    try:
-        with open(tmp, "w") as f:
-            json.dump(d, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-
-
-def _pick_for_full_read(rows: list[dict], frac: float, attempts: dict) -> list[dict]:
-    """Rows for the monthly read: oldest attempt first (never tried comes first)."""
-    total = sum(int(r.get("size") or 0) for r in rows)
-    budget = total * frac
-    picked, used = [], 0
-
-    def key(r):
-        a = attempts.get(str(r.get("id")), {})
-        return (a.get("read_ts") or 0, r.get("last_ok_ts") or 0, str(r.get("id")))
-
-    for r in sorted(rows, key=key):
-        if picked and used >= budget:
-            break
-        picked.append(r)
-        used += int(r.get("size") or 0)
-    return picked
+        with open(ops.manifest_path(manifest_dir, row["id"])) as f:
+            cs = int(json.load(f).get("chunk_size") or 0)
+        start, end = row["head_len"], row["size"] - row["tail_len"]
+        if cs <= 0 or end <= start or not os.path.exists(ops.chunks_path(manifest_dir, row["id"])):
+            return None
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    n = -(-(end - start) // cs)
+    k = rng.randrange(n)
+    return start + k * cs, min(cs, end - start - k * cs), n
 
 
 def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
-               state=None, reader=None, monthly: bool | None = None,
-               sample_frac: float = 0.05, now: float | None = None,
-               alert=None, on_promote=None, attempts_path: str | None = None,
-               budget_s: float | None = None, clock=time.time, summary: dict | None = None,
-               lost_hook=None, reads=None, only=None, on_trouble=None, stop=None) -> list[dict]:
-    """The nightly check. ``budget_s``: stop starting rows once this many seconds have
-    passed (rows are taken oldest check first, so the rows not reached go first the next
-    night). ``summary`` (a dict) is filled with ``finished``, ``unreached`` (ids),
-    ``provider_trouble`` and ``lost`` (rows whose exact file cannot be rebuilt).
-    ``lost_hook(lost, info)`` is called once, before the report is written. ``reads`` (a
-    ``bgreads.ReadCounter``): each whole-file read of the monthly sample takes one first; a
-    row it cannot be taken for is left for the next rotation. ``only`` (a set of ids): check
-    just these rows, as a play-screen open asks; no full read, no attempts file, no report.
-    ``on_trouble(why)``: called as soon as the check finds something wrong (a row flagged, a
-    provider that could not be asked, a full-read hash mismatch), while it is still running.
-    ``stop()`` true: the check ends like a spent budget, at the next row (or inside a full read): the
-    rows not reached go first next time, and nothing is recorded as failed."""
+               state=None, reader=None, manifest_dir=None, now: float | None = None,
+               alert=None, on_promote=None, budget_s: float | None = None, clock=time.time,
+               summary: dict | None = None, lost_hook=None, only=None, on_trouble=None,
+               stop=None, is_test=None, rng=random) -> list[dict]:
+    """The nightly check of tonight's share of the rows (see the module text). ``budget_s``: stop
+    starting rows once this many seconds have passed (rows are taken oldest check first, so the
+    rows of the share not reached go first the next night). ``summary`` (a dict) is filled with
+    ``finished`` (the share is done, or the check ran out of time or was stopped: False), ``unreached``
+    (ids of the share not reached), ``provider_trouble`` and ``lost`` (rows whose exact file cannot
+    be rebuilt). ``lost_hook(lost, info)`` is called once, before the report is written.
+    ``reader`` and ``manifest_dir``: the read-back of one chunk per row; without either it is
+    not done. ``only`` (a set of ids): check just these rows, as a play-screen open asks; no
+    limit to a share, no read-back, no report. ``on_trouble(why)``: called as soon as the check finds
+    something wrong (a row flagged, a provider that could not be asked, a wrong chunk), while it is
+    still running. ``stop()`` true: the check ends like a spent budget, at the next row: the rows not
+    reached go first next time, and nothing is recorded as failed. ``is_test(id)``: rows of a test, left
+    out of the lost-pieces log's totals."""
     if state is None:
         from . import state as _state
         state = _state
     now = time.time() if now is None else now
-    if monthly is None:
-        monthly = datetime.fromtimestamp(now, timezone.utc).day <= 7
-    attempts_path = attempts_path or f"{report_path}.attempts.json"
-    attempts = _load_attempts(attempts_path)
 
     t0 = clock()
     rows = state.list_files(db, "offloaded") + state.list_files(db, "promoting")
     if only is not None:
         rows = [r for r in rows if r["id"] in only]
     rows.sort(key=lambda r: (r.get("last_check_ts") or 0, str(r["id"])))
+    todo = rows if only is not None else rows[:_share(rows, now)]
     res: dict[str, dict] = {}
     trouble = False  # a provider could not be asked at some point
     lost_rows: list[dict] = []
+    early: list[dict] = []  # lost rows a page open already handed on
     reached: list[dict] = []
     stopped = False
     dead: dict[str, str] = {}  # provider label -> kind, once it cannot be asked
     providers = present((("primary", stat_primary), ("secondary", stat_secondary)))
     promote: list[dict] = []
     alerts: list[str] = []
-    full = {"files": 0, "bytes": 0, "mismatch": 0}
-    ran_full = bool(monthly and reader is not None and rows and only is None)
-    picked = ({r["id"] for r in _pick_for_full_read(rows, sample_frac, attempts)}
-              if ran_full else set())
+    rb = {"files": 0, "bytes": 0, "wrong": 0, "fluke": 0, "unknown": 0, "no_list": 0}
+    do_rb = reader is not None and manifest_dir is not None and only is None
 
     def found(why: str) -> None:
         if on_trouble is not None:
@@ -222,6 +201,21 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         """STAT the stored restore NZB on both providers: ok, missing or unchecked."""
         return stat_status(path, providers, dead)
 
+    def check_backup(rid, nzb, own, n2):
+        """(status, ids) of one backup: ok, missing or unchecked as stat_restore says, or dead
+        when it is no alternative at all (gone from the archive, empty, the same upload as ours,
+        or a swap found it junk or another cut)."""
+        if not os.path.exists(n2):
+            return "dead", frozenset()
+        try:
+            ids2 = nzb_segment_ids(read_archived(n2))
+        except Exception:  # noqa: BLE001
+            ids2 = frozenset()
+        if not ids2 or n2 == nzb or not ids2.isdisjoint(own) \
+                or n2 in (state.kv_get(db, f"{BAD_KEY}:{rid}") or ()):
+            return "dead", ids2
+        return stat_restore(n2), ids2
+
     def confirm_gone(ids) -> set:
         """STAT the ids once more on every provider; those missing on all of them."""
         nonlocal trouble
@@ -248,15 +242,14 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 break
         return still
 
-    for row in rows:
+    for row in todo:
         if (budget_s is not None and clock() - t0 >= budget_s) or (stop is not None and stop()):
             stopped = True
             break
         reached.append(row)
         rid = row["id"]
-        att = attempts.setdefault(rid, {})
         r = {"row": row, "flags": [], "unchecked": [], "failed": [], "lost": False,
-             "stat_done": 0, "moved": False, "entry": None, "hash_failed": False, "miss": {}}
+             "stat_done": 0, "moved": False, "entry": None, "miss": {}}
         res[rid] = r
         nzb = row.get("nzb_path")
         has_nzb = bool(nzb and os.path.exists(nzb))
@@ -266,10 +259,12 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             for label, fn in providers:
                 if label in dead:
                     r["unchecked"].append(f"{label}_{dead[label]}")
+                    r["no_answer"] = True
                     continue
                 try:
                     out = fn(nzb)
                 except NntpUnavailable as e:
+                    r["no_answer"] = True
                     if e.kind == "busy":  # no slot free: cannot tell, not a failed check and no streak
                         r["unchecked"].append(f"{label}_busy")
                         continue
@@ -296,17 +291,14 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             continue
 
         # the STAT result, written as soon as both providers are done
-        upd: dict = {"last_check_ts": now}
+        # a row a provider could not answer for stays at the front of the queue: it was not fully checked,
+        # and its next turn is not a month away
+        upd: dict = {} if r.get("no_answer") else {"last_check_ts": now}
         all_found = (r["stat_done"] == len(providers)
                      and not any(f.startswith("missing_segments") for f in r["flags"]))
         if all_found:
             upd["last_stat_ok_ts"] = now
-            att["stat_net"] = 0
-        elif r["failed"]:
-            att["stat_net"] = int(att.get("stat_net") or 0) + 1
-            if att["stat_net"] >= STREAK:
-                raise_alert(row, f"{att['stat_net']} STAT checks in a row failed")
-        if not write(r, **upd):
+        if upd and not write(r, **upd):
             continue
 
         # the twin (the same bytes on a second upload, read by a promote when the first
@@ -335,39 +327,44 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             sure = confirm_gone(cand) if cand else set()
             if sure:
                 lost_rows.append({"id": rid, "title": _title(row), "articles": len(sure)})
-                state.log_event(db, rid, "articles_gone", {"articles": len(sure)})
+                posted, where = lostlog.nzb_facts(nzb, sure)
+                state.log_event(db, rid, "articles_gone", {
+                    "articles": len(sure), "found": "page open" if only is not None else "nightly check",
+                    "providers": [lb for lb, _ in providers], "posted": posted, "where": where})
+                if only is not None and lost_hook is not None:
+                    # a page open: the swap starts before the backups are STATed (that is another 15 s)
+                    early.append(lost_rows[-1])
+                    lost_hook([lost_rows[-1]], {"provider_trouble": trouble or bool(dead), "finished": True})
 
-        # restore path
+        # restore path: every backup on the row's list is STATed (no grab); an indexer is asked
+        # only when none is left. Short lists are topped up after the rows, in `backups.fill`.
         if has_nzb:
+            n2_dead = False
             try:
                 prev = row.get("restore_score")
                 extra: dict = {}
-                n2 = row.get("nzb_path2")
                 own = nzb_segment_ids(read_archived(nzb))
-                exclude = own
-                status = "search"
-                n2_dead = False
-                if n2 and os.path.exists(n2):
-                    try:
-                        ids2 = nzb_segment_ids(read_archived(n2))
-                    except Exception:
-                        ids2 = frozenset()
-                    if not ids2 or n2 == nzb or not ids2.isdisjoint(own):
-                        n2_dead = True  # the same upload as nzb_path (or empty): no restore path
-                    elif n2 in (state.kv_get(db, f"{BAD_KEY}:{rid}") or ()):
-                        n2_dead = True  # a swap found it junk or another cut (substitute.DURABLE_REFUSALS)
-                        exclude = own | ids2
+                exclude = own  # a dead one is excluded only from tonight's search: an upload that came back may be taken again
+                keep, gone, ok_n, unch = [], [], 0, False
+                for e in backups.load(db, row, state):
+                    status, ids2 = check_backup(rid, nzb, own, e["nzb"])
+                    if status == "ok":
+                        e["seen"] = now
+                        ok_n += 1
+                        if not e.get("hash"):  # an old row's nzb_path2 has none yet
+                            e["hash"] = content_key(read_archived(e["nzb"]))
+                    elif status == "unchecked":
+                        unch = True
                     else:
-                        status = stat_restore(n2)  # the stored candidate: STAT, no grab
-                        if status == "missing":
-                            n2_dead = True
-                            exclude = own | ids2  # never accept the upload that just died
-                elif n2:
-                    n2_dead = True  # the archived file is gone
-                if status == "ok":
+                        gone.append(e["nzb"])  # dead or missing: never accepted again
+                        exclude |= ids2
+                        continue
+                    keep.append(e)
+                n2_dead = bool(gone)
+                if ok_n:
                     sc = {"count": max(1, int(prev or 0)), "unsure": False, "partial": False,
                           "note": "restore path OK: stored alternative, all segments present"}
-                elif status == "unchecked":
+                elif unch:
                     sc = {"count": 0, "unsure": True, "partial": False,
                           "note": "restore path unchecked (a provider could not be asked)"}
                 else:
@@ -379,8 +376,13 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     sc = score_with_packs(row, indexers, exclude, stop_at=1, verify=verify)
                     cand = sc.get("candidate")
                     if cand:
-                        extra["nzb_path2"] = archive_nzb(cand["nzb"], os.path.dirname(nzb),
-                                                         cand["title"])
+                        keep = [backups.new_entry(
+                            archive_nzb(cand["nzb"], os.path.dirname(nzb), cand["title"]), cand["nzb"],
+                            {"title": cand["title"], "resolution": cand["resolution"]}, seen=now)]
+                if sc["count"] or not sc["unsure"]:  # an unchecked 0 changes nothing, as before
+                    first = backups.save(db, row, keep, gone, state)
+                    if first != row.get("nzb_path2"):
+                        extra["nzb_path2"] = first
                 note = sc["note"]
                 if r["flags"]:
                     note = "promote flagged: " + ", ".join(r["flags"]) + "; " + note
@@ -397,7 +399,6 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     if n2_dead:
                         raise_alert(row, "restore NZB lost and no live replacement found")
                         state.log_event(db, rid, "restore_nzb_lost", {})
-                        extra["nzb_path2"] = None
                     flag(r, "no_restore_path", sc["note"], restore_score=0, **extra)
                 else:
                     write(r, restore_score=sc["count"], restore_note=note, **extra)
@@ -412,92 +413,80 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             if r["moved"]:
                 continue
 
-        # monthly full read
-        if rid in picked and reads is not None and not reads.take():
-            r["unchecked"].append("bg_read_budget")  # the rolling cap on whole-file reads
-        elif rid in picked:
-            before = att.get("read_ts")
-            att["read_ts"] = now  # recorded before the read: a failure still moves the rotation on
-            _save_attempts(attempts_path, attempts)
-            try:
-                got = reader.sha256_full(row["remote_path"], **({"stop": stop} if stop is not None else {}))
-            except ReadStopped:  # not a failed read: the row is read again on the next rotation
-                att.pop("read_ts", None)
-                if before is not None:
-                    att["read_ts"] = before
-                _save_attempts(attempts_path, attempts)
-                r["unchecked"].append("stopped")
-                stopped = True
-                break
-            except Exception as e:
-                r["failed"].append(f"full_read_{type(e).__name__}")
-                att["read_net"] = int(att.get("read_net") or 0) + 1
-                state.log_event(db, rid, "full_read_error", {"kind": type(e).__name__})
-                if att["read_net"] >= STREAK:
-                    raise_alert(row, f"{att['read_net']} full reads in a row failed")
-            else:
-                att["read_net"] = 0
-                full["files"] += 1
-                full["bytes"] += int(row.get("size") or 0)
-                if not row.get("sha256"):
-                    r["unchecked"].append("no_sha256")
-                elif got == row["sha256"]:
-                    write(r, last_ok_ts=now)
-                elif reads is not None and not reads.take():
-                    # no second read to tell a fluke from a bad copy: not proof, next rotation
-                    r["unchecked"].append("bg_read_budget")
-                elif (again := _read_again(reader, row["remote_path"])) == row["sha256"]:
-                    # AltMount zero-fills a segment it could not fetch in time and still
-                    # answers: one wrong read is a fluke until a second read agrees with it
-                    state.log_event(db, rid, "full_read_fluke", {})
-                    write(r, last_ok_ts=now)
-                elif again != got:
-                    # a different wrong hash (or an error) the second time: the read path
-                    # is flaky, which proves nothing about the copy. Next rotation again.
-                    r["unchecked"].append("full_read_unstable")
-                    state.log_event(db, rid, "full_read_unstable", {})
-                else:
-                    full["mismatch"] += 1
-                    r["hash_failed"] = True
-                    if write(r, state="failed",
-                             restore_note="full read hash mismatch; remote copy is bad. "
-                                          + (row.get("restore_note") or "")):
-                        state.log_event(db, rid, "full_read_mismatch", {})
-                        found("full read hash mismatch")
-                        raise_alert(row, "full read hash mismatch, marked failed")
-            if r["moved"]:
-                continue
+        # read-back: one random chunk of the middle against the chunk list
+        pick = _pick_chunk(row, manifest_dir, rng) if do_rb else None
+        if do_rb and pick is None:
+            rb["no_list"] += 1
+        elif pick is not None:
+            offset, nbytes, _n = pick
+            verdict = ops.recheck_chunk_verdict(row, reader, offset, manifest_dir)
+            if verdict == "wrong":  # the remote can serve wrong bytes for a while: ask again after pauses
+                verdict = ops.recheck_chunk_verdict(row, reader, offset, manifest_dir, (0.0, *HASH_FAULT_PAUSES))
+                rb["fluke"] += verdict == "right"
+            rb["files"] += verdict != "unknown"
+            rb["bytes"] += nbytes if verdict != "unknown" else 0
+            rb["unknown"] += verdict == "unknown"
+            if verdict == "right":
+                write(r, last_ok_ts=now)
+            elif verdict == "wrong":
+                rb["wrong"] += 1
+                if flag(r, "readback_wrong", f"the chunk at {offset} reads wrong every time"):
+                    posted, _ = lostlog.nzb_facts(nzb, ())
+                    state.log_event(db, rid, "readback_wrong", {
+                        "offset": offset, "found": "read-back", "posted": posted,
+                        "where": [round(offset / row["size"], 4), round((offset + nbytes) / row["size"], 4)]})
+                    raise_alert(row, "a chunk of the middle reads wrong every time; flagged")
+                    # the same road as a piece that is gone, unless a live twin can be read instead
+                    if twin_status in ("none", "missing") and all(x["id"] != rid for x in lost_rows):
+                        lost_rows.append({"id": rid, "title": _title(row), "articles": 1})
+        if r["moved"]:
+            continue
 
-    # rows the budget did not reach keep their old last_stat_ok_ts; a stale one still alerts
-    unreached = [r for r in rows if r not in reached]
-    for row in ([] if stop is not None and stop() else unreached):  # a stop is not the rows' fault
+    # rows not reached keep their old last_stat_ok_ts; a stale one still alerts (a share not yet
+    # due is not unreached: its row was checked inside the rotation)
+    seen = {r["id"] for r in reached}
+    unreached = [r for r in todo if r["id"] not in seen]
+    for row in ([] if stop is not None and stop() else [r for r in rows if r["id"] not in seen]):  # a stop is not the rows' fault
         last_ok = row.get("last_stat_ok_ts")
         if last_ok is not None and now - float(last_ok) > STALE_DAYS * 86400:
             raise_alert(row, f"no complete STAT check in over {STALE_DAYS} days")
-    live = {r["id"] for r in rows}
-    if only is None:  # a one-row check must not drop the other rows' attempts
-        _save_attempts(attempts_path, {k: v for k, v in attempts.items() if v and k in live})
 
     trouble = trouble or bool(dead)
     if summary is not None:
         summary.update(finished=not stopped, unreached=[r["id"] for r in unreached],
-                       provider_trouble=trouble, lost=list(lost_rows))
+                       provider_trouble=trouble, lost=list(lost_rows), share=len(todo))
     if lost_hook is not None:
-        lost_hook(list(lost_rows), {"provider_trouble": trouble, "finished": not stopped})
+        lost_hook([x for x in lost_rows if x not in early], {"provider_trouble": trouble, "finished": not stopped})
+
+    # short backup lists are topped up last, a few rows a night: the files' own check is done and the
+    # lost rows are handed on, so no search can hold either up
+    if only is None and not stopped and not (stop is not None and stop()):
+        def search_more(row, exclude, need, over):
+            def verify(raw: bytes):
+                if over():
+                    return None
+                v = stat_nzb_bytes(raw, providers, os.path.dirname(row["nzb_path"]), dead)
+                return True if v == "ok" else (False if v == "missing" else None)
+            return score_with_packs(row, indexers, exclude, stop_at=need, verify=verify)
+
+        try:
+            backups.fill(db, [r["row"] for r in res.values() if not r["moved"]], search=search_more,
+                         archive=lambda row, raw, title: archive_nzb(raw, os.path.dirname(row["nzb_path"]), title),
+                         stop=stop, now=now, s=state, day=backups.day_budget(indexers),
+                         spent=lambda: (getattr(indexers, "grabs", 0), getattr(indexers, "searches", 0)))
+        except Exception as e:  # noqa: BLE001  # a top-up never fails the night
+            log.warning("backup top-up failed: %s", type(e).__name__)
 
     # classify for the report
     flagged, unchecked_rows, failed_rows = [], [], []
-    ok = checked = moved = hash_failed = 0
+    ok = checked = moved = 0
     reasons: collections.Counter = collections.Counter()
     for row in reached:
         r = res[row["id"]]
         if r["moved"]:
             moved += 1
             continue
-        if r["hash_failed"]:
-            hash_failed += 1
-            checked += 1
-        elif r["flags"]:
+        if r["flags"]:
             checked += 1
             flagged.append(r)
         elif r["unchecked"]:
@@ -518,18 +507,25 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     if only is not None:  # the nightly report stays the whole set's
         return promote
     failed_state = state.list_files(db, "failed")
+    lost_line = ""
+    if db is not None:  # the log of lost pieces beside the report; a night never fails over it
+        try:
+            lost_line = lostlog.write(db, os.path.join(os.path.dirname(report_path) or ".", lostlog.FILE),
+                                      now, state=state, is_test=is_test)
+        except Exception as e:  # noqa: BLE001
+            log.warning("lost-pieces log not written: %s", type(e).__name__)
     _write_report(report_path, now=now, rows=rows, checked=checked, ok=ok,
                   flagged=flagged, failed=failed_rows, unchecked=unchecked_rows,
                   reasons=reasons, dead=dead, promote=promote, lost=lost,
-                  twins=twins, twins_lost=twins_lost, monthly=monthly, full=full,
-                  ran_full=ran_full, moved=moved, hash_failed=hash_failed, alerts=alerts, failed_state=failed_state,
-                  unreached=len(unreached))
+                  twins=twins, twins_lost=twins_lost, rb=rb if do_rb else None, moved=moved,
+                  alerts=alerts, failed_state=failed_state, unreached=len(unreached),
+                  share=len(todo), lost_line=lost_line)
     return promote
 
 
 def _write_report(path, *, now, rows, checked, ok, flagged, failed, unchecked, reasons,
-                  dead, promote, lost, monthly, full, ran_full, moved, hash_failed,
-                  alerts, failed_state, twins=0, twins_lost=0, unreached=0):
+                  dead, promote, lost, rb, moved, alerts, failed_state, twins=0, twins_lost=0,
+                  unreached=0, share=0, lost_line=""):
     total_bytes = sum(int(r.get("size") or 0) for r in rows)
     day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
     L = [f"# Offload weekly check, {day}", ""]
@@ -540,7 +536,6 @@ def _write_report(path, *, now, rows, checked, ok, flagged, failed, unchecked, r
           f"Files flagged: {len(flagged)}.",
           f"Files that failed to check: {len(failed)}.",
           f"Files that could not be checked: {len(unchecked)}.",
-          f"Files marked failed this run: {hash_failed}.",
           f"Files changed by the runner during the run: {moved}.",
           f"Promotions requested: {len(promote)}.",
           f"Restore paths lost: {lost}.",
@@ -549,15 +544,19 @@ def _write_report(path, *, now, rows, checked, ok, flagged, failed, unchecked, r
     busy = sum(1 for r in unchecked if any(x.endswith("_busy") for x in r["unchecked"]))
     if busy:
         L += [f"Files not checked because no provider link was free: {busy}.", ""]
+    if share < len(rows):
+        L += [f"Tonight's share: {share} of {len(rows)} files, the oldest check first (every file once in "
+              f"{ROTATION_DAYS} nights).", ""]
     if unreached:
-        L += [f"Time budget spent: {unreached} files not reached tonight; they go first tomorrow.", ""]
-    if ran_full:
-        L += [f"Full read check: {full['files']} files, {_human(full['bytes'])}, "
-              f"{full['mismatch']} mismatches.", ""]
-    elif monthly:
-        L += ["Full read check was due but no reader was given.", ""]
+        L += [f"Time budget spent: {unreached} files of tonight's share not reached; they go first tomorrow.", ""]
+    if rb is None:
+        L += ["No read-back tonight (no reader or chunk lists given).", ""]
     else:
-        L += ["No full read check this week.", ""]
+        L += [f"Read-back: {rb['files']} chunks, {_human(rb['bytes'])}, {rb['wrong']} wrong every time, "
+              f"{rb['fluke']} wrong once then right, {rb['unknown']} unknown, "
+              f"{rb['no_list']} files without a chunk list yet.", ""]
+    if lost_line:
+        L += [lost_line, ""]
     for label, kind in sorted(dead.items()):
         why = {"auth": "refused the login", "quota": "reported a quota or service limit"}[kind]
         L.append(f"The {label} provider {why}. Its checks were skipped and nothing was flagged for it.")

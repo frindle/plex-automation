@@ -326,3 +326,17 @@ def test_stat_detail_carries_the_full_count_and_a_bad_nzb(tmp_path):
     bad.write_bytes(b"not xml <")
     got = stat_nzb(str(bad))
     assert all(v["nzb_bad"] and v["missing_ids"] is None for v in got.values())
+
+
+def test_a_wrong_read_back_chunk_is_the_one_the_confirmation_reads(tmp_path):
+    # the nightly read-back names its chunk in its own event; reading the first chunk of the
+    # middle instead would clear a file whose bad chunk is somewhere else
+    class Events:
+        def events(self, db, id=None, after_seq=0):
+            return [{"kind": "readback_wrong", "detail": {"offset": 5000}}]
+
+    r = row(tmp_path)
+    seen = []
+    assert run(tmp_path, Events(), r, Reader(),
+               recheck=lambda d, rw, off: seen.append(off) or "wrong") == "gone"
+    assert seen == [5000]

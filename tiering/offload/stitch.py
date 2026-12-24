@@ -47,6 +47,7 @@ from collections import Counter
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
+from itertools import islice
 from operator import mul
 from types import SimpleNamespace
 
@@ -133,6 +134,10 @@ class OrigRefuse(Refuse):
 
 class ToolError(Exception):
     pass
+
+
+class NoOrigAudio(ToolError):
+    """the original has no sound to match in a window (its track ended, or it reads as silence): no release changes that"""
 
 
 # ---------------------------------------------------------------- EBML primitives
@@ -3548,12 +3553,14 @@ def envelope(path, start, dur, track=0, rate=1000):
 GREY_W, GREY_H = 32, 18
 
 
-def grey_frames(path, start, dur, vf="", vi=0):
+def grey_frames(path, start, dur, vf="", vi=0, keys=False):
     """[(pts_s, 32x18 grey bytes)] of the first video track for frames in [start, start+dur), after the filters `vf`
-    (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do"""
+    (a crop of its bars, say). Times count from the file's start time, as a plain -ss and the decodes do.
+    keys: only the keyframes are decoded (a wide range for a few pictures: no hardware decode, nothing to speed up)"""
     # -max_error_rate 1: a window that ends at a stretch the stub reads as zeros is still read (see active_area)
     # a non-zero exit is accepted when whole frames in the window were read (the decoder fails past it, see active_area)
-    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] + hw_dec() +
+    r = run(["ffmpeg", "-nostdin", "-v", "info", "-nostats", "-max_error_rate", "1", "-copyts", "-start_at_zero"] +
+            (["-skip_frame", "nokey"] if keys else hw_dec()) +
             ["-ss", "%.3f" % max(0.0, start), "-t", "%.3f" % dur, "-i", path, "-map", "0:v:%d" % vi, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
              "-vf", (vf + "," if vf else "") + "scale=%d:%d:flags=area,format=gray,showinfo" % (GREY_W, GREY_H),
              "-f", "rawvideo", "-"], check=False)
@@ -3677,7 +3684,7 @@ def best_lag(a, b, maxlag):
     """a is compared with b[k:k+n] for k in 0..2*maxlag; returns (k - maxlag, normalised correlation)"""
     n = len(a)
     if not n:  # the original's window decoded to nothing (a stretch the stub cannot serve): a read that may pass, not a bug
-        raise ToolError("no audio to match: the original's window decoded to nothing")
+        raise NoOrigAudio("no audio to match: the original's window decoded to nothing")
     ma = sum(a) / n
     a0 = [x - ma for x in a]
     na = math.sqrt(sum(x * x for x in a0))
@@ -3724,6 +3731,173 @@ def align(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
     return off1 + lag2 / 1000, conf
 
 
+# An original with no sound (or too little) near the gap: other places of it that have sound, else its picture.
+SOUND_WIN_S, SOUND_PROBE_S, SOUND_STEP_S = 10.0, 1.5, 60.0  # a window of original sound, a probe's length, the probes' spacing
+SOUND_PROBES = (24, 8)    # most probes before the gap (24 min back at that spacing, and the file's start) and after it
+SOUND_ALIGNS = 4          # most places whose sound is matched against the replacement
+PIC_WIN_S = 4.0           # original picture decoded per place (all frames, 32x18 grey)
+PIC_FINE_S = 2.0          # the fine alignment's window (video_align's is 3 s)
+PIC_SEARCH_S = 30.0       # replacement keyframes read this far either side of the original's place: other logos, another start
+PIC_MATCH_MAX = 0.35      # a keyframe matches when its normalised picture differs by this little (same scale as DONOR_FRAME_MAX)
+PIC_MARGIN = 0.5          # the fine alignment's best offset beats its runner-up by this share, relative (frame_shift's margin)
+
+
+def sound_times(path, lo, dur):
+    """packet times of the original's first audio track in [lo, lo+dur) from the container's index: a seek and a short
+    read of the file, no decode"""
+    r = run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+             "-read_intervals", "%.3f%%+%.3f" % (max(0.0, lo), dur), path])
+    ts = []
+    for x in r.stdout.decode("utf-8", "replace").split():
+        try:
+            ts.append(float(x.strip(",")))
+        except ValueError:
+            pass
+    return [t for t in ts if lo - 0.01 <= t < lo + dur]  # a seek lands a packet or more early
+
+
+def sound_windows(path, back_from, fwd_from):
+    """(start, SOUND_WIN_S) of places of `path` that have sound: probes before `back_from`, nearest first, down to the
+    start of the file, then after `fwd_from`. A place has sound when its first and last SOUND_PROBE_S do."""
+    back = [back_from - SOUND_WIN_S - SOUND_STEP_S * k for k in range(SOUND_PROBES[0])]
+    for t in [t for t in back if t > 0] + [0.0]:
+        yield from _sound_at(path, t)
+    for k in range(SOUND_PROBES[1]):
+        yield from _sound_at(path, fwd_from + SOUND_STEP_S * k)
+
+
+def _sound_at(path, t):
+    ts = sound_times(path, t, SOUND_PROBE_S)
+    if ts and sound_times(path, ts[0] + SOUND_WIN_S - SOUND_PROBE_S, SOUND_PROBE_S):
+        yield ts[0], SOUND_WIN_S
+
+
+def _pic_norm(b):
+    m = sum(b) / len(b)
+    dev = sum(abs(x - m) for x in b) / len(b)
+    return dev, [(x - m) / max(dev, 1e-6) for x in b]
+
+
+def pic_coarse(o_frames, k_frames):
+    """(offset, score, runner-up's score) of replacement keyframes [(pts_s, bytes)] against all the original's frames in
+    a window: each keyframe takes the original frame it resembles most (the framing proof's score: 0 the same picture,
+    about 1.4 unrelated); the best keyframe gives the offset, the runner-up is the best one that says another offset
+    (over half a second off). None when under 5 of the original's frames or no keyframe is more than flat."""
+    on = [(t, n) for t, (dev, n) in ((t, _pic_norm(b)) for t, b in o_frames) if dev >= DONOR_FLAT]
+    if len(on) < 5:
+        return None
+    c = []
+    for kt, kb in k_frames:
+        dev, kn = _pic_norm(kb)
+        if dev >= DONOR_FLAT:
+            c.append(min((sum(abs(x - y) for x, y in zip(n, kn)) / len(kn), kt - t) for t, n in on))
+    c.sort()
+    if not c:
+        return None
+    return c[0][1], c[0][0], next((s for s, d in c[1:] if abs(d - c[0][1]) > 0.5), 9.9)
+
+
+def pic_flat(o_frames):
+    return sum(_pic_norm(b)[0] >= DONOR_FLAT for _, b in o_frames) < 5
+
+
+def lineup_by_picture(src, repl, cA, cB, tail, rep, post, reads):
+    """replacement time - original time from the original's picture alone (it has no sound to match): a coarse match of
+    the replacement's keyframes over +-PIC_SEARCH_S against PIC_WIN_S of the original's picture just before the gap,
+    the existing fine frame alignment on it, and the same fine alignment at a second place (after the gap, else
+    earlier in the file) that must agree within MAX_DRIFT_S. Still or black scenes (flat frames) are not used, and a
+    winner needs a runner-up well behind it. OrigRefuse when the original has no two places with picture."""
+    t0 = time.monotonic()
+    ends = {"before": cA - 0.5, "earlier": cA - 0.5 - 30.0}
+    if tail >= PIC_WIN_S + 1:
+        ends["after"] = cB + post + 0.5 + PIC_WIN_S
+    ends = {k: e for k, e in ends.items() if e >= PIC_WIN_S}
+    grabbed, frames = [0.0], [0]
+
+    def grab(who, path, start, dur, keys=False):
+        t = time.monotonic()
+        f = grey_frames(path, start, dur, keys=keys)
+        grabbed[0] += 0 if keys else dur
+        frames[0] += len(f)
+        reads.append((who + (" keys" if keys else ""), round(start, 1), round(dur, 1), round(time.monotonic() - t, 1)))
+        return f
+    seen = {}
+
+    def orig(name):
+        if name not in seen:
+            seen[name] = grab("orig", src, ends[name] - PIC_WIN_S, PIC_WIN_S)
+        return seen[name]
+
+    def fine(name, d):
+        o = [x for x in orig(name) if x[0] >= ends[name] - PIC_FINE_S]
+        r = grab("donor", repl, ends[name] - PIC_FINE_S + d - 0.4, PIC_FINE_S + 0.8)  # video_align's margins
+        return frame_shift(o, r, d, 0.3) + (framing_cost(o, r, d, 0.3),)
+
+    def good(n):
+        return n in ends and not pic_flat(orig(n))
+    tried = 0
+    for n in ("before", "after", "earlier"):
+        if not good(n):
+            continue
+        tried += 1
+        o = orig(n)
+        k = grab("donor", repl, o[0][0] - PIC_SEARCH_S, PIC_WIN_S + 2 * PIC_SEARCH_S, keys=True)
+        c = pic_coarse(o, k)
+        if c and c[1] <= PIC_MATCH_MAX and c[2] >= max(0.6, 2 * c[1]):  # a keyframe stands clear of the rest at this place
+            v, margin, _ = fine(n, c[0])
+            if v is not None and margin >= PIC_MARGIN and abs(v - c[0]) <= 0.1:
+                for m in ("after", "earlier", "before"):
+                    if m == n or not good(m):
+                        continue
+                    v2, margin2, cost2 = fine(m, v)
+                    if v2 is None or cost2 is None:
+                        continue  # a still or black place proves nothing: another may
+                    if cost2 > PIC_MATCH_MAX:
+                        raise Refuse("replacement's picture %s the gap does not match ours at that offset: other cut or speed" % m)
+                    if margin2 < PIC_MARGIN:
+                        continue  # matches, but so does its neighbour (a repeated shot): another place may tell
+                    if abs(v2 - v) > MAX_DRIFT_S:
+                        raise Refuse("replacement does not line up by picture %s the gap (%.0f ms): other cut or speed" % (
+                            m, (v2 - v) * 1000))
+                    rep["align"] = {"offset_s": round(v, 4), "path": "picture", "margin": round(margin, 3),
+                                    "confidence": round(1 - c[1], 3),  # livestitch logs one: 1 = the same picture
+                                    "coarse_score": round(c[1], 3), "confirmed_at": m, "confirm_offset_s": round(v2, 4),
+                                    "decoded_s": round(grabbed[0], 1), "frames": frames[0], "took_s": round(time.monotonic() - t0, 1), "reads": reads}
+                    return v
+        if tried == 2:
+            break
+    if sum(map(good, ends)) < 2:
+        raise OrigRefuse("the original has no sound to match and too little picture to line a replacement up by")
+    raise Refuse("no picture match between the original and the replacement that a second place confirms")
+
+
+def lineup_elsewhere(src, repl, cA, cB, tail, rep, pre, post, reads):
+    """find_offset when the original's own window before the gap has no sound: the audio of other places of the original
+    that have some (earlier first, then after the gap; read by the container's packet index): the first two clear matches
+    must agree within MAX_DRIFT_S. With fewer than two clear places, by picture (lineup_by_picture)."""
+    got = []
+    wins = list(islice(sound_windows(src, cA - pre, cB + post + 5.0), SOUND_ALIGNS))  # packet probes only: nothing decoded
+    for ws, wl in wins if len(wins) > 1 else ():  # one place cannot be confirmed: the replacement is not read for it
+        try:
+            off, conf = align(src, repl, ws, wl, reads=reads)
+        except NoOrigAudio:
+            continue
+        if conf >= QUICK_CONF:
+            got.append((off, conf, ws))
+        if len(got) == 2:
+            break
+    if len(got) == 2:
+        (o1, c1, w1), (o2, c2, w2) = got
+        near = min(got, key=lambda g: abs(g[2] - cA))
+        rep["align"] = {"offset_s": round(near[0], 4), "confidence": round(near[1], 4), "window_s": wl, "path": "elsewhere",
+                        "places": [round(w1, 1), round(w2, 1)], "reads": reads}
+        if abs(o1 - o2) > MAX_DRIFT_S:
+            raise Refuse("replacement does not line up at two places of the original (%.0f ms, confidences %.2f and %.2f): "
+                         "other cut or speed" % ((o2 - o1) * 1000, c1, c2))
+        return near[0]
+    return lineup_by_picture(src, repl, cA, cB, tail, rep, post, reads)
+
+
 def find_offset(src, repl, cA, cB, tail, rep, pre=2.0, post=0.5):
     """replacement time - original time from the audio before the gap, confirmed after it.
 
@@ -3731,6 +3905,9 @@ def find_offset(src, repl, cA, cB, tail, rep, pre=2.0, post=0.5):
     window (120 s of a 2160p remux with the search) took 4 minutes in a live test. The short
     window's answer is kept only when it is clear and the audio after the gap agrees with it;
     otherwise the full window decides, as before (its read covers the short one's).
+
+    An original with no sound in those windows (a track that ends early, silence) is lined up elsewhere
+    (lineup_elsewhere: its other places with sound, else its picture); rep["align"]["path"] says which.
 
     pre / post: how far before cA and after cB the original's audio is read (audio stored beside the lost stretch
     reads as zeros inside them: mp4stitch widens them)."""
@@ -3747,21 +3924,43 @@ def find_offset(src, repl, cA, cB, tail, rep, pre=2.0, post=0.5):
     def agrees(ab, off):
         return ab is None or (ab[1] >= MIN_CONF and abs(ab[0] - off) <= MAX_DRIFT_S)
 
+    def elsewhere():
+        return lineup_elsewhere(src, repl, cA, cB, tail, rep, pre, post, reads)
+
+    silent = False  # conf is exactly 0 only when the original's window is all zeros (best_lag)
     if wlen > QUICK_ALIGN_S and tail >= 5:
-        qoff, qconf = align(src, repl, cA - pre - QUICK_ALIGN_S, QUICK_ALIGN_S, reads=reads)
+        try:
+            qoff, qconf = align(src, repl, cA - pre - QUICK_ALIGN_S, QUICK_ALIGN_S, reads=reads)
+        except NoOrigAudio:
+            qoff, qconf = 0.0, 0.0
+        silent = qconf == 0.0
         if qconf >= QUICK_CONF:
-            ab = after(qoff)
+            try:
+                ab = after(qoff)
+            except NoOrigAudio:
+                return elsewhere()  # clear before the gap, nothing after it to confirm with
             if agrees(ab, qoff):
                 rep["align"] = {"offset_s": round(qoff, 4), "confidence": round(qconf, 4), "window_s": QUICK_ALIGN_S,
                                     "path": "quick", "reads": reads}
                 rep["align_after_gap"] = {"offset_s": round(ab[0], 4), "confidence": round(ab[1], 4)}
                 return qoff
-    off, conf = align(src, repl, ws, wlen, reads=reads)
+    # the replacement is not read for the full window when the rest of it has no sound either
+    if silent and not any(sound_times(src, t, SOUND_PROBE_S) for t in range(int(ws), int(cA - pre - QUICK_ALIGN_S), 10)):
+        return elsewhere()
+    try:
+        off, conf = align(src, repl, ws, wlen, reads=reads)
+    except NoOrigAudio:
+        return elsewhere()
+    if conf == 0.0:
+        return elsewhere()
     rep["align"] = {"offset_s": round(off, 4), "confidence": round(conf, 4), "window_s": round(wlen, 1),
                     "path": "full", "reads": reads}
     if conf < MIN_CONF:
         raise Refuse("alignment confidence %.2f below %.2f" % (conf, MIN_CONF))
-    ab = after(off)
+    try:
+        ab = after(off)
+    except NoOrigAudio:
+        return elsewhere()
     if ab is not None:
         rep["align_after_gap"] = {"offset_s": round(ab[0], 4), "confidence": round(ab[1], 4)}
         if not agrees(ab, off):
@@ -4132,6 +4331,9 @@ AC3_KBPS = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 
 FIXED_KBPS = {"A_AC3": AC3_KBPS, "A_EAC3": AC3_KBPS,
               "A_MPEG/L2": [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
               "A_MPEG/L3": [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]}
+# the DTS core's rates up to its 1536 kbit/s ceiling: a DTS-HD MA track's measured rate (core and lossless extension) is
+# beyond it, and dcaenc refuses a rate above 3840 or too low for the channels
+DTS_KBPS = [32, 56, 64, 96, 112, 128, 192, 224, 256, 320, 384, 448, 512, 576, 640, 768, 960, 1024, 1152, 1280, 1344, 1408, 1472, 1536]
 # MPEG-2 audio (below 32 kHz) takes other, lower rates
 LSF_KBPS = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
 TEXT_SUBS = {"S_TEXT/UTF8": "srt", "S_TEXT/ASS": "ass"}
@@ -4202,10 +4404,25 @@ def aac_core(t):
     return (a[1] if a else rate), sbr
 
 
+def sbr_rate(t, prof):
+    """the SBR output rate of AAC track t when its header states only the core rate (implicit SBR: the AudioSpecificConfig
+    has no extension, and only the probe, from `prof` its ffprobe stream, knows the decoded rate), else None"""
+    core, out = aac_core(t)
+    try:
+        rate = int((prof or {}).get("sample_rate") or 0)
+    except ValueError:
+        return None
+    return float(rate) if canon(t["codec"]) == "A_AAC" and not out and "HE-AAC" in str((prof or {}).get("profile")) and rate > core else None
+
+
 def fixed_kbps(t):
     """the bitrates (kbit/s) this audio track's encoder takes, or None when any rate goes"""
     if t["codec"] in ("A_MPEG/L2", "A_MPEG/L3") and 0 < t.get("rate", 0) < 32000:
         return LSF_KBPS
+    if t["codec"] == "A_DTS":  # dcaenc's frame must hold 132 + 1389 bits per full band channel + 72 for the LFE
+        n = enc_ch(t)
+        bits = 132 + 1389 * (n - 1 if n == 6 else n) + 72 * (n == 6)
+        return [k for k in DTS_KBPS if k * 1000 * 512 >= bits * enc_rate(t)] or DTS_KBPS[-1:]
     return FIXED_KBPS.get(t["codec"])
 
 
@@ -4214,6 +4431,9 @@ def fixed_kbps(t):
 # at all where two blocks of that track meet.
 ENC_FRAME = {"ac3": 1536, "eac3": 1536, "aac": 1024, "dca": 512, "mp2": 1152, "libmp3lame": 1152, "libopus": 960}
 FRAME_LCM = 737280
+# samples ffmpeg's encoders and their decoders delay the sound by (7.1.6 on 48 and 44.1 kHz, measured by joining each
+# one's packets in under a track that states no delay): a stretch cut in mid-stream has no start to trim them from
+ENC_DELAY = {"ac3": 256, "eac3": 256, "aac": 1024, "dca": 512, "mp2": 481, "libmp3lame": 1105}
 
 
 def enc_rate(t) -> int:
@@ -4292,6 +4512,27 @@ def flac_bits(t) -> int:
     return t.get("bits") or (((p[20] & 1) << 4 | p[21] >> 4) + 1 if len(p) > 21 and p[:4] == b"fLaC" else 16)
 
 
+def enc_lead(t, so):
+    """seconds the donor seek of an encode for audio track t moves on, so its sound lands where the original's does: the
+    encoder's own delay, less what `so` (the original's negative container start, which muxers write as the delay
+    of the track's own encode) already moved it"""
+    return -enc_pad(t) if enc_pad(t) else ENC_DELAY.get(audio_enc(t), 0) / enc_rate(t) + min(so, 0.0)
+
+
+def enc_pad(t):
+    """seconds an Opus encode is started early and its packets moved back by: ffmpeg's first packet of an encode starts a
+    little after its time 0 and the 20 ms packet before it is not written, which left a hole and lost a packet at seam A.
+    The encoder's own 6.5 ms then falls where the content has to move to, so nothing else is added"""
+    return ENC_FRAME["libopus"] / 48000 if audio_enc(t) == "libopus" else 0.0
+
+
+def flac_block(t):
+    """largest block size (samples) in the STREAMINFO of FLAC track t's CodecPrivate, 0 when it has none: a frame
+    above it stops the decoder ("blocksize 4608 > 4096"), and ffmpeg's encoder writes 4608 at 48 kHz"""
+    p = t.get("private") or b""
+    return int.from_bytes(p[10:12], "big") if len(p) > 11 and p[:4] == b"fLaC" else 0
+
+
 def enc_opts(t, run_=None):
     """(ffmpeg options after -c:a/-ar/-ac that make audio track t decode under t's own CodecPrivate, why not): a
     one second tone is encoded with each candidate setting and the CodecPrivate it writes compared with ours. ([], None)
@@ -4307,8 +4548,8 @@ def enc_opts(t, run_=None):
     base = {"A_AAC": ["-profile:a", "aac_low"], "A_ALAC": ["-sample_fmt", "s32p" if (t.get("bits") or 16) > 16 else "s16p"],
             # under -strict -2 flac writes 32-bit frames from float input: other than the track's depth they stop the decoder
             # ("switching bps mid-stream")
-            "A_FLAC": ["-sample_fmt", "s32", "-bits_per_raw_sample", str(flac_bits(t))] if flac_bits(t) > 16 else
-            ["-sample_fmt", "s16"]}.get(c, [])
+            "A_FLAC": (["-sample_fmt", "s32", "-bits_per_raw_sample", str(flac_bits(t))] if flac_bits(t) > 16 else
+                       ["-sample_fmt", "s16"]) + (["-frame_size", str(flac_block(t))] if flac_block(t) else [])}.get(c, [])
     if c == "A_MS/ACM" and acm_fmt(t):
         f = acm_fmt(t)
         base = ["-b:a", str(f[3] * 8)] if enc.startswith("wma") else ["-block_size", str(f[4])] if enc.startswith("adpcm") else []
@@ -5926,6 +6167,9 @@ def plan(a, rep, work):
         for s, t in zip([x for x in ostreams if x.get("codec_type") == okind[ty]], [x for x in otr if x["type"] == ty]):
             oprof[t["number"]] = s
     ovs = oprof.get(vtn, {})
+    for t in otr:  # implicit HE-AAC is encoded as HE-AAC too (a plain AAC stretch decodes at the core rate, 19 ms late, under it)
+        if t["type"] == 2 and (r := sbr_rate(t, oprof.get(t["number"]))):
+            t["orate"] = r
     if lost:
         stats, ovid, lay = lost_model(orig, otr, vt, ovs, vcues, ca, A, ivt, end_t, after, after_v, gap_s, rep)
         if truth:
@@ -6204,6 +6448,12 @@ def plan(a, rep, work):
         s, t = strat[n], orig.tracks[n]
         lo_n, hi_n, _s = lay.get(n) or (ivt[0], end_t, None)
         toff = off + adj.get(n, 0.0) + st_shift
+        if t["codec"] != "A_TRUEHD" and (g := donor_gain_db(  # copied frames cannot take a gain: 1 dB or more off is a step
+                src, oaud.index(n), repl, rsel[n][0], cA, cB, off + adj.get(n, 0.0), None,
+                secs(orig.duration) if orig.duration else None, s["notes"])):
+            s["strategy"] = "encode"
+            s["notes"].append("frame copy not used: the donor is %+.1f dB from the original, the encode matches the level" % -g)
+            continue
         try:
             pre = window_packets(orig, cA - 3, cA, want={n}).get(n, [])
             post, tv = None, []
@@ -6275,6 +6525,8 @@ def plan(a, rep, work):
         """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
         as original track t"""
         ss += adj.get(t["number"], 0.0) - so
+        if t["type"] == 2:
+            ss += enc_lead(t, so)
         cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", repl,
                "-strict", "-2"]
         if t["type"] == 2:  # one thread each, as everywhere audio is made on the CPU
@@ -6317,7 +6569,8 @@ def plan(a, rep, work):
         timed(aux_cmd(t, idx, ss, dur) + ["-f", "matroska", out])
         m2, pk = read_stream(out)
         tn = sorted(x["number"] for x in m2.tracks.values())[0]
-        return ([(ts_, data, du) for tr, ts_, _k, data, du in pk if tr == tn],
+        pad = enc_pad(t) if t["type"] == 2 else 0.0
+        return ([(ts_ - pad, data, du) for tr, ts_, _k, data, du in pk if tr == tn and ts_ - pad >= -0.002],
                 canon(t["codec"]) == "A_AAC" and any(x["private"] != t["private"] for x in m2.tracks.values()))
 
     aud_drop = {}  # HE-AAC track -> (ticks of the original's frames after B that the encode takes over, file position where the last ends)

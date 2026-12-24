@@ -11,7 +11,6 @@ from tiering.offload import qualify as q
 from tiering.offload import state as st
 from test_qualify import REL, World
 from test_runner_contract import Rig
-from test_weekly import rotation_env, DAY3
 
 CH = 4096
 
@@ -216,60 +215,3 @@ def test_qualify_failed_event_carries_the_failed_step(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------------------------ weekly full read
-
-class TwoReads:
-    def __init__(self, answers):
-        self.answers, self.calls = answers, []
-
-    def sha256_full(self, path):
-        self.calls.append(path)
-        a = self.answers.get(path)
-        if a:
-            v = a.pop(0) if len(a) > 1 else a[0]
-            if v == "err":
-                raise am.AltMountError("boom")
-            return v
-        raise am.AltMountError("boom")
-
-
-def _weekly(tmp_path, first, second):
-    e = rotation_env(tmp_path, 2)
-    row = e.state.rows[f"{1:016x}"]
-    good = row["sha256"]
-    seq = [good if x == "good" else x for x in (first, second)]
-    rd = TwoReads({row["remote_path"]: seq})
-    return e, row, rd
-
-
-def test_weekly_fluke_is_not_failed(tmp_path):
-    e, row, rd = _weekly(tmp_path, "0" * 64, "good")
-    try:
-        e.run(reader=rd, now=DAY3)
-        assert row["state"] == "offloaded"
-        kinds = [k for _, k, _ in e.state.events]
-        assert "full_read_fluke" in kinds and "full_read_mismatch" not in kinds
-        assert rd.calls.count(row["remote_path"]) == 2
-    finally:
-        e.close()
-
-
-@pytest.mark.parametrize("second", ["1" * 64, "err"])
-def test_weekly_unstable_is_not_failed(tmp_path, second):
-    e, row, rd = _weekly(tmp_path, "0" * 64, second)
-    try:
-        e.run(reader=rd, now=DAY3)
-        assert row["state"] == "offloaded"
-        kinds = [k for _, k, _ in e.state.events]
-        assert "full_read_unstable" in kinds and "full_read_mismatch" not in kinds
-    finally:
-        e.close()
-
-
-def test_weekly_same_wrong_hash_twice_is_failed(tmp_path):
-    e, row, rd = _weekly(tmp_path, "0" * 64, "0" * 64)
-    try:
-        e.run(reader=rd, now=DAY3)
-        assert row["state"] == "failed"
-        assert "full_read_mismatch" in [k for _, k, _ in e.state.events]
-    finally:
-        e.close()

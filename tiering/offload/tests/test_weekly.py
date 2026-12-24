@@ -1,11 +1,9 @@
 import calendar
-import hashlib
 import os
 
 import pytest
 
 from fakes_intake import FakeNewznab, FakeNntp, FakeState, make_nzb
-from tiering.offload import altmount as am
 from tiering.offload import newznab as nz
 from tiering.offload import nntp_stat as ns
 from tiering.offload import weekly
@@ -41,6 +39,11 @@ class Env:
                          "restore_score": 1, "last_stat_ok_ts": DAY15 - 86400})
         self.state = FakeState(rows)
         self.report = str(tmp_path / "report.md")
+
+    def no_topup(self):
+        """The nightly's top-up of short backup lists (test_backups) searches tonight: these tests are of the check alone."""
+        for rid in self.state.rows:
+            self.state.kv[f"backups_next:{rid}"] = DAY15 + 10 ** 6
 
     def checkers(self):
         return ns.Checker(self.prim.cfg()), ns.Checker(self.sec.cfg())
@@ -167,84 +170,6 @@ def test_top_20_flagged_by_title(tmp_path):
         e.close()
 
 
-class SpyReader:
-    def __init__(self, good):
-        self.calls, self.good = [], good
-
-    def sha256_full(self, path):
-        self.calls.append(path)
-        if path in self.good:
-            return self.good[path]
-        raise am.AltMountError("boom")
-
-
-def rotation_env(tmp_path, n=20):
-    e = Env(tmp_path, [f"N{i:02d}" for i in range(n)])
-    for k, row in enumerate(e.state.rows.values()):
-        row["last_ok_ts"] = 1000 + (n - k) * 10  # the last row is the oldest
-        row["sha256"] = hashlib.sha256(row["remote_path"].encode()).hexdigest()
-    return e
-
-
-def test_monthly_full_read_rotates_by_oldest_last_ok(tmp_path):
-    e = rotation_env(tmp_path)
-    try:
-        good = {r["remote_path"]: r["sha256"] for r in e.state.rows.values()}
-        rd = SpyReader(good)
-        e.run(reader=rd, now=DAY3)  # 5% of 20 rows of equal size is one row
-        assert rd.calls == ["/N19.mkv"]
-        assert e.state.rows[f"{19:016x}"]["last_ok_ts"] == DAY3
-        e.run(reader=rd, now=DAY3 + 60)
-        assert rd.calls == ["/N19.mkv", "/N18.mkv"]  # moved on to the next oldest
-        assert "Full read check: 1 files" in e.text()
-    finally:
-        e.close()
-
-
-def test_full_read_not_run_after_first_week_unless_forced(tmp_path):
-    e = rotation_env(tmp_path, 4)
-    try:
-        rd = SpyReader({})
-        e.run(reader=rd, now=DAY15)
-        assert rd.calls == []
-        assert "No full read check this week." in e.text()
-        e.run(reader=rd, now=DAY15, monthly=True)
-        assert len(rd.calls) == 1
-    finally:
-        e.close()
-
-
-def test_full_read_mismatch_flags_and_keeps_old_last_ok(tmp_path):
-    e = rotation_env(tmp_path, 4)
-    try:
-        oldest = e.state.rows[f"{3:016x}"]
-        before = oldest["last_ok_ts"]
-        rd = SpyReader({oldest["remote_path"]: "0" * 64})
-        alerts = []
-        promote = e.run(reader=rd, now=DAY3, alert=alerts.append)
-        assert promote == []  # promoting cannot help: the remote copy is bad
-        assert oldest["state"] == "failed" and oldest["last_ok_ts"] == before
-        assert "hash mismatch" in oldest["restore_note"]
-        assert any("hash mismatch" in a and "N03" in a for a in alerts)
-        t = e.text()
-        assert "1 mismatches" in t and "Files marked failed this run: 1." in t
-        assert "## Failed files" in t and "- N03: full read hash mismatch" in t
-        assert oldest["nzb_path2"] and f"restore path: {oldest['nzb_path2']}" in t
-        assert ("N03" in t.split("## Alerts")[1].split("##")[0])
-    finally:
-        e.close()
-
-
-def test_full_read_error_is_failed_not_flagged(tmp_path):
-    e = rotation_env(tmp_path, 4)
-    try:
-        assert e.run(reader=SpyReader({}), now=DAY3) == []
-        assert "Files that failed to check: 1." in e.text()
-        assert "full_read_AltMountError: 1 files" in e.text()
-    finally:
-        e.close()
-
-
 def test_does_not_touch_non_offloaded_rows(env):
     env.state.rows[f"{0:016x}"]["state"] = "whole"
     env.run()
@@ -271,7 +196,7 @@ def test_single_provider_checks_the_primary_alone(env):
 def test_only_checks_the_named_rows_and_leaves_the_report(tmp_path):
     e = Env(tmp_path, ["a", "b"])
     first = sorted(e.state.rows)[0]
-    e.run(only={first}, monthly=False)
+    e.run(only={first})
     assert e.state.get(None, first).get("last_check_ts") == DAY15
     assert all(r.get("last_check_ts") is None for k, r in e.state.rows.items() if k != first)
     assert not os.path.exists(e.report)  # the nightly report stays the whole set's
