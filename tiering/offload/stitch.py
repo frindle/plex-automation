@@ -47,7 +47,7 @@ from collections import Counter
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
-from itertools import islice
+from itertools import accumulate, islice
 from operator import mul
 from types import SimpleNamespace
 
@@ -3540,6 +3540,11 @@ ENVELOPE_LEAD_S = 0.25
 
 def envelope(path, start, dur, track=0, rate=1000):
     """absolute sample values of audio track `track` mono at `rate` Hz; zero padded before time 0"""
+    return [abs(x) for x in pcm(path, start, dur, track, rate)]
+
+
+def pcm(path, start, dur, track=0, rate=1000):
+    """sample values of audio track `track` mono at `rate` Hz; zero padded before time 0"""
     pad = 0
     if start < 0:
         pad, dur, start = int(-start * rate), dur + start, 0.0
@@ -3555,7 +3560,7 @@ def envelope(path, start, dur, track=0, rate=1000):
     a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
     if sys.byteorder == "big":
         a.byteswap()
-    return [0] * pad + [abs(x) for x in a]
+    return [0] * pad + list(a)
 
 
 GREY_W, GREY_H = 32, 18
@@ -3715,9 +3720,35 @@ def best_lag(a, b, maxlag):
     return best[1], best[0]
 
 
-def align(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
+FINE_RATE, FINE_WIN_S, FINE_SPAN_S, FINE_MIN_CORR = 24000, 1.0, 0.003, 0.5
+
+
+def fine_offset(po, pr, o1, ws, off):
+    """`off` (exact to about 1 ms from the 1 kHz envelopes) refined at FINE_RATE over +-FINE_SPAN_S on the loudest
+    FINE_WIN_S of the original's window; `off` itself when that match is not clear or an unrelated read fails"""
+    w = int(FINE_WIN_S * 1000)
+    if len(o1) < w:
+        return off
+    cs = [0] + list(accumulate(o1))
+    i = max(range(len(o1) - w + 1), key=lambda k: cs[k + w] - cs[k])
+    t0 = ws + i / 1000
+    try:
+        with ThreadPoolExecutor(1) as ex:
+            f = ex.submit(pcm, po, t0, FINE_WIN_S, 0, FINE_RATE)
+            r = pcm(pr, t0 + off - FINE_SPAN_S, FINE_WIN_S + 2 * FINE_SPAN_S, 0, FINE_RATE)
+            o = f.result()
+        lag, corr = best_lag(o, r, int(FINE_SPAN_S * FINE_RATE))
+    except (NoOrigAudio, subprocess.SubprocessError, OSError, RuntimeError):
+        return off
+    # a lag at the edge of the span is a different peak, not a finer one
+    if corr < FINE_MIN_CORR or abs(lag) >= int(FINE_SPAN_S * FINE_RATE) - 1:
+        return off
+    return off + lag / FINE_RATE
+
+
+def align(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None, fine=False):
     """offset (replacement time - original time, seconds) and confidence from the first audio tracks
-    around original time ws..ws+wlen: coarse at 100 Hz over +-search, refined at 1 kHz over +-100 ms.
+    around original time ws..ws+wlen: coarse at 100 Hz over +-search, refined at 1 kHz over +-100 ms, and with `fine` at 24 kHz over +-3 ms on its loudest second.
     The two reads run side by side (separate ffmpegs); `reads` collects each one's (file, start, length, seconds)"""
     def read(who, path, start, dur):
         t = time.monotonic()
@@ -3736,7 +3767,8 @@ def align(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
     i0 = int((off1 - 0.1 - off0 + search) * 1000)
     seg = [0] * max(0, -i0) + r1[max(0, i0):max(0, i0) + len(o1) + 200]
     lag2, conf = best_lag(o1, seg, 100)
-    return off1 + lag2 / 1000, conf
+    off = off1 + lag2 / 1000
+    return (fine_offset(po, pr, o1, ws, off) if fine and conf >= MIN_CONF else off), conf
 
 
 # An original with no sound (or too little) near the gap: other places of it that have sound, else its picture.
@@ -3938,7 +3970,7 @@ def find_offset(src, repl, cA, cB, tail, rep, pre=2.0, post=0.5):
     silent = False  # conf is exactly 0 only when the original's window is all zeros (best_lag)
     if wlen > QUICK_ALIGN_S and tail >= 5:
         try:
-            qoff, qconf = align(src, repl, cA - pre - QUICK_ALIGN_S, QUICK_ALIGN_S, reads=reads)
+            qoff, qconf = align(src, repl, cA - pre - QUICK_ALIGN_S, QUICK_ALIGN_S, reads=reads, fine=True)
         except NoOrigAudio:
             qoff, qconf = 0.0, 0.0
         silent = qconf == 0.0
@@ -3956,7 +3988,7 @@ def find_offset(src, repl, cA, cB, tail, rep, pre=2.0, post=0.5):
     if silent and not any(sound_times(src, t, SOUND_PROBE_S) for t in range(int(ws), int(cA - pre - QUICK_ALIGN_S), 10)):
         return elsewhere()
     try:
-        off, conf = align(src, repl, ws, wlen, reads=reads)
+        off, conf = align(src, repl, ws, wlen, reads=reads, fine=True)
     except NoOrigAudio:
         return elsewhere()
     if conf == 0.0:

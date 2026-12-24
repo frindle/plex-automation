@@ -3763,9 +3763,14 @@ def test_track_shift_and_level_reads_keep_their_margins(monkeypatch):
     assert cmds[4] == (100 - 2.0 - st.LEVEL_WIN_S, st.LEVEL_WIN_S) and cmds[6] == (203.0, st.LEVEL_WIN_S)
 
 
+def _first_loud(a):
+    return next(i for i, x in enumerate(a) if abs(x) > 2000)
+
+
 def test_envelope_start_is_exact_on_avi_sound(tmp_path):
     # An input -ss on AVI AC-3 sound lands on its 32 ms chunk grid (up to 16 ms off); a decode that starts at 0 does not. Skips without ffmpeg; fails on the plain -ss read.
-    import shutil, subprocess
+    import shutil
+    import subprocess
     from array import array
     if not shutil.which("ffmpeg"):
         pytest.skip("no ffmpeg")
@@ -3776,5 +3781,30 @@ def test_envelope_start_is_exact_on_avi_sound(tmp_path):
     for start in (10.68, 10.66, 10.64):  # the plain input seek is 8, 4 and 16 ms off here
         ref = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", f, "-ss", "%.3f" % start, "-t", "1", "-ac", "1",
                               "-ar", "1000", "-f", "s16le", "-"], capture_output=True, check=True).stdout
-        first = lambda a: next(i for i, x in enumerate(a) if abs(x) > 2000)
-        assert abs(first(st.envelope(f, start, 1.0)) - first(array("h", ref[:len(ref) // 2 * 2]))) <= 1, start
+        assert abs(_first_loud(st.envelope(f, start, 1.0)) - _first_loud(array("h", ref[:len(ref) // 2 * 2]))) <= 1, start
+
+
+def _fine_noise(monkeypatch, shift):
+    # the donor is the original delayed by `shift` samples at FINE_RATE
+    rng = random.Random(7)
+    sig = [rng.uniform(-1, 1) for _ in range(5 * st.FINE_RATE)]
+    def pcm(path, start, dur, track=0, rate=1000):
+        i = int(round(start * rate)) - (shift if path == "r" else 0)
+        return sig[i:i + int(round(dur * rate))]
+    monkeypatch.setattr(st, "pcm", pcm)
+
+
+def test_fine_offset_refines_a_1khz_answer_to_the_sample(monkeypatch):
+    _fine_noise(monkeypatch, 31)  # 1.29 ms: the 1 kHz match says 1 ms
+    got = st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001)
+    assert abs(got - 31 / st.FINE_RATE) < 1e-9
+
+
+def test_fine_offset_keeps_the_answer_when_the_match_is_not_clear(monkeypatch):
+    rng = random.Random(1)
+    monkeypatch.setattr(st, "pcm", lambda path, start, dur, track=0, rate=1000: [rng.uniform(-1, 1) for _ in range(int(dur * rate))])
+    assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001  # unrelated sound
+    _fine_noise(monkeypatch, 200)  # 8 ms away: outside the span
+    assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001
+    monkeypatch.setattr(st, "pcm", lambda *a: (_ for _ in ()).throw(OSError("gone")))
+    assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001
