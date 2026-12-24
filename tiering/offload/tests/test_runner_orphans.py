@@ -221,6 +221,36 @@ def test_restored_row_with_another_name_at_l_counts_as_complete(w):
     assert not os.path.exists(stub) and not os.path.exists(man)
 
 
+@pytest.mark.parametrize("gone", ["stub", "stub and manifest"])
+def test_a_cleanup_stopped_after_its_unlink_is_finished(w, gone):
+    # killed between the unlink and the row's update: the rest went nowhere, and the new file at L
+    # stayed out of register because the row still named its path
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
+    chunks = man[:-len(".json")] + ".chunks"
+    open(chunks, "w").close()
+    os.unlink(stub)
+    if gone != "stub":
+        os.unlink(man)
+    w.run()
+    assert not os.path.exists(man) and not os.path.exists(chunks)
+    row = w.state.rows["o1"]
+    assert row["restore_note"] == "orphan cleaned" and row["lib_path"] is None
+    assert open(lib).read() == "new bytes"
+    assert events(w) == [("o1", "orphan_stub_removed", {"id": "o1", "size": 0})]
+
+
+def test_a_missing_stub_with_no_complete_l_or_no_disk_keeps_the_manifest(w):
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
+    os.unlink(stub)
+    os.unlink(lib)
+    w.run()
+    assert os.path.exists(man) and w.state.rows["o1"]["restore_note"] == "L replaced"
+    empty = w.tmp / "unmounted"
+    empty.mkdir()
+    w.cfg.stub_roots = str(empty)
+    assert w.runner._orphan_stub({"id": "o1", "stub_path": str(empty / "o1.mkv")}, ".mkv")[0] is None
+
+
 def test_restored_row_with_nothing_at_l_is_kept(w):
     lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
     os.unlink(lib)

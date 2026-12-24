@@ -3281,7 +3281,8 @@ class Runner:
 
     def _orphan_stub(self, row, ext):
         """(stub, lstat, None) when the row's stub is exactly <root>/<id><ext>, a regular
-        file with one link, directly in a stub root; else (None, None, why)."""
+        file with one link, directly in a stub root; (stub, None, None) when it is gone (a cleanup
+        stopped after its unlink); else (None, None, why)."""
         id = str(row["id"])
         stub = row.get("stub_path") or ""
         if not stub or "/" in id or id in ("", ".", ".."):
@@ -3292,6 +3293,11 @@ class Runner:
                 continue
             try:
                 ls = os.lstat(stub)
+            except FileNotFoundError:
+                with contextlib.suppress(OSError), os.scandir(root) as d:
+                    if next(d, None) is not None:
+                        return stub, None, None
+                return None, None, "the stub root is empty or not there"  # a disk not mounted
             except OSError:
                 return None, None, "the stub cannot be read"
             if not stat_mod.S_ISREG(ls.st_mode):
@@ -3420,9 +3426,10 @@ class Runner:
                 man = json.load(fh)
             if not isinstance(man, dict) or man.get("stub_path") != stub:
                 raise ValueError
-        except (OSError, ValueError):
-            self._orphan_note(id, "keep", "kept: the manifest is missing or its stub_path differs")
-            return None
+        except (OSError, ValueError) as e:
+            if ls is not None or not isinstance(e, FileNotFoundError):  # it goes right after the stub
+                self._orphan_note(id, "keep", "kept: the manifest is missing or its stub_path differs")
+                return None
         if self._orphan_l_is_ours(row, ext):
             self._orphan_note(id, "keep", "kept: L is (or may be) a tierfs symlink for this id")
             return None
@@ -3441,12 +3448,13 @@ class Runner:
         if self.deps.open_holders is None:
             self._orphan_note(id, "keep", "kept: no open-file check available")
             return None
+        size = ls.st_size if ls is not None else 0
         if not self.cfg.apply:
             self._orphan_note(id, "dry", "dry run: would remove stub %s (%d bytes) and manifest",
-                              stub, ls.st_size)
-            return ls.st_size
+                              stub, size)
+            return size
         try:
-            holders = self.deps.open_holders(stub)
+            holders = self.deps.open_holders(stub) if ls is not None else []
         except Exception as e:
             holders = [-1]
             log.error("orphan %s: open check failed: %s", id, type(e).__name__)
@@ -3461,10 +3469,13 @@ class Runner:
             self._orphan_note(id, "keep", "kept: the row or L changed during the check")
             return None
         try:
-            now_ls = os.lstat(stub)
-            if (now_ls.st_ino, now_ls.st_dev) != (ls.st_ino, ls.st_dev) or now_ls.st_nlink != 1:
+            if ls is not None:
+                now_ls = os.lstat(stub)
+                if (now_ls.st_ino, now_ls.st_dev) != (ls.st_ino, ls.st_dev) or now_ls.st_nlink != 1:
+                    raise OSError
+                os.unlink(stub)
+            elif os.path.lexists(stub):
                 raise OSError
-            os.unlink(stub)
         except OSError:
             self._orphan_note(id, "keep", "kept: the stub changed or cannot be removed")
             return None
@@ -3481,9 +3492,9 @@ class Runner:
         cols = set(getattr(self.state, "COLUMNS", None) or FALLBACK_COLUMNS)
         drop = {k: None for k in ("nzb_path", "nzb_path2", "twin_nzb_path") if k in cols}
         self.state.update_if(db, id, "failed", restore_note="orphan cleaned", lib_path=None, **drop)
-        self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": ls.st_size})
-        log.warning("orphan %s: stub and manifest removed (%d bytes)", id, ls.st_size)
-        return ls.st_size
+        self.state.log_event(db, id, "orphan_stub_removed", {"id": id, "size": size})
+        log.warning("orphan %s: stub and manifest removed (%d bytes)", id, size)
+        return size
 
     # ---- the marker that ends a player's wait
 
