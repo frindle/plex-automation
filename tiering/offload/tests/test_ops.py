@@ -418,6 +418,20 @@ def test_offload_refuses_modified_file(env):
     assert os.lstat(env.lib).st_nlink == 1
 
 
+def test_offload_of_a_file_replaced_before_the_link_goes_back_to_whole(env):
+    new = os.urandom(MIB)
+
+    def h(step):
+        if step == 1:  # an upgrade, or a move to another disk and back, lands before anything is linked
+            with open(env.lib + ".new", "wb") as f:
+                f.write(new)
+            os.rename(env.lib + ".new", env.lib)
+    r = env.offload(after_step=h)
+    row = st.get(env.db, ID)  # not failed: no stub holds the old file, and the register reads the one at L anew
+    assert not r.ok and row["state"] == "whole" and row["step"] == 0 and row["stub_path"] is None
+    assert open(env.lib, "rb").read() == new and not os.path.lexists(env.stub)
+
+
 # ---------------------------------------------------------------- refusals
 
 

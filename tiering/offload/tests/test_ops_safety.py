@@ -82,6 +82,21 @@ def test_new_import_during_offload_swap_is_put_back(env, monkeypatch):
     assert not os.path.lexists(env.manifest) and not os.path.lexists(env.chunks)
 
 
+def test_edit_in_place_during_offload_swap_goes_back_to_whole(env, monkeypatch):
+    def p(n):
+        if n == "offload.tmp_symlink":  # a tool writes L in place right before the exchange
+            with open(env.lib, "r+b") as f:
+                f.write(b"Z")
+            os.utime(env.lib, ns=(1, 1))
+    monkeypatch.setattr(ops, "_point", p)
+    r = env.offload()
+    row = st.get(env.db, ID)  # not failed: L is whole and still ours, the register reads the changed file anew
+    assert not r.ok and row["state"] == "whole" and row["step"] == 0 and row["stub_path"] is None
+    assert not os.path.islink(env.lib) and open(env.lib, "rb").read() == b"Z" + env.data[1:]
+    assert not os.path.lexists(env.lib + ops.TMP_SUFFIX) and not os.path.lexists(env.stub)
+    assert not os.path.lexists(env.manifest) and not os.path.lexists(env.chunks)
+
+
 def test_new_import_during_promote_swap_is_put_back(env, monkeypatch):
     env.offload()
     new = os.urandom(60 * MIB)
