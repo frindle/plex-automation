@@ -90,8 +90,11 @@ LOOK_BACK_S = 95.0  # the plan lines audio up over 90 s before A
 LOOK_AHEAD_S = 30.0  # and over 20 s after B
 MAX_JOBS = 4  # separate stretches in one file
 WIDEN_S = 30.0  # a stretch whose end picture cannot be joined (open GOP) ends at a later cue, this far at most
-MAX_RELEASES = 4  # releases one file's rebuild tries before its error stands (see _again)
-PICK_TRIES = 6  # picks of a release that fail in a row (no release tried) before the error stands
+PICK_TRIES = 6  # picks of a release that fail in a row (the first pick, _first_source) before the error stands
+GIVE_UP_S = 3600.0  # a stretch that has found no way for this long (no release left, or the host cannot encode) fails
+HOLD_PAUSES = (30.0, 60.0, 120.0, 300.0)  # between rounds once every release was tried or the host cannot encode: at most 12 rounds an hour
+MACHINE_ALERT_S = 300.0  # a stretch held this long for the host, not the files, is told once
+FAILURES_KEPT = 24  # why-lines of the tries kept for the alert
 RETRY_PAUSES = (10.0, 30.0)  # a stretch whose build failed is tried again with the same release after each
 PROGRESS_S = 60.0  # a rebuild that builds pieces for minutes says how far it is at least this often
 LIVE_LEAD_S = 30.0  # one CHUNK_S of built picture kept ahead of the viewer, taken as playing at 1x from when they waited: pessimistic, real playback starts later and players read ahead
@@ -112,8 +115,8 @@ class RescueError(Exception):
 
 
 class _NoGpu(RescueError):
-    """no GPU encoder opened at this look and the CPU may not encode video: the rebuild looks again
-    (GPU_OPEN_TRIES) before the error stands"""
+    """no GPU encoder opened at this look and the CPU may not encode video: the rebuild holds and
+    looks again (_machine)"""
 
 
 def work_dir(stub, id) -> str:
@@ -178,7 +181,6 @@ ENC_RECHECK_S = 60.0  # the GPU is shared (Plex transcodes on it too): look agai
 _ENC_LOCK = threading.Lock()
 GPU_TRIES = 3  # a GPU encode of a piece that fails is tried this many times in all,
 GPU_WAIT_S = 5.0  # this far apart (a busy GPU frees its encode sessions as transcodes end)
-GPU_OPEN_TRIES = 6  # looks for a GPU encoder that find none before a stretch's rebuild gives up (RETRY_PAUSES apart)
 HEVC = "V_MPEGH/ISO/HEVC"
 # An HEVC picture up to this size is rebuilt by libx265 with the original's SPS (stitch.share_sps): Plex's
 # GPU transcode stops at an SPS that changes mid-stream (exit 218 in a live test, 12-12), and the GPU's
@@ -529,6 +531,27 @@ class _GpuGaveUp(Exception):
         self.why = why
 
 
+_DEVICE = re.compile(r"(?i)device failed|no capable device|OpenEncodeSession|out of memory|cannot allocate|"
+                     r"temporarily unavailable|no such device|device or resource busy|too many (?:open )?(?:encode )?sessions")
+_BAD_DATA = re.compile(r"(?i)invalid data found|error while decoding|moov atom not found|truncated|corrupt")
+
+
+def _blame(e) -> str:
+    """who a failure is the fault of: "orig" (no other release helps), "donor" (the next release, at
+    once: the same one fails the same way) or "machine" (the GPU or the host: another encoder, then
+    wait and look again). "" when it is not known: the same release is tried again first."""
+    if isinstance(e, sx.OrigRefuse):
+        return "machine" if sx.CPU_OFF in str(e) else "orig"
+    if isinstance(e, (_NoGpu, _GpuGaveUp)):
+        return "machine"
+    if isinstance(e, sx.Refuse):
+        return "donor"
+    if isinstance(e, sx.ToolError):
+        t = str(e)
+        return "machine" if _DEVICE.search(t) else "donor" if _BAD_DATA.search(t) else ""
+    return ""
+
+
 _URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S+")
 _IP = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 _SECRET = re.compile(r"(?i)\b(?:api[-_ ]?key|token|passw(?:or)?d|secret|auth\w*)\b\s*[=:]\s*\S+|\bbearer\s+\S+")
@@ -558,7 +581,7 @@ class Rescue:
     are made one, so none waits for a chunk only a later one writes."""
 
     def __init__(self, row, stub, fpath, chunk_size, n_chunks, pick, want=None, encoder=None,
-                 plan=None, build=None, on_error=None, on_take=None):
+                 plan=None, build=None, on_error=None, on_take=None, on_hold=None):
         self.id, self.stub, self.fpath = row["id"], stub, fpath
         self.cs, self.n = chunk_size, n_chunks
         self.start, self.end = row["head_len"], row["size"] - row["tail_len"]
@@ -569,6 +592,9 @@ class Rescue:
         self._pick, self._want, self._enc = pick, want, encoder
         self._on_error = on_error  # told why when the rebuild gives up (an alert), never raises into it
         self._on_take = on_take  # told once, in a thread of its own, when the first stretch is taken (an alert)
+        self._on_hold = on_hold  # told once when a stretch is held for the host for MACHINE_ALERT_S (an alert)
+        self._held_told = False
+        self._bad_enc: set = set()  # GPU encoders that failed this file: another of the family is tried
         self._told = False
         self._plan, self._build = plan or sx.plan, build or sx.build_chunk
         self.work = work_dir(stub, self.id)
@@ -1047,9 +1073,11 @@ class Rescue:
                     self._one(job)
                 except _GpuGaveUp as e:
                     # the GPU cannot encode this file now (its sessions are taken, or the format is
-                    # not one it takes): the CPU encoder plans the stretch again (the pieces built stay)
+                    # not one it takes): the CPU encoder plans the stretch again only when the owner
+                    # allowed it; else another GPU encoder, or the stretch waits for the host (_machine)
                     if not sx.cpu_encode():
-                        raise RescueError("the GPU encode failed and " + sx.CPU_OFF + ": " + e.why)
+                        self._machine(job, e)
+                        continue
                     cpu = "libsvtav1" if "av1" in str(e) else "libx265" if "hevc" in str(e) else "libx264"
                     log.warning("live stitch of %s: the GPU encode failed (%s); the CPU (%s) takes over",
                                 self.id[:8], e.why, cpu)
@@ -1058,15 +1086,7 @@ class Rescue:
                 except _NoGpu as e:
                     # the GPU is shared with Plex and a probe encode can fail under load: no other release
                     # changes that, so the same one waits and looks again; the viewer sees no error meanwhile
-                    looks = job["gpu_looks"] = job.get("gpu_looks", 0) + 1
-                    if looks >= GPU_OPEN_TRIES:
-                        raise
-                    pause = RETRY_PAUSES[min(looks, len(RETRY_PAUSES)) - 1]
-                    self.failures.append(f"{type(e).__name__}: {e}")
-                    log.warning("live stitch of %s: no GPU encoder opens; looking again in %.0f s", self.id[:8], pause)
-                    self._again_state(job)
-                    if self._stop.wait(pause):
-                        raise _Stopped() from None
+                    self._machine(job, e)
                 except (_Stopped, RescueError):
                     raise  # closed, or a fault of the stretch's layout no release changes
                 except sx.JoinRefuse as e:
@@ -1340,6 +1360,11 @@ class Rescue:
                 return self._build(S, c)
             except sx.ToolError as e:
                 why = _why(e, n=900, tail=True)  # all of err_text: the encoder's first line says why
+                blame = _blame(e)
+                if blame == "donor":
+                    raise  # the release's own data: the same command reads the same bytes
+                if blame == "machine" and enc.endswith(("_nvenc", "_qsv")):
+                    raise _GpuGaveUp(enc, why) from None  # a failed device is not helped by the same command
                 if i == GPU_TRIES - 1:
                     if enc.endswith(("_nvenc", "_qsv")):
                         raise _GpuGaveUp(enc, why) from None
@@ -1516,15 +1541,22 @@ class Rescue:
         (the viewer keeps waiting at it and sees no error): a fault that may pass (a read of the
         replacement, an encode) is tried again with the same release after RETRY_PAUSES; a plan
         that release cannot meet (another cut or speed, timing, room), or a fault that stays, gives
-        way to the next release. The pieces already written stay. Only after MAX_RELEASES, or a
-        refusal the original itself causes (sx.OrigRefuse: no release changes it), does e stand."""
+        way to the next release at once (_blame). When none is left, or the host cannot encode, it holds
+        and asks again with growing pauses (_pause, _machine). The pieces already written stay. Only after
+        GIVE_UP_S of that, or a refusal the original itself causes (sx.OrigRefuse: no release changes
+        it), does e stand."""
         why = f"{type(e).__name__}: {_why(e, 200)}"
-        self.failures.append(why)
-        if job["state"] == "applied" or isinstance(e, sx.OrigRefuse):
+        self._fail(why)
+        blame = _blame(e)
+        if job["state"] == "applied" or blame == "orig":
             raise e  # its records failed after it stood, or no release can rebuild it
+        if blame == "machine":
+            self._machine(job, e)
+            return
+        self._overdue(job, e)
         tries = job["tries"] = job.get("tries", 0) + 1
         self._again_state(job)
-        if not isinstance(e, sx.Refuse) and tries <= len(RETRY_PAUSES):
+        if blame == "" and tries <= len(RETRY_PAUSES):
             log.warning("live stitch of %s: the stretch at %d failed (%s); again in %.0f s",
                         self.id[:8], job["A"], why, RETRY_PAUSES[tries - 1],
                         exc_info=e if tries == 1 else None)  # the first try's traceback: a bug shows its line
@@ -1532,19 +1564,13 @@ class Rescue:
                 raise _Stopped() from None
             return
         if self._src is None and not self._src_remote:
-            # the pick itself failed (an indexer or an import): it tried no release, so it takes none of
-            # their turns; it is tried again after the longest pause, PICK_TRIES times in all
-            job["pick_fails"] = job.get("pick_fails", 0) + 1
-            if job["pick_fails"] >= PICK_TRIES:
-                raise e
-            log.warning("live stitch of %s: no release to rebuild from yet (%s); picking again in %.0f s",
-                        self.id[:8], why, RETRY_PAUSES[-1])
-            if self._stop.wait(RETRY_PAUSES[-1]):
-                raise _Stopped() from None
+            # the pick itself failed (an indexer, an import, or no release is left): the releases tried
+            # may answer now, so they are asked again, after a pause that grows
+            if self._tried:
+                self._tried.clear()
+            self._pause(job, e, why)
             job["tries"] = 0
             return
-        if len(self._tried) + 1 >= MAX_RELEASES:
-            raise e
         log.warning("live stitch of %s: release %d cannot rebuild the stretch at %d (%s); trying the next",
                     self.id[:8], len(self._tried) + 1, job["A"], why)
         with self._wlock:
@@ -1557,6 +1583,55 @@ class Rescue:
         with self._cv:
             for j in self._jobs:
                 j["tries"] = 0
+
+    def _fail(self, why):
+        self.failures.append(why)
+        del self.failures[:-FAILURES_KEPT]
+
+    def _overdue(self, job, e):
+        """GIVE_UP_S after the stretch first failed, with or without a release in hand, e stands"""
+        if time.monotonic() - job.setdefault("held_since", time.monotonic()) >= GIVE_UP_S:
+            raise e
+
+    def _pause(self, job, e, why):
+        """wait, with a pause that grows (HOLD_PAUSES), for something to change; the error stands only
+        after GIVE_UP_S of it. The viewer keeps waiting at the stretch meanwhile."""
+        self._overdue(job, e)
+        now, since = time.monotonic(), job["held_since"]
+        n = job["holds"] = job.get("holds", 0) + 1
+        pause = HOLD_PAUSES[min(n, len(HOLD_PAUSES)) - 1]
+        log.warning("live stitch of %s: nothing to rebuild the stretch at %d from now (%s); again in %.0f s",
+                    self.id[:8], job["A"], why, pause)
+        if now - since >= MACHINE_ALERT_S and not self._held_told and self._on_hold is not None:
+            self._held_told = True
+            try:
+                self._on_hold(why)
+            except Exception as e2:  # noqa: BLE001  # a lost alert never hides the wait
+                log.warning("live stitch alert not sent: %s", type(e2).__name__)
+        if self._stop.wait(pause):
+            raise _Stopped() from None
+
+    def _machine(self, job, e):
+        """The host, not the files, cannot encode now (no GPU encoder opens, or its device failed).
+        Another GPU encoder of the same family takes the file if none of it is built yet (one file
+        keeps one encoder); else the stretch holds and looks again (_pause). Never the CPU here."""
+        why = f"{type(e).__name__}: {_why(e, 200)}"
+        self._fail(why)
+        self._again_state(job)
+        if isinstance(e, _GpuGaveUp):
+            enc = str(e.args[0])
+            self._bad_enc.add(enc)
+            if not any(j.get("built") or j["state"] == "applied" for j in self._jobs):
+                alt = next((g for gs in _GPUS.values() for g in gs
+                            if g not in self._bad_enc and g.split("_")[0] == enc.split("_")[0]), None)
+                if alt:
+                    log.warning("live stitch of %s: %s failed (%s); %s takes the file", self.id[:8], enc, e.why, alt)
+                    self._enc = (alt, None)
+                    return
+            self._bad_enc.clear()  # every one failed: all are looked at again after the pause
+            self._enc = None
+            e = RescueError("the GPU encode failed and " + sx.CPU_OFF + ": " + e.why)  # what stands if it lasts
+        self._pause(job, e, why)
 
     def _again_state(self, job):
         """before a stretch is tried again: the bytes under any patch it wrote go back (its plan reads
