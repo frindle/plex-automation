@@ -1778,15 +1778,17 @@ class Runner:
             self.stop.wait(wait)
 
     def _page_check_forever(self):
-        db = self._open()
+        db = None
         while not self.stop.is_set():
             self.page_wake.wait(60)
             self.page_wake.clear()
             try:
+                if db is None:  # opened here: a database that is busy at the start must not end the thread
+                    db = self._open()
                 self._page_swap_retry(db)
             except Exception as e:  # noqa: BLE001
                 log.error("play-screen swap retry failed: %s: %s", type(e).__name__, e)
-            while not self.stop.is_set():
+            while db is not None and not self.stop.is_set():
                 with self.mu:
                     if not self.page_q:
                         break

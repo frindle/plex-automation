@@ -166,3 +166,19 @@ def test_a_parked_swap_whose_retry_could_not_start_is_tried_again(tmp_path, monk
     h.run._page_swap_retry(w.db)
     h.run.join()
     assert TR.owner_id(w) != OLD and OLD not in h.run.page_wait and OLD not in h.run.night_swaps
+
+
+def test_the_page_thread_outlives_a_database_that_is_busy_at_its_start(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    real, tries = h.run._open, []
+
+    def opened():
+        tries.append(1)
+        if len(tries) == 1:
+            raise RuntimeError("database is locked")
+        h.run.stop.set()  # the second round got its connection: end the loop
+        return real()
+    h.run._open = opened
+    h.run.page_wake.wait = lambda timeout=None: True  # no 60 s between the rounds
+    h.run._page_check_forever()
+    assert len(tries) == 2
