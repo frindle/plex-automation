@@ -1077,6 +1077,44 @@ def test_load_deps_confirm_exact_judges_articles_across_both_providers(tmp_path,
     assert deps.confirm_exact(None, row) == "readable" and len(reads) == 2
 
 
+def test_the_par2_way_gets_a_reader_that_remembers_nothing_of_the_own_articles_try(tmp_path, monkeypatch):
+    mod = {n: importlib.import_module(f"{runner.__package__}.{n}")
+           for n in ("ops", "altmount", "usenet_read", "nntp_stat", "repair")}
+    from offload import wiring
+    for n in ("qualify_from_env", "weekly_from_env", "check"):
+        monkeypatch.setattr(wiring, n, lambda env=None: None)
+    monkeypatch.delenv("TIERING_QUALIFY_FACTORY", raising=False)
+    monkeypatch.setattr(mod["altmount"], "WebDavReader", lambda: "reader")
+    monkeypatch.setattr(mod["altmount"], "ImportClient", lambda reader=None, fix_nzb=None: None)
+    monkeypatch.setattr(mod["ops"], "_read_restore_nzb", lambda p: b"<nzb/>")
+    monkeypatch.setattr(mod["nntp_stat"].ProviderCfg, "from_env", classmethod(lambda cls, n, env=None: n))
+    closed, used = [], []
+
+    class File:
+        def __init__(self, *a, **kw):
+            pass
+
+        def close(self):
+            closed.append(self)
+
+    class Hook:
+        def __init__(self, db, id, nzb, read, usenet):
+            self.usenet = usenet
+
+        def restore_own(self, *a):
+            used.append(self.usenet())
+
+        def restore(self, *a):
+            used.append(self.usenet())
+            return {"lost": 1}
+    monkeypatch.setattr(mod["usenet_read"], "UsenetFile", File)
+    monkeypatch.setattr(mod["repair"], "Hook", Hook)
+    deps = runner.load_deps(Config(db=str(tmp_path / "t.db"), gate_path_map=[("/a", "/b")]))
+    row = {"id": "a", "nzb_path": "n", "remote_path": "/r/a.mkv", "size": 9}
+    assert deps.repair_exact(None, row, "lib", "tmp", "w", [(0, 1)])[1] == {"lost": 1}
+    assert len(used) == 2 and used[0] is not used[1] and closed == used  # both are closed
+
+
 def test_register_unhealthy_results_block_demotes_and_alert(tmp_path, monkeypatch):
     def r(**kw):
         return {"listed": 100, "missing_local": 0, "ambiguous": 0, "errors": 0, **kw}

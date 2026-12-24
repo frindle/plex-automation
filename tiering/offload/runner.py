@@ -1214,8 +1214,11 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
         try:
             h = par2_repair.Hook(db, row["id"], row["nzb_path"], ops._read_restore_nzb,
                                  lambda: arts.usenet(row.get("remote_path")))
-            stats = ranges and h.restore_own(lib, ops.CHUNK_SIZE, tmp, want, ranges) \
-                or h.restore(lib, int(row["size"]), ops.CHUNK_SIZE, tmp, want)
+            stats = ranges and h.restore_own(lib, ops.CHUNK_SIZE, tmp, want, ranges)
+            if not stats:
+                arts.close()  # a new reader: this one remembers what failed and which provider was down
+                arts.files.clear()
+                stats = h.restore(lib, int(row["size"]), ops.CHUNK_SIZE, tmp, want)
             return (h, stats) if stats else None
         finally:
             arts.close()
@@ -4076,6 +4079,7 @@ class Runner:
         in under the checks of a release swap (Plex idle, no open reader, still the file the row describes); the
         stitched file stays in `<stub root>/<id>.held` for the grace days (repair.prune_held). Never while somebody
         plays it. True when the row's sha256 is the original's again. Never raises."""
+        from . import livestitch
         from . import substitute as sub
         d = self.deps
         if not (self.cfg.apply and d.repair_exact and os.environ.get("TIERING_PAR2_REPAIR") != "0"
@@ -4112,9 +4116,14 @@ class Runner:
                 return False
             tmp = f"{lib}{ops.TMP_SUFFIX}-par2"
             # the newest stitch: the file before it had `was`, so only its stretches differ from it
-            last = [e for e in self.state.events(db, id) if e["kind"] == "stitched"][-1:]
-            ranges = [(int(a), int(z)) for a, z in (last[0].get("detail") or {}).get("ranges") or []] \
-                if last and (last[0].get("detail") or {}).get("was") == was else []
+            ev = ([e.get("detail") or {} for e in self.state.events(db, id) if e["kind"] == "stitched"] or [{}])[-1]
+            ranges = list(ev.get("ranges") or []) if ev.get("was") == was else []
+            if ranges:
+                near = ev.get("patched")
+                if near is None:  # an older event: the patches lie beside a stretch and in the cues at either end
+                    m = 64 << 20
+                    near = [[0, m], [ls.st_size - m, ls.st_size]] + [[a - m, z + m] for a, z in ranges]
+                ranges = [(max(a, 0), min(z, ls.st_size)) for a, z in livestitch._merged([*ranges, *near])]
             with self._grab(db, id):
                 got = d.repair_exact(db, row, lib, tmp, was, ranges)
                 if got is None:

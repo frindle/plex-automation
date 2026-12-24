@@ -777,6 +777,23 @@ def test_a_stitched_file_whose_articles_are_all_there_is_whole_again_without_rec
     assert st.kv_get(h.db, "par2_repair:r1")["outcome"] == "intact"
 
 
+def test_a_file_rebuilt_but_not_swapped_in_is_built_again_at_the_next_try(tmp_path):
+    p, lib, h, tmp, want = own(tmp_path, lambda p: Strict(p, []))
+    assert h.restore_own(lib, C, tmp, want, SPANS)
+    os.unlink(tmp)  # somebody opened the file meanwhile: the runner did not swap
+    assert h.restore_own(lib, C, tmp, want, SPANS) and open(tmp, "rb").read() == p.data
+
+
+def test_an_upload_that_lost_nothing_may_be_repaired_from_par2_later(tmp_path):
+    p, lib, h, tmp, want = own(tmp_path, lambda p: Strict(p, []), vols=((0, 1),))
+    h._open()
+    h._done("usenet", False)  # an earlier PAR2 try ended on a provider error and left its state
+    stats = h.restore_own(lib, C, tmp, want, SPANS)
+    h.repaired(stats["chunks"], stats)
+    s = st.kv_get(h.db, "par2_repair:r1")
+    assert s["outcome"] == "intact" and repair.allowed(s, h.key, 1000.0)
+
+
 def test_one_article_gone_ends_the_try_quietly_and_the_par2_way_still_has_all_its_tries(tmp_path):
     p, lib, h, tmp, want = own(tmp_path, lambda p: Strict(p, [(9 * S, 10 * S)]))
     assert h.restore_own(lib, C, tmp, want, SPANS) is None and not os.path.exists(tmp)
@@ -784,6 +801,13 @@ def test_one_article_gone_ends_the_try_quietly_and_the_par2_way_still_has_all_it
     assert st.kv_get(h.db, "par2_repair:r1") is None  # no PAR2 try used, none recorded
     assert h.restore(lib, len(p.data), C, tmp, want) is None  # today's path goes on as it was
     assert st.kv_get(h.db, "par2_repair:r1")["outcome"] == "no_recovery"
+
+
+def test_a_missing_article_is_met_before_the_file_is_copied(tmp_path, monkeypatch):
+    p, lib, h, tmp, want = own(tmp_path, lambda p: Strict(p, [(10 * S, 11 * S)]))
+    monkeypatch.setattr(repair, "build_exact", lambda *a: pytest.fail("the file was copied"))
+    assert h.restore_own(lib, C, tmp, want, SPANS) is None
+    assert st.kv_get(h.db, "own_articles:r1")["outcome"] == "article_missing"
 
 
 def test_an_unclear_answer_from_the_provider_is_not_a_loss(tmp_path):
@@ -796,11 +820,14 @@ def test_an_unclear_answer_from_the_provider_is_not_a_loss(tmp_path):
 
 
 def test_a_wrong_hash_removes_the_temp_file_and_leaves_the_library_file(tmp_path):
-    p, lib, h, tmp, _ = own(tmp_path, lambda p: Strict(p, []))
+    now = [1000.0]
+    p, lib, h, tmp, want = own(tmp_path, lambda p: Strict(p, []), clock=lambda: now[0])
     before = open(lib, "rb").read()
     assert h.restore_own(lib, C, tmp, "0" * 64, SPANS) is None
     assert not os.path.exists(tmp) and open(lib, "rb").read() == before
     assert st.kv_get(h.db, "own_articles:r1")["outcome"] == "sha_mismatch"
+    now[0] += repair.TRY_SPAN_S  # the same bytes give the same hash: the whole file is not copied again every day
+    assert h.restore_own(lib, C, tmp, want, SPANS) is None and not os.path.exists(tmp)
 
 
 def test_the_own_articles_try_is_limited_like_the_par2_way(tmp_path):

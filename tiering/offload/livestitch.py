@@ -153,6 +153,11 @@ def undo(stub, id) -> list:
     return _first_wins((s or {}).get("jobs") or [])
 
 
+def patched(stub, id) -> list:
+    """[[lo, hi)] that hold every byte of `undo` (the cues, the picture and the sound beside a stretch)"""
+    return _merged((p, p + (1 << 16)) for p, _b in undo(stub, id))
+
+
 def edges(stub, id) -> dict:
     """{(lo, hi): blake3 hex} of the original bytes beside each stretch, in the chunks it shares
     with them"""

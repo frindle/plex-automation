@@ -431,7 +431,8 @@ class Hook:
         """Before `restore`, no recovery volumes needed: ``tmp`` = ``lib`` with the rebuilt ``ranges`` read again from the
         upload's own articles (every article must be there: nothing is ever filled with zeros), checked against ``want``.
         The stats ("lost" 0: the upload lost nothing, so `repaired` never strikes it), or None when not tried (the last tries
-        say no) or it failed (the outcome is kept in kv ``own_articles:<id>``, tries counted like the PAR2 way's)."""
+        say no) or it failed (the outcome is kept in kv ``own_articles:<id>``, tries counted like the PAR2 way's). A
+        success is not final: a viewer can still stop the swap, and the next try builds the file again."""
         try:
             from .qualify import content_key  # lazy: qualify is heavy
             key = content_key(self.read_nzb(self.nzb_path))
@@ -448,6 +449,10 @@ class Hook:
         st.kv_set(self.db, OWN + self.id, {**rec, "outcome": "running"})  # counted at once: a crash mid-try is a try
         fd = os.open(lib, os.O_RDONLY)
         try:
+            for a, z in ranges:  # a missing article ends the try here, not after most of the file was copied
+                for o in range(a, z, chunk_size):
+                    usenet.read(o, min(chunk_size, z - o))
+
             def fill(o, n):
                 b = bytearray(os.pread(fd, n, o))
                 for a, z in ranges:
@@ -465,11 +470,11 @@ class Hook:
         except OSError:
             out = "local"
         else:
-            st.kv_set(self.db, OWN + self.id, {**rec, "outcome": "whole", "final": True})
+            st.kv_set(self.db, OWN + self.id, {**rec, "outcome": "whole"})
             return {"lost": 0, "blocks": 0, "chunks": 0, "bytes": sum(z - a for a, z in ranges)}
         finally:
             os.close(fd)
-        st.kv_set(self.db, OWN + self.id, {**rec, "outcome": out})
+        st.kv_set(self.db, OWN + self.id, {**rec, "outcome": out, "final": out == "sha_mismatch"})
         log.info("%s: the upload's own articles do not rebuild it: %s", self.id, out)
         return None
 
@@ -496,9 +501,10 @@ class Hook:
             log.warning("%s: test row repaired from PAR2: its upload is not struck", self.id)
         else:
             old = load_state(self.db, self.id) or {}  # none after an own-articles rebuild: no PAR2 try was made
-            # nothing was lost (the articles read back after all): the upload is healthy and is never struck
+            # nothing was lost (the articles read back after all): the upload is healthy, is never struck and may
+            # be repaired when it does lose something
             st.kv_set(self.db, KEY + self.id, {**old, "outcome": "repaired" if stats["lost"] else "intact",
-                                               "final": True, "struck": False,
+                                               "final": bool(stats["lost"]), "struck": False,
                                                **{k: v for k, v in stats.items() if k != "chunks"}})
         st.log_event(self.db, self.id, "parity_repaired", {"chunks": chunks, "slices": stats["lost"],
                                                           "bytes": stats["bytes"], **note})
