@@ -449,6 +449,28 @@ def test_a_victim_keeps_its_slot_counted_until_it_is_closed():
     assert seen == [1] and budget(cfg).used == 1 and c is not a
 
 
+def test_an_expired_idle_link_is_closed_before_a_taker_waits_and_counted_until_then():
+    """A background taker that had to wait held the expired links open and uncounted for its
+    whole wait: other takers opened new ones beside them, past the provider's limit."""
+    cfg = cfg_of(conns=3, port=4)  # the background share is 1
+    busy = ns.take(cfg, factory=FakeConn)  # and it is out
+    p = ns.take(cfg, priority=True, factory=FakeConn)
+    ns.give(cfg, p, ok=True, priority=True, factory=FakeConn)
+    b = budget(cfg)
+    b.idle = [(c, f, t - ns.IDLE_MAX_S - 1) for c, f, t in b.idle]  # idle for too long
+    seen, got = [], []
+    p.close = lambda: seen.append(b.used)  # the count at the moment the old link closes
+    t = threading.Thread(target=lambda: got.append(ns.take(cfg, deadline=time.monotonic() + WAIT, factory=FakeConn)))
+    t.start()
+    try:
+        until(lambda: seen, "the expired link to be closed while the taker waits")
+        assert seen == [2] and b.used == 1 and not got
+    finally:
+        ns.give(cfg, busy, ok=True, factory=FakeConn)
+        t.join(WAIT)
+    assert got == [busy]
+
+
 def test_peek_takes_its_link_from_the_budget(srv):
     from tiering.offload import rar_peek
     cfg = srv.cfg(conns=1, timeout=0.2)
