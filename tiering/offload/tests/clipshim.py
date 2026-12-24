@@ -34,9 +34,9 @@ NOT_ENCODER = {"copy", "rawvideo", "wrapped_avframe", "png", "mjpeg", "bmp", "pp
 HW = re.compile(r"nvenc|qsv|vaapi|videotoolbox|amf|v4l2m2m|omx|mediacodec|_mf$|cuvid|vulkan|_cuda|nvdec")
 # a video output with no codec named gets ffmpeg's default CPU encoder, unless it is one of these
 NO_VIDEO_FMT = {"null", "md5", "framemd5", "hash", "framehash", "crc", "framecrc", "image2", "rawvideo", "yuv4mpegpipe", "wav",
-                "flac", "mp3", "mp2", "ac3", "eac3", "s16le", "s32le", "f32le", "data", "srt", "ass", "webvtt", "ffmetadata", "mka"}
+                "flac", "mp3", "mp2", "ac3", "eac3", "truehd", "s16le", "s32le", "f32le", "data", "srt", "ass", "webvtt", "ffmetadata", "mka"}
 NO_VIDEO_EXT = {"png", "jpg", "jpeg", "bmp", "ppm", "pgm", "tif", "tiff", "y4m", "yuv", "raw", "pcm", "wav", "flac", "mp3", "mp2", "ac3",
-                "eac3", "dts", "aac", "m4a", "mka", "opus", "ogg", "srt", "ass", "vtt", "txt", "json", "md5", "null", "log"}
+                "eac3", "thd", "dts", "aac", "m4a", "mka", "opus", "ogg", "srt", "ass", "vtt", "txt", "json", "md5", "null", "log"}
 CONTAINER_EXT = {"mkv", "mp4", "avi", "mov", "ts", "m2ts", "webm", "m4v", "mpg", "mpeg", "ivf", "hevc", "h264", "h265", "obu"}
 
 # Backstop that does not trust parse_ffmpeg: any codec option anywhere in argv naming one of these is refused before the real ffmpeg runs
