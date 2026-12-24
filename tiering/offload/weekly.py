@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import collections
 import json
+import logging
 import os
 import time
 import uuid
@@ -66,8 +67,11 @@ from datetime import datetime, timezone
 from .altmount import ReadStopped
 from .newznab import NewznabError, archive_nzb, nzb_segment_ids, read_archived
 from .nntp_stat import NntpUnavailable
-from .qualify import _SOFT, present, score_with_packs, stat_nzb_bytes, stat_status
+from . import backups
+from .qualify import _SOFT, content_key, present, score_with_packs, stat_nzb_bytes, stat_status
 from .substitute import BAD_KEY
+
+log = logging.getLogger(__name__)
 
 STALE_DAYS = 3  # an offloaded row without a complete STAT check this long raises an alert
 STREAK = 3
@@ -222,6 +226,21 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         """STAT the stored restore NZB on both providers: ok, missing or unchecked."""
         return stat_status(path, providers, dead)
 
+    def check_backup(rid, nzb, own, n2):
+        """(status, ids) of one backup: ok, missing or unchecked as stat_restore says, or dead
+        when it is no alternative at all (gone from the archive, empty, the same upload as ours,
+        or a swap found it junk or another cut)."""
+        if not os.path.exists(n2):
+            return "dead", frozenset()
+        try:
+            ids2 = nzb_segment_ids(read_archived(n2))
+        except Exception:  # noqa: BLE001
+            ids2 = frozenset()
+        if not ids2 or n2 == nzb or not ids2.isdisjoint(own) \
+                or n2 in (state.kv_get(db, f"{BAD_KEY}:{rid}") or ()):
+            return "dead", ids2
+        return stat_restore(n2), ids2
+
     def confirm_gone(ids) -> set:
         """STAT the ids once more on every provider; those missing on all of them."""
         nonlocal trouble
@@ -337,37 +356,33 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 lost_rows.append({"id": rid, "title": _title(row), "articles": len(sure)})
                 state.log_event(db, rid, "articles_gone", {"articles": len(sure)})
 
-        # restore path
+        # restore path: every backup on the row's list is STATed (no grab); an indexer is asked
+        # only when none is left. Short lists are topped up after the rows, in `backups.fill`.
         if has_nzb:
+            n2_dead = False
             try:
                 prev = row.get("restore_score")
                 extra: dict = {}
-                n2 = row.get("nzb_path2")
                 own = nzb_segment_ids(read_archived(nzb))
-                exclude = own
-                status = "search"
-                n2_dead = False
-                if n2 and os.path.exists(n2):
-                    try:
-                        ids2 = nzb_segment_ids(read_archived(n2))
-                    except Exception:
-                        ids2 = frozenset()
-                    if not ids2 or n2 == nzb or not ids2.isdisjoint(own):
-                        n2_dead = True  # the same upload as nzb_path (or empty): no restore path
-                    elif n2 in (state.kv_get(db, f"{BAD_KEY}:{rid}") or ()):
-                        n2_dead = True  # a swap found it junk or another cut (substitute.DURABLE_REFUSALS)
-                        exclude = own | ids2
+                exclude = own | backups._ids(backups.dead(db, row, state))
+                keep, gone, ok_n, unch = [], [], 0, False
+                for e in backups.load(db, row, state):
+                    status, ids2 = check_backup(rid, nzb, own, e["nzb"])
+                    if status == "ok":
+                        e["seen"] = now
+                        ok_n += 1
+                    elif status == "unchecked":
+                        unch = True
                     else:
-                        status = stat_restore(n2)  # the stored candidate: STAT, no grab
-                        if status == "missing":
-                            n2_dead = True
-                            exclude = own | ids2  # never accept the upload that just died
-                elif n2:
-                    n2_dead = True  # the archived file is gone
-                if status == "ok":
+                        gone.append(e["nzb"])  # dead or missing: never accepted again
+                        exclude |= ids2
+                        continue
+                    keep.append(e)
+                n2_dead = bool(gone)
+                if ok_n:
                     sc = {"count": max(1, int(prev or 0)), "unsure": False, "partial": False,
                           "note": "restore path OK: stored alternative, all segments present"}
-                elif status == "unchecked":
+                elif unch:
                     sc = {"count": 0, "unsure": True, "partial": False,
                           "note": "restore path unchecked (a provider could not be asked)"}
                 else:
@@ -379,8 +394,13 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     sc = score_with_packs(row, indexers, exclude, stop_at=1, verify=verify)
                     cand = sc.get("candidate")
                     if cand:
-                        extra["nzb_path2"] = archive_nzb(cand["nzb"], os.path.dirname(nzb),
-                                                         cand["title"])
+                        keep = [backups.new_entry(
+                            archive_nzb(cand["nzb"], os.path.dirname(nzb), cand["title"]), cand["nzb"],
+                            {"title": cand["title"], "resolution": cand["resolution"]}, seen=now)]
+                if sc["count"] or not sc["unsure"]:  # an unchecked 0 changes nothing, as before
+                    first = backups.save(db, row, keep, gone, state)
+                    if first != row.get("nzb_path2"):
+                        extra["nzb_path2"] = first
                 note = sc["note"]
                 if r["flags"]:
                     note = "promote flagged: " + ", ".join(r["flags"]) + "; " + note
@@ -397,7 +417,6 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     if n2_dead:
                         raise_alert(row, "restore NZB lost and no live replacement found")
                         state.log_event(db, rid, "restore_nzb_lost", {})
-                        extra["nzb_path2"] = None
                     flag(r, "no_restore_path", sc["note"], restore_score=0, **extra)
                 else:
                     write(r, restore_score=sc["count"], restore_note=note, **extra)
@@ -484,6 +503,25 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                        provider_trouble=trouble, lost=list(lost_rows))
     if lost_hook is not None:
         lost_hook(list(lost_rows), {"provider_trouble": trouble, "finished": not stopped})
+
+    # short backup lists are topped up last, a few rows a night: the files' own check is done and the
+    # lost rows are handed on, so no search can hold either up
+    if only is None and not stopped and not (stop is not None and stop()):
+        def search_more(row, exclude, need, over):
+            def verify(raw: bytes):
+                if over():
+                    return None
+                v = stat_nzb_bytes(raw, providers, os.path.dirname(row["nzb_path"]), dead)
+                return True if v == "ok" else (False if v == "missing" else None)
+            return score_with_packs(row, indexers, exclude, stop_at=need, verify=verify)
+
+        try:
+            backups.fill(db, [r["row"] for r in res.values() if not r["moved"]], search=search_more,
+                         archive=lambda row, raw, title: archive_nzb(raw, os.path.dirname(row["nzb_path"]), title),
+                         stop=stop, now=now, s=state,
+                         spent=lambda: (getattr(indexers, "grabs", 0), getattr(indexers, "searches", 0)))
+        except Exception as e:  # noqa: BLE001  # a top-up never fails the night
+            log.warning("backup top-up failed: %s", type(e).__name__)
 
     # classify for the report
     flagged, unchecked_rows, failed_rows = [], [], []
