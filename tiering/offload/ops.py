@@ -1370,8 +1370,9 @@ def _offload_swap(db, cur, lib, stub, tmp, target, manifest_dir, mount_wait, ste
             return _abort_offload(db, id, "L is no longer the file that was linked to the stub",
                                   lib, stub, manifest_dir, step)
         if lst.st_size != size or lst.st_mtime_ns != mtime_ns:
+            # L is still the recorded file: back to whole, so the register reads the changed file anew
             return _abort_offload(db, id, "L was modified after hashing; not swapping",
-                                  lib, stub, manifest_dir, step)
+                                  lib, stub, manifest_dir, step, to_whole=True)
         if not _wait_for(lambda: _mount_serves(target, size), mount_wait):
             return _stall(db, id, "mount_wait",
                           "tierfs does not serve the entry yet; not swapping", "offloading", step)
