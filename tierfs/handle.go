@@ -137,7 +137,20 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 				h.srv.m.BytesLocal.Add(sg.N)
 			}
 		} else if sg.Kind == Mid {
-			if err := h.readMid(ctx, p, sg.Off, budgeted); err != nil {
+			began := time.Now()
+			err := h.readMid(ctx, p, sg.Off, budgeted)
+			// A stream of a pending manifest has no promote to wait on: the remote is its only copy.
+			// A connection gap is waited out for as long as any other player read waits, not
+			// answered as an error after one remote window.
+			for err != nil && kind == readerStream && m.Pending && ctx.Err() == nil && !h.closed.Load() &&
+				time.Since(began) < h.srv.cfg.WaitTimeout {
+				select {
+				case <-ctx.Done():
+				case <-time.After(failCooldown): // until then readMid answers this region from memory
+					err = h.readMid(ctx, p, sg.Off, budgeted)
+				}
+			}
+			if err != nil {
 				if ctx.Err() != nil {
 					return nil, syscall.EINTR
 				}
