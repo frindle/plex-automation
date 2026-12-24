@@ -213,6 +213,55 @@ def test_a_chunk_wrong_every_time_is_a_loss_like_a_gone_piece(tmp_path, no_sleep
         e.close()
 
 
+def test_wrong_bytes_on_many_files_in_one_night_are_provider_trouble_not_losses(tmp_path, no_sleep):
+    e = Env(tmp_path, ["A", "B", "C"])
+    md = None
+    for rid in e.state.rows:
+        _, md = with_chunks(tmp_path, e, rid)
+    lost, alerts, s = [], [], {}
+    try:
+        promote = run(e, reader=Remote(os.urandom(1000), always_wrong=True), manifest_dir=md, summary=s,
+                      lost_hook=lambda rows, info: lost.append((rows, info["provider_trouble"])), alert=alerts.append)
+        assert promote == [] and lost == [([], True)] and s["provider_trouble"] is True
+        assert not {"readback_wrong", "weekly_flag"} & {k for _, k, _ in e.state.events}
+        assert len(alerts) == 1 and "3 files read back wrong bytes" in alerts[0]
+        assert all(r["state"] == "offloaded" and "flagged" not in (r.get("restore_note") or "")
+                   for r in e.state.rows.values())
+    finally:
+        e.close()
+
+
+def test_two_files_that_read_wrong_are_still_losses(tmp_path, no_sleep):
+    e = Env(tmp_path, ["A", "B"])
+    md = None
+    for rid in e.state.rows:
+        _, md = with_chunks(tmp_path, e, rid)
+    lost = []
+    try:
+        promote = run(e, reader=Remote(os.urandom(1000), always_wrong=True), manifest_dir=md,
+                      lost_hook=lambda rows, info: lost.extend(rows))
+        assert sorted(p["id"] for p in promote) == sorted(x["id"] for x in lost) == sorted(e.state.rows)
+    finally:
+        e.close()
+
+
+def test_a_stop_ends_the_pauses_of_a_read_back_within_a_second(tmp_path, monkeypatch):
+    e = Env(tmp_path, ["A", "B"])
+    md = None
+    for rid in e.state.rows:
+        _, md = with_chunks(tmp_path, e, rid)
+    slept, s = [], {}
+    monkeypatch.setattr(ops, "_sleep", slept.append)
+    rd = Remote(os.urandom(1000), always_wrong=True)
+    try:
+        # the stop comes 3 s into the first pause
+        assert run(e, reader=rd, manifest_dir=md, summary=s, stop=lambda: len(slept) >= 3) == []
+        assert slept == [1.0, 1.0, 1.0] and rd.calls == 1  # no pause waited out, no second read
+        assert s["finished"] is False and "readback_wrong" not in [k for _, k, _ in e.state.events]
+    finally:
+        e.close()
+
+
 def test_an_unknown_verdict_is_no_alarm_and_a_row_without_a_list_is_counted(tmp_path, no_sleep):
     e = Env(tmp_path, ["A", "B"])
     rid = f"{0:016x}"

@@ -51,7 +51,9 @@ restore path".
 Read-back. One random chunk (4 MiB, the chunk list's size) of the middle is read through WebDAV and
 checked against the chunk list with ``ops.recheck_chunk_verdict``. A chunk that reads wrong is read again
 after pauses (the remote can serve wrong bytes for a while); one that then reads right was a fluke. Wrong
-every time is a loss: the row is flagged and handed on like a piece that is gone (``readback_wrong``).
+every time is a loss: the row is flagged and handed on like a piece that is gone (``readback_wrong``),
+at the end of the night, unless ``RB_TROUBLE_FILES`` files read wrong: that is trouble at a provider, one
+alert and nothing flagged or swapped. A stop ends the pauses within a second.
 Unknown (no answer) is no verdict; a row with no chunk list yet is skipped and counted.
 
 ``run_weekly`` returns the rows flagged for promotion. It promotes nothing; the
@@ -80,6 +82,9 @@ log = logging.getLogger(__name__)
 
 ROTATION_DAYS = 30  # every offloaded row is checked once in this many nights
 CATCH_UP = 3  # after missed nights a night checks at most this many shares
+# this many files that read back wrong bytes in one night are the provider's fault, not the files'
+# (one or two is a damaged upload; WORN_STOP_ROWS in the runner draws the same line for lost pieces)
+RB_TROUBLE_FILES = 3
 STALE_DAYS = 45  # no complete STAT check this long (the rotation plus slack) raises an alert
 
 
@@ -103,6 +108,15 @@ def _share(rows: list[dict], now: float) -> int:
     n = math.ceil(len(rows) / ROTATION_DAYS)
     late = sum(1 for r in rows if (r.get("last_check_ts") or 0) < now - ROTATION_DAYS * 86400)
     return min(len(rows), max(n, min(late, CATCH_UP * n)))
+
+
+def _stopped_in(seconds: float, stop) -> bool:
+    """Wait `seconds` in steps of a second; True as soon as `stop()` is, so a runner stop does not
+    wait out a read-back's pauses."""
+    while seconds > 0 and not (stop is not None and stop()):
+        ops._sleep(min(1.0, seconds))
+        seconds -= 1.0
+    return stop is not None and bool(stop())
 
 
 def _pick_chunk(row: dict, manifest_dir, rng) -> tuple[int, int, int] | None:
@@ -160,6 +174,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     promote: list[dict] = []
     alerts: list[str] = []
     rb = {"files": 0, "bytes": 0, "wrong": 0, "fluke": 0, "unknown": 0, "no_list": 0}
+    rb_wrong: list[tuple] = []  # (r, offset, nbytes, twin status) of each chunk that reads wrong every time
     do_rb = reader is not None and manifest_dir is not None and only is None
 
     def found(why: str) -> None:
@@ -422,7 +437,13 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             offset, nbytes, _n = pick
             verdict = ops.recheck_chunk_verdict(row, reader, offset, manifest_dir)
             if verdict == "wrong":  # the remote can serve wrong bytes for a while: ask again after pauses
-                verdict = ops.recheck_chunk_verdict(row, reader, offset, manifest_dir, (0.0, *HASH_FAULT_PAUSES))
+                for pause in HASH_FAULT_PAUSES:
+                    if _stopped_in(pause, stop):
+                        verdict = "unknown"  # a stop is no verdict: the row is read again another night
+                        break
+                    if ops.recheck_chunk_verdict(row, reader, offset, manifest_dir) == "right":
+                        verdict = "right"
+                        break
                 rb["fluke"] += verdict == "right"
             rb["files"] += verdict != "unknown"
             rb["bytes"] += nbytes if verdict != "unknown" else 0
@@ -431,17 +452,30 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 write(r, last_ok_ts=now)
             elif verdict == "wrong":
                 rb["wrong"] += 1
-                if flag(r, "readback_wrong", f"the chunk at {offset} reads wrong every time"):
-                    posted, _ = lostlog.nzb_facts(nzb, ())
-                    state.log_event(db, rid, "readback_wrong", {
-                        "offset": offset, "found": "read-back", "posted": posted,
-                        "where": [round(offset / row["size"], 4), round((offset + nbytes) / row["size"], 4)]})
-                    raise_alert(row, "a chunk of the middle reads wrong every time; flagged")
-                    # the same road as a piece that is gone, unless a live twin can be read instead
-                    if twin_status in ("none", "missing") and all(x["id"] != rid for x in lost_rows):
-                        lost_rows.append({"id": rid, "title": _title(row), "articles": 1})
+                rb_wrong.append((r, offset, nbytes, twin_status))
         if r["moved"]:
             continue
+
+    if len(rb_wrong) >= RB_TROUBLE_FILES:
+        trouble = True  # no swap tonight: a backup read through the same provider would fail its proof too
+        found("the read-back reads wrong on many files")
+        text = (f"{len(rb_wrong)} files read back wrong bytes tonight: taken as trouble at a provider or "
+                "AltMount, not as losses; none is flagged or swapped, each is read again on its next turn")
+        alerts.append(text)
+        if alert is not None:
+            alert(text)
+        rb_wrong = []
+    for r, offset, nbytes, twin_status in rb_wrong:
+        row, rid = r["row"], r["row"]["id"]
+        if flag(r, "readback_wrong", f"the chunk at {offset} reads wrong every time"):
+            posted, _ = lostlog.nzb_facts(row.get("nzb_path"), ())
+            state.log_event(db, rid, "readback_wrong", {
+                "offset": offset, "found": "read-back", "posted": posted,
+                "where": [round(offset / row["size"], 4), round((offset + nbytes) / row["size"], 4)]})
+            raise_alert(row, "a chunk of the middle reads wrong every time; flagged")
+            # the same road as a piece that is gone, unless a live twin can be read instead
+            if twin_status in ("none", "missing") and all(x["id"] != rid for x in lost_rows):
+                lost_rows.append({"id": rid, "title": _title(row), "articles": 1})
 
     # rows not reached keep their old last_stat_ok_ts; a stale one still alerts (a share not yet
     # due is not unreached: its row was checked inside the rotation)
