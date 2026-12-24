@@ -248,6 +248,16 @@ def test_not_in_the_arr_alerts_and_waits(radarr):
     assert "a" in w.rd.pending(None)
 
 
+def test_a_tracked_item_the_arr_has_no_more_is_said_once(radarr):
+    w = W(arrs_for(radarr))
+    w.process(LOST_A)
+    del radarr.movies[:]  # the title was removed from the arr: its item answers 404 from now on
+    w.process([], now=NOW + 1 * DAY)
+    w.process([], now=NOW + 2 * DAY)
+    assert [x for x in w.alerts if x[0] == "redownload_stalled"] == [("redownload_stalled", "a")]
+    assert w.kv["redownloads"]["a"]["stalled"] is True
+
+
 def test_stalled_searches_again_after_three_days_then_alerts_once(radarr):
     w = W(arrs_for(radarr))
     w.process(LOST_A)

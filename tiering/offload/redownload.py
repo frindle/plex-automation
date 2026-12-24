@@ -1250,7 +1250,13 @@ class Redownload:
                 continue  # written before a delete that has not been confirmed: _act finishes it
             try:
                 has = self.arrs.has_file(ent) if self.arrs is not None else False
-            except ArrError:
+            except ArrError as e:
+                if "status 404" in str(e) and not ent.get("stalled"):
+                    # the arr has the item itself no more: no search can bring a file. Said once,
+                    # and "stalled" lets the runner's lost pass take the row up again
+                    ent["stalled"] = True
+                    self.state.log_event(db, id, "redownload_stalled", {"reason": "arr item gone"})
+                    self.alert("redownload_stalled", id, title=ent.get("title"), reason="arr item gone")
                 continue
             if has:
                 self.state.log_event(db, id, "redownload_done", {})
