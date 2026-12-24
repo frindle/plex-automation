@@ -322,6 +322,25 @@ def test_ensure_started_idempotent(tmp_path):
     assert len(dl.added) == 2
 
 
+def test_a_torrent_deluge_already_holds_is_read_but_never_taken_over(tmp_path):
+    # the same torrent is in Deluge already (the owner's own download): no seed copy, no add and no
+    # started key, so the janitor can never remove it with its data
+    db = st.open_db(str(tmp_path / "s.db"))
+    d = blob(2 * PL)
+    raw, _, _ = make_torrent("m.mkv", [(None, d)])
+    tf = tmp_path / "x.torrent"
+    tf.write_bytes(raw)
+    tw = dict(_twin(d), info_hash="ih", torrent_file=str(tf))
+    dl = FakeDeluge({"state": "Seeding"})
+    assert tt.ensure_started(db, cfg_for(tmp_path), "r1", tw, dl, reader_of(d), [(0, PL)])
+    assert dl.added == [] and not (tmp_path / "dl").exists()
+    assert st.kv_list(db, "torrent:started:") == {} and st.events(db, "r1") == []
+    dl = FakeDeluge()
+    dl.add = lambda raw, opts=None: None  # it came in between the look and the add
+    assert tt.ensure_started(db, cfg_for(tmp_path), "r1", tw, dl, reader_of(d), [(0, PL)])
+    assert st.kv_list(db, "torrent:started:") == {}
+
+
 def test_ensure_started_failure_returns_false(tmp_path):
     db = st.open_db(str(tmp_path / "s.db"))
     tw = dict(_twin(b"x" * 10), info_hash="ih", torrent_file=str(tmp_path / "missing"))
@@ -368,12 +387,15 @@ class FakeClient:
 def test_deluge_add_already_in_session_and_label_failure(tmp_path):
     raw, _, _ = make_torrent("m.mkv", [(None, blob(PL))])
     ih = tt.parse_torrent(raw).info_hash
-    c = FakeClient(add_result=None)
+    c = FakeClient()
     dl = tt.Deluge(cfg_for(tmp_path), client_factory=lambda cfg: c)
-    assert dl.add(raw) == ih
+    assert dl.add(raw) == "ih"
     assert "label.set_torrent" in c.log
-    c = FakeClient(fail=("core.add_torrent_file", Exception("Torrent already in session")))
-    assert tt.Deluge(cfg_for(tmp_path), client_factory=lambda cfg: c).add(raw) == ih
+    # already in Deluge (either way it says so): not added by this call, so its label stays as it is
+    for c in (FakeClient(add_result=None),
+              FakeClient(fail=("core.add_torrent_file", Exception("Torrent already in session")))):
+        assert tt.Deluge(cfg_for(tmp_path), client_factory=lambda cfg: c).add(raw) is None
+        assert "label.set_torrent" not in c.log
     c = FakeClient(fail=("label.set_torrent", Exception("boom")))
     assert tt.Deluge(cfg_for(tmp_path), client_factory=lambda cfg: c).add(raw) == "ih"
 
