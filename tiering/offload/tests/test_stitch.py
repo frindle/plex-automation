@@ -3323,14 +3323,14 @@ def test_an_own_sps_qsv_stretch_reorders_no_deeper_than_the_original(monkeypatch
     vps, pps = pv["nals"][0], pv["nals"][2]
     monkeypatch.setattr(st, "parse_cp", lambda codec, cp: {"nals": [vps, by_bf[last[0]], pps], "nal_len": 4})
     notes = []
-    for orig, want in (((4, 2, 0), 3), ((6, 4, 0), 7), ((2, 0, 0), 0)):
+    for orig, want in (((4, 2, 0), 2), ((6, 4, 0), None), ((2, 0, 0), 0)):
         pv["nals"][1] = _hevc_sps_x265(h=1088, conf=(0, 0, 0, 4), dpb=orig)
         st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0, lambda n: "/w/" + n,
                      notes, run=run, gpu=None)
         assert v.get("bf") == want and notes[-1].startswith("own SPS: ")
         a = st.video_cmd(v, "r", 0, 1, 1e6, 2e6, 2e6, [], "o.mkv")
         assert a[a.index("-preset") + 1] == st.QSV_OWN_PRESET
-        assert a[a.index("-bf") + 1] == str(want)
+        assert (a[a.index("-bf") + 1] if "-bf" in a else None) == (str(want) if want is not None else None)
         assert a[a.index("-level") + 1] == "40" and a[a.index("-tier") + 1] == "high"  # the original's 4.0
     n = len(cmds)
     st.share_sps(v, {"codec": HEVC}, pv, {"vps": 1, "sps": 1, "pps": 15}, "repl", 10.0, lambda n: "/w/" + n,
@@ -3371,11 +3371,11 @@ def test_add_meta_replaces_the_encoders_mastering_display_with_the_originals():
     assert got == [st.sei_nal([(5, b"x" * 16)], b"\x4e\x01"), ours, sl]
 
 
-@pytest.mark.parametrize("lat_plus1, want", [(5, 3), (1, 0)])
+@pytest.mark.parametrize("lat_plus1, want", [(5, 2), (1, 0)])
 def test_qsv_own_fit_takes_b_pictures_when_their_wait_fits_the_originals_latency(monkeypatch, lat_plus1, want):
-    # hevc_qsv's SPS says latency unbounded (0); -bf 3 waits 3 pictures: fits an x265 limit of 6, not one of 0
+    # hevc_qsv's SPS says latency unbounded (0); -bf 2 waits 2 pictures: fits an x265 limit of 6, not one of 0
     of = {"reorder": 2 if lat_plus1 > 1 else 0, "dpb": 5, "latency_plus1": lat_plus1}
-    wrote = {7: {"reorder": 3, "dpb": 5, "latency_plus1": 0}, 3: {"reorder": 2, "dpb": 4, "latency_plus1": 0}, 2: {"reorder": 1, "dpb": 3, "latency_plus1": 0},
+    wrote = {None: {"reorder": 3, "dpb": 5, "latency_plus1": 0}, 3: {"reorder": 2, "dpb": 4, "latency_plus1": 0}, 2: {"reorder": 1, "dpb": 3, "latency_plus1": 0},
              0: {"reorder": 0, "dpb": 2, "latency_plus1": 0}}
     monkeypatch.setattr(st, "probe_sps", lambda v, *a: (dict(wrote[v["bf"]]), None))
     monkeypatch.setattr(st, "_QSV_OWN_FIT", {})

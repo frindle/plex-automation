@@ -2729,7 +2729,7 @@ def nvenc_may_share(of: dict) -> bool:
 QSV_SHARE = ((0, 0, 0, 0), (0, 3, 0, 1), (1, 0, 0, 0), (0, 0, 3, 0), (1, 2, 0, 1))
 _QSV_SHARED: dict = {}  # (original SPS, w, h, pix_fmt) -> the QSV_SHARE entry that keeps it, or None: none does
 QSV_OWN_PRESET = "medium"  # an own-SPS stretch's -preset: the entries of QSV_SHARE run on the encoder's default (medium); veryfast (target usage 7) scored SSIM 0.970 at the original's byte room (lab 3252)
-QSV_OWN_BF = (7, 3, 2, 0)  # an own-SPS stretch's -bf: 7 writes what no -bf does (reorder 3, wait 7), 3 (reorder 2), 2 (reorder 1), 0; a number, so reorder_why knows the wait
+QSV_OWN_BF = (None, 2, 0)  # an own-SPS stretch's -bf: the encoder's (mini-GOP of 8, reorder 3), 2 (reorder 1), 0
 _QSV_OWN_FIT: dict = {}  # (original's reorder, dpb, latency, w, h, pix_fmt, pinned level) -> the QSV_OWN_BF entry that fits
 _QSV_LEVEL_OK: dict = {}  # (-level, w, h, pix_fmt) -> whether hevc_qsv writes that level (and the high tier from 4)
 HEVC_LEVELS = (10, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62)  # -level values: level_idc / 3
