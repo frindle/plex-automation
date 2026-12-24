@@ -3312,6 +3312,8 @@ class Runner:
         fpath = os.path.join(self.cfg.manifests, f"{id}.fill")
         if self.marker_seen.get(id) == (terminal, _stat_key(fpath)):
             return ""
+        if terminal and row.get("restore_note") == RESTORED_NOTE and self._stub_open(row):
+            return ""  # restored from another release: a reader still on the old stub is not sent an error
         moving = []
 
         def recheck():  # under the id lock: the row and the runner must still say the same
@@ -3333,6 +3335,17 @@ class Runner:
         if res not in ("busy", "grab") and not moving:
             self.marker_seen[id] = (terminal, _stat_key(fpath))
         return res
+
+    def _stub_open(self, row) -> bool:
+        """Something (a tierfs reader included) has the row's stub open. Not sure counts as open;
+        no check available, or no stub, counts as not."""
+        p = row.get("stub_path")
+        if not p or self.deps.open_holders is None:
+            return False
+        try:
+            return bool(self.deps.open_holders(p))
+        except Exception:  # noqa: BLE001
+            return True
 
     def _sync_markers(self, db, rows):
         """Each pass: every failed, offloaded or promoting row's marker, so a row failed or put
@@ -3516,6 +3529,11 @@ class Runner:
                 return False
             if not self._plex_idle(row):
                 return False  # a viewer, or Plex not answering: nothing is swapped, no try is used
+            if row["state"] == "offloaded" and self._stub_open(row):
+                # a download or a copy through the mount: the swap would end it. A failed row's reader
+                # is stuck already (the marker ends its wait), only the swap helps it, so that goes on
+                log.info("background replace %s deferred: a reader has the stub open", id)
+                return False
             now = self.clock()
             def mark(cur):  # expired entries go, this id's cooldown starts
                 nxt = {k: v for k, v in (cur or {}).items() if float(v) > now}
