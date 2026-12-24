@@ -154,7 +154,7 @@ def test_runner_does_not_search_again_every_night_for_a_row_with_no_exact_nzb(tm
         rig.close()
 
 
-def _miss_rig(tmp_path, monkeypatch, reasons):
+def _miss_rig(tmp_path, monkeypatch, reasons, steps=None):
     rig = Rig(tmp_path, monkeypatch)
     row = {"id": "e" * 16, "state": "whole", "lib_path": str(tmp_path / "h.mkv"),
            "release_name": "X", "size": 5, "sha256": "x"}
@@ -167,6 +167,7 @@ def _miss_rig(tmp_path, monkeypatch, reasons):
         ok, fields = False, {}
         steps = {"restore": {"ok": False}}
     Q.reasons = reasons
+    Q.steps = steps or Q.steps
     rig.deps.qualify = lambda r: (calls.append(r["id"]), Q)[1]
     rig.runner.disk[row["id"]] = row["lib_path"]
     rig.runner.durations[row["id"]] = 2 * 3600 * 1000
@@ -196,3 +197,61 @@ def test_other_refusals_record_no_restore_miss(tmp_path, monkeypatch):
             assert not rig.runner._kv_get(rig.db, "restore_miss", {})
         finally:
             rig.close()
+
+
+PAR2_NO = {"hash": {"ok": False, "path": "full", "why": "no match: first 16 KiB differ"}}
+
+
+@pytest.mark.parametrize("why", ["no match: first 16 KiB differ", "no match, not a stored rar set: rar not stored",
+                                 "ambiguous: several descriptions of this length",
+                                 "par2 mismatch",  # each try reads the whole of L, the largest rows first
+                                 "par2 not fetched: no par2"])
+def test_runner_does_not_qualify_again_every_night_for_a_row_its_par2_cannot_prove(tmp_path, monkeypatch, why):
+    rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], {"hash": {"ok": False, "why": why}})
+    try:
+        day = 86400.0
+        rig.runner._demote_one(rig.db, id, rig.clock())
+        rig.runner._demote_one(rig.db, id, rig.clock() + day)  # the next night
+        assert len(calls) == 1
+        rig.runner.par2_miss, rig.runner._loaded = {}, False  # a restart
+        rig.runner._load_persisted(rig.db)
+        rig.runner._demote_one(rig.db, id, rig.clock() + 2 * day)
+        assert len(calls) == 1
+        rig.runner._demote_one(rig.db, id, rig.clock() + 8 * day)  # a week on: asked again
+        assert len(calls) == 2
+    finally:
+        rig.close()
+
+
+@pytest.mark.parametrize("what", ["new_file", "full_read"])
+def test_a_par2_refusal_is_asked_again_as_soon_as_the_answer_may_differ(tmp_path, monkeypatch, what):
+    rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], PAR2_NO)
+    try:
+        rig.runner._demote_one(rig.db, id, rig.clock())
+        if what == "new_file":  # L was replaced: another file, described by another PAR2
+            with open(rig.runner.disk[id], "wb") as fh:
+                fh.write(b"1234567")
+        else:  # the whole upload may now be read back, which proves what the PAR2 cannot
+            rig.runner.cfg.qualify_full_read = True
+        rig.runner._demote_one(rig.db, id, rig.clock() + 86400.0)
+        assert len(calls) == 2
+    finally:
+        rig.close()
+
+
+@pytest.mark.parametrize("why", ["par2 not fetched: provider timeout", "par2 not fetched: unreachable",
+                                 "no match, the post cannot be placed: no provider connection free", "switched off",
+                                 "par2 unreadable: bad packet",
+                                 # qualify's words when the rar set could not be read: a fault, not the set's layout
+                                 "no match, not a stored rar set: provider network",
+                                 "no match, not a stored rar set: no provider connection free",
+                                 "no match, not a stored rar set: article not on any provider"])
+def test_a_par2_refusal_that_says_nothing_of_the_file_is_not_remembered(tmp_path, monkeypatch, why):
+    rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], {"hash": {
+        "ok": False, "path": "full", "why": why}})
+    try:
+        rig.runner._demote_one(rig.db, id, rig.clock())
+        rig.runner._demote_one(rig.db, id, rig.clock() + 86400.0)
+        assert len(calls) == 2 and not rig.runner._kv_get(rig.db, "par2_miss", {})
+    finally:
+        rig.close()

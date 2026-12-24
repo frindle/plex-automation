@@ -76,6 +76,7 @@ LOCAL_OPEN = "the local file is open; deferred"  # == substitute.LOCAL_OPEN (a t
 READS_SPENT = "the cap on whole-file background reads is spent; deferred"  # == substitute.READS_SPENT
 STOPPED = "the runner is stopping; deferred"  # == substitute.STOPPED
 RESTORE_MISS_DAYS = 7.0  # a row qualify refused with no_restore_path (no second upload, no pack) is qualified again after this long: each try costs minutes of searches
+PAR2_MISS_DAYS = 7.0  # a row qualify refused with par2_unproven is qualified again after this long or when its file changed: the same PAR2 says the same of the same file every night
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
@@ -1327,6 +1328,7 @@ class Runner:
         self._repair_mu = threading.Lock()  # exact repairs run one at a time: each reads and writes a whole file
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.restore_miss: dict = {}  # id -> when qualify found no restore path for it (kept in kv)
+        self.par2_miss: dict = {}  # id -> [when, size, mtime_ns] of an L its PAR2 could not prove (kept in kv)
         self.damaged: dict = {}  # id -> [size, mtime_ns] of an L qualify found damaged (kept in kv)
         self.ops_seq = 0  # last events row read for alerts
         self.flag_seq = 0  # last events row read for weekly flags
@@ -1649,6 +1651,7 @@ class Runner:
             self.want_last = {**{str(k): float(v) for k, v in saved.items()}, **self.want_last}
         self.flagged = set(self._kv_get(db, "flagged", []))
         self.restore_miss = {str(k): float(v) for k, v in (self._kv_get(db, "restore_miss", {}) or {}).items()}
+        self.par2_miss = {str(k): list(v) for k, v in (self._kv_get(db, "par2_miss", {}) or {}).items()}
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
 
@@ -4948,11 +4951,12 @@ class Runner:
             self._spawn_promote_workers()
 
         # ---- demotes
-        dcands = []
+        dcands, seen = [], set()
         for a in acts:
             if a.kind == "demote":
                 for r in sorted(rows_by_rk[a.rating_key], key=lambda r: r["id"]):
-                    if all(r["id"] != c["id"] for c in dcands):
+                    if r["id"] not in seen:
+                        seen.add(r["id"])
                         dcands.append(r)
         for r in rows:  # an offload a crash left half done is resumed, not restarted
             if r["state"] == "offloading":
@@ -5011,12 +5015,21 @@ class Runner:
             log.info("demotes skipped by the head rule: %s",
                      ", ".join(f"{k} {v}" for k, v in sorted(skipped.items())))
         todo = [r for r in todo if r["state"] == "offloading" or r["id"] in heads]
+        # Largest first: a try costs about the same at any size, so the window's tries move the most
+        # bytes. By folder, in the order above inside it: a season's episodes share a pack's NZB, and
+        # the client keeps only the last 16 it paid a grab for. A resume keeps its place at the front.
+        big = collections.Counter()  # folder -> its largest file
+        for r in todo:
+            d = os.path.dirname(r["lib_path"])
+            big[d] = max(big[d], int(r.get("size") or 0))
+        todo.sort(key=lambda r: (r["state"] != "offloading", -big[os.path.dirname(r["lib_path"])],
+                                 os.path.dirname(r["lib_path"])))
         if not cfg.apply:
             used = n["bytes"] if n else 0
             for r in todo:
                 size = int(r.get("size") or 0)
                 if used + size > cfg.demote_bytes_per_night:
-                    break
+                    continue  # as the worker does: a smaller row behind it may still fit
                 used += size
                 log.info("plan: demote %s id=%s (idle, %d bytes, head %d%%)", self.disk[r["id"]],
                          r["id"], size, round(100 * heads.get(r["id"], 0)))
@@ -5716,6 +5729,13 @@ class Runner:
                 log.info("demote %s skipped: no restore path found %.1f days ago, searched again after %d days",
                          id, (now - miss) / DAY, RESTORE_MISS_DAYS)
                 return
+            miss = self.par2_miss.get(str(id))
+            # only for the same file, and not once the full read is on: that proves what the PAR2 cannot
+            if miss is not None and not cfg.qualify_full_read and miss[1:] == [ls.st_size, ls.st_mtime_ns] \
+                    and now < miss[0] + PAR2_MISS_DAYS * DAY:
+                log.info("demote %s skipped: its PAR2 could not prove it %.1f days ago, asked again after %d days",
+                         id, (now - miss[0]) / DAY, PAR2_MISS_DAYS)
+                return
             # a peek: qualify takes its own count at its whole-file read. With that read switched
             # off no qualify makes one (a row is proven by its PAR2 or refused), so a counter the
             # day's promotes spent stops no demote.
@@ -5775,6 +5795,15 @@ class Runner:
                     with self.mu:
                         self.restore_miss[str(id)] = now
                     self._kv_set_copy(db, "restore_miss", self.restore_miss)
+                # only an answer about the file and its NZB is remembered; a PAR2 not fetched or unreadable,
+                # a post that cannot be placed and a check switched off are tonight's trouble. So is a rar
+                # set no provider served: qualify words that "no match, not a stored rar set: provider ..."
+                why = str((bad.get("hash") or {}).get("why") or "")
+                if list(q.reasons) == ["par2_unproven"] and "provider" not in why and why.startswith(
+                        ("ambiguous", "no match:", "no match, not a stored", "par2 mismatch", "par2 not fetched: no par2")):
+                    with self.mu:
+                        self.par2_miss[str(id)] = [now, ls.st_size, ls.st_mtime_ns]
+                    self._kv_set_copy(db, "par2_miss", self.par2_miss)
                 if list(q.reasons) == ["no_exact_nzb"]:
                     with self.mu:
                         self.nzb_miss[str(id)] = now

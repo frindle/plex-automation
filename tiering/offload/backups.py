@@ -336,9 +336,10 @@ def prove_some(db, rows, prove, stop=None, s=st, now=None) -> int:
 
 
 def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFAULT_DAY, s=st) -> int:
-    """Top short lists up, a few rows a night, those with the fewest backups first. `archive(row, raw, title)` -> path; `search(row,
-    exclude_ids, need, over)` -> qualify.score_with_packs' result with its "candidates" (`over()` is
-    true once the night's grab allowance is used: the verify it builds must then answer None).
+    """Top short lists up, a few rows a night: those never searched first, then the one searched longest ago,
+    then the fewest backups, so a row that cannot be filled does not keep its turn ahead of the others.
+    `archive(row, raw, title)` -> path; `search(row, exclude_ids, need, over)` ->
+    qualify.score_with_packs' result with its "candidates" (`over()` is true once the night's grab allowance is used: the verify it builds must then answer None).
     `spent()` -> (grabs, searches) the indexers' client has counted. Rows with no backup at all are
     left to the nightly's own search. `day`: (grabs, searches) the indexers allow in a day (day_budget).
     Returns how many rows were searched."""
@@ -353,12 +354,13 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
         if row is None or row["state"] != "offloaded" or not row.get("nzb_path"):
             continue
         n = len(load(db, row, s))
-        if 1 <= n < MAX_BACKUPS and float(s.kv_get(db, NEXT + str(row["id"])) or 0) <= now:
-            todo.append((n, str(row["id"]), row))
-    todo.sort(key=lambda t: t[:2])
+        nxt = float(s.kv_get(db, NEXT + str(row["id"])) or 0)  # when it is due again; 0: never searched
+        if 1 <= n < MAX_BACKUPS and nxt <= now:
+            todo.append((nxt, n, str(row["id"]), row))
+    todo.sort(key=lambda t: t[:3])
     g0, s0 = spent()
     done = 0
-    for _, rid, row in todo:
+    for _, _, rid, row in todo:
         if done >= max_files or (stop is not None and stop()):
             break
         g, q = spent()
@@ -371,7 +373,7 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
             exclude = _ids([row["nzb_path"], *(e["nzb"] for e in es), *dead(db, row, s)])
             sc = search(row, exclude, MAX_BACKUPS - len(es), lambda: spent()[0] - g0 >= max_grabs)
         except NewznabError:  # every indexer failed or its budget is spent: tomorrow, not in 3 days
-            s.kv_del(db, NEXT + rid)
+            s.kv_set(db, NEXT + rid, now)  # not deleted: it was tried, so it goes behind the rows never searched
             break
         except Exception as e:  # noqa: BLE001
             log.warning("backup top-up %s: %s", rid[:8], type(e).__name__)
@@ -385,6 +387,6 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
             sync(db, row, add(db, row, fresh, s), s)
             s.log_event(db, rid, "backup_added", {"count": len(fresh), "list": len(es) + len(fresh)})
         if sc.get("unsure"):  # a provider or indexer did not answer: more rows would not fare better
-            s.kv_del(db, NEXT + rid)
+            s.kv_set(db, NEXT + rid, now)  # as above: one row that is unsure every time must not stop the rest for ever
             break
     return done
