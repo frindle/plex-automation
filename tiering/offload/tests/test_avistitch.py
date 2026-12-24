@@ -120,6 +120,21 @@ def test_layout_reads_idx1_relative_or_absolute(tmp_path, absolute):
         m.f.close()
 
 
+def test_match_post_reads_the_sound_match_from_the_keyframe_after_the_gap(tmp_path):
+    # 25 fps, keyframes at 0 s, 2 s (the gap's end, ib = 2) and 4 s: a seek into [2 s, 4 s) lands on the keyframe whose header is punched
+    p = tmp_path / "a.avi"
+    pl = gop() * 30
+    make_avi(p, pl, [1 if i % 50 == 0 else 0 for i in range(len(pl))])
+    m = av.AviLayout(str(p))
+    try:
+        assert m.sync == [0, 50, 100] and m.timescale == 25
+        assert av._match_post(m, 50, 0.1, 2.1, 0.5) == pytest.approx(2.5)  # next keyframe 4.1 s, plus 0.5 s: 2.5 s after cB
+        assert av._match_post(m, 50, 0.1, 2.1, 3.0) == 3.0  # already beyond it
+        assert av._match_post(m, 100, 0.1, 4.1, 0.5) == 0.5  # no later keyframe: unchanged
+    finally:
+        m.f.close()
+
+
 def test_keep_spans_keeps_vop_heads_and_whole_nvops(tmp_path):
     p = tmp_path / "a.avi"
     pl = gop()
