@@ -108,3 +108,16 @@ def test_a_page_open_hands_a_loss_on_before_the_backups_are_looked_at(tmp_path):
         assert [[x["id"] for x in h] for h in hooked] == [[f"{1:016x}"], []]  # at once, then the rest
     finally:
         e.close()
+
+
+def test_a_stop_starts_no_parked_swap(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.fp.session = True
+    h.run._night_swaps(w.db, lost, {}, page=True)
+    h.run.join()
+    h.fp.session = False
+    h.run.clock = lambda: w.t[0] + R.PAGE_SWAP_RETRY + 1
+    h.run.stop.set()
+    h.run._page_swap_retry(w.db)
+    h.run.join()
+    assert h.calls == [] and TR.owner_id(w) == OLD and OLD in h.run.page_wait

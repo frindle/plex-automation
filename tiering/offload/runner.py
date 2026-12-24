@@ -2077,6 +2077,8 @@ class Runner:
         deferral (kept so a viewer who comes and goes does not cost an import each minute) is lifted
         here, because this is where nobody watching is known; REPLACE_COOLDOWN_S is never set by a
         deferral, and the 1800 s page-check freshness only gates the STAT check, not this."""
+        if self.stop.is_set():
+            return  # a stop starts no swap
         now = self.clock()
         with self.mu:
             due = [(id, w) for id, w in self.page_wait.items() if not w["busy"] and now >= w["next"]]
