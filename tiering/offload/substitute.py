@@ -213,6 +213,12 @@ def _tracks(f: dict) -> list:
             for x in (f.get("audio") or [])]
 
 
+def _lead_track(f: dict) -> list:
+    """[[codec, channels]] of the first sound track (a small fact to keep), [] when none is known."""
+    t = _tracks(f)
+    return [[t[0].get("codec"), t[0].get("channels")]] if t else []
+
+
 def audio_covered(own: list, new: list) -> str | None:
     """None when every sound track of `own` is matched in `new` by a track in the same language
     (an unlabelled one of ours: any language) with at least as many channels and, when ours is
@@ -603,7 +609,11 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
                 "subs": [len(mine.get("subs") or []), len(new.get("subs") or [])],
                 "height": [mine.get("height"), new.get("height")],
                 "width": [mine.get("width"), new.get("width")],
-                "size": [mine.get("size"), new.get("size")]})
+                "size": [mine.get("size"), new.get("size")],
+                # what backups.closeness ranks by: the pictures' codec and HDR, the first sound track
+                "vcodec": [mine.get("vcodec"), new.get("vcodec")],
+                "hdr": [mine.get("hdr"), new.get("hdr")],
+                "tracks": [_lead_track(mine), _lead_track(new)]})
         return no
 
     def stat(raw, what):

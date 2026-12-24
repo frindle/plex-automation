@@ -24,6 +24,7 @@ import inspect
 import json
 import logging
 import os
+import shutil
 import signal
 import stat as stat_mod
 import sys
@@ -501,6 +502,9 @@ class Deps:
     # rebuild_blockers(path) -> None, or why a live rebuild could not fill a lost stretch of this
     # file (stitch.rebuild_blockers): such a file stays local. None: no check.
     rebuild_blockers: Callable | None = None
+    # repair_exact(db, row, lib, tmp, want) -> (repair.Hook, stats) or None: writes the row's file with its lost
+    # pieces rebuilt from the upload's PAR2 to tmp (sha256 `want`); None: no repair is allowed. Raises RepairFailed.
+    repair_exact: Callable | None = None
 
 
 def _http_gate(cfg: Config):
@@ -1186,6 +1190,18 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     def fill_marker(db, id, terminal, offset=0, recheck=None):
         return ops.sync_fill_failed(db, cfg.manifests, id, terminal, offset, recheck)
 
+    def repair_exact(db, row, lib, tmp, want):
+        from . import repair as par2_repair
+        arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path")}, int(row.get("size") or 0),
+                         ops._read_restore_nzb)
+        try:
+            h = par2_repair.Hook(db, row["id"], row["nzb_path"], ops._read_restore_nzb,
+                                 lambda: arts.usenet(row.get("remote_path")))
+            stats = h.restore(lib, int(row["size"]), ops.CHUNK_SIZE, tmp, want)
+            return (h, stats) if stats else None
+        finally:
+            arts.close()
+
     def grab(db, id):
         return ops.grab_lock(db, id)
 
@@ -1199,7 +1215,8 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 settle_arr=settle_arr, original_held=original_held, swap_original=swap_original, fill_marker=fill_marker, grab=grab,
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt, strike=strike,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
-                rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None)
+                rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None,
+                repair_exact=repair_exact)
 
 
 # --------------------------------------------------------------------------
@@ -3747,6 +3764,7 @@ class Runner:
         already sought before the stitch (every copy and twin the promote could read)."""
         pend = self._kv_get(db, "stitched_pending", {}) or {}
         self._plex_list(db, pend)
+        self._prune_held(db)
         if not pend:
             return
         gone = []
@@ -3814,13 +3832,113 @@ class Runner:
         try:
             # nothing qualifying: _replace_one alerts once (background_replace_failed) and the
             # stitched file, which plays correctly, stays until the next try
-            if self._replace_one(id, "stitched"):
+            if self._repair_one(id) or self._replace_one(id, "stitched"):
                 self._stitched_drop(self._open(), [id])
         except Exception as e:  # noqa: BLE001
             log.error("stitched follow-up %s raised %s", id, type(e).__name__)
         finally:
             with self.mu:
                 self.stitching.discard(id)
+
+    def _repair_one(self, id) -> bool:
+        """A stitched row whose lost pieces the upload's PAR2 can rebuild gets the exact original back before any other
+        release is looked for (repair.Hook.restore): the repaired file is built beside the library file and exchanged
+        in under the checks of a release swap (Plex idle, no open reader, still the file the row describes); the
+        stitched file stays in `<stub root>/<id>.held` for the grace days (repair.prune_held). Never while somebody
+        plays it. True when the row's sha256 is the original's again. Never raises."""
+        from . import substitute as sub
+        d = self.deps
+        if not (self.cfg.apply and d.repair_exact and os.environ.get("TIERING_PAR2_REPAIR") != "0"
+                and ops.exchange_available()) or _test_row(id):
+            return False
+        with self.mu:
+            if id in self.replacing or id in self.switching or id in self.demote_running \
+                    or id in self.promote_running:
+                return False
+            self.replacing.add(id)
+        tmp = None
+        try:
+            db = self._open()
+            row = self.state.get(db, id)
+            was = ((self._kv_get(db, "stitched_pending", {}) or {}).get(str(id)) or {}).get("was")
+            lib = self._resolve_disk(row) if row else None
+            if lib:  # what a crash left (a whole file): nothing else sweeps this name
+                try:
+                    os.unlink(f"{lib}{ops.TMP_SUFFIX}-par2")
+                except OSError:
+                    pass
+            if not (lib and was and row["state"] == "whole" and row.get("nzb_path") and row.get("sha256") != was
+                    and self._plex_idle(row) and not self._local_open(lib)):
+                return False
+            ls = os.lstat(lib)
+            if not stat_mod.S_ISREG(ls.st_mode) or ls.st_nlink != 1 or ls.st_size != row.get("size") \
+                    or ls.st_mtime_ns != row.get("mtime_ns"):
+                return False  # not the file the row describes: nothing is done
+            root, why = ops._pick_stub_root(lib, None)
+            held = os.path.join(root, f"{id}{sub.HOLD}") if root else None
+            if not held or os.path.lexists(held) or shutil.disk_usage(os.path.dirname(lib)).free \
+                    < ls.st_size + ops.RESTORE_SPACE_MARGIN:
+                return False
+            tmp = f"{lib}{ops.TMP_SUFFIX}-par2"
+            with self._grab(db, id):
+                got = d.repair_exact(db, row, lib, tmp, was)
+                if got is None:
+                    return False
+                hook, stats = got
+                # made like the old file: owner, mode, times (a library file is Plex's to read)
+                if os.geteuid() == 0:
+                    os.chown(tmp, ls.st_uid, ls.st_gid)
+                os.chmod(tmp, stat_mod.S_IMODE(ls.st_mode))
+                os.utime(tmp, ns=(ls.st_atime_ns, ls.st_mtime_ns))
+                # the file may have been opened or played while it was built: asked again at the swap
+                if not self._plex_idle(row) or self._local_open(lib) \
+                        or (lambda n: (n.st_ino, n.st_size, n.st_mtime_ns))(os.lstat(lib)) \
+                        != (ls.st_ino, ls.st_size, ls.st_mtime_ns):
+                    log.info("repair %s deferred: the file is in use or changed", id)
+                    return False
+                ops._exchange(tmp, lib)
+                if os.lstat(tmp).st_ino != ls.st_ino:  # not the file this repair was built from: put back
+                    ops._exchange(tmp, lib)
+                    return False
+                os.rename(tmp, held)
+                tmp = None
+                ops._fsync_dir(os.path.dirname(lib))
+                self.state.kv_update(db, "repair_held", lambda cur: {**(cur or {}), str(id): {
+                    "held": held, "ino": ls.st_ino, "ts": self.clock()}}, {})
+                self.state.update_if(db, id, "whole", sha256=was)
+                hook.repaired(stats.get("chunks", 0), stats)
+                self.state.log_event(db, id, "stitched_repaired", {"bytes": stats["bytes"], "was": was})
+            self._strike_repaired(db, id)
+            return True
+        except Exception as e:  # noqa: BLE001  # a failed repair is recorded by the Hook; the release swap goes on
+            log.info("repair %s: %s", id, type(e).__name__ if not getattr(e, "reason", None) else e.reason)
+            return False
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            with self.mu:
+                self.replacing.discard(id)
+
+    def _prune_held(self, db):
+        """The stitched files a repair took out of the library go after the swap grace days."""
+        try:
+            from . import repair as par2_repair
+            from . import substitute as sub
+            par2_repair.prune_held(db, sub.hold_grace_days(), self.clock())
+        except Exception as e:  # noqa: BLE001
+            log.warning("repair holds not pruned: %s", type(e).__name__)
+
+    def _local_open(self, path) -> bool:
+        """Something has the file open, or that cannot be told. No check wired: nothing is asked."""
+        if self.deps.open_holders is None:
+            return False
+        try:
+            return bool(self.deps.open_holders(path))
+        except Exception:  # noqa: BLE001
+            return True
 
     def _stitched_drop(self, db, ids):
         drop = {str(i) for i in ids}

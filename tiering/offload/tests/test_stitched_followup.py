@@ -187,3 +187,127 @@ def test_the_plex_list_names_the_mount_and_stitched_files_with_a_new_sps(tmp_pat
     w.st.log_event(db, OLD, "stitched", {"report": [{"encoder": "libx265", "sps_shared": True}]})
     settle(h)  # the latest stitch kept the original's SPS everywhere
     assert lst.read_text().splitlines() == ["prefix " + fs + "/"]
+
+
+# ---- the exact original back before another release is looked for (runner._repair_one)
+
+class FakeHook:
+    def __init__(self):
+        self.done = None
+
+    def repaired(self, chunks, stats):
+        self.done = (chunks, stats)
+
+
+def repairable(tmp_path, monkeypatch, exact=b"the exact original!"):
+    """A local stitched row (size and mtime as the row has them) and a repair that writes ``exact``."""
+    w = local_world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    ls = os.lstat(w.lib)
+    with w.db:
+        w.db.execute("UPDATE files SET size=?, mtime_ns=?, sha256='b', nzb_path='n.nzb' WHERE id=?",
+                     (ls.st_size, ls.st_mtime_ns, OLD))
+    h.hook, h.args = FakeHook(), []
+
+    def repair_exact(db, row, lib, tmp, want):
+        h.args.append((lib, want))
+        with open(tmp, "wb") as f:
+            f.write(exact)
+        return h.hook, {"lost": 1, "bytes": 4096, "chunks": 1}
+    h.deps.repair_exact = repair_exact
+    queue(h)
+    return w, h
+
+
+def test_the_pass_repairs_a_stitched_row_before_it_looks_for_another_release(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    old = open(w.lib, "rb").read()
+    settle(h)
+    assert h.calls == [] and pending(h) == {}  # no release swap, the entry is gone
+    assert open(w.lib, "rb").read() == b"the exact original!" and h.args == [(w.lib, WAS)]
+    assert open(w.held, "rb").read() == old  # the stitched file is kept
+    row = w.st.get(w.db, OLD)
+    assert row["sha256"] == WAS and row["state"] == "whole"
+    assert h.hook.done == (1, {"lost": 1, "bytes": 4096, "chunks": 1})
+    assert "stitched_repaired" in [e["kind"] for e in w.st.events(w.db, OLD)]
+    assert not os.path.exists(w.lib + h.runner.ops.TMP_SUFFIX + "-par2")
+
+
+def test_a_viewer_or_an_open_reader_stops_the_repair_and_nothing_is_built(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    h.run._plex_idle = lambda row: False
+    assert h.run._repair_one(OLD) is False and h.args == []
+    h.run._plex_idle = lambda row: True
+    h.deps.open_holders = lambda path: [123]
+    assert h.run._repair_one(OLD) is False and h.args == []
+    assert open(w.lib, "rb").read() == b"the local original"
+
+
+def test_a_file_that_is_not_the_one_the_row_describes_is_left_alone(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    with w.db:
+        w.db.execute("UPDATE files SET size=size+1 WHERE id=?", (OLD,))
+    assert h.run._repair_one(OLD) is False and h.args == []
+
+
+def test_a_file_in_use_by_the_time_it_is_built_is_not_swapped(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    calls = []
+    h.run._plex_idle = lambda row: calls.append(1) or len(calls) == 1  # idle at the start, a viewer at the swap
+    assert h.run._repair_one(OLD) is False
+    assert open(w.lib, "rb").read() == b"the local original" and not os.path.lexists(w.held)
+    assert not os.path.exists(w.lib + h.runner.ops.TMP_SUFFIX + "-par2")
+
+
+def test_the_repaired_file_has_the_old_files_mode(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    os.chmod(w.lib, 0o640)  # the builder's file is made with the process's umask (0o644)
+    settle(h)
+    assert open(w.lib, "rb").read() == b"the exact original!" and os.stat(w.lib).st_mode & 0o777 == 0o640
+
+
+def test_a_repair_that_fails_leaves_the_file_and_the_release_swap_goes_on(tmp_path, monkeypatch):
+    from tiering.offload.repair import RepairFailed
+    w, h = repairable(tmp_path, monkeypatch)
+
+    def refuse(db, row, lib, tmp, want):
+        raise RepairFailed("too_many_lost", lost=9, capacity=5)
+    h.deps.repair_exact = refuse
+    settle(h)
+    assert h.calls == [OLD] and not os.path.exists(w.lib + h.runner.ops.TMP_SUFFIX + "-par2")
+
+
+def test_a_file_with_another_mtime_or_a_second_link_is_left_alone(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    os.link(w.lib, str(tmp_path / "other-link"))
+    assert h.run._repair_one(OLD) is False and h.args == []
+    os.unlink(tmp_path / "other-link")
+    os.utime(w.lib, ns=(1, 1))  # the row has the mtime the file had
+    assert h.run._repair_one(OLD) is False and h.args == []
+    assert open(w.lib, "rb").read() == b"the local original"
+
+
+def test_a_half_built_file_a_crash_left_is_swept(tmp_path, monkeypatch):
+    from tiering.offload.repair import RepairFailed
+    w, h = repairable(tmp_path, monkeypatch)
+    left = w.lib + h.runner.ops.TMP_SUFFIX + "-par2"
+    with open(left, "wb") as f:
+        f.write(b"half")
+
+    def refuse(db, row, lib, tmp, want):
+        raise RepairFailed("too_many_lost", lost=9, capacity=5)
+    h.deps.repair_exact = refuse
+    assert h.run._repair_one(OLD) is False and not os.path.lexists(left)
+
+
+def test_a_crash_after_the_exchange_is_finished_by_the_next_try(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    ls = os.lstat(w.lib)
+    with open(w.lib, "wb") as f:  # the original is in the library, the row still says the stitched sha256
+        f.write(b"the exact original!")
+    os.utime(w.lib, ns=(ls.st_atime_ns, ls.st_mtime_ns))
+    with w.db:
+        w.db.execute("UPDATE files SET size=? WHERE id=?", (len(b"the exact original!"), OLD))
+    settle(h)
+    assert h.calls == [] and pending(h) == {}
+    assert open(w.lib, "rb").read() == b"the exact original!" and w.st.get(w.db, OLD)["sha256"] == WAS

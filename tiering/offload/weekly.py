@@ -346,6 +346,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 own = nzb_segment_ids(read_archived(nzb))
                 exclude = own  # a dead one is excluded only from tonight's search: an upload that came back may be taken again
                 keep, gone, ok_n, unch = [], [], 0, False
+                was_dead = backups.dead(db, row, state)
                 for e in backups.load(db, row, state):
                     status, ids2 = check_backup(rid, nzb, own, e["nzb"])
                     if status == "ok":
@@ -380,7 +381,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                             archive_nzb(cand["nzb"], os.path.dirname(nzb), cand["title"]), cand["nzb"],
                             {"title": cand["title"], "resolution": cand["resolution"]}, seen=now)]
                 if sc["count"] or not sc["unsure"]:  # an unchecked 0 changes nothing, as before
-                    first = backups.save(db, row, keep, gone, state)
+                    first = backups.merge(db, row, keep, gone, state, was_dead)
                     if first != row.get("nzb_path2"):
                         extra["nzb_path2"] = first
                 note = sc["note"]

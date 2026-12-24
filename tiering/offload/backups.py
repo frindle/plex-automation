@@ -6,8 +6,12 @@ Kept in the state database, kv ``backups:<row id>`` = {"list": [entry, ...], "de
 An entry: ``nzb`` (the archived NZB), ``hash`` (qualify.content_key: identifies the upload),
 ``seen`` (when the nightly check last found every article on every provider), ``proven`` (None, or
 what ``substitute.prove_backup`` stored: ok, ts, facts, spots, why) and ``diff`` (what differs from
-the original: title, resolution). ``dead`` keeps the archives of uploads that died or failed for good,
+the original: title, resolution, bytes: the NZB's media bytes). ``dead`` keeps the archives of uploads that died or failed for good,
 so a search never takes them again.
+
+Inside one proof tier the entry closest to the original comes first (``closeness``): the first entry is
+what the live rebuild, a page-open swap and the night swap take. A write is one atomic read-modify-write
+of the row's record (``update``), so two threads never lose each other's change.
 
 ``rows.nzb_path2`` is always the first entry: qualify still fills it, and a row with only an
 ``nzb_path2`` has a list of one (made here when it is read), so no row needs a manual step.
@@ -65,19 +69,48 @@ def _rec(db, row, s=st) -> dict:
     return v if isinstance(v, dict) else {}
 
 
+def media_bytes(raw) -> int | None:
+    """The bytes of the NZB's files that are not PAR2 (about the upload's size): what the listing gives
+    without a download."""
+    from xml.etree.ElementTree import ParseError, iterparse
+    import io
+    n, cur, par2 = 0, 0, False
+    try:
+        for ev, el in iterparse(io.BytesIO(raw), events=("start", "end")):
+            tag = el.tag.rsplit("}", 1)[-1]
+            if ev == "start" and tag == "file":
+                cur, par2 = 0, ".par2" in (el.get("subject") or "").lower()
+            elif ev == "end" and tag == "segment":
+                cur += int(el.get("bytes") or 0)
+            elif ev == "end" and tag == "file":
+                n += 0 if par2 else cur
+                el.clear()
+    except (ParseError, ValueError):
+        return None
+    return n or None
+
+
 def new_entry(path, raw=None, diff=None, seen=None) -> dict:
     from .qualify import content_key
+    diff = dict(diff or {})
+    if raw and "bytes" not in diff and (n := media_bytes(raw)):
+        diff["bytes"] = n
     return {"nzb": path, "hash": content_key(raw) if raw else None, "seen": seen,
-            "proven": None, "diff": diff or {}}
+            "proven": None, "diff": diff}
+
+
+def _entries(rec, row) -> list[dict]:
+    """The record's entries, best first as stored; the row's nzb_path2 leads when the list does not hold it."""
+    es = [e for e in (rec.get("list") or []) if isinstance(e, dict) and e.get("nzb")]
+    p2 = row.get("nzb_path2")
+    if p2 and all(e["nzb"] != p2 for e in es):
+        es.insert(0, new_entry(p2))
+    return es
 
 
 def load(db, row, s=st) -> list[dict]:
     """The row's backups, best first. The row's nzb_path2 leads when the list does not hold it."""
-    es = [e for e in (_rec(db, row, s).get("list") or []) if isinstance(e, dict) and e.get("nzb")]
-    p2 = row.get("nzb_path2")
-    if p2 and all(e["nzb"] != p2 for e in es):
-        es.insert(0, new_entry(p2))
-    return es[:MAX_BACKUPS]
+    return _entries(_rec(db, row, s), row)[:MAX_BACKUPS]
 
 
 def paths(db, row, s=st) -> list[str]:
@@ -93,17 +126,90 @@ def _tier(e) -> int:
     return 1 if not p else (0 if p.get("ok") else 2)  # proven, unproven, failed its proof
 
 
-def save(db, row, entries, dead_add=(), s=st) -> str | None:
-    """Store the list (proven first, failed last, MAX_BACKUPS at most) and return its first path:
-    what nzb_path2 must be."""
-    es = sorted(entries, key=_tier)[:MAX_BACKUPS]
-    dd = [p for p in dead(db, row, s) if p not in dead_add] + list(dead_add)
+def _own(row) -> dict:
+    """What the row's own file is, from what is known without a read: its name, size and resolution."""
+    from .newznab import edition_of, language_tags
+    from .qualify import name_tags, release_name_of, source_resolution
+    return {"name": release_name_of(row), "title": row.get("title"), "size": row.get("size"),
+            "res": source_resolution(row), "cut": name_tags(row, edition_of), "lang": name_tags(row, language_tags)}
+
+
+_SOURCES = frozenset({"remux", "bluray", "web dl", "webrip"})
+
+
+def _kinds(title) -> tuple:
+    """(HDR kinds, video codec) a release name says."""
+    from .qualify import _AV1, _HDR, _HEVC
+    hdr = frozenset("dv" if x in ("dv", "dovi") or "vision" in x else "hdr"
+                    for x in (m.lower() for m in _HDR.findall(title)))
+    return hdr, "av1" if _AV1.search(title) else "hevc" if _HEVC.search(title) else "avc"
+
+
+def closeness(e, own) -> tuple:
+    """How far the entry is from the original, by what is known without a download (smaller is closer;
+    an unknown part counts as the same): the cut, the resolution (the nearest first), the HDR kinds, the
+    source (Blu-ray, remux, web), the video codec, the size (tenths of the original's; the proof's read
+    of the file when there is one, else the NZB's), the first sound track (the proof's codec and
+    channels) and the name's language and sound words."""
+    from .newznab import edition_of, language_tags, parse_resolution
+    from .qualify import _AUDIO_TAGS, _clean, _nearest_first
+    d, p = e.get("diff") or {}, (e.get("proven") or {}).get("facts") or {}
+    title = d.get("title") or ""
+
+    def pair(k):  # the proof's [ours, theirs]
+        v = p.get(k)
+        return v if isinstance(v, list) and len(v) == 2 else (None, None)
+    cut = lang = src = shared = hdr_d = codec_d = 0
+    if title:
+        cut = int(edition_of(title, own["title"]) != own["cut"])
+        lang = len(language_tags(title, own["title"]) ^ own["lang"])
+        hdr, codec = _kinds(title)
+        ohdr, ocodec = _kinds(own["name"])
+        t, ot = ({x.replace("webdl", "web dl") for x in _AUDIO_TAGS.findall(_clean(n))} for n in (title, own["name"]))
+        src, shared, hdr_d, codec_d = len((t ^ ot) & _SOURCES), len(t & ot), len(hdr ^ ohdr), int(codec != ocodec)
+    mh, nh = pair("hdr")
+    if mh is not None and nh is not None:  # the proof read both pictures
+        hdr_d = len(set(mh) ^ set(nh))
+    mc, nc = pair("vcodec")
+    if mc and nc:
+        codec_d = int(mc != nc)
+    res = d.get("resolution") or (parse_resolution(title) if title else 0)
+    ms, ns = pair("size")
+    ms, ns = ms or own["size"], ns or d.get("bytes")
+    size_d = round(abs(ns / ms - 1) * 10) if ms and ns else 0
+    mt, nt = pair("tracks")
+    sound = sum(a != b for a, b in zip(mt[0], nt[0])) if mt and nt else 0
+    return (cut, _nearest_first(own["res"])(res) if res else (0, 0), hdr_d, src, codec_d, size_d, sound, lang, -shared)
+
+
+def _ranked(entries, own) -> list[dict]:
+    return sorted(entries, key=lambda e: (_tier(e), closeness(e, own)))[:MAX_BACKUPS]
+
+
+def _write(db, row, fn, s=st):
+    """The row's record after ``fn(entries, dead)`` -> (entries, dead), in one atomic read-modify-write (the nightly
+    check, a top-up and a proof run on other threads). Entries come out ranked and cut to MAX_BACKUPS. Returns
+    the first entry's path (what nzb_path2 must be), or None."""
     key = KEY + str(row["id"])
-    if es or dd:
-        s.kv_set(db, key, {"list": es, "dead": dd[-DEAD_MAX:]})
+    own = _own(row)  # may probe the file: not inside the write transaction
+
+    def go(cur):
+        rec = cur if isinstance(cur, dict) else {}
+        es, dd = fn(_entries(rec, row), [p for p in rec.get("dead") or [] if isinstance(p, str)])
+        return {"list": _ranked(es, own), "dead": dd[-DEAD_MAX:]}
+    upd = getattr(s, "kv_update", None)
+    if upd is None:  # an in-memory test state
+        out = go(s.kv_get(db, key))
+        s.kv_set(db, key, out)
     else:
-        s.kv_del(db, key)
-    return es[0]["nzb"] if es else None
+        out = upd(db, key, go, None)
+    return out["list"][0]["nzb"] if out["list"] else None
+
+
+def save(db, row, entries, dead_add=(), s=st) -> str | None:
+    """Store the list (proven first, then the closest, failed last, MAX_BACKUPS at most) and return its first
+    path: what nzb_path2 must be."""
+    return _write(db, row, lambda _es, dd: (list(entries), [p for p in dd if p not in dead_add] + list(dead_add)), s)
 
 
 def sync(db, row, first, s=st) -> None:
@@ -123,18 +229,48 @@ def best_proven(db, row, s=st) -> dict | None:
 def set_proof(db, row, path, res, s=st, now=None) -> None:
     """Store a proof's result on the entry. Failed: it moves down, and out when the refusal is
     durable (the caller says so). Nothing else changes."""
-    es = load(db, row, s)
     now = time.time() if now is None else now
-    drop = ()
-    for e in es:
-        if e["nzb"] == path:
-            e["proven"] = {**res, "ts": now}
-    if not res.get("ok") and res.get("durable"):
-        es = [e for e in es if e["nzb"] != path]
-        drop = (path,)
-    sync(db, row, save(db, row, es, drop, s), s)
+    out = not res.get("ok") and res.get("durable")
+
+    def fn(es, dd):
+        for e in es:
+            if e["nzb"] == path:
+                e["proven"] = {**res, "ts": now}
+        return ([e for e in es if e["nzb"] != path] if out else es), dd + ([path] if out else [])
+    sync(db, row, _write(db, row, fn, s), s)
     s.log_event(db, row["id"], "backup_proof", {"ok": bool(res.get("ok")), "why": res.get("why"),
                                                "spots": res.get("spots")})
+
+
+def merge(db, row, seen, gone=(), s=st, was_dead=()) -> str | None:
+    """The nightly check's result on the current list: the entries of ``seen`` (as the check saw them) take
+    their ``seen`` and ``hash`` (a new one is added), those of ``gone`` leave for the dead list; proofs
+    stay as a thread that proved meanwhile left them. ``was_dead``: the dead list the check began with; an entry that
+    died since is not put back, one that was dead then and is found again may be. Returns the first path."""
+    seen = {e["nzb"]: e for e in seen}
+
+    def fn(es, dd):
+        out = [e for e in es if e["nzb"] not in gone]
+        for e in out:
+            k = seen.pop(e["nzb"], None)
+            if k is not None:
+                e["seen"], e["hash"] = k.get("seen"), k.get("hash") or e.get("hash")
+        dd = [p for p in dd if p not in gone] + list(gone)
+        # an entry a proof failed for meanwhile (dead now) is not put back by the check that loaded it earlier
+        return out + [v for k, v in seen.items() if k not in dd or k in was_dead], dd
+    return _write(db, row, fn, s)
+
+
+def add(db, row, new, s=st) -> str | None:
+    """New entries join the row's list (those whose upload it holds already are skipped); returns the first path."""
+    def fn(es, dd):
+        have, add = {e.get("hash") for e in es}, []
+        for e in new:
+            if not e.get("hash") or e["hash"] not in have:
+                add.append(e)
+                have.add(e.get("hash"))
+        return es + add, dd
+    return _write(db, row, fn, s)
 
 
 def _ids(paths_) -> frozenset:
@@ -235,19 +371,14 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
         except Exception as e:  # noqa: BLE001
             log.warning("backup top-up %s: %s", rid[:8], type(e).__name__)
             continue
-        added = 0
-        for c in sc.get("candidates") or []:
-            if len(es) >= MAX_BACKUPS:
-                break
-            if any(e.get("hash") == content_key(c["nzb"]) for e in es):
-                continue
-            es.append(new_entry(archive(row, c["nzb"], c["title"]), c["nzb"],
-                                {"title": c["title"], "resolution": c["resolution"],
-                                 "source_resolution": source_resolution(row)}, seen=now))
-            added += 1
-        if added:
-            sync(db, row, save(db, row, es, s=s), s)
-            s.log_event(db, rid, "backup_added", {"count": added, "list": len(es)})
+        fresh = [new_entry(archive(row, c["nzb"], c["title"]), c["nzb"],
+                           {"title": c["title"], "resolution": c["resolution"],
+                            "source_resolution": source_resolution(row)}, seen=now)
+                 for c in (sc.get("candidates") or [])[:MAX_BACKUPS - len(es)]
+                 if not any(e.get("hash") == content_key(c["nzb"]) for e in es)]
+        if fresh:
+            sync(db, row, add(db, row, fresh, s), s)
+            s.log_event(db, rid, "backup_added", {"count": len(fresh), "list": len(es) + len(fresh)})
         if sc.get("unsure"):  # a provider or indexer did not answer: more rows would not fare better
             s.kv_del(db, NEXT + rid)
             break
