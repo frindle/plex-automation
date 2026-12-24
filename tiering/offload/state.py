@@ -120,12 +120,25 @@ def open_db(path, create: bool = True) -> sqlite3.Connection:
     return db
 
 
+# columns of `files` that databases created before them get added
+_ADDED = ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
+          "release_name", "dev", "ino", "last_stat_ok_ts",
+          "twin_nzb_path", "twin_remote_path", "play_ms", "arr_file_id", "alt_titles",
+          "series_type", "air_date", "absolute", "imported_ts",
+          "punch_lo", "punch_hi", "seams_b3")
+
+
 def _migrate(db) -> None:
     """Bring an older database up to date in ONE transaction (BEGIN IMMEDIATE ...
     COMMIT; sqlite3 would otherwise autocommit each ALTER), so a crash leaves
     either the old or the new layout. A half-done TEXT->REAL rebuild left by an
-    earlier version (a last_stat_ok_ts_old column) is finished here."""
+    earlier version (a last_stat_ok_ts_old column) is finished here. A database that is up
+    to date, the usual open, is only read: no write lock, so an open (a live stitch's release
+    pick does one while a viewer waits) never queues behind another writer's fsync."""
     db.commit()
+    info = {r[1]: (r[2] or "").upper() for r in db.execute("PRAGMA table_info(files)")}
+    if all(c in info for c in _ADDED) and info["last_stat_ok_ts"] == "REAL" and "last_stat_ok_ts_old" not in info:
+        return
     saved = db.isolation_level
     db.isolation_level = None  # explicit: we issue BEGIN/COMMIT ourselves
     try:
@@ -136,11 +149,7 @@ def _migrate(db) -> None:
                      "dev": "INTEGER", "ino": "INTEGER", "last_stat_ok_ts": "REAL",
                      "play_ms": "INTEGER", "arr_file_id": "INTEGER", "absolute": "INTEGER",
                      "imported_ts": "REAL", "punch_lo": "INTEGER", "punch_hi": "INTEGER"}
-            for c in ("title", "year", "imdb_id", "tvdb_id", "season", "episode",
-                      "release_name", "dev", "ino", "last_stat_ok_ts",
-                      "twin_nzb_path", "twin_remote_path", "play_ms", "arr_file_id", "alt_titles",
-                      "series_type", "air_date", "absolute", "imported_ts",
-                      "punch_lo", "punch_hi", "seams_b3"):
+            for c in _ADDED:
                 if c not in info:  # databases created before these columns existed
                     db.execute(f"ALTER TABLE files ADD COLUMN {c} {ctype.get(c, 'TEXT')}")
                     info[c] = ctype.get(c, "TEXT")
