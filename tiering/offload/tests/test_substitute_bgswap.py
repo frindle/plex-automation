@@ -1,6 +1,7 @@
 """Background swap, review fixes: a deferred or failed swap removes its import and waits before
 trying again, a release that failed its proof is not taken again, the read cap and a stop are
 deferrals and not a bad release, and the hold of a local original goes when its substitute is gone."""
+import dataclasses
 import os
 import sys
 import threading
@@ -221,3 +222,38 @@ def test_a_hash_build_that_returns_none_is_no_failed_proof(tmp_path, monkeypatch
     monkeypatch.setattr(w.sub, "hash_build", lambda *a, **k: None)
     r = w.sub.substitute_release(w.db, w.row, w.deps)
     assert not r.ok and w.sub.bad_releases(w.db, OLD) == []
+
+
+def _picked(tmp_path, monkeypatch):
+    # a pick whose release choose() imported for the probe
+    w, d = TS._probed_swap(tmp_path, monkeypatch)
+    imp = JobImporter()
+    d = dataclasses.replace(d, importer=imp)
+    pick = w.sub.choose(w.db, w.row, d)
+    assert pick["ok"] and pick["job"] == "job1" and list(w.sub._imports(w.db)) == ["job1"]
+    return w, d, imp, pick
+
+
+def test_a_build_that_finds_the_row_busy_removes_the_import_its_pick_made(tmp_path, monkeypatch):
+    w, d, imp, pick = _picked(tmp_path, monkeypatch)
+    with w.sub.ops._id_lock(w.db, OLD) as mine:  # a viewer's promote: the page was opened, then play pressed
+        assert mine
+        r = w.sub.build(w.db, w.row, pick, d)
+    assert not r.ok and r.reason == w.sub.ops._BUSY
+    assert imp.removed == ["job1"] and w.sub._imports(w.db) == {}
+
+
+def test_a_build_of_a_row_that_moved_on_removes_the_import_its_pick_made(tmp_path, monkeypatch):
+    w, d, imp, pick = _picked(tmp_path, monkeypatch)
+    assert w.st.update_if(w.db, OLD, "offloaded", state="promoting")
+    assert not w.sub.build(w.db, w.row, pick, d).ok
+    assert imp.removed == ["job1"] and w.sub._imports(w.db) == {}
+
+
+def test_a_build_that_ends_before_its_first_read_removes_the_import_its_pick_made(tmp_path, monkeypatch):
+    w, d, imp, pick = _picked(tmp_path, monkeypatch)
+    os.unlink(w.lib)
+    os.symlink("elsewhere.mkv", w.lib)  # L is not this row's link any more
+    r = w.sub.build(w.db, w.row, pick, d)
+    assert not r.ok and "not the tierfs symlink" in r.reason
+    assert imp.removed == ["job1"] and w.sub._imports(w.db) == {}

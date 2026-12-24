@@ -843,6 +843,9 @@ def build(db, row, pick, d: Deps, *, apply=True) -> ops.Result:
     id = row["id"]
     with ops._id_lock(db, id) as mine:
         if not mine:
+            # the import choose() made for the probe goes (by its own job only: the one a build
+            # inside the lock made of the same release stays, as does any a row holds)
+            _refuse_import(db, d, pick.get("job"))
             return ops.Result(False, row["state"], int(row.get("step") or 0), ops._BUSY)
         return _build(db, id, pick, d)
 
@@ -872,11 +875,14 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     nohash = nohash and not born and not born_hash()
     row = born["row"] if born else st.get(db, id)
     if not born and (row is None or row["state"] not in ("offloaded", "failed", "whole")):
+        _refuse_import(db, d, pick.get("job"))  # a promote or another swap came first: choose()'s import goes
         return ops.Result(False, row and row["state"], 0, "row cannot be substituted now")
     state = row["state"] if not born else "failed"
     local = state == "whole"
 
-    imported = []  # the remote path of an import this build is responsible for
+    # the remote path of an import this build is responsible for: the one choose() made for the probe
+    # from the start, so a build that ends before its first read removes it too
+    imported = [pick["remote"]] if pick.get("remote") else []
 
     def fail(reason, **detail):
         log.error("%s: substitute: %s", id, reason)
@@ -933,7 +939,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         if not remote:
             remote = d.importer.import_nzb(pick["nzb"], title)
             _note_import(db, d, remote, id)
-        imported.append(remote)
+            imported.append(remote)
         size = int(d.reader.size(remote))
         pms = row.get("play_ms") or _probed_ms(d, remote, size)
         lay = ops.plan_layout(share, size, d.head_frac if d.head_frac is not None
