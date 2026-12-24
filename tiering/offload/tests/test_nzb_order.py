@@ -1,6 +1,9 @@
 """nzb_order.fix_rar_order and its wiring in restore_from_path. Synthetic names only."""
 import re
+import types
 import xml.etree.ElementTree as ET
+
+import pytest
 
 from tiering.offload import ops
 from tiering.offload.nzb_order import fix_rar_order
@@ -121,6 +124,22 @@ def test_already_correct_is_byte_identical():
     nzb = make_nzb(entries, extra_before=[("set.par2", "p1")])
     out, info = fix_rar_order(nzb, fetcher(table))
     assert out is nzb and info["changed"] is False
+
+
+def test_a_link_that_failed_in_a_header_read_is_not_given_back_as_good(monkeypatch):
+    from tiering.offload import nntp_stat, nzb_order
+
+    class Conn:
+        def body(self, mid):
+            raise nntp_stat.NntpUnavailable("network", "timeout")
+
+    given = []
+    monkeypatch.setattr(nntp_stat, "take", lambda cfg, **kw: Conn())
+    monkeypatch.setattr(nntp_stat, "give", lambda cfg, conn, **kw: given.append(kw))
+    entries, _ = swapped_set()
+    with pytest.raises(nntp_stat.NntpUnavailable):
+        nzb_order.provider_fix(types.SimpleNamespace(timeout=1))(make_nzb(entries))
+    assert given == [{"ok": False, "priority": False, "network": True}]
 
 
 def test_missing_article_leaves_it_unchanged():

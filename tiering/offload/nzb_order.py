@@ -192,12 +192,21 @@ def provider_fix(cfg):
         # NntpUnavailable, which the restore tolerates
         conn = nntp_stat.take(cfg, deadline=time.monotonic() + cfg.timeout)
         ok = net = False
+        fault = []
         try:
             def fetch(mid):
-                lines = conn.body(mid)
+                try:
+                    lines = conn.body(mid)
+                except nntp_stat.NntpUnavailable as e:
+                    fault.append(e)
+                    raise
                 return None if lines is None else usenet_read.ydecode(lines)[1]
 
             out = fix_rar_order(raw, fetch)
+            if fault:
+                # fix_rar_order takes any failed read as "index unknown"; the link that failed is
+                # not given back as good, with the rest of an article still on it
+                raise fault[0]
             ok = True
             return out
         except nntp_stat.NntpUnavailable as e:
