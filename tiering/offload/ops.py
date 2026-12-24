@@ -1371,7 +1371,10 @@ def _offload_swap(db, cur, lib, stub, tmp, target, manifest_dir, mount_wait, ste
     id, size, mtime_ns = cur["id"], cur["size"], cur["mtime_ns"]
     orig = (cur["dev"], cur["ino"])
     if not _is_symlink_to(lib, target):
-        lst = os.lstat(lib)
+        try:
+            lst = os.lstat(lib)
+        except FileNotFoundError:  # renamed or removed during the read: this row's trouble, the night's other offloads go on
+            return Result(False, "offloading", step, "L is gone; not swapping")
         if not stat_mod.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) != orig:
             return _abort_offload(db, id, "L is no longer the file that was linked to the stub",
                                   lib, stub, manifest_dir, step)

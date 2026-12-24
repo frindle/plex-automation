@@ -432,6 +432,19 @@ def test_offload_of_a_file_replaced_before_the_link_goes_back_to_whole(env):
     assert open(env.lib, "rb").read() == new and not os.path.lexists(env.stub)
 
 
+def test_offload_of_a_file_renamed_during_the_read_is_a_refusal_not_a_crash(env):
+    def h(step):
+        env.fake_tierfs()
+        if step == 3:  # an arr rename lands before the swap
+            os.rename(env.lib, env.lib + ".renamed")
+    r = env.offload(after_step=h)  # an exception here ends the night's demotes for every other file
+    assert not r.ok and r.state == "offloading" and "L is gone" in r.reason
+    assert open(env.lib + ".renamed", "rb").read() == env.data and not os.path.lexists(env.lib)
+    os.rename(env.lib + ".renamed", env.lib)
+    assert env.offload().ok  # nothing was lost: it resumes when the file is back
+    assert_offloaded(env)
+
+
 # ---------------------------------------------------------------- refusals
 
 
