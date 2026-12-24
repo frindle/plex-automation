@@ -54,7 +54,7 @@ def test_E_last_stat_ok_ts_alert_on_real_state(tmp_path):
     e, db = _real(tmp_path, ["Alpha", "Bravo", "Charlie"])
     ids = {r["title"]: r["id"] for r in st.list_files(db)}
     st.update_if(db, ids["Alpha"], "offloaded", last_stat_ok_ts=DAY15 - 86400)
-    st.update_if(db, ids["Bravo"], "offloaded", last_stat_ok_ts=DAY15 - 20 * 86400)
+    st.update_if(db, ids["Bravo"], "offloaded", last_stat_ok_ts=DAY15 - 50 * 86400)
     st.update_if(db, ids["Charlie"], "offloaded", last_stat_ok_ts=None)
     try:
         e.prim.refuse_auth = True

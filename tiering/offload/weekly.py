@@ -289,9 +289,9 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             continue
 
         # the STAT result, written as soon as both providers are done
-        # a row no provider answered for stays at the front of the queue: it was not checked, and its
-        # next turn is not a month away
-        upd: dict = {} if r.get("no_answer") and not r["stat_done"] else {"last_check_ts": now}
+        # a row a provider could not answer for stays at the front of the queue: it was not fully checked,
+        # and its next turn is not a month away
+        upd: dict = {} if r.get("no_answer") else {"last_check_ts": now}
         all_found = (r["stat_done"] == len(providers)
                      and not any(f.startswith("missing_segments") for f in r["flags"]))
         if all_found:
