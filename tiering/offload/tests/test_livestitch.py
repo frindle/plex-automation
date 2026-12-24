@@ -750,6 +750,33 @@ def test_abandon_puts_the_original_bytes_back_under_the_patches(stub):
     assert not ls.revert(stub.path, ID)  # nothing left to put back
 
 
+def test_a_rebuild_that_gave_up_owns_the_chunks_it_shares_with_the_original(stub, monkeypatch):
+    # the fill keeps the lines of every chunk fetched but finished() | owned() (ops gave_up): a chunk at the
+    # edge of the stretch holds rebuilt bytes abandon() does not put back, and must not stay listed
+    half = KIB // 2
+    cues = [(10 * k, KIB + half + 2 * KIB * k) for k in range(7)]  # cues mid-chunk: 1.5, 3.5, ... 13.5 x 4 KiB
+    monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
+    calls = []
+
+    def build(S, c):
+        calls.append(c)
+        if len(calls) > 1:
+            raise ls.RescueError("no way to make the second piece")
+        return _build(S, c)
+    r = _rescue(stub, [], build=build)
+    try:
+        assert r.take(4)  # the stretch is [3.5, 7.5) x 4 KiB: chunks 2 and 6 are shared with the original
+        assert r.owned() == {3, 4, 5}
+        r.seen(set(range(14)) - {4})
+        assert _until(lambda: r.error() is not None)
+        bad = r.finished() | r.owned()
+    finally:
+        assert r.abandon()
+    got = open(stub.path, "rb").read()
+    wrong = {k for k in range(14) if got[_off(k):_off(k + 1)] != stub.data[_off(k):_off(k + 1)]}
+    assert wrong and wrong <= bad
+
+
 def test_the_shared_gpu_is_looked_at_again_after_a_minute(monkeypatch):
     monkeypatch.setattr(ls, "_ENC_CACHE", {})
     calls, t = [], [0.0]
@@ -3097,6 +3124,28 @@ def test_a_failed_gpu_device_is_not_tried_three_times_with_the_same_command(stub
     assert calls == [0]
 
 
+def test_an_encode_that_failed_while_a_read_of_the_release_came_back_cut_is_not_the_gpus_fault(stub, monkeypatch):
+    # Whatever the encoder says about an input that ends early, on a GPU encoder the third failure
+    # was the GPU's: the stretch held at the same release (_machine) until the time limit, and the
+    # next release was never tried.
+    monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
+    bad = {}
+
+    def build(S, c):
+        if cut:
+            bad[3] = time.monotonic()
+        raise sx.ToolError("encoder produced 10 frames, expected 48")
+    r = _rescue(stub, [], build=build)
+    r._serve = SimpleNamespace(pieces=SimpleNamespace(lock=threading.Lock(), bad=bad))
+    cut = True
+    with pytest.raises(sx.ToolError) as ei:
+        r._build_piece(None, 0, "hevc_qsv")
+    assert not isinstance(ei.value, ls._GpuGaveUp) and ls._blame(ei.value) == ""  # _again: retried, then the next release
+    cut = False  # the cut read was before this piece's tries: the GPU's fault as before
+    with pytest.raises(ls._GpuGaveUp):
+        r._build_piece(None, 0, "hevc_qsv")
+
+
 def test_a_donor_that_hands_bad_data_goes_to_the_next_release_without_a_retry_on_it(stub, monkeypatch):
     monkeypatch.setattr(ls, "RETRY_PAUSES", (30.0, 30.0))  # a retry on the same release would wait this long
     picks, n = [], [0]
@@ -3156,6 +3205,48 @@ def test_when_no_release_is_left_the_releases_tried_are_asked_again_after_a_paus
     r._jobs = [job]
     r._again(job, OSError("no release left"))
     assert r._tried == [] and job["holds"] == 1
+
+
+def test_a_pick_that_finds_only_the_releases_given_up_on_is_no_error_they_are_asked_again(stub, monkeypatch):
+    # the runner's pick raises RescueError when nothing but the releases tried is left: the whole loop, not _again alone
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (30.0, 30.0))  # the pick is not asked again as "the same release"
+    picks, told, n = [], [], [0]
+
+    def pick(remote=None, skip=()):
+        picks.append(list(skip))
+        if skip:
+            raise ls.RescueError("the only release left to rebuild from already failed")
+        if len(picks) == 3:  # asked again, and it cannot be checked yet: asked once more, no error
+            raise ls.RescueError("no release to rebuild from after 0 s: could not be checked")
+        return BytesReader(os.urandom(SIZE)), "/r/only.mkv"
+
+    def plan(a, rep, work):
+        n[0] += 1
+        if n[0] == 1:
+            raise sx.Refuse("interval 3 has no room for its other tracks")
+        return _plan(a, rep, work)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=plan, build=_build, on_error=told.append)
+    _run(r, s=5.0)
+    assert r.error() is None and not told and picks == [[], ["/r/only.mkv"], [], []]
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_a_pick_that_finds_no_release_at_all_is_still_the_error(stub):
+    told = []
+
+    def pick(remote=None, skip=()):
+        raise ls.RescueError("no release to rebuild from after 3 s: none")
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build, on_error=told.append)
+    assert r.take(4)
+    r.seen(set(range(14)) - {4})
+    t = time.monotonic() + 5.0
+    while r.error() is None and time.monotonic() < t:
+        time.sleep(0.02)
+    r.close()
+    assert isinstance(r.error(), ls.RescueError) and told == [r.error()]
 
 
 def test_the_time_limit_counts_from_a_failure_after_the_last_progress_not_from_the_first_failure_ever(stub, monkeypatch):

@@ -5824,7 +5824,8 @@ def aux_block(S, i0, i1):
     the times one encode of the whole gap gives them, and place() keeps each in the block of its
     interval only: the blocks join with no packet lost and none twice.
     A track whose first block cannot be encoded is left out, as in a short gap. One that was encoded
-    before raises instead: the piece is tried again, and the track gets no hole in the middle."""
+    before (a TrueHD track was, by its plan) raises instead: the piece is tried again, and the track gets
+    no hole in the middle."""
     ivt, end_t, lay, tol, tk, secs = S.ivt, S.end_t, S.lay, S.tol, S.tk, S.secs
 
     def span(n):
@@ -5854,7 +5855,7 @@ def aux_block(S, i0, i1):
         try:
             pk, differs = S.aux_make(t, idx, secs(lo_n) + S.off + ms / 1000, secs(hi_b - lo_n) - ms / 1000 + over, out)
         except ToolError as e:
-            if n in S.aux_made:
+            if n in S.aux_made or t["codec"] == "A_TRUEHD":  # TrueHD: the plan encoded it (thd_track), the gap must not play silent
                 raise
             s["strategy"] = "none"
             S.rep.setdefault("unmatched", []).append(

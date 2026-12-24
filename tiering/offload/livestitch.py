@@ -756,6 +756,10 @@ class Rescue:
             out = set()
             for j in self._jobs:
                 out |= j["interior"] | j["dead"]
+                if self._err is not None and j["state"] in ("building", "applied"):
+                    # given up: the chunks it shares with the original hold rebuilt bytes that abandon() does
+                    # not put back, so the fill keeps no line of theirs (ops gave_up)
+                    out |= j["chunks"]
             return out - self._fin
 
     def needed(self) -> list:
@@ -1087,8 +1091,13 @@ class Rescue:
                     # the GPU is shared with Plex and a probe encode can fail under load: no other release
                     # changes that, so the same one waits and looks again; the viewer sees no error meanwhile
                     self._machine(job, e)
-                except (_Stopped, RescueError):
-                    raise  # closed, or a fault of the stretch's layout no release changes
+                except _Stopped:
+                    raise
+                except RescueError as e:
+                    if self._src is not None:
+                        raise  # a fault of the stretch's layout no release changes
+                    # the pick after a release was given up on found none: the ones tried are asked again
+                    self._again(job, e)
                 except sx.JoinRefuse as e:
                     if not self._widen(job):
                         self._again(job, e)
@@ -1357,6 +1366,7 @@ class Rescue:
         """piece c; an encode that fails is tried again a little later (Plex may hold all of the
         shared GPU's encode sessions for a moment; a read of the replacement may have failed), and
         a GPU that still fails hands the stretch to the CPU encoder"""
+        t0 = time.monotonic()
         for i in range(GPU_TRIES):
             try:
                 return self._build(S, c)
@@ -1368,13 +1378,21 @@ class Rescue:
                 if blame == "machine" and enc.endswith(("_nvenc", "_qsv")):
                     raise _GpuGaveUp(enc, why) from None  # a failed device is not helped by the same command
                 if i == GPU_TRIES - 1:
-                    if enc.endswith(("_nvenc", "_qsv")):
+                    if enc.endswith(("_nvenc", "_qsv")) and not self._cut_since(t0):
                         raise _GpuGaveUp(enc, why) from None
-                    raise
+                    raise  # (a read of the release came back cut meanwhile: its fault, not the GPU's, _again)
                 log.info("live stitch of %s: encode failed (%s), again in %.0f s", self.id[:8], why, GPU_WAIT_S)
                 if self._stop.wait(GPU_WAIT_S):
                     raise _Stopped() from None
         raise AssertionError("unreachable")
+
+    def _cut_since(self, t0) -> bool:
+        """whether a read of the release came back cut or zero-filled since t0 (_Pieces._keep)"""
+        serve = self._serve
+        if serve is None:
+            return False
+        with serve.pieces.lock:
+            return any(t >= t0 for t in serve.pieces.bad.values())
 
     def _next(self, S, job, todo) -> int:
         """the piece to build next: the first one still to build at or after where a viewer last
@@ -1558,7 +1576,7 @@ class Rescue:
         self._overdue(job, e)
         tries = job["tries"] = job.get("tries", 0) + 1
         self._again_state(job)
-        if blame == "" and tries <= len(RETRY_PAUSES):
+        if blame == "" and tries <= len(RETRY_PAUSES) and not isinstance(e, RescueError):  # (a pick that found none left: below)
             log.warning("live stitch of %s: the stretch at %d failed (%s); again in %.0f s",
                         self.id[:8], job["A"], why, RETRY_PAUSES[tries - 1],
                         exc_info=e if tries == 1 else None)  # the first try's traceback: a bug shows its line

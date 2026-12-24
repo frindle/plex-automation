@@ -2213,6 +2213,20 @@ def test_a_track_that_cannot_be_encoded_is_left_out_from_the_start_or_fails_the_
     assert S.strat[2]["strategy"] == "encode" and "unmatched" not in S.rep
 
 
+def test_a_truehd_track_whose_first_block_fails_is_not_left_out_for_the_whole_gap(tmp_path, monkeypatch):
+    # its plan encoded it already (the probes of its bit depth) and refuses a donor it cannot encode: a first block that
+    # fails (a read of the donor) is tried again like any later one, or the rest of the gap plays silent
+    def down(cmd):
+        raise st.ToolError("a read of the donor failed")
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch, codec="A_TRUEHD")
+    ok, S.timed = S.timed, down
+    with pytest.raises(st.ToolError):
+        st.aux_block(S, 0, 3)
+    assert S.strat[2]["strategy"] == "encode" and "unmatched" not in S.rep
+    S.timed = ok
+    assert 2 in {x[0] for iv in st.aux_block(S, 0, 3) for x in iv}  # the piece tried again has its sound
+
+
 def test_a_block_is_made_once_and_the_two_used_last_are_kept(monkeypatch):
     from types import SimpleNamespace
     made = []
