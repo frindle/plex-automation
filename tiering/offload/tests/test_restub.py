@@ -233,6 +233,23 @@ def test_remote_dies_midway_is_resumable_not_failed(env):  # noqa: F811
     assert_offloaded(env)
 
 
+def test_a_stub_that_is_fine_under_the_lock_is_not_rebuilt(env, monkeypatch):  # noqa: F811
+    # the look before the lock can be stale: a live rebuild patched the stub while it was hashed
+    offloaded(env)
+    ino = os.stat(env.stub).st_ino
+    real, looks = restub._stub_problem, []
+
+    def problem(stub, man):
+        looks.append(stub)
+        return "head does not match" if len(looks) == 1 else real(stub, man)
+    monkeypatch.setattr(restub, "_stub_problem", problem)
+    rd = FakeReader(env.data)
+    s = run(env, rd)
+    assert s["ok"] == [ID] and not s["rebuilt"] and not s["refused"]
+    assert os.stat(env.stub).st_ino == ino and [c for c in rd.calls if c != (0, 1)] == []
+    assert_offloaded(env)
+
+
 def test_dry_run_writes_nothing(env):  # noqa: F811
     offloaded(env)
     os.unlink(env.stub)

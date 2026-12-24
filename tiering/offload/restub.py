@@ -446,6 +446,18 @@ def restub(db, reader, *, apply=False, cap=None, manifest_dir=None, tierfs_mount
                     s["refused"][id] = "row is no longer offloaded"
                     continue
                 if p["stub_problem"]:
+                    # the look above was before the lock, maybe minutes ago, and a live rebuild may
+                    # have patched the stub during it: a stub that is fine now is never replaced
+                    # (the rebuild drops its fill and every rebuilt stretch)
+                    sp = _stub_problem(p["stub"], p["man"])
+                    if sp.startswith("!"):
+                        s["refused"][id] = sp[1:]
+                        continue
+                    if not sp and not p["l_problem"]:
+                        s["ok"].append(id)
+                        continue
+                    p = {**p, "stub_problem": sp}
+                if p["stub_problem"]:
                     try:
                         _build_stub(reader, {**p, "fill": ops.fill_path(manifest_dir, id)})
                     except _Down as e:
