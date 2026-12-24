@@ -359,6 +359,24 @@ def test_a_second_link_to_the_same_entry_is_not_adopted(tmp_path, arrs):
     assert st.rows[ID]["lib_path"] == f"{tmp_path}/lib/old.mkv"
 
 
+def test_a_rename_onto_a_path_a_stale_row_still_lists_does_not_stop_the_pass(tmp_path, arrs):
+    """Renamed away while whole (the old row kept the path), offloaded, renamed back: the unique
+    lib_path refuses the move. That entry is skipped; the files listed after it still register."""
+    from tiering.offload import state as real
+    db = real.open_db(str(tmp_path / "state.db"))
+    back = link(tmp_path, "back.mkv")
+    mk(tmp_path, "next.mkv")
+    real.upsert(db, {"id": "f" * 16, "lib_path": back, "state": "whole", "size": 100, "mtime_ns": 5})
+    real.upsert(db, offloaded_row(tmp_path, "away.mkv"))
+    a = arrs(movies=[movie("/data/back.mkv"), movie("/data/next.mkv")])
+    out = rg.register(db, True, state=real, radarrs=[rg.ArrClient(a.url, a.key)], sonarrs=[],
+                      arr_map=f"/data={tmp_path}/lib")
+    assert out["renamed"] == 0 and out["renamed_skipped"] == 1 and out["new"] == 1 and out["errors"] == 0
+    assert real.get(db, ID)["lib_path"] == f"{tmp_path}/lib/away.mkv"
+    assert real.by_path(db, f"{tmp_path}/lib/next.mkv")["state"] == "whole"
+    db.close()
+
+
 def test_only_offloaded_or_failed_rows_are_adopted(tmp_path, arrs):
     link(tmp_path, "new.mkv")
     st = FakeState([offloaded_row(tmp_path, "old.mkv", state="promoting")])

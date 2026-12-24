@@ -65,6 +65,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import ssl
 import time
 import urllib.error
@@ -512,7 +513,12 @@ def _adopt_renamed(state, db, apply, local, cand, resolve, mount, out) -> bool:
             return True
     out["renamed_skipped"] -= 1
     out["renamed"] += 1
-    if apply and not state.update_if(db, id, row["state"], lib_path=local):
+    try:
+        moved = not apply or state.update_if(db, id, row["state"], lib_path=local)
+    except sqlite3.IntegrityError:  # lib_path is unique and a stale row still lists this one
+        log.warning("register: another row lists the new path of row %s, not adopting", id)
+        moved = False  # this entry only: the files listed after it are still registered tonight
+    if not moved:
         out["renamed"] -= 1
         out["renamed_skipped"] += 1
     elif apply and getattr(state, "note_only_follow", None) and row.get("lib_path"):
