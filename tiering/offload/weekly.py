@@ -176,6 +176,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     res: dict[str, dict] = {}
     trouble = False  # a provider could not be asked at some point
     lost_rows: list[dict] = []
+    early: list[dict] = []  # lost rows a page open already handed on
     reached: list[dict] = []
     stopped = False
     dead: dict[str, str] = {}  # provider label -> kind, once it cannot be asked
@@ -355,6 +356,10 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             if sure:
                 lost_rows.append({"id": rid, "title": _title(row), "articles": len(sure)})
                 state.log_event(db, rid, "articles_gone", {"articles": len(sure)})
+                if only is not None and lost_hook is not None:
+                    # a page open: the swap starts before the backups are STATed (that is another 15 s)
+                    early.append(lost_rows[-1])
+                    lost_hook([lost_rows[-1]], {"provider_trouble": trouble or bool(dead), "finished": True})
 
         # restore path: every backup on the row's list is STATed (no grab); an indexer is asked
         # only when none is left. Short lists are topped up after the rows, in `backups.fill`.
@@ -504,7 +509,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         summary.update(finished=not stopped, unreached=[r["id"] for r in unreached],
                        provider_trouble=trouble, lost=list(lost_rows))
     if lost_hook is not None:
-        lost_hook(list(lost_rows), {"provider_trouble": trouble, "finished": not stopped})
+        lost_hook([x for x in lost_rows if x not in early], {"provider_trouble": trouble, "finished": not stopped})
 
     # short backup lists are topped up last, a few rows a night: the files' own check is done and the
     # lost rows are handed on, so no search can hold either up
