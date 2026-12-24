@@ -1524,8 +1524,7 @@ class Rescue:
                      time.monotonic() - t0)
             # a cache of its own: the one before may still be closing
             cache = os.path.join(self.work, f"r{len(self._tried)}") if self._tried else self.work
-            os.makedirs(cache, exist_ok=True)
-            with self._writing():
+            with self._writing():  # _Serve makes the folder: a pick that ends after the promote must not
                 self._serve = _Serve(reader, remote, size, cache, self._floor)
                 self._src = (reader, remote)
         return self._src

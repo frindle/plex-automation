@@ -2553,6 +2553,8 @@ def test_close_during_an_early_pick_writes_nothing(stub):
     r.warm()  # closed: no new pick
     assert r.error() is None and not r.pending() and ls.applied(stub.path, ID) == []
     assert open(stub.path, "rb").read() == stub.data
+    r._thread.join(5)
+    assert not os.path.exists(ls.work_dir(stub.path, ID))  # the promote's drop() may be over: the folder would stay
 
 
 def test_the_taken_alert_is_told_once_for_two_stretches(stub, monkeypatch):
