@@ -779,6 +779,15 @@ def _discard_import(db, d: Deps, remote) -> None:
         log.warning("substitute: import not removed (%s)", type(e).__name__)
 
 
+def _drop_pick(db, d: Deps, pick) -> None:
+    """The import choose() made for `pick` is not built: it goes, by its own job only (the one a
+    build inside the row's lock made of the same release stays, as does any a row holds)."""
+    try:
+        _refuse_import(db, d, pick.get("job"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("substitute: import not removed (%s)", type(e).__name__)
+
+
 def _read_piece(reader, remote, off, n, what):
     raw = reader.read_range(remote, off, n)
     if len(raw) != n:
@@ -843,6 +852,7 @@ def build(db, row, pick, d: Deps, *, apply=True) -> ops.Result:
     id = row["id"]
     with ops._id_lock(db, id) as mine:
         if not mine:
+            _drop_pick(db, d, pick)
             return ops.Result(False, row["state"], int(row.get("step") or 0), ops._BUSY)
         return _build(db, id, pick, d)
 
@@ -872,11 +882,14 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     nohash = nohash and not born and not born_hash()
     row = born["row"] if born else st.get(db, id)
     if not born and (row is None or row["state"] not in ("offloaded", "failed", "whole")):
+        _drop_pick(db, d, pick)  # a promote or another swap came first
         return ops.Result(False, row and row["state"], 0, "row cannot be substituted now")
     state = row["state"] if not born else "failed"
     local = state == "whole"
 
-    imported = []  # the remote path of an import this build is responsible for
+    # the remote path of an import this build is responsible for: the one choose() made for the probe
+    # from the start, so a build that ends before its first read removes it too
+    imported = [pick["remote"]] if pick.get("remote") else []
 
     def fail(reason, **detail):
         log.error("%s: substitute: %s", id, reason)
@@ -933,7 +946,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         if not remote:
             remote = d.importer.import_nzb(pick["nzb"], title)
             _note_import(db, d, remote, id)
-        imported.append(remote)
+            imported.append(remote)
         size = int(d.reader.size(remote))
         pms = row.get("play_ms") or _probed_ms(d, remote, size)
         lay = ops.plan_layout(share, size, d.head_frac if d.head_frac is not None
@@ -1064,9 +1077,12 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
         # an open reader would break its next seek or reopen. L is untouched; try again later.
         _rollback_prepared(db, rec, d)
         return fail(LOCAL_OPEN)
-    if d.plex_idle is not None and not d.plex_idle():
+    if d.plex_idle is not None and (not d.plex_idle() or (state == "offloaded" and _local_open(old_stub, d))):
+        # a viewer came while it was fetched, or a reader Plex lists no session for (a download, a copy, a
+        # player that only just started) opened the old stub: deferred, no try used. Only the background
+        # swap asks; a failed row's reader is stuck already and only the swap helps it
         _rollback_prepared(db, rec, d)
-        return fail(LOCAL_OPEN)  # a viewer came while it was fetched: deferred, no try used
+        return fail(LOCAL_OPEN)
     rec["phase"] = "linking"
     journal_put(db, rec)
     err = _complete(db, rec, d)
