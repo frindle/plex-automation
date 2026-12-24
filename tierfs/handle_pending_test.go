@@ -6,6 +6,7 @@ package tierfs
 import (
 	"bytes"
 	"context"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -109,5 +110,38 @@ func TestHandlePendingStreamCancelledReadEndsAtOnce(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("a cancelled read was still held after 500 ms")
+	}
+}
+
+// The row's hash build can end while a handle opened before it still reads the remote. A promote may
+// fill the stub from then on, so a read the remote fails takes the bytes that are on disk.
+func TestHandlePendingStreamTakesWhatAPromoteBrought(t *testing.T) {
+	w, h, off := pendingEnv(t)
+	w.s.cfg.WaitTimeout = 6 * time.Second
+	hashed := *h.m
+	hashed.Pending = false
+	w.s.mu.Lock()
+	w.s.entries[hashed.Name()] = &entry{m: &hashed, ver: "hashed"}
+	w.s.mu.Unlock()
+	var wg sync.WaitGroup
+	for i := range int64(12) { // they fail one after the other, the last ones after the first has seen the hashes
+		at := off + i*w.m.ChunkSize
+		w.promoteChunk(t, at-100)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b, errno := w.readAs(ctxPid(streamPid), h, at, 4096)
+			if errno != 0 || !bytes.Equal(b, w.data[at:at+4096]) {
+				t.Errorf("read %d: errno %v", i, errno)
+			}
+		}()
+	}
+	wg.Wait()
+	asked := time.Now() // the next read does not wait out the remote again
+	if _, errno := w.readAs(ctxPid(streamPid), h, off+4096, 4096); errno != 0 || time.Since(asked) > time.Second {
+		t.Errorf("the next read: errno %v after %v", errno, time.Since(asked))
+	}
+	if n := h.remote.Load(); n != 0 {
+		t.Errorf("%d bytes of the stub counted as read from the remote", n)
 	}
 }
