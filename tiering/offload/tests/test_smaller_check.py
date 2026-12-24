@@ -226,7 +226,7 @@ def test_wrong_bytes_on_many_files_in_one_night_are_provider_trouble_not_losses(
         assert not {"readback_wrong", "weekly_flag"} & {k for _, k, _ in e.state.events}
         assert len(alerts) == 1 and "3 files read back wrong bytes" in alerts[0]
         assert all(r["state"] == "offloaded" and "flagged" not in (r.get("restore_note") or "")
-                   for r in e.state.rows.values())
+                   and r["last_check_ts"] == DAY15 for r in e.state.rows.values())  # not first again every night
     finally:
         e.close()
 
@@ -255,9 +255,78 @@ def test_a_stop_ends_the_pauses_of_a_read_back_within_a_second(tmp_path, monkeyp
     rd = Remote(os.urandom(1000), always_wrong=True)
     try:
         # the stop comes 3 s into the first pause
-        assert run(e, reader=rd, manifest_dir=md, summary=s, stop=lambda: len(slept) >= 3) == []
+        assert run(e, reader=rd, manifest_dir=md, summary=s, stop=lambda: len(slept) >= 3, rng=Dice(-1)) == []
         assert slept == [1.0, 1.0, 1.0] and rd.calls == 2  # no pause waited out: only the read at once
         assert s["finished"] is False and "readback_wrong" not in [k for _, k, _ in e.state.events]
+        # not forgotten for a month: the row goes first the next night, at the chunk that read wrong
+        rid = f"{0:016x}"
+        at = HEAD + 3 * CS
+        assert e.state.kv[weekly.RB_AGAIN_KEY + rid] == at and e.state.rows[rid].get("last_check_ts") is None
+        e.state.rows[f"{1:016x}"]["state"] = "whole"
+        rd.seen = []
+        rd.read_range = lambda path, off, n: rd.seen.append(off) or bytes(n)
+        monkeypatch.setattr(ops, "_sleep", lambda s: None)
+        flagged = run(e, reader=rd, manifest_dir=md, now=DAY15 + DAY, rng=Dice(0))
+        assert set(rd.seen) == {at} and [p["id"] for p in flagged] == [rid]
+        assert weekly.RB_AGAIN_KEY + rid not in e.state.kv and e.state.rows[rid]["last_check_ts"] == DAY15 + DAY
+    finally:
+        e.close()
+
+
+class Dice:
+    def __init__(self, k):
+        self.k = k
+
+    def randrange(self, n):
+        return self.k % n
+
+
+def test_a_crash_after_a_wrong_read_back_does_not_forget_the_chunk(tmp_path, no_sleep):
+    e = Env(tmp_path, ["A", "B"])
+    rid, md = f"{0:016x}", None
+    for r in e.state.rows:
+        _, md = with_chunks(tmp_path, e, r)
+
+    def boom(path):
+        if path == e.state.rows[f"{1:016x}"]["nzb_path"]:
+            raise SystemExit  # the runner dies at the second row, before the night's decision
+        return ok(path)
+    seen = []
+    try:
+        with pytest.raises(SystemExit):
+            run(e, reader=Remote(os.urandom(1000), always_wrong=True), manifest_dir=md, stat_primary=boom,
+                now=DAY15 + 40 * DAY, on_trouble=seen.append)
+        assert e.state.rows[rid].get("last_check_ts") is None and weekly.RB_AGAIN_KEY + rid in e.state.kv
+        assert seen == ["a chunk reads wrong"]  # the night's demotes wait from here on
+    finally:
+        e.close()
+
+
+def test_an_undecided_chunk_that_reads_right_later_is_done(tmp_path, no_sleep):
+    e = Env(tmp_path, ["A"])
+    rid = f"{0:016x}"
+    data, md = with_chunks(tmp_path, e, rid)
+    e.state.kv[weekly.RB_AGAIN_KEY + rid] = HEAD + CS
+    try:
+        assert run(e, reader=Remote(data), manifest_dir=md) == []
+        assert weekly.RB_AGAIN_KEY + rid not in e.state.kv and e.state.rows[rid]["last_check_ts"] == DAY15
+    finally:
+        e.close()
+
+
+def test_a_file_with_more_gone_than_the_second_look_asks_for_gives_no_ids(tmp_path):
+    e = Env(tmp_path, ["A"])
+    gone = [f"g{i:03d}@t" for i in range(weekly.GONE_ASK_MAX + 1)]
+
+    def none(_path):
+        return {"total": 200, "missing": len(gone), "missing_ids": gone}
+    none.check_ids = lambda ids: {"total": len(ids), "missing": len(ids), "missing_ids": list(ids)}
+    lost = []
+    try:
+        weekly.run_weekly(None, stat_primary=none, stat_secondary=none, indexers=e.indexers, report_path=e.report,
+                          state=e.state, now=DAY15, lost_hook=lambda rows, info: lost.extend(rows))
+        # 100 of 101 coming back would call the swap off with a piece still gone
+        assert [x["ids"] for x in lost] == [[]] and lost[0]["articles"] == weekly.GONE_ASK_MAX
     finally:
         e.close()
 
