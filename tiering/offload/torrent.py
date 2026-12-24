@@ -774,10 +774,14 @@ def janitor(db, cfg, deluge=None) -> list:
     if not started:
         return []
     deluge = deluge or Deluge(cfg)
-    released = []
+    twins = st.kv_list(db, "torrent:twin:")
+    released, gone = [], set()
     for row_id, d in started.items():
         ih = (d or {}).get("info_hash")
         if not ih:
+            continue
+        if ih in gone:  # a second row of one torrent, removed just now for the first
+            st.kv_del(db, f"torrent:started:{row_id}")
             continue
         s = deluge.status(ih, ["progress", "ratio", "seeding_time", "state", "time_added"])
         if s and d.get("ts") and 0 < (s.get("time_added") or 0) < d["ts"] - 3600:
@@ -788,10 +792,13 @@ def janitor(db, cfg, deluge=None) -> list:
             continue
         if not s or not seed_done(s, cfg):
             continue  # still owed (or gone from Deluge by hand: left for a person to look at)
-        if (st.get(db, row_id) or {}).get("state") == "promoting":
-            continue  # its fill may be reading the download right now
+        # every row whose twin is a file of this torrent reads from it, whichever row started it
+        users = {row_id} | {r for r, t in twins.items() if (t or {}).get("info_hash") == ih}
+        if any((st.get(db, r) or {}).get("state") == "promoting" for r in users):
+            continue  # a fill may be reading the download right now
         if not deluge.remove(ih, True):
             continue  # asked again at the next pass
+        gone.add(ih)
         st.kv_del(db, f"torrent:started:{row_id}")
         st.log_event(db, row_id, "torrent_released",
                      {"info_hash": ih, "ratio": s.get("ratio"), "seeding_time": s.get("seeding_time")})
