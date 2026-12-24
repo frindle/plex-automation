@@ -3852,6 +3852,11 @@ class Runner:
             row = self.state.get(db, id)
             was = ((self._kv_get(db, "stitched_pending", {}) or {}).get(str(id)) or {}).get("was")
             lib = self._resolve_disk(row) if row else None
+            if lib:  # what a crash left (a whole file): nothing else sweeps this name
+                try:
+                    os.unlink(f"{lib}{ops.TMP_SUFFIX}-par2")
+                except OSError:
+                    pass
             if not (lib and was and row["state"] == "whole" and row.get("nzb_path") and row.get("sha256") != was
                     and self._plex_idle(row) and not self._local_open(lib)):
                 return False

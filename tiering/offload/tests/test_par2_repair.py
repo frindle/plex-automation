@@ -698,3 +698,21 @@ def test_more_lost_than_the_recovery_data_covers_is_refused_before_any_volume_is
     with pytest.raises(RepairFailed) as e:
         h.restore(lib, len(p.data), C, str(tmp_path / "x"), "0" * 64)
     assert e.value.reason == "too_many_lost" and u.fetched == []
+
+
+def test_a_long_stitched_stretch_with_one_lost_article_is_repaired_not_refused(tmp_path):
+    p = Plain(tmp_path)
+    lib = stitched(p, tmp_path, ((8 * S, 80 * S),))  # 9 chunks of another release's bytes, more than MAX_BAD_CHUNKS
+    h, _ = hook_for(p, tmp_path, Reader(p, [(20 * S, 21 * S)]))  # the articles have all but slice 20
+    tmp = str(tmp_path / "lib.par2")
+    stats = h.restore(lib, len(p.data), C, tmp, hashlib.sha256(p.data).hexdigest())
+    assert open(tmp, "rb").read() == p.data and stats["lost"] == 1 and stats["chunks"] == 1
+
+
+def test_a_file_that_already_is_the_original_is_rebuilt_to_the_same_bytes(tmp_path):
+    p = Plain(tmp_path)  # a crash between the exchange and the row's sha256: the next try finds the original
+    lib = stitched(p, tmp_path, ())
+    h, _ = hook_for(p, tmp_path, Reader(p, []))
+    tmp = str(tmp_path / "lib.par2")
+    assert h.restore(lib, len(p.data), C, tmp, hashlib.sha256(p.data).hexdigest())["lost"] == 0
+    assert open(tmp, "rb").read() == p.data

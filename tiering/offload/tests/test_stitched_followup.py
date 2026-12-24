@@ -285,3 +285,29 @@ def test_a_file_with_another_mtime_or_a_second_link_is_left_alone(tmp_path, monk
     os.utime(w.lib, ns=(1, 1))  # the row has the mtime the file had
     assert h.run._repair_one(OLD) is False and h.args == []
     assert open(w.lib, "rb").read() == b"the local original"
+
+
+def test_a_half_built_file_a_crash_left_is_swept(tmp_path, monkeypatch):
+    from tiering.offload.repair import RepairFailed
+    w, h = repairable(tmp_path, monkeypatch)
+    left = w.lib + h.runner.ops.TMP_SUFFIX + "-par2"
+    with open(left, "wb") as f:
+        f.write(b"half")
+
+    def refuse(db, row, lib, tmp, want):
+        raise RepairFailed("too_many_lost", lost=9, capacity=5)
+    h.deps.repair_exact = refuse
+    assert h.run._repair_one(OLD) is False and not os.path.lexists(left)
+
+
+def test_a_crash_after_the_exchange_is_finished_by_the_next_try(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    ls = os.lstat(w.lib)
+    with open(w.lib, "wb") as f:  # the original is in the library, the row still says the stitched sha256
+        f.write(b"the exact original!")
+    os.utime(w.lib, ns=(ls.st_atime_ns, ls.st_mtime_ns))
+    with w.db:
+        w.db.execute("UPDATE files SET size=? WHERE id=?", (len(b"the exact original!"), OLD))
+    settle(h)
+    assert h.calls == [] and pending(h) == {}
+    assert open(w.lib, "rb").read() == b"the exact original!" and w.st.get(w.db, OLD)["sha256"] == WAS

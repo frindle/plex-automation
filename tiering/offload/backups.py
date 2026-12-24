@@ -242,10 +242,11 @@ def set_proof(db, row, path, res, s=st, now=None) -> None:
                                                "spots": res.get("spots")})
 
 
-def merge(db, row, seen, gone=(), s=st) -> str | None:
+def merge(db, row, seen, gone=(), s=st, was_dead=()) -> str | None:
     """The nightly check's result on the current list: the entries of ``seen`` (as the check saw them) take
     their ``seen`` and ``hash`` (a new one is added), those of ``gone`` leave for the dead list; proofs
-    stay as a thread that proved meanwhile left them. Returns the first path."""
+    stay as a thread that proved meanwhile left them. ``was_dead``: the dead list the check began with; an entry that
+    died since is not put back, one that was dead then and is found again may be. Returns the first path."""
     seen = {e["nzb"]: e for e in seen}
 
     def fn(es, dd):
@@ -256,15 +257,19 @@ def merge(db, row, seen, gone=(), s=st) -> str | None:
                 e["seen"], e["hash"] = k.get("seen"), k.get("hash") or e.get("hash")
         dd = [p for p in dd if p not in gone] + list(gone)
         # an entry a proof failed for meanwhile (dead now) is not put back by the check that loaded it earlier
-        return out + [v for k, v in seen.items() if k not in dd], dd
+        return out + [v for k, v in seen.items() if k not in dd or k in was_dead], dd
     return _write(db, row, fn, s)
 
 
 def add(db, row, new, s=st) -> str | None:
     """New entries join the row's list (those whose upload it holds already are skipped); returns the first path."""
     def fn(es, dd):
-        have = {e.get("hash") for e in es}
-        return es + [e for e in new if e.get("hash") not in have or not e.get("hash")], dd
+        have, add = {e.get("hash") for e in es}, []
+        for e in new:
+            if not e.get("hash") or e["hash"] not in have:
+                add.append(e)
+                have.add(e.get("hash"))
+        return es + add, dd
     return _write(db, row, fn, s)
 
 

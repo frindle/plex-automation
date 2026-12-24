@@ -110,6 +110,19 @@ def test_the_nightly_merge_keeps_a_proof_and_does_not_revive_a_dead_path(tmp_pat
     assert set(bk.dead(db, OWN)) == {"B.1080p.nzb", "C.1080p.nzb"}
 
 
+def test_a_path_that_was_dead_when_the_check_began_may_come_back(tmp_path):
+    db = db_(tmp_path)
+    bk.save(db, OWN, [], dead_add=["A.1080p.nzb"])  # last week it was gone; this week's search finds the upload again
+    bk.merge(db, OWN, [e("A.1080p")], was_dead=bk.dead(db, OWN))
+    assert [x["nzb"] for x in bk.load(db, OWN)] == ["A.1080p.nzb"]
+
+
+def test_add_skips_an_upload_that_comes_twice_in_one_call(tmp_path):
+    db = db_(tmp_path)
+    bk.add(db, OWN, [{**e("A.1080p"), "hash": "h"}, {**e("B.1080p"), "hash": "h"}])
+    assert [x["nzb"] for x in bk.load(db, OWN)] == ["A.1080p.nzb"]
+
+
 def test_webdl_and_web_dl_are_one_source(tmp_path):
     own = bk._own({**OWN, "release_name": "Some.Movie.2019.1080p.WEB-DL.x264-GRP"})
     k = lambda t: bk.closeness(e(t), own)  # noqa: E731

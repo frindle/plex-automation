@@ -158,6 +158,11 @@ def _layout(usenet, index: bytes, stub: str, size: int, read_l, n_holes=0, chunk
     return S, sid, files, n
 
 
+def _usenet_failed(e):
+    gone = isinstance(e, (ur.ArticleMissing, ur.Permanent))
+    return RepairFailed("set_mismatch" if gone else "usenet", final=gone, why=str(e)[:60])
+
+
 def _set(usenet, raw):
     """(recovery volumes, their block count, the PAR2 index) of the upload."""
     vols = plan_vols(raw)
@@ -167,19 +172,19 @@ def _set(usenet, raw):
     try:
         return vols, capacity, usenet.par2_index()
     except ur.CannotTell as e:
-        gone = isinstance(e, (ur.ArticleMissing, ur.Permanent))
-        raise RepairFailed("set_mismatch" if gone else "usenet", final=gone, why=str(e)[:60]) from None
+        raise _usenet_failed(e) from None
 
 
 def rebuild(usenet, raw: bytes, stub: str, size: int, bad: dict, digests: list, start: int,
-            chunk_size: int, end: int):
+            chunk_size: int, end: int, read=None):
     """({offset: the chunk's right bytes} for each chunk of ``bad`` ({offset: the bytes read from
-    the articles, or None}), stats) or RepairFailed. ``usenet``: a UsenetFile of the row's NZB."""
+    the articles, or None}), stats) or RepairFailed. ``usenet``: a UsenetFile of the row's NZB.
+    ``read(off, n)``: what the file holds outside ``bad`` (default: the stub)."""
     holes = {o: (min(chunk_size, end - o), d) for o, d in bad.items()}
     fd = os.open(stub, os.O_RDONLY)
     try:
         def read_l(off, n):
-            b = bytearray(os.pread(fd, n, off))
+            b = bytearray(read(off, n) if read else os.pread(fd, n, off))
             for o, (ln, d) in holes.items():
                 a, z = max(o, off), min(o + ln, off + n)
                 if a < z:
@@ -272,12 +277,12 @@ def _rebuild(usenet, raw, stub, size, holes, digests, start, chunk_size, read_l)
                  "bytes": len(blocks) * S}
 
 
-def restore_exact(usenet, raw: bytes, lib: str, size: int, chunk_size: int):
-    """({offset: the original's bytes} of each chunk of ``lib`` that differs from the upload's, stats)
-    or RepairFailed. ``lib`` is a file the upload was rebuilt into (a live stitch), so no chunk list
-    says which chunks are bad: every slice is checked against the index's MD5 here (a local read), the
-    failing ones are read from the articles, and what no article has is rebuilt from the recovery
-    volumes with ``rebuild``'s limits (at most MAX_BAD_CHUNKS chunks, BYTES_SHARE recovery data)."""
+def restore_exact(usenet, raw: bytes, lib: str, size: int, chunk_size: int, tmp: str, want: str) -> dict:
+    """``tmp`` = ``lib``, a file the upload was rebuilt into (a live stitch), with the upload's bytes put back, written and
+    synced; its sha256 must be ``want``. No chunk list says which chunks are bad: every slice is checked against the
+    index's MD5 (a local read), the failing ones are read from the articles, and what no article has is rebuilt from
+    the recovery volumes with ``rebuild``'s limits: at most MAX_BAD_CHUNKS chunks that are lost (held in memory) and
+    BYTES_SHARE recovery data. The stretch the articles make right is streamed, whatever its length. Returns the stats."""
     _vols, capacity, index = _set(usenet, raw)
     fd = os.open(lib, os.O_RDONLY)
     try:
@@ -287,35 +292,40 @@ def restore_exact(usenet, raw: bytes, lib: str, size: int, chunk_size: int):
         bad = [(f, k) for f in files if f.pieces for k in range(len(f.desc.slices))
                if _md5(f.read(k * S, S, read_l), S) != f.desc.slices[k]]
         spans = sorted({(l_lo, l_hi) for f, k in bad for l_lo, l_hi, _ in f.file_to_l(k * S, k * S + S)})
-        offs = sorted({o for lo, hi in spans for o in range(lo // chunk_size * chunk_size, hi, chunk_size)})
+
+        def read_g(off, n):  # the file with the articles' bytes where a slice failed (zeros where none has them)
+            b = bytearray(read_l(off, n))
+            for lo, hi in spans:
+                x, y = max(lo, off), min(hi, off + n)
+                if x < y:
+                    try:
+                        b[x - off:y - off] = usenet.read(x, y - x, lenient=True)
+                    except ur.CannotTell as e:
+                        raise _usenet_failed(e) from None
+            return bytes(b)
+        lost = sorted({(l_lo, l_hi) for f, k in bad if _md5(f.read(k * S, S, read_g), S) != f.desc.slices[k]
+                       for l_lo, l_hi, _ in f.file_to_l(k * S, k * S + S)})
+        offs = sorted({o for lo, hi in lost for o in range(lo // chunk_size * chunk_size, hi, chunk_size)})
         if len(offs) > MAX_BAD_CHUNKS:
             raise RepairFailed("too_many_lost", lost=len(offs), capacity=capacity)
-        holes = {o: bytearray(read_l(o, min(chunk_size, size - o))) for o in offs}
-        try:  # the failing slices as the articles have them (zeros where none does); the rest stays local
-            for lo, hi in spans:
-                got = usenet.read(lo, hi - lo, lenient=True)
-                for o, b in holes.items():
-                    x, y = max(lo, o), min(hi, o + len(b))
-                    if x < y:
-                        b[x - o:y - o] = got[x - lo:y - lo]
-        except ur.CannotTell as e:
-            raise RepairFailed("usenet", final=False, why=str(e)[:60]) from None
-        except (ur.ArticleMissing, ur.Permanent) as e:
-            raise RepairFailed("set_mismatch", why=str(e)[:60]) from None
+        out, stats = rebuild(usenet, raw, lib, size, {o: read_g(o, min(chunk_size, size - o)) for o in offs},
+                             None, 0, chunk_size, size, read_g)
+        build_exact(lib, out, tmp, chunk_size, want, read_g)
+        return {**stats, "chunks": len(out)}
     finally:
         os.close(fd)
-    return rebuild(usenet, raw, lib, size, {o: bytes(b) for o, b in holes.items()}, None, 0, chunk_size, size)
 
 
-def build_exact(lib: str, out: dict, tmp: str, chunk_size: int, want: str) -> None:
-    """``tmp`` = ``lib`` with the chunks of ``out`` put in, written and synced; its sha256 must be ``want`` (the
-    file the row had before the stitch), else it is removed and RepairFailed('sha_mismatch') says so."""
+def build_exact(lib: str, out: dict, tmp: str, chunk_size: int, want: str, fill) -> None:
+    """``tmp`` = ``lib`` with the chunks of ``out`` put in and the rest as ``fill(offset, length)`` has it, written and
+    synced; its sha256 must be ``want`` (the file the row had before the stitch), else it is removed and
+    RepairFailed('sha_mismatch') says so."""
     h = hashlib.sha256()
     try:
         with open(lib, "rb") as src, open(tmp, "wb") as dst:
             o = 0
             while b := src.read(chunk_size):
-                b = out.get(o, b)
+                b = out[o] if o in out else fill(o, len(b))
                 h.update(b)
                 dst.write(b)
                 o += chunk_size
@@ -414,11 +424,7 @@ class Hook:
         if not self._open():
             return None
 
-        def go(u):
-            out, stats = restore_exact(u, self.raw, lib, size, chunk_size)
-            build_exact(lib, out, tmp, chunk_size, want)
-            return out, {**stats, "chunks": len(out)}
-        return self._go(0, go)[1]
+        return self._go(0, lambda u: restore_exact(u, self.raw, lib, size, chunk_size, tmp, want))
 
     def _go(self, n, fn):
         st.log_event(self.db, self.id, "parity_repair_started", {"chunks": n, "capacity": self.cap})
