@@ -208,7 +208,10 @@ def substitute_deps(cfg, env=None, short_lived=False, live=False):
 
     def stat_raw(raw):
         if live:
-            return qualify.stat_sample(raw, providers, c.archive, dead)
+            # no memory of a provider that refused once: one promote keeps these deps, and its rebuild asks the
+            # pick again for up to an hour. A login refused for a moment (the provider's link limit, with the
+            # stream and the fill reading) would answer "unchecked" to every later ask, unasked
+            return qualify.stat_sample(raw, providers, c.archive, {})
         return qualify.stat_nzb_bytes(raw, providers, c.archive, dead)
 
     return sub.Deps(
