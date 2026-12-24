@@ -45,6 +45,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import stat
 import subprocess
 import threading
@@ -539,7 +540,36 @@ def _probe(d, head):
         raise _Unprobeable(type(e).__name__) from e
 
 
+def _nzb_name(raw) -> str | None:
+    m = re.search(rb'<meta[^>]*type="name"[^>]*>([^<]+)<', raw)
+    return m.group(1).decode("utf-8", "replace").strip() if m else None
+
+
 def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
+    """`_choose`, except that a background replace (the only caller that sets `plex_idle`: nobody
+    waits; a live rebuild and a page-open swap leave it None and keep the backup order and speed)
+    tries a stored backup over the size target only after the live search found nothing."""
+    limit = qualify.size_limit(row)
+    big = []
+    if limit and d.plex_idle is not None and not only:
+        sizes = {e["nzb"]: (e.get("diff") or {}).get("bytes") for e in bk.load(db, row)}
+        for p in sizes:
+            try:  # a size that cannot be read counts as under the limit
+                n = sizes[p] or bk.media_bytes(d.read_nzb(p))
+            except Exception:  # noqa: BLE001
+                n = None
+            if n and n > limit:
+                big.append((n, p))
+    big.sort()
+    first = res = _choose(db, row, d, apply, avoid, only, hold=frozenset(p for _, p in big))
+    for _, p in big:
+        if res["ok"]:
+            break
+        res = _choose(db, row, d, apply, avoid, only=p)
+    return res if res["ok"] else first
+
+
+def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, hold=frozenset()) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
     "facts": what the pick was measured as, "why", "rejected"} or {"ok": False, "reason": str,
@@ -631,7 +661,9 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
         except Exception:  # noqa: BLE001  # an archive that cannot be read excludes nothing
             pass
     # the row's backups in order (backups.py; nzb_path2 leads), each proved on the spot, before any search
-    listed = [only] if only else bk.paths(db, row)
+    entries = bk.load(db, row)
+    named = {e["nzb"]: e.get("diff") or {} for e in entries}
+    listed = [only] if only else [e["nzb"] for e in entries]
     for i, p2 in enumerate(listed):
         what = "the planned alternative" if i == 0 else f"backup {i + 1}"
 
@@ -652,6 +684,8 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
         if not ids or ids & own:
             continue  # no ids, or the same upload: not an alternative
         planned_ids |= ids
+        if p2 in hold:
+            continue  # over the size target: `choose` comes back to it after the live search
         if ids & avoid:
             refuse("tried live already", mark=False)  # a live rebuild tried it and gave up on it
         elif d.probe and not d.donor and _other_res(nzb_named_resolution(raw), qualify.source_resolution(row)):
@@ -663,6 +697,7 @@ def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
             if v == "ok" and no is None:
                 return {"ok": True, "source": "planned", "nzb": raw, "path": p2,
                         "title": row.get("release_name") or "", "dead_planned": False,
+                        "name": named.get(p2, {}).get("title") or _nzb_name(raw),
                         "why": why, "rejected": rejected, **taken}
             if v == "unchecked":
                 return _fail(f"{what} could not be checked (a provider did "
@@ -2165,7 +2200,7 @@ def substitute_release(db, row, d: Deps, apply=True) -> ops.Result:
         st.log_event(db, row["id"], "substitute_failed", {"reason": pick["reason"], **said})
         return ops.Result(False, row["state"], int(row.get("step") or 0), pick["reason"])
     st.log_event(db, row["id"], "substitute_pick", {
-        "source": pick["source"], "title": pick["title"], "resolution": pick.get("resolution"),
+        "source": pick["source"], "title": pick.get("name") or pick["title"], "resolution": pick.get("resolution"),
         **(pick.get("facts") or {}), **said})
     if not apply:
         return ops.Result(True, row["state"], 0, f"dry run: would switch to the {pick['source']} "

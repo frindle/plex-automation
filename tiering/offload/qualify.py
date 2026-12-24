@@ -597,6 +597,21 @@ def audio_alike(title: str, own: str) -> int:
     return len(tags(title) & tags(own))
 
 
+def size_limit(row: dict) -> int | None:
+    """The size a 4K movie should stay around (a soft target: only the order uses it), else None."""
+    if row.get("kind") != "movie" or source_resolution(row) != 2160:
+        return None
+    g = row.get("genres")
+    try:
+        g = {x for x in (json.loads(g) if isinstance(g, str) else g or ()) if isinstance(x, str)}
+    except ValueError:
+        g = set()
+    if "Documentary" in g or ("Comedy" in g and not g & {"Action", "Adventure", "Science Fiction",
+                                                         "Fantasy", "War", "Thriller"}):
+        return 30_000_000_000
+    return 50_000_000_000
+
+
 def score_restore(row: dict, indexers, own_ids: frozenset | None,
                   stop_at: int | None = None, found=None, verify=None,
                   fit: Fit | None = None, packs=None) -> dict:
@@ -719,7 +734,11 @@ def score_restore(row: dict, indexers, own_ids: frozenset | None,
     # then a name that differs from ours is the better bet for a different upload; the name never
     # decides, only the message-ids do. An unknown source resolution keeps highest first.
     near = _nearest_first(source_resolution(row))
-    cands.sort(key=lambda r: (near(r.resolution),
+    limit = size_limit(row)
+
+    def over(r):  # over the size target: after every one within it, then smallest first
+        return (1, r.size) if limit and (r.link or r.guid) not in pack_ids and r.size > limit else (0, 0)
+    cands.sort(key=lambda r: (near(r.resolution), over(r),
                               (r.link or r.guid) in pack_ids or not prefer_hevc(r, row),
                               _clean(r.title) == own_name, -audio_alike(r.title, own_name), _clean(r.title), r.link))
     counted: list[frozenset] = []

@@ -165,6 +165,18 @@ def test_old_db_gets_migrated(tmp_path):
     assert "last_stat_ok_ts" in {r[1] for r in d.execute("PRAGMA table_info(files)")}
 
 
+def test_old_db_gets_genres(tmp_path):
+    p = tmp_path / "old.db"
+    st.open_db(p).close()
+    import sqlite3
+    c = sqlite3.connect(p)
+    c.execute("ALTER TABLE files DROP COLUMN genres")
+    c.commit()
+    c.close()
+    d = st.open_db(p)
+    assert "genres" in {r[1] for r in d.execute("PRAGMA table_info(files)")}
+
+
 def _threads(n, fn):
     import threading
     errs = []
