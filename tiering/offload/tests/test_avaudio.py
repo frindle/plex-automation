@@ -6,6 +6,7 @@ import operator
 import os
 import struct
 import subprocess
+import types
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -43,9 +44,10 @@ def wfx_pcm(ch=2, bits=16, sr=8000):
     return struct.pack("<HHIIHH", 1, ch, sr, sr * ch * bits // 8, ch * bits // 8, bits)
 
 
-def make_av(path, vch, keys, auds, split=0):
+def make_av(path, vch, keys, auds, split=0, until=None):
     """an AVI: video stream 0, audio streams 1.. (wfx, ssize, scale, rate, payloads), idx1 in file order. split > 0: the
-    audio of each stream is re-cut into chunks of that many bytes (frames straddle chunks)"""
+    audio of each stream is re-cut into chunks of that many bytes (frames straddle chunks); until: the video chunk after
+    which no audio follows (the sound ends early)"""
     strls = [b"strl" + chunk(b"strh", b"vids" + b"XVID" + struct.pack("<IHHIIIIIIII", 0, 0, 0, 0, 1, 25, 0, len(vch), 0, 0, 0) + b"\x00" * 8)
              + chunk(b"strf", struct.pack("<IiiHH4sIiiII", 40, 64, 48, 1, 24, b"XVID", 0, 0, 0, 0, 0))]
     streams = []
@@ -69,7 +71,7 @@ def make_av(path, vch, keys, auds, split=0):
     for i, p in enumerate(vch):
         put(b"00dc", p, keys[i])
         for s, pl in enumerate(streams):
-            while nxt[s] * len(vch) < (i + 1) * len(pl):
+            while nxt[s] * len(vch) < (i + 1) * len(pl) and (until is None or i < until):
                 put(b"%02dwb" % (s + 1), pl[nxt[s]], 1)
                 nxt[s] += 1
     idx = b"".join(struct.pack("<4sIII", *e) for e in ents)
@@ -600,3 +602,44 @@ def test_a_donor_of_the_same_sound_off_by_part_of_a_millisecond_is_lined_up_to_t
     assert assemble(data, kept, vsp, at, to, pcs) == data[at:to]
     pcs = aa.rebuild(lay, kept, at, to, str(donor), 0.0, 0.0, {})  # without the original's edge the shift stays
     assert assemble(data, kept, vsp, at, to, pcs) != data[at:to]
+
+
+@pytest.mark.parametrize("kind, want", [("mp2", True), ("pcm_s16", True), ("alaw", True), ("ulaw", True), ("ima", True), ("msadpcm", True),
+                                        ("mp3", False), ("ac3", False), ("pcm_f32", False)])
+def test_level_tells_donor_level_whether_the_encoder_takes_integer_samples(monkeypatch, kind, want):
+    seen = {}
+    monkeypatch.setattr(sx, "donor_level", lambda *a, **k: seen.update(k) or (None, None))
+    o = types.SimpleNamespace(n=1, lay=types.SimpleNamespace(tracks={1: {"type": 2}}))
+    aa._level((1.0, 2.0, 100.0), "o", "d", 0.0, o, 0, 2, [(0, "ac3", 8, "eng")], {}, kind)
+    assert seen["int_enc"] is want
+
+
+# ---------------------------------------------------------------- the sound ends before the stretch does
+
+def test_mp3_that_ends_inside_the_stretch_is_made_as_far_as_it_goes_and_raises_nothing(tmp_path, monkeypatch):
+    vch, keys = video()
+    fr = mp3_stream(200)
+    data = make_av(tmp_path / "a.avi", vch, keys, [(wfx_mp3(), 0, 1152, 44100, fr)], until=20)
+    lay, kept, vsp, at, to, holes, _t = run_keep(tmp_path, data, {"mp3"})
+    assert holes and lay.ach[1][0][-1] < to
+    raw = b"".join(fr)
+    donor = {u[3]: raw[u[0]:u[0] + u[1]] for u in aa.split("mp3", raw)[1]}
+    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "mp3", 2, "eng")])
+    monkeypatch.setattr(aa, "_copy_units", lambda *a: donor)
+    pcs = aa.rebuild(lay, kept, at, to, "donor", 0.0, 0.0, {})
+    assert pcs and assemble(data, kept, vsp, at, to, pcs) == data[at:to]
+
+
+def test_pcm_whose_sound_ends_before_the_stretch_or_never_reaches_it_raises_nothing(tmp_path, monkeypatch):
+    vch, keys = video()
+    pl = [bytes((i * 3 + j) & 0xFF for j in range(800)) for i in range(120)]
+    monkeypatch.setattr(aa, "_donor_streams", lambda r: [(0, "pcm_s16le", 2, "")])
+    monkeypatch.setattr(aa, "_ff", lambda args, secs=300: b"RIFF\xff\xff\xff\xffWAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 8000, 32000, 4, 16)
+                        + b"data\xff\xff\xff\xff" + bytes(96000))
+    for until in (20, 5):  # inside the stretch, and before it
+        p = tmp_path / ("u%d" % until)
+        p.mkdir()
+        data = make_av(p / "a.avi", vch, keys, [(wfx_pcm(), 4, 1, 8000, pl)], until=until)
+        lay, kept, vsp, at, to, holes, _t = run_keep(p, data, {"pcm_s16"})
+        pcs = aa.rebuild(lay, kept, at, to, "donor", 0.0, 0.0, {})
+        assert all(at <= o < to for o, _d in pcs) and bool(pcs) == (until == 20)
