@@ -287,6 +287,12 @@ def test_bad_arguments():
     assert sv.main(["--nope"]) == 2
 
 
+def test_a_second_supervisor_beside_a_running_tierfs_does_not_start(monkeypatch):
+    monkeypatch.setattr(sv, "healthy", lambda url, timeout=3.0: True)
+    monkeypatch.setattr(sv.Supervisor, "run", lambda self: pytest.fail("started: it detaches the live mount first"))
+    assert sv.main([]) == 1
+
+
 # ------------------------------------------------------------------ a mount left behind
 
 @pytest.mark.parametrize("how", ["signal", "tierfs died"])
@@ -366,6 +372,26 @@ def test_the_arrs_are_held_before_tierfs_starts_and_retried_until_one_answers(tm
     assert calls[0] == (1000, 0)  # before tierfs was started
     assert [t for t, _ in calls] == [1000, 1010, 1020]  # tried again while tierfs was not up, then done
     assert w.starts("runner")[0] >= 1060
+
+
+def test_tierfs_that_came_up_while_an_arr_was_asked_is_not_stopped(tmp_path):
+    ws = []
+
+    def guard(env):
+        if ws[0].procs["tierfs"]:
+            ws[0].t += 30  # an arr that hangs: the ask outlasts what is left of the wait for tierfs
+        return False
+
+    def hook(w):
+        if w.runner:
+            w.sup.signal = signal.SIGTERM
+    w = World(hook, healthy=lambda w, url: w.t >= 1020)
+    ws.append(w)
+    sup = sv.Supervisor(settings(tmp_path, SUPERVISE_TIERFS_WAIT_S="20", SUPERVISE_GUARD_RETRY_S="10"),
+                        popen=w.popen, clock=w.clock, sleep=w.sleep, check=w.check, detach=lambda p: None, guard=guard)
+    w.sup = sup
+    assert sup.run() == 0
+    assert w.starts("runner")
 
 
 def test_a_guard_that_raises_never_keeps_tierfs_from_starting(tmp_path):

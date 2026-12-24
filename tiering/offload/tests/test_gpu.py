@@ -154,5 +154,6 @@ def test_supervisor_starts_even_when_the_gpu_setup_raises(monkeypatch):
     monkeypatch.setattr(gpu, "prepare", boom)
     monkeypatch.setattr(supervise, "Supervisor", FakeSup)
     monkeypatch.setattr(supervise.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(supervise, "healthy", lambda url: False)  # no tierfs runs yet at a container start
     assert supervise.main([]) == 0
     assert started == [1]

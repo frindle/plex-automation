@@ -118,6 +118,10 @@ class _NoGpu(RescueError):
     looks again (_machine)"""
 
 
+class _NoRelease(Exception):
+    """the pick found no release to rebuild from at this ask: it is asked again (_first_source, _again)"""
+
+
 def work_dir(stub, id) -> str:
     return os.path.join(os.path.dirname(stub) or ".", f".stitch-{id}")
 
@@ -777,7 +781,12 @@ class Rescue:
 
     def finished(self) -> set:
         with self._cv:
-            return set(self._fin)
+            # with the chunks a begun stretch shares with original bytes: rebuilt bytes are in them too, and
+            # the fill takes this set and owned() for the chunks whose lines go when the rebuild gives up
+            # (one kept failed the whole file's hash after the refill). Local ones only: the fill counts
+            # what it gets here as done
+            shared = {k for j in self._jobs if j["state"] in ("building", "applied") for k in j["chunks"] - j["interior"]}
+            return self._fin | (shared & self._local)
 
     def pending(self) -> bool:
         with self._cv:
@@ -1516,19 +1525,20 @@ class Rescue:
     def _source(self):
         if self._src is None:
             t0 = time.monotonic()
-            if self._src_remote:  # resume: the same release, or another one when it is gone
-                reader, remote = self._pick(remote=self._src_remote)
-            elif self._tried:  # one that is none of those given up on
-                reader, remote = self._pick(skip=list(self._tried))
-            else:
-                reader, remote = self._pick()
+            # resume: the same release, or another one when it is gone; else one that is none of those given up on
+            kw = {"remote": self._src_remote} if self._src_remote else {"skip": list(self._tried)} if self._tried else {}
+            try:
+                reader, remote = self._pick(**kw)
+            except RescueError as e:
+                # the pick's own "no release now" (a provider or an indexer did not answer, none is left):
+                # asked again like any failed pick (_first_source, _again), not a fault of the stretch's layout
+                raise _NoRelease(str(e)) from None
             size = int(reader.size(remote))
             log.info("live stitch of %s: the release to rebuild from is ready in %.0f s", self.id[:8],
                      time.monotonic() - t0)
             # a cache of its own: the one before may still be closing
             cache = os.path.join(self.work, f"r{len(self._tried)}") if self._tried else self.work
-            os.makedirs(cache, exist_ok=True)
-            with self._writing():
+            with self._writing():  # _Serve makes the folder: a pick that ends after the promote must not
                 self._serve = _Serve(reader, remote, size, cache, self._floor)
                 self._src = (reader, remote)
         return self._src

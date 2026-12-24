@@ -115,9 +115,17 @@ class ReadCounter:
             log.warning("whole-file read counter unusable (%s)", type(e).__name__)
 
     def used(self) -> int | None:
-        """Whole-file reads in the window, or None when the counter cannot be read."""
+        """Whole-file reads in the window, or None when the counter cannot be read. A plain read: no
+        write lock and nothing written, so a peek at every pass never has a viewer's note() (or any
+        other writer of the state DB) wait behind its commit."""
         try:
-            return self._update(None, False)[1]
+            now = self.clock()
+            db = _connect(self.path)
+            try:
+                r = db.execute("SELECT value FROM kv WHERE key=?", (KEY,)).fetchone()
+            finally:
+                db.close()
+            return sum(now - float(e[0]) < self.window_s for e in (json.loads(r[0]) if r else []))
         except (sqlite3.Error, ValueError, TypeError, IndexError):
             return None
 

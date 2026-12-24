@@ -46,6 +46,21 @@ def test_reads_leave_the_window(tmp_path):
     assert rc.used() == 0
 
 
+def test_a_peek_takes_no_write_lock(tmp_path, monkeypatch):
+    p = _db(tmp_path)
+    rc = ReadCounter(p, clock=Clock())
+    rc.note()
+    connect = sqlite3.connect
+    monkeypatch.setattr(bgreads.sqlite3, "connect", lambda *a, **kw: connect(*a, **{**kw, "timeout": 0.2}))
+    w = connect(p)
+    w.execute("BEGIN IMMEDIATE")  # another writer of the state DB is in the middle of its commit
+    try:
+        assert rc.used() == 1
+    finally:
+        w.rollback()
+        w.close()
+
+
 def test_an_unusable_counter_refuses_background_reads_only(tmp_path):
     bad = tmp_path / "missing_dir" / "s.db"
     rc = ReadCounter(bad, limit=5)

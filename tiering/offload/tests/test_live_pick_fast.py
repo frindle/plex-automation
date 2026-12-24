@@ -203,6 +203,22 @@ def test_the_live_deps_sample_the_articles_and_try_more_releases(monkeypatch):
     assert not bg.donor and not bg.fit().donor  # a whole-file swap keeps the same class
 
 
+def test_the_live_deps_ask_a_provider_again_that_refused_once(monkeypatch, tmp_path):
+    """one promote keeps its deps for every pick of its rebuild: a login refused once must not answer them all"""
+    from types import SimpleNamespace
+
+    from tiering.offload import wiring
+
+    p = Chk(exc=ns.NntpUnavailable("auth"))
+    c = SimpleNamespace(stat_secondary=None, stat_primary=p, archive=str(tmp_path), indexers=None,
+                        importer=None, reader=None)
+    monkeypatch.setattr(wiring, "clients", lambda e: c)
+    live = wiring.substitute_deps(SimpleNamespace(manifests="/m", tierfs_mount="/t", path_map=None), env={}, live=True)
+    assert live.stat_raw(make_nzb(IDS)) == "unchecked"
+    p.exc = None  # the provider has a link free again
+    assert live.stat_raw(make_nzb(IDS)) == "ok"
+
+
 def _live_with(monkeypatch, tmp_path, choose):
     from types import SimpleNamespace
 

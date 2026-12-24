@@ -125,6 +125,22 @@ def test_stitched_stub_with_patched_ends_is_not_taken_for_damaged(env):  # noqa:
     assert os.path.exists(d)
 
 
+def test_a_stitch_record_that_cannot_be_read_now_is_no_reason_to_replace_the_stub(env, monkeypatch):  # noqa: F811
+    offloaded(env)
+    d = _stitch_record(env)
+    path = os.path.join(d, livestitch.STATE)
+
+    def flaky(p, *a, **kw):
+        if p == path:
+            raise OSError(5, "Input/output error")
+        return open(p, *a, **kw)
+    monkeypatch.setattr(livestitch, "open", flaky, raising=False)
+    rd = FakeReader(env.data)
+    s = run(env, rd)
+    assert "OSError" in s["refused"][ID] and not s["rebuilt"] and rd.calls == []
+    assert os.path.exists(path)
+
+
 def test_missing_stub_and_l_both_restored(env):  # noqa: F811
     offloaded(env)
     os.unlink(env.stub)

@@ -269,7 +269,8 @@ class Supervisor:
             if rc is not None:
                 log(f"tierfs exited ({rc}) before its health check answered")
                 return _exit_code(rc)
-            if self.clock() > deadline:
+            # asked once more: the arr guard above can take long (an arr that hangs); tierfs may have come up meanwhile
+            if self.clock() > deadline and not self.check(s.tierfs_url):
                 log(f"tierfs did not answer its health check within {s.wait_s:.0f}s")
                 stop("tierfs", tierfs, s.tierfs_stop_s)
                 return 1
@@ -401,6 +402,11 @@ def main(argv=None) -> int:
     if argv:
         print("usage: python -m offload.supervise [--health]", file=sys.stderr)
         return 2
+    if healthy(s.tierfs_url):
+        # a second copy beside the running one (started by hand inside the container): its first step would detach
+        # the mount every stream reads through. At a container start nothing answers yet.
+        log("tierfs already answers its health check: a supervisor runs here, not starting a second one")
+        return 1
     try:
         from . import gpu
         gpu.prepare(os.environ, log)  # before the children start, so their ffmpeg finds the device nodes and driver
