@@ -1697,7 +1697,7 @@ def test_when_the_pick_finds_no_other_release_the_one_that_failed_is_asked_again
                   plan=plan, build=_build, on_error=told.append)
     _run(r)
     assert r.error() is None and not told
-    assert picks == [[]] + [["/r/only.mkv"]] * (1 + len(ls.RETRY_PAUSES)) + [[]]
+    assert picks == [[], ["/r/only.mkv"], []]
     assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
 
 
@@ -3383,7 +3383,8 @@ def test_a_pick_that_finds_only_the_releases_given_up_on_is_no_error_they_are_as
     assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
 
 
-def test_a_pick_that_finds_no_release_at_all_is_still_the_error(stub):
+def test_a_pick_that_finds_no_release_at_all_is_still_the_error(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
     told = []
 
     def pick(remote=None, skip=()):
@@ -3396,7 +3397,7 @@ def test_a_pick_that_finds_no_release_at_all_is_still_the_error(stub):
     while r.error() is None and time.monotonic() < t:
         time.sleep(0.02)
     r.close()
-    assert isinstance(r.error(), ls.RescueError) and told == [r.error()]
+    assert isinstance(r.error(), ls._NoRelease) and told == [r.error()]
 
 
 def test_the_time_limit_counts_from_a_failure_after_the_last_progress_not_from_the_first_failure_ever(stub, monkeypatch):

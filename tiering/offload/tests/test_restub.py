@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from tiering.offload import livestitch, ops, restub
+from tiering.offload import livestitch, ops, restub, usenet_read
 from tiering.offload import state as st
 from tiering.offload.tests.test_ops import ID, FakeReader, assert_offloaded, tree
 from tiering.offload.tests.test_ops import env as env  # noqa: F401 (fixture)
@@ -436,3 +436,15 @@ def test_a_short_write_leaves_no_gap_in_the_rebuilt_stub(env, monkeypatch):  # n
         assert f.read(hl) == env.data[:hl]
         f.seek(len(env.data) - tl)
         assert f.read() == env.data[-tl:]
+
+
+@pytest.mark.parametrize("err, kind", [
+    (usenet_read.ProviderDown("x"), restub._Down), (usenet_read.NoConnection("x"), restub._Down),
+    (usenet_read.Permanent("x"), restub._Unreadable)])
+def test_an_outage_seen_by_the_direct_reader_is_down_not_unreadable(err, kind):
+    class R:
+        def read_range(self, remote_path, offset, length):
+            raise err
+
+    with pytest.raises(kind):
+        restub._piece(R(), "r", 0, 1)

@@ -99,6 +99,9 @@ class FakeState:
     def kv_get(self, db, key, default=None):
         return self.kv.get(key, default)
 
+    def kv_list(self, db, prefix):
+        return {k[len(prefix):]: v for k, v in self.kv.items() if k.startswith(prefix)}
+
     def kv_set(self, db, key, value):
         self.kv[key] = json.loads(json.dumps(value))
 

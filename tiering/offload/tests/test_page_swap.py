@@ -2,8 +2,6 @@
 import os
 import sys
 
-import pytest
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
@@ -68,11 +66,11 @@ def test_the_night_and_a_page_open_on_the_same_loss_start_one_swap(tmp_path, mon
     w, h, lost = _page(tmp_path, monkeypatch)
     watching, swap, other, swaps = h.run._someone_watching, h.run._swap_lost, [], []
 
-    def meanwhile(row, now):  # the nightly check reaches the row while the page open still decides
+    def meanwhile(row, now, **k):  # the nightly check reaches the row while the page open still decides
         if not other:
             other.append(None)
             other.append(h.run._night_swaps(w.db, lost, {}))
-        return watching(row, now)
+        return watching(row, now, **k)
     monkeypatch.setattr(h.run, "_someone_watching", meanwhile)
     monkeypatch.setattr(h.run, "_swap_lost", lambda lr, *a: swaps.append(lr["id"]) or swap(lr, *a))
     assert h.run._night_swaps(w.db, lost, {}, page=True) == []
@@ -85,9 +83,8 @@ def test_a_row_that_is_not_swapped_is_not_kept_as_one_being_swapped(tmp_path, mo
     w, h, lost = _page(tmp_path, monkeypatch)
     h.deps.open_holders = lambda p: [4242]  # a reader: the night hands the row on
     assert h.run._night_swaps(w.db, lost, {}) == lost and OLD not in h.run.night_swaps
-    monkeypatch.setattr(h.run, "_someone_watching", lambda row, now: 1 / 0)
-    with pytest.raises(ZeroDivisionError):
-        h.run._night_swaps(w.db, lost, {}, page=True)
+    monkeypatch.setattr(h.run, "_someone_watching", lambda row, now, **k: 1 / 0)
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == lost  # the re-download flow takes it
     assert OLD not in h.run.night_swaps  # the next check takes the row up again
 
 
@@ -309,7 +306,7 @@ def test_the_pause_of_a_parked_swap_grows_to_a_cap_while_the_viewer_stays(tmp_pa
         assert h.run.page_wait[OLD]["next"] == nxt
         w.t[0] = nxt
         h.run._page_swap_retry(w.db)
-    assert waits == [120.0, 240.0, 480.0, 900.0, 900.0, 900.0] and h.calls == []
+    assert waits == [120.0, 240.0, 480.0, 480.0, 480.0, 480.0] and h.calls == []
     assert h.run.state.kv_get(w.db, R.PAGE_WAIT_KEY + OLD)["next"] == h.run.page_wait[OLD]["next"]
 
 

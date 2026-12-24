@@ -34,7 +34,7 @@ def test_a_file_left_open_with_nobody_playing_holds_a_swap_only_for_the_cap(tmp_
     w, h = _parked(tmp_path, monkeypatch)
     _retry(w, h, R.STUB_OPEN_CAP_S - R.PAGE_SWAP_RETRY)
     assert h.calls == [] and TR.owner_id(w) == OLD and OLD in h.run.page_wait
-    _retry(w, h, R.PAGE_SWAP_RETRY)
+    _retry(w, h, R.PAGE_SWAP_RETRY_MAX)  # the first look after the cap
     assert TR.owner_id(w) != OLD and OLD not in h.run.page_wait
 
 
@@ -47,7 +47,7 @@ def test_a_players_read_starts_the_cap_over(tmp_path, monkeypatch):
     h.run.watched.pop(OLD, None)  # as a promote that ended does: the want still counts
     _retry(w, h, R.STUB_OPEN_CAP_S - R.PAGE_SWAP_RETRY)  # long past the cap since the open, and no longer "watched"
     assert h.calls == [] and TR.owner_id(w) == OLD and OLD in h.run.page_wait
-    _retry(w, h, R.WATCHED_TTL + 2 * R.PAGE_SWAP_RETRY)
+    _retry(w, h, R.WATCHED_TTL + 2 * R.PAGE_SWAP_RETRY_MAX)
     assert TR.owner_id(w) != OLD
 
 
@@ -59,7 +59,7 @@ def test_a_file_seen_closed_in_between_starts_the_cap_over(tmp_path, monkeypatch
     h.deps.open_holders = lambda p: [4242]
     _retry(w, h, R.STUB_OPEN_CAP_S - R.PAGE_SWAP_RETRY)
     assert h.calls == [] and TR.owner_id(w) == OLD
-    _retry(w, h, 2 * R.PAGE_SWAP_RETRY)
+    _retry(w, h, 2 * R.PAGE_SWAP_RETRY_MAX)
     assert TR.owner_id(w) != OLD
 
 

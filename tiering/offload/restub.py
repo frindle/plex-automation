@@ -31,7 +31,7 @@ import time
 
 import blake3
 
-from . import livestitch, ops, paths
+from . import livestitch, ops, paths, usenet_read
 from . import state as st
 
 log = logging.getLogger("tiering.restub")
@@ -56,7 +56,7 @@ class _Refused(_Unreadable):
 
 
 def _is_down(e: BaseException) -> bool:
-    if isinstance(e, _Down):
+    if isinstance(e, (_Down, usenet_read.ProviderDown, usenet_read.NoConnection)):
         return True
     try:
         from . import altmount

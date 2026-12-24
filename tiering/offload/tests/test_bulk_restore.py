@@ -917,6 +917,7 @@ def _direct(tmp_path, monkeypatch, err=None, corrupt_at=None, errs=1 << 30):
         def __init__(self, raw, cfg, size, conn_factory=None, alts=()):
             super().__init__(e.data, corrupt_at=corrupt_at)
             self.args, self.closed, self.failed = (raw, cfg.host, size, len(alts)), False, None
+            self.down = [(0.0, None)]
             made.append(self)
 
         def read(self, off, n):
@@ -980,9 +981,10 @@ def test_a_promote_cut_short_by_the_dead_front_end_is_refused_too(tmp_path, monk
 
 
 @pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
-def test_the_promote_waits_out_an_outage_of_the_providers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["ProviderDown", "NoConnection"])
+def test_the_promote_waits_out_an_outage_of_the_providers(tmp_path, monkeypatch, kind):
     from tiering.offload import usenet_read as ur
-    e, go, made = _direct(tmp_path, monkeypatch, err=ur.ProviderDown("provider network"), errs=3)
+    e, go, made = _direct(tmp_path, monkeypatch, err=getattr(ur, kind)("provider network"), errs=3)
     monkeypatch.setenv("TIERING_PROMOTE_RETRY_S", "600")
     s = go()
     assert s["restored"] == 1 and s["failed"] == 0, s

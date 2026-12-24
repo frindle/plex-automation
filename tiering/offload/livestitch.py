@@ -1604,7 +1604,7 @@ class Rescue:
         self._overdue(job, e)
         tries = job["tries"] = job.get("tries", 0) + 1
         self._again_state(job)
-        if blame == "" and tries <= len(RETRY_PAUSES) and not isinstance(e, RescueError):  # (a pick that found none left: below)
+        if blame == "" and tries <= len(RETRY_PAUSES) and not isinstance(e, (RescueError, _NoRelease)):  # (a pick that found none left: below)
             log.warning("live stitch of %s: the stretch at %d failed (%s); again in %.0f s",
                         self.id[:8], job["A"], why, RETRY_PAUSES[tries - 1],
                         exc_info=e if tries == 1 else None)  # the first try's traceback: a bug shows its line

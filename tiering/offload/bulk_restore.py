@@ -731,8 +731,8 @@ def _wire_restore(cfg, e) -> dict:
         if direct:  # a packed upload is refused here: a promote would count read errors against the row
             try:
                 reader_for(row).read_range(row["remote_path"], row["head_len"], 1)
-            except usenet_read.ProviderDown:
-                pass  # an outage says nothing about the upload, and the promote waits it out
+            except (usenet_read.ProviderDown, usenet_read.NoConnection):
+                pass  # an outage or a busy provider says nothing about the upload, and the promote waits it out
             except usenet_read.CannotTell as ex:
                 drop(row)
                 return f"the direct reader cannot read this upload: {ex}"
