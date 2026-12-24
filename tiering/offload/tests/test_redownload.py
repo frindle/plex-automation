@@ -623,6 +623,26 @@ def test_one_unconfirmed_verdict_never_deletes(radarr):
     assert radarr.deleted == ["/api/v3/moviefile/10"]
 
 
+def test_a_copy_that_read_right_in_between_starts_the_two_looks_again(radarr):
+    import contextlib
+    held = [False]
+
+    @contextlib.contextmanager
+    def id_lock(db, id):
+        yield held[0]
+
+    w = W(arrs_for(radarr), confirm_delay_s=3600.0, id_lock=id_lock)
+    w.process(LOST_A)  # the first look: gone
+    w.verdict = "readable"
+    w.process([], now=NOW + 3700)  # it reads right, but a promote holds the row: it stays on the list
+    assert "a" in w.rd.pending(None) and radarr.deleted == []
+    w.verdict, held[0] = "gone", True
+    w.process([], now=NOW + 4400)
+    assert radarr.deleted == [], "one gone after a readable is a first look again"
+    w.process([], now=NOW + 4400 + 3700)
+    assert radarr.deleted == ["/api/v3/moviefile/10"]
+
+
 def test_a_copy_that_reads_right_again_goes_back_to_offloaded(radarr):
     w = W(arrs_for(radarr))
     w.state.rows["a"].update(state="failed", restore_note="lost: re-download pending")

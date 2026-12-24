@@ -881,6 +881,9 @@ class Redownload:
             log.error("redownload %s: confirming failed: %s", id, type(e).__name__)
             verdict = "unsure"
         if verdict == "readable":
+            # a row that reads right but cannot be recovered yet stays on the list: an older "gone"
+            # no longer counts as the first of the two looks
+            self._pend_set(db, id, gone_since=None)
             return self._recover(db, id, row, now)
         if verdict != "gone":
             # asked again 10 min later, doubling to a day: an answer that stays unclear (a provider that
