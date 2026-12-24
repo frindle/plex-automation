@@ -211,3 +211,36 @@ def test_a_size_call_that_fails_in_the_proof_does_not_mark_the_release_bad(tmp_p
     r = w.sub.substitute_release(w.db, w.row, w.deps)
     assert not r.ok and not os.path.islink(w.lib)
     assert w.sub.bad_releases(w.db, OLD) == []
+
+
+def test_a_swap_rolled_back_after_a_crash_removes_its_import(tmp_path, monkeypatch):
+    import pytest
+    from test_substitute_swap import Crash, once
+    w = TS.world(tmp_path, monkeypatch)
+    imp = jobs(w)
+    once(monkeypatch, w.sub, "_write_region")
+    with pytest.raises(Crash):
+        w.sub.substitute_release(w.db, w.row, w.deps)
+    assert w.sub._imports(w.db) and imp.removed == []
+    assert w.sub.recover_swaps(w.db, w.deps)["back"] == 1
+    assert imp.removed == ["job1"] and w.sub._imports(w.db) == {}
+
+
+def test_a_kept_swap_that_is_rolled_back_later_removes_its_import(tmp_path, monkeypatch):
+    from test_substitute_round3 import away
+    w = TS.world(tmp_path, monkeypatch)
+    imp = jobs(w)
+    back = []
+
+    def no_link(rec):
+        if not back:
+            back.append(away(tmp_path, "lib"))  # the disk goes with the link: L cannot be read
+        raise OSError("EIO")
+    monkeypatch.setattr(w.sub, "_swap_link", no_link)
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and "cannot tell where L points" in r.reason
+    assert w.sub.journal_all(w.db) and w.sub._imports(w.db) and imp.removed == []
+    back[0]()
+    # L is the old entry and the link fails again: rolled back, and the import goes with it
+    assert w.sub.recover_swaps(w.db, w.deps)["back"] == 1 and w.sub.journal_all(w.db) == {}
+    assert imp.removed == ["job1"] and w.sub._imports(w.db) == {}

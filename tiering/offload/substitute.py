@@ -1071,6 +1071,10 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     journal_put(db, rec)
     err = _complete(db, rec, d)
     if err:
+        if nid in journal_all(db):
+            # the swap is kept for recover_swaps, and its import with it: the record deleted now
+            # (the new row holds the path) would leave an import nothing removes after a rollback
+            imported.clear()
         return fail(err)
     return ops.Result(True, "failed", 0, ops.RESTORED_NOTE)
 
@@ -1191,6 +1195,7 @@ def _rollback_prepared(db, rec, d: Deps) -> None:
     with db:
         db.execute("DELETE FROM files WHERE id=? AND lib_path IS NULL", (nid,))
     journal_drop(db, nid)
+    _discard_import(db, d, rec.get("remote"))  # recovery has no build to do it; a path a row uses stays
 
 
 def _owner_move(db, rec) -> None:
