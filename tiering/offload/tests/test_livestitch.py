@@ -3185,6 +3185,48 @@ def test_when_no_release_is_left_the_releases_tried_are_asked_again_after_a_paus
     assert r._tried == [] and job["holds"] == 1
 
 
+def test_a_pick_that_finds_only_the_releases_given_up_on_is_no_error_they_are_asked_again(stub, monkeypatch):
+    # the runner's pick raises RescueError when nothing but the releases tried is left: the whole loop, not _again alone
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (30.0, 30.0))  # the pick is not asked again as "the same release"
+    picks, told, n = [], [], [0]
+
+    def pick(remote=None, skip=()):
+        picks.append(list(skip))
+        if skip:
+            raise ls.RescueError("the only release left to rebuild from already failed")
+        if len(picks) == 3:  # asked again, and it cannot be checked yet: asked once more, no error
+            raise ls.RescueError("no release to rebuild from after 0 s: could not be checked")
+        return BytesReader(os.urandom(SIZE)), "/r/only.mkv"
+
+    def plan(a, rep, work):
+        n[0] += 1
+        if n[0] == 1:
+            raise sx.Refuse("interval 3 has no room for its other tracks")
+        return _plan(a, rep, work)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=plan, build=_build, on_error=told.append)
+    _run(r, s=5.0)
+    assert r.error() is None and not told and picks == [[], ["/r/only.mkv"], [], []]
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_a_pick_that_finds_no_release_at_all_is_still_the_error(stub):
+    told = []
+
+    def pick(remote=None, skip=()):
+        raise ls.RescueError("no release to rebuild from after 3 s: none")
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build, on_error=told.append)
+    assert r.take(4)
+    r.seen(set(range(14)) - {4})
+    t = time.monotonic() + 5.0
+    while r.error() is None and time.monotonic() < t:
+        time.sleep(0.02)
+    r.close()
+    assert isinstance(r.error(), ls.RescueError) and told == [r.error()]
+
+
 def test_the_time_limit_counts_from_a_failure_after_the_last_progress_not_from_the_first_failure_ever(stub, monkeypatch):
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
     monkeypatch.setattr(ls, "GIVE_UP_S", 0.3)
