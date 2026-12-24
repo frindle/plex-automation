@@ -455,7 +455,7 @@ class FakeAlign:
     def __init__(self, short, full, after):
         self.short, self.full, self.after, self.calls = short, full, after, []
 
-    def __call__(self, po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
+    def __call__(self, po, pr, ws, wlen, search=15.0, off0=0.0, reads=None, fine=False):
         kind = "after" if search == 2.0 else "short" if wlen == st.QUICK_ALIGN_S else "full"
         self.calls.append(kind)
         return getattr(self, kind)
@@ -3746,7 +3746,7 @@ def test_a_cue_pair_with_no_time_between_is_refused(tmp_path, monkeypatch):
 def test_find_offset_places_the_originals_windows_by_pre_and_post(monkeypatch):
     seen = []
 
-    def fake(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
+    def fake(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None, fine=False):
         seen.append((po, round(ws, 3), round(wlen, 3), search))
         return 1.0, 0.9
     monkeypatch.setattr(st, "align", fake)
@@ -3775,3 +3775,59 @@ def test_track_shift_and_level_reads_keep_their_margins(monkeypatch):
     st.donor_gain_db("o", 0, "r", 0, 100.0, 200.0, 0.0, pre=2.0, post=3.0)
     assert cmds[0] == (100 - 0.5 - st.LEVEL_WIN_S, st.LEVEL_WIN_S) and cmds[2] == (200.5, st.LEVEL_WIN_S)
     assert cmds[4] == (100 - 2.0 - st.LEVEL_WIN_S, st.LEVEL_WIN_S) and cmds[6] == (203.0, st.LEVEL_WIN_S)
+
+
+def _first_loud(a):
+    return next(i for i, x in enumerate(a) if abs(x) > 2000)
+
+
+def test_envelope_start_is_exact_on_avi_sound(tmp_path):
+    # An input -ss on AVI AC-3 sound lands on its 32 ms chunk grid (up to 16 ms off); a decode that starts at 0 does not. Skips without ffmpeg; fails on the plain -ss read.
+    import shutil
+    import subprocess
+    from array import array
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    f = str(tmp_path / "a.avi")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    "aevalsrc='(random(0)*2-1)*0.5*gte(t,10.7)|(random(1)*2-1)*0.5*gte(t,10.7)':s=48000:d=14",
+                    "-vn", "-c:a", "ac3", "-b:a", "192k", f], check=True)
+    for start in (10.68, 10.66, 10.64):  # the plain input seek is 8, 4 and 16 ms off here
+        ref = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", f, "-ss", "%.3f" % start, "-t", "1", "-ac", "1",
+                              "-ar", "1000", "-f", "s16le", "-"], capture_output=True, check=True).stdout
+        assert abs(_first_loud(st.envelope(f, start, 1.0)) - _first_loud(array("h", ref[:len(ref) // 2 * 2]))) <= 1, start
+
+
+def _fine_noise(monkeypatch, shift):
+    # the donor is the original delayed by `shift` samples at FINE_RATE
+    rng = random.Random(7)
+    sig = [rng.uniform(-1, 1) for _ in range(5 * st.FINE_RATE)]
+    def pcm(path, start, dur, track=0, rate=1000):
+        i = int(round(start * rate)) - (shift if path == "r" else 0)
+        return sig[i:i + int(round(dur * rate))]
+    monkeypatch.setattr(st, "pcm", pcm)
+
+
+def test_fine_offset_refines_a_1khz_answer_to_the_sample(monkeypatch):
+    _fine_noise(monkeypatch, 31)  # 1.29 ms: the 1 kHz match says 1 ms
+    got = st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001)
+    assert abs(got - 31 / st.FINE_RATE) < 1e-9
+
+
+def test_fine_offset_keeps_the_answer_when_the_match_is_not_clear(monkeypatch):
+    rng = random.Random(1)
+    monkeypatch.setattr(st, "pcm", lambda path, start, dur, track=0, rate=1000: [rng.uniform(-1, 1) for _ in range(int(dur * rate))])
+    assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001  # unrelated sound
+    _fine_noise(monkeypatch, 200)  # 8 ms away: outside the span
+    assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001
+    _fine_noise(monkeypatch, 24 + 71)  # a clear match at the span's edge (71 samples past the 1 ms answer): a different peak, not a finer one
+    assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001
+    monkeypatch.setattr(st, "pcm", lambda *a: (_ for _ in ()).throw(OSError("gone")))
+    assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001
+
+
+def test_a_failed_fine_read_keeps_the_1khz_answer(monkeypatch):
+    def broken(*a, **k):
+        raise st.ToolError("ffmpeg failed: boom")
+    monkeypatch.setattr(st, "pcm", broken)
+    assert st.fine_offset("o", "r", [1.0] * 3000, 10.0, 1.25) == 1.25

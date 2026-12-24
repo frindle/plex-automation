@@ -895,6 +895,16 @@ def plan(a, rep, work):
         raise
 
 
+def _match_post(orig, ib, clk, cB, post):
+    """`post` for the sound match: a seek to a time after cB lands on the keyframe at cB, whose header is in the punched
+    stretch, and on constant-size sound (PCM, A-law) ffmpeg then stamps the read one zeroed chunk (up to 85 ms) early.
+    So the match reads from the next keyframe on, when 5 s of the original's sound are left after it (the check
+    after the gap needs them; a shorter tail would drop it, which the plain `post` keeps)."""
+    nxt = bisect.bisect_right(orig.sync, ib)
+    late = max(post, orig.cts[orig.sync[nxt]] / orig.timescale + clk - cB + 0.5) if nxt < len(orig.sync) else post
+    return late if orig.duration / orig.timescale + clk - cB - late - 0.5 >= 5 else post
+
+
 def _plan(orig, a, rep, work):
     if not sx.cpu_encode():  # the last stop, as stitch.video_cmd's: vopenc is libavcodec's mpeg4 encoder, on the CPU
         raise sx.OrigRefuse(sx.CPU_OFF)
@@ -939,8 +949,9 @@ def _plan(orig, a, rep, work):
     rstreams = sx.ffprobe_json(repl, "-show_streams").get("streams", [])
     base = clk + orig.cts[0] / ts
     pre, post = m4.seam_margins(*avaudio.seam_reach(orig, kept, a.at, a.to, base, cA, cB), rep)
-    tail = min(20.0, orig.duration / ts + clk - cB - post - 0.5)
-    off = sx.find_offset(src, repl, cA, cB, tail, rep, pre, post)
+    post_read = _match_post(orig, ib, clk, cB, post)
+    tail = min(20.0, orig.duration / ts + clk - cB - post_read - 0.5)
+    off = sx.find_offset(src, repl, cA, cB, tail, rep, pre, post_read)
     bdelay = _bdelay(src, orig, clk, cA - 3.5)
     voff, vmargin = sx.video_align(src, repl, cA - 0.5, off)
     rep["video_align"] = {"offset_s": None if voff is None else round(voff, 4), "margin": round(vmargin, 3),

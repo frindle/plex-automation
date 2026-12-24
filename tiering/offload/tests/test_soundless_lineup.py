@@ -140,7 +140,7 @@ def test_healthy_file_takes_todays_path_and_reads(monkeypatch):
     # clear short window confirmed after the gap: the same two align calls as before, no probe, no picture
     seen = []
 
-    def fake(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
+    def fake(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None, fine=False):
         seen.append((po, round(ws, 3), round(wlen, 3), search))
         return 1.0, 0.9
     monkeypatch.setattr(st, "align", fake)
@@ -149,7 +149,7 @@ def test_healthy_file_takes_todays_path_and_reads(monkeypatch):
     st.find_offset("o", "r", 600.0, 700.0, 20.0, {})
     assert seen == [("o", 600.0 - 2 - st.QUICK_ALIGN_S, st.QUICK_ALIGN_S, 15.0), ("o", 700.5, 20.0, 2.0)]
     seen.clear()  # unclear short window: the full one, then after the gap
-    monkeypatch.setattr(st, "align", lambda po, pr, ws, wlen, search=15.0, off0=0.0, reads=None:
+    monkeypatch.setattr(st, "align", lambda po, pr, ws, wlen, search=15.0, off0=0.0, reads=None, fine=False:
                         seen.append((ws, wlen, search)) or ((1.0, 0.4) if wlen == st.QUICK_ALIGN_S else (1.0, 0.7)))
     st.find_offset("o", "r", 600.0, 700.0, 20.0, {})
     assert seen == [(600.0 - 2 - 20.0, 20.0, 15.0), (600.0 - 2 - 90, 90.0, 15.0), (700.5, 20.0, 2.0)]
@@ -159,7 +159,7 @@ def test_quiet_quick_window_with_sound_further_back_still_gets_the_full_window(m
     # the quick window has none but the rest of the 90 s has: today's full window decides (and is read)
     seen = []
 
-    def fake(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None):
+    def fake(po, pr, ws, wlen, search=15.0, off0=0.0, reads=None, fine=False):
         seen.append(wlen)
         if wlen == st.QUICK_ALIGN_S and search == 15.0:
             raise st.NoOrigAudio("no audio to match")
