@@ -96,6 +96,8 @@ def test_a_failed_proof_moves_the_entry_down_or_out_and_never_blocks_a_rebuild(t
     left = [e["nzb"] for e in bk.load(w.db, row)]
     assert left == (["plan2.nzb"] if durable else ["plan2.nzb", "plan.nzb"])
     assert (w.sub.bad_releases(w.db, row["id"]) == ["plan.nzb"]) is durable
+    # once on the dead list, though the proof inside choose and the nightly's own set_proof both put it there
+    assert bk.dead(w.db, row) == (["plan.nzb"] if durable else [])
     # a rebuild still tries what is on the list: a failed proof is not a verdict on the bytes
     if not durable:
         monkeypatch.setattr(w.sub, "same_cut", lambda own, new, d, **k: None)

@@ -236,7 +236,8 @@ def set_proof(db, row, path, res, s=st, now=None) -> None:
         for e in es:
             if e["nzb"] == path:
                 e["proven"] = {**res, "ts": now}
-        return ([e for e in es if e["nzb"] != path] if out else es), dd + ([path] if out else [])
+        # not twice: choose's own refusal put it there before the nightly proof stores the same result
+        return ([e for e in es if e["nzb"] != path] if out else es), dd + ([path] if out and path not in dd else [])
     sync(db, row, _write(db, row, fn, s), s)
     s.log_event(db, row["id"], "backup_proof", {"ok": bool(res.get("ok")), "why": res.get("why"),
                                                "spots": res.get("spots")})
