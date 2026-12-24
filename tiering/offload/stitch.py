@@ -4510,6 +4510,20 @@ def private_key(t, p):
 
 
 _PROBED: dict = {}
+PROBE_RECHECK_S = 60.0  # a probe the machine failed (a timeout, a full disk, a tool that died) is run again after this
+
+
+def _probed(key):
+    """the kept answer of an encoder probe; None when there is none, or the machine failed it PROBE_RECHECK_S ago"""
+    hit = _PROBED.get(key)
+    return None if hit is None or (len(hit) > 2 and time.monotonic() - hit[2] >= PROBE_RECHECK_S) else hit[:2]
+
+
+def _probe_failed(key, why, broke):
+    """(None, why) of a probe, kept: for good when the format is why, PROBE_RECHECK_S when a run broke (it says
+    nothing of the format, and kept for good every file with this audio was "not rebuildable" until the restart)"""
+    _PROBED[key] = (None, why) + ((time.monotonic(),) if broke else ())
+    return _PROBED[key][:2]
 
 
 def flac_bits(t) -> int:
@@ -4564,9 +4578,9 @@ def enc_opts(t, run_=None):
         return base, None
     cands = [base + ["-q:a", str(q)] for q in (3, 4, 5, 2, 6, 1, 7, 0, 8, -1, 9, 10)] if c == "A_VORBIS" else [base]
     key = (c, enc_rate(t), enc_ch(t), t.get("bits"), t.get("private"))
-    if key in _PROBED:
-        return _PROBED[key]
-    why = "no %s setting writes the CodecPrivate this track has" % enc
+    if hit := _probed(key):
+        return hit
+    why, broke = "no %s setting writes the CodecPrivate this track has" % enc, False
     for opts in cands:
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "p.mkv")
@@ -4580,13 +4594,12 @@ def enc_opts(t, run_=None):
                 finally:
                     m.f.close()
             except (ToolError, OSError, ValueError, StopIteration) as e:
-                why = "ffmpeg cannot make %s here (%s)" % (enc, str(e)[-120:].replace("\n", " "))
+                why, broke = "ffmpeg cannot make %s here (%s)" % (enc, str(e)[-120:].replace("\n", " ")), True
                 continue
         if got == want:
             _PROBED[key] = (opts, None)
             return _PROBED[key]
-    _PROBED[key] = (None, why)
-    return _PROBED[key]
+    return _probe_failed(key, why, broke)
 
 
 FDK_LAYOUT = {1: "mono", 2: "stereo", 3: "3.0", 4: "4.0", 5: "5.0", 6: "5.1"}  # the layouts fdkaac maps from a WAV's mask
@@ -4653,15 +4666,14 @@ def fdk_info(t, run_=None):
     if prof is None:
         return None, None
     key = ("fdk", prof, aac_core(t), t["ch"], t.get("private"))
-    if key in _PROBED:
-        return _PROBED[key]
+    if hit := _probed(key):
+        return hit
     r_ = run_ or audio_run
     ch, orate = t["ch"], aac_core(t)[1]
     want = private_key(t, t.get("private") or b"")
 
-    def fail(why):
-        _PROBED[key] = (None, why)
-        return _PROBED[key]
+    def fail(why, broke=False):
+        return _probe_failed(key, why, broke)
     if not shutil.which("fdkaac"):
         return fail("HE-AAC needs fdkaac, which is not installed")
     if ch not in FDK_LAYOUT or not orate:
@@ -4683,7 +4695,7 @@ def fdk_info(t, run_=None):
             a = array("h")
             a.frombytes(open(pcm, "rb").read())
         except (ToolError, OSError, ValueError) as e:
-            return fail("fdkaac cannot encode here (%s)" % str(e)[-120:].replace("\n", " "))
+            return fail("fdkaac cannot encode here (%s)" % str(e)[-120:].replace("\n", " "), True)
     if not fr or want is None or fr[0][1] != want:
         return fail("fdkaac writes %s, the track has %s" % (fr[0][1] if fr else None, want))
     ent = len(a) // ch

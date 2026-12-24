@@ -101,6 +101,36 @@ def test_probe_refuses_an_adts_that_is_not_the_originals_config(monkeypatch):
     assert info is None and "fdkaac writes" in why
 
 
+def test_a_probe_the_machine_failed_is_run_again_and_not_kept_as_the_formats_answer(monkeypatch):
+    # a timeout of the niced probe on a busy box was kept for the life of the daemon: every file with that audio
+    # "not rebuildable" until the restart
+    lc = {"codec": "A_AAC", "ch": 2, "rate": 48000, "bits": None, "private": _asc(2, 3, 2)}
+    runs = []
+
+    def run_(cmd, timeout=None):
+        runs.append(cmd)
+        if len(runs) == 1:
+            raise st.ToolError("ffmpeg still running after 60 s")
+        st.aac_mkv(cmd[-1], lc, [(0, b"x")])
+    opts, why = st.enc_opts(lc, run_)
+    assert opts is None and "cannot make" in why
+    assert st.enc_opts(lc, run_) == (None, why) and len(runs) == 1  # kept a minute, as gpu_opens keeps its answer
+    monkeypatch.setattr(st, "PROBE_RECHECK_S", 0.0)
+    assert st.enc_opts(lc, run_) == (["-profile:a", "aac_low"], None) and len(runs) == 2
+    assert st.enc_opts(lc, run_)[1] is None and len(runs) == 2  # an answer about the format stays
+
+    def down(cmd, timeout=None):
+        raise st.ToolError("ffmpeg still running after 60 s")
+    monkeypatch.setattr(st.shutil, "which", lambda n: "/usr/bin/" + n)
+    info, why = st.fdk_info(_t(), down)
+    assert info is None and "cannot encode here" in why
+    stub = _stub(monkeypatch, _adts([b"x"] * 3))
+    assert st.fdk_info(_t(), stub)[1] is None  # the next look (PROBE_RECHECK_S is 0 here) runs it again
+    monkeypatch.setattr(st, "PROBE_RECHECK_S", 60.0)
+    info, why = st.fdk_info(_t(), _stub(monkeypatch, _adts([b"x"] * 3, sfi=3)))
+    assert info is not None and why is None  # and what it found stays
+
+
 def test_probe_refuses_channels_that_come_back_swapped(monkeypatch):
     info, why = st.fdk_info(_t(), _stub(monkeypatch, _adts([b"x"] * 3), swap=True))
     assert info is None and "channels" in why
