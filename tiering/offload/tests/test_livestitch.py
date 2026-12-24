@@ -1591,6 +1591,48 @@ def test_a_pick_that_keeps_failing_stands_after_pick_tries(stub, monkeypatch):
     assert len(picks) == ls.PICK_TRIES * (1 + len(ls.RETRY_PAUSES)) and r._tried == []
 
 
+def test_a_pick_that_finds_no_release_now_is_asked_again(stub, monkeypatch):
+    """the production pick says "nothing now" with a RescueError (a search that timed out, a provider
+    that did not answer): that is no fault of the stretch's layout, and the rebuild does not end on it"""
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    picks, told = [], []
+
+    def pick(remote=None, skip=()):
+        picks.append(list(skip))
+        if len(picks) <= 2:
+            raise ls.RescueError("no release to rebuild from after 3 s: live search failed (TimeoutError)")
+        return BytesReader(os.urandom(SIZE)), "/r/ok.mkv"
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=_plan, build=_build, on_error=told.append)
+    _run(r)
+    assert r.error() is None and not told and picks == [[], [], []] and r._tried == []
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
+def test_when_the_pick_finds_no_other_release_the_one_that_failed_is_asked_again(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
+    picks, told, n = [], [], [0]
+
+    def pick(remote=None, skip=()):
+        picks.append(list(skip))
+        if skip:
+            raise ls.RescueError("every release left to rebuild from already failed")
+        return BytesReader(os.urandom(SIZE)), "/r/only.mkv"
+
+    def plan(a, rep, work):
+        n[0] += 1
+        if n[0] == 1:
+            raise sx.Refuse("replacement does not line up after the gap (900 ms, confidence 0.80): other cut or speed")
+        return _plan(a, rep, work)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, pick, encoder=("libx264", "veryfast"),
+                  plan=plan, build=_build, on_error=told.append)
+    _run(r)
+    assert r.error() is None and not told
+    assert picks == [[]] + [["/r/only.mkv"]] * (1 + len(ls.RETRY_PAUSES)) + [[]]
+    assert ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
+
+
 # ---- a release that is gone: the probe, and one stretch for the rest of the file
 
 @pytest.mark.parametrize("right,wrong,gone", [(0, 3, True), (1, 3, True), (2, 4, True), (0, 2, False),

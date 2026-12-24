@@ -119,6 +119,10 @@ class _NoGpu(RescueError):
     looks again (_machine)"""
 
 
+class _NoRelease(Exception):
+    """the pick found no release to rebuild from at this ask: it is asked again (_first_source, _again)"""
+
+
 def work_dir(stub, id) -> str:
     return os.path.join(os.path.dirname(stub) or ".", f".stitch-{id}")
 
@@ -1500,12 +1504,14 @@ class Rescue:
     def _source(self):
         if self._src is None:
             t0 = time.monotonic()
-            if self._src_remote:  # resume: the same release, or another one when it is gone
-                reader, remote = self._pick(remote=self._src_remote)
-            elif self._tried:  # one that is none of those given up on
-                reader, remote = self._pick(skip=list(self._tried))
-            else:
-                reader, remote = self._pick()
+            # resume: the same release, or another one when it is gone; else one that is none of those given up on
+            kw = {"remote": self._src_remote} if self._src_remote else {"skip": list(self._tried)} if self._tried else {}
+            try:
+                reader, remote = self._pick(**kw)
+            except RescueError as e:
+                # the pick's own "no release now" (a provider or an indexer did not answer, none is left):
+                # asked again like any failed pick (_first_source, _again), not a fault of the stretch's layout
+                raise _NoRelease(str(e)) from None
             size = int(reader.size(remote))
             log.info("live stitch of %s: the release to rebuild from is ready in %.0f s", self.id[:8],
                      time.monotonic() - t0)
