@@ -24,8 +24,6 @@ import logging
 import time
 
 from . import state as st
-from .newznab import NewznabError, nzb_segment_ids, read_archived
-from .qualify import content_key, source_resolution
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +49,7 @@ def _rec(db, row, s=st) -> dict:
 
 
 def new_entry(path, raw=None, diff=None, seen=None) -> dict:
+    from .qualify import content_key
     return {"nzb": path, "hash": content_key(raw) if raw else None, "seen": seen,
             "proven": None, "diff": diff or {}}
 
@@ -122,6 +121,7 @@ def set_proof(db, row, path, res, s=st, now=None) -> None:
 
 
 def _ids(paths_) -> frozenset:
+    from .newznab import nzb_segment_ids, read_archived
     out = frozenset()
     for p in paths_:
         try:
@@ -136,6 +136,7 @@ def par2_ruled_out(db, row, read_nzb, now=None, s=st) -> bool:
     or its last tries ended for good. Lost slices are not counted (that needs the PAR2 index and
     the stub, not a night's pass), so a row with recovery data is not ruled out."""
     from . import repair
+    from .qualify import content_key
     try:
         raw = read_nzb(row["nzb_path"])
         if not sum(n for n, _ in repair.plan_vols(raw)):
@@ -182,6 +183,8 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, s=st) ->
     true once the night's grab allowance is used: the verify it builds must then answer None).
     `spent()` -> (grabs, searches) the indexers' client has counted. Rows with no backup at all are
     left to the nightly's own search. Returns how many rows were searched."""
+    from .newznab import NewznabError
+    from .qualify import content_key, source_resolution
     now = time.time() if now is None else now
     spent = spent or (lambda: (0, 0))
     todo = []
