@@ -172,6 +172,33 @@ def test_fallback_by_title_and_year_with_size_filter(tmp_path):
     assert got == ["ok"] and tw["verified"] == 5
 
 
+def test_scan_does_not_store_a_search_that_could_not_be_asked_as_no_twin(tmp_path, monkeypatch):
+    db = st.open_db(str(tmp_path / "s.db"))
+    stub = tmp_path / "stub"
+    stub.write_bytes(bytes(10))
+    rows = [{"id": i, "state": "offloaded", "release_name": f"N{i}", "stub_path": str(stub),
+             "size": 10, "head_len": 5, "tail_len": 5} for i in "abc"]
+    monkeypatch.setattr(tt.st, "list_files", lambda db, state=None: rows)
+    asked = []
+
+    def down(c, q):
+        asked.append(q)
+        raise OSError("jackett request failed: URLError")
+
+    # the search is down: no row waits a week for it, and the run still ends at its limit
+    assert tt.scan(db, cfg_for(tmp_path), limit=2, now=1e9, search=down) == {}
+    assert asked == ["Na", "Nb"] and st.kv_list(db, "torrent:none:") == {}
+
+    def one_fails(c, q):
+        if q == "Na":
+            raise OSError("jackett answered with invalid XML")
+        return []
+
+    # it answers, but never for one row: that one is not asked again at every run
+    assert tt.scan(db, cfg_for(tmp_path), now=1e9, search=one_fails) == {"b": None, "c": None}
+    assert set(st.kv_list(db, "torrent:none:")) == {"a", "b", "c"}
+
+
 def test_multifile_second_file_unaligned(tmp_path):
     a, b = blob(PL + 1000, 5), blob(4 * PL + 77, 6)
     raw, _, _ = make_torrent("Pack", [(("a.nfo",), a), (("b.mkv",), b)])
