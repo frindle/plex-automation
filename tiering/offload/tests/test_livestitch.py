@@ -717,6 +717,19 @@ def test_a_new_stretch_after_a_restart_keeps_the_one_already_applied(stub):
     assert picks == ["/r/kept.mkv"]
 
 
+def test_a_stretch_that_stands_takes_no_place_among_those_rebuilt_at_once(stub, monkeypatch):
+    monkeypatch.setattr(ls, "MAX_JOBS", 1)
+    monkeypatch.setattr(ls, "LOOK_BACK_S", 10.0)  # a stretch reads the two chunks before it: none here ties another
+    monkeypatch.setattr(ls, "LOOK_AHEAD_S", 0.0)
+    _write_record(stub, "/r/kept.mkv", [_record(stub, 5 * KIB, 7 * KIB, "applied")])
+    r = _rescue(stub, [])
+    try:
+        assert r.take(10)  # the applied one, from an earlier run of the promote, is not counted
+        assert not r.take(0)  # one more at once is still refused
+    finally:
+        r.close()
+
+
 def test_a_stretch_reaching_into_the_local_head_is_not_taken(stub, monkeypatch):
     cues = [(0, KIB // 2)] + [(10 * k, 3 * KIB + 2 * KIB * k) for k in range(1, 6)]
     monkeypatch.setattr(sx, "open_layout", lambda path: SimpleNamespace(vcues=lambda: cues, scale=1e9))
