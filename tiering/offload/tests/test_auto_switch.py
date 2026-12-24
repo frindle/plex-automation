@@ -144,6 +144,21 @@ def test_switched(tmp_path):
     assert c.outcomes() == ["switched"]
 
 
+def test_the_sessions_and_the_players_are_asked_once_before_the_restore(tmp_path):
+    # a player that does not answer costs its whole timeout each time it is asked
+    c = make(tmp_path)
+    before = []
+
+    def restore(db, row, apply, keep, inner=c.restore):
+        before.extend(path for _, path, _, _ in c.plex.calls)
+        return inner(db, row, apply, keep)
+    r = switch_live.auto_switch(c.db, c.row, c.plex.plex, apply=True, restore=restore,
+                                tierfs_mount="/mnt/tfs", mapper=ok_map, sleep=c.clock.sleep,
+                                clock=c.clock.now, scan_timeout=20, confirm_timeout=6)
+    assert r["outcome"] == "switched"
+    assert before.count("/status/sessions") == 1 and before.count("/player/timeline/poll") == 1
+
+
 def test_no_restore_path(tmp_path):
     c = make(tmp_path, nzb2=None)
     assert c.run()["outcome"] == "no_restore_path"
