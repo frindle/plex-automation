@@ -11,12 +11,13 @@ from offload.runner import Runner
 
 
 class Rig:
-    """A World whose demote waits `hold` seconds and records how many ran at once."""
+    """A World whose demote waits `hold` seconds, then until `meet` have been inside at once, and
+    records how many ran at once."""
 
-    def __init__(self, tmp_path, monkeypatch, disks, hold=0.15, sizes=None, real_key=False, **cfg):
+    def __init__(self, tmp_path, monkeypatch, disks, hold=0.15, meet=1, sizes=None, real_key=False, **cfg):
         self.cur = self.peak = 0
-        self.mu = threading.Lock()
-        self.hold, self.order, self.queue = hold, [], []
+        self.mu = threading.Condition()
+        self.hold, self.meet, self.order, self.queue = hold, meet, [], []
         self.during = None  # optional hook(row) run inside the demote
         rig = self
 
@@ -25,10 +26,13 @@ class Rig:
                 rig.cur += 1
                 rig.peak = max(rig.peak, rig.cur)
                 rig.order.append(row["id"])
+                rig.mu.notify_all()
             try:
                 if rig.during:
                     return rig.during(world, db, row)
                 time.sleep(rig.hold)
+                with rig.mu:  # a loaded machine starts the next worker later than any fixed hold
+                    rig.mu.wait_for(lambda: rig.peak >= rig.meet, 30)
                 world.state.set_state(db, row["id"], "offloaded")
                 return Res(True, "offloaded")
             finally:
@@ -53,7 +57,7 @@ class Rig:
 
 
 def test_two_disks_overlap(tmp_path, monkeypatch):
-    r = Rig(tmp_path, monkeypatch, ["a", "b"], demote_concurrency=2)
+    r = Rig(tmp_path, monkeypatch, ["a", "b"], meet=2, demote_concurrency=2)
     r.w.run()
     assert sorted(r.order) == ["m0", "m1"] and r.peak == 2
 
@@ -71,7 +75,7 @@ def test_concurrency_one_runs_in_queue_order(tmp_path, monkeypatch):
 
 
 def test_a_busy_disk_does_not_hold_up_a_later_row_on_a_free_one(tmp_path, monkeypatch):
-    r = Rig(tmp_path, monkeypatch, ["a", "a", "b"], demote_concurrency=2)
+    r = Rig(tmp_path, monkeypatch, ["a", "a", "b"], meet=2, demote_concurrency=2)
     r.w.run()
     # the second row of disk a waits; the row of disk b runs beside the first
     assert r.peak == 2 and len(r.order) == 3

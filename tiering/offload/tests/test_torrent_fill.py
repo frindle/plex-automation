@@ -605,18 +605,17 @@ def test_a_repair_of_the_ends_leaves_no_early_lines(tmp_path, monkeypatch):
 
 def test_fill_loop_logs_progress_at_most_once_a_minute(tmp_path, monkeypatch, caplog):
     caplog.set_level("INFO", logger="tiering.offload")
+    # one chunk a loop turn: a loaded machine finished them all in one turn, before the loop looked at the time
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "1")
     env = Env(tmp_path, size=60 * MIB)
     assert env.offload().ok
-    t = [0.0]
-
-    def clock():
-        t[0] += 25.0  # each loop turn is 25 fake seconds
-        return t[0]
-    monkeypatch.setattr(ops, "_mono", clock)
-    assert env.promote(urgent=lambda: True).ok
+    rd = FakeReader(env.data)
+    monkeypatch.setattr(ops, "_mono", lambda: 40.0 * len(rd.calls))  # each chunk read is 40 fake seconds
+    assert env.promote(rd, urgent=lambda: True).ok
     msgs = [r.getMessage() for r in caplog.records if "chunks done" in r.getMessage()]
-    assert msgs and all("MB/s" in m and " of " in m for m in msgs)
-    assert len(msgs) < 12  # 12 middle chunks: never one per chunk
+    assert msgs and all("MB/s" in m and " of 4 " in m for m in msgs)
+    # 4 middle chunks 40 s apart: never a line per chunk, each at least a minute after the last
+    assert len(msgs) < 4 and all(int(re.search(r"over the last (\d+) s", m)[1]) >= 60 for m in msgs)
 
 
 # ---- the fill file exists only while a fill may run (tierfs reads it as "a promote is running")
