@@ -200,12 +200,6 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
         log.error("no Radarr knows movie %s", args.movie_id)
         return 2
     title = re.sub(r"\.nzb(\.gz)?$", "", os.path.basename(args.nzb), flags=re.I)
-    res = born_import(db, raw, title, movie, pairs, d, apply=not args.dry_run)
-    log.info("%s%s", "dry run: " if args.dry_run else "", res.reason)
-    if not res.ok:
-        return 1
-    if args.dry_run:
-        return 0
     rj = args.release_json or re.sub(r"\.nzb(\.gz)?$", "", args.nzb, flags=re.I) + ".json"
     try:
         with open(rj) as f:
@@ -213,6 +207,19 @@ def main(argv=None, env=None, deps=None, radarrs=None, sleep=time.sleep, clock=t
         if not isinstance(rel, dict):
             raise ValueError
     except (OSError, ValueError):  # missing or unreadable: the import still counts
+        rel = None
+    # The row's release name is what every later quality check reads (codec, HDR, Remux words):
+    # the release's own name when its file gives one, since a batch names the NZB file by a key.
+    scene = (rel or {}).get("sceneName")
+    if isinstance(scene, str) and scene.strip():
+        title = scene.strip()
+    res = born_import(db, raw, title, movie, pairs, d, apply=not args.dry_run)
+    log.info("%s%s", "dry run: " if args.dry_run else "", res.reason)
+    if not res.ok:
+        return 1
+    if args.dry_run:
+        return 0
+    if rel is None:
         log.warning("quality: no usable release file; quality not set")
         return 0
     why = _set_quality(radarrs[0], args.movie_id, rel, sleep, clock)

@@ -84,6 +84,7 @@ IDENTITY = ("title", "year", "imdb_id", "tvdb_id", "season", "episode", "release
 # whatever its state (a TVDB renumber moves an offloaded file's season and episode too)
 ARR_IDENTITY = ("tvdb_id", "season", "episode", "arr_file_id", "alt_titles", "series_type",
                 "air_date", "absolute")  # numbering and names; the title itself is never rewritten
+_BATCH_KEY = re.compile(r"r\d+-m\d+\Z")  # born_batch's NZB file name, once stored as the release name
 REFRESHED = IDENTITY + ("play_ms", "arr_file_id", "alt_titles", "series_type", "air_date",
                         "absolute")  # refreshed on a whole row when the arr has a value
 
@@ -640,6 +641,11 @@ def register(db, apply: bool, *, state=None, radarrs=None, sonarrs=None, arr_map
                 ident = {k: v for k, v in want.items()
                          if k in ARR_IDENTITY and v is not None
                          and str(have.get(k)) != str(v)}
+                # a batch import named some rows by its NZB file's key, which tells the quality
+                # checks nothing of codec, HDR or source: the arr's scene name replaces that key
+                # (never a real name)
+                if (ent.get("scene") or "").strip() and _BATCH_KEY.match(str(have.get("release_name") or "")):
+                    ident["release_name"] = want["release_name"]
                 if ident and have.get("size") == size:
                     out["identity_refreshed"] = out.get("identity_refreshed", 0) + 1
                     if apply and not state.update_if(db, have["id"], have["state"], **ident):

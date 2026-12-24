@@ -387,6 +387,22 @@ def test_adopting_writes_nothing_on_a_dry_run(tmp_path, arrs):
     assert st.rows[ID]["lib_path"] == f"{tmp_path}/lib/old.mkv"
 
 
+def test_a_batch_key_stored_as_the_release_name_is_replaced_by_the_arrs_scene_name(tmp_path, arrs):
+    mk(tmp_path, "m.mkv")
+    st = FakeState([offloaded_row(tmp_path, "m.mkv", kind="movie", release_name="r0-m12")])
+    out = run(st, [arrs(movies=[movie("/data/m.mkv")])], tmp_path=tmp_path)
+    assert st.rows[ID]["release_name"] == "Movie.2020.1080p.BluRay-GRP" and out["identity_refreshed"] == 1
+    assert st.rows[ID]["state"] == "offloaded" and st.rows[ID]["sha256"] == "a" * 64
+    st.rows[ID]["release_name"] = "Other.2020.Remux-GRP"  # a real name is never rewritten
+    run(st, [arrs(movies=[movie("/data/m.mkv")])], tmp_path=tmp_path)
+    assert st.rows[ID]["release_name"] == "Other.2020.Remux-GRP"
+    m = movie("/data/m.mkv")
+    m["movieFile"].pop("sceneName")  # no scene name: the file's name would say no more than the key
+    st.rows[ID]["release_name"] = "r0-m12"
+    run(st, [arrs(movies=[m])], tmp_path=tmp_path)
+    assert st.rows[ID]["release_name"] == "r0-m12"
+
+
 def test_pool_paths_swaps_the_disk_for_each_pool():
     there = {"/mnt/cache/media/tv/e.mkv", "/mnt/nvme/tv/e.mkv"}
     dm = [("/mnt/user/media", "/mnt/disk1/media"), ("/mnt/user/media", "/mnt/disk2/media")]
