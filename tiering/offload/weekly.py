@@ -87,6 +87,8 @@ CATCH_UP = 3  # after missed nights a night checks at most this many shares
 RB_TROUBLE_FILES = 3
 RB_AGAIN_KEY = "readback_again:"  # kv prefix: the offset of a row's chunk that read wrong and is not decided yet
 GONE_ASK_MAX = 100  # missing articles of a file asked for once more before it counts as lost
+UNANSWERED_KEY = "check_unanswered:"  # kv prefix: nights in a row a provider answered for others, not for this file
+UNANSWERED_NIGHTS = 3  # after so many the row waits for its next turn like the others
 STALE_DAYS = 45  # no complete STAT check this long (the rotation plus slack) raises an alert
 
 
@@ -173,6 +175,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
     reached: list[dict] = []
     stopped = False
     dead: dict[str, str] = {}  # provider label -> kind, once it cannot be asked
+    answered: set[str] = set()  # provider labels that answered for a file
     providers = present((("primary", stat_primary), ("secondary", stat_secondary)))
     promote: list[dict] = []
     alerts: list[str] = []
@@ -267,7 +270,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         reached.append(row)
         rid = row["id"]
         r = {"row": row, "flags": [], "unchecked": [], "failed": [], "lost": False,
-             "stat_done": 0, "moved": False, "entry": None, "miss": {}}
+             "stat_done": 0, "moved": False, "entry": None, "miss": {}, "refused": set()}
         res[rid] = r
         nzb = row.get("nzb_path")
         has_nzb = bool(nzb and os.path.exists(nzb))
@@ -293,6 +296,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                         r["unchecked"].append(f"{label}_{e.kind}")
                     else:
                         r["failed"].append(f"{label}_{e.kind}")
+                        r["refused"].add(label)
                     continue
                 except Exception as e:  # a bad NZB file must not stop the run
                     r["failed"].append(f"{label}_{type(e).__name__}")
@@ -301,6 +305,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     r["failed"].append(f"{label}_empty_nzb")
                     continue
                 r["stat_done"] += 1
+                answered.add(label)
                 if out["missing"]:
                     r["miss"][label] = set(out.get("missing_ids") or ())
                 if out["missing"] and not flag(r, f"missing_segments_{label}"):
@@ -472,6 +477,18 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 found("a chunk reads wrong")
         if r["moved"]:
             continue
+
+    # a file one provider never answers for (an id it refuses) while it answers for others would hold
+    # the front of the queue, and mark every night as provider trouble, for good
+    for rid, r in res.items() if only is None else ():
+        if r["refused"] and r["refused"] <= answered:
+            n = int(state.kv_get(db, UNANSWERED_KEY + rid) or 0) + 1
+            if n < UNANSWERED_NIGHTS:
+                state.kv_set(db, UNANSWERED_KEY + rid, n)
+            elif write(r, last_check_ts=now):
+                state.kv_del(db, UNANSWERED_KEY + rid)
+        elif not r.get("no_answer") and state.kv_get(db, UNANSWERED_KEY + rid):
+            state.kv_del(db, UNANSWERED_KEY + rid)  # answered: only nights in a row count
 
     if len(rb_wrong) >= RB_TROUBLE_FILES:
         trouble = True  # no swap tonight: a backup read through the same provider would fail its proof too

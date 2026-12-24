@@ -115,6 +115,46 @@ def test_a_night_the_provider_could_not_answer_does_not_use_up_the_share(tmp_pat
         e.close()
 
 
+def test_a_file_a_provider_never_answers_for_does_not_hold_the_front_for_good(tmp_path, thirty):
+    from tiering.offload.nntp_stat import NntpUnavailable
+    e = library(tmp_path, 450, DAY15 - 40 * DAY)
+    bad = f"{0:016x}"
+
+    def refuses(path):
+        if path == e.state.rows[bad]["nzb_path"]:
+            raise NntpUnavailable("protocol", "stat 501")
+        return ok(path)
+    trouble = []
+    try:
+        for k in range(weekly.UNANSWERED_NIGHTS + 2):
+            s = {}
+            run(e, stat_primary=refuses, now=DAY15 + k * DAY, summary=s)
+            trouble.append(s["provider_trouble"])
+        assert trouble == [True] * weekly.UNANSWERED_NIGHTS + [False, False]  # swaps are off on a night of trouble
+        assert e.state.rows[bad]["last_check_ts"] == DAY15 + (weekly.UNANSWERED_NIGHTS - 1) * DAY
+    finally:
+        e.close()
+
+
+def test_an_answer_starts_the_count_of_unanswered_nights_again(tmp_path, thirty):
+    from tiering.offload.nntp_stat import NntpUnavailable
+    e = library(tmp_path, 450, DAY15 - 40 * DAY)
+    rid = f"{0:016x}"
+    key = weekly.UNANSWERED_KEY + rid
+
+    def refuses(path):
+        if path == e.state.rows[rid]["nzb_path"]:
+            raise NntpUnavailable("network")
+        return ok(path)
+    try:
+        run(e, stat_primary=refuses)
+        assert e.state.kv[key] == 1 and e.state.rows[rid]["last_check_ts"] == DAY15 - 40 * DAY
+        run(e, now=DAY15 + DAY)
+        assert key not in e.state.kv
+    finally:
+        e.close()
+
+
 def test_never_checked_rows_go_first(tmp_path, thirty):
     e = library(tmp_path, 450, DAY15 - 5 * DAY)
     first = sorted(e.state.rows)[-1]
