@@ -1,3 +1,4 @@
+import math
 import shutil
 import struct
 import subprocess
@@ -114,6 +115,45 @@ def test_opus_stretch_runs_the_encoder_in_and_keeps_the_originals_mode(monkeypat
     for i in range(40):  # the run-in's packets are dropped: the stretch's first frame is packet OPUS_PRE
         g = out[t["offs"][100 + i]]
         assert len(g) == 240 and _opus_parse(g)[:2] == (toc, bytes([ma.OPUS_PRE + i]) + bytes(100))
+
+
+def test_opus_silence_fits_the_smallest_slot_and_is_celt():
+    """a digital silence's slot is 3 bytes; at the low rate for it libopus's own choice was SILK frames of 6: no rebuild at all"""
+    for size in (3, 40, 400):
+        f = ma.silence("opus", {"ch": 2, "rate": 48000, "spf": 960}, size)
+        assert len(f) == size and f[0] >= 0x80
+
+
+@pytest.mark.parametrize("app", ["audio", "lowdelay"])
+def test_opus_stretch_plays_in_place_and_at_the_level_from_its_first_packet(tmp_path, app):
+    """real encodes under a real MP4 track of either application: the stretch lands on the sample, and its first 0.1 s are as
+    loud as the original's (they were up to 12 dB off without the run-in)"""
+    wav, mp4, new = str(tmp_path / "d.wav"), str(tmp_path / "o.mp4"), str(tmp_path / "n.mp4")
+    _ffm("-f", "lavfi", "-i", "anoisesrc=d=9:r=48000:a=0.3:seed=3:c=pink,tremolo=f=0.7:d=0.9", "-ac", "2", wav)
+    _ffm("-i", wav, "-vn", "-c:a", "libopus", "-b:a", "64k", "-application", app, "-strict", "-2", mp4)
+    pk = ma.sx.ffprobe_json(mp4, "-select_streams", "a:0", "-show_entries", "packet=pos,size")["packets"]
+    t = dict(key="opus", ch=2, rate=48000, spf=960, sizes=[int(p["size"]) for p in pk], offs=[int(p["pos"]) for p in pk],
+             dts=[960 * i for i in range(len(pk))], timescale=48000, spf_ticks=960, lang="und", ordinal=0)
+    lo, hi = 200, 300
+    t["clk"] = ma.audio_clock(mp4, t, lo)
+    data = bytearray(open(mp4, "rb").read())
+    S = types.SimpleNamespace(orig=types.SimpleNamespace(atracks={1: t}, _read=lambda o, n: bytes(data[o:o + n])), rep={}, repl=wav, voff_a=0.0,
+                              kept=types.SimpleNamespace(hashes={t["offs"][i]: (t["sizes"][i], b"") for i in range(lo, hi)}, klo=0, khi=0),
+                              donor_audio={1: (0, "pcm_s16le")})
+    out = ma.rebuild(S, 0, 10 ** 9)
+    assert sorted(out) == t["offs"][lo:hi] and S.rep["audio"]["1"]["silent"] == 0
+    for o, b in out.items():
+        data[o:o + len(b)] = b
+    open(new, "wb").write(data)
+    x, y = _pcm_of(mp4), _pcm_of(new)
+    a = round((t["clk"] + t["dts"][lo] / 48000) * 48000)
+
+    def match(lag, p=a + 9600, n=4800):
+        return sum(x[i] * y[i + lag] for i in range(p, p + n))
+    assert max(range(-400, 401), key=match) == 0  # the look-ahead is 312 samples or 120: the wrong one is 4 ms off
+    for i in range(6):
+        w = range(a + 960 * i, a + 960 * (i + 1))
+        assert abs(10 * math.log10(sum(y[j] ** 2 for j in w) / sum(x[j] ** 2 for j in w))) < 2.5, i
 
 
 def test_fit_for_ac3_wants_the_exact_size():
@@ -618,8 +658,8 @@ def _pcm_of(raw, fmt=None):
     return [int.from_bytes(r.stdout[i:i + 2], "little", signed=True) for i in range(0, len(r.stdout) - 1, 2)]
 
 
-@pytest.mark.parametrize("key,delay", [("mp3", 1105), ("mp2", 481)])
-def test_mp3_and_mp2_rebuild_makes_every_frame_the_exact_size_decodes_clean_and_carries_the_donors_sound(mpa_files, tmp_path, key, delay):
+@pytest.mark.parametrize("key", ["mp3", "mp2"])
+def test_mp3_and_mp2_rebuild_makes_every_frame_the_exact_size_decodes_clean_and_carries_the_donors_sound(mpa_files, tmp_path, key):
     frames = _mpa_frames(mpa_files[key], key)
     S, t = _mpa_state(key, frames, 100, 180, mpa_files["donor"])
     out = ma.rebuild(S, 0, 10 ** 9)

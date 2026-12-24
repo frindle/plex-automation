@@ -436,7 +436,9 @@ def _inp(src, aidx, t, late):
 
 
 def silence(key, info, size):
-    fr = encode(key, info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (info["rate"], {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}.get(info["ch"], "stereo"))],
+    # Opus: CELT only. At a low rate libopus makes silence of SILK frames of 6 bytes: a slot of 3 (what digital silence takes)
+    # cannot hold one, and in a CELT-only track each resets the decoder
+    fr = encode("opus_celt" if key == "opus" else key, info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (info["rate"], {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}.get(info["ch"], "stereo"))],
                 3, max(8000, size * 8 * info["rate"] // info["spf"] // 2))
     for f in fr:
         if (r := fit(key, f, size)) is not None:
