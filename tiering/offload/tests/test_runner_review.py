@@ -714,3 +714,20 @@ def test_a_want_whose_worker_cannot_start_leaves_no_id_running(tmp_path, monkeyp
         w.runner._want({"id": "x", "ev": "want", "ts": w.clock(), "offset": 8})
     assert "x" not in w.runner.promote_running and "x" not in w.runner.promote_started
     assert "x" not in w.runner.want_last, "the next want of the waiting player tries at once"
+
+
+def test_a_bad_chunk_in_an_offload_stopped_after_its_punch_is_kept_for_the_recheck(tmp_path, monkeypatch):
+    # after a restart in the middle of an offload the row waits (offloading, punched) for its resume.
+    # The recheck takes offloaded rows only: the event must wait with the row, not vanish
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(json.dumps({"ts": NIGHT + 1, "id": "x", "ev": "bad_chunk", "offset": 8}) + "\n")
+    w = World(tmp_path, monkeypatch, events=str(ev))
+    w.row("x", 1, w.movie(1), "offloading", step=runner.PUNCH_STEP)
+    asked = []
+    w.runner.deps.recheck = lambda db, row, off: asked.append(row["state"]) or True
+    monkeypatch.setattr(w.runner, "_spawn", lambda fn: fn())
+    w.runner._bad_chunks(w.runner.db(), NIGHT + 2)
+    assert asked == [] and w.runner.pending_bad["x"]["held"] is True
+    w.state.rows["x"].update(state="offloaded", updated_ts=NIGHT + 60)  # the offload went on and ended
+    w.runner._bad_chunks(w.runner.db(), NIGHT + 120)
+    assert asked == ["offloaded"] and "x" not in w.runner.pending_bad

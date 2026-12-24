@@ -4464,6 +4464,15 @@ class Runner:
             if id in self.demote_running:  # the demote's own writes would race ours
                 ev["held"] = True  # and its later updated_ts must not drop this event
                 continue
+            if row["state"] == "offloading" and int(row.get("step") or 0) >= PUNCH_STEP \
+                    and self.deps.recheck is not None and self.cfg.apply:
+                # an offload stopped after its punch (a restart) and not yet resumed: the recheck
+                # takes offloaded rows only and would drop this without a word. Kept until it ended.
+                if not ev.get("held"):
+                    log.warning("%s: bad chunk at offset %s in a stopped offload; kept until it ended",
+                                id, ev.get("offset"))
+                ev["held"] = True
+                continue
             del self.pending_bad[id]
             if id in self.rechecking:  # its chunk is being read again: that read decides
                 continue
