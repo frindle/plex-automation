@@ -797,3 +797,20 @@ def test_workers_that_cannot_start_are_not_counted(w, monkeypatch):
     with pytest.raises(RuntimeError):
         r._spawn_demote_worker()
     assert r.demote_workers == 0
+
+
+def test_a_failed_library_read_still_serves_a_waiting_player(tmp_path, monkeypatch):
+    # Plex busy for many passes: a bad chunk is still read again, a failed row's reader still gets its end
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(json.dumps({"ts": NIGHT + 1, "id": "x", "ev": "bad_chunk", "offset": 8}) + "\n")
+    w = World(tmp_path, monkeypatch, events=str(ev))
+    w.row("x", 1, w.movie(1), "offloaded")
+    w.row("f", 2, w.movie(2), "failed")
+    asked, marked = [], []
+    w.runner.deps.recheck = lambda db, row, off: asked.append(row["id"]) or True
+    monkeypatch.setattr(w.runner, "_fill_marker", lambda db, row: marked.append(row["id"]))
+    monkeypatch.setattr(w.runner, "_spawn", lambda fn: fn())
+    w.fail.add("library_items")
+    with pytest.raises(RuntimeError, match="library read failed"):
+        w.run()
+    assert asked == ["x"] and "f" in marked

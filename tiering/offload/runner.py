@@ -4882,6 +4882,9 @@ class Runner:
             self.promote_todo.clear()
             with self.demote_cv:  # workers iterate it under this lock
                 self.demote_todo.clear()
+            # a waiting player's bad chunk and failed row need no Plex data: not held up by Plex
+            self._bad_chunks(db, now)
+            self._sync_markers(db, st.list_files(db))
             raise RuntimeError("library read failed; pass skipped")
 
         rows = st.list_files(db)
