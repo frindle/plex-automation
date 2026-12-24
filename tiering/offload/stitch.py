@@ -6255,7 +6255,7 @@ def plan(a, rep, work):
         ty = t["type"]
         if ty == 1:
             rsel[t["number"]] = (0, "")
-        elif t["number"] in kept:
+        elif t["number"] in kept or t["number"] in ended:  # an ended track takes no donor stream from a track that has a gap to fill
             rsel[t["number"]] = (None, "")
         elif ty == 2:
             op = oprof.get(t["number"]) or {}
@@ -6687,8 +6687,11 @@ def plan(a, rep, work):
         thd[n] = g = dict(g1=g0 + d, d=d, tm=tm, om=om, lc=None, N=N, bits=THD_BITS[0])
         mj = next((i for i in range(len(pre) - 1, -1, -1) if frame_sync(t["codec"], pre[i][2])), None)
         if mj is not None:  # the decoder compares each restart header's check byte with the XOR of the samples it decoded since the last one
-            with tempfile.TemporaryDirectory(dir=work) as td:
-                g["lc"] = thd_running_check(os.path.join(td, "chk.thd"), [x[2] for x in pre[mj:]], [thd_make(t, idx, 0, 1, THD_BITS[0])[0]])
+            try:  # a decoder only warns of a wrong byte, and a failed lookup is no reason to stop the rebuild (thd_track's ToolError is a Refuse)
+                with tempfile.TemporaryDirectory(dir=work) as td:
+                    g["lc"] = thd_running_check(os.path.join(td, "chk.thd"), [x[2] for x in pre[mj:]], [thd_make(t, idx, 0, 1, THD_BITS[0])[0]])
+            except ToolError as e:
+                s["notes"].append("TrueHD: the first major sync keeps the encoder's check byte (%s)" % e)
         tv = seam_voids(orig._read(nxt[0], nxt[1] - nxt[0]), nxt[0], n, first=len(post) - 1)
         per_unit = stats.get(n, [0, 0])[0] / max(gap_s / d, 1)  # bytes the original's units took, a unit on average
         if long_gap:
