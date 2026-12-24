@@ -115,6 +115,51 @@ def test_a_night_the_provider_could_not_answer_does_not_use_up_the_share(tmp_pat
         e.close()
 
 
+def test_a_file_a_provider_never_answers_for_does_not_hold_the_front_for_good(tmp_path, thirty):
+    from tiering.offload.nntp_stat import NntpUnavailable
+    e = library(tmp_path, 450, DAY15 - 40 * DAY)
+    bad = f"{0:016x}"
+
+    def refuses(path):
+        if path == e.state.rows[bad]["nzb_path"]:
+            raise NntpUnavailable("protocol", "stat 501")
+        return ok(path)
+    trouble = []
+    try:
+        for k in range(weekly.UNANSWERED_NIGHTS + 2):
+            s = {}
+            run(e, stat_primary=refuses, now=DAY15 + k * DAY, summary=s)
+            trouble.append(s["provider_trouble"])
+        assert trouble == [True] * weekly.UNANSWERED_NIGHTS + [False, False]  # swaps are off on a night of trouble
+        assert e.state.rows[bad]["last_check_ts"] == DAY15 + (weekly.UNANSWERED_NIGHTS - 1) * DAY
+    finally:
+        e.close()
+
+
+def test_an_answer_starts_the_count_of_unanswered_nights_again(tmp_path, thirty):
+    from tiering.offload.nntp_stat import NntpUnavailable
+    e = library(tmp_path, 450, DAY15 - 40 * DAY)
+    rid = f"{0:016x}"
+    key = weekly.UNANSWERED_KEY + rid
+
+    def refuses(path):
+        if path == e.state.rows[rid]["nzb_path"]:
+            raise NntpUnavailable("network")
+        return ok(path)
+    try:
+        run(e, stat_primary=refuses)
+        assert e.state.kv[key] == 1 and e.state.rows[rid]["last_check_ts"] == DAY15 - 40 * DAY
+        run(e, now=DAY15 + DAY)
+        assert key not in e.state.kv
+
+        def down(_path):
+            raise NntpUnavailable("network")
+        run(e, stat_primary=down, now=DAY15 + 2 * DAY)
+        assert not [k for k in e.state.kv if k.startswith(weekly.UNANSWERED_KEY)]  # an outage is no file's count
+    finally:
+        e.close()
+
+
 def test_never_checked_rows_go_first(tmp_path, thirty):
     e = library(tmp_path, 450, DAY15 - 5 * DAY)
     first = sorted(e.state.rows)[-1]
@@ -209,6 +254,143 @@ def test_a_chunk_wrong_every_time_is_a_loss_like_a_gone_piece(tmp_path, no_sleep
         assert rd.calls > 2  # asked again, after pauses
         assert "readback_wrong" in [k for _, k, _ in e.state.events]
         assert any("reads wrong every time" in a for a in alerts)
+    finally:
+        e.close()
+
+
+def test_wrong_bytes_on_many_files_in_one_night_are_provider_trouble_not_losses(tmp_path, no_sleep):
+    e = Env(tmp_path, ["A", "B", "C"])
+    md = None
+    for rid in e.state.rows:
+        _, md = with_chunks(tmp_path, e, rid)
+    lost, alerts, s = [], [], {}
+    try:
+        promote = run(e, reader=Remote(os.urandom(1000), always_wrong=True), manifest_dir=md, summary=s,
+                      lost_hook=lambda rows, info: lost.append((rows, info["provider_trouble"])), alert=alerts.append)
+        assert promote == [] and lost == [([], True)] and s["provider_trouble"] is True
+        assert not {"readback_wrong", "weekly_flag"} & {k for _, k, _ in e.state.events}
+        assert len(alerts) == 1 and "3 files read back wrong bytes" in alerts[0]
+        assert all(r["state"] == "offloaded" and "flagged" not in (r.get("restore_note") or "")
+                   and r["last_check_ts"] == DAY15 for r in e.state.rows.values())  # not first again every night
+    finally:
+        e.close()
+
+
+def test_two_files_that_read_wrong_are_still_losses(tmp_path, no_sleep):
+    e = Env(tmp_path, ["A", "B"])
+    md = None
+    for rid in e.state.rows:
+        _, md = with_chunks(tmp_path, e, rid)
+    lost = []
+    try:
+        promote = run(e, reader=Remote(os.urandom(1000), always_wrong=True), manifest_dir=md,
+                      lost_hook=lambda rows, info: lost.extend(rows))
+        assert sorted(p["id"] for p in promote) == sorted(x["id"] for x in lost) == sorted(e.state.rows)
+    finally:
+        e.close()
+
+
+def test_a_stop_ends_the_pauses_of_a_read_back_within_a_second(tmp_path, monkeypatch):
+    e = Env(tmp_path, ["A", "B"])
+    md = None
+    for rid in e.state.rows:
+        _, md = with_chunks(tmp_path, e, rid)
+    slept, s = [], {}
+    monkeypatch.setattr(ops, "_sleep", slept.append)
+    rd = Remote(os.urandom(1000), always_wrong=True)
+    try:
+        # the stop comes 3 s into the first pause
+        assert run(e, reader=rd, manifest_dir=md, summary=s, stop=lambda: len(slept) >= 3, rng=Dice(-1)) == []
+        assert slept == [1.0, 1.0, 1.0] and rd.calls == 2  # no pause waited out: only the read at once
+        assert s["finished"] is False and "readback_wrong" not in [k for _, k, _ in e.state.events]
+        # not forgotten for a month: the row goes first the next night, at the chunk that read wrong
+        rid = f"{0:016x}"
+        at = HEAD + 3 * CS
+        assert e.state.kv[weekly.RB_AGAIN_KEY + rid] == at and e.state.rows[rid].get("last_check_ts") is None
+        e.state.rows[f"{1:016x}"]["state"] = "whole"
+        rd.seen = []
+        rd.read_range = lambda path, off, n: rd.seen.append(off) or bytes(n)
+        monkeypatch.setattr(ops, "_sleep", lambda s: None)
+        flagged = run(e, reader=rd, manifest_dir=md, now=DAY15 + DAY, rng=Dice(0))
+        assert set(rd.seen) == {at} and [p["id"] for p in flagged] == [rid]
+        assert weekly.RB_AGAIN_KEY + rid not in e.state.kv and e.state.rows[rid]["last_check_ts"] == DAY15 + DAY
+    finally:
+        e.close()
+
+
+class Dice:
+    def __init__(self, k):
+        self.k = k
+
+    def randrange(self, n):
+        return self.k % n
+
+
+def test_a_crash_after_a_wrong_read_back_does_not_forget_the_chunk(tmp_path, no_sleep):
+    e = Env(tmp_path, ["A", "B"])
+    rid, md = f"{0:016x}", None
+    for r in e.state.rows:
+        _, md = with_chunks(tmp_path, e, r)
+
+    def boom(path):
+        if path == e.state.rows[f"{1:016x}"]["nzb_path"]:
+            raise SystemExit  # the runner dies at the second row, before the night's decision
+        return ok(path)
+    seen = []
+    try:
+        with pytest.raises(SystemExit):
+            run(e, reader=Remote(os.urandom(1000), always_wrong=True), manifest_dir=md, stat_primary=boom,
+                now=DAY15 + 40 * DAY, on_trouble=seen.append)
+        assert e.state.rows[rid].get("last_check_ts") is None and weekly.RB_AGAIN_KEY + rid in e.state.kv
+        assert seen == ["a chunk reads wrong"]  # the night's demotes wait from here on
+    finally:
+        e.close()
+
+
+def test_an_undecided_chunk_that_reads_right_later_is_done(tmp_path, no_sleep):
+    e = Env(tmp_path, ["A"])
+    rid = f"{0:016x}"
+    data, md = with_chunks(tmp_path, e, rid)
+    e.state.kv[weekly.RB_AGAIN_KEY + rid] = HEAD + CS
+    try:
+        assert run(e, reader=Remote(data), manifest_dir=md) == []
+        assert weekly.RB_AGAIN_KEY + rid not in e.state.kv and e.state.rows[rid]["last_check_ts"] == DAY15
+    finally:
+        e.close()
+
+
+def test_a_file_with_more_gone_than_the_second_look_asks_for_gives_no_ids(tmp_path):
+    e = Env(tmp_path, ["A"])
+    gone = [f"g{i:03d}@t" for i in range(weekly.GONE_ASK_MAX + 1)]
+
+    def none(_path):
+        return {"total": 200, "missing": len(gone), "missing_ids": gone}
+    none.check_ids = lambda ids: {"total": len(ids), "missing": len(ids), "missing_ids": list(ids)}
+    lost = []
+    try:
+        weekly.run_weekly(None, stat_primary=none, stat_secondary=none, indexers=e.indexers, report_path=e.report,
+                          state=e.state, now=DAY15, lost_hook=lambda rows, info: lost.extend(rows))
+        # 100 of 101 coming back would call the swap off with a piece still gone
+        assert [x["ids"] for x in lost] == [[]] and lost[0]["articles"] == weekly.GONE_ASK_MAX
+    finally:
+        e.close()
+
+
+def test_one_wrong_read_and_then_no_answer_is_no_loss(tmp_path, no_sleep):
+    e = Env(tmp_path, ["A"])
+    _, md = with_chunks(tmp_path, e, f"{0:016x}")
+
+    class WrongThenDown(Remote):
+        def read_range(self, path, off, n):
+            if self.calls:
+                self.calls += 1
+                raise OSError("down")
+            return super().read_range(path, off, n)
+
+    rd = WrongThenDown(os.urandom(1000), always_wrong=True)
+    try:
+        assert run(e, reader=rd, manifest_dir=md) == []
+        assert rd.calls > 2 and "readback_wrong" not in [k for _, k, _ in e.state.events]
     finally:
         e.close()
 

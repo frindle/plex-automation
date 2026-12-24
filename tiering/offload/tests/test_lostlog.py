@@ -74,3 +74,57 @@ def test_nzb_facts_gives_the_post_date_and_where_the_ids_sit(tmp_path):
     posted, where = lostlog.nzb_facts(p, {"c@t"})
     assert where is not None and 0.4 < where[0] < 0.6
     assert lostlog.nzb_facts(str(tmp_path / "none.nzb"), {"c@t"}) == (None, None)
+
+
+def test_two_losses_on_one_row_stay_apart_and_an_end_at_a_place_ends_only_that_one(db, tmp_path):
+    rid = "a" * 16
+    row(db, rid, "Two", "Two.2020-GRP")
+    ev(db, rid, "articles_gone", T0, articles=2, where=[0.1, 0.2])
+    ev(db, rid, "articles_gone", T0 + 1, articles=2, where=[0.15, 0.2])  # the same stretch found again: one loss
+    ev(db, rid, "bad_chunk", T0 + 2, offset=8)  # of 10 bytes: another place
+    ev(db, rid, "bad_chunk_recovered", T0 + 3, offset=8)
+    es = lostlog.build(db, st)
+    assert [(e["where"], e["outcome"]) for e in es] == [([0.1, 0.2], None), ([0.8, 0.8], "recovered")]
+    ev(db, rid, "bad_chunk", T0 + 4, offset=8)
+    ev(db, rid, "release_dead", T0 + 5)  # a swap ends every loss of the row
+    assert [e["outcome"] for e in lostlog.build(db, st)] == ["swapped", "recovered", "swapped"]
+
+
+def test_a_flag_before_the_loss_is_its_first_step_and_a_flag_alone_is_no_loss(db, tmp_path):
+    rid = "a" * 16
+    row(db, rid, "Flag", "Flag.2020-GRP")
+    ev(db, rid, "weekly_flag", T0)
+    assert lostlog.build(db, st) == []
+    ev(db, rid, "articles_gone", T0 + 5, articles=1)
+    assert lostlog.build(db, st)[0]["steps"] == ["flagged for promotion"]
+
+
+@pytest.mark.parametrize("kind, outcome", [
+    ("articles_back", "recovered"), ("parity_repaired", "recovered"), ("promoted", "recovered"), ("bulk_restore_done", "recovered"),
+    ("restore_done", "swapped"), ("l_superseded", "retired"), ("l_gone", "retired")])
+def test_every_event_that_ends_a_loss_ends_it(db, tmp_path, kind, outcome):
+    rid = "a" * 16
+    row(db, rid, "End", "End.2020-GRP")
+    ev(db, rid, "articles_gone", T0, articles=1)
+    ev(db, rid, kind, T0 + 1)
+    assert [e["outcome"] for e in lostlog.build(db, st)] == [outcome]
+
+
+def test_a_live_rebuild_is_a_row_event_and_a_step_of_the_loss(db, tmp_path):
+    from types import SimpleNamespace
+
+    from tiering.offload import runner as R
+    rid = "a" * 16
+    row(db, rid, "Live", "Live.2020-GRP")
+    ev(db, rid, "bad_chunk", T0, offset=5)
+    live = R.LiveStitch(SimpleNamespace(db=str(tmp_path / "t.db"), alerts=str(tmp_path / "alerts.jsonl"),
+                                        alert_channel=None))
+    live.id = rid
+    live.started()
+    live._alert("live_rebuild_held", reason="no GPU encoder opens")
+    live._alert("live_rebuild_failed", reason="no release to rebuild from")
+    assert [e["kind"] for e in st.events(db, rid)][1:] == [
+        "live_rebuild_started", "live_rebuild_held", "live_rebuild_failed"]
+    assert lostlog.build(db, st)[0]["steps"] == [
+        "rebuild from another release started", "rebuild from another release held up",
+        "rebuild from another release failed"]

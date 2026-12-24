@@ -117,8 +117,11 @@ WEEKLY_RETRY = 3600.0  # after a failed weekly check, wait this long before tryi
 PAGE_CHECK_FRESH = 1800.0  # a play-screen open re-checks an offloaded row last checked longer ago than this
 PAGE_OPEN_TTL = 120.0  # a play-screen open the checker has not reached in this long is dropped
 PAGE_HEAD_MIN_S = 120.0  # a swap a play-screen open starts keeps this much play time as its head: it must beat the play button
-PAGE_SWAP_RETRY = 120.0  # a page-open swap that waited for a viewer is tried again this often (the swap's own 1 h deferral is lifted)
+PAGE_SWAP_RETRY = 120.0  # a page-open swap that waited for a viewer is tried again after this long (the swap's own 1 h deferral is lifted)
+PAGE_SWAP_RETRY_MAX = 900.0  # ... each further wait twice as long, up to this
+SWAP_LOOK_AGAIN_S = 60.0  # a loss decided longer ago than this is looked at once more right before its swap
 PAGE_SWAP_WAIT = 6 * 3600.0  # ... and goes to the re-download flow after this long
+PAGE_WAIT_KEY = "page_wait:"  # kv prefix: one parked page-open swap per row
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
 MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker checked at most this often
@@ -494,6 +497,9 @@ class Deps:
     # confirm_exact(db, row) -> "readable" | "gone" | "unsure": the independent check a lost row must
     # pass before anything is deleted (lostcheck.confirm). None: nothing is ever deleted.
     confirm_exact: Callable | None = None
+    # stat_ids(ids) -> {provider: {"status": "ok" | "missing" | "unchecked", "missing_ids"}}: one STAT of a
+    # few message-ids on every provider (qualify.stat_ids): the second look before a lost row's swap.
+    stat_ids: Callable | None = None
     # doubt(keys) -> int: one doubtful mark per upload content key AltMount failed to import on
     # a night that was not an AltMount incident (qualify.doubt_uploads; a second night's mark
     # strikes the upload). None: AltMount failures never strike anything.
@@ -878,6 +884,15 @@ class LiveStitch:
             raise_alert(self.cfg, time.time(), kind, self.id, **detail)
         except Exception as e:  # noqa: BLE001  # a lost alert never stops the rebuild
             log.warning("live stitch alert %s not sent: %s", kind, type(e).__name__)
+        try:  # the row's own record too: the lost-pieces log is built from events, not from alerts
+            from . import state as st
+            db = st.open_existing_db(self.cfg.db)
+            try:
+                st.log_event(db, self.id, kind, detail)
+            finally:
+                db.close()
+        except Exception as e:  # noqa: BLE001
+            log.warning("live stitch event %s not written: %s", kind, type(e).__name__)
 
     def _deps(self):
         if self.d is None:
@@ -1216,6 +1231,7 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
                 prove_backup=prove_backup, hash_resume=hash_resume, swap_recover=swap_recover, settle_plex=settle_plex,
                 settle_arr=settle_arr, original_held=original_held, swap_original=swap_original, fill_marker=fill_marker, grab=grab,
                 id_lock=id_lock, confirm_exact=confirm_exact, doubt=doubt, strike=strike,
+                stat_ids=stat_ids if confirm_exact is not None else None,
                 page_opens=plex_watch.page_opens if weekly is not None else None,
                 rebuild_blockers=stitch.rebuild_blockers if cfg.rebuild_gate else None,
                 repair_exact=repair_exact)
@@ -1331,7 +1347,8 @@ class Runner:
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
         self.replacing: set = set()  # ids a background replace is working on
         self.night_swaps: set = set()  # ids a check swaps for a backup (running or waiting for a viewer): no promote meanwhile
-        self.page_wait: dict = {}  # id -> {lr, info, until, next, busy}: a page-open swap that waits for the viewer to leave
+        # id -> {lr, info, why, until, next, pause, busy}: a page-open swap that waits for the viewer to leave (kv page_wait:<id>)
+        self.page_wait: dict = {}
         self.stitching: set = set()  # ids a stitched-file follow-up is working on
         self._repair_mu = threading.Lock()  # exact repairs run one at a time: each reads and writes a whole file
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
@@ -1659,6 +1676,17 @@ class Runner:
         with self.mu:
             self.want_last = {**{str(k): float(v) for k, v in saved.items()}, **self.want_last}
         self.flagged = set(self._kv_get(db, "flagged", []))
+        try:
+            ls = getattr(self.state, "kv_list", None)
+            parked = ls(db, PAGE_WAIT_KEY) if ls else {}
+        except Exception as e:  # noqa: BLE001  # still in kv: the next start reads them
+            log.error("kv read %s failed: %s", PAGE_WAIT_KEY, type(e).__name__)
+            parked = {}
+        with self.mu:  # a parked page-open swap goes on after a restart, at its stored turn
+            for id, w in parked.items():
+                if id not in self.night_swaps:  # a page open came before this first pass: its swap is newer
+                    self.page_wait[id] = {**w, "busy": False}
+                    self.night_swaps.add(id)
         self.restore_miss = {str(k): float(v) for k, v in (self._kv_get(db, "restore_miss", {}) or {}).items()}
         self.par2_miss = {str(k): list(v) for k, v in (self._kv_get(db, "par2_miss", {}) or {}).items()}
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
@@ -2071,7 +2099,7 @@ class Runner:
                 watched = ok and self._someone_watching(row, now, swap=True)
                 mine = ok and (page or not watched)
                 if mine and watched:
-                    self._page_park(lr, info, why)
+                    self._page_park(db, lr, info, why)
                 elif mine:
                     self._spawn(lambda lr=lr: self._swap_lost(lr, info, why, page))
             except Exception as e:  # noqa: BLE001  # one row's trouble never ends the check: the old way takes it
@@ -2079,6 +2107,7 @@ class Runner:
                 mine = False
                 with self.mu:
                     self.page_wait.pop(id, None)
+                self._page_wait_save(db, id)
             if not mine:
                 with self.mu:
                     self.night_swaps.discard(id)
@@ -2095,11 +2124,12 @@ class Runner:
         night_swaps; any other failure goes to the re-download flow, as the nightly's always did."""
         id, parked, done = lr["id"], False, False
         try:
+            if not self._still_lost(lr):
+                return False  # nothing is lost any more: no swap, and nothing for the re-download flow
             if self._replace_one(id, why, head_min_s=PAGE_HEAD_MIN_S if page else None):
                 done = True
                 with self.mu:
                     self.flagged.discard(id)
-                    self.page_wait.pop(id, None)
                 self._kv_set(self._open(), "flagged", sorted(self.flagged))
                 return True
             db = self._open()
@@ -2108,7 +2138,7 @@ class Runner:
             if page and row is not None and row["state"] == "offloaded" and self._replace_due(db, id) \
                     and not _test_row(id):
                 parked = True
-                self._page_park(lr, info, why)
+                self._page_park(db, lr, info, why)
                 return False
             done = True
             self._hand_lost(db, [lr], info)
@@ -2125,15 +2155,62 @@ class Runner:
                     self.page_wait.pop(id, None)
                 elif id in self.page_wait:
                     self.page_wait[id]["busy"] = False
+            if not parked:
+                self._page_wait_save(self._open(), id)
 
-    def _page_park(self, lr, info, why):
-        """A page-open swap waits for the viewer to leave: tried again every PAGE_SWAP_RETRY, until
-        PAGE_SWAP_WAIT is over, then the re-download flow takes the row. In memory: after a restart the
-        next page open or night finds the loss again."""
+    def _still_lost(self, lr) -> bool:
+        """The second look right before a swap: the pieces the check found on no copy (`lr["ids"]`, at
+        most 100) are asked for once more on every provider. False only when every provider answered
+        and each piece is on one of them again; a provider that cannot be asked leaves the decision as
+        it was. A decision made seconds ago is not looked at again (a page open's swap must beat the play
+        button)."""
+        ids = lr.get("ids")
+        if not ids or self.deps.stat_ids is None or self.clock() - float(lr.get("ts") or 0) <= SWAP_LOOK_AGAIN_S:
+            return True
+        try:
+            per = list(self.deps.stat_ids(ids).values())
+            if not per or any(p["status"] == "unchecked" for p in per):
+                return True
+            gone = set(ids).intersection(*(p["missing_ids"] or () for p in per))
+        except Exception as e:  # noqa: BLE001  # cannot tell: the decision stands
+            log.warning("second look at %s failed: %s", str(lr["id"])[:8], type(e).__name__)
+            return True
+        if gone:
+            return True
+        log.warning("%s: the %d pieces the check found gone are back; no swap", lr["id"], len(ids))
+        self.state.log_event(self._open(), lr["id"], "articles_back", {"articles": len(ids)})
+        return False
+
+    def _page_wait_save(self, db, id):
+        """One kv key per row: a page open before the first pass, or another swap's thread, cannot write
+        over the other rows' records."""
+        with self.mu:
+            w = {k: v for k, v in self.page_wait.get(id, {}).items() if k != "busy"}
+        if w:
+            self._kv_set(db, PAGE_WAIT_KEY + id, w)
+            return
+        f = getattr(self.state, "kv_del", None)
+        try:
+            if f is not None and self.cfg.apply:
+                f(db, PAGE_WAIT_KEY + id)
+        except Exception as e:  # noqa: BLE001  # read again after a restart, where the row's state ends it
+            log.error("kv delete %s failed: %s", PAGE_WAIT_KEY, type(e).__name__)
+
+    def _page_park(self, db, lr, info, why):
+        """A page-open swap waits for the viewer to leave: tried again after PAGE_SWAP_RETRY, then after
+        twice as long each time up to PAGE_SWAP_RETRY_MAX, until PAGE_SWAP_WAIT is over; then the
+        re-download flow takes the row. Kept in kv, so a restart does not drop it."""
         now = self.clock()
         with self.mu:
-            w = self.page_wait.setdefault(lr["id"], {"lr": lr, "info": info, "why": why, "until": now + PAGE_SWAP_WAIT})
-            w["next"], w["busy"] = now + PAGE_SWAP_RETRY, False
+            w = self.page_wait.setdefault(lr["id"], {"lr": lr, "info": info, "why": why,
+                                                     "until": now + PAGE_SWAP_WAIT, "pause": PAGE_SWAP_RETRY})
+            self._page_later(w, now)
+        self._page_wait_save(db, lr["id"])
+
+    @staticmethod
+    def _page_later(w, now):
+        w["next"], w["busy"] = now + w["pause"], False
+        w["pause"] = min(2 * w["pause"], PAGE_SWAP_RETRY_MAX)
 
     def _page_swap_retry(self, db):
         """Start the swaps a viewer held up, once nobody has the file open. The swap's own 1 h
@@ -2151,11 +2228,14 @@ class Runner:
                 with self.mu:
                     self.page_wait.pop(id, None)
                     self.night_swaps.discard(id)
+                self._page_wait_save(db, id)
                 if row is not None and row["state"] == "offloaded":
                     self._hand_lost(db, [w["lr"]], w["info"])
                 continue
             if self._someone_watching(row, now, swap=True):
-                w["next"] = now + PAGE_SWAP_RETRY
+                with self.mu:
+                    self._page_later(w, now)
+                self._page_wait_save(db, id)
                 continue
             self.state.kv_del(db, f"substitute_defer:{id}")  # before `busy`: a write that fails leaves the entry due
             with self.mu:
@@ -3430,24 +3510,36 @@ class Runner:
         return False
 
     def _orphan_nzbs(self, db, row):
-        """Remove the row's archived NZBs (nzb_path, nzb_path2, twin_nzb_path): only regular files
-        directly in the NZB archive, and never one another row still names, its backup list included
-        (archives are content-addressed: two rows of one title share the file of the same release)."""
+        """Remove the row's archived NZBs (nzb_path, nzb_path2, twin_nzb_path and those its backup list
+        names, whose record goes with them): only regular files directly in the NZB archive, and never
+        one another row or another record still names."""
         nzb_dir = self.cfg.nzb_dir or os.path.join(os.path.dirname(os.path.abspath(self.cfg.db)), "nzb")
         nzb_dir = os.path.normpath(nzb_dir)
         cols = ("nzb_path", "nzb_path2", "twin_nzb_path")
-        mine = [row.get(c) for c in cols if row.get(c)]
-        if not mine:
-            return
+        from . import newznab, substitute as sub
+        id, kv = str(row.get("id")), getattr(self.state, "kv_list", None)
+        mine, named = [row.get(c) for c in cols if row.get(c)], ""
+        if kv:
+            try:
+                mine += backups.all_paths(db, row, self.state)
+                # a file any other record names stays: a backup list, a swap's journal, a slow upgrade. Not the
+                # row's own lists, nor the undo of its own swap, which went with the stub
+                named = json.dumps([v for k, v in kv(db, "").items()
+                                    if k not in (backups.KEY + id, f"{sub.BAD_KEY}:{id}")
+                                    and not (k.startswith(sub.UNDO_KEY + ":") and isinstance(v, dict) and v.get("old") == id)],
+                                   ensure_ascii=False)
+            except Exception as e:  # noqa: BLE001  # who names what cannot be read: nothing is removed
+                log.error("orphan %s: cannot read the records: %s", id, type(e).__name__)
+                return
         others = set()
-        for r in self.state.list_files(db):
+        for r in self.state.list_files(db) if mine else ():
             if r.get("id") != row.get("id"):
                 others.update(os.path.normpath(r[c]) for c in cols if r.get(c))
-                others.update(os.path.normpath(p) for p in backups.paths(db, r, self.state))
-        from . import newznab
         for p in mine:
             p = os.path.normpath(p)
-            if os.path.dirname(p) != nzb_dir or p in others:
+            # (by name: an archive's name carries the hash of its content)
+            if os.path.dirname(p) != nzb_dir or p in others \
+                    or json.dumps(os.path.basename(p), ensure_ascii=False)[1:-1] in named:
                 continue
             with newznab.ARCHIVE_LOCK:  # archive_nzb hands out existing (content-addressed) paths
                 if newznab.archived_recently(p):
@@ -3459,6 +3551,11 @@ class Runner:
                     pass
                 except OSError as e:
                     log.error("orphan %s: cannot remove an NZB: %s", row.get("id"), type(e).__name__)
+        if kv:
+            try:
+                backups.forget(db, id, self.state)
+            except Exception as e:  # noqa: BLE001
+                log.error("orphan %s: cannot drop the backup list: %s", id, type(e).__name__)
 
     def _orphan_one(self, db, row):
         """Clean one row; returns the stub's size in bytes if it was (or, in a dry run,

@@ -7,6 +7,8 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import pytest  # noqa: E402
+
 import test_backups as TB  # noqa: E402
 import test_substitute_runner as TR  # noqa: E402
 from test_substitute_swap import OLD  # noqa: E402
@@ -223,3 +225,140 @@ def test_a_swap_thread_that_fails_still_hands_the_row_to_the_redownload_flow(tmp
     monkeypatch.setattr(h.run.state, "get", locked)
     assert h.run._swap_lost(lost[0], {}, "why", False) is False
     assert h.rd == [lost] and OLD not in h.run.night_swaps
+
+
+def test_a_parked_swap_is_kept_across_a_restart_and_runs_once_the_viewer_is_gone(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.fp.session = True
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == []
+    h.run.join()
+    kept = h.run.state.kv_list(w.db, R.PAGE_WAIT_KEY)
+    assert list(kept) == [OLD] and kept[OLD]["lr"] == lost[0] and "busy" not in kept[OLD]
+    # the restart: what the runner held in memory is gone, the kv record is read again
+    h.run.page_wait.clear()
+    h.run.night_swaps.clear()
+    h.run._loaded = False
+    h.run._load_persisted(w.db)
+    assert OLD in h.run.page_wait and OLD in h.run.night_swaps  # no promote and no second swap meanwhile
+    h.fp.session = False
+    w.t[0] += R.PAGE_SWAP_RETRY + 1
+    h.run.clock = lambda: w.t[0]
+    h.run._page_swap_retry(w.db)
+    h.run.join()
+    assert TR.owner_id(w) != OLD and OLD not in h.run.page_wait and OLD not in h.run.night_swaps
+    assert h.run.state.kv_list(w.db, R.PAGE_WAIT_KEY) == {}
+
+
+def test_a_page_open_before_the_first_pass_keeps_the_swaps_the_last_run_parked(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    other = {"lr": {"id": "other"}, "info": {}, "why": "w", "until": 9e9, "next": 9e9, "pause": 120.0}
+    h.run.state.kv_set(w.db, R.PAGE_WAIT_KEY + "other", other)
+    h.fp.session = True
+    assert not h.run._loaded  # the page thread runs before the first pass reads the kv
+    h.run._night_swaps(w.db, lost, {}, page=True)
+    h.run.join()
+    mine = dict(h.run.page_wait[OLD])
+    h.run._load_persisted(w.db)
+    assert set(h.run.page_wait) == {OLD, "other"} == set(h.run.state.kv_list(w.db, R.PAGE_WAIT_KEY))
+    assert h.run.page_wait[OLD] == mine and "other" in h.run.night_swaps
+
+
+def test_the_kv_of_a_swap_that_runs_is_not_read_as_a_parked_one(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.run.state.kv_set(w.db, R.PAGE_WAIT_KEY + OLD, {"lr": lost[0], "info": {}, "why": "w", "until": 9e9, "next": 0, "pause": 120.0})
+    h.run.night_swaps.add(OLD)  # this run's page open started the swap before the first pass
+    h.run._load_persisted(w.db)
+    assert OLD not in h.run.page_wait  # or a second swap of the row would start beside it
+    h.run._swap_lost(lost[0], {}, "w", True)
+    assert TR.owner_id(w) != OLD and h.run.state.kv_list(w.db, R.PAGE_WAIT_KEY) == {}
+
+
+def test_a_database_fault_at_a_retry_does_not_park_the_swap_for_good(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.fp.session = True
+    h.run._night_swaps(w.db, lost, {}, page=True)
+    h.run.join()
+    h.fp.session = False
+    w.t[0] += R.PAGE_SWAP_RETRY + 1
+    h.run.clock = lambda: w.t[0]
+    real = h.run.state.kv_del
+
+    def locked(*a):
+        raise OSError("database is locked")
+    monkeypatch.setattr(h.run.state, "kv_del", locked)
+    with pytest.raises(OSError):  # the page thread logs it and comes back
+        h.run._page_swap_retry(w.db)
+    monkeypatch.setattr(h.run.state, "kv_del", real)
+    h.run._page_swap_retry(w.db)
+    h.run.join()
+    assert TR.owner_id(w) != OLD and OLD not in h.run.page_wait
+
+
+def test_the_pause_of_a_parked_swap_grows_to_a_cap_while_the_viewer_stays(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.deps.open_holders = lambda p: [4242]  # a download holds the file for hours
+    h.run._night_swaps(w.db, lost, {}, page=True)
+    h.run.join()
+    h.run.clock = lambda: w.t[0]
+    waits = []
+    for _ in range(6):
+        nxt = h.run.page_wait[OLD]["next"]
+        waits.append(nxt - w.t[0])
+        w.t[0] = nxt - 1
+        h.run._page_swap_retry(w.db)  # not due yet: nothing changes
+        assert h.run.page_wait[OLD]["next"] == nxt
+        w.t[0] = nxt
+        h.run._page_swap_retry(w.db)
+    assert waits == [120.0, 240.0, 480.0, 900.0, 900.0, 900.0] and h.calls == []
+    assert h.run.state.kv_get(w.db, R.PAGE_WAIT_KEY + OLD)["next"] == h.run.page_wait[OLD]["next"]
+
+
+def _stat(status, missing=()):
+    return lambda ids: {"primary": {"status": status, "missing_ids": list(missing)},
+                        "secondary": {"status": status, "missing_ids": list(missing)}}
+
+
+def test_a_piece_that_came_back_cancels_the_swap_at_the_second_look(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    lost[0].update(ids=["a@t", "b@t"], ts=w.t[0] - R.SWAP_LOOK_AGAIN_S - 1)  # decided earlier in the night
+    asked = []
+    h.deps.stat_ids = lambda ids: asked.append(list(ids)) or _stat("ok")(ids)
+    assert h.run._night_swaps(w.db, lost, {}) == []
+    h.run.join()
+    assert asked == [["a@t", "b@t"]] and h.calls == [] and TR.owner_id(w) == OLD
+    assert h.rd == [] and OLD not in h.run.night_swaps  # nothing is lost: no re-download either
+    assert "articles_back" in [e["kind"] for e in h.run.state.events(w.db, OLD)]
+
+
+@pytest.mark.parametrize("status, missing", [("missing", ["b@t"]), ("unchecked", [])])
+def test_a_piece_still_gone_or_a_provider_that_cannot_be_asked_leaves_the_swap(tmp_path, monkeypatch, status, missing):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    lost[0].update(ids=["a@t", "b@t"], ts=w.t[0] - R.SWAP_LOOK_AGAIN_S - 1)
+    h.deps.stat_ids = _stat(status, missing)
+    assert h.run._night_swaps(w.db, lost, {}) == []
+    h.run.join()
+    assert h.calls == [OLD] and TR.owner_id(w) != OLD
+
+
+def test_a_decision_made_seconds_ago_is_not_looked_at_again(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    lost[0].update(ids=["a@t"], ts=w.t[0] - 5)
+    asked = []
+    h.deps.stat_ids = lambda ids: asked.append(ids) or _stat("ok")(ids)
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == []
+    h.run.join()
+    assert asked == [] and TR.owner_id(w) != OLD
+
+
+def test_a_lost_row_carries_the_pieces_and_the_time_of_the_decision(tmp_path):
+    from test_weekly import Env, ids_for
+    e = Env(tmp_path, ["Alpha", "Bravo"])
+    try:
+        mid = ids_for("Bravo")[4]
+        e.prim.ids.discard(mid)
+        e.sec.ids.discard(mid)
+        hooked = []
+        e.run(only={f"{1:016x}"}, lost_hook=lambda lost, info: hooked.extend(lost), clock=lambda: 1234.0)
+        assert [(x["id"], x["ids"], x["ts"]) for x in hooked] == [(f"{1:016x}", [mid], 1234.0)]
+    finally:
+        e.close()

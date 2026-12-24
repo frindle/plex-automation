@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 
 KEY = "backups:"
 NEXT = "backups_next:"  # per row: no top-up search before this time
+TRIED = "backups_tried:"  # per row: when its proof last could not be answered
 MAX_BACKUPS = 3
 DEAD_MAX = 8
 # A night's top-up takes at most FILL_SHARE of a day's grabs and searches (the indexers' configured
@@ -64,9 +65,30 @@ def fill_caps(day) -> tuple[int, int, int]:
     return max(1, min(grabs // GRABS_PER_FILE, searches // SEARCHES_PER_FILE)), grabs, searches
 
 
+def _of(rec, row) -> dict:
+    """The record when it was made for the row's file. An arr upgrade keeps the row's id, and proofs against
+    the old file would outrank every backup of the new one: then only the old archives' names are left
+    ("old"), so the orphan cleanup still finds them."""
+    if not isinstance(rec, dict):
+        return {}
+    if None in (rec.get("size"), row.get("size")) or rec["size"] == row["size"]:
+        return rec
+    return {"old": _named(rec)}
+
+
+def _named(rec) -> list[str]:
+    return [e["nzb"] for e in rec.get("list") or [] if isinstance(e, dict) and e.get("nzb")] \
+        + [p for p in [*(rec.get("dead") or []), *(rec.get("old") or [])] if isinstance(p, str)]
+
+
 def _rec(db, row, s=st) -> dict:
-    v = s.kv_get(db, KEY + str(row["id"]))
-    return v if isinstance(v, dict) else {}
+    return _of(s.kv_get(db, KEY + str(row["id"])), row)
+
+
+def forget(db, id, s=st) -> None:
+    """Drop a row's record and its marks: the row has no file any more (the orphan cleanup)."""
+    for k in (KEY, NEXT, TRIED):
+        s.kv_del(db, k + str(id))
 
 
 def media_bytes(raw) -> int | None:
@@ -119,6 +141,11 @@ def paths(db, row, s=st) -> list[str]:
 
 def dead(db, row, s=st) -> list[str]:
     return [p for p in (_rec(db, row, s).get("dead") or []) if isinstance(p, str)]
+
+
+def all_paths(db, row, s=st) -> list[str]:
+    """Every archive the row's record names, on its list, dead or of the file before (what the orphan cleanup may remove)."""
+    return _named(_rec(db, row, s)) + ([row["nzb_path2"]] if row.get("nzb_path2") else [])
 
 
 def _tier(e) -> int:
@@ -194,9 +221,10 @@ def _write(db, row, fn, s=st):
     own = _own(row)  # may probe the file: not inside the write transaction
 
     def go(cur):
-        rec = cur if isinstance(cur, dict) else {}
+        rec = _of(cur, row)
         es, dd = fn(_entries(rec, row), [p for p in rec.get("dead") or [] if isinstance(p, str)])
-        return {"list": _ranked(es, own), "dead": dd[-DEAD_MAX:]}
+        out = {"list": _ranked(es, own), "dead": dd[-DEAD_MAX:], "size": row.get("size") or rec.get("size")}
+        return {**out, "old": rec["old"]} if rec.get("old") else out
     upd = getattr(s, "kv_update", None)
     if upd is None:  # an in-memory test state
         out = go(s.kv_get(db, key))
@@ -306,7 +334,9 @@ def prove_some(db, rows, prove, stop=None, s=st, now=None) -> int:
     long ago), rows with no proven backup first, and among those a backup never tried before one
     tried again (else the retries of the first few rows take every night and no later row is
     proven). `prove(row, path)` -> {"ok", "why", "durable", "facts", "spots"}
-    (substitute.prove_backup). Returns how many were proven."""
+    (substitute.prove_backup). A proof that could not be answered leaves no verdict, only the time of
+    the try (kv TRIED): for PROVE_RETRY_S the row goes after every other one, so a row that can never
+    be answered is tried when a slot is free and does not hold the front. Returns how many were proven."""
     now = time.time() if now is None else now
     todo = []
     for r in rows:
@@ -318,18 +348,22 @@ def prove_some(db, rows, prove, stop=None, s=st, now=None) -> int:
                 or (not e["proven"].get("ok") and now - float(e["proven"].get("ts") or 0) >= PROVE_RETRY_S)]
         if pend:
             new = [e for e in pend if not e.get("proven")]
-            todo.append((any((e.get("proven") or {}).get("ok") for e in es), not new, str(row["id"]), row,
-                         (new or pend)[0]["nzb"]))
-    todo.sort(key=lambda t: t[:3])
+            tried = float(s.kv_get(db, TRIED + str(row["id"])) or 0)
+            todo.append((tried > 0 and now - tried < PROVE_RETRY_S, any((e.get("proven") or {}).get("ok") for e in es),
+                         not new, tried, str(row["id"]), row, (new or pend)[0]["nzb"]))
+    todo.sort(key=lambda t: t[:5])
     n = 0
-    for *_, row, path in todo[:PROVE_FILES]:
+    for *_, tried, _, row, path in todo[:PROVE_FILES]:
         if stop is not None and stop():
             break
         try:
             res = prove(row, path)
-        except Exception as e:  # noqa: BLE001  # a fault is no verdict: tried again next night
+        except Exception as e:  # noqa: BLE001  # a fault is no verdict: tried again, after the rows not tried yet
             log.warning("backup proof %s: %s", str(row["id"])[:8], type(e).__name__)
+            s.kv_set(db, TRIED + str(row["id"]), now)
             continue
+        if tried:
+            s.kv_del(db, TRIED + str(row["id"]))
         set_proof(db, row, path, res, s, now)
         n += 1
     return n

@@ -2,7 +2,9 @@
 
 A loss opens with an event that says a stretch of a file is on no copy or reads wrong (``OPENERS``),
 takes the steps that follow on the same row (``STEPS``) and ends with the first of ``ENDS``; a loss
-that has not ended says so. Facts an event does not carry (old events, or a step found elsewhere)
+that has not ended says so. Two losses of one row at different places in the file are two entries: an
+end that names a place (a chunk that reads right again) ends only the loss there, any other end (a swap,
+a promote, a repair of the whole file) ends every open loss of the row. Facts an event does not carry (old events, or a step found elsewhere)
 show as "not recorded". Rows a test owns (``is_test(id)``) are listed apart and left out of the totals.
 Written beside the weekly report at the end of each check; read it from time to time for issues to
 address. It raises no alert.
@@ -29,14 +31,23 @@ STEPS = {"weekly_flag": "flagged for promotion", "substitute_failed": "swap fail
          "redownload_requested": "re-download asked of the arr", "failed": "marked failed",
          "remote_reimported": "remote imported again", "lost_unconfirmed": "not confirmed yet",
          "live_rebuild_started": "rebuild from another release started",
-         "live_rebuild_failed": "rebuild from another release failed"}
+         "live_rebuild_held": "rebuild from another release held up",
+         "live_rebuild_failed": "rebuild from another release failed",
+         "parity_repair_started": "PAR2 repair started", "parity_repair_failed": "PAR2 repair failed"}
 ENDS = {"release_dead": ("swapped", "swapped to another release"),
         "stitched": ("recovered", "the stretch rebuilt from another release"),
         "lost_recovered": ("recovered", "the file is back"),
+        "articles_back": ("recovered", "the pieces were back before the swap"),
         "bad_chunk_recovered": ("recovered", "the chunk read right again"),
         "lost_restore_done": ("recovered", "restored from another release"),
         "redownload_done": ("recovered", "re-downloaded"),
-        "full_read_fluke": ("recovered", "a fluke")}
+        "full_read_fluke": ("recovered", "a fluke"),
+        "parity_repaired": ("recovered", "repaired from the PAR2 parity"),
+        "promoted": ("recovered", "the file is whole on disk again"),
+        "bulk_restore_done": ("recovered", "brought back by the bulk restore"),
+        "restore_done": ("swapped", "restored as another release"),
+        "l_superseded": ("retired", "the arr put another file in its place"),
+        "l_gone": ("retired", "the library file is gone")}
 KINDS = (*OPENERS, *STEPS, *ENDS)
 PRE_S = 3600.0  # a flag logged this long before the event that opens a loss belongs to it
 AGES = ((90, "under 3 months"), (365, "3 to 12 months"), (3 * 365, "1 to 3 years"),
@@ -67,32 +78,56 @@ def _events(db) -> list[dict]:
         f"SELECT id, ts, kind, detail FROM events WHERE kind IN ({q}) ORDER BY seq", KINDS)]
 
 
+def _place(d, row) -> list | None:
+    """Where in the file an event points, as [first, last] shares of its bytes: its `where`, or its
+    byte `offset`; None when it says neither."""
+    if d.get("where"):
+        return d["where"]
+    try:
+        x = round(float(d["offset"]) / float(row["size"]), 4)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    return [x, x]
+
+
+def _same_loss(a, b) -> bool:
+    """Two places that overlap, or one that is not known, are one loss."""
+    return not a or not b or (a[0] <= b[1] and b[0] <= a[1])
+
+
 def build(db, state, is_test=None) -> list[dict]:
     """Every loss, oldest first."""
     out, open_, pre = [], {}, {}
     for e in _events(db):
         id, k, d, ts = e["id"], e["kind"], e["detail"], e["ts"]
-        cur = open_.get(id)
-        if k in OPENERS and cur is None:
+        cur = open_.setdefault(id, [])  # the row's open losses
+        if k in OPENERS:
             row = state.get(db, id) or {}
+            where = _place(d, row)
+            if any(_same_loss(c["where"], where) for c in cur):
+                continue
             pre_k = pre.get(id)
-            cur = open_[id] = {
+            loss = {
                 "ts": ts, "id": id, "test": bool(is_test and is_test(id)),
                 "title": row.get("title") or (os.path.basename(str(row["lib_path"])) if row.get("lib_path") else None),
                 "release": row.get("release_name"), "posted": d.get("posted"),
-                "providers": d.get("providers"), "pieces": d.get("articles"), "where": d.get("where"),
+                "providers": d.get("providers"), "pieces": d.get("articles"), "where": where,
                 "found": d.get("found") or OPENERS[k], "steps": [], "outcome": None}
             if pre_k and ts - pre_k[0] <= PRE_S:
-                cur["steps"].append(STEPS["weekly_flag"])
-            out.append(cur)
-        elif k in STEPS and cur is not None:
-            cur["steps"].append(STEPS[k])
+                loss["steps"].append(STEPS["weekly_flag"])
+            cur.append(loss)
+            out.append(loss)
+        elif k in STEPS and cur:
+            for c in cur:
+                c["steps"].append(STEPS[k])
         elif k == "weekly_flag":
             pre[id] = (ts, k)
-        elif k in ENDS and cur is not None:
-            cur["outcome"], text = ENDS[k]
-            cur["steps"].append(text)
-            del open_[id]
+        elif k in ENDS and cur:
+            at = _place(d, state.get(db, id) or {}) if "offset" in d else d.get("where")
+            for c in [c for c in cur if _same_loss(c["where"], at)]:
+                c["outcome"], text = ENDS[k]
+                c["steps"].append(text)
+                cur.remove(c)
     return out
 
 

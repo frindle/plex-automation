@@ -38,6 +38,22 @@ def test_the_list_survives_a_restart_and_a_row_with_only_nzb_path2_has_a_list_of
     assert got[0]["hash"] == es[1]["hash"] and got[0]["hash"] and got[0]["diff"] == {"resolution": 1080}
 
 
+def test_a_replaced_file_starts_a_new_list_and_the_old_archives_stay_named(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    old = {**w.row, "size": 100, "nzb_path2": "plan.nzb"}
+    e = bk.new_entry("plan.nzb")
+    e["proven"] = {"ok": True, "ts": 5.0}
+    bk.save(w.db, old, [e], ["bad.nzb"])
+    assert bk.best_proven(w.db, old)["nzb"] == "plan.nzb"
+    new = {**old, "size": 200, "nzb_path2": "new.nzb"}  # an arr upgrade keeps the row's id
+    assert [x["nzb"] for x in bk.load(w.db, new)] == ["new.nzb"]
+    assert bk.best_proven(w.db, new) is None and bk.dead(w.db, new) == []  # proven against the old file
+    bk.add(w.db, new, [bk.new_entry("more.nzb")])
+    assert {x["nzb"] for x in bk.load(w.db, new)} == {"new.nzb", "more.nzb"}
+    assert set(bk.all_paths(w.db, new)) == {"new.nzb", "more.nzb", "plan.nzb", "bad.nzb"}  # for the orphan cleanup
+
+
 def test_a_dead_first_entry_falls_to_the_second_without_a_search(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch, planned_stat="missing")
     from offload import backups as bk
@@ -103,6 +119,39 @@ def test_a_failed_proof_moves_the_entry_down_or_out_and_never_blocks_a_rebuild(t
         monkeypatch.setattr(w.sub, "same_cut", lambda own, new, d, **k: None)
         w.stat[b"q1,q2"] = "missing"
         assert w.sub.choose(w.db, row, d, True)["path"] == "plan.nzb"
+
+
+def test_a_row_whose_proof_cannot_be_answered_does_not_hold_the_front_every_night(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    ids = [w.row["id"]] + [f"bbbbbbbbbbbbbbb{n}" for n in range(bk.PROVE_FILES)]
+    for id in ids[1:]:
+        w.st.upsert(w.db, {"id": id, "lib_path": w.lib + id, "stub_path": w.row["stub_path"] + id,
+                           "state": "offloaded", "size": 1000, "nzb_path": "own.nzb", "nzb_path2": "plan.nzb",
+                           "release_name": "Movie", "title": "Movie", "year": 2000, "kind": "movie"})
+    rows = [w.st.get(w.db, id) for id in ids]
+    seen = []
+
+    def prove(row, path):
+        seen.append(row["id"])
+        if row["id"] != ids[-1]:
+            raise OSError("cannot be asked")  # tonight and every night
+        return {"ok": True}
+    assert bk.prove_some(w.db, rows, prove, now=1000.0) == 0
+    assert seen == ids[:3]
+    assert bk.prove_some(w.db, rows, prove, now=1000.0 + 86400) == 1
+    assert seen[3:] == [ids[3], *ids[:2]]  # the row not tried yet first; the others are still tried, in turn
+    assert bk.prove_some(w.db, rows, prove, now=1000.0 + 2 * 86400) == 0
+    assert seen[6:] == [ids[2], *ids[:2]]  # the oldest try first
+    assert [e.get("proven") for e in bk.load(w.db, rows[0])] == [None]  # a fault is no verdict
+    assert w.st.kv_get(w.db, bk.TRIED + ids[3]) is None  # the row that was answered keeps no mark
+    bk.add(w.db, rows[3], [bk.new_entry("plan2.nzb", b"q1,q2")])  # a second backup for the row that has a proven one
+    seen.clear()
+    assert bk.prove_some(w.db, rows, prove, now=1000.0 + 2 * 86400 + bk.PROVE_RETRY_S) == 0
+    assert seen == ids[:3]  # after the pause the rows with no proven backup go first again
+    seen.clear()
+    assert bk.prove_some(w.db, rows, prove, now=1000.0 + 3 * 86400 + bk.PROVE_RETRY_S) == 1
+    assert seen[0] == ids[3]  # a second backup before those tried in vain the night before
 
 
 def test_prove_some_takes_a_few_rows_unproven_first_and_stops_with_the_runner(tmp_path, monkeypatch):
