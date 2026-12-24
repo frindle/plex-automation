@@ -4825,9 +4825,9 @@ class Runner:
 
     def _cue_gap_backfill(self, rows):
         """Manifests written before cue_gap existed get it: at most CUE_GAP_BATCH per pass, only
-        offloaded rows with a settled (not pending) manifest. The runner is the manifest's one
-        writer; a manifest that changed while the stub was read is left for the next pass. A row
-        whose gap cannot be told is not tried again until the process restarts."""
+        offloaded rows with a settled (not pending) manifest. A manifest that changed while the stub
+        was read, or whose row is being promoted, is left for the next pass. A row whose gap cannot
+        be told is not tried again until the process restarts."""
         cfg = self.cfg
         if not (cfg.cue_gap_backfill and cfg.apply and cfg.manifests):
             return
@@ -4855,13 +4855,23 @@ class Runner:
                     self.cue_gap_unknown.add(r["id"])
                     skipped += 1
                     continue
-                with open(mpath) as f:
-                    again = json.load(f)
-                if os.stat(mpath).st_mtime_ns != before or again != man:
-                    continue
-                man["cue_gap"] = gap
-                ops.write_manifest(cfg.manifests, man)
-                done += 1
+                with self.mu:
+                    if r["id"] in self.promote_running or r["id"] in self.demote_running:
+                        continue
+                    # no promote starts meanwhile: this write would undo its removal of the manifest. Not
+                    # the id lock: a want that finds that held is not tried again for WANT_SPACING
+                    self.demote_running.add(r["id"])
+                try:
+                    with open(mpath) as f:
+                        again = json.load(f)
+                    if os.stat(mpath).st_mtime_ns != before or again != man:
+                        continue
+                    man["cue_gap"] = gap
+                    ops.write_manifest(cfg.manifests, man)
+                    done += 1
+                finally:
+                    with self.mu:
+                        self.demote_running.discard(r["id"])
             except (OSError, ValueError):
                 continue
         if done or skipped:
