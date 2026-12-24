@@ -470,6 +470,20 @@ def test_a_stored_nzb_gone_from_the_primary_gives_way_to_another_upload(world, t
     assert r.steps["nzb"]["reused"] is False and r.fields["nzb_path"] != path
 
 
+def test_a_stored_nzb_gone_and_only_dead_listings_ends_as_a_miss(world, tmp_path):
+    """The stored NZB took the row's failed nights back to 0 before the search, so with no NZB behind
+    any listing the row stayed nzb_unsure every night and never became no_exact_nzb."""
+    path = nz.archive_nzb(world.nzb, str(tmp_path / "old"), REL)
+    articles_gone(world, "s")
+    world.nz.releases["exact"]["nzb"] = b"<html><body>gone</body></html>"
+    wall, nights = Wall(), []
+    for _ in range(4):  # the first night's page may be maintenance: it does not count
+        r = run_keeping_strikes(world, tmp_path, wall=wall, row={**world.row, "nzb_path": path})
+        nights.append((r.reasons[0], r.steps["nzb"].get("why")))
+        wall.t += DAY
+    assert nights[0][0] == "nzb_unsure" and nights[-1] == ("no_exact_nzb", "grab_failed"), nights
+
+
 def test_missing_first_candidate_goes_to_the_next_without_importing_it(world, tmp_path):
     another_upload(world, "exact2", "two")
     articles_gone(world, "s")

@@ -1808,7 +1808,6 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     try:
         if nzb_path and os.path.exists(nzb_path):
             nzb_bytes = read_archived(nzb_path)
-            note_attempt("reset")  # it has an NZB: nothing of the row's is failing here
             steps["nzb"] = {"ok": True, "reused": True}
             if (res := bad_nzb(nzb_bytes)) is not None:
                 return res
@@ -1818,6 +1817,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             # NZB: the row answered missing_segments_primary every night for ever on its old one
             if gone_nzb(nzb_bytes, None):
                 nzb_bytes = None
+            else:
+                note_attempt("reset")  # it has an NZB: nothing of the row's is failing here
         if nzb_bytes is None:
             fails = 0
             items = 0  # candidates that failed as items: no NZB behind the listing
