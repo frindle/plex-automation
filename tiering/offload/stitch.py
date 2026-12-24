@@ -5347,6 +5347,13 @@ def lost_layout(before, after, vtrack, ivt, end_t, dur, audio):
     return out
 
 
+def ended_audio(otr, lay, kept):
+    """the original's sound tracks with no packet in the gap while others have (the track ended before it, or is silent for
+    the whole of it): they have nothing to fill, and a default of the whole gap would fill them with the donor's sound.
+    An empty layout says nothing about any track."""
+    return {t["number"] for t in otr if t["type"] == 2 and lay and t["number"] not in lay and t["number"] not in kept}
+
+
 def lost_copy(src, dst, A, B):
     """a copy of src with [A, B) zeroed: the proof's stand-in for an original whose middle is gone"""
     with open(src, "rb") as f, open(dst, "wb") as g:
@@ -6240,6 +6247,9 @@ def plan(a, rep, work):
 
     # ---- per track: choose the replacement track and the strategy
     kept, kept_by = kept_subs(otr, getattr(a, "subs", None), ivs, B)
+    ended = ended_audio(otr, lay, kept)
+    for n in ended:  # nothing of it in the gap: an empty range, so no default takes the whole gap
+        lay[n] = (ivt[0], ivt[0], [ivt[0]] * len(ivt))
     rsel, used = {}, {2: set(), 17: set()}
     for t in otr:
         ty = t["type"]
@@ -6271,6 +6281,9 @@ def plan(a, rep, work):
         n, s = t["number"], strat[t["number"]]
         if n in kept:
             s["strategy"] = "keep"
+            continue
+        if n in ended:
+            s["notes"].append("the track ended before the gap: nothing to fill")
             continue
         idx, note = rsel[n]
         if note:
@@ -6756,7 +6769,7 @@ def plan(a, rep, work):
 
     for t in otr:
         n, s = t["number"], strat[t["number"]]
-        if t["type"] == 1 or s["strategy"] in ("copy", "keep", "frames"):
+        if t["type"] == 1 or s["strategy"] in ("copy", "keep", "frames") or n in ended:
             continue
         idx = rsel[n][0]
         prof = (oprof.get(n) or {}).get("profile")

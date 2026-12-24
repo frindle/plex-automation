@@ -1220,6 +1220,20 @@ def test_lost_layout_starts_audio_after_the_last_frame_of_a_laced_block():
     assert lay[2] == (256, 990, [256, 490])
 
 
+def test_a_sound_track_that_ended_before_the_gap_has_nothing_to_fill():
+    # track 4 has no packet near the gap on either side: lost_layout gives it no entry
+    lay = st.lost_layout([(1, 0, 1), (2, 0, 1)], [(1, 1000), (2, 990)], 1, [100, 500], 1000, {2: 32}, {2, 4})
+    otr = [{"number": n, "type": ty} for n, ty in ((1, 1), (2, 2), (3, 2), (4, 17))]
+    assert 3 not in lay
+    assert st.ended_audio(otr, lay, set()) == {3}  # the subtitle track is left to its own rule
+    assert st.ended_audio(otr, lay, {3}) == set()  # a kept track is its own
+    assert st.ended_audio(otr, {}, set()) == set()  # no layout at all says nothing of any track
+    # the empty range plan() gives it: place() takes nothing, where the default took the whole gap
+    empty = {3: (100, 100, [100, 100])}
+    assert st.place(3, 300, empty, [100, 500], 1000, 1) is None
+    assert st.place(3, 300, {}, [100, 500], 1000, 1) == 0
+
+
 def test_place_cuts_short_audio_frames_strictly_or_by_bytes():
     lay = {2: (100, 200, [100, 150])}
     # no edge: the 2-tick tolerance takes 98-99 (stored before A) and leaves out 198-199 (the gap's own)
