@@ -149,13 +149,15 @@ def resolution_floor(src_res: int) -> int:
 SRC_PROBE_LEN = 8 * 1024 * 1024  # = substitute.PROBE_LEN: the head probed for the picture class
 
 
+PROBE_RETRY_S = 600.0  # a probe that could not run (a busy share, a timeout) is tried again after this long
+_probe_failed: dict = {}  # (path, size, mtime_ns) -> time.monotonic() of such a probe
+
+
 @lru_cache(maxsize=4096)
 def _probe_res(path: str, size: int, mtime_ns: int) -> int:
-    try:
-        with open(path, "rb") as f:
-            return int(probe_mod.probe_bytes(f.read(SRC_PROBE_LEN)).get("res") or 0)
-    except Exception:
-        return 0
+    """Raises when the head could not be read or probed: that is no answer, and lru_cache keeps none."""
+    with open(path, "rb") as f:
+        return int(probe_mod.probe_bytes(f.read(SRC_PROBE_LEN)).get("res") or 0)
 
 
 def source_resolution(row: dict) -> int:
@@ -173,7 +175,13 @@ def source_resolution(row: dict) -> int:
             st = os.stat(lp)
         except OSError:
             return 0
-        return _probe_res(str(lp), st.st_size, st.st_mtime_ns)
+        key = (str(lp), st.st_size, st.st_mtime_ns)
+        if time.monotonic() - _probe_failed.get(key, -PROBE_RETRY_S) < PROBE_RETRY_S:
+            return 0
+        try:
+            return _probe_res(*key)
+        except Exception:  # unknown for now, not for the life of the process: an SD file would keep a 1080p floor
+            _probe_failed[key] = time.monotonic()
     return 0
 
 

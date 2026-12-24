@@ -503,6 +503,18 @@ def test_source_resolution_named_does_not_probe(tmp_path, monkeypatch):
     assert q.source_resolution({"lib_path": str(f)}) == 1080
 
 
+def test_a_probe_that_could_not_run_is_asked_again_later(tmp_path, monkeypatch):
+    """Its 0 was cached for the life of the process: an SD file kept a 1080p floor and no restore path."""
+    f = tmp_path / "Show - S10E14.mp4"
+    f.write_bytes(b"w")
+    monkeypatch.setattr(q.probe_mod, "probe_bytes", lambda d: 1 / 0)
+    assert q.source_resolution({"lib_path": str(f)}) == 0
+    monkeypatch.setattr(q.probe_mod, "probe_bytes", lambda d: {"res": 480})
+    assert q.source_resolution({"lib_path": str(f)}) == 0  # not at once: a probe that times out takes a minute
+    monkeypatch.setattr(q, "PROBE_RETRY_S", 0.0)
+    assert q.source_resolution({"lib_path": str(f)}) == 480 and q.resolution_floor(480) == 720
+
+
 def test_source_resolution_probe_failures_give_zero(tmp_path, monkeypatch):
     f = tmp_path / "Show - S10E12.mp4"
     f.write_bytes(b"y")
