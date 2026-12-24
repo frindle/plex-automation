@@ -38,6 +38,22 @@ def test_the_list_survives_a_restart_and_a_row_with_only_nzb_path2_has_a_list_of
     assert got[0]["hash"] == es[1]["hash"] and got[0]["hash"] and got[0]["diff"] == {"resolution": 1080}
 
 
+def test_a_replaced_file_starts_a_new_list_and_the_old_archives_stay_named(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    old = {**w.row, "size": 100, "nzb_path2": "plan.nzb"}
+    e = bk.new_entry("plan.nzb")
+    e["proven"] = {"ok": True, "ts": 5.0}
+    bk.save(w.db, old, [e], ["bad.nzb"])
+    assert bk.best_proven(w.db, old)["nzb"] == "plan.nzb"
+    new = {**old, "size": 200, "nzb_path2": "new.nzb"}  # an arr upgrade keeps the row's id
+    assert [x["nzb"] for x in bk.load(w.db, new)] == ["new.nzb"]
+    assert bk.best_proven(w.db, new) is None and bk.dead(w.db, new) == []  # proven against the old file
+    bk.add(w.db, new, [bk.new_entry("more.nzb")])
+    assert {x["nzb"] for x in bk.load(w.db, new)} == {"new.nzb", "more.nzb"}
+    assert set(bk.all_paths(w.db, new)) == {"new.nzb", "more.nzb", "plan.nzb", "bad.nzb"}  # for the orphan cleanup
+
+
 def test_a_dead_first_entry_falls_to_the_second_without_a_search(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch, planned_stat="missing")
     from offload import backups as bk

@@ -65,9 +65,24 @@ def fill_caps(day) -> tuple[int, int, int]:
     return max(1, min(grabs // GRABS_PER_FILE, searches // SEARCHES_PER_FILE)), grabs, searches
 
 
+def _of(rec, row) -> dict:
+    """The record when it was made for the row's file. An arr upgrade keeps the row's id, and proofs against
+    the old file would outrank every backup of the new one: then only the old archives' names are left
+    ("old"), so the orphan cleanup still finds them."""
+    if not isinstance(rec, dict):
+        return {}
+    if None in (rec.get("size"), row.get("size")) or rec["size"] == row["size"]:
+        return rec
+    return {"old": _named(rec)}
+
+
+def _named(rec) -> list[str]:
+    return [e["nzb"] for e in rec.get("list") or [] if isinstance(e, dict) and e.get("nzb")] \
+        + [p for p in [*(rec.get("dead") or []), *(rec.get("old") or [])] if isinstance(p, str)]
+
+
 def _rec(db, row, s=st) -> dict:
-    v = s.kv_get(db, KEY + str(row["id"]))
-    return v if isinstance(v, dict) else {}
+    return _of(s.kv_get(db, KEY + str(row["id"])), row)
 
 
 def forget(db, id, s=st) -> None:
@@ -129,8 +144,8 @@ def dead(db, row, s=st) -> list[str]:
 
 
 def all_paths(db, row, s=st) -> list[str]:
-    """Every archive the row's record names, on its list or dead (what the orphan cleanup may remove)."""
-    return [e["nzb"] for e in _entries(_rec(db, row, s), row)] + dead(db, row, s)
+    """Every archive the row's record names, on its list, dead or of the file before (what the orphan cleanup may remove)."""
+    return _named(_rec(db, row, s)) + ([row["nzb_path2"]] if row.get("nzb_path2") else [])
 
 
 def _tier(e) -> int:
@@ -206,9 +221,10 @@ def _write(db, row, fn, s=st):
     own = _own(row)  # may probe the file: not inside the write transaction
 
     def go(cur):
-        rec = cur if isinstance(cur, dict) else {}
+        rec = _of(cur, row)
         es, dd = fn(_entries(rec, row), [p for p in rec.get("dead") or [] if isinstance(p, str)])
-        return {"list": _ranked(es, own), "dead": dd[-DEAD_MAX:]}
+        out = {"list": _ranked(es, own), "dead": dd[-DEAD_MAX:], "size": row.get("size") or rec.get("size")}
+        return {**out, "old": rec["old"]} if rec.get("old") else out
     upd = getattr(s, "kv_update", None)
     if upd is None:  # an in-memory test state
         out = go(s.kv_get(db, key))
