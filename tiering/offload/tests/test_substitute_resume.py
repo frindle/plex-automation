@@ -103,7 +103,9 @@ def test_a_fault_that_is_not_the_releases_keeps_the_checkpoint(tmp_path, monkeyp
     assert w.sub.hash_build(w.db, row["id"], w.deps, out=out) is False and out["kind"] == "fault"
     assert _cks(w)[k]["off"] > ck["off"]
     ev = [e for e in w.st.events(w.db, row["id"]) if e["kind"] == "substitute_hash_failed"]
-    assert ev[-1]["detail"]["kind"] == "fault"
+    assert ev[-1]["detail"]["cause"] == "fault"
+    # the runner alerts with _once(kind, id, **detail): a detail key of one of those names raises there
+    assert not {"kind", "id", "ts"} & set(ev[-1]["detail"])
 
 
 def test_a_stub_tail_that_changed_is_a_fault_and_the_checkpoint_stays_usable(tmp_path, monkeypatch):

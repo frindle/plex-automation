@@ -1980,7 +1980,8 @@ def _stub_part(stub, off, n, want_b3, sha, what):
 def _hash_build(db, nid, d, stop, out):
     # out["kind"]: why it did not finish: cap (read budget spent), stop (the runner stops), proof
     # (the release itself is bad: a zero run, a short read, a wrong size), fault (everything else,
-    # such as a read that kept failing: tried again later, the release is not marked bad)
+    # such as a read that kept failing: tried again later, the release is not marked bad). The event
+    # says it as `cause`: the runner alerts with _once(kind, id, **detail), which a key `kind` would break
     row = st.get(db, nid)
     if row is None:
         return False
@@ -1996,7 +1997,7 @@ def _hash_build(db, nid, d, stop, out):
         log.error("%s: substitute hash build not started: %s", nid, e)
         out["kind"] = "proof" if isinstance(e, _BadRelease) else "fault"  # a size call that failed is no proof
         st.log_event(db, nid, "substitute_hash_failed",
-                     {"reason": str(e)[:200], "offset": 0, "kind": out["kind"]})
+                     {"reason": str(e)[:200], "offset": 0, "cause": out["kind"]})
         return False
     if d.reads is not None and not d.reads.take():
         out["kind"] = "cap"
@@ -2069,7 +2070,7 @@ def _hash_build(db, nid, d, stop, out):
         elif off < mid_end:  # past the middle the SHA state holds part of the tail: the last checkpoint stays
             save()
         st.log_event(db, nid, "substitute_hash_failed",
-                     {"reason": str(e)[:200], "offset": off, "kind": out["kind"]})
+                     {"reason": str(e)[:200], "offset": off, "cause": out["kind"]})
         return False
     blob = b"".join(sums)
     # the row's sha256 first, the manifest last: a stop in between leaves the manifest pending,
