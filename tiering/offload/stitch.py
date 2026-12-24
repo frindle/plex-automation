@@ -3826,6 +3826,63 @@ def truehd_retime(data, timing):
     return bytes([data[0] ^ d << 4, data[1]]) + t.to_bytes(2, "big") + bytes(data[4:])
 
 
+THD_BITS = (24, 20, 16, 14, 12, 10, 8)  # significant bits an encode tries in turn while its units are larger than the room
+THD_RATES = (48000, 96000, 192000)      # a unit is 1/1200 s at these: the grid frame_copy places units on
+THD_MAX_CH = 6                          # the widest layout ffmpeg's TrueHD encoder writes (5.1)
+THD_MAJOR_UNITS = 16                    # units between the encoder's major syncs (its max_interval)
+THD_PROBE_UNITS = 4800                  # a long gap's bit depth is chosen from encodes this long (4 s at 48 kHz) spread over the gap
+
+
+def thd_quant(bits, ch):
+    """the -af tail that hands the TrueHD encoder `bits` significant bits: the samples rounded to that many with one step of
+    triangular dither (random() keeps its state per expression, one per channel), as s32. 24 and up: the encoder's own."""
+    if bits >= 24:
+        return "aformat=sample_fmts=s32p"
+    q = 1 << (bits - 1)
+    e = "|".join("floor(val(%d)*%d+random(0)-random(0)+0.5)/%d" % (c, q, q) for c in range(ch))
+    return "aeval=%s:c=same,aformat=sample_fmts=s32p" % e
+
+
+def thd_guard(t):
+    """a ToolError when ffmpeg's TrueHD encoder cannot write track t's layout or rate on the grid frame_copy places units on"""
+    if t["ch"] > THD_MAX_CH:
+        raise ToolError("ffmpeg's TrueHD encoder writes %d channels at most, the original has %d" % (THD_MAX_CH, t["ch"]))
+    if t.get("rate") not in THD_RATES:
+        raise ToolError("a TrueHD unit is 1/1200 s only at %s Hz, not %s" % ("/".join(map(str, THD_RATES)), t.get("rate")))
+
+
+def thd_whole(us, n):
+    """the first n access units of an encode's packets: each whole by its own length word, the first a major sync"""
+    if len(us) < n or n < 1 or not frame_sync("A_TRUEHD", us[0]) or any(
+            len(x) < 8 or (int.from_bytes(x[:2], "big") & 0xFFF) * 2 != len(x) for x in us[:n]):
+        raise ToolError("the encoder's packets are not whole TrueHD units from a major sync (%d of %d units)" % (len(us), n))
+    return us[:n]
+
+
+def thd_fit(make, budget):
+    """(units, bits) of make(bits) for the first of THD_BITS whose units take no more than `budget` bytes (None: any);
+    a ToolError when none does"""
+    for bits in THD_BITS:
+        us = make(bits)
+        if budget is None or sum(map(len, us)) <= budget:
+            return us, bits
+    raise ToolError("even %d significant bits take %d bytes where the original's units left %d" % (THD_BITS[-1], sum(map(len, us)), budget))
+
+
+def truehd_grid(pre, post, g0, d):
+    """(units from the original's last stored unit to post[0], samples per unit or None, that unit's input timing): the unit
+    count by index, as the stamps (whole ms) can be a unit off while the input timing (samples, wrapping) is not. u is None
+    when the original's timing is not a steady step, and its units are then left as they are."""
+    n_b = round((post[0][0] - g0) / d)
+    tm = [truehd_timing(x[2]) for x in pre[-9:]]
+    u = (tm[-1] - tm[-2]) % 65536
+    if u in (40, 80, 160) and all((b - a) % 65536 == u for a, b in zip(tm, tm[1:])):
+        n_b = next((n for n in (n_b, n_b - 1, n_b + 1, n_b - 2, n_b + 2)
+                    if n >= 1 and n * u % 65536 == (truehd_timing(post[0][2]) - tm[-1]) % 65536), n_b)
+        return n_b, u, tm[-1]
+    return n_b, None, tm[-1]
+
+
 def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
     """The donor's frames for the gap [lo, hi) (seconds on the original's clock), each stamped on the original's own frame grid
     (the last frame before the gap plus whole frame periods): ([(t, data, dur)], max stamp error s, frame period s).
@@ -3850,12 +3907,7 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
         if not post or not frame_sync(codec, post[-1][2]):
             raise ToolError("no major sync of the original after the gap to end the donor's units on")
         # units after the last stored one, by index: the stamps (whole ms) can be a unit off, the input timing (samples, wrapping) is not
-        n_b = round((post[0][0] - g0) / d)
-        tm = [truehd_timing(x[2]) for x in pre[-9:]]
-        u = (tm[-1] - tm[-2]) % 65536
-        if u in (40, 80, 160) and all((b - a) % 65536 == u for a, b in zip(tm, tm[1:])):
-            n_b = next((n for n in (n_b, n_b - 1, n_b + 1, n_b - 2, n_b + 2)
-                        if n >= 1 and n * u % 65536 == (truehd_timing(post[0][2]) - tm[-1]) % 65536), n_b)
+        n_b, u, tm_last = truehd_grid(pre, post, g0, d)
         dn = sorted(donor, key=lambda x: x[0])
         if not dn:
             raise ToolError("the donor has no frame that decodes alone in the gap")
@@ -3870,7 +3922,8 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
         for i, (t, _k, data, du) in enumerate(run):
             g = g0 + (1 - k + i) * d
             err = max(err, abs(g - (t - toff)))
-            out.append((g, data, du if du is not None else d))
+            # another release's units do not continue the original's input timing: the decoder rejects the first unit after the join
+            out.append((g, truehd_retime(data, tm_last + (1 - k + i) * u) if u else data, du if du is not None else d))
     else:
         if rate and codec in FRAME_UNIT:
             u = FRAME_UNIT[codec] / rate
@@ -6018,6 +6071,7 @@ def plan(a, rep, work):
         s["frame_err_ms"] = round(err * 1000, 3)
         s["loses"] = ["frame copy: the donor release's own mix, not the original's (frames of the same format, other bytes)"]
 
+    thd = {}  # TrueHD track -> its run's grid and bit depth (thd_track)
     level = {}  # audio track -> the donor filter its encodes run first (measured once)
 
     def donor_af(t, idx):
@@ -6047,7 +6101,10 @@ def plan(a, rep, work):
             opts = enc_opts(t)[0] or []
             cmd += ["-map", "0:a:%d" % idx, "-vn", "-sn", "-c:a", audio_enc(t), "-ar", str(enc_rate(t)),
                     "-ac", str(enc_ch(t))]
-            if af := donor_af(t, idx):
+            af = donor_af(t, idx)
+            if t["codec"] == "A_TRUEHD":
+                af = ",".join(x for x in (af, thd_quant(thd[t["number"]]["bits"], enc_ch(t))) if x)
+            if af:
                 cmd += ["-af", af]
             if t["codec"] not in LOSSLESS and "-q:a" not in opts and "-b:a" not in opts:
                 if fixed_kbps(t):
@@ -6061,6 +6118,8 @@ def plan(a, rep, work):
     def aux_make(t, idx, ss, dur, out):
         """encode `dur` seconds of replacement stream idx from `ss` as original track t into `out`:
         ([(seconds, data, seconds long or None)] of its packets, whether its CodecPrivate differs from the original's)"""
+        if t["codec"] == "A_TRUEHD" and t["number"] in thd:
+            return thd_block(t, idx, ss, dur), False
         if t["type"] == 2 and fdk_profile(t):  # HE-AAC: fdkaac, its packets split from the ADTS (they fit the original's config)
             t0 = time.time()
             with tempfile.TemporaryDirectory(dir=os.path.dirname(out)) as d:
@@ -6109,6 +6168,89 @@ def plan(a, rep, work):
             aud_drop[n] = ({f[0] for f in frames[:k]}, frames[k - 1][2])
             strat[n]["notes"].append("HE-AAC: the encode runs %d ms past B (%d frames of the original), where the original's SBR decodes clean"
                                      % (round(secs(frames[k][0] - hi_n) * 1000), k))
+
+    def thd_make(t, idx, j0, cnt, bits):
+        """units j0 .. j0+cnt-1 of track t's run (unit 0 follows the original's last unit before the gap), encoded from donor
+        stream idx at `bits` significant bits, each with the input timing the original's units continue. j0 is a multiple of
+        THD_MAJOR_UNITS: the encode starts on a major sync and its later ones fall where a whole-gap encode's would"""
+        g = thd[t["number"]]
+        g["bits"] = bits
+        out = tmp("aux_%d_%d.mkv" % (t["number"], j0))
+        try:
+            timed(aux_cmd(t, idx, g["g1"] + j0 * g["d"] + off, (cnt + 2) * g["d"]) + ["-f", "matroska", out])
+            m2, pk = read_stream(out)
+            m2.f.close()
+        finally:
+            _rm_quiet(out)
+        us = thd_whole([x[3] for x in pk], cnt)
+        return [truehd_retime(x, g["tm1"] + (j0 + i) * g["u"]) for i, x in enumerate(us)]
+
+    def thd_block(t, idx, ss, dur):
+        """a long gap's block for aux_block: [(seconds from ss, unit, seconds long)] of the units from the grid unit at or
+        before ss, up to dur seconds on. Each unit's time comes from its index alone, so every block's encode gives it the same"""
+        n = t["number"]
+        g, lo_s = thd[n], secs(lay[n][0])
+        j0 = int((ss - off - lo_s) / g["d"] + 1e-6) // THD_MAJOR_UNITS * THD_MAJOR_UNITS
+        cnt = min(g["N"] - j0, math.ceil((ss - off - lo_s + dur) / g["d"]) - j0)
+        if cnt < 1:
+            return []
+        us = thd_make(t, idx, j0, cnt, g["bits"])
+        return [(g["g1"] + (j0 + i) * g["d"] - (ss - off), x, g["d"]) for i, x in enumerate(us)]
+
+    def thd_track(t, idx, lo_n, hi_n):
+        """a TrueHD track rebuilt from whatever donor there is: its audio encoded to TrueHD in the original's layout and rate (the
+        donor filter up- or downmixes), cut to whole access units on the original's own grid, the first a major sync at the
+        gap's first unit, each with the input timing the original's continue. The original resumes at its next major sync (a
+        decoder needs the state a sync gives; the units before it, in the cluster at B, become Voids), so the run ends on the unit
+        before it. A short gap is encoded here, at the first of THD_BITS that fits the bytes the original's units took; a long
+        gap's bit depth is chosen from encodes spread over it and its blocks are made as the viewer reaches them (thd_block)."""
+        n, s = t["number"], strat[t["number"]]
+        thd_guard(t)
+        if secs(lo_n) + off < 0:
+            raise ToolError("the replacement starts after the gap start")
+        pre = window_packets(orig, cA - 3, cA, want={n}).get(n, [])
+        if len(pre) < 9:
+            raise ToolError("too few units before the gap to place the encode on the original's grid")
+        post = []  # the original's units at B up to its first major sync (read in file order)
+        for x in nxt[3] if nxt else ():
+            if x[0] == n:
+                post.append((secs(x[1]), x[2], x[3], None))
+                if frame_sync(t["codec"], x[3]):
+                    break
+        if not post or not frame_sync(t["codec"], post[-1][2]):
+            raise ToolError("no major sync of the original after the gap to end the encode on")
+        d, g0 = 1 / 1200, pre[-1][0]
+        n_b, u, tm_last = truehd_grid(pre, post, g0, d)
+        if u is None:
+            raise ToolError("the original's units have no steady input timing to continue")
+        N = n_b + len(post) - 2
+        if N < 1:
+            raise ToolError("no unit of the original is lost")
+        thd[n] = g = dict(g1=g0 + d, d=d, u=u, tm1=tm_last + u, N=N, bits=THD_BITS[0])
+        tv = seam_voids(orig._read(nxt[0], nxt[1] - nxt[0]), nxt[0], n, first=len(post) - 1)
+        per_unit = stats.get(n, [0, 0])[0] / max(gap_s / d, 1)  # bytes the original's units took, a unit on average
+        if long_gap:
+            pts = [min(N - THD_PROBE_UNITS, int(N * f)) // THD_MAJOR_UNITS * THD_MAJOR_UNITS for f in (0.0, 1 / 3, 2 / 3)]
+            pts = sorted({max(0, x) for x in pts})
+            cnt = min(THD_PROBE_UNITS, N)
+
+            def make(bits):
+                return [x for j in pts for x in thd_make(t, idx, j, cnt, bits)]
+            us, bits = thd_fit(make, per_unit * cnt * len(pts) if per_unit else None)
+            g["bits"] = bits
+            aux_enc.append((t, idx))
+        else:
+            us, bits = thd_fit(lambda b: thd_make(t, idx, 0, N, b), per_unit * N if per_unit else None)
+            for j, x in enumerate(us):
+                aux.append((n, tk(g["g1"] + j * d), x, tk(d)))
+        lo_, hi_ = tk(g["g1"]), tk(g["g1"] + (N - 1) * d) + 1
+        lay[n] = (min(lo_n, lo_), max(hi_n, hi_), (lay.get(n) or (0, 0, ivt))[2])
+        tvoids.extend(tv)
+        s["notes"].append("TrueHD encode of the donor at %d significant bits (%d units on the original's grid from a major sync, ending on the "
+                          "original's next major sync %d units after the gap; %d of its units voided)%s" % (
+                              bits, N, len(post) - 1, len(tv), "; blocks made as played" if long_gap else ""))
+        if bits < THD_BITS[0]:
+            s["notes"].append("TrueHD encode kept to the bytes the original's units took: %d of 24 significant bits, dithered" % bits)
 
     head_enc = {}   # HE-AAC track -> (ss of the first block, seconds the encode runs before the gap start, ticks voided)
     head_drop = {}  # HE-AAC track -> (ticks of the original's frames before A that the encode takes over, file range of their clusters)
@@ -6162,8 +6304,13 @@ def plan(a, rep, work):
         s["loses"] = loses_text(t["type"], t, prof)
         if t["type"] == 2 and idx is not None and fdk_profile(t) and (why := fdk_info(t)[1]):  # left out, the gap would play silent
             raise Refuse("audio track %d (%s) cannot be encoded: %s" % (n, t["codec"], why[:200]))
-        if t["type"] == 2 and t["codec"] == "A_TRUEHD" and idx is not None:  # lab 2842: its encode's frames do not decode (135 errors)
-            raise Refuse("a TrueHD track is rebuilt by copy only (identical units, or a donor of the same format); the encoder's frames do not decode")
+        if t["type"] == 2 and t["codec"] == "A_TRUEHD" and idx is not None:
+            lo_n, hi_n, _s = lay.get(n) or (ivt[0], end_t, None)
+            try:  # no other path: a TrueHD encode that fails stops the rebuild, the gap must not play silent
+                thd_track(t, idx, lo_n, hi_n)
+            except ToolError as e:
+                raise Refuse("audio track %d (%s) cannot be encoded: %s" % (n, t["codec"], str(e)[:300]))
+            continue
         if idx is None or (t["type"] == 2 and audio_enc(t) is None) or (t["type"] == 17 and t["codec"] not in TEXT_SUBS):
             s["strategy"] = "none"
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": s["notes"] or ["no encoder"]})

@@ -1,5 +1,5 @@
 """A TrueHD stretch encoded from another release joins the original's units: re-timed to continue its input timing,
-the whole track decodes with no errors and the right length (5.1 and 7.1, both joins)."""
+the whole track decodes with no errors and the right length (5.1 and stereo, both joins)."""
 import os
 import subprocess
 import sys
@@ -24,7 +24,8 @@ def units(b):
 
 
 def encode(tmp, name, layout, seconds, seed, rate_hz=48000):
-    ch = {"5.1": "FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0", "7.1": "FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0|SL=c0|SR=c0"}[layout]
+    # ffmpeg's TrueHD encoder writes no 8-channel layout, so there is no real 7.1 here
+    ch = {"5.1": "FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0", "stereo": "FL=c0|FR=c0"}[layout]
     raw = tmp / (name + ".thd")
     r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
                         "anoisesrc=r=%d:d=%s:a=0.2:c=pink:seed=%d" % (rate_hz, seconds, seed), "-af",
@@ -33,6 +34,13 @@ def encode(tmp, name, layout, seconds, seed, rate_hz=48000):
     if r.returncode:
         pytest.skip("no truehd encoder: %s" % r.stderr[:300])
     return units(raw.read_bytes())
+
+
+def nib(b):
+    x = 0
+    for c in b:
+        x ^= c >> 4 ^ c & 15
+    return x
 
 
 def major(u):
@@ -52,14 +60,11 @@ def test_retime_sets_the_timing_and_keeps_the_parity_that_the_header_has(tmp_pat
     for t in (0, 40, 65535, 12345):
         v = stitch.truehd_retime(u, t)
         assert stitch.truehd_timing(v) == t and len(v) == len(u) and v[4:] == u[4:]
-        x = 0
-        for b in v[:6]:
-            x ^= b >> 4 ^ b & 15
-        assert x == 15
+        assert nib(v[:6]) == nib(u[:6])  # the parity nibble moves with the timing: the XOR the encoder made stays
     assert stitch.truehd_retime(u, stitch.truehd_timing(u)) == u
 
 
-@pytest.mark.parametrize("o_layout,d_layout", [("5.1", "5.1"), ("7.1", "7.1"), ("7.1", "5.1"), ("5.1", "7.1")])
+@pytest.mark.parametrize("o_layout,d_layout", [("5.1", "5.1"), ("stereo", "stereo")])  # another layout is encoded to the original's first (test_truehd_encode)
 def test_a_stretch_from_another_encode_joins_both_seams_and_decodes_clean(tmp_path, o_layout, d_layout):
     orig = encode(tmp_path, "o", o_layout, 6, 1)
     don = encode(tmp_path, "d", d_layout, 6, 2)
