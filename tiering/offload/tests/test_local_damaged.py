@@ -202,14 +202,21 @@ def test_other_refusals_record_no_restore_miss(tmp_path, monkeypatch):
 PAR2_NO = {"hash": {"ok": False, "path": "full", "why": "no match: first 16 KiB differ"}}
 
 
-def test_runner_does_not_qualify_again_every_night_for_a_row_its_par2_cannot_prove(tmp_path, monkeypatch):
-    rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], PAR2_NO)
+@pytest.mark.parametrize("why", ["no match: first 16 KiB differ", "no match, not a stored rar set: rar not stored",
+                                 "ambiguous: several descriptions of this length",
+                                 "par2 mismatch",  # each try reads the whole of L, the largest rows first
+                                 "par2 not fetched: no par2"])
+def test_runner_does_not_qualify_again_every_night_for_a_row_its_par2_cannot_prove(tmp_path, monkeypatch, why):
+    rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], {"hash": {"ok": False, "why": why}})
     try:
         day = 86400.0
         rig.runner._demote_one(rig.db, id, rig.clock())
         rig.runner._demote_one(rig.db, id, rig.clock() + day)  # the next night
         assert len(calls) == 1
-        assert rig.runner._kv_get(rig.db, "par2_miss", {})[id]
+        rig.runner.par2_miss, rig.runner._loaded = {}, False  # a restart
+        rig.runner._load_persisted(rig.db)
+        rig.runner._demote_one(rig.db, id, rig.clock() + 2 * day)
+        assert len(calls) == 1
         rig.runner._demote_one(rig.db, id, rig.clock() + 8 * day)  # a week on: asked again
         assert len(calls) == 2
     finally:
@@ -234,7 +241,11 @@ def test_a_par2_refusal_is_asked_again_as_soon_as_the_answer_may_differ(tmp_path
 
 @pytest.mark.parametrize("why", ["par2 not fetched: provider timeout", "par2 not fetched: unreachable",
                                  "no match, the post cannot be placed: no provider connection free", "switched off",
-                                 "par2 unreadable: bad packet"])
+                                 "par2 unreadable: bad packet",
+                                 # qualify's words when the rar set could not be read: a fault, not the set's layout
+                                 "no match, not a stored rar set: provider network",
+                                 "no match, not a stored rar set: no provider connection free",
+                                 "no match, not a stored rar set: article not on any provider"])
 def test_a_par2_refusal_that_says_nothing_of_the_file_is_not_remembered(tmp_path, monkeypatch, why):
     rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], {"hash": {
         "ok": False, "path": "full", "why": why}})

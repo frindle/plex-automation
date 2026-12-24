@@ -4970,8 +4970,14 @@ class Runner:
                      ", ".join(f"{k} {v}" for k, v in sorted(skipped.items())))
         todo = [r for r in todo if r["state"] == "offloading" or r["id"] in heads]
         # Largest first: a try costs about the same at any size, so the window's tries move the most
-        # bytes. A resume keeps its place at the front; equal sizes stay in the order above.
-        todo.sort(key=lambda r: (r["state"] != "offloading", -int(r.get("size") or 0)))
+        # bytes. By folder, in the order above inside it: a season's episodes share a pack's NZB, and
+        # the client keeps only the last 16 it paid a grab for. A resume keeps its place at the front.
+        big = collections.Counter()  # folder -> its largest file
+        for r in todo:
+            d = os.path.dirname(r["lib_path"])
+            big[d] = max(big[d], int(r.get("size") or 0))
+        todo.sort(key=lambda r: (r["state"] != "offloading", -big[os.path.dirname(r["lib_path"])],
+                                 os.path.dirname(r["lib_path"])))
         if not cfg.apply:
             used = n["bytes"] if n else 0
             for r in todo:
@@ -5743,10 +5749,12 @@ class Runner:
                     with self.mu:
                         self.restore_miss[str(id)] = now
                     self._kv_set_copy(db, "restore_miss", self.restore_miss)
-                # only a stable "no match" or "ambiguous" is the file's answer; a PAR2 not fetched or
-                # unreadable, a post that cannot be placed and a check switched off are tonight's trouble
-                if list(q.reasons) == ["par2_unproven"] and str((bad.get("hash") or {}).get("why") or "").startswith(
-                        ("ambiguous", "no match:", "no match, not a stored")):
+                # only an answer about the file and its NZB is remembered; a PAR2 not fetched or unreadable,
+                # a post that cannot be placed and a check switched off are tonight's trouble. So is a rar
+                # set no provider served: qualify words that "no match, not a stored rar set: provider ..."
+                why = str((bad.get("hash") or {}).get("why") or "")
+                if list(q.reasons) == ["par2_unproven"] and "provider" not in why and why.startswith(
+                        ("ambiguous", "no match:", "no match, not a stored", "par2 mismatch", "par2 not fetched: no par2")):
                     with self.mu:
                         self.par2_miss[str(id)] = [now, ls.st_size, ls.st_mtime_ns]
                     self._kv_set_copy(db, "par2_miss", self.par2_miss)

@@ -325,10 +325,24 @@ def test_demote_gb_cap_per_night(tmp_path, monkeypatch):
     assert len(w.ops("demote")) == 3
 
 
+def _in_folder(w, folder, name):
+    (w.tmp / "lib" / folder).mkdir(parents=True, exist_ok=True)
+    return str(w.tmp / "lib" / folder / name)
+
+
+def test_a_season_stays_together_the_one_with_the_largest_file_first(tmp_path, monkeypatch):
+    # its episodes share a pack's NZB and the client keeps 16: scattered by size, each episode pays the grab again
+    w = World(tmp_path, monkeypatch)
+    for i, (folder, size) in enumerate((("A", 2), ("B", 3), ("A", 4), ("B", 1), ("C", 5), ("A", 1))):
+        w.row(f"m{i}", i, w.movie(i, path=_in_folder(w, folder, f"m{i}.mkv")), "whole", size=size * GB)
+    w.run()
+    assert w.ops("demote") == ["m4", "m0", "m2", "m5", "m1", "m3"]
+
+
 def test_the_nights_demotes_go_largest_first_and_one_too_big_for_the_cap_stops_no_smaller_one(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, demote_bytes_per_night=int(4.5 * GB))
     for i, size in enumerate((1, 3, 2, 3)):
-        w.row(f"m{i}", i, w.movie(i), "whole", size=size * GB)
+        w.row(f"m{i}", i, w.movie(i, path=_in_folder(w, f"M{i}", "m.mkv")), "whole", size=size * GB)
     w.run()
     # the first 3 GB row goes; the other 3 GB row and the 2 GB row would pass the cap; the 1 GB row still fits
     assert w.ops("demote") == ["m1", "m0"]
@@ -337,7 +351,7 @@ def test_the_nights_demotes_go_largest_first_and_one_too_big_for_the_cap_stops_n
 
 def test_a_resumed_offload_still_goes_before_the_largest_row(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch)
-    w.row("big", 1, w.movie(1), "whole", size=9 * GB)
+    w.row("big", 1, w.movie(1, path=_in_folder(w, "Big", "m.mkv")), "whole", size=9 * GB)
     cut = w.movie(2)
     open(cut, "a").close()  # a kill before the link: the file is still there
     w.row("cut", 2, cut, "offloading")
