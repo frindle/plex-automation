@@ -4969,12 +4969,15 @@ class Runner:
             log.info("demotes skipped by the head rule: %s",
                      ", ".join(f"{k} {v}" for k, v in sorted(skipped.items())))
         todo = [r for r in todo if r["state"] == "offloading" or r["id"] in heads]
+        # Largest first: a try costs about the same at any size, so the window's tries move the most
+        # bytes. A resume keeps its place at the front; equal sizes stay in the order above.
+        todo.sort(key=lambda r: (r["state"] != "offloading", -int(r.get("size") or 0)))
         if not cfg.apply:
             used = n["bytes"] if n else 0
             for r in todo:
                 size = int(r.get("size") or 0)
                 if used + size > cfg.demote_bytes_per_night:
-                    break
+                    continue  # as the worker does: a smaller row behind it may still fit
                 used += size
                 log.info("plan: demote %s id=%s (idle, %d bytes, head %d%%)", self.disk[r["id"]],
                          r["id"], size, round(100 * heads.get(r["id"], 0)))
