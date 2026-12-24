@@ -400,6 +400,18 @@ def test_an_encoder_hung_after_its_last_frame_fails_the_encode_and_does_not_stal
         m4._run_pair(dec, enc, 1, {}, set(), 1, str(tmp_path / "err"))
 
 
+def test_a_decoder_is_ended_when_its_encoder_cannot_start(tmp_path, monkeypatch):
+    real, made = subprocess.Popen, []
+
+    def popen(cmd, **kw):
+        made.append(real(cmd, **kw))
+        return made[-1]
+    monkeypatch.setattr(m4.subprocess, "Popen", popen)
+    with pytest.raises(OSError):
+        m4._run_pair([sys.executable, "-c", "import time; time.sleep(60)"], [str(tmp_path / "no-encoder")], 1, {}, set(), 1, str(tmp_path / "err"))
+    assert len(made) == 1 and made[0].returncode is not None  # killed and waited for, not left running
+
+
 def test_a_hung_decode_or_gpu_encode_tool_fails_the_step_and_does_not_stall(tmp_path, monkeypatch):
     monkeypatch.setattr(m4, "RUN_S", 1)
     hang = [sys.executable, "-c", "import time; time.sleep(20)"]

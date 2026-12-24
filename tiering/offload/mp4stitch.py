@@ -1017,7 +1017,13 @@ def _run_pair(dec, enc, n, frozen, grey, bps, err_path, pick=None, soft=None, pr
     why = None
     with open(err_path, "wb") as err:
         d = subprocess.Popen(dec, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
-        e = subprocess.Popen(enc, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+        try:
+            e = subprocess.Popen(enc, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+        except OSError:  # no encoder reads the decoder's pipe: it is ended here, nothing after this would
+            d.kill()
+            d.wait()
+            d.stdout.close()
+            raise
         hung = threading.Event()
         # a decoder that stops writing or an encoder that stops reading blocks the relay for good: killed, the relay ends
         watch = threading.Timer(RUN_S, lambda: (hung.set(), d.kill(), e.kill()))
