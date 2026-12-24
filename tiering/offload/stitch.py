@@ -4489,6 +4489,9 @@ FRAME_LCM = 737280
 # samples ffmpeg's encoders and their decoders delay the sound by (7.1.6 on 48 and 44.1 kHz, measured by joining each
 # one's packets in under a track that states no delay): a stretch cut in mid-stream has no start to trim them from
 ENC_DELAY = {"ac3": 256, "eac3": 256, "aac": 1024, "dca": 512, "mp2": 481, "libmp3lame": 1105}
+# ffmpeg's options for a track encoded in blocks (a long gap). An MP3 frame's data may start in the frames before it, and
+# the first frames of a block pointed into the other encode's: each stands alone, as avaudio makes them
+BLOCK_OPTS = {"A_MPEG/L3": ["-reservoir", "0"]}
 
 
 def enc_rate(t) -> int:
@@ -6636,7 +6639,7 @@ def plan(a, rep, work):
                 if fixed_kbps(t):
                     bps = min(fixed_kbps(t), key=lambda k: abs(k * 1000 - bps)) * 1000
                 cmd += ["-b:a", str(int(bps))]
-            cmd += opts
+            cmd += opts + (BLOCK_OPTS.get(t["codec"], []) if long_gap else [])
         else:
             cmd += ["-map", "0:s:%d" % idx, "-vn", "-an", "-c:s", TEXT_SUBS[t["codec"]]]
         return cmd

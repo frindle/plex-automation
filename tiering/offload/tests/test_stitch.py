@@ -2235,6 +2235,19 @@ def test_the_truehd_units_around_a_block_join_are_one_encode_s_up_to_the_next_ma
     assert us[join][0] == b"1"  # the group is the encode's that made it first, whichever block that was
 
 
+def test_an_mp3_frame_of_a_block_takes_no_data_from_the_frames_before_it(tmp_path):
+    # the first frames of a long gap's block pointed into the bytes of the encode that made the block before
+    def back(*opts):  # each frame's main_data_begin: how many bytes before the frame its data starts
+        out = str(tmp_path / "a.mkv")
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "aevalsrc='sin(2765*t)*lt(mod(t,0.5),0.1)':s=48000:d=3", "-vn", "-c:a", "libmp3lame", "-b:a", "128000", *opts, out],
+                       check=True)
+        return [int.from_bytes(x[3][4:6], "big") >> 7 for x in st.read_stream(out)[1]]
+    assert any(back())
+    alone = back(*st.BLOCK_OPTS["A_MPEG/L3"])
+    assert len(alone) > 100 and not any(alone)
+
+
 def test_a_long_gap_refuses_a_donor_whose_audio_units_are_not_the_originals(tmp_path, monkeypatch):
     S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
     S.ahash = ({3: "A_AC3"}, [(5000, 3, 100000, -1, bytes(range(5)) * 20)])  # 20 units the donor's packets do not hold
