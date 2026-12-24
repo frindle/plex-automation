@@ -1214,8 +1214,9 @@ def _offload(db, row, stub_root, manifest_dir, tierfs_mount, apply, open_check,
         if not stat_mod.S_ISREG(lst.st_mode):
             return Result(False, state, step, "L is not a regular file at link step")
         if (lst.st_dev, lst.st_ino) != orig:
+            # nothing is linked yet (a stub of the old inode keeps the row failed): the file at L is whole
             return _abort_offload(db, id, "L is not the inode that was recorded", lib, stub,
-                                  manifest_dir, step)
+                                  manifest_dir, step, to_whole=True)
         if os.path.lexists(stub):
             if not _same_inode(os.lstat(stub), lst):
                 _fail(db, id, "stub path exists and is a different file")
@@ -1427,7 +1428,7 @@ def _settle_offload_tmp(db, cur, lib, stub, tmp, manifest_dir, step):
     if os.path.islink(tmp):
         os.unlink(tmp)
     return _abort_offload(db, id, "L was replaced or modified during the swap; swap undone",
-                          lib, stub, manifest_dir, step)
+                          lib, stub, manifest_dir, step, to_whole=True)  # whole only for an edit: an import keeps the stub
 
 
 def _check_fresh(cur, lib, stub_root, manifest_dir) -> str:
