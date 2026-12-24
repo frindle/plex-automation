@@ -734,6 +734,9 @@ class _Punched:
         self.f.close()
 
 
+INDEX_MAX = 256 << 20  # far above any real SeekHead, Info, Tracks or Cues (a cue for every frame of three tracks is about 10 MiB)
+
+
 class MkvLayout:
     """Matroska container layer: header, tracks, cues, cluster reading, cluster packing."""
 
@@ -804,10 +807,19 @@ class MkvLayout:
                 return
             pos += p + size
 
+    def _fit(self, ps, n):
+        """the payload size of an index element that is read whole (SeekHead, Info, Tracks, Cues), never past the
+        segment: a damaged or unknown size must not read the rest of the file into memory"""
+        n = max(0, self.end - ps if n is None else min(n, self.end - ps))
+        if n > INDEX_MAX:
+            raise Unsupported("an index element of %d bytes" % n)
+        return n
+
     def _load(self):
         found, seek, damaged = {}, {}, False
         for eid, hs, ps, size in self.level1():
             if eid == SEEKHEAD:
+                size = self._fit(ps, size)
                 for e, a, b in children(self._read(ps, size)):
                     if e == SEEK:
                         buf = self._read(ps, size)
@@ -832,6 +844,7 @@ class MkvLayout:
                 _, p = read_id(h, 0)
                 size, p = read_size(h, p)
                 found[eid] = (seek[eid] + p, size)
+        found = {eid: (ps, self._fit(ps, n)) for eid, (ps, n) in found.items()}
         if INFO in found:
             ps, n = found[INFO]
             buf = self._read(ps, n)

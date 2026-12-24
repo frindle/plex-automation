@@ -170,6 +170,21 @@ def _expect_cues(m, seg0, rel):
     return m.vcues() == [(i * 2000, seg0 + r) for i, r in enumerate(rel)]
 
 
+def test_a_damaged_index_size_never_reads_the_rest_of_the_file_into_memory(tmp_path, monkeypatch):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    with open(p, "r+b") as f:  # the Cues say they run on for an unknown size
+        f.seek(f.read().rindex(st.enc_id(st.CUES)) + 4)
+        f.write(b"\xff")
+    reads, real = [], st.MkvLayout._read
+    monkeypatch.setattr(st.MkvLayout, "_read", lambda self, pos, n: reads.append(n) or real(self, pos, n))
+    assert _expect_cues(st.MkvLayout(p), seg0, rel)  # read to the end of the segment
+    assert all(n is not None and n <= os.path.getsize(p) for n in reads)
+    monkeypatch.setattr(st, "INDEX_MAX", 8)
+    with pytest.raises(st.Unsupported, match="index element"):
+        st.MkvLayout(p)
+
+
 def _bad_seek(data, eid, pos):
     """the SeekHead entry of eid pointing at pos"""
     key = st.element(st.SEEKID, st.enc_id(eid)) + st.enc_id(st.SEEKPOS) + b"\x84"
