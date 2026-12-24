@@ -3680,9 +3680,10 @@ def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, 
     down = "aformat=sample_fmts=%s:channel_layouts=%s" % ("s32" if int_enc else "fltp", _AC_LAYOUT[och]) \
         if dch > och and och in _AC_LAYOUT else None
     g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes, pre, post)
-    # an integer encode runs that downmix first, so it is what was measured whatever its own graph does (the framed MP2 graph
-    # downmixes in float) and the limiter sees the downmixed sound: the scaled sum cannot clip
-    af = ",".join(x for x in (down if int_enc else None, donor_filter(och, dch, g)) if x) or None
+    # the encode runs that downmix first, so it is what was measured whatever its own graph does (the framed MP2 graph downmixes
+    # in float; the MP3, Opus and HE-AAC encodes keep the integers of a FLAC or PCM donor) and the limiter sees the
+    # downmixed sound: the scaled sum cannot clip
+    af = ",".join(x for x in (down, donor_filter(och, dch, g)) if x) or None
     return af, {"gain_db": round(g, 2), "upmix": "%d->%d centre fill" % (dch, och) if pan else None,
                 "took_s": round(time.monotonic() - t0, 2)}
 
