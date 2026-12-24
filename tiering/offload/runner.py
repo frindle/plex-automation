@@ -1853,7 +1853,10 @@ class Runner:
         puts it back, or None when it cannot be done."""
         if not self._l_is_symlink_ours(row):
             return None
-        path = self._find_disk(row)[0]
+        found = self._find_disk(row)
+        if len(found) != 1:  # L went since the check: nothing to take away (and no IndexError for the callers)
+            return None
+        path = found[0]
         try:
             target = os.readlink(path)
             os.unlink(path)
@@ -2872,11 +2875,10 @@ class Runner:
                     continue
                 if self._someone_watching(row, now):
                     continue  # a player has it: L stays, the next poll tries again
-                path = self._find_disk(row)[0]
-                try:
-                    target = os.readlink(path)
-                except OSError:
+                link = self._l_link(row)
+                if link is None:  # L went while this poll decided: the put-backs below still run
                     continue
+                path, target = link
                 # the record is written (and read back) BEFORE the unlink: a crash in between
                 # leaves a record whose path still exists (dropped next pass), never a missing L
                 # nobody knows about; a write that failed means L is not touched at all
