@@ -321,3 +321,37 @@ def test_a_name_swap_between_two_tracked_rows_frees_no_stub(w, monkeypatch):
     w2.run()
     assert sorted(a["id"] for a in alerts(w2) if a["kind"] == "l_shuffle") == ["a", "b"]
     assert all(w.state.rows[id]["state"] == "offloaded" for id in ("a", "b"))
+
+
+def test_a_row_whose_link_was_renamed_with_a_file_at_its_old_name_is_not_replaced(w):
+    # a renumber: the row's own link now has another name in the folder and a whole file took the
+    # old one. The stub still plays through that link: the row is not failed as "L replaced" (the
+    # orphan cleanup would free the stub and leave a dangling link); lib_path follows the link
+    w.state.by_path = lambda db, p: next((dict(r) for r in w.state.rows.values() if r["lib_path"] == p), None)
+    w.state.note_only_follow = lambda db, old, new: None
+    lib = w.movie(1)
+    stub = str(w.tmp / "a.mkv")
+    with open(stub, "wb") as f:
+        f.write(b"x" * 100)
+    man = w.tmp / "a.json"
+    man.write_text(json.dumps({"id": "a", "stub_path": stub}))
+    w.row("a", 1, lib, "offloaded", stub_path=stub)
+    moved = os.path.join(os.path.dirname(lib), "renamed.mkv")
+    os.rename(lib, moved)
+    with open(lib, "w") as f:
+        f.write("another file")
+    w.run()
+    w.clock.t += 8 * DAY  # past the orphan grace
+    w.run()
+    row = w.state.rows["a"]
+    assert row["state"] == "offloaded" and row["lib_path"] == moved
+    assert os.path.exists(stub) and os.path.exists(man) and os.readlink(moved) == "/tfs/a.mkv"
+    assert events(w) == [] and orphan_alerts(w) == []
+
+
+def test_a_replaced_row_whose_link_has_another_name_in_the_folder_keeps_its_stub(w):
+    # a row failed as "L replaced" before its link was found under another name: the stub stays
+    lib, stub, man = make_orphan(w, "o1", 1)
+    os.symlink("/tfs/o1.mkv", os.path.join(os.path.dirname(lib), "renamed.mkv"))
+    w.run()
+    kept(w, "o1", lib, stub, man)
