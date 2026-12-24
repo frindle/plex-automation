@@ -1797,11 +1797,12 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             if (res := bad_nzb(nzb_bytes)) is not None:
                 return res
             # a stored NZB gets our own STAT before AltMount too: an upload gone from the
-            # primary is not sent (step 4 would refuse it anyway, after the import and the read)
-            if (gone := missing_twice(nzb_bytes)) is not None:
-                return fail("stat_primary", "missing_segments_primary", before_import=True,
-                            total=gone["total"], missing=gone["missing"])
-        else:
+            # primary is not sent (step 4 would refuse it anyway, after the import and the read).
+            # It is struck by content and another upload is searched below, as for a row with no
+            # NZB: the row answered missing_segments_primary every night for ever on its old one
+            if gone_nzb(nzb_bytes, None):
+                nzb_bytes = None
+        if nzb_bytes is None:
             fails = 0
             items = 0  # candidates that failed as items: no NZB behind the listing
             capped = False  # MAX_GRABS NZBs fetched and struck, with listings still untried

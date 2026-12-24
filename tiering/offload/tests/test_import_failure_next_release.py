@@ -454,9 +454,20 @@ def test_a_stored_nzb_gone_from_the_primary_is_never_sent(world, tmp_path):
     path = nz.archive_nzb(world.nzb, str(tmp_path / "old"), REL)
     articles_gone(world, "s")
     r = run_keeping_strikes(world, tmp_path, row={**world.row, "nzb_path": path})
-    assert r.reasons == ["missing_segments_primary"] and world.am.uploads == []
-    assert r.steps["stat_primary"]["before_import"] is True
-    assert r.steps["stat_primary"]["missing"] == len(IDS)
+    # struck by content, so the listing of the same upload is passed over; nothing else is listed
+    assert r.reasons == ["no_exact_nzb"] and world.am.uploads == []
+    assert r.steps["nzb"]["struck_why"] == ["missing_segments_primary"]
+
+
+def test_a_stored_nzb_gone_from_the_primary_gives_way_to_another_upload(world, tmp_path):
+    """A row kept the NZB of an earlier offload and that upload lost its articles since: it answered
+    missing_segments_primary every night and never looked for the other upload of the release."""
+    path = nz.archive_nzb(world.nzb, str(tmp_path / "old"), REL)
+    another_upload(world, "exact2", "two")
+    articles_gone(world, "s")
+    r = run_keeping_strikes(world, tmp_path, row={**world.row, "nzb_path": path})
+    assert len(world.am.uploads) == 1 and r.steps["import"]["ok"] is True
+    assert r.steps["nzb"]["reused"] is False and r.fields["nzb_path"] != path
 
 
 def test_missing_first_candidate_goes_to_the_next_without_importing_it(world, tmp_path):
