@@ -103,6 +103,26 @@ def test_sonarr_with_several_instances_acts_on_the_right_one():
         s2.close()
 
 
+def test_a_tracked_item_keeps_its_arr_instance_when_the_url_list_changes():
+    # the tracked entry lives for days: after a restart with another radarr in front, index 0 is
+    # another instance, and its movie of the same id is another title that has a file
+    mine = FakeArr(movies=[movie()])
+    other = FakeArr(movies=[dict(movie(path="/share/Movies/Other/Other.mkv"), imdbId="tt9", monitored=False)])
+    try:
+        w = W(arrs_for(mine))
+        w.process(LOST_A)
+        w.rd.arrs = arrs_for(other, mine)
+        w.process([], now=NOW + 4 * DAY)
+        assert "redownload_done" not in w.kinds() and "a" in w.kv["redownloads"]
+        assert other.puts == [] and other.commands == [] and len(mine.commands) == 2
+        w.rd.arrs = arrs_for(other)  # its instance is configured no more: asked again later
+        w.process([], now=NOW + 5 * DAY)
+        assert "redownload_done" not in w.kinds() and "a" in w.kv["redownloads"]
+    finally:
+        mine.close()
+        other.close()
+
+
 def test_arr_path_map_is_used():
     a = FakeArr(movies=[movie(path="/movies/Film (2020)/Film.mkv")])
     try:
