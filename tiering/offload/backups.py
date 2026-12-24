@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 
 KEY = "backups:"
 NEXT = "backups_next:"  # per row: no top-up search before this time
+TRIED = "backups_tried:"  # per row: when its proof last could not be answered
 MAX_BACKUPS = 3
 DEAD_MAX = 8
 # A night's top-up takes at most FILL_SHARE of a day's grabs and searches (the indexers' configured
@@ -303,7 +304,10 @@ def par2_ruled_out(db, row, read_nzb, now=None, s=st) -> bool:
 def prove_some(db, rows, prove, stop=None, s=st, now=None) -> int:
     """Prove up to PROVE_FILES backups of these rows: the first entry that is unproven (or failed
     long ago), rows with no proven backup first. `prove(row, path)` -> {"ok", "why", "durable",
-    "facts", "spots"} (substitute.prove_backup). Returns how many were proven."""
+    "facts", "spots"} (substitute.prove_backup). A proof that could not be answered leaves no verdict,
+    only the time of the try (kv TRIED): for PROVE_RETRY_S the row goes after every other one, so a row
+    that can never be answered is tried when a slot is free and does not hold the front. Returns how
+    many were proven."""
     now = time.time() if now is None else now
     todo = []
     for r in rows:
@@ -314,17 +318,22 @@ def prove_some(db, rows, prove, stop=None, s=st, now=None) -> int:
         pend = [e for e in es if not e.get("proven")
                 or (not e["proven"].get("ok") and now - float(e["proven"].get("ts") or 0) >= PROVE_RETRY_S)]
         if pend:
-            todo.append((any((e.get("proven") or {}).get("ok") for e in es), str(row["id"]), row, pend[0]["nzb"]))
-    todo.sort(key=lambda t: t[:2])
+            tried = float(s.kv_get(db, TRIED + str(row["id"])) or 0)
+            todo.append((tried > 0 and now - tried < PROVE_RETRY_S, any((e.get("proven") or {}).get("ok") for e in es), tried,
+                         str(row["id"]), row, pend[0]["nzb"]))
+    todo.sort(key=lambda t: t[:4])
     n = 0
-    for _, _, row, path in todo[:PROVE_FILES]:
+    for _, _, tried, _, row, path in todo[:PROVE_FILES]:
         if stop is not None and stop():
             break
         try:
             res = prove(row, path)
-        except Exception as e:  # noqa: BLE001  # a fault is no verdict: tried again next night
+        except Exception as e:  # noqa: BLE001  # a fault is no verdict: tried again, after the rows not tried yet
             log.warning("backup proof %s: %s", str(row["id"])[:8], type(e).__name__)
+            s.kv_set(db, TRIED + str(row["id"]), now)
             continue
+        if tried:
+            s.kv_del(db, TRIED + str(row["id"]))
         set_proof(db, row, path, res, s, now)
         n += 1
     return n

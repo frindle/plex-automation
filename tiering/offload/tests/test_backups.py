@@ -103,6 +103,36 @@ def test_a_failed_proof_moves_the_entry_down_or_out_and_never_blocks_a_rebuild(t
         assert w.sub.choose(w.db, row, d, True)["path"] == "plan.nzb"
 
 
+def test_a_row_whose_proof_cannot_be_answered_does_not_hold_the_front_every_night(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    ids = [w.row["id"]] + [f"bbbbbbbbbbbbbbb{n}" for n in range(bk.PROVE_FILES)]
+    for id in ids[1:]:
+        w.st.upsert(w.db, {"id": id, "lib_path": w.lib + id, "stub_path": w.row["stub_path"] + id,
+                           "state": "offloaded", "size": 1000, "nzb_path": "own.nzb", "nzb_path2": "plan.nzb",
+                           "release_name": "Movie", "title": "Movie", "year": 2000, "kind": "movie"})
+    rows = [w.st.get(w.db, id) for id in ids]
+    seen = []
+
+    def prove(row, path):
+        seen.append(row["id"])
+        if row["id"] != ids[-1]:
+            raise OSError("cannot be asked")  # tonight and every night
+        return {"ok": True}
+    assert bk.prove_some(w.db, rows, prove, now=1000.0) == 0
+    assert seen == ids[:3]
+    assert bk.prove_some(w.db, rows, prove, now=1000.0 + 86400) == 1
+    assert seen[3:] == [ids[3], *ids[:2]]  # the row not tried yet first; the others are still tried, in turn
+    assert bk.prove_some(w.db, rows, prove, now=1000.0 + 2 * 86400) == 0
+    assert seen[6:] == [ids[2], *ids[:2]]  # the oldest try first
+    assert [e.get("proven") for e in bk.load(w.db, rows[0])] == [None]  # a fault is no verdict
+    assert w.st.kv_get(w.db, bk.TRIED + ids[3]) is None  # the row that was answered keeps no mark
+    bk.add(w.db, rows[3], [bk.new_entry("plan2.nzb", b"q1,q2")])  # a second backup for the row that has a proven one
+    seen.clear()
+    assert bk.prove_some(w.db, rows, prove, now=1000.0 + 2 * 86400 + bk.PROVE_RETRY_S) == 0
+    assert seen == ids[:3]  # after the pause the rows with no proven backup go first again
+
+
 def test_prove_some_takes_a_few_rows_unproven_first_and_stops_with_the_runner(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch)
     from offload import backups as bk
