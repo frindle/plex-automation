@@ -1207,14 +1207,15 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
     def fill_marker(db, id, terminal, offset=0, recheck=None):
         return ops.sync_fill_failed(db, cfg.manifests, id, terminal, offset, recheck)
 
-    def repair_exact(db, row, lib, tmp, want):
+    def repair_exact(db, row, lib, tmp, want, ranges=()):
         from . import repair as par2_repair
         arts = _Articles(reader, {row.get("remote_path"): row.get("nzb_path")}, int(row.get("size") or 0),
                          ops._read_restore_nzb)
         try:
             h = par2_repair.Hook(db, row["id"], row["nzb_path"], ops._read_restore_nzb,
                                  lambda: arts.usenet(row.get("remote_path")))
-            stats = h.restore(lib, int(row["size"]), ops.CHUNK_SIZE, tmp, want)
+            stats = ranges and h.restore_own(lib, ops.CHUNK_SIZE, tmp, want, ranges) \
+                or h.restore(lib, int(row["size"]), ops.CHUNK_SIZE, tmp, want)
             return (h, stats) if stats else None
         finally:
             arts.close()
@@ -4110,8 +4111,12 @@ class Runner:
                     < ls.st_size + ops.RESTORE_SPACE_MARGIN:
                 return False
             tmp = f"{lib}{ops.TMP_SUFFIX}-par2"
+            # the newest stitch: the file before it had `was`, so only its stretches differ from it
+            last = [e for e in self.state.events(db, id) if e["kind"] == "stitched"][-1:]
+            ranges = [(int(a), int(z)) for a, z in (last[0].get("detail") or {}).get("ranges") or []] \
+                if last and (last[0].get("detail") or {}).get("was") == was else []
             with self._grab(db, id):
-                got = d.repair_exact(db, row, lib, tmp, was)
+                got = d.repair_exact(db, row, lib, tmp, was, ranges)
                 if got is None:
                     return False
                 hook, stats = got

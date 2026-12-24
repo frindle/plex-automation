@@ -39,6 +39,7 @@ BYTES_SHARE = 0.10  # recovery data fetched stays under this share of the file
 TRIES = 3  # a try that ended on a Usenet error: this many in TRY_SPAN_S
 TRY_SPAN_S = 24 * 3600.0
 KEY = "par2_repair:"
+OWN = "own_articles:"  # its own tries: a failed read of the upload's articles never uses up the PAR2 way's
 _VOL = re.compile(r'\.vol(\d+)[+-](\d+)\.par2', re.I)
 
 
@@ -426,6 +427,52 @@ class Hook:
 
         return self._go(0, lambda u: restore_exact(u, self.raw, lib, size, chunk_size, tmp, want))
 
+    def restore_own(self, lib, chunk_size, tmp, want, ranges):
+        """Before `restore`, no recovery volumes needed: ``tmp`` = ``lib`` with the rebuilt ``ranges`` read again from the
+        upload's own articles (every article must be there: nothing is ever filled with zeros), checked against ``want``.
+        The stats ("lost" 0: the upload lost nothing, so `repaired` never strikes it), or None when not tried (the last tries
+        say no) or it failed (the outcome is kept in kv ``own_articles:<id>``, tries counted like the PAR2 way's)."""
+        try:
+            from .qualify import content_key  # lazy: qualify is heavy
+            key = content_key(self.read_nzb(self.nzb_path))
+            usenet = self.usenet()
+        except (OSError, EOFError, ValueError, TypeError):
+            return None
+        old, now = st.kv_get(self.db, OWN + self.id), self.clock()
+        if usenet is None or not allowed(old, key, now):
+            return None
+        old = old or {}
+        fresh = old.get("key") != key or now - old.get("first", now) >= TRY_SPAN_S
+        rec = {"key": key, "final": False, "ts": now, "n": 1 if fresh else old.get("n", 0) + 1,
+               "first": now if fresh else old.get("first", now)}
+        st.kv_set(self.db, OWN + self.id, {**rec, "outcome": "running"})  # counted at once: a crash mid-try is a try
+        fd = os.open(lib, os.O_RDONLY)
+        try:
+            def fill(o, n):
+                b = bytearray(os.pread(fd, n, o))
+                for a, z in ranges:
+                    x, y = max(a, o), min(z, o + n)
+                    if x < y:
+                        b[x - o:y - o] = usenet.read(x, y - x)
+                return bytes(b)
+            build_exact(lib, {}, tmp, chunk_size, want, fill)
+        except (ur.ArticleMissing, ur.Permanent):
+            out = "article_missing"
+        except ur.CannotTell:  # a provider that cannot say is no loss
+            out = "usenet"
+        except RepairFailed as e:
+            out = e.reason
+        except OSError:
+            out = "local"
+        else:
+            st.kv_set(self.db, OWN + self.id, {**rec, "outcome": "whole", "final": True})
+            return {"lost": 0, "blocks": 0, "chunks": 0, "bytes": sum(z - a for a, z in ranges)}
+        finally:
+            os.close(fd)
+        st.kv_set(self.db, OWN + self.id, {**rec, "outcome": out})
+        log.info("%s: the upload's own articles do not rebuild it: %s", self.id, out)
+        return None
+
     def _go(self, n, fn):
         st.log_event(self.db, self.id, "parity_repair_started", {"chunks": n, "capacity": self.cap})
         self._done("running", False)  # counted at once: a crash mid-try is a try
@@ -448,7 +495,7 @@ class Hook:
             note = {"test": True, "strike": "skipped: test row"}
             log.warning("%s: test row repaired from PAR2: its upload is not struck", self.id)
         else:
-            old = load_state(self.db, self.id)
+            old = load_state(self.db, self.id) or {}  # none after an own-articles rebuild: no PAR2 try was made
             # nothing was lost (the articles read back after all): the upload is healthy and is never struck
             st.kv_set(self.db, KEY + self.id, {**old, "outcome": "repaired" if stats["lost"] else "intact",
                                                "final": True, "struck": False,
