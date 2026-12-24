@@ -683,3 +683,34 @@ def test_night_file_env_keeps_a_one_shot_pass_off_the_default_file(w, monkeypatc
     assert os.path.exists(other) and not os.path.exists(default)
     monkeypatch.delenv("TIERING_NIGHT_FILE")
     assert w.runner._night_file() == default
+
+
+def test_a_bad_chunk_before_the_punch_that_starts_no_worker_leaves_no_id_running(tmp_path, monkeypatch):
+    # the event log write fails (a busy database) after the id was marked as a running promote: with
+    # no worker to take it out again the id would block its promotes, its demote and its marker until
+    # a restart. The mark is undone and the event waits for the next pass.
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(json.dumps({"ts": NIGHT + 1, "id": "x", "ev": "bad_chunk", "offset": 8}) + "\n")
+    w = World(tmp_path, monkeypatch, events=str(ev))
+    w.row("x", 1, w.movie(1), "offloading", step=1)
+
+    def log_event(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+    w.state.log_event = log_event
+    with pytest.raises(sqlite3.OperationalError):
+        w.runner._bad_chunks(w.runner.db(), NIGHT + 2)
+    assert "x" not in w.runner.promote_running and "x" not in w.runner.promote_started
+    assert w.runner.pending_bad["x"]["held"] is True
+
+
+def test_a_want_whose_worker_cannot_start_leaves_no_id_running(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.row("x", 1, w.movie(1), "offloaded")
+
+    def spawn(fn):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(w.runner, "_spawn", spawn)
+    with pytest.raises(RuntimeError):
+        w.runner._want({"id": "x", "ev": "want", "ts": w.clock(), "offset": 8})
+    assert "x" not in w.runner.promote_running and "x" not in w.runner.promote_started
+    assert "x" not in w.runner.want_last, "the next want of the waiting player tries at once"

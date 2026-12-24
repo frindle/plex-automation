@@ -4038,7 +4038,11 @@ class Runner:
             finally:
                 self._release(id)
         self._hold(id)  # from now: a player waiting on the row waits for the switch, not a marker
-        self._spawn(run)
+        try:
+            self._spawn(run)
+        except BaseException:  # no thread: nothing would ever end the hold
+            self._release(id)
+            raise
 
     def _has_restore_path(self, db, id) -> bool:
         row = self.state.get(db, id)
@@ -4336,8 +4340,15 @@ class Runner:
                 self.promote_started[id] = now
         if check:
             self._spawn(lambda: self._mark_check(id))
-        else:
+            return
+        try:
             self._spawn(lambda: self._want_worker(id))
+        except BaseException:  # no thread: nothing would ever take the id out again
+            with self.mu:
+                self.promote_running.discard(id)
+                self.promote_started.pop(id, None)
+                self.want_last.pop(id, None)  # the player still waits: its next want tries at once
+            raise
 
     def _is_watched(self, id, now=None) -> bool:
         """Someone is watching this file (call with self.mu held or not: a dict read)."""
@@ -4555,8 +4566,18 @@ class Runner:
                 return
             self.promote_running.add(id)
             self.promote_started[id] = self.clock()
-        self.state.log_event(self.db(), id, "bad_chunk_before_punch", {"offset": ev.get("offset")})
-        self._spawn(lambda: self._stub_back_worker(id))
+        try:
+            self.state.log_event(self.db(), id, "bad_chunk_before_punch", {"offset": ev.get("offset")})
+            self._spawn(lambda: self._stub_back_worker(id))
+        except BaseException:
+            # no worker runs: an id left "running" stops its promotes, its demote and its marker until
+            # a restart. The event is kept for the next pass.
+            with self.mu:
+                self.promote_running.discard(id)
+                self.promote_started.pop(id, None)
+            ev["held"] = True
+            self.pending_bad[id] = ev
+            raise
 
     def _stub_back_worker(self, id):
         try:
