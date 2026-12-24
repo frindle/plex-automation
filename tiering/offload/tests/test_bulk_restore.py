@@ -897,10 +897,10 @@ def test_a_plex_only_failure_says_which_side_failed(lib):
 
 # ------------------------------------------------------------------ the direct reader (front end dead)
 
-def _direct(tmp_path, monkeypatch, err=None, corrupt_at=None):
+def _direct(tmp_path, monkeypatch, err=None, corrupt_at=None, errs=1 << 30):
     """An offloaded row and the real wiring with the direct reader selected. The provider is
-    faked where the reader meets it (usenet_read.UsenetFile): `err` is what a read raises,
-    `corrupt_at` a wrong byte it returns."""
+    faked where the reader meets it (usenet_read.UsenetFile): `err` is what the
+    first `errs` reads raise, `corrupt_at` a wrong byte it returns."""
     from tiering.offload import runner
     from tiering.offload import usenet_read as ur
     monkeypatch.setattr(ops, "_sleep", lambda s: None)
@@ -911,16 +911,17 @@ def _direct(tmp_path, monkeypatch, err=None, corrupt_at=None):
     nzb = tmp_path / "m.nzb"
     nzb.write_bytes(b"<nzb/>")
     assert st.update_if(e.db, ID, "offloaded", nzb_path=str(nzb))
-    made = []
+    made, asked = [], []
 
     class File(FakeReader):
         def __init__(self, raw, cfg, size, conn_factory=None, alts=()):
             super().__init__(e.data, corrupt_at=corrupt_at)
-            self.args, self.closed = (raw, cfg.host, size, len(alts)), False
+            self.args, self.closed, self.failed = (raw, cfg.host, size, len(alts)), False, None
             made.append(self)
 
         def read(self, off, n):
-            if err is not None:
+            if err is not None and len(asked) < errs:
+                asked.append(off)
                 raise err
             return self.read_range(None, off, n)
 
@@ -967,6 +968,27 @@ def test_an_upload_the_direct_reader_cannot_read_is_refused_before_its_promote(t
     assert made[0].closed
 
 
+@pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
+def test_a_promote_cut_short_by_the_dead_front_end_is_refused_too(tmp_path, monkeypatch):
+    """Promoting rows come first: three packed ones would end every direct call on read errors."""
+    from tiering.offload import usenet_read as ur
+    e, go, made = _direct(tmp_path, monkeypatch, err=ur.Permanent("compressed"))
+    assert st.update_if(e.db, ID, "offloaded", state="promoting", step=0)
+    s = go()
+    assert s["failed"] == 1 and s["deferred"] == 0, s
+    assert "promote_read_error" not in {ev["kind"] for ev in st.events(e.db, ID)}
+
+
+@pytest.mark.skipif(not _punch_supported(), reason="no PUNCH_HOLE")
+def test_the_promote_waits_out_an_outage_of_the_providers(tmp_path, monkeypatch):
+    from tiering.offload import usenet_read as ur
+    e, go, made = _direct(tmp_path, monkeypatch, err=ur.ProviderDown("provider network"), errs=3)
+    monkeypatch.setenv("TIERING_PROMOTE_RETRY_S", "600")
+    s = go()
+    assert s["restored"] == 1 and s["failed"] == 0, s
+    assert "bulk_restore_failed" not in {ev["kind"] for ev in st.events(e.db, ID)}
+
+
 def test_the_front_end_stays_the_reader_unless_the_direct_one_is_selected(tmp_path, monkeypatch, caplog):
     from tiering.offload import altmount, runner
     monkeypatch.delenv("TIERFS_REMOTE_BASE", raising=False)
@@ -978,6 +1000,9 @@ def test_the_front_end_stays_the_reader_unless_the_direct_one_is_selected(tmp_pa
         assert br.main(["--apply"], env_for(tmp_path)) == 2
     assert "TIERFS_REMOTE_BASE is not set" in caplog.text
     caplog.clear()
-    with caplog.at_level("ERROR"):  # selected: the front end's address is not asked for
-        assert br.main(["--apply"], env_for(tmp_path, **{br.DIRECT_ENV: "1"})) == 2
-    assert "TIERFS_REMOTE_BASE" not in caplog.text and "no state database" in caplog.text
+    direct = env_for(tmp_path, **{br.DIRECT_ENV: "1"})
+    with caplog.at_level("ERROR"):  # selected: the front end's address is not asked for, a provider is
+        assert br.main(["--apply"], direct) == 2
+        assert "TIERFS_REMOTE_BASE" not in caplog.text and "needs a provider" in caplog.text
+        assert br.main(["--apply"], {**direct, "NNTP_PRIMARY_HOST": "news.invalid"}) == 2
+    assert "no state database" in caplog.text

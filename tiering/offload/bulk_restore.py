@@ -263,7 +263,7 @@ def restore(db, st, opts: Opts, *, promote, resolve, hash_file, notify, counter=
                 s["deferred"] += 1  # the disk would end below the drill's floor
                 s["low_disk"] += 1
                 continue
-        if precheck is not None and row["state"] == "offloaded":
+        if precheck is not None and (row["state"] == "offloaded" or not row.get("step")):  # not filled yet
             try:
                 why = precheck(row)
             except Exception as e:  # noqa: BLE001
@@ -619,6 +619,9 @@ def main(args, env=None, deps=None) -> int:
         if (opts.apply and e.get(DIRECT_ENV) != "1" or opts.verify_only) and not e.get("TIERFS_REMOTE_BASE"):
             log.error("bulk-restore: TIERFS_REMOTE_BASE is not set")
             return 2
+        if opts.apply and e.get(DIRECT_ENV) == "1" and not _providers(e):  # else every row is refused, one by one
+            log.error("bulk-restore: %s=1 needs a provider (NNTP_PRIMARY_*)", DIRECT_ENV)
+            return 2
         if not os.path.exists(cfg.db):  # nothing to look at; never create a database here
             log.error("bulk-restore: no state database")
             return 2
@@ -674,13 +677,18 @@ def _wire_plan(cfg) -> dict:
     return {"counter": bgreads.ReadCounter(cfg.db, cfg.max_bg_reads)}
 
 
+def _providers(e) -> list:
+    from . import nntp_stat
+    return [pc for pc in (nntp_stat.ProviderCfg.from_env(n, e) for n in ("primary", "secondary")) if pc]
+
+
 def _wire_restore(cfg, e) -> dict:
     import shutil
-    from . import altmount, bgreads, nntp_stat, ops, usenet_read
+    from . import altmount, bgreads, ops, usenet_read
     from . import notify as notify_mod
     direct = e.get(DIRECT_ENV) == "1"
     reader = None if direct else altmount.WebDavReader()
-    cfgs = [pc for pc in (nntp_stat.ProviderCfg.from_env(n, e) for n in ("primary", "secondary")) if pc]
+    cfgs = _providers(e)
     made = {}  # row id -> its direct reader, from the precheck to the end of its promote
 
     def reader_for(row):
@@ -723,6 +731,8 @@ def _wire_restore(cfg, e) -> dict:
         if direct:  # a packed upload is refused here: a promote would count read errors against the row
             try:
                 reader_for(row).read_range(row["remote_path"], row["head_len"], 1)
+            except usenet_read.ProviderDown:
+                pass  # an outage says nothing about the upload, and the promote waits it out
             except usenet_read.CannotTell as ex:
                 drop(row)
                 return f"the direct reader cannot read this upload: {ex}"
