@@ -832,3 +832,53 @@ def test_the_direct_reader_cannot_tell_for_a_packed_upload_a_lost_nzb_or_no_prov
         with pytest.raises(ur.CannotTell):
             r.read_range("/r/p.mkv", 0, 10)
         r.close()
+
+
+def test_the_direct_reader_asks_again_once_the_providers_are_back(srv, tmp_path):
+    """A UsenetFile that found every provider down stays failed for good; a promote retries for minutes."""
+    from tiering.offload import ops
+    data, ids, down = os.urandom(9000), [f"o{i}@t" for i in range(3)], [True]
+    post(srv, data, ids)
+    nzb = tmp_path / "o.nzb"
+    nzb.write_bytes(nzb_of(("x.mkv", ids, 3000)))
+
+    def factory(cfg):
+        c = ur._Conn(cfg)
+        real = c.open
+
+        def op():
+            if down[0]:
+                raise ur.NntpUnavailable("network", "down")
+            real()
+        c.open = op
+        return c
+    r = ur.DirectReader({"/r/o.mkv": str(nzb)}, len(data), ops._read_restore_nzb, [srv.cfg()], factory)
+    try:
+        with pytest.raises(ur.ProviderDown):
+            r.read_range("/r/o.mkv", 0, 100)
+        down[0] = False
+        assert r.read_range("/r/o.mkv", 0, 9000) == data
+    finally:
+        r.close()
+
+
+def test_a_lost_article_reads_as_zeros_from_the_direct_reader_not_as_an_outage(srv, tmp_path):
+    from tiering.offload import ops
+    ids = [f"z{i}@t" for i in range(5)]
+    post(srv, RAR_DATA, ids)
+    plain, packed = tmp_path / "a.nzb", tmp_path / "b.nzb"
+    plain.write_bytes(nzb_of(("x.mkv", ids, 1000)))
+    raw = rar_set(srv, RAR_DATA, RAR_PIECES)
+    packed.write_bytes(raw)
+    last = sorted(ur.nzb_entries(raw))[-1][1]  # a later volume, its header gone too
+    for mid in (ids[3], *last):
+        del srv.bodies[mid]
+    r = ur.DirectReader({"/r/a.mkv": str(plain), "/r/b.mkv": str(packed)}, len(RAR_DATA),
+                        ops._read_restore_nzb, [srv.cfg()])
+    try:
+        for remote in ("/r/a.mkv", "/r/b.mkv"):
+            assert r.read_range(remote, 0, 500) == RAR_DATA[:500]
+            got = r.read_range(remote, 0, len(RAR_DATA))  # the chunk list then says: lost
+            assert len(got) == len(RAR_DATA) and got != RAR_DATA
+    finally:
+        r.close()

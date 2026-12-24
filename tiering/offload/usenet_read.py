@@ -53,6 +53,10 @@ class NoConnection(CannotTell):
     """No provider connection came free in time: busy, not a verdict, and not remembered."""
 
 
+class ProviderDown(CannotTell):
+    """The providers could not be asked: an outage, not a verdict on the upload."""
+
+
 class ArticleMissing(CannotTell):
     """An article of the range is not on the provider; the posted file itself was found."""
 
@@ -580,8 +584,7 @@ class UsenetFile:
         except NntpUnavailable as e:
             if self._all_down():
                 self._fail(f"provider {e.kind}")  # do not keep knocking tonight
-                raise CannotTell(f"provider {e.kind}") from None
-            raise CannotTell(f"provider {e.kind}") from None  # this article only: another provider serves the rest
+            raise ProviderDown(f"provider {e.kind}") from None  # not all down: this article only, another provider serves the rest
         except CannotTell as e:
             if self.ids is None and (self.vols is None or len(self.lay) < min(len(self.vols), 2)) \
                     and not isinstance(e, NoConnection):
@@ -698,7 +701,8 @@ class DirectReader:
     """ops.RemoteReader with no front end: ``read_range`` of a row's remote path is the posted file's
     bytes straight from the providers, so only what UsenetFile can prove (a plain post or a stored RAR
     set). ``nzbs``: {remote path: its NZB file}; ``read_nzb``: ops._read_restore_nzb; ``cfgs``: the
-    providers. Anything else raises CannotTell, which a promote counts as a read error."""
+    providers. An article on none of them reads as zeros, as from the front end: the chunk list then
+    says it is lost. Anything else raises CannotTell, which a promote counts as a read error."""
 
     def __init__(self, nzbs: dict, size: int, read_nzb, cfgs, conn_factory=_Conn):
         self.nzbs, self.size, self.read_nzb = nzbs, size, read_nzb
@@ -720,7 +724,15 @@ class DirectReader:
                     raise CannotTell("NZB unreadable") from None
                 f = self.files[remote_path] = UsenetFile(raw, self.cfgs[0], self.size, self.conn_factory,
                                                          alts=self.cfgs[1:])
-        return f.read(offset, length)
+        try:
+            return f.read(offset, length)
+        except ArticleMissing:
+            return bytes(length)
+        except ProviderDown:
+            with self.mu:  # a UsenetFile that found all down stays failed; the promote's next retry asks anew
+                if f.failed and self.files.get(remote_path) is f:
+                    del self.files[remote_path]
+            raise
 
     def close(self):
         with self.mu:
