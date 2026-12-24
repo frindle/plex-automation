@@ -359,6 +359,16 @@ def test_nal_types_tolerates_zero_padding_but_not_a_unit_running_past_its_sample
         m4._nal_types(lay(nal[:-2]), 0)
 
 
+def test_nal_types_reads_a_one_byte_h264_unit_but_not_a_one_byte_hevc_one():
+    def lay(codec, data):
+        return SimpleNamespace(tracks={0: {"codec": codec}}, vtrack=0, offs=[0], sizes=[len(data)], _read=lambda o, n: data[o:o + n])
+    nal = (6).to_bytes(4, "big") + b"\x65" + b"\x11" * 5
+    eos = (1).to_bytes(4, "big") + b"\x0a"  # H.264 end of sequence: a header byte and nothing else
+    assert m4._nal_types(lay(m4.AVC, nal + eos), 0) == [5, 10]
+    with pytest.raises(ValueError, match="runs past"):
+        m4._nal_types(lay(m4.HEVC, nal + eos), 0)
+
+
 def test_a_poc_type_2_encode_is_in_order_only_without_reordering(monkeypatch):
     # Quick Sync codes a no-B GOP with picture order count type 2 (no counts in the slice headers): output order is decode order
     monkeypatch.setattr(st, "h264_sps_info", lambda sps: {"poc_type": 2, "frame_mbs_only": 1})

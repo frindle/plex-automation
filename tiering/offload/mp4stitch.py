@@ -444,12 +444,12 @@ def _nal_types(m, i):
     """NAL unit types of video sample i, read header by header"""
     hevc = m.tracks[m.vtrack]["codec"] == HEVC
     out, p, end = [], m.offs[i], m.offs[i] + m.sizes[i]
-    while p + 6 <= end and len(out) < 64:
+    while p + 5 <= end and len(out) < 64:  # a one-byte H.264 unit (end of sequence or stream) is 5 bytes with its length
         h = m._read(p, 6)
         n = int.from_bytes(h[:4], "big")
         if out and not n and not m._read(p, end - p).strip(b"\0"):
             break  # zero padding after the last NAL unit
-        if n < 2 or p + 4 + n > end:
+        if n < (1 if not hevc else 2) or p + 4 + n > end:
             raise ValueError("a NAL unit runs past its sample")
         out.append((h[4] >> 1) & 63 if hevc else h[4] & 31)
         p += 4 + n
