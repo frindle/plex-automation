@@ -479,6 +479,22 @@ def test_missing_first_candidate_goes_to_the_next_without_importing_it(world, tm
     assert r.steps["nzb"]["missing_segments_primary"] == 1
 
 
+def test_a_bad_nzb_gives_way_to_the_next_listing_the_same_night(world, tmp_path):
+    """The qualify ended at a listing whose NZB has no byte counts: the good one beside it waited a night."""
+    world.nz.releases["exact"]["nzb"] = make_nzb(IDS, seg_bytes=0)
+    another_upload(world, "exact2", "two")
+    r = run_keeping_strikes(world, tmp_path)
+    assert world.nz.gets[:2] == ["exact", "exact2"]
+    assert len(world.am.uploads) == 1 and r.steps["import"]["ok"] is True
+    assert r.steps["nzb"]["nzb_bad"] == 1
+
+
+def test_a_bad_nzb_with_no_listing_after_it_is_still_nzb_bad(world, tmp_path):
+    world.nz.releases["exact"]["nzb"] = make_nzb(IDS, seg_bytes=0)
+    r = run_keeping_strikes(world, tmp_path)
+    assert r.reasons == ["nzb_bad"] and r.steps["nzb"]["why"] == "zero_size" and world.am.uploads == []
+
+
 def test_under_one_percent_missing_imports_and_step_4_refuses_it(world, tmp_path):
     """Under the strike line our STAT does not stop the import; step 4 still refuses an
     upload with any article missing on the primary (missing_segments_primary)."""

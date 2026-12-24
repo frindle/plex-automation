@@ -1822,6 +1822,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
             fails = 0
             items = 0  # candidates that failed as items: no NZB behind the listing
             capped = False  # MAX_GRABS NZBs fetched and struck, with listings still untried
+            bad = None  # the refusal of a listing bad_nzb struck, given when no listing after it is taken
             try:
                 found = searched()
             except IndexersUnavailable:
@@ -1904,8 +1905,10 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                             continue
                         nzb_bytes = sub
                     if (res := bad_nzb(nzb_bytes, rel)) is not None:  # the size check first
-                        note_attempt("reset")
-                        return res
+                        bad = res  # struck: the next listing gets its turn tonight, as below
+                        reject("nzb_bad")
+                        nzb_bytes = None
+                        continue
                     # a pack's checks are of the episode's files: struck for this episode only
                     if unusable_nzb(nzb_bytes, scoped(rel)):
                         nzb_bytes = None
@@ -1950,6 +1953,9 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                     # again). The next night the struck ones cost no grab and the rest get theirs
                     note_attempt("reset")
                     return fail("nzb", "nzb_unsure", why="grab_cap", grabs=grabs[0], **pw_info)
+                if bad is not None:
+                    note_attempt("reset")
+                    return bad
                 if via in ("loose", "pack") and not getattr(found, "partial", False) \
                         and not (via == "pack" and pack_partial):
                     # a complete search and no listing named like the release: without loose
