@@ -2353,6 +2353,23 @@ def test_balance_aux_passes_audio_back_through_a_run_of_tight_intervals():
     assert st.balance_aux(ivs, [list(a) for a in aux_by], kidx, N, 100, None) == 0
 
 
+@pytest.mark.parametrize("sizes", [(300_000, 3_500, 3_500), (300_000, 3_500, 3_500, 3_500)])
+def test_balance_aux_passes_audio_through_intervals_too_small_for_the_room_it_wants(sizes):
+    # black, near-silent seconds of 3.5 kB: under ROOM_WANT with no audio at all. The later ones' packets go
+    # through the ones before (the undo of a packet the neighbour had passed on raised ValueError: no build)
+    ivs, pos, n = [], 0, len(sizes)
+    for k, size in enumerate(sizes):
+        ivs.append(dict(t=k * 1000, end_t=(k + 1) * 1000, pos=pos, end_pos=pos + size))
+        pos += size
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(n)]
+    kidx, N = [24 * k for k in range(n)], 24 * n
+    assert st.ROOM_MIN <= st.room_bytes(ivs, 1, [], kidx, N, 100, None)[1] < st.ROOM_WANT
+    assert st.balance_aux(ivs, aux_by, kidx, N, 100, None)
+    assert all(st.room_bytes(ivs, i, aux_by[i], kidx, N, 100, None)[1] >= st.ROOM_MIN for i in range(1, n))
+    times = [x[1] for i in range(n) for x in sorted(aux_by[i], key=lambda z: z[1])]
+    assert times == sorted(times) and len(times) == 30 * n  # nothing lost, still in time order across intervals
+
+
 def test_balance_aux_leaves_intervals_with_room_alone():
     ivs = [dict(t=k * 1000, end_t=(k + 1) * 1000, pos=k * 100_000, end_pos=(k + 1) * 100_000) for k in range(3)]
     aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(3)]

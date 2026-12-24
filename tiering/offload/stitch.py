@@ -5697,7 +5697,9 @@ def balance_aux(ivs, aux_by, kidx, N, ps_est, pid, early_depth=8, fb=0):
                 return False
             aux_by[j].remove(x)
             aux_by[k].append(x)
-            if room(k) < ROOM_WANT and not free(k, early, depth - 1):
+            # a neighbour too small for ROOM_WANT even when empty passed x on with its own: x left j, the
+            # neighbour holds no more than before, so there is nothing to take back (and x is not there to take)
+            if room(k) < ROOM_WANT and not free(k, early, depth - 1) and x in aux_by[k]:
                 aux_by[k].remove(x)
                 aux_by[j].append(x)
                 return False
