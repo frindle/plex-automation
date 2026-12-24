@@ -229,6 +229,21 @@ def test_restored_row_with_nothing_at_l_is_kept(w):
     assert os.path.exists(stub) and os.path.exists(man)
 
 
+def test_restored_row_with_only_a_sidecar_of_its_name_is_kept(w):
+    # the restored file went away again and a picture and a subtitle with L's stem stayed: that is
+    # not media at L, so what is left of the exact copy stays
+    lib, stub, man = make_orphan(w, "o1", 1, age_days=8)
+    folder = os.path.dirname(lib)
+    os.unlink(lib)
+    stem = os.path.splitext(os.path.basename(lib))[0]
+    for name in (stem + "-thumb.jpg", stem + ".en.ass", stem + ".mkv.part"):
+        with open(os.path.join(folder, name), "w") as f:
+            f.write("not the film")
+    w.state.rows["o1"]["restore_note"] = "restored from the restore path"
+    w.run()
+    assert os.path.exists(stub) and os.path.exists(man)
+
+
 def _retired_by_a_substitute(w, id="o1", nid="n1", event=True, new_state="offloaded"):
     """What substitute.py leaves: the old row failed / restored with lib_path '<dir>/.dead-<id>-<name>',
     L is a tierfs link of the new row."""

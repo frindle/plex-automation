@@ -3259,7 +3259,9 @@ class Runner:
         if str(row.get("restore_note") or "").startswith("restored from the restore path"):
             # a restored row: the restore path's release took L's place, maybe under another name
             # in the same folder; a complete media file with L's stem there counts
-            stem = os.path.splitext(os.path.basename(row.get("lib_path") or ""))[0]
+            from .altmount import MEDIA_EXTS  # what the restore path picks its file by
+            stem, lext = os.path.splitext(os.path.basename(row.get("lib_path") or ""))
+            media = MEDIA_EXTS + ((lext.lower(),) if lext else ())  # a sidecar or a leftover is not media
             for disk in self._find_disk(row) or [d for d in self._disk_candidates(row)]:
                 folder = os.path.dirname(disk)
                 try:
@@ -3267,7 +3269,7 @@ class Runner:
                 except OSError:
                     continue
                 for n in names:
-                    if not stem or not n.startswith(stem) or n.endswith((".nfo", ".srt", ".txt")):
+                    if not stem or not n.startswith(stem) or not n.lower().endswith(media):
                         continue
                     try:
                         ls = os.lstat(os.path.join(folder, n))
