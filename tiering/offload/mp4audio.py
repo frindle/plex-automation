@@ -479,8 +479,8 @@ PCM_MIN = 256  # shortcut: a PCM track cut into samples of one frame (4 bytes) s
 def provable(info, sizes) -> bool:
     """whether the rebuild can make the samples of a track at their exact size (decided at offload, so it never falls to silence):
     HE-AAC needs fdkaac to work for the layout (punch() keeps the samples under its smallest frame local); E-AC-3 needs the
-    encoder to write a frame of each size (a few frames of silence at that bitrate show it); MP3/MP2 frame sizes the encoder
-    can hit; PCM whole frames"""
+    encoder to write a frame of each size (a few frames of silence at that bitrate show it); AC-3 one frame size (its one
+    encode is at one bit rate); MP3/MP2 frame sizes the encoder can hit; PCM whole frames"""
     if info["key"] == "heaac":
         return _he_floor(info["asc"], info["core"], info["rate"], info["ch"]) is not None
     if info["key"] == "mp3":  # every frame size one of the bit rates' sizes (with or without the padding byte)
@@ -489,6 +489,8 @@ def provable(info, sizes) -> bool:
         return bool(sizes) and av._mp2_fits(info["first"], list(sizes))
     if info["key"] == "pcm":  # whole PCM frames, and samples big enough to be worth a hash record each
         return bool(sizes) and all(z % info["fb"] == 0 and z >= PCM_MIN for z in sizes)
+    if info["key"] == "ac3":  # one frame size: a 44.1 kHz track's padding pattern or a second bit rate is missed by the one encode, and no silence fits
+        return len(set(sizes)) == 1
     if info["key"] != "eac3":
         return True
     ss = set(sizes)

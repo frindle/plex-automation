@@ -200,6 +200,8 @@ def test_eac3_probe_shows_which_sizes_the_encoder_can_write():
     info = dict(key="eac3", ch=6, rate=48000)
     assert ma.provable(info, [1536] * 100) and ma.provable(dict(info, key="ac3"), [3])
     assert not ma.provable(info, [1537]) and not ma.provable(info, [1536, 1538, 1540, 1542, 1544])  # odd size; too many sizes
+    # AC-3 at 44.1 kHz has two frame sizes a bit rate: the encoder's own pattern misses some, so the track stays local
+    assert not ma.provable(dict(info, key="ac3"), [1670, 1672, 1672]) and not ma.provable(dict(info, key="ac3"), [])
 
 
 def test_eac3_make_lands_every_frame_on_the_size_and_decodes(eac3_mka):
