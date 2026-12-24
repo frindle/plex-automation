@@ -3806,6 +3806,8 @@ def test_fine_offset_keeps_the_answer_when_the_match_is_not_clear(monkeypatch):
     assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001  # unrelated sound
     _fine_noise(monkeypatch, 200)  # 8 ms away: outside the span
     assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001
+    _fine_noise(monkeypatch, 24 + 71)  # a clear match at the span's edge (71 samples past the 1 ms answer): a different peak, not a finer one
+    assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001
     monkeypatch.setattr(st, "pcm", lambda *a: (_ for _ in ()).throw(OSError("gone")))
     assert st.fine_offset("o", "r", [5] * 3000, 1.0, 0.001) == 0.001
 

@@ -898,9 +898,11 @@ def plan(a, rep, work):
 def _match_post(orig, ib, clk, cB, post):
     """`post` for the sound match: a seek to a time after cB lands on the keyframe at cB, whose header is in the punched
     stretch, and on constant-size sound (PCM, A-law) ffmpeg then stamps the read one zeroed chunk (up to 85 ms) early.
-    So the match reads from the next keyframe on."""
+    So the match reads from the next keyframe on, when 5 s of the original's sound are left after it (the check
+    after the gap needs them; a shorter tail would drop it, which the plain `post` keeps)."""
     nxt = bisect.bisect_right(orig.sync, ib)
-    return max(post, orig.cts[orig.sync[nxt]] / orig.timescale + clk - cB + 0.5) if nxt < len(orig.sync) else post
+    late = max(post, orig.cts[orig.sync[nxt]] / orig.timescale + clk - cB + 0.5) if nxt < len(orig.sync) else post
+    return late if orig.duration / orig.timescale + clk - cB - late - 0.5 >= 5 else post
 
 
 def _plan(orig, a, rep, work):
