@@ -121,6 +121,14 @@ def test_entry_info_takes_only_what_can_be_made_again():
     assert ma.entry_info(b"mp4a", {b"esds": esds}, 2, 24000) is None  # half rate: SBR may hide
     assert ma.entry_info(b"ac-3", {b"dac3": bytes([0x10, 0x3D, 0xC0])}, 6, 48000)["key"] == "ac3"
     assert ma.entry_info(b"ac-3", {b"dac3": bytes([0x20, 0, 0])}, 6, 48000) is None  # bsid 16: E-AC-3 numbering
+    # the stream's own channel count: a muxer may write 2 in the entry for any stream, and frames of another count do not decode
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 6))}, 2, 48000)["ch"] == 6
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 1))}, 2, 48000)["ch"] == 1
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 7))}, 2, 48000)["ch"] == 8
+    assert ma.entry_info(b"mp4a", {b"esds": _esds(_asc(2, 3, 0))}, 6, 48000)["ch"] == 6  # a layout of its own: the entry's count
+    assert ma.entry_info(b"ac-3", {b"dac3": bytes([0x10, 0x3D, 0xC0])}, 2, 48000)["ch"] == 6  # acmod 7 and the LFE
+    assert ma.entry_info(b"ac-3", {b"dac3": bytes([0x10, 0x10, 0x00])}, 6, 48000)["ch"] == 2  # acmod 2
+    assert ma.entry_info(b"ac-3", {b"dac3": bytes([0x10])}, 6, 48000) is None  # a cut dac3
     joc = bytes([0x03, 0xC0, 0x20, 0x0F, 0x00, 0x01, 0x00])  # 5.1 (acmod 7, lfe), JOC extension
     assert ma.entry_info(b"ec-3", {b"dec3": joc}, 6, 48000) == dict(key="eac3", ch=6, rate=48000, joc=True, dep=False)
     plain = bytes([0x03, 0xC0, 0x20, 0x0F, 0x00])

@@ -132,6 +132,9 @@ def _esds(d):
     return oti, bytes(d[p:p + n])
 
 
+_ACMOD_CH = (2, 1, 2, 3, 3, 4, 4, 5)  # full-range channels of an AC-3 / E-AC-3 audio coding mode
+
+
 def _dec3(d):
     """(channels of the independent substream, JOC extension, dependent substreams) of a dec3 with one independent
     substream, else None"""
@@ -141,7 +144,7 @@ def _dec3(d):
     ext = d[6 if ndep else 5:]
     if len(d) < (6 if ndep else 5) or len(ext) not in (0, 2):
         return None
-    return (2, 1, 2, 3, 3, 4, 4, 5)[d[3] >> 1 & 7] + (d[3] & 1), bool(ext and ext[0] & 1), bool(ndep)
+    return _ACMOD_CH[d[3] >> 1 & 7] + (d[3] & 1), bool(ext and ext[0] & 1), bool(ndep)
 
 
 def eac3_joc(frame: bytes) -> bool:
@@ -267,9 +270,12 @@ def entry_info(fourcc: bytes, cfgs: dict, ch: int, rate: int, bits: int = 16, he
                 if asc[0] >> 3 in (5, 29) and a[3] or asc[0] >> 3 == 2 and a[1] * 2 == rate:
                     return dict(key="heaac", ch=ch, rate=a[3] or rate, asc=asc, core=a[1])
                 if asc[0] >> 3 == 2 and rate >= 32000:  # a half-rate LC that is not at twice the core may hide implicit SBR
-                    return dict(key="aac", ch=ch, rate=rate, asc=asc)
+                    # ch: the config's own (0: a layout of its own, so the entry's). A muxer may write 2 in the entry for any
+                    # stream, and a frame encoded for another count does not decode in this track
+                    return dict(key="aac", ch=(ch, 1, 2, 3, 4, 5, 6, 8)[a[2]] if a[2] < 8 else ch, rate=rate, asc=asc)
         elif fourcc == b"ac-3" and b"dac3" in cfgs and cfgs[b"dac3"][0] >> 1 & 0x1F <= 8:
-            return dict(key="ac3", ch=ch, rate=rate)
+            d = cfgs[b"dac3"][1]  # acmod and lfeon: the stream's channels, which the entry's count need not be
+            return dict(key="ac3", ch=_ACMOD_CH[d >> 3 & 7] + (d >> 2 & 1), rate=rate)
         elif fourcc == b"ec-3" and b"dec3" in cfgs and (core := _dec3(cfgs[b"dec3"])):
             return dict(key="eac3", ch=core[0], rate=rate, joc=core[1], dep=core[2])  # ch: the independent substream's own
         elif fourcc == b"Opus" and b"dOps" in cfgs and cfgs[b"dOps"][1] == ch and cfgs[b"dOps"][10] == 0:
