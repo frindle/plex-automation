@@ -208,6 +208,21 @@ def test_a_stretch_the_copy_does_not_have_is_taken_by_the_rebuild_not_failed_as_
     assert fake.taken is not None and r.ok and r.state == "whole", r
 
 
+def test_a_stretch_the_rebuild_takes_is_no_outage_however_slow_the_404s_come(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "OUTAGE_ALERT_S", 1.0)
+    dead = st.get(env.db, ID)["head_len"] + 10
+
+    class Slow(Missing):
+        def read_range(self, path, off, n):
+            if off <= self.dead < off + n:
+                time.sleep(0.6)
+            return super().read_range(path, off, n)
+
+    fake = Told()
+    r = env.promote(Slow(env.data, dead), urgent=lambda: True, rescue=fake)
+    assert fake.taken is not None and r.ok and fake.told == []
+
+
 def test_a_404_with_nobody_watching_ends_as_before(env, short_budget):  # noqa: F811
     dead = st.get(env.db, ID)["head_len"] + 10
     fake = FakeRescue()
