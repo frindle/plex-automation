@@ -380,9 +380,14 @@ class UsenetFile:
         if len(mids) < 2 or FILE_CONNS < 2:
             return [self._part(m) for m in mids]
         with self._deadline() as dl:
+            box = [dl]  # this read's deadline, shared by the worker threads
+
             def one(m):
-                with self._deadline(dl):  # the worker threads fetch under this read's deadline
-                    return self._part(m)
+                with self._deadline(box[0]):
+                    try:
+                        return self._part(m)
+                    finally:  # a body that arrived moved it on: the parts started after this one wait by that
+                        box[0] = max(box[0], self.tl.dl)
             with ThreadPoolExecutor(min(FILE_CONNS, len(mids))) as ex:
                 try:
                     futs = [ex.submit(one, m) for m in mids]
