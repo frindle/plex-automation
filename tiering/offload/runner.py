@@ -113,6 +113,9 @@ REDOWNLOAD_MAX = 3  # lost rows acted on per night (TIERING_REDOWNLOAD_MAX_PER_N
 WEEKLY_RETRY = 3600.0  # after a failed weekly check, wait this long before trying again
 PAGE_CHECK_FRESH = 1800.0  # a play-screen open re-checks an offloaded row last checked longer ago than this
 PAGE_OPEN_TTL = 120.0  # a play-screen open the checker has not reached in this long is dropped
+PAGE_HEAD_MIN_S = 120.0  # a swap a play-screen open starts keeps this much play time as its head: it must beat the play button
+PAGE_SWAP_RETRY = 120.0  # a page-open swap that waited for a viewer is tried again this often (the swap's own 1 h deferral is lifted)
+PAGE_SWAP_WAIT = 6 * 3600.0  # ... and goes to the re-download flow after this long
 FOLLOW_POLL = 0.25  # the tierfs event file is read this often (a want starts a promote within 1 s)
 WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
 MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker checked at most this often
@@ -1123,10 +1126,12 @@ def load_deps(cfg: Config, short_lived: bool = False) -> Deps:
 
     substitute = None
     if not os.environ.get("TIERING_QUALIFY_FACTORY"):
-        def substitute(db, row, apply, keep_name=True, plex_idle=None):
+        def substitute(db, row, apply, keep_name=True, plex_idle=None, head_min_s=None):
             # clients and the substitute's deps are built on use, like restore's
             from . import substitute as sub
             d = wiring.substitute_deps(cfg, short_lived=short_lived)
+            if head_min_s is not None and hasattr(d, "head_min_s"):
+                d.head_min_s = head_min_s
             if plex_idle is not None and hasattr(d, "plex_idle"):
                 d.plex_idle = plex_idle  # asked again by the build before the swap is committed
             return sub.make_restore(d)(db, row, apply, keep_name)
@@ -1297,7 +1302,8 @@ class Runner:
         self.promote_started: dict = {}  # id -> start time of a running promote
         self.flagged: set = set()  # ids a weekly_flag event asked to promote
         self.replacing: set = set()  # ids a background replace is working on
-        self.night_swaps: set = set()  # ids the nightly check swaps for a proven backup: no promote meanwhile
+        self.night_swaps: set = set()  # ids a check swaps for a backup (running or waiting for a viewer): no promote meanwhile
+        self.page_wait: dict = {}  # id -> {lr, info, until, next, busy}: a page-open swap that waits for the viewer to leave
         self.stitching: set = set()  # ids a stitched-file follow-up is working on
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.restore_miss: dict = {}  # id -> when qualify found no restore path for it (kept in kv)
@@ -1318,7 +1324,7 @@ class Runner:
         self.weekly_trouble = None  # "" = the running check found nothing yet; a reason = it did; None = it cannot say
         self.weekly_tried = False
         self.weekly_retry_at = 0.0
-        self.check_mu = threading.Lock()  # one integrity check at a time: the scheduled one or a page open's
+        self.check_mu = threading.Lock()  # one scheduled integrity check at a time (a page open's check runs beside it)
         self.page_q: collections.OrderedDict = collections.OrderedDict()  # rating key -> when it opened
         self.page_wake = threading.Event()
         self._redl = None  # redownload.Redownload, built on first use
@@ -1750,6 +1756,10 @@ class Runner:
         while not self.stop.is_set():
             self.page_wake.wait(60)
             self.page_wake.clear()
+            try:
+                self._page_swap_retry(db)
+            except Exception as e:  # noqa: BLE001
+                log.error("play-screen swap retry failed: %s: %s", type(e).__name__, e)
             while not self.stop.is_set():
                 with self.mu:
                     if not self.page_q:
@@ -1763,18 +1773,19 @@ class Runner:
 
     def _page_check(self, db, rk) -> bool:
         """A play-screen open checks its offloaded rows now (a STAT of every article, as the nightly
-        check does), so a lost part is repaired before a play. Skipped while another check runs."""
+        check does), so a lost part is repaired before a play. It never waits for the scheduled check:
+        it runs beside it on this thread's own connection. A confirmed loss is handed over as soon as
+        the file's own articles are known, before its backups are STATed (`weekly.run_weekly`).
+        run_weekly(only=) writes no report and no attempts file and the cursor is the worker's, so
+        the two runs share only rows (guarded writes of the same fields) and the backup list."""
         now = self.clock()
         ids = {r["id"] for r in self.state.list_files(db, "offloaded")
                if str(r.get("rating_key")) == str(rk) and now - float(r.get("last_check_ts") or 0) > PAGE_CHECK_FRESH}
-        if not ids or not self.check_mu.acquire(blocking=False):
+        if not ids:
             return False
-        try:
-            log.info("play-screen open: checking %d offloaded row(s) now", len(ids))
-            self.deps.weekly(db, only=ids, monthly=False,
-                             lost_hook=lambda lost, info: self._on_lost(db, lost, info))
-        finally:
-            self.check_mu.release()
+        log.info("play-screen open: checking %d offloaded row(s) now", len(ids))
+        self.deps.weekly(db, only=ids, monthly=False,
+                         lost_hook=lambda lost, info: self._on_lost(db, lost, info, page=True))
         return True
 
     # ---- lost files and the automatic re-download
@@ -1949,9 +1960,9 @@ class Runner:
             l_link=self._l_link, l_foreign=self._l_foreign)
         return self._redl
 
-    def _on_lost(self, db, lost, info):
-        """Called by the nightly check, once, with the rows it confirmed lost."""
-        self._hand_lost(db, self._night_swaps(db, lost, info), info)
+    def _on_lost(self, db, lost, info, page=False):
+        """Called by a check, once, with the rows it confirmed lost (`page`: a play-screen open's)."""
+        self._hand_lost(db, self._night_swaps(db, lost, info, page), info)
 
     def _hand_lost(self, db, lost, info):
         rd = self.redownloader()
@@ -1977,48 +1988,114 @@ class Runner:
         except Exception as e:  # noqa: BLE001  # a proof never fails the night
             log.warning("backup proofs failed: %s", type(e).__name__)
 
-    def _night_swaps(self, db, lost, info):
-        """The rows the nightly check confirmed lost (a piece on no provider and no live twin) that
-        can be swapped now: a proven backup exists, no local torrent twin and no PAR2 repair could
-        mend it, and nobody plays or downloads the file. Each is swapped in its own thread through
-        `_replace_one` (the old stub stays, as for every swap); when the swap does not happen the
-        row goes the way it did before, to the re-download flow. Returns the rows left for that
-        flow now. Without a proven backup, or while anyone reads the file, nothing changes."""
+    def _night_swaps(self, db, lost, info, page=False):
+        """The rows a check confirmed lost (a piece on no provider and no live twin) that can be
+        swapped now. Each is swapped in its own thread through `_replace_one` (the old stub stays,
+        as for every swap); when the swap does not happen the row goes the way it did before, to
+        the re-download flow. Returns the rows left for that flow now. The nightly check swaps for
+        a PROVEN backup when no PAR2 repair could mend the file and nobody plays or downloads it.
+        A play-screen open (`page`) swaps for the best backup on the list, proven or not (`choose`
+        proves it on the spot), ahead of a PAR2 repair, with a small head so it beats the play
+        button; a viewer on the file makes it wait (`_page_swap_retry`), never refuse."""
         if not lost or info.get("provider_trouble") or not self._replace_on():
             return lost
         if len(lost) > self.cfg.redownload_max:
             return lost  # a mass loss is the re-download flow's guard to judge (a bad night at a provider), not a night of swaps
         rest, now = [], self.clock()
+        why = ("a play-screen open found a piece on no copy, a backup takes over" if page
+               else "the nightly check: a piece is on no copy, a proven backup takes over")
         for lr in lost:
             id = lr["id"]
             row = self.state.get(db, id)
             with self.mu:
-                busy = id in self.night_swaps or id in self.replacing or id in self.promote_running \
+                if id in self.night_swaps:
+                    continue  # a swap runs or waits for its viewer: it hands the row on itself if it fails
+                busy = id in self.replacing or id in self.promote_running \
                     or id in self.demote_running or id in self.switching
             ok = (row is not None and row["state"] == "offloaded" and not busy
-                  and backups.best_proven(db, row, self.state) is not None
                   and not torrent.twin_of(db, id)
-                  and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)
-                  and not self._someone_watching(row, now))
-            if not ok:
+                  and (self._page_backup(db, row) if page
+                       else backups.best_proven(db, row, self.state) is not None
+                       and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)))
+            watched = ok and self._someone_watching(row, now)
+            if not ok or (watched and not page):
                 rest.append(lr)
                 continue
             with self.mu:
                 self.night_swaps.add(id)
-
-            def swap(lr=lr, id=id):
-                try:
-                    if self._replace_one(id, "the nightly check: a piece is on no copy, a proven backup takes over"):
-                        with self.mu:
-                            self.flagged.discard(id)
-                        self._kv_set(self._open(), "flagged", sorted(self.flagged))
-                        return
-                    self._hand_lost(self._open(), [lr], info)
-                finally:
-                    with self.mu:
-                        self.night_swaps.discard(id)
-            self._spawn(swap)
+            if watched:
+                self._page_park(lr, info, why)
+            else:
+                self._spawn(lambda lr=lr: self._swap_lost(lr, info, why, page))
         return rest
+
+    def _page_backup(self, db, row) -> bool:
+        """The list holds a backup that has not failed its proof."""
+        return any(not (e.get("proven") and not e["proven"].get("ok")) for e in backups.load(db, row, self.state))
+
+    def _swap_lost(self, lr, info, why, page):
+        """One lost row's swap (own thread, `id` in night_swaps). True swapped. Not swapped: a page-open
+        swap that was only deferred (nobody tried: a viewer, or a busy row) waits and stays in
+        night_swaps; any other failure goes to the re-download flow, as the nightly's always did."""
+        id, parked = lr["id"], False
+        try:
+            if self._replace_one(id, why, head_min_s=PAGE_HEAD_MIN_S if page else None):
+                with self.mu:
+                    self.flagged.discard(id)
+                    self.page_wait.pop(id, None)
+                self._kv_set(self._open(), "flagged", sorted(self.flagged))
+                return True
+            db = self._open()
+            row = self.state.get(db, id)
+            # a try that ran sets the row's cooldown; a deferral and a busy row leave it due
+            if page and row is not None and row["state"] == "offloaded" and self._replace_due(db, id) \
+                    and not _test_row(id):
+                parked = True
+                self._page_park(lr, info, why)
+                return False
+            self._hand_lost(db, [lr], info)
+            return False
+        finally:
+            with self.mu:
+                if not parked:
+                    self.night_swaps.discard(id)
+                    self.page_wait.pop(id, None)
+                elif id in self.page_wait:
+                    self.page_wait[id]["busy"] = False
+
+    def _page_park(self, lr, info, why):
+        """A page-open swap waits for the viewer to leave: tried again every PAGE_SWAP_RETRY, until
+        PAGE_SWAP_WAIT is over, then the re-download flow takes the row. In memory: after a restart the
+        next page open or night finds the loss again."""
+        now = self.clock()
+        with self.mu:
+            w = self.page_wait.setdefault(lr["id"], {"lr": lr, "info": info, "why": why, "until": now + PAGE_SWAP_WAIT})
+            w["next"], w["busy"] = now + PAGE_SWAP_RETRY, False
+
+    def _page_swap_retry(self, db):
+        """Start the swaps a viewer held up, once nobody has the file open. The swap's own 1 h
+        deferral (kept so a viewer who comes and goes does not cost an import each minute) is lifted
+        here, because this is where nobody watching is known; REPLACE_COOLDOWN_S is never set by a
+        deferral, and the 1800 s page-check freshness only gates the STAT check, not this."""
+        now = self.clock()
+        with self.mu:
+            due = [(id, w) for id, w in self.page_wait.items() if not w["busy"] and now >= w["next"]]
+        for id, w in due:
+            row = self.state.get(db, id)
+            if row is None or row["state"] != "offloaded" or now >= w["until"]:
+                with self.mu:
+                    self.page_wait.pop(id, None)
+                    self.night_swaps.discard(id)
+                if row is not None and row["state"] == "offloaded":
+                    self._hand_lost(db, [w["lr"]], w["info"])
+                continue
+            if self._someone_watching(row, now):
+                w["next"] = now + PAGE_SWAP_RETRY
+                continue
+            with self.mu:
+                w["busy"] = True
+            self.state.kv_del(db, f"substitute_defer:{id}")
+            self._spawn(lambda w=w: self._swap_lost(w["lr"], w["info"], w["why"], True))
 
     def _lost_pass(self, db, now):
         """Every pass: lost rows are confirmed, restored or acted on. The confirming reads Usenet
@@ -3550,7 +3627,7 @@ class Runner:
             log.info("replace %s waits: plex not answered (%s)", row.get("id"), type(e).__name__)
             return False
 
-    def _replace_one(self, id, why) -> bool:
+    def _replace_one(self, id, why, head_min_s=None) -> bool:
         """Background replace: find a release that qualifies (the same cut, the same
         resolution, sound and subtitles at least as good), verify it, and swap it in
         (`substitute`: for a dead remote with nobody watching, and for a local file the
@@ -3601,6 +3678,8 @@ class Runner:
             with self._grab(db, id):
                 kw = {"plex_idle": lambda: self._plex_idle(row)} \
                     if _takes(self.deps.substitute, "plex_idle") else {}
+                if head_min_s is not None and _takes(self.deps.substitute, "head_min_s"):
+                    kw["head_min_s"] = head_min_s  # the head's play time for this swap (a page open's)
                 res = self.deps.substitute(db, row, True, **kw)
         except Exception as e:  # noqa: BLE001
             log.error("background replace %s raised %s", id, type(e).__name__)

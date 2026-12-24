@@ -1,0 +1,110 @@
+"""A play-screen open swaps a damaged file before play (runner._night_swaps with page=True)."""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import test_backups as TB  # noqa: E402
+import test_substitute_runner as TR  # noqa: E402
+from test_substitute_swap import OLD  # noqa: E402
+from tiering.offload import runner as R  # noqa: E402
+
+
+def _page(tmp_path, monkeypatch, **kw):
+    w, h, lost = TB._night(tmp_path, monkeypatch, **kw)
+    seen = []
+    real = h.deps.substitute
+
+    def spy(db, row, apply, keep_name=True, plex_idle=None, head_min_s=None):
+        seen.append(head_min_s)
+        return real(db, row, apply, keep_name)
+    h.deps.substitute = spy
+    h.seen = seen
+    return w, h, lost
+
+
+def test_a_page_open_swaps_for_a_proven_backup_ahead_of_par2_with_a_small_head(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch, ruled_out=False)  # PAR2 could mend it: the night would wait
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == []
+    h.run.join()
+    assert TR.owner_id(w) != OLD and h.rd == [] and OLD not in h.run.night_swaps
+    assert h.seen == [R.PAGE_HEAD_MIN_S]
+
+
+def test_a_page_open_tries_the_unproven_backup_and_skips_a_dead_first_one(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch, proven=False)
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == []
+    h.run.join()
+    assert TR.owner_id(w) != OLD and h.rd == []
+
+
+def test_a_page_open_with_no_backup_goes_to_the_redownload_flow(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch, proven=False, found=None)
+    monkeypatch.setattr("offload.runner.backups.load", lambda *a: [])
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == lost
+    assert h.calls == [] and TR.owner_id(w) == OLD
+
+
+def test_provider_trouble_means_no_page_swap(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    assert h.run._night_swaps(w.db, lost, {"provider_trouble": True}, page=True) == lost
+    assert h.calls == []
+
+
+def test_two_page_opens_in_a_row_start_one_swap(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.run.night_swaps.add(OLD)  # the first open's swap is running
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == []
+    h.run.join()
+    assert h.calls == []
+
+
+def test_a_viewer_parks_the_swap_and_it_runs_once_the_viewer_is_gone(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.fp.session = True  # somebody presses play
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == []
+    h.run.join()
+    assert h.calls == [] and TR.owner_id(w) == OLD and h.rd == []  # not handed to the re-download flow
+    assert OLD in h.run.page_wait and OLD in h.run.night_swaps
+    assert h.run._replace_due(w.db, OLD)  # no try was used: the 6 h cooldown does not hold it
+    h.run.state.kv_set(w.db, f"substitute_defer:{OLD}", "x")  # the swap's own 1 h deferral
+    h.run._page_swap_retry(w.db)  # too early
+    assert h.calls == []
+    h.fp.session = False
+    w.t[0] += R.PAGE_SWAP_RETRY + 1
+    h.run.clock = lambda: w.t[0]
+    h.run._page_swap_retry(w.db)
+    h.run.join()
+    assert TR.owner_id(w) != OLD and OLD not in h.run.page_wait and OLD not in h.run.night_swaps
+
+
+def test_a_file_somebody_has_open_is_never_swapped_by_a_page_open(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.deps.open_holders = lambda p: [4242]
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == []
+    h.run.join()
+    assert h.calls == [] and TR.owner_id(w) == OLD and OLD in h.run.page_wait
+
+
+def test_a_wait_that_runs_out_hands_the_row_to_the_redownload_flow(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.deps.open_holders = lambda p: [4242]
+    h.run._night_swaps(w.db, lost, {}, page=True)
+    h.run.clock = lambda: w.t[0] + R.PAGE_SWAP_WAIT + 1
+    h.run._page_swap_retry(w.db)
+    assert h.rd == [lost] and OLD not in h.run.page_wait and OLD not in h.run.night_swaps
+
+
+def test_a_page_open_hands_a_loss_on_before_the_backups_are_looked_at(tmp_path):
+    from test_weekly import Env, ids_for
+    e = Env(tmp_path, ["Alpha", "Bravo"])
+    try:
+        mid = ids_for("Bravo")[4]
+        e.prim.ids.discard(mid)
+        e.sec.ids.discard(mid)
+        hooked = []
+        e.run(only={f"{1:016x}"}, monthly=False, lost_hook=lambda lost, info: hooked.append(lost))
+        assert [[x["id"] for x in h] for h in hooked] == [[f"{1:016x}"], []]  # at once, then the rest
+    finally:
+        e.close()
