@@ -1720,7 +1720,7 @@ class Runner:
             log.info("nightly check done; whole-file remote reads in the last %d h: %s",
                      int(bgreads.WINDOW_S // 3600), self.reads.used())
             # own thread: an import that hangs must not keep weekly_running up (demotes wait on it)
-            self._prove_backups(db)
+            self._spawn(lambda: self._prove_backups(self._open()))
         except Exception as e:
             self._alert("weekly_failed", "-", reason=f"{type(e).__name__}: {e}")
             self.weekly_retry_at = self.clock() + WEEKLY_RETRY  # demotes stay blocked meanwhile
@@ -1986,6 +1986,8 @@ class Runner:
         flow now. Without a proven backup, or while anyone reads the file, nothing changes."""
         if not lost or info.get("provider_trouble") or not self._replace_on():
             return lost
+        if len(lost) > self.cfg.redownload_max:
+            return lost  # a mass loss is the re-download flow's guard to judge (a bad night at a provider), not a night of swaps
         rest, now = [], self.clock()
         for lr in lost:
             id = lr["id"]
@@ -2011,9 +2013,7 @@ class Runner:
                             self.flagged.discard(id)
                         self._kv_set(self._open(), "flagged", sorted(self.flagged))
                         return
-                    rd = self.redownloader()
-                    if rd is not None:
-                        rd.process(self._open(), [lr], info, now=self.clock())
+                    self._hand_lost(self._open(), [lr], info)
                 finally:
                     with self.mu:
                         self.night_swaps.discard(id)

@@ -371,6 +371,8 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     if status == "ok":
                         e["seen"] = now
                         ok_n += 1
+                        if not e.get("hash"):  # an old row's nzb_path2 has none yet
+                            e["hash"] = content_key(read_archived(e["nzb"]))
                     elif status == "unchecked":
                         unch = True
                     else:

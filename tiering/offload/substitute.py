@@ -726,6 +726,8 @@ def prove_backup(db, row, d: Deps, path) -> dict:
     audio, the encode or the bytes a rebuild writes are right. The import is removed again; the row
     and its files are not touched, and a failure only moves the entry down (backups.set_proof)."""
     res = choose(db, row, d, apply=True, only=path)
+    if res.get("unchecked"):
+        raise OSError(res["reason"])  # a provider that did not answer is no verdict on the backup
     if not res.get("ok"):
         no = res.get("reason") or ""
         for r in res.get("rejected") or ():

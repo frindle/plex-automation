@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 
 import pytest  # noqa: E402
 import test_substitute as TS  # noqa: E402
+import test_substitute_real_path as RP  # noqa: E402
 import test_substitute_runner as TR  # noqa: E402
 from fakes_intake import make_nzb  # noqa: E402
 from test_substitute_swap import OLD  # noqa: E402
@@ -219,8 +220,8 @@ def test_a_night_tops_up_only_a_few_rows_those_with_the_fewest_backups_first(tmp
 
 # ---- a loss found at night
 
-def _night(tmp_path, monkeypatch, proven=True, ruled_out=True):
-    w = TS.world(tmp_path, monkeypatch)
+def _night(tmp_path, monkeypatch, proven=True, ruled_out=True, **kw):
+    w = TS.world(tmp_path, monkeypatch, **kw)
     h = TR.runner_for(tmp_path, monkeypatch, w)
     from offload import backups as bk
     if proven:
@@ -264,9 +265,8 @@ def test_no_night_swap_while_anyone_reads_or_a_cheaper_copy_may_exist(tmp_path, 
 
 
 def test_a_night_swap_that_does_not_happen_hands_the_row_to_the_redownload_flow(tmp_path, monkeypatch):
-    w, h, lost = _night(tmp_path, monkeypatch)
-    w.stat[b"p1,p2"] = "missing"  # the backup died after its proof, and nothing else is found
-    w.scored.clear()
+    w, h, lost = _night(tmp_path, monkeypatch, found=None)  # nothing else on the indexers
+    w.stat[b"p1,p2"] = "missing"  # the backup died after its proof
     assert h.run._night_swaps(w.db, lost, {}) == []
     h.run.join()
     assert TR.owner_id(w) == OLD and h.rd == [lost] and OLD not in h.run.night_swaps
@@ -279,3 +279,41 @@ def test_par2_is_ruled_out_only_without_recovery_data(tmp_path):
     assert wbk.par2_ruled_out(db, row, lambda p: make_nzb(["a@t"]))  # no .par2 volume in it
     assert not wbk.par2_ruled_out(db, row, lambda p: (_ for _ in ()).throw(OSError()))  # unreadable: not ruled out
 
+
+def test_a_failed_night_swap_with_no_redownloader_still_tells_the_owner(tmp_path, monkeypatch):
+    w, h, lost = _night(tmp_path, monkeypatch, found=None)
+    w.stat[b"p1,p2"] = "missing"
+    h.run.redownloader = lambda: None
+    assert h.run._night_swaps(w.db, lost, {}) == []
+    h.run.join()
+    assert [a["id"] for a in RP.alerts(h) if a["kind"] == "lost_file"] == [OLD]
+
+
+def test_a_mass_loss_is_not_a_night_of_swaps(tmp_path, monkeypatch):
+    w, h, lost = _night(tmp_path, monkeypatch)
+    many = lost + [{"id": f"{k:016x}", "title": "x", "articles": 1} for k in range(h.run.cfg.redownload_max)]
+    assert h.run._night_swaps(w.db, many, {}) == many  # the re-download flow's mass guard judges them
+    h.run.join()
+    assert h.calls == [] and TR.owner_id(w) == OLD
+
+
+def test_the_proofs_run_after_the_check_is_done_on_a_thread_of_their_own(tmp_path, monkeypatch):
+    import threading
+    w = TS.world(tmp_path, monkeypatch)
+    h = TR.runner_for(tmp_path, monkeypatch, w)
+    who = []
+    h.deps.prove_backup = lambda db, row, path: who.append(threading.current_thread()) or {"ok": True}
+    h.deps.weekly = lambda db: None
+    h.run._weekly_worker()
+    assert not h.run.weekly_running  # a proof that hangs cannot keep the check (and the demotes behind it) waiting
+    h.run.join()
+    assert len(who) == 1 and who[0] is not threading.current_thread()
+
+
+def test_a_proof_that_could_not_be_checked_is_no_verdict(tmp_path, monkeypatch):
+    w, d = _prove_world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    w.stat[b"p1,p2"] = "unchecked"  # a provider did not answer
+    assert bk.prove_some(w.db, [w.row], lambda row, p: w.sub.prove_backup(w.db, row, d, p)) == 0
+    assert bk.best_proven(w.db, w.row) is None
+    assert (w.st.kv_get(w.db, "backups:" + w.row["id"]) or {}).get("list") in (None, [])  # nothing was recorded
