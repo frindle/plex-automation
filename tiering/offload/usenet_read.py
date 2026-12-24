@@ -355,7 +355,7 @@ class UsenetFile:
     def _part(self, mid: str):
         """One article, decoded and CRC-checked, from the first provider that holds it whole: one
         that lacks it, holds it damaged or cannot be reached hands it to the next."""
-        damaged = down = None
+        damaged = busy = down = None
         for i in range(len(self.cfgs)):
             if self.down[i][0] > time.monotonic():
                 down = down or self.down[i][1]
@@ -364,14 +364,18 @@ class UsenetFile:
                 return ydecode(self._body(i, mid))
             except ArticleMissing:
                 pass
-            except CannotTell as e:
+            except Permanent as e:
                 damaged = damaged or e
+            except CannotTell as e:
+                busy = busy or e
             except NntpUnavailable as e:
                 down = down or e
+        if busy:
+            raise busy
+        if down:  # a provider that was not asked may hold it whole: no verdict on the article yet
+            raise down
         if damaged:
             raise damaged
-        if down:
-            raise down
         raise ArticleMissing("article not on any provider")
 
     def _parts(self, mids: list[str]) -> list:
@@ -536,15 +540,16 @@ class UsenetFile:
         return plan
 
     def read(self, off: int, n: int, lenient: bool = False) -> bytes:
-        """``lenient``: an article no provider has reads as zeros (as AltMount serves it), so only
-        that article's bytes are wrong, not the whole range."""
+        """``lenient``: an article no provider has whole (lost, or damaged where it is held) reads
+        as zeros, so only that article's bytes are wrong, not the whole range. The caller checks
+        the bytes (slice MD5, chunk digest): zeros are never taken for the file's."""
         with self._deadline():  # one deadline for all this call's waits for a link
             return self._read(off, n, lenient)
 
     def _gone_ok(self, mid: str):
         try:
             return self._part(mid)
-        except ArticleMissing:
+        except (ArticleMissing, Permanent):  # damaged on every provider that has it is as gone as lost
             return None, None
 
     def _read(self, off: int, n: int, lenient: bool = False) -> bytes:
