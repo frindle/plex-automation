@@ -876,6 +876,15 @@ class LiveStitch:
             raise_alert(self.cfg, time.time(), kind, self.id, **detail)
         except Exception as e:  # noqa: BLE001  # a lost alert never stops the rebuild
             log.warning("live stitch alert %s not sent: %s", kind, type(e).__name__)
+        try:  # the row's own record too: the lost-pieces log is built from events, not from alerts
+            from . import state as st
+            db = st.open_existing_db(self.cfg.db)
+            try:
+                st.log_event(db, self.id, kind, detail)
+            finally:
+                db.close()
+        except Exception as e:  # noqa: BLE001
+            log.warning("live stitch event %s not written: %s", kind, type(e).__name__)
 
     def _deps(self):
         if self.d is None:
