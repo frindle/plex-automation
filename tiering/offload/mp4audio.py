@@ -541,12 +541,37 @@ def _he_independent(t, rd, j, hist, d):
     return sx.pcm_agrees(a, own, fl, len(win)) and sx.pcm_agrees(b, own, fl, len(win))
 
 
+MP3_BACK = 100  # frames (2.4 s) a MP3 run's end moves back at most; further back costs more local bytes than the muted frame it spares
+
+
+def _mp3_run(t, rd, ix):
+    """ix cut back to end before the sample (within av.MAXBACK of its end) that reads the fewest bytes back from the ones before
+    it (the first with none) among the last MP3_BACK: the rebuild cannot make the end of its last frame as the original had it, and the sample after
+    the run decodes to silence over those bytes. ix as it was when no sample in reach can be read"""
+    best = None
+    for c in range(min(MP3_BACK, len(ix))):
+        j = ix[-1] + 1 - c
+        if j >= len(t["offs"]):
+            continue
+        try:
+            m = av._mdb(rd(j)[:40])[0]
+        except ValueError:
+            continue
+        if best is None or m < best[0]:
+            best = (m, c)
+        if not m:
+            break
+    return ix if best is None else ix[:len(ix) - best[1]]
+
+
 def punch(t, rd, lo, hi):
     """the sample indices of track t inside [lo, hi) the rebuild may make again. HE-AAC: not the samples under fdkaac's smallest
     frame (they stay beside the stub), and each run of the rest ends before an original frame that decodes clean whatever the
     rebuilt frames before it were (the original's bytes after the run cannot change, so the seam is settled here, on the
     original alone); a run with no such end within HE_TRIES frames stays local. rd(i): the bytes of sample i"""
     ix = [i for i, o in enumerate(t["offs"]) if lo <= o < hi]
+    if t["key"] == "mp3" and ix and provable(t, t["sizes"]):
+        ix = _mp3_run(t, rd, ix)
     if t["key"] != "heaac":
         return ix if provable(t, t["sizes"]) else []
     fl = _he_floor(t["asc"], t["core"], t["rate"], t["ch"])

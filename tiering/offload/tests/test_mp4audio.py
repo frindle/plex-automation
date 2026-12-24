@@ -727,3 +727,17 @@ def test_level_tells_donor_level_whether_the_encoder_takes_integer_samples(monke
     ma._level(S, {"ordinal": 0, "ch": 2, **t}, 0, {})
     assert seen["int_enc"] is want
 
+
+def _mp3_samples(mdbs):
+    return [bytes([0xFF, 0xFB, 0x90, 0x00, m >> 1, (m & 1) << 7]) + bytes(411) for m in mdbs]
+
+
+def test_mp3_punch_ends_before_the_frame_that_reads_the_least_back_from_the_punched_ones():
+    t = dict(key="mp3", ch=2, rate=44100, sizes=[417] * 300, offs=[1000 + 500 * i for i in range(300)])
+    fr = _mp3_samples([0 if i % 5 == 0 else 100 for i in range(300)])
+    # sample 179 reads 100 bytes back from the run's last frame, which the rebuild cannot make as the original had it (the
+    # sample after the run would decode to silence): the run ends before 175, the last sample after it that reads nothing back
+    assert ma.punch(t, lambda i: fr[i], t["offs"][101], t["offs"][179]) == list(range(101, 175))
+    assert ma.punch(t, lambda i: fr[i], t["offs"][101], t["offs"][175]) == list(range(101, 175))
+    fr = _mp3_samples([100 + (i * 3) % 7 for i in range(300)])  # none reads nothing: the least (100, at i = 0 mod 7) ends it
+    assert ma.punch(t, lambda i: fr[i], t["offs"][101], t["offs"][179]) == list(range(101, 175))
