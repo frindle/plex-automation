@@ -71,6 +71,9 @@ def test_a_stretch_from_another_encode_joins_both_seams_and_decodes_clean(tmp_pa
     stretch = [stitch.truehd_retime(don[start + i], stitch.truehd_timing(orig[a - 1]) + W * (i + 1)) for i in range(n)]
     joined = orig[:a] + stretch + orig[b:]
     assert len(joined) == len(orig)
+    # the host decoder tolerates a timing jump, the production one does not: pin the invariant itself, at both joins
+    tm = [stitch.truehd_timing(u) for u in joined]
+    assert all((y - x) % 65536 == W for x, y in zip(tm, tm[1:]))
     assert decode_errors(tmp_path, joined) == []
     pcm = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(tmp_path / "joined.thd"), "-ac", "1", "-f", "s16le", "-"],
                          capture_output=True).stdout
