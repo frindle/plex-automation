@@ -96,6 +96,12 @@ def test_probe_passes_and_measures_the_delay(monkeypatch):
     assert why is None and info == {"profile": 5, "delay_ms": round(2000 * 1000 / 48000), "delay_s": 2000 / 48000}
 
 
+def test_he_aac_above_48_khz_output_is_blocked_and_48_khz_is_not(monkeypatch):
+    info, why = st.fdk_info(dict(_t(), private=_asc(5, 3, 2, 0)), _stub(monkeypatch, _adts([b"x"] * 3)))  # core 48 kHz, SBR out 96 kHz
+    assert info is None and "no clean join" in why
+    assert st.fdk_info(_t(), _stub(monkeypatch, _adts([b"x"] * 3)))[1] is None
+
+
 def test_probe_refuses_an_adts_that_is_not_the_originals_config(monkeypatch):
     info, why = st.fdk_info(_t(), _stub(monkeypatch, _adts([b"x"] * 3, sfi=3)))
     assert info is None and "fdkaac writes" in why
