@@ -227,6 +227,27 @@ def test_an_import_whose_quality_was_not_set_is_not_imported_again(world):
     assert world.st()["r0-m1"]["status"] == "done" and not os.path.exists(e["nzb"])
 
 
+def test_a_quality_retry_that_fails_does_not_lead_to_a_second_import(world):
+    r = Radarr([movie(1, 1)], {1: [rel("a")]})
+    world.row(1)
+    world.rc = {1: 3}
+    world.go(r, "--apply")
+    e = world.st()["r0-m1"]
+    get = r.get
+
+    def down(path, **kw):  # the arr lists its movies, then stops answering
+        if path.startswith("/api/v3/moviefile/"):
+            raise RuntimeError(MARK)
+        return get(path, **kw)
+    r.get = down
+    world.go(r, "--apply")
+    assert world.st()["r0-m1"]["status"] == "quality" and os.path.exists(e["nzb"])
+    r.get, world.rc = get, {}
+    world.go(r, "--apply")
+    assert len(world.calls) == 2 and "--quality-only" in world.calls[1]
+    assert world.st()["r0-m1"]["status"] == "done"
+
+
 def test_exception_is_a_failure(world):
     def boom(argv):
         raise RuntimeError(MARK)

@@ -235,19 +235,18 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
             side = os.path.join(tmpdir, key + ".json")
             kept = False
             hard = False  # born rc 2 or 3, or an exception
+            prior = state.get(key) or {}
+            have = bool(args.apply) and os.path.exists(prior.get("nzb") or "") and os.path.exists(side)
+            owed = have and prior.get("status") == "quality"  # imported: only the arr's quality is still to set
             try:
                 f = c.get("/api/v3/moviefile/%d" % f["id"]) or f  # the movie list's copy can lack mediaInfo
                 res = qual(f).get("resolution")
                 need = hdr_need((f.get("mediaInfo") or {}).get("videoDynamicRangeType"))
                 tag += f" {res}p hdr={','.join(sorted(need)) or '-'}"
-                prior = state.get(key) or {}
                 status, why = "no_remux", "no matching usenet Remux"
-                owed = False  # the import is done and only the arr's quality is still to set
-                if args.apply and prior.get("status") in ("picked", "quality") \
-                        and os.path.exists(prior.get("nzb") or "") and os.path.exists(side):
+                if have and prior.get("status") in ("picked", "quality"):
                     rels = [None]  # reuse: no search
                     nzb = prior["nzb"]
-                    owed = prior["status"] == "quality"
                 elif args.keep:
                     status = "no_keep"
                     rels, why = _pick_keep(c, m, _own_rec(m, f))
@@ -285,6 +284,8 @@ def main(argv=None, env=None, radarrs=None, db=None, fetch=None, run_born=None, 
                         status = "refused"
             except Exception as ex:  # noqa: BLE001  # never the message: it can hold a URL
                 status, why, hard = "failed", type(ex).__name__, True
+                if owed:  # still imported: "failed" would drop the files and the next run would import again
+                    status, kept, nzb = "quality", True, prior["nzb"]
             if status == "picked":
                 kept = True
             record(key, status, why, nzb if kept else None)
