@@ -1122,3 +1122,33 @@ def test_no_folder_is_made_on_a_disk_that_is_not_mounted(w):
     (disk / "media" / "movies").mkdir(parents=True)
     assert w.runner._dirs_like(target) is True
     assert os.path.isdir(disk / "media" / "movies" / "Film")
+
+
+def test_detach_gives_none_when_l_went_after_its_check(w, monkeypatch):
+    """The re-download flow catches OSError around the detach, nothing else."""
+    movie_row(w, "a1", "old.mkv")
+    real, calls = w.runner._find_disk, []
+
+    def once(r):
+        calls.append(1)
+        return real(r) if len(calls) == 1 else []
+    monkeypatch.setattr(w.runner, "_find_disk", once)
+    assert w.runner._detach_l(dict(w.state.rows["a1"])) is None
+
+
+def test_an_l_that_goes_while_the_poll_decides_does_not_end_the_poll(w, arr, monkeypatch, caplog):
+    """An arr with no recycle bin deletes the link itself, between the check and the detach: nothing
+    is detached or recorded, and the poll goes on to its put-backs."""
+    p = movie_row(w, "a1", "old.mkv")
+    wire(w, arr, monkeypatch)
+
+    def went(row, now):
+        if os.path.lexists(p):
+            os.unlink(p)
+        return False
+    monkeypatch.setattr(w.runner, "_someone_watching", went)
+    arr.queue = [waiting_entry()]
+    with caplog.at_level("WARNING", logger="tiering.runner"):
+        w.run()
+    assert "arr import check failed" not in caplog.text
+    assert "a1" not in (w.state.kv.get("arr_detached") or {})

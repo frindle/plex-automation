@@ -150,3 +150,76 @@ def test_a_stop_starts_no_parked_swap(tmp_path, monkeypatch):
     h.run._page_swap_retry(w.db)
     h.run.join()
     assert h.calls == [] and TR.owner_id(w) == OLD and OLD in h.run.page_wait
+
+
+def test_one_rows_trouble_goes_the_old_way_and_never_ends_the_check(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+
+    def locked(db, id):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr("offload.runner.torrent.twin_of", locked)
+    assert h.run._night_swaps(w.db, lost, {}) == lost  # no exception into the nightly check
+    h.run.join()
+    assert h.calls == [] and OLD not in h.run.night_swaps
+
+
+def test_a_swap_thread_that_cannot_start_leaves_the_row_to_the_old_way(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+
+    def no_thread(target):
+        raise RuntimeError("can't start new thread")
+    h.run._spawn = no_thread
+    assert h.run._night_swaps(w.db, lost, {}, page=True) == lost
+    assert OLD not in h.run.night_swaps and OLD not in h.run.page_wait
+
+
+def test_a_parked_swap_whose_retry_could_not_start_is_tried_again(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.fp.session = True
+    h.run._night_swaps(w.db, lost, {}, page=True)
+    h.run.join()
+    h.fp.session = False
+    w.t[0] += R.PAGE_SWAP_RETRY + 1
+    h.run.clock = lambda: w.t[0]
+    real = h.run.state.kv_del
+
+    def locked(db, key):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr(h.run.state, "kv_del", locked)
+    try:
+        h.run._page_swap_retry(w.db)
+    except RuntimeError:
+        pass  # the page thread logs it and comes back
+    monkeypatch.setattr(h.run.state, "kv_del", real)
+    assert not h.run.page_wait[OLD]["busy"]
+    h.run._page_swap_retry(w.db)
+    h.run.join()
+    assert TR.owner_id(w) != OLD and OLD not in h.run.page_wait and OLD not in h.run.night_swaps
+
+
+def test_the_page_thread_outlives_a_database_that_is_busy_at_its_start(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    real, tries = h.run._open, []
+
+    def opened():
+        tries.append(1)
+        if len(tries) == 1:
+            raise RuntimeError("database is locked")
+        h.run.stop.set()  # the second round got its connection: end the loop
+        return real()
+    h.run._open = opened
+    h.run.page_wake.wait = lambda timeout=None: True  # no 60 s between the rounds
+    h.run._page_check_forever()
+    assert len(tries) == 2
+
+
+def test_a_swap_thread_that_fails_still_hands_the_row_to_the_redownload_flow(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.run.night_swaps.add(OLD)
+    h.run._replace_one = lambda id, why, head_min_s=None: False  # nothing swapped
+
+    def locked(db, id):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr(h.run.state, "get", locked)
+    assert h.run._swap_lost(lost[0], {}, "why", False) is False
+    assert h.rd == [lost] and OLD not in h.run.night_swaps

@@ -1260,8 +1260,15 @@ class BadChunkScanner:
             return []
         out = []
         if self.ino != s.st_ino or s.st_size < self.pos:
-            for i in (3, 2, 1):
-                out += self._read(f"{self.path}.{i}", 0)[0]
+            try:  # one rotation since the last look: `.1` is the file this was reading
+                same = self.ino is not None and os.stat(f"{self.path}.1").st_ino == self.ino
+            except OSError:
+                same = False
+            if same:  # only its unread end: the rest was handled, and 64 MiB files are not read again
+                out += self._read(f"{self.path}.1", self.pos)[0]
+            else:
+                for i in (3, 2, 1):
+                    out += self._read(f"{self.path}.{i}", 0)[0]
             self.ino, self.pos = s.st_ino, 0
         ev, self.pos = self._read(self.path, self.pos)
         return out + ev
@@ -1709,7 +1716,11 @@ class Runner:
         self.weekly_running = True
         # "" = nothing found yet, demotes may run alongside; None = this check cannot report trouble
         self.weekly_trouble = "" if _accepts(self.deps.weekly, "on_trouble") else None
-        self._spawn(self._weekly_worker)
+        try:
+            self._spawn(self._weekly_worker)
+        except Exception:  # no thread: the flag would hold every later check, and with it the demotes
+            self.weekly_running = False
+            raise
 
     def _check_trouble(self, why):
         if not self.weekly_trouble:
@@ -1778,15 +1789,17 @@ class Runner:
             self.stop.wait(wait)
 
     def _page_check_forever(self):
-        db = self._open()
+        db = None
         while not self.stop.is_set():
             self.page_wake.wait(60)
             self.page_wake.clear()
             try:
+                if db is None:  # opened here: a database that is busy at the start must not end the thread
+                    db = self._open()
                 self._page_swap_retry(db)
             except Exception as e:  # noqa: BLE001
                 log.error("play-screen swap retry failed: %s: %s", type(e).__name__, e)
-            while not self.stop.is_set():
+            while db is not None and not self.stop.is_set():
                 with self.mu:
                     if not self.page_q:
                         break
@@ -1844,7 +1857,10 @@ class Runner:
         puts it back, or None when it cannot be done."""
         if not self._l_is_symlink_ours(row):
             return None
-        path = self._find_disk(row)[0]
+        found = self._find_disk(row)
+        if len(found) != 1:  # L went since the check: nothing to take away (and no IndexError for the callers)
+            return None
+        path = found[0]
         try:
             target = os.readlink(path)
             os.unlink(path)
@@ -1950,7 +1966,12 @@ class Runner:
                         rd.restore_result(self._open(), id, ok, why, now=self.clock())
                 except Exception as e:  # noqa: BLE001
                     log.error("restore result of %s not noted: %s", id, type(e).__name__)
-        self._spawn(run)
+        try:
+            self._spawn(run)
+        except Exception:  # no thread: the id would read as busy to the lost flow for good
+            with self.mu:
+                self.restore_running.discard(id)
+            raise
         return "started"
 
     def redownloader(self):
@@ -2031,16 +2052,15 @@ class Runner:
         why = ("a play-screen open found a piece on no copy, a backup takes over" if page
                else "the nightly check: a piece is on no copy, a proven backup takes over")
         for lr in lost:
-            id = lr["id"]
-            row = self.state.get(db, id)
+            id, mine = lr["id"], False
             with self.mu:
                 if id in self.night_swaps:
                     continue  # a swap runs or waits for its viewer: it hands the row on itself if it fails
                 busy = id in self.replacing or id in self.promote_running \
                     or id in self.demote_running or id in self.switching
                 self.night_swaps.add(id)  # taken with the look: the night and a page open never both start one
-            mine = False
             try:
+                row = self.state.get(db, id)
                 ok = (row is not None and row["state"] == "offloaded" and not busy
                       and not torrent.twin_of(db, id)
                       and (self._page_backup(db, row) if page
@@ -2048,17 +2068,19 @@ class Runner:
                            and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)))
                 watched = ok and self._someone_watching(row, now)
                 mine = ok and (page or not watched)
-            finally:
-                if not mine:
-                    with self.mu:
-                        self.night_swaps.discard(id)
+                if mine and watched:
+                    self._page_park(lr, info, why)
+                elif mine:
+                    self._spawn(lambda lr=lr: self._swap_lost(lr, info, why, page))
+            except Exception as e:  # noqa: BLE001  # one row's trouble never ends the check: the old way takes it
+                log.error("%s: the swap for a lost file was not started (%s)", id, type(e).__name__)
+                mine = False
+                with self.mu:
+                    self.page_wait.pop(id, None)
             if not mine:
+                with self.mu:
+                    self.night_swaps.discard(id)
                 rest.append(lr)
-                continue
-            if watched:
-                self._page_park(lr, info, why)
-            else:
-                self._spawn(lambda lr=lr: self._swap_lost(lr, info, why, page))
         return rest
 
     def _page_backup(self, db, row) -> bool:
@@ -2069,9 +2091,10 @@ class Runner:
         """One lost row's swap (own thread, `id` in night_swaps). True swapped. Not swapped: a page-open
         swap that was only deferred (nobody tried: a viewer, or a busy row) waits and stays in
         night_swaps; any other failure goes to the re-download flow, as the nightly's always did."""
-        id, parked = lr["id"], False
+        id, parked, done = lr["id"], False, False
         try:
             if self._replace_one(id, why, head_min_s=PAGE_HEAD_MIN_S if page else None):
+                done = True
                 with self.mu:
                     self.flagged.discard(id)
                     self.page_wait.pop(id, None)
@@ -2085,7 +2108,13 @@ class Runner:
                 parked = True
                 self._page_park(lr, info, why)
                 return False
+            done = True
             self._hand_lost(db, [lr], info)
+            return False
+        except Exception as e:  # noqa: BLE001  # not swapped and not handed on yet: the old way still takes the row
+            log.error("swap of %s failed: %s", id, type(e).__name__)
+            if not done and not parked:
+                self._hand_lost(self._open(), [lr], info)
             return False
         finally:
             with self.mu:
@@ -2126,10 +2155,14 @@ class Runner:
             if self._someone_watching(row, now):
                 w["next"] = now + PAGE_SWAP_RETRY
                 continue
+            self.state.kv_del(db, f"substitute_defer:{id}")  # before `busy`: a write that fails leaves the entry due
             with self.mu:
                 w["busy"] = True
-            self.state.kv_del(db, f"substitute_defer:{id}")
-            self._spawn(lambda w=w: self._swap_lost(w["lr"], w["info"], w["why"], True))
+            try:
+                self._spawn(lambda w=w: self._swap_lost(w["lr"], w["info"], w["why"], True))
+            except Exception:  # no thread: nothing would ever clear `busy`, and the row would wait for good
+                w["busy"] = False
+                raise
 
     def _lost_pass(self, db, now):
         """Every pass: lost rows are confirmed, restored or acted on. The confirming reads Usenet
@@ -2159,7 +2192,11 @@ class Runner:
                 log.error("re-download retry failed: %s", type(e).__name__)
             finally:
                 self._lost_running = False
-        self._spawn(run)
+        try:
+            self._spawn(run)
+        except Exception:  # no thread: the flag would end every later retry
+            self._lost_running = False
+            raise
 
     # ---- tierfs health the runner can see
 
@@ -2845,11 +2882,10 @@ class Runner:
                     continue
                 if self._someone_watching(row, now):
                     continue  # a player has it: L stays, the next poll tries again
-                path = self._find_disk(row)[0]
-                try:
-                    target = os.readlink(path)
-                except OSError:
+                link = self._l_link(row)
+                if link is None:  # L went while this poll decided: the put-backs below still run
                     continue
+                path, target = link
                 # the record is written (and read back) BEFORE the unlink: a crash in between
                 # leaves a record whose path still exists (dropped next pass), never a missing L
                 # nobody knows about; a write that failed means L is not touched at all
@@ -3103,6 +3139,11 @@ class Runner:
                 got = os.readlink(disk)
             except (OSError, TypeError):
                 got = None
+            if got is None and (not os.path.lexists(disk) or os.path.islink(disk)):
+                # L went since it was listed above (an arr rename, the mover; the lookups for
+                # other rows take a while), or is a link that cannot be read now: not replaced.
+                # The next pass judges it (gone or moved); only a real file at L fails the row
+                continue
             # by name, as ops does: a mount spelled another way still counts
             if got is not None and os.path.basename(got) == f"{row['id']}{ext}":
                 continue
@@ -3974,10 +4015,6 @@ class Runner:
                 if os.lstat(tmp).st_ino != ls.st_ino:  # not the file this repair was built from: put back
                     ops._exchange(tmp, lib)
                     return False
-                # on record before the move: a hold no record names is never pruned, and it stops this row's
-                # repairs and swaps for good (prune_held drops a record whose file is not there)
-                self.state.kv_update(db, "repair_held", lambda cur: {**(cur or {}), str(id): {
-                    "held": held, "ino": ls.st_ino, "ts": self.clock()}}, {})
                 os.rename(tmp, held)
                 tmp = None
                 ops._fsync_dir(os.path.dirname(lib))
