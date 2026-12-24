@@ -2125,10 +2125,14 @@ class Runner:
             if self._someone_watching(row, now):
                 w["next"] = now + PAGE_SWAP_RETRY
                 continue
+            self.state.kv_del(db, f"substitute_defer:{id}")  # before `busy`: a write that fails leaves the entry due
             with self.mu:
                 w["busy"] = True
-            self.state.kv_del(db, f"substitute_defer:{id}")
-            self._spawn(lambda w=w: self._swap_lost(w["lr"], w["info"], w["why"], True))
+            try:
+                self._spawn(lambda w=w: self._swap_lost(w["lr"], w["info"], w["why"], True))
+            except Exception:  # no thread: nothing would ever clear `busy`, and the row would wait for good
+                w["busy"] = False
+                raise
 
     def _lost_pass(self, db, now):
         """Every pass: lost rows are confirmed, restored or acted on. The confirming reads Usenet

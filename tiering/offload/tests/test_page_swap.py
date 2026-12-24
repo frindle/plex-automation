@@ -143,3 +143,26 @@ def test_a_swap_thread_that_cannot_start_leaves_the_row_to_the_old_way(tmp_path,
     assert h.run._night_swaps(w.db, lost, {}, page=True) == lost
     assert OLD not in h.run.night_swaps and OLD not in h.run.page_wait
 
+
+def test_a_parked_swap_whose_retry_could_not_start_is_tried_again(tmp_path, monkeypatch):
+    w, h, lost = _page(tmp_path, monkeypatch)
+    h.fp.session = True
+    h.run._night_swaps(w.db, lost, {}, page=True)
+    h.run.join()
+    h.fp.session = False
+    w.t[0] += R.PAGE_SWAP_RETRY + 1
+    h.run.clock = lambda: w.t[0]
+    real = h.run.state.kv_del
+
+    def locked(db, key):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr(h.run.state, "kv_del", locked)
+    try:
+        h.run._page_swap_retry(w.db)
+    except RuntimeError:
+        pass  # the page thread logs it and comes back
+    monkeypatch.setattr(h.run.state, "kv_del", real)
+    assert not h.run.page_wait[OLD]["busy"]
+    h.run._page_swap_retry(w.db)
+    h.run.join()
+    assert TR.owner_id(w) != OLD and OLD not in h.run.page_wait and OLD not in h.run.night_swaps
