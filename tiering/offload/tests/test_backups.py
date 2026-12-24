@@ -96,6 +96,8 @@ def test_a_failed_proof_moves_the_entry_down_or_out_and_never_blocks_a_rebuild(t
     left = [e["nzb"] for e in bk.load(w.db, row)]
     assert left == (["plan2.nzb"] if durable else ["plan2.nzb", "plan.nzb"])
     assert (w.sub.bad_releases(w.db, row["id"]) == ["plan.nzb"]) is durable
+    # once on the dead list, though the proof inside choose and the nightly's own set_proof both put it there
+    assert bk.dead(w.db, row) == (["plan.nzb"] if durable else [])
     # a rebuild still tries what is on the list: a failed proof is not a verdict on the bytes
     if not durable:
         monkeypatch.setattr(w.sub, "same_cut", lambda own, new, d, **k: None)
@@ -112,6 +114,24 @@ def test_prove_some_takes_a_few_rows_unproven_first_and_stops_with_the_runner(tm
     assert bk.prove_some(w.db, [w.row], lambda row, p: seen.append(p) or {"ok": True}) == 1
     assert bk.prove_some(w.db, [w.row], lambda row, p: seen.append(p) or {"ok": True}) == 0  # proven: left alone
     assert seen == ["plan.nzb"]
+
+
+def test_a_backup_never_tried_is_proven_before_a_failed_one_is_tried_again(tmp_path, monkeypatch):
+    w = TS.world(tmp_path, monkeypatch)
+    from offload import backups as bk
+    monkeypatch.setattr(bk, "PROVE_FILES", 1)
+    now = 100 * 86400.0
+    failed = bk.new_entry("plan.nzb")
+    failed["proven"] = {"ok": False, "why": "fewer subtitle tracks", "ts": now - bk.PROVE_RETRY_S}
+    bk.save(w.db, w.row, [failed])  # the row with the lower id: its retry is due
+    w.st.upsert(w.db, {"id": "bbbbbbbbbbbbbbbb", "lib_path": w.lib + ".b", "stub_path": w.row["stub_path"] + ".b",
+                       "state": "offloaded", "size": 1000, "nzb_path": "own.nzb", "nzb_path2": "plan2.nzb",
+                       "release_name": "Movie", "title": "Movie", "year": 2000, "kind": "movie"})
+    seen = []
+    rows = [w.row, w.st.get(w.db, "bbbbbbbbbbbbbbbb")]
+    assert bk.prove_some(w.db, rows, lambda row, p: seen.append(p) or {"ok": False, "why": "x"}, now=now) == 1
+    # else the retries of the first few rows take every night's proofs and no later row is ever proven
+    assert seen == ["plan2.nzb"]
 
 
 # ---- the nightly check
