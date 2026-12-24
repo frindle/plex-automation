@@ -4157,6 +4157,38 @@ def thd_whole(us, n):
     return us[:n]
 
 
+def thd_check(data):
+    """the lossless check byte a decoder compares in a major sync unit (the one thd_restart sets), None when it has none to read"""
+    try:
+        subs = [data[a:e] for a, e, _c in thd_substreams(data, data[4 + 16] >> 4)]
+    except IndexError:
+        return None
+    s = next((s for s in reversed(subs) if thd_has_restart(s)), None)
+    return None if s is None else int.from_bytes(s[:32], "big") >> 157 & 0xFF
+
+
+def thd_group(kept, key, us, at):
+    """us, the (track, tick, unit, ticks long) one block's encode gave a TrueHD track, in time order, with the units from the
+    last major sync before tick `at` (where two blocks of a long gap meet) to the next one as the block made first had them
+    (kept[key]). A decoder reads a unit against the state the major sync before it set, and two encodes do not give the same
+    units (the dither starts anew): a block cut inside the 16 units left the later ones to decode against the other encode's
+    state. A sync's check byte covers the units before it, so the two syncs where the encodes meet take the byte of the
+    encode those units are from. Unchanged when us lacks the whole group."""
+    sync = [i for i, x in enumerate(us) if frame_sync("A_TRUEHD", x[2])]
+    a, b = max((i for i in sync if us[i][1] < at), default=None), min((i for i in sync if us[i][1] >= at), default=None)
+    if a is None or b is None:
+        return us
+    # shortcut: kept in memory, so two blocks made before and after a restart still meet as cut; store it if that is ever heard
+    grp = kept.setdefault(key, us[a:b + 1])
+    if [x[1] for x in grp] != [x[1] for x in us[a:b + 1]]:
+        return us
+
+    def checked(x, y):  # unit x with the check byte of y
+        c = thd_check(y[2])
+        return x if c is None else (*x[:2], thd_restart(x[2], None, c), *x[3:])
+    return us[:a] + [checked(grp[0], us[a])] + grp[1:-1] + [checked(us[b], grp[-1])] + us[b + 1:]
+
+
 AUX_SHORT_S = 1.0  # sound that ends this long before the end asked for: no encoder's last frame is that long (0.4 s at most)
 
 
@@ -5857,8 +5889,13 @@ def aux_block(S, i0, i1):
             s["notes"].append(note)
         # ffmpeg's times are whole milliseconds from the encode's start: the same packet gets the same tick
         # whichever block's encode made it
-        aux += [(n, lo_n + tk((ms + round(ts_ * 1000)) / 1000), data, None if du is None else tk(du))
-                for ts_, data, du in pk]
+        us = [(n, lo_n + tk((ms + round(ts_ * 1000)) / 1000), data, None if du is None else tk(du))
+              for ts_, data, du in pk]
+        if t["codec"] == "A_TRUEHD":
+            for i, at in ((i0, lo_b), (i1, hi_b)):
+                if 0 < i < len(ivt):  # another block meets this one there
+                    us = thd_group(S.thd_edges, (n, i), us, at)
+        aux += us
     by = [[] for _ in range(i0, i1)]
     for x in aux:
         i = place(x[0], x[1], lay, ivt, end_t, tol, x[2], S.edge)
@@ -7059,7 +7096,7 @@ def plan(a, rep, work):
         sps_shared=sps_shared, tvoids=tvoids, meta=meta, fb=fb, rpus=rpus, cc=cc, xpatch=xpatch, xkey=xkey,
         copy_video=strat[vtn]["strategy"] == "copy",
         # a long gap: what aux_block and build_chunk make the other tracks' packets and the rates from
-        aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc,
+        aux_blocks=aux_blocks, aux_of=aux_of, aux_have=[], aux_done=set(), aux_made=set(), aux_enc=aux_enc, thd_edges={},
         ahash=getattr(a, "ahash", None), otracks=orig.tracks, aux_cmd=aux_cmd, aux_make=aux_make, lay=lay, tol=tol, edge=edge, rm=rm, rmap=rmap, toffs=toffs, off=off, kept_by=kept_by, ps_est=ps_est)
 
 

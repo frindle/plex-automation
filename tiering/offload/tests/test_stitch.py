@@ -2212,6 +2212,29 @@ def test_the_blocks_of_a_long_gap_join_with_no_packet_lost_and_none_twice(tmp_pa
     assert d2 == pytest.approx(60.1 - ms2 / 1000)
 
 
+@pytest.mark.parametrize("order", [((0, 3), (3, 6)), ((3, 6), (0, 3))])
+def test_the_truehd_units_around_a_block_join_are_one_encode_s_up_to_the_next_major_sync(tmp_path, monkeypatch, order):
+    # blocks are cut on cue intervals, not on the encoder's 16 units: the units after the join decoded against the
+    # state the other encode's major sync had set
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch, "A_TRUEHD")
+    runs = []
+
+    def aux_make(t, idx, ss, dur, out):  # as thd_block: the units from the major sync at or before ss, named by their encode
+        ms = round((ss - S.off - 99.99) * 1000)
+        j0 = ms * 6 // 5 // 16 * 16
+        runs.append(j0)
+        return [(st.thd_stamp(0.0, j, 1 / 1200, ms), b"....%s%d:%d" % (st.TRUEHD_MAJOR if j % 16 == 0 else b"unit", len(runs), j),
+                 1 / 1200) for j in range(j0, int((ms / 1000 + dur) * 1200) + 1)], False
+    S.aux_make = aux_make
+    got = {b: st.aux_block(S, *b) for b in order}
+    us = [x[2][8:].split(b":") for b in sorted(got) for iv in got[b] for x in iv if x[0] == 2]
+    assert [int(j) for _r, j in us] == list(range(len(us))) and len(us) > 70000  # none lost, none twice
+    join = sum(1 for iv in got[(0, 3)] for x in iv if x[0] == 2)  # the first unit of the later block
+    assert join % 16 and runs[order.index((3, 6))]  # the blocks meet inside a group, and the later encode is one of its own
+    assert {r for r, _j in us} == {b"1", b"2"} and all(len({r for r, _j in us[k:k + 16]}) == 1 for k in range(0, len(us), 16))
+    assert us[join][0] == b"1"  # the group is the encode's that made it first, whichever block that was
+
+
 def test_a_long_gap_refuses_a_donor_whose_audio_units_are_not_the_originals(tmp_path, monkeypatch):
     S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
     S.ahash = ({3: "A_AC3"}, [(5000, 3, 100000, -1, bytes(range(5)) * 20)])  # 20 units the donor's packets do not hold

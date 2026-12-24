@@ -177,6 +177,36 @@ def test_blocks_encoded_apart_on_the_major_grid_join_with_the_syncs_a_whole_enco
     check(tmp_path, orig, join(orig, a, b, run), 6, a, b)
 
 
+@pytest.mark.parametrize("later_first", [False, True])
+def test_two_blocks_that_meet_inside_the_16_units_play_as_each_encode_alone(tmp_path, later_first):
+    # a long gap's blocks are cut on cue intervals; the dither under 24 bits gives every encode units of its own
+    don, at = donor(tmp_path, "eac3", 6), 3205
+    a, b = ([(2, s + i, stitch.truehd_retime(x, (s + i) * 40 & 0xFFFF), 1) for i, x in enumerate(stretch(don, s * D, 3600, 6, 16, 6))]
+            for s in (0, 1600))
+
+    def play(us):
+        f = tmp_path / "p.thd"
+        f.write_bytes(b"".join(x[2] for x in us))
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "warning", "-i", str(f), "-f", "s32le", "-"], capture_output=True)
+        return r.stdout, r.stderr.count(b"ossless check failed")
+
+    def met(a, b):
+        return play([x for x in a if x[1] < at] + [x for x in b if x[1] >= at])
+    size, (pa, wa), (pb, wb) = 40 * 6 * 4, play(a), play(b)
+    assert wa == wb == 0
+
+    def whole(edge):  # each encode's own samples up to and from unit `edge`
+        return pa[:edge * size] + pb[(edge - 1600) * size:]
+    cut = met(a, b)  # as cut: a wrong check byte, and the units up to the next sync are neither encode's sound
+    assert cut[1] and cut[0] not in (whole(3200), whole(3205), whole(3216))
+    kept = {}
+    if later_first:
+        b = stitch.thd_group(kept, 0, b, at)
+    a = stitch.thd_group(kept, 0, a, at)
+    b = stitch.thd_group(kept, 0, b, at)
+    assert met(a, b) == (whole(3200 if later_first else 3216), 0)
+
+
 def test_retiming_a_donor_that_already_continues_the_timing_changes_no_byte(tmp_path):
     orig = original(tmp_path, "o", "5.1", 4)
     a = 3 * 16 + 4
