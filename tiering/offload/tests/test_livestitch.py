@@ -3124,6 +3124,28 @@ def test_a_failed_gpu_device_is_not_tried_three_times_with_the_same_command(stub
     assert calls == [0]
 
 
+def test_an_encode_that_failed_while_a_read_of_the_release_came_back_cut_is_not_the_gpus_fault(stub, monkeypatch):
+    # Whatever the encoder says about an input that ends early, on a GPU encoder the third failure
+    # was the GPU's: the stretch held at the same release (_machine) until the time limit, and the
+    # next release was never tried.
+    monkeypatch.setattr(ls, "GPU_WAIT_S", 0.0)
+    bad = {}
+
+    def build(S, c):
+        if cut:
+            bad[3] = time.monotonic()
+        raise sx.ToolError("encoder produced 10 frames, expected 48")
+    r = _rescue(stub, [], build=build)
+    r._serve = SimpleNamespace(pieces=SimpleNamespace(lock=threading.Lock(), bad=bad))
+    cut = True
+    with pytest.raises(sx.ToolError) as ei:
+        r._build_piece(None, 0, "hevc_qsv")
+    assert not isinstance(ei.value, ls._GpuGaveUp) and ls._blame(ei.value) == ""  # _again: retried, then the next release
+    cut = False  # the cut read was before this piece's tries: the GPU's fault as before
+    with pytest.raises(ls._GpuGaveUp):
+        r._build_piece(None, 0, "hevc_qsv")
+
+
 def test_a_donor_that_hands_bad_data_goes_to_the_next_release_without_a_retry_on_it(stub, monkeypatch):
     monkeypatch.setattr(ls, "RETRY_PAUSES", (30.0, 30.0))  # a retry on the same release would wait this long
     picks, n = [], [0]
