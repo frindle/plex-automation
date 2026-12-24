@@ -269,7 +269,8 @@ class Supervisor:
             if rc is not None:
                 log(f"tierfs exited ({rc}) before its health check answered")
                 return _exit_code(rc)
-            if self.clock() > deadline:
+            # asked once more: the arr guard above can take long (an arr that hangs); tierfs may have come up meanwhile
+            if self.clock() > deadline and not self.check(s.tierfs_url):
                 log(f"tierfs did not answer its health check within {s.wait_s:.0f}s")
                 stop("tierfs", tierfs, s.tierfs_stop_s)
                 return 1

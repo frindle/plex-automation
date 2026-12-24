@@ -368,6 +368,26 @@ def test_the_arrs_are_held_before_tierfs_starts_and_retried_until_one_answers(tm
     assert w.starts("runner")[0] >= 1060
 
 
+def test_tierfs_that_came_up_while_an_arr_was_asked_is_not_stopped(tmp_path):
+    ws = []
+
+    def guard(env):
+        if ws[0].procs["tierfs"]:
+            ws[0].t += 30  # an arr that hangs: the ask outlasts what is left of the wait for tierfs
+        return False
+
+    def hook(w):
+        if w.runner:
+            w.sup.signal = signal.SIGTERM
+    w = World(hook, healthy=lambda w, url: w.t >= 1020)
+    ws.append(w)
+    sup = sv.Supervisor(settings(tmp_path, SUPERVISE_TIERFS_WAIT_S="20", SUPERVISE_GUARD_RETRY_S="10"),
+                        popen=w.popen, clock=w.clock, sleep=w.sleep, check=w.check, detach=lambda p: None, guard=guard)
+    w.sup = sup
+    assert sup.run() == 0
+    assert w.starts("runner")
+
+
 def test_a_guard_that_raises_never_keeps_tierfs_from_starting(tmp_path):
     def guard(env):
         raise RuntimeError("boom")
