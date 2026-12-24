@@ -1697,6 +1697,23 @@ def original_held(db, id) -> bool:
         return True
 
 
+def _line_held(db, id) -> bool:
+    """`original_held` for `id` or for any row that took its place since. The undo record of a
+    replaced row is pruned, so the line is followed by the `restore_done` a swap writes on the
+    row it replaces."""
+    seen = set()
+    try:
+        while id and id not in seen:
+            if original_held(db, id):
+                return True
+            seen.add(id)
+            id = next((e["detail"]["substitute"] for e in reversed(st.events(db, id))
+                       if e["kind"] == "restore_done" and e["detail"].get("substitute")), None)
+    except Exception:  # noqa: BLE001  # cannot tell: keep it
+        return True
+    return False
+
+
 def swap_original(db, id) -> bool:
     """True while the row `id` is, or may be, a swap's original: an undo record or the journal names it. Unlike
     `original_held` this outlives the proof: the hold and the undo stay, so a proven swap is still undoable."""
@@ -1756,7 +1773,7 @@ def prune_holds(db, d: Deps) -> int:
         # by an upgrade), has no proof to wait for: the hold goes after the same grace days
         orphan = new is None or (new["state"] not in ("offloaded", "promoting", "whole")
                                  and new.get("lib_path") != u.get("new_share"))
-        if orphan and original_held(db, nid):
+        if orphan and _line_held(db, nid):
             continue  # another release took its place and is not proven yet: this hold may be the only whole copy
         if not orphan and (new is None or old is None
                            or new["state"] not in ("offloaded", "promoting", "whole")

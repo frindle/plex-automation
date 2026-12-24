@@ -172,8 +172,16 @@ def test_the_hold_stays_while_what_replaced_its_substitute_is_not_proven(tmp_pat
     w.st.upsert(w.db, {**{k: v for k, v in s1.items() if k in w.st.COLUMNS}, "id": "s2", "sha256": None})
     w.sub._put(w.db, w.sub.UNDO_KEY, "s2", {"old": nid})
     assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
+    # that one is replaced in turn, still unproven: its undo record is pruned, the line is followed
     with w.db:
-        w.db.execute("UPDATE files SET sha256='ab' WHERE id='s2'")
+        w.db.execute("UPDATE files SET state='failed', lib_path='/gone/y' WHERE id='s2'")
+    w.st.log_event(w.db, nid, "restore_done", {"substitute": "s2"})
+    w.st.upsert(w.db, {**{k: v for k, v in s1.items() if k in w.st.COLUMNS}, "id": "s3", "sha256": None})
+    w.sub._put(w.db, w.sub.UNDO_KEY, "s3", {"old": "s2"})
+    w.sub._del(w.db, w.sub.UNDO_KEY, "s2")
+    assert w.sub.prune_holds(w.db, w.deps) == 0 and os.path.lexists(w.held)
+    with w.db:
+        w.db.execute("UPDATE files SET sha256='ab' WHERE id='s3'")
     assert w.sub.prune_holds(w.db, w.deps) == 1 and not os.path.lexists(w.held)
 
 
