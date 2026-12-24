@@ -1458,18 +1458,24 @@ def test_a_piece_the_release_cannot_fit_is_built_from_the_next_and_the_first_pie
 
 def test_the_error_stands_only_after_the_time_limit_not_a_count_of_releases(stub, monkeypatch):
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
-    monkeypatch.setattr(ls, "GIVE_UP_S", 5.0)
+    monkeypatch.setattr(ls, "GIVE_UP_S", 3600.0)
     monkeypatch.setattr(ls, "HOLD_PAUSES", (0.01,))
     monkeypatch.setattr(ls, "GPU_TRIES", 1)
     picks, told = [], []
+    pick = _picker(picks)
+
+    def until_six(remote=None, skip=()):  # the limit passes at the sixth pick, however slow the machine is
+        if len(picks) == 5:
+            ls.GIVE_UP_S = 0.0
+        return pick(remote, skip)
 
     def build(S, c):
         raise sx.ToolError("ffmpeg failed")
-    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker(picks), encoder=("libx264", "veryfast"),
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, until_six, encoder=("libx264", "veryfast"),
                   plan=_plan, build=build, on_error=told.append)
-    _run(r)
+    _run(r, 60.0)
     assert isinstance(r.error(), sx.ToolError) and told == [r.error()]
-    assert len(picks) > 4 and picks[:2] == [[], ["/r/other1.mkv"]]  # more than the old cap of releases
+    assert len(picks) == 6 and picks[:2] == [[], ["/r/other1.mkv"]]  # more than the old cap of releases
     assert len(r.failures) <= ls.FAILURES_KEPT
     assert not ls.applied(stub.path, ID)
 
