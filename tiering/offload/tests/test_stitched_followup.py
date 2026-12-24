@@ -339,3 +339,22 @@ def test_a_repair_whose_swap_did_not_happen_keeps_no_hold_record(tmp_path, monke
     assert h.run._repair_one(OLD) is False
     assert open(w.lib, "rb").read() == old and not os.path.lexists(w.held)
     assert OLD not in h.run._kv_get(h.run._open(), "repair_held", {})
+
+
+def test_a_follow_up_that_cannot_start_is_tried_again(tmp_path, monkeypatch):
+    # an id left in `stitching` with no thread for it would never get its follow-up
+    w = local_world(tmp_path, monkeypatch)
+    h = runner_for(tmp_path, monkeypatch, w)
+    queue(h)
+
+    def spawn(fn):
+        raise RuntimeError("can't start new thread")
+    h.run._spawn = spawn
+    try:
+        h.run._stitched_pass(h.run._open(), h.run.clock())
+    except RuntimeError:
+        pass
+    assert OLD not in h.run.stitching
+    del h.run._spawn  # threads start again: the next pass takes the id
+    settle(h)
+    assert h.calls == [OLD]

@@ -753,3 +753,47 @@ def test_a_bad_chunk_in_an_offload_stopped_after_its_punch_is_kept_for_the_reche
     w.state.rows["x"].update(state="offloaded", updated_ts=NIGHT + 60)  # the offload went on and ended
     w.runner._bad_chunks(w.runner.db(), NIGHT + 120)
     assert asked == ["offloaded"] and "x" not in w.runner.pending_bad
+
+
+def _no_thread(fn):
+    raise RuntimeError("can't start new thread")
+
+
+def test_a_recheck_that_cannot_start_keeps_the_event_and_unmarks_the_id(tmp_path, monkeypatch):
+    # an id left in `rechecking` drops every later bad chunk of its file until a restart
+    ev = tmp_path / "events.jsonl"
+    ev.write_text(json.dumps({"ts": NIGHT + 1, "id": "x", "ev": "bad_chunk", "offset": 8}) + "\n")
+    w = World(tmp_path, monkeypatch, events=str(ev))
+    w.row("x", 1, w.movie(1), "offloaded")
+    w.runner.deps.recheck = lambda db, row, off: True
+    monkeypatch.setattr(w.runner, "_spawn", _no_thread)
+    with pytest.raises(RuntimeError):
+        w.runner._bad_chunks(w.runner.db(), NIGHT + 2)
+    assert "x" not in w.runner.rechecking and w.runner.pending_bad["x"]["held"] is True
+
+
+def test_a_hash_build_that_cannot_start_is_tried_again(w, monkeypatch):
+    # "once per id per process" must not mean never when no thread started for it
+    w.runner.deps.hash_resume = lambda db, id: True
+    with open(os.path.join(w.cfg.manifests, "n.json"), "w") as f:
+        json.dump({"id": "n", "pending": True}, f)
+    w.row("n", 1, w.movie(1), "offloaded")
+    monkeypatch.setattr(w.runner, "_spawn", _no_thread)
+    with pytest.raises(RuntimeError):
+        w.runner._resume_hashes()
+    assert "n" not in w.runner.hash_resumed
+
+
+def test_workers_that_cannot_start_are_not_counted(w, monkeypatch):
+    # a worker counted and never started would leave the pool one short until a restart
+    r = w.runner
+    monkeypatch.setattr(r, "_spawn", _no_thread)
+    r.promote_todo.extend(["a", "b"])
+    with pytest.raises(RuntimeError):
+        r._spawn_promote_workers()
+    assert r.promote_workers == 0
+    with r.demote_cv:
+        r.demote_todo.append("a")
+    with pytest.raises(RuntimeError):
+        r._spawn_demote_worker()
+    assert r.demote_workers == 0

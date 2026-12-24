@@ -3832,7 +3832,12 @@ class Runner:
                 if not self._replace_due(db, id):
                     continue
                 self.stitching.add(id)
-            self._spawn(lambda id=id: self._stitched_one(id))
+            try:
+                self._spawn(lambda id=id: self._stitched_one(id))
+            except BaseException:  # no thread: the id would never be tried again
+                with self.mu:
+                    self.stitching.discard(id)
+                raise
 
     def _plex_list(self, db, pend):
         """`plex-sps.list` beside the tierfs mount, for the Plex Transcoder wrapper (tiering/offload/plex-transcoder-wrap.sh),
@@ -4280,7 +4285,11 @@ class Runner:
                     log.error("hash resume %s raised %s", id, type(e).__name__)
                     self._hash_stopped(id)
             log.info("resuming the hash build of %s", id)
-            self._spawn(run)
+            try:
+                self._spawn(run)
+            except BaseException:  # no thread: "once per process" would mean never
+                self.hash_resumed.discard(id)
+                raise
 
     def _hash_stopped(self, id):
         """A hash build stopped (a read fault, a zero run): the manifest is still pending, so ask
@@ -4490,7 +4499,16 @@ class Runner:
                 # chunk again, after pauses, off the pass thread
                 with self.mu:
                     self.rechecking.add(id)
-                self._spawn(lambda id=id, ev=ev: self._recheck_then_fail(id, ev))
+                try:
+                    self._spawn(lambda id=id, ev=ev: self._recheck_then_fail(id, ev))
+                except BaseException:
+                    # no thread: an id left "rechecking" drops every later bad chunk of its file.
+                    # The event is kept for the next pass.
+                    with self.mu:
+                        self.rechecking.discard(id)
+                    ev["held"] = True
+                    self.pending_bad[id] = ev
+                    raise
                 continue
             self._fail_bad_chunk(db, id, row, ev, now)
 
@@ -5180,8 +5198,13 @@ class Runner:
             n = max(min(self.cfg.promote_concurrency - self.promote_workers,
                         len(self.promote_todo)), 0)
             self.promote_workers += n
-        for _ in range(n):
-            self._spawn(self._promote_worker)
+        for i in range(n):
+            try:
+                self._spawn(self._promote_worker)
+            except BaseException:  # no thread: a worker counted and never started is one fewer for good
+                with self.mu:
+                    self.promote_workers -= n - i
+                raise
 
     def _next_promote(self):
         with self.mu:
@@ -5398,8 +5421,13 @@ class Runner:
             n = min(self.cfg.demote_concurrency, len(self.demote_todo)) - self.demote_workers
             self.demote_workers += max(0, n)
             self.demote_cv.notify_all()
-        for _ in range(max(0, n)):
-            self._spawn(self._demote_worker)
+        for i in range(max(0, n)):
+            try:
+                self._spawn(self._demote_worker)
+            except BaseException:  # no thread: a worker counted and never started is one fewer for good
+                with self.demote_cv:
+                    self.demote_workers -= n - i
+                raise
 
     def _reserved(self, skip=None, before=None) -> int:
         """Bytes of the demotes started and not yet ended (their own count in n["bytes"] only at the end).
