@@ -109,6 +109,7 @@ TRACKS, TRACKENTRY, TRACKNUMBER, TRACKTYPE, CODECID, CODECPRIVATE = 0x1654AE6B, 
 DEFDUR, LANGUAGE, LANGBCP47, VIDEO, PIXW, PIXH = 0x23E383, 0x22B59C, 0x22B59D, 0xE0, 0xB0, 0xBA
 AUDIO, SAMPFREQ, CHANNELS, BITDEPTH = 0xE1, 0xB5, 0x9F, 0x6264
 BLOCKADDMAP, BLOCKADDTYPE, BLOCKADDEXTRA = 0x41E4, 0x41E7, 0x41ED  # where Matroska keeps the dvcC/dvvC/dvwC record
+CONTENTENCS, CONTENTENC = 0x6D80, 0x6240  # a track whose blocks are stored encoded: header stripping, zlib, encryption
 CUES, CUEPOINT, CUETIME, CUETRACKPOS, CUETRACK, CUECLUSTERPOS = 0x1C53BB6B, 0xBB, 0xB3, 0xB7, 0xF7, 0xF1
 CUERELPOS, CUEBLOCKNUM = 0xF0, 0x5378
 CLUSTER, TIMESTAMP, SIMPLEBLOCK, BLOCKGROUP, BLOCK, BLOCKDUR, REFBLOCK = 0x1F43B675, 0xE7, 0xA3, 0xA0, 0xA1, 0x9B, 0xFB
@@ -466,6 +467,8 @@ def parse_tracks(buf) -> dict:
                 t["dd"] = _u(buf[a:b])
             elif e in (LANGUAGE, LANGBCP47):
                 t["lang"] = lang_key(bytes(buf[a:b]).decode("ascii", "replace").strip("\0"))
+            elif e == CONTENTENCS:
+                t["enc"] = any(e2 == CONTENTENC for e2, _a, _b in children(buf, a, b))
             elif e == BLOCKADDMAP:
                 bt = ex = None
                 for e2, a2, b2 in children(buf, a, b):
@@ -715,12 +718,36 @@ def _open_ro(path):
     return f, os.fstat(f.fileno()).st_size
 
 
+class _Punched:
+    """a local file read as its stub will read once [lo, hi) is punched: zeros there (lost_blocker)"""
+
+    def __init__(self, f, lo, hi):
+        self.f, self.lo, self.hi = f, lo, hi
+
+    def seek(self, pos):
+        return self.f.seek(pos)
+
+    def read(self, n=-1):
+        at = self.f.tell()
+        d = self.f.read(n)
+        a, b = max(self.lo - at, 0), min(self.hi - at, len(d))
+        return d if b <= a else d[:a] + bytes(b - a) + d[b:]
+
+    def close(self):
+        self.f.close()
+
+
+INDEX_MAX = 256 << 20  # far above any real SeekHead, Info, Tracks or Cues (a cue for every frame of three tracks is about 10 MiB)
+
+
 class MkvLayout:
     """Matroska container layer: header, tracks, cues, cluster reading, cluster packing."""
 
-    def __init__(self, path):
+    def __init__(self, path, hole=None):
         self.path = path
         self.f, self.size = _open_ro(path)
+        if hole:
+            self.f = _Punched(self.f, *hole)
         head = self.f.read(64)
         if head[4:8] in (b"ftyp", b"moov", b"mdat"):
             raise Unsupported("mp4: not Matroska (mp4stitch reads it)")
@@ -783,10 +810,19 @@ class MkvLayout:
                 return
             pos += p + size
 
+    def _fit(self, ps, n):
+        """the payload size of an index element that is read whole (SeekHead, Info, Tracks, Cues), never past the
+        segment: a damaged or unknown size must not read the rest of the file into memory"""
+        n = max(0, self.end - ps if n is None else min(n, self.end - ps))
+        if n > INDEX_MAX:
+            raise Unsupported("an index element of %d bytes" % n)
+        return n
+
     def _load(self):
         found, seek, damaged = {}, {}, False
         for eid, hs, ps, size in self.level1():
             if eid == SEEKHEAD:
+                size = self._fit(ps, size)
                 for e, a, b in children(self._read(ps, size)):
                     if e == SEEK:
                         buf = self._read(ps, size)
@@ -811,6 +847,7 @@ class MkvLayout:
                 _, p = read_id(h, 0)
                 size, p = read_size(h, p)
                 found[eid] = (seek[eid] + p, size)
+        found = {eid: (ps, self._fit(ps, n)) for eid, (ps, n) in found.items()}
         if INFO in found:
             ps, n = found[INFO]
             buf = self._read(ps, n)
@@ -1042,7 +1079,7 @@ def stretch_ps(m, vt, before, after_data):
     now = inband_sets(codec, n, m.first_key(before, vt.get("number"))) or parse_cp(codec, vt["private"])["nals"]
     end = inband_sets(codec, n, after_data)
     # shortcut: a change between two keyframes inside the stretch is not seen (its data is lost)
-    if end and end != now:
+    if not set(end) <= set(now):  # the same sets in another order, or only some of them again, are no change
         raise OrigRefuse("its parameter sets change at the keyframe that ends the stretch")
     return dict(vt, private=cp_with_sets(codec, vt["private"], now))
 
@@ -5547,11 +5584,25 @@ def lost_blocker(path, A, B):
         vt = next((t for t in otr if t["type"] == 1), None)
         if vt is None:
             return "no video track"
+        if any(t.get("enc") for t in otr if t["type"] in (1, 2)):
+            # a rebuilt block is written plain, and a player undoes the track's encoding on it too (the stripped header
+            # put in front of a whole frame): the stretch would not decode
+            # shortcut: such a file stays local, until the block reader and writer apply the track's encoding
+            return "a video or audio track stored with a content encoding (header stripping, compression)"
         vcues = m.vcues()
         ca = next((c for c in vcues if c[1] == A), None)
         cb = next((c for c in vcues if c[1] == B), None)
         if not ca or not cb or cb[1] <= ca[1]:
             return "no video cue pair around the gap"
+        # take() and the plan open the stub: an index found only by walking the clusters (no SeekHead entry for the Cues,
+        # a damaged Cues indexed from the block headers) reads zeros in the hole, and no lost chunk would ever be taken
+        try:
+            p = MkvLayout(path, hole=(A, B))
+        except Exception as e:  # noqa: BLE001
+            return "layout once punched: %s" % type(e).__name__
+        p.f.close()
+        if (p.vcues(), p.tracks) != (vcues, m.tracks):
+            return "layout once punched: other cues or tracks"
         pos = [c for c in vcues if A <= c[1] <= B]  # plan(): the cue intervals of the gap
         ivt, end_t = [t for t, _p in pos[:-1]], pos[-1][0]
         nxt = next(m.clusters(B, m.end, strict=False), None)

@@ -170,6 +170,21 @@ def _expect_cues(m, seg0, rel):
     return m.vcues() == [(i * 2000, seg0 + r) for i, r in enumerate(rel)]
 
 
+def test_a_damaged_index_size_never_reads_the_rest_of_the_file_into_memory(tmp_path, monkeypatch):
+    p = str(tmp_path / "s.mkv")
+    seg0, rel = make_mkv(p)
+    with open(p, "r+b") as f:  # the Cues say they run on for an unknown size
+        f.seek(f.read().rindex(st.enc_id(st.CUES)) + 4)
+        f.write(b"\xff")
+    reads, real = [], st.MkvLayout._read
+    monkeypatch.setattr(st.MkvLayout, "_read", lambda self, pos, n: reads.append(n) or real(self, pos, n))
+    assert _expect_cues(st.MkvLayout(p), seg0, rel)  # read to the end of the segment
+    assert all(n is not None and n <= os.path.getsize(p) for n in reads)
+    monkeypatch.setattr(st, "INDEX_MAX", 8)
+    with pytest.raises(st.Unsupported, match="index element"):
+        st.MkvLayout(p)
+
+
 def _bad_seek(data, eid, pos):
     """the SeekHead entry of eid pointing at pos"""
     key = st.element(st.SEEKID, st.enc_id(eid)) + st.enc_id(st.SEEKPOS) + b"\x84"
@@ -1189,6 +1204,50 @@ def test_lost_blocker_runs_the_plans_dead_range_model_on_the_punch(tmp_path, mon
     assert st.lost_blocker(p, A, B).startswith("dead-range model: ZeroDivisionError")
     assert st.lost_blocker(p, A, A + 1) == "no video cue pair around the gap"
     assert st.lost_blocker(str(tmp_path / "none.mkv"), A, B).startswith("layout: ")
+
+
+@pytest.mark.real_lost_gate
+def test_lost_blocker_keeps_a_file_whose_punched_stub_could_not_be_opened(tmp_path, monkeypatch):
+    p = str(tmp_path / "a.mkv")
+    make_mkv(p, n_clusters=6, dur=12000.0)
+    vcues = st.MkvLayout(p).vcues()
+    A, B = vcues[1][1], vcues[4][1]
+    monkeypatch.setattr(st, "ffprobe_json", lambda path, *a: {"streams": [{"r_frame_rate": "0/0"}]})
+    monkeypatch.setattr(st, "lost_model", lambda *a: None)
+    assert st.lost_blocker(p, A, B) is None  # the SeekHead points at the Cues: the stub opens without the middle
+    with open(p, "r+b") as f:  # the same file with no SeekHead entry for its Cues (the entry now names Tags)
+        f.seek(f.read().index(st.enc_id(st.CUES)))
+        f.write(st.enc_id(0x1254C367))
+    assert st.MkvLayout(p).vcues() == vcues  # whole, a walk over the clusters finds them
+    assert st.lost_blocker(p, A, B) == "layout once punched: ValueError"
+    with open(p, "r+b") as f:  # and so the stub reads: the walk meets the hole
+        f.seek(A)
+        f.write(bytes(B - A))
+    with pytest.raises(ValueError):
+        st.MkvLayout(p)
+
+
+@pytest.mark.real_lost_gate
+def test_lost_blocker_keeps_a_file_whose_audio_or_video_blocks_are_stored_encoded(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "ffprobe_json", lambda path, *a: {"streams": [{"r_frame_rate": "0/0"}]})
+    monkeypatch.setattr(st, "lost_model", lambda *a: None)
+    # ContentEncodings: header stripping (ContentCompAlgo 3) of the AC-3 sync word, as an old muxer wrote by default
+    enc = st.element(st.CONTENTENCS, st.element(st.CONTENTENC, st.element(0x5034, st.element(0x4254, st.uint(3))
+                                                                             + st.element(0x4255, b"\x0b\x77"))))
+
+    def blocker(*extra):  # extra: what follows the video, audio and subtitle TrackEntry's own fields
+        kinds = ((1, 1, "V_MPEGH/ISO/HEVC"), (2, 2, "A_AC3"), (3, 17, "S_HDMV/PGS"))
+        p = str(tmp_path / "a.mkv")
+        make_mkv(p, n_clusters=6, dur=12000.0, tracks_body=b"".join(
+            st.element(st.TRACKENTRY, _track(*k)[2:] + x) for k, x in zip(kinds, extra)))
+        m = st.MkvLayout(p)
+        return st.lost_blocker(p, m.vcues()[1][1], m.vcues()[4][1]), [bool(t.get("enc")) for t in m.tracks.values()]
+
+    why = "a video or audio track stored with a content encoding (header stripping, compression)"
+    assert blocker(b"", enc, b"") == (why, [False, True, False])
+    assert blocker(enc, b"", b"") == (why, [True, False, False])
+    # a subtitle packet goes back as it was stored (kept_subs); an empty ContentEncodings encodes nothing
+    assert blocker(b"", st.element(st.CONTENTENCS, b""), enc) == (None, [False, False, True])
 
 
 def test_frame_grid_still_refuses_a_rate_change():
@@ -2949,6 +3008,12 @@ def test_an_mkv_with_parameter_sets_only_in_band_gets_them_from_its_first_keyfra
         assert st.parse_cp(vt["codec"], st.stretch_ps(m, vt, 1, key2)["private"])["nals"] == [_VPS, sps2, _PPS]
         with pytest.raises(st.OrigRefuse, match="parameter sets change"):
             st.stretch_ps(m, vt, 1, au)
+        # the same sets in another order, or only some of them again, change nothing: no refusal
+        for sets in ([_PPS, sps2, _VPS], [_PPS], []):
+            got = st.stretch_ps(m, vt, 1, st.length_prefixed(sets + [_IDR], 4))
+            assert st.parse_cp(vt["codec"], got["private"])["nals"] == [_VPS, sps2, _PPS]
+        with pytest.raises(st.OrigRefuse, match="parameter sets change"):  # one of them with other bytes still does
+            st.stretch_ps(m, vt, 1, st.length_prefixed([_SPS, _IDR], 4))
     finally:
         m.f.close()
 
