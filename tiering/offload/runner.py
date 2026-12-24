@@ -3892,9 +3892,10 @@ class Runner:
                     or id in self.promote_running:
                 return False
             self.replacing.add(id)
-        tmp = None
+        tmp = noted = None
         try:
             db = self._open()
+            self._repair_hold_forget(db, id)  # what a stop between the record and the swap left
             row = self.state.get(db, id)
             was = ((self._kv_get(db, "stitched_pending", {}) or {}).get(str(id)) or {}).get("was")
             lib = self._resolve_disk(row) if row else None
@@ -3932,6 +3933,11 @@ class Runner:
                         != (ls.st_ino, ls.st_size, ls.st_mtime_ns):
                     log.info("repair %s deferred: the file is in use or changed", id)
                     return False
+                # recorded before the swap: a stop right after it must leave a hold `prune_held` knows of.
+                # A full-size file nobody removes at that name would refuse every later repair and swap.
+                self.state.kv_update(db, "repair_held", lambda cur: {**(cur or {}), str(id): {
+                    "held": held, "ino": ls.st_ino, "ts": self.clock()}}, {})
+                noted = db
                 ops._exchange(tmp, lib)
                 if os.lstat(tmp).st_ino != ls.st_ino:  # not the file this repair was built from: put back
                     ops._exchange(tmp, lib)
@@ -3939,8 +3945,6 @@ class Runner:
                 os.rename(tmp, held)
                 tmp = None
                 ops._fsync_dir(os.path.dirname(lib))
-                self.state.kv_update(db, "repair_held", lambda cur: {**(cur or {}), str(id): {
-                    "held": held, "ino": ls.st_ino, "ts": self.clock()}}, {})
                 self.state.update_if(db, id, "whole", sha256=was)
                 hook.repaired(stats.get("chunks", 0), stats)
                 self.state.log_event(db, id, "stitched_repaired", {"bytes": stats["bytes"], "was": was})
@@ -3955,8 +3959,21 @@ class Runner:
                     os.unlink(tmp)
                 except OSError:
                     pass
+            if noted is not None:
+                self._repair_hold_forget(noted, id)
             with self.mu:
                 self.replacing.discard(id)
+
+    def _repair_hold_forget(self, db, id):
+        """Drop the kv `repair_held` record of a hold that was never made (the repair stopped before
+        its swap): `prune_held` must not take a later file at that name for it. Never raises."""
+        try:
+            h = (self._kv_get(db, "repair_held", {}) or {}).get(str(id))
+            if isinstance(h, dict) and not os.path.lexists(str(h.get("held") or "")):
+                self.state.kv_update(db, "repair_held",
+                                     lambda cur: {k: v for k, v in (cur or {}).items() if k != str(id)}, {})
+        except Exception as e:  # noqa: BLE001
+            log.warning("repair hold record of %s not dropped: %s", id, type(e).__name__)
 
     def _prune_held(self, db):
         """The stitched files a repair took out of the library go after the swap grace days."""

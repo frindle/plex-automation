@@ -311,3 +311,31 @@ def test_a_crash_after_the_exchange_is_finished_by_the_next_try(tmp_path, monkey
     settle(h)
     assert h.calls == [] and pending(h) == {}
     assert open(w.lib, "rb").read() == b"the exact original!" and w.st.get(w.db, OLD)["sha256"] == WAS
+
+
+def test_a_stop_right_after_the_swap_leaves_a_hold_the_prune_knows_of(tmp_path, monkeypatch):
+    # the stitched file is out of the library and the row's sha256 was not written (here the directory
+    # sync fails; a kill does the same): the hold must be on record, or nothing ever removes that
+    # full-size file and its name refuses every later repair and release swap
+    w, h = repairable(tmp_path, monkeypatch)
+    old = open(w.lib, "rb").read()
+
+    def boom(path):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(h.runner.ops, "_fsync_dir", boom)
+    assert h.run._repair_one(OLD) is False
+    assert open(w.lib, "rb").read() == b"the exact original!" and open(w.held, "rb").read() == old
+    rec = h.run._kv_get(h.run._open(), "repair_held", {})[OLD]
+    assert rec["held"] == w.held and rec["ino"] == os.lstat(w.held).st_ino
+
+
+def test_a_repair_whose_swap_did_not_happen_keeps_no_hold_record(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    old = open(w.lib, "rb").read()
+
+    def boom(a, b):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(h.runner.ops, "_exchange", boom)
+    assert h.run._repair_one(OLD) is False
+    assert open(w.lib, "rb").read() == old and not os.path.lexists(w.held)
+    assert OLD not in h.run._kv_get(h.run._open(), "repair_held", {})
