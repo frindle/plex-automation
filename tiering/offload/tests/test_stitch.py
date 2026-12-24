@@ -1227,6 +1227,29 @@ def test_lost_blocker_keeps_a_file_whose_punched_stub_could_not_be_opened(tmp_pa
         st.MkvLayout(p)
 
 
+@pytest.mark.real_lost_gate
+def test_lost_blocker_keeps_a_file_whose_audio_or_video_blocks_are_stored_encoded(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "ffprobe_json", lambda path, *a: {"streams": [{"r_frame_rate": "0/0"}]})
+    monkeypatch.setattr(st, "lost_model", lambda *a: None)
+    # ContentEncodings: header stripping (ContentCompAlgo 3) of the AC-3 sync word, as an old muxer wrote by default
+    enc = st.element(st.CONTENTENCS, st.element(st.CONTENTENC, st.element(0x5034, st.element(0x4254, st.uint(3))
+                                                                             + st.element(0x4255, b"\x0b\x77"))))
+
+    def blocker(*extra):  # extra: what follows the video, audio and subtitle TrackEntry's own fields
+        kinds = ((1, 1, "V_MPEGH/ISO/HEVC"), (2, 2, "A_AC3"), (3, 17, "S_HDMV/PGS"))
+        p = str(tmp_path / "a.mkv")
+        make_mkv(p, n_clusters=6, dur=12000.0, tracks_body=b"".join(
+            st.element(st.TRACKENTRY, _track(*k)[2:] + x) for k, x in zip(kinds, extra)))
+        m = st.MkvLayout(p)
+        return st.lost_blocker(p, m.vcues()[1][1], m.vcues()[4][1]), [bool(t.get("enc")) for t in m.tracks.values()]
+
+    why = "a video or audio track stored with a content encoding (header stripping, compression)"
+    assert blocker(b"", enc, b"") == (why, [False, True, False])
+    assert blocker(enc, b"", b"") == (why, [True, False, False])
+    # a subtitle packet goes back as it was stored (kept_subs); an empty ContentEncodings encodes nothing
+    assert blocker(b"", st.element(st.CONTENTENCS, b""), enc) == (None, [False, False, True])
+
+
 def test_frame_grid_still_refuses_a_rate_change():
     ts = [round(k * DD24 / 1e6) for k in range(1440)]
     ts += [ts[-1] + round(k * 1e9 / 25 / 1e6) for k in range(1, 240)]

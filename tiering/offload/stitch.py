@@ -109,6 +109,7 @@ TRACKS, TRACKENTRY, TRACKNUMBER, TRACKTYPE, CODECID, CODECPRIVATE = 0x1654AE6B, 
 DEFDUR, LANGUAGE, LANGBCP47, VIDEO, PIXW, PIXH = 0x23E383, 0x22B59C, 0x22B59D, 0xE0, 0xB0, 0xBA
 AUDIO, SAMPFREQ, CHANNELS, BITDEPTH = 0xE1, 0xB5, 0x9F, 0x6264
 BLOCKADDMAP, BLOCKADDTYPE, BLOCKADDEXTRA = 0x41E4, 0x41E7, 0x41ED  # where Matroska keeps the dvcC/dvvC/dvwC record
+CONTENTENCS, CONTENTENC = 0x6D80, 0x6240  # a track whose blocks are stored encoded: header stripping, zlib, encryption
 CUES, CUEPOINT, CUETIME, CUETRACKPOS, CUETRACK, CUECLUSTERPOS = 0x1C53BB6B, 0xBB, 0xB3, 0xB7, 0xF7, 0xF1
 CUERELPOS, CUEBLOCKNUM = 0xF0, 0x5378
 CLUSTER, TIMESTAMP, SIMPLEBLOCK, BLOCKGROUP, BLOCK, BLOCKDUR, REFBLOCK = 0x1F43B675, 0xE7, 0xA3, 0xA0, 0xA1, 0x9B, 0xFB
@@ -466,6 +467,8 @@ def parse_tracks(buf) -> dict:
                 t["dd"] = _u(buf[a:b])
             elif e in (LANGUAGE, LANGBCP47):
                 t["lang"] = lang_key(bytes(buf[a:b]).decode("ascii", "replace").strip("\0"))
+            elif e == CONTENTENCS:
+                t["enc"] = any(e2 == CONTENTENC for e2, _a, _b in children(buf, a, b))
             elif e == BLOCKADDMAP:
                 bt = ex = None
                 for e2, a2, b2 in children(buf, a, b):
@@ -5535,6 +5538,11 @@ def lost_blocker(path, A, B):
         vt = next((t for t in otr if t["type"] == 1), None)
         if vt is None:
             return "no video track"
+        if any(t.get("enc") for t in otr if t["type"] in (1, 2)):
+            # a rebuilt block is written plain, and a player undoes the track's encoding on it too (the stripped header
+            # put in front of a whole frame): the stretch would not decode
+            # shortcut: such a file stays local, until the block reader and writer apply the track's encoding
+            return "a video or audio track stored with a content encoding (header stripping, compression)"
         vcues = m.vcues()
         ca = next((c for c in vcues if c[1] == A), None)
         cb = next((c for c in vcues if c[1] == B), None)
