@@ -2037,7 +2037,8 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
                          {})
             if not st.update_if(db, id, "promoting", sha256=got):
                 raise _StateMoved("row left state promoting before the stitched sha256 was kept")
-            st.log_event(db, id, "stitched", {"ranges": spans, "was": row["sha256"], "report": rep})
+            st.log_event(db, id, "stitched", {"ranges": spans, "patched": livestitch.patched(stub, id),
+                                              "was": row["sha256"], "report": rep})
             row["sha256"] = got
         _record(db, id, 2, "promoting", after_step)
         step = 2

@@ -210,6 +210,9 @@ def test_a_patch_outside_the_stretch_with_its_original_byte_kept_is_accepted(env
     r = env.promote(reader, urgent=lambda: True, rescue=fake)
     assert r.ok and r.state == "whole", r
     assert env.read_lib()[tail_byte] == env.data[tail_byte] ^ 0xFF
+    # the record goes with the promote: the event says which stretches differ from the original besides the rebuilt one
+    ev = json.loads(_events(env, "stitched")[0][1])
+    assert ev["patched"] == [[tail_byte, tail_byte + (1 << 16)]]
 
 
 def test_a_stretch_into_the_next_chunk_is_kept_when_the_bytes_beside_it_match(env):

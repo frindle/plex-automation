@@ -7,6 +7,8 @@ import threading
 import time
 from types import SimpleNamespace
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
@@ -229,7 +231,7 @@ def repairable(tmp_path, monkeypatch, exact=b"the exact original!"):
                      (ls.st_size, ls.st_mtime_ns, OLD))
     h.hook, h.args = FakeHook(), []
 
-    def repair_exact(db, row, lib, tmp, want):
+    def repair_exact(db, row, lib, tmp, want, ranges=()):
         h.args.append((lib, want))
         with open(tmp, "wb") as f:
             f.write(exact)
@@ -251,6 +253,31 @@ def test_the_pass_repairs_a_stitched_row_before_it_looks_for_another_release(tmp
     assert h.hook.done == (1, {"lost": 1, "bytes": 4096, "chunks": 1})
     assert "stitched_repaired" in [e["kind"] for e in w.st.events(w.db, OLD)]
     assert not os.path.exists(w.lib + h.runner.ops.TMP_SUFFIX + "-par2")
+
+
+@pytest.mark.parametrize("patched, want", [
+    ({"patched": []}, [(5, 7), (9, 11)]),
+    ({"patched": [[1, 2], [10, 1 << 16]]}, [(1, 2), (5, 7), (9, 18)]),  # joined, and never past the file's end
+    ({}, [(0, 18)]),  # an event from before the patches were kept: read wide, the sha256 decides
+])
+def test_the_newest_stitch_says_which_stretches_the_upload_reads_again(tmp_path, monkeypatch, patched, want):
+    w, h = repairable(tmp_path, monkeypatch)
+    assert os.path.getsize(w.lib) == 18
+    got = []
+    exact = h.deps.repair_exact
+    h.deps.repair_exact = lambda db, row, lib, tmp, want, ranges=(): got.append(ranges) or exact(db, row, lib, tmp, want)
+    w.st.log_event(w.db, OLD, "stitched", {"ranges": [[1, 2]], "was": WAS})
+    w.st.log_event(w.db, OLD, "stitched", {"ranges": [[5, 7], [9, 11]], "was": WAS, **patched})
+    assert h.run._repair_one(OLD) is True and got == [want]
+
+
+def test_a_stitch_the_row_did_not_come_from_names_no_stretch(tmp_path, monkeypatch):
+    w, h = repairable(tmp_path, monkeypatch)
+    got = []
+    exact = h.deps.repair_exact
+    h.deps.repair_exact = lambda db, row, lib, tmp, want, ranges=(): got.append(ranges) or exact(db, row, lib, tmp, want)
+    w.st.log_event(w.db, OLD, "stitched", {"ranges": [[5, 9]], "was": "c" * 64})
+    assert h.run._repair_one(OLD) is True and got == [[]]
 
 
 def test_a_viewer_or_an_open_reader_stops_the_repair_and_nothing_is_built(tmp_path, monkeypatch):
@@ -290,7 +317,7 @@ def test_a_repair_that_fails_leaves_the_file_and_the_release_swap_goes_on(tmp_pa
     from tiering.offload.repair import RepairFailed
     w, h = repairable(tmp_path, monkeypatch)
 
-    def refuse(db, row, lib, tmp, want):
+    def refuse(db, row, lib, tmp, want, ranges=()):
         raise RepairFailed("too_many_lost", lost=9, capacity=5)
     h.deps.repair_exact = refuse
     settle(h)
@@ -314,7 +341,7 @@ def test_a_half_built_file_a_crash_left_is_swept(tmp_path, monkeypatch):
     with open(left, "wb") as f:
         f.write(b"half")
 
-    def refuse(db, row, lib, tmp, want):
+    def refuse(db, row, lib, tmp, want, ranges=()):
         raise RepairFailed("too_many_lost", lost=9, capacity=5)
     h.deps.repair_exact = refuse
     assert h.run._repair_one(OLD) is False and not os.path.lexists(left)
