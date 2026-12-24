@@ -86,6 +86,43 @@ def test_a_proof_failure_drops_the_checkpoint_busy_and_stop_keep_it(tmp_path, mo
     assert _cks(w) == {}
 
 
+def test_a_fault_that_is_not_the_releases_keeps_the_checkpoint(tmp_path, monkeypatch):
+    # the state db failing midway says nothing of the release: no proof, the progress stays
+    import sqlite3
+    w, row, k, ck = _stopped(tmp_path, monkeypatch)
+    monkeypatch.setattr(w.sub, "HASH_RECHECK_CHUNKS", 1)
+    real, calls = w.st.get, []
+
+    def get(db, id):
+        calls.append(id)
+        if len(calls) > 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(db, id)
+    monkeypatch.setattr(w.st, "get", get)
+    out = {}
+    assert w.sub.hash_build(w.db, row["id"], w.deps, out=out) is False and out["kind"] == "fault"
+    assert _cks(w)[k]["off"] > ck["off"]
+    ev = [e for e in w.st.events(w.db, row["id"]) if e["kind"] == "substitute_hash_failed"]
+    assert ev[-1]["detail"]["kind"] == "fault"
+
+
+def test_a_stub_tail_that_changed_is_a_fault_and_the_checkpoint_stays_usable(tmp_path, monkeypatch):
+    # the stub's own bytes are not the release: no proof; and no checkpoint with tail bytes in its SHA state
+    w, row, k, ck = _stopped(tmp_path, monkeypatch)
+    with open(row["stub_path"], "r+b") as f:
+        f.seek(row["size"] - 1)
+        keep = f.read(1)
+        f.seek(row["size"] - 1)
+        f.write(bytes([keep[0] ^ 1]))
+    out = {}
+    assert w.sub.hash_build(w.db, row["id"], w.deps, out=out) is False and out["kind"] == "fault"
+    with open(row["stub_path"], "r+b") as f:
+        f.seek(row["size"] - 1)
+        f.write(keep)
+    assert w.sub.hash_build(w.db, row["id"], w.deps) is True
+    assert _result(w, row)[0] == hashlib.sha256(DATA).hexdigest()
+
+
 def test_old_checkpoints_are_removed_when_one_is_written(tmp_path, monkeypatch):
     w, row, k, ck = _stopped(tmp_path, monkeypatch, 3)
     w.st.kv_set(w.db, w.sub.HASHCK + "old", {**ck, "ts": 1.0})

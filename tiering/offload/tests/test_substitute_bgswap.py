@@ -195,3 +195,19 @@ def test_a_hash_build_that_returns_none_is_no_failed_proof(tmp_path, monkeypatch
     monkeypatch.setattr(w.sub, "hash_build", lambda *a, **k: None)
     r = w.sub.substitute_release(w.db, w.row, w.deps)
     assert not r.ok and w.sub.bad_releases(w.db, OLD) == []
+
+
+def test_a_size_call_that_fails_in_the_proof_does_not_mark_the_release_bad(tmp_path, monkeypatch):
+    # AltMount not answering says nothing of the release: it may be taken again for this row
+    w = local_world(tmp_path, monkeypatch)
+    jobs(w)
+    real = w.reader.size
+
+    def size(remote):
+        if w.sub._hashing:  # the whole-file proof's own call
+            raise OSError("webdav status 503")
+        return real(remote)
+    w.reader.size = size
+    r = w.sub.substitute_release(w.db, w.row, w.deps)
+    assert not r.ok and not os.path.islink(w.lib)
+    assert w.sub.bad_releases(w.db, OLD) == []
