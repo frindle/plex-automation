@@ -463,8 +463,8 @@ def test_an_expired_idle_link_is_closed_before_a_taker_waits_and_counted_until_t
     t = threading.Thread(target=lambda: got.append(ns.take(cfg, deadline=time.monotonic() + WAIT, factory=FakeConn)))
     t.start()
     try:
-        until(lambda: seen, "the expired link to be closed while the taker waits")
-        assert seen == [2] and b.used == 1 and not got
+        until(lambda: b.used == 1, "the expired link's slot to be given back")
+        assert seen == [2] and not got  # closed while the taker still waits, and counted when it closed
     finally:
         ns.give(cfg, busy, ok=True, factory=FakeConn)
         t.join(WAIT)
