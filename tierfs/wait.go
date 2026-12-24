@@ -160,6 +160,22 @@ func (h *handle) manifestGone() bool {
 	return false
 }
 
+// manifestBack undoes allDone when the manifest is there again: the row was offloaded again
+// while this handle stayed open. The stub is then the file the handle holds with its middle
+// punched anew, and the listing kept from the finished promote names chunks that are holes
+// now, so it is dropped and the handle reads like one opened after the offload. Asked only
+// by a read that found a hole in a file taken for whole.
+func (h *handle) manifestBack() {
+	if !h.allDone.Load() {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(h.srv.cfg.Manifests, h.m.ID+".json")); err != nil {
+		return
+	}
+	h.fill.reset()
+	h.allDone.Store(false)
+}
+
 // readPlayerMid serves a middle read from the stub, once the promote has
 // listed every chunk it touches. It reports true when the bytes came from the remote: nothing is
 // filling the file any more (U7), or the stub this handle holds was replaced and then its name went
@@ -187,6 +203,7 @@ func (h *handle) readPlayerMid(ctx context.Context, p []byte, off int64) (bool, 
 		// removes it and then the fill file, and with no fill file every chunk looks unlisted,
 		// so the rest of the film would be read from the remote although the file is whole.
 		if !h.manifestGone() || h.holeIn(f, off, n) {
+			h.manifestBack()
 			if through, ok := h.cueThrough(first, off+n); ok && h.remoteNow(first, last) &&
 				h.readMid(context.WithValue(ctx, remoteFirstKey{}, through), p, off, false) == nil {
 				return true, nil

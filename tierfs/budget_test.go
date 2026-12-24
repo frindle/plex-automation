@@ -65,6 +65,20 @@ func TestByteBudgetCorruptFileCountsAsSpent(t *testing.T) {
 	}
 }
 
+// With no cap (the default) there is no budget to guard: a state file a host crash left empty
+// must not refuse the scanner and the analysis until the next day.
+func TestByteBudgetCorruptFileWithNoCapRefusesNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bg_budget.json")
+	os.WriteFile(path, nil, 0o644)
+	b := newPersistentBudget(DefaultBgBytesPerDay, path)
+	if !b.Allow() {
+		t.Fatal("an empty state file refused reads although no cap is set")
+	}
+	if b.Used() != 0 {
+		t.Fatalf("the day starts with %d spent", b.Used())
+	}
+}
+
 // The restart case end to end: a server built on the same file starts with what the last one spent.
 func TestBgBudgetSurvivesServerRestart(t *testing.T) {
 	w := wSetup(t)

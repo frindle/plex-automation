@@ -43,6 +43,24 @@ def test_sender_never_raises():
     assert s.send("k", "i", {"a": object()}) is False
 
 
+def test_a_background_alert_nothing_took_is_offered_again(monkeypatch):
+    """The receiving service restarts just as the alert is raised: the alert is not lost with that one try."""
+    import threading
+    monkeypatch.setattr(alerting, "RETRY_S", (0.01, 0.01, 0.01))
+    got, done = [], threading.Event()
+
+    def opener(req, timeout=None):
+        got.append(json.loads(req.data)["kind"])
+        if len(got) < 3:
+            raise OSError("down")
+        done.set()
+        return _Res()
+    s = alerting.Sender("https://hooks.example.test/a", opener=opener)
+    assert s.send("promote_failed", "i", {}) is True
+    assert done.wait(10), "the alert was dropped after its one try"
+    assert got == ["promote_failed"] * 3
+
+
 def test_no_channel_logs_loudly_at_start_and_on_alerts(caplog):
     t = [0.0]
     with caplog.at_level(logging.ERROR):

@@ -334,3 +334,48 @@ func TestWaitReplacedStubIsFollowedWhenTheFillFileLooksUnchanged(t *testing.T) {
 		t.Fatalf("read of the new stub's chunk: errno=%v zeros=%v", errno, isZeros(b))
 	}
 }
+
+// The promote finished under an open handle (the stub's inode became L), and the row was then
+// offloaded again while the handle stayed open: the manifest is back and the stub is the file the
+// handle holds, punched anew. The listing the handle kept names the chunk, which is a hole now:
+// the read must get the bytes, never the zeros.
+func TestWaitReoffloadUnderAnOpenHandleNeverServesTheHole(t *testing.T) {
+	w := wSetup(t)
+	w.s.cfg.NoFill = 200 * time.Millisecond
+	h := w.open(t)
+	off := w.m.HeadLen + 5*w.m.ChunkSize
+	w.promoteChunk(t, off)
+	if _, errno := w.readAs(ctxPid(playerPid), h, off, 4096); errno != 0 {
+		t.Fatalf("read of the listed chunk: errno=%v", errno)
+	}
+	lib := filepath.Join(filepath.Dir(w.mdir), "L.mkv")
+	if err := os.Link(w.m.StubPath, lib); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{filepath.Join(w.mdir, w.m.ID+".json"), w.fillFile(), w.m.StubPath} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, errno := w.readAs(ctxPid(playerPid), h, off, 4096); errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("read after the promote finished: errno=%v", errno)
+	}
+	// Offloaded again: the manifest, the stub path on L's inode, then the middle punched out.
+	writeManifest(t, w.mdir, w.m)
+	if err := os.Link(lib, w.m.StubPath); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(lib, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Truncate(w.m.HeadLen)
+	f.Truncate(w.m.Size)
+	f.WriteAt(w.data[w.m.MidEnd():], w.m.MidEnd())
+	f.Sync()
+	f.Close()
+	b, errno := w.readAs(ctxPid(playerPid), h, off, 4096)
+	if errno != 0 || !bytes.Equal(b, w.data[off:off+4096]) {
+		t.Fatalf("read after the second offload: errno=%v zeros=%v", errno, isZeros(b))
+	}
+}

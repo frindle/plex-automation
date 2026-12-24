@@ -52,7 +52,7 @@ func newByteBudget(limit int64) *byteBudget {
 
 // newPersistentBudget is newByteBudget backed by the file at path. A file of an
 // earlier day starts a new day; a file that exists but cannot be read counts as
-// a spent day (never as an unlimited one), and is rewritten.
+// a spent day (never as an unlimited one, unless no cap is set), and is rewritten.
 func newPersistentBudget(limit int64, path string) *byteBudget {
 	b := newByteBudget(limit)
 	b.path = path
@@ -63,22 +63,30 @@ func newPersistentBudget(limit int64, path string) *byteBudget {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
-		log.Printf("background budget file unreadable (%v): treating today's budget as spent", err)
-		b.rollLocked()
-		b.spent = max(limit, 1)
-		b.persistLocked()
+		b.badFileLocked("unreadable (" + err.Error() + ")")
 	default:
 		var st budgetState
 		if err := json.Unmarshal(raw, &st); err != nil || st.Day == "" || st.SpentBytes < 0 {
-			log.Printf("background budget file is not valid: treating today's budget as spent")
-			b.rollLocked()
-			b.spent = max(limit, 1)
-			b.persistLocked()
+			b.badFileLocked("is not valid")
 		} else if st.Day == b.today() {
 			b.day, b.spent = st.Day, st.SpentBytes
 		}
 	}
 	return b
+}
+
+// badFileLocked starts the day from a state file that cannot be used: as spent, so a crash
+// loop hands out no fresh budget. With no cap there is no budget to guard, and a file a host
+// crash cut short must not refuse the scanner and the analysis for the rest of the day.
+func (b *byteBudget) badFileLocked(why string) {
+	b.rollLocked()
+	if b.limit == DefaultBgBytesPerDay {
+		log.Printf("background budget file %s: no cap is set, today's count starts at zero", why)
+	} else {
+		log.Printf("background budget file %s: treating today's budget as spent", why)
+		b.spent = max(b.limit, 1)
+	}
+	b.persistLocked()
 }
 
 func (b *byteBudget) today() string { return b.now().UTC().Format("2006-01-02") }

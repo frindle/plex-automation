@@ -20,6 +20,8 @@ Neither set: alerts reach the file and the log only, and the process logs that l
 The body is ``{"title", "message", "kind", "id", "detail"}``; ``message`` is a short plain-text line.
 Delivery never raises and never blocks the caller: a short thread does the POST.  The thread is not a
 daemon, so a short-lived process (restub, --switch-live) waits for it (at most the timeout) before it exits.
+An alert that thread could not deliver (the receiver restarting, a timeout) is offered again by a daemon
+thread after each wait in ``RETRY_S``, for as long as the process lives.
 """
 from __future__ import annotations
 
@@ -41,6 +43,8 @@ TOKEN_VAR = "TIERING_ALERT_WEBHOOK_TOKEN"
 TIMEOUT_S = 8.0
 MAX_VALUE = 300
 LOUD_EVERY_S = 3600.0  # the "no channel" error repeats at most this often
+RETRY_S = (30.0, 120.0, 600.0, 3600.0)  # a background alert nothing took is offered again after each of these
+MAX_RETRYING = 50  # alerts waiting for another try at once; one past that has its one try, as before
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -69,6 +73,7 @@ class Sender:
         self._open = opener or _OPENER.open
         self._timeout, self._background = timeout, background
         self.include_paths = include_paths  # False for an outside endpoint: no library paths leave the host
+        self._retry = threading.BoundedSemaphore(MAX_RETRYING)
 
     def body(self, kind: str, id, detail: dict) -> dict:
         d = {str(k): _clip(v) for k, v in (detail or {}).items()
@@ -81,6 +86,30 @@ class Sender:
 
     def _post(self, body: dict) -> bool:
         return self._post_read(body)[0]
+
+    def _post_keep(self, body: dict) -> None:
+        """The background post.  A refusal or a network error is not the end of the alert: a daemon thread
+        (a process about to exit is not held) offers it again.  An alert the receiver took but answered
+        too late arrives twice, which beats not at all."""
+        # shortcut: the alerts waiting are in memory, so a restart loses them; keep them in the state db
+        # and send them from the runner's pass when one lost that way matters
+        if self._post(body) or not self._retry.acquire(blocking=False):
+            return
+        try:
+            threading.Thread(target=self._again, args=(body,), daemon=True, name="alert-retry").start()
+        except Exception:  # no thread to be had: the alert had its one try
+            self._retry.release()
+
+    def _again(self, body: dict) -> None:
+        try:
+            for wait in RETRY_S:
+                time.sleep(wait)
+                if self._post(body):
+                    log.info("alert delivered late kind=%s", body.get("kind"))
+                    return
+            log.error("alert not delivered kind=%s: given up after %d more tries", body.get("kind"), len(RETRY_S))
+        finally:
+            self._retry.release()
 
     def _post_read(self, body: dict):
         """(accepted, the answer's JSON object or {}).  Never raises."""
@@ -123,7 +152,7 @@ class Sender:
             body = self.body(kind, id, detail or {})
             if not self._background:
                 return self._post(body)
-            threading.Thread(target=self._post, args=(body,), daemon=False, name="alert-post").start()
+            threading.Thread(target=self._post_keep, args=(body,), daemon=False, name="alert-post").start()
             return True
         except Exception as exc:
             log.error("alert webhook failed kind=%s (%s)", kind, type(exc).__name__)
