@@ -89,6 +89,7 @@ log = logging.getLogger("tiering.livestitch")
 LOOK_BACK_S = 95.0  # the plan lines audio up over 90 s before A
 LOOK_AHEAD_S = 30.0  # and over 20 s after B
 MAX_JOBS = 4  # separate stretches in one file being rebuilt at once
+ANSWERS_LEN = 64 * 1024  # read of the replacement to see whether it answers (Rescue.answers): one article or two
 WIDEN_S = 30.0  # a stretch whose end picture cannot be joined (open GOP) ends at a later cue, this far at most
 PICK_TRIES = 6  # picks of a release that fail in a row (the first pick, _first_source) before the error stands
 GIVE_UP_S = 3600.0  # a stretch that has found no way for this long (no release left, or the host cannot encode) fails
@@ -546,7 +547,9 @@ def _blame(e) -> str:
     once: the same one fails the same way) or "machine" (the GPU or the host: another encoder, then
     wait and look again). "" when it is not known: the same release is tried again first."""
     if isinstance(e, sx.OrigRefuse):
-        return "machine" if sx.CPU_OFF in str(e) else "orig"
+        # CPU_OFF and no more: the file needs a software encode (its codec has no GPU encoder), which no wait
+        # changes, so the viewer is not held an hour for it. With more text a GPU encoder did not open now
+        return "machine" if sx.CPU_OFF in str(e) and str(e) != sx.CPU_OFF else "orig"
     if isinstance(e, (_NoGpu, _GpuGaveUp)):
         return "machine"
     if isinstance(e, sx.Refuse):
@@ -738,6 +741,21 @@ class Rescue:
             if self._err is not None or self._stop.is_set() or self._src is not None:
                 return
         self._start()
+
+    def answers(self) -> bool:
+        """Can the release to rebuild from be read now? The fill asks before it gives up on a copy whose server
+        fails: when this one does not read either, it is an outage. None picked yet: the pick starts, and no."""
+        src = self._src
+        if src is None:
+            self.warm()
+            return False
+        try:
+            size = int(src[0].size(src[1]))
+            n = min(ANSWERS_LEN, size)
+            got = src[0].read_range(src[1], secrets.randbelow(size - n + 1), n)  # anywhere: not from AltMount's cache
+        except Exception:  # noqa: BLE001
+            return False
+        return len(got) == n and any(got)  # AltMount answers zeros for an article it did not get
 
     def listable(self, k, done) -> bool:
         """May the fill list chunk k? Only once the chunks through the one that holds the first video

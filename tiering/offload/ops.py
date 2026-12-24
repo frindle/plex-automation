@@ -132,6 +132,9 @@ PROBE_CHUNKS = 8  # chunks read once to tell a gone release from a gone chunk (_
 PROBE_FETCHES = 4  # of them at once
 PROBE_S = 15.0  # a probe read still out after this long counts as unknown
 PROBE_BLIND_X = 3  # a probe that has told nothing yet is waited for this many times PROBE_S
+ABSENT_GONE_S = 60.0  # "no such file" answers held this long, on two chunks or more and with none read right meanwhile,
+# send the whole rest to the rebuild (_rest_gone); a hole of a few articles, or AltMount coming back up, sends its chunks only
+FIVE_XX_CAP_S = 180.0  # the last copy's server failing on a chunk this long, while the release a rebuild would read answers, ends the wait
 PROBE_AGAIN_S = 120.0  # after a probe found the release there, the next waits this long: a short lost stretch
 # comes back wrong chunk by chunk, and a probe for each would hold the fill (and the rebuild's chunks) up
 RUN_MAX = 512  # chunks (2 GiB at 4 MiB) a lost run is looked for each way at first (_dead_run); a side still wrong
@@ -2531,6 +2534,18 @@ def _absent(e) -> bool:
     return isinstance(e, ShortRead) or "status 404" in t or "status 410" in t
 
 
+def _five(e) -> bool:
+    """The copy's server answered, and failed: a 5xx, or a body cut short (AltMount sends its 206 before it reads
+    the articles, so a read that fails there ends the body)."""
+    return "status 5" in str(e) or "IncompleteRead" in str(e)
+
+
+def _rest_gone(absent_at, now) -> bool:
+    """Is the copy's file gone, not a chunk of it? `absent_at`: chunk -> when it first answered "no such file",
+    emptied whenever a chunk reads right. One chunk, or an answer that has not held ABSENT_GONE_S, is not that."""
+    return len(absent_at) >= 2 and now - min(absent_at.values()) >= ABSENT_GONE_S
+
+
 def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                 mismatch_pauses=None, quick=None, patient=False):
     """One chunk from one copy, checked against the chunk list. A fetch error is retried
@@ -2543,10 +2558,14 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
     `quick.erred(absent)`, asked at each fetch error: None when nobody waits (the budget is the budget);
     else the waiting line is kept up, and True (a second 404 in a row, and a rebuild to hand it to) ends
     the retries as a lost chunk. False on the `patient` (last) copy starts the budget over: a reader
-    waits, and an outage of minutes is no reason to fail it."""
+    waits, and an outage of minutes is no reason to fail it. Not without an end when the copy's server fails
+    (_five): after FIVE_XX_CAP_S of that, `quick.alive()` is asked (does the release a rebuild would read from
+    answer? An outage of our link or of a provider fails that read too). True: the chunk comes straight from its
+    articles, or is lost. `quick.srv` (the fill's) then holds "out" until this copy reads right again: the
+    chunks after it do not sit the time out one by one."""
     if mismatch_pauses is None:
         mismatch_pauses = MISMATCH_PAUSES
-    deadline, delay, bad, arts, absent_n = None, 1.0, 0, None, 0
+    deadline, delay, bad, arts, absent_n, five_since = None, 1.0, 0, None, 0, None
     started = _mono()
     while True:
         if abort is not None and abort.is_set():
@@ -2557,6 +2576,8 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                 raise ShortRead(off, n, len(data))
         except Exception as e:
             now = _mono()
+            if five_since is None and _five(e):
+                five_since = now  # a timeout after it does not start it over: a failing server gives both
             if deadline is None:
                 deadline = now + retry_s
             erred = getattr(quick, "erred", None)
@@ -2568,6 +2589,16 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
                     gone.absent = True
                     raise gone from e
                 if held is False and patient:
+                    stood = 0.0 if five_since is None else FIVE_XX_CAP_S if quick.srv else now - five_since
+                    # asked before the time is up: the first ask starts the pick, which takes a minute or more
+                    if stood >= FIVE_XX_CAP_S / 3 and erred(True) and quick.alive() and stood >= FIVE_XX_CAP_S:
+                        quick.srv["out"] = True
+                        got = _from_articles(reader, remote_path, off, n)
+                        if got is not None:
+                            return _from_its_articles(got, digest, off)
+                        gone = ChunkMismatch(off)
+                        gone.absent = True  # as good as not there: no probe of this copy tells more
+                        raise gone from e
                     deadline = now + retry_s
             if now + delay > deadline or (abort is not None and abort.is_set()):
                 raise
@@ -2577,6 +2608,7 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
             delay = min(delay * 2, RETRY_MAX_DELAY)
             continue
         if blake3.blake3(data).digest() == digest:
+            getattr(quick, "srv", {}).clear()
             return data
         bad += 1
         if _is_torrent(remote_path):
@@ -2619,7 +2651,7 @@ def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,
 def _from_its_articles(got, digest, off):
     """The chunk read straight from its articles: right bytes, or ChunkMismatch (no re-read changes that)."""
     if blake3.blake3(got).digest() == digest:
-        log.warning("chunk at %d: wrong bytes from the copy, right ones from its articles", off)
+        log.warning("chunk at %d: not right from the copy, right from its articles", off)
         return got
     log.warning("chunk at %d: its articles hold other bytes (or none) too; no re-reads", off)
     raise ChunkMismatch(off, got)
@@ -3072,6 +3104,8 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         unlisted: set = set()  # verified and written, not in the fill file yet (a rescue is watching)
         last_wait = 0.0
         gone = False  # the release is gone (_probe_gone said so once): a stretch for all the rest
+        absent_at: dict = {}  # chunk -> when the copy first said "no such file" for it, since a chunk last read right (_rest_gone)
+        srv: dict = {}  # "out": the copy's server failed for FIVE_XX_CAP_S on a chunk, and gave none right since (_fetch_from)
         probe_after = 0.0  # no probe before this (_mono()): the last one found the release there
         seen = {}  # chunk index: what a probe or run search read of it ("right", "wrong", "unknown")
         # chunk -> when a read of it last came back with wrong bytes: its re-reads are under way. Players
@@ -3183,7 +3217,11 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         if tell is not None:  # in a thread: an alert never holds up the read
                             threading.Thread(target=tell, args=(why,), name="promote-outage-told", daemon=True).start()
                 return absent
-            ask.erred = erred
+
+            def alive():  # _fetch_from's 5xx cap: this copy's server alone, or an outage?
+                answers = getattr(resc, "answers", None)
+                return answers is not None and answers()
+            ask.erred, ask.alive, ask.srv = erred, alive, srv
             return ask
         listable = getattr(resc, "listable", None)
 
@@ -3349,6 +3387,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 n = min(chunk_size, end - off)
                 try:
                     data = fut.result()
+                    absent_at.clear()  # a chunk read right: the file is there
                 except Exception as e:
                     if idx in busy.values() and not (isinstance(e, ChunkMismatch) and src.all_wrong(off)):
                         # its hedge is still out, with a copy not read wrong yet: that one decides
@@ -3369,11 +3408,14 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             tor_wait.add(idx)  # read again from the torrent; players are kept waiting
                             continue
                         tor_wait.discard(idx)
-                        if getattr(e, "absent", False):
-                            gone = True  # the file itself is not there: every chunk of it, not this one
+                        absent = getattr(e, "absent", False)
+                        if absent:  # this chunk goes at once, the whole rest only once the answer has held
+                            absent_at.setdefault(idx, _mono())
+                            gone = gone or _rest_gone(absent_at, _mono())
                         if resc is not None and (hot or (urgent is not None and urgent()) or resc.active()):
                             found = take_search(idx) if not gone and idx not in resc.owned() else None
-                            if not gone and idx not in resc.owned() and _mono() >= probe_after:
+                            # no new search for an absent chunk: a probe read that fails is "unknown" and tells nothing
+                            if not gone and idx not in resc.owned() and _mono() >= probe_after and (found or not absent):
                                 # this chunk, or the whole release? (asked again for a chunk that is not in a
                                 # stretch PROBE_AGAIN_S after the release was found there, until it is "gone")
                                 found = found or _search(
@@ -3387,7 +3429,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                                     probe_after = _mono() + PROBE_AGAIN_S
                             run = set()
                             if not gone and idx not in resc.owned():  # the lost run around it, in one stretch
-                                run = found[1] if found else _dead_run(
+                                run = found[1] if found else set() if absent else _dead_run(
                                     reader, [p for p in src.order() if not _is_torrent(p)], idx, n_chunks,
                                     done | resc.owned(), start, end, chunk_size, digests, seen, wait_line)
                             if gone:

@@ -124,6 +124,7 @@ WANT_SPACING = 60.0  # wanted attempts on one id are at least this far apart
 MARK_CHECK_SPACING = 3.0  # a want inside WANT_SPACING has the row's marker checked at most this often
 READER_CHECK_TTL = 20.0  # the open-reader scan of a promoting file is reused this long
 WATCHED_TTL = 600.0  # a file counts as watched this long after its last want or live-session sighting
+STUB_OPEN_CAP_S = 3600.0  # a file seen open this long, with no want and no session sighting in that time, holds no swap any more (_open_idle)
 YIELD_POLL = 0.5  # a paused promote or demote looks this often for the watched promotes to end
 HEAD_FRAC = 0.20  # the head kept on disk is at most this share of the file (the cap) ...
 HEAD_MIN_S = 1200.0  # ... and holds this much play time (TIERING_HEAD_MIN_S), whichever is smaller
@@ -1345,6 +1346,7 @@ class Runner:
         self.test_marked: dict = {}  # id -> the test marks a running promote started with
         self.reader_seen: dict = {}  # id -> (time, a reader holds the stub open)
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
+        self.open_since: dict = {}  # id -> [first seen open, last seen open], until it is seen closed or a want comes (_open_idle)
         self.durations: dict = {}  # id -> play time in ms, from Plex (sets the head)
         self.tail_events: list = []  # bad_chunk and slot_timeout events for the pass
         self.follow_mu = threading.Lock()
@@ -2066,7 +2068,7 @@ class Runner:
                       and (self._page_backup(db, row) if page
                            else backups.best_proven(db, row, self.state) is not None
                            and backups.par2_ruled_out(db, row, ops._read_restore_nzb, now, self.state)))
-                watched = ok and self._someone_watching(row, now)
+                watched = ok and self._someone_watching(row, now, swap=True)
                 mine = ok and (page or not watched)
                 if mine and watched:
                     self._page_park(lr, info, why)
@@ -2152,7 +2154,7 @@ class Runner:
                 if row is not None and row["state"] == "offloaded":
                     self._hand_lost(db, [w["lr"]], w["info"])
                 continue
-            if self._someone_watching(row, now):
+            if self._someone_watching(row, now, swap=True):
                 w["next"] = now + PAGE_SWAP_RETRY
                 continue
             self.state.kv_del(db, f"substitute_defer:{id}")  # before `busy`: a write that fails leaves the entry due
@@ -2815,8 +2817,9 @@ class Runner:
             return False
         return stat_mod.S_ISREG(ls.st_mode) and ls.st_size > 0
 
-    def _someone_watching(self, row, now) -> bool:
-        """A Plex session saw the file lately, or something has the stub or L's target open."""
+    def _someone_watching(self, row, now, swap=False) -> bool:
+        """A Plex session saw the file lately, or something has the stub or L's target open. `swap`: an
+        open that is no viewer's (_open_idle) does not count."""
         if self._is_watched(row["id"], now):
             return True
         if self.deps.open_holders is None:
@@ -2831,10 +2834,23 @@ class Runner:
                 continue
             try:
                 if self.deps.open_holders(p):
-                    return True
+                    return not (swap and self._open_idle(row["id"], now))
             except Exception:  # noqa: BLE001
                 return True  # not sure: not now
+        self.open_since.pop(row["id"], None)
         return False
+
+    def _open_idle(self, id, now) -> bool:
+        """The row's file is open and was at every look for STUB_OPEN_CAP_S, with no want and no live session seen
+        in that time: not a viewer. tierfs sends a want at the first read a Plex streaming process makes of any
+        part of a file (a play, a sync) and at each part it then misses, and a session Plex lists is a want
+        too (_session_wants), so what is left is a handle nobody plays through: one left behind, a scanner,
+        a copy job. The swap still asks Plex itself before it starts and before it commits (_plex_idle)."""
+        o = self.open_since.get(id)
+        if o is None or now - o[1] > WATCHED_TTL:  # not looked at for this long: it may be another open by now
+            o = self.open_since[id] = [now, now]
+        o[1] = now
+        return now - o[0] >= STUB_OPEN_CAP_S
 
     def _arr_imports_inner(self, db, rows, now):
         if now < self.arr_import_next:
@@ -3802,12 +3818,19 @@ class Runner:
                 return False
             if not self._plex_idle(row):
                 return False  # a viewer, or Plex not answering: nothing is swapped, no try is used
-            if row["state"] == "offloaded" and self._stub_open(row):
-                # a download or a copy through the mount: the swap would end it. A failed row's reader
-                # is stuck already (the marker ends its wait), only the swap helps it, so that goes on
-                log.info("background replace %s deferred: a reader has the stub open", id)
-                return False
             now = self.clock()
+            if row["state"] == "offloaded":
+                if not self._stub_open(row):
+                    self.open_since.pop(id, None)
+                elif not self._open_idle(id, now):
+                    # a download or a copy through the mount: the swap would end it. A failed row's reader
+                    # is stuck already (the marker ends its wait), only the swap helps it, so that goes on
+                    log.info("background replace %s deferred: a reader has the stub open", id)
+                    return False
+                else:
+                    # the cap, not the entry's age: a want that comes now takes the entry away (_want)
+                    log.info("background replace %s: the stub has been open %.0f min with nobody playing through it; "
+                             "the swap goes on", id, STUB_OPEN_CAP_S / 60)
             def mark(cur):  # expired entries go, this id's cooldown starts
                 nxt = {k: v for k, v in (cur or {}).items() if float(v) > now}
                 nxt[str(id)] = now + REPLACE_COOLDOWN_S
@@ -4404,6 +4427,7 @@ class Runner:
         off = ev.get("offset")
         with self.mu:
             self.watched[id] = max(self.watched.get(id, 0.0), now)
+            self.open_since.pop(id, None)  # a player read it: its open counts from here (_open_idle)
             if off is not None:
                 self.want_off[id] = off
             # a player waits: the retry backoff does not apply, only the 60 s spacing

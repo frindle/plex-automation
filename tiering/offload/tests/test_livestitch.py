@@ -1500,6 +1500,19 @@ def test_a_refusal_of_the_original_itself_tries_no_other_release(stub):
     assert isinstance(r.error(), sx.OrigRefuse) and picks == [[]] and told == [r.error()]
 
 
+def test_a_file_that_needs_a_cpu_encode_is_not_held_for_the_host(stub):
+    # its codec has no GPU encoder and CPU encodes are off: it was held like a busy GPU, up to GIVE_UP_S,
+    # with the viewer waiting at the stretch for something no wait changes
+    picks, told = [], []
+
+    def plan(a, rep, work):
+        raise sx.OrigRefuse(sx.CPU_OFF)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, _picker(picks), encoder=("libx264", "veryfast"),
+                  plan=plan, build=_build, on_error=told.append)
+    _run(r)  # held, it would still be pending here
+    assert isinstance(r.error(), sx.OrigRefuse) and picks == [[]] and told == [r.error()]
+
+
 def test_a_piece_that_failed_is_built_again_and_the_pieces_built_stay(stub, monkeypatch):
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
     picks, order = [], []
@@ -2516,6 +2529,24 @@ def test_an_early_pick_is_the_one_the_stretch_taken_after_uses(stub):
     assert len(picks) == 1 and ls.applied(stub.path, ID) == [(5 * KIB, 7 * KIB)]
 
 
+def test_answers_says_whether_the_replacement_reads_now_and_starts_the_pick_when_there_is_none(stub):
+    reader = BytesReader(b"\x01" * SIZE)
+    r = ls.Rescue(stub.row, stub.path, stub.fpath, KIB, 14, lambda **kw: (reader, "/r/ok.mkv"),
+                  encoder=("libx264", "veryfast"), plan=_plan, build=_build)
+    try:
+        assert not r.answers()  # none picked yet: this starts it
+        assert _until(lambda: r._src is not None) and r.answers()
+        reader.data = bytes(SIZE)  # AltMount's zeros for articles it did not get
+        assert not r.answers()
+        reader.data = b"\x01" * SIZE
+        reader.read_range = lambda remote, off, n: b"\x01" * (n - 1)
+        assert not r.answers()
+        reader.read_range = lambda remote, off, n: 1 / 0
+        assert not r.answers()
+    finally:
+        r.close()
+
+
 def test_an_early_pick_that_finds_nothing_leaves_the_stretch_to_pick_again(stub, monkeypatch):
     # the chunk may read right after all: an early pick that fails is no failure of the rebuild
     monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
@@ -3207,7 +3238,9 @@ def test_pieces_count_slow_reads_and_waits_across_threads(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("e,who", [
     (sx.OrigRefuse("the frames around the gap do not follow one constant rate"), "orig"),
-    (sx.OrigRefuse(sx.CPU_OFF), "machine"),
+    (sx.OrigRefuse(sx.CPU_OFF), "orig"),  # a software encode or nothing: no wait changes it
+    (sx.OrigRefuse(sx.CPU_OFF + ": no GPU encoder is open"), "machine"),
+    (sx.OrigRefuse("no GPU encoder opens hevc yuv420p10le (%s)" % sx.CPU_OFF), "machine"),
     (sx.Refuse("interval 3 needs 900 bytes, has 800"), "donor"),
     (sx.JoinRefuse("not an IDR"), "donor"),
     (sx.ToolError("Error initializing the MFX session: device failed (-17)"), "machine"),
