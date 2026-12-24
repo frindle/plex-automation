@@ -4229,12 +4229,17 @@ class Runner:
             names = sorted(os.listdir(self.cfg.manifests))
         except OSError:
             return
+        # a manifest seen not pending is not opened again until it changes: this runs at every pass
+        settled = self.__dict__.setdefault("hash_settled", {})
         for n in names:
             id = n[:-5]
             if not n.endswith(".json") or id in self.hash_resumed:
                 continue
             if self.hash_retry_at.get(id, 0.0) > self.clock():
                 continue  # a build that stopped waits out its back-off
+            key = _stat_key(os.path.join(self.cfg.manifests, n))
+            if key is None or settled.get(id) == key:
+                continue
             try:
                 with open(os.path.join(self.cfg.manifests, n)) as f:
                     man = json.load(f)
@@ -4242,6 +4247,7 @@ class Runner:
             except (OSError, ValueError, AttributeError):
                 continue
             if not pending:
+                settled[id] = key
                 continue
             if man.get("born") is True:  # a whole read of its middle from usenet: only when asked for
                 from . import substitute as sub
@@ -4797,17 +4803,23 @@ class Runner:
         if not (cfg.cue_gap_backfill and cfg.apply and cfg.manifests):
             return
         done = skipped = 0
+        # a manifest with nothing to add is not opened again until it changes: this runs at every pass
+        seen = self.__dict__.setdefault("cue_gap_seen", {})
         for r in rows:
             if done >= CUE_GAP_BATCH:
                 break
             if r["state"] != "offloaded" or r["id"] in self.cue_gap_unknown:
                 continue
             mpath = ops.manifest_path(cfg.manifests, r["id"])
+            key = _stat_key(mpath)
+            if key is None or seen.get(r["id"]) == key:
+                continue
             try:
                 before = os.stat(mpath).st_mtime_ns
                 with open(mpath) as f:
                     man = json.load(f)
                 if "cue_gap" in man or man.get("pending") or not man.get("stub_path"):
+                    seen[r["id"]] = key
                     continue
                 gap = stitch.cue_gap(man["stub_path"], int(man.get("head_len") or 0))
                 if gap is None:

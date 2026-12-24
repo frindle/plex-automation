@@ -137,3 +137,20 @@ def test_env_switch_defaults_on(tmp_path):
     base = {"TIERING_DB": str(tmp_path / "t.db")}
     assert rn.Config.from_env(base).cue_gap_backfill is True
     assert rn.Config.from_env({**base, "TIERING_CUE_GAP_BACKFILL": "0"}).cue_gap_backfill is False
+
+
+def test_backfill_opens_a_manifest_with_nothing_to_add_once(tmp_path, monkeypatch):
+    # the backfill runs at every pass over every offloaded row: one that has its gap, or is pending,
+    # is not opened and parsed again until the file changes
+    b = Backfill(tmp_path, monkeypatch)
+    b.add("k", cue_gap=9)
+    b.add("p", pending=True)
+    b.run()
+    opened = []
+    real = json.load
+    monkeypatch.setattr(json, "load", lambda f: (opened.append(f.name), real(f))[1])
+    b.run()
+    assert opened == []
+    ops.write_manifest(str(tmp_path), {"v": 1, "id": "p", "stub_path": "/s/p", "head_len": 1})  # settled since
+    b.run()
+    assert b.man("p")["cue_gap"] == 5 and b.man("k")["cue_gap"] == 9

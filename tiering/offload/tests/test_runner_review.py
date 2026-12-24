@@ -673,6 +673,28 @@ def test_f26_resume_hashes_skips_a_row_not_linked_yet(w):
     assert started == ["n"]
 
 
+def test_resume_hashes_opens_a_settled_manifest_once(w, monkeypatch):
+    # every pass lists the manifests: one seen not pending is not opened again until it changes
+    started = []
+    w.runner.deps.hash_resume = lambda db, id: (started.append(id), True)[1]
+    path = os.path.join(w.cfg.manifests, "n.json")
+    with open(path, "w") as f:
+        json.dump({"id": "n"}, f)
+    w.row("n", 1, w.movie(1), "offloaded")
+    w.runner._resume_hashes()
+    opened = []
+    real = json.load
+    monkeypatch.setattr(json, "load", lambda f: (opened.append(f.name), real(f))[1])
+    w.runner._resume_hashes()
+    assert path not in opened
+    monkeypatch.setattr(json, "load", real)
+    with open(path, "w") as f:
+        json.dump({"id": "n", "pending": True}, f)  # rewritten (a swap whose hash build waits)
+    w.runner._resume_hashes()
+    w.runner.join()
+    assert started == ["n"]
+
+
 def test_night_file_env_keeps_a_one_shot_pass_off_the_default_file(w, monkeypatch, tmp_path):
     default = w.runner._night_file()
     other = str(tmp_path / "test-night.json")
