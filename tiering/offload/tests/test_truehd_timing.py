@@ -115,15 +115,6 @@ def test_check_bytes_at_the_seams_of_a_frame_copy_leave_the_decoder_nothing_to_w
     assert lossless_warnings(tmp_path, orig[:cut] + run2 + [after] + orig[b + 1:]) == []
 
 
-def test_a_block_that_starts_a_major_interval_early_holds_the_check_byte_of_the_units_before_it(tmp_path):
-    """thd_make's lead: a long gap's blocks are separate encodes; the first major of one holds no check byte unless it follows the early ones"""
-    from tiering.offload.tests.test_truehd_encode import donor, stretch
-    src, lead = donor(tmp_path, "eac3", 4), stitch.THD_MAJOR_UNITS
-    first = stretch(src, 0.0, 32, 6, 24, 6)
-    assert len(lossless_warnings(tmp_path, first + stretch(src, 32 * D, 32, 6, 24, 6))) == 1
-    assert lossless_warnings(tmp_path, first + stretch(src, (32 - lead) * D, 32 + lead, 6, 24, 6)[lead:]) == []
-
-
 def test_a_cut_short_major_sync_unit_is_a_refusal_not_a_crash():
     for n in (5, 12, 20):
         with pytest.raises(stitch.ToolError):

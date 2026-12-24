@@ -4204,16 +4204,23 @@ def truehd_grid(pre, post, g0, d):
 def thd_running_check(path, run, tail):
     """the lossless check byte a decoder holds when it reaches the major sync unit `tail[-1]` after the units `run` (the original's
     from its last major sync to the gap) and `tail[:-1]` (which start on a major sync): the check byte of that last unit made
-    to differ from it, a decoder's warning names its own value. 0 when it warns of none"""
+    to differ from it, a decoder's warning names its own value. A decoder that warns of none holds 0, proved by one more decode
+    with another byte: a decode that never compares the byte is a ToolError, not a silent 0"""
     us = list(tail)
     if len(us) > 1:
         us[0] = thd_restart(us[0], None, 0x5A)  # a warning of its own is not the last one's
-    us[-1] = thd_restart(us[-1], None, 0)
-    with open(path, "wb") as f:
-        f.write(b"".join(run) + b"".join(us))
-    r = audio_run(["ffmpeg", "-nostdin", "-v", "warning", "-f", "truehd", "-i", path, "-map", "0:a:0", "-vn", "-f", "null", "-"], timeout=300)
-    m = re.findall(rb"expected 00, calculated ([0-9a-f]{2})", r.stderr)
-    return int(m[-1], 16) if m else 0
+
+    def held(stored):
+        us[-1] = thd_restart(us[-1], None, stored)
+        with open(path, "wb") as f:
+            f.write(b"".join(run) + b"".join(us))
+        r = audio_run(["ffmpeg", "-nostdin", "-v", "warning", "-f", "truehd", "-i", path, "-map", "0:a:0", "-vn", "-f", "null", "-"], timeout=300)
+        return re.findall(rb"expected %02x, calculated ([0-9a-f]{2})" % stored, r.stderr)
+    if m := held(0):
+        return int(m[-1], 16)
+    if (m := held(0x5A)) and m[-1] == b"00":
+        return 0
+    raise ToolError("the decoder did not compare the check byte of the unit")
 
 
 def thd_seam_checks(path, before, run, after):
@@ -6612,15 +6619,12 @@ def plan(a, rep, work):
         g["bits"] = bits
         out = tmp("aux_%d_%d.mkv" % (t["number"], j0))
         try:
-            # a block after the first starts one major interval early: its first major then holds the check byte of the units before it
-            # (an encode's first major holds none, and the decoder warns at every block's start), the early units are dropped
-            lead = THD_MAJOR_UNITS if j0 else 0
-            timed(aux_cmd(t, idx, g["g1"] + (j0 - lead) * g["d"] + off, (cnt + lead + 2) * g["d"]) + ["-f", "matroska", out])
+            timed(aux_cmd(t, idx, g["g1"] + j0 * g["d"] + off, (cnt + 2) * g["d"]) + ["-f", "matroska", out])
             m2, pk = read_stream(out)
             m2.f.close()
         finally:
             _rm_quiet(out)
-        us = thd_whole([x[3] for x in pk], cnt + lead)[lead:]
+        us = thd_whole([x[3] for x in pk], cnt)
         us = [truehd_retime(x, g["tm"](1 + j0 + i)) for i, x in enumerate(us)]
         for i, x in enumerate(us):
             if frame_sync(t["codec"], x):  # output timing runs on from the original's; the first major's check byte is the original's running one
