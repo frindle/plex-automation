@@ -1454,6 +1454,29 @@ def test_a_libx265_interval_with_a_keyframe_off_its_cue_is_an_encode_error(tmp_p
 
 
 
+@pytest.mark.parametrize("first_bytes", [50_000, 150_000])  # the chunk's encode fails; the interval's own second one does
+def test_a_failed_video_encode_leaves_no_part_of_a_file_in_the_work_dir(tmp_path, monkeypatch, first_bytes):
+    from fractions import Fraction
+    from types import SimpleNamespace
+    monkeypatch.setattr(st, "video_cmd", lambda *a, **k: ("enc", a[8]))
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, i == 0, bytes(first_bytes // 24)) for i, t in enumerate(slots)])
+    runs = []
+
+    def timed(cmd):
+        runs.append(cmd)
+        open(cmd[1], "wb").write(b"part of a file")
+        if first_bytes < 100_000 or len(runs) > 1:
+            raise st.ToolError("the encoder gave up")
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=False,
+        ivs=[{"t": 0, "pos": 5000, "end_pos": 105_000, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
+        target=list(range(0, 1000, 1000 // 24))[:24], aux_by=[[]], placed_v=[], v={}, repl="r", ps_est=0, fb=0, pid=None,
+        tmp=lambda name: str(tmp_path / name), timed=timed, v_start=lambda k: 0.0)
+    with pytest.raises(st.ToolError, match="gave up"):
+        st.build_chunk(S, 0)
+    assert len(runs) == (1 if first_bytes < 100_000 else 2) and not list(tmp_path.iterdir())
+
+
 def _tight_interval(tmp_path, monkeypatch, avail, floor_bytes):
     """build_chunk on one 1 s interval of `avail` bytes whose normal picture is always 50 kB and whose
     floor_v pictures are `floor_bytes` (one per rung). Returns (S, the v of every encode, build_chunk's result)."""
@@ -2202,7 +2225,7 @@ def _long_gap(tmp_path, monkeypatch, codec="A_AC3", rate=48000, frame=1536, bloc
     S = SimpleNamespace(
         ivt=ivt, end_t=end_t, tol=2, tk=lambda s: round(s * 1000), secs=lambda t: t / 1000, off=off,
         lay={2: (ivt[0] - lead, end_t - lead, [t - lead for t in ivt])}, rm="repl", rmap={3: 7}, toffs={3: off},
-        aux_enc=[(t2, 0)], strat={2: {"strategy": "encode", "notes": []}}, aux_made=set(), rep={},
+        aux_enc=[(t2, 0)], strat={2: {"strategy": "encode", "notes": []}}, aux_made=set(), rep={}, thd_edges={},
         aux_make=aux_make, tmp=lambda name: str(tmp_path / name), timed=timed,
         kept_by=[[(5, 131000, b"sub", 2000)] if i == 3 else [] for i in range(6)], edge={},
         chunks=[dict(i0=i, i1=i + 1, k0=10 * i, k1=10 * i + 10) for i in range(6)], vtn=1, copy_video=False,
@@ -2248,6 +2271,42 @@ def test_the_blocks_of_a_long_gap_join_with_no_packet_lost_and_none_twice(tmp_pa
     assert d2 == pytest.approx(60.1 - ms2 / 1000)
 
 
+@pytest.mark.parametrize("order", [((0, 3), (3, 6)), ((3, 6), (0, 3))])
+def test_the_truehd_units_around_a_block_join_are_one_encode_s_up_to_the_next_major_sync(tmp_path, monkeypatch, order):
+    # blocks are cut on cue intervals, not on the encoder's 16 units: the units after the join decoded against the
+    # state the other encode's major sync had set
+    S, _encs, _reads = _long_gap(tmp_path, monkeypatch, "A_TRUEHD")
+    runs = []
+
+    def aux_make(t, idx, ss, dur, out):  # as thd_block: the units from the major sync at or before ss, named by their encode
+        ms = round((ss - S.off - 99.99) * 1000)
+        j0 = ms * 6 // 5 // 16 * 16
+        runs.append(j0)
+        return [(st.thd_stamp(0.0, j, 1 / 1200, ms), b"....%s%d:%d" % (st.TRUEHD_MAJOR if j % 16 == 0 else b"unit", len(runs), j),
+                 1 / 1200) for j in range(j0, int((ms / 1000 + dur) * 1200) + 1)], False
+    S.aux_make = aux_make
+    got = {b: st.aux_block(S, *b) for b in order}
+    us = [x[2][8:].split(b":") for b in sorted(got) for iv in got[b] for x in iv if x[0] == 2]
+    assert [int(j) for _r, j in us] == list(range(len(us))) and len(us) > 70000  # none lost, none twice
+    join = sum(1 for iv in got[(0, 3)] for x in iv if x[0] == 2)  # the first unit of the later block
+    assert join % 16 and runs[order.index((3, 6))]  # the blocks meet inside a group, and the later encode is one of its own
+    assert {r for r, _j in us} == {b"1", b"2"} and all(len({r for r, _j in us[k:k + 16]}) == 1 for k in range(0, len(us), 16))
+    assert us[join][0] == b"1"  # the group is the encode's that made it first, whichever block that was
+
+
+def test_an_mp3_frame_of_a_block_takes_no_data_from_the_frames_before_it(tmp_path):
+    # the first frames of a long gap's block pointed into the bytes of the encode that made the block before
+    def back(*opts):  # each frame's main_data_begin: how many bytes before the frame its data starts
+        out = str(tmp_path / "a.mkv")
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "aevalsrc='sin(2765*t)*lt(mod(t,0.5),0.1)':s=48000:d=3", "-vn", "-c:a", "libmp3lame", "-b:a", "128000", *opts, out],
+                       check=True)
+        return [int.from_bytes(x[3][4:6], "big") >> 7 for x in st.read_stream(out)[1]]
+    assert any(back())
+    alone = back(*st.BLOCK_OPTS["A_MPEG/L3"])
+    assert len(alone) > 100 and not any(alone)
+
+
 def test_a_long_gap_refuses_a_donor_whose_audio_units_are_not_the_originals(tmp_path, monkeypatch):
     S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
     S.ahash = ({3: "A_AC3"}, [(5000, 3, 100000, -1, bytes(range(5)) * 20)])  # 20 units the donor's packets do not hold
@@ -2255,12 +2314,32 @@ def test_a_long_gap_refuses_a_donor_whose_audio_units_are_not_the_originals(tmp_
         st.aux_block(S, 0, 3)
 
 
-def test_a_track_that_cannot_be_encoded_is_left_out_from_the_start_or_fails_the_piece(tmp_path, monkeypatch):
+def test_a_sound_encode_that_ends_before_the_end_asked_for_is_an_error_not_a_silent_rest():
+    # ffmpeg returns 0 when its input ends early: a cut read of the release left the rest of a 300 s block without sound
+    t = {"number": 2, "type": 2, "codec": "A_AC3"}
+    pk = [(i * 0.032, b"x", 0.032) for i in range(150)]  # 4.8 s of sound
+    at_b = [(1, 9), (2, 9)]
+    assert st.aux_whole(t, pk, 5.0, at_b) is pk and st.aux_whole(t, pk, 4.8 + st.AUX_SHORT_S, at_b) is pk
+    assert st.aux_whole(t, [(x[0], x[1], None) for x in pk], 5.0, at_b)  # packets that state no length: by the last one's start
+    with pytest.raises(st.ToolError, match="track 2 ends 4.8 s into the 300.0 s"):
+        st.aux_whole(t, pk, 300.0, at_b)
+    with pytest.raises(st.ToolError, match="ends 0.0 s"):
+        st.aux_whole(t, [], 5.0, at_b)
+    assert st.aux_whole(t, pk[:3], 1.0, at_b)  # plan()'s 1 s trial of a long gap's encoder
+    assert st.aux_whole(dict(t, type=17), pk[:3], 300.0, [(2, 0)])  # subtitles: nothing is stored where nothing is said
+    assert st.aux_whole(t, pk, 300.0, [(1, 9), (3, 9)]) is pk  # nothing of it behind the gap: the film's own sound may end inside
+
+
+def test_a_track_that_cannot_be_encoded_fails_the_piece_and_only_subtitles_are_left_out(tmp_path, monkeypatch):
     def down(cmd):
         raise st.ToolError("no such encoder")
     S, _encs, _reads = _long_gap(tmp_path, monkeypatch)
     S.timed = down
-    a = st.aux_block(S, 0, 3)  # its first block: the track is left out, as in a short gap
+    with pytest.raises(st.ToolError):  # a sound track's first block too: left out, hours of the film played silent
+        st.aux_block(S, 0, 3)
+    assert S.strat[2]["strategy"] == "encode" and "unmatched" not in S.rep and not S.aux_made
+    S.aux_enc[0][0]["type"] = 17
+    a = st.aux_block(S, 0, 3)  # text subtitles, their first block: the track is left out, as in a short gap
     assert {x[0] for iv in a for x in iv} == {3}
     assert S.strat[2]["strategy"] == "none" and [u["track"] for u in S.rep["unmatched"]] == [2]
     assert {x[0] for iv in st.aux_block(S, 3, 6) for x in iv} == {3, 5}  # and it stays out
@@ -2294,9 +2373,10 @@ def test_a_block_is_made_once_and_the_two_used_last_are_kept(monkeypatch):
         made.append((i0, i1))
         return [[("x", i)] for i in range(i0, i1)]
     monkeypatch.setattr(st, "aux_block", aux_block)
+    monkeypatch.setattr(st, "balance_aux", lambda *a, **k: 0)
     monkeypatch.setattr(st, "AUX_KEEP", 2)
     S = SimpleNamespace(aux_blocks=[(0, 2, 0, 1), (2, 4, 1, 2), (4, 6, 2, 3)], aux_of=[0, 1, 2], aux_have=[],
-                        aux_by=[[] for _ in range(6)])
+                        aux_by=[[] for _ in range(6)], ivs=[None] * 6, kidx=[0] * 6, N=0, ps_est=0, pid=None, fb=0)
     assert st.aux_fill(S, 0) == 0 and st.aux_fill(S, 0) == 0
     assert made == [(0, 2)] and S.aux_by[:2] == [[("x", 0)], [("x", 1)]]
     st.aux_fill(S, 1)
@@ -2331,29 +2411,32 @@ def test_a_long_gap_built_piece_by_piece_in_any_order_is_the_gap_built_from_one_
     assert by == {1: [100000 + 1000 * k for k in range(60)], 2: _enc_ticks(48000, 1536), 3: COPY_TICKS, 5: [131000]}
 
 
-def test_a_long_gap_moves_audio_next_door_from_an_interval_its_audio_fills(tmp_path, monkeypatch):
-    # 12-14 (1464): a long gap's packets come a block at a time, after the plan, so build_chunk balances them
+@pytest.mark.parametrize("small", [(1,), (3, 4)])  # inside a chunk; two in a row from a chunk's start on
+def test_a_long_gap_moves_audio_next_door_from_an_interval_its_audio_fills(tmp_path, monkeypatch, small):
+    # 12-14 (1464): a long gap's packets come a block at a time, after the plan, so aux_fill balances them, over the whole
+    # block: within a chunk only, two overfull intervals from a chunk's start on were refused with every release
     S, _encs, _reads = _long_gap(tmp_path, monkeypatch, blocks=((0, 6),))
     S.chunks, S.aux_of, S.aux_blocks = [dict(i0=0, i1=3, k0=0, k1=30), dict(i0=3, i1=6, k0=30, k1=60)], [0, 0], [(0, 6, 0, 2)]
-    pos = 5000
-    for iv, size in zip(S.ivs, (40_000, 8_000, 40_000, 40_000, 40_000, 40_000)):
+    pos, sizes = 5000, [5_000 if i in small else 40_000 for i in range(6)]
+    for iv, size in zip(S.ivs, sizes):
         iv["pos"], iv["end_pos"] = pos, pos + size
         pos += size
     keys = {S.target[k] for k in S.kidx}
     monkeypatch.setattr(st, "vpackets", lambda S_, path, slots: [(t, t in keys, b"v%d" % t) for t in slots])
-    st.aux_fill(S, 0)
-    def room(i):
-        return st.room_bytes(S.ivs, i, S.aux_by[i], S.kidx, S.N, S.ps_est, S.pid)[1]
-    n1 = len(S.aux_by[1])
-    assert room(1) < st.ROOM_MIN  # its 10 s of two tracks' packets leave no room in 8 kB
-    at, blob, per = st.build_chunk(S, 0)
-    assert at == 5000 and len(blob) == 88_000 and [p["budget"] for p in per] == [40_000, 8_000, 40_000]
-    assert room(1) >= st.ROOM_WANT and len(S.aux_by[1]) < n1 and per[1]["floor"] == 0
+    raw = st.aux_block(S, 0, 6)
+
+    def room(i, by):
+        return st.room_bytes(S.ivs, i, by[i], S.kidx, S.N, S.ps_est, S.pid)[1]
+    assert all(room(i, raw) < 0 for i in small)  # 10 s of two tracks' packets do not even fit in 5 kB
+    (at, one, per1), (at2, two, per2) = st.build_chunk(S, 0), st.build_chunk(S, 1)
+    per = per1 + per2
+    assert at == 5000 and at2 == 5000 + len(one) and len(one + two) == sum(sizes) and [p["budget"] for p in per] == sizes
+    assert all(room(i, S.aux_by) >= st.ROOM_WANT and per[i]["floor"] == 0 for i in small)
     by = {}
-    for *_, tr, t in st.block_index(blob, 5000):
+    for *_, tr, t in st.block_index(one + two, 5000):
         by.setdefault(tr, []).append(t)
     assert all(ts == sorted(set(ts)) for ts in by.values())  # each track's packets once, in order
-    assert sum(len(by[tr]) for tr in (2, 3)) == sum(len(S.aux_by[i]) for i in range(3))
+    assert all(by[tr] == [x[1] for y in raw for x in y if x[0] == tr] for tr in (2, 3))
 
 
 def test_a_short_gap_is_built_from_what_its_plan_made(tmp_path, monkeypatch):
@@ -2424,6 +2507,23 @@ def test_balance_aux_passes_audio_back_through_a_run_of_tight_intervals():
     times = [x[1] for i in range(3) for x in sorted(aux_by[i], key=lambda z: z[1])]
     assert times == sorted(times) and len(times) == 90  # nothing lost, still in time order across intervals
     assert st.balance_aux(ivs, [list(a) for a in aux_by], kidx, N, 100, None) == 0
+
+
+@pytest.mark.parametrize("sizes", [(300_000, 3_500, 3_500), (300_000, 3_500, 3_500, 3_500)])
+def test_balance_aux_passes_audio_through_intervals_too_small_for_the_room_it_wants(sizes):
+    # black, near-silent seconds of 3.5 kB: under ROOM_WANT with no audio at all. The later ones' packets go
+    # through the ones before (the undo of a packet the neighbour had passed on raised ValueError: no build)
+    ivs, pos, n = [], 0, len(sizes)
+    for k, size in enumerate(sizes):
+        ivs.append(dict(t=k * 1000, end_t=(k + 1) * 1000, pos=pos, end_pos=pos + size))
+        pos += size
+    aux_by = [[(2, k * 1000 + j * 32, b"a" * 240, None) for j in range(30)] for k in range(n)]
+    kidx, N = [24 * k for k in range(n)], 24 * n
+    assert st.ROOM_MIN <= st.room_bytes(ivs, 1, [], kidx, N, 100, None)[1] < st.ROOM_WANT
+    assert st.balance_aux(ivs, aux_by, kidx, N, 100, None)
+    assert all(st.room_bytes(ivs, i, aux_by[i], kidx, N, 100, None)[1] >= st.ROOM_MIN for i in range(1, n))
+    times = [x[1] for i in range(n) for x in sorted(aux_by[i], key=lambda z: z[1])]
+    assert times == sorted(times) and len(times) == 30 * n  # nothing lost, still in time order across intervals
 
 
 def test_balance_aux_leaves_intervals_with_room_alone():
