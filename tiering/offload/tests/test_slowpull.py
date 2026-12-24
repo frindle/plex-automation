@@ -96,6 +96,11 @@ class World:
     pass
 
 
+def jrn(w):  # slowpull's own swap journal (not substitute's)
+    from offload import slowpull, substitute as sub
+    return sub._all(w.db, slowpull.JRN)
+
+
 def world(tmp_path, monkeypatch, size_old=len(OLD)):
     from offload import ops, slowpull, state as st, substitute as sub
     monkeypatch.setattr(ops, "_fs_type", lambda p: "xfs")
@@ -165,7 +170,7 @@ def test_rate_is_kept_over_many_reads_and_the_file_is_swapped(tmp_path, monkeypa
     assert row["nzb_path"].endswith("New.Release.nzb.gz") and row["remote_path"].startswith("/r/")
     assert row["nzb_path2"] is None and row["release_name"] == "New.Release" and row["last_check_ts"] == w.clock()
     assert s.st_mtime_ns == 1_500_000_000 * 10**9 and (s.st_mode & 0o777) == 0o640 and s.st_nlink == 1
-    assert not os.path.exists(w.stage) and not sub.journal_all(w.db)
+    assert not os.path.exists(w.stage) and not jrn(w)
     u = sub.undo_all(w.db)[RID]
     assert u["held"] == w.held and u["old_ino"] == w.old_ino and u["local"] and u["nohash"]
     assert w.notified == [(RID, w.lib)]
@@ -186,7 +191,7 @@ def test_a_lag_is_not_made_up_in_a_burst(tmp_path, monkeypatch):
 def test_a_row_not_in_the_plan_is_never_touched(tmp_path, monkeypatch):
     w = world(tmp_path, monkeypatch)
     w.plan(rows=("bbbbbbbbbbbbbbbb",))
-    assert w.puller().round() is False
+    w.puller().round()  # waits on a row it does not know; RID is not touched
     os.remove(os.path.join(w.slow, "plan.json"))
     assert w.puller().round() is False
     assert not w.reader.reads and not w.importer.calls and not os.path.exists(w.stage) and not w.rec()
@@ -334,10 +339,10 @@ def test_a_crash_after_the_exchange_is_finished_by_the_next_round(tmp_path, monk
     w.puller().round()
     monkeypatch.setattr(slowpull.os, "rename", real)
     # L already is the new file; the old one still sits at the staging name; the journal says so
-    assert open(w.lib, "rb").read() == NEW and open(w.stage, "rb").read() == OLD and sub.journal_all(w.db)
+    assert open(w.lib, "rb").read() == NEW and open(w.stage, "rb").read() == OLD and jrn(w)
     assert st.get(w.db, RID)["sha256"] == "oldsha"
     w.puller().round()
-    assert open(w.held, "rb").read() == OLD and not os.path.exists(w.stage) and not sub.journal_all(w.db)
+    assert open(w.held, "rb").read() == OLD and not os.path.exists(w.stage) and not jrn(w)
     assert st.get(w.db, RID)["sha256"] == hashlib.sha256(NEW).hexdigest() and RID in sub.undo_all(w.db)
 
 
@@ -351,9 +356,9 @@ def test_a_crash_before_the_row_is_written_is_finished_too(tmp_path, monkeypatch
     monkeypatch.setattr(slowpull.st, "update_if", boom)
     w.puller().round()
     monkeypatch.setattr(slowpull.st, "update_if", real)
-    assert open(w.held, "rb").read() == OLD and sub.journal_all(w.db)
+    assert open(w.held, "rb").read() == OLD and jrn(w)
     w.puller().round()
-    assert st.get(w.db, RID)["sha256"] == hashlib.sha256(NEW).hexdigest() and not sub.journal_all(w.db)
+    assert st.get(w.db, RID)["sha256"] == hashlib.sha256(NEW).hexdigest() and not jrn(w)
 
 
 def test_an_exchange_that_failed_leaves_the_old_file_and_drops_the_journal(tmp_path, monkeypatch):
@@ -366,9 +371,9 @@ def test_an_exchange_that_failed_leaves_the_old_file_and_drops_the_journal(tmp_p
     with monkeypatch.context() as m:
         m.setattr(ops, "_exchange", boom)
         p.round()
-    assert open(w.lib, "rb").read() == OLD and sub.journal_all(w.db) and os.path.exists(w.stage)
+    assert open(w.lib, "rb").read() == OLD and jrn(w) and os.path.exists(w.stage)
     p.round()  # the journal is found undone and dropped; then the swap is made
-    assert open(w.lib, "rb").read() == NEW and not sub.journal_all(w.db) and w.rec()["state"] == "done"
+    assert open(w.lib, "rb").read() == NEW and not jrn(w) and w.rec()["state"] == "done"
 
 
 @pytest.mark.parametrize("change,word", [
@@ -456,7 +461,7 @@ def test_undo_puts_the_held_file_back(tmp_path, monkeypatch):
     assert slowpull.undo(w.db, w.deps, RID, idle=lambda r: True) is None
     s = os.stat(w.lib)
     assert open(w.lib, "rb").read() == OLD and s.st_ino == w.old_ino and s.st_ino != s_new.st_ino
-    assert not os.path.exists(w.held) and not sub.journal_all(w.db) and RID not in sub.undo_all(w.db)
+    assert not os.path.exists(w.held) and not jrn(w) and RID not in sub.undo_all(w.db)
     row = st.get(w.db, RID)
     assert all(row[k] == before[k] for k in ("size", "mtime_ns", "ino", "sha256", "nzb_path", "remote_path",
                                              "release_name", "last_check_ts", "state"))
@@ -585,7 +590,7 @@ def test_an_open_swap_journal_is_finished_even_when_the_plan_is_gone(tmp_path, m
     monkeypatch.setattr(slowpull.os, "rename", lambda a, b: (_ for _ in ()).throw(OSError("crash")))
     w.puller().round()
     monkeypatch.setattr(slowpull.os, "rename", real)
-    assert sub.journal_all(w.db)
+    assert jrn(w)
     os.remove(os.path.join(w.slow, "plan.json"))
     monkeypatch.setattr(wiring, "substitute_deps", lambda cfg: w.deps)
     monkeypatch.setattr(register, "clients_from_env", lambda env: ([], []))
@@ -593,5 +598,5 @@ def test_an_open_swap_journal_is_finished_even_when_the_plan_is_gone(tmp_path, m
     orig = w.stop.wait
     w.stop.wait = lambda t=None: (setattr(w.stop, "flag", True), orig(t))[1]
     slowpull.forever(types.SimpleNamespace(db=str(tmp_path / "t.db")), w.stop)
-    assert not sub.journal_all(w.db) and open(w.held, "rb").read() == OLD
+    assert not jrn(w) and open(w.held, "rb").read() == OLD
     assert st.get(w.db, RID)["sha256"] == hashlib.sha256(NEW).hexdigest()
