@@ -1,5 +1,6 @@
 import gzip
 import hashlib
+import threading
 
 import pytest
 
@@ -127,6 +128,37 @@ def test_a_complete_season_is_a_pack_of_the_season_it_names_only():
     assert nz.pack_matches("Zorblax.Chronicles.Complete.S01-S06.1080p", "Zorblax Chronicles", 5)
     assert not nz.pack_matches("Zorblax.Chronicles.Complete.Season.2.1080p", "Zorblax Chronicles", 5)
     assert not nz.pack_matches("Zorblax.Chronicles.Complete.S02.1080p", "Zorblax Chronicles", 5)
+
+
+def test_the_spacing_sleeps_do_not_hold_the_client_lock():
+    s = FakeNewznab({"a": {"title": "Movie.2020.1080p-A", "nzb": make_nzb(["a@t"])},
+                     "b": {"title": "Movie.2020.1080p-B", "nzb": make_nzb(["b@t"])}})
+    sleeps, free, t = [], [], [0.0]
+
+    def other():
+        if c._lock.acquire(timeout=0.5):
+            c._lock.release()
+            free.append(True)
+        else:
+            free.append(False)
+
+    def sleep(x):
+        th = threading.Thread(target=other)  # another thread can take the lock while this one waits
+        th.start()
+        th.join()
+        sleeps.append(x)
+        t[0] += x
+
+    try:
+        c = nz.NewznabClient([nz.Indexer("one", s.url, "nzkey")], grab_interval=5.0, min_interval=2.0,
+                             sleep=sleep, clock=lambda: t[0])
+        rels = c.search(title="Movie")
+        c.search(title="Movie")
+        c.fetch_ids(rels[0])
+        c.fetch_ids(rels[1])
+    finally:
+        s.close()
+    assert sleeps == [2.0, 2.0, 5.0] and free == [True] * 3  # the same spacing, none under the lock
 
 
 def test_tv_search_params():
