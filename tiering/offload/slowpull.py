@@ -448,6 +448,9 @@ class Puller:
         lib, stage = rec["lib"], self.stage(rid, rec)
         if not ops.exchange_available():
             raise Wait("no atomic exchange on this system")
+        u = sub.undo_all(self.db).get(rid) or {}
+        if u.get("local") and "new_ino" in u and u.get("old_ino") == rec["ident"]["ino"] and u["new_ino"] == _ino(lib):
+            return self.done(rid, rec, meta)  # swapped already: a stop came between the swap and the note of it
         if "nzb_path" not in rec:  # outside the lock: a STAT of every article
             rec["nzb_path"] = self.d.archive(raw, meta.get("sceneName") or rid)
             rec["stat_ok"] = self.d.stat_raw(raw) == "ok"

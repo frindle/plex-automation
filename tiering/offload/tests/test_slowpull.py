@@ -600,3 +600,22 @@ def test_an_open_swap_journal_is_finished_even_when_the_plan_is_gone(tmp_path, m
     slowpull.forever(types.SimpleNamespace(db=str(tmp_path / "t.db")), w.stop)
     assert not jrn(w) and open(w.held, "rb").read() == OLD
     assert st.get(w.db, RID)["sha256"] == hashlib.sha256(NEW).hexdigest()
+
+
+def test_a_stop_between_the_swap_and_the_note_of_it_is_not_a_refusal(tmp_path, monkeypatch):
+    from offload import slowpull
+    w = world(tmp_path, monkeypatch)
+    real = slowpull.Puller.done
+
+    def boom(self, rid, rec, meta):
+        raise RuntimeError("crash")
+    monkeypatch.setattr(slowpull.Puller, "done", boom)
+    w.puller().round()
+    monkeypatch.setattr(slowpull.Puller, "done", real)
+    # the swap is complete and its journal closed; only the record still says "ready"
+    assert open(w.lib, "rb").read() == NEW and not jrn(w) and w.rec()["state"] == "ready" and not w.notified
+    w.puller().round()
+    assert w.rec()["state"] == "done" and w.status()["state"] == "done" and not w.alerts
+    assert w.notified == [(RID, w.lib)]
+    assert open(w.lib, "rb").read() == NEW and open(w.held, "rb").read() == OLD
+
