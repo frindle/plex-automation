@@ -386,7 +386,6 @@ class FakeClient:
 
 def test_deluge_add_already_in_session_and_label_failure(tmp_path):
     raw, _, _ = make_torrent("m.mkv", [(None, blob(PL))])
-    ih = tt.parse_torrent(raw).info_hash
     c = FakeClient()
     dl = tt.Deluge(cfg_for(tmp_path), client_factory=lambda cfg: c)
     assert dl.add(raw) == "ih"
