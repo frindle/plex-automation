@@ -541,7 +541,9 @@ def _blame(e) -> str:
     once: the same one fails the same way) or "machine" (the GPU or the host: another encoder, then
     wait and look again). "" when it is not known: the same release is tried again first."""
     if isinstance(e, sx.OrigRefuse):
-        return "machine" if sx.CPU_OFF in str(e) else "orig"
+        # CPU_OFF and no more: the file needs a software encode (its codec has no GPU encoder), which no wait
+        # changes, so the viewer is not held an hour for it. With more text a GPU encoder did not open now
+        return "machine" if sx.CPU_OFF in str(e) and str(e) != sx.CPU_OFF else "orig"
     if isinstance(e, (_NoGpu, _GpuGaveUp)):
         return "machine"
     if isinstance(e, sx.Refuse):
