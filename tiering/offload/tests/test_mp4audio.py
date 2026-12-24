@@ -715,3 +715,15 @@ def test_an_audio_entry_with_no_time_base_or_sample_rate_is_left_on_disk():
     kw = dict(sizes=[4096] * 20, tick=1024)
     assert _layout(_entry(b"sowt", 2, 16, 44100), ts=0, **kw) is None  # the mdhd timescale: a divisor of the frame length
     assert _layout(_entry(b"sowt", 2, 16, 0), ts=44100, **kw) is None  # a sample rate of 0 makes a frame of 0 samples
+
+
+@pytest.mark.parametrize("t, want", [({"key": "mp2"}, True), ({"key": "pcm", "kind": "pcm_s16"}, True), ({"key": "pcm", "kind": "pcm_f32"}, False),
+                                     ({"key": "ac3"}, False), ({"key": "aac"}, False), ({"key": "mp3"}, False)])
+def test_level_tells_donor_level_whether_the_encoder_takes_integer_samples(monkeypatch, t, want):
+    seen = {}
+    monkeypatch.setattr(ma.sx, "ffprobe_json", lambda *a, **k: {"streams": [{"channels": 8}]})
+    monkeypatch.setattr(ma.sx, "donor_level", lambda *a, **k: seen.update(k) or (None, None))
+    S = types.SimpleNamespace(src="o", repl="d", cA=1.0, cB=2.0, voff_a=0.0)
+    ma._level(S, {"ordinal": 0, "ch": 2, **t}, 0, {})
+    assert seen["int_enc"] is want
+
