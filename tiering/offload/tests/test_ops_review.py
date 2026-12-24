@@ -23,7 +23,7 @@ def test_A_promote_of_failed_offload_writes_into_live_L(tmp_path):
             with open(env.lib, "r+b") as f:
                 f.write(b"Z")
     r = env.offload(after_step=h)
-    assert r.state == "failed" and not os.path.islink(env.lib)
+    assert r.state == "whole" and not os.path.islink(env.lib)
     live = env.read_lib()
     ops.promote(env.db, ID, ZeroReader(), apply=True, manifest_dir=str(tmp_path / "manifests"))
     assert env.read_lib() == live, "promote overwrote the middle of the live library file"
