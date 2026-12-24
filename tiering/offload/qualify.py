@@ -486,8 +486,9 @@ def stat_sample(raw: bytes, providers, tmp_dir: str, dead: dict | None = None,
     """``stat_status`` on n of the NZB's articles taken at random, for a live pick: every article
     of a 70 GB file takes minutes per provider, and a viewer waits. A loss spread over the file
     shows in the sample; a short run of lost articles may not, and then the rebuild's read of it
-    fails as any other read would. ``providers`` are ``nntp_stat.Checker``s (``check_ids``)."""
-    dead = {} if dead is None else dead
+    fails as any other read would. ``providers`` are ``nntp_stat.Checker``s (``check_ids``).
+    ``dead`` is not used: the caller keeps one for a whole promote, and a provider that refused one
+    login (a full connection table answers like a bad password) is asked again at the next pick."""
     tmp = None
     try:  # the temp file is made in here too: a full or read-only disk is "unchecked", not an error
         os.makedirs(tmp_dir, exist_ok=True)
@@ -512,15 +513,9 @@ def stat_sample(raw: bytes, providers, tmp_dir: str, dead: dict | None = None,
     off = random.randrange(len(ids))
     pick = ids if len(ids) <= n else [ids[(i * len(ids) + off) // n] for i in range(n)]
     for label, fn in providers:
-        if label in dead:
-            return "unchecked"
         try:
             out = fn.check_ids(pick)
-        except NntpUnavailable as e:
-            if e.kind in _SOFT:
-                dead[label] = e.kind
-            return "unchecked"
-        except Exception:  # noqa: BLE001  # any other fault: not asked
+        except Exception:  # noqa: BLE001  # it cannot be asked now, or any other fault: not asked
             return "unchecked"
         if out["total"] == 0 or out["missing"]:
             return "missing"

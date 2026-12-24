@@ -428,3 +428,18 @@ def test_stat_sample_reaches_the_end_of_the_file(tmp_path, total):
 def test_stat_sample_disk_fault_is_unchecked(tmp_path):
     (tmp_path / "f").write_bytes(b"")  # a temp directory that cannot be made
     assert q.stat_sample(make_nzb(IDS), [("primary", _Has())], str(tmp_path / "f" / "x")) == "unchecked"
+
+
+def test_stat_sample_asks_a_refused_provider_again(tmp_path):
+    """One 502 at a login (the stream held the account's connections) silenced the provider for the
+    whole promote: every later pick was "unchecked" and no release was found to rebuild from."""
+    class Full(_Has):
+        def check_ids(self, ids):
+            if not self.asked:
+                self.asked.append(None)
+                raise ns.NntpUnavailable("auth", "greeting 502")
+            return super().check_ids(ids)
+
+    p, dead = Full(), {}
+    assert q.stat_sample(make_nzb(IDS), [("primary", p)], str(tmp_path), dead) == "unchecked"
+    assert q.stat_sample(make_nzb(IDS), [("primary", p)], str(tmp_path), dead) == "ok"
