@@ -409,8 +409,9 @@ def test_offload_refuses_modified_file(env):
             with open(env.lib, "r+b") as f:  # writer touches L through the shared inode
                 f.write(b"Z")
     r = env.offload(after_step=h)
-    assert not r.ok
-    assert st.get(env.db, ID)["state"] == "failed"
+    assert not r.ok and r.state == "whole" and "modified" in r.reason
+    row = st.get(env.db, ID)  # not failed: the register refreshes a whole row, and the file is offloaded again
+    assert row["state"] == "whole" and row["step"] == 0 and row["stub_path"] is None
     assert not os.path.islink(env.lib)
     assert not os.path.lexists(env.stub)  # our extra link is dropped
     assert not os.path.lexists(env.manifest) and not os.path.lexists(env.chunks)
