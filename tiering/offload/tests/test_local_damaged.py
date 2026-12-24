@@ -3,6 +3,7 @@
 Seen live: a 20 GB try row failed the hash compare at 99.2%. Its CRC-checked upload parts held
 data where the file on disk had a 114 KB run of zeros. Striking the listing would have thrown
 away a good upload, and reading 20 GB every night would never change the answer."""
+import dataclasses
 import json
 import os
 
@@ -154,7 +155,7 @@ def test_runner_does_not_search_again_every_night_for_a_row_with_no_exact_nzb(tm
         rig.close()
 
 
-def _miss_rig(tmp_path, monkeypatch, reasons):
+def _miss_rig(tmp_path, monkeypatch, reasons, steps=None):
     rig = Rig(tmp_path, monkeypatch)
     row = {"id": "e" * 16, "state": "whole", "lib_path": str(tmp_path / "h.mkv"),
            "release_name": "X", "size": 5, "sha256": "x"}
@@ -167,6 +168,7 @@ def _miss_rig(tmp_path, monkeypatch, reasons):
         ok, fields = False, {}
         steps = {"restore": {"ok": False}}
     Q.reasons = reasons
+    Q.steps = steps or Q.steps
     rig.deps.qualify = lambda r: (calls.append(r["id"]), Q)[1]
     rig.runner.disk[row["id"]] = row["lib_path"]
     rig.runner.durations[row["id"]] = 2 * 3600 * 1000
@@ -196,3 +198,47 @@ def test_other_refusals_record_no_restore_miss(tmp_path, monkeypatch):
             assert not rig.runner._kv_get(rig.db, "restore_miss", {})
         finally:
             rig.close()
+
+
+PAR2_NO = {"hash": {"ok": False, "path": "full", "why": "no match: first 16 KiB differ"}}
+
+
+def test_runner_does_not_qualify_again_every_night_for_a_row_its_par2_cannot_prove(tmp_path, monkeypatch):
+    rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], PAR2_NO)
+    try:
+        day = 86400.0
+        rig.runner._demote_one(rig.db, id, rig.clock())
+        rig.runner._demote_one(rig.db, id, rig.clock() + day)  # the next night
+        assert len(calls) == 1
+        assert rig.runner._kv_get(rig.db, "par2_miss", {})[id]
+        rig.runner._demote_one(rig.db, id, rig.clock() + 8 * day)  # a week on: asked again
+        assert len(calls) == 2
+    finally:
+        rig.close()
+
+
+@pytest.mark.parametrize("what", ["new_file", "full_read"])
+def test_a_par2_refusal_is_asked_again_as_soon_as_the_answer_may_differ(tmp_path, monkeypatch, what):
+    rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], PAR2_NO)
+    try:
+        rig.runner._demote_one(rig.db, id, rig.clock())
+        if what == "new_file":  # L was replaced: another file, described by another PAR2
+            with open(rig.runner.disk[id], "wb") as fh:
+                fh.write(b"1234567")
+        else:  # the whole upload may now be read back, which proves what the PAR2 cannot
+            rig.runner.cfg = dataclasses.replace(rig.runner.cfg, qualify_full_read=True)
+        rig.runner._demote_one(rig.db, id, rig.clock() + 86400.0)
+        assert len(calls) == 2
+    finally:
+        rig.close()
+
+
+def test_a_par2_the_provider_did_not_serve_is_asked_for_again_the_next_night(tmp_path, monkeypatch):
+    rig, id, calls = _miss_rig(tmp_path, monkeypatch, ["par2_unproven"], {"hash": {
+        "ok": False, "path": "full", "why": "par2 not fetched: provider timeout"}})
+    try:
+        rig.runner._demote_one(rig.db, id, rig.clock())
+        rig.runner._demote_one(rig.db, id, rig.clock() + 86400.0)
+        assert len(calls) == 2 and not rig.runner._kv_get(rig.db, "par2_miss", {})
+    finally:
+        rig.close()

@@ -76,6 +76,7 @@ LOCAL_OPEN = "the local file is open; deferred"  # == substitute.LOCAL_OPEN (a t
 READS_SPENT = "the cap on whole-file background reads is spent; deferred"  # == substitute.READS_SPENT
 STOPPED = "the runner is stopping; deferred"  # == substitute.STOPPED
 RESTORE_MISS_DAYS = 7.0  # a row qualify refused with no_restore_path (no second upload, no pack) is qualified again after this long: each try costs minutes of searches
+PAR2_MISS_DAYS = 7.0  # a row qualify refused with par2_unproven is qualified again after this long or when its file changed: the same PAR2 says the same of the same file every night
 NZB_MISS_DAYS = 7.0  # a row the indexers have no exact NZB for (qualify: no_exact_nzb) is searched again after this long, not every night
 HASH_RETRY_MAX = 3  # a substitute's stopped hash build is tried again this many times per process (each reads the whole file)
 HASH_GAVE_UP_RETRY = 12 * 3600.0  # after HASH_RETRY_MAX stops a hash build is asked again this seldom (the whole-file read budget still bounds it)
@@ -1327,6 +1328,7 @@ class Runner:
         self._repair_mu = threading.Lock()  # exact repairs run one at a time: each reads and writes a whole file
         self.nzb_miss: dict = {}  # id -> when qualify found no exact NZB for it (kept in kv)
         self.restore_miss: dict = {}  # id -> when qualify found no restore path for it (kept in kv)
+        self.par2_miss: dict = {}  # id -> [when, size, mtime_ns] of an L its PAR2 could not prove (kept in kv)
         self.damaged: dict = {}  # id -> [size, mtime_ns] of an L qualify found damaged (kept in kv)
         self.ops_seq = 0  # last events row read for alerts
         self.flag_seq = 0  # last events row read for weekly flags
@@ -1649,6 +1651,7 @@ class Runner:
             self.want_last = {**{str(k): float(v) for k, v in saved.items()}, **self.want_last}
         self.flagged = set(self._kv_get(db, "flagged", []))
         self.restore_miss = {str(k): float(v) for k, v in (self._kv_get(db, "restore_miss", {}) or {}).items()}
+        self.par2_miss = {str(k): list(v) for k, v in (self._kv_get(db, "par2_miss", {}) or {}).items()}
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
 
@@ -5670,6 +5673,13 @@ class Runner:
                 log.info("demote %s skipped: no restore path found %.1f days ago, searched again after %d days",
                          id, (now - miss) / DAY, RESTORE_MISS_DAYS)
                 return
+            miss = self.par2_miss.get(str(id))
+            # only for the same file, and not once the full read is on: that proves what the PAR2 cannot
+            if miss is not None and not cfg.qualify_full_read and miss[1:] == [ls.st_size, ls.st_mtime_ns] \
+                    and now < miss[0] + PAR2_MISS_DAYS * DAY:
+                log.info("demote %s skipped: its PAR2 could not prove it %.1f days ago, asked again after %d days",
+                         id, (now - miss[0]) / DAY, PAR2_MISS_DAYS)
+                return
             # a peek: qualify takes its own count at its whole-file read. With that read switched
             # off no qualify makes one (a row is proven by its PAR2 or refused), so a counter the
             # day's promotes spent stops no demote.
@@ -5729,6 +5739,13 @@ class Runner:
                     with self.mu:
                         self.restore_miss[str(id)] = now
                     self._kv_set_copy(db, "restore_miss", self.restore_miss)
+                # a provider that did not answer for the PAR2 is tonight's trouble, not the file's: not remembered
+                if list(q.reasons) == ["par2_unproven"] and not any(
+                        w in str((bad.get("hash") or {}).get("why") or "")
+                        for w in ("provider", "unreachable", "closed")):
+                    with self.mu:
+                        self.par2_miss[str(id)] = [now, ls.st_size, ls.st_mtime_ns]
+                    self._kv_set_copy(db, "par2_miss", self.par2_miss)
                 if list(q.reasons) == ["no_exact_nzb"]:
                     with self.mu:
                         self.nzb_miss[str(id)] = now
