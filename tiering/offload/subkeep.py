@@ -154,7 +154,10 @@ class Tap:
 
     def close(self) -> None:
         """Drop the unfinished file (a committed one stays)."""
-        self.f.close()
+        try:
+            self.f.close()
+        except OSError:  # close flushes: a write that failed (a full disk) is raised again here
+            pass
         if not self.committed:
             for p in (self.path + ".tmp", self.path):
                 try:

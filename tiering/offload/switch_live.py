@@ -284,24 +284,26 @@ def check(row, plex, out=print):
 
 def switch_live(db, row, plex, *, apply, restore, path_map=None, tierfs_mount=None, server_url=None,
                 mapper=default_map, sleep=time.sleep, clock=time.monotonic,
-                scan_timeout=SCAN_TIMEOUT_S, confirm_timeout=CONFIRM_TIMEOUT_S):
+                scan_timeout=SCAN_TIMEOUT_S, confirm_timeout=CONFIRM_TIMEOUT_S, seen=None):
     """Returns {'switched': [machine...], 'left': {machine: reason}, 'note': str,
     'unconfirmed': [machine...]}. A player is 'switched' only once its session shows the new
     file; one that was sent playMedia but is not seen on it within confirm_timeout is
     'unconfirmed'. Once a player is seen on the new file, 'took_s': the seconds from the start
     of the restore to that sighting (the longest of the players) with 'confirmed': how many were
     seen. Never raises
-    for a Plex or player problem; a player that is not switched stays on the old file."""
+    for a Plex or player problem; a player that is not switched stays on the old file.
+    `seen`: (sessions, {machine: (ok, why)}) the caller read a moment ago, so that a player that
+    does not answer is not waited for a second time before the restore starts."""
     id = row["id"]
     res = {"switched": [], "left": {}, "note": "", "unconfirmed": []}
-    sess = find_sessions(plex, row.get("lib_path"))
+    sess, probed = seen or (find_sessions(plex, row.get("lib_path")), {})
     if not sess:
         res["note"] = "no session is playing this row; nothing to switch"
         log.info("switch %s: %s", id, res["note"])
         return res
     ctl = []
     for s in sess:
-        ok, why = player_control(plex, s["machine"])
+        ok, why = probed.get(s["machine"]) or player_control(plex, s["machine"])
         if ok:
             ctl.append(s)
         else:
@@ -470,9 +472,10 @@ def auto_switch(db, row, plex, *, apply, restore, search=False, **kw):
     if not already and not row.get("nzb_path2") and not search:
         return done("no_restore_path", "the row has no restore-path release")
     try:
-        ctl = [s for s in sess if player_control(plex, s["machine"])[0]]
+        probed = {s["machine"]: player_control(plex, s["machine"]) for s in sess}
     except PlexRCError as e:
         return done("no_player_control", f"cannot probe the players ({e})")
+    ctl = [s for s in sess if probed[s["machine"]][0]]
     if not ctl:
         return done("no_player_control", "no playing client accepts remote control")
     if not apply:
@@ -480,7 +483,7 @@ def auto_switch(db, row, plex, *, apply, restore, search=False, **kw):
                  len(ctl))
         return done("dry_run", f"would switch {len(ctl)} player(s)")
     try:
-        res = switch_live(db, row, plex, apply=True, restore=restore, **kw)
+        res = switch_live(db, row, plex, apply=True, restore=restore, seen=(sess, probed), **kw)
     except PlexRCError as e:
         return done("no_player_control", f"plex call failed ({e})")
     if res["switched"]:

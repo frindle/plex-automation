@@ -1087,6 +1087,10 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     journal_put(db, rec)
     err = _complete(db, rec, d)
     if err:
+        if nid in journal_all(db):
+            # the swap is kept for recover_swaps, and its import with it: the record deleted now
+            # (the new row holds the path) would leave an import nothing removes after a rollback
+            imported.clear()
         return fail(err)
     return ops.Result(True, "failed", 0, ops.RESTORED_NOTE)
 
@@ -1116,6 +1120,11 @@ HASHCK_TTL_S = 7 * 24 * 3600.0
 class _ReadFault(Exception):
     """A chunk could not be read even after HASH_READ_PAUSES: a fault of the read path, not
     proof that the release is bad."""
+
+
+class _BadRelease(ops.OpsError):
+    """Proof that the release itself is bad: a wrong size, a short read, a zero run. Nothing else
+    is: an AltMount that does not answer, the state db or the stub's own bytes say nothing of it."""
 
 
 def _read_chunk(reader, remote, off, n):
@@ -1202,6 +1211,7 @@ def _rollback_prepared(db, rec, d: Deps) -> None:
     with db:
         db.execute("DELETE FROM files WHERE id=? AND lib_path IS NULL", (nid,))
     journal_drop(db, nid)
+    _discard_import(db, d, rec.get("remote"))  # recovery has no build to do it; a path a row uses stays
 
 
 def _owner_move(db, rec) -> None:
@@ -2004,8 +2014,9 @@ def _stub_part(stub, off, n, want_b3, sha, what):
 
 def _hash_build(db, nid, d, stop, out):
     # out["kind"]: why it did not finish: cap (read budget spent), stop (the runner stops), proof
-    # (the release itself is bad: a zero run, a short read, a wrong size), fault (a read kept
-    # failing: tried again later, the release is not marked bad)
+    # (the release itself is bad: a zero run, a short read, a wrong size), fault (everything else,
+    # such as a read that kept failing: tried again later, the release is not marked bad). The event
+    # says it as `cause`: the runner alerts with _once(kind, id, **detail), which a key `kind` would break
     row = st.get(db, nid)
     if row is None:
         return False
@@ -2016,11 +2027,12 @@ def _hash_build(db, nid, d, stop, out):
     # the cap on whole-file background reads
     try:
         if int(d.reader.size(remote)) != size:
-            raise ops.OpsError(HASH_SIZE_NOTE)
+            raise _BadRelease(HASH_SIZE_NOTE)
     except Exception as e:  # noqa: BLE001
         log.error("%s: substitute hash build not started: %s", nid, e)
-        out["kind"] = "proof"
-        st.log_event(db, nid, "substitute_hash_failed", {"reason": str(e)[:200], "offset": 0})
+        out["kind"] = "proof" if isinstance(e, _BadRelease) else "fault"  # a size call that failed is no proof
+        st.log_event(db, nid, "substitute_hash_failed",
+                     {"reason": str(e)[:200], "offset": 0, "cause": out["kind"]})
         return False
     if d.reads is not None and not d.reads.take():
         out["kind"] = "cap"
@@ -2078,21 +2090,22 @@ def _hash_build(db, nid, d, stop, out):
             n = min(cs, mid_end - off)
             raw = _read_chunk(d.reader, remote, off, n)
             if len(raw) != n:
-                raise ops.OpsError(f"short read at {off}")
+                raise _BadRelease(f"short read at {off}")
             if has_zero_run(raw):
-                raise ops.OpsError(f"missing segments at {off}")
+                raise _BadRelease(f"missing segments at {off}")
             sums.append(blake3.blake3(raw).digest())
             sha.update(raw)
             off += n
         _stub_part(row["stub_path"], mid_end, tail, row["tail_b3"], sha, "tail")
     except Exception as e:  # noqa: BLE001
         log.error("%s: substitute hash build stopped: %s", nid, e)
-        out["kind"] = "fault" if isinstance(e, _ReadFault) else "proof"
+        out["kind"] = "proof" if isinstance(e, _BadRelease) else "fault"
         if out["kind"] == "proof":
             st.kv_del(db, ck_key)  # the release itself is bad: its progress is worth nothing
-        else:
+        elif off < mid_end:  # past the middle the SHA state holds part of the tail: the last checkpoint stays
             save()
-        st.log_event(db, nid, "substitute_hash_failed", {"reason": str(e)[:200], "offset": off})
+        st.log_event(db, nid, "substitute_hash_failed",
+                     {"reason": str(e)[:200], "offset": off, "cause": out["kind"]})
         return False
     blob = b"".join(sums)
     # the row's sha256 first, the manifest last: a stop in between leaves the manifest pending,

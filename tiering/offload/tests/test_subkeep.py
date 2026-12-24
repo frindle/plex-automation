@@ -149,6 +149,26 @@ def test_a_read_that_stops_short_keeps_nothing_and_drops_an_older_kept_file(tmp_
     assert "error" in kept and not os.path.exists(p) and not os.path.exists(p + ".tmp")
 
 
+def test_a_write_error_costs_only_the_kept_file(tmp_path):
+    # a full disk: close flushes and raises the write error again; commit must still answer
+    import errno
+    import io
+    data, starts = make_mkv([30_000] * 8)
+    p = str(tmp_path / ".subs-x")
+    tap = subkeep.Tap(starts[1], starts[7], {SUB: "S_HDMV/PGS"}, p)
+
+    class Full(io.FileIO):
+        def write(self, b):
+            raise OSError(errno.ENOSPC, "No space left on device")
+    tap.f.close()
+    tap.f = io.BufferedWriter(Full(p + ".tmp", "w"))
+    for off in range(0, len(data), MIB):
+        tap.feed(off, data[off:off + MIB])
+    assert "error" in tap.commit(SHA)
+    tap.close()
+    assert not os.path.exists(p + ".tmp") and not os.path.exists(p)
+
+
 def test_close_without_commit_leaves_nothing(tmp_path):
     p = str(tmp_path / ".subs-x")
     tap = subkeep.Tap(0, 10, {SUB: "S_HDMV/PGS"}, p)
