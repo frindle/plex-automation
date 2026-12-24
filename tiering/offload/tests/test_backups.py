@@ -218,6 +218,27 @@ def test_a_night_tops_up_only_a_few_rows_those_with_the_fewest_backups_first(tmp
         e.close()
 
 
+def test_a_row_searched_before_waits_behind_one_never_searched_and_the_oldest_search_goes_first(tmp_path):
+    names = ["Alpha", "Bravo", "Charlie"]
+    e = Env(tmp_path, names)
+    try:
+        for k, n in enumerate(names):
+            rid = f"{k:016x}"
+            p = nz.archive_nzb(make_nzb([f"alt-{n}@t"]), str(tmp_path / "arch"), f"{n}.2020.1080p.WEB-DL-B0")
+            es = [wbk.new_entry(p, make_nzb([f"alt-{n}@t"]))]
+            e.state.rows[rid]["nzb_path2"] = es[0]["nzb"]
+            e.state.kv[f"backups:{rid}"] = {"list": es, "dead": []}
+        # Alpha and Bravo were searched and stayed short (Bravo longer ago); both may be searched again
+        e.state.kv[wbk.NEXT + f"{0:016x}"] = DAY15 - 100
+        e.state.kv[wbk.NEXT + f"{1:016x}"] = DAY15 - 200
+        e.run()
+        tried = sorted(int(k.split(":")[1], 16) for k, v in e.state.kv.items()
+                       if k.startswith(wbk.NEXT) and v > DAY15)
+        assert tried == [1, 2]  # Charlie (never searched) and Bravo; Alpha, first by id, waits its turn
+    finally:
+        e.close()
+
+
 # ---- a loss found at night
 
 def _night(tmp_path, monkeypatch, proven=True, ruled_out=True, **kw):

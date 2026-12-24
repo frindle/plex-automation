@@ -331,7 +331,8 @@ def prove_some(db, rows, prove, stop=None, s=st, now=None) -> int:
 
 
 def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFAULT_DAY, s=st) -> int:
-    """Top short lists up, a few rows a night, those with the fewest backups first. `archive(row, raw, title)` -> path; `search(row,
+    """Top short lists up, a few rows a night: those never searched first, then the one searched longest ago,
+    then the fewest backups, so a row that cannot be filled does not keep its turn ahead of the others. `archive(row, raw, title)` -> path; `search(row,
     exclude_ids, need, over)` -> qualify.score_with_packs' result with its "candidates" (`over()` is
     true once the night's grab allowance is used: the verify it builds must then answer None).
     `spent()` -> (grabs, searches) the indexers' client has counted. Rows with no backup at all are
@@ -348,12 +349,13 @@ def fill(db, rows, *, search, archive, stop=None, spent=None, now=None, day=DEFA
         if row is None or row["state"] != "offloaded" or not row.get("nzb_path"):
             continue
         n = len(load(db, row, s))
-        if 1 <= n < MAX_BACKUPS and float(s.kv_get(db, NEXT + str(row["id"])) or 0) <= now:
-            todo.append((n, str(row["id"]), row))
-    todo.sort(key=lambda t: t[:2])
+        nxt = float(s.kv_get(db, NEXT + str(row["id"])) or 0)  # the last search plus FILL_RETRY_S; 0: never searched
+        if 1 <= n < MAX_BACKUPS and nxt <= now:
+            todo.append((nxt, n, str(row["id"]), row))
+    todo.sort(key=lambda t: t[:3])
     g0, s0 = spent()
     done = 0
-    for _, rid, row in todo:
+    for _, _, rid, row in todo:
         if done >= max_files or (stop is not None and stop()):
             break
         g, q = spent()
