@@ -3993,6 +3993,9 @@ AC3_KBPS = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 
 FIXED_KBPS = {"A_AC3": AC3_KBPS, "A_EAC3": AC3_KBPS,
               "A_MPEG/L2": [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
               "A_MPEG/L3": [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]}
+# the DTS core's rates up to its 1536 kbit/s ceiling: a DTS-HD MA track's measured rate (core and lossless extension) is
+# beyond it, and dcaenc refuses a rate above 3840 or too low for the channels
+DTS_KBPS = [32, 56, 64, 96, 112, 128, 192, 224, 256, 320, 384, 448, 512, 576, 640, 768, 960, 1024, 1152, 1280, 1344, 1408, 1472, 1536]
 # MPEG-2 audio (below 32 kHz) takes other, lower rates
 LSF_KBPS = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
 TEXT_SUBS = {"S_TEXT/UTF8": "srt", "S_TEXT/ASS": "ass"}
@@ -4067,6 +4070,10 @@ def fixed_kbps(t):
     """the bitrates (kbit/s) this audio track's encoder takes, or None when any rate goes"""
     if t["codec"] in ("A_MPEG/L2", "A_MPEG/L3") and 0 < t.get("rate", 0) < 32000:
         return LSF_KBPS
+    if t["codec"] == "A_DTS":  # dcaenc's frame must hold 132 + 1389 bits per full band channel + 72 for the LFE
+        n = enc_ch(t)
+        bits = 132 + 1389 * (n - 1 if n == 6 else n) + 72 * (n == 6)
+        return [k for k in DTS_KBPS if k * 1000 * 512 >= bits * enc_rate(t)] or DTS_KBPS[-1:]
     return FIXED_KBPS.get(t["codec"])
 
 
@@ -4075,6 +4082,9 @@ def fixed_kbps(t):
 # at all where two blocks of that track meet.
 ENC_FRAME = {"ac3": 1536, "eac3": 1536, "aac": 1024, "dca": 512, "mp2": 1152, "libmp3lame": 1152, "libopus": 960}
 FRAME_LCM = 737280
+# samples ffmpeg's encoders and their decoders delay the sound by (7.1.6 on 48 and 44.1 kHz, measured by joining each
+# one's packets in under a track that states no delay): a stretch cut in mid-stream has no start to trim them from
+ENC_DELAY = {"ac3": 256, "eac3": 256, "aac": 1024, "dca": 512, "mp2": 481, "libmp3lame": 1105}
 
 
 def enc_rate(t) -> int:
@@ -4153,6 +4163,20 @@ def flac_bits(t) -> int:
     return t.get("bits") or (((p[20] & 1) << 4 | p[21] >> 4) + 1 if len(p) > 21 and p[:4] == b"fLaC" else 16)
 
 
+def enc_lead(t, so):
+    """seconds the donor seek of an encode for audio track t moves on, so its sound lands where the original's does: the
+    encoder's own delay, less what `so` (the original's negative container start, which muxers write as the delay
+    of the track's own encode) already moved it"""
+    return ENC_DELAY.get(audio_enc(t), 0) / enc_rate(t) + min(so, 0.0)
+
+
+def flac_block(t):
+    """largest block size (samples) in the STREAMINFO of FLAC track t's CodecPrivate, 0 when it has none: a frame
+    above it stops the decoder ("blocksize 4608 > 4096"), and ffmpeg's encoder writes 4608 at 48 kHz"""
+    p = t.get("private") or b""
+    return int.from_bytes(p[10:12], "big") if len(p) > 11 and p[:4] == b"fLaC" else 0
+
+
 def enc_opts(t, run_=None):
     """(ffmpeg options after -c:a/-ar/-ac that make audio track t decode under t's own CodecPrivate, why not): a
     one second tone is encoded with each candidate setting and the CodecPrivate it writes compared with ours. ([], None)
@@ -4168,8 +4192,8 @@ def enc_opts(t, run_=None):
     base = {"A_AAC": ["-profile:a", "aac_low"], "A_ALAC": ["-sample_fmt", "s32p" if (t.get("bits") or 16) > 16 else "s16p"],
             # under -strict -2 flac writes 32-bit frames from float input: other than the track's depth they stop the decoder
             # ("switching bps mid-stream")
-            "A_FLAC": ["-sample_fmt", "s32", "-bits_per_raw_sample", str(flac_bits(t))] if flac_bits(t) > 16 else
-            ["-sample_fmt", "s16"]}.get(c, [])
+            "A_FLAC": (["-sample_fmt", "s32", "-bits_per_raw_sample", str(flac_bits(t))] if flac_bits(t) > 16 else
+                       ["-sample_fmt", "s16"]) + (["-frame_size", str(flac_block(t))] if flac_block(t) else [])}.get(c, [])
     if c == "A_MS/ACM" and acm_fmt(t):
         f = acm_fmt(t)
         base = ["-b:a", str(f[3] * 8)] if enc.startswith("wma") else ["-block_size", str(f[4])] if enc.startswith("adpcm") else []
@@ -6065,6 +6089,12 @@ def plan(a, rep, work):
         s, t = strat[n], orig.tracks[n]
         lo_n, hi_n, _s = lay.get(n) or (ivt[0], end_t, None)
         toff = off + adj.get(n, 0.0) + st_shift
+        if t["codec"] != "A_TRUEHD" and (g := donor_gain_db(  # copied frames cannot take a gain: 1 dB or more off is a step
+                src, oaud.index(n), repl, rsel[n][0], cA, cB, off + adj.get(n, 0.0), None,
+                secs(orig.duration) if orig.duration else None, s["notes"])):
+            s["strategy"] = "encode"
+            s["notes"].append("frame copy not used: the donor is %+.1f dB from the original, the encode matches the level" % -g)
+            continue
         try:
             pre = window_packets(orig, cA - 3, cA, want={n}).get(n, [])
             post, tv = None, []
@@ -6122,6 +6152,8 @@ def plan(a, rep, work):
         """ffmpeg's command, less its output, that encodes `dur` seconds of replacement stream idx from `ss`
         as original track t"""
         ss += adj.get(t["number"], 0.0) - so
+        if t["type"] == 2:
+            ss += enc_lead(t, so)
         cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "%.6f" % ss, "-t", "%.6f" % dur, "-i", repl,
                "-strict", "-2"]
         if t["type"] == 2:  # one thread each, as everywhere audio is made on the CPU
