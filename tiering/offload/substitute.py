@@ -124,6 +124,7 @@ class Deps:
     plex_idle: Callable | None = None  # asked again before the swap is committed and while the hash is built: False defers it
     open_holders: Callable | None = None  # open_holders(path) -> pids with the file open; a local original is swapped out only while none does
     peek: Callable | None = None  # peek(raw) -> "encrypted"|"clear"|"unknown" (rar_peek): born refuses an encrypted RAR set; None = unknown
+    page_open: bool = False  # the swap is for a page that was opened: a viewer waits for it
     donor: bool = False  # a live rebuild's source, scaled into our picture: any resolution class (same_cut donor)
 
 
@@ -546,30 +547,19 @@ def _nzb_name(raw) -> str | None:
 
 
 def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
-    """`_choose`, except that a background replace (the only caller that sets `plex_idle`: nobody
-    waits; a live rebuild and a page-open swap leave it None and keep the backup order and speed)
-    tries a stored backup over the size target only after the live search found nothing."""
-    limit = qualify.size_limit(row)
-    big = []
-    if limit and d.plex_idle is not None and not only:
-        sizes = {e["nzb"]: (e.get("diff") or {}).get("bytes") for e in bk.load(db, row)}
-        for p in sizes:
-            try:  # a size that cannot be read counts as under the limit
-                n = sizes[p] or bk.media_bytes(d.read_nzb(p))
-            except Exception:  # noqa: BLE001
-                n = None
-            if n and n > limit:
-                big.append((n, p))
-    big.sort()
-    first = res = _choose(db, row, d, apply, avoid, only, hold=frozenset(p for _, p in big))
-    for _, p in big:
+    """`_choose`, except that a background replace nobody waits for (it sets `plex_idle` and is no page open;
+    a live rebuild and a swap for a viewer keep the backup order and speed) tries a stored backup over
+    the size limit only after the live search found nothing, the smallest first."""
+    late = [] if d.plex_idle is not None and not d.page_open and not only and qualify.size_limit(row) else None
+    first = res = _choose(db, row, d, apply, avoid, only, late)
+    for _, p in sorted(late or ()):
         if res["ok"]:
             break
         res = _choose(db, row, d, apply, avoid, only=p)
     return res if res["ok"] else first
 
 
-def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, hold=frozenset()) -> dict:
+def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=None) -> dict:
     """The release to switch to. {"ok": True, "source": "planned"|"unplanned", "nzb", "title",
     "path" (planned only), "dead_planned": bool, "remote" (when it was imported for the probe),
     "facts": what the pick was measured as, "why", "rejected"} or {"ok": False, "reason": str,
@@ -684,8 +674,10 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, hold=fro
         if not ids or ids & own:
             continue  # no ids, or the same upload: not an alternative
         planned_ids |= ids
-        if p2 in hold:
-            continue  # over the size target: `choose` comes back to it after the live search
+        if late is not None and (n := named.get(p2, {}).get("bytes") or bk.media_bytes(raw)) \
+                and n > qualify.size_limit(row):
+            late.append((n, p2))  # over the size limit: `choose` comes back to it after the live search
+            continue
         if ids & avoid:
             refuse("tried live already", mark=False)  # a live rebuild tried it and gave up on it
         elif d.probe and not d.donor and _other_res(nzb_named_resolution(raw), qualify.source_resolution(row)):
