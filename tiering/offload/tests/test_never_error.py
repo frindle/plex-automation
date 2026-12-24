@@ -144,3 +144,27 @@ def test_a_play_from_the_start_has_the_fill_at_the_first_chunk_of_the_middle_whi
     assert r.ok
     offs = [o for o, _ in reader.calls if o >= row["head_len"]]
     assert offs[0] == row["head_len"] and offs[:4] == sorted(offs[:4])
+
+
+def test_a_copy_that_keeps_answering_short_is_handed_to_the_rebuild_not_waited_on_for_ever(clock):
+    # a range past the copy's end (416) reads as no bytes: no outage ends that
+    r = Flaky([ops.ShortRead(0, len(DATA), 0)] * 500)
+    with pytest.raises(ops.ChunkMismatch) as e:
+        ops._fetch_from(r, "/r/a.mkv", 0, len(DATA), DIGEST, 60.0, quick=_quick(lambda absent: absent),
+                        patient=True)
+    assert e.value.absent and r.calls == 2
+
+
+def test_a_held_stretch_alert_is_wired_to_the_runner_alerts(monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from tiering.offload import runner as R
+    alerts = tmp_path / "alerts.jsonl"
+    live = R.LiveStitch(SimpleNamespace(db="unused", alerts=str(alerts), alert_channel=None))
+    live.id = "abcdef0123456789"
+    resc = live.make({"id": live.id, "head_len": 0, "size": 10, "tail_len": 0}, str(tmp_path / "s.mkv"),
+                     str(tmp_path / "s.fill"), 4, 1, None)
+    resc._on_hold("_NoGpu: no GPU encoder opens")
+    rec = json.loads(alerts.read_text().splitlines()[-1])
+    assert rec["kind"] == "live_rebuild_held" and "GPU" in rec["reason"]

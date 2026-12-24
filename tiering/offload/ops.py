@@ -2457,9 +2457,10 @@ def _articles_gone(db, id, row) -> bool:
 
 
 def _absent(e) -> bool:
-    """The copy itself answered that it has no such file (a 404/410), not a timeout, a reset or a 5xx."""
+    """The copy itself answered that it has no such file or bytes (a 404/410, or fewer bytes than asked: a
+    range past its end), not a timeout, a reset or a 5xx. Waiting longer changes none of these."""
     t = str(e)
-    return "status 404" in t or "status 410" in t
+    return isinstance(e, ShortRead) or "status 404" in t or "status 410" in t
 
 
 def _fetch_from(reader, remote_path, off, n, digest, retry_s, abort=None,

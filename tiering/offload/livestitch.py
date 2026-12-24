@@ -1264,6 +1264,8 @@ class Rescue:
                     os.fdatasync(fd)
                     written.append((pos, pos + len(blob)))
                     built[c] = (pos, len(blob))
+                    job.pop("held_since", None)  # progress: GIVE_UP_S counts from the next failure
+                    job["holds"] = 0
                     t_w = time.monotonic()
                     self._list(job, written)  # the bytes are on disk: now the chunks they complete
                 log.info("live stitch of %s: piece %d: build %.1f s (encodes %.1f s), write+list %.1f s (list %.1f s), %.1f s, %d bytes",

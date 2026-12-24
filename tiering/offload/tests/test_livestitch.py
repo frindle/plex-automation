@@ -3150,3 +3150,20 @@ def test_when_no_release_is_left_the_releases_tried_are_asked_again_after_a_paus
     r._jobs = [job]
     r._again(job, OSError("no release left"))
     assert r._tried == [] and job["holds"] == 1
+
+
+def test_the_time_limit_counts_from_a_failure_after_the_last_progress_not_from_the_first_failure_ever(stub, monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.01, 0.01))
+    monkeypatch.setattr(ls, "GIVE_UP_S", 0.3)
+    calls = [0]
+
+    def build(S, c):
+        calls[0] += 1
+        if calls[0] in (1, 3):
+            raise OSError("a read failed")  # a fault that may pass
+        if calls[0] == 2:
+            time.sleep(0.4)  # a long piece: longer than the limit since the first failure
+        return _build(S, c)
+    r = _rescue(stub, [], build=build)
+    _run(r)
+    assert r.error() is None and calls[0] >= 4

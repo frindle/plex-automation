@@ -949,6 +949,7 @@ class LiveStitch:
         box = []  # the rescue, for its error alert (it may fail before the name below is bound)
         r = livestitch.Rescue(row, stub, fpath, chunk_size, n_chunks, self.pick, want,
                               on_take=self.started,
+                              on_hold=lambda why: self._alert("live_rebuild_held", reason=livestitch._why(why, 500)),
                               on_error=lambda e: self._alert(
                                   "live_rebuild_failed", reason=livestitch._why(f"{type(e).__name__}: {e}", 500),
                                   releases=len(box[0]._tried) + 1 if box else None,
