@@ -14836,7 +14836,7 @@ def glacier_tick(now=None, io=None, now_dt=None, sleep=time.sleep):
         if out.get('hold') or out.get('release') or out.get('link'):
             _write_json_atomic(GLACIER_STATE, doc)
     if any(v for v in out.values()):
-        log.info(f'[glacier] disk1={why} {out}')
+        log.info(f'[glacier] {glacier_hold.SPIN_DISK}={why} {out}')
     return out
 
 

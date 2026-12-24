@@ -45,8 +45,8 @@ and '#' lines are ignored. The file's mtime is the freshness signal: missing, em
 GLACIER_INDEX_MAX_AGE_DAYS (default 3) means the hold is inactive.
 
 Second glacier disk: the mover also keeps one listing per cold disk beside the index (`<index>.disk1`,
-`<index>.disk3`, same format). load_disk_index reads them; a unit in none of them counts as disk1's (what every
-unit was before disk3). A hold records the disks its old files are on and is released only when all of them are up.
+`<index>.disk3`, same format; one per cold disk, see GLACIER_COLD_DISKS). load_disk_index reads them; a unit in none of
+them counts as the first cold disk's (disk1: what every unit was before disk3). A hold records the disks its old files are on and is released only when all of them are up.
 
 "Disk1 is up" = the newest disk1 row in the spin logger's spin-*.tsv says up (rows are
 `epoch<TAB>disk<TAB>up|down`), or local time is inside the nightly window (GLACIER_WINDOW, 22:00-06:00).
@@ -61,8 +61,10 @@ import re
 HOLD_LABEL = 'glacier-hold'
 DEFAULT_WINDOW = '22:00-06:00'
 INDEX_MAX_AGE_DAYS = 3
-SPIN_DISK = 'disk1'
-COLD_DISKS = ('disk1', 'disk3')   # the mover's glacier disks, in fill order; the first one is the default
+# The cold (sleeping) disks: ONE setting, GLACIER_COLD_DISKS, space separated. The first is the spin disk (the one a
+# unit with no listing is assumed to be on). Default = today's roles; after the active disk moves, e.g. "disk1 disk2".
+COLD_DISKS = tuple(os.environ.get('GLACIER_COLD_DISKS', '').split()) or ('disk1', 'disk3')
+SPIN_DISK = COLD_DISKS[0]
 WATCHED_STATES = ('downloading', 'importpending')   # arr states in which an import is still ahead
 LINK_MARK = ' - glacier-tmp'
 DEFAULT_HOLD_ROOT = 'data/Glacier Hold'   # share-relative; the container path comes from the path map

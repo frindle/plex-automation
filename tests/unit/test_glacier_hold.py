@@ -927,3 +927,20 @@ def test_old_state_entry_without_disks_waits_for_disk1_only(monkeypatch, tmp_pat
     aw._write_json_atomic(aw.GLACIER_STATE, doc)
     write_spin(spin, 'spin-1.tsv', [(1, 'disk1', 'up')])
     assert aw.glacier_tick(now=NOW + 60, io=FakeIO(w), now_dt=NOON)['release']['released'] == 1
+
+
+def test_cold_disks_is_one_setting_default_todays_roles(monkeypatch):
+    import importlib
+    monkeypatch.delenv('GLACIER_COLD_DISKS', raising=False)
+    g = importlib.reload(gh)
+    assert g.COLD_DISKS == ('disk1', 'disk3') and g.SPIN_DISK == 'disk1'
+    assert g.entry_disks({}) == ['disk1']
+    monkeypatch.setenv('GLACIER_COLD_DISKS', 'disk2 disk1')   # after the swap the first one is the spin disk
+    g = importlib.reload(gh)
+    assert g.COLD_DISKS == ('disk2', 'disk1') and g.SPIN_DISK == 'disk2'
+    assert g.entry_disks({}) == ['disk2']
+    monkeypatch.setenv('GLACIER_COLD_DISKS', '  ')   # blank is today's roles, not an empty list
+    g = importlib.reload(gh)
+    assert g.COLD_DISKS == ('disk1', 'disk3')
+    monkeypatch.delenv('GLACIER_COLD_DISKS', raising=False)
+    importlib.reload(gh)
