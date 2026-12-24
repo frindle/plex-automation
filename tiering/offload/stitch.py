@@ -7762,10 +7762,12 @@ def build_chunk(S, c):
                 k0, k1 = S.kidx[a], (S.kidx[b] if b < len(S.kidx) else S.N)
                 xs = [xk - k0] if xk is not None and k0 <= xk < k1 else []  # the IDR the I's frame_num needs
                 out = S.tmp(name)
-                S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, bps_, maxr_, maxr_,
-                                  sorted([S.kidx[i] - k0 for i in range(a, b)] + xs), out, frames=k1 - k0))
-                allv = vpackets(S, out, S.target[k0:k1])
-                _rm_quiet(out)
+                try:
+                    S.timed(video_cmd(S.v, S.repl, S.v_start(k0), (k1 - k0) / float(S.fps) + 1.0, bps_, maxr_, maxr_,
+                                      sorted([S.kidx[i] - k0 for i in range(a, b)] + xs), out, frames=k1 - k0))
+                    allv = vpackets(S, out, S.target[k0:k1])
+                finally:  # a failed encode's part of a file too: the work dir's free space is what the rebuild runs on
+                    _rm_quiet(out)
                 starts = [j for j, p in enumerate(allv) if p[1] and not (xs and p[0] == S.target[xk])]
                 want = [S.target[S.kidx[i]] for i in range(a, b)]
                 if [allv[j][0] for j in starts] != want:
@@ -7821,10 +7823,12 @@ def build_chunk(S, c):
                 v, br = S.v, br * min(0.85, 0.9 * room_v / vbytes)
             one = S.tmp("iv_%d.mkv" % i)
             xk = getattr(S, "xkey", None)
-            S.timed(video_cmd(v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5,
-                              [xk - k0] if xk is not None and k0 < xk < k1 else [], one, frames=k1 - k0))
-            vpk[i] = vpackets(S, one, S.target[k0:k1])
-            _rm_quiet(one)
+            try:
+                S.timed(video_cmd(v, S.repl, S.v_start(k0), dur_i + 1.0, br, br * 1.1, br * 0.5,
+                                  [xk - k0] if xk is not None and k0 < xk < k1 else [], one, frames=k1 - k0))
+                vpk[i] = vpackets(S, one, S.target[k0:k1])
+            finally:
+                _rm_quiet(one)
         parts.append(blob)
         used_b = len(cluster_bytes(iv["t"], blocks))
         used_b += 1 if avail - used_b == 1 else 0

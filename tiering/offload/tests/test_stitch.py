@@ -1395,6 +1395,29 @@ def test_a_libx265_interval_with_a_keyframe_off_its_cue_is_an_encode_error(tmp_p
 
 
 
+@pytest.mark.parametrize("first_bytes", [50_000, 150_000])  # the chunk's encode fails; the interval's own second one does
+def test_a_failed_video_encode_leaves_no_part_of_a_file_in_the_work_dir(tmp_path, monkeypatch, first_bytes):
+    from fractions import Fraction
+    from types import SimpleNamespace
+    monkeypatch.setattr(st, "video_cmd", lambda *a, **k: ("enc", a[8]))
+    monkeypatch.setattr(st, "vpackets", lambda S, path, slots: [(t, i == 0, bytes(first_bytes // 24)) for i, t in enumerate(slots)])
+    runs = []
+
+    def timed(cmd):
+        runs.append(cmd)
+        open(cmd[1], "wb").write(b"part of a file")
+        if first_bytes < 100_000 or len(runs) > 1:
+            raise st.ToolError("the encoder gave up")
+    S = SimpleNamespace(
+        chunks=[dict(i0=0, i1=1, k0=0, k1=24, bps=800_000, maxr=900_000)], vtn=1, copy_video=False,
+        ivs=[{"t": 0, "pos": 5000, "end_pos": 105_000, "end_t": 1000}], kidx=[0], N=24, fps=Fraction(24),
+        target=list(range(0, 1000, 1000 // 24))[:24], aux_by=[[]], placed_v=[], v={}, repl="r", ps_est=0, fb=0, pid=None,
+        tmp=lambda name: str(tmp_path / name), timed=timed, v_start=lambda k: 0.0)
+    with pytest.raises(st.ToolError, match="gave up"):
+        st.build_chunk(S, 0)
+    assert len(runs) == (1 if first_bytes < 100_000 else 2) and not list(tmp_path.iterdir())
+
+
 def _tight_interval(tmp_path, monkeypatch, avail, floor_bytes):
     """build_chunk on one 1 s interval of `avail` bytes whose normal picture is always 50 kB and whose
     floor_v pictures are `floor_bytes` (one per rung). Returns (S, the v of every encode, build_chunk's result)."""
