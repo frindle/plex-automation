@@ -715,12 +715,33 @@ def _open_ro(path):
     return f, os.fstat(f.fileno()).st_size
 
 
+class _Punched:
+    """a local file read as its stub will read once [lo, hi) is punched: zeros there (lost_blocker)"""
+
+    def __init__(self, f, lo, hi):
+        self.f, self.lo, self.hi = f, lo, hi
+
+    def seek(self, pos):
+        return self.f.seek(pos)
+
+    def read(self, n=-1):
+        at = self.f.tell()
+        d = self.f.read(n)
+        a, b = max(self.lo - at, 0), min(self.hi - at, len(d))
+        return d if b <= a else d[:a] + bytes(b - a) + d[b:]
+
+    def close(self):
+        self.f.close()
+
+
 class MkvLayout:
     """Matroska container layer: header, tracks, cues, cluster reading, cluster packing."""
 
-    def __init__(self, path):
+    def __init__(self, path, hole=None):
         self.path = path
         self.f, self.size = _open_ro(path)
+        if hole:
+            self.f = _Punched(self.f, *hole)
         head = self.f.read(64)
         if head[4:8] in (b"ftyp", b"moov", b"mdat"):
             raise Unsupported("mp4: not Matroska (mp4stitch reads it)")
@@ -5506,6 +5527,15 @@ def lost_blocker(path, A, B):
         cb = next((c for c in vcues if c[1] == B), None)
         if not ca or not cb or cb[1] <= ca[1]:
             return "no video cue pair around the gap"
+        # take() and the plan open the stub: an index found only by walking the clusters (no SeekHead entry for the Cues,
+        # a damaged Cues indexed from the block headers) reads zeros in the hole, and no lost chunk would ever be taken
+        try:
+            p = MkvLayout(path, hole=(A, B))
+        except Exception as e:  # noqa: BLE001
+            return "layout once punched: %s" % type(e).__name__
+        p.f.close()
+        if (p.vcues(), p.tracks) != (vcues, m.tracks):
+            return "layout once punched: other cues or tracks"
         pos = [c for c in vcues if A <= c[1] <= B]  # plan(): the cue intervals of the gap
         ivt, end_t = [t for t, _p in pos[:-1]], pos[-1][0]
         nxt = next(m.clusters(B, m.end, strict=False), None)

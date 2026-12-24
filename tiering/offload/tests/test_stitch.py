@@ -1191,6 +1191,27 @@ def test_lost_blocker_runs_the_plans_dead_range_model_on_the_punch(tmp_path, mon
     assert st.lost_blocker(str(tmp_path / "none.mkv"), A, B).startswith("layout: ")
 
 
+@pytest.mark.real_lost_gate
+def test_lost_blocker_keeps_a_file_whose_punched_stub_could_not_be_opened(tmp_path, monkeypatch):
+    p = str(tmp_path / "a.mkv")
+    make_mkv(p, n_clusters=6, dur=12000.0)
+    vcues = st.MkvLayout(p).vcues()
+    A, B = vcues[1][1], vcues[4][1]
+    monkeypatch.setattr(st, "ffprobe_json", lambda path, *a: {"streams": [{"r_frame_rate": "0/0"}]})
+    monkeypatch.setattr(st, "lost_model", lambda *a: None)
+    assert st.lost_blocker(p, A, B) is None  # the SeekHead points at the Cues: the stub opens without the middle
+    with open(p, "r+b") as f:  # the same file with no SeekHead entry for its Cues (the entry now names Tags)
+        f.seek(f.read().index(st.enc_id(st.CUES)))
+        f.write(st.enc_id(0x1254C367))
+    assert st.MkvLayout(p).vcues() == vcues  # whole, a walk over the clusters finds them
+    assert st.lost_blocker(p, A, B) == "layout once punched: ValueError"
+    with open(p, "r+b") as f:  # and so the stub reads: the walk meets the hole
+        f.seek(A)
+        f.write(bytes(B - A))
+    with pytest.raises(ValueError):
+        st.MkvLayout(p)
+
+
 def test_frame_grid_still_refuses_a_rate_change():
     ts = [round(k * DD24 / 1e6) for k in range(1440)]
     ts += [ts[-1] + round(k * 1e9 / 25 / 1e6) for k in range(1, 240)]
