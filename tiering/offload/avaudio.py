@@ -43,7 +43,9 @@ _FIXED = {  # kind -> (ffmpeg encoder, extra args)
     "pcm_u8": "pcm_u8", "pcm_s16": "pcm_s16le", "pcm_s24": "pcm_s24le", "pcm_s32": "pcm_s32le",
     "pcm_f32": "pcm_f32le", "pcm_f64": "pcm_f64le", "alaw": "pcm_alaw", "ulaw": "pcm_mulaw",
     "ima": "adpcm_ima_wav", "msadpcm": "adpcm_ms"}
-_DELAY = {"mp3": 1105, "mp2": 0, "ac3": 256}  # mp2: measured on ffmpeg's encoder and decoder (test_mp2_rung_2): no delay  # samples the encoder-decoder chain delays a signal
+# samples the encoder-decoder chain delays a signal: the MKV table's, so the two cannot differ again (mp2 stood at 0 here from
+# a test whose PCM donor was not lined up to the original's decode: every MP2 stretch played 10 ms late, lab chain)
+_DELAY = {"mp3": sx.ENC_DELAY["libmp3lame"], "mp2": sx.ENC_DELAY["mp2"], "ac3": sx.ENC_DELAY["ac3"]}
 _SPF = {"mp3": 1152, "mp2": 1152, "ac3": 1536}
 _AC3_BR = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
 _BR = {(1, 1): [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],

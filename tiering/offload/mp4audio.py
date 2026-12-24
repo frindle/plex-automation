@@ -394,11 +394,26 @@ def read_packets(path, aidx, t=None, n=None):
     return out
 
 
-# per codec: encoder args for a bitrate, packets the encoder emits before the first one of the input, seconds to start the input late
+# Opus packets encoded ahead of a stretch and dropped: CELT predicts each band's energy from the frame before, so the first
+# frames of an encoder started at the stretch played up to 11 dB off for 0.1 s (lab open: 5 packets leave 0.3 dB)
+# shortcut: a stretch in the donor's first 0.1 s starts that much late, give the input a silent head if a donor ever starts there
+OPUS_PRE = 5
+
+
+def _opus(app, look):
+    """libopus with application `app`, which looks `look` samples ahead"""
+    return (lambda br: ["-c:a", "libopus", "-b:a", str(br), "-vbr", "on", "-frame_duration", "20", "-application", app],
+            OPUS_PRE, (look - OPUS_PRE * SPF["opus"]) / 48000)
+
+
+# per codec: encoder args for a bitrate, packets to drop at the encode's head (the one the encoder emits before the first of
+# the input, Opus's run-in), seconds to start the input late
+# opus_celt: CELT only. At a low rung libopus goes hybrid on speech, and a hybrid frame among CELT ones empties the decoder's
+# band energies: the 0.1 s after it played up to 15 dB down (lab open: 4 of 2809 frames, each a dip)
 ENC = {"aac": (lambda br: ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(br)], 1, 0.0),
        "ac3": (lambda br: ["-c:a", "ac3", "-b:a", str(br)], 0, 256 / 48000),
        "eac3": (lambda br: ["-c:a", "eac3", "-b:a", str(br)], 0, 256 / 48000),
-       "opus": (lambda br: ["-c:a", "libopus", "-b:a", str(br), "-vbr", "on", "-frame_duration", "20", "-application", "audio"], 0, 312 / 48000)}
+       "opus": _opus("audio", 312), "opus_celt": _opus("lowdelay", 120)}
 
 
 def encode(key, info, inp, n, br, af=None):
@@ -421,7 +436,9 @@ def _inp(src, aidx, t, late):
 
 
 def silence(key, info, size):
-    fr = encode(key, info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (info["rate"], {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}.get(info["ch"], "stereo"))],
+    # Opus: CELT only. At a low rate libopus makes silence of SILK frames of 6 bytes: a slot of 3 (what digital silence takes)
+    # cannot hold one, and in a CELT-only track each resets the decoder
+    fr = encode("opus_celt" if key == "opus" else key, info, ["-f", "lavfi", "-i", "anullsrc=r=%d:cl=%s" % (info["rate"], {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}.get(info["ch"], "stereo"))],
                 3, max(8000, size * 8 * info["rate"] // info["spf"] // 2))
     for f in fr:
         if (r := fit(key, f, size)) is not None:
@@ -730,9 +747,10 @@ def make_pcm(info, src, aidx, t, sizes, af=None):
     return out
 
 
-def make(key, info, src, aidx, t, sizes, rep, tail=0, af=None):
+def make(key, info, src, aidx, t, sizes, rep, tail=0, af=None, celt=False):
     """len(sizes) frames, the i-th exactly sizes[i] bytes, from stream aidx of `src` starting at t (s). tail: bytes at the
-    last MP3 frame's end the original's next frame takes from the bit reservoir (left zero)"""
+    last MP3 frame's end the original's next frame takes from the bit reservoir (left zero). celt: the original's Opus frames
+    are CELT only, so these are too"""
     n = len(sizes)
     got = [None] * n
     if key == "pcm":
@@ -751,11 +769,12 @@ def make(key, info, src, aidx, t, sizes, rep, tail=0, af=None):
             raise sx.ToolError("the E-AC-3 encoder missed a frame size")
         return got
     mean = sum(sizes) * 8 * info["rate"] / info["spf"] / n
+    enc = "opus_celt" if celt else key
     for rel in LADDER if key != "ac3" else (1.0,):
         todo = [i for i in range(n) if got[i] is None]
         if not todo:
             break
-        fr = encode(key, info, _inp(src, aidx, t, ENC[key][2]), n, int(mean * rel), af)
+        fr = encode(enc, info, _inp(src, aidx, t, ENC[enc][2]), n, int(mean * rel), af)
         for i in todo:
             got[i] = fit(key, fr[i], sizes[i])
     bad = [i for i in range(n) if got[i] is None]
@@ -858,7 +877,8 @@ def rebuild(S, lo, hi):
                 for i, f in make_he(S, t, ds, run, idxset, out, levels[tid]).items():
                     out[t["offs"][i]] = f
                 continue
-            fr = make(t["key"], t, S.repl, ds, ts0, sz, r2, _reservoir(S, t, out, run[-1] + 1) if t["key"] == "mp3" else 0, levels[tid])
+            fr = make(t["key"], t, S.repl, ds, ts0, sz, r2, _reservoir(S, t, out, run[-1] + 1) if t["key"] == "mp3" else 0, levels[tid],
+                      t["key"] == "opus" and _celt(S, t, run[0]))
             rep["silent"] += r2.get("silent", 0)
             if t["key"] == "eac3" and (t["joc"] or t["dep"]):
                 rep["cored"] = rep.get("cored", 0) + len(run)
@@ -867,6 +887,16 @@ def rebuild(S, lo, hi):
         if rep.get("cored"):
             rep["loses"] = "%s: %d samples hold the 5.1 core only" % ("Dolby Atmos objects" if t["joc"] else "the dependent substream (7.1)", rep["cored"])
     return out
+
+
+def _celt(S, t, j):
+    """whether the original's last sample before sample j that was never punched is a CELT-only Opus packet (TOC
+    configurations 16 to 31); False when there is none"""
+    k = next((i for i in range(j - 1, -1, -1) if t["offs"][i] not in S.kept.hashes), None)
+    if k is None:
+        return False
+    o = t["offs"][k]  # one punch() left local is a hole in the stub, as make_he reads it
+    return (S.kept.read(o, o + 1) if S.kept.klo <= o < S.kept.khi else S.orig._read(o, 1))[:1] >= b"\x80"
 
 
 def _reservoir(S, t, out, j):

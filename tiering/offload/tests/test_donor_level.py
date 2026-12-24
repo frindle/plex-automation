@@ -108,6 +108,41 @@ def test_downmixing_encode_is_measured_through_its_downmix(clips, tmp_path):
     assert sx.donor_level(clips["o8"], 0, clips["o8"], 0, 8, 8, 12.0, 20.0, 0.0, 30.0)[0] is None  # same layout: nothing
 
 
+def test_integer_encode_of_a_float_donor_is_measured_as_it_is_downmixed(clips, tmp_path):
+    """a 5.1 donor whose decoder gives float (AC-3, E-AC-3, AAC) under a stereo track with integer sound: the measure left the
+    sample format open and downmixed in float, the encode scaled its integer downmix down, 7.7 dB quieter (lab open)"""
+    don = str(tmp_path / "f6.mka")
+    ff("-i", clips["o"], "-c:a", "pcm_f32le", don)
+    af, info = sx.donor_level(clips["st"], 0, don, 0, 2, 6, 12.0, 20.0, 0.0, 30.0, int_enc=True)
+    assert af.startswith("aformat=sample_fmts=s32:channel_layouts=stereo,volume=") and info["gain_db"] > 1.0
+    out = str(tmp_path / "r2.wav")
+    for enc in (["-af", af, "-ac", "2"],  # PCM, A-law, ADPCM; then the framed MP2 graph, which downmixes in float
+                ["-filter_complex", "[0:a:0]%s,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[o]" % af, "-map", "[o]"]):
+        ff("-i", don, *enc, "-c:a", "pcm_s16le", out)
+        assert sx.donor_gain_db(clips["st"], 0, out, 0, 12.0, 20.0, 0.0, None, 30.0) == 0.0  # within the 1 dB dead band
+        peak = subprocess.run(["ffmpeg", "-nostdin", "-i", out, "-af", "volumedetect", "-f", "null", "-"], capture_output=True,
+                              text=True).stderr.split("max_volume:")[1].split()[0]
+        assert float(peak) < -0.2  # under the limiter's 0.97: nothing clipped
+    # a float encode takes the float downmix: this donor's own format
+    af = sx.donor_level(clips["st"], 0, don, 0, 2, 6, 12.0, 20.0, 0.0, 30.0)[0]
+    assert af.startswith("aformat=sample_fmts=fltp:channel_layouts=stereo")
+
+
+@pytest.mark.parametrize("enc", ["libmp3lame", "libopus", "fdkaac"])
+def test_an_encode_that_keeps_integers_gets_the_float_downmix_that_was_measured(clips, tmp_path, enc):
+    """an MP3, Opus or HE-AAC encode of a PCM or FLAC 5.1 donor keeps its integers, so with no gain to apply (the volume filter
+    makes them float) the encode's own downmix was the scaled one: 7.7 dB under the float downmix that was measured"""
+    ref, out = str(tmp_path / "ref.mka"), str(tmp_path / "out.mka")
+    ff("-i", clips["o"], "-af", "aformat=sample_fmts=fltp:channel_layouts=stereo", "-c:a", "pcm_f32le", ref)
+    af, info = sx.donor_level(ref, 0, clips["o"], 0, 2, 6, 12.0, 20.0, 0.0, 30.0)
+    assert info["gain_db"] == 0.0
+    if enc == "fdkaac":
+        subprocess.run(sx.fdk_wav_cmd(clips["o"], 0, 0.0, 30.0, {"ch": 2, "rate": 24000, "orate": 48000}, out, af), check=True)
+    else:
+        ff("-i", clips["o"], *(["-af", af] if af else []), "-ac", "2", "-ar", "48000", "-c:a", enc, "-b:a", "192k", out)
+    assert sx.donor_gain_db(ref, 0, out, 0, 12.0, 20.0, 0.0, None, 30.0) == 0.0
+
+
 # ---- the filter reaches each container's ffmpeg
 
 def test_mkv_fdk_wav_cmd_puts_the_filter_first():

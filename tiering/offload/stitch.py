@@ -3675,11 +3675,17 @@ def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, 
     # 2979 dtsx: -2.3 dB): measure it through the layout the encode's -ac gives
     # the sample format matters: swresample scales an integer downmix to stay under full scale and leaves a float one alone, so
     # a float encoder (AC-3, E-AC-3, AAC, Opus) hears a 7.1 -> 5.1 donor 4.7 dB louder than an integer read of it (lab c3)
-    down = "aformat=%schannel_layouts=%s" % ("" if int_enc else "sample_fmts=fltp:", _AC_LAYOUT[och]) \
+    # the integer format is named: left open, a float donor (AC-3, E-AC-3, AAC) was downmixed in float here and scaled down in
+    # the encode, 7.7 dB quieter (lab open: 5.1 -> stereo PCM, A-law, ADPCM)
+    down = "aformat=sample_fmts=%s:channel_layouts=%s" % ("s32" if int_enc else "fltp", _AC_LAYOUT[och]) \
         if dch > och and och in _AC_LAYOUT else None
     g = donor_gain_db(src, oi, repl, ri, cA, cB, off, pan or down, dur, notes, pre, post)
-    return donor_filter(och, dch, g), {"gain_db": round(g, 2), "upmix": "%d->%d centre fill" % (dch, och) if pan else None,
-                                       "took_s": round(time.monotonic() - t0, 2)}
+    # the encode runs that downmix first, so it is what was measured whatever its own graph does (the framed MP2 graph downmixes
+    # in float; the MP3, Opus and HE-AAC encodes keep the integers of a FLAC or PCM donor) and the limiter sees the
+    # downmixed sound: the scaled sum cannot clip
+    af = ",".join(x for x in (down, donor_filter(och, dch, g)) if x) or None
+    return af, {"gain_db": round(g, 2), "upmix": "%d->%d centre fill" % (dch, och) if pan else None,
+                "took_s": round(time.monotonic() - t0, 2)}
 
 
 def video_align(po, pr, t_end, off, wlen=3.0, search=0.3):

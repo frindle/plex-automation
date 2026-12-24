@@ -148,6 +148,38 @@ def test_match_post_keeps_the_check_after_the_gap_near_the_end(tmp_path):
         m.f.close()
 
 
+def test_plan_matches_the_sound_from_the_keyframe_after_the_gap(tmp_path, monkeypatch):
+    """_plan hands find_offset what _match_post gives, and the tail that leaves: with the plain `post` the read after the gap
+    is stamped a zeroed chunk early again"""
+    p = tmp_path / "a.avi"
+    pl = (gop() * 80)[:300]
+    make_avi(p, pl, [1 if i in (0, 50, 100) else 0 for i in range(len(pl))])
+    m = av.AviLayout(str(p))
+
+    class Seen(Exception):
+        pass
+
+    def find_offset(src, repl, cA, cB, tail, rep, pre, post):
+        raise Seen(cA, cB, tail, pre, post)
+    monkeypatch.setenv("TIERING_CPU_ENCODE", "1")
+    monkeypatch.setattr(av, "_gop_struct", lambda S, g: (None, None, "vol"))
+    for name in ("vol_why", "_time_why", "_vol_key"):
+        monkeypatch.setattr(av, name, lambda *a: None)
+    monkeypatch.setattr(av, "_clock", lambda src, orig: 0.1)
+    monkeypatch.setattr(av.sx, "ffprobe_json", lambda *a, **k: {})
+    monkeypatch.setattr(av.avaudio, "seam_reach", lambda *a: ())
+    monkeypatch.setattr(av.m4, "seam_margins", lambda rep: (1.0, 0.5))
+    monkeypatch.setattr(av.sx, "find_offset", find_offset)
+    at, to = m.offs[0], m.offs[50]  # the gap ends on the keyframe at 2 s; the next one is at 4 s
+    a = SimpleNamespace(at=at, to=to, subs=subkeep.Kept(str(p), at, to, []), orig=str(p), repl="donor")
+    try:
+        with pytest.raises(Seen) as e:
+            av._plan(m, a, {}, str(tmp_path / "w"))
+    finally:
+        m.f.close()
+    assert e.value.args == pytest.approx((0.1, 2.1, 7.0, 1.0, 2.5))  # post 2.5 s, not 0.5; tail 12.1 - 2.1 - 2.5 - 0.5
+
+
 def test_keep_spans_keeps_vop_heads_and_whole_nvops(tmp_path):
     p = tmp_path / "a.avi"
     pl = gop()
