@@ -278,6 +278,39 @@ def test_mpeg_audio_below_32_khz_takes_the_lower_rates():
     assert st.fixed_kbps({"codec": "A_AAC", "rate": 48000.0}) is None
 
 
+def test_dts_rates_hold_the_frame_and_stay_in_the_cores_table():
+    t = {"codec": "A_DTS", "ch": 6, "rate": 48000.0}
+    k = st.fixed_kbps(t)
+    assert k[0] == 768 and k[-1] == 1536  # dcaenc: 7149 bits a frame for 5.1 is 670 kbit/s at 48 kHz
+    assert st.fixed_kbps(dict(t, ch=2))[0] == 320  # a DTS-HD MA track's 3.8 Mbit/s snaps to 1536, not to a rate dcaenc refuses
+    assert min(k, key=lambda x: abs(x * 1000 - 3843453)) == 1536
+
+
+def test_encoder_lead_cancels_the_delay_a_container_states():
+    t = {"codec": "A_AC3", "rate": 48000.0, "ch": 2}
+    assert st.enc_lead(t, 0.0) == 256 / 48000  # a track that states no delay: the stretch is moved on by the encoder's own
+    assert abs(st.enc_lead(t, -256 / 48000)) < 1e-9  # one that does (ffmpeg-made): the seek's -so already moved it
+    assert st.enc_lead({"codec": "A_FLAC", "rate": 48000.0, "ch": 2}, 0.0) == 0.0
+    assert st.enc_lead(dict(t, rate=44100.0), 0.0) == 256 / 44100
+
+
+def test_opus_encode_starts_a_frame_early_and_moves_back():
+    t = {"codec": "A_OPUS", "rate": 48000.0, "ch": 2}
+    assert st.enc_pad(t) == 0.02 and st.enc_lead(t, -0.007) == st.enc_lead(t, 0.0) == -0.02  # the same whatever the track states
+    assert st.enc_pad({"codec": "A_AC3", "rate": 48000.0, "ch": 2}) == 0.0
+
+
+def test_implicit_sbr_takes_its_output_rate_from_the_probe():
+    t = {"codec": "A_AAC", "rate": 24000.0, "ch": 2, "private": bytes([0x13, 0x10])}  # LC, 24 kHz, stereo: no extension
+    assert st.aac_core(t)[1] is None and st.fdk_profile(t) is None  # plain LC: it would decode 19 ms late under the SBR track
+    assert st.sbr_rate(t, {"profile": "HE-AAC", "sample_rate": "48000"}) == 48000.0
+    t["orate"] = 48000.0
+    assert st.fdk_profile(t) == 5 and st.sbr_rate(t, {"profile": "HE-AAC", "sample_rate": "48000"}) is None
+    t2 = dict(t, orate=None)
+    assert st.sbr_rate(t2, {"profile": "LC", "sample_rate": "24000"}) is None and st.sbr_rate(t2, None) is None
+    assert st.sbr_rate(t2, {"profile": "HE-AAC", "sample_rate": "x"}) is None
+
+
 def test_parse_tracks_reads_the_bit_depth(tmp_path):
     p = str(tmp_path / "pcm.mkv")
     make_mkv(p, tracks_body=_track(1, 1, "V_MPEG4/ISO/AVC", w=640, h=360) + _track(2, 2, "A_PCM/INT/LIT", ch=2, bits=24))
