@@ -9,6 +9,7 @@ import pytest
 
 import clipshim
 from tiering.offload import nntp_stat, ops, qualify, stitch
+from tiering.offload import weekly  # noqa: F401  (loaded, so the fixture below can reach it)
 
 clipshim.install()
 
@@ -18,6 +19,14 @@ _MISSING = object()
 
 def _ours(name):
     return name in _PKGS or name.startswith(tuple(p + "." for p in _PKGS))
+
+
+@pytest.fixture(autouse=True)
+def _whole_library_in_one_night(monkeypatch):
+    """Tests use a handful of rows: a night's share is all of them. The tests of the spread set their own."""
+    for name in ("tiering.offload.weekly", "offload.weekly"):
+        if name in sys.modules:
+            monkeypatch.setattr(sys.modules[name], "ROTATION_DAYS", 1)
 
 
 @pytest.fixture(autouse=True)

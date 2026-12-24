@@ -68,7 +68,7 @@ class Rig:
         try:
             return weekly.run_weekly(db, stat_primary=p, stat_secondary=s,
                                      indexers=self.e.indexers, report_path=self.e.report,
-                                     state=st, now=self.clock(), monthly=False)
+                                     state=st, now=self.clock())
         finally:
             p.close()
             s.close()

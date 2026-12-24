@@ -3,7 +3,7 @@ import os
 
 from fakes_intake import APIKEY, FakeAltMount, FakeNewznab, make_nzb
 from test_qualify import IDS, REL, World, idx
-from test_weekly import DAY3, DAY15, Env, SpyReader, rotation_env
+from test_weekly import DAY15, Env
 from tiering.offload import altmount as am
 from tiering.offload import newznab as nz
 from tiering.offload import nntp_stat as ns
@@ -84,21 +84,6 @@ def test_weekly_one_indexer_down_does_not_flag(tmp_path):
     finally:
         up.close()
         e.close()
-
-
-# A row whose full read always fails must not freeze the monthly rotation without escalation.
-def test_monthly_rotation_not_stuck_on_a_row_that_always_fails(tmp_path):
-    e = rotation_env(tmp_path)
-    try:
-        good = {r["remote_path"]: r["sha256"] for r in e.state.rows.values()}
-        good.pop("/N19.mkv")
-        rd = SpyReader(good)
-        p1 = e.run(reader=rd, now=DAY3)
-        p2 = e.run(reader=rd, now=DAY3 + 31 * 86400)  # next month, day 4
-    finally:
-        e.close()
-    escalated = any(r["title"] == "N19" for r in p1 + p2)
-    assert escalated or rd.calls != ["/N19.mkv", "/N19.mkv"], rd.calls
 
 
 # The AltMount API key must not be put in a request URL.

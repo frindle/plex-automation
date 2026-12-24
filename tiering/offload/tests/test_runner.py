@@ -1637,7 +1637,7 @@ def test_play_screen_open_checks_its_offloaded_row_now(tmp_path, monkeypatch):
             w.state.rows[id]["last_check_ts"] = w.clock()
     w.runner.deps.weekly = weekly
     assert w.runner._page_check(None, "10")
-    assert asked[0]["only"] == {"a"} and asked[0]["monthly"] is False
+    assert asked[0]["only"] == {"a"}
     assert not w.runner._page_check(None, "10")  # checked just now
     assert not w.runner._page_check(None, "99")  # nothing offloaded behind it
     with w.runner.check_mu:  # the scheduled check is running

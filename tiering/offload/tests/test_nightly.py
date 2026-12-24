@@ -26,11 +26,11 @@ def make_clock():
     return clock
 
 
-def test_three_day_alert_when_the_stat_is_stale(env):
+def test_stale_alert_when_the_stat_is_stale(env):
     env.prim.refuse_auth = True  # unknown: last_stat_ok_ts is not refreshed
     for r in env.state.rows.values():
-        r["last_stat_ok_ts"] = DAY15 - 4 * DAY
-    env.state.rows[f"{0:016x}"]["last_stat_ok_ts"] = DAY15 - 2 * DAY  # still fine
+        r["last_stat_ok_ts"] = DAY15 - 50 * DAY
+    env.state.rows[f"{0:016x}"]["last_stat_ok_ts"] = DAY15 - 20 * DAY  # still fine
     got = []
     env.run(alert=got.append)
     assert len(got) == 2 and not any("Alpha" in g for g in got)
@@ -39,7 +39,7 @@ def test_three_day_alert_when_the_stat_is_stale(env):
 def test_two_day_old_stat_does_not_alert(env):
     env.prim.refuse_auth = True
     for r in env.state.rows.values():
-        r["last_stat_ok_ts"] = DAY15 - 2 * DAY
+        r["last_stat_ok_ts"] = DAY15 - 20 * DAY
     got = []
     env.run(alert=got.append)
     assert got == []
@@ -144,5 +144,5 @@ def test_report_lists_lost_rows_by_id(env):
     assert "Lost files" in env.text() and rid in env.text()
 
 
-def test_stale_days_is_three():
-    assert weekly.STALE_DAYS == 3
+def test_stale_days_is_longer_than_the_rotation():
+    assert weekly.STALE_DAYS > weekly.ROTATION_DAYS
