@@ -2219,6 +2219,20 @@ def test_a_long_gap_refuses_a_donor_whose_audio_units_are_not_the_originals(tmp_
         st.aux_block(S, 0, 3)
 
 
+def test_a_sound_encode_that_ends_before_the_end_asked_for_is_an_error_not_a_silent_rest():
+    # ffmpeg returns 0 when its input ends early: a cut read of the release left the rest of a 300 s block without sound
+    t = {"number": 2, "type": 2, "codec": "A_AC3"}
+    pk = [(i * 0.032, b"x", 0.032) for i in range(150)]  # 4.8 s of sound
+    assert st.aux_whole(t, pk, 5.0) is pk and st.aux_whole(t, pk, 4.8 + st.AUX_SHORT_S) is pk
+    assert st.aux_whole(t, [(x[0], x[1], None) for x in pk], 5.0)  # packets that state no length: by the last one's start
+    with pytest.raises(st.ToolError, match="track 2 ends 4.8 s into the 300.0 s"):
+        st.aux_whole(t, pk, 300.0)
+    with pytest.raises(st.ToolError, match="ends 0.0 s"):
+        st.aux_whole(t, [], 5.0)
+    assert st.aux_whole(t, pk[:3], 1.0)  # plan()'s 1 s trial of a long gap's encoder
+    assert st.aux_whole(dict(t, type=17), pk[:3], 300.0)  # subtitles: nothing is stored where nothing is said
+
+
 def test_a_track_that_cannot_be_encoded_fails_the_piece_and_only_subtitles_are_left_out(tmp_path, monkeypatch):
     def down(cmd):
         raise st.ToolError("no such encoder")
