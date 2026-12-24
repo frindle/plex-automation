@@ -443,3 +443,19 @@ def test_stat_sample_asks_a_refused_provider_again(tmp_path):
     p, dead = Full(), {}
     assert q.stat_sample(make_nzb(IDS), [("primary", p)], str(tmp_path), dead) == "unchecked"
     assert q.stat_sample(make_nzb(IDS), [("primary", p)], str(tmp_path), dead) == "ok"
+
+
+def test_an_nzb_taken_during_the_qualify_is_written_again(world, monkeypatch):
+    """A qualify of over an hour outlives the stamp of its archived NZB, and the orphan cleanup of
+    another row of the same upload removed the file the row was about to name."""
+    score = q.score_with_packs
+
+    def cleanup(*a, **k):
+        for f in os.listdir(world.archive):
+            if sha(world.nzb) in f:
+                os.unlink(os.path.join(world.archive, f))
+        return score(*a, **k)
+    monkeypatch.setattr(q, "score_with_packs", cleanup)
+    r = world.run()
+    assert r.ok and os.path.exists(r.fields["nzb_path"])
+    assert nz.read_archived(r.fields["nzb_path"]) == world.nzb

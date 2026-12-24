@@ -2237,6 +2237,14 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
                         "downgrade": sc["downgrade"]}
     lap("restore")
 
+    if nzb_path != row.get("nzb_path"):
+        # no row names it yet and step 1's stamp may be over an hour old (a long read): stamped
+        # again, and written again when the orphan cleanup took it meanwhile
+        try:
+            archive_nzb(nzb_bytes, archive_dir, name)
+        except OSError as e:
+            return fail("nzb", "nzb_error", error=type(e).__name__)
+
     # 6. a twin: the same bytes on a second upload, for a promote to switch to when the
     # first fails mid-stream. Best effort, and last, so it only spends the grabs the
     # required steps left: a file without one still qualifies.
