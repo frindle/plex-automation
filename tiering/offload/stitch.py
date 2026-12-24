@@ -3830,6 +3830,95 @@ def truehd_retime(data, timing):
     return bytes([data[0] ^ d << 4, data[1]]) + t.to_bytes(2, "big") + bytes(data[4:])
 
 
+def _crc8(poly):
+    t = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c << 1 ^ poly) & 0xFF if c & 0x80 else c << 1
+        t.append(c)
+    return t
+
+
+THD_CRC_RESTART, THD_CRC_TAIL = _crc8(0x1D), _crc8(0x63)  # a restart header's checksum, a substream's trailing checksum (ffmpeg's mlp.c)
+
+
+def thd_substreams(data, n):
+    """[(start, end, checked)] of the n substreams' data in a major sync unit: byte range and whether it ends in parity and checksum bytes"""
+    p = 4 + 28
+    if data[4 + 25] & 1:
+        p += 2 + (data[4 + 26] >> 4) * 2
+    heads = []
+    for _ in range(n):
+        w = int.from_bytes(data[p:p + 2], "big")
+        p += 2 + 2 * (w >> 15)
+        heads.append(((w & 0xFFF) * 2, bool(w >> 13 & 1)))
+    out, a = [], p
+    for end, chk in heads:
+        out.append((a, p + end, chk))
+        a = p + end
+    return out
+
+
+def thd_restart_checksum(b, bits):
+    """ffmpeg's ff_mlp_restart_checksum: the CRC of the first `bits` bits of the substream data, its two flag bits left out"""
+    n = (bits + 2) // 8
+    c = THD_CRC_RESTART[b[0] & 0x3F]
+    for x in b[1:n - 1]:
+        c = THD_CRC_RESTART[c ^ x]
+    c ^= b[n - 1]
+    for i in range((bits + 2) & 7):
+        c <<= 1
+        if c & 0x100:
+            c ^= 0x11D
+        c ^= b[n] >> (7 - i) & 1
+    return c & 0xFF
+
+
+def thd_restart(data, out_timing=None, lossless=None):
+    """a major sync unit with every restart header's output timing (samples, wrapping) set where given, and the lossless check byte
+    of the last substream (the one a decoder compares), their checksums and each substream's trailing parity and checksum redone.
+    Every length stays: a header is written over itself"""
+    subs = thd_substreams(data, data[4 + 16] >> 4)
+    out = bytearray(data)
+    for i, (a, e, chk) in enumerate(subs):
+        s = bytearray(data[a:e])
+        if not thd_has_restart(s):
+            raise ToolError("a major sync unit's substream has no restart header")
+        v = int.from_bytes(s[:32], "big")
+        if out_timing is not None:
+            v = v & ~(0xFFFF << 224) | (out_timing & 0xFFFF) << 224
+        if lossless is not None and i == len(subs) - 1:
+            v = v & ~(0xFF << 157) | lossless << 157
+        k = 115 + 6 * ((v >> 212 & 15) + 1)  # the bit of the header's checksum: after the channel assignments
+        v = v & ~(0xFF << 256 - k - 8) | thd_restart_checksum(v.to_bytes(32, "big"), k - 2) << 256 - k - 8
+        s[:32] = v.to_bytes(32, "big")
+        if chk:
+            c = 0x3C
+            for x in s[:-3]:
+                c = THD_CRC_TAIL[c ^ x]
+            par = 0xA9
+            for x in s[:-2]:
+                par ^= x
+            s[-2:] = bytes([par, c ^ s[-3]])
+        out[a:e] = s
+    return bytes(out)
+
+
+def thd_has_restart(s):
+    """whether a substream's data opens with a restart header (flag bits 11, then the 13-bit sync 0x31ea)"""
+    return len(s) >= 32 and s[0] >> 6 == 3 and int.from_bytes(s[:2], "big") >> 1 & 0x1FFF == 0x18F5
+
+
+def thd_out_timing(data):
+    """the output timing (samples, wrapping) in a major sync unit's restart header, None when the unit has none to read"""
+    try:
+        a, e, _c = thd_substreams(data, data[4 + 16] >> 4)[0]
+    except (IndexError, ValueError):
+        return None
+    return int.from_bytes(data[a + 2:a + 4], "big") if data[4:8] == TRUEHD_MAJOR and thd_has_restart(data[a:e]) else None
+
+
 THD_BITS = (24, 20, 16, 14, 12, 10, 8)  # significant bits an encode tries in turn while its units are larger than the room
 THD_RATES = (48000, 96000, 192000)      # a unit is 1/1200 s at these: the grid frame_copy places units on
 THD_MAX_CH = 6                          # the widest layout ffmpeg's TrueHD encoder writes (5.1)
@@ -3880,17 +3969,46 @@ def thd_stamp(g1, j, d, ms):
 
 
 def truehd_grid(pre, post, g0, d):
-    """(units from the original's last stored unit to post[0], samples per unit or None, that unit's input timing): the unit
-    count by index, as the stamps (whole ms) can be a unit off while the input timing (samples, wrapping) is not. u is None
-    when the original's timing is not a steady step, and its units are then left as they are."""
+    """(units from the original's last stored unit to post[0], input timing of the unit j after that one, output timing of it):
+    the unit count by index, as the stamps (whole ms) can be a unit off. Both timings are None-safe functions of j (1 = the first
+    lost unit; post[-1], the original's next major sync, is j = n_b + len(post) - 1).
+    Output timing steps one unit a unit, so the restart headers of the last major sync before the gap and of post[-1] fix the count
+    where the 16 bits allow (a window of 8192 units); the stamps pick among those. Input timing does not step evenly on real
+    tracks (it follows the encoder's buffer, a unit's step is not its length in samples): it runs from the last stored unit's value to
+    post[-1]'s in even steps, which keeps the delay between the two (output - input) moving between the original's own two delays
+    only. out is None when the original's headers give no output timing to continue."""
     n_b = round((post[0][0] - g0) / d)
-    tm = [truehd_timing(x[2]) for x in pre[-9:]]
-    u = (tm[-1] - tm[-2]) % 65536
-    if u in (40, 80, 160) and all((b - a) % 65536 == u for a, b in zip(tm, tm[1:])):
-        n_b = next((n for n in (n_b, n_b - 1, n_b + 1, n_b - 2, n_b + 2)
-                    if n >= 1 and n * u % 65536 == (truehd_timing(post[0][2]) - tm[-1]) % 65536), n_b)
-        return n_b, u, tm[-1]
-    return n_b, None, tm[-1]
+    p_in = truehd_timing(pre[-1][2])
+    mj = next((i for i in range(len(pre) - 1, -1, -1) if frame_sync("A_TRUEHD", pre[i][2])), None)
+    o0, o1 = thd_out_timing(pre[mj][2]) if mj is not None else None, thd_out_timing(post[-1][2])
+    rate = pre[mj][2][8] >> 4 if mj is not None and len(pre[mj][2]) > 8 else 0  # the major sync's sampling rate code
+    u = 40 << (rate & 7) if rate in (0, 1, 2, 8, 9, 10) else 40  # a unit's samples
+    out = None
+    if o0 is not None and o1 is not None:
+        base = len(pre) - 1 - mj + len(post) - 1  # units from that major sync to post[-1], less the n_b between
+        k = next((n for n in (n_b, n_b - 1, n_b + 1, n_b - 2, n_b + 2, n_b - 3, n_b + 3) if n >= 1 and (base + n) * u % 65536 == (o1 - o0) % 65536), None)
+        if k is not None:
+            n_b, out = k, lambda j: (o0 + (j + len(pre) - 1 - mj) * u) & 0xFFFF
+    last = n_b + len(post) - 1  # j of post[-1]
+    span = (truehd_timing(post[-1][2]) - p_in) % 65536
+    span += 65536 * round((u * last - span) / 65536)  # whole turns of the 16 bits, from the units' nominal length
+    # the units j <= 0 are the original's own last ones, which a frame copy takes over: their timing stays
+    return n_b, lambda j: truehd_timing(pre[len(pre) - 1 + j][2]) if j <= 0 else (p_in + (j * span + last // 2) // last) & 0xFFFF, out
+
+
+def thd_running_check(path, run, tail):
+    """the lossless check byte a decoder holds when it reaches the major sync unit `tail[-1]` after the units `run` (the original's
+    from its last major sync to the gap) and `tail[:-1]` (which start on a major sync): the check byte of that last unit made
+    to differ from it, a decoder's warning names its own value. 0 when it warns of none"""
+    us = list(tail)
+    if len(us) > 1:
+        us[0] = thd_restart(us[0], None, 0x5A)  # a warning of its own is not the last one's
+    us[-1] = thd_restart(us[-1], None, 0)
+    with open(path, "wb") as f:
+        f.write(b"".join(run) + b"".join(us))
+    r = audio_run(["ffmpeg", "-nostdin", "-v", "warning", "-i", path, "-map", "0:a:0", "-vn", "-f", "null", "-"], timeout=300)
+    m = re.findall(rb"expected 00, calculated ([0-9a-f]{2})", r.stderr)
+    return int(m[-1], 16) if m else 0
 
 
 def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
@@ -3917,7 +4035,7 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
         if not post or not frame_sync(codec, post[-1][2]):
             raise ToolError("no major sync of the original after the gap to end the donor's units on")
         # units after the last stored one, by index: the stamps (whole ms) can be a unit off, the input timing (samples, wrapping) is not
-        n_b, u, tm_last = truehd_grid(pre, post, g0, d)
+        n_b, tm, om = truehd_grid(pre, post, g0, d)
         dn = sorted(donor, key=lambda x: x[0])
         if not dn:
             raise ToolError("the donor has no frame that decodes alone in the gap")
@@ -3932,8 +4050,12 @@ def frame_copy(pre, donor, toff, lo, hi, codec, tk, secs, post=None, rate=None):
         for i, (t, _k, data, du) in enumerate(run):
             g = g0 + (1 - k + i) * d
             err = max(err, abs(g - (t - toff)))
-            # another release's units do not continue the original's input timing: the decoder rejects the first unit after the join
-            out.append((g, truehd_retime(data, tm_last + (1 - k + i) * u) if u else data, du if du is not None else d))
+            # another release's units do not continue the original's timing: input timing in every unit, output timing in each restart header
+            j = 1 - k + i
+            data = truehd_retime(data, tm(j))
+            if om and frame_sync(codec, data):
+                data = thd_restart(data, om(j))
+            out.append((g, data, du if du is not None else d))
     else:
         if rate and codec in FRAME_UNIT:
             u = FRAME_UNIT[codec] / rate
@@ -6212,7 +6334,11 @@ def plan(a, rep, work):
         finally:
             _rm_quiet(out)
         us = thd_whole([x[3] for x in pk], cnt)
-        return [truehd_retime(x, g["tm1"] + (j0 + i) * g["u"]) for i, x in enumerate(us)]
+        us = [truehd_retime(x, g["tm"](1 + j0 + i)) for i, x in enumerate(us)]
+        for i, x in enumerate(us):
+            if frame_sync(t["codec"], x):  # output timing runs on from the original's; the first major's check byte is the original's running one
+                us[i] = thd_restart(x, g["om"](1 + j0 + i) if g["om"] else None, g["lc"] if j0 + i == 0 else None)
+        return us
 
     def thd_block(t, idx, ss, dur):
         """a long gap's block for aux_block: [(seconds from ss, unit, seconds long)] of the units from the grid unit at or
@@ -6250,13 +6376,15 @@ def plan(a, rep, work):
         if not post or not frame_sync(t["codec"], post[-1][2]):
             raise ToolError("no major sync of the original after the gap to end the encode on")
         d, g0 = 1 / 1200, pre[-1][0]
-        n_b, u, tm_last = truehd_grid(pre, post, g0, d)
-        if u is None:
-            raise ToolError("the original's units have no steady input timing to continue")
+        n_b, tm, om = truehd_grid(pre, post, g0, d)
         N = n_b + len(post) - 2
         if N < 1:
             raise ToolError("no unit of the original is lost")
-        thd[n] = g = dict(g1=g0 + d, d=d, u=u, tm1=tm_last + u, N=N, bits=THD_BITS[0])
+        thd[n] = g = dict(g1=g0 + d, d=d, tm=tm, om=om, lc=None, N=N, bits=THD_BITS[0])
+        mj = next((i for i in range(len(pre) - 1, -1, -1) if frame_sync(t["codec"], pre[i][2])), None)
+        if mj is not None:  # the decoder compares each restart header's check byte with the XOR of the samples it decoded since the last one
+            with tempfile.TemporaryDirectory(dir=work) as td:
+                g["lc"] = thd_running_check(os.path.join(td, "chk.thd"), [x[2] for x in pre[mj:]], [thd_make(t, idx, 0, 1, THD_BITS[0])[0]])
         tv = seam_voids(orig._read(nxt[0], nxt[1] - nxt[0]), nxt[0], n, first=len(post) - 1)
         per_unit = stats.get(n, [0, 0])[0] / max(gap_s / d, 1)  # bytes the original's units took, a unit on average
         if long_gap:
