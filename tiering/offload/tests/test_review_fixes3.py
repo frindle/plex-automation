@@ -148,6 +148,7 @@ def test_E_weekly_live_nzb_path2_costs_no_search_and_no_grab(tmp_path):
         st.update_if(db, r["id"], "offloaded", nzb_path2=n2)
         e.prim.ids.add(f"alt-{r['title']}@t")
         e.sec.ids.add(f"alt-{r['title']}@t")
+        st.kv_set(db, f"backups_next:{r['id']}", DAY15 + 10 ** 6)  # no top-up tonight (test_backups)
     try:
         assert _weekly(e, db, monthly=False) == []
         assert e.nz.queries == [] and e.nz.gets == [], (e.nz.queries, e.nz.gets)

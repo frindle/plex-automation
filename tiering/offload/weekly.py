@@ -364,7 +364,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                 prev = row.get("restore_score")
                 extra: dict = {}
                 own = nzb_segment_ids(read_archived(nzb))
-                exclude = own | backups._ids(backups.dead(db, row, state))
+                exclude = own  # a dead one is excluded only from tonight's search: an upload that came back may be taken again
                 keep, gone, ok_n, unch = [], [], 0, False
                 for e in backups.load(db, row, state):
                     status, ids2 = check_backup(rid, nzb, own, e["nzb"])
