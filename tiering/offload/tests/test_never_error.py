@@ -107,6 +107,74 @@ def test_the_same_outage_with_nobody_watching_fails_the_promote_as_before(env, s
     assert not r.ok and "remote down" in r.reason
 
 
+class Told(FakeRescue):
+    """keeps the alerts the fill sends through the rebuild (held)"""
+
+    def __init__(self):
+        super().__init__()
+        self.told = []
+
+    def held(self, why):
+        self.told.append(why)
+
+
+class Refusing(Down):
+    """Down that keeps the offsets of the reads it refused"""
+
+    def read_range(self, path, off, n):
+        try:
+            return super().read_range(path, off, n)
+        except ConnectionError:
+            self.refused = getattr(self, "refused", set()) | {off}
+            raise
+
+
+def test_a_watched_outage_is_told_once_however_many_reads_wait_in_it(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "OUTAGE_ALERT_S", 0.5)
+    fake, down = Told(), Refusing(env.data, time.monotonic() + 2.5)
+    r = env.promote(down, urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole"
+    assert len(down.refused) > 1  # more than one read sat through it, each retried many times
+    assert len(fake.told) == 1 and "viewer" in fake.told[0]
+
+
+def test_an_outage_shorter_than_the_alert_time_is_not_told(env, short_budget):  # noqa: F811
+    fake = Told()  # OUTAGE_ALERT_S as shipped: 2.5 s is far under it
+    assert env.promote(Down(env.data, time.monotonic() + 2.5), urgent=lambda: True, rescue=fake).ok
+    assert fake.told == []
+
+
+class Staggered(FakeReader):
+    """two outages, one after the other: the first chunk asked fails for `s` seconds; every other read
+    is held back until that one was answered, and then fails for `s` seconds too"""
+
+    def __init__(self, data, s):
+        super().__init__(data)
+        self.s, self.first, self.up, self.up2 = s, None, time.monotonic() + s, None
+
+    def read_range(self, path, off, n):
+        if self.first is None:
+            self.first = off
+        if off == self.first:
+            if time.monotonic() < self.up:
+                raise ConnectionError("remote down")
+            data = super().read_range(path, off, n)
+            self.up2 = self.up2 or time.monotonic() + self.s
+            return data
+        while self.up2 is None:
+            time.sleep(0.01)
+        if time.monotonic() < self.up2:
+            raise ConnectionError("remote down again")
+        return super().read_range(path, off, n)
+
+
+def test_a_later_outage_is_told_again(env, short_budget, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ops, "OUTAGE_ALERT_S", 0.5)
+    fake = Told()
+    r = env.promote(Staggered(env.data, 2.0), urgent=lambda: True, rescue=fake)
+    assert r.ok and r.state == "whole" and len(fake.told) == 2
+
+
 class Missing(FakeReader):
     """the copy answers 404 for the range holding `dead`"""
 
