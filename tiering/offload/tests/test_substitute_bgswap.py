@@ -257,3 +257,12 @@ def test_a_build_that_ends_before_its_first_read_removes_the_import_its_pick_mad
     r = w.sub.build(w.db, w.row, pick, d)
     assert not r.ok and "not the tierfs symlink" in r.reason
     assert imp.removed == ["job1"] and w.sub._imports(w.db) == {}
+
+
+def test_a_busy_build_answers_busy_even_when_the_import_cannot_be_refused(tmp_path, monkeypatch):
+    w, d, imp, pick = _picked(tmp_path, monkeypatch)
+    monkeypatch.setattr(w.sub, "_refuse_import", lambda *a: 1 / 0)  # the state db is busy, say
+    with w.sub.ops._id_lock(w.db, OLD) as mine:
+        assert mine
+        r = w.sub.build(w.db, w.row, pick, d)  # a live switch for a viewer gets its answer, not an exception
+    assert not r.ok and r.reason == w.sub.ops._BUSY

@@ -779,6 +779,15 @@ def _discard_import(db, d: Deps, remote) -> None:
         log.warning("substitute: import not removed (%s)", type(e).__name__)
 
 
+def _drop_pick(db, d: Deps, pick) -> None:
+    """The import choose() made for `pick` is not built: it goes, by its own job only (the one a
+    build inside the row's lock made of the same release stays, as does any a row holds)."""
+    try:
+        _refuse_import(db, d, pick.get("job"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("substitute: import not removed (%s)", type(e).__name__)
+
+
 def _read_piece(reader, remote, off, n, what):
     raw = reader.read_range(remote, off, n)
     if len(raw) != n:
@@ -843,9 +852,7 @@ def build(db, row, pick, d: Deps, *, apply=True) -> ops.Result:
     id = row["id"]
     with ops._id_lock(db, id) as mine:
         if not mine:
-            # the import choose() made for the probe goes (by its own job only: the one a build
-            # inside the lock made of the same release stays, as does any a row holds)
-            _refuse_import(db, d, pick.get("job"))
+            _drop_pick(db, d, pick)
             return ops.Result(False, row["state"], int(row.get("step") or 0), ops._BUSY)
         return _build(db, id, pick, d)
 
@@ -875,7 +882,7 @@ def _build(db, id, pick, d: Deps, born=None, nohash=False) -> ops.Result:
     nohash = nohash and not born and not born_hash()
     row = born["row"] if born else st.get(db, id)
     if not born and (row is None or row["state"] not in ("offloaded", "failed", "whole")):
-        _refuse_import(db, d, pick.get("job"))  # a promote or another swap came first: choose()'s import goes
+        _drop_pick(db, d, pick)  # a promote or another swap came first
         return ops.Result(False, row and row["state"], 0, "row cannot be substituted now")
     state = row["state"] if not born else "failed"
     local = state == "whole"
