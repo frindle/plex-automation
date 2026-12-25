@@ -1692,6 +1692,7 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
         return {"pre_vf": tone}
     if not all(rsz):
         raise Refuse("its picture size cannot be read")
+    laps, began = rep.setdefault("plan_laps", {}), time.monotonic()  # it runs beside other steps: lap() sees only its rest
     t0 = max(0.0, cA - 0.5 - DONOR_AREA_S)
     span = cA - 0.5 - t0
     areas = lambda keys: side_by_side(lambda: active_area(src, t0, span, *osz, keys=keys, vi=vo),  # noqa: E731
@@ -1701,6 +1702,7 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
         # two encodes' keyframes are different frames, and a dark one looks barred: read every frame of both
         oa, ra = areas(False)
     ra0, ra = ra, cut_to(oa, _sar(ovs), ra, _sar(rv))
+    laps["fit_area"] = round(time.monotonic() - began, 1)
     # the proof compares the two active pictures; a tonemap runs on a small copy, enough for 32x18 grey
     crop = lambda a, sz: "crop=%d:%d:%d:%d" % a if a[:2] != tuple(sz) else ""  # noqa: E731
 
@@ -1716,6 +1718,7 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
         bcost = proof(ob, ra0)
         if bcost is not None and bcost <= DONOR_FRAME_MAX:
             oa, ra, cost, boxed = ob, ra0, bcost, True
+    laps["fit_proof"] = round(time.monotonic() - began - laps["fit_area"], 1)
     out = donor_vf(osz, oa, rsz, ra, _sar(ovs), _sar(rv), tone)
     rep["donor"] = {"size": list(rsz), "ours": list(osz), "area": [list(ra), list(oa)], "tonemap": r_trc if tone else None,
                     "framing": None if cost is None else round(cost, 3), "boxed": boxed, "filters": out}
@@ -1744,6 +1747,7 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
             rep["donor"].update(fit11=pick and [list(pick[0]), list(pick[1])], filters=out)
         except Exception as e:  # noqa: BLE001  # a doubt here must never fail a rebuild: today's scaling stands
             log.info("donor 1:1 fit not tried: %s", e)
+        laps["fit_11"] = round(time.monotonic() - began - laps["fit_area"] - laps["fit_proof"], 1)
     if cost is None and ra == ra0:
         return out  # too dark (a fade) to prove, but both bars agree over every frame read: as dark to the eye
     if cost is None:
