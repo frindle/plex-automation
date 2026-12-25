@@ -1468,7 +1468,22 @@ def test_yield_blocks_only_while_someone_else_is_watched(tmp_path, monkeypatch):
     r._yield_to_watched("y")  # nothing watched is running
 
 
-# ---------------------------------------------------------------- TIERING_ONLY_PATHS
+def test_a_promote_reads_slowly_from_a_disk_someone_plays_from(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    r = w.runner
+    waits = []
+    monkeypatch.setattr(r.stop, "wait", waits.append)
+    r.promote_dev.update({"y": 7, "z": 8})
+    r.played_devs = (w.clock(), frozenset({7}))
+    r._yield_to_watched("z")  # another disk: full speed
+    r._yield_to_watched(None)  # offloading: full speed
+    r._yield_to_watched("y")
+    assert waits == [0.0], "the first read goes at once"
+    r._yield_to_watched("y")
+    assert waits[1:] == [pytest.approx(runner.ops.CHUNK / 12e6, abs=0.01)], "no time passed since: 12 MB/s"
+    r.played_devs = (w.clock(), frozenset())
+    r._yield_to_watched("y")
+    assert len(waits) == 2, "nobody plays from the disk any more: full speed"
 
 
 def _two_whole(w):

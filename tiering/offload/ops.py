@@ -450,12 +450,14 @@ def _scan(path, size, head_len, tail_len, tap=None, label="", stop=None) -> dict
             "size": s0.st_size, "mtime_ns": s0.st_mtime_ns}
 
 
-def _sha256_file(path, stop=None) -> str:
+def _sha256_file(path, stop=None, pause=None) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
             if stop is not None and stop():
                 raise Stopping()
+            if pause is not None:
+                pause()  # a promote nobody watches reads slowly while a viewer plays from this disk
             b = f.read(CHUNK)
             if not b:
                 break
@@ -480,7 +482,7 @@ def _b3_range(path, offset: int, length: int, h=None, undo=None) -> str:
     return h.hexdigest()
 
 
-def _hash_ranges(path, ranges, undo, stop=None):
+def _hash_ranges(path, ranges, undo, stop=None, pause=None):
     """One read of the whole file: its sha256, and {(lo, hi): the blake3 digest of [lo, hi) with the
     undo bytes put back, None when the file ends before hi}. `ranges`: sorted, not overlapping."""
     sha, out, pos = hashlib.sha256(), {}, 0
@@ -490,6 +492,8 @@ def _hash_ranges(path, ranges, undo, stop=None):
             while end is None or pos < end:
                 if stop is not None and stop():
                     raise Stopping()
+                if pause is not None:
+                    pause()
                 b = f.read(CHUNK if end is None else min(CHUNK, end - pos))
                 if not b:
                     return False
@@ -506,7 +510,7 @@ def _hash_ranges(path, ranges, undo, stop=None):
     return sha.hexdigest(), out
 
 
-def _sha256_stitched(stub, row, mpath, cpath, spans, undo, edges, stop=None) -> tuple:
+def _sha256_stitched(stub, row, mpath, cpath, spans, undo, edges, stop=None, pause=None) -> tuple:
     """(the stub's sha256, why) from ONE read of the file: a second whole read for the check was
     half of the silent wait after a stitched fill. why is "" when the hash is the row's, or when
     every byte of a stitched stub outside its rebuilt stretches is the original's,
@@ -519,13 +523,13 @@ def _sha256_stitched(stub, row, mpath, cpath, spans, undo, edges, stop=None) -> 
         with open(cpath, "rb") as f:
             blob = f.read()
     except (OSError, ValueError) as e:
-        return _sha256_file(stub, stop), f"manifest or chunk list unreadable: {e}"
+        return _sha256_file(stub, stop, pause), f"manifest or chunk list unreadable: {e}"
     cs = int(man.get("chunk_size") or 0)
     if cs <= 0 or blake3.blake3(blob).hexdigest() != man.get("chunks_b3"):
-        return _sha256_file(stub, stop), "chunk list does not match the manifest"
+        return _sha256_file(stub, stop, pause), "chunk list does not match the manifest"
     want = []  # the ranges the check asks for: a first walk that takes every one as matching
     _stitch_problem(row, man, cs, blob, spans, edges, lambda lo, hi, *_: want.append((lo, hi)) or True)
-    got, b3 = _hash_ranges(stub, sorted(set(want)), sorted(undo), stop)
+    got, b3 = _hash_ranges(stub, sorted(set(want)), sorted(undo), stop, pause)
     if got == row["sha256"]:  # the hash the row keeps: nothing to judge
         return got, ""
 
@@ -1988,8 +1992,16 @@ def _promote(db, id, reader, apply, chunk, manifest_dir, after_step, path_map=No
     # ---- step 2: whole-file sha256
     if step < 2:
         spans = livestitch.applied(stub, id)  # final here: the fill closed its rebuild
+        fill_pause = pause
+
+        def pause():  # the fill's rule: never for a promote a viewer waits on
+            if not (urgent and urgent()):
+                fill_pause()
+        if fill_pause is None:
+            pause = None
         got, why = (_sha256_stitched(stub, row, mpath, cpath, spans, livestitch.undo(stub, id),
-                                     livestitch.edges(stub, id), stop) if spans else (_sha256_file(stub, stop), ""))
+                                     livestitch.edges(stub, id), stop, pause)
+                    if spans else (_sha256_file(stub, stop, pause), ""))
         if got == row["sha256"]:
             spans, why = [], ""
         if got != row["sha256"] and (not spans or why) and not ends_checked and not swapped:  # a stitch's own end edits are in undo

@@ -1406,6 +1406,9 @@ class Runner:
         self.reader_stub: dict = {}  # id -> stub path of a running promote (for the open-reader check)
         self.test_marked: dict = {}  # id -> the test marks a running promote started with
         self.reader_seen: dict = {}  # id -> (time, a reader holds the stub open)
+        self.played_devs: tuple = (0.0, frozenset())  # (time, disks) a live Plex session plays from, set each pass
+        self.promote_dev: dict = {}  # id -> disk of a running promote
+        self.paced: dict = {}  # id -> when a promote last read from a disk someone plays from
         self.watched: dict = {}  # id -> last want or live-session sighting: its promote goes first, wide
         self.open_since: dict = {}  # id -> [first seen open, last seen open], until it is seen closed or a want comes (_open_idle)
         self.durations: dict = {}  # id -> play time in ms, from Plex (sets the head)
@@ -4713,15 +4716,34 @@ class Runner:
             self.stop.wait(YIELD_POLL)
         if paused:
             log.info("%s resumed", f"promote {id}" if id is not None else "demotes")
+        if self._disk_played(id):  # slowed, not held: a promote that waits for a whole film would hold the night's demotes too
+            self.stop.wait(max(0.0, self.paced.get(id, 0.0) + ops.CHUNK / _HeldCopy.BPS - self.clock()))
+            self.paced[id] = self.clock()
+
+    def _dev(self, r):
+        """The disk a row's file is on, None when unknown."""
+        found = self._find_disk(r)
+        try:
+            return os.stat(found[0]).st_dev if len(found) == 1 else None
+        except OSError:
+            return None
+
+    def _disk_played(self, id) -> bool:
+        t, devs = self.played_devs
+        dev = self.promote_dev.get(id)
+        return dev is not None and dev in devs and self.clock() - t < WATCHED_TTL
 
     def _session_wants(self, sessions, rows_by_rk, now):
         """A live Plex session on a file that is not all on disk is a want: its promote
         starts now, outside the concurrency limit, and the others pause."""
+        devs = set()
         for s_ in sessions:
             rk = s_.get("ratingKey")
             for r in rows_by_rk.get(str(rk), []) if rk is not None else []:
+                devs.add(self._dev(r))
                 if r["state"] in ("offloaded", "promoting"):
                     self._want({"id": r["id"], "ts": now})
+        self.played_devs = (now, frozenset(devs))  # no session list: empty, the promotes go on as before
 
     def _want_worker(self, id):
         try:
@@ -5594,6 +5616,7 @@ class Runner:
                 return
             log.info("promote start %s%s", id, " (wanted)" if wanted else "")
             self.reader_stub[id] = cur.get("stub_path")
+            self.promote_dev[id] = self._dev(cur)
             # a test that ends mid-promote drops its marks: the promote's failure is still the test's
             self.test_marked[id] = {"row": _test_row(id), "unread": bool(_test_dead(id) or _test_unreadable(id)),
                                     "route": _test_route(id)}
@@ -5614,6 +5637,8 @@ class Runner:
                 self.want_off.pop(id, None)
                 self.watched.pop(id, None)
                 self.reader_stub.pop(id, None)
+                self.promote_dev.pop(id, None)
+                self.paced.pop(id, None)
                 self.reader_seen.pop(id, None)
                 self.test_marked.pop(id, None)
 

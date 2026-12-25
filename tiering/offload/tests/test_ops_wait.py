@@ -1,5 +1,6 @@
 """Promote for waiting players: fill order, the fill file, retry and failure."""
 
+import hashlib
 import os
 import threading
 import time
@@ -457,7 +458,7 @@ def test_unwatched_promote_is_one_at_a_time_and_yields_before_each_chunk(big):
     r = env.promote(reader, urgent=lambda: False, pause=lambda: pauses.append(reader.now))
     assert r.ok and r.state == "whole"
     assert reader.most == 1
-    assert len(pauses) == N and set(pauses) == {0}, "it yields with nothing in flight"
+    assert len(pauses) > N and set(pauses) == {0}, "it yields with nothing in flight, the end checksum too"
 
 
 def test_promote_turns_wide_when_play_is_pressed(big, monkeypatch):
@@ -493,3 +494,12 @@ def test_stream_fetches_setting_is_bounded(monkeypatch):
                     ("x", ops.DEFAULT_STREAM_FETCHES)):
         monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", v)
         assert ops._stream_fetches() == want
+
+
+def test_the_end_checksum_pauses_between_chunks(tmp_path, monkeypatch):
+    p = tmp_path / "f"
+    p.write_bytes(b"x" * 5000)
+    monkeypatch.setattr(ops, "CHUNK", 1000)
+    n = []
+    assert ops._sha256_file(str(p), pause=lambda: n.append(1)) == hashlib.sha256(b"x" * 5000).hexdigest()
+    assert len(n) == 6, "once before each read, the last one empty"
