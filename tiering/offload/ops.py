@@ -3057,7 +3057,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
         wide = _stream_fetches()
         need_w = max(wide, _need_fetches()) if rescue is not None else wide  # a pool cannot grow later
         tor_w = max(1, wide // 2) if torrent is not None else 0  # its own workers: the others may all hang on a silent provider
-        pool = ThreadPoolExecutor(max_workers=(need_w * 2 if hedge_s else need_w) + tor_w,
+        pool = ThreadPoolExecutor(max_workers=(need_w * 2 if hedge_s else need_w) + (tor_w and tor_w + 1),  # 1: tor_beside(k0)
                                   thread_name_prefix="promote-fetch")
         started: dict = {}  # future -> when it was sent
         hedged: set = set()  # chunks also asked of the twin
@@ -3341,8 +3341,9 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
             tor_slots = max(1, width // 2) - len(tor_reads)  # the rest of the width goes on
             while len(taken) < width:
                 first_need = next((k for k in needed if k not in done and k not in taken and k not in owned), None)
-                if first_need is None and tor_slots > 0:  # the torrent brings pieces in order: lowest first
-                    first_need = min((k for k in tor_wait if k not in taken), default=None)
+                if first_need is None and tor_slots > 0:  # lowest first as the torrent brings them, what the viewer has passed last
+                    first_need = min((k for k in tor_wait if k not in taken), default=None, key=lambda k: (
+                        last_want is not None and start + (k + 1) * chunk_size <= last_want, k))
                 if first_need is not None:
                     idx = first_need  # what the rebuild reads around its stretch comes first
                     if idx in tor_wait:
@@ -3373,7 +3374,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 # other too, and whichever brings it first (checked) is kept
                 now = _mono()
                 for fut, idx in list(busy.items()):
-                    if idx not in hedged and idx not in tor_wait and now - started[fut] >= hedge_s:
+                    if idx not in hedged and idx not in tor_wait and idx not in done and now - started[fut] >= hedge_s:
                         hedged.add(idx)
                         off = start + idx * chunk_size
                         log.info("chunk at %d is slow; asking the twin for it too", off)
@@ -3395,7 +3396,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                         and eta <= (left[-1] - k0) * chunk_size / bps:
                     if tor_right:
                         resc.give_way()  # its thread ends with the error it holds with; gave_up() hands the stretch over next turn
-                    elif not late:
+                    elif k0 not in late.values() and len(late) <= tor_w:
                         tor_beside(k0)  # the rebuild is let go only for a torrent that gave right bytes, not on its piece list alone
             if torrent is not None and hot and not tor_wrong and not any(f.done() for f in busy):
                 # a viewer waits and Usenet is silent: the torrent is read beside it, the viewer's next chunks first.
@@ -3406,7 +3407,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                 if quiet >= TORRENT_LATE_S or (tor_on and any(t >= TORRENT_LATE_S and i not in done for t, i in out)):
                     at = 0 if last_want is None else max(0, (last_want - start) // chunk_size)
                     skip = done | owned | set(late.values()) | {busy[f] for f in tor_reads}
-                    nxt = [k for k in dict.fromkeys([*needed, *range(at, n_chunks)]) if k not in skip][:tor_w - len(late)]
+                    nxt = [k for k in dict.fromkeys([*needed, *range(at, n_chunks)]) if k not in skip][:max(0, tor_w - len(late))]
                     if nxt and not tor_on:
                         off = start + nxt[0] * chunk_size
                         near = last_want is None or off - last_want <= TORRENT_UNKNOWN_ETA_S * bps
@@ -3415,7 +3416,7 @@ def _fill_middle(reader, row, stub, lib, chunk_size, digests, fpath, want, retry
                             near = off / bps - pos <= TORRENT_UNKNOWN_ETA_S  # the last want may be old: tierfs sends one only for a chunk not listed
                         if near:
                             tor_start(off, f"has not come for {quiet:.0f} s and a viewer waits")
-                    for idx in nxt if tor_on and not tor_wrong else ():
+                    for idx in nxt if tor_usable() else ():
                         tor_beside(idx)
                     if late:
                         wait_line()  # at once: tierfs gives a silent fill file up soon after this

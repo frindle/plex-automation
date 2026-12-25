@@ -837,7 +837,7 @@ class Rescue:
     def give_way(self) -> None:
         """The torrent copy has the stretch: a hold ends now with the error it holds with. Nothing while it works."""
         with self._cv:
-            self._give = self._sitting
+            self._give |= self._sitting
             self._cv.notify_all()
 
     def _sit(self, pause, e) -> None:
@@ -1639,7 +1639,8 @@ class Rescue:
             log.warning("live stitch of %s: the stretch at %d failed (%s); again in %.0f s",
                         self.id[:8], job["A"], why, RETRY_PAUSES[tries - 1],
                         exc_info=e if tries == 1 else None)  # the first try's traceback: a bug shows its line
-            self._sit(RETRY_PAUSES[tries - 1], e)
+            if self._stop.wait(RETRY_PAUSES[tries - 1]):  # no hold: it goes on by itself, and giving way costs every rebuilt piece
+                raise _Stopped() from None
             return
         if self._src is None and not self._src_remote:
             # the pick itself failed (an indexer, an import, or no release is left): the releases tried

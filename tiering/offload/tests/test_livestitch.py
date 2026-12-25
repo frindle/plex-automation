@@ -3507,6 +3507,22 @@ def test_a_hold_told_to_give_way_ends_with_its_error_and_outside_a_hold_does_not
     r.give_way()
     t.join(5)
     assert got == [e] and not r.holding()
+    r.give_way()
+    assert r._give  # told again after the hold: the first word stands
+
+
+def test_a_short_retry_pause_is_no_hold(stub, monkeypatch):
+    """Giving way costs every rebuilt piece: a rebuild that goes on by itself in seconds is not asked to."""
+    monkeypatch.setattr(ls, "RETRY_PAUSES", (0.5, 0.5))
+    r, seen = _rescue(stub, []), []
+    job = {"state": "building", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
+    t = threading.Thread(target=lambda: seen.append(r._again(job, OSError(5, "one read of the replacement failed"))))
+    t.start()
+    while t.is_alive():
+        assert not r.holding()
+        r.give_way()
+        time.sleep(0.01)
+    assert seen == [None]  # it goes on
 
 
 def test_a_first_pick_that_waits_gives_way_too_and_sends_no_alert(stub, monkeypatch):
