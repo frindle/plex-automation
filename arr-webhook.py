@@ -14,7 +14,7 @@ import requests
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify
 
-from media_share import _require_admin, share_bp, init_db as init_share_db
+from media_share import _require_auth, share_bp, init_db as init_share_db
 import app_auth
 import episode_retention
 import rar_extract
@@ -13855,7 +13855,9 @@ def tiering_alert_route():
 
 @app.route('/needs-you', methods=['GET'])
 def needs_you_page():
-    _, err = _require_admin()  # friends can sign in to this app too, and APP_AUTH_MODE may only log
+    # Any verified login: this path has its own Cloudflare Access app, and its policy decides who gets in.
+    # Checked here because APP_AUTH_MODE may only log.
+    _, err = _require_auth()
     if err:
         return err
     # never inside another site's frame: a hidden one could catch the taps
@@ -13864,7 +13866,7 @@ def needs_you_page():
 
 @app.route('/needs-you/decide', methods=['POST'])  # in app_auth.ACTION_ROUTES: JSON only
 def needs_you_decide():
-    _, err = _require_admin()
+    _, err = _require_auth()
     if err:
         return err
     body = request.get_json(silent=True) if request.is_json else None

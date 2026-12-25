@@ -79,7 +79,12 @@ _keys = {'by_kid': {}, 'at': 0.0, 'domain': ''}
 
 
 def _fetch_keys(domain):
-    r = requests.get(f'https://{domain}/cdn-cgi/access/certs', timeout=10)
+    url = f'https://{domain}/cdn-cgi/access/certs'
+    try:
+        r = requests.get(url, timeout=10)
+    except requests.ConnectionError:  # one more try: a single failed connection turned a real login away
+        time.sleep(1)
+        r = requests.get(url, timeout=10)
     r.raise_for_status()
     out = {}
     for k in (r.json().get('keys') or []):

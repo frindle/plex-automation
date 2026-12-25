@@ -194,19 +194,19 @@ def test_the_page_escapes_titles_and_asks_twice_for_restore_and_undo(app):
     assert html.count('data-c=1') == 2 and "data-a='retry'>" in html and 'Tap again to confirm' in html
 
 
-def test_only_the_admins_login_opens_the_page_or_decides(app, monkeypatch):
+def test_only_a_verified_login_opens_the_page_or_decides(app, monkeypatch):
     open_item(app)
     tap = {'key': 'promote:a1', 'action': 'leave'}
     for mode in ('log', 'enforce'):  # `log` lets every request through the app's own gate
         monkeypatch.setenv('APP_AUTH_MODE', mode)
         for c in (client(), aw.app.test_client()):  # from outside, and from loopback
-            for headers in ({}, BEARER, {'Cf-Access-Jwt-Assertion': make_jwt()},  # nobody, a machine, a friend
+            for headers in ({}, BEARER, {'Cf-Access-Jwt-Assertion': make_jwt(exp=1)},  # nobody, a machine, an old login
                             {'Cf-Access-Authenticated-User-Email': ADMIN}):
                 assert c.get('/needs-you', headers=headers).status_code == 403
                 assert c.post('/needs-you/decide', json=tap, headers=headers).status_code == 403
         form = app.post('/needs-you/decide', data=tap)
         assert form.status_code == 415 and state(app)['promote:a1']['state'] == 'open'
-        assert app.get('/needs-you').status_code == 200
+        assert client().get('/needs-you', headers={'Cf-Access-Jwt-Assertion': make_jwt()}).status_code == 200  # not ADMIN_EMAIL
     assert app.post('/needs-you/decide', json=tap).status_code == 200
 
 

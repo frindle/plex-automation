@@ -181,6 +181,19 @@ def test_keys_are_cached(env):
     assert len(env.calls) == 1 and env.calls[0] == f'https://{TEAM}/cdn-cgi/access/certs'
 
 
+def test_one_failed_key_fetch_is_tried_again(env, monkeypatch):
+    calls = []
+
+    def flaky(url, **kw):
+        calls.append(url)
+        if len(calls) == 1:
+            raise app_auth.requests.ConnectionError('Network is unreachable')
+        return env(url)
+    monkeypatch.setattr(app_auth.requests, 'get', flaky)
+    monkeypatch.setattr(app_auth.time, 'sleep', lambda s: None)
+    assert get(**{'Cf-Access-Jwt-Assertion': make_jwt()}).status_code == 200 and len(calls) == 2
+
+
 def test_bearer_from_file(env):
     assert get(Authorization='Bearer token-bbbb').status_code == 200
     assert get(Authorization='Bearer token-cccc').status_code == 403
