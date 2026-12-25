@@ -81,9 +81,10 @@ class Clients:
         # a RAR set AltMount fails on ("bad volume number") is retried once in its headers' order
         self.importer = altmount.ImportClient(
             reader=self.reader, fix_nzb=_mod("nzb_order").provider_fix(cfgs["primary"]))
-        self.stat_primary = nntp.Checker(cfgs["primary"])
-        self.stat_secondary = None if cfgs["secondary"] is None else nntp.Checker(cfgs["secondary"])
-        if self.stat_secondary is None:
+        # the providers count as one: an article is there when any of them has it
+        self.stat_primary = nntp.Checker(*(c for c in cfgs.values() if c is not None))
+        self.stat_secondary = None
+        if cfgs["secondary"] is None:
             log.warning("TIERING_SINGLE_PROVIDER: no secondary NNTP provider; every STAT runs on the primary alone")
 
 

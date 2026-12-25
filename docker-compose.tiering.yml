@@ -161,7 +161,7 @@ services:
       NNTP_SECONDARY_PORT: "${NNTP_SECONDARY_PORT:-563}"
       NNTP_SECONDARY_USER: "${NNTP_SECONDARY_USER:-}"
       NNTP_SECONDARY_PASS: "${NNTP_SECONDARY_PASS:-}"
-      # 1 = run with the primary provider alone (no secondary set up): every STAT runs on it only.
+      # 1 = start without a secondary provider. With both set, an article counts as there when either has it.
       TIERING_SINGLE_PROVIDER: "${TIERING_SINGLE_PROVIDER:-0}"
       # Optional. With all three set, indexer answers that cannot be read at all are counted and reported to the
       # queue (POST /api/escalations): the answer's structure only, never its values (offload/escalate.py).

@@ -1308,7 +1308,7 @@ def _fake_intake(monkeypatch, calls):
             e = env or {}
             return None if ("NO_SECONDARY" in e and name == "secondary") or ("NO_PRIMARY" in e and name == "primary") else name
 
-    mk("nntp_stat", ProviderCfg=Cfg, Checker=lambda cfg: ("checker", cfg))
+    mk("nntp_stat", ProviderCfg=Cfg, Checker=lambda *cfgs: ("checker", *cfgs))
     mk("newznab", load_indexers=lambda raw: [("idx", raw)],
        NewznabClient=lambda ix, state_path=None: ("indexers", ix, state_path))
     mk("altmount", WebDavReader=lambda: "reader",
@@ -1343,8 +1343,8 @@ def test_wiring_builds_clients_from_env(tmp_path, monkeypatch):
     fn = wiring.qualify_from_env(env)
     assert fn({"id": "a"}) == "result"
     row, kw = calls[0]
-    assert kw["stat_primary"] == ("checker", "primary")
-    assert kw["stat_secondary"] == ("checker", "secondary")
+    assert kw["stat_primary"] == ("checker", "primary", "secondary")  # both count as one
+    assert kw["stat_secondary"] is None
     assert kw["reader"] == "reader" and kw["importer"] == ("importer", "reader")
     assert kw["indexers"] == ("indexers", [("idx", "[]")], str(tmp_path / "newznab_state.json"))
     assert kw["archive_dir"] == str(tmp_path / "nzb")

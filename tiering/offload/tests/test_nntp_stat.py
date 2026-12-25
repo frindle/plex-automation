@@ -204,3 +204,64 @@ def test_side_files_skipped_in_gzipped_nzb(tmp_path):
     p = tmp_path / "g.nzb.gz"
     p.write_bytes(gzip.compress(_two_file_nzb(media, ["n1@t"], '[2/2] - "x.NFO" yEnc (1/1)', side_first=True)))
     assert list(ns.iter_nzb_ids(str(p))) == media
+
+
+@pytest.fixture
+def two():
+    """``two(ids, ids)`` -> (a Checker over two providers holding those ids, the two servers)."""
+    made = []
+
+    def make(first, second):
+        a, b = FakeNntp(first), FakeNntp(second)
+        c = ns.Checker(a.cfg(), b.cfg())
+        made.extend((c, a, b))
+        return c, a, b
+    yield make
+    for x in made:
+        x.close()
+
+
+def test_two_providers_count_as_one(nzb, two):
+    """Neither one has the whole file, together they do; the second is asked only for the rest."""
+    c, a, b = two(IDS[:40], IDS[30:])
+    assert c(nzb) == {"total": 53, "missing": 0, "missing_ids": []}
+    assert (a.stats, b.stats) == (53, 13)
+    assert c.check_ids(IDS[38:42])["missing"] == 0
+
+
+def test_an_article_is_missing_only_when_both_lack_it(nzb, two):
+    c, _, _ = two(IDS[:40], IDS[42:])
+    assert c(nzb) == {"total": 53, "missing": 2, "missing_ids": IDS[40:42]}
+
+
+def test_the_second_provider_is_asked_for_more_than_100(tmp_path, two):
+    ids = [f"m{i}@t" for i in range(300)]
+    p = tmp_path / "m.nzb"
+    p.write_bytes(make_nzb(ids))
+    c, _, _ = two([], ids[150:])
+    r = c(str(p))
+    assert r["missing"] == 150 and r["missing_ids"] == ids[:100]
+
+
+def test_a_provider_that_does_not_answer_never_makes_an_article_missing(nzb, two):
+    c, a, b = two(IDS[:40], IDS)
+    b.close()
+    with pytest.raises(ns.NntpUnavailable) as e:
+        c(nzb)
+    assert e.value.kind == "busy"  # "cannot tell" to every caller, not a dead provider
+    assert c.check_ids(IDS[:40])["missing"] == 0  # the first one has these: the second is not needed
+
+
+def test_the_second_provider_answers_alone_when_the_first_is_down(nzb, two):
+    c, a, b = two(IDS, IDS)
+    a.close()
+    assert c(nzb)["missing"] == 0
+
+
+def test_no_provider_answers(nzb, two):
+    c, a, b = two(IDS, IDS)
+    a.close()
+    b.close()
+    with pytest.raises(ns.NntpUnavailable) as e:
+        c(nzb)
+    assert e.value.kind == "network"

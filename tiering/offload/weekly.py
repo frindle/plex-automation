@@ -219,7 +219,7 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
         return True
 
     def stat_restore(path: str) -> str:
-        """STAT the stored restore NZB on both providers: ok, missing or unchecked."""
+        """STAT the stored restore NZB: ok, missing or unchecked."""
         return stat_status(path, providers, dead)
 
     def check_backup(rid, nzb, own, n2):

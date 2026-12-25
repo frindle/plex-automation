@@ -22,7 +22,7 @@
    (the primary alone when TIERING_SINGLE_PROVIDER left the secondary out);
 5. restore path: another release of the same title, at least the resolution
    floor, that is a different upload (it shares no message-id with our NZB) and
-   whose every segment is on both providers, like ``nzb_path``'s.
+   whose every segment is on Usenet (either provider), like ``nzb_path``'s.
 
 Then, best effort and never a failure, it looks for a twin (``find_twin``): a second
 upload of the same bytes for a promote to read when the first copy fails. It runs last,
@@ -2100,7 +2100,8 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     if not lib_path:
         return fail("hash", "no_lib_path")
     # a chunk that stays wrong is checked against the articles themselves
-    cfgs = [c.cfg for c in (stat_primary, stat_secondary) if isinstance(getattr(c, "cfg", None), ProviderCfg)]
+    cfgs = [x for c in (stat_primary, stat_secondary) for x in getattr(c, "cfgs", (getattr(c, "cfg", None),))
+            if isinstance(x, ProviderCfg)]
     usenet = UsenetFile(nzb_bytes, cfgs[0], local_size_of(lib_path), alts=cfgs[1:]) if cfgs and nzb_bytes else None
     path, why, plan, local, only = "full", None, None, None, None
     try:
@@ -2195,7 +2196,7 @@ def _qualify(row: dict, noted: list, *, laps: list, reader, importer, indexers, 
     steps["hash"] = {"ok": True, **info}
     lap("hash")
 
-    # 4. every segment on both providers
+    # 4. every segment on Usenet (two providers count as one, nntp_stat.Checker)
     for label, fn in present((("secondary", stat_secondary), ("primary", stat_primary))):
         try:
             # the primary already counted this very NZB before the import: not asked again

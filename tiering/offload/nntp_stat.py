@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import collections
 import gzip
+import logging
 import os
 import re
 import socket
@@ -30,6 +31,8 @@ import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+
+log = logging.getLogger("tiering.offload")
 
 BACKOFF_S = 1.0  # first retry waits this long, then double
 _sleep = time.sleep
@@ -444,8 +447,8 @@ def iter_nzb_ids(path: str):
                 el.clear()
 
 
-def check_ids(ids, pool: NntpPool) -> dict:
-    """STAT every id. Returns {total, missing, missing_ids[:100]}."""
+def check_ids(ids, pool: NntpPool, keep: int | None = 100) -> dict:
+    """STAT every id. Returns {total, missing, missing_ids[:keep]}."""
     cfg = pool.cfg
     total = missing = 0
     missing_ids: list[str] = []
@@ -461,7 +464,7 @@ def check_ids(ids, pool: NntpPool) -> dict:
             for mid, ok in zip(batch, res):
                 if not ok:
                     missing += 1
-                    if len(missing_ids) < 100:
+                    if keep is None or len(missing_ids) < keep:
                         missing_ids.append(mid)
 
     ex = ThreadPoolExecutor(max_workers=max(1, cfg.conns))
@@ -497,18 +500,39 @@ def check_nzb(nzb_path: str, provider_cfg: ProviderCfg, pool: NntpPool | None = 
 
 
 class Checker:
-    """Callable ``checker(nzb_path) -> dict`` that keeps its connections open."""
+    """Callable ``checker(nzb_path) -> dict`` that keeps its connections open. Several providers
+    count as one: an article is missing only when every one of them says so."""
 
-    def __init__(self, cfg: ProviderCfg):
-        self.pool = NntpPool(cfg)
-        self.cfg = cfg
+    def __init__(self, cfg: ProviderCfg, *more: ProviderCfg):
+        self.cfg, self.cfgs = cfg, (cfg, *more)
+        self.pools = [NntpPool(c) for c in self.cfgs]
 
     def __call__(self, nzb_path: str) -> dict:
-        return check_nzb(nzb_path, self.cfg, self.pool)
+        return self.check_ids(iter_nzb_ids(nzb_path))
 
     def check_ids(self, ids) -> dict:
-        """STAT these message-ids (a fresh look, used to confirm a loss)."""
-        return check_ids(iter(ids), self.pool)
+        """STAT these message-ids; each provider is asked only for what the ones before it lack."""
+        left, total, failed = list(ids), None, None
+        for pool in self.pools:
+            try:
+                r = check_ids(iter(left), pool, keep=None)
+            except NntpUnavailable as e:
+                failed = failed or e
+                if len(self.pools) > 1:
+                    log.warning("provider %d of %d could not be asked: %s", self.pools.index(pool) + 1,
+                                len(self.pools), e.kind)
+                continue
+            total = r["total"] if total is None else total
+            left = r["missing_ids"]
+            if not left:
+                break
+        if total is None:
+            raise failed
+        if left and failed:
+            # the one that did not answer may have them: "busy" is every caller's "cannot tell"
+            raise NntpUnavailable("busy", f"another provider: {failed.kind}")
+        return {"total": total, "missing": len(left), "missing_ids": left[:100]}
 
     def close(self):
-        self.pool.close()
+        for pool in self.pools:
+            pool.close()
