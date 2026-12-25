@@ -1028,3 +1028,57 @@ def test_a_dead_torrent_keeps_no_player_waiting(silent, monkeypatch):
     threading.Timer(2, look).start()
     r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
     assert r.ok and hook.have is not None and seen[0] == seen[1] and not rd.asked(TPATH)
+
+
+class Places(World):
+    """Usenet reads wait on `up` (then answer right); the torrent reads at once.
+    The first read of every chunk in `until` by the torrent sets `up`. `log`: every read in the
+    order it ended, (path, chunk)."""
+
+    def __init__(self, *a, until=(), **kw):
+        super().__init__(*a, **kw)
+        self.up, self.until, self.log, self.by_torrent = threading.Event(), set(until), [], False
+
+    def read_range(self, remote_path, offset, length):
+        k = (offset - self.head) // CS
+        if remote_path != TPATH:
+            self.up.wait(10)  # a failing test ends here; the 60 s of a real provider is not waited
+        out = super().read_range(remote_path, offset, length)
+        with self.lock:
+            self.log.append((remote_path, k))
+            if remote_path == TPATH and self.until <= {j for p, j in self.log if p == TPATH}:
+                self.by_torrent = True
+                self.up.set()
+        return out
+
+
+@pytest.fixture
+def places(tmp_path, monkeypatch):
+    monkeypatch.setattr(ops, "TORRENT_LATE_S", 0.2)
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "2")
+    env = Env(tmp_path, size=100 * MIB)
+    assert env.offload().ok
+    head = st.get(env.db, ID)["head_len"]
+    rd = Places(env.data, 0, 0, Hook(), polls=0)
+    rd.head = head
+    yield env, head, rd
+    rd.up.set()  # the hung fetch threads end
+
+
+def _wants(*offs, waiting):
+    """The newest wanted offset as tierfs sends it: each viewer's once, in order, then one of the `waiting`
+    viewers' again and again (a read that waits repeats its want every 2 s; here 20 ms)."""
+    q, t0 = list(offs), time.monotonic()
+    return lambda: q.pop(0) if q else waiting[int((time.monotonic() - t0) / 0.02) % len(waiting)]
+
+
+@pytest.mark.parametrize("wants, until", [((3, 10), {3, 10}),  # two viewers
+                                          ((3, 10), {10}),  # the one behind has left: the other still gets it
+                                          ((3, 10, 6, 9), {6, 9, 10})])  # both jump at once
+def test_viewers_in_a_hung_usenet_all_get_the_torrent(places, wants, until):
+    """A read that waits repeats its want, so the newest want goes round between the viewers."""
+    env, head, rd = places
+    rd.until = until
+    r = env.promote(rd, torrent=rd.hook, urgent=lambda: True, want=_wants(*(head + k * CS for k in wants), waiting=[head + k * CS for k in sorted(until)]))
+    assert r.ok and env.read_lib() == env.data
+    assert rd.by_torrent  # every chunk came from the torrent while every Usenet read still hung
