@@ -734,3 +734,102 @@ def test_progress_baseline_is_taken_after_the_seam_listing(tmp_path, monkeypatch
     n, rate, dt = int(m[1]), float(m[2]), int(m[3])
     # the 2 seam chunks were listed before the baseline: only the fetched ones count as throughput
     assert abs(rate * dt - (n - 2) * CS / 1e6) < 0.1 * dt
+
+
+# ---- a provider that does not answer while a viewer waits
+
+class Silent(World):
+    """Usenet reads wait on `up` (then answer right); the torrent reads at once. `release`: the first
+    torrent read sets `up`."""
+
+    def __init__(self, *a, release=False, **kw):
+        super().__init__(*a, **kw)
+        self.up, self.release = threading.Event(), release
+
+    def read_range(self, remote_path, offset, length):
+        if remote_path == TPATH and self.release:
+            self.up.set()
+        if remote_path != TPATH:
+            self.up.wait(60)
+        return super().read_range(remote_path, offset, length)
+
+
+@pytest.fixture
+def silent(tmp_path, monkeypatch):
+    monkeypatch.setattr(ops, "TORRENT_LATE_S", 0.2)
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "2")
+    env = Env(tmp_path, size=60 * MIB)
+    assert env.offload().ok
+    head = st.get(env.db, ID)["head_len"]
+    hook = Hook()
+    rd = Silent(env.data, 0, 0, hook, polls=0)
+    yield env, head, hook, rd
+    rd.up.set()  # the hung fetch threads end
+
+
+def test_a_silent_provider_with_a_viewer_is_bridged_by_the_torrent(silent, caplog):
+    env, head, hook, rd = silent
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
+    assert r.ok and r.state == "whole" and env.read_lib() == env.data
+    assert len(set(rd.asked(TPATH))) >= 3
+    assert "has not come for" in caplog.text and "gone from every copy" not in caplog.text
+
+
+def test_an_outage_nobody_watches_never_starts_the_torrent(silent):
+    env, head, hook, rd = silent
+    threading.Timer(1.5, rd.up.set).start()
+    r = env.promote(rd, torrent=hook, urgent=lambda: False)
+    assert r.ok and hook.have is None and rd.asked(TPATH) == []
+
+
+def test_wrong_bytes_beside_a_silent_provider_drop_the_torrent_only(silent, caplog):
+    env, head, hook, rd = silent
+    rd.bad, rd.release = True, True
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
+    assert r.ok and env.read_lib() == env.data
+    assert caplog.text.count("it is not read again") == 1 and len(rd.asked(TPATH)) <= 1
+
+
+def test_not_yet_beside_a_silent_provider_does_not_drop_the_torrent(silent, caplog):
+    env, head, hook, rd = silent
+    rd.polls = 3
+    threading.Timer(1.5, rd.up.set).start()
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
+    assert r.ok and env.read_lib() == env.data
+    assert "it is not read again" not in caplog.text
+
+
+def test_a_held_rebuild_gives_way_to_a_torrent_that_has_the_stretch(tmp_path):
+    import shutil
+    from tiering.offload import livestitch as ls
+    from tiering.offload.tests.test_livestitch import FakeRescue
+
+    class Holds(FakeRescue):
+        gave = 0
+
+        def holding(self):
+            return self.taken is not None and not self.err
+
+        def give_way(self):
+            self.gave += 1
+            self.err = True
+
+        def finished(self):
+            return super().finished() if self.err else set()  # it holds: nothing is built
+
+        def abandon(self):
+            shutil.rmtree(ls.work_dir(self.stub, ID), ignore_errors=True)
+            return super().abandon()
+
+    env, head, lo, hi, hook, rd = world(tmp_path, eta=10_000.0)
+    rd.hi = lo + CS
+    fake = Holds()
+    orig = fake.take
+
+    def take(idx, rest=False, more=()):
+        hook.eta_s = 0.0  # the torrent has it now
+        return orig(idx, rest, more)
+    fake.take = take
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo, rescue=fake)
+    assert r.ok and r.state == "whole" and fake.gave >= 1 and fake.abandoned
+    assert env.read_lib() == env.data

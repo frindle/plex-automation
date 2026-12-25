@@ -828,6 +828,28 @@ class Rescue:
         with self._cv:
             return sorted(self.start + i * self.cs for j in self._jobs for i in j["dead"])
 
+    _sitting = _give = False  # in a hold; told to end it with its error (both under _cv)
+
+    def holding(self) -> bool:
+        with self._cv:
+            return self._sitting
+
+    def give_way(self) -> None:
+        """The torrent copy has the stretch: a hold ends now with the error it holds with. Nothing while it works."""
+        with self._cv:
+            self._give = self._sitting
+            self._cv.notify_all()
+
+    def _sit(self, pause, e) -> None:
+        with self._cv:
+            self._sitting = True
+            self._cv.wait_for(lambda: self._stop.is_set() or self._give, pause)
+            self._sitting = False
+        if self._stop.is_set():
+            raise _Stopped() from None
+        if self._give:
+            raise e
+
     def idle(self, s) -> None:
         with self._cv:
             self._cv.wait(s)
@@ -1155,7 +1177,7 @@ class Rescue:
                             "later picks again", self.id[:8], type(e).__name__, str(e)[:200])
                 return
             log.warning("live stitch of %s gave up: %s: %s", self.id[:8], type(e).__name__, e)
-            if self._on_error is not None:
+            if self._on_error is not None and not self._give:  # handed over, not failed: no alert
                 try:
                     self._on_error(e)
                 except Exception as e2:  # noqa: BLE001  # a lost alert never hides the failure
@@ -1618,8 +1640,7 @@ class Rescue:
             log.warning("live stitch of %s: the stretch at %d failed (%s); again in %.0f s",
                         self.id[:8], job["A"], why, RETRY_PAUSES[tries - 1],
                         exc_info=e if tries == 1 else None)  # the first try's traceback: a bug shows its line
-            if self._stop.wait(RETRY_PAUSES[tries - 1]):
-                raise _Stopped() from None
+            self._sit(RETRY_PAUSES[tries - 1], e)
             return
         if self._src is None and not self._src_remote:
             # the pick itself failed (an indexer, an import, or no release is left): the releases tried
@@ -1661,8 +1682,7 @@ class Rescue:
                     self.id[:8], job["A"], why, pause)
         if n == 1:  # the viewer is stuck from the first hold on, not minutes into it
             self.held(why)
-        if self._stop.wait(pause):
-            raise _Stopped() from None
+        self._sit(pause, e)
 
     def held(self, why):
         """the alert that a viewer is held (on_hold); never raises into who tells it"""

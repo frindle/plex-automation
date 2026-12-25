@@ -1880,3 +1880,56 @@ def test_a_rotation_reads_only_the_unread_end_of_the_old_event_file(tmp_path):
     os.rename(tmp_path / "other", f"{ev}.1")
     ev.write_text(line("d"))
     assert [e["id"] for e in sc.scan()] == ["c", "a", "b", "x", "d"]
+
+
+def test_the_hourly_torrent_search_runs_beside_the_pass_and_never_twice(w, monkeypatch):
+    import threading
+    rn = runner
+    gate, dbs, calls = threading.Event(), [], []
+    monkeypatch.setattr(rn.torrent, "load_cfg", lambda: object())
+    monkeypatch.setattr(rn.torrent, "janitor", lambda db, cfg: [])
+
+    class Conn:
+        closed = False
+
+        def close(self):
+            self.closed = True
+    conn = Conn()
+    monkeypatch.setattr(w.runner, "_open", lambda: conn)
+
+    def scan(db, cfg):
+        dbs.append(db)
+        calls.append(1)
+        gate.wait(10)
+        return {}
+    monkeypatch.setattr(rn.torrent, "scan", scan)
+    r = w.runner
+    r._torrent_janitor(None, 10_000.0)  # returns while the scan blocks
+    for _ in range(500):
+        if calls:
+            break
+        time.sleep(0.01)
+    assert dbs == [conn]
+    r._torrent_janitor(None, 20_000.0)  # an hour on, still running: no second one
+    assert len(calls) == 1
+    gate.set()
+    r._torrent_scan_t.join(5)
+    assert conn.closed
+    r._torrent_janitor(None, 30_000.0)
+    r._torrent_scan_t.join(5)
+    assert len(calls) == 2
+
+
+def test_a_failing_torrent_search_is_asked_again_and_the_janitor_still_runs(w, monkeypatch, caplog):
+    rn = runner
+    ran = []
+    monkeypatch.setattr(rn.torrent, "load_cfg", lambda: object())
+    monkeypatch.setattr(rn.torrent, "janitor", lambda db, cfg: ran.append(1) or [])
+    monkeypatch.setattr(w.runner, "_open", lambda: type("C", (), {"close": lambda s: None})())
+
+    def boom(db, cfg):
+        raise RuntimeError("secret detail")
+    monkeypatch.setattr(rn.torrent, "scan", boom)
+    w.runner._torrent_janitor(None, 10_000.0)
+    w.runner._torrent_scan_t.join(5)
+    assert ran and "torrent scan: RuntimeError" in caplog.text and "secret detail" not in caplog.text

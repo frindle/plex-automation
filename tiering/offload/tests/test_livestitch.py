@@ -3473,3 +3473,48 @@ def test_a_retry_over_written_pieces_keeps_their_cut(stub, monkeypatch):
 def test_a_widened_stretch_does_not_inherit_the_ramp_start(stub, monkeypatch):
     # the viewer moved before the widened plan: it has its own ramp_at, not the first job's
     assert _ramp_ats(stub, [6 * KIB], monkeypatch, join_b=7 * KIB) == [(7 * KIB, 6 * KIB), (9 * KIB, 5 * KIB + 100)]
+
+
+def _hold_in_thread(r, job, e):
+    """runs _machine (a hold) on a thread; returns (thread, errors it ended with) once it sits"""
+    import threading
+    import time
+    got = []
+
+    def hold():
+        try:
+            r._machine(job, e)
+        except BaseException as x:  # noqa: BLE001
+            got.append(x)
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    until = time.time() + 5
+    while not r.holding() and time.time() < until:
+        time.sleep(0.01)
+    assert r.holding()
+    return t, got
+
+
+def test_a_hold_told_to_give_way_ends_with_its_error_and_outside_a_hold_does_nothing(stub, monkeypatch):
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (30.0,))
+    r = _rescue(stub, [])
+    job = {"state": "planning", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
+    r._jobs = [job]
+    r.give_way()  # not in a hold: nothing
+    assert not r.holding() and not r._give
+    e = ls._NoGpu("no GPU encoder opens")
+    t, got = _hold_in_thread(r, job, e)
+    r.give_way()
+    t.join(5)
+    assert got == [e] and not r.holding()
+
+
+def test_close_ends_a_hold_at_once_without_an_error(stub, monkeypatch):
+    monkeypatch.setattr(ls, "HOLD_PAUSES", (30.0,))
+    r = _rescue(stub, [])
+    job = {"state": "planning", "need": set(), "A": 0, "B": 1, "undo": [], "seq": 0}
+    r._jobs = [job]
+    t, got = _hold_in_thread(r, job, ls._NoGpu("x"))
+    r.close()
+    t.join(5)
+    assert not t.is_alive() and r.error() is None and [type(x) for x in got] == [ls._Stopped]

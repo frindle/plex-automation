@@ -3239,17 +3239,35 @@ class Runner:
 
     def _torrent_janitor(self, db, now):
         """Hourly: remove torrents this runner started once their seeding meets the tracker's
-        rule (torrent.janitor never removes one sooner, so no hit-and-run)."""
+        rule (torrent.janitor never removes one sooner, so no hit-and-run); and start a small search for torrent copies."""
         if not self.cfg.apply or now < getattr(self, "_torrent_janitor_at", 0.0):
             return
         self._torrent_janitor_at = now + 3600.0
         try:
             cfg = torrent.load_cfg()
             if cfg is not None:
+                t = getattr(self, "_torrent_scan_t", None)
+                if not self.stop.is_set() and (t is None or not t.is_alive()):
+                    # not _spawn: join() would hold a stop for minutes; scan stores each row as it is answered
+                    self._torrent_scan_t = threading.Thread(target=self._torrent_scan, args=(cfg,), name="torrent-scan", daemon=True)
+                    self._torrent_scan_t.start()
                 for id in torrent.janitor(db, cfg):
                     log.info("%s: torrent seeded to the rule; removed from Deluge", id)
         except Exception as e:  # noqa: BLE001
             log.warning("torrent janitor: %s", type(e).__name__)
+
+    def _torrent_scan(self, cfg):
+        """Looks for torrent copies of a few offloaded rows (metadata only), on its own thread and connection."""
+        try:
+            db = self._open()
+            try:
+                found = [id for id, title in torrent.scan(db, cfg).items() if title]
+            finally:
+                db.close()
+            if found:
+                log.info("torrent copies found for %s", ", ".join(found))
+        except Exception as e:  # noqa: BLE001  # the next hour asks again
+            log.warning("torrent scan: %s", type(e).__name__)
 
     def _reconcile(self, db, rows, now):
         self._arr_imports(db, rows, now)
