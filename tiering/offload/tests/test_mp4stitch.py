@@ -878,6 +878,10 @@ def test_a_qsvenc_gop_takes_an_irregular_order_and_fits_each_frame_at_its_own_qp
     q = {int(r): int(x) for r, _t, x, _s in seen[-1][0]}
     assert q[3] > q[1]  # two b frames of one mini-GOP, each at its own QP: no QP shared by a type
     assert checked == [(list("IPBbbPB"), (ranks, 2))]
+    for why, kind in (("the encode's SPS holds back 1 frames, the order needs 2", st.OrigRefuse), ("access unit 1 is a B picture", st.ToolError)):
+        monkeypatch.setattr(m4, "_gpu_aus_why", lambda *a: why)
+        with pytest.raises(kind, match=why):  # an SPS says the same on every try: not a fault to wait an hour on
+            m4._encode_gop(S, 0)
     S.qsv = None
     with pytest.raises(st.ToolError, match="Quick Sync cannot make"):
         m4._encode_gop(S, 0)

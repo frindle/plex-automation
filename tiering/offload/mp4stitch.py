@@ -1493,8 +1493,8 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 aus = _radl_fix([(aus[0][0], aus[1][1], aus[1][2])] + aus[2:], [rank[i] for i in D], lead)
             if pas == 0 and gpu:  # no CPU decode to read the order back: the pictures' kinds
                 why = _gpu_aus_why(aus, codec, [ty[rank[i]] for i in D], *(([rank[i] for i in D], qsv[1]) if qsv else ()))
-                if why:
-                    raise sx.ToolError(why)
+                if why:  # what the SPS says follows from the original's order alone: every try and every release ends the same
+                    raise (sx.OrigRefuse if "the encode's SPS" in why else sx.ToolError)(why)
             elif pas == 0:
                 seq = _display_seq(es, aus)
                 if len(seq) != pre + n or [rank[D[j - pre]] if 0 <= j - pre < n else -1 for j in seq[pre:]] != list(range(n)):

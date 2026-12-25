@@ -185,6 +185,18 @@ static void fill(mfxFrameSurface1 *s, const unsigned char *f) {
     }
 }
 
+/* GopRefDist for the longest B run and the deepest reorder. The runtime's SPS reorder depth must reach ours (see the top):
+ * without a pyramid it writes 1, with one the bit length of GopRefDist - 1 (HEVC) or its ceil(log2) (AVC); GopRefDist
+ * 2^(reorder-1) + 2 gives reorder in both */
+static int ref_dist(int bf, int reorder, int hevc) {
+    int dist = bf + 1, pyr = reorder >= 2;
+    if (pyr && dist < (1 << (reorder - 1)) + 2) dist = (1 << (reorder - 1)) + 2;
+    if (reorder && dist < 2) dist = 2;
+    if (pyr && !hevc && dist > 8) dist = 8; /* AVC above 8: the runtime drops the pyramid and writes 1. Our types and order
+                                             * carry a longer run; HEVC writes 3 there, and fails on a run past its distance */
+    return dist;
+}
+
 #ifndef QSVENC_NO_MAIN  /* the unit test includes this file for the fitting logic above */
 #define DEC_POOL 16  /* the decoder's own DPB and reorder surfaces (HEVC up to 16), on top of the pictures the list holds */
 #define NAL_CAP ((size_t)1 << 30)  /* decoded pictures held at once (from their first to their last use in the list): past 1 GiB exit 3, the caller uses src= */
@@ -345,11 +357,7 @@ int main(int argc, char **argv) {
             if (last[p] >= 0) { nxt[p] = head[last[p]]; head[last[p]] = p; }
     }
 
-    /* the runtime's SPS reorder depth must reach ours (see the top): without a pyramid it writes 1, with one the
-     * bit length of GopRefDist - 1 (HEVC) or its ceil(log2) (AVC); GopRefDist 2^(reorder-1) + 2 gives reorder in both */
-    int dist = bf + 1, pyr = reorder >= 2;
-    if (pyr && dist < (1 << (reorder - 1)) + 2) dist = (1 << (reorder - 1)) + 2;
-    if (reorder && dist < 2) dist = 2;
+    int pyr = reorder >= 2, dist = ref_dist(bf, reorder, hevc);
     mfxExtCodingOption co = {.Header = {MFX_EXTBUFF_CODING_OPTION, sizeof co}, .PicTimingSEI = MFX_CODINGOPTION_OFF,
                              .AUDelimiter = MFX_CODINGOPTION_OFF, .VuiNalHrdParameters = MFX_CODINGOPTION_OFF};
     mfxExtCodingOption2 co2 = {.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof co2}, .BRefType = pyr ? MFX_B_REF_PYRAMID : MFX_B_REF_OFF,

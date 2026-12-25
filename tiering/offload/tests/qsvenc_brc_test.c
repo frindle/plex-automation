@@ -48,6 +48,9 @@ int main(void) {
     Fr s = {.budget = 30000, .qp = 26};
     drive(&s, &fin);
     CHECK(s.small <= 1 && !s.over && s.size <= 30000);
+    /* AVC with a pyramid never asks for more than 8 (the runtime then writes a reorder depth of 1); HEVC needs its whole run */
+    CHECK(ref_dist(3, 2, 0) == 4 && ref_dist(7, 2, 0) == 8 && ref_dist(8, 2, 0) == 8 && ref_dist(16, 3, 0) == 8);
+    CHECK(ref_dist(16, 1, 0) == 17 && ref_dist(0, 0, 0) == 1 && ref_dist(1, 2, 0) == 4 && ref_dist(15, 2, 1) == 16);
     printf("ok\n");
     return 0;
 }
