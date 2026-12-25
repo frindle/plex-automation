@@ -3972,23 +3972,26 @@ def test_a_cue_pair_with_no_time_between_is_refused(tmp_path, monkeypatch):
         st.plan(SimpleNamespace(orig=str(p), at=100, to=900), {}, str(tmp_path))
 
 
-@pytest.mark.parametrize("ours, donors, out", [
-    ("OrigRefuse", "Refuse", "Refuse"),  # the donor is at fault too: another one may do, so the rebuild goes on
-    ("OrigRefuse", None, "OrigRefuse"),
-    ("ToolError", "Refuse", "ToolError"),  # a read that failed is tried again; it says nothing against the donor
+@pytest.mark.parametrize("ours, early, turn, out", [
+    ("OrigRefuse", "Refuse", True, "Refuse"),  # the donor is at fault too: another one may do, so the rebuild goes on
+    ("Refuse", "ToolError", True, "ToolError"),  # one failed read of the donor behind both: tried again, not struck
+    ("OrigRefuse", None, True, "OrigRefuse"),
+    ("OrigRefuse", "Refuse", False, "OrigRefuse"),  # no donor can help: found before the early step's own turn
 ])
-def test_a_plans_early_step_is_waited_for_and_its_refusal_goes_before_a_fault_of_the_original(monkeypatch, tmp_path, ours, donors, out):
-    done, err = [], lambda k, who: getattr(st, k)(who)
+def test_a_plan_fails_as_if_its_steps_ran_in_turn(monkeypatch, tmp_path, ours, early, turn, out):
+    done = []
 
-    def early(n):
+    def step(n):
         time.sleep(0.05)
         done.append(n)
-        if donors:
-            raise err(donors, "donor")
+        if early:
+            raise getattr(st, early)("early")
 
-    def _plan(a, rep, work, beside):
-        assert beside(early, 1) is not None
-        raise err(ours, "ours")
+    def _plan(a, rep, work, beside, due):
+        f = beside(step, 1)
+        if turn:
+            due.append(f)
+        raise getattr(st, ours)("ours")
     monkeypatch.setattr(st, "_plan", _plan)
     (tmp_path / "o.mkv").write_bytes(b"\x1a\x45\xdf\xa3" + bytes(28))
     with pytest.raises((st.Refuse, st.ToolError)) as e:

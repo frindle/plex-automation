@@ -6426,18 +6426,19 @@ def plan(a, rep, work):
         return mp4stitch.plan(a, rep, work)
     if avistitch.is_avi(a.orig):
         return avistitch.plan(a, rep, work)
-    early = []  # steps that only wait for ffmpegs of their own, run beside the rest: a viewer waits for this plan
+    due = []  # the steps started early whose own turn has come: their failure goes before that of any later step
     try:
         with ThreadPoolExecutor(2) as ex:
-            return _plan(a, rep, work, lambda *f: early.append(ex.submit(*f)) or early[-1])
-    except OrigRefuse:  # ends the rebuild for good: a refusal of this donor goes first, as when the steps ran in turn
-        for f in early:
+            return _plan(a, rep, work, ex.submit, due)
+    except Exception:
+        for f in due:
             f.result()
         raise
 
 
-def _plan(a, rep, work, beside):
-    """plan() for a Matroska original. beside(f, *args) starts f in a thread and returns its future."""
+def _plan(a, rep, work, beside, due):
+    """plan() for a Matroska original. beside(f, *args) starts f in a thread and returns its future: a step that only
+    waits for ffmpegs of its own runs beside the rest, since a viewer waits. due: see plan()."""
     orig = open_layout(a.orig)
     sc = orig.scale
     tk = lambda s: round(s * NS / sc)  # noqa: E731
@@ -6722,6 +6723,7 @@ def _plan(a, rep, work, beside):
     v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
              range=ovs.get("color_range"), hdr=hdr, x264=[], x265=[], preset=getattr(a, "video_preset", None))
+    due.append(fit)
     if mp2:
         from . import mpeg2
         v["m2"] = dict(mpeg2.stretch(orig, vcues, vtn, A, after_v, target), o=mpeg2.seq_header(vt["private"]))

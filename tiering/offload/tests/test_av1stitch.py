@@ -481,7 +481,7 @@ def test_frames_given_diff_uv_delta_decode_to_the_same_picture(av1_ffmpeg, tmp_p
 
 
 @pytest.mark.parametrize("case", list(CASES))
-def test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release(av1_ffmpeg, tmp_path, case):
+def test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release(av1_ffmpeg, tmp_path, monkeypatch, case):
     enc, donor_kind, args, by = CASES[case]
     orig, donor, out = str(tmp_path / "orig.mkv"), str(tmp_path / "donor.mkv"), str(tmp_path / "out")
     _ff(*SRC, *enc, "-c:a", "ac3", "-b:a", "96k", orig)
@@ -492,7 +492,11 @@ def test_a_dead_stretch_of_an_av1_file_is_rebuilt_from_another_release(av1_ffmpe
         assert st.av1_seq_fields(st.split_obus(_video(orig)[0][4:])[0][2])["separate_uv_delta_q"] == 1
     _ff(*SRC, *DONORS[donor_kind], "-c:a", "ac3", "-b:a", "128k", donor)
     assert st.rebuild_blockers(orig) is None
+    fit, cmd, seen = st.donor_fit, st.video_cmd, []  # donor_fit runs beside the plan's other steps: its answer must reach the encode
+    monkeypatch.setattr(st, "donor_fit", lambda *a, **k: {**fit(*a, **k), "mark": 1})
+    monkeypatch.setattr(st, "video_cmd", lambda v, *a, **k: seen.append(v.get("mark")) or cmd(v, *a, **k))
     code = st.main(["--orig", orig, "--repl", donor, "--t0", str(T0), "--len", str(LEN), "--out", out, *args])
+    assert 1 in seen
     rep = json.load(open(out + "/report.json"))
     assert (code, rep["result"]) == (0, "ok"), rep
     stitched, A, B, ck = out + "/stitched.mkv", rep["A"], rep["B"], rep["checks"]
