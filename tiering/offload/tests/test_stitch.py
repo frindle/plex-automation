@@ -3972,6 +3972,30 @@ def test_a_cue_pair_with_no_time_between_is_refused(tmp_path, monkeypatch):
         st.plan(SimpleNamespace(orig=str(p), at=100, to=900), {}, str(tmp_path))
 
 
+@pytest.mark.parametrize("ours, donors, out", [
+    ("OrigRefuse", "Refuse", "Refuse"),  # the donor is at fault too: another one may do, so the rebuild goes on
+    ("OrigRefuse", None, "OrigRefuse"),
+    ("ToolError", "Refuse", "ToolError"),  # a read that failed is tried again; it says nothing against the donor
+])
+def test_a_plans_early_step_is_waited_for_and_its_refusal_goes_before_a_fault_of_the_original(monkeypatch, tmp_path, ours, donors, out):
+    done, err = [], lambda k, who: getattr(st, k)(who)
+
+    def early(n):
+        time.sleep(0.05)
+        done.append(n)
+        if donors:
+            raise err(donors, "donor")
+
+    def _plan(a, rep, work, beside):
+        assert beside(early, 1) is not None
+        raise err(ours, "ours")
+    monkeypatch.setattr(st, "_plan", _plan)
+    (tmp_path / "o.mkv").write_bytes(b"\x1a\x45\xdf\xa3" + bytes(28))
+    with pytest.raises((st.Refuse, st.ToolError)) as e:
+        st.plan(SimpleNamespace(orig=str(tmp_path / "o.mkv")), {}, str(tmp_path))
+    assert type(e.value) is getattr(st, out) and done == [1]
+
+
 def test_find_offset_places_the_originals_windows_by_pre_and_post(monkeypatch):
     seen = []
 

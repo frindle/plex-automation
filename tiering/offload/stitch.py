@@ -1532,7 +1532,7 @@ def _sar(st):
 
 
 def side_by_side(*fs):
-    """the results of calls that each wait for an ffmpeg of their own (ours and the donor's picture): a viewer waits"""
+    """the results of calls that each wait for an ffmpeg or a file of their own (ours and the donor's picture): a viewer waits"""
     with ThreadPoolExecutor(len(fs)) as ex:
         return [x.result() for x in [ex.submit(f) for f in fs]]
 
@@ -6426,6 +6426,18 @@ def plan(a, rep, work):
         return mp4stitch.plan(a, rep, work)
     if avistitch.is_avi(a.orig):
         return avistitch.plan(a, rep, work)
+    early = []  # steps that only wait for ffmpegs of their own, run beside the rest: a viewer waits for this plan
+    try:
+        with ThreadPoolExecutor(2) as ex:
+            return _plan(a, rep, work, lambda *f: early.append(ex.submit(*f)) or early[-1])
+    except OrigRefuse:  # ends the rebuild for good: a refusal of this donor goes first, as when the steps ran in turn
+        for f in early:
+            f.result()
+        raise
+
+
+def _plan(a, rep, work, beside):
+    """plan() for a Matroska original. beside(f, *args) starts f in a thread and returns its future."""
     orig = open_layout(a.orig)
     sc = orig.scale
     tk = lambda s: round(s * NS / sc)  # noqa: E731
@@ -6486,6 +6498,8 @@ def plan(a, rep, work):
         laps[name] = round(t_lap[-1] - t_lap[-2], 1)
         log.info("plan lap %s %.1f s", name, laps[name])
     lap("layout")
+    tail = min(20.0, secs(orig.duration) - cB - 1.0) if orig.duration else 0.0
+    find = beside(find_offset, src, a.repl, cA, cB, tail, rep) if a.repl and a.synth_shift is None else None
     ostreams = ffprobe_json(src, "-show_streams").get("streams", [])
     lap("probe_orig")
     okind = {1: "video", 2: "audio", 17: "subtitle"}
@@ -6544,8 +6558,7 @@ def plan(a, rep, work):
     lap("donor_layout")
 
     # ---- align
-    tail = min(20.0, secs(orig.duration) - cB - 1.0) if orig.duration else 0.0
-    off = find_offset(src, repl, cA, cB, tail, rep)
+    off = find.result() if find else find_offset(src, repl, cA, cB, tail, rep)
     lap("audio_offset")
     voff, vmargin = video_align(src, repl, cA - 0.5, off)
     lap("video_align")
@@ -6554,6 +6567,9 @@ def plan(a, rep, work):
     if voff is None or abs(voff - off) > 0.25:
         rep.setdefault("warnings", []).append("video alignment unusable; using the audio offset for video")
         voff = off
+    rvs = [s for s in rstreams if s.get("codec_type") == "video"]
+    rv = rvs[0] if rvs else {}
+    fit = beside(donor_fit, src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep)
     # off and voff pair the files' times as ffmpeg's -ss counts them, from each file's start; the original's own (block)
     # times run its start later, so a seek into the donor for one of them takes it off (lab 2891, 2896: 84 ms)
     so = _mkv_start(orig)
@@ -6585,8 +6601,8 @@ def plan(a, rep, work):
     strat = {t["number"]: {"track": t["number"], "type": okind.get(t["type"], t["type"]), "codec": t["codec"],
                            "lang": t["lang"], "strategy": "none", "loses": [], "notes": []} for t in otr}
     copy_pk = {}
-    ohash = window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True) if rm else {}
-    rhash = window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True) if rm else {}
+    ohash, rhash = side_by_side(lambda: window_packets(orig, cA - HASH_WINDOW_S, cA, hashed=True),
+                                lambda: window_packets(rm, cA - HASH_WINDOW_S + off - 3, cA + off + 3, hashed=True)) if rm else ({}, {})
     lap("hashes")
     rmap, toffs, rframes = {}, {}, {}
     raud = [x for x in rstreams if x.get("codec_type") == "audio"]
@@ -6706,18 +6722,10 @@ def plan(a, rep, work):
     v = dict(enc=enc, w=vt["w"], h=vt["h"], fps=fps, pix_fmt=ovs.get("pix_fmt", "yuv420p"),
              primaries=ovs.get("color_primaries"), trc=ovs.get("color_transfer"), space=ovs.get("color_space"),
              range=ovs.get("color_range"), hdr=hdr, x264=[], x265=[], preset=getattr(a, "video_preset", None))
-    rvs = [s for s in rstreams if s.get("codec_type") == "video"]
-    rv = rvs[0] if rvs else {}
-    v.update(donor_fit(src, repl, cA, voff, (vt["w"], vt["h"]), ovs, rv, rep))
-    lap("donor_fit")
     if mp2:
         from . import mpeg2
         v["m2"] = dict(mpeg2.stretch(orig, vcues, vtn, A, after_v, target), o=mpeg2.seq_header(vt["private"]))
         strat[vtn]["notes"].append("MPEG-2 field flags carried on from before the gap (top_field_first, repeat_first_field, progressive_frame)")
-    if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer") and not (
-            rep.get("donor") or {}).get("tonemap"):
-        rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
-            rv.get("color_transfer"), ovs.get("color_transfer")))
     if enc == "h264_qsv":  # Quick Sync has no field coding: an interlaced original's stretch is faked (fake_il_sps)
         v["fake_il"] = fake_il_order(h264_sps_info(next((n for n in pv["nals"] if n and n[0] & 0x1F == 7), b"\0\0\0\0")),
                                      ovs.get("field_order"))
@@ -7138,6 +7146,12 @@ def plan(a, rep, work):
             unmatched.append({"track": n, "codec": t["codec"], "lang": t["lang"], "why": [str(e)[:200]]})
     rep["unmatched"] = unmatched
     lap("audio")
+    v.update(fit.result())
+    lap("donor_fit")
+    if ovs.get("color_transfer") and rv.get("color_transfer") != ovs.get("color_transfer") and not (
+            rep.get("donor") or {}).get("tonemap"):
+        rep.setdefault("warnings", []).append("replacement transfer %s differs from the original's %s" % (
+            rv.get("color_transfer"), ovs.get("color_transfer")))
     xpatch = []  # (a further video track's picture at B, its BLA byte patches)
     vts = [x for x in otr if x["type"] == 1]
     if len(vts) > 1 and long_gap:
