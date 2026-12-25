@@ -1,4 +1,5 @@
 """mp4stitch: frame types and coded order, access-unit split, filler, the y4m relay. Pure Python, no ffmpeg."""
+import contextlib
 import io
 import os
 import threading
@@ -1074,15 +1075,12 @@ def test_a_picture_1_to_5_bytes_short_of_its_slot_is_closed_in_its_slice():
     assert st.h264_pad(_h264_b_slice(0), 3, st.h264_sps_info(sps), pps, {}, {0}) is None  # CAVLC has no zero words
 
 
-def test_a_gop_whose_pictures_all_miss_their_slots_by_a_few_bytes_fits_at_once(tmp_path, monkeypatch):
+def _fixed_gop(tmp_path, monkeypatch, ranks, slots, es):
+    """a GOP whose every encode gives the pictures es, shown at ranks, for slots of these sizes"""
     sps, pps = _h264_sets(1)
-    b = [_h264_b_slice(1, junk=b"\x11" * (20 + i)) for i in range(5)]
-    ranks = [0, 6, 1, 2, 3, 4, 5]
-    ids = {"sps": 1, "pps": 20}
-    ours = [len(m4.sx.set_ids(m4.AVC, m4.sx.length_prefixed([x], 4), 4, ids)) for x in b]
-    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=[400, 300] + [x + 1 + i for i, x in enumerate(ours)], timescale=24000)
-    S = SimpleNamespace(ivs=[{"s": 0, "e": 7}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
-                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 32, "h": 32}, orig_ps=_h264_sets(0), pid=ids, share_x=[],
+    lay = SimpleNamespace(cts=[r * 1000 for r in ranks], syncset={0}, sizes=slots, timescale=24000)
+    S = SimpleNamespace(ivs=[{"s": 0, "e": len(ranks)}], orig=lay, vt={"codec": m4.AVC}, lock=threading.Lock(), qp_seed={}, clk=0, voff=0, fr_r=24,
+                        vfr=False, work=str(tmp_path), v={"pix_fmt": "yuv420p", "w": 32, "h": 32}, orig_ps=_h264_sets(0), pid={"sps": 1, "pps": 20}, share_x=[],
                         keep_ps=b"", gpu=True, qsv=(5, 1))
     monkeypatch.setattr(m4, "REFINE_PASSES", 0)
     monkeypatch.setattr(m4, "_dec_cmd", lambda S, ss, n, fps, pad, raw: raw)
@@ -1093,10 +1091,22 @@ def test_a_gop_whose_pictures_all_miss_their_slots_by_a_few_bytes_fits_at_once(t
 
     def run_one(enc, err):
         with open(enc[1], "wb") as f:
-            f.write(b"".join(b"\0\0\0\1" + x for x in [sps, pps, idr, _h264_b_slice(1, junk=b"\x11" * 100)] + b))
+            f.write(b"".join(b"\0\0\0\1" + x for x in [sps, pps, idr] + es))
     monkeypatch.setattr(m4, "_run_one", run_one)
+    return S
+
+
+def _in_ours(x):
+    """a picture's bytes under our sets' ids"""
+    return len(m4.sx.set_ids(m4.AVC, m4.sx.length_prefixed([x], 4), 4, {"sps": 1, "pps": 20}))
+
+
+def test_a_gop_whose_pictures_all_miss_their_slots_by_a_few_bytes_fits_at_once(tmp_path, monkeypatch):
+    b = [_h264_b_slice(1, junk=b"\x11" * (20 + i)) for i in range(5)]
+    slots = [400, 300] + [_in_ours(x) + 1 + i for i, x in enumerate(b)]
+    S = _fixed_gop(tmp_path, monkeypatch, [0, 6, 1, 2, 3, 4, 5], slots, [_h264_b_slice(1, junk=b"\x11" * 100)] + b)
     out, rep = m4._encode_gop(S, 0)
-    assert [len(x) for x in out] == lay.sizes and rep["passes"] == 1 and rep["skipped"] == rep["frozen"] == 0
+    assert [len(x) for x in out] == slots and rep["passes"] == 1 and rep["skipped"] == rep["frozen"] == 0
     first = [x for x in m4.sx.split_nals(out[0], 4) if x[0] & 0x1F == 8]
     have = st.ps_ids(m4.AVC, first)[2]
     assert 20 in have and 1 < len(have) < 5 and 0 not in have  # ours and the copies, none with the original's id
@@ -1106,6 +1116,24 @@ def test_a_gop_whose_pictures_all_miss_their_slots_by_a_few_bytes_fits_at_once(t
         r.ue()
         r.ue()
         assert len(nals) == 1 and r.ue() in have
+
+
+@pytest.mark.parametrize("more", range(0, 41))
+def test_a_small_gap_never_costs_the_gop_its_first_picture(tmp_path, monkeypatch, more):
+    # the copy of our PPS that closes the b's gap has to fit the first picture's slot: where it does not, the b is skipped and the GOP is kept
+    es = [_h264_b_slice(1, junk=b"\x11" * n) for n in (100, 60, 30)]
+    slots = [2000, 300, 200, _in_ours(es[2]) + 1]
+    S = _fixed_gop(tmp_path, monkeypatch, [0, 3, 1, 2], slots, es)
+    raw = []
+    monkeypatch.setattr(m4, "_close_gap", lambda body, slot, *a: raw.append((slot, len(body))) or body)
+    with contextlib.suppress(m4.sx.ToolError):
+        m4._encode_gop(S, 0)
+    monkeypatch.undo()
+    first = min(n for slot, n in raw if slot == 2000)  # the first picture's bytes without copies
+    slots[0] = first + m4.FILL_MIN[m4.AVC] + more
+    out, rep = m4._encode_gop(_fixed_gop(tmp_path, monkeypatch, [0, 3, 1, 2], slots, es), 0)
+    assert [len(x) for x in out] == slots and rep["frozen"] == 0
+    assert rep["skipped"] == (more == 0) or 0 < more < 20  # no room at all, room for sure; between them the copy's own length decides
 
 
 def _two_gop_state(tmp_path, gap=0):

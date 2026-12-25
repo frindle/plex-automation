@@ -545,7 +545,7 @@ class _GpuGaveUp(Exception):
 _DEVICE = re.compile(r"(?i)device failed|no capable device|OpenEncodeSession|out of memory|cannot allocate|"
                      r"temporarily unavailable|no such device|device or resource busy|too many (?:open )?(?:encode )?sessions")
 _BAD_DATA = re.compile(r"(?i)invalid data found|error while decoding|moov atom not found|truncated|corrupt|"
-                       r"still bigger than their slots")  # the last: every encode of these pictures ends the same
+                       r"frames still bigger than their slots")  # the last: every encode of these pictures ends the same
 
 
 def _blame(e) -> str:

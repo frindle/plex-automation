@@ -1531,7 +1531,13 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 return body
 
             def closed(j, body):  # shortcut: AVC only; HEVC needs its own way to a byte more or less, when a GOP is seen to fail on a gap
-                return _close_gap(body, slot[j], sent, used, taken if j else None) if codec == AVC else body
+                if codec != AVC:
+                    return body
+                # a new copy of our PPS goes in the first sample: only where that has room for it (its length, an id and a QP some bytes
+                # longer), or a higher QP can still make some; else this one is skipped or frozen, which costs less than the GOP
+                new = 8 + max((len(x) for x in sent if x[0] & 0x1F == 8), default=0)
+                full = raw0 + sum(4 + len(x) for _q, x in used.values()) + new > slot[0] - FILL_MIN[codec]
+                return _close_gap(body, slot[j], sent, used, None if j == 0 or full and (qp[rank[D[0]]] >= 51 or pas + 1 >= MAX_PASSES) else taken)
 
             def settle():  # the samples' sizes once the small gaps are closed; the PPS copies that took go in the first sample
                 if codec == AVC:
@@ -1549,6 +1555,7 @@ def _encode_gop(S, g, shared=None, side=JOBS):
                 return body if len(body) == slot[j] or len(body) <= slot[j] - FILL_MIN[codec] else b""
 
             pay = [sample(j, ps, nals) for j, (ps, nals, _p) in enumerate(aus)]
+            raw0 = len(pay[0])
             for j in range(n):
                 if rank[D[j]] in dropped:  # nothing refers to a plain b: its slot holds a skipped picture instead
                     pay[j] = skipped(j)
