@@ -2999,6 +2999,22 @@ def test_own_meta_takes_the_last_rpu_and_sei_before_the_gap(tmp_path):
         m.f.close()
 
 
+def test_own_note_is_the_encoders_text_note_of_the_last_key_frame_before_the_gap(tmp_path):
+    au = lambda *n: st.length_prefixed(list(n), 4)  # noqa: E731
+    text = bytes(range(16)) + b"x265 (build 199)"
+    note = bytes([39 << 1, 1, 5, len(text)]) + text + b"\x80"
+    mdcv = bytes([39 << 1, 1, 137, 24]) + bytes([1] * 24) + b"\x80"
+    for name, nals, want in (("a.mkv", (mdcv, note, SLICE), au(note)), ("b.mkv", (mdcv, SLICE), b"")):
+        p = str(tmp_path / name)
+        seg0, rel = make_mkv(p, tracks_body=_dv_track(1, "V_MPEGH/ISO/HEVC", 8, 1) + _track(2, 2, "A_EAC3", ch=6), vdata=au(*nals))
+        m = st.MkvLayout(p)
+        try:
+            assert st.own_note(m, m.vcues(), 1, seg0 + rel[2], 4) == want
+            assert st.own_note(m, m.vcues(), 1, 0, 4) == b""  # nothing before the gap to read
+        finally:
+            m.f.close()
+
+
 def test_every_rebuilt_picture_gets_the_rpu_last_and_the_sei_before_its_slices():
     au = st.length_prefixed([bytes([32 << 1, 1]) + b"vps", SLICE, bytes([1 << 1, 1]) + b"more"], 4)
     out = st.add_meta(au, 4, [HDRP, RPU])

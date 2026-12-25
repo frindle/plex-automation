@@ -7249,6 +7249,8 @@ def plan(a, rep, work):
             else:
                 keep_ps = b""
             ps_est = sum(len(x) + nal_len for x in ours["nals"])
+        if hevc and enc != "libx265" and (note := own_note(orig, vcues, vtn, A, nal_len)) not in keep_ps:
+            keep_ps += note  # rebuilt key frames carry the same side data as the original's
         ps_est += len(keep_ps)
         if not long_gap:
             nb = balance_aux(ivs, aux_by, kidx, N, ps_est, pid, fb=fb)
@@ -7685,6 +7687,17 @@ def own_has_cc(orig, vcues, vtn, A, nal_len, hevc, back=4):
             if tr == vtn and any(is_a53(m) for x in split_nals(d, nal_len) for m in sei_msgs(x, hevc)):
                 return True
     return False
+
+
+def own_note(orig, vcues, vtn, A, nal_len):
+    """the encoder's text note (user data, SEI message 5) of the last HEVC key frame before A, length-prefixed; b"" without one"""
+    pos = [p for _t, p in vcues if p < A][-1:]
+    for _p, _e, _ts, blocks in orig.clusters(pos[0], A, strict=False) if pos else ():
+        for tr, _t, key, d, _du in blocks:
+            if tr == vtn and key:
+                ms = [m for x in split_nals(d, nal_len) for m in sei_msgs(x, True) if m[0] == 5]
+                return length_prefixed([sei_nal(ms, b"\x4e\x01")], nal_len) if ms else b""
+    return b""
 
 
 def donor_cc(m, want, hevc):
