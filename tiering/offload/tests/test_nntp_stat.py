@@ -265,3 +265,71 @@ def test_no_provider_answers(nzb, two):
     with pytest.raises(ns.NntpUnavailable) as e:
         c(nzb)
     assert e.value.kind == "network"
+
+
+def test_a_provider_that_failed_is_left_alone_for_a_while(nzb, two):
+    """No new login for every file; asked again when the time is over, and trusted again once it answers."""
+    c, a, b = two(IDS, IDS)
+    a.refuse_auth = True
+    assert c(nzb)["missing"] == 0
+    n = a.connections
+    assert c(nzb)["missing"] == 0 and a.connections == n
+    a.refuse_auth = False
+    assert c(nzb)["missing"] == 0 and a.stats == 0
+    ((pool, (_, err)),) = c.down.items()
+    c.down[pool] = (0.0, err)
+    assert c(nzb)["missing"] == 0 and a.stats == 53 and not c.down
+
+
+@pytest.mark.parametrize("how,kind", [("refuse_auth", "auth"), ("quota", "quota")])
+@pytest.mark.parametrize("dead", [0, 1])
+def test_a_dead_provider_is_named_behind_cannot_tell(nzb, two, dead, how, kind):
+    c, *srv = two(*((IDS, IDS[:40]) if dead == 0 else (IDS[:40], IDS)))
+    setattr(srv[dead], how, True)
+    for _ in range(2):  # the second time from memory
+        with pytest.raises(ns.NntpUnavailable) as e:
+            c(nzb)
+        assert (e.value.kind, e.value.cause) == ("busy", kind)
+    from tiering.offload import qualify
+    gone: dict = {}
+    assert qualify.stat_status(nzb, [("primary", c)], gone) == "unchecked"
+    assert qualify.stat_detail(nzb, [("primary", c)], gone)["primary"]["status"] == "unchecked"
+    assert gone == {}  # the pool is asked on: one of its providers works
+
+
+def test_the_pool_is_called_dead_only_when_every_provider_is(nzb, two):
+    c, a, b = two(IDS, IDS)
+    a.refuse_auth = b.refuse_auth = True
+    with pytest.raises(ns.NntpUnavailable) as e:
+        c(nzb)
+    assert e.value.kind == "auth" and not c.down
+    b.close()  # this one may be back in a minute
+    with pytest.raises(ns.NntpUnavailable) as e:
+        c(nzb)
+    assert e.value.kind == "network" and not c.down
+    a.refuse_auth = False
+    assert c(nzb)["missing"] == 0  # asked again at once: nobody else had answered
+
+
+def test_a_provider_that_fails_halfway_makes_nothing_missing(nzb, two, monkeypatch):
+    c, a, b = two(IDS[:40], IDS)
+    real = ns._Conn._line
+
+    def line(self):
+        if self.cfg.port == b.port and b.stats > 5:
+            raise ns.NntpUnavailable("quota", "used up now")
+        return real(self)
+    monkeypatch.setattr(ns._Conn, "_line", line)
+    with pytest.raises(ns.NntpUnavailable) as e:
+        c(nzb)
+    assert (e.value.kind, e.value.cause) == ("busy", "quota") and b.stats > 5
+
+
+def test_silent_names_the_providers_that_do_not_answer(two):
+    c, a, b = two(IDS, [])
+    assert c.silent() == {}
+    b.quota = True
+    assert c.silent() == {2: "quota"}
+    c, a, b = two(IDS, [])
+    a.close()
+    assert c.silent() == {1: "network"}

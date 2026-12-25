@@ -37,6 +37,7 @@ WHAT = {  # the push says only this: no title, path, host or id goes to a third 
     'l_gone_mass': 'many library files are missing at once',
     'l_superseded_mass': 'many library files are missing at once',
     'weekly_failed': 'the nightly file check has not worked for days',
+    'provider_silent': 'a Usenet account does not work',
     'redownload_stalled': 'a lost file could not be downloaded again',
     'lost_no_way_back': 'a lost file has no way back',
     'lost_recover_blocked': 'a lost file cannot be put back in its place',

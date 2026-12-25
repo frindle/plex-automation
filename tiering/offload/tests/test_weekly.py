@@ -56,7 +56,8 @@ class Env:
                                      report_path=self.report, state=self.state, **kw)
         finally:
             p.close()
-            s.close()
+            if s is not None:
+                s.close()
 
     def text(self):
         return open(self.report).read()
@@ -270,5 +271,32 @@ def test_on_trouble_is_quiet_on_a_clean_run_and_when_busy(tmp_path, monkeypatch)
         assert heard == []
         for c in held:
             ns.give(e.prim.cfg(), c, ok=False, priority=True)
+    finally:
+        e.close()
+
+
+def test_a_dead_second_provider_is_reported_and_holds_nothing_up(tmp_path):
+    """Its quota is used up and Alpha needs it: no loss, no hold on the night's demotes, but it is said, and
+    Alpha does not stay first in line for ever."""
+    e = Env(tmp_path, ["Alpha", "Bravo"], alts=["Alpha", "Bravo"])
+    pool = ns.Checker(e.prim.cfg(), e.sec.cfg())
+    e.checkers = lambda: (pool, None)
+    e.prim.ids.discard(ids_for("Alpha")[0])
+    e.sec.quota = True
+    a, b = sorted(e.state.rows)
+    try:
+        for night in range(weekly.UNANSWERED_NIGHTS):
+            heard, info = [], {}
+            assert "last_check_ts" not in e.state.rows[a]
+            assert e.run(on_trouble=heard.append, summary=info) == [] and heard == []
+            assert info["silent"] == {2: "quota"} and info["provider_trouble"] is False
+            assert "- Usenet provider 2 does not answer (quota)" in e.text()
+            assert e.state.rows[b]["last_check_ts"] == DAY15
+        assert e.state.rows[a]["last_check_ts"] == DAY15
+        e.sec.quota = False
+        pool.down.clear()
+        info = {}
+        e.run(summary=info)
+        assert info["silent"] == {} and "Files OK: 2." in e.text()
     finally:
         e.close()

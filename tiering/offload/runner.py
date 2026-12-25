@@ -1413,6 +1413,7 @@ class Runner:
         self.follow_mu = threading.Lock()
         self.weekly_last = 0.0
         self.weekly_running = False
+        self.silent_last: set = set()  # the Usenet providers that did not answer at the last nightly check
         self.weekly_trouble = None  # "" = the running check found nothing yet; a reason = it did; None = it cannot say
         self.weekly_tried = False
         self.weekly_retry_at = 0.0
@@ -1834,6 +1835,8 @@ class Runner:
             if summary.get("finished") is False:
                 log.warning("nightly check stopped at its time budget; %d rows go first tomorrow",
                             len(summary.get("unreached") or []))
+            if "silent" in summary:
+                self._silent_providers(summary["silent"])
             log.info("nightly check done; whole-file remote reads in the last %d h: %s",
                      int(bgreads.WINDOW_S // 3600), self.reads.used())
             # own thread: an import that hangs must not keep weekly_running up (demotes wait on it)
@@ -1843,6 +1846,15 @@ class Runner:
             self.weekly_retry_at = self.clock() + WEEKLY_RETRY  # demotes stay blocked meanwhile
         finally:
             self.weekly_running = False
+
+    def _silent_providers(self, silent):
+        """A refused login or a used-up quota needs a person at once; no answer only on a second night."""
+        for n, kind in silent.items():
+            if kind in ("auth", "quota") or n in self.silent_last:
+                self._alert("provider_silent", "-", provider=n, reason=kind)
+        self.silent_last = set(silent)
+        if not silent:
+            needs.solved(self, "provider")
 
     # ---- the check on a play-screen open
 

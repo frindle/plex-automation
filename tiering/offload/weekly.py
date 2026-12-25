@@ -288,6 +288,8 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
                     r["no_answer"] = True
                     if e.kind == "busy":  # no slot free: cannot tell, not a failed check and no streak
                         r["unchecked"].append(f"{label}_busy")
+                        if e.cause:  # one of several providers is down: may last, so not first in line for good
+                            r["refused"].add(label)
                         continue
                     trouble = True
                     found("a provider could not be asked")
@@ -525,6 +527,12 @@ def run_weekly(db, *, stat_primary, stat_secondary, indexers, report_path: str,
             raise_alert(row, f"no complete STAT check in over {STALE_DAYS} days")
 
     trouble = trouble or bool(dead)
+    # a provider nobody needed tonight, or one the others stood in for, fails without a trace otherwise
+    if only is None and not (stop is not None and stop()):
+        silent = getattr(stat_primary, "silent", dict)()
+        alerts += [f"Usenet provider {n} does not answer ({kind})" for n, kind in silent.items()]
+        if summary is not None:
+            summary["silent"] = silent
     if summary is not None:
         summary.update(finished=not stopped, unreached=[r["id"] for r in unreached],
                        provider_trouble=trouble, lost=list(lost_rows), share=len(todo))

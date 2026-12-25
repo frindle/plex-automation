@@ -35,11 +35,16 @@ from dataclasses import dataclass
 log = logging.getLogger("tiering.offload")
 
 BACKOFF_S = 1.0  # first retry waits this long, then double
+DOWN_S = 120.0  # one of several providers that failed is asked again after this long
+SOFT = ("auth", "quota")  # a provider that cannot be asked at all
 _sleep = time.sleep
 
 
 class NntpUnavailable(Exception):
-    """The provider could not be asked. kind: auth, quota, network or protocol."""
+    """The provider could not be asked. kind: auth, quota, network, protocol, or busy: cannot tell now (no
+    connection free, or another provider that did not answer may have the article; `cause` is then its kind)."""
+
+    cause = ""
 
     def __init__(self, kind: str, detail: str = ""):
         super().__init__(f"{kind}: {detail}" if detail else kind)
@@ -506,32 +511,54 @@ class Checker:
     def __init__(self, cfg: ProviderCfg, *more: ProviderCfg):
         self.cfg, self.cfgs = cfg, (cfg, *more)
         self.pools = [NntpPool(c) for c in self.cfgs]
+        self.down: dict = {}  # pool -> (asked again from then on, its error): no new login for every file
 
     def __call__(self, nzb_path: str) -> dict:
         return self.check_ids(iter_nzb_ids(nzb_path))
 
     def check_ids(self, ids) -> dict:
         """STAT these message-ids; each provider is asked only for what the ones before it lack."""
-        left, total, failed = list(ids), None, None
-        for pool in self.pools:
+        left, total, failed, new = list(ids), None, [], {}
+        for n, pool in enumerate(self.pools, 1):
+            until, err = self.down.get(pool, (0.0, None))
+            if err is not None and time.monotonic() < until:
+                failed.append(err)
+                continue
             try:
                 r = check_ids(iter(left), pool, keep=None)
             except NntpUnavailable as e:
-                failed = failed or e
-                if len(self.pools) > 1:
-                    log.warning("provider %d of %d could not be asked: %s", self.pools.index(pool) + 1,
-                                len(self.pools), e.kind)
+                failed.append(e)
+                if len(self.pools) > 1 and e.kind != "busy":
+                    new[pool] = (time.monotonic() + DOWN_S, e)
+                    log.warning("provider %d of %d could not be asked: %s", n, len(self.pools), e.kind)
                 continue
+            self.down.pop(pool, None)
             total = r["total"] if total is None else total
             left = r["missing_ids"]
             if not left:
                 break
         if total is None:
-            raise failed
+            # a refused login or a used-up quota lasts, and callers stop asking for the night: said only
+            # when it is so for every provider
+            raise next((e for e in failed if e.kind not in SOFT), failed[0]).with_traceback(None)
+        self.down.update(new)  # left alone for a while only when another one answers
         if left and failed:
             # the one that did not answer may have them: "busy" is every caller's "cannot tell"
-            raise NntpUnavailable("busy", f"another provider: {failed.kind}")
+            e = NntpUnavailable("busy", f"another provider: {failed[0].kind}")
+            e.cause = next((x.kind for x in failed if x.kind != "busy"), "")
+            raise e
         return {"total": total, "missing": len(left), "missing_ids": left[:100]}
+
+    def silent(self) -> dict:
+        """Ask every provider one thing: {its number: why} of those that do not answer."""
+        out = {}
+        for n, pool in enumerate(self.pools, 1):
+            try:
+                check_ids(iter(["are-you-there@localhost"]), pool)
+            except NntpUnavailable as e:
+                if e.kind != "busy":
+                    out[n] = e.kind
+        return out
 
     def close(self):
         for pool in self.pools:

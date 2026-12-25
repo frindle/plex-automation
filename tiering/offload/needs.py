@@ -46,6 +46,9 @@ STOPPED = {
     "l_superseded_mass": _DISK,
     "weekly_failed": ("weekly", "The nightly check has not worked for days",
                       "No file is moved off the library disk until it works again. The log says why it fails."),
+    "provider_silent": ("provider", "A Usenet account does not work",
+                        "It refuses the login, its quota is used up, or it has not answered for two nights. Files "
+                        "only it can complete cannot be read until it works again. Check the account at the provider."),
     "redownload_stalled": ("lost", None, _LOST + "it was searched for several times and no download came. "
                                          "Search for it by hand in Radarr or Sonarr."),
     "lost_no_way_back": ("lost", None, _LOST + "its cloud copy is broken and no good replacement was found. "

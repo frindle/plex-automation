@@ -69,7 +69,7 @@ from .newznab import (BadRelease, GrabBudgetSpent, IndexersUnavailable, ItemFail
                       read_archived, title_matches, edition_of, english_kept, language_tags)
 from .newznab import (_after_title, _clean as _nz_clean, _DATE, fold, base_title, episode_nzb, episode_span,
                       pack_matches)
-from .nntp_stat import NntpUnavailable, ProviderCfg, iter_nzb_ids
+from .nntp_stat import SOFT as _SOFT, NntpUnavailable, ProviderCfg, iter_nzb_ids
 from .usenet_read import CannotTell, UsenetFile
 from . import par2 as par2_mod
 from . import probe as probe_mod
@@ -372,9 +372,6 @@ def _search_packs(indexers, ident: dict):
                    for r in rels)
     return indexers.search(title=base_title(ident["title"] or ""), imdb_id=ident["imdb_id"],
                            tvdb_id=ident["tvdb_id"], season=ident["season"], enough=enough)
-
-
-_SOFT = ("auth", "quota")  # a provider that cannot be asked at all
 
 
 def stat_status(path: str, providers, dead: dict | None = None) -> str:

@@ -145,12 +145,25 @@ def test_a_dead_mount_opens_an_item_and_closes_it_when_the_mount_answers(w, tmp_
 @pytest.mark.parametrize("kind,key", [
     ("mass_loss", "mass_loss"), ("l_gone_mass", "missing"), ("l_superseded_mass", "missing"), ("redownload_stalled", "lost:a"),
     ("lost_no_way_back", "lost:a"), ("lost_recover_blocked", "lost:a"), ("lost_file", "lost:a"), ("l_shuffle", "link:a"),
-    ("arr_detached_stuck", "link:a"), ("local_file_damaged", "damaged:a"), ("weekly_failed", "weekly")])
+    ("arr_detached_stuck", "link:a"), ("local_file_damaged", "damaged:a"), ("weekly_failed", "weekly"),
+    ("provider_silent", "provider")])
 def test_a_kind_after_which_the_code_waits_for_a_person_carries_an_item(w, kind, key):
     w.runner._alert(kind, "a", reason="r")
     (it,) = items(w)
     assert it["kind"] == kind and it["reason"] == "r" and it["needs_you"]["key"] == key and it["needs_you"]["actions"] == ["leave"]
     assert it["needs_you"]["title"] and len(it["needs_you"]["text"]) < 600
+
+
+def test_a_usenet_account_that_does_not_work_opens_one_item_and_closes_it(w):
+    r = w.runner
+    r._silent_providers({1: "network"})
+    assert alerts(w) == []  # an outage of a minute needs nobody
+    r._silent_providers({1: "network"})
+    r._silent_providers({2: "quota"})
+    assert [(a["kind"], a["provider"], a["reason"], a["needs_you"]["key"]) for a in items(w)] == [
+        ("provider_silent", 1, "network", "provider"), ("provider_silent", 2, "quota", "provider")]
+    r._silent_providers({})
+    assert alerts(w)[-1]["needs_you"] == {"key": "provider", "close": True, "outcome": "It cleared by itself."}
 
 
 def test_the_same_kinds_carry_none_while_the_code_goes_on(w):
