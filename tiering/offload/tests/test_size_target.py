@@ -1,5 +1,5 @@
-"""Soft size target of a replacement: our size + 5 GB. It only changes the ORDER of the candidates and of
-the stored backups, nothing is dropped for its size."""
+"""Soft size target of a replacement: our size + 5 GB. It changes the ORDER of the candidates and of
+the stored backups; only a file that is whole, so still plays, never takes a release over it."""
 import os
 import sys
 
@@ -106,6 +106,32 @@ def test_an_unchecked_stored_pick_under_the_limit_is_not_passed_over_for_a_bigge
         for p, n in (("plan.nzb", 80 * GB), ("fit.nzb", 19 * GB))]})
     res = w.sub.choose(w.db, w.row, w.deps)
     assert not res["ok"] and res["unchecked"] and w.scored == [] and w.importer.calls == []
+
+
+def _sized(gb):
+    """A listing's NZB of `gb` GB, as media_bytes counts it."""
+    return (f'<nzb><file subject="a.mkv"><segments><segment bytes="{gb * GB}" number="1">u{gb}@t</segment>'
+            '</segments></file></nzb>').encode()
+
+
+@pytest.mark.parametrize("state,gb,ok", [("whole", 80, False), ("whole", 19, True), ("offloaded", 80, True)])
+@pytest.mark.parametrize("apply", [True, False])
+def test_a_file_that_still_plays_never_takes_a_release_over_the_limit(tmp_path, monkeypatch, state, gb, ok, apply):
+    w = over_world(tmp_path, monkeypatch, found=None)  # the stored 80 GB one, and a search
+    w.row = {**w.row, "state": state}
+    w.stat[_sized(gb)] = "ok"
+    w.deps.probe = lambda head: {}  # live it is always set; the same cut here, only the size decides
+    for f in ("same_cut", "class_kept"):
+        monkeypatch.setattr(w.sub, f, lambda *a, **k: None)
+
+    def score(row, indexers, own, stop_at=1, verify=None, fit=None):
+        no = fit.accept(None, _sized(gb)) if fit and fit.accept else None
+        return {"candidate": None if no else {"title": "New", "nzb": _sized(gb), "resolution": 2160}, "note": no}
+    w.deps.score, w.deps.fit = score, lambda accept=None: q.Fit(accept=accept)
+    w.deps.ids_of = lambda raw: frozenset({"u"}) if raw.startswith(b"<") else frozenset(raw.decode().split(","))
+    res = w.sub.choose(w.db, w.row, w.deps, apply=apply)
+    assert res["ok"] is ok, res
+    assert ok or (w.sub.OVER_LIMIT in res["reason"] and w.importer.calls == [])
 
 
 @pytest.mark.parametrize("stat", ["ok", "missing"])

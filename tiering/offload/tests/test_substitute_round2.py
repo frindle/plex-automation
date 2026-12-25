@@ -470,6 +470,19 @@ def test_undo_of_a_promoted_local_swap_keeps_the_substitute_file(tmp_path, monke
     assert not os.path.lexists(w.held) and OLD not in w.sub.undo_all(w.db)
 
 
+@pytest.mark.parametrize("sha,queued", [("hybrid", True), ("original", False)])
+def test_undo_puts_a_rebuilt_file_back_on_its_follow_up(tmp_path, monkeypatch, sha, queued):
+    w = local_world(tmp_path, monkeypatch)
+    w.st.log_event(w.db, OLD, "stitched", {"was": "original"})
+    with w.db:
+        w.db.execute("UPDATE files SET sha256=? WHERE id=?", (sha, OLD))
+    w.row = w.st.get(w.db, OLD)
+    assert w.sub.substitute_release(w.db, w.row, w.deps).ok
+    assert w.sub.undo_substitute(w.db, TS.new_row(w)["id"], w.deps).ok
+    pend = w.st.kv_get(w.db, "stitched_pending", {}) or {}
+    assert (pend.get(OLD) or {}).get("was") == ("original" if queued else None)
+
+
 def test_a_second_undo_swaps_the_promoted_file_back(tmp_path, monkeypatch):
     w = local_world(tmp_path, monkeypatch)
     assert w.sub.substitute_release(w.db, w.row, w.deps).ok

@@ -547,13 +547,17 @@ def _nzb_name(raw) -> str | None:
     return m.group(1).decode("utf-8", "replace").strip() if m else None
 
 
+OVER_LIMIT = "over the size limit, and our file still plays"
+
+
 def choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None) -> dict:
     """`_choose`, except that a background replace nobody waits for (it sets `plex_idle` and is no page open;
     a live rebuild and a swap for a viewer keep the backup order and speed) tries a stored backup over
-    the size limit only after the live search found nothing, the smallest first."""
+    the size limit only after the live search found nothing, the smallest first. A file that is whole plays,
+    so nothing over the limit is ever taken for it (`accept` in `_choose`)."""
     late = [] if d.plex_idle is not None and not d.page_open and not only and qualify.size_limit(row) else None
     res = _choose(db, row, d, apply, avoid, only, late)
-    for _, p in sorted(late or ()):
+    for _, p in sorted(late or ()) if row.get("state") != "whole" else ():
         if res["ok"] or res.get("unchecked"):
             break  # a provider that did not answer ends the try: a release under the limit may still be good
         was, res = res, _choose(db, row, d, apply, avoid, only=p)
@@ -594,6 +598,9 @@ def _choose(db, row, d: Deps, apply=True, avoid=frozenset(), only=None, late=Non
     def accept(rel, raw):
         """Import the candidate and probe its first bytes beside our own: None, or why not.
         A dry run imports nothing, so it cannot probe: its pick is unproven."""
+        if local and not only and not d.donor and (limit := qualify.size_limit(row)) \
+                and (bk.media_bytes(raw) or 0) > limit:
+            return OVER_LIMIT
         if not apply:
             return None
         title = (rel.title if rel is not None else row.get("release_name")) or "release"
@@ -1710,6 +1717,11 @@ def _undo_complete(db, rec, d: Deps) -> str | None:
             pass
     st.log_event(db, old_id, "substitute_undone", {"substitute": nid})
     st.log_event(db, nid, "substitute_undone", {"restored": old_id})
+    # a file with a rebuilt stretch goes back on the follow-up the swap ended (exact repair, plex-sps.list)
+    was = next((e["detail"].get("was") for e in reversed(st.events(db, old_id)) if e["kind"] == "stitched"), None)
+    if was and (st.get(db, old_id) or {}).get("sha256") != was:
+        st.kv_update(db, "stitched_pending",
+                     lambda cur: {**(cur or {}), str(old_id): {"was": was, "since": time.time()}}, {})
     _del(db, UNDO_KEY, nid)
     _del(db, PLEX_KEY, nid)
     _del(db, ARR_KEY, nid)
