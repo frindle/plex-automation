@@ -342,6 +342,17 @@ def test_an_original_of_an_odd_size_keeps_the_scaling():
     assert st.fit_11((97, 80, 0, 0), (96, 82, 0, 0), t) is None
 
 
+def test_our_picture_and_the_donors_are_read_side_by_side(tools, monkeypatch):
+    # a viewer waits for the plan: each pair of reads must overlap (one after the other breaks the barrier)
+    gate = threading.Barrier(2, timeout=5)
+    pic = {"o": frames(1, t0=596.5), "r": frames(1, t0=598.0)}
+    monkeypatch.setattr(st, "active_area", lambda path, s, d, w, h, keys=True, vi=0: (
+        gate.wait(), (1920, 1080 if path == "o" or not keys else 800, 0, 0))[1])  # the keyframes disagree: every frame is read too
+    monkeypatch.setattr(st, "grey_frames", lambda path, s, d, vf="", vi=0: (gate.wait(), pic[path])[1])
+    assert st.donor_fit("o", "r", 600.0, 1.5, (1920, 1080), OURS, {"width": 1920, "height": 1088}, {})
+    assert st.video_align("o", "r", 599.5, 1.5)[0] == pytest.approx(1.5, abs=0.05)
+
+
 def _near_size_tools(tools, monkeypatch, ours, donor, scaled, grey=None):
     tools["grey"].update(o=frames(1, t0=596.5), r=frames(1, t0=598.0))
     t = lambda b, off: [(597.0 + off + i / 24, b) for i in range(5)]  # noqa: E731  the donor's times are ours plus voff

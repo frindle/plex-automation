@@ -1531,6 +1531,12 @@ def _sar(st):
         return 1.0
 
 
+def side_by_side(*fs):
+    """the results of calls that each wait for an ffmpeg of their own (ours and the donor's picture): a viewer waits"""
+    with ThreadPoolExecutor(len(fs)) as ex:
+        return [x.result() for x in [ex.submit(f) for f in fs]]
+
+
 def active_area(path, start, dur, w, h, keys=True, vi=0):
     """(w, h, x, y) of the picture inside its black bars, from cropdetect over the keyframes (every frame
     with keys=False) in [start, start+dur): the largest area any of them shows (a dark scene alone looks
@@ -1688,18 +1694,20 @@ def donor_fit(src, repl, cA, voff, osz, ovs, rv, rep, vo=0, vr=0):
         raise Refuse("its picture size cannot be read")
     t0 = max(0.0, cA - 0.5 - DONOR_AREA_S)
     span = cA - 0.5 - t0
-    oa, ra = active_area(src, t0, span, *osz, vi=vo), active_area(repl, t0 + voff, span, *rsz, vi=vr)
+    areas = lambda keys: side_by_side(lambda: active_area(src, t0, span, *osz, keys=keys, vi=vo),  # noqa: E731
+                                      lambda: active_area(repl, t0 + voff, span, *rsz, keys=keys, vi=vr))
+    oa, ra = areas(True)
     if cut_to(oa, _sar(ovs), ra, _sar(rv)) != ra:
         # two encodes' keyframes are different frames, and a dark one looks barred: read every frame of both
-        oa, ra = active_area(src, t0, span, *osz, keys=False, vi=vo), active_area(repl, t0 + voff, span, *rsz, keys=False, vi=vr)
+        oa, ra = areas(False)
     ra0, ra = ra, cut_to(oa, _sar(ovs), ra, _sar(rv))
     # the proof compares the two active pictures; a tonemap runs on a small copy, enough for 32x18 grey
     crop = lambda a, sz: "crop=%d:%d:%d:%d" % a if a[:2] != tuple(sz) else ""  # noqa: E731
 
     def proof(oa, ra):
         rvf = ",".join(x for x in (crop(ra, rsz), tone and "scale=64:36:flags=area," + tone) if x)
-        return framing_cost(grey_frames(src, cA - 3.5, 3.0, crop(oa, osz), vo),
-                            grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf, vr), voff)
+        return framing_cost(*side_by_side(lambda: grey_frames(src, cA - 3.5, 3.0, crop(oa, osz), vo),
+                                          lambda: grey_frames(repl, cA - 3.5 + voff - 0.2, 3.4, rvf, vr)), voff)
     cost, boxed = proof(oa, ra), False
     if ra != ra0 and (cost is None or cost > DONOR_FRAME_MAX):
         # less picture than ours (ours IMAX, theirs scope): when it is the middle of ours it goes inside ours
@@ -3857,8 +3865,8 @@ def donor_level(src, oi, repl, ri, och, dch, cA, cB, off, dur=None, notes=None, 
 
 def video_align(po, pr, t_end, off, wlen=3.0, search=0.3):
     """video offset just before original time t_end, refined from the audio offset `off`"""
-    o = grey_frames(po, t_end - wlen, wlen)
-    r = grey_frames(pr, t_end - wlen + off - search - 0.1, wlen + 2 * search + 0.2)
+    o, r = side_by_side(lambda: grey_frames(po, t_end - wlen, wlen),
+                        lambda: grey_frames(pr, t_end - wlen + off - search - 0.1, wlen + 2 * search + 0.2))
     return frame_shift(o, r, off, search)
 
 
