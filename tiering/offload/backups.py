@@ -44,7 +44,7 @@ GRABS_PER_FILE = 2
 SEARCHES_PER_FILE = 4
 DEFAULT_DAY = (10, 30)  # the indexer client's default grab and search budgets per indexer
 FILL_RETRY_S = 3 * 86400.0  # a row searched is not searched again for this long, found or not
-PROVE_FILES = 3  # proofs per night: each one import and about 10 MiB read, no indexer call
+PROVE_FILES = 15  # proofs per night, so about 500 rows get one in a month: each one import and about 10 MiB read, no indexer call
 PROVE_RETRY_S = 7 * 86400.0
 SPOT_LEN = 1 << 20
 

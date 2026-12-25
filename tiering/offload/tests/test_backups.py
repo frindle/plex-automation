@@ -124,6 +124,7 @@ def test_a_failed_proof_moves_the_entry_down_or_out_and_never_blocks_a_rebuild(t
 def test_a_row_whose_proof_cannot_be_answered_does_not_hold_the_front_every_night(tmp_path, monkeypatch):
     w = TS.world(tmp_path, monkeypatch)
     from offload import backups as bk
+    monkeypatch.setattr(bk, "PROVE_FILES", 3)
     ids = [w.row["id"]] + [f"bbbbbbbbbbbbbbb{n}" for n in range(bk.PROVE_FILES)]
     for id in ids[1:]:
         w.st.upsert(w.db, {"id": id, "lib_path": w.lib + id, "stub_path": w.row["stub_path"] + id,
