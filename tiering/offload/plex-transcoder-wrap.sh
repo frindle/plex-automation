@@ -27,6 +27,8 @@
 # input as if the file had ended and exit 0, so Plex keeps a cut-short download or sync as finished. For every listed
 # input the wrapper preloads plex-exit-guard.so with PLEX_READ_GUARD=<marker file for the input>: if the demuxer reports a read error (av_read_frame
 # returns EIO), the exit code 0 of that run becomes 74, and Plex marks the conversion failed (its queue retries, in software: the wrapper refuses that run while the marker is under 10 min old).
+# CPU video encodes (libx264/libx265): refused, exit 74, no transcoder started (Penn, 12-25). Plex's own CPU limit has no
+# "none" (0 is unlimited), so Plex would still put one play on the CPU when its GPU slots are full.
 # The deploy job builds <this repo>/tiering/offload/plex-exit-guard.c and plex-hdr-meta.c into <Plex appdata> (/config).
 # Mount: <this repo>/tiering/offload/plex-transcoder-wrap.sh:/custom-cont-init.d/90-plex-transcoder-wrap.sh:ro
 # Env:   TIERING_SPS_LIST=<TIERFS_MOUNT>/plex-sps.list
@@ -65,6 +67,8 @@ listed() {  # 0: a path line, 2: under a prefix line only, 1: not listed
 }
 up=0; hit=0; hw=; prev=; ocl=0; rg=
 for a; do
+  # Plex encodes in software when its GPU slots are full or a GPU run failed: never on this server, that play ends instead
+  case $prev:$a in -codec*:libx26[45] | -c:*:libx26[45]) echo "plex-transcoder-wrap: no CPU video encode ($a) on this server" >&2; exit 74 ;; esac
   case $a in *"]hwupload"*) up=1 ;; esac
   case $a in *derive_device=opencl*) ocl=1 ;; esac
   case $prev in

@@ -203,3 +203,16 @@ if __name__ == "__main__":
     test_listed_inputs_get_the_read_error_guard()
     test_opencl_chains_preload_the_exit_guard()
     print("ok")
+
+
+def test_a_cpu_video_encode_is_refused():
+    """Penn, 12-25: Plex must not fall back to encoding on the CPU when its GPU slots are full."""
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "libx264 sample.mkv")
+        gpu = ["-codec:0", "mpeg4", "-i", src, "-codec:0", "h264_vaapi", "-codec:1", "aac", "o.mpd"]
+        assert run(d, gpu, "")[-1] == "o.mpd"  # a CPU decode with a GPU encode goes on, whatever the file is called
+        assert run(d, ["-i", src, "-codec:0", "copy", "-codec:1", "aac", "o.mpd"], "")[-1] == "o.mpd"  # so does a remux
+        for enc in (["-codec:0", "libx264"], ["-codec:v:0", "libx264"], ["-c:v", "libx265"]):
+            r = subprocess.run([os.path.join(d, "Plex Transcoder"), "-i", src, *enc, "o.mpd"], capture_output=True, text=True)
+            assert (r.returncode, r.stdout) == (74, ""), enc  # the transcoder did not start
+            assert "no CPU video encode" in r.stderr
