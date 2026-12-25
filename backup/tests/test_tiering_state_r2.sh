@@ -265,10 +265,10 @@ has "logged" "prune skipped: counts dropped" "$(LOGF)"
 eq "baseline kept" "$(cat "$(LOCAL_DIR)/counts.last")" "20 10"
 
 setup single_files_archived
-echo "/media/tv" >"$ST/only-paths.txt"; echo '{"budget":1}' >"$ST/newznab_state.json"
+echo "/media/tv" >"$ST/only-paths.txt"; echo "/media/tv" >"$ST/only_paths.txt"; echo '{"budget":1}' >"$ST/newznab_state.json"
 run; eq "exit" "$RC" 0
 eq "members" "$(members "$R/remote/$A")" \
-  "events/events.jsonl manifests/a1.chunks manifests/a1.json newznab_state.json nzb/a1.nzb only-paths.txt tiering.db "
+  "events/events.jsonl manifests/a1.chunks manifests/a1.json newznab_state.json nzb/a1.nzb only-paths.txt only_paths.txt tiering.db "
 
 # --- safety behaviours
 setup refuses_fuse

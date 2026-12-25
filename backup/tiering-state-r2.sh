@@ -11,7 +11,7 @@
 # copy), tarred with nzb/, manifests/ and events/, then uploaded to the SAME rclone crypt
 # remote as plex-db-r2.sh, under its own prefix (default r2crypt:tiering-state).
 #
-# Also archived when present: only-paths.txt (the promote allowlist the compose file points at)
+# Also archived when present: only_paths.txt or only-paths.txt (the allowlist TIERING_ONLY_PATHS points at)
 # and newznab_state.json (the indexer budgets).
 #
 # Only the state folder is read, from its host path. Never the tierfs mount and never a
@@ -44,7 +44,7 @@ CONTAINER="${CONTAINER:-tiering}"
 STATE_MOUNT="${STATE_MOUNT:-/state}"               # the state folder inside the container
 DB_NAME="${DB_NAME:-tiering.db}"
 DIRS="${DIRS:-nzb manifests events}"               # folders archived whole (must exist)
-FILES="${FILES:-only-paths.txt newznab_state.json}" # single files archived when present
+FILES="${FILES:-only_paths.txt only-paths.txt newznab_state.json}" # single files archived when present
 LOCAL="${LOCAL:-$ROOT/mnt/user/appdata/homelab-scripts/tiering-state}"
 RCLONE_CONFIG_DIR="${RCLONE_CONFIG_DIR:-$ROOT/mnt/user/appdata/rclone}"
 RCLONE_IMAGE="${RCLONE_IMAGE:-rclone/rclone}"
