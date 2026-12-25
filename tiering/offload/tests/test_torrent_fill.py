@@ -6,6 +6,7 @@ import errno
 import os
 import re
 import threading
+import time
 import types
 
 import pytest
@@ -957,3 +958,73 @@ def test_a_torrent_with_other_bytes_does_not_end_a_held_rebuild(tmp_path, monkey
     r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo, rescue=fake)
     assert r.ok and fake.gave == 0 and fake.wrote and not fake.abandoned
     assert caplog.text.count("it is not read again") == 1
+
+
+def test_after_the_hand_over_the_viewers_chunk_is_read_first(tmp_path, monkeypatch):
+    """The rebuilt chunks go too, those behind the viewer as well: they are not what the viewer waits for."""
+    monkeypatch.setenv("TIERING_PROMOTE_STREAM_FETCHES", "2")
+    env, hook = Env(tmp_path, size=100 * MIB), Hook(eta=10_000.0)
+    assert env.offload().ok
+    head = st.get(env.db, ID)["head_len"]
+    lo, view = head + CS, head + 6 * CS  # chunks 1..8 rebuilt, 9..11 held, the viewer reads 6
+    rd = World(env.data, lo, head + 12 * CS, hook, polls=0)
+    fake = Stretch(hook)
+
+    def take(idx, rest=False, more=()):
+        hook.eta_s, fake.taken = 0.0, 9
+        return True
+    fake.take = take
+    fake.finished = lambda: set(range(1, 9)) if fake.taken is not None else set()
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: view, rescue=fake)
+    assert r.ok and env.read_lib() == env.data and fake.gave
+    got = [(o - head) // CS for o in rd.asked(TPATH)]
+    assert got[0] == 9 and got[1] == 6 and max(map(got.index, range(6, 12))) < min(map(got.index, range(1, 6)))
+
+
+@pytest.mark.parametrize("width", [2, 6])
+def test_a_held_stretch_is_tried_while_the_torrent_has_nothing_past_it(tmp_path, monkeypatch, width):
+    """The reads beside a silent Usenet wait for pieces the torrent lacks: the try of the stretch has its own place."""
+    monkeypatch.setenv("TIERING_TORRENT_WAIT_S", "30")
+    monkeypatch.setenv("TIERING_PROMOTE_RETRY_S", "600")  # a read of what the torrent lacks waits, as in production
+    env, lo, hook, rd = _stretch(tmp_path, monkeypatch, width)
+    monkeypatch.setattr(ops, "TORRENT_LATE_S", 1.5)  # the stretch is taken first: the torrent has proved nothing by then
+    hi, fake, orig, waits = lo + 3 * CS, Stretch(hook), rd.read_range, threading.Event()
+    rd.hung = set()
+
+    def read_range(path, off, n):
+        if off >= hi and fake.taken is not None and not fake.gave:
+            if path == TPATH:
+                waits.set()
+                raise NotYet()
+            rd.up.wait(20)
+        return orig(path, off, n)
+    rd.read_range, give = read_range, fake.give_way
+    fake.holding = lambda: waits.is_set() and fake.taken is not None and not fake.err  # it works until those reads wait
+
+    def give_way():
+        give()
+        rd.up.set()
+    fake.give_way = give_way
+    late = threading.Timer(15, rd.up.set)
+    late.start()
+    t0 = time.monotonic()
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: lo, rescue=fake)
+    late.cancel()
+    assert r.ok and env.read_lib() == env.data and fake.gave and time.monotonic() - t0 < 10
+
+
+def test_a_dead_torrent_keeps_no_player_waiting(silent, monkeypatch):
+    """No "wait" line without a copy that is being read: tierfs then stops trusting the silent fill."""
+    env, head, hook, rd = silent
+    monkeypatch.setattr(ops, "STITCH_WAIT_LINE_S", 0.1)
+    hook.live, seen = False, []
+    fpath = env.root / "manifests" / f"{ID}.fill"
+
+    def look():
+        seen.append(fpath.read_text().split().count("wait"))
+        if len(seen) == 2:
+            return rd.up.set()
+        threading.Timer(2, look).start()
+    threading.Timer(2, look).start()
+    r = env.promote(rd, torrent=hook, urgent=lambda: True, want=lambda: head)
+    assert r.ok and hook.have is not None and seen[0] == seen[1] and not rd.asked(TPATH)
