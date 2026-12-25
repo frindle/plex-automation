@@ -24,6 +24,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import stat as stat_mod
@@ -267,6 +268,7 @@ class Config:
     demote_concurrency: int = 1  # demotes at once, at most one per array disk
     window: tuple = (120, 360)
     demote_bytes_per_night: int = 200 * GB
+    mdstat: str = ""  # Unraid's array status; while it shows a parity sync, nothing new is offloaded
     path_map: list = field(default_factory=list)
     gate_path_map: list = field(default_factory=list)
     alerts: str = ""
@@ -359,6 +361,7 @@ class Config:
             demote_concurrency=max(1, int(e.get("TIERING_DEMOTE_CONCURRENCY") or 1)),
             window=parse_window(e.get("TIERING_DEMOTE_WINDOW") or "02:00-06:00"),
             demote_bytes_per_night=int(float(e.get("TIERING_DEMOTE_GB_PER_NIGHT") or 200) * GB),
+            mdstat=e.get("TIERING_MDSTAT") or "",
             path_map=path_map,
             gate_path_map=gate_map,
             alert_channel=alerting.channel_from_env(e),
@@ -1736,6 +1739,14 @@ class Runner:
         self.damaged = {str(k): list(v) for k, v in (self._kv_get(db, "local_damaged", {}) or {}).items()}
         self.nzb_miss = {str(k): float(v) for k, v in (self._kv_get(db, "nzb_miss", {}) or {}).items()}
 
+    def _array_syncs(self) -> bool:
+        """A parity sync or check runs: a qualify reads whole files off the same disks (12-25: 100 -> 12 MB/s)."""
+        try:
+            with open(self.cfg.mdstat) as f:
+                return bool(re.search(r"^mdResync=[1-9]", f.read(), re.M))
+        except OSError:
+            return False
+
     def _demote_block(self, now, promotes_planned: bool = False, own=None, others: bool = True) -> str:
         """Why demotes may not run right now, or "" when they may. promotes_planned:
         this pass planned a promote, which blocks its demotes even when the promote
@@ -1746,6 +1757,8 @@ class Runner:
             return "outside the demote window"
         if not self.complete:
             return "a Plex read failed this pass"
+        if self._array_syncs():
+            return "the array is syncing parity"
         n = self._tonight(now)
         if n["failed"]:
             return "a demote or promote failed tonight" + (f" ({n['why']})" if n.get("why") else "")

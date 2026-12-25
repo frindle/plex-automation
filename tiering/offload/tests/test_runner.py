@@ -1706,6 +1706,18 @@ def test_a_test_rows_failure_after_its_test_ended_does_not_stop_the_night(tmp_pa
     assert w.runner.night["failed"] and "t5" in w.runner._demote_block(w.clock())
 
 
+def test_a_parity_sync_holds_the_nights_demotes_until_it_ends(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    w.runner.complete = True
+    md = tmp_path / "mdstat"
+    w.runner.cfg.mdstat = str(md)
+    assert w.runner._demote_block(w.clock()) == ""  # no such file: not an Unraid array
+    md.write_text("mdState=STARTED\nmdResyncSize=19531825100\nmdResync=19531825100\nmdResyncPos=248614780\n")
+    assert w.runner._demote_block(w.clock()) == "the array is syncing parity"
+    md.write_text("mdState=STARTED\nmdResyncSize=19531825100\nmdResync=0\nmdResyncPos=0\n")
+    assert w.runner._demote_block(w.clock()) == ""
+
+
 def test_a_test_rows_promote_does_not_hold_the_nights_demotes(tmp_path, monkeypatch):
     # 12-22: an mp4 test row sat in "promoting" for 17 minutes and the night's demotes waited for it
     w = World(tmp_path, monkeypatch)

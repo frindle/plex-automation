@@ -57,6 +57,7 @@ services:
       TIERING_APPLY: "${TIERING_APPLY:-0}"
       TIERING_DEMOTE_WINDOW: "${TIERING_DEMOTE_WINDOW:-02:00-06:00}"
       TIERING_DEMOTE_GB_PER_NIGHT: "${TIERING_DEMOTE_GB_PER_NIGHT:-200}"
+      TIERING_MDSTAT: /proc/mdstat # nothing new is offloaded while Unraid syncs or checks parity
       # Whole-file remote reads per rolling 20 h; background ones (qualify, monthly sample,
       # substitute hash build) wait when it is spent, promote and restore are only counted.
       TIERING_MAX_BG_READS: "${TIERING_MAX_BG_READS:-}"
