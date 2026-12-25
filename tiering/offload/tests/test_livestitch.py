@@ -3419,3 +3419,40 @@ def test_the_time_limit_counts_from_a_failure_after_the_last_progress_not_from_t
     r = _rescue(stub, [], build=build)
     _run(r)
     assert r.error() is None and calls[0] >= 4
+
+
+def _ramp_ats(stub, wish, monkeypatch, refuse_first=False, join_b=None):
+    """the ramp_at each plan call sees; the viewer is at wish[0] when the call is made"""
+    seen = []
+    monkeypatch.setattr(sx, "chunk_span", lambda S, c: S.chunks[c])
+
+    def plan(a, rep, work):
+        seen.append((a.to, a.ramp_at))
+        wish[0] = 5 * KIB + 100  # the viewer moves on after the first look
+        if refuse_first and len(seen) == 1:
+            raise sx.Refuse("replacement does not line up after the gap (900 ms, confidence 0.80): other cut or speed")
+        if a.to == join_b:
+            raise sx.JoinRefuse("the picture at the end of the gap is not an IDR")
+        return _plan(a, rep, work)
+    r = _rescue(stub, [])
+    r._plan, r._want = plan, lambda: wish[0]
+    try:
+        assert r.take(4)
+        r.seen(set(range(14)) - {4})
+        _wait(r)
+    finally:
+        r.close()
+    return seen
+
+
+def test_the_ramp_starts_at_the_viewer_inside_the_stretch_and_a_retry_keeps_it(stub, monkeypatch):
+    assert _ramp_ats(stub, [None], monkeypatch) == [(7 * KIB, None)]  # no viewer yet: the ramp stays at the stretch start
+
+
+def test_a_retry_keeps_the_ramp_start_of_the_first_try(stub, monkeypatch):
+    assert _ramp_ats(stub, [6 * KIB], monkeypatch, refuse_first=True) == [(7 * KIB, 6 * KIB)] * 2  # the retry keeps the cut
+
+
+def test_a_widened_stretch_does_not_inherit_the_ramp_start(stub, monkeypatch):
+    # the viewer moved before the widened plan: it has its own ramp_at, not the first job's
+    assert _ramp_ats(stub, [6 * KIB], monkeypatch, join_b=7 * KIB) == [(7 * KIB, 6 * KIB), (9 * KIB, 5 * KIB + 100)]

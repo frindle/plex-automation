@@ -5317,17 +5317,26 @@ def qsv_pix_fmt(pf):
     return {"yuv420p": "nv12", "yuv420p10le": "p010le"}.get(pf, pf)
 
 
-def chunk_ranges(durs, chunk_s, ramp=()):
-    """consecutive interval index ranges [i0, i1), each closed once it holds its target seconds (piece n: ramp[n], then
-    chunk_s); a short tail joins the chunk before it when that one is a full chunk"""
-    out, i0, acc = [], 0, 0.0
+def chunk_ranges(durs, chunk_s, ramp=(), ramp_from=0):
+    """consecutive interval index ranges [i0, i1), each closed once it holds its target seconds (piece n after the
+    ramp start at interval ramp_from: ramp[n], then chunk_s); a short tail joins the chunk before it when that one is
+    a full chunk"""
+    out, i0, acc, nb = [], 0, 0.0, 0
     for i, d in enumerate(durs):
+        if i == ramp_from and i0 < i:  # the ramp starts on a piece boundary
+            if out and acc < chunk_s / 2:
+                out[-1] = (out[-1][0], i)
+            else:
+                out.append((i0, i))
+            i0, acc = i, 0.0
+        if i == ramp_from:
+            nb = len(out)
         acc += d
-        if acc >= (ramp[len(out)] if len(out) < len(ramp) else chunk_s):
+        if acc >= (ramp[len(out) - nb] if i >= ramp_from and len(out) - nb < len(ramp) else chunk_s):
             out.append((i0, i + 1))
             i0, acc = i + 1, 0.0
     if i0 < len(durs):
-        if len(out) > len(ramp) and acc < chunk_s / 2:
+        if len(out) - nb > len(ramp) and acc < chunk_s / 2:
             out[-1] = (out[-1][0], len(durs))
         else:
             out.append((i0, len(durs)))
@@ -5335,7 +5344,9 @@ def chunk_ranges(durs, chunk_s, ramp=()):
 
 
 def live_ramp(a, vt):
-    return LIVE_RAMP_S if getattr(a, "at", None) is not None and vt["w"] >= LIVE_RAMP_MIN_W else ()
+    # a viewer waiting inside the stretch gets the short first piece at any width
+    return LIVE_RAMP_S if getattr(a, "at", None) is not None and (
+        vt["w"] >= LIVE_RAMP_MIN_W or getattr(a, "ramp_at", None) is not None) else ()
 
 
 def x265_threads() -> list:
@@ -7334,7 +7345,8 @@ def _plan(a, rep, work, beside, due):
         orig_vbps = ((B - A - other) if lost else stats.get(vt["number"], [0, 0])[0]) * 8 / gap_s
         if why_b:
             raise JoinRefuse(why_b)
-        for c, (i0, i1) in enumerate(chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S, ramp)):
+        ramp_i = next((n for n, iv in enumerate(ivs) if iv["end_pos"] > a.ramp_at), 0) if getattr(a, "ramp_at", None) else 0
+        for c, (i0, i1) in enumerate(chunk_ranges([secs(iv["end_t"] - iv["t"]) for iv in ivs], CHUNK_S, ramp, ramp_i)):
             chunks.append(dict(i0=i0, i1=i1, k0=kidx[i0], k1=kidx[i1] if i1 < len(kidx) else N))
             if not long_gap:  # a long gap: build_chunk sets them, with the chunk's block of the other tracks
                 chunks[c]["bps"], chunks[c]["maxr"] = chunk_rate(ivs, i0, i1, tight[i0:i1], secs)

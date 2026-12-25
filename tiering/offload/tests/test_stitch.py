@@ -1379,6 +1379,15 @@ def test_chunk_ranges_ramp_and_live_ramp_gate():
     live, offline = SimpleNamespace(at=5), SimpleNamespace()
     assert st.live_ramp(live, wide) == st.LIVE_RAMP_S
     assert st.live_ramp(live, hd) == () and st.live_ramp(offline, wide) == ()
+    assert st.live_ramp(SimpleNamespace(at=5, ramp_at=7), hd) == st.LIVE_RAMP_S
+    assert st.live_ramp(SimpleNamespace(ramp_at=7), hd) == ()
+
+
+def test_chunk_ranges_ramp_from_starts_the_ramp_at_an_interval():
+    assert st.chunk_ranges([2] * 40, 30, ramp=(4, 8, 16), ramp_from=0) == st.chunk_ranges([2] * 40, 30, ramp=(4, 8, 16))
+    # 20 intervals: one 30 s chunk and a 10 s remainder, which joins it as in a plain call; then the ramp
+    assert st.chunk_ranges([2] * 40, 30, ramp=(4, 8, 16), ramp_from=20) == [(0, 20), (20, 22), (22, 26), (26, 34), (34, 40)]
+    assert st.chunk_ranges([2] * 50, 30, ramp=(4, 8), ramp_from=15) == [(0, 15), (15, 17), (17, 21), (21, 36), (36, 50)]
 
 
 def test_packet_ticks_are_whole_ticks():

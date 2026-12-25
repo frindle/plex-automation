@@ -1206,13 +1206,16 @@ class Rescue:
             log.warning("kept HDR metadata of %s unusable: %s", self.id[:8], e)
             hdrm = None
         lap("subs")
+        want = self._want() if self._want else None
         a = SimpleNamespace(orig=self.stub, repl=self._serve.url, lost=True, synth_lost=False, synth_shift=None,
                             synth_copy=False, t0=None, len=None, at=job["A"], to=job["B"], video_encoder=enc,
                             video_preset=preset, video_unshared=unshared,
                             video_gpus=gpus, out=self.work, subs=subs, ahash=ahash, hdrm=hdrm,
                             # pieces an earlier try encoded stay: the rest is encoded as well (a copied
                             # rest leaves the picture at B unpatched beside an encoded piece)
-                            video_copy=not (job.get("built") and job.get("built_copy") is False))
+                            video_copy=not (job.get("built") and job.get("built_copy") is False),
+                            # kept per job: a retry cuts the same pieces, so `built` stays valid
+                            ramp_at=job.setdefault("ramp_at", want if want is not None and job["A"] < want < job["B"] else None))
         os.makedirs(os.path.join(self.work, "work"), exist_ok=True)
         t0, prep = time.monotonic(), {}
         S = self._plan(a, prep, os.path.join(self.work, "work"))  # may refuse: nothing written yet
