@@ -233,6 +233,17 @@ def test_pcm_agrees_looks_only_at_the_frames_both_decodes_share():
     assert st.pcm_agrees(a, b, fl, last=15)
 
 
+def test_every_frame_of_a_laced_block_is_compared(monkeypatch):
+    seen = []
+    monkeypatch.setattr(st, "aac_pcm", lambda t, frames, d: ([], []))
+    monkeypatch.setattr(st, "pcm_agrees", lambda a, b, fl, last: seen.append(last) or True)
+    lace = st.Laced(bytes([7]) + b"o" * 8)  # eight frames: the lace header starts with their number less one
+    lace.lace = 0x06
+    enc = [(8.0 + i * 1024 / 24000, b"e") for i in range(160)]
+    assert st.fdk_seam(_t(), enc, [(10.0 + i * 8 * 1024 / 24000, lace) for i in range(40)], "d") == (0, None)
+    assert seen == [st.SEAM_WIN * 8]
+
+
 def test_seam_a_moves_early_to_the_first_clean_start():
     tried = []
 

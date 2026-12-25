@@ -5074,7 +5074,7 @@ def fdk_seam(t, enc, orig, tmpdir):
             trail += "E"
             continue
         b, e2 = aac_pcm(t, [enc[i - SEAM_SHIFT] for i in pre] + win, tmpdir)
-        if not e2 and pcm_agrees(a, b, fl, len(win)):
+        if not e2 and pcm_agrees(a, b, fl, sum(d[0] + 1 if getattr(d, "lace", 0) else 1 for _s, d in win)):
             return j, None
         trail += "D" if not e2 else "e"
         bad["differs" if not e2 else "errors"] += 1
@@ -7074,18 +7074,22 @@ def _plan(a, rep, work, beside, due):
         frame of the encode that is played decodes clean after the original's frames (see head_search)"""
         n = t["number"]
         f = 1024 / aac_core(t)[0]
-        M = HEAD_MAX_FRAMES + 8
         vc, sc = orig.vcues(), orig.scale / NS
-        start = orig.first_cluster
-        for ctk, cp in vc:
-            if ctk * sc <= secs(lo_n) - (M + 4) * f - 2:
-                start = cp
-        fr = []  # (tick, seconds, data, cluster start, cluster end) of the original's frames before the gap
-        for p_, e_, _ts, bl in orig.clusters(start, A, strict=False):
-            fr += [(x[1], secs(x[1]), x[3], p_, e_) for x in bl if x[0] == n and x[1] < lo_n]
+        for back in (1, 8):  # a laced block holds up to 8 frames: as many blocks then lie that much further back
+            start = orig.first_cluster
+            for ctk, cp in vc:
+                if ctk * sc <= secs(lo_n) - back * (HEAD_MAX_FRAMES + 12) * f - 2:
+                    start = cp
+            fr = []  # (tick, seconds, data, cluster start, cluster end) of the original's blocks before the gap
+            for p_, e_, _ts, bl in orig.clusters(start, A, strict=False):
+                fr += [(x[1], secs(x[1]), x[3], p_, e_) for x in bl if x[0] == n and x[1] < lo_n]
+            if len(fr) >= 40:
+                break
+        else:  # never untried: the first encoded frame may be one the decoder cannot parse there
+            raise ToolError("HE-AAC seam A: only %d blocks before the gap to try the join on" % len(fr))
         fr = fr[-(HEAD_MAX_FRAMES + 40):]
-        if len(fr) < 40:
-            return
+        kmax = min(HEAD_MAX_FRAMES, len(fr) - 4)
+        M = round((secs(lo_n) - fr[-kmax][1]) / f) + 8  # whole frames, so the encode's stay on the original's grid
         ss0 = secs(lo_n) - M * f
         with tempfile.TemporaryDirectory(dir=work) as d:
             pk = fdk_encode(t, repl, idx, ss0 + off - so + adj.get(n, 0.0), M * f + 1.5, stats.get(n, [0, 0])[0] * 8 / gap_s, d, donor_af(t, idx))
@@ -7098,16 +7102,16 @@ def _plan(a, rep, work, beside, due):
                 if len(pre) < 4 or len(run) < 4:
                     return ["too few frames to decode"]
                 return aac_pcm(t, pre + run, d)[1]
-            k, why = head_search(trial, min(HEAD_MAX_FRAMES, len(fr) - 4))
+            k, why = head_search(trial, kmax)
         if k is None:
             raise ToolError(why)
         strat[n]["notes"].append("HE-AAC seam A moved %d frames early: first encode frame the decoder parses clean" % k)
+        head_enc[n] = (secs(fr[-k][0] if k else lay[n][0]) + off, ss0, k)  # also at k 0: an encode started at the gap is not the one tried
         if k:
             lo_, hi_, st_ = lay[n]
             drop = fr[-k:]
             lay[n] = (drop[0][0], hi_, st_)
             head_drop[n] = ({x[0] for x in drop}, min(x[3] for x in drop), max(x[4] for x in drop))
-            head_enc[n] = (secs(drop[0][0]) + off, ss0, k)
 
     for t in otr:
         n, s = t["number"], strat[t["number"]]
